@@ -548,12 +548,16 @@ fn install_fonts_with_craft_and_os_fallback(
 }
 
 /// Install the UI font stack with served craft-fonts faces (`fonts/ui/`) fetched on demand via
-/// `fetcher` (used on WASM; also exercised directly by tests).
+/// `fetcher` (used on WASM; also exercised directly by tests). The fonts the web host lists (`host`) come before the
+/// app's served faces for the same script, as the host asked for them, and after the embedded ones and `chinese`: those
+/// draw their script before a host's font is there, and it isn't to change once a file arrives for some other text. They
+/// have no bold style, so bold text of their script can change to a host's font.
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 pub(crate) fn install_fonts_with_served(
     ctx: &egui::Context,
     chinese: Option<&Arc<FontData>>,
     craft: &'static [lightcraft_engine::CraftFont],
+    host: &[lightcraft_engine::ServedFace],
     served: &'static [lightcraft_engine::ServedFace],
     fetcher: Option<Arc<dyn craft::ui::fonts::FontFetcher>>,
 ) {
@@ -587,6 +591,7 @@ pub(crate) fn install_fonts_with_served(
         .family(Family::monospace())
         .family(Family::named(FONT_SEMIBOLD).weight(600))
         .craft_faces(&embedded)
+        .served_faces(host)
         .served_faces(served)
         .system_fonts(SystemFonts::Off);
     if let Some(fetcher) = fetcher {
@@ -600,14 +605,17 @@ pub(crate) fn install_fonts_with_served(
             .iter()
             .filter(|face| face.has_script("Jpan"))
             .map(|face| face.name())
-            .chain(served.iter().filter(|face| face.has_script("Jpan")).map(|face| face.name()))
+            .chain(host.iter().chain(served).filter(|face| face.has_script("Jpan")).map(|face| face.name()))
             .collect();
-        for family in [FontRef::proportional(), FontRef::named(FONT_SEMIBOLD), FontRef::monospace()] {
+        // (a host's Traditional Chinese font stays first: this face isn't made for that script)
+        let host_simplified: Vec<_> = host.iter().filter(|face| face.has_script("Hans") || face.has_script("Hani")).map(|face| face.name()).collect();
+        for (family, bold) in [(FontRef::proportional(), false), (FontRef::named(FONT_SEMIBOLD), true), (FontRef::monospace(), false)] {
             let chain = stack.chain(&family);
-            let mut index = chain.len();
-            if prefer_chinese {
-                index = chain.iter().position(|name| japanese.iter().any(|jp| name.starts_with(jp))).unwrap_or(index);
-            }
+            let is_one = |name: &str, faces: &[String]| faces.iter().any(|face| name.starts_with(face.as_str()));
+            let index = chain
+                .iter()
+                .position(|name| (prefer_chinese && is_one(name, &japanese)) || (!bold && is_one(name, &host_simplified)))
+                .unwrap_or(chain.len());
             stack.insert(&family, index, WEB_CHINESE_FONT, FontData::clone(data));
         }
     }
@@ -1449,7 +1457,7 @@ mod tests {
         for (locale, chinese_first) in [(Locale::Ja, false), (Locale::ZhHans, true)] {
             set_language(locale);
             let ctx = egui::Context::default();
-            install_fonts_with_served(&ctx, Some(&chinese), JAPANESE, &[], None);
+            install_fonts_with_served(&ctx, Some(&chinese), JAPANESE, &[], &[], None);
             let definitions = ctx.data(|d| d.get_temp::<Arc<FontDefinitions>>(installed_fonts_id())).expect("installed fonts");
             for (family, primary) in [
                 (FontFamily::Proportional, "Inter-Regular"),
@@ -1730,7 +1738,7 @@ mod tests {
         fn flush(&self) {
             let queued = self.pending.lock().map(|mut p| std::mem::take(&mut *p)).unwrap_or_default();
             for (url, done) in queued {
-                if url == self.url {
+                if url.split('#').next() == Some(self.url) {
                     done(Ok(self.bytes.to_vec()));
                 } else {
                     done(Err(format!("unexpected font URL: {url}")));
@@ -1774,7 +1782,7 @@ mod tests {
             let fetcher = Arc::new(FakeFetcher { url: SERVED[0].url, bytes: &[], fetched: fetched.clone(), pending: Default::default() });
             let ctx = egui::Context::default();
             let chinese = loaded.then(web_chinese_test_face);
-            install_fonts_with_served(&ctx, chinese.as_ref(), &[], SERVED, Some(fetcher));
+            install_fonts_with_served(&ctx, chinese.as_ref(), &[], &[], SERVED, Some(fetcher));
             ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
             assert_eq!(fetched.lock().unwrap().is_empty(), loaded);
         }
@@ -1812,7 +1820,7 @@ mod tests {
         set_language(Locale::En);
         let ctx = egui::Context::default();
         let chinese = web_chinese_test_face();
-        install_fonts_with_served(&ctx, Some(&chinese), &[], served, Some(Arc::clone(&fetcher) as Arc<dyn craft::ui::fonts::FontFetcher>));
+        install_fonts_with_served(&ctx, Some(&chinese), &[], &[], served, Some(Arc::clone(&fetcher) as Arc<dyn craft::ui::fonts::FontFetcher>));
         let text = "नमस्ते दुनिया";
         let families = [FontFamily::Proportional, FontFamily::Name(FONT_SEMIBOLD.into()), FontFamily::Monospace];
         // Before drawing Hindi, the served face has not been fetched yet.
@@ -1840,5 +1848,193 @@ mod tests {
                 }
             }
         });
+    }
+
+    /// The app's own served Arabic faces, as a web build lists them.
+    #[cfg(not(target_arch = "wasm32"))]
+    static OWN_ARABIC: &[lightcraft_engine::ServedFace] =
+        &[own_arabic("Regular", "fonts/ui/arabic.ttf"), own_arabic("Bold", "fonts/ui/arabic-bold.ttf")];
+
+    #[cfg(not(target_arch = "wasm32"))]
+    const fn own_arabic(style: &'static str, url: &'static str) -> lightcraft_engine::ServedFace {
+        lightcraft_engine::ServedFace {
+            family: "Noto Sans Arabic",
+            style,
+            scripts: &["Arab"],
+            index: 0,
+            url,
+            size: 1,
+            integrity: "",
+            // every character, as `craft_fonts_build::coverage` writes it
+            coverage: &[0, 0xFF, 0xFF, 0x43],
+        }
+    }
+
+    /// A page whose host lists fonts.
+    #[cfg(not(target_arch = "wasm32"))]
+    struct HostPage {
+        ctx: egui::Context,
+        fonts: Arc<crate::host_fonts::HostFonts>,
+        fetcher: Arc<FakeFetcher>,
+        embedded: &'static [lightcraft_engine::CraftFont],
+        chinese: Arc<FontData>,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl HostPage {
+        const URL: &'static str = "fonts/v.ttf";
+
+        /// `file` is what the host sends for its font.
+        fn new(file: &'static [u8]) -> Self {
+            Self::with(file, &[("Vazirmatn", Self::URL, "Arab,Latn")], &[])
+        }
+
+        /// The host lists `fonts` (family, file, scripts), and the build has `embedded` faces.
+        fn with(file: &'static [u8], fonts: &[(&str, &str, &str)], embedded: &'static [lightcraft_engine::CraftFont]) -> Self {
+            let line = |(family, url, scripts): &(&str, &str, &str)| {
+                format!("{family} | Regular | {url} | {scripts} | OFL-1.1 | fonts/OFL.txt | - | https://example.com\n")
+            };
+            let host = lightcraft_engine::host_fonts::read_manifest(&fonts.iter().map(line).collect::<String>()).faces;
+            let fetcher = Arc::new(FakeFetcher { url: Self::URL, bytes: file, fetched: Default::default(), pending: Default::default() });
+            let fonts = Arc::new(crate::host_fonts::HostFonts::new(host, fetcher.clone()));
+            set_language(Locale::En);
+            let page = Self { ctx: egui::Context::default(), fonts, fetcher, embedded, chinese: web_chinese_test_face() };
+            page.install();
+            page
+        }
+
+        fn install(&self) {
+            install_fonts_with_served(&self.ctx, Some(&self.chinese), self.embedded, &self.fonts.faces(), OWN_ARABIC, Some(self.fonts.clone()));
+        }
+
+        /// Draw `text`, regular and strong: every file asked for so far.
+        fn draw(&self, text: &str) -> Vec<&'static str> {
+            let mut frame = self.ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.label(text);
+                ui.label(egui::RichText::new(text).font(FontId::new(13.0, FontFamily::Name(FONT_SEMIBOLD.into()))));
+            });
+            frame.textures_delta.clear();
+            self.fetcher.fetched.lock().unwrap().clone()
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_host_font_is_asked_for_its_script_in_place_of_the_apps_own() {
+        let page = HostPage::new(&[]);
+        assert!(page.draw("Hello").is_empty(), "Inter draws Latin");
+        assert_eq!(page.draw("سلام"), [HostPage::URL], "one file, for regular and strong text");
+    }
+
+    /// What a host may list a font for is what text asks fonts for: a script of the list whose text asks for none would
+    /// take the font and never show it. In a build with the app's own Chinese font, that one draws some of them, and the
+    /// host is told which of its fonts that concerns.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_host_font_is_asked_for_every_script_it_can_be_listed_for() {
+        let text = [
+            ("Arab", "س"),
+            ("Armn", "Ա"),
+            ("Beng", "ক"),
+            ("Bopo", "ㄅ"),
+            ("Deva", "क"),
+            ("Ethi", "ሀ"),
+            ("Geor", "ა"),
+            ("Gujr", "ક"),
+            ("Guru", "ਕ"),
+            ("Hang", "한"),
+            ("Hani", "漢"),
+            ("Hans", "漢"),
+            ("Hant", "漢"),
+            ("Hant-HK", "漢"),
+            ("Hebr", "ש"),
+            ("Hira", "あ"),
+            ("Jpan", "あ"),
+            ("Kana", "ア"),
+            ("Khmr", "ក"),
+            ("Knda", "ಕ"),
+            ("Kore", "한"),
+            ("Laoo", "ກ"),
+            ("Mlym", "ക"),
+            ("Mong", "ᠠ"),
+            ("Mymr", "က"),
+            ("Orya", "କ"),
+            ("Sinh", "ක"),
+            ("Syrc", "ܐ"),
+            ("Taml", "க"),
+            ("Telu", "క"),
+            ("Thaa", "ހ"),
+            ("Thai", "ก"),
+            ("Tibt", "ཀ"),
+            ("Zmth", "⨌"),
+            ("Zsye", "🫠"),
+            ("Zsym", "🯀"),
+        ];
+        assert_eq!(text.map(|(script, _)| script).as_slice(), lightcraft_engine::host_fonts::SCRIPTS);
+        use lightcraft_engine::host_fonts::{behind_chinese_font, read_coverage};
+        let chinese = read_coverage((*web_chinese_test_face().font).as_ref(), 0).unwrap();
+        let mut deaf = Vec::new();
+        for (script, text) in text {
+            let page = HostPage::with(&[], &[("Host", HostPage::URL, script)], &[]);
+            if text.chars().all(|c| craft_fonts_build::coverage::contains(&chinese, c)) {
+                assert!(page.draw(text).is_empty(), "{script}: the app's own font draws it");
+                assert_eq!(behind_chinese_font(&page.fonts.faces()), ["Host"], "{script}");
+            } else if page.draw(text) != [HostPage::URL] {
+                deaf.push(script);
+            }
+        }
+        assert!(deaf.is_empty(), "listed, but no text asks for the font: {deaf:?}");
+    }
+
+    /// A host's file that lacks the characters, or isn't a font at all, leaves them to the app's own faces.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_host_font_without_the_characters_leaves_them_to_the_apps_own() {
+        let inter = include_bytes!("../../../assets/fonts/Inter-Regular.ttf").as_slice();
+        for file in [inter, b"<!DOCTYPE html>".as_slice()] {
+            let page = HostPage::new(file);
+            page.draw("سلام");
+            page.fetcher.flush();
+            assert!(page.fonts.take_changed(), "the file told which characters it has");
+            page.install();
+            let asked = page.draw("سلام");
+            assert!(OWN_ARABIC.iter().all(|face| asked.contains(&face.url)), "{asked:?}");
+            assert_eq!(asked.iter().filter(|url| **url == HostPage::URL).count(), 1, "{asked:?}");
+        }
+    }
+
+    /// egui panics on a font it can't read, so an index the file doesn't have must not get there with the file.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_wrong_index_leaves_the_other_font_of_the_file() {
+        let inter = include_bytes!("../../../assets/fonts/Inter-Regular.ttf").as_slice();
+        let page = HostPage::with(inter, &[("Vazirmatn", HostPage::URL, "Arab"), ("No Such Font", "fonts/v.ttf#9", "Hebr")], &[]);
+        page.draw("سلام שלום");
+        page.fetcher.flush();
+        page.install();
+        page.draw("سلام שלום");
+        let usable = |family: &str| page.fonts.faces().iter().filter(|f| f.family.starts_with(family)).all(|f| !f.coverage.is_empty());
+        assert!(usable("Vazirmatn") && !usable("No Such Font"), "{:?}", page.fonts.faces());
+    }
+
+    /// The font built in for a script draws it before a host's file arrives, and still does after.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_host_font_does_not_take_a_script_from_a_built_in_one() {
+        static THAI: &[lightcraft_engine::CraftFont] = &[lightcraft_engine::CraftFont {
+            family: "Noto Sans Thai",
+            style: "Regular",
+            scripts: &["Thai"],
+            bytes: include_bytes!("../../../assets/fonts/Inter-Regular.ttf"),
+        }];
+        let page = HostPage::with(THAI[0].bytes, &[("Vazirmatn", HostPage::URL, "Arab,Thai,Hans")], THAI);
+        page.draw("سلام");
+        page.fetcher.flush();
+        page.install();
+        page.draw("سلام");
+        let order = page.ctx.fonts(|fonts| fonts.definitions().families[&FontFamily::Proportional].clone());
+        let place = |family: &str| order.iter().position(|name| name.starts_with(family)).unwrap_or_else(|| panic!("no {family} in {order:?}"));
+        assert!(place("Noto Sans Thai") < place("Vazirmatn"), "{order:?}");
+        assert!(place(WEB_CHINESE_FONT) < place("Vazirmatn"), "{order:?}");
     }
 }

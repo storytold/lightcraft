@@ -111,7 +111,7 @@ fn a_sidecar_that_would_be_overwritten_or_left_behind_refuses_the_move() {
     // another application's sidecar holds the name at the destination
     std::fs::write(dir.path("out/a.xmp"), "<theirs/>").unwrap();
     let e = move_to(&mut s, &[a], &dir.path("out")).unwrap_err().to_string();
-    assert!(e.contains("nothing was moved"), "{e}");
+    assert!(e.contains("different XMP sidecar"), "{e}");
     assert_eq!((dir.read("in/a.xmp"), dir.read("out/a.xmp")), ("<mine/>".into(), "<theirs/>".into()));
     assert!(dir.has("in/a.png") && !dir.has("out/a.png"));
     // the very same bytes are nothing to lose
@@ -130,7 +130,7 @@ fn a_sidecar_that_would_be_overwritten_or_left_behind_refuses_the_move() {
     }
     let both = [the(&s, &dir.path("x/c.png")), the(&s, &dir.path("y/c.jpg"))];
     let e = move_to(&mut s, &both, &dir.path("out")).unwrap_err().to_string();
-    assert!(e.contains("nothing was moved"), "{e}");
+    assert!(e.contains("same XMP sidecar name"), "{e}");
     assert!(dir.has("x/c.png") && dir.has("y/c.jpg") && !dir.has("out/c.png") && !dir.has("out/c.xmp"));
     assert_eq!((dir.read("x/c.xmp"), dir.read("y/c.xmp")), ("x".into(), "y".into()));
 }
@@ -726,7 +726,7 @@ fn undo_and_redo_refuse_while_another_sidecar_is_in_the_way() {
             let theirs = dir.path(&format!("{to}/{name}"));
             std::fs::write(&theirs, "<theirs/>").unwrap();
             let e = s.execute(command, &json!({})).unwrap_err().to_string();
-            assert!(e.contains("another sidecar"), "{command}: {e}");
+            assert!(e.contains("different XMP sidecar"), "{command}: {e}");
             assert!(dir.has(&format!("{from}/a.png")) && !dir.has(&format!("{to}/a.png")), "{command}: the photo stays with its sidecar");
             assert_eq!((dir.read(&format!("{from}/{name}")), dir.read(&format!("{to}/{name}"))), ("<mine/>".into(), "<theirs/>".into()));
             // out of the way, the step works

@@ -25,6 +25,42 @@ const GRADING_TABS: [(&str, &str, Icon); 5] = [
 /// The wheels, in the order of `UiState::grading_hidden`.
 const GRADING_WHEELS: [(&str, &str); 4] = [("shadows", "Shadows"), ("midtones", "Midtones"), ("highlights", "Highlights"), ("global", "Global")];
 
+const COLOR_PRESETS: [(&str, &str, f64, f64); 6] = [
+    ("neutral", "Neutral", 0.0, 0.0),
+    ("red", "Red", 0.0, 60.0),
+    ("amber", "Amber", 40.0, 60.0),
+    ("green", "Green", 120.0, 60.0),
+    ("teal", "Teal", 180.0, 60.0),
+    ("blue", "Blue", 225.0, 60.0),
+];
+
+#[derive(craft::ui::contract::MemoProps)]
+struct WheelSwatch {
+    color: Color32,
+}
+
+impl Glyph for WheelSwatch {
+    fn paint(&self, painter: &egui::Painter, _: &UiTokens, rect: Rect, _: Color32, _: bool) {
+        painter.rect_filled(rect, 2.0, self.color);
+        painter.rect_stroke(rect, 2.0, Stroke::new(1.0, Tokens::get(painter.ctx()).swatch_border), egui::StrokeKind::Inside);
+    }
+}
+
+fn wheel_color(hue: f32, sat: f32) -> Color32 {
+    let rgb = lightcraft_color::perceptual::hsv_to_rgb(hue, sat, 0.6 + 0.4 * sat);
+    let [r, g, b] = rgb.map(|x| (x.clamp(0.0, 1.0) * 255.0).round() as u8);
+    Color32::from_rgb(r, g, b)
+}
+
+fn wheel_settings(d: &DevelopSettings, key: &str) -> lightcraft_develop::Wheel {
+    match key {
+        "shadows" => d.grading.shadows,
+        "midtones" => d.grading.midtones,
+        "global" => d.grading.global,
+        _ => d.grading.highlights,
+    }
+}
+
 fn eye_measuring(ui: &egui::Ui) -> bool {
     ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx())
 }
@@ -276,6 +312,9 @@ pub(super) fn grading(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSet
         let rad = (w * 0.3).clamp(40.0, 80.0);
         let (area, _) = ui.allocate_exact_size(vec2(w, rad * 2.0 + 56.0), Sense::hover());
         grading_wheel(app, ui, d, photo, i, pos2(area.center().x, area.top() + rad + 24.0), rad, false);
+        egui::Frame::NONE.inner_margin(crate::widgets::panel_row(ui)).show(ui, |ui| {
+            wheel_swatch(app, ui, photo, GRADING_WHEELS[i], wheel_settings(d, mode));
+        });
         for part in ["hue", "sat", "lum"] {
             control(app, ui, d, &format!("grading.{mode}.{part}"), true);
         }
@@ -286,6 +325,73 @@ pub(super) fn grading(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSet
             control(app, ui, d, c, true);
         }
     }
+}
+
+fn wheel_swatch(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: PhotoId, (key, label): (&'static str, &str), wheel: lightcraft_develop::Wheel) {
+    use craft::ui::contract::overlay::Trigger;
+    use craft::ui::contract::{Bind, ShowContainer as _};
+    use craft::ui::menu::{Menu, MenuItem};
+
+    let id = egui::Id::unique(("gradingColor", photo.0, key));
+    let name = crate::i18n::tr_format!("{range} Color", range = crate::i18n::tr(label));
+    let value = crate::i18n::tr_format!("Hue {hue:.0}°, saturation {sat:.0}%", hue = wheel.hue, sat = wheel.sat);
+    let glyph = WheelSwatch { color: wheel_color(wheel.hue as f32, (wheel.sat as f32 / 100.0).clamp(0.0, 1.0)) };
+    let (_, rect) = ui.allocate_space(vec2(28.0, 28.0));
+    let armed = app.ui.grading_pick_wheel(&app.session) == Some(key);
+    let shown =
+        IconButton::new(IconSpec::glyph(&glyph)).id(id).label(name.clone()).tooltip(format!("{name}\n{value}")).selected(armed).show_at(ui, rect);
+    if eye_measuring(ui) {
+        return;
+    }
+    let face = &shown.response;
+    crate::widgets::register_response("icon:gradingColor", face.rect, face);
+    let pass = ui.ctx().cumulative_pass_nr();
+    let slot = id.with("open");
+    let mut open = ui
+        .data(|data| data.get_temp::<(u64, bool)>(slot))
+        .filter(|(last, _)| *last == pass || last.checked_add(1) == Some(pass))
+        .is_some_and(|(_, open)| open);
+    if ui.is_enabled() && shown.clicked() {
+        open = !open;
+    }
+    let interactive = open && ui.is_enabled();
+    Menu::new(name).id_salt(id).tab_exits().opened_by(face, Trigger::Manual).open(Bind::bound(&mut open)).show(ui, |ui, _| {
+        if !interactive {
+            return;
+        }
+        for (preset, label, hue, sat) in COLOR_PRESETS {
+            let color = wheel_color(hue as f32, sat as f32 / 100.0);
+            let item = MenuItem::new(crate::i18n::tr(label)).id_salt(preset).swatch(color.into()).show(ui);
+            if !eye_measuring(ui) {
+                crate::widgets::register_response(format!("gradingColor:{preset}"), item.response.rect, &item.response);
+                if item.ran
+                    && let Err(error) = app.run("grading.setWheelColor", json!({"wheel": key, "hue": hue, "sat": sat}))
+                {
+                    app.toast_error(ui.ctx(), error);
+                }
+            }
+        }
+        ui.separator();
+        let eyedropper = crate::panels::detail::host::IconGlyph(Icon::Picker);
+        let pick = MenuItem::new(crate::i18n::tr("Pick Color from Photo")).icon(IconSpec::glyph(&eyedropper)).id_salt("photo").show(ui);
+        if !eye_measuring(ui) {
+            crate::widgets::register_response("gradingColor:photo", pick.response.rect, &pick.response);
+            if pick.ran {
+                app.ui.view = crate::state::ViewMode::Detail;
+                app.ui.grading_pick_target = Some((app.session.library_generation(), photo, key));
+                app.ui.tool = "gradingPicker".into();
+            }
+        }
+    });
+    ui.data_mut(|data| data.insert_temp(slot, (pass, open)));
+    ui.ctx().accesskit_node_builder(face.id, |node| {
+        node.set_value(value);
+        node.set_has_popup(egui::accesskit::HasPopup::Menu);
+        node.set_expanded(open);
+        if armed {
+            node.set_description(crate::i18n::tr("Color Grading eyedropper is active").to_string());
+        }
+    });
 }
 
 /// What the Global tab shows about its wheel, so it is noticed from the other tabs (3-Way mounts no
@@ -332,12 +438,7 @@ fn global_tab_marks(ui: &egui::Ui, tab: &egui::Response, edited: bool, hidden: b
 fn grading_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings, photo: PhotoId, i: usize, c: Pos2, rad: f32, readout: bool) {
     let t = Tokens::get(ui.ctx());
     let Some(&(key, label)) = GRADING_WHEELS.get(i) else { return };
-    let mut wh = match key {
-        "shadows" => d.grading.shadows,
-        "midtones" => d.grading.midtones,
-        "global" => d.grading.global,
-        _ => d.grading.highlights,
-    };
+    let mut wh = wheel_settings(d, key);
     let hidden = app.ui.grading_hidden_for(photo).get(i).copied().unwrap_or(false);
     let r = Rect::from_center_size(c, vec2(rad * 2.0, rad * 2.0));
     // the corners (eye, readout) count as the wheel for hovering
@@ -786,23 +887,15 @@ fn paint_wheel(p: &egui::Painter, c: Pos2, rad: f32) {
 pub(crate) fn wheel_mesh(c: Pos2, rad: f32) -> Mesh {
     const SEGMENTS: u32 = 72;
     const RINGS: u32 = 12;
-    /// Brightness (HSV value) at the centre; the rim is 1.0.
-    const CENTRE_V: f32 = 0.6;
-    let colour = |hue_deg: f32, t: f32| {
-        let rgb = lightcraft_color::perceptual::hsv_to_rgb(hue_deg, t, CENTRE_V + (1.0 - CENTRE_V) * t);
-        let u = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
-        // data: the wheel shows these hues
-        Color32::from_rgb(u(rgb[0]), u(rgb[1]), u(rgb[2]))
-    };
     let mut mesh = Mesh::default();
-    mesh.vertices.push(Vertex { pos: c, uv: Pos2::ZERO, color: colour(0.0, 0.0) });
+    mesh.vertices.push(Vertex { pos: c, uv: Pos2::ZERO, color: wheel_color(0.0, 0.0) });
     // ring k (1..=RINGS) holds SEGMENTS + 1 vertices starting at index 1 + (k - 1) * (SEGMENTS + 1)
     let row = SEGMENTS + 1;
     for k in 1..=RINGS {
         let t = k as f32 / RINGS as f32;
         for i in 0..=SEGMENTS {
             let a = i as f32 / SEGMENTS as f32 * std::f32::consts::TAU;
-            mesh.vertices.push(Vertex { pos: c + vec2(a.cos(), -a.sin()) * rad * t, uv: Pos2::ZERO, color: colour(a.to_degrees(), t) });
+            mesh.vertices.push(Vertex { pos: c + vec2(a.cos(), -a.sin()) * rad * t, uv: Pos2::ZERO, color: wheel_color(a.to_degrees(), t) });
         }
     }
     for i in 0..SEGMENTS {

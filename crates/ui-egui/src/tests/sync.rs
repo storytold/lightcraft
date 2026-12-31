@@ -730,6 +730,230 @@ fn an_agents_refused_synchronize_leaves_no_scan_to_confirm() {
     assert_eq!(in_library(&h), vec!["a.png", "b.png"], "nothing was brought in or removed");
 }
 
+/// Settings of a sidecar that the photo can't take are told in the window, next to the count that calls it read.
+#[test]
+fn a_synchronize_says_what_the_sidecars_held_that_was_left_out() {
+    use lightcraft_engine::import::{ImportWarning, ImportWarningCode};
+    let dir = Scratch::new("warnings");
+    let mut h = imported_folder(&dir, || {});
+    let photo = h.app.session.catalog.photos().find(|p| p.file_name == "a.png").unwrap().clone();
+    let path = photo.library_file().unwrap().to_string();
+    let left_out =
+        ImportWarning { path: path.clone(), code: ImportWarningCode::UnmappedXmp, profile: None, mode: None, fields: vec!["CropAngle".into()] };
+    let read = lightcraft_engine::sidecar::SidecarData { rating: Some(3), warnings: vec![left_out], ..Default::default() };
+    let worker = crate::sync::ending_run(&mut h.app, "trip", (1, 1));
+    worker.send(lightcraft_engine::sync::SyncStep::Sidecars(vec![(photo.id, path, None, Ok(read))])).unwrap();
+    drop(worker);
+    assert!(h.step_until(T, |h| h.app.sync_run.is_none()), "it ends");
+    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    assert!(toast.contains("Metadata read 1"), "{toast:?}");
+    assert!(toast.contains("CropAngle") && toast.contains("a.png"), "{toast:?}");
+}
+
+/// An app whose library's catalog can be unplugged, holding one photo `a.png` (its id and path with it).
+fn app_with_unpluggable_library(dir: &Scratch) -> (Headless, super::quit_unsaved::Unplugged, lightcraft_catalog::PhotoId, String) {
+    use lightcraft_catalog::{Op, Photo, Source};
+    let store = super::quit_unsaved::Unplugged::default();
+    let mut session = lightcraft_engine::Session::new();
+    let stores = lightcraft_engine::library::LibraryStores {
+        dir: dir.0.join("lib"),
+        catalog: Box::new(store.clone()),
+        files: Box::new(lightcraft_catalog::MemStore::new()),
+        on_disk: false,
+    };
+    session.open_library_in(stores, false).unwrap();
+    let path = dir.path("trip/a.png");
+    let id = session.catalog.alloc_photo_id();
+    let photo = Photo::new(id, Source::File { path: path.clone() }, "a.png", "PNG", 60, 40, "2026-01-01T10:00:00");
+    session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
+    let h = Headless::new(app, [1400.0, 900.0], 1.0);
+    assert!(h.app.session.unsaved().is_none());
+    (h, store, id, path)
+}
+
+/// What a worker hands over for `a.png`: a rating, and a setting of its sidecar that was left out.
+fn sidecar_step(id: lightcraft_catalog::PhotoId, path: &str) -> lightcraft_engine::sync::SyncStep {
+    use lightcraft_engine::import::{ImportWarning, ImportWarningCode};
+    let left_out =
+        ImportWarning { path: path.to_string(), code: ImportWarningCode::UnmappedXmp, profile: None, mode: None, fields: vec!["CropAngle".into()] };
+    let read = lightcraft_engine::sidecar::SidecarData { rating: Some(3), warnings: vec![left_out], ..Default::default() };
+    lightcraft_engine::sync::SyncStep::Sidecars(vec![(id, path.to_string(), None, Ok(read))])
+}
+
+fn toast_text(h: &Headless) -> String {
+    h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default()
+}
+
+/// The first change of a run that can't be saved is the last one: the window's notice of the failing save, which runs
+/// later in the same frame, leaves the message with the warnings up, and keeps what it said of them once saving works.
+#[test]
+fn a_synchronize_whose_last_batch_is_not_saved_keeps_the_sidecar_warnings_in_its_message() {
+    let dir = Scratch::new("warnings-not-saved");
+    let (mut h, store, id, path) = app_with_unpluggable_library(&dir);
+    store.unplug();
+    let worker = crate::sync::ending_run(&mut h.app, "trip", (1, 1));
+    worker.send(sidecar_step(id, &path)).unwrap();
+    drop(worker);
+    assert!(h.step_until(T, |h| h.app.sync_run.is_none()), "it ends");
+    // (`step_until` ran the frame that ended the run to its end: its `save_status` had its say)
+    assert!(h.app.session.unsaved().is_some());
+    let toast = toast_text(&h);
+    assert!(toast.contains("Not saved") && toast.contains("drive unplugged"), "{toast:?}");
+    assert!(toast.contains("Metadata read 1") && toast.contains("CropAngle") && toast.contains("a.png"), "{toast:?}");
+    assert!(!toast.contains("1 change saved in memory"), "the window's own notice of the save did not replace it: {toast:?}");
+    // once saving works again, the message goes on with what is not about saving
+    store.plug();
+    assert!(h.step_until(T, |h| h.app.session.unsaved().is_none()), "saving works again");
+    h.step(); // (the window's notice of it comes in the frame after the save)
+    let toast = toast_text(&h);
+    assert!(toast.contains("Metadata read 1") && toast.contains("CropAngle"), "{toast:?}");
+    assert!(!toast.contains("Not saved") && !toast.contains("Library saved"), "{toast:?}");
+}
+
+/// A batch could not be saved while the run went on, and saving works again `frames_after` frames before the run ends:
+/// the message says what the run did and left out, not that it was not saved.
+fn the_toast_of_a_run_saved_again_before_its_end(tag: &str, frames_after: usize) -> String {
+    let dir = Scratch::new(tag);
+    let (mut h, store, id, path) = app_with_unpluggable_library(&dir);
+    store.unplug();
+    // the run is still going when the first batch fails to save: the window's notice of it comes
+    let worker = crate::sync::ending_run(&mut h.app, "trip", (1, 1));
+    worker.send(sidecar_step(id, &path)).unwrap();
+    assert!(h.step_until(T, |h| h.app.session.unsaved().is_some() && h.app.ui.unsaved_seen), "the save failed");
+    assert!(h.app.sync_run.is_some(), "the run goes on");
+    store.plug();
+    assert!(h.step_until(T, |h| h.app.session.unsaved().is_none()), "saving works again");
+    // (the window's notice of it, "Library saved", comes in the frame after the save)
+    for _ in 0..frames_after {
+        h.step();
+    }
+    assert!(h.app.sync_run.is_some(), "the run goes on");
+    drop(worker);
+    assert!(h.step_until(T, |h| h.app.sync_run.is_none()), "it ends");
+    h.step();
+    h.step();
+    toast_text(&h)
+}
+
+#[test]
+fn a_synchronize_saved_again_by_its_end_does_not_say_it_was_not_saved() {
+    for (tag, frames_after) in [("warnings-saved-again", 0), ("warnings-saved-again-later", 4)] {
+        let toast = the_toast_of_a_run_saved_again_before_its_end(tag, frames_after);
+        assert!(toast.contains("Metadata read 1") && toast.contains("CropAngle"), "{frames_after} frames: {toast:?}");
+        assert!(!toast.contains("Not saved") && !toast.contains("Library saved"), "{frames_after} frames: {toast:?}");
+    }
+}
+
+/// The log's own thread takes the last records and says only after the run's message came up that it can't write them:
+/// the message takes that in and keeps the warnings, also once saving works again.
+#[test]
+fn a_save_that_fails_after_a_synchronize_ended_leaves_its_warnings_up() {
+    let dir = Scratch::new("warnings-late-failure");
+    let (mut h, store, id, path) = app_with_unpluggable_library(&dir);
+    let worker = crate::sync::ending_run(&mut h.app, "trip", (1, 1));
+    worker.send(sidecar_step(id, &path)).unwrap();
+    drop(worker);
+    assert!(h.step_until(T, |h| h.app.sync_run.is_none()), "it ends");
+    assert!(h.app.session.unsaved().is_none(), "saved so far");
+    let warned = |toast: &str| toast.contains("Metadata read 1") && toast.contains("CropAngle") && toast.contains("a.png");
+    store.unplug_with_records_held();
+    assert!(h.step_until(T, |h| h.app.session.unsaved().is_some() && h.app.ui.unsaved_seen), "the save failed");
+    let toast = toast_text(&h);
+    assert!(warned(&toast) && toast.contains("not written to disk") && toast.contains("drive unplugged"), "{toast:?}");
+    store.plug();
+    assert!(h.step_until(T, |h| h.app.session.unsaved().is_none() && !h.app.ui.unsaved_seen), "saving works again");
+    let toast = toast_text(&h);
+    assert!(warned(&toast) && !toast.contains("not written to disk") && !toast.contains("Library saved"), "{toast:?}");
+}
+
+/// The log's own thread fails to write while the run goes on, and the window's notice of it is up already: the run's
+/// message, which takes its place, says so too.
+#[test]
+fn a_synchronize_that_ends_while_a_save_fails_says_so() {
+    let dir = Scratch::new("ends-while-failing");
+    let (mut h, store, id, path) = app_with_unpluggable_library(&dir);
+    let worker = crate::sync::ending_run(&mut h.app, "trip", (1, 1));
+    worker.send(sidecar_step(id, &path)).unwrap();
+    assert!(h.step_until(T, |h| h.app.session.catalog.photo(id).unwrap().rating == 3), "it is in the library");
+    assert!(h.app.session.unsaved().is_none(), "saved so far");
+    store.unplug_with_records_held();
+    assert!(h.step_until(T, |h| h.app.ui.unsaved_seen), "the window's notice came");
+    drop(worker);
+    assert!(h.step_until(T, |h| h.app.sync_run.is_none()), "it ends");
+    assert!(h.app.session.unsaved().is_some(), "still not saved");
+    let toast = toast_text(&h);
+    assert!(toast.contains("Not saved") && toast.contains("drive unplugged") && toast.contains("CropAngle"), "{toast:?}");
+}
+
+/// A settings file that can't be written is not a photo that wasn't saved: the window told of it when it came up, and the
+/// run's message, with all its photos on disk, has the counts and the warnings without "Not saved".
+#[test]
+fn a_synchronize_does_not_say_not_saved_when_only_a_settings_file_cannot_be_written() {
+    use lightcraft_catalog::{Op, Photo, Source};
+    let dir = Scratch::new("settings-not-saved");
+    let files = super::quit_unsaved::Unplugged::default();
+    let mut session = lightcraft_engine::Session::new();
+    let stores = lightcraft_engine::library::LibraryStores {
+        dir: dir.0.join("lib"),
+        catalog: Box::new(lightcraft_catalog::MemStore::new()),
+        files: Box::new(files.clone()),
+        on_disk: false,
+    };
+    session.open_library_in(stores, false).unwrap();
+    let path = dir.path("trip/a.png");
+    let id = session.catalog.alloc_photo_id();
+    let photo = Photo::new(id, Source::File { path: path.clone() }, "a.png", "PNG", 60, 40, "2026-01-01T10:00:00");
+    session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+    // presets.json can't be written: unsaved, and the window says so once
+    files.unplug();
+    h.app.run("library.select", json!({"ids": [id], "active": id})).unwrap();
+    h.app.run("preset.create", json!({"name": "Mine"})).unwrap();
+    assert!(h.step_until(T, |h| h.app.session.unsaved().is_some() && h.app.ui.unsaved_seen), "the window's notice came");
+    assert!(h.app.session.unsaved_catalog().is_none(), "the catalog is saved");
+    let worker = crate::sync::ending_run(&mut h.app, "trip", (1, 1));
+    worker.send(sidecar_step(id, &path)).unwrap();
+    drop(worker);
+    assert!(h.step_until(T, |h| h.app.sync_run.is_none()), "it ends");
+    assert!(h.app.session.unsaved().is_some(), "the preset is still not saved");
+    let toast = toast_text(&h);
+    assert!(toast.contains("Metadata read 1") && toast.contains("CropAngle") && toast.contains("a.png"), "{toast:?}");
+    assert!(!toast.contains("Not saved"), "{toast:?}");
+}
+
+/// An agent is answered once, so a save that failed on the way stays in its answer: the retry may not be on disk yet.
+#[test]
+fn an_agents_synchronize_tells_of_a_failed_save_that_was_retried() {
+    let dir = Scratch::new("agent-retried");
+    let (mut h, store, id, path) = app_with_unpluggable_library(&dir);
+    let worker = crate::sync::ending_run(&mut h.app, "trip", (1, 1));
+    let (reply, answer) = std::sync::mpsc::channel();
+    crate::sync::answer_when_done(&mut h.app, crate::sync::Asked { params: json!({}), reply });
+    store.unplug();
+    worker.send(sidecar_step(id, &path)).unwrap();
+    assert!(h.step_until(T, |h| h.app.session.unsaved().is_some()), "the save failed");
+    store.plug();
+    assert!(h.step_until(T, |h| h.app.session.unsaved().is_none()), "it was retried");
+    drop(worker);
+    let r = answered(&mut h, &answer);
+    assert!(r["ok"] == false && r["error"].to_string().contains("drive unplugged"), "{r}");
+}
+
+/// A step that ended in an error of its own is no failed save: the run says so although nothing is left unsaved.
+#[test]
+fn a_synchronize_whose_commit_failed_never_reports_success() {
+    let dir = Scratch::new("commit-failed");
+    let (mut h, _, id, path) = app_with_unpluggable_library(&dir);
+    let failure = lightcraft_engine::EngineError::Other("the batch broke".into());
+    let r = answer_to_run(&mut h, |app| crate::sync::step_ended_in(app, &failure), sidecar_step(id, &path));
+    assert!(h.app.session.unsaved().is_none(), "nothing is left unsaved");
+    assert!(r["ok"] == false && r["error"].to_string().contains("the batch broke"), "{r}");
+    let toast = toast_text(&h);
+    assert!(toast.contains("the batch broke") && toast.contains("CropAngle"), "{toast:?}");
+}
+
 /// The answer an agent gets for a run whose worker hands over `step` and ends with one of two pieces of work done, with
 /// `before` done to the app first.
 fn answer_to_run(h: &mut Headless, before: impl FnOnce(&mut LightcraftApp), step: lightcraft_engine::sync::SyncStep) -> serde_json::Value {
@@ -991,6 +1215,100 @@ fn a_local_folders_menu_finds_the_missing_photos_moved_into_it() {
         })
         .collect();
     assert!(files.iter().all(|f| std::path::Path::new(f).starts_with(&moved)), "every photo is relinked there: {files:?}");
+}
+
+/// The folder is looked for on the search's thread, not at the click: on a
+/// share that doesn't answer, that look would freeze the window.
+#[test]
+fn find_missing_photos_here_looks_for_a_folder_that_is_gone_off_the_ui_thread() {
+    let dir = Scratch::new("find-here-gone");
+    let mut h = changed_folder(&dir);
+    let gone = dir.0.join("gone");
+    std::fs::create_dir_all(&gone).unwrap();
+    let path = gone.to_string_lossy().to_string();
+    let r = h.request("engine.execute", json!({"command": "local.addRoot", "params": {"path": path}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    open_local_menu(&mut h, &path);
+    std::fs::remove_dir(&gone).unwrap();
+    let r = h.request("ui.clickWidget", json!({"id": "folderFindMissingHere"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(h.step_until(T, |h| h.app.ui.last_find_missing_result.is_some()), "the click started no search");
+    let r = h.app.ui.last_find_missing_result.clone();
+    assert_eq!(r, Some(Err("This folder is not on disk".to_string())));
+    let toast = h.app.ui.toast.as_ref().map(|(t, _, _)| t.clone());
+    assert_eq!(toast.as_deref(), Some("This folder is not on disk"));
+}
+
+/// Gives a folder its permissions back when dropped, also when an assertion fails (a
+/// folder left at mode 000 can't be removed).
+#[cfg(unix)]
+struct Unlock(std::path::PathBuf);
+
+#[cfg(unix)]
+impl Drop for Unlock {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+    }
+}
+
+/// A search that couldn't see a subfolder says so with what it found.
+#[cfg(unix)]
+#[test]
+fn find_missing_photos_says_when_part_of_the_folder_couldnt_be_searched() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Scratch::new("find-part-locked");
+    let mut h = changed_folder(&dir);
+    let locked = dir.0.join("elsewhere/locked");
+    std::fs::create_dir_all(&locked).unwrap();
+    let p = json!({"command": "file.findMissing", "params": {"folder": dir.path("elsewhere"), "wait": true}});
+    let said = |h: &mut Headless| {
+        let r = h.request("engine.execute", p.clone(), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.app.ui.toast.as_ref().map(|(t, _, _)| t.clone()).unwrap_or_default().contains("Part of the folder couldn't be searched")
+    };
+    assert!(!said(&mut h), "all of it was searched");
+    let _unlock = Unlock(locked.clone());
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&locked).is_ok() {
+        lightcraft_testkit::skip!(System, "a folder with no permissions can still be read (running as root)");
+        return;
+    }
+    assert!(said(&mut h));
+}
+
+/// A look that fails without saying the folder is gone (here a parent folder it may not read, or the folder itself; a
+/// share that timed out is the same) isn't "not on disk", nor a search that found nothing.
+#[cfg(unix)]
+#[test]
+fn find_missing_photos_here_says_when_the_folder_couldnt_be_checked() {
+    use std::os::unix::fs::PermissionsExt;
+    for lock_parent in [true, false] {
+        let dir = Scratch::new("find-here-locked");
+        let mut h = changed_folder(&dir);
+        let parent = dir.0.join("locked");
+        let inside = parent.join("inside");
+        std::fs::create_dir_all(&inside).unwrap();
+        let path = inside.to_string_lossy().to_string();
+        let r = h.request("engine.execute", json!({"command": "local.addRoot", "params": {"path": path}}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        open_local_menu(&mut h, &path);
+        let locked = if lock_parent { &parent } else { &inside };
+        let _unlock = Unlock(locked.clone());
+        std::fs::set_permissions(locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&inside).is_ok() {
+            // running as root (some CI containers): the mode bits don't stop it
+            lightcraft_testkit::skip!(System, "a folder with no permissions can still be read (running as root)");
+            return;
+        }
+        let r = h.request("ui.clickWidget", json!({"id": "folderFindMissingHere"}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        assert!(h.step_until(T, |h| h.app.ui.last_find_missing_result.is_some()), "the click started no search");
+        let toast = h.app.ui.toast.as_ref().map(|(t, _, _)| t.clone()).unwrap_or_default();
+        assert!(toast.starts_with("This folder couldn't be checked:"), "{lock_parent}: {toast}");
+    }
 }
 
 #[test]

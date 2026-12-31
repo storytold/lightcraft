@@ -16,6 +16,9 @@
 //! `<name>.xmp.bak-<time>` (never overwritten), then replaced. Writes are atomic (temp file,
 //! fsync, rename).
 //!
+//! **Older versions** read `lc:settings` without the fields they don't know and replace it on their next save. A
+//! mask's local Curve is therefore also written where they keep it ([`mask_curves`]) and read back from there.
+//!
 //! **Shared names** (Stem naming): `IMG_0001.CR3` and `IMG_0001.JPG` would share `IMG_0001.xmp`.
 //! When two catalogued files map to one stem sidecar, it belongs to one of them (a raw first, then
 //! the first by file name — [`Session::sidecar_naming`]); the others use `<file>.xmp`
@@ -44,6 +47,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{EngineError, Result, Session};
+
+mod mask_curves;
 
 /// Sidecar file naming.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,7 +164,8 @@ fn xmp_cases(p: PathBuf) -> [PathBuf; 3] {
 
 /// A photo's packet as [`Session::read_sidecar_packet`] read it, to be merged by [`Session::sidecar_packet_op`].
 pub(crate) struct PacketRead {
-    packet: String,
+    /// Its text, for parsing it again for a reloaded photo; `None` once that is ruled out ([`Self::drop_spent_text`]).
+    packet: Option<String>,
     from: PathBuf,
     orig: String,
     /// The packet parsed for the photo as it was read, with the file's orientation where the regions need it
@@ -179,6 +185,25 @@ impl PacketRead {
     pub(crate) fn needs_frame(&self) -> bool {
         self.first.needs_frame()
     }
+
+    /// Let go of the XMP text the read no longer needs: the file's embedded packet in `probe`, which
+    /// [`Session::sidecar_packet_op`] never reads, and the packet's own unless `probe` found another file than `photo`
+    /// has, which reloads it ([`Session::sidecar_op_reloading`]). For a caller that keeps many reads: a padded packet
+    /// can take a megabyte.
+    pub(crate) fn drop_spent_text(&mut self, photo: &Photo, probe: &mut OriginalProbe) {
+        for info in [&mut probe.full, &mut probe.frame].into_iter().flatten() {
+            info.xmp = None;
+        }
+        if probe.full.as_ref().is_none_or(|info| !content_changed(photo, info)) {
+            self.packet = None;
+        }
+    }
+
+    /// Whether it still has the packet's text.
+    #[cfg(test)]
+    pub(crate) fn has_text(&self) -> bool {
+        self.packet.is_some()
+    }
 }
 
 /// What a probe of a photo's original found, to place a sidecar's crop or saved Upright by. Neither: there is
@@ -192,6 +217,12 @@ pub(crate) struct OriginalProbe {
 }
 
 impl OriginalProbe {
+    /// Whether it still has the file's embedded XMP text.
+    #[cfg(test)]
+    pub(crate) fn has_text(&self) -> bool {
+        [&self.full, &self.frame].into_iter().flatten().any(|info| info.xmp.is_some())
+    }
+
     /// The whole file at `path`, read and hashed through `full` (nothing without one, or when it can't be read): what an
     /// explicit reread looks at, whether or not the packet has a crop, since the file may have changed.
     pub(crate) fn whole(path: &str, full: Option<&crate::media::FileProbe>) -> Self {
@@ -435,7 +466,10 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
     let full =
         d.lc_settings.as_deref().and_then(|j| serde_json::from_str::<Value>(j).ok()).and_then(|v| DevelopSettings::from_untrusted_json(&v).ok());
     out.develop = match full {
-        Some(s) => Some(DevelopPatch::Full(Box::new(s))),
+        Some(mut s) => {
+            out.warnings.extend(mask_curves::restore(&mut s, &d.properties));
+            Some(DevelopPatch::Full(Box::new(s)))
+        }
         None if crate::crs::has_adjustments(&d.properties) => {
             let (partial, unmapped) = crate::crs::to_partial_report(&d.properties, Some(&d.values), target, crate::crs_masks::DEFAULT_ASPECT);
             // Lightroom's default profiles are named by nearly every sidecar; our own starting look stands
@@ -1338,7 +1372,7 @@ pub fn sidecar_packet_with(
             lc.push((key, value.as_str()));
         }
     }
-    lightcraft_meta::write_xmp_lc(&meta, &lc)
+    mask_curves::with_copy(lightcraft_meta::write_xmp_lc(&meta, &lc), &p.develop)
 }
 
 /// `packet` (a fresh sidecar packet from [`sidecar_packet_with`]) with `look` (a
@@ -1360,16 +1394,21 @@ pub fn with_look(packet: String, look: Option<&Value>) -> String {
         .map(|g| format!(r#"<crs:Group><rdf:Alt><rdf:li xml:lang="x-default">{}</rdf:li></rdf:Alt></crs:Group>"#, esc(g)))
         .unwrap_or_default();
     let element = format!("\n   <crs:Look><rdf:Description {attrs}>{group}</rdf:Description></crs:Look>");
-    // into the first description (the one a merge takes the photo's properties from), declaring the namespace
+    with_property(packet, "crs", lightcraft_meta::CRS_NS, &element)
+}
+
+/// `packet` with `element`, a property in the namespace `uri` written with `prefix`, in its first description (the one a
+/// merge takes the photo's properties from), which declares the namespace.
+fn with_property(packet: String, prefix: &str, uri: &str, element: &str) -> String {
     let Some(start) = packet.find("<rdf:Description") else { return packet };
     let Some(close) = packet.get(start..).and_then(|t| t.find('>')).map(|i| start + i) else { return packet };
     let self_closing = packet.get(..close).is_some_and(|h| h.ends_with('/'));
     let head_end = if self_closing { close - 1 } else { close };
     let (Some(head), Some(tail)) = (packet.get(..head_end), packet.get(close + 1..)) else { return packet };
-    let ns = if head.get(start..).is_some_and(|t| t.contains("xmlns:crs=")) {
+    let ns = if head.get(start..).is_some_and(|t| t.contains(&format!("xmlns:{prefix}="))) {
         String::new()
     } else {
-        format!("\n    xmlns:crs=\"{}\"", lightcraft_meta::CRS_NS)
+        format!("\n    xmlns:{prefix}=\"{uri}\"")
     };
     if self_closing { format!("{head}{ns}>{element}\n  </rdf:Description>{tail}") } else { format!("{head}{ns}>{element}{tail}") }
 }
@@ -1396,6 +1435,7 @@ pub const OWNED: &[&str] = &[
     "xmpRights:UsageTerms",
     "xmpRights:WebStatement",
     "lc:*",
+    mask_curves::PROPERTY,
 ];
 
 /// Properties replaced only when LightCraft has a value (capture time; GPS, which a sidecar
@@ -1658,7 +1698,7 @@ pub(crate) fn acquire_packet(
     let Some(orig) = file_path(p) else { return Ok(None) };
     let Some((packet, from)) = read_packet(orig, p.kind, lookup)? else { return Ok(None) };
     let first = parse_packet(p, &packet, &from, orig, region_frame)?.with_file_orientation(orig);
-    Ok(Some(PacketRead { packet, from, orig: orig.to_string(), first, region_frame }))
+    Ok(Some(PacketRead { packet: Some(packet), from, orig: orig.to_string(), first, region_frame }))
 }
 
 /// `packet` (from `from`) parsed for `photo`, whose original is `orig`.
@@ -2281,7 +2321,8 @@ impl Session {
             // (the packet is parsed again for the reloaded photo; the orientation the file states was read with the
             // packet, and stays what it was)
             let mut sc = if changed {
-                parse_packet(base, &packet, &from, &orig, region_frame).map_err(EngineError::Other)?.with_orientation_of(&first)
+                let packet = packet.as_deref().ok_or_else(|| EngineError::Other(format!("{orig}: the file changed: read it again")))?;
+                parse_packet(base, packet, &from, &orig, region_frame).map_err(EngineError::Other)?.with_orientation_of(&first)
             } else {
                 first
             };

@@ -107,9 +107,9 @@ fn srgb_linear(v: f32) -> f32 {
     return pow((v + 0.055) / 1.055, 2.4);
 }
 
-// Above SDR white (an HDR render) the curves continue with slope 1 from their end point.
-fn curve(ch: u32, x: f32) -> f32 {
-    let o = pu(F_CURVE_OFF) + ch * CURVE_N;
+// The curve table at `o` in `aux` (`Lut1::eval`). Above SDR white (an HDR render) a curve
+// continues with slope 1 from its end point.
+fn curve_at(o: u32, x: f32) -> f32 {
     let f = clamp(x, 0.0, 1.0) * f32(CURVE_N - 1u);
     let i = min(u32(f), CURVE_N - 2u);
     let t = f - f32(i);
@@ -118,6 +118,23 @@ fn curve(ch: u32, x: f32) -> f32 {
         return v + (x - 1.0);
     }
     return v;
+}
+
+fn curve(ch: u32, x: f32) -> f32 {
+    return curve_at(pu(F_CURVE_OFF) + ch * CURVE_N, x);
+}
+
+// Channel `ch` of mask `m`'s local Curve (of `nm` masks) on the encoded value `v`, `a` of the way
+// (`finish::apply_local_curve`): a channel without a table keeps its value, one with a table starts
+// from the range the table covers (an SDR render's 0..1).
+fn local_curve(m: u32, ch: u32, v: f32, a: f32, nm: u32) -> f32 {
+    let slots = pu(F_LCURVE_OFF);
+    let slot = aux[slots + m * 3u + ch];
+    if (slot < 0.0) {
+        return v;
+    }
+    let from_v = select(clamp(v, 0.0, 1.0), max(v, 0.0), pf(F_PEAK) > 1.0);
+    return from_v + (curve_at(slots + (nm * 3u) + u32(slot) * CURVE_N, from_v) - from_v) * a;
 }
 
 // Process V4's calibrated Contrast, Blacks (`lightcraft_pipeline::light_v3`): operator `k`'s
@@ -938,6 +955,141 @@ fn lut_hold(c: vec3<f32>) -> vec3<f32> {
     return out;
 }
 
+// (`color_table::TableTransfer::encode`) linear -> encoded, odd-symmetric and unbounded
+// (1 sRGB, 2 gamma 1.8, 3 gamma 2.2 = 563/256, 4 Rec.2020).
+fn lut_trc_enc(v: f32) -> f32 {
+    let a = abs(v);
+    let trc = pu(F_LUT_TRC);
+    var e = a;
+    if (trc == 1u) {
+        e = srgb_exact(a);
+    } else if (trc == 2u) {
+        if (a > 0.0) {
+            e = pow(a, 1.0 / 1.8);
+        }
+    } else if (trc == 3u) {
+        if (a > 0.0) {
+            e = pow(a, 256.0 / 563.0);
+        }
+    } else if (trc == 4u) {
+        if (a < 0.018) {
+            e = 4.5 * a;
+        } else {
+            e = 1.099 * pow(a, 0.45) - 0.099;
+        }
+    }
+    return sign(v) * e;
+}
+
+// (`color_table::TableTransfer::decode`) encoded -> linear, odd-symmetric and unbounded (inverse of `lut_trc_enc`).
+fn lut_trc_dec(e: f32) -> f32 {
+    let a = abs(e);
+    let trc = pu(F_LUT_TRC);
+    var v = a;
+    if (trc == 1u) {
+        v = srgb_linear(a);
+    } else if (trc == 2u) {
+        if (a > 0.0) {
+            v = pow(a, 1.8);
+        }
+    } else if (trc == 3u) {
+        if (a > 0.0) {
+            v = pow(a, 563.0 / 256.0);
+        }
+    } else if (trc == 4u) {
+        if (a < 0.081) {
+            v = a / 4.5;
+        } else {
+            v = pow((a + 0.099) / 1.099, 1.0 / 0.45);
+        }
+    }
+    return sign(e) * v;
+}
+
+// (`color_table::ExtendSpace::apply`) an HDR render's Extend colour table applied directly in its own space and
+// encoding so the excess outside 0-1 is carried over in the table's curve, never in the output encoding.
+fn lut_extend(e: vec3<f32>) -> vec3<f32> {
+    let lin = vec3<f32>(
+        sign(e.x) * srgb_linear(abs(e.x)),
+        sign(e.y) * srgb_linear(abs(e.y)),
+        sign(e.z) * srgb_linear(abs(e.z)),
+    );
+    let t0 = mul3(mat_at(F_LUT_INTO), lin);
+    let t = vec3<f32>(lut_trc_enc(t0.x), lut_trc_enc(t0.y), lut_trc_enc(t0.z));
+    // a non-finite channel (`abs(t) <= 3.4e38` is false for it, and for NaN) is looked up as 0, carries no excess
+    // (it starts from the clamped value) and a non-finite result is held to 0 before the back matrix, as the CPU does
+    let fin = abs(t) <= vec3<f32>(3.4e38);
+    let cl = select(vec3<f32>(0.0), clamp(t, vec3<f32>(0.0), vec3<f32>(1.0)), fin);
+    let m = lut_apply(cl);
+    let out_t = select(cl, t, fin) + (m - cl) * pf(F_LUT_AMT);
+    let dec = vec3<f32>(lut_trc_dec(out_t.x), lut_trc_dec(out_t.y), lut_trc_dec(out_t.z));
+    let out_lin = mul3(mat_at(F_LUT_BACK), select(vec3<f32>(0.0), dec, abs(dec) <= vec3<f32>(3.4e38)));
+    return vec3<f32>(
+        sign(out_lin.x) * srgb_exact(abs(out_lin.x)),
+        sign(out_lin.y) * srgb_exact(abs(out_lin.y)),
+        sign(out_lin.z) * srgb_exact(abs(out_lin.z)),
+    );
+}
+
+// The sRGB curve, odd-symmetric: encoded -> linear and back.
+fn srgb_linear_odd(e: vec3<f32>) -> vec3<f32> {
+    return sign(e) * vec3<f32>(srgb_linear(abs(e.x)), srgb_linear(abs(e.y)), srgb_linear(abs(e.z)));
+}
+
+fn srgb_exact_odd(v: vec3<f32>) -> vec3<f32> {
+    return sign(v) * vec3<f32>(srgb_exact(abs(v.x)), srgb_exact(abs(v.y)), srgb_exact(abs(v.z)));
+}
+
+// (`color_table::ContinueSpace::apply`) a `.cube` LUT in a render whose output isn't sRGB and that doesn't bake it (HDR,
+// or one the bake couldn't give as sRGB does, `color_table::cube_is_baked`): read as sRGB, with what lies above SDR
+// white carried over there. A colour outside sRGB gets what the colour an sRGB render maps it to gets, and the rest as
+// far as the LUT keeps the colour (`color_table::continued`).
+fn lut_continue(e0: vec3<f32>) -> vec3<f32> {
+    let into = mat_at(F_LUT_INTO);
+    let peak = pf(F_PEAK);
+    let hdr = peak > 1.0;
+    let top = select(1.0, srgb_exact(peak), hdr);
+    let amount = pf(F_LUT_AMT);
+    let e = select(vec3<f32>(0.0), e0, abs(e0) <= vec3<f32>(3.4e38));
+    let held = clamp(e, vec3<f32>(0.0), vec3<f32>(top));
+    let c = srgb_exact_odd(mul3(into, srgb_linear_odd(held)));
+    let outside = any(c < vec3<f32>(0.0)) || any(c > vec3<f32>(top));
+    var near = c;
+    if (outside) {
+        let lin = srgb_linear_odd(c);
+        let luma = vec3<f32>(0.2126, 0.7152, 0.0722);
+        let mapped = gamut_apply(lin, luma, gamut_scale(lin, luma, peak), peak);
+        near = clamp(srgb_exact_odd(mapped), vec3<f32>(0.0), vec3<f32>(top));
+    }
+    let shown = min(near, vec3<f32>(1.0));
+    let m = lut_apply(shown) + (near - shown);
+    // what grain takes below black or past the peak isn't a colour for the LUT: in HDR all of it is carried over, in
+    // SDR what the Amount leaves of it
+    var grain = vec3<f32>(0.0);
+    if (any(held != e)) {
+        let carried = select(1.0 - amount, 1.0, hdr);
+        grain = (srgb_exact_odd(mul3(into, srgb_linear_odd(e))) - c) * carried;
+    }
+    // (cut to what sRGB shows, 0 to SDR white or the render's peak, before it goes to another space: with the grain, as
+    // an sRGB render cuts the sum)
+    var out = clamp(near + (m - near) * amount + grain, vec3<f32>(0.0), vec3<f32>(top));
+    if (outside) {
+        let hue_m = m - (m.x + m.y + m.z) / 3.0;
+        let hue_near = near - (near.x + near.y + near.z) / 3.0;
+        let before = dot(hue_near, hue_near);
+        // (a LUT that leaves the colour as it is keeps all of it, however little chroma it has; a colour with no chroma
+        // has no hue to keep: the CPU's `UNCHANGED` and `NO_CHROMA`)
+        var kept = 0.0;
+        if (all(abs(m - near) <= vec3<f32>(1e-6))) {
+            kept = 1.0;
+        } else if (before > 1e-20) {
+            kept = clamp(dot(hue_m, hue_near) / before, 0.0, 1.0);
+        }
+        out += (c - near) * max(1.0 + (kept - 1.0) * amount, 0.0);
+    }
+    return srgb_exact_odd(mul3(mat_at(F_LUT_BACK), srgb_linear_odd(out)));
+}
+
 const BAYER_8X8 = array<f32, 64>(
      0.0, 32.0,  8.0, 40.0,  2.0, 34.0, 10.0, 42.0,
     48.0, 16.0, 56.0, 24.0, 50.0, 18.0, 58.0, 26.0,
@@ -1175,8 +1327,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // --- local (mask) contributions
     var lt: array<f32, MASK_SUMS>;
     var tint_on = false;
-    var tint_dir = vec2<f32>(0.0, 0.0);
-    var tint_amt = 0.0;
+    let blend_mask_colours = pu(F_BLEND_MASK_COLOURS) != 0u;
+    var tint = vec2<f32>(0.0, 0.0);
+    var tint_longest = 0.0;
     let nm = pu(F_NMASK);
     for (var m = 0u; m < nm; m++) {
         let a = masks[m * n + i];
@@ -1189,8 +1342,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         if (aux[t + MASK_SUMS] > 0.0) {
             tint_on = true;
-            tint_dir = vec2<f32>(aux[t + MASK_SUMS + 1u], aux[t + MASK_SUMS + 2u]);
-            tint_amt = a * aux[t + MASK_SUMS + 3u];
+            let amount = a * aux[t + MASK_SUMS + 3u];
+            let shift = vec2<f32>(aux[t + MASK_SUMS + 1u], aux[t + MASK_SUMS + 2u]) * 0.08 * amount;
+            if (blend_mask_colours) {
+                tint_longest = max(tint_longest, length(shift));
+                tint += shift;
+            } else {
+                tint = shift;
+            }
+        }
+    }
+    if (blend_mask_colours && tint_on) {
+        let tint_len = length(tint);
+        if (tint_len > tint_longest) {
+            tint *= tint_longest / tint_len;
         }
     }
     let l_exp = lt[0];
@@ -1389,7 +1554,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     d = color_ops(d, lt[11], lt[12]);
     if (tint_on) {
         let lab = oklab(d);
-        d = oklab_inv(vec3<f32>(lab.x, lab.y + tint_dir.x * 0.08 * tint_amt, lab.z + tint_dir.y * 0.08 * tint_amt));
+        d = oklab_inv(vec3<f32>(lab.x, lab.y + tint.x, lab.z + tint.y));
     }
 
     // --- the masks' own Point Color, in mask order, each weighted by its alpha
@@ -1399,15 +1564,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // --- vignette (display linear, post-crop)
     if (pu(F_VIG) != 0u) {
-        // the vignette belongs to the whole output frame, not to the window being drawn
-        let fw = pf(F_VIG_VIEW + 2u);
-        let fh = pf(F_VIG_VIEW + 3u);
+        // the vignette belongs to its frame (the whole output, or the crop), not to the pixels drawn
+        let fw = pf(F_VIG_SIZE);
+        let fh = pf(F_VIG_SIZE + 1u);
         let aspect = fw / fh;
         let amount = pf(F_VIG_AMOUNT);
         let mixa = pf(F_VIG_ASPECT_MIX);
         let power = pf(F_VIG_POWER);
-        let u = (pf(F_VIG_VIEW) + f32(x) + 0.5) / fw * 2.0 - 1.0;
-        let vv = (pf(F_VIG_VIEW + 1u) + f32(y) + 0.5) / fh * 2.0 - 1.0;
+        let px = f32(x) + 0.5;
+        let py = f32(y) + 0.5;
+        let u = (pf(F_VIG_AFF) * px + pf(F_VIG_AFF + 2u) * py + pf(F_VIG_AFF + 4u)) / fw * 2.0 - 1.0;
+        let vv = (pf(F_VIG_AFF + 1u) * px + pf(F_VIG_AFF + 3u) * py + pf(F_VIG_AFF + 5u)) / fh * 2.0 - 1.0;
         let sx = 1.0 + (aspect - 1.0) * mixa;
         let sy = 1.0 + (1.0 / aspect - 1.0) * mixa;
         let ax = abs(u * max(sx, 1.0) / max(sx, sy));
@@ -1487,6 +1654,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             e = refine_saturation(e0, e, rs);
         }
     }
+    // --- the masks' local Curves, in mask order, each weighted by its mask (`finish::apply_local_curves`)
+    if (pu(F_LCURVES) != 0u) {
+        for (var m = 0u; m < nm; m++) {
+            let a = masks[m * n + i];
+            if (a > 0.0) {
+                e = vec3<f32>(local_curve(m, 0u, e.x, a, nm), local_curve(m, 1u, e.y, a, nm), local_curve(m, 2u, e.z, a, nm));
+            }
+        }
+    }
     // 1 with the photo's own Amount; with local grain the per-pixel amount (the model is at Amount 100)
     let grain_scale = select(1.0, clamp(pf(F_GRAIN_BASE) + lt[17], 0.0, 1.0), pu(F_GRAIN_LOCAL) != 0u);
     if (pu(F_GRAIN) != 0u && grain_scale > 0.0) {
@@ -1512,6 +1688,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     if (pu(F_LUT) != 0u) {
         let clips = hdr && pu(F_LUT_CLIP) != 0u;
+        let extend_lut = hdr && pu(F_LUT_EXTEND) != 0u;
         // (`lut_hdr` in finish.rs) a colour table that clips to its space is baked over that space
         // past SDR white and below 0: the colour is held to the table's space (`lut_hold`), which lies within the
         // bake's domain, never to the output's 0-1 first
@@ -1519,20 +1696,26 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let hi = select(vec3<f32>(1.0), max(vec3<f32>(pf(F_LUT_MAX), pf(F_LUT_MAX + 1u), pf(F_LUT_MAX + 2u)), lo), clips);
         // (a branch, not `select`: `select` evaluates both sides, so every pixel would pay for `lut_hold` whenever a
         // table is on, SDR and tables that don't clip included)
-        var held = e;
-        if (clips) {
-            held = lut_hold(e);
-        }
-        let lc = clamp(held, lo, hi);
-        let two = clips && (any(hi > vec3<f32>(1.0)) || any(lo < vec3<f32>(0.0)));
-        let m = lut_apply(select(lc, lut_hdr_axis(lc, lo, hi), two));
-        if (hdr) {
-            // the LUT sees SDR values; the part above SDR white is carried over, except through a
-            // colour table that clips to its space (its result is all there is)
-            let base = select(e, lc, clips);
-            e = base + (m - lc) * pf(F_LUT_AMT);
+        if (extend_lut) {
+            e = lut_extend(e);
+        } else if (pu(F_LUT_CONTINUE) != 0u) {
+            e = lut_continue(e);
         } else {
-            e = e + (m - e) * pf(F_LUT_AMT);
+            var held = e;
+            if (clips) {
+                held = lut_hold(e);
+            }
+            let lc = clamp(held, lo, hi);
+            let two = clips && (any(hi > vec3<f32>(1.0)) || any(lo < vec3<f32>(0.0)));
+            let m = lut_apply(select(lc, lut_hdr_axis(lc, lo, hi), two));
+            if (hdr) {
+                // the LUT sees SDR values; the part above SDR white is carried over, except through a
+                // colour table that clips to its space (its result is all there is)
+                let base = select(e, lc, clips);
+                e = base + (m - lc) * pf(F_LUT_AMT);
+            } else {
+                e = e + (m - e) * pf(F_LUT_AMT);
+            }
         }
     }
     if (warn == 1u) {
