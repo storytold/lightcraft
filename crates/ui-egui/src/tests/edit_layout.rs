@@ -25,7 +25,14 @@ fn panel(width: f32) -> (Vec<egui::epaint::TextShape>, Vec<(String, Rect)>) {
         name: LONG_NAME.into(),
         group: "Film Stocks".into(),
         file: String::new(),
+        look: None,
+        imported_as: None,
     });
+    // its LUT, loaded in the session's catalogue (`develop.profile` refuses an imported LUT it couldn't load): an
+    // identity table
+    let identity = lightcraft_pipeline::lut::Lut3d::parse_cube("LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n").unwrap();
+    let p = app.session.lut_profiles.last().cloned().unwrap();
+    p.publish(&mut app.session.media.imported_profiles, Some(identity), None);
     app.run("develop.profile", json!({"id": LONG_ID})).unwrap();
     let photo = app.session.active().unwrap();
     let drawn = draw(&mut app, photo, width);
@@ -115,4 +122,63 @@ fn the_camera_is_named_above_the_edit_header_and_a_photo_without_one_keeps_the_h
     let without = draw(&mut app, id, width);
     assert!(without.widgets.iter().all(|(w, _)| w != "edit:camera"));
     assert_eq!(without.text("Edit").pos, edit.pos, "the header stays in place");
+}
+
+/// A single over-wide row grows the scroll area and pushes even the following section off screen.
+#[test]
+fn white_balance_and_color_mixer_fit_the_edit_panel_in_every_language() {
+    use crate::i18n::Locale;
+    use lightcraft_develop::{MIXER_BANDS, WbMode};
+
+    let original = crate::i18n::language();
+    for &locale in Locale::ALL {
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default());
+        app.ui.right = crate::state::RightPanel::Edit;
+        app.ui.toggle_section("color");
+        app.ui.toggle_flyout("mixer");
+        crate::i18n::set_language(locale);
+        for width in [crate::state::RIGHT_WIDTH.min, crate::state::RIGHT_WIDTH.default] {
+            let mut view = HeadlessView::new();
+            app.ui.mixer_adjust = "hsl".into();
+            let raw = HeadlessView::raw_input(vec2(width, 1700.0), 1.0, 0.0, vec![]);
+            view.run(raw, |ui| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| crate::panels::right::show(&mut app, ui));
+            });
+            let widgets = crate::widgets::take_registry(&view.ctx);
+            for key in ["hue", "sat", "lum", "all"] {
+                let id = format!("button:mixerGroup-{key}");
+                let (_, rect) = widgets.iter().find(|(w, _)| w == &id).unwrap_or_else(|| panic!("{locale:?} {width}: {id} not drawn"));
+                assert!(rect.right() <= width + 0.5, "{locale:?} {width}: {id} runs past the panel: {rect:?}");
+            }
+            app.ui.mixer_adjust = "color".into();
+            for mode in WbMode::ALL {
+                app.run("develop.wb", json!({"mode": mode})).unwrap();
+                // Include the panel border and scroll area in the available width.
+                let raw = HeadlessView::raw_input(vec2(width, 1700.0), 1.0, 0.0, vec![]);
+                view.run(raw, |ui| {
+                    egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| crate::panels::right::show(&mut app, ui));
+                });
+                let widgets = crate::widgets::take_registry(&view.ctx);
+                let at = format!("{locale:?} {width} {mode:?}");
+                let rect = |id: &str| widgets.iter().find(|(w, _)| w == id).unwrap_or_else(|| panic!("{at}: {id} not drawn")).1;
+                let menu = rect("dropdown:wbMode");
+                let picker = rect("icon:wbPicker");
+                assert!(picker.right() <= menu.left() && picker.y_range().contains(menu.center().y), "{at}: {picker:?} and {menu:?}");
+                for id in ["dropdown:wbMode", "icon:tatMixer-hue", "icon:tatMixer-sat", "icon:tatMixer-lum", "section:effects"] {
+                    assert!(rect(id).right() <= width + 0.5, "{at}: {id} runs past the panel: {:?}", rect(id));
+                }
+                let targets = rect("icon:tatMixer-hue").y_range();
+                for id in ["icon:tatMixer-sat", "icon:tatMixer-lum"] {
+                    assert!(targets.contains(rect(id).center().y), "{at}: {id} wrapped");
+                }
+                let swatches = rect(&format!("mixerBand:{}", MIXER_BANDS[0])).y_range();
+                for band in MIXER_BANDS {
+                    let swatch = rect(&format!("mixerBand:{band}"));
+                    assert!(swatches.contains(swatch.center().y), "{at}: {band} wrapped");
+                    assert!(swatch.right() <= width + 0.5, "{at}: {band} runs past the panel: {swatch:?}");
+                }
+            }
+        }
+    }
+    crate::i18n::set_language(original);
 }

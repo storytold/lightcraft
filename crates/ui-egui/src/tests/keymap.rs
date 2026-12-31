@@ -10,6 +10,7 @@ use serde_json::json;
 
 use crate::headless::Headless;
 use crate::state::{Dialog, RightPanel, ViewMode};
+use crate::tests_fixtures::SyntheticLibrary;
 use crate::{LightcraftApp, Services};
 
 const T: Duration = Duration::from_secs(20);
@@ -17,7 +18,10 @@ const SETTLE: Duration = Duration::from_secs(120);
 
 fn demo() -> Headless {
     let services = Services { png: None, ..Default::default() };
-    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    detail(LightcraftApp::new(lightcraft_engine::Session::with_demo(), services))
+}
+
+fn detail(app: LightcraftApp) -> Headless {
     let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
     let r = h.request("ui.set", json!({"view": "detail"}), T);
     assert_eq!(r["ok"], true, "{r}");
@@ -56,6 +60,41 @@ fn rebound_shortcut_fires_and_the_old_key_does_not() {
     let saved = serde_json::to_string(&h.app.ui).unwrap();
     let back = serde_json::from_str::<crate::UiState>(&saved).unwrap();
     assert_eq!(back.settings.keymap.get("view.survey").map(String::as_str), Some("Shift+K"));
+}
+
+#[test]
+fn perspective_shortcuts_leave_guided_and_undo_only_the_last_correction() {
+    use lightcraft_develop::Upright;
+    let library = SyntheticLibrary::new("keymap-perspective");
+    let mut h = detail(library.app());
+    let id = h.app.session.active().unwrap();
+    h.app.run("app.shortcuts", json!({})).unwrap();
+    h.step();
+    h.step();
+    click(&mut h, "check:shortcuts.showAll");
+    click(&mut h, "field:shortcutsSearch");
+    assert_eq!(h.request("ui.text", json!({"text":"perspective"}), T)["ok"], true);
+    h.step();
+    h.step();
+    click(&mut h, "button:shortcut-geometry.upright.full");
+    key(&mut h, "K", true);
+    assert_eq!(crate::shortcuts::shortcut_of(&h.app.ui.settings.keymap, "geometry.upright.full"), Some("Shift+K"));
+    assert_eq!(h.request("ui.dialog.cancel", json!({}), T)["ok"], true);
+    assert!(h.app.ui.dialog.is_none());
+    h.app.run("app.setShortcut", json!({"id":"geometry.upright.off","shortcut":"Shift+O"})).unwrap();
+    h.app.run("tool.guidedUpright", json!({})).unwrap();
+    assert_eq!(h.app.ui.tool, "guidedUpright");
+    key(&mut h, "K", true);
+    let full = h.app.session.develop_of(id).unwrap().geometry.clone();
+    assert_eq!(full.upright, Upright::Full);
+    assert!(full.upright_transform.is_some());
+    assert!(h.app.ui.tool.is_empty(), "a drag must no longer place perspective guides");
+    key(&mut h, "O", true);
+    let off = h.app.session.develop_of(id).unwrap().geometry.clone();
+    assert_eq!(off.upright, Upright::Off);
+    assert!(off.upright_transform.is_none());
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.develop_of(id).unwrap().geometry, full);
 }
 
 #[test]
@@ -249,8 +288,9 @@ fn cmd_alt_shift_c_and_v_copy_and_paste_metadata() {
 fn opening_numeric_release_keeps_keys_in_the_editor() {
     use egui::{Event, Key, Modifiers, PointerButton};
 
+    let library = SyntheticLibrary::new("keymap-numeric-release");
     for terminal in [Key::Enter, Key::Escape] {
-        let mut h = demo();
+        let mut h = detail(library.app());
         h.app.run("photo.rate", json!({"rating": 0})).unwrap();
         h.app.run("develop.set", json!({"values": {"light.exposure": 0.7}})).unwrap();
         h.app.run("app.setShortcut", json!({"id": "photo.increaseRating", "shortcut": "Enter"})).unwrap();
@@ -297,8 +337,10 @@ fn opening_numeric_release_keeps_keys_in_the_editor() {
             assert_eq!(h.app.session.selection.ids, selection);
             assert_eq!((h.app.ui.view, h.app.ui.right, &h.app.ui.tool), (view, right, &tool));
             assert!(h.app.ui.dialog.is_none());
-            assert!(!h.view.ctx.egui_wants_keyboard_input());
             if next_frame {
+                // The key came in the pass that opened the editor, before the editor had the keyboard; the editor gives it
+                // back on the next pass (no hand presses another key within that frame).
+                assert!(!h.view.ctx.egui_wants_keyboard_input());
                 assert!(h.app.widgets.iter().all(|(id, _)| id != "sliderField:light.exposure"), "the editor is gone");
                 assert!(h.app.widgets.iter().any(|(id, _)| id == "sliderValue:light.exposure"));
             }
@@ -692,4 +734,68 @@ fn h_keeps_its_binding_when_the_masking_panel_is_not_exposed() {
     assert_eq!(h.app.ui.right, RightPanel::Remove, "H opens Remove while the panel is hidden");
     assert_eq!(h.app.ui.tool, "remove");
     assert!(h.app.ui.mask_pins, "the pins are untouched");
+}
+
+/// The rating keys (0–5) are rows of the editor like any other command: a key recorded for one rates with it
+/// and the digit it had stops, and Reset All gives the digit back.
+#[test]
+fn a_rating_row_records_a_key_that_rates_and_the_digit_stops() {
+    use crate::shortcuts::shortcut_of;
+    let mut h = demo();
+    let id = h.app.session.active().expect("the demo has an active photo");
+    let rating = |h: &Headless| h.app.session.catalog.photo(id).unwrap().rating;
+    record(&mut h, "photo.rate3", "photo.rate3");
+    key(&mut h, "F3", false);
+    assert_eq!(shortcut_of(&h.app.ui.settings.keymap, "photo.rate3"), Some("F3"));
+    close_editor(&mut h);
+    // F3 rates; the 3 is free
+    h.app.run("photo.rate", json!({"rating": 1})).unwrap();
+    key(&mut h, "3", false);
+    assert_eq!(rating(&h), 1);
+    key(&mut h, "F3", false);
+    assert_eq!(rating(&h), 3);
+    // Reset All gives the 3 back and takes F3 away
+    h.app.run("app.resetShortcuts", json!({})).unwrap();
+    h.app.run("photo.rate", json!({"rating": 1})).unwrap();
+    key(&mut h, "F3", false);
+    assert_eq!(rating(&h), 1);
+    key(&mut h, "3", false);
+    assert_eq!(rating(&h), 3);
+}
+
+/// The color-label keys (6–9) are rows of the editor too.
+#[test]
+fn a_label_row_records_a_key_that_labels_and_the_digit_stops() {
+    use crate::shortcuts::shortcut_of;
+    use lightcraft_catalog::ColorLabel;
+    let mut h = demo();
+    let id = h.app.session.active().expect("the demo has an active photo");
+    let label = |h: &Headless| h.app.session.catalog.photo(id).unwrap().label;
+    record(&mut h, "photo.labelRed", "photo.labelRed");
+    key(&mut h, "F6", false);
+    assert_eq!(shortcut_of(&h.app.ui.settings.keymap, "photo.labelRed"), Some("F6"));
+    close_editor(&mut h);
+    // F6 labels; the 6 is free
+    h.app.run("photo.label", json!({"label": "blue"})).unwrap();
+    key(&mut h, "6", false);
+    assert_eq!(label(&h), Some(ColorLabel::Blue));
+    key(&mut h, "F6", false);
+    assert_eq!(label(&h), Some(ColorLabel::Red));
+    // given Alt+6, the sixth keyword's key, the label takes it from the keyword set
+    // (set by command: on Windows and Linux the editor can't record an Alt+digit, the runtime reads one as Alt-code
+    // entry there, #5115)
+    h.app.run("app.setShortcut", json!({"id": "photo.labelRed", "shortcut": "Alt+6"})).unwrap();
+    h.app.run("photo.label", json!({"label": "blue"})).unwrap();
+    press(&mut h, "6", &["alt"]);
+    h.step();
+    assert_eq!(label(&h), Some(ColorLabel::Red));
+}
+
+/// Close Help ▸ Keyboard Shortcuts after a recording: the editor keeps the keyboard focus there, so the first Esc
+/// gives the focus up and the second closes the dialog.
+fn close_editor(h: &mut Headless) {
+    key(h, "Escape", false);
+    assert!(!h.view.ctx.egui_wants_keyboard_input(), "the first Esc gives the focus up");
+    key(h, "Escape", false);
+    assert!(h.app.ui.dialog.is_none());
 }
