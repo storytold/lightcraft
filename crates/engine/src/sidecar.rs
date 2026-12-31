@@ -134,12 +134,31 @@ pub(crate) fn one_file(a: &Path, b: &Path) -> bool {
     name_a.to_string_lossy().to_lowercase() == name_b.to_string_lossy().to_lowercase() && a.is_file() && b.is_file() && !(listed(a) && listed(b))
 }
 
-/// [`one_file`] without going through the folder, as it is asked for each photo of an import. A folder that makes no
-/// difference of letter case has the file under every spelling, so also under one that no app gives a sidecar. Two entries
-/// of a folder that does stay two, also when they are links to one file or say the same.
+/// [`one_file`], going through the folder only when nothing else tells, as it is asked for each photo of an import. Two
+/// entries that differ in letter case are never taken for one, also when they are links to one file or say the same.
 fn one_entry(read: &Path, at: &Path) -> bool {
+    use lightcraft_catalog::safe_file::{has_multiple_links, same_file_identity};
     let name = |path: &Path| path.file_name().map(|name| name.to_string_lossy().to_lowercase());
-    read == at || (name(read) == name(at) && read.with_extension("xMp").is_file())
+    if read == at || name(read) != name(at) {
+        return read == at;
+    }
+    // (a folder that makes no difference of letter case has the file under every spelling. That this one is there proves
+    // nothing yet: it can be a third file)
+    if !read.with_extension("xMp").is_file() {
+        return false;
+    }
+    let plain = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file());
+    if plain(read) && plain(at) {
+        match same_file_identity(read, at) {
+            Some(false) => return false,
+            // a file without other links has one name
+            Some(true) if !has_multiple_links(read) => return true,
+            // (Windows gives the name the entry has in the folder)
+            Some(true) if cfg!(windows) => return std::fs::canonicalize(at).is_ok_and(|stored| stored.file_name() != at.file_name()),
+            _ => {}
+        }
+    }
+    one_file(read, at)
 }
 
 /// Whether `path` is the sidecar with `ending` beside the file of `p`.
@@ -3033,7 +3052,8 @@ mod tests {
 
     /// The search for a photo's other sidecar, for each photo of an import, doesn't go through the folder: that would take a
     /// time that grows with the square of the photos in it (review of #6787). It still finds `photo.XMP` beside `photo.xmp`
-    /// where those are two, a link to the same file or a copy of it as well.
+    /// where those are two, a link to the same file or a copy of it as well, and with a `photo.xMp` there too. (Only a file
+    /// with several links can take a look through the folder, where the system doesn't give the name of the entry.)
     #[test]
     fn looking_for_the_other_sidecar_of_an_imported_photo_does_not_list_its_folder() {
         for tells_case in [false, true] {
@@ -3049,29 +3069,36 @@ mod tests {
             }
             let settings = serde_json::to_string(&lightcraft_develop::DevelopSettings::default()).unwrap();
             let ours = lightcraft_meta::write_xmp(&Default::default(), Some(&settings));
-            let before = crate::rename::LISTINGS.get();
-            for other in ["", "jpg.xmp", "linked XMP", "copied XMP"] {
+            for other in ["", "jpg.xmp", "linked elsewhere", "linked XMP", "copied XMP", "linked XMP and xMp", "copied XMP and xMp"] {
+                let before = crate::rename::LISTINGS.get();
                 let stem = dir.join(format!("photo {other}").replace('.', " "));
                 let sidecar = stem.with_extension("xmp");
                 std::fs::write(&sidecar, &ours).unwrap();
                 let there = match other {
-                    "" => None,
+                    "" | "linked elsewhere" => None,
                     "jpg.xmp" => Some(stem.with_extension(other)),
                     _ if !tells_case => continue,
                     _ => Some(stem.with_extension("XMP")),
                 };
-                match (&there, other) {
-                    (Some(there), "linked XMP") => std::fs::hard_link(&sidecar, there).unwrap(),
-                    (Some(there), _) => std::fs::write(there, &ours).unwrap(),
-                    (None, _) => {}
+                let linked = other.starts_with("linked");
+                let elsewhere = (other == "linked elsewhere").then(|| stem.with_extension("backup"));
+                let third = other.ends_with("xMp").then(|| stem.with_extension("xMp"));
+                for path in there.iter().chain(&elsewhere).chain(&third) {
+                    if linked {
+                        std::fs::hard_link(&sidecar, path).unwrap();
+                    } else {
+                        std::fs::write(path, &ours).unwrap();
+                    }
                 }
                 let mut read = super::parse_sidecar(&ours, crate::crs::Target::Rendered).unwrap();
                 read.beside_file = Some(super::SidecarEnding(".xmp".into()));
                 read.note_other_at_import(&stem.with_extension("jpg").to_string_lossy());
                 let expected = there.map(|there| super::SidecarEnding(if there.extension().unwrap() == "XMP" { ".XMP" } else { ".jpg.xmp" }.into()));
                 assert_eq!(read.other_beside, expected, "{other:?}, tells case {tells_case}");
+                if cfg!(windows) || !linked {
+                    assert_eq!(crate::rename::LISTINGS.get(), before, "{other:?}, tells case {tells_case}");
+                }
             }
-            assert_eq!(crate::rename::LISTINGS.get(), before);
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
