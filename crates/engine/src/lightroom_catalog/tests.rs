@@ -308,6 +308,29 @@ fn a_new_virtual_copy_without_keywords_or_caption_does_not_take_its_masters() {
     assert!(copy.meta.keywords.is_empty(), "the copy has no keywords in the catalog: {:?}", copy.meta.keywords);
     assert!(copy.meta.caption.is_empty(), "the copy has no caption in the catalog: {:?}", copy.meta.caption);
 }
+/// A new copy starts as its master's record, which may have been edited in the library: the copy has its own settings
+/// from the catalog, so it lists none of its master's History steps and versions.
+#[test]
+fn a_new_virtual_copy_lists_no_edits_of_its_master() {
+    let mut s = crate::Session::new();
+    let mut without_copy = sample();
+    without_copy.photos.retain(|p| p.source_id == 1);
+    let r = apply(&mut s, without_copy, false).unwrap();
+    let master = PhotoId(r["mapping"]["1"].as_u64().unwrap());
+    s.execute("library.select", &json!({"ids": [master.0]})).unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": -2.0})).unwrap();
+    s.execute("version.create", &json!({"name": "Dark"})).unwrap();
+    s.execute("history.restore", &json!({"index": 0})).unwrap();
+    let edited = s.catalog.photo(master).unwrap().clone();
+
+    apply(&mut s, sample(), false).unwrap();
+    let copy = s.catalog.photos().find(|p| p.copy_of == Some(master)).unwrap();
+    assert_ne!(copy.develop, edited.develop, "the copy has settings of its own");
+    assert!(copy.history.is_empty() && copy.history_cursor.is_none(), "{:?}", copy.history);
+    assert!(copy.versions.is_empty(), "{:?}", copy.versions);
+    let now = s.catalog.photo(master).unwrap();
+    assert_eq!((&now.history, &now.versions), (&edited.history, &edited.versions), "the master keeps its own");
+}
 /// The same for a master whose keywords and caption come from its packet: with the catalog's tables read, though empty,
 /// a new copy without a packet of its own has neither. Where they weren't read (the catalog lacks them, or they were
 /// skipped), nothing says that the copy differs, and it keeps its master's. Each counts for itself.
@@ -656,7 +679,12 @@ fn a_content_duplicate_of_a_trashed_photo_or_virtual_copy_is_a_new_live_photo() 
             d.light.shadows = 77.0;
             p.develop = std::sync::Arc::new(d);
             p.edited = Some("earlier".into());
-            p.history.push(lightcraft_catalog::HistoryStep { label: "Other photo's edit".into(), settings: p.develop.clone(), start: false });
+            p.history.push(lightcraft_catalog::HistoryStep {
+                label: "Other photo's edit".into(),
+                settings: p.develop.clone(),
+                start: false,
+                control: None,
+            });
             p.versions.push(lightcraft_catalog::Version {
                 name: "Other photo's version".into(),
                 created: "before".into(),
@@ -4273,6 +4301,8 @@ fn a_later_catalog_row_with_only_metadata_in_its_packet_keeps_the_earlier_rows_s
         r#"crs:ToneCurvePV2012Red="0, NaN""#,
         r#"crs:CropLeft="abc" crs:CropTop="0.1" crs:CropWidth="100""#,
         r#"crs:HasCrop="True" crs:CropLeft="0.8" crs:CropRight="0.2""#,
+        // (the pixels of such a file have its settings, the Upright transform too)
+        r#"crs:AlreadyApplied="True" crs:UprightTransform_0="1,0,0.1,0,1,0,0,0,1""#,
     ] {
         let extra = if extra.is_empty() { String::new() } else { format!(r#"xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" {extra}"#) };
         assert_eq!(later_row_exposure(&extra), -0.75, "{extra:?}: the first row's exposure stays");

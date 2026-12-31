@@ -1,3 +1,5 @@
+use std::sync::atomic::AtomicBool;
+
 use super::files::{edit_in, open_log_folder, open_original_in, show_in_finder, show_in_folders};
 use super::ui_commands::{UI_COMMANDS, language_from_command};
 use super::{BeforeAfter, Dialog, LightcraftApp, PickRequest, Picked, RightPanel, Value, ViewMode, Zoom, json, thumb_size_view};
@@ -1535,6 +1537,7 @@ fn ui_commands_5(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             app.ui.pixel_values = show;
             Ok(json!({"show": show, "format": app.ui.pixel_format}))
         }
+        "view.pixelPins" => crate::pixel_pins::command(app, p),
         "view.vectorscope" => vectorscope_command(app, p),
         "view.waveform" => waveform_command(app, p),
         "view.scopeFront" => scope_front_command(app, p),
@@ -2714,7 +2717,7 @@ fn finish_export_previous(
 fn export_and_warn(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value) -> Result<Value, String> {
     let r = crate::control::export_active(app, p)?;
     let files = r.get("files").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
-    let needs_summary = files.iter().any(|f| f.get("error").is_some()) || crate::export_task::transparency_note(files).is_some();
+    let needs_summary = files.iter().any(|f| f.get("error").is_some()) || crate::export_task::loss_note(files).is_some();
     let summary = needs_summary.then(|| crate::export_task::export_summary(files, None, files.len(), false, None));
     let warning = r.get("warning").and_then(Value::as_str).filter(|_| r.get("background").is_none()).map(|w| crate::i18n::tr(w).to_string());
     let notes: Vec<String> = summary.into_iter().chain(warning).collect();
@@ -2969,16 +2972,17 @@ fn find_missing_done(app: &mut LightcraftApp, ctx: &egui::Context, plan: Result<
             } else {
                 crate::i18n::tr_format!(" ({unsure} not confirmed: check with Locate)", unsure = unsure)
             };
-            app.toast(
-                ctx,
-                crate::i18n::tr_format!(
-                    "Found {n} missing photo{}; {left} still missing{unsure}",
-                    if n == 1 { "" } else { "s" },
-                    left = left,
-                    n = n,
-                    unsure = unsure
-                ),
+            let mut message = crate::i18n::tr_format!(
+                "Found {n} missing photo{}; {left} still missing{unsure}",
+                if n == 1 { "" } else { "s" },
+                left = left,
+                n = n,
+                unsure = unsure
             );
+            if v["incomplete"] == true {
+                message = format!("{message}. {}", crate::i18n::tr("Part of the folder couldn't be searched."));
+            }
+            app.toast(ctx, message);
             app.ui.last_find_missing = Some(v.clone());
             app.ui.last_find_missing_result = Some(Ok(v));
         }
@@ -3001,12 +3005,12 @@ pub(crate) fn find_missing_for_control(app: &mut LightcraftApp, folder: String, 
     let library = app.session.library_generation();
     #[cfg(test)]
     let test_delay = app.ui.find_missing_test_delay;
-    let work = move || {
+    let work = move |cancel: &AtomicBool| {
         #[cfg(test)]
         if let Some(d) = test_delay {
             std::thread::sleep(d);
         }
-        lightcraft_engine::cmd::missing::plan_find_missing(&candidates, &folder)
+        lightcraft_engine::cmd::missing::plan_find_missing_until(&candidates, &folder, cancel)
     };
     let answer = reply.clone();
     let done = move |app: &mut LightcraftApp, ctx: &egui::Context, plan| {
@@ -3022,7 +3026,7 @@ pub(crate) fn find_missing_for_control(app: &mut LightcraftApp, folder: String, 
             Err(e) => failure(e),
         });
     };
-    match crate::tasks::spawn(app, LABEL, Some("findMissing"), work, done) {
+    match crate::tasks::spawn_stoppable(app, LABEL, "findMissing", work, Err(search_stopped()), done) {
         Ok(()) => Outcome::Later,
         Err(e) => Outcome::Done(failure(e)),
     }
@@ -3073,9 +3077,33 @@ fn file_find_missing_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Re
         None => ask_folder(app, id, p, "folder", title)?,
     };
     let Some(folder) = folder else { return Ok(Value::Null) };
-    // the search (checking every photo's file, walking the folder) runs on a worker thread;
-    // the relinking happens back here, as one undo step
-    const LABEL: &str = "Find Missing Photos";
+    spawn_folder_search(app, folder, within, None)?;
+    if !wait {
+        return Ok(json!({"background": true}));
+    }
+    let ctx = app.tasks.repaint.clone().unwrap_or_default();
+    if !crate::tasks::wait_for(app, &ctx, FIND_IN_FOLDER, timeout) {
+        return Err("Find Missing Photos: search timed out (search continues in the background)".into());
+    }
+    app.ui.last_find_missing_result.take().unwrap_or_else(|| Err("Find Missing Photos: worker terminated unexpectedly".into()))
+}
+
+/// Find Missing Photos Here of a folder's menu: `file.findMissing {folder}`,
+/// with `gone` as the message when the folder is not on disk.
+pub(crate) fn find_missing_here(app: &mut LightcraftApp, folder: &str, gone: &str) -> Result<(), String> {
+    spawn_folder_search(app, folder.to_string(), None, Some(gone.to_string()))
+}
+
+/// The task label of the search in a folder.
+const FIND_IN_FOLDER: &str = "Find Missing Photos";
+
+/// Start the search of `folder` for the missing photos (with `within`, only
+/// those whose files were in that folder). All of it that touches the disk
+/// (checking the folder and every photo's file, walking the folder) runs on a
+/// worker thread, since a network share may take long to answer or never do;
+/// the relinking happens back on the UI thread, as one undo step. `gone`
+/// replaces the error for a folder that is not on disk.
+fn spawn_folder_search(app: &mut LightcraftApp, folder: String, within: Option<String>, gone: Option<String>) -> Result<(), String> {
     if searching_for_missing(app) {
         return Err("Find Missing Photos is already searching".into());
     }
@@ -3085,25 +3113,39 @@ fn file_find_missing_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Re
     }
     #[cfg(test)]
     let test_delay = app.ui.find_missing_test_delay;
-    let work = move || {
+    // translated here: the worker thread doesn't know the UI's language
+    let unchecked = crate::i18n::tr("This folder couldn't be checked:").to_string();
+    let work = move |cancel: &AtomicBool| {
         #[cfg(test)]
         if let Some(d) = test_delay {
             std::thread::sleep(d);
         }
-        lightcraft_engine::cmd::missing::plan_find_missing(&candidates, &folder)
+        let plan = lightcraft_engine::cmd::missing::plan_find_missing_until(&candidates, &folder, cancel);
+        // Only a search that failed looks again, to tell a folder that is gone from one that couldn't be
+        // checked: a search that has nothing to look for never opens the folder for listing.
+        let (Some(gone), Err(failed)) = (gone, &plan) else { return plan };
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return plan;
+        }
+        use std::io::ErrorKind::{NotADirectory, NotFound};
+        match std::fs::read_dir(&folder) {
+            Err(e) if matches!(e.kind(), NotFound | NotADirectory) => Err(gone),
+            // such as a share that timed out, or no permission to list the folder: it may well be there
+            Err(e) => Err(format!("{unchecked} {e}")),
+            Ok(_) => Err(failed.clone()),
+        }
     };
     app.ui.last_find_missing = None;
     app.ui.last_find_missing_result = None;
     let generation = app.session.library_generation();
-    crate::tasks::spawn(app, LABEL, Some("findMissing"), work, move |app, ctx, plan| find_missing_done(app, ctx, plan, generation))?;
-    if !wait {
-        return Ok(json!({"background": true}));
-    }
-    let ctx = app.tasks.repaint.clone().unwrap_or_default();
-    if !crate::tasks::wait_for(app, &ctx, LABEL, timeout) {
-        return Err("Find Missing Photos: search timed out (search continues in the background)".into());
-    }
-    app.ui.last_find_missing_result.take().unwrap_or_else(|| Err("Find Missing Photos: worker terminated unexpectedly".into()))
+    crate::tasks::spawn_stoppable(app, FIND_IN_FOLDER, "findMissing", work, Err(search_stopped()), move |app, ctx, plan| {
+        find_missing_done(app, ctx, plan, generation)
+    })
+}
+
+/// How a search for missing photos ends that was stopped with its ✕.
+fn search_stopped() -> String {
+    crate::i18n::tr("The search for missing photos was stopped: nothing was relinked").to_string()
 }
 
 /// The task label of the search on other drives.
@@ -3112,7 +3154,7 @@ const FIND_ON_OTHER_DRIVES: &str = "Find Missing Photos on Other Drives";
 /// Whether a search for missing photos runs, in a folder or on the other drives: one at a time, as both leave
 /// their result in the one place a caller that waits reads (`last_find_missing_result`).
 fn searching_for_missing(app: &LightcraftApp) -> bool {
-    app.tasks.is_running("Find Missing Photos") || app.tasks.is_running(FIND_ON_OTHER_DRIVES)
+    app.tasks.is_running(FIND_IN_FOLDER) || app.tasks.is_running(FIND_ON_OTHER_DRIVES)
 }
 
 /// Start the search on other drives for `command`'s `{hash?, paths?}` on a worker thread (`hash` defaulting to
@@ -3134,17 +3176,17 @@ fn spawn_drive_search(
     let candidates = missing::find_candidates(&app.session);
     #[cfg(test)]
     let test_delay = app.ui.find_missing_test_delay;
-    let work = move || {
+    let work = move |cancel: &AtomicBool| {
         #[cfg(test)]
         if let Some(d) = test_delay {
             std::thread::sleep(d);
         }
-        let roots = missing::drive_roots();
-        Ok(missing::plan_other_drives(&candidates, &roots, verify_hash, only.as_ref()))
+        let roots = missing::drive_roots(cancel);
+        Ok(missing::plan_other_drives(&candidates, &roots, verify_hash, only.as_ref(), cancel))
     };
     app.ui.last_find_missing = None;
     app.ui.last_find_missing_result = None;
-    crate::tasks::spawn(app, FIND_ON_OTHER_DRIVES, Some("findMissing"), work, done)
+    crate::tasks::spawn_stoppable(app, FIND_ON_OTHER_DRIVES, "findMissing", work, Err(search_stopped()), done)
 }
 
 /// The `file.findMissingOnOtherDrives {hash?, paths?, wait?, timeout?}` command: every missing photo (with `paths`,

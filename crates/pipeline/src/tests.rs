@@ -171,6 +171,86 @@ fn mask_brightens_only_inside() {
     assert!(r.get(50, 50)[0] > r.get(5, 5)[0] + 40);
 }
 
+/// A radial mask around the centre that only lays a colour over the photo.
+fn colour_overlay(rx: f64, feather: f64, color_hue: f64, color_sat: f64) -> lightcraft_develop::Mask {
+    use lightcraft_develop::{LocalAdjustments, Mask, MaskComponent, MaskOp, MaskShape};
+    let center = lightcraft_geom::Point::new(0.5, 0.5);
+    Mask {
+        components: vec![MaskComponent {
+            name: None,
+            op: MaskOp::Add,
+            invert: false,
+            shape: MaskShape::Radial { center, rx, ry: rx, angle: 0.0, feather, invert: false },
+        }],
+        adjust: LocalAdjustments { color_hue, color_sat, ..Default::default() },
+        ..Default::default()
+    }
+}
+
+// Given a colour overlay on the whole photo and a second mask with another colour in its middle,
+// the first mask's colour stays where the second one only begins: overlapping colour overlays add
+// up instead of the last mask replacing the others, which cut the first colour off along the
+// second mask's outline (issue #4522)
+#[test]
+fn overlapping_colour_overlays_add_up() {
+    let src = Rgb32f::filled(100, 100, [0.1, 0.1, 0.1]);
+    // blue everywhere, then red fading out from the centre to a radius of 0.2
+    let masks = vec![colour_overlay(5.0, 0.0, 210.0, 90.0), colour_overlay(0.2, 100.0, 9.0, 90.0)];
+    let mut s = DevelopSettings { process: Process::V48.version(), masks, ..Default::default() };
+    let r = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(100, 100)).image;
+    let blue = |x, y| r.get(x, y)[2] as i32 - r.get(x, y)[0] as i32;
+    let (outside, rim, centre) = (blue(5, 50), blue(68, 50), blue(50, 50));
+    assert!(outside > 10, "the first overlay tints the photo blue: {outside}");
+    assert!(rim * 2 > outside, "just inside the second mask's rim the blue remains: {rim} of {outside}");
+    assert!(centre < rim, "the second overlay pulls its centre towards red: {centre} against {rim}");
+
+    s.process = Process::V41.version();
+    let legacy = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(100, 100)).image;
+    s.masks.remove(0);
+    let last_only = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(100, 100)).image;
+    assert_eq!(legacy.get(68, 50), last_only.get(68, 50), "saved edits use only the last overlay where both masks reach");
+}
+
+// Given the same full-strength colour overlay on the whole photo four times, the photo is no more
+// coloured than with it once: the sum of overlays that agree is capped at what one mask can do
+// (review of #5645)
+#[test]
+fn stacked_colour_overlays_stay_within_one_masks_strength() {
+    let src = Rgb32f::filled(100, 100, [0.1, 0.1, 0.1]);
+    let blue_with = |count: usize, saturation| {
+        let s = DevelopSettings {
+            process: Process::V48.version(),
+            masks: vec![colour_overlay(5.0, 0.0, 210.0, saturation); count],
+            ..Default::default()
+        };
+        let px = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(100, 100)).image.get(50, 50);
+        px[2] as i32 - px[0] as i32
+    };
+    for saturation in [50.0, 100.0] {
+        let (once, four_times) = (blue_with(1, saturation), blue_with(4, saturation));
+        assert!(once > 10, "one overlay tints the photo blue: {once}");
+        assert!((four_times - once).abs() <= 1, "four agreeing overlays at {saturation} tint like one: {four_times} against {once}");
+    }
+}
+
+// Given one colour overlay at Amount 200, it tints the photo more than at Amount 100, and as much as
+// on V41, which has no cap: the cap on stacked overlays leaves a single mask's own shift alone
+// (review of #5645)
+#[test]
+fn a_single_colour_overlay_keeps_its_amount_above_100() {
+    let src = Rgb32f::filled(100, 100, [0.1, 0.1, 0.1]);
+    let render_at = |process: Process, amount: f64| {
+        let mut mask = colour_overlay(5.0, 0.0, 210.0, 100.0);
+        mask.adjust.amount = amount;
+        let s = DevelopSettings { process: process.version(), masks: vec![mask], ..Default::default() };
+        render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(100, 100)).image.get(50, 50)
+    };
+    let blue = |px: [u8; 4]| px[2] as i32 - px[0] as i32;
+    let (full, double) = (render_at(Process::V48, 100.0), render_at(Process::V48, 200.0));
+    assert!(blue(double) > blue(full) + 5, "Amount 200 tints more than Amount 100: {double:?} against {full:?}");
+    assert_eq!(double, render_at(Process::V41, 200.0), "a single overlay keeps its whole shift");
+}
+
 #[test]
 #[ignore]
 fn perf_report() {
@@ -1662,6 +1742,154 @@ fn linear_samples(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, req: &Re
     v
 }
 
+/// The linear sRGB colour a flat field of `rgb` renders as under `process`.
+fn field_colour(rgb: [f32; 3], info: &SourceInfo, process: Process) -> [f32; 3] {
+    let req = RenderRequest { depth: crate::OutputDepth::F32Linear, ..RenderRequest::fit(16, 16) };
+    let v = linear_samples(&Rgb32f::filled(16, 16, rgb), info, &chroma_settings(process), &req);
+    [v[0], v[1], v[2]]
+}
+
+/// #5368: V52 darkens a saturated colour past the display peak instead of desaturating it, on the luminance tone
+/// path and on a camera look's chroma path alike; pale highlights and mid-tones render as on V48.
+#[test]
+fn saturated_highlights_keep_their_saturation_from_v52() {
+    let saturation = |c: [f32; 3]| {
+        let mx = c[0].max(c[1]).max(c[2]);
+        (mx - c[0].min(c[1]).min(c[2])) / mx
+    };
+    let plain = SourceInfo { raw: true, ..Default::default() };
+    for (path, info) in [("luminance", plain), ("camera chroma", chroma_look(CHROMA_DIP))] {
+        let led = [0.5, 0.08, 0.03].map(|v| v * 2.0);
+        let (old, new) = (field_colour(led, &info, Process::V48), field_colour(led, &info, Process::V52));
+        assert!(saturation(new) > saturation(old) + 0.05, "{path}: V48 {old:?}, V52 {new:?}");
+        for rgb in [[0.9, 1.0, 1.3], [0.2, 0.12, 0.08]] {
+            let (old, new) = (field_colour(rgb, &info, Process::V48), field_colour(rgb, &info, Process::V52));
+            assert!(old.iter().zip(new).all(|(a, b)| (a - b).abs() < 1e-4), "{path} {rgb:?}: V48 {old:?}, V52 {new:?}");
+        }
+    }
+}
+
+/// #5368: with a camera curve applied per channel, the tone-mapped luminance isn't the colour's own; V52 never darkens
+/// an orange as it is exposed more there.
+#[test]
+fn saturated_highlights_do_not_darken_under_a_per_channel_curve_from_v52() {
+    let luminance = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    let knots = std::array::from_fn(|i| {
+        let x = (i + 1) as f32 / 33.0;
+        [x, x.powf(1.5)]
+    });
+    let curve = crate::tone::CameraTone::new(knots).unwrap();
+    let info = SourceInfo { raw: true, camera_tone: Some(curve), camera_tone_rgb: true, ..Default::default() };
+    let at = |gain: f32| field_colour([1.0, 0.5, 0.1].map(|v| v * gain), &info, Process::V52);
+    let (a, b) = (at(1.1341), at(1.1342));
+    assert!(luminance(b) >= luminance(a) - 1e-3, "{a:?} to {b:?}");
+    let mut brightest = 0.0f32;
+    for i in 0..=600 {
+        let c = at(0.8 + i as f32 * 0.002);
+        assert!(luminance(c) >= brightest - 1e-3, "step {i}: {c:?} {} after {brightest}", luminance(c));
+        brightest = brightest.max(luminance(c));
+    }
+}
+
+/// #5368: a camera look that boosts the chroma of a yellow leaves its blue below zero; V52 has no jump there.
+#[test]
+fn saturated_yellows_with_negative_blue_do_not_jump_from_v52() {
+    let info = chroma_look([1.5; 8]);
+    let at = |a: f32| field_colour([a, a, 0.0], &info, Process::V52);
+    let near = |x: [f32; 3], y: [f32; 3]| x.iter().zip(y).all(|(a, b)| (a - b).abs() < 0.01);
+    let (a, b) = (at(0.9712), at(0.9713));
+    assert!(near(a, b), "{a:?} to {b:?}");
+    // (steps so fine that only a jump, not the steep way to white, moves a channel by the limit)
+    let mut last = at(0.95);
+    for i in 1..=1500 {
+        let c = at(0.95 + i as f32 * 0.0001);
+        assert!(near(last, c), "step {i}: {last:?} to {c:?}");
+        last = c;
+    }
+}
+
+/// #5368: past the display peak V52 holds a colour's OkLab hue in the tone step, where V48 lets it drift.
+#[test]
+fn saturated_highlights_keep_their_hue_from_v52() {
+    let hue = |c: [f32; 3]| {
+        // linear sRGB to Rec.2020
+        let m = [[0.6274, 0.3293, 0.0433], [0.0691, 0.9195, 0.0114], [0.0164, 0.088, 0.8956]];
+        let lab = lightcraft_color::perceptual::oklab_from_2020(m.map(|r: [f32; 3]| r[0] * c[0] + r[1] * c[1] + r[2] * c[2]));
+        lab[2].atan2(lab[1])
+    };
+    let plain = SourceInfo { raw: true, ..Default::default() };
+    for (path, info) in [("luminance", plain), ("camera chroma", chroma_look(CHROMA_DIP))] {
+        let orange = [0.5, 0.15, 0.02];
+        let below = hue(field_colour(orange.map(|v| v * 0.5), &info, Process::V52));
+        let past = orange.map(|v| v * 2.0);
+        let (old, new) = (field_colour(past, &info, Process::V48), field_colour(past, &info, Process::V52));
+        assert!((hue(new) - below).abs() < (hue(old) - below).abs(), "{path}: from {below}, V48 {old:?} {}, V52 {new:?} {}", hue(old), hue(new));
+    }
+}
+
+/// #5368: a violet-blue light (a 405 nm laser) stays violet past the peak, not azure, and more saturated than on V48.
+#[test]
+fn saturated_violet_lights_stay_violet_from_v52() {
+    let saturation = |c: [f32; 3]| {
+        let mx = c[0].max(c[1]).max(c[2]);
+        (mx - c[0].min(c[1]).min(c[2])) / mx
+    };
+    let plain = SourceInfo { raw: true, ..Default::default() };
+    for (path, info) in [("luminance", plain), ("camera chroma", chroma_look(CHROMA_DIP))] {
+        for gain in [4.0, 8.0] {
+            let violet = [0.06, 0.04, 0.5].map(|v| v * gain);
+            let (old, new) = (field_colour(violet, &info, Process::V48), field_colour(violet, &info, Process::V52));
+            assert!(old[0] >= old[1] && new[0] >= new[1], "{path} x{gain}: V48 {old:?}, V52 {new:?}");
+            assert!(saturation(new) > saturation(old) + 0.01, "{path} x{gain}: V48 {old:?}, V52 {new:?}");
+        }
+    }
+}
+
+/// #5368: V52 leaves a pale colour as V48 has it, also under a camera look whose chroma drops and recovers. (A Rec.2020
+/// output, so the output map doesn't act.)
+#[test]
+fn pale_highlights_are_unchanged_by_v52() {
+    let req = RenderRequest { depth: crate::OutputDepth::F32Linear, space: crate::OutputSpace::Rec2020, ..RenderRequest::fit(16, 16) };
+    for (look, k) in [("dip", CHROMA_DIP), ("rebound", CHROMA_REBOUND)] {
+        let info = chroma_look(k);
+        // gains half a stop apart, from below the peak to well past it
+        for i in 0..=12 {
+            let src = Rgb32f::filled(16, 16, [1.0, 0.8, 0.6].map(|v| v * 0.5 * 2f32.powf(i as f32 / 2.0)));
+            let [old, new] = [Process::V48, Process::V52].map(|p| linear_samples(&src, &info, &chroma_settings(p), &req));
+            assert!(old[..3].iter().zip(&new[..3]).all(|(a, b)| (a - b).abs() < 1e-4), "{look} step {i}: V48 {:?}, V52 {:?}", &old[..3], &new[..3]);
+        }
+    }
+}
+
+/// Chroma that drops and recovers in the mid-range (a Pentax K-3 fit): a clipped red gets more saturated, and so
+/// darker scaled to the peak, as it is exposed more.
+const CHROMA_REBOUND: [f32; 8] = [1.006, 0.996, 0.985, 0.866, 0.802, 0.996, 1.0, 1.0];
+
+/// V52 keeps saturation only up to bright tone-mapped luminances: as a red or an orange light is pushed, it never gets
+/// darker and it still ends near white.
+#[test]
+fn saturated_lights_roll_off_to_white_without_darkening_from_v52() {
+    let luminance = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    let saturation = |c: [f32; 3]| {
+        let mx = c[0].max(c[1]).max(c[2]);
+        (mx - c[0].min(c[1]).min(c[2])) / mx
+    };
+    let plain = SourceInfo { raw: true, ..Default::default() };
+    for (path, info) in [("luminance", plain), ("chroma dip", chroma_look(CHROMA_DIP)), ("chroma rebound", chroma_look(CHROMA_REBOUND))] {
+        for rgb in [[0.5, 0.05, 0.02], [0.5, 0.2, 0.02], [0.5, 0.1, 0.1], [0.5, 0.15, 0.15]] {
+            // gains 1 to 64 in eighth stops
+            let ladder: Vec<[f32; 3]> = (0..=48).map(|i| field_colour(rgb.map(|v| v * 2f32.powf(i as f32 / 8.0)), &info, Process::V52)).collect();
+            let mut brightest = 0.0f32;
+            for (i, &c) in ladder.iter().enumerate() {
+                assert!(luminance(c) >= brightest - 1e-4, "{path} {rgb:?} at step {i}: {c:?} after {brightest}");
+                brightest = brightest.max(luminance(c));
+            }
+            // (index 8: gain 2)
+            assert!(saturation(ladder[48]) < saturation(ladder[8]) - 0.3, "{path} {rgb:?}: {ladder:?}");
+        }
+    }
+}
+
 /// A channel below luminance can fall where the camera chroma rebounds. Above
 /// luminance the opposite happens on a steep fall, even with a decreasing tail.
 /// V28 keeps every channel in order after the gamut map: in every output space,
@@ -1785,6 +2013,52 @@ fn camera_chroma_bound_starts_at_v28() {
     assert_eq!(at(ProcessVersion(20)), at(Process::V19.version()), "a saved 20 renders as V19");
     let v28 = at(Process::V28.version());
     assert!(v26.iter().zip(&v28).any(|(a, b)| (a - b).abs() > 1e-4), "V28 bounds the camera chroma, V26 does not");
+}
+
+#[test]
+fn a_color_range_blur_pick_includes_earlier_blur_passes() {
+    use crate::{ColorRangePicker, select_lab_3x3};
+    use lightcraft_develop::{LocalAdjustments, Mask, MaskComponent, MaskOp, MaskShape};
+    use lightcraft_geom::Point;
+
+    let (w, h) = (160, 120);
+    let (x, y) = (w / 2, h / 2);
+    let src = Rgb32f::from_fn(w, h, |cx, _| if cx.abs_diff(x) <= 1 { [1.0, 0.35, 0.1] } else { [0.06; 3] });
+    let info = SourceInfo::default();
+    let req = RenderRequest::fit(w, h);
+    let at = Point::new((x as f64 + 0.5) / w as f64, (y as f64 + 0.5) / h as f64);
+    let mut s = DevelopSettings::default();
+    s.masks.push(Mask {
+        id: 1,
+        components: vec![MaskComponent {
+            name: None,
+            op: MaskOp::Add,
+            invert: false,
+            shape: MaskShape::LuminanceRange { lo: 0.0, hi: 1.0, lo_feather: 0.1, hi_feather: 0.1 },
+        }],
+        adjust: LocalAdjustments { lens_blur: 100.0, ..Default::default() },
+        ..Default::default()
+    });
+    let plan = crate::plan(&src, &info, &s, &req);
+    let guide = crate::prepare_for_finish(&src, &info, &plan, &req);
+    let expected = select_lab_3x3(&guide.img, 0..w, 0..h, x, y, 1.0);
+    let no_blur = crate::color_range_sample(&src, &info, &DevelopSettings::default(), &req, at).unwrap();
+    assert_ne!(expected, no_blur, "the first blur changes the picked colour");
+
+    s.masks.push(Mask {
+        id: 2,
+        components: vec![MaskComponent {
+            name: None,
+            op: MaskOp::Add,
+            invert: false,
+            shape: MaskShape::ColorRange { samples: vec![expected], refine: 100.0 },
+        }],
+        adjust: LocalAdjustments { lens_blur: 100.0, ..Default::default() },
+        ..Default::default()
+    });
+    s.effects.glow.amount = 100.0;
+    let picked = ColorRangePicker::new(&src, &info, &s, &req, Some(2)).point(at).unwrap();
+    assert_eq!(picked, expected);
 }
 
 #[test]

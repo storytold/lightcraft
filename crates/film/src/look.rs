@@ -320,6 +320,11 @@ impl Toning {
         Self { highs, highs_reach: reach(p.highs_range), lows, lows_reach: reach(p.lows_range), saturation, is_identity }
     }
 
+    /// The saturation after the curve, as a chroma factor (0..2).
+    pub(crate) fn saturation(&self) -> f32 {
+        self.saturation
+    }
+
     /// One encoded RGB sample (0..1) toned and saturated, 0..1.
     pub fn apply(&self, mut c: [f32; 3]) -> [f32; 3] {
         if self.is_identity {

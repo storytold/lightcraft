@@ -7,7 +7,7 @@
 
 use crate::color::{self, Encoding};
 use crate::power::power;
-use crate::{Converter, EXACT_BELOW, LEVELS_CAP, Tables, film, lookup};
+use crate::{Converter, EXACT_BELOW, LEVELS_CAP, Tables, film, lifted, lookup};
 
 /// Samples per call of [`Converter::convert_lanes`].
 pub const LANES: usize = 64;
@@ -30,10 +30,18 @@ impl Converter {
         for (ch, lane) in v.iter_mut().enumerate() {
             self.levelled_lane(t, ch, lane);
         }
+        if let Some(h) = self.headroom {
+            for i in 0..n {
+                let p = self.graded::<true>([v[0][i], v[1][i], v[2][i]]);
+                let out = lifted(p, self.toned_with(t, p), h);
+                (v[0][i], v[1][i], v[2][i]) = (out[0], out[1], out[2]);
+            }
+            return;
+        }
         self.colour.apply_lanes(v);
         for (ch, lane) in v.iter_mut().enumerate() {
             for x in lane.iter_mut() {
-                *x = self.points(*x);
+                *x = self.points::<false>(*x);
             }
             for x in lane.iter_mut() {
                 *x = if *x < EXACT_BELOW { self.output_entry(*x, ch, t.folded) } else { lookup(&t.output[ch], *x) };

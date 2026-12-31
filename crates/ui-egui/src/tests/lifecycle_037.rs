@@ -107,7 +107,7 @@ fn bundled_faces_include_monochrome_emoji() {
     ctx.set_fonts(definitions);
     assert_emoji_glyphs(&ctx);
     let served = egui::Context::default();
-    crate::theme::install_fonts_with_served(&served, None, &[], &[], None);
+    crate::theme::install_fonts_with_served(&served, None, &[], &[], &[], None);
     assert_emoji_glyphs(&served);
 }
 

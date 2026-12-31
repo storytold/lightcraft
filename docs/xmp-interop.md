@@ -37,8 +37,9 @@ What we write (standard namespaces, so other tools can read the metadata):
 | Location | `Iptc4xmpCore:Location`, and `lc:location` (read only when the IPTC property is absent or blank) |
 | Film stock / film camera / film lens | `lc:filmStock` / `lc:filmCamera` / `lc:filmLens` (free text, written only when set) |
 | Develop settings | `lc:settings` — our complete `DevelopSettings` as JSON (exact round trip, incl. masks, spots, crop and the rendering process; settings without `process` are V1, see [process-versions.md](process-versions.md)) |
+| Masks' local Curves, a second copy | `lcKeep:maskCurves` (JSON, written only when a mask has a Curve; see *Older LightCraft versions* below) |
 
-`lc:` is `http://ns.lightcraft.app/lc/1.0/`.
+`lc:` is `http://ns.lightcraft.app/lc/1.0/`, `lcKeep:` is `http://ns.lightcraft.app/lc-keep/1.0/`.
 
 The film fields record what exposed a scanned negative. No XMP, Exif or IPTC property for a film stock, or for the
 film camera and lens, is documented by the Exif specification or by ExifTool's tag lists, so they live in `lc:`
@@ -104,6 +105,18 @@ truncated APP1 without an XMP signature. Separate reader cases in `sidecar::jpeg
 counted readers and injected limits for span/step boundaries, complete versus truncated APP1, early stopping,
 short reads and I/O errors.
 
+## Older LightCraft versions
+
+A LightCraft version older than a develop setting reads `lc:settings` without it, and its next save of that sidecar
+replaces everything in `lc:`. The catalog format keeps such a version out of a newer library, but not away from the
+sidecars. Masks' local Curves (catalog format 38) are therefore also written as `lcKeep:maskCurves`, in a namespace of
+its own: versions that merge into an existing sidecar (0.2.1 and newer) don't know it and leave it as it is. When this
+version reads the sidecar again, each curve goes back to the mask with the same id that still has one of the shapes it
+was made for. A mask deleted in the older version stays deleted, and so does its curve. When a mask has the id but none
+of the shapes (its only gradient was moved there, or it is a new mask), it gets no curve and the import or read reports
+"Mask Curve" as not imported. A mask replaced there by one with the same id and the same shape (Sky for Sky) does get
+the curve. The older version itself still shows and exports the photo without the curves.
+
 ## Saving into an existing sidecar
 
 A sidecar may already hold another application's data — e.g. its `crs:` develop settings and `xmpMM:History` — often
@@ -112,9 +125,9 @@ the only copy of those edits outside that application's catalog. Saving never dr
 - LightCraft **owns** the properties in the table above: `xmp:Rating`, `xmp:Label`, `dc:title`, `dc:description`,
   `dc:rights`, `dc:creator`, `dc:subject`, `lr:hierarchicalSubject`, `Iptc4xmpCore:Location`, `Iptc4xmpCore:AltTextAccessibility`,
   `Iptc4xmpCore:ExtDescrAccessibility`, `photoshop:City`/`State`/`Country`, `xmpRights:Marked`/`UsageTerms`/
-  `WebStatement` and everything in `lc:`. They are replaced on every save, and removed when LightCraft has no value
-  (clearing a title in LightCraft clears it in the file). All of them are read back on import, so the library starts
-  from what the sidecar said.
+  `WebStatement`, everything in `lc:` and `lcKeep:maskCurves`. They are replaced on every save, and removed when
+  LightCraft has no value (clearing a title in LightCraft clears it in the file). All of them are read back on import,
+  so the library starts from what the sidecar said.
 - The **capture time** (`exif:DateTimeOriginal`, `photoshop:DateCreated`) and **GPS** (`exif:GPSLatitude`,
   `exif:GPSLongitude`) are replaced only when LightCraft has a value; otherwise the file's stay.
 - **Everything else is kept byte for byte**: other namespaces (`crs:`, `xmpMM:`, the rest of `lr:`, unknown
@@ -151,6 +164,16 @@ name for an incoming RAW instead of renaming it to `b.dng`. Undo and redo check 
 have appeared since the original move. If the JPEG acquired `b.xmp` while the RAW was away, rename `b.xmp`
 to `b.jpg.xmp` in the same folder and retry Undo or Redo. If `b.jpg.xmp` already exists, preserve it and move
 `b.xmp` to a safe location outside the folder before retrying.
+
+Rename Photos and Move to Folder refuse a move if a different file would hide the photo’s XMP edits or
+prevent a sidecar from following it (issue #4718). This also protects a second sidecar that the current
+naming preference does not read. Choose a different name or folder to keep both files. If two selected
+photos need the same sidecar name, give them distinct names or move them to separate folders. Undo and Redo
+cannot choose another name or folder. If one is refused for this reason, move the file at the destination
+to a safe place outside the folder without replacing any file, then try Undo or Redo again.
+
+An identical packet can stay in place. Undo and Redo also leave both packets in place when reversing
+a copy of a stem sidecar that another photo still shares. A photo leaving in the same batch does not count.
 
 An import ranks the files it is adding the same way, before they are catalogued: a TIFF or JPEG arriving beside a
 raw of its stem reads its own `<file>.xmp` and takes nothing from the raw's `IMG_0001.xmp`, whether it arrives
@@ -522,13 +545,29 @@ with a blend mode other than Normal or with a mask are reported, not applied. Bi
 
 ## Profiles: 3D LUTs (`.cube`)
 
-`profile.import {paths}` (File ▸ Import Profiles & Presets…, drag & drop) reads `.cube` 3D LUTs — single files, folders
-or `.zip` bundles — as creative profiles: they appear in the profile browser under their folder's (or zip's) name and
-take the Amount slider (0–200 %) like the built-in looks. The LUT is applied to the finished, display-encoded colour
-(trilinear; `DOMAIN_MIN` / `DOMAIN_MAX` honoured; 1D LUTs are not supported); photos with a LUT profile render on the
-CPU. A library on disk keeps a copy of each file in its `Profiles/` folder.
+`profile.import {paths}` (File ▸ Import Profiles & Presets…, drag & drop) reads `.cube` 3D LUTs — single files,
+folders or `.zip` bundles — as creative profiles: they appear in the profile browser under their folder's (or zip's)
+name and take the Amount slider (0–200 %) like the built-in looks. The LUT is applied to the finished, display-encoded
+colour (trilinear; `DOMAIN_MIN` / `DOMAIN_MAX` honoured; 1D LUTs are not supported). A `.cube` file doesn't say which
+colour space it is for, so every one is read as sRGB: for another output space, or a display with a colour profile, it
+is resampled as a colour table is (below), and the photo keeps its look. The resampling grid has 64 cells across 0–1,
+so a LUT is looked up in sRGB for each pixel instead when the grid can't hold it: a point of the LUT inside 0–1 falls
+between the grid's (33, 17 and 65 points over 0–1 fit; 32 points, or a `DOMAIN_MIN` / `DOMAIN_MAX` bound off the grid,
+don't), its cells are narrower than the grid's, a value lies outside 0–1, or a value changes more than four times as
+fast as its input. So is any LUT at an Amount above 100 % or below a millionth. A colour outside sRGB gets what its sRGB
+render does, plus the part outside as far as the LUT keeps that colour. A library on disk keeps a copy of each file in
+its `Profiles/` folder.
 
 ## Profiles written as XMP (`PresetType="Look"`)
+
+Try [Balanced Color](examples/balanced-color.xmp) to see how a profile works without a colour table.
+Save the XMP file, choose **File → Import Profiles & Presets…**, then open the profile browser in **Edit**
+and select **Creative → Balanced Color**. Try a photo with bright colours and deep shadows.
+
+At **Amount 100%**, the profile lowers Saturation by 10 and Highlights by 8, raises Vibrance by 8 and
+Shadows by 6, and adds 4 to Contrast. It leaves white balance and your slider positions alone. Set Amount
+to 50% to halve the adjustments or 200% to double them, up to each slider's limits. At 0% you get the
+same rendering as **Color** with your edits intact. To return to a different previous profile, select it again.
 
 A third-party creative profile is an XMP file with `crs:PresetType="Look"`. Both `profile.import` and `preset.import`
 (single files, folders and `.zip` packs, which mix presets and profiles) make it an imported profile, never a preset:
