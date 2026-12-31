@@ -1709,6 +1709,12 @@ impl Session {
         Ok(())
     }
 
+    /// Whether what presets.json doesn't hold yet is only what opening the library resolved ([`Library::presets_opened`]),
+    /// nothing the user changed. A library on a read-only drive could never save it.
+    fn only_opening_changed_presets(&self) -> bool {
+        self.library.as_ref().is_some_and(|l| l.presets_opened == Some(self.presets.generation()) && !l.presets_saved.profile_lists_differ(self))
+    }
+
     /// Write presets.json if the preset list (presets, made groups, stars) changed since it was last
     /// written. A failed write stays due, retried by the next command and the frame loop.
     fn save_presets_if_due(&mut self) -> std::result::Result<(), String> {
@@ -1716,6 +1722,7 @@ impl Session {
         if !due {
             return Ok(());
         }
+        let only_opening_changed = self.only_opening_changed_presets();
         let presets = presets_json(self);
         let mut state = PresetsSaved::state_of(self);
         state.hash = bytes_hash(presets.as_bytes());
@@ -1724,8 +1731,15 @@ impl Session {
             lib.presets_saved = state;
             lib.presets_error = None;
         } else if let Err(e) = lib.files.write_atomic("presets.json", presets.as_bytes()) {
-            // the state stays stale: retried by the next command and the frame loop (backing off);
-            // meanwhile the presets count as unsaved, so the UI warns and a backup refuses
+            // the state stays stale: retried by the next command
+            if only_opening_changed {
+                // (nothing of the user's is unsaved: no warning, and nothing to ask about before quitting)
+                log::warn!("library: presets: {e}");
+                lib.presets_error = None;
+                return Err(e.to_string());
+            }
+            // and by the frame loop (backing off); meanwhile the presets count as unsaved, so the UI warns and a
+            // backup refuses
             log::error!("library: presets: {e}");
             lib.presets_error = Some(format!("presets: {e}"));
             lib.retry_at = Some(web_time::Instant::now() + RETRY_BACKOFF);
@@ -2053,10 +2067,7 @@ impl Session {
         }
         // (what only opening changed is no reason to stay: a library on a read-only drive could never be left)
         if let Err(e) = self.save_presets_if_due()
-            && !self
-                .library
-                .as_ref()
-                .is_some_and(|l| l.presets_opened == Some(self.presets.generation()) && !l.presets_saved.profile_lists_differ(self))
+            && !self.only_opening_changed_presets()
         {
             return Err(EngineError::NotSaved(format!("the open library's presets aren't on disk yet, so it stays open: {e}")));
         }

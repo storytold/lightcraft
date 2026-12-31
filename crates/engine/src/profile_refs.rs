@@ -33,6 +33,8 @@ const FINGERPRINT: &str = "fingerprint";
 
 /// The key of `profile.look` that says (`true`) its fingerprint is that of a stand-in: a profile of the same name in
 /// another group than the reference names. The profile it does name takes its place.
+/// For a profile without a fingerprint (its file can't be read, or isn't the library's own copy), which is found by its
+/// id meanwhile, `false` says that it isn't a stand-in, so that it stays the reference's own when it is renamed.
 const PROVISIONAL: &str = "provisional";
 
 /// The key of `profile.look` that keeps the fingerprint of the profile that fills in while none has the file of
@@ -238,8 +240,13 @@ fn names(look: &Value, p: &LutProfile) -> bool {
     names_uuid(look, p) || text("name").is_some_and(|n| n == norm(&p.name)) && text("group").is_none_or(|g| g == norm(&p.group))
 }
 
+/// What `look` says about the profile it found ([`PROVISIONAL`]; `None`: nothing).
+fn provisional(look: &Value) -> Option<bool> {
+    look.get(PROVISIONAL).and_then(Value::as_bool)
+}
+
 fn is_provisional(look: &Value) -> bool {
-    look.get(PROVISIONAL).and_then(Value::as_bool) == Some(true)
+    provisional(look) == Some(true)
 }
 
 /// Resolve `look` (a `profile.look` value) against the imported profiles `luts` by UUID and name ([`named`]), else
@@ -269,9 +276,10 @@ fn uuid_rules_out(look: &Value, luts: &[LutProfile], p: &LutProfile) -> bool {
 /// ([`apply`]): the profiles whose file has that fingerprint ([`LutProfile::digest`]) come first.
 /// Those its UUID rules out don't count ([`uuid_rules_out`]). Among
 /// several the one the preset applies now (`current`) stays, else name and group decide, else the first. A reference
-/// that none of them is left for keeps `current` while that one's file can't be read, else takes the profile it names,
-/// else the one that filled in before ([`FILLS_IN`]), else is resolved by [`resolve`]. One that keeps a stand-in's
-/// fingerprint ([`PROVISIONAL`]) takes the profile it names as soon as that is there.
+/// that none of them is left for keeps `current` while that one has no fingerprint to find it by, else takes the profile
+/// it names, else the one that filled in before ([`FILLS_IN`]), else is resolved by [`resolve`]. One whose profile only
+/// stands in ([`PROVISIONAL`]) or fills in takes the profile it names as soon as that is there, whether or not the
+/// other has a fingerprint.
 fn resolve_in(look: &Value, luts: &[LutProfile], current: Option<&str>) -> Resolved {
     let by_name = std::cell::LazyCell::new(|| named(look, luts.iter()));
     let named_itself = || by_name.filter(|p| names(look, p));
@@ -279,15 +287,21 @@ fn resolve_in(look: &Value, luts: &[LutProfile], current: Option<&str>) -> Resol
         let same: Vec<&LutProfile> = luts.iter().filter(|p| p.digest == Some(fp) && !uuid_rules_out(look, luts, p)).collect();
         same.iter().copied().find(|p| Some(p.id.as_str()) == current).or_else(|| named(look, same.iter().copied())).or_else(|| same.first().copied())
     };
-    // the profile it applies stays while its file can't be read: by its name, a namesake could take its place (its id
-    // is all there is to go by meanwhile)
-    let unread = || luts.iter().find(|p| Some(p.id.as_str()) == current && p.digest.is_none() && !uuid_rules_out(look, luts, p));
+    // the profile it applies stays while its id is all there is to go by: by its name, a namesake could take its place.
+    // (its file can't be read, or couldn't when the reference found it, so that no fingerprint of it is kept)
+    let by_id = || {
+        let unknown = |p: &LutProfile| p.digest.is_none() || kept_fingerprint(look).is_none() && provisional(look).is_some();
+        luts.iter().find(|p| Some(p.id.as_str()) == current && unknown(p) && !uuid_rules_out(look, luts, p))
+    };
+    // that profile is the reference's own, not one that stands or fills in
+    let own = look.get(FILLS_IN).is_none() && provisional(look).map_or(kept_fingerprint(look).is_some(), |stands_in| !stands_in);
     let found = is_provisional(look)
         .then(named_itself)
         .flatten()
         .or_else(|| kept_fingerprint(look).and_then(of_file))
-        .or_else(unread)
+        .or_else(|| own.then(by_id).flatten())
         .or_else(named_itself)
+        .or_else(by_id)
         .or_else(|| fingerprint_at(look, FILLS_IN).and_then(of_file));
     found.map_or_else(|| resolve(look, luts), |p| Resolved::Imported(p.id.clone()))
 }
@@ -317,35 +331,42 @@ fn apply(settings: &mut Value, luts: &[LutProfile]) -> Option<(Resolved, bool)> 
             // a fingerprint kept from before stays unless the profile is the one the reference names by UUID (a new
             // version of it) or takes the place of a stand-in: one found by its name alone may be another file of
             // that name, or another stand-in, and the file the reference keeps is still found when it is imported.
-            // The fingerprint of the profile that fills in meanwhile goes to `FILLS_IN`. A profile whose file can't be
-            // read has none: one that starts to fill in now leaves it empty there, so that its fingerprint isn't taken
-            // for the kept one's once the file is back ([`follow_new_version`]).
-            if found.is_some_and(|p| p.digest.is_none() && current.as_ref() != Some(&p.id))
-                && kept_fingerprint(&look).is_some()
-                && look.get(FILLS_IN).is_none()
-            {
-                look[FILLS_IN] = json!("");
-            }
-            if let Some(p) = found
-                && let Some(fp) = p.digest
-            {
+            // The fingerprint of the profile that fills in meanwhile goes to `FILLS_IN`.
+            if let Some(p) = found {
                 let kept = kept_fingerprint(&look);
                 let is_named = names(&look, p);
-                let replaces = kept.is_none() || names_uuid(&look, p) || is_provisional(&look) && is_named;
+                let applied = current.as_ref() == Some(&p.id);
+                // (one that was the reference's own while it had no fingerprint may have been renamed since)
+                let own = is_named || applied && provisional(&look) == Some(false);
+                let takes_over = kept.is_none() || is_provisional(&look) && is_named;
+                let replaces = takes_over || names_uuid(&look, p);
                 if let Some(o) = look.as_object_mut() {
-                    let fingerprint = json!(Hash128(fp).to_string());
-                    if replaces || kept == Some(fp) {
-                        o.remove(FILLS_IN);
-                    } else {
-                        o.insert(FILLS_IN.into(), fingerprint.clone());
-                    }
-                    if replaces {
-                        o.insert(FINGERPRINT.into(), fingerprint);
-                        if is_named {
-                            o.remove(PROVISIONAL);
+                    if let Some(fp) = p.digest {
+                        let fingerprint = json!(Hash128(fp).to_string());
+                        if replaces || kept == Some(fp) {
+                            o.remove(FILLS_IN);
                         } else {
-                            o.insert(PROVISIONAL.into(), json!(true));
+                            o.insert(FILLS_IN.into(), fingerprint.clone());
                         }
+                        if replaces {
+                            o.insert(FINGERPRINT.into(), fingerprint);
+                            if own {
+                                o.remove(PROVISIONAL);
+                            } else {
+                                o.insert(PROVISIONAL.into(), json!(true));
+                            }
+                        }
+                    } else if takes_over {
+                        // a kept fingerprint goes, unless it is this profile's from before
+                        if !applied || o.contains_key(FILLS_IN) {
+                            o.remove(FINGERPRINT);
+                            o.remove(FILLS_IN);
+                        }
+                        o.insert(PROVISIONAL.into(), json!(!own));
+                    } else if !applied {
+                        // one that starts to fill in leaves this empty, so that its fingerprint isn't taken for the
+                        // kept one's once its file is back ([`follow_new_version`])
+                        o.entry(FILLS_IN).or_insert(json!(""));
                     }
                 }
             }

@@ -949,3 +949,169 @@ fn a_preset_imported_while_its_profiles_file_is_missing_is_that_profiles() {
     let s = reopen(s, &lib);
     assert_eq!(applied(&s), Some(json!(id)), "back changed");
 }
+
+/// A library with the profiles of the folders of `files`, none of them with a fingerprint once it is opened again: their
+/// copies are missing (put back by the second value), or, with `linked`, the library's profiles folder is a link.
+fn without_fingerprints(lib: &Path, files: &[&String], linked: bool) -> (Session, Vec<(String, Vec<u8>)>) {
+    let mut s = Session::new().with_fs();
+    s.open_library(lib, true).unwrap();
+    s.execute("profile.import", &json!({"paths": files.iter().map(|f| folder(f)).collect::<Vec<_>>()})).unwrap();
+    let copies: Vec<(String, Vec<u8>)> = s.lut_profiles.iter().map(|p| (p.file.clone(), std::fs::read(&p.file).unwrap())).collect();
+    s.persist().unwrap();
+    s.close_library().unwrap();
+    drop(s);
+    if linked {
+        #[cfg(unix)]
+        {
+            let profiles = Path::new(&copies[0].0).parent().unwrap();
+            let elsewhere = lib.join("elsewhere");
+            std::fs::rename(profiles, &elsewhere).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, profiles).unwrap();
+        }
+    } else {
+        for (file, _) in &copies {
+            std::fs::remove_file(file).unwrap();
+        }
+    }
+    let mut s = Session::new().with_fs();
+    s.open_library(lib, false).unwrap();
+    assert!(s.lut_profiles.iter().all(|p| p.digest.is_none()), "no fingerprint");
+    (s, copies)
+}
+
+/// Whether the library's profiles folder is a link, for each way its profiles have no fingerprint here.
+fn ways_without_fingerprints() -> &'static [bool] {
+    if cfg!(unix) { &[false, true] } else { &[false] }
+}
+
+/// A stand-in without a fingerprint only stands in, too: the preset keeps it through a rename and a restart, and takes
+/// the profile it names once that is imported, which it then keeps.
+#[test]
+fn a_stand_in_without_a_fingerprint_gives_way_to_the_profile_a_preset_names() {
+    for &linked in ways_without_fingerprints() {
+        for renamed in [false, true] {
+            let what = format!("linked: {linked}, renamed: {renamed}");
+            let src = TestDir::new("refs-standin-none-src");
+            let lib = TestDir::new("refs-standin-none-lib");
+            let a = write(&src, "Pack A", "Portra.cube", &cube(0.5));
+            let b = write(&src, "Pack B", "Portra.cube", &cube(0.9));
+            let (mut s, _) = without_fingerprints(&lib, &[&a], linked);
+            s.execute("preset.import", &json!({"paths": [write(&src, "Presets", "portra.xmp", PRESET)]})).unwrap();
+            let other = id_of(&s, "Portra", "Pack A");
+            assert_eq!(applied(&s), Some(json!(other)), "it stands in ({what})");
+            if renamed {
+                s.execute("profile.renameImported", &json!({"id": other, "name": "Portra Cold"})).unwrap();
+            }
+            let mut s = reopen(s, &lib);
+            assert_eq!(applied(&s), Some(json!(other)), "and is kept ({what})");
+            s.execute("profile.import", &json!({"paths": [folder(&b)]})).unwrap();
+            let ours = id_of(&s, "Portra", "Pack B");
+            assert_eq!(applied(&s), Some(json!(ours)), "the profile it names ({what})");
+            s.execute("profile.renameImported", &json!({"id": ours, "name": "Portra Warm"})).unwrap();
+            assert_eq!(applied(&reopen(s, &lib)), Some(json!(ours)), "and kept ({what})");
+        }
+    }
+}
+
+/// A stand-in whose file is back gets its fingerprint kept, still as a stand-in, also when it was renamed meanwhile.
+#[test]
+fn a_stand_in_renamed_while_its_file_is_missing_is_kept_as_a_stand_in() {
+    let src = TestDir::new("refs-standin-back-src");
+    let lib = TestDir::new("refs-standin-back-lib");
+    let a = write(&src, "Pack A", "Portra.cube", &cube(0.5));
+    let b = write(&src, "Pack B", "Portra.cube", &cube(0.9));
+    let (mut s, copies) = without_fingerprints(&lib, &[&a], false);
+    s.execute("preset.import", &json!({"paths": [write(&src, "Presets", "portra.xmp", PRESET)]})).unwrap();
+    let other = id_of(&s, "Portra", "Pack A");
+    s.execute("profile.renameImported", &json!({"id": other, "name": "Portra Cold"})).unwrap();
+    std::fs::write(&copies[0].0, &copies[0].1).unwrap();
+    let mut s = reopen(s, &lib);
+    assert_eq!((digest_of(&s, &other).is_some(), applied(&s)), (true, Some(json!(other))), "back");
+    s.execute("profile.import", &json!({"paths": [folder(&b)]})).unwrap();
+    assert_eq!(applied(&s), Some(json!(id_of(&s, "Portra", "Pack B"))), "the profile it names");
+}
+
+/// The profile a preset names is its own also while it has no fingerprint: renamed or moved then, it is kept beside a
+/// profile that takes its old name and group, and once its file is back.
+#[test]
+fn a_profile_without_a_fingerprint_keeps_its_presets_when_renamed_or_moved() {
+    for &linked in ways_without_fingerprints() {
+        for (command, change) in [("profile.renameImported", json!({"name": "Mine"})), ("profile.moveImported", json!({"group": "Pack Z"}))] {
+            let what = format!("linked: {linked}, {command}");
+            let src = TestDir::new("refs-own-none-src");
+            let lib = TestDir::new("refs-own-none-lib");
+            let own = write(&src, "Pack B", "Portra.cube", &cube(0.8));
+            let namesake = write(&src.join("namesake"), "Pack B", "Portra.cube", &cube(0.6));
+            let (mut s, copies) = without_fingerprints(&lib, &[&own], linked);
+            s.execute("preset.import", &json!({"paths": [write(&src, "Presets", "portra.xmp", PRESET)]})).unwrap();
+            let id = id_of(&s, "Portra", "Pack B");
+            assert_eq!(applied(&s), Some(json!(id)), "{what}");
+            let mut args = change;
+            args["id"] = json!(id);
+            s.execute(command, &args).unwrap();
+            assert_eq!(applied(&s), Some(json!(id)), "changed ({what})");
+            s.execute("profile.import", &json!({"paths": [folder(&namesake)]})).unwrap();
+            assert_eq!(applied(&s), Some(json!(id)), "beside a namesake ({what})");
+            if !linked {
+                std::fs::write(&copies[0].0, &copies[0].1).unwrap();
+            }
+            let s = reopen(s, &lib);
+            assert_eq!(applied(&s), Some(json!(id)), "opened again ({what})");
+            assert_eq!(applied(&reopen(s, &lib)), Some(json!(id)), "and again ({what})");
+        }
+    }
+}
+
+/// The profile a preset names takes a stand-in's place for good also when it is the one without a fingerprint: the
+/// preset doesn't go back to the stand-in, whose fingerprint it kept, when that profile is renamed.
+#[test]
+fn a_named_profile_without_a_fingerprint_replaces_a_stand_in_for_good() {
+    let src = TestDir::new("refs-named-none-src");
+    let a = write(&src, "Pack A", "Portra.cube", &cube(0.5));
+    let b = write(&src, "Pack B", "Portra.cube", &cube(0.9));
+    let mut s = Session::with_demo();
+    s.execute("profile.import", &json!({"paths": [folder(&a)]})).unwrap();
+    s.execute("preset.import", &json!({"paths": [write(&src, "Presets", "portra.xmp", PRESET)]})).unwrap();
+    assert_eq!(applied(&s), Some(json!(id_of(&s, "Portra", "Pack A"))), "it stands in");
+    let exported = src.join("portra.lcpreset").to_string_lossy().to_string();
+    s.execute("preset.export", &json!({"path": exported})).unwrap();
+    // (both in a library where neither has a fingerprint, then only the stand-in's file is back)
+    let lib = TestDir::new("refs-named-none-lib");
+    let (mut s, copies) = without_fingerprints(&lib, &[&a, &b], false);
+    s.execute("preset.import", &json!({"paths": [exported]})).unwrap();
+    let ours = id_of(&s, "Portra", "Pack B");
+    assert_eq!(applied(&s), Some(json!(ours)), "the profile it names");
+    s.execute("profile.renameImported", &json!({"id": ours, "name": "Portra Warm"})).unwrap();
+    let stand_in = id_of(&s, "Portra", "Pack A");
+    let file = s.lut_profiles.iter().find(|p| p.id == stand_in).map(|p| p.file.clone()).unwrap();
+    std::fs::write(&file, &copies.iter().find(|(f, _)| *f == file).unwrap().1).unwrap();
+    let s = reopen(s, &lib);
+    assert!(digest_of(&s, &stand_in).is_some(), "the stand-in's file is back");
+    assert_eq!(applied(&s), Some(json!(ours)), "kept");
+}
+
+/// A profile that fills in without a fingerprint gives way to one with the name and group the preset names, as one with
+/// a fingerprint does.
+#[test]
+fn a_fill_in_without_a_fingerprint_gives_way_to_the_profile_a_preset_names() {
+    for missing in [false, true] {
+        let src = TestDir::new("refs-fill-in-none-src");
+        let lib = TestDir::new("refs-fill-in-none-lib");
+        let b = write(&src, "Pack B", "Portra.cube", &cube(0.9));
+        let c = write(&src, "Pack C", "Portra.cube", &cube(0.7));
+        let newer = write(&src.join("newer"), "Pack B", "Portra.cube", &cube(0.8));
+        let mut s = Session::new().with_fs();
+        s.open_library(&*lib, true).unwrap();
+        s.execute("profile.import", &json!({"paths": [folder(&b), folder(&c)]})).unwrap();
+        s.execute("preset.import", &json!({"paths": [write(&src, "Presets", "portra.xmp", PRESET)]})).unwrap();
+        let (own, other) = (id_of(&s, "Portra", "Pack B"), id_of(&s, "Portra", "Pack C"));
+        if missing {
+            std::fs::remove_file(s.lut_profiles.iter().find(|p| p.id == other).map(|p| p.file.clone()).unwrap()).unwrap();
+        }
+        let mut s = reopen(s, &lib);
+        s.execute("profile.deleteImported", &json!({"id": own})).unwrap();
+        assert_eq!((digest_of(&s, &other).is_none(), applied(&s)), (missing, Some(json!(other))), "it fills in");
+        s.execute("profile.import", &json!({"paths": [folder(&newer)]})).unwrap();
+        assert_eq!(applied(&s), Some(json!(id_of(&s, "Portra", "Pack B"))), "missing: {missing}");
+    }
+}

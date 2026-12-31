@@ -1451,9 +1451,16 @@ fn a_library_whose_presets_only_opening_changed_can_be_left_without_saving() {
     drop(s);
     files.set_failing(true);
     type Change = fn(&mut Session);
-    let cases: [(&str, bool, Change); 3] = [
+    let cases: [(&str, bool, Change); 5] = [
         ("nothing", true, |_| {}),
+        ("a preset", false, |s| s.presets.iter_mut().find(|p| p.id == "mine").unwrap().favorite = true),
         ("a star", false, |s| s.profile_favorites.push("lut:portra".into())),
+        ("a star taken back", true, |s| {
+            s.profile_favorites.push("lut:portra".into());
+            s.persist().unwrap();
+            assert!(s.unsaved().is_some(), "the star");
+            s.profile_favorites.pop();
+        }),
         ("a renamed profile", false, |s| {
             s.lut_profiles[0].name = "Renamed".into();
             crate::profile_refs::refresh(s);
@@ -1462,8 +1469,11 @@ fn a_library_whose_presets_only_opening_changed_can_be_left_without_saving() {
     for (what, leaves, change) in cases {
         let mut s = open_files(&files);
         s.persist().unwrap();
-        assert!(s.unsaved().is_some(), "the fingerprint isn't saved");
+        s.persist_if_dirty();
+        assert_eq!(s.unsaved(), None, "opening alone leaves nothing of the user's unsaved");
         change(&mut s);
+        s.persist().unwrap();
+        assert_eq!(s.unsaved().is_none(), leaves, "{what} changed");
         let other = LibraryStores { dir: "other".into(), catalog: Box::new(MemStore::new()), files: Box::new(MemStore::new()), on_disk: false };
         assert_eq!(s.open_library_in(other, false).is_ok(), leaves, "{what} changed");
     }
