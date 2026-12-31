@@ -671,6 +671,9 @@
   of the other selected photos, and the photo itself no longer counts as cropped. A few other sizes had the same
   rounding, such as 7728 × 5152 with 3 × 2 (issue #7398).
 
+- On Windows, choosing photos on a camera or phone in the Import Photos dialog says that they have no path there, and
+  that **File ▸ Import from Device** imports them. Nothing happened before (#4155).
+
 ### Export asks before it uses a raw file's embedded JPEG
 - LightCraft shows a raw file it can't decode, such as a Nikon High Efficiency NEF, from the camera's embedded JPEG
   preview. An export was made from that JPEG too, with the camera's picture style in it, and didn't say so. The Export
