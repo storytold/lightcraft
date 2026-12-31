@@ -1,4 +1,4 @@
-use super::look_fit::dro_off;
+use super::look_fit::{dro_off, sony_dro_off_tone};
 use super::pairs::{FitPolicy, Pair, Pairs, displayed, luma};
 use super::{CameraTone, Rgb32f, ToneMap, luminance_2020};
 
@@ -9,6 +9,9 @@ pub(super) enum ToneFit {
     Quantile,
     /// [`fit_tone_conditional`]: the earlier fit, kept as the fallback.
     ConditionalMedian,
+    /// [`fit_tone_narrow`]: the last attempt, for nearly uniform scenes only. Not in
+    /// [`TONE_FITS`](super::pairs::TONE_FITS): photos the other fits take keep their curve.
+    Narrow,
 }
 
 impl ToneFit {
@@ -16,6 +19,7 @@ impl ToneFit {
         match self {
             ToneFit::Quantile => fit_tone(pairs),
             ToneFit::ConditionalMedian => fit_tone_conditional(pairs),
+            ToneFit::Narrow => fit_tone_narrow(pairs),
         }
     }
 }
@@ -61,7 +65,8 @@ pub(super) fn clipped_highlights(sensor: &Rgb32f, reference: &Rgb32f, clipped: &
 /// well: in a hazy ILCE-7RM4 burst the frames at 1.46–1.49 opened with the neutral fallback (no full or partial
 /// look, 18 L* darker than the camera JPEG) while the frame at 1.51 fitted at a held-out RMS of
 /// 0.013, as the others do once allowed (issue #631). Across 135 public Sony files the lowest is 4.0.
-/// A curve under [`NARROW_TONE_RANGE`] must also pass [`highlights_hold`].
+/// A curve under [`NARROW_TONE_RANGE`] must also pass [`highlights_hold`]. A scene under this limit
+/// gets a curve only from [`fit_tone_narrow`].
 const MIN_TONE_RANGE: f32 = 1.2;
 
 /// [`MIN_TONE_RANGE`] before issue #631. A curve fitted to a narrower range than this must also
@@ -108,7 +113,9 @@ impl FitContext {
 /// the frame's [`highlights`] (camera JPEG luminance 0.85 and up, left out of the fit) no further
 /// from the camera JPEG than the neutral fallback does, with the tone curve as the photo will get
 /// it (lowered for DRO), in luminance alone for a black-and-white JPEG. Only asked of curves narrower than
-/// [`NARROW_TONE_RANGE`]: true for wider ones, and for frames without such pixels.
+/// [`NARROW_TONE_RANGE`]: true for wider ones, and for frames without such pixels. A
+/// [`ToneFit::Narrow`] curve's knots span a lot through its extension, so its callers ask
+/// [`keeps_highlights`] and [`keeps`] instead.
 pub(super) fn highlights_hold(tone: &CameraTone, check: &FitContext, colour: impl Fn([f64; 3]) -> [f64; 3]) -> bool {
     let knots = tone.knots();
     knots[31][0] >= knots[0][0] * NARROW_TONE_RANGE || keeps_highlights(tone, check, colour)
@@ -177,6 +184,116 @@ pub(super) fn fit_tone(pairs: Vec<(f64, f64)>) -> Option<CameraTone> {
         return None;
     }
     CameraTone::new(limit_elasticity(knots, &pairs)?)
+}
+
+/// Knots [`fit_tone_narrow`] matches to the photo. Fewer than the 32 of a whole curve, as the rest extend it.
+const TAUGHT_KNOTS: usize = 12;
+/// EV below its first taught knot that the extension of [`fit_tone_narrow`] reaches.
+const NARROW_BELOW_EV: f32 = 8.0;
+
+/// The tone curve of a nearly uniform scene (under [`MIN_TONE_RANGE`], e.g. a frame of plain sky),
+/// which the other fits refuse, leaving the photo dark and grey (issue #7557): quantile matching
+/// over what the photo shows, continued outside it along a typical camera curve (Sony's without
+/// DRO, [`sony_dro_off_tone`]) placed through the photo's level. `None` for wider scenes, which are
+/// the other fits'.
+fn fit_tone_narrow(pairs: Vec<(f64, f64)>) -> Option<CameraTone> {
+    if pairs.len() < 128 || !pairs.iter().all(|(x, y)| x.is_finite() && *x > 0.0 && y.is_finite()) {
+        return None;
+    }
+    let mut xs: Vec<f64> = pairs.iter().map(|p| p.0).collect();
+    let mut ys: Vec<f64> = pairs.iter().map(|p| p.1).collect();
+    xs.sort_by(f64::total_cmp);
+    ys.sort_by(f64::total_cmp);
+    let (first, last) = (bin_median(&xs, 0, 32)?, bin_median(&xs, 31, 32)?);
+    if last >= first * MIN_TONE_RANGE {
+        return None;
+    }
+    let mut taught: Vec<[f32; 2]> = Vec::with_capacity(32);
+    for i in 0..TAUGHT_KNOTS {
+        let (x, y) = (bin_median(&xs, i, TAUGHT_KNOTS)?, bin_median(&ys, i, TAUGHT_KNOTS)?);
+        // bins of a flat frame can share their scene value
+        let [px, py] = taught.last().copied().unwrap_or([0.0; 2]);
+        if x > px {
+            taught.push([x, y.max(py).min(0.999)]);
+        }
+    }
+    if taught.len() < 2 {
+        return None;
+    }
+    let typical = sony_dro_off_tone()?;
+    let gain = gain_through(&typical, *taught.get(taught.len() / 2)?)?;
+    let knots = extend_narrow(&taught, &typical, gain)?;
+    if lightcraft_pipeline::profiling() {
+        eprintln!(
+            "[profile] camera tone: nearly uniform scene (range {:.3}), curve extended along a typical camera curve (gain {gain:.3})",
+            last / first
+        );
+    }
+    CameraTone::new(limit_elasticity(knots, &pairs)?)
+}
+
+/// The median of the `i`-th of `count` equal bins of `sorted`.
+fn bin_median(sorted: &[f64], i: usize, count: usize) -> Option<f32> {
+    let (a, b) = (i * sorted.len() / count, (i + 1) * sorted.len() / count);
+    sorted.get(a + (b - a) / 2).map(|v| *v as f32)
+}
+
+/// The scene gain that puts `curve` through `knot`: `curve.apply(x * gain) == y`. `None` when the
+/// curve doesn't reach `y`.
+fn gain_through(curve: &CameraTone, [x, y]: [f32; 2]) -> Option<f32> {
+    let (mut lo, mut hi) = (1e-6_f32, 1e3_f32);
+    if curve.apply(lo) >= y || curve.apply(hi) < y {
+        return None;
+    }
+    // the curve is monotone: bisect in stops
+    for _ in 0..48 {
+        let mid = (lo * hi).sqrt();
+        if curve.apply(mid) < y {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let gain = hi / x;
+    (gain.is_finite() && gain > 0.0).then_some(gain)
+}
+
+/// The `taught` knots made into a whole curve with `typical` (read at `x * gain`): the remaining
+/// knots lie evenly in EV below them, and above them up to where `typical` ends. As in
+/// [`extend_tone`](super::proxy::extend_tone), the extension fades over 1 EV from the level of the
+/// taught end onto the typical curve.
+fn extend_narrow(taught: &[[f32; 2]], typical: &CameraTone, gain: f32) -> Option<[[f32; 2]; 32]> {
+    let (first, last) = (*taught.first()?, *taught.last()?);
+    let continued = |x: f32, end: [f32; 2]| {
+        let at = typical.apply(end[0] * gain);
+        let ratio = if at > 0.0 && end[1] > 0.0 { end[1] / at } else { 1.0 };
+        let t = (x / end[0]).log2().abs().clamp(0.0, 1.0);
+        let w = t * t * (3.0 - 2.0 * t);
+        [x, typical.apply(x * gain) * ratio.powf(1.0 - w)]
+    };
+    let spare = 32usize.checked_sub(taught.len())?;
+    let above_ev = (typical.knots()[31][0] / gain / last[0]).log2();
+    let above = if above_ev > 0.2 { spare / 2 } else { 0 };
+    let below = spare - above;
+    let mut curve = Vec::with_capacity(32);
+    for k in 0..below {
+        let ev = NARROW_BELOW_EV * (below - k) as f32 / below as f32;
+        let [x, y] = continued(first[0] * (-ev).exp2(), first);
+        // the extension must not lift what the photo taught
+        curve.push([x, y.min(first[1])]);
+    }
+    curve.extend_from_slice(taught);
+    for k in 1..=above {
+        curve.push(continued(last[0] * (above_ev * k as f32 / above as f32).exp2(), last));
+    }
+    let mut knots: [[f32; 2]; 32] = curve.try_into().ok()?;
+    // monotone and below white whatever the two curves do
+    let mut floor = 0.0f32;
+    for knot in &mut knots {
+        knot[1] = knot[1].max(floor).min(0.999);
+        floor = knot[1];
+    }
+    Some(knots)
 }
 
 /// Largest log-log slope (elasticity, d ln y / d ln x with [`ELASTICITY_BLACK`] added to y) a fitted tone curve may

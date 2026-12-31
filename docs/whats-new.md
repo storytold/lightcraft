@@ -2,11 +2,22 @@
 
 ## Unreleased
 
+### Fewer photos of plain sky open dark and grey
+- A raw that shows almost nothing but an even sky (or another nearly uniform surface) could open darker and greyer
+  than the shots around it, because there was too little contrast to learn the camera's look from. LightCraft now
+  tries to learn it from what little contrast there is. A photo whose camera JPEG doesn't clearly match the raw still
+  opens as before, and so do photos that already got their look from the JPEG (issue #7557).
+
 ### Your own fonts in the browser version
 - A site that hosts LightCraft can add fonts for album names, keywords and other interface text, for example Vazirmatn
   for Persian, without rebuilding it: put them in the fonts folder next to the page and list them in
   fonts/manifest.txt (#7503). A font is downloaded when text needs its script. HOSTING.md in the web download has an
   example. Watermarks and slideshow text keep using the fonts built into LightCraft.
+
+### A script hears that Edit In can't open an editor
+- For agents and scripts: `lightcraft-cli snapshot` can't start another program, but `photo.editInExternal` and
+  `photo.editInPhotoCraft` made their copies there and reported success. They now fail and make no copy, so the run
+  exits non-zero. `photo.editExternal` still makes copies without opening them (#7572).
 
 ### Convert Negative and Edit point to each other
 - With a conversion on, Convert Negative says that its edits are for the conversion and that further settings are in
@@ -2609,6 +2620,19 @@
   about 18 ms to about 10 ms between a frame being handed to macOS and macOS compositing it, with the same 120 frames
   a second. On a Mac the window also holds one drawable less: its width × height × 4 bytes, 15–22 MB for a
   1200–1500-point-wide window on a Retina display.
+
+## 2026-10-28
+
+### Choose how many of a person's faces a name suggestion is based on
+- Settings ▸ Faces ▸ Matching ▸ Faces per person in a match: a face was always matched to a person by the mean of the
+  2 of their faces most like it, so in a large library two odd photos of someone (blurred, in profile) were enough for
+  a stranger to be suggested as them, and confirming the suggestions in a batch then snowballed. Choose 1 to 8 (2 is
+  still the default): more faces mean fewer wrong suggestions for people with many photos. Only the scores of people
+  with more faces than the count before can fall: a person with fewer faces is scored on the ones they have, so one
+  face keeps the same score at every count. It applies to name suggestions, a person's More faces and the unnamed
+  faces. Agents:
+  `faces.matching {topFaces}`; `faces.suggest` and `faces.evaluate` take `topFaces` too, so `faces.evaluate` can
+  compare counts on your own photos. (#3250)
 
 ## 2026-10-24
 
