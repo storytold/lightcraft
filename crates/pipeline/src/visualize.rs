@@ -563,7 +563,7 @@ fn point_color_range(img: &mut Rgba8, k: &PointK) {
 }
 
 /// [`Overlay::MixerBand`]: each pixel keeps colour in proportion to the band's hue weight. Through V17,
-/// Hue and Luminance also fade with the legacy chroma ramp. From V18, all three sliders show the shared
+/// Hue and Luminance also fade with the legacy chroma ramp. From V22, all three sliders show the shared
 /// fitted hue shape, independent of the slider response's chroma and lightness terms.
 /// The preview estimates the band's coverage from the finished 8-bit sRGB pixels, after tone curves,
 /// later colour edits and gamut mapping can change their hues. The app converts this result for a display
@@ -581,7 +581,7 @@ fn mixer_band_range(img: &mut Rgba8, band: u8, sat: bool, process: Process) {
             let lin = [lut[px[0] as usize], lut[px[1] as usize], lut[px[2] as usize]];
             let c = std::array::from_fn(|r| m[r][0] * lin[0] + m[r][1] * lin[1] + m[r][2] * lin[2]);
             let [_, chroma, hue] = lab_to_lch(oklab_from_2020(c));
-            let a = if process >= Process::V18 {
+            let a = if process >= Process::V22 {
                 crate::mixer_stage::band_weight(band, f64::from(hue).to_degrees()) as f32
             } else {
                 band_weights(hue)[band] * if sat { 1.0 } else { (chroma / 0.12).min(1.0) }
@@ -755,7 +755,7 @@ mod tests {
             let [r, g, b, _] = img.get(x, 8);
             f32::from(r.max(g).max(b) - r.min(g).min(b))
         };
-        for process in [Process::V18, Process::LATEST] {
+        for process in [Process::V22, Process::LATEST] {
             let mut s = DevelopSettings { process: process.version(), ..Default::default() };
             let plain = shot(&s, Overlay::None);
             s.mixer.orange.sat = -80.0;

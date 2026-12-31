@@ -1053,6 +1053,9 @@ fn ui_commands_2(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             let active = app.session.active().map(|a| a.0);
             let reference = app.ui.reference.filter(|r| live(*r)).or_else(|| active.filter(|a| live(*a)));
             let Some(r) = reference else {
+                if let Some(Err(e)) = active.map(|a| crate::panels::compare::refuse_hidden(app, lightcraft_catalog::PhotoId(a))) {
+                    return Some(Err(e));
+                }
                 return Some(Err(match active {
                     Some(a) => format!("photo {a} is in Recently Deleted: restore it to use it as the reference"),
                     None => "select a photo to use as the reference".into(),
@@ -1083,8 +1086,10 @@ fn ui_commands_2(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                 Some(p) if p.deleted => return Some(Err(format!("photo {id} is in Recently Deleted: restore it to use it as the reference"))),
                 Some(_) => {}
             }
-            app.ui.reference = Some(id);
-            Ok(json!({"reference": id}))
+            crate::panels::compare::refuse_hidden(app, lightcraft_catalog::PhotoId(id)).map(|()| {
+                app.ui.reference = Some(id);
+                json!({"reference": id})
+            })
         }
         "compare.swap" => crate::panels::compare::swap(app),
         "compare.topBottom" => bool_param(id, p, "on").map(|on| {

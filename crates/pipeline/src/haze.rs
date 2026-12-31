@@ -368,7 +368,7 @@ pub(crate) fn for_frame(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, fr
     let (w, h) = proxy_size(&frame);
     let local_tone = info.local_tone.as_ref().filter(|_| crate::local_tone::enabled(info, s));
     let wb = crate::local::wb_matrix_for(info, s).map(|m| m.map(|r| r.map(f32::to_bits)));
-    let negative = crate::negative::enabled(s).then(|| format!("{:?}", s.negative));
+    let negative = crate::negative::cache_key(s);
     let key =
         crate::hash_of((src.data.as_ptr() as usize, crate::optics::fingerprint(src), format!("{frame:?}"), w, h, wb, negative, s.process.process()));
     let find =

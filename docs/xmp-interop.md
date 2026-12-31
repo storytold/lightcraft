@@ -560,6 +560,15 @@ its `Profiles/` folder.
 
 ## Profiles written as XMP (`PresetType="Look"`)
 
+Try [Balanced Color](examples/balanced-color.xmp) to see how a profile works without a colour table.
+Save the XMP file, choose **File → Import Profiles & Presets…**, then open the profile browser in **Edit**
+and select **Creative → Balanced Color**. Try a photo with bright colours and deep shadows.
+
+At **Amount 100%**, the profile lowers Saturation by 10 and Highlights by 8, raises Vibrance by 8 and
+Shadows by 6, and adds 4 to Contrast. It leaves white balance and your slider positions alone. Set Amount
+to 50% to halve the adjustments or 200% to double them, up to each slider's limits. At 0% you get the
+same rendering as **Color** with your edits intact. To return to a different previous profile, select it again.
+
 A third-party creative profile is an XMP file with `crs:PresetType="Look"`. Both `profile.import` and `preset.import`
 (single files, folders and `.zip` packs, which mix presets and profiles) make it an imported profile, never a preset:
 its name (`crs:Name`, else the file name), group (`crs:Group`, else `crs:Cluster`, else the folder, named as both commands
