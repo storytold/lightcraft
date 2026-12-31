@@ -55,6 +55,22 @@ fn app_in(dir: &std::path::Path) -> LightcraftApp {
     LightcraftApp::new(session, Services::default())
 }
 
+/// The saved library is another computer's default one and this computer opened its own: switching to the saved one is
+/// a choice, so a newer choice in the settings file doesn't win over it.
+#[test]
+fn switching_to_another_computers_default_library_is_a_choice() {
+    let dir = temp("switch-saved");
+    let mut app = app_in(&dir);
+    app.run("app.newLibrary", json!({"path": dir.to_string_lossy(), "name": "Studio"})).unwrap();
+    let saved = app.ui.settings.library_path.clone();
+    app.run("app.openLibrary", json!({"path": dir.join("first").to_string_lossy()})).unwrap();
+    app.ui.settings.library_path = saved.clone();
+    app.ui.settings.default_library_computer = "not this computer".into();
+    app.run("app.openLibrary", json!({"path": saved})).unwrap();
+    assert_eq!((app.ui.settings.library_path.as_str(), app.ui.settings.default_library_computer.as_str()), (saved.as_str(), ""));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_damaged_catalog_does_not_discard_preview_work_in_the_open_library() {
     let dir = temp("switch-damaged");
