@@ -16,6 +16,9 @@ const KEEP_LUMA_NONE: f32 = 1.0;
 // `finish::HUE_BLUE`
 const HUE_BLUE_FROM: f32 = 0.0;
 const HUE_BLUE_NONE: f32 = 0.3;
+// `finish::HUE_NEGATIVE`
+const HUE_NEGATIVE_FROM: f32 = 0.0;
+const HUE_NEGATIVE_NONE: f32 = 0.15;
 const TONE_LOSS: f32 = 0.3;
 const OUTPUT_LOSS: f32 = 0.3;
 
@@ -106,12 +109,14 @@ fn fit_peak_hue(c: vec3<f32>, y0: f32, peak: f32, ks: f32) -> vec3<f32> {
         return pale;
     }
     let ys = lum2020(c) * (peak / mx);
-    let target_y = kept_luminance(y, ys, TONE_LOSS * tone_keep_weight(y, peak));
-    var point = pale + (c * (peak / mx) - pale) * straight_share(y, ys, target_y, peak);
+    // (V48's own luminance, never under `ys`)
+    let yp = lum2020(pale);
+    let target_y = kept_luminance(yp, ys, TONE_LOSS * tone_keep_weight(yp, peak));
+    var point = pale + (c * (peak / mx) - pale) * straight_share(yp, ys, target_y, peak);
     // (0 when blue isn't the brightest channel)
-    let hw = 1.0 - sstep(HUE_BLUE_FROM, HUE_BLUE_NONE, max(c.z - max(c.x, c.y), 0.0) / mx);
+    var hw = 1.0 - sstep(HUE_BLUE_FROM, HUE_BLUE_NONE, max(c.z - max(c.x, c.y), 0.0) / mx);
+    hw *= 1.0 - sstep(HUE_NEGATIVE_FROM, HUE_NEGATIVE_NONE, max(-min(c.x, min(c.y, c.z)), 0.0) / mx);
     if (hw > 0.0) {
-        // (not `target_y`: after a per-channel curve `y` isn't `c`'s luminance)
         let held = hue_held(c / mx, lum2020(point) / peak) * peak;
         point = point + (held - point) * hw;
     }

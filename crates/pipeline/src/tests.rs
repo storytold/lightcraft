@@ -1769,6 +1769,45 @@ fn saturated_highlights_keep_their_saturation_from_v52() {
     }
 }
 
+/// #5368: with a camera curve applied per channel, the tone-mapped luminance isn't the colour's own; V52 never darkens
+/// an orange as it is exposed more there.
+#[test]
+fn saturated_highlights_do_not_darken_under_a_per_channel_curve_from_v52() {
+    let luminance = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    let knots = std::array::from_fn(|i| {
+        let x = (i + 1) as f32 / 33.0;
+        [x, x.powf(1.5)]
+    });
+    let curve = crate::tone::CameraTone::new(knots).unwrap();
+    let info = SourceInfo { raw: true, camera_tone: Some(curve), camera_tone_rgb: true, ..Default::default() };
+    let at = |gain: f32| field_colour([1.0, 0.5, 0.1].map(|v| v * gain), &info, Process::V52);
+    let (a, b) = (at(1.1341), at(1.1342));
+    assert!(luminance(b) >= luminance(a) - 1e-3, "{a:?} to {b:?}");
+    let mut brightest = 0.0f32;
+    for i in 0..=600 {
+        let c = at(0.8 + i as f32 * 0.002);
+        assert!(luminance(c) >= brightest - 1e-3, "step {i}: {c:?} {} after {brightest}", luminance(c));
+        brightest = brightest.max(luminance(c));
+    }
+}
+
+/// #5368: a camera look that boosts the chroma of a yellow leaves its blue below zero; V52 has no jump there.
+#[test]
+fn saturated_yellows_with_negative_blue_do_not_jump_from_v52() {
+    let info = chroma_look([1.5; 8]);
+    let at = |a: f32| field_colour([a, a, 0.0], &info, Process::V52);
+    let near = |x: [f32; 3], y: [f32; 3]| x.iter().zip(y).all(|(a, b)| (a - b).abs() < 0.01);
+    let (a, b) = (at(0.9712), at(0.9713));
+    assert!(near(a, b), "{a:?} to {b:?}");
+    // (steps so fine that only a jump, not the steep way to white, moves a channel by the limit)
+    let mut last = at(0.95);
+    for i in 1..=1500 {
+        let c = at(0.95 + i as f32 * 0.0001);
+        assert!(near(last, c), "step {i}: {last:?} to {c:?}");
+        last = c;
+    }
+}
+
 /// #5368: past the display peak V52 holds a colour's OkLab hue in the tone step, where V48 lets it drift.
 #[test]
 fn saturated_highlights_keep_their_hue_from_v52() {

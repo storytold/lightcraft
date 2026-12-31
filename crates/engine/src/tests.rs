@@ -972,16 +972,23 @@ fn mixer_neutral_pick_neutralizes_and_composes_as_one_undo_step() {
     assert_eq!(active_dev(&s).light.exposure, 0.0);
 }
 
-/// Issue #2158: when the pick's mixer has to scale down to fit the ±200 % sliders, the photo comes
-/// out darker by the stops the result reports (`darker`), Exposure is left alone (testers of the PR:
-/// a raise piled up with every pick), and raising Exposure by exactly that much, as the picker's
-/// message suggests, gives the spot its brightness back as a neutral grey.
-#[test]
-fn mixer_neutral_pick_says_how_much_darker_when_it_scales_down() {
+/// The setup of the scaled-down pick: the demo photo under `process`, its spot, and how that spot's render reads.
+struct ScaledPick {
+    s: Session,
+    id: lightcraft_catalog::PhotoId,
+    size: (usize, usize),
+    spot: (f64, f64),
+    /// The spot's rendered luminance on the 0..255 scale.
+    luma: Box<dyn Fn(&mut Session) -> f32>,
+}
+
+fn scaled_pick(process: lightcraft_develop::Process) -> ScaledPick {
     use crate::media::SourceLevel;
 
     let mut s = demo();
     let id = s.active().unwrap();
+    let d = lightcraft_develop::DevelopSettings { process: process.version(), ..active_dev(&s) };
+    s.set_develop(id, d, "Process").unwrap();
     // a warm white balance on the raw demo photo pushes its bright spots far enough apart in the
     // channels that a pick cannot stay inside ±200 % — the infrared situation
     s.execute("develop.wb", &json!({"mode": "custom", "temp": 2000.0, "tint": 0.0})).unwrap();
@@ -1020,7 +1027,7 @@ fn mixer_neutral_pick_says_how_much_darker_when_it_scales_down() {
     // the render's 8-bit pixel, decoded back to linear and read as Rec.709 luminance on the 0..255
     // scale: the scale that "brightness kept" is true in (an sRGB-encoded colour of the same linear
     // luminance as a grey encodes to a lower encoded luma, so the encoded luma would misreport)
-    let render_luma = |s: &mut Session| {
+    let luma = Box::new(move |s: &mut Session| {
         let r = s.render_now(id, o.width, o.height).unwrap();
         let c = rendered_spot(&r.image, x, y);
         let lin = |v: u8| {
@@ -1028,15 +1035,19 @@ fn mixer_neutral_pick_says_how_much_darker_when_it_scales_down() {
             (if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }) * 255.0
         };
         0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2])
-    };
+    });
+    ScaledPick { s, id, size: (o.width, o.height), spot: (x, y), luma }
+}
+
+/// Issue #2158: when the pick's mixer has to scale down to fit the ±200 % sliders, the photo comes
+/// out darker by the stops the result reports (`darker`), Exposure is left alone (testers of the PR:
+/// a raise piled up with every pick), and raising Exposure by exactly that much, as the picker's
+/// message suggests, gives the spot its brightness back as a neutral grey.
+#[test]
+fn mixer_neutral_pick_says_how_much_darker_when_it_scales_down() {
+    // (V48 shows this spot at its luminance; from V52 it is past the display peak and shown darker, see below)
+    let ScaledPick { mut s, id, size, spot: (x, y), luma: render_luma } = scaled_pick(lightcraft_develop::Process::V48);
     let before = render_luma(&mut s);
-    // the spot's own brightness, which the pick keeps: this saturated spot is past the display peak, where process V52
-    // shows it darker to keep its colour (#5368), so it is read off V48, which shows it at its luminance
-    let latest = active_dev(&s);
-    let v48 = lightcraft_develop::DevelopSettings { process: lightcraft_develop::Process::V48.version(), ..latest.clone() };
-    s.set_develop(id, v48, "Process").unwrap();
-    let own = render_luma(&mut s);
-    s.set_develop(id, latest, "Process").unwrap();
 
     let r = s.execute("develop.mixerNeutralPick", &json!({"x": x, "y": y})).unwrap();
     let scaled = r["scaled"].as_f64().unwrap_or(1.0);
@@ -1047,15 +1058,15 @@ fn mixer_neutral_pick_says_how_much_darker_when_it_scales_down() {
 
     // darker, and neutral
     let after = render_luma(&mut s);
-    assert!(after < own - 2.0, "the scale-down shows: {own} -> {after}");
-    let r2 = s.render_now(id, o.width, o.height).unwrap();
+    assert!(after < before - 2.0, "the scale-down shows: {before} -> {after}");
+    let r2 = s.render_now(id, size.0, size.1).unwrap();
     let c = rendered_spot(&r2.image, x, y);
     assert!(c[0].abs_diff(c[1]).max(c[1].abs_diff(c[2])) <= 3, "and it is neutral: {c:?}");
 
     // the message's advice: raising Exposure by `darker` brings the spot's brightness back
     s.execute("develop.set", &json!({"control": "light.exposure", "value": darker})).unwrap();
     let raised = render_luma(&mut s);
-    assert!((raised - own).abs() <= 2.0, "Exposure +{darker:.2} gives the brightness back: {own} -> {raised}");
+    assert!((raised - before).abs() <= 2.0, "Exposure +{darker:.2} gives the brightness back: {before} -> {raised}");
 
     // undo (the Exposure, then the pick) gives the mixer back
     s.execute("edit.undo", &json!({})).unwrap();
@@ -1065,6 +1076,28 @@ fn mixer_neutral_pick_says_how_much_darker_when_it_scales_down() {
     assert_eq!(d.light.exposure, 0.0);
     let undone = render_luma(&mut s);
     assert!((undone - before).abs() <= 1.0, "the render is back to where it was: {before} -> {undone}");
+}
+
+/// #5368: on V52 the same saturated spot starts out darker than its luminance, so the pick's lost gain shows less, or
+/// not at all: `darker` is the mixer's gain reduction, not a promise about the look. The pick itself and where the spot
+/// ends up are V48's.
+#[test]
+fn mixer_neutral_pick_on_a_saturated_spot_reports_the_gain_not_the_look() {
+    let pick = |process| {
+        let ScaledPick { mut s, id, size, spot: (x, y), luma } = scaled_pick(process);
+        let before = luma(&mut s);
+        let r = s.execute("develop.mixerNeutralPick", &json!({"x": x, "y": y})).unwrap();
+        let after = luma(&mut s);
+        let c = rendered_spot(&s.render_now(id, size.0, size.1).unwrap().image, x, y);
+        assert!(c[0].abs_diff(c[1]).max(c[1].abs_diff(c[2])) <= 3, "{process:?}: neutral: {c:?}");
+        (before, after, r)
+    };
+    let (old_before, old_after, old) = pick(lightcraft_develop::Process::V48);
+    let (before, after, new) = pick(lightcraft_develop::Process::V52);
+    assert!(new["scaled"].as_f64().is_some_and(|f| f < 1.0), "{new}");
+    assert_eq!((&new["scaled"], &new["darker"]), (&old["scaled"], &old["darker"]));
+    assert!((after - old_after).abs() <= 2.0, "as bright as V48's: {old_after} vs {after}");
+    assert!(before - after < old_before - old_after - 2.0, "the drop shows less: V48 {old_before} -> {old_after}, V52 {before} -> {after}");
 }
 
 /// Issue #2158: a pick with the Channel Mixer section's eye off switches the section on in the same

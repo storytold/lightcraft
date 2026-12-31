@@ -2180,6 +2180,13 @@ fn saturated_highlights_match() {
         s.hdr.max_ev = 1.0;
         check_hdr(&format!("V52 camera chroma HDR, {name}"), &ladder, &info, &s, &req, true);
     }
+
+    // a look that boosts chroma leaves yellows with blue below zero, where the hue path fades out
+    let curve = lightcraft_pipeline::tone::CameraTone::new(knots).unwrap().with_chroma([1.5; 8]).unwrap();
+    let info = SourceInfo { raw: true, camera_tone: Some(curve), ..Default::default() };
+    let yellows = [[0.5, 0.5, 0.0], [0.5, 0.45, 0.02], [0.5, 0.5, 0.05], [0.5, 0.35, 0.0]];
+    let ladder = Arc::new(Rgb32f::from_fn(512, 64, |x, y| yellows[y / 16].map(|v: f32| v * 2f32.powf((x / 16) as f32 / 4.0))));
+    check("V52 camera chroma, yellows", &ladder, &info, &DevelopSettings { process: Process::V52.version(), ..Default::default() }, &req);
 }
 
 #[test]

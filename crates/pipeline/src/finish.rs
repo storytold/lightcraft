@@ -36,6 +36,10 @@ const KEEP_LUMA: (f32, f32) = (0.7, 1.0);
 /// violet-blue light to azure): by how far blue is the brightest channel, `(b − max(r, g)) / b`, fully held up to the
 /// first, not at all from the second.
 const HUE_BLUE: (f32, f32) = (0.0, 0.3);
+/// Nor is it held for a colour with a channel below zero (a camera look's chroma can leave a yellow with negative blue),
+/// whose constant-hue path darkens before it brightens: by how far the lowest channel is below zero, in fractions of the
+/// brightest, fully held at the first, not at all from the second.
+const HUE_NEGATIVE: (f32, f32) = (0.0, 0.15);
 /// The greatest share of a colour's luminance the tone step takes to keep it saturated past the peak
 /// ([`kept_luminance`]).
 const TONE_LOSS: f32 = 0.3;
@@ -102,9 +106,10 @@ fn straight_share(y: f32, ys: f32, target: f32, peak: f32) -> f32 {
 
 /// Process V52's map in the tone step: as [`fit_peak`] on Rec.2020, for the tone-mapped luminance `y`, but holding the
 /// OkLab hue. The colour scaled down to the peak goes towards white in a straight line in cube-rooted LMS as far as the
-/// luminance [`kept_luminance`] asks for ([`TONE_LOSS`], less as `y` nears the peak, [`KEEP_LUMA`]). Blues take
-/// [`fit_peak`]'s straight line to the same luminance instead ([`HUE_BLUE`]). `ks` blends from V48's desaturation (0)
-/// to that (1). Keep in sync with finish.wgsl.
+/// luminance [`kept_luminance`] asks for, given that of V48's colour (`y`, but not after a per-channel curve)
+/// ([`TONE_LOSS`], less as it nears the peak, [`KEEP_LUMA`]). Blues take [`fit_peak`]'s straight line to the same
+/// luminance instead ([`HUE_BLUE`]), as do colours with a channel well below zero ([`HUE_NEGATIVE`]). `ks` blends from
+/// V48's desaturation (0) to that (1). Keep in sync with finish.wgsl.
 #[inline]
 fn fit_peak_hue(c: [f32; 3], y: f32, peak: f32, ks: f32) -> [f32; 3] {
     let mx = c[0].max(c[1]).max(c[2]);
@@ -117,13 +122,15 @@ fn fit_peak_hue(c: [f32; 3], y: f32, peak: f32, ks: f32) -> [f32; 3] {
         return pale;
     }
     let ys = luminance_2020(c) * (peak / mx);
-    let target = kept_luminance(y, ys, TONE_LOSS * tone_keep_weight(y, peak));
-    let g = straight_share(y, ys, target, peak);
+    // (V48's own luminance, never under `ys`: `y` after a per-channel curve can be, and the share would jump there)
+    let yp = luminance_2020(pale);
+    let target = kept_luminance(yp, ys, TONE_LOSS * tone_keep_weight(yp, peak));
+    let g = straight_share(yp, ys, target, peak);
     let mut point: [f32; 3] = std::array::from_fn(|i| pale[i] + (c[i] * (peak / mx) - pale[i]) * g);
     // (0 when blue isn't the brightest channel)
-    let hw = 1.0 - smooth(HUE_BLUE.0, HUE_BLUE.1, (c[2] - c[0].max(c[1])).max(0.0) / mx);
+    let mut hw = 1.0 - smooth(HUE_BLUE.0, HUE_BLUE.1, (c[2] - c[0].max(c[1])).max(0.0) / mx);
+    hw *= 1.0 - smooth(HUE_NEGATIVE.0, HUE_NEGATIVE.1, (-c[0].min(c[1]).min(c[2])).max(0.0) / mx);
     if hw > 0.0 {
-        // (not `target`: after a per-channel curve `y` isn't `c`'s luminance)
         let held = hue_held(c.map(|v| v / mx), luminance_2020(point) / peak).map(|v| v * peak);
         point = std::array::from_fn(|i| point[i] + (held[i] - point[i]) * hw);
     }
@@ -3068,6 +3075,26 @@ mod tests {
                 };
                 let (under, over) = (at(0.9999), at(1.0001));
                 assert!(under.iter().zip(over).all(|(a, b)| (a - b).abs() < 2e-3), "{rest:?} x{off}: {under:?} to {over:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn fit_peak_hue_does_not_jump_past_the_peak_after_a_per_channel_curve() {
+        for rest in [[0.082, 0.063], [0.35, 0.02], [0.5, 0.1]] {
+            for off in [0.8, 1.2, 1.5] {
+                let at = |mx: f32| {
+                    let c = [1.0, rest[0], rest[1]].map(|v| v * mx);
+                    fit_peak_hue(c, luminance_2020(c) * off, 1.0, 1.0)
+                };
+                // the brightest channel from just past the peak to 1.6 times it, in steps so fine that only a jump, not
+                // a steep slope, moves a channel by the limit
+                let mut last = at(1.0001);
+                for i in 1..=12_000 {
+                    let out = at(1.0001 + i as f32 * 0.00005);
+                    assert!(last.iter().zip(out).all(|(a, b)| (a - b).abs() < 0.01), "{rest:?} x{off} step {i}: {last:?} to {out:?}");
+                    last = out;
+                }
             }
         }
     }
