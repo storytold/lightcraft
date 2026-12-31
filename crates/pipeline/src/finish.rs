@@ -337,6 +337,7 @@ impl GrainModel {
             | Process::V37
             | Process::V41
             | Process::V48
+            | Process::V49
             | Process::V50
                 if draft =>
             {
@@ -362,6 +363,7 @@ impl GrainModel {
             | Process::V37
             | Process::V41
             | Process::V48
+            | Process::V49
             | Process::V50 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
         }
     }
@@ -747,7 +749,7 @@ impl FinishParams {
             proof: None,
             hl: if proraw.is_some() { 0.0 } else { (s.light.highlights / 100.0) as f32 },
             sh: if proraw.is_some() { 0.0 } else { tone_slider(s.light.shadows, SHADOWS_EASE, s.process.process()) },
-            hs_range: hs_range.filter(|_| crate::hs_range::wanted(s, proraw.is_some())).map(|r| r.shifted(ev)),
+            hs_range: hs_range.filter(|_| crate::hs_range::wanted(s)).map(|r| r.shifted(ev)),
             proraw,
             lr_hs,
             clar,
@@ -1052,6 +1054,7 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
         | Process::V37
         | Process::V41
         | Process::V48
+        | Process::V49
         | Process::V50 => match crate::default_tone::for_source(s, info).or(info.camera_tone.filter(|_| info.raw)) {
             Some(curve) => ToneMap::camera_rolloff_hdr(&curve, 0.0, 0.0, 0.0, peak),
             None if crate::light_v3::even_blacks(s, info) => ToneMap::rolloff_hdr(l.contrast, 0.0, 0.0, peak),

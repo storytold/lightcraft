@@ -26,6 +26,8 @@ pub struct Exported {
     pub limit_quality: Option<u8>,
     /// A Smart Preview supplied the pixels for an export that could keep the original's transparency.
     pub transparency_warning: Option<&'static str>,
+    /// A DNG of the raw data shows the photo darker than its original does under the same settings.
+    pub exposure_warning: Option<&'static str>,
 }
 
 /// Output size of photo `p` under `o` (its cropped full size when `o.resize` is `None`).
@@ -67,6 +69,8 @@ pub struct PreparedExport {
 
 const SMART_PREVIEW_TRANSPARENCY: &str =
     "This export used a Smart Preview and may have lost transparency. Reconnect the original and export again to preserve transparency.";
+
+const DNG_LOSES_OFFSET: &str = "With the imported camera profile this photo gets an exposure offset that a DNG cannot preserve: opened with that profile, the DNG looks darker than the original.";
 
 struct RenderWork {
     job: crate::media::RenderJob,
@@ -132,6 +136,7 @@ impl RenderWork {
                 location_removed: locations_unknown.map(str::to_string),
                 limit_quality,
                 transparency_warning,
+                exposure_warning: None,
             })
         })
     }
@@ -154,6 +159,8 @@ enum Work {
         dng: Option<DngCompression>,
         /// The photo uses the Infrared camera look, which a DNG of the raw data can't hold.
         infrared: bool,
+        /// The settings use the exposure offset of a camera that has one.
+        offset: bool,
         /// Lossy DNG: JPEG quality and the long edge to scale to (`None`: full size).
         quality: u8,
         lossy_edge: Option<u32>,
@@ -416,6 +423,7 @@ fn prepare_guarded(
             ),
             dng,
             infrared: crate::media::uses_infrared(p, &p.develop),
+            offset: crate::cmd::convert::uses_camera_offset(&p.develop, |id| session.media.camera_profile_named(id).map(|(_, dcp)| dcp)),
             quality: o.quality,
             lossy_edge: o.resize.is_some().then(|| {
                 let (w, h) = output_size(p, o);
@@ -593,7 +601,7 @@ impl PreparedExport {
         let file_name = self.file_name;
         match self.work {
             Work::Render(w) => w.render(file_name, &mut || Ok(true))?(),
-            Work::File { path, read, packet, dng, infrared, quality, lossy_edge, label, size, remove_location, locations_unknown } => {
+            Work::File { path, read, packet, dng, infrared, offset, quality, lossy_edge, label, size, remove_location, locations_unknown } => {
                 // (as Convert to DNG does; said here, so the rest of a batch is still exported)
                 if infrared && dng.is_some() {
                     return Err(format!(
@@ -640,12 +648,14 @@ impl PreparedExport {
                         location_removed: locations_unknown.map(str::to_string),
                         limit_quality: None,
                         transparency_warning: None,
+                        exposure_warning: None,
                     });
                 };
                 if lightcraft_raw::probe(&bytes).is_none() {
                     return Err(format!("{label}: DNG export needs a raw photo"));
                 }
                 let mut raw = lightcraft_raw::decode(&bytes).map_err(|e| format!("{label}: {e}"))?;
+                let exposure_warning = (offset && crate::cmd::convert::camera_has_offset(&raw)).then_some(DNG_LOSES_OFFSET);
                 crate::camera_preview::with_starting_colour(&mut raw, &bytes);
                 drop(bytes);
                 let compression = match dng {
@@ -671,6 +681,7 @@ impl PreparedExport {
                     location_removed: locations_unknown.map(str::to_string),
                     limit_quality: None,
                     transparency_warning: None,
+                    exposure_warning,
                 })
             }
         }

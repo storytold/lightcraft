@@ -144,17 +144,17 @@ fn highlights_add_no_halo_at_a_strong_edge() {
     }
 }
 
-/// What V50 changes, a photo saved with V48 keeps: global Shadows, and the darkest tones of a raw on the default base curve
+/// What V50 changes, a photo saved with V49 keeps: global Shadows, and the darkest tones of a raw on the default base curve
 /// without an edit (review on #6877). The 16-bit samples, from dark to bright, were captured on main at 029c53c9c, before
-/// V50, on V37: without Vibrance and mask colours V41 and V48 render the same.
+/// V50, on V37: without Vibrance, mask colours and a Sony α7CR's offset V41, V48 and V49 render the same.
 #[test]
-fn a_photo_on_v48_keeps_its_shadows_and_darkest_tones() {
+fn a_photo_on_v49_keeps_its_shadows_and_darkest_tones() {
     use crate::tests_blacks::{deep, default_curve, scene, settings};
     const AT: [(usize, usize); 6] = [(100, 20), (140, 20), (180, 100), (220, 180), (264, 260), (400, 60)];
     let (src, raw, jpeg) = (scene(1.0), default_curve(), SourceInfo::default());
     let mut got: Vec<[u16; 3]> = Vec::new();
     for (info, shadows) in [(&raw, 0.0), (&raw, 60.0), (&raw, -60.0), (&jpeg, 60.0), (&jpeg, -60.0)] {
-        let v = deep(&src, info, &settings(Process::V48, &[("light.shadows", shadows)]));
+        let v = deep(&src, info, &settings(Process::V49, &[("light.shadows", shadows)]));
         got.extend(AT.map(|(x, y)| [0, 1, 2].map(|k| v[(y * 480 + x) * 3 + k])));
     }
     let worst = got.iter().flatten().zip(BEFORE.iter().flatten()).map(|(a, b)| a.abs_diff(*b)).max();

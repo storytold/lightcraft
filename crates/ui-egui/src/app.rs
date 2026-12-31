@@ -368,10 +368,11 @@ impl LightcraftApp {
         self
     }
 
-    /// Supply the browser fetcher used on WASM to load served craft-fonts faces (`fonts/ui/`) on demand.
+    /// Supply the browser fetcher used on WASM to load served craft-fonts faces (`fonts/ui/`) and the fonts the host
+    /// lists (`host`, from [`lightcraft_engine::host_fonts::read_manifest`]) on demand.
     #[cfg(target_arch = "wasm32")]
-    pub fn with_font_fetcher(mut self, fetcher: std::sync::Arc<dyn craft::ui::fonts::FontFetcher>) -> Self {
-        self.font_fetcher = Some(fetcher);
+    pub fn with_font_fetcher(mut self, fetcher: std::sync::Arc<dyn craft::ui::fonts::FontFetcher>, host: Vec<lightcraft_engine::ServedFace>) -> Self {
+        self.font_fetcher = Some(std::sync::Arc::new(crate::host_fonts::HostFonts::new(host, fetcher)));
         self
     }
 
@@ -879,6 +880,18 @@ impl LightcraftApp {
                 let until = self.tick_now() + TOAST_SECONDS;
                 self.ui.toast = Some((message, until, None));
             }
+        }
+        // a raw Convert to DNG left as it was, with the reason: nothing else in the window would tell. Virtual copies,
+        // DNGs and other files were never to be converted.
+        if id == "photo.convertToDng"
+            && let Some(message) = r.as_ref().ok().and_then(|v| not_converted_message(&self.session.catalog, &v["skipped"]))
+        {
+            // (the Smart Preview warning just above stays readable)
+            let warning = self.ui.toast.take().filter(|_| r.as_ref().is_ok_and(|v| v["warnings"].is_array())).map(|t| t.0);
+            let message = warning.into_iter().chain([message]).collect::<Vec<_>>().join("\n");
+            // (longer for more than one reason)
+            let until = self.tick_now() + ERROR_TOAST_SECONDS * message.lines().count() as f64;
+            self.ui.toast = Some((message, until, None));
         }
         self.toast_unmoved(id, r);
         self.toast_kept_notices(r.as_ref().ok());
@@ -1770,6 +1783,33 @@ pub(crate) fn brush_stroke_ends_before(id: &str) -> bool {
             | "edit.undo"
             | "edit.redo"
     )
+}
+
+/// The raws Convert to DNG left as they were (`skipped`: `[id, reason, kind]` each): one line for every kind of reason, with
+/// the first photo it applies to and how many more there are.
+fn not_converted_message(catalog: &lightcraft_catalog::Catalog, skipped: &Value) -> Option<String> {
+    let mut lines: Vec<(String, String, usize)> = Vec::new();
+    for entry in skipped.as_array()? {
+        let Some((p, why)) = entry[0].as_u64().and_then(|id| Some((catalog.photo(lightcraft_catalog::PhotoId(id))?, entry[1].as_str()?))) else {
+            continue;
+        };
+        if p.kind != lightcraft_catalog::MediaKind::Raw || p.copy_of.is_some() || p.format.eq_ignore_ascii_case("DNG") {
+            continue;
+        }
+        let kind = entry[2].as_str().unwrap_or(why).to_string();
+        match lines.iter_mut().find(|(k, ..)| *k == kind) {
+            Some((.., more)) => *more += 1,
+            None => lines.push((kind, format!("{}: {why}", p.file_name), 0)),
+        }
+    }
+    // (a few lines fit on screen; the photos of further kinds are counted)
+    const SHOWN: usize = 5;
+    let rest: usize = lines.iter().skip(SHOWN).map(|(.., more)| more + 1).sum();
+    let mut lines: Vec<_> = lines.into_iter().take(SHOWN).map(|(_, line, more)| if more > 0 { format!("{line} (+{more})") } else { line }).collect();
+    if rest > 0 {
+        lines.push(format!("(+{rest})"));
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 #[cfg(test)]

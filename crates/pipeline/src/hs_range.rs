@@ -72,12 +72,18 @@ const S_FOLLOW: f32 = 0.3;
 /// Tones further than this from middle grey act as if they were there, so that an infinite base layer keeps a finite change.
 pub const S_BOUND: f32 = 32.0;
 
-/// Whether `s` uses the frame's range: process V18 with Highlights, globally or in a visible mask, or process V50 with
-/// global Shadows ([`shadows_relative`]).
-pub fn wanted(s: &lightcraft_develop::DevelopSettings, lr_tone: bool) -> bool {
-    let v18 = s.process.process() >= Process::V18;
-    (v18 && (s.light.highlights != 0.0 || s.masks.iter().any(|m| m.visible && !m.components.is_empty() && m.adjust.highlights != 0.0)))
-        || shadows_relative(s, lr_tone)
+/// Whether the settings alone can require the frame's range, before accounting for the source's tone chain.
+pub fn wanted(s: &lightcraft_develop::DevelopSettings) -> bool {
+    wanted_for_source(s, false)
+}
+
+/// Process V18 with Highlights, globally or in a visible mask, or process V50 with global Shadows ([`shadows_relative`]).
+/// The ProRAW chain (`lr_tone`) already handles both global sliders. Only masks still use the frame range there.
+pub(crate) fn wanted_for_source(s: &lightcraft_develop::DevelopSettings, lr_tone: bool) -> bool {
+    s.process.process() >= Process::V18
+        && ((!lr_tone && s.light.highlights != 0.0)
+            || shadows_relative(s, lr_tone)
+            || s.masks.iter().any(|m| m.visible && !m.components.is_empty() && m.adjust.highlights != 0.0))
 }
 
 /// Whether `s` moves global Shadows relative to the frame: from process V50, except in Apple ProRAW's own chain
@@ -86,7 +92,7 @@ pub fn shadows_relative(s: &lightcraft_develop::DevelopSettings, lr_tone: bool) 
     s.process.process() >= Process::V50 && s.light.shadows != 0.0 && !lr_tone
 }
 
-/// The filter that shrinks the photo to the render its range is measured on. Up to V48 it is the `output`'s own, a softer one
+/// The filter that shrinks the photo to the render its range is measured on. Up to V49 it is the `output`'s own, a softer one
 /// for previews than for exports. From process V50 on it is that of exports, on which Shadows was measured, whatever the output
 /// and the sliders: a preview renders like its export, and neither slider moves the other by leaving zero (reviews on #6877,
 /// #6879).
@@ -366,10 +372,10 @@ mod tests {
 
     #[test]
     fn only_v18_with_highlights_uses_the_range() {
-        assert!(wanted(&on(Process::V18, -40.0), false));
-        assert!(!wanted(&on(Process::V18, 0.0), false));
-        assert!(!wanted(&on(Process::V17, -40.0), false));
-        assert!(!wanted(&on(Process::V7, -40.0), false));
+        assert!(wanted(&on(Process::V18, -40.0)));
+        assert!(!wanted(&on(Process::V18, 0.0)));
+        assert!(!wanted(&on(Process::V17, -40.0)));
+        assert!(!wanted(&on(Process::V7, -40.0)));
     }
 
     #[test]
@@ -379,8 +385,8 @@ mod tests {
             s.light.shadows = 40.0;
             s
         };
-        assert!(wanted(&shadows(Process::V50), false));
-        assert!(!wanted(&shadows(Process::V48), false));
+        assert!(wanted(&shadows(Process::V50)));
+        assert!(!wanted(&shadows(Process::V49)));
     }
 
     #[test]

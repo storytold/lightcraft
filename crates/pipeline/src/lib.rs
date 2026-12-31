@@ -152,6 +152,9 @@ pub struct SourceInfo {
     /// or when a DNG's embedded edits make its preview unsuitable for a tone fit. The scene is shifted
     /// by this many stops, the camera's measured exposure offset ([`default_tone`]; 0 for a camera not measured).
     pub default_tone: Option<f32>,
+    /// Stops added to `default_tone` from process V49 on: the camera's offset when it was measured after V18
+    /// ([`default_tone::camera_ev_later`]; 0 for other cameras and for a DNG).
+    pub default_tone_later: f32,
     /// How the decoded pixels relate to the camera's own colour, for a camera with measured looks
     /// ([`looks::CameraRgb`]); `None`: the photo can't render one.
     pub camera_rgb: Option<Arc<looks::CameraRgb>>,
@@ -236,6 +239,7 @@ impl Default for SourceInfo {
             camera_tone: None,
             camera_tone_rgb: false,
             default_tone: None,
+            default_tone_later: 0.0,
             camera_rgb: None,
             mattes: None,
             local_tone: None,
@@ -697,6 +701,7 @@ pub struct Plan<'a> {
     /// Process V18 with Highlights, or V50 with Shadows: the whole frame's tonal range ([`hs_range`]), from a small render of it so that
     /// every render of the photo (a window, a preview, an export) shares it. The light that Shadows follows is that of the uncropped
     /// photo, for a raw on [`SourceInfo::metering`].
+    /// The ProRAW tone chain needs this range only for Highlights in a mask.
     pub hs_range: Option<hs_range::FrameRange>,
     /// A windowed render works on a larger window when spots reach into it (see
     /// [`spots::window_for_reads`]); this is the requested window inside the rendered one, which
@@ -770,7 +775,8 @@ fn plan_with<'a>(source: Src<'_>, info: &SourceInfo, s: &'a DevelopSettings, req
     let photo = (measure && hs_range::shadows_relative(s, lr_tone))
         .then(|| geometry::Frame { downscale: frame.downscale, uncropped: frame.uncropped, ..photo_frame(photo_source.image(), info, s) })
         .filter(|photo| info.metering.is_some() || *photo != frame);
-    let mut hs_range = if measure && hs_range::wanted(s, lr_tone) { range_of(source, &frame, photo.is_none(), haze.as_ref()) } else { None };
+    let mut hs_range =
+        if measure && hs_range::wanted_for_source(s, lr_tone) { range_of(source, &frame, photo.is_none(), haze.as_ref()) } else { None };
     if let (Some(range), Some(photo)) = (&mut hs_range, &photo)
         && let Some(light) = range_of(photo_source, photo, true, None)
     {

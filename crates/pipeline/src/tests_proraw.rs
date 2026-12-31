@@ -160,7 +160,7 @@ fn v50_leaves_proraw_and_shadows_in_masks_as_they_were() {
     ];
     for (kind, info) in kinds {
         let at = |p: Process, s: &DevelopSettings| deep(&info, &DevelopSettings { process: p.version(), ..s.clone() });
-        let changes = |s: &DevelopSettings| at(Process::V48, s) != at(Process::V50, s);
+        let changes = |s: &DevelopSettings| at(Process::V49, s) != at(Process::V50, s);
         let unedited = DevelopSettings::for_raw(5200.0, 4.0);
         assert_eq!(changes(&unedited), kind == "default curve", "{kind}, unedited");
         let mut s = unedited.clone();
@@ -168,7 +168,7 @@ fn v50_leaves_proraw_and_shadows_in_masks_as_they_were() {
         assert_eq!(changes(&s), kind != "ProRAW", "{kind}, Shadows");
         s.light.shadows = 0.0;
         s.masks.push(gradient(LocalAdjustments { shadows: 60.0, ..Default::default() }));
-        assert!(at(Process::V48, &s) != at(Process::V48, &unedited), "{kind}: the mask lifts something");
+        assert!(at(Process::V49, &s) != at(Process::V49, &unedited), "{kind}: the mask lifts something");
         assert_eq!(changes(&s), kind == "default curve", "{kind}, Shadows in a mask");
         // nor does the mask take V50's rule when the global slider brings it in
         let masked = at(Process::V50, &s);
@@ -294,4 +294,22 @@ fn window_matches_the_whole_render(info: &SourceInfo, mut s: DevelopSettings) {
     }
     let mean = sum / n;
     assert!(max <= 3 && mean <= 0.6, "max {max}, mean {mean:.3}");
+}
+
+/// Global Highlights is already applied in the ProRAW tone chain. A local adjustment still uses the range.
+#[test]
+fn only_masked_highlights_need_the_frame_range_on_proraw() {
+    let (src, info, req) = (scene(), proraw_info(), RenderRequest::fit(96, 96));
+    let measured = |info: &SourceInfo, s: &DevelopSettings| crate::plan(&src, info, s, &req).hs_range.is_some();
+    let mut s = DevelopSettings::for_raw(5200.0, 4.0);
+    s.light.highlights = -60.0;
+    assert!(!measured(&info, &s));
+    assert!(measured(&SourceInfo { proraw: None, ..info.clone() }, &s));
+    s.masks.push(crate::tests_blacks::gradient(lightcraft_develop::LocalAdjustments { highlights: -40.0, ..Default::default() }));
+    assert!(measured(&info, &s));
+    s.light.highlights = 0.0;
+    assert!(measured(&info, &s));
+    s.masks[0].visible = false;
+    s.light.highlights = 60.0;
+    assert!(!measured(&info, &s));
 }
