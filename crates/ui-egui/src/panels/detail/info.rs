@@ -1,5 +1,5 @@
 use super::geometry::focus_box;
-use super::{Color32, LightcraftApp, PhotoId, Pos2, Rect, Stroke, Tokens, json, pos2, register, register_geometry, vec2};
+use super::{Color32, LightcraftApp, PhotoId, Pos2, Rect, Stroke, Tokens, pos2, register, register_geometry, vec2};
 use craft::theme::TypeRole;
 
 /// Draw the camera's focus box over a photo drawn in `img` (View ▸ Loupe Overlay ▸ Focus Point): green corner
@@ -178,16 +178,16 @@ pub(super) const FILTER_PILL_INSET: f32 = 3.0;
 
 pub(super) const FILTER_PILL_HEIGHT: f32 = 20.0;
 
-/// Whether [`filter_pill`] has something to show (a filter is active).
+/// Whether [`filter_pill`] has something to show (a filter is active, or photos are hidden).
 pub(super) fn filter_pill_shown(app: &LightcraftApp) -> bool {
-    !lightcraft_engine::filter_chips(&app.session.filter, &app.session.catalog).is_empty()
+    !app.session.view_chips().is_empty()
 }
 
-/// A small pill at the loupe's top left naming the active filters: the filmstrip and Next / Previous
-/// follow them, so a filter must never be invisible here. A click clears them all. It sits in the
+/// A small pill at the loupe's top left naming the active filters and how many photos are hidden: the filmstrip and
+/// Next / Previous follow them, so a filter must never be invisible here. A click clears them all. It sits in the
 /// canvas margin, so the photo does not move.
 pub(super) fn filter_pill(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect) {
-    let chips = lightcraft_engine::filter_chips(&app.session.filter, &app.session.catalog);
+    let chips = app.session.view_chips();
     if chips.is_empty() {
         return;
     }
@@ -195,16 +195,21 @@ pub(super) fn filter_pill(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Re
     let t = Tokens::get(ui.ctx());
     let label =
         chips.iter().map(|c| crate::panels::chips::display_label(c, &app.session.filter, &app.session.catalog)).collect::<Vec<_>>().join("  ·  ");
-    let g = p.layout_no_wrap(crate::i18n::tr_format!("Filtered: {label}", label = label), Tokens::role(ui, TypeRole::Label), t.photo_text);
+    let only_hidden = chips.iter().all(|c| c.hidden().is_some());
+    let some_hidden = chips.iter().any(|c| c.hidden().is_some());
+    let (label, tip) = if only_hidden {
+        (label, crate::i18n::tr("Show Hidden Photos"))
+    } else {
+        let tip = if some_hidden { "Click to clear these filters and show the hidden photos" } else { "Click to clear these filters" };
+        (crate::i18n::tr_format!("Filtered: {label}", label = label), crate::i18n::tr(tip))
+    };
+    // named as it reads (the tooltip, its description, says what a click does)
+    let name = label.clone();
+    let g = p.layout_no_wrap(label, Tokens::role(ui, TypeRole::Label), t.photo_text);
     let inset = FILTER_PILL_INSET;
     let w = (g.size().x + 40.0).min((canvas.width() - 2.0 * inset).max(60.0));
     let r = Rect::from_min_size(canvas.min + vec2(inset, inset), vec2(w, FILTER_PILL_HEIGHT));
-    let resp = super::host::target(
-        ui,
-        "loupe-filter-pill",
-        r,
-        super::host::Target::new(crate::i18n::tr("Filters")).tooltip(crate::i18n::tr("Click to clear these filters")),
-    );
+    let resp = super::host::target(ui, "loupe-filter-pill", r, super::host::Target::new(name).tooltip(tip));
     if super::host::live(ui) {
         crate::widgets::register_response("loupe:filters", r, &resp);
     }
@@ -216,7 +221,7 @@ pub(super) fn filter_pill(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Re
     p.line_segment([c - vec2(m, m), c + vec2(m, m)], cross);
     p.line_segment([c - vec2(m, -m), c + vec2(m, -m)], cross);
     if resp.clicked() {
-        let _ = app.run("library.clearFilter", json!({}));
+        crate::panels::chips::clear_all(app, &chips);
     }
 }
 
