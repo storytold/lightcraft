@@ -1023,3 +1023,45 @@ fn deleting_a_raw_grouped_by_hand_leaves_the_unrelated_jpeg() {
     assert!(jpg_file.exists() && s.catalog.photo(jpg).is_some_and(|p| !p.deleted), "{r}");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Checking many reviewed pairs looks through the library as often as checking one: at the question's answer, in the
+/// Trash job, and at Redo.
+#[test]
+fn checking_reviewed_pairs_looks_through_the_library_once_for_all() {
+    let scans = |pairs: u8| {
+        let dir = temp_dir(&format!("scans-{pairs}"));
+        for n in 0..pairs {
+            write_raw_n(&dir.join(format!("DSC_{n}.DNG")), n);
+            write_jpeg(&dir.join(format!("DSC_{n}.JPG")), n);
+        }
+        let mut s = Session::new().with_fs();
+        s.trash = super::trash::folder_trash(&dir.join("bin"));
+        import(&mut s, &dir, json!({"pairRawJpeg": true}));
+        let jpegs: Vec<PhotoId> = s.catalog.photos().filter(|p| p.kind == MediaKind::Image).map(|p| p.id).collect();
+        let reviewed = s.pair_jpegs_to_ask_about(&json!({"ids": jpegs})).unwrap();
+        assert_eq!(reviewed.len(), usize::from(pairs));
+        let counted = |s: &mut Session, step: &mut dyn FnMut(&mut Session)| {
+            let before = crate::kept_raw::PAIR_SCANS.get();
+            step(s);
+            crate::kept_raw::PAIR_SCANS.get() - before
+        };
+        let answer = counted(&mut s, &mut |s| assert!(crate::KeptRaw::all_in_library(s, &reviewed)));
+        let trash = counted(&mut s, &mut |s| {
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let plan = crate::trash_job::TrashPlan::new(s, &jpegs, "photo.trashFiles").unwrap().keeping_raws(reviewed.clone());
+            let survey = plan.survey(&cancel, None);
+            let work = plan.work(s, survey, &Default::default(), &cancel, None).unwrap();
+            assert_eq!(s.finish_trash(work, "photo.trashFiles").unwrap()["removed"], pairs);
+        });
+        s.execute("edit.undo", &json!({})).unwrap();
+        let redo = counted(&mut s, &mut |s| {
+            assert!(s.redo_kept_raws().is_some());
+            s.execute("edit.redo", &json!({})).unwrap();
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        [answer, trash, redo]
+    };
+    let one = scans(1);
+    assert!(one.iter().all(|n| *n > 0), "{one:?}");
+    assert_eq!(scans(5), one);
+}

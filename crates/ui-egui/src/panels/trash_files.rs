@@ -317,7 +317,7 @@ pub(crate) fn run(app: &mut LightcraftApp, ask: &TrashAsk) -> Result<Value, Stri
                 Some(Err(_)) => return Err(tr(CHECK_FAILED).to_string()),
                 Some(Ok(marks)) => Arc::clone(marks),
             };
-            if keep_raws.iter().flatten().any(|k| !k.in_library(&app.session)) {
+            if !KeptRaw::all_in_library(&app.session, keep_raws.as_deref().unwrap_or_default()) {
                 return Err(crate::i18n::tr("The files changed since you were asked: nothing was deleted. Choose Delete again").to_string());
             }
             crate::trash_run::start(app, ids, Arc::unwrap_or_clone(originals), *local_folder, keep_raws.clone())?;

@@ -146,7 +146,7 @@ pub(super) fn delete_asked(app: &LightcraftApp) -> Result<&crate::menus::DeleteA
     let same = |file: &crate::menus::AskedFile| {
         app.session.catalog.photo(lightcraft_catalog::PhotoId(file.id)).is_some_and(|p| crate::menus::AskedFile::of(p) == *file)
     };
-    if !asked.files.iter().all(same) || !asked.raws.iter().all(|k| k.in_library(&app.session)) {
+    if !asked.files.iter().all(same) || !lightcraft_engine::KeptRaw::all_in_library(&app.session, &asked.raws) {
         return Err(crate::i18n::tr("The files changed since you were asked: nothing was deleted. Choose Delete again").to_string());
     }
     Ok(asked)

@@ -602,18 +602,28 @@ impl TrashPlan {
         }
         self.revision = s.catalog.revision;
         // (a retry holds to the raw its report was about; nothing is looked for again)
+        let by_jpeg = |raws: &'_ [KeptRaw]| -> HashMap<PhotoId, KeptRaw> { raws.iter().map(|k| (k.jpeg, k.clone())).collect() };
+        let reviewed = self.keep_raws.as_deref().map(by_jpeg);
+        let mut asked: Vec<(PhotoId, Option<&KeptRaw>)> = Vec::new();
         for p in &self.named {
             let retried = survey.candidates.get(&p.id).and_then(|c| c.keeps_raw.as_ref());
-            if self.keep_raws.is_none() && retried.is_none() {
-                continue;
+            if reviewed.is_some() || retried.is_some() {
+                asked.push((p.id, retried.or_else(|| reviewed.as_ref()?.get(&p.id)).filter(|k| k.jpeg == p.id)));
             }
-            let reviewed = self.keep_raws.as_ref().and_then(|list| list.iter().find(|k| k.jpeg == p.id));
-            let mut raw = retried.map_or(reviewed, Some).filter(|k| k.jpeg == p.id && k.in_library(s));
-            // (read already, before this command: the file is not read again here, on the caller's thread)
-            if let Some(checked) = &s.checked_raws {
-                raw = raw.and_then(|k| checked.iter().find(|c| c.same(k)));
-            }
-            self.raws.insert(p.id, raw.cloned());
+        }
+        if asked.is_empty() {
+            return Ok(());
+        }
+        let still = KeptRaw::still_in_library(s, asked.iter().filter_map(|(_, k)| *k));
+        // (read already, before this command: the file is not read again here, on the caller's thread)
+        let checked = s.checked_raws.as_deref().map(by_jpeg);
+        for (id, _) in asked {
+            let raw = still.get(&id).copied();
+            let raw = match &checked {
+                Some(checked) => raw.and_then(|k| checked.get(&id).filter(|c| c.same(k))),
+                None => raw,
+            };
+            self.raws.insert(id, raw.cloned());
         }
         Ok(())
     }

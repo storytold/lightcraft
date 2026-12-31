@@ -4,6 +4,7 @@
 //! afterwards with what was read. Nothing has changed until then, so a stop, another library or a quit leaves all as
 //! it was. (Move Files to Trash reads the raws on its own worker, `trash_run`.)
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -29,8 +30,12 @@ pub(crate) fn command(app: &mut LightcraftApp, id: &str, params: &Value) -> Opti
     }
     let count = raws.len();
     // the JPEGs as they are now: one relinked or replaced meanwhile is not the one asked about
-    let jpegs: Vec<AskedFile> =
-        raws.iter().filter(|_| id == "photo.deletePairJpegs").filter_map(|k| app.session.catalog.photo(k.jpeg)).map(|p| AskedFile::of(p)).collect();
+    let jpegs: HashMap<u64, AskedFile> = raws
+        .iter()
+        .filter(|_| id == "photo.deletePairJpegs")
+        .filter_map(|k| app.session.catalog.photo(k.jpeg))
+        .map(|p| (p.id.0, AskedFile::of(p)))
+        .collect();
     let redo = (id == "edit.redo").then(|| raws.clone());
     let library = app.session.library_generation();
     let reply = app.tasks.reply_later.take();
@@ -68,8 +73,8 @@ pub(crate) fn command(app: &mut LightcraftApp, id: &str, params: &Value) -> Opti
         let mut params = params;
         if let Some(pairs) = params.get_mut("reviewed").and_then(Value::as_array_mut) {
             let same =
-                |jpeg: PhotoId| jpegs.iter().any(|was| was.id == jpeg.0 && app.session.catalog.photo(jpeg).is_some_and(|p| AskedFile::of(p) == *was));
-            pairs.retain(|pair| pair[0].as_u64().is_some_and(|jpeg| same(PhotoId(jpeg))));
+                |jpeg: u64| jpegs.get(&jpeg).is_some_and(|was| app.session.catalog.photo(PhotoId(jpeg)).is_some_and(|p| AskedFile::of(p) == *was));
+            pairs.retain(|pair| pair[0].as_u64().is_some_and(same));
         }
         app.tasks.reply_later = reply;
         // (the command is the app's own again, so that it is saved, redone and told of as ever)

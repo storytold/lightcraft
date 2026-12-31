@@ -4464,6 +4464,7 @@ impl Session {
         let (mut can, mut kept) = self.kept_raw_candidates(&self.targets(p)?);
         let n = can.len();
         if let Some(reviewed) = reviewed {
+            let reviewed: std::collections::HashSet<_> = reviewed.iter().copied().collect();
             can.retain(|k| reviewed.contains(&(k.jpeg, k.raw)));
         }
         let can = self.verify_kept_raws(can);
@@ -4489,8 +4490,8 @@ impl Session {
         }
         let mut ids = Vec::new();
         removed(op, &mut ids);
-        let still = |id: &PhotoId| reviewed.iter().find(|k| k.jpeg == *id && k.in_library(self)).cloned();
-        let kept: Vec<KeptRaw> = ids.iter().filter_map(still).collect();
+        let still = KeptRaw::still_in_library(self, reviewed);
+        let kept: Vec<KeptRaw> = ids.iter().filter_map(|id| still.get(id).copied().cloned()).collect();
         if kept.len() == ids.len() && self.verify_kept_raws(kept.clone()).len() == ids.len() {
             // (for the files of a step that goes to the Trash: the records are gone by then)
             let file = |id| self.catalog.photo(id).and_then(|p| p.library_file());

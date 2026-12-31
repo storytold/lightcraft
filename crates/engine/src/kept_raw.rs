@@ -9,6 +9,7 @@
 //! Reading a raw takes a while, so the app does it on a worker thread first ([`check_raws`]) and then runs the command
 //! with what was read ([`Session::set_checked_raws`]): the command only looks whether each file was touched since.
 
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
@@ -78,10 +79,19 @@ impl KeptRaw {
         Some(KeptRaw { jpeg: pair.jpeg, raw: pair.raw, path: path.to_string(), size: raw.file_size, bytes: recorded_bytes(raw, path)?, seen: None })
     }
 
-    /// Whether the two are still a pair and the library's raw is still the one reviewed.
-    pub fn in_library(&self, s: &Session) -> bool {
-        let pair = RawJpegPair { raw: self.raw, jpeg: self.jpeg };
-        s.catalog.raw_jpeg_pairs_stacked_or_not(&[self.jpeg]).contains(&pair) && Self::recorded(s, pair).is_some_and(|now| now.same(self))
+    /// Those of `reviewed` that are still a pair and whose raw in the library is still the one reviewed, by JPEG. Finding
+    /// pairs looks at every photo of the library, so ask about all of them in one call.
+    pub fn still_in_library<'a>(s: &Session, reviewed: impl IntoIterator<Item = &'a KeptRaw>) -> HashMap<PhotoId, &'a KeptRaw> {
+        let reviewed: Vec<&KeptRaw> = reviewed.into_iter().collect();
+        let jpegs: Vec<PhotoId> = reviewed.iter().map(|k| k.jpeg).collect();
+        let now: HashMap<PhotoId, KeptRaw> = s.pairs_of(&jpegs).into_iter().filter_map(|pair| Self::recorded(s, pair)).map(|k| (k.jpeg, k)).collect();
+        reviewed.into_iter().filter(|k| now.get(&k.jpeg).is_some_and(|now| now.same(k))).map(|k| (k.jpeg, k)).collect()
+    }
+
+    /// Whether all of `reviewed` are ([`KeptRaw::still_in_library`]).
+    pub fn all_in_library(s: &Session, reviewed: &[KeptRaw]) -> bool {
+        let still = Self::still_in_library(s, reviewed);
+        reviewed.iter().all(|k| still.get(&k.jpeg).is_some_and(|now| now.same(k)))
     }
 
     /// Without what a reading found: for what is kept for later (history, an erase report), which reads again.
@@ -163,6 +173,12 @@ fn recorded_bytes(raw: &Photo, path: &str) -> Option<Bytes> {
     raw.header_probe_source.as_ref().filter(|seen| seen.path == path).map(|seen| Bytes::Stamp(seen.modified))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread looked through a library for pairs ([`Session::pairs_of`]).
+    pub(crate) static PAIR_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// How much of a raw is read at a time.
 const PIECE: usize = 1 << 20;
 
@@ -172,10 +188,17 @@ const STALL_WAIT: Duration = Duration::from_secs(5);
 const TOTAL_WAIT: Duration = Duration::from_secs(60);
 
 impl Session {
+    /// The RAW+JPEG pairs with a photo in `ids`, stacked or not: one pass over the library.
+    fn pairs_of(&self, ids: &[PhotoId]) -> Vec<RawJpegPair> {
+        #[cfg(test)]
+        PAIR_SCANS.with(|n| n.set(n.get() + 1));
+        self.catalog.raw_jpeg_pairs_stacked_or_not(ids)
+    }
+
     /// Of the RAW+JPEG pairs with a photo in `ids`: those the library says may lose the JPEG, and
     /// how many may not. No file is read.
     pub(crate) fn kept_raw_candidates(&self, ids: &[PhotoId]) -> (Vec<KeptRaw>, usize) {
-        let pairs = self.catalog.raw_jpeg_pairs_stacked_or_not(ids);
+        let pairs = self.pairs_of(ids);
         let n = pairs.len();
         // (only what is already known: a session without background checks would look at the file here, with no time limit)
         let missing = |k: &KeptRaw| self.media.availability.known(&k.path) == Some(false);
@@ -188,7 +211,8 @@ impl Session {
     /// read before the command ran ([`Session::set_checked_raws`]).
     pub(crate) fn verify_kept_raws(&self, candidates: Vec<KeptRaw>) -> Vec<KeptRaw> {
         if let Some(checked) = &self.checked_raws {
-            let untouched = |k: &KeptRaw| checked.iter().any(|c| c.same(k) && c.file_is_still(&mut || true));
+            let checked: HashMap<PhotoId, &KeptRaw> = checked.iter().map(|k| (k.jpeg, k)).collect();
+            let untouched = |k: &KeptRaw| checked.get(&k.jpeg).is_some_and(|c| c.same(k) && c.file_is_still(&mut || true));
             return candidates.into_iter().filter(untouched).collect();
         }
         let check = |k: &KeptRaw, tick: &mut dyn FnMut() -> bool| k.file_is_still(tick);
@@ -206,7 +230,7 @@ impl Session {
         let text = |key: &str| params.get(key).and_then(Value::as_str);
         let (raws, params) = match id {
             "photo.deletePairJpegs" => {
-                let reviewed: Option<Vec<(PhotoId, PhotoId)>> = match params.get("reviewed").filter(|v| !v.is_null()) {
+                let reviewed: Option<HashSet<(PhotoId, PhotoId)>> = match params.get("reviewed").filter(|v| !v.is_null()) {
                     Some(v) => Some(serde_json::from_value(v.clone()).ok()?),
                     None => None,
                 };
@@ -226,11 +250,11 @@ impl Session {
                 if id == "photo.trashFiles" {
                     let targets = self.targets(&params).ok()?;
                     params.as_object_mut()?.insert("ids".into(), json!(targets));
-                    ids = Some(targets);
+                    ids = Some(targets.into_iter().collect::<HashSet<_>>());
                 }
                 let reports = crate::trash_job::TrashRetryReports::for_library(self)?;
-                let asked = |k: &&KeptRaw| ids.as_ref().is_none_or(|ids| ids.contains(&k.jpeg)) && k.in_library(self);
-                (reports.kept_raws(report).filter(asked).cloned().collect(), params)
+                let asked = reports.kept_raws(report).filter(|k| ids.as_ref().is_none_or(|ids| ids.contains(&k.jpeg)));
+                (KeptRaw::still_in_library(self, asked).into_values().cloned().collect(), params)
             }
             _ => return None,
         };
@@ -240,7 +264,7 @@ impl Session {
     /// The raws the next Redo needs, when it is a Delete JPEGs, Keep Raws step whose raws the library still has.
     pub fn redo_kept_raws(&self) -> Option<Vec<KeptRaw>> {
         let step = self.redo.last().filter(|e| e.label == crate::KEEP_RAWS_LABEL)?;
-        step.kept_raws.iter().all(|k| k.in_library(self)).then(|| step.kept_raws.clone())
+        KeptRaw::all_in_library(self, &step.kept_raws).then(|| step.kept_raws.clone())
     }
 
     /// What [`check_raws`] read, for the command about to run, and `None` again after it: meanwhile commands read no raw
