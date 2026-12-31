@@ -138,15 +138,15 @@ pub fn apply(s: &mut Session, results: Vec<(Stale, std::result::Result<ProbeInfo
     let mut results = results;
     super::reload::include_same_file_copies(s, results.iter_mut().map(|(item, _)| item));
     let mut accepted = Vec::new();
-    let mut superseded = std::collections::HashSet::new();
+    let mut current = Vec::new();
     for (mut item, info) in results {
         let Some(id) = item.current_representative(s) else { continue };
         let Ok(info) = info else { continue };
         // source facts reach the whole family; metadata is filled only on library photos
         item.metadata_targets.retain(|id| s.catalog.photo(*id).is_some_and(|p| p.in_library()));
         let first = out.updated.len();
-        if !item.read_ops(s, id, &info, &mut ops, &mut out.updated) {
-            superseded.extend(out.updated[first..].iter().copied());
+        if item.read_ops(s, id, &info, &mut ops, &mut out.updated) {
+            current.extend(item.source_targets.iter().copied());
         }
         if info.preview_only.is_none() {
             out.cleared.extend(out.updated[first..].iter().copied().filter(|id| s.catalog.photo(*id).is_some_and(|p| p.preview_only.is_some())));
@@ -159,14 +159,7 @@ pub fn apply(s: &mut Session, results: Vec<(Stale, std::result::Result<ProbeInfo
     finished?;
     out.cleared
         .retain(|id| s.catalog.photo(*id).is_some_and(|p| p.develops_raw() && !p.deleted && (!p.local || p.format.eq_ignore_ascii_case("orf"))));
-    for id in &out.updated {
-        // (a later read has already told what the file is: what was learnt of it since stays)
-        if superseded.contains(id) {
-            s.media.forget_pixels(*id);
-        } else {
-            s.media.forget_read(*id);
-        }
-    }
+    super::reload::forget_reads(s, current, &out.updated);
     Ok(out)
 }
 

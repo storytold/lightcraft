@@ -637,13 +637,23 @@ pub fn apply(s: &mut Session, items: Vec<Item>, results: Vec<std::result::Result
     let finished = finish_reads(&mut s.reload_tickets, accepted, result);
     drop_strangers(s);
     finished?;
-    // (a file put back as the catalog has it changes no facts, but what was decoded of the one in its place goes)
-    // (not for a read that a later one has overtaken: what was learnt of the file since that one stays)
-    // (all of them listed first: virtual copies share what is known, and it is gone for the next with the first)
+    // (what a step changes is forgotten with it)
+    forget_reads(s, current, &[]);
+    Ok(out)
+}
+
+/// Forget what was decoded of the files of photos `current`, read just now, where that changed the photo (`updated`) or
+/// was another picture: a file put back as the catalog has it changes no facts. What was learnt of a file whose read a
+/// later one has overtaken stays: it is of the file as that one found it.
+pub(super) fn forget_reads(s: &mut Session, current: Vec<PhotoId>, updated: &[PhotoId]) {
+    let overtaken: Vec<PhotoId> = updated.iter().copied().filter(|id| !current.contains(id)).collect();
     let differs = |id: &PhotoId| s.catalog.photo(*id).is_some_and(|p| s.media.decoded_shape_differs(p));
-    let outdated: Vec<PhotoId> = current.into_iter().filter(differs).collect();
+    // (all of them listed first: virtual copies share what is known, and it is gone for the next with the first)
+    let outdated: Vec<PhotoId> = current.into_iter().filter(|id| updated.contains(id) || differs(id)).collect();
     for id in outdated {
         s.media.forget_read(id);
     }
-    Ok(out)
+    for id in overtaken {
+        s.media.forget_pixels(id);
+    }
 }

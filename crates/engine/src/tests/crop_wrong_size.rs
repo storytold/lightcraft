@@ -1066,6 +1066,28 @@ fn a_picture_in_the_place_of_a_raw_is_taken_for_another_shape() {
     }
 }
 
+/// Recheck Preview-Only Raws reads the file as Reload does: the raw put back in its place takes the warning back, though
+/// nothing in the catalog changes.
+#[test]
+fn a_recheck_of_the_file_put_back_takes_the_warning_back() {
+    let dir = TestDir::new("crop-recheck-put-back");
+    let file = dir.join("DSC_0029.orf");
+    std::fs::write(&file, crate::files::tests::sensor_orf()).unwrap();
+    let own = std::fs::read(&file).unwrap();
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let id = lightcraft_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
+    let stored = s.catalog.photo(id).unwrap().clone();
+    std::fs::write(&file, png(200, 901)).unwrap();
+    s.render_now(id, 800, 800).unwrap();
+    assert!(s.stored_shape_is_wrong(id), "{} × {}", stored.width, stored.height);
+    std::fs::write(&file, own).unwrap();
+    let r = s.execute("library.recheckPreviewOnly", &json!({"all": true})).unwrap();
+    assert_eq!((&r["checked"], &r["updated"]), (&json!(1), &json!([])));
+    assert_eq!(s.catalog.photo(id).unwrap(), &stored);
+    assert!(!s.stored_shape_is_wrong(id));
+}
+
 /// A camera that was turned writes its pixels sideways and says so in the Exif orientation: such a photo is as stored,
 /// and so is a generated demo photo.
 #[test]
