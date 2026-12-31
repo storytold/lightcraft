@@ -1881,6 +1881,58 @@ fn vibrance_stage_matches() {
     }
 }
 
+/// Process V57's Texture (`lightcraft_pipeline::texture`) and the earlier one: both directions, small and large blurs,
+/// with every other plane the kernel reads beside it, in a mask, in HDR, in a window and in bands.
+#[test]
+fn texture_matches_cpu() {
+    use lightcraft_gpu::{Fault, inject_fault};
+    use lightcraft_pipeline::PixelWindow;
+
+    if !gpu() {
+        return;
+    }
+    let src = scene(7, 960, 640);
+    let raw = SourceInfo { raw: true, ..Default::default() };
+    let preview = SourceInfo { native_long: Some(6000), ..raw.clone() };
+    let req = RenderRequest::fit(720, 720);
+    let mask = |adjust| Mask {
+        components: vec![MaskComponent {
+            name: None,
+            op: MaskOp::Add,
+            invert: false,
+            shape: MaskShape::Linear { start: Point::new(0.5, 0.2), end: Point::new(0.5, 0.7) },
+        }],
+        adjust,
+        ..Default::default()
+    };
+    for process in [Process::V53, Process::V57] {
+        for amount in [-100.0, -30.0, 30.0, 100.0] {
+            let mut s = DevelopSettings { process: process.version(), ..Default::default() };
+            s.detail.sharpen_amount = 0.0;
+            s.effects.texture = amount;
+            check(&format!("{process:?} Texture {amount}"), &src, &raw, &s, &req);
+            check(&format!("{process:?} Texture {amount}, preview"), &src, &preview, &s, &req);
+            s.detail.sharpen_amount = 60.0;
+            check(&format!("{process:?} Texture {amount}, sharpened"), &src, &preview, &s, &req);
+            s.masks = vec![mask(lightcraft_develop::LocalAdjustments { texture: 70.0, noise: 40.0, defringe: 50.0, ..Default::default() })];
+            check(&format!("{process:?} Texture {amount}, masked"), &src, &raw, &s, &req);
+            let window = RenderRequest { window: Some(PixelWindow { x: 390, y: 270, w: 740, h: 500 }), ..RenderRequest::fit(1500, 1000) };
+            check(&format!("{process:?} Texture {amount}, window"), &src, &raw, &s, &window);
+            inject_fault(Fault::Limit(4 << 20));
+            check(&format!("{process:?} Texture {amount}, bands"), &src, &raw, &s, &window);
+            (s.hdr.enabled, s.light.exposure) = (true, 1.0);
+            check_hdr(&format!("{process:?} Texture {amount}, HDR"), &src, &raw, &s, &req, true);
+        }
+    }
+    // a small part of the photo shown large, one a hair wide and one of no size: V57's reach passes the picture
+    for (l, t, r, b) in [(0.4, 0.4, 0.42, 0.42), (0.5, 0.0, 0.500_01, 1.0), (0.5, 0.5, 0.5, 0.5)] {
+        let mut s = DevelopSettings { process: Process::V57.version(), ..Default::default() };
+        s.crop.geometry.rect = Rect::new(l, t, r, b);
+        s.effects.texture = 100.0;
+        check(&format!("Texture on the crop {l}, {t} to {r}, {b}"), &src, &raw, &s, &req);
+    }
+}
+
 /// Process V22's Highlights relative to the frame's tonal range (`hs_range`): the GPU uses the plan's range as the CPU
 /// does, darkening and brightening, with Shadows, with Exposure, and in a window of a larger frame.
 #[test]

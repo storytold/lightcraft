@@ -394,6 +394,7 @@ pub(crate) struct Planes {
     pub base: Option<(BaseKey, Arc<Plane>)>,
     pub clarity: Option<(u32, Arc<Plane>)>,
     pub texture: Option<(u32, Arc<Plane>)>,
+    pub own: Option<(u32, Arc<Plane>)>,
     pub sharpen: Option<(SharpenKey, Arc<Plane>)>,
     pub dark: Option<(u32, Arc<Plane>, f32)>,
     pub chroma: Option<(u32, Arc<Rgb32f>)>,
@@ -401,7 +402,7 @@ pub(crate) struct Planes {
 
 impl Planes {
     pub fn for_other_nr(self) -> Planes {
-        Planes { key: 0, pre_nr: self.pre_nr, log_l: None, texture: None, sharpen: None, ..self }
+        Planes { key: 0, pre_nr: self.pre_nr, log_l: None, texture: None, own: None, sharpen: None, ..self }
     }
 }
 
@@ -436,6 +437,8 @@ pub struct PlaneSigmas {
     pub clarity: Option<f32>,
     /// Texture / sharpening band (Gaussian).
     pub texture: Option<f32>,
+    /// V57's Texture ([`crate::texture::own`]).
+    pub own: Option<f32>,
     /// Sharpening blur (exact Gaussian, see [`sharpen_sigma`]).
     pub sharpen: Option<f32>,
     /// Dehaze dark channel (Gaussian).
@@ -458,8 +461,13 @@ impl PlaneSigmas {
 /// The planes `s` needs at `px_per_long` output px per unit of the source long edge. `lr_tone`:
 /// the tone sliders run as Lightroom applies them on Apple ProRAW ([`crate::proraw::active`]).
 pub fn plane_sigmas(s: &DevelopSettings, px_per_long: f64, native_long: f64, q: Quality, lr_tone: bool) -> PlaneSigmas {
-    let inner =
-        craft_develop::local::plane_sigmas(&crate::bridge::to_craft_settings(s), px_per_long, native_long, crate::bridge::to_craft_quality(q));
+    let mut settings = crate::bridge::to_craft_settings(s);
+    if crate::texture::active(s) {
+        // (V57's Texture has a plane of its own: the fine band is made for local Noise and Defringe only)
+        settings.effects.texture = 0.0;
+        settings.masks.iter_mut().for_each(|m| m.adjust.texture = 0.0);
+    }
+    let inner = craft_develop::local::plane_sigmas(&settings, px_per_long, native_long, crate::bridge::to_craft_quality(q));
     let base = if lr_tone && inner.base.is_some() { Some((crate::proraw::LR_CONTEXT_SIGMA * px_per_long as f32).max(1.0)) } else { inner.base };
     PlaneSigmas {
         base,
@@ -467,6 +475,7 @@ pub fn plane_sigmas(s: &DevelopSettings, px_per_long: f64, native_long: f64, q: 
         base_detail: if lr_tone { 0 } else { inner.base_detail },
         clarity: inner.clarity,
         texture: inner.texture,
+        own: crate::texture::sigma(s, px_per_long, native_long),
         sharpen: inner.sharpen,
         dark: if crate::haze::active(s) { None } else { inner.dark },
         chroma: inner.chroma,
@@ -489,13 +498,14 @@ pub(crate) fn prepare(img: Arc<Rgb32f>, plan: &Plan<'_>, q: Quality, planes: &mu
         base_detail,
         clarity: clarity_sigma,
         texture: texture_sigma,
+        own: own_sigma,
         sharpen: sharpen_sigma_px,
         dark: dark_sigma,
         chroma: chroma_sigma,
     } = sigmas;
     let whole = plan.frame_context.as_ref().zip(frame.view).filter(|_| base_gaussian);
 
-    let Planes { base: sb, clarity: sc, texture: st, sharpen: ss, dark: sd, chroma: sch, .. } = planes;
+    let Planes { base: sb, clarity: sc, texture: st, own: so, sharpen: ss, dark: sd, chroma: sch, .. } = planes;
     let chroma_blur = chroma_sigma.map(|sg| {
         let weighted = chroma_weighted(s, sg, img.width, img.height);
         let key = chroma_key(sg, weighted);
@@ -509,7 +519,7 @@ pub(crate) fn prepare(img: Arc<Rgb32f>, plan: &Plan<'_>, q: Quality, planes: &mu
         }
     });
     let l = &log_l;
-    let (base, (clarity_blur, ((texture_blur, sharpen_blur), dark))) = par_join(
+    let (base, (clarity_blur, (((texture_blur, texture_own), sharpen_blur), dark))) = par_join(
         || {
             base_sigma.zip(base_key).map(|(sg, key)| {
                 plane_at(sb, key, || {
@@ -528,7 +538,12 @@ pub(crate) fn prepare(img: Arc<Rgb32f>, plan: &Plan<'_>, q: Quality, planes: &mu
                     par_join(
                         || {
                             par_join(
-                                || texture_sigma.map(|sg| plane_at(st, sg.to_bits(), || timed("texture", || gaussian(l, sg)))),
+                                || {
+                                    par_join(
+                                        || texture_sigma.map(|sg| plane_at(st, sg.to_bits(), || timed("texture", || gaussian(l, sg)))),
+                                        || own_sigma.map(|sg| plane_at(so, sg.to_bits(), || timed("own", || crate::texture::own(l, sg)))),
+                                    )
+                                },
                                 || {
                                     sharpen_sigma_px
                                         .map(|sg| plane_at(ss, sharpen_key(s, sg), || timed("sharpen", || gaussian_taps(l, &gauss_taps(sg)))))
@@ -570,6 +585,7 @@ pub(crate) fn prepare(img: Arc<Rgb32f>, plan: &Plan<'_>, q: Quality, planes: &mu
         base,
         clarity_blur,
         texture_blur,
+        texture_own,
         sharpen_blur,
         dark,
         haze: plan.haze.clone(),

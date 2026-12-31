@@ -44,6 +44,11 @@ const MODULES: &[Module] = &[
         entries: &["gauss_h", "gauss_v"],
     },
     Module {
+        src: include_str!("wgsl/texture.wgsl"),
+        bindings: &[("log_l", false, "f32"), ("cells", false, "f32"), ("dst", true, "f32")],
+        entries: &["texture_cells", "texture_gather"],
+    },
+    Module {
         src: concat!(include_str!("wgsl/grid.wgsl"), include_str!("wgsl/resize.wgsl")),
         bindings: &[("src", false, "f32"), ("table", false, "u32"), ("dst", true, "f32"), ("completed", true, "atomic<u32>")],
         entries: &["resize_h", "resize_v"],

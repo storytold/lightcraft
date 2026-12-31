@@ -508,6 +508,7 @@ impl GrainModel {
             | Process::V50
             | Process::V52
             | Process::V53
+            | Process::V57
                 if draft =>
             {
                 crate::crystal::CrystalGrain::draft(g, px_per_long).map(GrainModel::Crystal)
@@ -535,7 +536,8 @@ impl GrainModel {
             | Process::V49
             | Process::V50
             | Process::V52
-            | Process::V53 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
+            | Process::V53
+            | Process::V57 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
         }
     }
 }
@@ -1098,10 +1100,12 @@ pub const NEGATIVE_TEXTURE_V13: f64 = 0.67;
 ///
 /// From V13 a negative amount smooths at [`NEGATIVE_TEXTURE_V13`] of V6's strength: at Texture −27, V6 left the
 /// 1–8 px detail of four full-size Lightroom exports of real Canon EOS R6 edits at 0.87–0.94 of the exports' and
-/// 0.67 of the amount brings it to 0.94–1.02. Positive amounts, masks and V1 to V10 are unchanged.
+/// 0.67 of the amount brings it to 0.94–1.02. Positive amounts, masks and V1 to V10 are unchanged. V57 takes the
+/// amount as it is: its strengths are its own ([`crate::texture::strength`]).
 pub fn texture_slider(value: f64, process: lightcraft_develop::Process) -> f32 {
+    use lightcraft_develop::Process;
     let t = value / 100.0;
-    if process >= lightcraft_develop::Process::V13 && t < 0.0 { (t * NEGATIVE_TEXTURE_V13) as f32 } else { t as f32 }
+    if (Process::V13..Process::V57).contains(&process) && t < 0.0 { (t * NEGATIVE_TEXTURE_V13) as f32 } else { t as f32 }
 }
 
 /// The display-linear level up to which process V22's Exposure brightens a display-referred source (a JPEG, PNG,
@@ -1218,7 +1222,8 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
         | Process::V49
         | Process::V50
         | Process::V52
-        | Process::V53 => match crate::default_tone::for_source(s, info).or(info.camera_tone.filter(|_| info.raw)) {
+        | Process::V53
+        | Process::V57 => match crate::default_tone::for_source(s, info).or(info.camera_tone.filter(|_| info.raw)) {
             Some(curve) => ToneMap::camera_rolloff_hdr(&curve, 0.0, 0.0, 0.0, peak),
             None if crate::light_v3::even_blacks(s, info) => ToneMap::rolloff_hdr(l.contrast, 0.0, 0.0, peak),
             None if info.raw => ToneMap::rolloff_hdr(l.contrast, 0.0, l.blacks, peak),
@@ -1881,7 +1886,12 @@ fn global_tone_deltas(
         }
     }
     let texture = fp.tex;
-    if texture != 0.0
+    if let Some(own) = &p.texture_own {
+        let strength = crate::texture::strength(texture);
+        for (d, own) in deltas.iter_mut().zip(&own.data[start..]) {
+            *d += strength * own;
+        }
+    } else if texture != 0.0
         && let Some(blur) = &p.texture_blur
     {
         for (j, d) in deltas.iter_mut().enumerate() {
@@ -2260,7 +2270,9 @@ fn local_tone_delta(
         delta += clarity_delta(clarity, p.log_l.data[index] - blur.data[index], base);
     }
     let texture = fp.tex + l_tex;
-    if texture != 0.0
+    if let Some(own) = &p.texture_own {
+        delta += crate::texture::strength(texture) * own.data[index];
+    } else if texture != 0.0
         && let Some(blur) = &p.texture_blur
     {
         let detail = p.log_l.data[index] - blur.data[index];

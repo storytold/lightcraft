@@ -17,7 +17,7 @@ use lightcraft_pipeline::lens_blur::SubjectEstimate;
 use lightcraft_pipeline::local::plane_at;
 use lightcraft_pipeline::masks::{self as cpu_masks, AlphaCache, AlphaKeys, BrushDabs, alpha_key};
 use lightcraft_pipeline::nrc_joint::JointNoise;
-use lightcraft_pipeline::{DeepImage, DeepSamples, OutputDepth, Plan, RenderRequest, Rendered, SourceInfo, local};
+use lightcraft_pipeline::{DeepImage, DeepSamples, OutputDepth, Plan, RenderRequest, Rendered, SourceInfo, local, texture};
 use lightcraft_raster::resample::Filter;
 use lightcraft_raster::{Histogram, Plane, Rgb32f, Rgba8};
 
@@ -94,6 +94,7 @@ struct Planes {
     base: Option<(local::BaseKey, Arc<Buf>)>,
     clarity: Option<(u32, Arc<Buf>)>,
     texture: Option<(u32, Arc<Buf>)>,
+    own: Option<(u32, Arc<Buf>)>,
     sharpen: Option<(local::SharpenKey, Arc<Buf>)>,
     dark: Option<(u32, Arc<Buf>, f32)>,
     chroma: Option<(u32, Arc<Buf>)>,
@@ -194,6 +195,7 @@ impl GpuStages {
             p.base.iter().for_each(|(_, b)| add(b));
             p.clarity.iter().for_each(|(_, b)| add(b));
             p.texture.iter().for_each(|(_, b)| add(b));
+            p.own.iter().for_each(|(_, b)| add(b));
             p.sharpen.iter().for_each(|(_, b)| add(b));
             p.dark.iter().for_each(|(_, b, _)| add(b));
             p.chroma.iter().for_each(|(_, b)| add(b));
@@ -547,6 +549,25 @@ pub(crate) fn gaussian_fir(cx: &mut Cx<'_>, src: &Buf, w: usize, h: usize, sigma
     cx.run("gauss_h", &p, &[Some(src), Some(&taps_buf), Some(&tmp)], groups2(w, h, [16, 16]));
     cx.run("gauss_v", &p, &[Some(&tmp), Some(&taps_buf), Some(&out)], groups2(w, h, [16, 16]));
     out
+}
+
+/// What each pixel stands out by from its neighbours, for V57's Texture (`lightcraft_pipeline::texture::own`).
+fn texture_own(cx: &mut Cx<'_>, log_l: &Buf, w: usize, h: usize, sigma: f32) -> Buf {
+    let (s, taps) = texture::cells(sigma, w, h);
+    let (cw, ch) = (w.div_ceil(s), h.div_ceil(s));
+    // levels in a pass: fewer where a cell is a pixel, for buffers no bigger than a render already has
+    let n = if s == 1 { 4 } else { 8 };
+    let r = (taps.len() / 2) as u32;
+    let taps = cx.gpu.upload(&taps);
+    let (a, b, own) = (cx.gpu.buffer(cw * ch * n), cx.gpu.buffer(cw * ch * n), cx.gpu.buffer(w * h));
+    for first in (0..texture::LEVELS).step_by(n) {
+        let p = [w, h, cw, ch, s, first, n].map(|v| v as u32);
+        cx.run("texture_cells", &p, &[Some(log_l), None, Some(&a)], groups2(cw, ch, [16, 16]));
+        cx.run("gauss_h", &[cw as u32, (ch * n) as u32, r], &[Some(&a), Some(&taps), Some(&b)], groups2(cw, ch * n, [16, 16]));
+        cx.run("gauss_v", &[(cw * n) as u32, ch as u32, r], &[Some(&b), Some(&taps), Some(&a)], groups2(cw * n, ch, [16, 16]));
+        cx.run("texture_gather", &p, &[Some(log_l), Some(&a), Some(&own)], groups2(w, h, [16, 16]));
+    }
+    own
 }
 
 /// Resample taps of `lightcraft_raster::resample::resize`, packed for the `resize_*` kernels.
@@ -1118,6 +1139,7 @@ pub(crate) async fn render(
         clarity: prep.clarity.is_some(),
         texture: prep.texture.is_some(),
         sharpen: prep.sharpen.is_some(),
+        own: prep.own.is_some(),
         dark: prep.dark.is_some(),
         chroma: masks.is_some() && prep.chroma.is_some(),
     };
@@ -1126,8 +1148,8 @@ pub(crate) async fn render(
         let upload = || upload_haze(gpu, map);
         stages.map_or_else(|| Arc::new(upload()), |cache| cache.haze(map, upload))
     });
-    // the finish kernel's `tex` binding: the texture plane, then the sharpening plane (one binding
-    // for both keeps the kernel within the storage-buffer count every supported device has)
+    // the finish kernel's `tex` binding: the texture plane, then the sharpening plane, then V57's Texture (one
+    // binding for all keeps the kernel within the storage-buffer count every supported device has)
     let tex_buf = detail_planes(&mut cx, &prep, n);
 
     let inputs = FinishInputs {
@@ -1205,17 +1227,19 @@ fn sample_source(cx: &mut Cx<'_>, src: &Arc<Rgb32f>, plan: &Plan<'_>, stages: Op
     b
 }
 
-/// The texture plane, then the sharpening plane (`n` pixels each), or the one there is.
+/// The texture plane, then the sharpening plane, then V57's Texture (`n` pixels each), or the one there is.
 fn detail_planes(cx: &mut Cx<'_>, prep: &Prep, n: usize) -> Option<Arc<Buf>> {
-    match (&prep.texture, &prep.sharpen) {
-        (Some(t), Some(sh)) => {
-            let both = cx.gpu.buffer(2 * n);
-            cx.copy_into(t, &both, 0);
-            cx.copy_into(sh, &both, n);
-            Some(Arc::new(both))
+    let detail: Vec<&Arc<Buf>> = [&prep.texture, &prep.sharpen, &prep.own].into_iter().flatten().collect();
+    match detail.as_slice() {
+        [] => None,
+        [one] => Some(Arc::clone(one)),
+        planes => {
+            let all = cx.gpu.buffer(planes.len() * n);
+            for (k, plane) in planes.iter().enumerate() {
+                cx.copy_into(plane, &all, k * n);
+            }
+            Some(Arc::new(all))
         }
-        (Some(b), None) | (None, Some(b)) => Some(b.clone()),
-        (None, None) => None,
     }
 }
 
@@ -1331,6 +1355,8 @@ fn check_blank(blank: bool, n: usize) -> Option<()> {
 // storage bands. Only buffer-local strides and the first frame row change.
 struct Finish {
     texture: bool,
+    /// How many planes come before V57's Texture in `tex`, when it has one.
+    own: Option<u32>,
     params: Vec<u32>,
     aux: Buf,
     deep: bool,
@@ -1392,7 +1418,8 @@ impl Finish {
         if crate::ctx::failed() {
             return None;
         }
-        Some(Self { texture: present.texture, params: p, aux, deep, width: plan.w })
+        let own = present.own.then(|| present.own_offset(1));
+        Some(Self { texture: present.texture, own, params: p, aux, deep, width: plan.w })
     }
 
     fn dispatch(&mut self, cx: &mut Cx<'_>, inputs: &FinishInputs<'_>, band: std::ops::Range<usize>, fault: Option<crate::Fault>) -> Option<Buf> {
@@ -1414,6 +1441,9 @@ impl Finish {
         p[crate::params::index("BAND_Y")?] = band.start as u32;
         if self.texture {
             p[crate::params::index("SHP_OFF")?] = n as u32;
+        }
+        if let Some(before) = self.own {
+            p[crate::params::index("OWN_OFF")?] = before * n as u32;
         }
         for y0 in (0..h).step_by(rows).filter(|_| fault != Some(crate::Fault::DropWork)) {
             p[y0_at] = y0 as u32;
@@ -1560,6 +1590,7 @@ async fn banded(
         clarity: planes.clarity.is_some(),
         texture: planes.texture.is_some(),
         sharpen: planes.sharpen.is_some(),
+        own: planes.own.is_some(),
         dark: planes.dark.is_some(),
         chroma: !terms.is_empty() && planes.chroma.is_some(),
     };
@@ -1584,7 +1615,7 @@ async fn banded(
     let base = (!Arc::ptr_eq(&p.log_l, &p.base)).then(|| gpu.buffer(cap));
     let clarity = present.clarity.then(|| gpu.buffer(cap));
     let dark = present.dark.then(|| gpu.buffer(cap));
-    let detail = usize::from(present.texture) + usize::from(present.sharpen);
+    let detail = usize::from(present.texture) + usize::from(present.sharpen) + usize::from(present.own);
     let tex = (detail > 0).then(|| gpu.buffer(cap * detail));
     let masks = (!terms.is_empty()).then(|| gpu.buffer(cap * (terms.len() + if present.chroma { 3 } else { 0 })));
     let inputs = FinishInputs {
@@ -1614,7 +1645,8 @@ async fn banded(
         // The last band can be shorter. The shader uses its actual pixel
         // count as the stride of every packed plane.
         if let Some(b) = &tex {
-            planes.extend(p.texture_blur.iter().chain(&p.sharpen_blur).enumerate().map(|(i, plane)| (b, i * n, &plane.data[range.clone()])));
+            let detail = p.texture_blur.iter().chain(&p.sharpen_blur).chain(&p.texture_own);
+            planes.extend(detail.enumerate().map(|(i, plane)| (b, i * n, &plane.data[range.clone()])));
         }
         if let Some(b) = &masks {
             planes.extend(p.masks.iter().enumerate().map(|(i, m)| (b, i * n, &m.alpha.data[range.clone()])));
@@ -2237,6 +2269,8 @@ struct Prep {
     base: Arc<Buf>,
     clarity: Option<Arc<Buf>>,
     texture: Option<Arc<Buf>>,
+    /// What each pixel stands out by, for V57's Texture.
+    own: Option<Arc<Buf>>,
     sharpen: Option<Arc<Buf>>,
     dark: Option<Arc<Buf>>,
     /// Blurred chromaticity (local Moiré / Noise).
@@ -2271,6 +2305,7 @@ async fn prepare(cx: &mut Cx<'_>, lin: &Buf, plan: &Plan<'_>, req: &RenderReques
     };
     let clarity = sig.clarity.map(|sg| plane_at(&mut planes.clarity, sg.to_bits(), || guided_fast(cx, &log_l, w, h, sg, local::CLARITY_EPS)));
     let texture = sig.texture.map(|sg| plane_at(&mut planes.texture, sg.to_bits(), || gaussian(cx, &log_l, w, h, 1, sg)));
+    let own = sig.own.map(|sg| plane_at(&mut planes.own, sg.to_bits(), || texture_own(cx, &log_l, w, h, sg)));
     let sharpen = sig.sharpen.map(|sg| plane_at(&mut planes.sharpen, local::sharpen_key(&plan.settings, sg), || gaussian_fir(cx, &log_l, w, h, sg)));
     let (dark, air) = match sig.dark {
         None => (None, 1.0),
@@ -2322,7 +2357,7 @@ async fn prepare(cx: &mut Cx<'_>, lin: &Buf, plan: &Plan<'_>, req: &RenderReques
             }
         })
     });
-    Prep { log_l, base, clarity, texture, sharpen, dark, chroma, air }
+    Prep { log_l, base, clarity, texture, own, sharpen, dark, chroma, air }
 }
 
 /// Most brush dabs the mask kernel evaluates per pixel in one dispatch.

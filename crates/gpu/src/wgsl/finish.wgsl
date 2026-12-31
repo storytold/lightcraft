@@ -1,12 +1,16 @@
 // The per-pixel stage: a straight port of `lightcraft_pipeline::finish` (keep in step with it).
-// Bindings: img (rgb, pre-exposure), log_l, base, clar, tex, dark (legacy dark plane or V30's
-// interleaved haze coefficients), masks (NMASK planes, then chromaticity when HAS_CHROMA), aux
+// Bindings: img (rgb, pre-exposure), log_l, base, clar, tex (the fine band, sharpening's blur and V57's
+// Texture, one after another, those there are), dark (legacy dark plane or V30's interleaved haze
+// coefficients), masks (NMASK planes, then chromaticity when HAS_CHROMA), aux
 // (tone LUT | chroma curve | sRGB LUT | curve LUTs | mask terms | mask Point Color | light operators |
 // profile tables | haze compensation | grain tables), out
 // (packed RGBA8 or three words per pixel for a deep render, see `F_DEEP`).
 
 // `lightcraft_pipeline::finish::PAINT_LEVEL`: where a painted corner settles, as a fraction of white.
 const PAINT_LEVEL: f32 = 0.08;
+// `lightcraft_pipeline::texture`: RAISED and LOWERED.
+const TEXTURE_RAISED = vec2<f32>(1.345, 0.72);
+const TEXTURE_LOWERED = vec2<f32>(1.015, 0.522);
 
 // `finish::KEEP_SAT`, `KEEP_LUMA`, `TONE_LOSS` and `OUTPUT_LOSS` (process V52).
 const KEEP_SAT_FROM: f32 = 0.5;
@@ -1449,6 +1453,13 @@ fn hz_dehaze(c: vec3<f32>, ab: vec2<f32>, gain: f32, shoulder: f32, k: f32) -> v
     return c * shoulder;
 }
 
+// `lightcraft_pipeline::texture::strength`: V57's Texture
+fn texture_strength(slider: f32) -> f32 {
+    let t = clamp(slider, -1.0, 1.0);
+    let k = select(TEXTURE_RAISED, TEXTURE_LOWERED, t < 0.0);
+    return k.x * t / (1.0 + k.y * abs(t));
+}
+
 @compute @workgroup_size(16, 16)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let w = pu(F_W);
@@ -1624,7 +1635,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         delta += cl * 0.85 * det * (0.35 + 0.65 * mid);
     }
     let tx = pf(F_TEX) + lt[8];
-    if (tx != 0.0 && pu(F_HAS_TEX) != 0u) {
+    if (pu(F_HAS_OWN) != 0u) {
+        delta += texture_strength(tx) * tex[pu(F_OWN_OFF) + i];
+    } else if (tx != 0.0 && pu(F_HAS_TEX) != 0u) {
         let det = l_pre - tex[i];
         let tame = 1.0 - 0.6 * sstep(0.4, 1.6, abs(det));
         delta += tx * 1.1 * clamp(det, -1.0, 1.0) * tame;

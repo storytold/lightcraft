@@ -349,6 +349,14 @@
   to DNG and Copy as DNG keep the raw of such a photo and say why, and a DNG export warns. See
   [The default base curve](default-tone.md).
 
+### Texture treats the same detail alike in every photo (process 57)
+- Texture now works on detail of a fixed size in the photo as shot, so a leaf or a patch of skin gets the same Texture
+  whether the photo has 6 or 60 megapixels. It is also gentler: Texture at 100 makes faint detail about three quarters
+  stronger, where it used to more than double it. The light or dark band it draws beside a strong edge, such as a roof
+  against the sky, is much fainter.
+- This is rendering process 57: photos you already edited keep their look until you choose Photo ▸ Update to Current
+  Process. See [Texture](texture.md).
+
 ### Vibrance on raw photos acts much as in Lightroom (process 41)
 - To the right, Vibrance on a raw photo now lifts muted colours clearly more and holds back on skin tones. To the left, it
   takes more colour out of coloured areas and darkens them (#521). It was compared with Lightroom on photos with a camera

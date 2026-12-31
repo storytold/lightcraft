@@ -75,6 +75,7 @@ pub mod proraw;
 pub mod redeye;
 pub mod spots;
 pub mod straighten;
+pub mod texture;
 pub mod tone;
 pub mod transform;
 pub mod upright;
@@ -432,7 +433,10 @@ pub struct Prepared {
     pub log_l: Arc<Plane>,
     pub base: Arc<Plane>,
     pub clarity_blur: Option<Arc<Plane>>,
+    /// The fine band of Texture up to V53 and of local Noise and Defringe.
     pub texture_blur: Option<Arc<Plane>>,
+    /// What each pixel stands out by from its neighbours, for V57's Texture ([`texture::own`]).
+    pub texture_own: Option<Arc<Plane>>,
     /// Log luminance blurred at the sharpen radius (the pixel-scale band sharpening boosts).
     pub sharpen_blur: Option<Arc<Plane>>,
     pub dark: Option<Arc<Plane>>,
@@ -563,6 +567,7 @@ impl StageCache {
             let pl = &e.planes;
             let planes = pl.log_l.iter().chain(pl.base.iter().map(|x| &x.1)).chain(pl.clarity.iter().map(|x| &x.1));
             let planes = planes.chain(pl.texture.iter().map(|x| &x.1)).chain(pl.sharpen.iter().map(|x| &x.1));
+            let planes = planes.chain(pl.own.iter().map(|x| &x.1));
             for p in planes.chain(pl.dark.iter().map(|x| &x.1)).chain(e.masks.planes()) {
                 add(Arc::as_ptr(p) as usize, size(p));
             }
@@ -2120,6 +2125,8 @@ mod tests_proraw;
 mod tests_sharpen;
 #[cfg(test)]
 mod tests_signed_retouch;
+#[cfg(test)]
+mod tests_texture;
 #[cfg(test)]
 mod tests_tone;
 #[cfg(test)]

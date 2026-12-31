@@ -71,6 +71,9 @@ const FIELDS: &[(&str, usize)] = &[
     ("HAS_SHP", 1),
     ("HAS_CLAR", 1),
     ("HAS_TEX", 1),
+    // V57's Texture: its plane in the `tex` binding, after the other two
+    ("HAS_OWN", 1),
+    ("OWN_OFF", 1),
     ("HAS_DARK", 1),
     // Nonzero width selects V30 Dehaze: the dark binding holds the interleaved proxy coefficients.
     ("HAZE_W", 1),
@@ -278,9 +281,18 @@ pub struct Present {
     pub texture: bool,
     /// The sharpening blur plane (after the texture plane in `tex` when both are present).
     pub sharpen: bool,
+    /// The plane of V57's Texture (after those two in `tex`).
+    pub own: bool,
     pub dark: bool,
     /// The blurred chromaticity follows the mask planes in the `masks` buffer.
     pub chroma: bool,
+}
+
+impl Present {
+    /// Where the plane of V57's Texture starts in `tex`, whose planes hold `n` pixels each.
+    pub fn own_offset(&self, n: usize) -> u32 {
+        (n * (usize::from(self.texture) + usize::from(self.sharpen))) as u32
+    }
 }
 
 /// Apple ProRAW's Lightroom chain (process V17): its tables appended to `aux`, and the fields
@@ -614,6 +626,8 @@ pub fn finish_block(
     p.b("HAS_SHP", present.sharpen);
     p.b("HAS_CLAR", present.clarity);
     p.b("HAS_TEX", present.texture);
+    p.b("HAS_OWN", present.own);
+    p.u("OWN_OFF", present.own_offset(fp.w * fp.h));
     p.b("HAS_DARK", present.dark);
     p.b("HAS_CHROMA", present.chroma);
 
