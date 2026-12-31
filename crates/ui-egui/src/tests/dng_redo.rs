@@ -125,7 +125,7 @@ fn a_photo_convert_to_dng_skips_is_named_with_the_reason() {
     let dir = std::env::temp_dir().join(format!("lc-dng-skip-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let (mut h, _, dng) = converted_and_undone(&dir);
+    let (mut h, id, dng) = converted_and_undone(&dir);
     h.app.ui.toast = None;
     // a raw that can't be read stays a raw
     let raw = dir.join("shot.nef");
@@ -140,7 +140,8 @@ fn a_photo_convert_to_dng_skips_is_named_with_the_reason() {
     let r = h.app.run("photo.convertToDng", json!({})).unwrap();
     assert_eq!(r["converted"].as_array().map(Vec::len), Some(1), "{r}");
     let r = h.app.run("photo.convertToDng", json!({})).unwrap();
-    assert_eq!(r["skipped"][0][1], "already a DNG");
+    let skipped: Vec<(u64, String)> = serde_json::from_value(r["skipped"].clone()).unwrap();
+    assert_eq!(skipped, vec![(id.0, "already a DNG".to_string())]);
     assert!(h.app.ui.toast.is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -154,10 +155,11 @@ fn convert_to_dng_names_every_reason_of_a_batch() {
     std::fs::create_dir_all(&dir).unwrap();
     let (mut h, first, dng) = converted_and_undone(&dir);
     let _ = std::fs::remove_file(&dng);
-    // two that can't be read, then two with the Infrared look on a virtual copy
+    // two that can't be read, two with the Infrared look on a virtual copy, and one that converts
     std::fs::write(dir.join("shot.nef"), b"not a raw").unwrap();
     let mut ids = vec![first.0];
-    for (n, bytes, copy) in [(1u64 << 20, b"not a raw".to_vec(), None), (902, bayer_raw(), Some(904)), (9, bayer_raw(), Some(1905))] {
+    let cases = [(1u64 << 20, b"not a raw".to_vec(), None), (902, bayer_raw(), Some(904)), (9, bayer_raw(), Some(1905)), (903, bayer_raw(), None)];
+    for (n, bytes, copy) in cases {
         let path = dir.join(format!("{n}.nef"));
         std::fs::write(&path, bytes).unwrap();
         let mut p = (**h.app.session.catalog.photo(first).unwrap()).clone();
@@ -171,7 +173,15 @@ fn convert_to_dng_names_every_reason_of_a_batch() {
         ids.push(n);
     }
     let r = h.app.run("photo.convertToDng", json!({"ids": ids})).unwrap();
-    let why = |i: usize| r["skipped"][i][1].as_str().unwrap();
+    assert_eq!(r["converted"].as_array().map(Vec::len), Some(1), "{r}");
+    assert_eq!(r["converted"][0]["id"], 903, "{r}");
+    assert_eq!(h.app.session.catalog.photo(PhotoId(903)).unwrap().format, "DNG");
+    // An existing automation client decodes every skipped entry as a pair, even after a conversion was committed.
+    let skipped: Vec<(u64, String)> = serde_json::from_value(r["skipped"].clone()).unwrap();
+    assert_eq!(skipped.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [first.0, 1u64 << 20, 902, 9]);
+    assert_eq!(r["skippedKinds"]["902"], "infrared");
+    assert_eq!(r["skippedKinds"]["9"], "infrared");
+    let why = |i: usize| skipped[i].1.as_str();
     assert!(why(2).contains("Infrared") && why(3).contains("(photo 1905)"), "{r}");
     let toast = h.app.ui.toast.take().unwrap().0;
     assert_eq!(toast, format!("shot.nef: {} (+1)\n902.nef: {} (+1)", why(0), why(2)));

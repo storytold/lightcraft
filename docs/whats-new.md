@@ -2,10 +2,11 @@
 
 ## Unreleased
 
-### Photos of plain sky no longer open dark and grey
+### Fewer photos of plain sky open dark and grey
 - A raw that shows almost nothing but an even sky (or another nearly uniform surface) could open darker and greyer
-  than the shots around it, because there was too little contrast to learn the camera's look from. It now gets a
-  look from its camera JPEG too. Other photos look as before (issue #7557).
+  than the shots around it, because there was too little contrast to learn the camera's look from. LightCraft now
+  tries to learn it from what little contrast there is. A photo whose camera JPEG doesn't clearly match the raw still
+  opens as before, and so do photos that already got their look from the JPEG (issue #7557).
 
 ### Your own fonts in the browser version
 - A site that hosts LightCraft can add fonts for album names, keywords and other interface text, for example Vazirmatn
@@ -30,6 +31,10 @@
   whose photos are missing.
   The catalog format is now version 41 (`FolderRecord.made`). Once this version has opened a library, older versions
   refuse it, as with every format change.
+
+### Print and contact sheets follow the grid's order
+- Print… and Contact Sheet PDF… placed the selected photos in the order you had clicked them, so a Shift+click upwards
+  or a new sort left them mixed up on the page. They now come in the order the grid shows them, as exports do.
 
 ### Set as Before uses the version you picked
 - With two versions of the same name, for example made from two "Exposure" steps, Set as Before on the newer one showed
@@ -621,6 +626,13 @@
 - A sidecar that names tens of thousands of faces on one photo no longer blocks LightCraft each time the photo's
   people are read, for a search, a rule or the People view: 40,000 names took about half a minute, now a few
   milliseconds. Grouping a very large selection into one stack is quicker too (#2566).
+
+### Crop says when a photo's stored size is wrong
+- Crops are worked out from the size LightCraft stored when it added the photo. When that no longer matches the file,
+  a 3:2 crop can come out as a long strip. That happens, for example, when a landscape picture takes the place of a
+  portrait one with the same name on a memory card. The Crop panel now says so, with a button that reloads the photo
+  from disk, and Build Previews says how many such photos it left without a large preview. For agents, the crop
+  commands return a `warning` and `library.buildPreviews` lists the photos as `wrongSize` (issue #7049).
 
 ### Pin points to watch their pixel values
 - Pixel Values, under the histogram in Edit, can now show several places of a photo at once (#7301). Right-click the photo
