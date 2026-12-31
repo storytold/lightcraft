@@ -738,6 +738,84 @@ fn undo_and_redo_refuse_while_another_sidecar_is_in_the_way() {
     }
 }
 
+/// One undo step in which a photo leaves a folder while a file staying there shares its sidecar, and another photo
+/// arrives there with a different one: Undo and Redo move the photos, and neither sidecar is taken, replaced or lost
+/// (they stay where they are, as [`crate::rename::OccupiedPackets::RefuseUnlessCopied`] says). An arriving photo named
+/// in another letter case doesn't count as sharing it: the step is refused, and nothing at all changes.
+#[test]
+fn undo_and_redo_keep_a_sidecar_shared_with_a_file_that_stays() {
+    let ignores_case = {
+        let dir = Scratch::new("shared-case");
+        std::fs::write(dir.path("in/a"), "").unwrap();
+        dir.has("in/A")
+    };
+    for (stem, command) in [("a", "edit.undo"), ("a", "edit.redo"), ("A", "edit.undo"), ("A", "edit.redo")] {
+        if stem == "A" && !ignores_case {
+            continue;
+        }
+        let dir = Scratch::new(&format!("shared-{stem}-{}", command.len()));
+        for folder in ["x", "y"] {
+            std::fs::create_dir_all(dir.0.join(folder)).unwrap();
+        }
+        // `first` leaves `in` for `x`, then `second` comes from `y`: one step, so its undo has `second` leave and `first`
+        // arrive, and its redo the other way round
+        let undo = command == "edit.undo";
+        let (first, second) = if undo { (format!("{stem}.png"), "a.jpg".to_string()) } else { ("a.png".to_string(), format!("{stem}.jpg")) };
+        png(&dir.path(&format!("in/{first}")), 1);
+        png(&dir.path(&format!("y/{second}")), 2);
+        let mut s = Session::new().with_fs();
+        browse(&mut s, &dir.path("in"));
+        browse(&mut s, &dir.path("y"));
+        let ids = [the(&s, &dir.path(&format!("in/{first}"))), the(&s, &dir.path(&format!("y/{second}")))];
+        let start = s.undo.len();
+        move_to(&mut s, &ids[..1], &dir.path("x")).unwrap();
+        move_to(&mut s, &ids[1..], &dir.path("in")).unwrap();
+        s.merge_undo(s.undo.len() - start, "Move 2 Photos");
+        assert_eq!(s.undo.len(), start + 1);
+        let arriving = if undo {
+            format!("x/{stem}.xmp")
+        } else {
+            s.execute("edit.undo", &json!({})).unwrap();
+            format!("y/{stem}.xmp")
+        };
+        // another application adds a file of the same stem beside the photo that leaves, and the sidecars
+        std::fs::write(dir.path("in/a.tif"), "stays").unwrap();
+        std::fs::write(dir.path("in/a.xmp"), "<shared/>").unwrap();
+        std::fs::write(dir.path(&arriving), "<arriving/>").unwrap();
+        let state = |s: &Session| {
+            let mut files = Vec::new();
+            for folder in ["in", "x", "y"] {
+                for entry in std::fs::read_dir(dir.0.join(folder)).unwrap() {
+                    let path = entry.unwrap().path();
+                    files.push((path.clone(), std::fs::read(path).unwrap()));
+                }
+            }
+            files.sort();
+            let sources: Vec<_> = ids.iter().map(|id| s.catalog.photo(*id).unwrap().source.clone()).collect();
+            (files, sources, s.catalog.photos().count(), s.undo.len(), s.redo.len())
+        };
+        let back = if undo { "edit.redo" } else { "edit.undo" };
+        let before = state(&s);
+        if stem == "A" {
+            let e = s.execute(command, &json!({})).unwrap_err().to_string();
+            assert!(e.contains("different XMP sidecar"), "{command}: {e}");
+            assert_eq!(state(&s), before, "{command}");
+            continue;
+        }
+        for command in [command, back, command] {
+            s.execute(command, &json!({})).unwrap();
+            assert_eq!((dir.read("in/a.xmp"), dir.read("in/a.tif")), ("<shared/>".into(), "stays".into()), "{stem} {command}");
+            assert_eq!(dir.read(&arriving), "<arriving/>", "{stem} {command}");
+            let after = state(&s);
+            for source in &after.1 {
+                assert!(matches!(source, Source::File { path } if Path::new(path).is_file()), "{stem} {command}: {source:?}");
+            }
+            assert_eq!(after.1 == before.1, command == back, "{stem} {command}: the photos moved");
+            assert_eq!((after.2, after.3 + after.4), (before.2, before.3 + before.4), "{stem} {command}: one step, no other record");
+        }
+    }
+}
+
 /// A link that names its file by a relative path would open another one, or none, from another folder.
 #[cfg(unix)]
 #[test]

@@ -1888,19 +1888,6 @@ fn a_shared_sidecar_that_only_gets_copied_is_still_in_the_way() {
     assert!(refuses(&FakeFs::new(true, &[&files[..], &[("/p/a.tif", "tiff")]].concat()), &moves, OccupiedPackets::Refuse(naming)));
 }
 
-/// Undo and redo do nothing rather than take a sidecar that a file staying there shares: it doesn't count as leaving with
-/// the photo that takes a copy of it, so a different one can't arrive in its place, in another letter case either.
-#[test]
-fn undo_and_redo_keep_a_sidecar_shared_with_a_file_that_stays() {
-    for (ignores_case, arriving) in [(true, "a"), (false, "a"), (true, "A")] {
-        let (raw, edits) = (format!("/r/{arriving}.dng"), format!("/r/{arriving}.xmp"));
-        let files = [("/p/a.jpg", "jpeg"), ("/p/a.tif", "tiff"), ("/p/a.xmp", "shared"), (&raw, "raw"), (&edits, "raw edits")];
-        let fs = FakeFs::new(ignores_case, &files);
-        let moves = [("/p/a.jpg".to_string(), "/q/a.jpg".to_string()), (raw.clone(), format!("/p/{arriving}.dng"))];
-        assert!(refuses(&fs, &moves, OccupiedPackets::RefuseUnlessCopied(SidecarNaming::Stem)), "{ignores_case} {arriving}");
-    }
-}
-
 /// Issue #4718: a different `.xmp` that no photo of the library has, sitting at the new name, refuses Rename Photos and
 /// Move to Folder: the photo's own packet would stay behind, and the photo would read the other one.
 #[test]
