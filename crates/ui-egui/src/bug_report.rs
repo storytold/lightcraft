@@ -516,9 +516,7 @@ pub fn dialog_body(ui: &mut egui::Ui, t: &crate::theme::Tokens, opts: &mut Repor
         format!("{} {}", tr("The report file holds the same, and these logs (up to the last 4 MB of each):"), names.join(", "))
     };
     ui.label(egui::RichText::new(files).color(t.text_dim));
-    let r = ui.button(tr("Copy issue text"));
-    crate::widgets::register(ui, "button:reportBugCopy", r.rect);
-    if r.clicked() {
+    if crate::widgets::text_button(ui, "reportBugCopy", "Copy issue text", false).clicked() {
         ui.ctx().copy_text(issue.body);
     }
 }

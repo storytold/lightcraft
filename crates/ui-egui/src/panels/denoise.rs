@@ -355,9 +355,7 @@ pub fn detail_status(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, am
                 egui::Frame::NONE.inner_margin(pad).show(ui, |ui| {
                     note(ui, "Not denoised yet. Automatic denoising is off (Settings, AI Denoise).", t.text_dim);
                     ui.add_space(gap.row);
-                    let r = ui.small_button(crate::i18n::tr("Denoise now"));
-                    register(ui, "denoise:make", r.rect);
-                    if r.clicked() {
+                    if crate::button::Button::new("Denoise now").small().widget("denoise:make").show(ui).clicked() {
                         let _ = app.run("denoise.queue", json!({"ids": [id.0]}));
                     }
                 });
@@ -384,9 +382,7 @@ pub fn detail_status(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, am
                 note(ui, &sentence(&why), color);
                 if !unsupported {
                     ui.add_space(gap.row);
-                    let r = ui.small_button(crate::i18n::tr("Try again"));
-                    register(ui, "denoise:retry", r.rect);
-                    if r.clicked() {
+                    if crate::button::Button::new("Try again").small().widget("denoise:retry").show(ui).clicked() {
                         let _ = app.run("denoise.queue", json!({"ids": [id.0], "retry": true}));
                     }
                 }

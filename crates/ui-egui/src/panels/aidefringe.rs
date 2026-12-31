@@ -87,9 +87,7 @@ pub fn section(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, d: &Deve
             note(ui, tr(why), t.text_dim);
             if status["runtime"] != false {
                 ui.add_space(gap.row);
-                let r = ui.small_button(tr("Open Settings…"));
-                register(ui, "aidefringe:settings", r.rect);
-                if r.clicked() {
+                if crate::button::Button::new("Open Settings…").small().widget("aidefringe:settings").show(ui).clicked() {
                     app.ui.dialog = Some(crate::state::Dialog::Settings { tab: "aidefringe".into() });
                 }
             }
@@ -122,9 +120,7 @@ pub fn section(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, d: &Deve
             egui::Frame::NONE.inner_margin(crate::widgets::panel_margin(0.0, gap.row)).show(ui, |ui| {
                 note(ui, &tr_format!("AI Defringe failed: {why}", why = photo["error"].as_str().unwrap_or("")), t.caution);
                 ui.add_space(gap.row);
-                let r = ui.small_button(tr("Try again"));
-                register(ui, "aidefringe:retry", r.rect);
-                if r.clicked() {
+                if crate::button::Button::new("Try again").small().widget("aidefringe:retry").show(ui).clicked() {
                     let _ = app.session.execute("aiDefringe.retry", &json!({"id": id.0}));
                     app.caches.aidefringe.next_pump = 0.0;
                 }
