@@ -1788,8 +1788,42 @@ fn saturated_highlights_keep_their_hue_from_v52() {
     }
 }
 
-/// Chroma that drops and recovers in the mid-range (a Pentax K-3 fit): without V52's cap a clipped red gets more
-/// saturated, and so darker, as it is exposed more.
+/// #5368: a violet-blue light (a 405 nm laser) stays violet past the peak, not azure, and more saturated than on V48.
+#[test]
+fn saturated_violet_lights_stay_violet_from_v52() {
+    let saturation = |c: [f32; 3]| {
+        let mx = c[0].max(c[1]).max(c[2]);
+        (mx - c[0].min(c[1]).min(c[2])) / mx
+    };
+    let plain = SourceInfo { raw: true, ..Default::default() };
+    for (path, info) in [("luminance", plain), ("camera chroma", chroma_look(CHROMA_DIP))] {
+        for gain in [4.0, 8.0] {
+            let violet = [0.06, 0.04, 0.5].map(|v| v * gain);
+            let (old, new) = (field_colour(violet, &info, Process::V48), field_colour(violet, &info, Process::V52));
+            assert!(old[0] >= old[1] && new[0] >= new[1], "{path} x{gain}: V48 {old:?}, V52 {new:?}");
+            assert!(saturation(new) > saturation(old) + 0.01, "{path} x{gain}: V48 {old:?}, V52 {new:?}");
+        }
+    }
+}
+
+/// #5368: V52 leaves a pale colour as V48 has it, also under a camera look whose chroma drops and recovers. (A Rec.2020
+/// output, so the output map doesn't act.)
+#[test]
+fn pale_highlights_are_unchanged_by_v52() {
+    let req = RenderRequest { depth: crate::OutputDepth::F32Linear, space: crate::OutputSpace::Rec2020, ..RenderRequest::fit(16, 16) };
+    for (look, k) in [("dip", CHROMA_DIP), ("rebound", CHROMA_REBOUND)] {
+        let info = chroma_look(k);
+        // gains half a stop apart, from below the peak to well past it
+        for i in 0..=12 {
+            let src = Rgb32f::filled(16, 16, [1.0, 0.8, 0.6].map(|v| v * 0.5 * 2f32.powf(i as f32 / 2.0)));
+            let [old, new] = [Process::V48, Process::V52].map(|p| linear_samples(&src, &info, &chroma_settings(p), &req));
+            assert!(old[..3].iter().zip(&new[..3]).all(|(a, b)| (a - b).abs() < 1e-4), "{look} step {i}: V48 {:?}, V52 {:?}", &old[..3], &new[..3]);
+        }
+    }
+}
+
+/// Chroma that drops and recovers in the mid-range (a Pentax K-3 fit): a clipped red gets more saturated, and so
+/// darker scaled to the peak, as it is exposed more.
 const CHROMA_REBOUND: [f32; 8] = [1.006, 0.996, 0.985, 0.866, 0.802, 0.996, 1.0, 1.0];
 
 /// V52 keeps saturation only up to bright tone-mapped luminances: as a red or an orange light is pushed, it never gets

@@ -32,6 +32,10 @@ const KEEP_SAT: (f32, f32) = (0.5, 0.9);
 /// The tone step's roll-off to white, in fractions of the peak of the tone-mapped luminance: from the first, a colour
 /// gives way to V48's desaturation, fully at the second, so a very bright light still reads as white-hot.
 const KEEP_LUMA: (f32, f32) = (0.7, 1.0);
+/// The tone step holds the OkLab hue except for blues, which keep V48's hue line (a constant-hue path takes a
+/// violet-blue light to azure): by how far blue is the brightest channel, `(b − max(r, g)) / b`, fully held up to the
+/// first, not at all from the second.
+const HUE_BLUE: (f32, f32) = (0.0, 0.3);
 /// The greatest share of a colour's luminance the tone step takes to keep it saturated past the peak
 /// ([`kept_luminance`]).
 const TONE_LOSS: f32 = 0.2;
@@ -85,15 +89,22 @@ fn fit_peak(c: [f32; 3], luma: [f32; 3], y: f32, peak: f32) -> [f32; 3] {
     let pale = pale_at_peak(c, mx, y, peak);
     let scale = peak / mx;
     let ys = (luma[0] * c[0] + luma[1] * c[1] + luma[2] * c[2]) * scale;
-    let g = if y - ys > 1e-6 * peak { (y - kept_luminance(y, ys, OUTPUT_LOSS)) / (y - ys) } else { 0.0 };
-    let w = g * keep_sat(c);
+    let w = straight_share(y, ys, kept_luminance(y, ys, OUTPUT_LOSS), peak) * keep_sat(c);
     std::array::from_fn(|i| pale[i] + (c[i] * scale - pale[i]) * w)
+}
+
+/// How far along the straight line from V48's colour (luminance `y`) to the colour scaled to the peak (`ys`) the
+/// luminance is `target`.
+#[inline]
+fn straight_share(y: f32, ys: f32, target: f32, peak: f32) -> f32 {
+    if y - ys > 1e-6 * peak { (y - target) / (y - ys) } else { 0.0 }
 }
 
 /// Process V52's map in the tone step: as [`fit_peak`] on Rec.2020, for the tone-mapped luminance `y`, but holding the
 /// OkLab hue. The colour scaled down to the peak goes towards white in a straight line in cube-rooted LMS as far as the
-/// luminance [`kept_luminance`] asks for ([`TONE_LOSS`], less as `y` nears the peak, [`KEEP_LUMA`]); `ks` blends from
-/// V48's desaturation (0) to that (1). Keep in sync with finish.wgsl.
+/// luminance [`kept_luminance`] asks for ([`TONE_LOSS`], less as `y` nears the peak, [`KEEP_LUMA`]). Blues take
+/// [`fit_peak`]'s straight line to the same luminance instead ([`HUE_BLUE`]). `ks` blends from V48's desaturation (0)
+/// to that (1). Keep in sync with finish.wgsl.
 #[inline]
 fn fit_peak_hue(c: [f32; 3], y: f32, peak: f32, ks: f32) -> [f32; 3] {
     let mx = c[0].max(c[1]).max(c[2]);
@@ -105,9 +116,25 @@ fn fit_peak_hue(c: [f32; 3], y: f32, peak: f32, ks: f32) -> [f32; 3] {
     if ks <= 0.0 {
         return pale;
     }
-    let target = kept_luminance(y, luminance_2020(c) * (peak / mx), TONE_LOSS * tone_keep_weight(y, peak)) / peak;
+    let ys = luminance_2020(c) * (peak / mx);
+    let target = kept_luminance(y, ys, TONE_LOSS * tone_keep_weight(y, peak));
+    let g = straight_share(y, ys, target, peak);
+    let mut point: [f32; 3] = std::array::from_fn(|i| pale[i] + (c[i] * (peak / mx) - pale[i]) * g);
+    // (0 when blue isn't the brightest channel)
+    let hw = 1.0 - smooth(HUE_BLUE.0, HUE_BLUE.1, (c[2] - c[0].max(c[1])).max(0.0) / mx);
+    if hw > 0.0 {
+        let held = hue_held(c.map(|v| v / mx), target / peak).map(|v| v * peak);
+        point = std::array::from_fn(|i| point[i] + (held[i] - point[i]) * hw);
+    }
+    std::array::from_fn(|i| pale[i] + (point[i] - pale[i]) * ks)
+}
+
+/// The colour with `c`'s OkLab hue, a brightest channel of 1 and the luminance `target`, on the way from `c` (brightest
+/// channel 1) to white.
+#[inline]
+fn hue_held(c: [f32; 3], target: f32) -> [f32; 3] {
     let [to_lms, from_lms, ..] = lightcraft_color::perceptual::oklab_matrices();
-    let lms = mul3(&to_lms, c.map(|v| v / mx)).map(f32::cbrt);
+    let lms = mul3(&to_lms, c).map(f32::cbrt);
     let at = |u: f32| {
         mul3(
             &from_lms,
@@ -130,8 +157,8 @@ fn fit_peak_hue(c: [f32; 3], y: f32, peak: f32, ks: f32) -> [f32; 3] {
         }
     }
     let p = at(0.5 * (lo + hi));
-    let scale = peak / top(p);
-    std::array::from_fn(|i| pale[i] + (p[i] * scale - pale[i]) * ks)
+    let scale = 1.0 / top(p);
+    p.map(|v| v * scale)
 }
 
 /// V52's [`gamut_map_to`]: negative channels come in along the line to luminance as before, then [`fit_peak`]. The
@@ -2008,9 +2035,8 @@ fn chroma_slopes(tone: &ToneMap) -> [f32; 2] {
 ///
 /// That guarantee is V28 to V48's, with [`gamut_map_to`]. With `keep` (V52) the colour isn't limited by scaling q to
 /// the peak but taken through [`fit_peak_hue`], which keeps its hue and more of its saturation there (by the ray's
-/// own saturation), giving up at most [`TONE_LOSS`] of its luminance, none as o nears the peak ([`KEEP_LUMA`]), and the
-/// scale is held so that the luminance of what that gives never falls as o rises, on the working channels and in sRGB
-/// ([`rebound_cap`]).
+/// own saturation), giving up at most [`TONE_LOSS`] of its luminance, none as o nears the peak ([`KEEP_LUMA`]). A
+/// colour that keeps none of its saturation comes out as with the limit.
 ///
 /// Work in node units on both axes. Keep in sync with finish.wgsl.
 #[inline]
@@ -2030,65 +2056,15 @@ fn monotone_chroma(tone: &ToneMap, bound: &ChromaBound, ray: [f32; 3], o: f32, p
     if bounded {
         q = chroma_envelope(knots, q, x, peak * n, rise, fall);
     }
-    let top = ray[0].max(ray[1]).max(ray[2]);
     if !keep {
+        let top = ray[0].max(ray[1]).max(ray[2]);
         q = q.min((peak - o).max(0.0) * n / top.max(1e-9));
         return ray.map(|r| o + r * (q / n));
     }
-    if x > 0.0 {
-        // (sRGB reaches its top before the working space)
-        let reach = top.max(s[0]).max(s[1]).max(s[2]).max(1e-9);
-        q = x * rebound_cap(knots, q / x, o, peak, reach, bounded.then_some((rise, fall)));
-    }
+    // With no saturation kept, `fit_peak_hue`'s desaturation at constant luminance o (the ray's luminance is 0) takes
+    // the top channel to the peak, which is the colour of the q limit above.
     let d = ray.map(|r| o + r * (q / n));
     fit_peak_hue(d, o, peak, keep_sat(ray.map(|r| 1.0 + r)))
-}
-
-/// Process V52's limit on the chroma scale `k` of a ray at luminance `o`, so a kept colour never gets darker as o rises.
-/// A colour scaled down to the peak has the luminance `peak / (1 + reach·k)` (`reach`: its top channel above the
-/// luminance, per unit of k), so where a camera look's chroma rebounds, a clipped colour gets more saturated and darker.
-/// k is held to the scale that keeps the highest luminance the ray has had at any t ≤ o. That is read from the scale at
-/// the knots, straight between them, `slopes` being the envelope's where it is needed (so k is held to that line too),
-/// plus where `t·(1 + reach·k(t))` crosses the peak inside a rising interval.
-fn rebound_cap(knots: &[f32], k: f32, o: f32, peak: f32, reach: f32, slopes: Option<(f32, f32)>) -> f32 {
-    let n = (crate::tone::CHROMA_N - 1) as f32;
-    let at = |j: usize| match slopes {
-        Some((rise, fall)) if j > 0 => {
-            let t = j as f32;
-            chroma_envelope(knots, t * knots[j], t, peak * n, rise, fall) / t
-        }
-        _ => knots[j],
-    };
-    let x = o * n;
-    let i = (x as usize).min(crate::tone::CHROMA_N - 2);
-    let f = x.min(n) - i as f32;
-    let k = k.min((1.0 - f) * at(i) + f * at(i + 1));
-    // under the peak the colour isn't scaled, and nothing before it was brighter
-    if o * (1.0 + reach * k) <= peak {
-        return k;
-    }
-    let mut held = 0.0f32;
-    let mut prev = at(0);
-    for j in 0..crate::tone::CHROMA_N {
-        let (t, here) = (j as f32 / n, at(j));
-        if t <= o {
-            held = held.max(t.min(peak / (1.0 + reach * here)));
-        }
-        if j > 0 && here > prev {
-            let t0 = (j - 1) as f32 / n;
-            let slope = (here - prev) * n;
-            let (a, b) = (reach * slope, 1.0 + reach * (prev - slope * t0));
-            let cross = 2.0 * peak / (b + (b * b + 4.0 * a * peak).sqrt());
-            if cross > t0 && cross < t.min(o) {
-                held = held.max(cross);
-            }
-        }
-        if t >= o {
-            break;
-        }
-        prev = here;
-    }
-    if held > 0.0 { k.min((peak / held - 1.0) / reach) } else { k }
 }
 
 /// The greatest q at x, at most `fit`, under [`monotone_chroma`]'s rule; `p` is the

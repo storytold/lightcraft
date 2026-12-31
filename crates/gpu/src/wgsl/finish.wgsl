@@ -13,6 +13,9 @@ const KEEP_SAT_FROM: f32 = 0.5;
 const KEEP_SAT_FULL: f32 = 0.9;
 const KEEP_LUMA_FROM: f32 = 0.7;
 const KEEP_LUMA_NONE: f32 = 1.0;
+// `finish::HUE_BLUE`
+const HUE_BLUE_FROM: f32 = 0.0;
+const HUE_BLUE_NONE: f32 = 0.3;
 const TONE_LOSS: f32 = 0.2;
 const OUTPUT_LOSS: f32 = 0.15;
 
@@ -54,11 +57,16 @@ fn fit_peak(c: vec3<f32>, luma: vec3<f32>, y0: f32, peak: f32) -> vec3<f32> {
     let pale = pale_at_peak(c, mx, y, peak);
     let scale = peak / mx;
     let ys = dot(luma, c) * scale;
-    var g = 0.0;
+    let w = straight_share(y, ys, kept_luminance(y, ys, OUTPUT_LOSS), peak) * keep_sat(c);
+    return pale + (c * scale - pale) * w;
+}
+
+// `finish::straight_share`: how far from V48's colour to the scaled one the luminance is `target_y`.
+fn straight_share(y: f32, ys: f32, target_y: f32, peak: f32) -> f32 {
     if (y - ys > 1e-6 * peak) {
-        g = (y - kept_luminance(y, ys, OUTPUT_LOSS)) / (y - ys);
+        return (y - target_y) / (y - ys);
     }
-    return pale + (c * scale - pale) * (g * keep_sat(c));
+    return 0.0;
 }
 
 // The point `u` of the way from the cube-rooted LMS `lms` to white, in linear Rec.2020.
@@ -67,19 +75,9 @@ fn hue_path(lms: vec3<f32>, u: f32) -> vec3<f32> {
     return mul3(OK_FROM_LMS, q * q * q);
 }
 
-// `finish::fit_peak_hue` (the tone step): the same on a constant-OkLab-hue path.
-fn fit_peak_hue(c: vec3<f32>, y0: f32, peak: f32, ks: f32) -> vec3<f32> {
-    let mx = max(c.x, max(c.y, c.z));
-    if (!(mx > peak)) {
-        return c;
-    }
-    let y = clamp(y0, 0.0, peak);
-    let pale = pale_at_peak(c, mx, y, peak);
-    if (ks <= 0.0) {
-        return pale;
-    }
-    let target_y = kept_luminance(y, lum2020(c) * (peak / mx), TONE_LOSS * tone_keep_weight(y, peak)) / peak;
-    let l = mul3(OK_TO_LMS, c / mx);
+// `finish::hue_held`: `c`'s OkLab hue at a brightest channel of 1 and the luminance `target_y`.
+fn hue_held(c: vec3<f32>, target_y: f32) -> vec3<f32> {
+    let l = mul3(OK_TO_LMS, c);
     let lms = vec3<f32>(cbrt(l.x), cbrt(l.y), cbrt(l.z));
     var lo = 0.0;
     var hi = 1.0;
@@ -93,8 +91,30 @@ fn fit_peak_hue(c: vec3<f32>, y0: f32, peak: f32, ks: f32) -> vec3<f32> {
         }
     }
     let p = hue_path(lms, 0.5 * (lo + hi));
-    let scale = peak / max(p.x, max(p.y, p.z));
-    return pale + (p * scale - pale) * ks;
+    return p * (1.0 / max(p.x, max(p.y, p.z)));
+}
+
+// `finish::fit_peak_hue` (the tone step): the same on a constant-OkLab-hue path, blues on the straight one.
+fn fit_peak_hue(c: vec3<f32>, y0: f32, peak: f32, ks: f32) -> vec3<f32> {
+    let mx = max(c.x, max(c.y, c.z));
+    if (!(mx > peak)) {
+        return c;
+    }
+    let y = clamp(y0, 0.0, peak);
+    let pale = pale_at_peak(c, mx, y, peak);
+    if (ks <= 0.0) {
+        return pale;
+    }
+    let ys = lum2020(c) * (peak / mx);
+    let target_y = kept_luminance(y, ys, TONE_LOSS * tone_keep_weight(y, peak));
+    var point = pale + (c * (peak / mx) - pale) * straight_share(y, ys, target_y, peak);
+    // (0 when blue isn't the brightest channel)
+    let hw = 1.0 - sstep(HUE_BLUE_FROM, HUE_BLUE_NONE, max(c.z - max(c.x, c.y), 0.0) / mx);
+    if (hw > 0.0) {
+        let held = hue_held(c / mx, target_y / peak) * peak;
+        point = point + (held - point) * hw;
+    }
+    return pale + (point - pale) * ks;
 }
 
 // `proraw::tone_eval`: the tone table at `aux` offset `o` (linear below its first entry).
@@ -154,56 +174,6 @@ fn chroma_envelope(fit: f32, x: f32, p: f32, rise: f32, fall: f32) -> f32 {
     return q;
 }
 
-// The scale at knot `j`, taken to the envelope where that is needed (`finish::rebound_cap`).
-fn scale_at(j: u32, p: f32, rise: f32, fall: f32, bounded: bool) -> f32 {
-    let k = aux[TONE_N + j];
-    if (bounded && j > 0u) {
-        let t = f32(j);
-        return chroma_envelope(t * k, t, p, rise, fall) / t;
-    }
-    return k;
-}
-
-// `finish::rebound_cap`: the chroma scale held so a kept colour never gets darker as `o` rises.
-fn rebound_cap(k0: f32, o: f32, peak: f32, reach: f32, rise: f32, fall: f32, bounded: bool) -> f32 {
-    let n = f32(CHROMA_N - 1u);
-    let p = peak * n;
-    let x = o * n;
-    let i = min(u32(min(x, n)), CHROMA_N - 2u);
-    let f = min(x, n) - f32(i);
-    let k = min(k0, (1.0 - f) * scale_at(i, p, rise, fall, bounded) + f * scale_at(i + 1u, p, rise, fall, bounded));
-    if (o * (1.0 + reach * k) <= peak) {
-        return k;
-    }
-    var held = 0.0;
-    var prev = scale_at(0u, p, rise, fall, bounded);
-    for (var j = 0u; j < CHROMA_N; j++) {
-        let t = f32(j) / n;
-        let here = scale_at(j, p, rise, fall, bounded);
-        if (t <= o) {
-            held = max(held, min(t, peak / (1.0 + reach * here)));
-        }
-        if (j > 0u && here > prev) {
-            let t0 = f32(j - 1u) / n;
-            let slope = (here - prev) * n;
-            let a = reach * slope;
-            let b = 1.0 + reach * (prev - slope * t0);
-            let cross_at = 2.0 * peak / (b + sqrt(b * b + 4.0 * a * peak));
-            if (cross_at > t0 && cross_at < min(t, o)) {
-                held = max(held, cross_at);
-            }
-        }
-        if (t >= o) {
-            break;
-        }
-        prev = here;
-    }
-    if (held > 0.0) {
-        return min(k, (peak / held - 1.0) / reach);
-    }
-    return k;
-}
-
 // `finish::monotone_chroma`: the camera chroma bounded along the colour ray.
 fn monotone_chroma(ray: vec3<f32>, o: f32, peak: f32) -> vec3<f32> {
     let s = mul3(mat_at(F_CHROMA_REF_M), ray);
@@ -219,16 +189,12 @@ fn monotone_chroma(ray: vec3<f32>, o: f32, peak: f32) -> vec3<f32> {
     if (bounded) {
         q = chroma_envelope(q, x, peak * n, rise, fall);
     }
-    let top = max(ray.x, max(ray.y, ray.z));
     if (pu(F_KEEP_SAT) == 0u) {
+        let top = max(ray.x, max(ray.y, ray.z));
         q = min(q, max(peak - o, 0.0) * n / max(top, 1e-9));
         return vec3<f32>(o) + ray * (q / n);
     }
-    if (x > 0.0) {
-        // (sRGB reaches its top before the working space)
-        let reach = max(max(top, s.x), max(max(s.y, s.z), 1e-9));
-        q = x * rebound_cap(q / x, o, peak, reach, rise, fall, bounded);
-    }
+    // (with no saturation kept, `fit_peak_hue` gives the colour of the q limit above)
     let d = vec3<f32>(o) + ray * (q / n);
     return fit_peak_hue(d, o, peak, keep_sat(vec3<f32>(1.0) + ray));
 }

@@ -2156,18 +2156,22 @@ fn saturated_highlights_match() {
     check_hdr("V52 HDR", &src, &info, &s, &req, true);
     check_hdr("V52 HDR LUT in P3", &src, &info, &s, &p3, true);
 
-    // a camera look whose chroma rebounds, on saturated colours exposed in quarter stops: the chroma path and its cap
+    // a camera look whose chroma rebounds, on saturated colours exposed in quarter stops: the chroma path
     let knots = std::array::from_fn(|i| [(i + 1) as f32 / 33.0; 2]);
     let curve = lightcraft_pipeline::tone::CameraTone::new(knots).unwrap();
     let curve = curve.with_chroma([1.006, 0.996, 0.985, 0.866, 0.802, 0.996, 1.0, 1.0]).unwrap();
     let info = SourceInfo { raw: true, camera_tone: Some(curve), ..Default::default() };
-    let colours = [[0.5, 0.05, 0.02], [0.5, 0.2, 0.02], [0.5, 0.1, 0.1], [0.5, 0.15, 0.15]];
-    let ladder = Arc::new(Rgb32f::from_fn(512, 64, |x, y| colours[y / 16].map(|v: f32| v * 2f32.powf((x / 16) as f32 / 4.0))));
-    let mut s = DevelopSettings { process: Process::V52.version(), ..Default::default() };
-    check("V52 camera chroma", &ladder, &info, &s, &req);
-    s.hdr.enabled = true;
-    s.hdr.max_ev = 1.0;
-    check_hdr("V52 camera chroma HDR", &ladder, &info, &s, &req, true);
+    let reds = [[0.5, 0.05, 0.02], [0.5, 0.2, 0.02], [0.5, 0.1, 0.1], [0.5, 0.15, 0.15]];
+    // the tone step's hue path fades out from cyan-blue to blue
+    let blues = [[0.06, 0.04, 0.5], [0.04, 0.15, 0.5], [0.02, 0.42, 0.5], [0.4, 0.03, 0.5]];
+    for (name, colours) in [("reds", reds), ("blues", blues)] {
+        let ladder = Arc::new(Rgb32f::from_fn(512, 64, |x, y| colours[y / 16].map(|v: f32| v * 2f32.powf((x / 16) as f32 / 4.0))));
+        let mut s = DevelopSettings { process: Process::V52.version(), ..Default::default() };
+        check(&format!("V52 camera chroma, {name}"), &ladder, &info, &s, &req);
+        s.hdr.enabled = true;
+        s.hdr.max_ev = 1.0;
+        check_hdr(&format!("V52 camera chroma HDR, {name}"), &ladder, &info, &s, &req, true);
+    }
 }
 
 #[test]
