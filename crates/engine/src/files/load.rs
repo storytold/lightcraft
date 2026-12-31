@@ -159,6 +159,9 @@ fn load_bytes_now(
         // Embedded lens corrections are applied by the pipeline ("Enable Profile Corrections"), not baked in
         // (removed before the camera look's binned sensor proxy too, which needs an empty `OpcodeList3`).
         let info = raw.info();
+        // (a smaller copy's size is its own; the picture's is the main image's)
+        let main = if used_reduced { lightcraft_raw::probe_info(&bytes).ok().map(|main| main.developed_size()) } else { Some(info.developed_size()) };
+        let decoded_size = main.map(|size| upright(size, raw.orientation));
         let lens = crate::lens_profiles::for_raw(&info, || lightcraft_meta::extract(&bytes));
         // the camera look is fitted with the profile the render applies: one chosen by hand over one looked up here, as a
         // looked-up one would be (the share its camera JPEG shows); a file's own correction is what that JPEG shows, so
@@ -358,9 +361,11 @@ fn load_bytes_now(
                 // (the catalog knows the original's size: `media::source_info`)
                 native_long: None,
                 native_size: None,
+                decoded_size,
                 // (the render job's snapshot: `MediaCache::with_profiles`)
                 profiles: Default::default(),
                 alpha: None,
+                embedded_preview: false,
             },
             used_reduced,
         ));
@@ -368,6 +373,7 @@ fn load_bytes_now(
     let d = lightcraft_codecs::decode(&bytes, fit_box(max_edge)).map_err(|e| e.to_string())?;
     drop(bytes);
     let orientation = Orientation::from_exif(d.orientation);
+    let decoded_size = Some(upright((d.source_width as usize, d.source_height as usize), orientation));
     let (img, alpha) = d.into_working_with_alpha();
     // Decoder fits can bring opaque samples back just below 1.0. Keep a plane only
     // when the source has actual transparency, and fit and orient it with the pixels.
@@ -377,7 +383,12 @@ fn load_bytes_now(
         Arc::new(a.into_oriented(orientation))
     });
     let img = if img.width.max(img.height) > max_edge { fit(&img, max_edge, max_edge, Filter::Mitchell) } else { img };
-    Ok((img.into_oriented(orientation), None, SourceInfo { alpha, ..SourceInfo::default() }, false))
+    Ok((img.into_oriented(orientation), None, SourceInfo { alpha, decoded_size, ..SourceInfo::default() }, false))
+}
+
+/// A stored picture's size once it is turned the way its orientation says.
+fn upright((w, h): (usize, usize), orientation: Orientation) -> (usize, usize) {
+    if orientation.swaps_axes() { (h, w) } else { (w, h) }
 }
 
 /// Which white-balance scale a raw is edited on, decided from the file alone, the way the catalog decides it from
