@@ -1,6 +1,6 @@
 use super::colour::{PROXY, file_local_look};
 use super::mono::{fit_tone_only_with, monochrome};
-use super::pairs::{Attempt, FitPolicy, TONE_FITS, fit_attempt, fit_partial, search_ordered};
+use super::pairs::{Attempt, FitPolicy, TONE_FITS, fit_attempt, fit_partial, fit_partial_narrow, search_ordered};
 use super::proxy::{CLIP_TOLERANCE, Cr3Framing, LensGeometry, MIN_PREVIEW_FRACTION, extend_tone, proxies, structure_agrees};
 use super::tone::FitContext;
 use super::{CameraLook, CameraTone, CameraTransform, HsvTable, Mat3, RawImage, Rgb32f, ToneMap, luminance_2020};
@@ -49,7 +49,8 @@ pub(super) fn fit_preview_with(
     let tone_only = |colour| {
         let unclipped = without_clipped(&sensor, &clipped);
         let bright = FitContext { grey: true, ..context };
-        fit_tone_only_with(unclipped.as_ref().unwrap_or(&sensor), &reference, Some(colour), &bright)
+        // a pooled curve is the camera's own: better than a nearly uniform scene's extended one
+        fit_tone_only_with(unclipped.as_ref().unwrap_or(&sensor), &reference, Some(colour), &bright, pooled.is_none())
     };
     let Some(look) = with_profile_colour(fitted, colour, pooled, tone_only) else { return (None, black_and_white) };
     // the camera's own curve past what this photo's JPEG showed
@@ -152,6 +153,7 @@ pub(super) fn fit_look(sensor: &Rgb32f, reference: &Rgb32f, clipped: &[bool], co
 /// closer to the camera JPEG than the neutral fallback: in the `measured` colour when the model has
 /// one and that passes, else in the generic colour, so a measured colour never costs a photo its look.
 /// An infrared photo tries the full and partial per-photo fits before using the pooled profile.
+/// Without a profile's colour, a nearly uniform scene gets a last attempt ([`fit_partial_narrow`], issue #7557).
 pub(super) fn fit_look_with(
     sensor: &Rgb32f,
     reference: &Rgb32f,
@@ -176,7 +178,10 @@ pub(super) fn fit_look_with(
     if context.policy == FitPolicy::InfraredPhoto && colour.is_some() {
         full(None).or_else(partial).or_else(|| full(colour))
     } else {
-        full(colour).or_else(partial)
+        // the narrow attempt has its own colour, which must not replace a profile's
+        let own_colour = colour.is_none();
+        let narrow = || own_colour.then(|| fit_partial_narrow(unclipped.as_ref().unwrap_or(sensor), reference, context, measured)).flatten();
+        full(colour).or_else(partial).or_else(narrow)
     }
 }
 
