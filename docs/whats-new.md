@@ -42,6 +42,12 @@
   The catalog format is now version 41 (`FolderRecord.made`). Once this version has opened a library, older versions
   refuse it, as with every format change.
 
+### Photos edited in 0.23 look as they did there
+- 0.24.0 rendered photos edited in 0.23.0 with a newer Color Mixer, Color Grading, Highlights and Shadows, so their
+  colours changed without an edit (a green cast in one report). They now look as they did in 0.23.0 (#7576). A photo
+  from 0.23.0 that you adjusted again in 0.24.0 changes back with them; **Photo ▸ Update to Current Process** gives it the
+  newer tools. Photos first edited in 0.24.0 are not affected.
+
 ### Print and contact sheets follow the grid's order
 - Print… and Contact Sheet PDF… placed the selected photos in the order you had clicked them, so a Shift+click upwards
   or a new sort left them mixed up on the page. They now come in the order the grid shows them, as exports do.

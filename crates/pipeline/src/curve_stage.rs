@@ -10,7 +10,7 @@
 //!   fit`): per slider direction, two smooth bumps whose gain, position and width change with the amount
 //!   ([`response`]).
 //!
-//! The stage runs after the tone map, Process V4's calibrated Contrast and Blacks and V18's colour mixer
+//! The stage runs after the tone map, Process V4's calibrated Contrast and Blacks and V22's colour mixer
 //! ([`crate::mixer_stage`]), before the colour stage. It
 //! replaces the curves of V17 and earlier on encoded output values; the tone map leaves Whites to it.
 

@@ -12,7 +12,7 @@
 //! 3. tone map — contrast / whites / blacks filmic curve on luminance, highlight desaturation
 //! 4. colour — colour mixer, Point Color, vibrance, saturation, local hue, B&W, colour grading (OkLCh)
 //! 5. display — gamut map to the output space (sRGB unless [`RenderRequest::space`] says otherwise), encode, tone curves (parametric + point), vignette, grain
-//!    (from process V18 the colour mixer, then the tone curves and Whites, run between 3 and 4 instead:
+//!    (from process V18 the tone curves and Whites run between 3 and 4 instead, from V22 after the colour mixer:
 //!    [`mixer_stage`], [`curve_stage`]; from process V41 a raw's Vibrance runs between 2 and 3: [`vibrance_stage`])
 //!
 //! Spatial parameters are specified relative to the image's long edge, so a 400 px preview and a
@@ -149,7 +149,7 @@ pub struct SourceInfo {
     /// then runs per channel in linear ProPhoto RGB, as Adobe applies a profile's curve (DNG SDK
     /// `RefBaselineRGBTone`), instead of on luminance (issue #5147, [`default_tone::rgb_tone`]).
     pub camera_tone_rgb: bool,
-    /// From process V18 the raw uses the fitted default curve for a curve-less imported profile
+    /// From process V22 the raw uses the fitted default curve for a curve-less imported profile
     /// or when a DNG's embedded edits make its preview unsuitable for a tone fit. The scene is shifted
     /// by this many stops, the camera's measured exposure offset ([`default_tone`]; 0 for a camera not measured).
     pub default_tone: Option<f32>,
@@ -438,7 +438,7 @@ pub struct Prepared {
     pub chroma_blur: Option<Arc<Rgb32f>>,
     /// Airlight of `dark` (before exposure).
     pub air: f32,
-    /// The whole frame's tonal range for process V18's Highlights (before exposure; [`Plan::hs_range`]).
+    /// The whole frame's tonal range for process V22's Highlights (before exposure; [`Plan::hs_range`]).
     pub hs_range: Option<hs_range::FrameRange>,
     pub masks: Vec<masks::Evaluated>,
     /// Output pixels per unit of the source long edge.
@@ -663,7 +663,7 @@ pub struct Plan<'a> {
     pub fixed_air: Option<f32>,
     /// V30 Dehaze's proxy of the whole output frame, shared across sizes and windows.
     pub haze: Option<Arc<haze::HazeMap>>,
-    /// Process V18 with Highlights: the whole frame's tonal range ([`hs_range`]), from a small render of it so that
+    /// Process V22 with Highlights: the whole frame's tonal range ([`hs_range`]), from a small render of it so that
     /// every render of the photo (a window, a preview, an export) shares it.
     /// The ProRAW tone chain needs this range only for Highlights in a mask.
     pub hs_range: Option<hs_range::FrameRange>,
@@ -2118,5 +2118,7 @@ mod tests_sharpen;
 mod tests_signed_retouch;
 #[cfg(test)]
 mod tests_tone;
+#[cfg(test)]
+mod tests_v19;
 #[cfg(test)]
 mod tests_window;

@@ -1,6 +1,9 @@
-# The default base curve for profiles without one (process V18)
+# The default base curve for profiles without one (process V22)
 
 > **Changes:** [revision history](#revision-history)
+
+> **Starts at process V22** (#7576). This was made as part of V18, but 0.23.0 had shipped V18 and V19 before it was
+> merged, so photos on those two keep the rendering of 0.23.0. "V18" below is the name it was measured and written under.
 
 Process V18 gives a raw rendered through a camera profile without a tone curve of its own the base tone Lightroom
 gives it, with LightCraft's own curve fitted to measurements of Camera Raw's output. V1 to V17 are unchanged
@@ -149,3 +152,4 @@ With the measured grey steps instead of the fitted knots the series gives 0.69 a
 | 2026-12-03 | patch | Renumbered from V17 to V18, on top of V17: main took 17 for Apple ProRAW (#4196) |
 | 2026-12-24 | patch | Use the default curve for DNGs whose embedded edits rule out preview fitting (#4197) |
 | 2026-12-30 | minor | V49: exposure offset for the Sony α7CR's own raws (ILCE-7CR). V18 to V48 keep theirs |
+| 2026-12-31 | patch | Starts at V22 instead of V18, which 0.23.0 had shipped without it (#7576) |

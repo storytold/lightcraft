@@ -283,7 +283,7 @@ fn light_channel(k: u32, x: f32) -> f32 {
     return light_eval(k, encode_srgb(x));
 }
 
-// `FrameRange::highlights` (process V18): Highlights scaled by the frame's tonal range HS_RANGE_LO..HS_RANGE_HI.
+// `FrameRange::highlights` (process V22): Highlights scaled by the frame's tonal range HS_RANGE_LO..HS_RANGE_HI.
 fn hs_range_highlights(hh: f32, base: f32) -> f32 {
     if (hh == 0.0) {
         return 0.0;
@@ -295,7 +295,7 @@ fn hs_range_highlights(hh: f32, base: f32) -> f32 {
 }
 
 // `default_tone::rgb_tone`: the base tone on the largest and smallest linear ProPhoto channel, the middle
-// channel keeping its place between them (process V18 with the fitted default curve).
+// channel keeping its place between them (process V22 with the fitted default curve).
 fn rgb_tone(c: vec3<f32>) -> vec3<f32> {
     let p = max(mul3(PRO_FROM_2020, c), vec3<f32>(0.0));
     let a = max(p.x, max(p.y, p.z));
@@ -1694,7 +1694,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         d = light_ops(d);
     }
 
-    // --- process V18: the colour mixer, then Whites and the tone curves
+    // --- from process V22 the colour mixer, then V18's Whites and tone curves
     if (pu(F_MSTAGE) != 0u) {
         d = mixer_stage(d);
     }

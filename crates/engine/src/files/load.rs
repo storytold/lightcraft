@@ -325,7 +325,7 @@ fn load_bytes_now(
             .flatten()
             .map(Arc::new);
         let local_tone = local_tone(&raw);
-        // From process V18 a curve-less imported profile or an edited DNG that skipped the preview
+        // From process V22 a curve-less imported profile or an edited DNG that skipped the preview
         // fit uses the default curve, shifted by the camera's measured exposure offset.
         let (make, model) = (raw.metadata.make.as_deref().unwrap_or(""), raw.metadata.model.as_deref().unwrap_or(""));
         let default_tone = dcp
