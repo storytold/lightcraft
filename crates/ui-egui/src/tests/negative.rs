@@ -586,14 +586,15 @@ fn the_menu_entry_converts_the_selection_and_the_roll_button_needs_several_photo
     }
     assert_eq!(h.app.ui.right, RightPanel::Negative);
     assert!(h.app.widgets.iter().any(|(w, _)| w == "button:negative-roll"), "the roll button shows with three photos selected");
-    // the button measures the three together
+    // the button measures the three as a roll
+    let own: Vec<_> = ids.iter().map(|id| negative_of(&h, *id).measured).collect();
     click_unsettled(&mut h, "button:negative-roll");
     finish_job(&mut h.app, crate::negative_task::ROLL_LABEL);
     let toast = toast_text(&h);
     assert!(toast.contains("as a roll"), "{toast}");
     h.settle(SETTLE);
-    let m = negative_of(&h, ids[0]).measured;
-    assert!(ids.iter().all(|id| negative_of(&h, *id).measured == m), "one measurement on every frame");
+    let rolled: Vec<_> = ids.iter().map(|id| negative_of(&h, *id).measured).collect();
+    assert!(rolled.iter().all(Option::is_some) && rolled != own, "the roll's color on the frames far from it");
     // one photo selected: no roll button
     select(&mut h, 1);
     h.settle(SETTLE);

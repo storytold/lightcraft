@@ -2834,7 +2834,7 @@ fn a_holder_in_one_frame_leaves_its_roll_as_without_it() {
     // every exposure up to `stops` everywhere in the picture, the blue layer with `blue` of them
     let frame = |holder: bool, stops: f32, blue: f32| {
         lightcraft_raster::Rgb32f::from_fn(480, 320, |x, y| {
-            if holder && (x < 90 || x >= 400 || y < 60 || y >= 270) {
+            if holder && !((90..400).contains(&x) && (60..270).contains(&y)) {
                 return [0.001; 3];
             }
             let e = ((x * 37 + y * 61) % 101) as f32 / 100.0 * stops;
