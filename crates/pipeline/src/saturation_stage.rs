@@ -20,7 +20,7 @@ impl SaturationStage {
     /// The stage of `s`: a colour photo from process V54.
     pub fn new(s: &DevelopSettings) -> Option<SaturationStage> {
         let on = s.process.process() >= Process::V54 && !crate::is_bw(s);
-        on.then(|| SaturationStage { amount: (s.color.saturation / 100.0) as f32 })
+        on.then_some(SaturationStage { amount: (s.color.saturation / 100.0) as f32 })
     }
 
     /// The stage on display-linear Rec.2020, with the masks' amount `local` added to the slider.

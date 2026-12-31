@@ -4,8 +4,9 @@
 
 ### Saturation follows Lightroom's rule (process 54)
 - Raising Saturation gives yellows, greens and teals up to about a tenth more colour than before, and reds, blues and
-  purples up to about a tenth less. Each colour keeps its brightness, and greys stay grey. A mask's Saturation follows
-  the same rule, and black & white photos keep the earlier one.
+  purples up to about a tenth less. Each colour keeps its brightness, unless it is so strong that it reaches the edge of
+  the colour range, and greys stay grey. A mask's Saturation follows the same rule, and black & white photos keep the
+  earlier one.
 - This is rendering process 54: photos you already edited keep their look until you choose Photo ▸ Update to Current
   Process. See [Saturation](saturation-stage.md).
 
