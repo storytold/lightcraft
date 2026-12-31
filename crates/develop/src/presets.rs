@@ -388,6 +388,8 @@ fn blend_range(base: f64, patch: f64, t: f64, automatic: bool) -> f64 {
                 b
             }
         }
+        // (nothing of the preset: automatic stays the choice it is, for a later update to the current process)
+        _ if t <= 0.0 => b,
         _ => {
             let (b, p) = (b.unwrap_or(crate::AUTOMATIC_RANGE), p.unwrap_or(crate::AUTOMATIC_RANGE));
             Some(b + (p - b) * t)
@@ -1393,6 +1395,8 @@ mod tests {
         }
         assert_eq!(at(None, Some(5.0), 0.5, crate::Process::V48), Some(4.0));
         assert_eq!(at(None, None, 0.5, crate::Process::V48), None);
+        assert_eq!(at(None, Some(5.0), 0.0, crate::Process::V48), None, "at 0 % the photo's own choice");
+        assert_eq!(at(Some(5.0), None, 0.0, crate::Process::V48), Some(5.0));
     }
 
     /// The balance choice goes with the measurement as the border does, at every amount, whether the preset states it or
