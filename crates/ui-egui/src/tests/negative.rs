@@ -796,9 +796,12 @@ fn measuring_a_roll_runs_in_the_background_and_commits_once() {
     finish_job(&mut app, ROLL_LABEL);
     assert!(job_rows(&app).is_empty());
     assert_eq!(app.session.commits(), commits + 1);
-    let m = app_negative_of(&app, ids[0]).measured;
-    assert!(m.is_some() && ids.iter().all(|id| app_negative_of(&app, *id).measured == m), "one measurement on every frame");
-    assert!(app_toast(&app).contains("as a roll"), "{}", app_toast(&app));
+    assert!(ids.iter().all(|id| app_negative_of(&app, *id).measured.is_some()), "a measurement on every frame");
+    assert!(app_toast(&app).contains("as a roll") && !app_toast(&app).contains("alone"), "{}", app_toast(&app));
+    // two frames don't tell the color of a roll, and the toast says so
+    app.run("develop.negativeRoll", json!({"photos": ids[..2]})).unwrap();
+    finish_job(&mut app, ROLL_LABEL);
+    assert!(app_toast(&app).contains("2 kept the color measured alone"), "{}", app_toast(&app));
 }
 
 /// A second start while one job runs is refused.

@@ -13,6 +13,12 @@
   Again.
 - Backlit photos start darker than before. Exposure in Edit lifts them.
 - Auto Settings no longer darkens a converted photo, and Auto Fix sets the same light.
+- The film holder no longer counts as part of the picture when Convert Negative measures a scan. In camera scans it made
+  the photo dark. A Border of 0 still measures the whole crop.
+- Measure Selection as a Roll no longer lets the densest frames darken the others. Each frame keeps its own brightness
+  and takes the color of the roll, so a scene of one color keeps more of it. The same surface is no longer equally
+  bright in every frame. The roll needs three frames, raws and other files counted apart. Frames shot in another light
+  than most of the roll can change color: Measure Again gives such a frame its own.
 - This is process V53. Photos converted before keep their look until you choose Update to Current Process.
 
 ### Convert Negative keeps the scene's color by default

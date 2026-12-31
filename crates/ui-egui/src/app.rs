@@ -662,6 +662,16 @@ impl LightcraftApp {
                     skipped = skipped
                 )
             };
+            let alone = v.get("ownColor").and_then(Value::as_array).map_or(0, Vec::len);
+            let message = if alone == 0 {
+                message
+            } else {
+                let note = i18n::tr_format!(
+                    "{count} kept the color measured alone: the color of a roll takes three frames, raws and other files counted apart.",
+                    count = alone
+                );
+                format!("{message} {note}")
+            };
             let until = self.tick_now() + 6.0;
             self.ui.toast = Some((message, until, None));
         }

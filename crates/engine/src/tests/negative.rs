@@ -2495,6 +2495,15 @@ fn roll(frames: Vec<lightcraft_raster::Rgb32f>) -> (Session, Vec<u64>) {
     (s, ids)
 }
 
+/// Puts the photos on the last process whose rolls share one measurement.
+fn before_roll_color(s: &mut Session, ids: &[u64]) {
+    for id in ids {
+        let mut d = (*s.develop_of(crate::PhotoId(*id)).unwrap()).clone();
+        d.process = lightcraft_develop::Process::V52.version();
+        s.set_develop(crate::PhotoId(*id), d, "process").unwrap();
+    }
+}
+
 fn negative_of(s: &Session, id: u64) -> lightcraft_develop::Negative {
     s.develop_of(crate::PhotoId(id)).unwrap().negative.clone()
 }
@@ -2662,6 +2671,7 @@ fn a_saved_selection_naming_the_old_group_still_carries_both() {
 #[test]
 fn a_roll_measurement_lies_between_the_frames_and_is_the_same_on_each() {
     let (mut s, ids) = roll(vec![roll_frame(0.0), roll_frame(1.5), roll_frame(-1.5)]);
+    before_roll_color(&mut s, &ids);
     s.execute("develop.negative", &json!({"photos": ids})).unwrap();
     let own: Vec<_> = ids.iter().map(|id| measured(&s, *id)).collect();
     let r = s.execute("develop.negativeRoll", &json!({})).unwrap();
@@ -2723,6 +2733,7 @@ fn patch_positive(s: &Session, id: u64) -> [f32; 3] {
 #[test]
 fn frames_of_a_roll_render_a_shared_patch_closer_with_the_roll_measurement() {
     let (mut s, ids) = roll(vec![roll_frame(0.0), roll_frame(2.0), roll_frame(-2.0)]);
+    before_roll_color(&mut s, &ids);
     s.execute("develop.negative", &json!({"photos": ids})).unwrap();
     let spread = |s: &Session| {
         let v: Vec<[f32; 3]> = ids.iter().map(|id| patch_positive(s, *id)).collect();
@@ -2735,6 +2746,150 @@ fn frames_of_a_roll_render_a_shared_patch_closer_with_the_roll_measurement() {
     let pooled = spread(&s);
     assert!(own > 0.05, "each frame's own levels move the patch: {own}");
     assert!(pooled < own * 0.1, "the roll's levels keep it where it was: {pooled} against {own}");
+}
+
+/// `roll_frame` of a scene with little blue light: the blue layer gets `share` of the exposure stops of the others.
+fn yellow_frame(off: f32, share: f32) -> lightcraft_raster::Rgb32f {
+    let mut f = roll_frame(off);
+    for v in &mut f.data {
+        v[2] = BASE[2] * (v[2] / BASE[2]).powf(share);
+    }
+    f
+}
+
+/// How far the white point of `m` is from neutral on the film of [`roll_frame`], and its lightness: the spread and the
+/// mean over the channels of the density above the film base.
+fn white_of(m: &lightcraft_develop::NegativeMeasurement) -> (f64, f64) {
+    use lightcraft_color::{REC2020, SRGB};
+    let v = SRGB.to_space(&REC2020).apply(m.white);
+    let d = [0, 1, 2].map(|ch| (f64::from(BASE[ch]) / v[ch]).log2());
+    (d.iter().cloned().fold(f64::MIN, f64::max) - d.iter().cloned().fold(f64::MAX, f64::min), d.iter().sum::<f64>() / 3.0)
+}
+
+/// From V53 a frame much denser than the others leaves their levels, and so their brightness, alone.
+#[test]
+fn a_dense_frame_does_not_darken_the_rest_of_its_roll() {
+    let (mut s, ids) = roll(vec![roll_frame(0.0), roll_frame(0.0), roll_frame(0.0), roll_frame(4.0)]);
+    s.execute("develop.negative", &json!({"photos": ids})).unwrap();
+    let own = patch_positive(&s, ids[0]);
+    s.execute("develop.negativeRoll", &json!({})).unwrap();
+    let after = patch_positive(&s, ids[0]);
+    assert!((0..3).all(|ch| (after[ch] - own[ch]).abs() < own[ch] * 0.01), "{after:?} against {own:?}");
+}
+
+/// From V53 a frame of one color moves toward the color of its roll at the lightness it has; the frames near the roll's
+/// color stay as each was measured alone. Measuring the roll again gives the same, and one undo brings the first back.
+#[test]
+fn a_frame_of_one_color_takes_the_color_of_its_roll_and_the_others_stay() {
+    let (mut s, ids) = roll(vec![roll_frame(0.0), yellow_frame(0.5, 0.99), roll_frame(-0.5), yellow_frame(0.0, 0.7)]);
+    s.execute("develop.negative", &json!({"photos": ids})).unwrap();
+    let all = |s: &Session| ids.iter().map(|id| measured(s, *id)).collect::<Vec<_>>();
+    let own = all(&s);
+    let r = s.execute("develop.negativeRoll", &json!({})).unwrap();
+    let rolled = all(&s);
+    assert_eq!(rolled[..3], own[..3], "near the roll's color");
+    let ((color, light), (own_color, own_light)) = (white_of(&rolled[3]), white_of(&own[3]));
+    assert!(color < own_color * 0.5, "the yellow frame's white: {color} against {own_color}");
+    assert!((light - own_light).abs() < own_light * 0.02, "its lightness: {light} against {own_light}");
+    assert_eq!((&r["ownColor"], &r["measurement"]), (&json!([]), &json!(null)), "{r}");
+    assert_eq!(r["measurements"][3], json!({"id": ids[3], "measurement": rolled[3]}), "{r}");
+    let steps = s.commits();
+    s.execute("develop.negativeRoll", &json!({})).unwrap();
+    assert_eq!((all(&s), s.commits()), (rolled, steps), "the same again");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(all(&s), own);
+}
+
+/// Raws and other files have a roll color each, and fewer than three frames of a kind tell none: they stay as measured.
+#[test]
+fn raws_and_other_files_of_a_roll_have_their_own_color() {
+    use crate::media::SourceLevel;
+    let (mut s, ids) = roll(vec![roll_frame(0.0), roll_frame(0.5), roll_frame(-0.5), roll_frame(0.0)]);
+    for level in [SourceLevel::Thumb, SourceLevel::Preview] {
+        let scan = std::sync::Arc::new(yellow_frame(0.0, 0.7));
+        s.media.insert_with_info(crate::PhotoId(ids[3]), level, scan, Default::default());
+    }
+    s.execute("develop.negative", &json!({"photos": ids})).unwrap();
+    let own: Vec<_> = ids.iter().map(|id| measured(&s, *id)).collect();
+    let r = s.execute("develop.negativeRoll", &json!({})).unwrap();
+    assert_eq!((&r["measured"], &r["ownColor"]), (&json!(ids), &json!([ids[3]])), "{r}");
+    assert_eq!(ids.iter().map(|id| measured(&s, *id)).collect::<Vec<_>>(), own);
+}
+
+/// A frame with no tonal range is left out and listed, and the rest of the roll is measured.
+#[test]
+fn a_flat_frame_is_left_out_of_its_roll() {
+    let flat = lightcraft_raster::Rgb32f::from_fn(96, 64, |_, _| BASE);
+    let (mut s, ids) = roll(vec![roll_frame(0.0), flat, roll_frame(0.5), roll_frame(-0.5)]);
+    let r = s.execute("develop.negativeRoll", &json!({})).unwrap();
+    assert_eq!((&r["measured"], &r["skipped"][0]["id"]), (&json!([ids[0], ids[2], ids[3]]), &json!(ids[1])), "{r}");
+    assert!(negative_of(&s, ids[1]).measured.is_none());
+}
+
+/// A film holder in the scan of one frame touches neither its own levels nor the color of the roll: every frame gets
+/// what it gets in the roll of the pictures alone.
+#[test]
+fn a_holder_in_one_frame_leaves_its_roll_as_without_it() {
+    use lightcraft_color::{REC2020, SRGB};
+    // every exposure up to `stops` everywhere in the picture, the blue layer with `blue` of them
+    let frame = |holder: bool, stops: f32, blue: f32| {
+        lightcraft_raster::Rgb32f::from_fn(480, 320, |x, y| {
+            if holder && (x < 90 || x >= 400 || y < 60 || y >= 270) {
+                return [0.001; 3];
+            }
+            let e = ((x * 37 + y * 61) % 101) as f32 / 100.0 * stops;
+            [(0, 1.0), (1, 1.0), (2, blue)].map(|(ch, share)| lightcraft_pipeline::negative::film::film::transmittance((e * share).exp2(), BASE[ch]))
+        })
+    };
+    let measure = |holder: bool| {
+        let (mut s, ids) = roll(vec![frame(holder, 5.0, 1.0), frame(false, 4.5, 1.0), frame(false, 5.5, 0.99), frame(false, 5.0, 0.7)]);
+        s.execute("develop.negative", &json!({"photos": ids})).unwrap();
+        let own = measured(&s, ids[3]);
+        s.execute("develop.negativeRoll", &json!({})).unwrap();
+        let rolled: Vec<_> = ids.iter().map(|id| measured(&s, *id)).collect();
+        assert_ne!(rolled[3], own, "the yellow frame takes the roll's color");
+        rolled
+    };
+    let scan = |v: [f64; 3]| SRGB.to_space(&REC2020).apply(v);
+    for (i, (with, without)) in measure(true).iter().zip(&measure(false)).enumerate() {
+        for (a, b) in [(with.black, without.black), (with.white, without.white)] {
+            let (a, b) = (scan(a), scan(b));
+            assert!((0..3).all(|ch| (a[ch] / b[ch]).log2().abs() < 0.1), "frame {i}: {a:?} against {b:?}");
+        }
+    }
+}
+
+/// With Neutral the mid-tone balance is the roll's, one for all its frames, and the levels are each frame's.
+#[test]
+fn a_neutral_roll_has_one_balance() {
+    let (mut s, ids) = roll(vec![yellow_frame(0.0, 0.98), roll_frame(0.5), yellow_frame(-0.5, 0.96), roll_frame(1.0)]);
+    s.execute("develop.negativeRoll", &json!({"balance": "neutral"})).unwrap();
+    let (balance, white) = (measured(&s, ids[0]).balance, measured(&s, ids[0]).white);
+    assert!(ids[1..].iter().all(|id| measured(&s, *id).white != white), "each frame's own levels");
+    assert!(ids.iter().all(|id| measured(&s, *id).balance == balance && negative_of(&s, *id).measure_neutral));
+}
+
+/// A photo of an earlier process gets the one measurement of all the frames' samples, as before, also in a roll with
+/// photos of the current one, which don't share it.
+#[test]
+fn an_earlier_process_keeps_the_pooled_measurement_of_the_roll() {
+    use lightcraft_pipeline::negative::{Channels, RollMeasure};
+    let frames = || vec![roll_frame(0.0), roll_frame(1.5), yellow_frame(-1.0, 0.8)];
+    let before = lightcraft_develop::DevelopSettings { process: lightcraft_develop::Process::V52.version(), ..Default::default() };
+    let mut pool = RollMeasure::new(Channels::Srgb, false);
+    for f in frames() {
+        pool.add_photo(&f, &before, lightcraft_develop::DEFAULT_MEASURE_BORDER).unwrap();
+    }
+    let pooled = pool.finish().unwrap();
+    for earlier in [3, 1] {
+        let (mut s, ids) = roll(frames());
+        before_roll_color(&mut s, &ids[..earlier]);
+        let r = s.execute("develop.negativeRoll", &json!({"balance": "scene"})).unwrap();
+        assert_eq!(r["measurement"], json!(pooled), "{r}");
+        for (i, id) in ids.iter().enumerate() {
+            assert_eq!(measured(&s, *id) == pooled, i < earlier, "frame {i} of a roll with {earlier} earlier ones");
+        }
+    }
 }
 
 /// Every command that measures a raw scan reads it in the channels the render converts it in: they store the one

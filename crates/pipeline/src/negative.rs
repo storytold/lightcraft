@@ -92,6 +92,12 @@ pub fn carried(s: &DevelopSettings) -> bool {
     enabled(s) && carries(s)
 }
 
+/// Whether a roll gives the photo of `s` its color ([`with_roll_color`]); else one measurement of all its frames
+/// ([`RollMeasure`]).
+pub fn takes_roll_color(s: &DevelopSettings) -> bool {
+    carries(s)
+}
+
 /// Whether a render of `s` takes `info` through a raw's rendering of a scene: its tone curve and the sliders fitted to
 /// it. The positive of a negative ([`carried`]) has the film's tone and its own white, so a raw scan of one is finished
 /// as any other scan is.
@@ -503,8 +509,42 @@ impl MeasureGrid {
 /// The most blocks a scan is reduced to for [`lightcraft_film::film_window`]: about 320 on the long side.
 const WINDOW_CELLS: usize = 70_000;
 
-/// The measurement of a roll: the frames' samples pooled into one ([`lightcraft_film::Pool`]), added one
-/// frame at a time, so the pool keeps their histogram and not the scans. The engine reads up to `read_batch()`
+/// The frames of a roll, each as [`measure`] measured it and the channels it was measured in, with the roll's color:
+/// each keeps its own levels, and a black or white point whose color is far from the roll's is brought near it
+/// ([`lightcraft_film::RollColor`]). A mid-tone balance is the roll's too, the median of the frames'. Frames of
+/// different channels came from different devices, so each kind has a color of its own. `false`: too few frames of its
+/// kind to tell the roll's color, so the frame is as it was measured.
+pub fn with_roll_color(frames: &[(Channels, NegativeMeasurement)]) -> Vec<(NegativeMeasurement, bool)> {
+    let of = |channels: Channels| {
+        let roll: Vec<_> = frames.iter().filter(|(c, _)| *c == channels).map(|(_, m)| m).collect();
+        let color = lightcraft_film::RollColor::of(&roll.iter().map(|m| measurement_of(m, channels)).collect::<Vec<_>>())?;
+        let balance = [0, 1, 2].map(|ch| {
+            let mut v: Vec<f64> = roll.iter().map(|m| m.balance[ch]).collect();
+            v.sort_by(f64::total_cmp);
+            (v[(v.len() - 1) / 2] * v[v.len() / 2]).sqrt()
+        });
+        Some((color, balance))
+    };
+    let (srgb, rec2020) = (of(Channels::Srgb), of(Channels::Rec2020));
+    let on_roll = |(channels, m): &(Channels, NegativeMeasurement)| {
+        let Some((color, balance)) = (if *channels == Channels::Srgb { &srgb } else { &rec2020 }) else { return (*m, false) };
+        let own = measurement_of(m, *channels);
+        let next = color.on(&own);
+        // (levels that stay are kept as stored, not as read back from f32)
+        let store = |stored: [f64; 3], own: [f32; 3], next: [f32; 3]| if own == next { stored } else { channels.store(next.map(f64::from)) };
+        let m = NegativeMeasurement {
+            base: store(m.base, own.base, next.base),
+            black: store(m.black, own.black, next.black),
+            white: store(m.white, own.white, next.white),
+            balance: *balance,
+        };
+        (m, true)
+    };
+    frames.iter().map(on_roll).collect()
+}
+
+/// The one measurement that the frames of a roll share up to the process before [`CARRIED_FROM`]: their samples pooled
+/// ([`lightcraft_film::Pool`]), added one frame at a time, so the pool keeps their histogram and not the scans. The engine reads up to `read_batch()`
 /// scans at once and adds them in turn.
 pub struct RollMeasure {
     pool: lightcraft_film::Pool,

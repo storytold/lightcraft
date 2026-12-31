@@ -50,7 +50,7 @@ pub use color::Encoding;
 pub use frame::{FilmFrame, Format, Method, NoFrame, find_frame};
 pub use holder::{Window, film_window};
 pub use look::{Look, WbPreset};
-pub use measure::{Frame, MeasureOptions, Measurement, Pool, measure_pooled};
+pub use measure::{Frame, MeasureOptions, Measurement, Pool, RollColor, measure_pooled};
 pub use preset::{PRESETS, Preset, SCAN_SPREAD, Sliders};
 pub use tone::Tone;
 

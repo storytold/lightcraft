@@ -110,13 +110,29 @@ saved selection, preset or command that names the old group, `negative`, means b
 conversion: copied from a photo that isn't a negative, it switches the conversion off; copied without picks, it
 clears the photo's own.
 
-Frames of one roll shot at different exposures, or with different scenes, measure differently on their own, so
-the same patch can come out at different brightness in each. **Measure Selection as a Roll** (a button in the
-panel while more than one photo is selected and the active photo's conversion is shown) measures the selected frames together and stores that one
-measurement on each frame that gave pixels, in one undo step. Each frame is read inside its own crop, orientation and
-measurement border, and the black and white points and the balance come from all the samples together. A frame
-with no pixels to read (its crop is too small) is left as it was and listed. It does not switch conversions on or
-change their other settings.
+A frame measured on its own takes its densest area for white, so a scene of one color, with nothing white in it, loses
+some of that color. **Measure Selection as a Roll** (a button in the panel while more than one photo is selected and the
+active photo's conversion is shown) measures the selected frames as one roll, in one undo step. From process V53 on:
+
+- Each frame keeps its own brightness and takes the color of the roll. That color is the line from the median black to
+  the median white of the frames, per channel. A black or white point whose color is far from the line (0.16 in natural
+  log of the positive's light, over the three channels) is brought to that distance, at the lightness it has. The others
+  stay as measured alone.
+- The same surface is not equally bright in every frame, as it is with one measurement for all. For frames that must
+  match, copy **Negative Measurement** from one of them to the others.
+- With **Neutral** under Measure, the mid-tone balance is the median of the frames', the same for all.
+- Raws and other files have a color each. It takes three frames of a kind: with fewer, they are measured alone, and the
+  app says how many.
+- A roll that mixes daylight with night or tungsten scenes has a median between them, so some daylight frames can turn
+  toward cyan. Measure the frames of each light as a selection of their own, or choose **Measure Again** on such a frame.
+
+Photos on an earlier process share one measurement of all the frames' samples together. It gives the same surface the
+same brightness, and the densest frame sets white for all, so the others can come out dark. **Update to Current Process**
+keeps that measurement: measure the roll again after it.
+
+In every process each frame is read inside its own crop, orientation and measurement border. A frame with no pixels to
+read (its crop is too small), or from V53 on no tonal range, is left as it was and listed. The command does not switch
+conversions on or change their other settings.
 
 ### What the measurement leaves out
 
@@ -266,7 +282,7 @@ are their makers' trademarks and only say which stock a recipe takes after.
 | `develop.negative` | Switches the conversion on or off and sets its choices; see the parameters below. With `photos: [ids]` (default: the active photo) it converts each listed photo with the same parameters in one undo step, measuring the photos that have no measurement, each on its own scan, while `measure: true` measures each again (an error while a slider drag is in progress on one of the photos: end or cancel the drag first), and returns `{photos: [{id, …the conversion}], notMeasured?: [{id, reason}]}` (the app, with several photos, reads them in the background and answers `{pending: true}` unless `wait: true`): a frame that has no measurement and no tonal range to measure converts without one and is listed, while a stated `measure: true`, `border` or `balance` change that fails for any frame is an error and stores no edit. A list of one photo converts only that photo (no Auto Sync to the other selected photos) and returns the shape below; with `photos` omitted the active photo converts, with Auto Sync. Returns the conversion, with `presetName`, `balance` and, when it measured, the `border` used (%). Switching on a photo with no measurement whose scan has no tonal range to measure (a flat frame) still converts, with no measurement, and `notMeasured` holds the reason on the first failed attempt only (see the paragraph below the `develop.negative` parameter table; a photo that can't be read, or a crop with no scan pixels, is still an error); a stated `measure: true`, `border` or `balance` change is an error instead. |
 | `develop.negativePick` | `{x, y, target?}`: the film base (`target: "base"`, the default) or the gray point (`"gray"`) from the scan at a normalized point (outside 0 … 1: the nearest edge). Switches the conversion on and to Advanced, and measures it first if it has no measurement. If the scan has no tonal range to measure, the pick is kept with no measurement and `notMeasured` holds the reason on the first failed attempt only (see the paragraph below the `develop.negative` parameter table). A photo that can't be read, or a crop with no scan pixels, is still an error. |
 | `crop.toFilmFrame` | Crop to Frame: `{margin?, method?, format?}`. `margin` is 0 … 10 % of the shorter side (default 1). `method` is `auto` (default: the holder method, then the picture method when the holder method finds no film structure), `holder` (the film's geometry only, declines when unsure) or `picture` (the picture's content only). `format` is `auto` (default), `35mm`, `half`, `pano`, `6x4.5`, `6x6`, `6x7`, `6x8` or `6x9` and applies to the holder detector. Finds the exposed frame of the scan and sets the crop and its angle; measures again when the conversion is on, in the same step. It changes the active photo only, also with Auto Sync on (the frame belongs to one scan). Returns `rect` (normalized in the straightened frame), `angle` (degrees), `measured`, `method` (`holder` or `picture`: the detector that found the frame), and `format` and `confidence` (0 … 1) when the holder detector found it (the keys are left out otherwise). A picked film base that finds no frame is dropped for the base the scan shows, and `note` says so. A crop that can't be measured keeps the frame found and drops the old measurement (the preset's levels apply), with `notMeasured` giving the reason. The panel shows both in its toast. No clear frame: an error that names the method tried, nothing changes. An unknown `method` or `format` is an error. |
-| `develop.negativeRoll` | `{photos?, ids?, id?, balance?}`: Measure Selection as a Roll. Measures the frames `photos` names (or `ids`, or one `id`; default: the selection) together and stores that one measurement, with the balance choice (`neutral` or `scene`; default the active photo's when it is one of the frames, else the first frame's), on every frame that has pixels to contribute, in one undo step (an error while a slider drag is in progress on one of them: end or cancel the drag first). Returns `{measured: [ids], skipped: [{id, reason}], measurement, balance}` (the app reads the frames in the background and answers `{pending: true}` unless `wait: true`). It fails when no frame can contribute or the pooled samples have no tonal range. It is a command of its own, not a mode of `develop.negative`, because it changes no setting but the measurement and its balance. |
+| `develop.negativeRoll` | `{photos?, ids?, id?, balance?}`: Measure Selection as a Roll. Measures the frames `photos` names (or `ids`, or one `id`; default: the selection) as one roll and stores on each its measurement, with the balance choice (`neutral` or `scene`; default the active photo's when it is one of the frames, else the first frame's), in one undo step (an error while a slider drag is in progress on one of them: end or cancel the drag first). From process V53 a frame keeps its own levels and takes the roll's color; photos on an earlier process share one measurement of all the frames. Returns `{measured: [ids], skipped: [{id, reason}], measurements: [{id, measurement}], measurement, ownColor: [ids], balance}`: `measurement` is the shared one (`null` when no photo is on an earlier process), and `ownColor` lists the frames measured alone because the roll has fewer than three of their kind (raws, other files). The app reads the frames in the background and answers `{pending: true}` unless `wait: true`. It fails when no frame can be measured, or when photos on an earlier process share samples with no tonal range. It is a command of its own, not a mode of `develop.negative`, because it changes no setting but the measurement and its balance. |
 | `develop.copy`, `develop.paste`, `develop.sync` | `groups` may name `convertNegative` and `negativeMeasurement` (see above). A paste or sync that brings the conversion without the measurement to a photo with none measures that photo, and returns `notMeasured: [{id, reason}]` for the ones it could not. |
 | `develop.set` | The sliders above, by id. |
 
