@@ -42,7 +42,7 @@
 
 ### Bright reds and oranges keep their colour (process V52)
 - A saturated colour too bright for the screen, such as a red LED or stage light, went salmon or pink. It now keeps
-  its hue and more of its colour, and gets a little darker instead. Very bright lights still go to white (#5368).
+  its hue and more of its colour, and gets somewhat darker instead. Very bright lights still go to white (#5368).
 - Photos you have already edited keep their look. Update to Current Process gives them the new one. See
   [process versions](process-versions.md).
 

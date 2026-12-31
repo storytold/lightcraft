@@ -180,7 +180,7 @@ pub enum Process {
     /// (`lightcraft_pipeline::default_tone::camera_ev_later`, issue #523); V18 to V48 render them without one.
     V49,
     /// V49, with a saturated colour whose brightest channel passes the display peak keeping its hue and more of its
-    /// saturation, giving up at most a fifth of its luminance in the tone step and 15% in the output map, instead of
+    /// saturation, giving up at most 30% of its luminance in each of the tone step and the output map, instead of
     /// only being desaturated towards its luminance (#5368). Blues keep V48's hue; pale colours and Apple ProRAW's
     /// tone chain keep V48's maps.
     /// Processes 50 and 51 are taken by open work and render as V49 in this build.

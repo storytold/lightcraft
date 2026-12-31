@@ -16,8 +16,8 @@ const KEEP_LUMA_NONE: f32 = 1.0;
 // `finish::HUE_BLUE`
 const HUE_BLUE_FROM: f32 = 0.0;
 const HUE_BLUE_NONE: f32 = 0.3;
-const TONE_LOSS: f32 = 0.2;
-const OUTPUT_LOSS: f32 = 0.15;
+const TONE_LOSS: f32 = 0.3;
+const OUTPUT_LOSS: f32 = 0.3;
 
 // `finish::keep_sat`: how much of `c`'s saturation `fit_peak` and `fit_peak_hue` keep.
 fn keep_sat(c: vec3<f32>) -> f32 {
@@ -37,7 +37,7 @@ fn kept_luminance(y: f32, ys: f32, budget: f32) -> f32 {
     if (b <= 1e-9 || d <= 1e-9) {
         return y;
     }
-    return y - b * d * d / (b * b + d * d);
+    return y - d * b / sqrt(d * d + b * b);
 }
 
 // `finish::pale_at_peak`: V48's desaturation towards the luminance `y`.
@@ -111,7 +111,8 @@ fn fit_peak_hue(c: vec3<f32>, y0: f32, peak: f32, ks: f32) -> vec3<f32> {
     // (0 when blue isn't the brightest channel)
     let hw = 1.0 - sstep(HUE_BLUE_FROM, HUE_BLUE_NONE, max(c.z - max(c.x, c.y), 0.0) / mx);
     if (hw > 0.0) {
-        let held = hue_held(c / mx, target_y / peak) * peak;
+        // (not `target_y`: after a per-channel curve `y` isn't `c`'s luminance)
+        let held = hue_held(c / mx, lum2020(point) / peak) * peak;
         point = point + (held - point) * hw;
     }
     return pale + (point - pale) * ks;

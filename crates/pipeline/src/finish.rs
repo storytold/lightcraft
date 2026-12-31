@@ -38,9 +38,9 @@ const KEEP_LUMA: (f32, f32) = (0.7, 1.0);
 const HUE_BLUE: (f32, f32) = (0.0, 0.3);
 /// The greatest share of a colour's luminance the tone step takes to keep it saturated past the peak
 /// ([`kept_luminance`]).
-const TONE_LOSS: f32 = 0.2;
+const TONE_LOSS: f32 = 0.3;
 /// The same for the output and soft-proof maps.
-const OUTPUT_LOSS: f32 = 0.15;
+const OUTPUT_LOSS: f32 = 0.3;
 
 /// How much of `c`'s saturation the V52 peak maps keep ([`KEEP_SAT`]).
 #[inline]
@@ -56,7 +56,7 @@ fn tone_keep_weight(o: f32, peak: f32) -> f32 {
 }
 
 /// The luminance V52 gives a colour of luminance `y` that would have `ys` scaled down to the peak: at least `ys`, with
-/// a loss that eases in and tends to the share `budget` of `y`.
+/// the loss follows `y - ys` at first, then levels off towards the share `budget` of `y`.
 #[inline]
 fn kept_luminance(y: f32, ys: f32, budget: f32) -> f32 {
     let (d, b) = (y - ys, budget * y);
@@ -64,7 +64,7 @@ fn kept_luminance(y: f32, ys: f32, budget: f32) -> f32 {
     if b <= 1e-9 || d <= 1e-9 {
         return y;
     }
-    y - b * d * d / (b * b + d * d)
+    y - d * b / (d * d + b * b).sqrt()
 }
 
 /// V48's map of `c`, whose brightest channel `mx` is past `peak`: desaturated towards its luminance `y` at constant
@@ -123,7 +123,8 @@ fn fit_peak_hue(c: [f32; 3], y: f32, peak: f32, ks: f32) -> [f32; 3] {
     // (0 when blue isn't the brightest channel)
     let hw = 1.0 - smooth(HUE_BLUE.0, HUE_BLUE.1, (c[2] - c[0].max(c[1])).max(0.0) / mx);
     if hw > 0.0 {
-        let held = hue_held(c.map(|v| v / mx), target / peak).map(|v| v * peak);
+        // (not `target`: after a per-channel curve `y` isn't `c`'s luminance)
+        let held = hue_held(c.map(|v| v / mx), luminance_2020(point) / peak).map(|v| v * peak);
         point = std::array::from_fn(|i| point[i] + (held[i] - point[i]) * hw);
     }
     std::array::from_fn(|i| pale[i] + (point[i] - pale[i]) * ks)
@@ -642,7 +643,7 @@ impl ChromaBound {
 pub struct FinishParams {
     /// Process V48 blends the colour overlays of masks that reach the same pixel.
     pub blend_mask_colours: bool,
-    /// Process V52 darkens a saturated colour past the peak a little and desaturates it less (`fit_peak_hue` in the
+    /// Process V52 darkens a saturated colour past the peak somewhat and desaturates it less (`fit_peak_hue` in the
     /// tone step, `fit_peak` in the output map). Off on Apple ProRAW's tone chain.
     pub keep_saturation: bool,
     /// A `.cube` LUT profile and its amount (0..2), read as an sRGB one. Private: the LUT a render
@@ -3052,6 +3053,21 @@ mod tests {
                         assert!(out.iter().all(|&v| v <= peak * 1.000_01), "{map} {peak} {rest:?} {i}: {out:?}");
                     }
                 }
+            }
+        }
+    }
+
+    /// #7541 review: a tone curve applied per channel gives a luminance `y` that isn't the colour's own.
+    #[test]
+    fn fit_peak_hue_is_continuous_at_the_peak_after_a_per_channel_curve() {
+        for rest in [[0.082, 0.063], [0.35, 0.02], [0.03, 0.9]] {
+            for off in [0.8, 1.2, 1.5] {
+                let at = |mx: f32| {
+                    let c = [mx, rest[0], rest[1]];
+                    fit_peak_hue(c, luminance_2020(c) * off, 1.0, 1.0)
+                };
+                let (under, over) = (at(0.9999), at(1.0001));
+                assert!(under.iter().zip(over).all(|(a, b)| (a - b).abs() < 2e-3), "{rest:?} x{off}: {under:?} to {over:?}");
             }
         }
     }

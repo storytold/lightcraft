@@ -2150,6 +2150,9 @@ fn saturated_highlights_match() {
     let proof = Some(Proof { space: OutputSpace::Srgb, ..Default::default() });
     let mut s = DevelopSettings { process: Process::V52.version(), ..Default::default() };
     check("V52 SDR", &src, &info, &s, &req);
+    // a camera profile without a tone curve: the default curve, per channel
+    let per_channel = SourceInfo { raw: true, default_tone: Some(0.0), ..Default::default() };
+    check("V52 per-channel curve", &src, &per_channel, &s, &req);
     check("V52 soft proof", &src, &info, &s, &RenderRequest { space: OutputSpace::Rec2020, proof, ..req });
     s.profile.id = "lut:gpu-test-v52".into();
     for amount in [100.0, 160.0] {

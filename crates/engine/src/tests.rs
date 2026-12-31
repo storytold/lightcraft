@@ -1047,7 +1047,7 @@ fn mixer_neutral_pick_says_how_much_darker_when_it_scales_down() {
 
     // darker, and neutral
     let after = render_luma(&mut s);
-    assert!(after < before - 2.0, "the scale-down shows: {before} -> {after}");
+    assert!(after < own - 2.0, "the scale-down shows: {own} -> {after}");
     let r2 = s.render_now(id, o.width, o.height).unwrap();
     let c = rendered_spot(&r2.image, x, y);
     assert!(c[0].abs_diff(c[1]).max(c[1].abs_diff(c[2])) <= 3, "and it is neutral: {c:?}");
