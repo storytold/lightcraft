@@ -319,11 +319,31 @@ pub(super) fn grading(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSet
             control(app, ui, d, &format!("grading.{mode}.{part}"), true);
         }
     }
-    // Blending and Balance shape the tonal ranges; neither changes the global wheel
+    // Blending and Balance shape the tonal ranges; neither changes the global wheel, nor is its hue linked
     if mode != "global" {
+        egui::Frame::NONE.inner_margin(crate::widgets::panel_row(ui)).show(ui, |ui| hue_rule_row(app, ui, photo, mode));
         for c in ["grading.blending", "grading.balance"] {
             control(app, ui, d, c, true);
         }
+    }
+}
+
+/// The rule that links the wheels' hues. On a range tab its wheel keeps its hue when a rule is chosen.
+fn hue_rule_row(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: PhotoId, mode: &str) {
+    const RULES: [(&str, &str, &str); 6] = [
+        ("off", "Off", "off"),
+        ("same", "Same Hue", "same"),
+        ("analogous", "Analogous", "analogous"),
+        ("complementary", "Complementary", "complementary"),
+        ("splitComplementary", "Split Complementary", "splitComplementary"),
+        ("triad", "Triad", "triad"),
+    ];
+    let current = app.session.hue_rule(photo).map_or("off", lightcraft_engine::hue_rule::HueRule::id);
+    let hint = "Sets the hues of the Shadows, Midtones and Highlights wheels apart from each other. Turning one then turns the others.";
+    let Some(rule) = crate::widgets::labeled_dropdown(ui, "gradingHueRule", "Link Hues", hint, &RULES, current) else { return };
+    let wheel = (mode != "3way").then_some(mode);
+    if let Err(error) = app.run("grading.setHueRule", json!({"rule": rule, "wheel": wheel})) {
+        app.toast_error(ui.ctx(), error);
     }
 }
 
@@ -492,7 +512,13 @@ fn grading_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings
         }
         // after the keys, so a screen reader hears where they left the wheel
         let value = crate::i18n::tr_format!("Hue {hue}°, Saturation {sat}", hue = wh.hue.round() as i64, sat = wh.sat.round() as i64);
-        ui.ctx().accesskit_node_builder(resp.id, |node| node.set_value(value));
+        let linked = key != "global" && app.session.hue_rule(photo).is_some();
+        ui.ctx().accesskit_node_builder(resp.id, |node| {
+            node.set_value(value);
+            if linked {
+                node.set_description(crate::i18n::tr("Its hue is linked to the other wheels").to_string());
+            }
+        });
     }
     paint_wheel(ui.painter(), c, rad);
     if hidden {
@@ -570,7 +596,13 @@ fn grading_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings
         && let Some(q) = pointer
     {
         let (hue, sat) = grab.map_or_else(|| wheel_pick(q - c, rad, None), |g| g.pick(q - c, rad));
-        let _ = app.run("develop.set", json!({"values": {format!("grading.{key}.hue"): hue.round(), format!("grading.{key}.sat"): sat.round()}}));
+        let mut values = serde_json::Map::from_iter([(format!("grading.{key}.hue"), json!(hue.round()))]);
+        // a saturation that is held is not part of the edit: sent as 0, it would say that the wheel is left without
+        // color, and the wheels linked to it would not turn
+        if !matches!(grab.and_then(|g| g.lock()), Some(WheelLock::Sat(_))) {
+            values.insert(format!("grading.{key}.sat"), json!(sat.round()));
+        }
+        let _ = app.run("develop.set", json!({"values": values}));
     }
     if wheel_input && (drag_ended || resp.clicked()) {
         let _ = app.run("develop.endInteraction", json!({}));

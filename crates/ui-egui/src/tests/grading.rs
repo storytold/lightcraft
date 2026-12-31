@@ -1147,3 +1147,31 @@ fn an_arrow_step_that_could_not_be_saved_stays_on_the_wheel() {
         assert!(toast.contains("not written to disk"), "old mask {old_mask}: {toast}");
     }
 }
+
+#[test]
+fn a_hue_rule_from_the_menu_turns_the_other_wheels_during_a_drag() {
+    let mut h = demo();
+    set_wheel(&mut h, "midtones", 40.0, 50.0);
+    click(&mut h, "dropdown:gradingHueRule");
+    click(&mut h, "gradingHueRule:complementary");
+    let hues = |h: &Headless| {
+        let g = h.app.session.develop_of(h.app.session.active().unwrap()).unwrap().grading;
+        [g.shadows.hue, g.midtones.hue, g.highlights.hue]
+    };
+    assert_eq!(hues(&h), [220.0, 40.0, 40.0], "the wheel with color keeps its hue");
+    let ((hue, sat), undo) = drag_hue_handle(&mut h, 60.0, &[]);
+    assert_ne!(hue, 40.0);
+    assert_eq!(hues(&h), [(hue + 180.0).rem_euclid(360.0), hue, hue]);
+    assert_eq!((sat, undo), (50.0, 1), "one undo step for all three wheels");
+    // a wheel without color turned round its centre, with its saturation held there, turns them too
+    set_wheel(&mut h, "midtones", hue, 0.0);
+    let linked = hues(&h);
+    let rad = wheel_radius(&h, "midtones");
+    let from = puck(200.0, 60.0, rad);
+    let ((hue, sat), undo) = drag_wheel(&mut h, from, puck(300.0, 60.0, rad) - from, &["cmd"]);
+    assert_ne!(hue, linked[1]);
+    assert_eq!(hues(&h), [(hue + 180.0).rem_euclid(360.0), hue, hue]);
+    assert_eq!((sat, undo), (0.0, 1));
+    click(&mut h, "icon:grading-global");
+    assert!(widget(&h, "dropdown:gradingHueRule").is_none(), "Global is not linked");
+}

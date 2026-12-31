@@ -60,6 +60,15 @@
   The catalog format is now version 41 (`FolderRecord.made`). Once this version has opened a library, older versions
   refuse it, as with every format change.
 
+### Link the hues of the Color Grading wheels
+- **Link Hues** in Color Grading sets the hues of the Shadows, Midtones and Highlights wheels apart by a rule: Same Hue,
+  Analogous, Complementary, Split Complementary or Triad. Turning one wheel then turns the others. Each keeps its own
+  saturation and luminance, and the Global wheel is not linked (#7290).
+- On a range's tab that wheel keeps its hue when you choose a rule; in 3-Way the most saturated one does. Off leaves the
+  hues where they are. Undo, a preset or a paste that moves the hues off the rule switches it off for that photo.
+- The rule itself is not saved with the photo: after a restart the hues are as you left them and Link Hues is Off.
+- Scripts and AI agents use `grading.setHueRule` and `grading.hueRule`.
+
 ### Photos edited in 0.23 look as they did there
 - 0.24.0 rendered photos edited in 0.23.0 with a newer Color Mixer, Color Grading, Highlights and Shadows, so their
   colours changed without an edit (a green cast in one report). They now look as they did in 0.23.0 (#7576).

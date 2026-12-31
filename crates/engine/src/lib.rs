@@ -56,6 +56,7 @@ mod focus_scan;
 pub mod fonts;
 pub mod guard;
 pub mod host_fonts;
+pub mod hue_rule;
 pub mod import;
 mod import_move;
 pub mod lens_profiles;
@@ -675,6 +676,10 @@ pub struct Interaction {
     /// has the components it started with, in their places. Cleared with [`Self::replaced_masks`], both when a committed
     /// edit, an undo or a redo of the photo gives the interaction other settings to come back to ([`Self::superseded`]).
     pub component_slots: Vec<(u32, Vec<Option<usize>>)>,
+    /// The rule that linked the photo's grading wheels when the interaction began, until an edit in it moves them off the
+    /// rule. A drag of an unlinked wheel past the hue where the rule fits again leaves the others alone
+    /// ([`Session::hue_rule`]).
+    hue_rule: Option<hue_rule::HueRule>,
 }
 
 impl Interaction {
@@ -766,10 +771,18 @@ impl Interaction {
     /// count as changed by the interaction.
     fn rebase(&mut self, settings: Arc<DevelopSettings>, edited: Option<String>, from_history: bool) {
         self.masks_changed = !from_history && (self.masks_changed || self.base().masks != settings.masks);
+        self.check_hue_rule(&settings);
         self.superseded = Some((settings, edited));
         // (these settings are what a cancel now comes back to: the masks shown are its masks, each in its place)
         self.replaced_masks.clear();
         self.component_slots.clear();
+    }
+}
+
+impl Interaction {
+    /// An edit previewed or committed in the interaction left `settings`: hues off their rule end the link.
+    fn check_hue_rule(&mut self, settings: &DevelopSettings) {
+        self.hue_rule = self.hue_rule.filter(|rule| rule.fits(&settings.grading));
     }
 }
 
@@ -1095,6 +1108,8 @@ pub struct Session {
     /// The copied Color Grading wheel (`grading.copyWheel`), apart from [`Session::clipboard`], so copying a wheel
     /// doesn't replace copied develop settings.
     grading_clipboard: Option<lightcraft_develop::Wheel>,
+    /// The rule chosen for the hues of each photo's Color Grading wheels ([`Session::hue_rule`]).
+    hue_rules: HashMap<PhotoId, hue_rule::HueRule>,
     /// The photo that was active before the current one (Paste Settings from Previous).
     pub previous_active: Option<PhotoId>,
     /// Groups last used for Copy (Lightroom remembers them).
@@ -1438,6 +1453,7 @@ impl Session {
             clipboard_source: None,
             meta_clipboard: None,
             grading_clipboard: None,
+            hue_rules: HashMap::new(),
             browse: None,
             library_folder: None,
             previous_active: None,
@@ -3287,6 +3303,7 @@ impl Session {
                 let one_step = || layout_steps(&shown, &new) <= 1 && shown == mask_layout(i.base());
                 i.masks_in_place &= self.editing_masks == Some(id) && (shown == new || one_step());
                 i.masks_changed |= shown_now.masks != settings.masks;
+                i.check_hue_rule(&settings);
                 // an Auto request that the preview shows as itself has nothing left to work out
                 i.auto_unresolved &= settings.wb != i.requested_wb;
             }
@@ -3815,6 +3832,7 @@ impl Session {
             self.apply_silent(Op::SetDevelop { id, settings: Arc::new(on), label: label.into(), edited: original_edited.clone() })?;
         }
         let original = self.develop_of(id).unwrap_or_default();
+        let hue_rule = self.hue_rule(id);
         self.interaction_serial = self.interaction_serial.wrapping_add(1);
         let serial = self.interaction_serial;
         self.interaction = Some(Interaction {
@@ -3833,6 +3851,7 @@ impl Session {
             superseded: None,
             replaced_masks: Vec::new(),
             component_slots: Vec::new(),
+            hue_rule,
             masks_in_place: true,
             masks_changed: false,
         });
