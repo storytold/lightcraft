@@ -652,6 +652,7 @@ fn snapshot_script_failure_exits_non_zero() {
     assert!(replies[1]["error"].as_str().unwrap_or("").contains("grid"), "{replies:?}");
     assert_eq!(replies[2]["ok"], true, "{replies:?}");
     assert_eq!(replies[3]["ok"], false, "{replies:?}");
+    assert!(replies[3]["error"].as_str().unwrap_or("").contains("another application"), "{replies:?}");
     assert_eq!(std::fs::read_dir(&copies).unwrap().count(), 0, "{replies:?}");
     // continue-and-report: the final screenshot is still written
     let d = lightcraft_codecs::decode(&std::fs::read(&out).unwrap(), Default::default()).unwrap();
