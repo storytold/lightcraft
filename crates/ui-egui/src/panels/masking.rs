@@ -381,7 +381,7 @@ fn creation_status(app: &mut LightcraftApp, ui: &mut egui::Ui) -> bool {
             let details = ui.spacing().interact_size.x + 30.0;
             sam_download_bar(ui, download.done, download.total, (ui.available_width() - details).max(96.0));
             if text_button_quiet(ui, "maskSamDetails", crate::i18n::tr("Details"), false).clicked() {
-                app.offer_sam_download(None);
+                app.offer_sam_download(None, false);
             }
         });
     }
@@ -1875,7 +1875,7 @@ fn needs_model(app: &mut LightcraftApp, kind: &str, op: &str) -> bool {
     let missing =
         lightcraft_engine::segment::Segmenter::AVAILABLE && seg.remote_endpoint().is_none() && seg.dir.is_some() && !seg.ready(kind == "object");
     if missing {
-        app.offer_sam_download(Some((kind, op)));
+        app.offer_sam_download(Some((kind, op)), kind == "object");
     }
     missing
 }

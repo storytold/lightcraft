@@ -104,7 +104,7 @@ pub struct Outcome {
     pub superseded: bool,
     /// Something the user should know besides the result ([`GPU_FAILED`]).
     pub notice: Option<String>,
-    /// Which weights answered (for a remote worker, the local ones when it did).
+    /// Which model files answered (for a remote worker, the local ones when it did).
     pub weights: Stamp,
 }
 
@@ -437,7 +437,7 @@ impl Worker {
 #[derive(Default)]
 struct State {
     model: Option<(PathBuf, Sam3)>,
-    /// The weights file's size and time when the model was loaded: another one put in its place is loaded instead.
+    /// The model's files when it was loaded: with another one put in place of any of them it is loaded again.
     stamp: Stamp,
     /// Where the model was loaded to run, and whether candle's best device was the CPU then.
     placement: Option<(Placement, bool)>,
@@ -447,9 +447,16 @@ struct State {
     held: Option<Arc<()>>,
 }
 
-/// Which weights are in `dir`: their size and time and which file they are, `None` without any. A copy can keep the size
-/// and the time, but it is another file, or one that changed since.
-pub(super) type Stamp = Option<(u64, std::time::SystemTime, (u64, i64, i64))>;
+/// A file's size and time and which file it is. A copy can keep the size and the time, but it is another file, or one
+/// that changed since.
+type FileId = (u64, std::time::SystemTime, (u64, i64, i64));
+
+/// Which file is at a path, `None` without one.
+pub(super) type FileStamp = Option<FileId>;
+
+/// Which model is in a folder: the weights and both tokenizer files, since a description's selection depends on all
+/// three. `None` unless all are there.
+pub(super) type Stamp = Option<[FileId; 3]>;
 
 /// Which file `m` is and when it last changed in any way.
 #[cfg(unix)]
@@ -471,11 +478,11 @@ fn identity(_: &std::fs::Metadata) -> (u64, i64, i64) {
 }
 
 pub(super) fn stamp(dir: &Path) -> Stamp {
-    file_stamp(&dir.join(lightcraft_segment::WEIGHTS_FILE))
+    let [weights, vocab, merges] = super::MODEL_FILES.map(|name| file_stamp(&dir.join(name)));
+    Some([weights?, vocab?, merges?])
 }
 
-/// The same for any one file.
-pub(super) fn file_stamp(path: &Path) -> Stamp {
+pub(super) fn file_stamp(path: &Path) -> FileStamp {
     let m = std::fs::metadata(path).ok()?;
     Some((m.len(), m.modified().ok()?, identity(&m)))
 }
@@ -1174,6 +1181,28 @@ mod tests {
         let _ = model(&mut state, &shared, &dir, false, Some(why));
         assert_eq!(backend(&shared).fallback.as_deref(), Some(why));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A model in memory answers only while its files are the ones it was loaded from, the tokenizer's included: a
+    /// description would else keep the broken tokenizer after its repair.
+    #[test]
+    fn a_repaired_tokenizer_replaces_the_loaded_model() {
+        for name in ["vocab.json", "merges.txt"] {
+            let dir = empty_model(&format!("repaired-{name}"));
+            let shared = Shared::default();
+            let mut state = State {
+                model: Some((dir.clone(), load(&dir, Device::Cpu, &Placement::GpuBackbone, fake_gpu).unwrap())),
+                stamp: stamp(&dir),
+                placement: Some((Placement::Cpu(super::super::CPU_CHOSEN.into()), true)),
+                ..Default::default()
+            };
+            assert!(model(&mut state, &shared, &dir, true, None).is_ok(), "the same files: the model stays");
+            std::fs::write(dir.join(name), "repaired").unwrap();
+            // (loading it again fails here, on the empty checkpoint: the old one must not answer all the same)
+            assert!(model(&mut state, &shared, &dir, true, None).is_err(), "{name}");
+            assert!(state.model.is_none(), "{name}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]

@@ -103,12 +103,17 @@ pub fn is_model_dir(dir: &Path) -> bool {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-/// Whether the checkpoint in `dir` has the click decoder, told by the names in its header: `Some(false)` for the text
-/// detector alone, `None` for one that can't be read or isn't SAM 3 (loading it says why).
+/// Whether the checkpoint in `dir` has the click decoder, told by its header: `Some(false)` for the text detector alone,
+/// `None` for one that can't be read, stores its numbers as LightCraft doesn't read them (F16) or isn't SAM 3 (loading it
+/// says why).
 pub fn has_click_decoder(dir: &Path) -> Option<bool> {
     let w = weights::Weights::open(&dir.join(WEIGHTS_FILE)).ok()?;
-    w.has_prefix(BACKBONE_PREFIX).then(|| w.has_prefix(CLICK_DECODER))
+    w.readable(FIRST_TENSOR).then(|| w.has_prefix(CLICK_DECODER))
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+/// The first tensor loading a model reads: every checkpoint in the Hugging Face format has it.
+const FIRST_TENSOR: &str = "detector_model.vision_encoder.backbone.embeddings.patch_embeddings.projection.weight";
 
 #[cfg(not(target_arch = "wasm32"))]
 /// What the names of the click decoder's tensors start with.
@@ -740,8 +745,7 @@ pub fn device_name(device: &Device) -> String {
 /// Meta's original checkpoint (`sam3.pt`, or a `sam3.safetensors` conversion of it as on community
 /// mirrors) names its tensors differently: say so, rather than name the first tensor it lacks (#3378).
 fn hugging_face_format(weights: &weights::Weights) -> Result<()> {
-    let first = "detector_model.vision_encoder.backbone.embeddings.patch_embeddings.projection.weight";
-    if !weights.contains(first) && (weights.has_prefix("detector.backbone.") || weights.has_prefix("tracker.")) {
+    if !weights.contains(FIRST_TENSOR) && (weights.has_prefix("detector.backbone.") || weights.has_prefix("tracker.")) {
         return Err(Error::Model(format!(
             "{WEIGHTS_FILE} is Meta's original checkpoint (sam3.pt, or a sam3.safetensors conversion of it as on community mirrors); \
              LightCraft needs the Hugging Face format: {WEIGHTS_FILE} from facebook/sam3"
@@ -984,6 +988,21 @@ mod tests {
             let fallback = m.backbone_fallback().unwrap();
             assert!(fallback.starts_with("Fake GPU (Vulkan) failed: ") && fallback.contains(why), "{name}: {fallback}");
             std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// What the loader refuses is not said to be usable before: the backbone in F16, unlike in F32 or BF16.
+    #[test]
+    fn a_checkpoint_in_an_unsupported_dtype_is_not_readable() {
+        for (dtype, size, clicks) in [("F32", 4, Some(true)), ("BF16", 2, Some(true)), ("F16", 2, None)] {
+            let dir = empty_model(&format!("dtype-{dtype}"));
+            let entry = format!(r#"{{"dtype":"{dtype}","shape":[1],"data_offsets":[0,{size}]}}"#);
+            let header = format!(r#"{{"{FIRST_TENSOR}":{entry},"tracker_model.a":{entry}}}"#);
+            std::fs::rename(weights::tests::write(dtype, &header, size), dir.join(WEIGHTS_FILE)).unwrap();
+            assert_eq!(has_click_decoder(&dir), clicks, "{dtype}");
+            let read = WeightReader::open(&dir).unwrap().read(FIRST_TENSOR);
+            assert_eq!(read.is_ok(), clicks.is_some(), "{dtype}: the loader's own answer");
+            let _ = std::fs::remove_dir_all(dir);
         }
     }
 

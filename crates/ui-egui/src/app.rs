@@ -1454,18 +1454,21 @@ impl LightcraftApp {
     /// ([`ErrorKind::ModelMissing`]), not its words.
     pub fn ai_error(&mut self, ctx: &egui::Context, e: impl Into<CommandError>, then: Option<(&str, &str)>) {
         let e = e.into();
-        if lightcraft_engine::segment::Segmenter::AVAILABLE && e.kind == ErrorKind::ModelMissing(AiModel::Sam3) {
-            self.offer_sam_download(then);
+        if lightcraft_engine::segment::Segmenter::AVAILABLE
+            && let ErrorKind::ModelMissing(model @ (AiModel::Sam3 | AiModel::Sam3Objects)) = e.kind
+        {
+            self.offer_sam_download(then, model == AiModel::Sam3Objects);
         } else {
             self.toast_error(ctx, e.message);
         }
     }
 
-    /// Open the dialog offering the SAM 3 download (never downloads by itself).
-    pub fn offer_sam_download(&mut self, then: Option<(&str, &str)>) {
+    /// Open the dialog offering the SAM 3 download (never downloads by itself). `objects`: for something that selects the
+    /// object at a point.
+    pub fn offer_sam_download(&mut self, then: Option<(&str, &str)>, objects: bool) {
         if self.ui.dialog.is_none() || matches!(self.ui.dialog, Some(state::Dialog::SamModel { .. })) {
             self.ui.sam_offered = None;
-            self.ui.dialog = Some(state::Dialog::SamModel { then: then.map(|(k, o)| (k.to_string(), o.to_string())), error: None });
+            self.ui.dialog = Some(state::Dialog::SamModel { then: then.map(|(k, o)| (k.to_string(), o.to_string())), objects, error: None });
         }
     }
 
@@ -1473,7 +1476,7 @@ impl LightcraftApp {
     /// Settings, where it is opened from.
     pub fn open_sam_setup(&mut self) {
         self.ui.sam_offered = None;
-        self.ui.dialog = Some(state::Dialog::SamModel { then: None, error: None });
+        self.ui.dialog = Some(state::Dialog::SamModel { then: None, objects: false, error: None });
     }
 
     /// A toast for an error the user has to read and act on (stays [`ERROR_TOAST_SECONDS`]).

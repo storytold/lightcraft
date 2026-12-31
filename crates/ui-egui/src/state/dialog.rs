@@ -404,9 +404,12 @@ pub enum Dialog {
     },
     /// Object and Describe masks need the SAM 3 model, which isn't installed: offer to download
     /// it (size, licence, progress). `then`: the AI mask to start once it is there (`kind`
-    /// object|prompt, `op` new|add|subtract|intersect).
+    /// object|prompt, `op` new|add|subtract|intersect). `objects`: what asked for it selects the object at a point, which
+    /// the public download can't do, whether or not something starts afterwards (a paste of Object masks starts nothing).
     SamModel {
         then: Option<(String, String)>,
+        #[serde(default)]
+        objects: bool,
         /// Why the download couldn't start (shown in the dialog).
         #[serde(default)]
         error: Option<String>,

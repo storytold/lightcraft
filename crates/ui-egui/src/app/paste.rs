@@ -9,11 +9,11 @@ impl LightcraftApp {
         // model is installed; the toast still says why the paste was refused.
         if let Err(e) = result
             && lightcraft_engine::segment::Segmenter::AVAILABLE
-            && e.kind == ErrorKind::ModelMissing(AiModel::Sam3)
+            && let ErrorKind::ModelMissing(model @ (AiModel::Sam3 | AiModel::Sam3Objects)) = e.kind
             && matches!(self.ui.dialog, None | Some(state::Dialog::PasteSettings { .. }))
         {
             self.ui.dialog = None;
-            self.offer_sam_download(None);
+            self.offer_sam_download(None, model == AiModel::Sam3Objects);
         }
         let (text, seconds) = match result {
             Err(e) => (e.message.clone(), 6.0),
@@ -99,16 +99,16 @@ mod tests {
 
     #[test]
     fn a_missing_model_refusal_offers_the_download() {
-        for open_paste_dialog in [false, true] {
+        for (open_paste_dialog, model) in [(false, AiModel::Sam3), (true, AiModel::Sam3), (true, AiModel::Sam3Objects)] {
             let mut app = app();
             if open_paste_dialog {
                 app.ui.dialog = Some(state::Dialog::PasteSettings { groups: vec!["masks".into()] });
             }
-            let missing = CommandError { message: "The SAM 3 model is not installed".into(), kind: ErrorKind::ModelMissing(AiModel::Sam3) };
+            let missing = CommandError { message: "The SAM 3 model is not installed".into(), kind: ErrorKind::ModelMissing(model) };
             app.paste_feedback(&Err(missing));
             assert_eq!(app.ui.toast.as_ref().map(|t| t.0.as_str()), Some("The SAM 3 model is not installed"));
             if lightcraft_engine::segment::Segmenter::AVAILABLE {
-                assert_eq!(app.ui.dialog, Some(state::Dialog::SamModel { then: None, error: None }));
+                assert_eq!(app.ui.dialog, Some(state::Dialog::SamModel { then: None, objects: model == AiModel::Sam3Objects, error: None }));
             } else {
                 assert_eq!(app.ui.dialog.is_some(), open_paste_dialog, "no offer without AI masks in this build");
             }

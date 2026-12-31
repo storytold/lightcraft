@@ -23,7 +23,7 @@ fn ai_mask_errors_offer_the_model_by_kind() {
     let missing = CommandError { message: "Das SAM-3-Modell ist nicht installiert".into(), kind: ErrorKind::ModelMissing(AiModel::Sam3) };
     h.app.ai_error(&ctx, missing, Some(("object", "new")));
     if Segmenter::AVAILABLE {
-        assert_eq!(h.app.ui.dialog, Some(Dialog::SamModel { then: Some(("object".into(), "new".into())), error: None }));
+        assert_eq!(h.app.ui.dialog, Some(Dialog::SamModel { then: Some(("object".into(), "new".into())), objects: false, error: None }));
     } else {
         assert_eq!(h.app.ui.dialog, None, "a build without AI masks has nothing to offer");
     }

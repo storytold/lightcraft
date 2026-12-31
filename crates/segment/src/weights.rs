@@ -99,6 +99,11 @@ impl Weights {
         self.entries.keys().any(|k| k.starts_with(prefix))
     }
 
+    /// Whether tensor `name` is there in a dtype [`Weights::read`] takes.
+    pub fn readable(&self, name: &str) -> bool {
+        self.entries.get(name).is_some_and(|e| e.dtype.is_ok())
+    }
+
     /// The shape stored in the header for `name`, without reading its data.
     pub fn shape(&self, name: &str) -> Option<&[usize]> {
         self.entries.get(name).map(|e| e.shape.as_slice())

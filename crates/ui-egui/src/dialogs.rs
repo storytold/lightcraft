@@ -31,7 +31,7 @@ use frame::{
 };
 use rename::{person_rename_plan, rename_body, rename_keyword_body, rename_person_body};
 pub(crate) use sam_model::show_model_folder;
-use sam_model::{sam_by_hand, sam_model_body, wants_objects};
+use sam_model::{needed_for, sam_by_hand, sam_model_body, wants_objects};
 use slideshow_export::slideshow_export_body;
 
 pub mod credits;
@@ -997,7 +997,7 @@ fn is_informational(dlg: &Dialog) -> bool {
 
 /// Whether `dlg` is the SAM 3 dialog about the whole model ([`wants_objects`]).
 fn sam_objects(app: &LightcraftApp, dlg: &Dialog) -> bool {
-    matches!(dlg, Dialog::SamModel { then, .. } if wants_objects(&app.session.segmenter, then.as_ref().map(|(kind, _)| kind.as_str())))
+    matches!(dlg, Dialog::SamModel { then, objects, .. } if wants_objects(&app.session.segmenter, needed_for(then.as_ref(), *objects)))
 }
 
 /// What the SAM 3 download looks like: installed (with what the dialog is for), running, failed, and whether there is nowhere to download from.
@@ -2701,7 +2701,7 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
         // (Settings is never taller than `body_max`, so the scroll area round it never
         // scrolls: its tab bar stays put and its pages scroll by themselves)
         Dialog::Settings { tab } => crate::panels::settings::window(app, ui, tab, body_max),
-        Dialog::SamModel { then, error } => sam_model_body(app, ui, then.as_ref().map(|(kind, _)| kind.as_str()), error.as_deref()),
+        Dialog::SamModel { then, objects, error } => sam_model_body(app, ui, needed_for(then.as_ref(), *objects), error.as_deref()),
         Dialog::KeywordTag { .. } => keyword_tag_body(app, ui, t, confirm, dlg),
         // Edit Keyword Set owns its framework dialog above, not this legacy body dispatcher.
         Dialog::KeywordSet { .. } => {}

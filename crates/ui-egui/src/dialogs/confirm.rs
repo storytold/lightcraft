@@ -153,9 +153,9 @@ fn confirm_here(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_json::Val
             }
             Ok(serde_json::Value::Null)
         }
-        Dialog::SamModel { then, .. } => {
+        Dialog::SamModel { then, objects, .. } => {
             let sam = &app.session.segmenter;
-            let objects = super::wants_objects(sam, then.as_ref().map(|(kind, _)| kind.as_str()));
+            let objects = super::wants_objects(sam, super::needed_for(then.as_ref(), *objects));
             if sam.ready(objects) {
                 // installed: start what the user was doing
                 if let Some((kind, op)) = then {
@@ -168,7 +168,7 @@ fn confirm_here(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_json::Val
                 return Err(lightcraft_engine::segment::NEEDS_WHOLE_MODEL.into());
             }
             // (what the dialog showed: should the mirrors have changed since, the engine refuses)
-            let bytes = app.ui.sam_offered.unwrap_or_else(|| sam.download_bytes());
+            let bytes = app.ui.sam_offered.map_or_else(|| sam.download_bytes(), |offer| offer.bytes);
             let r = app.run("segment.model.download", json!({"acknowledged": true, "sizeBytes": bytes}));
             // (refused or started, the next press agrees to what is shown from now on)
             app.ui.sam_offered = None;

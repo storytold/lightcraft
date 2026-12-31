@@ -296,7 +296,7 @@ moved into the model folder only when complete and verified against its pinned s
 match is deleted, never used. If the download fails, the dialog says why and LightCraft carries on without the model.
 
 **Remove** in Settings ▸ AI Masks deletes the model and names the room it gives back. Masks already made stay.
-If a file is empty, or the weights are cut off or damaged, the tab says the model can't be read and offers to download
+If a file is empty, or the weights are cut off, damaged or stored as F16 (LightCraft reads F32 and BF16), the tab says the model can't be read and offers to download
 it again or remove it. If only `vocab.json` or `merges.txt` is missing, empty or damaged, the download fetches those
 two files (1.4 MB) and leaves the weights in place.
 

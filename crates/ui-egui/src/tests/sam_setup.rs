@@ -85,7 +85,7 @@ fn folder_creation_failure_preserves_the_existing_file_and_skips_the_opener() {
 #[test]
 fn folder_opener_failure_can_be_retried_without_dismissing_setup() {
     let mut f = Fixture::new("retry");
-    f.app.ui.dialog = Some(Dialog::SamModel { then: Some(("object".into(), "new".into())), error: None });
+    f.app.ui.dialog = Some(Dialog::SamModel { then: Some(("object".into(), "new".into())), objects: true, error: None });
     let pending = f.app.ui.dialog.clone();
     f.app.services.open_with = Some(Box::new(|_, _| Err("test opener failure".into())));
     assert_eq!(f.app.run("app.openSamModelFolder", json!({})).unwrap_err(), "test opener failure");
@@ -109,7 +109,7 @@ fn folder_worker_keeps_frames_running_and_delivers_failure_before_retry() {
     let dir = f.dir();
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("local-note"), b"keep this file").unwrap();
-    f.app.ui.dialog = Some(Dialog::SamModel { then: Some(("object".into(), "new".into())), error: None });
+    f.app.ui.dialog = Some(Dialog::SamModel { then: Some(("object".into(), "new".into())), objects: true, error: None });
     let pending = f.app.ui.dialog.clone();
     f.app.services.open_with = Some(Box::new(|_, _| panic!("the UI must use the worker-safe folder opener")));
     let (started, entered) = channel();

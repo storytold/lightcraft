@@ -854,8 +854,8 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     }
                     u.toast = app.ui.toast.clone();
                     u.sam_notice = app.ui.sam_notice.clone();
-                    // (the download size the SAM 3 dialog showed: confirming it agrees to that one)
-                    u.sam_offered = app.ui.sam_offered;
+                    // (the download the open SAM 3 dialog shows: confirming it agrees to that one. A closed one's is over)
+                    u.sam_offered = app.ui.sam_offered.filter(|_| matches!(app.ui.dialog, Some(crate::state::Dialog::SamModel { .. })));
                     // a failing save and the toast that tells of it with something else carry on across a ui.set
                     u.unsaved_seen = app.ui.unsaved_seen;
                     u.toast_once_saved = app.ui.toast_once_saved.clone();

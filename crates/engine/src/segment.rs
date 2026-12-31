@@ -54,8 +54,8 @@ fn partials(name: &str) -> [String; 2] {
 }
 /// How errors about a missing model start (frontends decide on [`crate::ErrorKind::ModelMissing`], not on this text).
 pub const NOT_INSTALLED: &str = "The SAM 3 model is not installed";
-/// Why the text detector alone can't make an Object selection, and what to do.
-pub const NEEDS_WHOLE_MODEL: &str = "The installed SAM 3 model selects from descriptions only. Object masks need the whole model: model.safetensors from facebook/sam3 (docs/ai-masks.md)";
+/// Why the text detector alone, installed or offered, is not enough for an Object selection, and what to do.
+pub const NEEDS_WHOLE_MODEL: &str = "Object masks need the whole model: model.safetensors from facebook/sam3 (docs/ai-masks.md)";
 /// The text of a Describe selection Find Subject (and the Subject / Background masks) made: the
 /// concepts it looks for (`lightcraft_segment::SUBJECT_CONCEPTS`), so a frontend can name it.
 pub const SUBJECT_PROMPT: &str = "person, animal";
@@ -244,13 +244,12 @@ pub struct Segmenter {
     /// Selections pastes computed, reused by identical ones.
     #[cfg(feature = "sam")]
     memo: paste::Memo,
-    /// Whether the weights at a stamp ([`worker::stamp`]) have the click decoder (`None`: they can't be read): read from
-    /// the file once.
     /// Whether the tokenizer files load, and which files that was found for.
     #[cfg(feature = "sam")]
-    tokenizer: std::sync::Mutex<Option<([worker::Stamp; 2], bool)>>,
+    tokenizer: std::sync::Mutex<Option<([worker::FileStamp; 2], bool)>>,
+    /// Whether the weights file at a stamp has the click decoder (`None`: it can't be read): read from the file once.
     #[cfg(feature = "sam")]
-    click_decoder: std::sync::Mutex<Option<(worker::Stamp, Option<bool>)>>,
+    click_decoder: std::sync::Mutex<Option<(worker::FileStamp, Option<bool>)>>,
     #[cfg(feature = "sam")]
     worker: worker::Worker,
     #[cfg(feature = "sam")]
@@ -377,7 +376,7 @@ impl Segmenter {
     fn weights_select_objects(&self) -> Option<bool> {
         #[cfg(feature = "sam")]
         if let Some(dir) = &self.dir {
-            let stamp = worker::stamp(dir);
+            let stamp = worker::file_stamp(&dir.join(lightcraft_segment::WEIGHTS_FILE));
             let mut known = self.click_decoder.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             return match *known {
                 Some((of, has)) if of == stamp => has,
@@ -401,10 +400,17 @@ impl Segmenter {
         false
     }
 
-    /// Whether a download leaves the weights in place and brings the tokenizer files alone: the model can't be used,
-    /// but its weights can be read and do all that the download would. `whole`: a mirror has the whole model.
-    fn tokenizer_only(&self, whole: bool) -> bool {
-        !self.ready(false) && self.weights_select_objects().is_some_and(|objects| objects || !whole)
+    /// What a download brings; `whole`: a mirror has the whole model. Weights that can be read and do all that the
+    /// download's would are never fetched again, whatever state the tokenizer files are in: another session can repair
+    /// those at any moment.
+    fn download_kind(&self, whole: bool) -> DownloadKind {
+        if self.weights_select_objects().is_some_and(|objects| objects || !whole) {
+            DownloadKind::Tokenizer
+        } else if self.public_download && !whole {
+            DownloadKind::Detector
+        } else {
+            DownloadKind::Whole
+        }
     }
 
     /// The model's files are there but can't be used: one is empty, the tokenizer files don't load, or the weights are
@@ -589,20 +595,10 @@ impl Segmenter {
         !self.whole_mirrors().is_empty() || (self.public_download && (!objects || self.weights_select_objects() == Some(true)))
     }
 
-    /// Size of what [`Segmenter::start_download`] fetches: the weights, or the tokenizer files when they are all that
-    /// is left to get.
+    /// Size of what [`Segmenter::start_download`] fetches: the weights, or the tokenizer files when the weights there
+    /// can stay.
     pub fn download_bytes(&self) -> u64 {
-        self.offer_bytes(&self.whole_mirrors())
-    }
-
-    fn offer_bytes(&self, whole: &[String]) -> u64 {
-        if self.tokenizer_only(!whole.is_empty()) {
-            TOKENIZER_BYTES
-        } else if self.public_download && whole.is_empty() {
-            DETECTOR_BYTES
-        } else {
-            MODEL_BYTES
-        }
+        self.download_kind(!self.whole_mirrors().is_empty()).bytes()
     }
 
     /// What a download fetches, from where and how. The place, the files and the token are chosen together, from one look
@@ -611,18 +607,17 @@ impl Segmenter {
     pub(crate) fn download_plan(&self) -> Result<DownloadPlan, String> {
         use lightcraft_segment::fetch;
         let whole = self.whole_mirrors();
-        let bytes = self.offer_bytes(&whole);
-        let tokenizer_only = self.tokenizer_only(!whole.is_empty());
-        let (mirrors, files, options) = if !whole.is_empty() {
-            (whole, fetch::SAM3_FILES, fetch::Options { part: WHOLE_PART, ..fetch::options() })
+        // (one decision for the size and the files: the folder can change between two looks at it)
+        let kind = self.download_kind(!whole.is_empty());
+        let (mirrors, options) = if !whole.is_empty() {
+            (whole, fetch::Options { part: WHOLE_PART, ..fetch::options() })
         } else if self.public_download {
             let public = fetch::DETECTOR_MIRRORS.iter().map(|m| (*m).to_string()).collect();
-            (public, fetch::DETECTOR_FILES, fetch::Options { part: DETECTOR_PART, ..Default::default() })
+            (public, fetch::Options { part: DETECTOR_PART, ..Default::default() })
         } else {
             return Err(fetch::no_mirrors_message());
         };
-        let files = if tokenizer_only { fetch::TOKENIZER_FILES } else { files };
-        Ok(DownloadPlan { mirrors, files, options, bytes })
+        Ok(DownloadPlan { mirrors, files: kind.files(), options, bytes: kind.bytes() })
     }
 
     /// The locations of the whole model: the user's.
@@ -670,13 +665,22 @@ impl Segmenter {
         Err(crate::EngineError::ModelMissing { model: crate::AiModel::Sam3, msg })
     }
 
-    /// [`Segmenter::require_model`] for selecting the object at a point: the text detector alone is not enough.
+    /// [`Segmenter::require_model`] for selecting the object at a point: the text detector alone is not enough, and the
+    /// error says so ([`crate::AiModel::Sam3Objects`]) whether or not that one is there.
     pub fn require_objects(&self) -> crate::Result<()> {
-        self.require_model()?;
-        if self.only_descriptions() {
-            return Err(crate::EngineError::ModelMissing { model: crate::AiModel::Sam3, msg: NEEDS_WHOLE_MODEL.into() });
+        let missing = |msg: String| crate::EngineError::ModelMissing { model: crate::AiModel::Sam3Objects, msg };
+        match self.require_model() {
+            // (the only download there is would not bring what is asked)
+            Err(crate::EngineError::ModelMissing { .. }) if self.downloadable(false) && !self.downloadable(true) => {
+                Err(missing(format!("{NOT_INSTALLED}. {NEEDS_WHOLE_MODEL}")))
+            }
+            Err(crate::EngineError::ModelMissing { msg, .. }) => Err(missing(msg)),
+            Err(e) => Err(e),
+            Ok(_) if self.only_descriptions() => {
+                Err(missing(format!("The installed SAM 3 model selects from descriptions only. {NEEDS_WHOLE_MODEL}")))
+            }
+            Ok(_) => Ok(()),
         }
-        Ok(())
     }
 
     /// Start downloading the model (on a background thread; see `segment.model.download`).
@@ -717,6 +721,34 @@ impl Segmenter {
     }
 }
 
+/// Which files a download brings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DownloadKind {
+    Whole,
+    Detector,
+    Tokenizer,
+}
+
+impl DownloadKind {
+    fn bytes(self) -> u64 {
+        match self {
+            DownloadKind::Whole => MODEL_BYTES,
+            DownloadKind::Detector => DETECTOR_BYTES,
+            DownloadKind::Tokenizer => TOKENIZER_BYTES,
+        }
+    }
+
+    #[cfg(feature = "sam")]
+    fn files(self) -> &'static [lightcraft_segment::fetch::FileSpec<'static>] {
+        use lightcraft_segment::fetch;
+        match self {
+            DownloadKind::Whole => fetch::SAM3_FILES,
+            DownloadKind::Detector => fetch::DETECTOR_FILES,
+            DownloadKind::Tokenizer => fetch::TOKENIZER_FILES,
+        }
+    }
+}
+
 /// What [`Segmenter::start_download`] fetches.
 #[cfg(feature = "sam")]
 pub(crate) struct DownloadPlan {
@@ -738,6 +770,10 @@ pub fn detector_stand_in() -> Vec<u8> {
     let header = br#"{"vision_encoder.backbone.embeddings.patch_embeddings.projection.weight":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
     [&(header.len() as u64).to_le_bytes()[..], header, &[0; 4]].concat()
 }
+
+/// The smallest tokenizer files that load, by name (tests here and in the UI).
+#[doc(hidden)]
+pub const TOKENIZER_STAND_IN: [(&str, &str); 2] = [("vocab.json", r#"{"ab</w>":1}"#), ("merges.txt", "#version: 0.2\na b</w>\n")];
 
 /// Mix `v` into a 64-bit hash.
 #[cfg_attr(not(feature = "sam"), allow(dead_code))]
@@ -1531,8 +1567,7 @@ mod tests {
         let d = std::env::temp_dir().join(format!("lc-sam3-subject-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join("model.safetensors"), b"\x10\x00\x00\x00\x00\x00\x00\x00{not json at all}").unwrap();
-        std::fs::write(d.join("vocab.json"), b"{}").unwrap();
-        std::fs::write(d.join("merges.txt"), b"#version: 0.2\n").unwrap();
+        TOKENIZER_STAND_IN.iter().for_each(|(name, text)| std::fs::write(d.join(name), text).unwrap());
         d
     }
 

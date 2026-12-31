@@ -103,7 +103,7 @@ fn sam_port155_license_primary_release_dispatches_host_once_without_accepting_or
         log.borrow_mut().push(url.to_owned());
         Ok(())
     }));
-    app.ui.dialog = Some(Dialog::SamModel { then: Some(("object".into(), "new".into())), error: None });
+    app.ui.dialog = Some(Dialog::SamModel { then: Some(("object".into(), "new".into())), objects: true, error: None });
     let dialog = app.ui.dialog.clone();
     let status = app.session.segmenter.download_status();
     f.settle(|ui| sam_model_body(&mut app, ui, None, None));
@@ -147,7 +147,8 @@ fn sam_port155_manual_help_failure_keeps_pending_action_and_reports_the_host_err
     let mut f = Frames::new();
     let mut app = app();
     assert!(app.session.segmenter.mirrors().is_empty(), "fixture requires no configured SAM mirror");
-    app.ui.dialog = Some(Dialog::SamModel { then: Some(("describe".into(), "new".into())), error: Some("original download error".into()) });
+    app.ui.dialog =
+        Some(Dialog::SamModel { then: Some(("describe".into(), "new".into())), objects: false, error: Some("original download error".into()) });
     let dialog = app.ui.dialog.clone();
     let urls = Rc::new(RefCell::new(vec![]));
     let log = urls.clone();
@@ -285,7 +286,7 @@ fn sam_port155_manual_folder_button_requires_a_host_and_opens_the_configured_fol
     {
         app.services.open_model_folder = None;
     }
-    app.ui.dialog = Some(Dialog::SamModel { then: Some(("object".into(), "new".into())), error: None });
+    app.ui.dialog = Some(Dialog::SamModel { then: Some(("object".into(), "new".into())), objects: true, error: None });
     let dialog = app.ui.dialog.clone();
     f.settle(|ui| sam_model_body(&mut app, ui, None, None));
     assert!(!dir.exists(), "the folder is created only on activation");

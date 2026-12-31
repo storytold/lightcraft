@@ -125,10 +125,34 @@ fn paste_of_an_object_selection_asks_for_the_whole_model() {
     }
     let before = s.develop_of(target).unwrap();
     let e = s.execute("develop.paste", &json!({"ids": [target.0], "groups": ["masks"]})).unwrap_err();
-    assert!(matches!(e, crate::EngineError::ModelMissing { model: crate::AiModel::Sam3, .. }), "{e}");
+    assert!(matches!(e, crate::EngineError::ModelMissing { model: crate::AiModel::Sam3Objects, .. }), "{e}");
     assert_eq!(s.develop_of(target).unwrap(), before);
     assert!(s.activity.list().is_empty());
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// With no model at all, a paste asks for one that can do all of it: the whole model when an Object selection is among the
+/// masks, beside a description or not, and any for descriptions alone.
+#[cfg(feature = "sam")]
+#[test]
+fn a_first_install_paste_asks_for_the_model_its_masks_need() {
+    let (mut s, source, target) = copied();
+    s.segmenter.dir = Some(std::env::temp_dir().join(format!("lc-sam3-paste-none-{}", std::process::id())));
+    s.segmenter.public_download = true;
+    if s.segmenter.remote_endpoint().is_some() || s.segmenter.downloadable(true) {
+        lightcraft_testkit::skip!(System, "LIGHTCRAFT_SAM3_REMOTE or LIGHTCRAFT_SAM3_MIRRORS is set");
+        return;
+    }
+    let paste = |s: &mut Session| s.execute("develop.paste", &json!({"ids": [target.0], "groups": ["masks"]})).unwrap_err();
+    let e = paste(&mut s);
+    assert_eq!(e.kind(), crate::ErrorKind::ModelMissing(crate::AiModel::Sam3Objects), "{e}");
+    assert!(e.to_string().contains(crate::segment::NEEDS_WHOLE_MODEL), "not the download that can't do it: {e}");
+    let mut described = settings();
+    described.masks[0].components.retain(|c| !matches!(c.shape, MaskShape::Object { .. }));
+    s.set_develop(source, described, "Described").unwrap();
+    s.execute("develop.copy", &json!({"groups": ["masks"]})).unwrap();
+    let e = paste(&mut s);
+    assert_eq!(e.kind(), crate::ErrorKind::ModelMissing(crate::AiModel::Sam3), "{e}");
 }
 
 #[test]
@@ -950,6 +974,13 @@ fn identical_selections_on_the_same_look_ask_the_model_once() {
     d.light.exposure += 1.0;
     let (relit, _) = run(&mut s, &d);
     assert!(relit > 0, "a different look reused selections computed for another model input");
+
+    // (a repair of the tokenizer leaves the weights as they are)
+    for (name, text) in crate::segment::TOKENIZER_STAND_IN {
+        assert_eq!(run(&mut s, &d).0, 0);
+        std::fs::write(model.0.join(name), text).unwrap();
+        assert!(run(&mut s, &d).0 > 0, "{name}: selections of the broken tokenizer were reused");
+    }
 }
 
 /// A new version of the photo's profile, imported while a paste runs, is another picture to the model: what it finds

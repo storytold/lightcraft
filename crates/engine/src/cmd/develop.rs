@@ -886,6 +886,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 const C: &str = "lensBlur.findSubject";
                 let id = active(s, C)?;
                 let (point, from) = subject_point(s, id, C)?;
+                // (any SAM 3 model does: asked for as such, not as the whole one an Object mask of the user's needs)
+                s.segmenter.require_model()?;
                 // an Object waiting for the subject (the photo is analyzed meanwhile); the
                 // segmenter fills it with the people / animals the focus falls on, or the object
                 // at the point
