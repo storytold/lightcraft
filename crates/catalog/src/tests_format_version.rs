@@ -1056,7 +1056,7 @@ fn op_variants_are_versioned() {
             Op::SetAlbumPhotoOrder { .. } => 26,
             Op::SetCountryCode { .. } => 32,
             Op::SetHistoryExports { .. } => 40,
-            Op::SetAsShotPhysical { .. } => 41,
+            Op::SetAsShotPhysical { .. } => 42,
         }
     }
     // each op a later format added is named in the row of its format, and no other format says it adds one
