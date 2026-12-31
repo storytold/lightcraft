@@ -4123,7 +4123,7 @@ impl Session {
             if self.source != LibrarySource::RecentlyDeleted {
                 visible = self.catalog.arrange_stacks(&visible);
             }
-            let resorted = self.visible_key.as_ref().and_then(|k| k.view.as_ref()).is_some_and(|(_, sort)| *sort != self.sort);
+            let resorted = self.visible_key.as_ref().and_then(|k| k.view.as_ref()).is_some_and(|(_, sort)| *sort != self.chosen_sort());
             let before = std::mem::replace(&mut self.visible, visible.into());
             self.note_place(before, resorted);
             self.visible_gen = VISIBLE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

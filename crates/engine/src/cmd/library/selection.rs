@@ -9,6 +9,8 @@ use super::{AlbumId, Flag, LibrarySource, Op, PhotoId, Result, Selection, Sessio
 pub(crate) struct Displaced {
     original: Selection,
     stand_in: Selection,
+    /// The source and filter list the photo again, but the view's own narrowing (the map's) hides it: it waits on.
+    withheld: bool,
 }
 
 impl Session {
@@ -121,7 +123,8 @@ impl Session {
     /// The shown photo nearest to it stands in (of several selected, the nearest still shown, the hidden ones being
     /// set aside; for a collapsed stack's photo, the stack), and what was selected comes back with the change that
     /// lists it again, unless the user selected something else meanwhile (#4837). A photo only outside the view's
-    /// own narrowing (the map's) is not hidden by such a change and stays, as [`step`] treats it.
+    /// own narrowing (the map's) is not hidden by such a change and stays, as [`step`] treats it; but one that was
+    /// left doesn't come back while the narrowing hides it, only with a later change that shows it.
     pub fn keep_active_in_view(&mut self, before: &[PhotoId]) {
         self.forget_displaced();
         let mut listed: HashSet<_> = self.visible_base_shared().1.iter().copied().collect();
@@ -135,7 +138,7 @@ impl Session {
                 let held: HashSet<_> = self.selection.ids.iter().copied().collect();
                 d.original.ids.iter().any(|id| shown.contains(id) && !held.contains(id))
             }
-            Some(a) => !before.contains(&a),
+            Some(a) => shown.contains(&a) && (d.withheld || !before.contains(&a)),
             None => false,
         });
         if self.interaction.is_some() && (returning || !self.selection.active.is_some_and(|a| listed.contains(&a))) {
@@ -148,7 +151,13 @@ impl Session {
             && listed.contains(&original)
         {
             // given back by the change that lists it again; after that, only the rest of its selection follows
-            if self.selection.active == Some(original) || !before.contains(&original) {
+            let back = self.selection.active == Some(original);
+            if !back && !shown.contains(&original) && (d.withheld || !before.contains(&original)) {
+                // (not while the map hides it: a command such as Delete would take a photo that isn't shown)
+                if let Some(d) = &mut self.displaced {
+                    d.withheld = true;
+                }
+            } else if back || d.withheld || !before.contains(&original) {
                 // (what is selected beside the photo stays while it is still the active one; coming back to it from
                 // another photo selects beside it only what this view shows, its own narrowing included: a command must
                 // not act on a photo it hides)
@@ -163,11 +172,14 @@ impl Session {
                 }
                 self.select_for_view(selection);
                 return;
+            } else {
+                // it came back some other way (an edit) before this change: what is selected now stays
+                self.displaced = None;
             }
-            // it came back some other way (an edit) before this change: what is selected now stays
-            self.displaced = None;
         }
-        if self.selection.active.is_some_and(|a| listed.contains(&a)) {
+        // (a photo only the narrowing hides stays, unless it was only standing in: nobody chose that one)
+        let kept = if self.displaced.as_ref().is_some_and(|d| d.withheld) { &shown } else { &listed };
+        if self.selection.active.is_some_and(|a| kept.contains(&a)) {
             return;
         }
         let visible = self.visible_shared().1;
@@ -202,7 +214,9 @@ impl Session {
         self.select_for_view(selection);
         match &mut self.displaced {
             Some(d) => d.stand_in = self.selection.clone(),
-            None if previous.active.is_some() => self.displaced = Some(Displaced { original: previous, stand_in: self.selection.clone() }),
+            None if previous.active.is_some() => {
+                self.displaced = Some(Displaced { original: previous, stand_in: self.selection.clone(), withheld: false })
+            }
             None => {}
         }
     }

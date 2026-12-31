@@ -668,7 +668,7 @@ impl Seen {
         Seen { view: Self::view_of(app), ..Self::of(&app.session.view_sort(), app.session.source, app.session.selection.active, None) }
     }
 
-    fn view_of(app: &LightcraftApp) -> (u64, u64) {
+    pub(crate) fn view_of(app: &LightcraftApp) -> (u64, u64) {
         (app.session.view_changes(), app.session.catalog.stack_changes())
     }
 

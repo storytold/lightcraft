@@ -430,6 +430,8 @@ pub struct LightcraftApp {
     next_widget_hits: Vec<(String, widgets::WidgetHit)>,
     /// In-progress on-canvas gesture (brush stroke points, gradient drag…).
     pub gesture: Option<panels::detail::Gesture>,
+    /// The photo a change of the view made active, for screen readers.
+    pub(crate) view_photo: panels::ViewPhoto,
     /// The photo and engine interaction a running crop gesture began (see
     /// `panels::detail::crop::drop_foreign_crop_gesture`).
     pub(crate) crop_owner: Option<panels::detail::CropOwner>,

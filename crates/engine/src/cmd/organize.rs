@@ -52,9 +52,12 @@ fn fix_active(s: &mut Session) {
 
 fn set_collapsed(s: &mut Session, stacks: Vec<StackId>, collapsed: bool, label: &str) -> Result<Value> {
     let ops = s.catalog.set_collapsed_ops(&stacks, collapsed);
+    let before = (!collapsed).then(|| s.view_listing());
     let n = commit_ops(s, label, ops)?;
-    if collapsed {
-        fix_active(s);
+    match before {
+        // a photo its closed stack stood in for is shown again
+        Some(before) => s.keep_active_in_view(&before),
+        None => fix_active(s),
     }
     Ok(json!({"changed": n}))
 }

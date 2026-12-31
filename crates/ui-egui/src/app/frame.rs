@@ -856,6 +856,7 @@ impl LightcraftApp {
         }
         crate::library_open::show(self, &ctx);
         panels::toast(self, &ctx);
+        panels::announce_view_photo(self, &ctx);
         drop_overlay::show(self, &ctx);
         // AppKit moves the window on a drag anywhere in the title-bar band unless the window isn't
         // movable: it stops being movable while the pointer is on a bar control or a panel over it

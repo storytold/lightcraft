@@ -95,3 +95,37 @@ fn undo_and_redo_keys_on_an_auto_import_step_give_the_plain_toast() {
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(toast(&h), "Redo");
 }
+
+/// A filter that makes another photo active, and clearing it, say which photo that is; picking one says nothing more.
+#[test]
+fn a_filter_that_makes_another_photo_active_announces_it() {
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    h.view.ctx.enable_accesskit();
+    let r = h.request("ui.set", json!({"view": "photoGrid"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let first = h.app.session.visible_cloned()[0];
+    h.app.run("library.select", json!({"ids": [first.0]})).unwrap();
+    h.app.run("photo.reject", json!({"ids": [first.0]})).unwrap();
+    h.settle(T);
+    let said = |h: &Headless| -> Vec<String> {
+        let live = tree(h).nodes.iter().filter(|(_, n)| n.live() == Some(Live::Polite)).filter_map(|(_, n)| n.value());
+        live.filter(|v| v.starts_with("Photo: ")).map(str::to_string).collect()
+    };
+    let name = |h: &Headless| h.app.session.active().and_then(|id| h.app.session.catalog.photo(id)).map(|p| p.file_name.clone()).unwrap();
+    assert!(said(&h).is_empty(), "nothing has changed the view: {:?}", said(&h));
+    let focus = tree(&h).focus;
+    for (command, params) in [("library.filter", json!({"flags": ["pick", "none"]})), ("library.clearFilter", json!({}))] {
+        let before = h.app.session.active();
+        h.app.run(command, params).unwrap();
+        h.step();
+        h.step();
+        assert_ne!(h.app.session.active(), before, "{command}");
+        assert!(matches!(said(&h).as_slice(), [one] if one.contains(&name(&h))), "{command}: {:?}", said(&h));
+        assert_eq!(tree(&h).focus, focus, "{command}");
+    }
+    h.app.run("library.next", json!({})).unwrap();
+    h.step();
+    h.step();
+    assert!(said(&h).is_empty(), "the photo picked is not announced this way: {:?}", said(&h));
+}
