@@ -12,10 +12,10 @@ static site in `lightcraft-web-<version>/`:
 | File | What it is |
 |---|---|
 | `index.html` | The page. It loads everything through relative URLs. |
-| `lightcraft_web.js` | wasm-bindgen glue (generated, ES module) |
-| `lightcraft_web_bg.wasm` | The app, about 13 MB (about 3 MB with brotli) |
-| `worker.js` | Starts the render workers (each runs the same module) |
-| `lightcraft_zh_hans.otf` | Simplified Chinese UI font, included when built with `CRAFT_FONTS_DIR` |
+| `asset-lightcraft_web.<hash>.js` | wasm-bindgen glue (generated, ES module) |
+| `asset-lightcraft_web_bg.<hash>.wasm` | The app, about 13 MB (about 3 MB with brotli) |
+| `asset-worker.<hash>.js` | Starts the render workers (each runs the same module) |
+| `asset-lightcraft_zh_hans.<hash>.otf` | Simplified Chinese UI font, included when built with `CRAFT_FONTS_DIR` |
 | `OFL-noto-sans-cjk-sc.txt` | The bundled Chinese font's SIL Open Font License |
 | `fonts/ui/` | Fonts for more scripts, fetched when text needs them; included when built with `CRAFT_FONTS_DIR` |
 | `*.gz`, `*.br` | Precompressed copies of the files above (optional to serve) |
@@ -37,10 +37,11 @@ CDN bucket.
 - **Compression:** turn on gzip or Brotli for `.wasm`, `.js` and `.html`, or serve the
   precompressed `.br` / `.gz` files with `Content-Encoding` (nginx `brotli_static` /
   `gzip_static`). That takes the download from about 13 MB to about 3–5 MB.
-- **Caching:** the file names don't change between versions, so **don't** mark them `immutable`:
-  a browser would keep the old module after an upgrade, or mix old glue with a new module. Send
-  `Cache-Control: no-cache` (revalidate with ETag / Last-Modified) on `index.html`, `.js` and
-  `.wasm`, as the sample `_headers` and `.htaccess` do.
+- **Caching:** revalidate the page (`/` and `index.html`) and the on-demand `fonts/ui/` files with
+  `Cache-Control: no-cache`. Reserve `asset-*` for files named by the SHA-256 hash of their contents;
+  serve them with `Cache-Control: public, max-age=31536000, immutable`. Adjust the sample `_headers`
+  paths if hosting under a prefix. Deploy new assets before replacing the page and keep old assets
+  available for tabs still running an earlier version.
 - **HTTPS:** browser storage for the library (OPFS), module workers and the clipboard need a
   secure context: `https://`, or `http://localhost` for testing. The app can't be opened from
   `file://`.
@@ -58,6 +59,9 @@ location /lightcraft/ {
     gzip_static on;          # serves the .gz copies
     # brotli_static on;      # with ngx_brotli: serves the .br copies
     add_header Cache-Control "no-cache";
+    location /lightcraft/asset- {
+        add_header Cache-Control "public, max-age=31536000, immutable";
+    }
 }
 ```
 

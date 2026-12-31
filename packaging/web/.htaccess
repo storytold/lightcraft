@@ -6,10 +6,10 @@ AddType text/javascript .js
   AddOutputFilterByType DEFLATE application/wasm text/javascript text/html
 </IfModule>
 
-# The file names don't change between versions: revalidate them (no `immutable`), or an upgrade
-# could leave browsers with an old module, or old glue next to a new module.
+# Only the content-addressed assets keep the same bytes at the same URL.
 <IfModule mod_headers.c>
-  <FilesMatch "\.(wasm|js|html)$">
-    Header set Cache-Control "no-cache"
+  Header set Cache-Control "no-cache"
+  <FilesMatch "^asset-(lightcraft_web_bg|lightcraft_web|worker|lightcraft_zh_hans)\.[0-9a-f]{64}\.(wasm|js|otf)(\.(gz|br))?$">
+    Header set Cache-Control "public, max-age=31536000, immutable"
   </FilesMatch>
 </IfModule>

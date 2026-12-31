@@ -1,5 +1,5 @@
 //! `cargo xtask web`: build `apps/lightcraft-web` for wasm32 and bundle it with `wasm-bindgen`
-//! into `<target>/web-site/` (index.html + worker.js + lightcraft_web.js + lightcraft_web_bg.wasm),
+//! into `<target>/web-site/` (index.html + content-addressed worker, glue, module and optional font),
 //! with gzip and brotli precompressed copies (`*.gz`, `*.br`) next to each file.
 //! `--serve [port]` then serves that folder with a tiny static HTTP server (std only) that sends
 //! the cross-origin isolation headers (COOP/COEP) and the precompressed files when the browser
@@ -12,6 +12,8 @@ use std::process::Command;
 
 use crate::{cargo, metadata, root, run as step};
 
+mod bundle;
+
 const TARGET: &str = "wasm32-unknown-unknown";
 /// Cargo profile for the optimized (`--dev` off) browser build; see `[profile.web]` in `Cargo.toml`.
 const WEB_PROFILE: &str = "web";
@@ -22,12 +24,6 @@ const WEB_PROFILE: &str = "web";
 const SITE_DIR: &str = "web-site";
 const CHINESE_FONT_FILE: &str = "lightcraft_zh_hans.otf";
 const CHINESE_FONT_LICENSE_FILE: &str = "OFL-noto-sans-cjk-sc.txt";
-
-/// Files copied from `apps/lightcraft-web/` into the bundle as they are.
-const STATIC_FILES: [&str; 2] = ["index.html", "worker.js"];
-
-/// Bundle files that get precompressed copies.
-const COMPRESSED: [&str; 4] = ["index.html", "worker.js", "lightcraft_web.js", "lightcraft_web_bg.wasm"];
 
 /// The Noto face is shipped beside the WASM rather than embedded in it: hosts such as Cloudflare
 /// Pages cap individual files at 25 MiB, while the complete site can contain larger assets.
@@ -40,15 +36,6 @@ fn chinese_font_in_manifest(manifest: &str) -> Result<Option<(String, String)>, 
 }
 
 fn copy_chinese_font(out: &Path) -> Result<bool, String> {
-    // A previous font-enabled build must not leave an unlicensed/stale asset in a font-free one.
-    for name in [CHINESE_FONT_FILE, CHINESE_FONT_LICENSE_FILE, "lightcraft_zh_hans.otf.gz", "lightcraft_zh_hans.otf.br"] {
-        let path = out.join(name);
-        match std::fs::remove_file(&path) {
-            Ok(()) => (),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-            Err(e) => return Err(format!("{}: {e}", path.display())),
-        }
-    }
     let Some(dir) = std::env::var_os("CRAFT_FONTS_DIR") else {
         if std::env::var_os("CRAFT_FONTS_REQUIRED").is_some() {
             return Err("CRAFT_FONTS_REQUIRED is set but CRAFT_FONTS_DIR is missing".into());
@@ -95,8 +82,8 @@ fn resolve_served_file(dir: &Path, canonical_root: &Path, entry: &str, required:
     Ok(Some(src))
 }
 
-/// Check each component before descending, including dangling links. Staging removes the
-/// entire ui tree before creating any manifest-derived directories.
+/// Check each component before descending, including dangling links. The generated fonts/ui
+/// directory is replaced as a unit; other files in fonts/ belong to the host.
 fn validate_font_output(out: &Path) -> Result<(), String> {
     for path in [out.to_owned(), out.join("fonts"), out.join("fonts/ui")] {
         let metadata = match std::fs::symlink_metadata(&path) {
@@ -123,11 +110,6 @@ fn validate_font_output(out: &Path) -> Result<(), String> {
 fn copy_served_fonts(out: &Path) -> Result<usize, String> {
     validate_font_output(out)?;
     let served_dir = out.join("fonts/ui");
-    match std::fs::remove_dir_all(&served_dir) {
-        Ok(()) => (),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-        Err(e) => return Err(format!("{}: {e}", served_dir.display())),
-    }
     let Some(dir) = std::env::var_os("CRAFT_FONTS_DIR").filter(|d| !d.is_empty()) else {
         return Ok(0);
     };
@@ -216,17 +198,28 @@ pub fn run(args: &[&str]) -> Result<(), String> {
 
     let wasm = target_dir.join(TARGET).join(if dev { "debug" } else { profile }).join("lightcraft_web.wasm");
     let out = target_dir.join(SITE_DIR);
-    validate_font_output(&out)?;
-    std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let size = bundle::rebuild(&out, |stage| build_site(stage, &wasm, dev))?;
+    println!("\nweb build ready: {} ({:.1} MB wasm)", out.display(), size as f64 / 1e6);
+
+    match serve {
+        Some(port) => serve_dir(&out, port),
+        None => {
+            println!("serve it with `cargo xtask web --serve` (or any static HTTP server; see docs/web.md) and open http://127.0.0.1:8080/");
+            Ok(())
+        }
+    }
+}
+
+fn build_site(out: &Path, wasm: &Path, dev: bool) -> Result<u64, String> {
     let mut b = Command::new("wasm-bindgen");
-    b.arg(&wasm).args(["--target", "web", "--no-typescript", "--out-name", "lightcraft_web", "--out-dir"]).arg(&out);
+    b.arg(wasm).args(["--target", "web", "--no-typescript", "--out-name", "lightcraft_web", "--out-dir"]).arg(out);
     if dev {
         b.arg("--debug");
     }
     step(b, &format!("wasm-bindgen {} → {}", wasm.display(), out.display()))?;
 
     // optional size pass when binaryen is installed
-    let bg = out.join("lightcraft_web_bg.wasm");
+    let bg = out.join(bundle::WASM);
     if !dev && Command::new("wasm-opt").arg("--version").output().is_ok() {
         let mut o = Command::new("wasm-opt");
         o.args(["-O2", "--enable-bulk-memory", "--enable-nontrapping-float-to-int", "--enable-sign-ext", "--enable-mutable-globals"])
@@ -237,21 +230,22 @@ pub fn run(args: &[&str]) -> Result<(), String> {
             eprintln!("(wasm-opt failed; keeping the unoptimized module)");
         }
     }
-    for f in STATIC_FILES {
-        std::fs::copy(root().join("apps/lightcraft-web").join(f), out.join(f)).map_err(|e| format!("copy {f}: {e}"))?;
-    }
-    let chinese_font = copy_chinese_font(&out)?;
-    copy_served_fonts(&out)?;
+    let size = std::fs::metadata(&bg).map_err(|e| format!("{}: {e}", bg.display()))?.len();
+    let chinese_font = copy_chinese_font(out)?;
+    copy_served_fonts(out)?;
+    finish_bundle(out, dev, chinese_font)?;
+    Ok(size)
+}
 
+fn finish_bundle(out: &Path, dev: bool, chinese_font: bool) -> Result<(), String> {
     // precompressed copies (skipped for --dev: they'd only slow the edit loop down)
-    println!("\n{:<26} {:>12} {:>12} {:>12}", "file", "bytes", "gzip -9", "brotli -11");
-    for f in COMPRESSED.into_iter().chain(chinese_font.then_some(CHINESE_FONT_FILE)) {
-        let p = out.join(f);
+    let files = bundle::link(out, dev, chinese_font)?;
+    let width = files.iter().map(String::len).max().unwrap_or(0);
+    println!("\n{:<width$} {:>12} {:>12} {:>12}", "file", "bytes", "gzip -9", "brotli -11");
+    for f in files {
+        let p = out.join(&f);
         let raw = std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
         let (gz, br) = if dev {
-            for ext in ["gz", "br"] {
-                let _ = std::fs::remove_file(out.join(format!("{f}.{ext}")));
-            }
             (None, None)
         } else {
             let gz = gzip(&raw)?;
@@ -261,18 +255,9 @@ pub fn run(args: &[&str]) -> Result<(), String> {
             (Some(gz.len()), Some(br.len()))
         };
         let show = |n: Option<usize>| n.map_or("-".to_string(), |n| n.to_string());
-        println!("{f:<26} {:>12} {:>12} {:>12}", raw.len(), show(gz), show(br));
+        println!("{f:<width$} {:>12} {:>12} {:>12}", raw.len(), show(gz), show(br));
     }
-    let size = std::fs::metadata(&bg).map(|m| m.len()).unwrap_or(0);
-    println!("\nweb build ready: {} ({:.1} MB wasm)", out.display(), size as f64 / 1e6);
-
-    match serve {
-        Some(port) => serve_dir(&out, port),
-        None => {
-            println!("serve it with `cargo xtask web --serve` (or any static HTTP server; see docs/web.md) and open http://127.0.0.1:8080/");
-            Ok(())
-        }
-    }
+    Ok(())
 }
 
 fn gzip(data: &[u8]) -> Result<Vec<u8>, String> {
@@ -486,6 +471,8 @@ mod tests {
                 assert!(status.success());
             }
             let error = copy_served_fonts(&base.join("site")).unwrap_err();
+            assert!(error.contains("expected a plain directory"), "{error}");
+            let error = bundle::rebuild(&base.join("site"), |_| Ok(())).unwrap_err();
             assert!(error.contains("expected a plain directory"), "{error}");
             assert_eq!(std::fs::read(&sentinel).unwrap(), b"keep");
             assert!(std::fs::symlink_metadata(&link).is_ok());

@@ -279,6 +279,9 @@ impl Workers {
             log::warn!("render workers: no compiled module on the page (window.lightcraftModule); rendering on the main thread");
             return w;
         }
+        // The page knows the worker's final name. Embedding it in the module would make
+        // the module's hash depend on the worker that imports its glue.
+        let worker_url = get(&js_sys::global(), "lightcraftWorker").as_string().unwrap_or_else(|| "./worker.js".into());
         let mut slots = WorkerSlots::default();
         let mut failed = 0;
         for attempt in 0..n.min(MAX_WORKERS) {
@@ -291,7 +294,7 @@ impl Workers {
             let opts = web_sys::WorkerOptions::new();
             opts.set_type(web_sys::WorkerType::Module);
             opts.set_name(&format!("lightcraft-render-{attempt}"));
-            let worker = match web_sys::Worker::new_with_options("./worker.js", &opts) {
+            let worker = match web_sys::Worker::new_with_options(&worker_url, &opts) {
                 Ok(x) => x,
                 Err(e) => {
                     log::warn!("render worker {attempt}: {e:?}");

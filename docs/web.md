@@ -18,7 +18,7 @@ it's missing or a different version.
 Build, then serve:
 
 ```sh
-cargo xtask web            # → <target>/web-site/{index.html, worker.js, lightcraft_web.js, lightcraft_web_bg.wasm}
+cargo xtask web            # → <target>/web-site/ with index.html and content-hashed assets
 cargo xtask web --serve    # build, then serve on http://127.0.0.1:8080/ (or `--serve 9000`)
 cargo xtask web --dev      # unoptimized build with debug info (faster to compile, slow to run)
 ```
@@ -60,7 +60,7 @@ warning). On wasm32 `crates/engine/build.rs` embeds BIZ UDPGothic Regular (UI an
 fallback), Noto Sans Thai Regular (~214 KiB) and Noto Sans Hebrew Regular (~65 KiB), for Thai and
 Hebrew file and folder names in every UI language (a Hebrew name's words stay in logical order,
 see [localization-parity](localization-parity.md)), and Noto Sans Georgian Regular for the
-Georgian interface. The web bundle also ships Noto Sans CJK SC Regular as `lightcraft_zh_hans.otf`
+Georgian interface. The web bundle also ships Noto Sans CJK SC Regular as `asset-lightcraft_zh_hans.<hash>.otf`
 and loads it before the UI starts. Keeping the 16 MB Chinese face separate leaves the module under
 Cloudflare's 25 MiB per-file limit (the older Japanese-only module measured 21.8 MB). Without
 `CRAFT_FONTS_DIR`, the web build still works, but Chinese, Japanese, Thai, Georgian and Hebrew
@@ -99,9 +99,13 @@ COOP + COEP make the page *cross-origin isolated* (`crossOriginIsolated === true
 **required** for `SharedArrayBuffer`, i.e. for a future wasm-threads build (`+atomics`, nightly
 `build-std`), and gives full-resolution `performance.now()`. The current render workers (below)
 don't share memory, so the app runs without them; with COEP on, every subresource must be
-same-origin or send CORP/CORS headers (the bundle has no third-party resources). The file names
-are the same in every version, so serve them with `Cache-Control: no-cache` (not `immutable`);
-`packaging/web/README.md` (shipped as `HOSTING.md`) has the hosting details.
+same-origin or send CORP/CORS headers (the bundle has no third-party resources).
+
+In release builds the module, glue, worker and optional Chinese font use their final SHA-256 in
+their names. Serve those `asset-*` files with `Cache-Control: public, max-age=31536000, immutable`.
+Revalidate the page and on-demand fonts with `Cache-Control: no-cache`. The local server always
+revalidates, and `--dev` keeps the original unversioned names. See `packaging/web/README.md`
+(shipped as `HOSTING.md`) for deployment details.
 
 ## What works
 
@@ -192,7 +196,7 @@ are the same in every version, so serve them with `Cache-Control: no-cache` (not
 - **Rendering in Web Workers.** Renders don't run on the main thread: up to four dedicated
   workers (`hardwareConcurrency − 1`, `?workers=N` to override, `?workers=0` for the old inline
   path) each run a second instance of the same wasm module. `index.html` compiles the module once
-  and posts the compiled `WebAssembly.Module` to `worker.js`. A job crosses as JSON (the photo's
+  and posts the compiled `WebAssembly.Module` to the render worker. A job crosses as JSON (the photo's
   source, develop settings, request); the worker reads the original or the cached thumbnail from
   storage itself, keeps decoded sources and the loupe's stage cache, renders, and transfers the
   RGBA bytes back. Jobs for a photo go back to the worker that decoded it. This needs no wasm
