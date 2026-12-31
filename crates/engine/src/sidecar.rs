@@ -1679,14 +1679,12 @@ pub(crate) fn sidecar_unread_after_search(p: &Photo, path: &str, compared: Optio
 
 /// The op that takes the sidecar from the read record of `p`, unless `same` (given it and the path of `p`'s file) says that
 /// it is the photo's at its new place too. A photo without a record (LightCraft wrote its sidecar) doesn't say which one
-/// that was: it is asked of `IMG_1.xmp`. The photo's other sidecar, saved but not read, is not asked about: the record
-/// stops naming it.
+/// that was: it is asked of `IMG_1.xmp`. The photo's other sidecar, saved but not read, is asked about only when the record
+/// names no other: it goes with the one that was read.
 fn unread_unless(p: &Photo, same: impl FnOnce(&SidecarEnding, &str) -> bool) -> Option<Op> {
     let (profile, ending) = match sidecar_read(p) {
         Some((profile, Some(ending))) => (profile, ending),
-        Some((profile, None)) => {
-            return sidecar_saved(p).map(|_| Op::SetSidecarReadProfile { id: p.id, profile: Some(profile.to_string()) });
-        }
+        Some((profile, None)) => (profile, sidecar_saved(p)?),
         None => (NONE_READ, SidecarEnding(".xmp".into())),
     };
     let same = file_path(p).is_some_and(|old| same(&ending, old));

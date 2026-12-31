@@ -2033,6 +2033,37 @@ fn find_missing_compares_sidecars_in_the_search_and_not_when_it_relinks() {
     assert_eq!(two, (Some(4), Some("Teton dawn".into())));
 }
 
+/// Pointed at the file it has already, a photo keeps the record of the sidecar that this library saved after the search, so
+/// a title cleared then is cleared there. Pointed at another file, it has not saved the sidecar there.
+#[test]
+fn a_photo_pointed_at_its_own_file_keeps_the_sidecar_it_saved() {
+    for other in [false, true] {
+        let (dir, mut s, plan) = two_photos_found_through_a_link(&format!("relink-keeps-saved-{other}"));
+        let (saved, elsewhere) = (dir.join("real").join("one.jpeg.xmp"), dir.join("away").join("one.jpeg"));
+        // (both sidecars are others than the search saw, so the photo has read neither)
+        std::fs::write(&saved, titled("First light")).unwrap();
+        std::fs::write(dir.join("real").join("one.xmp"), titled("Teton dawn")).unwrap();
+        s.execute("library.findMissing", &plan.to_json()).unwrap();
+        let (id, file) =
+            s.catalog.photos().find_map(|p| Some((p.id, p.library_file().filter(|file| file.ends_with("one.jpeg"))?.to_owned()))).unwrap();
+        let ids = json!([id.0]);
+        s.execute("library.xmpPreferences", &json!({"autoWrite": true, "naming": "full"})).unwrap();
+        s.execute("photo.setMeta", &json!({"ids": ids, "title": "Mine"})).unwrap();
+        let title = |sidecar: &Path| lightcraft_meta::parse_xmp(&std::fs::read_to_string(sidecar).unwrap()).unwrap().metadata.title;
+        assert_eq!(title(&saved).as_deref(), Some("Mine"));
+        s.execute("library.xmpPreferences", &json!({"autoWrite": false})).unwrap();
+        std::fs::copy(&file, &elsewhere).unwrap();
+        std::fs::copy(&saved, elsewhere.with_extension("jpeg.xmp")).unwrap();
+        let to = if other { elsewhere.to_string_lossy().into_owned() } else { file };
+        s.execute("photo.relink", &json!({"id": id.0, "path": to})).unwrap();
+        s.execute("photo.setMeta", &json!({"ids": ids, "title": ""})).unwrap();
+        s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+        s.execute("photo.rate", &json!({"ids": ids, "rating": 4})).unwrap();
+        let kept = other.then(|| "Mine".to_string());
+        assert_eq!(title(&Path::new(&to).with_extension("jpeg.xmp")), kept, "another file: {other}");
+    }
+}
+
 /// Only what the search itself saw counts: neither a plan that says a sidecar was read, nor a sidecar that was replaced
 /// after the search, makes the next save remove a title LightCraft never read (review of #6787).
 #[test]
