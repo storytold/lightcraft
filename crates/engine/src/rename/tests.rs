@@ -357,8 +357,8 @@ fn case_insensitive_renames_keep_each_sidecars_spelling() {
             ("/p/c.jpg".into(), "A".into()),
             ("/p/c.jpg.XMP".into(), "full".into()),
             ("/p/c.xmp".into(), "stem".into()),
+            ("/p/d.Xmp".into(), "mixed".into()),
             ("/p/d.jpg".into(), "B".into()),
-            ("/p/d.xmp".into(), "mixed".into())
         ]
     );
     // the move of the sidecar's real spelling is the one attempted (and here fails): the photo
@@ -2184,5 +2184,215 @@ fn catalog_rejection_refuses_copy_removal_if_either_packet_changed_or_disappeare
         assert!(error.message.contains(packet) && error.message.contains(reason), "{error:?}");
         assert_eq!(fs.listing(), before);
         assert_eq!(s.catalog.photo(id).unwrap().source, source);
+    }
+}
+
+/// Issue #7550: on a case-sensitive volume, Rename Photos and Move to Folder must carry every
+/// sidecar spelling that `sidecar_candidates` reads (`.Xmp` and recased photo extensions like
+/// `a.cr3.xmp` beside `a.CR3`), keeping each spelling across Undo and Redo.
+#[test]
+fn rename_and_move_carry_titlecase_and_recased_extension_sidecars() {
+    use lightcraft_catalog::MediaKind::{Image, Raw};
+    for command in ["photo.rename", "photo.moveToFolder"] {
+        let tag = if command == "photo.rename" { "7550-rename" } else { "7550-move" };
+        let (root, mut s) = generated_library(
+            tag,
+            &[
+                ("a.jpg", "jpeg", Some(Image)),
+                ("a.Xmp", "titlecase stem", None),
+                ("raw.CR3", "raw", Some(Raw)),
+                ("raw.cr3.xmp", "lower ext full", None),
+                ("raw2.CR3", "raw2", Some(Raw)),
+                ("raw2.cr3.Xmp", "lower ext titlecase", None),
+                ("shot.jpg", "jpeg2", Some(Image)),
+                ("shot.JPG.Xmp", "upper ext titlecase", None),
+            ],
+        );
+        let dst = root.join("dst");
+        std::fs::create_dir_all(&dst).unwrap();
+        let before = files_under(&root);
+        let (params, expected_dir, expected_names) = if command == "photo.rename" {
+            (
+                serde_json::json!({"ids": [1, 2, 3, 4], "template": "Trip_{seq}"}),
+                root.clone(),
+                [
+                    ("Trip_1.jpg", "jpeg"),
+                    ("Trip_1.Xmp", "titlecase stem"),
+                    ("Trip_2.CR3", "raw"),
+                    ("Trip_2.cr3.xmp", "lower ext full"),
+                    ("Trip_3.CR3", "raw2"),
+                    ("Trip_3.cr3.Xmp", "lower ext titlecase"),
+                    ("Trip_4.jpg", "jpeg2"),
+                    ("Trip_4.JPG.Xmp", "upper ext titlecase"),
+                ],
+            )
+        } else {
+            (
+                serde_json::json!({"ids": [1, 2, 3, 4], "folder": dst}),
+                dst.clone(),
+                [
+                    ("a.jpg", "jpeg"),
+                    ("a.Xmp", "titlecase stem"),
+                    ("raw.CR3", "raw"),
+                    ("raw.cr3.xmp", "lower ext full"),
+                    ("raw2.CR3", "raw2"),
+                    ("raw2.cr3.Xmp", "lower ext titlecase"),
+                    ("shot.jpg", "jpeg2"),
+                    ("shot.JPG.Xmp", "upper ext titlecase"),
+                ],
+            )
+        };
+        s.execute("library.select", &serde_json::json!({"ids": [1, 2, 3, 4], "active": 1})).unwrap();
+        s.execute(command, &params).unwrap();
+        let mut expected: Vec<(String, String)> = expected_names.iter().map(|(n, c)| ((*n).to_string(), (*c).to_string())).collect();
+        expected.sort();
+        assert_eq!(files_under(&expected_dir), expected, "{command} must carry all sidecar spellings");
+        if command == "photo.moveToFolder" {
+            assert!(files_under(&root).iter().all(|(p, _)| p.starts_with("dst/")), "no sidecar left behind in source: {:?}", files_under(&root));
+        }
+        // Consumers (`find_sidecar`) locate the carried sidecars at the destination.
+        // Use `same_file` so case-insensitive hosts (where `find_sidecar` returns the default
+        // candidate spelling) still verify it resolves to the exact moved file; `files_under`
+        // above already pins the exact on-disk casing.
+        for (photo_idx, sidecar_idx, naming) in [(0, 1, SidecarNaming::Stem), (2, 3, SidecarNaming::Full), (4, 5, SidecarNaming::Full)] {
+            let photo = expected_dir.join(expected_names[photo_idx].0);
+            let expected_sc = expected_dir.join(expected_names[sidecar_idx].0);
+            let found = crate::sidecar::find_sidecar(&photo.to_string_lossy(), naming).expect("carried sidecar found");
+            assert!(RealFs.same_file(&found, &expected_sc), "found {found:?}, expected {expected_sc:?}");
+        }
+        // Undo restores the exact original files and spellings; Redo re-applies cleanly.
+        s.execute("edit.undo", &serde_json::json!({})).unwrap();
+        assert_eq!(files_under(&root), before, "{command} undo");
+        if command == "photo.moveToFolder" {
+            assert!(files_under(&dst).is_empty(), "{command} undo empties dst");
+        }
+        s.execute("edit.redo", &serde_json::json!({})).unwrap();
+        assert_eq!(files_under(&expected_dir), expected, "{command} redo");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    // Coexisting case-variant full sidecars beside one photo on a case-sensitive volume both move
+    // and return cleanly without colliding.
+    let fs = FakeFs::new(false, &[("/p/raw.CR3", "raw"), ("/p/raw.cr3.xmp", "lower"), ("/p/raw.cr3.Xmp", "title")]);
+    move_file_with(&fs, "/p/raw.CR3", "/p/Trip.CR3").unwrap();
+    assert_eq!(
+        fs.listing(),
+        vec![("/p/Trip.CR3".into(), "raw".into()), ("/p/Trip.cr3.Xmp".into(), "title".into()), ("/p/Trip.cr3.xmp".into(), "lower".into())]
+    );
+}
+
+/// Issue #7550: PacketGuard, stem displacement, and demotion/undo copy cleanup must also cover
+/// `.Xmp` and recased full-name sidecars on case-sensitive volumes.
+#[test]
+fn case_variant_sidecar_conflicts_and_demotion_are_guarded() {
+    use lightcraft_catalog::MediaKind::{Image, Raw};
+    // 1. Direct collision on `.Xmp` and shadowing by higher-priority `.xmp` / `b.CR3.xmp`
+    //    verified both on an exact case-sensitive model volume and on the host filesystem.
+    for (naming, photo, own, stray) in [
+        (SidecarNaming::Stem, "a.jpg", "a.Xmp", "b.Xmp"),
+        (SidecarNaming::Stem, "a.jpg", "a.Xmp", "b.xmp"),
+        (SidecarNaming::Full, "a.CR3", "a.cr3.xmp", "b.CR3.xmp"),
+        (SidecarNaming::Full, "a.CR3", "a.cr3.xmp", "b.cr3.xmp"),
+    ] {
+        let ext = Path::new(photo).extension().unwrap().to_str().unwrap();
+        let fs = FakeFs::new(false, &[(&format!("/p/{photo}"), "img"), (&format!("/p/{own}"), "own edits"), (&format!("/p/{stray}"), "other edits")]);
+        let before_model = fs.listing();
+        let moves = [(format!("/p/{photo}"), format!("/p/b.{ext}"))];
+        let error =
+            move_all_guarded(&fs, &moves, &StemShares::new(), &HashMap::new(), &HashSet::new(), OccupiedPackets::Refuse(naming)).unwrap_err().message;
+        assert!(error.contains(stray), "case-sensitive model expected {stray} in error: {error}");
+        assert_eq!(fs.listing(), before_model, "nothing moves on conflict");
+
+        let kind = if photo.ends_with(".CR3") { Raw } else { Image };
+        let (root, mut s) = generated_library("7550-guard", &[(photo, "img", Some(kind)), (own, "own edits", None), (stray, "other edits", None)]);
+        s.xmp.naming = naming;
+        let before = files_under(&root);
+        s.execute("library.select", &serde_json::json!({"ids": [1], "active": 1})).unwrap();
+        let error = s.execute("photo.rename", &serde_json::json!({"ids": [1], "template": "b"})).unwrap_err().to_string();
+        let other_case = if stray == stray.to_lowercase() { stray.to_uppercase() } else { stray.to_lowercase() };
+        let case_sensitive = !RealFs.same_file(&root.join(stray), &root.join(other_case));
+        if case_sensitive {
+            assert!(error.contains(stray), "expected {stray} in error: {error}");
+        } else {
+            assert!(error.to_lowercase().contains(&stray.to_lowercase()), "expected {stray} (case-folded) in error: {error}");
+        }
+        assert_eq!(files_under(&root), before, "nothing moves on conflict");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    // 2. Arriving RAW cannot steal a JPEG's existing `.Xmp` stem sidecar.
+    let (root, mut s) =
+        generated_library("7550-displace", &[("a.dng", "raw", Some(Raw)), ("b.jpg", "jpeg", Some(Image)), ("b.Xmp", "jpeg edits", None)]);
+    let before = files_under(&root);
+    s.execute("library.select", &serde_json::json!({"ids": [1], "active": 1})).unwrap();
+    let error = s.execute("photo.rename", &serde_json::json!({"ids": [1], "template": "b"})).unwrap_err().to_string();
+    assert!(error.contains("another photo's XMP sidecar") && error.contains("b.Xmp"), "{error}");
+    assert_eq!(files_under(&root), before);
+    std::fs::remove_dir_all(&root).unwrap();
+
+    // 3. Lone photo with `.Xmp` demoted beside a RAW keeps its `.Xmp` spelling as `<file>.Xmp`,
+    //    and when an uncatalogued sibling shares `a.Xmp`, Undo removes the unchanged copy.
+    let (root, mut s) = generated_library(
+        "7550-demote-copy",
+        &[("a.jpg", "jpeg", Some(Image)), ("a.tif", "uncatalogued", None), ("a.Xmp", "shared edits", None), ("c.dng", "raw", Some(Raw))],
+    );
+    let before = files_under(&root);
+    s.execute("library.select", &serde_json::json!({"ids": [1], "active": 1})).unwrap();
+    s.execute("photo.rename", &serde_json::json!({"ids": [1], "template": "c"})).unwrap();
+    let after = files_under(&root);
+    assert!(after.contains(&("c.jpg.Xmp".into(), "shared edits".into())), "{after:?}");
+    assert!(after.contains(&("a.Xmp".into(), "shared edits".into())), "shared stem stays with sibling: {after:?}");
+    s.execute("edit.undo", &serde_json::json!({})).unwrap();
+    assert_eq!(files_under(&root), before, "undo removes the unchanged c.jpg.Xmp copy");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Issue #7550: on a case-insensitive volume, recognized variants (`.Xmp`, recased photo extension)
+/// keep their listed spelling while a default spelling is never rewritten into a recased one, and
+/// undoing a copied demotion (`UncopiedAlone`) deduplicates aliases rather than removing twice.
+#[test]
+fn case_insensitive_volume_preserves_xmp_titlecase_and_recased_extension() {
+    let fs = FakeFs::new(
+        true,
+        &[
+            ("/p/a.jpg", "A"),
+            ("/p/a.Xmp", "title"),
+            ("/p/r.CR3", "R"),
+            ("/p/r.cr3.xmp", "lower-ext"),
+            ("/p/t.CR3", "T"),
+            ("/p/t.CR3.xmp", "exact-ext"),
+            ("/p/m.jpg", "M"),
+            ("/p/m.xMp", "unlisted-mixed"),
+        ],
+    );
+    move_file_with(&fs, "/p/a.jpg", "/p/b.jpg").unwrap();
+    move_file_with(&fs, "/p/r.CR3", "/p/s.CR3").unwrap();
+    move_file_with(&fs, "/p/t.CR3", "/p/u.CR3").unwrap();
+    move_file_with(&fs, "/p/m.jpg", "/p/n.jpg").unwrap();
+    assert_eq!(
+        fs.listing(),
+        vec![
+            ("/p/b.Xmp".into(), "title".into()),
+            ("/p/b.jpg".into(), "A".into()),
+            ("/p/n.jpg".into(), "M".into()),
+            ("/p/n.xmp".into(), "unlisted-mixed".into()),
+            ("/p/s.CR3".into(), "R".into()),
+            ("/p/s.cr3.xmp".into(), "lower-ext".into()),
+            ("/p/u.CR3".into(), "T".into()),
+            ("/p/u.CR3.xmp".into(), "exact-ext".into()),
+        ]
+    );
+
+    // DemotedAlone -> UncopiedAlone round-trip on a case-insensitive volume with `.Xmp` and `.XMP`.
+    for xmp_ext in ["Xmp", "XMP"] {
+        let stem = format!("/p/a.{xmp_ext}");
+        let copied = format!("/p/c.jpg.{xmp_ext}");
+        let fs = FakeFs::new(true, &[("/p/a.jpg", "J"), ("/p/a.tif", "S"), (&stem, "shared"), ("/p/c.dng", "R")]);
+        let before = fs.listing();
+        move_file_shared(&fs, "/p/a.jpg", "/p/c.jpg", StemShare::DemotedAlone).unwrap();
+        assert!(fs.listing().contains(&(copied, "shared".into())), "{:?}", fs.listing());
+        assert!(fs.listing().contains(&(stem, "shared".into())), "{:?}", fs.listing());
+        move_file_shared(&fs, "/p/c.jpg", "/p/a.jpg", StemShare::UncopiedAlone).unwrap();
+        assert_eq!(fs.listing(), before, "undo removes the copied .{xmp_ext} once without alias error");
     }
 }
