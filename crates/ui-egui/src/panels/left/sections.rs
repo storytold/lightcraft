@@ -363,7 +363,8 @@ fn header_button(app: &LightcraftApp, section: SidebarSection) -> Option<HeaderB
 /// scrolled sideways.
 fn header_button_rect(ui: &egui::Ui, header: Rect) -> Rect {
     let right = visible_right(ui).min(header.right());
-    Rect::from_min_max(pos2(right - 50.0, header.top()), pos2(right, header.bottom()))
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap.tight;
+    Rect::from_min_max(pos2(right - HEADER_BUTTON - gap, header.top()), pos2(right, header.bottom()))
 }
 
 /// Draw `button` at the end of `section`'s `header` and act on it.

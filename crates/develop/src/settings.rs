@@ -179,11 +179,15 @@ pub enum Process {
     /// V48, with the Sony ILCE-7CR's exposure offset on the default base curve, for its raws other than DNG
     /// (`lightcraft_pipeline::default_tone::camera_ev_later`, issue #523); V18 to V48 render them without one.
     V49,
-    /// V49, with a saturated colour whose brightest channel passes the display peak keeping its hue and more of its
+    /// V49, with global Blacks below 0 on a rendered (non-raw) source applied by V4's fitted Blacks operator after
+    /// the tone map, so it moves the black point, keeping hue (`lightcraft_pipeline::light_v3`, `docs/light-v3.md`,
+    /// issue #7268); V1 to V49 keep their Blacks.
+    V50,
+    /// V50, with a saturated colour whose brightest channel passes the display peak keeping its hue and more of its
     /// saturation, giving up at most 30% of its luminance in each of the tone step and the output map, instead of
     /// only being desaturated towards its luminance (#5368). Blues keep V48's hue; pale colours and Apple ProRAW's
     /// tone chain keep V48's maps.
-    /// Processes 50 and 51 are taken by open work and render as V49 in this build.
+    /// Process 51 names no process and renders as V50 in this build.
     V52,
 }
 
@@ -191,9 +195,8 @@ impl Process {
     /// Every process, oldest first (`ProcessVersion(9)` names none and renders as V8; 11 and 12 name none and
     /// render as V10; 20 and 21 name none and render as V19; 25 names none and renders as V24; 27 names none and
     /// renders as V26; 29 names none and renders as V28; 32 to 36 name none and render as V31; 38 to 40
-    /// name none and render as V37; 42 to 47 name none and render as V41; 50 and 51 name
-    /// none and render as V49).
-    pub const ALL: [Process; 28] = [
+    /// name none and render as V37; 42 to 47 name none and render as V41; 51 names none and renders as V50).
+    pub const ALL: [Process; 29] = [
         Process::V1,
         Process::V2,
         Process::V3,
@@ -221,6 +224,7 @@ impl Process {
         Process::V41,
         Process::V48,
         Process::V49,
+        Process::V50,
         Process::V52,
     ];
     pub const LATEST: Process = Process::V52;
@@ -254,6 +258,7 @@ impl Process {
             Process::V41 => ProcessVersion(41),
             Process::V48 => ProcessVersion(48),
             Process::V49 => ProcessVersion(49),
+            Process::V50 => ProcessVersion(50),
             Process::V52 => ProcessVersion(52),
         }
     }
@@ -1154,9 +1159,47 @@ impl ChannelMixer {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Effects {
+    #[serde(skip_serializing_if = "Glow::is_default")]
+    pub glow: Glow,
     pub texture: f64,
     pub clarity: f64,
     pub dehaze: f64,
+}
+
+/// Independent light-scattering styles; no generative model is used.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GlowStyle {
+    #[default]
+    Bloom,
+    Diffusion,
+    Halation,
+    Motion,
+    Streak,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Glow {
+    pub style: GlowStyle,
+    pub amount: f64,
+    pub range: f64,
+    pub spread: f64,
+    pub warmth: f64,
+    pub direction: f64,
+    pub softness: f64,
+}
+
+impl Glow {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl Default for Glow {
+    fn default() -> Self {
+        Self { style: GlowStyle::Bloom, amount: 0.0, range: 50.0, spread: 50.0, warmth: 0.0, direction: 0.0, softness: 50.0 }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

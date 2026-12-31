@@ -370,6 +370,17 @@ fn light_ops(d: vec3<f32>) -> vec3<f32> {
             p = vec3<f32>(light_channel(k, p.x), light_channel(k, p.y), light_channel(k, p.z));
         } else if (mode == 1u) {
             p = light_lum(k, p);
+        } else if (mode == 3u) {
+            // hue preserving: F of the largest and smallest channel, the middle one keeps its place between them
+            let hi = max(p.x, max(p.y, p.z));
+            let lo = min(p.x, min(p.y, p.z));
+            let fa = light_channel(k, hi);
+            let fb = light_channel(k, lo);
+            var o = vec3<f32>(fa);
+            if (hi > lo) {
+                o = vec3<f32>(fb) + vec3<f32>(fa - fb) * (p - vec3<f32>(lo)) / (hi - lo);
+            }
+            p = o;
         } else {
             let a = vec3<f32>(light_channel(k, p.x), light_channel(k, p.y), light_channel(k, p.z));
             let b = light_lum(k, p);

@@ -277,6 +277,11 @@ fn camera_tone_and_relative_wb() {
             check(&format!("V31 Blacks {blacks} {name}"), &dark, raw, &v31, &RenderRequest::fit(320, 240));
         }
     }
+    // process V50 (issue #7268): Blacks below 0 on a rendered source, after a tone map that keeps Contrast, on the
+    // same dark frame
+    let mut v50 = DevelopSettings { process: Process::V50.version(), ..DevelopSettings::default() };
+    (v50.light.blacks, v50.light.contrast, v50.light.whites) = (-60.0, 30.0, 45.0);
+    check("V50 Blacks -60 rendered", &dark, &SourceInfo::default(), &v50, &RenderRequest::fit(320, 240));
     // Apple ProRAW's profile tone curve in Lightroom's chain: per channel, hue-preserving
     let proraw = SourceInfo { proraw: Some(proraw_tone()), relative_wb: false, ..info.clone() };
     let mut lr = DevelopSettings { process: Process::V17.version(), ..s.clone() };
@@ -3274,6 +3279,29 @@ fn device_histogram_is_exact() {
     let r = lightcraft_gpu::render(&src, &raw, &s, &req, None).expect("gpu render");
     assert_eq!((r.image.width, r.image.height), (500, 400));
     assert_eq!(r.histogram, lightcraft_raster::Histogram::of_srgb8(&r.image), "window");
+}
+
+/// Glow has no GPU kernel (it runs on the CPU in both renderers): this guards the readback and upload
+/// around it, so a Glow edit still renders through the device and matches.
+#[test]
+fn glow_survives_the_gpu_readback() {
+    if !gpu() {
+        return;
+    }
+    use lightcraft_develop::GlowStyle;
+    let src = Arc::new(Rgb32f::from_fn(192, 128, |x, y| if (80..100).contains(&x) && (50..70).contains(&y) { [3.0, 2.0, 1.0] } else { [0.02; 3] }));
+    let info = SourceInfo::default();
+    for style in [GlowStyle::Bloom, GlowStyle::Diffusion, GlowStyle::Halation, GlowStyle::Motion, GlowStyle::Streak] {
+        let mut s = DevelopSettings::default();
+        s.effects.glow.style = style;
+        s.effects.glow.amount = 70.0;
+        s.effects.glow.spread = 80.0;
+        let req = RenderRequest::fit(192, 128);
+        let cpu = render(&src, &info, &s, &req).image;
+        let gpu = lightcraft_gpu::try_render(&src, &info, &s, &req, None).expect("Glow must render through the GPU path").image;
+        let (mean, max, _) = diff(&cpu, &gpu);
+        assert!(mean < MEAN_LSB && max <= MAX_LSB, "{style:?}: mean {mean}, max {max}");
+    }
 }
 
 /// A flat image exposes a shifted Bayer pattern even with the vignette disabled.
