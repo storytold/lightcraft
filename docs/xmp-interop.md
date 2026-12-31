@@ -251,6 +251,11 @@ write them, from sidecars and from XMP embedded in the file. Named faces become 
   one). The exception is a raw with a sidecar that has no `mwg-rs:Regions`: its boxes come from the file and the size
   its Exif states decides, and with no such size they are taken as written. A square photo or size looks the same both
   ways and is taken as written. Boxes follow LightCraft's own Rotate Left/Right and flips.
+  They also follow a file whose Exif orientation another application changed, once LightCraft finds it (Reload from
+  Disk, Locate Missing File, Find Missing Photos), when the photo's size as stored is the same. When it differs, the
+  pixels were turned upright too or it is an export, the photo looks as it did, and the boxes stay. A square photo, a
+  half turn or a mirror has the same size either way, and is taken for a changed orientation. When the orientation the
+  file had isn't known (a photo catalogued before LightCraft kept it), the boxes stay.
   The `regionFrame` setting (Settings ▸ Import ▸ Face regions in files are drawn on; `library.xmpPreferences`) decides
   this for boxes without a `mwg-rs:Rotation`. **Detect** (the default) is the shape-based rule above. **Stored** reads
   such boxes as drawn on the photo as stored, so they are turned by the orientation the photo is shown by for every

@@ -262,7 +262,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let mut meta = member.meta.clone();
         let turned = match &probed {
-            Some(info) => convert::adopt_orientation(&mut meta, member, info),
+            Some(info) => convert::follow_orientation(&mut meta, member, info),
             None => meta.file_orientation.take().is_some(),
         };
         if relink_recipe(&s.catalog, member, &mut meta, probed.as_ref()) || turned {
@@ -297,7 +297,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
             meta.lens_make = lens_make.to_string();
         }
         let recipe_changed = relink_recipe(&s.catalog, ph, &mut meta, Some(&info));
-        let turned = convert::adopt_orientation(&mut meta, ph, &info);
+        let turned = convert::follow_orientation(&mut meta, ph, &info);
         if facts_meta_changed || recipe_changed || turned {
             ops.push(Op::SetMeta { id, meta: Box::new(meta) });
         }
@@ -428,13 +428,14 @@ mod tests {
         let bytes = b"the newer photo's pixels";
         std::fs::write(dir.0.join("moved").join("DSC09354.png"), bytes).unwrap();
         let at = |sub: &str| dir.0.join(sub).join("DSC09354.png").to_string_lossy().into_owned();
-        let old = FindCandidate { id: PhotoId(1), path: at("2025"), size: 0, hash: None, captured: None };
+        let old = FindCandidate { id: PhotoId(1), path: at("2025"), size: 0, hash: None, captured: None, boxes_by: None };
         let new = FindCandidate {
             id: PhotoId(2),
             path: at("2026"),
             size: bytes.len() as u64,
             hash: Some(lightcraft_preview::hash_bytes(bytes).to_string()),
             captured: None,
+            boxes_by: None,
         };
         let plan =
             plan_find_missing(&FindSnapshot { library: 0, revision: 0, photos: vec![old, new] }, dir.0.join("moved").to_str().unwrap()).unwrap();
@@ -454,6 +455,9 @@ pub struct FindCandidate {
     pub hash: Option<String>,
     /// When the photo was taken, as the library knows it (from the file, or a Lightroom catalog).
     pub captured: Option<String>,
+    /// The orientation its file had, for a photo with boxes (faces) on it: a file that may not be the same is asked
+    /// for its own ([`FoundFile::orientation`]). `None` also when it isn't known.
+    pub boxes_by: Option<lightcraft_meta::Orientation>,
 }
 
 /// The photos and catalog revision at the start of one search. Even photos
@@ -485,6 +489,7 @@ pub fn find_candidates(s: &Session) -> FindSnapshot {
                 size: p.file_size,
                 hash: stored_hash(p).map(str::to_string),
                 captured: p.captured.clone(),
+                boxes_by: p.meta.file_orientation.filter(|_| !p.meta.regions.is_empty()),
             })
         })
         .collect();
@@ -526,6 +531,29 @@ pub struct FoundFile {
     pub verified: bool,
     // Only a pending worker match needs the value it actually checked.
     verified_hash: Option<String>,
+    /// The file's own orientation, read by the search for a photo with boxes on it when the content wasn't confirmed:
+    /// the file may have been turned in place since (rewriting its orientation leaves its size in bytes as it was).
+    pub orientation: Option<lightcraft_meta::Orientation>,
+    /// Its upright width and height, when `orientation` isn't the one the photo's file had.
+    pub dimensions: Option<(u32, u32)>,
+}
+
+impl FoundFile {
+    /// Read [`FoundFile::orientation`] for a photo whose boxes are upright by `was`. Whole files are read, so only
+    /// where the search runs.
+    fn read_orientation(&mut self, was: Option<lightcraft_meta::Orientation>) {
+        if self.verified || was.is_none() {
+            return;
+        }
+        let max = crate::read_file::MAX_MEDIA_BYTES;
+        let now = crate::files::orientations_of_file(&self.to, max).kept;
+        if now != was {
+            let info = crate::read_file::read_regular(&self.to, max).ok().and_then(|bytes| crate::files::probe_bytes(&self.to, &bytes).ok());
+            let Some(info) = info.filter(|info| info.upright_by == now) else { return };
+            self.dimensions = Some((info.width, info.height));
+        }
+        self.orientation = now;
+    }
 }
 
 /// A missing photo with several look-alike files (same name and size, no hash to tell them
@@ -565,6 +593,12 @@ impl FindPlan {
                 {
                     hit["verifiedHash"] = json!(hash);
                 }
+                if let Some(o) = f.orientation {
+                    hit["orientation"] = json!(o.to_exif());
+                }
+                if let Some((w, h)) = f.dimensions {
+                    (hit["width"], hit["height"]) = (json!(w), json!(h));
+                }
                 hit
             })
             .collect();
@@ -590,6 +624,7 @@ impl FindPlan {
                     Some("drive") => MatchBy::Drive,
                     _ => MatchBy::Name,
                 };
+                let number = |k: &str| f.get(k).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0);
                 Some(FoundFile {
                     id: PhotoId(f.get("id")?.as_u64()?),
                     from: str_param(f, "from")?.to_string(),
@@ -598,6 +633,11 @@ impl FindPlan {
                     // (not said: not known to be the same file)
                     verified: f.get("verified").and_then(Value::as_bool).unwrap_or(false),
                     verified_hash: str_param(f, "verifiedHash").map(str::to_owned),
+                    orientation: number("orientation")
+                        .and_then(|n| u16::try_from(n).ok())
+                        .filter(|n| *n <= 8)
+                        .map(lightcraft_meta::Orientation::from_exif),
+                    dimensions: number("width").zip(number("height")),
                 })
             })
             .collect();
@@ -736,14 +776,10 @@ pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::
         }
         let Some((path, by)) = hit else { continue };
         used.insert(path.clone());
-        plan.found.push(FoundFile {
-            id: c.id,
-            from: c.path.clone(),
-            to: path,
-            by,
-            verified,
-            verified_hash: if verified { c.hash.clone() } else { None },
-        });
+        let verified_hash = if verified { c.hash.clone() } else { None };
+        let mut found = FoundFile { id: c.id, from: c.path.clone(), to: path, by, verified, verified_hash, orientation: None, dimensions: None };
+        found.read_orientation(c.boxes_by);
+        plan.found.push(found);
     }
     plan.missing = lost.len() - plan.found.len();
     Ok(plan)
@@ -925,6 +961,10 @@ pub fn plan_other_drives(snapshot: &FindSnapshot, roots: &[String], verify_hash:
     // (a missing photo's own path, or a drive, may be a card reader with no card in it: no "No Disk" dialog)
     let found = lightcraft_sysmem::quiet_drive_errors(|| plan_other_drives_with(&snapshot.photos, roots, verify_hash, only, user.as_deref(), &io));
     (plan.found, plan.missing, plan.ambiguous) = (found.found, found.missing, found.ambiguous);
+    let boxes_by: HashMap<PhotoId, _> = snapshot.photos.iter().map(|c| (c.id, c.boxes_by)).collect();
+    for f in &mut plan.found {
+        f.read_orientation(boxes_by.get(&f.id).copied().flatten());
+    }
     plan
 }
 
@@ -992,7 +1032,16 @@ pub fn plan_other_drives_with(
             // (a hash read and confirmed is the content's proof: kept, like a folder search's, should the library
             // change before the relink)
             let verified_hash = if hashed { c.hash.clone() } else { None };
-            plan.found.push(FoundFile { id: c.id, from: c.path.clone(), to, by: MatchBy::Drive, verified: hashed, verified_hash });
+            plan.found.push(FoundFile {
+                id: c.id,
+                from: c.path.clone(),
+                to,
+                by: MatchBy::Drive,
+                verified: hashed,
+                verified_hash,
+                orientation: None,
+                dimensions: None,
+            });
         }
     }
     plan.missing = lost.len() - plan.found.len();
@@ -1098,14 +1147,39 @@ fn commit_find(s: &mut Session, plan: FindPlan, verify_recipes: bool) -> Result<
         let mut ops: Vec<Op> = Vec::new();
         for f in &found {
             ops.push(relink_op(f.id, &f.to));
+            let Some(ph) = s.catalog.photo(f.id) else { continue };
+            let mut meta = ph.meta.clone();
             // A submitted plan's verified flag is only a planning hint, not proof of current contents.
             // The Info panel reads invalidated recipes on its worker, and undo restores them.
             // A DNG a conversion wrote has no MakerNote to read the recipe back from: that one is kept.
-            if (!verify_recipes || !f.verified)
-                && let Some(ph) = s.catalog.photo(f.id)
-                && !convert::converted_dng(&s.catalog, ph)
-            {
-                ops.extend(crate::cmd::convert::forget_file_facts_op(ph));
+            if (!verify_recipes || !f.verified) && !convert::converted_dng(&s.catalog, ph) {
+                convert::forget_file_facts(&mut meta);
+            }
+            if f.verified && f.verified_hash.is_some() && f.verified_hash.as_deref() == stored_hash(ph) {
+                // The search read the bytes the photo was catalogued from. Their orientation is kept, or a Reload from
+                // Disk after the file is turned later couldn't tell how to turn the boxes.
+                meta.file_orientation = ph.meta.file_orientation;
+            } else if let Some(now) = f.orientation {
+                let size = f.dimensions.unwrap_or((ph.width, ph.height));
+                if let Some(turn) = convert::file_turn(ph, Some(now), size) {
+                    turn.apply(&mut meta);
+                }
+                meta.file_orientation = Some(now);
+                if size != (ph.width, ph.height) {
+                    // (the rest of what is stored of the content stays, for a Reload from Disk to find changed)
+                    ops.push(Op::SetContent {
+                        id: f.id,
+                        width: size.0,
+                        height: size.1,
+                        file_size: ph.file_size,
+                        content_hash: ph.content_hash.clone(),
+                        preview_only: ph.preview_only.clone(),
+                        preview_checked: ph.preview_checked.clone(),
+                    });
+                }
+            }
+            if meta != ph.meta {
+                ops.push(Op::SetMeta { id: f.id, meta: Box::new(meta) });
             }
         }
         // a file found by name and size alone is not known to be the one a lens lookup remembered finding nothing
@@ -1168,7 +1242,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Find Missing Photos",
             [],
             None,
-            "{folder} — relink every missing photo whose file is somewhere in the folder: same name and size (and content, when the library knows its hash), or — renamed — same size and content; or {found, missing, ambiguous} — relink what a search already found (the app searches on a worker thread; photos relinked meanwhile and files now in use are skipped) → {found: [{id, from, to, by: name|content, verified: the content hash matched}], missing, ambiguous: [{id, from, candidates}] (several same-name candidates and no hash to tell them apart: skipped)}",
+            "{folder} — relink every missing photo whose file is somewhere in the folder: same name and size (and content, when the library knows its hash), or — renamed — same size and content; or {found, missing, ambiguous} — relink what a search already found (the app searches on a worker thread; photos relinked meanwhile and files now in use are skipped) → {found: [{id, from, to, by: name|content, verified: the content hash matched, orientation?, width?, height?: the file's, read for a photo with face boxes when it didn't}], missing, ambiguous: [{id, from, candidates}] (several same-name candidates and no hash to tell them apart: skipped)}",
             always,
             find_missing
         ),
@@ -1226,7 +1300,14 @@ mod drive_tests {
     }
 
     fn photo(id: u64, path: &str, size: u64, captured: Option<&str>, hash: Option<&str>) -> FindCandidate {
-        FindCandidate { id: PhotoId(id), path: path.into(), size, hash: hash.map(str::to_string), captured: captured.map(str::to_string) }
+        FindCandidate {
+            id: PhotoId(id),
+            path: path.into(),
+            size,
+            hash: hash.map(str::to_string),
+            captured: captured.map(str::to_string),
+            boxes_by: None,
+        }
     }
 
     #[test]
@@ -1401,6 +1482,8 @@ mod drive_tests {
                 by: MatchBy::Drive,
                 verified: false,
                 verified_hash: None,
+                orientation: None,
+                dimensions: None,
             }],
             missing: 2,
             ambiguous: Vec::new(),

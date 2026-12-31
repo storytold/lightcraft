@@ -1373,6 +1373,19 @@ struct InFile {
 fn moved_regions(was: &Photo, now: &Photo, before: Option<&[lightcraft_meta::Region]>) -> Vec<(lightcraft_meta::Rect, lightcraft_meta::Rect)> {
     let mut moves = was.meta.regions_moved.clone();
     let (a, b) = (&was.meta.regions, &now.meta.regions);
+    // the photo's file was turned, and every box with it (or that undone or redone): the sidecar has them where they were
+    let same_but_place = |(a, b): (&lightcraft_meta::Region, &lightcraft_meta::Region)| (&a.kind, &a.name) == (&b.kind, &b.name);
+    if was.meta.file_orientation != now.meta.file_orientation && a.len() == b.len() && a.iter().zip(b).all(same_but_place) {
+        moves.retain(|(_, at)| !a.iter().any(|r| r.rect == *at));
+        for (from, to) in a.iter().zip(b) {
+            let first = was.meta.regions_moved.iter().find(|(_, at)| *at == from.rect).map(|(first, _)| *first);
+            let unmoved = || before.is_some_and(|b| b.iter().any(|r| r.rect == from.rect)).then_some(from.rect);
+            if let Some(first) = first.or_else(unmoved).filter(|first| *first != to.rect) {
+                moves.push((first, to.rect));
+            }
+        }
+        return moves;
+    }
     let mut changed = a.iter().zip(b).filter(|(a, b)| a != b);
     // one region of the list with another box, the others as they were: a move, or its undo or redo
     if a.len() == b.len()

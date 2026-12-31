@@ -795,7 +795,7 @@ fn fill_missing_meta_for(
     }
     if refresh_recipe {
         adopt_fuji_recipe(&mut m, src, generated_dng);
-        adopt_orientation(&mut m, ph, info);
+        follow_orientation(&mut m, ph, info);
     }
     let mut ops = Vec::new();
     if m != before {
@@ -818,6 +818,46 @@ pub(crate) fn adopt_orientation(meta: &mut lightcraft_catalog::Meta, ph: &lightc
     }
     meta.file_orientation = info.upright_by;
     true
+}
+
+/// [`adopt_orientation`] for a file that changed on disk, or another one chosen for the photo: when it is turned
+/// another way than the photo's was ([`file_turn`]), the boxes on the photo turn with it (#4993). A conversion writes
+/// the photo as it is shown, so its boxes stay and it only adopts.
+pub(crate) fn follow_orientation(meta: &mut lightcraft_catalog::Meta, ph: &lightcraft_catalog::Photo, info: &crate::media::ProbeInfo) -> bool {
+    let turn = file_turn(ph, info.upright_by, (info.width, info.height));
+    let adopted = adopt_orientation(meta, ph, info);
+    if adopted && let Some(turn) = turn {
+        turn.apply(meta);
+    }
+    adopted
+}
+
+/// How the upright photo turns when only its file's orientation changes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FileTurn {
+    was: lightcraft_meta::Orientation,
+    now: lightcraft_meta::Orientation,
+}
+
+impl FileTurn {
+    /// Turn the boxes on the photo, which are on it upright, to stay on what they were drawn on.
+    pub(crate) fn apply(self, meta: &mut lightcraft_catalog::Meta) {
+        for r in &mut meta.regions {
+            r.rect = self.now.map_norm_rect(self.was.inverse().map_norm_rect(r.rect));
+        }
+    }
+}
+
+/// The turn from the file `ph` was catalogued from to one with orientation `now` that is `size` upright. `None` when
+/// they are turned the same way, or `ph`'s orientation or size isn't known. Also when the size as stored differs: then
+/// the pixels were changed too, by an application that turned them upright and reset the orientation, or an export,
+/// and the photo still looks the way it did. (Such a file with the old stored size, a square photo or a half turn,
+/// can't be told from one whose orientation alone was changed.)
+pub(crate) fn file_turn(ph: &lightcraft_catalog::Photo, now: Option<lightcraft_meta::Orientation>, size: (u32, u32)) -> Option<FileTurn> {
+    let (was, now) = (ph.meta.file_orientation?, now?);
+    let stored = |o: lightcraft_meta::Orientation, (w, h): (u32, u32)| if o.swaps_axes() { (h, w) } else { (w, h) };
+    let same_pixels = ph.width > 0 && ph.height > 0 && stored(was, (ph.width, ph.height)) == stored(now, size);
+    (was != now && same_pixels).then_some(FileTurn { was, now })
 }
 
 /// Drop what is stored of the photo's file ([`forget_file_facts`]). The photo now points at a file that was not
@@ -993,7 +1033,7 @@ pub(crate) fn reload_ops(
             let mut meta = c.meta.clone();
             let shutter = repair_legacy_shutter(&mut meta, &info.meta);
             let recipe = adopt_fuji_recipe(&mut meta, &info.meta, generated);
-            let turned = adopt_orientation(&mut meta, c, info);
+            let turned = follow_orientation(&mut meta, c, info);
             (shutter || recipe || turned).then(|| Op::SetMeta { id: c.id, meta: Box::new(meta) }).into_iter().collect()
         };
         let camera = metadata

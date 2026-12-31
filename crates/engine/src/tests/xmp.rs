@@ -4871,7 +4871,8 @@ fn faces_are_written_for_the_file_reload_finds() {
     s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
     let x = std::fs::read_to_string(src.join("t.xmp")).unwrap();
     assert!(x.contains("<mwg-rs:Rotation>1.57080<"), "the turn of the file that is there now: {x}");
-    // the same picture with its pixels turned upright, which has no turn left
+    // the same picture with its pixels turned upright, which has no turn left (the box turned half way round with the
+    // file above, and stays where it is with this one)
     let img = lightcraft_raster::Rgba8::from_fn(24, 32, |x, y| [(x * 7) as u8, (y * 5) as u8, 90, 255]);
     let exif =
         lightcraft_meta::write_exif(&lightcraft_meta::Metadata { orientation: Some(lightcraft_meta::Orientation::Normal), ..Default::default() });
@@ -4882,7 +4883,7 @@ fn faces_are_written_for_the_file_reload_finds() {
     s.execute("faces.setName", &json!({"id": id.0, "index": 0, "name": "Bea"})).unwrap();
     s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
     let x = std::fs::read_to_string(src.join("t.xmp")).unwrap();
-    assert!(x.contains("<stArea:x>0.200000<") && x.contains("<stArea:y>0.400000<") && x.contains("Bea"), "on the upright photo: {x}");
+    assert!(x.contains("<stArea:x>0.800000<") && x.contains("<stArea:y>0.600000<") && x.contains("Bea"), "on the upright photo: {x}");
     let _ = std::fs::remove_dir_all(&src);
 }
 
@@ -4903,5 +4904,189 @@ fn a_file_relinked_without_a_probe_gives_no_orientation() {
     s.media.file_probe = None;
     s.execute("photo.relink", &json!({"id": id.0, "path": file.to_string_lossy()})).unwrap();
     assert_eq!(kept(&s), [None; 2], "a save reads it from the file that is there now");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// `src/t.jpg` in a library: 32 × 24 as stored, turned a quarter clockwise by its Exif orientation (6), with these
+/// face boxes on the upright photo.
+fn turned_photo_with_faces(src: &Path, faces: &[(&str, [f64; 4])]) -> (Session, PhotoId) {
+    let file = src.join("t.jpg");
+    write_turned_jpeg(&file, None);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+    let face = |(name, [x0, y0, x1, y1]): &(&str, [f64; 4])| lightcraft_meta::Region {
+        rect: lightcraft_meta::Rect { x0: *x0, y0: *y0, x1: *x1, y1: *y1 },
+        kind: lightcraft_meta::RegionKind::Face,
+        name: (!name.is_empty()).then(|| name.to_string()),
+        description: None,
+    };
+    meta.regions = faces.iter().map(face).collect();
+    s.commit("Faces", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    (s, id)
+}
+
+/// Ann's box in [`turned_photo_with_faces`], and where it is once the file states orientation 1: a quarter turn back.
+const ANN: [f64; 4] = [0.6, 0.1, 0.8, 0.3];
+const ANN_AS_STORED: [f64; 4] = [0.1, 0.2, 0.3, 0.4];
+
+/// Whether `id`'s boxes are at `want`, to the six decimals a sidecar keeps.
+fn boxes_at(s: &Session, id: PhotoId, want: &[[f64; 4]]) -> bool {
+    let got = &s.catalog.photo(id).unwrap().meta.regions;
+    let at = |r: &lightcraft_meta::Rect, want: &[f64; 4]| [r.x0, r.y0, r.x1, r.y1].iter().zip(want).all(|(g, w)| (g - w).abs() < 2e-6);
+    got.len() == want.len() && got.iter().zip(want).all(|(r, w)| at(&r.rect, w))
+}
+
+/// The picture [`write_turned_jpeg`]'s file shows, `w` × `h`, as an application writes it that turns the pixels upright
+/// and resets the orientation (24 × 32), or as an export of another size.
+fn write_baked_jpeg(path: &Path, w: usize, h: usize) {
+    let img = lightcraft_raster::Rgba8::from_fn(w, h, |x, y| [(y * 3) as u8, (x * 4) as u8, 90, 255]);
+    let exif =
+        lightcraft_meta::write_exif(&lightcraft_meta::Metadata { orientation: Some(lightcraft_meta::Orientation::Normal), ..Default::default() });
+    let meta = lightcraft_codecs::EncodeMeta { exif: Some(&exif), ..Default::default() };
+    let bytes = lightcraft_codecs::encode_jpeg(&lightcraft_codecs::EncodeImage::rgba8(&img), 90, Default::default(), &meta).unwrap();
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// Issue #4993: another application turns a file by its Exif orientation alone (6 back to 1). Reload from Disk turns
+/// the boxes with the photo, on a virtual copy of the same file too, once, and Undo turns them back.
+#[test]
+fn reload_turns_face_boxes_when_only_the_files_orientation_changed() {
+    let src = temp_dir("reload-turn");
+    let (mut s, id) = turned_photo_with_faces(&src, &[("Ann", ANN), ("", [0.1, 0.5, 0.3, 0.9])]);
+    let copy = PhotoId(s.execute("photo.virtualCopy", &json!({"id": id.0})).unwrap()["ids"][0].as_u64().unwrap());
+    let before = s.catalog.photo(id).unwrap().meta.regions.clone();
+
+    write_oriented_jpeg(&src.join("t.jpg"), lightcraft_meta::Orientation::Normal, None);
+    s.execute("photo.reload", &json!({"ids": [id.0]})).unwrap();
+    let turned = [ANN_AS_STORED, [0.5, 0.7, 0.9, 0.9]];
+    for id in [id, copy] {
+        let p = s.catalog.photo(id).unwrap();
+        assert_eq!(((p.width, p.height), p.meta.file_orientation), ((32, 24), Some(lightcraft_meta::Orientation::Normal)));
+        assert!(boxes_at(&s, id, &turned), "{:?}", p.meta.regions);
+    }
+    s.execute("photo.reload", &json!({"ids": [id.0]})).unwrap();
+    assert!(boxes_at(&s, id, &turned), "an unchanged file turns nothing");
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().meta.regions, before);
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A file whose pixels were turned upright, with its orientation reset, shows the same photo: Reload from Disk leaves
+/// the boxes, and takes the new orientation.
+#[test]
+fn reload_leaves_face_boxes_when_the_pixels_were_turned() {
+    let src = temp_dir("reload-baked");
+    let (mut s, id) = turned_photo_with_faces(&src, &[("Ann", ANN)]);
+    write_baked_jpeg(&src.join("t.jpg"), 24, 32);
+    s.execute("photo.reload", &json!({"ids": [id.0]})).unwrap();
+    let p = s.catalog.photo(id).unwrap();
+    assert_eq!(((p.width, p.height), p.meta.file_orientation), ((24, 32), Some(lightcraft_meta::Orientation::Normal)));
+    assert!(boxes_at(&s, id, &[ANN]), "{:?}", p.meta.regions);
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// Locate Photo: a file with the same pixels turned another way turns the boxes, and a sidecar saved right after reads
+/// back with them there. An export of the photo, upright and of another size, leaves them.
+#[test]
+fn relink_turns_face_boxes_only_for_the_same_pixels() {
+    let src = temp_dir("relink-turn");
+    let (mut s, id) = turned_photo_with_faces(&src, &[("Ann", ANN)]);
+    let export = src.join("export.jpg");
+    write_baked_jpeg(&export, 48, 64);
+    s.execute("photo.relink", &json!({"id": id.0, "path": export.to_string_lossy()})).unwrap();
+    assert!(boxes_at(&s, id, &[ANN]), "an export: {:?}", s.catalog.photo(id).unwrap().meta.regions);
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    let other = src.join("u.jpg");
+    write_oriented_jpeg(&other, lightcraft_meta::Orientation::Normal, None);
+    s.execute("photo.relink", &json!({"id": id.0, "path": other.to_string_lossy()})).unwrap();
+    assert!(boxes_at(&s, id, &[ANN_AS_STORED]), "turned: {:?}", s.catalog.photo(id).unwrap().meta.regions);
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    assert!(boxes_at(&s, id, &[ANN_AS_STORED]), "read back: {:?}", s.catalog.photo(id).unwrap().meta.regions);
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A sidecar written before the file was turned has the boxes where they were. The next save moves each there, one
+/// moved by hand before the turn and an unnamed one included: none is doubled, dropped or put back.
+#[test]
+fn a_save_after_the_file_was_turned_moves_the_sidecars_face_boxes() {
+    let src = temp_dir("turn-save");
+    let (mut s, id) = turned_photo_with_faces(&src, &[("Ann", ANN), ("", [0.1, 0.5, 0.3, 0.9]), ("Bea", [0.1, 0.1, 0.2, 0.2])]);
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    // another application's own field on the unnamed face
+    let sidecar = src.join("t.xmp");
+    let x = std::fs::read_to_string(&sidecar).unwrap();
+    let mut entries: Vec<String> = x.split("<mwg-rs:Type>Face</mwg-rs:Type>").map(str::to_owned).collect();
+    assert_eq!(entries.len(), 4, "{x}");
+    entries[2].insert_str(0, "<digiKam:Kept xmlns:digiKam=\"http://www.digikam.org/ns/1.0/\">yes</digiKam:Kept>");
+    std::fs::write(&sidecar, entries.join("<mwg-rs:Type>Face</mwg-rs:Type>")).unwrap();
+
+    let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+    meta.regions[2].rect = lightcraft_meta::Rect { x0: 0.6, y0: 0.6, x1: 0.8, y1: 0.8 };
+    s.commit("Move", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    write_oriented_jpeg(&src.join("t.jpg"), lightcraft_meta::Orientation::Normal, None);
+    s.execute("photo.reload", &json!({"ids": [id.0]})).unwrap();
+    let turned = [ANN_AS_STORED, [0.5, 0.7, 0.9, 0.9], [0.6, 0.2, 0.8, 0.4]];
+    assert!(boxes_at(&s, id, &turned), "{:?}", s.catalog.photo(id).unwrap().meta.regions);
+
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    let x = std::fs::read_to_string(&sidecar).unwrap();
+    assert_eq!(x.matches(">yes</digiKam:Kept>").count(), 1, "{x}");
+    s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    assert!(boxes_at(&s, id, &turned), "read back: {:?}", s.catalog.photo(id).unwrap().meta.regions);
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// Find Missing Photos takes a file whose content changed by its name and size alone. One turned in place meanwhile
+/// (its size in bytes stays) turns the photo and its boxes, in the one undo step, and a Reload doesn't turn them again.
+#[test]
+fn find_missing_turns_face_boxes_with_a_file_turned_in_place() {
+    let src = temp_dir("find-missing-turn");
+    let (mut s, id) = turned_photo_with_faces(&src, &[("Ann", ANN)]);
+    let (old, new) = (src.join("t.jpg"), src.join("moved").join("t.jpg"));
+    let before = s.catalog.photo(id).unwrap().clone();
+    let size = std::fs::metadata(&old).unwrap().len();
+    std::fs::remove_file(&old).unwrap();
+    std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+    write_oriented_jpeg(&new, lightcraft_meta::Orientation::Normal, None);
+    assert_eq!(std::fs::metadata(&new).unwrap().len(), size, "only the orientation differs");
+
+    // as the app does it: the result of the search on its worker goes in as JSON
+    let plan = crate::cmd::missing::plan_find_missing(&crate::cmd::missing::find_candidates(&s), &src.to_string_lossy()).unwrap();
+    s.execute("library.findMissing", &plan.to_json()).unwrap();
+    let p = s.catalog.photo(id).unwrap();
+    assert_eq!(p.source, lightcraft_catalog::Source::File { path: new.to_string_lossy().into() });
+    assert_eq!((p.width, p.height), (before.height, before.width), "the photo turns");
+    assert!(boxes_at(&s, id, &[ANN_AS_STORED]), "{:?}", p.meta.regions);
+
+    s.execute("photo.reload", &json!({"ids": [id.0]})).unwrap();
+    assert!(boxes_at(&s, id, &[ANN_AS_STORED]), "reloaded: {:?}", s.catalog.photo(id).unwrap().meta.regions);
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let p = s.catalog.photo(id).unwrap();
+    assert_eq!((&p.source, &p.meta.regions, p.width), (&before.source, &before.meta.regions, before.width));
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A photo Find Missing Photos found by its content keeps its file's orientation, so its boxes still turn when the file
+/// is turned after that.
+#[test]
+fn a_photo_found_by_its_content_turns_with_its_file_later() {
+    let src = temp_dir("find-missing-keep");
+    let (mut s, id) = turned_photo_with_faces(&src, &[("Ann", ANN)]);
+    let new = src.join("moved").join("t.jpg");
+    std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+    std::fs::rename(src.join("t.jpg"), &new).unwrap();
+    let plan = crate::cmd::missing::plan_find_missing(&crate::cmd::missing::find_candidates(&s), &src.to_string_lossy()).unwrap();
+    s.execute("library.findMissing", &plan.to_json()).unwrap();
+    assert!(boxes_at(&s, id, &[ANN]));
+
+    write_oriented_jpeg(&new, lightcraft_meta::Orientation::Normal, None);
+    s.execute("photo.reload", &json!({"ids": [id.0]})).unwrap();
+    assert!(boxes_at(&s, id, &[ANN_AS_STORED]), "{:?}", s.catalog.photo(id).unwrap().meta.regions);
     let _ = std::fs::remove_dir_all(&src);
 }
