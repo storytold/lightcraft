@@ -197,6 +197,23 @@ fn the_picks_count_follows_a_rename_that_ends_a_pair() {
     assert_eq!(app.caches.counts(&app.session.catalog).picks, paired + 1);
 }
 
+/// A pair grouped by hand is one by its files' dates, so moving the raw's date parts the two: the picked JPEG under it
+/// counts among the Picks from then on, and no more once that is undone.
+#[test]
+fn the_picks_count_follows_a_date_that_ends_a_pair() {
+    let (mut h, raw, jpg, _dir) = with_pair("picks-date");
+    let app = &mut h.app;
+    app.session.catalog.apply(Op::SetFlag { id: raw, flag: lightcraft_catalog::Flag::None }).unwrap();
+    app.session.catalog.apply(Op::SetFlag { id: jpg, flag: lightcraft_catalog::Flag::Pick }).unwrap();
+    app.run("stack.group", json!({"ids": [raw.0, jpg.0], "top": raw.0})).unwrap();
+    app.run("stack.collapseAll", json!({})).unwrap();
+    let paired = app.caches.counts(&app.session.catalog).picks;
+    app.run("photo.setCaptureTime", json!({"ids": [raw.0], "shift": 3600})).unwrap();
+    assert_eq!(app.caches.counts(&app.session.catalog).picks, paired + 1);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(app.caches.counts(&app.session.catalog).picks, paired);
+}
+
 /// The raws are read off the window's thread: the command answers at once, under a row that can stop, and nothing goes
 /// before the reading is done. Its Redo reads them the same way.
 #[test]
