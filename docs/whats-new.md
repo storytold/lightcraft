@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### A converted negative keeps its highlights for the Edit panel
+- Tones that Convert Negative puts above white are no longer lost: lowering Exposure or Highlights in Edit brings them
+  back. They roll off softly into white, and an HDR edit shows them as highlights.
+- Dynamic Range is worked out from each scan until you move it. It was 3 stops for every scan, which flattened most.
+- Standard has a new tone profile, Film, which keeps the film's own contrast. Lab Standard is still in the Tone menu.
+- Backlit photos start darker than before. Exposure in Edit lifts them.
+- This is process V53. Photos converted before keep their look until you choose Update to Current Process.
+
+### Convert Negative keeps the scene's color by default
+- A new conversion makes only the film's black and white points neutral (Measure: Scene Color in Advanced). Before, it
+  also made each picture average gray, which gave night, flash and one-color scenes a cast. Neutral is still there
+  under Measure.
+- Photos you already converted keep the look they have, and so do presets and sidecars that hold a conversion with its
+  measurement. To give such a photo the new default, choose Scene Color under Measure.
+- A preset that has Convert Negative but not Negative Measurement leaves the balance to the photo. On a photo you never
+  converted, the scan is now measured with Scene Color. A paste and an import measure at once. Applying such a preset
+  doesn't: the photo converts from the film preset's levels until you choose Measure Again.
+
 ### Fewer photos of plain sky open dark and grey
 - A raw that shows almost nothing but an even sky (or another nearly uniform surface) could open darker and greyer
   than the shots around it, because there was too little contrast to learn the camera's look from. LightCraft now
@@ -41,6 +59,15 @@
   whose photos are missing.
   The catalog format is now version 41 (`FolderRecord.made`). Once this version has opened a library, older versions
   refuse it, as with every format change.
+
+### Photos edited in 0.23 look as they did there
+- 0.24.0 rendered photos edited in 0.23.0 with a newer Color Mixer, Color Grading, Highlights and Shadows, so their
+  colours changed without an edit (a green cast in one report). They now look as they did in 0.23.0 (#7576).
+- This covers every photo whose saved settings use process 18 or 19. A photo imported in 0.23.0 has them, so one that you
+  adjusted in 0.24.0, also for the first time, changes too; **Photo ▸ Update to Current Process** gives it the newer tools.
+  Photos on 0.24.0's own process 28 are not affected.
+- One exception: a DNG with another raw converter's edits saved inside it can look different in its base contrast. Both
+  versions took that from a preview which already showed the edits, so they counted twice (#6762).
 
 ### Print and contact sheets follow the grid's order
 - Print… and Contact Sheet PDF… placed the selected photos in the order you had clicked them, so a Shift+click upwards
@@ -173,6 +200,12 @@
   Vertical and Full.
 - Guided Upright doesn't come across yet (Lightroom's guides aren't read), and the import report says so. The
   report no longer lists Lightroom's Upright analysis fields as adjustments that weren't imported.
+
+### Export shows the file size before you export
+- The Export dialog says how large the export will be, next to the number of photos, in every format. For one photo it is the size the file will have with the
+  settings chosen. For several, up to eight spread through them are exported in memory and the rest projected from those. It is worked out in the background a moment after
+  the settings change, and nothing is written. When the first photo has AI Denoise or AI Defringe on and it hasn't run yet,
+  the dialog says to open that photo.
 
 ### Export with Previous tells automation how it went
 - In the desktop app, a control or MCP client that runs Export with Previous to a saved folder now gets its answer
@@ -637,6 +670,20 @@
 - With Auto Sync on, choosing the **Original** crop aspect on an uncropped 6048 × 4024 photo no longer resets the crops
   of the other selected photos, and the photo itself no longer counts as cropped. A few other sizes had the same
   rounding, such as 7728 × 5152 with 3 × 2 (issue #7398).
+
+### Hide photos until you restart
+- **Photo ▸ Hide Until Restart** (also in the grid's right-click menu) takes the selected photos out of the grid, the
+  filmstrip and the map while you cull, without rejecting, rating or removing them. A collapsed stack goes whole. A
+  chip above the grid and the label on the photo in Detail say how many the current view would show. Click the chip's × or
+  the label, or choose **View ▸ Show Hidden Photos**, to have all hidden photos back. With filters on, a click
+  on the label in Detail clears those too. If it named only filters, because they leave the hidden photos out as well,
+  click it again once it counts them. Nothing is saved: hidden photos also return when LightCraft restarts or opens
+  another library (issue #7338).
+- Automation: `photo.hide`, `library.showHidden` and `library.hidden`; `library.state` says `hiddenInView`. In Compare
+  and Survey `library.select` refuses a hidden photo.
+- Hiding or deleting the photo whose mask or retouching spot is chosen no longer leaves that choice on the next photo,
+  where Delete could take away a mask of its own.
+- **Remove GPS Coordinates** moved to **Photo ▸ Metadata**, beside Copy and Paste Coordinates.
 
 ### A virtual copy relinked to another file keeps its own Upright correction
 - Paste, Sync, Paste from Previous and Auto Sync no longer give a virtual copy that was relinked to another file the

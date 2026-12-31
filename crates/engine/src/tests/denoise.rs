@@ -991,6 +991,86 @@ fn an_export_makes_its_picture_when_the_queue_has_not_and_never_comes_out_withou
     let _ = std::fs::remove_dir_all(&x.dir);
 }
 
+/// The size in the Export dialog is worked out without being asked for, so it never denoises a photo: it waits for the picture.
+#[test]
+fn a_size_estimate_makes_no_denoised_picture() {
+    let mut x = setup("size-estimate", true);
+    let id = photo(&x.s);
+    let o = ExportOptions::default();
+    set_amount(&mut x.s, 100.0);
+    let mut job = crate::export::prepare_size_estimate(&mut x.s, &[id], &o).unwrap();
+    assert_eq!(job.run(&Default::default(), |_| ()), Err(crate::export::NOT_DENOISED.to_string()));
+    assert_eq!(x.runs.load(Ordering::Relaxed), 0);
+    let file = export_photo(&mut x.s, id, &o, 1).unwrap();
+    let size = crate::export::prepare_size_estimate(&mut x.s, &[id], &o).unwrap().run(&Default::default(), |_| ()).unwrap().unwrap();
+    assert_eq!(size.bytes, file.bytes.len() as u64, "made by the export, the picture is used");
+    // a damaged picture is not made again for a size, nor one that goes before the estimate runs
+    let mut job = crate::export::prepare_size_estimate(&mut x.s, &[id], &o).unwrap();
+    let runs = x.runs.load(Ordering::Relaxed);
+    for file in std::fs::read_dir(x.dir.join("library").join("denoise")).unwrap().flatten() {
+        std::fs::write(file.path(), b"damaged").unwrap();
+    }
+    assert!(job.run(&Default::default(), |_| ()).is_err());
+    assert!(crate::export::prepare_size_estimate(&mut x.s, &[id], &o).unwrap().run(&Default::default(), |_| ()).is_err());
+    assert_eq!(x.runs.load(Ordering::Relaxed), runs);
+    x.s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+/// The dialog sets the estimate up on the UI thread, so a picture on disk is left for the worker to open.
+#[test]
+fn a_size_estimate_is_set_up_without_opening_the_picture() {
+    let mut x = setup("size-estimate-disk", true);
+    let id = photo(&x.s);
+    let o = ExportOptions::default();
+    set_amount(&mut x.s, 100.0);
+    let file = export_photo(&mut x.s, id, &o, 1).unwrap();
+    // as if another session had made it
+    x.s.media.denoise.remove(id);
+    let mut job = crate::export::prepare_size_estimate(&mut x.s, &[id], &o).unwrap();
+    assert!(x.s.media.denoise.spec(id).is_none(), "the picture was looked at while setting up");
+    let size = job.run(&Default::default(), |_| ()).unwrap().unwrap();
+    assert_eq!(size.bytes, file.bytes.len() as u64);
+    x.s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+/// A photo the export refuses has no file, so the others don't stand for it.
+#[test]
+fn a_batch_with_a_photo_the_export_refuses_has_no_size() {
+    let mut x = setup("size-refused", false);
+    let raw = photo(&x.s);
+    let jpeg = x.dir.join("originals").join("plain.jpg");
+    std::fs::write(&jpeg, export_photo(&mut x.s, raw, &ExportOptions::default(), 1).unwrap().bytes).unwrap();
+    x.s.execute("library.import", &json!({"paths": [jpeg.to_string_lossy()]})).unwrap();
+    let jpeg = x.s.catalog.photos().map(|p| p.id).find(|id| *id != raw).unwrap();
+    let o = ExportOptions { format: crate::export::ExportFormat::Dng, ..Default::default() };
+    for ids in [[raw, jpeg], [jpeg, raw]] {
+        let size = crate::export::prepare_size_estimate(&mut x.s, &ids, &o).and_then(|mut job| job.run(&Default::default(), |_| ()));
+        assert!(size.is_err(), "{ids:?}: {size:?}");
+    }
+    x.s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+/// Denoise leaves a raw that isn't a Bayer mosaic alone: its export is plain, so it has a size.
+#[test]
+fn a_file_denoise_does_not_apply_to_has_a_size() {
+    let mut raw = lightcraft_raw::decode(&ramp_dng(192, 160, "RGGB")).unwrap();
+    let lightcraft_raw::RawData::U16(mosaic) = &raw.data else { panic!("16-bit samples") };
+    raw.data = lightcraft_raw::RawData::U16(mosaic.iter().flat_map(|v| [*v; 3]).collect());
+    (raw.cpp, raw.cfa) = (3, None);
+    let mut x = setup_with("size-linear", true, lightcraft_raw::write_dng(&raw, &Default::default()).unwrap());
+    let id = photo(&x.s);
+    let o = ExportOptions::default();
+    set_amount(&mut x.s, 100.0);
+    let file = export_photo(&mut x.s, id, &o, 1).unwrap();
+    let size = crate::export::prepare_size_estimate(&mut x.s, &[id], &o).unwrap().run(&Default::default(), |_| ()).unwrap().unwrap();
+    assert_eq!((size.bytes, x.runs.load(Ordering::Relaxed)), (file.bytes.len() as u64, 0));
+    x.s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
 #[test]
 fn a_model_that_fails_fails_the_export_and_is_not_retried_by_the_queue() {
     let mut x = setup("fails", true);
@@ -2268,4 +2348,23 @@ fn a_linear_model_does_not_see_the_xtrans_hot_pixels_remove_hot_pixels_replaces(
         assert!(kept > 2.0 * removed, "{space:?}: the hot photosite is replaced only when asked: {removed} vs {kept}");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What a file is not denoised for depends on the model: an X-Trans raw is plain with a Bayer model, but with a linear-RGB
+/// one its export waits for the denoised picture, so the plain size does not stand for it.
+#[test]
+fn an_xtrans_size_waits_for_the_picture_a_linear_model_makes() {
+    let mut x = setup_with("size-xtrans", true, synthetic_xtrans_dng_of(192, 160, (0..192 * 160).map(|i| 600 + (i % 192) as u16).collect()));
+    let id = photo(&x.s);
+    let o = ExportOptions::default();
+    set_amount(&mut x.s, 100.0);
+    let size = |s: &mut Session| crate::export::prepare_size_estimate(s, &[id], &o).unwrap().run(&Default::default(), |_| ());
+    assert!(matches!(size(&mut x.s), Ok(Some(_))), "the Bayer model leaves the photo plain");
+    x.s.denoise.loader = dim_linear_loader(&x.runs);
+    let onnx = linear_model_files(&x.dir, "stand-in-linear");
+    x.s.execute("denoise.models.install", &json!({"path": onnx.to_string_lossy(), "acknowledged": true})).unwrap();
+    x.s.execute("denoise.photo.model", &json!({"id": id.0, "model": "stand-in-linear"})).unwrap();
+    assert_eq!(size(&mut x.s).map(|_| ()), Err(crate::export::NOT_DENOISED.to_string()));
+    x.s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(x.dir);
 }

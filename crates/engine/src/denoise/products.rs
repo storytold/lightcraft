@@ -222,18 +222,9 @@ fn reservation(domain: Domain, space: LinearSpace, pixels: usize, cpp: usize, sc
     tiles.max(pixels.saturating_mul(demosaic_bytes).saturating_add(16 * 1024 * 1024))
 }
 
-/// Make the product of `spec` unless it is there: decode the photo, run the model over its mosaic, write the result.
-/// `Ok(true)` when it was made now, `Ok(false)` when it already existed.
-pub(crate) fn make_product(spec: &JobSpec, progress: Option<&Progress>) -> Result<bool, MakeError> {
-    let _slot = Slot::enter(&spec.product);
-    if product::is_current(&spec.product, &spec.key) {
-        return Ok(false);
-    }
-    let began = web_time::Instant::now();
-    let cancelled = || progress.is_some_and(|p| p.cancel.load(Ordering::Relaxed));
-    if cancelled() {
-        return Err(MakeError::Cancelled);
-    }
+/// The bytes of the file of `spec` and what its headers say. [`MakeError::Unsupported`] for a file the model does not
+/// apply to: the headers tell, so nothing is decoded and no model is loaded for it.
+fn read_raw(spec: &JobSpec) -> Result<(Vec<u8>, lightcraft_raw::RawInfo), MakeError> {
     let bytes = match &spec.read {
         Some(r) => r(&spec.path).map_err(MakeError::Failed)?,
         None => {
@@ -269,6 +260,56 @@ pub(crate) fn make_product(spec: &JobSpec, progress: Option<&Progress>) -> Resul
             }
         }
     }
+    Ok((bytes, info))
+}
+
+/// The decoded raw of `spec`, without the photosites the plain development replaces (`files::load`), or the model keeps
+/// them. That is before any demosaic, which would spread one over its neighbours.
+fn decode_raw(spec: &JobSpec, bytes: Vec<u8>) -> Result<lightcraft_raw::RawImage, MakeError> {
+    let mut raw = match lightcraft_raw::decode(&bytes) {
+        Ok(r) => r,
+        Err(lightcraft_raw::RawError::Unsupported(why)) => return Err(MakeError::Unsupported(why)),
+        Err(e) => return Err(MakeError::Failed(e.to_string())),
+    };
+    if let Some(share) = spec.hot_pixels {
+        raw.suppress_hot_pixels_with(share);
+    }
+    Ok(raw)
+}
+
+/// The normalised mosaic of a Bayer `raw`, and its layout.
+fn bayer_mosaic(raw: lightcraft_raw::RawImage) -> Result<(lightcraft_raw::Normalized, Layout), MakeError> {
+    let n = raw.normalized().map_err(|e| MakeError::Failed(e.to_string()))?;
+    let layout =
+        n.cfa.as_ref().and_then(layout_of).ok_or_else(|| MakeError::Unsupported("the colour filter layout is not a Bayer pattern".into()))?;
+    Ok((n, layout))
+}
+
+/// Whether a product of `spec` could be made from its file, without loading the model or demosaicing.
+/// [`MakeError::Unsupported`] for a file Denoise does not apply to.
+pub(super) fn check_file(spec: &JobSpec) -> Result<(), MakeError> {
+    let (bytes, _) = read_raw(spec)?;
+    let _held = crate::memory::work_gate().acquire(bytes.len().saturating_mul(4));
+    let raw = decode_raw(spec, bytes)?;
+    match spec.manifest.domain {
+        Domain::BayerToRgb => bayer_mosaic(raw).map(|_| ()),
+        Domain::LinearRgb => raw.normalized().map(|_| ()).map_err(|e| MakeError::Failed(e.to_string())),
+    }
+}
+
+/// Make the product of `spec` unless it is there: decode the photo, run the model over its mosaic, write the result.
+/// `Ok(true)` when it was made now, `Ok(false)` when it already existed.
+pub(crate) fn make_product(spec: &JobSpec, progress: Option<&Progress>) -> Result<bool, MakeError> {
+    let _slot = Slot::enter(&spec.product);
+    if product::is_current(&spec.product, &spec.key) {
+        return Ok(false);
+    }
+    let began = web_time::Instant::now();
+    let cancelled = || progress.is_some_and(|p| p.cancel.load(Ordering::Relaxed));
+    if cancelled() {
+        return Err(MakeError::Cancelled);
+    }
+    let (bytes, info) = read_raw(spec)?;
     let model = loaded(spec)?;
     // Packed input, returned RGB and the preceding group's RGB overlap while tiles run.
     let scratch =
@@ -288,27 +329,11 @@ pub(crate) fn make_product(spec: &JobSpec, progress: Option<&Progress>) -> Resul
     let read = began.elapsed();
     let demosaic_started = web_time::Instant::now();
     let input = {
-        let mut raw = match lightcraft_raw::decode(&bytes) {
-            Ok(r) => r,
-            Err(lightcraft_raw::RawError::Unsupported(why)) => return Err(MakeError::Unsupported(why)),
-            Err(e) => return Err(MakeError::Failed(e.to_string())),
-        };
-        drop(bytes);
-        // the photosites the plain development replaces (`files::load`) are replaced here too, or the model keeps them;
-        // before the demosaic, which would spread one over its neighbours
-        if let Some(share) = spec.hot_pixels {
-            raw.suppress_hot_pixels_with(share);
-        }
+        let raw = decode_raw(spec, bytes)?;
         match spec.manifest.domain {
             Domain::BayerToRgb => {
-                let n = raw.normalized().map_err(|e| MakeError::Failed(e.to_string()))?;
-                drop(raw);
-                let layout = n
-                    .cfa
-                    .as_ref()
-                    .and_then(layout_of)
-                    .ok_or_else(|| MakeError::Unsupported("the colour filter layout is not a Bayer pattern".into()))?;
-                DenoiseInput::Bayer { mosaic: n, layout }
+                let (mosaic, layout) = bayer_mosaic(raw)?;
+                DenoiseInput::Bayer { mosaic, layout }
             }
             Domain::LinearRgb => {
                 let color_transform_info = match spec.manifest.space {

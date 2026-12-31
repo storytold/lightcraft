@@ -252,6 +252,7 @@ impl LightcraftApp {
             drop_pending: vec![],
             copied: None,
             clipboard_photo: None,
+            export_size: Default::default(),
             pending_picks: vec![],
             opening_library: None,
             missing: Default::default(),
@@ -485,6 +486,10 @@ impl LightcraftApp {
         let (photo, left_out) = self.masks_left_out();
         let toast_before = self.ui.toast.clone();
         let r = self.run_command(id, params);
+        // (any other command that went on to another photo: hiding or deleting the one being painted on)
+        if self.session.active() != photo {
+            self.cancel_brush_gesture();
+        }
         // (the commands that add or show a mask: Lens Blur's Find Subject adds one too)
         if ["mask.", "tool.", "lensBlur."].iter().any(|family| id.starts_with(family)) {
             let (now, past) = self.masks_left_out();
@@ -509,6 +514,7 @@ impl LightcraftApp {
         // of the same frame (a script, queued shortcuts) sees it (Close Panel, B, Done = the column stays hidden)
         self.ui.note_right();
         self.ui.note_grid();
+        let selected = crate::panels::compare::deselect_hidden(self);
         self.selection_changes();
         self.ui.cancel_stale_grading_pick(&self.session);
         // A script can move to another photo and back before a single frame is drawn.
@@ -518,7 +524,8 @@ impl LightcraftApp {
         // after each command, not at the next frame: the next command of the same frame (a script) must not find
         // a way back left over from a loupe since left
         self.forget_person_from_outside_loupe();
-        r
+        // (the command's own error first)
+        r.and_then(|v| selected.map(|()| v))
     }
 
     /// The way back to a person's page lasts while the loupe (or a comparison opened from it) is on show; any other
@@ -665,6 +672,7 @@ impl LightcraftApp {
 
     fn run_command(&mut self, id: &str, params: Value) -> Result<Value, CommandError> {
         self.check_interaction(id, &params)?;
+        panels::compare::check_selection(self, id, &params)?;
         if let Some(r) = menus::run_ui_command(self, id, &params) {
             // a panel this command showed drops Hide All Panels' snapshot at once, so a batch that
             // shows and closes a panel within one frame doesn't leave it stale
@@ -890,6 +898,10 @@ impl LightcraftApp {
                         i18n::tr("DNG converted but Smart Preview could not be copied. Run Build Smart Previews before going offline."),
                         names.join(", ")
                     )
+                }),
+                "photo.hide" => r.as_ref().ok().and_then(|v| v["hidden"].as_u64()).map(|n| {
+                    // where they went and how to have them back: the next photo is in their place already
+                    i18n::tr_format!("Photos hidden: {n} (View → Show Hidden Photos)", n = n)
                 }),
                 "library.compact" => Some(format!("✓ {}", i18n::tr("Optimize Library"))),
                 "library.clearPreviews" => Some(format!("✓ {}", i18n::tr("Discard Preview Cache"))),
