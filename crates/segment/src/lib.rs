@@ -998,7 +998,7 @@ mod tests {
             let dir = empty_model(&format!("dtype-{dtype}"));
             let entry = format!(r#"{{"dtype":"{dtype}","shape":[1],"data_offsets":[0,{size}]}}"#);
             let header = format!(r#"{{"{FIRST_TENSOR}":{entry},"tracker_model.a":{entry}}}"#);
-            std::fs::rename(weights::tests::write(dtype, &header, size), dir.join(WEIGHTS_FILE)).unwrap();
+            std::fs::rename(weights::tests::write(&format!("dtype-{dtype}"), &header, size), dir.join(WEIGHTS_FILE)).unwrap();
             assert_eq!(has_click_decoder(&dir), clicks, "{dtype}");
             let read = WeightReader::open(&dir).unwrap().read(FIRST_TENSOR);
             assert_eq!(read.is_ok(), clicks.is_some(), "{dtype}: the loader's own answer");
