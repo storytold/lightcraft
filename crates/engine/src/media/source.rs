@@ -1,6 +1,10 @@
 use super::{Arc, DcpProfile, Deserialize, DevelopSettings, MediaKind, Photo, Rgb32f, Rgba8, Serialize, SourceInfo};
+use lightcraft_pipeline::RenderRequest;
+use lightcraft_raster::resample;
 
 /// Bump when the pipeline's output changes, to invalidate cached thumbnails.
+/// 109: photos of nearly uniform scenes (plain sky) get a camera look instead of the neutral fallback (#7557).
+/// 108: a thumbnail drawn from a Smart Preview or a built preview is as sharp as one from the original (#7424).
 /// 107: the crop tool's uncropped view anchors the post-crop vignette to the export crop (#3621).
 /// 106: RX1RM3 raw baseline exposure and downsized YCbCr white balance change the render.
 /// 105: transparent files fitted at decode keep alpha-weighted colour, and transparent PSDs lose their white matte (#2976).
@@ -26,7 +30,7 @@ use super::{Arc, DcpProfile, Deserialize, DevelopSettings, MediaKind, Photo, Rgb
 /// 86: pushed shadows keep the camera profile's colour and tone (#2092).
 /// 85: raw decoding keeps negative channels (#2278).
 /// 84: full-size raw demosaic runs on the white-balanced mosaic with a clip mask (#1328).
-pub const RENDER_CACHE_VERSION: u64 = 107;
+pub const RENDER_CACHE_VERSION: u64 = 109;
 
 /// Thumbnails render at one of these long edges (so window/cell size changes reuse the cache).
 pub const THUMB_SIZES: [usize; 4] = [128, 256, 384, 512];
@@ -113,7 +117,11 @@ impl SourceLevel {
 /// doesn't pick a source too small for the frame it renders. Its rect is in the photo as shown
 /// (turned by its orientation), so it is measured with the turned size.
 pub(super) fn source_edge_needed(p: &Photo, settings: &DevelopSettings, apply_crop: bool, out_long: usize) -> usize {
-    let (w, h) = (f64::from(p.width.max(1)), f64::from(p.height.max(1)));
+    edge_needed((f64::from(p.width.max(1)), f64::from(p.height.max(1))), settings, apply_crop, out_long)
+}
+
+/// [`source_edge_needed`] of a picture `w` by `h`.
+fn edge_needed((w, h): (f64, f64), settings: &DevelopSettings, apply_crop: bool, out_long: usize) -> usize {
     let (ow, oh) = if settings.orientation.swaps_axes() { (h, w) } else { (w, h) };
     let r = settings.crop.geometry.bounded(ow, oh).rect;
     let shown = if apply_crop { (r.width() * ow).max(r.height() * oh) } else { w.max(h) };
@@ -122,6 +130,37 @@ pub(super) fn source_edge_needed(p: &Photo, settings: &DevelopSettings, apply_cr
     }
     let needed = out_long as f64 * w.max(h) / shown;
     if needed.is_finite() { needed.min(usize::MAX as f64 / 2.0) as usize } else { out_long }
+}
+
+/// A picture fitted to `max_edge`, as a decoder fits an original.
+fn fitted(image: &Rgb32f, max_edge: usize) -> Arc<Rgb32f> {
+    // Lanczos, not a box average: a box at 2-3:1 halves the contrast of detail near
+    // the output's resolution limit and aliases what is finer
+    Arc::new(resample::fit(image, max_edge, max_edge, resample::Filter::Lanczos3))
+}
+
+/// `info` with its transparency fitted as [`fitted`] made `image`.
+fn with_fitted_alpha(info: SourceInfo, image: &Rgb32f) -> SourceInfo {
+    let alpha = info.alpha.as_ref().map(|a| Arc::new(resample::resize(a, image.width, image.height, resample::Filter::Lanczos3)));
+    SourceInfo { alpha, ..info }
+}
+
+/// The pixels a thumbnail is rendered from: a source larger than the thumbnail and its crop need (a Smart Preview, a
+/// built preview) is fitted first, since the render shrinks more softly than a decoder does.
+pub(super) fn thumbnail_source(
+    image: &Arc<Rgb32f>,
+    info: SourceInfo,
+    settings: &DevelopSettings,
+    request: &RenderRequest,
+) -> (Arc<Rgb32f>, SourceInfo) {
+    let out_long = request.max_w.max(request.max_h).max(SourceLevel::Thumb.max_edge());
+    let edge = edge_needed((image.width as f64, image.height as f64), settings, request.apply_crop, out_long);
+    if image.width.max(image.height) <= edge {
+        return (image.clone(), info);
+    }
+    let image = fitted(image, edge);
+    let info = with_fitted_alpha(info, &image);
+    (image, info)
 }
 
 /// How a raw file is decoded for a photo.
@@ -193,6 +232,144 @@ impl Twin {
     }
 }
 
+/// The size of the picture a photo's original decoded to, before it was made smaller for a preview or thumbnail, and
+/// whether that is the embedded preview of a raw that doesn't decode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecodedShape {
+    width: usize,
+    height: usize,
+    embedded_preview: bool,
+}
+
+impl DecodedShape {
+    /// Whether this can be a picture of `stored` size (the catalog's, upright), at that size or made smaller. A loader
+    /// that reports no size of its own is judged by its fitted pixels, so a few pixels and a few percent don't count. Always
+    /// `true` when the photo develops as a raw (`develops_raw`) and its file was shown from the embedded preview after
+    /// all, which may be trimmed.
+    pub(super) fn fits(self, stored: (usize, usize), develops_raw: bool) -> bool {
+        let (sw, sh, w, h) = (stored.0 as f64, stored.1 as f64, self.width as f64, self.height as f64);
+        if (develops_raw && self.embedded_preview) || sw < 1.0 || sh < 1.0 || w < 1.0 || h < 1.0 {
+            return true;
+        }
+        // the side the stored shape gives the picture beside its long one
+        let (is, expected) = if w >= h { (h, w * sh / sw) } else { (w, h * sw / sh) };
+        (is - expected).abs() <= 2.0 + 0.05 * is.min(expected)
+    }
+}
+
+/// What a photo's original decoded to since its file last changed ([`super::MediaCache::forget`]).
+#[derive(Default)]
+pub(super) struct Known {
+    /// Each shape once, with the tick it was last learnt at and in that order. All of them count: a decode of the file
+    /// as it was, that comes in late, says nothing against one that found another file there.
+    pub(super) shapes: Vec<(DecodedShape, u64)>,
+    /// What is kept of the earlier file may go: the session found that no other photo needs it
+    /// ([`super::MediaCache::drop_earlier`]).
+    pub(super) droppable: bool,
+}
+
+pub(super) type KnownShapes = Arc<std::sync::Mutex<Known>>;
+
+/// Tells a render job, while it runs, that its photo's file was found to be another than the catalog has. A job made
+/// before that may still render the earlier file.
+#[derive(Clone, Default)]
+pub(crate) struct ShapeWatch {
+    known: KnownShapes,
+    stored: (usize, usize),
+    develops_raw: bool,
+    /// Only what was learnt after this tick counts. For a preview-only raw, whose embedded previews may be trimmed in
+    /// different ways: what an earlier one looked like must not keep every later view out of the cache. And for a job that
+    /// starts after a Reload ([`Self::reads_now`]).
+    after: Option<u64>,
+    read: crate::cmd::reload::ReadWatch,
+}
+
+impl ShapeWatch {
+    pub(super) fn new(p: &Photo, known: KnownShapes, read: crate::cmd::reload::ReadWatch) -> Self {
+        ShapeWatch {
+            known,
+            read,
+            stored: (p.width as usize, p.height as usize),
+            develops_raw: p.develops_raw(),
+            after: p.preview_only.is_some().then(lightcraft_preview::next_tick),
+        }
+    }
+
+    /// Whether the photo's file was read again, by a Reload say, since the job was made or [`Self::reads_now`]: nothing
+    /// the job makes is kept.
+    pub(crate) fn read_again(&self) -> bool {
+        self.read.outdated()
+    }
+
+    /// The job, made after `last_read` ([`super::RenderJob::last_read`]), reads the photo's file only now. Returns the last
+    /// read of it that counts for the job. What was learnt of the file before a later one doesn't count: it may be of a
+    /// picture that was in its place.
+    pub(crate) fn reads_now(&mut self, last_read: u64) -> u64 {
+        let (now, noted) = self.read.starts_now();
+        if now != last_read {
+            self.after = self.after.max(Some(noted));
+        }
+        now
+    }
+
+    /// Whether the photo's file is known to be another by now.
+    pub(crate) fn file_is_another(&self) -> bool {
+        self.another().is_some()
+    }
+
+    /// [`Self::file_is_another`], with whether what is kept of the earlier file may go ([`Known::droppable`]).
+    fn another(&self) -> Option<bool> {
+        let known = self.known.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let another =
+            |(shape, learnt): &(DecodedShape, u64)| self.after.is_none_or(|after| *learnt > after) && !shape.fits(self.stored, self.develops_raw);
+        known.shapes.iter().any(another).then_some(known.droppable)
+    }
+
+    /// Keep a job's picture in `cache` under `key` with `put`, given the place its write was announced at
+    /// ([`super::PreviewCache::announced`]). `None`, and nothing is kept, when the file was read again
+    /// ([`Self::read_again`]), or the picture has the stored shape (`fits`) but the file is known to be another: it shows
+    /// the earlier one. Either may happen while the picture is written, so it is asked again after.
+    pub(crate) fn keep<T>(
+        &self,
+        fits: bool,
+        cache: &super::PreviewCache,
+        generation: u64,
+        key: super::Hash128,
+        put: impl FnOnce(u64) -> T,
+    ) -> Option<T> {
+        cache.announced(|since| {
+            if (fits && self.file_is_another()) || !self.read.keeps(key) {
+                return None;
+            }
+            let kept = put(since);
+            let another = self.another().filter(|_| fits);
+            let current = self.read.kept(key, !fits, || {
+                if another == Some(true) {
+                    cache.remove_at(generation, key);
+                }
+            });
+            (current && another.is_none()).then_some(kept)
+        })
+    }
+
+    /// Keep the camera's own preview `image` of the photo in `cache` under `key` with `put` ([`Self::keep`]), unless
+    /// the file was read again ([`Self::read_again`]) before or while it is written. A preview of another shape than the
+    /// photo's may be trimmed or of another file: it is kept, and goes when the file is read again.
+    pub(super) fn keep_camera_preview(&self, image: &super::Rgba8, cache: &super::PreviewCache, key: super::Hash128, put: impl FnOnce(u64)) {
+        cache.announced(|since| {
+            if self.read.keeps(key) {
+                put(since);
+                let shape = DecodedShape { width: image.width, height: image.height, embedded_preview: true };
+                self.read.kept(key, !shape.fits(self.stored, false), || ());
+            }
+        });
+    }
+}
+
+/// The shapes that preview builds decoded on their threads, each with its job's source key and last read, for the
+/// session to learn ([`crate::Session::learn_built_shapes`]).
+pub(crate) type BuiltShapes = Arc<std::sync::Mutex<Vec<(super::PhotoId, Option<super::Hash128>, u64, DecodedShape)>>>;
+
 /// Pixels and the source interpretation learned while decoding; they must be cached together.
 #[derive(Clone)]
 pub struct DecodedSource {
@@ -244,6 +421,22 @@ impl DecodedSource {
     /// Facts learned from the original file. A Smart Preview's stored facts interpret its pixels only.
     pub(crate) fn original_info(&self) -> Option<&SourceInfo> {
         self.info.as_ref().filter(|_| !self.from_proxy)
+    }
+
+    /// The shape of the original's own picture; `None` for a smart preview or a demo scene. (A smaller copy the file
+    /// keeps has it too: `lightcraft_raw::decode_reduced` takes no copy of another aspect ratio.)
+    pub fn shape(&self) -> Option<DecodedShape> {
+        let info = self.original_info()?;
+        let (width, height) = info.decoded_size.unwrap_or((self.image.width, self.image.height));
+        Some(DecodedShape { width, height, embedded_preview: info.embedded_preview })
+    }
+
+    /// Whether a view rendered from this source may be kept for later sessions: not when the photo's stored size
+    /// (`header`, the catalog's facts) is wrong. A later session has to decode the file to see that and say so
+    /// ([`crate::Session::stored_shape_is_wrong`]). Of a preview-only raw it doesn't say so, because the embedded preview
+    /// may be trimmed; such a view is decoded again each session until a reload.
+    pub(crate) fn fits_photo(&self, header: &SourceInfo) -> bool {
+        header.native_size.is_none_or(|stored| self.shape().is_none_or(|shape| shape.fits(stored, header.raw)))
     }
 
     /// Whether this source can stand for one decoded with the camera profiles `key` stands for: a raw decode must match
@@ -424,18 +617,9 @@ impl SourceRef {
                 if from.image.width.max(from.image.height) <= *max_edge {
                     return Ok((**from).clone());
                 }
-                // Lanczos, not a box average: a box at 2-3:1 halves the contrast of detail near
-                // the output's resolution limit and aliases what is finer
-                let image = lightcraft_raster::resample::fit(&from.image, *max_edge, *max_edge, lightcraft_raster::resample::Filter::Lanczos3);
-                // the transparency is fitted with the pixels (the same size and filter)
-                let info = from.info.clone().map(|i| SourceInfo {
-                    alpha: i.alpha.as_ref().map(|a| {
-                        let a = lightcraft_raster::resample::resize(a, image.width, image.height, lightcraft_raster::resample::Filter::Lanczos3);
-                        Arc::new(a)
-                    }),
-                    ..i
-                });
-                return Ok(DecodedSource { image: Arc::new(image), denoised: None, info, ..(**from).clone() });
+                let image = fitted(&from.image, *max_edge);
+                let info = from.info.clone().map(|i| with_fitted_alpha(i, &image));
+                return Ok(DecodedSource { image, denoised: None, info, ..(**from).clone() });
             }
             SourceRef::Demo { scene, max_edge } => crate::demo::scene_pixels(scene, *max_edge)?,
             SourceRef::File { path, max_edge, loader, fallback, denoise, camera_profile, outliers, infrared, lens, reduced } => {
