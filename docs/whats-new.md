@@ -589,7 +589,8 @@
   later, and goes along when you copy, sync or make a preset. **Center on Crop** puts it back. For scripts:
   `develop.vignetteCenter` (issue #7294).
 - **Older versions cannot open a library this one wrote** (catalog format 42), so they cannot drop a chosen center. The
-  library as it was before is kept beside it.
+  desktop app keeps the old `catalog.snap` and `catalog.log` beside the library; the browser version keeps no copy.
+  Preferences (`prefs.json`) are not part of that copy, so back them up yourself before you upgrade.
   See [how to go back to an older version](catalog-persistence.md#going-back-to-an-older-version).
 
 ### Pin points to watch their pixel values

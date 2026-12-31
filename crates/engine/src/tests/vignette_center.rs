@@ -82,6 +82,27 @@ fn a_preset_below_half_amount_keeps_the_photos_vignette_center() {
     }
 }
 
+/// A drag shows the point's old numbers until it ends when it turns the photo. Choosing the place with those very numbers
+/// on the turned photo means that place, as it does without a drag.
+#[test]
+fn a_vignette_center_chosen_after_a_turn_in_the_same_drag_stays() {
+    let mut s = Session::with_demo();
+    let id = s.visible()[0];
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    let at = Point::new(0.2, 0.9);
+    for drag in [false, true] {
+        s.execute("develop.merge", &json!({"settings": {"orientation": "Normal", "vignette": {"center": at}}})).unwrap();
+        if drag {
+            s.begin_interaction("Point").unwrap();
+        }
+        s.execute("develop.merge", &json!({"settings": {"orientation": "Rotate90"}})).unwrap();
+        s.execute("develop.vignetteCenter", &json!({"x": at.x, "y": at.y})).unwrap();
+        s.end_interaction().unwrap();
+        assert_eq!(s.develop_of(id).unwrap().orientation, Orientation::Rotate90);
+        assert_eq!(center(&s, id), Some(at), "in a drag: {drag}");
+    }
+}
+
 /// The point stays on its content when the photo turns, and goes along with a copy; a copy without one brings the
 /// crop's centre back.
 #[test]

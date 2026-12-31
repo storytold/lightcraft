@@ -1297,6 +1297,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     }
                     Some(Point::new(x, y))
                 };
+                // (the point is in the frame as it is turned now, also when a drag shows the same numbers from before a turn)
+                s.names_center = true;
                 edit(s, C, "Vignette Center", |d| {
                     d.vignette.center = center;
                     Ok(())
