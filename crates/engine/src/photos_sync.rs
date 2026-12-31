@@ -1672,6 +1672,10 @@ pub(crate) fn keep(s: &mut Session, p: &Value) -> crate::Result<Value> {
     if chosen.is_empty() {
         return Err(crate::cmd::bad(C, "no photo to keep in Apple Photos (videos and photos outside the library have no copy)"));
     }
+    // (nothing is remembered of a request that is refused: it would be sent by itself later)
+    if let Some(why) = s.photos_sync.settings.paused() {
+        return Err(crate::cmd::bad(C, why));
+    }
     let st = &mut s.photos_sync;
     for id in &chosen {
         st.record.left_out.remove(&id.0);

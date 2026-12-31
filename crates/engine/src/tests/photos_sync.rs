@@ -377,6 +377,12 @@ fn a_saved_heic_choice_pauses_a_build_without_heic() {
     let (a, b) = f.two();
     f.run("applePhotos.settings", json!({"quality": 80}));
     f.run("applePhotos.keep", json!({"ids": [a.0, b.0], "wait": true}));
+    // a photo the rule picks, kept out of the sync by hand
+    let out = f.s.catalog.photos().map(|p| p.id).find(|id| ![a, b].contains(id)).unwrap();
+    f.edit(out, 0.5);
+    f.run("applePhotos.settings", json!({"add": "edited"}));
+    f.run("applePhotos.remove", json!({"ids": [out.0]}));
+    f.run("applePhotos.settings", json!({"add": "chosen"}));
     let Fixture { s, photos, clock, dir } = f;
     drop(s);
     // as the other build saved it
@@ -399,6 +405,8 @@ fn a_saved_heic_choice_pauses_a_build_without_heic() {
         let error = f.s.execute(command, &json!({"ids": [a.0, b.0], "wait": true})).unwrap_err().to_string();
         assert!(error.contains("available in this build"), "{command}: {error}");
     }
+    f.s.execute("applePhotos.keep", &json!({"ids": [out.0]})).unwrap_err();
+    assert_eq!(f.status(out), Status::None, "a Keep that failed changes nothing");
     f.later(SETTLE_SECS + 1);
     look_now(&mut f.s);
     f.settle();
@@ -412,7 +420,7 @@ fn a_saved_heic_choice_pauses_a_build_without_heic() {
     f.run("applePhotos.settings", json!({"format": "jpg"}));
     let r = f.run("applePhotos.sync", json!({"wait": true}));
     assert_eq!(r["last"]["failed"], 0, "{r}");
-    assert_eq!((f.status(a), f.status(b)), (Status::Current, Status::Current));
+    assert_eq!((f.status(a), f.status(b), f.status(out)), (Status::Current, Status::Current, Status::None));
 }
 
 /// A smaller copy is asked for: the picture sent is smaller, and every copy made before is out of date.
