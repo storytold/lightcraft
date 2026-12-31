@@ -4051,11 +4051,11 @@ impl Session {
                 visible.retain(|id| cmd::missing::is_missing(cat, avail, *id));
             }
             if self.source != LibrarySource::RecentlyDeleted {
+                visible = self.catalog.arrange_stacks(&visible);
                 // (after `base` was kept: an edit is followed in the plain order, then grouped again)
-                if sort.group == lightcraft_catalog::GroupBy::Folder && lightcraft_catalog::dates::groups_by_date(sort.key, sort.group) {
+                if sort.gathers_folders() {
                     visible = self.catalog.gather_folders(&visible);
                 }
-                visible = self.catalog.arrange_stacks(&visible);
             }
             self.visible = visible.into();
             self.visible_gen = VISIBLE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

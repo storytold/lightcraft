@@ -135,6 +135,10 @@ pub struct Sort {
 }
 
 impl Sort {
+    /// Whether the grid brings each folder's photos together ([`Catalog::gather_folders`]).
+    pub fn gathers_folders(&self) -> bool {
+        self.group == crate::GroupBy::Folder && crate::dates::groups_by_date(self.key, self.group)
+    }
     /// Which of two photos comes first in this order (never `Equal` for two photos: the id decides last).
     pub fn order(&self, a: &Photo, b: &Photo) -> std::cmp::Ordering {
         let o = match self.key {

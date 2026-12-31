@@ -1074,6 +1074,10 @@ fn grouping_by_folder_gathers_each_folder_and_is_remembered() {
         let g = s.execute("library.groups", &json!({})).unwrap();
         g.as_array().unwrap().iter().map(|x| (x["label"].as_str().unwrap().to_string(), x["count"].as_u64().unwrap())).collect()
     };
+    // asked for by folder while the grid is by date: one group per folder all the same
+    let by_folder = s.execute("library.groups", &json!({"by": "folder"})).unwrap();
+    let counts: Vec<u64> = by_folder.as_array().unwrap().iter().map(|g| g["count"].as_u64().unwrap()).collect();
+    assert_eq!(counts, [2, 1, 1], "{by_folder}");
     let grouped = [("Fair".to_string(), 2), ("2026/Picnic".to_string(), 1), ("2025/Picnic".to_string(), 1)];
     s.execute("library.sort", &json!({"group": "folder"})).unwrap();
     assert_eq!(s.visible_cloned(), [ids[3], ids[1], ids[2], ids[0]]);
@@ -1086,11 +1090,16 @@ fn grouping_by_folder_gathers_each_folder_and_is_remembered() {
     s.execute("library.sort", &json!({"key": "fileName", "ascending": true})).unwrap();
     assert_eq!(s.visible_cloned(), [ids[0], ids[1], ids[3], ids[2]]);
 
+    // chosen in Recently Deleted, whose own sort is saved too
+    s.execute("library.source", &json!({"kind": "recentlyDeleted"})).unwrap();
+    s.execute("library.sort", &json!({"group": "folder"})).unwrap();
+    s.execute("library.source", &json!({"kind": "all"})).unwrap();
+
     s.close_library().unwrap();
     drop(s);
     // a build that doesn't know this grouping finds one it does
     let view: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("view.json")).unwrap()).unwrap();
-    assert_eq!(view["sort"]["group"], "auto");
+    assert_eq!((&view["sort"]["group"], &view["deleted_sort"]["group"]), (&json!("auto"), &json!("auto")), "{view}");
     let mut s = open(&dir, false);
     assert_eq!(s.sort.group, lightcraft_catalog::GroupBy::Folder);
     assert_eq!(s.visible_cloned(), [ids[0], ids[1], ids[3], ids[2]]);
