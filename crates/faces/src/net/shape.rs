@@ -2,7 +2,7 @@
 use super::{Data, Graph, HashMap, MAX_TENSOR, NetError, Node, Result, pads, pair, shape_err, unsupported};
 use crate::graph::{Attr, Weight};
 
-/// Most multiply-adds (and pooled comparisons) one run of a network may need, summed over its layers: about 7 times a
+/// Most multiply-adds (and pooled comparisons) one run of a network may need, summed over its layers: about 23 times a
 /// ResNet-100 face recognizer at 112x112 (some 12 G), so no model in use is near it, while a graph that reuses one
 /// constant across thousands of expensive layers (all within the tensor limits) is refused when it is lowered or
 /// checked instead of monopolising the thread that installs or runs it.

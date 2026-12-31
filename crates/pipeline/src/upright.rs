@@ -19,7 +19,7 @@ use std::borrow::Cow;
 use std::sync::Mutex;
 
 use lightcraft_develop::{Crop, DevelopSettings, Geometry, Upright};
-use lightcraft_geom::{Homography, Point};
+use lightcraft_geom::{Homography, Orientation, Point};
 use lightcraft_raster::{Plane, Rgb32f};
 
 use crate::SourceInfo;
@@ -959,6 +959,33 @@ pub fn needs_resolution(s: &DevelopSettings) -> bool {
     !matches!(g.upright, Upright::Off | Upright::Guided) && g.upright_transform.is_none() && s.section_enabled("geometry")
 }
 
+/// The correction that [`resolve`] works out for settings that only name an automatic mode, for whoever has to know how the
+/// render laid out the photo.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Solved {
+    /// [`Self::settings_key`] of the settings it was worked out for.
+    settings: u64,
+    pub transform: Homography,
+}
+
+impl Solved {
+    /// `None` when a render of `src` with `s` has nothing to work out.
+    pub fn of(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Option<Self> {
+        needs_resolution(s).then(|| Self { settings: Self::settings_key(s), transform: auto_transform(src, info, s, s.geometry.upright) })
+    }
+
+    /// Whether a render with `s` works out this one too, from the same picture.
+    pub fn fits(&self, s: &DevelopSettings) -> bool {
+        needs_resolution(s) && self.settings == Self::settings_key(s)
+    }
+
+    fn settings_key(s: &DevelopSettings) -> u64 {
+        let mut read = DevelopSettings { optics: s.optics, orientation: s.orientation, ..Default::default() };
+        read.geometry.upright = s.geometry.upright;
+        read.hash64() ^ u64::from(s.section_enabled("optics"))
+    }
+}
+
 /// Fill in a missing automatic Upright transform (settings from XMP/CLI that name a mode but carry no analysis).
 pub fn resolve<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings) -> Cow<'a, DevelopSettings> {
     if !needs_resolution(s) {
@@ -967,6 +994,21 @@ pub fn resolve<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings) -> C
     let mut e = s.clone();
     e.geometry.upright_transform = Some(auto_transform(src, info, s, s.geometry.upright));
     Cow::Owned(e)
+}
+
+/// A stored Upright correction (`Geometry::upright_transform`) for the photo turned a further
+/// `turn` (Rotate Left / Right): the same correction of the same scene, in the turned frame. In
+/// centred coordinates, which are isotropic and keep their scale (the long edge stays the long
+/// edge), a flip is x → −x and a clockwise quarter turn (x, y) → (−y, x).
+pub fn turned(h: &Homography, turn: Orientation) -> Homography {
+    let (flip, quarter_turns) = turn.to_parts();
+    let mut m = if flip { Homography([-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]) } else { Homography::IDENTITY };
+    for _ in 0..quarter_turns {
+        m = Homography([0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]).mul(&m);
+    }
+    // m is a signed permutation: its inverse is its transpose
+    let back = Homography([m.0[0], m.0[3], 0.0, m.0[1], m.0[4], 0.0, 0.0, 0.0, 1.0]);
+    m.mul(h).mul(&back)
 }
 
 /// The Upright homography in effect for settings (stored automatic transform, or solved from guides).
