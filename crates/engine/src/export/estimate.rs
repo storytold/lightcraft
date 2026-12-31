@@ -1,7 +1,7 @@
 //! How large an export will be, before anything is written: one photo is exported in memory with the very settings, and a
 //! batch is projected from it by pixels.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
 use lightcraft_catalog::{Photo, PhotoId};
 
@@ -51,9 +51,14 @@ pub struct SizeJob {
     /// The exports to render, each with its file's pixels, the first photo's first; none when the files' sizes are known
     /// already (copies of the originals).
     samples: Vec<(PreparedExport, f64)>,
-    /// Bytes known without rendering.
+    /// The samples the last [`SizeJob::run`] left out, and why, when it is worth another try.
+    waiting: Vec<(PreparedExport, f64, &'static str)>,
+    /// How many samples are rendered, and the pixels of their files.
+    sampled: usize,
+    measured: f64,
+    /// Bytes known: of the rendered files, or of the originals.
     known: u64,
-    /// Pixels written for the sample, and for every photo.
+    /// Pixels of every photo's file.
     pixels: f64,
     photos: usize,
     /// The most one file may take ([`ExportOptions::limit_kb`]).
@@ -114,6 +119,9 @@ pub fn prepare_size_estimate(session: &mut crate::Session, ids: &[PhotoId], o: &
     let picked: Vec<(PhotoId, f64)> = sample_indices(photos.len()).filter_map(|i| photos.get(i)).map(|p| (p.id, pixels(p, o))).collect();
     let mut job = SizeJob {
         samples: Vec::new(),
+        waiting: Vec::new(),
+        sampled: 0,
+        measured: 0.0,
         known: 0,
         pixels: photos.iter().map(|p| pixels(p, o)).sum(),
         photos: photos.len(),
@@ -149,7 +157,7 @@ fn unmeasured(e: &str) -> bool {
 }
 
 /// A render of `weight` bytes fits the memory `available`, and if not, whether it could once more of the `total` is free.
-/// Where neither is known (Windows), it has to fit what exports running side by side may take (`shared`).
+/// Where what is available is not known (Windows), it has to fit what exports running side by side may take (`shared`).
 fn fits(weight: usize, available: Option<u64>, total: Option<usize>, shared: usize) -> Result<(), &'static str> {
     match available {
         Some(a) if weight as u64 <= a => Ok(()),
@@ -164,52 +172,82 @@ impl SizeJob {
     /// rest from those done so far. `progress` gets each projection but the last, which is the answer. `None` when
     /// `cancel` was set before a render began (one under way finishes). An error when a render fails as the export's
     /// would, or when nothing is measured yet and the estimate may not render (nobody asked for this render); a later
-    /// photo it may not render is left out.
-    pub fn run(self, cancel: &AtomicBool, mut progress: impl FnMut(SizeEstimate)) -> Result<Option<SizeEstimate>, String> {
-        let SizeJob { samples, known, pixels, photos, limit, online_only } = self;
-        if samples.is_empty() {
-            return Ok(Some(SizeEstimate { bytes: known, photos, sampled: 0, basis: SizeBasis::Originals }));
+    /// photo it may not render is left out. Where that can change ([`SizeJob::waits_for`]), running the job again renders
+    /// the photos left out and no other.
+    pub fn run(&mut self, cancel: &AtomicBool, mut progress: impl FnMut(SizeEstimate)) -> Result<Option<SizeEstimate>, String> {
+        if self.samples.is_empty() && self.sampled == 0 {
+            return Ok(Some(SizeEstimate { bytes: self.known, photos: self.photos, sampled: 0, basis: SizeBasis::Originals }));
         }
-        let (mut bytes, mut measured, mut sampled) = (0u64, 0.0, 0usize);
-        let mut so_far = None;
-        for (sample, of) in samples {
-            if let Some(estimate) = so_far {
-                progress(estimate);
+        let mut waiting = std::mem::take(&mut self.waiting).into_iter().map(|(sample, of, _)| (sample, of)).collect::<Vec<_>>();
+        waiting.append(&mut self.samples);
+        let mut told = self.sampled;
+        for (sample, of) in waiting {
+            if self.sampled > told {
+                told = self.sampled;
+                progress(self.so_far());
             }
-            match render(sample, cancel, online_only) {
-                Ok(Some(one)) => (bytes, measured, sampled) = (bytes.saturating_add(one), measured + of, sampled + 1),
+            let _held = match allowed(&sample, cancel, self.online_only) {
+                Ok(Some(held)) => held,
                 Ok(None) => return Ok(None),
-                Err(e) if sampled == 0 || !unmeasured(&e) => return Err(e),
-                Err(_) => continue,
+                Err(why) if self.sampled == 0 => return Err(why.into()),
+                Err(why) => {
+                    if why != TOO_LARGE {
+                        self.waiting.push((sample, of, why));
+                    }
+                    continue;
+                }
+            };
+            match crate::guard::catch("estimating an export's size", || sample.run()).and_then(|file| file) {
+                Ok(file) => {
+                    self.known = self.known.saturating_add(file.bytes.len() as u64);
+                    self.measured += of;
+                    self.sampled += 1;
+                }
+                Err(e) if self.sampled == 0 || !unmeasured(&e) => return Err(e),
+                Err(_) => {}
             }
-            let mut all = if sampled == photos { bytes } else { (bytes as f64 * pixels / measured) as u64 };
-            if let Some(limit) = limit.filter(|_| photos > 1) {
-                all = all.min(limit.saturating_mul(photos as u64));
-            }
-            let basis = if sampled == photos { SizeBasis::Measured } else { SizeBasis::Projected };
-            so_far = Some(SizeEstimate { bytes: all, photos, sampled, basis });
         }
-        Ok(so_far)
+        Ok(Some(self.so_far()))
+    }
+
+    /// Whether the last [`SizeJob::run`] left a photo out for `why`: [`ONLINE_ONLY`] or [`NO_MEMORY`], which can change
+    /// without anything in the library changing.
+    pub fn waits_for(&self, why: &str) -> bool {
+        self.waiting.iter().any(|(_, _, w)| *w == why)
+    }
+
+    /// The estimate from the photos rendered so far, one at least.
+    fn so_far(&self) -> SizeEstimate {
+        let SizeJob { photos, sampled, .. } = *self;
+        let whole = sampled == photos;
+        let mut bytes = if whole { self.known } else { (self.known as f64 * self.pixels / self.measured) as u64 };
+        if let Some(limit) = self.limit.filter(|_| photos > 1) {
+            bytes = bytes.min(limit.saturating_mul(photos as u64));
+        }
+        SizeEstimate { bytes, photos, sampled, basis: if whole { SizeBasis::Measured } else { SizeBasis::Projected } }
     }
 }
 
-/// The size of the file `sample` writes; `None` when `cancel` was set before the render began.
-fn render(sample: PreparedExport, cancel: &AtomicBool, online_only: fn(&std::path::Path) -> bool) -> Result<Option<u64>, String> {
+/// Room for `sample`'s render, held until it is dropped; `None` when `cancel` was set. An error when the estimate may not
+/// render it, now or at all.
+fn allowed(
+    sample: &PreparedExport,
+    cancel: &AtomicBool,
+    online_only: fn(&std::path::Path) -> bool,
+) -> Result<Option<crate::memory::Permit<'static>>, &'static str> {
     // reading it would download it, and nobody asked for that
     if sample.original_read().is_some_and(|path| online_only(std::path::Path::new(path))) {
-        return Err(ONLINE_ONLY.into());
+        return Err(ONLINE_ONLY);
     }
-    let Some(_held) = crate::memory::export_gate().acquire_unless(sample.weight, cancel) else { return Ok(None) };
-    if cancel.load(Ordering::Relaxed) {
-        return Ok(None);
-    }
+    let Some(held) = crate::memory::export_gate().acquire_unless(sample.weight, cancel) else { return Ok(None) };
     fits(sample.weight, crate::memory::available_ram(), crate::memory::addressable_ram(), crate::memory::export_gate().usage().1)?;
-    let file = crate::guard::catch("estimating an export's size", || sample.run())??;
-    Ok(Some(file.bytes.len() as u64))
+    Ok(Some(held))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
+
     use super::*;
     use crate::export::{Resize, export_photo};
 
@@ -252,7 +290,7 @@ mod tests {
         assert_eq!(ids.len(), SAMPLES + 2);
         let o = ExportOptions { resize: Some(Resize::long_edge(100)), ..Default::default() };
         let mut seen = Vec::new();
-        let job = prepare_size_estimate(&mut s, &ids, &o).unwrap();
+        let mut job = prepare_size_estimate(&mut s, &ids, &o).unwrap();
         let last = job.run(&AtomicBool::new(false), |size| seen.push(size.sampled)).unwrap().unwrap();
         assert_eq!((seen, last.sampled, last.basis), ((1..SAMPLES).collect(), SAMPLES, SizeBasis::Projected));
     }
@@ -352,10 +390,47 @@ mod tests {
             Err("read".into())
         }));
         for format in [ExportFormat::Jpeg, ExportFormat::Dng] {
-            let job = prepare_size_estimate(&mut s, &[id], &ExportOptions { format, ..Default::default() }).unwrap();
+            let mut job = prepare_size_estimate(&mut s, &[id], &ExportOptions { format, ..Default::default() }).unwrap();
             assert_eq!(job.run(&AtomicBool::new(false), |_| ()), Err(ONLINE_ONLY.into()), "{format:?}");
         }
         assert_eq!(reads.load(Ordering::Relaxed), 0);
+    }
+
+    /// A photo left out because it is online only is rendered once it is downloaded, without the others again, and the
+    /// answer is that of an estimate that had them all.
+    #[test]
+    fn a_photo_left_out_is_added_when_it_is_downloaded() {
+        let dir = std::env::temp_dir().join(format!("lc-estimate-cloud-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = crate::Session::with_demo().with_fs();
+        s.media.online_only = |file| file.with_extension("cloud").is_file();
+        let ids: Vec<PhotoId> = s.visible().iter().copied().take(3).collect();
+        let o = ExportOptions { resize: Some(Resize::long_edge(300)), ..Default::default() };
+        let jpeg = export_photo(&mut s, ids[0], &ExportOptions::default(), 1).unwrap().bytes;
+        for (id, name) in ids.iter().zip(["one", "two", "three"]) {
+            let file = dir.join(name).with_extension("jpg");
+            std::fs::write(&file, &jpeg).unwrap();
+            let source = lightcraft_catalog::Source::File { path: file.to_string_lossy().into_owned() };
+            let relink = lightcraft_catalog::Op::Relink { id: *id, file_name: format!("{name}.jpg"), source, format: None, kind: None };
+            s.catalog.apply(relink).unwrap();
+        }
+        std::fs::write(dir.join("two.cloud"), []).unwrap();
+        let mut job = prepare_size_estimate(&mut s, &ids, &o).unwrap();
+        let mut run = || {
+            let size = job.run(&AtomicBool::new(false), |_| ()).unwrap().unwrap();
+            (size, job.waits_for(ONLINE_ONLY))
+        };
+        let (without, waits) = run();
+        assert_eq!((without.sampled, without.basis, waits), (2, SizeBasis::Projected, true));
+        assert_eq!(run(), (without, true), "still online only");
+        // the rendered originals are not read again
+        std::fs::remove_file(dir.join("one.jpg")).unwrap();
+        std::fs::remove_file(dir.join("two.cloud")).unwrap();
+        let (all, waits) = run();
+        std::fs::write(dir.join("one.jpg"), &jpeg).unwrap();
+        assert_eq!((all, waits), (estimate(&mut s, &ids, &o), false));
+        assert_eq!((all.sampled, all.basis), (3, SizeBasis::Measured));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Stopped before it begins, an estimate renders nothing.
@@ -363,7 +438,7 @@ mod tests {
     fn a_stopped_estimate_has_no_result() {
         let mut s = crate::Session::with_demo();
         let id = s.active().unwrap();
-        let job = prepare_size_estimate(&mut s, &[id], &ExportOptions::default()).unwrap();
+        let mut job = prepare_size_estimate(&mut s, &[id], &ExportOptions::default()).unwrap();
         assert_eq!(job.run(&AtomicBool::new(true), |_| ()), Ok(None));
     }
 }

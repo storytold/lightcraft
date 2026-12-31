@@ -900,14 +900,14 @@ fn a_size_estimate_makes_no_denoised_picture() {
     let id = photo(&x.s);
     let o = ExportOptions::default();
     set_amount(&mut x.s, 100.0);
-    let job = crate::export::prepare_size_estimate(&mut x.s, &[id], &o).unwrap();
+    let mut job = crate::export::prepare_size_estimate(&mut x.s, &[id], &o).unwrap();
     assert_eq!(job.run(&Default::default(), |_| ()), Err(crate::export::NOT_DENOISED.to_string()));
     assert_eq!(x.runs.load(Ordering::Relaxed), 0);
     let file = export_photo(&mut x.s, id, &o, 1).unwrap();
     let size = crate::export::prepare_size_estimate(&mut x.s, &[id], &o).unwrap().run(&Default::default(), |_| ()).unwrap().unwrap();
     assert_eq!(size.bytes, file.bytes.len() as u64, "made by the export, the picture is used");
     // a damaged picture is not made again for a size, nor one that goes before the estimate runs
-    let job = crate::export::prepare_size_estimate(&mut x.s, &[id], &o).unwrap();
+    let mut job = crate::export::prepare_size_estimate(&mut x.s, &[id], &o).unwrap();
     let runs = x.runs.load(Ordering::Relaxed);
     for file in std::fs::read_dir(x.dir.join("library").join("denoise")).unwrap().flatten() {
         std::fs::write(file.path(), b"damaged").unwrap();
@@ -929,7 +929,7 @@ fn a_size_estimate_is_set_up_without_opening_the_picture() {
     let file = export_photo(&mut x.s, id, &o, 1).unwrap();
     // as if another session had made it
     x.s.media.denoise.remove(id);
-    let job = crate::export::prepare_size_estimate(&mut x.s, &[id], &o).unwrap();
+    let mut job = crate::export::prepare_size_estimate(&mut x.s, &[id], &o).unwrap();
     assert!(x.s.media.denoise.spec(id).is_none(), "the picture was looked at while setting up");
     let size = job.run(&Default::default(), |_| ()).unwrap().unwrap();
     assert_eq!(size.bytes, file.bytes.len() as u64);
@@ -948,7 +948,7 @@ fn a_batch_with_a_photo_the_export_refuses_has_no_size() {
     let jpeg = x.s.catalog.photos().map(|p| p.id).find(|id| *id != raw).unwrap();
     let o = ExportOptions { format: crate::export::ExportFormat::Dng, ..Default::default() };
     for ids in [[raw, jpeg], [jpeg, raw]] {
-        let size = crate::export::prepare_size_estimate(&mut x.s, &ids, &o).and_then(|job| job.run(&Default::default(), |_| ()));
+        let size = crate::export::prepare_size_estimate(&mut x.s, &ids, &o).and_then(|mut job| job.run(&Default::default(), |_| ()));
         assert!(size.is_err(), "{ids:?}: {size:?}");
     }
     x.s.close_library().unwrap();

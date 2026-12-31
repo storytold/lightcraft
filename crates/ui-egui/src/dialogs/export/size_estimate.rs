@@ -7,7 +7,7 @@ use std::sync::{Arc, Weak};
 
 use lightcraft_catalog::PhotoId;
 use lightcraft_engine::export::{
-    ExportOptions, NO_MEMORY, NO_PHOTOS, NO_SUCH_PHOTO, NOT_DEFRINGED, NOT_DENOISED, ONLINE_ONLY, SizeBasis, SizeEstimate, TOO_LARGE,
+    ExportOptions, NO_MEMORY, NO_PHOTOS, NO_SUCH_PHOTO, NOT_DEFRINGED, NOT_DENOISED, ONLINE_ONLY, SizeBasis, SizeEstimate, SizeJob, TOO_LARGE,
     UNKNOWN_ORIGINAL_SIZE, prepare_size_estimate, sampled_photos, size_inputs,
 };
 use serde_json::Value;
@@ -29,15 +29,25 @@ const STOPPED: &str = "the estimate stopped";
 /// The params that name and place files, and so don't change their size.
 const NOT_SIZE: [&str; 7] = ["naming", "startNumber", "destinationMode", "subfolder", "conflict", "addToPhotos", "photosAlbum"];
 
-/// What the worker sends: the estimate as it stands after each photo, then the answer.
+/// What the worker sends: the estimate as it stands after each photo, then the answer, with the job when it left photos
+/// out that are worth another try.
 enum Sent {
     Sofar(SizeEstimate),
-    Done(Result<Option<SizeEstimate>, String>),
+    Done(Result<Option<SizeEstimate>, String>, Option<Box<SizeJob>>),
 }
 
 struct Run {
     rx: Receiver<Sent>,
     cancel: Arc<AtomicBool>,
+    /// Whether it only looks again at photos left out: the size shown stays until it is done.
+    again: bool,
+}
+
+/// The selection in the export's order, and what it was worked out from: the library, the visible list's generation and
+/// the selection as it was made.
+struct Order {
+    of: (u64, u64, Vec<PhotoId>),
+    ids: Arc<[PhotoId]>,
 }
 
 impl Drop for Run {
@@ -53,9 +63,12 @@ pub(crate) struct Sizing {
     of: Option<(u64, f64)>,
     run: Option<Run>,
     done: Option<Result<SizeEstimate, String>>,
-    /// When to try again (seconds of app time), after there was no memory for it, and how often it has been.
+    /// When to try again (seconds of app time), after a refusal that can pass, and how often it has been for memory.
     again: Option<f64>,
     tries: u32,
+    /// The job of the size shown, with the photos it left out that are to be tried again.
+    left: Option<Box<SizeJob>>,
+    order: Option<Order>,
     /// The last [`size_inputs`], and what it was worked out for.
     inputs: Option<(u64, u64)>,
     /// Alive while a worker runs, a stopped one too: it finishes the photo it is on.
@@ -68,19 +81,30 @@ impl Sizing {
         self.done.as_ref()
     }
 
-    /// Take `result` at `now`: what is shown, and whether it is tried again.
-    fn take(&mut self, result: Result<SizeEstimate, String>, now: f64) {
-        let busy = self.tries < RETRIES && matches!(&result, Err(e) if e == NO_MEMORY);
-        self.tries += u32::from(busy);
+    /// Take `result` at `now`, of a job that has `left` photos out: what is shown, and whether it is tried again.
+    fn take(&mut self, result: Result<SizeEstimate, String>, left: Option<Box<SizeJob>>, now: f64) {
+        let refused = |why: &str| match &result {
+            Err(e) => e == why,
+            Ok(_) => left.as_ref().is_some_and(|job| job.waits_for(why)),
+        };
+        let busy = self.tries < RETRIES && refused(NO_MEMORY);
         // (a download can happen at any time, and only the worker may ask the disk whether it has)
-        let retry = busy || matches!(&result, Err(e) if e == ONLINE_ONLY);
+        let retry = busy || refused(ONLINE_ONLY);
+        self.tries += u32::from(busy);
+        self.left = left.filter(|_| retry && result.is_ok());
         (self.again, self.done, self.run) = (retry.then_some(now + RETRY), Some(result), None);
+    }
+
+    /// The selection's order as it was last worked out.
+    #[cfg(test)]
+    pub(crate) fn order(&self) -> Option<Arc<[PhotoId]>> {
+        self.order.as_ref().map(|order| order.ids.clone())
     }
 
     /// As if there had been no memory for the estimate shown, and it was time to try again.
     #[cfg(test)]
     pub(crate) fn refuse(&mut self) {
-        self.take(Err(NO_MEMORY.to_owned()), -RETRY);
+        self.take(Err(NO_MEMORY.to_owned()), None, -RETRY);
     }
 
     /// As if a stopped render were still under way, until the token is dropped.
@@ -95,6 +119,28 @@ impl Sizing {
     pub(crate) fn retries_pending(&self) -> bool {
         self.again.is_some()
     }
+}
+
+/// The selection in the export's order, worked out again only when the selection or the visible list has changed: that
+/// takes a pass over the whole list. One photo has no order.
+fn export_order(app: &mut LightcraftApp) -> Arc<[PhotoId]> {
+    match app.session.selection.ids.as_slice() {
+        [] => return app.session.active().into_iter().collect(),
+        [id] => return Arc::from([*id]),
+        _ => {}
+    }
+    let (library, visible) = (app.session.library_generation(), app.session.visible_shared().0);
+    let selected = &app.session.selection.ids;
+    if let Some(Order { of: (l, v, s), ids }) = &app.export_size.order
+        && (*l, *v) == (library, visible)
+        && s == selected
+    {
+        return ids.clone();
+    }
+    let selected = selected.clone();
+    let ids: Arc<[PhotoId]> = crate::control::export_selection(app).into();
+    app.export_size.order = Some(Order { of: (library, visible, selected), ids: ids.clone() });
+    ids
 }
 
 /// Which photos, in the export's order, and settings an estimate is for.
@@ -141,7 +187,13 @@ fn key(app: &mut LightcraftApp, params: &Value, ids: &[PhotoId]) -> u64 {
 }
 
 fn start(app: &mut LightcraftApp, ctx: &egui::Context, params: &Value, ids: &[PhotoId]) -> Result<Run, String> {
-    let job = prepare_size_estimate(&mut app.session, ids, &ExportOptions::from_json(params))?;
+    // the photos left out of the size shown, or a new estimate
+    let left = app.export_size.left.take();
+    let again = left.is_some();
+    let mut job = match left {
+        Some(job) => job,
+        None => Box::new(prepare_size_estimate(&mut app.session, ids, &ExportOptions::from_json(params))?),
+    };
     let alive = Arc::new(());
     app.export_size.worker = Arc::downgrade(&alive);
     let (tx, rx) = channel();
@@ -154,13 +206,14 @@ fn start(app: &mut LightcraftApp, ctx: &egui::Context, params: &Value, ids: &[Ph
                 let _ = tx.send(Sent::Sofar(size));
                 repaint.request_repaint();
             });
-            let _ = tx.send(Sent::Done(done));
+            let left = [ONLINE_ONLY, NO_MEMORY].iter().any(|why| job.waits_for(why)).then_some(job);
+            let _ = tx.send(Sent::Done(done, left));
             // before the repaint, which starts an estimate that waits for this one
             drop(alive);
             repaint.request_repaint();
         })
         .map_err(|e| e.to_string())?;
-    Ok(Run { rx, cancel })
+    Ok(Run { rx, cancel, again })
 }
 
 /// `count`, the number of photos at the top of the dialog, with the size after it in the same label, where it takes no
@@ -197,8 +250,8 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, count
     let shown = ui.label(egui::RichText::new(&visible).color(t.text_dim));
     if !measuring {
         crate::widgets::register_response("label:exportFileSize", shown.rect, &shown);
-        // (read out once: not after every photo, nor again while a refusal is retried)
-        if app.export_size.run.is_none() || matches!(app.export_size.done, Some(Err(_))) {
+        // (read out once: not after every photo, nor again while a refusal or a photo left out is retried)
+        if app.export_size.run.as_ref().is_none_or(|run| run.again) || matches!(app.export_size.done, Some(Err(_))) {
             crate::widgets::announce_live(&shown);
         }
         // the reason in the tooltip is read and announced with the text
@@ -240,11 +293,18 @@ pub(crate) fn forget_when_closed(app: &mut LightcraftApp) {
 
 /// Take a finished estimate; start one for settings that have settled; drop one for settings that changed.
 fn update(app: &mut LightcraftApp, ctx: &egui::Context, params: &Value, photos: Option<&[PhotoId]>) {
-    let ids = photos.map_or_else(|| crate::control::export_selection(app), <[PhotoId]>::to_vec);
-    let (now, key) = (app.tick_now(), key(app, params, &ids));
+    let order;
+    let ids = match photos {
+        Some(photos) => photos,
+        None => {
+            order = export_order(app);
+            &order
+        }
+    };
+    let (now, key) = (app.tick_now(), key(app, params, ids));
     if app.export_size.of.is_none_or(|(of, _)| of != key) {
-        let (inputs, worker) = (app.export_size.inputs, std::mem::take(&mut app.export_size.worker));
-        app.export_size = Sizing { of: Some((key, now)), inputs, worker, ..Default::default() };
+        let old = std::mem::take(&mut app.export_size);
+        app.export_size = Sizing { of: Some((key, now)), inputs: old.inputs, order: old.order, worker: old.worker, ..Default::default() };
     }
     // (what it said stays while another try is under way)
     if app.export_size.done.is_some() && app.export_size.run.is_none() {
@@ -254,21 +314,22 @@ fn update(app: &mut LightcraftApp, ctx: &egui::Context, params: &Value, photos: 
             Some(_) => {}
         }
     }
-    let mut result = None;
+    let (mut result, mut left) = (None, None);
     while let Some(run) = app.export_size.run.as_ref() {
         match run.rx.try_recv() {
+            Ok(Sent::Sofar(_)) if run.again => {}
             Ok(Sent::Sofar(size)) => app.export_size.done = Some(Ok(size)),
             Err(TryRecvError::Empty) => return,
-            Ok(Sent::Done(Ok(Some(size)))) => result = Some(Ok(size)),
-            Ok(Sent::Done(Ok(None))) | Err(TryRecvError::Disconnected) => result = Some(Err(STOPPED.to_owned())),
-            Ok(Sent::Done(Err(e))) => result = Some(Err(e)),
+            Ok(Sent::Done(Ok(Some(size)), job)) => (result, left) = (Some(Ok(size)), job),
+            Ok(Sent::Done(Ok(None), _)) | Err(TryRecvError::Disconnected) => result = Some(Err(STOPPED.to_owned())),
+            Ok(Sent::Done(Err(e), _)) => result = Some(Err(e)),
         }
         if result.is_some() {
             break;
         }
     }
     if let Some(result) = result {
-        app.export_size.take(result, now);
+        app.export_size.take(result, left, now);
         if app.export_size.again.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(RETRY));
         }
@@ -284,8 +345,8 @@ fn update(app: &mut LightcraftApp, ctx: &egui::Context, params: &Value, photos: 
         return;
     }
     app.export_size.again = None;
-    match start(app, ctx, params, &ids) {
+    match start(app, ctx, params, ids) {
         Ok(run) => app.export_size.run = Some(run),
-        Err(e) => app.export_size.take(Err(e), now),
+        Err(e) => app.export_size.take(Err(e), None, now),
     }
 }

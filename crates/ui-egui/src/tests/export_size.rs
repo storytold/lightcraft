@@ -84,15 +84,17 @@ fn only_a_change_to_the_exported_photos_starts_over() {
     assert!(h.app.export_size.shown().is_none(), "the rating is written into this file");
 }
 
-/// The Export dialog on two photos whose originals are `one.jpg`, on disk, and `two.jpg`, not yet, in `dir`. Returns
-/// the dialog and the bytes of an original.
-fn two_originals(dir: &std::path::Path, online_only: fn(&std::path::Path) -> bool) -> (Headless, Vec<u8>) {
+/// The Export dialog on two photos whose originals are `one.jpg` and `two.jpg` in `dir`, with only those `on_disk`
+/// there. Returns the dialog and the bytes of an original.
+fn two_originals(dir: &std::path::Path, on_disk: &[&str], online_only: fn(&std::path::Path) -> bool) -> (Headless, Vec<u8>) {
     std::fs::create_dir_all(dir).unwrap();
     let mut session = lightcraft_engine::Session::with_demo().with_fs();
     session.media.online_only = online_only;
     let ids: Vec<lightcraft_catalog::PhotoId> = session.visible().iter().copied().take(2).collect();
     let jpeg = lightcraft_engine::export::export_photo(&mut session, ids[0], &Default::default(), 1).unwrap().bytes;
-    std::fs::write(dir.join("one.jpg"), &jpeg).unwrap();
+    for name in on_disk {
+        std::fs::write(dir.join(name), &jpeg).unwrap();
+    }
     for (id, name) in ids.iter().zip(["one.jpg", "two.jpg"]) {
         session
             .catalog
@@ -118,7 +120,7 @@ fn two_originals(dir: &std::path::Path, online_only: fn(&std::path::Path) -> boo
 #[test]
 fn a_reconnected_original_gets_its_size() {
     let dir = std::env::temp_dir().join(format!("lc-export-size-{}", std::process::id()));
-    let (mut h, jpeg) = two_originals(&dir, |_| false);
+    let (mut h, jpeg) = two_originals(&dir, &["one.jpg"], |_| false);
     assert!(h.step_until(T, |h| h.app.export_size.shown().is_some_and(Result::is_err)), "no file, no size");
     std::fs::write(dir.join("two.jpg"), jpeg).unwrap();
     assert!(h.step_until(T, |h| h.app.export_size.shown().is_some_and(Result::is_ok)), "the refusal stays");
@@ -129,12 +131,17 @@ fn a_reconnected_original_gets_its_size() {
 #[test]
 fn a_downloaded_original_gets_its_size() {
     let dir = std::env::temp_dir().join(format!("lc-export-cloud-{}", std::process::id()));
-    let (mut h, jpeg) = two_originals(&dir, |file| file.with_extension("cloud").is_file());
-    std::fs::write(dir.join("two.jpg"), jpeg).unwrap();
+    // (both there from the start: a file that turns up would start the estimate over)
+    let (mut h, _) = two_originals(&dir, &["one.jpg", "two.jpg"], |file| file.with_extension("cloud").is_file());
     std::fs::write(dir.join("one.cloud"), []).unwrap();
+    std::fs::write(dir.join("two.cloud"), []).unwrap();
+    let measured = |h: &Headless| h.app.export_size.shown().and_then(|size| size.as_ref().ok()).map(|size| size.sampled);
     assert!(h.step_until(T, |h| h.app.export_size.shown().is_some_and(Result::is_err)), "online only, no size");
     std::fs::remove_file(dir.join("one.cloud")).unwrap();
-    assert!(h.step_until(T, |h| h.app.export_size.shown().is_some_and(Result::is_ok)), "the refusal stays");
+    assert!(h.step_until(T, |h| measured(h) == Some(1)), "the refusal stays");
+    // the second is still left out of a size that is shown
+    std::fs::remove_file(dir.join("two.cloud")).unwrap();
+    assert!(h.step_until(T, |h| measured(h) == Some(2)), "the second photo is left out");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -188,9 +195,8 @@ fn closing_the_dialog_drops_the_estimate() {
     }
 }
 
-/// A batch is projected from its first photo, so sorting the grid while the dialog is open starts over.
-#[test]
-fn sorting_the_grid_starts_a_batch_over() {
+/// The Export dialog on the first three photos of a grid sorted by file name.
+fn batch() -> Headless {
     let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1400.0, 1300.0], 1.0);
     h.settle(T);
@@ -198,6 +204,31 @@ fn sorting_the_grid_starts_a_batch_over() {
     let ids: Vec<u64> = h.app.session.visible().iter().take(3).map(|id| id.0).collect();
     h.app.run("library.select", json!({"ids": ids})).unwrap();
     h.app.run("dialog.export", json!({})).unwrap();
+    h
+}
+
+/// Ordering a batch takes a pass over the whole grid, so a frame that changes nothing keeps the order, and a sort drops
+/// it. One photo has none to work out.
+#[test]
+fn the_order_of_a_batch_is_kept_until_the_grid_changes() {
+    let mut h = batch();
+    bytes(&mut h);
+    let first = h.app.export_size.order().expect("an order");
+    h.step();
+    assert!(std::sync::Arc::ptr_eq(&first, &h.app.export_size.order().unwrap()), "ordered again");
+    h.app.run("library.sort", json!({"key": "fileName", "ascending": false})).unwrap();
+    h.step();
+    let sorted = h.app.export_size.order().unwrap();
+    assert!(sorted.iter().eq(first.iter().rev()), "{sorted:?} after {first:?}");
+    let mut h = dialog();
+    bytes(&mut h);
+    assert!(h.app.export_size.order().is_none(), "one photo was ordered");
+}
+
+/// A batch is projected from its first photo, so sorting the grid while the dialog is open starts over.
+#[test]
+fn sorting_the_grid_starts_a_batch_over() {
+    let mut h = batch();
     bytes(&mut h);
     h.app.run("library.sort", json!({"key": "fileName", "ascending": false})).unwrap();
     h.step();
