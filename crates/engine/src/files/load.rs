@@ -71,12 +71,12 @@ fn denoised_camera_rgb(raw: &lightcraft_raw::RawImage, spec: &DenoiseSpec, facto
     if header.key != spec.key || (header.width, header.height) != (a.width, a.height) {
         return None;
     }
-    if raw.opcodes.list3.is_empty() {
-        let c = raw.develop_crop(a.width, a.height);
+    let c = raw.develop_crop(a.width, a.height);
+    if raw.opcodes.list3.is_empty() && lightcraft_raw::stretched_height(c.height, raw.pixel_aspect) == c.height {
         let window = Window { x: c.x, y: c.y, width: c.width, height: c.height };
         product::read_window(&spec.product, &spec.key, Some(window), factor, None).ok()
     } else {
-        // (the plain development is not binned either when the file has opcodes of this kind: `factor` is 1)
+        // The plain development also skips binning for list 3 opcodes and non-square pixels.
         let whole = product::read(&spec.product, &spec.key, 1).ok()?;
         Some(raw.finish_demosaiced(whole))
     }
@@ -608,6 +608,25 @@ fn with_dng_lens_ops<R, L, T>(
 /// must not replace the profile's curve or the contrast kept for it. Without one, the fitted look leads as before.
 fn camera_tone_of<T>(profile: bool, look: Option<T>, curve: Option<T>, kept: Option<T>) -> Option<T> {
     if profile { curve.or(kept).or(look) } else { look.or(curve).or(kept) }
+}
+
+#[cfg(test)]
+#[test]
+fn cached_denoise_stretches_linear_pixels_like_the_original() {
+    let (w, h) = (32, 24);
+    let rgb = Rgb32f::filled(w, h, [0.25, 0.5, 0.75]);
+    let bytes = lightcraft_raw::write_rendered_dng(w, h, rgb.data.as_flattened(), &lightcraft_color::REC2020, &Default::default(), None).unwrap();
+    let mut raw = lightcraft_raw::decode(&bytes).unwrap();
+    raw.pixel_aspect = 2.0;
+    let dir = crate::tests_xmp::temp_dir("linear-pixel-aspect");
+    let spec = DenoiseSpec { product: dir.join("test.lcdn"), key: "non-square".into(), make: None };
+    lightcraft_denoise::product::write(&spec.product, &rgb, &spec.key).unwrap();
+    let twin = denoised_camera_rgb(&raw, &spec, 1).unwrap();
+    let plain = raw.finish_demosaiced(rgb);
+    assert_ne!(plain.height, h);
+    assert_eq!((twin.width, twin.height), (plain.width, plain.height));
+    assert_eq!(twin.data, plain.data);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[cfg(test)]

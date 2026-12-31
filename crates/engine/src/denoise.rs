@@ -9,10 +9,10 @@
 //!
 //! What runs where: the session thread only decides (which photos, which model) and keeps an index of what is ready
 //! ([`crate::media::DenoiseIndex`], memory only). One background thread at a time decodes a photo, runs the model on
-//! its mosaic tile by tile and writes the product ([`make_product`]); an export that finds its photo's product missing
+//! its mosaic or cleans its linear RGB and writes the product ([`make_product`]); an export that finds its photo's product missing
 //! makes it itself, on its own thread, so it never comes out without the denoise it was asked for.
 //!
-//! Failure is a message, never a panic: a file that is not a Bayer raw, a model that does not load, a full disk, a
+//! Failure is a message, never a panic: a file with an unsupported layout, a model that does not load, a full disk, a
 //! panic inside the runtime and a cancelled job all end as an [`Outcome`] the pump records.
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -66,6 +66,14 @@ pub(crate) use settings::{
 };
 pub(crate) use state::State;
 pub use state::{Pace, PhotoState};
+
+/// An export must honour the selected model. A historical preview can show the plain
+/// picture if its saved model cannot process the original.
+#[derive(Clone, Copy)]
+pub(crate) enum ProductRequest {
+    Export,
+    Snapshot { make_missing: bool },
+}
 
 // Two stacked cfgs (not `all(test, feature = …)`): clippy only recognises a plain `cfg(test)`
 // module as test code, so the `allow-*-in-tests` settings in clippy.toml apply to its helpers.

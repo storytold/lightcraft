@@ -84,6 +84,7 @@ pub fn pump_background(app: &mut LightcraftApp, ctx: &egui::Context, now: f64) {
     let generation = v["generation"].as_u64().unwrap_or(0);
     if generation != c.generation {
         c.generation = generation;
+        c.photo_info = None;
         ctx.request_repaint();
     }
     c.active = v["active"] == true;
@@ -226,6 +227,7 @@ pub fn detail_model(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) -> 
             .as_array()
             .into_iter()
             .flatten()
+            .filter(|row| row["available"] != false)
             .filter_map(|row| row["id"].as_str().map(|method| Entry::new(Some(method.to_owned()), method_name(row, method))))
             .collect();
         // If a saved version is unavailable, the installed replacement may have the same model ID.
@@ -253,13 +255,12 @@ pub fn detail_model(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) -> 
             ui.ctx().request_repaint();
         }
         if !available {
-            let warning = ui.add(
-                egui::Label::new(
-                    RichText::new(tr("The saved method is unavailable. Choose an installed method or reinstall the saved model."))
-                        .color(t.text_label),
-                )
-                .wrap(),
-            );
+            let reason = if model["compatible"] == false {
+                tr("Installed models require a Bayer raw. Choose Built-in for this linear RGB raw.")
+            } else {
+                tr("The saved method is unavailable. Choose an installed method or reinstall the saved model.")
+            };
+            let warning = ui.add(egui::Label::new(RichText::new(reason).color(t.text_label)).wrap());
             ui.ctx().accesskit_node_builder(warning.id, |node| node.set_live(egui::accesskit::Live::Polite));
         }
     });
@@ -508,7 +509,11 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         let dl = downloads.iter().find(|d| d["id"] == m["id"]);
         model_row(app, ui, t, m, dl, runtime);
     }
-    hint(ui, t, "Works on raw files from cameras with a standard (Bayer) sensor. Other files keep their normal noise reduction.");
+    hint(
+        ui,
+        t,
+        "All methods work on Bayer raws. For three-channel linear raws, choose Built-in. It uses the processor. X-Trans mosaics can use manual noise reduction.",
+    );
     work_section(app, ui, t, &list);
 }
 

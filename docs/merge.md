@@ -143,7 +143,7 @@ RGB space.
   the file's transfer function is undone; the recovered curve is one per channel for the whole bracket (for the
   whole set in an HDR panorama). Exposure times are corrected by up to a third of a stop only for the gain test: the
   fit itself takes them as EXIF gives them, so their errors can still bend the curve slightly.
-- AI Denoise doesn't run on merged DNGs (they are linear RGB; the denoiser takes Bayer raws), unlike Lightroom's.
+- For a three-channel linear DNG from HDR merge, choose [Built-in](denoise.md#three-channel-linear-raws). Installed denoise models require a Bayer mosaic.
 - Boundary Warp is a separable stretch, not a content-preserving mesh warp; Fill Edges is diffusion,
   not patch synthesis.
 - *Create Stack*: the result goes on top of a collapsed stack of its sources (`Catalog::stack_with_ops`); its

@@ -13,6 +13,8 @@ use crate::manifest::{DenoiserManifest, Domain, Gain};
 use crate::nlm::{self, Stabiliser, Tuning};
 use crate::run::{Error, TileRunner};
 
+pub mod linear_rgb;
+
 /// Id of the built-in denoiser; no installed model may use it (the models folder is never searched for it).
 pub const ID: &str = "builtin";
 /// Changes when the algorithm does, so that cached pictures made by an older one are made again.
@@ -210,21 +212,8 @@ pub fn estimate_noise_with(mosaic: &[f32], width: usize, height: usize, probe: &
         while by + b < ph {
             let mut bx = 1;
             while bx + b < pw {
-                let (mut sum, mut sq, mut top) = (0f64, 0f64, f32::MIN);
-                for y in by..by + b {
-                    for x in bx..bx + b {
-                        let m = at(x, y);
-                        let r = 4.0 * m - 2.0 * (at(x - 1, y) + at(x + 1, y) + at(x, y - 1) + at(x, y + 1))
-                            + (at(x - 1, y - 1) + at(x + 1, y - 1) + at(x - 1, y + 1) + at(x + 1, y + 1));
-                        sum += f64::from(m);
-                        sq += f64::from(r * r);
-                        top = top.max(m);
-                    }
-                }
-                let cells = (b * b) as f64;
-                let (mean, variance) = ((sum / cells) as f32, (sq / cells / 36.0) as f32);
-                if top < CLIPPED && mean.is_finite() && variance.is_finite() {
-                    blocks.push((mean, variance));
+                if let Some(block) = noise_block(&at, bx, by, b, CLIPPED) {
+                    blocks.push(block);
                 }
                 bx += b;
             }
@@ -232,6 +221,24 @@ pub fn estimate_noise_with(mosaic: &[f32], width: usize, height: usize, probe: &
         }
     }
     fit_quiet_blocks(blocks, probe.quantile, probe.correction)
+}
+
+/// Mean and noise variance in a square of one colour, with one sample of context on each side.
+fn noise_block(at: &impl Fn(usize, usize) -> f32, bx: usize, by: usize, b: usize, clip: f32) -> Option<(f32, f32)> {
+    let (mut sum, mut sq, mut top) = (0f64, 0f64, f32::MIN);
+    for y in by..by + b {
+        for x in bx..bx + b {
+            let m = at(x, y);
+            let r = 4.0 * m - 2.0 * (at(x - 1, y) + at(x + 1, y) + at(x, y - 1) + at(x, y + 1))
+                + (at(x - 1, y - 1) + at(x + 1, y - 1) + at(x - 1, y + 1) + at(x + 1, y + 1));
+            sum += f64::from(m);
+            sq += f64::from(r * r);
+            top = top.max(m);
+        }
+    }
+    let cells = (b * b) as f64;
+    let (mean, variance) = ((sum / cells) as f32, (sq / cells / 36.0) as f32);
+    (top < clip && mean.is_finite() && variance.is_finite()).then_some((mean, variance))
 }
 
 /// Fit `variance = a · signal + b` through the `(mean, variance)` of blocks: at each brightness (about 300 blocks of
