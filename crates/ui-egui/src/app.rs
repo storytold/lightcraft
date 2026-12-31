@@ -572,6 +572,26 @@ impl LightcraftApp {
         }
     }
 
+    /// Raws that could be developed now but stay on their embedded preview, because their old Smart Preview couldn't be
+    /// replaced: the located photo, or copies of it already at that file. Says which and why. The reload tries that
+    /// again; it takes the selected photos, and Locate also works on one that isn't.
+    fn toast_relinked_preview_only(&mut self, id: &str, r: &Result<Value, CommandError>) {
+        if id != "photo.relink" {
+            return;
+        }
+        let held = r.as_ref().ok().and_then(|v| v["heldBack"].as_array()).map(Vec::as_slice).unwrap_or_default();
+        let photo = |h: &Value| {
+            let p = self.session.catalog.photo(lightcraft_catalog::PhotoId(h["id"].as_u64()?))?;
+            // (a copy by its own name too: it shares the photo's file name)
+            let name = p.copy_name.as_ref().map_or_else(|| p.file_name.clone(), |c| format!("{} ({c})", p.file_name));
+            Some((name, h["reason"].as_str()?.to_string()))
+        };
+        let held: Vec<_> = held.iter().filter_map(photo).collect();
+        if !held.is_empty() {
+            self.toast_error_now(still_preview_only(&held));
+        }
+    }
+
     /// The toast for a command that measured several frames: how many could not be measured (a conversion of a
     /// selection, a paste or a sync), or how many a roll measurement used.
     /// A keyboard move in a Custom Order with nothing to move says so, instead of looking like it did nothing.
@@ -894,6 +914,7 @@ impl LightcraftApp {
             self.ui.toast = Some((message, until, None));
         }
         self.toast_unmoved(id, r);
+        self.toast_relinked_preview_only(id, r);
         self.toast_kept_notices(r.as_ref().ok());
         // a conversion that went on without a measurement: the scan could not be measured (rule: no partial result as success)
         if matches!(id, "develop.negative" | "develop.negativePick")
@@ -1126,6 +1147,13 @@ impl LightcraftApp {
         };
         if failed > 0 {
             msg.push_str(&crate::i18n::tr_format!(" · {failed} couldn't be rendered", failed = failed));
+        }
+        let wrong = b.wrong_size.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len();
+        if wrong > 0 {
+            msg.push_str(&crate::i18n::tr_format!(
+                " · {wrong} without a large preview: the stored size doesn't match the file (use Reload from Disk)",
+                wrong = wrong
+            ));
         }
         let again = b.again();
         if again > 0 {
@@ -1773,6 +1801,25 @@ pub(crate) fn detect_summary(v: &Value) -> String {
         (f, 1) => format!("Found {}", plural(f, "face")),
         (f, _) => format!("Found {} in {}", plural(f, "face"), plural(with, "photo")),
     }
+}
+
+/// What the window says about raws that stay on their embedded preview: their names and why, each with its own reason
+/// where the reasons differ. `held` has at least one.
+pub(crate) fn still_preview_only(held: &[(String, String)]) -> String {
+    if let [(name, why)] = held {
+        return i18n::tr_format!(
+            "{name} is not yet developed from the raw data. Select it and choose Photo → Reload from Disk to try again. {why}",
+            name = name,
+            why = why
+        );
+    }
+    let same = held.windows(2).all(|two| two[0].1 == two[1].1);
+    let why = if same { held[0].1.clone() } else { held.iter().map(|(name, why)| format!("{name}: {why}")).collect::<Vec<_>>().join("; ") };
+    i18n::tr_format!(
+        "{names} are not yet developed from the raw data. Select them and choose Photo → Reload from Disk to try again. {why}",
+        names = held.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", "),
+        why = why
+    )
 }
 
 /// The error toast of a Read Metadata from File or Save Metadata to File (`id`) whose result names photos it couldn't
