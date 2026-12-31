@@ -250,3 +250,21 @@ fn window_matches_the_whole_render(info: &SourceInfo, mut s: DevelopSettings) {
     let mean = sum / n;
     assert!(max <= 3 && mean <= 0.6, "max {max}, mean {mean:.3}");
 }
+
+/// Global Highlights is already applied in the ProRAW tone chain. A local adjustment still uses the range.
+#[test]
+fn only_masked_highlights_need_the_frame_range_on_proraw() {
+    let (src, info, req) = (scene(), proraw_info(), RenderRequest::fit(96, 96));
+    let measured = |info: &SourceInfo, s: &DevelopSettings| crate::plan(&src, info, s, &req).hs_range.is_some();
+    let mut s = DevelopSettings::for_raw(5200.0, 4.0);
+    s.light.highlights = -60.0;
+    assert!(!measured(&info, &s));
+    assert!(measured(&SourceInfo { proraw: None, ..info.clone() }, &s));
+    s.masks.push(crate::tests_blacks::gradient(lightcraft_develop::LocalAdjustments { highlights: -40.0, ..Default::default() }));
+    assert!(measured(&info, &s));
+    s.light.highlights = 0.0;
+    assert!(measured(&info, &s));
+    s.masks[0].visible = false;
+    s.light.highlights = 60.0;
+    assert!(!measured(&info, &s));
+}

@@ -160,7 +160,7 @@ pub(crate) fn choose_from(s: &mut Session, db: &lightcraft_lensdb::LensDb, name:
     if !ops.is_empty() {
         s.commit("Choose Lens Profile", Op::Batch { ops })?;
         for id in &chosen {
-            s.media.forget(PhotoId(*id));
+            s.media.forget_pixels(PhotoId(*id));
         }
     }
     Ok(json!({"chosen": chosen, "skipped": skipped}))
