@@ -41,14 +41,19 @@ impl BestTwo {
         }
     }
 
-    fn mean(&self) -> Option<f32> {
-        let first = self.matches.first()?.1;
-        Some(self.matches.get(1).map_or(first, |(_, second)| (first + second) / 2.0))
+    fn mean(&self, top: usize) -> Option<f32> {
+        let count = top.clamp(1, lightcraft_faces::matching::MAX_TOP_FACES);
+        let slice = self.matches.get(..self.matches.len().min(count))?;
+        if slice.is_empty() {
+            return None;
+        }
+        Some(slice.iter().map(|(_, s)| *s).sum::<f32>() / slice.len() as f32)
     }
 
-    fn remove(&mut self, removed: &HashSet<Key>) -> bool {
+    fn remove(&mut self, removed: &HashSet<Key>, top: usize) -> bool {
+        let need = top.clamp(1, lightcraft_faces::matching::MAX_TOP_FACES) - 1;
         self.matches.retain(|(key, _)| !removed.contains(key));
-        self.omitted_max.is_none_or(|bound| self.matches.get(1).is_some_and(|(_, second)| *second >= bound))
+        self.omitted_max.is_none_or(|bound| self.matches.get(need).is_some_and(|(_, score)| *score >= bound))
     }
 }
 
@@ -70,6 +75,7 @@ impl Candidate {
 pub(crate) struct Suggestions {
     pub name: String,
     pub tag: String,
+    pub top: usize,
     pub index_edits: u64,
     pub stamp: Option<(u64, u64)>,
     gallery: Vec<Face>,
@@ -86,6 +92,7 @@ impl Suggestions {
         Self {
             name,
             tag,
+            top: lightcraft_faces::matching::TOP_FACES,
             index_edits: 0,
             stamp: None,
             gallery: Vec::new(),
@@ -95,6 +102,11 @@ impl Suggestions {
             published_next: 0,
             deferred: false,
         }
+    }
+
+    pub fn with_top(mut self, top: usize) -> Self {
+        self.top = top.clamp(1, lightcraft_faces::matching::MAX_TOP_FACES);
+        self
     }
 
     /// Removing an example only invalidates candidates whose shortlist no longer proves their best two.
@@ -149,6 +161,7 @@ impl Suggestions {
         added.sort_by_key(|face| face.key);
         self.gallery.extend(added);
         let mut previous: HashMap<_, _> = std::mem::take(&mut self.candidates).into_iter().map(|c| (c.face.key, c)).collect();
+        let top = self.top;
         self.candidates = candidates
             .into_iter()
             .filter_map(|face| {
@@ -156,8 +169,10 @@ impl Suggestions {
                     self.deferred = true;
                     return None;
                 }
-                let old =
-                    previous.remove(&face.key).filter(|old| same_face(&old.face, &face)).and_then(|mut old| old.best.remove(&removed).then_some(old));
+                let old = previous
+                    .remove(&face.key)
+                    .filter(|old| same_face(&old.face, &face))
+                    .and_then(|mut old| old.best.remove(&removed, top).then_some(old));
                 Some(match old {
                     Some(old) => Candidate { face, compared: retained_prefix.get(old.compared).copied().unwrap_or(0), ..old },
                     None => Candidate { face, best: BestTwo::default(), compared: 0 },
@@ -223,7 +238,7 @@ impl Suggestions {
         }
         let mut scores: HashMap<_, _> = self.published.drain(..).collect();
         for candidate in self.candidates.get(self.published_next..self.next).unwrap_or_default() {
-            if let Some(score) = candidate.best.mean() {
+            if let Some(score) = candidate.best.mean(self.top) {
                 scores.insert(candidate.face.key, score);
             }
         }
@@ -452,9 +467,9 @@ mod tests {
         for i in 0..10 {
             best.add((i, 0), 1.0 - i as f32 * 0.1);
         }
-        assert!(best.remove(&(0..6).map(|i| (i, 0)).collect()));
+        assert!(best.remove(&(0..6).map(|i| (i, 0)).collect(), 2));
         best.add((20, 0), -0.5);
-        assert!(!best.remove(&HashSet::from([(6, 0)])), "discarded examples may outrank the new low spare; require a fresh score");
+        assert!(!best.remove(&HashSet::from([(6, 0)]), 2), "discarded examples may outrank the new low spare; require a fresh score");
     }
 
     #[test]
