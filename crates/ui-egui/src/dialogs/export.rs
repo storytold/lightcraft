@@ -2,6 +2,7 @@ use self::core::{check, choice_combo, num};
 use super::{ControlSpec, LightcraftApp, Section, SettingsGroup, Tokens, Track};
 
 mod core;
+pub(crate) mod size_estimate;
 
 /// Copy the active photo with the current draft. Leave the file export open and unchanged.
 pub(super) fn copy_photo(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &super::Dialog) {

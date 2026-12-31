@@ -13,11 +13,14 @@ use crate::media::{FailedScan, FlatScan, LearnedFacts, NegativeFrame, SourceLeve
 use crate::{PhotoId, Result, Session};
 
 /// The photo's conversion as the panel and the control channel see it.
-fn state(n: &Negative, c: &str) -> Result<Value> {
+fn state(d: &DevelopSettings, c: &str) -> Result<Value> {
+    let n = &d.negative;
     let mut v = serde_json::to_value(n).map_err(|e| bad(c, format!("the conversion could not be described: {e}")))?;
     if let Some(o) = v.as_object_mut() {
         o.insert("presetName".into(), json!(lightcraft_pipeline::negative::preset_of(n).name));
         o.insert("balance".into(), json!(if n.measure_neutral { "neutral" } else { "scene" }));
+        // (`range` is the stored number, which can mean automatic)
+        o.insert("dynamicRange".into(), json!(lightcraft_pipeline::negative::dynamic_range(d)));
     }
     Ok(v)
 }
@@ -89,7 +92,7 @@ impl Reading {
         if let Self::Measured(m) = self {
             d.negative.measured = Some(m);
         }
-        let mut out = state(&d.negative, c)?;
+        let mut out = state(&d, c)?;
         s.set_develop(id, d, label)?;
         if let Self::Unmeasurable { image, frame, reason } = self {
             s.media.remember_unmeasurable(id, &image, frame);
@@ -285,15 +288,15 @@ pub(crate) fn remeasure_for_choice(
 
 /// Whether `a` and `b` give the same positive of a scan.
 pub(crate) fn converts_alike(a: &DevelopSettings, b: &DevelopSettings) -> bool {
-    use lightcraft_pipeline::negative::enabled;
-    enabled(a) == enabled(b) && (!enabled(a) || read_by_conversion(&a.negative) == read_by_conversion(&b.negative))
+    use lightcraft_pipeline::negative::{carried, enabled};
+    enabled(a) == enabled(b) && carried(a) == carried(b) && (!enabled(a) || read_by_conversion(a) == read_by_conversion(b))
 }
 
-/// `n` as the conversion reads it: out of range numbers fitted, and the Advanced-only choices
+/// The conversion settings of `s` as the conversion reads them: out of range numbers fitted, and the Advanced-only choices
 /// (including the picked base and gray point) left out in Simple. Advanced with all of them at their
 /// defaults converts as Simple does, so the flag alone is left out too.
-fn read_by_conversion(n: &lightcraft_develop::Negative) -> lightcraft_develop::Negative {
-    let mut n = n.sanitized();
+fn read_by_conversion(s: &DevelopSettings) -> lightcraft_develop::Negative {
+    let mut n = s.negative.sanitized();
     // (the balance choice reaches the positive only through the measurement it made, compared as stored)
     n.measure_neutral = Negative::default().measure_neutral;
     n.measure_border = Negative::default().measure_border;
@@ -343,7 +346,7 @@ fn read_by_conversion(n: &lightcraft_develop::Negative) -> lightcraft_develop::N
         simple.advanced = false;
         return simple;
     }
-    if lightcraft_pipeline::negative::gray_overrides_balance(&n) {
+    if lightcraft_pipeline::negative::gray_overrides_balance(s) {
         // (a picked gray point that can be made gray states what is neutral: the renderer ignores the measured balance)
         if let Some(m) = n.measured.as_mut() {
             m.balance = [1.0; 3];
@@ -842,7 +845,7 @@ impl ConvertRun {
             let mut next = (**d).clone();
             let measured_now = measured.is_some();
             edit.apply(&mut next, plan, measured);
-            let mut out = state(&next.negative, c)?;
+            let mut out = state(&next, c)?;
             out["id"] = json!(id.0);
             if measured_now {
                 out["border"] = json!(plan.percent);
@@ -911,7 +914,7 @@ impl RollPlan {
         let own = |id| s.develop_of(id).map(|d| d.negative.measure_neutral);
         let neutral = match balance(p, c)? {
             Some(n) => n,
-            None => s.active().filter(|a| ids.contains(a)).and_then(own).or_else(|| own(first)).unwrap_or(true),
+            None => s.active().filter(|a| ids.contains(a)).and_then(own).or_else(|| own(first)).unwrap_or(Negative::default().measure_neutral),
         };
         let before: Vec<_> = ids.iter().filter_map(|id| s.develop_of(*id).map(|d| (*id, d))).collect();
         let wanted: Vec<_> = before.iter().map(|(id, d)| (*id, Some(d.clone()))).collect();
@@ -1001,7 +1004,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Convert Negative",
                 [],
                 None,
-                "{photos?: [photo ids] (default: the active photo with Auto Sync; a list, even of one photo, converts only those photos, no Auto Sync, one undo step; with several, the ones that have no measurement are measured, each on its own scan, and `measure: true` measures each again, one undo step, a slider drag in progress on one of them is an error: end or cancel it first, the result is {photos: [{id, …the conversion}], notMeasured?: [{id, reason}]} (a list of one photo returns the conversion itself) and a frame that has no measurement and no tonal range converts without one), on?: bool (default true; false changes the other choices and leaves the conversion off), advanced?: bool, preset?: film preset name, tone?, look?: names (\"\" = the preset's), wb?: name (\"\" = As Shot: presets set none), balance?: \"neutral\" (default: the measurement brings the channel medians together) | \"scene\" (the scene keeps its own colour); a change measures the scan again, also while off, measure?: bool (measure the scan again, also while off), border?: 0..45 (% of each edge the measurement leaves out, default 8, kept for the photo's later measurements; stating it measures the scan again, not with measure: false; the result's `border` is the one used), clearBase?: bool, clearGray?: bool} — the photo is a film negative, converted to a positive; switching it on measures the scan when it has no measurement yet (if the frame has no tonal range the conversion goes on with no measurement and the result has `notMeasured`: the reason, for the active photo once for the current preview and framing while conversion stays on; an unreadable scan, a crop with no pixels, a stated measure, border or balance still fails); an Auto white balance is worked out again on the positive → the conversion",
+                "{photos?: [photo ids] (default: the active photo with Auto Sync; a list, even of one photo, converts only those photos, no Auto Sync, one undo step; with several, the ones that have no measurement are measured, each on its own scan, and `measure: true` measures each again, one undo step, a slider drag in progress on one of them is an error: end or cancel it first, the result is {photos: [{id, …the conversion}], notMeasured?: [{id, reason}]} (a list of one photo returns the conversion itself) and a frame that has no measurement and no tonal range converts without one), on?: bool (default true; false changes the other choices and leaves the conversion off), advanced?: bool, preset?: film preset name, tone?, look?: names (\"\" = the preset's), wb?: name (\"\" = As Shot: presets set none), balance?: \"scene\" (default for a new conversion: only the black and white points are neutral, the scene keeps its own colour) | \"neutral\" (the measurement also brings the channel medians together); a change measures the scan again, also while off, measure?: bool (measure the scan again, also while off), border?: 0..45 (% of each edge the measurement leaves out, default 8, kept for the photo's later measurements; stating it measures the scan again, not with measure: false; the result's `border` is the one used), clearBase?: bool, clearGray?: bool} — the photo is a film negative, converted to a positive; switching it on measures the scan when it has no measurement yet (if the frame has no tonal range the conversion goes on with no measurement and the result has `notMeasured`: the reason, for the active photo once for the current preview and framing while conversion stays on; an unreadable scan, a crop with no pixels, a stated measure, border or balance still fails); an Auto white balance is worked out again on the positive → the conversion",
                 has_active,
                 |s, p| {
                     let c = "develop.negative";

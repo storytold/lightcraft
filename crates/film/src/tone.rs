@@ -10,10 +10,14 @@ use crate::{Params, finite};
 /// - **Cinematic**: smooth, low-contrast mid-tones and shadows with strong highlight
 ///   separation, the look of scanned cine film; `Flat` lifts the toe further, `Rich` adds
 ///   contrast.
+/// - **Film**: the film's own contrast raised a little about middle grey, a power of the light with
+///   no toe and no shoulder, so tones keep their ratios up to white and past it
+///   ([`crate::Converter::with_headroom`]).
 /// - **Lab**: the contrast of a lab scanner, tones close to clipping. `Standard` is the
 ///   default; the others change the steepness on one side or both.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tone {
+    Film,
     Linear,
     LinearDeep,
     LinearFlat,
@@ -31,7 +35,7 @@ pub enum Tone {
 }
 
 /// A profile's shape: logistic steepness on the shadow and highlight sides (0 = straight),
-/// a black lift, a white ceiling and a mid-tone gamma.
+/// a black lift, a white ceiling, a mid-tone gamma and a gain on the light before it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Profile {
     k_lo: f32,
@@ -39,11 +43,18 @@ struct Profile {
     lift: f32,
     ceiling: f32,
     gamma: f32,
+    gain: f32,
 }
+
+/// The contrast of [`Tone::Film`]: stops of light out per stop of the positive.
+const FILM_CONTRAST: f32 = 1.15;
+/// Where that contrast turns: middle grey stays where it is.
+const FILM_PIVOT: f32 = 0.18;
 
 impl Tone {
     /// Every profile with its parameter name, in menu order.
-    pub const ALL: [(Tone, &'static str); 13] = [
+    pub const ALL: [(Tone, &'static str); 14] = [
+        (Tone::Film, "film"),
         (Tone::Linear, "linear"),
         (Tone::LinearDeep, "linear_deep"),
         (Tone::LinearFlat, "linear_flat"),
@@ -72,9 +83,16 @@ impl Tone {
         self.profile().gamma
     }
 
+    /// The gain on the linear positive before that gamma, applied with the white point by the converter. A film
+    /// curve `pivot · (v / pivot)^gamma` is one: it puts the measured white a little above the display's.
+    pub fn gain(self) -> f32 {
+        self.profile().gain
+    }
+
     fn profile(self) -> Profile {
-        let p = |k_lo, k_hi, lift, ceiling, gamma| Profile { k_lo, k_hi, lift, ceiling, gamma };
+        let p = |k_lo, k_hi, lift, ceiling, gamma| Profile { k_lo, k_hi, lift, ceiling, gamma, gain: 1.0 };
         match self {
+            Self::Film => Profile { gain: libm::powf(FILM_PIVOT, 1.0 / FILM_CONTRAST - 1.0), ..p(0.0, 0.0, 0.0, 1.0, FILM_CONTRAST) },
             Self::Linear => p(0.0, 0.0, 0.0, 1.0, 1.0),
             Self::LinearDeep => p(0.0, 0.0, 0.0, 1.0, 1.15),
             Self::LinearFlat => p(0.0, 0.0, 0.04, 0.97, 1.0),
@@ -151,6 +169,14 @@ impl Curve {
             && self.expand_highs <= 0.0
             && self.soft_highs <= 0.0
             && self.soft_lows <= 0.0
+    }
+
+    /// The curve's slope at white in stops of light out per stop in: how it goes on past its end.
+    pub fn slope_at_white(&self) -> f32 {
+        const H: f32 = 1.0 / 1024.0;
+        let top = self.apply(1.0);
+        // (d ln(linear) is 2.4 · d encoded / (encoded + 0.055) on both sides)
+        ((top - self.apply(1.0 - H)) / H * 1.055 / (top + 0.055)).max(0.0)
     }
 
     /// `x` (sRGB-encoded, 0..1) through the curve, 0..1.
@@ -273,7 +299,8 @@ mod tests {
             let lo = c.apply(0.0);
             let hi = c.apply(1.0);
             assert!((0.0..=0.07).contains(&lo) && (0.96..=1.0).contains(&hi), "{name}: ends {lo} {hi}");
-            if tone != Tone::Linear && tone != Tone::LinearDeep {
+            // (these two are a gamma, which the converter applies)
+            if ![Tone::Linear, Tone::LinearDeep, Tone::Film].contains(&tone) {
                 assert!(!c.is_identity(), "{name}");
             }
         }

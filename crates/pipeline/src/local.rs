@@ -603,7 +603,7 @@ pub(crate) fn frame_airlight(
     airlight(&gaussian(&img.map(dark_of), sigma))
 }
 
-/// The tonal range of the whole output frame for process V18's Highlights ([`crate::hs_range`]): the base layer's
+/// The tonal range of the whole output frame for process V22's Highlights ([`crate::hs_range`]): the base layer's
 /// percentiles on a small render of it (`proxy_w` px wide), so that a window, a preview and an export of one photo
 /// share it. Before exposure, like [`Prepared::base`](crate::Prepared), and after the same stages before it that
 /// change tone: Convert Negative when it is on, the camera's local tone mapping when it is on, then the white balance (as
@@ -634,7 +634,7 @@ pub(crate) fn frame_range(
         base_keeps_gaps(s),
         wb_matrix_for(info, s).map(|m| m.map(|r| r.map(f32::to_bits))),
         local_tone,
-        crate::negative::enabled(s).then(|| format!("{:?}", s.negative)),
+        crate::negative::cache_key(s),
     );
     if let Some(e) = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|e| e.0 == key) {
         return e.1;
@@ -802,7 +802,7 @@ mod tests {
             placement: SourcePlacement { rect: [0.0, 0.0, 1.0, 1.0], orientation: lightcraft_geom::Orientation::Normal },
         };
         let info = SourceInfo { raw: true, local_tone: Some(Arc::new(local_tone)), ..Default::default() };
-        let mut s = DevelopSettings { process: Process::V18.version(), ..Default::default() };
+        let mut s = DevelopSettings { process: Process::V22.version(), ..Default::default() };
         s.light.highlights = -60.0;
         let range = |on: bool| {
             let mut s = s.clone();
@@ -826,7 +826,7 @@ mod tests {
             [t, t * 0.8, t * 0.5]
         });
         let info = SourceInfo { raw: true, ..Default::default() };
-        let base = DevelopSettings { process: Process::V18.version(), ..Default::default() };
+        let base = DevelopSettings { process: Process::V22.version(), ..Default::default() };
         let mut variants = vec![base.clone()];
         for change in [
             (|s: &mut DevelopSettings| s.light.exposure = 1.5) as fn(&mut DevelopSettings),

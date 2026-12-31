@@ -4,7 +4,7 @@
 use lightcraft_develop::VignetteStyle;
 use lightcraft_pipeline::OutputDepth;
 use lightcraft_pipeline::colorops::{POINT_WORDS, PointK};
-use lightcraft_pipeline::finish::{CURVE_LUT_N, FinishParams, GrainModel, LocalCurve, MASK_TERMS, srgb_lut};
+use lightcraft_pipeline::finish::{CURVE_LUT_N, FinishParams, GrainModel, LocalCurve, MASK_TERMS, ROLLOFF_KNEE, srgb_lut};
 use lightcraft_pipeline::haze::{self, HazeMap};
 
 use crate::MAX_MASK_POINTS;
@@ -40,6 +40,7 @@ const FIELDS: &[(&str, usize)] = &[
     ("MGRADE", 1),
     ("MGRADE_OFF", 1),
     ("RGB_TONE", 1),
+    ("ROLLOFF", 1),
     // process V41's Vibrance before the tone map (0 = off)
     ("VSTAGE", 1),
     ("VSTAGE_GAIN", 1),
@@ -478,14 +479,14 @@ pub fn finish_block(
         }
         aux.extend_from_slice(&l.v);
     }
-    // process V18's mixer stage: its 9 chroma and 3 lightness keys, then its table
+    // process V22's mixer stage: its 9 chroma and 3 lightness keys, then its table
     let mstage_off = aux.len();
     if let Some(cs) = &fp.mixer_stage {
         aux.extend(cs.chroma.iter().flatten());
         aux.extend_from_slice(&cs.light);
         aux.extend_from_slice(&cs.table[..]);
     }
-    // process V18's Colour Grading: the Luminance curve, then per wheel its tint, damping and profile
+    // process V22's Colour Grading: the Luminance curve, then per wheel its tint, damping and profile
     let mgrade_off = aux.len();
     let mgrade = fp.ops.measured_grading.as_ref();
     if let Some(g) = mgrade {
@@ -580,6 +581,7 @@ pub fn finish_block(
     p.u("MGRADE", mgrade.map_or(0, |g| 1 + g.wheels.len() as u32));
     p.u("MGRADE_OFF", mgrade_off as u32);
     p.b("RGB_TONE", fp.rgb_tone);
+    p.f("ROLLOFF", if fp.rolloff { ROLLOFF_KNEE } else { 0.0 });
     if let Some(v) = &fp.vibrance {
         p.f("VSTAGE", v.amount);
         p.f("VSTAGE_GAIN", v.gain);
