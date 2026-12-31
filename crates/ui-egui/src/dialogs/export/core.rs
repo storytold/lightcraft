@@ -201,7 +201,11 @@ pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: 
     let Dialog::Export { opts, full_size, resize, preset_name, limit_kb, dir, photos } = dlg else { return };
     let held = photos.as_ref().map(|(_, ids)| ids.as_slice());
     let n = photos.as_ref().map_or_else(|| app.session.selection.ids.len().max(1), |(_, ids)| ids.len());
-    ui.label(egui::RichText::new(crate::i18n::tr_format!("{n} photo{}", if n == 1 { "" } else { "s" }, n = n)).color(t.text_dim));
+    let count = crate::i18n::tr_format!("{n} photo{}", if n == 1 { "" } else { "s" }, n = n);
+    // (photos of a library that is no longer open: their ids name others now, or none)
+    let here = app.session.library_generation();
+    let sized: Option<&[PhotoId]> = photos.as_ref().map(|(library, ids)| if *library == here { ids.as_slice() } else { &[] });
+    super::size_estimate::show(app, ui, t, count, &export_dialog_params(opts, *full_size, resize, *limit_kb), sized);
     export_preset_row(app, ui, opts, full_size, resize, limit_kb);
     ui.add_space(gap.row);
     export_format_rows(app, ui, t, opts, held);

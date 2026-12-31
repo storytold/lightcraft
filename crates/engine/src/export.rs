@@ -16,6 +16,7 @@ use crate::text::{TEXT_FONT as WATERMARK_FONT, cell_glyphs as watermark_cell_gly
 
 mod batch;
 mod encoding;
+mod estimate;
 mod options;
 mod params;
 mod place;
@@ -29,6 +30,10 @@ pub use batch::{all_failed, export_parallelism, run_batch};
 pub use encoding::{
     encode_deep, encode_gain_map_jpeg, encode_image, encode_rendered, encode_with_metadata, export_metadata, named_space, output_sharpen,
     output_sharpen_deep, removes_location, srgb8_in,
+};
+pub use estimate::{
+    MEMORY_RETRIES, NO_MEMORY, NO_PHOTOS, NO_SUCH_PHOTO, NOT_DEFRINGED, NOT_DENOISED, ONLINE_ONLY, SizeBasis, SizeEstimate, SizeJob, TOO_LARGE,
+    UNKNOWN_ORIGINAL_SIZE, prepare_size_estimate, sampled_photos, size_inputs,
 };
 pub use options::{
     Conflict, DestinationMode, ExportFormat, ExportPreset, HdrCurve, MAX_ENLARGED_PIXELS, MetadataPolicy, Resize, ResizeMode, RightsOverride,
