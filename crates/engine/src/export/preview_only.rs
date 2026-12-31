@@ -148,7 +148,7 @@ impl PreviewUse {
                 RELOAD,
             ),
             (true, None) if self.known.unknown() => {
-                ("its drive doesn't tell whether the file was changed since its embedded JPEG preview was asked for", DIALOG)
+                ("it can't be told whether the file was changed since its embedded JPEG preview was asked for", DIALOG)
             }
             (true, None) => ("it can't be told whether this is still the file whose embedded JPEG preview was to be exported", RELOAD),
             (false, Some(false)) => (
@@ -290,7 +290,8 @@ fn hash_of(file: &std::fs::File, size: u64) -> Option<String> {
 /// Which file of the disk `file` is, and when it last changed in any way, for the time until a worker has read it. Another
 /// file at its place, or written into it, has another stamp also with the same size and modification time: a copy that keeps
 /// the dates can't set this one. `None` where it can't be told whether the drive records it: FAT and exFAT have no such time
-/// or give the modification time again, which a file last changed by a write to its content has too.
+/// or give the modification time again, which a file last changed by a write to its content has too. `None` also for a file
+/// changed a moment ago ([`settled`]).
 fn stamp(file: &std::fs::File) -> Option<String> {
     #[cfg(test)]
     if NO_STAMPS.get() {
@@ -302,7 +303,8 @@ fn stamp(file: &std::fs::File) -> Option<String> {
         let now = file.metadata().ok()?;
         let changed = (now.ctime(), now.ctime_nsec());
         // (0: a network or phone drive that has no such time to give)
-        (changed != (now.mtime(), now.mtime_nsec()) && changed.0 != 0).then(|| format!("{} {} {changed:?}", now.dev(), now.ino()))
+        let tells = changed != (now.mtime(), now.mtime_nsec()) && changed.0 != 0 && settled(changed.0);
+        tells.then(|| format!("{} {} {changed:?}", now.dev(), now.ino()))
     }
     #[cfg(windows)]
     {
@@ -310,7 +312,9 @@ fn stamp(file: &std::fs::File) -> Option<String> {
         use std::os::windows::fs::MetadataExt;
         let modified = file.metadata().ok()?.last_write_time();
         let changed = open_file_change_time(file).and_then(|at| u64::try_from(at).ok()).filter(|at| *at != modified)?;
-        Some(format!("{:?} {changed}", open_file_id(file)))
+        // (counted in 100 ns since 1601)
+        let seconds = i64::try_from(changed / 10_000_000).ok()? - 11_644_473_600;
+        settled(seconds).then(|| format!("{:?} {changed}", open_file_id(file)))
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -319,8 +323,22 @@ fn stamp(file: &std::fs::File) -> Option<String> {
     }
 }
 
+/// Whether a file last changed `at` these seconds since 1970 gets another time when it is changed from now on. A drive can
+/// count in whole seconds, or two: a change right after the last one can then leave the time as it was. Not when the time is
+/// to come, by a clock that is off.
+#[cfg(any(unix, windows))]
+fn settled(at: i64) -> bool {
+    const COARSEST: i64 = 2;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().and_then(|now| i64::try_from(now.as_secs()).ok());
+    #[cfg(test)]
+    let now = now.map(|now| now + LATER.get());
+    now.is_some_and(|now| now.saturating_sub(at) > COARSEST)
+}
+
 #[cfg(test)]
 thread_local! {
+    /// How many seconds later than it is [`settled`] takes it to be (tests only).
+    pub(crate) static LATER: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
     /// Files have no [`stamp`], as on a drive that records no change time (tests only).
     pub(crate) static NO_STAMPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Called once, when a file was opened and looked at and its bytes are about to be read (tests only).

@@ -415,9 +415,9 @@ The permission is for the file the library read: one put in its place since isn'
 from its headers alone (a Lightroom import) is read in full for that when the export is set up, also with `true`, so name
 only the photos that need it in a large export. (A `background` export of the desktop app reads it later, and only if its
 preview is needed. That needs a drive that tells whether the file was changed since. FAT and exFAT don't, nor does any drive
-for a file whose last change was a write to its content, such as one copied with a plain `cp` on Linux: such a photo is
-refused then, and `app.copyPhoto` refuses it too. The Export dialog reads the whole file before its checkbox can be turned
-on, so it can export and copy it; an `export` without `background` reads it when it is asked for.) Another file of the same
+for a file changed in the last seconds, or one whose last change was a write to its content, such as one copied with a plain
+`cp` on Linux: such a photo is refused then, and `app.copyPhoto` refuses it too. The Export dialog reads the whole file
+before its checkbox can be turned on, so it can export and copy it; an `export` without `background` reads it when it is asked for.) Another file of the same
 size and modification time put there before the permission is given passes for it. It holds for that one call: no preset, nor Export with Previous, keeps it. `format: "original"` copies the raw file and needs no permission;
 `format: "dng"` never uses the preview: such a photo fails on its own if its raw data still can't be decoded, and the
 others of the batch are written. The command line takes it as `lightcraft-cli render … --opt allowPreviewOnly=true`. If the original may be readable by now,

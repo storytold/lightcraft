@@ -2446,7 +2446,7 @@ fn allowing_the_preview_of_a_header_only_import_is_for_the_file_it_has_then() {
 #[test]
 fn setting_up_an_export_does_not_read_a_file_noted_before() {
     use crate::export::{
-        BEFORE_HASH, ExportFormat, ExportOptions, NO_STAMPS, PreviewOnlyPhotos, Resize, allowed_files, prepare_background, prepare_batch,
+        BEFORE_HASH, ExportFormat, ExportOptions, LATER, NO_STAMPS, PreviewOnlyPhotos, Resize, allowed_files, prepare_background, prepare_batch,
         prepare_copy,
     };
     use std::time::{Duration, UNIX_EPOCH};
@@ -2509,6 +2509,10 @@ fn setting_up_an_export_does_not_read_a_file_noted_before() {
         write(&other);
     };
     for copy in [false, true] {
+        // (it was written a moment ago: on a drive that counts in seconds the next write can leave its time as it is)
+        let error = run(&mut s, copy, &|| ()).expect_err("a file that was only just changed was exported");
+        assert!(error.contains("Export dialog"), "{error}");
+        LATER.set(60);
         assert_eq!(run(&mut s, copy, &|| ()), Ok(()));
         // (the same size and time)
         for change in [&written_into as &dyn Fn(), &replaced] {
@@ -2520,6 +2524,7 @@ fn setting_up_an_export_does_not_read_a_file_noted_before() {
         let error = run(&mut s, copy, &|| ()).expect_err("a file that can't be told from another was exported");
         assert!(error.contains("headers.cr3") && error.contains("Export dialog"), "{error}");
         NO_STAMPS.set(false);
+        LATER.set(0);
     }
     // unless a worker has read all of the file that is allowed
     NO_STAMPS.set(true);
