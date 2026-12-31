@@ -95,21 +95,6 @@ impl PreviewPath {
         self.trust_pre_facts = false;
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn current_candidates(&self) -> Vec<PathBuf> {
-        self.paths(false)
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn has_legacy_sensor_proxy(&self) -> std::io::Result<bool> {
-        for path in self.candidates().into_iter().filter(|path| self.is_legacy(path)) {
-            if compatible_facts(&path, Compatibility::LegacySensorRaw)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
     fn is_legacy(&self, path: &Path) -> bool {
         self.previous.as_ref().is_some_and(|old| old.file_name() == path.file_name())
     }
