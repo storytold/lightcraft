@@ -134,18 +134,25 @@ fn sam_size(app: &LightcraftApp, ui: &mut egui::Ui, bytes: u64) {
 
 /// Getting the whole model from Meta, step by step, with the page, the folder and the guide a click away.
 fn sam_steps(app: &mut LightcraftApp, ui: &mut egui::Ui) {
-    let open = |app: &mut LightcraftApp, ui: &egui::Ui, url: &str| {
-        if let Err(e) = crate::links::open(app, url) {
-            app.toast(ui.ctx(), e);
-        }
-    };
     ui.label(crate::i18n::tr("1. On Meta's model page, sign in to Hugging Face (a free account) and accept the licence."));
     if sam_link(ui, "link:samPage", "Open Meta's Model Page", SAM_PAGE) {
-        open(app, ui, SAM_PAGE);
+        open_link(app, ui, SAM_PAGE);
     }
     ui.label(crate::i18n::tr("2. Wait for Meta to approve the request. The page says when you have access."));
     ui.label(crate::i18n::tr("3. From the page's Files tab, download model.safetensors, vocab.json and merges.txt."));
     ui.label(crate::i18n::tr("4. Put the three files in the model folder. They work as soon as they are there."));
+    sam_folder(app, ui);
+}
+
+fn open_link(app: &mut LightcraftApp, ui: &egui::Ui, url: &str) {
+    if let Err(e) = crate::links::open(app, url) {
+        app.toast(ui.ctx(), e);
+    }
+}
+
+/// The model folder and the installation guide: the way by hand, there also when a download is offered (it can fail for
+/// good, where Hugging Face is blocked, say).
+fn sam_folder(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     ui.horizontal_wrapped(|ui| {
         if app.session.segmenter.dir.is_some()
             && crate::menus::ui_enabled(app, "app.openSamModelFolder")
@@ -155,7 +162,7 @@ fn sam_steps(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             app.toast_error(ui.ctx(), e);
         }
         if sam_link(ui, "link:samHelp", "How to install the model", SAM_HELP) {
-            open(app, ui, SAM_HELP);
+            open_link(app, ui, SAM_HELP);
         }
     });
 }
@@ -199,6 +206,7 @@ pub(super) fn sam_model_body(app: &mut LightcraftApp, ui: &mut egui::Ui, then: O
         ));
         sam_size(app, ui, offer);
         sam_license(app, ui);
+        sam_folder(app, ui);
     } else {
         ui.label(crate::i18n::tr("Object masks need the whole SAM 3 model, Meta's segmentation model. LightCraft can't download it for you: Meta gives access to each person."));
         sam_size(app, ui, MODEL_BYTES);

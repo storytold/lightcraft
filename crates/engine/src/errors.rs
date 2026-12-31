@@ -13,8 +13,8 @@ pub enum AiModel {
     FaceDetector,
     /// SAM 3, behind Object and Describe masks (`segment.model.download`).
     Sam3,
-    /// The whole of SAM 3, for what selects the object at a point (Object masks): the public download, the text detector
-    /// alone, does not do.
+    /// The whole of SAM 3, for what selects the object at a point (Object masks): the text detector alone, which somebody
+    /// can have installed by hand, does not do. The public download is the whole model.
     Sam3Objects,
 }
 

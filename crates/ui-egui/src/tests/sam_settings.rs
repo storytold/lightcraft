@@ -165,6 +165,25 @@ fn an_object_mask_offers_the_public_download() {
     }
 }
 
+/// The dialog that offers the download keeps the way by hand, also with the error of a download that failed.
+#[test]
+fn the_download_dialog_keeps_the_folder_and_the_guide() {
+    let (mut h, dir) = without_model("by-hand");
+    if !applies(&h) {
+        return;
+    }
+    h.app.services.open_with = Some(Box::new(|_: &str, _: &str| Ok(())));
+    for error in [None, Some("no route to huggingface.co".to_string())] {
+        h.app.ui.dialog = Some(Dialog::SamModel { then: None, objects: true, error });
+        h.step();
+        h.step();
+        assert!(has(&h, "button:dialogOk") && has(&h, "link:samHelp"), "{:?}", h.app.ui.dialog);
+        let _ = std::fs::remove_dir_all(&dir.0);
+        click(&mut h, "button:samFolder");
+        assert!(dir.0.is_dir(), "the folder is made to be shown");
+    }
+}
+
 /// The height of the box behind the toast whose text holds `text`.
 fn toast_height(h: &Headless, text: &str) -> f32 {
     use egui::epaint::Shape;

@@ -656,7 +656,9 @@ impl Sam3 {
             return Err(Error::Model("no clicks".into()));
         }
         if !self.has_clicks() {
-            return Err(Error::Model(format!("{NO_CLICK_DECODER}; selecting the object at a point needs model.safetensors from facebook/sam3")));
+            return Err(Error::Model(format!(
+                "{NO_CLICK_DECODER}; selecting the object at a point needs the whole SAM 3 model (docs/ai-masks.md, Getting the model)"
+            )));
         }
         // the prompt grows with every click: the editor takes at most this many (the engine's `MAX_CLICKS`)
         if clicks.len() > MAX_CLICKS {
