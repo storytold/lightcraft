@@ -1635,6 +1635,62 @@ fn move_with_fresh_asks_for_the_files_of_trashed_photos_before_the_commit() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// A link that leads to a deleted photo's file is pointed at another folder, or another file, while the import runs. The
+/// import replaces that photo by content and moves the file it leads to now, which has to stay for Undo. With the link left
+/// alone the file is moved away.
+#[test]
+fn move_with_fresh_keeps_the_file_a_link_was_pointed_at_while_it_runs() {
+    let base = temp_dir("fresh-relinked");
+    let point = |link: &Path, to: &Path, folder: bool| {
+        if !folder {
+            let _ = std::fs::remove_file(link);
+            return link_file(&to.join("a.png"), link);
+        }
+        #[cfg(unix)]
+        {
+            let _ = std::fs::remove_file(link);
+            std::os::unix::fs::symlink(to, link).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let _ = std::fs::remove_dir(link);
+            assert!(std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).args([link, to]).output().unwrap().status.success());
+        }
+        true
+    };
+    for (folder, changes) in [(true, true), (true, false), (false, true), (false, false)] {
+        let case = format!("folder {folder}, changes {changes}");
+        let base = base.join(&case);
+        let (one, two, link) = (base.join("one"), base.join("two"), base.join("link"));
+        for at in [&one, &two] {
+            write_png(&at.join("a.png"), 1);
+        }
+        if !point(&link, &one, folder) {
+            continue;
+        }
+        let original = if folder { link.join("a.png") } else { link.clone() };
+        let mut s = session();
+        let added = s.execute("library.import", &json!({"paths": [original.to_string_lossy()]})).unwrap();
+        assert_eq!(len(&added, "imported"), 1, "{case}: {added}");
+        let old = lightcraft_catalog::PhotoId(added["imported"][0].as_u64().unwrap());
+        s.execute("photo.delete", &json!({"ids": [old.0]})).unwrap();
+
+        let (opts, moved) = (move_as_new(&base.join("out")), two.join("a.png"));
+        let mut job = crate::import::ImportJob::new(&mut s, opts.clone()).unwrap();
+        let batch = job.prepare(&[moved.to_string_lossy().into_owned()], &std::sync::atomic::AtomicBool::new(false));
+        if changes {
+            assert!(point(&link, &two, folder));
+        }
+        let report = crate::import::commit_prepared(&mut s, &opts, job.now(), batch).unwrap();
+        assert_eq!(report.imported.len(), 1, "{case}: {report:?}");
+        assert!(s.catalog.photo(old).is_none(), "{case}: replaced");
+        assert_eq!(moved.is_file(), changes, "{case}: {report:?}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.catalog.photo(old).is_some_and(|p| p.deleted) && original.is_file(), "{case}: back with its file");
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 fn move_as_new(dest: &Path) -> crate::import::ImportOptions {
     crate::import::ImportOptions {
         mode: crate::import::ImportMode::Move,

@@ -12,6 +12,9 @@ use web_time::Instant;
 
 use super::{HashMap, Path, PathBuf, PhotoId};
 
+/// How long a commit waits for the links to be followed again, on another thread.
+const ANSWER_WITHIN: Duration = Duration::from_secs(2);
+
 /// Looked up once per import and kept for all of its batches: a photo that one of them replaced is no longer in the
 /// library for the next.
 #[derive(Debug, Default)]
@@ -21,6 +24,8 @@ pub(super) struct TrashFiles {
     /// The photos this import has added since: files of their own, not links.
     added: Mutex<HashSet<PhotoId>>,
     found: Found,
+    /// The links did not answer in time, so they are not asked again.
+    silent: AtomicBool,
 }
 
 #[derive(Debug, Default)]
@@ -29,6 +34,9 @@ struct Found {
     by_file: HashMap<String, Vec<(PathBuf, String)>>,
     /// Why any other file may belong to one of the photos too.
     unchecked: Option<String>,
+    /// The links that lead to the photos' files, and where each led: a photo's own path, or its folder's when that goes
+    /// through one.
+    links: Arc<Vec<(PathBuf, Option<PathBuf>)>>,
 }
 
 /// What a batch's commit needs to know of them.
@@ -88,7 +96,7 @@ impl TrashFiles {
                 ..Default::default()
             }
         });
-        Self { paths, added: Default::default(), found }
+        Self { paths, found, ..Default::default() }
     }
 
     /// The paths of the deleted photos whose file is `source`; `None` when it belongs to none. Empty when it may belong to
@@ -121,32 +129,79 @@ impl TrashFiles {
             Some(format!("the photo at {path} was deleted while this import ran, and may use this file"))
         })
     }
+
+    /// Why a moved file may belong to a deleted photo after all: a link led elsewhere when the import began. Asked right
+    /// before the originals go, of the links alone, so it costs nothing without one.
+    pub(super) fn relinked(&self) -> Option<String> {
+        self.relinked_with(ANSWER_WITHIN, |link| std::fs::canonicalize(link).ok())
+    }
+
+    fn relinked_with(&self, wait: Duration, follow: impl Fn(&Path) -> Option<PathBuf> + Send + 'static) -> Option<String> {
+        if self.found.links.is_empty() {
+            return None;
+        }
+        let (tx, rx) = mpsc::channel();
+        let links = self.found.links.clone();
+        let ask = move || {
+            let _ = tx.send(links.iter().find(|(link, file)| follow(link) != *file).map(|(link, _)| link.clone()));
+        };
+        let asked = !self.silent.load(Relaxed) && std::thread::Builder::new().name("import-trash".into()).spawn(ask).is_ok();
+        match asked.then(|| rx.recv_timeout(wait)) {
+            Some(Ok(changed)) => {
+                Some(format!("the link at {} changed while this import ran, and a deleted photo may use this file through it", changed?.display()))
+            }
+            _ => {
+                self.silent.store(true, Relaxed);
+                Some("a link to a deleted photo does not answer, and may lead to this file".into())
+            }
+        }
+    }
 }
 
 /// Calls `step` before each folder, and ends early when it says so.
 fn look_up(paths: &HashSet<String>, step: &dyn Fn() -> bool) -> Found {
     let mut found = Found::default();
-    let mut links = HashSet::new();
+    let mut links = Vec::new();
+    let mut followed = HashSet::new();
     for (path, (), file) in crate::originals::follow_symlinks(paths.iter().map(|p| (Path::new(p), ())), step) {
-        links.insert(path);
+        links.push((path.to_path_buf(), file.as_ref().ok().cloned()));
         match file {
-            Ok(file) => found.add(file, path),
+            Ok(file) => {
+                followed.insert(path);
+                found.add(file, path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
+                followed.insert(path);
                 log::warn!("import: {}, a deleted photo's file, could not be checked: {e}", path.display());
                 found.unchecked = Some(format!("the deleted photo at {} may be a link to this file, which could not be checked", path.display()));
             }
         }
     }
     let mut folders: HashMap<&Path, PathBuf> = HashMap::new();
-    for path in paths.iter().map(Path::new).filter(|p| !links.contains(p)) {
+    for path in paths.iter().map(Path::new).filter(|p| !followed.contains(p)) {
         let (folder, Some(name)) = (crate::originals::folder_of(path), path.file_name()) else { continue };
         let real = folders.entry(folder).or_insert_with(|| {
             step();
-            std::fs::canonicalize(folder).unwrap_or_else(|_| folder.into())
+            let real = std::fs::canonicalize(folder).ok();
+            if real.as_ref().is_some_and(|real| through_link(folder, real)) {
+                links.push((folder.to_path_buf(), real.clone()));
+            }
+            real.unwrap_or_else(|| folder.into())
         });
-        found.add(real.join(name), path);
+        // (a short 8.3 name on Windows, as `IMG_12~1.JPG`, stands for the file's own)
+        let full = (cfg!(windows) && name.to_string_lossy().contains('~')).then(|| std::fs::canonicalize(path).ok()).flatten();
+        found.add(full.unwrap_or_else(|| real.join(name)), path);
     }
+    found.links = Arc::new(links);
     found
+}
+
+/// Whether `folder` leads to `real` by more than its drive, which has another name there on Windows.
+fn through_link(folder: &Path, real: &Path) -> bool {
+    let root = folder.ancestors().last().unwrap_or(folder);
+    let (Ok(drive), Ok(rest)) = (std::fs::canonicalize(root), folder.strip_prefix(root)) else { return true };
+    key(&drive.join(rest)) != key(real)
 }
 
 impl Found {
@@ -174,6 +229,25 @@ mod tests {
             Found::default()
         });
         assert!(files.unchecked(std::iter::empty()).is_some());
+        drop(answer);
+    }
+
+    #[test]
+    fn a_link_that_changed_or_does_not_answer_leaves_every_file_unchecked() {
+        let (link, there) = (PathBuf::from("/photos"), Some(PathBuf::from("/one")));
+        let found = Found { links: Arc::new(vec![(link, there.clone())]), ..Default::default() };
+        let files = TrashFiles { found, ..Default::default() };
+        let wait = Duration::from_secs(60);
+        assert_eq!(files.relinked_with(wait, move |_| there.clone()), None);
+        assert!(files.relinked_with(wait, |_| Some("/two".into())).is_some());
+        assert!(files.relinked_with(wait, |_| None).is_some());
+        let (answer, silence) = mpsc::channel::<()>();
+        let silence = Mutex::new(silence);
+        let stuck = move |_: &Path| {
+            let _ = silence.lock().unwrap().recv();
+            None
+        };
+        assert!(files.relinked_with(Duration::from_millis(20), stuck).is_some());
         drop(answer);
     }
 

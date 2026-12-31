@@ -276,9 +276,9 @@ impl OriginalGuard {
 /// Those of `paths` that are symlinks, with the file each one leads to. Each folder is listed once; only the entries
 /// the listing reports as symlinks, or beside a symlink doesn't have under that spelling (a short 8.3 name, another
 /// Unicode form), are resolved, so a folder of plain files costs one listing. A folder that is there but can't be
-/// listed has each of its entries asked instead. What is gone is left out: a dangling link, or a drive that isn't
-/// there. An error is for a path that may be a link but couldn't be followed. Ends early, with what was found, once
-/// `stop` says so.
+/// listed has each of its entries asked instead. A folder or a drive that isn't there is left out. An error is for a
+/// path that may be a link but couldn't be followed: "not found" for a dangling one. Ends early, with what was found,
+/// once `stop` says so.
 pub(crate) fn follow_symlinks<'a, T>(
     paths: impl IntoIterator<Item = (&'a Path, T)>,
     stop: impl Fn() -> bool,
@@ -318,11 +318,10 @@ pub(crate) fn follow_symlinks<'a, T>(
             let file = match is_link {
                 Ok(false) => continue,
                 Ok(true) => std::fs::canonicalize(p),
+                Err(e) if gone(&e) => continue,
                 Err(e) => Err(e),
             };
-            if !file.as_ref().is_err_and(gone) {
-                out.push((p, what, file));
-            }
+            out.push((p, what, file));
         }
     }
     out
@@ -330,7 +329,8 @@ pub(crate) fn follow_symlinks<'a, T>(
 
 /// Whether the drive or share of `folder` isn't there, as with an empty card reader ("the device is not ready").
 fn drive_is_gone(folder: &Path) -> bool {
-    let root = folder.ancestors().last().unwrap_or(folder);
+    let folder = std::path::absolute(folder).unwrap_or_else(|_| folder.into());
+    let root = folder.ancestors().last().unwrap_or(&folder);
     std::fs::metadata(root).is_err_and(|e| e.kind() != std::io::ErrorKind::PermissionDenied)
 }
 

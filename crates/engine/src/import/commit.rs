@@ -1365,7 +1365,8 @@ pub fn commit_batch(
     // A failed catalog commit must not mark the source as complete.
     s.complete_watched_copies(finished);
     if !placed.is_empty() {
-        finish_moves(s, placed, log0, &purged_paths, trashed_targets.unchecked.as_deref(), &mut report);
+        let unchecked = || trashed_targets.unchecked.clone().or_else(|| trashed_targets.files.as_ref()?.relinked());
+        finish_moves(s, placed, log0, &purged_paths, unchecked, &mut report);
     }
     Ok(report)
 }
@@ -1620,7 +1621,7 @@ fn finish_moves(
     placed: Vec<(crate::import_move::Placed, Option<Result<PathBuf, String>>)>,
     log0: usize,
     purged_paths: &[String],
-    unchecked: Option<&str>,
+    unchecked: impl FnOnce() -> Option<String>,
     report: &mut ImportReport,
 ) {
     // (saving here clears the pending ops, so the sidecars `execute` would auto-write are written here)
@@ -1633,6 +1634,7 @@ fn finish_moves(
         }
         return;
     }
+    let unchecked = unchecked();
     let purged_normalized: std::collections::HashSet<String> = purged_paths.iter().map(|old| normalize_import_path(old)).collect();
     // sidecars go once every photo is finished: a pair sharing one would keep it for each other
     let mut gone = Vec::new();
@@ -1658,7 +1660,7 @@ fn finish_moves(
             report.kept.push(Kept { path: from, reason });
             continue;
         }
-        if let Some(why) = unchecked {
+        if let Some(why) = &unchecked {
             let reason = original_stays(&p, why);
             report.kept.push(Kept { path: from, reason });
             continue;
