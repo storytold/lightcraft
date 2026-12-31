@@ -2169,6 +2169,13 @@ impl Session {
     /// still can't be written. A prefs.json
     /// unreadable at open is never written: it doesn't hold the switch back.
     fn save_settings_before_switch(&mut self) -> Result<()> {
+        // the presets first, as prefs.json may wait for them ([`Library::profiles_followed`])
+        // (what only opening changed is no reason to stay: a library on a read-only drive could never be left)
+        if let Err(e) = self.save_presets_if_due()
+            && !self.only_opening_changed_presets()
+        {
+            return Err(EngineError::NotSaved(format!("the open library's presets aren't on disk yet, so it stays open: {e}")));
+        }
         // (its log was flushed just before: ownership of what is in it is confirmed)
         let confirmed = self.confirm_gps_ownership();
         let writable = self.library.as_ref().is_some_and(|l| !l.blocked.contains(&"prefs.json"));
@@ -2183,12 +2190,6 @@ impl Session {
             && let Err(e) = self.save_locations()
         {
             return Err(EngineError::NotSaved(format!("the open library's saved locations aren't on disk yet, so it stays open: {e}")));
-        }
-        // (what only opening changed is no reason to stay: a library on a read-only drive could never be left)
-        if let Err(e) = self.save_presets_if_due()
-            && !self.only_opening_changed_presets()
-        {
-            return Err(EngineError::NotSaved(format!("the open library's presets aren't on disk yet, so it stays open: {e}")));
         }
         Ok(())
     }

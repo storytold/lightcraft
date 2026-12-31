@@ -260,14 +260,13 @@ impl LutProfile {
     /// be read now, never "supported" while the profile renders without it.
     ///
     /// A profile saved before profiles kept their file's digest ([`LutProfile::digest`]), or whose saved digest
-    /// isn't one, gets it from the copy here, so its copy is read even without a table (once: the list keeps it from
-    /// its next save). One whose table is read gets the digest of the copy the table comes from, and that copy's settings
-    /// too if it was changed outside LightCraft. Only a regular file in the library's profiles folder (`in_library`),
+    /// isn't one, gets it from the copy here. One whose copy isn't the file it was saved with (changed outside LightCraft,
+    /// or by an import that stopped before the list was saved) gets that copy's digest and settings, so a copy is read even
+    /// without a table. Only a regular file in the library's profiles folder (`in_library`),
     /// not a link, is read for it.
     fn reload_table(&mut self, in_library: bool) -> Option<lightcraft_pipeline::color_table::ColorTable> {
         let wants_table = self.look.as_ref().is_some_and(|l| l.color_table != ColorTable::None);
-        let wants_digest = in_library && self.digest.is_none();
-        if !wants_table && !wants_digest {
+        if !wants_table && !in_library {
             return None;
         }
         if self.file.is_empty() {
@@ -282,7 +281,8 @@ impl LutProfile {
             .map_err(|e| format!("the library's copy of its file can't be read ({e})"));
         let digest = read.as_ref().ok().filter(|_| in_library).map(|b| file_digest(b));
         self.digest = self.digest.or(digest);
-        if !wants_table {
+        // (without a table, a copy that can't be read or is damaged changes nothing: the list has all the profile needs)
+        if !wants_table && (digest.is_none() || digest == self.digest) {
             return None;
         }
         // (a copy that can't be read now — an offline volume — is not a table of a kind not known:
@@ -292,6 +292,7 @@ impl LutProfile {
             Err(e) => Err((ColorTable::Unreadable, e)),
         };
         let (state, error, assumed, table) = match read {
+            Ok(None) | Err(_) if !wants_table => return None,
             Ok(Some(l)) => {
                 // a copy changed since the list was saved is a new version of the profile: its settings and Amount rule
                 // are the profile's too, as when it is imported (one without a digest to compare keeps the saved ones)

@@ -1195,15 +1195,15 @@ fn a_changed_copy_is_followed_twice_when_a_file_could_not_be_written_in_between(
 /// that can't be written, or a stop before it is, loses no preset's profile. It counts as unsaved until both files are.
 #[test]
 fn a_new_version_of_a_profile_is_not_saved_before_the_presets_that_follow_it() {
-    let version = |name: &str, group: &str, saturation: &str| {
-        let settings = format!(r#"crs:Saturation="{saturation}""#);
-        crate::tests::look_profiles::look_xmp(name, Some(group), "0b0b", &settings, Some(&crate::tests::look_profiles::bw_table()))
-    };
-    for command in ["profile.import", "preset.import"] {
+    let table = crate::tests::look_profiles::bw_table();
+    for (command, table) in [("profile.import", Some(table.as_str())), ("preset.import", Some(&table)), ("profile.import", None)] {
+        let version = |name: &str, group: &str, saturation: &str| {
+            crate::tests::look_profiles::look_xmp(name, Some(group), "0b0b", &format!(r#"crs:Saturation="{saturation}""#), table)
+        };
         for (name, group) in [("Portra", "Pack B"), ("Portra 2", "Pack B"), ("Portra 2", "Pack C")] {
-            for own_name in [None, Some("Portra 2")] {
+            for own_name in [None, Some("Warm")] {
                 for unwritable in ["presets.json.tmp", "prefs.json.tmp"] {
-                    let what = format!("{command}, {name}, {group}, {own_name:?}, {unwritable}");
+                    let what = format!("{command}, table: {}, {name}, {group}, {own_name:?}, {unwritable}", table.is_some());
                     let src = TestDir::new("refs-version-src");
                     let lib = TestDir::new("refs-version-lib");
                     let mut s = Session::new().with_fs();
@@ -1241,6 +1241,68 @@ fn a_new_version_of_a_profile_is_not_saved_before_the_presets_that_follow_it() {
             }
         }
     }
+}
+
+/// The library's copy of a profile that is only settings is its file, too: one changed outside LightCraft gives the profile
+/// its settings, and a preset follows it. A damaged or missing one changes nothing.
+#[test]
+fn a_changed_copy_of_a_settings_only_profile_is_read_on_opening() {
+    let look =
+        |saturation: &str| crate::tests::look_profiles::look_xmp("Portra", Some("Pack B"), "", &format!(r#"crs:Saturation="{saturation}""#), None);
+    let src = TestDir::new("refs-settings-copy-src");
+    let lib = TestDir::new("refs-settings-copy-lib");
+    let mut s = Session::new().with_fs();
+    s.open_library(&*lib, true).unwrap();
+    s.execute("profile.import", &json!({"paths": [write(&src, "Pack B", "p.xmp", &look("-40"))]})).unwrap();
+    s.execute("preset.import", &json!({"paths": [write(&src, "Presets", "portra.xmp", PRESET)]})).unwrap();
+    let id = id_of(&s, "Portra", "Pack B");
+    s.execute("profile.renameImported", &json!({"id": id, "name": "Portra Warm"})).unwrap();
+    let copy = s.lut_profiles[0].file.clone();
+    std::fs::write(&copy, look("+10")).unwrap();
+    let mut s = reopen(s, &lib);
+    let changed = s.lut_profiles[0].clone();
+    assert_eq!(applied(&s), Some(json!(id)), "followed");
+    assert_eq!(changed.digest, Some(crate::cmd::lut_profiles::file_digest(look("+10").as_bytes())));
+    assert_eq!(changed.name, "Portra Warm", "it keeps its name here");
+    let saturation = |p: &crate::cmd::lut_profiles::LutProfile| p.look_settings().map(|l| format!("{l:?}"));
+    for damaged in [true, false] {
+        if damaged {
+            std::fs::write(&copy, "no profile").unwrap()
+        } else {
+            std::fs::remove_file(&copy).unwrap()
+        }
+        s = reopen(s, &lib);
+        assert_eq!(s.lut_profiles[0], changed, "damaged: {damaged}");
+        assert_eq!(saturation(&s.lut_profiles[0]), saturation(&changed));
+        assert_eq!(applied(&s), Some(json!(id)), "damaged: {damaged}");
+    }
+}
+
+/// A profile's new name that waited for the presets isn't lost by a switch to another library: the library stays open while
+/// prefs.json can't be written.
+#[test]
+fn a_library_is_not_left_before_an_imported_profiles_new_name_is_saved() {
+    let version = |name: &str, saturation: &str| {
+        crate::tests::look_profiles::look_xmp(name, Some("Pack B"), "0b0b", &format!(r#"crs:Saturation="{saturation}""#), None)
+    };
+    let src = TestDir::new("refs-leave-src");
+    let lib = TestDir::new("refs-leave-lib");
+    let other = TestDir::new("refs-leave-other");
+    let mut s = Session::new().with_fs();
+    s.open_library(&*lib, true).unwrap();
+    s.execute("profile.import", &json!({"paths": [write(&src, "v1", "p.xmp", &version("Portra", "-40"))]})).unwrap();
+    s.execute("preset.import", &json!({"paths": [write(&src, "Presets", "portra.xmp", PRESET)]})).unwrap();
+    let (presets, prefs) = (lib.join("presets.json.tmp"), lib.join("prefs.json.tmp"));
+    std::fs::create_dir(&presets).unwrap();
+    s.execute("profile.import", &json!({"paths": [write(&src, "v2", "p.xmp", &version("Portra 2", "+10"))]})).unwrap();
+    std::fs::remove_dir(&presets).unwrap();
+    std::fs::create_dir(&prefs).unwrap();
+    assert!(s.open_library(&*other, false).is_err(), "its new name isn't saved yet");
+    let id = id_of(&s, "Portra 2", "Pack B");
+    std::fs::remove_dir(&prefs).unwrap();
+    s.open_library(&*other, false).unwrap();
+    let s = reopen(s, &lib);
+    assert_eq!((id_of(&s, "Portra 2", "Pack B"), applied(&s)), (id.clone(), Some(json!(id))));
 }
 
 /// A library saved before references kept fingerprints: presets.json finds a profile only by its name. Its new name isn't
