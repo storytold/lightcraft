@@ -26,6 +26,15 @@
   The catalog format is now version 41 (`FolderRecord.made`). Once this version has opened a library, older versions
   refuse it, as with every format change.
 
+### Print and contact sheets follow the grid's order
+- Print… and Contact Sheet PDF… placed the selected photos in the order you had clicked them, so a Shift+click upwards
+  or a new sort left them mixed up on the page. They now come in the order the grid shows them, as exports do.
+
+### File and folder names use the camera's plain name
+- `{camera}` in a file name, a subfolder or a slideshow caption now gives the name the Info panel shows: "Nikon Z 8"
+  instead of "NIKON CORPORATION NIKON Z 8", "Canon EOS R5" instead of "Canon Canon EOS R5". Existing files keep their
+  names. If your import folders contain `{camera}`, new imports go into a folder with the new name.
+
 ### Set as Before uses the version you picked
 - With two versions of the same name, for example made from two "Exposure" steps, Set as Before on the newer one showed
   the older one on the Before side. It now uses the version you right-clicked.
@@ -631,6 +640,13 @@
   people are read, for a search, a rule or the People view: 40,000 names took about half a minute, now a few
   milliseconds. Grouping a very large selection into one stack is quicker too (#2566).
 
+### Crop says when a photo's stored size is wrong
+- Crops are worked out from the size LightCraft stored when it added the photo. When that no longer matches the file,
+  a 3:2 crop can come out as a long strip. That happens, for example, when a landscape picture takes the place of a
+  portrait one with the same name on a memory card. The Crop panel now says so, with a button that reloads the photo
+  from disk, and Build Previews says how many such photos it left without a large preview. For agents, the crop
+  commands return a `warning` and `library.buildPreviews` lists the photos as `wrongSize` (issue #7049).
+
 ### Pin points to watch their pixel values
 - Pixel Values, under the histogram in Edit, can now show several places of a photo at once (#7301). Right-click the photo
   and choose **Pin Pixel Values Here**, or choose **Pin a Point** from the menu on the strip. Each point has a numbered
@@ -676,6 +692,11 @@
 - A photo's only file could be deleted, or replaced by another shot of the same name, when a camera connected by cable
   was read again. It happened when the library had added the file from LightCraft's temporary camera folder through a
   link to that folder. Such a file is now recognised as in use and left alone (issue #7088).
+
+### Locate Missing File says when a raw keeps its embedded preview
+- A raw shown from its embedded preview is developed from its raw data once a version of LightCraft can read it. When
+  you located such a photo's moved file and its old Smart Preview couldn't be replaced, the photo kept the embedded
+  preview without a word. A notice now says so, why, and how to try again (issue #7342).
 
 ## 0.24.0 (2026-12-24)
 

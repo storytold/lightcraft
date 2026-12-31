@@ -830,10 +830,13 @@ fn decode_proxy(bytes: &[u8], compatibility: Compatibility) -> Result<(Rgb32f, O
         proraw: f.proraw.map(Arc::new),
         native_long: None,
         native_size: None,
+        decoded_size: None,
         profiles: Default::default(),
         // (a smart preview keeps no transparency of its own: an offline original exports onto white)
         alpha: None,
         metering: f.metering.and_then(|m| decode_metering(&m)),
+        // (which kind of pixels a raw's smart preview holds is part of its identity: `Compatibility`)
+        embedded_preview: false,
     });
     Ok((img, tone, info))
 }

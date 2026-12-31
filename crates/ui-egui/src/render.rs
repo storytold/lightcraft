@@ -4123,6 +4123,7 @@ mod color_image_tests {
         let result = |rendered| RenderResult {
             request_id: 1,
             source_key: None,
+            last_read: 0,
             photo: PhotoId(1),
             level: lightcraft_engine::SourceLevel::Preview,
             key: 1,
@@ -4133,6 +4134,7 @@ mod color_image_tests {
             display: None,
             frame: None,
             slide_photo: None,
+            decoded: None,
             solved_upright: None,
         };
         let histogram = Histogram::of_srgb8(&image);
