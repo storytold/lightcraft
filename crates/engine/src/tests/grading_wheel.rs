@@ -1,8 +1,14 @@
-//! Color Grading wheel commands: `grading.copyWheel`, `grading.pasteWheel`, `grading.resetWheel`.
+//! Color Grading wheel commands.
 
-use lightcraft_develop::{ColorGrading, Wheel};
+use std::sync::Arc;
+
+use lightcraft_color::{REC2020, SRGB, transfer::srgb_to_linear};
+use lightcraft_develop::{ColorGrading, Process, Treatment, Wheel};
+use lightcraft_pipeline::SourceInfo;
+use lightcraft_raster::Rgb32f;
 use serde_json::json;
 
+use crate::media::{DecodedSource, SourceLevel, Twin};
 use crate::{EngineError, Session};
 
 fn grading(s: &Session) -> ColorGrading {
@@ -78,6 +84,142 @@ fn reset_one_wheel_preserves_the_other_settings_and_is_undoable() {
 }
 
 #[test]
+fn setting_and_sampling_a_wheel_color_each_take_one_undo_step() {
+    let mut s = tinted();
+    let before = grading(&s);
+    let undo = s.undo.len();
+    for (command, params) in [
+        ("grading.setWheelColor", json!({"wheel": "shadows", "hue": 180, "sat": 60})),
+        ("grading.pickWheelColor", json!({"wheel": "shadows", "x": 0.5, "y": 0.5})),
+    ] {
+        let result = s.execute(command, &params).unwrap();
+        if command == "grading.setWheelColor" {
+            assert_eq!(result["hue"], params["hue"].as_f64().unwrap());
+            assert_eq!(result["sat"], params["sat"].as_f64().unwrap());
+        }
+        let changed = grading(&s);
+        assert_ne!((changed.shadows.hue, changed.shadows.sat), (before.shadows.hue, before.shadows.sat));
+        assert_eq!(changed.shadows.lum, before.shadows.lum);
+        assert_eq!(
+            changed,
+            ColorGrading {
+                shadows: Wheel { hue: result["hue"].as_f64().unwrap(), sat: result["sat"].as_f64().unwrap(), ..before.shadows },
+                ..before
+            }
+        );
+        assert_eq!(s.undo.len(), undo + 1);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(grading(&s), before);
+    }
+}
+
+#[test]
+fn wheel_pick_with_an_eye_off_samples_as_if_that_wheel_were_neutral() {
+    let mut s = tinted();
+    s.execute("develop.set", &json!({"values": {"grading.global.hue": 120, "grading.global.sat": 95, "grading.global.lum": -30}})).unwrap();
+    let before = grading(&s);
+    let args = json!({"wheel": "shadows", "x": 0.5, "y": 0.5});
+    let shown = s.execute("grading.pickWheelColor", &args).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let mut hidden = args.clone();
+    hidden["hidden"] = json!([false, false, false, true]);
+    let from_hidden = s.execute("grading.pickWheelColor", &hidden).unwrap();
+    assert_eq!(grading(&s).global, before.global);
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("grading.resetWheel", &json!({"wheel": "global"})).unwrap();
+    assert_eq!(s.execute("grading.pickWheelColor", &args).unwrap(), from_hidden);
+    assert_eq!(shown, from_hidden, "the pick reads before grading even with the eye on");
+}
+
+#[test]
+fn wheel_pick_ignores_all_grading_and_repeating_it_adds_no_undo_step() {
+    for process in [Process::V17, Process::V18] {
+        let mut s = tinted();
+        s.execute("develop.merge", &json!({"settings": {"process": process.version().0}})).unwrap();
+        s.execute("develop.set", &json!({"values": {"grading.global.hue": 120, "grading.global.sat": 95, "grading.global.lum": -30}})).unwrap();
+        let before = grading(&s);
+        let args = json!({"wheel": "shadows", "x": 0.5, "y": 0.5});
+        let shown = s.execute("grading.pickWheelColor", &args).unwrap();
+        let undo = s.undo.len();
+        for flags in [json!([false, false, false, true]), json!([true, true, true, true]), json!(null)] {
+            let mut hidden = args.clone();
+            hidden["hidden"] = flags;
+            assert_eq!(s.execute("grading.pickWheelColor", &hidden).unwrap(), shown);
+            assert_eq!(s.undo.len(), undo, "the same pick adds no undo step");
+        }
+        assert_eq!(grading(&s).global, before.global);
+        for flags in [json!([]), json!([true]), json!([0, 0, 0, 0]), json!([false, false, false, false, false])] {
+            let mut bad = args.clone();
+            bad["hidden"] = flags;
+            let graded = grading(&s);
+            assert!(matches!(s.execute("grading.pickWheelColor", &bad), Err(EngineError::BadParams { .. })));
+            assert_eq!(grading(&s), graded);
+            assert_eq!(s.undo.len(), undo);
+        }
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(grading(&s), before);
+        s.execute("grading.resetWheel", &json!({})).unwrap();
+        assert_eq!(s.execute("grading.pickWheelColor", &args).unwrap(), shown);
+    }
+}
+
+#[test]
+fn wheel_pick_reads_color_in_bw_and_measures_absolute_chroma() {
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    // Synthetic sRGB stripes: dark red, vivid red of the same HSV saturation, and grey.
+    let to_working = SRGB.to_space(&REC2020);
+    let image = Rgb32f::from_fn(96, 32, |x, _| {
+        let rgb = match x / 32 {
+            0 => [0.10, 0.02, 0.02],
+            1 => [0.50, 0.10, 0.10],
+            _ => [0.5; 3],
+        };
+        to_working.apply(rgb.map(srgb_to_linear).map(f64::from)).map(|v| v as f32)
+    });
+    let info = SourceInfo::default();
+    s.media.insert_with_info(id, SourceLevel::Thumb, Arc::new(image), info);
+    let pick = |s: &mut Session, x| s.execute("grading.pickWheelColor", &json!({"wheel": "shadows", "x": x, "y": 0.5})).unwrap();
+    let dark = pick(&mut s, 0.15);
+    let bright = pick(&mut s, 0.5);
+    let dark_hue = dark["hue"].as_f64().unwrap();
+    let dark_sat = dark["sat"].as_f64().unwrap();
+    assert!(!(20.0..=340.0).contains(&dark_hue), "red: {dark}");
+    assert!(dark_sat > 0.0 && dark_sat < 35.0, "a faint red tint: {dark}");
+    assert!(bright["sat"].as_f64().unwrap() > dark_sat, "stronger red: {bright} vs {dark}");
+    assert_eq!(pick(&mut s, 0.85), json!({"hue": 0.0, "sat": 0.0}));
+    for profile in ["lc.color", "lc.mono", "lc.bw.mono-rich"] {
+        let mut bw = (*s.develop_of(id).unwrap()).clone();
+        bw.treatment = Treatment::Bw;
+        bw.profile.id = profile.into();
+        s.set_develop(id, bw, "Black & White").unwrap();
+        assert_eq!(pick(&mut s, 0.15), dark);
+        let after = s.develop_of(id).unwrap();
+        assert_eq!(after.treatment, Treatment::Bw);
+        assert_eq!(after.profile.id, profile);
+    }
+}
+
+#[test]
+fn wheel_pick_uses_the_active_denoise_mix() {
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    // Synthetic decoded pixels and denoised pixels whose colors are visibly different.
+    let plain = Arc::new(Rgb32f::filled(32, 32, [0.25, 0.04, 0.02]));
+    let denoised = Arc::new(Rgb32f::filled(32, 32, [0.02, 0.25, 0.04]));
+    let source = DecodedSource { denoised: Some(Arc::new(Twin::new(denoised))), ..DecodedSource::new(plain, Some(SourceInfo::default())) };
+    assert!(s.media.insert_source(id, SourceLevel::Thumb, source));
+    let args = json!({"wheel": "global", "x": 0.5, "y": 0.5});
+    let plain = s.execute("grading.pickWheelColor", &args).unwrap();
+    let mut settings = (*s.develop_of(id).unwrap()).clone();
+    settings.enhance.denoise = 100.0;
+    settings.enhance.denoise_on = Some(true);
+    s.set_develop(id, settings, "Denoise").unwrap();
+    let corrected = s.execute("grading.pickWheelColor", &args).unwrap();
+    assert_ne!(plain["hue"], corrected["hue"]);
+}
+
+#[test]
 fn reset_all_clears_the_four_wheels_and_keeps_blending_and_balance() {
     let mut s = tinted();
     let before = grading(&s);
@@ -125,7 +267,7 @@ fn paste_and_reset_leave_a_live_wheel_drag_intact() {
     let preview = grading(&s);
     assert_ne!(preview, before);
 
-    let commands = ["grading.copyWheel", "grading.pasteWheel", "grading.resetWheel"];
+    let commands = ["grading.copyWheel", "grading.pasteWheel", "grading.resetWheel", "grading.setWheelColor", "grading.pickWheelColor"];
     for command in commands {
         assert!(!enabled(&s, command), "{command}");
         assert!(matches!(s.execute(command, &json!({"wheel": "shadows"})), Err(EngineError::Disabled(..))), "{command}");

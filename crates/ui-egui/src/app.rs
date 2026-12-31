@@ -478,6 +478,7 @@ impl LightcraftApp {
         // (seen before and after each command, so a selection changed and changed back between two
         // UI passes still counts as changed)
         self.selection_changes();
+        self.ui.cancel_stale_grading_pick(&self.session);
         self.check_face_editor();
         let mask = self.session.active_mask;
         let (photo, left_out) = self.masks_left_out();
@@ -508,6 +509,7 @@ impl LightcraftApp {
         self.ui.note_right();
         self.ui.note_grid();
         self.selection_changes();
+        self.ui.cancel_stale_grading_pick(&self.session);
         // A script can move to another photo and back before a single frame is drawn.
         self.ui.scope_region = self.ui.scope_region.for_session(&self.session);
         self.end_stale_mask_preview();
@@ -877,6 +879,18 @@ impl LightcraftApp {
                 let until = self.tick_now() + TOAST_SECONDS;
                 self.ui.toast = Some((message, until, None));
             }
+        }
+        // a raw Convert to DNG left as it was, with the reason: nothing else in the window would tell. Virtual copies,
+        // DNGs and other files were never to be converted.
+        if id == "photo.convertToDng"
+            && let Some(message) = r.as_ref().ok().and_then(|v| not_converted_message(&self.session.catalog, &v["skipped"]))
+        {
+            // (the Smart Preview warning just above stays readable)
+            let warning = self.ui.toast.take().filter(|_| r.as_ref().is_ok_and(|v| v["warnings"].is_array())).map(|t| t.0);
+            let message = warning.into_iter().chain([message]).collect::<Vec<_>>().join("\n");
+            // (longer for more than one reason)
+            let until = self.tick_now() + ERROR_TOAST_SECONDS * message.lines().count() as f64;
+            self.ui.toast = Some((message, until, None));
         }
         self.toast_unmoved(id, r);
         self.toast_kept_notices(r.as_ref().ok());
@@ -1499,6 +1513,7 @@ impl LightcraftApp {
         }
         let t0 = monotonic_ms();
         crate::library_open::run_pending(self, ctx);
+        self.ui.cancel_stale_grading_pick(&self.session);
         self.note_max_texture_side(ctx);
         self.note_shot_geometry(ctx);
         self.ensure_fonts(ctx);
@@ -1767,6 +1782,33 @@ pub(crate) fn brush_stroke_ends_before(id: &str) -> bool {
             | "edit.undo"
             | "edit.redo"
     )
+}
+
+/// The raws Convert to DNG left as they were (`skipped`: `[id, reason, kind]` each): one line for every kind of reason, with
+/// the first photo it applies to and how many more there are.
+fn not_converted_message(catalog: &lightcraft_catalog::Catalog, skipped: &Value) -> Option<String> {
+    let mut lines: Vec<(String, String, usize)> = Vec::new();
+    for entry in skipped.as_array()? {
+        let Some((p, why)) = entry[0].as_u64().and_then(|id| Some((catalog.photo(lightcraft_catalog::PhotoId(id))?, entry[1].as_str()?))) else {
+            continue;
+        };
+        if p.kind != lightcraft_catalog::MediaKind::Raw || p.copy_of.is_some() || p.format.eq_ignore_ascii_case("DNG") {
+            continue;
+        }
+        let kind = entry[2].as_str().unwrap_or(why).to_string();
+        match lines.iter_mut().find(|(k, ..)| *k == kind) {
+            Some((.., more)) => *more += 1,
+            None => lines.push((kind, format!("{}: {why}", p.file_name), 0)),
+        }
+    }
+    // (a few lines fit on screen; the photos of further kinds are counted)
+    const SHOWN: usize = 5;
+    let rest: usize = lines.iter().skip(SHOWN).map(|(.., more)| more + 1).sum();
+    let mut lines: Vec<_> = lines.into_iter().take(SHOWN).map(|(_, line, more)| if more > 0 { format!("{line} (+{more})") } else { line }).collect();
+    if rest > 0 {
+        lines.push(format!("(+{rest})"));
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 #[cfg(test)]

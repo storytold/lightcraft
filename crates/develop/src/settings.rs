@@ -173,14 +173,20 @@ pub enum Process {
     /// scale OkLCh chroma after the tone map.
     /// Processes 38 to 40 are taken by open work and render as V37 in this build.
     V41,
+    /// V41 with overlapping mask colours blended in OkLab (#4522).
+    /// Processes 42 to 47 are taken by open work and render as V41 in this build.
+    V48,
+    /// V48, with the Sony ILCE-7CR's exposure offset on the default base curve, for its raws other than DNG
+    /// (`lightcraft_pipeline::default_tone::camera_ev_later`, issue #523); V18 to V48 render them without one.
+    V49,
 }
 
 impl Process {
     /// Every process, oldest first (`ProcessVersion(9)` names none and renders as V8; 11 and 12 name none and
     /// render as V10; 20 and 21 name none and render as V19; 25 names none and renders as V24; 27 names none and
     /// renders as V26; 29 names none and renders as V28; 32 to 36 name none and render as V31; 38 to 40
-    /// name none and render as V37).
-    pub const ALL: [Process; 25] = [
+    /// name none and render as V37; 42 to 47 name none and render as V41).
+    pub const ALL: [Process; 27] = [
         Process::V1,
         Process::V2,
         Process::V3,
@@ -206,8 +212,10 @@ impl Process {
         Process::V31,
         Process::V37,
         Process::V41,
+        Process::V48,
+        Process::V49,
     ];
-    pub const LATEST: Process = Process::V41;
+    pub const LATEST: Process = Process::V49;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -236,6 +244,8 @@ impl Process {
             Process::V31 => ProcessVersion(31),
             Process::V37 => ProcessVersion(37),
             Process::V41 => ProcessVersion(41),
+            Process::V48 => ProcessVersion(48),
+            Process::V49 => ProcessVersion(49),
         }
     }
 }
