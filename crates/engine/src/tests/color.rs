@@ -199,7 +199,7 @@ fn targeted_adjustment_on_curve_and_mixer() {
     s.execute("develop.targeted", &json!({"target": "curve", "channel": "master", "x": 0.5, "y": 0.35, "delta": 12.75})).unwrap();
     assert_eq!(active_dev(&s).curve.master.len(), 3);
     // colour mixer: the purple sky's bands lose saturation, the dominant one by the full delta (on V17, whose mixer
-    // bands the B&W mix below shares; V18's are `targeted_mixer_follows_the_v18_bands`)
+    // bands the B&W mix below shares; V22's are `targeted_mixer_follows_the_v22_bands`)
     s.execute("develop.merge", &json!({"settings": {"process": lightcraft_develop::Process::V17.version().0}})).unwrap();
     let r = s.execute("develop.targeted", &json!({"target": "sat", "x": 0.5, "y": 0.1, "delta": -30})).unwrap();
     let o = r.as_object().unwrap();
@@ -712,14 +712,14 @@ fn targeted_curve_samples_where_the_process_applies_its_curves() {
     assert!((plain - saturated).abs() > 1.5 / 255.0, "V17 samples the output: {plain} vs {saturated}");
 }
 
-/// Process V18's mixer has bands of its own shape (Orange centred near OkLCh hue 52, Red narrower): a targeted drag
-/// on a reddish skin tone (hue about 40) moves mostly Orange, the band that renders it under V18, where the earlier
+/// Process V22's mixer has bands of its own shape (Orange centred near OkLCh hue 52, Red narrower): a targeted drag
+/// on a reddish skin tone (hue about 40) moves mostly Orange, the band that renders it under V22, where the earlier
 /// bands also moved Red by about 0.7 of it (review on #4081).
 #[test]
-fn targeted_mixer_follows_the_v18_bands() {
+fn targeted_mixer_follows_the_v22_bands() {
     use lightcraft_develop::Process;
     let mut s = demo();
-    s.execute("develop.merge", &json!({"settings": {"process": Process::V18.version().0}})).unwrap();
+    s.execute("develop.merge", &json!({"settings": {"process": Process::V22.version().0}})).unwrap();
     // a saturated pixel of reddish skin-tone hue in the demo photo
     let img = s.render_now(s.active().unwrap(), 384, 384).unwrap().image;
     let (w, h) = (img.width, img.height);
@@ -737,7 +737,7 @@ fn targeted_mixer_follows_the_v18_bands() {
     let o = r.as_object().unwrap();
     let top = o.iter().max_by(|a, b| a.1.as_f64().unwrap().abs().total_cmp(&b.1.as_f64().unwrap().abs())).unwrap().0;
     assert_eq!(top, "mixer.orange.sat", "{r}");
-    // V18's Red is narrower than the earlier one: it takes well under half of what Orange takes there (the earlier
+    // V22's Red is narrower than the earlier one: it takes well under half of what Orange takes there (the earlier
     // bands give it about 0.7 of Orange's)
     let share = |band: &str| o.get(&format!("mixer.{band}.sat")).and_then(|v| v.as_f64()).unwrap_or(0.0).abs();
     assert!(share("red") < 0.5 * share("orange"), "{r}");
@@ -773,16 +773,22 @@ fn point_color_picks_the_hue_after_v18_curves() {
     assert!((120.0..165.0).contains(&hue), "expected green, got {hue} degrees (original {sky})");
 }
 
-/// The mixer drags by the hue its own stage sees. Up to V17 the curves act on the output, after the mixer; with the
-/// measured mixer stage V18's mixer comes before its curves, so under both it reads the sky as it is, not the
-/// curves' green (the V18 mixer used to follow the curves, before the mixer stage).
+/// The mixer drags by the hue its own stage sees. Up to V17 the curves act on the output, after the mixer, and from V22
+/// the measured mixer stage comes before the curves, so under both it reads the sky as it is, not the curves' green. On
+/// V18 and V19 the mixer follows the curves, as in 0.23.0 (#7576).
 #[test]
-fn targeted_mixer_uses_the_hue_after_v18_curves() {
+fn targeted_mixer_uses_the_hue_that_reaches_it() {
     use lightcraft_develop::Process;
     let drag = |mut s: Session, target: &str| s.execute("develop.targeted", &json!({"target":target, "x":0.5, "y":0.1, "delta":10})).unwrap();
-    for process in [Process::V17, Process::V18] {
+    for process in [Process::V17, Process::V22] {
         for target in ["hue", "sat", "lum"] {
             assert_eq!(drag(sky_session(process, true), target), drag(sky_session(process, false), target), "{process:?} {target}");
+        }
+    }
+    for process in [Process::V18, Process::V19] {
+        for target in ["hue", "sat", "lum"] {
+            let changed = drag(sky_session(process, true), target);
+            assert_eq!(changed[format!("mixer.green.{target}")], 10.0, "{process:?}: {changed}");
         }
     }
 }

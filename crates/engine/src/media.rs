@@ -42,13 +42,16 @@ pub(crate) use cache::rendered_budget;
 pub(crate) use cache::{FailedScan, FlatScan, scan_fingerprint};
 pub use quick::{QuickJob, QuickSource, content_key, lens_key, source_info};
 pub(crate) use quick::{decoder_key, uses_infrared};
+#[cfg(test)]
+pub(crate) use render::BEFORE_WRITING_CACHED;
 pub use render::{ONLINE_ONLY, OriginalKeys, RenderJob, RenderResult, ScreenFrame, develop, develop_reporting, fit_cached, fit_for_display};
 pub(crate) use session::{FrameRead, LearnedFacts};
 #[cfg(test)]
 use settings_hash::SETTINGS_HASH_ENTRIES;
 use settings_hash::SettingsHashes;
+pub(crate) use source::{BuiltShapes, ShapeWatch};
 pub use source::{
-    DISK_CACHE_BYTES, DISK_CACHE_PER_PHOTO, DecodedSource, DenoiseSpec, FACE_EDGE_STEP, FileLoader, FileProbe, MakeProduct, PairLoader,
+    DISK_CACHE_BYTES, DISK_CACHE_PER_PHOTO, DecodedShape, DecodedSource, DenoiseSpec, FACE_EDGE_STEP, FileLoader, FileProbe, MakeProduct, PairLoader,
     PreviewLoader, ProbeInfo, RENDER_CACHE_VERSION, RawDecode, ReducedLoader, SourceLevel, SourceRef, THUMB_SIZES, Twin, default_disk_cache_bytes,
     face_edge, thumb_bucket,
 };
@@ -79,6 +82,10 @@ pub struct MediaCache {
     /// Frames that failed automatic film measurement on a read that may not be cached (a batch, a
     /// paste), with the fingerprint of the scan read. Dropped when a preview of other pixels arrives.
     unmeasurable_scans: HashMap<PhotoId, (NegativeFrame, Hash128)>,
+    /// The shapes each photo's original decoded to; they outlive the pixels ([`crate::Session::stored_shape_is_wrong`]).
+    shapes: HashMap<PhotoId, source::KnownShapes>,
+    /// What preview builds found out for [`Self::shapes`] and the session hasn't learnt yet.
+    pub(crate) built_shapes: BuiltShapes,
     /// Full-resolution sources (about 275 MiB at 24 MP).
     full: Vec<cache::FullSource>,
     /// The one source the White Balance Selector reads that the preview slot does not have: one it loaded that the slot

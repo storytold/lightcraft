@@ -4984,10 +4984,10 @@ fn a_frame_whose_hovered_mask_changed_asks_for_another() {
     assert!(!asks(&mut h, None, None), "nowhere near");
 }
 
-/// Picking another mask or another photo (also with the arrow keys), Undo, or a Brush request that makes a new mask
-/// while a live Brush stroke is held ends the stroke first: its next live update or its release can't replace the
-/// picked mask's strokes, the stroke before the undone one, or start a mask on the new photo, and the pointer
-/// still held paints nothing more until it is let go (CodeRabbit on #2920).
+/// Picking another mask or another photo (also with the arrow keys, or by hiding or deleting the one painted on), Undo,
+/// or a Brush request that makes a new mask while a live Brush stroke is held ends the stroke: its next live update or
+/// its release can't replace the picked mask's strokes, the stroke before the undone one, or start a mask on the new
+/// photo, and the pointer still held paints nothing more until it is let go (CodeRabbit on #2920).
 #[test]
 fn picking_another_mask_or_photo_mid_stroke_ends_the_stroke() {
     let stroke_count = |h: &Headless, id: u32| -> usize {
@@ -4998,9 +4998,25 @@ fn picking_another_mask_or_photo_mid_stroke_ends_the_stroke() {
             .map(|m| m.components.iter().map(|c| if let MaskShape::Brush { strokes } = &c.shape { strokes.len() } else { 0 }).sum())
             .unwrap_or(0)
     };
-    for pick in ["mask", "photo", "next", "undo", "new"] {
+    for pick in ["mask", "photo", "next", "hide", "delete", "survey", "company", "undo", "new"] {
         let mut h = detail("panel.masking");
         h.settle(SETTLE);
+        if pick == "company" {
+            // a script selects a hidden photo along with the one in Detail
+            let photo = h.app.session.active().expect("a photo");
+            let other = h.app.session.visible_cloned().into_iter().find(|p| *p != photo).expect("another photo");
+            exec(&mut h, "library.select", json!({"ids": [other.0]}));
+            exec(&mut h, "photo.hide", json!({}));
+            exec(&mut h, "library.select", json!({"ids": [photo.0, other.0], "active": photo.0}));
+            h.settle(SETTLE);
+        }
+        if pick == "survey" {
+            // a hidden photo that a script opens in Detail
+            let photo = h.app.session.active().expect("a photo");
+            exec(&mut h, "photo.hide", json!({}));
+            exec(&mut h, "library.select", json!({"ids": [photo.0]}));
+            h.settle(SETTLE);
+        }
         exec(&mut h, "tool.brush", json!({"new": true}));
         h.app.ui.brush_auto_mask = false;
         brush_at(&mut h, 0.2, 0.5);
@@ -5030,6 +5046,24 @@ fn picking_another_mask_or_photo_mid_stroke_ends_the_stroke() {
                 exec(&mut h, "library.next", json!({}));
                 assert_ne!(h.app.session.active(), Some(photo), "stepped to the next photo");
             }
+            "hide" | "delete" => {
+                exec(&mut h, &format!("photo.{pick}"), json!({}));
+                assert!(h.app.session.active().is_some_and(|now| now != photo), "{pick}: the next photo is active");
+            }
+            "survey" => {
+                let other = h.app.session.visible_cloned()[0];
+                let ids = json!({"ids": [other.0, photo.0], "active": photo.0});
+                h.app.session.execute("library.select", &ids).expect("both selected");
+                exec(&mut h, "view.survey", json!({}));
+                assert_eq!(h.app.session.active(), Some(other), "Survey doesn't show the hidden one");
+                exec(&mut h, "view.detail", json!({}));
+            }
+            "company" => {
+                exec(&mut h, "view.survey", json!({}));
+                assert_eq!(h.app.session.selection.ids, [photo], "the hidden one leaves the selection");
+                assert_eq!(h.app.session.active(), Some(photo), "the same photo stays active");
+                exec(&mut h, "view.detail", json!({}));
+            }
             "undo" => {
                 exec(&mut h, "edit.undo", json!({}));
             }
@@ -5047,6 +5081,10 @@ fn picking_another_mask_or_photo_mid_stroke_ends_the_stroke() {
         match pick {
             "mask" => {
                 assert_eq!(stroke_count(&h, first), first_strokes, "the picked mask's strokes are untouched");
+                assert_eq!(develop(&h).masks.len(), masks, "no new mask");
+            }
+            "company" => {
+                assert_eq!(stroke_count(&h, second), second_now, "what was painted stays on its mask, nothing more");
                 assert_eq!(develop(&h).masks.len(), masks, "no new mask");
             }
             "undo" => {

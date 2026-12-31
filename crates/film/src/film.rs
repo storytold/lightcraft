@@ -35,19 +35,20 @@ pub fn exposure_encoded(v: f32, enc: Encoding, t_black: f32, exponent: f32) -> f
 /// [`exposure_encoded`] before its floor at 1: it keeps going below 1 past the black point, so
 /// that a table of it interpolates straight through the black point instead of across a corner.
 pub fn exposure_encoded_raw(v: f32, enc: Encoding, t_black: f32, exponent: f32) -> f32 {
-    if !v.is_finite() {
+    if !v.is_finite() || t_black.is_nan() {
         return 1.0;
     }
     let t = match enc {
         Encoding::Srgb => color::srgb_decode(v.max(MIN_TRANSMITTANCE_SRGB)),
         Encoding::Linear => v.max(MIN_TRANSMITTANCE),
     };
-    let e = libm::powf(t_black / t, exponent);
+    let e = power(t_black / t, exponent);
     // Overflow means "denser than anything representable", not black.
     if e.is_nan() { 1.0 } else { e.min(f32::MAX) }
 }
 
 use crate::color;
+use crate::power::power;
 
 /// The inverse: the linear scan value a relative exposure `e` (≥ 1) leaves on a negative with
 /// film base `t_base`. Used to synthesise negatives in tests and to reason about levels.
@@ -98,6 +99,7 @@ mod tests {
         }
         assert_eq!(exposure_encoded(0.9, Encoding::Linear, base, 1.0 / NEGATIVE_GAMMA), 1.0, "brighter than the base");
         assert_eq!(exposure_encoded(f32::NAN, Encoding::Srgb, base, 1.0 / NEGATIVE_GAMMA), 1.0);
+        assert_eq!(exposure_encoded(0.2, Encoding::Linear, f32::NAN, 1.0 / NEGATIVE_GAMMA), 1.0);
         assert!(exposure_encoded(0.0, Encoding::Srgb, f32::INFINITY, 1.0 / NEGATIVE_GAMMA).is_finite());
     }
 }
