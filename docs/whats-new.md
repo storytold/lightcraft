@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Your own fonts in the browser version
+- A site that hosts LightCraft can add fonts for album names, keywords and other interface text, for example Vazirmatn
+  for Persian, without rebuilding it: put them in the fonts folder next to the page and list them in
+  fonts/manifest.txt (#7503). A font is downloaded when text needs its script. HOSTING.md in the web download has an
+  example. Watermarks and slideshow text keep using the fonts built into LightCraft.
+
 ### Convert Negative and Edit point to each other
 - With a conversion on, Convert Negative says that its edits are for the conversion and that further settings are in
   Edit. On a converted photo the Edit panel says "Converted from a negative", and **Conversion Settings** opens the
