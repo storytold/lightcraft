@@ -229,7 +229,7 @@ pub fn import_files(s: &mut Session, paths: &[String]) -> Result<(Vec<Value>, Ve
 
 /// The library's copy of `entry`'s file: the saved path inside the library's `Profiles/` folder. A path with `..` in
 /// it is never the library's copy (it could lead out of the folder), and neither is a file outside it (the user's own).
-fn library_file(s: &Session, entry: &DcpEntry) -> Option<PathBuf> {
+pub(super) fn library_file(s: &Session, entry: &DcpEntry) -> Option<PathBuf> {
     let dir = profiles_dir(s)?;
     let file = Path::new(&entry.file);
     (file != dir && file.starts_with(&dir) && !file.components().any(|c| c == std::path::Component::ParentDir)).then(|| file.to_path_buf())

@@ -280,3 +280,15 @@ fn a_group_rename_asked_in_another_library_renames_nothing() {
     crate::dialogs::confirm_dialog(h.state_mut(), &asked(library, &params)).unwrap();
     assert_eq!(group_of(&h).as_deref(), Some("Renamed"), "the same library: renamed");
 }
+
+#[test]
+fn imported_group_order_puts_camera_profiles_last() {
+    let fallback = lightcraft_engine::cmd::dcp_profiles::DCP_GROUP.to_string();
+    let imported = vec![
+        ("dcp:solo".into(), "Solo".into(), fallback.clone()),
+        ("dcp:film".into(), "Film".into(), "Film Looks".into()),
+        ("lut:warm".into(), "Warm".into(), "Warm".into()),
+        ("dcp:film2".into(), "Film 2".into(), "Film Looks".into()),
+    ];
+    assert_eq!(super::imported_group_order(&imported), vec!["Film Looks", "Warm", fallback.as_str()]);
+}

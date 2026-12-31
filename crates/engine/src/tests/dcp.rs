@@ -848,6 +848,60 @@ fn camera_profiles_from_a_folder_are_grouped_by_its_name() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Renaming and deleting an imported profile group also moves and deletes folder-grouped camera profiles (both
+/// DCP-only groups and mixed LUT + DCP groups), leaving ungrouped profiles in Camera Profiles alone.
+#[test]
+fn rename_and_delete_group_include_folder_grouped_camera_profiles() {
+    let dir = temp_dir("dcp-group-ops");
+    let (lib, looks) = (dir.join("lib"), dir.join("Film Looks"));
+    std::fs::create_dir_all(&looks).unwrap();
+    let ungrouped = dir.join("Solo.dcp");
+    std::fs::write(&ungrouped, write_dcp(&swapping_profile("Solo")).unwrap()).unwrap();
+    std::fs::write(looks.join("Swap.dcp"), write_dcp(&swapping_profile("Swap")).unwrap()).unwrap();
+    std::fs::write(looks.join("Warm.cube"), "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n").unwrap();
+
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    // 1. DCP-only group: import only the .dcp from Film Looks by removing the LUT afterwards, or import separately.
+    let solo_r = s.execute("profile.import", &json!({"paths": [ungrouped.to_string_lossy()]})).unwrap();
+    let solo_id = solo_r["imported"][0]["id"].as_str().unwrap().to_string();
+    let dcp_only = dir.join("Camera Pack");
+    std::fs::create_dir_all(&dcp_only).unwrap();
+    std::fs::write(dcp_only.join("Pack.dcp"), write_dcp(&swapping_profile("Pack")).unwrap()).unwrap();
+    let pack_r = s.execute("profile.import", &json!({"paths": [dcp_only.to_string_lossy()]})).unwrap();
+    let pack_id = pack_r["imported"][0]["id"].as_str().unwrap().to_string();
+    let pack_copy = std::path::PathBuf::from(&s.dcp_profiles.iter().find(|p| p.id == pack_id).unwrap().file);
+    assert!(pack_copy.is_file());
+
+    let renamed = s.execute("profile.renameGroup", &json!({"group": "Camera Pack", "name": "Renamed Pack"})).unwrap();
+    assert_eq!(renamed["renamed"], json!(1), "{renamed}");
+    assert_eq!(s.profile_info(&pack_id).map(|(_, g)| g), Some("Renamed Pack"));
+    assert_eq!(s.profile_info(&solo_id).map(|(_, g)| g), Some(crate::cmd::dcp_profiles::DCP_GROUP));
+
+    let deleted = s.execute("profile.deleteGroup", &json!({"group": "Renamed Pack"})).unwrap();
+    assert_eq!(deleted["deleted"], json!([pack_id]), "{deleted}");
+    assert_eq!(deleted["failed"], json!([]), "{deleted}");
+    assert!(!pack_copy.exists(), "library copy removed");
+    assert!(s.profile_info(&solo_id).is_some(), "ungrouped camera profile untouched");
+
+    // 2. Mixed LUT + DCP group: rename moves both, delete removes both.
+    let mixed_r = s.execute("profile.import", &json!({"paths": [looks.to_string_lossy()]})).unwrap();
+    assert_eq!(mixed_r["imported"].as_array().unwrap().len(), 2, "{mixed_r}");
+    let renamed = s.execute("profile.renameGroup", &json!({"group": "Film Looks", "name": "Cinema"})).unwrap();
+    assert_eq!(renamed["renamed"], json!(2), "{renamed}");
+    assert!(s.lut_profiles.iter().any(|p| p.group == "Cinema"));
+    assert!(s.dcp_profiles.iter().any(|p| p.group == "Cinema"));
+
+    let deleted = s.execute("profile.deleteGroup", &json!({"group": "Cinema"})).unwrap();
+    assert_eq!(deleted["deleted"].as_array().unwrap().len(), 2, "{deleted}");
+    assert_eq!(deleted["failed"], json!([]), "{deleted}");
+    assert!(s.lut_profiles.is_empty());
+    assert_eq!(s.dcp_profiles.len(), 1, "only the ungrouped Solo profile remains");
+
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A `.dcp` whose camera model gives no slug (non-ASCII) and whose file is named for a Windows device (`NUL.dcp`):
 /// its id is `dcp:nul`, and its copy in Profiles/ is not named `nul.dcp` (on Windows that writes to the null device,
 /// and the profile is missing the next time the library opens). Every kind of profile names its copy through the one

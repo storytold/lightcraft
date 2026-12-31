@@ -715,14 +715,24 @@ fn group_param(p: &Value, key: &str, c: &str) -> Result<String> {
 
 /// The group a profile moves to: `p[key]` as an existing group is stored (spaces at the edges and all), else the name
 /// trimmed (see `group_param`) and spelled like a group that differs only in case.
-/// Profiles for which `ignore` is true don't count for the case match, so a group can still change its own capitalisation.
-fn destination_group(s: &Session, p: &Value, key: &str, c: &str, ignore: impl Fn(&LutProfile) -> bool) -> Result<String> {
-    let stored = str_param(p, key)
-        .filter(|raw| !raw.trim().eq_ignore_ascii_case(super::dcp_profiles::DCP_GROUP) && s.lut_profiles.iter().any(|x| x.group == *raw));
+/// Profiles for which `ignore_lut` / `ignore_dcp` is true don't count for the case match, so a group can still change
+/// its own capitalisation.
+fn destination_group(
+    s: &Session,
+    p: &Value,
+    key: &str,
+    c: &str,
+    ignore_lut: impl Fn(&LutProfile) -> bool,
+    ignore_dcp: impl Fn(&super::dcp_profiles::DcpEntry) -> bool,
+) -> Result<String> {
+    let stored = str_param(p, key).filter(|raw| {
+        !raw.trim().eq_ignore_ascii_case(super::dcp_profiles::DCP_GROUP)
+            && (s.lut_profiles.iter().any(|x| x.group == *raw) || s.dcp_profiles.iter().any(|x| x.group == *raw))
+    });
     if let Some(raw) = stored {
         return Ok(raw.to_string());
     }
-    Ok(canonical_group(s, group_param(p, key, c)?, ignore))
+    Ok(canonical_group(s, group_param(p, key, c)?, ignore_lut, ignore_dcp))
 }
 
 /// The name of a profile already in `target` that one of the `moving` profiles (id, name) would share a name with there:
@@ -745,9 +755,20 @@ pub fn is_lut_id(id: &str) -> bool {
 }
 
 /// The spelling of an existing group that `name` matches ignoring case (as the effect presets' groups do), else `name`.
-/// Profiles for which `ignore` is true don't count, so a group can still change its own capitalisation.
-fn canonical_group(s: &Session, name: String, ignore: impl Fn(&LutProfile) -> bool) -> String {
-    s.lut_profiles.iter().filter(|x| !ignore(x)).find(|x| x.group.eq_ignore_ascii_case(&name)).map_or(name, |x| x.group.clone())
+/// Profiles for which `ignore_lut` / `ignore_dcp` is true don't count, so a group can still change its own capitalisation.
+fn canonical_group(
+    s: &Session,
+    name: String,
+    ignore_lut: impl Fn(&LutProfile) -> bool,
+    ignore_dcp: impl Fn(&super::dcp_profiles::DcpEntry) -> bool,
+) -> String {
+    s.lut_profiles
+        .iter()
+        .filter(|x| !ignore_lut(x))
+        .map(|x| x.group.as_str())
+        .chain(s.dcp_profiles.iter().filter(|x| !x.group.is_empty() && !ignore_dcp(x)).map(|x| x.group.as_str()))
+        .find(|g| g.eq_ignore_ascii_case(&name))
+        .map_or(name, str::to_string)
 }
 
 /// The profile lists a change to them is taken back to when the prefs can't be saved.
@@ -774,26 +795,42 @@ fn library_file(s: &Session, p: &LutProfile) -> Option<PathBuf> {
     (file.starts_with(dir) && !file.components().any(|c| c == std::path::Component::ParentDir)).then(|| file.to_path_buf())
 }
 
-/// Forget the imported LUT profiles `ids` (and their place in the favourites and the recent list), then delete the
-/// library's copies of their files (never a file outside the library). The profiles go first and the prefs are saved
-/// before any file is touched, so a failed save changes nothing; a copy that can't be removed stays behind and is
-/// returned as `[file, reason]`. The caller refreshes the presets.
-fn remove_luts(s: &mut Session, ids: &[String]) -> Result<Vec<Value>> {
+/// Forget the imported LUT profiles `lut_ids` and camera profiles `dcp_ids` (and their place in the favourites and
+/// the recent list), then delete the library's copies of their files (never a file outside the library, and never a
+/// copy still referenced by another remaining entry). The profiles go first and the prefs are saved before any file is
+/// touched, so a failed save changes nothing; a copy that can't be removed stays behind and is returned as
+/// `[file, reason]`. The caller refreshes the presets.
+fn remove_imported(s: &mut Session, lut_ids: &[String], dcp_ids: &[String]) -> Result<Vec<Value>> {
     let before = lists(s);
     let (favorites, recent) = (s.profile_favorites.clone(), s.profile_recent.clone());
-    let files: Vec<PathBuf> = s.lut_profiles.iter().filter(|x| ids.contains(&x.id)).filter_map(|x| library_file(s, x)).collect();
-    s.lut_profiles.retain(|x| !ids.contains(&x.id));
-    s.profile_favorites.retain(|f| !ids.contains(f));
-    s.profile_recent.retain(|f| !ids.contains(f));
+    let mut files: Vec<PathBuf> = s
+        .lut_profiles
+        .iter()
+        .filter(|x| lut_ids.contains(&x.id))
+        .filter_map(|x| library_file(s, x))
+        .chain(s.dcp_profiles.iter().filter(|x| dcp_ids.contains(&x.id)).filter_map(|x| super::dcp_profiles::library_file(s, x)))
+        .collect();
+    files.sort();
+    files.dedup();
+    s.lut_profiles.retain(|x| !lut_ids.contains(&x.id));
+    s.dcp_profiles.retain(|x| !dcp_ids.contains(&x.id));
+    s.profile_favorites.retain(|f| !lut_ids.contains(f) && !dcp_ids.contains(f));
+    s.profile_recent.retain(|f| !lut_ids.contains(f) && !dcp_ids.contains(f));
     s.save_prefs_or_undo(|s| {
         (s.lut_profiles, s.dcp_profiles) = before;
         (s.profile_favorites, s.profile_recent) = (favorites, recent);
     })?;
-    for id in ids {
+    for id in lut_ids {
         s.media.imported_profiles.remove(id);
+    }
+    for id in dcp_ids {
+        s.media.camera_profiles.remove(id);
     }
     let mut stayed = Vec::new();
     for f in files {
+        if s.dcp_profiles.iter().any(|x| Path::new(&x.file) == f.as_path()) || s.lut_profiles.iter().any(|x| Path::new(&x.file) == f.as_path()) {
+            continue;
+        }
         match std::fs::remove_file(&f) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -801,6 +838,10 @@ fn remove_luts(s: &mut Session, ids: &[String]) -> Result<Vec<Value>> {
         }
     }
     Ok(stayed)
+}
+
+fn remove_luts(s: &mut Session, ids: &[String]) -> Result<Vec<Value>> {
+    remove_imported(s, ids, &[])
 }
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -881,7 +922,7 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| {
                 const C: &str = "profile.moveImported";
                 let id = text_param(p, "id", C)?;
-                let group = destination_group(s, p, "group", C, |x| x.id == id)?;
+                let group = destination_group(s, p, "group", C, |x| x.id == id, |_| false)?;
                 let Some(moving) = s.lut_profiles.iter().find(|x| x.id == id).map(|x| (x.id.clone(), x.name.clone())) else {
                     return Err(bad(C, format!("`{id}` is not an imported LUT profile; only those can change group")));
                 };
@@ -903,19 +944,21 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rename Imported Profile Group",
             [],
             None,
-            "{group, name} — the imported LUT profiles in `group` go to `name` (joining a group of that name, ignoring case)",
+            "{group, name} — the imported profiles in `group` go to `name` (joining a group of that name, ignoring case)",
             always,
             |s, p| {
                 const C: &str = "profile.renameGroup";
                 let group = existing_group_param(p, "group", C)?;
-                let name = destination_group(s, p, "name", C, |x| x.group == group)?;
+                let name = destination_group(s, p, "name", C, |x| x.group == group, |x| x.group == group)?;
                 let moving: Vec<(String, String)> =
                     s.lut_profiles.iter().filter(|x| x.group == group).map(|x| (x.id.clone(), x.name.clone())).collect();
                 if let Some(other) = name_clash(s, &moving, &name) {
                     return Err(bad(C, format!("the group `{name}` already has a profile named `{other}`")));
                 }
                 let before = lists(s);
-                let renamed = s.lut_profiles.iter_mut().filter(|x| x.group == group).map(|x| x.move_to(name.clone())).count();
+                let renamed_luts = s.lut_profiles.iter_mut().filter(|x| x.group == group).map(|x| x.move_to(name.clone())).count();
+                let renamed_dcps = s.dcp_profiles.iter_mut().filter(|x| x.group == group).map(|x| x.group = name.clone()).count();
+                let renamed = renamed_luts + renamed_dcps;
                 if renamed == 0 {
                     return Err(bad(C, format!("no imported profile group `{group}`")));
                 }
@@ -929,18 +972,21 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Imported Profile Group",
             [],
             None,
-            "{group} — deletes every imported LUT profile in `group` (the library's copies; the original files stay) → {deleted: [id], failed: [[file, reason]]} (failed: copies that could not be removed)",
+            "{group} — deletes every imported profile in `group` (the library's copies; the original files stay) → {deleted: [id], failed: [[file, reason]]} (failed: copies that could not be removed)",
             always,
             |s, p| {
                 const C: &str = "profile.deleteGroup";
                 let group = existing_group_param(p, "group", C)?;
-                let ids: Vec<String> = s.lut_profiles.iter().filter(|x| x.group == group).map(|x| x.id.clone()).collect();
-                if ids.is_empty() {
+                let lut_ids: Vec<String> = s.lut_profiles.iter().filter(|x| x.group == group).map(|x| x.id.clone()).collect();
+                let dcp_ids: Vec<String> = s.dcp_profiles.iter().filter(|x| x.group == group).map(|x| x.id.clone()).collect();
+                if lut_ids.is_empty() && dcp_ids.is_empty() {
                     return Err(bad(C, format!("no imported profile group `{group}`")));
                 }
-                let stayed = remove_luts(s, &ids)?;
+                let stayed = remove_imported(s, &lut_ids, &dcp_ids)?;
                 crate::profile_refs::refresh(s);
-                Ok(json!({"deleted": ids, "failed": stayed}))
+                let mut deleted = lut_ids;
+                deleted.extend(dcp_ids);
+                Ok(json!({"deleted": deleted, "failed": stayed}))
             }
         ),
     ]
