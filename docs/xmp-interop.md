@@ -138,8 +138,8 @@ the only copy of those edits outside that application's catalog. Saving never dr
   the field clears it in the file (issue #6544). `lc:settings` in the file is no proof of a read, as another library can
   have written it: the library records which of a photo's two sidecars it read, also when it read both, and the other
   one once it saved that.
-  Only a photo whose record names none (it was added by an earlier version, or what LightCraft last read or saved was a
-  sidecar of its own) still takes it for one, until the photo is relinked to a file in another folder or with another name.
+  Only a photo without a record (it was added by an earlier version, or what LightCraft last read or saved was a
+  sidecar of its own, with no other one beside the photo that it doesn't know) still takes it for one, until the photo is relinked to a file in another folder or with another name.
   After Find Missing Photos, Locate Folder or Synchronize Folder pointed the photo at another path that has the sidecars it
   had read or saved beside it, those count as read or saved only while they are unchanged since the search and the library
   stays open.

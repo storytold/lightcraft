@@ -2227,6 +2227,43 @@ fn a_sidecar_replaced_before_the_relink_stays_unread_after_a_restart() {
     }
 }
 
+/// Nor once the photo's other sidecar, this library's own, was read or saved: that says nothing about the replaced one,
+/// whose settings are another library's (review of #6787).
+#[test]
+fn a_replaced_sidecar_stays_unread_after_a_restart_when_the_other_one_was_read_or_saved() {
+    for (read, saved_again) in [(true, false), (true, true), (false, true)] {
+        let case = format!("read {read}, saved again {saved_again}");
+        let dir = super::TestDir::new("find-replaced-other");
+        let (library, real) = (dir.join("library"), dir.join("real"));
+        let mut s = Session::new().with_fs();
+        s.open_library(&library, false).unwrap();
+        let plan = find_two_photos_through_a_link(&dir, &mut s);
+        std::fs::write(real.join("one.xmp"), saved_titled("Teton dawn")).unwrap();
+        s.execute("library.findMissing", &plan.to_json()).unwrap();
+        let ids = json!([s.catalog.photos().find(|p| p.file_name == "one.jpeg").unwrap().id.0]);
+        let settings = serde_json::to_string(&lightcraft_develop::DevelopSettings::default()).unwrap();
+        std::fs::write(real.join("one.jpeg.xmp"), lightcraft_meta::write_xmp(&Default::default(), Some(&settings))).unwrap();
+        let rate = |s: &mut Session, naming: &str, rating: i8| {
+            s.execute("library.xmpPreferences", &json!({"autoWrite": true, "naming": naming})).unwrap();
+            s.execute("photo.rate", &json!({"ids": ids, "rating": rating})).unwrap();
+        };
+        if read {
+            s.execute("library.xmpPreferences", &json!({"naming": "full"})).unwrap();
+            s.execute("photo.readMetadataFromFile", &json!({"ids": ids})).unwrap();
+        } else {
+            rate(&mut s, "full", 1);
+        }
+        s.close_library().unwrap();
+        s.open_library(&library, false).unwrap();
+        if saved_again {
+            rate(&mut s, "full", 2);
+        }
+        rate(&mut s, "stem", 4);
+        let saved = lightcraft_meta::parse_xmp(&std::fs::read_to_string(real.join("one.xmp")).unwrap()).unwrap().metadata;
+        assert_eq!((saved.rating, saved.title.as_deref()), (Some(4), Some("Teton dawn")), "{case}");
+    }
+}
+
 /// A replaced sidecar is read when the read of its folder is committed: not by one that is dropped, as the photo was edited
 /// meanwhile, but by Read Metadata from Files and Synchronize Folder alike (review of #6787).
 #[test]
@@ -2867,6 +2904,40 @@ fn a_title_cleared_after_reading_both_sidecars_is_cleared_in_each() {
         assert_eq!(saved(second), (Some(5), None), "{case}");
         assert_eq!(read(&mut s), (5, String::new()), "{case}: the title stays cleared");
     }
+}
+
+/// A save keeps the name `photo.XMP`. Where letter case tells files apart, a search sees that one too, so a title cleared
+/// before the photo was found under another name is cleared there (review of #6787).
+#[test]
+fn a_photo_found_beside_an_upper_case_sidecar_that_it_saved_keeps_it() {
+    use crate::cmd::missing::{find_candidates, plan_find_missing};
+
+    let dir = super::TestDir::new("find-upper-case-sidecar");
+    #[cfg(windows)]
+    let _ = std::process::Command::new("fsutil").args(["file", "setCaseSensitiveInfo"]).arg(dir.join(".")).arg("enable").output();
+    let file = dir.join("photo.jpg");
+    super::xmp::write_jpeg_xmp(&file, &lightcraft_meta::write_xmp(&lightcraft_meta::Metadata::default(), None));
+    let (lower, upper) = (dir.join("photo.xmp"), dir.join("photo.XMP"));
+    let mut s = Session::new().with_fs();
+    s.execute("library.xmpPreferences", &json!({"naming": "stem", "autoWrite": true})).unwrap();
+    let ids = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap()["imported"].clone();
+    s.execute("photo.setMeta", &json!({"ids": ids, "title": "Mine"})).unwrap();
+    std::fs::rename(&lower, &upper).unwrap();
+    if lower.is_file() {
+        lightcraft_testkit::skip!(System, "this disk takes photo.xmp and photo.XMP for one file");
+        return;
+    }
+    s.execute("library.xmpPreferences", &json!({"autoWrite": false})).unwrap();
+    s.execute("photo.setMeta", &json!({"ids": ids, "title": ""})).unwrap();
+    std::fs::rename(&file, dir.join("photo.jpeg")).unwrap();
+    let plan = plan_find_missing(&find_candidates(&s), &dir.to_string_lossy()).unwrap();
+    let result = s.execute("library.findMissing", &plan.to_json()).unwrap();
+    assert_eq!(result["found"].as_array().unwrap().len(), 1, "{result}");
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    s.execute("photo.rate", &json!({"ids": ids, "rating": 4})).unwrap();
+    let saved = lightcraft_meta::parse_xmp(&std::fs::read_to_string(&upper).unwrap()).unwrap().metadata;
+    assert_eq!((saved.rating, saved.title), (Some(4), None));
+    assert!(!lower.exists(), "the save keeps the name");
 }
 
 /// `photo.XMP` and `photo.xmp` are two sidecars where letter case tells files apart: reading the second leaves the first one
