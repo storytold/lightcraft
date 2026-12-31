@@ -326,7 +326,8 @@ fn open_source(app: &mut LightcraftApp, visit: &Visit) -> Result<Option<String>,
         let shown: std::collections::HashSet<_> = app.session.visible().iter().copied().collect();
         // (the active photo can be another than the selected ones)
         let now = &app.session.selection;
-        if same && !compares && now.ids.iter().chain(&now.active).all(|id| shown.contains(id)) {
+        let hidden = !now.ids.iter().chain(&now.active).all(|id| shown.contains(id));
+        if same && !compares && !hidden {
             return Ok(unsaved);
         }
         let on_show = |from: &Selection| {
@@ -334,15 +335,16 @@ fn open_source(app: &mut LightcraftApp, visit: &Visit) -> Result<Option<String>,
             Selection { active: from.active.filter(|id| shown.contains(id)).or(ids.last().copied()), ids }
         };
         let mut chosen = on_show(&visit.selection);
-        let compare = place.view == ViewMode::Compare;
-        if compare && chosen.ids.is_empty() && !visit.unselected {
-            // (its pair is made of what is selected, which a filter set since can hide)
+        // (the rating keys must not act on a photo that isn't on show; Compare makes its pair of what is selected)
+        let replace = hidden || place.view == ViewMode::Compare;
+        if replace && chosen.ids.is_empty() && !visit.unselected {
+            // (what was selected there is hidden since, by a filter or a change of the photo)
             chosen = on_show(&app.session.selection);
             if chosen.ids.is_empty() {
                 chosen = app.session.visible().first().copied().map(Selection::single).unwrap_or_default();
             }
         }
-        if !chosen.ids.is_empty() || visit.unselected || compare {
+        if !chosen.ids.is_empty() || visit.unselected || replace {
             let ids: Vec<u64> = chosen.ids.iter().map(|id| id.0).collect();
             run(app, "library.select", json!({"ids": ids, "active": chosen.active.map(|id| id.0)}), &mut unsaved)?;
         }

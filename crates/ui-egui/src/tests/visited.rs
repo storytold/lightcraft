@@ -231,6 +231,21 @@ fn forward_to_the_map_does_not_keep_a_hidden_photo_active() {
     run(&mut h, "library.select", json!({"ids": [second], "active": untagged}));
     press(&mut h, "forward");
     assert_eq!((h.app.ui.view, active(&h)), (ViewMode::Map, first));
+
+    // the photo that was selected there isn't on show any more either
+    press(&mut h, "back");
+    run(&mut h, "photo.removeGps", json!({"ids": [first]}));
+    run(&mut h, "photo.rate", json!({"ids": all, "rating": 1}));
+    run(&mut h, "library.select", json!({"ids": [untagged]}));
+    press(&mut h, "forward");
+    assert_eq!(h.app.ui.view, ViewMode::Map);
+    let chosen = active(&h);
+    assert!(h.app.session.visible().iter().any(|id| id.0 == chosen), "{chosen} is not on the Map");
+    let r = h.request("ui.key", json!({"key": "3"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    let rated: Vec<u64> = h.app.session.catalog.photos().filter(|p| all.contains(&p.id.0) && p.rating == 3).map(|p| p.id.0).collect();
+    assert_eq!(rated, [chosen]);
 }
 
 /// A filter set since Compare was left can hide its photos: the rating keys act on a photo on show, not on one beside it.
@@ -438,6 +453,27 @@ fn a_folder_asked_for_by_another_path_is_another_visit() {
     assert_eq!(asked(&h).as_ref(), Some(&first), "the first one wasn't");
     crate::import::HELD_RESOLVES.lock().unwrap().retain(|p| *p != first && *p != near);
     settle(&mut h);
+}
+
+/// Back to a folder doesn't take over the reader of another one that is only spelled like it until it is resolved.
+#[test]
+fn back_reads_the_folder_left_when_another_spelled_like_it_is_still_being_resolved() {
+    let mut h = demo();
+    let (_base, [near, far]) = local();
+    browse(&mut h, &near);
+    let given = std::path::Path::new(&near).join("sub").join("..").to_string_lossy().into_owned();
+    crate::import::HELD_RESOLVES.lock().unwrap().push(given.clone());
+    run(&mut h, "library.browse", json!({"path": given}));
+    // (its reader is about to find `far`, as when `sub` is a link into it)
+    let (found, resolved) = std::sync::mpsc::channel();
+    h.app.scan.as_mut().unwrap().resolved = Some((given.clone(), resolved));
+
+    run(&mut h, "view.historyBack", json!({}));
+    // (nobody listens any more when Back reads the folder itself)
+    let _ = found.send(far);
+    crate::import::HELD_RESOLVES.lock().unwrap().retain(|p| *p != given);
+    settle(&mut h);
+    assert_eq!(shown(&h).as_ref(), Some(&near));
 }
 
 /// A folder that isn't there under the path it was asked for by doesn't take an earlier visit to the folder of that
