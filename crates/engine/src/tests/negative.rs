@@ -2741,10 +2741,10 @@ fn frames_of_a_roll_render_a_shared_patch_closer_with_the_roll_measurement() {
 /// measurement, and the film base picked from the scan comes out black.
 #[test]
 fn every_command_measures_a_raw_scan_as_the_render_reads_it() {
-    use lightcraft_pipeline::negative::{Channels, measure};
-    let frame = roll_frame(0.0);
-    let expected = measure(&frame, Channels::Rec2020, lightcraft_develop::DEFAULT_MEASURE_BORDER, false).unwrap();
-    assert_ne!(expected, measure(&frame, Channels::Srgb, lightcraft_develop::DEFAULT_MEASURE_BORDER, false).unwrap());
+    use lightcraft_pipeline::negative::measure;
+    let (frame, now) = (roll_frame(0.0), lightcraft_develop::DevelopSettings::default());
+    let expected = measure(&frame, &now, true, lightcraft_develop::DEFAULT_MEASURE_BORDER, false).unwrap();
+    assert_ne!(expected, measure(&frame, &now, false, lightcraft_develop::DEFAULT_MEASURE_BORDER, false).unwrap());
     let (mut s, ids) = roll(vec![frame, roll_frame(1.0)]);
     let id = ids[0];
     let mut after = |name: &str, commands: &[(&str, serde_json::Value)]| {
@@ -3094,9 +3094,9 @@ pub(super) fn orange_ramp(blue: f32) -> lightcraft_raster::Rgb32f {
 /// reads it in others. On one process the failure is not tried again.
 #[test]
 fn a_failed_measurement_is_tried_again_in_other_channels_only() {
-    use lightcraft_pipeline::negative::{Channels, measure};
+    use lightcraft_pipeline::negative::measure;
     let scan = orange_ramp(0.012);
-    let expected = measure(&scan, Channels::Rec2020, 0.0, false).unwrap();
+    let expected = measure(&scan, &lightcraft_develop::DevelopSettings::default(), true, 0.0, false).unwrap();
     for named in [false, true] {
         let (mut s, ids) = roll(vec![scan.clone()]);
         let id = crate::PhotoId(ids[0]);

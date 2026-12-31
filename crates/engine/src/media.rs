@@ -65,6 +65,7 @@ pub(crate) struct NegativeFrame {
     neutral: bool,
     border: f64,
     channels: lightcraft_pipeline::negative::Channels,
+    without_holder: bool,
 }
 
 impl NegativeFrame {
@@ -76,6 +77,7 @@ impl NegativeFrame {
             neutral: d.negative.measure_neutral,
             border: d.negative.measure_border,
             channels: lightcraft_pipeline::negative::Channels::of(d, raw),
+            without_holder: lightcraft_pipeline::negative::leaves_out_holder(d),
         }
     }
 }

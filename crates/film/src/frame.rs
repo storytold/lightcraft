@@ -227,7 +227,7 @@ pub(crate) fn texture(c: &Cells) -> Vec<f32> {
 }
 
 /// The `q`-quantile (0..1) of `v`.
-fn quantile(v: &[f32], q: f32) -> f32 {
+pub(crate) fn quantile(v: &[f32], q: f32) -> f32 {
     if v.is_empty() {
         return 0.0;
     }
@@ -280,7 +280,7 @@ pub(crate) fn estimate_base(c: &Cells, tex: &[f32]) -> [f32; 3] {
 }
 
 /// 3 x 3 erosion (`erode`) or dilation of a mask; cells past the edge read as their nearest cell.
-fn morph(m: &[bool], w: usize, h: usize, erode: bool) -> Vec<bool> {
+pub(crate) fn morph(m: &[bool], w: usize, h: usize, erode: bool) -> Vec<bool> {
     let at = |x: isize, y: isize| {
         let (x, y) = (x.clamp(0, w as isize - 1) as usize, y.clamp(0, h as isize - 1) as usize);
         m.get(y * w + x).copied().unwrap_or(false)

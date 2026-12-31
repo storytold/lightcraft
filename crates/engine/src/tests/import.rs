@@ -10008,7 +10008,7 @@ fn the_import_look_of_a_converted_import_gets_the_auto_of_its_own_unconverted_po
 #[test]
 fn an_import_look_on_another_process_is_measured_in_its_own_channels() {
     use lightcraft_develop::{DevelopSettings, Process};
-    use lightcraft_pipeline::negative::{Channels, measure};
+    use lightcraft_pipeline::negative::measure;
     use std::sync::Arc;
 
     let dir = super::TestDir::new("negative-import-older-process");
@@ -10040,13 +10040,13 @@ fn an_import_look_on_another_process_is_measured_in_its_own_channels() {
         s.import_defaults.raw_preset = Some(default.id.clone());
         s.presets.push(default);
         let p = import_with_opts(&mut s, &dir, "one.arw", Default::default());
-        let expected = |channels| measure(&scan, channels, lightcraft_develop::DEFAULT_MEASURE_BORDER, false).ok();
+        let expected = |d: &DevelopSettings| measure(&scan, d, true, lightcraft_develop::DEFAULT_MEASURE_BORDER, false).ok();
         assert_eq!(p.develop.process.process(), Process::V48);
-        assert_eq!(p.develop.negative.measured, expected(Channels::Srgb), "blue {blue}: the settings");
+        assert_eq!(p.develop.negative.measured, expected(&older), "blue {blue}: the settings");
         s.execute("library.select", &json!({"ids": [p.id.0], "active": p.id.0})).unwrap();
         s.execute("develop.reset", &json!({})).unwrap();
         let reset = s.develop_of(p.id).unwrap().negative.measured;
-        assert!(reset.is_some() && reset == expected(Channels::Rec2020), "blue {blue}: after Reset, {reset:?}");
+        assert!(reset.is_some() && reset == expected(&DevelopSettings::default()), "blue {blue}: after Reset, {reset:?}");
     }
 }
 
