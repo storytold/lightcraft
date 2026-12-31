@@ -579,11 +579,19 @@ impl<'a> Placer<'a> {
         let exact = self.to.exact.as_deref();
         let dir = if exact.is_some() { Ok(String::new()) } else { self.folder_for(&name, source_dir, subfolder) };
         let conflict = self.o.conflict;
+        let is_separator = path_separator(self.disk);
         let (dir, e, made_from) = match dir.and_then(|dir| made.map(|made| (dir, made))) {
             Ok((dir, Made::Files(e, made_from))) => (dir, e, made_from),
             Ok((_, Made::Left(left))) => {
-                self.taken.add_left(&left.files, left.why);
-                self.out.push(json!({"skipped": left.files.first(), "reason": left.why.reason()}));
+                // (a photo that wasn't made never gets to the check before writing)
+                match exact.map_or(Ok(()), |path| exact_target_refusal(path, guard, is_separator)) {
+                    Ok(()) => {
+                        self.taken.add_left(&left.files, left.why);
+                        self.out.push(json!({"skipped": left.files.first(), "reason": left.why.reason()}));
+                    }
+                    Err(err) if self.stop_on_error => return Err(err),
+                    Err(err) => self.out.push(json!({"photo": photo.0, "file": exact, "error": err})),
+                }
                 return Ok(());
             }
             Err(err) if self.stop_on_error => return Err(err),
@@ -593,7 +601,6 @@ impl<'a> Placer<'a> {
             }
         };
         let dir = dir.as_str();
-        let is_separator = path_separator(self.disk);
         let group = |main: &str| group(main, e.sidecars.iter().map(|(ext, _)| *ext), is_separator);
         let requested = exact.map_or_else(|| join_path(dir, &e.file_name), str::to_owned);
         let mut file = requested.clone();
