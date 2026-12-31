@@ -179,7 +179,7 @@ are released and keep the blocks (`tests_legacy` locks V1 and V2); Update to Cur
 | Settings saved without the field (catalogs and their snapshots, versions and history, `lc:settings` in XMP sidecars, browser libraries: everything from before process versions), or with a damaged value | V1 |
 | Reset (`develop.reset`) | the latest |
 | Reset of a section or a slider | unchanged |
-| Update to Current Process (`develop.updateProcess`) | the latest, for photos on an older one; one undo step. The menu item follows the selection; a call with `ids` / `id` acts on those photos whatever is selected. It keeps the measurement of a converted negative, and says how many raws were measured in other channels than V53 converts in |
+| Update to Current Process (`develop.updateProcess`) | the latest, for photos on an older one; one undo step. The menu item follows the selection; a call with `ids` / `id` acts on those photos whatever is selected. It keeps the measurement and the picks of a negative, and says how many raws have some read in other channels than V53 converts in |
 | Virtual copy, duplicate | the source's |
 | Copy / paste / sync / Auto Sync / presets | unchanged (see below) |
 | `crs:` edits (XMP from other raw developers, Lightroom catalogs, imported presets) | unchanged; a new photo has the latest |

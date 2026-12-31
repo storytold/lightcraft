@@ -209,7 +209,8 @@ coloured and toned. A preset carries what belongs to the film (the contrast of e
 mask colour, a tone profile, a colour model, warmth and toning); the measurement carries what belongs
 to the scan. Without a measurement the preset's typical mask colour stands in for the film base. A scan with no tonal range to measure (a blank frame of film base) is converted this way, so its film base can still be picked.
 
-Tones the conversion puts above white are kept, up to 4 stops, from process V53 on. Lower **Exposure** or **Highlights** in
+Tones the conversion puts above white are kept, up to 4 stops, from process V53 on. A channel goes no further above white
+than the second highest one, so a spot where the scan has no blue left comes out white and not blue. Lower **Exposure** or **Highlights** in
 Edit to bring them back. The render of the photo rolls them off into white, from 88 % of white in linear light; an HDR edit
 shows them brighter than SDR white instead. **Whites** in Edit acts after that roll-off. Up to V52 the conversion cuts them,
 and only its own Exposure brings them back. **Update to Current Process** moves an older photo to the new conversion, which
@@ -225,7 +226,7 @@ its local tone mapping and the slider behavior fitted to raws stay off the posit
 is measured and converted in linear Rec.2020: through a camera, the orange of color film lies outside sRGB, and up to V52
 its blue was cut to 0 there. Other files convert in linear sRGB in every process. Stored scan values (the
 measurement, the film base and the gray point) are in linear sRGB for both, so those of a raw can lie outside 0 to 1. A raw
-measured before the update keeps its measurement: **Measure Again** reads the blue that was cut.
+measured before the update keeps its measurement: **Measure Again** reads the blue that was cut. A film base or a gray point picked before the update is kept too: pick it again.
 
 In the pipeline it is the first step of the scene-linear stage ([`crates/pipeline/src/negative.rs`](../crates/pipeline/src/negative.rs)),
 before the camera's local tone mapping (up to process V52) and white balance, so the measurement, the selectors and the

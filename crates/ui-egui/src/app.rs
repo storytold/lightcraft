@@ -640,7 +640,7 @@ impl LightcraftApp {
             && let Some(again) = r.as_ref().ok().and_then(|v| v.get("measureAgain")).and_then(Value::as_u64)
         {
             let message = i18n::tr_format!(
-                "{count} raw{} of a negative kept an earlier measurement. If its colors look off, choose Measure Again in Convert Negative.",
+                "{count} raw{} of a negative kept what was measured or picked before. If the colors look off, choose Measure Again in Convert Negative, and pick the film base or gray point again if you had.",
                 i18n::plural_s(again as usize),
                 count = again
             );
