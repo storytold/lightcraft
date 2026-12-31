@@ -18,8 +18,9 @@ use std::sync::Arc;
 
 use js_sys::{Array, Object, Reflect, Uint8Array, Uint32Array};
 use lightcraft_engine::catalog::PhotoId;
-use lightcraft_engine::media::{RenderJob, RenderResult, SourceLevel};
+use lightcraft_engine::media::{DecodedShape, RenderJob, RenderResult, SourceLevel};
 use lightcraft_engine::pipeline::Rendered;
+use lightcraft_engine::pipeline::upright::Solved;
 use lightcraft_preview::{Hash128, PreviewCache};
 use lightcraft_raster::{Histogram, Rgba8};
 use lightcraft_ui_egui::render::{RenderOffload, Slot};
@@ -27,7 +28,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 
 use crate::backend::Backend;
-use crate::wire::{CacheWatch, ThumbIndex, WireJob, WorkerCore, WorkerSlots, thumb_storage_key};
+use crate::wire::{CacheWatch, ProfileSlots, ThumbIndex, WireJob, WorkerCore, WorkerSlots, thumb_storage_key};
 
 /// Storage key of the thumbnail index.
 pub const THUMB_INDEX: &str = "thumbs/index.json";
@@ -63,7 +64,13 @@ pub fn worker_main(store: String) {
     wasm_bindgen_futures::spawn_local(async move {
         let backend = match store.as_str() {
             "memory" => None,
-            _ => Backend::open(store == "idb").await.map_err(|e| log::warn!("render worker: no storage ({e})")).ok(),
+            _ => match Backend::open(store == "idb").await {
+                Ok(b) => Some(b),
+                Err(e) => {
+                    log::warn!("render worker: no storage ({e})");
+                    None
+                }
+            },
         };
         let s = scope.clone();
         let onmessage = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |e: web_sys::MessageEvent| {
@@ -86,18 +93,28 @@ async fn handle(scope: &web_sys::DedicatedWorkerGlobalScope, backend: Option<Bac
     set(&out, "id", &id);
     let job: Result<WireJob, String> =
         get(&msg, "job").as_string().ok_or("no job".to_string()).and_then(|j| serde_json::from_str(&j).map_err(|e| e.to_string()));
+    // the profile it brings is taken in now, before anything is awaited, so jobs take theirs in the order they were
+    // sent (the order the main thread's mirror of this worker followed)
+    let job = job.and_then(|job| CORE.with(|c| c.borrow_mut().receive_profile(&job)).map(|()| job));
     let mut transfer = Array::new();
-    let result: Result<(Rendered, u32), String> = async {
+    let result: Result<(Rendered, Option<Solved>, Option<DecodedShape>, u32), String> = async {
         let job = job?;
         let mut cache_miss = false;
         // cached thumbnail?
         if job.thumb_cached
             && let (Some(b), Some(key)) = (&backend, job.thumb_key())
         {
-            match b.read(&key).await.ok().flatten().and_then(|bytes| lightcraft_preview::decode_jpeg(&bytes)) {
+            let cached = match b.read(&key).await {
+                Ok(bytes) => bytes.and_then(|bytes| lightcraft_preview::decode_jpeg(&bytes)),
+                Err(e) => {
+                    log::warn!("render worker: reading {key}: {e}");
+                    None
+                }
+            };
+            match cached {
                 Some(image) => {
                     let histogram = Histogram::of_srgb8(&image);
-                    return Ok((Rendered { image, histogram, deep: None }, 0));
+                    return Ok((Rendered { image, histogram, deep: None, alpha: None }, None, None, 0));
                 }
                 None => cache_miss = true,
             }
@@ -110,7 +127,7 @@ async fn handle(scope: &web_sys::DedicatedWorkerGlobalScope, backend: Option<Bac
             },
             None => None,
         };
-        let rendered = CORE.with(|c| c.borrow_mut().render(&job, original.as_deref()))?;
+        let (rendered, solved, shape) = CORE.with(|c| c.borrow_mut().render_decoded(&job, original.as_deref()))?;
         let mut stored = 0;
         if let (Some(b), Some(key)) = (&backend, job.thumb_key())
             && let Some(jpeg) = lightcraft_preview::encode_jpeg(&rendered.image)
@@ -120,11 +137,11 @@ async fn handle(scope: &web_sys::DedicatedWorkerGlobalScope, backend: Option<Bac
                 Err(e) => log::warn!("thumbnail cache write: {e}"),
             }
         }
-        Ok((rendered, stored))
+        Ok((rendered, solved, shape, stored))
     }
     .await;
     match result {
-        Ok((r, stored)) => {
+        Ok((r, solved, shape, stored)) => {
             let rgba = Uint8Array::from(r.image.as_bytes().as_ref());
             let h = &r.histogram;
             let hist = Uint32Array::from(h.to_words().as_slice());
@@ -134,6 +151,12 @@ async fn handle(scope: &web_sys::DedicatedWorkerGlobalScope, backend: Option<Bac
             set(&out, "rgba", &rgba);
             set(&out, "hist", &hist);
             set(&out, "stored", &stored.into());
+            if let Some(shape) = shape.and_then(|s| serde_json::to_string(&s).ok()) {
+                set(&out, "shape", &shape.into());
+            }
+            if let Some(solved) = solved.and_then(|solved| serde_json::to_string(&solved).ok()) {
+                set(&out, "upright", &solved.into());
+            }
             transfer = Array::of2(&rgba.buffer(), &hist.buffer());
         }
         Err(e) => {
@@ -154,6 +177,8 @@ struct Busy {
     disk_key: Option<String>,
     namespace: u64,
     request_id: u64,
+    source_key: Option<Hash128>,
+    last_read: u64,
     cache_generation: u64,
     id: u32,
     slot: Slot,
@@ -170,6 +195,8 @@ struct W {
     ready: bool,
     dead: bool,
     busy: Option<Busy>,
+    /// The imported profiles the worker holds, as it holds them (see [`ProfileSlots`]).
+    profiles: ProfileSlots<()>,
 }
 
 struct Inner {
@@ -292,7 +319,7 @@ impl Workers {
                 failed += 1;
                 continue;
             }
-            w.0.borrow_mut().workers.push(W { worker, ready: false, dead: false, busy: None });
+            w.0.borrow_mut().workers.push(W { worker, ready: false, dead: false, busy: None, profiles: ProfileSlots::default() });
             slots.commit();
             failed = 0;
         }
@@ -310,6 +337,7 @@ impl Workers {
                 let r = RenderResult {
                     request_id: b.request_id,
                     source_key: None,
+                    last_read: 0,
                     photo: b.photo,
                     level: b.level,
                     key: b.key,
@@ -319,6 +347,9 @@ impl Workers {
                     quick: None,
                     display: None,
                     frame: None,
+                    slide_photo: None,
+                    decoded: None,
+                    solved_upright: None,
                 };
                 g.done.push((b.slot, r, 0.0));
             }
@@ -343,7 +374,7 @@ impl Workers {
             let rgba = Uint8Array::new(&get(&data, "rgba")).to_vec();
             let hist = Uint32Array::new(&get(&data, "hist")).to_vec();
             match (Rgba8::from_bytes(wd, ht, &rgba), Histogram::from_words(&hist)) {
-                (Some(image), Some(histogram)) => Ok(Rendered { image, histogram, deep: None }),
+                (Some(image), Some(histogram)) => Ok(Rendered { image, histogram, deep: None, alpha: None }),
                 _ => Err("render worker: bad image".to_string()),
             }
         } else {
@@ -390,8 +421,10 @@ impl Workers {
             });
         }
         g.remote_done += 1;
+        let mut slide_photo = None;
         let rendered = match (rendered, &b.slide) {
             (Ok(mut r), Some(slide)) => {
+                slide_photo = Some([r.image.width, r.image.height]);
                 r.image = slide.compose(&r.image);
                 Ok(r)
             }
@@ -401,7 +434,8 @@ impl Workers {
             b.slot,
             RenderResult {
                 request_id: b.request_id,
-                source_key: None,
+                source_key: b.source_key,
+                last_read: b.last_read,
                 photo: b.photo,
                 level: b.level,
                 key: b.key,
@@ -411,6 +445,9 @@ impl Workers {
                 quick: None,
                 display: None,
                 frame: None,
+                slide_photo,
+                decoded: get(&data, "shape").as_string().and_then(|s| serde_json::from_str(&s).ok()),
+                solved_upright: get(&data, "upright").as_string().and_then(|solved| serde_json::from_str(&solved).ok()),
             },
             ms,
         ));
@@ -457,15 +494,19 @@ impl RenderOffload for Workers {
             let r = RenderResult {
                 request_id: job.request_id,
                 source_key: job.source_key,
+                last_read: job.last_read,
                 photo: job.photo,
                 level: job.level,
                 key: job.key,
-                rendered: Ok(Rendered { image, histogram, deep: None }),
+                rendered: Ok(Rendered { image, histogram, deep: None, alpha: None }),
                 gpu_fallback: None,
                 loaded: None,
                 quick: None,
                 display: None,
                 frame: None,
+                slide_photo: None,
+                decoded: None,
+                solved_upright: None,
             };
             g.done.push((slot, r, 0.0));
             return None;
@@ -499,6 +540,9 @@ impl RenderOffload for Workers {
         // The namespace also changes when a new library's cache starts again at generation zero.
         wire.cache_generation = g.index.namespace();
         wire.thumb = disk_key.clone();
+        // the profile's content only to a worker that doesn't hold it; its mirror moves on once the job is posted
+        let mut profiles = g.workers.get(i).map(|w| w.profiles.clone()).unwrap_or_default();
+        wire.ship_profile(&mut profiles);
         let Ok(text) = serde_json::to_string(&wire) else { return Some(job) };
         g.next_id = g.next_id.wrapping_add(1);
         let id = g.next_id;
@@ -511,10 +555,13 @@ impl RenderOffload for Workers {
             log::warn!("render worker {i}: {e:?}");
             return Some(job);
         }
+        w.profiles = profiles;
         w.busy = Some(Busy {
             disk_key,
             namespace,
             request_id: job.request_id,
+            source_key: job.source_key,
+            last_read: job.last_read,
             cache_generation: job.cache_generation,
             id,
             slot,

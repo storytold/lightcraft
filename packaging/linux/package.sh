@@ -108,10 +108,11 @@ has() {
   case " $FORMATS " in *" $format "*) return 0 ;; *) return 1 ;; esac
 }
 
-# ---- the Nightly FHS layout (the plain tar and the deb/rpm share it) -----------------------------
+# ---- the Nightly FHS layout (used by deb/rpm) ---------------------------------------------------
 # The real binaries move to usr/lib/lightcraft-nightly and usr/bin holds launchers: the GUI starts
 # through its launch profile, the headless CLI takes the same profile through its two host
-# variables. One layout, so an unpacked tar, a .deb and a .rpm all behave the same.
+# variables. The plain tar keeps the canonical $STAGE tree for CI's nightly smoke test, Arch
+# side-by-side fixture, and Flatpak/OCI staging.
 stage_nightly() {
   local stage="$WORK/nightly-root" icon
   export NFPM_NAME="lightcraft-nightly"
@@ -154,9 +155,8 @@ NIGHTLY_STAGE=""
 
 # ---- .tar.gz ------------------------------------------------------------------------------------
 if has tar; then
-  TAR_SRC="${NIGHTLY_STAGE:-$STAGE}"
   mkdir -p "$WORK/tar"
-  cp -R "$TAR_SRC/usr" "$WORK/tar/$BASENAME"
+  cp -R "$STAGE/usr" "$WORK/tar/$BASENAME"
   tar -C "$WORK/tar" -czf "$DIST/$BASENAME.tar.gz" "$BASENAME"
   echo "wrote $DIST/$BASENAME.tar.gz"
 fi
@@ -194,6 +194,19 @@ if has deb || has rpm; then
   [[ -d "$NFPM_STAGE/usr/lib" ]] || DROP_LIB_TREE='\|^  - src: \${STAGE}/usr/lib/|,+2d;'
   # shellcheck disable=SC2016
   sed "${DROP_LIB_TREE}s|\${STAGE}|$NFPM_STAGE|g;s|\${NFPM_BIN}|$NFPM_BIN|g;s|\${NFPM_CLI}|$NFPM_CLI|g" "$HERE/nfpm.yaml" >"$WORK/nfpm.yaml"
+  # RPM gives a scriptlet a count, not a package name. Stamp only the staged install
+  # hook. The removal hook and direct, unstamped RPM builds refresh desktop caches only.
+  if [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$VERSION" =~ (^|\.)0[0-9] ]]; then
+    echo "error: stable package version components must not have leading zeros: $VERSION" >&2
+    exit 2
+  fi
+  package_id=skip
+  if [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$NFPM_NAME" != *-nightly ]]; then
+    package_id="${NFPM_NAME}-$VERSION-1.$ARCH"
+    [[ "$package_id" =~ ^[a-zA-Z0-9._-]+$ ]] || exit 1
+  fi
+  sed "s|@ARTCRAFT_PACKAGE@|$package_id|" "$HERE/postinst.sh" >"$WORK/postinstall.sh"
+  sed -i "s|^  postinstall: packaging/linux/postinst.sh$|  postinstall: $WORK/postinstall.sh|" "$WORK/nfpm.yaml"
   for fmt in deb rpm; do
     if has "$fmt"; then (cd "$ROOT" && nfpm package -f "$WORK/nfpm.yaml" -p "$fmt" -t "$DIST/$BASENAME.$fmt"); fi
   done

@@ -32,6 +32,58 @@ fn dng(dir: &Path, name: &str, make: &str, model: &str) {
     std::fs::write(dir.join(name), crate::tests_xmp::synthetic_dng_with(None, meta)).unwrap();
 }
 
+/// A raw whose camera recorded its detail in the file, as a Nikon Z body writes it (`crd:` elements).
+fn dng_with_camera_detail(dir: &Path, name: &str) {
+    let packet = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:crd="http://ns.adobe.com/camera-raw-defaults/1.0/">
+<crd:Sharpness>136</crd:Sharpness><crd:SharpenDetail>15</crd:SharpenDetail><crd:LuminanceSmoothing>27</crd:LuminanceSmoothing>
+<crd:Clarity2012>4</crd:Clarity2012><crd:Texture>8</crd:Texture><crd:Contrast2012>-12</crd:Contrast2012>
+</rdf:Description></rdf:RDF></x:xmpmeta>"#;
+    let meta = lightcraft_meta::Metadata { make: Some("Nikon".into()), model: Some("Z f".into()), ..Default::default() };
+    std::fs::write(dir.join(name), crate::tests_xmp::synthetic_dng_with(Some(packet), meta)).unwrap();
+}
+
+#[test]
+fn a_raw_can_start_from_the_detail_its_camera_recorded() {
+    let src = temp_dir("camera-detail");
+    dng_with_camera_detail(&src, "zf.dng");
+    let file = src.join("zf.dng").to_string_lossy().into_owned();
+
+    // off (the default): the LightCraft raw default
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [file]})).unwrap();
+    let generic = s.catalog.photos().next().unwrap().develop.clone();
+
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.preferences", &json!({"import": {"cameraDetail": true}})).unwrap();
+    assert_eq!(r["import"]["cameraDetail"], true, "{r}");
+    s.execute("library.import", &json!({"paths": [file]})).unwrap();
+    let p = s.catalog.photos().next().unwrap();
+    let d = &p.develop;
+    assert!(d.detail.sharpen_amount > generic.detail.sharpen_amount && d.detail.nr_luminance > generic.detail.nr_luminance, "{:?}", d.detail);
+    assert!(d.effects.clarity > generic.effects.clarity && d.effects.texture > generic.effects.texture);
+    assert_eq!(d.light, generic.light, "the camera's contrast is the fitted look's, not added again");
+    assert!(!p.is_edited(), "the camera's detail is the import look, not an edit");
+
+    // an edit, then Reset: back to the camera's detail
+    let (id, camera_sharpening) = (p.id, d.detail.sharpen_amount);
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    s.execute("develop.set", &json!({"control": "detail.sharpenAmount", "value": 10.0})).unwrap();
+    s.execute("develop.reset", &json!({})).unwrap();
+    let p = s.catalog.photo(id).unwrap();
+    assert_eq!(p.develop.detail.sharpen_amount, camera_sharpening);
+    assert!(!p.is_edited());
+
+    // a default preset goes on top of it
+    let mut s = Session::new().with_fs();
+    with_presets(&mut s);
+    s.execute("library.preferences", &json!({"import": {"cameraDetail": true, "rawPreset": "user.rawlook"}})).unwrap();
+    s.execute("library.import", &json!({"paths": [file]})).unwrap();
+    let d = &s.catalog.photos().next().unwrap().develop;
+    assert_eq!((d.effects.clarity, d.detail.sharpen_amount), (20.0, camera_sharpening), "the preset's clarity over the camera's sharpening");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 fn png(path: &Path) {
     let (w, h) = (24usize, 16usize);
     let data: Vec<[u8; 4]> = (0..w * h).map(|i| [(i * 7) as u8, (i * 3) as u8, 90, 255]).collect();
@@ -139,6 +191,57 @@ fn preferences_persist_with_the_library() {
     s.open_library(&lib, false).unwrap();
     assert_eq!(s.last_export, Some(json!({"format": "png"})));
     assert_eq!(s.import_defaults, Default::default());
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// The face region frame is a library preference: it survives closing and reopening, an older `prefs.json` without it
+/// reads as the default, and a value the command doesn't know is refused.
+#[test]
+fn the_face_region_frame_persists_with_the_library() {
+    use lightcraft_meta::RegionFrame;
+    let lib = temp_dir("region-frame");
+    {
+        let mut s = Session::new().with_fs();
+        s.open_library(&lib, false).unwrap();
+        assert_eq!(s.xmp.region_frame, RegionFrame::Detect);
+        let r = s.execute("library.xmpPreferences", &json!({"regionFrame": "stored"})).unwrap();
+        assert_eq!(r["regionFrame"], "stored");
+        assert!(s.execute("library.xmpPreferences", &json!({"regionFrame": "sideways"})).is_err());
+        assert_eq!(s.xmp.region_frame, RegionFrame::Stored, "a refused value changes nothing");
+        // every preference is checked before any is set: one unknown value or wrong type refuses the whole call
+        let before = s.xmp;
+        for refused in [
+            json!({"autoWrite": true, "naming": "full", "regionFrame": "sideways"}),
+            json!({"autoWrite": true, "naming": "full", "regionFrame": 1}),
+            json!({"naming": "full", "regionFrame": "detect", "autoWrite": "yes"}),
+            json!({"autoWrite": true, "regionFrame": "detect", "naming": ["full"]}),
+        ] {
+            assert!(s.execute("library.xmpPreferences", &refused).is_err(), "{refused}");
+            assert_eq!(s.xmp, before, "nothing of {refused} is applied");
+        }
+        s.close_library().unwrap();
+    }
+    {
+        let mut s = Session::new().with_fs();
+        s.open_library(&lib, false).unwrap();
+        assert_eq!(s.xmp.region_frame, RegionFrame::Stored);
+        s.close_library().unwrap();
+    }
+    std::fs::write(lib.join("prefs.json"), r#"{"xmp": {"autoWrite": true}}"#).unwrap();
+    {
+        let mut s = Session::new().with_fs();
+        s.open_library(&lib, false).unwrap();
+        assert_eq!(s.xmp.region_frame, RegionFrame::Detect);
+        s.close_library().unwrap();
+    }
+    // a frame this build doesn't know reads as detect, and the rest of prefs.json still loads
+    std::fs::write(lib.join("prefs.json"), r#"{"xmp": {"autoWrite": true, "naming": "full", "regionFrame": "sideways"}, "cacheMb": 321}"#).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    assert_eq!(s.xmp, crate::sidecar::XmpPrefs { auto_write: true, naming: crate::sidecar::SidecarNaming::Full, region_frame: RegionFrame::Detect });
+    assert_eq!(s.cache_mb, 321);
+    let warnings = s.take_library_warnings();
+    assert!(!warnings.iter().any(|w| w.contains("prefs.json")), "{warnings:?}");
     let _ = std::fs::remove_dir_all(&lib);
 }
 
@@ -285,6 +388,52 @@ fn curve_presets_save_apply_export_import_and_persist() {
     let _ = std::fs::remove_dir_all(&lib);
 }
 
+/// A scratch folder that goes away with the test, however it ends.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(tag: &str) -> Scratch {
+        Scratch(temp_dir(tag))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Issue #2570: a curve-preset file is read under a byte cap (through the opened regular file), so a
+/// huge file, a device or a FIFO named as one fails cleanly instead of being read whole.
+#[test]
+fn curve_import_refuses_a_file_over_its_cap() {
+    let dir = Scratch::new("curve-cap");
+    let big = dir.0.join("big.lccurve");
+    std::fs::File::create(&big).unwrap().set_len(crate::cmd::curves::MAX_PRESET_FILE + 1).unwrap();
+    let mut s = Session::new().with_fs();
+    let r = s.execute("curve.importPresets", &json!({"path": big.to_string_lossy()})).unwrap();
+    assert!(r["imported"].as_array().unwrap().is_empty(), "{r}");
+    assert_eq!(r["failed"].as_array().unwrap().len(), 1, "{r}");
+    let why = r["failed"][0][1].as_str().unwrap_or_default();
+    assert!(!why.is_empty() && !why.contains("not a curve preset file"), "refused for its size, before parsing: {r}");
+}
+
+/// A file of many presets can't grow the user's presets without bound: the ones past the cap fail.
+#[test]
+fn curve_import_keeps_at_most_the_preset_cap() {
+    use crate::cmd::curves::MAX_CURVE_PRESETS;
+    let dir = Scratch::new("curve-count");
+    let written = MAX_CURVE_PRESETS + 5;
+    let presets: Vec<_> = (0..written).map(|i| json!({"name": format!("p{i}")})).collect();
+    let file = dir.0.join("many.lccurve");
+    std::fs::write(&file, serde_json::to_vec(&presets).unwrap()).unwrap();
+    let mut s = Session::new().with_fs();
+    let r = s.execute("curve.importPresets", &json!({"path": file.to_string_lossy()})).unwrap();
+    assert!(s.curve_presets.len() <= MAX_CURVE_PRESETS, "{}", s.curve_presets.len());
+    assert!(r["imported"].as_array().unwrap().len() < written, "{r}");
+    assert!(!r["failed"].as_array().unwrap().is_empty(), "{r}");
+}
+
 #[test]
 fn mask_effects_import_apply_save_export_and_persist() {
     let lib = temp_dir("effects");
@@ -305,7 +454,7 @@ fn mask_effects_import_apply_save_export_and_persist() {
         let r = s.execute("preset.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
         assert_eq!(r["imported"].as_array().unwrap().len(), 1, "the develop template stays a develop preset");
         assert_eq!(r["effects"][0]["name"], "Brighten");
-        assert_eq!(r["effects"][0]["unmapped"], json!(["Grain"]));
+        assert_eq!(r["effects"][0]["unmapped"], json!([]), "grain is a local slider now");
         assert_eq!(s.mask_effects.len(), 1);
         // apply to a mask: every slider set, Amount kept
         s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
@@ -403,7 +552,7 @@ fn slideshow_playback_settings_persist_with_the_library() {
         let r = s
             .execute(
                 "slideshow.playback",
-                &json!({"slideDuration": 6, "fadeDuration": 2.5, "fadeColor": "#000000", "randomOrder": true, "repeat": false, "manual": true}),
+                &json!({"slideDuration": 6, "fadeDuration": 2.5, "fadeColor": "#000000", "randomOrder": true, "repeat": false, "manual": true, "panAndZoom": true, "panAndZoomAmount": 0.25}),
             )
             .unwrap();
         assert_eq!(r["fadeColor"], "#000000");
@@ -417,7 +566,7 @@ fn slideshow_playback_settings_persist_with_the_library() {
     let r = s.execute("slideshow.playback", &json!({})).unwrap();
     assert_eq!(
         r,
-        json!({"slideDuration": 6.0, "fadeDuration": 2.5, "fadeColor": "#000000", "randomOrder": true, "repeat": false, "preparePreviews": true, "manual": true})
+        json!({"slideDuration": 6.0, "fadeDuration": 2.5, "fadeColor": "#000000", "randomOrder": true, "repeat": false, "preparePreviews": true, "manual": true, "panAndZoom": true, "panAndZoomAmount": 0.25})
     );
     drop(s);
     // out-of-range values written by hand are clamped when the library opens

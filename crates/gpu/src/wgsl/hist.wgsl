@@ -8,10 +8,17 @@ fn histogram(@builtin(global_invocation_id) g: vec3<u32>) {
     if (g.x >= pu(3u) || g.y >= pu(4u)) {
         return;
     }
+    bin_rgb(histogram_pixel(g.xy));
+}
+
+fn histogram_pixel(g: vec2<u32>) -> u32 {
     let step = pu(5u);
     let x = pu(1u) + g.x * step;
     let y = pu(2u) + g.y * step;
-    let p = px[y * pu(0u) + x];
+    return px[y * pu(0u) + x];
+}
+
+fn bin_rgb(p: u32) {
     let r = p & 255u;
     let gg = (p >> 8u) & 255u;
     let b = (p >> 16u) & 255u;
