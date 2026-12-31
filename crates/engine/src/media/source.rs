@@ -3,6 +3,7 @@ use lightcraft_pipeline::RenderRequest;
 use lightcraft_raster::resample;
 
 /// Bump when the pipeline's output changes, to invalidate cached thumbnails.
+/// 109: continue convex shadow toes below `knot[0]` (`extend_toe`) and include dark shadow toe in Sony DRO-off tone.
 /// 108: a thumbnail drawn from a Smart Preview or a built preview is as sharp as one from the original (#7424).
 /// 107: the crop tool's uncropped view anchors the post-crop vignette to the export crop (#3621).
 /// 106: RX1RM3 raw baseline exposure and downsized YCbCr white balance change the render.
@@ -29,7 +30,7 @@ use lightcraft_raster::resample;
 /// 86: pushed shadows keep the camera profile's colour and tone (#2092).
 /// 85: raw decoding keeps negative channels (#2278).
 /// 84: full-size raw demosaic runs on the white-balanced mosaic with a clip mask (#1328).
-pub const RENDER_CACHE_VERSION: u64 = 108;
+pub const RENDER_CACHE_VERSION: u64 = 109;
 
 /// Thumbnails render at one of these long edges (so window/cell size changes reuse the cache).
 pub const THUMB_SIZES: [usize; 4] = [128, 256, 384, 512];

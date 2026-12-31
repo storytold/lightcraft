@@ -4,7 +4,7 @@ use super::hue_sat::{fit_chroma, fit_chroma_excluding, fit_hue_sat, hue_saturati
 use super::proxy::DARK_FLOOR;
 #[cfg(test)]
 use super::tone::highlights;
-use super::tone::{FitContext, ToneFit, highlights_hold, keeps, keeps_highlights};
+use super::tone::{FitContext, ToneFit, extend_toe, highlights_hold, keeps, keeps_highlights};
 use super::{CameraLook, CameraTone, HsvTable, Mat3, REC2020, Rgb32f, ToneMap, luminance_2020};
 use lightcraft_codecs::NamedSpace;
 use lightcraft_pipeline::hue_sat::HueSat;
@@ -120,6 +120,9 @@ struct ToneSample {
     scene: f64,
     jpeg: f64,
     held: bool,
+    /// Independent holdout flag for a midtone-only fit (`original`): matches `held` for normal
+    /// raws and follows the DNG `DARK_FLOOR` split when `dark_midtones` is set.
+    held_for_midtones: bool,
     saturated: bool,
 }
 
@@ -129,6 +132,13 @@ impl ToneSample {
         let error = |tone: &CameraTone| (f64::from(tone.apply(self.scene as f32)).powf(1.0 / 2.2) - target).abs();
         (error(original), error(filtered))
     }
+}
+
+/// A selected tone curve and, when [`extend_toe`] modified it, its unextended 32-knot JPEG fit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct ChosenTone {
+    pub(super) tone: CameraTone,
+    pub(super) base: Option<CameraTone>,
 }
 
 /// Extra inputs of a tone fit besides the colour pairs.
@@ -146,6 +156,7 @@ pub(super) struct ToneExtras<'a> {
 /// The original pairs and their split still own the colour fit and its acceptance gates.
 /// Luminance needs no channel ratios, so the binned proxy can use a lower sensor floor and
 /// keep JPEG pixels with a channel near black. Quantile medians limit the effect of noise.
+#[cfg(test)]
 pub(super) fn fit_tone_with_shadows(
     fit: ToneFit,
     pairs: &[([f64; 3], [f64; 3])],
@@ -155,11 +166,25 @@ pub(super) fn fit_tone_with_shadows(
     dark_midtones: bool,
     colour: impl Fn([f64; 3]) -> [f64; 3],
 ) -> Option<CameraTone> {
-    fit_tone_choices(fit, pairs, ToneExtras { dark_midtones, ..ToneExtras::default() }, sensor, reference, edge_limit, colour)
+    fit_tone_with_shadows_and_base(fit, pairs, sensor, reference, edge_limit, dark_midtones, colour).map(|chosen| chosen.tone)
+}
+
+/// [`fit_tone_with_shadows`], also returning the unextended JPEG curve when [`extend_toe`] ran.
+pub(super) fn fit_tone_with_shadows_and_base(
+    fit: ToneFit,
+    pairs: &[([f64; 3], [f64; 3])],
+    sensor: &Rgb32f,
+    reference: &Rgb32f,
+    edge_limit: Option<f32>,
+    dark_midtones: bool,
+    colour: impl Fn([f64; 3]) -> [f64; 3],
+) -> Option<ChosenTone> {
+    fit_tone_choices_with_base(fit, pairs, ToneExtras { dark_midtones, ..ToneExtras::default() }, sensor, reference, edge_limit, colour)
         .map(|(selected, _)| selected)
 }
 
 /// The selected curve and, only when filtering replaced it, the original curve.
+#[cfg(test)]
 pub(super) fn fit_tone_choices(
     fit: ToneFit,
     pairs: &[([f64; 3], [f64; 3])],
@@ -169,15 +194,31 @@ pub(super) fn fit_tone_choices(
     edge_limit: Option<f32>,
     colour: impl Fn([f64; 3]) -> [f64; 3],
 ) -> Option<(CameraTone, Option<CameraTone>)> {
+    fit_tone_choices_with_base(fit, pairs, extras, sensor, reference, edge_limit, colour)
+        .map(|(selected, original)| (selected.tone, original.map(|o| o.tone)))
+}
+
+/// The selected curve (with its unextended base when [`extend_toe`] ran) and, only when
+/// saturation filtering replaced it, the original curve.
+fn fit_tone_choices_with_base(
+    fit: ToneFit,
+    pairs: &[([f64; 3], [f64; 3])],
+    extras: ToneExtras,
+    sensor: &Rgb32f,
+    reference: &Rgb32f,
+    edge_limit: Option<f32>,
+    colour: impl Fn([f64; 3]) -> [f64; 3],
+) -> Option<(ChosenTone, Option<ChosenTone>)> {
     let ToneExtras { tone_only, dark_midtones } = extras;
-    let sample = |input, output, held| ToneSample {
+    let sample = |input, output, held, held_for_midtones| ToneSample {
         scene: luma(colour(input).map(|v| v.max(0.0))),
         jpeg: luma(output),
         held,
+        held_for_midtones,
         saturated: hue_saturation(output).is_some_and(|(_, saturation)| saturation > 0.9),
     };
-    let midtones: Vec<_> = pairs.iter().enumerate().map(|(i, &(x, y))| sample(x, y, i % 3 == 0)).collect();
-    let tone_only: Vec<_> = tone_only.iter().enumerate().map(|(i, &(x, y))| sample(x, y, i % 3 == 0)).collect();
+    let midtones: Vec<_> = pairs.iter().enumerate().map(|(i, &(x, y))| sample(x, y, i % 3 == 0, i % 3 == 0)).collect();
+    let tone_only: Vec<_> = tone_only.iter().enumerate().map(|(i, &(x, y))| sample(x, y, i % 3 == 0, i % 3 == 0)).collect();
     let mut eligible = Vec::new();
     let mut shadow_holdouts = Vec::new();
     let (mut colour_index, mut extra_index, mut dng_index) = (0, 0, 0);
@@ -198,15 +239,16 @@ pub(super) fn fit_tone_choices(
         let index = if colour_pair(*input, *output) { &mut colour_index } else { &mut extra_index };
         let held = *index % 3 == 0;
         *index += 1;
-        let p = sample(input.map(f64::from), output.map(f64::from), held);
         // The DNG midtone fit also trains on some dark pairs, using a separate every-third split.
-        let held_in_midtones = if dark_midtones && colour_pair_above(*input, *output, DARK_FLOOR) {
+        let in_dark_floor = dark_midtones && colour_pair_above(*input, *output, DARK_FLOOR);
+        let held_in_midtones = if in_dark_floor {
             let held = dng_index % 3 == 0;
             dng_index += 1;
             held
         } else {
             true
         };
+        let p = sample(input.map(f64::from), output.map(f64::from), held, if in_dark_floor { held_in_midtones } else { held });
         if p.scene.is_finite() && p.scene > 0.0 {
             if held && held_in_midtones && !p.saturated && p.jpeg < 0.015 {
                 shadow_holdouts.push(p);
@@ -215,15 +257,59 @@ pub(super) fn fit_tone_choices(
         }
     }
 
+    // Extend convex shadow toes at one defined point after `fit_sampled_tone` and saturation
+    // selection finish on the unthinned curves:
+    // - plentiful correlated dark holdouts validate the extension by squared gamma-encoded error;
+    // - plentiful flat or uncorrelated dark samples (e.g. lifted-black styles) keep the curve
+    //   unextended rather than extrapolating unchecked;
+    // - scarce dark samples allow unchecked extension, while preserving `shadow_holdouts` when a
+    //   filtered midtone curve replaced an unfiltered measured toe.
+    let apply_toe = |curve: CameraTone, filter_saturated: bool, has_toe: bool, guard_shadows: bool| -> ChosenTone {
+        let extended = extend_toe(&curve);
+        if extended == curve {
+            return ChosenTone { tone: curve, base: None };
+        }
+        let use_sample = |p: &&ToneSample| !filter_saturated || !p.saturated;
+        let is_held = |p: &ToneSample| if has_toe { p.held } else { p.held_for_midtones };
+        let dark = eligible.iter().filter(use_sample).filter(|p| p.jpeg < 0.015).count();
+        let held: Pairs = eligible.iter().filter(use_sample).filter(|p| is_held(p) && p.jpeg < 0.015).map(|p| ([p.scene; 3], [p.jpeg; 3])).collect();
+        let keep = if dark >= 96 && held.len() >= 32 {
+            if rank_correlation_ties(&held) < PARTIAL_MIN_RANK_CORRELATION {
+                false
+            } else {
+                let error = |tone: &CameraTone| -> f64 {
+                    held.iter().map(|(x, y)| (f64::from(tone.apply(x[0] as f32)).powf(1.0 / 2.2) - y[0].powf(1.0 / 2.2)).powi(2)).sum()
+                };
+                let after = error(&extended);
+                after.is_finite() && after < error(&curve)
+            }
+        } else {
+            true
+        };
+        let shadows_ok = !guard_shadows || shadow_holdouts.is_empty() || {
+            let gain: f64 = shadow_holdouts
+                .iter()
+                .map(|p| {
+                    let (old_error, new_error) = p.display_errors(&curve, &extended);
+                    old_error - new_error
+                })
+                .sum();
+            gain.is_finite() && gain >= 0.0
+        };
+        if keep && shadows_ok { ChosenTone { tone: extended, base: Some(curve) } } else { ChosenTone { tone: curve, base: None } }
+    };
+
     let (original, original_has_toe) = fit_sampled_tone(fit, &midtones, &eligible, &tone_only, false)?;
     // The camera JPEG can brighten a strongly coloured area such as the LED wall in #4898.
     // Linear Rec.2020 HSV saturation above 0.9 also includes some display oranges.
     if !midtones.iter().chain(&eligible).any(|p| p.saturated) {
-        return Some((original, None));
+        return Some((apply_toe(original, false, original_has_toe, false), None));
     }
-    let Some((filtered, filtered_has_toe)) = fit_sampled_tone(fit, &midtones, &eligible, &tone_only, true) else { return Some((original, None)) };
+    let Some((filtered, filtered_has_toe)) = fit_sampled_tone(fit, &midtones, &eligible, &tone_only, true) else {
+        return Some((apply_toe(original, false, original_has_toe, false), None));
+    };
     if filtered == original {
-        return Some((original, None));
+        return Some((apply_toe(original, false, original_has_toe, false), None));
     }
 
     // Choose the curve on less-saturated midtones both fits held out. DNG midtones include
@@ -273,7 +359,13 @@ pub(super) fn fit_tone_choices(
             }
         }
     }
-    Some(if use_filtered { (filtered, Some(original)) } else { (original, None) })
+    let original_chosen = apply_toe(original, false, original_has_toe, false);
+    if use_filtered {
+        let filtered_chosen = apply_toe(filtered, true, filtered_has_toe, original_has_toe && !filtered_has_toe);
+        Some((filtered_chosen, Some(original_chosen)))
+    } else {
+        Some((original_chosen, None))
+    }
 }
 
 /// Fit the midtones and select the wider curve only when its toe helps held-out dark pixels.
@@ -617,10 +709,12 @@ fn fit_pairs_on(
                 correction.as_ref().map_or(p, |c| c.apply(p.map(|v| v as f32)).map(f64::from))
             };
             let extras = ToneExtras { dark_midtones: dark, ..ToneExtras::default() };
-            let Some((selected, original)) = fit_tone_choices(tone_fit, &pairs, extras, sensor, reference, edge_limit, colour) else { continue };
+            let Some((selected, original)) = fit_tone_choices_with_base(tone_fit, &pairs, extras, sensor, reference, edge_limit, colour) else {
+                continue;
+            };
             // The look completed with `curve`: chroma fitted, highlights checked, held-out error measured.
-            let complete = |curve: CameraTone| {
-                let mut look = CameraLook { matrix, tone: curve, hue_sat: hue_sat.clone() };
+            let complete = |curve: ChosenTone| {
+                let mut look = CameraLook { matrix, tone: curve.tone, hue_sat: hue_sat.clone(), fitted_tone: curve.base };
                 if let Some(tone) = fit_chroma(&bright, &look) {
                     look.tone = tone;
                 }
@@ -934,7 +1028,7 @@ fn fit_partial_on_pairs(
         None => colourful.then(|| fit_matrix(pairs, highlights.policy)).flatten().map_or(Mat3::IDENTITY, damped),
     };
     let extras = ToneExtras { tone_only: extra, dark_midtones: false };
-    let (selected, original) = fit_tone_choices(ToneFit::Quantile, pairs, extras, sensor, reference, edge_limit, |x| matrix.apply(x))?;
+    let (selected, original) = fit_tone_choices_with_base(ToneFit::Quantile, pairs, extras, sensor, reference, edge_limit, |x| matrix.apply(x))?;
     let finish = |tone| finish_partial(matrix, tone, evidence, edge_limit, highlights, measured.is_some());
     let selected = finish(selected);
     if !compare {
@@ -982,7 +1076,7 @@ fn fit_partial_on_pairs(
 /// the model's measured colour (for the profile output).
 fn finish_partial(
     matrix: Mat3,
-    tone: CameraTone,
+    tone: ChosenTone,
     evidence: &PartialPairs,
     edge_limit: Option<f32>,
     highlights: &FitContext,
@@ -990,7 +1084,7 @@ fn finish_partial(
 ) -> Option<CameraLook> {
     let PartialPairs { pairs, bright, extra, chroma_holdouts, bright_tone, .. } = evidence;
     let bright_tone = *bright_tone;
-    let mut look = CameraLook { matrix, tone, hue_sat: None };
+    let mut look = CameraLook { matrix, tone: tone.tone, hue_sat: None, fitted_tone: tone.base };
     if let Some(tone) = fit_chroma_excluding(bright, &look, chroma_holdouts) {
         look.tone = tone;
     }

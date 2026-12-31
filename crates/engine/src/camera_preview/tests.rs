@@ -149,7 +149,8 @@ fn filtering_saturated_samples_must_help_held_out_subject_pixels() {
     };
     assert!(error(&filtered) > 2.0 * error(&original));
     let selected = fit_tone_with_shadows(ToneFit::Quantile, &pairs, &sensor, &reference, None, false, |x| x).unwrap();
-    assert_eq!(selected, original);
+    assert_eq!(selected, extend_toe(&original));
+    assert_ne!(selected, extend_toe(&filtered));
 }
 
 #[test]
@@ -405,6 +406,9 @@ fn unreliable_dark_pairs_keep_the_original_tone_and_colour() {
     }
     let colour = Some((Mat3::IDENTITY, None));
     let original = fit_pairs_with(&excluded, &reference, colour.clone()).unwrap();
+    let (midtone_pairs, _) = collect_pairs(&excluded, &reference, 0.005, None, false).unwrap();
+    let unextended =
+        fit_tone(midtone_pairs.iter().enumerate().filter(|(i, _)| i % 3 != 0).map(|(_, (x, y))| (luma(*x), luma(*y))).collect()).unwrap();
     for case in 0..6 {
         let (mut x, mut y) = (sensor.clone(), reference.clone());
         for (j, &i) in dark.iter().enumerate() {
@@ -419,7 +423,14 @@ fn unreliable_dark_pairs_keep_the_original_tone_and_colour() {
             }
         }
         let look = fit_pairs_with(&x, &y, colour.clone()).unwrap();
-        assert_eq!(look.tone, original.tone, "case {case}");
+        if case < 3 {
+            // Scarce or absent dark pairs behave identically to excluding dark pixels (convex toe extended).
+            assert_eq!(look.tone, original.tone, "case {case}");
+        } else {
+            // Plentiful flat or uncorrelated dark pairs keep the unextended midtone curve rather
+            // than either learning noise or extrapolating a darker toe unchecked.
+            assert_eq!(look.tone.knots(), unextended.knots(), "case {case}");
+        }
         assert_eq!(look.matrix, original.matrix, "case {case}");
         assert!(look.hue_sat.is_none());
     }
@@ -1042,6 +1053,7 @@ fn a_black_and_white_jpeg_adds_its_tone_on_top_of_the_colour_it_gets_otherwise()
         matrix: Mat3::IDENTITY,
         tone: dro_test_look(&std::array::from_fn(|i| 0.006 * 1.13f32.powi(i as i32)), &|x| x.sqrt()).tone,
         hue_sat: None,
+        fitted_tone: None,
     };
     let camera = lightcraft_raw::spectral::find(Some("Canon"), "Canon EOS 600D").unwrap();
     let mut raw = raw_of(RawFormat::Cr2, "Canon", "Canon EOS 600D", Default::default());
@@ -2549,7 +2561,7 @@ fn fitted_tone_steep_segment_is_smoothed() {
         [xs[i], y.min(0.95)]
     });
     let fitted_tone = CameraTone::new(stepped).unwrap();
-    let fitted = CameraLook { matrix: Mat3::IDENTITY, tone: fitted_tone, hue_sat: None };
+    let fitted = CameraLook { matrix: Mat3::IDENTITY, tone: fitted_tone, hue_sat: None, fitted_tone: None };
     // The fit is accepted unchanged today: the steep segment's elasticity is ~14, far above the smooth base's ~1.
     let elasticity = |w: &[[f32; 2]]| {
         ((f64::from(w[1][1]) + ELASTICITY_BLACK) / (f64::from(w[0][1]) + ELASTICITY_BLACK)).ln() / (f64::from(w[1][0]) / f64::from(w[0][0])).ln()
@@ -2603,7 +2615,7 @@ fn rendered_and_tagged(tone: CameraTone) -> (CameraTone, lightcraft_raw::profile
 
     let t = camera_transform_of(&ColorData::default(), Xy::new(0.36, 0.37));
     let mut raw = raw_of(RawFormat::Cr2, "Canon", "Canon EOS 600D", Default::default());
-    let fitted = CameraLook { matrix: Mat3::IDENTITY, tone, hue_sat: None };
+    let fitted = CameraLook { matrix: Mat3::IDENTITY, tone, hue_sat: None, fitted_tone: None };
     let (_, _, look) = starting_colour_at(
         false,
         &mut raw,
@@ -2661,7 +2673,7 @@ fn assert_spike_spread(inside: usize) {
     // read back as LightCraft does (32 knots over 12 stops), against the tags of the unsmoothed look
     let tagged = crate::files::dng_tone_curve(&tagged).expect("the tagged tone curve");
     let t = lightcraft_raw::color::camera_transform_of(&ColorData::default(), Xy::new(0.36, 0.37));
-    let plain = CameraLook { matrix: Mat3::IDENTITY, tone: fitted, hue_sat: None };
+    let plain = CameraLook { matrix: Mat3::IDENTITY, tone: fitted, hue_sat: None, fitted_tone: None };
     let plain = dng_colour(&ColorData::default(), &crate::files::DngWhite::At(t.white_xy), &t, Some(&plain)).unwrap();
     let plain = crate::files::dng_tone_curve(plain.profile.tone_curve.as_ref().unwrap()).expect("the unsmoothed tone curve");
     assert!(
@@ -2810,23 +2822,35 @@ fn dro_test_look(xs: &[f32; 32], f: &dyn Fn(f32) -> f32) -> CameraLook {
         matrix: Mat3([[1.6, -0.4, -0.2], [-0.2, 1.4, -0.2], [0.0, -0.3, 1.3]]),
         tone: CameraTone::new(xs.map(|x| [x, f(x)])).unwrap().with_chroma([1.3, 1.2, 1.1, 1.0, 1.0, 0.9, 0.6, 0.3]).unwrap(),
         hue_sat: Some(HsvTable { hue_divisions: 4, sat_divisions: 2, val_divisions: 1, data: vec![[5.0, 1.1, 1.0]; 8], srgb_value: false }),
+        fitted_tone: None,
     }
 }
 
-/// `fixed` (from `fitted`) is `min(fitted, Sony's DRO-off curve)` at every knot but the
+/// `fixed` (from `fitted`) is `min(fitted, Sony's DRO-off curve)` at every knot except the
 /// second-last, which may stay higher (at most the fitted curve) to keep the shoulder past the
-/// last knot below the fitted one; nowhere brighter than `fitted`, colour unchanged.
+/// last knot below the fitted one; when `dro_off` prepends darker toe knots below `fitted[0][0]`,
+/// interior knots of `fitted` may be thinned within [`THIN_TOLERANCE`] while keeping knots `30`
+/// and `31` pinned. Nowhere brighter than `fitted`, colour unchanged.
 fn assert_lowered(fitted: &CameraLook, fixed: &CameraLook, what: &str) {
     let dro_off = sony_dro_off_tone().unwrap();
+    let encoded = |v: f32| v.max(0.0).powf(1.0 / 2.2);
     assert_eq!((fixed.matrix, &fixed.hue_sat, fixed.tone.chroma()), (fitted.matrix, &fitted.hue_sat, fitted.tone.chroma()), "{what}");
-    for (i, (k, own)) in fixed.tone.knots().iter().zip(fitted.tone.knots()).enumerate() {
-        let lowered = own[1].min(dro_off.apply(own[0]));
-        assert_eq!(k[0], own[0], "{what}: knot {i}");
+    let (fk, ok) = (fixed.tone.knots(), fitted.tone.knots());
+    assert_eq!(fk[30][0], ok[30][0], "{what}: knot 30 x pinned");
+    assert_eq!(fk[31][0], ok[31][0], "{what}: knot 31 x pinned");
+    for (i, k) in fk.iter().enumerate() {
+        let fitted_y = fitted.tone.apply(k[0]);
+        let lowered = fitted_y.min(dro_off.apply(k[0]));
         if i == 30 {
-            assert!(k[1] >= lowered && k[1] <= own[1], "{what}: knot {i} {} not in {lowered}..={}", k[1], own[1]);
+            assert!(k[1] >= lowered - 1e-6 && k[1] <= fitted_y + 1e-6, "{what}: knot {i} {} not in {lowered}..={fitted_y}", k[1]);
         } else {
-            assert!((k[1] - lowered).abs() < 1e-6, "{what}: knot {i} {} vs {lowered}", k[1]);
+            assert!((k[1] - lowered).abs() < 1e-5, "{what}: knot {i} at {} is {} vs {lowered}", k[0], k[1]);
         }
+    }
+    for (i, own) in ok.iter().enumerate().take(30) {
+        let target = own[1].min(dro_off.apply(own[0]));
+        let change = (encoded(fixed.tone.apply(own[0])) - encoded(target)).abs();
+        assert!(change <= THIN_TOLERANCE + 1e-4, "{what}: original knot {i} at {} drifted by {change}", own[0]);
     }
     assert!(at_most(&fixed.tone, &fitted.tone), "{what}: brighter than the fitted curve somewhere");
     // the same check spelled out, from deep shadows to far past the last knot (the shoulder)
@@ -2834,22 +2858,9 @@ fn assert_lowered(fitted: &CameraLook, fixed: &CameraLook, what: &str) {
         let x = 0.001 * 1.005f32.powi(i);
         assert!(fixed.tone.apply(x) <= fitted.tone.apply(x) + 1e-5, "{what} at {x}: {} > {}", fixed.tone.apply(x), fitted.tone.apply(x));
     }
-    // V5's shoulder stays below too whenever the lowered last segment's slope over its squared gap to
-    // white is at most the fitted one's (`dro_off` doesn't enforce it, so V1 to V4 keep their curve;
-    // issue #1632)
-    if v5_bounded(&fixed.tone, &fitted.tone) {
-        assert!(v5_below(&fixed.tone, &fitted.tone), "{what}: brighter than the fitted curve under V5");
-    }
-}
-
-/// Whether the last segment of `a`, over its squared gap to white, is at most `b`'s: then `a`'s V5
-/// shoulder ([`CameraTone::apply_rolloff`]) is nowhere above `b`'s (issue #1632).
-fn v5_bounded(a: &CameraTone, b: &CameraTone) -> bool {
-    let rate = |t: &CameraTone| {
-        let k = t.knots();
-        ((k[31][1] - k[30][1]) / (k[31][0] - k[30][0])).max(0.0) / (1.0 - k[31][1]).powi(2)
-    };
-    rate(a) <= rate(b)
+    // V5's shoulder stays below the fitted curve unconditionally as well (`dro_off` constrains
+    // knot 30 to both the V1-V4 and V5 shoulder bounds; issue #1632).
+    assert!(v5_below(&fixed.tone, &fitted.tone), "{what}: brighter than the fitted curve under V5");
 }
 
 /// Whether `a`'s V5 curve is nowhere brighter than `b`'s, from deep shadows to far past the last knot.
@@ -2935,6 +2946,24 @@ fn the_lowered_curve_stays_below_the_fitted_one_past_its_last_knot() {
     assert_lowered(&fitted, &fixed, "NEX-5T");
     assert!((fitted.tone.apply(0.63) - 0.7405).abs() < 1e-3 && fixed.tone.apply(0.63) <= fitted.tone.apply(0.63));
     assert_ne!(fixed.tone, fitted.tone, "the lifted mid-tones still come down");
+    // A flat last segment whose penultimate knot sits slightly above Sony's DRO-off curve while its
+    // last knot sits below must keep its flat slope so V5 `apply_rolloff` never brightens highlights.
+    let mut flat_tail: [[f32; 2]; 32] = std::array::from_fn(|i| {
+        let x = 0.01 * (0.38 / 0.01f32).powf(i as f32 / 29.0);
+        [x, (0.73 * (x / 0.38)).min(0.73)]
+    });
+    flat_tail[30] = [0.3861, 0.74];
+    flat_tail[31] = [0.39, 0.74];
+    let flat_fitted =
+        CameraLook { tone: CameraTone::new(flat_tail).unwrap(), ..dro_test_look(&std::array::from_fn(|i| 0.01 + i as f32 * 0.01), &|x| x) };
+    let flat_fixed = with_dro_off_tone(flat_fitted.clone());
+    assert_lowered(&flat_fitted, &flat_fixed, "flat-tail");
+    assert!(
+        flat_fixed.tone.apply_rolloff(1.56) <= flat_fitted.tone.apply_rolloff(1.56) + 1e-5,
+        "V5 shoulder brightened on flat tail: {} > {}",
+        flat_fixed.tone.apply_rolloff(1.56),
+        flat_fitted.tone.apply_rolloff(1.56)
+    );
     // curves that end at all kinds of scene luminances, slopes and heights relative to Sony's
     let dro_off = sony_dro_off_tone().unwrap();
     let mut seed = 0x9e37_79b9_u32;
@@ -4756,7 +4785,7 @@ fn only_a_look_with_the_profiles_colour_continues_along_its_pooled_curve() {
     let profile = Mat3([[1.2, -0.1, -0.1], [-0.1, 1.1, 0.0], [0.0, -0.2, 1.2]]);
     let pooled = sampled(camera_curve, 0.0005, 0.9);
     let dark = sampled(|x| 0.9 * camera_curve(x), 0.0005, 0.02);
-    let with = |matrix| CameraLook { matrix, tone: dark, hue_sat: None };
+    let with = |matrix| CameraLook { matrix, tone: dark, hue_sat: None, fitted_tone: None };
     // the profile's colour: the curve goes on along the pooled one
     assert_eq!(with_pooled_tone(with(profile), Some(profile), Some(pooled)).tone, extend_tone(&dark, &pooled));
     // the photo's own matrix (the profile's colour rejected): its curve as fitted
@@ -4998,7 +5027,7 @@ fn filtered_bright_holdouts_cannot_train_the_chroma_curve() {
         let x = 0.001 + 0.979 * i as f32 / 31.0;
         [x, x]
     });
-    let look = CameraLook { matrix: Mat3::IDENTITY, tone: CameraTone::new(knots).unwrap(), hue_sat: None };
+    let look = CameraLook { matrix: Mat3::IDENTITY, tone: CameraTone::new(knots).unwrap(), hue_sat: None, fitted_tone: None };
     let map = ToneMap::camera(&look.tone, 0.0, 0.0, 0.0);
     let tint = [0.88, 1.0, 1.12];
     let bright: Vec<Pair> = (0..600)
@@ -5656,4 +5685,391 @@ fn unprofiled_partial_look_checks_the_subject_colour_after_fitting_chroma() {
             assert!(error(&selected) < error(&filtered), "the filtered curve worsens subject colour after fitting chroma");
         }
     }
+}
+
+#[test]
+fn convex_shadow_toe_extends_smoothly_below_first_knot() {
+    let encoded = |v: f32| v.max(0.0).powf(1.0 / 2.2);
+    // A convex camera toe whose training distribution starts at x0 = 0.03 (e.g. a scene whose
+    // 96 px proxy had too few dark pixels for `fit_tone_with_shadows`).
+    let true_curve = |x: f32| 0.92 * (x / (x + 0.14)).powf(1.7);
+    let fitted = sampled(true_curve, 0.03, 0.55).with_chroma([1.2, 1.1, 1.0, 1.0, 0.95, 0.9, 0.7, 0.4]).unwrap();
+    let extended = extend_toe(&fitted);
+
+    assert_eq!(extended.chroma(), fitted.chroma());
+    assert_eq!(extended.apply(0.0), 0.0);
+    assert!(extended.knots()[0][0] < fitted.knots()[0][0], "toe knots added below x0");
+    // Highlight shoulder knots stay bit-for-bit identical.
+    assert_eq!(extended.knots()[30], fitted.knots()[30]);
+    assert_eq!(extended.knots()[31], fitted.knots()[31]);
+    assert_eq!(extended.apply(1.5), fitted.apply(1.5));
+    assert_eq!(extended.apply_rolloff(1.5), fitted.apply_rolloff(1.5));
+    // Below x0, the extended curve moves strictly closer to the true convex toe than the straight chord.
+    for x in [0.004f32, 0.008, 0.015] {
+        let target = true_curve(x);
+        assert!(
+            (extended.apply(x) - target).abs() < (fitted.apply(x) - target).abs() * 0.5,
+            "at {x}: extended {} vs fitted {} (target {target})",
+            extended.apply(x),
+            fitted.apply(x)
+        );
+    }
+    // Over the fitted range, thinning stays within one 8-bit encoded step.
+    for [x, _] in fitted.knots() {
+        let change = (encoded(extended.apply(*x)) - encoded(fitted.apply(*x))).abs();
+        assert!(change <= THIN_TOLERANCE + 1e-5, "at {x}: drifted by {change}");
+    }
+    // Strictly increasing over all luminances.
+    assert!(extended.knots().windows(2).all(|w| w[1][0] > w[0][0] && w[1][1] >= w[0][1]));
+
+    // Linear, lifted-black (concave), already-dark and narrow curves stay completely untouched.
+    let linear = sampled(|x| (2.0 * x).min(0.95), 0.02, 0.40);
+    assert_eq!(extend_toe(&linear), linear, "linear curve stays untouched");
+    let lifted_black = sampled(|x| (0.03 + 1.5 * x).min(0.95), 0.02, 0.40);
+    assert_eq!(extend_toe(&lifted_black), lifted_black, "lifted-black curve stays untouched");
+    let already_dark = sampled(true_curve, 0.003, 0.55);
+    assert!(already_dark.knots()[0][1] <= 0.002);
+    assert_eq!(extend_toe(&already_dark), already_dark, "already-dark curve stays untouched");
+    let narrow = sampled(true_curve, 0.08, 0.115);
+    assert!(narrow.knots()[31][0] < narrow.knots()[0][0] * 1.5);
+    assert_eq!(extend_toe(&narrow), narrow, "narrow curve stays untouched so highlights_hold is not bypassed");
+}
+
+#[test]
+fn dro_off_lowers_shadows_below_the_fitted_curves_first_knot() {
+    let dro_off = sony_dro_off_tone().expect("built-in Sony DRO-off curve is valid");
+    // The built-in DRO-off curve itself includes a real convex dark toe below 0.015.
+    assert!(dro_off.knots()[0][0] < 0.01, "DRO-off first knot must reach shadows: {:?}", dro_off.knots()[0]);
+    assert!(
+        dro_off.apply(0.008) < dro_off.apply(0.016) * 0.5,
+        "DRO-off toe must be convex below 0.016: {} vs half of {}",
+        dro_off.apply(0.008),
+        dro_off.apply(0.016)
+    );
+
+    // A DRO-lifted photo whose first knot begins high (0.025) with a lifted/linear shadow toe:
+    // clamping only at existing knots would leave a straight chord from (0, 0) to (0.025, dro_off(0.025))
+    // far brighter than `dro_off` at 0.004..0.015.
+    let xs: [f32; 32] = std::array::from_fn(|i| 0.025 * 1.105f32.powi(i as i32));
+    let lifted = dro_test_look(&xs, &|x| (0.025 + 1.8 * x).min(0.95));
+    let fixed = with_dro_off_tone(lifted.clone());
+    assert_lowered(&lifted, &fixed, "high-x0 DRO-lifted");
+    assert!(fixed.tone.knots()[0][0] < xs[0], "lower DRO-off toe knots must be prepended");
+    let chord_at_008 = dro_off.apply(xs[0]) * (0.008 / xs[0]);
+    assert!(
+        fixed.tone.apply(0.008) <= dro_off.apply(0.008) + 1e-4 && fixed.tone.apply(0.008) < chord_at_008 * 0.65,
+        "at 0.008: fixed {} vs dro_off {} vs straight chord {chord_at_008}",
+        fixed.tone.apply(0.008),
+        dro_off.apply(0.008)
+    );
+}
+
+#[test]
+fn toe_extrapolation_keeps_the_unextended_fit_when_held_out_shadows_disagree() {
+    // 120 linear shadow samples (< 1/32 of 9216, so bin 0's median still sits in the convex
+    // midtones above them) paired with 9096 convex midtone samples: the independent dark holdout
+    // measures y = x and must reject convex toe extrapolation below knot[0].
+    let mut sensor = Rgb32f::new(96, 96);
+    let mut reference = sensor.clone();
+    for (i, (src, dst)) in sensor.data.iter_mut().zip(&mut reference.data).enumerate() {
+        if i < 120 {
+            let x = 0.002 + (i as f32 / 119.0) * 0.012;
+            *src = [x; 3];
+            *dst = [x; 3];
+        } else {
+            let t = ((i - 120) * 7919 % 9096) as f32 / 9095.0;
+            let x = 0.015 + t * 0.40;
+            let y = (0.015 * (x / 0.015).powf(1.8)).min(0.84);
+            *src = [x; 3];
+            *dst = [y; 3];
+        }
+    }
+    let (pairs, _) = collect_pairs(&sensor, &reference, f32::NEG_INFINITY, None, false).unwrap();
+    let selected = fit_tone_with_shadows(ToneFit::Quantile, &pairs, &sensor, &reference, None, false, |x| x).unwrap();
+    let extended = extend_toe(&selected);
+    assert_ne!(extended, selected, "unconstrained extend_toe would bend the curve below knot[0]");
+    assert!(
+        (selected.apply(0.006) - 0.006).abs() < (extended.apply(0.006) - 0.006).abs() * 0.5,
+        "held-out linear shadows must keep the unextended fit at 0.006: selected {} vs extended {}",
+        selected.apply(0.006),
+        extended.apply(0.006)
+    );
+}
+
+#[test]
+fn flat_dark_shadows_do_not_extend_toe_unchecked() {
+    // Lifted-black style: 120 dark samples below x = 0.01 all held flat at JPEG 0.012 (giving
+    // rank correlation 0) under a steep convex midtone curve starting near (0.011, 0.016).
+    // Plentiful flat dark samples must keep the unextended curve instead of extrapolating a
+    // darker toe unchecked.
+    let mut sensor = Rgb32f::new(96, 96);
+    let mut reference = sensor.clone();
+    for (i, (src, dst)) in sensor.data.iter_mut().zip(&mut reference.data).enumerate() {
+        if i < 120 {
+            let x = 0.002 + (i as f32 / 119.0) * 0.008;
+            *src = [x; 3];
+            *dst = [0.012; 3];
+        } else {
+            let t = ((i - 120) * 7919 % 9096) as f32 / 9095.0;
+            let x = 0.011 + t * 0.30;
+            let y = (0.016 * (x / 0.011).powf(2.0)).min(0.84);
+            *src = [x; 3];
+            *dst = [y; 3];
+        }
+    }
+    let (pairs, _) = collect_pairs(&sensor, &reference, f32::NEG_INFINITY, None, false).unwrap();
+    let selected = fit_tone_with_shadows(ToneFit::Quantile, &pairs, &sensor, &reference, None, false, |x| x).unwrap();
+    let extended = extend_toe(&selected);
+    assert_ne!(extended, selected, "unconstrained extend_toe would darken below knot[0]");
+    assert!(
+        (selected.apply(0.0055) - 0.012).abs() < (extended.apply(0.0055) - 0.012).abs() * 0.7,
+        "flat lifted-black shadows must keep the unextended curve at 0.0055: selected {} vs extended {}",
+        selected.apply(0.0055),
+        extended.apply(0.0055)
+    );
+
+    // Same lifted-black distribution in `fit_profile_tone` must also keep `full` unextended.
+    let samples: Vec<([f64; 3], f64)> =
+        sensor.data.iter().zip(&reference.data).map(|(s, r)| (s.map(f64::from), f64::from(luminance_2020(*r)))).collect();
+    let full = fit_tone(samples.iter().map(|(x, y)| (luma(*x), *y)).collect()).unwrap();
+    let pooled = fit_profile_tone(&samples, &Mat3::IDENTITY).expect("pooled curve with flat dark shadows");
+    assert_eq!(pooled, full, "fit_profile_tone must return full unextended curve on plentiful flat dark samples");
+}
+
+#[test]
+fn toe_and_pooled_extensions_stay_within_thin_tolerance_and_keep_pooled_tail() {
+    let encoded = |v: f32| v.max(0.0).powf(1.0 / 2.2);
+    let pooled = sampled(camera_curve, 0.0005, 0.9);
+    let profile = Mat3([[1.2, -0.1, -0.1], [-0.1, 1.1, 0.0], [0.0, -0.2, 1.2]]);
+    let chroma = [1.3, 1.2, 1.1, 1.0, 1.0, 0.9, 0.7, 0.4];
+
+    // 1. Dark photo curve with convex toe starting at x0 = 0.012 and ending at 0.06, well below
+    // `pooled`'s 0.9: single-pass thinning keeps both the shadow toe and the pooled continuation
+    // while staying within `THIN_TOLERANCE` of `orig` across every taught knot.
+    let smooth_dark = sampled(|x| 0.9 * (x / (x + 0.14)).powf(1.7), 0.012, 0.06).with_chroma(chroma).unwrap();
+    let with_toe = extend_toe(&smooth_dark);
+    assert_ne!(with_toe, smooth_dark, "convex dark photo curve gets a toe");
+    let look = CameraLook { matrix: profile, tone: with_toe, hue_sat: None, fitted_tone: Some(smooth_dark) };
+    let combined = with_pooled_tone(look, Some(profile), Some(pooled));
+    assert_eq!(combined.tone.chroma(), &chroma);
+    assert!(combined.tone.knots()[0][0] < smooth_dark.knots()[0][0], "shadow toe survives when room allows");
+    assert!(combined.tone.knots()[31][0] > 0.5, "pooled continuation survives: {:?}", combined.tone.knots()[31]);
+    for [x, _] in smooth_dark.knots() {
+        let change = (encoded(combined.tone.apply(*x)) - encoded(smooth_dark.apply(*x))).abs();
+        assert!(change <= THIN_TOLERANCE + 1e-5, "at {x}: drifted {change} (> THIN_TOLERANCE) from original fit");
+    }
+    for x in [0.2f32, 0.5, 0.8] {
+        assert!(
+            (combined.tone.apply(x) - pooled.apply(x)).abs() < 0.015,
+            "pooled continuation lost at {x}: {} vs {}",
+            combined.tone.apply(x),
+            pooled.apply(x)
+        );
+    }
+
+    // 2. Tight dark photo curve with only 3 spare interior knots within `THIN_TOLERANCE`:
+    // alternating slopes make 27 of 30 interior knots un-droppable, while knots 1, 2, 3 sit on a
+    // straight ramp so exactly 3 knots can be removed. Two-pass `extend_toe` then `extend_tone`
+    // consumes all 3 knots in the toe and starves `extend_tone`; single-pass `with_pooled_tone`
+    // prioritizes the pooled continuation and keeps total drift within `THIN_TOLERANCE`.
+    let xs: [f32; 32] = std::array::from_fn(|i| 0.012 * (0.06f32 / 0.012).powf(i as f32 / 31.0));
+    let mut ys = [0.0f32; 32];
+    ys[0] = 0.010;
+    // Knots 0..=4 form a convex-ish ramp (y0=0.010 to y4=0.022) where knots 1, 2, 3 are collinear
+    // (3 spare knots); knots 5..=31 alternate flat and steep steps so no interior knot can drop
+    // within `THIN_TOLERANCE` (1/255 encoded).
+    for i in 1..=4 {
+        let t = (xs[i] - xs[0]) / (xs[4] - xs[0]);
+        ys[i] = ys[0] + t * (0.022 - ys[0]);
+    }
+    for i in 5..32 {
+        ys[i] = ys[i - 1] + if i % 2 == 1 { 0.0005 } else { 0.018 };
+    }
+    let tight = CameraTone::new(std::array::from_fn(|i| [xs[i], ys[i]])).unwrap().with_chroma(chroma).unwrap();
+    let tight_toe = extend_toe(&tight);
+    assert!(tight_toe.knots()[0][0] < tight.knots()[0][0], "tight curve has a convex toe that consumes spare knots");
+    assert_eq!(extend_tone(&tight_toe, &pooled), tight_toe, "naive two-pass extend_toe -> extend_tone starves extend_tone on the tight curve");
+    let tight_combined =
+        with_pooled_tone(CameraLook { matrix: profile, tone: tight_toe, hue_sat: None, fitted_tone: Some(tight) }, Some(profile), Some(pooled));
+    let direct_pooled = extend_tone(&tight, &pooled);
+    assert_eq!(
+        tight_combined.tone, direct_pooled,
+        "single-pass with_pooled_tone must preserve the full direct extend_tone continuation when only 3 knots are spare"
+    );
+    assert!(
+        tight_combined.tone.knots()[31][0] > 0.5,
+        "single-pass with_pooled_tone must preserve pooled continuation on the tight curve: {:?}",
+        tight_combined.tone.knots()[31]
+    );
+    for [x, _] in tight.knots() {
+        let change = (encoded(tight_combined.tone.apply(*x)) - encoded(tight.apply(*x))).abs();
+        assert!(change <= THIN_TOLERANCE + 1e-5, "tight curve at {x}: drifted {change} (> THIN_TOLERANCE)");
+    }
+    assert!(
+        (tight_combined.tone.apply(0.8) - pooled.apply(0.8)).abs() < 0.02,
+        "tight pooled continuation at 0.8: {} vs {}",
+        tight_combined.tone.apply(0.8),
+        pooled.apply(0.8)
+    );
+
+    // 3. Running `with_dro_off_tone` after `with_pooled_tone` on a high-x0 DRO-lifted dark curve
+    // must also stay within `THIN_TOLERANCE` of `min(orig, dro_off)` over `orig`'s knots.
+    let dro_ref = sony_dro_off_tone().expect("built-in Sony DRO-off curve");
+    let dro_dark = sampled(|x| (0.025 + 1.8 * x).min(0.95), 0.025, 0.12).with_chroma(chroma).unwrap();
+    let dro_pooled = with_pooled_tone(CameraLook { matrix: profile, tone: dro_dark, hue_sat: None, fitted_tone: None }, Some(profile), Some(pooled));
+    assert_eq!(dro_pooled.fitted_tone, Some(dro_dark));
+    let dro_fixed = with_dro_off_tone(dro_pooled.clone());
+    assert!(at_most(&dro_fixed.tone, &dro_pooled.tone));
+    assert!(dro_fixed.tone.knots()[0][0] < dro_dark.knots()[0][0], "DRO-off prepends darker toe knots");
+    for &[x, y] in dro_dark.knots() {
+        if x < dro_dark.knots()[30][0] {
+            let target = y.min(dro_ref.apply(x));
+            let change = (encoded(dro_fixed.tone.apply(x)) - encoded(target)).abs();
+            assert!(change <= THIN_TOLERANCE + 1e-5, "DRO after pooled at {x}: drifted {change} from min(orig, dro_off)");
+        }
+    }
+    assert_eq!(extend_tone_with_toe(&smooth_dark, &with_toe, &pooled), combined.tone);
+}
+
+#[test]
+fn dark_tone_fallback_keeps_unextended_fit_when_held_out_shadows_disagree() {
+    // Near-black frame (100% below 0.015): 120 linear shadow pixels below knot[0] paired with
+    // 9096 convex upper-shadow pixels. `fit_dark_tone` must reject convex toe extrapolation when
+    // the held-out third disagrees with the bent toe.
+    let mut sensor = Rgb32f::new(96, 96);
+    let mut reference = sensor.clone();
+    for (i, (src, dst)) in sensor.data.iter_mut().zip(&mut reference.data).enumerate() {
+        if i < 120 {
+            let x = 0.0004 + (i as f32 / 119.0) * 0.0012;
+            *src = [x; 3];
+            *dst = [2.5 * x; 3];
+        } else {
+            let t = ((i - 120) * 7919 % 9096) as f32 / 9095.0;
+            let x = 0.0016 + t * 0.0016;
+            let y = 0.004 * (x / 0.0016).powf(1.8);
+            *src = [x; 3];
+            *dst = [y; 3];
+        }
+    }
+    let clipped = vec![false; sensor.data.len()];
+    let look = fit_dark_tone(&sensor, &reference, &clipped).expect("near-black tone fallback");
+    let extended = extend_toe(&look.tone);
+    assert_ne!(extended, look.tone, "unconstrained extend_toe would bend the curve below knot[0]");
+    let target = 2.5 * 0.0008;
+    assert!(
+        (look.tone.apply(0.0008) - target).abs() < (extended.apply(0.0008) - target).abs() * 0.5,
+        "near-black holdout must keep unextended fit at 0.0008: selected {} vs extended {} (target {target})",
+        look.tone.apply(0.0008),
+        extended.apply(0.0008)
+    );
+}
+
+#[test]
+fn profile_tone_toe_extension_follows_independent_dark_samples() {
+    // 1. Pooled linear dark samples below knot[0] paired with convex midtones: the independent
+    // dark holdout must reject toe extrapolation and return `full` fitted on all samples.
+    let linear_shadow_samples: Vec<([f64; 3], f64)> = (0..9216)
+        .map(|i| {
+            if i < 120 {
+                let x = 0.002 + (i as f64 / 119.0) * 0.012;
+                ([x; 3], x)
+            } else {
+                let t = ((i - 120) * 7919 % 9096) as f64 / 9095.0;
+                let x = 0.015 + t * 0.40;
+                let y = (0.015 * (x / 0.015).powf(1.8)).min(0.84);
+                ([x; 3], y)
+            }
+        })
+        .collect();
+    let linear_full = fit_tone(linear_shadow_samples.iter().map(|(x, y)| (luma(*x), *y)).collect()).unwrap();
+    let kept = fit_profile_tone(&linear_shadow_samples, &Mat3::IDENTITY).expect("pooled curve with linear shadows");
+    assert_eq!(kept, linear_full, "rejected toe extension must return the full-data fit");
+    let bent = extend_toe(&kept);
+    assert_ne!(bent, kept, "unconstrained extend_toe would bend the pooled curve below knot[0]");
+    assert!(
+        (kept.apply(0.006) - 0.006).abs() < (bent.apply(0.006) - 0.006).abs() * 0.5,
+        "pooled dark holdout must keep the unextended fit at 0.006: kept {} vs bent {}",
+        kept.apply(0.006),
+        bent.apply(0.006)
+    );
+
+    // 2. Pooled convex dark samples below knot[0] agree with midtone convexity: keep `extend_toe(&full)`.
+    let convex_curve = |x: f64| 0.92 * (x / (x + 0.14)).powf(1.7);
+    let convex_samples: Vec<([f64; 3], f64)> = (0..9216)
+        .map(|i| {
+            let x = if i < 120 {
+                0.008 + (i as f64 / 119.0) * 0.022
+            } else {
+                let t = ((i - 120) * 7919 % 9096) as f64 / 9095.0;
+                0.032 + t * 0.50
+            };
+            ([x; 3], convex_curve(x))
+        })
+        .collect();
+    let convex_full = fit_tone(convex_samples.iter().map(|(x, y)| (luma(*x), *y)).collect()).unwrap();
+    let extended = fit_profile_tone(&convex_samples, &Mat3::IDENTITY).expect("pooled curve with convex shadows");
+    assert_eq!(extended, extend_toe(&convex_full), "accepted toe extension must return extend_toe(&full)");
+    let raw_chord_at_008 = (convex_curve(0.035) * (0.008 / 0.035)) as f32;
+    let target_008 = convex_curve(0.008) as f32;
+    assert!(
+        (extended.apply(0.008) - target_008).abs() < (raw_chord_at_008 - target_008).abs() * 0.5,
+        "correlated convex dark holdout must keep the extended toe at 0.008: got {} vs target {target_008} (chord {raw_chord_at_008})",
+        extended.apply(0.008)
+    );
+
+    // 3. Too few dark samples to qualify for a holdout: preserve the existing toe-extension fallback.
+    let sparse_bright: Vec<([f64; 3], f64)> = (0..512)
+        .map(|i| {
+            let x = 0.03 + (i as f64 / 511.0) * 0.52;
+            ([x; 3], convex_curve(x))
+        })
+        .collect();
+    let fallback = fit_profile_tone(&sparse_bright, &Mat3::IDENTITY).expect("sparse bright pooled curve");
+    assert!(fallback.knots()[0][0] < 0.02, "fallback must still extend convex toes when too few dark samples qualify: {:?}", fallback.knots()[0]);
+    assert!(
+        (fallback.apply(0.008) - target_008).abs() < (raw_chord_at_008 - target_008).abs() * 0.5,
+        "fallback extension must move closer to the convex toe at 0.008: got {} vs target {target_008}",
+        fallback.apply(0.008)
+    );
+}
+
+#[test]
+fn dng_dark_pairs_keep_their_independent_holdout_split_for_toe_extension() {
+    // Repeat [C, D0, C, D1, C, D2] blocks where C passes `colour_pair` (>= 0.015) and D passes
+    // only `DARK_FLOOR` (0.004..0.015). With `dark_midtones = true`, D0 (index 6k+1) and D2 (6k+5)
+    // train `original`, while D1 (6k+3) is held out. D0/D2 are convex while the true held-out D1
+    // pixels are linear: the holdout check must use D1 (keeping the unextended fit), not D0.
+    let mut sensor = Rgb32f::new(96, 96);
+    let mut reference = sensor.clone();
+    let mut c_index = 0usize;
+    for (i, (src, dst)) in sensor.data.iter_mut().zip(&mut reference.data).enumerate() {
+        if i < 288 && i % 2 == 1 {
+            let block = i / 6;
+            let pos = i % 6;
+            let x = 0.008 + (block as f32 / 47.0) * 0.006;
+            let y = if pos == 3 { x } else { 0.016 * (x / 0.016).powf(1.8) };
+            *src = [x; 3];
+            *dst = [y; 3];
+            assert!(!colour_pair(*src, *dst));
+        } else {
+            let t = ((c_index * 7919) % 9072) as f32 / 9071.0;
+            c_index += 1;
+            let x = 0.016 + t * 0.40;
+            let y = (0.016 * (x / 0.016).powf(1.8)).min(0.84);
+            *src = [x; 3];
+            *dst = [y; 3];
+            assert!(colour_pair(*src, *dst));
+        }
+    }
+    let (pairs, _) = collect_pairs(&sensor, &reference, f32::NEG_INFINITY, None, true).unwrap();
+    assert_eq!(pairs.len(), sensor.data.len());
+    let selected = fit_tone_with_shadows(ToneFit::Quantile, &pairs, &sensor, &reference, None, true, |x| x).unwrap();
+    let extended = extend_toe(&selected);
+    assert_ne!(extended, selected, "unconstrained extend_toe would bend the curve below knot[0]");
+    assert!(
+        (selected.apply(0.010) - 0.010).abs() < (extended.apply(0.010) - 0.010).abs() * 0.5,
+        "true held-out D1 pixels (y = x) must reject convex toe extension at 0.010: selected {} vs extended {}",
+        selected.apply(0.010),
+        extended.apply(0.010)
+    );
 }

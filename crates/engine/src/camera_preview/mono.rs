@@ -1,12 +1,12 @@
 use super::colour::file_local_look;
 use super::look_fit::{look_proxies, with_dro_off_tone, without_clipped};
 use super::pairs::{
-    EDGE_CONTRAST, FitPolicy, MIN_IMPROVEMENT, PARTIAL_MIN_RANK_CORRELATION, Pairs, collect_pairs, displayed, fit_tone_with_shadows, local_contrast,
-    luma, rank_correlation_ties,
+    ChosenTone, EDGE_CONTRAST, FitPolicy, MIN_IMPROVEMENT, PARTIAL_MIN_RANK_CORRELATION, Pairs, collect_pairs, displayed,
+    fit_tone_with_shadows_and_base, local_contrast, luma, rank_correlation_ties,
 };
 use super::proxy::LensGeometry;
-use super::tone::{FitContext, ToneFit, fit_tone, highlights, highlights_hold};
-use super::{CameraLook, CameraTransform, HsvTable, Mat3, RawImage, Rgb32f, ToneMap, luminance_2020};
+use super::tone::{FitContext, ToneFit, extend_toe, fit_tone, highlights, highlights_hold};
+use super::{CameraLook, CameraTone, CameraTransform, HsvTable, Mat3, RawImage, Rgb32f, ToneMap, luminance_2020};
 use lightcraft_pipeline::hue_sat::HueSat;
 
 /// A camera JPEG pixel's channels may differ by this much (linear) and still count as grey.
@@ -175,16 +175,37 @@ fn fit_tone_only_pairs(
         let p = matrix.apply(x);
         correction.as_ref().map_or(p, |c| c.apply(p.map(|v| v as f32)).map(f64::from))
     };
-    let tone = if dark {
+    let chosen = if dark {
         // Split this wider set once. The camera toe's separate colour/extra split belongs to
         // the original colour pairs and would put some of these held-out pixels into training.
-        fit_tone(
+        let raw = fit_tone(
             pairs.iter().enumerate().filter(|(i, _)| i % 3 != 0).map(|(_, (x, y))| (luma(coloured(*x).map(|v| v.max(0.0))), luma(*y))).collect(),
-        )?
+        )?;
+        let extended = extend_toe(&raw);
+        if extended != raw {
+            let held_error = |curve: &CameraTone| -> f64 {
+                pairs
+                    .iter()
+                    .step_by(3)
+                    .map(|(x, y)| {
+                        let sx = luma(coloured(*x).map(|v| v.max(0.0)));
+                        (f64::from(curve.apply(sx as f32)).powf(1.0 / 2.2) - luma(*y).powf(1.0 / 2.2)).powi(2)
+                    })
+                    .sum()
+            };
+            let after = held_error(&extended);
+            if after.is_finite() && after < held_error(&raw) {
+                ChosenTone { tone: extended, base: Some(raw) }
+            } else {
+                ChosenTone { tone: raw, base: None }
+            }
+        } else {
+            ChosenTone { tone: raw, base: None }
+        }
     } else {
-        fit_tone_with_shadows(ToneFit::Quantile, pairs, sensor, reference, edge_limit, false, coloured)?
+        fit_tone_with_shadows_and_base(ToneFit::Quantile, pairs, sensor, reference, edge_limit, false, coloured)?
     };
-    let look = CameraLook { matrix, tone, hue_sat: hue_sat.clone() };
+    let look = CameraLook { matrix, tone: chosen.tone, hue_sat: hue_sat.clone(), fitted_tone: chosen.base };
     if !highlights_hold(&look.tone, highlights, coloured) {
         return None;
     }

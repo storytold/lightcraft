@@ -54,12 +54,12 @@ use pairs::{
 pub(crate) use proxy::LensGeometry;
 #[cfg(test)]
 use proxy::{
-    Cr3Framing, MIN_PREVIEW_FRACTION, THIN_TOLERANCE, alignment, estimate_cr3_framing, extend_tone, into_lens_geometry, proxies, reference_at,
-    samples_from_proxies, sensor_proxy, structure_agrees,
+    Cr3Framing, MIN_PREVIEW_FRACTION, THIN_TOLERANCE, alignment, estimate_cr3_framing, extend_tone, extend_tone_with_toe, into_lens_geometry,
+    proxies, reference_at, samples_from_proxies, sensor_proxy, structure_agrees,
 };
 pub(crate) use proxy::{fit_profile, fit_profile_tone, lens_geometry, profile_samples};
 #[cfg(test)]
-use tone::{FitContext, ToneFit, fit_tone, fit_tone_conditional, highlights};
+use tone::{FitContext, ToneFit, extend_toe, fit_tone, fit_tone_conditional, highlights};
 
 /// The version of the camera-look fit: how a raw's colour matrix, hue/saturation table and tone
 /// and chroma curves are chosen. Smart previews record it in their header (`look_version`), because
@@ -118,7 +118,9 @@ use tone::{FitContext, ToneFit, fit_tone, fit_tone_conditional, highlights};
 /// 40: DNG previews that may show embedded develop edits are skipped for tone and chroma fitting (#4197).
 /// 41: a fit that needs the grey anchor is refused when channels cancel too strongly in it (#6584).
 /// 42: RX1RM3 downsized YCbCr fits use the remaining white-balance gains.
-pub const LOOK_VERSION: u32 = 42;
+/// 43: continue convex shadow toes below `knot[0]` (`extend_toe`), include dark shadow samples in
+/// `assets/camera-tone/sony-dro-off.json`, and prepend lower DRO-off toe knots in `dro_off`.
+pub const LOOK_VERSION: u32 = 43;
 
 #[derive(Clone, Debug)]
 pub(crate) struct CameraLook {
@@ -126,6 +128,10 @@ pub(crate) struct CameraLook {
     pub tone: CameraTone,
     /// Hue/saturation correction after `matrix`, in linear ProPhoto RGB (DNG `ProfileHueSatMap`).
     pub hue_sat: Option<HsvTable>,
+    /// The original 32-knot tone curve fitted to the photo's JPEG before [`tone::extend_toe`] or
+    /// [`proxy::extend_tone`] thinned interior knots, when either altered `tone`. Subsequent curve
+    /// extensions thin once against this curve instead of compounding drift across passes.
+    pub(super) fitted_tone: Option<CameraTone>,
 }
 
 #[cfg(test)]
