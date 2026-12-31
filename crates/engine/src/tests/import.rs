@@ -2264,6 +2264,54 @@ fn a_replaced_sidecar_stays_unread_after_a_restart_when_the_other_one_was_read_o
     }
 }
 
+/// Nor once an import read LightCraft's own sidecar of a photo: the other one, beside the photo where the import puts it,
+/// was not read, and its settings can be another library's (review of #6787).
+#[test]
+fn an_import_leaves_the_sidecar_it_did_not_read_unread() {
+    for mode in ["add", "move"] {
+        let dir = super::TestDir::new(&format!("import-other-sidecar-{mode}"));
+        let (card, library) = (dir.join("card"), dir.join("library"));
+        for d in [&card, &library] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let from = card.join("photo.jpg");
+        super::xmp::write_jpeg_xmp(&from, &lightcraft_meta::write_xmp(&lightcraft_meta::Metadata::default(), None));
+        std::fs::write(card.join("photo.xmp"), saved_titled("")).unwrap();
+        let place = if mode == "add" { &card } else { &library };
+        std::fs::write(place.join("photo.jpg.xmp"), saved_titled("Teton dawn")).unwrap();
+        let mut s = Session::new().with_fs();
+        let params = json!({"paths": [from.to_string_lossy()], "mode": mode, "destination": library.to_string_lossy(), "organize": "flat"});
+        let ids = s.execute("library.import", &params).unwrap()["imported"].clone();
+        assert_eq!(s.catalog.photos().next().unwrap().meta.title, "", "{mode}: photo.xmp was read");
+        s.execute("library.xmpPreferences", &json!({"autoWrite": true, "naming": "full"})).unwrap();
+        s.execute("photo.rate", &json!({"ids": ids, "rating": 4})).unwrap();
+        let saved = lightcraft_meta::parse_xmp(&std::fs::read_to_string(place.join("photo.jpg.xmp")).unwrap()).unwrap().metadata;
+        assert_eq!((saved.rating, saved.title.as_deref()), (Some(4), Some("Teton dawn")), "{mode}");
+    }
+}
+
+/// A photo has read another app's sidecar and then saved each of its two, one after the other: both are this library's, so a
+/// title cleared afterwards is cleared in each (review of #6787).
+#[test]
+fn a_save_to_the_sidecar_that_was_read_leaves_the_other_saved_one_ours() {
+    let dir = super::TestDir::new("both-sidecars-saved");
+    let title = |name: &str| lightcraft_meta::parse_xmp(&std::fs::read_to_string(dir.join(name)).unwrap()).unwrap().metadata.title;
+    let file = dir.join("photo.jpg");
+    super::xmp::write_jpeg_xmp(&file, &lightcraft_meta::write_xmp(&lightcraft_meta::Metadata::default(), None));
+    std::fs::write(dir.join("photo.xmp"), titled("Teton dawn")).unwrap();
+    std::fs::write(dir.join("photo.jpg.xmp"), titled("Teton dawn")).unwrap();
+    let mut s = Session::new().with_fs();
+    let ids = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap()["imported"].clone();
+    for (naming, rating) in [("full", 4), ("stem", 5)] {
+        s.execute("library.xmpPreferences", &json!({"autoWrite": true, "naming": naming})).unwrap();
+        s.execute("photo.rate", &json!({"ids": ids, "rating": rating})).unwrap();
+    }
+    s.execute("photo.setMeta", &json!({"ids": ids, "title": ""})).unwrap();
+    s.execute("library.xmpPreferences", &json!({"naming": "full"})).unwrap();
+    s.execute("photo.rate", &json!({"ids": ids, "rating": 3})).unwrap();
+    assert_eq!((title("photo.xmp"), title("photo.jpg.xmp")), (None, None));
+}
+
 /// A replaced sidecar is read when the read of its folder is committed: not by one that is dropped, as the photo was edited
 /// meanwhile, but by Read Metadata from Files and Synchronize Folder alike (review of #6787).
 #[test]

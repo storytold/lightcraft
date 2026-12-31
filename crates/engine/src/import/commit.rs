@@ -261,9 +261,10 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
             Err(_) => return PreparedItem::Failed(path, format!("the copied raw at {stored} changed before conversion; it was left untouched")),
         }
     }
-    let sidecar = sidecar.map(|sc| crate::sidecar::SidecarData {
-        beside_file: sc.beside_file.and_then(|read| sidecar_after_transfer(&path, &stored, placed.as_ref(), read)),
-        ..sc
+    let sidecar = sidecar.map(|mut sc| {
+        sc.beside_file = sc.beside_file.and_then(|read| sidecar_after_transfer(&path, &stored, placed.as_ref(), read));
+        sc.note_other_at_import(&stored);
+        sc
     });
     // (without a hash from the probe: the transfer compared the two files, so a copy has the original's; a DNG does not)
     if original.content.is_none() && !generated_dng && (copied || backup.is_some()) {

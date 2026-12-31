@@ -1149,6 +1149,7 @@ fn import_sidecar(
         // the crop and Lightroom's saved Upright are on the stored image
         if let Some(sc) = &mut sidecar {
             sc.prepare_frame(info.stored_frame());
+            sc.note_other_at_import(path);
         }
         sidecar
     };

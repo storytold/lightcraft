@@ -955,13 +955,26 @@ impl SidecarData {
     /// ([`ProfileAtSave::ours`]): a new record has to go on saying so of that one, and one that goes must not begin to.
     /// `lookup` leaves out a stem sidecar that is another photo's.
     pub(crate) fn note_other(&mut self, p: &Photo, original: &str, lookup: SidecarLookup) {
-        let Some(read) = self.beside_file.as_ref().filter(|_| p.sidecar_read_profile.is_none() == self.is_recorded()) else { return };
-        let read = read.beside(original);
+        if p.sidecar_read_profile.is_none() == self.is_recorded() {
+            self.other_beside = self.find_other(original, lookup);
+        }
+    }
+
+    /// [`Self::note_other`] for a file that an import adds as `original`: the photo starts with a record, as it has read
+    /// nothing yet, and LightCraft's own packet takes that away.
+    pub(crate) fn note_other_at_import(&mut self, original: &str) {
+        let lookup = SidecarLookup { naming: SidecarNaming::Stem, owns_stem: true, region_frame: Default::default() };
+        self.other_beside = if self.is_recorded() { None } else { self.find_other(original, lookup) };
+    }
+
+    /// A sidecar beside `original` that isn't the one read.
+    fn find_other(&self, original: &str, lookup: SidecarLookup) -> Option<SidecarEnding> {
+        let read = self.beside_file.as_ref()?.beside(original);
         let other = |at: PathBuf| {
             let another = at.is_file() && !read.as_deref().is_some_and(|read| one_file(read, &at));
             another.then(|| SidecarEnding::of(&at, original)).flatten()
         };
-        self.other_beside = lookup.candidates(original).find_map(other);
+        lookup.candidates(original).find_map(other)
     }
 
     /// Overlay fields supplied by `other` onto `self`: any field present in `other`
@@ -2652,8 +2665,11 @@ impl Session {
             seen: seen.map(|found| found.seen).unwrap_or_default(),
             luts: &self.lut_profiles,
         };
-        // (without a record, a later save would take the other one for this library's by its settings)
-        let other_there = other_found || (read.is_some() && existing.iter().any(|other| !one_file(other, &path)));
+        // (without a record, a later save would take the other one for this library's by its settings: right for one that the
+        // record says it saved, and a new record has no place to go on saying so)
+        let saved_before = sidecar_saved(p);
+        let known = |other: &Path| one_file(other, &path) || saved_before.as_ref().is_some_and(|saved| is_sidecar_of(p, saved, other));
+        let other_there = other_found || (read.is_some() && existing.iter().any(|other| !known(other)));
         // our develop settings then stand beside the reference: from there on they say which profile it stood beside
         let record = if settled { Some(sidecar_settled(p, &path, other_there)) } else { sidecar_saved_to(p, &path) };
         let (data, merged, backup) =
