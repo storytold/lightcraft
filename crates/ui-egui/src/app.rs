@@ -368,10 +368,11 @@ impl LightcraftApp {
         self
     }
 
-    /// Supply the browser fetcher used on WASM to load served craft-fonts faces (`fonts/ui/`) on demand.
+    /// Supply the browser fetcher used on WASM to load served craft-fonts faces (`fonts/ui/`) and the fonts the host
+    /// lists (`host`, from [`lightcraft_engine::host_fonts::read_manifest`]) on demand.
     #[cfg(target_arch = "wasm32")]
-    pub fn with_font_fetcher(mut self, fetcher: std::sync::Arc<dyn craft::ui::fonts::FontFetcher>) -> Self {
-        self.font_fetcher = Some(fetcher);
+    pub fn with_font_fetcher(mut self, fetcher: std::sync::Arc<dyn craft::ui::fonts::FontFetcher>, host: Vec<lightcraft_engine::ServedFace>) -> Self {
+        self.font_fetcher = Some(std::sync::Arc::new(crate::host_fonts::HostFonts::new(host, fetcher)));
         self
     }
 
@@ -568,6 +569,26 @@ impl LightcraftApp {
                 i18n::tr_format!("Auto white balance kept on {count} photo{}: the pixels could not be read.", i18n::plural_s(kept), count = kept);
             let until = self.tick_now() + TOAST_SECONDS;
             self.ui.kept_wb_toast = Some((message, until));
+        }
+    }
+
+    /// Raws that could be developed now but stay on their embedded preview, because their old Smart Preview couldn't be
+    /// replaced: the located photo, or copies of it already at that file. Says which and why. The reload tries that
+    /// again; it takes the selected photos, and Locate also works on one that isn't.
+    fn toast_relinked_preview_only(&mut self, id: &str, r: &Result<Value, CommandError>) {
+        if id != "photo.relink" {
+            return;
+        }
+        let held = r.as_ref().ok().and_then(|v| v["heldBack"].as_array()).map(Vec::as_slice).unwrap_or_default();
+        let photo = |h: &Value| {
+            let p = self.session.catalog.photo(lightcraft_catalog::PhotoId(h["id"].as_u64()?))?;
+            // (a copy by its own name too: it shares the photo's file name)
+            let name = p.copy_name.as_ref().map_or_else(|| p.file_name.clone(), |c| format!("{} ({c})", p.file_name));
+            Some((name, h["reason"].as_str()?.to_string()))
+        };
+        let held: Vec<_> = held.iter().filter_map(photo).collect();
+        if !held.is_empty() {
+            self.toast_error_now(still_preview_only(&held));
         }
     }
 
@@ -880,7 +901,20 @@ impl LightcraftApp {
                 self.ui.toast = Some((message, until, None));
             }
         }
+        // a raw Convert to DNG left as it was, with the reason: nothing else in the window would tell. Virtual copies,
+        // DNGs and other files were never to be converted.
+        if id == "photo.convertToDng"
+            && let Some(message) = r.as_ref().ok().and_then(|v| not_converted_message(&self.session.catalog, v))
+        {
+            // (the Smart Preview warning just above stays readable)
+            let warning = self.ui.toast.take().filter(|_| r.as_ref().is_ok_and(|v| v["warnings"].is_array())).map(|t| t.0);
+            let message = warning.into_iter().chain([message]).collect::<Vec<_>>().join("\n");
+            // (longer for more than one reason)
+            let until = self.tick_now() + ERROR_TOAST_SECONDS * message.lines().count() as f64;
+            self.ui.toast = Some((message, until, None));
+        }
         self.toast_unmoved(id, r);
+        self.toast_relinked_preview_only(id, r);
         self.toast_kept_notices(r.as_ref().ok());
         // a conversion that went on without a measurement: the scan could not be measured (rule: no partial result as success)
         if matches!(id, "develop.negative" | "develop.negativePick")
@@ -1113,6 +1147,13 @@ impl LightcraftApp {
         };
         if failed > 0 {
             msg.push_str(&crate::i18n::tr_format!(" · {failed} couldn't be rendered", failed = failed));
+        }
+        let wrong = b.wrong_size.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len();
+        if wrong > 0 {
+            msg.push_str(&crate::i18n::tr_format!(
+                " · {wrong} without a large preview: the stored size doesn't match the file (use Reload from Disk)",
+                wrong = wrong
+            ));
         }
         let again = b.again();
         if again > 0 {
@@ -1725,6 +1766,25 @@ pub(crate) fn detect_summary(v: &Value) -> String {
     }
 }
 
+/// What the window says about raws that stay on their embedded preview: their names and why, each with its own reason
+/// where the reasons differ. `held` has at least one.
+pub(crate) fn still_preview_only(held: &[(String, String)]) -> String {
+    if let [(name, why)] = held {
+        return i18n::tr_format!(
+            "{name} is not yet developed from the raw data. Select it and choose Photo → Reload from Disk to try again. {why}",
+            name = name,
+            why = why
+        );
+    }
+    let same = held.windows(2).all(|two| two[0].1 == two[1].1);
+    let why = if same { held[0].1.clone() } else { held.iter().map(|(name, why)| format!("{name}: {why}")).collect::<Vec<_>>().join("; ") };
+    i18n::tr_format!(
+        "{names} are not yet developed from the raw data. Select them and choose Photo → Reload from Disk to try again. {why}",
+        names = held.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", "),
+        why = why
+    )
+}
+
 /// The error toast of a Read Metadata from File or Save Metadata to File (`id`) whose result names photos it couldn't
 /// read or write (`None` when it did them all): how many, and the first one's reason. It shows on its own line
 /// ([`crate::state::UiState::metadata_failed_toast`]), so a mixed result keeps the profile notice
@@ -1770,6 +1830,33 @@ pub(crate) fn brush_stroke_ends_before(id: &str) -> bool {
             | "edit.undo"
             | "edit.redo"
     )
+}
+
+/// The raws Convert to DNG left as they were (`skipped`: `[id, reason]` each, kinds by ID in `skippedKinds`):
+/// one line for every kind of reason, with the first photo it applies to and how many more there are.
+fn not_converted_message(catalog: &lightcraft_catalog::Catalog, result: &Value) -> Option<String> {
+    let mut lines: Vec<(String, String, usize)> = Vec::new();
+    for entry in result["skipped"].as_array()? {
+        let Some((p, why)) = entry[0].as_u64().and_then(|id| Some((catalog.photo(lightcraft_catalog::PhotoId(id))?, entry[1].as_str()?))) else {
+            continue;
+        };
+        if p.kind != lightcraft_catalog::MediaKind::Raw || p.copy_of.is_some() || p.format.eq_ignore_ascii_case("DNG") {
+            continue;
+        }
+        let kind = result["skippedKinds"][p.id.0.to_string()].as_str().unwrap_or(why).to_string();
+        match lines.iter_mut().find(|(k, ..)| *k == kind) {
+            Some((.., more)) => *more += 1,
+            None => lines.push((kind, format!("{}: {why}", p.file_name), 0)),
+        }
+    }
+    // (a few lines fit on screen; the photos of further kinds are counted)
+    const SHOWN: usize = 5;
+    let rest: usize = lines.iter().skip(SHOWN).map(|(.., more)| more + 1).sum();
+    let mut lines: Vec<_> = lines.into_iter().take(SHOWN).map(|(_, line, more)| if more > 0 { format!("{line} (+{more})") } else { line }).collect();
+    if rest > 0 {
+        lines.push(format!("(+{rest})"));
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 #[cfg(test)]
