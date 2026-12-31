@@ -671,6 +671,9 @@
   of the other selected photos, and the photo itself no longer counts as cropped. A few other sizes had the same
   rounding, such as 7728 × 5152 with 3 × 2 (issue #7398).
 
+- On Windows, choosing photos on a camera or phone in the Import Photos dialog says that they have no path there, and
+  that **File ▸ Import from Device** imports them. Nothing happened before (#4155).
+
 ### White balance edits no longer start from a wrong As Shot value stored by an earlier version
 - Some raws, such as downsized Sony A7 IV files, were added with an impossible As Shot white balance (about 1691 K,
   tint −190). When an agent or a preset set only Temp or only Tint before the photo was opened, the other number came
