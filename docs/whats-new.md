@@ -11,6 +11,7 @@
   film is no longer cut before it. Colors are closer to the scene's, and many of these photos start darker.
   Update to Current Process keeps the measurement of a raw converted before. If its colors look off, choose Measure
   Again.
+- The brightest spots of a scan with no blue left in them come out white. Some raws had bright blue patches there.
 - Backlit photos start darker than before. Exposure in Edit lifts them.
 - Auto Settings no longer darkens a converted photo, and Auto Fix sets the same light.
 - This is process V53. Photos converted before keep their look until you choose Update to Current Process.
