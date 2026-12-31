@@ -352,6 +352,11 @@ pub(crate) fn select_after_deletion(s: &mut Session, before: &[PhotoId]) {
         // A collapsed stack may reveal a member absent from the old order.
         s.selection = s.nearest_shown(active, before, &visible, &remaining).map(Selection::single).unwrap_or_default();
     }
+    // (they were chosen on the photo that left)
+    if s.selection.active != active {
+        s.active_mask = None;
+        s.active_spot = None;
+    }
 }
 
 pub(super) fn album_param(p: &Value, key: &str, c: &str) -> Result<AlbumId> {

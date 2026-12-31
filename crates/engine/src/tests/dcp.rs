@@ -87,11 +87,11 @@ fn a_file_given_more_than_once_is_listed_once() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Process V18 (`lightcraft_pipeline::default_tone`): a profile without a tone curve marks the source for the fitted
-/// default curve, at the camera's exposure offset; a profile with a curve, or no profile, does not. Up to V17 the base
+/// Process V22 (`lightcraft_pipeline::default_tone`): a profile without a tone curve marks the source for the fitted
+/// default curve, at the camera's exposure offset; a profile with a curve, or no profile, does not. Up to V19 the base
 /// tone stays the file's own.
 #[test]
-fn a_profile_without_a_tone_curve_gets_the_default_curve_from_v18() {
+fn a_profile_without_a_tone_curve_gets_the_default_curve_from_v22() {
     use lightcraft_develop::{DevelopSettings, Process};
     use lightcraft_raw::profile::ToneCurve;
     let dng = crate::tests_xmp::synthetic_dng_with(None, Default::default());
@@ -103,13 +103,13 @@ fn a_profile_without_a_tone_curve_gets_the_default_curve_from_v18() {
     curved.color.profile.tone_curve = ToneCurve::from_tag(&[0.0, 0.0, 0.18, 0.45, 1.0, 1.0]);
     assert_eq!(crate::files::load_bytes_with(&dng, 64, Some(&curved)).unwrap().1.default_tone, None);
     let on = |p: Process| DevelopSettings { process: p.version(), ..Default::default() };
-    let (v17, v18) = (
-        lightcraft_pipeline::finish::base_tone(&on(Process::V17), &info, 1.0),
-        lightcraft_pipeline::finish::base_tone(&on(Process::V18), &info, 1.0),
+    let (v19, v22) = (
+        lightcraft_pipeline::finish::base_tone(&on(Process::V19), &info, 1.0),
+        lightcraft_pipeline::finish::base_tone(&on(Process::V22), &info, 1.0),
     );
     let lr = lightcraft_pipeline::default_tone::curve(ev).unwrap();
-    assert!((v18.apply(0.18) - lr.apply(0.18)).abs() < 0.01, "{} vs {}", v18.apply(0.18), lr.apply(0.18));
-    assert!((v17.apply(0.18) - lr.apply(0.18)).abs() > 0.01, "V17 keeps the file's own tone: {}", v17.apply(0.18));
+    assert!((v22.apply(0.18) - lr.apply(0.18)).abs() < 0.01, "{} vs {}", v22.apply(0.18), lr.apply(0.18));
+    assert!((v19.apply(0.18) - lr.apply(0.18)).abs() > 0.01, "V19 keeps the file's own tone: {}", v19.apply(0.18));
 }
 
 #[test]
@@ -945,7 +945,7 @@ fn a_merge_changing_profile_and_balance_choice_measures_the_new_profile() {
     let (mut s, id, dcp_id) = library_with_profile(&dir);
     let measured = |s: &Session| s.develop_of(id).unwrap().negative.measured;
     s.execute("develop.profile", &json!({"id": "lc.color"})).unwrap();
-    s.execute("develop.negative", &json!({})).unwrap();
+    s.execute("develop.negative", &json!({"balance": "neutral"})).unwrap();
     let old = measured(&s);
     // the profile first, then the choice
     s.execute("develop.profile", &json!({"id": dcp_id})).unwrap();
