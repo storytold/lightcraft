@@ -93,11 +93,20 @@ pub struct Options {
     /// File `f` arrives as `f.<part>`. Downloads of different files under one name need their own, so that neither
     /// resumes what the other left.
     pub part: &'static str,
+    /// Where a file is under a mirror, by name, when that is not `<mirror>/<name>`.
+    pub paths: &'static [(&'static str, &'static str)],
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { connect_timeout: Duration::from_secs(15), stall_timeout: Duration::from_secs(30), attempts: 3, token_env: None, part: "part" }
+        Options {
+            connect_timeout: Duration::from_secs(15),
+            stall_timeout: Duration::from_secs(30),
+            attempts: 3,
+            token_env: None,
+            part: "part",
+            paths: &[],
+        }
     }
 }
 
@@ -209,10 +218,11 @@ fn download_source(
     // what is there now, to replace: a file put in its place while the download runs is somebody's newer one
     let there: Vec<Stamp> = todo.iter().map(|f| stamp(&dir.join(f.name))).collect();
     for (f, there) in todo.into_iter().zip(there) {
+        let path = opts.paths.iter().find(|(name, _)| *name == f.name).map_or(f.name, |(_, path)| *path);
         let mut errors = Vec::new();
         let mut ok = false;
         'mirrors: for m in mirrors {
-            let url = if exact_urls { m.clone() } else { file_url_in(m, f.name) };
+            let url = if exact_urls { m.clone() } else { file_url_in(m, path) };
             for _ in 0..opts.attempts.clamp(1, 16) {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(DownloadError::Cancelled);

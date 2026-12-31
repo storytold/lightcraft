@@ -31,10 +31,10 @@ use crate::Session;
 
 /// Long edge of the image the model sees.
 pub const INPUT_EDGE: usize = 1008;
-/// Download size of the whole model (`model.safetensors`; the tokenizer files add ~2 MB).
+/// Download size of SAM 3, from the user's mirrors (`model.safetensors`; the tokenizer files add ~2 MB).
 pub const MODEL_BYTES: u64 = 3_439_938_512;
-/// Download size of the text detector alone, the public download (`lightcraft_segment::fetch::DETECTOR_FILES`).
-pub const DETECTOR_BYTES: u64 = 1_680_935_372;
+/// Download size of SAM 3.1, the public download (`lightcraft_segment::fetch::PUBLIC_FILES`).
+pub const PUBLIC_BYTES: u64 = 1_745_546_848;
 /// Download size of the tokenizer files alone (`lightcraft_segment::fetch::TOKENIZER_FILES`).
 const TOKENIZER_BYTES: u64 = 1_386_947;
 /// The model's licence (not LightCraft's): shown before downloading.
@@ -43,19 +43,19 @@ pub const LICENSE_URL: &str = "https://github.com/facebookresearch/sam3/blob/mai
 /// The files a download puts in the model folder (`facebook/sam3`). Named here so builds without `sam` can still report
 /// and remove a downloaded model.
 pub const MODEL_FILES: [&str; 3] = ["model.safetensors", "vocab.json", "merges.txt"];
-/// What a download in progress is called, `<name>.<suffix>`: the whole model's, and the text detector's own, so that
+/// What a download in progress is called, `<name>.<suffix>`: the mirrors', and the public download's own, so that
 /// neither resumes the other's weights.
-const WHOLE_PART: &str = "part";
-const DETECTOR_PART: &str = "detector.part";
+const MIRROR_PART: &str = "part";
+const PUBLIC_PART: &str = "public.part";
 
 /// The names a download in progress of `name` can have.
 fn partials(name: &str) -> [String; 2] {
-    [WHOLE_PART, DETECTOR_PART].map(|part| format!("{name}.{part}"))
+    [MIRROR_PART, PUBLIC_PART].map(|part| format!("{name}.{part}"))
 }
 /// How errors about a missing model start (frontends decide on [`crate::ErrorKind::ModelMissing`], not on this text).
 pub const NOT_INSTALLED: &str = "The SAM 3 model is not installed";
-/// Why the text detector alone, installed or offered, is not enough for an Object selection, and what to do.
-pub const NEEDS_WHOLE_MODEL: &str = "Object masks need the whole model: model.safetensors from facebook/sam3 (docs/ai-masks.md)";
+/// Why the text detector alone is not enough for an Object selection, and what to do.
+pub const NEEDS_WHOLE_MODEL: &str = "Object masks need the whole model: get it in Settings → AI Masks, or by hand (docs/ai-masks.md)";
 /// The text of a Describe selection Find Subject (and the Subject / Background masks) made: the
 /// concepts it looks for (`lightcraft_segment::SUBJECT_CONCEPTS`), so a frontend can name it.
 pub const SUBJECT_PROMPT: &str = "person, animal";
@@ -217,7 +217,7 @@ pub struct Segmenter {
     pub dir: Option<PathBuf>,
     /// The user's list of download mirrors (one base URL per line), if any.
     pub mirrors_file: Option<PathBuf>,
-    /// Without a mirror of the user's, the text detector may be downloaded from its public repository. Off until a host
+    /// Without a mirror of the user's, SAM 3.1 may be downloaded from its public repository. Off until a host
     /// turns it on ([`Session::with_default_sam3_model`]), so tests never reach the network.
     pub public_download: bool,
     /// Where [`Segmenter::run_on`] is kept (`<config>/models/sam3-settings.json` in the app; `None`:
@@ -400,16 +400,15 @@ impl Segmenter {
         false
     }
 
-    /// What a download brings; `whole`: a mirror has the whole model. Weights that can be read and do all that the
-    /// download's would are never fetched again, whatever state the tokenizer files are in: another session can repair
-    /// those at any moment.
-    fn download_kind(&self, whole: bool) -> DownloadKind {
-        if self.weights_select_objects().is_some_and(|objects| objects || !whole) {
+    /// What a download brings; `mirror`: the user has one. Weights that can be read and select at a point are never
+    /// fetched again, whatever state the tokenizer files are in: another session can repair those at any moment.
+    fn download_kind(&self, mirror: bool) -> DownloadKind {
+        if self.weights_select_objects() == Some(true) {
             DownloadKind::Tokenizer
-        } else if self.public_download && !whole {
-            DownloadKind::Detector
+        } else if self.public_download && !mirror {
+            DownloadKind::Public
         } else {
-            DownloadKind::Whole
+            DownloadKind::Mirror
         }
     }
 
@@ -574,54 +573,53 @@ impl Segmenter {
         DownloadStatus::default()
     }
 
-    /// Where the model is downloaded from, in order: the user's mirrors, which hold the whole model, or without any the
-    /// text detector's public repository (when [`Segmenter::public_download`] is on).
+    /// Where the model is downloaded from, in order: the user's mirrors, or without any the public host (when
+    /// [`Segmenter::public_download`] is on).
     pub fn mirrors(&self) -> Vec<String> {
         #[cfg(feature = "sam")]
         {
-            let whole = self.whole_mirrors();
-            if whole.is_empty() && self.public_download {
-                return lightcraft_segment::fetch::DETECTOR_MIRRORS.iter().map(|m| (*m).to_string()).collect();
+            let own = self.own_mirrors();
+            if own.is_empty() && self.public_download {
+                return lightcraft_segment::fetch::PUBLIC_MIRRORS.iter().map(|m| (*m).to_string()).collect();
             }
-            whole
+            own
         }
         #[cfg(not(feature = "sam"))]
         Vec::new()
     }
 
-    /// Whether a download can bring what is asked: anything at all, or the whole model when `objects` is wanted.
-    pub fn downloadable(&self, objects: bool) -> bool {
-        // (the public download brings no click decoder, but installed weights that have one stay)
-        !self.whole_mirrors().is_empty() || (self.public_download && (!objects || self.weights_select_objects() == Some(true)))
+    /// Whether there is a place to download the model from.
+    pub fn downloadable(&self) -> bool {
+        self.public_download || !self.own_mirrors().is_empty()
     }
 
     /// Size of what [`Segmenter::start_download`] fetches: the weights, or the tokenizer files when the weights there
     /// can stay.
     pub fn download_bytes(&self) -> u64 {
-        self.download_kind(!self.whole_mirrors().is_empty()).bytes()
+        self.download_kind(!self.own_mirrors().is_empty()).bytes()
     }
 
     /// What a download fetches, from where and how. The place, the files and the token are chosen together, from one look
-    /// at the user's mirrors: their token is for their own mirror, never for the public repository.
+    /// at the user's mirrors: their token is for their own mirror, never for the public repositories.
     #[cfg(feature = "sam")]
     pub(crate) fn download_plan(&self) -> Result<DownloadPlan, String> {
         use lightcraft_segment::fetch;
-        let whole = self.whole_mirrors();
+        let own = self.own_mirrors();
         // (one decision for the size and the files: the folder can change between two looks at it)
-        let kind = self.download_kind(!whole.is_empty());
-        let (mirrors, options) = if !whole.is_empty() {
-            (whole, fetch::Options { part: WHOLE_PART, ..fetch::options() })
+        let kind = self.download_kind(!own.is_empty());
+        let (mirrors, options) = if !own.is_empty() {
+            (own, fetch::Options { part: MIRROR_PART, ..fetch::options() })
         } else if self.public_download {
-            let public = fetch::DETECTOR_MIRRORS.iter().map(|m| (*m).to_string()).collect();
-            (public, fetch::Options { part: DETECTOR_PART, ..Default::default() })
+            let public = fetch::PUBLIC_MIRRORS.iter().map(|m| (*m).to_string()).collect();
+            (public, fetch::Options { part: PUBLIC_PART, paths: fetch::PUBLIC_PATHS, ..Default::default() })
         } else {
             return Err(fetch::no_mirrors_message());
         };
         Ok(DownloadPlan { mirrors, files: kind.files(), options, bytes: kind.bytes() })
     }
 
-    /// The locations of the whole model: the user's.
-    fn whole_mirrors(&self) -> Vec<String> {
+    /// The user's mirrors.
+    fn own_mirrors(&self) -> Vec<String> {
         #[cfg(feature = "sam")]
         {
             let env = std::env::var(lightcraft_segment::fetch::MIRRORS_ENV).ok();
@@ -670,10 +668,6 @@ impl Segmenter {
     pub fn require_objects(&self) -> crate::Result<()> {
         let missing = |msg: String| crate::EngineError::ModelMissing { model: crate::AiModel::Sam3Objects, msg };
         match self.require_model() {
-            // (the only download there is would not bring what is asked)
-            Err(crate::EngineError::ModelMissing { .. }) if self.downloadable(false) && !self.downloadable(true) => {
-                Err(missing(format!("{NOT_INSTALLED}. {NEEDS_WHOLE_MODEL}")))
-            }
             Err(crate::EngineError::ModelMissing { msg, .. }) => Err(missing(msg)),
             Err(e) => Err(e),
             Ok(_) if self.only_descriptions() => {
@@ -684,15 +678,14 @@ impl Segmenter {
     }
 
     /// Start downloading the model (on a background thread; see `segment.model.download`).
-    /// `Ok(false)` when it is installed or downloading already. The text detector alone is replaced by the whole model
-    /// when the user has a mirror for it. `agreed`: the size the user was shown; when the mirrors changed since and another
-    /// model would come, nothing starts.
+    /// `Ok(false)` when it is installed or downloading already. The text detector alone is replaced. `agreed`: the
+    /// size the user was shown; when the mirrors changed since and another model would come, nothing starts.
     pub fn start_download(&self, activity: &crate::activity::Activity, agreed: Option<u64>) -> Result<bool, String> {
         if !Self::AVAILABLE {
             return Err("AI masks are not available in this build".into());
         }
         let dir = self.dir.clone().ok_or("no folder is set for the SAM 3 model")?;
-        if self.ready(self.downloadable(true)) {
+        if self.ready(self.downloadable()) {
             return Ok(false);
         }
         #[cfg(feature = "sam")]
@@ -724,16 +717,16 @@ impl Segmenter {
 /// Which files a download brings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DownloadKind {
-    Whole,
-    Detector,
+    Mirror,
+    Public,
     Tokenizer,
 }
 
 impl DownloadKind {
     fn bytes(self) -> u64 {
         match self {
-            DownloadKind::Whole => MODEL_BYTES,
-            DownloadKind::Detector => DETECTOR_BYTES,
+            DownloadKind::Mirror => MODEL_BYTES,
+            DownloadKind::Public => PUBLIC_BYTES,
             DownloadKind::Tokenizer => TOKENIZER_BYTES,
         }
     }
@@ -742,8 +735,8 @@ impl DownloadKind {
     fn files(self) -> &'static [lightcraft_segment::fetch::FileSpec<'static>] {
         use lightcraft_segment::fetch;
         match self {
-            DownloadKind::Whole => fetch::SAM3_FILES,
-            DownloadKind::Detector => fetch::DETECTOR_FILES,
+            DownloadKind::Mirror => fetch::SAM3_FILES,
+            DownloadKind::Public => fetch::PUBLIC_FILES,
             DownloadKind::Tokenizer => fetch::TOKENIZER_FILES,
         }
     }

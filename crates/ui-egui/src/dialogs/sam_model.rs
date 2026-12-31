@@ -60,19 +60,19 @@ pub(super) fn needed_for(then: Option<&(String, String)>, objects: bool) -> Opti
 }
 
 /// Whether the dialog, opened for the mask kind `then` (`None`: for the model itself), is about the whole model, which
-/// selects at a point as the public download does not: an Object mask needs it, and with the public download installed
-/// and a mirror of the user's for the whole one, that is what is left to get.
+/// selects at a point as the text detector alone does not: an Object mask needs it, and with that detector installed and
+/// a place to download from, it is what is left to get.
 pub(super) fn wants_objects(sam: &lightcraft_engine::segment::Segmenter, then: Option<&str>) -> bool {
     match then {
         Some(kind) => kind == "object",
-        None => sam.only_descriptions() && sam.downloadable(true),
+        None => sam.only_descriptions() && sam.downloadable(),
     }
 }
 
 /// The model asked for isn't there, no download runs and none can bring it: installing it by hand is all the dialog can
 /// offer.
 pub(super) fn sam_by_hand(sam: &lightcraft_engine::segment::Segmenter, objects: bool) -> bool {
-    !sam.ready(objects) && !sam.download_status().running && !sam.downloadable(objects)
+    !sam.ready(objects) && !sam.download_status().running && !sam.downloadable()
 }
 
 /// Where Meta gives access to the whole model.
@@ -190,32 +190,20 @@ pub(super) fn sam_model_body(app: &mut LightcraftApp, ui: &mut egui::Ui, then: O
         }
         return;
     }
-    if seg.downloadable(objects) {
+    if seg.downloadable() {
         // (kept from the first look until it is agreed to or refused, and shown as kept: a press agrees to what was on
         // screen, and the engine refuses it when the download is another one by then)
-        let now = crate::state::SamOffer { bytes: seg.download_bytes(), objects: seg.downloadable(true) };
-        let offer = *app.ui.sam_offered.get_or_insert(now);
-        ui.label(crate::i18n::tr(if offer.objects {
-            "Object and Describe masks use SAM 3, Meta's segmentation model. It isn't part of LightCraft, and everything else works without it."
-        } else {
-            "Subject, Sky and Describe masks use SAM 3, Meta's segmentation model. It isn't part of LightCraft, and everything else works without it. Object masks need a larger download from Meta."
-        }));
-        sam_size(app, ui, offer.bytes);
+        let offer = *app.ui.sam_offered.get_or_insert(seg.download_bytes());
+        ui.label(crate::i18n::tr(
+            "Object and Describe masks use SAM 3, Meta's segmentation model. It isn't part of LightCraft, and everything else works without it.",
+        ));
+        sam_size(app, ui, offer);
         sam_license(app, ui);
     } else {
-        let smaller = seg.downloadable(false) && !seg.ready(false);
         ui.label(crate::i18n::tr("Object masks need the whole SAM 3 model, Meta's segmentation model. LightCraft can't download it for you: Meta gives access to each person."));
         sam_size(app, ui, MODEL_BYTES);
         sam_license(app, ui);
         sam_steps(app, ui);
-        if smaller {
-            ui.label(
-                egui::RichText::new(crate::i18n::tr(
-                    "Subject, Sky and Describe masks work with a smaller download that needs no account: Settings → AI Masks.",
-                ))
-                .color(t.text_dim),
-            );
-        }
     }
     if let Some(e) = error.map(str::to_string).or(d.error) {
         ui.label(egui::RichText::new(format!("{} {e}", crate::i18n::tr("The download didn't work:"))).color(t.error));

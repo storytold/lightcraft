@@ -138,15 +138,13 @@ fn paste_of_an_object_selection_asks_for_the_whole_model() {
 fn a_first_install_paste_asks_for_the_model_its_masks_need() {
     let (mut s, source, target) = copied();
     s.segmenter.dir = Some(std::env::temp_dir().join(format!("lc-sam3-paste-none-{}", std::process::id())));
-    s.segmenter.public_download = true;
-    if s.segmenter.remote_endpoint().is_some() || s.segmenter.downloadable(true) {
-        lightcraft_testkit::skip!(System, "LIGHTCRAFT_SAM3_REMOTE or LIGHTCRAFT_SAM3_MIRRORS is set");
+    if s.segmenter.remote_endpoint().is_some() {
+        lightcraft_testkit::skip!(System, "LIGHTCRAFT_SAM3_REMOTE is set");
         return;
     }
     let paste = |s: &mut Session| s.execute("develop.paste", &json!({"ids": [target.0], "groups": ["masks"]})).unwrap_err();
     let e = paste(&mut s);
     assert_eq!(e.kind(), crate::ErrorKind::ModelMissing(crate::AiModel::Sam3Objects), "{e}");
-    assert!(e.to_string().contains(crate::segment::NEEDS_WHOLE_MODEL), "not the download that can't do it: {e}");
     let mut described = settings();
     described.masks[0].components.retain(|c| !matches!(c.shape, MaskShape::Object { .. }));
     s.set_develop(source, described, "Described").unwrap();

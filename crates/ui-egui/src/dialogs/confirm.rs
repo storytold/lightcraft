@@ -163,15 +163,14 @@ fn confirm_here(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_json::Val
                 }
                 return Ok(serde_json::Value::Null);
             }
-            // (the public download has no click decoder: fetching it would not bring the Object mask asked for)
-            if objects && sam.downloadable(false) && !sam.downloadable(true) {
-                return Err(lightcraft_engine::segment::NEEDS_WHOLE_MODEL.into());
+            // (what the dialog showed: should the mirrors have changed since, the engine refuses. Refused or started, that
+            // offer is over: nothing can be agreed to until the dialog has shown the next one)
+            let bytes = app.ui.sam_offered.take();
+            if bytes.is_none() && app.session.segmenter.downloadable() {
+                return Err("the size of the download has not been shown yet: look at the offer first".into());
             }
-            // (what the dialog showed: should the mirrors have changed since, the engine refuses)
-            let bytes = app.ui.sam_offered.map_or_else(|| sam.download_bytes(), |offer| offer.bytes);
-            let r = app.run("segment.model.download", json!({"acknowledged": true, "sizeBytes": bytes}));
-            // (refused or started, the next press agrees to what is shown from now on)
-            app.ui.sam_offered = None;
+            // (no offer and nowhere to download from: the engine says what to set)
+            let r = app.run("segment.model.download", json!({"acknowledged": true, "sizeBytes": bytes.unwrap_or(0)}));
             if r.is_ok() {
                 app.ui.sam_downloading = true;
             }

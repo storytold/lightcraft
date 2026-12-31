@@ -813,6 +813,18 @@ fn a_partial_name_of_its_own_leaves_the_others_alone() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A file can be elsewhere under a mirror, and under another name; it arrives under its own.
+#[test]
+fn a_file_is_fetched_from_its_path_under_the_mirror() {
+    let srv = server();
+    let dir = tmp("paths");
+    let opts = Options { paths: &[("weights.bin", "good/model.bin")], ..quick() };
+    let file = FileSpec { name: "weights.bin", ..pinned() };
+    download(&[file], std::slice::from_ref(&srv.base), &dir, &opts, &AtomicBool::new(false), &mut |_| {}).unwrap();
+    assert_eq!(std::fs::read(dir.join("weights.bin")).unwrap(), payload());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A cancel while the finished file is checked leaves the file in place as it was, and keeps the partial one.
 #[test]
 fn a_cancel_during_the_check_keeps_the_installed_file() {

@@ -80,6 +80,15 @@ fn without_model(name: &str) -> (Headless, Folder) {
     (h, dir)
 }
 
+/// The text detector alone, as somebody can have put it in the folder.
+fn install_detector(dir: &Folder) {
+    std::fs::create_dir_all(&dir.0).unwrap();
+    std::fs::write(dir.0.join("model.safetensors"), lightcraft_engine::segment::detector_stand_in()).unwrap();
+    for (name, text) in lightcraft_engine::segment::TOKENIZER_STAND_IN {
+        std::fs::write(dir.0.join(name), text).unwrap();
+    }
+}
+
 fn click(h: &mut Headless, id: &str) {
     let r = h.request("ui.clickWidget", json!({"id": id}), T);
     assert_eq!(r["ok"], true, "{id}: {r}");
@@ -90,7 +99,7 @@ fn click(h: &mut Headless, id: &str) {
 /// Whether the sessions of these tests find their model here (a remote worker or mirrors change what is offered).
 fn applies(h: &Headless) -> bool {
     let sam = &h.app.session.segmenter;
-    if !Segmenter::AVAILABLE || sam.remote_endpoint().is_some() || sam.downloadable(true) {
+    if !Segmenter::AVAILABLE || sam.remote_endpoint().is_some() || sam.download_bytes() != lightcraft_engine::segment::PUBLIC_BYTES {
         lightcraft_testkit::skip!(Feature, "needs a SAM build without a remote worker or mirrors");
         return false;
     }
@@ -131,47 +140,29 @@ fn the_basic_detection_notice_opens_the_download() {
     }
 }
 
-/// Settings offers the download that needs no account; a mask that needs a click asks for the whole model, which only
-/// Meta gives, and never starts the download that can't make it.
+/// Settings and an Object mask offer the same download, which needs no account: also when only the text detector is
+/// there, put in the folder by hand.
 #[test]
-fn an_object_mask_asks_for_the_whole_model_and_the_rest_for_the_public_download() {
-    let (mut h, _dir) = without_model("whole");
-    if !applies(&h) {
-        return;
+fn an_object_mask_offers_the_public_download() {
+    for detector in [false, true] {
+        let (mut h, dir) = without_model("object");
+        if !applies(&h) {
+            return;
+        }
+        if detector {
+            install_detector(&dir);
+        }
+        h.request("engine.execute", json!({"command": "app.settings", "params": {"tab": "masks"}}), T);
+        h.settle(T);
+        click(&mut h, "button:settingsAiMasksGet");
+        assert!(has(&h, "button:dialogOk") && !has(&h, "link:samPage"), "detector: {detector}");
+        h.app.ui.dialog = None;
+        h.app.offer_sam_download(Some(("object", "new")), true);
+        h.step();
+        h.step();
+        assert!(has(&h, "button:dialogOk") && !has(&h, "link:samPage"), "detector: {detector}");
+        assert_eq!(h.app.ui.sam_offered, Some(lightcraft_engine::segment::PUBLIC_BYTES), "detector: {detector}");
     }
-    h.request("engine.execute", json!({"command": "app.settings", "params": {"tab": "masks"}}), T);
-    h.settle(T);
-    click(&mut h, "button:settingsAiMasksGet");
-    assert_eq!(h.app.ui.dialog, Some(Dialog::SamModel { then: None, objects: false, error: None }));
-    assert!(has(&h, "button:dialogOk") && !has(&h, "link:samPage"));
-    h.app.ui.dialog = Some(Dialog::SamModel { then: Some(("object".into(), "new".into())), objects: true, error: None });
-    h.step();
-    h.step();
-    assert!(has(&h, "link:samPage") && !has(&h, "button:dialogOk"));
-    let r = h.request("ui.dialog.confirm", json!({}), T);
-    assert_eq!(r["ok"], false, "{r}");
-    assert!(!h.app.session.segmenter.download_status().running);
-}
-
-/// With the public download installed and a mirror for the whole model, Settings offers to download the whole one.
-#[test]
-fn a_mirror_for_the_whole_model_replaces_the_public_download() {
-    let (mut h, dir) = without_model("upgrade");
-    if !applies(&h) {
-        return;
-    }
-    std::fs::create_dir_all(&dir.0).unwrap();
-    std::fs::write(dir.0.join("model.safetensors"), lightcraft_engine::segment::detector_stand_in()).unwrap();
-    for (name, text) in lightcraft_engine::segment::TOKENIZER_STAND_IN {
-        std::fs::write(dir.0.join(name), text).unwrap();
-    }
-    let list = dir.0.join("mirrors.txt");
-    std::fs::write(&list, "https://mirror.example/sam3\n").unwrap();
-    h.app.session.segmenter.mirrors_file = Some(list);
-    h.request("engine.execute", json!({"command": "app.settings", "params": {"tab": "masks"}}), T);
-    h.settle(T);
-    click(&mut h, "button:settingsAiMasksGet");
-    assert!(has(&h, "button:dialogOk") && !has(&h, "link:samPage"), "a download, not the steps by hand");
 }
 
 /// The height of the box behind the toast whose text holds `text`.
@@ -223,11 +214,7 @@ fn nobody_found_is_said_after_the_basic_detection_notice() {
     }
     h.app.run("mask.add", json!({"kind": "subject"})).unwrap();
     assert!(h.app.ui.toast.take().is_some_and(|(t, _, _)| t.contains("Install the SAM 3 model")));
-    std::fs::create_dir_all(&dir.0).unwrap();
-    std::fs::write(dir.0.join("model.safetensors"), lightcraft_engine::segment::detector_stand_in()).unwrap();
-    for (name, text) in lightcraft_engine::segment::TOKENIZER_STAND_IN {
-        std::fs::write(dir.0.join(name), text).unwrap();
-    }
+    install_detector(&dir);
     let polled = lightcraft_engine::segment::Polled { estimated_subject: true, ..Default::default() };
     let ctx = h.view.ctx.clone();
     h.app.apply_ai_mask_results(&ctx, 0.0, polled);
@@ -259,8 +246,8 @@ fn settings_offers_a_way_out_of_a_model_that_cannot_be_read() {
     }
 }
 
-/// A mirror set while the offer is open: the press that was aimed at the smaller download starts nothing, and the new
-/// size takes a press of its own.
+/// A mirror set while the offer is open: the press that was aimed at the smaller download starts nothing, nor does
+/// another one before the new size is on screen.
 #[test]
 fn a_press_never_agrees_to_an_offer_that_changed_under_it() {
     let (mut h, dir) = without_model("changed");
@@ -270,21 +257,29 @@ fn a_press_never_agrees_to_an_offer_that_changed_under_it() {
     h.app.open_sam_setup();
     h.step();
     h.step();
-    assert_eq!(h.app.ui.sam_offered.map(|o| o.bytes), Some(lightcraft_engine::segment::DETECTOR_BYTES));
+    assert_eq!(h.app.ui.sam_offered, Some(lightcraft_engine::segment::PUBLIC_BYTES));
     std::fs::create_dir_all(&dir.0).unwrap();
     let list = dir.0.join("mirrors.txt");
-    std::fs::write(&list, "https://mirror.invalid/sam3\n").unwrap();
+    std::fs::write(&list, "file:///nonexistent/sam3\n").unwrap();
     h.app.session.segmenter.mirrors_file = Some(list);
-    click(&mut h, "button:dialogOk");
-    assert!(!h.app.ui.sam_downloading && !h.app.session.segmenter.download_status().running);
-    assert!(matches!(&h.app.ui.dialog, Some(Dialog::SamModel { error: Some(e), .. }) if e.contains("changed")), "{:?}", h.app.ui.dialog);
-    assert_eq!(h.app.ui.sam_offered.map(|o| o.bytes), Some(lightcraft_engine::segment::MODEL_BYTES));
+    // (no frame between the two)
+    let dialog = h.app.ui.dialog.clone().unwrap();
+    for _ in 0..2 {
+        assert!(crate::dialogs::confirm_dialog(&mut h.app, &dialog).is_err());
+        assert!(!h.app.ui.sam_downloading && !h.app.session.segmenter.download_status().running);
+    }
+    h.step();
+    h.step();
+    assert_eq!(h.app.ui.sam_offered, Some(lightcraft_engine::segment::MODEL_BYTES));
+    assert!(h.painted_text().iter().any(|t| t.contains(&lightcraft_engine::segment::size_text(lightcraft_engine::segment::MODEL_BYTES))));
+    crate::dialogs::confirm_dialog(&mut h.app, &dialog).unwrap();
+    assert!(h.app.ui.sam_downloading);
 }
 
 /// What a press agrees to is what the dialog shows, through a mirror that goes away and comes back while it is open.
 #[test]
 fn the_offer_on_screen_is_the_one_a_press_agrees_to() {
-    use lightcraft_engine::segment::{DETECTOR_BYTES, MODEL_BYTES, size_text};
+    use lightcraft_engine::segment::{MODEL_BYTES, PUBLIC_BYTES, size_text};
     let (mut h, dir) = without_model("offer");
     if !applies(&h) {
         return;
@@ -298,9 +293,9 @@ fn the_offer_on_screen_is_the_one_a_press_agrees_to() {
         h.step();
         h.step();
         let texts = h.painted_text();
-        let sizes: Vec<u64> = [MODEL_BYTES, DETECTOR_BYTES].into_iter().filter(|b| texts.iter().any(|t| t.contains(&size_text(*b)))).collect();
+        let sizes: Vec<u64> = [MODEL_BYTES, PUBLIC_BYTES].into_iter().filter(|b| texts.iter().any(|t| t.contains(&size_text(*b)))).collect();
         assert_eq!(sizes.len(), 1, "{texts:?}");
-        assert_eq!(h.app.ui.sam_offered.map(|o| o.bytes), Some(sizes[0]), "the size on screen is the one agreed to");
+        assert_eq!(h.app.ui.sam_offered, Some(sizes[0]), "the size on screen is the one agreed to");
         sizes[0]
     };
     assert_eq!(shown(&mut h), MODEL_BYTES);
@@ -312,36 +307,5 @@ fn the_offer_on_screen_is_the_one_a_press_agrees_to() {
     h.app.session.segmenter.mirrors_file = None;
     click(&mut h, "button:dialogOk");
     assert!(!h.app.ui.sam_downloading && !h.app.session.segmenter.download_status().running);
-    assert_eq!(shown(&mut h), DETECTOR_BYTES);
-}
-
-/// Pasting an Object mask before any model is there leads to the whole model, not to the download that can't select at a
-/// point; pasting a description leads to that download.
-#[test]
-fn a_first_install_paste_offers_a_model_that_can_do_it() {
-    use lightcraft_develop::{Mask, MaskComponent, MaskOp, MaskShape, SegMask};
-    for object in [true, false] {
-        let (mut h, _dir) = without_model("paste");
-        if !applies(&h) {
-            return;
-        }
-        let s = &mut h.app.session;
-        let source = s.active().unwrap();
-        let target = s.catalog.photos().map(|p| p.id).find(|id| *id != source).unwrap();
-        let seg = Some(SegMask::from_logits(1, &[8.0]));
-        let mut shapes = vec![MaskShape::Prompt { text: "sky".into(), seg: seg.clone(), detail: vec![], edge: 0.0 }];
-        if object {
-            shapes.push(MaskShape::Object { hint: vec![lightcraft_geom::Point::new(0.5, 0.5)], exclude: vec![], seg, detail: vec![], edge: 0.0 });
-        }
-        let components = shapes.into_iter().map(|shape| MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }).collect();
-        let mut d = (*s.develop_of(source).unwrap()).clone();
-        d.masks.push(Mask { id: 1, components, ..Default::default() });
-        s.set_develop(source, d, "test").unwrap();
-        h.app.run("develop.copy", json!({"groups": ["masks"]})).unwrap();
-        h.app.run("develop.paste", json!({"ids": [target.0], "groups": ["masks"]})).unwrap_err();
-        h.step();
-        h.step();
-        assert!(matches!(h.app.ui.dialog, Some(Dialog::SamModel { then: None, .. })), "{:?}", h.app.ui.dialog);
-        assert_eq!((has(&h, "link:samPage"), has(&h, "button:dialogOk")), (object, !object), "object: {object}");
-    }
+    assert_eq!(shown(&mut h), PUBLIC_BYTES);
 }

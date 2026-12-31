@@ -232,7 +232,7 @@ cargo build --release --locked -p lightcraft-segment --bin lightcraft-sam3-worke
 target/release/lightcraft-sam3-worker "$HOME/Library/Application Support/LightCraft/models/sam3" 127.0.0.1:8793
 ```
 
-The worker's folder needs the whole model for Object masks. With the text detector alone (the in-app download) the
+The worker's folder needs the whole model for Object masks. With the text detector alone the
 worker makes Describe, Sky and people and animal selections, and refuses a click.
 
 On the editing computer, start an SSH tunnel in one terminal and LightCraft in another:
@@ -275,23 +275,21 @@ Background or Sky mask used basic detection. Describe and Lens Blur's Find Subje
 need it. The dialog names the size, the folder and the licence (the SAM License: Meta's terms, not LightCraft's;
 downloading the model means accepting them), and nothing is downloaded until you choose **Download**.
 
-There are two models:
+The app downloads SAM 3.1 from public repositories, without an account. LightCraft also reads SAM 3, which Meta gives
+to each person ([By hand](#by-hand)):
 
-| | Text detector (the in-app download) | Whole model |
+| | SAM 3.1 (the in-app download) | SAM 3 |
 |---|---|---|
-| From | [`unsloth/sam3.1`](https://huggingface.co/unsloth/sam3.1), a public conversion of Meta's SAM 3.1 | [`facebook/sam3`](https://huggingface.co/facebook/sam3) |
+| From | [`Comfy-Org/sam3.1`](https://huggingface.co/Comfy-Org/sam3.1), Meta's checkpoint stored as F16; the tokenizer files from [`unsloth/sam3.1`](https://huggingface.co/unsloth/sam3.1) | [`facebook/sam3`](https://huggingface.co/facebook/sam3) |
 | Account | none | Hugging Face, with Meta's approval |
 | Size | 1.7 GB | 3.4 GB |
-| Describe, Sky | yes | yes |
-| Subject, Background, Find Subject | people and animals; otherwise basic detection | yes |
-| Object | no | yes |
 
-Object without the whole model shows how to get it, step by step ([By hand](#by-hand)). It replaces the text detector
-in the model folder, and LightCraft loads it at the next mask.
+Both make every kind of mask. The text detector alone (as in `unsloth/sam3.1`), put in the folder by hand, makes
+Describe and Sky masks, and Subject for people and animals. Object then offers the download, which replaces it.
 
 The download runs in the background (close the dialog and keep working; the Masking panel shows its progress), can be
-cancelled, and resumes where it stopped if interrupted (also after quitting). Each file is written as `<name>.part` (the text detector's as
-`<name>.detector.part`, so neither download resumes the other) and
+cancelled, and resumes where it stopped if interrupted (also after quitting). Each file is written as `<name>.part` (the public download's as
+`<name>.public.part`, so it never resumes what a mirror of yours left, or the other way around) and
 moved into the model folder only when complete and verified against its pinned size and SHA-256; a file that doesn't
 match is deleted, never used. If the download fails, the dialog says why and LightCraft carries on without the model.
 
@@ -312,7 +310,7 @@ names the size).
 
 ### Download locations
 
-The whole model can be downloaded in the app from mirrors of your own: base URLs where `<base>/model.safetensors`,
+SAM 3 can be downloaded in the app from mirrors of your own: base URLs where `<base>/model.safetensors`,
 `<base>/vocab.json` and `<base>/merges.txt` live. They are tried in order:
 
 1. `LIGHTCRAFT_SAM3_MIRRORS` (environment variable; URLs separated by commas or spaces);
@@ -321,8 +319,8 @@ The whole model can be downloaded in the app from mirrors of your own: base URLs
    (Windows), `~/.config/lightcraft/` (Linux);
 3. the built-in list, `DEFAULT_MIRRORS` in `crates/segment/src/fetch.rs`, which is empty.
 
-With a mirror set, the app downloads the whole model from it instead of the text detector. Without one, it downloads
-the text detector from `DETECTOR_MIRRORS`, pinned to one revision of the public repository. `LIGHTCRAFT_SAM3_TOKEN`
+With a mirror set, the app downloads SAM 3 from it. Without one, it downloads SAM 3.1 from `PUBLIC_PATHS` in the same
+file, each pinned to one revision of its public repository. `LIGHTCRAFT_SAM3_TOKEN`
 is never sent there.
 
 Hugging Face's `facebook/sam3` can't be a default: it is **gated** (each person must accept the
@@ -345,7 +343,7 @@ the Mozilla root certificates; no OpenSSL, `ring` or `aws-lc`, nothing compiled 
 
 Put `model.safetensors`, `vocab.json` and `merges.txt` from `facebook/sam3` in the model folder:
 `models/sam3/` in the settings folder above, or the folder `LIGHTCRAFT_SAM3_DIR` names. It must be
-the Hugging Face format (3,439,938,512 bytes for the whole model; the text detector alone, as in
+the Hugging Face format (3,439,938,512 bytes for SAM 3; the text detector alone, as in
 `unsloth/sam3.1`, is read too): `sam3.safetensors` from community mirrors, renamed, is
 Meta's original checkpoint, and LightCraft says so instead of loading it. SAM 3.1 is the exception:
 its original checkpoint (`sam3.1_multiplex`) saved as safetensors, also in F16, is read under Meta's names and

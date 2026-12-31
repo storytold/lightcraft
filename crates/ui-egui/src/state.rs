@@ -418,15 +418,6 @@ pub enum PickedAspect {
     Builtin(String),
 }
 
-/// A SAM 3 download as its dialog offers it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SamOffer {
-    /// Its size, which the engine checks against what it would download.
-    pub bytes: u64,
-    /// Object masks work after it.
-    pub objects: bool,
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct UiState {
@@ -762,9 +753,10 @@ pub struct UiState {
     /// A SAM 3 download was started from the app (to report its end once).
     #[serde(skip)]
     pub sam_downloading: bool,
-    /// The SAM 3 download the dialog shows: what the user agrees to.
+    /// The size of the SAM 3 download the dialog shows, in bytes: what the user agrees to, which the engine checks against
+    /// what it would download. `None` until the dialog has shown one.
     #[serde(skip)]
-    pub sam_offered: Option<SamOffer>,
+    pub sam_offered: Option<u64>,
     /// When to start the zoomed-in detail pass of an AI mask (app time) and which mask: set by
     /// each click or description, so the pass runs once the clicking stops (monotonic app time).
     #[serde(skip)]

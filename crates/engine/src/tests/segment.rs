@@ -167,11 +167,11 @@ fn removing_the_model_deletes_its_files_and_nothing_else() {
     assert!(e.contains("no folder"), "{e}");
     let dir = damaged_model("remove");
     std::fs::write(dir.join("model.safetensors.part"), b"half").unwrap();
-    std::fs::write(dir.join("model.safetensors.detector.part"), b"of the other").unwrap();
+    std::fs::write(dir.join("model.safetensors.public.part"), b"of the other").unwrap();
     std::fs::write(dir.join("notes.txt"), b"mine").unwrap();
     s.segmenter.dir = Some(dir.clone());
     let size = |names: &[&str]| names.iter().map(|n| std::fs::metadata(dir.join(n)).unwrap().len()).sum::<u64>();
-    let mine = size(&["model.safetensors", "vocab.json", "merges.txt", "model.safetensors.part", "model.safetensors.detector.part"]);
+    let mine = size(&["model.safetensors", "vocab.json", "merges.txt", "model.safetensors.part", "model.safetensors.public.part"]);
     assert_eq!(s.execute("segment.model.status", &json!({})).unwrap()["diskBytes"], mine);
     for p in [json!({}), json!({"id": "x"}), json!({"id": ["sam3"]})] {
         let e = s.execute("segment.model.remove", &p).unwrap_err().to_string();
@@ -618,7 +618,7 @@ fn the_choice_of_where_ai_masks_run_is_kept() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// A model folder that looks like the public download (the text detector alone).
+/// A model folder that holds the text detector alone.
 #[cfg(feature = "sam")]
 fn detector_only(name: &str) -> std::path::PathBuf {
     let d = damaged_model(name);
@@ -635,7 +635,7 @@ fn a_model_without_the_click_decoder_refuses_object_masks_and_takes_descriptions
     let mut s = Session::with_demo();
     s.segmenter.background = true;
     s.segmenter.dir = Some(dir.clone());
-    if s.segmenter.remote_endpoint().is_some() || s.segmenter.downloadable(true) {
+    if s.segmenter.remote_endpoint().is_some() || s.segmenter.downloadable() {
         lightcraft_testkit::skip!(System, "LIGHTCRAFT_SAM3_REMOTE or LIGHTCRAFT_SAM3_MIRRORS is set");
         return;
     }
@@ -654,7 +654,7 @@ fn a_model_without_the_click_decoder_refuses_object_masks_and_takes_descriptions
     s.execute("mask.add", &json!({"kind": "object", "points": [[0.5, 0.5]], "seg": seg})).unwrap();
     let e = s.execute("mask.objectPoint", &json!({"x": 0.4, "y": 0.4})).unwrap_err();
     assert!(matches!(e, crate::EngineError::ModelMissing { model: crate::AiModel::Sam3Objects, .. }), "{e}");
-    // with no mirror for the whole model there is nothing to fetch over it
+    // with no place to download from there is nothing to fetch over it
     assert_eq!(s.execute("segment.model.download", &json!({"acknowledged": true})).unwrap()["started"], false);
     // weights that can't be read (a copy still under way) are not said to select at a point
     std::fs::write(dir.join("model.safetensors"), b"\x10\x00\x00\x00\x00\x00\x00\x00{not json at all}").unwrap();
@@ -662,12 +662,12 @@ fn a_model_without_the_click_decoder_refuses_object_masks_and_takes_descriptions
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// What a download brings: the user's mirrors hold the whole model; without any, the public repository has the text
-/// detector, and only in a session whose host turned it on.
+/// What a download brings: SAM 3 from the user's mirrors; without any, SAM 3.1 from the public repository, and only in a
+/// session whose host turned it on.
 #[cfg(feature = "sam")]
 #[test]
 fn the_public_download_is_used_only_without_a_mirror_and_when_turned_on() {
-    use crate::segment::{DETECTOR_BYTES, MODEL_BYTES};
+    use crate::segment::{MODEL_BYTES, PUBLIC_BYTES};
     if std::env::var_os(lightcraft_segment::fetch::MIRRORS_ENV).is_some() {
         lightcraft_testkit::skip!(System, "LIGHTCRAFT_SAM3_MIRRORS is set");
         return;
@@ -676,17 +676,17 @@ fn the_public_download_is_used_only_without_a_mirror_and_when_turned_on() {
     std::fs::create_dir_all(&dir).unwrap();
     let mut s = Session::with_demo();
     let g = &mut s.segmenter;
-    assert!(!g.downloadable(false), "a plain session never reaches the network");
+    assert!(!g.downloadable(), "a plain session never reaches the network");
     g.public_download = true;
-    assert_eq!((g.downloadable(false), g.downloadable(true), g.download_bytes()), (true, false, DETECTOR_BYTES));
+    assert_eq!((g.downloadable(), g.download_bytes()), (true, PUBLIC_BYTES));
     let list = dir.join("mirrors.txt");
     std::fs::write(&list, "https://mirror.example/sam3\n").unwrap();
     g.mirrors_file = Some(list);
-    assert_eq!((g.downloadable(true), g.download_bytes()), (true, MODEL_BYTES));
+    assert_eq!((g.downloadable(), g.download_bytes()), (true, MODEL_BYTES));
     assert_eq!(g.mirrors(), ["https://mirror.example/sam3"], "the public files are not the mirror's: never mixed");
     // the user agreed to the public one, shown before the mirror was set: the mirror's doesn't start in its place
     g.dir = Some(dir.join("model"));
-    let e = s.execute("segment.model.download", &json!({"acknowledged": true, "sizeBytes": DETECTOR_BYTES})).unwrap_err().to_string();
+    let e = s.execute("segment.model.download", &json!({"acknowledged": true, "sizeBytes": PUBLIC_BYTES})).unwrap_err().to_string();
     assert!(e.contains("changed") && !s.segmenter.download_status().running, "{e}");
     // a size that isn't a whole number is refused, not ignored
     for size in [json!("1680935372"), json!(1.68e9), json!(-1)] {
@@ -696,19 +696,24 @@ fn the_public_download_is_used_only_without_a_mirror_and_when_turned_on() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// A tokenizer that is missing, malformed or without entries is repaired on its own: weights that can be read stay, whole or not.
+/// Weights whose header names a tensor of the backbone and one of the click decoder.
+#[cfg(feature = "sam")]
+fn whole_stand_in() -> Vec<u8> {
+    let header = br#"{"detector_model.vision_encoder.backbone.embeddings.patch_embeddings.projection.weight":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},"tracker_model.b":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
+    [&(header.len() as u64).to_le_bytes()[..], header, &[0; 4]].concat()
+}
+
+/// A tokenizer that is missing, malformed or without entries is repaired on its own: weights that
+/// can be read stay, unless they are the text detector alone, which the download replaces.
 #[cfg(feature = "sam")]
 #[test]
 fn repairing_the_tokenizer_keeps_the_weights() {
-    use crate::segment::{DETECTOR_BYTES, MODEL_BYTES};
+    use crate::segment::{MODEL_BYTES, PUBLIC_BYTES};
     if std::env::var_os(lightcraft_segment::fetch::MIRRORS_ENV).is_some() || Session::with_demo().segmenter.remote_endpoint().is_some() {
         lightcraft_testkit::skip!(System, "LIGHTCRAFT_SAM3_REMOTE or LIGHTCRAFT_SAM3_MIRRORS is set");
         return;
     }
-    // a header naming a tensor of the backbone and one of the click decoder
-    let header = br#"{"detector_model.vision_encoder.backbone.embeddings.patch_embeddings.projection.weight":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},"tracker_model.b":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
-    let whole_weights = [&(header.len() as u64).to_le_bytes()[..], header, &[0; 4]].concat();
-    for (name, weights) in [("whole", whole_weights), ("detector", crate::segment::detector_stand_in())] {
+    for (name, weights) in [("whole", whole_stand_in()), ("detector", crate::segment::detector_stand_in())] {
         let cases = [
             ("missing", "vocab.json", None),
             ("empty", "vocab.json", Some("")),
@@ -728,26 +733,22 @@ fn repairing_the_tokenizer_keeps_the_weights() {
             s.segmenter.dir = Some(dir.clone());
             s.segmenter.public_download = true;
             assert!(!s.segmenter.ready(false), "{name} {case}");
-            let plan = s.segmenter.download_plan().unwrap();
-            let files: Vec<_> = plan.files.iter().map(|f| f.name).collect();
-            assert_eq!(files, ["vocab.json", "merges.txt"], "{name} {case}");
-            assert!(plan.bytes < DETECTOR_BYTES / 100, "{name} {case}: {}", plan.bytes);
-            assert_eq!(s.segmenter.downloadable(true), name == "whole", "{name} {case}");
-            // a mirror for the whole model: it replaces the detector alone, and leaves whole weights
             let list = dir.join("mirrors.txt");
             std::fs::write(&list, "https://mirror.invalid/sam3\n").unwrap();
-            s.segmenter.mirrors_file = Some(list);
-            let plan = s.segmenter.download_plan().unwrap();
-            assert_eq!(plan.files.iter().any(|f| f.name == "model.safetensors"), name == "detector", "{name} {case}");
-            assert_eq!(plan.bytes == MODEL_BYTES, name == "detector", "{name} {case}");
-            // repaired, it is usable again; a download decided on before that still leaves the weights that can stay
-            std::fs::write(dir.join(file), good).unwrap();
-            assert!(s.segmenter.ready(false), "{name} {case}");
-            let plan = s.segmenter.download_plan().unwrap();
-            assert_eq!(plan.files.iter().any(|f| f.name == "model.safetensors"), name == "detector", "{name} {case}: repaired");
-            s.segmenter.mirrors_file = None;
-            let plan = s.segmenter.download_plan().unwrap();
-            assert!(plan.files.iter().all(|f| f.name != "model.safetensors"), "{name} {case}: repaired, no mirror");
+            // (repaired, it is usable again; a download decided on before that still leaves the weights that can stay)
+            for repaired in [false, true] {
+                if repaired {
+                    std::fs::write(dir.join(file), &good).unwrap();
+                    assert!(s.segmenter.ready(false), "{name} {case}");
+                }
+                for (mirrors, all) in [(None, PUBLIC_BYTES), (Some(list.clone()), MODEL_BYTES)] {
+                    s.segmenter.mirrors_file = mirrors;
+                    let plan = s.segmenter.download_plan().unwrap();
+                    let weights = plan.files.iter().any(|f| f.name == "model.safetensors");
+                    assert_eq!(weights, name == "detector", "{name} {case} repaired: {repaired}");
+                    assert_eq!(plan.bytes == all, weights, "{name} {case} repaired: {repaired}, {}", plan.bytes);
+                }
+            }
             let _ = std::fs::remove_dir_all(dir);
         }
     }
@@ -769,7 +770,7 @@ fn the_size_of_a_download_is_the_size_of_its_files() {
     s.segmenter.public_download = true;
     let tokenizer: u64 = lightcraft_segment::fetch::TOKENIZER_FILES.iter().filter_map(|f| f.size).sum();
     let mut seen = std::collections::BTreeSet::new();
-    for weights in [b"cut off".to_vec(), crate::segment::detector_stand_in()] {
+    for weights in [b"cut off".to_vec(), crate::segment::detector_stand_in(), whole_stand_in()] {
         std::fs::write(dir.join("model.safetensors"), weights).unwrap();
         for mirrors in [None, Some(list.clone())] {
             s.segmenter.mirrors_file = mirrors;
@@ -781,6 +782,6 @@ fn the_size_of_a_download_is_the_size_of_its_files() {
             seen.insert(plan.bytes);
         }
     }
-    assert_eq!(seen.len(), 3, "the whole model, the detector and the tokenizer: {seen:?}");
+    assert_eq!(seen.len(), 3, "SAM 3, SAM 3.1 and the tokenizer: {seen:?}");
     let _ = std::fs::remove_dir_all(dir);
 }

@@ -30,9 +30,9 @@ fn model(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     let (state, get) = if download.running {
         ("Downloading…", Some("Show Download…"))
     } else if !g.installed() {
-        ("Not installed", Some(if g.downloadable(false) { "Download…" } else { "Install…" }))
+        ("Not installed", Some(if g.downloadable() { "Download…" } else { "Install…" }))
     } else if g.unreadable() {
-        ("Installed, but it can't be read.", Some(if g.downloadable(false) { "Download Again…" } else { "Install Again…" }))
+        ("Installed, but it can't be read.", Some(if g.downloadable() { "Download Again…" } else { "Install Again…" }))
     } else if g.only_descriptions() {
         ("Installed. Object masks need the whole model.", Some("Get the Whole Model…"))
     } else {
