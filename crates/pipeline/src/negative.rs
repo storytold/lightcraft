@@ -921,6 +921,21 @@ mod tests {
         assert!((lower[x] / hdr[x] - 0.5).abs() < 0.02, "{} {}", lower[x], hdr[x]);
     }
 
+    /// Blacks below 0 on a converted photo is the operator after the tone map, as on any rendered photo from V50: the
+    /// tone map must leave it out, or it would act twice.
+    #[test]
+    fn blacks_below_zero_is_not_in_the_tone_map_as_well() {
+        for raw in [false, true] {
+            let info = crate::SourceInfo { raw, ..Default::default() };
+            let mut s = DevelopSettings::default();
+            s.negative.enabled = true;
+            let plain = [1.0, 4.0].map(|peak| crate::finish::base_tone(&s, &info, peak).apply(0.02));
+            s.light.blacks = -60.0;
+            assert!(crate::light_v3::applies(&s, &info));
+            assert_eq!([1.0, 4.0].map(|peak| crate::finish::base_tone(&s, &info, peak).apply(0.02)), plain, "raw {raw}");
+        }
+    }
+
     /// Photos converted before [`CARRIED_FROM`] keep their look: every earlier process gives the positive that
     /// main gave when V48 was the latest, for tones from black to past white.
     #[test]
