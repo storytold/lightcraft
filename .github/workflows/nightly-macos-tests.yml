@@ -36,6 +36,10 @@ jobs:
       # No nextest: this command is cargo test, and the demo scene cache is per process, so
       # nextest is slower here (the reason ci.yml passes tools: "").
       tools: ""
-      # #1050 measured the workspace's tests at 19 min on macos-latest; 90 leaves room for a
-      # cold cache and a suite that grows.
-      timeout-minutes: 90
+      # A cold run measured 67 min of build before the first test (dispatch 52999353625 on
+      # 2026-12-31: 72 equivalence tests passed on Metal, 64 binaries ok, 0 failed, then the
+      # 90-min leg cap cut the suite short). The gate stops at 140 and the leg at 150, so a cold
+      # build plus the whole suite fits with room for a suite that grows; nightly runs on main
+      # save their cache, so later nights are warm.
+      timeout-minutes: 150
+      gate-timeout-minutes: 140
