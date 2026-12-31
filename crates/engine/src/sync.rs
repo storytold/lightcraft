@@ -1137,7 +1137,7 @@ impl SyncJob {
             Vec::new()
         };
         let with_sidecar = |m: FolderMoved| {
-            let sidecar = s.catalog.photo(PhotoId(m.id)).and_then(|p| crate::sidecar::sidecar_read(p)?.1);
+            let sidecar = s.catalog.photo(PhotoId(m.id)).and_then(|p| crate::sidecar::sidecar_to_compare(p));
             (m, sidecar)
         };
         let work = SyncWork {

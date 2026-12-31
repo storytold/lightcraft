@@ -208,7 +208,7 @@ pub struct RelocatedPhoto {
     /// Its file as the library has it; a photo that has left it by [`Located::commit`] is skipped.
     pub from: String,
     pub to: String,
-    /// The sidecar beside `from` that it had read; in a [`Located`], only one that is the same file beside `to`.
+    /// The sidecar beside `from` that it had read, or else saved; in a [`Located`], only one that is the same file beside `to`.
     sidecar: Option<crate::sidecar::SidecarEnding>,
 }
 
@@ -380,7 +380,7 @@ fn destinations(catalog: &Catalog, from: &str, to: &str) -> Destinations {
                 f.hashes.push(h.to_string());
             }
         }
-        let sidecar = crate::sidecar::sidecar_read(p).and_then(|(_, ending)| ending);
+        let sidecar = crate::sidecar::sidecar_to_compare(p);
         photos.push(RelocatedPhoto { id: p.id, from: path.clone(), to: dest, sidecar });
     }
     // a place one of the photos is at now is that photo's file, as far as the library knows

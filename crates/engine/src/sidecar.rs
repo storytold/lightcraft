@@ -1594,6 +1594,18 @@ pub(crate) fn sidecar_saved(p: &Photo) -> Option<SidecarEnding> {
     record_parts(p.sidecar_read_profile.as_deref()?).1.map(|ending| SidecarEnding(ending.to_string()))
 }
 
+/// The sidecar of `p` that tells whether another place has the photo's own sidecars ([`unread_unless`]): the one that was
+/// read, or the one that this library saved when the record names no other.
+pub(crate) fn sidecar_to_compare(p: &Photo) -> Option<SidecarEnding> {
+    sidecar_read(p)?.1.or_else(|| sidecar_saved(p))
+}
+
+/// The record of `p` with the sidecar `read` in it no longer named, and the one this library saved still named.
+pub(crate) fn record_without_read(p: &Photo, read: &SidecarEnding) -> Option<String> {
+    let (profile, ending) = sidecar_read(p)?;
+    (ending.as_ref() == Some(read)).then(|| record(profile, None, sidecar_saved(p).as_ref()))
+}
+
 /// The sidecar read, the other one saved and the profile in a [`record`]. A file name holds no `/`.
 fn record_parts(record: &str) -> (Option<&str>, Option<&str>, &str) {
     let Some((read, rest)) = record.split_once('/').filter(|(read, _)| read.is_empty() || read.starts_with('.')) else {
@@ -1683,8 +1695,7 @@ pub(crate) fn sidecar_unread_after_search(p: &Photo, path: &str, compared: Optio
 /// names no other: it goes with the one that was read.
 fn unread_unless(p: &Photo, same: impl FnOnce(&SidecarEnding, &str) -> bool) -> Option<Op> {
     let (profile, ending) = match sidecar_read(p) {
-        Some((profile, Some(ending))) => (profile, ending),
-        Some((profile, None)) => (profile, sidecar_saved(p)?),
+        Some((profile, _)) => (profile, sidecar_to_compare(p)?),
         None => (NONE_READ, SidecarEnding(".xmp".into())),
     };
     let same = file_path(p).is_some_and(|old| same(&ending, old));

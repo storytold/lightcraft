@@ -654,7 +654,7 @@ pub fn find_candidates(s: &Session) -> FindSnapshot {
             })
         })
         .collect();
-    let sidecars = s.catalog.photos().filter_map(|p| Some((p.id, crate::sidecar::sidecar_read(p)?.1?))).collect();
+    let sidecars = s.catalog.photos().filter_map(|p| Some((p.id, crate::sidecar::sidecar_to_compare(p)?))).collect();
     FindSnapshot { library: s.library_generation(), revision: s.catalog.revision, photos, sidecars, compared: s.compared_sidecars.clone() }
 }
 
@@ -1376,14 +1376,18 @@ fn commit_find(s: &mut Session, plan: FindPlan, verify_recipes: bool, c: &str) -
     // ambiguous photos relinked meanwhile aren't missing any more
     missing = missing.saturating_sub(planned - ambiguous.len());
     if !found.is_empty() {
+        // (the app relinks on its drawing thread: only what the search compared, no look at any folder. By the records as
+        // the search saw them, before what it found of the sidecars is noted)
+        let unread = |f: &FoundFile| {
+            let same = compared.get(&f.id).filter(|same| same.is_of(f)).map(|same| &same.ending);
+            crate::sidecar::sidecar_unread_after_search(s.catalog.photo(f.id)?, &f.to, same)
+        };
+        let mut unread: Vec<Option<Op>> = found.iter().map(unread).collect();
         note_found_sidecars(s, &found, &compared)?;
         let mut ops: Vec<Op> = Vec::new();
-        for f in &found {
+        for (f, unread) in found.iter().zip(&mut unread) {
             ops.push(relink_op(f.id, &f.to));
-            // (the app relinks on its drawing thread: only what the search compared, no look at any folder)
-            let same = compared.get(&f.id).filter(|same| same.is_of(f)).map(|same| &same.ending);
-            let photo = s.catalog.photo(f.id);
-            ops.extend(photo.and_then(|ph| crate::sidecar::sidecar_unread_after_search(ph, &f.to, same)));
+            ops.extend(unread.take());
             // A submitted plan's verified flag is only a planning hint, not proof of current contents.
             // The Info panel reads invalidated recipes on its worker, and undo restores them.
             // A DNG a conversion wrote has no MakerNote to read the recipe back from: that one is kept.
@@ -1415,11 +1419,9 @@ fn note_found_sidecars(s: &mut Session, found: &[FoundFile], compared: &HashMap<
     for f in found {
         let Some(same) = compared.get(&f.id).filter(|same| same.is_of(f)) else { continue };
         // (a photo saved since the search, or that read its other sidecar, keeps its record)
-        if let Some((profile, Some(ending))) = s.catalog.photo(f.id).and_then(|p| crate::sidecar::sidecar_read(p))
-            && ending == same.ending
-        {
-            ops.push(Op::SetSidecarReadProfile { id: f.id, profile: Some(profile.to_string()) });
-            seen.push((f.id, FoundSidecar { endings: vec![ending], seen: vec![same.seen] }));
+        if let Some(record) = s.catalog.photo(f.id).and_then(|p| crate::sidecar::record_without_read(p, &same.ending)) {
+            ops.push(Op::SetSidecarReadProfile { id: f.id, profile: Some(record) });
+            seen.push((f.id, FoundSidecar { endings: vec![same.ending.clone()], seen: vec![same.seen] }));
         }
     }
     if !ops.is_empty() {
