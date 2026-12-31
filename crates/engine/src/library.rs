@@ -333,6 +333,8 @@ pub struct Library {
     /// The profiles whose changed file presets followed on opening, each with the digest it was saved with. prefs.json
     /// keeps that one until those presets are saved, so the next open follows the change again.
     digests_followed: Vec<(String, Option<u128>)>,
+    /// presets.json holds the presets that followed [`Self::digests_followed`], but prefs.json not the new digests yet.
+    digests_due: bool,
     view_written: Vec<u8>,
     /// Settings files that were unreadable or damaged when the library opened (`library.info` →
     /// `settingsWarnings`), what opening or a snapshot upgraded, a lock that couldn't be taken, and
@@ -459,6 +461,12 @@ struct ViewFile {
 }
 
 impl Library {
+    /// presets.json holds the presets as they are: also those that followed a changed profile when the library opened, so
+    /// the new digests are due in prefs.json (with an old one there, the file's next change wouldn't be followed).
+    fn presets_on_disk(&mut self) {
+        self.digests_due |= self.digests_followed.drain(..).any(|(_, old)| old.is_some());
+    }
+
     pub fn journal(&self) -> &Journal {
         &self.journal
     }
@@ -1502,6 +1510,7 @@ impl Session {
             presets_opened,
             presets_opened_unwritable: false,
             digests_followed,
+            digests_due: false,
             view_written,
             settings_warnings: unlocked_warning(lock.as_deref())
                 .into_iter()
@@ -1517,13 +1526,9 @@ impl Session {
             folder,
             lock: lock.take(),
         });
-        // the new digests are saved after the presets that follow them, so the next change is followed from them (a
-        // library that can't be written is no reason to stay in it: both are worked out again on the next open)
-        if digests_changed
-            && self.save_presets_if_due().is_ok()
-            && let Err(e) = self.save_prefs_or_undo(|_| ())
-        {
-            log::warn!("library: the changed profiles' digests: {e}");
+        // the new digests are saved with the presets that follow them, so the next change is followed from them
+        if digests_changed {
+            let _ = self.save_presets_if_due();
         }
         // forget untouched Local records of folders not browsed for a while (journaled at once)
         if self.forget_local_days > 0 {
@@ -1736,16 +1741,29 @@ impl Session {
         if let Some(lib) = self.library.as_mut() {
             lib.presets_opened_unwritable = false;
         }
-        self.save_presets_if_due()
+        self.write_presets_if_due()
     }
 
     /// Write presets.json if the preset list (presets, made groups, stars) changed since it was last
     /// written. A failed write stays due, retried by the next command and the frame loop.
     fn save_presets_if_due(&mut self) -> std::result::Result<(), String> {
+        self.write_presets_if_due()?;
+        // tried again by the next command, but not counted as unsaved: a library that can't be written is no reason to
+        // stay in it
+        if self.library.as_ref().is_some_and(|l| l.digests_due)
+            && let Err(e) = self.save_prefs_or_undo(|_| ())
+        {
+            log::warn!("library: the changed profiles' digests: {e}");
+        }
+        Ok(())
+    }
+
+    /// [`Self::save_presets_if_due`] without prefs.json, which the caller writes next.
+    fn write_presets_if_due(&mut self) -> std::result::Result<(), String> {
         let due = self.library.as_ref().is_some_and(|l| l.presets_saved.differs(self) && !l.blocked.contains(&"presets.json"));
         if !due {
             if let Some(lib) = self.library.as_mut() {
-                lib.digests_followed.clear();
+                lib.presets_on_disk();
             }
             return Ok(());
         }
@@ -1763,7 +1781,6 @@ impl Session {
         if state.hash == lib.presets_saved.hash {
             lib.presets_saved = state;
             lib.presets_error = None;
-            lib.digests_followed.clear();
         } else if let Err(e) = lib.files.write_atomic("presets.json", presets.as_bytes()) {
             if only_opening_changed {
                 // (nothing of the user's is unsaved: no warning, and nothing to ask about before quitting)
@@ -1783,8 +1800,8 @@ impl Session {
                 log::info!("library: presets written to disk");
             }
             lib.presets_saved = state;
-            lib.digests_followed.clear();
         }
+        lib.presets_on_disk();
         Ok(())
     }
 
@@ -2258,6 +2275,8 @@ impl Session {
         let written = lib.files.write_atomic("prefs.json", &v).map_err(|e| format!("prefs: {e}"));
         lib.prefs_error = written.as_ref().err().cloned();
         if written.is_ok() {
+            // (the old digests are still written while the presets that followed aren't saved)
+            lib.digests_due = false;
             self.prep.unfinished_save_at = None;
             lib.settings_warnings.extract_if(lib.warnings_reported.., |w| w.kind == LibraryWarningKind::SettingsNotSaved).for_each(drop);
         }

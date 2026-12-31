@@ -1152,6 +1152,45 @@ fn a_changed_copy_is_followed_again_when_the_presets_could_not_be_saved() {
     }
 }
 
+/// The digest of a changed copy is saved with the presets that follow it, also when writing one of the two files fails on
+/// opening: the next change is followed too. The failure doesn't count as unsaved.
+#[test]
+fn a_changed_copy_is_followed_twice_when_a_file_could_not_be_written_in_between() {
+    for unwritable in ["prefs.json.tmp", "presets.json.tmp"] {
+        for new_name in [None, Some("Portra Warm")] {
+            for command in [None, Some("preset.favorite")] {
+                let src = TestDir::new("refs-twice-src");
+                let lib = TestDir::new("refs-twice-lib");
+                let b = write(&src, "Pack B", "Portra.cube", &cube(0.9));
+                let mut s = Session::new().with_fs();
+                s.open_library(&*lib, true).unwrap();
+                s.execute("profile.import", &json!({"paths": [folder(&b)]})).unwrap();
+                s.execute("preset.import", &json!({"paths": [write(&src, "Presets", "portra.xmp", PRESET)]})).unwrap();
+                let id = id_of(&s, "Portra", "Pack B");
+                if let Some(name) = new_name {
+                    s.execute("profile.renameImported", &json!({"id": id, "name": name})).unwrap();
+                }
+                let copy = s.lut_profiles[0].file.clone();
+                // (a folder where the file is staged)
+                std::fs::create_dir(lib.join(unwritable)).unwrap();
+                s.close_library().unwrap();
+                std::fs::write(&copy, cube(0.4)).unwrap();
+                let mut s = reopen(s, &lib);
+                assert_eq!(s.unsaved(), None, "{unwritable}");
+                std::fs::remove_dir(lib.join(unwritable)).unwrap();
+                if let Some(command) = command {
+                    let preset = s.presets.iter().find(|p| p.name == "Portra preset").map(|p| p.id.clone());
+                    s.execute(command, &json!({"id": preset})).unwrap();
+                }
+                s.close_library().unwrap();
+                std::fs::write(&copy, cube(0.2)).unwrap();
+                let s = reopen(s, &lib);
+                assert_eq!(applied(&s), Some(json!(id)), "{unwritable}, {new_name:?}, {command:?}");
+            }
+        }
+    }
+}
+
 /// A library saved before references kept fingerprints: presets.json finds a profile only by its name. Its new name isn't
 /// saved until presets.json finds the profile without the old one, so a stop in between (or a presets.json that can't be
 /// written) loses no preset's profile.
