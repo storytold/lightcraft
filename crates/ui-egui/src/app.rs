@@ -599,6 +599,15 @@ impl LightcraftApp {
                 kept = kept
             );
         }
+        let not_checked = v["notChecked"].as_u64().unwrap_or(0);
+        if not_checked > 0 {
+            let more = i18n::tr_format!(
+                "{} raw{} not checked in time, so the JPEGs stay: choose Delete JPEGs, Keep Raws again",
+                not_checked,
+                i18n::plural_s(not_checked as usize)
+            );
+            text = if n + kept == 0 { more } else { format!("{text}. {more}") };
+        }
         self.ui.toast = Some((text, self.tick_now() + TOAST_SECONDS, None));
     }
 

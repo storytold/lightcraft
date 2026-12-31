@@ -1240,3 +1240,37 @@ fn pairs_that_join_or_come_back_to_the_library_are_stacked() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// A raw nobody had the time to read is counted apart from one that cannot stand in, read in place or ahead, and the
+/// refused Redo does not call it changed.
+#[test]
+fn raws_that_were_not_checked_in_time_are_told_apart() {
+    let dir = temp_dir("not-checked");
+    let (mut s, raw, jpg) = pair_in(&dir);
+    let ids = json!({"ids": [raw.0]});
+    let in_no_time = |s: &mut Session, command: &str| {
+        crate::kept_raw::TEST_TOTAL_WAIT.set(Some(std::time::Duration::ZERO));
+        let r = s.execute(command, &ids);
+        crate::kept_raw::TEST_TOTAL_WAIT.set(None);
+        r
+    };
+    let not_checked = json!({"changed": 0, "kept": 0, "notChecked": 1});
+    assert_eq!(in_no_time(&mut s, "photo.deletePairJpegs").unwrap(), not_checked);
+    let (raws, params) = s.raws_to_read("photo.deletePairJpegs", &ids).expect("one raw to read");
+    let read = crate::check_raws(raws, &std::sync::atomic::AtomicBool::new(true), &|_, _, _| {});
+    s.set_checked_raws(Some(read));
+    let r = s.execute("photo.deletePairJpegs", &params).unwrap();
+    s.set_checked_raws(None);
+    assert_eq!(r, not_checked);
+    assert!(!s.catalog.photo(jpg).unwrap().deleted);
+
+    // with the time, the next run goes on
+    assert_eq!(s.execute("photo.deletePairJpegs", &ids).unwrap(), json!({"changed": 1, "kept": 0}));
+    s.execute("edit.undo", &json!({})).unwrap();
+    let late = in_no_time(&mut s, "edit.redo").unwrap_err().to_string();
+    std::fs::remove_file(dir.join("DSC_0001.DNG")).unwrap();
+    let gone = s.execute("edit.redo", &json!({})).unwrap_err().to_string();
+    assert!(late.contains("not checked") && !gone.contains("not checked"), "{late} / {gone}");
+    assert!(!s.catalog.photo(jpg).unwrap().deleted);
+    let _ = std::fs::remove_dir_all(&dir);
+}

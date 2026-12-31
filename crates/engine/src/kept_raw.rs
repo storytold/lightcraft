@@ -29,8 +29,18 @@ pub struct KeptRaw {
     path: String,
     size: u64,
     bytes: Bytes,
-    /// Set once the file has been read, held what was recorded and developed: how it was then.
-    seen: Option<Stamp>,
+    seen: Seen,
+}
+
+/// What a reading ahead of the command ([`check_raws`]) found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Seen {
+    /// It was not read ahead.
+    Unread,
+    /// The file held what was recorded and developed: how it was then.
+    Good(Stamp),
+    /// The reading ended before it had an answer for this file.
+    NotChecked,
 }
 
 /// What changes when a file is written to or another takes its name.
@@ -71,20 +81,27 @@ impl KeptRaw {
     /// only shows its embedded preview or was not checked by this version, the library has
     /// nothing to compare its file with, or the JPEG holds edits or versions somebody saved.
     fn recorded(s: &Session, pair: RawJpegPair) -> Option<KeptRaw> {
+        let jpeg = s.catalog.photo(pair.jpeg)?;
+        if jpeg.is_edited() || jpeg.versions.iter().any(|v| !v.auto) {
+            return None;
+        }
         let raw = s.catalog.photo(pair.raw)?;
         let path = raw.library_file()?;
         if raw.deleted || !raw.develops_raw() || raw.preview_only_stale() || raw.file_size == 0 {
             return None;
         }
-        Some(KeptRaw { jpeg: pair.jpeg, raw: pair.raw, path: path.to_string(), size: raw.file_size, bytes: recorded_bytes(raw, path)?, seen: None })
+        Some(KeptRaw {
+            jpeg: pair.jpeg,
+            raw: pair.raw,
+            path: path.to_string(),
+            size: raw.file_size,
+            bytes: recorded_bytes(raw, path)?,
+            seen: Seen::Unread,
+        })
     }
 
     /// Those of `reviewed` that are still a pair and whose raw in the library is still the one reviewed, by JPEG. Finding
     /// pairs looks at every photo of the library, so ask about all of them in one call.
-        let jpeg = s.catalog.photo(pair.jpeg)?;
-        if jpeg.is_edited() || jpeg.versions.iter().any(|v| !v.auto) {
-            return None;
-        }
     pub fn still_in_library<'a>(s: &Session, reviewed: impl IntoIterator<Item = &'a KeptRaw>) -> HashMap<PhotoId, &'a KeptRaw> {
         let reviewed: Vec<&KeptRaw> = reviewed.into_iter().collect();
         let jpegs: Vec<PhotoId> = reviewed.iter().map(|k| k.jpeg).collect();
@@ -100,12 +117,17 @@ impl KeptRaw {
 
     /// Without what a reading found: for what is kept for later (history, an erase report), which reads again.
     pub(crate) fn unread(&self) -> KeptRaw {
-        KeptRaw { seen: None, ..self.clone() }
+        KeptRaw { seen: Seen::Unread, ..self.clone() }
     }
 
     /// The same pair and the same record of the raw, whether or not either has been read.
     pub(crate) fn same(&self, other: &KeptRaw) -> bool {
         (self.jpeg, self.raw, &self.path, self.size, &self.bytes) == (other.jpeg, other.raw, &other.path, other.size, &other.bytes)
+    }
+
+    /// Whether the reading ahead ended before it came to an answer for this raw: nothing is known against it.
+    pub(crate) fn not_checked(&self) -> bool {
+        self.seen == Seen::NotChecked
     }
 
     /// Whether the raw's file holds what the library recorded, and develops (any thread). `tick` is called as the file is
@@ -115,15 +137,16 @@ impl KeptRaw {
         // (the browser cannot look)
         cfg!(target_arch = "wasm32")
             || match &self.seen {
-                Some(seen) => Stamp::of(&self.path).as_ref() == Some(seen),
-                None => self.read(tick),
+                Seen::Good(seen) => Stamp::of(&self.path).as_ref() == Some(seen),
+                Seen::Unread => self.read(tick),
+                Seen::NotChecked => false,
             }
     }
 
     /// This raw with how its file was when it was read, held what was recorded and developed.
     fn read_now(&self, tick: &mut dyn FnMut() -> bool) -> Option<KeptRaw> {
         let before = Stamp::of(&self.path)?;
-        (self.read(tick) && Stamp::of(&self.path).as_ref() == Some(&before)).then(|| KeptRaw { seen: Some(before), ..self.clone() })
+        (self.read(tick) && Stamp::of(&self.path).as_ref() == Some(&before)).then(|| KeptRaw { seen: Seen::Good(before), ..self.clone() })
     }
 
     /// Whether the file holds what was recorded, and those very bytes develop. A record says nothing of the second: files
@@ -193,9 +216,23 @@ thread_local! {
 const PIECE: usize = 1 << 20;
 
 /// How long a command waits for a disk that gives nothing, and how long for all its raws; those not
-/// read by then keep their JPEGs.
+/// read by then keep their JPEGs, and are counted apart from those that cannot stand in.
 const STALL_WAIT: Duration = Duration::from_secs(5);
 const TOTAL_WAIT: Duration = Duration::from_secs(60);
+
+#[cfg(test)]
+thread_local! {
+    /// Another [`TOTAL_WAIT`] for the commands this thread runs.
+    pub(crate) static TEST_TOTAL_WAIT: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
+fn total_wait() -> Duration {
+    #[cfg(test)]
+    if let Some(wait) = TEST_TOTAL_WAIT.get() {
+        return wait;
+    }
+    TOTAL_WAIT
+}
 
 impl Session {
     /// The RAW+JPEG pairs with a photo in `ids`, stacked or not: one pass over the library.
@@ -217,17 +254,19 @@ impl Session {
         (can, kept)
     }
 
-    /// Those of `candidates` whose raw's file is, now, the one recorded. Read on another thread, unless they were
-    /// read before the command ran ([`Session::set_checked_raws`]).
-    pub(crate) fn verify_kept_raws(&self, candidates: Vec<KeptRaw>) -> Vec<KeptRaw> {
+    /// Those of `candidates` whose raw's file is, now, the one recorded, and how many were not checked before the time
+    /// ran out. Read on another thread, unless they were read before the command ran ([`Session::set_checked_raws`]).
+    pub(crate) fn verify_kept_raws(&self, candidates: Vec<KeptRaw>) -> (Vec<KeptRaw>, usize) {
         if let Some(checked) = &self.checked_raws {
             let checked: HashMap<PhotoId, &KeptRaw> = checked.iter().map(|k| (k.jpeg, k)).collect();
-            let untouched = |k: &KeptRaw| checked.get(&k.jpeg).is_some_and(|c| c.same(k) && c.file_is_still(&mut || true));
-            return candidates.into_iter().filter(untouched).collect();
+            let of = |k: &KeptRaw| checked.get(&k.jpeg).filter(|c| c.same(k));
+            let not_checked = candidates.iter().filter(|k| of(k).is_some_and(|c| c.not_checked())).count();
+            return (candidates.into_iter().filter(|k| of(k).is_some_and(|c| c.file_is_still(&mut || true))).collect(), not_checked);
         }
-        let check = |k: &KeptRaw, tick: &mut dyn FnMut() -> bool| k.file_is_still(tick);
-        let answers = checked_in_time(candidates.clone(), STALL_WAIT, TOTAL_WAIT, &mut |_, _| true, check);
-        candidates.into_iter().zip(answers).filter_map(|(k, ok)| ok.then_some(k)).collect()
+        let check = |k: &KeptRaw, tick: &mut dyn FnMut() -> bool| Some(k.file_is_still(tick));
+        let answers = checked_in_time(candidates.clone(), STALL_WAIT, total_wait(), &mut |_, _| true, check);
+        let not_checked = answers.iter().filter(|a| a.is_none()).count();
+        (candidates.into_iter().zip(answers).filter_map(|(k, ok)| (ok == Some(true)).then_some(k)).collect(), not_checked)
     }
 
     /// The raws the command `id` with `params` would read before letting their JPEGs go, and the params to run it with
@@ -285,8 +324,8 @@ impl Session {
 }
 
 /// Read each of `raws` (any thread): those whose file holds what the library recorded and develops. `progress` gets the
-/// bytes read, the bytes there are, and the file in hand. A raw that gives nothing for a minute ends the reading, it and the rest
-/// counting as not there, as does `cancel`.
+/// bytes read, the bytes there are, and the file in hand. A raw that gives nothing for a minute ends the reading, as does
+/// `cancel`: it and the rest are returned as not checked, and their JPEGs stay.
 pub fn check_raws(raws: Vec<KeptRaw>, cancel: &AtomicBool, progress: &dyn Fn(u64, u64, &str)) -> Vec<KeptRaw> {
     let files: Vec<(u64, String)> = raws.iter().map(|k| (k.size, k.path.rsplit(['/', '\\']).next().unwrap_or_default().to_string())).collect();
     let total = files.iter().fold(0u64, |all, (size, _)| all.saturating_add(*size));
@@ -297,13 +336,14 @@ pub fn check_raws(raws: Vec<KeptRaw>, cancel: &AtomicBool, progress: &dyn Fn(u64
         }
         !cancel.load(Ordering::Relaxed)
     };
-    let read = |k: &KeptRaw, tick: &mut dyn FnMut() -> bool| k.read_now(tick);
-    checked_in_time(raws, TOTAL_WAIT, Duration::MAX, &mut watch, read).into_iter().flatten().collect()
+    let read = |k: &KeptRaw, tick: &mut dyn FnMut() -> bool| Some(k.read_now(tick));
+    let answers = checked_in_time(raws.clone(), TOTAL_WAIT, Duration::MAX, &mut watch, read);
+    raws.into_iter().zip(answers).filter_map(|(k, read)| read.unwrap_or(Some(KeptRaw { seen: Seen::NotChecked, ..k }))).collect()
 }
 
 /// `check` of each item, on another thread, so that a disk that does not answer holds the caller up
 /// for `stall` and no longer, and all of them together for `total`. An item not answered by then
-/// gets the default answer (not there), and its reading is given up. `watch` is told how many are done
+/// gets the default answer, and its reading is given up. `watch` is told how many are done
 /// and how far into the next one `check` is, a few times a second; `false` from it gives up too.
 fn checked_in_time<T: Send + 'static, R: Default + Clone + Send + 'static>(
     items: Vec<T>,

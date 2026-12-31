@@ -1018,7 +1018,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Delete JPEGs, Keep Raws",
                 ["Photo", "Stack"],
                 None,
-                "{ids?, reviewed?: [[jpegId, rawId]] (no other pair loses its JPEG)} — of each RAW+JPEG pair (see stack.rawJpegPairs; stacked or not) with a photo among the targets, moves the JPEG or HEIF to Recently Deleted and keeps the raw; every other photo is left alone, and so is a pair whose raw shows only its embedded preview, was not checked by this version yet, or has a file that is missing, is no longer the one in the library or does not decode, as its JPEG may be the better picture. Redo is refused when that has become so. One undo step; no file is touched → {changed, kept: pairs left whole for that reason}. The raws are read before anything goes; in the app's window that is a background job (activity kind checkRaws, cancellable), and a control request is answered when it ends",
+                "{ids?, reviewed?: [[jpegId, rawId]] (no other pair loses its JPEG)} — of each RAW+JPEG pair (see stack.rawJpegPairs; stacked or not) with a photo among the targets, moves the JPEG or HEIF to Recently Deleted and keeps the raw; every other photo is left alone, and so is a pair whose raw shows only its embedded preview, was not checked by this version yet, or has a file that is missing, is no longer the one in the library or does not decode, as its JPEG may be the better picture, and a pair whose JPEG has edits or saved versions of its own. Redo is refused when a raw can't stand in any more. One undo step; no file is touched → {changed, kept: pairs left whole for one of those reasons, notChecked?: pairs left whole because the time ran out before their raw was read (a session without the app's window reads for 60 s in all, and any session stops at a disk that gives nothing; run the command again to go on; Redo is refused then too)}. The raws are read before anything goes; in the app's window that is a background job (activity kind checkRaws, cancellable), and a control request is answered when it ends",
                 has_selection,
                 |s, p| {
                     let before = s.visible_cloned();
@@ -1030,7 +1030,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         ),
                         None => None,
                     };
-                    let (delete, kept) = s.pair_jpegs(p, reviewed.as_deref())?;
+                    let (delete, kept, not_checked) = s.pair_jpegs(p, reviewed.as_deref())?;
                     let jpegs: Vec<PhotoId> = delete.iter().map(|pair| pair.jpeg).collect();
                     let n = mark_deleted(s, &jpegs, crate::KEEP_RAWS_LABEL)?;
                     if n > 0 {
@@ -1049,7 +1049,11 @@ pub fn specs() -> Vec<CommandSpec> {
                         s.selection.ids.retain(|id| seen.insert(*id));
                         select_after_deletion(s, &before);
                     }
-                    Ok(json!({"changed": n, "kept": kept}))
+                    let mut out = json!({"changed": n, "kept": kept});
+                    if not_checked > 0 {
+                        out["notChecked"] = json!(not_checked);
+                    }
+                    Ok(out)
                 }
             )
         },

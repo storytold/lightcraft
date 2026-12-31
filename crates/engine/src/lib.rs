@@ -4550,19 +4550,20 @@ impl Session {
             && (self.source != LibrarySource::Missing || cmd::missing::is_missing(&self.catalog, &self.media.availability, id))
     }
 
-    /// What Delete JPEGs, Keep Raws takes of `p`'s targets ([`Self::targets`]): the pairs whose JPEG goes, and how many are
-    /// left whole because the JPEG may be the better picture of the two, or the only one that opens. `reviewed`: the pairs
-    /// (JPEG, raw) a question was about; no other goes.
-    pub fn pair_jpegs(&self, p: &Value, reviewed: Option<&[(PhotoId, PhotoId)]>) -> Result<(Vec<KeptRaw>, usize)> {
+    /// What Delete JPEGs, Keep Raws takes of `p`'s targets ([`Self::targets`]): the pairs whose JPEG goes, how many are
+    /// left whole because the JPEG may be the better picture of the two, or the only one that opens or has edits, and how
+    /// many because there was no time to check the raw. `reviewed`: the pairs (JPEG, raw) a question was about; no other
+    /// goes.
+    pub fn pair_jpegs(&self, p: &Value, reviewed: Option<&[(PhotoId, PhotoId)]>) -> Result<(Vec<KeptRaw>, usize, usize)> {
         let (mut can, mut kept) = self.kept_raw_candidates(&self.targets(p)?);
         let n = can.len();
         if let Some(reviewed) = reviewed {
             let reviewed: std::collections::HashSet<_> = reviewed.iter().copied().collect();
             can.retain(|k| reviewed.contains(&(k.jpeg, k.raw)));
         }
-        let can = self.verify_kept_raws(can);
-        kept += n - can.len();
-        Ok((can, kept))
+        let (can, not_checked) = self.verify_kept_raws(can);
+        kept += n - can.len() - not_checked;
+        Ok((can, kept, not_checked))
     }
 
     /// The pairs a question about Delete JPEGs, Keep Raws lists for `p`'s targets, by what the library knows: the files are
@@ -4585,10 +4586,15 @@ impl Session {
         removed(op, &mut ids);
         let still = KeptRaw::still_in_library(self, reviewed);
         let kept: Vec<KeptRaw> = ids.iter().filter_map(|id| still.get(id).copied().cloned()).collect();
-        if kept.len() == ids.len() && self.verify_kept_raws(kept.clone()).len() == ids.len() {
+        let (stand_in, not_checked) = if kept.len() == ids.len() { self.verify_kept_raws(kept.clone()) } else { (Vec::new(), 0) };
+        if stand_in.len() == ids.len() {
             // (for the files of a step that goes to the Trash: the records are gone by then)
             let file = |id| self.catalog.photo(id).and_then(|p| p.library_file());
             Ok(kept.into_iter().filter_map(|k| Some((file(k.jpeg)?.into(), k))).collect())
+        } else if stand_in.len() + not_checked == ids.len() {
+            // (every raw that was read is sound. Redo is all or nothing, so it would run out of time again)
+            let why = "not redone: some raws were not checked before the time ran out, so the JPEGs stay. Run Delete JPEGs, Keep Raws again instead";
+            Err(EngineError::Other(why.into()))
         } else {
             Err(EngineError::Other("not redone: a JPEG's raw cannot be opened or has changed, so the JPEG stays".into()))
         }

@@ -134,7 +134,9 @@ fn file_of(s: &Session, id: PhotoId) -> Option<&str> {
 }
 
 /// Why a JPEG whose raw was to be kept stays.
-const RAW_GONE: &str = "its raw cannot be opened or has changed, so the JPEG was kept";
+const RAW_GONE: &str = "its raw cannot be opened or has changed, or the JPEG has edits, so the JPEG was kept";
+/// Why one stays whose raw the reading ahead did not come to.
+const RAW_NOT_CHECKED: &str = "its raw was not checked before the time ran out, so the JPEG was kept";
 
 /// The selection for one Move Files to Trash, before the folders are surveyed.
 pub struct TrashPlan {
@@ -730,7 +732,7 @@ impl TrashPlan {
                         w.stopped += 1;
                         w.stay(p);
                     } else {
-                        w.fail(p, RAW_GONE.into());
+                        w.fail(p, if raw.as_ref().is_some_and(KeptRaw::not_checked) { RAW_NOT_CHECKED } else { RAW_GONE }.into());
                     }
                 }
                 _ => w.one(p),
