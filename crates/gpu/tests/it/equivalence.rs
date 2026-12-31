@@ -1823,6 +1823,11 @@ fn default_tone_matches() {
     let mut h = v18();
     h.hdr.enabled = true;
     check("V18 default curve, HDR", &src, &plain, &h, &req);
+    // process V49 adds an offset measured later
+    let later = SourceInfo { default_tone_later: 0.35, ..plain };
+    let mut v49 = DevelopSettings { process: Process::V49.version(), ..Default::default() };
+    v49.color.vibrance = 60.0;
+    check("V49 default curve, later offset, Vibrance", &src, &later, &v49, &req);
 }
 
 /// Process V41's Vibrance on a raw (`vibrance_stage`): the GPU applies it to the scene's light before the tone map as the

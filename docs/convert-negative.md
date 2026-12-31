@@ -81,6 +81,9 @@ The **Film negative** box switches the conversion off and on again without losin
 the section's eye (`develop.sectionEnabled` with `negative`); resetting the section switches the whole
 conversion off.
 
+The panel's sliders belong to the conversion; Vibrance and other adjustments are in the Edit panel. On a
+converted photo, Edit says so near its top, and **Conversion Settings** there opens this panel again.
+
 To convert a roll, select its frames and choose **Photo ▸ Convert Negative**: each frame is measured on its
 own scan and the conversion is one undo step. To give the frames one preset and the same sliders, convert one
 frame, then **Copy Edit Settings** and paste or sync to the rest. The conversion has two settings groups in the

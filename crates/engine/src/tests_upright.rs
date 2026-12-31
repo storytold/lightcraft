@@ -1785,6 +1785,94 @@ fn a_photo_edited_while_a_paced_folder_read_works_keeps_its_edit() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// #7445: a folder's read reloads a changed file for its virtual copies too. One edited after its file was read, while the
+/// rest of the folder still was, keeps the edit.
+#[test]
+fn a_virtual_copy_edited_while_its_folder_is_read_keeps_its_edit() {
+    let src = temp_dir("upright-folder-read-copy");
+    let mut s = Session::new().with_fs();
+    let packet = crop_packet(r#"crs:CropLeft="0.206655" crs:CropTop="0" crs:CropRight="1" crs:CropBottom="1" crs:CropAngle="0""#);
+    let ids = ["a", "b"].map(|name| import_jpeg(&mut s, &src, name, 6, Some(&packet)));
+    for id in ids {
+        let meta = lightcraft_catalog::Meta { camera: "Before".into(), ..s.catalog.photo(id).unwrap().meta.clone() };
+        s.catalog.apply(lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    }
+    let copies = s.execute("photo.virtualCopy", &json!({"ids": ids.map(|id| id.0)})).unwrap()["ids"].clone();
+    let copies: Vec<_> = copies.as_array().unwrap().iter().map(|id| lightcraft_catalog::PhotoId(id.as_u64().unwrap())).collect();
+    let imported: Vec<_> = copies.iter().map(|id| s.catalog.photo(*id).unwrap().content_hash.clone()).collect();
+    // another app wrote another camera's name into the files, which the copies take too
+    let camera = lightcraft_meta::Metadata { model: Some("Corrected".into()), ..Default::default() };
+    let exif = lightcraft_meta::write_exif(&camera);
+    for (name, blue) in [("a", 91), ("b", 92)] {
+        let image = lightcraft_raster::Rgba8::from_fn(60, 40, |x, y| [x as u8 * 4, y as u8 * 6, blue, 255]);
+        let meta = lightcraft_codecs::EncodeMeta { exif: Some(&exif), ..Default::default() };
+        let image = lightcraft_codecs::EncodeImage::rgba8(&image);
+        let bytes = lightcraft_codecs::encode_jpeg(&image, 90, lightcraft_codecs::ChromaSubsampling::S444, &meta).unwrap();
+        std::fs::write(src.join(format!("{name}.jpg")), bytes).unwrap();
+    }
+    s.execute("folder.readMetadata", &json!({"path": src.to_string_lossy(), "background": true})).unwrap();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut titled = false;
+    let r = loop {
+        let r = s.execute("folder.metadataPump", &json!({"budgetMs": 0})).unwrap();
+        if r["running"] == false {
+            break r["result"].clone();
+        }
+        if r["done"] == 1 && !titled {
+            s.execute("photo.setMeta", &json!({"ids": [copies[0].0, copies[1].0], "title": "Proof print"})).unwrap();
+            titled = true;
+        }
+        assert!(std::time::Instant::now() < until, "the read never ended: {r}");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    assert!(titled, "both photos were read in one pump: {r}");
+    assert_eq!((r["read"].as_array().map(Vec::len), r["failed"].as_array().map(Vec::len)), (Some(2), Some(0)), "{r}");
+    for (copy, imported) in copies.iter().zip(&imported) {
+        let now = s.catalog.photo(*copy).unwrap();
+        assert_ne!(now.content_hash, *imported, "the changed file was not reloaded for the copy");
+        assert_eq!((now.meta.camera.as_str(), now.meta.title.as_str()), ("Corrected", "Proof print"));
+    }
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A folder's read keeps the text of a packet to its end only for a file that has changed, which has it parsed again, and
+/// none of the XMP a full probe found in a file: the padded packets of a large folder would fill the memory.
+#[test]
+fn a_folder_read_keeps_only_the_packets_it_parses_again() {
+    let src = temp_dir("upright-folder-read-padding");
+    let mut s = Session::new().with_fs();
+    let ids = ["a", "b", "cropped", "changed"].map(|name| import_jpeg(&mut s, &src, name, 6, None));
+    // a copy of a photo doesn't make its packet needed
+    s.execute("photo.virtualCopy", &json!({"ids": [ids[0].0]})).unwrap();
+    let rated = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+      <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="4"/>
+    </rdf:RDF></x:xmpmeta>"#;
+    for name in ["a", "b"] {
+        std::fs::write(src.join(format!("{name}.xmp")), format!("{rated}{}", " ".repeat(64 * 1024))).unwrap();
+    }
+    let crop = crop_packet(r#"crs:CropLeft="0.2" crs:CropTop="0" crs:CropRight="1" crs:CropBottom="1" crs:CropAngle="0""#);
+    for name in ["cropped", "changed"] {
+        std::fs::write(src.join(format!("{name}.xmp")), &crop).unwrap();
+    }
+    write_jpeg_seeded(&src.join("changed.jpg"), 90, 60, 6, 7);
+    // a raw whose crop is in its embedded XMP: its full probe finds that text in the file
+    let raw = src.join("embedded.NEF");
+    write_embedded_raw(&raw, &format!("{crop}{}", " ".repeat(64 * 1024)));
+    s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+    let embedded = s.catalog.photos().find(|p| p.file_name == "embedded.NEF").unwrap().id;
+    // (as in a library just opened: a crop has its file read in full, changed or not)
+    s.decoded_orientations.lock().unwrap().clear();
+    let folder = src.to_string_lossy().to_string();
+    let mut job = crate::cmd::folder_metadata::FolderMetadataJob::plan(&s, crate::cmd::folder_metadata::Direction::Read, &folder).unwrap();
+    while job.step(&mut s) {}
+    assert_eq!(job.texts_kept(), [ids[3]]);
+    let r = s.execute_fn("test.finish", |s| job.finish(s)).unwrap();
+    assert_eq!(r["read"].as_array().map(Vec::len), Some(5), "{r}");
+    assert!(ids[..2].iter().all(|id| s.catalog.photo(*id).unwrap().rating == 4), "{r}");
+    assert!([ids[2], ids[3], embedded].iter().all(|id| !dev(&s, *id).crop.geometry.is_identity()), "{r}");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 /// A raw container shown by its embedded 48 × 32 JPEG, with `xmp` embedded in it (TIFF tag 700): no sidecar beside it,
 /// so a read of its packet reads the whole file.
 fn write_embedded_raw(path: &Path, xmp: &str) {

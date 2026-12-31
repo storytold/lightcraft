@@ -2624,8 +2624,9 @@ impl Renderer {
 
     /// Take a finished scope measurement, and start measuring the newest scope frame when
     /// a drawn scope has no measurement of it yet and nothing else is being measured: one worker at a time, one plot
-    /// a run (the scope that has waited longest), which skips the frames that came while it worked. Whether a
-    /// measurement arrived.
+    /// a run (the scope that has waited longest), which skips the frames that came while it worked. A frame asked for
+    /// with the other Blending preview answer ([`Self::want_preview_state`]) is not measured: the next one replaces it.
+    /// Whether a measurement arrived.
     fn advance_scope_measurement(&mut self, ctx: &egui::Context) -> bool {
         let mut arrived = false;
         if let Some((measuring, done)) = &self.scope_measuring {
@@ -2644,7 +2645,7 @@ impl Renderer {
         if self.measure_scopes.is_empty() && !self.measure_lab {
             return arrived;
         }
-        let Some(frame) = self.scope_frame.as_ref() else { return arrived };
+        let Some(frame) = self.scope_frame.as_ref().filter(|f| !self.preview_superseded(Slot::Scopes, f.key)) else { return arrived };
         // (what this frame still lacks, leaving out what failed on it: an older frame's plot is shown meanwhile)
         let key = self.scope_key(frame);
         let current = |m: &ScopeMeasurement| m.photo == frame.photo && m.key == key;
@@ -2696,17 +2697,24 @@ impl Renderer {
     /// the other answer: pressing or releasing Alt must not show the old colours again until the new render
     /// arrives. Past [`PREVIEW_ASKS_KEPT`] keys the oldest one whose job is over is forgotten first (one whose job
     /// came back or was replaced while it waited), so a job still running keeps its answer however many keys come
-    /// after it. The answer of what the slot shows (its texture, or the stored HDR histogram) is never forgotten
-    /// while it is shown. A stored HDR histogram of the other answer is dropped.
+    /// after it. The answer of what the slot shows (its texture, the stored HDR histogram or the scopes' frame) is
+    /// never forgotten while it is shown. A stored HDR histogram of the other answer is dropped, and so is the measurement being made
+    /// when the scopes' frame is of the other answer.
     pub fn want_preview_state(&mut self, slot: Slot, key: Option<u64>, saturated: bool) {
         // (what is shown keeps its answer: the checks of the shown colours read it)
-        let live = if slot == Slot::HdrHistogram { self.live_hdr_histogram.as_ref().map(|l| l.1) } else { None };
+        let live = match slot {
+            Slot::HdrHistogram => self.live_hdr_histogram.as_ref().map(|l| l.1),
+            Slot::Scopes => self.scope_frame.as_ref().map(|f| f.key),
+            _ => None,
+        };
         let shown = self.textures.get(&slot).map(|t| t.key).or(live);
+        let replaces_another = self.pending.get(&slot).is_some_and(|(pending, _)| Some(*pending) != key);
         let asks = self.preview_asks.entry(slot).or_default();
         asks.saturated = saturated;
         if let Some(key) = key {
-            // (the key of what is shown is asked for again every frame, and no job comes of it: it stays done)
-            let done = Some(key) == shown && asks.keys.iter().any(|ask| ask.key == key && ask.done);
+            // (the key of what is shown is asked for again every frame, and no job comes of it: it stays done. One does
+            // while another key is awaited: [`Self::request_needed`])
+            let done = Some(key) == shown && !replaces_another && asks.keys.iter().any(|ask| ask.key == key && ask.done);
             asks.keys.retain(|ask| ask.key != key);
             if asks.keys.len() >= PREVIEW_ASKS_KEPT {
                 if let Some(at) = asks.keys.iter().position(|ask| ask.done && Some(ask.key) != shown) {
@@ -2719,6 +2727,13 @@ impl Renderer {
         }
         if slot == Slot::HdrHistogram && self.live_hdr_histogram.as_ref().is_some_and(|l| self.preview_superseded(slot, l.1)) {
             self.live_hdr_histogram = None;
+        }
+        if slot == Slot::Scopes
+            && self.scope_frame.as_ref().is_some_and(|f| self.preview_superseded(slot, f.key))
+            && let Some((key, _)) = &mut self.scope_measuring
+        {
+            // (the worker may be measuring that frame: what it brings must not replace the plot of the colours now wanted)
+            *key = None;
         }
     }
 
@@ -3700,6 +3715,73 @@ fn forgetting_scopes_waits_for_the_worker_and_discards_its_outcome() {
     assert!(!r.advance_scope_measurement(&ctx));
     assert!(!r.measuring_scopes());
     assert!(r.scope_measurement(Waveform).is_none());
+}
+
+#[test]
+fn a_plot_of_the_other_blending_preview_answer_does_not_replace_the_last_one() {
+    use crate::state::Scope::Waveform;
+    use lightcraft_engine::pipeline::OutputSpace::Srgb;
+
+    let photo = PhotoId(1);
+    let (normal, saturated) = (1, 2);
+    let image = Arc::new(lightcraft_raster::Rgba8 { width: 1, height: 1, data: vec![[255; 4]] });
+    let measure = |key| ScopeOutcome::measure(photo, key, ScopeRequest { plot: Some(Waveform), lab: false }, Srgb, None, &image);
+    let ctx = egui::Context::default();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut r = Renderer { measure_scopes: vec![Waveform], ..Default::default() };
+    r.want_preview_state(Slot::Scopes, Some(normal), false);
+    r.keep_scope_outcome(normal, measure(normal));
+    // Alt is pressed, and its frame is still being measured when Alt is released
+    r.want_preview_state(Slot::Scopes, Some(saturated), true);
+    r.scope_frame = Some(ScopeFrame { photo, key: saturated, space: Srgb, image: image.clone(), develop: Default::default(), upright: None });
+    r.scope_measuring = Some((Some(saturated), rx));
+    r.want_preview_states(false);
+    assert!(tx.send(measure(saturated)).is_ok());
+    assert!(!r.advance_scope_measurement(&ctx));
+    assert_eq!(r.scope_measurement(Waveform).map(|m| m.key), Some(normal), "the last plot stays");
+    assert!(!r.measuring_scopes(), "the frame of the other answer is not measured again");
+    // Alt is held again: the frame is wanted, so it is measured
+    r.want_preview_states(true);
+    r.advance_scope_measurement(&ctx);
+    assert!(r.measuring_scopes());
+
+    // the same while so many jobs still run that asking for one more forgets the answer of one that is over
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut r = Renderer { measure_scopes: vec![Waveform], ..Default::default() };
+    r.keep_scope_outcome(normal, measure(normal));
+    for running in 1..PREVIEW_ASKS_KEPT as u64 {
+        r.want_preview_state(Slot::Scopes, Some(saturated + running), false);
+    }
+    r.want_preview_state(Slot::Scopes, Some(saturated), true);
+    r.preview_ask_done(Slot::Scopes, saturated);
+    r.scope_frame = Some(ScopeFrame { photo, key: saturated, space: Srgb, image: image.clone(), develop: Default::default(), upright: None });
+    r.scope_measuring = Some((Some(saturated), rx));
+    r.want_preview_state(Slot::Scopes, Some(0), true);
+    r.want_preview_states(false);
+    assert!(tx.send(measure(saturated)).is_ok());
+    assert!(!r.advance_scope_measurement(&ctx));
+    assert_eq!(r.scope_measurement(Waveform).map(|m| m.key), Some(normal), "the last plot stays with a full history");
+}
+
+#[test]
+fn the_shown_frame_asked_for_again_while_another_is_awaited_keeps_its_preview_answer() {
+    let photo = PhotoId(1);
+    let (shown, awaited) = (1, 2);
+    let image = Arc::new(lightcraft_raster::Rgba8 { width: 1, height: 1, data: vec![[255; 4]] });
+    let space = lightcraft_engine::pipeline::OutputSpace::Srgb;
+    let mut r = Renderer::default();
+    r.want_preview_state(Slot::Scopes, Some(shown), true);
+    r.preview_ask_done(Slot::Scopes, shown);
+    r.scope_frame = Some(ScopeFrame { photo, key: shown, space, image, develop: Default::default(), upright: None });
+    r.pending.insert(Slot::Scopes, (awaited, 0));
+    assert!(r.request_needed(Slot::Scopes, shown, 0), "it is rendered again");
+    r.want_preview_state(Slot::Scopes, Some(shown), true);
+    r.scope_frame = None;
+    for later in 0..PREVIEW_ASKS_KEPT as u64 {
+        r.want_preview_state(Slot::Scopes, Some(awaited + later), true);
+    }
+    r.want_preview_states(false);
+    assert!(r.preview_superseded(Slot::Scopes, shown), "its render still runs");
 }
 
 #[test]

@@ -118,3 +118,62 @@ fn a_redo_refusal_that_nobody_waits_for_is_toasted() {
     let said = toast(&mut h);
     assert!(said.contains("Another library was opened"), "{said}");
 }
+
+/// A raw Convert to DNG leaves as it was is named with the reason, which the window would not show otherwise.
+#[test]
+fn a_photo_convert_to_dng_skips_is_named_with_the_reason() {
+    let dir = std::env::temp_dir().join(format!("lc-dng-skip-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (mut h, _, dng) = converted_and_undone(&dir);
+    h.app.ui.toast = None;
+    // a raw that can't be read stays a raw
+    let raw = dir.join("shot.nef");
+    let good = std::fs::read(&raw).unwrap();
+    std::fs::write(&raw, b"not a raw").unwrap();
+    let r = h.app.run("photo.convertToDng", json!({})).unwrap();
+    let why = r["skipped"][0][1].as_str().unwrap();
+    assert_eq!(h.app.ui.toast.take().map(|t| t.0), Some(format!("shot.nef: {why}")));
+    // converted, and then already a DNG: nothing to say
+    std::fs::write(&raw, good).unwrap();
+    let _ = std::fs::remove_file(&dng);
+    let r = h.app.run("photo.convertToDng", json!({})).unwrap();
+    assert_eq!(r["converted"].as_array().map(Vec::len), Some(1), "{r}");
+    let r = h.app.run("photo.convertToDng", json!({})).unwrap();
+    assert_eq!(r["skipped"][0][1], "already a DNG");
+    assert!(h.app.ui.toast.is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A batch of raws Convert to DNG left alone for different reasons names each reason, with the count of the photos it
+/// stands for, not only the first.
+#[test]
+fn convert_to_dng_names_every_reason_of_a_batch() {
+    let dir = std::env::temp_dir().join(format!("lc-dng-reasons-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (mut h, first, dng) = converted_and_undone(&dir);
+    let _ = std::fs::remove_file(&dng);
+    // two that can't be read, then two with the Infrared look on a virtual copy
+    std::fs::write(dir.join("shot.nef"), b"not a raw").unwrap();
+    let mut ids = vec![first.0];
+    for (n, bytes, copy) in [(1u64 << 20, b"not a raw".to_vec(), None), (902, bayer_raw(), Some(904)), (9, bayer_raw(), Some(1905))] {
+        let path = dir.join(format!("{n}.nef"));
+        std::fs::write(&path, bytes).unwrap();
+        let mut p = (**h.app.session.catalog.photo(first).unwrap()).clone();
+        (p.id, p.file_name, p.source) = (PhotoId(n), format!("{n}.nef"), Source::File { path: path.to_string_lossy().into_owned() });
+        h.app.session.catalog.apply(Op::AddPhoto { photo: Box::new(p.clone()) }).unwrap();
+        if let Some(id) = copy {
+            (p.id, p.copy_of, p.copy_name) = (PhotoId(id), Some(PhotoId(n)), Some(format!("Copy {n}")));
+            std::sync::Arc::make_mut(&mut p.develop).infrared = true;
+            h.app.session.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        }
+        ids.push(n);
+    }
+    let r = h.app.run("photo.convertToDng", json!({"ids": ids})).unwrap();
+    let why = |i: usize| r["skipped"][i][1].as_str().unwrap();
+    assert!(why(2).contains("Infrared") && why(3).contains("(photo 1905)"), "{r}");
+    let toast = h.app.ui.toast.take().unwrap().0;
+    assert_eq!(toast, format!("shot.nef: {} (+1)\n902.nef: {} (+1)", why(0), why(2)));
+    let _ = std::fs::remove_dir_all(&dir);
+}

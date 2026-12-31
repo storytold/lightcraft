@@ -41,7 +41,9 @@ pub(super) struct Transfer {
 pub(super) enum AsDng {
     /// Not asked for, or not a raw to convert.
     No,
-    Yes,
+    /// `offset`: its settings or import look use an exposure offset that only the camera's own files get. If the camera
+    /// has one, which the raw says when it is decoded, the raw is kept.
+    Yes { offset: bool },
     /// Asked for, but the photo's settings or its import look (Before) use the infrared look, which a DNG cannot hold:
     /// the raw is copied as it is.
     LosesInfrared,
@@ -49,13 +51,13 @@ pub(super) enum AsDng {
 
 impl AsDng {
     /// Whether the file of `info` becomes a DNG when that is `asked` for. `infrared`: the photo uses the infrared look.
-    pub(super) fn of(asked: bool, info: &ProbeInfo, infrared: impl FnOnce() -> bool) -> Self {
+    pub(super) fn of(asked: bool, info: &ProbeInfo, infrared: impl FnOnce() -> bool, offset: impl FnOnce() -> bool) -> Self {
         if !asked || info.kind != MediaKind::Raw || info.format.eq_ignore_ascii_case("DNG") {
             Self::No
         } else if infrared() {
             Self::LosesInfrared
         } else {
-            Self::Yes
+            Self::Yes { offset: offset() }
         }
     }
 }
@@ -184,7 +186,10 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
     let mut generated_dng = false;
     let mut raw_left = None;
     let mut not_converted = (dng == AsDng::LosesInfrared).then(|| "DNG cannot preserve the Infrared camera look".to_string());
-    let dng = dng == AsDng::Yes;
+    let (dng, offset) = match dng {
+        AsDng::Yes { offset } => (true, offset),
+        AsDng::No | AsDng::LosesInfrared => (false, false),
+    };
     let copied = matches!(how, How::Copy { .. });
     let mut stored = match how {
         How::Place { name, owns_stem } => match crate::import_move::place(Path::new(&path), &dir, &name, owns_stem) {
@@ -221,7 +226,7 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
         let weight = usize::try_from(info.file_size).unwrap_or(usize::MAX).saturating_mul(6);
         let _permit = crate::memory::work_gate().acquire(weight);
         use crate::cmd::convert::CopyDngError;
-        match crate::cmd::convert::write_dng_with(file_bytes, &stored, info.content_hash.as_deref()) {
+        match crate::cmd::convert::write_dng_with(file_bytes, &stored, info.content_hash.as_deref(), offset) {
             Ok((dng, output, file)) => {
                 // The DNG is published and verified: the photo is imported with it. The raw copy goes
                 // only while it is still the file we wrote; one that stays is reported, not failed.
