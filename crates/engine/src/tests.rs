@@ -19,6 +19,7 @@ mod constrain_crop;
 mod crop_angle;
 mod crop_aspect;
 mod crop_aspects;
+mod crop_wrong_size;
 mod cube_browser_bench;
 mod cube_profiles;
 mod custom_order;

@@ -2238,6 +2238,7 @@ impl Session {
             cache_generation: self.media.rendered.generation(),
             profiles: None,
             source_key: None,
+            last_read: 0,
             photo: id,
             level,
             source,
@@ -2260,6 +2261,7 @@ impl Session {
             curve_input: None,
             cache_only: None,
             source_edge: None,
+            shapes: Default::default(),
         };
         let embedded = match (&self.media.preview_loader, c.kind) {
             (Some(l), MediaKind::Raw) => Some((c.path.clone(), l.clone(), edge)),
@@ -2278,6 +2280,7 @@ impl Session {
             small: Some(Box::new(small)),
             cache_only: None,
             tone_reference: None,
+            shapes: Default::default(),
         })
     }
 

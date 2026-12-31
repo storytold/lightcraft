@@ -271,8 +271,8 @@ impl crate::Session {
         let camera_decoder = camera_interpretation(&p, &settings);
         let original_keys = OriginalKeys {
             cache: thumb_bucket.filter(|_| smart_wb != 0).map(|b| thumb_key(b, decoder)),
-            view: None,
             embedded: thumb_bucket.filter(|_| camera_decoder != decoder).map(|b| thumb_key(b, camera_decoder)),
+            ..OriginalKeys::default()
         };
         // an online-only original is never read for a thumbnail: that would download it, and a grid scrolled through
         // a synced library would download it photo by photo (Build Previews still renders it). Whether it is one is
@@ -290,6 +290,7 @@ impl crate::Session {
             cache_generation: self.media.rendered.generation(),
             profiles: None,
             source_key: Some(source_key),
+            last_read: self.reload_tickets.last_read(&p),
             photo: id,
             level,
             source,
@@ -312,6 +313,7 @@ impl crate::Session {
             curve_input: None,
             cache_only,
             source_edge: None,
+            shapes: self.media.shape_watch(&p, self.reload_tickets.watch(&p)),
         })
     }
 
@@ -422,12 +424,13 @@ impl crate::Session {
             if denoise_salt == 0 { ck } else { Hasher128::new().u64(ck.0 as u64).u64((ck.0 >> 64) as u64).str("denoise").u64(denoise_salt).finish() }
         };
         let ck = denoised(Self::with_smart_wb(base, smart_wb));
-        let original_keys = OriginalKeys { cache: (smart_wb != 0).then(|| denoised(base)), view: None, embedded: None };
+        let original_keys = OriginalKeys { cache: (smart_wb != 0).then(|| denoised(base)), ..OriginalKeys::default() };
         Some(RenderJob {
             request_id: 0,
             cache_generation: self.media.rendered.generation(),
             profiles: None,
             source_key: Some(super::quick::source_identity(&p, &settings)),
+            last_read: self.reload_tickets.last_read(&p),
             photo: id,
             level,
             source,
@@ -450,6 +453,7 @@ impl crate::Session {
             curve_input: None,
             cache_only: None,
             source_edge: None,
+            shapes: self.media.shape_watch(&p, self.reload_tickets.watch(&p)),
         })
     }
 
@@ -496,7 +500,7 @@ impl crate::Session {
         );
         let smart_wb = self.source_wb_key(&p, Some(&source));
         let ck = Self::with_smart_wb(base, smart_wb);
-        let original_keys = OriginalKeys { cache: (smart_wb != 0).then_some(base), view: None, embedded: None };
+        let original_keys = OriginalKeys { cache: (smart_wb != 0).then_some(base), ..OriginalKeys::default() };
         // (a raw's embedded preview has no correction: a corrected tile is rendered)
         let preview_cut = if ai_defringe.is_some() { None } else { self.face_preview_cut(&p, rect, edge, needed as usize) };
         Some(RenderJob {
@@ -504,6 +508,7 @@ impl crate::Session {
             cache_generation: self.media.rendered.generation(),
             profiles: None,
             source_key: Some(super::quick::source_identity(&p, &settings)),
+            last_read: self.reload_tickets.last_read(&p),
             photo: id,
             level,
             source,
@@ -526,6 +531,7 @@ impl crate::Session {
             curve_input: None,
             cache_only: None,
             source_edge: None,
+            shapes: self.media.shape_watch(&p, self.reload_tickets.watch(&p)),
         })
     }
 
@@ -621,6 +627,7 @@ impl crate::Session {
         let (key, original) = self.view_keys_for(p, apply_crop, Some(&job.source));
         job.view_cache = Some((self.media.rendered.clone(), key));
         job.original_keys.view = original;
+        job.original_keys.views_outdated = self.media.decoded_shape_differs(p);
         Some(job)
     }
 
@@ -736,7 +743,10 @@ impl crate::Session {
         // (the thumbnail job itself starts with the cached thumbnail, after the sharper embedded preview)
         let profile_salt = self.media.camera_profile_salt(&p, &p.develop.profile.id);
         let (salted, original) = self.view_keys(&p, apply_crop);
-        let cached = original.into_iter().chain([salted]).map(|k| (self.media.rendered.clone(), k)).collect();
+        // (a view of the file that was there before is not the photo)
+        let views = (!self.media.decoded_shape_differs(&p)).then_some((salted, original));
+        let cached =
+            views.into_iter().flat_map(|(salted, original)| original.into_iter().chain([salted])).map(|k| (self.media.rendered.clone(), k)).collect();
         // (the photo too: a virtual copy shares the file and, unedited, the settings)
         let h = Hasher128::new()
             .str(&content_key(&p))
@@ -765,6 +775,7 @@ impl crate::Session {
             small,
             cache_only: None,
             tone_reference: None,
+            shapes: self.media.shape_watch(&p, self.reload_tickets.watch(&p)),
         })
     }
 
@@ -812,6 +823,7 @@ impl crate::Session {
             small: None,
             cache_only: None,
             tone_reference,
+            shapes: Default::default(),
         })
     }
 
@@ -858,14 +870,101 @@ impl crate::Session {
                 _ => None,
             }),
             tone_reference: None,
+            shapes: job.shapes.clone(),
         })
     }
 
     /// Accept a finished job's loaded source into the cache. What the decode learnt about the file that the catalog
     /// has wrong is corrected too ([`Self::learn_as_shot_wb`]).
     pub fn accept(&mut self, r: &RenderResult) {
+        if let Some(shape) = r.decoded {
+            self.learn_shape(r.photo, r.source_key, r.last_read, shape);
+        }
         if let Some(info) = self.cache_source(r) {
             self.learn_as_shot_wb(r.photo, info);
+        }
+        // (also after a render from a picture in memory: it may be of other settings than the one that found the difference)
+        self.drop_outdated_views(r.photo);
+    }
+
+    /// Photo `id`'s original decoded to `shape`, on a worker whose job had `source_key` and `last_read`. (A decode of the
+    /// file as it was before a reload says nothing about the photo now.)
+    fn learn_shape(&mut self, id: PhotoId, source_key: Option<Hash128>, last_read: u64, shape: super::DecodedShape) {
+        let Some(p) = self.catalog.photo(id) else { return };
+        if source_key == Some(super::quick::source_identity(p, &p.develop)) && last_read == self.reload_tickets.last_read(p) {
+            let known = self.media.decoded_shape_differs(p);
+            self.media.learn_shape(id, shape);
+            if !known {
+                self.tell_same_file(id, shape);
+            }
+        }
+    }
+
+    /// Photo `id`'s original just decoded to `shape`. When that shows that its file is another than the catalog has, it is
+    /// so for every other photo of that file, a virtual copy say: their crops warn too, and no view of the earlier file is
+    /// shown for them, or kept by a render under way. (This looks through the whole catalog: only for a photo that wasn't
+    /// known to differ before.)
+    fn tell_same_file(&mut self, id: PhotoId, shape: super::DecodedShape) {
+        let Some(p) = self.catalog.photo(id).filter(|p| self.media.decoded_shape_differs(p)) else { return };
+        let others: Vec<PhotoId> = self.catalog.photos().filter(|o| o.id != id && o.source == p.source).map(|o| o.id).collect();
+        for other in &others {
+            self.media.learn_shape(*other, shape);
+        }
+        for other in others {
+            self.drop_outdated_views(other);
+        }
+    }
+
+    /// [`super::MediaCache::insert_source`], after which the other photos of the file know what the decode showed
+    /// ([`Self::tell_same_file`]). The views kept of photo `id`'s earlier file go here too: a command that decodes the file
+    /// may be the last to look at it in this session.
+    fn insert_source(&mut self, id: PhotoId, level: SourceLevel, src: super::source::DecodedSource) -> bool {
+        let known = self.catalog.photo(id).is_some_and(|p| self.media.decoded_shape_differs(p));
+        let shape = src.shape().filter(|_| !known);
+        let kept = self.media.insert_source(id, level, src);
+        if let Some(shape) = shape.filter(|_| kept) {
+            self.tell_same_file(id, shape);
+        }
+        self.drop_outdated_views(id);
+        kept
+    }
+
+    /// Learn the shapes that preview builds decoded since the last call, as [`Self::accept`] does a render's: a photo that
+    /// a build lists as `wrongSize` then says so everywhere, and none of its older views is shown.
+    pub(crate) fn learn_built_shapes(&mut self) {
+        let found = std::mem::take(&mut *self.media.built_shapes.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        for (id, source_key, last_read, shape) in &found {
+            self.learn_shape(*id, *source_key, *last_read, *shape);
+        }
+        for (id, ..) in found {
+            self.drop_outdated_views(id);
+        }
+    }
+
+    /// The photos with the content the catalog has for `p`, `p` too: with the same settings, they share their views.
+    fn of_same_content<'a>(&'a self, p: &Photo) -> impl Iterator<Item = &'a Photo> + 'a {
+        let content = content_key(p);
+        self.catalog.photos().map(|o| &**o).filter(move |o| content_key(o) == content)
+    }
+
+    /// Whether what is kept of photo `p`'s file, as the catalog has it, is another photo's too: one with the same content
+    /// in a file of its own, not known to be another by now. That photo may be offline and have nothing else to show.
+    fn views_shared(&self, p: &Photo) -> bool {
+        self.of_same_content(p).any(|o| o.source != p.source && !self.media.decoded_shape_differs(o))
+    }
+
+    /// Drop the views kept of photo `id` as it is edited now when its file turned out to be another than they were made
+    /// from: a thumbnail may be what finds it, and a later session would show them until it decodes the file. While
+    /// another photo needs them ([`Self::views_shared`]) they stay, and only photo `id` doesn't show them; once the last
+    /// of those photos turns out to have another file too, the views of all of them go.
+    fn drop_outdated_views(&self, id: PhotoId) {
+        let Some(p) = self.catalog.photo(id).filter(|p| self.media.decoded_shape_differs(p) && !self.views_shared(p)) else { return };
+        let cache = &self.media.rendered;
+        for outdated in self.of_same_content(p).filter(|o| self.media.decoded_shape_differs(o)) {
+            self.media.drop_earlier(outdated.id);
+            for (own, original) in [true, false].map(|apply_crop| self.view_keys(outdated, apply_crop)) {
+                original.into_iter().chain([own]).for_each(|key| cache.remove_at(cache.generation(), key));
+            }
         }
     }
 
@@ -888,7 +987,9 @@ impl crate::Session {
         if !src.fits_profiles(crate::camera_profiles::profiles_key()) {
             return None;
         }
-        if src.infrared != uses_infrared(p, &p.develop) || r.source_key.is_some_and(|key| super::quick::source_identity(p, &p.develop) != key) {
+        // (a file put back as the catalog has it keeps the identity, but not what was decoded of the one in its place)
+        let outdated = |key: Hash128| super::quick::source_identity(p, &p.develop) != key || self.reload_tickets.last_read(p) != r.last_read;
+        if src.infrared != uses_infrared(p, &p.develop) || r.source_key.is_some_and(outdated) {
             return None;
         }
         self.keep_source(r.photo, r.level, src.clone()).then_some(())?;
@@ -903,7 +1004,7 @@ impl crate::Session {
         if src.denoised.as_ref().map(|t| &t.product_key) != self.media.denoise.spec(id).map(|s| &s.key) {
             return false;
         }
-        self.media.insert_source(id, level, src)
+        self.insert_source(id, level, src)
     }
 
     /// What photo `p` renders `src` against, as its decoder saw it.
@@ -944,7 +1045,7 @@ impl crate::Session {
         let teaches = src.file_facts().is_some_and(|info| self.as_shot_wb_to_learn(id, info).is_some());
         let taught = src.file_facts().cloned().filter(|_| learn);
         // (what the cache refuses, the camera profiles changed since the check, teaches the catalog nothing)
-        let kept = (learn || !teaches) && self.media.insert_source(id, SourceLevel::Preview, src);
+        let kept = (learn || !teaches) && self.insert_source(id, SourceLevel::Preview, src);
         if kept && let Some(info) = taught {
             self.learn_as_shot_wb(id, &info);
         }
@@ -972,6 +1073,7 @@ impl crate::Session {
         let p = self.catalog.photo(id)?;
         Some(WbSourceKey {
             identity: super::quick::source_identity(p, &p.develop),
+            last_read: self.reload_tickets.last_read(p),
             hot_pixels: p.develop.removes_hot_pixels(),
             hot_limit: crate::files::hot_pixel_key(&p.develop),
             lens: super::cache::chosen_lens(p),
@@ -1150,6 +1252,15 @@ impl crate::Session {
         crate::camera_looks::missing(&p.develop, &info, from_proxy)
     }
 
+    /// Whether photo `id`'s file decoded to another shape than the catalog's size gives it: another picture took the
+    /// file's place, or the size was read wrong at import. Crops are worked out from the catalog's size, so a 3:2 crop
+    /// comes out as a strip (issue #7049); Reload from Disk reads the size again. `false` until the file is decoded, and
+    /// for a preview-only raw, whose embedded preview may be trimmed.
+    pub fn stored_shape_is_wrong(&self, id: PhotoId) -> bool {
+        let Some(p) = self.catalog.photo(id).filter(|p| p.preview_only.is_none()) else { return false };
+        self.media.decoded_shape_differs(p)
+    }
+
     /// Prefer decoder facts to header-only metadata for pixel-statistics commands.
     pub fn source_info(&self, id: PhotoId) -> SourceInfo {
         self.catalog.photo(id).map_or_else(SourceInfo::default, |p| self.source_info_of(p))
@@ -1193,7 +1304,7 @@ impl crate::Session {
         let facts = r.file_facts().cloned();
         // (refused when the profiles changed since the check: the caller asks for the photo's facts next, and would
         // pair these pixels with the header's)
-        if !self.media.insert_source(id, level, r) {
+        if !self.insert_source(id, level, r) {
             return Err(PROFILES_CHANGED.into());
         }
         if let Some(info) = facts {
@@ -1235,7 +1346,7 @@ impl crate::Session {
                         None => photo.as_deref().map(|p| self.source_info_of(p)).unwrap_or_default(),
                     };
                     // (what the cache refuses, the camera profiles changed since the check, teaches the catalog nothing)
-                    let kept = !stores || self.media.insert_source(id, level, r);
+                    let kept = !stores || self.insert_source(id, level, r);
                     if kept && let Some(info) = taught {
                         self.learn_as_shot_wb(id, &info);
                     }
