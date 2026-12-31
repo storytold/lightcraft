@@ -182,8 +182,10 @@ fn layout_of(cfa: &lightcraft_raw::Cfa) -> Option<Layout> {
 
 /// Whether a colour filter is X-Trans, which the built-in denoiser cleans on the mosaic itself.
 pub(crate) fn is_xtrans(cfa: &lightcraft_raw::Cfa) -> bool {
-    let greens = cfa.pattern.iter().filter(|&&c| c == 1).count();
-    (cfa.width, cfa.height, greens) == (6, 6, 20)
+    let xtrans = lightcraft_raw::Cfa::xtrans();
+    // the same layout, starting at any of its photosites
+    let from = |dx: usize, dy: usize| (0..36).all(|i| cfa.color_at(i % 6, i / 6) == xtrans.color_at(i % 6 + dx, i / 6 + dy));
+    (cfa.width, cfa.height, cfa.pattern.len()) == (6, 6, 36) && (0..36).any(|i| from(i % 6, i / 6))
 }
 
 /// The denoised camera RGB of an X-Trans raw: its mosaic cleaned by the built-in denoiser, then demosaiced as the plain
@@ -205,8 +207,9 @@ fn denoise_xtrans(raw: lightcraft_raw::RawImage, threads: usize, ctl: &Control) 
         .build()
         .map_err(|e| failed(format!("could not start the worker threads: {e}")))?;
     pool.install(|| {
-        let noise =
-            xtrans::measure_noise(&n.data, n.width, n.height, &pattern).ok_or_else(|| failed("the photo's noise could not be measured".into()))?;
+        // (a photo that is clipped nearly all over, or tiny: there is nothing to go by, and an export goes on without)
+        let noise = xtrans::measure_noise(&n.data, n.width, n.height, &pattern)
+            .ok_or_else(|| MakeError::Unsupported("the photo has too little unclipped picture to measure its noise".into()))?;
         n.data = xtrans::denoise(&n.data, n.width, n.height, &pattern, noise, &xtrans::Params::default(), ctl)?;
         let gains = [wb[0] / wb[1], 1.0, wb[2] / wb[1]];
         for (y, row) in n.data.chunks_exact_mut(n.width.max(1)).enumerate() {

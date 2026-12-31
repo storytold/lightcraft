@@ -38,7 +38,7 @@ pub struct Params {
     pub tau2: f32,
     /// The first pass's threshold, in noise deviations.
     pub lambda: f32,
-    /// The noise deviation as the filter takes it (1 = as measured).
+    /// The noise deviation as the filter takes it (1 = as measured), above 0.
     pub sigma: f32,
     /// Half the side of the window the colours' local means are levelled over before filtering (0 = not levelled).
     pub level: usize,
@@ -104,28 +104,36 @@ pub fn measure_noise(m: &[f32], w: usize, h: usize, p: &Pattern) -> Option<(f32,
     }
     let per = quads.len() * (SIDE / PERIOD) * (SIDE / PERIOD);
     let at = |x: usize, y: usize| m.get(y * w + x).copied().unwrap_or(0.0);
-    let blocks: Vec<(f32, f32)> = (0..(h - 1) / SIDE)
-        .into_par_iter()
-        .flat_map_iter(|by| {
+    // the blocks' mean and variance, from their clusters below `limit`, of which at least `least` are left
+    let measure = |limit: f32, least: usize| -> Vec<(f32, f32)> {
+        let row = |by: usize| {
             let quads = &quads;
             (0..(w - 1) / SIDE).filter_map(move |bx| {
-                let (mut sum, mut sq, mut top) = (0f64, 0f64, f32::MIN);
+                let (mut sum, mut sq, mut found) = (0f64, 0f64, 0usize);
                 for cy in (0..SIDE).step_by(PERIOD) {
                     for cx in (0..SIDE).step_by(PERIOD) {
                         for &(qx, qy) in quads {
                             let (x, y) = (bx * SIDE + cx + qx, by * SIDE + cy + qy);
                             let (a, b, c, d) = (at(x, y), at(x + 1, y), at(x, y + 1), at(x + 1, y + 1));
-                            sum += f64::from(a + b + c + d);
-                            sq += f64::from((a - b - c + d) * (a - b - c + d));
-                            top = top.max(a.max(b).max(c).max(d));
+                            if a.max(b).max(c).max(d) < limit {
+                                sum += f64::from(a + b + c + d);
+                                sq += f64::from((a - b - c + d) * (a - b - c + d));
+                                found += 1;
+                            }
                         }
                     }
                 }
-                let (mean, var) = ((sum / (4 * per) as f64) as f32, (sq / (4 * per) as f64) as f32);
-                (top < 0.9 && mean.is_finite() && var.is_finite()).then_some((mean, var))
+                let (mean, var) = ((sum / (4 * found) as f64) as f32, (sq / (4 * found) as f64) as f32);
+                (found >= least && mean.is_finite() && var.is_finite()).then_some((mean, var))
             })
-        })
-        .collect();
+        };
+        (0..(h - 1) / SIDE).into_par_iter().flat_map_iter(row).collect()
+    };
+    let mut blocks = measure(0.9, per);
+    if blocks.len() < 8 {
+        // bright nearly all over: whatever is not clipped has to do
+        blocks = measure(CLIPPED, per / 2);
+    }
     if blocks.len() < 8 {
         return None;
     }
@@ -140,6 +148,9 @@ pub fn denoise(m: &[f32], w: usize, h: usize, pattern: &Pattern, noise: (f32, f3
     let n = p.block.clamp(4, 16);
     if w.checked_mul(h) != Some(m.len()) || w < 4 * n || h < 4 * n {
         return Err(Error::Input("the mosaic is too small or not the size it says".into()));
+    }
+    if !(p.sigma > 0.0 && (p.sigma * p.sigma).is_normal()) {
+        return Err(Error::Input("the noise deviation must be above 0".into()));
     }
     let cancelled = || ctl.cancel.is_some_and(|c| c.load(Ordering::Relaxed));
     let st = Stabiliser::new(noise.0, noise.1);
@@ -693,6 +704,16 @@ mod tests {
         let small: Vec<f32> = noisy.as_chunks::<SIDE>().0.iter().take(96).flat_map(|r| r[..96].to_vec()).collect();
         let p = Params { search: 102, ..Params::default() };
         assert!(denoise(&small, 96, 96, &PATTERN, NOISE, &p, &Control::default()).is_ok());
+    }
+
+    /// Without a noise deviation the filter would divide nothing by nothing.
+    #[test]
+    fn a_noise_deviation_of_nothing_is_an_error() {
+        let black = vec![0.0; SIDE * SIDE];
+        for sigma in [0.0, 1e-30, f32::NAN] {
+            let p = Params { sigma, ..Params::default() };
+            assert!(matches!(denoise(&black, SIDE, SIDE, &PATTERN, (0.0, 1e-5), &p, &Control::default()), Err(Error::Input(_))), "{sigma}");
+        }
     }
 
     #[test]

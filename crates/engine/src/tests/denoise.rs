@@ -1704,6 +1704,11 @@ fn a_prepared_view_waits_for_the_denoise_index_after_reopening_and_builds_nothin
 
 /// A flat grey X-Trans DNG with noise.
 fn xtrans_dng(w: usize, h: usize) -> Vec<u8> {
+    six_by_six_dng(w, h, "X-Trans", 4000)
+}
+
+/// A flat DNG with noise (about ±150) round `level`, black at 256 and white at 16000.
+fn six_by_six_dng(w: usize, h: usize, cfa: &str, level: i32) -> Vec<u8> {
     let mut state = 7u32;
     let mut noise = move || {
         (0..4)
@@ -1713,8 +1718,8 @@ fn xtrans_dng(w: usize, h: usize) -> Vec<u8> {
             })
             .sum::<i32>()
     };
-    let data = (0..w * h).map(|_| (4000 + noise()) as u16).collect();
-    synthetic_dng_of(w, h, "X-Trans", data, None, Default::default())
+    let data = (0..w * h).map(|_| (level + noise()).min(16000) as u16).collect();
+    synthetic_dng_of(w, h, cfa, data, None, Default::default())
 }
 
 /// An X-Trans photo is denoised by the built-in denoiser through the same switch, cache and Amount as a Bayer one.
@@ -1737,6 +1742,46 @@ fn an_x_trans_photo_is_denoised_by_the_built_in_denoiser() {
     assert!(clean.1 < 0.5 * plain.1, "less noise: {plain:?} then {clean:?}");
     assert!((clean.0 - plain.0).abs() < 2.0, "the same brightness: {plain:?} then {clean:?}");
     let _ = std::fs::remove_dir_all(&x.dir);
+}
+
+/// The green spread of an export made with denoise off and on, without the queue having seen the photo.
+fn exported_spreads(tag: &str, dng: Vec<u8>) -> (f64, f64) {
+    let mut x = setup_with(tag, false, dng);
+    let id = photo(&x.s);
+    let o = ExportOptions::from_json(&json!({"format": "png", "bitDepth": 16, "width": 240, "height": 240}));
+    let spread = |s: &mut Session| {
+        let bytes = export_photo(s, id, &o, 1).unwrap().bytes;
+        let picture = lightcraft_codecs::decode(&bytes, lightcraft_codecs::DecodeOptions::fit(240, 240)).unwrap().to_working();
+        let v: Vec<f64> = picture.data.iter().map(|p| f64::from(p[1])).collect();
+        let mean = v.iter().sum::<f64>() / v.len() as f64;
+        (v.iter().map(|a| (a - mean).powi(2)).sum::<f64>() / v.len() as f64).sqrt()
+    };
+    let plain = spread(&mut x.s);
+    x.s.execute("denoise.toggle", &json!({"id": id.0, "enabled": true})).unwrap();
+    set_amount(&mut x.s, 100.0);
+    let clean = spread(&mut x.s);
+    let _ = std::fs::remove_dir_all(&x.dir);
+    (plain, clean)
+}
+
+/// A frame that is bright all over, but not clipped, still has noise to measure; a blown one has none, and is exported
+/// as it is instead of failing.
+#[test]
+fn an_x_trans_photo_that_is_bright_all_over_is_exported() {
+    let (plain, clean) = exported_spreads("xtrans-bright", six_by_six_dng(240, 240, "X-Trans", 14_750));
+    assert!(clean < 0.5 * plain, "less noise: {plain} then {clean}");
+    let (plain, clean) = exported_spreads("xtrans-blown", six_by_six_dng(240, 240, "X-Trans", 17_000));
+    assert_eq!(plain, clean);
+}
+
+/// Another 6 × 6 layout with X-Trans's 20 greens is not X-Trans: its export comes out without denoise, not as an error.
+#[test]
+fn only_the_x_trans_layout_is_taken_for_x_trans() {
+    let xtrans = lightcraft_raw::Cfa::xtrans();
+    assert!((0..36).all(|i| crate::denoise::is_xtrans(&xtrans.shifted(i % 6, i / 6))));
+    let other = "GGGGGRBGBGBGGRGRGRBGBGBGGRGRGRRGBGBG";
+    let (plain, clean) = exported_spreads("not-xtrans", six_by_six_dng(240, 240, other, 4000));
+    assert_eq!(plain, clean);
 }
 
 /// A model for Bayer sensors is never run on, or silently swapped for, an X-Trans photo: the reason says what to choose.
