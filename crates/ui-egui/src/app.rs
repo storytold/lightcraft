@@ -512,7 +512,7 @@ impl LightcraftApp {
         // of the same frame (a script, queued shortcuts) sees it (Close Panel, B, Done = the column stays hidden)
         self.ui.note_right();
         self.ui.note_grid();
-        crate::panels::compare::deselect_hidden(self);
+        let selected = crate::panels::compare::deselect_hidden(self);
         self.selection_changes();
         self.ui.cancel_stale_grading_pick(&self.session);
         // A script can move to another photo and back before a single frame is drawn.
@@ -522,7 +522,8 @@ impl LightcraftApp {
         // after each command, not at the next frame: the next command of the same frame (a script) must not find
         // a way back left over from a loupe since left
         self.forget_person_from_outside_loupe();
-        r
+        // (the command's own error first)
+        r.and_then(|v| selected.map(|()| v))
     }
 
     /// The way back to a person's page lasts while the loupe (or a comparison opened from it) is on show; any other

@@ -912,14 +912,17 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     app.full_demand_stale = true;
                     app.end_stale_mask_preview();
                     // now, as after a command: the next request can act on the selection before a frame is drawn
-                    crate::panels::compare::deselect_hidden(app);
+                    let selected = crate::panels::compare::deselect_hidden(app);
                     if right_changed {
                         // noted now, as a command does: the next request may open a tool before a frame is drawn
                         app.ui.note_right();
                     }
                     crate::i18n::set_language(app.ui.language);
                     ctx.request_repaint();
-                    ok(serde_json::to_value(&app.ui).unwrap_or_default())
+                    match selected {
+                        Ok(()) => ok(serde_json::to_value(&app.ui).unwrap_or_default()),
+                        Err(e) => err(e),
+                    }
                 }
                 Err(e) => err(e),
             }

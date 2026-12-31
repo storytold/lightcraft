@@ -3,6 +3,8 @@
 //! is no undo step either. Nor does the photo the selection moves on from get an automatic version, as it does whenever
 //! another photo is chosen: it gets that one the next time it is left.
 
+use std::collections::HashSet;
+
 use lightcraft_catalog::PhotoId;
 use serde_json::{Value, json};
 
@@ -33,15 +35,21 @@ pub fn specs() -> Vec<CommandSpec> {
                         return Err(bad("photo.hide", "no such photo"));
                     }
                     // (the view first, then an open slider drag ends, as its own step on the photo it is on)
-                    let (before, active) = (s.visible_shared().1, s.active());
+                    let before = s.visible_shared().1;
                     s.end_interaction()?;
+                    let ids: HashSet<PhotoId> = ids.into_iter().collect();
                     s.skip_auto_version = true;
-                    s.hidden.extend(ids);
+                    s.hidden.extend(&ids);
                     s.visible_key = None;
-                    select_after_deletion(s, &before);
-                    if active.is_some() && s.active().is_none() {
-                        // the drag's preview had taken the photo out of the view already: it has no place to go on from
-                        s.keep_active_in_view();
+                    if s.selection.active.is_some_and(|id| ids.contains(&id)) {
+                        select_after_deletion(s, &before);
+                        if s.active().is_none() {
+                            // the drag's preview had taken the photo out of the view already: it has no place to go on from
+                            s.keep_active_in_view();
+                        }
+                    } else {
+                        // (the active photo stays, also one that was opened from outside the view)
+                        s.selection.ids.retain(|id| !ids.contains(id));
                     }
                     Ok(json!({"hidden": s.hidden.len(), "count": s.visible().len()}))
                 }
@@ -204,6 +212,28 @@ mod tests {
             s.execute(leave, &json!({})).unwrap();
             assert_eq!((s.active(), s.active_mask, s.active_spot), (Some(PhotoId(3)), None, None), "{leave}");
         }
+    }
+
+    /// A photo opened from outside the filter stays active, with its mask, when another one is hidden, also twice: the
+    /// next rating is its own.
+    #[test]
+    fn hiding_another_photo_keeps_an_active_one_the_filter_leaves_out() {
+        let mut s = session();
+        s.execute("photo.rate", &json!({"ids": [2, 3], "rating": 5})).unwrap();
+        s.execute("library.filter", &json!({"rating": 5})).unwrap();
+        s.execute("library.select", &json!({"ids": [1, 3], "active": 1})).unwrap();
+        s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+        let mask = s.active_mask;
+        assert!(mask.is_some());
+        for _ in 0..2 {
+            s.execute("photo.hide", &json!({"ids": [3]})).unwrap();
+            assert_eq!(shown(&mut s), [2]);
+            assert_eq!((s.active(), s.active_mask), (Some(PhotoId(1)), mask));
+            assert_eq!(s.selection.ids, [PhotoId(1)], "only the hidden one leaves the selection");
+        }
+        s.execute("photo.rate", &json!({"rating": 3})).unwrap();
+        let rating = |id| s.catalog.photo(PhotoId(id)).unwrap().rating;
+        assert_eq!([rating(1), rating(2)], [3, 5]);
     }
 
     /// Hiding an edited photo writes nothing to its library, not even the automatic version that leaving it makes. That

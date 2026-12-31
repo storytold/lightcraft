@@ -460,7 +460,8 @@ impl LightcraftApp {
         // phase, not the hidden-capable `logic` tick (plan §4.5 / migration input contract).
         panels::library_problem::logic(self, ctx);
         // (a view set without a command, as `ui.set` does) before the keys and the panels, which act on the selection
-        panels::compare::deselect_hidden(self);
+        // (a failed save is told once, by `save_status`)
+        let _ = panels::compare::deselect_hidden(self);
         if self.fonts_ready && !updates_ui::blocks_input(self) {
             shortcuts::handle(self, ctx);
         }
