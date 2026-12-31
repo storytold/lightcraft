@@ -309,7 +309,7 @@ fn result_body(ui: &mut egui::Ui, status: &Status) {
             // Keep arbitrary service errors scrollable and copyable; a long error cannot push
             // retry or dismissal off screen. SelectableText is the SDK's read-only control.
             egui::ScrollArea::vertical().id_salt("updatesError").max_height(160.0).show(ui, |ui| {
-                craft::ui::text::SelectableText::new("Update error", error).multiline().show(ui);
+                craft::ui::text::SelectableText::new(crate::i18n::tr("Update error").to_owned(), error).multiline().show(ui);
             });
             if matches!(status, Status::Failed(_)) {
                 Text::new(translate("All releases are listed at {url}", &[("url", &crate::UPDATE_APP.releases_url())])).show(ui);

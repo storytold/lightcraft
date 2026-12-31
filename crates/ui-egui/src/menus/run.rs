@@ -1592,7 +1592,7 @@ fn ui_commands_5(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             };
             app.ui.mask_overlay_mode = next.name().into();
             app.ui.mask_overlay = true;
-            app.toast(ctx, next.label());
+            app.toast(ctx, crate::i18n::tr(next.label()));
             Ok(json!({"mode": next.name()}))
         }
         _ => return None,
@@ -2260,7 +2260,7 @@ fn ui_commands_9(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
             }
             let mut params = p.clone();
             if p.get("path").is_none() {
-                let req = PickRequest::save("Contact Sheet PDF", "PDF", &["pdf"], "Contact Sheet.pdf");
+                let req = PickRequest::save(crate::i18n::tr("Contact Sheet PDF"), "PDF", &["pdf"], "Contact Sheet.pdf");
                 let paths = match crate::pick::ask(app, id, p, "path", req, |_| None) {
                     Picked::Now(paths) => paths,
                     Picked::Later => return Some(Ok(Value::Null)),
@@ -2423,7 +2423,7 @@ fn ui_commands_10(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
         "file.importLightroom" => {
             // the browser build can't import a catalog at all, path or not: say that, not "no dialog"
             if cfg!(target_arch = "wasm32") {
-                return Some(Err(crate::lightroom_import::UNSUPPORTED_IN_BROWSER.into()));
+                return Some(Err(crate::i18n::tr(crate::lightroom_import::UNSUPPORTED_IN_BROWSER).into()));
             }
             // where the catalog goes (#2672): checked before a file dialog opens
             let req = match crate::lightroom_destination::Request::parse(p) {

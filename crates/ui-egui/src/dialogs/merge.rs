@@ -699,7 +699,7 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog) 
                 ui.painter().text(
                     rect.center_bottom() - egui::vec2(0.0, 14.0),
                     egui::Align2::CENTER_CENTER,
-                    crate::i18n::tr_format!("{stage}… {:.0}%", f * 100.0, stage = stage),
+                    crate::i18n::tr_format!("{stage}… {:.0}%", f * 100.0, stage = crate::i18n::tr(&stage)),
                     crate::theme::Tokens::role(ui, TypeRole::Body),
                     t.text,
                 );

@@ -31,7 +31,7 @@ use crate::widgets::register;
 /// The framework dialog ids of the two blocking windows, which name their layers for the
 /// control-channel barrier.
 const ERROR_WINDOW_ID: &str = "library-problem";
-/// What the error window says about the library's safety and the way on (drawn as it is, not translated).
+/// What the error window says about the library's safety and the way on (English; translated where shown).
 const EXPLANATION: &str = "Your photos and edits in it are untouched. You can try again (e.g. after closing another program that has it open \
                             or reconnecting its drive), open a different library or create a new one, or continue without a library — \
                             then nothing you do is saved.";
@@ -1198,11 +1198,12 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context, blocked: bool) {
     let t = Tokens::get(ctx);
     note_first_draw(app, WindowMode::Error);
     let mut choice = None;
+    let explanation = crate::i18n::tr(EXPLANATION);
     // what the window says, in one piece, for a screen reader: the labels below are separate nodes
     let description = if problem.path.is_empty() {
-        format!("{} {} {EXPLANATION}", crate::i18n::tr("LightCraft couldn't find where to keep your library."), problem.error)
+        format!("{} {} {explanation}", crate::i18n::tr("LightCraft couldn't find where to keep your library."), problem.error)
     } else {
-        format!("{} {}. {} {EXPLANATION}", crate::i18n::tr("LightCraft couldn't open the library at"), problem.path, problem.error)
+        format!("{} {}. {} {explanation}", crate::i18n::tr("LightCraft couldn't open the library at"), problem.path, problem.error)
     };
     let can_pick = app.services.pick_folder.is_some();
     let shown = blocking_window(
@@ -1218,7 +1219,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context, blocked: bool) {
                 ui.add(egui::Label::new(RichText::new(&problem.path).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.text)).selectable(true));
             }
             ui.add(egui::Label::new(RichText::new(&problem.error).color(t.caution)).wrap().selectable(true));
-            ui.label(RichText::new(EXPLANATION).color(t.text_dim));
+            ui.label(RichText::new(explanation).color(t.text_dim));
         },
         |ui| {
             for (id, label, enabled, c) in [

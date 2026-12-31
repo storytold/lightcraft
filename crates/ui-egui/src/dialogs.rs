@@ -1952,7 +1952,7 @@ fn whole_number(ui: &mut egui::Ui, name: &str, label: &str, value: &mut i32, ran
         .fixed_decimals(0)
         .show_at(ui, rect);
     if !suffix.trim().is_empty() {
-        ui.label(suffix.trim());
+        ui.label(crate::i18n::tr(suffix.trim()));
     }
     if ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx()) {
         return;

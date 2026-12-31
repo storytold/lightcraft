@@ -136,7 +136,10 @@ pub(crate) fn command(app: &mut LightcraftApp, params: &Value, fix: bool) -> Res
         move |progress| prepared.run(Some(&progress)),
         |app, ctx, result| match result.and_then(|done| apply(app, done)) {
             Ok(0) => app.toast(ctx, crate::i18n::tr(label).to_owned()),
-            Ok(skipped) => app.toast(ctx, format!("{}: {skipped} photo(s) could not be read", crate::i18n::tr(label))),
+            Ok(skipped) => {
+                let label = crate::i18n::tr(label);
+                app.toast(ctx, crate::i18n::tr_format!("{label}: {skipped} photo(s) could not be read", label = label, skipped = skipped));
+            }
             Err(error) => app.toast(ctx, error),
         },
     )?;
