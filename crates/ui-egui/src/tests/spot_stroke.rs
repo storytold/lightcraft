@@ -673,3 +673,58 @@ fn a_pin_drag_leaves_another_photos_equal_spot_alone() {
     assert_eq!(spots(&h), dragged);
     assert_eq!(h.app.session.develop_of(a).expect("settings").spots, dragged);
 }
+
+/// Back to another album's photo ends the stroke held: neither photo gets it, whether the button comes up in the frame
+/// of Back or goes on dragging first. The next press paints on the photo now shown.
+#[test]
+fn back_during_a_stroke_leaves_both_photos_alone() {
+    let execute = |command: &str, params: serde_json::Value| json!({"command": command, "params": params});
+    for released_with_back in [false, true] {
+        let mut h = remove_tool();
+        let run = |h: &mut Headless, command: &str, params: serde_json::Value| {
+            let r = h.request("engine.execute", execute(command, params), T);
+            assert_eq!(r["ok"], true, "{command}: {r}");
+            r["result"].clone()
+        };
+        let photos = h.app.session.visible_cloned();
+        let (left, held) = (photos[0], photos[1]);
+        let albums = [left, held].map(|id| run(&mut h, "album.create", json!({"name": format!("Album {}", id.0), "ids": [id.0]}))["id"].clone());
+        for album in albums {
+            run(&mut h, "library.source", json!({"kind": "album", "id": album}));
+        }
+        assert_eq!((h.app.session.active(), h.app.ui.view), (Some(held), crate::state::ViewMode::Detail));
+        let edits = |h: &Headless| [left, held].map(|id| h.app.session.develop_of(id).expect("settings").spots.clone());
+        let (before, steps) = (edits(&h), h.app.session.undo.len());
+
+        pointer(&mut h, "down", 0.3, 0.5);
+        pointer(&mut h, "drag", 0.35, 0.5);
+        pointer(&mut h, "drag", 0.4, 0.5);
+        assert!(matches!(h.app.gesture, Some(crate::panels::detail::Gesture::Spot { .. })), "a stroke is held");
+        let reply = h.send("engine.execute", execute("view.historyBack", json!({}))).expect("sent");
+        if released_with_back {
+            let pos = h.app.image_rect.expect("photo drawn").center();
+            let button = egui::PointerButton::Primary;
+            h.events.push(egui::Event::PointerButton { pos, button, pressed: false, modifiers: egui::Modifiers::NONE });
+        }
+        h.step();
+        assert_eq!(reply.try_recv().expect("answered")["ok"], true);
+        assert_eq!((h.app.session.active(), h.app.ui.view), (Some(left), crate::state::ViewMode::Detail));
+        if !released_with_back {
+            pointer(&mut h, "drag", 0.45, 0.5);
+            pointer(&mut h, "drag", 0.5, 0.5);
+            pointer(&mut h, "up", 0.5, 0.5);
+        }
+        h.step();
+        assert_eq!(edits(&h), before, "released with Back: {released_with_back}");
+        assert_eq!(h.app.session.undo.len(), steps);
+
+        pointer(&mut h, "down", 0.6, 0.4);
+        pointer(&mut h, "drag", 0.65, 0.4);
+        pointer(&mut h, "drag", 0.7, 0.4);
+        pointer(&mut h, "up", 0.7, 0.4);
+        let after = edits(&h);
+        assert_eq!((after[0].len(), &after[1]), (before[0].len() + 1, &before[1]), "a fresh press paints on the photo on show");
+        assert!(after[0].last().is_some_and(|spot| spot.points.len() > 1), "as a stroke");
+        assert_eq!(h.app.session.undo.len(), steps + 1);
+    }
+}

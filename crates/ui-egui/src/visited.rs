@@ -120,6 +120,8 @@ pub(crate) struct Visited {
     forward: Vec<Visit>,
     /// Back (`false`) or Forward (`true`) opened the Local folder on show, and its reader hasn't found it yet.
     opening: Option<bool>,
+    /// The egui pass in which [`let_go`] ended a press ([`shield_pass`]).
+    let_go: Option<u64>,
 }
 
 impl Visited {
@@ -221,13 +223,33 @@ fn leads_somewhere(app: &LightcraftApp, forward: bool) -> bool {
     })
 }
 
-/// End what is held: a slider or brush must not go on with the photo of another place.
+/// End what is held: no slider, stroke or handle may go on with the photo of another place. What a drag already wrote
+/// stays with the photo it began on, and the button does nothing more until it is pressed again.
 fn let_go(app: &mut LightcraftApp) -> Result<(), String> {
-    if matches!(app.gesture, Some(crate::panels::detail::Gesture::Brush { .. })) {
-        app.gesture = None;
-        app.brush_live = None;
+    // (a drag in the histogram marks the slider it moves, too)
+    if matches!(app.gesture.take(), Some(crate::panels::detail::Gesture::HistogramDrag { .. })) {
+        app.ui.dragging_control = None;
+    }
+    app.brush_live = None;
+    if let Some(ctx) = app.tasks.repaint.clone() {
+        let (down, released) = ctx.input(|i| (i.pointer.any_down(), i.pointer.any_released()));
+        if down {
+            crate::panels::notices::hide_background_pointer(&ctx);
+        }
+        if down || released {
+            crate::panels::detail::forget_color_area_press(&ctx);
+            ctx.data_mut(|d| d.remove::<egui::Pos2>(crate::panels::detail::gradient_press()));
+            app.visited.let_go = Some(ctx.cumulative_pass_nr());
+        }
     }
     app.try_end_drag()
+}
+
+/// Whether the panels must not be drawn in this pass: [`let_go`] ended a press in it, before them, and they would still
+/// see that drag, or its release, and go on with it on the photo now on show. The pass after it has neither.
+pub(crate) fn shield_pass(app: &mut LightcraftApp, ctx: &egui::Context) -> bool {
+    // (an offscreen frame has a context of its own)
+    !app.drawing_offscreen && app.visited.let_go.take() == Some(ctx.cumulative_pass_nr())
 }
 
 /// The reader of the Local folder on show didn't find it. If Back or Forward opened it, go on to the next place that
