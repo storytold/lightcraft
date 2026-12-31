@@ -38,7 +38,7 @@ use lightcraft_segment::{
     remote::{self, Operation, Request, text_logits},
 };
 
-use super::{Input, Prompt, Tag};
+use super::{DETAIL_AGREES, Input, Prompt, Tag, agreement, coverage_in};
 use crate::media::RenderJob;
 
 /// Unload the model after this long without a request.
@@ -57,10 +57,12 @@ pub enum Kind {
     Subject {
         focus: Option<(f32, f32)>,
     },
-    /// A zoomed-in pass over `region` (normalized) of the photo, rendered by the job's `render`.
+    /// A zoomed-in pass over `region` (normalized) of the photo, rendered by the job's `render`, that refines the
+    /// selection `seg`. No result: it found something else there.
     Detail {
         prompt: Prompt,
         region: [f64; 4],
+        seg: SegMask,
     },
     /// Panics (tests of the worker's recovery).
     #[cfg(test)]
@@ -692,14 +694,14 @@ fn remote_job(state: &mut State, shared: &Shared, job: &mut Job, endpoint: &str)
         state.remote = Some(remote::Client::connect(endpoint)?);
     }
     let client = state.remote.as_mut().ok_or("remote SAM unavailable")?;
-    let mut region = None;
+    let (mut region, mut before) = (None, None);
     let operation = match std::mem::replace(&mut job.kind, Kind::Prepare) {
         Kind::Prepare => Operation::Prepare,
         Kind::Text(text) => Operation::Text(text),
         Kind::Subject { focus } => Operation::Subject(focus.map(|(x, y)| [x, y])),
         Kind::Clicks(clicks) => Operation::Clicks(clicks.iter().map(|c| [c.x, c.y, if c.positive { 1.0 } else { 0.0 }]).collect()),
-        Kind::Detail { prompt, region: r } => {
-            region = Some(r);
+        Kind::Detail { prompt, region: r, seg } => {
+            (region, before) = (Some(r), coverage_in(&seg, r, lightcraft_segment::MASK_SIDE));
             let (rw, rh) = (r[2] - r[0], r[3] - r[1]);
             if !(rw > 0.0 && rh > 0.0) {
                 return Ok(None);
@@ -728,6 +730,7 @@ fn remote_job(state: &mut State, shared: &Shared, job: &mut Job, endpoint: &str)
     if region.is_none() {
         client.key = Some(job.key);
     }
+    let logits = logits.filter(|l| before.is_none_or(|b| agreement(&b, l) >= DETAIL_AGREES));
     Ok(logits.map(|l| match region {
         Some(r) => SegMask::from_logits_in(lightcraft_segment::MASK_SIDE, &l, r),
         None => SegMask::from_logits(lightcraft_segment::MASK_SIDE, &l),
@@ -788,7 +791,8 @@ fn run_job(state: &mut State, shared: &Shared, job: &mut Job, failed: Option<&st
             let _ = gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner).recv_timeout(Duration::from_secs(60));
             Ok(None)
         }
-        Kind::Detail { prompt, region } => {
+        Kind::Detail { prompt, region, seg } => {
+            let Some(before) = coverage_in(&seg, region, side) else { return Ok(None) };
             let input = render(job)?;
             let m = model(state, shared, &job.dir, job.cpu, failed)?;
             let t = web_time::Instant::now();
@@ -799,7 +803,9 @@ fn run_job(state: &mut State, shared: &Shared, job: &mut Job, failed: Option<&st
             if !(rw > 0.0 && rh > 0.0) {
                 return Ok(None);
             }
-            let logits = match prompt {
+            // around the object alone, a click can as well mean all that is in view: what counts is the selection it made
+            // in the whole photo
+            let found = match prompt {
                 Prompt::Clicks(clicks) => {
                     let inside: Vec<lightcraft_segment::Click> = clicks
                         .iter()
@@ -810,12 +816,14 @@ fn run_job(state: &mut State, shared: &Shared, job: &mut Job, failed: Option<&st
                     if !inside.iter().any(|c| c.positive) {
                         return Ok(None);
                     }
-                    Some(m.segment_clicks(&mut enc, &inside)?.logits)
+                    m.click_alternatives(&mut enc, &inside)?.into_iter().map(|p| p.logits).collect()
                 }
-                Prompt::Text(text) => text_logits(m, &mut enc, &text)?,
+                Prompt::Text(text) => text_logits(m, &mut enc, &text)?.into_iter().collect::<Vec<_>>(),
             };
-            log::info!("SAM 3 detail pass ({}×{}) in {:?}", input.w, input.h, t.elapsed());
-            Ok(logits.map(|l| SegMask::from_logits_in(side, &l, region)))
+            let best = found.into_iter().map(|l| (agreement(&before, &l), l)).max_by(|a, b| a.0.total_cmp(&b.0));
+            let agrees = best.as_ref().map_or(0.0, |(a, _)| *a);
+            log::info!("SAM 3 detail pass ({}×{}) in {:?}, {:.0} % as before", input.w, input.h, t.elapsed(), agrees * 100.0);
+            Ok(best.filter(|(a, _)| *a >= DETAIL_AGREES).map(|(_, l)| SegMask::from_logits_in(side, &l, region)))
         }
     }
 }

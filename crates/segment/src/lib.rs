@@ -652,6 +652,21 @@ impl Sam3 {
 
     /// Segment one object from clicks (positions normalized to the image, 0..1).
     pub fn segment_clicks(&mut self, enc: &mut Encoded, clicks: &[Click]) -> Result<Prediction> {
+        let (tracker, f) = self.click_decoder(enc, clicks)?;
+        // one click: SAM's three alternatives, best by predicted IoU; more: the single mask
+        let p = tracker.predict(f, clicks, clicks.len() == 1)?;
+        Ok(Prediction { logits: p.logits, score: p.iou * sigmoid(p.object_score) })
+    }
+
+    /// Every mask the model has for `clicks`, for a caller that knows what the object looks like.
+    pub fn click_alternatives(&mut self, enc: &mut Encoded, clicks: &[Click]) -> Result<Vec<Prediction>> {
+        let (tracker, f) = self.click_decoder(enc, clicks)?;
+        let all = tracker.alternatives(f, clicks)?;
+        Ok(all.into_iter().map(|p| Prediction { logits: p.logits, score: p.iou * sigmoid(p.object_score) }).collect())
+    }
+
+    /// The click decoder and its features for `enc`, once `clicks` are something it can answer.
+    fn click_decoder<'a>(&'a mut self, enc: &'a mut Encoded, clicks: &[Click]) -> Result<(&'a tracker::Tracker, &'a tracker::Features)> {
         if clicks.is_empty() {
             return Err(Error::Model("no clicks".into()));
         }
@@ -667,9 +682,7 @@ impl Sam3 {
         self.tracker_features(enc)?;
         let tracker = self.tracker()?;
         let f = enc.tracker.as_ref().ok_or_else(|| Error::Model("tracker features".into()))?;
-        // one click: SAM's three alternatives, best by predicted IoU; more: the single mask
-        let p = tracker.predict(f, clicks, clicks.len() == 1)?;
-        Ok(Prediction { logits: p.logits, score: p.iou * sigmoid(p.object_score) })
+        Ok((tracker, f))
     }
 
     fn detector_parts(&mut self) -> Result<(&detector::Detector, &tokenizer::Tokenizer, detector::EncoderAccel<'_>)> {

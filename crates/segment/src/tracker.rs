@@ -208,9 +208,9 @@ impl Tracker {
         Ok(Tensor::from_vec(rows, (1, clicks.len() + 1, HIDDEN), &self.device)?)
     }
 
-    /// Predict masks for `clicks`. `multimask`: the three alternatives (best by predicted IoU is
-    /// returned), else the single-mask output with SAM 2's stability fallback.
-    pub fn predict(&self, f: &Features, clicks: &[Click], multimask: bool) -> Result<Prediction> {
+    /// The decoder's masks for `clicks` (`[1, 4, 288, 288]`: the single mask, then the three alternatives), their
+    /// predicted IoUs and the object score.
+    fn decode(&self, f: &Features, clicks: &[Click]) -> Result<(Tensor, Vec<f32>, f32)> {
         let sparse = self.embed_clicks(clicks)?;
         let tokens = Tensor::cat(&[self.output_tokens.unsqueeze(0)?, sparse], 1)?; // [1, T, 256]
         let image = f.image.broadcast_add(&self.no_mask)?; // dense prompt: "no mask"
@@ -236,6 +236,13 @@ impl Tracker {
         let masks = hyper.matmul(&up.reshape((b, uc, uh * uw))?)?.reshape((b, MASK_TOKENS, uh, uw))?;
         let iou = to_vec(&self.iou_head.forward(&iou_token)?)?;
         let object_score = to_vec(&self.obj_head.forward(&q.i((.., 0, ..))?)?)?.first().copied().unwrap_or(0.0);
+        Ok((masks, iou, object_score))
+    }
+
+    /// Predict masks for `clicks`. `multimask`: the three alternatives (best by predicted IoU is
+    /// returned), else the single-mask output with SAM 2's stability fallback.
+    pub fn predict(&self, f: &Features, clicks: &[Click], multimask: bool) -> Result<Prediction> {
+        let (masks, iou, object_score) = self.decode(f, clicks)?;
         let pick = |i: usize| -> Result<Prediction> {
             Ok(Prediction { logits: to_vec(&masks.i((0, i))?)?, iou: iou.get(i).copied().unwrap_or(0.0), object_score })
         };
@@ -249,5 +256,13 @@ impl Tracker {
         let union = single.gt(-0.05)?.to_dtype(DType::F32)?.sum_all()?.to_scalar::<f32>()?;
         let stability = if union > 0.0 { inter / union } else { 1.0 };
         if stability >= 0.98 { pick(0) } else { pick(best_multi()) }
+    }
+
+    /// All the masks the decoder has for `clicks`.
+    pub fn alternatives(&self, f: &Features, clicks: &[Click]) -> Result<Vec<Prediction>> {
+        let (masks, iou, object_score) = self.decode(f, clicks)?;
+        (0..MASK_TOKENS)
+            .map(|i| Ok(Prediction { logits: to_vec(&masks.i((0, i))?)?, iou: iou.get(i).copied().unwrap_or(0.0), object_score }))
+            .collect()
     }
 }

@@ -69,7 +69,8 @@ In the Masking panel (M):
 - **Detail:** about a second after the last click (or right after a description), the photo
   around the selection is analyzed again, zoomed in, from a sharper source (~5 s on an M4 Pro,
   in the background); the result is kept as a high-resolution patch (at most 4 per selection),
-  so small objects get 5–10× finer edges than one pass over the whole photo gives.
+  so small objects get 5–10× finer edges than one pass over the whole photo gives. The patch is
+  the one of the model's answers closest to the selection; when none is close, the selection stays.
 
 The first Sky, Object or Describe on a photo analyzes it (the image encoder runs once per photo and
 look: ~3 s on an Apple M4 Pro, plus a one-time ~6 s for compiling GPU kernels and loading the

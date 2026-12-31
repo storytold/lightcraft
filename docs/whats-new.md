@@ -8,6 +8,7 @@
 - The download needs no Hugging Face account now (1.7 GB, SAM 3.1) and makes all of these masks, Object included
   (#7202).
 - The notice that Subject or Sky used basic detection has an **Install…** button.
+- Refining an Object or Describe selection no longer replaces it with everything around the object.
 
 ### A converted negative keeps its highlights for the Edit panel
 - Tones that Convert Negative puts above white are no longer lost: lowering Exposure or Highlights in Edit brings them

@@ -817,6 +817,43 @@ pub fn detail_region(seg: &SegMask, aspect: f64) -> Option<[f64; 4]> {
     ((out[2] - out[0]) * (out[3] - out[1]) < 0.8).then_some(out)
 }
 
+/// How far a zoomed pass has to agree with the selection it refines ([`agreement`]) to replace it. Below this the refined
+/// ones tried spread over what is around the object; above it they had its edges.
+#[cfg_attr(not(feature = "sam"), allow(dead_code))]
+const DETAIL_AGREES: f32 = 0.6;
+
+/// The coverage (0..1) of a mask's logit.
+#[cfg_attr(not(feature = "sam"), allow(dead_code))]
+fn coverage(logit: f32) -> f32 {
+    1.0 / (1.0 + (-logit).exp())
+}
+
+/// `seg`'s coverage of the part `region` of the photo, on a `side × side` grid over that part. `None` when damaged.
+#[cfg_attr(not(feature = "sam"), allow(dead_code))]
+fn coverage_in(seg: &SegMask, region: [f64; 4], side: usize) -> Option<Vec<f32>> {
+    let (logits, [x0, y0, x1, y1], n) = (seg.logits()?, seg.bounds()?, seg.side as usize);
+    let cells = |from: f64, to: f64, lo: f64, hi: f64| -> Vec<usize> {
+        let at = |i: usize| (from + (i as f64 + 0.5) / side as f64 * (to - from) - lo) / (hi - lo);
+        (0..side).map(|i| ((at(i) * n as f64).max(0.0) as usize).min(n - 1)).collect()
+    };
+    let (columns, rows) = (cells(region[0], region[2], x0, x1), cells(region[1], region[3], y0, y1));
+    let row = |y: &usize| columns.iter().map(|x| logits.get(y * n + x).map_or(0.0, |l| coverage(*l))).collect::<Vec<_>>();
+    Some(rows.iter().flat_map(row).collect())
+}
+
+/// How far the mask of `logits` is the one of coverage `before`, 0..1: what both cover over what either does. Coverage
+/// rather than outlines, or a mask the model is unsure of everywhere would do as well as a clear one.
+#[cfg_attr(not(feature = "sam"), allow(dead_code))]
+fn agreement(before: &[f32], logits: &[f32]) -> f32 {
+    let (mut both, mut either) = (0.0f32, 0.0f32);
+    for (b, l) in before.iter().zip(logits) {
+        let c = coverage(*l);
+        both += b.min(c);
+        either += b.max(c);
+    }
+    if either > 0.0 { both / either } else { 0.0 }
+}
+
 /// `shape` without its detail patches (what a detail pass was computed from)
 #[cfg_attr(not(feature = "sam"), allow(dead_code))]
 fn strip_detail(mut shape: MaskShape) -> MaskShape {
@@ -1115,7 +1152,7 @@ impl Session {
         let Some(region) = detail_region(&seg, aspect) else { return Ok(false) };
         #[cfg(feature = "sam")]
         {
-            let kind = worker::Kind::Detail { prompt, region };
+            let kind = worker::Kind::Detail { prompt, region, seg };
             let tag = Tag::Detail { photo: id, mask, comp, shape: strip_detail(shape) };
             if self.segmenter.background {
                 if self.segmenter.detail_busy() {
@@ -1132,7 +1169,7 @@ impl Session {
         }
         #[cfg(not(feature = "sam"))]
         {
-            let _ = (prompt, region, mask);
+            let _ = (prompt, region, seg, mask);
             Ok(false)
         }
     }
@@ -2113,6 +2150,21 @@ mod tests {
         assert!(w / h <= 2.0 + 1e-9, "{w} × {h}");
         // a hostile aspect ratio stays sane
         assert!(detail_region(&seg_box(100, 40, 45, 50, 55), f64::NAN).is_some_and(|r| r.iter().all(|v| v.is_finite())));
+    }
+
+    /// A zoomed pass replaces the selection with the same object at a finer edge, not with all that is in view, nor with
+    /// a mask it is unsure of (a sun in haze became its whole surroundings).
+    #[test]
+    fn a_detail_pass_has_to_find_the_selected_object() {
+        let region = [0.3, 0.35, 0.7, 0.65];
+        let before = coverage_in(&seg_box(100, 40, 45, 60, 55), region, 60).unwrap();
+        let mask = |inside: f32, outside: f32, grow: usize| -> Vec<f32> {
+            let object = |i: usize| (15 - grow..45 + grow).contains(&(i % 60)) && (20 - grow..40 + grow).contains(&(i / 60));
+            (0..60 * 60).map(|i| if object(i) { inside } else { outside }).collect()
+        };
+        assert!(agreement(&before, &mask(8.0, -8.0, 1)) > DETAIL_AGREES);
+        assert!(agreement(&before, &mask(8.0, 8.0, 0)) < DETAIL_AGREES, "all in view");
+        assert!(agreement(&before, &mask(0.5, -1.0, 0)) < DETAIL_AGREES, "unsure");
     }
 
     #[test]
