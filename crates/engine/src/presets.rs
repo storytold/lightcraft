@@ -914,7 +914,6 @@ impl Session {
         let item =
             |p: &ProfileInfo| json!({"id": p.id, "name": p.name, "group": p.group, "favorite": self.profile_favorites.iter().any(|f| f == p.id)});
         let imported = self.offered_profiles();
-        let fits = |id: &str| imported.iter().any(|p| p.0 == id) || !self.lut_profiles.iter().any(|p| p.id == id);
         let imported_item = |(id, name, group): &(String, String, String)| {
             let mut v = json!({"id": id, "name": name, "group": group, "favorite": self.profile_favorites.contains(id), "imported": true});
             if let Some(d) = self.dcp_profiles.iter().find(|d| &d.id == id) {

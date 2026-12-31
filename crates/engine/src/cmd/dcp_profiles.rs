@@ -122,10 +122,25 @@ pub fn dcp_files(paths: &[String]) -> Vec<(PathBuf, Option<String>)> {
             out.push((path.to_path_buf(), None));
         }
     }
-    // a folder and a file in it, overlapping folders or two spellings of one file: list it once
-    let mut seen = std::collections::HashSet::new();
-    out.retain(|(f, _)| seen.insert(std::fs::canonicalize(f).unwrap_or_else(|_| f.clone())));
-    out
+    // a folder and a file in it, overlapping folders or two spellings of one file: list it once, keeping its first
+    // place and taking the first folder group given for it when the first entry had none
+    let mut listed: std::collections::HashMap<PathBuf, usize> = std::collections::HashMap::new();
+    let mut unique: Vec<(PathBuf, Option<String>)> = Vec::new();
+    for (f, group) in out {
+        let key = std::fs::canonicalize(&f).unwrap_or_else(|_| f.clone());
+        match listed.get(&key) {
+            Some(&i) => {
+                if unique[i].1.is_none() {
+                    unique[i].1 = group;
+                }
+            }
+            None => {
+                listed.insert(key, unique.len());
+                unique.push((f, group));
+            }
+        }
+    }
+    unique
 }
 
 /// Import the `.dcp` files under `paths` → (imported `[{id, name, cameraModel, group}]`, failed `[[file, error]]`).

@@ -829,6 +829,13 @@ fn camera_profiles_from_a_folder_are_grouped_by_its_name() {
         let other_id = r["imported"][0]["id"].as_str().unwrap().to_string();
         assert_eq!(group_of(&s, &other_id).as_deref(), Some(crate::cmd::dcp_profiles::DCP_GROUP));
         s.execute("profile.deleteImported", &json!({"id": other_id})).unwrap();
+        // listing a file before its containing folder in one request still takes the folder's group
+        let extra = looks.join("Extra.dcp");
+        std::fs::write(&extra, write_dcp(&swapping_profile("Extra")).unwrap()).unwrap();
+        let r = s.execute("profile.import", &json!({"paths": [extra.to_string_lossy(), looks.to_string_lossy()]})).unwrap();
+        let extra_id = r["imported"].as_array().unwrap().iter().find(|p| p["name"] == "Extra").and_then(|p| p["id"].as_str()).unwrap().to_string();
+        assert_eq!(group_of(&s, &extra_id).as_deref(), Some("Film Looks"), "file before folder in one request: {r}");
+        s.execute("profile.deleteImported", &json!({"id": extra_id})).unwrap();
         s.close_library().unwrap();
     }
     let mut s = Session::new().with_fs();
