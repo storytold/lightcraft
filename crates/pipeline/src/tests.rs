@@ -1868,6 +1868,52 @@ fn camera_chroma_bound_starts_at_v28() {
 }
 
 #[test]
+fn a_color_range_blur_pick_includes_earlier_blur_passes() {
+    use crate::{ColorRangePicker, select_lab_3x3};
+    use lightcraft_develop::{LocalAdjustments, Mask, MaskComponent, MaskOp, MaskShape};
+    use lightcraft_geom::Point;
+
+    let (w, h) = (160, 120);
+    let (x, y) = (w / 2, h / 2);
+    let src = Rgb32f::from_fn(w, h, |cx, _| if cx.abs_diff(x) <= 1 { [1.0, 0.35, 0.1] } else { [0.06; 3] });
+    let info = SourceInfo::default();
+    let req = RenderRequest::fit(w, h);
+    let at = Point::new((x as f64 + 0.5) / w as f64, (y as f64 + 0.5) / h as f64);
+    let mut s = DevelopSettings::default();
+    s.masks.push(Mask {
+        id: 1,
+        components: vec![MaskComponent {
+            name: None,
+            op: MaskOp::Add,
+            invert: false,
+            shape: MaskShape::LuminanceRange { lo: 0.0, hi: 1.0, lo_feather: 0.1, hi_feather: 0.1 },
+        }],
+        adjust: LocalAdjustments { lens_blur: 100.0, ..Default::default() },
+        ..Default::default()
+    });
+    let plan = crate::plan(&src, &info, &s, &req);
+    let guide = crate::prepare_for_finish(&src, &info, &plan, &req);
+    let expected = select_lab_3x3(&guide.img, 0..w, 0..h, x, y, 1.0);
+    let no_blur = crate::color_range_sample(&src, &info, &DevelopSettings::default(), &req, at).unwrap();
+    assert_ne!(expected, no_blur, "the first blur changes the picked colour");
+
+    s.masks.push(Mask {
+        id: 2,
+        components: vec![MaskComponent {
+            name: None,
+            op: MaskOp::Add,
+            invert: false,
+            shape: MaskShape::ColorRange { samples: vec![expected], refine: 100.0 },
+        }],
+        adjust: LocalAdjustments { lens_blur: 100.0, ..Default::default() },
+        ..Default::default()
+    });
+    s.effects.glow.amount = 100.0;
+    let picked = ColorRangePicker::new(&src, &info, &s, &req, Some(2)).point(at).unwrap();
+    assert_eq!(picked, expected);
+}
+
+#[test]
 fn color_range_area_sampling_picks_the_colours_under_the_rectangle() {
     use crate::{Covered, color_range_sample, color_range_sample_area};
     use lightcraft_geom::Point;

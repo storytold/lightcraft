@@ -250,3 +250,29 @@ fn an_owner_names_one_interaction() {
     assert!(!owner.is_live(&h.app.session));
     assert!(InteractionOwner::of(&other).owns(&other));
 }
+
+/// A row hidden mid-drag ends the interaction its drag began, and no other: not one another client began over it
+/// before any edit (same label, photo and settings), nor one begun after the drag's own begin failed.
+#[test]
+fn a_hidden_row_ends_only_its_own_interaction() {
+    for case in ["own", "replaced", "begin failed"] {
+        let mut h = panel();
+        let mut spec = *lightcraft_develop::controls::find("effects.glow.direction").expect("the Glow Direction control");
+        if case == "begin failed" {
+            spec.label = lightcraft_catalog::IMPORT_STEP;
+        }
+        let began = crate::panels::edit::apply_slider_out(&mut h.app, &spec, SliderOut { drag_started: true, ..Default::default() }, |app, v| {
+            app.run("develop.set", json!({"control": spec.id, "value": v}))
+        });
+        assert_eq!(began, case != "begin failed", "{case}: the slider owns only an interaction it began");
+        let serial = h.app.session.interaction_serial();
+        if case != "own" {
+            h.app.run("develop.beginInteraction", json!({"label": "Direction"})).expect("the client's interaction");
+            assert_ne!(h.app.session.interaction_serial(), serial);
+        }
+        let expected = if case == "own" { None } else { h.app.session.interaction_serial() };
+        crate::panels::edit::end_hidden_drag(&mut h.app, spec.id);
+        assert_eq!(h.app.session.interaction_serial(), expected, "{case}: only the drag's own interaction ends");
+        assert!(h.app.ui.dragging_control.is_none() && h.app.ui.dragging_interaction.is_none(), "{case}: the slider lets go");
+    }
+}
