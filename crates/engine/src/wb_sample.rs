@@ -228,6 +228,8 @@ impl Session {
 #[derive(Clone, PartialEq)]
 pub struct WbSourceKey {
     pub(crate) identity: Hash128,
+    /// As [`crate::media::RenderJob::last_read`].
+    pub(crate) last_read: u64,
     pub(crate) hot_pixels: bool,
     /// What the Hot Pixel Limit adds to the keys of the photo's renders ([`crate::files::hot_pixel_key`]): a load that
     /// began under another limit is not this decode.
