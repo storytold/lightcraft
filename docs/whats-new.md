@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Fewer photos of plain sky open dark and grey
+- A raw that shows almost nothing but an even sky (or another nearly uniform surface) could open darker and greyer
+  than the shots around it, because there was too little contrast to learn the camera's look from. LightCraft now
+  tries to learn it from what little contrast there is. A photo whose camera JPEG doesn't clearly match the raw still
+  opens as before, and so do photos that already got their look from the JPEG (issue #7557).
+
 ### Your own fonts in the browser version
 - A site that hosts LightCraft can add fonts for album names, keywords and other interface text, for example Vazirmatn
   for Persian, without rebuilding it: put them in the fonts folder next to the page and list them in
