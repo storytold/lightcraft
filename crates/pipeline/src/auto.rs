@@ -107,7 +107,7 @@ pub fn auto_tone(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> AutoTo
         let exposure = (crate::negative::range_lift(s, info.raw) * 100.0).round() / 100.0;
         a = AutoTone { exposure, vibrance: a.vibrance, saturation: a.saturation, ..AutoTone::default() };
     }
-    let [exp, con, hi, sh, wh, bl, vib, sat] = crate::profiles::slider_deltas(
+    let mut deltas = crate::profiles::slider_deltas(
         s,
         info,
         [
@@ -121,6 +121,11 @@ pub fn auto_tone(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> AutoTo
             "color.saturation",
         ],
     );
+    if crate::negative::carried(s) {
+        // (what a profile adds to the light is part of the light Auto keeps)
+        deltas[..6].fill(0.0);
+    }
+    let [exp, con, hi, sh, wh, bl, vib, sat] = deltas;
     a.exposure = (a.exposure - exp).clamp(-5.0, 5.0);
     a.contrast = (a.contrast - con).clamp(-100.0, 100.0);
     a.highlights = (a.highlights - hi).clamp(-100.0, 100.0);
@@ -229,13 +234,21 @@ mod tests {
         (src, s)
     }
 
-    /// Auto leaves a positive as light as the conversion made it, or lighter when its range is long.
+    /// Auto leaves a positive as light as the conversion made it, or lighter when its range is long. The light of an
+    /// imported profile stays too.
     #[test]
     fn auto_never_darkens_a_converted_photo() {
         use lightcraft_develop::Process;
-        let info = SourceInfo::default();
-        let auto = |stops: f32, process: Process| {
-            let (src, s) = negative_of(stops, process);
+        let mut info = SourceInfo::default();
+        let mut look = DevelopSettings::default();
+        (look.light.exposure, look.light.contrast) = (0.7, 30.0);
+        let look = crate::imported::Registration { look: Some(crate::profiles::Look::new(&look, true)), ..Default::default() };
+        info.profiles.set("test:light", look);
+        let auto_with = |profile: &str, stops: f32, process: Process| {
+            let (src, mut s) = negative_of(stops, process);
+            if !profile.is_empty() {
+                s.profile.id = profile.into();
+            }
             let a = auto_tone(&crate::negative::positive(&src, &info, &s), &info, &s);
             let mut after = s.clone();
             after.light = lightcraft_develop::Light {
@@ -252,9 +265,12 @@ mod tests {
             };
             (mean(&after) - mean(&s), a.exposure)
         };
+        let auto = |stops, process| auto_with("", stops, process);
         let [short, ordinary, long, longer] = [3.0, 5.0, 7.0, 8.5].map(|stops| auto(stops, Process::LATEST));
         assert!(short.0 >= 0.0 && ordinary.0 >= 0.0 && long.0 > 0.0, "{short:?} {ordinary:?} {long:?}");
         assert!(short.1 <= long.1 && long.1 < longer.1, "a longer range is lifted more: {long:?} {longer:?}");
+        let profiled = auto_with("test:light", 5.0, Process::LATEST);
+        assert!(profiled.0 >= 0.0, "with a profile that has light of its own: {profiled:?}");
         assert!(auto(5.0, Process::V48).0 < 0.0, "earlier processes keep the recipe for a scene");
     }
 
