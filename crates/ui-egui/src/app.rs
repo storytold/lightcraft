@@ -884,7 +884,7 @@ impl LightcraftApp {
         // a raw Convert to DNG left as it was, with the reason: nothing else in the window would tell. Virtual copies,
         // DNGs and other files were never to be converted.
         if id == "photo.convertToDng"
-            && let Some(message) = r.as_ref().ok().and_then(|v| not_converted_message(&self.session.catalog, &v["skipped"]))
+            && let Some(message) = r.as_ref().ok().and_then(|v| not_converted_message(&self.session.catalog, v))
         {
             // (the Smart Preview warning just above stays readable)
             let warning = self.ui.toast.take().filter(|_| r.as_ref().is_ok_and(|v| v["warnings"].is_array())).map(|t| t.0);
@@ -1785,18 +1785,18 @@ pub(crate) fn brush_stroke_ends_before(id: &str) -> bool {
     )
 }
 
-/// The raws Convert to DNG left as they were (`skipped`: `[id, reason, kind]` each): one line for every kind of reason, with
-/// the first photo it applies to and how many more there are.
-fn not_converted_message(catalog: &lightcraft_catalog::Catalog, skipped: &Value) -> Option<String> {
+/// The raws Convert to DNG left as they were (`skipped`: `[id, reason]` each, kinds by ID in `skippedKinds`):
+/// one line for every kind of reason, with the first photo it applies to and how many more there are.
+fn not_converted_message(catalog: &lightcraft_catalog::Catalog, result: &Value) -> Option<String> {
     let mut lines: Vec<(String, String, usize)> = Vec::new();
-    for entry in skipped.as_array()? {
+    for entry in result["skipped"].as_array()? {
         let Some((p, why)) = entry[0].as_u64().and_then(|id| Some((catalog.photo(lightcraft_catalog::PhotoId(id))?, entry[1].as_str()?))) else {
             continue;
         };
         if p.kind != lightcraft_catalog::MediaKind::Raw || p.copy_of.is_some() || p.format.eq_ignore_ascii_case("DNG") {
             continue;
         }
-        let kind = entry[2].as_str().unwrap_or(why).to_string();
+        let kind = result["skippedKinds"][p.id.0.to_string()].as_str().unwrap_or(why).to_string();
         match lines.iter_mut().find(|(k, ..)| *k == kind) {
             Some((.., more)) => *more += 1,
             None => lines.push((kind, format!("{}: {why}", p.file_name), 0)),
