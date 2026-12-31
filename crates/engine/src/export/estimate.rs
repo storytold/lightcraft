@@ -433,6 +433,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// An estimate writes no file, so it keeps no History step from being removed, as an export under way does.
+    #[test]
+    fn an_estimate_reserves_no_history_step() {
+        let mut s = crate::Session::with_demo();
+        let id = s.active().unwrap();
+        s.execute("develop.set", &serde_json::json!({"control": "light.exposure", "value": 0.5})).unwrap();
+        let job = prepare_size_estimate(&mut s, &[id], &ExportOptions::default()).unwrap();
+        assert_eq!(s.pending_history_export_serials(id).count(), 0);
+        drop(job);
+        let _export = crate::export::prepare_export(&mut s, id, &ExportOptions::default(), 1).unwrap();
+        assert_eq!(s.pending_history_export_serials(id).count(), 1);
+    }
+
     /// Stopped before it begins, an estimate renders nothing.
     #[test]
     fn a_stopped_estimate_has_no_result() {

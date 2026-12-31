@@ -305,6 +305,8 @@ pub fn prepare_export(
 pub(super) fn prepare_in_memory(session: &mut crate::Session, id: lightcraft_catalog::PhotoId, o: &ExportOptions) -> Result<PreparedExport, String> {
     let prepare = |session: &mut crate::Session| prepare_guarded(session, id, o, 1, Default::default(), None, None);
     let mut export = session.denoise_held_only(|session| session.aidefringe_held_only(prepare))?;
+    // (nothing is written, so no History step has to be kept for it)
+    export.history = None;
     if let Work::Render(r) = &mut export.work {
         std::iter::once(&mut r.job).chain(&mut r.hdr_job).try_for_each(|job| makes_nothing(session, id, job))?;
     }
