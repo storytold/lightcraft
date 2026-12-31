@@ -77,6 +77,8 @@ pub(crate) fn before_command(app: &mut LightcraftApp, id: &str, params: &Value) 
     // The engine handles Undo and validates commands bearing a serial, including stale preview updates.
     let has_serial = params.get("interaction").is_some_and(|value| !value.is_null());
     if !has_serial
+        // These start background work or only read: they can't land inside the preview.
+        && !matches!(id, "mask.refineDetail" | "mask.effects")
         && (id.starts_with("mask.") || (id != "edit.undo" && crate::app::brush_stroke_ends_before(id)))
         && let Some(ctx) = app.egui_ctx.clone()
     {
