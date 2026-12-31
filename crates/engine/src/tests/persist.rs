@@ -1471,6 +1471,10 @@ fn a_library_whose_presets_only_opening_changed_can_be_left_without_saving() {
         s.persist().unwrap();
         s.persist_if_dirty();
         assert_eq!(s.unsaved(), None, "opening alone leaves nothing of the user's unsaved");
+        // (each try serializes the whole list)
+        let serialized = crate::library::presets_serialized();
+        s.persist().unwrap();
+        assert_eq!(crate::library::presets_serialized(), serialized, "not tried again at every command");
         change(&mut s);
         s.persist().unwrap();
         assert_eq!(s.unsaved().is_none(), leaves, "{what} changed");

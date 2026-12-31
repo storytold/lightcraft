@@ -1115,3 +1115,39 @@ fn a_fill_in_without_a_fingerprint_gives_way_to_the_profile_a_preset_names() {
         assert_eq!(applied(&s), Some(json!(id_of(&s, "Portra", "Pack B"))), "missing: {missing}");
     }
 }
+
+/// A changed copy is followed again on the next open when the presets that followed it couldn't be saved, although the
+/// preferences were: the preset keeps its renamed profile. Before, only the new digest was saved.
+#[test]
+fn a_changed_copy_is_followed_again_when_the_presets_could_not_be_saved() {
+    for missing_first in [false, true] {
+        let src = TestDir::new("refs-unsaved-src");
+        let lib = TestDir::new("refs-unsaved-lib");
+        let b = write(&src, "Pack B", "Portra.cube", &cube(0.9));
+        let mut s = Session::new().with_fs();
+        s.open_library(&*lib, true).unwrap();
+        s.execute("profile.import", &json!({"paths": [folder(&b)]})).unwrap();
+        s.execute("preset.import", &json!({"paths": [write(&src, "Presets", "portra.xmp", PRESET)]})).unwrap();
+        let id = id_of(&s, "Portra", "Pack B");
+        s.execute("profile.renameImported", &json!({"id": id, "name": "Portra Warm"})).unwrap();
+        let copy = s.lut_profiles[0].file.clone();
+        if missing_first {
+            std::fs::remove_file(&copy).unwrap();
+            s = reopen(s, &lib);
+            s.save_prefs().unwrap();
+        }
+        std::fs::write(&copy, cube(0.4)).unwrap();
+        // (a folder where the new presets.json is staged)
+        let staged = lib.join("presets.json.tmp");
+        std::fs::create_dir(&staged).unwrap();
+        let mut s = reopen(s, &lib);
+        assert_eq!(applied(&s), Some(json!(id)), "followed (missing first: {missing_first})");
+        s.save_prefs().unwrap();
+        let s = reopen(s, &lib);
+        assert_eq!(applied(&s), Some(json!(id)), "again (missing first: {missing_first})");
+        std::fs::remove_dir(&staged).unwrap();
+        let s = reopen(reopen(s, &lib), &lib);
+        assert_eq!(applied(&s), Some(json!(id)), "and saved (missing first: {missing_first})");
+        assert_eq!(digest_of(&s, &id), Some(crate::cmd::lut_profiles::file_digest(cube(0.4).as_bytes())));
+    }
+}

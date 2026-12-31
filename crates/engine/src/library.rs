@@ -327,6 +327,12 @@ pub struct Library {
     /// what opening resolved ([`crate::profile_refs::refresh`]), and the next open resolves it again. `None` once the
     /// imported profiles changed: it may resolve otherwise then.
     pub(crate) presets_opened: Option<u64>,
+    /// Writing what only opening resolved failed: not tried again until the presets change, as each try serializes the
+    /// whole list (a library on a read-only drive would do that at every command).
+    presets_opened_unwritable: bool,
+    /// The profiles whose changed file presets followed on opening, each with the digest it was saved with. prefs.json
+    /// keeps that one until those presets are saved, so the next open follows the change again.
+    digests_followed: Vec<(String, Option<u128>)>,
     view_written: Vec<u8>,
     /// Settings files that were unreadable or damaged when the library opened (`library.info` →
     /// `settingsWarnings`), what opening or a snapshot upgraded, a lock that couldn't be taken, and
@@ -1183,7 +1189,7 @@ impl Session {
 
     /// Bring the presets' profile references up to date with the imported profiles just loaded. Returns whether any
     /// profile's digest differs from `saved`, the digests the library was saved with (in the order of `lut_profiles`).
-    fn refresh_profile_refs(&mut self, saved: Vec<Option<u128>>) -> bool {
+    fn refresh_profile_refs(&mut self, saved: Vec<Option<u128>>) -> Vec<(String, Option<u128>)> {
         // a library copy changed outside LightCraft is a new version of its profile: presets follow it
         // (so is one that couldn't be read when the list was saved, for the presets that stayed with the profile. Each
         // one followed looks through all presets, so only those that a preset keeping a fingerprint applies: in a
@@ -1207,7 +1213,7 @@ impl Session {
         // presets resolved before references kept their profile's fingerprint get it now, while the names they keep
         // still find the profile
         crate::profile_refs::refresh(self);
-        changed.iter().any(|(_, old, _)| old.is_some())
+        changed.into_iter().map(|(id, old, _)| (id, old)).collect()
     }
 
     /// Open `stores`; the new library takes `lock` once nothing can fail any more. `folder` is the
@@ -1464,7 +1470,8 @@ impl Session {
         // presets.json is as read: saved again only after the list changes (hash 0 = unknown bytes)
         let presets_saved = PresetsSaved::state_of(self);
         // (after `presets_saved`, so presets changed here count as unsaved)
-        let digests_changed = profiles_known && self.refresh_profile_refs(saved_digests);
+        let digests_followed = if profiles_known { self.refresh_profile_refs(saved_digests) } else { Vec::new() };
+        let digests_changed = digests_followed.iter().any(|(_, old)| old.is_some());
         let presets_opened = Some(self.presets.generation());
         // photo ids are per library: drop decoded sources of the previous one
         self.media.clear_sources();
@@ -1492,6 +1499,8 @@ impl Session {
             forgot_local: None,
             presets_saved,
             presets_opened,
+            presets_opened_unwritable: false,
+            digests_followed,
             view_written,
             settings_warnings: unlocked_warning(lock.as_deref())
                 .into_iter()
@@ -1720,9 +1729,18 @@ impl Session {
     fn save_presets_if_due(&mut self) -> std::result::Result<(), String> {
         let due = self.library.as_ref().is_some_and(|l| l.presets_saved.differs(self) && !l.blocked.contains(&"presets.json"));
         if !due {
+            if let Some(lib) = self.library.as_mut() {
+                lib.digests_followed.clear();
+            }
             return Ok(());
         }
         let only_opening_changed = self.only_opening_changed_presets();
+        if only_opening_changed && self.library.as_ref().is_some_and(|l| l.presets_opened_unwritable) {
+            if let Some(lib) = self.library.as_mut() {
+                lib.presets_error = None;
+            }
+            return Err("they couldn't be written before".into());
+        }
         let presets = presets_json(self);
         let mut state = PresetsSaved::state_of(self);
         state.hash = bytes_hash(presets.as_bytes());
@@ -1730,16 +1748,17 @@ impl Session {
         if state.hash == lib.presets_saved.hash {
             lib.presets_saved = state;
             lib.presets_error = None;
+            lib.digests_followed.clear();
         } else if let Err(e) = lib.files.write_atomic("presets.json", presets.as_bytes()) {
-            // the state stays stale: retried by the next command
             if only_opening_changed {
                 // (nothing of the user's is unsaved: no warning, and nothing to ask about before quitting)
                 log::warn!("library: presets: {e}");
+                lib.presets_opened_unwritable = true;
                 lib.presets_error = None;
                 return Err(e.to_string());
             }
-            // and by the frame loop (backing off); meanwhile the presets count as unsaved, so the UI warns and a
-            // backup refuses
+            // the state stays stale: retried by the next command and the frame loop (backing off);
+            // meanwhile the presets count as unsaved, so the UI warns and a backup refuses
             log::error!("library: presets: {e}");
             lib.presets_error = Some(format!("presets: {e}"));
             lib.retry_at = Some(web_time::Instant::now() + RETRY_BACKOFF);
@@ -1749,6 +1768,7 @@ impl Session {
                 log::info!("library: presets written to disk");
             }
             lib.presets_saved = state;
+            lib.digests_followed.clear();
         }
         Ok(())
     }
@@ -2106,6 +2126,17 @@ impl Session {
         saved
     }
 
+    /// The imported profiles as prefs.json keeps them ([`Library::digests_followed`]).
+    fn lut_profiles_to_save(&self) -> Vec<crate::cmd::lut_profiles::LutProfile> {
+        let mut profiles = self.lut_profiles.clone();
+        for (id, digest) in self.library.iter().flat_map(|l| &l.digests_followed) {
+            if let Some(p) = profiles.iter_mut().find(|p| &p.id == id) {
+                p.digest = *digest;
+            }
+        }
+        profiles
+    }
+
     /// Save the library preferences (no-op for in-memory sessions).
     pub fn save_prefs(&mut self) -> Result<()> {
         let v = serde_json::to_vec_pretty(&PrefsFile {
@@ -2121,7 +2152,7 @@ impl Session {
             mask_effects: self.mask_effects.clone(),
             mask_tool_effects: self.mask_tool_effects.clone(),
             label_sets: self.label_sets.clone(),
-            lut_profiles: self.lut_profiles.clone(),
+            lut_profiles: self.lut_profiles_to_save(),
             dcp_profiles: self.dcp_profiles.clone(),
             keyword_sets: self.keyword_sets.clone(),
             keyword_set: self.keyword_set.clone(),
