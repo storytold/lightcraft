@@ -11,12 +11,27 @@ pub mod presets;
 pub mod segmask;
 pub mod settings;
 
-pub use controls::{CONTROLS, ControlSpec, Section, Track};
-pub use presets::{Preset, SettingsGroup, apply_partial, extract_groups};
-pub use segmask::SegMask;
+pub use controls::{CONTROLS, ControlSpec, KelvinScale, Section, Track};
+pub use presets::{Preset, SettingsGroup, apply_partial, extract_groups, preset_settings};
+pub use segmask::{SegMask, interning_grids, with_grid_interner};
 pub use settings::*;
 
 use serde_json::Value;
+
+/// The settings sections behind an Edit-panel section (its eye switches them all off); none for an unknown panel.
+pub fn panel_sections(panel: &str) -> &'static [Section] {
+    match panel {
+        "light" => &[Section::Light, Section::Curve],
+        "color" => &[Section::Color, Section::Mixer, Section::BwMix, Section::Grading, Section::PointColor],
+        "effects" => &[Section::Effects, Section::Vignette, Section::Grain],
+        "detail" => &[Section::Detail],
+        "optics" => &[Section::Optics],
+        "lensBlur" => &[Section::LensBlur],
+        "channelMixer" => &[Section::ChannelMixer],
+        "calibration" => &[Section::Calibration],
+        _ => &[],
+    }
+}
 
 impl DevelopSettings {
     /// Settings for a freshly imported raw file (Lightroom applies capture sharpening and colour
@@ -27,6 +42,7 @@ impl DevelopSettings {
         s.wb.tint = as_shot_tint;
         s.detail.sharpen_amount = 40.0;
         s.detail.nr_color = 25.0;
+        s.detail.nr_outliers = true;
         s
     }
 
@@ -38,13 +54,113 @@ impl DevelopSettings {
         serde_json::from_value(v.clone())
     }
 
+    /// [`Self::to_json`] with the defaults it leaves out stated explicitly, for JSON that is copied, merged, scaled
+    /// or compared key by key (copy / paste, presets, Auto Sync): Remove Hot Pixels, AI Denoise, AI Defringe, Lens
+    /// Blur (its bokeh shape included), and the channel mixer when it is the identity. A merge needs to see a default value when copying it must
+    /// clear the target's setting, and a partial `channel_mixer` would otherwise zero the coefficients it doesn't name,
+    /// a mix returning to the identity would not sync, and a preset applied at an amount would not find its base value
+    /// (issue #2158). The stored JSON leaves these defaults out so existing settings keep their hashes. Glow is stated
+    /// for the same reason.
+    pub fn to_json_for_merge(&self) -> Value {
+        let mut v = self.to_json();
+        if let Some(effects) = v.get_mut("effects").and_then(Value::as_object_mut) {
+            effects.insert("glow".into(), serde_json::to_value(self.effects.glow).unwrap_or(Value::Null));
+        }
+        if let Some(detail) = v.get_mut("detail").and_then(Value::as_object_mut) {
+            detail.insert("nr_outliers".into(), Value::Bool(self.detail.nr_outliers));
+        }
+        if let Some(enhance) = v.get_mut("enhance").and_then(Value::as_object_mut) {
+            enhance.entry("denoise_on").or_insert(Value::Null);
+            enhance.entry("denoise_model").or_insert(Value::Null);
+        }
+        // AI Defringe's Amount and switch are left out at their defaults too: a paste from a photo without it must
+        // switch it off
+        if let Some(optics) = v.get_mut("optics").and_then(Value::as_object_mut) {
+            optics.insert("ai_defringe".into(), Value::from(self.optics.ai_defringe));
+            optics.insert("ai_defringe_on".into(), serde_json::json!(self.optics.ai_defringe_on));
+        }
+        // Lens Blur leaves out its Boost, Transition, focus mask, brushes, fixed shape and focus area at their
+        // defaults: copying Lens Blur must bring those back to the source's values too
+        if let Some(lens_blur) = v.get_mut("lens_blur").and_then(Value::as_object_mut) {
+            let b = &self.lens_blur;
+            lens_blur.insert("boost".into(), Value::from(b.boost));
+            lens_blur.insert("transition".into(), Value::from(b.transition));
+            lens_blur.insert("focus_mask".into(), serde_json::json!(b.focus_mask));
+            lens_blur.insert("focus_strokes".into(), serde_json::json!(b.focus_strokes));
+            lens_blur.insert("blur_strokes".into(), serde_json::json!(b.blur_strokes));
+            lens_blur.insert("shape".into(), serde_json::json!(b.shape));
+            lens_blur.insert("area".into(), serde_json::json!(b.area));
+            // a Circle bokeh is left out too: copying it over another shape must turn that back into a circle
+            lens_blur.insert("bokeh".into(), serde_json::json!(b.bokeh));
+        }
+        if let (Some(o), Ok(m)) = (v.as_object_mut(), serde_json::to_value(self.channel_mixer)) {
+            o.entry("channel_mixer").or_insert(m);
+        }
+        // (Convert Negative is omitted while it is off at its defaults, and its picks and
+        // measurement while unset: state them, so a copy from a photo that isn't a negative switches
+        // the conversion off, and one without picks clears the photo's own)
+        if let (Some(o), Ok(mut n)) = (v.as_object_mut(), serde_json::to_value(&self.negative)) {
+            if let Some(n) = n.as_object_mut() {
+                for k in ["base", "gray", "measured"] {
+                    n.entry(k).or_insert(Value::Null);
+                }
+                n.entry("measure_neutral").or_insert(Value::Bool(self.negative.measure_neutral));
+                n.entry("measure_border").or_insert(serde_json::json!(self.negative.measure_border));
+                // (the Advanced toning controls are left out at their defaults too: state them, so a copy resets them)
+                let d = &self.negative;
+                for (k, v) in [
+                    ("separation", d.separation),
+                    ("highlight_hue", d.highlight_hue),
+                    ("highlight_amount", d.highlight_amount),
+                    ("highlight_reach", d.highlight_reach),
+                    ("shadow_hue", d.shadow_hue),
+                    ("shadow_amount", d.shadow_amount),
+                    ("shadow_reach", d.shadow_reach),
+                    ("mid_hue", d.mid_hue),
+                    ("mid_amount", d.mid_amount),
+                    ("highlight_rolloff", d.highlight_rolloff),
+                    ("shadow_rolloff", d.shadow_rolloff),
+                ] {
+                    n.entry(k).or_insert(serde_json::json!(v));
+                }
+            }
+            o.insert("negative".into(), n);
+        }
+        v
+    }
+
+    /// [`Self::from_json`] for settings from outside the app, such as a sidecar's `lc:settings`
+    /// (issue #2555): kept in range as [`Self::merged`] keeps them.
+    pub fn from_untrusted_json(v: &Value) -> Result<DevelopSettings, serde_json::Error> {
+        let mut s = DevelopSettings::from_json(v)?;
+        s.keep_in_range(&DevelopSettings::default());
+        Ok(s)
+    }
+
     /// Merge a partial JSON object into these settings (fields not mentioned are kept). A white balance that
     /// names no [`WbScale`] keeps the meaning it always had (`Legacy`), whatever scale these settings were on: a
     /// partial from before the scale existed, or one that never said, must not become Kelvin by landing on
-    /// Kelvin settings. Out-of-range values are brought back into range ([`DevelopSettings::keep_in_range`]).
+    /// Kelvin settings. The base states what stored JSON leaves out ([`Self::to_json_for_merge`]), so a partial
+    /// `channel_mixer` names single coefficients, not zero-filled rows. Out-of-range values are brought back
+    /// into range ([`DevelopSettings::keep_in_range`]).
     pub fn merged(&self, partial: &Value) -> Result<DevelopSettings, serde_json::Error> {
-        let mut v = self.to_json();
+        // a measurement that comes without its border was made at the default one: the photo's own border stays with its own measurement
+        let partial = &*presets::with_measurement_border(partial);
+        let mut v = self.to_json_for_merge();
         presets::deep_merge(&mut v, partial);
+        // An exact model identity is a single choice; a partial must never retain the
+        // previous model's SHA when the new identity has no SHA.
+        if let Some(model) = partial.get("enhance").and_then(|e| e.get("denoise_model"))
+            && let Some(enhance) = v.get_mut("enhance").and_then(Value::as_object_mut)
+        {
+            enhance.insert("denoise_model".into(), model.clone());
+        }
+        // A measurement is one scan's, never a mix of two: a partial one replaces the photo's whole.
+        if let Some(m) = partial.get("negative").and_then(|n| n.get("measured"))
+            && let Some(negative) = v.get_mut("negative").and_then(Value::as_object_mut)
+        {
+            negative.insert("measured".into(), m.clone());
+        }
         let mut out = DevelopSettings::from_json(&v)?;
         if let Some(wb) = partial.get("wb").and_then(Value::as_object)
             && (wb.contains_key("temp") || wb.contains_key("tint"))
@@ -57,20 +173,25 @@ impl DevelopSettings {
     }
 
     /// What crs XMP import does to the values it reads, for settings that arrive as JSON (presets, `develop.merge`,
-    /// `render --settings`; issue #1946): every slider clamped through its control spec, point curves in 0..1, and a
-    /// crop with no area left as it was in `before`. Unrotated, the crop is clipped to the photo first; a turned crop
-    /// may reach past 0..1 and is left to the crop tools, which know the photo's size.
+    /// `render --settings`; issue #1946): every slider clamped through its control spec, point curves (the Tone
+    /// Curve's and each mask's local Curve) in 0..1, and a crop with no area left as it was in `before`. The angle is
+    /// kept within ±45° (not finite: 0). Unrotated, the crop is clipped to the photo first; a turned crop may reach past
+    /// 0..1 and is bounded where the photo's size is known (`CropGeometry::bounded`, applied by the pipeline).
     fn keep_in_range(&mut self, before: &DevelopSettings) {
         for c in controls::CONTROLS {
             if let Some(v) = controls::get(self, c.id) {
                 controls::set(self, c.id, v);
             }
         }
+        self.negative = self.negative.sanitized();
         let c = &mut self.curve;
-        for p in [&mut c.master, &mut c.red, &mut c.green, &mut c.blue].into_iter().flatten() {
+        let masks = self.masks.iter_mut().map(|m| &mut m.curve);
+        let local = masks.flat_map(|c| [&mut c.master, &mut c.red, &mut c.green, &mut c.blue]);
+        for p in [&mut c.master, &mut c.red, &mut c.green, &mut c.blue].into_iter().chain(local).flatten() {
             *p = lightcraft_geom::Point::new(p.x.clamp(0.0, 1.0), p.y.clamp(0.0, 1.0));
         }
         let g = &mut self.crop.geometry;
+        g.angle = if g.angle.is_finite() { g.angle.clamp(-45.0, 45.0) } else { 0.0 };
         if g.angle == 0.0 {
             g.rect = g.rect.intersect(&lightcraft_geom::Rect::UNIT);
         }
@@ -91,14 +212,23 @@ impl DevelopSettings {
         h
     }
 
-    /// True if nothing differs from a fresh default (ignoring white balance "as shot" values, and
-    /// the rendering process: that is not an edit).
+    /// True if nothing differs from a fresh default, ignoring as-shot white balance, the
+    /// rendering process and a denoiser choice on its own.
     pub fn is_unedited(&self) -> bool {
         let mut a = self.clone();
         let d = DevelopSettings::default();
         a.wb = d.wb;
         a.process = d.process;
+        a.enhance.denoise_model = None;
         a == d
+    }
+
+    /// Compare to a photo's default look, ignoring only the remembered model when AI Denoise contributes nothing.
+    pub fn matches_default_look(&self, mut defaults: Self) -> bool {
+        if self.enhance.denoise_model != defaults.enhance.denoise_model && self.denoise_amount() == 0.0 {
+            defaults.enhance.denoise_model.clone_from(&self.enhance.denoise_model);
+        }
+        self == &defaults
     }
 
     pub fn section_enabled(&self, section: &str) -> bool {
@@ -111,7 +241,7 @@ impl DevelopSettings {
     /// Calibration the pipeline switches off where it applies them. Borrowed when every section is on.
     pub fn effective(&self) -> std::borrow::Cow<'_, DevelopSettings> {
         let off = |section: &str| !self.section_enabled(section);
-        if !(off("light") || off("color") || off("detail")) {
+        if !(off("light") || off("color") || off("detail") || self.masks.iter().any(|m| !m.disabled_sections.is_empty())) {
             return std::borrow::Cow::Borrowed(self);
         }
         let mut d = self.clone();
@@ -128,7 +258,19 @@ impl DevelopSettings {
         if off("detail") {
             d.reset_section(Section::Detail);
         }
+        // a mask's own section eyes (its stored values stay in `self`)
+        for m in &mut d.masks {
+            if !m.disabled_sections.is_empty() {
+                *m = m.effective().into_owned();
+            }
+        }
         std::borrow::Cow::Owned(d)
+    }
+
+    /// Whether a raw is decoded with its single outlier photosites replaced: Remove Hot Pixels is on and the Detail
+    /// section's eye is too (an Edit-panel section that is off contributes nothing, as in [`Self::effective`]).
+    pub fn removes_hot_pixels(&self) -> bool {
+        self.detail.nr_outliers && self.section_enabled("detail")
     }
 
     /// How much of the AI-denoised picture to mix in, 0 (none) to 1 (all of it): the Denoise amount, unless the Detail
@@ -138,6 +280,12 @@ impl DevelopSettings {
         if a.is_finite() && self.enhance.denoise_enabled() && self.section_enabled("detail") { (a / 100.0).clamp(0.0, 1.0) as f32 } else { 0.0 }
     }
 
+    /// How much of AI Defringe's correction a render uses, 0..1 (0 when it is off or Optics is disabled).
+    pub fn ai_defringe_amount(&self) -> f32 {
+        let a = self.optics.ai_defringe;
+        if a.is_finite() && self.optics.ai_defringe_enabled() && self.section_enabled("optics") { (a / 100.0).clamp(0.0, 1.0) as f32 } else { 0.0 }
+    }
+
     pub fn set_section_enabled(&mut self, section: &str, on: bool) {
         self.disabled_sections.retain(|s| s != section);
         if !on {
@@ -145,7 +293,8 @@ impl DevelopSettings {
         }
     }
 
-    /// Reset every control in `section` to its default.
+    /// Reset every control in `section` to its default, and the settings of the section that are not
+    /// controls (the creative profile, the curve, the white balance mode, the bokeh shape).
     pub fn reset_section(&mut self, section: Section) {
         for c in controls::in_section(section) {
             controls::set(self, c.id, c.default);
@@ -156,17 +305,132 @@ impl DevelopSettings {
                 self.curve = d;
             }
             Section::Color => self.wb.mode = WbMode::AsShot,
-            Section::Detail => self.enhance.denoise_on = None,
+            Section::Optics => self.optics.ai_defringe_on = None,
+            Section::Detail => {
+                self.enhance.denoise_on = None;
+                self.enhance.denoise_model = None;
+                // not a slider: reset like them, to the general default (off)
+                self.detail.nr_outliers = false;
+            }
+            // the creative profile is not a control: the chosen look goes back to the default one,
+            // and so does the camera's own local tone mapping
+            Section::Profile => {
+                self.profile = Profile::default();
+            }
+            Section::Effects => self.effects.glow = Glow::default(),
+            // the preset, the mode, the picks and the measurement are not controls: the whole
+            // conversion goes back to off
+            Section::Negative => self.negative = Negative::default(),
+            Section::LensBlur => self.lens_blur.bokeh = Bokeh::default(),
             _ => {}
         }
     }
 
-    /// Next free mask id.
+    /// Whether control `id` differs from the same control in `base`. White balance differs when the mode does; As Shot
+    /// on both sides never differs (its numbers are the file's own). A control that either side lacks (an indexed one,
+    /// such as a Point Color sample) counts as the control's default. An unknown id differs in nothing.
+    pub fn control_differs(&self, base: &DevelopSettings, id: &str) -> bool {
+        let Some(spec) = controls::find(id) else { return false };
+        if id.starts_with("wb.") {
+            if self.wb.mode != base.wb.mode {
+                return true;
+            }
+            if self.wb.mode == WbMode::AsShot {
+                return false;
+            }
+        }
+        let v = controls::get(self, id).unwrap_or(spec.default);
+        let b = controls::get(base, id).unwrap_or(spec.default);
+        (v - b).abs() > 1e-9
+    }
+
+    /// Whether the Edit-panel section `panel` (`light`, `color`, `effects`, `detail`, `optics`, `lensBlur`,
+    /// `channelMixer` or `calibration`) holds a change from `base`, such as the photo's starting settings. An unknown
+    /// panel holds none.
+    pub fn panel_differs(&self, base: &DevelopSettings, panel: &str) -> bool {
+        panel_sections(panel).iter().any(|&s| self.section_differs(base, s))
+    }
+
+    /// Whether `section` differs from `base`: any of its sliders, and the settings of the section that are not sliders
+    /// (the ones [`Self::reset_section`] and the panel own, apart from the section's on/off switch and the rendering
+    /// process, which are not edits).
+    pub fn section_differs(&self, base: &DevelopSettings, section: Section) -> bool {
+        if controls::in_section(section).any(|c| self.control_differs(base, c.id)) {
+            return true;
+        }
+        match section {
+            Section::Light => self.hdr.enabled != base.hdr.enabled,
+            Section::Curve => {
+                let (a, b) = (&self.curve, &base.curve);
+                // lists that are equal, or that both draw the identity, render the same
+                let same = |x: &[lightcraft_geom::Point], y: &[lightcraft_geom::Point]| {
+                    x == y || (ToneCurve::point_curve_is_identity(x) && ToneCurve::point_curve_is_identity(y))
+                };
+                !(same(&a.master, &b.master) && same(&a.red, &b.red) && same(&a.green, &b.green) && same(&a.blue, &b.blue))
+            }
+            Section::Color => self.treatment != base.treatment || self.wb.mode != base.wb.mode,
+            Section::PointColor => self.point_colors != base.point_colors,
+            Section::Effects => {
+                let (a, b) = (&self.effects.glow, &base.effects.glow);
+                let active = |amount: f64| amount.is_finite() && amount > 0.0;
+                a.style != b.style && (active(a.amount) || active(b.amount))
+            }
+            // the style only shows once the vignette has an amount
+            Section::Vignette => self.vignette.style != base.vignette.style && (self.vignette.amount != 0.0 || base.vignette.amount != 0.0),
+            Section::Detail => {
+                // the switch counts by what it does: an unset one follows the amount
+                self.enhance.denoise_enabled() != base.enhance.denoise_enabled()
+                    // the remembered model is not an edit while AI Denoise contributes nothing
+                    || (self.enhance.denoise_model != base.enhance.denoise_model && self.enhance.denoise_enabled())
+                    || self.detail.nr_outliers != base.detail.nr_outliers
+            }
+            Section::Optics => {
+                self.optics.remove_ca != base.optics.remove_ca
+                    || self.optics.lens_profile != base.optics.lens_profile
+                    // the switch counts by what it does: an unset one follows the amount
+                    || self.optics.ai_defringe_enabled() != base.optics.ai_defringe_enabled()
+            }
+            Section::LensBlur => {
+                let (a, b) = (&self.lens_blur, &base.lens_blur);
+                a.enabled != b.enabled
+                    || a.focus_mask != b.focus_mask
+                    || a.focus_strokes != b.focus_strokes
+                    || a.blur_strokes != b.blur_strokes
+                    || a.shape != b.shape
+                    || a.area != b.area
+                    || a.bokeh != b.bokeh
+            }
+            _ => false,
+        }
+    }
+
+    /// The middle of the crop, in normalized photo coordinates (the photo's middle when the crop
+    /// isn't a usable rectangle).
+    pub fn crop_center(&self) -> lightcraft_geom::Point {
+        let r = self.crop.geometry.rect;
+        let (x, y) = ((r.x0 + r.x1) / 2.0, (r.y0 + r.y1) / 2.0);
+        if x.is_finite() && y.is_finite() { lightcraft_geom::Point::new(x, y) } else { lightcraft_geom::Point::new(0.5, 0.5) }
+    }
+
+    /// Next free mask id: one past the highest, or, when that is `u32::MAX` (ids come from files,
+    /// pastes and agents), the lowest one no mask uses.
     pub fn next_mask_id(&self) -> u32 {
-        self.masks.iter().map(|m| m.id).max().map_or(1, |m| m + 1)
+        match self.masks.iter().map(|m| m.id).max() {
+            None => 1,
+            // fewer masks than ids: one of the first `masks.len() + 1` is free
+            Some(max) => max
+                .checked_add(1)
+                .or_else(|| {
+                    let used: std::collections::HashSet<u32> = self.masks.iter().map(|m| m.id).collect();
+                    (1..=u32::MAX).find(|id| !used.contains(id))
+                })
+                .unwrap_or(0),
+        }
     }
 }
 
+#[cfg(test)]
+mod tests_negative;
 #[cfg(test)]
 mod tests_process;
 
@@ -174,6 +438,53 @@ mod tests_process;
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A point curve is the identity as the spline draws it: fewer than two distinct x values (points within 1e-9
+    /// merge), or points on the diagonal that reach both corners.
+    #[test]
+    fn a_point_curve_is_the_identity_when_the_spline_draws_it_so() {
+        let id =
+            |v: &[(f64, f64)]| ToneCurve::point_curve_is_identity(&v.iter().map(|&(x, y)| lightcraft_geom::Point::new(x, y)).collect::<Vec<_>>());
+        assert!(id(&[]) && id(&[(0.3, 0.7)]));
+        assert!(id(&[(0.5, 0.5), (0.5, 0.5)]) && id(&[(0.0, 0.0), (0.0, 0.0)]));
+        assert!(id(&[(0.5, 0.5), (0.5 + 5e-10, 0.5 + 5e-10)]), "within the spline's tolerance: one point");
+        assert!(id(&[(1.0, 1.0), (0.0, 0.0)]), "order does not matter");
+        assert!(id(&[(0.0, 0.0), (0.5, 0.5), (1.0, 1.0)]));
+        assert!(!id(&[(0.2, 0.2), (0.8, 0.8)]), "ends moved in");
+        assert!(!id(&[(0.5, 0.5), (0.5 + 2e-9, 0.5 + 2e-9)]), "two distinct points that stop short of the corners");
+        assert!(!id(&[(0.0, 0.0), (1.0, 0.9)]), "off the diagonal");
+    }
+
+    /// Remove Hot Pixels (#1345) is on for a newly imported raw and off for everything else, and an edit saved
+    /// before the box existed reads as off, so it renders as it did.
+    #[test]
+    fn hot_pixel_box_is_on_for_new_raws_only() {
+        assert!(DevelopSettings::for_raw(5500.0, 10.0).detail.nr_outliers);
+        assert!(!DevelopSettings::default().detail.nr_outliers);
+        let mut saved = DevelopSettings::for_raw(5500.0, 10.0).to_json();
+        let detail = saved.get_mut("detail").and_then(|d| d.as_object_mut()).unwrap();
+        assert!(detail.remove("nr_outliers").is_some());
+        let read = DevelopSettings::from_json(&saved).unwrap();
+        assert!(!read.detail.nr_outliers);
+        assert_eq!(read.detail.nr_color, 25.0, "the rest of the saved edit is kept");
+        assert_ne!(read.hash64(), DevelopSettings::for_raw(5500.0, 10.0).hash64(), "cached renders are told apart");
+        // off is omitted: an edit saved before the box keeps its JSON, and so its hash and cached thumbnails
+        assert_eq!(read.to_json(), saved);
+        // copying Detail still carries the box when it is off
+        let copied = crate::extract_groups(&read, &[crate::SettingsGroup::Detail]);
+        assert_eq!(copied["detail"]["nr_outliers"], false);
+        let mut target = DevelopSettings::for_raw(5500.0, 10.0).to_json();
+        crate::presets::deep_merge(&mut target, &copied);
+        assert!(!DevelopSettings::from_json(&target).unwrap().detail.nr_outliers);
+        // the Detail eye switches it off for the decode too, and Reset Detail resets it like the sliders
+        let mut raw = DevelopSettings::for_raw(5500.0, 10.0);
+        assert!(raw.removes_hot_pixels());
+        raw.set_section_enabled("detail", false);
+        assert!(!raw.removes_hot_pixels());
+        raw.set_section_enabled("detail", true);
+        raw.reset_section(Section::Detail);
+        assert!(!raw.detail.nr_outliers && !raw.removes_hot_pixels());
+    }
 
     #[test]
     fn serde_roundtrip_default_and_edited() {
@@ -200,6 +511,81 @@ mod tests {
         let back = DevelopSettings::from_json(&v).unwrap();
         assert_eq!(back, s);
         assert_ne!(back.hash64(), DevelopSettings::default().hash64());
+    }
+
+    /// Issue #2158: an untouched channel mixer adds nothing to the settings (so every saved edit and cached preview
+    /// keeps its JSON and hash), a touched one round-trips, and the section resets to the identity.
+    #[test]
+    fn channel_mixer_is_invisible_until_used() {
+        let s = DevelopSettings::default();
+        assert!(s.to_json().get("channel_mixer").is_none());
+        let mut m = s.clone();
+        assert!(controls::set(&mut m, "channelMixer.red.blue", 100.0));
+        assert!(controls::set(&mut m, "channelMixer.red.red", 0.0));
+        assert_eq!(controls::get(&m, "channelMixer.red.blue"), Some(100.0));
+        assert_eq!(m.to_json()["channel_mixer"]["red"], json!({"red": 0.0, "green": 0.0, "blue": 100.0}));
+        assert_eq!(DevelopSettings::from_json(&m.to_json()).unwrap(), m);
+        assert_ne!(m.hash64(), s.hash64());
+        assert!(!m.is_unedited());
+        // out of range clamps through the control spec
+        assert!(controls::set(&mut m, "channelMixer.green.red", 900.0));
+        assert_eq!(m.channel_mixer.green.red, 200.0);
+        m.reset_section(Section::ChannelMixer);
+        assert!(m.channel_mixer.is_identity());
+        assert_eq!(m.hash64(), s.hash64());
+        // settings saved before the mixer existed read as the identity
+        let old = json!({"version": SCHEMA_VERSION, "light": {"exposure": 0.5}});
+        assert!(DevelopSettings::from_json(&old).unwrap().channel_mixer.is_identity());
+    }
+
+    /// A partial `channel_mixer` merged onto identity settings names single coefficients: the ones it
+    /// doesn't mention keep the identity, because `to_json` leaves an identity mixer out and serde would
+    /// otherwise fill the missing `MixRow` fields with zero (issue #2158 review).
+    #[test]
+    fn merged_partial_channel_mixer_keeps_the_unmentioned_coefficients() {
+        let s = DevelopSettings::default();
+        let m = s.merged(&json!({"channel_mixer": {"red": {"blue": 100.0}}})).unwrap();
+        assert_eq!(m.channel_mixer.red, MixRow { red: 100.0, green: 0.0, blue: 100.0 }, "red keeps its own 100 %");
+        assert_eq!(m.channel_mixer.green, MixRow { green: 100.0, ..MixRow::default() });
+        assert_eq!(m.channel_mixer.blue, MixRow { blue: 100.0, ..MixRow::default() });
+        // the same partial over a stored mix keeps the stored coefficients it doesn't name
+        let mut mixed = s.clone();
+        controls::set(&mut mixed, "channelMixer.green.green", 50.0);
+        let m = mixed.merged(&json!({"channel_mixer": {"red": {"blue": 100.0}}})).unwrap();
+        assert_eq!(m.channel_mixer.red, MixRow { red: 100.0, green: 0.0, blue: 100.0 });
+        assert_eq!(m.channel_mixer.green, MixRow { green: 50.0, ..MixRow::default() });
+    }
+
+    #[test]
+    fn a_masks_local_curve_is_written_only_when_it_has_points() {
+        use lightcraft_geom::Point;
+        let mut s = DevelopSettings::default();
+        s.masks.push(Mask { id: 1, ..Default::default() });
+        // no curve: the mask's JSON (and so `hash64`) is what it was before masks had one
+        let plain = s.to_json();
+        assert!(plain["masks"][0].get("curve").is_none());
+        let old = json!({"masks": [{"id": 1, "name": "Mask 1", "visible": true, "invert": false, "components": [], "adjust": {}}]});
+        assert_eq!(DevelopSettings::from_json(&old).unwrap().masks[0].curve, PointCurves::default());
+        // a curve is kept channel by channel, and only the channels that have points are written
+        s.masks[0].curve.master = vec![Point::new(0.0, 0.0), Point::new(0.5, 0.65), Point::new(1.0, 1.0)];
+        s.masks[0].curve.blue = vec![Point::new(0.0, 0.1), Point::new(1.0, 1.0)];
+        let v = s.to_json();
+        assert_eq!(v["masks"][0]["curve"].as_object().map(|o| o.len()), Some(2));
+        let back = DevelopSettings::from_json(&v).unwrap();
+        assert_eq!(back, s);
+        assert_ne!(back.hash64(), DevelopSettings::from_json(&plain).unwrap().hash64());
+        // points along the whole diagonal are linear but still kept as the editor placed them
+        let mut diag = PointCurves { red: vec![Point::new(0.0, 0.0), Point::new(0.4, 0.4), Point::new(1.0, 1.0)], ..Default::default() };
+        assert!(diag.is_identity() && !diag.is_empty());
+        // a lone point draws no curve; a second one off the diagonal does
+        diag.channel_mut("rgb").unwrap().push(Point::new(0.2, 0.3));
+        assert!(diag.is_identity() && diag.master.len() == 1);
+        diag.channel_mut("rgb").unwrap().push(Point::new(1.0, 1.0));
+        assert!(!diag.is_identity());
+        assert!(diag.channel("alpha").is_none());
+        // ends moved in along it are not: the curve holds flat past them
+        let inset = PointCurves { blue: vec![Point::new(0.25, 0.25), Point::new(1.0, 1.0)], ..Default::default() };
+        assert!(!inset.is_identity());
     }
 
     #[test]
@@ -255,6 +641,26 @@ mod tests {
     }
 
     #[test]
+    fn a_circle_bokeh_is_not_serialized_so_existing_hashes_stay() {
+        let mut s = DevelopSettings::default();
+        s.lens_blur.enabled = true;
+        s.lens_blur.amount = 40.0;
+        assert!(s.to_json()["lens_blur"].get("bokeh").is_none(), "Circle must not change the settings JSON or hash64");
+        for b in Bokeh::ALL.into_iter().skip(1) {
+            let mut shaped = s.clone();
+            shaped.lens_blur.bokeh = b;
+            assert!(shaped.to_json()["lens_blur"].get("bokeh").is_some(), "{b:?}");
+            assert_ne!(shaped.hash64(), s.hash64(), "{b:?}");
+            assert_eq!(DevelopSettings::from_json(&shaped.to_json()).unwrap(), shaped);
+        }
+        let read = |v: &str| s.merged(&json!({"lens_blur": {"bokeh": v}})).unwrap().lens_blur.bokeh;
+        assert_eq!(read("blades5"), Bokeh::Blades5);
+        assert_eq!(read("catEye"), Bokeh::CatEye);
+        // a shape this build doesn't know is a circle
+        assert_eq!(read("heart"), Bokeh::Circle);
+    }
+
+    #[test]
     fn hdr_peak_is_finite_for_a_non_finite_headroom() {
         let mut h = Hdr { enabled: true, max_ev: f64::NAN, ..Hdr::default() };
         assert_eq!(h.peak(), (Hdr::DEFAULT_MAX_EV as f32).exp2());
@@ -269,6 +675,122 @@ mod tests {
         let s = DevelopSettings::from_json(&json!({"light": {"exposure": 0.5}, "futureThing": 3})).unwrap();
         assert_eq!(s.light.exposure, 0.5);
         assert_eq!(s.grading.blending, 50.0);
+    }
+
+    /// Settings with one colour-range mask of `n` distinct samples (built in code, so not capped).
+    fn color_range_settings(n: usize) -> DevelopSettings {
+        let samples = (0..n).map(|i| [i as f64 / 1000.0, 0.1, -0.1]).collect();
+        let mut s = DevelopSettings::default();
+        s.masks.push(Mask {
+            id: 1,
+            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: MaskShape::ColorRange { samples, refine: 50.0 } }],
+            ..Default::default()
+        });
+        s
+    }
+
+    fn color_range_samples(s: &DevelopSettings) -> &[[f64; 3]] {
+        match s.masks.first().and_then(|m| m.components.first()).map(|c| &c.shape) {
+            Some(MaskShape::ColorRange { samples, .. }) => samples,
+            other => panic!("expected a colour range, got {other:?}"),
+        }
+    }
+
+    /// Issue #2556: `mask.add`/`mask.update` capped a colour range's samples, but a sidecar `lc:settings`, a
+    /// preset, `develop.merge`, `render --settings` or a catalog / history load took any number (render cost is
+    /// pixels x samples). Every load now keeps the first [`MAX_COLOR_RANGE_SAMPLES`], in order.
+    #[test]
+    fn color_range_samples_are_capped_however_settings_load() {
+        let big = color_range_settings(1000);
+        let want = &color_range_samples(&big)[..MAX_COLOR_RANGE_SAMPLES];
+        let v = big.to_json();
+        let loaded = DevelopSettings::from_json(&v).unwrap();
+        assert_eq!(color_range_samples(&loaded).len(), MAX_COLOR_RANGE_SAMPLES);
+        assert_eq!(color_range_samples(&loaded), want);
+        let from_str: DevelopSettings = serde_json::from_str(&v.to_string()).unwrap();
+        assert_eq!(color_range_samples(&from_str), want);
+        // `develop.merge`, `render --settings` and presets merge a partial
+        let merged = DevelopSettings::default().merged(&json!({"masks": v["masks"]})).unwrap();
+        assert_eq!(color_range_samples(&merged), want);
+        let preset =
+            Preset { id: "p".into(), name: "P".into(), group: "G".into(), settings: json!({"masks": v["masks"]}), favorite: false, builtin: false };
+        assert_eq!(color_range_samples(&preset.apply(&DevelopSettings::default(), 1.0)), want);
+        // a capped list round-trips, and a short one is unchanged
+        assert_eq!(DevelopSettings::from_json(&loaded.to_json()).unwrap(), loaded);
+        let few = color_range_settings(2);
+        assert_eq!(DevelopSettings::from_json(&few.to_json()).unwrap(), few);
+        // a list that isn't samples is still refused
+        let mut bad = v.clone();
+        bad["masks"][0]["components"][0]["shape"]["samples"] = json!([[0.1, 0.2]]);
+        assert!(DevelopSettings::from_json(&bad).is_err());
+    }
+
+    /// A mask's section eyes (Lightroom Classic): off = neutral in the effective copy only, never serialised when all are on.
+    #[test]
+    fn mask_sections_are_neutral_when_off_and_keep_their_values() {
+        let mut s = DevelopSettings::default();
+        let adjust = LocalAdjustments {
+            exposure: 1.0,
+            temp: 20.0,
+            color_sat: 50.0,
+            clarity: 30.0,
+            grain: 40.0,
+            sharpness: 10.0,
+            amount: 80.0,
+            ..Default::default()
+        };
+        s.masks.push(Mask { id: 1, adjust, ..Default::default() });
+        s.masks.push(Mask { id: 2, adjust, ..Default::default() });
+        // all eyes on: no key in the JSON, borrowed copy, older JSON loads
+        let v = s.to_json();
+        assert!(v["masks"][0].get("disabled_sections").is_none(), "{}", v["masks"][0]);
+        assert!(matches!(s.effective(), std::borrow::Cow::Borrowed(_)));
+        assert_eq!(DevelopSettings::from_json(&v).unwrap(), s);
+        let on_hash = s.hash64();
+        // tone off on mask 1 only
+        s.masks[0].set_section_enabled("tone", false);
+        assert_ne!(s.hash64(), on_hash, "the eye is part of the cache key");
+        let e = s.effective();
+        assert_eq!(e.masks[0].adjust.exposure, 0.0);
+        assert_eq!(e.masks[1].adjust.exposure, 1.0);
+        let rest = LocalAdjustments { exposure: 0.0, ..adjust };
+        assert_eq!(e.masks[0].adjust, rest, "only the tone fields change");
+        assert_eq!(s.masks[0].adjust.exposure, 1.0, "the stored value stays");
+        assert_eq!(DevelopSettings::from_json(&s.to_json()).unwrap(), s);
+        // each section reaches its own fields; amount belongs to none
+        for (section, f) in [
+            ("color", (|a: &LocalAdjustments| (a.temp, a.color_sat)) as fn(&LocalAdjustments) -> (f64, f64)),
+            ("effects", |a| (a.clarity, a.grain)),
+            ("detail", |a| (a.sharpness, 0.0)),
+        ] {
+            let mut m = Mask { adjust, ..Default::default() };
+            m.set_section_enabled(section, false);
+            assert_eq!(f(&m.effective().adjust), (0.0, 0.0), "{section}");
+            assert_eq!(m.effective().adjust.amount, 80.0);
+            assert_eq!(m.effective().adjust.exposure, 1.0, "{section} leaves tone");
+        }
+        // pointColor clears the mask's own samples, no slider
+        let mut m = Mask { adjust, ..Default::default() };
+        m.point_colors.push(PointColor { hue_shift: 40.0, ..Default::default() });
+        m.set_section_enabled("pointColor", false);
+        assert_eq!(m.effective().adjust, adjust);
+        assert!(m.effective().point_colors.is_empty());
+        assert_eq!(m.point_colors.len(), 1, "the stored samples stay");
+        // and curve the mask's local Curve
+        let mut m = Mask { adjust, ..Default::default() };
+        m.curve.red.push(lightcraft_geom::Point::new(0.5, 0.7));
+        m.set_section_enabled("curve", false);
+        assert_eq!(m.effective().adjust, adjust);
+        assert!(m.effective().curve.is_empty());
+        assert_eq!(m.curve.red.len(), 1, "the stored points stay");
+        // back on: same JSON and hash as before
+        s.masks[0].set_section_enabled("tone", true);
+        assert_eq!(s.hash64(), on_hash);
+        assert!(matches!(s.effective(), std::borrow::Cow::Borrowed(_)));
+        // the global section eyes still combine with a mask's
+        s.masks[0].set_section_enabled("tone", false);
+        s.set_section_enabled("detail", false);
+        assert_eq!(s.effective().masks[0].adjust.exposure, 0.0);
     }
 
     #[test]
@@ -292,6 +814,9 @@ mod tests {
         // point curves stay in 0..1, as an imported XMP curve does
         let m = base.merged(&json!({"curve": {"master": [{"x": -3, "y": 0}, {"x": 1, "y": 1e308}]}})).unwrap();
         assert_eq!(m.curve.master, vec![lightcraft_geom::Point::new(0.0, 0.0), lightcraft_geom::Point::new(1.0, 1.0)]);
+        // and so do a mask's local Curves
+        let m = base.merged(&json!({"masks": [{"id": 1, "curve": {"blue": [{"x": 2, "y": -1}, {"x": 0.5, "y": 0.5}]}}]})).unwrap();
+        assert_eq!(m.masks[0].curve.blue, vec![lightcraft_geom::Point::new(1.0, 0.0), lightcraft_geom::Point::new(0.5, 0.5)]);
         // a crop with no area is left out, as XMP import leaves out one whose edges are inverted
         for rect in
             [json!({"x0": 0.9, "x1": 0.1, "y0": 0, "y1": 1}), json!({"x0": 1e308, "x1": -1e308, "y0": 0, "y1": 1}), json!({"x0": 0.5, "x1": 0.5})]
@@ -314,6 +839,77 @@ mod tests {
         assert!(!s.is_unedited());
         s.reset_section(Section::Light);
         assert!(s.is_unedited());
+    }
+
+    #[test]
+    fn resetting_the_profile_section_restores_the_default_profile() {
+        // the chosen creative profile is not a control, so resetting the section must restore it too
+        let mut s = DevelopSettings::default();
+        s.profile.id = "lc.muted.matte-soft".into();
+        s.profile.amount = 40.0;
+        s.reset_section(Section::Profile);
+        assert_eq!(s.profile.id, "lc.color", "the creative profile is reset to the default one");
+        assert_eq!(s.profile.amount, 100.0);
+    }
+
+    #[test]
+    fn resetting_the_profile_section_clears_the_camera_local_tone() {
+        // the camera's local tone mapping is not a control either: a Profile reset switches it off
+        let mut s = DevelopSettings::default();
+        s.profile.camera_local_tone = true;
+        s.reset_section(Section::Profile);
+        assert!(!s.profile.camera_local_tone);
+    }
+
+    #[test]
+    fn resetting_optics_clears_the_ai_defringe_switch() {
+        // switched off by hand, then Optics reset: a later Amount turns it on, as on a fresh photo
+        let mut s = DevelopSettings::default();
+        s.optics.ai_defringe = 60.0;
+        s.optics.ai_defringe_on = Some(false);
+        s.reset_section(Section::Optics);
+        assert_eq!((s.optics.ai_defringe, s.optics.ai_defringe_on), (0.0, None));
+        s.optics.ai_defringe = 30.0;
+        assert!(s.optics.ai_defringe_enabled());
+    }
+
+    #[test]
+    fn pasting_from_a_photo_without_ai_defringe_switches_it_off() {
+        let mut target = DevelopSettings::default();
+        target.optics.ai_defringe = 60.0;
+        target.optics.ai_defringe_on = Some(true);
+        let pasted = target.merged(&DevelopSettings::default().to_json_for_merge()).unwrap();
+        assert_eq!((pasted.optics.ai_defringe, pasted.optics.ai_defringe_on), (0.0, None));
+        assert!(!pasted.optics.ai_defringe_enabled());
+    }
+
+    #[test]
+    fn copying_a_circle_bokeh_over_a_ring_makes_it_a_circle() {
+        let mut target = DevelopSettings::default();
+        target.lens_blur.bokeh = Bokeh::Ring;
+        let source = DevelopSettings::default();
+        assert!(source.to_json()["lens_blur"].get("bokeh").is_none(), "the stored JSON still leaves a circle out");
+        let pasted = target.merged(&source.to_json_for_merge()).unwrap();
+        assert_eq!(pasted.lens_blur.bokeh, Bokeh::Circle);
+        let group = presets::extract_groups(&source, &[presets::SettingsGroup::LensBlur]);
+        assert_eq!(presets::apply_partial(&target, &group, 1.0).lens_blur.bokeh, Bokeh::Circle);
+    }
+
+    #[test]
+    fn copying_lens_blur_brings_back_the_fields_left_out_at_their_defaults() {
+        let mut source = DevelopSettings::default();
+        source.lens_blur.enabled = true;
+        source.lens_blur.amount = 60.0;
+        let mut target = source.clone();
+        target.lens_blur.boost = 40.0;
+        target.lens_blur.transition = 90.0;
+        target.lens_blur.focus_mask = Some(3);
+        target.lens_blur.focus_strokes = vec![BrushStroke::default()];
+        target.lens_blur.blur_strokes = vec![BrushStroke::default()];
+        target.lens_blur.shape = FocusShape::Round;
+        target.lens_blur.area = Some(FocusArea { center: lightcraft_geom::Point::new(0.3, 0.4), rx: 0.1, ry: 0.1 });
+        let group = presets::extract_groups(&source, &[presets::SettingsGroup::LensBlur]);
+        assert_eq!(presets::apply_partial(&target, &group, 1.0).lens_blur, source.lens_blur);
     }
 
     #[test]
@@ -362,5 +958,141 @@ mod tests {
         assert!(s.enhance.denoise_enabled());
         s.reset_section(Section::Detail);
         assert_eq!(s.enhance.denoise_on, None);
+    }
+
+    #[test]
+    fn detail_copies_the_entire_denoiser_identity_or_clears_it() {
+        let original = DevelopSettings::default();
+        let saved = original.to_json();
+        assert!(saved["enhance"].get("denoise_model").is_none());
+        assert_eq!(DevelopSettings::from_json(&saved).unwrap().hash64(), original.hash64());
+
+        let mut target = original.clone();
+        target.enhance.denoise_model = Some(DenoiseModelPin { id: "external".into(), version: "1".into(), sha256: Some("a".repeat(64)) });
+        assert!(target.is_unedited());
+        assert_ne!(target.hash64(), original.hash64());
+        target.enhance.denoise_on = Some(false);
+
+        let mut picked = original.clone();
+        picked.enhance.denoise_model = Some(DenoiseModelPin { id: "builtin".into(), version: "5".into(), sha256: None });
+        let groups = &[SettingsGroup::Detail];
+        let patch = extract_groups(&picked, groups);
+        assert_eq!(apply_partial(&target, &patch, 0.25).enhance.denoise_model, target.enhance.denoise_model);
+        for amount in [0.5, 1.0] {
+            let applied = apply_partial(&target, &patch, amount);
+            assert_eq!(applied.enhance.denoise_model, picked.enhance.denoise_model);
+            assert!(applied.enhance.denoise_on.is_none());
+        }
+        let cleared = apply_partial(&target, &extract_groups(&original, groups), 1.0);
+        assert_eq!(cleared.enhance, original.enhance);
+        picked.reset_section(Section::Detail);
+        assert!(picked.enhance.denoise_model.is_none());
+    }
+
+    #[test]
+    fn next_mask_id_after_the_highest_id_is_unused() {
+        // ids come from files, pastes and agents: one at the limit must not overflow (a panic in
+        // debug builds) or wrap to an id another mask has
+        let mut s = DevelopSettings::default();
+        assert_eq!(s.next_mask_id(), 1);
+        s.masks = vec![Mask { id: u32::MAX, ..Default::default() }, Mask { id: 1, ..Default::default() }];
+        let next = s.next_mask_id();
+        assert!(!s.masks.iter().any(|m| m.id == next), "{next}");
+        assert_eq!(next, 2);
+    }
+
+    /// The Edit panel marks a section that holds a change from the photo's starting settings (issue #5674), and only
+    /// that one.
+    #[test]
+    fn panels_differ_where_the_settings_differ() {
+        const PANELS: [&str; 8] = ["light", "color", "effects", "detail", "optics", "lensBlur", "channelMixer", "calibration"];
+        let base = DevelopSettings::for_raw(5200.0, 4.0);
+        let marked = |s: &DevelopSettings| PANELS.into_iter().filter(|p| s.panel_differs(&base, p)).collect::<Vec<_>>();
+        assert!(marked(&base).is_empty(), "the starting settings differ from themselves nowhere");
+
+        let mut exposed = base.clone();
+        exposed.light.exposure = 0.5;
+        assert_eq!(marked(&exposed), ["light"]);
+        exposed.light.exposure = 0.0;
+        assert!(marked(&exposed).is_empty(), "the mark goes with the last change");
+
+        let mut curved = base.clone();
+        curved.curve.master =
+            vec![lightcraft_geom::Point::new(0.0, 0.0), lightcraft_geom::Point::new(0.5, 0.6), lightcraft_geom::Point::new(1.0, 1.0)];
+        assert_eq!(marked(&curved), ["light"], "a tone curve edit belongs to Light");
+
+        // a point curve that still draws the identity is not an edit
+        let mut straight = base.clone();
+        straight.curve.master =
+            vec![lightcraft_geom::Point::new(0.0, 0.0), lightcraft_geom::Point::new(0.5, 0.5), lightcraft_geom::Point::new(1.0, 1.0)];
+        assert!(marked(&straight).is_empty());
+
+        // a bokeh shape alone is a Lens Blur edit, and going back to Circle clears it
+        let mut ringed = base.clone();
+        ringed.lens_blur.bokeh = Bokeh::Ring;
+        assert_eq!(marked(&ringed), ["lensBlur"]);
+        let mut reset = ringed.clone();
+        ringed.lens_blur.bokeh = Bokeh::Circle;
+        assert!(marked(&ringed).is_empty());
+        reset.reset_section(Section::LensBlur);
+        assert!(marked(&reset).is_empty(), "resetting the section clears it too");
+
+        // a switch left explicitly off at amount 0 renders as the unset one
+        let mut switched = base.clone();
+        switched.enhance.denoise_on = Some(false);
+        switched.optics.ai_defringe_on = Some(false);
+        assert!(marked(&switched).is_empty());
+
+        // As Shot is the file's own numbers: they are not an edit; leaving As Shot is
+        let mut other_numbers = base.clone();
+        other_numbers.wb.temp = 3000.0;
+        other_numbers.wb.tint = -40.0;
+        assert!(!other_numbers.panel_differs(&base, "color"));
+        let mut daylight = base.clone();
+        daylight.wb.mode = WbMode::Daylight;
+        assert!(daylight.panel_differs(&base, "color"));
+
+        assert!(!exposed.panel_differs(&base, "nonsense"));
+        let mut all = base.clone();
+        all.light.exposure = 1.0;
+        all.wb.mode = WbMode::Daylight;
+        assert!(!all.panel_differs(&base, "nonsense") && !all.panel_differs(&base, ""));
+    }
+}
+
+#[cfg(test)]
+mod glow_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn glow_style_marks_effects_when_glow_has_an_amount() {
+        let mut base = DevelopSettings::default();
+        let mut styled = base.clone();
+        styled.effects.glow.style = GlowStyle::Streak;
+        assert!(!styled.panel_differs(&base, "effects"));
+
+        base.effects.glow.amount = 60.0;
+        styled.effects.glow.amount = 60.0;
+        assert!(styled.panel_differs(&base, "effects"));
+    }
+
+    #[test]
+    fn glow_survives_roundtrip_copy_and_reset() {
+        let s = DevelopSettings::default().merged(&json!({"effects":{"glow":{"style":"streak","amount":70,"spread":85,"direction":45}}})).unwrap();
+        assert_eq!(DevelopSettings::from_json(&s.to_json()).unwrap(), s);
+        let patch = extract_groups(&s, &[SettingsGroup::Effects]);
+        let copied = DevelopSettings::default().merged(&patch).unwrap();
+        assert_eq!(copied.effects.glow, s.effects.glow);
+        let mut reset = s.clone();
+        reset.reset_section(Section::Effects);
+        assert_eq!(reset.effects.glow, Glow::default());
+        let clamped = s.merged(&json!({"effects":{"glow":{"amount":999,"direction":999,"range":-30}}})).unwrap();
+        assert_eq!(clamped.effects.glow.amount, 100.0);
+        assert_eq!(clamped.effects.glow.direction, 180.0);
+        assert_eq!(clamped.effects.glow.range, 0.0);
+        assert!(DevelopSettings::default().to_json().pointer("/effects/glow").is_none());
+        let old = DevelopSettings::from_json(&json!({"effects":{"clarity":10}})).unwrap();
+        assert_eq!(old.effects.glow, Glow::default());
     }
 }

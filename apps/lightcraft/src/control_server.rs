@@ -37,9 +37,14 @@ pub fn start(port: u16, ctx: egui::Context) -> Receiver<ControlRequest> {
     rx
 }
 
+/// The connections `incoming` accepts, calling `wait` after each failed accept.
+fn accepted<T>(incoming: impl Iterator<Item = std::io::Result<T>>, mut wait: impl FnMut()) -> impl Iterator<Item = T> {
+    incoming.filter_map(move |conn| conn.map_err(|_| wait()).ok())
+}
+
 fn accept_loop(listener: TcpListener, tx: Sender<ControlRequest>, ctx: egui::Context) {
     let open = Arc::new(AtomicUsize::new(0));
-    for stream in listener.incoming().flatten() {
+    for stream in accepted(listener.incoming(), || std::thread::sleep(ACCEPT_RETRY)) {
         let _ = spawn_connection(stream, tx.clone(), ctx.clone(), Arc::clone(&open), IDLE_TIMEOUT);
     }
 }
@@ -58,10 +63,14 @@ fn spawn_connection(
         return None;
     }
     Some(std::thread::spawn(move || {
-        serve(stream, &tx, &ctx, idle_timeout);
+        serve(stream, &tx, &ctx, idle_timeout, REPLY_TIMEOUT);
         open.fetch_sub(1, Ordering::SeqCst);
     }))
 }
+
+/// How long the accept loop waits after a failed accept. Accepting can keep failing, for example while the app has
+/// no file descriptors left, and retrying at once would keep a core busy until it recovers.
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 
 /// Five minutes allows pauses between automation commands without retaining abandoned slots forever.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -82,18 +91,52 @@ pub const HIDDEN_WINDOW_ERROR: &str = "the app drew no frame for 5 s, so the req
 /// while a client is connected (a link in the browser, Show in Explorer, an external editor) kept a
 /// copy of the connection: closing it then reached the client only when that program exited, as a
 /// reset instead of a clean close.
-fn serve(stream: TcpStream, tx: &Sender<ControlRequest>, ctx: &egui::Context, idle_timeout: Duration) {
+fn serve(stream: TcpStream, tx: &Sender<ControlRequest>, ctx: &egui::Context, idle_timeout: Duration, reply_timeout: Duration) {
     if let Err(e) = stream.set_read_timeout(Some(idle_timeout)) {
         log::warn!("control connection closed: could not set idle read timeout: {e}");
         return;
     }
-    serve_lines(&stream, &stream, |method, params| {
+    serve_stream(stream, |method, params| {
         let (req, rrx) = ControlRequest::new(method, params);
         let state = Arc::clone(&req.state);
         tx.send(req).ok()?;
         ctx.request_repaint();
-        Some(await_reply(&rrx, &state, || ctx.cumulative_pass_nr(), || ctx.request_repaint(), NO_FRAMES_AFTER, REPLY_TIMEOUT))
+        Some(await_reply(&rrx, &state, || ctx.cumulative_pass_nr(), || ctx.request_repaint(), NO_FRAMES_AFTER, reply_timeout))
     });
+}
+
+/// The longest a closing connection is drained, however slowly its peer keeps sending.
+const DRAIN_TIME: Duration = Duration::from_secs(1);
+
+/// [`serve_lines`] on a socket, then close it so the peer reads every reply.
+fn serve_stream(stream: TcpStream, handle: impl FnMut(String, Value) -> Option<Value>) {
+    serve_lines(&stream, &stream, handle);
+    close_gracefully(&stream);
+}
+
+/// Close a connection the server is done with without destroying its last reply. A socket closed
+/// while the peer's later lines are unread, or arrive after it, answers them with a reset, and a
+/// reset can discard the replies the peer has not read yet (on Windows it does): the client sees
+/// "connection reset" instead of why. Send FIN, then read and drop what is left (at most
+/// [`MAX_LINE`] bytes, 500 ms per read and [`DRAIN_TIME`] in all) before closing. From #1970
+/// (LochLogic).
+fn close_gracefully(stream: &TcpStream) {
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let start = std::time::Instant::now();
+    let mut sink = [0u8; 8192];
+    let mut left = MAX_LINE;
+    let mut reader = stream;
+    while left > 0 {
+        // a peer that keeps trickling bytes must not hold the connection slot past DRAIN_TIME
+        let wait = DRAIN_TIME.saturating_sub(start.elapsed()).min(Duration::from_millis(500));
+        if wait.is_zero() || stream.set_read_timeout(Some(wait)).is_err() {
+            break;
+        }
+        match reader.read(&mut sink) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => left = left.saturating_sub(n),
+        }
+    }
 }
 
 /// Wait for a request's reply. While the app has not picked the request up and `frames` (its
@@ -170,15 +213,40 @@ fn parse_line(bytes: &[u8]) -> Line {
     }
 }
 
+/// The error of the notice sent when an idle connection is closed. Clients match the reply's
+/// `"closed": "idle"` marker; `crates/mcp/src/backend.rs` also matches this text, for apps from
+/// before the marker, so keep the two in step.
+const IDLE_CLOSE_ERROR: &str = "control connection idle read timed out; closing the connection";
+
+/// Why the server closes a connection; its error reply says so.
+#[derive(Debug, PartialEq)]
+enum Closing {
+    /// Nothing complete arrived within the idle timeout. Nothing more is read, so a request that
+    /// crosses the notice is never run: the reply carries `"closed": "idle"` to tell clients it is
+    /// safe to send that request again on a new connection.
+    Idle,
+    /// Junk, an overlong line or a failed read.
+    Error(String),
+}
+
+impl Closing {
+    fn reply(&self) -> Value {
+        match self {
+            Self::Idle => json!({"ok": false, "error": IDLE_CLOSE_ERROR, "closed": "idle"}),
+            Self::Error(e) => json!({"ok": false, "error": e}),
+        }
+    }
+}
+
 /// Read one `\n`-terminated line of at most `max` bytes into `buf` (newline stripped).
 /// `Ok(false)` at end of stream; `Err` when the line is too long or the read fails.
-fn read_bounded_line(reader: &mut impl BufRead, buf: &mut Vec<u8>, max: usize) -> Result<bool, String> {
+fn read_bounded_line(reader: &mut impl BufRead, buf: &mut Vec<u8>, max: usize) -> Result<bool, Closing> {
     buf.clear();
     // `take` bounds the bytes buffered for one line: a peer can't make us allocate more than `max`.
     let limit = u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1);
     let n = reader.take(limit).read_until(b'\n', buf).map_err(|e| match e.kind() {
-        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => "control connection idle read timed out; closing the connection".to_string(),
-        _ => e.to_string(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => Closing::Idle,
+        _ => Closing::Error(e.to_string()),
     })?;
     if n == 0 {
         return Ok(false);
@@ -191,7 +259,7 @@ fn read_bounded_line(reader: &mut impl BufRead, buf: &mut Vec<u8>, max: usize) -
         return Ok(true);
     }
     if buf.len() > max {
-        return Err(format!("request line longer than {max} bytes; closing the connection"));
+        return Err(Closing::Error(format!("request line longer than {max} bytes; closing the connection")));
     }
     // Last line without a newline, then end of stream.
     Ok(true)
@@ -204,12 +272,12 @@ fn serve_lines<R: Read, W: Write>(read: R, mut out: W, mut handle: impl FnMut(St
     let mut reader = BufReader::new(read);
     let mut buf = Vec::new();
     loop {
-        let reject = match read_bounded_line(&mut reader, &mut buf, MAX_LINE) {
+        let closing = match read_bounded_line(&mut reader, &mut buf, MAX_LINE) {
             Ok(false) => return,
-            Err(e) => e,
+            Err(closing) => closing,
             Ok(true) => match parse_line(&buf) {
                 Line::Blank => continue,
-                Line::Reject(e) => e,
+                Line::Reject(e) => Closing::Error(e),
                 Line::Request { id, method, params } => {
                     let Some(mut r) = handle(method, params) else { return };
                     if let Some(o) = r.as_object_mut() {
@@ -222,7 +290,7 @@ fn serve_lines<R: Read, W: Write>(read: R, mut out: W, mut handle: impl FnMut(St
                 }
             },
         };
-        let _ = writeln!(out, "{}", json!({"ok": false, "error": reject})).and_then(|()| out.flush());
+        let _ = writeln!(out, "{}", closing.reply()).and_then(|()| out.flush());
         return;
     }
 }
@@ -273,6 +341,18 @@ mod tests {
         }
     }
 
+    /// Issue #5397: a failed accept is followed by a wait before the next one, so a listener that keeps failing (no file
+    /// descriptors left) doesn't spin on a core, and the connections around the failures still come through.
+    #[test]
+    fn a_failed_accept_waits_before_the_next() {
+        let failed = || Err(std::io::Error::other("no file descriptors left"));
+        let incoming = vec![failed(), Ok(1), failed(), failed(), Ok(2)];
+        let mut waits = 0;
+        let connections: Vec<i32> = accepted(incoming.into_iter(), || waits += 1).collect();
+        assert_eq!(connections, [1, 2]);
+        assert_eq!(waits, 3, "one wait per failed accept");
+    }
+
     #[test]
     fn idle_connections_release_their_slots_without_dispatching() {
         for input in ["", "{\"method\":\"engine.execute\""] {
@@ -287,7 +367,9 @@ mod tests {
             assert!(connection.requests.try_recv().is_err(), "incomplete input never runs");
             let reply: Value = serde_json::from_str(&reply).unwrap();
             assert_eq!(reply["ok"], false);
-            assert!(reply["error"].as_str().unwrap().contains("idle read timed out"));
+            assert_eq!(reply["error"], IDLE_CLOSE_ERROR);
+            assert_eq!(reply["closed"], "idle", "clients may resend a request that crossed this notice");
+            assert!(reply.get("id").is_none());
 
             // A subsequent connection is admitted through the same accounting path.
             let mut next = Connection::new(&open, Duration::from_secs(1), |c| c.shutdown(std::net::Shutdown::Write).unwrap());
@@ -381,6 +463,135 @@ mod tests {
         worker.join().unwrap();
     }
 
+    /// A control client on a real socket served by [`serve`] (the desktop transport, which `mcp --connect` wraps):
+    /// its reply lines arrive on `replies`, so the test can draw the app's frames meanwhile.
+    struct SocketClient {
+        stream: TcpStream,
+        replies: Receiver<Value>,
+        threads: Vec<std::thread::JoinHandle<()>>,
+    }
+
+    impl SocketClient {
+        fn new(tx: Sender<ControlRequest>, reply_timeout: Duration) -> Self {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (server, _) = listener.accept().unwrap();
+            stream.set_nodelay(true).unwrap();
+            server.set_nodelay(true).unwrap();
+            let serving = std::thread::spawn(move || serve(server, &tx, &egui::Context::default(), Duration::from_secs(60), reply_timeout));
+            let (out, replies) = channel();
+            let mut lines = BufReader::new(stream.try_clone().unwrap());
+            let reading = std::thread::spawn(move || {
+                let mut line = String::new();
+                while matches!(lines.read_line(&mut line), Ok(n) if n > 0) {
+                    let _ = out.send(serde_json::from_str::<Value>(&line).unwrap_or(Value::Null));
+                    line.clear();
+                }
+            });
+            Self { stream, replies, threads: vec![serving, reading] }
+        }
+
+        fn send(&mut self, id: u64, method: &str, params: Value) {
+            writeln!(self.stream, "{}", json!({"id": id, "method": method, "params": params})).unwrap();
+        }
+    }
+
+    impl Drop for SocketClient {
+        fn drop(&mut self) {
+            let _ = self.stream.shutdown(std::net::Shutdown::Both);
+            for t in self.threads.drain(..) {
+                let _ = t.join();
+            }
+        }
+    }
+
+    /// A desktop app (not a headless host: Export with Previous checks its folder on a worker) whose previous export
+    /// went to `folder`, with a photo selected.
+    fn export_previous_app(folder: &std::path::Path) -> lightcraft_ui_egui::LightcraftApp {
+        let _ = std::fs::remove_dir_all(folder);
+        std::fs::create_dir_all(folder).unwrap();
+        let mut app = {
+            // the desktop's disk writers (`session::services`)
+            let services = lightcraft_ui_egui::Services {
+                publish_new: lightcraft_engine::export::Disk::native().publish_new,
+                write_shared: Some(Arc::new(lightcraft_engine::export::write_file)),
+                write: Some(Box::new(lightcraft_engine::export::write_file)),
+                ..Default::default()
+            };
+            lightcraft_ui_egui::LightcraftApp::new(lightcraft_engine::Session::with_demo(), services)
+        };
+        app.session.last_export = Some(json!({"dir": folder.to_str().unwrap(), "format": "png", "width": 32}));
+        let first = app.session.visible_cloned()[0];
+        app.run("library.select", json!({"ids": [first.0]})).unwrap();
+        app
+    }
+
+    fn files_in(folder: &std::path::Path) -> usize {
+        std::fs::read_dir(folder).map(|d| d.count()).unwrap_or(0)
+    }
+
+    /// Issue #5729 through the desktop transport: a socket client's Export with Previous to a saved folder gets its
+    /// answer, under its own id, once the window's frames have run the folder check and the export: the file written,
+    /// not an early "background" answer before anything was checked.
+    #[test]
+    fn export_previous_reaches_a_socket_client_when_the_folder_check_ends() {
+        let folder = std::env::temp_dir().join(format!("lc-control-export-previous-{}", std::process::id()));
+        let mut h = lightcraft_ui_egui::headless::Headless::new(export_previous_app(&folder), [800.0, 600.0], 1.0);
+        h.app.headless_host = false;
+        let mut client = SocketClient::new(h.control_sender(), REPLY_TIMEOUT);
+        client.send(1, "engine.execute", json!({"command": "app.exportPrevious"}));
+        let t0 = std::time::Instant::now();
+        let reply = loop {
+            h.step();
+            if let Ok(reply) = client.replies.try_recv() {
+                break reply;
+            }
+            assert!(t0.elapsed() < Duration::from_secs(30), "no answer");
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        assert_eq!(reply["id"], 1, "{reply}");
+        assert_eq!(reply["ok"], true, "{reply}");
+        let files = reply["result"]["files"].as_array().cloned().unwrap_or_default();
+        assert_eq!(files.len(), 1, "{reply}");
+        let path = files[0]["path"].as_str().unwrap_or_default();
+        assert!(std::path::Path::new(path).starts_with(&folder) && std::path::Path::new(path).is_file(), "{reply}");
+        assert!(h.app.tasks.is_empty(), "answered after the check, not while it runs");
+        drop(client);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// What the reply limit gives an Export with Previous: taken by the app but not done in time, the caller is told
+    /// `timeout`, the export still runs when the check ends (as `docs/control-protocol.md` says), and its late answer
+    /// goes nowhere: the next request on the connection gets its own.
+    #[test]
+    fn export_previous_past_the_reply_limit_answers_timeout() {
+        use lightcraft_ui_egui::control::{Outcome, handle};
+        let folder = std::env::temp_dir().join(format!("lc-control-export-previous-late-{}", std::process::id()));
+        let mut app = export_previous_app(&folder);
+        let ctx = egui::Context::default();
+        let (tx, requests) = channel();
+        // long enough that a busy machine takes the request in time
+        let mut client = SocketClient::new(tx, Duration::from_secs(3));
+        let wait = Duration::from_secs(10);
+
+        client.send(1, "engine.execute", json!({"command": "app.exportPrevious"}));
+        let req = requests.recv_timeout(wait).unwrap();
+        // as a frame runs it, with no later frame to apply the finished check before the limit
+        assert!(req.take());
+        assert!(matches!(handle(&mut app, &ctx, &req), Outcome::Later), "answered when the check ends");
+        assert_eq!(client.replies.recv_timeout(wait).unwrap(), json!({"id": 1, "ok": false, "error": "timeout"}));
+        assert!(lightcraft_ui_egui::tasks::wait(&mut app, &ctx, wait));
+        assert_eq!(files_in(&folder), 1, "the export still runs after the caller was told timeout");
+
+        client.send(2, "ui.inspect", json!({}));
+        let next = requests.recv_timeout(wait).unwrap();
+        assert!(next.take());
+        next.reply.send(json!({"ok": true, "result": 2})).unwrap();
+        assert_eq!(client.replies.recv_timeout(wait).unwrap(), json!({"id": 2, "ok": true, "result": 2}));
+        drop(client);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
     fn run(input: &[u8]) -> (Vec<Value>, Vec<String>) {
         let mut out = Vec::new();
         let mut calls = Vec::new();
@@ -413,6 +624,7 @@ mod tests {
         assert_eq!(r.len(), 1);
         assert_eq!(r[0]["ok"], false);
         assert!(r[0]["error"].as_str().unwrap().contains("closing the connection"));
+        assert!(r[0].get("closed").is_none(), "only an idle close invites a resend: {}", r[0]);
     }
 
     #[test]
@@ -474,7 +686,7 @@ mod tests {
         let (tx, _rx) = channel::<ControlRequest>();
         let server = std::thread::spawn(move || {
             let (s, _) = listener.accept().unwrap();
-            serve(s, &tx, &egui::Context::default(), IDLE_TIMEOUT);
+            serve(s, &tx, &egui::Context::default(), IDLE_TIMEOUT, REPLY_TIMEOUT);
         });
         let mut c = TcpStream::connect(addr).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
@@ -502,18 +714,52 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
             let (s, _) = listener.accept().unwrap();
-            let read = s.try_clone().unwrap();
-            serve_lines(read, s, |_, _| Some(json!({"ok": true})));
+            serve_stream(s, |_, _| Some(json!({"ok": true})));
         });
         let mut c = TcpStream::connect(addr).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        c.write_all(b"{\"id\":7,\"method\":\"x\"}\nhello\n{\"method\":\"y\"}\n").unwrap();
-        let mut text = String::new();
-        c.read_to_string(&mut text).unwrap(); // returns at EOF: the server closed the connection
+        c.write_all(b"{\"id\":7,\"method\":\"x\"}\nhello\n").unwrap();
+        let mut replies = BufReader::new(c.try_clone().unwrap());
+        let (mut first, mut second) = (String::new(), String::new());
+        replies.read_line(&mut first).unwrap();
+        replies.read_line(&mut second).unwrap();
+        assert!(first.contains("\"id\":7"), "{first}");
+        assert!(second.contains("closing the connection"), "{second}");
+        // A client that keeps sending after the junk: its next line reaches the server after the
+        // rejection. A socket closed by then answers that line with a reset, which the client reads
+        // as "connection reset" (os error 10053 / 10054 on Windows) instead of the end of the
+        // replies. The pause lets a reset arrive before the read.
+        c.write_all(b"{\"method\":\"y\"}\n").unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let mut rest = String::new();
+        let read = replies.read_to_string(&mut rest);
         server.join().unwrap();
-        let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 2, "{text}");
-        assert!(lines[0].contains("\"id\":7"));
-        assert!(lines[1].contains("closing the connection"));
+        assert!(read.is_ok(), "the close must be clean, not a reset: {read:?}");
+        assert_eq!(rest, "", "nothing follows the rejection");
+    }
+
+    #[test]
+    fn a_closing_connection_is_not_held_open_by_a_trickling_peer() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server_done = Arc::clone(&done);
+        let server = std::thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            let t0 = std::time::Instant::now();
+            close_gracefully(&s);
+            server_done.store(true, Ordering::SeqCst);
+            t0.elapsed()
+        });
+        let mut c = TcpStream::connect(addr).unwrap();
+        // one byte every 100 ms: each read returns well within its 500 ms timeout
+        for _ in 0..100 {
+            if done.load(Ordering::SeqCst) || c.write_all(b"x").is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let drained = server.join().unwrap();
+        assert!(drained < DRAIN_TIME + Duration::from_secs(1), "drained for {drained:?}");
     }
 }

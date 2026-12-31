@@ -12,15 +12,17 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 fn corpus_root() -> PathBuf {
-    std::env::var_os("LIGHTCRAFT_CORPUS").map(PathBuf::from).unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+    std::env::var_os("LIGHTCRAFT_CORPUS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
 }
 
 /// Variants known not to decode yet (see the crate docs): matched against the lower-case file name.
 const KNOWN_UNSUPPORTED: &[&str] = &[
-    "cr3-",           // Unverified CRX coding variants; exact supported cases live in cr3_corpus.rs.
-    "orf-olympus-em", // Olympus compressed ORF
-    "-he.nef",        // Nikon High Efficiency (HE / HE★) NEF, issue #193
-    "sraw",           // Canon sRAW / mRAW
+    "cr3-",                       // Unverified CRX coding variants; exact supported cases live in cr3_corpus.rs.
+    "-he.nef",                    // Nikon High Efficiency (HE / HE★) NEF, issue #193
+    "sraw",                       // Canon sRAW / mRAW
+    "crw-canon-powershot-g5.crw", // Canon PowerShot G5 CRW: entropy coding anomaly (craft-libs crates/crw/clean-room/02-crw-format.md §4)
 ];
 
 #[test]
@@ -65,11 +67,12 @@ fn corpus_raw_decodes() {
         let t1 = Instant::now();
         let decoded = decode(&bytes);
         let dt = t1.elapsed().as_secs_f64() * 1e3;
-        // the header-only probe agrees with the full decode, faster
+        // the header-only probe agrees with the full decode (bar a CR3's white headroom), faster
         let t2 = Instant::now();
         let info = probe_info(&bytes);
         let di = t2.elapsed().as_secs_f64() * 1e3;
         match (&decoded, &info) {
+            (Ok(img), Ok(info)) if fmt == RawFormat::Cr3 => crate::cr3_corpus::assert_probe_matches_decode(&name, info.clone(), img.info()),
             (Ok(img), Ok(info)) => assert_eq!(&img.info(), info, "{name}: probe_info differs from decode"),
             (Err(RawError::Unsupported(_)), Err(RawError::Unsupported(_))) => {}
             (d, i) => panic!("{name}: decode {:?} but probe_info {:?}", d.as_ref().err(), i.as_ref().err()),
@@ -205,6 +208,26 @@ fn corpus_cr2_as_shot_white_balance() {
         seen += 1;
     }
     eprintln!("CR2 as-shot WB checked on {seen} files");
+}
+
+/// The raw exposure bias Fujifilm RAFs record in their header (record `0x9650`, ExifTool’s `RawExposureBias`), which
+/// the decoder gives as its negative, the baseline exposure: the fitted X-T5 looks are scaled by it.
+#[test]
+fn corpus_raf_exposure_bias() {
+    let dir = corpus_root().join("raw");
+    let mut seen = 0;
+    for (name, bias) in
+        [("raf-fujifilm-x-t3.raf", -0.72), ("raf-fuji-xh2-6001.raf", -0.72), ("raf-fuji-xe5-8509.raf", -1.72), ("raf-fuji-xt5-6122.raf", -0.72)]
+    {
+        let Ok(bytes) = std::fs::read(dir.join(name)) else {
+            lightcraft_testkit::skip!(Corpus, "{name} absent");
+            continue;
+        };
+        let raw = lightcraft_raw::decode(&bytes).unwrap();
+        assert!((raw.color.baseline_exposure + bias).abs() < 1e-9, "{name}: {}", raw.color.baseline_exposure);
+        seen += 1;
+    }
+    eprintln!("RAF raw exposure biases checked on {seen} files");
 }
 
 /// raw.pixls.us has the same D5100 scene as 14-bit lossless compressed and uncompressed NEF: the Huffman decode must
@@ -624,10 +647,8 @@ fn corpus_sony_16x9_crops() {
         let c = img.crop;
         assert_eq!((c.x, c.y, c.width, c.height), (x, y, w, h), "{name}: crop");
         let jpeg = embedded_preview(&bytes).unwrap_or_else(|| panic!("{name}: no preview"));
-        let mut d = zune_jpeg::JpegDecoder::new(zune_core::bytestream::ZCursor::new(&jpeg));
-        d.decode_headers().unwrap();
-        let info = d.info().unwrap();
-        let (aspect, preview) = (c.width as f64 / c.height as f64, info.width as f64 / info.height as f64);
+        let (jw, jh) = craft_image_codecs::probe_size(&jpeg).unwrap();
+        let (aspect, preview) = (c.width as f64 / c.height as f64, jw as f64 / jh as f64);
         assert!((aspect / preview - 1.0).abs() < 0.02, "{name}: crop aspect {aspect} vs camera JPEG {preview}");
         seen += 1;
     }
@@ -717,12 +738,9 @@ fn corpus_sony_lens_tables_become_opcodes() {
 
 /// The embedded JPEG as linear RGB, reduced to `gw × gh` cells.
 fn jpeg_cells(jpeg: &[u8], gw: usize, gh: usize) -> Vec<[f64; 3]> {
-    use zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
-    let opts = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB);
-    let mut d = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(jpeg), opts);
-    let px = d.decode().unwrap();
-    let info = d.info().unwrap();
-    let (w, h) = (info.width as usize, info.height as usize);
+    let img = craft_image_codecs::decode_as_with(craft_image_codecs::Format::Jpeg, jpeg, &craft_image_codecs::DecodeOptions::default()).unwrap();
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let px = img.as_u8().unwrap();
     let (mut sum, mut n) = (vec![[0f64; 3]; gw * gh], vec![0f64; gw * gh]);
     for y in 0..h {
         for x in 0..w {
@@ -1069,8 +1087,8 @@ fn sony_embedded_distortion_is_limited_to_validated_models() {
     for (name, model, expected) in [
         ("arw-sony-a7rm4a-compressed.arw", "ILCE-7RM4A", 1),
         ("arw-sony-a9m2-compressed.arw", "ILCE-9M2", 0),
-        ("arw-sony-a7m3-compressed.arw", "ILCE-7M3", 0),
-        ("arw-sony-a7m3-uncompressed.arw", "ILCE-7M3", 0),
+        ("arw-sony-a7m3-compressed.arw", "ILCE-7M3", 1),
+        ("arw-sony-a7m3-uncompressed.arw", "ILCE-7M3", 1),
         ("arw-sony-a7m4-14bit.arw", "ILCE-7M4", 0),
         ("arw-sony-a7m4-lossless-l.arw", "ILCE-7M4", 0),
         ("arw-sony-a7m4-lossless-m.arw", "ILCE-7M4", 0),
@@ -1142,7 +1160,7 @@ fn nikon_in_file_distortion_is_limited_to_validated_bodies() {
     eprintln!("Nikon distortion boundary: {checked} corpus files checked");
 }
 
-/// The Sony samples of the corpus manifest (`RAW_SAMPLES` in `xtask/src/main.rs`) with their pinned SHA-256.
+/// The Sony samples of the corpus manifest (`RAW_SAMPLES` in `xtask/src/raw_samples.rs`) with their pinned SHA-256.
 const SONY_SAMPLES: &[(&str, &str)] = &[
     ("arw-sony-a7rm4a-compressed.arw", "690c774f1d7bc1db3fa8c2489762743d8e7586e50b6f65d0b6a61cb467972c67"),
     ("arw-sony-a9m2-compressed.arw", "161c2a9da2b5f1e50be6117a0b4da0ce249660b5d7de13568d301c4034716b97"),
@@ -1203,7 +1221,7 @@ fn sony_pins_match_the_corpus_manifest() {
     lines.sort();
     let digest: String = Sha256::digest(lines.concat()).iter().map(|b| format!("{b:02x}")).collect();
     assert_eq!(digest, SONY_PINS_SHA256, "the pinned Sony SHA-256 table changed: check every changed pin against its file, then update the anchor");
-    let manifest = include_str!("../../../../xtask/src/main.rs");
+    let manifest = include_str!("../../../../xtask/src/raw_samples.rs");
     for (name, sha) in SONY_SAMPLES {
         let entry = manifest.find(&format!("\"{name}\"")).unwrap_or_else(|| panic!("{name} is not in the manifest"));
         assert!(manifest[entry..].split_once("),").is_some_and(|(e, _)| e.contains(sha)), "{name}: pinned SHA-256 differs from the manifest");
@@ -1227,7 +1245,7 @@ fn a_sony_fixture_that_differs_from_its_pin_fails() {
 
 /// Sony's lens-correction records (`lightcraft_raw::lens_metadata`, `crates/raw/src/vendor/arw_lens.rs`) on the public
 /// samples: shading, CA and distortion decoded from the raw IFD with their settings, equal to their `SR2SubIFD` copies,
-/// the same from header and full decode, and nothing applied beyond the validated ILCE-7RM4A distortion. Expected
+/// the same from header and full decode, and nothing applied beyond the validated ILCE-7RM4A and ILCE-7M3 distortion. Expected
 /// tables and settings: what ExifTool, run as a black-box tool, prints for these files. Every file is checked against
 /// its pinned SHA-256 before it is decoded; absent files are skipped.
 #[test]
@@ -1351,13 +1369,13 @@ fn sony_lens_records_of_the_public_samples() {
         eprintln!("{name}: shading, CA and distortion decoded; distortion {status:?}");
         checked += 1;
     }
-    // every Sony corpus file: only the ILCE-7RM4A's distortion is ever applied, and an applied status is an opcode
+    // every Sony corpus file: only the ILCE-7RM4A's and ILCE-7M3's distortion is ever applied, and an applied status is an opcode
     for (name, _) in SONY_SAMPLES {
         let Some(bytes) = pinned_sony(&root, name) else { continue };
         let info = probe_info(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
         let Some(s) = &info.lens_metadata.sony else { continue };
         let applied = s.distortion.status == SonyLensStatus::Applied;
-        assert_eq!(applied, info.metadata.model.as_deref() == Some("ILCE-7RM4A"), "{name}");
+        assert_eq!(applied, matches!(info.metadata.model.as_deref(), Some("ILCE-7RM4A" | "ILCE-7M3")), "{name}");
         assert_eq!(info.opcodes.list3.len(), usize::from(applied), "{name}");
         assert!(![s.shading.status, s.chromatic_aberration.status].contains(&SonyLensStatus::Applied), "{name}");
         checked += 1;
@@ -1376,7 +1394,7 @@ fn a7cr_enabled_distortion_agrees_in_header_full_and_dng() {
         let Some(mut bytes) = pinned_sony(&root, name) else { continue };
         let original = probe_info(&bytes).unwrap();
         assert!(original.opcodes.list3.is_empty(), "Off files must remain uncorrected");
-        let tiff = lightcraft_tiff::Tiff::parse(&bytes).unwrap();
+        let tiff = craft_tiff::Tiff::parse(&bytes).unwrap();
         let at = tiff.find(0x7036).unwrap().offset as usize;
         let mut enabled = Vec::new();
         tiff.order.put_u16(&mut enabled, 17);
@@ -1443,7 +1461,7 @@ fn corpus_kodak_dcs520c() {
 
 /// Fujifilm RAF lens tables (`0xf00b` distortion, `0xf010` vignetting) become a warp and a vignette gain for the
 /// cameras whose geometry was checked against the camera JPEG (docs/fuji-lens-corrections.md). Reads `LIGHTCRAFT_FUJI` (a folder
-/// of RAFs or of per-model folders, e.g. the CC0 pixls set) or the corpus' `raf-fuji-*` files; skips when absent.
+/// of RAFs or of per-model folders, e.g. the CC0 pixls set) or the corpus' `raf-fuji*` files; skips when absent.
 #[test]
 fn fuji_embedded_lens_tables_follow_the_validated_models() {
     fn collect(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
@@ -1462,7 +1480,7 @@ fn fuji_embedded_lens_tables_follow_the_validated_models() {
         Some(dir) => collect(Path::new(&dir), 0, &mut files),
         None => {
             collect(&corpus_root().join("raw"), 1, &mut files);
-            files.retain(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("raf-fuji-")));
+            files.retain(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("raf-fuji")));
         }
     }
     files.sort();

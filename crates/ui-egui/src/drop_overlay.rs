@@ -1,7 +1,8 @@
 //! What dropping the files dragged over the window will do: the same sorting the drop applies,
 //! shown on a veil over the whole window while the drag lasts.
 
-use egui::{Align2, Color32, Context, Order, Rect, Stroke, StrokeKind, vec2};
+use craft::theme::TypeRole;
+use egui::{Align2, Context, Order, Rect, Stroke, StrokeKind, vec2};
 
 use crate::LightcraftApp;
 use crate::theme::Tokens;
@@ -32,13 +33,15 @@ fn lines(app: &LightcraftApp, paths: Vec<String>, unknown: bool) -> Vec<String> 
     }
     let drop = classify(paths);
     let mut out = Vec::new();
-    if !drop.models.is_empty() {
-        out.push(crate::i18n::tr("Drop to open the face model").to_string());
-    }
     let plural = |n: usize| if n == 1 { "" } else { "s" };
     // no library open yet (desktop: the web build's drops import into its session as before):
-    // photos wait for the library chosen, presets are refused (the drop handler does the same)
+    // photos wait for the library chosen, presets and models are refused (the drop handler does the same)
     let waiting = crate::panels::library_problem::holds_drops(app) && !cfg!(target_arch = "wasm32");
+    if !drop.models.is_empty() && waiting {
+        out.push(crate::i18n::tr("Open a library first, then drop the model again").to_string());
+    } else if !drop.models.is_empty() {
+        out.push(crate::i18n::tr("Drop to open the face model").to_string());
+    }
     if !drop.presets.is_empty() && waiting {
         out.push(crate::i18n::tr("Open a library first, then drop the presets again").to_string());
     } else if !drop.presets.is_empty() {
@@ -69,9 +72,11 @@ fn lines(app: &LightcraftApp, paths: Vec<String>, unknown: bool) -> Vec<String> 
 
 /// Veil and card while files are dragged over the window.
 pub fn show(app: &LightcraftApp, ctx: &Context) {
-    // This card is an `Order::Tooltip` layer, above the prompt's Foreground window. While a prompt
-    // owns input the drag can only be background noise: do not paint over or register it.
-    if crate::panels::notices::blocks_input(app) {
+    // This card is an `Order::Tooltip` layer, above the prompt's or blocking library window's
+    // Foreground layer (and any dialog that holds a no-library window's drops). While input is
+    // owned the drag can only be background noise: do not paint over or register it, or the card
+    // would promise a drop the barrier is holding back.
+    if crate::panels::notices::blocks_input(app) || crate::panels::library_problem::blocks_file_drops(app) {
         return;
     }
     let count = ctx.input(|i| i.raw.hovered_files.len());
@@ -85,9 +90,10 @@ pub fn show(app: &LightcraftApp, ctx: &Context) {
     let t = Tokens::get(ctx);
     let screen = ctx.content_rect();
     let painter = ctx.layer_painter(egui::LayerId::new(Order::Tooltip, egui::Id::unique("drop-overlay")));
-    painter.rect_filled(screen, 0.0, Color32::from_black_alpha(150));
+    painter.rect_filled(screen, 0.0, t.shade(150));
     painter.rect_stroke(screen.shrink(10.0), 12.0, Stroke::new(2.0, t.accent), StrokeKind::Inside);
-    let galleys: Vec<_> = lines.into_iter().map(|l| painter.layout(l, t.semibold(18.0), t.text, (screen.width() - 120.0).max(200.0))).collect();
+    let galleys: Vec<_> =
+        lines.into_iter().map(|l| painter.layout(l, Tokens::role_ctx(ctx, TypeRole::Heading), t.text, (screen.width() - 120.0).max(200.0))).collect();
     let (w, h) = galleys.iter().fold((0.0f32, 0.0f32), |(w, h), g| (w.max(g.size().x), h + g.size().y + 8.0));
     let card = Rect::from_center_size(screen.center(), vec2(w + 64.0, h + 40.0));
     painter.rect_filled(card, 10.0, t.chrome);
