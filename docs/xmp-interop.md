@@ -118,7 +118,7 @@ of the shapes (its only gradient was moved there, or it is a new mask), it gets 
 the curve. The older version itself still shows and exports the photo without the curves.
 
 A mask shape a version doesn't know would be worse than a field it doesn't know: that version couldn't read any of the
-`lc:settings` around it. So `lc:settings` holds a Whole Photo mask (catalog format 41) as a radial gradient with radii
+`lc:settings` around it. So `lc:settings` holds a Whole Photo mask (catalog format 42) as a radial gradient with radii
 of a million times the photo's long edge, no feather and not inverted. Older versions read it, show it as a Radial
 Gradient that covers the whole photo, and write it again when they save the sidecar. This version reads such a gradient
 back as Whole Photo. One resized or inverted in an older version no longer covers the photo, and stays a gradient.

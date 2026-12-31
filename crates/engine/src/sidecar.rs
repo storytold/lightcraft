@@ -18,7 +18,7 @@
 //!
 //! **Older versions** read `lc:settings` without the fields they don't know and replace it on their next save. A
 //! mask's local Curve is therefore also written where they keep it ([`mask_curves`]) and read back from there. A mask
-//! shape they don't know would make them read none of `lc:settings`, so Whole Photo (catalog format 41) is written as
+//! shape they don't know would make them read none of `lc:settings`, so Whole Photo (catalog format 42) is written as
 //! a shape they do know ([`whole_photo`]).
 //!
 //! **Shared names** (Stem naming): `IMG_0001.CR3` and `IMG_0001.JPG` would share `IMG_0001.xmp`.

@@ -74,7 +74,7 @@
 //! DNG origins before v27, Fujifilm recipes before v28, JPEG-only filters before v29, enabled
 //! infrared settings before v30, sensor promotion history before v31, country codes before v32,
 //! mask effects (Grain, section eyes, Point Color) before v33, mask Curves before v38 and Whole Photo
-//! masks before v41.
+//! masks before v42.
 //! A deletion's date (v36) does not wait: an older build replays the deletion and drops only the date,
 //! and a tag it refused would lock it out of the log after one deletion. Nor does History control provenance and
 //! export boundaries (v40): it is left out of the entries appended meanwhile
@@ -254,7 +254,7 @@ pub const FORMATS: &[Format] = &[
     format(38, "a mask's local Curve (LR-MASK-CURVE)", FIELDS, "`Mask.curve` (develop settings, left out while it has no points)"),
     format(39, "compact records", FIELDS, "the stored form (`crate::stored`): unset fields and default develop settings are left out"),
     format(40, "History compression (#7307)", NEW_OP, "`HistoryStep.control`, `Photo.history_exports`, `Op::SetHistoryExports`"),
-    format(41, "masks of the whole photo (#7298)", FIELDS, "`MaskShape::WholePhoto` (develop settings); an older build can't read settings with one"),
+    format(42, "masks of the whole photo (#7298)", FIELDS, "`MaskShape::WholePhoto` (develop settings); an older build can't read settings with one"),
 ];
 
 /// The catalog format this build writes (and the newest it reads): the newest of [`FORMATS`]
@@ -323,7 +323,7 @@ pub(crate) const COMPACT_RECORDS_FORMAT_VERSION: u32 = 39;
 /// The format that records History control IDs and export boundaries.
 pub(crate) const HISTORY_EXPORTS_FORMAT_VERSION: u32 = 40;
 /// The first format with masks of the whole photo (`MaskShape::WholePhoto`); an older reader refuses a record with one.
-pub(crate) const WHOLE_PHOTO_MASK_FORMAT_VERSION: u32 = 41;
+pub(crate) const WHOLE_PHOTO_MASK_FORMAT_VERSION: u32 = 42;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 ///
@@ -1733,7 +1733,7 @@ impl Journal {
     /// filters on missing metadata before v21, film notes and film rules before v25, DNG origins before v27,
     /// Fujifilm recipes before v28, enabled infrared settings before v30, sensor promotion history before v31,
     /// country codes before v32, mask effects (Grain, section eyes, Point Color) before v33, mask Curves
-    /// before v38 and Whole Photo masks before v41. Check each change against its own minimum version. In this build's format, this
+    /// before v38 and Whole Photo masks before v42. Check each change against its own minimum version. In this build's format, this
     /// always returns false. Other format changes can still be written when an upgrade is deferred.
     /// History provenance (v40) does not wait: it is stripped from the pending entries
     /// ([`Journal::omit_deferred_history_provenance`]).

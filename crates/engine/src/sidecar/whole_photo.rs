@@ -1,4 +1,4 @@
-//! Whole Photo masks in a sidecar's `lc:settings`, for LightCraft versions without them (catalog format 40 and older).
+//! Whole Photo masks in a sidecar's `lc:settings`, for LightCraft versions without them (catalog format 41 and older).
 //!
 //! Such a version can't read an `lc:settings` with a mask shape it doesn't know, so it would take none of the develop
 //! settings, and its next save would replace them all. [`settings_json`] therefore writes each Whole Photo as a radial
