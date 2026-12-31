@@ -1785,7 +1785,8 @@ impl CatalogPacket {
             return true;
         }
         let props = lightcraft_meta::parse_xmp(xmp).map(|d| d.properties).unwrap_or_default();
-        crate::crs::has_saved_upright_transform(&props)
+        // (nothing in a packet whose settings are in the pixels already is an edit: `crs:AlreadyApplied`)
+        (crate::crs::has_adjustments(&props) && crate::crs::has_saved_upright_transform(&props))
             || (data.develop.is_some()
                 && data.warnings.iter().any(|w| match w.code {
                     ImportWarningCode::SkippedXmpMetadata => false,
