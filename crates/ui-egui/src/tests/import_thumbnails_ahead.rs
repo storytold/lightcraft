@@ -105,11 +105,34 @@ impl Card {
     /// [`Self::open`] with its only worker held at the first file, whenever that worker gets to run.
     fn open_at_first(&mut self) {
         self.open();
-        while self.reads().is_empty() {
+        self.wait(|card| !card.reads().is_empty());
+        self.frames();
+    }
+
+    /// Run frames until `done`.
+    fn wait(&mut self, done: impl Fn(&Self) -> bool) {
+        let end = std::time::Instant::now() + T;
+        while !done(self) {
+            assert!(std::time::Instant::now() < end, "it didn't get there in time");
             self.h.step();
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    fn loaded(&self, tile: usize) -> bool {
+        self.h.app.renderer.textures.contains_key(&Slot::Import(tile as u32))
+    }
+
+    /// With the memory taken: the file that waits for it once the tiles in view are loaded.
+    fn waits_for_memory(&mut self) -> usize {
+        self.wait(|card| {
+            let in_view = card.h.app.renderer.imports_in_view();
+            !in_view.is_empty() && in_view.iter().all(|i| card.loaded(*i as usize)) && !card.running.lock().unwrap().is_empty()
+        });
         self.frames();
+        let waiting = self.running.lock().unwrap().first().copied().expect("out of view, it waits");
+        assert!(self.background.lock().unwrap().contains(&waiting));
+        waiting
     }
 
     /// Run frames for a while, whatever still loads.
@@ -123,8 +146,10 @@ impl Card {
     /// Run frames until every thumbnail is loaded. A file still read for a tile scrolled away keeps rows ahead from being
     /// asked for, but not the window from settling: the frame after it ended asks for them.
     fn settle(&mut self) {
+        let end = std::time::Instant::now() + T;
         loop {
             assert!(self.h.settle(T));
+            assert!(std::time::Instant::now() < end, "thumbnails still load");
             let (done, asked) = (self.h.app.renderer.imports_done(), self.h.app.renderer.import_jobs_built);
             self.h.step();
             if done && self.h.app.renderer.import_jobs_built == asked {
@@ -395,10 +420,7 @@ fn import_thumbnails_scrolled_away_while_read_count_as_rows_ahead() {
     let gate = card.gate.clone();
     let closed = gate.write().unwrap();
     card.open();
-    while card.running.lock().unwrap().len() < workers {
-        card.h.step();
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    card.wait(|card| card.running.lock().unwrap().len() >= workers);
     card.request("ui.hoverWidget", json!({"id": "import:0"}));
     card.scroll(-4000.0);
     // two of the files go on being read, the other workers load what is in view
@@ -470,31 +492,34 @@ fn import_thumbnails_waiting_for_memory_load_once_in_view() {
     let memory = card.memory.clone();
     let busy = memory.acquire_urgent(100);
     card.open();
-    let loaded = |card: &Card, tile: usize| card.h.app.renderer.textures.contains_key(&Slot::Import(tile as u32));
-    let end = std::time::Instant::now() + T;
-    let waiting = loop {
-        assert!(std::time::Instant::now() < end, "a tile in view still waits for memory");
-        card.frames();
-        let in_view = card.h.app.renderer.imports_in_view();
-        let running = card.running.lock().unwrap().clone();
-        if in_view.iter().all(|i| loaded(&card, *i as usize))
-            && let Some(tile) = running.first().copied()
-        {
-            break tile;
-        }
-    };
-    assert!(card.background.lock().unwrap().contains(&waiting));
-    card.frames();
-    assert!(card.running.lock().unwrap().contains(&waiting), "out of view, it waits");
+    let waiting = card.waits_for_memory();
     card.request("ui.hoverWidget", json!({"id": "import:0"}));
     card.scroll(-400.0);
     assert!(card.h.app.renderer.imports_in_view().contains(&(waiting as u32)));
-    let end = std::time::Instant::now() + T;
-    while !loaded(&card, waiting) && std::time::Instant::now() < end {
-        card.frames();
-    }
-    assert!(loaded(&card, waiting), "tile {waiting} still waits for memory");
+    card.wait(|card| card.loaded(waiting));
     assert_eq!(card.reads().iter().filter(|file| **file == waiting).count(), 1);
+    drop(busy);
+    card.settle();
+}
+
+/// One that still waits for memory when its review is closed doesn't keep the next review's tile of that number waiting.
+#[test]
+fn import_thumbnails_of_a_closed_review_waiting_for_memory_hold_up_no_tile() {
+    let mut card = Card::new(MediaKind::Raw, 1000, 1.0, 2);
+    let memory = card.memory.clone();
+    let busy = memory.acquire_urgent(100);
+    card.open();
+    let waiting = card.waits_for_memory();
+    card.request("engine.execute", json!({"command": "view.back", "params": {}}));
+    assert!(card.h.app.ui.dialog.is_none());
+    card.frames();
+    assert!(card.running.lock().unwrap().contains(&waiting) && !card.loaded(waiting), "it still waits");
+    card.open();
+    card.frames();
+    card.request("ui.hoverWidget", json!({"id": "import:0"}));
+    card.scroll(-400.0);
+    assert!(card.h.app.renderer.imports_in_view().contains(&(waiting as u32)));
+    card.wait(|card| card.loaded(waiting));
     drop(busy);
     card.settle();
 }

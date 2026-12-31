@@ -597,8 +597,9 @@ struct ImportJobList {
 }
 
 struct ListedImport {
-    /// `None` once its review was closed.
-    tile: Option<u32>,
+    tile: u32,
+    /// Its review was closed: the tile of that number in the next one is another file's.
+    closed: bool,
     /// Whether a worker has it.
     started: bool,
     /// Set while it runs as background work, until its tile is in view: setting it makes the work urgent
@@ -608,7 +609,7 @@ struct ListedImport {
 
 impl ListedImport {
     fn is_in(&self, view: &std::collections::HashSet<u32>) -> bool {
-        self.tile.is_some_and(|tile| view.contains(&tile))
+        !self.closed && view.contains(&self.tile)
     }
 }
 
@@ -619,7 +620,7 @@ impl ImportJobs {
 
     pub(crate) fn list(self: &Arc<Self>, tile: u32) -> ImportJob {
         let id = lightcraft_preview::next_tick();
-        self.lock().listed.insert(id, ListedImport { tile: Some(tile), started: false, background: None });
+        self.lock().listed.insert(id, ListedImport { tile, closed: false, started: false, background: None });
         ImportJob(self.clone(), id)
     }
 
@@ -629,10 +630,10 @@ impl ImportJobs {
     }
 
     /// The tiles in view are these now. A job that runs as background work for one of them is urgent from now on: it may
-    /// wait for memory at this moment.
+    /// wait for memory at this moment. So is one of a closed review: the tile of its number can't load before it ends.
     pub(crate) fn show(&self, view: std::collections::HashSet<u32>) {
         let mut jobs = self.lock();
-        for job in jobs.listed.values_mut().filter(|job| job.is_in(&view)) {
+        for job in jobs.listed.values_mut().filter(|job| view.contains(&job.tile)) {
             if let Some(urgent) = job.background.take() {
                 urgent.store(true, Ordering::Relaxed);
             }
@@ -642,7 +643,7 @@ impl ImportJobs {
 
     /// The review was closed: the next one can have the same tiles in view.
     pub(crate) fn close(&self) {
-        self.lock().listed.values_mut().for_each(|job| job.tile = None);
+        self.lock().listed.values_mut().for_each(|job| job.closed = true);
     }
 }
 
