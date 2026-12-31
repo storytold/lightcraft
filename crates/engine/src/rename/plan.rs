@@ -20,8 +20,10 @@ pub(crate) struct MovingSidecarRead<'a> {
 /// Which of a photo's sidecars one is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum KnownBy {
-    /// The one that the photo's record names as read.
+    /// The one that the photo's record names as last read.
     Read,
+    /// The other one that the record names, as read before that.
+    Before,
     /// One that Find Missing Photos saw, where the record names none.
     Found,
     /// The other one that the record names, as saved.
@@ -187,8 +189,8 @@ impl Session {
     }
 
     /// The packets of the completed repairs `landed` are beside their photos again: the photos that had read or saved them
-    /// have still done so ([`PacketRead`]). Not a photo that points at another file by now, or has read, or saved, another
-    /// sidecar since.
+    /// have still done so ([`PacketRead`]). Not a photo that points at another file by now, or whose record has no place left
+    /// for it ([`crate::sidecar::sidecar_returned`]).
     pub(crate) fn restore_packet_reads(&mut self, landed: &[SidecarMove]) {
         for (repair, read) in landed.iter().flat_map(|repair| repair.reads.iter().map(move |read| (repair, read))) {
             let photo = self.catalog.photo(read.photo).filter(|_| read.library == self.library_generation());
@@ -382,6 +384,7 @@ impl Session {
                 }
                 None => continue,
             };
+            packets.extend(crate::sidecar::sidecar_read_before(photo).map(|ending| (KnownBy::Before, ending)));
             packets.extend(crate::sidecar::sidecar_saved(photo).map(|ending| (KnownBy::Saved, ending)));
             for (known, ending) in packets {
                 let Some(beside) = ending.beside(from) else { continue };
@@ -399,8 +402,8 @@ impl Session {
             return Vec::new();
         }
         let planned = history.map(sidecar_records).unwrap_or_default();
-        // (each photo with where the sidecar it had read, and the other one it had saved, are now)
-        let mut moved: Vec<(std::sync::Arc<Photo>, [Option<crate::sidecar::SidecarEnding>; 2])> = Vec::new();
+        // (each photo with where the sidecar it had last read, the one before that, and the other one it had saved, are now)
+        let mut moved: Vec<(std::sync::Arc<Photo>, [Option<crate::sidecar::SidecarEnding>; 3])> = Vec::new();
         for read in reads {
             let there = match sidecars.get(&read.source) {
                 Some(there) if there.parent() == Path::new(read.destination).parent() => Some(there),
@@ -416,12 +419,19 @@ impl Session {
             }
             // (a photo's sidecars follow one another)
             let same = moved.pop_if(|(photo, _)| photo.id == read.photo.id);
-            let (photo, [was_read, was_saved]) = same.unwrap_or((read.photo, [None, None]));
-            moved.push((photo, if read.known == KnownBy::Read { [ending, was_saved] } else { [was_read, ending] }));
+            let (photo, [was_read, before, was_saved]) = same.unwrap_or((read.photo, [None, None, None]));
+            let endings = match read.known {
+                KnownBy::Read | KnownBy::Found => [ending, before, was_saved],
+                KnownBy::Before => [was_read, ending, was_saved],
+                KnownBy::Saved => [was_read, before, ending],
+            };
+            moved.push((photo, endings));
         }
         moved
             .iter()
-            .filter_map(|(photo, [read, saved])| crate::sidecar::sidecar_moved(photo, planned.get(&photo.id), read.as_ref(), saved.as_ref()))
+            .filter_map(|(photo, [read, before, saved])| {
+                crate::sidecar::sidecar_moved(photo, planned.get(&photo.id), read.as_ref(), before.as_ref(), saved.as_ref())
+            })
             .collect()
     }
 

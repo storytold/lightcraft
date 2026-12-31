@@ -369,6 +369,9 @@ pub struct SidecarData {
     /// The sidecar beside the photo's file was read for it, and which of those there can be: not only the packet in the file
     /// itself, nor the copy a catalog import has.
     pub beside_file: Option<SidecarEnding>,
+    /// The photo's other sidecar, when that is beside the file too and the photo has no record of what was read or saved
+    /// ([`Self::note_other`]).
+    pub other_beside: Option<SidecarEnding>,
     /// Lightroom's saved Upright correction for the selected mode, waiting for the photo's frame
     /// ([`SidecarData::set_frame`]); `None` when the packet has none LightCraft can apply.
     pub upright: Option<crate::crs::SavedUpright>,
@@ -724,7 +727,7 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profi
     // the profile the photo has once another app's sidecar (no develop settings of ours) is read: its first save
     // beside that sidecar's profile reference keeps the reference while the photo still has it ([`ProfileAtSave`]).
     // A sidecar of ours with values no library had read is recorded too: they are read now, so the next save owns them.
-    p.sidecar_read_profile = sc.is_recorded().then(|| read_record(p, sc.beside_file.as_ref()));
+    p.sidecar_read_profile = record_after_read(p, sc);
     merged
 }
 
@@ -945,6 +948,16 @@ impl SidecarData {
     /// Whether reading the packet is recorded on the photo ([`lightcraft_catalog::Photo::sidecar_read_profile`]).
     fn is_recorded(&self) -> bool {
         self.unread || !matches!(self.develop, Some(DevelopPatch::Full(_)))
+    }
+
+    /// Note the other sidecar beside `original`, the file of `p`, in a packet read for it. A photo without a record takes
+    /// each one with LightCraft's settings for its library's own ([`ProfileAtSave::ours`]), and the record of this read has
+    /// to go on saying so of that one. `lookup` leaves out a stem sidecar that is another photo's.
+    pub(crate) fn note_other(&mut self, p: &Photo, original: &str, lookup: SidecarLookup) {
+        let Some(read) = self.beside_file.as_ref().filter(|_| p.sidecar_read_profile.is_none() && self.is_recorded()) else { return };
+        let read = read.0.to_lowercase();
+        let other = |at: PathBuf| SidecarEnding::of(&at, original).filter(|ending| ending.0.to_lowercase() != read && at.is_file());
+        self.other_beside = lookup.candidates(original).find_map(other);
     }
 
     /// Overlay fields supplied by `other` onto `self`: any field present in `other`
@@ -1583,15 +1596,26 @@ pub const CAPTURED_OWNED: &[&str] = &["exif:DateTimeOriginal", "photoshop:DateCr
 /// packet was read ([`NONE_READ`]). `None`: the last one was LightCraft's own, saved or read, or the photo is from before
 /// that was told apart.
 pub(crate) fn sidecar_read(p: &Photo) -> Option<(&str, Option<SidecarEnding>)> {
-    let (read, _, profile) = record_parts(p.sidecar_read_profile.as_deref()?);
+    let (read, _, _, profile) = record_parts(p.sidecar_read_profile.as_deref()?);
     Some((profile, read.map(|ending| SidecarEnding(ending.to_string()))))
+}
+
+/// The other sidecar beside the file of `p` that was read before the one of [`sidecar_read`], and not saved since:
+/// `.CR3.xmp//.xmp/lc.color`. What it says was read too.
+pub(crate) fn sidecar_read_before(p: &Photo) -> Option<SidecarEnding> {
+    record_parts(p.sidecar_read_profile.as_deref()?).1.map(|ending| SidecarEnding(ending.to_string()))
+}
+
+/// The sidecars that the record of `p` names as read, the last one first.
+fn sidecars_read(p: &Photo) -> impl Iterator<Item = SidecarEnding> {
+    [sidecar_read(p).and_then(|(_, read)| read), sidecar_read_before(p)].into_iter().flatten()
 }
 
 /// The other sidecar beside the file of `p` that this library saved since the one of [`sidecar_read`] was read, as after a
 /// change of how sidecars are named: `.xmp/.CR3.xmp/lc.color`, or `/.CR3.xmp/lc.color` when the record names none that was
 /// read. Any other sidecar with LightCraft's settings can be another library's.
 pub(crate) fn sidecar_saved(p: &Photo) -> Option<SidecarEnding> {
-    record_parts(p.sidecar_read_profile.as_deref()?).1.map(|ending| SidecarEnding(ending.to_string()))
+    record_parts(p.sidecar_read_profile.as_deref()?).2.map(|ending| SidecarEnding(ending.to_string()))
 }
 
 /// The sidecar of `p` that tells whether another place has the photo's own sidecars ([`unread_unless`]): the one that was
@@ -1600,20 +1624,25 @@ pub(crate) fn sidecar_to_compare(p: &Photo) -> Option<SidecarEnding> {
     sidecar_read(p)?.1.or_else(|| sidecar_saved(p))
 }
 
-/// The record of `p` with the sidecar `read` in it no longer named, and the one this library saved still named.
+/// The record of `p` with the sidecar `read` in it no longer named, and the one this library saved still named. One read
+/// before it isn't either: the search didn't compare that one.
 pub(crate) fn record_without_read(p: &Photo, read: &SidecarEnding) -> Option<String> {
     let (profile, ending) = sidecar_read(p)?;
-    (ending.as_ref() == Some(read)).then(|| record(profile, None, sidecar_saved(p).as_ref()))
+    (ending.as_ref() == Some(read)).then(|| record(profile, None, None, sidecar_saved(p).as_ref()))
 }
 
-/// The sidecar read, the other one saved and the profile in a [`record`]. A file name holds no `/`.
-fn record_parts(record: &str) -> (Option<&str>, Option<&str>, &str) {
+/// The sidecar last read, the one read before it, the other one saved and the profile in a [`record`]. A file name holds
+/// no `/`.
+fn record_parts(record: &str) -> (Option<&str>, Option<&str>, Option<&str>, &str) {
+    fn ending(rest: &str) -> Option<(&str, &str)> {
+        rest.split_once('/').filter(|(ending, _)| ending.starts_with('.'))
+    }
     let Some((read, rest)) = record.split_once('/').filter(|(read, _)| read.is_empty() || read.starts_with('.')) else {
-        return (None, None, record);
+        return (None, None, None, record);
     };
-    let other = rest.split_once('/').filter(|(saved, _)| saved.starts_with('.'));
-    let (saved, profile) = other.map_or((None, rest), |(saved, profile)| (Some(saved), profile));
-    (Some(read).filter(|read| !read.is_empty()), saved, profile)
+    let (before, rest) = rest.strip_prefix('/').and_then(ending).map_or((None, rest), |(before, rest)| (Some(before), rest));
+    let (saved, profile) = ending(rest).map_or((None, rest), |(saved, profile)| (Some(saved), profile));
+    (Some(read).filter(|read| !read.is_empty()), before, saved, profile)
 }
 
 /// The record of a photo that has neither read nor saved a sidecar beside its file: what one put there says is unread, also
@@ -1621,20 +1650,52 @@ fn record_parts(record: &str) -> (Option<&str>, Option<&str>, &str) {
 pub(crate) const NONE_READ: &str = "";
 
 /// What [`sidecar_read`] reads back for a packet read now into `p`, with the profile it has. Reading one sidecar changes
-/// nothing about the other one this library saved ([`sidecar_saved`]). A packet in the file itself is read only when there
-/// is no sidecar: one that is there later was not saved here.
+/// nothing about the other one, which was read before ([`sidecar_read_before`]) or this library saved ([`sidecar_saved`]).
+/// A packet in the file itself is read only when there is no sidecar: one that is there later was not read or saved here.
 pub(crate) fn read_record(p: &Photo, beside_file: Option<&SidecarEnding>) -> String {
-    let saved = beside_file.and_then(|read| sidecar_saved(p).filter(|saved| saved != read));
-    record(&p.develop.profile.id, beside_file, saved.as_ref())
+    let profile = &p.develop.profile.id;
+    let Some(read) = beside_file else { return record(profile, None, None, None) };
+    let before = sidecars_read(p).find(|before| before != read);
+    record(profile, Some(read), before.as_ref(), sidecar_saved(p).as_ref())
 }
 
-fn record(profile: &str, read: Option<&SidecarEnding>, saved: Option<&SidecarEnding>) -> String {
-    let read = read.map(|ending| ending.0.as_str());
-    match (read, saved) {
-        (_, Some(saved)) => format!("{}/{}/{profile}", read.unwrap_or_default(), saved.0),
-        (Some(read), None) => format!("{read}/{profile}"),
-        (None, None) => profile.to_string(),
+/// The record of `p` once the packet `sc` was read into it. `None` for LightCraft's own, unless the photo's other sidecar
+/// was read and not saved since: only a record can say that.
+fn record_after_read(p: &Photo, sc: &SidecarData) -> Option<String> {
+    let read = sc.beside_file.as_ref();
+    if !sc.is_recorded() {
+        let other_read = read.is_some_and(|read| sidecars_read(p).any(|before| before != *read));
+        return other_read.then(|| read_record(p, read));
     }
+    match &sc.other_beside {
+        Some(other) if p.sidecar_read_profile.is_none() => Some(record(&p.develop.profile.id, read, None, Some(other))),
+        _ => Some(read_record(p, read)),
+    }
+}
+
+/// What [`record_parts`] reads back. Each sidecar is named once. Without `read`, `before` is the one that was last read.
+fn record(profile: &str, read: Option<&SidecarEnding>, before: Option<&SidecarEnding>, saved: Option<&SidecarEnding>) -> String {
+    let (read, before) = if read.is_some() { (read, before.filter(|before| read != Some(*before))) } else { (before, None) };
+    let saved = saved.filter(|saved| read != Some(*saved) && before != Some(*saved));
+    let mut endings = read.map(|read| read.0.clone()).unwrap_or_default();
+    if let Some(before) = before {
+        endings = format!("{endings}//{}", before.0);
+    }
+    if let Some(saved) = saved {
+        endings = format!("{endings}/{}", saved.0);
+    }
+    if endings.is_empty() { profile.to_string() } else { format!("{endings}/{profile}") }
+}
+
+/// The op for `p` once its sidecar was saved to `path`, one that was read, or any when the record names none: LightCraft's
+/// settings in it say the rest. A record stays only where the photo's other sidecar was read, as nothing else tells that.
+fn sidecar_settled(p: &Photo, path: &Path) -> Op {
+    let other = sidecars_read(p).find(|read| !is_sidecar_of(p, read, path));
+    let profile = other.zip(sidecar_read(p)).map(|(other, (profile, _))| {
+        let saved = file_path(p).and_then(|original| SidecarEnding::of(path, original));
+        record(profile, Some(&other), None, saved.as_ref())
+    });
+    Op::SetSidecarReadProfile { id: p.id, profile }
 }
 
 /// The op for `p` once its sidecar was saved to `path`, which is not the one that was read ([`sidecar_saved`]). `None`
@@ -1645,33 +1706,40 @@ fn sidecar_saved_to(p: &Photo, path: &Path) -> Option<Op> {
         return None;
     }
     let saved = SidecarEnding::of(path, file_path(p)?)?;
-    Some(Op::SetSidecarReadProfile { id: p.id, profile: Some(record(profile, read.as_ref(), Some(&saved))) })
+    Some(Op::SetSidecarReadProfile { id: p.id, profile: Some(record(profile, read.as_ref(), sidecar_read_before(p).as_ref(), Some(&saved))) })
 }
 
-/// The op for `p` when LightCraft moves its file: `read` and `saved` are the endings that the sidecars its record names have
-/// beside the file's new name, or `None` for one that stays behind, as one found there has been neither read nor saved. No
-/// op when the record names none, or stays as it is.
-pub(crate) fn sidecar_moved(p: &Photo, planned: Option<&Option<String>>, read: Option<&SidecarEnding>, saved: Option<&SidecarEnding>) -> Option<Op> {
+/// The op for `p` when LightCraft moves its file: `read`, `before` and `saved` are the endings that the sidecars its record
+/// names have beside the file's new name, or `None` for one that stays behind, as one found there has been neither read nor
+/// saved. No op when the record names none, or stays as it is.
+pub(crate) fn sidecar_moved(
+    p: &Photo,
+    planned: Option<&Option<String>>,
+    read: Option<&SidecarEnding>,
+    before: Option<&SidecarEnding>,
+    saved: Option<&SidecarEnding>,
+) -> Option<Op> {
     let (profile, ending) = sidecar_read(p)?;
     if ending.is_none() && sidecar_saved(p).is_none() {
         return None;
     }
-    let profile = Some(record(profile, read, saved.filter(|saved| read != Some(*saved))));
+    let profile = Some(record(profile, read, before, saved));
     (&profile != planned.unwrap_or(&p.sidecar_read_profile)).then_some(Op::SetSidecarReadProfile { id: p.id, profile })
 }
 
 /// The op for `p` when the packet it had read, or only `saved`, which a move of its file to `path` had left behind, is now at
-/// `sidecar` beside it. `None` when `p` points at another file by now, or has read (or saved) another sidecar since.
+/// `sidecar` beside it. `None` when `p` points at another file by now, or its record has no place left for it.
 pub(crate) fn sidecar_returned(p: &Photo, path: &str, sidecar: &Path, saved: bool) -> Option<Op> {
     let (profile, was_read) = sidecar_read(p).filter(|_| file_path(p) == Some(path))?;
-    let was_saved = sidecar_saved(p);
+    let (before, was_saved) = (sidecar_read_before(p), sidecar_saved(p));
     let ending = SidecarEnding::of(sidecar, path)?;
-    let (read, saved) = match saved {
-        true if was_saved.is_none() => (was_read, Some(ending)),
-        false if was_read.is_none() => (Some(ending), was_saved),
+    let (read, before, saved) = match saved {
+        true if was_saved.is_none() => (was_read, before, Some(ending)),
+        false if was_read.is_none() => (Some(ending), before, was_saved),
+        false if before.is_none() => (was_read, Some(ending), was_saved),
         _ => return None,
     };
-    let profile = Some(record(profile, read.as_ref(), saved.as_ref().filter(|saved| read.as_ref() != Some(*saved))));
+    let profile = Some(record(profile, read.as_ref(), before.as_ref(), saved.as_ref()));
     (profile != p.sidecar_read_profile).then_some(Op::SetSidecarReadProfile { id: p.id, profile })
 }
 
@@ -1753,8 +1821,8 @@ pub(crate) struct ProfileAtSave<'a> {
     /// applies the other app's reference. `None` when no such read is recorded (the sidecar appeared after the
     /// photo's last read and save, or the photo was catalogued before the record existed).
     pub at_read: Option<&'a str>,
-    /// That read was of the sidecar the save goes to: what the library has no value for was then cleared in LightCraft
-    /// ([`unread_properties`]).
+    /// The sidecar the save goes to was read, last or before the photo's other one: what the library has no value for was
+    /// then cleared in LightCraft ([`unread_properties`]).
     pub read: bool,
     /// Develop settings of LightCraft's in that sidecar are this library's, as far as the photo's record tells: it says
     /// that this library saved there ([`sidecar_saved`]), or the photo has no record ([`sidecar_read`]).
@@ -1977,7 +2045,8 @@ pub(crate) fn acquire_packet(
     }
     let Some(orig) = file_path(p) else { return Ok(None) };
     let Some((packet, from)) = read_packet(orig, p.kind, lookup)? else { return Ok(None) };
-    let first = parse_packet(p, &packet, &from, orig, region_frame)?.with_file_orientation(orig);
+    let mut first = parse_packet(p, &packet, &from, orig, region_frame)?.with_file_orientation(orig);
+    first.note_other(p, orig, lookup);
     Ok(Some(PacketRead { packet: Some(packet), from, orig: orig.to_string(), first, region_frame }))
 }
 
@@ -2530,8 +2599,8 @@ impl Session {
         let is_found = found.contains_key(&id);
         let seen = found.get(&id).filter(|found| found.endings.iter().any(read_here)).map(|found| found.seen.clone()).unwrap_or_default();
         drop(found);
-        // (where the record names no sidecar, Find Missing Photos may have seen the one that was read)
-        let here = if unnamed { !seen.is_empty() } else { read.as_ref().is_some_and(|(_, ending)| ending.as_ref().is_some_and(read_here)) };
+        // (where the record doesn't name this one, Find Missing Photos may have seen that it is one that was read)
+        let here = !seen.is_empty() || sidecars_read(p).any(|ending| read_here(&ending));
         // (a save to another sidecar of the photo changes nothing about the one that was read)
         let settled = here || (unnamed && !is_found);
         let profile = ProfileAtSave {
@@ -2543,7 +2612,7 @@ impl Session {
             luts: &self.lut_profiles,
         };
         // our develop settings then stand beside the reference: from there on they say which profile it stood beside
-        let record = if settled { Some(Op::SetSidecarReadProfile { id, profile: None }) } else { sidecar_saved_to(p, &path) };
+        let record = if settled { Some(sidecar_settled(p, &path)) } else { sidecar_saved_to(p, &path) };
         let (data, merged, backup) =
             sidecar_contents(&path, self.sidecar_packet_of(p), &(self.clock)(), gps_owned, captured_owned, &profile).map_err(err)?;
         write_atomic(&path, data.as_bytes()).map_err(err)?;
@@ -2659,7 +2728,8 @@ impl Session {
             // packet, and stays what it was)
             let mut sc = if changed {
                 let packet = packet.as_deref().ok_or_else(|| EngineError::Other(format!("{orig}: the file changed: read it again")))?;
-                parse_packet(base, packet, &from, &orig, region_frame).map_err(EngineError::Other)?.with_orientation_of(&first)
+                let again = parse_packet(base, packet, &from, &orig, region_frame).map_err(EngineError::Other)?.with_orientation_of(&first);
+                SidecarData { other_beside: first.other_beside, ..again }
             } else {
                 first
             };

@@ -1029,6 +1029,7 @@ fn reparsed(
     let mut sc = crate::sidecar::parse_sidecar_with(text, target, region_frame)?;
     sc.orientation = like.orientation;
     sc.beside_file.clone_from(&like.beside_file);
+    sc.other_beside.clone_from(&like.other_beside);
     if sc.needs_frame() {
         sc.prepare_frame(frame);
     }
@@ -1251,6 +1252,7 @@ fn read_sidecars(
             if let Some(reload) = changed_file(&photo, &path, &mut sc, text, (target, naming.region_frame), full_probe) {
                 reloads.push((photo.id, reload));
             }
+            sc.note_other(&photo, &path, naming);
             sc
         });
         read.push((photo.id, path, stamp, sc));
