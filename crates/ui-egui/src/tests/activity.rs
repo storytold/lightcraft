@@ -11,6 +11,7 @@ use crate::{LightcraftApp, Services};
 
 // generous: merges and renders run on worker threads that a busy machine (a full workspace test run) slows a lot
 const T: Duration = Duration::from_secs(60);
+const SETTLE: Duration = Duration::from_secs(120);
 
 /// Build a headless instance with the procedural demo library loaded.
 fn demo() -> Headless {
@@ -19,6 +20,14 @@ fn demo() -> Headless {
     // let the first renders finish: a render still running when the test binary exits can crash in the
     // GPU driver's teardown (the preview pool doesn't join its workers)
     h.settle(T);
+    h
+}
+
+/// Tests that start their own activity tasks do not need a catalog or initial photo renders.
+fn activity_only() -> Headless {
+    let app = LightcraftApp::new(lightcraft_engine::Session::new(), Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    assert!(h.step_until(T, |h| h.app.fonts_ready), "the activity fixture accepts input");
     h
 }
 
@@ -55,8 +64,64 @@ fn click(h: &mut Headless, id: &str) {
 }
 
 #[test]
+fn task_transitions_wake_an_idle_window_but_progress_does_not() {
+    let h = activity_only();
+    let ctx = &h.view.ctx;
+    let (wake, requests) = std::sync::mpsc::channel();
+    ctx.set_request_repaint_callback(move |info| {
+        if info.viewport_id == egui::ViewportId::ROOT && info.delay.is_zero() {
+            let _ = wake.send(());
+        }
+    });
+    let settle = || {
+        for _ in 0..3 {
+            let _ = ctx.run_logic(&egui::RawInput::default(), |_| {});
+        }
+        requests.try_iter().for_each(drop);
+    };
+    settle();
+    let task = h.app.session.activity.start("export", "Exporting", Cancel::Yes);
+    assert!(requests.try_recv().is_ok(), "start");
+    settle();
+    task.progress(1, 10);
+    task.detail("first file");
+    assert!(requests.try_recv().is_err(), "counts and details wait for the next progress frame");
+    h.app.session.activity.cancel(task.id()).unwrap();
+    assert!(requests.try_recv().is_ok(), "cancel");
+    settle();
+    std::thread::spawn(move || drop(task)).join().unwrap();
+    assert!(requests.try_recv().is_ok(), "the worker finished");
+}
+
+#[test]
+fn an_unknown_total_does_not_speed_up_the_activity_stack() {
+    let mut h = activity_only();
+    let task = h.app.session.activity.start("export", "Exporting", Cancel::Yes);
+    wait_visible(&mut h);
+    let ctx = h.view.ctx.clone();
+    let mut time = h.time();
+    let mut delay = |app: &mut LightcraftApp| {
+        let mut after = Duration::ZERO;
+        // Let the area settle before looking at what it schedules.
+        for _ in 0..5 {
+            time += 1.0;
+            let raw = egui::RawInput { time: Some(time), ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| crate::panels::activity::show(app, ui.ctx()));
+            out.textures_delta.clear();
+            after = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        }
+        after
+    };
+    let sweeping = delay(&mut h.app);
+    task.progress(1, 5);
+    let counted = delay(&mut h.app);
+    assert!(!counted.is_zero() && counted < Duration::MAX, "progress asks for a future frame");
+    assert!(sweeping >= counted, "the sweeping bar woke the window earlier: {sweeping:?} vs {counted:?}");
+}
+
+#[test]
 fn rows_appear_after_half_a_second_and_cancel_by_click() {
-    let mut h = demo();
+    let mut h = activity_only();
     let g = h.app.session.activity.start("export", "Exporting", Cancel::Yes);
     g.progress(2, 5);
     h.step();
@@ -74,7 +139,7 @@ fn rows_appear_after_half_a_second_and_cancel_by_click() {
 
 #[test]
 fn more_than_three_rows_overflow_and_expand() {
-    let mut h = demo();
+    let mut h = activity_only();
     let guards: Vec<_> = (0..5).map(|i| h.app.session.activity.start("export", &format!("Task {i}"), Cancel::Yes)).collect();
     wait_visible(&mut h);
     assert_eq!(rows(&h), 3);
@@ -94,7 +159,7 @@ fn more_than_three_rows_overflow_and_expand() {
 
 #[test]
 fn not_cancellable_rows_have_no_cross() {
-    let mut h = demo();
+    let mut h = activity_only();
     let g = h.app.session.activity.start("faces", "Finding faces", Cancel::No);
     wait_visible(&mut h);
     assert!(has(&h, &format!("activity:row:{}", g.id())));
@@ -129,7 +194,7 @@ fn count_text_by_unit() {
 
 #[test]
 fn stale_cancel_is_harmless() {
-    let mut h = demo();
+    let mut h = activity_only();
     let g = h.app.session.activity.start("export", "Exporting", Cancel::Yes);
     wait_visible(&mut h);
     let id = g.id();
@@ -148,7 +213,7 @@ fn stale_cancel_is_harmless() {
 
 #[test]
 fn long_detail_stays_inside_the_stack() {
-    let mut h = demo();
+    let mut h = activity_only();
     let g = h.app.session.activity.start("export", "Exportieren", Cancel::Yes);
     g.detail(&"IMG_".repeat(75));
     wait_visible(&mut h);
@@ -158,7 +223,7 @@ fn long_detail_stays_inside_the_stack() {
 
 #[test]
 fn cross_sits_at_the_right_edge_of_its_row() {
-    let mut h = demo();
+    let mut h = activity_only();
     let g = h.app.session.activity.start("export", "Exporting", Cancel::Yes);
     wait_visible(&mut h);
     let row = rect(&h, &format!("activity:row:{}", g.id()));
@@ -168,7 +233,7 @@ fn cross_sits_at_the_right_edge_of_its_row() {
 
 #[test]
 fn quit_with_a_running_task_asks_and_quit_anyway_cancels() {
-    let mut h = demo();
+    let mut h = activity_only();
     let g = h.app.session.activity.start("export", "Exporting", Cancel::Yes);
     wait_visible(&mut h);
     assert!(!crate::panels::notices::may_close(&mut h.app));
@@ -210,7 +275,7 @@ fn quit_anyway_gives_up_files_waiting_to_be_imported() {
 
 #[test]
 fn quit_cancel_keeps_the_task_running() {
-    let mut h = demo();
+    let mut h = activity_only();
     let g = h.app.session.activity.start("import", "Importing", Cancel::Yes);
     assert!(!crate::panels::notices::may_close(&mut h.app));
     click(&mut h, "button:quitCancel");
@@ -219,7 +284,7 @@ fn quit_cancel_keeps_the_task_running() {
 
 #[test]
 fn cancelling_task_does_not_block_quit() {
-    let mut h = demo();
+    let mut h = activity_only();
     let g = h.app.session.activity.start("export", "Exporting", Cancel::Yes);
     h.app.session.activity.cancel(g.id()).unwrap();
     let _f = h.app.session.activity.start("faces", "Finding faces", Cancel::No);
@@ -417,6 +482,78 @@ fn final_merge_shows_a_row_and_cancels() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Merging other photos while the dialog is open ("with Last Settings", or the next set of an HDR batch) drops the
+/// dialog's preview of the photos it had: the preview is kept while its options match, and the dialog went on
+/// describing the old photos (their count and omitted files) for the new ones.
+#[test]
+fn merging_other_photos_drops_the_dialogs_preview() {
+    let (mut h, dir) = bracket("merge-ids");
+    let all = h.app.session.selected();
+    crate::merge::open(&mut h.app, "merge.hdr").unwrap();
+    assert!(h.step_until(T, |h| h.app.merge.preview.is_some()), "the dialog previews the three photos");
+    let ev = |h: &Headless| h.app.merge.preview.as_ref().and_then(|p| p.3["ev"].as_array().map(Vec::len));
+    assert_eq!(ev(&h), Some(3));
+    h.app.session.execute("library.select", &json!({"ids": &all[..2]})).unwrap();
+    crate::merge::start_last(&mut h.app, "merge.hdr").unwrap();
+    assert_eq!(h.app.merge.ids, all[..2].to_vec());
+    assert!(h.app.merge.preview.is_none() && h.app.merge.preview_pixels.is_none(), "no preview of the three photos left");
+    let rows = h.app.session.activity.list();
+    let merging = rows.iter().find(|r| r.kind == "merge").map(|r| r.id).unwrap();
+    h.app.session.activity.cancel(merging).unwrap();
+    assert!(h.step_until(T, |h| h.app.merge.final_task.is_none() && h.app.merge.preview.is_some()));
+    assert_eq!(ev(&h), Some(2), "the dialog previews the photos it now merges");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// PR #2492 review: the final merge registers the full-size photos again, so it can leave out other photos than the
+/// preview did. The completion names the final result's omitted files (to a screen reader too, announced where the
+/// user is), waits for a dialog the user has open, and a panorama that left nothing out shows no list.
+#[test]
+fn a_finished_panorama_names_the_photos_it_left_out() {
+    let mut h = demo();
+    let ctx = h.view.ctx.clone();
+    // the preview left out another photo than the final merge does
+    let tex = ctx.load_texture("t", egui::ColorImage::new([1, 1], vec![egui::Color32::BLACK]), Default::default());
+    let preview_info = json!({"used": [1, 3], "omitted": [{"id": 2, "path": "/photos/Preview-only.png"}]});
+    h.app.merge.preview = Some((tex, [1, 1], crate::merge::MergeDialog::for_command("merge.panorama"), preview_info));
+    // a dialog the user has open is not replaced
+    h.app.ui.dialog = Some(crate::state::Dialog::About);
+    let final_info = json!({"id": 9, "used": [1, 2], "omitted": [{"id": 3, "path": "/photos/Final-only.png"}]});
+    crate::merge::finished(&mut h.app, &ctx, "Panorama", final_info);
+    h.step();
+    assert_eq!(h.app.ui.dialog, Some(crate::state::Dialog::About));
+    h.app.ui.dialog = None;
+    h.step();
+    h.step();
+    let painted = h.painted_text().join("\n");
+    assert!(painted.contains("Final-only.png"), "the final omitted name is listed");
+    assert!(!painted.contains("Preview-only.png"), "not the preview's");
+    // what a screen reader gets: a dialog, the name, a polite live region, and a button to close it
+    ctx.enable_accesskit();
+    let raw = crate::headless::HeadlessView::raw_input(h.size, h.pixels_per_point, h.time, Vec::new());
+    let app = &mut h.app;
+    let mut out = ctx.run_ui(raw, |ui| {
+        app.logic(ui.ctx());
+        app.ui(ui);
+    });
+    let tree = out.platform_output.accesskit_update.take().expect("an accessibility tree");
+    let nodes: Vec<_> = tree.nodes.iter().map(|(_, n)| n).collect();
+    let named =
+        |role: egui::accesskit::Role, text: &str| nodes.iter().any(|n| n.role() == role && n.label().or(n.value()).is_some_and(|l| l.contains(text)));
+    let title = nodes.iter().find(|n| n.role() == egui::accesskit::Role::Dialog).and_then(|n| n.label()).expect("a dialog node");
+    assert!(painted.contains(title), "the dialog is named by its visible title");
+    assert!(named(egui::accesskit::Role::Label, "Final-only.png"));
+    assert!(nodes.iter().any(|n| n.live() == Some(egui::accesskit::Live::Polite)), "the result is announced");
+    assert!(h.app.widgets.iter().any(|(w, _)| w == "button:dialogOk"), "it closes from a button");
+    // a panorama that left nothing out: the message only
+    h.app.ui.dialog = None;
+    crate::merge::finished(&mut h.app, &ctx, "Panorama", json!({"id": 10, "used": [1, 2], "omitted": []}));
+    h.step();
+    h.step();
+    assert_eq!(h.app.ui.dialog, None);
+    assert!(!h.painted_text().iter().any(|t| t.contains("Final-only.png")));
+}
+
 /// The merge dialog opens with the options of the last merge of its kind (per kind), and "with Last
 /// Settings" uses them; a kind never merged opens with the defaults.
 #[test]
@@ -459,7 +596,7 @@ fn merge_dialog_retries_a_failed_preview_when_it_opens_again() {
     std::fs::rename(&file, &away).unwrap();
     crate::merge::open(&mut h.app, "merge.panorama").unwrap();
     h.step();
-    assert!(h.step_until(super::ui_settle_timeout(), |h| h.app.merge.preview_task.is_none()));
+    assert!(h.step_until(SETTLE, |h| h.app.merge.preview_task.is_none()));
     assert!(h.app.merge.error.is_some(), "the preview failed");
     h.app.ui.dialog = None;
     h.step();
@@ -471,7 +608,7 @@ fn merge_dialog_retries_a_failed_preview_when_it_opens_again() {
         h.app.merge.preview.is_some() || h.app.merge.preview_task.is_some() || h.app.merge.error.is_some(),
         "the dialog shows a preview, one being made, or why not"
     );
-    assert!(h.step_until(super::ui_settle_timeout(), |h| h.app.merge.preview_task.is_none()));
+    assert!(h.step_until(SETTLE, |h| h.app.merge.preview_task.is_none()));
     assert!(h.app.merge.preview.is_some(), "{:?}", h.app.merge.error);
     h.app.ui.dialog = None;
     h.step();
@@ -513,11 +650,13 @@ fn batch_merge_runs_each_set_in_turn() {
     let r = crate::menus::run_ui_command(&mut h.app, "merge.hdrBatch", &json!({})).unwrap().unwrap();
     assert_eq!(r["sets"], 3);
     assert_eq!(h.app.merge.batch.len(), 2, "one running, two queued");
+    assert!(crate::panels::settings::can_switch_library(&h.app).is_err());
     let rows = h.app.session.activity.list();
     assert_eq!((rows.len(), rows.first().map(|r| r.kind)), (1, Some("merge")));
     // the first merge finishes and the second starts by itself
-    assert!(h.step_until(super::ui_settle_timeout(), |h| h.app.merge.batch.len() == 1 && h.app.merge.final_task.is_some()));
+    assert!(h.step_until(SETTLE, |h| h.app.merge.batch.len() == 1 && h.app.merge.final_task.is_some()));
     assert_eq!(h.app.session.catalog.len(), 10);
+    assert!(crate::panels::settings::can_switch_library(&h.app).is_err());
     // cancelling the second drops the third
     let rows = h.app.session.activity.list();
     h.app.session.activity.cancel(rows[0].id).unwrap();
@@ -525,7 +664,251 @@ fn batch_merge_runs_each_set_in_turn() {
     assert!(h.app.merge.batch.is_empty());
     assert_eq!(h.app.session.catalog.len(), 10, "nothing more merged");
     assert!(h.app.session.activity.list().is_empty());
+    assert!(crate::panels::settings::can_switch_library(&h.app).is_ok());
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A bracket set that can't be merged is reported, and the sets after it are merged (not left waiting for the end of
+/// another merge).
+#[test]
+fn batch_merge_goes_on_after_a_set_it_refuses() {
+    use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+    let mut session = lightcraft_engine::Session::new();
+    for id in 1..=4 {
+        let mut photo = Photo::new(PhotoId(id), Source::File { path: format!("/none/{id}.nef") }, &format!("{id}.nef"), "NEF", 16, 16, "");
+        photo.kind = MediaKind::Raw;
+        session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    }
+    // (grouping needs a selection)
+    session.execute("library.select", &json!({"ids": [1]})).unwrap();
+    for set in [[1, 2], [3, 4]] {
+        session.execute("stack.group", &json!({"ids": set})).unwrap();
+    }
+    let mut app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
+    let mut infrared_then_batch = |ids: [u64; 2]| {
+        app.session.execute("library.select", &json!({"ids": ids})).unwrap();
+        app.session.execute("develop.infrared", &json!({"enabled": true})).unwrap();
+        app.merge.final_task = None;
+        app.ui.toast = None;
+        let r = crate::menus::run_ui_command(&mut app, "merge.hdrBatch", &json!({"ids": [1, 2, 3, 4]})).unwrap();
+        assert!(app.merge.batch.is_empty() && app.ui.toast.as_ref().is_some_and(|t| t.0.contains("Infrared camera look")));
+        (r, app.merge.final_task.as_ref().map(|t| t.ids.clone()))
+    };
+    let (r, running) = infrared_then_batch([1, 2]);
+    let r = r.unwrap();
+    assert_eq!((&r["sets"], &r["failed"][0]["photos"]), (&json!(1), &json!([1, 2])), "{r}");
+    assert_eq!(running, Some(vec![PhotoId(3), PhotoId(4)]));
+    let (r, running) = infrared_then_batch([3, 4]);
+    assert!(r.is_err() && running.is_none(), "nothing is left to merge");
+    // the commands without a dialog say why too: no menu shows their error
+    app.ui.toast = None;
+    assert!(crate::menus::run_ui_command(&mut app, "merge.hdrLast", &json!({})).unwrap().is_err());
+    assert!(app.ui.toast.as_ref().is_some_and(|t| t.0.contains("Infrared camera look")));
+}
+
+/// Several sets refused are told in one message (a toast shows one at a time): at the start of a batch, whether another
+/// set goes on or none does, and after a merge that ended, whose message stays in front.
+#[test]
+fn batch_merge_tells_every_set_it_refuses_in_one_message() {
+    use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+    let mut session = lightcraft_engine::Session::new();
+    for id in 1..=6 {
+        let mut photo = Photo::new(PhotoId(id), Source::File { path: format!("/none/{id}.nef") }, &format!("{id}.nef"), "NEF", 16, 16, "");
+        photo.kind = MediaKind::Raw;
+        session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    }
+    session.execute("library.select", &json!({"ids": [1]})).unwrap();
+    for set in [[1, 2], [3, 4], [5, 6]] {
+        session.execute("stack.group", &json!({"ids": set})).unwrap();
+    }
+    for set in [[1, 2], [3, 4]] {
+        session.execute("library.select", &json!({"ids": set})).unwrap();
+        session.execute("develop.infrared", &json!({"enabled": true})).unwrap();
+    }
+    let mut app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
+    let toast = |app: &LightcraftApp| app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    // two refused, the third starts
+    app.ui.toast = None;
+    let r = crate::menus::run_ui_command(&mut app, "merge.hdrBatch", &json!({"ids": [1, 2, 3, 4, 5, 6]})).unwrap().unwrap();
+    assert_eq!((&r["sets"], r["failed"].as_array().map(Vec::len)), (&json!(1), Some(2)), "{r}");
+    assert!(toast(&app).starts_with("2 bracket sets were not merged: ") && toast(&app).contains("Infrared camera look"), "{}", toast(&app));
+    // all refused
+    app.merge.final_task = None;
+    app.ui.toast = None;
+    let e = crate::menus::run_ui_command(&mut app, "merge.hdrBatch", &json!({"ids": [1, 2, 3, 4]})).unwrap().unwrap_err();
+    assert!(e.starts_with("2 bracket sets were not merged: "), "{e}");
+    assert_eq!(toast(&app), e);
+    // the message of a merge that ended stays in front of the refusals
+    let failed = vec![json!({"photos": [1, 2], "error": "first"}), json!({"photos": [3, 4], "error": "second"})];
+    assert_eq!(
+        crate::dialogs::merge::refusal_message(&failed, Some("HDR merge added"), true),
+        "HDR merge added. 2 bracket sets were not merged: first"
+    );
+    assert_eq!(crate::dialogs::merge::refusal_message(&failed[..1], Some("HDR merge added"), true), "HDR merge added. HDR merge failed: first");
+    assert_eq!(crate::dialogs::merge::refusal_message(&failed[..1], None, false), "first");
+}
+
+/// A set refused in a batch is still told after the later merges of the batch end, cancelled or not, whether it was
+/// refused at the start or after a merge. A merge after the batch doesn't tell it.
+#[test]
+fn batch_merge_tells_a_refused_set_again_after_each_later_merge() {
+    use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+    let mut session = lightcraft_engine::Session::new();
+    for id in 1..=6 {
+        let mut photo = Photo::new(PhotoId(id), Source::File { path: format!("/none/{id}.nef") }, &format!("{id}.nef"), "NEF", 16, 16, "");
+        photo.kind = MediaKind::Raw;
+        session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    }
+    session.execute("library.select", &json!({"ids": [1]})).unwrap();
+    for set in [[1, 2], [3, 4], [5, 6]] {
+        session.execute("stack.group", &json!({"ids": set})).unwrap();
+    }
+    session.execute("library.select", &json!({"ids": [3, 4]})).unwrap();
+    session.execute("develop.infrared", &json!({"enabled": true})).unwrap();
+    let mut app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
+    let ctx = egui::Context::default();
+    let toast = |app: &LightcraftApp| app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    // the running merge ends (its files are missing, so it fails unless cancelled), and the message after it
+    let end = |app: &mut LightcraftApp, cancel: bool| {
+        let task = app.merge.final_task.as_ref().unwrap();
+        let ids = task.ids.clone();
+        task.cancel.store(cancel, std::sync::atomic::Ordering::Relaxed);
+        let t0 = std::time::Instant::now();
+        while app.merge.final_task.as_ref().is_some_and(|t| t.ids == ids) {
+            assert!(t0.elapsed() < std::time::Duration::from_secs(30), "the merge of {ids:?} doesn't end");
+            crate::merge::poll(app, &ctx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        toast(app)
+    };
+    let run = |app: &mut LightcraftApp, ids: &[u64]| {
+        crate::menus::run_ui_command(app, "merge.hdrBatch", &json!({"ids": ids})).unwrap().unwrap();
+    };
+    // refused after the first merge: told then, and again after the last one, however that ends
+    for cancel in [false, true] {
+        run(&mut app, &[1, 2, 3, 4, 5, 6]);
+        let first = end(&mut app, false);
+        assert!(first.contains("Infrared camera look"), "{first}");
+        assert_eq!(app.merge.final_task.as_ref().map(|t| t.ids.clone()), Some(vec![PhotoId(5), PhotoId(6)]));
+        let last = end(&mut app, cancel);
+        assert!(last.contains("Infrared camera look") && last.contains(if cancel { "cancelled" } else { "failed" }), "{last}");
+        assert!(app.merge.final_task.is_none() && app.merge.refused.is_empty());
+    }
+    // refused at the start, and still told after the merge that started
+    run(&mut app, &[3, 4, 5, 6]);
+    let last = end(&mut app, true);
+    assert!(last.starts_with("HDR merge cancelled. ") && last.contains("Infrared camera look"), "{last}");
+    // a batch cancelled with sets still queued tells the sets refused before
+    run(&mut app, &[3, 4, 5, 6, 1, 2]);
+    let last = end(&mut app, true);
+    assert!(last.contains("Infrared camera look") && app.merge.final_task.is_none() && app.merge.batch.is_empty(), "{last}");
+    // a batch dropped without ending leaves nothing for a merge of its own
+    run(&mut app, &[3, 4, 5, 6]);
+    app.merge.final_task = None;
+    app.merge.batch.clear();
+    app.session.execute("library.select", &json!({"ids": [1, 2]})).unwrap();
+    crate::merge::start_last(&mut app, "merge.hdr").unwrap();
+    let last = end(&mut app, false);
+    assert!(!last.contains("Infrared camera look"), "{last}");
+}
+
+/// A virtual copy selected with its photo is counted as one file, but its infrared look still stops the merge: the
+/// dialog and Last Settings merges plan from the selection as it is.
+#[test]
+fn a_merge_refuses_the_infrared_look_of_a_virtual_copy_selected_with_its_photo() {
+    use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+    let mut session = lightcraft_engine::Session::new();
+    for id in 1..=3 {
+        let path = if id == 3 { "/none/1.nef".to_string() } else { format!("/none/{id}.nef") };
+        let mut photo = Photo::new(PhotoId(id), Source::File { path }, &format!("{id}.nef"), "NEF", 16, 16, "");
+        photo.kind = MediaKind::Raw;
+        if id == 3 {
+            photo.copy_of = Some(PhotoId(1));
+            photo.copy_name = Some("Warm".into());
+        }
+        session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    }
+    session.execute("library.select", &json!({"ids": [3]})).unwrap();
+    session.execute("develop.infrared", &json!({"enabled": true})).unwrap();
+    session.execute("library.select", &json!({"ids": [1, 3, 2]})).unwrap();
+    let mut app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
+    // Last Settings
+    app.ui.toast = None;
+    let e = crate::merge::start_last(&mut app, "merge.hdr").unwrap_err();
+    assert!(e.contains("Infrared camera look") && e.contains("Warm"), "{e}");
+    assert!(app.merge.final_task.is_none() && app.ui.toast.as_ref().is_some_and(|t| t.0.contains("Warm")));
+    // the dialog counts two photos, and its merge is refused
+    crate::merge::open(&mut app, "merge.hdr").unwrap();
+    assert_eq!(app.merge.ids, vec![PhotoId(1), PhotoId(2)]);
+    let opts = crate::merge::last_options(&app, "merge.hdr");
+    let e = crate::merge::start_final(&mut app, &opts).unwrap_err();
+    assert!(e.contains("Infrared camera look") && e.contains("Warm"), "{e}");
+    assert!(app.merge.final_task.is_none());
+}
+
+/// A preview refused for a virtual copy in the selection is forgotten when the selection changes to one without it,
+/// though the photos merged stay the same; with the same selection it is kept.
+#[test]
+fn a_failed_preview_is_forgotten_when_the_photos_asked_for_change() {
+    use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+    let mut session = lightcraft_engine::Session::new();
+    for id in 1..=3 {
+        let path = if id == 3 { "/none/1.nef".to_string() } else { format!("/none/{id}.nef") };
+        let mut photo = Photo::new(PhotoId(id), Source::File { path }, &format!("{id}.nef"), "NEF", 16, 16, "");
+        photo.kind = MediaKind::Raw;
+        if id == 3 {
+            photo.copy_of = Some(PhotoId(1));
+        }
+        session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    }
+    session.execute("library.select", &json!({"ids": [1, 3, 2]})).unwrap();
+    let mut app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
+    crate::merge::open(&mut app, "merge.hdr").unwrap();
+    let fail = |app: &mut LightcraftApp| {
+        app.merge.error = Some("refused".into());
+        app.merge.failed_options = Some((app.merge.ids.clone(), crate::merge::last_options(app, "merge.hdr")));
+    };
+    fail(&mut app);
+    // the same photos asked for again: nothing changed
+    app.session.execute("library.select", &json!({"ids": [1, 3, 2]})).unwrap();
+    let _ = crate::merge::start_last(&mut app, "merge.hdr");
+    assert!(app.merge.failed_options.is_some() && app.merge.error.is_some());
+    // the copy is gone from the selection: the same two photos are merged, but not the ones it was refused for
+    app.merge.final_task = None;
+    app.session.execute("library.select", &json!({"ids": [1, 2]})).unwrap();
+    let _ = crate::merge::start_last(&mut app, "merge.hdr");
+    assert_eq!(app.merge.ids, vec![PhotoId(1), PhotoId(2)]);
+    assert!(app.merge.failed_options.is_none() && app.merge.error.is_none());
+}
+
+/// A bracket set keeps one photo per file, but a virtual copy asked for in its photo's place still counts: its infrared
+/// look refuses the set, the copy is named, and the next set goes on.
+#[test]
+fn batch_merge_refuses_the_infrared_look_of_a_virtual_copy_asked_for_with_its_photo() {
+    use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+    let mut session = lightcraft_engine::Session::new();
+    for id in 1..=5 {
+        let path = if id == 5 { "/none/1.nef".to_string() } else { format!("/none/{id}.nef") };
+        let mut photo = Photo::new(PhotoId(id), Source::File { path }, &format!("{id}.nef"), "NEF", 16, 16, "");
+        photo.kind = MediaKind::Raw;
+        if id == 5 {
+            photo.copy_of = Some(PhotoId(1));
+            photo.copy_name = Some("Warm".into());
+        }
+        session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    }
+    session.execute("library.select", &json!({"ids": [1]})).unwrap();
+    for set in [[1, 2], [3, 4]] {
+        session.execute("stack.group", &json!({"ids": set})).unwrap();
+    }
+    session.execute("library.select", &json!({"ids": [5]})).unwrap();
+    session.execute("develop.infrared", &json!({"enabled": true})).unwrap();
+    let mut app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
+    let r = crate::menus::run_ui_command(&mut app, "merge.hdrBatch", &json!({"ids": [1, 2, 3, 4, 5]})).unwrap().unwrap();
+    assert_eq!((&r["sets"], &r["failed"][0]["photos"]), (&json!(1), &json!([1, 2])), "{r}");
+    let e = r["failed"][0]["error"].as_str().unwrap();
+    assert!(e.contains("Infrared camera look") && e.contains("Warm") && e.contains("photo 5"), "{e}");
+    assert_eq!(app.merge.final_task.as_ref().map(|t| t.ids.clone()), Some(vec![PhotoId(3), PhotoId(4)]));
 }
 
 #[test]
@@ -540,7 +923,7 @@ fn find_missing_shows_an_indeterminate_row() {
     let rows = h.app.session.activity.list();
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!((rows[0].kind, rows[0].label.as_str()), ("findMissing", "Find Missing Photos"));
-    assert_eq!((rows[0].total, rows[0].cancellable), (0, false), "indeterminate, no ✕");
+    assert_eq!((rows[0].total, rows[0].cancellable), (0, true), "indeterminate, with ✕");
     assert!(h.step_until(T, |h| h.app.tasks.is_empty()));
     assert!(h.app.session.activity.list().is_empty(), "the row goes with the task");
     let _ = std::fs::remove_dir_all(dir);
@@ -561,7 +944,7 @@ fn auto_import_listing_has_no_row() {
 
 #[test]
 fn rows_added_later_grow_the_stack() {
-    let mut h = demo();
+    let mut h = activity_only();
     let a = h.app.session.activity.start("export", "Exporting", Cancel::Yes);
     a.progress(1, 24);
     a.detail("LC01347.jpg");
@@ -583,7 +966,7 @@ fn rows_added_later_grow_the_stack() {
 /// Verify that dragging the activity stack moves the panel across frames and respects viewport constraints.
 #[test]
 fn activity_stack_area_is_movable() {
-    let mut h = demo();
+    let mut h = activity_only();
     let g = h.app.session.activity.start("export", "Exporting", Cancel::Yes);
     wait_visible(&mut h);
     let id = egui::Id::unique("activity-stack");
@@ -743,6 +1126,157 @@ fn immediate_library_commands_and_auto_sync_show_completion() {
     assert!(h.app.ui.toast.is_none());
 }
 
+/// What `services.keep_awake` was told, in order.
+type Told = std::rc::Rc<std::cell::RefCell<Vec<Option<String>>>>;
+
+fn demo_keeping_awake() -> (Headless, Told) {
+    let (h, told, _) = demo_with_a_host_that_can_fail();
+    (h, told)
+}
+
+/// [`demo_keeping_awake`] with a switch: while it is set, the host answers that it could not take a hold.
+fn demo_with_a_host_that_can_fail() -> (Headless, Told, std::rc::Rc<std::cell::Cell<bool>>) {
+    let told = Told::default();
+    let sink = told.clone();
+    let fails = std::rc::Rc::new(std::cell::Cell::new(false));
+    let failing = fails.clone();
+    let keep_awake: crate::KeepAwakeFn = Box::new(move |reason| {
+        sink.borrow_mut().push(reason.map(str::to_owned));
+        reason.is_none() || !failing.get()
+    });
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, keep_awake: Some(keep_awake), ..Default::default() });
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    h.settle(T);
+    told.borrow_mut().clear();
+    (h, told, fails)
+}
+
+#[test]
+fn a_hold_the_host_could_not_take_is_asked_for_again_until_it_is() {
+    let (mut h, told, fails) = demo_with_a_host_that_can_fail();
+    let asked = Some("Exporting".to_string());
+    fails.set(true);
+    let g = h.app.session.activity.start("export", "Exporting", Cancel::Yes);
+    h.step();
+    h.step();
+    assert_eq!(*told.borrow(), std::slice::from_ref(&asked), "not asked again on the very next frame");
+
+    // a second of frames later: asked again, but far less often than once a frame
+    for _ in 0..90 {
+        h.step();
+    }
+    let tries = told.borrow().len();
+    assert!((2..10).contains(&tries), "{tries} tries");
+
+    fails.set(false);
+    for _ in 0..90 {
+        h.step();
+    }
+    let taken = told.borrow().len();
+    assert_eq!(taken, tries + 1, "asked until it is taken, then no more");
+
+    drop(g);
+    h.step();
+    assert_eq!(told.borrow().len(), taken + 1);
+    assert_eq!(told.borrow().last(), Some(&None));
+}
+
+#[test]
+fn a_job_that_ends_before_its_hold_is_taken_leaves_nothing_to_release() {
+    let (mut h, told, fails) = demo_with_a_host_that_can_fail();
+    fails.set(true);
+    let g = h.app.session.activity.start("export", "Exporting", Cancel::Yes);
+    h.step();
+    drop(g);
+    for _ in 0..90 {
+        h.step();
+    }
+    assert_eq!(*told.borrow(), [Some("Exporting".to_string())]);
+}
+
+#[test]
+fn a_new_reason_the_host_could_not_take_still_releases_the_old_hold() {
+    let (mut h, told, fails) = demo_with_a_host_that_can_fail();
+    let a = h.app.session.activity.start("export", "Exporting", Cancel::Yes);
+    h.step();
+    fails.set(true);
+    let b = h.app.session.activity.start("import", "Importing", Cancel::Yes);
+    h.step();
+    drop(a);
+    drop(b);
+    h.step();
+    let expected = ["Exporting", "Exporting + 1 more"].map(|r| Some(r.to_string()));
+    assert_eq!(told.borrow()[..2], expected);
+    assert_eq!(told.borrow()[2..], [None], "the hold the host still has is let go");
+}
+
+#[test]
+fn a_running_job_is_told_to_the_host_once_and_its_end_too() {
+    let (mut h, told) = demo_keeping_awake();
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(told.borrow().is_empty(), "nothing runs: the host hears nothing");
+
+    let g = h.app.session.activity.start("export", "Exporting", Cancel::Yes);
+    for _ in 0..4 {
+        h.step();
+    }
+    assert_eq!(*told.borrow(), [Some("Exporting".to_string())], "told once, not on every frame");
+
+    drop(g);
+    for _ in 0..4 {
+        h.step();
+    }
+    assert_eq!(*told.borrow(), [Some("Exporting".to_string()), None]);
+}
+
+#[test]
+fn a_cancelled_job_is_released_before_it_stops() {
+    let (mut h, told) = demo_keeping_awake();
+    let g = h.app.session.activity.start("export", "Exporting", Cancel::Yes);
+    h.step();
+    h.app.session.activity.cancel(g.id()).unwrap();
+    h.step();
+    assert_eq!(*told.borrow(), [Some("Exporting".to_string()), None]);
+}
+
+#[test]
+fn a_window_with_no_host_service_ignores_jobs() {
+    let mut h = demo();
+    let _g = h.app.session.activity.start("export", "Exporting", Cancel::Yes);
+    h.step();
+    assert_eq!(h.app.awake_told, None);
+}
+
+#[test]
+fn a_stopped_preview_build_reports_progress_and_failures() {
+    use lightcraft_engine::cmd::previews::PreviewBuild;
+    use std::sync::{Arc, atomic::Ordering};
+
+    let mut h = activity_only();
+    let ctx = h.view.ctx.clone();
+    for (what, background, failed) in [("", false, 1), ("smart previews", false, 1), ("", true, 0)] {
+        let mut build = PreviewBuild::default();
+        build.total = 7;
+        build.what = what;
+        build.background = background;
+        build.done.store(3, Ordering::Relaxed);
+        build.failed.store(failed, Ordering::Relaxed);
+        let build = Arc::new(build);
+        h.app.session.preview_build = Some(build.clone());
+
+        h.app.session.execute("library.cancelPreviews", &json!({})).unwrap();
+        build.finished.store(true, Ordering::Release);
+        h.app.tick_preview_builds(&ctx);
+
+        let toast = h.app.ui.toast.take().expect("a stopped explicit build reports its progress").0;
+        let label = if what.is_empty() { "previews" } else { what };
+        assert!(toast.starts_with(&format!("Stopped ({label}): 3 photos processed")), "{toast}");
+        assert_eq!(toast.contains("1 couldn't be rendered"), failed > 0);
+    }
+}
+
 /// Given a preview build running and another waiting in line behind it, then the stack shows the running build only,
 /// and the waiting one starts by itself, in a frame, when the build ahead of it ends.
 #[test]
@@ -765,7 +1299,9 @@ fn a_task_waiting_in_line_has_no_row_and_starts_when_the_lane_frees() {
     build.finished.store(true, Ordering::Release);
     drop(running);
     let t0 = std::time::Instant::now();
-    while h.app.session.activity.list().iter().any(|t| t.id == waiting && t.label == "Building previews") && t0.elapsed() < T {
+    while h.app.session.activity.list().iter().any(|t| t.id == waiting && t.label == "Building previews")
+        && t0.elapsed() < crate::headless::test_wait(T)
+    {
         h.step();
         let started = h.app.session.preview_build.as_ref().is_some_and(|b| !std::sync::Arc::ptr_eq(b, &build));
         if started {

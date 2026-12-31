@@ -97,3 +97,43 @@ fn a_mixed_selection_skips_the_local_photos_and_says_how_many() {
     assert_eq!(r["added"], false, "{r}");
     assert!(s.catalog.album(quick).unwrap().photos.is_empty());
 }
+
+/// A collapsed stack that shows a Local photo but holds a library photo: Add to Album and B are on and
+/// add the library photo; with only Local photos in the stack they stay off.
+#[test]
+fn a_collapsed_stack_under_a_local_photo_adds_its_library_photo() {
+    let (mut s, local, library) = browsed("stacked");
+    let album = AlbumId(s.execute("album.create", &json!({"name": "Trip", "addSelected": false})).unwrap()["id"].as_u64().unwrap());
+    s.execute("stack.group", &json!({"ids": [local.0, library.0], "top": local.0})).unwrap();
+    s.selection = Selection::single(local);
+    assert!(enabled(&s, "album.addPhotos") && enabled(&s, "album.toggleTarget"), "the stack holds a library photo");
+    let r = s.execute("album.addPhotos", &json!({"id": album.0})).unwrap();
+    assert_eq!((r["added"].as_u64(), r["skipped"].as_u64()), (Some(1), Some(1)), "{r}");
+    assert_eq!(s.catalog.album(album).unwrap().photos, vec![library]);
+    let r = s.execute("album.toggleTarget", &json!({})).unwrap();
+    assert_eq!((r["added"].as_bool(), r["skipped"].as_u64()), (Some(true), Some(1)), "{r}");
+    // expanded, the Local photo is a cell of its own
+    s.execute("stack.toggle", &json!({"ids": [local.0], "collapsed": false})).unwrap();
+    assert!(!enabled(&s, "album.addPhotos"), "only the Local photo is picked");
+}
+
+#[test]
+fn album_create_takes_the_given_ids_and_leaves_the_selection() {
+    let mut s = Session::with_demo();
+    let all = s.visible_cloned();
+    s.execute("library.select", &json!({"ids": [all[0].0]})).unwrap();
+    let album = s.execute("album.create", &json!({"name": "Pin", "addSelected": false, "ids": [all[1].0]})).unwrap()["id"].as_u64().unwrap();
+    assert_eq!(s.selected(), vec![all[0]], "the selection is untouched");
+    s.execute("library.source", &json!({"kind": "album", "id": album})).unwrap();
+    assert_eq!(s.visible_cloned(), vec![all[1]], "the album holds the given photos");
+}
+
+/// A photo named twice in `ids` is one member: the album counts it once, at its first place.
+#[test]
+fn album_create_takes_a_photo_named_twice_once() {
+    let mut s = Session::with_demo();
+    let all = s.visible_cloned();
+    let album = AlbumId(s.execute("album.create", &json!({"name": "Pin", "ids": [all[1].0, all[0].0, all[1].0]})).unwrap()["id"].as_u64().unwrap());
+    assert_eq!(s.catalog.album_photos(album), vec![all[1], all[0]]);
+    assert_eq!(s.catalog.album_count(album), 2);
+}

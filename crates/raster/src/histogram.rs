@@ -19,6 +19,9 @@ pub struct Histogram {
     /// reaches. `None` for SDR histograms (every bin is SDR).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hdr: Option<HdrBins>,
+    /// Exact HDR pixel union above SDR white; absent in legacy layouts and SDR histograms.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hdr_union: Option<u32>,
 }
 
 /// The HDR part of a [`Histogram`]: bins `from..256` cover `0..stops` stops above SDR white.
@@ -54,7 +57,7 @@ impl Histogram {
     pub const HDR_FROM: usize = Self::BINS / 2;
 
     fn empty(hdr: Option<HdrBins>) -> Histogram {
-        Histogram { r: vec![0; 256], g: vec![0; 256], b: vec![0; 256], luma: vec![0; 256], total: 0, hdr }
+        Histogram { r: vec![0; 256], g: vec![0; 256], b: vec![0; 256], luma: vec![0; 256], total: 0, hdr, hdr_union: hdr.map(|_| 0) }
     }
 
     /// Histogram of linear RGB samples (1 = SDR white) reaching `stops` stops above SDR white.
@@ -62,13 +65,16 @@ impl Histogram {
     pub fn of_hdr(samples: &[[f32; 3]], stops: f32) -> Histogram {
         let bins = HdrBins { from: Self::HDR_FROM, stops };
         let mut h = Self::empty(Some(bins));
-        let step = (samples.len() / 1_000_000).max(1);
+        let step = samples.len().div_ceil(1_000_000).max(1);
         for c in samples.iter().step_by(step) {
             h.r[bins.bin(c[0])] += 1;
             h.g[bins.bin(c[1])] += 1;
             h.b[bins.bin(c[2])] += 1;
             h.luma[bins.bin(0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2])] += 1;
             h.total += 1;
+            if c.iter().any(|&v| v > 1.0) {
+                h.hdr_union = Some(h.hdr_union.unwrap_or(0) + 1);
+            }
         }
         h
     }
@@ -77,19 +83,23 @@ impl Histogram {
     /// visiting at most ~1 MP of them.
     pub fn of_bins(px: impl ExactSizeIterator<Item = [u8; 4]>, bins: HdrBins) -> Histogram {
         let mut h = Self::empty(Some(bins));
-        let step = (px.len() / 1_000_000).max(1);
+        let step = px.len().div_ceil(1_000_000).max(1);
         for [r, g, b, l] in px.step_by(step) {
             h.r[r as usize] += 1;
             h.g[g as usize] += 1;
             h.b[b as usize] += 1;
             h.luma[l as usize] += 1;
             h.total += 1;
+            if [r, g, b].into_iter().any(|v| v as usize >= bins.from.clamp(2, Self::BINS - 1)) {
+                h.hdr_union = Some(h.hdr_union.unwrap_or(0) + 1);
+            }
         }
         h
     }
 
     /// The histogram as flat words (to cross a worker boundary): r, g, b, luma (256 each), the
-    /// total, then the first HDR bin (0: SDR) and the HDR stops as `f32` bits.
+    /// total, then the first HDR bin (0: SDR) and the HDR stops as `f32` bits, optionally followed
+    /// by the exact HDR pixel union count.
     pub fn to_words(&self) -> Vec<u32> {
         let mut w = Vec::with_capacity(4 * Self::BINS + 3);
         for ch in [&self.r, &self.g, &self.b, &self.luma] {
@@ -98,6 +108,9 @@ impl Histogram {
         w.push(self.total);
         let (from, stops) = self.hdr.map_or((0, 0.0), |b| (b.from as u32, b.stops));
         w.extend([from, stops.to_bits()]);
+        if let Some(hdr_union) = self.hdr_union {
+            w.push(hdr_union);
+        }
         w
     }
 
@@ -105,7 +118,7 @@ impl Histogram {
     /// for anything malformed.
     pub fn from_words(w: &[u32]) -> Option<Histogram> {
         let n = Self::BINS;
-        if w.len() != 4 * n + 1 && w.len() != 4 * n + 3 {
+        if w.len() != 4 * n + 1 && w.len() != 4 * n + 3 && w.len() != 4 * n + 4 {
             return None;
         }
         let ch = |k: usize| w.get(k * n..(k + 1) * n).map(<[u32]>::to_vec);
@@ -116,7 +129,16 @@ impl Histogram {
             }
             _ => None,
         };
-        Some(Histogram { r: ch(0)?, g: ch(1)?, b: ch(2)?, luma: ch(3)?, total: *w.get(4 * n)?, hdr })
+        let hdr_union = if hdr.is_some() && w.len() == 4 * n + 4 {
+            let count = *w.get(4 * n + 3)?;
+            if count > *w.get(4 * n)? {
+                return None;
+            }
+            Some(count)
+        } else {
+            None
+        };
+        Some(Histogram { r: ch(0)?, g: ch(1)?, b: ch(2)?, luma: ch(3)?, total: *w.get(4 * n)?, hdr, hdr_union })
     }
 
     /// Fraction of pixels above SDR white in any channel (0 for SDR histograms).
@@ -126,7 +148,7 @@ impl Histogram {
             return 0.0;
         }
         let over = |v: &[u32]| v.iter().skip(b.from).sum::<u32>();
-        over(&self.r).max(over(&self.g)).max(over(&self.b)) as f32 / self.total as f32
+        self.hdr_union.unwrap_or_else(|| over(&self.r).max(over(&self.g)).max(over(&self.b))) as f32 / self.total as f32
     }
 
     pub fn of_srgb8(img: &Rgba8) -> Histogram {
@@ -171,7 +193,7 @@ impl Histogram {
         if self.total == 0 {
             return 0.0;
         }
-        let target = ((q.clamp(0.0, 1.0) * self.total as f32) as u32).max(1);
+        let target = ((q.clamp(0.0, 1.0) * self.total as f32).ceil() as u32).max(1);
         let mut acc = 0;
         for (i, &c) in self.luma.iter().enumerate() {
             acc += c;
@@ -200,6 +222,13 @@ mod tests {
         assert_eq!(h.percentile(0.25), 0.0);
         assert_eq!(h.percentile(0.75), 1.0);
         assert_eq!(h.above_sdr(), 0.0);
+    }
+
+    #[test]
+    fn two_pixel_percentile_uses_ceiling_rank() {
+        let h = Histogram::of_hdr(&[[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]], 4.0);
+        assert_eq!(h.percentile(0.5), 0.0);
+        assert!(h.percentile(0.5001) > 0.0);
     }
 
     #[test]
@@ -237,12 +266,23 @@ mod tests {
     }
 
     #[test]
+    fn mixed_channel_hdr_union_counts_pixels_not_channels() {
+        let h = Histogram::of_hdr(&[[2.0, 0.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, 0.0]], 4.0);
+        assert_eq!(h.hdr_union, Some(2));
+    }
+
+    #[test]
     fn words_round_trip_and_reject_garbage() {
         let img = Rgba8::from_fn(8, 8, |x, y| [(x * 30) as u8, (y * 30) as u8, 9, 255]);
         let sdr = Histogram::of_srgb8(&img);
         assert_eq!(Histogram::from_words(&sdr.to_words()), Some(sdr.clone()));
         let hdr = Histogram::of_hdr(&[[0.5, 2.0, 9.0]], 4.0);
-        assert_eq!(Histogram::from_words(&hdr.to_words()), Some(hdr));
+        assert_eq!(Histogram::from_words(&hdr.to_words()), Some(hdr.clone()));
+        let mut old_hdr = hdr.to_words();
+        old_hdr.pop();
+        assert_eq!(Histogram::from_words(&old_hdr).unwrap().hdr_union, None);
+        let legacy_1027: Vec<u32> = (0..1027).map(|i| if i == 1025 { 128 } else { 0 }).collect();
+        assert_eq!(Histogram::from_words(&legacy_1027).unwrap().hdr_union, None);
         // the older layout (no HDR words) is an SDR histogram
         assert_eq!(Histogram::from_words(&sdr.to_words()[..1025]), Some(sdr.clone()));
         assert_eq!(Histogram::from_words(&[1, 2, 3]), None);
@@ -253,6 +293,24 @@ mod tests {
         bad[1025] = 100; // NaN stops fall back to something drawable
         assert_eq!(Histogram::from_words(&bad).unwrap().hdr.unwrap().stops, 1.0);
     }
+    #[test]
+    fn of_bins_counts_disjoint_bright_channels_once() {
+        let bins = HdrBins { from: 128, stops: 4.0 };
+        let h = Histogram::of_bins([[200, 1, 1, 100], [1, 200, 1, 100]].into_iter(), bins);
+        assert_eq!(h.hdr_union, Some(2));
+    }
+
+    #[test]
+    fn hdr_histograms_sample_large_inputs_at_most_about_one_mp() {
+        let samples = vec![[2.0, 0.0, 0.0]; 1_000_001];
+        let h = Histogram::of_hdr(&samples, 4.0);
+        assert_eq!(h.total, 500_001);
+        let bins = h.hdr.unwrap();
+        let px = vec![[200, 0, 0, 100]; 1_000_001];
+        let h = Histogram::of_bins(px.into_iter(), bins);
+        assert_eq!(h.total, 500_001);
+    }
+
     /// A hand-built split outside the bins (any `from`, any `stops`) never panics and stays in range.
     #[test]
     fn hdr_bins_with_any_split_stay_in_range() {
