@@ -205,6 +205,12 @@
 - Guided Upright doesn't come across yet (Lightroom's guides aren't read), and the import report says so. The
   report no longer lists Lightroom's Upright analysis fields as adjustments that weren't imported.
 
+### Export shows the file size before you export
+- The Export dialog says how large the export will be, next to the number of photos, in every format. For one photo it is the size the file will have with the
+  settings chosen. For several, up to eight spread through them are exported in memory and the rest projected from those. It is worked out in the background a moment after
+  the settings change, and nothing is written. When the first photo has AI Denoise or AI Defringe on and it hasn't run yet,
+  the dialog says to open that photo.
+
 ### Export with Previous tells automation how it went
 - In the desktop app, a control or MCP client that runs Export with Previous to a saved folder now gets its answer
   once the folder has been checked: what the export gave, the Export dialog that opened to choose another folder, or
