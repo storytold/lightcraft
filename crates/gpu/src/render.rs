@@ -1073,7 +1073,7 @@ pub(crate) async fn render(
             }
             let (_, black) = *black_noise.get_or_insert_with(|| (plan.black_key, lightcraft_pipeline::black_noise(src, info, &plan)));
             let img = linear(&mut cx, &sampled, info, &plan, &mut host, colour_noise.as_ref().map(|c| &c.1), black).await;
-            Arc::new(lens_blurred(&mut cx, img, src, &plan).await)
+            Arc::new(lens_blurred(&mut cx, img, src, info, &plan).await)
         }
     };
     lap("wb/nr", &mut t, &mut cx);
@@ -1778,12 +1778,12 @@ async fn linear(
 }
 
 /// `img` ([`linear`]) with the plan's lens blurs.
-async fn lens_blurred(cx: &mut Cx<'_>, img: Buf, src: &Rgb32f, plan: &Plan<'_>) -> Buf {
+async fn lens_blurred(cx: &mut Cx<'_>, img: Buf, src: &Rgb32f, info: &SourceInfo, plan: &Plan<'_>) -> Buf {
     use lightcraft_pipeline::lens_blur;
     if !lens_blur::renders(&plan.settings, lightcraft_pipeline::masks::max_masks(&plan.frame, plan.w, plan.h)) {
         return img;
     }
-    let subject = lens_blur::subject_estimate(src, &plan.settings, plan.mattes.as_deref());
+    let subject = lens_blur::subject_estimate(src, info, &plan.settings, plan.mattes.as_deref());
     match device_lens_blur(cx, img, plan, subject.as_ref()) {
         Ok(blurred) => blurred,
         Err(original) => host_lens_blur(cx, &original, plan, subject.as_ref()).await,

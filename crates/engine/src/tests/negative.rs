@@ -250,6 +250,7 @@ fn the_mixer_neutral_pick_reads_the_positive() {
 fn auto_sync_white_balance_reads_each_photos_positive() {
     use super::autosync_wb::three_raws;
     let (mut s, [a, b, _]) = three_raws();
+    insert_cast_scan(&mut s, b, 3300.0, -12.0);
     let wb = |s: &Session| {
         let d = s.develop_of(b).unwrap();
         (d.wb.temp, d.wb.tint)
@@ -1545,11 +1546,25 @@ fn a_straightened_measurement_ignores_optics() {
     assert_eq!(negative(&s).measured.unwrap(), plain);
 }
 
-/// A scan with a colour cast, as `the_mixer_neutral_pick_reads_the_positive` makes one.
+/// Gives photo `id` a raw scan whose mid-tones have a cast that its lightest and densest tones don't (one that all tones
+/// have goes with the film base).
+fn insert_cast_scan(s: &mut Session, id: crate::PhotoId, temp: f64, tint: f64) {
+    use crate::media::SourceLevel;
+    let img = std::sync::Arc::new(lightcraft_raster::Rgb32f::from_fn(48, 32, |x, _| {
+        let t = x as f32 / 47.0;
+        let (v, cast) = (0.1 + 0.6 * t, 1.0 + 1.2 * t * (1.0 - t));
+        [v * cast, v, v / cast]
+    }));
+    let info = lightcraft_pipeline::SourceInfo { raw: true, as_shot_temp: temp, as_shot_tint: tint, ..Default::default() };
+    s.media.insert_with_info(id, SourceLevel::Thumb, img.clone(), info.clone());
+    s.media.insert_with_info(id, SourceLevel::Preview, img, info);
+}
+
+/// A session whose active photo is a scan with a colour cast.
 fn cast_scan() -> Session {
     let mut s = Session::with_demo();
     let id = s.active().unwrap();
-    super::autosync_wb::raw_as_shot(&mut s, id, 5200.0, 0.0, false, 1.3);
+    insert_cast_scan(&mut s, id, 5200.0, 0.0);
     s
 }
 
@@ -2669,7 +2684,7 @@ fn a_roll_acts_on_the_photos_ids_names_and_not_on_the_selection() {
 
 /// The positive of the roll's common gray patch in frame `id`, as its stored conversion renders it.
 fn patch_positive(s: &Session, id: u64) -> [f32; 3] {
-    lightcraft_pipeline::negative::pixel_converter(&s.develop_of(crate::PhotoId(id)).unwrap())(patch())
+    lightcraft_pipeline::negative::pixel_converter(&s.develop_of(crate::PhotoId(id)).unwrap(), &s.source_info(crate::PhotoId(id)))(patch())
 }
 
 #[test]
@@ -2687,6 +2702,49 @@ fn frames_of_a_roll_render_a_shared_patch_closer_with_the_roll_measurement() {
     let pooled = spread(&s);
     assert!(own > 0.05, "each frame's own levels move the patch: {own}");
     assert!(pooled < own * 0.1, "the roll's levels keep it where it was: {pooled} against {own}");
+}
+
+/// Every command that measures a raw scan reads it in the channels the render converts it in: they store the one
+/// measurement, and the film base picked from the scan comes out black.
+#[test]
+fn every_command_measures_a_raw_scan_as_the_render_reads_it() {
+    use lightcraft_pipeline::negative::{Channels, measure};
+    let frame = roll_frame(0.0);
+    let expected = measure(&frame, Channels::Rec2020, lightcraft_develop::DEFAULT_MEASURE_BORDER, false).unwrap();
+    assert_ne!(expected, measure(&frame, Channels::Srgb, lightcraft_develop::DEFAULT_MEASURE_BORDER, false).unwrap());
+    let (mut s, ids) = roll(vec![frame, roll_frame(1.0)]);
+    let id = ids[0];
+    let mut after = |name: &str, commands: &[(&str, serde_json::Value)]| {
+        s.execute("library.select", &json!({"ids": [id], "active": id})).unwrap();
+        for (command, p) in commands {
+            s.execute(command, p).unwrap();
+        }
+        assert_eq!(measured(&s, id), expected, "{name}");
+    };
+    after("switched on", &[("develop.negative", json!({}))]);
+    after(
+        "several at once",
+        &[("develop.negative", json!({"photos": ids, "border": 20})), ("develop.negative", json!({"photos": ids, "border": 8}))],
+    );
+    after(
+        "the border back",
+        &[("develop.negative", json!({"border": 20})), ("develop.merge", json!({"settings": {"negative": {"measure_border": 0.08}}}))],
+    );
+    after(
+        "a roll of one",
+        &[
+            ("develop.negative", json!({"border": 20})),
+            ("develop.negative", json!({"border": 8, "measure": true})),
+            ("develop.negativeRoll", json!({})),
+        ],
+    );
+    let forget = json!({"settings": {"negative": {"measured": null}}});
+    after("a pick", &[("develop.merge", forget.clone()), ("develop.negativePick", json!({"x": 0.0, "y": 0.5}))]);
+    copy_from(&mut s, ids[1], json!(["convertNegative"]));
+    s.execute("library.select", &json!({"ids": [id], "active": id})).unwrap();
+    s.execute("develop.merge", &forget).unwrap();
+    s.execute("develop.paste", &json!({})).unwrap();
+    assert_eq!(measured(&s, id), expected, "a paste");
 }
 
 /// Frame `id` of `s` converted, then left with the conversion on and no measurement (as a pasted conversion leaves it).

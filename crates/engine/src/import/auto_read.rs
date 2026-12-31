@@ -96,7 +96,7 @@ impl AutoRead {
             if measured.iter().any(|m| m.fits(d)) {
                 continue;
             }
-            let wb = lightcraft_pipeline::auto::auto_wb(&lightcraft_pipeline::negative::positive(&src.image, d), info);
+            let wb = lightcraft_pipeline::auto::auto_wb(&lightcraft_pipeline::negative::positive(&src.image, info, d), info);
             let negative = lightcraft_pipeline::negative::cache_key(d);
             measured.push(Measured { wb, negative });
         }

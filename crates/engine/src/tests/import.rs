@@ -9699,22 +9699,26 @@ fn an_import_that_converts_a_negative_measures_the_scan() {
     use crate::import::ImportOptions;
     let src = temp_dir("negative-import-measured");
     write_scan_png(&src.join("one.png"), 40, 200, 140);
+    // (a raw is measured in other channels)
+    std::fs::write(src.join("raw.dng"), crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
     let mut s = Session::new().with_fs();
     let preset = converting_preset("user.2.convert", json!({}));
-    let report = import_report(&mut s, &src, &["one.png"], ImportOptions { preset: Some(preset), ..Default::default() });
+    let report = import_report(&mut s, &src, &["one.png", "raw.dng"], ImportOptions { preset: Some(preset), ..Default::default() });
     assert!(report.not_measured.is_empty(), "{:?}", report.not_measured);
-    let p = photo_named(&s, "one.png");
-    assert!(p.develop.negative.enabled);
-    assert_eq!(p.develop.negative.measure_border, 0.2, "the preset's border");
-    let imported = p.develop.negative.measured.expect("measured by the import");
-    // measured again by the command on the photo as imported
-    s.execute("library.select", &json!({"ids": [p.id.0]})).unwrap();
-    s.execute("develop.negative", &json!({"measure": true})).unwrap();
-    let again = s.develop_of(p.id).unwrap().negative.measured.expect("measured");
-    assert_eq!(imported, again, "the same measurement");
-    // the border matters: the same crop at another one reads other numbers
-    s.execute("develop.negative", &json!({"border": 8.0})).unwrap();
-    assert_ne!(s.develop_of(p.id).unwrap().negative.measured, Some(imported));
+    for name in ["one.png", "raw.dng"] {
+        let p = photo_named(&s, name);
+        assert!(p.develop.negative.enabled);
+        assert_eq!(p.develop.negative.measure_border, 0.2, "the preset's border");
+        let imported = p.develop.negative.measured.expect("measured by the import");
+        // measured again by the command on the photo as imported
+        s.execute("library.select", &json!({"ids": [p.id.0]})).unwrap();
+        s.execute("develop.negative", &json!({"measure": true})).unwrap();
+        let again = s.develop_of(p.id).unwrap().negative.measured.expect("measured");
+        assert_eq!(imported, again, "the same measurement");
+        // the border matters: the same crop at another one reads other numbers
+        s.execute("develop.negative", &json!({"border": 8.0})).unwrap();
+        assert_ne!(s.develop_of(p.id).unwrap().negative.measured, Some(imported));
+    }
     let _ = std::fs::remove_dir_all(src);
 }
 

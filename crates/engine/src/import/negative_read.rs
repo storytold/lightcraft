@@ -299,7 +299,9 @@ impl ScanReader {
                         return None;
                     }
                     let measure = |(from, decoded_with): &(SourceRef, Option<String>), d: &DevelopSettings| {
-                        let found = from.load_source().and_then(|src| crate::cmd::measure_read(&src.image, d, "library.import").map_err(|u| u.why));
+                        let found = from.load_source().and_then(|src| {
+                            crate::cmd::measure_read(&src.image, src.info.as_ref().is_some_and(|i| i.raw), d, "library.import").map_err(|u| u.why)
+                        });
                         ScanRead { inputs: ScanInputs::of(d), decoded_with: decoded_with.clone(), found, look: None }
                     };
                     let scan = a.scan.as_ref().map(|from| {

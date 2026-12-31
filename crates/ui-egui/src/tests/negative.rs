@@ -291,7 +291,7 @@ fn the_dynamic_range_slider_tells_a_reset_from_a_number() {
     click(&mut h, "button:negativeMode-advanced");
     let stated = |h: &Headless| negative(h).stated_range();
     let id = h.app.session.active().unwrap();
-    let automatic = lightcraft_pipeline::negative::dynamic_range(&h.app.session.develop_of(id).unwrap());
+    let automatic = lightcraft_pipeline::negative::dynamic_range(&h.app.session.develop_of(id).unwrap(), h.app.session.source_info(id).raw);
     let spec = lightcraft_develop::controls::find("negative.range").unwrap();
     let text = crate::widgets::shown_value(spec, automatic);
     assert!((crate::widgets::typed_value(spec, &text).unwrap() - automatic).abs() < 1e-9, "{text} stands for {automatic}");

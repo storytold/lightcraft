@@ -3,25 +3,67 @@
 //! masks) edits the positive.
 //!
 //! The film model works per channel on what the scanner saw, in the channels of the scan's own
-//! rendering: the source (linear Rec.2020) is taken to linear sRGB, converted, and taken back. The
-//! scan's measurement is part of the settings ([`Negative::measured`]), so a draft, a zoomed window
-//! and a full-size export all convert with the same numbers.
+//! rendering: the source (linear Rec.2020) is taken to linear sRGB, converted, and taken back. A camera's film orange
+//! lies outside sRGB, so a raw is converted in Rec.2020 itself ([`Channels`]). The scan's
+//! measurement is part of the settings ([`Negative::measured`]), so a draft, a zoomed window and a
+//! full-size export all convert with the same numbers.
 
 use lightcraft_color::{Mat3, REC2020, SRGB};
 use lightcraft_develop::{DevelopSettings, Negative, NegativeMeasurement, Process};
 use lightcraft_film::{Analysis, Converter, Encoding, Look, Measurement, Params, Preset, Sliders, Tables, Tone, WbPreset};
 use lightcraft_raster::{Rgb32f, par_rows};
 
+use crate::SourceInfo;
 use crate::geometry::Frame;
 
 pub use lightcraft_film as film;
 
-fn to_srgb() -> Mat3 {
-    REC2020.to_space(&SRGB)
+/// The channels the film model converts a scan in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Channels {
+    /// Linear sRGB: what a scanner's file holds.
+    Srgb,
+    /// Linear Rec.2020, the source's own: a raw since [`CARRIED_FROM`]. The orange of color film through a camera has a
+    /// blue below 0 in sRGB, and cut there it has no density left to convert.
+    Rec2020,
 }
 
-fn to_rec2020() -> Mat3 {
-    SRGB.to_space(&REC2020)
+impl Channels {
+    /// The channels `s` converts a scan in; `raw`: the scan is a raw ([`SourceInfo::raw`]).
+    pub fn of(s: &DevelopSettings, raw: bool) -> Channels {
+        if raw && carries(s) { Channels::Rec2020 } else { Channels::Srgb }
+    }
+
+    /// Linear Rec.2020 to these channels.
+    fn of_rec2020(self) -> Mat3 {
+        match self {
+            Channels::Srgb => REC2020.to_space(&SRGB),
+            Channels::Rec2020 => Mat3::IDENTITY,
+        }
+    }
+
+    fn to_rec2020(self) -> Mat3 {
+        match self {
+            Channels::Srgb => SRGB.to_space(&REC2020),
+            Channels::Rec2020 => Mat3::IDENTITY,
+        }
+    }
+
+    /// Scan values stored in the settings (linear sRGB, outside 0..1 for a color outside it) in these channels.
+    fn read(self, stored: [f64; 3]) -> [f32; 3] {
+        match self {
+            Channels::Srgb => stored.map(|v| unit(v as f32)),
+            Channels::Rec2020 => SRGB.to_space(&REC2020).apply(stored).map(|v| unit(v as f32)),
+        }
+    }
+
+    /// Scan values of these channels as the settings store them.
+    fn store(self, v: [f64; 3]) -> [f64; 3] {
+        match self {
+            Channels::Srgb => v,
+            Channels::Rec2020 => REC2020.to_space(&SRGB).apply(v),
+        }
+    }
 }
 
 fn f32x3(v: [f64; 3]) -> [f32; 3] {
@@ -67,12 +109,12 @@ pub fn preset_of(n: &Negative) -> &'static Preset {
 /// controls when the panel is in Advanced, and the levels from the measurement (with a picked film
 /// base as black), else from the film base alone. As the processes before [`CARRIED_FROM`] convert.
 pub fn params(n: &Negative) -> (Params, Analysis) {
-    params_for(n, false)
+    params_for(n, false, Channels::Srgb)
 }
 
 /// [`params`], or with `open` the ones since [`CARRIED_FROM`]: the preset's open tone profile and the automatic range,
-/// where none is chosen.
-fn params_for(n: &Negative, open: bool) -> (Params, Analysis) {
+/// where none is chosen. The levels are in `channels`.
+fn params_for(n: &Negative, open: bool, channels: Channels) -> (Params, Analysis) {
     // (numbers out of range or not numbers, and scan colours outside 0..1, never reach the film model)
     let n = &n.sanitized();
     let preset = preset_of(n);
@@ -86,7 +128,7 @@ fn params_for(n: &Negative, open: bool) -> (Params, Analysis) {
         saturation: f(n.saturation),
     };
     let mut p = preset.params(&sliders);
-    let picked = if n.advanced { n.base.map(f32x3) } else { None };
+    let picked = if n.advanced { n.base.map(|b| channels.read(b)) } else { None };
     if n.advanced {
         if let Some(t) = tone_stated(n) {
             p.tone = t;
@@ -118,12 +160,12 @@ fn params_for(n: &Negative, open: bool) -> (Params, Analysis) {
         p.soft_lows = f(n.shadow_rolloff);
     }
     let measured = n.measured.and_then(|m| {
-        let m = measurement_of(&m);
+        let m = measurement_of(&m, channels);
         Some((m.analysis(picked)?, m.balance))
     });
     let (analysis, balance) = match measured {
         Some((a, balance)) => (a, Some(balance)),
-        None => (Analysis::from_base(picked.unwrap_or_else(|| preset.base_linear()), p.film_gamma), None),
+        None => (Analysis::from_base(picked.unwrap_or_else(|| channels.read(preset.base_linear().map(f64::from))), p.film_gamma), None),
     };
     if open {
         if tone_stated(n).is_none() {
@@ -138,7 +180,7 @@ fn params_for(n: &Negative, open: bool) -> (Params, Analysis) {
         // on the mid-tones after the white balance, would tint it again. One that can't be made
         // gray, on the film base for one, is ignored by the converter, and the balance stays. Whether it can depends on
         // the range, so this comes after it)
-        p.balance = if gray_used(n, &analysis, &p) { [1.0; 3] } else { balance };
+        p.balance = if gray_used(n, &analysis, &p, channels) { [1.0; 3] } else { balance };
     }
     (p, analysis)
 }
@@ -178,28 +220,33 @@ pub fn tint_offsets(hue: f32, amount: f32) -> [f32; 3] {
 
 /// Whether the converter uses the picked gray point of `n` (Advanced) to make that colour gray: it
 /// can't for a sample that levels to black in a channel.
-fn gray_used(n: &Negative, a: &Analysis, p: &Params) -> bool {
-    n.advanced && n.gray.is_some_and(|g| Converter::new(a, p, Encoding::Linear, Some(f32x3(g))).neutral_used())
+fn gray_used(n: &Negative, a: &Analysis, p: &Params, channels: Channels) -> bool {
+    n.advanced && n.gray.is_some_and(|g| Converter::new(a, p, Encoding::Linear, Some(channels.read(g))).neutral_used())
 }
 
 /// Whether the picked gray point of `s` replaces the measured balance in its conversion: it is used (Advanced, and it
-/// can be made gray).
+/// can be made gray), whatever kind of scan the photo is.
 pub fn gray_overrides_balance(s: &DevelopSettings) -> bool {
     let n = &s.negative.sanitized();
-    let (p, a) = params_for(n, carries(s));
-    gray_used(n, &a, &p)
+    [false, true].into_iter().all(|raw| {
+        let channels = Channels::of(s, raw);
+        let (p, a) = params_for(n, carries(s), channels);
+        gray_used(n, &a, &p, channels)
+    })
 }
 
-fn measurement_of(m: &NegativeMeasurement) -> Measurement {
-    Measurement { base: f32x3(m.base), black: f32x3(m.black), white: f32x3(m.white), balance: f32x3(m.balance) }
+fn measurement_of(m: &NegativeMeasurement, channels: Channels) -> Measurement {
+    Measurement { base: channels.read(m.base), black: channels.read(m.black), white: channels.read(m.white), balance: f32x3(m.balance) }
 }
 
 /// The Dynamic Range the settings of a photo converted with `s` stand for, in stops: the one that was set, else the
 /// automatic one of its process (from the measurement since [`CARRIED_FROM`], to a hundredth of a stop as the panel
-/// shows it; 3 before).
-pub fn dynamic_range(s: &DevelopSettings) -> f64 {
+/// shows it; 3 before). `raw`: the photo is a raw ([`SourceInfo::raw`]).
+pub fn dynamic_range(s: &DevelopSettings, raw: bool) -> f64 {
     let n = &s.negative.sanitized();
-    n.stated_range().unwrap_or_else(|| if carries(s) { automatic_range(n, &params(n).1) } else { f64::from(film::DISPLAY_STOPS) })
+    n.stated_range().unwrap_or_else(|| {
+        if carries(s) { automatic_range(n, &params_for(n, false, Channels::of(s, raw)).1) } else { f64::from(film::DISPLAY_STOPS) }
+    })
 }
 
 /// The automatic Dynamic Range of `n` with the levels `a`, to a hundredth of a stop, so that the number a user reads
@@ -211,18 +258,18 @@ fn automatic_range(n: &Negative, a: &Analysis) -> f64 {
 /// The converter of `n`, for linear sRGB samples, as the processes before [`CARRIED_FROM`] convert.
 pub fn converter(n: &Negative) -> Converter {
     let n = &n.sanitized();
-    converter_with(n, params(n))
+    converter_with(n, params(n), Channels::Srgb)
 }
 
-fn converter_with(n: &Negative, (p, a): (Params, Analysis)) -> Converter {
-    let neutral = if n.advanced { n.gray.map(f32x3) } else { None };
+fn converter_with(n: &Negative, (p, a): (Params, Analysis), channels: Channels) -> Converter {
+    let neutral = if n.advanced { n.gray.map(|g| channels.read(g)) } else { None };
     Converter::new(&a, &p, Encoding::Linear, neutral)
 }
 
-/// The converter `s` renders with.
-fn rendering_converter(s: &DevelopSettings) -> Converter {
+/// The converter `s` renders with, for samples in `channels`.
+fn rendering_converter(s: &DevelopSettings, channels: Channels) -> Converter {
     let n = &s.negative.sanitized();
-    let c = converter_with(n, params_for(n, carries(s)));
+    let c = converter_with(n, params_for(n, carries(s), channels), channels);
     if carries(s) { c.with_headroom() } else { c }
 }
 
@@ -237,14 +284,15 @@ pub struct Pixels {
 
 impl Pixels {
     /// `None` when the settings convert no negative.
-    pub fn of(s: &DevelopSettings) -> Option<Pixels> {
+    pub fn of(s: &DevelopSettings, info: &SourceInfo) -> Option<Pixels> {
         if !enabled(s) {
             return None;
         }
-        let converter = rendering_converter(s);
+        let channels = Channels::of(s, info.raw);
+        let converter = rendering_converter(s, channels);
         let mut tables = Box::new(Tables::blank());
         converter.tables(&mut tables);
-        Some(Pixels { converter, tables, into: to_srgb().to_f32(), back: to_rec2020().to_f32() })
+        Some(Pixels { converter, tables, into: channels.of_rec2020().to_f32(), back: channels.to_rec2020().to_f32() })
     }
 
     /// `px` (linear Rec.2020, a plain scan) as a positive.
@@ -255,20 +303,20 @@ impl Pixels {
     }
 }
 
-/// Converts `img` (linear Rec.2020, a plain scan) in place when the settings convert a negative.
-pub fn apply(img: &mut Rgb32f, s: &DevelopSettings) {
-    apply_in(img, s, None);
+/// Converts `img` (linear Rec.2020, a plain scan of a source `info`) in place when the settings convert a negative.
+pub fn apply(img: &mut Rgb32f, info: &SourceInfo, s: &DevelopSettings) {
+    apply_in(img, info, s, None);
 }
 
 /// [`apply`] for `img` as the output of `frame`: the blank canvas a lens or perspective warp leaves
 /// around the photo is not film, so it stays as the warp made it. Coverage comes from the warp's
 /// geometry, as in `local_tone::apply`, not from the pixel values.
-pub fn apply_in(img: &mut Rgb32f, s: &DevelopSettings, frame: Option<&Frame>) {
+pub fn apply_in(img: &mut Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame: Option<&Frame>) {
     if !enabled(s) {
         return;
     }
     crate::timed("negative", || {
-        let Some(pixels) = Pixels::of(s) else { return };
+        let Some(pixels) = Pixels::of(s, info) else { return };
         let (w, h) = (img.width, img.height);
         let cover = frame.and_then(|f| f.warp.as_ref().map(|wp| (wp, f.out_to_oriented(w, h))));
         par_rows(&mut img.data, w, |y, row| {
@@ -284,69 +332,59 @@ pub fn apply_in(img: &mut Rgb32f, s: &DevelopSettings, frame: Option<&Frame>) {
 
 /// The conversion of one source pixel (linear Rec.2020) to the positive the pipeline sees, for a
 /// few samples (a picker): the identity while the settings convert no negative.
-pub fn pixel_converter(s: &DevelopSettings) -> impl Fn([f32; 3]) -> [f32; 3] + use<> {
-    let on = enabled(s).then(|| {
-        let c = rendering_converter(s);
-        let mut tables = Box::new(Tables::blank());
-        c.tables(&mut tables);
-        (c, tables)
-    });
-    let (into, back) = (to_srgb().to_f32(), to_rec2020().to_f32());
-    move |px| {
-        let Some((c, tables)) = &on else { return px };
-        let mul = |m: &[[f32; 3]; 3], v: [f32; 3]| m.map(|r| r[0] * v[0] + r[1] * v[1] + r[2] * v[2]);
-        mul(&back, c.convert_with(tables, mul(&into, px).map(unit)))
-    }
+pub fn pixel_converter(s: &DevelopSettings, info: &SourceInfo) -> impl Fn([f32; 3]) -> [f32; 3] + use<> {
+    let pixels = Pixels::of(s, info);
+    move |px| pixels.as_ref().map_or(px, |p| p.convert(px))
 }
 
 /// `src` as the rest of the pipeline sees it: converted to a positive when the settings convert a
 /// negative. For the automatic adjustments (Auto, auto white balance and its selector, the B&W
 /// mix), which measure the source directly.
-pub fn positive<'a>(src: &'a Rgb32f, s: &DevelopSettings) -> std::borrow::Cow<'a, Rgb32f> {
+pub fn positive<'a>(src: &'a Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> std::borrow::Cow<'a, Rgb32f> {
     if !enabled(s) {
         return std::borrow::Cow::Borrowed(src);
     }
     let mut img = src.clone();
-    apply(&mut img, s);
+    apply(&mut img, info, s);
     std::borrow::Cow::Owned(img)
 }
 
-/// The linear sRGB colour of one source pixel (linear Rec.2020), clamped to 0..1 as [`apply`] reads it. The
+/// The colour of one source pixel (linear Rec.2020) in `channels`, clamped to 0..1 as [`apply`] reads it. The
 /// picker stores [`scan_colour_mean`] of a neighbourhood, built from this.
-pub fn scan_colour(rec2020: [f32; 3]) -> [f64; 3] {
-    to_srgb().apply(rec2020.map(f64::from)).map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 })
+fn scan_colour(rec2020: [f32; 3], channels: Channels) -> [f64; 3] {
+    channels.of_rec2020().apply(rec2020.map(f64::from)).map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 })
 }
 
 /// The picker's colour for a neighbourhood of source pixels (linear Rec.2020): each pixel is taken
-/// to linear sRGB and clamped to 0..1 as [`apply`] does before it converts, then the colours are
+/// to `channels` and clamped to 0..1 as [`apply`] does before it converts, then the colours are
 /// averaged. Clamping the average instead would store a colour no rendered pixel has.
-pub fn scan_colour_mean(pixels: &[[f32; 3]]) -> [f64; 3] {
+pub fn scan_colour_mean(pixels: &[[f32; 3]], channels: Channels) -> [f64; 3] {
     let mut acc = [0.0f64; 3];
     for px in pixels {
-        let c = scan_colour(*px);
+        let c = scan_colour(*px, channels);
         for i in 0..3 {
             acc[i] += c[i];
         }
     }
-    acc.map(|v| v / pixels.len().max(1) as f64)
+    channels.store(acc.map(|v| v / pixels.len().max(1) as f64))
 }
 
-/// The scan's pixels as the measurement and the picker read them: linear sRGB, 0..1 (the space a
-/// stored film base is in), for [`lightcraft_film::find_frame`].
+/// The scan's pixels in linear sRGB, 0..1, whatever the scan is, for [`lightcraft_film::find_frame`].
 pub fn scan_values(src: &Rgb32f) -> Vec<[f32; 3]> {
-    let m = to_srgb().to_f32();
+    let m = Channels::Srgb.of_rec2020().to_f32();
     src.data.iter().map(|v| m.map(|r| unit(r[0] * v[0] + r[1] * v[1] + r[2] * v[2]))).collect()
 }
 
 /// Measures `src` (linear Rec.2020: the area to measure, which the caller has cut from the scan, as the oriented
 /// scan cropped to the photo's crop) as a negative, leaving `border` (a fraction of
 /// each edge) out. `neutral` brings each channel's median to the common one (a grey scene
-/// average); off, the scene keeps its own colour ([`Negative::measure_neutral`]).
+/// average); off, the scene keeps its own colour ([`Negative::measure_neutral`]). `channels`: those the photo converts
+/// in ([`Channels::of`]).
 ///
 /// `border` is 0 to 0.45 (the film model's limit); anything else, including not a number, is an
 /// error.
-pub fn measure(src: &Rgb32f, border: f64, neutral: bool) -> Result<NegativeMeasurement, String> {
-    let mut roll = RollMeasure::new(neutral);
+pub fn measure(src: &Rgb32f, channels: Channels, border: f64, neutral: bool) -> Result<NegativeMeasurement, String> {
+    let mut roll = RollMeasure::new(channels, neutral);
     roll.add(src, border)?;
     roll.finish()
 }
@@ -421,12 +459,13 @@ impl MeasureGrid {
 pub struct RollMeasure {
     pool: lightcraft_film::Pool,
     options: lightcraft_film::MeasureOptions,
+    channels: Channels,
 }
 
 impl RollMeasure {
-    /// `neutral` is [`Negative::measure_neutral`] for the one measurement.
-    pub fn new(neutral: bool) -> Self {
-        Self { pool: lightcraft_film::Pool::new(), options: lightcraft_film::MeasureOptions { neutral, ..Default::default() } }
+    /// `neutral` is [`Negative::measure_neutral`] for the one measurement, made in `channels`.
+    pub fn new(channels: Channels, neutral: bool) -> Self {
+        Self { pool: lightcraft_film::Pool::new(), options: lightcraft_film::MeasureOptions { neutral, ..Default::default() }, channels }
     }
 
     /// Adds the samples of `src` (as [`measure`] reads it) inside `border` of each of its edges: 0 to 0.45, else
@@ -436,7 +475,7 @@ impl RollMeasure {
         if !border.is_finite() || !(0.0..=0.45).contains(&border) {
             return Err(format!("the border must be between 0 and 0.45 of each edge, not {border}"));
         }
-        let m = to_srgb().to_f32();
+        let m = self.channels.of_rec2020().to_f32();
         let o = &self.options;
         // Each sample is the mean of a block of the scan inside the border ([`MeasureGrid`]), in linear
         // light, before the conversion and its clamp, so grain in a dense channel averages out instead of
@@ -468,8 +507,8 @@ impl RollMeasure {
     /// The one measurement of the frames added.
     pub fn finish(&self) -> Result<NegativeMeasurement, String> {
         let m = self.pool.finish(&self.options)?;
-        let d = |v: [f32; 3]| v.map(f64::from);
-        Ok(NegativeMeasurement { base: d(m.base), black: d(m.black), white: d(m.white), balance: d(m.balance) })
+        let d = |v: [f32; 3]| self.channels.store(v.map(f64::from));
+        Ok(NegativeMeasurement { base: d(m.base), black: d(m.black), white: d(m.white), balance: m.balance.map(f64::from) })
     }
 }
 
@@ -480,13 +519,36 @@ pub(crate) fn scan_of(u: [f32; 3]) -> [f32; 3] {
     let preset = preset_of(&Negative::default());
     let (base, gamma) = (preset.base_linear(), preset.scan_gamma());
     let srgb = [0, 1, 2].map(|ch| base[ch] * (-u[ch] * lightcraft_film::RANGE_STOPS * gamma[ch]).exp2());
-    to_rec2020().to_f32().map(|r| r[0] * srgb[0] + r[1] * srgb[1] + r[2] * srgb[2])
+    Channels::Srgb.to_rec2020().to_f32().map(|r| r[0] * srgb[0] + r[1] * srgb[1] + r[2] * srgb[2])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use lightcraft_film::{RANGE_STOPS, film};
+
+    // The conversion of a scan that is not a raw.
+    fn apply(img: &mut Rgb32f, s: &DevelopSettings) {
+        super::apply(img, &SourceInfo::default(), s);
+    }
+    fn positive<'a>(src: &'a Rgb32f, s: &DevelopSettings) -> std::borrow::Cow<'a, Rgb32f> {
+        super::positive(src, &SourceInfo::default(), s)
+    }
+    fn pixel_converter(s: &DevelopSettings) -> impl Fn([f32; 3]) -> [f32; 3] + use<> {
+        super::pixel_converter(s, &SourceInfo::default())
+    }
+    fn measure(src: &Rgb32f, border: f64, neutral: bool) -> Result<NegativeMeasurement, String> {
+        super::measure(src, Channels::Srgb, border, neutral)
+    }
+    fn dynamic_range(s: &DevelopSettings) -> f64 {
+        super::dynamic_range(s, false)
+    }
+    fn scan_colour(px: [f32; 3]) -> [f64; 3] {
+        super::scan_colour(px, Channels::Srgb)
+    }
+    fn to_rec2020() -> Mat3 {
+        Channels::Srgb.to_rec2020()
+    }
 
     const BASE: [f32; 3] = [0.6, 0.35, 0.15];
 
@@ -650,6 +712,39 @@ mod tests {
             assert!(gap(Process::V48, edit) <= 1, "{name}: V48 clips both to one tone");
             assert!(gap(CARRIED_FROM, edit) > 1, "{name}: {}", gap(CARRIED_FROM, edit));
         }
+    }
+
+    /// The orange of a raw scan whose blue is below 0 in sRGB: the blue layer still has its tones, measured, picked and
+    /// converted in the same channels.
+    #[test]
+    fn a_raw_scans_orange_outside_srgb_keeps_its_blue_layer() {
+        // each layer's own ramp: down the frame blue gets denser, across it red and green
+        let base = [0.6, 0.2, 0.012];
+        let src = Rgb32f::from_fn(64, 64, |x, y| {
+            let (across, down) = (x as f32 / 63.0, y as f32 / 63.0);
+            [base[0] * (-across).exp2(), base[1] * (-across).exp2(), base[2] * (-3.0 * down).exp2()]
+        });
+        assert!(scan_values(&src).iter().all(|v| v[2] == 0.0), "no blue in sRGB");
+        assert!(measure(&src, 0.0, false).is_err(), "so nothing to measure there");
+        let raw = SourceInfo { raw: true, ..Default::default() };
+        let mut s = DevelopSettings::default();
+        let channels = Channels::of(&s, true);
+        s.negative = Negative { enabled: true, measured: Some(super::measure(&src, channels, 0.0, false).unwrap()), ..Default::default() };
+        let convert = |s: &DevelopSettings| super::positive(&src, &raw, s).into_owned();
+        let image = convert(&s);
+        for x in [4, 32, 60] {
+            for y in 8..56 {
+                let (above, here) = (image.get(x, y)[2], image.get(x, y + 1)[2]);
+                assert!(here > above, "blue at {x}, {y}: {above} then {here}");
+            }
+        }
+        // the base picked in the corner and the gray point picked half way are what the conversion reads
+        let pick = |x: usize, y: usize| Some(scan_colour_mean(&[src.get(x, y)], channels));
+        s.negative = Negative { advanced: true, base: pick(0, 0), gray: pick(32, 24), ..s.negative };
+        let image = convert(&s);
+        assert!(image.get(0, 0).iter().all(|v| v.abs() < 1e-3), "{:?}", image.get(0, 0));
+        let [r, g, b] = image.get(32, 24);
+        assert!(r > 0.01 && (r - g).abs() < 0.02 * r && (r - b).abs() < 0.02 * r, "{:?}", [r, g, b]);
     }
 
     /// The range is worked out from the measurement until one is set, and the number the panel then shows renders the
@@ -899,11 +994,11 @@ mod tests {
         };
         let split = (1..4000)
             .map(|i| settings(measured.black[0] * (1.0 - f64::from(i) * 1e-8)))
-            .find(|s| gray_overrides_balance(s) != gray_used(&s.negative, &params(&s.negative).1, &params(&s.negative).0))
+            .find(|s| gray_overrides_balance(s) != gray_used(&s.negative, &params(&s.negative).1, &params(&s.negative).0, Channels::Srgb))
             .expect("a pick that one range can use and the other can't");
-        let (p, a) = params_for(&split.negative, true);
-        assert_eq!(p.balance == [1.0; 3], converter_with(&split.negative, (p, a)).neutral_used());
-        assert_eq!(gray_overrides_balance(&split), rendering_converter(&split).neutral_used());
+        let (p, a) = params_for(&split.negative, true, Channels::Srgb);
+        assert_eq!(p.balance == [1.0; 3], converter_with(&split.negative, (p, a), Channels::Srgb).neutral_used());
+        assert_eq!(gray_overrides_balance(&split), rendering_converter(&split, Channels::Srgb).neutral_used());
     }
 
     #[test]
@@ -977,7 +1072,7 @@ mod tests {
         // two sRGB samples either side of the clamp: 1.8 renders as 1.0 and -0.4 as 0.0
         let back = to_rec2020().to_f32();
         let px = |g: f32| back.map(|r| (r[0] + r[1] + r[2]) * g);
-        let mean = scan_colour_mean(&[px(1.8), px(-0.4)]);
+        let mean = scan_colour_mean(&[px(1.8), px(-0.4)], Channels::Srgb);
         for c in mean {
             assert!((c - 0.5).abs() < 1e-5, "{mean:?}");
         }
@@ -1049,7 +1144,7 @@ mod tests {
             img
         };
         let white = |img: &Rgb32f, max_samples: usize| {
-            let mut roll = RollMeasure::new(true);
+            let mut roll = RollMeasure::new(Channels::Srgb, true);
             roll.options.max_samples = max_samples;
             roll.add(img, 0.08).unwrap();
             roll.finish().unwrap().white
@@ -1090,7 +1185,7 @@ mod tests {
                     img.data[y * w + x] = back.map(|r| r[0] * srgb[0] + r[1] * srgb[1] + r[2] * srgb[2]);
                 }
             }
-            let mut roll = RollMeasure::new(true);
+            let mut roll = RollMeasure::new(Channels::Srgb, true);
             roll.options.max_samples = 10_000;
             roll.add(&img, border).unwrap();
             roll.finish().unwrap()
@@ -1118,7 +1213,7 @@ mod tests {
                     img.data[y * w + x] = back.map(|r| r[0] * srgb[0] + r[1] * srgb[1] + r[2] * srgb[2]);
                 }
             }
-            let mut roll = RollMeasure::new(true);
+            let mut roll = RollMeasure::new(Channels::Srgb, true);
             roll.options.max_samples = 10_000;
             roll.add(&img, 0.0).unwrap();
             roll.finish().unwrap()
@@ -1171,7 +1266,7 @@ mod tests {
                     img.data[y * w + x] = back.map(|r| r[0] * srgb[0] + r[1] * srgb[1] + r[2] * srgb[2]);
                 }
             }
-            let mut roll = RollMeasure::new(false);
+            let mut roll = RollMeasure::new(Channels::Srgb, false);
             roll.add(&img, border).unwrap();
             roll.finish().unwrap().white
         };

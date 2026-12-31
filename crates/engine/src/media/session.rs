@@ -1342,6 +1342,11 @@ pub(crate) struct FrameRead {
 }
 
 impl FrameRead {
+    /// Whether `source`, this read's, is a raw: as its decoder says, else as the photo does.
+    pub fn is_raw(&self, source: &super::source::DecodedSource) -> bool {
+        source.info.as_ref().map_or_else(|| self.photo.as_deref().is_some_and(|p| source_info(p).raw), |i| i.raw)
+    }
+
     /// What `source`, this read's, can teach the catalog.
     pub fn learned(&self, source: &super::source::DecodedSource) -> Option<LearnedFacts> {
         let info = source.info.clone().filter(|_| self.learns)?;

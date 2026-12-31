@@ -209,7 +209,7 @@ impl Session {
     pub(crate) fn wb_reading_now(&mut self, id: PhotoId, x: f64, y: f64, size: usize) -> Result<WbReading, String> {
         let (src, info) = self.wb_source_now(id, false)?;
         let d = self.develop_of(id).unwrap_or_default();
-        let convert = lightcraft_pipeline::negative::pixel_converter(&d);
+        let convert = lightcraft_pipeline::negative::pixel_converter(&d, &info);
         Ok(Sampling::new(&src, &info, &d, x, y, size).reading(&convert))
     }
 
@@ -218,7 +218,7 @@ impl Session {
     pub fn wb_loupe_sample(&mut self, id: PhotoId, x: f64, y: f64, size: usize) -> Option<WbLoupeSample> {
         let (src, info) = self.wb_source_cached(id)?;
         let d = self.develop_of(id)?;
-        let convert = lightcraft_pipeline::negative::pixel_converter(&d);
+        let convert = lightcraft_pipeline::negative::pixel_converter(&d, &info);
         Sampling::new(&src, &info, &d, x, y, size).loupe(&convert)
     }
 }

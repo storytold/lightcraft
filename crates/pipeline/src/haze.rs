@@ -388,7 +388,7 @@ pub(crate) fn for_frame(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, fr
             return HazeMap::build(src);
         }
         let mut proxy = frame.sample(src, w, h);
-        crate::negative::apply_in(&mut proxy, s, Some(&frame));
+        crate::negative::apply_in(&mut proxy, info, s, Some(&frame));
         crate::local_tone::apply_in(&mut proxy, info, s, &frame);
         crate::local::white_balance(&mut proxy, info, s);
         HazeMap::build(&proxy)

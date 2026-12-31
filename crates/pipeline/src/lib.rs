@@ -755,7 +755,7 @@ fn plan_with<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &
     };
     let geo = hash_of((format!("{frame:?}"), w, h));
     let (wb_t, wb_tint) = local::effective_wb(info, s);
-    let eyes = redeye::resolve(src, s, &frame, w, h, px_per_long);
+    let eyes = redeye::resolve(src, info, s, &frame, w, h, px_per_long);
     let d = &s.detail;
     let signed_nr = info.raw
         && s.process.process() >= lightcraft_develop::Process::V19
@@ -858,7 +858,7 @@ pub fn colour_noise(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<nrc
                     frame_context: None,
                     ..*p
                 };
-                negative::apply_in(img, s, Some(&tile.frame));
+                negative::apply_in(img, info, s, Some(&tile.frame));
                 local_tone::apply(img, info, &tile);
                 local::white_balance_for_nr(img, info, s, p.signed_nr);
                 local::apply_luminance_nr(img, lum, local::nr_contrast_weight(s));
@@ -909,7 +909,7 @@ pub fn black_noise(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<f32>
                 frame_context: None,
                 ..*p
             };
-            negative::apply_in(&mut img, s, Some(&tile.frame));
+            negative::apply_in(&mut img, info, s, Some(&tile.frame));
             local_tone::apply(&mut img, info, &tile);
             local::white_balance_for_nr(&mut img, info, s, true);
             img
@@ -949,7 +949,7 @@ pub fn lin_cpu(img: &mut Rgb32f, info: &SourceInfo, p: &Plan<'_>, black: Option<
 fn lin_cpu_with_alpha(img: &mut Rgb32f, alpha: Option<&mut Plane>, info: &SourceInfo, p: &Plan<'_>, black: Option<f32>) {
     let s = &*p.settings;
     // (the negative becomes a positive before anything edits it)
-    negative::apply_in(img, s, Some(&p.frame));
+    negative::apply_in(img, info, s, Some(&p.frame));
     // (before the white balance: the gain's input is the as-shot development, as in the file)
     local_tone::apply(img, info, p);
     local::white_balance_for_nr(img, info, s, p.signed_nr);
@@ -977,7 +977,7 @@ pub fn defringe_tap(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, req: &
     let plan = plan_with(src, info, &rendition, req, false);
     let mut img = plan.frame.sample(src, plan.w, plan.h);
     // `lin_cpu` up to the Defringe stage: retouching and red-eye come after it
-    negative::apply_in(&mut img, &plan.settings, Some(&plan.frame));
+    negative::apply_in(&mut img, info, &plan.settings, Some(&plan.frame));
     local_tone::apply(&mut img, info, &plan);
     local::white_balance(&mut img, info, &plan.settings);
     (img, plan.frame)
@@ -1118,7 +1118,7 @@ fn prepare_cpu(
                 local::clamp_after_nr(&mut img);
             }
             // (made only here: a render that finds this stage cached, as in an exposure drag, doesn't read it)
-            let subject = lens_blur::subject_estimate(src_img, s, plan.mattes.as_deref());
+            let subject = lens_blur::subject_estimate(src_img, info, s, plan.mattes.as_deref());
             lens_blur::apply_with(&mut img, s, frame, px_per_long, plan.mattes.as_deref(), subject.as_ref());
             Arc::new(img)
         }
