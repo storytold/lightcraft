@@ -4,7 +4,8 @@
 
 How LightCraft is built today. The longer design document (`plan/architecture.md`) is local-only
 (`plan/` is gitignored); this page is the committed, current summary. Sizes are Rust lines counted
-on 2026-10-10 (≈ 202,000 tracked lines in 505 files: 24 library crates, 3 apps and `xtask`).
+on 2026-12-31, tests included (≈ 812,000 tracked lines in 1,508 files: 30 library crates, `testkit`, 3 apps and
+`xtask`).
 
 ## Layers
 
@@ -13,13 +14,16 @@ L5 depends on egui, eframe, winit or rfd, and that each crate only uses lower la
 
 | Layer | Crates (lines) | Role |
 |---|---|---|
-| L0 | `geom` (1.4k), `color` (0.9k), `raster` (0.8k), `tiff` (2.0k), `fetch` (1.4k), `sysmem` (0.1k), `wincolor` (0.3k), `cameras` (1.6k) | Matrices and warps, colour spaces and transfer functions, float image buffers, TIFF/IFD read and write, pinned HTTPS model downloads, and the three crates with `unsafe` FFI: `sysmem` (`malloc_zone_pressure_relief` on macOS; `GlobalMemoryStatusEx`, `QueryInformationJobObject` and the thread's error mode on Windows), `wincolor` (the Win32 calls that read the window's monitor profile and identify an open file) and `cameras` (the system calls that read PTP/MTP cameras: Windows Portable Devices, macOS ImageCaptureCore). `sysmem` also reads the memory the process may use (cgroup and Windows job limits) |
-| L1 | `raw` (22.3k), `codecs` (7.3k), `meta` (4.3k), `develop` (2.5k), `denoise-core` (2.2k), `denoise` (2.7k), `faces` (5.3k), `scenes` (1.0k), `heif` (2.1k, optional) | Raw decoders and demosaic, DNG colour model; standard codecs and encoders; EXIF/XMP/IPTC; the non-destructive edit model and control specs; AI denoise; face detection and recognition; procedural demo photos; HEIC |
-| L2 | `pipeline` (9.8k) | The develop pipeline: scene-referred float, resolution independent; the CPU reference (oracle) for everything else |
-| L3 | `catalog` (11.0k), `gpu` (5.1k), `preview` (1.3k), `merge` (3.8k), `segment` (2.3k) | Library model and persistence; wgpu compute twin of the pipeline; thumbnail/preview cache and job pool; HDR and panorama merge; SAM 3 segmentation |
-| L4 | `engine` (53.2k) | Session, command registry (everything is a command), history, render and export jobs, import, Lightroom catalog and preset import, faces index, view-models |
-| L5 | `ui-egui` (46.9k), `mcp` (2.3k) | The Lightroom-style egui interface (swappable); the MCP server |
-| L6 | `apps/lightcraft` (2.8k), `apps/lightcraft-cli` (1.5k), `apps/lightcraft-web` (3.4k), `xtask` (3.4k), `testkit` (0.2k, dev-dependency only) | Desktop app (eframe + wgpu, native menus, control server), CLI (render, commands, calibrate, snapshot, MCP), WASM build, tooling; test helpers (skips the CI report lists) |
+| L0 | `geom` (2.7k), `color` (1.0k), `raster` (3.4k), `fetch` (3.2k), `immich` (1.6k), `sysmem` (1.3k), `wincolor` (0.5k), `cameras` (1.8k) | Matrices and warps, colour spaces and transfer functions, float image buffers, pinned HTTPS model downloads, the client for a self-hosted Immich photo server, and the three crates with `unsafe` FFI: `sysmem` (`malloc_zone_pressure_relief` on macOS; `GlobalMemoryStatusEx`, `QueryInformationJobObject` and the thread's error mode on Windows), `wincolor` (the Win32 calls that read the window's monitor profile and identify an open file) and `cameras` (the system calls that read PTP/MTP cameras: Windows Portable Devices, macOS ImageCaptureCore). `sysmem` also reads the memory the process may use (cgroup and Windows job limits) |
+| L1 | `raw` (15.6k), `codecs` (11.0k), `meta` (3.5k), `develop` (6.5k), `denoise-core` (4.7k), `denoise` (4.9k), `film` (5.7k), `inpaint` (<0.1k), `faces` (6.5k), `geocode` (0.7k), `slideshow` (1.2k), `scenes` (1.3k) | Raw decoders and demosaic, DNG colour model; standard codecs and encoders; EXIF/XMP/IPTC; the non-destructive edit model and control specs; AI denoise; film-negative conversion; content-aware fill for the Remove tool; face detection and recognition; offline place names from GPS positions; slideshow slide layout and drawing; procedural demo photos |
+| L2 | `pipeline` (43.0k), `lensdb` (2.1k) | The develop pipeline: scene-referred float, resolution independent; the CPU reference (oracle) for everything else; lens correction profiles from lensfun-format files |
+| L3 | `catalog` (38.9k), `gpu` (22.4k), `preview` (3.2k), `merge` (6.8k), `segment` (4.6k) | Library model and persistence; wgpu compute twin of the pipeline; thumbnail/preview cache and job pool; HDR and panorama merge; SAM 3 segmentation |
+| L4 | `engine` (270.0k) | Session, command registry (everything is a command), history, render and export jobs, import, Lightroom catalog and preset import, faces index, view-models |
+| L5 | `ui-egui` (303.2k), `mcp` (6.9k) | The Lightroom-style egui interface (swappable); the MCP server |
+| L6 | `apps/lightcraft` (12.0k), `apps/lightcraft-cli` (3.8k), `apps/lightcraft-web` (8.1k), `xtask` (9.6k), `testkit` (0.2k, dev-dependency only) | Desktop app (eframe + wgpu, native menus, control server), CLI (render, commands, calibrate, snapshot, MCP), WASM build, tooling; test helpers (skips the CI report lists) |
+
+TIFF/IFD read and write and the HEIC decoder (the optional `heif` feature of `codecs`) are the shared `craft-tiff`
+and `craft-heif` crates of craft-libs.
 
 ## Data model
 
@@ -102,6 +106,7 @@ steps. This is report schema 2: in schema 1, a hardware `ok` only meant that the
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-31 | minor | Layers: `film`, `geocode`, `immich`, `inpaint`, `lensdb` and `slideshow` added, `tiff` and `heif` moved to craft-libs, sizes counted again |
 | 2026-12-26 | minor | Quality gates: a `ci --hardware` run whose tests skipped on the GPU is `skipped`, not `ok` (report schema 2) |
 | 2026-10-26 | minor | Quality gates: `cargo xtask test` runs the tests with `ci`'s caps and slot, and can keep going past a failing binary |
 | 2026-10-23 | minor | Quality gates: one integration-test binary per crate, doctests apart, nextest on request, one WASM check |
