@@ -9,6 +9,8 @@
 - Standard has a new tone profile, Film, which keeps the film's own contrast. Lab Standard is still in the Tone menu.
 - A camera raw of a negative no longer gets the camera's tone curve on top of the conversion, and the orange of color
   film is no longer cut before it. Colors are closer to the scene's, and many of these photos start darker.
+  Update to Current Process keeps the measurement of a raw converted before. If its colors look off, choose Measure
+  Again.
 - Backlit photos start darker than before. Exposure in Edit lifts them.
 - This is process V53. Photos converted before keep their look until you choose Update to Current Process.
 
