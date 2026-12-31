@@ -1817,6 +1817,73 @@ fn locating_a_read_photo_keeps_a_cleared_field() {
     assert_eq!(s.catalog.photo(id).unwrap().meta, before);
 }
 
+/// Issue #7571: relinking a read original to an unreadable file drops its stale hash so copies stop sharing
+/// Upright corrections with it, yet a subsequent readable relink (even after closing and reopening the library)
+/// still remembers the photo was already read and does not trigger never-read metadata backfill or sidecar skip.
+/// Conversely, a genuinely never-read import relinked through an unreadable file still gets never-read backfill.
+#[test]
+fn relinking_a_read_original_to_an_unreadable_file_does_not_make_it_never_read() {
+    let dir = super::TestDir::new("relink-read-unreadable-then-readable");
+    let lib = dir.join("lib");
+    let (old, broken, found) = (dir.join("old/a.png"), dir.join("broken/b.png"), dir.join("found/c.png"));
+    write_png_with_exposure(&old, 4, None);
+    std::fs::create_dir_all(broken.parent().unwrap()).unwrap();
+    std::fs::write(&broken, b"not a picture").unwrap();
+    write_png_with_exposure(&found, 5, None);
+    let sidecar = found.with_extension("xmp");
+    let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title><rdf:Alt><rdf:li xml:lang="x-default">Sidecar title</rdf:li></rdf:Alt></dc:title></rdf:Description></rdf:RDF></x:xmpmeta>"#;
+    std::fs::write(&sidecar, xmp).unwrap();
+
+    let id = {
+        let mut s = Session::new().with_fs();
+        s.open_library(&lib, false).unwrap();
+        s.execute("library.import", &json!({"paths": [old.to_string_lossy()]})).unwrap();
+        let id = s.active().unwrap();
+        assert!(s.catalog.photo(id).unwrap().content_hash.is_some());
+        // Clear exposure fields and capture time so never-read backfill would refill them if it fired.
+        let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+        meta.aperture = None;
+        meta.iso = None;
+        meta.shutter.clear();
+        meta.exposure_time = None;
+        s.commit("clear meta", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+        s.commit("clear captured", lightcraft_catalog::Op::SetCaptured { id, captured: None }).unwrap();
+        s.execute("photo.relink", &json!({"id": id.0, "path": broken.to_string_lossy()})).unwrap();
+        assert!(s.catalog.photo(id).unwrap().content_hash.is_none(), "stale hash dropped on unreadable relink");
+        s.close_library().unwrap();
+        id
+    };
+
+    // Reopen the library and relink to a readable file: must not act as never-read.
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    assert!(s.content_read.contains(&id), "previously-read marker persisted across reopen");
+    assert!(s.catalog.photo(id).unwrap().content_hash.is_none(), "cleared hash persisted across reopen");
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    s.execute("photo.relink", &json!({"id": id.0, "path": found.to_string_lossy()})).unwrap();
+    let after = s.catalog.photo(id).unwrap();
+    assert!(after.content_hash.is_some(), "hash restored from readable file");
+    assert_eq!(after.meta.aperture, None, "cleared aperture must not be refilled as never-read");
+    assert_eq!(after.meta.iso, None, "cleared iso must not be refilled as never-read");
+    assert_eq!(after.captured, None, "cleared capture time must not be refilled as never-read");
+    assert!(!s.undo.last().unwrap().leave_sidecars, "read photo relink must not mark step leave_sidecars");
+    s.close_library().unwrap();
+
+    // Control: a genuinely never-read catalog import relinked via an unreadable file still fills on readable relink.
+    let (lr_dir, mut s_lr, before_lr) = never_read_photo("relink-never-read-via-unreadable", None);
+    let lr_broken = lr_dir.join("broken.png");
+    std::fs::write(&lr_broken, b"not a picture").unwrap();
+    let lr_found = lr_dir.join("found/test.png");
+    write_png_with_exposure(&lr_found, 6, None);
+    s_lr.execute("photo.relink", &json!({"id": before_lr.id.0, "path": lr_broken.to_string_lossy()})).unwrap();
+    s_lr.execute("photo.relink", &json!({"id": before_lr.id.0, "path": lr_found.to_string_lossy()})).unwrap();
+    let after_lr = s_lr.catalog.photo(before_lr.id).unwrap();
+    assert!(after_lr.meta.aperture.is_some(), "never-read photo still fills empty fields");
+    assert!(after_lr.captured.is_some(), "never-read photo still fills capture time");
+    assert!(s_lr.undo.last().unwrap().leave_sidecars, "never-read photo still leaves unread sidecars alone");
+    let _ = std::fs::remove_dir_all(lr_dir);
+}
+
 #[test]
 fn missing_files_are_found_and_relinked() {
     let dir = std::env::temp_dir().join(format!("lc-missing-{}", std::process::id()));

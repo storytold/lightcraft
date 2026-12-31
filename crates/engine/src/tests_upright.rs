@@ -936,6 +936,138 @@ fn a_virtual_copy_relinked_to_an_unreadable_file_keeps_its_own_upright() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// Issue #7571: an original relinked to a file that can't be read no longer shares its old content hash with
+/// its virtual copies, so Upright corrections do not transfer in either direction across Paste, Sync,
+/// Paste from Previous or Auto Sync. Undo restores the shared file, Redo separates them again, a new copy
+/// made at the unreadable file still shares with the original (not the old copy), and a later readable
+/// relink to the same picture restores the shared content match.
+#[test]
+fn an_original_relinked_to_an_unreadable_file_keeps_its_own_upright() {
+    let auto_sync = "develop.merge";
+    let set = |h: Homography| json!({"settings": {"geometry": {"upright": "auto", "upright_transform": h}}});
+    let (moved, own) = (placed(2, Orientation::Normal, 60.0, 40.0), placed(4, Orientation::Normal, 60.0, 40.0));
+    for (i, command) in ["develop.paste", "develop.sync", "develop.pastePrevious", auto_sync].into_iter().enumerate() {
+        for from_original in [true, false] {
+            let src = temp_dir(&format!("upright-relinked-orig-unreadable-{i}-{from_original}"));
+            let mut s = Session::new().with_fs();
+            let id = import_jpeg(&mut s, &src, "arch", 1, Some(&lightroom(1)));
+            let other = src.join("other.jpg");
+            std::fs::write(&other, b"not a picture").unwrap();
+            s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+            let copy = lightcraft_catalog::PhotoId(s.execute("photo.virtualCopy", &json!({})).unwrap()["ids"][0].as_u64().unwrap());
+            s.execute("photo.relink", &json!({"id": id.0, "path": other.to_string_lossy()})).unwrap();
+            assert_ne!(s.catalog.photo(id).unwrap().source, s.catalog.photo(copy).unwrap().source);
+            let (from, to) = if from_original { (id, copy) } else { (copy, id) };
+            s.execute("library.select", &json!({"ids": [to.0]})).unwrap();
+            s.execute("develop.merge", &set(own)).unwrap();
+            s.execute("library.select", &json!({"ids": [from.0]})).unwrap();
+            if command == auto_sync {
+                s.selection = crate::Selection { ids: vec![from, to], active: Some(from) };
+                s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+                s.execute(command, &set(moved)).unwrap();
+            } else {
+                s.execute("develop.merge", &set(moved)).unwrap();
+                s.execute("develop.copy", &json!({"groups": ["geometry"]})).unwrap();
+                if command == "develop.sync" {
+                    s.selection = crate::Selection { ids: vec![from, to], active: Some(from) };
+                } else {
+                    s.execute("library.select", &json!({"ids": [to.0]})).unwrap();
+                }
+                s.execute(command, &json!({"groups": ["geometry"]})).unwrap();
+            }
+            let got = dev(&s, to).geometry;
+            assert!(got.upright == Upright::Auto && same(got.upright_transform, own), "{command}, from original {from_original}: {got:?}");
+            let _ = std::fs::remove_dir_all(&src);
+        }
+    }
+
+    // New copy at the unreadable file shares with the original (same path) but not with the old copy,
+    // and Undo / Redo / later readable relink to the same picture all stay consistent.
+    let src = temp_dir("upright-relinked-orig-unreadable-lifecycle");
+    let mut s = Session::new().with_fs();
+    let id = import_jpeg(&mut s, &src, "arch", 1, Some(&lightroom(1)));
+    let other = src.join("other.jpg");
+    std::fs::write(&other, b"not a picture").unwrap();
+    let same_elsewhere = src.join("same.jpg");
+    std::fs::copy(src.join("arch.jpg"), &same_elsewhere).unwrap();
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    let copy1 = lightcraft_catalog::PhotoId(s.execute("photo.virtualCopy", &json!({})).unwrap()["ids"][0].as_u64().unwrap());
+    s.execute("photo.relink", &json!({"id": id.0, "path": other.to_string_lossy()})).unwrap();
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    let copy2 = lightcraft_catalog::PhotoId(s.execute("photo.virtualCopy", &json!({})).unwrap()["ids"][0].as_u64().unwrap());
+
+    // copy2 shares the unreadable file's path with id, not with copy1
+    copy_geometry_of(&mut s, copy2, own, id, moved);
+    s.execute("library.select", &json!({"ids": [copy2.0]})).unwrap();
+    s.execute("develop.paste", &json!({"groups": ["geometry"]})).unwrap();
+    assert!(same(dev(&s, copy2).geometry.upright_transform, moved), "same unreadable path");
+    copy_geometry_of(&mut s, copy1, own, copy2, moved);
+    s.execute("library.select", &json!({"ids": [copy1.0]})).unwrap();
+    s.execute("develop.paste", &json!({"groups": ["geometry"]})).unwrap();
+    assert!(same(dev(&s, copy1).geometry.upright_transform, own), "copy2 at unreadable file must not swap with copy1");
+
+    // Undo -> Redo preserves separation across history; undoing back to before the relink restores the shared file.
+    let src2 = temp_dir("upright-relinked-orig-unreadable-undo");
+    let mut s2 = Session::new().with_fs();
+    let id2 = import_jpeg(&mut s2, &src2, "arch", 1, Some(&lightroom(1)));
+    let other2 = src2.join("other.jpg");
+    std::fs::write(&other2, b"not a picture").unwrap();
+    let same2 = src2.join("same.jpg");
+    std::fs::copy(src2.join("arch.jpg"), &same2).unwrap();
+    s2.execute("library.select", &json!({"ids": [id2.0]})).unwrap();
+    let c2 = lightcraft_catalog::PhotoId(s2.execute("photo.virtualCopy", &json!({})).unwrap()["ids"][0].as_u64().unwrap());
+    let undo_before_relink = s2.undo.len();
+    s2.execute("photo.relink", &json!({"id": id2.0, "path": other2.to_string_lossy()})).unwrap();
+    s2.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s2.catalog.photo(id2).unwrap().source, s2.catalog.photo(c2).unwrap().source);
+    s2.execute("edit.redo", &json!({})).unwrap();
+    assert_ne!(s2.catalog.photo(id2).unwrap().source, s2.catalog.photo(c2).unwrap().source);
+    copy_geometry_of(&mut s2, c2, own, id2, moved);
+    s2.execute("library.select", &json!({"ids": [c2.0]})).unwrap();
+    s2.execute("develop.paste", &json!({"groups": ["geometry"]})).unwrap();
+    assert!(same(dev(&s2, c2).geometry.upright_transform, own), "after redo, separated again");
+
+    while s2.undo.len() > undo_before_relink {
+        s2.execute("edit.undo", &json!({})).unwrap();
+    }
+    assert_eq!(s2.catalog.photo(id2).unwrap().source, s2.catalog.photo(c2).unwrap().source);
+    copy_geometry_of(&mut s2, c2, own, id2, moved);
+    s2.execute("library.select", &json!({"ids": [c2.0]})).unwrap();
+    s2.execute("develop.paste", &json!({"groups": ["geometry"]})).unwrap();
+    assert!(same(dev(&s2, c2).geometry.upright_transform, moved), "after undo, back at same file");
+
+    // Later readable relink (from unreadable) to a copy of the same picture restores content-hash matching
+    s2.execute("photo.relink", &json!({"id": id2.0, "path": other2.to_string_lossy()})).unwrap();
+    s2.execute("photo.relink", &json!({"id": id2.0, "path": same2.to_string_lossy()})).unwrap();
+    copy_geometry_of(&mut s2, c2, own, id2, moved);
+    s2.execute("library.select", &json!({"ids": [c2.0]})).unwrap();
+    s2.execute("develop.paste", &json!({"groups": ["geometry"]})).unwrap();
+    assert!(same(dev(&s2, c2).geometry.upright_transform, moved), "readable relink to same picture matches again");
+
+    // Settings copied before an unreadable relink stay with the old file: pasting them onto the relinked
+    // original does not carry the old correction, while pasting onto the copy still at the old file does.
+    let src3 = temp_dir("upright-relinked-orig-unreadable-clipboard");
+    let mut s3 = Session::new().with_fs();
+    let id3 = import_jpeg(&mut s3, &src3, "arch", 1, Some(&lightroom(1)));
+    let other3 = src3.join("other.jpg");
+    std::fs::write(&other3, b"not a picture").unwrap();
+    s3.execute("library.select", &json!({"ids": [id3.0]})).unwrap();
+    let c3 = lightcraft_catalog::PhotoId(s3.execute("photo.virtualCopy", &json!({})).unwrap()["ids"][0].as_u64().unwrap());
+    copy_geometry_of(&mut s3, c3, own, id3, moved);
+    s3.execute("photo.relink", &json!({"id": id3.0, "path": other3.to_string_lossy()})).unwrap();
+    s3.execute("library.select", &json!({"ids": [id3.0]})).unwrap();
+    s3.execute("develop.merge", &set(own)).unwrap();
+    s3.execute("develop.paste", &json!({"groups": ["geometry"]})).unwrap();
+    assert!(same(dev(&s3, id3).geometry.upright_transform, own), "pre-relink clipboard must not match unreadable original");
+    s3.execute("library.select", &json!({"ids": [c3.0]})).unwrap();
+    s3.execute("develop.paste", &json!({"groups": ["geometry"]})).unwrap();
+    assert!(same(dev(&s3, c3).geometry.upright_transform, moved), "pre-relink clipboard still matches copy at old file");
+
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&src2);
+    let _ = std::fs::remove_dir_all(&src3);
+}
+
 /// A crop paste carries the source's rotation: the target's own Upright correction turns with it.
 #[test]
 fn a_crop_paste_that_turns_the_photo_turns_its_upright() {

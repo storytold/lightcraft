@@ -6,10 +6,10 @@
 //! - between entries of the same file the correction moves too, turned by the difference in their
 //!   Rotate Left / Right. Entries are the same file when they have the same path, or when they
 //!   belong to the same original (a photo and its virtual copies) and have the same stored content
-//!   hash; a virtual copy relinked to another file is not. Copied settings remember their file
-//!   through a rename, a move, a DNG conversion and the other steps that take a file along, and
-//!   their undo and redo, but not through `photo.relink`, which can point at another picture:
-//!   what was copied stays the old file's;
+//!   hash; an original or virtual copy relinked to another file is not. Copied settings remember
+//!   their file through a rename, a move, a DNG conversion and the other steps that take a file
+//!   along, and their undo and redo, but not through `photo.relink`, which can point at another
+//!   picture: what was copied stays the old file's;
 //! - between different files the rest of the Geometry group moves (the Upright mode, the Transform
 //!   sliders, Guided guides, Constrain Crop), not the correction: the target keeps its own while
 //!   its mode stays the same, else solves its own (a correction found for one scene is wrong for
