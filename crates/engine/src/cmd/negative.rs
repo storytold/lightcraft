@@ -78,12 +78,13 @@ enum Reading {
 
 impl Reading {
     fn automatic(s: &Session, id: PhotoId, image: std::sync::Arc<lightcraft_raster::Rgb32f>, d: &DevelopSettings, c: &str) -> Result<Self> {
-        let frame = NegativeFrame::from(d);
+        let raw = s.source_info(id).raw;
+        let frame = NegativeFrame::of(d, raw);
         // A pasted conversion can be on without ever having tried this scan.
         if d.negative.measured.is_some() || (lightcraft_pipeline::negative::enabled(d) && s.media.unmeasurable(id, frame)) {
             return Ok(Self::Keep);
         }
-        Ok(match try_measure_scan(&image, s.source_info(id).raw, d, d.negative.measure_border, d.negative.measure_neutral, c)? {
+        Ok(match try_measure_scan(&image, raw, d, d.negative.measure_border, d.negative.measure_neutral, c)? {
             Ok(m) => Self::Measured(m),
             Err(reason) => Self::Unmeasurable { image, frame, reason },
         })
@@ -474,7 +475,7 @@ pub(crate) fn measure_unmeasured(s: &mut Session, items: &mut [(crate::PhotoId, 
         match found {
             Ok(m) => items[i].1.negative.measured = Some(m),
             Err(u) => {
-                failed.flat.extend(u.flat.map(|scan| (id, NegativeFrame::from(&items[i].1), scan)));
+                failed.flat.extend(u.flat.map(|scan| (id, NegativeFrame::of(&items[i].1, s.source_info(id).raw), scan)));
                 failed.listed.push((id, u.why));
             }
         }
@@ -738,7 +739,7 @@ impl ConvertPlan {
                     && !plan.explicit
                     && lightcraft_pipeline::negative::enabled(d)
                     && let Some(photo) = s.catalog.photo(*id)
-                    && let Some(flat) = s.media.flat_scan(photo, NegativeFrame::from(&**d))
+                    && let Some(flat) = s.media.flat_scan(photo, NegativeFrame::of(d, s.source_info(*id).raw))
                 {
                     match flat {
                         FlatScan::Available => plan.measuring = false,
@@ -837,7 +838,7 @@ impl ConvertRun {
                     }
                     Some(Err(u)) => {
                         not_measured.push((*id, u.why));
-                        flat.extend(u.flat.map(|scan| (*id, NegativeFrame::from(&**d), scan)));
+                        flat.extend(u.flat.map(|scan| (*id, NegativeFrame::of(d, s.source_info(*id).raw), scan)));
                         None
                     }
                     None => None,

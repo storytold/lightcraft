@@ -3819,7 +3819,7 @@ impl Session {
         }
         // Restoring the start may momentarily turn conversion off or revert
         // its raw decode. Keep the final failure if the same preview survives.
-        let frame = media::NegativeFrame::from(&last);
+        let frame = media::NegativeFrame::of(&last, self.source_info(i.photo).raw);
         let failed = self.media.unmeasurable_preview(i.photo, frame).map(Arc::downgrade);
         // Restore the start silently, then commit the final value as one step. A conversion that changed works its Auto
         // out on the final positive there (or keeps the start's and says so), one that didn't keeps the requested white

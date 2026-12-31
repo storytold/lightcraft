@@ -10003,6 +10003,53 @@ fn the_import_look_of_a_converted_import_gets_the_auto_of_its_own_unconverted_po
     let _ = std::fs::remove_dir_all(src);
 }
 
+/// A raw whose sidecar converts it on an older process, and whose import look converts it on the current one, is measured
+/// for each in the channels it converts in, also when only one of them can be.
+#[test]
+fn an_import_look_on_another_process_is_measured_in_its_own_channels() {
+    use lightcraft_develop::{DevelopSettings, Process};
+    use lightcraft_pipeline::negative::{Channels, measure};
+    use std::sync::Arc;
+
+    let dir = super::TestDir::new("negative-import-older-process");
+    std::fs::write(dir.join("one.arw"), b"mock raw").unwrap();
+    // (a raw's own defaults, so that the process is all that sets its scan apart from the look's)
+    let mut older = DevelopSettings { process: Process::V48.version(), ..DevelopSettings::for_raw(5500.0, 0.0) };
+    older.negative.enabled = true;
+    let packet = lightcraft_meta::write_xmp_lc(&Default::default(), &[("settings", &serde_json::to_string(&older).unwrap())]);
+    std::fs::write(dir.join("one.xmp"), packet).unwrap();
+    for blue in [0.012, 0.1] {
+        let scan = super::negative::orange_ramp(blue);
+        let mut s = Session::new().with_fs();
+        s.media.file_probe = Some(Arc::new(|_| {
+            Ok(crate::media::ProbeInfo {
+                kind: lightcraft_catalog::MediaKind::Raw,
+                format: "ARW".into(),
+                width: 96,
+                height: 64,
+                ..Default::default()
+            })
+        }));
+        let decoded = scan.clone();
+        let info = lightcraft_pipeline::SourceInfo { raw: true, ..Default::default() };
+        s.media.file_loader = Some(Arc::new(move |_, _, _| Ok((decoded.clone(), info.clone()))));
+        let default = lightcraft_develop::Preset {
+            settings: json!({"negative": {"enabled": true, "measure_neutral": false}}),
+            ..converting_preset("user.0.convert", json!({}))
+        };
+        s.import_defaults.raw_preset = Some(default.id.clone());
+        s.presets.push(default);
+        let p = import_with_opts(&mut s, &dir, "one.arw", Default::default());
+        let expected = |channels| measure(&scan, channels, lightcraft_develop::DEFAULT_MEASURE_BORDER, false).ok();
+        assert_eq!(p.develop.process.process(), Process::V48);
+        assert_eq!(p.develop.negative.measured, expected(Channels::Srgb), "blue {blue}: the settings");
+        s.execute("library.select", &json!({"ids": [p.id.0], "active": p.id.0})).unwrap();
+        s.execute("develop.reset", &json!({})).unwrap();
+        let reset = s.develop_of(p.id).unwrap().negative.measured;
+        assert!(reset.is_some() && reset == expected(Channels::Rec2020), "blue {blue}: after Reset, {reset:?}");
+    }
+}
+
 /// An infrared negative and its stock Before look each get the Auto of their own decode and conversion.
 #[test]
 fn an_infrared_negative_import_measures_auto_for_its_stock_before_look() {
