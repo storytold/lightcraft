@@ -636,10 +636,11 @@ pub fn apply(s: &mut Session, items: Vec<Item>, results: Vec<std::result::Result
     drop_strangers(s);
     finished?;
     // (a file put back as the catalog has it changes no facts, but what was decoded of the one in its place goes)
-    for id in &out.checked {
-        if s.catalog.photo(*id).is_some_and(|p| s.media.decoded_shape_differs(p)) {
-            s.media.forget(*id);
-        }
+    // (all of them listed first: virtual copies share what is known, and it is gone for the next with the first)
+    let differs = |id: &PhotoId| s.catalog.photo(*id).is_some_and(|p| s.media.decoded_shape_differs(p));
+    let outdated: Vec<PhotoId> = out.checked.iter().copied().filter(differs).collect();
+    for id in outdated {
+        s.media.forget_read(id);
     }
     Ok(out)
 }

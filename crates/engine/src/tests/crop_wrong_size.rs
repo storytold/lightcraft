@@ -254,7 +254,7 @@ fn a_build_from_the_earlier_picture_keeps_nothing() {
 }
 
 /// The photo's own file put back in its place is only believed after a reload, which finds nothing to change in the
-/// catalog.
+/// catalog. A virtual copy shows the file again too.
 #[test]
 fn a_reload_of_the_file_put_back_takes_the_warning_back() {
     let dir = TestDir::new("crop-put-back");
@@ -263,15 +263,21 @@ fn a_reload_of_the_file_put_back_takes_the_warning_back() {
     let own = std::fs::read(&file).unwrap();
     // (made now, so that it reads the file and not the picture in memory)
     let thumbnail = s.thumb_job(id, 64).unwrap();
+    s.selection = crate::Selection { ids: vec![id], active: Some(id) };
+    let r = s.execute("photo.virtualCopy", &json!({"ids": [id.0]})).unwrap();
+    let copy = lightcraft_catalog::PhotoId(r["ids"][0].as_u64().unwrap());
     std::fs::write(&file, png(1800, 1200)).unwrap();
     s.render_now(id, 1200, 1200).unwrap();
+    s.render_now(copy, 1200, 1200).unwrap();
     std::fs::write(&file, own).unwrap();
     s.accept(&thumbnail.run());
     assert!(s.stored_shape_is_wrong(id));
     s.execute("photo.reload", &json!({"ids": [id.0]})).unwrap();
-    assert!(!s.stored_shape_is_wrong(id));
-    s.render_now(id, 1200, 1200).unwrap();
-    assert!(!s.stored_shape_is_wrong(id));
+    for photo in [id, copy] {
+        assert!(!s.stored_shape_is_wrong(photo));
+        let shown = s.render_now(photo, 1200, 1200).unwrap().image;
+        assert!(shown.width < shown.height && !s.stored_shape_is_wrong(photo));
+    }
 }
 
 /// What was read of the picture in the photo's place counts for nothing once the photo's own file was put back and
@@ -585,31 +591,55 @@ fn a_build_planned_before_a_redo_does_not_call_the_size_wrong() {
 }
 
 /// A Reload clears what was learnt of the file until then, not what is learnt after it: a picture that was in the photo's
-/// place since, and may be again, still counts when a build that was planned before the Reload starts.
+/// place since, and may be again, still counts when a build that was planned before the Reload starts. Also when the build
+/// was planned with such a picture known, and when the Reload notes in the catalog that this version read the file.
 #[test]
 fn a_mismatch_learnt_after_a_reload_counts_for_a_build_planned_before_it() {
     let dir = TestDir::new("crop-build-learnt");
-    let file = dir.join("a.png");
-    let own = png(400, 600);
-    std::fs::write(&file, &own).unwrap();
-    let mut s = Session::new().with_fs();
-    let r = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
-    let id = lightcraft_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
-    s.media.forget(id);
-    s.media.rendered.clear();
-    let jobs = crate::cmd::previews::jobs_for(&mut s, id, Some(300));
-    let slots: Vec<_> = jobs.iter().filter_map(|j| j.view_cache.clone()).collect();
-    s.execute("photo.reload", &json!({"ids": [id.0]})).unwrap();
-    std::fs::write(&file, png(600, 400)).unwrap();
-    s.media.forget_pixels(id);
-    s.render_now(id, 300, 300).unwrap();
-    assert!(s.stored_shape_is_wrong(id));
-    std::fs::write(&file, &own).unwrap();
+    for (known, noted) in [(false, false), (true, false), (true, true)] {
+        let what = format!("known {known}, noted {noted}");
+        let file = dir.join(format!("{what}.png"));
+        let own = png(400, 600);
+        std::fs::write(&file, &own).unwrap();
+        let mut s = Session::new().with_fs();
+        let r = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+        let id = lightcraft_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
+        s.media.forget(id);
+        let find_another = |s: &mut Session| {
+            std::fs::write(&file, png(600, 400)).unwrap();
+            s.media.forget_pixels(id);
+            s.render_now(id, 300, 300).unwrap();
+            assert!(s.stored_shape_is_wrong(id), "{what}");
+            std::fs::write(&file, &own).unwrap();
+        };
+        if known {
+            find_another(&mut s);
+            s.media.forget_pixels(id);
+        }
+        if noted {
+            let p = s.catalog.photo(id).unwrap().clone();
+            let (width, height, file_size) = (p.width, p.height, p.file_size);
+            let (content_hash, preview_only) = (p.content_hash.clone(), p.preview_only.clone());
+            let preview_checked = "0.0.1".to_owned();
+            s.catalog
+                .apply(lightcraft_catalog::Op::SetContent { id, width, height, file_size, content_hash, preview_only, preview_checked })
+                .unwrap();
+        }
+        s.media.rendered.clear();
+        let jobs = crate::cmd::previews::jobs_for(&mut s, id, Some(300));
+        assert!(jobs.iter().all(|j| matches!(j.source, crate::media::SourceRef::File { .. })), "{what}: the jobs read the file");
+        let slots: Vec<_> = jobs.iter().filter_map(|j| j.view_cache.clone()).collect();
+        s.execute("photo.reload", &json!({"ids": [id.0]})).unwrap();
+        assert_ne!(s.catalog.photo(id).unwrap().preview_checked, "0.0.1", "{what}");
+        assert!(!s.stored_shape_is_wrong(id), "{what}: reloaded");
+        find_another(&mut s);
 
-    let build = crate::cmd::previews::PreviewBuild::default();
-    crate::cmd::previews::run_photo_cancellable(jobs, Some(&build), false);
-    assert_eq!(build.json()["wrongSize"], json!([id.0]));
-    assert!(!slots.is_empty() && slots.iter().all(|(cache, key)| cache.get(*key).is_none()));
+        let build = crate::cmd::previews::PreviewBuild::default();
+        crate::cmd::previews::run_photo_cancellable(jobs, Some(&build), false);
+        assert_eq!(build.json()["wrongSize"], json!([id.0]), "{what}");
+        assert!(!slots.is_empty() && slots.iter().all(|(cache, key)| cache.get(*key).is_none()), "{what}");
+        assert!(s.stored_shape_is_wrong(id), "{what}");
+    }
 }
 
 /// A relink while a build's thumbnail of the picture in the photo's place is being written to the cache, past the look at

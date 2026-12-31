@@ -157,7 +157,7 @@ pub fn apply(s: &mut Session, results: Vec<(Stale, std::result::Result<ProbeInfo
     out.cleared
         .retain(|id| s.catalog.photo(*id).is_some_and(|p| p.develops_raw() && !p.deleted && (!p.local || p.format.eq_ignore_ascii_case("orf"))));
     for id in &out.updated {
-        s.media.forget(*id);
+        s.media.forget_read(*id);
     }
     Ok(out)
 }

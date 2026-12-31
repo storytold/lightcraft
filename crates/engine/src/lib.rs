@@ -2046,14 +2046,16 @@ impl Session {
             match op {
                 Op::SetContent { id, width, height, file_size, content_hash, preview_only, .. } => {
                     invalidated.push((*id, true));
-                    refiled.push(*id);
-                    // (a recheck that only notes which version looked, or words the reason for the preview anew, changes none of them)
+                    // (a recheck that only notes which version looked, or words the reason for the preview anew, changes none of
+                    // them: what is known of the file stays shared with the jobs that go on, `MediaCache::forget_read`)
                     let changes = |p: &&Arc<Photo>| {
                         (p.width, p.height, p.file_size) != (*width, *height, *file_size)
                             || p.content_hash != *content_hash
                             || p.preview_only.is_some() != preview_only.is_some()
                     };
-                    new_facts.extend(self.catalog.photo(*id).filter(changes).map(|p| p.id));
+                    let changed = self.catalog.photo(*id).filter(changes).map(|p| p.id);
+                    refiled.extend(changed);
+                    new_facts.extend(changed);
                     // A change to file facts alone leaves the faces from the same bytes usable.
                     if self.catalog.photo(*id).is_none_or(|p| p.content_hash != *content_hash) {
                         replaced.push(*id);

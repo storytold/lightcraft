@@ -570,6 +570,20 @@ impl MediaCache {
         self.forget_pixels(id);
     }
 
+    /// [`Self::forget`] for a photo whose file was read again and is still the one the catalog has. A build planned before
+    /// goes on with that file ([`super::ShapeWatch::reads_now`]), so what is learnt of it from now on must reach its jobs:
+    /// they, and the virtual copies, keep what they share. (With none of them left it goes, as in [`Self::forget`].)
+    pub(crate) fn forget_read(&mut self, id: PhotoId) {
+        if let Some(known) = self.shapes.get(&id) {
+            if Arc::strong_count(known) > 1 {
+                *known.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Default::default();
+            } else {
+                self.shapes.remove(&id);
+            }
+        }
+        self.forget_pixels(id);
+    }
+
     /// Forget a photo's decoded sources because the same file is decoded differently from now on, with another lens
     /// profile say. Its shape stays known: a crop made before the next decode warns too
     /// ([`crate::Session::stored_shape_is_wrong`]).
