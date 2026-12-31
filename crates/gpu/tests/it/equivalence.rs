@@ -277,6 +277,11 @@ fn camera_tone_and_relative_wb() {
             check(&format!("V31 Blacks {blacks} {name}"), &dark, raw, &v31, &RenderRequest::fit(320, 240));
         }
     }
+    // process V50 (issue #7268): Blacks below 0 on a rendered source, after a tone map that keeps Contrast, on the
+    // same dark frame
+    let mut v50 = DevelopSettings { process: Process::V50.version(), ..DevelopSettings::default() };
+    (v50.light.blacks, v50.light.contrast, v50.light.whites) = (-60.0, 30.0, 45.0);
+    check("V50 Blacks -60 rendered", &dark, &SourceInfo::default(), &v50, &RenderRequest::fit(320, 240));
     // Apple ProRAW's profile tone curve in Lightroom's chain: per channel, hue-preserving
     let proraw = SourceInfo { proraw: Some(proraw_tone()), relative_wb: false, ..info.clone() };
     let mut lr = DevelopSettings { process: Process::V17.version(), ..s.clone() };
@@ -2351,13 +2356,14 @@ fn converted_negatives_with_headroom_match_cpu() {
     let info = SourceInfo::default();
     let req = RenderRequest::fit(320, 240);
     for (name, edit) in cases() {
-        for (exposure, whites) in [(0.0, 0.0), (-2.0, 0.0), (0.0, -100.0)] {
+        for (exposure, whites, blacks) in [(0.0, 0.0, 0.0), (-2.0, 0.0, 0.0), (0.0, -100.0, 0.0), (0.0, 0.0, -60.0)] {
             let mut s = DevelopSettings::default();
             edit(&mut s);
             s.negative.enabled = true;
             s.light.exposure += exposure;
             s.light.whites += whites;
-            check(&format!("converted negative, exposure {exposure}, whites {whites}, {name}"), &src, &info, &s, &req);
+            s.light.blacks += blacks;
+            check(&format!("converted negative, exposure {exposure}, whites {whites}, blacks {blacks}, {name}"), &src, &info, &s, &req);
         }
     }
 }
