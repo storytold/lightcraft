@@ -1220,7 +1220,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Channel Mixer Neutral",
             [],
             None,
-            "Params: {x, y} normalized image coords (0..1) of a spot that should be neutral (white or grey). Returns: {scaled: the factor (0..1] the new mixer was scaled down by to fit the ±200 % sliders, 1 when it fit; darker: the stops the photo came out darker by because of that scaling, log2(1/scaled), 0 when none; mixer: the new mixer as {red, green, blue} rows of {red, green, blue} percentages}. Notes: the mixer and switching the section on (when its eye was off) are one undo step; Exposure is never changed; the white balance is read as the render does (Color's eye off means its defaults); a mask's local temperature/tint is not modelled, as the mixer is global; the spot keeps the brightness it has with no mix (through Calibration, before its shadow tint), whatever mix the pick starts from, so picking the same spot again changes nothing; refused (bad params) when the spot or the mixer can't be made neutral",
+            "Params: {x, y} normalized image coords (0..1) of a spot that should be neutral (white or grey). Returns: {scaled: the factor (0..1] the new mixer was scaled down by to fit the ±200 % sliders, 1 when it fit; darker: the mixer's gain reduction from that scaling in stops, log2(1/scaled), 0 when none (not a promise of how the spot looks: a saturated spot past the display peak can still look brighter than before); mixer: the new mixer as {red, green, blue} rows of {red, green, blue} percentages}. Notes: the mixer and switching the section on (when its eye was off) are one undo step; Exposure is never changed; the white balance is read as the render does (Color's eye off means its defaults); a mask's local temperature/tint is not modelled, as the mixer is global; the spot keeps the brightness it has with no mix (through Calibration, before its shadow tint), whatever mix the pick starts from, so picking the same spot again changes nothing; refused (bad params) when the spot or the mixer can't be made neutral",
             has_active,
             |s, p| {
                 let (x, y) = (f64_req(p, "x", "develop.mixerNeutralPick")?, f64_req(p, "y", "develop.mixerNeutralPick")?);
@@ -1269,9 +1269,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 };
                 let (mixer, scaled) = lightcraft_pipeline::colorops::mixer_neutral(&current, c.map(f64::from), calib)
                     .map_err(|e| bad("develop.mixerNeutralPick", e))?;
-                // A mixer scaled down to fit the ±200 % sliders is a gain lost: the photo comes out
-                // darker by log2(1/scaled) stops, and the result says so (`darker`) for the picker's
-                // message. Exposure is left alone. Testers of the PR found that raising Exposure to
+                // A mixer scaled down to fit the ±200 % sliders is a gain lost: log2(1/scaled) stops, which
+                // the result gives (`darker`) for the picker's message (the spot itself can still look
+                // brighter: past the display peak a saturated colour is shown under its luminance).
+                // Exposure is left alone. Testers of the PR found that raising Exposure to
                 // make up for it piled up: the next pick can't tell the Exposure an earlier pick
                 // added from the photographer's own, so picking the same spot again, or after
                 // another mix, added the raise again each time.

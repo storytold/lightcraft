@@ -46,7 +46,7 @@ saved in a preset and undone, and previews and exports convert with the same num
      move it: the slider shows the number worked out from the measurement, half way between 5 stops and the
      range the film recorded (the green channel's density range over the preset's film contrast), from 3.5
      to 7. When the scan spans more density than film has (over 2.0, a hundred to one in light), the holder or a mask
-     was measured with the picture, and it is 3: crop to the frame and measure again. Resetting the slider makes it automatic again. Up to process V50 it is 3 until you move it.
+     was measured with the picture, and it is 3: crop to the frame and measure again. Resetting the slider makes it automatic again. Up to process V52 it is 3 until you move it.
    - **Color Separation**: the colour separation before the tone curve (the film model's pre-saturation, 1 … 5,
      3 for Standard). The slider is added to the film preset's own, as the Simple sliders are, so 0 keeps
      the preset: one step is 0.04 of the model's scale, so the range reaches 2 either way (4 in total). The model
@@ -147,7 +147,7 @@ profile the decoder can't use is read as sRGB as well. A floating-point file wit
 | `negative.brightness`, `.contrast`, `.temp`, `.tint`, `.saturation` | −50 … 50 | 0 | Simple |
 | `negative.highlights`, `.shadows`, `.whites`, `.blacks` | −50 … 50 | 0 | Advanced |
 | `negative.fade`, `.glow` | −100 … 100 | 0 | Advanced |
-| `negative.range` (Dynamic Range) | 1 … 10 stops | automatic (3 up to process V50) | Advanced |
+| `negative.range` (Dynamic Range) | 1 … 10 stops | automatic (3 up to process V52) | Advanced |
 | `negative.separation` (Color Separation) | −50 … 50 | 0 | Advanced |
 | `negative.highlightHue`, `.shadowHue`, `.midHue` | 0 … 360° | 0 | Advanced |
 | `negative.highlightAmount`, `.shadowAmount`, `.midAmount` | 0 … 100 | 0 | Advanced |
@@ -172,7 +172,7 @@ to the scan. Without a measurement the preset's typical mask colour stands in fo
 
 Tones the conversion puts above white are kept, up to 4 stops, from process V53 on. Lower **Exposure** or **Highlights** in
 Edit to bring them back. The render of the photo rolls them off into white, from 88 % of white in linear light; an HDR edit
-shows them brighter than SDR white instead. **Whites** in Edit acts after that roll-off. Up to V50 the conversion cuts them,
+shows them brighter than SDR white instead. **Whites** in Edit acts after that roll-off. Up to V52 the conversion cuts them,
 and only its own Exposure brings them back. **Update to Current Process** moves an older photo to the new conversion, which
 changes its look.
 
