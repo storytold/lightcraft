@@ -3,10 +3,10 @@
 //! A photo whose settings come out of the import with Convert Negative on and no measurement is measured as
 //! `develop.negative` measures a photo it switches on: on the preview-size scan, inside the photo's crop and orientation,
 //! with its own measurement border and balance choice. The scan is read in [`ImportJob::prepare`] (on the import's
-//! worker), with the settings the worker predicts for the file (and again for its import look, when the look converts a
-//! negative with other scan inputs); a file holds only the measurements and the inputs they were made with
-//! ([`ScanRead`]), never the pixels. [`commit_prepared`](super::commit_prepared) stores the measurement when
-//! the settings the photo ends with still have those inputs ([`store`]).
+//! worker), with the settings the worker predicts for the file (and for its import look, when the look converts a negative
+//! and the settings don't, or do with other scan inputs); a file holds only the measurements and the inputs they were made
+//! with ([`ScanRead`]), never the pixels. [`commit_prepared`](super::commit_prepared) stores a measurement in
+//! the settings and the import look the photo ends with that still have those inputs ([`store`]).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -63,16 +63,21 @@ pub(crate) struct ScanRead {
     decoded_with: Option<String>,
     found: Result<NegativeMeasurement, String>,
     /// The import look's own scan, when the look converts a negative with other inputs than the settings (another infrared
-    /// mode, say) and so can't take this measurement. A failed look scan leaves the look unmeasured, as it was.
+    /// mode, say) and so can't take this measurement. A failed look scan leaves the look unmeasured, as it was. (When
+    /// only the look needs a measurement, the whole read is the look's and this is `None`.)
     look: Option<Box<ScanRead>>,
 }
 
 impl ScanRead {
+    /// The settings' read, then the import look's own one.
+    fn reads(&self) -> impl Iterator<Item = &ScanRead> {
+        std::iter::once(self).chain(self.look.as_deref())
+    }
+
     /// The measurements this read made (the settings' and the import look's) that `usable` accepts, each with the inputs it
     /// was made with.
     fn measurements(&self, usable: impl Fn(&ScanRead) -> bool) -> Vec<(&ScanInputs, NegativeMeasurement)> {
-        let reads = std::iter::once(self).chain(self.look.as_deref());
-        reads.filter(|r| usable(r)).filter_map(|r| r.found.as_ref().ok().map(|m| (&r.inputs, *m))).collect()
+        self.reads().filter(|r| usable(r)).filter_map(|r| r.found.as_ref().ok().map(|m| (&r.inputs, *m))).collect()
     }
 
     /// Give `d` the measurement a `usable` scan of this read made, when `d` converts a negative without one and has the
@@ -108,21 +113,27 @@ pub(crate) fn needs_measuring(d: &DevelopSettings) -> bool {
     lightcraft_pipeline::negative::enabled(d) && d.negative.measured.is_none()
 }
 
-/// Store the measurement `read` made in the settings of the new photo `p` that convert a negative without one and have the
-/// inputs it was made with: its settings, its import look and its History steps (an Auto white balance is then worked
-/// out on the positive). `Some(reason)`: the settings convert the photo, and it has no measurement. A measurement made
-/// with a camera profile that the session no longer has (or has replaced) was made for other settings.
-pub(crate) fn store(s: &crate::Session, read: Option<ScanRead>, p: &mut Photo) -> Option<String> {
-    if p.is_video() || !needs_measuring(&p.develop) {
-        return None;
+/// Why a new photo has no measurement after [`store`].
+#[derive(Debug, Default)]
+pub(crate) struct Unmeasured {
+    /// Its settings convert it and have none.
+    pub(crate) settings: Option<String>,
+    /// The scan read for its import look, which has none, failed (a photo reset to that look is unmeasured).
+    pub(crate) look: Option<String>,
+}
+
+/// Store the measurements `read` made in the settings of the new photo `p` that convert a negative without one and have the
+/// inputs they were made with: its settings, its import look and its History steps (an Auto white balance is then worked
+/// out on the positive). Each takes its own, whether or not the others need one. A measurement made with a camera profile
+/// that the session no longer has (or has replaced) was made for other settings.
+pub(crate) fn store(s: &crate::Session, read: Option<ScanRead>, p: &mut Photo) -> Unmeasured {
+    if p.is_video() {
+        return Unmeasured::default();
     }
-    let read = match read {
-        Some(read) if read.inputs == ScanInputs::of(&p.develop) && read.is_current(s) => read,
+    let Some(read) = read else {
         // (no read: none was asked for, the worker predicted settings that don't convert)
-        Some(_) | None => return Some(CHANGED.into()),
+        return Unmeasured { settings: needs_measuring(&p.develop).then(|| CHANGED.into()), look: None };
     };
-    // (the look's own scan is stored even when the settings' failed: the look can be restored on its own)
-    // (a measurement made with a camera profile that the session no longer has was made for other settings)
     let found = read.measurements(|r| r.is_current(s));
     let put = |d: &mut Arc<DevelopSettings>| {
         if needs_measuring(d)
@@ -134,7 +145,14 @@ pub(crate) fn store(s: &crate::Session, read: Option<ScanRead>, p: &mut Photo) -
     put(&mut p.develop);
     p.import_look.iter_mut().for_each(put);
     p.history.iter_mut().for_each(|step| put(&mut step.settings));
-    read.found.as_ref().err().cloned()
+    let failed = |d: &DevelopSettings| {
+        let inputs = ScanInputs::of(d);
+        read.reads().find(|r| r.inputs == inputs && r.is_current(s)).and_then(|r| r.found.as_ref().err().cloned())
+    };
+    Unmeasured {
+        settings: needs_measuring(&p.develop).then(|| failed(&p.develop).unwrap_or_else(|| CHANGED.into())),
+        look: p.import_look.as_deref().filter(|l| needs_measuring(l)).and_then(failed),
+    }
 }
 
 /// Which new photos the import measures, and with which settings: taken from the session when the job is made.
@@ -235,7 +253,7 @@ impl ScanReader {
             i: usize,
             /// The scan to measure, with the profile it is decoded with.
             scan: Option<(SourceRef, Option<String>)>,
-            /// The import look's own scan, when it converts a negative with other scan inputs than the settings.
+            /// The import look's own scan, when it converts a negative and `scan` can't give it the measurement.
             look_scan: Option<(SourceRef, Option<String>)>,
             /// The thumbnail for Auto, and the import look's thumbnail when it uses a different decode.
             auto: Option<(SourceRef, Option<SourceRef>)>,
@@ -279,16 +297,16 @@ impl ScanReader {
                 (from, profile.map(|(id, _)| id))
             };
             let scan = needs_measuring(&p.develop).then(|| scan_of(&p.develop));
-            // (an import look that can't take the settings' measurement, with another infrared mode or profile, say, is
-            // measured on the scan decoded for it)
+            // (an import look that can't take the settings' measurement, because they need none (a sidecar states its own,
+            // say) or have another infrared mode or profile, is measured on the scan decoded for it)
             let look_scan = p
                 .import_look
                 .as_deref()
-                .filter(|l| scan.is_some() && needs_measuring(l) && ScanInputs::of(l) != ScanInputs::of(&p.develop))
+                .filter(|l| needs_measuring(l) && (scan.is_none() || ScanInputs::of(l) != ScanInputs::of(&p.develop)))
                 .map(scan_of);
             // (a duplicate's Auto white balance is not read)
             let auto = ready.and_then(|r| auto.ask(r).map(|from| (from, auto.ask_look(r))));
-            if scan.is_some() || auto.is_some() {
+            if scan.is_some() || look_scan.is_some() || auto.is_some() {
                 asked.push(Ask { i, scan, look_scan, auto, d: p.develop, look: p.import_look, on_the_way });
             }
         }
@@ -310,10 +328,12 @@ impl ScanReader {
                         let found = from.load_source().and_then(|src| crate::cmd::measure_read(&src.image, d, "library.import").map_err(|u| u.why));
                         ScanRead { inputs: ScanInputs::of(d), decoded_with: decoded_with.clone(), found, look: None }
                     };
-                    let scan = a.scan.as_ref().map(|from| {
-                        let look = a.look_scan.as_ref().zip(a.look.as_deref()).map(|(from, d)| Box::new(measure(from, d)));
-                        ScanRead { look, ..measure(from, &a.d) }
-                    });
+                    let settings = a.scan.as_ref().map(|from| measure(from, &a.d));
+                    let look = a.look_scan.as_ref().zip(a.look.as_deref()).map(|(from, d)| measure(from, d));
+                    let scan = match settings {
+                        Some(settings) => Some(ScanRead { look: look.map(Box::new), ..settings }),
+                        None => look,
+                    };
                     let auto_read = a.auto.as_ref().and_then(|(from, look_from)| match from.load_source() {
                         Ok(src) => {
                             // (the settings the commit will hold, each with the measurement `store` gives it: one Auto per
@@ -358,7 +378,7 @@ impl ScanReader {
                     },
                     None => {
                         cut = true;
-                        let what = if a.scan.is_some() { "measured" } else { "read" };
+                        let what = if a.scan.is_some() || a.look_scan.is_some() { "measured" } else { "read" };
                         if let Some(r) = super::job::cancel_file(items, a.i, &mut gone) {
                             log::info!("import: {} was not {what}: cancelled", r.stored);
                         }

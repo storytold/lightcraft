@@ -1960,8 +1960,8 @@ fn content_duplicate(
     let scan = file.scan.take();
     crate::import::start_from_file(s, look, &mut p, file, now, kept, &mut crate::import::OwnAuto::unread());
     // a negative is measured as a file import measures it; why not, when it isn't
-    let not_measured = crate::import::store_measurement(s, scan, &mut p);
-    (p, not_measured)
+    let unmeasured = crate::import::store_measurement(s, scan, &mut p);
+    (p, unmeasured.settings.or(unmeasured.look))
 }
 
 fn stage_existing(ops: &mut Vec<Op>, before: &Photo, p: &Photo, promoted: bool) {
@@ -2107,7 +2107,9 @@ impl LightroomApply {
         let mut imported = files.imported.len();
         let just_imported: HashSet<PhotoId> = files.imported.iter().copied().map(PhotoId).collect();
         let mut promoted = HashSet::new();
-        let mut not_measured: HashMap<PhotoId, String> = files.not_measured.iter().map(|n| (PhotoId(n.id), n.reason.clone())).collect();
+        // (a failed import look's reason is its untouched virtual copy's; the settings' own reason goes over it)
+        let looks = files.look_not_measured.iter().map(|(id, why)| (PhotoId(*id), why.clone()));
+        let mut not_measured: HashMap<PhotoId, String> = looks.chain(files.not_measured.iter().map(|n| (PhotoId(n.id), n.reason.clone()))).collect();
         let mut unmeasured = BTreeSet::new();
         let mut unmapped = BTreeMap::new();
         let mut preserved = HashSet::new();

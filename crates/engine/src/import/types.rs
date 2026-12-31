@@ -325,6 +325,10 @@ pub struct ImportReport {
     /// catalogue is still reported.
     #[serde(skip)]
     pub kept_own_profile_photos: std::collections::BTreeSet<u64>,
+    /// Imported photos (ids) whose import look was to be measured and could not be, and why: a catalogue import's
+    /// untouched virtual copy takes that look, and is then reported with this reason.
+    #[serde(skip)]
+    pub(crate) look_not_measured: std::collections::BTreeMap<u64, String>,
     /// The ids in [`Self::imported`] that are records browsed in Local and brought into the library, not new ones: a
     /// catalogue import counts the edits they already had as kept.
     #[serde(skip)]
