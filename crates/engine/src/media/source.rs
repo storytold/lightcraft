@@ -1,6 +1,9 @@
 use super::{Arc, DcpProfile, Deserialize, DevelopSettings, MediaKind, Photo, Rgb32f, Rgba8, Serialize, SourceInfo};
+use lightcraft_pipeline::RenderRequest;
+use lightcraft_raster::resample;
 
 /// Bump when the pipeline's output changes, to invalidate cached thumbnails.
+/// 108: a thumbnail drawn from a Smart Preview or a built preview is as sharp as one from the original (#7424).
 /// 107: the crop tool's uncropped view anchors the post-crop vignette to the export crop (#3621).
 /// 106: RX1RM3 raw baseline exposure and downsized YCbCr white balance change the render.
 /// 105: transparent files fitted at decode keep alpha-weighted colour, and transparent PSDs lose their white matte (#2976).
@@ -26,7 +29,7 @@ use super::{Arc, DcpProfile, Deserialize, DevelopSettings, MediaKind, Photo, Rgb
 /// 86: pushed shadows keep the camera profile's colour and tone (#2092).
 /// 85: raw decoding keeps negative channels (#2278).
 /// 84: full-size raw demosaic runs on the white-balanced mosaic with a clip mask (#1328).
-pub const RENDER_CACHE_VERSION: u64 = 107;
+pub const RENDER_CACHE_VERSION: u64 = 108;
 
 /// Thumbnails render at one of these long edges (so window/cell size changes reuse the cache).
 pub const THUMB_SIZES: [usize; 4] = [128, 256, 384, 512];
@@ -113,7 +116,11 @@ impl SourceLevel {
 /// doesn't pick a source too small for the frame it renders. Its rect is in the photo as shown
 /// (turned by its orientation), so it is measured with the turned size.
 pub(super) fn source_edge_needed(p: &Photo, settings: &DevelopSettings, apply_crop: bool, out_long: usize) -> usize {
-    let (w, h) = (f64::from(p.width.max(1)), f64::from(p.height.max(1)));
+    edge_needed((f64::from(p.width.max(1)), f64::from(p.height.max(1))), settings, apply_crop, out_long)
+}
+
+/// [`source_edge_needed`] of a picture `w` by `h`.
+fn edge_needed((w, h): (f64, f64), settings: &DevelopSettings, apply_crop: bool, out_long: usize) -> usize {
     let (ow, oh) = if settings.orientation.swaps_axes() { (h, w) } else { (w, h) };
     let r = settings.crop.geometry.bounded(ow, oh).rect;
     let shown = if apply_crop { (r.width() * ow).max(r.height() * oh) } else { w.max(h) };
@@ -122,6 +129,37 @@ pub(super) fn source_edge_needed(p: &Photo, settings: &DevelopSettings, apply_cr
     }
     let needed = out_long as f64 * w.max(h) / shown;
     if needed.is_finite() { needed.min(usize::MAX as f64 / 2.0) as usize } else { out_long }
+}
+
+/// A picture fitted to `max_edge`, as a decoder fits an original.
+fn fitted(image: &Rgb32f, max_edge: usize) -> Arc<Rgb32f> {
+    // Lanczos, not a box average: a box at 2-3:1 halves the contrast of detail near
+    // the output's resolution limit and aliases what is finer
+    Arc::new(resample::fit(image, max_edge, max_edge, resample::Filter::Lanczos3))
+}
+
+/// `info` with its transparency fitted as [`fitted`] made `image`.
+fn with_fitted_alpha(info: SourceInfo, image: &Rgb32f) -> SourceInfo {
+    let alpha = info.alpha.as_ref().map(|a| Arc::new(resample::resize(a, image.width, image.height, resample::Filter::Lanczos3)));
+    SourceInfo { alpha, ..info }
+}
+
+/// The pixels a thumbnail is rendered from: a source larger than the thumbnail and its crop need (a Smart Preview, a
+/// built preview) is fitted first, since the render shrinks more softly than a decoder does.
+pub(super) fn thumbnail_source(
+    image: &Arc<Rgb32f>,
+    info: SourceInfo,
+    settings: &DevelopSettings,
+    request: &RenderRequest,
+) -> (Arc<Rgb32f>, SourceInfo) {
+    let out_long = request.max_w.max(request.max_h).max(SourceLevel::Thumb.max_edge());
+    let edge = edge_needed((image.width as f64, image.height as f64), settings, request.apply_crop, out_long);
+    if image.width.max(image.height) <= edge {
+        return (image.clone(), info);
+    }
+    let image = fitted(image, edge);
+    let info = with_fitted_alpha(info, &image);
+    (image, info)
 }
 
 /// How a raw file is decoded for a photo.
@@ -424,18 +462,9 @@ impl SourceRef {
                 if from.image.width.max(from.image.height) <= *max_edge {
                     return Ok((**from).clone());
                 }
-                // Lanczos, not a box average: a box at 2-3:1 halves the contrast of detail near
-                // the output's resolution limit and aliases what is finer
-                let image = lightcraft_raster::resample::fit(&from.image, *max_edge, *max_edge, lightcraft_raster::resample::Filter::Lanczos3);
-                // the transparency is fitted with the pixels (the same size and filter)
-                let info = from.info.clone().map(|i| SourceInfo {
-                    alpha: i.alpha.as_ref().map(|a| {
-                        let a = lightcraft_raster::resample::resize(a, image.width, image.height, lightcraft_raster::resample::Filter::Lanczos3);
-                        Arc::new(a)
-                    }),
-                    ..i
-                });
-                return Ok(DecodedSource { image: Arc::new(image), denoised: None, info, ..(**from).clone() });
+                let image = fitted(&from.image, *max_edge);
+                let info = from.info.clone().map(|i| with_fitted_alpha(i, &image));
+                return Ok(DecodedSource { image, denoised: None, info, ..(**from).clone() });
             }
             SourceRef::Demo { scene, max_edge } => crate::demo::scene_pixels(scene, *max_edge)?,
             SourceRef::File { path, max_edge, loader, fallback, denoise, camera_profile, outliers, infrared, lens, reduced } => {
