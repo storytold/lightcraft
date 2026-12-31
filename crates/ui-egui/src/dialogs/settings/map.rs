@@ -154,8 +154,7 @@ pub(super) fn map_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     row(ui, t, crate::i18n::tr("Max zoom"), |ui| {
         let r = field(ui, crate::text_field::TextField::singleline("field:mapMaxZoom", &mut d.max_zoom).hint("18").width(60.0));
         apply |= matches!(r.ending, Some(crate::text_field::Ending::Return));
-        let b = ui.add_enabled(!d.template.trim().is_empty(), egui::Button::new(crate::i18n::tr("Apply")));
-        register(ui, "button:mapCustomApply", b.rect);
+        let b = ui.add_enabled_ui(!d.template.trim().is_empty(), |ui| crate::widgets::text_button(ui, "mapCustomApply", "Apply", false)).inner;
         apply |= b.clicked();
     });
     if apply && !d.template.trim().is_empty() {
@@ -205,8 +204,7 @@ pub(super) fn map_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         };
         let r = ui.label(text);
         register(ui, "settings:mapCacheSize", r.rect);
-        let b = ui.add_enabled(tiles > 0, egui::Button::new(crate::i18n::tr("Delete Cached Tiles")));
-        register(ui, "button:mapClearCache", b.rect);
+        let b = ui.add_enabled_ui(tiles > 0, |ui| crate::widgets::text_button(ui, "mapClearCache", "Delete Cached Tiles", false)).inner;
         if b.clicked() {
             if let Err(e) = app.run("map.clearCache", json!({})) {
                 app.toast(ui.ctx(), e);
@@ -261,11 +259,9 @@ fn esri_key(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
                 .width(260.0),
         );
         apply |= matches!(shown.ending, Some(crate::text_field::Ending::Return));
-        let b = ui.add_enabled(!draft.trim().is_empty(), egui::Button::new(crate::i18n::tr("Apply")));
-        register(ui, "button:esriKeyApply", b.rect);
+        let b = ui.add_enabled_ui(!draft.trim().is_empty(), |ui| crate::widgets::text_button(ui, "esriKeyApply", "Apply", false)).inner;
         apply |= b.clicked();
-        let c = ui.add_enabled(set, egui::Button::new(crate::i18n::tr("Remove Key")));
-        register(ui, "button:esriKeyClear", c.rect);
+        let c = ui.add_enabled_ui(set, |ui| crate::widgets::text_button(ui, "esriKeyClear", "Remove Key", false)).inner;
         if c.clicked() {
             if let Err(e) = app.run("map.setEsriKey", json!({"key": ""})) {
                 app.toast(ui.ctx(), e);
