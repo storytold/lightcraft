@@ -133,7 +133,7 @@ fn wheel_pick_with_an_eye_off_samples_as_if_that_wheel_were_neutral() {
 
 #[test]
 fn wheel_pick_ignores_all_grading_and_repeating_it_adds_no_undo_step() {
-    for process in [Process::V17, Process::V18] {
+    for process in [Process::V17, Process::V19, Process::V22] {
         let mut s = tinted();
         s.execute("develop.merge", &json!({"settings": {"process": process.version().0}})).unwrap();
         s.execute("develop.set", &json!({"values": {"grading.global.hue": 120, "grading.global.sat": 95, "grading.global.lum": -30}})).unwrap();

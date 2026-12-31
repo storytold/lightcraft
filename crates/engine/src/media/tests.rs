@@ -1116,6 +1116,56 @@ fn one_to_one_window_pixels_are_export_pixels() {
     }
 }
 
+/// Fine detail stays in a thumbnail drawn from a Smart Preview or a built preview, as in one cut from the original.
+#[test]
+fn a_thumbnail_from_a_smart_or_built_preview_is_as_sharp_as_the_originals() {
+    let dir = std::env::temp_dir().join(format!("lc-sharp-thumbs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let p = Photo::new(PhotoId(1), Source::File { path: "/nowhere/a.JPG".into() }, "a.JPG", "JPEG", 2560, 320, "");
+    let stripes = Rgb32f::from_fn(2560, 320, |x, _| [if x / 12 % 2 == 0 { 0.7 } else { 0.05 }; 3]);
+    let proxy = crate::smart::sharded_file_path(&dir, &p);
+    std::fs::create_dir_all(proxy.parent().unwrap()).unwrap();
+    std::fs::write(&proxy, crate::smart::encode(&stripes, None).unwrap()).unwrap();
+    let session = |found: bool| {
+        let mut s = crate::Session::new();
+        s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(p.clone()) }).unwrap();
+        s.media.smart_dir = Some(dir.clone());
+        s.media.availability.set_probe(Arc::new(move |_: &str| found));
+        s
+    };
+    let contrast = |s: &mut crate::Session| {
+        let r = s.thumb_job(p.id, 512).unwrap().run();
+        let img = r.rendered.unwrap().image;
+        assert_eq!(img.width, 512);
+        let row: Vec<f64> = (32..480).map(|x| f64::from(img.data[img.height / 2 * img.width + x][1])).collect();
+        let mean = row.iter().sum::<f64>() / row.len() as f64;
+        (row.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / row.len() as f64).sqrt()
+    };
+    let mut online = session(true);
+    online.media.insert(p.id, SourceLevel::Preview, Arc::new(stripes.clone()));
+    let sharp = contrast(&mut online) * 0.95;
+
+    let mut offline = session(false);
+    assert!(matches!(offline.thumb_job(p.id, 512).unwrap().source, SourceRef::Smart { .. }));
+    assert!(contrast(&mut offline) > sharp, "known to be offline");
+
+    let mut unreadable = session(true);
+    assert!(matches!(unreadable.thumb_job(p.id, 512).unwrap().source, SourceRef::File { .. }));
+    assert!(contrast(&mut unreadable) > sharp, "found offline while it is read");
+
+    let mut built = session(false);
+    let jobs = crate::cmd::previews::jobs_for(&mut built, p.id, Some(2048));
+    assert!(crate::cmd::previews::run_photo(jobs, false));
+    assert!(contrast(&mut built) > sharp, "built with the view's preview");
+
+    let mut cropped = session(false);
+    let mut quarter = (*cropped.develop_of(p.id).unwrap()).clone();
+    quarter.crop.geometry.rect = lightcraft_geom::Rect::new(0.0, 0.0, 0.25, 1.0);
+    cropped.set_develop(p.id, quarter, "Crop").unwrap();
+    assert!(contrast(&mut cropped) > sharp, "a tight crop keeps the preview's own pixels");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// The thumbnail of a photo whose preview-level source is decoded is cut from it: the file (here
 /// one nothing can decode) is not read again.
 #[test]

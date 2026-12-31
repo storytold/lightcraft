@@ -308,10 +308,16 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     let holders = std::cell::OnceCell::new();
     let copies_by_original = std::cell::OnceCell::new();
     let mut skipped = Vec::new();
+    // Keep the command's original pairs intact for automation clients; the UI needs the kind separately.
+    let mut skipped_kinds = serde_json::Map::new();
+    let mut skip = |id: u64, reason: String, kind: &str| {
+        skipped.push(json!([id, reason]));
+        skipped_kinds.insert(id.to_string(), json!(kind));
+    };
     for id in ids {
         let Some(ph) = s.catalog.photo(id).cloned() else { continue };
         let Source::File { path } = &ph.source else {
-            skipped.push(json!([id.0, "not a file", "not a file"]));
+            skip(id.0, "not a file".into(), "not a file");
             continue;
         };
         if ph.kind != MediaKind::Raw || ph.format.eq_ignore_ascii_case("DNG") || ph.copy_of.is_some() {
@@ -322,7 +328,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
             } else {
                 "already a DNG"
             };
-            skipped.push(json!([id.0, why, why]));
+            skip(id.0, why.into(), why);
             continue;
         }
         let copies = copies_by_original.get_or_init(|| {
@@ -339,24 +345,20 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
         let group = converted_source_group(&ph, copies.get(&id).map_or(&[], Vec::as_slice));
         if let Some(p) = group.clone().find(|p| crate::media::uses_infrared(p, &p.develop)) {
             let name = p.copy_name.as_deref().unwrap_or(&p.file_name);
-            skipped.push(json!([
+            skip(
                 id.0,
                 format!(
                     "DNG cannot preserve the Infrared camera look on {name} (photo {}). Keep the original raw to retain the look, or turn off Infrared camera look before converting.",
                     p.id.0
                 ),
-                "infrared"
-            ]));
+                "infrared",
+            );
             continue;
         }
         // a measured look renders from the camera's own raw only: converted, the photo (or a virtual copy, which follows
         // it) would lose the look without a word
         if let Some(look) = group.clone().find_map(|p| crate::camera_looks::find(&p.develop.profile.id)) {
-            skipped.push(json!([
-                id.0,
-                format!("the profile “{}” doesn't render on a DNG: choose another profile first", look.name),
-                "measured look"
-            ]));
+            skip(id.0, format!("the profile “{}” doesn't render on a DNG: choose another profile first", look.name), "measured look");
             continue;
         }
         // (refused below, once the decoded raw says whether its camera has an offset)
@@ -395,11 +397,11 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                 let out_ref = DngRef::new(&out);
                 // another photo uses it already
                 if reused && held_in_library(&out_ref) {
-                    skipped.push(json!([id.0, format!("its DNG {file_name} is already in the library"), "DNG in library"]));
+                    skip(id.0, format!("its DNG {file_name} is already in the library"), "DNG in library");
                     continue;
                 }
                 if reused && held_in_batch(&out_ref) {
-                    skipped.push(json!([id.0, format!("its DNG {file_name} is already taken by another photo in this batch"), "DNG in batch"]));
+                    skip(id.0, format!("its DNG {file_name} is already taken by another photo in this batch"), "DNG in batch");
                     continue;
                 }
                 // A record of only having browsed the DNG (Local) gives way to the photo that comes to its file, in
@@ -414,17 +416,17 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                         .collect();
                     let local = s.catalog.local_records_of(&browsed);
                     if !local.kept.is_empty() {
-                        skipped.push(json!([
+                        skip(
                             id.0,
                             format!("its DNG {file_name} was rated, edited or put in an album while browsing it in Local: it was not taken"),
-                            "DNG in Local"
-                        ]));
+                            "DNG in Local",
+                        );
                         continue;
                     }
                     ops.extend(local.untouched.into_iter().map(|id| Op::RemovePhoto { id }));
                 }
                 let Some(output_hash) = info.content_hash.clone() else {
-                    skipped.push(json!([id.0, format!("its DNG {file_name} could not be verified"), "DNG not verified"]));
+                    skip(id.0, format!("its DNG {file_name} could not be verified"), "DNG not verified");
                     continue;
                 };
                 let output = crate::import::CopyOutput::new(file, Some(&output_hash), &out);
@@ -449,7 +451,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
             }
             Err(e) => {
                 let kind = if offset.is_some_and(|why| why == e) { "exposure offset".to_string() } else { e.replace(path.as_str(), "") };
-                skipped.push(json!([id.0, e, kind]));
+                skip(id.0, e, &kind);
             }
         }
     }
@@ -467,7 +469,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
         .collect();
     for (plan, stamp) in batch.iter_mut().zip(stamps) {
         let Some(output_stamp) = stamp.filter(|stamp| crate::import::copy_path_stamp(&plan.dng.path) == Some(*stamp)) else {
-            skipped.push(json!([plan.id.0, format!("{} changed before conversion could be committed", plan.dng.path), "DNG changed"]));
+            skip(plan.id.0, format!("{} changed before conversion could be committed", plan.dng.path), "DNG changed");
             continue;
         };
         for op in &plan.ops {
@@ -507,6 +509,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     }
     result["converted"] = Value::Array(converted);
     result["skipped"] = Value::Array(skipped);
+    result["skippedKinds"] = Value::Object(skipped_kinds);
     Ok(result)
 }
 
@@ -608,7 +611,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Convert to DNG",
         ["Photo"],
         None,
-        "{ids?} — write each raw photo as a lossless DNG next to it (settings embedded) and relink the photo to it; originals are kept. A DNG next to it that holds the same raw data and sensor/colour tags is reused instead of writing another (`reused`); a reused DNG keeps the settings it was written with, which may be older than the library's, and Local browse records of it that hold nothing of the person's are removed. Skip a photo if another photo (including a deleted one) already uses its DNG, or if the photo or a virtual copy sharing its source uses the Infrared camera look, a measured look or an exposure offset a DNG would lose. → {converted: [{id, path, original, reused}], skipped: [[id, reason, kind]] (`kind` is the same for every photo skipped for the same reason), warnings?: [[id, message]]}",
+        "{ids?} — write each raw photo as a lossless DNG next to it (settings embedded) and relink the photo to it; originals are kept. A DNG next to it that holds the same raw data and sensor/colour tags is reused instead of writing another (`reused`); a reused DNG keeps the settings it was written with, which may be older than the library's, and Local browse records of it that hold nothing of the person's are removed. Skip a photo if another photo (including a deleted one) already uses its DNG, or if the photo or a virtual copy sharing its source uses the Infrared camera look, a measured look or an exposure offset a DNG would lose. → {converted: [{id, path, original, reused}], skipped: [[id, reason]], skippedKinds: {id: kind} (keys are photo IDs as strings; `kind` is the same for every photo skipped for the same reason), warnings?: [[id, message]]}",
         has_selection,
         convert
     )]
