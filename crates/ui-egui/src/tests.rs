@@ -48,6 +48,7 @@ mod edit_layout;
 mod empty_library;
 mod error_kinds;
 mod export_dropdowns;
+mod export_size;
 mod filmstrip;
 mod filmstrip_drag;
 mod filmstrip_height;

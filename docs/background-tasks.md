@@ -47,7 +47,8 @@ guard.detail(&file_name);
   `Clone + Send`).
 - **`kind`** is a stable camelCase id that agents filter by (`export`, `import`, `scan`, `sync`, `previews`,
   `download`, `faces`, `cache`, `focus`, `saveMetadata`, `readMetadata`…). **`label`** is a short English name in sentence case ("Building previews"). The stack shows it
-  through `tr`, so add the English name only: its translations are added in storytold/craft-i18n.
+  through `tr`, so add the English name only: its translations are added in storytold/craft-i18n. Also add it to
+  `app_messages` in `crates/ui-egui/src/i18n/tests.rs`, or the translation gaps report misses it until a catalog has it.
 - **Progress:** `progress(done, total)`. A `total` of 0 means the amount of work isn't known yet, and the bar sweeps.
   `set_unit(Unit::Bytes)` makes the count read "12 of 340 MB"; `Unit::Percent` reads "40 %". The default `Unit::Count`
   reads "3 of 25".

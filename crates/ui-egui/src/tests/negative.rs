@@ -202,7 +202,7 @@ fn without_a_photo_the_menu_entry_is_an_error() {
     assert_ne!(h.app.ui.right, RightPanel::Negative);
 }
 
-/// Advanced has a Measure menu (Simple does not): choosing Scene Color stores the choice and
+/// Advanced has a Measure menu (Simple does not): choosing Neutral stores the choice and
 /// measures again, and the menu is named by its label with the choice as its value.
 #[test]
 fn the_measure_menu_chooses_how_the_measurement_balances_colour() {
@@ -212,14 +212,14 @@ fn the_measure_menu_chooses_how_the_measurement_balances_colour() {
     assert!(!h.app.widgets.iter().any(|(w, _)| w == "dropdown:negative-balance"), "Simple has no Measure menu");
     click(&mut h, "button:negativeMode-advanced");
     let before = negative(&h);
-    assert!(before.measure_neutral);
-    click(&mut h, "dropdown:negative-balance");
-    click(&mut h, "negative-balance:scene");
-    let n = negative(&h);
-    assert!(!n.measure_neutral, "{n:?}");
-    assert!(n.measured.is_some() && n.measured != before.measured, "the choice measured the scan again");
+    assert!(!before.measure_neutral);
     click(&mut h, "dropdown:negative-balance");
     click(&mut h, "negative-balance:neutral");
+    let n = negative(&h);
+    assert!(n.measure_neutral, "{n:?}");
+    assert!(n.measured.is_some() && n.measured != before.measured, "the choice measured the scan again");
+    click(&mut h, "dropdown:negative-balance");
+    click(&mut h, "negative-balance:scene");
     assert_eq!(negative(&h), before);
 }
 
@@ -277,6 +277,47 @@ fn the_advanced_panel_has_the_toning_sliders_and_the_border_measures_again() {
     h.request("engine.execute", json!({"command": "edit.undo", "params": {}}), T);
     h.settle(SETTLE);
     assert_eq!(negative(&h), before, "one undo step");
+}
+
+/// The Dynamic Range slider shows the automatic number to the hundredth it can be typed in, an edit sets the range,
+/// and a double click makes it automatic again, also from a range set to the automatic number itself.
+#[test]
+fn the_dynamic_range_slider_tells_a_reset_from_a_number() {
+    // (tall enough to show the whole panel)
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1400.0, 2400.0], 1.0);
+    h.request("ui.menu.invoke", json!({"command": "photo.convertNegative"}), T);
+    h.settle(SETTLE);
+    click(&mut h, "button:negativeMode-advanced");
+    let stated = |h: &Headless| negative(h).stated_range();
+    let id = h.app.session.active().unwrap();
+    let automatic = lightcraft_pipeline::negative::dynamic_range(&h.app.session.develop_of(id).unwrap());
+    let spec = lightcraft_develop::controls::find("negative.range").unwrap();
+    let text = crate::widgets::shown_value(spec, automatic);
+    assert!((crate::widgets::typed_value(spec, &text).unwrap() - automatic).abs() < 1e-9, "{text} stands for {automatic}");
+    assert_eq!(stated(&h), None);
+    let slider = "slider:negative.range";
+    let r = h.request("ui.dragWidget", json!({"id": slider, "fx": 0.5, "fy": 0.5, "dx": 40.0, "dy": 0.0, "steps": 6}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert!(stated(&h).is_some(), "a drag sets it");
+    // the automatic number typed is a number, and a double click on the name resets it though the number stays
+    let ask = |h: &mut Headless, method: &str, params: serde_json::Value| {
+        let r = h.request(method, params, T);
+        assert_eq!(r["ok"], true, "{method}: {r}");
+        h.settle(SETTLE);
+    };
+    for typed in [automatic, 3.0, 5.53] {
+        // (from another number: typing the one shown changes nothing)
+        ask(&mut h, "engine.execute", json!({"command": "develop.set", "params": {"control": "negative.range", "value": 4}}));
+        ask(&mut h, "ui.clickWidget", json!({"id": "sliderValue:negative.range"}));
+        ask(&mut h, "ui.key", json!({"key": "A", "cmd": true}));
+        ask(&mut h, "ui.text", json!({"text": crate::widgets::shown_value(spec, typed)}));
+        ask(&mut h, "ui.key", json!({"key": "Enter"}));
+        assert_eq!(stated(&h), Some(typed));
+        ask(&mut h, "ui.clickWidget", json!({"id": "sliderLabel:negative.range", "count": 2, "fx": 0.1}));
+        assert_eq!(stated(&h), None, "a double click resets a range of {typed}");
+    }
 }
 
 /// Full-screen preview draws no panels: the command leaves it, so the panel it opens is shown.
@@ -822,4 +863,40 @@ fn wait_runs_the_negative_commands_in_place() {
     let r = app.run("develop.negativeRoll", json!({"wait": true})).unwrap();
     assert!(r.get("pending").is_none() && r["measured"].as_array().is_some_and(|p| p.len() == 3), "{r}");
     assert!(job_rows(&app).is_empty() && app.tasks.is_empty());
+}
+
+/// Only a converted photo has the line about Edit and, in Edit, the way back to the conversion.
+/// Activated by keyboard, that button moves the focus to the conversion's checkbox.
+#[test]
+fn a_converted_photo_leads_back_from_edit() {
+    let mut h = demo();
+    let has = |h: &Headless, id: &str| h.app.widgets.iter().any(|(w, _)| w == id);
+    h.request("ui.menu.invoke", json!({"command": "view.detail"}), T);
+    h.settle(SETTLE);
+    assert!(!has(&h, "button:negative-settings"), "an ordinary photo's Edit panel is as before");
+
+    h.request("ui.menu.invoke", json!({"command": "photo.convertNegative"}), T);
+    h.settle(SETTLE);
+    assert!(has(&h, "negativeNote"));
+    click(&mut h, "button:negative-done");
+    let hit = h.app.widget_hits.iter().find(|(w, _)| w == "button:negative-settings").expect("the button").1.id;
+    let ctx = h.view.ctx.clone();
+    for _ in 0..200 {
+        if craft::ui::runtime::focus::focused_rec(&ctx).is_some_and(|rec| rec.stop.id == hit) {
+            break;
+        }
+        h.request("ui.key", json!({"key": "Tab"}), T);
+        h.settle(SETTLE);
+    }
+    h.request("ui.key", json!({"key": "Enter"}), T);
+    h.settle(SETTLE);
+    assert_eq!(h.app.ui.right, RightPanel::Negative);
+    let focus = ctx.memory(|m| m.focused()).expect("something has the focus");
+    let focus = ctx.read_response(focus).expect("it is drawn").rect.center();
+    assert!(h.app.widgets.iter().any(|(w, r)| w == "check:negativeOn" && r.contains(focus)), "the checkbox has it");
+
+    click(&mut h, "check:negativeOn");
+    assert!(!has(&h, "negativeNote"));
+    click(&mut h, "button:negative-done");
+    assert!(!has(&h, "button:negative-settings"));
 }

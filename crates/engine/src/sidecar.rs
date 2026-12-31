@@ -164,7 +164,8 @@ fn xmp_cases(p: PathBuf) -> [PathBuf; 3] {
 
 /// A photo's packet as [`Session::read_sidecar_packet`] read it, to be merged by [`Session::sidecar_packet_op`].
 pub(crate) struct PacketRead {
-    packet: String,
+    /// Its text, for parsing it again for a reloaded photo; `None` once that is ruled out ([`Self::drop_spent_text`]).
+    packet: Option<String>,
     from: PathBuf,
     orig: String,
     /// The packet parsed for the photo as it was read, with the file's orientation where the regions need it
@@ -184,6 +185,25 @@ impl PacketRead {
     pub(crate) fn needs_frame(&self) -> bool {
         self.first.needs_frame()
     }
+
+    /// Let go of the XMP text the read no longer needs: the file's embedded packet in `probe`, which
+    /// [`Session::sidecar_packet_op`] never reads, and the packet's own unless `probe` found another file than `photo`
+    /// has, which reloads it ([`Session::sidecar_op_reloading`]). For a caller that keeps many reads: a padded packet
+    /// can take a megabyte.
+    pub(crate) fn drop_spent_text(&mut self, photo: &Photo, probe: &mut OriginalProbe) {
+        for info in [&mut probe.full, &mut probe.frame].into_iter().flatten() {
+            info.xmp = None;
+        }
+        if probe.full.as_ref().is_none_or(|info| !content_changed(photo, info)) {
+            self.packet = None;
+        }
+    }
+
+    /// Whether it still has the packet's text.
+    #[cfg(test)]
+    pub(crate) fn has_text(&self) -> bool {
+        self.packet.is_some()
+    }
 }
 
 /// What a probe of a photo's original found, to place a sidecar's crop or saved Upright by. Neither: there is
@@ -197,6 +217,12 @@ pub(crate) struct OriginalProbe {
 }
 
 impl OriginalProbe {
+    /// Whether it still has the file's embedded XMP text.
+    #[cfg(test)]
+    pub(crate) fn has_text(&self) -> bool {
+        [&self.full, &self.frame].into_iter().flatten().any(|info| info.xmp.is_some())
+    }
+
     /// The whole file at `path`, read and hashed through `full` (nothing without one, or when it can't be read): what an
     /// explicit reread looks at, whether or not the packet has a crop, since the file may have changed.
     pub(crate) fn whole(path: &str, full: Option<&crate::media::FileProbe>) -> Self {
@@ -1672,7 +1698,7 @@ pub(crate) fn acquire_packet(
     let Some(orig) = file_path(p) else { return Ok(None) };
     let Some((packet, from)) = read_packet(orig, p.kind, lookup)? else { return Ok(None) };
     let first = parse_packet(p, &packet, &from, orig, region_frame)?.with_file_orientation(orig);
-    Ok(Some(PacketRead { packet, from, orig: orig.to_string(), first, region_frame }))
+    Ok(Some(PacketRead { packet: Some(packet), from, orig: orig.to_string(), first, region_frame }))
 }
 
 /// `packet` (from `from`) parsed for `photo`, whose original is `orig`.
@@ -2289,7 +2315,8 @@ impl Session {
             // (the packet is parsed again for the reloaded photo; the orientation the file states was read with the
             // packet, and stays what it was)
             let mut sc = if changed {
-                parse_packet(base, &packet, &from, &orig, region_frame).map_err(EngineError::Other)?.with_orientation_of(&first)
+                let packet = packet.as_deref().ok_or_else(|| EngineError::Other(format!("{orig}: the file changed: read it again")))?;
+                parse_packet(base, packet, &from, &orig, region_frame).map_err(EngineError::Other)?.with_orientation_of(&first)
             } else {
                 first
             };

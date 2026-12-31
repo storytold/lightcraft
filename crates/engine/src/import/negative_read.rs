@@ -216,6 +216,14 @@ impl ScanReader {
         crate::media::uses_infrared(&p, &p.develop) || crate::media::uses_infrared(&p, &p.import_defaults())
     }
 
+    /// Whether the settings or the import look (Before) of the new photo of this file use the exposure offset its camera's own
+    /// files get with an imported camera profile, if the camera has one.
+    pub(super) fn uses_camera_offset(&self, path: &str, info: &ProbeInfo, sidecar: Option<&SidecarData>) -> bool {
+        let (p, _) = self.predicted(path, info, sidecar);
+        let profile = |id: &str| self.profiles.get(id).map(|(_, dcp)| dcp.clone());
+        [&*p.develop, &p.import_defaults()].into_iter().any(|d| crate::cmd::convert::uses_camera_offset(d, profile))
+    }
+
     /// Measure the scan of every ready file in `items` whose settings will convert a negative without a measurement, a few
     /// at a time: a scan is decoded, measured and dropped before the next one is started. A file that can't be read, or
     /// whose frame has no tonal range, gets the reason instead of a measurement (it imports converted).

@@ -6,7 +6,7 @@ use lightcraft_develop::{
     RedEye, Spot, SpotMode,
 };
 use lightcraft_geom::Point;
-use lightcraft_pipeline::Covered;
+use lightcraft_pipeline::{ColorRangePicker, Covered};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, bad, bool_or, cmd, f64_or, f64_req, has_active, index_req, ok, point, str_param};
@@ -602,24 +602,17 @@ pub fn specs() -> Vec<CommandSpec> {
                 let src = s.source_now(id, crate::media::SourceLevel::Thumb).map_err(|e| bad(c, e))?;
                 let info = s.source_info(id);
                 let req = lightcraft_pipeline::RenderRequest::fit(384, 384);
+                let picker = ColorRangePicker::new(&src, &info, &d, &req, Some(mid));
                 // (what an area left out: `specks` too small to keep, `capped` for want of room)
                 let (new, specks, capped) = match corner {
                     None => {
-                        let one = lightcraft_pipeline::color_range_sample(&src, &info, &d, &req, at)
-                            .ok_or_else(|| bad(c, "the point is outside the photo"))?;
+                        let one = picker.point(at).ok_or_else(|| bad(c, "the point is outside the photo"))?;
                         (vec![one], false, false)
                     }
                     Some(to) => {
-                        let area = lightcraft_pipeline::color_range_sample_area(
-                            &src,
-                            &info,
-                            &d,
-                            &req,
-                            [at, to],
-                            Covered { colors: near, refine: *refine },
-                            MAX_AREA_SAMPLES.min(room),
-                        )
-                        .ok_or_else(|| bad(c, "the area is outside the photo"))?;
+                        let area = picker
+                            .area([at, to], Covered { colors: near, refine: *refine }, MAX_AREA_SAMPLES.min(room))
+                            .ok_or_else(|| bad(c, "the area is outside the photo"))?;
                         (area.colors, area.specks, area.capped)
                     }
                 };

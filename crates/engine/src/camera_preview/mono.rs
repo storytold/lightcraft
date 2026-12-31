@@ -2,10 +2,10 @@ use super::colour::file_local_look;
 use super::look_fit::{look_proxies, with_dro_off_tone, without_clipped};
 use super::pairs::{
     EDGE_CONTRAST, FitPolicy, MIN_IMPROVEMENT, PARTIAL_MIN_RANK_CORRELATION, Pairs, collect_pairs, displayed, fit_tone_with_shadows, local_contrast,
-    luma, rank_correlation_ties,
+    luma, mostly_shown, rank_correlation_ties,
 };
 use super::proxy::LensGeometry;
-use super::tone::{FitContext, ToneFit, fit_tone, highlights, highlights_hold};
+use super::tone::{FitContext, ToneFit, fit_tone, highlights, highlights_hold, keeps, keeps_highlights};
 use super::{CameraLook, CameraTransform, HsvTable, Mat3, RawImage, Rgb32f, ToneMap, luminance_2020};
 use lightcraft_pipeline::hue_sat::HueSat;
 
@@ -52,7 +52,7 @@ pub(super) fn monochrome_look(
     let dro = lightcraft_raw::embedded_preview_dynamic_range_optimized(bytes) == Some(true);
     let unclipped = without_clipped(&sensor, &clipped);
     let bright = FitContext { grey: true, ..FitContext::new(&sensor, &reference, &clipped, jpeg_space, dro, FitPolicy::StandardPhoto) };
-    let look = fit_tone_only_with(unclipped.as_ref().unwrap_or(&sensor), &reference, None, &bright)?;
+    let look = fit_tone_only_with(unclipped.as_ref().unwrap_or(&sensor), &reference, None, &bright, true)?;
     let look = if dro { with_dro_off_tone(look) } else { look };
     if lightcraft_pipeline::profiling() {
         eprintln!(
@@ -70,20 +70,26 @@ pub(super) fn monochrome_look(
 /// the luminances, on all pixels and then away from edges, and used only when the JPEG shows the same picture
 /// ([`PARTIAL_MIN_RANK_CORRELATION`]) and the look cuts the held-out squared luminance error to below
 /// [`MIN_IMPROVEMENT`] of the default curve's, in linear and in gamma-encoded display values. A curve narrower than
-/// [`NARROW_TONE_RANGE`] must also keep the JPEG's bright areas ([`highlights_hold`], by luminance).
+/// [`NARROW_TONE_RANGE`] must also keep the JPEG's bright areas ([`highlights_hold`], by luminance). With `narrow`,
+/// a nearly uniform scene, which that fit refuses, gets a last attempt ([`ToneFit::Narrow`]).
 pub(super) fn fit_tone_only_with(
     sensor: &Rgb32f,
     reference: &Rgb32f,
     colour: Option<(Mat3, Option<HsvTable>)>,
     highlights: &FitContext,
+    narrow: bool,
 ) -> Option<CameraLook> {
-    [None, Some(EDGE_CONTRAST)].into_iter().find_map(|edge_limit| fit_tone_only_on(sensor, reference, &colour, edge_limit, highlights))
+    let attempt = |fit| {
+        [None, Some(EDGE_CONTRAST)].into_iter().find_map(|edge_limit| fit_tone_only_on(sensor, reference, &colour, edge_limit, highlights, fit))
+    };
+    attempt(ToneFit::Quantile).or_else(|| narrow.then(|| attempt(ToneFit::Narrow)).flatten())
 }
 
 /// [`fit_tone_only_with`] for a photo without Sony's DRO, checked against its own bright areas.
 #[cfg(test)]
 pub(super) fn fit_tone_only(sensor: &Rgb32f, reference: &Rgb32f, colour: Option<(Mat3, Option<HsvTable>)>) -> Option<CameraLook> {
-    fit_tone_only_with(sensor, reference, colour, &FitContext { pairs: highlights(sensor, reference), grey: true, ..FitContext::default() })
+    let check = FitContext { pairs: highlights(sensor, reference), grey: true, ..FitContext::default() };
+    fit_tone_only_with(sensor, reference, colour, &check, true)
 }
 
 fn fit_tone_only_on(
@@ -92,10 +98,14 @@ fn fit_tone_only_on(
     colour: &Option<(Mat3, Option<HsvTable>)>,
     edge_limit: Option<f32>,
     highlights: &FitContext,
+    fit: ToneFit,
 ) -> Option<CameraLook> {
     // every pair counts: the JPEG has no colour to require
-    let (pairs, _) = collect_pairs(sensor, reference, f32::NEG_INFINITY, edge_limit, false)?;
-    fit_tone_only_pairs(sensor, reference, colour, edge_limit, &pairs, false, highlights)
+    let (pairs, bright) = collect_pairs(sensor, reference, f32::NEG_INFINITY, edge_limit, false)?;
+    if fit == ToneFit::Narrow && !mostly_shown(&bright, sensor) {
+        return None;
+    }
+    fit_tone_only_pairs(sensor, reference, colour, edge_limit, &pairs, Some(fit), highlights)
 }
 
 /// A near-black frame may have enough luminance signal for tone but fewer than 256 colour pairs.
@@ -136,7 +146,7 @@ pub(super) fn fit_dark_tone(sensor: &Rgb32f, reference: &Rgb32f, clipped: &[bool
         if pairs.len() < 256 {
             return None;
         }
-        let look = fit_tone_only_pairs(sensor, reference, &None, edge_limit, &pairs, true, &bright)?;
+        let look = fit_tone_only_pairs(sensor, reference, &None, edge_limit, &pairs, None, &bright)?;
         let (tone, neutral) = (ToneMap::camera(&look.tone, 0.0, 0.0, 0.0), ToneMap::new(0.0, 0.0, 0.0));
         for ((input, target), clipped) in sensor.data.iter().zip(&reference.data).zip(clipped) {
             if *clipped {
@@ -158,10 +168,11 @@ fn fit_tone_only_pairs(
     colour: &Option<(Mat3, Option<HsvTable>)>,
     edge_limit: Option<f32>,
     pairs: &Pairs,
-    dark: bool,
+    // `None`: a near-black scene ([`fit_dark_tone`])
+    fit: Option<ToneFit>,
     highlights: &FitContext,
 ) -> Option<CameraLook> {
-    let kind = if dark { "near-black scene" } else { "black-and-white JPEG" };
+    let kind = if fit.is_none() { "near-black scene" } else { "black-and-white JPEG" };
     let related = rank_correlation_ties(pairs);
     if related < PARTIAL_MIN_RANK_CORRELATION {
         if lightcraft_pipeline::profiling() {
@@ -175,17 +186,22 @@ fn fit_tone_only_pairs(
         let p = matrix.apply(x);
         correction.as_ref().map_or(p, |c| c.apply(p.map(|v| v as f32)).map(f64::from))
     };
-    let tone = if dark {
+    let tone = if let Some(fit) = fit {
+        fit_tone_with_shadows(fit, pairs, sensor, reference, edge_limit, false, coloured)?
+    } else {
         // Split this wider set once. The camera toe's separate colour/extra split belongs to
         // the original colour pairs and would put some of these held-out pixels into training.
         fit_tone(
             pairs.iter().enumerate().filter(|(i, _)| i % 3 != 0).map(|(_, (x, y))| (luma(coloured(*x).map(|v| v.max(0.0))), luma(*y))).collect(),
         )?
-    } else {
-        fit_tone_with_shadows(ToneFit::Quantile, pairs, sensor, reference, edge_limit, false, coloured)?
     };
     let look = CameraLook { matrix, tone, hue_sat: hue_sat.clone() };
-    if !highlights_hold(&look.tone, highlights, coloured) {
+    let kept = if fit == Some(ToneFit::Narrow) {
+        keeps_highlights(&look.tone, highlights, coloured) && keeps(&look.tone, highlights, &highlights.clipped, coloured)
+    } else {
+        highlights_hold(&look.tone, highlights, coloured)
+    };
+    if !kept {
         return None;
     }
     let (tone, neutral) = (ToneMap::camera(&look.tone, 0.0, 0.0, 0.0), ToneMap::new(0.0, 0.0, 0.0));
