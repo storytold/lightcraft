@@ -970,8 +970,11 @@ impl SidecarData {
     /// A sidecar beside `original` that isn't the one read.
     fn find_other(&self, original: &str, lookup: SidecarLookup) -> Option<SidecarEnding> {
         let read = self.beside_file.as_ref()?.beside(original);
+        // (by the files themselves where they tell: [`one_file`] goes through the whole folder, for each photo of an import)
+        let is_read =
+            |read: &Path, at: &Path| read == at || lightcraft_catalog::safe_file::same_file_identity(read, at).unwrap_or_else(|| one_file(read, at));
         let other = |at: PathBuf| {
-            let another = at.is_file() && !read.as_deref().is_some_and(|read| one_file(read, &at));
+            let another = at.is_file() && !read.as_deref().is_some_and(|read| is_read(read, &at));
             another.then(|| SidecarEnding::of(&at, original)).flatten()
         };
         lookup.candidates(original).find_map(other)
