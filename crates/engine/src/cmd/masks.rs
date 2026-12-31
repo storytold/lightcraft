@@ -1196,6 +1196,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         feather: base.feather,
                         opacity: 100.0,
                         source_offset: None,
+                        on_photo: false,
                     };
                     spot.source_offset = pick_source(s, id, &dd, &spot, None);
                     dd.spots.push(spot);
@@ -1253,6 +1254,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         feather: base.feather,
                         opacity: 100.0,
                         source_offset: None,
+                        on_photo: false,
                     };
                     spot.source_offset = pick_source(s, id, &dd, &spot, None);
                     dd.spots.push(spot);
@@ -1291,6 +1293,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         feather: f64_or(p, "feather", d.feather).clamp(0.0, 100.0),
                         opacity: f64_or(p, "opacity", d.opacity).clamp(0.0, 100.0),
                         source_offset: point(p, "source"),
+                        on_photo: false,
                     };
                     let mut dd = (*s.develop_of(id).unwrap_or_default()).clone();
                     let uses_source = mode != SpotMode::Fill;
@@ -1340,6 +1343,31 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             explicit_targets: true,
             ..cmd!(
+                query "spot.list",
+                "List Spots",
+                [],
+                None,
+                "{id?: photo (default: the active photo)} → {spots: [{mode, points: [[x, y]], source: [dx, dy]|null, size, feather, opacity}], activeSpot} with their places as spot.add and spot.update take them: on the photo as the lens and perspective corrections show it, before the crop. A spot without points, or its source, is shown nowhere by those corrections: it changes nothing until it is again. The photo's settings hold a spot marked `on_photo` where it is on the photo before those corrections",
+                has_active,
+                |s, p| {
+                    let id = spot_photo(s, p, "spot.list")?;
+                    let xy = |p: Point| json!([p.x, p.y]);
+                    let spots: Vec<Value> = spots_shown(s, id)
+                        .into_iter()
+                        .map(|sp| {
+                            let points: Vec<Value> = sp.points.iter().map(|p| xy(*p)).collect();
+                            let source = sp.source_offset.map(xy);
+                            json!({"mode": sp.mode, "points": points, "source": source, "size": sp.size, "feather": sp.feather, "opacity": sp.opacity})
+                        })
+                        .collect();
+                    let active = s.active_spot.filter(|_| s.active() == Some(id));
+                    Ok(json!({"spots": spots, "activeSpot": active}))
+                }
+            )
+        },
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
                 "spot.update",
                 "Edit Spot",
                 [],
@@ -1354,8 +1382,11 @@ pub fn specs() -> Vec<CommandSpec> {
                         Some(m) => Some(serde_json::from_value(m.clone()).map_err(|e| bad(c, e.to_string()))?),
                         None => None,
                     };
-                    spots_edit(s, id, "Edit Spot", |spots| {
-                        let sp = &mut spots[i];
+                    let moved = ["move", "source", "moveSource"].iter().any(|k| point(p, k).is_some());
+                    if moved && spots_shown(s, id).get(i).is_some_and(|sp| sp.points.is_empty()) {
+                        return Err(bad(c, SPOT_NOT_SHOWN));
+                    }
+                    spot_edit(s, id, i, "Edit Spot", |sp| {
                         if let Some(d) = point(p, "move") {
                             sp.points.iter_mut().for_each(|q| *q = Point::new(q.x + d.x, q.y + d.y));
                             // the source moves along (its offset is relative to the target)
@@ -1379,7 +1410,6 @@ pub fn specs() -> Vec<CommandSpec> {
                         if let Some(m) = mode {
                             sp.mode = m;
                         }
-                        Ok(())
                     })?;
                     Ok(json!({"index": i}))
                 }
@@ -1399,12 +1429,12 @@ pub fn specs() -> Vec<CommandSpec> {
                     let id = spot_photo(s, p, c)?;
                     let i = spot_index(s, p, c, id)?;
                     let dd = (*s.develop_of(id).unwrap_or_default()).clone();
-                    let spot = dd.spots[i].clone();
+                    let spot = s.spots_on_frame(id, &dd).swap_remove(i);
+                    if spot.points.is_empty() {
+                        return Err(bad(c, SPOT_NOT_SHOWN));
+                    }
                     let next = pick_source(s, id, &dd, &spot, spot.source_offset).ok_or_else(|| bad(c, "no other source fits in the photo"))?;
-                    spots_edit(s, id, "Refresh Source", |spots| {
-                        spots[i].source_offset = Some(next);
-                        Ok(())
-                    })?;
+                    spot_edit(s, id, i, "Refresh Source", |spot| spot.source_offset = Some(next))?;
                     Ok(json!({"index": i, "source": [next.x, next.y]}))
                 }
             )
@@ -1422,10 +1452,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     let c = "spot.delete";
                     let id = spot_photo(s, p, c)?;
                     let i = spot_index(s, p, c, id)?;
-                    spots_edit(s, id, "Delete Spot", |spots| {
-                        spots.remove(i);
-                        Ok(())
-                    })?;
+                    let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
+                    d.spots.remove(i);
+                    s.set_develop(id, d, "Delete Spot")?;
                     if s.active() == Some(id) {
                         s.active_spot = match s.active_spot {
                             Some(a) if a == i => None,
@@ -1527,6 +1556,11 @@ fn spots_len(s: &Session, id: PhotoId) -> usize {
     s.develop_of(id).map(|d| d.spots.len()).unwrap_or(0)
 }
 
+/// The spots of photo `id` where the corrected picture shows them ([`Session::spots_on_frame`]).
+fn spots_shown(s: &Session, id: PhotoId) -> Vec<Spot> {
+    s.develop_of(id).map(|d| s.spots_on_frame(id, &d)).unwrap_or_default()
+}
+
 /// `index` from the params, else the selected spot, which belongs to the active photo.
 fn spot_index(s: &Session, p: &Value, c: &str, id: PhotoId) -> Result<usize> {
     let selected = s.active_spot.filter(|_| s.active() == Some(id));
@@ -1537,9 +1571,27 @@ fn spot_index(s: &Session, p: &Value, c: &str, id: PhotoId) -> Result<usize> {
     Ok(i)
 }
 
-fn spots_edit(s: &mut Session, id: PhotoId, label: &str, f: impl FnOnce(&mut Vec<Spot>) -> Result<()>) -> Result<()> {
+/// Why a spot that has no points on the corrected frame can't be moved or given another source.
+const SPOT_NOT_SHOWN: &str = "the lens or perspective correction shows this spot or its source nowhere: it can't be moved";
+
+/// Edit spot `i` of photo `id`. `f` gets it with its places and size on the corrected frame.
+fn spot_edit(s: &mut Session, id: PhotoId, i: usize, label: &str, f: impl FnOnce(&mut Spot)) -> Result<()> {
     let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
-    f(&mut d.spots)?;
+    let placed = s.spots_on_frame(id, &d).swap_remove(i);
+    let mut spot = placed.clone();
+    f(&mut spot);
+    let own = d.spots[i].clone();
+    if spot.points == placed.points && spot.source_offset == placed.source_offset {
+        // its places stay exactly as they are stored
+        let size = if placed.size > 0.0 { own.size * (spot.size / placed.size) } else { spot.size };
+        spot = Spot { points: own.points, source_offset: own.source_offset, size, on_photo: own.on_photo, ..spot };
+    } else if own.on_photo
+        && let Some(frame) = s.mask_frame(id, &d)
+    {
+        spot = lightcraft_pipeline::mask_space::attach_edited(&own, &spot, &frame)
+            .ok_or_else(|| bad("spot.update", "that is too far out of the picture for a spot the lens correction shows only in part"))?;
+    }
+    d.spots[i] = spot;
     s.set_develop(id, d, label)
 }
 

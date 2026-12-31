@@ -33,7 +33,7 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
         .data(|d| d.get_temp::<SpotBodies>(egui::Id::unique(SPOT_BODIES)))
         .filter(|_| right == RightPanel::Remove)
         .and_then(|mut b| {
-            let spots = app.session.active().and_then(|p| app.session.develop_of(p)).map(|d| d.spots.clone()).unwrap_or_default();
+            let spots = app.session.active().and_then(|p| Some(app.session.spots_on_frame(p, &*app.session.develop_of(p)?))).unwrap_or_default();
             for (spot, _, _, r) in &mut b.bodies {
                 if let Some(s) = spots.get(*spot) {
                     *r = grab_radius(s, b.long);
@@ -91,8 +91,8 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
             _ if drag == Some(None) => {}
             Some(index) => {
                 // the spot as it is now: the overlay saw it before this frame's edits
-                let current =
-                    app.session.active().and_then(|p| app.session.develop_of(p)).and_then(|d| d.spots.get(index).map(|s| (s.size, s.feather)));
+                let spots = app.session.active().and_then(|p| Some(app.session.spots_on_frame(p, &*app.session.develop_of(p)?)));
+                let current = spots.and_then(|spots| spots.get(index).map(|s| (s.size, s.feather)));
                 let Some((size, feather)) = current else { return };
                 if app.session.active_spot != Some(index) {
                     let _ = app.run("spot.select", json!({"index": index}));

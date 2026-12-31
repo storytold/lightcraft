@@ -1081,7 +1081,7 @@ pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         });
     });
     // Brush settings; with a spot selected they edit exactly that spot too.
-    let sel = selected.and_then(|index| d.spots.get(index).map(|spot| (index, spot.clone())));
+    let sel = selected.and_then(|index| Some((index, app.session.spots_on_frame(id, &d).into_iter().nth(index)?)));
     if let Some((i, sp)) = &sel {
         if interactive {
             (app.ui.remove_size, app.ui.remove_feather, app.ui.remove_opacity) = (sp.size as f32, sp.feather as f32, sp.opacity as f32);

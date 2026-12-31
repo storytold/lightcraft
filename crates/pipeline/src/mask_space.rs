@@ -3,7 +3,9 @@
 //! [`turn`] follows a quarter turn or flip of the photo (Rotate Left / Right). Gradients, brush
 //! strokes and clicks move point by point; stored AI segmentations are resampled.
 
-use lightcraft_develop::{Mask, MaskShape, SegMask};
+use std::borrow::Cow;
+
+use lightcraft_develop::{Mask, MaskShape, SegMask, Spot, SpotMode};
 use lightcraft_geom::{Orientation, Point};
 
 use crate::geometry::Frame;
@@ -113,6 +115,112 @@ fn attach_ellipse(j: [f64; 4], rx: f64, ry: f64, angle: f64) -> Option<(f64, f64
     (nrx.is_finite() && nry.is_finite() && na.is_finite() && nrx > 0.0 && nry > 0.0).then_some((nrx, nry, na))
 }
 
+/// Put heal spot `spot`, placed on the corrected image of `frame`, on the photo before the warp ([`Spot::on_photo`]), as
+/// [`attach`] does a mask. It stays a circle: its size follows the warp's scale where the spot starts. One with a place
+/// the warp takes nowhere (past the horizon of a strong perspective) is left alone, and so is one with a place far out
+/// of the picture that strong distortion folds back into it: the photo shows that content elsewhere.
+pub fn attach_spot(spot: &mut Spot, frame: &Frame) {
+    if spot.on_photo {
+        return;
+    }
+    let f = frame.for_mask(true);
+    if let (Some(_), Some(&first)) = (f.mask_warp(), spot.points.first()) {
+        let points: Vec<_> = spot.points.iter().map(|p| f.norm_to_mask(*p)).collect();
+        let returns = |p: Point, on: Point| shown_at(&f, on).is_some_and(|q| p.dist(q) < 1e-3);
+        let source = spot.source_offset.map(|o| first + o.to_vec()).map(|p| (p, f.norm_to_mask(p)));
+        let source_returns = source.is_none_or(|(p, on)| returns(p, on));
+        // (a fill reads no source, so that one can't keep it off the photo)
+        if !spot.points.iter().zip(&points).all(|(p, on)| returns(*p, *on)) || !(source_returns || spot.mode == SpotMode::Fill) {
+            return;
+        }
+        spot.size *= warp_scale(&f, first);
+        if let Some((_, s)) = source.filter(|_| source_returns) {
+            spot.source_offset = Some(Point::new(s.x - points[0].x, s.y - points[0].y));
+        }
+        spot.points = points;
+    }
+    spot.on_photo = true;
+}
+
+/// Heal spot `spot` with its places and size on the corrected image of `frame`: the inverse of [`attach_spot`]. Points the
+/// warp can't undo have no place there and are left out: all of them when the image shows its chosen source nowhere, as the
+/// spot has nothing to copy then.
+pub fn spot_on_frame<'a>(spot: &'a Spot, frame: &Frame) -> Cow<'a, Spot> {
+    if !spot.on_photo {
+        return Cow::Borrowed(spot);
+    }
+    let f = frame.for_mask(true);
+    if f.mask_warp().is_none() {
+        return Cow::Owned(Spot { on_photo: false, ..spot.clone() });
+    }
+    let place = |p: Point| shown_at(&f, p);
+    let mut placed = spot.points.iter().filter_map(|p| Some((*p, place(*p)?)));
+    let nowhere = || Cow::Owned(Spot { points: Vec::new(), on_photo: false, ..spot.clone() });
+    let Some((own, first)) = placed.next() else { return nowhere() };
+    let source_offset = match spot.source_offset.map(|o| (o, place(own + o.to_vec()))) {
+        Some((_, Some(s))) => Some(Point::new(s.x - first.x, s.y - first.y)),
+        // (a fill reads no source)
+        Some((o, None)) if spot.mode == SpotMode::Fill => Some(o),
+        Some((_, None)) => return nowhere(),
+        None => None,
+    };
+    Cow::Owned(Spot {
+        points: std::iter::once(first).chain(placed.map(|(_, p)| p)).collect(),
+        size: spot.size / warp_scale(&f, first),
+        source_offset,
+        on_photo: false,
+        ..*spot
+    })
+}
+
+/// Where the corrected image of `f` ([`Frame::for_mask`]) shows place `p` of the photo; `None` where its warp takes nothing.
+fn shown_at(f: &Frame, p: Point) -> Option<Point> {
+    let Some(warp) = f.mask_warp() else { return Some(p) };
+    let q = warp.from_source_unfolded(Point::new(p.x * f.ow, p.y * f.oh))?;
+    // past the horizon of the perspective its denominator has the other sign than in the middle of the photo
+    let (c, l, m) = (warp.to_corrected(q), f.ow.max(f.oh) / 2.0, &warp.persp.0);
+    let side = m[6] * (c.x - f.ow / 2.0) / l + m[7] * (c.y - f.oh / 2.0) / l + m[8];
+    (side * m[8] > 0.0).then(|| Point::new(q.x / f.ow, q.y / f.oh))
+}
+
+/// Spot `own`, which is on the photo, with its places edited on the corrected image of `frame`: `edited` is what
+/// [`spot_on_frame`] made of it, changed. Points of a stroke that the image shows nowhere are not in `edited`; they stay part
+/// of the stroke and move along with the first one it does show. `None` for a stroke with such points that can't go back on
+/// the photo ([`attach_spot`]): on the corrected image it would lose them.
+pub fn attach_edited(own: &Spot, edited: &Spot, frame: &Frame) -> Option<Spot> {
+    let mut on = edited.clone();
+    attach_spot(&mut on, frame);
+    let f = frame.for_mask(true);
+    // the source of a fill that the image shows nowhere came as it is on the photo; any other was placed on the image
+    let source_hidden = || {
+        let first = own.points.iter().find(|p| shown_at(&f, **p).is_some());
+        first.zip(own.source_offset).is_some_and(|(p, o)| shown_at(&f, *p + o.to_vec()).is_none())
+    };
+    let unchanged = edited.mode == SpotMode::Fill && edited.source_offset == own.source_offset;
+    if own.on_photo && on.on_photo && unchanged && source_hidden() {
+        on.source_offset = own.source_offset;
+    }
+    if !own.on_photo || on.points.len() == own.points.len() {
+        return Some(on);
+    }
+    if !on.on_photo {
+        return None;
+    }
+    let shown: Vec<bool> = own.points.iter().map(|p| shown_at(&f, *p).is_some()).collect();
+    if let (Some(was), Some(&now)) = (shown.iter().position(|s| *s).and_then(|i| own.points.get(i)), on.points.first()) {
+        let by = now - *was;
+        let mut placed = std::mem::take(&mut on.points).into_iter();
+        on.points = own.points.iter().zip(&shown).map(|(p, shown)| shown.then(|| placed.next()).flatten().unwrap_or(*p + by)).collect();
+    }
+    Some(on)
+}
+
+/// How much longer a short distance at `p` on the corrected image of `f` is on the photo before the warp.
+fn warp_scale(f: &Frame, p: Point) -> f64 {
+    let l = f.ow.max(f.oh).max(1e-9);
+    jacobian(&|p| f.norm_to_mask(p), p, f.ow / l, f.oh / l).map_or(1.0, |[a, b, c, d]| (a * d - b * c).abs().sqrt())
+}
+
 /// Follow `turn` (the change of the user orientation, e.g. a quarter turn clockwise): mask
 /// coordinates are on the oriented photo, so they turn with it. Radial angles turn by the same
 /// quarter turns; sizes (long-edge units) don't change.
@@ -180,12 +288,16 @@ fn carried(turn: Orientation, f: &Frame, t: &Frame, p: Point) -> Point {
     t.mask_to_norm(turned(turn, f.norm_to_mask(p)))
 }
 
-/// Follow `turn` (the change of the user orientation) for a heal spot, from the frame `from`
-/// it was placed in to the frame `to`: its target points and its source place are on the
-/// transformed image, so they stay on their content through a warp. Its size (a long-edge
-/// fraction) doesn't change.
-pub fn turn_spot(spot: &mut lightcraft_develop::Spot, turn: Orientation, from: &Frame, to: &Frame) {
+/// Follow `turn` (the change of the user orientation) for a heal spot. One on the photo turns with it. The places of an
+/// old one are on the transformed image, from that of the frame `from` to that of `to`, so that they stay on their
+/// content through a warp. Its size (a long-edge fraction) doesn't change.
+pub fn turn_spot(spot: &mut Spot, turn: Orientation, from: &Frame, to: &Frame) {
     if turn == Orientation::Normal {
+        return;
+    }
+    if spot.on_photo {
+        spot.points.iter_mut().for_each(|p| *p = turned(turn, *p));
+        spot.source_offset = spot.source_offset.map(|o| turned_offset(turn, o));
         return;
     }
     let (f, t) = (from.for_mask(true), to.for_mask(true));
@@ -331,7 +443,8 @@ fn moved(s: &SegMask, fwd: &dyn Fn(Point) -> Point, back: &dyn Fn(Point) -> Poin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lightcraft_develop::{BrushStroke, DevelopSettings, MaskComponent, MaskOp};
+    use lightcraft_develop::{BrushStroke, DevelopSettings, MaskComponent, MaskOp, Upright};
+    use lightcraft_geom::Homography;
 
     fn comp(shape: MaskShape) -> MaskComponent {
         MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }
@@ -426,6 +539,198 @@ mod tests {
         assert_eq!(m, before);
     }
 
+    /// A dust speck healed on the plain photo stays healed when Transform and a lens correction move it, and one healed
+    /// on the corrected photo when they are taken away.
+    #[test]
+    fn a_healed_speck_stays_healed_when_the_geometry_changes() {
+        let speck = Point::new(0.3, 0.35);
+        let (w, h) = (300usize, 200usize);
+        let photo = lightcraft_raster::Rgb32f::from_fn(w, h, |x, y| {
+            let d = (x as f64 + 0.5 - speck.x * w as f64).hypot(y as f64 + 0.5 - speck.y * h as f64);
+            [if d < 4.0 { 0.0 } else { 0.4 }; 3]
+        });
+        let darkest = |s: &DevelopSettings, spots: Vec<Spot>| {
+            let frame = Frame::new(w, h, s, false);
+            let mut img = frame.sample(&photo, w, h);
+            crate::spots::apply(&mut img, &spots, &frame, frame.px_per_long(w), crate::spots::HealMethod::of(s));
+            // (around the speck: the warp leaves black corners)
+            let at = frame.for_mask(true).mask_to_norm(speck);
+            let (cx, cy) = ((at.x * w as f64) as usize, (at.y * h as f64) as usize);
+            (cy - 8..cy + 8).flat_map(|y| (cx - 8..cx + 8).map(move |x| (x, y))).map(|(x, y)| img.data[y * w + x][0]).fold(1.0, f32::min)
+        };
+        let (plain, corrected) = (DevelopSettings::default(), warped());
+        for (healed, changed) in [(&plain, &corrected), (&corrected, &plain)] {
+            let frame = Frame::new(w, h, healed, false);
+            let at = frame.for_mask(true).mask_to_norm(speck);
+            let mut spot = Spot { points: vec![at], size: 9.0 / w as f64, source_offset: Some(Point::new(0.12, 0.0)), ..Default::default() };
+            assert!(darkest(healed, vec![spot.clone()]) > 0.35);
+            assert!(darkest(changed, vec![spot.clone()]) < 0.1, "on the corrected frame it is left behind");
+            attach_spot(&mut spot, &frame);
+            assert!(darkest(healed, vec![spot.clone()]) > 0.35);
+            assert!(darkest(changed, vec![spot]) > 0.35);
+        }
+    }
+
+    /// Going onto the photo and back leaves a spot where it was and as large.
+    #[test]
+    fn a_spot_on_the_photo_is_where_it_was_on_the_frame() {
+        let frame = Frame::new(300, 200, &warped(), false);
+        let spot =
+            Spot { points: vec![Point::new(0.3, 0.4), Point::new(0.4, 0.45)], source_offset: Some(Point::new(0.1, 0.05)), ..Default::default() };
+        let mut on = spot.clone();
+        attach_spot(&mut on, &frame);
+        let near = |a: Point, b: Point| (a.x - b.x).abs() < 1e-6 && (a.y - b.y).abs() < 1e-6;
+        assert!(on.on_photo && !near(on.points[0], spot.points[0]) && (on.size - spot.size).abs() > 1e-4, "the warp is in play: {on:?}");
+        let back = spot_on_frame(&on, &frame);
+        assert!(!back.on_photo && back.points.iter().zip(&spot.points).all(|(a, b)| near(*a, *b)), "{back:?}");
+        assert!(near(back.source_offset.unwrap(), spot.source_offset.unwrap()) && (back.size - spot.size).abs() < 1e-6, "{back:?}");
+    }
+
+    /// Strong distortion shows the corners nowhere: a stroke that runs into one keeps that part when it is moved.
+    #[test]
+    fn a_stroke_partly_out_of_the_corrected_image_keeps_all_its_points() {
+        let mut s = DevelopSettings::default();
+        s.optics.distortion = 100.0;
+        let frame = Frame::new(300, 200, &s, false);
+        let points = vec![Point::new(0.3, 0.3), Point::new(0.15, 0.15), Point::new(0.0, 0.0)];
+        let own = Spot { points, source_offset: Some(Point::new(0.1, 0.0)), on_photo: true, ..Default::default() };
+        let mut edited = spot_on_frame(&own, &frame).into_owned();
+        assert!((1..3).contains(&edited.points.len()), "{edited:?}");
+        edited.points.iter_mut().for_each(|p| p.x += 0.02);
+        let moved = attach_edited(&own, &edited, &frame).expect("it stays in the picture");
+        assert_eq!(moved.points.len(), 3);
+        assert!(moved.points.iter().zip(&own.points).all(|(a, b)| a.x > b.x + 0.005 && (a.y - b.y).abs() < 0.01), "{moved:?}");
+        let back = spot_on_frame(&moved, &frame);
+        assert!(back.points.iter().zip(&edited.points).all(|(a, b)| (a.x - b.x).abs() < 1e-6 && (a.y - b.y).abs() < 1e-6), "{back:?}");
+        // with its source far out of the picture it can't go back on the photo, and off it the hidden part would be lost
+        let first = edited.points[0];
+        edited.source_offset = Some(Point::new(1.5 - first.x, -0.5 - first.y));
+        assert_eq!(attach_edited(&own, &edited, &frame), None);
+    }
+
+    /// Strong distortion shows a source near the corner nowhere: the spot changes nothing meanwhile, rather than copy from
+    /// another place, and is back when the distortion is gone.
+    #[test]
+    fn a_spot_waits_while_the_corrected_image_does_not_show_its_source() {
+        let (w, h) = (300usize, 200usize);
+        // a dark speck in the middle, which a spot on it takes away
+        let photo = lightcraft_raster::Rgb32f::from_fn(w, h, |x, y| {
+            let d = (x as f64 + 0.5 - 150.0).hypot(y as f64 + 0.5 - 100.0);
+            [if d < 4.0 { 0.0 } else { 0.4 }; 3]
+        });
+        let render = |s: &DevelopSettings, spots: &[Spot]| {
+            let frame = Frame::new(w, h, s, false);
+            let mut img = frame.sample(&photo, w, h);
+            crate::spots::apply(&mut img, spots, &frame, frame.px_per_long(w), crate::spots::HealMethod::of(s));
+            img
+        };
+        let plain = DevelopSettings::default();
+        let mut distorted = plain.clone();
+        distorted.optics.distortion = 100.0;
+        let frame = Frame::new(w, h, &distorted, false);
+        let target = Point::new(0.5, 0.5);
+        // (for the second one, inverting the warp ends at a place folded over from far out of the picture)
+        for source in [Point::new(0.04, 0.04), Point::new(0.03, 0.03)] {
+            for mode in [SpotMode::Clone, SpotMode::Heal] {
+                let source_offset = Some(Point::new(source.x - target.x, source.y - target.y));
+                let spot = Spot { mode, points: vec![target], size: 9.0 / w as f64, source_offset, on_photo: true, ..Default::default() };
+                let case = format!("{mode:?} from {source:?}");
+                assert!(spot_on_frame(&spot, &frame).points.is_empty(), "{case}");
+                let with = render(&distorted, std::slice::from_ref(&spot));
+                assert!(with.data == render(&distorted, &[]).data, "{case}: it copied from another place");
+                assert!(render(&plain, std::slice::from_ref(&spot)).get(150, 100)[0] > 0.35, "{case}: it did not come back");
+            }
+        }
+        // a fill reads no source, so it needs none in the picture
+        let source_offset = Some(Point::new(-0.46, -0.46));
+        let fill = Spot { mode: SpotMode::Fill, points: vec![target], source_offset, on_photo: true, ..Default::default() };
+        let mut moved = spot_on_frame(&fill, &frame).into_owned();
+        assert_eq!(moved.points.len(), 1);
+        // and it stays on the photo when it is moved, with that source for a later change of mode
+        moved.points[0] = Point::new(0.2, 0.2);
+        let moved = attach_edited(&fill, &moved, &frame).unwrap();
+        assert!(moved.on_photo && (moved.points[0].x - 0.2).abs() > 1e-6, "{moved:?}");
+        assert_eq!(moved.source_offset, source_offset);
+        // a source on show can be given the very offset it has on the photo: it moves there
+        let source_offset = Some(Point::new(0.3, 0.0));
+        let fill = Spot { mode: SpotMode::Fill, points: vec![target], source_offset, on_photo: true, ..Default::default() };
+        let mut edited = spot_on_frame(&fill, &frame).into_owned();
+        assert!(edited.source_offset.unwrap().x > 0.301, "{edited:?}");
+        edited.source_offset = source_offset;
+        let now = spot_on_frame(&attach_edited(&fill, &edited, &frame).unwrap(), &frame).source_offset.unwrap();
+        assert!((now.x - 0.3).abs() < 1e-4 && now.y.abs() < 1e-4, "{now:?}");
+    }
+
+    /// Strong distortion folds a place far out of the picture back into it: a spot with one stays on the frame, where
+    /// that place is out of sight.
+    #[test]
+    fn a_spot_reaching_far_out_of_the_picture_is_not_folded_into_it() {
+        let mut s = DevelopSettings::default();
+        s.optics.distortion = 100.0;
+        let frame = Frame::new(300, 200, &s, false);
+        let (inside, outside) = (Point::new(0.4, 0.5), Point::new(1.5, -0.5));
+        let folded = frame.for_mask(true).norm_to_mask(outside);
+        assert!((0.0..1.0).contains(&folded.x) && (0.0..1.0).contains(&folded.y), "{folded:?}");
+        let near = Some(Point::new(0.1, 0.0));
+        let far = Some(Point::new(outside.x - inside.x, outside.y - inside.y));
+        for (points, source_offset, goes) in [(vec![inside], near, true), (vec![inside, outside], near, false), (vec![inside], far, false)] {
+            let spot = Spot { points, source_offset, ..Default::default() };
+            let mut on = spot.clone();
+            attach_spot(&mut on, &frame);
+            assert_eq!(on.on_photo, goes, "{on:?}");
+            assert!(goes || on == spot, "{on:?}");
+        }
+    }
+
+    fn upright(m: [f64; 9]) -> DevelopSettings {
+        let mut s = DevelopSettings::default();
+        (s.geometry.upright, s.geometry.upright_transform) = (Upright::Auto, Some(Homography(m)));
+        s
+    }
+
+    /// A perspective that turns the photo half round or mirrors it is no fold: a spot stays visible, and what strong
+    /// distortion does fold is still found.
+    #[test]
+    fn a_spot_stays_on_a_photo_the_perspective_turns_or_mirrors() {
+        let (w, h) = (300usize, 200usize);
+        let middle = Point::new(0.5, 0.5);
+        // a dark speck in the middle, which the fill takes away
+        let photo = lightcraft_raster::Rgb32f::from_fn(w, h, |x, y| {
+            let d = (x as f64 + 0.5 - 150.0).hypot(y as f64 + 0.5 - 100.0);
+            [if d < 4.0 { 0.0 } else { 0.4 }; 3]
+        });
+        let fill = Spot { mode: SpotMode::Fill, points: vec![middle], size: 9.0 / w as f64, on_photo: true, ..Default::default() };
+        for m in [[-1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0], [-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]] {
+            for distortion in [0.0, 100.0] {
+                let mut s = upright(m);
+                s.optics.distortion = distortion;
+                let case = format!("{m:?}, distortion {distortion}");
+                let frame = Frame::new(w, h, &s, false);
+                let back = spot_on_frame(&fill, &frame);
+                assert!(back.points.len() == 1 && back.points[0].dist(middle) < 1e-6, "{case}: {back:?}");
+                let mut img = frame.sample(&photo, w, h);
+                assert!(img.get(150, 100)[0] < 0.1, "{case}");
+                crate::spots::apply(&mut img, std::slice::from_ref(&fill), &frame, frame.px_per_long(w), crate::spots::HealMethod::of(&s));
+                assert!(img.get(150, 100)[0] > 0.35, "{case}: the fill is gone");
+                // (the distortion shows this place nowhere: inverting it ends on the part folded through the middle)
+                let corner = Spot { points: vec![Point::new(0.03, 0.03)], ..fill.clone() };
+                assert_eq!(spot_on_frame(&corner, &frame).points.is_empty(), distortion > 0.0, "{case}");
+            }
+        }
+    }
+
+    /// A place past the horizon of a perspective is on the other side of the photo: a spot reaching there stays on the frame.
+    #[test]
+    fn a_spot_reaching_past_the_horizon_stays_on_the_frame() {
+        // the horizon is one height of the photo above its top edge
+        let frame = Frame::new(300, 200, &upright([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -0.5, 1.0]), false);
+        for (y, goes) in [(-0.5, true), (-1.5, false)] {
+            let mut spot = Spot { points: vec![Point::new(0.5, 0.5), Point::new(0.5, y)], ..Default::default() };
+            attach_spot(&mut spot, &frame);
+            assert_eq!(spot.on_photo, goes, "{spot:?}");
+        }
+    }
+
     #[test]
     fn damaged_or_hostile_masks_move_without_a_panic() {
         let mut m =
@@ -441,7 +746,14 @@ mod tests {
         let mut s = DevelopSettings::default();
         s.geometry.vertical = 80.0;
         s.optics.distortion = 100.0;
-        attach(&mut m, &Frame::new(300, 200, &s, false));
+        let frame = Frame::new(300, 200, &s, false);
+        attach(&mut m, &frame);
+        let far = [Point::new(f64::NAN, f64::INFINITY), Point::new(1e300, -1e300)];
+        for on_photo in [false, true] {
+            let mut spot = Spot { points: far.to_vec(), size: f64::NAN, source_offset: Some(far[0]), on_photo, ..Default::default() };
+            attach_spot(&mut spot, &frame);
+            assert!(crate::spots::layout(&spot, &frame, 300, 200, 300.0).is_none_or(|l| l.bw <= 300 && l.bh <= 200));
+        }
         for o in [Orientation::Rotate90, Orientation::FlipH, Orientation::Rotate180] {
             turn(&mut m, o);
         }

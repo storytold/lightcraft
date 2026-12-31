@@ -74,6 +74,7 @@ impl Fixture {
                         feather: 37.0,
                         opacity: 91.0,
                         source_offset: Some(Point::new(0.2, 0.0)),
+                        on_photo: false,
                     },
                     Spot {
                         mode: SpotMode::Clone,
@@ -82,6 +83,7 @@ impl Fixture {
                         feather: 53.0,
                         opacity: 87.0,
                         source_offset: Some(Point::new(-0.2, 0.0)),
+                        on_photo: false,
                     },
                 ];
             }

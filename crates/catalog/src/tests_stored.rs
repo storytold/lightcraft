@@ -212,7 +212,7 @@ fn kelvin_ops() -> Vec<Op> {
 /// The changes a fixture's log holds: [`later_ops`], from format 7 on [`kelvin_ops`], from format 8 on a move of the
 /// History cursor, from format 9 on a preview-only recheck, from format 36 on a dated deletion and from
 /// format 37 on a photo described by a header probe, from format 38 on a mask's Curve, from format 40 on History
-/// export boundaries and from format 41 on a folder made through LightCraft.
+/// export boundaries, from format 41 on a folder made through LightCraft and from format 42 on a heal spot on the photo.
 fn fixture_ops(version: u32) -> Vec<Op> {
     let mut ops = later_ops();
     if version >= 7 {
@@ -269,6 +269,11 @@ fn fixture_ops(version: u32) -> Vec<Op> {
         let folder = "/pictures/2019/new".to_owned();
         let record = crate::FolderRecord { made: Some(folder.clone()), ..Default::default() };
         ops.push(Op::SetFolderRecord { folder, record: Some(record) });
+    }
+    if version >= crate::journal::SPOT_ON_PHOTO_FORMAT_VERSION {
+        let point = lightcraft_geom::Point::new(0.25, 0.75);
+        let settings = edited(|d| d.spots = vec![lightcraft_develop::Spot { points: vec![point], on_photo: true, ..Default::default() }]);
+        ops.push(Op::SetDevelop { id: PhotoId(10), settings, label: "Remove".into(), edited: Some("2026-10-11T10:45:00".into()) });
     }
     ops
 }

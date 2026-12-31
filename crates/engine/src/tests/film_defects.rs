@@ -286,6 +286,7 @@ fn the_spot_limit_counts_what_is_added_not_what_is_found() {
         feather: 30.0,
         opacity: 100.0,
         source_offset: None,
+        on_photo: false,
     });
     s.set_develop(id, d, "spot").unwrap();
     let found = super::super::cmd::film_defects::run_capped(&plan(&mut s), &cancel, &|_, _| {}, 4).unwrap();
@@ -479,6 +480,7 @@ fn spot_at(x: f32, y: f32) -> lightcraft_develop::Spot {
         feather: 30.0,
         opacity: 100.0,
         source_offset: None,
+        on_photo: false,
     }
 }
 

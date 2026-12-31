@@ -740,13 +740,11 @@ fn plan_with<'a>(
     let downsized_glow = glow::active(&settings) && (native.0 > full_w || native.1 > full_h);
     let glow_size = if downsized_glow { native } else { (full_w, full_h) };
     // A window shares its spot sources with other windows of the whole frame.
-    if req.window.is_some() && settings.spots.iter().any(|sp| sp.source_offset.is_none()) {
-        let proxy = spots::SourceProxy::new(src, info, &settings);
-        let picked: Vec<Option<lightcraft_geom::Point>> =
-            settings.spots.iter().map(|sp| sp.source_offset.or_else(|| proxy.as_ref()?.pick(sp, None))).collect();
-        for (sp, o) in settings.to_mut().spots.iter_mut().zip(picked) {
-            sp.source_offset = o;
-        }
+    if req.window.is_some()
+        && settings.spots.iter().any(|sp| sp.source_offset.is_none())
+        && let Some(proxy) = spots::SourceProxy::new(src, info, &settings)
+    {
+        settings.to_mut().spots.iter_mut().filter(|sp| sp.source_offset.is_none()).for_each(|sp| proxy.settle(sp));
     }
     let s = &*settings;
     // sizes and scale are those of the whole output; a window only narrows what is drawn

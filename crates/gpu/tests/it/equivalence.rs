@@ -201,6 +201,7 @@ fn signed_raw_retouch_matches_cpu() {
         feather: 30.0,
         opacity: 100.0,
         source_offset: offset,
+        on_photo: false,
     };
     for process in [Process::V13, Process::V18, Process::V19] {
         let mut s = DevelopSettings { process: process.version(), ..s.clone() };
@@ -3177,6 +3178,7 @@ fn spots_match() {
         feather,
         opacity: 100.0,
         source_offset: off.map(|o| Point::new(o.0, o.1)),
+        on_photo: false,
     };
     let sets: Vec<(&str, Vec<Spot>)> = vec![
         ("clone", vec![spot(SpotMode::Clone, &[(0.3, 0.4)], 0.04, 40.0, Some((0.15, 0.05)))]),

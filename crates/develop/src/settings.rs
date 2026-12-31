@@ -2137,11 +2137,16 @@ pub struct Spot {
     pub opacity: f64,
     /// Source offset (normalized) from the target; None = auto (content-aware remove).
     pub source_offset: Option<Point>,
+    /// Where its coordinates and size live, as [`Mask::on_photo`]: `true`, on the photo before lens corrections, Upright
+    /// and Transform, so the spot stays on the same content whatever those do; `false`, on the corrected frame, as a new
+    /// spot is given and older ones are stored. An edit converts it (`lightcraft_pipeline::mask_space::attach_spot`).
+    #[serde(skip_serializing_if = "is_false")]
+    pub on_photo: bool,
 }
 
 impl Default for Spot {
     fn default() -> Self {
-        Self { mode: SpotMode::Remove, points: Vec::new(), size: 0.02, feather: 50.0, opacity: 100.0, source_offset: None }
+        Self { mode: SpotMode::Remove, points: Vec::new(), size: 0.02, feather: 50.0, opacity: 100.0, source_offset: None, on_photo: false }
     }
 }
 

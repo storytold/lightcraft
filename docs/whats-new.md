@@ -698,6 +698,19 @@
   people are read, for a search, a rule or the People view: 40,000 names took about half a minute, now a few
   milliseconds. Grouping a very large selection into one stack is quicker too (#2566).
 
+### Heal spots stay in place when you correct perspective
+- A spot made with Remove, Heal, Clone or Content-Aware now stays on what it covers, and its source with it, when you
+  change Perspective Correction, the Transform sliders or a lens correction. Before, the photo moved under the spots:
+  dust that was gone came back beside the healed place (#7431). Where a strong correction shows the source of a
+  Remove, Heal or Clone spot nowhere, that spot changes nothing until the correction is reduced.
+  A long stroke keeps one distance to its source, so towards its end it can copy from a few pixels beside the chosen
+  place once the photo is corrected (#7579).
+- Photos healed before look the same. Their spots follow too, from the next edit on. If Upright still has to be worked out
+  for a photo whose file is offline, they follow from the first edit after the file is back.
+- The library is upgraded for this (format 42), and older versions of LightCraft can't open it then. Copies of its catalog
+  from before (snapshot and log) are kept beside it, but not of its preferences, and none in the browser version. To be able
+  to go back, see [Going back to an older version](catalog-persistence.md#going-back-to-an-older-version) first.
+
 ### Crop says when a photo's stored size is wrong
 - Crops are worked out from the size LightCraft stored when it added the photo. When that no longer matches the file,
   a 3:2 crop can come out as a long strip. That happens, for example, when a landscape picture takes the place of a

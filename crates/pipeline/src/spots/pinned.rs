@@ -303,6 +303,7 @@ mod tests {
             feather: 0.0,
             opacity: 100.0,
             source_offset: Some(Point::new(f64::from(off.0) / n, f64::from(off.1) / n)),
+            on_photo: false,
         }
     }
 
