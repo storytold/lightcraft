@@ -55,6 +55,7 @@ pub mod files;
 mod focus_scan;
 pub mod fonts;
 pub mod guard;
+pub mod host_fonts;
 pub mod hue_rule;
 pub mod import;
 mod import_move;
@@ -251,6 +252,8 @@ pub(crate) struct ConversionProof {
     after: import::RestoreStamp,
     image: Arc<cmd::convert::DngImage>,
     hash: String,
+    /// The raw's camera has an exposure offset that the DNG doesn't get ([`cmd::convert::camera_has_offset`]).
+    has_offset: bool,
 }
 
 type ConversionHashes = HashMap<PhotoId, ConversionProof>;
@@ -2872,10 +2875,20 @@ impl Session {
         let mut unchanged = HashMap::new();
         for step in ops {
             let Op::Relink { id, source: lightcraft_catalog::Source::File { path }, .. } = step else { continue };
-            let Some(proof @ ConversionProof { raw, before, after, .. }) = verified.get(id) else { continue };
+            let Some(proof @ ConversionProof { raw, before, after, has_offset, .. }) = verified.get(id) else { continue };
             let Some(current) = self.catalog.photo(*id) else { continue };
             let lightcraft_catalog::Source::File { path: from } = &current.source else { continue };
             let undo = path == raw;
+            // (a camera profile imported again since can have given the photo the offset the conversion found unused)
+            if !undo
+                && *has_offset
+                && let Some(look) = cmd::convert::offset_look(self, current)
+            {
+                return Err(EngineError::Other(format!(
+                    "{} stays on its original: its {look} now gets an exposure offset that a DNG cannot preserve.",
+                    current.file_name
+                )));
+            }
             let (original, output) = if undo { (path, from) } else { (from, path) };
             let stamp = import::copy_path_stamp(output);
             if !undo && stamp != Some(*after) && std::fs::symlink_metadata(output).is_ok() {

@@ -6,10 +6,13 @@
 //! colour look, the tone sliders and the toning controls (colour separation, highlight, shadow and
 //! mid-tone tints, roll-offs). The sliders are develop controls (`negative.*`); everything else,
 //! the measurement border included, goes through `develop.negative`.
+//!
+//! On a converted photo the Edit panel has a row that leads back here ([`edit_link`]).
 
 use craft::theme::TypeRole;
 use egui::{Color32, Sense, vec2};
 use lightcraft_catalog::PhotoId;
+use lightcraft_develop::DevelopSettings;
 use lightcraft_pipeline::negative::film::PRESETS;
 use serde_json::{Value, json};
 
@@ -202,6 +205,38 @@ fn picker_row(app: &mut LightcraftApp, ui: &mut egui::Ui, tool: &str, label: &st
     });
 }
 
+/// Set when [`edit_link`]'s button was activated by keyboard or a screen reader: the focus follows
+/// into this panel, to its checkbox.
+fn focus_request() -> egui::Id {
+    egui::Id::unique("lc-negative-link-focus")
+}
+
+/// The Edit panel's row for a converted photo (the conversion on and its section's eye on): that it
+/// is one, and the way back to the conversion.
+pub(super) fn edit_link(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings) {
+    if !(d.negative.enabled && d.section_enabled("negative")) {
+        return;
+    }
+    let t = Tokens::get(ui.ctx());
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    egui::Frame::NONE.inner_margin(crate::widgets::panel_margin(0.0, gap.section)).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new(crate::i18n::tr("Converted from a negative")).font(Tokens::role(ui, TypeRole::Body)).color(t.text_dim));
+            let b = text_button(ui, "negative-settings", "Conversion Settings", false);
+            if b.clicked() {
+                match app.run("panel.negative", json!({})) {
+                    // (a pointer click moves no focus: a focused control would keep keys from the app's shortcuts)
+                    Ok(_) if !crate::widgets::pointer_clicked(&b) => ui.data_mut(|d| {
+                        d.insert_temp(focus_request(), true);
+                    }),
+                    Ok(_) => {}
+                    Err(e) => app.toast_error(ui.ctx(), e),
+                }
+            }
+        });
+    });
+}
+
 /// Whether the active photo converts and shows its Film Base and Gray Point rows: the conversion is
 /// on in Advanced and its section is shown (the eye is on). The selector tools need all of it, so a
 /// click can't switch another photo's conversion on.
@@ -336,6 +371,11 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         let mut on = shown;
         let r = ui.checkbox(&mut on, crate::i18n::tr("Film negative"));
         register(ui, "check:negativeOn", r.rect);
+        if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) && ui.data_mut(|d| d.remove_temp::<bool>(focus_request())).is_some()
+        {
+            craft::ui::runtime::focus::request(ui.ctx(), craft::ui::runtime::focus::FocusTarget::Id(r.id));
+            r.scroll_to_me(None);
+        }
         if r.changed() {
             if !on {
                 put_selector_away(app);
@@ -343,6 +383,12 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             set(app, ui, json!({"on": on}));
         }
         ui.add_space(gap.stack);
+        if shown {
+            let note = crate::i18n::tr("These are negative conversion edits. Further settings are in Edit, after conversion.");
+            let r = ui.label(egui::RichText::new(note).font(Tokens::role(ui, TypeRole::Label)).color(t.text_dim));
+            register(ui, "negativeNote", r.rect);
+            ui.add_space(gap.stack);
+        }
         // (a conversion whose section is hidden keeps its mode until it is shown: a mode change sends
         // `on`, and either value would change more than the mode)
         ui.add_enabled_ui(!hidden, |ui| {

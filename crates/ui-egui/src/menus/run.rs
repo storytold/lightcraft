@@ -2717,7 +2717,7 @@ fn finish_export_previous(
 fn export_and_warn(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value) -> Result<Value, String> {
     let r = crate::control::export_active(app, p)?;
     let files = r.get("files").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
-    let needs_summary = files.iter().any(|f| f.get("error").is_some()) || crate::export_task::transparency_note(files).is_some();
+    let needs_summary = files.iter().any(|f| f.get("error").is_some()) || crate::export_task::loss_note(files).is_some();
     let summary = needs_summary.then(|| crate::export_task::export_summary(files, None, files.len(), false, None));
     let warning = r.get("warning").and_then(Value::as_str).filter(|_| r.get("background").is_none()).map(|w| crate::i18n::tr(w).to_string());
     let notes: Vec<String> = summary.into_iter().chain(warning).collect();
