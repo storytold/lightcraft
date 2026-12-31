@@ -134,13 +134,12 @@ pub(crate) fn one_file(a: &Path, b: &Path) -> bool {
     name_a.to_string_lossy().to_lowercase() == name_b.to_string_lossy().to_lowercase() && a.is_file() && b.is_file() && !(listed(a) && listed(b))
 }
 
-/// Whether `at`, a sidecar in the folder of `read`, is that same one, or says the very same in another letter case of its
-/// name. Unlike [`one_file`] it never goes through the folder, as it is asked for each photo of an import. One that can't
-/// be read is another one.
-fn one_packet(read: &Path, at: &Path) -> bool {
+/// [`one_file`] without going through the folder, as it is asked for each photo of an import. A folder that makes no
+/// difference of letter case has the file under every spelling, so also under one that no app gives a sidecar. Two entries
+/// of a folder that does stay two, also when they are links to one file or say the same.
+fn one_entry(read: &Path, at: &Path) -> bool {
     let name = |path: &Path| path.file_name().map(|name| name.to_string_lossy().to_lowercase());
-    let same_text = || read_import_sidecar(read).is_some_and(|text| read_import_sidecar(at) == Some(text));
-    read == at || (name(read) == name(at) && lightcraft_catalog::safe_file::same_file_identity(read, at).unwrap_or_else(same_text))
+    read == at || (name(read) == name(at) && read.with_extension("xMp").is_file())
 }
 
 /// Whether `path` is the sidecar with `ending` beside the file of `p`.
@@ -979,7 +978,7 @@ impl SidecarData {
     /// A sidecar beside `original` that isn't the one read.
     fn find_other(&self, original: &str, lookup: SidecarLookup) -> Option<SidecarEnding> {
         let read = self.beside_file.as_ref()?.beside(original);
-        let is_read = |at: &Path| read.as_deref().is_some_and(|read| one_packet(read, at));
+        let is_read = |at: &Path| read.as_deref().is_some_and(|read| one_entry(read, at));
         let other = |at: PathBuf| {
             let another = at.is_file() && !is_read(&at);
             another.then(|| SidecarEnding::of(&at, original)).flatten()
@@ -3032,32 +3031,53 @@ mod tests {
         assert!(super::content_changed(&p, &info));
     }
 
-    /// #6000: an import reads a sidecar through the same cap as every other sidecar read: a huge one is skipped, a
-    /// small one is read.
     /// The search for a photo's other sidecar, for each photo of an import, doesn't go through the folder: that would take a
-    /// time that grows with the square of the photos in it (review of #6787). Without the fix it does where letter case
-    /// makes no difference, as `photo.XMP` is there too then.
+    /// time that grows with the square of the photos in it (review of #6787). It still finds `photo.XMP` beside `photo.xmp`
+    /// where those are two, a link to the same file or a copy of it as well.
     #[test]
     fn looking_for_the_other_sidecar_of_an_imported_photo_does_not_list_its_folder() {
-        let dir = crate::tests_xmp::temp_dir("other-sidecar-listings");
-        let settings = serde_json::to_string(&lightcraft_develop::DevelopSettings::default()).unwrap();
-        let ours = lightcraft_meta::write_xmp(&Default::default(), Some(&settings));
-        let before = crate::rename::LISTINGS.get();
-        for (name, both) in [("a", false), ("b", true), ("c", false)] {
-            let original = dir.join(format!("{name}.jpg"));
-            std::fs::write(dir.join(format!("{name}.xmp")), &ours).unwrap();
-            if both {
-                std::fs::write(dir.join(format!("{name}.jpg.xmp")), &ours).unwrap();
+        for tells_case in [false, true] {
+            let dir = crate::tests_xmp::temp_dir(&format!("other-sidecar-listings-{tells_case}"));
+            #[cfg(windows)]
+            if tells_case {
+                let _ = std::process::Command::new("fsutil").args(["file", "setCaseSensitiveInfo"]).arg(dir.join(".")).arg("enable").output();
             }
-            let mut read = super::parse_sidecar(&ours, crate::crs::Target::Rendered).unwrap();
-            read.beside_file = Some(super::SidecarEnding(".xmp".into()));
-            read.note_other_at_import(&original.to_string_lossy());
-            assert_eq!(read.other_beside.is_some(), both, "{name}");
+            std::fs::write(dir.join("case.txt"), "").unwrap();
+            if tells_case && dir.join("CASE.txt").is_file() {
+                lightcraft_testkit::skip!(System, "the disk makes no difference of letter case");
+                continue;
+            }
+            let settings = serde_json::to_string(&lightcraft_develop::DevelopSettings::default()).unwrap();
+            let ours = lightcraft_meta::write_xmp(&Default::default(), Some(&settings));
+            let before = crate::rename::LISTINGS.get();
+            for other in ["", "jpg.xmp", "linked XMP", "copied XMP"] {
+                let stem = dir.join(format!("photo {other}").replace('.', " "));
+                let sidecar = stem.with_extension("xmp");
+                std::fs::write(&sidecar, &ours).unwrap();
+                let there = match other {
+                    "" => None,
+                    "jpg.xmp" => Some(stem.with_extension(other)),
+                    _ if !tells_case => continue,
+                    _ => Some(stem.with_extension("XMP")),
+                };
+                match (&there, other) {
+                    (Some(there), "linked XMP") => std::fs::hard_link(&sidecar, there).unwrap(),
+                    (Some(there), _) => std::fs::write(there, &ours).unwrap(),
+                    (None, _) => {}
+                }
+                let mut read = super::parse_sidecar(&ours, crate::crs::Target::Rendered).unwrap();
+                read.beside_file = Some(super::SidecarEnding(".xmp".into()));
+                read.note_other_at_import(&stem.with_extension("jpg").to_string_lossy());
+                let expected = there.map(|there| super::SidecarEnding(if there.extension().unwrap() == "XMP" { ".XMP" } else { ".jpg.xmp" }.into()));
+                assert_eq!(read.other_beside, expected, "{other:?}, tells case {tells_case}");
+            }
+            assert_eq!(crate::rename::LISTINGS.get(), before);
+            let _ = std::fs::remove_dir_all(&dir);
         }
-        assert_eq!(crate::rename::LISTINGS.get(), before);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #6000: an import reads a sidecar through the same cap as every other sidecar read: a huge one is skipped, a
+    /// small one is read.
     #[test]
     fn an_import_sidecar_over_the_cap_is_skipped() {
         let dir = crate::tests_xmp::temp_dir("import-sidecar-cap");
