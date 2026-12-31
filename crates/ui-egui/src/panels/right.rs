@@ -24,10 +24,10 @@ pub(crate) use crop::{tool_overlay_options, upright_note};
 #[cfg(test)]
 use history::{HistoryRow, history_row, short_time};
 use history::{activity, versions};
-pub(crate) use info::InfoData;
 use info::info;
 #[cfg(test)]
 pub(crate) use info::mixed_meta;
+pub(crate) use info::{InfoData, human_size};
 pub(crate) use keywords::forget_stale_enter_keywords;
 use keywords::keywords;
 

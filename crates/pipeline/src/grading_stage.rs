@@ -1,4 +1,4 @@
-//! Process V18's Colour Grading ([`lightcraft_develop::Process::V18`]), from a fitted model (`grading_stage_model`,
+//! Process V22's Colour Grading ([`lightcraft_develop::Process::V22`]), from a fitted model (`grading_stage_model`,
 //! written by `tools/lr_grading_charts.py fit`). `docs/grading-stage.md` records how it was measured and fitted. Per
 //! wheel (shadows, midtones, highlights, global):
 //! - an OkLab tint (a, b) by wheel hue and saturation: one smooth shape around the hue circle shared by the wheels,
@@ -9,7 +9,7 @@
 //!   direction), by their chroma and the angle between their hue and the tint's;
 //! - the wheel's Luminance as a lightness change by lightness.
 //!
-//! The wheels act on the same input colour and their changes add. The stage replaces the grading of V17 and earlier at the end of
+//! The wheels act on the same input colour and their changes add. The stage replaces the grading of V19 and earlier at the end of
 //! [`crate::colorops::ColorOps`], in the same place.
 
 use lightcraft_develop::{ColorGrading, DevelopSettings, Process, Wheel};
@@ -145,9 +145,9 @@ fn damping(w: usize) -> [[f32; 6]; 3] {
 }
 
 impl GradingStage {
-    /// The stage for `s`: `None` before V18 or when Colour Grading is neutral.
+    /// The stage for `s`: `None` before V22 or when Colour Grading is neutral.
     pub fn new(s: &DevelopSettings) -> Option<GradingStage> {
-        if s.process.process() < Process::V18 || s.grading.is_neutral() {
+        if s.process.process() < Process::V22 || s.grading.is_neutral() {
             return None;
         }
         let g: &ColorGrading = &s.grading;
@@ -216,22 +216,22 @@ mod tests {
         assert!((white - below).abs() < 0.25 * below.abs(), "no step at white: {below} then {white}");
     }
 
-    /// Default settings on process V18.
-    fn v18() -> DevelopSettings {
-        DevelopSettings { process: Process::V18.version(), ..Default::default() }
+    /// Default settings on process V22.
+    fn v22() -> DevelopSettings {
+        DevelopSettings { process: Process::V22.version(), ..Default::default() }
     }
 
-    /// The stage for V18 settings with Colour Grading set by `f`.
+    /// The stage for V22 settings with Colour Grading set by `f`.
     fn stage(f: impl Fn(&mut ColorGrading)) -> GradingStage {
-        let mut s = v18();
+        let mut s = v22();
         f(&mut s.grading);
         GradingStage::new(&s).expect("stage")
     }
 
     #[test]
-    fn only_v18_with_grading_gets_the_stage() {
-        assert!(GradingStage::new(&v18()).is_none());
-        let mut s = v18();
+    fn only_v22_with_grading_gets_the_stage() {
+        assert!(GradingStage::new(&v22()).is_none());
+        let mut s = v22();
         s.grading.shadows.hue = 200.0;
         assert!(GradingStage::new(&s).is_none(), "a hue without saturation is neutral");
         s.grading.shadows.sat = 30.0;

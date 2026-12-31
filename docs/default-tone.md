@@ -1,6 +1,11 @@
-# The default base curve for profiles without one (process V18)
+# The default base curve for profiles without one (process V22)
 
 > **Changes:** [revision history](#revision-history)
+
+> **Starts at process V22** (#7576). This was made as part of V18, but 0.23.0 had shipped V18 and V19 before it was
+> merged, so photos on those two keep the rendering of 0.23.0. The exception is a DNG with embedded edits whose preview fit
+> is discarded (#6762): 0.23.0 fitted its tone to that preview, edits included, so it can't be kept, and the default curve
+> replaces it from V18 on. "V18" below is the name it was measured and written under.
 
 Process V18 gives a raw rendered through a camera profile without a tone curve of its own the base tone Lightroom
 gives it, with LightCraft's own curve fitted to measurements of Camera Raw's output. V1 to V17 are unchanged
@@ -54,7 +59,7 @@ only a separate XMP sidecar, is unchanged. The exposure offset below is looked u
 
 **The exposure offset.** The chart is a DNG with a baseline exposure of 0. For a raw of another format (RW2, ARW, NEF
 and so on) Camera Raw uses an exposure offset of its own per camera, which the file does not carry and LightCraft
-does not know. `default_tone::camera_ev` holds the offsets that came with V18, and `default_tone::camera_ev_later` the one
+does not know. `default_tone::camera_ev` holds the offsets that came with the curve, and `default_tone::camera_ev_later` the one
 added in V49:
 
 | Camera | Offset (stops) | Measured on |
@@ -83,7 +88,7 @@ Other cameras get 0. Without the offset the S9 renders 1.1 lighter in lightness 
 α7CR 4.8 darker, so a camera not measured can be off by about that much, either way.
 
 A new offset changes how photos already edited through such a profile render, so it needs a process of its own. The
-loader puts the α7CR's in `SourceInfo::default_tone_later`, apart from V18's, and `default_tone::for_source` adds it from
+loader puts the α7CR's in `SourceInfo::default_tone_later`, apart from those, and `default_tone::for_source` adds it from
 V49 on. V18 to V48 render as before. A smart preview is built without the imported profile, so it shows neither this
 curve nor the offset; its stored facts have a field for the offset all the same.
 
@@ -149,3 +154,4 @@ With the measured grey steps instead of the fitted knots the series gives 0.69 a
 | 2026-12-03 | patch | Renumbered from V17 to V18, on top of V17: main took 17 for Apple ProRAW (#4196) |
 | 2026-12-24 | patch | Use the default curve for DNGs whose embedded edits rule out preview fitting (#4197) |
 | 2026-12-30 | minor | V49: exposure offset for the Sony α7CR's own raws (ILCE-7CR). V18 to V48 keep theirs |
+| 2026-12-31 | patch | Starts at V22 instead of V18, which 0.23.0 had shipped without it (#7576) |

@@ -198,6 +198,18 @@ const KELVIN_CENTRE: f64 = 7000.0;
 /// just past the centre (76 K against 100 K per 1 % of the track), so the thumb moves evenly across it.
 const KELVIN_KNEE: f64 = 1000.0;
 
+/// Convert Negative's Dynamic Range, whose default is no number but "automatic" ([`crate::Negative::stated_range`]).
+pub const RANGE: &str = "negative.range";
+
+/// Put a control back to its default (Dynamic Range: to automatic). Returns false for unknown ids.
+pub fn reset(s: &mut DevelopSettings, id: &str) -> bool {
+    if id == RANGE {
+        s.negative.range = crate::AUTOMATIC_RANGE;
+        return true;
+    }
+    find(id).is_some_and(|spec| set(s, id, spec.default))
+}
+
 macro_rules! controls {
     ($( $id:literal => $($field:ident).+ , $label:literal, $section:ident, $min:expr, $max:expr, $def:expr, $step:expr, $dec:expr, $track:expr; )*) => {
         /// All numeric develop controls, in panel order.
@@ -207,8 +219,10 @@ macro_rules! controls {
 
         /// Read a control value by id.
         pub fn get(s: &DevelopSettings, id: &str) -> Option<f64> {
+            // (3 stops that were set are stored as another number)
+            let shown = |v: f64| if id == RANGE { crate::settings::stated_range(v).unwrap_or(v) } else { v };
             match id {
-                $( $id => Some(s.$($field).+ as f64), )*
+                $( $id => Some(shown(s.$($field).+ as f64)), )*
                 _ => indexed_get(s, id),
             }
         }
@@ -223,6 +237,8 @@ macro_rules! controls {
                 v
             };
             let v = spec.clamp(v);
+            // (a range set to the number that means "automatic" is still one that was set: [`reset`] makes it automatic)
+            let v = if id == RANGE { crate::settings::stored_range(crate::settings::stated_range(v).or(Some(v))) } else { v };
             match id {
                 $( $id => { s.$($field).+ = v as _; true } )*
                 _ => indexed_set(s, id, v),
@@ -392,7 +408,7 @@ controls! {
     "negative.blacks" => negative.blacks, "Blacks", Negative, -50, 50, 0, 1, 0, Centered;
     "negative.fade" => negative.fade, "Fade", Negative, -100, 100, 0, 1, 0, Centered;
     "negative.glow" => negative.glow, "Glow", Negative, -100, 100, 0, 1, 0, Centered;
-    "negative.range" => negative.range, "Dynamic Range", Negative, 1, 10, 3, 0.1, 1, Plain;
+    "negative.range" => negative.range, "Dynamic Range", Negative, 1, 10, 3, 0.01, 2, Plain;
     "negative.separation" => negative.separation, "Color Separation", Negative, -50, 50, 0, 1, 0, Gradient { from: "#7a7a7a", to: "#e04a3a" };
     "negative.highlightHue" => negative.highlight_hue, "Highlight Hue", Negative, 0, 360, 0, 1, 0, Rainbow;
     "negative.highlightAmount" => negative.highlight_amount, "Highlight Amount", Negative, 0, 100, 0, 1, 0, Plain;
