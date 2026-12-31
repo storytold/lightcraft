@@ -1182,7 +1182,12 @@ impl crate::Session {
                 continue;
             };
             let own = info.content_hash.as_deref() == Some(known);
-            self.media.as_shot_rechecked.insert(id, stamp.filter(|_| !own));
+            if own || stamp.is_some() {
+                self.media.as_shot_rechecked.insert(id, stamp.filter(|_| !own));
+            } else {
+                // (another file, and nothing to tell by when it changes: a later edit reads it again)
+                self.media.as_shot_unread.insert(id);
+            }
             if !own {
                 continue;
             }
