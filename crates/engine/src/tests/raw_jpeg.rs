@@ -1195,3 +1195,48 @@ fn a_jpeg_with_edits_of_its_own_is_kept() {
     assert!(!s.catalog.photo(jpg).unwrap().deleted);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// With the preference on, the pairs among photos that join My Photos from Local, come back from Recently Deleted, or are
+/// duplicated, are stacked as an import's are, in the same undo step. With it off they are not.
+#[test]
+fn pairs_that_join_or_come_back_to_the_library_are_stacked() {
+    for on in [true, false] {
+        let dir = temp_dir(if on { "joining" } else { "joining-off" });
+        write_raw(&dir.join("DSC_0001.DNG"));
+        write_jpeg(&dir.join("DSC_0001.JPG"), 80);
+        let mut s = Session::new().with_fs();
+        s.execute("stack.keepRawJpegPairs", &json!({"on": on})).unwrap();
+        s.execute("library.browse", &json!({"path": dir.to_string_lossy()})).unwrap();
+        let (raw, jpg) = (id_named(&s, &dir, "DSC_0001.DNG"), id_named(&s, &dir, "DSC_0001.JPG"));
+        let ids = json!({"ids": [raw.0, jpg.0]});
+        assert_eq!(s.catalog.stacks().count(), 0, "browsing groups nothing");
+        for command in ["photo.addToLibrary", "photo.restore"] {
+            if command == "photo.restore" {
+                s.execute("photo.delete", &ids).unwrap();
+                assert_eq!(s.catalog.stacks().count(), 0);
+            }
+            let steps = s.undo.len();
+            let r = s.execute(command, &ids).unwrap();
+            let paired = |s: &Session| s.catalog.stack_of(raw).map(|st| st.photos.clone()) == Some(vec![raw, jpg]);
+            assert_eq!((paired(&s), r.get("paired")), (on, on.then_some(&json!(1))), "{command}: {r}");
+            assert_eq!(s.undo.len(), steps + 1, "{command}");
+            s.execute("edit.undo", &json!({})).unwrap();
+            let out = s.catalog.photo(jpg).is_some_and(|p| p.local || p.deleted) && s.catalog.photo(raw).is_some_and(|p| p.local || p.deleted);
+            assert!(out && s.catalog.stacks().count() == 0, "{command}");
+            s.execute("edit.redo", &json!({})).unwrap();
+            assert_eq!(paired(&s), on, "{command}");
+        }
+        let (stacks, steps) = (s.catalog.stacks().count(), s.undo.len());
+        s.selection = crate::Selection { ids: vec![raw, jpg], active: Some(raw) };
+        s.execute("photo.duplicate", &ids).unwrap();
+        assert_eq!((s.catalog.stacks().count(), s.undo.len()), (stacks + usize::from(on), steps + 1));
+        // a pair somebody took apart stays apart: Restore of photos that are not deleted brings nothing back
+        if on {
+            s.selection = crate::Selection::single(raw);
+            s.execute("stack.ungroup", &ids).unwrap();
+            s.execute("photo.restore", &ids).unwrap();
+            assert!(s.catalog.stack_of(raw).is_none());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

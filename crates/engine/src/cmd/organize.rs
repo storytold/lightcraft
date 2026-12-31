@@ -378,7 +378,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Keep RAW+JPEG Pairs Stacked",
             ["View", "Stacks"],
             None,
-            "{on?: bool (toggles when omitted)} → {on, stacks} — on: every RAW+JPEG pair in the library is stacked (as stack.rawJpegPairs {all: true}), and so are the pairs imports and folder.synchronize add from then on (the library preference import.pairRawJpeg). Off: the pairs' stacks are taken apart; a stack with any other photo in it stays. `stacks` is how many stacks the call made or took apart, in one undo step; undo leaves the preference as it is. Off by default. Asking for the state it already has brings the stacks in line with it",
+            "{on?: bool (toggles when omitted)} → {on, stacks} — on: every RAW+JPEG pair in the library is stacked (as stack.rawJpegPairs {all: true}), and so are the pairs that imports, folder.synchronize, photo.addToLibrary, photo.restore and photo.duplicate add or bring back from then on (the library preference import.pairRawJpeg). Off: the pairs' stacks are taken apart; a stack with any other photo in it stays. `stacks` is how many stacks the call made or took apart, in one undo step; undo leaves the preference as it is. Off by default. Asking for the state it already has brings the stacks in line with it",
             always,
             |s, p| {
                 let was = s.import_defaults.pair_raw_jpeg;

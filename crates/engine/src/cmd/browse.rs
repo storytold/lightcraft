@@ -258,9 +258,11 @@ fn add_to_library(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("photo.addToLibrary", crate::camera_import::ADD_REFUSED));
     }
     let n = ids.len();
-    let ops = ids.into_iter().map(|id| Op::SetLocal { id, local: false }).collect();
+    let ops = ids.iter().map(|id| Op::SetLocal { id: *id, local: false }).collect();
     s.commit("Add to My Photos", Op::Batch { ops })?;
-    Ok(json!({"added": n}))
+    let mut out = json!({"added": n});
+    crate::import::stack_joined_pairs(s, &ids, 1, "Add to My Photos", &mut out);
+    Ok(out)
 }
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -342,7 +344,15 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             forget_local
         ),
-        cmd!("photo.addToLibrary", "Add to My Photos", ["Photo"], None, "{ids?} — browsed (Local) photos join the library", always, add_to_library),
+        cmd!(
+            "photo.addToLibrary",
+            "Add to My Photos",
+            ["Photo"],
+            None,
+            "{ids?} — browsed (Local) photos join the library → {added, paired?: RAW+JPEG pairs stacked in the same undo step, with stack.keepRawJpegPairs on, pairError?: why they could not be}",
+            always,
+            add_to_library
+        ),
     ]
 }
 

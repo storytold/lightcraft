@@ -1055,11 +1055,22 @@ pub fn specs() -> Vec<CommandSpec> {
         },
         CommandSpec {
             explicit_targets: true,
-            ..cmd!("photo.restore", "Restore", ["Photo"], None, "{ids?}", has_selection, |s, p| {
-                // a photo restored while its file is on the way to the Trash would be taken out again
-                s.refuse_while_trashing("photo.restore")?;
-                for_targets(s, p, "Restore", |id| Some(Op::SetDeleted { id, deleted: false, deleted_at: None }))
-            })
+            ..cmd!(
+                "photo.restore",
+                "Restore",
+                ["Photo"],
+                None,
+                "{ids?} → {changed, paired?: RAW+JPEG pairs stacked in the same undo step, with stack.keepRawJpegPairs on, pairError?: why they could not be}",
+                has_selection,
+                |s, p| {
+                    // a photo restored while its file is on the way to the Trash would be taken out again
+                    s.refuse_while_trashing("photo.restore")?;
+                    let back: Vec<PhotoId> = s.targets(p)?.into_iter().filter(|id| s.catalog.photo(*id).is_some_and(|p| p.deleted)).collect();
+                    let mut out = for_targets(s, p, "Restore", |id| Some(Op::SetDeleted { id, deleted: false, deleted_at: None }))?;
+                    crate::import::stack_joined_pairs(s, &back, 1, "Restore", &mut out);
+                    Ok(out)
+                }
+            )
         },
         cmd!(
             "library.emptyRecentlyDeleted",
@@ -2038,7 +2049,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Lightroom Catalog",
             [],
             None,
-            "{path: .lrcat, or a Lightroom catalog backup .zip (unpacked to a temporary folder in the library, removed after reading; the zip is not changed), updateExisting?: false, fileTypes?: [extension, ...]}; only matching originals and their virtual copies are read and imported. Reports excludedImages. Direct import of paths, ratings, flags, metadata, keywords, collections, virtual copies & mapped edits. Archives source settings/history first. Existing edited photos are preserved unless updateExisting=true; source catalog is read-only. → {source, photos, imported, library, collections, preservedExistingEdits, inRecentlyDeleted, missing, failed, warnings, skipped, unmapped, archive, mapping, keptOwnProfile?: photos that kept their own profile and Amount, the one the default preset, the sidecar or the catalog gave being made for another camera}",
+            "{path: .lrcat, or a Lightroom catalog backup .zip (unpacked to a temporary folder in the library, removed after reading; the zip is not changed), updateExisting?: false, fileTypes?: [extension, ...]}; only matching originals and their virtual copies are read and imported. Reports excludedImages. Direct import of paths, ratings, flags, metadata, keywords, collections, virtual copies & mapped edits. Archives source settings/history first. Existing edited photos are preserved unless updateExisting=true; source catalog is read-only. → {source, photos, imported, library, collections, preservedExistingEdits, inRecentlyDeleted, missing, failed, warnings, skipped, unmapped, archive, mapping, keptOwnProfile?: photos that kept their own profile and Amount, the one the default preset, the sidecar or the catalog gave being made for another camera, paired?: RAW+JPEG pairs stacked, with stack.keepRawJpegPairs on, pairError?: why they could not be}",
             always,
             |s, p| {
                 let path = str_param(p, "path").ok_or_else(|| bad("library.importLightroom", "missing path"))?;

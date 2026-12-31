@@ -2383,6 +2383,12 @@ impl LightroomApply {
             self.index.collection_owners = index.collection_owners;
             self.data.warnings.extend(warnings);
         }
+        // (a photo the library had, or has in Recently Deleted, was not brought in)
+        let had = |id: &PhotoId| self.rows.preserved.contains(id) || self.rows.in_trash.contains(id);
+        let mut joined: Vec<PhotoId> = self.rows.ids.values().copied().filter(|id| !had(id)).collect();
+        joined.sort_unstable();
+        let mut pairs = json!({});
+        crate::import::stack_joined_pairs(s, &joined, 0, "Import Lightroom Catalog", &mut pairs);
         let kept_own_profile = self.rows.kept_own_profile.values().filter(|k| **k).count();
         let mut report = json!({
             "source": self.data.source,
@@ -2404,6 +2410,9 @@ impl LightroomApply {
         });
         if kept_own_profile > 0 {
             report["keptOwnProfile"] = Value::from(kept_own_profile);
+        }
+        for (key, said) in pairs.as_object().into_iter().flatten() {
+            report[key] = said.clone();
         }
         if !complete {
             report["cancelled"] = Value::Bool(true);

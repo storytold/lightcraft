@@ -965,6 +965,35 @@ fn a_background_import_joins_the_album_it_was_started_with() {
     let _ = std::fs::remove_dir_all(&lib);
 }
 
+/// The background run stacks RAW+JPEG pairs as the preference says, like the synchronous one, in its one undo step.
+#[test]
+fn a_background_import_stacks_raw_jpeg_pairs() {
+    let lib = temp_dir("imppairs");
+    let (raw, jpg) = (lib.join("raw.bin"), lib.join("jpg.bin"));
+    super::raw_jpeg::write_raw(&raw);
+    super::raw_jpeg::write_jpeg(&jpg, 90);
+    let (raw, jpg) = (std::fs::read(raw).unwrap(), std::fs::read(jpg).unwrap());
+    let (base, _seen, _h) = start_routes(8, move |path| {
+        let (id, name, bytes) = if path.contains("a1") { ("a1", "DSC_0001.DNG", &raw) } else { ("a2", "DSC_0001.JPG", &jpg) };
+        Some(if path.contains("original") {
+            reply_bytes(200, "application/octet-stream", bytes.clone())
+        } else {
+            reply_json(200, &json!({"id": id, "checksum": id, "originalFileName": name}).to_string())
+        })
+    });
+    let mut s = Session::new().with_fs();
+    s.immich_store = Some(lib.join("immich.json"));
+    s.open_library(&lib, false).unwrap();
+    add_server(&mut s, &base);
+    s.execute("stack.keepRawJpegPairs", &json!({"on": true})).unwrap();
+    let steps = s.undo.len();
+    s.execute("immich.import", &json!({"server": "Home", "ids": ["a1", "a2"], "background": true})).unwrap();
+    let finished = wait_for_import(&mut s);
+    assert_eq!((finished["report"]["imported"].as_array().map(Vec::len), &finished["report"]["paired"]), (Some(2), &json!(1)), "{finished}");
+    assert_eq!((s.catalog.stacks().count(), s.undo.len()), (1, steps + 1));
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
 #[test]
 fn an_import_targets_the_regular_album_that_is_current_when_it_starts() {
     for background in [false, true] {

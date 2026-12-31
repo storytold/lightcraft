@@ -100,7 +100,7 @@ pub struct ImportOptions {
     /// folder (Local) is never touched, as the preset and keywords never are.
     pub recipe: Vec<(String, f64)>,
     /// Treat a JPEG (or HEIF) next to a raw of the same name as one photo: each RAW+JPEG pair this
-    /// import adds is put in a collapsed stack of the two, the raw on top
+    /// import adds is put in a collapsed stack of the two, as a rule the raw on top
     /// ([`lightcraft_catalog::raw_jpeg`]). Off = both files are separate photos, as before.
     pub pair_raw_jpeg: PairRawJpeg,
 }

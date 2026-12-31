@@ -1599,6 +1599,23 @@ pub(crate) fn stack_raw_jpeg_pairs(s: &mut Session, ids: &[PhotoId]) -> crate::R
     Ok(pairs)
 }
 
+/// With Keep RAW+JPEG Pairs Stacked on: [`stack_raw_jpeg_pairs`] for photos a command just brought into the library in
+/// its last `steps` undo steps, which stay one step (`label`) with the stacks. `out`, the command's result, gets `paired`
+/// or `pairError`, as an import's has.
+pub(crate) fn stack_joined_pairs(s: &mut Session, ids: &[PhotoId], steps: usize, label: &str, out: &mut serde_json::Value) {
+    if !s.import_defaults.pair_raw_jpeg {
+        return;
+    }
+    match stack_raw_jpeg_pairs(s, ids) {
+        Ok(pairs) if pairs.is_empty() => {}
+        Ok(pairs) => {
+            s.merge_undo(steps + 1, label);
+            out["paired"] = pairs.len().into();
+        }
+        Err(e) => out["pairError"] = e.to_string().into(),
+    }
+}
+
 /// Move, after the commit: save the library, then remove each source whose destination is
 /// still intact. Nothing is removed when the library can't be saved: saved is on disk, not just
 /// handed to the catalog log's thread, which looks at the folder only when it writes (issue #3240),

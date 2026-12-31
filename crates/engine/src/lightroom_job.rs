@@ -738,7 +738,8 @@ impl LightroomImport {
         }
         let Self { steps, apply, archive_path, excluded_images, .. } = &mut self;
         let (report, before) = steps.run(s, |s| {
-            let before = s.before_step();
+            // (the collections, and the RAW+JPEG pairs)
+            let before = s.before_steps(2);
             match apply.finish(s, complete, archive_path.as_deref(), *excluded_images) {
                 Ok(report) => Ok((report, before)),
                 Err(e) => {
@@ -1110,6 +1111,22 @@ mod tests {
         assert_eq!(session.undo.get(session.undo.len() - 2).map(|e| e.label.as_str()), Some("earlier"));
         session.undo_step().unwrap();
         assert_eq!(session.catalog.len(), 1, "one undo takes the whole import back");
+    }
+
+    /// With Keep RAW+JPEG Pairs Stacked on, the pairs are stacked when all their edits are in, in the import's one step.
+    #[test]
+    fn raw_jpeg_pairs_of_a_catalog_are_stacked_in_the_import_step() {
+        for on in [true, false] {
+            let mut s = crate::Session::new();
+            s.import_defaults.pair_raw_jpeg = on;
+            let raw = [("fileFormat", serde_json::json!("RAW"))];
+            // (the two files in batches of their own)
+            let r = import_all(&mut s, vec![vec![photo(1, "/missing/DSC_1.NEF", &raw)], vec![photo(2, "/missing/DSC_1.jpg", &[])]]).report;
+            assert_eq!((r["imported"].as_u64(), r.get("paired")), (Some(2), on.then_some(&serde_json::json!(1))), "{r}");
+            assert_eq!((s.catalog.stacks().count(), s.undo.len()), (usize::from(on), 1));
+            s.undo_step().unwrap();
+            assert_eq!((s.catalog.len(), s.catalog.stacks().count()), (0, 0));
+        }
     }
 
     #[test]
