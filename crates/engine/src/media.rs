@@ -82,8 +82,9 @@ pub struct MediaCache {
     /// Frames that failed automatic film measurement on a read that may not be cached (a batch, a
     /// paste), with the fingerprint of the scan read. Dropped when a preview of other pixels arrives.
     unmeasurable_scans: HashMap<PhotoId, (NegativeFrame, Hash128)>,
-    /// Photos whose header was read again for their as-shot white balance ([`crate::Session::recheck_as_shot_wb`]).
-    pub(crate) as_shot_rechecked: HashSet<PhotoId>,
+    /// Photos whose header was read again for their as-shot white balance ([`crate::Session::recheck_as_shot_wb`]). With
+    /// a stamp, that was another file than the photo's: it isn't read again until the file at the path changes.
+    pub(crate) as_shot_rechecked: HashMap<PhotoId, Option<crate::import::RestoreStamp>>,
     /// The photos whose header couldn't be read for that in the running command, or in the drag it belongs to: the rest
     /// of it, a drag's commit included, doesn't try them again and goes on with the white it started from.
     pub(crate) as_shot_unread: HashSet<PhotoId>,

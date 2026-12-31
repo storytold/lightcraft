@@ -222,6 +222,43 @@ fn only_the_white_of_the_photos_own_file_is_taken() {
     }
 }
 
+/// Another file at the photo's path is read once. When the photo's own is put back, the next edit reads that.
+#[test]
+fn a_file_that_is_put_back_is_read_again() {
+    let (dir, mut s, ids, reads) = imported("put-back", WRONG);
+    let own = s.media.file_probe.clone().unwrap();
+    let probe = own.clone();
+    s.media.file_probe = Some(Arc::new(move |path| probe(path).map(|info| crate::media::ProbeInfo { content_hash: Some("another".into()), ..info })));
+    let edit = |s: &mut Session, temp: f64| s.execute("develop.set", &json!({"control": "wb.temp", "value": temp})).unwrap();
+    std::fs::write(dir.join("a.dng"), [7; 20]).unwrap();
+    edit(&mut s, 5500.0);
+    edit(&mut s, 5600.0);
+    assert_eq!(reads.load(Ordering::Relaxed), 1, "the same other file");
+    std::fs::write(dir.join("a.dng"), [0; 16]).unwrap();
+    s.media.file_probe = Some(own);
+    edit(&mut s, 5700.0);
+    assert_eq!((s.catalog.photo(ids[0]).unwrap().as_shot_wb, reads.load(Ordering::Relaxed)), (Some(RIGHT), 2));
+}
+
+/// A smart preview from before the fix, loaded while the original was offline, doesn't bring its wrong white back.
+#[test]
+fn an_old_smart_preview_does_not_override_the_corrected_white() {
+    let (_dir, mut s, ids, _) = imported("proxy", WRONG);
+    for (white, kept) in [(WRONG, RIGHT), ((5000.0, 5.0), (5000.0, 5.0))] {
+        let info = lightcraft_pipeline::SourceInfo { raw: true, as_shot_temp: white.0, as_shot_tint: white.1, ..Default::default() };
+        let mut preview = crate::media::DecodedSource::new(Arc::new(lightcraft_raster::Rgb32f::new(6, 4)), Some(info));
+        preview.from_proxy = true;
+        assert!(s.media.insert_source(ids[0], crate::media::SourceLevel::Preview, preview));
+        s.execute("develop.set", &json!({"control": "wb.temp", "value": 5500})).unwrap();
+        assert_eq!(s.catalog.photo(ids[0]).unwrap().as_shot_wb, Some(RIGHT));
+        let info = s.source_info(ids[0]);
+        assert_eq!((info.as_shot_temp, info.as_shot_tint), kept, "a preview that says {white:?}");
+        if white == WRONG {
+            assert_eq!(wb(&s, ids[0]), (5500.0, RIGHT.1));
+        }
+    }
+}
+
 /// Settings that are refused leave the photo's stored white as it was, and its file unread; the next ones that are taken
 /// start from the file's.
 #[test]
