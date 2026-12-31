@@ -966,6 +966,36 @@ fn a_raw_without_a_hash_is_decoded_before_its_jpeg_goes() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A raw whose file is exactly the one recorded may still be one that this version can't decode: its JPEG is the only
+/// picture of the two. It stays, also when the raws are read ahead, and on a disk without a Trash nothing offers to erase it.
+#[test]
+fn a_raw_that_does_not_decode_keeps_its_jpeg() {
+    let root = temp_dir("undecodable");
+    for folder in ["card", "nas"] {
+        let dir = root.join(folder);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (raw_file, jpg_file) = (dir.join("GOPR0001.DNG"), dir.join("GOPR0001.JPG"));
+        std::fs::write(&raw_file, crate::files::tests::gopro_vc5_dng()).unwrap();
+        write_jpeg(&jpg_file, 70);
+        let mut s = Session::new().with_fs();
+        s.trash = super::trash::folder_trash(&root.join("bin"));
+        s.execute("library.import", &json!({"paths": [raw_file, jpg_file], "pairRawJpeg": true})).unwrap();
+        let (raw, jpg) = (id_named(&s, &dir, "GOPR0001.DNG"), id_named(&s, &dir, "GOPR0001.JPG"));
+        let p = s.catalog.photo(raw).unwrap();
+        assert!(p.develops_raw() && p.content_hash.is_some(), "nothing recorded says that it does not decode");
+        assert_eq!(s.pair_jpegs_to_ask_about(&json!({"ids": [raw.0]})).unwrap().len(), 1);
+
+        assert_eq!(s.execute("photo.deletePairJpegs", &json!({"ids": [raw.0]})).unwrap(), json!({"changed": 0, "kept": 1}));
+        let (raws, _) = s.raws_to_read("photo.deletePairJpegs", &json!({"ids": [raw.0]})).expect("one raw to read");
+        assert!(crate::check_raws(raws, &Default::default(), &|_, _, _| {}).is_empty());
+        // (a disk without a Trash is reported as `noTrash`, which is what the Erase question is about)
+        let said = trash_keeping_raws(&mut s, jpg, || {}).expect_err("no JPEG went, and none may be erased").to_string();
+        assert!(said.contains("raw"), "it says why: {said}");
+        assert!(jpg_file.exists() && s.catalog.photo(jpg).is_some_and(|p| !p.deleted), "{folder}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// What was read ahead of a command counts only while the raw's file is untouched, and only for the raws that were read.
 #[test]
 fn a_raw_written_after_it_was_read_keeps_its_jpeg() {

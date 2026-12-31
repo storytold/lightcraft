@@ -1,8 +1,8 @@
 //! The raw that stands in for a JPEG which Delete JPEGs, Keep Raws removes.
 //!
 //! A JPEG goes only while the raw paired with it, the one reviewed, is still that raw: the same
-//! photo of the library, its file holding the bytes the library recorded, and of a kind this
-//! version develops. [`KeptRaw`] is taken from the library when the deletion is asked for, travels
+//! photo of the library, its file holding the bytes the library recorded, and those bytes decoded
+//! by this version. [`KeptRaw`] is taken from the library when the deletion is asked for, travels
 //! with it (the questions, the Trash job, an erase retry, Redo), and is checked against the
 //! library and then against the file where the JPEG goes.
 //!
@@ -28,7 +28,7 @@ pub struct KeptRaw {
     path: String,
     size: u64,
     bytes: Bytes,
-    /// Set once the file has been read and held what was recorded: how it was then.
+    /// Set once the file has been read, held what was recorded and developed: how it was then.
     seen: Option<Stamp>,
 }
 
@@ -61,8 +61,7 @@ impl Stamp {
 enum Bytes {
     /// The content hash of the whole file.
     Hash(String),
-    /// Added from its headers, so without a hash: the modification time seen then. The raw data
-    /// was not read at that time either, so it is decoded now.
+    /// Added from its headers, so without a hash: the modification time seen then.
     Stamp(Duration),
 }
 
@@ -104,8 +103,8 @@ impl KeptRaw {
         (self.jpeg, self.raw, &self.path, self.size, &self.bytes) == (other.jpeg, other.raw, &other.path, other.size, &other.bytes)
     }
 
-    /// Whether the raw's file holds what the library recorded (any thread). `tick` is called as the
-    /// file is read; `false` from it gives up, and the answer is then `false`. A raw [`check_raws`] read is not read
+    /// Whether the raw's file holds what the library recorded, and develops (any thread). `tick` is called as the file is
+    /// read; `false` from it gives up, and the answer is then `false`. A raw [`check_raws`] read is not read
     /// again: its file must not have been touched since.
     pub(crate) fn file_is_still(&self, tick: &mut dyn FnMut() -> bool) -> bool {
         // (the browser cannot look)
@@ -116,31 +115,32 @@ impl KeptRaw {
             }
     }
 
-    /// This raw with how its file was when it was read and held what was recorded.
+    /// This raw with how its file was when it was read, held what was recorded and developed.
     fn read_now(&self, tick: &mut dyn FnMut() -> bool) -> Option<KeptRaw> {
         let before = Stamp::of(&self.path)?;
         (self.read(tick) && Stamp::of(&self.path).as_ref() == Some(&before)).then(|| KeptRaw { seen: Some(before), ..self.clone() })
     }
 
+    /// Whether the file holds what was recorded, and those very bytes develop. A record says nothing of the second: files
+    /// are added from their headers, and a hash only says that the bytes are the same.
     fn read(&self, tick: &mut dyn FnMut() -> bool) -> bool {
         // (only a regular file: reading something else could wait for ever)
         let Ok(mut file) = crate::read_file::open_regular(&self.path) else { return false };
         let Ok(meta) = file.metadata() else { return false };
-        if meta.len() != self.size {
+        if meta.len() != self.size || self.size > crate::read_file::MAX_MEDIA_BYTES {
             return false;
         }
-        let mut piece = vec![0u8; PIECE];
-        let mut hasher = lightcraft_preview::Hasher128::new();
-        let mut whole = Vec::new();
-        match &self.bytes {
-            Bytes::Hash(_) => {}
-            Bytes::Stamp(stamp) => {
-                let same = meta.modified().ok().and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok()) == Some(*stamp);
-                if !same || usize::try_from(self.size).ok().is_none_or(|n| whole.try_reserve_exact(n).is_err()) {
-                    return false;
-                }
-            }
+        if let Bytes::Stamp(stamp) = &self.bytes
+            && meta.modified().ok().and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok()) != Some(*stamp)
+        {
+            return false;
         }
+        let mut whole = Vec::new();
+        if usize::try_from(self.size).ok().is_none_or(|n| whole.try_reserve_exact(n).is_err()) {
+            return false;
+        }
+        let mut hasher = lightcraft_preview::Hasher128::new();
+        let mut piece = vec![0u8; PIECE];
         let mut left = self.size;
         while left > 0 {
             if !tick() {
@@ -151,19 +151,24 @@ impl KeptRaw {
             if file.read_exact(buf).is_err() {
                 return false;
             }
-            match &self.bytes {
-                Bytes::Hash(_) => {
-                    hasher.update(buf);
-                }
-                Bytes::Stamp(_) => whole.extend_from_slice(buf),
-            }
+            hasher.update(buf);
+            whole.extend_from_slice(buf);
             left = left.saturating_sub(want as u64);
         }
-        match &self.bytes {
-            Bytes::Hash(hash) => hasher.finish().to_string() == *hash,
-            Bytes::Stamp(_) => crate::guard::catch("Checking a raw", || lightcraft_raw::decode(&whole).is_ok()).unwrap_or(false),
+        if let Bytes::Hash(hash) = &self.bytes
+            && hasher.finish().to_string() != *hash
+        {
+            return false;
         }
+        tick() && develops(whole)
     }
+}
+
+/// Whether a raw's `bytes` develop from the sensor data, as the app shows and exports them: not from an embedded preview.
+fn develops(bytes: Vec<u8>) -> bool {
+    const EDGE: usize = 256;
+    crate::guard::catch("Checking a raw", || crate::files::load_vec(bytes, EDGE, crate::media::RawDecode::default()).is_ok_and(|(_, src)| src.raw))
+        .unwrap_or(false)
 }
 
 fn recorded_bytes(raw: &Photo, path: &str) -> Option<Bytes> {
@@ -274,8 +279,8 @@ impl Session {
     }
 }
 
-/// Read each of `raws` (any thread): those whose file holds what the library recorded. `progress` gets the bytes read,
-/// the bytes there are, and the file in hand. A raw that gives nothing for a minute ends the reading, it and the rest
+/// Read each of `raws` (any thread): those whose file holds what the library recorded and develops. `progress` gets the
+/// bytes read, the bytes there are, and the file in hand. A raw that gives nothing for a minute ends the reading, it and the rest
 /// counting as not there, as does `cancel`.
 pub fn check_raws(raws: Vec<KeptRaw>, cancel: &AtomicBool, progress: &dyn Fn(u64, u64, &str)) -> Vec<KeptRaw> {
     let files: Vec<(u64, String)> = raws.iter().map(|k| (k.size, k.path.rsplit(['/', '\\']).next().unwrap_or_default().to_string())).collect();

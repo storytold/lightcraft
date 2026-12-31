@@ -32,8 +32,9 @@ fn with_pair(tag: &str) -> (Headless, PhotoId, PhotoId, Shoot) {
         p.file_name = name.into();
         p.captured = Some("2026-05-01T10:00:00".into());
         let path = dir.0.join(name);
-        std::fs::write(&path, "x").unwrap();
-        (p.file_size, p.content_hash) = (1, Some(lightcraft_preview::hash_bytes(b"x").to_string()));
+        let bytes = if kind == MediaKind::Raw { super::dng_redo::bayer_raw() } else { b"x".to_vec() };
+        std::fs::write(&path, &bytes).unwrap();
+        (p.file_size, p.content_hash) = (bytes.len() as u64, Some(lightcraft_preview::hash_bytes(&bytes).to_string()));
         p.source = Source::File { path: path.to_string_lossy().to_string() };
         s.catalog.apply(Op::RemovePhoto { id }).unwrap();
         s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
@@ -142,7 +143,7 @@ fn deleting_jpegs_asks_even_while_the_raw_is_away() {
     std::fs::remove_file(dir.0.join("DSC_1.NEF")).unwrap();
     crate::menubar::run_item(&mut h.app, "photo.deletePairJpegs", json!({})).unwrap();
     assert_eq!(h.app.ui.dialog, Some(Dialog::ConfirmDelete { count: 1 }));
-    std::fs::write(dir.0.join("DSC_1.NEF"), "x").unwrap();
+    std::fs::write(dir.0.join("DSC_1.NEF"), super::dng_redo::bayer_raw()).unwrap();
     assert!(!gone(&h, jpg));
 }
 
