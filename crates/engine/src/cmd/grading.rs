@@ -232,7 +232,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Link Wheel Hues",
             [],
             None,
-            "{rule: off|same|analogous|complementary|splitComplementary|triad, wheel?: shadows|midtones|highlights} — turn the other wheels to the rule's hues, `wheel` keeping its own (default: the most saturated), and from then on turn them whenever one wheel's hue changes; saturation and luminance stay each wheel's own and Global is not linked. off leaves the hues as they are. An edit that changes the hue of more than one of the three is taken as given. The rule is kept until the library closes → what grading.hueRule returns",
+            "{rule: off|same|analogous|complementary|splitComplementary|triad, wheel?: shadows|midtones|highlights} — turn the other wheels to the rule's hues, `wheel` keeping its own (default: the most saturated), and from then on turn them whenever one wheel's hue changes; saturation and luminance stay each wheel's own and Global is not linked. off leaves the hues as they are. An edit that names the hue of more than one of the three is taken as given. The rule is kept until the library closes → what grading.hueRule returns",
             can_edit_wheel,
             set_hue_rule
         ),

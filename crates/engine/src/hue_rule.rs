@@ -73,9 +73,9 @@ impl HueRule {
     }
 
     /// After an edit that took the wheels from `before` to `after`: when it changed the hue of one wheel, the others
-    /// turn with it. An edit that changed more of them (a script that names each) stays as it is. `color`: whether the
-    /// edit set a wheel's saturation too, so that 0 means "no color" and its hue, which then says nothing, stays where
-    /// the rule has it.
+    /// turn with it. An edit that changed more of them stays as it is, and one that names more than one is not for this
+    /// function at all ([`LinkedWheel::several_hues`]). `color`: whether the edit set a wheel's saturation too, so that
+    /// 0 means "no color" and its hue, which then says nothing, stays where the rule has it.
     pub(crate) fn follow(self, before: &ColorGrading, after: &mut ColorGrading, color: impl Fn(LinkedWheel) -> bool) {
         let mut turned = None;
         for ((name, old), new) in LinkedWheel::ALL.into_iter().zip(wheels(before)).zip(wheels(after)) {
@@ -109,6 +109,12 @@ pub(crate) enum LinkedWheel {
 impl LinkedWheel {
     /// In the order of [`HueRule::offsets`].
     const ALL: [Self; 3] = [Self::Shadows, Self::Midtones, Self::Highlights];
+
+    /// Whether an edit names the hues of more than one wheel (`named`: whether it sets a control). All of them are then
+    /// as it gives them, also one that was there already, so no wheel turns.
+    pub(crate) fn several_hues(named: impl Fn(&str) -> bool) -> bool {
+        ["grading.shadows.hue", "grading.midtones.hue", "grading.highlights.hue"].into_iter().filter(|control| named(control)).count() > 1
+    }
 
     /// The control of its saturation.
     pub(crate) fn sat_control(self) -> &'static str {

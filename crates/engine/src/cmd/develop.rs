@@ -618,6 +618,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let label = if vals.len() == 1 { controls::find(&vals[0].0).map(|c| c.label).unwrap_or("Edit").to_string() } else { "Edit".into() };
                 let angle = vals.iter().any(|(k, _)| k == CROP_ANGLE);
                 let wheel_color = |wheel: crate::hue_rule::LinkedWheel| vals.iter().any(|(k, _)| k == wheel.sat_control());
+                let hues_given = crate::hue_rule::LinkedWheel::several_hues(|control| vals.iter().any(|(k, _)| k == control));
                 let apply = |d: &mut DevelopSettings, info: &lightcraft_pipeline::SourceInfo, dims: (f64, f64)| {
                     let before = d.crop.geometry;
                     if vals.iter().any(|(k, _)| k == "wb.temp" || k == "wb.tint") {
@@ -646,7 +647,7 @@ pub fn specs() -> Vec<CommandSpec> {
                             let mut d = (*d).clone();
                             let info = s.source_info(id);
                             apply(&mut d, &info, crop_dims(s, id));
-                            if let Some(rule) = s.hue_rule(id) {
+                            if let Some(rule) = s.hue_rule(id).filter(|_| !hues_given) {
                                 rule.follow(&grading, &mut d.grading, wheel_color);
                             }
                             let mut op = s.develop_op(id, d, &label)?;
@@ -665,7 +666,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
                 let grading = d.grading;
                 apply(&mut d, &info, dims);
-                if let Some(rule) = s.hue_rule(id) {
+                if let Some(rule) = s.hue_rule(id).filter(|_| !hues_given) {
                     rule.follow(&grading, &mut d.grading, wheel_color);
                 }
                 s.names_wb = vals.iter().any(|(k, _)| k.starts_with("wb."));

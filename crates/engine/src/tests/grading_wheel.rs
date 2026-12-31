@@ -343,6 +343,25 @@ fn hues_moved_off_their_rule_do_not_jump_back() {
     assert_eq!(hues(&s), [5.0, 40.0, 100.0]);
 }
 
+/// Hues that one edit names are all as given, also when only one of them is another than before.
+#[test]
+fn an_edit_that_names_several_hues_turns_no_wheel() {
+    for named in [false, true] {
+        let mut s = tinted();
+        s.execute("develop.set", &json!({"control": "grading.midtones.hue", "value": 0})).unwrap();
+        s.execute("grading.setHueRule", &json!({"rule": "complementary", "wheel": "midtones"})).unwrap();
+        assert_eq!(hues(&s), [180.0, 0.0, 0.0]);
+        let mut edit = json!({"values": {"grading.shadows.hue": 0, "grading.midtones.hue": 0, "grading.highlights.hue": 0}});
+        if named {
+            edit["ids"] = json!([s.active().unwrap().0]);
+        }
+        for time in ["first", "second"] {
+            s.execute("develop.set", &edit).unwrap();
+            assert_eq!(hues(&s), [0.0; 3], "{time} time, with ids: {named}");
+        }
+    }
+}
+
 #[test]
 fn a_drag_of_a_wheel_keeps_the_link_it_began_with() {
     let drag = |s: &mut Session, highlights: &[i32]| {
