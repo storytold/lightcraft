@@ -49,6 +49,7 @@ use serde_json::Value;
 use crate::{EngineError, Result, Session};
 
 mod mask_curves;
+pub mod watch;
 
 /// Sidecar file naming.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,6 +69,8 @@ pub struct XmpPrefs {
     /// Write the sidecar after every change to a photo's metadata or develop settings.
     pub auto_write: bool,
     pub naming: SidecarNaming,
+    /// While running, re-read the sidecars other apps change (a poll of their size and modification time; see [`watch`]).
+    pub reread_changed: bool,
     /// Which frame face regions in files that don't say how the photo was turned (no `mwg-rs:Rotation`) are drawn on
     /// ([`lightcraft_meta::RegionFrame`]). Read when a photo is imported or its metadata is read from the file; never
     /// written. A value `prefs.json` holds that isn't one of the frames reads as the default, so the library's other
@@ -2249,6 +2252,7 @@ impl Session {
             sidecar_contents(&path, self.sidecar_packet_of(p), &(self.clock)(), gps_owned, captured_owned, &profile).map_err(err)?;
         write_atomic(&path, data.as_bytes()).map_err(err)?;
         self.note_sidecar_write(&path, data.as_bytes());
+        self.note_own_sidecar(&path);
         // our develop settings now stand beside the reference: from here on they say which profile it stood beside
         if read && let Err(e) = self.apply_system(Op::SetSidecarReadProfile { id, profile: None }) {
             log::warn!("{}: the profile read with its sidecar stays recorded: {e}", path.display());

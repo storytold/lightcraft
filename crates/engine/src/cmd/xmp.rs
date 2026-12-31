@@ -43,15 +43,33 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"written": written, "merged": merged, "backups": backups, "failed": failed}))
 }
 
+/// Whether applying `op` (from [`Session::read_sidecar_op_with_warnings`]) would change its photo.
+fn changes_photo(s: &Session, op: &Op) -> bool {
+    let differs = |id: &lightcraft_catalog::PhotoId, f: &dyn Fn(&lightcraft_catalog::Photo) -> bool| s.catalog.photo(*id).is_some_and(|p| f(p));
+    match op {
+        Op::Batch { ops } => ops.iter().any(|o| changes_photo(s, o)),
+        Op::SetRating { id, rating } => differs(id, &|p| p.rating != *rating),
+        Op::SetFlag { id, flag } => differs(id, &|p| p.flag != *flag),
+        Op::SetLabel { id, label } => differs(id, &|p| p.label != *label),
+        Op::SetMeta { id, meta } => differs(id, &|p| p.meta != **meta),
+        Op::SetCaptured { id, captured } => differs(id, &|p| p.captured != *captured),
+        Op::SetDevelop { id, settings, .. } => differs(id, &|p| *p.develop != **settings),
+        // the history step only comes with a changed `SetDevelop`
+        Op::PushHistory { .. } => false,
+        // an op this doesn't know yet counts as a change, so nothing a sidecar says is skipped
+        _ => true,
+    }
+}
+
 fn read(s: &mut Session, p: &Value) -> Result<Value> {
     let items = read_plan(s, p)?;
     let files = read_files(read_probe(s).as_ref(), &items, &AtomicBool::new(false), &|_| {});
-    read_apply(s, files)
+    read_apply(s, p, files)
 }
 
 /// A photo whose metadata `photo.readMetadataFromFile` reads: the photo as it was when the read was planned, and where to
 /// look for its sidecar.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct ReadItem {
     id: PhotoId,
     photo: Option<Arc<Photo>>,
@@ -118,9 +136,14 @@ pub fn read_files(probe: Option<&FileProbe>, items: &[ReadItem], cancel: &Atomic
 /// or updated meanwhile, whose file changed, or that is read for other preferences than the library has now, is left as it
 /// is and listed in `failed`: the read would put the sidecar over the edit. So is one whose sidecar is looked for in
 /// another place now: the naming preference changed, or a file that owns the shared sidecar was imported or removed.
-pub fn read_apply(s: &mut Session, files: Vec<ReadFiles>) -> Result<Value> {
+///
+/// `p` is the command's parameters. `onlyChanged` is for a caller that re-reads sidecars other apps may have touched: a
+/// photo whose sidecar says what the catalog already has gets no op, so no undo step and no log record.
+pub fn read_apply(s: &mut Session, p: &Value, files: Vec<ReadFiles>) -> Result<Value> {
+    let only_changed = p.get("onlyChanged").and_then(Value::as_bool).unwrap_or(false);
     let mut ops = Vec::new();
     let mut read = Vec::new();
+    let mut unchanged = Vec::new();
     let mut failed = Vec::new();
     let mut warnings = Vec::new();
     let lookups = s.sidecar_lookups(&files.iter().map(|f| f.id).collect::<Vec<_>>());
@@ -147,9 +170,15 @@ pub fn read_apply(s: &mut Session, files: Vec<ReadFiles>) -> Result<Value> {
         };
         match result {
             Ok(Some((op, from, mut photo_warnings))) => {
+                // a sidecar that changes nothing can still hold what LightCraft can't take (a camera profile,
+                // Upright): report it as a plain read would
+                warnings.append(&mut photo_warnings);
+                if only_changed && !changes_photo(s, &op) {
+                    unchanged.push(json!({"id": id.0, "from": from.display().to_string()}));
+                    continue;
+                }
                 ops.push(op);
                 read.push(json!({"id": id.0, "from": from.display().to_string()}));
-                warnings.append(&mut photo_warnings);
             }
             Ok(None) => failed.push(json!({"id": id.0, "error": "no XMP sidecar or embedded XMP"})),
             Err(e) => failed.push(json!({"id": id.0, "error": e})),
@@ -163,6 +192,9 @@ pub fn read_apply(s: &mut Session, files: Vec<ReadFiles>) -> Result<Value> {
         s.skip_auto_write = true;
     }
     let mut result = json!({"read": read, "failed": failed});
+    if only_changed {
+        result["unchanged"] = json!(unchanged);
+    }
     if !warnings.is_empty() {
         result["warnings"] = serde_json::to_value(warnings).unwrap_or_default();
     }
@@ -184,6 +216,10 @@ fn prefs(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(v) = given("autoWrite") {
         next.auto_write = v.as_bool().ok_or_else(|| bad(C, "`autoWrite` must be true or false"))?;
     }
+    if let Some(v) = given("rereadChanged") {
+        let r = v.as_bool().ok_or_else(|| bad(C, "`rereadChanged` must be true or false"))?;
+        next.reread_changed = r;
+    }
     if let Some(n) = text("naming", "stem|full")? {
         next.naming = match n {
             "stem" => SidecarNaming::Stem,
@@ -197,6 +233,10 @@ fn prefs(s: &mut Session, p: &Value) -> Result<Value> {
             "stored" => lightcraft_meta::RegionFrame::Stored,
             other => return Err(bad(C, format!("unknown regionFrame `{other}` (detect|stored)"))),
         };
+    }
+    if s.xmp.reread_changed != next.reread_changed {
+        // what was followed while it was on (or off) says nothing about what changed meanwhile: start from what is there
+        s.reset_sidecar_watch();
     }
     s.xmp = next;
     if p.as_object().is_some_and(|o| !o.is_empty()) {
@@ -226,7 +266,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Read Metadata from File",
                 ["Photo", "Metadata"],
                 None,
-                "{ids?} — reads each photo's XMP sidecar, or when there is none the packet import takes from the original (the XMP embedded in a raw, DNG, HEIF, PSD, JPEG XL, PNG, TIFF, WebP or JPEG, else, except for a JPEG, one written from a rating its Exif states; a JPEG's packet is read from its header alone): metadata, and develop settings only from a sidecar or a raw's embedded packet (the settings in a rendered file's packet are already in its pixels and are not applied), one undo step; never writes the sidecar, even with auto-write on; JPEG uses the first complete standard XMP APP1 before SOS/EOI, within 16 MiB of headers and 4096 marker/fill steps; an unreadable sidecar fails without embedded fallback; a virtual copy is not read (its settings live only in the library) and lands in `failed`, the rest are read; the app reads the files in the background and answers {background: true, count} at once (`wait: true` reads in place), leaving a photo edited meanwhile in `failed` → {read, failed, warnings?: [{path, code, profile?, mode?, fields?}]}",
+                "{ids?, onlyChanged?: bool} — reads each photo's XMP sidecar, or when there is none the packet import takes from the original (the XMP embedded in a raw, DNG, HEIF, PSD, JPEG XL, PNG, TIFF, WebP or JPEG, else, except for a JPEG, one written from a rating its Exif states; a JPEG's packet is read from its header alone): metadata, and develop settings only from a sidecar or a raw's embedded packet (the settings in a rendered file's packet are already in its pixels and are not applied), one undo step; never writes the sidecar, even with auto-write on; JPEG uses the first complete standard XMP APP1 before SOS/EOI, within 16 MiB of headers and 4096 marker/fill steps; an unreadable sidecar fails without embedded fallback; a virtual copy is not read (its settings live only in the library) and lands in `failed`, the rest are read; `onlyChanged: true` skips photos whose sidecar changes nothing (no undo step or log record for them) and lists them in `unchanged`; the app reads the files in the background and answers {background: true, count} at once (`wait: true` reads in place), leaving a photo edited meanwhile in `failed` → {read, failed, unchanged?: [{id, from}], warnings?: [{path, code, profile?, mode?, fields?}]}",
                 has_selection,
                 read
             )
@@ -236,7 +276,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "XMP Sidecar Preferences",
             [],
             None,
-            "{autoWrite?: bool, naming?: stem (IMG_1.xmp, default) | full (IMG_1.CR3.xmp), regionFrame?: detect (default: tell from the size the regions were drawn on) | stored (face regions without a rotation are on the photo as stored, before its orientation turns it; applies to photos imported or read from file afterwards, such as with photo.readMetadataFromFile)}; an unknown value or a wrong type refuses the whole call and changes nothing → current preferences (saved with the library)",
+            "{autoWrite?: bool, naming?: stem (IMG_1.xmp, default) | full (IMG_1.CR3.xmp), rereadChanged?: bool (while the app runs, re-read sidecars other apps change: library.sidecarScan), regionFrame?: detect (default: tell from the size the regions were drawn on) | stored (face regions without a rotation are on the photo as stored, before its orientation turns it; applies to photos imported or read from file afterwards, such as with photo.readMetadataFromFile)}; an unknown value or a wrong type refuses the whole call and changes nothing → current preferences (saved with the library)",
             always,
             prefs
         ),
@@ -250,6 +290,22 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, _| {
                 let written = s.retry_unsaved_sidecars();
                 Ok(json!({"written": written, "waiting": s.unsaved_sidecars()}))
+            }
+        ),
+        cmd!(
+            "library.sidecarScan",
+            "Re-read Changed Sidecars Now",
+            [],
+            None,
+            "{listing?: [[path, size, mtimeMicros]] (the photos' folders' .xmp files as listed by the caller, e.g. on a worker thread; see sidecar_watch_folders), at?: seconds (the caller's clock, for the settle time)} — with `rereadChanged` on (library.xmpPreferences), follows the sidecars' size and modification time and, once one has held still for 3 s, re-reads its photos like photo.readMetadataFromFile {onlyChanged: true}: one undo step, the sidecar is not written back. The first scan only records what exists; LightCraft's own writes are not read back; a photo whose automatic write is still waiting (library.retrySidecars) is skipped and reported once (conflict policy: #2603) → {updated: [id], unchanged, failed: [{id, error}], skipped: [id], waiting}",
+            always,
+            |s, p| {
+                let listing: Vec<(String, u64, u64)> = match p.get("listing").and_then(Value::as_array) {
+                    Some(l) => l.iter().filter_map(|e| Some((e.get(0)?.as_str()?.to_string(), e.get(1)?.as_u64()?, e.get(2)?.as_u64()?))).collect(),
+                    None => crate::sidecar::watch::list_sidecars(&s.sidecar_watch_folders()),
+                };
+                let at = p.get("at").and_then(Value::as_f64).unwrap_or_else(crate::sidecar::watch::now_secs);
+                s.scan_sidecars(&listing, at)
             }
         ),
         cmd!("library.toggleAutoWriteXmp", "Automatically Write Changes into XMP", ["File"], None, "{} → {autoWrite}", always, |s, _| {

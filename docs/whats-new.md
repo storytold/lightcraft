@@ -543,6 +543,13 @@
   been relinked to another raw and would have stayed as it was. Only copies on the photo's own file count now
   (issue #7207).
 
+### Pick up sidecars other apps change
+- Settings ▸ Import ▸ XMP sidecars has a new option, *Re-read sidecars changed by other apps*. With it on, an XMP sidecar
+  that another app or a sync tool changes while LightCraft is open is read again once the file is complete, a few
+  seconds later: the thumbnail and the Develop panel follow, as one undo step, and a quiet note says how many photos
+  were updated. The sidecar is not written back. A photo whose own sidecar write is still waiting is skipped.
+- It is off by default. `library.sidecarScan` does one pass on request (issue #3175).
+
 ### Read Metadata from File no longer applies a sidecar that isn't the photo's any more
 - If the sidecar naming preference changed while the files were read, or a raw with the photo's name was imported, the
   photo got what the other sidecar said. It is now left as it is and listed as failed, to be read again (issue #7187).

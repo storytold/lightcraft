@@ -157,6 +157,7 @@ mod scroll;
 mod section_edited;
 mod sidebar_folders_import;
 mod sidebar_reveal;
+mod sidecar_watch;
 mod slider_cancel;
 mod slider_reset;
 mod slideshow;

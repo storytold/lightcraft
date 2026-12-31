@@ -703,6 +703,9 @@ pub struct UiState {
     /// starts and once when the folder can be read again, and shown in Settings ▸ Import.
     #[serde(skip)]
     pub auto_import_error: Option<(String, String)>,
+    /// When the sidecars of the library's photos were last listed for changes by other apps (monotonic app time).
+    #[serde(skip)]
+    pub sidecar_scan_at: f64,
     /// When the automatic XMP writes that failed were last tried again (monotonic app time).
     #[serde(skip)]
     pub sidecar_retry_at: f64,
@@ -1288,6 +1291,7 @@ impl Default for UiState {
             was_focused: true,
             auto_import_at: 0.0,
             auto_import_error: None,
+            sidecar_scan_at: 0.0,
             sidecar_retry_at: 0.0,
             sidecars_waiting_in: None,
             known_cards: None,

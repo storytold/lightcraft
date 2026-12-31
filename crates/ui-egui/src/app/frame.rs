@@ -278,6 +278,86 @@ impl LightcraftApp {
             }
             ctx.request_repaint_after(std::time::Duration::from_secs(3));
         }
+        // Preferences → XMP sidecars → "Re-read sidecars changed by other apps": list the .xmp files of the photos'
+        // folders every few seconds (on a worker thread: they may be on a network share); the engine waits until a
+        // file has held still and re-reads its photos (issue #3175)
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.session.xmp.reread_changed {
+            const LABEL: &str = "Sidecar Scan";
+            const READ: &str = "Sidecar Read";
+            use lightcraft_engine::cmd::xmp::{ReadFiles, read_probe};
+            use lightcraft_engine::sidecar::watch::SidecarScan;
+            // as Auto Import: not while something else is changing the library
+            let busy = |app: &LightcraftApp| {
+                import::running(app)
+                    || app.sync.is_some()
+                    || app.sync_run.is_some()
+                    || sync::scanning_for_request(app)
+                    || app.lightroom.is_some()
+                    || app.session.immich_import.as_ref().is_some_and(|j| j.finished.is_none())
+            };
+            if now - self.ui.sidecar_scan_at >= 3.0 && !busy(self) && !self.tasks.is_running(LABEL) && !self.tasks.is_running(READ) {
+                self.ui.sidecar_scan_at = now;
+                let folders = self.session.sidecar_watch_folders();
+                let generation = self.session.library_generation();
+                let watch = self.session.sidecar_watch_generation();
+                let work = move || lightcraft_engine::sidecar::watch::list_sidecars(&folders);
+                // another library was opened meanwhile (those are not its sidecars), or the watch started over (the
+                // setting toggled: LightCraft's writes since are not in the listing, and priming with it would read them
+                // back as another app's change). Nor does a scan commit its undo step while an import or a folder sync is
+                // changing the library. A scan dropped here is found again by the next one.
+                let stale = move |app: &LightcraftApp| {
+                    app.session.library_generation() != generation || app.session.sidecar_watch_generation() != watch || busy(app)
+                };
+                let commit = |app: &mut LightcraftApp, ctx: &egui::Context, scan: SidecarScan, files: Vec<ReadFiles>| {
+                    let Ok(r) = app.session.execute_fn("library.sidecarScan", |s| s.finish_sidecar_scan(scan, files)) else { return };
+                    let count = |k: &str| r[k].as_array().map_or(0, Vec::len);
+                    let (updated, skipped) = (count("updated"), count("skipped"));
+                    let mut notes = Vec::new();
+                    if updated > 0 {
+                        notes.push(crate::i18n::tr_format!("Updated {} photo{} from XMP sidecars", updated, crate::i18n::plural_s(updated)));
+                    }
+                    if skipped > 0 {
+                        notes.push(crate::i18n::tr_format!(
+                            "Skipped {} photo{} whose own XMP sidecar write is still waiting",
+                            skipped,
+                            crate::i18n::plural_s(skipped)
+                        ));
+                    }
+                    if !notes.is_empty() {
+                        app.toast(ctx, notes.join(". "));
+                    }
+                };
+                let done = move |app: &mut LightcraftApp, ctx: &egui::Context, listing: Vec<(String, u64, u64)>| {
+                    if stale(app) {
+                        return;
+                    }
+                    let at = app.tick_now();
+                    let Ok(scan) = app.session.plan_sidecar_scan(&listing, at) else { return };
+                    if scan.is_empty() {
+                        return commit(app, ctx, scan, Vec::new());
+                    }
+                    // the photos' files are read on a worker too: an original is read in full
+                    let probe = read_probe(&app.session);
+                    let work = move || {
+                        let files = scan.read_files(probe.as_ref());
+                        (scan, files)
+                    };
+                    let done = move |app: &mut LightcraftApp, ctx: &egui::Context, (scan, files): (SidecarScan, Vec<ReadFiles>)| {
+                        if !stale(app) {
+                            commit(app, ctx, scan, files);
+                        }
+                    };
+                    if let Err(e) = tasks::spawn(app, READ, None, work, done) {
+                        log::warn!("{e}");
+                    }
+                };
+                if let Err(e) = tasks::spawn(self, LABEL, None, work, done) {
+                    log::warn!("{e}");
+                }
+            }
+            ctx.request_repaint_after(std::time::Duration::from_secs(3));
+        }
         // automatic XMP writes that failed (a network share offline): tried again every few seconds once their files
         // are reachable, and said once when they start waiting and once when they're written
         #[cfg(not(target_arch = "wasm32"))]
