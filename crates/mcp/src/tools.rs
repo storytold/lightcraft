@@ -128,7 +128,7 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
         tool(
             "command_batch",
             "Run commands",
-            "Run several commands in order: {steps: [{id, params?}], stop_on_error?: true}. Returns {completed, failed, results: [{ok, result | error}]}. An Edit In, erased-files, preset import or mask effect import result with `notSaved` (the library couldn't be saved), and an export that lists a photo with an `error` in `files`, keep `ok` and count as failed. A headless export is always synchronous, `background: true` or not; the desktop app's reply to `background: true` has no `files`, so it is not counted.",
+            "Run several commands in order: {steps: [{id, params?}], stop_on_error?: true}. Returns {completed, failed, results: [{ok, result | error}]}. An Edit In, export (photo files or a contact sheet), erased-files, preset import or mask effect import result with `notSaved` (the library couldn't be saved), an export that lists a photo with an `error` in `files`, and an Edit In or Open Original with a text in `failed` (the editor didn't open a file) or photos in `notMade` (they got no copy), keep `ok` and count as failed. A headless export is always synchronous, `background: true` or not; the desktop app's reply to `background: true` has no `files`, so it is not counted.",
             json!({
                 "steps": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "string"}, "params": {"type": "object", "additionalProperties": true}}, "required": ["id"], "additionalProperties": false}},
                 "stop_on_error": {"type": "boolean", "description": "Stop at the first failing step (default true)"}
@@ -207,7 +207,7 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
         tool(
             "set_develop",
             "Set develop settings",
-            "Edit a photo (one undo step each for values and settings). `values` sets sliders by control id (see list_controls), e.g. {\"light.exposure\": 0.7, \"light.contrast\": 20}. `settings` deep-merges a partial develop-settings JSON (as returned by get_develop). A change of `orientation` turns the photo's Upright correction with it, also when the settings are sent back whole (a copy read before a turn, or with its numbers rounded, still names the photo's own correction); a different `geometry.upright_transform` is taken as given, and a change of `geometry.upright` drops it to be solved again. To copy edits to other photos, run `develop.copy` and `develop.paste`, or `develop.sync`, with command_run: they keep each photo's own correction, while settings JSON taken from one photo carries that photo's.",
+            "Edit a photo (one undo step each for values and settings). `values` sets sliders by control id (see list_controls), e.g. {\"light.exposure\": 0.7, \"light.contrast\": 20}. `settings` deep-merges a partial develop-settings JSON (as returned by get_develop). A change of `orientation` turns the photo's Upright correction with it, also when the settings are sent back whole, even from a copy read before a turn. Send `geometry.upright_transform` back unrounded: with fewer than 6 decimals it can count as a different correction, and a different one is taken as given, not turned. A change of `geometry.upright` drops the photo's own correction; unless the same settings give another one, auto, level, vertical and full then solve a new one. To copy edits to other photos, run `develop.copy` and `develop.paste`, or `develop.sync`, with command_run: each photo keeps its own correction unless the Geometry group is among those copied. Then a photo of another file still keeps its own while its Upright mode stays the same, and otherwise drops it as above; an entry of the same file (a virtual copy) takes the source's, unless the settings were copied in a library opened before the current one. Settings JSON taken from one photo carries that photo's correction.",
             json!({
                 "id": photo_id,
                 "values": {"type": "object", "additionalProperties": {"type": "number"}, "description": "controlId → value"},
@@ -675,6 +675,20 @@ fn activate(b: &mut dyn Backend, args: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// [`activate`] for a tool that can still be refused: a photo that is already the only one selected is not selected
+/// again, as selecting commits an edit in progress and a refused export leaves it open. A state that can't be read
+/// is selected as before.
+fn activate_unless_selected(b: &mut dyn Backend, args: &Value) -> Result<(), String> {
+    if let Some(id) = args.get("id").and_then(Value::as_u64)
+        && let Ok(state) = exec(b, "library.state", json!({}))
+        && state["selection"]["active"].as_u64() == Some(id)
+        && state["selection"]["ids"].as_array().is_some_and(|ids| ids.len() == 1 && ids[0].as_u64() == Some(id))
+    {
+        return Ok(());
+    }
+    activate(b, args)
+}
+
 /// Where the backend writes a render or screenshot for us to read back: `<tag>.png` in a new
 /// `lightcraft-mcp-<pid>-<random>` folder in the temp dir, private to this user on Unix (0700).
 /// Straight in a shared /tmp, other users could read the PNG, and a name they took first made the
@@ -1071,7 +1085,7 @@ pub(crate) fn call_tool_with_access(b: &mut dyn Backend, name: &str, args: &Valu
             }
         })),
         "render_photo" => render_photo(b, args),
-        "export" => ToolResult::from(activate(b, args).and_then(|_| {
+        "export" => ToolResult::of_command(activate_unless_selected(b, args).and_then(|_| {
             exec(
                 b,
                 "app.export",

@@ -470,7 +470,7 @@ fn apply_with_copies(s: &mut Session, results: Vec<Probed>, copies: &Copies) -> 
         s.apply_system(Op::Batch { ops })?;
     }
     for id in &changed {
-        s.media.forget(*id);
+        s.media.forget_pixels(*id);
     }
     Ok(found)
 }

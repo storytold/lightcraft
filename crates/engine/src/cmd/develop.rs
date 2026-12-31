@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use lightcraft_catalog::{Op, PhotoId, Version};
+use lightcraft_catalog::{HistoryStep, Op, PhotoId, Version};
 use lightcraft_develop::{DevelopSettings, Preset, ProcessVersion, Section, SettingsGroup, Treatment, Upright, WbMode, controls};
 use lightcraft_geom::{CropGeometry, CropHandle, MIN_CROP_FRACTION, Point, Rect, crop_box, crop_fit_angle, drag_crop};
 use serde_json::{Value, json};
@@ -97,6 +97,16 @@ fn store_edit(s: &mut Session, id: PhotoId, d: DevelopSettings, label: &str, nam
         s.set_develop(id, d, label)?;
     }
     ok()
+}
+
+fn history_control_id(id: &str) -> String {
+    let mut parts = id.splitn(3, '.');
+    if let (Some(family), Some(index), Some(field)) = (parts.next(), parts.next(), parts.next())
+        && let Ok(index) = index.parse::<usize>()
+    {
+        return format!("{family}.{index}.{field}");
+    }
+    id.into()
 }
 
 fn section_param(p: &Value, c: &str) -> Result<Section> {
@@ -263,6 +273,26 @@ pub(super) fn crop_dims(s: &Session, id: PhotoId) -> (f64, f64) {
     let (w, h) = p.map(|p| (p.width.max(1) as f64, p.height.max(1) as f64)).unwrap_or((3.0, 2.0));
     let o = p.map(|p| p.develop.orientation).unwrap_or_default();
     if o.swaps_axes() { (h, w) } else { (w, h) }
+}
+
+/// What a crop command says of a photo whose stored size has another shape than its file
+/// ([`Session::stored_shape_is_wrong`]).
+const WRONG_STORED_SHAPE: &str = "the size stored for this photo doesn't match its file, so the crop comes out in the wrong shape: run photo.reload, then crop.reset, and crop again";
+
+/// [`edit`] for a crop worked out from the photo's size ([`crop_dims`]): the result has a `warning` when that size is
+/// known to be wrong.
+fn crop_edit(s: &mut Session, c: &str, label: &str, f: impl FnOnce(&mut DevelopSettings) -> Result<()>) -> Result<Value> {
+    let id = active(s, c)?;
+    let out = edit(s, c, label, f)?;
+    Ok(warn_wrong_shape(s, id, out))
+}
+
+/// `out`, the answer of a crop command for photo `id`, with the `warning` [`crop_edit`] gives.
+fn warn_wrong_shape(s: &Session, id: PhotoId, mut out: Value) -> Value {
+    if s.stored_shape_is_wrong(id) {
+        out["warning"] = json!(WRONG_STORED_SHAPE);
+    }
+    out
 }
 
 /// A suggestion protects one photo. Keep its validation and commit together:
@@ -624,15 +654,21 @@ pub fn specs() -> Vec<CommandSpec> {
                     }
                     refit_crop_angle(angle, before, d, dims);
                 };
+                let control = (vals.len() == 1).then(|| history_control_id(&vals[0].0));
                 if let Some(ids) = super::photo_ids(p, "develop.set")? {
+                    let single = ids.len() == 1;
                     let ops = ids
                         .iter()
-                        .filter_map(|id| s.develop_of(*id).map(|d| (*id, d)))
-                        .filter_map(|(id, d)| {
+                        .filter_map(|&id| {
+                            let d = s.develop_of(id)?;
                             let mut d = (*d).clone();
                             let info = s.source_info(id);
                             apply(&mut d, &info, crop_dims(s, id));
-                            s.develop_op(id, d, &label)
+                            let mut op = s.develop_op(id, d, &label)?;
+                            if single {
+                                s.note_history_control(&mut op, control.clone());
+                            }
+                            Some(op)
                         })
                         .collect();
                     s.commit(&label, Op::Batch { ops })?;
@@ -641,11 +677,11 @@ pub fn specs() -> Vec<CommandSpec> {
                 let id = active(s, "develop.set")?;
                 let info = s.source_info(id);
                 let dims = crop_dims(s, id);
-                let names_wb = vals.iter().any(|(k, _)| k.starts_with("wb."));
-                edit_naming_wb(s, "develop.set", &label, names_wb, |d| {
-                    apply(d, &info, dims);
-                    Ok(())
-                })
+                let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
+                apply(&mut d, &info, dims);
+                s.names_wb = vals.iter().any(|(k, _)| k.starts_with("wb."));
+                s.set_develop_control(id, d, &label, control)?;
+                ok()
             }
         ),
         cmd!("develop.adjust", "Nudge Develop Value", [], None, "{control, delta, interaction?: number}", has_active, |s, p| {
@@ -654,21 +690,22 @@ pub fn specs() -> Vec<CommandSpec> {
             let delta = f64_req(p, "delta", "develop.adjust")?;
             let id = active(s, "develop.adjust")?;
             let (info, dims) = (s.source_info(id), crop_dims(s, id));
-            edit_naming_wb(s, "develop.adjust", spec.label, c.starts_with("wb."), |d| {
-                let before = d.crop.geometry;
-                if c == "wb.temp" || c == "wb.tint" {
-                    lightcraft_pipeline::local::normalize_wb(d, &info);
-                    if d.wb.mode == WbMode::AsShot {
-                        d.wb.temp = info.as_shot_temp;
-                        d.wb.tint = info.as_shot_tint;
-                    }
-                    d.wb.mode = WbMode::Custom;
+            let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
+            let before = d.crop.geometry;
+            if c == "wb.temp" || c == "wb.tint" {
+                lightcraft_pipeline::local::normalize_wb(&mut d, &info);
+                if d.wb.mode == WbMode::AsShot {
+                    d.wb.temp = info.as_shot_temp;
+                    d.wb.tint = info.as_shot_tint;
                 }
-                let v = controls::get(d, &c).unwrap_or(spec.default);
-                controls::set(d, &c, v + delta);
-                refit_crop_angle(c == CROP_ANGLE, before, d, dims);
-                Ok(())
-            })
+                d.wb.mode = WbMode::Custom;
+            }
+            let v = controls::get(&d, &c).unwrap_or(spec.default);
+            controls::set(&mut d, &c, v + delta);
+            refit_crop_angle(c == CROP_ANGLE, before, &mut d, dims);
+            s.names_wb = c.starts_with("wb.");
+            s.set_develop_control(id, d, spec.label, Some(history_control_id(&c)))?;
+            ok()
         }),
         cmd!("develop.merge", "Apply Settings JSON", [], None, "{settings: partial DevelopSettings JSON, label?}", has_active, |s, p| {
             let partial = p.get("settings").cloned().ok_or_else(|| bad("develop.merge", "missing settings"))?;
@@ -699,10 +736,15 @@ pub fn specs() -> Vec<CommandSpec> {
             // (Auto keeps its mode and reads them back); a partial that names Auto, or brings it, is the photo's own
             // Auto, worked out by the commit
             let numbers_only = partial.get("wb").and_then(Value::as_object).is_some_and(|w| !w.contains_key("mode"));
+            // (a partial that names `masks` puts those in place of the photo's: see `Session::note_masks_merged`)
+            let merged_masks = partial.get("masks").is_some().then(|| d.masks.clone());
             if numbers_only && before.wb.mode == WbMode::Auto && super::converts_alike(&before, &d) {
                 s.set_develop_with_wb_numbers(id, d, &label)?;
             } else {
                 s.set_develop(id, d, &label)?;
+            }
+            if let Some(after) = merged_masks {
+                s.note_masks_merged(id, &before.masks, &after);
             }
             ok()
         }),
@@ -1454,7 +1496,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         bad("crop.set", format!("rect is smaller than the smallest crop ({} % of the shorter side)", MIN_CROP_FRACTION * 100.0))
                     })
                 };
-                edit(s, "crop.set", "Crop", |d| {
+                crop_edit(s, "crop.set", "Crop", |d| {
                     if let Some(lock) = initial_lock
                         && d.crop == lightcraft_develop::Crop::default()
                     {
@@ -1519,7 +1561,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     _ => return Err(bad("crop.drag", "`start` needs 4 numbers")),
                 };
                 let keep_ratio = bool_or(p, "keepRatio", false);
-                edit(s, "crop.drag", "Crop", |d| {
+                crop_edit(s, "crop.drag", "Crop", |d| {
                     let start = CropGeometry { rect: given.unwrap_or(d.crop.geometry.rect), angle: d.crop.geometry.angle };
                     // A locked crop keeps the shape it has: the lock stores a width:height tuple whose
                     // orientation is reinterpreted per image, so the frame itself is the truth.
@@ -1548,7 +1590,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 };
                 let (from, to) = (point("from")?, point("to")?);
                 let keep_ratio = bool_or(p, "keepRatio", false);
-                edit(s, "crop.box", "Crop", |d| {
+                crop_edit(s, "crop.box", "Crop", |d| {
                     let angle = d.crop.geometry.angle;
                     // same truth as crop.drag: a locked crop keeps the shape it has; Shift holds it for
                     // one gesture without touching the lock
@@ -1584,7 +1626,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let min_side = MIN_CROP_FRACTION * w.min(h) * (1.0 - 1e-9);
                 let above_min = |g: CropGeometry| g.rect.width() * w >= min_side && g.rect.height() * h >= min_side;
                 let from = from.filter(|c| above_min(*c));
-                edit(s, "crop.straighten", "Straighten", |d| {
+                crop_edit(s, "crop.straighten", "Straighten", |d| {
                     let fitted = match from {
                         Some(c) => d.crop.geometry.with_angle_from(c.rect, c.angle, angle, w, h),
                         None => d.crop.geometry.with_angle(angle, w, h),
@@ -1620,13 +1662,17 @@ pub fn specs() -> Vec<CommandSpec> {
                 let info = s.source_info(id);
                 let d = s.develop_of(id).unwrap_or_default();
                 let Some(level) = lightcraft_pipeline::upright::level_degrees(&src, &info, &d) else {
-                    return Ok(json!({"changed": false, "reason": "no dominant horizontal or vertical lines"}));
+                    return Ok(warn_wrong_shape(s, id, json!({"changed": false, "reason": "no dominant horizontal or vertical lines"})));
                 };
                 // Same convention as the crop angle (verified: a horizon descending 6° to the right
                 // comes out level with angle = level ≈ −6°).
                 let angle = level.clamp(-45.0, 45.0);
-                s.execute("crop.straighten", &json!({"angle": (angle * 100.0).round() / 100.0}))?;
-                Ok(json!({"changed": true, "angle": angle}))
+                let turned = s.execute("crop.straighten", &json!({"angle": (angle * 100.0).round() / 100.0}))?;
+                let mut result = json!({"changed": true, "angle": angle});
+                if let Some(warning) = turned.get("warning") {
+                    result["warning"] = warning.clone();
+                }
+                Ok(result)
             }
         ),
         cmd!(
@@ -1634,7 +1680,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Crop Aspect",
             [],
             None,
-            "{aspect: \"original\"|\"free\"|\"current\" (lock the crop's present shape)|\"toggle\" (lock ↔ free)|\"1x1\"|\"4x5\"|\"8.5x11\"|\"5x7\"|\"2x3\"|\"4x3\"|\"16x9\"|\"16x10\"|[w,h], orientation?: \"crop\"|\"given\", interaction?: number} — a named ratio takes the crop's present orientation (landscape, or portrait after X); [w,h] is used as given (taller than wide → portrait); `orientation` overrides either",
+            "{aspect: \"original\"|\"free\"|\"current\" (lock the crop's present shape)|\"toggle\" (lock ↔ free)|\"1x1\"|\"4x5\"|\"8.5x11\"|\"5x7\"|\"2x3\"|\"4x3\"|\"16x9\"|\"16x10\"|[w,h], orientation?: \"crop\"|\"given\", interaction?: number} — a named ratio takes the crop's present orientation (landscape, or portrait after X); [w,h] is used as given (taller than wide → portrait); `orientation` overrides either. This command, crop.set, crop.drag, crop.box, crop.straighten, crop.autoStraighten and crop.rotateAspect return {warning} when the photo's stored size doesn't match its file, so the crop comes out in the wrong shape (known once the photo was rendered)",
             has_active,
             |s, p| {
                 let id = active(s, "crop.aspect")?;
@@ -1655,7 +1701,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 };
                 if lock_current {
                     // lock to the rectangle as it is: no refit
-                    return edit(s, "crop.aspect", "Lock Crop Aspect", |d| {
+                    return crop_edit(s, "crop.aspect", "Lock Crop Aspect", |d| {
                         let r = d.crop.geometry.rect_px(w, h);
                         d.crop.aspect = Some(((r.width() * 100.0).round().max(1.0) as u32, (r.height() * 100.0).round().max(1.0) as u32));
                         Ok(())
@@ -1677,7 +1723,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     },
                     _ => return Err(bad("crop.aspect", "missing aspect")),
                 };
-                edit(s, "crop.aspect", "Crop Aspect", |d| {
+                crop_edit(s, "crop.aspect", "Crop Aspect", |d| {
                     if aspect.is_none() {
                         d.crop.aspect = None;
                     } else {
@@ -1690,7 +1736,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("crop.rotateAspect", "Rotate Crop Aspect", [], Some("X"), "{interaction?: number}", has_active, |s, _| {
             let id = active(s, "crop.rotateAspect")?;
             let (w, h) = crop_dims(s, id);
-            edit(s, "crop.rotateAspect", "Rotate Crop", |d| {
+            crop_edit(s, "crop.rotateAspect", "Rotate Crop", |d| {
                 let r = d.crop.geometry.rect_px(w, h);
                 // a degenerate crop has no aspect to rotate: fall back to the image's own
                 let a = Some(r.height() / r.width()).filter(|a| a.is_finite() && *a > 0.0);
@@ -2225,10 +2271,19 @@ pub fn specs() -> Vec<CommandSpec> {
             let id = active(s, "history.clear")?;
             let d = s.develop_of(id).unwrap_or_default();
             // the settings it keeps are where History starts again, kept below the edits after it as the Import step is (#4203)
-            let history = vec![lightcraft_catalog::HistoryStep { label: "Cleared History".into(), settings: d, start: true }];
+            let history = vec![HistoryStep { label: "Cleared History".into(), settings: d, start: true, control: None }];
             s.commit("Clear History", Op::Batch { ops: vec![Op::SetHistory { id, history }, Op::SetHistoryCursor { id, cursor: None }] })?;
             ok()
         }),
+        cmd!(
+            "history.compress",
+            "Compress History",
+            [],
+            None,
+            "{} — keeps the last edit per identifiable control in each run through the current step → {removed}",
+            has_active,
+            |s, _| compress_history(s)
+        ),
         cmd!(
             "history.restore",
             "Go to History Step",
@@ -2279,6 +2334,38 @@ pub fn specs() -> Vec<CommandSpec> {
             ok()
         }),
     ]
+}
+
+fn compress_history(s: &mut Session) -> Result<Value> {
+    let c = "history.compress";
+    let id = active(s, c)?;
+    let photo = s.catalog.photo(id).ok_or_else(|| bad(c, "no photo"))?;
+    let Some(current) = photo.history_index() else { return Ok(json!({"removed": 0})) };
+    let mut history = Vec::with_capacity(photo.history.len());
+    let mut seen = HashSet::new();
+    let exported: HashSet<_> = photo.history_exports.iter().copied().chain(s.pending_history_export_serials(id)).collect();
+    for step in photo.history[..=current].iter().skip(1).rev() {
+        if let Some(control) = step.control.as_ref().filter(|control| !step.start && controls::find(&control.id).is_some()) {
+            if exported.contains(&control.serial) {
+                seen.clear();
+            }
+            if !seen.insert(control.id.as_str()) {
+                continue;
+            }
+        } else {
+            seen.clear();
+        }
+        history.push(step.clone());
+    }
+    history.push(photo.history[0].clone());
+    history.reverse();
+    let removed = current + 1 - history.len();
+    if removed > 0 {
+        let cursor = photo.history_cursor.map(|_| current - removed);
+        history.extend_from_slice(&photo.history[current + 1..]);
+        s.commit("Compress History", Op::Batch { ops: vec![Op::SetHistory { id, history }, Op::SetHistoryCursor { id, cursor }] })?;
+    }
+    Ok(json!({"removed": removed}))
 }
 
 /// Load History step `i` of photo `id` and put the cursor there, without adding a step: the later

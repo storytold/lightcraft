@@ -340,15 +340,25 @@ fn a_folder_named_with_a_space_at_its_edge_is_not_its_neighbor() {
     let _ = std::fs::remove_dir_all(&lib);
 }
 
-/// Pump until the job ends (at most `max` times); returns the pump's last reply.
+/// Pump until the job ends, for at most a minute; returns the pump's last reply. A read's files are read by a worker,
+/// which a busy computer can keep waiting: pumps that find nothing new only take time. `max` is a loose cap on how
+/// many times the reported progress can change; it does not bound the number of pumps.
 fn pump_until_done(f: &mut Fixture, max: usize) -> Value {
-    for _ in 0..max {
+    let started = std::time::Instant::now();
+    let (mut pumps, mut done) = (0, Value::Null);
+    while pumps < max && started.elapsed() < std::time::Duration::from_secs(60) {
         let r = f.s.execute("folder.metadataPump", &json!({"budgetMs": 1})).unwrap();
         if r["running"] == false {
             return r;
         }
+        if r["done"] == done {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        } else {
+            pumps += 1;
+            done = r["done"].clone();
+        }
     }
-    panic!("the job did not end in {max} pumps");
+    panic!("the job did not end within a minute or {max} changes of its progress: {done} done");
 }
 
 /// Pump with no budget until `n` photos of a background read are done; returns the pump's reply. A read's files are
@@ -635,4 +645,21 @@ fn a_paced_read_follows_a_change_of_the_sidecar_naming() {
     let r = pump_until_done(&mut f, 1000);
     assert_eq!((count(&r["result"], "read"), count(&r["result"], "failed")), (3, 0), "{r}");
     assert_eq!(f.rating("one.png"), 4, "read by the naming in force when it ran: {r}");
+}
+
+/// A photo the job has read when the naming changes was read from a sidecar that isn't its own any more: it is left as
+/// it is, and the photos read afterwards follow the new naming (#7271).
+#[test]
+fn a_paced_read_drops_what_it_read_before_the_sidecar_naming_changed() {
+    let mut f = Fixture::new("bg-read-naming-later");
+    sidecars_of_both_names(&mut f);
+    f.s.execute("folder.readMetadata", &json!({"path": f.folder("a"), "background": true})).unwrap();
+    pump_photos(&mut f, 1);
+    f.s.execute("library.xmpPreferences", &json!({"naming": "full"})).unwrap();
+    let r = pump_until_done(&mut f, 1000);
+    assert_eq!((count(&r["result"], "read"), count(&r["result"], "failed")), (2, 1), "{r}");
+    let dropped = PhotoId(r["result"]["failed"][0]["id"].as_u64().unwrap());
+    let ratings = |read: bool| f.s.catalog.photos().filter(|p| (p.id != dropped) == read).map(|p| p.rating).collect::<Vec<_>>();
+    assert_eq!(ratings(false), [1], "the photo read before the change keeps its rating: {r}");
+    assert_eq!(ratings(true).iter().filter(|r| **r == 4).count(), 2, "the others were read by the new naming: {r}");
 }

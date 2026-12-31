@@ -1243,6 +1243,96 @@ fn find_missing_planned_on_a_worker_matches_the_command() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A folder that is there but may not be listed is an error, not a search that found nothing, as in an empty folder.
+#[test]
+fn find_missing_fails_for_a_folder_it_cannot_list() {
+    let (dir, mut s) = renamed_and_ambiguous_scene("missing-unlistable");
+    let folder = dir.join("closed");
+    std::fs::create_dir_all(&folder).unwrap();
+    let p = json!({"folder": folder.to_string_lossy()});
+    let empty = s.execute("library.findMissing", &p).unwrap();
+    assert_eq!((empty["found"].as_array().map(Vec::len), &empty["missing"]), (Some(0), &json!(3)), "{empty}");
+    match Unlistable::new(&folder) {
+        Some(_closed) => {
+            let e = s.execute("library.findMissing", &p).unwrap_err().to_string();
+            assert!(e.contains("couldn't be listed"), "{e}");
+        }
+        None => lightcraft_testkit::skip!(System, "a folder can't be made unlistable here (running as root)"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What can't be seen may be a photo's file, or a look-alike of the one that was found: a file with only the name and
+/// size is then left for the user to check, while one the content confirms is still relinked. So for a subfolder that
+/// can't be listed, one whose files' sizes can't be read, and a file whose content can't be read.
+#[cfg(unix)]
+#[test]
+fn find_missing_relinks_only_confirmed_files_when_part_of_the_folder_cannot_be_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |path: &Path, mode| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    for (closed, closed_mode, usual) in [("moved/real", 0o000, 0o755), ("moved/real", 0o444, 0o755), ("moved/real/Trip-002.png", 0o000, 0o644)] {
+        let (dir, mut s) = renamed_and_ambiguous_scene("missing-incomplete");
+        let p = json!({"folder": dir.join("moved").to_string_lossy()});
+        mode(&dir.join(closed), closed_mode);
+        let root = std::fs::File::open(dir.join("moved/real/Trip-002.png")).is_ok();
+        let partial = s.execute("library.findMissing", &p);
+        // (before anything is asserted: a folder left closed can't be removed)
+        mode(&dir.join(closed), usual);
+        if root {
+            lightcraft_testkit::skip!(System, "permissions don't stop this process (running as root)");
+            return;
+        }
+        let r = partial.unwrap();
+        assert_eq!(r["incomplete"], true, "{closed} {closed_mode:o}: {r}");
+        assert_eq!(r["found"].as_array().map(Vec::len), Some(1), "{closed} {closed_mode:o}: {r}");
+        assert_eq!(r["found"][0]["verified"], true, "{closed} {closed_mode:o}: {r}");
+        assert_eq!(r["ambiguous"].as_array().map(Vec::len), Some(2), "the look-alikes that could be seen are offered: {r}");
+        // everything can be read again: b's own file is found, and c has two look-alikes
+        let r = s.execute("library.findMissing", &p).unwrap();
+        assert!(r.get("incomplete").is_none(), "{r}");
+        assert_eq!(r["found"][0]["verified"], true, "{r}");
+        assert_eq!(r["ambiguous"].as_array().map(Vec::len), Some(1), "{r}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // neither photo has a hash, and only the second one's file can't be read: the first is not relinked either,
+    // though it is matched before the second one's size is needed
+    let dir = temp_dir("missing-incomplete-later");
+    std::fs::create_dir_all(dir.join("found/closed")).unwrap();
+    std::fs::write(dir.join("found/a.png"), b"pixels").unwrap();
+    std::fs::write(dir.join("found/closed/b.png"), b"pixels").unwrap();
+    let mut s = Session::new().with_fs();
+    for name in ["a.png", "b.png"] {
+        let source = lightcraft_catalog::Source::File { path: dir.join(name).to_string_lossy().into_owned() };
+        let mut p = lightcraft_catalog::Photo::new(s.catalog.alloc_photo_id(), source, name, "PNG", 48, 32, CLOCK);
+        p.file_size = 6;
+        s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    mode(&dir.join("found/closed"), 0o444);
+    let partial = s.execute("library.findMissing", &json!({"folder": dir.join("found").to_string_lossy()}));
+    mode(&dir.join("found/closed"), 0o755);
+    let r = partial.unwrap();
+    assert_eq!(
+        (&r["incomplete"], r["found"].as_array().map(Vec::len), r["ambiguous"].as_array().map(Vec::len)),
+        (&json!(true), Some(0), Some(1)),
+        "{r}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A link to a file that is gone hides nothing: the search is complete, and the one file with the name and size is taken.
+#[cfg(unix)]
+#[test]
+fn find_missing_is_complete_beside_a_link_to_nothing() {
+    let (dir, mut s) = renamed_and_ambiguous_scene("missing-dangling");
+    std::fs::remove_file(dir.join("moved/real/c.png")).unwrap();
+    std::os::unix::fs::symlink(dir.join("nowhere/c.png"), dir.join("moved/real/c.png")).unwrap();
+    let r = s.execute("library.findMissing", &json!({"folder": dir.join("moved").to_string_lossy()})).unwrap();
+    assert!(r.get("incomplete").is_none(), "{r}");
+    assert_eq!((r["found"].as_array().map(Vec::len), &r["missing"]), (Some(3), &json!(0)), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A second copy of A has the name B is missing. With A located elsewhere the
 /// worker can only offer it to B. Undo makes A a contender again (#5539).
 #[test]
@@ -2681,6 +2771,97 @@ fn auto_import_folders_keep_the_layout_and_separate_files_without_a_capture_date
     assert!(originals.join("Trips/2025-11/arrival.png").is_file());
     s.close_library().unwrap();
     let _ = std::fs::remove_dir_all(root);
+}
+
+/// Auto import lists the watched folder's visible files: a dot name or (on Windows and macOS) the
+/// hidden attribute leaves a file out, as Local and import do (#3045), from the metadata it reads
+/// anyway.
+#[test]
+fn auto_import_lists_no_hidden_files() {
+    let dir = temp_dir("watch-hidden");
+    // shown.jpg's size is its own, so a link listed with the link's size (the length of the path it
+    // holds) rather than the file's shows
+    std::fs::write(dir.join("shown.jpg"), b"shown").unwrap();
+    for name in [".dot.jpg", "hidden.jpg"] {
+        std::fs::write(dir.join(name), b"x").unwrap();
+    }
+    std::fs::create_dir_all(dir.join("folder")).unwrap();
+    #[cfg(windows)]
+    assert!(std::process::Command::new("attrib").arg("+h").arg(dir.join("hidden.jpg")).status().unwrap().success());
+    #[cfg(target_os = "macos")]
+    assert!(std::process::Command::new("chflags").arg("hidden").arg(dir.join("hidden.jpg")).status().unwrap().success());
+    // a link to a file is listed as that file, with its size; a link to a folder is not a file; an entry whose
+    // metadata can't be read (a dangling link) is left out without failing the listing
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(dir.join("shown.jpg"), dir.join("link.jpg")).unwrap();
+        symlink(dir.join("folder"), dir.join("folder-link")).unwrap();
+        symlink(dir.join("missing.jpg"), dir.join("dangling.jpg")).unwrap();
+    }
+    let mut listed = crate::cmd::library::list_auto_import_folder(&dir.to_string_lossy()).unwrap();
+    listed.sort();
+    let entry = |name: &str, size: u64| (dir.join(name).to_string_lossy().to_string(), size);
+    let mut expected = vec![entry("shown.jpg", 5)];
+    if !cfg!(any(windows, target_os = "macos")) {
+        expected.push(entry("hidden.jpg", 1));
+    }
+    if cfg!(unix) {
+        expected.push(entry("link.jpg", 5));
+    }
+    expected.sort();
+    assert_eq!(listed, expected);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Auto import judges a link by its own hidden attribute, as a folder walk does, not its target's
+/// (which `fs::metadata` reads through the link): a hidden link to a visible photo is left out, a
+/// visible link to a hidden photo is listed (with its target's size). Only Windows and macOS have
+/// the attribute; on Windows, making the links needs a privilege or Developer Mode.
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn auto_import_judges_a_link_by_its_own_hidden_attribute() {
+    let dir = temp_dir("watch-hidden-links");
+    std::fs::write(dir.join("shown.jpg"), b"shown").unwrap();
+    std::fs::write(dir.join("hidden.jpg"), b"hidden!").unwrap();
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_file(dir.join("shown.jpg"), dir.join("hidden-link.jpg"))
+        .and_then(|()| std::os::windows::fs::symlink_file(dir.join("hidden.jpg"), dir.join("shown-link.jpg")));
+    #[cfg(target_os = "macos")]
+    let made = std::os::unix::fs::symlink(dir.join("shown.jpg"), dir.join("hidden-link.jpg"))
+        .and_then(|()| std::os::unix::fs::symlink(dir.join("hidden.jpg"), dir.join("shown-link.jpg")));
+    if let Err(e) = made {
+        let _ = std::fs::remove_dir_all(&dir);
+        lightcraft_testkit::skip!(System, "can't make a file link here: {e}");
+        return;
+    }
+    // the hidden attribute on the link itself, not its target (`/L`, `-h`), and on hidden.jpg
+    #[cfg(windows)]
+    let hide = |path: &std::path::Path, link: bool| {
+        let mut c = std::process::Command::new("attrib");
+        c.arg("+h");
+        if link {
+            c.arg("/L");
+        }
+        assert!(c.arg(path).status().unwrap().success());
+    };
+    #[cfg(target_os = "macos")]
+    let hide = |path: &std::path::Path, link: bool| {
+        let mut c = std::process::Command::new("chflags");
+        if link {
+            c.arg("-h");
+        }
+        assert!(c.arg("hidden").arg(path).status().unwrap().success());
+    };
+    hide(&dir.join("hidden-link.jpg"), true);
+    hide(&dir.join("hidden.jpg"), false);
+    assert!(crate::walk::is_hidden_path(&dir.join("hidden-link.jpg")), "the link itself is hidden");
+    assert!(!crate::walk::is_hidden_path(&dir.join("shown.jpg")), "its target isn't");
+    let mut listed = crate::cmd::library::list_auto_import_folder(&dir.to_string_lossy()).unwrap();
+    listed.sort();
+    let entry = |name: &str, size: u64| (dir.join(name).to_string_lossy().to_string(), size);
+    assert_eq!(listed, vec![entry("shown-link.jpg", 7), entry("shown.jpg", 5)]);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Auto import: files in the watched folder are added once their size held between two scans,
@@ -4524,6 +4705,31 @@ fn import_restores_a_deleted_photo_duplicate_from_its_own_file() {
             assert!(s.catalog.photo(PhotoId(copy)).unwrap().deleted);
         }
     }
+}
+
+/// Reload from Disk of a Duplicate whose file is as it was made: another file with that content is still the original's
+/// duplicate. Once the Duplicate's file has another content, a file with that one is the Duplicate's.
+#[test]
+fn a_reloaded_photo_duplicate_does_not_pass_for_its_original() {
+    let dir = super::TestDir::new("reload-photo-duplicate");
+    let (file, elsewhere) = (dir.join("a.png"), dir.join("b.png"));
+    write_png(&file, 3);
+    write_png(&elsewhere, 3);
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let original = r["imported"][0].as_u64().unwrap();
+    let made = s.execute("photo.duplicate", &json!({"ids": [original]})).unwrap();
+    let copy = made["ids"][0].as_u64().unwrap();
+    let existing = |s: &mut Session| {
+        s.execute("photo.reload", &json!({"ids": [copy]})).unwrap();
+        let r = s.execute("library.import", &json!({"paths": [elsewhere.to_string_lossy()]})).unwrap();
+        r["duplicates"][0]["existing"].as_u64()
+    };
+    assert_eq!(existing(&mut s), Some(original));
+
+    write_png(Path::new(&file_source_path(s.catalog.photo(PhotoId(copy)).unwrap())), 8);
+    write_png(&elsewhere, 8);
+    assert_eq!(existing(&mut s), Some(copy));
 }
 
 #[test]
@@ -7900,7 +8106,7 @@ fn copy_as_dng_compares_a_replaced_browsed_file_using_its_fresh_hash() {
         let raw = dir.join("source.orf");
         let sensor = crate::files::tests::sensor_orf();
         std::fs::write(&raw, &sensor).unwrap();
-        let (encoded, _, _) = crate::cmd::convert::write_dng_with(None, &raw.to_string_lossy(), None).unwrap();
+        let (encoded, _, _) = crate::cmd::convert::write_dng_with(None, &raw.to_string_lossy(), None, false).unwrap();
         let dng = std::fs::read(encoded).unwrap();
         let mut changed = lightcraft_raw::decode(&sensor).unwrap();
         crate::camera_preview::with_starting_colour(&mut changed, &sensor);
@@ -7951,7 +8157,7 @@ fn copy_as_dng_with_local_match(promote: bool) {
     let dir = super::TestDir::new(&format!("copy-dng-local-output-{promote}"));
     let input = dir.join("sensor.nef");
     std::fs::write(&input, crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
-    let (generated, _, _) = crate::cmd::convert::write_dng_with(None, &input.to_string_lossy(), None).unwrap();
+    let (generated, _, _) = crate::cmd::convert::write_dng_with(None, &input.to_string_lossy(), None, false).unwrap();
     let browsed = dir.join("browsed.dng");
     std::fs::rename(generated, &browsed).unwrap();
     let expected = std::fs::read(&browsed).unwrap();

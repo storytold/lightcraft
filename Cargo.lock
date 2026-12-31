@@ -5819,6 +5819,7 @@ name = "lightcraft-cli"
 version = "0.24.0"
 dependencies = [
  "dhat",
+ "lightcraft-catalog",
  "lightcraft-codecs",
  "lightcraft-denoise",
  "lightcraft-engine",
@@ -5922,6 +5923,7 @@ name = "lightcraft-engine"
 version = "0.24.0"
 dependencies = [
  "ab_glyph",
+ "bytemuck",
  "chrono",
  "craft-control",
  "craft-docpath",
@@ -6256,6 +6258,9 @@ dependencies = [
 [[package]]
 name = "lightcraft-sysmem"
 version = "0.24.0"
+dependencies = [
+ "windows-sys 0.101.0",
+]
 
 [[package]]
 name = "lightcraft-testkit"

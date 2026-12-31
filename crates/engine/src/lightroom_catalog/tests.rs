@@ -679,7 +679,12 @@ fn a_content_duplicate_of_a_trashed_photo_or_virtual_copy_is_a_new_live_photo() 
             d.light.shadows = 77.0;
             p.develop = std::sync::Arc::new(d);
             p.edited = Some("earlier".into());
-            p.history.push(lightcraft_catalog::HistoryStep { label: "Other photo's edit".into(), settings: p.develop.clone(), start: false });
+            p.history.push(lightcraft_catalog::HistoryStep {
+                label: "Other photo's edit".into(),
+                settings: p.develop.clone(),
+                start: false,
+                control: None,
+            });
             p.versions.push(lightcraft_catalog::Version {
                 name: "Other photo's version".into(),
                 created: "before".into(),
@@ -4296,6 +4301,8 @@ fn a_later_catalog_row_with_only_metadata_in_its_packet_keeps_the_earlier_rows_s
         r#"crs:ToneCurvePV2012Red="0, NaN""#,
         r#"crs:CropLeft="abc" crs:CropTop="0.1" crs:CropWidth="100""#,
         r#"crs:HasCrop="True" crs:CropLeft="0.8" crs:CropRight="0.2""#,
+        // (the pixels of such a file have its settings, the Upright transform too)
+        r#"crs:AlreadyApplied="True" crs:UprightTransform_0="1,0,0.1,0,1,0,0,0,1""#,
     ] {
         let extra = if extra.is_empty() { String::new() } else { format!(r#"xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" {extra}"#) };
         assert_eq!(later_row_exposure(&extra), -0.75, "{extra:?}: the first row's exposure stays");

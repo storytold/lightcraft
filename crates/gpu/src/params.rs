@@ -51,6 +51,7 @@ const FIELDS: &[(&str, usize)] = &[
     ("STAGE_WHITES", 1),
     ("GAIN", 1),
     ("EXPO_KNEE", 1),
+    ("BLEND_MASK_COLOURS", 1),
     ("EV", 1),
     ("AIR", 1),
     ("AIR_PRE", 1),
@@ -139,6 +140,9 @@ const FIELDS: &[(&str, usize)] = &[
     ("LUT_N", 1),
     ("LUT_AMT", 1),
     ("LUT_CLIP", 1),
+    ("LUT_EXTEND", 1),
+    ("LUT_CONTINUE", 1),
+    ("LUT_TRC", 1),
     // where a colour table's grid reaches 0 and SDR white (`color_table::hdr_knees`)
     ("LUT_KNEE0", 1),
     ("LUT_KNEE", 1),
@@ -401,6 +405,34 @@ fn haze_fields(p: &mut Block, aux: &mut Vec<f32>, fp: &FinishParams, haze: Optio
     }
 }
 
+/// The LUT profile's fields of the `finish` parameter block (none without a table), its data at `lut_off` in `aux`.
+fn lut_fields(p: &mut Block, fp: &FinishParams, lut_off: usize) {
+    let Some((l, amount)) = fp.lut() else { return };
+    p.b("LUT", true);
+    p.u("LUT_OFF", lut_off as u32);
+    p.u("LUT_N", l.size as u32);
+    p.f("LUT_AMT", *amount);
+    p.b("LUT_CLIP", fp.lut_clips());
+    p.b("LUT_EXTEND", fp.lut_extends());
+    let (k0, k1) = lightcraft_pipeline::color_table::hdr_knees(l.size, &l.domain_min, &l.domain_max);
+    p.u("LUT_KNEE0", k0 as u32);
+    p.u("LUT_KNEE", k1 as u32);
+    p.fs("LUT_MIN", &l.domain_min);
+    p.fs("LUT_MAX", &l.domain_max);
+    if let Some(c) = fp.lut_clip_space() {
+        p.fs("LUT_INTO", c.into.as_flattened());
+        p.fs("LUT_BACK", c.back.as_flattened());
+    } else if let Some(x) = fp.lut_extend_space() {
+        p.u("LUT_TRC", x.transfer.code());
+        p.fs("LUT_INTO", x.space.into.as_flattened());
+        p.fs("LUT_BACK", x.space.back.as_flattened());
+    } else if let Some(c) = fp.lut_continue_space() {
+        p.b("LUT_CONTINUE", true);
+        p.fs("LUT_INTO", c.space.into.as_flattened());
+        p.fs("LUT_BACK", c.space.back.as_flattened());
+    }
+}
+
 /// The `finish` kernel's parameter block and auxiliary table (tone LUT | chroma curve | sRGB LUT | curve LUTs |
 /// mask terms | mask Point Color | mask local-Curve slots and tables | light operator tables | ProRAW tone tables |
 /// LUT profile | haze compensation) for `fp` with `masks`. The crystal
@@ -558,6 +590,7 @@ pub fn finish_block(
     p.f("REFINE_SAT", fp.refine_sat);
     p.f("GAIN", fp.gain);
     p.f("EXPO_KNEE", fp.expo_knee);
+    p.b("BLEND_MASK_COLOURS", fp.blend_mask_colours);
     p.f("EV", fp.ev);
     p.f("AIR", fp.air);
     p.f("AIR_PRE", fp.air_pre);
@@ -634,22 +667,7 @@ pub fn finish_block(
     let (trc, gamma) = fp.out_trc.code();
     p.u("OUT_TRC", trc);
     p.f("OUT_GAMMA", gamma);
-    if let Some((l, amount)) = fp.lut() {
-        p.b("LUT", true);
-        p.u("LUT_OFF", lut_off as u32);
-        p.u("LUT_N", l.size as u32);
-        p.f("LUT_AMT", *amount);
-        p.b("LUT_CLIP", fp.lut_clips());
-        let (k0, k1) = lightcraft_pipeline::color_table::hdr_knees(l.size, &l.domain_min, &l.domain_max);
-        p.u("LUT_KNEE0", k0 as u32);
-        p.u("LUT_KNEE", k1 as u32);
-        p.fs("LUT_MIN", &l.domain_min);
-        p.fs("LUT_MAX", &l.domain_max);
-        if let Some(c) = fp.lut_clip_space() {
-            p.fs("LUT_INTO", c.into.as_flattened());
-            p.fs("LUT_BACK", c.back.as_flattened());
-        }
-    }
+    lut_fields(&mut p, fp, lut_off);
     if let Some(pp) = fp.proof.as_ref().filter(|pp| pp.table.is_none()) {
         p.b("PROOF", true);
         p.fs("PROOF_M", pp.to_proof.as_flattened());
