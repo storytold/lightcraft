@@ -75,7 +75,7 @@ fn auto_sync_white_balance_modes_apply_to_each_photo() {
     s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
     for id in [b, c] {
         let src = s.source_now(id, crate::media::SourceLevel::Thumb).unwrap();
-        let own = lightcraft_pipeline::auto::auto_wb(&src, &s.source_info(id));
+        let own = lightcraft_pipeline::auto::auto_wb(&src, &s.source_info(id), &s.develop_of(id).unwrap());
         assert!(close(wb(&s, id), own), "Auto on photo {}: {:?}, its own Auto is {own:?}", id.0, wb(&s, id));
         assert_eq!(s.develop_of(id).unwrap().wb.mode, WbMode::Auto);
     }

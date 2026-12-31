@@ -1399,7 +1399,18 @@ struct SmartWhite {
     version: u32,
     proxy: String,
     previous: Option<(f64, f64)>,
+    #[serde(flatten)]
+    reading: AsShotReading,
+}
+
+/// What an original states as its as-shot white balance. Its photos can be on different processes, so each takes the
+/// reading of its own ([`lightcraft_pipeline::as_shot_on`]).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+struct AsShotReading {
     read: (f64, f64),
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    earlier: Option<(f64, f64)>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1420,11 +1431,13 @@ impl Session {
     }
 
     fn apply_smart_white(&mut self, update: SmartWhite) -> crate::Result<()> {
-        let SmartWhite { id, version, proxy, previous, read } = update;
+        let SmartWhite { id, version, proxy, previous, reading } = update;
         let Some(photo) = self.catalog.photo(id) else { return Ok(()) };
+        let read = lightcraft_pipeline::as_shot_on(photo.develop.process, reading.read, reading.earlier);
         // The original, decoder, profile or reading may have changed since verification.
         if version != crate::smart::SOURCE_VERSION
             || photo.as_shot_wb != previous
+            || photo.as_shot_wb == Some(read)
             || !can_learn_smart_white(&self.media, photo)
             || crate::smart::file_name(photo) != proxy
             || !read.0.is_finite()
@@ -1665,27 +1678,27 @@ fn write_smart(dir: &Path, path: &Path, bytes: &[u8], lens_key: u64) -> std::res
 }
 
 /// [`write_smart`] for a proxy built from its original: the catalog also learns that original's as-shot white balance
-/// (`read`, from a verified decode) for every photo in `targets`. The caller holds [`FolderEpoch::lock`].
+/// (`reading`, from a verified decode) for every photo in `targets`. The caller holds [`FolderEpoch::lock`].
 #[cfg(not(target_arch = "wasm32"))]
 fn write_smart_preview(
     dir: &Path,
     path: &Path,
     bytes: &[u8],
     lens_key: u64,
-    read: Option<(f64, f64)>,
+    reading: Option<AsShotReading>,
     targets: &[SmartWhiteTarget],
     folder: &FolderEpoch,
 ) -> std::result::Result<(), String> {
-    let updates: Vec<SmartWhite> = match (read, path.file_name().and_then(|name| name.to_str())) {
-        (Some(read), Some(proxy)) if read.0.is_finite() && read.1.is_finite() => targets
+    let updates: Vec<SmartWhite> = match (reading, path.file_name().and_then(|name| name.to_str())) {
+        (Some(reading), Some(proxy)) if reading.read.0.is_finite() && reading.read.1.is_finite() => targets
             .iter()
-            .filter(|target| target.previous != Some(read))
+            .filter(|target| reading.earlier.is_some() || target.previous != Some(reading.read))
             .map(|target| SmartWhite {
                 id: target.id,
                 version: crate::smart::SOURCE_VERSION,
                 proxy: proxy.to_owned(),
                 previous: target.previous,
-                read,
+                reading,
             })
             .collect(),
         _ => Vec::new(),
@@ -1734,9 +1747,9 @@ fn load_original(source: crate::media::SourceRef, hash: Option<&str>) -> std::re
 
 /// The as-shot white balance a decode of a raw original states on the Kelvin scale.
 #[cfg(not(target_arch = "wasm32"))]
-fn as_shot_reading(source: &crate::media::DecodedSource) -> Option<(f64, f64)> {
+fn as_shot_reading(source: &crate::media::DecodedSource) -> Option<AsShotReading> {
     let info = source.info_or(Default::default());
-    (info.raw && !info.relative_wb).then_some((info.as_shot_temp, info.as_shot_tint))
+    (info.raw && !info.relative_wb).then_some(AsShotReading { read: (info.as_shot_temp, info.as_shot_tint), earlier: info.earlier_as_shot })
 }
 
 /// What Build / Discard Smart Previews did.
@@ -2103,8 +2116,8 @@ fn build_smart_once(
         original.and_then(|src| {
             loaded = !src.from_proxy && !src.reduced && crate::lens_profiles::generation() == generation;
             mismatch = path.expected_raw().is_some_and(|expected| src.info.as_ref().is_none_or(|info| info.raw != expected));
-            let read = hash.and_then(|_| as_shot_reading(&src));
-            encode_smart(path, src, lens_key).map(|bytes| (bytes, read))
+            let reading = hash.and_then(|_| as_shot_reading(&src));
+            encode_smart(path, src, lens_key).map(|bytes| (bytes, reading))
         })
     });
 
@@ -2125,11 +2138,11 @@ fn build_smart_once(
         n.newer_kept += 1;
     }
     if let Some(prepared) = prepared {
-        let result = prepared.and_then(|(bytes, read)| {
+        let result = prepared.and_then(|(bytes, reading)| {
             if crate::lens_profiles::generation() != generation {
                 return Err("lens database changed while decoding the smart preview; retry the build".into());
             }
-            write_smart_preview(dir, target, &bytes, lens_key, read, whites, folder)
+            write_smart_preview(dir, target, &bytes, lens_key, reading, whites, folder)
         });
         match result {
             Ok(()) => {
@@ -2816,7 +2829,8 @@ mod smart_provenance_tests {
         session.commit("Add", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
         {
             let _locks = old.lock();
-            super::write_smart_preview(&dir, &path, &bytes, crate::lens_profiles::cache_key(), read, &[target], &old).unwrap();
+            let reading = read.map(|read| super::AsShotReading { read, earlier: None });
+            super::write_smart_preview(&dir, &path, &bytes, crate::lens_profiles::cache_key(), reading, &[target], &old).unwrap();
         }
 
         let params = serde_json::json!({"path": moved, "existing": "move"});
@@ -3154,6 +3168,44 @@ mod smart_provenance_tests {
         for id in [PhotoId(1), PhotoId(2)] {
             assert_eq!(session.catalog.photo(id).unwrap().as_shot_wb, Some((5100.0, 3.0)));
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Issue #1364: copies of an X-T4 raw on processes before and from V55 share a proxy, and each learns the as-shot
+    /// white its own process reads.
+    #[test]
+    fn a_build_teaches_each_copy_the_as_shot_white_of_its_own_process() {
+        let dir = temp("copies-on-two-processes").unwrap();
+        let mut photo = kelvin_raw(&dir).unwrap();
+        let mut copy = photo.clone();
+        copy.id = PhotoId(2);
+        copy.copy_of = Some(photo.id);
+        photo.develop = Arc::new(lightcraft_develop::DevelopSettings {
+            process: lightcraft_develop::Process::V41.version(),
+            ..lightcraft_develop::DevelopSettings::for_raw(6500.0, 0.0)
+        });
+        let mut session = crate::Session::new();
+        for photo in [photo, copy] {
+            session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        }
+        session.media.smart_dir = Some(dir.clone());
+        let (new, earlier) = ((5060.0, 21.0), (4680.0, 7.0));
+        session.media.file_loader = Some(Arc::new(move |_, _, _| {
+            Ok((
+                lightcraft_raster::Rgb32f::filled(32, 24, [0.4; 3]),
+                lightcraft_pipeline::SourceInfo {
+                    raw: true,
+                    as_shot_temp: new.0,
+                    as_shot_tint: new.1,
+                    earlier_as_shot: Some(earlier),
+                    ..Default::default()
+                },
+            ))
+        }));
+        let result = session.execute("library.smartPreviews", &serde_json::json!({"ids": [1]})).unwrap();
+        assert_eq!(result["built"], 1, "{result}");
+        assert_eq!(session.catalog.photo(PhotoId(1)).unwrap().as_shot_wb, Some(earlier));
+        assert_eq!(session.catalog.photo(PhotoId(2)).unwrap().as_shot_wb, Some(new));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

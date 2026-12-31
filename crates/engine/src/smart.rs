@@ -452,6 +452,9 @@ struct SmartFacts {
     raw: bool,
     as_shot_temp: f64,
     as_shot_tint: f64,
+    /// Absent in a proxy built before process V55: an offline X-T4 raw reads as it did then until its original is back.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_fact")]
+    earlier_as_shot: Option<(f64, f64)>,
     relative_wb: bool,
     legacy_relative_wb: bool,
     lens: Option<lightcraft_develop::EmbeddedLens>,
@@ -662,6 +665,7 @@ pub(crate) fn encode_with_lens_key(img: &Rgb32f, info: Option<&SourceInfo>, lens
             raw: i.raw,
             as_shot_temp: i.as_shot_temp,
             as_shot_tint: i.as_shot_tint,
+            earlier_as_shot: i.earlier_as_shot,
             relative_wb: i.relative_wb,
             legacy_relative_wb: i.legacy_relative_wb,
             lens,
@@ -746,6 +750,7 @@ fn decode_proxy(bytes: &[u8], compatibility: Compatibility) -> Result<(Rgb32f, O
         raw: f.raw,
         as_shot_temp: f.as_shot_temp,
         as_shot_tint: f.as_shot_tint,
+        earlier_as_shot: f.earlier_as_shot,
         relative_wb: f.relative_wb,
         legacy_relative_wb: f.legacy_relative_wb,
         lens: f.lens,

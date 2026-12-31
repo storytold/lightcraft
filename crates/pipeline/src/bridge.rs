@@ -33,14 +33,10 @@ pub fn to_craft_quality(q: Quality) -> CraftQuality {
     }
 }
 
-pub fn to_craft_wb_source(info: &SourceInfo) -> WbSource {
-    WbSource {
-        raw: info.raw,
-        as_shot_temp: info.as_shot_temp,
-        as_shot_tint: info.as_shot_tint,
-        relative_wb: info.relative_wb,
-        legacy_relative_wb: info.legacy_relative_wb,
-    }
+/// What the white balance of `s` is worked out from: `info` with the as-shot white of the process `s` is on.
+pub fn to_craft_wb_source(info: &SourceInfo, s: &lc::DevelopSettings) -> WbSource {
+    let (as_shot_temp, as_shot_tint) = info.as_shot(s);
+    WbSource { raw: info.raw, as_shot_temp, as_shot_tint, relative_wb: info.relative_wb, legacy_relative_wb: info.legacy_relative_wb }
 }
 
 pub fn to_craft_rgb32f(img: &Rgb32f) -> CraftRgb32f {

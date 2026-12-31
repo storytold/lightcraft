@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use lightcraft_catalog::{MediaKind, Op, Photo, Source};
+use lightcraft_develop::ProcessVersion;
 use serde_json::{Value, json};
 
 use super::{CommandSpec, bad, cmd, has_active, has_selection};
@@ -75,7 +76,7 @@ pub(crate) fn write_dng_with(
     if offset && camera_has_offset(&raw) {
         return Err(CopyDngError::Conversion("DNG cannot preserve the exposure offset this camera gets with the imported camera profile".into()));
     }
-    let (dng, _) = encode_verified_dng(raw, bytes, path, String::new()).map_err(CopyDngError::Conversion)?;
+    let (dng, _) = encode_verified_dng(raw, bytes, path, String::new(), ProcessVersion::LATEST).map_err(CopyDngError::Conversion)?;
     write_verified_dng(path, &dng).map_err(CopyDngError::Conversion)
 }
 
@@ -84,11 +85,13 @@ type WrittenDng = (String, crate::media::ProbeInfo, std::fs::File);
 /// A matching DNG whose path is free is preferred. When every match is taken, return the first
 /// match for the caller to handle. `offset`: why the photo can't be on a DNG if its camera has an exposure offset, judged by
 /// the very bytes that would be written; the last result says whether it has one. Probe the actual bytes of a reused file, including its own hash.
+/// `process`: the one the photo the DNG is for develops with.
 fn write_or_find_dng_for(
     s: &Session,
     path: &str,
     packet: String,
     offset: Option<&str>,
+    process: ProcessVersion,
     taken: &dyn Fn(&str) -> bool,
 ) -> std::result::Result<(WrittenDng, bool, String, DngImage, bool), String> {
     let file_bytes = s.media.file_bytes.as_ref();
@@ -98,7 +101,7 @@ fn write_or_find_dng_for(
     if let Some(why) = offset.filter(|_| has_offset) {
         return Err(why.to_string());
     }
-    let (dng, decoded) = encode_verified_dng(raw, bytes, path, packet)?;
+    let (dng, decoded) = encode_verified_dng(raw, bytes, path, packet, process)?;
     let image = DngImage::of(&decoded);
     if let Some((existing, info)) = find_same_dng(file_bytes, path, &decoded, taken) {
         let file = crate::read_file::open_regular(&existing).map_err(|e| format!("{existing}: {e}"))?;
@@ -269,8 +272,9 @@ fn encode_verified_dng(
     bytes: Vec<u8>,
     path: &str,
     packet: String,
+    process: ProcessVersion,
 ) -> std::result::Result<(Vec<u8>, lightcraft_raw::RawImage), String> {
-    crate::camera_preview::with_starting_colour(&mut raw, &bytes);
+    crate::camera_preview::with_starting_colour(&mut raw, &bytes, process);
     drop(bytes);
     let dng = lightcraft_raw::write_dng(&raw, &lightcraft_raw::DngWriteOptions { xmp: (!packet.is_empty()).then_some(packet), ..Default::default() })
         .map_err(|e| e.to_string())?;
@@ -385,7 +389,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
         // earlier in this batch (nothing is committed yet)
         let held_in_batch = |dng: &DngRef| batch.iter().any(|b| b.dng.same_file_as(dng));
         let input_stamp = crate::import::restore_stamp(path);
-        match write_or_find_dng_for(s, path, packet, offset.as_deref(), &|dng| {
+        match write_or_find_dng_for(s, path, packet, offset.as_deref(), ph.develop.process, &|dng| {
             let dng = DngRef::new(dng);
             held_in_library(&dng) || held_in_batch(&dng)
         }) {
@@ -1175,7 +1179,8 @@ pub(crate) fn reload_wb_op(ph: &lightcraft_catalog::Photo, info: &crate::media::
             inferred
         };
         let previous = ph.as_shot_wb.filter(|_| same_source && ph.relative_wb() == relative);
-        let measured = info.as_shot_wb.filter(|(t, tint)| !relative && t.is_finite() && tint.is_finite());
+        // (as the photo's own process reads it: `Session::learn_as_shot_wb`)
+        let measured = info.as_shot_wb_on(ph.develop.process).filter(|(t, tint)| !relative && t.is_finite() && tint.is_finite());
         (measured.or(previous), (relative != inferred).then_some(relative))
     } else if info.format.is_empty() {
         return None;

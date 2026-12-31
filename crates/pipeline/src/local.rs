@@ -190,7 +190,7 @@ pub fn wb_matrix_for(info: &SourceInfo, s: &DevelopSettings) -> Option<[[f32; 3]
     };
     let cb: Option<&dyn Fn(craft_color_transform::Xy) -> Option<craft_color_transform::Mat3>> =
         (info.camera_color.is_some() && info.raw && !info.relative_wb).then_some(&rebalance);
-    let source = crate::bridge::to_craft_wb_source(info);
+    let source = crate::bridge::to_craft_wb_source(info, s);
     let settings = crate::bridge::to_craft_settings(s);
     if smooth_wb_tint(s) {
         craft_develop::local::wb_matrix_for_with_smooth_tint(&source, &settings, cb)
@@ -200,7 +200,7 @@ pub fn wb_matrix_for(info: &SourceInfo, s: &DevelopSettings) -> Option<[[f32; 3]
 }
 
 pub fn effective_wb(info: &SourceInfo, s: &DevelopSettings) -> (f64, f64) {
-    craft_develop::local::effective_wb(&crate::bridge::to_craft_wb_source(info), &crate::bridge::to_craft_settings(s))
+    craft_develop::local::effective_wb(&crate::bridge::to_craft_wb_source(info, s), &crate::bridge::to_craft_settings(s))
 }
 
 pub fn legacy_white(temp: f64, tint: f64, as_shot: (f64, f64)) -> Option<Xy> {
@@ -217,7 +217,7 @@ pub fn kelvin_to_legacy(temp: f64, tint: f64, as_shot: (f64, f64)) -> Option<(f6
 
 pub fn normalize_wb(d: &mut DevelopSettings, info: &SourceInfo) {
     let mut craft = crate::bridge::to_craft_settings(d);
-    craft_develop::local::normalize_wb(&mut craft, &crate::bridge::to_craft_wb_source(info));
+    craft_develop::local::normalize_wb(&mut craft, &crate::bridge::to_craft_wb_source(info, d));
     d.wb.mode = crate::bridge::from_craft_wb_mode(craft.wb.mode);
     d.wb.temp = craft.wb.temp;
     d.wb.tint = craft.wb.tint;

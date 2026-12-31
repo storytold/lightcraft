@@ -1094,7 +1094,8 @@ fn restore_reference(mut source: lightcraft_raw::RawImage, bytes: Vec<u8>, dng: 
     {
         source.color.analog_balance = None;
     }
-    crate::camera_preview::with_starting_colour(&mut source, &bytes);
+    // (it declared an X-T4's white as its matrices read it, as processes before V55 do)
+    crate::camera_preview::with_starting_colour(&mut source, &bytes, lightcraft_develop::ProcessVersion::V1);
     drop(bytes);
     let reference = lightcraft_raw::write_dng(&source, &Default::default()).ok()?;
     drop(source);

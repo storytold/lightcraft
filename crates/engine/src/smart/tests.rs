@@ -381,6 +381,7 @@ fn facts_and_mattes_travel_with_the_proxy() {
         raw: true,
         as_shot_temp: 4200.0,
         as_shot_tint: -5.0,
+        earlier_as_shot: Some((3900.0, -7.0)),
         legacy_relative_wb: true,
         mattes: Some(std::sync::Arc::new(mattes)),
         ..Default::default()
@@ -389,6 +390,7 @@ fn facts_and_mattes_travel_with_the_proxy() {
     let (_, _, back) = decode(&bytes).unwrap();
     let back = back.expect("the facts are read back");
     assert_eq!((back.as_shot_temp, back.as_shot_tint, back.legacy_relative_wb), (4200.0, -5.0, true));
+    assert_eq!(back.earlier_as_shot, Some((3900.0, -7.0)));
     assert_eq!(back.mattes.expect("the mattes are read back").bytes(), 160);
     // a proxy cut inside its tail is incomplete (rebuilt, not taken for a source of facts)
     let dir = temp("facts");

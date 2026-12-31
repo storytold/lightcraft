@@ -318,10 +318,40 @@ fn a_fujifilm_x_trans_iii_raf_reads_kelvin_through_its_neutral_pair() {
     assert!(bare.scale_white.is_none());
 }
 
+/// An X-T4's as-shot white is read through its measured matrices and then corrected (issue #1364): cooler, and higher in
+/// tint, by the same step under every light. The matrices' own reading is kept for settings on a process before V55. An
+/// X-T3 (matrices too), an X-S10 (which borrows the X-T4's) and a DNG with matrices of its own have the one reading.
+/// The levels are those a CC0 X-T4 RAF stores for tungsten, daylight and its own light (raw.pixls.us).
+#[test]
+fn an_x_t4_raf_corrects_the_reading_of_its_matrices() {
+    use lightcraft_raw::{ColorData, RawFormat};
+    let meta = |model: &str| lightcraft_meta::Metadata { make: Some("FUJIFILM".into()), model: Some(model.into()), ..Default::default() };
+    let own = lightcraft_color::cct::temp_tint_to_xy(6500.0, 0.0);
+    let steps = [(375.0, 878.0), (632.0, 506.0), (578.0, 661.0)].map(|(r, b)| {
+        let levels = Some([r / 302.0, 1.0, b / 302.0]);
+        let on = |model: &str| WbScaleOf::new(RawFormat::Raf, &ColorData::default(), levels, &meta(model));
+        let scale = on("X-T4");
+        let earlier = scale.earlier_as_shot().expect("the matrices' reading is kept");
+        assert_eq!(earlier, on("X-S10").as_shot(own), "it is what the same matrices read on a body that is not corrected");
+        assert!(!scale.relative && scale.legacy_relative, "the scale stays Kelvin");
+        assert!(["X-S10", "X-T3"].iter().all(|model| on(model).earlier_as_shot().is_none()));
+        let own_matrix = ColorData { color_matrix: [Some(lightcraft_color::Mat3::IDENTITY), None], ..Default::default() };
+        assert_eq!(WbScaleOf::new(RawFormat::Dng, &own_matrix, levels, &meta("X-T4")).earlier_as_shot(), None);
+        let now = scale.as_shot(own);
+        (1e6 / earlier.0 - 1e6 / now.0, now.1 - earlier.1)
+    });
+    for (mired, tint) in steps {
+        assert!(mired > 0.0 && tint > 0.0, "cooler and higher in tint: {steps:?}");
+        // (both readings are whole numbers)
+        assert!((mired - steps[0].0).abs() < 0.3 && (tint - steps[0].1).abs() <= 1.0, "one step for every light: {steps:?}");
+    }
+}
+
 /// A merged DNG (Photo Merge) of a raw without colour matrices shows the As Shot temperature and tint its source
-/// shows, on every scale: through the measured matrices (ILCE-7M3 and the RX1RM3 with AnalogBalance), through the
-/// presets (ILCA-99M2), the relative scale's 6500 K / 0 (DSC-R1) and a file's own white (an unfitted format).
-/// Merges of real ILCE-7M3 brackets opened at 6113–7307 K / +115 where the ARWs show 3932–5268 K / +7.
+/// shows, on every scale: through the measured matrices (ILCE-7M3 and the RX1RM3 with AnalogBalance), through a
+/// corrected reading of them (X-T4), through the presets (ILCA-99M2), the relative scale's 6500 K / 0 (DSC-R1) and a
+/// file's own white (an unfitted format). Merges of real ILCE-7M3 brackets opened at 6113–7307 K / +115 where the
+/// ARWs show 3932–5268 K / +7.
 #[test]
 fn a_merged_dng_shows_the_white_balance_its_source_shows() {
     use lightcraft_raw::{ColorData, RawFormat};
@@ -354,16 +384,22 @@ fn a_merged_dng_shows_the_white_balance_its_source_shows() {
         (RawFormat::Arw, with_presets, g(2500.0, 1668.0), meta("SONY", "ILCA-99M2")),
         (RawFormat::Arw, ColorData::default(), [2.2, 1.0, 1.6], meta("SONY", "DSC-R1")),
         (RawFormat::Rw2, ColorData::default(), [2.0, 1.0, 1.4], meta("Panasonic", "DC-G9")),
+        (RawFormat::Raf, ColorData::default(), [1.92, 1.0, 2.12], meta("FUJIFILM", "X-T4")),
     ];
     for (format, color, mul, meta) in cases {
         let own = lightcraft_raw::color::as_shot_white_of(&color, Some(mul));
         let source = WbScaleOf::new(format, &color, Some(mul), &meta);
         let t = lightcraft_raw::color::camera_transform_of(&color, own);
-        let dng = crate::camera_preview::dng_colour(&color, &source.dng_white(&color, own), &t, None).unwrap();
-        assert_eq!(dng.analog_balance, color.analog_balance);
-        let merged = WbScaleOf::new(RawFormat::Dng, &dng, None, &meta);
+        let shown_by_a_dng_for = |process: lightcraft_develop::Process| {
+            let dng = crate::camera_preview::dng_colour(&color, &source.dng_white(&color, own, process.version()), &t, None).unwrap();
+            assert_eq!(dng.analog_balance, color.analog_balance);
+            WbScaleOf::new(RawFormat::Dng, &dng, None, &meta).as_shot(lightcraft_raw::color::as_shot_white_of(&dng, None))
+        };
         let shown = source.as_shot(own);
-        assert_eq!(merged.as_shot(lightcraft_raw::color::as_shot_white_of(&dng, None)), shown, "{:?}", meta.model);
+        assert_eq!(shown_by_a_dng_for(lightcraft_develop::Process::LATEST), shown, "{:?}", meta.model);
+        // a photo converted with settings from before V55 keeps the reading they were made on
+        let earlier = source.earlier_as_shot().unwrap_or(shown);
+        assert_eq!(shown_by_a_dng_for(lightcraft_develop::Process::V41), earlier, "{:?} on V41", meta.model);
     }
 }
 
@@ -3082,7 +3118,7 @@ fn copy_as_dng_keeps_the_raw_whose_a7cr_offset_would_be_lost() {
             .unwrap();
         let p = s.catalog.photo(lightcraft_catalog::PhotoId(r["imported"][0].as_u64().unwrap())).unwrap();
         assert_eq!(p.develop.profile.id, profile, "{name}");
-        assert_eq!(p.develop.process.process(), if sidecar.is_some() { Process::V41 } else { Process::V49 }, "{name}");
+        assert_eq!(p.develop.process.process(), if sidecar.is_some() { Process::V41 } else { Process::LATEST }, "{name}");
         assert_eq!(p.format, if kept { "ARW" } else { "DNG" }, "{name}: {r}");
         assert_eq!(r["notConverted"][0]["reason"].as_str().is_some_and(|why| why.contains("exposure offset")), kept, "{name}: {r}");
     }

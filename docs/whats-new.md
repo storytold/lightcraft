@@ -13,6 +13,13 @@
   Edit. On a converted photo the Edit panel says "Converted from a negative", and **Conversion Settings** opens the
   conversion again.
 
+### White balance on X-T4 raws starts from a corrected As Shot
+- As Shot on a Fujifilm X-T4 raw showed too low a temperature: a photo shot with the camera set to 6500 K showed
+  hundreds of Kelvin less. It now shows a higher temperature and tint, so the same Temp and Tint change the picture
+  by another amount than before. The correction is the same for every photo and has been checked against the camera
+  at 6500 K only. As Shot photos look the same and show new numbers. Photos you have already edited keep their look
+  and their numbers until you choose Photo ▸ Update to Current Process (issue #1364).
+
 ### A folder made with New Folder on Disk… appears in Folders at once
 - Right-click a folder, choose New Folder on Disk…, name it and Create: the new folder now has its own row in Folders
   straight away, with 0 photos, and the sidebar scrolls to it (it is not chosen, so the photos you selected to move

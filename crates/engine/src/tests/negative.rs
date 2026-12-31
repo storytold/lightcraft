@@ -1511,7 +1511,7 @@ fn copy_before_to_after_gives_the_synced_photos_their_own_auto() {
     assert!(!d.negative.enabled, "the conversion went to the synced photo");
     assert_eq!(d.wb.mode, WbMode::Auto);
     let src = s.source_now(b, crate::media::SourceLevel::Thumb).unwrap();
-    let own = lightcraft_pipeline::auto::auto_wb(&src, &s.source_info(b));
+    let own = lightcraft_pipeline::auto::auto_wb(&src, &s.source_info(b), &d);
     let shown = lightcraft_pipeline::local::effective_wb(&s.source_info(b), &d);
     assert!(close(shown, own), "the synced photo's Auto is its own: {shown:?}, expected {own:?}");
 }

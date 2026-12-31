@@ -263,6 +263,7 @@ fn header_info(p: &Photo) -> SourceInfo {
         let (temp, tint) = if relative { (6500.0, 0.0) } else { p.as_shot_wb.unwrap_or((5500.0, 0.0)) };
         SourceInfo {
             raw: true,
+            // (as the photo's own process reads it: `Session::learn_as_shot_wb`)
             as_shot_temp: temp,
             as_shot_tint: tint,
             lens: p.embedded_lens.as_deref().copied(),

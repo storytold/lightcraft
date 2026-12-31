@@ -25,11 +25,11 @@ fn kelvin(info: &SourceInfo) -> bool {
     info.raw && !info.relative_wb
 }
 
-/// The temperature and tint `mode` stands for on a source with `info` (As Shot and the light
+/// The temperature and tint `mode` stands for on a source with `info` developed with `s` (As Shot and the light
 /// presets; `None` for Auto and Custom, which need the pixels or the numbers).
-fn wb_of_mode(info: &SourceInfo, mode: WbMode) -> Option<(f64, f64)> {
+fn wb_of_mode(info: &SourceInfo, s: &DevelopSettings, mode: WbMode) -> Option<(f64, f64)> {
     match mode {
-        WbMode::AsShot => Some((info.as_shot_temp, info.as_shot_tint)),
+        WbMode::AsShot => Some(info.as_shot(s)),
         m => m.preset().map(|(t, ti)| {
             // presets are Kelvin on raws with that scale, relative to daylight (6500 K = as shot) elsewhere
             if kelvin(info) { (t, ti) } else { (6500.0 * t / 5500.0, ti) }
@@ -57,7 +57,7 @@ pub(crate) fn synced_wb(
     // relative scale, where the stored numbers are what renders): those numbers travel, as a
     // Custom white balance does (review of #3585)
     let overridden = new.wb.mode.preset().is_some()
-        && wb_of_mode(ainfo, new.wb.mode).is_some_and(|(t, ti)| {
+        && wb_of_mode(ainfo, new, new.wb.mode).is_some_and(|(t, ti)| {
             let (at, ati) = effective_wb(ainfo, new);
             (at - t).abs() > 1e-6 || (ati - ti).abs() > 1e-6
         });
@@ -65,7 +65,7 @@ pub(crate) fn synced_wb(
     let resolved = match mode {
         WbMode::Auto => auto,
         WbMode::Custom => None,
-        m => wb_of_mode(oinfo, m),
+        m => wb_of_mode(oinfo, own, m),
     };
     match (mode, resolved) {
         (WbMode::Custom, _) => {
@@ -138,7 +138,7 @@ impl Session {
                 match src {
                     // with the facts its own decoder gave
                     Ok((src, info)) => {
-                        own.insert(*x, lightcraft_pipeline::auto::auto_wb(&lightcraft_pipeline::negative::positive(&src, d), &info));
+                        own.insert(*x, lightcraft_pipeline::auto::auto_wb(&lightcraft_pipeline::negative::positive(&src, d), &info, d));
                     }
                     Err(e) => {
                         log::warn!("Auto Sync: Auto white balance on photo {}: {e}", x.0);

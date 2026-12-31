@@ -343,6 +343,7 @@ fn load_bytes_now(
                 raw: true,
                 as_shot_temp: temp,
                 as_shot_tint: tint,
+                earlier_as_shot: scale.earlier_as_shot(),
                 lens,
                 relative_wb: scale.relative,
                 legacy_relative_wb: scale.legacy_relative,
@@ -387,7 +388,9 @@ fn load_bytes_now(
 /// (`camera_preview::file_local_look`) has one when its camera's matrices are measured
 /// (`lightcraft_raw::spectral`), else when its camera's white-balance presets give one
 /// (`lightcraft_raw::kelvin_presets`): either turns its as-shot multipliers into Kelvin and tint, nothing else — the
-/// look stays the file's fit. Any other raw is edited relative to its as-shot look (6500 K / 0 means as shot).
+/// look stays the file's fit. From process V55 an X-T4's reading through its matrices is corrected
+/// (`lightcraft_raw::spectral::corrected_as_shot_white`). Any other raw is edited relative to its as-shot look (6500 K /
+/// 0 means as shot).
 pub(crate) struct WbScaleOf {
     pub(super) own_matrix: bool,
     pub(super) relative: bool,
@@ -395,6 +398,9 @@ pub(crate) struct WbScaleOf {
     pub(super) legacy_relative: bool,
     /// The as-shot white through the measured matrices or the presets, when that is where the scale comes from.
     pub(super) scale_white: Option<lightcraft_color::Xy>,
+    /// The as-shot white as the measured matrices read it, when `scale_white` corrects that: what settings on a
+    /// process before V55 are worked out from.
+    pub(super) earlier_white: Option<lightcraft_color::Xy>,
     /// The camera's measured matrices, when they give the scale.
     camera: Option<&'static lightcraft_raw::spectral::Camera>,
 }
@@ -423,13 +429,23 @@ impl WbScaleOf {
         // For Sony M / S ARWs the converter folds the recorded balance into AnalogBalance.
         // The unit multipliers then give the shot white through the adjusted matrices (#4078).
         let as_shot = usable_balance(color).or(wb_multipliers);
+        let measured = camera.and_then(|c| lightcraft_raw::spectral::as_shot_white_through(c, color, as_shot));
+        let corrected =
+            measured.zip(model).and_then(|(read, model)| lightcraft_raw::spectral::corrected_as_shot_white(meta.make.as_deref(), model, read));
         let scale_white = match camera {
-            Some(c) => lightcraft_raw::spectral::as_shot_white_through(c, color, as_shot),
+            Some(_) => corrected.or(measured),
             None if presets => lightcraft_raw::kelvin_presets::as_shot_white(color, as_shot),
             None => None,
         };
         let covered = camera.is_some() || presets;
-        WbScaleOf { own_matrix, relative: fitted && !covered, legacy_relative: fitted && covered, scale_white, camera }
+        WbScaleOf {
+            own_matrix,
+            relative: fitted && !covered,
+            legacy_relative: fitted && covered,
+            scale_white,
+            earlier_white: corrected.and(measured),
+            camera,
+        }
     }
 
     /// This scale (a raw's, with an imported camera profile's colour model) on the white-balance scale `own` (the
@@ -439,11 +455,18 @@ impl WbScaleOf {
         WbScaleOf { relative: own.relative, legacy_relative: own.legacy_relative, ..self }
     }
 
-    /// What a DNG of this raw's camera RGB declares so that it shows the white balance as this scale does: the
-    /// camera's measured matrices when they give the scale, else the white the scale shows at As Shot (the presets'
-    /// reading; 6500 K / 0 on the relative scale; else `own`, the white the file's tags give).
-    pub(crate) fn dng_white(&self, color: &lightcraft_raw::ColorData, own: lightcraft_color::Xy) -> DngWhite {
-        if let Some(camera) = self.camera {
+    /// What a DNG of this raw's camera RGB declares so that it shows the white balance as this scale does to settings on
+    /// `process`: the camera's measured matrices when they give the scale as they are, else the white the scale shows at
+    /// As Shot (their corrected reading; the presets' reading; 6500 K / 0 on the relative scale; else `own`, the white
+    /// the file's tags give).
+    pub(crate) fn dng_white(
+        &self,
+        color: &lightcraft_raw::ColorData,
+        own: lightcraft_color::Xy,
+        process: lightcraft_develop::ProcessVersion,
+    ) -> DngWhite {
+        let by_matrices = self.earlier_white.is_none() || process.process() < lightcraft_develop::Process::V55;
+        if let Some(camera) = self.camera.filter(|_| by_matrices) {
             let mut c = lightcraft_raw::ColorData { profile: Default::default(), kelvin_presets: None, ..color.clone() };
             if camera.fill(&mut c) {
                 return DngWhite::Matrices(Box::new(c));
@@ -462,7 +485,16 @@ impl WbScaleOf {
         if self.relative {
             return (6500.0, 0.0);
         }
-        let (t, tint) = xy_to_temp_tint(self.scale_white.unwrap_or(own));
+        Self::shown(self.scale_white.unwrap_or(own))
+    }
+
+    /// [`Self::as_shot`] for settings on a process before V55, when it is another reading.
+    pub(super) fn earlier_as_shot(&self) -> Option<(f64, f64)> {
+        self.earlier_white.map(Self::shown)
+    }
+
+    fn shown(white: lightcraft_color::Xy) -> (f64, f64) {
+        let (t, tint) = xy_to_temp_tint(white);
         (t.round(), tint.round())
     }
 }

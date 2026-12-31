@@ -185,7 +185,7 @@ fn restore_verifies_both_sony_dng_generations_and_rejects_changed_colour() {
         let mut legacy = raw.clone();
         legacy.color.analog_balance = None;
         let [mut legacy, current] = [legacy, raw.clone()].map(|mut source| {
-            with_starting_colour(&mut source, &[]);
+            with_starting_colour(&mut source, &[], lightcraft_develop::ProcessVersion::LATEST);
             assert_eq!(source.color.color_matrix, camera.color_matrix.map(Some));
             source
         });

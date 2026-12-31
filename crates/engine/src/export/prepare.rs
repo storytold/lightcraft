@@ -156,6 +156,8 @@ enum Work {
         path: String,
         read: Option<crate::merge::ByteReader>,
         packet: String,
+        /// The process the photo develops with: a DNG declares the white balance as it reads it.
+        process: lightcraft_develop::ProcessVersion,
         dng: Option<DngCompression>,
         /// The photo uses the Infrared camera look, which a DNG of the raw data can't hold.
         infrared: bool,
@@ -421,6 +423,7 @@ fn prepare_guarded(
                 crate::sidecar::sidecar_packet_with(p, &session.catalog, removes_location(p, &session.catalog, o), o.rights.as_deref(), o.metadata),
                 crate::profile_refs::sidecar_look(&p.develop, &session.lut_profiles).as_ref(),
             ),
+            process: p.develop.process,
             dng,
             infrared: crate::media::uses_infrared(p, &p.develop),
             offset: crate::cmd::convert::uses_camera_offset(&p.develop, |id| session.media.camera_profile_named(id).map(|(_, dcp)| dcp)),
@@ -601,7 +604,21 @@ impl PreparedExport {
         let file_name = self.file_name;
         match self.work {
             Work::Render(w) => w.render(file_name, &mut || Ok(true))?(),
-            Work::File { path, read, packet, dng, infrared, offset, quality, lossy_edge, label, size, remove_location, locations_unknown } => {
+            Work::File {
+                path,
+                read,
+                packet,
+                process,
+                dng,
+                infrared,
+                offset,
+                quality,
+                lossy_edge,
+                label,
+                size,
+                remove_location,
+                locations_unknown,
+            } => {
                 // (as Convert to DNG does; said here, so the rest of a batch is still exported)
                 if infrared && dng.is_some() {
                     return Err(format!(
@@ -656,7 +673,7 @@ impl PreparedExport {
                 }
                 let mut raw = lightcraft_raw::decode(&bytes).map_err(|e| format!("{label}: {e}"))?;
                 let exposure_warning = (offset && crate::cmd::convert::camera_has_offset(&raw)).then_some(DNG_LOSES_OFFSET);
-                crate::camera_preview::with_starting_colour(&mut raw, &bytes);
+                crate::camera_preview::with_starting_colour(&mut raw, &bytes, process);
                 drop(bytes);
                 let compression = match dng {
                     DngCompression::Lossless => lightcraft_raw::DngCompression::Lj92 { tile: 256 },

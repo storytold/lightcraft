@@ -1161,7 +1161,7 @@ fn custom_white_balance_redevelops_in_camera_space() {
         assert!((luma(apply(b, [1.0; 3])) - 1.0).abs() < 1e-4);
     }
     // the white-balance picker / auto white balance invert the same model: the card names its white
-    let picked = crate::auto::auto_wb(&Rgb32f::filled(4, 4, card), &info);
+    let picked = crate::auto::auto_wb(&Rgb32f::filled(4, 4, card), &info, &s);
     assert_eq!(picked, (3200.0, 10.0));
     // the as-shot white needs nothing
     s.wb.mode = WbMode::AsShot;
@@ -1597,9 +1597,44 @@ fn negative_channels_render_finite_everywhere() {
     let t = [tone.exposure, tone.contrast, tone.highlights, tone.shadows, tone.whites, tone.blacks, tone.vibrance, tone.saturation];
     assert!(t.iter().all(|v| v.is_finite()), "auto tone {t:?}");
     assert!(auto::auto_bw_mix(&src, &info, &pushed).iter().all(|v| v.is_finite()));
-    let (t, k) = auto::auto_wb(&src, &info);
+    let (t, k) = auto::auto_wb(&src, &info, &pushed);
     assert!(t.is_finite() && k.is_finite(), "auto WB {t} {k}");
     assert!(auto::scene_log_mean(&src, &info, &pushed).is_none_or(f64::is_finite));
+}
+
+/// A raw whose as-shot white V55 reads another way than earlier processes (a Fujifilm X-T4, issue #1364): settings
+/// saved before V55 render as they did, V55 works from the new reading, As Shot looks the same under both, and a
+/// cached render follows a change of process.
+#[test]
+fn an_earlier_as_shot_reading_is_kept_by_the_processes_that_used_it() {
+    use crate::{StageCache, render_cached};
+    use lightcraft_develop::{Process, WbMode};
+    let src = std::sync::Arc::new(scene());
+    let req = RenderRequest::fit(120, 80);
+    let reads = |temp, tint| SourceInfo { raw: true, as_shot_temp: temp, as_shot_tint: tint, ..Default::default() };
+    let (new, earlier) = (reads(5060.0, 10.0), reads(4620.0, 7.0));
+    let both = SourceInfo { earlier_as_shot: Some((4620.0, 7.0)), ..new.clone() };
+    let on = |process: Process, mode| {
+        let mut s = DevelopSettings { process: process.version(), ..DevelopSettings::for_raw(5060.0, 10.0) };
+        (s.wb.mode, s.wb.temp, s.wb.tint) = (mode, 4000.0, 5.0);
+        s
+    };
+    let draw = |info: &SourceInfo, s: &DevelopSettings| render(&src, info, s, &req).image;
+    let (v41, v55) = (on(Process::V41, WbMode::Custom), on(Process::V55, WbMode::Custom));
+    for p in Process::ALL {
+        let s = on(p, WbMode::Custom);
+        let own = if p < Process::V55 { &earlier } else { &new };
+        assert_eq!(draw(&both, &s), draw(own, &s), "{p:?}");
+    }
+    assert!(max_diff(&draw(&both, &v41), &draw(&both, &v55)) > 0, "the two readings give another change of light");
+    let as_shot = |p| on(p, WbMode::AsShot);
+    assert_eq!(draw(&both, &as_shot(Process::V41)), draw(&both, &as_shot(Process::V55)), "As Shot is the camera's own light");
+    assert_eq!(crate::local::effective_wb(&both, &as_shot(Process::V41)), (4620.0, 7.0));
+    assert_eq!(crate::local::effective_wb(&both, &as_shot(Process::V55)), (5060.0, 10.0));
+    let cache = StageCache::default();
+    for s in [&v41, &v55, &v41] {
+        assert_eq!(render_cached(&src, &both, s, &req, &cache).image, draw(&both, s), "{:?} from the cache", s.process);
+    }
 }
 
 // Given a cached render with one process, a change to a process with another colour filter (Update

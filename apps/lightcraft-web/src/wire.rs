@@ -163,6 +163,7 @@ impl WireJob {
             SourceRef::Loaded(img) => img.image.width.max(img.image.height),
             SourceRef::Smart { .. } => 2560,
         };
+        let (as_shot_temp, as_shot_tint) = job.info.as_shot(&job.settings);
         WireJob {
             cache_generation: job.cache_generation,
             source_identity: job.source_key.map(|key| key.to_string()),
@@ -182,8 +183,8 @@ impl WireJob {
             raw: job.info.raw,
             relative_wb: job.info.relative_wb,
             legacy_relative_wb: job.info.legacy_relative_wb,
-            as_shot_temp: job.info.as_shot_temp,
-            as_shot_tint: job.info.as_shot_tint,
+            as_shot_temp,
+            as_shot_tint,
             lens: job.info.lens,
             native_long: job.info.native_long,
             native_size: job.info.native_size,

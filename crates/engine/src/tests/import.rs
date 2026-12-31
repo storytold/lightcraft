@@ -8109,7 +8109,7 @@ fn copy_as_dng_compares_a_replaced_browsed_file_using_its_fresh_hash() {
         let (encoded, _, _) = crate::cmd::convert::write_dng_with(None, &raw.to_string_lossy(), None, false).unwrap();
         let dng = std::fs::read(encoded).unwrap();
         let mut changed = lightcraft_raw::decode(&sensor).unwrap();
-        crate::camera_preview::with_starting_colour(&mut changed, &sensor);
+        crate::camera_preview::with_starting_colour(&mut changed, &sensor, lightcraft_develop::ProcessVersion::LATEST);
         changed.orientation = lightcraft_geom::Orientation::Rotate90;
         let mut different = lightcraft_raw::write_dng(&changed, &Default::default()).unwrap();
         if same_size {
@@ -8516,7 +8516,7 @@ fn copy_as_dng_restore_uses_the_verified_output_across_batches() {
         }
         let replacement = matches!(*case, 2 | 4).then(|| {
             let mut image = lightcraft_raw::decode(&raw).unwrap();
-            crate::camera_preview::with_starting_colour(&mut image, &raw);
+            crate::camera_preview::with_starting_colour(&mut image, &raw, lightcraft_develop::ProcessVersion::LATEST);
             image.orientation = lightcraft_geom::Orientation::Rotate90;
             let changed = lightcraft_raw::write_dng(&image, &Default::default()).unwrap();
             assert_ne!(changed, output);

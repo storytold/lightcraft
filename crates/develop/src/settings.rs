@@ -179,14 +179,18 @@ pub enum Process {
     /// V48, with the Sony ILCE-7CR's exposure offset on the default base curve, for its raws other than DNG
     /// (`lightcraft_pipeline::default_tone::camera_ev_later`, issue #523); V18 to V48 render them without one.
     V49,
+    /// V49, with the reading of a Fujifilm X-T4's as-shot white through the model's measured matrices corrected, so
+    /// its Temp and Tint start from another white (`lightcraft_pipeline::SourceInfo::as_shot`, issue #1364).
+    /// Processes 50 to 54 are taken by open work and render as V49 in this build.
+    V55,
 }
 
 impl Process {
     /// Every process, oldest first (`ProcessVersion(9)` names none and renders as V8; 11 and 12 name none and
     /// render as V10; 20 and 21 name none and render as V19; 25 names none and renders as V24; 27 names none and
     /// renders as V26; 29 names none and renders as V28; 32 to 36 name none and render as V31; 38 to 40
-    /// name none and render as V37; 42 to 47 name none and render as V41).
-    pub const ALL: [Process; 27] = [
+    /// name none and render as V37; 42 to 47 name none and render as V41; 50 to 54 name none and render as V49).
+    pub const ALL: [Process; 28] = [
         Process::V1,
         Process::V2,
         Process::V3,
@@ -214,8 +218,9 @@ impl Process {
         Process::V41,
         Process::V48,
         Process::V49,
+        Process::V55,
     ];
-    pub const LATEST: Process = Process::V49;
+    pub const LATEST: Process = Process::V55;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -246,6 +251,7 @@ impl Process {
             Process::V41 => ProcessVersion(41),
             Process::V48 => ProcessVersion(48),
             Process::V49 => ProcessVersion(49),
+            Process::V55 => ProcessVersion(55),
         }
     }
 }

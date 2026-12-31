@@ -348,7 +348,7 @@ pub(crate) fn prepare_photo_for_wb_partial(d: &DevelopSettings, partial: &Value,
     }
     if kelvin_source && partial_scale == lightcraft_develop::WbScale::Legacy {
         // and onto the partial's scale, so the field the partial leaves out is the photo's own look read there
-        let as_shot = (info.as_shot_temp, info.as_shot_tint);
+        let as_shot = info.as_shot(&d);
         let (kt, ktint) = lightcraft_pipeline::local::effective_wb(info, &d);
         if let Some((lt, ltint)) = lightcraft_pipeline::local::kelvin_to_legacy(kt, ktint, as_shot) {
             (d.wb.mode, d.wb.temp, d.wb.tint, d.wb.scale) = (WbMode::Custom, lt, ltint, lightcraft_develop::WbScale::Legacy);
@@ -622,8 +622,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     if vals.iter().any(|(k, _)| k == "wb.temp" || k == "wb.tint") {
                         lightcraft_pipeline::local::normalize_wb(d, info);
                         if d.wb.mode == WbMode::AsShot {
-                            d.wb.temp = info.as_shot_temp;
-                            d.wb.tint = info.as_shot_tint;
+                            (d.wb.temp, d.wb.tint) = info.as_shot(d);
                         }
                     }
                     for (k, v) in &vals {
@@ -675,8 +674,7 @@ pub fn specs() -> Vec<CommandSpec> {
             if c == "wb.temp" || c == "wb.tint" {
                 lightcraft_pipeline::local::normalize_wb(&mut d, &info);
                 if d.wb.mode == WbMode::AsShot {
-                    d.wb.temp = info.as_shot_temp;
-                    d.wb.tint = info.as_shot_tint;
+                    (d.wb.temp, d.wb.tint) = info.as_shot(&d);
                 }
                 d.wb.mode = WbMode::Custom;
             }
@@ -751,6 +749,7 @@ pub fn specs() -> Vec<CommandSpec> {
                                     tint: info.as_shot_tint,
                                     ..Default::default()
                                 },
+                                process: ProcessVersion::LATEST,
                                 ..defaults
                             };
                             lightcraft_pipeline::local::normalize_wb(&mut fresh, &info);
@@ -1110,11 +1109,12 @@ pub fn specs() -> Vec<CommandSpec> {
                     _ => None,
                 };
                 let info = s.source_info(id);
+                let as_shot = info.as_shot(&s.develop_of(id).unwrap_or_default());
                 let (mut t, mut tint) = match (mode, src) {
-                    (WbMode::AsShot, _) => (info.as_shot_temp, info.as_shot_tint),
+                    (WbMode::AsShot, _) => as_shot,
                     (_, Some(src)) => {
                         let d = s.develop_of(id).unwrap_or_default();
-                        lightcraft_pipeline::auto::auto_wb(&lightcraft_pipeline::negative::positive(&src, &d), &info)
+                        lightcraft_pipeline::auto::auto_wb(&lightcraft_pipeline::negative::positive(&src, &d), &info, &d)
                     }
                     (m, None) => m
                         .preset()
@@ -1122,7 +1122,7 @@ pub fn specs() -> Vec<CommandSpec> {
                             // presets are Kelvin on raws with that scale, relative to daylight (6500 K = as shot) elsewhere
                             if info.raw && !info.relative_wb { (t, ti) } else { (6500.0 * t / 5500.0, ti) }
                         })
-                        .unwrap_or((info.as_shot_temp, info.as_shot_tint)),
+                        .unwrap_or(as_shot),
                 };
                 // (clamped here, so the values returned are the ones stored)
                 t = f64_or(p, "temp", t).clamp(2000.0, 50000.0);
@@ -1157,7 +1157,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let positive = lightcraft_pipeline::negative::pixel_converter(&d);
                 let side = wb_sample::actual_side(size, src.width.max(src.height));
                 let patch = lightcraft_raster::Rgb32f::filled(4, 4, wb_sample::sample_point_with(&src, d.orientation, x, y, side, positive));
-                let (t, tint) = lightcraft_pipeline::auto::auto_wb(&patch, &info);
+                let (t, tint) = lightcraft_pipeline::auto::auto_wb(&patch, &info, &d);
                 edit_naming_wb(s, "develop.wbPick", "White Balance", true, |d| {
                     lightcraft_pipeline::local::normalize_wb(d, &info);
                     d.wb.mode = WbMode::Custom;
@@ -1940,8 +1940,7 @@ pub fn specs() -> Vec<CommandSpec> {
                             let info = s.source_info(id);
                             lightcraft_pipeline::local::normalize_wb(&mut nd, &info);
                             if nd.wb.mode == WbMode::AsShot {
-                                nd.wb.temp = info.as_shot_temp;
-                                nd.wb.tint = info.as_shot_tint;
+                                (nd.wb.temp, nd.wb.tint) = info.as_shot(&nd);
                             }
                         }
                         let before = nd.crop.geometry;

@@ -549,6 +549,9 @@ pub struct ProbeInfo {
     /// shooting a crop says so this way. A lens profile chosen by hand is read for that crop (issue #1049).
     pub focal_length_35mm: Option<f64>,
     pub as_shot_wb: Option<(f64, f64)>,
+    /// `as_shot_wb` for settings on a process before V55, when it is another reading
+    /// ([`lightcraft_pipeline::SourceInfo::earlier_as_shot`]).
+    pub earlier_as_shot_wb: Option<(f64, f64)>,
     /// Hash of the file's bytes (hex), for duplicate detection. When it is a 32-digit
     /// [`lightcraft_preview::hash_bytes`] of the whole file (as the native probe computes it),
     /// Import → Copy verifies each copy against it instead of reading the source again.
@@ -590,6 +593,11 @@ impl ProbeInfo {
     /// are known (see [`crate::sidecar::SidecarData::set_frame`]).
     pub fn stored_frame(&self) -> Option<crate::sidecar::StoredFrame> {
         crate::sidecar::StoredFrame::of_shown(self.frame_orientation?, f64::from(self.width), f64::from(self.height))
+    }
+
+    /// [`ProbeInfo::as_shot_wb`] as settings on `process` read it ([`lightcraft_pipeline::SourceInfo::as_shot`]).
+    pub(crate) fn as_shot_wb_on(&self, process: lightcraft_develop::ProcessVersion) -> Option<(f64, f64)> {
+        self.as_shot_wb.map(|read| lightcraft_pipeline::as_shot_on(process, read, self.earlier_as_shot_wb))
     }
 
     /// The file develops as a raw: not one shown from its embedded preview, which is a rendered file
