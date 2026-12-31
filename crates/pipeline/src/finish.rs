@@ -977,7 +977,7 @@ pub fn exposure_scale(c: [f32; 3], gain: f32, knee: f32) -> f32 {
 /// under V1 keep their look (`docs/process-versions.md`). CPU and GPU both take it from here.
 /// From V4 the camera curve keeps V2 Whites; its Contrast and Blacks are the
 /// calibrated operators that follow the tone map ([`crate::light_v3`], [`FinishParams::light`]). From V50 so is
-/// Blacks below 0 on a rendered source; its Contrast stays in the tone map.
+/// Blacks below 0 on a rendered source, keeping hue; its Contrast stays in the tone map.
 /// `peak` is the HDR render's peak relative to SDR white ([`lightcraft_develop::Hdr::peak`]); at 1.0 (SDR)
 /// every arm is the SDR tone map. An HDR render keeps the camera's look through the midtones and
 /// lifts its highlights past white ([`ToneMap::camera_hdr`]), so it matches the SDR render below them.
@@ -1017,7 +1017,7 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
         // V31 (issue #1371): global Blacks on a generic raw leaves the tone map for the even operator that follows it
         // (`crate::light_v3::even_blacks`), as on a camera or default curve.
         // V50 (issue #7268): global Blacks below 0 on a rendered source leaves it for V4's calibrated operator that
-        // follows it (`crate::light_v3::rendered_blacks`).
+        // follows it, keeping hue (`crate::light_v3::rendered_blacks`).
         Process::V18
         | Process::V19
         | Process::V22

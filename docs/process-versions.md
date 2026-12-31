@@ -44,7 +44,7 @@ stronger Light sliders, issue #196) without changing a single photo someone has 
 | **V42** to **V47** *(none)* | Claimed by open pull requests. A photo saved with one renders as V41. |
 | **V48** | V41 plus blended mask colours (#4522). CPU and GPU add the OkLab hue shifts, weighted by each mask’s coverage and colour strength, and cap the resulting magnitude at the strongest individual shift at that pixel. This keeps the first colour continuous where a feathered mask starts to overlap it. A single overlay retains its strength at any Amount. V1 to V41 keep using the last colour overlay that reaches the pixel. |
 | **V49** *(none)* | No process has this number (open work claims it): a saved 49 renders as V48, and Update to Current Process moves it to the latest. |
-| **V50** (the latest) | V48, with global Blacks below 0 on rendered (non-raw) photos (JPEG, TIFF, PNG and the like) moving the black point (#7268). Blacks leaves the display tone map for V4's fitted Blacks operator, applied per channel after it ([light-v3.md](light-v3.md#rendered-photos-from-v50)). Blacks above 0, Contrast, local Blacks and every raw render as under V48. |
+| **V50** (the latest) | V48, with global Blacks below 0 on rendered (non-raw) photos (JPEG, TIFF, PNG and the like) moving the black point (#7268). Blacks leaves the display tone map for V4's fitted Blacks operator, applied after it to the largest and smallest ProPhoto channel; the middle one keeps its place between them, so hues hold where a channel reaches black (per channel, dark orange turned red) ([light-v3.md](light-v3.md#rendered-photos-from-v50)). Blacks above 0, Contrast, local Blacks and every raw render as under V48. |
 
 ### V30 — Dehaze
 

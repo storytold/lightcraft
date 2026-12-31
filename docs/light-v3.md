@@ -183,21 +183,30 @@ Current Process remains one undoable settings change and never downgrades a futu
 
 V2's Blacks on a rendered source (JPEG, TIFF, PNG and the like) is part of the display tone map. At -100 it moves a
 tone by less than 5 of 255 levels and never moves the black point (#7268). From process V50, global Blacks below 0 on
-such a source leaves the tone map and uses the fitted Blacks operator above, per channel, after the tone map. Blacks
-above 0, Contrast, local Blacks and every raw are unchanged, as are processes before V50.
+such a source leaves the tone map and uses the fitted Blacks operator above, after the tone map. The operator maps the
+largest and smallest linear ProPhoto channel, and the middle one keeps its place between them in linear light, so hues
+hold where a channel reaches black; applied per channel, dark orange turned red. Greys are the same either way. CPU
+previews read the operator's table for each pixel instead of composing per-channel tables. Blacks above 0, Contrast,
+local Blacks and every raw are unchanged, as are processes before V50.
 
-The evidence is the public JPEG measurements in issue #523 (comment 6427995063): three Sony ILCE-6400 JPEGs,
-Lightroom process version 15.4, Blacks -37 only. The values below are the median L* shift in each 10-L* band. The
-LightCraft rows are calculated from the formulas on greys (mean over each band), not measured on rendered photos.
+The values below are the median L* shift in each 10-L* band. The LightCraft rows are the mean over four CC0 JPEGs from
+Wikimedia Commons rendered at 1200 px: V48 and per channel rendered by the app, V50's hue-keeping operator calculated
+from the same formulas on the app's 8-bit Blacks 0 render. The Lightroom rows are other people's photos, from issue
+#523: three Sony JPEGs at -37 (comment 6427995063) and three Canon raws at -100 (comment 6149687255). This compares the
+slider's response by tone, not the same photo.
 
-| L* band | 0-10 | 10-20 | 20-30 | 30-40 | 40-50 | 50-60 | 60-70 | 70-80 | 80-90 | 90-100 | RMS difference |
+| Blacks, L* band | 0-10 | 10-20 | 20-30 | 30-40 | 40-50 | 50-60 | 60-70 | 70-80 | 80-90 | 90-100 | RMS difference |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Lightroom | -3.5 | -4.5 | -3.6 | -2.8 | -2.1 | -1.6 | -1.2 | -0.8 | -0.4 | 0.0 | |
-| V50 | -4.1 | -4.8 | -4.0 | -3.4 | -2.7 | -2.1 | -1.5 | -1.0 | -0.5 | -0.2 | 0.42 |
-| V48 | -0.5 | -0.8 | -0.7 | -0.4 | -0.1 | 0 | 0 | 0 | 0 | 0 | 2.15 |
+| -37 Lightroom | -3.5 | -4.5 | -3.6 | -2.8 | -2.1 | -1.6 | -1.2 | -0.8 | -0.4 | 0.0 | |
+| -37 V50 | -4.6 | -4.6 | -3.9 | -3.4 | -2.6 | -2.1 | -1.5 | -1.0 | -0.6 | -0.2 | 0.48 |
+| -37 V48 | -0.6 | -0.8 | -0.7 | -0.4 | -0.1 | 0 | 0 | 0 | 0 | 0 | 2.14 |
+| -100 Lightroom | -5.5 | -14.2 | -22.0 | -20.7 | -16.3 | -12.8 | -9.0 | -5.3 | -2.4 | -1.0 | |
+| -100 V50 | -6.4 | -15.7 | -22.4 | -21.2 | -16.2 | -12.8 | -9.1 | -6.3 | -3.9 | -1.4 | 0.82 |
+| -100 V48 | -1.5 | -2.2 | -1.8 | -1.0 | -0.2 | 0 | 0 | 0 | 0 | 0 | 12.23 |
 
-V31's even raw operator would give an RMS difference of 2.52, so it is not used here. Other amounts have not been
-compared on JPEGs, and the curve was fitted on raws.
+Applied per channel the RMS differences would be 0.51 and 0.99. V31's even raw operator is not used here: calculated on
+greys at -37, its RMS difference is 2.52. #523 describes Lightroom's negative Blacks as per channel (on raws), and
+nobody has compared the hue of dark saturated colours on a JPEG with Lightroom. The curve was fitted on raws.
 
 ## Revision history
 

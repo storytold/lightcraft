@@ -165,8 +165,9 @@ const FIELDS: &[(&str, usize)] = &[
     ("GRID_GROUPS", 1),
     ("GRID_DONE", 1),
     // process V4's calibrated Contrast, Blacks (`FinishParams::light`): the number of active
-    // operators (0 = none), each one's mode (`light_v3::Mode::code`) and mix weight, and the offset
-    // of their tables in `aux` (LIGHT_N entries each, in order)
+    // operators (0 = none), each one's mode (`light_v3::Mode::code`, or 3: hue preserving,
+    // `LightOps::hue_preserving`) and mix weight, and the offset of their tables in `aux` (LIGHT_N
+    // entries each, in order)
     ("LIGHT_OPS", 1),
     ("LIGHT_MODE", 2),
     ("LIGHT_W", 2),
@@ -535,9 +536,10 @@ pub fn finish_block(
     p.u("LIGHT_OPS", light.len() as u32);
     p.u("LIGHT_OFF", light_off as u32);
     if let Some(i) = index("LIGHT_MODE") {
+        let hue_preserving = fp.light.as_ref().is_some_and(|l| l.hue_preserving);
         for (k, op) in light.iter().enumerate() {
             if let Some(slot) = p.0.get_mut(i + k) {
-                *slot = op.mode.code();
+                *slot = if hue_preserving { 3 } else { op.mode.code() };
             }
         }
     }

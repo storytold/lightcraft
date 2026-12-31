@@ -170,6 +170,28 @@ fn v50_blacks_move_the_black_point_of_rendered_images() {
     assert!(full[white] >= neutral[white] - 0.5 && full[white] > 254.0, "white {} vs {}", full[white], neutral[white]);
 }
 
+/// V50's rendered-source Blacks keeps hue: a dark orange gets darker and stays orange. Per channel its green reaches
+/// black while red is still well above it, which turns it red.
+#[test]
+fn v50_blacks_keep_the_hue_of_dark_orange() {
+    // sRGB (134, 70, 1) in the linear Rec.2020 working space, hue about 31°
+    let to_working = lightcraft_color::SRGB.to_space(&lightcraft_color::REC2020);
+    let orange = to_working.apply_f32([134u8, 70, 1].map(|v| lightcraft_color::transfer::srgb_to_linear(f32::from(v) / 255.0)));
+    let src = Rgb32f::filled(32, 32, orange);
+    // hue (degrees, for a colour with red largest and blue smallest) and Rec. 709 luma of the patch's mean
+    let at = |blacks| {
+        let mut s = DevelopSettings { process: Process::V50.version(), ..Default::default() };
+        controls::set(&mut s, "light.blacks", blacks);
+        let img = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(32, 32)).image;
+        let [r, g, b] = std::array::from_fn(|k| img.data.iter().map(|p| f32::from(p[k])).sum::<f32>() / img.data.len() as f32);
+        assert!(r > g && g >= b, "{blacks}: {r} {g} {b}");
+        (60.0 * (g - b) / (r - b), 0.2126 * r + 0.7152 * g + 0.0722 * b)
+    };
+    let (neutral, full) = (at(0.0), at(-100.0));
+    assert!((full.0 - neutral.0).abs() < 8.0, "hue {} -> {}", neutral.0, full.0);
+    assert!(full.1 < 0.8 * neutral.1, "luma {} -> {}", neutral.1, full.1);
+}
+
 /// V50 changes only Blacks below 0 on rendered images: Blacks above 0, Contrast, masked Blacks and every raw render as
 /// on V48, and a saved 49 renders as V48.
 #[test]

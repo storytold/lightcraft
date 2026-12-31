@@ -177,8 +177,8 @@ pub enum Process {
     /// Processes 42 to 47 are taken by open work and render as V41 in this build.
     V48,
     /// V48, with global Blacks below 0 on a rendered (non-raw) source applied by V4's fitted Blacks operator after
-    /// the tone map, so it moves the black point (`lightcraft_pipeline::light_v3`, `docs/light-v3.md`, issue #7268);
-    /// V1 to V48 keep their Blacks.
+    /// the tone map, so it moves the black point, keeping hue (`lightcraft_pipeline::light_v3`, `docs/light-v3.md`,
+    /// issue #7268); V1 to V48 keep their Blacks.
     /// Process 49 is taken by open work and renders as V48 in this build.
     V50,
 }
