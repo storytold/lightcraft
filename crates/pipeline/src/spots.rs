@@ -182,6 +182,26 @@ pub fn auto_source(img: &Rgb32f, target: (f32, f32), r: f32) -> (f32, f32) {
     ranked_sources(img, target, r).first().copied().unwrap_or_else(|| fallback_source(r))
 }
 
+pub(crate) fn uses_auto_source(spot: &Spot) -> bool {
+    spot.mode != SpotMode::Fill && spot.source_offset.is_none() && !spot.points.is_empty() && spot.opacity.is_finite() && spot.opacity > 0.0
+}
+
+/// Save the offsets the spots would use on this untouched scene in normalized coordinates so
+/// a render at another size can read the same patches. The original edit stays unchanged.
+pub(crate) fn resolve_auto_sources(img: &Rgb32f, spots: &mut [Spot], frame: &Frame, ppl: f64, method: HealMethod) {
+    let (w, h) = (img.width, img.height);
+    let to_norm = frame.out_to_norm(w, h);
+    for spot in spots.iter_mut().filter(|spot| uses_auto_source(spot)) {
+        if let Some(l) = layout(spot, frame, w, h, ppl)
+            && let Some(&first) = l.pts.first()
+        {
+            let (x, y) = read_offset(auto_source(img, first, l.r), method);
+            let offset = to_norm.apply_vec(Vec2::new(f64::from(x), f64::from(y)));
+            spot.source_offset = Some(Point::new(offset.x, offset.y));
+        }
+    }
+}
+
 /// A source offset (normalized, as [`Spot::source_offset`]) for `spot` on `src` developed with
 /// `s`: the best match, or with `avoid` (the current offset) the best one at least a spot radius
 /// away from it ("refresh source"). Unlike the render of a saved spot without a source (which keeps
@@ -577,7 +597,6 @@ pub fn window_for_reads_checked(
     ppl: f64,
     win: crate::PixelWindow,
 ) -> Option<crate::PixelWindow> {
-    let spots = &s.spots;
     // (with whether its mask's coordinates are on the photo before the warp)
     let autos: Vec<(bool, &lightcraft_develop::BrushStroke)> = s
         .masks
@@ -591,6 +610,31 @@ pub fn window_for_reads_checked(
         .flatten()
         .filter(|(_, st)| st.auto_mask)
         .collect();
+    window_for_reads_with_auto_mask(s, frame, full_w, full_h, ppl, win, autos)
+}
+
+/// Enlarge a window for spot removal only, before masks with Auto Mask strokes are drawn.
+pub(crate) fn window_for_spot_reads(
+    s: &lightcraft_develop::DevelopSettings,
+    frame: &Frame,
+    full_w: usize,
+    full_h: usize,
+    ppl: f64,
+    win: crate::PixelWindow,
+) -> Option<crate::PixelWindow> {
+    window_for_reads_with_auto_mask(s, frame, full_w, full_h, ppl, win, Vec::new())
+}
+
+fn window_for_reads_with_auto_mask(
+    s: &lightcraft_develop::DevelopSettings,
+    frame: &Frame,
+    full_w: usize,
+    full_h: usize,
+    ppl: f64,
+    win: crate::PixelWindow,
+    autos: Vec<(bool, &lightcraft_develop::BrushStroke)>,
+) -> Option<crate::PixelWindow> {
+    let spots = &s.spots;
     if spots.is_empty() && autos.is_empty() {
         return Some(win);
     }
