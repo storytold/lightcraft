@@ -566,6 +566,9 @@ pub struct UiState {
     /// Pixel Values), and how it writes them.
     pub pixel_values: bool,
     pub pixel_format: PixelFormat,
+    /// The points pinned on photos, whose values stand under the strip.
+    #[serde(skip)]
+    pub pixel_pins: crate::pixel_pins::PixelPins,
     /// Soft proofing (S in the loupe): render as `proof` would hold the photo.
     pub soft_proof: bool,
     pub proof: lightcraft_engine::pipeline::Proof,
@@ -802,7 +805,10 @@ pub struct UiState {
     /// the photo that applies to: not an edit, and forgotten on moving to another photo or quitting.
     #[serde(skip)]
     pub grading_hidden: Option<(lightcraft_catalog::PhotoId, [bool; 4])>,
-    /// Active on-canvas tool: "", "brush", "linear", "radial", "wbPicker", "mixerPicker", "negBase", "negGray", "straighten", "remove",
+    /// The library, photo and wheel for the armed Color Grading eyedropper.
+    #[serde(skip)]
+    pub grading_pick_target: Option<(u64, lightcraft_catalog::PhotoId, &'static str)>,
+    /// Active on-canvas tool: "", "brush", "linear", "radial", "wbPicker", "mixerPicker", "gradingPicker", "negBase", "negGray", "straighten", "remove",
     /// "lensBlurFocus" / "lensBlurBlur" (Lens Blur Brush Refinement, in the Edit panel).
     /// "draw:linear" / "draw:radial": picked, the next drag on the photo draws one ("draw:linear:subtract",
     /// …: as a component of the selected mask).
@@ -950,6 +956,9 @@ pub struct UiState {
     /// Transient toast text, expiry (seconds of app time), and optional colour-label styling.
     #[serde(skip)]
     pub toast: Option<(String, f64, Option<lightcraft_catalog::ColorLabel>)>,
+    /// The toast renderer received an explicit dismissal for the host to consume.
+    #[serde(skip)]
+    pub toast_dismissed: bool,
     /// This session already said that Sky ran without SAM 3.
     #[serde(skip)]
     pub legacy_sky_noticed: bool,
@@ -1230,6 +1239,7 @@ impl Default for UiState {
             scope_region: ScopeRegion::default(),
             pixel_values: true,
             pixel_format: PixelFormat::default(),
+            pixel_pins: Default::default(),
             soft_proof: false,
             proof: lightcraft_engine::pipeline::Proof { dest_warning: false, ..Default::default() },
             proof_profile: None,
@@ -1310,6 +1320,7 @@ impl Default for UiState {
             mixer_group: "hue".into(),
             grading_mode: "3way".into(),
             grading_hidden: None,
+            grading_pick_target: None,
             tool: String::new(),
             color_range_target: None,
             selected_guide: None,
@@ -1370,6 +1381,7 @@ impl Default for UiState {
             compare_top_bottom: false,
             reference: None,
             toast: None,
+            toast_dismissed: false,
             legacy_sky_noticed: false,
             legacy_subject_noticed: false,
             kept_wb_toast: None,
@@ -1480,6 +1492,32 @@ impl UiState {
     /// Whether photos, an album, a sidebar section or a keyword are being dragged.
     pub fn drag_active(&self) -> bool {
         self.dragging_photos.is_some() || self.dragging_album.is_some() || self.dragging_section.is_some() || self.dragging_keyword.is_some()
+    }
+
+    pub(crate) fn grading_pick_wheel(&self, session: &lightcraft_engine::Session) -> Option<&'static str> {
+        let (library, photo, wheel) = self.grading_pick_target?;
+        (self.tool == "gradingPicker"
+            && self.view == ViewMode::Detail
+            && !self.fullscreen
+            && self.right == RightPanel::Edit
+            && self.section_open("color")
+            && self.flyout_open("grading")
+            && self.grading_mode == wheel
+            && session.library_generation() == library
+            && session.active() == Some(photo))
+        .then_some(wheel)
+    }
+
+    pub(crate) fn cancel_stale_grading_pick(&mut self, session: &lightcraft_engine::Session) -> bool {
+        if self.grading_pick_wheel(session).is_some() {
+            return false;
+        }
+        self.grading_pick_target = None;
+        if self.tool == "gradingPicker" {
+            self.tool.clear();
+            return true;
+        }
+        false
     }
 
     /// Which colour grading wheels (shadows, midtones, highlights, global) are hidden for viewing `photo`.

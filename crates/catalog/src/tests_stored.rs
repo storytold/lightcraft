@@ -238,6 +238,8 @@ fn fixture_ops(version: u32) -> Vec<Op> {
     if version >= crate::journal::HEADER_PROBE_FORMAT_VERSION {
         let path = "/pictures/2019/trip/IMG_0010.dng".to_owned();
         let mut photo = Photo::new(PhotoId(10), Source::File { path: path.clone() }, "IMG_0010.dng", "DNG", 4032, 3024, "2026-10-11T10:00:00");
+        // The stored AddPhoto records V41, even when new photos default to a newer process.
+        Arc::make_mut(&mut photo.develop).process = lightcraft_develop::Process::V41.version();
         photo.kind = MediaKind::Raw;
         photo.file_size = 24_000_000;
         photo.header_probe_source = Some(Box::new(HeaderProbeSource { path, modified: std::time::Duration::new(1_602_650_000, 123_456_789) }));
