@@ -227,15 +227,17 @@ fn matching_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, list
     let label = |n: u64| if n == default { format!("{n} {}", crate::i18n::tr("(default)")) } else { n.to_string() };
     let mut pick = None;
     row(ui, t, "Faces per person in a match", |ui| {
-        let r = crate::widgets::combo_box("settingsFacesTopFaces").width(120.0).selected_text(label(current)).show_ui(ui, |ui| {
-            for n in 1..=max {
-                if ui.selectable_label(n == current, label(n)).clicked() && n != current {
-                    pick = Some(n);
-                }
-            }
-        });
-        crate::widgets::name_combo(&r.response, crate::i18n::tr("Faces per person in a match"));
-        register(ui, "combo:settingsFacesTopFaces", r.response.rect);
+        let entries: Vec<_> = (1..=max).map(|n| craft::ui::contract::Entry::new(n.to_string(), label(n))).collect();
+        pick = crate::widgets::select(
+            ui,
+            "combo:settingsFacesTopFaces",
+            crate::i18n::tr("Faces per person in a match"),
+            current.to_string(),
+            &entries,
+            None,
+            Some(120.0),
+        )
+        .and_then(|n| n.parse::<u64>().ok());
     });
     if let Some(n) = pick {
         // the default entry is saved as no choice, so it follows the default if that changes
