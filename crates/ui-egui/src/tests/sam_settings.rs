@@ -260,7 +260,8 @@ fn a_press_never_agrees_to_an_offer_that_changed_under_it() {
     assert_eq!(h.app.ui.sam_offered, Some(lightcraft_engine::segment::PUBLIC_BYTES));
     std::fs::create_dir_all(&dir.0).unwrap();
     let list = dir.0.join("mirrors.txt");
-    std::fs::write(&list, "file:///nonexistent/sam3\n").unwrap();
+    // (a folder that isn't there: the download that starts in the end reaches no network)
+    std::fs::write(&list, dir.0.join("none").display().to_string()).unwrap();
     h.app.session.segmenter.mirrors_file = Some(list);
     // (no frame between the two)
     let dialog = h.app.ui.dialog.clone().unwrap();
