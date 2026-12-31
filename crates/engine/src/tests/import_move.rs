@@ -1681,6 +1681,40 @@ fn move_with_fresh_keeps_the_file_of_a_photo_that_an_earlier_batch_replaced() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// A photo deleted while the import runs may be a link to a file moved later, also when it was added since. Not when this
+/// import added it: that one has a file of its own.
+#[test]
+fn move_with_fresh_keeps_the_file_of_a_photo_added_and_deleted_while_it_runs() {
+    let base = temp_dir("fresh-added-meanwhile");
+    for by_this_import in [true, false] {
+        let base = base.join(by_this_import.to_string());
+        let (card, link) = (base.join("card"), base.join("link"));
+        let (first, second) = (card.join("a.png"), card.join("b.png"));
+        write_png(&first, 1);
+        write_png(&second, 2);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&card, &link).unwrap();
+        #[cfg(windows)]
+        assert!(std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).args([&link, &card]).output().unwrap().status.success());
+        let mut s = session();
+        let opts = move_as_new(&base.join("out"));
+        let mut job = crate::import::ImportJob::new(&mut s, opts.clone()).unwrap();
+        let mut import = |s: &mut Session, file: &Path| {
+            let batch = job.prepare(&[file.to_string_lossy().into_owned()], &std::sync::atomic::AtomicBool::new(false));
+            crate::import::commit_prepared(s, &opts, job.now(), batch).unwrap()
+        };
+        let mut added = json!(import(&mut s, &first).imported);
+        if !by_this_import {
+            added = s.execute("library.import", &json!({"paths": [link.join("b.png").to_string_lossy()]})).unwrap()["imported"].clone();
+        }
+        s.execute("photo.delete", &json!({"ids": added})).unwrap();
+        let report = import(&mut s, &second);
+        assert_eq!(report.imported.len(), 1, "{by_this_import}: {report:?}");
+        assert_eq!(second.is_file(), !by_this_import, "{by_this_import}: {report:?}");
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// A trashed photo's file is a link that can't be followed, so it may lead to any file moved: they all stay in place.
 #[test]
 fn move_with_fresh_keeps_the_originals_while_a_trashed_link_cannot_be_checked() {

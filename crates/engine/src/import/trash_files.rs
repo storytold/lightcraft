@@ -5,7 +5,7 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
 use web_time::Instant;
@@ -18,8 +18,8 @@ use super::{HashMap, Path, PathBuf, PhotoId};
 pub(super) struct TrashFiles {
     /// The paths of the photos that were in Recently Deleted when the import began.
     paths: Arc<HashSet<String>>,
-    /// The newest photo of the library then.
-    newest: Option<PhotoId>,
+    /// The photos this import has added since: files of their own, not links.
+    added: Mutex<HashSet<PhotoId>>,
     found: Found,
 }
 
@@ -40,22 +40,21 @@ pub(super) struct TrashCheck {
 }
 
 impl TrashFiles {
-    pub(super) fn find(paths: HashSet<String>, newest: Option<PhotoId>, cancel: &AtomicBool) -> Self {
-        Self::find_with(paths, newest, cancel, super::STALL_AFTER, look_up)
+    pub(super) fn find(paths: HashSet<String>, cancel: &AtomicBool) -> Self {
+        Self::find_with(paths, cancel, super::STALL_AFTER, look_up)
     }
 
     /// `look_up` runs on a thread of its own, left behind when it makes no progress for `stall`: a call to a drive that
     /// doesn't answer can't be interrupted.
     fn find_with(
         paths: HashSet<String>,
-        newest: Option<PhotoId>,
         cancel: &AtomicBool,
         stall: Duration,
         look_up: impl FnOnce(&HashSet<String>, &dyn Fn() -> bool) -> Found + Send + 'static,
     ) -> Self {
         let paths = Arc::new(paths);
         if paths.is_empty() {
-            return Self { paths, newest, found: Found::default() };
+            return Self { paths, ..Default::default() };
         }
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
@@ -89,7 +88,7 @@ impl TrashFiles {
                 ..Default::default()
             }
         });
-        Self { paths, newest, found }
+        Self { paths, added: Default::default(), found }
     }
 
     /// The paths of the deleted photos whose file is `source`; `None` when it belongs to none. Empty when it may belong to
@@ -108,11 +107,17 @@ impl TrashFiles {
         paths
     }
 
+    /// A batch of this import added these.
+    pub(super) fn add(&self, photos: impl IntoIterator<Item = PhotoId>) {
+        self.added.lock().unwrap_or_else(PoisonError::into_inner).extend(photos);
+    }
+
     /// Why every moved file may belong to a deleted photo: one could not be checked, or was deleted since, as `deleted`
-    /// has them now. (What was imported since is a file of its own, not a link.)
+    /// has them now.
     pub(super) fn unchecked<'a>(&self, mut deleted: impl Iterator<Item = (PhotoId, &'a str)>) -> Option<String> {
         self.found.unchecked.clone().or_else(|| {
-            let (_, path) = deleted.find(|(id, path)| Some(*id) <= self.newest && !self.paths.contains(*path))?;
+            let added = self.added.lock().unwrap_or_else(PoisonError::into_inner);
+            let (_, path) = deleted.find(|(id, path)| !added.contains(id) && !self.paths.contains(*path))?;
             Some(format!("the photo at {path} was deleted while this import ran, and may use this file"))
         })
     }
@@ -134,7 +139,7 @@ fn look_up(paths: &HashSet<String>, step: &dyn Fn() -> bool) -> Found {
     }
     let mut folders: HashMap<&Path, PathBuf> = HashMap::new();
     for path in paths.iter().map(Path::new).filter(|p| !links.contains(p)) {
-        let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else { continue };
+        let (folder, Some(name)) = (crate::originals::folder_of(path), path.file_name()) else { continue };
         let real = folders.entry(folder).or_insert_with(|| {
             step();
             std::fs::canonicalize(folder).unwrap_or_else(|_| folder.into())
@@ -163,12 +168,21 @@ mod tests {
     fn a_drive_that_does_not_answer_leaves_every_file_unchecked() {
         let (answer, wait) = mpsc::channel::<()>();
         let paths = HashSet::from(["/share/a.jpg".to_owned()]);
-        let files = TrashFiles::find_with(paths, None, &AtomicBool::new(false), Duration::from_millis(20), move |_, step| {
+        let files = TrashFiles::find_with(paths, &AtomicBool::new(false), Duration::from_millis(20), move |_, step| {
             step();
             let _ = wait.recv();
             Found::default()
         });
         assert!(files.unchecked(std::iter::empty()).is_some());
         drop(answer);
+    }
+
+    /// (the tests run in the crate's folder)
+    #[test]
+    fn a_bare_file_name_is_in_the_current_folder() {
+        let files = TrashFiles::find(HashSet::from(["Cargo.toml".to_owned()]), &AtomicBool::new(false));
+        for source in ["Cargo.toml", "./Cargo.toml"] {
+            assert_eq!(files.of(source), Some(vec!["Cargo.toml".to_owned()]), "{source}");
+        }
     }
 }

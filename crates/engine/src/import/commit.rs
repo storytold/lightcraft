@@ -857,6 +857,7 @@ struct FreshTargets {
     moved: HashMap<String, Vec<String>>,
     /// Why any other moved file may belong to one of them too ([`TrashFiles::unchecked`](super::trash_files::TrashFiles::unchecked)).
     unchecked: Option<String>,
+    files: Option<std::sync::Arc<super::trash_files::TrashFiles>>,
 }
 
 impl FreshTargets {
@@ -876,6 +877,7 @@ impl FreshTargets {
             let deleted = targets.by_path.iter().flat_map(|(path, ids)| ids.iter().map(|id| (*id, path.as_str())));
             targets.unchecked = trash.files.unchecked(deleted);
             targets.moved = trash.at;
+            targets.files = Some(trash.files);
         }
         targets
     }
@@ -1344,6 +1346,9 @@ pub fn commit_batch(
         cleanup.placed.extend(batch.cleanup.placed);
         cleanup.placed.extend(placed.into_iter().map(|(p, _)| p));
         return Err(e);
+    }
+    if let Some(files) = &trashed_targets.files {
+        files.add(report.imported.iter().map(|id| PhotoId(*id)));
     }
     cleanup.placed.extend(batch.cleanup.placed);
     // A failed Restore must leave any verified duplicate available. Remove unused copies only

@@ -1578,8 +1578,7 @@ impl ImportJob {
             self.stem_rivals.add_library(&library);
             self.library_identity = self.library_identity.resolve();
             if self.mode == ImportMode::Move && self.opts.on_deleted == OnDeleted::Fresh {
-                let newest = library.photos().map(|p| p.id).max();
-                self.trash_files = Some(std::sync::Arc::new(TrashFiles::find(std::mem::take(&mut self.trash_paths), newest, cancel)));
+                self.trash_files = Some(std::sync::Arc::new(TrashFiles::find(std::mem::take(&mut self.trash_paths), cancel)));
             }
         }
         self.listed.new_batch();

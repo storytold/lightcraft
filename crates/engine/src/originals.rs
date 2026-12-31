@@ -274,10 +274,11 @@ impl OriginalGuard {
 }
 
 /// Those of `paths` that are symlinks, with the file each one leads to. Each folder is listed once; only the entries
-/// the listing reports as symlinks, or doesn't have under that spelling (a short 8.3 name, another Unicode form), are
-/// resolved, so plain files cost one listing per folder. A folder that is there but can't be listed has each of its
-/// entries asked instead. What is gone is left out: a dangling link, or a drive that isn't there. An error is for a path
-/// that may be a link but couldn't be followed. Ends early, with what was found, once `stop` says so.
+/// the listing reports as symlinks, or beside a symlink doesn't have under that spelling (a short 8.3 name, another
+/// Unicode form), are resolved, so a folder of plain files costs one listing. A folder that is there but can't be
+/// listed has each of its entries asked instead. What is gone is left out: a dangling link, or a drive that isn't
+/// there. An error is for a path that may be a link but couldn't be followed. Ends early, with what was found, once
+/// `stop` says so.
 pub(crate) fn follow_symlinks<'a, T>(
     paths: impl IntoIterator<Item = (&'a Path, T)>,
     stop: impl Fn() -> bool,
@@ -311,7 +312,7 @@ pub(crate) fn follow_symlinks<'a, T>(
         };
         for (name, p, what) in entries {
             let is_link = match &listed {
-                Some((links, plain)) => Ok(links.contains(&name) || !plain.contains(&name)),
+                Some((links, plain)) => Ok(links.contains(&name) || (!links.is_empty() && !plain.contains(&name))),
                 None => std::fs::symlink_metadata(p).map(|m| m.file_type().is_symlink()),
             };
             let file = match is_link {
@@ -338,7 +339,7 @@ fn is_xmp(path: &Path) -> bool {
 }
 
 /// The folder `path` is in (`.` for a bare file name).
-fn folder_of(path: &Path) -> &Path {
+pub(crate) fn folder_of(path: &Path) -> &Path {
     path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."))
 }
 
