@@ -26,6 +26,195 @@ fn cleared_generation_cannot_read_or_repopulate_memory_or_disk() {
     cache.clear();
 }
 
+/// A removed image is gone from memory and disk, for a job of the cache's own generation only.
+#[test]
+fn a_removed_image_is_gone_from_memory_and_disk() {
+    let dir = std::env::temp_dir().join(format!("lc-thumbnail-removed-{}-{}", std::process::id(), next_tick()));
+    let cache = PreviewCache::with_disk(1 << 20, &dir, 1 << 20);
+    let (removed, other) = (hash_bytes(b"removed"), hash_bytes(b"other"));
+    cache.put(removed, Arc::new(gradient(8, 8, 0)));
+    cache.put(other, Arc::new(gradient(8, 8, 0)));
+    let size = cache.disk().unwrap().size();
+    cache.remove_at(cache.generation() + 1, removed);
+    assert!(cache.get(removed).is_some());
+    cache.remove_at(cache.generation(), removed);
+    assert!(cache.get(removed).is_none() && cache.get(other).is_some());
+    assert!(cache.disk().unwrap().size() < size);
+    cache.clear();
+}
+
+/// A write still waiting for the disk, or in progress, doesn't bring a removed image back.
+#[test]
+fn a_waiting_write_does_not_bring_a_removed_image_back() {
+    for behind_another in [true, false] {
+        let dir = std::env::temp_dir().join(format!("lc-thumbnail-removed-write-{}-{}", std::process::id(), next_tick()));
+        let cache = Arc::new(PreviewCache::with_disk(1 << 20, &dir, 1 << 20));
+        let (hold, held) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(held);
+        // the writer thread stops at its first write until `hold` is dropped
+        cache.disk().unwrap().set_gate(Arc::new(move || {
+            if std::thread::current().name() == Some("lc-preview-write") {
+                let _ = held.lock().unwrap().recv();
+            }
+            true
+        }));
+        let (removed, other) = (hash_bytes(b"removed"), hash_bytes(b"other"));
+        if behind_another {
+            cache.put_deferred(other, Arc::new(gradient(8, 8, 0)));
+        }
+        cache.put_deferred(removed, Arc::new(gradient(8, 8, 0)));
+        cache.remove_at(cache.generation(), removed);
+        cache.put_deferred(other, Arc::new(gradient(8, 8, 0)));
+        drop(hold);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while cache.queued_bytes() > 0 && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let disk = cache.disk().unwrap();
+        assert!(disk.get(removed).is_none() && disk.get(other).is_some(), "behind another: {behind_another}");
+        assert!(cache.get(removed).is_none());
+        // a view rendered after that is kept
+        cache.put(removed, Arc::new(gradient(8, 8, 0)));
+        assert!(disk.get(removed).is_some());
+        cache.clear();
+    }
+}
+
+/// Nor does a read of its file, or a write (made at once or left for later), that was in progress when it was removed.
+#[test]
+fn a_read_or_write_under_way_does_not_bring_a_removed_image_back() {
+    for way in ["write", "deferred write", "read"] {
+        let dir = std::env::temp_dir().join(format!("lc-thumbnail-removed-under-way-{}-{}", std::process::id(), next_tick()));
+        let key = hash_bytes(b"removed");
+        assert!(PreviewCache::with_disk(1 << 20, &dir, 1 << 20).put_at(0, key, Arc::new(gradient(8, 8, 0))));
+        let cache = Arc::new(PreviewCache::with_disk(1 << 20, &dir, 1 << 20));
+        let (removing, once) = (Arc::downgrade(&cache), std::sync::Once::new());
+        let _ = cache.between.set(Box::new(move || {
+            once.call_once(|| {
+                let cache = removing.upgrade().unwrap();
+                std::thread::spawn(move || cache.remove_at(0, key)).join().unwrap();
+            });
+        }));
+        let kept = match way {
+            "write" => cache.put_at(0, key, Arc::new(gradient(8, 8, 0))),
+            "deferred write" => {
+                cache.put_deferred_at(0, key, Arc::new(gradient(8, 8, 0)));
+                cache.queued_bytes() > 0
+            }
+            _ => cache.get_at(0, key).is_some(),
+        };
+        assert!(!kept, "{way}");
+        assert!(cache.get_memory(key).is_none() && cache.stored_dims(key).is_none(), "{way}");
+        // one that starts after the removal is kept
+        assert!(cache.put_at(0, key, Arc::new(gradient(8, 8, 0))) && cache.get_memory(key).is_some());
+        cache.clear();
+    }
+}
+
+/// Nor does a write that was announced before the removal and begins after it: what was kept under the key since then stays,
+/// also for a read while that write goes on.
+#[test]
+fn an_announced_write_does_not_replace_what_came_after_the_removal() {
+    for way in ["write", "deferred write", "memory"] {
+        let dir = std::env::temp_dir().join(format!("lc-thumbnail-announced-{}-{}", std::process::id(), next_tick()));
+        let key = hash_bytes(b"removed");
+        let cache = Arc::new(PreviewCache::with_disk(1 << 20, &dir, 1 << 20));
+        let (dropped, newer) = (Arc::new(gradient(8, 8, 0)), Arc::new(gradient(8, 8, 255)));
+        let on_disk = decode_jpeg(&encode_jpeg(&newer).unwrap()).unwrap();
+        let reading = Arc::downgrade(&cache);
+        let _ = cache.between.set(Box::new(move || {
+            let read = reading.upgrade().unwrap().disk().unwrap().get(key).unwrap();
+            assert_eq!(read.as_bytes(), on_disk.as_bytes(), "{way}");
+        }));
+        cache.announced(|since| {
+            cache.remove_at(0, key);
+            assert!(cache.put_at(0, key, newer.clone()));
+            match way {
+                "write" => assert!(!cache.put_since(since, 0, key, dropped.clone())),
+                "deferred write" => cache.put_deferred_since(since, 0, key, dropped.clone()),
+                _ => cache.put_memory_since(since, 0, key, dropped.clone()),
+            }
+        });
+        assert_eq!(cache.queued_bytes(), 0, "{way}");
+        assert_eq!(cache.get(key).unwrap().as_bytes(), newer.as_bytes(), "{way}");
+        cache.clear();
+    }
+}
+
+/// An image removed while its file is being written never gets there, so no read that starts after the removal finds it.
+#[test]
+fn a_write_overtaken_by_a_removal_is_never_there_to_read() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    for (deferred, remove) in [(false, false), (false, true), (true, false), (true, true)] {
+        let dir = std::env::temp_dir().join(format!("lc-thumbnail-overtaken-{}-{}", std::process::id(), next_tick()));
+        let key = hash_bytes(b"removed");
+        // (over its budget with one file, so that a prune follows each write that is made)
+        let cache = Arc::new(PreviewCache::with_disk(1 << 20, &dir, 1));
+        let (removing, removed) = (Arc::downgrade(&cache), AtomicBool::new(!remove));
+        cache.disk().unwrap().set_gate(Arc::new(move || {
+            // the write has begun: its image is dropped
+            if !removed.swap(true, SeqCst) {
+                let cache = removing.upgrade().unwrap();
+                std::thread::spawn(move || cache.remove_at(0, key)).join().unwrap();
+            }
+            true
+        }));
+        let (reading, found) = (Arc::downgrade(&cache), Arc::new(AtomicBool::new(false)));
+        let seen = found.clone();
+        let _ = cache.disk().unwrap().scanned.set(Box::new(move || {
+            // the file is in place
+            let cache = reading.upgrade().unwrap();
+            cache.mem.lock().unwrap().remove(&key);
+            if std::thread::spawn(move || cache.get_at(0, key).is_some()).join().unwrap() {
+                seen.store(true, SeqCst);
+            }
+        }));
+        if deferred {
+            cache.put_deferred_at(0, key, Arc::new(gradient(8, 8, 0)));
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while cache.queued_bytes() > 0 && std::time::Instant::now() < end {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        } else {
+            cache.put_at(0, key, Arc::new(gradient(8, 8, 0)));
+        }
+        assert_eq!(found.load(SeqCst), !remove, "deferred: {deferred}");
+        assert_eq!(cache.get_memory(key).is_none(), remove, "deferred: {deferred}");
+        cache.clear();
+    }
+}
+
+/// The bytes counted stay those on disk when a file is removed or written while a prune looks through the folder.
+#[test]
+fn a_change_during_a_prune_is_counted_once() {
+    for remove in [true, false] {
+        let dir = temp_dir(if remove { "prune-remove" } else { "prune-write" });
+        let cache = Arc::new(DiskCache::new(&dir, 1 << 20));
+        let keys: Vec<Hash128> = (0..12u8).map(|i| hash_bytes(&[i])).collect();
+        for &key in &keys {
+            assert!(cache.put(key, &gradient(64, 48, 3)));
+        }
+        let (changing, changed, key) = (Arc::downgrade(&cache), std::sync::atomic::AtomicBool::new(false), keys[4]);
+        let _ = cache.scanned.set(Box::new(move || {
+            // (the write starts a prune of its own)
+            if changed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            let cache = changing.upgrade().unwrap();
+            if remove {
+                cache.remove(key);
+            } else {
+                cache.put(hash_bytes(b"new"), &gradient(96, 96, 5));
+            }
+        }));
+        cache.set_budget(cache.size() / 2);
+        cache.prune();
+        assert!(cache.size() > 0 && cache.size() <= cache.budget(), "remove: {remove}");
+        assert_eq!(cache.size(), cache_bytes_on_disk(&dir), "remove: {remove}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 #[test]
 fn retired_cache_keeps_its_files_but_refuses_every_read_and_write() {
     let dir = temp_dir("retire");

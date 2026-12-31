@@ -104,6 +104,11 @@ pub struct PreviewBuild {
     /// Photos whose previews were there already (from an earlier build, the loupe or the photos
     /// prepared ahead): counted as done, not rendered again (PERF-PREVIEW-REUSE).
     pub skipped: AtomicUsize,
+    /// Photos (ids) whose view was rendered but not kept, because their stored size doesn't match their file
+    /// ([`Session::stored_shape_is_wrong`]); their grid thumbnail is built. Reload from Disk corrects the size.
+    pub wrong_size: Mutex<Vec<u64>>,
+    /// Where the build leaves the shapes it decoded, for its session ([`Session::learn_built_shapes`]).
+    pub(crate) shapes: crate::media::BuiltShapes,
     /// Photos left alone because another job was building them at that moment.
     pub shared: AtomicUsize,
     /// The photos of the build that are developed with a camera profile.
@@ -175,6 +180,7 @@ impl PreviewBuild {
             "repaired": self.repaired.load(Ordering::Relaxed),
             "skipped": skipped,
             "shared": shared,
+            "wrongSize": *self.wrong_size.lock().unwrap_or_else(PoisonError::into_inner),
             "again": self.again(),
             "background": self.background,
             "held": held,
@@ -370,6 +376,10 @@ fn built_for(jobs: &[RenderJob], sizes: Option<&BuildSizes>) -> bool {
     let mut view = None;
     for j in jobs {
         if j.view_cache.is_some() {
+            // (what is kept shows the file that was there before: the build looks at the photo again, and says so)
+            if j.views_outdated() {
+                return false;
+            }
             let requested = j.request.max_w.max(j.request.max_h);
             let need = sizes.and_then(|s| s.minimum).unwrap_or(requested).min(requested);
             let Some(edge) = j
@@ -565,13 +575,35 @@ fn wait_in_line(s: &Session, c: &str, p: &Value, what: &str, busy: bool, request
     Some(s.activity.enqueue(kind, label, request.clone()).map(|(id, place)| json!({"queued": id, "place": place})).map_err(|e| bad(c, e)))
 }
 
+/// List photo `id` as [`PreviewBuild::wrong_size`]: its stored size doesn't match its file. (What was kept of it before,
+/// the session drops: [`Session::learn_built_shapes`].)
+/// (Not after the file was read again: its size is stored anew then.)
+fn list_wrong_size(id: lightcraft_catalog::PhotoId, build: Option<&PreviewBuild>, shapes: &crate::media::ShapeWatch) {
+    if shapes.read_again() {
+        return;
+    }
+    log::warn!("building previews: no view of photo {} is kept: its stored size doesn't match its file (Reload from Disk)", id.0);
+    if let Some(build) = build {
+        let mut listed = build.wrong_size.lock().unwrap_or_else(PoisonError::into_inner);
+        if !listed.contains(&id.0) {
+            listed.push(id.0);
+        }
+    }
+}
+
 /// Render one photo's jobs in order. The source the first job decodes serves the ones after it
 /// (the grid thumbnail is made from the view's source instead of decoding the file again).
 /// `None` when `cancel` was asked for before a job started: that photo is not counted as done.
 /// `force`: the grid thumbnail is rendered too, not taken from the cache it is written to.
-fn run_photo_cancellable(jobs: Vec<RenderJob>, build: Option<&PreviewBuild>, force: bool) -> Option<bool> {
+pub(crate) fn run_photo_cancellable(mut jobs: Vec<RenderJob>, build: Option<&PreviewBuild>, force: bool) -> Option<bool> {
+    // (the jobs may have been planned long ago: a Reload until now is no reason not to keep what they read from here on,
+    // unless it gave the photo another size or content: then they are for the ones before, and the photo isn't built)
+    for j in jobs.iter_mut().filter(|j| !matches!(j.source, crate::media::SourceRef::Loaded(_) | crate::media::SourceRef::Fit { .. })) {
+        j.last_read = j.shapes.reads_now(j.last_read);
+    }
     let mut decoded: Option<crate::media::DecodedSource> = None;
     let mut ok = true;
+    let mut outdated = false;
     for mut j in jobs {
         // between a photo's own previews too (a cancelled 1:1 view skips its grid thumbnail)
         if build.is_some_and(|b| b.cancel.load(Ordering::Relaxed)) {
@@ -599,7 +631,21 @@ fn run_photo_cancellable(jobs: Vec<RenderJob>, build: Option<&PreviewBuild>, for
         let rewrite = if force { j.cache.take().map(|c| (c, j.cache_generation)) } else { None };
         let reads_denoised = j.reads_denoised();
         let reads_file = matches!(j.source, crate::media::SourceRef::File { .. });
+        let (header, shapes) = (j.info.clone(), j.shapes.clone());
+        let held_fits = match &j.source {
+            crate::media::SourceRef::Loaded(from) | crate::media::SourceRef::Fit { from, .. } => from.fits_photo(&header),
+            _ => true,
+        };
         let r = j.run_for_preview_build();
+        if let (Some(build), Some(shape)) = (build, r.loaded.as_ref().and_then(|l| l.shape())) {
+            build.shapes.lock().unwrap_or_else(PoisonError::into_inner).push((r.photo, r.source_key, r.last_read, shape));
+        }
+        // (what was read may be a picture that was in the photo's place until a Reload: the photo isn't built)
+        if shapes.read_again() {
+            log::warn!("building previews: photo {} was reloaded or relinked while it was built: build it again", r.photo.0);
+            ok = false;
+            break;
+        }
         // a Smart Preview standing in for an original that failed to read is not the original's preview; the
         // photo's other jobs would read the same unreadable file, so they are left
         // (nor is the plain picture, when the photo's denoised one is gone: #7260)
@@ -607,12 +653,21 @@ fn run_photo_cancellable(jobs: Vec<RenderJob>, build: Option<&PreviewBuild>, for
             ok = false;
             break;
         }
+        let fits = held_fits && r.loaded.as_ref().is_none_or(|l| l.fits_photo(&header));
+        // (one of the earlier file is not kept over the new one's: that is no failure)
         if let (Some(((cache, key), generation)), Ok(img)) = (rewrite, r.rendered.as_ref())
-            && !cache.put_at(generation, key, Arc::new(img.image.clone()))
+            && shapes.keep(fits, &cache, generation, key, |since| cache.put_since(since, generation, key, Arc::new(img.image.clone()))) == Some(false)
         {
             log::warn!("building previews: the grid thumbnail could not be kept");
             ok = false;
         }
+        // (the view of a photo whose stored size is wrong isn't kept, as for the loupe; that is no failure, but the build
+        // says so, whichever job finds it, or a render of the session's meanwhile)
+        if !outdated && (!fits || shapes.file_is_another()) {
+            outdated = true;
+            list_wrong_size(r.photo, build, &shapes);
+        }
+        let keep = keep.filter(|_| !outdated);
         if let (Some(((cache, key), generation, photo, requested)), Ok(img)) = (keep, r.rendered.as_ref()) {
             // Hold the read guard across both put_at and record. A switch
             // must see the write in the old library's budget or prevent it.
@@ -620,10 +675,14 @@ fn run_photo_cancellable(jobs: Vec<RenderJob>, build: Option<&PreviewBuild>, for
             if retired.as_deref() == Some(&true) {
                 return None;
             }
-            if cache.put_at(generation, key, Arc::new(img.image.clone())) {
+            let kept = shapes.keep(true, &cache, generation, key, |since| cache.put_since(since, generation, key, Arc::new(img.image.clone())));
+            if kept == Some(true) {
                 if let Some(b) = build {
                     b.sizes.record(photo, img.image.width.max(img.image.height), requested);
                 }
+            } else if kept.is_none() {
+                outdated = true;
+                list_wrong_size(photo, build, &shapes);
             } else {
                 if cache.generation() == generation {
                     log::warn!("building previews: the view preview could not be written to the cache folder");
@@ -633,7 +692,7 @@ fn run_photo_cancellable(jobs: Vec<RenderJob>, build: Option<&PreviewBuild>, for
                 ok = false;
             }
         }
-        ok &= r.rendered.is_ok();
+        ok &= r.rendered.is_ok() && !shapes.read_again();
         if decoded.is_none() {
             decoded = r.loaded;
         }
@@ -1224,8 +1283,17 @@ fn launch_build(
     let sizes = BuildSizes { minimum: launch.minimum, step: edge, planned, views, ..Default::default() };
     let (adopted_task, cancel) = adopted.map_or_else(|| (None, Arc::default()), |(task, cancel)| (Some(task), cancel));
     #[cfg_attr(not(test), allow(unused_mut))]
-    let mut build_state =
-        PreviewBuild { total: jobs.len(), automatic: adopted_task.is_some(), background, order, raws, cancel, sizes, ..Default::default() };
+    let mut build_state = PreviewBuild {
+        total: jobs.len(),
+        automatic: adopted_task.is_some(),
+        background,
+        order,
+        raws,
+        cancel,
+        sizes,
+        shapes: s.media.built_shapes.clone(),
+        ..Default::default()
+    };
     #[cfg(test)]
     {
         build_state.gate = launch.gate;
@@ -2509,11 +2577,11 @@ pub fn specs() -> Vec<CommandSpec> {
             "Build Previews",
             [],
             None,
-            "{size?: standard (2048 px minimum, rounded up in 512 px steps to fit the loupe up to 8192 px, or an explicit `edge` of 256–8192 px) | full (1:1), ids?, wait?: bool, force?: bool, from?: id, backward?: bool, background?: bool, row?: bool, queue?: bool} — render the grid thumbnail and loupe view of the selected photos (when more than one is selected; else all in view) into the preview cache (memory and disk), in the background unless `wait`. Photos whose previews are there already (big enough) are skipped unless `force`; the photos nearest `from` go first. `background`: the background preparation's build (two lanes, waits while the photo on screen renders; a build asked for replaces it). `row: false`: no row of its own in the activity stack (the caller's row shows it) → {total, done, failed, skipped, shared, running}. One build runs at a time (this, or Build / Discard Smart Previews in the background; the background preparation gives way to a build asked for): while one runs another is refused, or with queue waits in line for it and starts by itself when the builds ahead of it end → {queued: its activity id, place: 1 = next}. It builds the photos chosen when it was asked; activity.list shows it waiting, activity.cancel takes it out of the line. Not with wait while one runs",
+            "{size?: standard (2048 px minimum, rounded up in 512 px steps to fit the loupe up to 8192 px, or an explicit `edge` of 256–8192 px) | full (1:1), ids?, wait?: bool, force?: bool, from?: id, backward?: bool, background?: bool, row?: bool, queue?: bool} — render the grid thumbnail and loupe view of the selected photos (when more than one is selected; else all in view) into the preview cache (memory and disk), in the background unless `wait`. Photos whose previews are there already (big enough) are skipped unless `force`; the photos nearest `from` go first. `background`: the background preparation's build (two lanes, waits while the photo on screen renders; a build asked for replaces it). `row: false`: no row of its own in the activity stack (the caller's row shows it) → {total, done, failed, skipped, shared, wrongSize, running}. `wrongSize`: photos (ids) whose view wasn't kept, because the stored size doesn't match the file; photo.reload corrects it. One build runs at a time (this, or Build / Discard Smart Previews in the background; the background preparation gives way to a build asked for): while one runs another is refused, or with queue waits in line for it and starts by itself when the builds ahead of it end → {queued: its activity id, place: 1 = next}. It builds the photos chosen when it was asked; activity.list shows it waiting, activity.cancel takes it out of the line. Not with wait while one runs",
             always,
             build
         ),
-        cmd!(read "library.previewProgress", "Preview Build Progress", [], None, "{} → {total, done, failed, repaired, skipped, shared, again, background, held, deferred, running, cancelled, what, error} | null — `again`: photos left out because a camera profile changed after the build was asked for (not in `done`); a build of them follows by itself, unless this one is stopped, its library closed or the waiting build of them cancelled; `held`: the background build has finished its in-flight photos and is waiting for the face scan; `deferred`: the window is hidden, so the automatic build finishes its in-flight photos and stops; it resumes when the window is shown again", always, |s, _| {
+        cmd!(read "library.previewProgress", "Preview Build Progress", [], None, "{} → {total, done, failed, repaired, skipped, shared, wrongSize, again, background, held, deferred, running, cancelled, what, error} | null — `again`: photos left out because a camera profile changed after the build was asked for (not in `done`); a build of them follows by itself, unless this one is stopped, its library closed or the waiting build of them cancelled; `held`: the background build has finished its in-flight photos and is waiting for the face scan; `deferred`: the window is hidden, so the automatic build finishes its in-flight photos and stops; it resumes when the window is shown again", always, |s, _| {
             Ok(s.preview_build.as_ref().map_or(Value::Null, |b| b.json()))
         }),
         cmd!(read "prefs.backgroundPrep", "Background Preparation Settings", [], None, "{} → {app, library|null, settings (in use), own: bool (this library keeps its own), building} — what is prepared in the background per mode (culling | library: previews of every photo in view, ahead = maximum photos ahead rendered for the loupe, eyeAhead = photos ahead whose eye focus strip is worked out, scope all|marked|onScreen; develop: ahead = maximum photos kept decoded ready to edit, scope). Set ahead to 0 to turn off neighbour preparation. The loupe may prepare fewer photos when memory is tight.", always, |s, _| {
