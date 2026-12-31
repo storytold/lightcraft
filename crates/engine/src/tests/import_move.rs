@@ -1641,23 +1641,6 @@ fn move_with_fresh_asks_for_the_files_of_trashed_photos_before_the_commit() {
 #[test]
 fn move_with_fresh_keeps_the_file_a_link_was_pointed_at_while_it_runs() {
     let base = temp_dir("fresh-relinked");
-    let point = |link: &Path, to: &Path, folder: bool| {
-        if !folder {
-            let _ = std::fs::remove_file(link);
-            return link_file(&to.join("a.png"), link);
-        }
-        #[cfg(unix)]
-        {
-            let _ = std::fs::remove_file(link);
-            std::os::unix::fs::symlink(to, link).unwrap();
-        }
-        #[cfg(windows)]
-        {
-            let _ = std::fs::remove_dir(link);
-            assert!(std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).args([link, to]).output().unwrap().status.success());
-        }
-        true
-    };
     for (folder, changes) in [(true, true), (true, false), (false, true), (false, false)] {
         let case = format!("folder {folder}, changes {changes}");
         let base = base.join(&case);
@@ -1665,7 +1648,7 @@ fn move_with_fresh_keeps_the_file_a_link_was_pointed_at_while_it_runs() {
         for at in [&one, &two] {
             write_png(&at.join("a.png"), 1);
         }
-        if !point(&link, &one, folder) {
+        if !point_link(&link, &one, folder) {
             continue;
         }
         let original = if folder { link.join("a.png") } else { link.clone() };
@@ -1679,7 +1662,7 @@ fn move_with_fresh_keeps_the_file_a_link_was_pointed_at_while_it_runs() {
         let mut job = crate::import::ImportJob::new(&mut s, opts.clone()).unwrap();
         let batch = job.prepare(&[moved.to_string_lossy().into_owned()], &std::sync::atomic::AtomicBool::new(false));
         if changes {
-            assert!(point(&link, &two, folder));
+            assert!(point_link(&link, &two, folder));
         }
         let report = crate::import::commit_prepared(&mut s, &opts, job.now(), batch).unwrap();
         assert_eq!(report.imported.len(), 1, "{case}: {report:?}");
@@ -1698,6 +1681,68 @@ fn move_as_new(dest: &Path) -> crate::import::ImportOptions {
         destination: Some(dest.to_string_lossy().into_owned()),
         ..Default::default()
     }
+}
+
+/// Points `link` at the folder `to`, or at the `a.png` in it, also when it leads elsewhere.
+fn point_link(link: &Path, to: &Path, folder: bool) -> bool {
+    if !folder {
+        let _ = std::fs::remove_file(link);
+        return link_file(&to.join("a.png"), link);
+    }
+    #[cfg(unix)]
+    {
+        let _ = std::fs::remove_file(link);
+        std::os::unix::fs::symlink(to, link).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::fs::remove_dir(link);
+        assert!(std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).args([link, to]).output().unwrap().status.success());
+    }
+    true
+}
+
+/// A deleted photo's file, or its folder, was no link when the import began, and becomes one to a file the import moves:
+/// before the batch that replaces the photo is committed, or while a later batch is prepared. The other files move away.
+#[test]
+fn move_with_fresh_keeps_the_file_a_replaced_photo_became_a_link_to() {
+    let base = temp_dir("fresh-became-link");
+    for (folder, later) in [(true, false), (true, true), (false, false), (false, true)] {
+        let case = format!("folder {folder}, later {later}");
+        let base = base.join(&case);
+        let (old, card, other) = (base.join("old"), base.join("card"), base.join("other"));
+        let original = old.join("a.png");
+        write_png(&original, 1);
+        let mut s = session();
+        let added = s.execute("library.import", &json!({"paths": [original.to_string_lossy()]})).unwrap();
+        s.execute("photo.delete", &json!({"ids": added["imported"]})).unwrap();
+        // (the photo is replaced by the file that has its content)
+        write_png(&card.join("a.png"), if later { 2 } else { 1 });
+        write_png(&other.join("b.png"), if later { 1 } else { 2 });
+
+        let opts = move_as_new(&base.join("out"));
+        let mut job = crate::import::ImportJob::new(&mut s, opts.clone()).unwrap();
+        let (moved, away) = (card.join("a.png"), other.join("b.png"));
+        let mut linked = true;
+        for path in if later { [&away, &moved] } else { [&moved, &away] } {
+            let batch = job.prepare(&[path.to_string_lossy().into_owned()], &std::sync::atomic::AtomicBool::new(false));
+            if path == &moved {
+                std::fs::remove_file(&original).unwrap();
+                if folder {
+                    std::fs::remove_dir(&old).unwrap();
+                }
+                linked = point_link(if folder { &old } else { &original }, &card, folder);
+            }
+            let report = crate::import::commit_prepared(&mut s, &opts, job.now(), batch).unwrap();
+            assert_eq!(report.imported.len(), 1, "{case}: {report:?}");
+        }
+        assert_eq!(s.catalog.photos().filter(|p| p.deleted).count(), 0, "{case}: replaced");
+        assert!(!away.exists(), "{case}: no photo uses this one");
+        if linked {
+            assert!(moved.is_file() && original.is_file(), "{case}: Undo brings its photo back");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// An import comes in batches, undone together: a file stays when the first batch replaced its trashed photo by content

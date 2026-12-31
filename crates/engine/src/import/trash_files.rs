@@ -12,7 +12,7 @@ use web_time::Instant;
 
 use super::{HashMap, Path, PathBuf, PhotoId};
 
-/// How long a commit waits for the links to be followed again, on another thread.
+/// How long a commit waits for the links and the replaced photos' folders to be looked at again, on another thread.
 const ANSWER_WITHIN: Duration = Duration::from_secs(2);
 
 /// Looked up once per import and kept for all of its batches: a photo that one of them replaced is no longer in the
@@ -23,8 +23,10 @@ pub(super) struct TrashFiles {
     paths: Arc<HashSet<String>>,
     /// The photos this import has added since: files of their own, not links.
     added: Mutex<HashSet<PhotoId>>,
+    /// The paths of the photos its batches have replaced so far.
+    replaced: Mutex<HashSet<String>>,
     found: Found,
-    /// The links did not answer in time, so they are not asked again.
+    /// They did not answer in time at a commit, so they are not asked again.
     silent: AtomicBool,
 }
 
@@ -102,22 +104,17 @@ impl TrashFiles {
     /// The paths of the deleted photos whose file is `source`; `None` when it belongs to none. Empty when it may belong to
     /// one, which could not be told.
     pub(super) fn of(&self, source: &str) -> Option<Vec<String>> {
-        let file = std::fs::canonicalize(source).unwrap_or_else(|_| source.into());
-        let mut paths = None;
-        for (at, path) in self.found.by_file.get(&key(&file))? {
-            // (the key folds letter case, which can tell two files apart)
-            match if *at == file { Ok(true) } else { lightcraft_catalog::safe_file::same_file_strict(at, &file) } {
-                Ok(true) => paths.get_or_insert_with(Vec::new).push(path.clone()),
-                Ok(false) => {}
-                Err(_) => paths = Some(paths.unwrap_or_default()),
-            }
-        }
-        paths
+        self.found.of(source)
     }
 
     /// A batch of this import added these.
     pub(super) fn add(&self, photos: impl IntoIterator<Item = PhotoId>) {
         self.added.lock().unwrap_or_else(PoisonError::into_inner).extend(photos);
+    }
+
+    /// A batch of this import replaces the photos at these paths.
+    pub(super) fn replace(&self, paths: impl IntoIterator<Item = String>) {
+        self.replaced.lock().unwrap_or_else(PoisonError::into_inner).extend(paths);
     }
 
     /// Why every moved file may belong to a deleted photo: one could not be checked, or was deleted since, as `deleted`
@@ -130,31 +127,45 @@ impl TrashFiles {
         })
     }
 
-    /// Why a moved file may belong to a deleted photo after all: a link led elsewhere when the import began. Asked right
-    /// before the originals go, of the links alone, so it costs nothing without one.
-    pub(super) fn relinked(&self) -> Option<String> {
-        self.relinked_with(ANSWER_WITHIN, |link| std::fs::canonicalize(link).ok())
+    /// Those of `sources` that a photo this import replaced uses by now, as its file or folder became a link since. An
+    /// error says why any of them may belong to a deleted photo: a link led elsewhere when the import began. Asked right
+    /// before the originals go, of the links and the folders of the replaced photos alone.
+    pub(super) fn relinked(&self, sources: Vec<String>) -> Result<HashSet<String>, String> {
+        self.relinked_with(sources, ANSWER_WITHIN, |link| std::fs::canonicalize(link).ok())
     }
 
-    fn relinked_with(&self, wait: Duration, follow: impl Fn(&Path) -> Option<PathBuf> + Send + 'static) -> Option<String> {
-        if self.found.links.is_empty() {
-            return None;
+    fn relinked_with(
+        &self,
+        sources: Vec<String>,
+        wait: Duration,
+        follow: impl Fn(&Path) -> Option<PathBuf> + Send + 'static,
+    ) -> Result<HashSet<String>, String> {
+        let replaced = self.replaced.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if self.found.links.is_empty() && replaced.is_empty() {
+            return Ok(HashSet::new());
         }
         let (tx, rx) = mpsc::channel();
         let links = self.found.links.clone();
         let ask = move || {
-            let _ = tx.send(links.iter().find(|(link, file)| follow(link) != *file).map(|(link, _)| link.clone()));
+            let _ = tx.send(match links.iter().find(|(link, file)| follow(link) != *file) {
+                Some((link, _)) => {
+                    let link = link.display();
+                    Err(format!("the link at {link} changed while this import ran, and a deleted photo may use this file through it"))
+                }
+                None => {
+                    let now = look_up(&replaced, &|| false);
+                    match &now.unchecked {
+                        Some(why) => Err(why.clone()),
+                        None => Ok(sources.into_iter().filter(|source| now.of(source).is_some()).collect()),
+                    }
+                }
+            });
         };
         let asked = !self.silent.load(Relaxed) && std::thread::Builder::new().name("import-trash".into()).spawn(ask).is_ok();
-        match asked.then(|| rx.recv_timeout(wait)) {
-            Some(Ok(changed)) => {
-                Some(format!("the link at {} changed while this import ran, and a deleted photo may use this file through it", changed?.display()))
-            }
-            _ => {
-                self.silent.store(true, Relaxed);
-                Some("a link to a deleted photo does not answer, and may lead to this file".into())
-            }
-        }
+        asked.then(|| rx.recv_timeout(wait).ok()).flatten().unwrap_or_else(|| {
+            self.silent.store(true, Relaxed);
+            Err("the folder of a deleted photo does not answer, and the photo may use this file".into())
+        })
     }
 }
 
@@ -205,6 +216,21 @@ fn through_link(folder: &Path, real: &Path) -> bool {
 }
 
 impl Found {
+    /// [`TrashFiles::of`]
+    fn of(&self, source: &str) -> Option<Vec<String>> {
+        let file = std::fs::canonicalize(source).unwrap_or_else(|_| source.into());
+        let mut paths = None;
+        for (at, path) in self.by_file.get(&key(&file))? {
+            // (the key folds letter case, which can tell two files apart)
+            match if *at == file { Ok(true) } else { lightcraft_catalog::safe_file::same_file_strict(at, &file) } {
+                Ok(true) => paths.get_or_insert_with(Vec::new).push(path.clone()),
+                Ok(false) => {}
+                Err(_) => paths = Some(paths.unwrap_or_default()),
+            }
+        }
+        paths
+    }
+
     fn add(&mut self, file: PathBuf, path: &Path) {
         self.by_file.entry(key(&file)).or_default().push((file, path.to_string_lossy().into_owned()));
     }
@@ -238,16 +264,16 @@ mod tests {
         let found = Found { links: Arc::new(vec![(link, there.clone())]), ..Default::default() };
         let files = TrashFiles { found, ..Default::default() };
         let wait = Duration::from_secs(60);
-        assert_eq!(files.relinked_with(wait, move |_| there.clone()), None);
-        assert!(files.relinked_with(wait, |_| Some("/two".into())).is_some());
-        assert!(files.relinked_with(wait, |_| None).is_some());
+        assert_eq!(files.relinked_with(Vec::new(), wait, move |_| there.clone()), Ok(HashSet::new()));
+        assert!(files.relinked_with(Vec::new(), wait, |_| Some("/two".into())).is_err());
+        assert!(files.relinked_with(Vec::new(), wait, |_| None).is_err());
         let (answer, silence) = mpsc::channel::<()>();
         let silence = Mutex::new(silence);
         let stuck = move |_: &Path| {
             let _ = silence.lock().unwrap().recv();
             None
         };
-        assert!(files.relinked_with(Duration::from_millis(20), stuck).is_some());
+        assert!(files.relinked_with(Vec::new(), Duration::from_millis(20), stuck).is_err());
         drop(answer);
     }
 

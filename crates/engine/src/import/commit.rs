@@ -1325,6 +1325,9 @@ pub fn commit_batch(
             })
             .collect()
     };
+    if let Some(files) = &trashed_targets.files {
+        files.replace(purged_paths.iter().cloned());
+    }
     // (also those an earlier batch of this import purged, which are no longer in the catalog)
     purged_paths.extend(trashed_targets.moved.keys().cloned());
     // (built against the catalog as it is: one op list for all of them, ahead of the additions)
@@ -1365,8 +1368,12 @@ pub fn commit_batch(
     // A failed catalog commit must not mark the source as complete.
     s.complete_watched_copies(finished);
     if !placed.is_empty() {
-        let unchecked = || trashed_targets.unchecked.clone().or_else(|| trashed_targets.files.as_ref()?.relinked());
-        finish_moves(s, placed, log0, &purged_paths, unchecked, &mut report);
+        let in_use = |sources| match (&trashed_targets.unchecked, &trashed_targets.files) {
+            (Some(why), _) => Err(why.clone()),
+            (None, Some(files)) => files.relinked(sources),
+            (None, None) => Ok(Default::default()),
+        };
+        finish_moves(s, placed, log0, &purged_paths, in_use, &mut report);
     }
     Ok(report)
 }
@@ -1614,14 +1621,14 @@ fn note_no_backup_in_place(s: &Session, opts: &ImportOptions, id: PhotoId, repor
 /// still intact. Nothing is removed when the library can't be saved: saved is on disk, not just
 /// handed to the catalog log's thread, which looks at the folder only when it writes (issue #3240),
 /// so the log is flushed first. Sources that a purged deleted photo still points to stay too,
-/// because undoing this import restores that record. So does every source while one of them may be a deleted photo's
-/// file (`unchecked` says why).
+/// because undoing this import restores that record. `in_use` tells which sources such a photo uses through a link by
+/// now, or why any of them may be a deleted photo's file: then every source stays.
 fn finish_moves(
     s: &mut Session,
     placed: Vec<(crate::import_move::Placed, Option<Result<PathBuf, String>>)>,
     log0: usize,
     purged_paths: &[String],
-    unchecked: impl FnOnce() -> Option<String>,
+    in_use: impl FnOnce(Vec<String>) -> Result<std::collections::HashSet<String>, String>,
     report: &mut ImportReport,
 ) {
     // (saving here clears the pending ops, so the sidecars `execute` would auto-write are written here)
@@ -1634,7 +1641,10 @@ fn finish_moves(
         }
         return;
     }
-    let unchecked = unchecked();
+    let (in_use, unchecked) = match in_use(placed.iter().map(|(p, _)| p.src.to_string_lossy().into_owned()).collect()) {
+        Ok(in_use) => (in_use, None),
+        Err(why) => (Default::default(), Some(why)),
+    };
     let purged_normalized: std::collections::HashSet<String> = purged_paths.iter().map(|old| normalize_import_path(old)).collect();
     // sidecars go once every photo is finished: a pair sharing one would keep it for each other
     let mut gone = Vec::new();
@@ -1647,7 +1657,7 @@ fn finish_moves(
             Some(Ok(to)) => crate::import_move::backup_intact(&p, to).err(),
             None => None,
         };
-        if purged_normalized.contains(&normalize_import_path(&from)) {
+        if in_use.contains(&from) || purged_normalized.contains(&normalize_import_path(&from)) {
             let mut reason = original_stays(&p, "a deleted photo still points here if this import is undone");
             if let Some(why) = no_backup {
                 reason.push_str(&format!("; it has no backup copy ({why})"));
