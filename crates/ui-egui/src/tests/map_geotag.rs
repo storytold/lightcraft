@@ -214,7 +214,7 @@ fn remove_gps_from_a_pins_menu_and_the_photo_menu_in_one_undo_step() {
     assert_eq!(h.app.session.undo.last().map(|u| u.label.clone()).as_deref(), Some("Remove GPS Coordinates"));
     h.app.run("edit.undo", json!({})).unwrap();
     assert_eq!(gps(&h, ids[5]), Some(PLACES[5]));
-    // Photo ▸ Remove GPS Coordinates acts on the selection
+    // Photo ▸ Metadata ▸ Remove GPS Coordinates acts on the selection
     let bar = crate::menubar::menu_bar(&h.app);
     let photo = bar.iter().find(|(title, _)| title == "Photo").map(|(_, items)| format!("{items:?}")).unwrap_or_default();
     assert!(photo.contains("photo.removeGps"), "in the Photo menu");

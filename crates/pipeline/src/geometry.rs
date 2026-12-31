@@ -434,33 +434,22 @@ impl Frame {
     /// [`Frame::sample`] of each of `windows` of this frame at its `full_w × full_h` output size: the
     /// same pixels, with the source oriented and prefiltered once for all of them rather than per window.
     pub fn sample_windows(&self, src: &Rgb32f, full_w: usize, full_h: usize, windows: &[crate::PixelWindow]) -> Vec<Rgb32f> {
-        let oriented = if self.orient == Orientation::Normal { None } else { Some(src.oriented(self.orient)) };
-        let o = oriented.as_ref().unwrap_or(src);
-        let plans: Vec<(Frame, SamplePlan)> = windows
-            .iter()
-            .map(|t| {
-                let frame = if (t.w, t.h) == (full_w, full_h) { self.clone() } else { self.window(full_w, full_h, *t) };
-                let plan = frame.sample_plan(src.width, src.height, t.w, t.h);
-                (frame, plan)
-            })
-            .collect();
-        let mut bases: Vec<((usize, usize), Rgb32f)> = Vec::new();
-        for dims in plans.iter().filter_map(|p| p.1.prefilter) {
-            if !bases.iter().any(|b| b.0 == dims) {
-                bases.push((dims, resize(o, dims.0, dims.1, self.downscale)));
-            }
-        }
-        plans
-            .into_iter()
-            .zip(windows)
-            .map(|((frame, plan), t)| {
-                let base = match plan.prefilter.and_then(|dims| bases.iter().find(|b| b.0 == dims)) {
-                    Some(b) => std::borrow::Cow::Borrowed(&b.1),
-                    None => std::borrow::Cow::Borrowed(o),
-                };
-                frame.sample_base(base, plan, t.w, t.h)
-            })
-            .collect()
+        self.window_sampler(src).sample(full_w, full_h, windows)
+    }
+
+    /// The source of [`Frame::sample_windows`], oriented once and kept for several batches of windows.
+    pub fn window_sampler<'a>(&'a self, src: &'a Rgb32f) -> WindowSampler<'a> {
+        self.window_sampler_with_alpha(src, None)
+    }
+
+    /// The oriented colour and alpha, with matching prefilters for both.
+    pub(crate) fn window_sampler_with_alpha<'a>(&'a self, src: &'a Rgb32f, alpha: Option<&'a Plane>) -> WindowSampler<'a> {
+        let oriented =
+            if self.orient == Orientation::Normal { std::borrow::Cow::Borrowed(src) } else { std::borrow::Cow::Owned(src.oriented(self.orient)) };
+        let alpha = alpha.map(|a| {
+            if self.orient == Orientation::Normal { std::borrow::Cow::Borrowed(a) } else { std::borrow::Cow::Owned(a.oriented(self.orient)) }
+        });
+        WindowSampler { frame: self, src_size: (src.width, src.height), oriented, alpha, bases: Vec::new() }
     }
 
     /// Where [`Frame::sample`] into a `w × h` output reads each plane of an output pixel from, in pixels of
@@ -517,13 +506,17 @@ impl Frame {
             }
             None => (std::borrow::Cow::Borrowed(o), std::borrow::Cow::Borrowed(oa)),
         };
+        self.sample_alpha_base(&base, &base_a, plan, w, h)
+    }
+
+    fn sample_alpha_base(&self, base: &Rgb32f, base_a: &Plane, plan: SamplePlan, w: usize, h: usize) -> (Rgb32f, Plane) {
         // colour and alpha side by side, so one pass fills both
         let mut both: Vec<[f32; 4]> = vec![[0.0; 4]; w.saturating_mul(h)];
         let affine = |both: &mut Vec<[f32; 4]>, xf: Affine| {
             par_rows(both, w, |y, row| {
                 for (x, px) in row.iter_mut().enumerate() {
                     let p = xf.apply(Point::new(x as f64 + 0.5, y as f64 + 0.5));
-                    let a = alpha_at(&base_a, p.x as f32, p.y as f32);
+                    let a = alpha_at(base_a, p.x as f32, p.y as f32);
                     let v = base.sample_bilinear(p.x as f32, p.y as f32).map(|f| unflatten(f, a));
                     *px = [v[0], v[1], v[2], a];
                 }
@@ -547,13 +540,13 @@ impl Frame {
                         };
                         // (inside the frame: the warp has decided the point shows the image)
                         let (gx, gy) = ((g.x * sx) as f32, (g.y * sy) as f32);
-                        let a = bilinear(&base_a, gx, gy);
+                        let a = bilinear(base_a, gx, gy);
                         let mut v = base.sample_bilinear(gx, gy).map(|f| unflatten(f, a));
                         if per_channel {
                             for ch in [0usize, 2] {
                                 let q = wp.corrected_to_source(c, ch);
                                 let (qx, qy) = ((q.x * sx) as f32, (q.y * sy) as f32);
-                                v[ch] = unflatten(base.sample_bilinear(qx, qy)[ch], bilinear(&base_a, qx, qy));
+                                v[ch] = unflatten(base.sample_bilinear(qx, qy)[ch], bilinear(base_a, qx, qy));
                             }
                         }
                         if gain {
@@ -586,6 +579,67 @@ impl Frame {
             let q = back.apply(p);
             Point::new(q.x / self.ow, q.y / self.oh)
         })
+    }
+}
+
+/// A source prepared for sampling windows of one frame ([`Frame::window_sampler`]): oriented once, with
+/// the prefiltered copies it has needed so far, so batch after batch of windows reuses them.
+pub struct WindowSampler<'a> {
+    frame: &'a Frame,
+    src_size: (usize, usize),
+    oriented: std::borrow::Cow<'a, Rgb32f>,
+    alpha: Option<std::borrow::Cow<'a, Plane>>,
+    bases: Vec<WindowBase>,
+}
+
+struct WindowBase {
+    size: (usize, usize),
+    rgb: Rgb32f,
+    alpha: Option<Plane>,
+}
+
+impl WindowSampler<'_> {
+    /// [`Frame::sample`] of each of `windows` of the frame at its `full_w × full_h` output size.
+    pub fn sample(&mut self, full_w: usize, full_h: usize, windows: &[crate::PixelWindow]) -> Vec<Rgb32f> {
+        self.sample_with_alpha(full_w, full_h, windows).into_iter().map(|(rgb, _)| rgb).collect()
+    }
+
+    pub(crate) fn sample_with_alpha(&mut self, full_w: usize, full_h: usize, windows: &[crate::PixelWindow]) -> Vec<(Rgb32f, Option<Plane>)> {
+        let (frame, (src_w, src_h)) = (self.frame, self.src_size);
+        let plans: Vec<(Frame, SamplePlan)> = windows
+            .iter()
+            .map(|t| {
+                let f = if (t.w, t.h) == (full_w, full_h) { frame.clone() } else { frame.window(full_w, full_h, *t) };
+                let plan = f.sample_plan(src_w, src_h, t.w, t.h);
+                (f, plan)
+            })
+            .collect();
+        for dims in plans.iter().filter_map(|p| p.1.prefilter) {
+            if !self.bases.iter().any(|b| b.size == dims) {
+                self.bases.push(WindowBase {
+                    size: dims,
+                    rgb: resize(&self.oriented, dims.0, dims.1, frame.downscale),
+                    alpha: self.alpha.as_deref().map(|a| resize(a, dims.0, dims.1, frame.downscale)),
+                });
+            }
+        }
+        let (o, bases) = (&*self.oriented, &self.bases);
+        plans
+            .into_iter()
+            .zip(windows)
+            .map(|((f, plan), t)| {
+                let (base, alpha) = match plan.prefilter.and_then(|dims| bases.iter().find(|b| b.size == dims)) {
+                    Some(b) => (&b.rgb, b.alpha.as_ref()),
+                    None => (o, self.alpha.as_deref()),
+                };
+                if let Some(alpha) = alpha {
+                    let (img, alpha) = f.sample_alpha_base(base, alpha, plan, t.w, t.h);
+                    (img, Some(alpha))
+                } else {
+                    (f.sample_base(std::borrow::Cow::Borrowed(base), plan, t.w, t.h), None)
+                }
+            })
+            .collect()
     }
 }
 
@@ -721,13 +775,13 @@ const VISIBLE: f32 = 1.0 / 1024.0;
 
 /// Whether a pixel of alpha `a` shows enough to have a colour of its own.
 #[inline]
-fn visible(a: f32) -> bool {
+pub(crate) fn visible(a: f32) -> bool {
     a.is_finite() && a >= VISIBLE
 }
 
 /// Rings [`bleed_colour`] fills: enough for output sharpening and small-radius detail (issue
 /// #3127 tracks the wide-radius stages).
-const BLEED_RINGS: usize = 32;
+pub(crate) const BLEED_RINGS: usize = 32;
 
 /// Replace the white hidden under the transparent pixels around the visible ones with their
 /// colour, so that stages that read neighbouring pixels don't mix it into edges. Ring by ring from

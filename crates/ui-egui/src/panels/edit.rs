@@ -244,6 +244,56 @@ fn vignette_style(
     if interactive && app.session.active() == Some(owner) { picked.and_then(|index| styles.get(index).map(|(style, _, _)| *style)) } else { None }
 }
 
+/// Effects > Glow: Amount, then the style and its sliders, disabled until Amount is above zero.
+fn glow(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings, owner: PhotoId) {
+    use craft::ui::contract::Entry;
+    use lightcraft_develop::GlowStyle as G;
+
+    sub_title(ui, crate::i18n::tr("Glow"));
+    control(app, ui, d, "effects.glow.amount", true);
+    let on = d.effects.glow.amount > 0.0;
+    let style = d.effects.glow.style;
+    let styles = [
+        (G::Bloom, "bloom", "Bloom"),
+        (G::Diffusion, "diffusion", "Diffusion"),
+        (G::Halation, "halation", "Halation"),
+        (G::Motion, "motion", "Motion"),
+        (G::Streak, "streak", "Streak"),
+    ];
+    let entries: Vec<_> = styles.iter().map(|(_, key, label)| Entry::new((*key).to_owned(), crate::i18n::tr(label).to_owned())).collect();
+    let current = styles.iter().find(|(s, ..)| *s == style).map_or("bloom", |(_, key, _)| *key).to_owned();
+    let picked = egui::Frame::NONE
+        .inner_margin(panel_row(ui))
+        .show(ui, |ui| {
+            if !on || app.session.active() != Some(owner) {
+                ui.disable();
+            }
+            ui.horizontal(|ui| {
+                ui.label(crate::i18n::tr("Style"));
+                let width = ui.available_width();
+                crate::widgets::select(ui, "dropdown:glowStyle", crate::i18n::tr("Style"), current, &entries, None, Some(width))
+            })
+            .inner
+        })
+        .inner;
+    if let Some(key) = picked
+        && app.session.active() == Some(owner)
+    {
+        // a refused command is reported by `run`; the next frame shows the style still in effect
+        let _ = app.run("develop.merge", json!({"settings": {"effects": {"glow": {"style": key}}}, "label": "Glow Style"}));
+    }
+    for c in ["effects.glow.range", "effects.glow.spread", "effects.glow.warmth"] {
+        control(app, ui, d, c, on);
+    }
+    for c in ["effects.glow.direction", "effects.glow.softness"] {
+        if matches!(style, G::Motion | G::Streak) {
+            control(app, ui, d, c, on);
+        } else {
+            end_hidden_drag(app, c);
+        }
+    }
+}
+
 /// How wide each of three radio choices in a row of `width` is: room for its own label, with the rest shared equally,
 /// so a longer word isn't broken while its neighbours have room to spare. Equal thirds when the labels don't all fit.
 fn choice_widths(ui: &egui::Ui, width: f32, labels: [&str; 3]) -> [f32; 3] {
@@ -580,6 +630,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         for c in ["grain.amount", "grain.size", "grain.roughness"] {
             control(app, ui, d, c, c == "grain.amount" || grainy);
         }
+        glow(app, ui, d, id);
         ui.add_space(gap.section);
     });
     section(app, ui, &d, "detail", "Detail", |app, ui, d| {

@@ -59,9 +59,13 @@ impl DevelopSettings {
     /// Blur (its bokeh shape included), and the channel mixer when it is the identity. A merge needs to see a default value when copying it must
     /// clear the target's setting, and a partial `channel_mixer` would otherwise zero the coefficients it doesn't name,
     /// a mix returning to the identity would not sync, and a preset applied at an amount would not find its base value
-    /// (issue #2158). The stored JSON leaves these defaults out so existing settings keep their hashes.
+    /// (issue #2158). The stored JSON leaves these defaults out so existing settings keep their hashes. Glow is stated
+    /// for the same reason.
     pub fn to_json_for_merge(&self) -> Value {
         let mut v = self.to_json();
+        if let Some(effects) = v.get_mut("effects").and_then(Value::as_object_mut) {
+            effects.insert("glow".into(), serde_json::to_value(self.effects.glow).unwrap_or(Value::Null));
+        }
         if let Some(detail) = v.get_mut("detail").and_then(Value::as_object_mut) {
             detail.insert("nr_outliers".into(), Value::Bool(self.detail.nr_outliers));
         }
@@ -140,8 +144,9 @@ impl DevelopSettings {
     /// `channel_mixer` names single coefficients, not zero-filled rows. Out-of-range values are brought back
     /// into range ([`DevelopSettings::keep_in_range`]).
     pub fn merged(&self, partial: &Value) -> Result<DevelopSettings, serde_json::Error> {
-        // a measurement that comes without its border was made at the default one: the photo's own border stays with its own measurement
-        let partial = &*presets::with_measurement_border(partial);
+        // a measurement that comes without its border or balance choice was made with the ones stored JSON leaves out: the
+        // photo's own stay with its own measurement
+        let partial = &*presets::with_measurement_choices(partial);
         let mut v = self.to_json_for_merge();
         presets::deep_merge(&mut v, partial);
         // An exact model identity is a single choice; a partial must never retain the
@@ -174,7 +179,8 @@ impl DevelopSettings {
     /// kept within ±45° (not finite: 0). Unrotated, the crop is clipped to the photo first; a turned crop may reach past
     /// 0..1 and is bounded where the photo's size is known (`CropGeometry::bounded`, applied by the pipeline).
     fn keep_in_range(&mut self, before: &DevelopSettings) {
-        for c in controls::CONTROLS {
+        // (`sanitized` keeps the negative's in range: setting its Dynamic Range here would state an automatic one)
+        for c in controls::CONTROLS.iter().filter(|c| c.section != Section::Negative) {
             if let Some(v) = controls::get(self, c.id) {
                 controls::set(self, c.id, v);
             }
@@ -313,6 +319,7 @@ impl DevelopSettings {
             Section::Profile => {
                 self.profile = Profile::default();
             }
+            Section::Effects => self.effects.glow = Glow::default(),
             // the preset, the mode, the picks and the measurement are not controls: the whole
             // conversion goes back to off
             Section::Negative => self.negative = Negative::default(),
@@ -365,6 +372,11 @@ impl DevelopSettings {
             }
             Section::Color => self.treatment != base.treatment || self.wb.mode != base.wb.mode,
             Section::PointColor => self.point_colors != base.point_colors,
+            Section::Effects => {
+                let (a, b) = (&self.effects.glow, &base.effects.glow);
+                let active = |amount: f64| amount.is_finite() && amount > 0.0;
+                a.style != b.style && (active(a.amount) || active(b.amount))
+            }
             // the style only shows once the vignette has an amount
             Section::Vignette => self.vignette.style != base.vignette.style && (self.vignette.amount != 0.0 || base.vignette.amount != 0.0),
             Section::Detail => {
@@ -1047,5 +1059,42 @@ mod tests {
         all.light.exposure = 1.0;
         all.wb.mode = WbMode::Daylight;
         assert!(!all.panel_differs(&base, "nonsense") && !all.panel_differs(&base, ""));
+    }
+}
+
+#[cfg(test)]
+mod glow_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn glow_style_marks_effects_when_glow_has_an_amount() {
+        let mut base = DevelopSettings::default();
+        let mut styled = base.clone();
+        styled.effects.glow.style = GlowStyle::Streak;
+        assert!(!styled.panel_differs(&base, "effects"));
+
+        base.effects.glow.amount = 60.0;
+        styled.effects.glow.amount = 60.0;
+        assert!(styled.panel_differs(&base, "effects"));
+    }
+
+    #[test]
+    fn glow_survives_roundtrip_copy_and_reset() {
+        let s = DevelopSettings::default().merged(&json!({"effects":{"glow":{"style":"streak","amount":70,"spread":85,"direction":45}}})).unwrap();
+        assert_eq!(DevelopSettings::from_json(&s.to_json()).unwrap(), s);
+        let patch = extract_groups(&s, &[SettingsGroup::Effects]);
+        let copied = DevelopSettings::default().merged(&patch).unwrap();
+        assert_eq!(copied.effects.glow, s.effects.glow);
+        let mut reset = s.clone();
+        reset.reset_section(Section::Effects);
+        assert_eq!(reset.effects.glow, Glow::default());
+        let clamped = s.merged(&json!({"effects":{"glow":{"amount":999,"direction":999,"range":-30}}})).unwrap();
+        assert_eq!(clamped.effects.glow.amount, 100.0);
+        assert_eq!(clamped.effects.glow.direction, 180.0);
+        assert_eq!(clamped.effects.glow.range, 0.0);
+        assert!(DevelopSettings::default().to_json().pointer("/effects/glow").is_none());
+        let old = DevelopSettings::from_json(&json!({"effects":{"clarity":10}})).unwrap();
+        assert_eq!(old.effects.glow, Glow::default());
     }
 }
