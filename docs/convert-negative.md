@@ -172,24 +172,24 @@ to the scan. Without a measurement the preset's typical mask colour stands in fo
 
 Tones the conversion puts above white are kept, up to 4 stops, from process V53 on. Lower **Exposure** or **Highlights** in
 Edit to bring them back. The render of the photo rolls them off into white, from 88 % of white in linear light; an HDR edit
-shows them brighter than SDR white instead. **Whites** in Edit acts after that roll-off. Up to V49 the conversion cuts them,
+shows them brighter than SDR white instead. **Whites** in Edit acts after that roll-off. Up to V50 the conversion cuts them,
 and only its own Exposure brings them back. **Update to Current Process** moves an older photo to the new conversion, which
 changes its look.
 
 **Auto Settings** keeps the lightness and contrast that the conversion gave the photo, from process V53 on. Its Exposure
 is above 0 only when Dynamic Range is above 5 stops: white stays white over any range, so a longer one darkens the
-mid-tones, and Exposure makes up for that. Up to V49 it applies the settings made for a camera raw, which darken most
+mid-tones, and Exposure makes up for that. Up to V50 it applies the settings made for a camera raw, which darken most
 converted photos.
 
-A camera raw converts as any other scan does from process V53 on, with two differences from V49. The raw's own tone curve,
+A camera raw converts as any other scan does from process V53 on, with two differences from V50. The raw's own tone curve,
 its local tone mapping and the slider behavior fitted to raws stay off the positive, which has the film's tone. And a raw
-is measured and converted in linear Rec.2020: through a camera, the orange of color film lies outside sRGB, and up to V49
+is measured and converted in linear Rec.2020: through a camera, the orange of color film lies outside sRGB, and up to V50
 its blue was cut to 0 there. Other files convert in linear sRGB in every process. Stored scan values (the
 measurement, the film base and the gray point) are in linear sRGB for both, so those of a raw can lie outside 0 to 1. A raw
 measured before the update keeps its measurement: **Measure Again** reads the blue that was cut.
 
 In the pipeline it is the first step of the scene-linear stage ([`crates/pipeline/src/negative.rs`](../crates/pipeline/src/negative.rs)),
-before the camera's local tone mapping (up to process V49) and white balance, so the measurement, the selectors and the
+before the camera's local tone mapping (up to process V50) and white balance, so the measurement, the selectors and the
 conversion all read the same scan values, and the automatic adjustments (Auto, auto white balance and
 its selector, the B&W mix) see the positive. GPU renders run that stage on the CPU while a negative is
 converted.
