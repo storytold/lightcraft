@@ -1589,6 +1589,39 @@ fn dynamic_range_is_automatic_until_set() {
     assert_eq!(shown(&mut s), automatic);
 }
 
+/// A relative change made in Simple moves the range Advanced has, set or automatic, as the same change in Advanced does.
+#[test]
+fn a_nudge_in_simple_moves_the_dynamic_range_advanced_has() {
+    use lightcraft_develop::Process;
+    for process in [Process::V48, Process::OPEN_NEGATIVE] {
+        for command in ["develop.adjust", "develop.quickAdjust"] {
+            for set in [Some(6.0), None] {
+                let after = |advanced: bool| {
+                    let mut s = cast_scan();
+                    let id = s.active().unwrap();
+                    let mut d = (*s.develop_of(id).unwrap()).clone();
+                    d.process = process.version();
+                    s.set_develop(id, d, "process").unwrap();
+                    // (a picked base, which only Advanced reads, moves the automatic number)
+                    s.execute("develop.negative", &json!({"advanced": true})).unwrap();
+                    s.execute("develop.negativePick", &json!({"x": 0.5, "y": 0.5})).unwrap();
+                    if let Some(v) = set {
+                        s.execute("develop.set", &json!({"control": "negative.range", "value": v})).unwrap();
+                    }
+                    s.execute("develop.negative", &json!({"advanced": advanced})).unwrap();
+                    for _ in 0..2 {
+                        s.execute(command, &json!({"control": "negative.range", "delta": 0.5})).unwrap();
+                    }
+                    s.execute("develop.negative", &json!({"advanced": true})).unwrap()["dynamicRange"].as_f64().unwrap()
+                };
+                let (simple, advanced) = (after(false), after(true));
+                assert!((simple - advanced).abs() < 1e-9, "{process:?}, {command}, set {set:?}: {simple} against {advanced}");
+                assert!(set.is_none_or(|v| (simple - (v + 1.0)).abs() < 1e-9), "{process:?}, {command}: {simple}");
+            }
+        }
+    }
+}
+
 /// A photo converted for the first time keeps the scene's color, whichever way the conversion starts: the command, the
 /// picker, a preset, or a paste that brings no measurement. A preset does not measure: its photo has the choice and no
 /// measurement until the scan is measured.

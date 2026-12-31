@@ -90,9 +90,15 @@ pub(super) fn edit_if_changed(
 }
 
 /// The value of a control as its slider shows it: [`controls::get`], and for Convert Negative's Dynamic Range the
-/// automatic number while none is set (`raw`: the photo is a raw).
+/// automatic number while none is set (`raw`: the photo is a raw). That slider is in Advanced, so in Simple too this is
+/// Advanced's range, which the conversion then leaves alone.
 pub(super) fn shown_value(d: &DevelopSettings, id: &str, raw: bool) -> Option<f64> {
-    if id == controls::RANGE { Some(lightcraft_pipeline::negative::dynamic_range(d, raw)) } else { controls::get(d, id) }
+    if id != controls::RANGE {
+        return controls::get(d, id);
+    }
+    let mut d = d.clone();
+    d.negative.advanced = true;
+    Some(lightcraft_pipeline::negative::dynamic_range(&d, raw))
 }
 
 fn store_edit(s: &mut Session, id: PhotoId, d: DevelopSettings, label: &str, names_wb: bool, resolved: bool) -> Result<Value> {
