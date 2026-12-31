@@ -417,7 +417,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 (LibrarySource::LibraryFolder, Some(path)) => lightcraft_catalog::folders::folder_label(path),
                 _ => s.source.label(&s.catalog),
             };
-            let n = s.visible().len();
+            let (n, hidden) = (s.visible().len(), s.hidden_in_view());
             Ok(json!({
                 "source": s.source,
                 "libraryFolder": s.library_folder.as_ref().filter(|_| s.source == LibrarySource::LibraryFolder),
@@ -426,6 +426,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "sort": s.chosen_sort(),
                 "selection": s.selection,
                 "visibleCount": n,
+                "hiddenInView": hidden,
                 "activeMask": s.active_mask,
                 "activeSpot": s.active_spot,
                 "undo": s.undo.last().map(|u| crate::undo_label_text(&u.label).to_string()),

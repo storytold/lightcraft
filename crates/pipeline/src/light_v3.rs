@@ -58,7 +58,7 @@ pub(crate) fn rendered_blacks(s: &DevelopSettings, info: &SourceInfo) -> bool {
     !raw_tone(s, info) && s.process.process() >= Process::V50 && s.light.blacks.is_finite() && s.light.blacks < 0.0
 }
 
-/// Whether `info` renders on a camera curve: its own tone, or (process V18) the fitted default curve, even when no
+/// Whether `info` renders on a camera curve: its own tone, or (process V22) the fitted default curve, even when no
 /// tone was fitted to its JPEG. [`applies`] and [`LightOps::new`] must agree on it.
 fn camera_curve(s: &DevelopSettings, info: &SourceInfo) -> bool {
     info.camera_tone.is_some() || crate::default_tone::for_source(s, info).is_some()
