@@ -153,6 +153,9 @@ pub struct SourceInfo {
     /// or when a DNG's embedded edits make its preview unsuitable for a tone fit. The scene is shifted
     /// by this many stops, the camera's measured exposure offset ([`default_tone`]; 0 for a camera not measured).
     pub default_tone: Option<f32>,
+    /// The raw has `default_tone` because the fit to its preview was discarded, as that may show the DNG's embedded
+    /// edits. It then applies from process V18: 0.23.0, which shipped V18 and V19, had that fit there.
+    pub fit_discarded: bool,
     /// Stops added to `default_tone` from process V49 on: the camera's offset when it was measured after V18
     /// ([`default_tone::camera_ev_later`]; 0 for other cameras and for a DNG).
     pub default_tone_later: f32,
@@ -208,6 +211,7 @@ impl Default for SourceInfo {
             camera_tone: None,
             camera_tone_rgb: false,
             default_tone: None,
+            fit_discarded: false,
             default_tone_later: 0.0,
             camera_rgb: None,
             mattes: None,

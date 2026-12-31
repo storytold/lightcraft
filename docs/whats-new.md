@@ -44,9 +44,12 @@
 
 ### Photos edited in 0.23 look as they did there
 - 0.24.0 rendered photos edited in 0.23.0 with a newer Color Mixer, Color Grading, Highlights and Shadows, so their
-  colours changed without an edit (a green cast in one report). They now look as they did in 0.23.0 (#7576). A photo
-  from 0.23.0 that you adjusted again in 0.24.0 changes back with them; **Photo ▸ Update to Current Process** gives it the
-  newer tools. Photos first edited in 0.24.0 are not affected.
+  colours changed without an edit (a green cast in one report). They now look as they did in 0.23.0 (#7576).
+- This covers every photo whose saved settings use process 18 or 19. A photo imported in 0.23.0 has them, so one that you
+  adjusted in 0.24.0, also for the first time, changes too; **Photo ▸ Update to Current Process** gives it the newer tools.
+  Photos on 0.24.0's own process 28 are not affected.
+- One exception: a DNG with another raw converter's edits saved inside it can look different in its base contrast. Both
+  versions took that from a preview which already showed the edits, so they counted twice (#6762).
 
 ### Print and contact sheets follow the grid's order
 - Print… and Contact Sheet PDF… placed the selected photos in the order you had clicked them, so a Shift+click upwards

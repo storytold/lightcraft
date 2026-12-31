@@ -1643,9 +1643,14 @@ fn dng_embedded_develop_edits_prevent_preview_fitting() {
     let ev = lightcraft_pipeline::default_tone::camera_ev("Panasonic", "DC-S9");
     assert_eq!(info.default_tone, Some(ev));
     let at = |process: Process| DevelopSettings { process: process.version(), ..Default::default() };
-    let v22 = lightcraft_pipeline::finish::base_tone(&at(Process::V22), &info, 1.0);
-    assert!((v22.apply(0.18) - lightcraft_pipeline::default_tone::curve(ev).unwrap().apply(0.18)).abs() < 0.01);
-    assert!(lightcraft_pipeline::default_tone::for_source(&at(Process::V19), &info).is_none());
+    // (from V18: 0.23.0 had the fit there, and without either the tone would be the generic roll-off)
+    for process in [Process::V18, Process::V19, Process::V22] {
+        let tone = lightcraft_pipeline::finish::base_tone(&at(process), &info, 1.0);
+        assert!((tone.apply(0.18) - lightcraft_pipeline::default_tone::curve(ev).unwrap().apply(0.18)).abs() < 0.01, "{process:?}");
+    }
+    let imported = super::load_bytes_with(&unedited, 96, Some(&dcp)).unwrap().1;
+    assert!(imported.default_tone.is_some());
+    assert!(lightcraft_pipeline::default_tone::for_source(&at(Process::V19), &imported).is_none(), "its own fit, as in 0.23.0");
 
     raw.color.profile.tone_curve = ToneCurve::from_tag(&[0.0, 0.0, 1.0, 1.0]);
     let file = dng_with_preview(&raw, &jpeg, Some(edited.clone()), CONVERTER);

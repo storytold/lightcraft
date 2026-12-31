@@ -3,7 +3,9 @@
 > **Changes:** [revision history](#revision-history)
 
 > **Starts at process V22** (#7576). This was made as part of V18, but 0.23.0 had shipped V18 and V19 before it was
-> merged, so photos on those two keep the rendering of 0.23.0. "V18" below is the name it was measured and written under.
+> merged, so photos on those two keep the rendering of 0.23.0. The exception is a DNG with embedded edits whose preview fit
+> is discarded (#6762): 0.23.0 fitted its tone to that preview, edits included, so it can't be kept, and the default curve
+> replaces it from V18 on. "V18" below is the name it was measured and written under.
 
 Process V18 gives a raw rendered through a camera profile without a tone curve of its own the base tone Lightroom
 gives it, with LightCraft's own curve fitted to measurements of Camera Raw's output. V1 to V17 are unchanged
@@ -51,7 +53,7 @@ a zero Amount does not count (an omitted Amount defaults to 100% and counts), no
 set sliders are Sharpness, Noise, Moiré or Defringe (the global detail and defringe settings do not
 count either). Nor does what the import leaves out, which
 cannot count twice: a creative profile (`crs:Look`) or a local correction without a supported component. A DNG
-otherwise eligible for the fit, whose preview the fit would accept, uses the default curve from V22 and
+otherwise eligible for the fit, whose preview the fit would accept, uses the default curve from V18 and
 keeps its own colour model. A DNG with no usable preview, with a preview that names no application, or with
 only a separate XMP sidecar, is unchanged. The exposure offset below is looked up by make and model for such a DNG too.
 

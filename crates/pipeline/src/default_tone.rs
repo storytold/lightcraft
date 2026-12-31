@@ -48,14 +48,16 @@ fn offset(table: &[(&str, &str, f32)], make: &str, model: &str) -> f32 {
     table.iter().find(|(m, n, _)| make.trim().eq_ignore_ascii_case(m) && model.trim().eq_ignore_ascii_case(n)).map_or(0.0, |c| c.2)
 }
 
-/// The default curve of `info` under `s`: from process V22, for a raw whose profile has no tone curve.
+/// The default curve of `info` under `s`: from process V22, for a raw whose profile has no tone curve. From V18 for one
+/// whose own fit was discarded ([`SourceInfo::fit_discarded`]), which has no other base contrast.
 pub fn for_source(s: &DevelopSettings, info: &SourceInfo) -> Option<CameraTone> {
     curve(source_ev(s, info)?)
 }
 
 /// The exposure offset in stops of `info`'s default curve under `s`; `None` where the raw doesn't use that curve.
 pub fn source_ev(s: &DevelopSettings, info: &SourceInfo) -> Option<f32> {
-    let ev = info.default_tone.filter(|_| s.process.process() >= Process::V22 && info.raw)?;
+    let since = if info.fit_discarded { Process::V18 } else { Process::V22 };
+    let ev = info.default_tone.filter(|_| s.process.process() >= since && info.raw)?;
     Some(if uses_later_ev(s) { ev + info.default_tone_later } else { ev })
 }
 
@@ -142,6 +144,10 @@ mod tests {
         assert!(for_source(&on(Process::V7), &raw(Some(0.0))).is_none());
         assert!(for_source(&on(Process::V19), &raw(Some(0.0))).is_none());
         assert!(for_source(&on(Process::V22), &raw(None)).is_none());
+        // (instead of the photo's own fit, which 0.23.0 had on V18 and V19)
+        let discarded = SourceInfo { fit_discarded: true, ..raw(Some(0.0)) };
+        assert!(for_source(&on(Process::V18), &discarded).is_some());
+        assert!(for_source(&on(Process::V17), &discarded).is_none());
         let rendered = SourceInfo { raw: false, ..raw(Some(0.0)) };
         assert!(for_source(&on(Process::V22), &rendered).is_none());
     }
