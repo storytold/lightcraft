@@ -884,9 +884,13 @@ fn rename_and_delete_group_include_folder_grouped_camera_profiles() {
     assert!(!pack_copy.exists(), "library copy removed");
     assert!(s.profile_info(&solo_id).is_some(), "ungrouped camera profile untouched");
 
-    // 2. Mixed LUT + DCP group: rename moves both, delete removes both.
+    // 2. Mixed LUT + DCP group: rename moves both, delete removes both; a standalone DCP's empty group must not
+    // let renameGroup or moveImported accept an empty group name.
     let mixed_r = s.execute("profile.import", &json!({"paths": [looks.to_string_lossy()]})).unwrap();
     assert_eq!(mixed_r["imported"].as_array().unwrap().len(), 2, "{mixed_r}");
+    let lut_id = s.lut_profiles[0].id.clone();
+    assert!(s.execute("profile.renameGroup", &json!({"group": "Film Looks", "name": ""})).is_err());
+    assert!(s.execute("profile.moveImported", &json!({"id": lut_id, "group": ""})).is_err());
     let renamed = s.execute("profile.renameGroup", &json!({"group": "Film Looks", "name": "Cinema"})).unwrap();
     assert_eq!(renamed["renamed"], json!(2), "{renamed}");
     assert!(s.lut_profiles.iter().any(|p| p.group == "Cinema"));

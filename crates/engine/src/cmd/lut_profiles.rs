@@ -726,7 +726,8 @@ fn destination_group(
     ignore_dcp: impl Fn(&super::dcp_profiles::DcpEntry) -> bool,
 ) -> Result<String> {
     let stored = str_param(p, key).filter(|raw| {
-        !raw.trim().eq_ignore_ascii_case(super::dcp_profiles::DCP_GROUP)
+        !raw.trim().is_empty()
+            && !raw.trim().eq_ignore_ascii_case(super::dcp_profiles::DCP_GROUP)
             && (s.lut_profiles.iter().any(|x| x.group == *raw) || s.dcp_profiles.iter().any(|x| x.group == *raw))
     });
     if let Some(raw) = stored {
