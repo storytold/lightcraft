@@ -378,7 +378,7 @@ mod tests {
     fn app_with_import() -> LightcraftApp {
         let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
         app.run("photo.setReference", json!({})).unwrap();
-        app.import = Some(crate::import::ImportTask::new(vec!["a.jpg".into()], json!({"mode": "add"}), 0, false));
+        app.import = Some(crate::import::ImportTask::new(vec!["a.jpg".into()], json!({"mode": "add"}), false));
         app
     }
 
@@ -474,7 +474,7 @@ mod tests {
         assert_eq!(std::mem::take(&mut app.waiting_import.files), ["a.jpg"]);
         assert!(can_switch_library(&app).is_ok());
         // an import that has its files but has not started, with the choices made for it (issue #7455)
-        app.import = Some(crate::import::ImportTask::new(vec!["a.jpg".into()], json!({"mode": "copy"}), 0, false));
+        app.import = Some(crate::import::ImportTask::new(vec!["a.jpg".into()], json!({"mode": "copy"}), false));
         GivenUp::take(&mut app);
         assert!(app.import.is_none() && can_switch_library(&app).is_err());
         assert!(crate::import::start_paths(&mut app, vec!["b.jpg".into()]).is_err(), "no other import takes its place");
@@ -507,7 +507,7 @@ mod tests {
         app.services.pick_folder = Some(Box::new(|| None));
         assert!(crate::menus::ui_enabled(&app, "app.openLibrary"));
         assert!(crate::menus::ui_enabled(&app, "app.newLibrary"));
-        app.import = Some(crate::import::ImportTask::new(vec!["a.jpg".into()], json!({"mode": "add"}), 0, false));
+        app.import = Some(crate::import::ImportTask::new(vec!["a.jpg".into()], json!({"mode": "add"}), false));
         assert!(!crate::menus::ui_enabled(&app, "app.openLibrary"));
         assert!(!crate::menus::ui_enabled(&app, "app.newLibrary"));
     }

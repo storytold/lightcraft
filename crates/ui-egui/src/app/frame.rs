@@ -268,8 +268,7 @@ impl LightcraftApp {
                     if let Some(o) = params.as_object_mut() {
                         o.remove("paths");
                     }
-                    let undo0 = app.session.undo.len();
-                    app.import = Some(import::ImportTask::new(paths, params, undo0, false).auto());
+                    app.import = Some(import::ImportTask::new(paths, params, false).auto());
                 };
                 // listed every few seconds: quiet, no row in the activity stack
                 if let Err(e) = tasks::spawn(self, LABEL, None, work, done) {

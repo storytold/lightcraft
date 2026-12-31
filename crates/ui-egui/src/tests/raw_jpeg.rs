@@ -214,6 +214,48 @@ fn the_picks_count_follows_a_date_that_ends_a_pair() {
     assert_eq!(app.caches.counts(&app.session.catalog).picks, paired);
 }
 
+/// An import that adds a pair and stacks it is one undo step, also when the history is (nearly) full and drops an old step
+/// for each new one.
+#[test]
+fn an_import_that_stacks_a_pair_is_one_undo_step_at_the_history_cap() {
+    let dir = Shoot(std::env::temp_dir().join(format!("lc-ui-rawjpeg-cap-{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    std::fs::write(dir.0.join("DSC_1.DNG"), super::dng_redo::bayer_raw()).unwrap();
+    let px = [120u8; 12 * 8 * 3];
+    let image = lightcraft_codecs::EncodeImage::new(12, 8, 3, lightcraft_codecs::Samples::U8(&px));
+    let jpeg = lightcraft_codecs::encode_jpeg(&image, 90, Default::default(), &Default::default()).unwrap();
+    std::fs::write(dir.0.join("DSC_1.JPG"), jpeg).unwrap();
+    for room in [1, 0] {
+        let mut s = lightcraft_engine::Session::with_demo().with_fs();
+        s.execute("library.preferences", &json!({"import": {"pairRawJpeg": true}})).unwrap();
+        let id = s.visible_cloned()[0];
+        let commit = |s: &mut lightcraft_engine::Session, n: u8| s.commit("Old", Op::SetRating { id, rating: n % 5 }).unwrap();
+        let mut n = 0u8;
+        let cap = loop {
+            let before = s.undo.len();
+            n = n.wrapping_add(1);
+            commit(&mut s, n);
+            if s.undo.len() == before {
+                break before;
+            }
+        };
+        for _ in 0..room {
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        assert_eq!(s.undo.len(), cap - room);
+        let photos = s.catalog.len();
+        let mut h = Headless::new(LightcraftApp::new(s, Services::default()), [1200.0, 900.0], 1.0);
+        crate::import::start_paths(&mut h.app, vec![dir.0.to_string_lossy().to_string()]).unwrap();
+        assert!(h.step_until(T, |h| h.app.import.is_none()));
+        let stacks = |h: &Headless| h.app.session.catalog.stacks().count();
+        assert_eq!((h.app.session.catalog.len(), stacks(&h)), (photos + 2, 1), "room: {room}");
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!((h.app.session.catalog.len(), stacks(&h)), (photos, 0), "room: {room}");
+        h.app.run("edit.redo", json!({})).unwrap();
+        assert_eq!((h.app.session.catalog.len(), stacks(&h)), (photos + 2, 1), "room: {room}");
+    }
+}
+
 /// The raws are read off the window's thread: the command answers at once, under a row that can stop, and nothing goes
 /// before the reading is done. Its Redo reads them the same way.
 #[test]

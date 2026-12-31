@@ -315,22 +315,22 @@ impl CheckedDngRedo {
     }
 }
 
-/// What an Auto Import appends to the label of each undo step it commits (and strips when it folds them into one), so its
-/// own steps can be told from those of other callers in between. Invisible; nothing that reports a label shows it
+/// What an import in the app appends to the label of each undo step it commits (and strips when it folds them into one),
+/// so its own steps can be told from those of other callers in between. Invisible; nothing that reports a label shows it
 /// ([`undo_label_text`]).
 const AUTO_IMPORT_UNDO_TAG: &str = "\u{200b}lightcraft-auto-import:";
 
-/// The tag that marks the undo steps of the Auto Import `group`.
+/// The tag that marks the undo steps of the import `group`.
 pub fn auto_import_undo_tag(group: u64) -> String {
     format!("{AUTO_IMPORT_UNDO_TAG}{group}\u{200b}")
 }
 
-/// The label without Auto Import's in-progress tag: what the Edit menu, the state and the results of an undo or redo show.
+/// The label without an import's in-progress tag: what the Edit menu, the state and the results of an undo or redo show.
 pub fn undo_label_text(label: &str) -> &str {
     label.find(AUTO_IMPORT_UNDO_TAG).map_or(label, |at| &label[..at])
 }
 
-/// Remove Auto Import's tag from `label`, in place.
+/// Remove an import's tag from `label`, in place.
 pub fn strip_auto_import_undo_tag(label: &mut String) {
     if let Some(at) = label.find(AUTO_IMPORT_UNDO_TAG) {
         label.truncate(at);
