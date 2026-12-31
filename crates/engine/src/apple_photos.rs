@@ -112,6 +112,14 @@ pub const PHOTOS_APP: &str = "/System/Applications/Photos.app";
 /// How many finished imports a session remembers (`export.photosImports`).
 pub const KEPT_JOBS: usize = 32;
 
+/// `Err` when `album` can't name an album in Photos.
+pub fn check_album(album: &str) -> Result<(), String> {
+    if album.contains('\0') {
+        return Err("an album name can't contain a NUL character".into());
+    }
+    Ok(())
+}
+
 /// Why there is no Photos runner in this session.
 pub fn unavailable() -> &'static str {
     if cfg!(target_os = "macos") {
@@ -473,9 +481,7 @@ impl Imports {
     /// reservation dropped), other imports are refused. An error while one is reserved or running.
     pub fn reserve(&self, runner: Runner, album: &str) -> Result<Reservation, String> {
         let album = album.trim();
-        if album.contains('\0') {
-            return Err("an album name can't contain a NUL character".into());
-        }
+        check_album(album)?;
         let job = self.begin(0, album, true)?;
         Ok(Reservation { runner, album: album.to_string(), job: Some(job), activity: None })
     }

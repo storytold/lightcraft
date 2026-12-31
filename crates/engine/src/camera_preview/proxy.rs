@@ -5,8 +5,8 @@ use super::look_fit::{
     vignetting_amount_from_gains, without_clipped,
 };
 use super::mono::monochrome;
-use super::pairs::{PARTIAL_MIN_RANK_CORRELATION, Pairs, collect_pairs, fit_matrix, luma, rank_correlation_ties};
-use super::tone::{extend_toe, fit_tone};
+use super::pairs::{FitPolicy, PARTIAL_MIN_RANK_CORRELATION, Pairs, collect_pairs, fit_matrix, luma, rank_correlation_ties};
+use super::tone::{extend_toe, fit_tone, toe_spec};
 use super::{CameraTone, CameraTransform, Filter, HsvTable, Mat3, RawFormat, RawImage, Rgb32f, fit, luminance_2020, resize};
 
 /// The embedded preview's long edge must be at least this share of the raw's (and 384 px): a DNG whose preview is a
@@ -104,9 +104,9 @@ pub(super) fn proxies(
     min_fraction: f64,
     lens: Option<&LensGeometry>,
     embedded: Option<&lightcraft_develop::EmbeddedLens>,
-) -> Option<(Rgb32f, Rgb32f, Vec<bool>)> {
+) -> Option<(Rgb32f, Rgb32f, Vec<bool>, Option<lightcraft_codecs::NamedSpace>)> {
     framed_proxies(raw, bytes, transform, size, min_fraction, lens, ProxyLens::PerFile(embedded))
-        .map(|(sensor, reference, clipped, _)| (sensor, reference, clipped))
+        .map(|(sensor, reference, clipped, _, jpeg_space)| (sensor, reference, clipped, jpeg_space))
 }
 
 /// [`proxies`], and the mapping from the selected proxy to its oriented sensor, used for database vignetting.
@@ -118,7 +118,7 @@ pub(super) fn framed_proxies<'a>(
     min_fraction: f64,
     lens: Option<&LensGeometry>,
     profile: ProxyLens<'a>,
-) -> Option<(Rgb32f, Rgb32f, Vec<bool>, ProxyFrame<'a>)> {
+) -> Option<(Rgb32f, Rgb32f, Vec<bool>, ProxyFrame<'a>, Option<lightcraft_codecs::NamedSpace>)> {
     let edge = (2 * size).max(384) as u32;
     let decoded = crate::files::decode_raw_preview(
         bytes,
@@ -131,6 +131,10 @@ pub(super) fn framed_proxies<'a>(
     {
         return None;
     }
+    let jpeg_space = match decoded.space.origin {
+        lightcraft_codecs::SpaceOrigin::Container | lightcraft_codecs::SpaceOrigin::IccMatrixTrc => decoded.space.named,
+        _ => None,
+    };
     let mut reference = decoded.into_working();
     if crop.width == 0 || crop.height == 0 || reference.width == 0 || reference.height == 0 {
         return None;
@@ -160,7 +164,7 @@ pub(super) fn framed_proxies<'a>(
     let cr3_pool = raw.format == RawFormat::Cr3 && matches!(profile, ProxyLens::Pooled(_));
     // A database describes the lens; only the share of its shading correction visible in the JPEG
     // belongs in the fit. File-owned corrections describe what the camera applied to this image.
-    let database_vignette = embedded.filter(|e| e.source == lightcraft_develop::LensSource::Database && lens.is_none()).and_then(|e| e.vignette);
+    let database_vignette = embedded.filter(|e| e.source.from_database() && lens.is_none()).and_then(|e| e.vignette);
     if !cr3_pool && database_vignette.is_none() {
         correct_vignetting(&mut sensor, embedded, raw.orientation);
     }
@@ -181,7 +185,7 @@ pub(super) fn framed_proxies<'a>(
                 && file_local_look(raw.format)
                 && transform.matrix_is_fallback
                 && lens.is_none()
-                && correction.source == lightcraft_develop::LensSource::Database
+                && correction.source.from_database()
                 && correction.warp.is_some()
         })
         .and_then(|correction| {
@@ -232,7 +236,7 @@ pub(super) fn framed_proxies<'a>(
     if let Some(vignette) = database_vignette.filter(|_| !external_applied && !cr3_pool) {
         database_vignetting(&mut sensor, &reference, &clipped, &vignette, frame);
     }
-    Some((sensor, reference, clipped, frame))
+    Some((sensor, reference, clipped, frame, jpeg_space))
 }
 
 fn clipped_pixels(mask: &Rgb32f, sensor: &Rgb32f) -> Vec<bool> {
@@ -618,7 +622,7 @@ fn align_profile_geometry_against(
     if cr3_baseline.is_some() {
         return Some((aligned, mask, framing));
     }
-    let Some(vignette) = correction.vignette.filter(|_| correction.source == lightcraft_develop::LensSource::Database) else {
+    let Some(vignette) = correction.vignette.filter(|_| correction.source.from_database()) else {
         return Some((aligned, mask, framing));
     };
 
@@ -671,7 +675,7 @@ pub(crate) fn profile_samples(
         return None;
     }
     let transform = lightcraft_raw::color::camera_transform(raw, lightcraft_raw::color::as_shot_white_xy(raw));
-    let (sensor, reference, clipped, _) = framed_proxies(raw, bytes, &transform, PROFILE_PROXY, 0.0, lens, ProxyLens::Pooled(correction))?;
+    let (sensor, reference, clipped, _, _) = framed_proxies(raw, bytes, &transform, PROFILE_PROXY, 0.0, lens, ProxyLens::Pooled(correction))?;
     let to_camera = transform.matrix.inverse()?;
     // clipped sensor pixels don't record the scene's colour (see `fit_look`)
     let sensor = without_clipped(&sensor, &clipped).unwrap_or(sensor);
@@ -722,25 +726,34 @@ pub(crate) fn fit_profile_tone(samples: &[([f64; 3], f64)], matrix: &Mat3) -> Op
         return Some(full);
     }
     // Validate toe extrapolation on an independent held-out third so pooled dark samples that
-    // disagree with midtone convexity keep the unextended fit; keep the extension fallback when
-    // too few correlated dark samples qualify.
+    // disagree with midtone convexity, or plentiful flat/uncorrelated dark samples (such as a
+    // lifted-black style), keep `full` unchanged; extend unchecked only when dark samples are
+    // scarce. Use the two-thirds fit only to decide, then return `full_extended` or `full`.
     let training: Vec<(f64, f64)> = pairs.iter().enumerate().filter(|(i, _)| i % 3 != 0).map(|(_, &p)| p).collect();
     let Some(raw) = fit_tone(training) else {
         return Some(full_extended);
     };
     let extended = extend_toe(&raw);
     if extended == raw {
-        return Some(raw);
+        return Some(full);
     }
     let x0 = f64::from(raw.knots()[0][0]);
     let below: Pairs = pairs.iter().step_by(3).filter(|&&(x, _)| x < x0).map(|&(x, y)| ([x; 3], [y; 3])).collect();
-    let held = if below.len() >= 16 && rank_correlation_ties(&below) >= PARTIAL_MIN_RANK_CORRELATION {
-        below
+    let held = if below.len() >= 16 {
+        if rank_correlation_ties(&below) >= PARTIAL_MIN_RANK_CORRELATION {
+            below
+        } else {
+            return Some(full);
+        }
     } else {
         let dark = pairs.iter().filter(|(_, y)| *y < 0.015).count();
         let dark_held: Pairs = pairs.iter().step_by(3).filter(|(_, y)| *y < 0.015).map(|&(x, y)| ([x; 3], [y; 3])).collect();
-        if dark >= 96 && dark_held.len() >= 32 && rank_correlation_ties(&dark_held) >= PARTIAL_MIN_RANK_CORRELATION {
-            dark_held
+        if dark >= 96 && dark_held.len() >= 32 {
+            if rank_correlation_ties(&dark_held) >= PARTIAL_MIN_RANK_CORRELATION {
+                dark_held
+            } else {
+                return Some(full);
+            }
         } else {
             return Some(full_extended);
         }
@@ -749,7 +762,7 @@ pub(crate) fn fit_profile_tone(samples: &[([f64; 3], f64)], matrix: &Mat3) -> Op
         held.iter().map(|(x, y)| (f64::from(tone.apply(x[0] as f32)).max(0.0).powf(1.0 / 2.2) - y[0].max(0.0).powf(1.0 / 2.2)).powi(2)).sum()
     };
     let after = error(&extended);
-    Some(if after.is_finite() && after < error(&raw) { extended } else { raw })
+    Some(if after.is_finite() && after < error(&raw) { full_extended } else { full })
 }
 
 /// `photo`'s tone curve where its JPEG taught it, `pooled`'s past that: from the photo's last knot it fades over
@@ -758,6 +771,19 @@ pub(crate) fn fit_profile_tone(samples: &[([f64; 3], f64)], matrix: &Mat3) -> Op
 /// and that shoulder rendered it, pushed back up, 4-7 L* darker than a properly exposed photo of the same scene.
 /// `photo` unchanged when the pooled curve doesn't reach on past it.
 pub(super) fn extend_tone(photo: &CameraTone, pooled: &CameraTone) -> CameraTone {
+    extend_tone_inner(photo, pooled, false).unwrap_or(*photo)
+}
+
+/// Extend `orig` both downward along its convex shadow toe ([`toe_spec`]) and upward along
+/// `pooled` in one thinning pass against `orig`, keeping drift over `[orig[0][0], orig[31][0]]`
+/// within [`THIN_TOLERANCE`] and giving the pooled continuation priority so it is never starved
+/// of knots. Preserves `current`'s chroma curve and returns `current` unchanged when `pooled` does
+/// not reach past `orig` or `orig` cannot spare at least two knots.
+pub(super) fn extend_tone_with_toe(orig: &CameraTone, current: &CameraTone, pooled: &CameraTone) -> CameraTone {
+    extend_tone_inner(orig, pooled, true).and_then(|tone| tone.with_chroma(*current.chroma())).unwrap_or(*current)
+}
+
+fn extend_tone_inner(photo: &CameraTone, pooled: &CameraTone, with_toe: bool) -> Option<CameraTone> {
     /// EV over which the extension moves from the photo's level onto the pooled curve.
     const EXTEND_FADE_EV: f32 = 1.0;
     /// Knots per EV of the extension.
@@ -766,34 +792,53 @@ pub(super) fn extend_tone(photo: &CameraTone, pooled: &CameraTone) -> CameraTone
     let (end, last) = (own[31], camera[31][0]);
     let span = (last / end[0]).log2();
     if !(span.is_finite() && span > 0.2) {
-        return *photo;
+        return None;
     }
-    // the photo's own knots, the ones its curve needs least dropped to make room: as many extension knots as keep the
-    // curve within `THIN_TOLERANCE` where the JPEG taught it, at least 2, else the photo keeps its curve as it is
-    let Some((extra, own)) =
-        (2..=((span * EXTEND_KNOTS_PER_EV).round() as usize).clamp(2, 16)).rev().find_map(|extra| thinned_knots(own, 32 - extra).map(|k| (extra, k)))
-    else {
+    let want_hi = ((span * EXTEND_KNOTS_PER_EV).round() as usize).clamp(2, 16);
+    let toe = if with_toe { toe_spec(photo) } else { None };
+    let want_toe = toe.map_or(0, |spec| spec.want);
+    let limit = (want_hi + want_toe).min(30);
+    // Find the largest number of interior knots `orig` can drop in one pass within `THIN_TOLERANCE`.
+    let max_drop = (1..=limit).rev().find(|&drop| thinned_knots(own, 32 - drop).is_some()).unwrap_or(0);
+    if max_drop < 2 {
         if lightcraft_pipeline::profiling() {
             eprintln!("[profile] camera look: the photo's curve can't make room for the pooled one, kept as fitted");
         }
-        return *photo;
+        return None;
+    }
+    let (extra_toe, extra_hi) = if want_toe == 0 {
+        (0, max_drop.min(want_hi))
+    } else if want_hi + want_toe <= max_drop {
+        (want_toe, want_hi)
+    } else if max_drop >= 4 {
+        let t = want_toe.min(max_drop.saturating_sub(want_hi)).max(2).min(want_toe);
+        (t, (max_drop - t).min(want_hi))
+    } else {
+        // Pooled highlight continuation takes priority when only 2-3 knots are spare.
+        (0, max_drop.min(want_hi))
     };
+    let kept_own = thinned_knots(own, 32 - extra_toe - extra_hi)?;
     if lightcraft_pipeline::profiling() {
-        eprintln!("[profile] camera look: pooled tone curve joined with {extra} knots past the photo's");
+        eprintln!("[profile] camera look: pooled tone curve joined with {extra_hi} knots past the photo's ({extra_toe} toe knots)");
     }
     let at_end = pooled.apply(end[0]);
     let ratio = if at_end > 0.0 && end[1] > 0.0 { end[1] / at_end } else { 1.0 };
     let mut knots = [[0.0f32; 2]; 32];
-    let kept = 32 - extra;
-    for (knot, own) in knots.iter_mut().zip(&own) {
-        *knot = *own;
+    if let Some(spec) = toe {
+        for (k, knot) in knots.iter_mut().take(extra_toe).enumerate() {
+            *knot = spec.knot(k, extra_toe);
+        }
     }
-    for k in 1..=extra {
-        let ev = span * k as f32 / extra as f32;
+    let kept_end = 32 - extra_hi;
+    for (knot, src) in knots[extra_toe..kept_end].iter_mut().zip(&kept_own) {
+        *knot = *src;
+    }
+    for k in 1..=extra_hi {
+        let ev = span * k as f32 / extra_hi as f32;
         let x = end[0] * ev.exp2();
         let t = (ev / EXTEND_FADE_EV).clamp(0.0, 1.0);
         let w = t * t * (3.0 - 2.0 * t);
-        knots[kept + k - 1] = [x, pooled.apply(x) * ratio.powf(1.0 - w)];
+        knots[kept_end + k - 1] = [x, pooled.apply(x) * ratio.powf(1.0 - w)];
     }
     // monotone and below white whatever the two curves do
     let mut floor = 0.0f32;
@@ -801,7 +846,7 @@ pub(super) fn extend_tone(photo: &CameraTone, pooled: &CameraTone) -> CameraTone
         knot[1] = knot[1].max(floor).min(0.999);
         floor = knot[1];
     }
-    CameraTone::new(knots).and_then(|tone| tone.with_chroma(*photo.chroma())).unwrap_or(*photo)
+    CameraTone::new(knots).and_then(|tone| tone.with_chroma(*photo.chroma()))
 }
 
 /// Largest change, in gamma-encoded display values (1/2.2), that thinning a photo's curve for [`extend_tone`] may make
@@ -812,20 +857,33 @@ pub(super) const THIN_TOLERANCE: f32 = 1.0 / 255.0;
 /// least (`CameraTone::apply` interpolates linearly, so the change peaks at a dropped knot); `None` when that change
 /// would exceed [`THIN_TOLERANCE`].
 fn thinned_knots(knots: &[[f32; 2]; 32], keep: usize) -> Option<Vec<[f32; 2]>> {
-    thinned_knots_inner(knots, keep, false, None)
+    thinned_knots_inner(knots, keep, false, None, None)
 }
 
 /// Like [`thinned_knots`], but also keeps knot `30` (so the last segment and its highlight shoulder past knot `31`
 /// stay bit-for-bit identical when prepending toe knots below knot `0`). When `upper` is given, a knot is dropped
-/// only if the replacing chord stays at or below `upper` at every original vertex it spans.
-pub(super) fn thinned_knots_for_toe(knots: &[[f32; 2]; 32], keep: usize, upper: Option<&[[f32; 2]; 32]>) -> Option<Vec<[f32; 2]>> {
+/// only if the replacing chord stays at or below `upper` at every original vertex it spans. When `reference` is
+/// given, the replacing chord is also checked against every `reference` knot strictly inside the chord span so
+/// repeated passes cannot accumulate drift beyond [`THIN_TOLERANCE`].
+pub(super) fn thinned_knots_for_toe(
+    knots: &[[f32; 2]; 32],
+    keep: usize,
+    upper: Option<&[[f32; 2]; 32]>,
+    reference: Option<&[[f32; 2]; 32]>,
+) -> Option<Vec<[f32; 2]>> {
     if keep < 3 || keep > knots.len() {
         return None;
     }
-    thinned_knots_inner(knots, keep, true, upper)
+    thinned_knots_inner(knots, keep, true, upper, reference)
 }
 
-fn thinned_knots_inner(knots: &[[f32; 2]; 32], keep: usize, keep_penultimate: bool, upper: Option<&[[f32; 2]; 32]>) -> Option<Vec<[f32; 2]>> {
+fn thinned_knots_inner(
+    knots: &[[f32; 2]; 32],
+    keep: usize,
+    keep_penultimate: bool,
+    upper: Option<&[[f32; 2]; 32]>,
+    reference: Option<&[[f32; 2]; 32]>,
+) -> Option<Vec<[f32; 2]>> {
     let encoded = |v: f32| v.max(0.0).powf(1.0 / 2.2);
     // the change from leaving out every knot strictly between kept indices `a` and `b`
     let gap = |a: usize, b: usize| -> Option<f32> {
@@ -841,6 +899,15 @@ fn thinned_knots_inner(knots: &[[f32; 2]; 32], keep: usize, keep_penultimate: bo
                 return None;
             }
             max_change = max_change.max((encoded(chord) - encoded(y)).abs());
+        }
+        if let Some(ref_knots) = reference {
+            for &[rx, ry] in ref_knots {
+                if rx > x0 && rx < x1 {
+                    let t = if x1 > x0 { (rx - x0) / (x1 - x0) } else { 0.0 };
+                    let chord = y0 + t * (y1 - y0);
+                    max_change = max_change.max((encoded(chord) - encoded(ry)).abs());
+                }
+            }
         }
         Some(max_change)
     };
@@ -861,7 +928,7 @@ fn thinned_knots_inner(knots: &[[f32; 2]; 32], keep: usize, keep_penultimate: bo
 /// A camera profile's colour model (matrix from white-balanced camera RGB, hue/saturation table)
 /// fitted to pairs pooled from many photos.
 pub(crate) fn fit_profile(pairs: &[([f64; 3], [f64; 3])]) -> Option<(Mat3, Option<HsvTable>)> {
-    let matrix = fit_matrix(pairs)?;
+    let matrix = fit_matrix(pairs, FitPolicy::Pooled)?;
     Some((matrix, fit_hue_sat(pairs, &matrix)))
 }
 

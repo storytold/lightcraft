@@ -1,5 +1,5 @@
 use super::look_fit::dro_off;
-use super::pairs::{Pairs, displayed, luma};
+use super::pairs::{FitPolicy, Pair, Pairs, displayed, luma};
 use super::proxy::thinned_knots_for_toe;
 use super::{CameraTone, Rgb32f, ToneMap, luminance_2020};
 
@@ -39,6 +39,21 @@ pub(super) fn highlights(sensor: &Rgb32f, reference: &Rgb32f) -> Pairs {
         .collect()
 }
 
+/// The [`highlights`] whose sensor pixel is clipped (`clipped`, the proxy's clip mask).
+pub(super) fn clipped_highlights(sensor: &Rgb32f, reference: &Rgb32f, clipped: &[bool]) -> Pairs {
+    if sensor.data.len() != reference.data.len() || clipped.len() != sensor.data.len() {
+        return Vec::new();
+    }
+    sensor
+        .data
+        .iter()
+        .zip(&reference.data)
+        .zip(clipped)
+        .filter(|((x, y), c)| **c && x.iter().chain(y.iter()).all(|v| v.is_finite() && *v >= 0.0) && luminance_2020(**y) >= 0.85)
+        .map(|((x, y), _)| (x.map(f64::from), y.map(f64::from)))
+        .collect()
+}
+
 /// Smallest ratio between the scene luminance of the brightest and of the darkest 1/32 of the
 /// pairs a tone curve is fitted to (its last and first knot). Below it the training pairs are
 /// nearly uniform (under 0.26 EV from their darker to their brighter parts): the curve would be
@@ -59,10 +74,16 @@ const MIN_TONE_RANGE: f32 = 1.2;
 /// 0.93.
 const NARROW_TONE_RANGE: f32 = 1.5;
 
-/// What a narrow tone curve is checked against ([`highlights_hold`]).
-pub(super) struct HighlightCheck {
+/// The policy and highlight evidence shared by every attempt to fit a look.
+#[derive(Default)]
+pub(super) struct FitContext {
+    pub(super) policy: FitPolicy,
+    /// Effective decoded JPEG primaries. Unknown or unsupported encodings use a conservative check.
+    pub(super) jpeg_space: Option<lightcraft_codecs::NamedSpace>,
     /// The frame's [`highlights`].
     pub(super) pairs: Pairs,
+    /// The highlights whose sensor pixel is clipped. The bright-pair retry checks them separately.
+    pub(super) clipped: Pairs,
     /// The photo's curve will be lowered to Sony's without DRO ([`with_dro_off_tone`]) after the
     /// fit, so the check looks at it lowered.
     pub(super) dro: bool,
@@ -71,21 +92,43 @@ pub(super) struct HighlightCheck {
     pub(super) grey: bool,
 }
 
+impl FitContext {
+    pub(super) fn new(
+        sensor: &Rgb32f,
+        reference: &Rgb32f,
+        clipped: &[bool],
+        jpeg_space: Option<lightcraft_codecs::NamedSpace>,
+        dro: bool,
+        policy: FitPolicy,
+    ) -> Self {
+        Self { policy, jpeg_space, pairs: highlights(sensor, reference), clipped: clipped_highlights(sensor, reference, clipped), dro, grey: false }
+    }
+}
+
 /// Whether a look with this `tone` and `colour` (sensor value to the finish stage's input) keeps
 /// the frame's [`highlights`] (camera JPEG luminance 0.85 and up, left out of the fit) no further
 /// from the camera JPEG than the neutral fallback does, with the tone curve as the photo will get
 /// it (lowered for DRO), in luminance alone for a black-and-white JPEG. Only asked of curves narrower than
 /// [`NARROW_TONE_RANGE`]: true for wider ones, and for frames without such pixels.
-pub(super) fn highlights_hold(tone: &CameraTone, check: &HighlightCheck, colour: impl Fn([f64; 3]) -> [f64; 3]) -> bool {
+pub(super) fn highlights_hold(tone: &CameraTone, check: &FitContext, colour: impl Fn([f64; 3]) -> [f64; 3]) -> bool {
     let knots = tone.knots();
-    if knots[31][0] >= knots[0][0] * NARROW_TONE_RANGE {
-        return true;
-    }
+    knots[31][0] >= knots[0][0] * NARROW_TONE_RANGE || keeps_highlights(tone, check, colour)
+}
+
+/// The comparison of [`highlights_hold`], whatever the curve's range: [`fit_partial`]'s second
+/// attempt asks it of every curve, as its bright pairs widen the curve while the clipped part of a
+/// sky stays out of them.
+pub(super) fn keeps_highlights(tone: &CameraTone, check: &FitContext, colour: impl Fn([f64; 3]) -> [f64; 3]) -> bool {
+    keeps(tone, check, &check.pairs, colour)
+}
+
+/// [`keeps_highlights`] for one set of bright pairs (the check's, or its clipped ones).
+pub(super) fn keeps(tone: &CameraTone, check: &FitContext, pairs: &[Pair], colour: impl Fn([f64; 3]) -> [f64; 3]) -> bool {
     // the curve as the photo will get it
     let used = if check.dro { dro_off(tone) } else { *tone };
     let (map, neutral) = (ToneMap::camera(&used, 0.0, 0.0, 0.0), ToneMap::new(0.0, 0.0, 0.0));
     let (mut look, mut fallback) = (0.0, 0.0);
-    for (x, target) in &check.pairs {
+    for (x, target) in pairs {
         let (rendered, base) = (displayed(colour(*x), &map), displayed(*x, &neutral));
         if check.grey {
             look += (luma(rendered) - luma(*target)).powi(2);
@@ -99,7 +142,7 @@ pub(super) fn highlights_hold(tone: &CameraTone, check: &HighlightCheck, colour:
     }
     let hold = look.is_finite() && look <= fallback;
     if !hold && lightcraft_pipeline::profiling() {
-        eprintln!("[profile] camera look: narrow tone curve renders the bright areas worse than the fallback ({look:.3} > {fallback:.3})");
+        eprintln!("[profile] camera look: the tone curve renders bright areas worse than the fallback ({look:.3} > {fallback:.3})");
     }
     hold
 }
@@ -332,6 +375,52 @@ const TOE_MIN_RATIO: f32 = 0.125;
 /// Toe knots placed per stop of extension below `knot[0]`.
 const TOE_KNOTS_PER_EV: f32 = 2.5;
 
+/// Parameters of an eligible convex shadow-toe continuation below `knot[0]`.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ToeSpec {
+    x0: f32,
+    y0: f32,
+    elast: f32,
+    span: f32,
+    pub(super) want: usize,
+}
+
+impl ToeSpec {
+    /// The `k`-th log-spaced toe knot (`0 <= k < count`) strictly below `x0`.
+    pub(super) fn knot(self, k: usize, count: usize) -> [f32; 2] {
+        let ev = -self.span * (count - k) as f32 / count as f32;
+        let x = self.x0 * ev.exp2();
+        let y = self.y0 * (x / self.x0).powf(self.elast);
+        [x, y]
+    }
+}
+
+/// Inspect `tone` for an eligible convex shadow toe below `knot[0]`.
+pub(super) fn toe_spec(tone: &CameraTone) -> Option<ToeSpec> {
+    let own = tone.knots();
+    let (x0, y0) = (own[0][0], own[0][1]);
+    if x0 <= 0.0 || y0 <= TOE_Y_FLOOR || own[31][0] < x0 * NARROW_TONE_RANGE {
+        return None;
+    }
+    let j = (1..32).find(|&i| own[i][0] >= x0 * TOE_SPAN_FACTOR).unwrap_or(31);
+    let (xj, yj) = (own[j][0], own[j][1]);
+    if xj <= x0 || yj <= y0 {
+        return None;
+    }
+    let elast = ((yj / y0).ln() / (xj / x0).ln()).clamp(1.0, TOE_MAX_ELASTICITY);
+    if !elast.is_finite() || elast <= TOE_MIN_ELASTICITY {
+        return None;
+    }
+    let ratio = (TOE_TARGET_Y / y0).powf(1.0 / elast).max(TOE_MIN_RATIO);
+    let x_min = x0 * ratio;
+    let span = (x0 / x_min).log2();
+    if !(span.is_finite() && span > 0.25) {
+        return None;
+    }
+    let want = (span * TOE_KNOTS_PER_EV).round().clamp(2.0, 8.0) as usize;
+    Some(ToeSpec { x0, y0, elast, span, want })
+}
+
 /// Continue a fitted curve's own convex shadow toe smoothly below `knot[0]`.
 ///
 /// Quantile matching places `knot[0]` at the 1.56th percentile of the 96-pixel proxy, where box
@@ -344,36 +433,16 @@ const TOE_KNOTS_PER_EV: f32 = 2.5;
 /// lifted-black styles (`e <= 1.05`) untouched. Interior knots are thinned within `THIN_TOLERANCE`
 /// with knots `0`, `30` and `31` pinned so the highlight shoulder is bit-for-bit unchanged.
 pub(super) fn extend_toe(tone: &CameraTone) -> CameraTone {
+    let Some(spec) = toe_spec(tone) else {
+        return *tone;
+    };
     let own = tone.knots();
-    let (x0, y0) = (own[0][0], own[0][1]);
-    if x0 <= 0.0 || y0 <= TOE_Y_FLOOR || own[31][0] < x0 * NARROW_TONE_RANGE {
-        return *tone;
-    }
-    let j = (1..32).find(|&i| own[i][0] >= x0 * TOE_SPAN_FACTOR).unwrap_or(31);
-    let (xj, yj) = (own[j][0], own[j][1]);
-    if xj <= x0 || yj <= y0 {
-        return *tone;
-    }
-    let elast = ((yj / y0).ln() / (xj / x0).ln()).clamp(1.0, TOE_MAX_ELASTICITY);
-    if !elast.is_finite() || elast <= TOE_MIN_ELASTICITY {
-        return *tone;
-    }
-    let ratio = (TOE_TARGET_Y / y0).powf(1.0 / elast).max(TOE_MIN_RATIO);
-    let x_min = x0 * ratio;
-    let span = (x0 / x_min).log2();
-    if !(span.is_finite() && span > 0.25) {
-        return *tone;
-    }
-    let want = (span * TOE_KNOTS_PER_EV).round().clamp(2.0, 8.0) as usize;
-    let Some((extra, kept)) = (2..=want).rev().find_map(|extra| thinned_knots_for_toe(own, 32 - extra, None).map(|k| (extra, k))) else {
+    let Some((extra, kept)) = (2..=spec.want).rev().find_map(|extra| thinned_knots_for_toe(own, 32 - extra, None, None).map(|k| (extra, k))) else {
         return *tone;
     };
     let mut knots = [[0.0f32; 2]; 32];
     for (k, knot) in knots.iter_mut().take(extra).enumerate() {
-        let ev = -span * (extra - k) as f32 / extra as f32;
-        let x = x0 * ev.exp2();
-        let y = y0 * (x / x0).powf(elast);
-        *knot = [x, y];
+        *knot = spec.knot(k, extra);
     }
     for (dst, src) in knots[extra..].iter_mut().zip(&kept) {
         *dst = *src;

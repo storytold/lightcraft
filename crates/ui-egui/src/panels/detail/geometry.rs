@@ -67,6 +67,15 @@ impl CanvasMap {
         };
         Some(self.place(n))
     }
+    /// Screen points per unit of the oriented photo's long edge: the unit of brush and spot
+    /// sizes (`BrushStroke::size`, `Spot::size`). The render measures them on the uncropped
+    /// photo ([`Frame::px_per_long`]), so a cursor sized from the cropped frame on screen would
+    /// draw smaller than the stroke it paints.
+    pub(crate) fn per_long(&self) -> f32 {
+        let o = self.place(Point::new(0.0, 0.0));
+        let (sx, sy) = (self.place(Point::new(1.0, 0.0)).distance(o), self.place(Point::new(0.0, 1.0)).distance(o));
+        sx.max(sy)
+    }
     /// A point on the displayed frame (normalized) on screen.
     fn place(&self, n: Point) -> Pos2 {
         let q = self.from_norm.apply(n);
@@ -139,7 +148,7 @@ pub(crate) fn snap_fit_rect(rect: Rect, size: [usize; 2], ppp: f32) -> Rect {
 }
 
 /// Keep the viewport inside the photo; axes smaller than the viewport stay centred.
-fn bounded_pan(area: Rect, size: egui::Vec2, pan: (f32, f32)) -> (f32, f32) {
+pub(crate) fn bounded_pan(area: Rect, size: egui::Vec2, pan: (f32, f32)) -> (f32, f32) {
     let bound = |visible: f32, image: f32, centre: f32| {
         let centre = if centre.is_finite() { centre } else { 0.5 };
         if image > visible.max(0.0) {
@@ -187,27 +196,59 @@ fn wheel_notches(events: &[egui::Event]) -> f32 {
         .sum()
 }
 
+/// The points a two-finger swipe, or its glide, moved by in this frame's events, mapped as egui maps a scroll (Shift:
+/// all sideways, ⌥: all up and down; ⌘-swipe zooms instead). `None` without a swipe. Only macOS says a scroll is one.
+pub(super) fn swiped(ui: &egui::Ui) -> Option<egui::Vec2> {
+    let (sideways, upright) = ui.ctx().options(|o| (o.input_options.horizontal_scroll_modifier, o.input_options.vertical_scroll_modifier));
+    ui.input(|i| {
+        i.events
+            .iter()
+            .filter_map(|e| match e {
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta,
+                    modifiers,
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Trackpad | egui::MouseWheelSource::Momentum,
+                } if delta.is_finite() && !modifiers.command => Some(match (modifiers.matches_any(sideways), modifiers.matches_any(upright)) {
+                    (true, false) => vec2(delta.x + delta.y, 0.0),
+                    (false, true) => vec2(0.0, delta.x + delta.y),
+                    _ => *delta,
+                }),
+                _ => None,
+            })
+            .reduce(|a, b| a + b)
+    })
+}
+
 /// Native pinch (also modifier-wheel zoom) and two-finger scroll, scoped to this image view.
 pub(crate) fn navigate_gesture(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, area: Rect, img: Rect, native: [usize; 2]) -> bool {
-    if !resp.hovered() {
+    if !crate::panels::wheel_hovered(ui.ctx(), resp) {
         return false;
     }
     let (mut factor, mut delta, anchor) =
         ui.input(|i| (i.zoom_delta(), i.translation_delta(), i.multi_touch().map(|t| t.center_pos).or(i.pointer.hover_pos())));
     // A notched mouse wheel (line/page units, no modifier) zooms around the pointer, through egui's smoothed wheel
     // delta like Ctrl+wheel (so it glides instead of jumping); trackpads report points and still pan.
+    // Kept while a notch's glide lasts: `true` as it zooms, `false` once a swipe has taken over from it, which pans by
+    // its own movement while what is left of the glide moves nothing.
     let wheel_id = egui::Id::unique("loupe-wheel-zoom");
+    let swipe = swiped(ui);
     if ui.input(|i| wheel_notches(&i.events)) != 0.0 {
         ui.data_mut(|d| d.insert_temp(wheel_id, true));
+    } else if swipe.is_some() && ui.data(|d| d.get_temp::<bool>(wheel_id)).is_some() {
+        ui.data_mut(|d| d.insert_temp(wheel_id, false));
     }
-    if ui.data(|d| d.get_temp::<bool>(wheel_id)).unwrap_or(false) {
-        let smooth = ui.input(|i| i.smooth_scroll_delta.y);
+    if let Some(zooming) = ui.data(|d| d.get_temp::<bool>(wheel_id)) {
+        let smooth = ui.input(|i| i.smooth_scroll_delta);
         let speed = ui.ctx().options(|o| o.input_options.scroll_zoom_speed);
-        if smooth == 0.0 {
+        if smooth.y == 0.0 && (zooming || (smooth.x == 0.0 && swipe.is_none())) {
             ui.data_mut(|d| d.remove_temp::<bool>(wheel_id));
-        } else {
-            factor *= (speed * smooth).exp();
+        } else if zooming {
+            factor *= (speed * smooth.y).exp();
             delta = egui::Vec2::ZERO;
+        } else {
+            delta = swipe.unwrap_or_default();
         }
     }
     if !factor.is_finite() || factor <= 0.0 || !delta.is_finite() || (factor == 1.0 && delta == egui::Vec2::ZERO) {
@@ -218,11 +259,12 @@ pub(crate) fn navigate_gesture(app: &mut LightcraftApp, ui: &mut egui::Ui, resp:
     let aspect = img.width() / img.height().max(1.0);
     let fit = fit_rect(area, aspect, Zoom::Fit, native, ppp, (0.5, 0.5));
     let fit_pct = fit.width() * ppp * 100.0 / native[0].max(1) as f32;
-    let mut zoom = app.ui.zoom;
+    let mut params = json!({});
     let size = if factor != 1.0 {
         // Start at the displayed scale (including Fit/Fill and an interrupted click animation).
-        let pct = (img.width() * ppp * 100.0 / native[0].max(1) as f32 * factor).clamp(fit_pct.min(800.0), 800.0);
-        zoom = if pct <= fit_pct { Zoom::Fit } else { Zoom::Percent(pct) };
+        let pct = (img.width() * ppp * 100.0 / native[0].max(1) as f32 * factor).clamp(fit_pct.min(crate::state::MAX_ZOOM), crate::state::MAX_ZOOM);
+        let zoom = if pct <= fit_pct { Zoom::Fit } else { Zoom::Percent(pct) };
+        params["zoom"] = json!(zoom);
         fit_rect(area, aspect, zoom, native, ppp, (0.5, 0.5)).size()
     } else {
         img.size()
@@ -231,7 +273,8 @@ pub(crate) fn navigate_gesture(app: &mut LightcraftApp, ui: &mut egui::Ui, resp:
     let point = (anchor - img.min) / img.size();
     let offset = area.center() - anchor - delta;
     let pan = bounded_pan(area, size, (point.x + offset.x / size.x.max(1.0), point.y + offset.y / size.y.max(1.0)));
-    let _ = app.run("view.navigate", json!({"zoom": zoom, "pan": pan}));
+    params["pan"] = json!(pan);
+    app.navigate_image(ui.ctx(), factor, params);
     ui.input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
     ui.ctx().request_repaint();
     true
@@ -444,6 +487,27 @@ mod mask_map_tests {
 
     fn close(a: Point, b: Point) -> bool {
         (a.x - b.x).abs() < 1e-4 && (a.y - b.y).abs() < 1e-4
+    }
+
+    /// Brush and spot sizes are measured on the uncropped photo's long edge: on a photo cropped
+    /// to half its width, the cursor is as large as the stroke the render paints, not three
+    /// quarters of it (the cropped frame's long edge).
+    #[test]
+    fn a_brush_cursor_on_a_cropped_photo_is_the_size_the_render_paints() {
+        let size = 0.05f32;
+        // the frame shown at 2 screen points per output pixel
+        let painted = |frame: &Frame, out_w: usize| size * frame.px_per_long(out_w) as f32 * 2.0;
+        let mut d = DevelopSettings::default();
+        d.crop.geometry.rect = lightcraft_geom::Rect::new(0.25, 0.0, 0.75, 1.0);
+        let cropped = Frame::new(400, 300, &d, true);
+        let m = CanvasMap::new(&cropped, Rect::from_min_size(pos2(10.0, 20.0), vec2(400.0, 600.0)));
+        let want = painted(&cropped, 200);
+        assert!((want - 40.0).abs() < 1e-3, "the render's radius: {want}");
+        assert!((size * m.per_long() - want).abs() < 1e-3, "cursor {} vs painted {want}", size * m.per_long());
+        // uncropped, the long edge on screen is the photo's
+        let full = Frame::new(400, 300, &DevelopSettings::default(), true);
+        let m = CanvasMap::new(&full, Rect::from_min_size(pos2(10.0, 20.0), vec2(800.0, 600.0)));
+        assert!((size * m.per_long() - painted(&full, 400)).abs() < 1e-3);
     }
 
     /// Under a perspective warp, a mask's on-screen place goes into its coordinates on the photo

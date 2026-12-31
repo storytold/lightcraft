@@ -150,12 +150,16 @@ impl Frames {
     }
 
     fn tab_to(&mut self, name: &str, mut draw: impl FnMut(&mut Ui)) {
-        // Tab enters the real one-stop menu group; arrows travel its actual members. Never request focus.
+        // Tab enters the real one-stop menu group; arrows travel its actual members. Never request focus. The arrows stop
+        // at the ends of the menu: ArrowDown until one leaves the focus on the same row, then ArrowUp, so a target above
+        // the start is reached too (about ten keys for a five-row menu, within the 16 allowed).
         let mut trace = Vec::new();
         // At least one real navigation key first: Enter or Space as the first key of a pointer-opened menu is withheld by
         // its row (it only runs the row the pointer lit, or closes the menu), so a target that already holds the focus
         // still needs the keyboard to have started before the key under test.
         let mut pressed = false;
+        let mut up = false;
+        let mut last: Option<(Option<egui::Id>, bool)> = None;
         for _ in 0..16 {
             let native = self.ctx.memory(|memory| memory.focused());
             let focused = craft::ui::runtime::focus::focused_rec(&self.ctx).map(|rec| rec.stop.id);
@@ -164,8 +168,19 @@ impl Frames {
                 return;
             }
             let menu_focus = self.hits.iter().find(|(key, hit)| key.contains("Menu:") && Some(hit.id) == focused);
+            // an ArrowDown that left the focus where it was has reached the end of the menu; the first key of a
+            // pointer-opened menu only starts the keyboard and never moves the focus, so it says nothing about the end
+            if last == Some((focused, true)) && trace.len() > 1 {
+                up = true;
+            }
             trace.push((focused, menu_focus.map(|(key, _)| key.clone())));
-            self.key(if menu_focus.is_some() { Key::ArrowDown } else { Key::Tab }, &mut draw);
+            let key = match (menu_focus.is_some(), up) {
+                (false, _) => Key::Tab,
+                (true, false) => Key::ArrowDown,
+                (true, true) => Key::ArrowUp,
+            };
+            last = Some((focused, key == Key::ArrowDown));
+            self.key(key, &mut draw);
             pressed = true;
         }
         panic!("Natural Tab/arrow travel never reached the actual popup owner {name}: {trace:?}; key frames: {:?}", self.key_trace);
@@ -221,6 +236,26 @@ fn history_menu(f: &mut Frames, app: &mut LightcraftApp, id: PhotoId, index: usi
     let at = f.rect(&format!("history:{index}")).center();
     f.click(at, PointerButton::Secondary, |ui| activity(app, ui, id));
     assert!(f.rects.iter().any(|(name, _)| name == &format!("historyMenu:{index}:before")));
+}
+
+#[test]
+fn history_menu_compresses_the_active_photo_once_from_the_keyboard() {
+    let (mut app, id) = fixture();
+    let before = photo(&app, id);
+    let journal = app.session.journal.len();
+    let undo = app.session.undo.len();
+    let mut f = Frames::new();
+    history_menu(&mut f, &mut app, id, 0);
+    f.tab_to("historyMenu:0:compress", |ui| activity(&mut app, ui, id));
+    assert_eq!(photo(&app, id), before);
+    f.key(Key::Enter, |ui| activity(&mut app, ui, id));
+    f.assert_dismissed();
+    assert_one_command(&app, journal, "history.compress", json!({}));
+    assert_eq!(app.session.undo.len(), undo + 1);
+    let after = photo(&app, id);
+    assert!(after.history.len() < before.history.len());
+    assert_eq!(after.develop, before.develop);
+    assert_eq!(after.versions, before.versions);
 }
 
 #[test]
@@ -462,7 +497,7 @@ fn snapshots_update_and_before_use_both_distinct_indices_without_restore_or_reta
         assert_eq!(other_photos(&app, id), others);
         assert_eq!(app.session.selection, selection);
         assert_eq!(app.session.undo.len(), undo);
-        assert_one_command(&app, journal, "beforeAfter.setBefore", json!({"source":"version", "name": initial.versions[index].name}));
+        assert_one_command(&app, journal, "beforeAfter.setBefore", json!({"source":"version", "index":index}));
         f.assert_dismissed();
     }
     for index in [0, 2] {
@@ -565,11 +600,8 @@ fn history_actions_unforced_tab_enter_space_cancel_exit_and_real_reopen() {
                     assert_eq!(app.session.before.get(&id), Some(settings));
                     assert_eq!(photo(&app, id), initial);
                     assert_eq!(app.session.undo.len(), undo);
-                    let params = if action == "history-before" {
-                        json!({"source":"history", "index":index})
-                    } else {
-                        json!({"source":"version", "name":initial.versions[0].name})
-                    };
+                    let params =
+                        if action == "history-before" { json!({"source":"history", "index":index}) } else { json!({"source":"version", "index":0}) };
                     assert_one_command(&app, journal, "beforeAfter.setBefore", params);
                 }
             }
