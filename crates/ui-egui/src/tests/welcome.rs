@@ -137,6 +137,7 @@ fn the_startup_dialog_is_recorded_when_presented_not_when_chosen() {
         out.textures_delta.clear();
     };
     let mut held = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    held.install_framework(&ctx);
 
     frame(&mut held);
     assert!(matches!(held.ui.dialog, Some(Dialog::Welcome { page: 0 })), "{:?}", held.ui.dialog);
@@ -170,6 +171,7 @@ fn the_tour_waits_for_a_dialog_that_is_already_open() {
         out.textures_delta.clear();
     };
     let mut held = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    held.install_framework(&ctx);
     held.ui.dialog = Some(Dialog::ViewOptions);
 
     logic(&mut held);
@@ -208,6 +210,7 @@ fn the_tour_waits_for_the_launch_window_too() {
         out.textures_delta.clear();
     };
     let mut held = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    held.install_framework(&ctx);
     held.library_problem = Some(crate::panels::library_problem::LibraryProblem::new("", "the last library did not open"));
 
     logic(&mut held);
@@ -240,6 +243,7 @@ fn the_tour_opens_once_the_library_window_is_dismissed() {
         out.textures_delta.clear();
     };
     let mut held = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    held.install_framework(&ctx);
     let mut problem = crate::panels::library_problem::LibraryProblem::new("", "the last library did not open");
     problem.dismissed = true;
     held.library_problem = Some(problem);

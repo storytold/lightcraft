@@ -224,7 +224,7 @@ fn block_coverage_agrees_with_every_pixel() {
 }
 
 /// A grid of dark lines on white with lateral CA: red magnified by `ar`, blue by `ab` (about the centre).
-fn ca_grid(w: usize, h: usize, ar: f64, ab: f64) -> Rgb32f {
+pub(crate) fn ca_grid(w: usize, h: usize, ar: f64, ab: f64) -> Rgb32f {
     let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
     let val = |x: f64, y: f64| -> f32 {
         // smooth-edged discs on a grid (edges in every direction)
@@ -278,7 +278,7 @@ fn manual_vignette_brightens_corners() {
 fn reorient_keeps_centre_mapping() {
     let lens = EmbeddedLens {
         warp: Some(EmbeddedWarp { planes: [[1.0, 0.01, 0.0, 0.0, 0.001, 0.002]; 3], center: Point::new(0.4, 0.5), radius: 0.6 }),
-        vignette: Some(EmbeddedVignette { k: [0.2, 0.0, 0.0, 0.0, 0.0], center: Point::new(0.4, 0.5), radius: 0.6 }),
+        vignette: Some(EmbeddedVignette { k: [0.2, 0.0, 0.0, 0.0, 0.0].into(), center: Point::new(0.4, 0.5), radius: 0.6 }),
         ..Default::default()
     };
     let r = reorient_lens(&lens, Orientation::Rotate90, 300.0, 200.0);
