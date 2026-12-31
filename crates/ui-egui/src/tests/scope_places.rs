@@ -99,6 +99,7 @@ fn a_scope_leaves_the_histogram_for_a_dock_panel_and_comes_back() {
 fn each_place_is_where_it_says_and_both_scopes_are_measured_there() {
     for to in ["column", "below", "floating"] {
         let mut h = edit_panel();
+        let strip_height = rect(&h, "filmstrip").height();
         assert_eq!(place(&mut h, "vectorscope", to)["place"], to);
         assert_eq!(place(&mut h, "waveform", to)["place"], to);
         let canvas = h.app.canvas_rect.expect("the photo");
@@ -111,8 +112,8 @@ fn each_place_is_where_it_says_and_both_scopes_are_measured_there() {
             "below" => {
                 let view = rect(&h, "panel:photoView");
                 let strip = rect(&h, "filmstrip");
-                assert!(strip.is_positive() && view.contains_rect(strip) && strip.top() >= canvas.bottom());
-                let view_bottom = view.bottom();
+                assert!(strip.top() >= canvas.bottom() && (strip.height() - strip_height).abs() < 1.0, "{strip:?}, high before: {strip_height}");
+                let view_bottom = view.bottom().max(strip.bottom());
                 assert!(v.top() >= view_bottom && w.top() >= view_bottom, "below the photo and filmstrip: {v:?} {w:?}, bottom {view_bottom}");
                 assert!(w.left() >= v.right(), "the second goes beside the first: {v:?} {w:?}");
             }

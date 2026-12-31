@@ -23,7 +23,7 @@ fn rect(h: &Headless, id: &str) -> egui::Rect {
 }
 /// The bounds of the AccessKit node with `role` and `label` in the last settled tree (AccessKit
 /// must be on: `h.view.ctx.enable_accesskit()` a few frames before).
-fn access_rect(h: &Headless, role: egui::accesskit::Role, label: &str) -> egui::Rect {
+pub(super) fn access_rect(h: &Headless, role: egui::accesskit::Role, label: &str) -> egui::Rect {
     let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).expect("AccessKit is on");
     let node = tree
         .update()

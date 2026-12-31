@@ -61,7 +61,7 @@ pub(super) fn crop_overlay(
     let straighten_active =
         app.ui.tool == "straighten" || cmd_drag || matches!(app.gesture, Some(Gesture::StraightenLine { .. } | Gesture::CropRotate { .. }));
     if straighten_active && pts.len() == 4 {
-        let p = loupe_painter(app, ui);
+        let p = ui.painter().clone();
         let at = |(u, v): (f32, f32)| pts[0] + (pts[1] - pts[0]) * u + (pts[3] - pts[0]) * v;
         let g = Stroke::new(1.0, t.mark(200));
         for t in [0.25, 0.5, 0.75] {
@@ -81,7 +81,7 @@ pub(super) fn crop_overlay(
     if resp.hovered() && ui.input(|i| i.modifiers.command) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
     }
-    let p = loupe_painter(app, ui);
+    let p = ui.painter().clone();
     // darken outside the crop: around the rotated box in Photoshop; in Lightroom around the
     // axis-aligned one, over the turned photo only (not the empty canvas past its edges)
     let quad = flipped_corners(&pts, frame.flip_h, frame.flip_v);
@@ -629,13 +629,6 @@ pub(crate) fn readout_rect(at: Pos2, size: egui::Vec2, bounds: Rect) -> Rect {
 }
 
 /// On top of everything (the tooltip layer), so neither the photo nor a panel covers it.
-/// A painter clipped to the loupe: zoomed in, the crop box reaches past it, and the filmstrip
-/// below shares this `ui` (#3966: the box and its handles were painted over the filmstrip).
-fn loupe_painter(app: &LightcraftApp, ui: &egui::Ui) -> egui::Painter {
-    let clip = app.canvas_rect.map_or(ui.clip_rect(), |c| c.intersect(ui.clip_rect()));
-    ui.painter().with_clip_rect(clip)
-}
-
 fn top_painter(ui: &egui::Ui, name: &'static str) -> egui::Painter {
     ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique(name)))
 }
@@ -1064,7 +1057,7 @@ fn straighten_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::R
     }
     let Some(Gesture::StraightenLine { a }) = app.gesture.clone() else { return };
     let Some(b) = resp.interact_pointer_pos().or(resp.hover_pos()) else { return };
-    let p = loupe_painter(app, ui);
+    let p = ui.painter().clone();
     let t = Tokens::get(ui.ctx());
     p.line_segment([a, b], Stroke::new(3.0, t.shade(140)));
     p.line_segment([a, b], Stroke::new(1.5, t.photo_mark));

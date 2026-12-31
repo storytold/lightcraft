@@ -51,6 +51,7 @@ mod export_dropdowns;
 mod filmstrip;
 mod filmstrip_drag;
 mod filmstrip_height;
+mod filmstrip_panel;
 mod find_similar;
 mod focus_point;
 mod folder_drop;

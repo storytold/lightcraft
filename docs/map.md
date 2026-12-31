@@ -36,7 +36,7 @@ valid GPS position as pins. A position that is out of range or not a number coun
   that have none. Drag them onto the map from the filmstrip (below), type a position in the Info panel, or use
   Photo ▸ Auto-Tag from Tracklog….
 
-The filmstrip runs under the map, as in Detail: View ▸ Filmstrip, `/` (F6), or the Filmstrip button at the
+The filmstrip shows beside the map in the place it has in Detail (under it, unless you moved it): View ▸ Filmstrip, `/` (F6), or the Filmstrip button at the
 right of the bottom bar, which in the Map view takes the place of the grid's thumbnail size.
 
 **Performance.** Clustering 50,000 photos in view (spread over Europe, zoom 5, 240 clusters) took 1.7 ms in a
@@ -95,7 +95,7 @@ As in Lightroom Classic's Map module:
   whatever GPS another app put in its sidecar, since LightCraft doesn't read GPS from sidecars.
 
 `map.state` reports the view (`lat`, `lon`, `zoom`, `maxZoom`, `source`, `offline`, `attribution`), the map
-canvas, whether the filmstrip is drawn, every pin or cluster drawn in the last frame (`pins`: `ids`, `count`,
+canvas, whether the filmstrip is drawn (`filmstrip`) and where (`filmstripRect`, null when it is not), every pin or cluster drawn in the last frame (`pins`: `ids`, `count`,
 `selected`, screen `x` / `y`, `lat` / `lon`; at most 500 listed, `clusterCount` counts them all),
 `clusterMs` (near 0 on a frame that reused the last grouping), `withGps` / `withoutGps`, `lockMarkers`, `movingPin` (`{id, x, y}` while a pin is dragged),
 `hovered` (the hovered pin's photos), `hoverCard` (`{ids, index}`: the card shown) and `hoverPhoto` (the photo on it), `stripHover` (`{id, x, y}`: the photo hovered in the filmstrip and its pin) and `drop` (`{count, x, y, lat, lon}` while photos are carried over the

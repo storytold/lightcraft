@@ -107,6 +107,39 @@ fn real_drag_float_close_reopen_and_state_reload_keep_photo_tool_mode() {
     assert_eq!(reloaded.state().ui.right, RightPanel::Crop);
 }
 
+/// The filmstrip's tab is dragged to each side of the photo and back below it, as a person would.
+#[test]
+fn the_filmstrip_is_dragged_to_every_side_of_the_photo() {
+    let mut h = harness(None, 1400.0, 1.0);
+    h.state_mut().ui.view = lightcraft_ui_egui::state::ViewMode::Detail;
+    h.run_steps(8);
+    for side in ["left", "right", "top", "bottom"] {
+        let tab = h.get_by_role_and_label(egui::accesskit::Role::Tab, "Filmstrip").rect().center();
+        let photo = h.state().canvas_rect.expect("the photo's area");
+        let to = match side {
+            "left" => photo.left_center() + vec2(20.0, 0.0),
+            "right" => photo.right_center() - vec2(20.0, 0.0),
+            "top" => photo.center_top() + vec2(0.0, 20.0),
+            // under the bottom bar, at the window's edge
+            _ => egui::pos2(photo.center().x, 880.0),
+        };
+        drag(&mut h, tab, to);
+        h.run_steps(4);
+        let photo = h.state().canvas_rect.expect("the photo's area");
+        let strip = h.state().widgets.iter().rev().find(|(id, _)| id == "filmstrip").map(|(_, r)| *r).expect("the filmstrip is drawn");
+        assert!(
+            match side {
+                "left" => strip.right() <= photo.left(),
+                "right" => strip.left() >= photo.right(),
+                "top" => strip.bottom() <= photo.top(),
+                _ => strip.top() >= photo.bottom(),
+            },
+            "{side}: {strip:?} {photo:?}"
+        );
+        assert_eq!(strip.height() > strip.width(), matches!(side, "left" | "right"), "{side}: {strip:?}");
+    }
+}
+
 #[test]
 fn dragging_a_group_by_its_bar_moves_the_whole_group() {
     let mut h = harness(None, 1400.0, 1.0);
@@ -617,4 +650,49 @@ fn panel_close_preserves_locked_panels_and_their_saved_places() {
             assert_eq!(reopened.location(&panel), before.layout().location(&panel), "{panel:?}, tools={tools} presets={presets}");
         }
     }
+}
+
+/// The panel menu's commands about a group mean the tabs on show: they leave a filmstrip the view hides where it is, and
+/// reach every tab a narrow window put there (wanikhawar on #6560).
+#[test]
+fn closing_a_group_closes_the_tabs_it_shows() {
+    use egui::accesskit::Role;
+
+    let shown = |h: &Harness<'_, LightcraftApp>, panel| h.state().ui.docking.as_ref().unwrap().layout().contains(&panel);
+    let choose = |h: &mut Harness<'_, LightcraftApp>, tab: &str, row: &str| {
+        h.get_by_role_and_label(Role::Tab, tab).click_button(PointerButton::Secondary);
+        h.run_steps(4);
+        h.get_by_role_and_label(Role::MenuItem, row).click();
+        h.run_steps(6);
+    };
+    for (view, row, library) in [
+        ("view.photoGrid", "Close Other Panels in Group", true),
+        ("view.photoGrid", "Close Tab Group", false),
+        ("view.people", "Close Other Panels in Group", true),
+    ] {
+        let mut h = harness(None, 1400.0, 1.0);
+        for panel in ["presets", "filmstrip"] {
+            h.state_mut().run("ui.dock", json!({"operation":"open","panel":panel})).unwrap();
+            h.state_mut().run("ui.dock", json!({"operation":"move","panel":panel,"target":"library","zone":"center"})).unwrap();
+        }
+        h.state_mut().run(view, json!({})).unwrap();
+        h.run_steps(6);
+        choose(&mut h, "Library", row);
+        assert_eq!((shown(&h, Panel::Library), shown(&h, Panel::Presets)), (library, false), "{view} {row}");
+        assert!(shown(&h, Panel::Filmstrip), "{view} {row}: hidden there, not closed");
+        h.state_mut().run("view.detail", json!({})).unwrap();
+        h.run_steps(6);
+        assert!(h.query_by_role_and_label(Role::Tab, "Filmstrip").is_some(), "{view} {row}: back in Detail");
+    }
+
+    // Presets has a column of its own that a narrow window merges into that of Tools
+    let mut h = harness(None, 1500.0, 1.0);
+    h.state_mut().run("ui.dock", json!({"operation":"open","panel":"presets"})).unwrap();
+    h.run_steps(6);
+    h.set_size(egui::vec2(900.0, 900.0));
+    h.run_steps(8);
+    let left = |name| h.get_by_role_and_label(Role::Tab, name).rect().left();
+    assert!((left("Presets") - left("Tools")).abs() < 200.0, "Presets is a tab beside Tools");
+    choose(&mut h, "Tools", "Close Other Panels in Group");
+    assert_eq!([Panel::Library, Panel::Presets, Panel::Tools].map(|panel| shown(&h, panel)), [true, false, true]);
 }
