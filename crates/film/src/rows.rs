@@ -57,13 +57,15 @@ impl Converter {
         if t.exact[ch] {
             let (t_black, exponent, scale) = (self.t_black[ch], self.exponent[ch], self.scale);
             let first_black = least_with_root(black);
-            for x in lane.iter_mut() {
-                let e = power(t_black / x.max(film::MIN_TRANSMITTANCE), exponent);
-                // Black starts at the same square root as in `convert_with`, not where the power reaches 1: the two are a rounding
-                // apart, and a low gamma makes that visible. Non-finite input reads as the black point, as in
-                // `film::exposure_encoded`: `max` alone would take it for the densest film.
-                let lit = x.is_finite() & (*x < first_black);
-                *x = if lit { ((e - 1.0) * scale).clamp(0.0, LEVELS_CAP) } else { 0.0 };
+            // `power` picks its exact cases by the exponent. Picked here, once a lane, they leave the loop without a branch.
+            if exponent == 2.0 {
+                levels(lane, t_black, 2.0, scale, first_black);
+            } else if exponent == 1.0 {
+                levels(lane, t_black, 1.0, scale, first_black);
+            } else if exponent == 0.5 {
+                levels(lane, t_black, 0.5, scale, first_black);
+            } else {
+                levels(lane, t_black, exponent, scale, first_black);
             }
             return;
         }
@@ -77,6 +79,19 @@ impl Converter {
                 lookup(&t.levels[ch], u).max(0.0)
             };
         }
+    }
+}
+
+/// The levels of a lane of linear scan samples, by the power: black from `first_black` on.
+#[inline(always)]
+fn levels(lane: &mut Lane, t_black: f32, exponent: f32, scale: f32, first_black: f32) {
+    for x in lane.iter_mut() {
+        let e = power(t_black / x.max(film::MIN_TRANSMITTANCE), exponent);
+        // Black starts at the same square root as in `convert_with`, not where the power reaches 1: the two are a rounding
+        // apart, and a low gamma makes that visible. Non-finite input reads as the black point, as in
+        // `film::exposure_encoded`: `max` alone would take it for the densest film.
+        let lit = x.is_finite() & (*x < first_black);
+        *x = if lit { ((e - 1.0) * scale).clamp(0.0, LEVELS_CAP) } else { 0.0 };
     }
 }
 
@@ -202,6 +217,26 @@ mod tests {
             }
             scan.push(near);
             assert_same(&c, &t, &scan, &std::format!("{p:?}"));
+        }
+    }
+
+    #[test]
+    fn a_sample_at_the_clip_of_an_exact_power_stays_on_its_side() {
+        // Stops shown over a measured range of five that make the exponent 2, 1 and ½, and a sample one bit from the clip of each.
+        // With the square at 6.292 instead of 6.291_999_8 the first one leaves 8e-9, which the low gamma lifts to 0.024.
+        for (range, exponent, v, black) in [(6.0, 2.0, 0.003_986_627_3, true), (3.0, 1.0, 0.006_297_229_3, true), (1.5, 0.5, 0.007_514_474_4, false)]
+        {
+            let p = Params { range, brightness: 50.0, balance: [0.4; 3], tone: Tone::Linear, blacks: -42.0, ..Params::default() };
+            let c = Converter::new(&Analysis { base: [0.01; 3], black: [1.0; 3], white: [32.0; 3] }, &p, Encoding::Linear, None);
+            assert_eq!(c.exponent, [exponent; 3]);
+            let mut t = Box::new(Tables::blank());
+            c.tables(&mut t);
+            let mut lanes: [Lane; 3] = [[v; LANES]; 3];
+            c.convert_lanes(&t, &mut lanes, LANES);
+            let all = [c.convert([v; 3]), c.convert_with(&t, [v; 3]), lanes.map(|l| l[0])];
+            assert!(all.iter().flatten().all(|&x| (x == 0.0) == black), "exponent {exponent}: {all:?}");
+            let around = std::vec::Vec::from_iter((-400i32..400).map(|d| [f32::from_bits(v.to_bits().wrapping_add_signed(d)); 3]));
+            assert_same(&c, &t, &around, "around the clip");
         }
     }
 

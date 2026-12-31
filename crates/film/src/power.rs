@@ -4,10 +4,20 @@
 //! uses the same one: the levels, the pre-saturation and the black point subtract nearly equal numbers and clip at 0, and a low
 //! gamma then turns a difference in the last bit into a visible one. With one function on both sides there is no such difference.
 
-/// `x^y` for a positive, normal `x`: within 3e-7 of its value, relative, for every unit of `y` past 1.
+/// `x^y` for a positive, normal `x`: within 3e-7 of its value, relative, for every unit of `y` past 1. The square, the root and
+/// `x` itself are correctly rounded, as they are in `libm::powf`: a whole number of stops over the measured range often asks for
+/// them, and a bit more there is a visible grey where the black point clips.
 #[inline(always)]
 pub(crate) fn power(x: f32, y: f32) -> f32 {
-    pow2(log2(x) * y)
+    if y == 2.0 {
+        x * x
+    } else if y == 1.0 {
+        x
+    } else if y == 0.5 {
+        libm::sqrtf(x)
+    } else {
+        pow2(log2(x) * y)
+    }
 }
 
 /// `log2` of a positive, normal `x`, within 2e-7 (Cephes' `logf`), with no branch or call, so a loop of it vectorises.
@@ -52,6 +62,16 @@ mod tests {
                 worst = worst.max((power(x, y) / libm::powf(x, y) - 1.0).abs());
             }
             assert!(worst < 3e-7 * y.max(1.0) + 1e-6, "x^{y} is off by {worst}");
+        }
+    }
+
+    #[test]
+    fn the_exact_powers_are_exact() {
+        for i in 0..200_000u32 {
+            let x = f32::from_bits(0x3e80_0000 + i * 509);
+            for (y, exact) in [(2.0, x * x), (1.0, x), (0.5, x.sqrt())] {
+                assert_eq!(power(x, y).to_bits(), exact.to_bits(), "{x}^{y}");
+            }
         }
     }
 
