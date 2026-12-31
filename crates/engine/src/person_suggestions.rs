@@ -15,6 +15,9 @@ const PUBLISHED: usize = 2000;
 /// pass over every named face in the library, so a person whose look-alikes are mostly someone else's gets a shorter
 /// page. While none is kept, further ones are checked, so a page is not left empty while faces further down would do.
 pub(crate) const RIVAL_CHECKS: usize = 4;
+/// Past that many, the checks end only after a whole group of this many faces, so that the first face kept there does not
+/// come alone. A slice of work is a part of a group: a page made in slices is the one made at once.
+const RIVAL_GROUP: usize = 128;
 
 pub(crate) struct Face {
     pub key: Key,
@@ -96,8 +99,16 @@ pub(crate) struct Suggestions {
     deferred: bool,
     /// Everyone else's named faces, by person.
     others: Vec<Vec<Arc<[f32]>>>,
-    /// How alike a face and the person closest to it among `others` are, worked out once for a face as embedded then.
-    rivals: HashMap<Key, (Arc<[f32]>, Option<f32>)>,
+    /// Counts the changes of `others`: an answer in `rivals` from an earlier count is out of date.
+    others_generation: u64,
+    rivals: HashMap<Key, Rival>,
+}
+
+/// How alike a face, as embedded then, and the person closest to it among everyone else are.
+struct Rival {
+    embedding: Arc<[f32]>,
+    score: Option<f32>,
+    others_generation: u64,
 }
 
 impl Suggestions {
@@ -116,6 +127,7 @@ impl Suggestions {
             published_next: 0,
             deferred: false,
             others: Vec::new(),
+            others_generation: 0,
             rivals: HashMap::new(),
         }
     }
@@ -130,62 +142,83 @@ impl Suggestions {
         self
     }
 
-    /// Everyone else's named faces. What was worked out against the old ones is forgotten when they changed; naming a
-    /// face as this person does not change them.
+    /// Everyone else's named faces. What was worked out against the old ones is out of date when they changed, and used
+    /// until it is worked out again, so a page does not lose its faces each time the scan embeds someone else's; naming
+    /// a face as this person does not change them.
     pub fn set_others(&mut self, others: Vec<Vec<Arc<[f32]>>>) {
         let same = |a: &[Arc<[f32]>], b: &[Arc<[f32]>]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| Arc::ptr_eq(a, b));
         if others.len() != self.others.len() || !others.iter().zip(&self.others).all(|(a, b)| same(a, b)) {
-            self.rivals.clear();
+            self.others_generation = self.others_generation.wrapping_add(1);
             self.others = others;
         }
     }
 
+    /// How alike a scored face and the person closest to it among everyone else are, and whether that is up to date.
+    /// `None`: never worked out for the face as it is embedded now.
+    fn rival(&self, index: usize) -> Option<(Option<f32>, bool)> {
+        let face = &self.candidates.get(index)?.face;
+        let known = self.rivals.get(&face.key).filter(|r| Arc::ptr_eq(&r.embedding, &face.embedding))?;
+        Some((known.score, known.others_generation == self.others_generation))
+    }
+
     /// The scored faces at or above `threshold`, best first, without the ones that do not look more like the person than
-    /// like anyone else by `margin`. With a budget the answer stops at the first face not checked yet; the second value
-    /// says whether every face it needed was checked.
+    /// like anyone else by `margin`. With a budget, a face never checked yet is left out and one checked before everyone
+    /// else's faces changed keeps its last answer; the second value says whether every answer is up to date.
     pub fn screened(&mut self, threshold: f32, margin: f32, limit: usize, budget: Option<Duration>) -> (Vec<(&Face, f32)>, bool) {
         let start = Instant::now();
-        let top = self.top;
-        let others: Vec<Vec<&[f32]>> = self.others.iter().map(|faces| faces.iter().map(|e| &e[..]).collect()).collect();
-        let ranked: Vec<(usize, Key, f32)> = self
+        let ranked: Vec<(usize, f32)> = self
             .published
             .iter()
             .take_while(|(_, score)| *score >= threshold)
-            .filter_map(|(key, score)| Some((self.candidates.binary_search_by_key(key, |c| c.face.key).ok()?, *key, *score)))
+            .filter_map(|(key, score)| Some((self.candidates.binary_search_by_key(key, |c| c.face.key).ok()?, *score)))
             .collect();
+        let ahead = |rival: Option<f32>, score: f32| rival.is_none_or(|rival| rival <= score - margin);
         let window = limit.saturating_mul(RIVAL_CHECKS);
-        let (mut kept, mut looked_at, mut whole, mut worked) = (Vec::new(), 0, true, false);
-        for batch in ranked.chunks(if budget.is_some() { 16 } else { 128 }) {
-            if kept.len() >= limit || (looked_at >= window && !kept.is_empty()) {
-                break;
-            }
-            let missing: Vec<(Key, Arc<[f32]>)> = batch
-                .iter()
-                .filter_map(|(index, key, _)| Some((*key, &self.candidates.get(*index)?.face.embedding)))
-                .filter(|(key, e)| self.rivals.get(key).is_none_or(|(checked, _)| !Arc::ptr_eq(checked, e)))
-                .map(|(key, e)| (key, e.clone()))
-                .collect();
-            if !missing.is_empty() {
-                // (after one batch at least: a call that found the time gone would never get further)
-                if worked && budget.is_some_and(|b| start.elapsed() >= b) {
-                    whole = false;
+        let full = |kept: usize, looked_at: usize| kept >= limit || (looked_at >= window && looked_at.is_multiple_of(RIVAL_GROUP) && kept > 0);
+        let others: Vec<Vec<&[f32]>> = self.others.iter().map(|faces| faces.iter().map(|e| &e[..]).collect()).collect();
+        let (mut whole, mut worked) = (true, false);
+        // the faces never checked first: they are missing from the page, the others only wait for a newer answer
+        'passes: for renew in [false, true] {
+            let (mut kept, mut looked_at) = (0, 0);
+            for batch in ranked.chunks(if budget.is_some() { RIVAL_GROUP / 8 } else { RIVAL_GROUP }) {
+                if full(kept, looked_at) {
                     break;
                 }
-                worked = true;
-                self.rivals.par_extend(missing.into_par_iter().map(|(key, e)| {
-                    let rival = others.iter().filter_map(|faces| person_score(&e, faces, top)).max_by(f32::total_cmp);
-                    (key, (e, rival))
-                }));
-            }
-            looked_at += batch.len();
-            kept.extend(
-                batch
+                let due: Vec<(Key, Arc<[f32]>)> = batch
                     .iter()
-                    .filter(|(_, key, score)| !self.rivals.get(key).and_then(|(_, rival)| *rival).is_some_and(|rival| rival > *score - margin)),
-            );
+                    .filter(|(index, _)| self.rival(*index).is_none_or(|(_, current)| renew && !current))
+                    .filter_map(|(index, _)| self.candidates.get(*index).map(|c| (c.face.key, c.face.embedding.clone())))
+                    .collect();
+                if !due.is_empty() {
+                    // (after one batch at least: a call that found the time gone would never get further)
+                    if worked && budget.is_some_and(|b| start.elapsed() >= b) {
+                        whole = false;
+                        break 'passes;
+                    }
+                    worked = true;
+                    let (top, others_generation) = (self.top, self.others_generation);
+                    self.rivals.par_extend(due.into_par_iter().map(|(key, embedding)| {
+                        let score = others.iter().filter_map(|faces| person_score(&embedding, faces, top)).max_by(f32::total_cmp);
+                        (key, Rival { embedding, score, others_generation })
+                    }));
+                }
+                looked_at += batch.len();
+                kept += batch.iter().filter(|(index, score)| self.rival(*index).is_some_and(|(rival, _)| ahead(rival, *score))).count();
+            }
         }
-        kept.truncate(limit);
-        (kept.into_iter().filter_map(|(index, _, score)| Some((&self.candidates.get(index)?.face, score))).collect(), whole)
+        let mut faces = Vec::new();
+        for (looked_at, (index, score)) in ranked.into_iter().enumerate() {
+            if full(faces.len(), looked_at) {
+                break;
+            }
+            let Some((rival, _)) = self.rival(index) else { continue };
+            if ahead(rival, score)
+                && let Some(candidate) = self.candidates.get(index)
+            {
+                faces.push((&candidate.face, score));
+            }
+        }
+        (faces, whole)
     }
 
     /// Removing an example only invalidates candidates whose shortlist no longer proves their best two.
@@ -529,6 +562,57 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// While the scan embeds the faces of other people, the faces already on the page stay there until they are checked
+    /// again, and the new answers count once they are.
+    #[test]
+    fn someone_elses_new_faces_do_not_empty_the_page_while_it_is_checked_again() {
+        let at = |angle: f32| -> Arc<[f32]> { Arc::from([angle.cos(), angle.sin()]) };
+        // 400 faces ever less like the person, whose own face is at 0
+        let mut job = Suggestions::new("person".into(), "model".into());
+        let far = at(2.0);
+        job.set_others(vec![vec![far.clone()]]);
+        let found: Vec<Face> = (0..400).map(|i| face(1000 + i, at(i as f32 * 0.001))).collect();
+        let again = || found.iter().map(|f| face(f.key.0, f.embedding.clone())).collect::<Vec<_>>();
+        let own = at(0.0);
+        job.refresh_incremental(vec![face(1, own.clone())], again(), (1, 1));
+        job.step(None);
+        assert_eq!(job.screened(0.5, 0.02, 1000, None).0.len(), 400);
+        let short = Some(Duration::ZERO);
+        // the scan embeds one more face of someone else before each frame
+        let mut others = vec![far];
+        for frame in 2..20 {
+            others.push(at(2.0 + frame as f32 * 0.01));
+            job.set_others(vec![others.clone()]);
+            job.refresh_incremental(vec![face(1, own.clone())], again(), (1, frame));
+            job.step(short);
+            let (listed, whole) = job.screened(0.5, 0.02, 1000, short);
+            assert_eq!(listed.len(), 400, "frame {frame}: the faces on the page stay");
+            assert!(!whole, "they still have to be checked again");
+        }
+        // then a person the last faces look more like: they leave as they are checked again
+        job.set_others(vec![others, vec![at(0.4)]]);
+        let mut calls = 0;
+        let mut before = 400;
+        loop {
+            calls += 1;
+            assert!(calls < 1000, "it ends");
+            let (listed, whole) = job.screened(0.5, 0.02, 1000, short);
+            assert!(listed.len() <= before);
+            before = listed.len();
+            if whole {
+                break;
+            }
+        }
+        let after: Vec<Key> = job.screened(0.5, 0.02, 1000, short).0.iter().map(|(f, _)| f.key).collect();
+        let mut afresh = Suggestions::new("person".into(), "model".into());
+        afresh.set_others(job.others.clone());
+        afresh.refresh(vec![face(1, own)], again(), (1, 1));
+        afresh.step(None);
+        let expected: Vec<Key> = afresh.screened(0.5, 0.02, 1000, None).0.iter().map(|(f, _)| f.key).collect();
+        assert!(!after.is_empty() && after.len() < 400);
+        assert_eq!(after, expected);
     }
 
     #[test]

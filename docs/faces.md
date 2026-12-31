@@ -389,7 +389,16 @@ suggestions below that score, previously confirmed faces and hidden suggestions 
 without this explicit action.
 **Show photos** puts their photos in the grid; **‹ People** or Escape goes back. "More" only holds faces the scan has
 already embedded, so it fills in as the scan goes; it shows faces scoring above four fifths of the model's suggestion bar,
-since you look at each one before anything is named.
+since you look at each one before anything is named. A face is left out when it does not look clearly more like this person
+than like anyone else already named, by the margin name suggestions ask for: two people who look alike do not fill each
+other's page, and a poor face that looks a little like everybody is offered to nobody. Up to 2,000 of the faces most like
+the person are checked, a little at a time; when the scan adds faces of someone else, the faces shown stay until they
+are checked again.
+
+**Settings ▸ Faces ▸ Matching ▸ Ignore a person's odd faces (from behind, misnamed)**, off by default, leaves out the faces
+far from a person's average face, both when looking for faces like theirs and when checking against everyone else
+(`faces.matching {skipOdd}`). It brings fewer backs of heads, and fewer photos of someone that look very different (as a
+child, with a beard).
 
 How well it works: on 755 named faces of marble busts from one museum folder (each face hidden in turn and matched against
 shots taken more than five seconds apart), SFace named the right person first 95.5% of the time and AuraFace 94.7%; at
