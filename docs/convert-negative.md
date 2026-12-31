@@ -46,7 +46,7 @@ saved in a preset and undone, and previews and exports convert with the same num
      move it: the slider shows the number worked out from the measurement, half way between 5 stops and the
      range the film recorded (the green channel's density range over the preset's film contrast), from 3.5
      to 7. When the scan spans more density than film has (over 2.0, a hundred to one in light), the holder or a mask
-     was measured with the picture, and it is 3: crop to the frame and measure again. Resetting the slider makes it automatic again. Up to process V48 it is 3 until you move it.
+     was measured with the picture, and it is 3: crop to the frame and measure again. Resetting the slider makes it automatic again. Up to process V49 it is 3 until you move it.
    - **Color Separation**: the colour separation before the tone curve (the film model's pre-saturation, 1 … 5,
      3 for Standard). The slider is added to the film preset's own, as the Simple sliders are, so 0 keeps
      the preset: one step is 0.04 of the model's scale, so the range reaches 2 either way (4 in total). The model
@@ -147,7 +147,7 @@ profile the decoder can't use is read as sRGB as well. A floating-point file wit
 | `negative.brightness`, `.contrast`, `.temp`, `.tint`, `.saturation` | −50 … 50 | 0 | Simple |
 | `negative.highlights`, `.shadows`, `.whites`, `.blacks` | −50 … 50 | 0 | Advanced |
 | `negative.fade`, `.glow` | −100 … 100 | 0 | Advanced |
-| `negative.range` (Dynamic Range) | 1 … 10 stops | automatic (3 up to process V48) | Advanced |
+| `negative.range` (Dynamic Range) | 1 … 10 stops | automatic (3 up to process V49) | Advanced |
 | `negative.separation` (Color Separation) | −50 … 50 | 0 | Advanced |
 | `negative.highlightHue`, `.shadowHue`, `.midHue` | 0 … 360° | 0 | Advanced |
 | `negative.highlightAmount`, `.shadowAmount`, `.midAmount` | 0 … 100 | 0 | Advanced |
@@ -172,24 +172,24 @@ to the scan. Without a measurement the preset's typical mask colour stands in fo
 
 Tones the conversion puts above white are kept, up to 4 stops, from process V53 on. Lower **Exposure** or **Highlights** in
 Edit to bring them back. The render of the photo rolls them off into white, from 88 % of white in linear light; an HDR edit
-shows them brighter than SDR white instead. **Whites** in Edit acts after that roll-off. Up to V48 the conversion cuts them,
+shows them brighter than SDR white instead. **Whites** in Edit acts after that roll-off. Up to V49 the conversion cuts them,
 and only its own Exposure brings them back. **Update to Current Process** moves an older photo to the new conversion, which
 changes its look.
 
 **Auto Settings** keeps the lightness and contrast that the conversion gave the photo, from process V53 on. Its Exposure
 is above 0 only when Dynamic Range is above 5 stops: white stays white over any range, so a longer one darkens the
-mid-tones, and Exposure makes up for that. Up to V48 it applies the settings made for a camera raw, which darken most
+mid-tones, and Exposure makes up for that. Up to V49 it applies the settings made for a camera raw, which darken most
 converted photos.
 
-A camera raw converts as any other scan does from process V53 on, with two differences from V48. The raw's own tone curve,
+A camera raw converts as any other scan does from process V53 on, with two differences from V49. The raw's own tone curve,
 its local tone mapping and the slider behavior fitted to raws stay off the positive, which has the film's tone. And a raw
-is measured and converted in linear Rec.2020: through a camera, the orange of color film lies outside sRGB, and up to V48
+is measured and converted in linear Rec.2020: through a camera, the orange of color film lies outside sRGB, and up to V49
 its blue was cut to 0 there. Other files convert in linear sRGB in every process. Stored scan values (the
 measurement, the film base and the gray point) are in linear sRGB for both, so those of a raw can lie outside 0 to 1. A raw
 measured before the update keeps its measurement: **Measure Again** reads the blue that was cut.
 
 In the pipeline it is the first step of the scene-linear stage ([`crates/pipeline/src/negative.rs`](../crates/pipeline/src/negative.rs)),
-before the camera's local tone mapping (up to process V48) and white balance, so the measurement, the selectors and the
+before the camera's local tone mapping (up to process V49) and white balance, so the measurement, the selectors and the
 conversion all read the same scan values, and the automatic adjustments (Auto, auto white balance and
 its selector, the B&W mix) see the positive. GPU renders run that stage on the CPU while a negative is
 converted.

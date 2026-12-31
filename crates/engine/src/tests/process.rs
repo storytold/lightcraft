@@ -187,6 +187,53 @@ fn process_numbers_survive_a_reopen_and_develop_get_reports_them() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An edit saved on V48 still blends its overlapping mask colours (#4522) once a later process exists: reopened, it has
+/// the pixels it had when V48 was the latest.
+#[test]
+fn a_saved_v48_edit_keeps_its_blended_mask_colours_after_a_reopen() {
+    use lightcraft_develop::{LocalAdjustments, Mask, MaskComponent, MaskOp, MaskShape, Process};
+    let overlay = |id, rx: f64, feather, color_hue| Mask {
+        id,
+        components: vec![MaskComponent {
+            name: None,
+            op: MaskOp::Add,
+            invert: false,
+            shape: MaskShape::Radial { center: lightcraft_geom::Point::new(0.5, 0.5), rx, ry: rx, angle: 0.0, feather, invert: false },
+        }],
+        adjust: LocalAdjustments { color_hue, color_sat: 90.0, ..Default::default() },
+        ..Default::default()
+    };
+    let dir = std::env::temp_dir().join(format!("lc-process-v48-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut s = Session::new();
+    s.open_library(&dir, true).unwrap();
+    let id = s.visible_cloned()[0];
+    let mut d = DevelopSettings { process: Process::V48.version(), ..Default::default() };
+    d.masks = vec![overlay(1, 5.0, 0.0, 210.0), overlay(2, 0.4, 100.0, 9.0)];
+    s.set_develop(id, d.clone(), "test").unwrap();
+    s.persist().unwrap();
+    drop(s);
+    let mut s = Session::new();
+    s.open_library(&dir, false).unwrap();
+    assert!(*s.develop_of(id).unwrap() == d);
+    let saved = s.render_now(id, 96, 96).unwrap().image;
+    // from the build whose latest process was V48, on the CPU (a GPU may differ by 3, another platform by 1)
+    let expected: [[u8; 4]; 3] = [[233, 200, 224, 255], [230, 184, 205, 255], [249, 195, 214, 255]];
+    let off = |image: &lightcraft_raster::Rgba8| {
+        let got = [2, 3, 4].map(|x| image.get(image.width * x / 8, image.height / 2));
+        got.iter().flatten().zip(expected.iter().flatten()).map(|(a, b)| a.abs_diff(*b)).max().unwrap()
+    };
+    assert!(off(&saved) <= 4, "{}", off(&saved));
+    let mut on = |process: Process| {
+        s.set_develop(id, DevelopSettings { process: process.version(), ..d.clone() }, "test").unwrap();
+        s.render_now(id, 96, 96).unwrap().image
+    };
+    assert!(off(&on(Process::V41)) > 20, "V41 has the last colour only");
+    assert!(on(Process::LATEST).data == saved.data, "the latest process blends them too");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Issue #2555: a sidecar's `lc:settings` became the photo's settings without the range checks
 /// presets and `develop.merge` get, so sliders and the crop angle kept any value.
 #[test]

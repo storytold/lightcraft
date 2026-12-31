@@ -39,6 +39,9 @@ mod focus_scan;
 mod frame_rate;
 mod fuji_recipe;
 pub mod headless;
+// The web host's fonts, also compiled natively so that they have tests.
+#[cfg(any(test, target_arch = "wasm32"))]
+mod host_fonts;
 pub mod i18n;
 pub mod icons;
 #[cfg(not(target_arch = "wasm32"))]
@@ -391,9 +394,9 @@ pub struct LightcraftApp {
     /// installed system fonts, or a fixed list in tests so they never depend on the machine.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) os_font_candidates: std::sync::Arc<dyn craft::ui::fonts::FontCandidates>,
-    /// Browser fetcher for served craft-fonts faces (`fonts/ui/`) on WASM.
+    /// Browser fetcher for served craft-fonts faces (`fonts/ui/`) and the fonts the host lists, on WASM.
     #[cfg(target_arch = "wasm32")]
-    font_fetcher: Option<std::sync::Arc<dyn craft::ui::fonts::FontFetcher>>,
+    font_fetcher: Option<std::sync::Arc<host_fonts::HostFonts>>,
     fonts_ready: bool,
     last_time: f64,
     /// Rect of the photo canvas and the displayed image (screen points) from the last frame.
