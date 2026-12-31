@@ -19,6 +19,15 @@ pub fn adds_point(last: Pos2, q: Pos2, r: f32, end: bool) -> bool {
     d.is_finite() && d > 0.0 && d >= min
 }
 
+/// The points that take a stroke from its last stored point `last` to `q`, at most `r / 2` apart, so the discs of a fast
+/// stroke overlap however far the pointer moved between two frames. A move within `r / 2` is `q` alone.
+pub fn stroke_to(last: Pos2, q: Pos2, r: f32) -> impl Iterator<Item = Pos2> {
+    // far more than any screen needs: automation can send any coordinates
+    const MAX_STEPS: f32 = 4096.0;
+    let steps = (last.distance(q) / (r / 2.0).max(1.0)).ceil().clamp(1.0, MAX_STEPS) as usize;
+    (1..=steps).map(move |k| last.lerp(q, k as f32 / steps as f32))
+}
+
 /// The distance from `q` to the nearest of `centres`, when it is within `r` (the stroke can be grabbed there).
 pub fn grab_distance(centres: &[Pos2], q: Pos2, r: f32) -> Option<f32> {
     let d = centres.iter().map(|c| c.distance(q)).filter(|d| d.is_finite()).min_by(f32::total_cmp)?;

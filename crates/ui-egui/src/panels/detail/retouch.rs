@@ -222,16 +222,17 @@ pub(super) fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &
         // the release ends the stroke where it is, but only the left button's: a middle drag pans
         && (resp.drag_started() || resp.dragged() || resp.clicked() || resp.drag_stopped_by(egui::PointerButton::Primary))
     {
-        let n = map.norm(q);
-        match &mut app.gesture {
-            // a point every r/4 of movement; a held pointer stores nothing, and the release adds where it ended
-            Some(Gesture::Spot { points }) => {
-                let last = points.last().map(|l| map.screen(*l));
-                if last.is_none_or(|l| spot_outline::adds_point(l, q, r, resp.drag_stopped_by(egui::PointerButton::Primary))) {
-                    points.push(n);
-                }
-            }
-            _ => app.gesture = Some(Gesture::Spot { points: vec![n] }),
+        if !matches!(app.gesture, Some(Gesture::Spot { .. })) {
+            // from where the button went down (a drag is recognized only after some movement)
+            let from = press.filter(|_| resp.drag_started()).unwrap_or(q);
+            app.gesture = Some(Gesture::Spot { points: vec![map.norm(from)] });
+        }
+        // a point every r/4 of movement; a held pointer stores nothing, and the release adds where it ended
+        if let Some(Gesture::Spot { points }) = &mut app.gesture
+            && let Some(last) = points.last().map(|l| map.screen(*l))
+            && spot_outline::adds_point(last, q, r, resp.drag_stopped_by(egui::PointerButton::Primary))
+        {
+            points.extend(spot_outline::stroke_to(last, q, r).map(|p| map.norm(p)));
         }
     }
     if let Some(Gesture::Spot { points }) = &app.gesture {

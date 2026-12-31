@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use lightcraft_geom::Point;
 use serde_json::json;
 
 use crate::headless::Headless;
@@ -56,6 +57,28 @@ fn a_brushed_stroke_stores_points_at_a_spacing_and_ignores_a_held_pointer() {
     assert!((p[0].x - 0.3).abs() < 0.02, "starts where the button went down: {:?}", p[0]);
     let end = p[p.len() - 1];
     assert!((end.x - 0.38).abs() < 0.003 && (end.y - 0.5).abs() < 0.003, "reaches where the pointer was released: {end:?}");
+}
+
+/// A quick stroke moves the pointer many brush widths between two frames. The render draws a disc at each stored
+/// point, so points further apart than the brush leave parts of the stroke unretouched.
+#[test]
+fn a_fast_stroke_has_no_gaps_and_starts_at_the_press() {
+    let mut h = remove_tool();
+    pointer(&mut h, "down", 0.3, 0.4);
+    pointer(&mut h, "drag", 0.6, 0.4);
+    pointer(&mut h, "up", 0.6, 0.7);
+    let s = spots(&h);
+    assert_eq!(s.len(), 1, "one spot");
+    let img = h.app.image_rect.expect("photo drawn");
+    let long = f64::from(img.width().max(img.height()));
+    let (kx, ky) = (f64::from(img.width()) / long, f64::from(img.height()) / long);
+    let p = &s[0].points;
+    let near = |q: Point, x: f64, y: f64| ((q.x - x) * kx).hypot((q.y - y) * ky) < s[0].size / 4.0;
+    assert!(near(p[0], 0.3, 0.4), "starts where the button went down: {:?}", p[0]);
+    assert!(near(p[p.len() - 1], 0.6, 0.7), "reaches where it was released: {:?}", p[p.len() - 1]);
+    assert!(p.iter().any(|q| near(*q, 0.6, 0.4)), "goes through where the pointer turned: {p:?}");
+    let gap = p.windows(2).map(|w| ((w[1].x - w[0].x) * kx).hypot((w[1].y - w[0].y) * ky)).fold(0.0, f64::max);
+    assert!(gap < s[0].size, "neighbouring discs overlap: the widest gap is {gap}, the brush radius {}", s[0].size);
 }
 
 #[test]
