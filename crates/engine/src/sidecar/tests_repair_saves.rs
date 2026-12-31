@@ -346,7 +346,7 @@ fn a_found_packet_moves(sibling: bool, stuck: bool, replaced: bool) {
     let ending = SidecarEnding::of(&sidecar, &a.to_string_lossy()).unwrap();
     let seen = sidecar_stamp(&sidecar).unwrap();
     s.apply_system(Op::SetSidecarReadProfile { id, profile: Some("lc.color".into()) }).unwrap();
-    s.found_sidecars.lock().unwrap().insert(id, crate::cmd::missing::FoundSidecar { endings: vec![ending], seen: vec![seen] });
+    s.found_sidecars.lock().unwrap().insert(id, vec![crate::sidecar::FoundSidecar { endings: vec![ending], saved: false, seen: vec![seen] }]);
     if replaced {
         let other = lightcraft_meta::Metadata { title: Some("Never read".into()), ..Default::default() };
         std::fs::write(&sidecar, lightcraft_meta::write_xmp(&other, None)).unwrap();

@@ -13,9 +13,8 @@ use lightcraft_catalog::{Aspects, Catalog, Meta, Op, Photo, PhotoId, Source};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, cmd, convert, str_param};
-use crate::import::RestoreStamp;
 use crate::media::ProbeInfo;
-use crate::sidecar::SidecarEnding;
+use crate::sidecar::FoundSidecar;
 use crate::{Result, Session};
 
 /// Every in-scope photo's file ([`Photo::library_file`]: the rule the sidebar count, the Missing
@@ -547,7 +546,7 @@ mod tests {
             captured: None,
         };
         let plan = plan_find_missing(
-            &FindSnapshot { library: 0, revision: 0, photos: vec![old, new], sidecars: HashMap::new(), compared: Arc::default() },
+            &FindSnapshot { library: 0, revision: 0, photos: vec![old, new], records: HashMap::new(), compared: Arc::default() },
             dir.0.join("moved").to_str().unwrap(),
         )
         .unwrap();
@@ -575,46 +574,33 @@ pub struct FindSnapshot {
     library: u64,
     revision: u64,
     photos: Vec<FindCandidate>,
-    /// The sidecar beside its file that each photo had read ([`crate::sidecar::sidecar_read`]).
-    sidecars: HashMap<PhotoId, SidecarEnding>,
+    /// Which of their sidecars the photos had read or saved ([`Photo::sidecar_read_profile`]), for those that have a record.
+    records: HashMap<PhotoId, String>,
     /// Where the search leaves what it compared, for [`commit_find`].
     compared: Arc<Mutex<ComparedSidecars>>,
 }
 
-/// The files that the session's last search found beside the sidecar their photo had read (one folder under two paths).
+/// The files that the session's last search found beside a sidecar their photo had read or saved (one folder under two
+/// paths, or the file under another extension).
 /// Kept in the session and not in the plan, which comes back through a public command: one made by hand, or long ago,
 /// could say so of a sidecar that was never read, and the next save would remove what that one holds.
 #[derive(Default)]
 pub(crate) struct ComparedSidecars {
     library: u64,
     revision: u64,
-    same: HashMap<PhotoId, SameSidecar>,
+    same: HashMap<PhotoId, SameSidecars>,
 }
 
-struct SameSidecar {
+struct SameSidecars {
     from: String,
     to: String,
-    ending: SidecarEnding,
-    /// The sidecar as the search saw it.
-    seen: RestoreStamp,
-}
-
-/// The sidecar that a photo had read, beside the file it was relinked to, as the search saw it. One that was put in its
-/// place since was never read: the next save looks at that ([`crate::sidecar::ProfileAtSave::seen`]), as the relink, on the
-/// app's drawing thread, must not wait for the drive. The photo's own record names no sidecar until then
-/// ([`note_found_sidecars`]).
-pub(crate) struct FoundSidecar {
-    /// Which of the sidecars beside the photo's file it is, so that it goes along when that is renamed: a photo can have two
-    /// (`IMG_1.xmp` and `IMG_1.CR3.xmp`), and this says nothing of the other. More than one once a rename gave it
-    /// another ending ([`Session::found_sidecar_renamed`]).
-    pub endings: Vec<SidecarEnding>,
-    /// Which file it was, and each copy that a move made of that very one.
-    pub seen: Vec<RestoreStamp>,
+    /// As the search saw them.
+    sidecars: Vec<FoundSidecar>,
 }
 
 impl ComparedSidecars {
     /// What the search that made `plan` compared, once: nothing when that isn't the session's last one.
-    fn take_for(latest: &Mutex<Self>, plan: &FindPlan) -> HashMap<PhotoId, SameSidecar> {
+    fn take_for(latest: &Mutex<Self>, plan: &FindPlan) -> HashMap<PhotoId, SameSidecars> {
         let mut latest = latest.lock().unwrap_or_else(PoisonError::into_inner);
         if plan.snapshot_library != Some(latest.library) || plan.snapshot_revision != Some(latest.revision) {
             return HashMap::new();
@@ -623,8 +609,8 @@ impl ComparedSidecars {
     }
 }
 
-impl SameSidecar {
-    /// Whether it was compared for this match.
+impl SameSidecars {
+    /// Whether they were compared for this match.
     fn is_of(&self, f: &FoundFile) -> bool {
         self.from == f.from && self.to == f.to
     }
@@ -654,8 +640,8 @@ pub fn find_candidates(s: &Session) -> FindSnapshot {
             })
         })
         .collect();
-    let sidecars = s.catalog.photos().filter_map(|p| Some((p.id, crate::sidecar::sidecar_to_compare(p)?))).collect();
-    FindSnapshot { library: s.library_generation(), revision: s.catalog.revision, photos, sidecars, compared: s.compared_sidecars.clone() }
+    let records = s.catalog.photos().filter_map(|p| Some((p.id, p.sidecar_read_profile.clone()?))).collect();
+    FindSnapshot { library: s.library_generation(), revision: s.catalog.revision, photos, records, compared: s.compared_sidecars.clone() }
 }
 
 /// How a missing photo's file was recognised.
@@ -723,19 +709,16 @@ pub struct FindPlan {
 }
 
 impl FindPlan {
-    /// Note each found file that is beside the sidecar the photo had read (one folder under two paths). The photo's old
-    /// folder can be on a drive that takes long to answer or never does, so the search asks and [`commit_find`] doesn't.
+    /// Note each found file that is beside the sidecars the photo had read or saved. The photo's old folder can be on a
+    /// drive that takes long to answer or never does, so the search asks and [`commit_find`] doesn't.
     fn compare_sidecars(&self, snapshot: &FindSnapshot) {
         let mut folders = crate::sidecar::SameFolders::default();
         let mut same = HashMap::new();
         for f in &self.found {
-            // (at an unchanged path it needs no proof: [`crate::sidecar::sidecar_unread_after_search`])
-            if let Some(read) = snapshot.sidecars.get(&f.id)
-                && read.beside(&f.from) != read.beside(&f.to)
-                && folders.same_sidecar(read, &f.from, &f.to)
-                && let Some(seen) = read.beside(&f.to).and_then(|at| crate::sidecar::sidecar_stamp(&at))
-            {
-                same.insert(f.id, SameSidecar { from: f.from.clone(), to: f.to.clone(), ending: read.clone(), seen });
+            let known = crate::sidecar::known_sidecars(snapshot.records.get(&f.id).map(String::as_str), &f.from);
+            let sidecars = folders.seen_beside(known, &f.from, &f.to);
+            if !sidecars.is_empty() {
+                same.insert(f.id, SameSidecars { from: f.from.clone(), to: f.to.clone(), sidecars });
             }
         }
         let compared = ComparedSidecars { library: snapshot.library, revision: snapshot.revision, same };
@@ -1331,7 +1314,7 @@ fn commit_find(s: &mut Session, plan: FindPlan, verify_recipes: bool, c: &str) -
     if plan.snapshot_library.is_some_and(|library| library != s.library_generation()) {
         return Err(bad("library.findMissing", "another library was opened before the search ended"));
     }
-    let compared = ComparedSidecars::take_for(&s.compared_sidecars, &plan);
+    let mut compared = ComparedSidecars::take_for(&s.compared_sidecars, &plan);
     let still_at = |cat: &Catalog, id: PhotoId, from: &str| cat.photo(id).and_then(|p| p.library_file()) == Some(from);
     // A fallback depends on *every* missing photo having had first pick by
     // content. Undo can restore another photo's missing path without changing
@@ -1376,18 +1359,12 @@ fn commit_find(s: &mut Session, plan: FindPlan, verify_recipes: bool, c: &str) -
     // ambiguous photos relinked meanwhile aren't missing any more
     missing = missing.saturating_sub(planned - ambiguous.len());
     if !found.is_empty() {
-        // (the app relinks on its drawing thread: only what the search compared, no look at any folder. By the records as
-        // the search saw them, before what it found of the sidecars is noted)
-        let unread = |f: &FoundFile| {
-            let same = compared.get(&f.id).filter(|same| same.is_of(f)).map(|same| &same.ending);
-            crate::sidecar::sidecar_unread_after_search(s.catalog.photo(f.id)?, &f.to, same)
-        };
-        let mut unread: Vec<Option<Op>> = found.iter().map(unread).collect();
-        note_found_sidecars(s, &found, &compared)?;
-        let mut ops: Vec<Op> = Vec::new();
-        for (f, unread) in found.iter().zip(&mut unread) {
+        // (the app relinks on its drawing thread: only what the search compared, no look at any folder)
+        let seen = |f: &FoundFile| compared.remove(&f.id).filter(|same| same.is_of(f)).map(|same| same.sidecars).unwrap_or_default();
+        let relinks = found.iter().map(|f| f.id).zip(found.iter().map(seen)).collect();
+        let mut ops = s.note_found_sidecars(relinks)?;
+        for f in &found {
             ops.push(relink_op(f.id, &f.to));
-            ops.extend(unread.take());
             // A submitted plan's verified flag is only a planning hint, not proof of current contents.
             // The Info panel reads invalidated recipes on its worker, and undo restores them.
             // A DNG a conversion wrote has no MakerNote to read the recipe back from: that one is kept.
@@ -1407,28 +1384,6 @@ fn commit_find(s: &mut Session, plan: FindPlan, verify_recipes: bool, c: &str) -
         }
     }
     Ok(FindPlan { found, missing, ambiguous, incomplete: plan.incomplete, ..FindPlan::default() }.to_json())
-}
-
-/// Keep what the search saw of the sidecars that the `found` photos had read, for the next save. Only the session knows it,
-/// so the photo's record stops saying which sidecar was read: after a restart, what that one holds counts as unread.
-/// Not part of the undo step: undone after a save, it would say again that a sidecar was read which that save found
-/// replaced.
-fn note_found_sidecars(s: &mut Session, found: &[FoundFile], compared: &HashMap<PhotoId, SameSidecar>) -> Result<()> {
-    let mut ops = Vec::new();
-    let mut seen = Vec::new();
-    for f in found {
-        let Some(same) = compared.get(&f.id).filter(|same| same.is_of(f)) else { continue };
-        // (a photo saved since the search, or that read its other sidecar, keeps its record)
-        if let Some(record) = s.catalog.photo(f.id).and_then(|p| crate::sidecar::record_without_read(p, &same.ending)) {
-            ops.push(Op::SetSidecarReadProfile { id: f.id, profile: Some(record) });
-            seen.push((f.id, FoundSidecar { endings: vec![same.ending.clone()], seen: vec![same.seen] }));
-        }
-    }
-    if !ops.is_empty() {
-        s.apply_system(Op::Batch { ops })?;
-        s.found_sidecars.lock().unwrap_or_else(PoisonError::into_inner).extend(seen);
-    }
-    Ok(())
 }
 
 /// Search `folder` (recursively) for each missing photo's file ([`plan_find_missing`]) and

@@ -27,7 +27,7 @@ pub(crate) struct PacketRead {
     pub(super) photo: PhotoId,
     /// Where the photo's file ended up.
     pub(super) path: String,
-    /// What tells that it had. Where that is only what Find Missing Photos saw of the packet, the photo's record names
+    /// What tells that it had. Where that is only what a search saw of the packet, the photo's record names
     /// none, and gets none.
     pub(super) known: super::plan::KnownBy,
     /// The packet's ending before the move.

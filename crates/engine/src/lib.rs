@@ -997,8 +997,9 @@ pub struct Session {
     pending_trash_restores: Arc<std::sync::Mutex<Vec<trash_job::TrashRecovery>>>,
     /// What the last search for missing photos saw of their sidecars, for the relink of what it found.
     compared_sidecars: Arc<std::sync::Mutex<cmd::missing::ComparedSidecars>>,
-    /// The sidecars that Find Missing Photos relinked photos to and that were not saved or read again since.
-    found_sidecars: std::sync::Mutex<std::collections::HashMap<PhotoId, cmd::missing::FoundSidecar>>,
+    /// The sidecars that photos were relinked to by a search (Find Missing Photos, Locate Folder, Synchronize Folder) and that
+    /// were not saved or read again since ([`Session::note_found_sidecars`]).
+    found_sidecars: std::sync::Mutex<std::collections::HashMap<PhotoId, Vec<sidecar::FoundSidecar>>>,
     /// Irreversible outcomes of the most recent rejected Trash commit in this session.
     last_failed_trash_commit: Vec<Value>,
     /// Reports and original-file evidence for files awaiting erase consent in this library.

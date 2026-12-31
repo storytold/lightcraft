@@ -208,8 +208,9 @@ pub struct RelocatedPhoto {
     /// Its file as the library has it; a photo that has left it by [`Located::commit`] is skipped.
     pub from: String,
     pub to: String,
-    /// The sidecar beside `from` that it had read, or else saved; in a [`Located`], only one that is the same file beside `to`.
-    sidecar: Option<crate::sidecar::SidecarEnding>,
+    /// The sidecars beside `from` that it had read or saved; in a [`Located`], those that are beside `to` too, as they were
+    /// seen.
+    sidecars: Vec<crate::sidecar::FoundSidecar>,
 }
 
 /// What [`Relocation::look`] found: the photos that would follow the folder, and how many of
@@ -305,8 +306,10 @@ impl Relocation {
         // none of the photos' files there, the new place is not the old folder under another name)
         let mut folders = crate::sidecar::SameFolders::default();
         for r in &mut photos {
-            let ask = !theirs.is_empty() && !progress.cancel.load(Relaxed);
-            r.sidecar = r.sidecar.take().filter(|read| ask && folders.same_sidecar(read, &r.from, &r.to));
+            let known = std::mem::take(&mut r.sidecars);
+            if !theirs.is_empty() && !progress.cancel.load(Relaxed) {
+                r.sidecars = folders.seen_beside(known, &r.from, &r.to);
+            }
         }
         if progress.cancel.load(Relaxed) {
             // (places not looked at may be other photos' files: what was seen says nothing)
@@ -380,8 +383,8 @@ fn destinations(catalog: &Catalog, from: &str, to: &str) -> Destinations {
                 f.hashes.push(h.to_string());
             }
         }
-        let sidecar = crate::sidecar::sidecar_to_compare(p);
-        photos.push(RelocatedPhoto { id: p.id, from: path.clone(), to: dest, sidecar });
+        let sidecars = crate::sidecar::known_sidecars(p.sidecar_read_profile.as_deref(), path);
+        photos.push(RelocatedPhoto { id: p.id, from: path.clone(), to: dest, sidecars });
     }
     // a place one of the photos is at now is that photo's file, as far as the library knows
     let now: HashSet<&str> = photos.iter().map(|r| r.from.as_str()).collect();
@@ -543,7 +546,7 @@ impl Located {
         let Located { from, to, photos, found, total, unverified, different, .. } = self;
         let before = s.visible_cloned();
         let mut ops: Vec<Op> = Vec::new();
-        let mut unread = Vec::new();
+        let mut relinks = Vec::new();
         let mut moving: HashSet<PhotoId> = HashSet::new();
         let mut places: HashSet<String> = HashSet::new();
         for r in photos {
@@ -553,14 +556,13 @@ impl Located {
             }
             moving.insert(r.id);
             places.insert(r.to.clone());
-            unread.extend(crate::sidecar::sidecar_unread_after_search(p, &r.to, r.sidecar.as_ref()));
+            relinks.push((r.id, r.sidecars));
             ops.push(Op::Relink { id: r.id, file_name: p.file_name.clone(), source: Source::File { path: r.to }, format: None, kind: None });
         }
         let relinked = ops.len();
         if relinked == 0 {
             return Err(invalid(format!("{from} holds no photo any more: the library changed meanwhile")));
         }
-        ops.extend(unread);
         // the files at the new place are told by their size, rarely by their content: none is known to be the one
         // a lens lookup remembered finding nothing in ([`lightcraft_catalog::Photo::lens_checked`]), so the photos
         // that refer to them are looked up again
@@ -574,6 +576,7 @@ impl Located {
         // step; what it knows about folders already at the new place stays
         ops.extend(s.catalog.folder_records_located(&from, &to));
         ops.extend(replaced.iter().map(|id| Op::RemovePhoto { id: *id }));
+        ops.extend(s.note_found_sidecars(relinks)?);
         let name = lightcraft_catalog::folders::folder_label(&to);
         // (the undo direction: the new place → the old one; nothing is renamed on disk)
         let back = FolderMove { from: to.clone(), to: from.clone(), on_disk: false };

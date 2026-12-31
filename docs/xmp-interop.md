@@ -140,8 +140,9 @@ the only copy of those edits outside that application's catalog. Saving never dr
   one once it saved that.
   Only a photo whose record names none (it was added by an earlier version, or what LightCraft last read or saved was a
   sidecar of its own) still takes it for one, until the photo is relinked to a file in another folder or with another name.
-  After Find Missing Photos found the sidecar that was read under another path, it counts as read only while it is
-  unchanged and the library stays open.
+  After Find Missing Photos, Locate Folder or Synchronize Folder pointed the photo at another path that has the sidecars it
+  had read or saved beside it, those count as read or saved only while they are unchanged since the search and the library
+  stays open.
 - The **capture time** (`exif:DateTimeOriginal`, `photoshop:DateCreated`) and **GPS** (`exif:GPSLatitude`,
   `exif:GPSLongitude`) are replaced only when LightCraft has a value; otherwise the file's stay.
 - **Everything else is kept byte for byte**: other namespaces (`crs:`, `xmpMM:`, the rest of `lr:`, unknown

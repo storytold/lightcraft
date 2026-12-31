@@ -24,7 +24,7 @@ pub(crate) enum KnownBy {
     Read,
     /// The other one that the record names, as read before that.
     Before,
-    /// One that Find Missing Photos saw, where the record names none.
+    /// One that a search saw ([`crate::sidecar::FoundSidecar`]), where the record names none as read.
     Found,
     /// The other one that the record names, as saved.
     Saved,
@@ -379,8 +379,8 @@ impl Session {
             let mut packets = match crate::sidecar::sidecar_read(photo) {
                 Some((_, Some(ending))) => vec![(KnownBy::Read, ending)],
                 Some((_, None)) => {
-                    let endings = found.get(&photo.id).map(|found| found.endings.as_slice()).unwrap_or_default();
-                    endings.iter().map(|ending| (KnownBy::Found, ending.clone())).collect()
+                    let endings = found.get(&photo.id).into_iter().flatten().flat_map(|found| &found.endings);
+                    endings.map(|ending| (KnownBy::Found, ending.clone())).collect()
                 }
                 None => continue,
             };
@@ -396,7 +396,7 @@ impl Session {
     }
 
     /// Follow the packet the move actually delivered, including copies and renamed packets.
-    /// What Find Missing Photos saw of it goes along, as it was seen then.
+    /// What a search saw of it goes along, as it was seen then.
     pub(crate) fn moved_sidecar_records(&self, reads: Vec<MovingSidecarRead<'_>>, sidecars: &SidecarDestinations, history: Option<&Op>) -> Vec<Op> {
         if reads.is_empty() {
             return Vec::new();
