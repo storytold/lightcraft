@@ -1608,9 +1608,12 @@ fn record_parts(record: &str) -> (Option<&str>, Option<&str>, &str) {
 /// when another LightCraft library wrote it.
 pub(crate) const NONE_READ: &str = "";
 
-/// What [`sidecar_read`] reads back for a packet read now into `p`, with the profile it has.
+/// What [`sidecar_read`] reads back for a packet read now into `p`, with the profile it has. Reading one sidecar changes
+/// nothing about the other one this library saved ([`sidecar_saved`]). A packet in the file itself is read only when there
+/// is no sidecar: one that is there later was not saved here.
 pub(crate) fn read_record(p: &Photo, beside_file: Option<&SidecarEnding>) -> String {
-    record(&p.develop.profile.id, beside_file, None)
+    let saved = beside_file.and_then(|read| sidecar_saved(p).filter(|saved| saved != read));
+    record(&p.develop.profile.id, beside_file, saved.as_ref())
 }
 
 fn record(profile: &str, read: Option<&SidecarEnding>, saved: Option<&SidecarEnding>) -> String {

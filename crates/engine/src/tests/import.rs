@@ -2609,7 +2609,8 @@ fn a_photo_relinked_to_its_name_in_other_letters_has_read_its_sidecar() {
 }
 
 /// A photo with both sidecars: `photo.xmp` was read, and a save under the other naming goes to `photo.jpg.xmp`. Back
-/// under the first naming, `photo.xmp` is still the one that was read: a title cleared since is cleared there.
+/// under the first naming, `photo.xmp` is still the one that was read: a title cleared since is cleared there. Read again,
+/// it leaves `photo.jpg.xmp` the one that was saved: a title cleared since is cleared there too.
 #[test]
 fn a_save_to_the_other_sidecar_leaves_the_one_that_was_read_read() {
     let dir = super::TestDir::new("both-sidecars");
@@ -2627,6 +2628,22 @@ fn a_save_to_the_other_sidecar_leaves_the_one_that_was_read_read() {
     s.execute("library.xmpPreferences", &json!({"naming": "stem"})).unwrap();
     s.execute("photo.setMeta", &json!({"ids": ids, "title": ""})).unwrap();
     assert_eq!(title("photo.xmp"), None, "cleared in the one that was read");
+
+    std::fs::write(dir.join("photo.xmp"), packet("Read again")).unwrap();
+    let read = |s: &mut Session| {
+        s.execute("photo.readMetadataFromFile", &json!({"ids": ids})).unwrap();
+        s.catalog.photos().next().unwrap().meta.title.clone()
+    };
+    assert_eq!(read(&mut s), "Read again");
+    s.execute("library.xmpPreferences", &json!({"naming": "full"})).unwrap();
+    s.execute("photo.rate", &json!({"ids": ids, "rating": 5})).unwrap();
+    assert_eq!(title("photo.jpg.xmp").as_deref(), Some("Read again"), "saved to the other one");
+    s.execute("library.xmpPreferences", &json!({"naming": "stem"})).unwrap();
+    assert_eq!(read(&mut s), "Read again");
+    s.execute("library.xmpPreferences", &json!({"naming": "full"})).unwrap();
+    s.execute("photo.setMeta", &json!({"ids": ids, "title": ""})).unwrap();
+    assert_eq!((title("photo.xmp").as_deref(), title("photo.jpg.xmp")), (Some("Read again"), None), "cleared in the one that was saved");
+    assert_eq!(read(&mut s), "", "the title stays cleared");
 }
 
 /// The same photo, but another library saved `photo.jpg.xmp`: the first save there keeps the title that this library never

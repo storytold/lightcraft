@@ -48,7 +48,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::task::Poll;
 use std::time::Duration;
 
-use lightcraft_catalog::{Filter, Op, Photo, PhotoId, Sort, Source};
+use lightcraft_catalog::{Filter, Photo, PhotoId, Sort, Source};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, cmd, str_param};
