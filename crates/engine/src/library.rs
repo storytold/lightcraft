@@ -1199,7 +1199,7 @@ impl Session {
         let applied: std::collections::HashSet<&str> = self
             .presets
             .iter()
-            .filter(|p| crate::profile_refs::knows_file(&p.settings))
+            .filter(|p| crate::profile_refs::kept_files(&p.settings).is_some())
             .filter_map(|p| p.settings.pointer("/profile/id").and_then(serde_json::Value::as_str))
             .collect();
         let changed: Vec<(String, Option<u128>, u128)> = self

@@ -400,7 +400,8 @@ References are resolved again whenever profiles are imported, deleted, renamed o
 library opens, so a pack's profiles and presets can come in either order. A preset that found its profile keeps a
 fingerprint of the profile's file: it keeps the profile when the profile gets another name or group, and finds the same
 file under another name in another library. A profile that only shares the name stands in until the one the preset names
-is imported. The look's embedded `Parameters` are not read. A preset whose profile was read from XMP with a colour table that
+is imported. While a preset's profile is gone, one with its name fills in; the preset remembers the profiles that did, so
+one of them that comes back under another name is found before a new namesake. The look's embedded `Parameters` are not read. A preset whose profile was read from XMP with a colour table that
 can't be used says so in `unmapped` (`Profile “Name” (its colour table can't be used: <reason>)`).
 
 **Not mapped:** camera profiles (`CameraProfile`; we have our own profile set), red eye, lens blur,

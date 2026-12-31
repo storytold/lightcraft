@@ -399,12 +399,12 @@ impl Session {
     /// as already present. One call indexes the library once, so an importer adds a whole file's
     /// presets through it rather than one at a time.
     pub fn add_presets_each(&mut self, presets: Vec<Preset>) -> Vec<Option<String>> {
-        self.add_presets_from_files(presets.into_iter().map(|p| (crate::profile_refs::knows_file(&p.settings), p)).collect())
+        self.add_presets_from_files(presets.into_iter().map(|p| (crate::profile_refs::kept_files(&p.settings), p)).collect())
     }
 
     /// [`Self::add_presets_each`] for presets whose profile references were resolved since their files were read, which
-    /// may have given them a fingerprint: each with whether its file had one ([`crate::profile_refs::knows_file`]).
-    pub(crate) fn add_presets_from_files(&mut self, presets: Vec<(bool, Preset)>) -> Vec<Option<String>> {
+    /// may have given them a fingerprint: each with the files its reference kept in the file ([`crate::profile_refs::kept_files`]).
+    pub(crate) fn add_presets_from_files(&mut self, presets: Vec<(Option<crate::profile_refs::KeptFiles>, Preset)>) -> Vec<Option<String>> {
         use crate::profile_refs::KeptFiles;
         use std::collections::{HashMap, HashSet};
         // indexed: a collection of 10 000+ presets was quadratic (minutes) to import
@@ -419,24 +419,27 @@ impl Session {
         // - if its file had no fingerprint, whatever it resolved to now (its profile may have been renamed since, and the
         //   stored preset still has it)
         // - else if that one keeps the same files, as any other can apply another profile, now or once one is imported.
-        //   One that applies no profile that fills in repeats one that does, too (here that profile was renamed since)
+        //   One that kept only the first of the profiles that filled in there repeats it, too (the others did here since)
         let key_of = |p: &Preset| -> (Key, Option<KeptFiles>) {
             let mut settings = canonical_numbers(&p.settings);
             let files = crate::profile_refs::take_resolved(&mut settings);
             ((p.name.clone(), p.group.clone(), settings), files)
         };
-        // the files each key's presets keep (empty: none keeps one), each also without the profile that fills in
+        // the files each key's presets keep (empty: none keeps one), and kept before
         let mut present: HashMap<Key, HashSet<KeptFiles>> = HashMap::new();
-        let with_and_without = |files: Option<KeptFiles>| files.into_iter().flat_map(|f| [f, f.without_fill_in()]);
+        let and_earlier = |files: Option<KeptFiles>| files.into_iter().flat_map(KeptFiles::and_earlier);
         for (key, files) in self.presets.iter().map(key_of) {
-            present.entry(key).or_default().extend(with_and_without(files));
+            present.entry(key).or_default().extend(and_earlier(files));
         }
         // the next suffix to try per generated id, so a batch of clashes doesn't probe from 2 each time
         let mut next_suffix: HashMap<String, u32> = HashMap::new();
         let mut added = Vec::with_capacity(presets.len());
-        for (knew_file, mut p) in presets {
+        for (in_file, mut p) in presets {
             let (key, files) = key_of(&p);
-            if present.get(&key).is_some_and(|kept| !knew_file || files.is_none_or(|f| kept.contains(&f))) {
+            let repeats = |kept: &HashSet<KeptFiles>| {
+                in_file.as_ref().zip(files.as_ref()).is_none_or(|(in_file, now)| kept.contains(in_file) || kept.contains(now))
+            };
+            if present.get(&key).is_some_and(repeats) {
                 added.push(None);
                 continue;
             }
@@ -452,7 +455,7 @@ impl Session {
             }
             p.builtin = false;
             ids.insert(p.id.clone());
-            present.entry(key).or_default().extend(with_and_without(files));
+            present.entry(key).or_default().extend(and_earlier(files));
             added.push(Some(p.id.clone()));
             self.presets.push(p);
         }
