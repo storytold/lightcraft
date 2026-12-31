@@ -1191,6 +1191,58 @@ fn a_changed_copy_is_followed_twice_when_a_file_could_not_be_written_in_between(
     }
 }
 
+/// A new version of a profile isn't saved under its new name or digest until the presets that follow it are: a presets.json
+/// that can't be written, or a stop before it is, loses no preset's profile. It counts as unsaved until both files are.
+#[test]
+fn a_new_version_of_a_profile_is_not_saved_before_the_presets_that_follow_it() {
+    let version = |name: &str, group: &str, saturation: &str| {
+        let settings = format!(r#"crs:Saturation="{saturation}""#);
+        crate::tests::look_profiles::look_xmp(name, Some(group), "0b0b", &settings, Some(&crate::tests::look_profiles::bw_table()))
+    };
+    for command in ["profile.import", "preset.import"] {
+        for (name, group) in [("Portra", "Pack B"), ("Portra 2", "Pack B"), ("Portra 2", "Pack C")] {
+            for own_name in [None, Some("Portra 2")] {
+                for unwritable in ["presets.json.tmp", "prefs.json.tmp"] {
+                    let what = format!("{command}, {name}, {group}, {own_name:?}, {unwritable}");
+                    let src = TestDir::new("refs-version-src");
+                    let lib = TestDir::new("refs-version-lib");
+                    let mut s = Session::new().with_fs();
+                    s.open_library(&*lib, true).unwrap();
+                    s.execute("profile.import", &json!({"paths": [write(&src, "v1", "p.xmp", &version("Portra", "Pack B", "-40"))]})).unwrap();
+                    s.execute("preset.import", &json!({"paths": [write(&src, "Presets", "portra.xmp", PRESET)]})).unwrap();
+                    let id = id_of(&s, "Portra", "Pack B");
+                    if let Some(name) = own_name {
+                        s.execute("profile.renameImported", &json!({"id": id, "name": name})).unwrap();
+                    }
+                    let staged = lib.join(unwritable);
+                    std::fs::create_dir(&staged).unwrap();
+                    let _ = s.execute(command, &json!({"paths": [write(&src, "v2", "p.xmp", &version(name, group, "+10"))]}));
+                    assert_eq!(applied(&s), Some(json!(id)), "{what}");
+                    assert!(s.unsaved().is_some(), "{what}");
+                    // (what is on disk if it stops here)
+                    let stopped = TestDir::new("refs-version-stopped");
+                    for file in ["prefs.json", "presets.json"] {
+                        std::fs::copy(lib.join(file), stopped.join(file)).unwrap();
+                    }
+                    std::fs::remove_dir(&staged).unwrap();
+                    s.persist().unwrap();
+                    assert_eq!(s.unsaved(), None, "{what}");
+                    let s = reopen(s, &lib);
+                    assert_eq!(applied(&s), Some(json!(id)), "saved ({what})");
+                    assert_eq!(id_of(&s, name, group), id, "its new name ({what})");
+                    drop(s);
+                    for file in ["prefs.json", "presets.json"] {
+                        std::fs::copy(stopped.join(file), lib.join(file)).unwrap();
+                    }
+                    let mut s = Session::new().with_fs();
+                    s.open_library(&*lib, false).unwrap();
+                    assert_eq!(applied(&s), Some(json!(id)), "stopped ({what})");
+                }
+            }
+        }
+    }
+}
+
 /// A library saved before references kept fingerprints: presets.json finds a profile only by its name. Its new name isn't
 /// saved until presets.json finds the profile without the old one, so a stop in between (or a presets.json that can't be
 /// written) loses no preset's profile.

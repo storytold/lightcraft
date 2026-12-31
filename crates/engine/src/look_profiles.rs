@@ -705,6 +705,9 @@ pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> crate::Result<Ad
         out.rows.push(row(&p, existing, described || renders_otherwise, &l.unmapped));
         changed = true;
         let new_version = before.as_ref().zip(p.digest).map(|(b, new)| (p.id.clone(), b.digest, new));
+        if let Some(b) = before.filter(|b| (&b.name, &b.group, b.digest) != (&p.name, &p.group, p.digest)) {
+            s.profile_replaced(b);
+        }
         match target.and_then(|i| s.lut_profiles.get_mut(i)) {
             Some(slot) => *slot = p,
             None => s.lut_profiles.push(p),

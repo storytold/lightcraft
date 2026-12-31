@@ -330,11 +330,12 @@ pub struct Library {
     /// Writing what only opening resolved failed: not tried again until the presets change, as each try serializes the
     /// whole list (a library on a read-only drive would do that at every command).
     presets_opened_unwritable: bool,
-    /// The profiles whose changed file presets followed on opening, each with the digest it was saved with. prefs.json
-    /// keeps that one until those presets are saved, so the next open follows the change again.
-    digests_followed: Vec<(String, Option<u128>)>,
-    /// presets.json holds the presets that followed [`Self::digests_followed`], but prefs.json not the new digests yet.
-    digests_due: bool,
+    /// The profiles that got another file, and maybe another name, as they were saved before. prefs.json keeps that name and
+    /// digest until the presets that followed them are saved: with the new ones there, the presets still on disk could
+    /// find their profile by neither.
+    profiles_followed: Vec<ProfileFollowed>,
+    /// Whether prefs.json still has to get what it kept back for [`Self::profiles_followed`].
+    profiles_due: ProfilesDue,
     view_written: Vec<u8>,
     /// Settings files that were unreadable or damaged when the library opened (`library.info` →
     /// `settingsWarnings`), what opening or a snapshot upgraded, a lock that couldn't be taken, and
@@ -460,11 +461,37 @@ struct ViewFile {
     selection: Selection,
 }
 
+/// See [`Library::profiles_followed`].
+struct ProfileFollowed {
+    saved: crate::cmd::lut_profiles::LutProfile,
+    /// Its file was changed outside LightCraft: the next open works that out again.
+    on_opening: bool,
+}
+
+/// See [`Library::profiles_due`].
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ProfilesDue {
+    No,
+    /// Only what opening worked out: a failure isn't reported as unsaved, as a library that can't be written is no reason
+    /// to stay in it.
+    Opened,
+    /// What the user imported.
+    Imported,
+}
+
 impl Library {
-    /// presets.json holds the presets as they are: also those that followed a changed profile when the library opened, so
-    /// the new digests are due in prefs.json (with an old one there, the file's next change wouldn't be followed).
+    /// presets.json holds the presets as they are, also those that followed a profile: its new name and digest are due in
+    /// prefs.json (with an old digest there, the file's next change wouldn't be followed).
     fn presets_on_disk(&mut self) {
-        self.digests_due |= self.digests_followed.drain(..).any(|(_, old)| old.is_some());
+        for followed in self.profiles_followed.drain(..) {
+            let due = match followed {
+                ProfileFollowed { on_opening: false, .. } => ProfilesDue::Imported,
+                // (a library saved before profiles had digests: the next change is followed without one)
+                ProfileFollowed { saved, .. } if saved.digest.is_none() => ProfilesDue::No,
+                _ => ProfilesDue::Opened,
+            };
+            self.profiles_due = self.profiles_due.max(due);
+        }
     }
 
     pub fn journal(&self) -> &Journal {
@@ -1481,6 +1508,11 @@ impl Session {
         // (after `presets_saved`, so presets changed here count as unsaved)
         let digests_followed = self.refresh_profile_refs(saved_digests);
         let digests_changed = digests_followed.iter().any(|(_, old)| old.is_some());
+        let profiles_followed = digests_followed
+            .into_iter()
+            .filter_map(|(id, digest)| self.lut_profiles.iter().find(|p| p.id == id).map(|p| (p, digest)))
+            .map(|(p, digest)| ProfileFollowed { saved: crate::cmd::lut_profiles::LutProfile { digest, ..p.clone() }, on_opening: true })
+            .collect();
         let presets_opened = (self.presets.generation(), self.lut_profiles.clone());
         // photo ids are per library: drop decoded sources of the previous one
         self.media.clear_sources();
@@ -1509,8 +1541,8 @@ impl Session {
             presets_saved,
             presets_opened,
             presets_opened_unwritable: false,
-            digests_followed,
-            digests_due: false,
+            profiles_followed,
+            profiles_due: ProfilesDue::No,
             view_written,
             settings_warnings: unlocked_warning(lock.as_deref())
                 .into_iter()
@@ -1748,12 +1780,14 @@ impl Session {
     /// written. A failed write stays due, retried by the next command and the frame loop.
     fn save_presets_if_due(&mut self) -> std::result::Result<(), String> {
         self.write_presets_if_due()?;
-        // tried again by the next command, but not counted as unsaved: a library that can't be written is no reason to
-        // stay in it
-        if self.library.as_ref().is_some_and(|l| l.digests_due)
-            && let Err(e) = self.save_prefs_or_undo(|_| ())
-        {
-            log::warn!("library: the changed profiles' digests: {e}");
+        // tried again by the next command
+        let saved = match self.library.as_ref().map_or(ProfilesDue::No, |l| l.profiles_due) {
+            ProfilesDue::No => Ok(()),
+            ProfilesDue::Opened => self.save_prefs_or_undo(|_| ()),
+            ProfilesDue::Imported => self.save_prefs(),
+        };
+        if let Err(e) = saved {
+            log::warn!("library: the profiles presets followed: {e}");
         }
         Ok(())
     }
@@ -2191,12 +2225,23 @@ impl Session {
         saved
     }
 
-    /// The imported profiles as prefs.json keeps them ([`Library::digests_followed`]).
+    /// An import gave the profile `saved` another file: prefs.json keeps its name and digest until the presets that follow
+    /// it are saved ([`Library::profiles_followed`]).
+    pub(crate) fn profile_replaced(&mut self, saved: crate::cmd::lut_profiles::LutProfile) {
+        let Some(lib) = self.library.as_mut() else { return };
+        match lib.profiles_followed.iter_mut().find(|f| f.saved.id == saved.id) {
+            // (replaced before: what is saved is still the first)
+            Some(followed) => followed.on_opening = false,
+            None => lib.profiles_followed.push(ProfileFollowed { saved, on_opening: false }),
+        }
+    }
+
+    /// The imported profiles as prefs.json keeps them ([`Library::profiles_followed`]).
     fn lut_profiles_to_save(&self) -> Vec<crate::cmd::lut_profiles::LutProfile> {
         let mut profiles = self.lut_profiles.clone();
-        for (id, digest) in self.library.iter().flat_map(|l| &l.digests_followed) {
-            if let Some(p) = profiles.iter_mut().find(|p| &p.id == id) {
-                p.digest = *digest;
+        for ProfileFollowed { saved, .. } in self.library.iter().flat_map(|l| &l.profiles_followed) {
+            if let Some(p) = profiles.iter_mut().find(|p| p.id == saved.id) {
+                (p.name, p.group, p.digest) = (saved.name.clone(), saved.group.clone(), saved.digest);
             }
         }
         profiles
@@ -2275,8 +2320,7 @@ impl Session {
         let written = lib.files.write_atomic("prefs.json", &v).map_err(|e| format!("prefs: {e}"));
         lib.prefs_error = written.as_ref().err().cloned();
         if written.is_ok() {
-            // (the old digests are still written while the presets that followed aren't saved)
-            lib.digests_due = false;
+            lib.profiles_due = ProfilesDue::No;
             self.prep.unfinished_save_at = None;
             lib.settings_warnings.extract_if(lib.warnings_reported.., |w| w.kind == LibraryWarningKind::SettingsNotSaved).for_each(drop);
         }

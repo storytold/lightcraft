@@ -719,8 +719,10 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
             // registered can be missing or another table
             p.publish(&mut s.media.imported_profiles, Some(lut), None);
             // and its digest is of the file that table is in, which presets that applied the profile follow
-            let old = s.lut_profiles.iter_mut().find(|q| q.id == p.id).and_then(|q| std::mem::replace(&mut q.digest, p.digest));
-            if let Some(new) = p.digest {
+            let before = s.lut_profiles.iter_mut().find(|q| q.id == p.id).map(|q| std::mem::replace(q, LutProfile { digest: p.digest, ..q.clone() }));
+            if let Some((before, new)) = before.zip(p.digest).filter(|(before, new)| before.digest != Some(*new)) {
+                let old = before.digest;
+                s.profile_replaced(before);
                 crate::profile_refs::follow_new_version(s, &p.id, old, new);
             }
             continue;
