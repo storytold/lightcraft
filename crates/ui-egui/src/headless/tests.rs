@@ -682,6 +682,202 @@ fn clearing_the_loupe_filters_empties_the_search_field() {
     assert_eq!((h.app.ui.search.as_str(), h.app.session.filter.text.as_str()), ("", ""));
 }
 
+/// Hidden photos are never invisible: the grid has a chip that says how many and brings them back, and so does the
+/// loupe's pill, together with the filters it clears.
+#[test]
+fn the_grid_and_the_loupe_say_how_many_photos_are_hidden_and_show_them_again() {
+    let mut h = demo([1200.0, 760.0]);
+    let t = Duration::from_secs(10);
+    h.settle(SETTLE);
+    let all = h.app.session.visible_cloned();
+    let hide = json!({"command": "photo.hide", "params": {"ids": [all[0].0, all[1].0]}});
+    let press = |h: &mut Headless, id: &str| {
+        let r = h.request("ui.clickWidget", json!({"id": id}), t);
+        assert_eq!(r["ok"], true, "{id}: {r}");
+        h.settle(SETTLE);
+    };
+    h.request("engine.execute", hide.clone(), t);
+    h.settle(SETTLE);
+    assert_eq!(h.app.session.visible().len(), all.len() - 2);
+    press(&mut h, "chip:0");
+    assert_eq!(h.app.session.visible_cloned(), all, "the chip brings them back");
+    // by keyboard, and as a screen reader names it
+    h.view.ctx.enable_accesskit();
+    h.request("engine.execute", hide.clone(), t);
+    h.settle(SETTLE);
+    let on_the_chip = |h: &Headless| {
+        let tree = h.view.accesskit.as_ref()?;
+        let (_, node) = tree.nodes.iter().find(|(id, _)| *id == tree.focus)?;
+        let named = node.label().is_some_and(|l| l.starts_with("Show Hidden Photos") && l.contains("2 hidden"));
+        (named && node.role() == egui::accesskit::Role::Button).then_some(())
+    };
+    let reached = (0..80).any(|_| {
+        h.request("ui.key", json!({"key": "tab"}), t);
+        h.settle(SETTLE);
+        on_the_chip(&h).is_some()
+    });
+    assert!(reached, "Tab reaches the chip's button, named after what it does and how many are hidden");
+    h.request("ui.key", json!({"key": "enter"}), t);
+    h.settle(SETTLE);
+    assert_eq!(h.app.session.visible_cloned(), all, "Enter on it shows them");
+    h.request("engine.execute", hide, t);
+    h.request("engine.execute", json!({"command": "library.filter", "params": {"text": "a"}}), t);
+    h.request("engine.execute", json!({"command": "view.detail"}), t);
+    h.settle(SETTLE);
+    let pill = h.view.accesskit.as_ref().and_then(|tree| {
+        let filtered =
+            |n: &egui::accesskit::Node| n.role() == egui::accesskit::Role::Button && n.label().is_some_and(|l| l.starts_with("Filtered: "));
+        tree.nodes.iter().map(|(_, n)| n).find(|n| filtered(n)).map(|n| (n.label().map(str::to_owned), n.description().map(str::to_owned)))
+    });
+    let (name, what_it_does) = pill.expect("the pill is a button named as it reads");
+    assert!(name.is_some_and(|l| l.contains(" hidden")), "its name says how many photos are hidden");
+    assert!(
+        what_it_does.is_some_and(|d| d.contains("clear these filters") && d.contains("show the hidden photos")),
+        "and its description both actions"
+    );
+    press(&mut h, "loupe:filters");
+    assert_eq!(h.app.session.visible_cloned(), all, "the pill clears the filter and shows them");
+}
+
+/// A photo hidden while it is on screen leaves Compare, Survey, the second window it is locked in and the reference
+/// pane, and none of them takes it back from a selection that names it.
+#[test]
+fn a_hidden_photo_leaves_the_comparisons_and_the_locked_second_window() {
+    let mut h = demo([1200.0, 760.0]);
+    let t = Duration::from_secs(10);
+    h.settle(SETTLE);
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(3).map(|p| p.0).collect();
+    let run = |h: &mut Headless, command: &str, params: serde_json::Value| {
+        let r = h.request("engine.execute", json!({"command": command, "params": params}), t);
+        h.settle(SETTLE);
+        r
+    };
+    let shown =
+        |h: &Headless| -> Vec<u64> { h.app.widgets.iter().filter_map(|(id, _)| id.strip_prefix("cull:").and_then(|n| n.parse().ok())).collect() };
+    run(&mut h, "library.select", json!({"ids": [ids[0], ids[1]], "active": ids[0]}));
+    run(&mut h, "photo.setReference", json!({"id": ids[1]}));
+    run(&mut h, "view.secondWindow", json!({"show": true, "mode": "locked", "id": ids[1]}));
+    run(&mut h, "view.compare", json!({}));
+    assert!(shown(&h).contains(&ids[1]), "{:?}", shown(&h));
+    run(&mut h, "photo.hide", json!({"ids": [ids[1]]}));
+    let left = |h: &Headless, view: &str| {
+        let now = shown(h);
+        assert!(now.contains(&ids[0]) && !now.contains(&ids[1]), "{view}: {now:?}");
+    };
+    left(&h, "Compare");
+    assert!(crate::panels::second::photos_in_use(&mut h.app).is_empty(), "the second window no longer shows it");
+    run(&mut h, "library.select", json!({"ids": [ids[0], ids[1]], "active": ids[0]}));
+    run(&mut h, "view.compare", json!({}));
+    left(&h, "Compare again");
+    run(&mut h, "view.survey", json!({}));
+    left(&h, "Survey");
+    for (command, id) in [("photo.setReference", ids[1]), ("compare.set", ids[1])] {
+        let r = run(&mut h, command, json!({"id": id}));
+        assert_eq!(r["ok"], false, "{command}: {r}");
+    }
+    run(&mut h, "library.showHidden", json!({}));
+    assert_eq!(crate::panels::second::photos_in_use(&mut h.app).len(), 1, "it comes back where it was locked");
+}
+
+/// A hidden photo that automation selects and makes active in Compare or Survey isn't on screen there, so the rating keys
+/// leave it alone and act on a photo that is.
+#[test]
+fn a_hidden_active_photo_is_not_rated_in_the_comparisons() {
+    let mut h = demo([1200.0, 760.0]);
+    let t = Duration::from_secs(10);
+    h.settle(SETTLE);
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(2).map(|p| p.0).collect();
+    let run = |h: &mut Headless, command: &str, params: serde_json::Value| {
+        let r = h.request("engine.execute", json!({"command": command, "params": params}), t);
+        assert_eq!(r["ok"], true, "{command}: {r}");
+        h.settle(SETTLE);
+    };
+    let rating = |h: &Headless, id: u64| h.app.session.catalog.photo(lightcraft_catalog::PhotoId(id)).unwrap().rating;
+    run(&mut h, "photo.rate", json!({"ids": ids, "rating": 1}));
+    run(&mut h, "library.select", json!({"ids": [ids[0]]}));
+    run(&mut h, "photo.hide", json!({"ids": [ids[1]]}));
+    for view in ["compare", "survey"] {
+        for selected in [&ids[..], &ids[1..]] {
+            let select = json!({"ids": selected, "active": ids[1]});
+            let rated = |h: &mut Headless, stars: u8| {
+                h.settle(SETTLE);
+                assert_eq!(rating(h, ids[1]), 1, "{view} {selected:?}: the hidden photo was rated");
+                let active = h.app.session.active().map(|id| id.0);
+                // (a survey of nothing but the hidden photo has no photo to rate)
+                assert_eq!(active.is_none(), view == "survey" && selected.len() == 1, "{view} {selected:?}: {active:?}");
+                if let Some(active) = active {
+                    assert!(h.app.widgets.iter().any(|(id, _)| *id == format!("cull:{active}")), "{view} {selected:?}: {active} is on screen");
+                    assert_eq!(rating(h, active), stars, "{view} {selected:?}: and is the one rated");
+                }
+            };
+            // selected before the view is set
+            run(&mut h, "view.detail", json!({}));
+            run(&mut h, "library.select", select.clone());
+            let r = h.request("ui.set", json!({"view": view}), t);
+            assert_eq!(r["ok"], true, "{r}");
+            h.request("ui.key", json!({"key": "3"}), t);
+            rated(&mut h, 3);
+            // in the view itself it can't be selected
+            assert!(h.app.run("library.select", select).is_err());
+            let _ = crate::menubar::run_item(&mut h.app, "photo.rate", json!({"rating": 4}));
+            rated(&mut h, 4);
+        }
+    }
+}
+
+/// The same when the script's next request comes before a frame is drawn.
+#[test]
+fn a_hidden_photo_is_not_rated_right_after_the_view_is_set() {
+    let mut h = demo([1200.0, 760.0]);
+    h.settle(SETTLE);
+    let ids: Vec<_> = h.app.session.visible_cloned().into_iter().take(2).collect();
+    for view in ["compare", "survey"] {
+        let _ = h.app.run("view.detail", json!({}));
+        // (there are none the first time)
+        let _ = h.app.run("library.showHidden", json!({}));
+        for (command, params) in [
+            ("photo.rate", json!({"ids": ids, "rating": 1})),
+            ("photo.hide", json!({"ids": [ids[1]]})),
+            ("library.select", json!({"ids": ids, "active": ids[1]})),
+        ] {
+            h.app.run(command, params).unwrap();
+        }
+        let set = h.send("ui.set", json!({"view": view})).unwrap();
+        let rate = h.send("engine.execute", json!({"command": "photo.rate", "params": {"rating": 3}})).unwrap();
+        h.settle(SETTLE);
+        assert!([set, rate].iter().all(|reply| reply.try_recv().is_ok_and(|r| r["ok"] == true)), "{view}");
+        let rating = |id| h.app.session.catalog.photo(id).unwrap().rating;
+        let active = h.app.session.active().expect("a photo on show");
+        assert_eq!((rating(active), rating(ids[1])), (3, 1), "{view}");
+    }
+}
+
+/// In Compare a script that selects a hidden photo is refused: nothing else is selected in its place, for the script's next
+/// command to act on.
+#[test]
+fn a_hidden_photo_cannot_be_selected_beside_the_compared_pair() {
+    let mut h = demo([1200.0, 760.0]);
+    let t = Duration::from_secs(10);
+    h.settle(SETTLE);
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(3).map(|p| p.0).collect();
+    let mut run = |command: &str, params: serde_json::Value| h.request("engine.execute", json!({"command": command, "params": params}), t);
+    run("photo.hide", json!({"ids": [ids[2]]}));
+    run("library.select", json!({"ids": ids[..2]}));
+    run("view.compare", json!({}));
+    run("library.select", json!({"ids": [ids[0]]}));
+    let selection = |r: serde_json::Value| r["result"]["selection"].clone();
+    let before = selection(run("library.state", json!({})));
+    assert!(before.to_string().contains(&ids[0].to_string()), "{before}");
+    for select in [json!({"ids": [ids[2]]}), json!({"ids": [ids[0], ids[2]]}), json!({"ids": [ids[2]], "mode": "add"})] {
+        let r = run("library.select", select.clone());
+        assert_eq!(r["ok"], false, "{select}: {r}");
+        assert_eq!(selection(run("library.state", json!({}))), before, "{select}");
+    }
+    run("photo.delete", json!({}));
+    let deleted = ids.iter().map(|id| h.app.session.catalog.photo(lightcraft_catalog::PhotoId(*id)).unwrap().deleted);
+    assert_eq!(deleted.collect::<Vec<_>>(), [true, false, false]);
+}
+
 /// Esc in the search field gives back the search from before the edit, and the filter with it.
 #[test]
 fn escape_in_the_search_field_gives_back_the_search() {

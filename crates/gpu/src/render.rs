@@ -1010,7 +1010,7 @@ pub(crate) async fn render(
         fail(FailKind::Limit, format!("invalid {}×{} source with {} pixels", src.width, src.height, src.data.len()));
         return None;
     }
-    let plan = lightcraft_pipeline::plan(src, info, s, req);
+    let plan = lightcraft_pipeline::plan_shared(src, info, s, req);
     let (w, h) = (plan.w, plan.h);
     // only the masks this output evaluates go into the kernel's Point Color table
     if !crate::mask_points_fit(&plan.settings, lightcraft_pipeline::masks::evaluated(&plan.settings.masks, &plan.frame, w, h)) {
@@ -1062,7 +1062,7 @@ pub(crate) async fn render(
     };
     lap("sample", &mut t, &mut cx);
 
-    // 2. white balance, defringe, spots, noise reduction
+    // 2. white balance, defringe, spots, noise reduction, lens blur, Glow
     let mut colour_noise = cached.as_ref().and_then(|e| e.colour_noise).filter(|(k, _)| *k == plan.noise_key);
     let mut black_noise = cached.as_ref().and_then(|e| e.black_noise).filter(|(k, _)| *k == plan.black_key);
     let lin = match cached.as_ref().and_then(|e| e.lin.clone()).filter(|(k, _)| *k == plan.lin_key) {
@@ -1073,7 +1073,7 @@ pub(crate) async fn render(
             }
             let (_, black) = *black_noise.get_or_insert_with(|| (plan.black_key, lightcraft_pipeline::black_noise(src, info, &plan)));
             let img = linear(&mut cx, &sampled, info, &plan, &mut host, colour_noise.as_ref().map(|c| &c.1), black).await;
-            Arc::new(lens_blurred(&mut cx, img, src, &plan).await)
+            Arc::new(linear_effects(&mut cx, img, src, info, &plan).await)
         }
     };
     lap("wb/nr", &mut t, &mut cx);
@@ -1777,17 +1777,29 @@ async fn linear(
     }
 }
 
-/// `img` ([`linear`]) with the plan's lens blurs.
-async fn lens_blurred(cx: &mut Cx<'_>, img: Buf, src: &Rgb32f, plan: &Plan<'_>) -> Buf {
-    use lightcraft_pipeline::lens_blur;
-    if !lens_blur::renders(&plan.settings, lightcraft_pipeline::masks::max_masks(&plan.frame, plan.w, plan.h)) {
+/// Apply Lens Blur, then run Glow on the CPU before computing the spatial planes.
+async fn linear_effects(cx: &mut Cx<'_>, img: Buf, src: &Rgb32f, info: &SourceInfo, plan: &Plan<'_>) -> Buf {
+    use lightcraft_pipeline::{glow, lens_blur, masks};
+    let s = &plan.settings;
+    let (w, h) = (plan.w, plan.h);
+    let (img, host_blur) = if lens_blur::renders(s, masks::max_masks(&plan.frame, w, h)) {
+        let subject = lens_blur::subject_estimate(src, s, plan.mattes.as_deref());
+        match device_lens_blur(cx, img, plan, subject.as_ref()) {
+            Ok(blurred) => (blurred, None),
+            Err(original) => (original, Some(subject)),
+        }
+    } else {
+        (img, None)
+    };
+    if host_blur.is_none() && !glow::active(s) {
         return img;
     }
-    let subject = lens_blur::subject_estimate(src, &plan.settings, plan.mattes.as_deref());
-    match device_lens_blur(cx, img, plan, subject.as_ref()) {
-        Ok(blurred) => blurred,
-        Err(original) => host_lens_blur(cx, &original, plan, subject.as_ref()).await,
+    let mut host_img = cx.read_rgb(&img, w, h).await;
+    if let Some(subject) = host_blur {
+        lens_blur::apply_with(&mut host_img, s, &plan.frame, plan.px_per_long, plan.mattes.as_deref(), subject.as_ref());
     }
+    lightcraft_pipeline::apply_glow(&mut host_img, src, info, plan);
+    cx.gpu.upload(rgb_words(&host_img))
 }
 
 /// The linear image is private until it enters the cache. A single pass can overwrite it
@@ -1806,14 +1818,6 @@ fn device_lens_blur(cx: &mut Cx<'_>, mut img: Buf, plan: &Plan<'_>, subject: Opt
         lens_blur::blur(cx, &mut img, (plan.w, plan.h, retained), coc, radius, boost, origin)
     });
     if supported { Ok(img) } else { Err(original.unwrap_or(img)) }
-}
-
-async fn host_lens_blur(cx: &mut Cx<'_>, img: &Buf, plan: &Plan<'_>, subject: Option<&SubjectEstimate>) -> Buf {
-    let (w, h) = (plan.w, plan.h);
-    let s = &*plan.settings;
-    let mut host_img = cx.read_rgb(img, w, h).await;
-    lightcraft_pipeline::lens_blur::apply_with(&mut host_img, s, &plan.frame, plan.px_per_long, plan.mattes.as_deref(), subject);
-    cx.gpu.upload(rgb_words(&host_img))
 }
 
 /// Defringe (`optics::defringe`) of the white-balanced image.
