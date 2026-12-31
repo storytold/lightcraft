@@ -105,10 +105,12 @@ Tones are in stops from middle grey before the base curve, as Shadows finds them
    green the lower and is lifted more (near the photo's dark end, where the lift falls again, it is the other way
    round). Highlights keeps its base layer of luminance, and Shadows adds the difference between the two to it. The
    difference comes from V18's 384 px render and is read bilinearly (`FrameLight::mean`), which spares a second base
-   layer at full size.
+   layer at full size. The spots and red-eye corrections of the photo are applied to that render first, as they are to
+   the full one (`retouch`). Otherwise a blue light that a spot has cloned out would leave a darker mark at Shadows +100.
 2. **The photo's light and its ends** (`FrameLight::of`), measured on a render of the same size of the whole photo,
    without its crop, orientation and perspective: a crop keeps the Shadows curve of its photo, as in Lightroom, and what
-   it removes still counts, such as the dark rim of a film scan. `dark` and `top` lie around its 2nd and 99.5th
+   it removes still counts, such as the dark rim of a film scan. So does what a spot removes: retouching a place changes
+   nothing in the rest of the photo. `dark` and `top` lie around its 2nd and 99.5th
    percentile. `light` is the mean of the linear light of all tones more than about 0.25 stops below the bright end. So a
    blown sky or a white backdrop does not count, however large it is, as long as less than about 0.5 % of the photo is
    brighter still. Nothing in this measure is about Shadows, so another slider can follow the same light.
@@ -202,9 +204,12 @@ Positive and negative amounts mirror each other and act linearly.
 | Apple ProRAW on its own profile, which renders in V17's tone chain | as on V49 | as on V49 | no |
 | Apple ProRAW on an imported camera profile, which takes it out of that chain | V50's rule | V50's base curve if the profile has no tone curve | no |
 
-Shadows in a mask is as on V49 on all of them: it keeps the fixed weight of the luminance base layer and adds to what
-global Shadows does. HDR output follows the same table, but only SDR was compared with Lightroom. Offline smart previews
-and the web version leave imported profiles out, so there a photo counts as one without.
+Shadows in a mask keeps the fixed weight of the luminance base layer on all of them. Where V50's rule moves global Shadows
+too, the mask's reads the tone that one left. On V49 the two add up, and with both at +100 some dark tones come out
+lighter than lighter ones. One after the other they keep the order of tones. (What masks add beyond +100, by an Amount
+above 100 or on top of each other, can still swap some, as it can alone.) This was not compared with Lightroom. HDR output
+follows the same table, but only SDR was compared with Lightroom. Offline smart previews and the web version leave
+imported profiles out, so there a photo counts as one without.
 
 ### How V50 was fitted
 

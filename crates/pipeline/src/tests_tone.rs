@@ -184,6 +184,32 @@ fn highlights_down_and_shadows_up_never_swap_tones() {
     assert!(lighter > darker + 1.5, "{darker} {lighter}");
 }
 
+/// Nor do global Shadows and those of a mask, both at +100: the mask's reads the tone that the global one left (review on
+/// #6917). Where they add up, as on V49, they do.
+#[test]
+fn global_shadows_and_those_of_a_mask_never_swap_tones() {
+    use lightcraft_develop::{LocalAdjustments, Mask, MaskComponent, MaskOp, MaskShape};
+    let shape = MaskShape::LuminanceRange { lo: 0.0, hi: 1.0, lo_feather: 0.1, hi_feather: 0.1 };
+    let everywhere = Mask {
+        components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }],
+        adjust: LocalAdjustments { shadows: 100.0, ..Default::default() },
+        ..Default::default()
+    };
+    // ten steps half a stop apart, from `dark` up, beside a sky
+    let swaps = |process: Process, (dark, sky): (f32, f32)| {
+        let src = Rgb32f::from_fn(1100, 64, |x, _| [0.18 * (if x < 1000 { dark + 0.5 * (x / 100) as f32 } else { sky }).exp2(); 3]);
+        let mut s = with_on(process, "light.shadows", 100.0);
+        s.masks.push(everywhere.clone());
+        let img = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(1100, 64)).image;
+        let steps: Vec<f32> = (0..10).map(|i| field(&img, i * 100 + 10)).collect();
+        steps.windows(2).any(|w| w[1] < w[0])
+    };
+    for photo in [(-6.0, 2.4), (-5.0, 1.0)] {
+        assert!(!swaps(Process::V50, photo), "{photo:?}");
+    }
+    assert!(swaps(Process::V49, (-5.0, 1.0)));
+}
+
 /// The mean luma of the 80 columns from `x0` of a 64 px high render (8-bit output is dithered).
 fn field(img: &Rgba8, x0: usize) -> f32 {
     (0..64 * 80).map(|i| luma(img.data[i / 80 * img.width + x0 + i % 80])).sum::<f32>() / (64.0 * 80.0)
@@ -294,6 +320,46 @@ fn a_photo_never_gets_the_shadows_of_another() {
     // the patch lifts the dark around it, by as much as in a photo measured afresh, as a borrowed one always is
     assert!(luma(after.data[0]) > luma(before.data[0]) + 3.0, "{:?} {:?}", before.data[0], after.data[0]);
     assert!(after == render(&*lit, &info, &s, &req).image);
+}
+
+/// Shadows reads the mean of a colour's channels, and none of a colour that the retouching took away (review on #6917): the
+/// place of a blue light that a spot cloned out, and that of a red eye, render as the grey beside them, whether the photo was
+/// measured before with them or not.
+#[test]
+fn what_a_retouch_removed_leaves_no_mark_in_shadows() {
+    use lightcraft_develop::{RedEye, Spot, SpotMode};
+    use lightcraft_geom::Point;
+    let (centre, req) = (Point::new(0.5, 0.625), RenderRequest::fit(384, 384));
+    let spot = Spot {
+        points: vec![centre],
+        size: 0.12,
+        feather: 0.0,
+        source_offset: Some(Point::new(-0.3, 0.0)),
+        mode: SpotMode::Clone,
+        ..Default::default()
+    };
+    let eye = RedEye { center: centre, rx: 0.12, ry: 0.12, darken: 0.0, ..Default::default() };
+    for (colour, spots, red_eye) in [([0.0, 0.0, 0.06], vec![spot], vec![]), ([0.2, 0.02, 0.02], vec![], vec![eye])] {
+        // the colour in dark grey, between a bright sky, middle grey and a rim near black
+        let src = Arc::new(Rgb32f::from_fn(384, 384, |x, y| match (x, y) {
+            (_, 0..96) => [0.72; 3],
+            (_, 368..) => [0.002; 3],
+            (288.., _) => [0.18; 3],
+            _ if (x as f32 - 191.5).hypot(y as f32 - 239.5) < 30.0 => colour,
+            _ => [0.02; 3],
+        }));
+        for shadows in [100.0, -100.0] {
+            let mut s = with_on(Process::V50, "light.shadows", shadows);
+            let before = render(&src, &SourceInfo::default(), &s, &req).image;
+            (s.spots, s.red_eye) = (spots.clone(), red_eye.clone());
+            // (a borrowed source is always measured afresh)
+            for img in [render(&src, &SourceInfo::default(), &s, &req).image, render(&*src, &SourceInfo::default(), &s, &req).image] {
+                let at = |img: &Rgba8, x: usize| (0..256).map(|i| luma(img.data[(232 + i / 16) * 384 + x + i % 16])).sum::<f32>() / 256.0;
+                assert!(img.get(192, 240) != before.get(192, 240), "{colour:?}: the retouching took it away");
+                assert!((at(&img, 184) - at(&img, 40)).abs() < 0.5, "{colour:?}, Shadows {shadows}: {} beside {}", at(&img, 184), at(&img, 40));
+            }
+        }
+    }
 }
 
 #[test]

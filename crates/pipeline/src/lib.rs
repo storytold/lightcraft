@@ -765,9 +765,9 @@ fn plan_with<'a>(source: Src<'_>, info: &SourceInfo, s: &'a DevelopSettings, req
     let mut keep = None;
     let haze = (measure && haze::wanted(s)).then(|| haze::for_frame(source, info, s, &frame));
     // a proxy of one fixed size whatever the output's, so a thumbnail, a preview, a window and an export share the range
-    let range_of = |source, frame: &geometry::Frame, whole, haze| {
+    let measured = |frame| {
         let (pw, ph) = RenderRequest::fit(hs_range::PROXY_EDGE, hs_range::PROXY_EDGE).size(frame);
-        local::frame_range(source, info, s, local::Measured { frame, size: (pw.max(1), ph.max(1)), whole, straight: req.alpha, haze })
+        local::Measured { frame, size: (pw.max(1), ph.max(1)), whole: true, shown: true, straight: req.alpha, haze: None }
     };
     // Shadows follows the light of the whole photo. It is measured on the picture that comes with the source for it, and otherwise
     // on the source. Then one measure is enough when the render shows the whole photo (no crop, or the crop tool).
@@ -775,10 +775,11 @@ fn plan_with<'a>(source: Src<'_>, info: &SourceInfo, s: &'a DevelopSettings, req
     let photo = (measure && hs_range::shadows_relative(s, lr_tone))
         .then(|| geometry::Frame { downscale: frame.downscale, uncropped: frame.uncropped, ..photo_frame(photo_source.image(), info, s) })
         .filter(|photo| info.metering.is_some() || *photo != frame);
-    let mut hs_range =
-        if measure && hs_range::wanted_for_source(s, lr_tone) { range_of(source, &frame, photo.is_none(), haze.as_ref()) } else { None };
+    let mut hs_range = (measure && hs_range::wanted_for_source(s, lr_tone))
+        .then(|| local::Measured { whole: photo.is_none(), haze: haze.as_ref(), ..measured(&frame) })
+        .and_then(|of| local::frame_range(source, info, s, of));
     if let (Some(range), Some(photo)) = (&mut hs_range, &photo)
-        && let Some(light) = range_of(photo_source, photo, true, None)
+        && let Some(light) = local::frame_range(photo_source, info, s, local::Measured { shown: false, ..measured(photo) })
     {
         range.measured_on(&light);
     }
@@ -1032,11 +1033,25 @@ fn lin_cpu_with_alpha(img: &mut Rgb32f, alpha: Option<&mut Plane>, info: &Source
     optics::defringe_for_source(img, s, p.px_per_long / optics::DEFRINGE_REF_LONG, measured);
     // (a plan that keeps signed samples heals them signed at its measured noise at black; without a
     // measurement, as before V19)
+    retouch(img, alpha, info, s, (&p.frame, p.px_per_long), &p.eyes, black.filter(|_| p.signed_nr));
+}
+
+/// The retouching of `img`, a render of a frame at so many pixels per long edge: its spots, then its red `eyes`. The spots
+/// move `alpha` with the colour, and heal samples that were kept signed with their noise at `black`.
+pub(crate) fn retouch(
+    img: &mut Rgb32f,
+    alpha: Option<&mut Plane>,
+    info: &SourceInfo,
+    s: &DevelopSettings,
+    (frame, px_per_long): (&geometry::Frame, f64),
+    eyes: &[redeye::EyeK],
+    black: Option<f32>,
+) {
     // A measured look needs signed healing even without colour NR. With no noise
     // estimate, LogSpace::signed uses its minimum scale.
-    let black = black.filter(|_| p.signed_nr).or(measured.then_some(0.0));
-    spots::apply_with_alpha(img, alpha, &s.spots, &p.frame, p.px_per_long, spots::HealMethod::of(s), black);
-    redeye::apply(img, &p.eyes);
+    let black = black.or(looks::keeps_negatives(info).then_some(0.0));
+    spots::apply_with_alpha(img, alpha, &s.spots, frame, px_per_long, spots::HealMethod::of(s), black);
+    redeye::apply(img, eyes);
 }
 
 /// The picture the AI Defringe model reads ([`lightcraft_denoise::defringe`], docs/ai-defringe.md): `s` rendered for

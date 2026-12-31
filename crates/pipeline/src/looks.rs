@@ -914,7 +914,7 @@ mod tests {
             let s = edit("lc.color", 100.0, dehaze, 100.0);
             let frame = crate::frame_for(&decoded, &info, &s, true);
             {
-                let whole = crate::local::Measured { frame: &frame, size: (96, 64), whole: true, straight: false, haze: None };
+                let whole = crate::local::Measured { frame: &frame, size: (96, 64), whole: true, shown: true, straight: false, haze: None };
                 crate::local::frame_range((&decoded).into(), &info, &s, whole).unwrap().light.unwrap().light
             }
         };
@@ -961,8 +961,17 @@ mod tests {
                 s.wb.tint = 10.0;
             }),
         ];
-        let shadows: (&str, Edit) = ("Shadows +100", |s| s.light.shadows = 100.0);
-        for ((what, edit), photo) in edits.into_iter().map(|e| (e, &small)).chain([(shadows, &night)]) {
+        let shadows: [(&str, Edit); 2] = [
+            ("Shadows +100", |s| s.light.shadows = 100.0),
+            ("Shadows +100 where a spot cloned out a part of the blue light", |s| {
+                s.light.shadows = 100.0;
+                let (points, source_offset) = (vec![lightcraft_geom::Point::new(0.36, 0.625)], Some(lightcraft_geom::Point::new(-0.2, 0.0)));
+                let mode = lightcraft_develop::SpotMode::Clone;
+                // (without a feather: colours mixed before they are completed differ from those mixed after)
+                s.spots.push(lightcraft_develop::Spot { mode, points, size: 0.07, feather: 0.0, source_offset, ..Default::default() });
+            }),
+        ];
+        for ((what, edit), photo) in edits.into_iter().map(|e| (e, &small)).chain(shadows.map(|e| (e, &night))) {
             let (decoded, plain, plain_info, look_info) = photo;
             let (mut start, mut zero) = (bare("lc.color", 100.0), bare("look:test/start", 0.0));
             edit(&mut start);

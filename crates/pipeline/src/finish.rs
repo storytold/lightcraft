@@ -2093,8 +2093,12 @@ fn local_tone_delta(
             None => highlight_delta(highlights, base),
         };
         delta += match &range.shadows {
-            // global Shadows only: Shadows in masks keeps the fixed weight
-            Some(r) => r.shadows(fp.sh, levels.shadows + delta) + shadow_delta(l_sh, base),
+            // Shadows in masks keeps the fixed weight, of the tone that the global one left: the plain sum of both could swap two
+            // tones (review on #6917)
+            Some(r) => {
+                let global = r.shadows(fp.sh, levels.shadows + delta);
+                global + shadow_delta(l_sh, base + global)
+            }
             None => shadow_delta(fp.sh + l_sh, base),
         };
     }

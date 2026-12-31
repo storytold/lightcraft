@@ -1481,12 +1481,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         } else {
             delta += hh * 1.7 * sstep(-1.0, 2.8, base);
         }
-        // from V50 global Shadows follows the frame, on the tone Highlights left; Shadows in masks keeps the fixed weight
+        // from V50 global Shadows follows the frame, on the tone Highlights left; Shadows in masks keeps the fixed weight, of the
+        // tone that the global one left
         let sh_range = pu(F_SH_RANGE) != 0u;
+        var global_sh = 0.0;
         if (sh_range) {
-            delta += hs_range_shadows(pf(F_SH), base + shadow_mean(x, y) + delta);
+            global_sh = hs_range_shadows(pf(F_SH), base + shadow_mean(x, y) + delta);
+            delta += global_sh;
         }
-        let ws = 1.0 - sstep(-4.8, 0.3, base);
+        let ws = 1.0 - sstep(-4.8, 0.3, base + global_sh);
         delta += select(ss, lt[5], sh_range) * 1.7 * ws * sqrt(ws);
     }
     if (lt[6] != 0.0) {

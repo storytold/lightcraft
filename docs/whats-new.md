@@ -282,9 +282,10 @@
   moved the same tones by the same amount on every photo. The very darkest tones are lifted less than those just above them.
 - Raws with a camera profile that has no tone curve of its own, such as Adobe Standard, keep detail in their darkest
   tones, which used to turn black.
-- Shadows in masks is unchanged, and so is Shadows on Apple ProRAW without an imported camera profile. New photos (and
-  Reset) get this; photos already in your library keep their look, edited or not, until Photo ▸ Update to Current
-  Process. See [Shadows relative to the photo's light](hs-range.md#shadows-process-v50).
+- Shadows in masks keeps its strength. With global Shadows moved too it builds on the tones that one leaves, so that both at
+  +100 no longer make dark tones lighter than lighter ones. Shadows on Apple ProRAW without an imported camera profile is
+  unchanged. New photos (and Reset) get this; photos already in your library keep their look, edited or not, until
+  Photo ▸ Update to Current Process. See [Shadows relative to the photo's light](hs-range.md#shadows-process-v50).
 - Smart Previews now keep what Shadows needs to act the same while the original is offline. Those of raws, and of other
   photos that are not JPEGs, are rebuilt when the library is opened with the originals online; for one that was offline
   then, run Build Smart Previews once it is back.
