@@ -7,12 +7,16 @@
 //! (`ui.menu.tree`). Items are a command id plus parameters, run through [`run_item`] so they
 //! behave exactly like their keyboard shortcuts.
 
+use craft::theme::TypeRole;
 use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::LightcraftApp;
 use crate::menus::MenuEntry;
+use crate::panels::trash_files;
 use crate::state::{Dialog, RightPanel, ViewMode};
+
+mod album_destinations;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -31,6 +35,9 @@ pub enum MenuNode {
     },
     Separator,
     Submenu {
+        /// A stable identity for a user-named submenu. Its label is data, not a translation key.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
         label: String,
         children: Vec<MenuNode>,
     },
@@ -43,6 +50,15 @@ impl MenuNode {
     }
 }
 
+/// User-named submenus keep their names in every UI language, including native menus.
+pub fn display_submenu_label<'a>(id: Option<&str>, label: &'a str) -> &'a str {
+    if id.and_then(|id| id.strip_prefix("albumFolder:")).is_some_and(|id| id.parse::<u64>().is_ok() && id.bytes().all(|b| b.is_ascii_digit())) {
+        label
+    } else {
+        crate::i18n::tr(label)
+    }
+}
+
 /// User-defined names in parameterized menus are data, not message keys.
 pub fn display_item_label<'a>(id: &str, params: &Value, label: &'a str) -> &'a str {
     if matches!(id, "metadata.applyPreset" | "album.addPhotos" | "label.applySet")
@@ -52,7 +68,7 @@ pub fn display_item_label<'a>(id: &str, params: &Value, label: &'a str) -> &'a s
     {
         label
     } else {
-        crate::i18n::tr(label)
+        crate::i18n::command_label(id, label)
     }
 }
 
@@ -89,32 +105,56 @@ pub fn native_item_presentation<'a>(
 /// a direct grid binding to a borrowed cycle hint must rebuild native handles and republish
 /// their owned shortcuts even when the visible menu model is identical.
 pub fn native_menu_structure(bar: &[(String, Vec<MenuNode>)], keymap: &crate::shortcuts::Keymap) -> String {
-    /// Add stable identities and effective native keys; live checked values stay outside the cache key.
+    /// Prefix variable-sized fields with their byte length or element count.
+    fn size(out: &mut String, value: usize) {
+        out.push_str(&value.to_string());
+        out.push(':');
+    }
+    /// User text may contain any structural marker, so delimiters alone cannot frame it.
+    fn text(out: &mut String, value: &str) {
+        size(out, value.len());
+        out.push_str(value);
+    }
+    /// Preserve the distinction between an absent value and an explicitly empty value.
+    fn optional_text(out: &mut String, value: Option<&str>) {
+        match value {
+            Some(value) => {
+                out.push('1');
+                text(out, value);
+            }
+            None => out.push('0'),
+        }
+    }
+    /// Add stable identities and effective native keys. The native host syncs live item labels,
+    /// enabled state and checked values in place, so those do not trigger a rebuild.
     fn walk(n: &[MenuNode], out: &mut String, keymap: &crate::shortcuts::Keymap) {
+        size(out, n.len());
         for x in n {
             match x {
                 MenuNode::Item { id, params, label, checked, shortcut, .. } => {
-                    out.push_str(&MenuNode::key(id, params));
+                    out.push('i');
+                    text(out, id);
+                    text(out, &params.to_string());
                     out.push(if checked.is_some() { 'c' } else { 'i' });
-                    out.push_str(shortcut.as_deref().unwrap_or(""));
+                    optional_text(out, shortcut.as_deref());
                     // A key can change owners while both visible hints stay identical.
-                    out.push('|');
-                    out.push_str(native_item_presentation(keymap, id, params, label, shortcut.as_deref()).1.unwrap_or(""));
+                    optional_text(out, native_item_presentation(keymap, id, params, label, shortcut.as_deref()).1);
                 }
                 MenuNode::Separator => out.push('-'),
-                MenuNode::Submenu { label, children } => {
-                    out.push('[');
-                    out.push_str(label);
+                MenuNode::Submenu { id, label, children } => {
+                    out.push('s');
+                    optional_text(out, id.as_deref());
+                    text(out, label);
                     walk(children, out, keymap);
-                    out.push(']');
                 }
             }
-            out.push(';');
         }
     }
-    let mut s = format!("{};", crate::i18n::language().code());
+    let mut s = String::new();
+    text(&mut s, crate::i18n::language().code());
+    size(&mut s, bar.len());
     for (t, items) in bar {
-        s.push_str(t);
+        text(&mut s, t);
         walk(items, &mut s, keymap);
     }
     s
@@ -133,6 +173,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "file.addPhotos",
             "file.addFolder",
             "@Import from Device",
+            "file.importImmich",
             "file.importLightroom",
             "---",
             "app.newLibrary",
@@ -141,6 +182,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "file.backupLibrary",
             "file.restoreLibrary",
             "file.findMissing",
+            "file.findMissingOnOtherDrives",
             "library.compact",
             "---",
             "dialog.newAlbum",
@@ -154,6 +196,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "file.exportKeywords",
             "---",
             "dialog.export",
+            "app.copyPhoto",
             "app.exportPrevious",
             "@Export with Preset",
             "---",
@@ -228,8 +271,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "@Tool Overlay",
             "@Crop Overlay",
             "---",
-            "compare.swap",
-            "compare.makeSelect",
+            "@Compare Options",
             "---",
             "view.fullScreenPreview",
             "view.lightsOut",
@@ -243,7 +285,6 @@ const LAYOUT: &[(&str, &[&str])] = &[
         "Photo",
         &[
             "@Edit In",
-            "---",
             "@Add to Album",
             "photo.addToLibrary",
             "---",
@@ -267,6 +308,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "photo.convertToDng",
             "---",
             "develop.auto",
+            "develop.autoFix",
             "develop.treatment",
             "photo.convertNegative",
             "develop.reset",
@@ -275,7 +317,6 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "dialog.createPreset",
             "---",
             "@Metadata",
-            "---",
             "app.showInFinder",
             "app.showInFolders",
             "photo.showInMap",
@@ -289,6 +330,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "photo.restore",
             "photo.deletePermanently",
             "library.emptyRecentlyDeleted",
+            "dialog.trashFiles",
         ],
     ),
     (
@@ -333,6 +375,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
         &[
             "app.discord",
             "app.feedback",
+            "app.reportBug",
             "---",
             "app.website",
             "app.github",
@@ -356,6 +399,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
 /// items [`expanded`] builds. A submenu without a row here lists those first, then its entries.
 const SUBMENUS: &[(&str, &str, &[&str])] = &[
     ("View", "Sort", &["*", "---", "library.refresh", "library.holdView"]),
+    ("View", "Appearance", &["*", "---", "@Loupe Background"]),
     ("View", "Loupe Overlay", &["view.infoOverlay", "view.viewOptions", "view.focusPoint", "view.zoomToFocus", "view.faceBoxes", "---", "*"]),
     (
         "View",
@@ -373,7 +417,7 @@ const SUBMENUS: &[(&str, &str, &[&str])] = &[
             "beforeAfter.resetBefore",
         ],
     ),
-    ("View", "Mask Overlay", &["view.maskOverlay", "view.maskOverlayAll", "view.maskPins", "---", "*"]),
+    ("View", "Mask Overlay", &["view.maskEffects", "---", "view.maskOverlay", "view.maskOverlayAll", "view.maskPins", "---", "*"]),
     (
         "Photo",
         "Metadata",
@@ -392,6 +436,7 @@ const SUBMENUS: &[(&str, &str, &[&str])] = &[
             "map.copyCoordinates",
             "map.pasteCoordinates",
             "metadata.reverseGeocode",
+            "metadata.fillLocations",
             "metadata.downloadPlaceNames",
             "---",
             "faces.detect",
@@ -415,6 +460,9 @@ const HIDDEN: &[&str] = &[
     "photo.clearLabel",
     "library.sort",
     "library.shuffle",
+    // View ▸ Sort: built by hand there, after Custom Order
+    "album.moveEarlier",
+    "album.moveLater",
     "album.addPhotos",
     "album.create",
     "library.import",
@@ -453,11 +501,13 @@ fn host_supports(app: &LightcraftApp, id: &str) -> bool {
         "file.backupLibrary" => app.services.backup_library.is_some(),
         "file.restoreLibrary" => app.services.restore_library.is_some(),
         "photo.restore" | "photo.deletePermanently" => selection_deleted(app),
-        "photo.delete" => !selection_deleted(app),
+        "photo.delete" => trash_files::local_delete(app) || !selection_deleted(app),
         // only in an album that holds its photos (not a smart one)
         "album.removePhotos" => in_normal_album(app) && !selection_deleted(app),
         // only where the trash is on screen
         "library.emptyRecentlyDeleted" => app.session.source == lightcraft_engine::LibrarySource::RecentlyDeleted,
+        // (not where there is no Trash to move files to: Windows and the browser)
+        "dialog.trashFiles" => trash_files::available() && !trash_files::in_local_folder(app),
         _ => true,
     }
 }
@@ -496,9 +546,10 @@ fn map_menu(app: &LightcraftApp) -> Vec<MenuNode> {
         entry("map.showPins", "Map Pins", Some("H"), in_map),
         entry("map.lockMarkers", "Lock Markers", Some("Cmd+K"), in_map),
         item("map.filterBar", Value::Null, "Location Filter Bar", Some("\\"), in_map, Some(u.map.show_filter_bar)),
-        MenuNode::Submenu { label: "Location Filter".into(), children: filter },
+        MenuNode::Submenu { id: None, label: "Location Filter".into(), children: filter },
         MenuNode::Separator,
         MenuNode::Submenu {
+            id: None,
             label: "Saved Locations".into(),
             children: vec![
                 entry("map.location.new", "New Location…", None, in_map),
@@ -506,6 +557,7 @@ fn map_menu(app: &LightcraftApp) -> Vec<MenuNode> {
             ],
         },
         MenuNode::Submenu {
+            id: None,
             label: "Tracklog".into(),
             children: vec![
                 entry("map.loadTrackLog", "Load Tracklog…", None, true),
@@ -536,6 +588,7 @@ pub fn checked(app: &LightcraftApp, id: &str) -> Option<bool> {
         "view.squareGrid" => Some(u.view == ViewMode::SquareGrid),
         "view.detail" => Some(u.view == ViewMode::Detail),
         "view.compare" => Some(u.view == ViewMode::Compare),
+        "compare.topBottom" => Some(u.compare_top_bottom),
         "view.survey" => Some(u.view == ViewMode::Survey),
         "view.people" => Some(u.view == ViewMode::People),
         "view.map" | "panel.map" => Some(u.view == ViewMode::Map),
@@ -557,17 +610,22 @@ pub fn checked(app: &LightcraftApp, id: &str) -> Option<bool> {
         "view.histogram" => Some(u.histogram),
         "view.pixelValues" => Some(u.pixel_values),
         c if crate::panels::scopes::command_checked(u, c).is_some() => crate::panels::scopes::command_checked(u, c),
-        "view.clipping" => Some(u.show_clipping),
+        "view.clipping" => Some(u.show_clipping.any()),
+        "view.compositionGrid" => Some(u.composition_grid),
         "view.visualizeHdr" => Some(u.hdr_visualize),
         "view.softProof" => Some(u.soft_proof),
         "view.maskOverlay" => Some(u.mask_overlay),
+        "view.maskEffects" => Some(!app.mask_effects_hidden()),
         "view.maskOverlayAll" => Some(u.mask_overlay_all),
         "view.maskPins" => Some(u.mask_pins),
         "view.showOriginal" => Some(u.before_after == crate::state::BeforeAfter::Original),
         "view.beforeAfter" => Some(u.before_after == crate::state::BeforeAfter::SideBySide),
         "view.beforeAfterSplit" => Some(u.before_after == crate::state::BeforeAfter::Split),
+        "view.beforeAfterTopBottom" => Some(u.before_after == crate::state::BeforeAfter::TopBottom),
+        "view.beforeAfterSplitTopBottom" => Some(u.before_after == crate::state::BeforeAfter::SplitTopBottom),
         "view.autoAdvance" => Some(u.auto_advance),
         "view.filterBar" => Some(u.filter_bar),
+        "view.timeline" => Some(u.filter_bar && u.timeline.is_some()),
         "library.toggleFilters" => Some(!app.session.filters_off()),
         "view.soloSections" => Some(u.single_panel),
         "view.navigator" => Some(u.navigator),
@@ -575,7 +633,8 @@ pub fn checked(app: &LightcraftApp, id: &str) -> Option<bool> {
         "library.holdView" => Some(app.session.hold_view),
         "view.fullScreenPreview" => Some(u.fullscreen),
         "view.lightsOut" => Some(u.lights_out != crate::state::LightsOut::On),
-        "view.enterFullScreen" => Some(app.window_is_fullscreen),
+        // macOS says it in the label instead (`live_label`), as AppKit's own row does
+        "view.enterFullScreen" => (!cfg!(target_os = "macos")).then_some(app.window_is_fullscreen),
         "panel.edit" => panel(RightPanel::Edit),
         "panel.profiles" => panel(RightPanel::Profiles),
         "panel.crop" => panel(RightPanel::Crop),
@@ -594,34 +653,45 @@ pub fn checked(app: &LightcraftApp, id: &str) -> Option<bool> {
     }
 }
 
+/// The macOS window full-screen row's label while the window is full screen: a message key that
+/// [`live_label`] returns untranslated, like the row's own label, and [`display_item_label`]
+/// translates. No `tr("…")` literal names it, so the translation-gaps report lists it from here.
+pub(crate) const EXIT_FULL_SCREEN: &str = "Exit Full Screen";
+
 /// Labels that follow the state ("Undo Exposure", "Delete 3 Photos").
 fn live_label(app: &LightcraftApp, id: &str, label: &str) -> String {
     let n = app.session.selection.ids.len();
     match id {
-        "edit.undo" => {
-            app.session.undo.last().map(|e| crate::i18n::tr_format!("Undo {}", crate::i18n::tr(&e.label))).unwrap_or_else(|| "Undo".into())
-        }
-        "edit.redo" => {
-            app.session.redo.last().map(|e| crate::i18n::tr_format!("Redo {}", crate::i18n::tr(&e.label))).unwrap_or_else(|| "Redo".into())
-        }
+        "edit.undo" => app
+            .session
+            .undo
+            .last()
+            .map(|e| crate::i18n::tr_format!("Undo {}", crate::i18n::tr(crate::undo_label_text(&e.label))))
+            .unwrap_or_else(|| "Undo".into()),
+        "edit.redo" => app
+            .session
+            .redo
+            .last()
+            .map(|e| crate::i18n::tr_format!("Redo {}", crate::i18n::tr(crate::undo_label_text(&e.label))))
+            .unwrap_or_else(|| "Redo".into()),
+        "photo.delete" if trash_files::local_delete(app) => trash_files::MENU_LABEL.into(),
         "photo.delete" if n > 1 => crate::i18n::tr_format!("Delete {n} Photos", n = n),
         "photo.virtualCopy" if n > 1 => crate::i18n::tr_format!("Create {n} Virtual Copies", n = n),
         "dialog.rename" if n > 1 => crate::i18n::tr_format!("Rename {n} Photos…", n = n),
         "app.showInFinder" => crate::i18n::tr(crate::menus::reveal_label()).to_string(),
+        "view.enterFullScreen" if cfg!(target_os = "macos") && app.window_is_fullscreen => EXIT_FULL_SCREEN.into(),
         _ => label.to_string(),
     }
 }
 
 /// The parameterized submenus.
-/// The params of Build Standard-Sized Previews: automatic builds as big as the loupe on this screen shows photos
-/// (the engine's standard size, once a loupe has been drawn); before that, in a fresh session, the standard
-/// 2560 px, not the engine's 2048 px minimum, so a typical fit view needn't render again; a chosen limit is used as is.
+/// The params of Build Standard-Sized Previews: automatic builds at the standard 2560 px (not the engine's
+/// 2048 px minimum, so a typical fit view needn't render again), or as big as the loupe on this screen shows
+/// photos when that is more; a chosen limit is used as is. The background preparation builds at least at the same
+/// size ([`crate::state::AppSettings::standard_build_edge`], on Automatic rounded up to the next 512 px step so a
+/// resize finds its previews), so this build skips what it made (#3947).
 pub(crate) fn standard_build_params(settings: &crate::state::AppSettings, loupe_edge: usize) -> Value {
-    match settings.preview_limit {
-        0 if loupe_edge == 0 => json!({"size": "standard", "edge": settings.standard_preview_edge()}),
-        0 => json!({"size": "standard"}),
-        edge => json!({"size": "standard", "edge": edge}),
-    }
+    json!({"size": "standard", "edge": settings.standard_build_edge(loupe_edge)})
 }
 
 pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>> {
@@ -684,8 +754,8 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
         "Set Rating" => (0..=5u8)
             .map(|r| {
                 let label = if r == 0 { "None".to_string() } else { "★".repeat(r as usize) };
-                let sc = ["0", "1", "2", "3", "4", "5"][r as usize];
-                item("photo.rate", json!({"rating": r}), label, Some(sc), has, Some(active.as_ref().is_some_and(|p| p.rating == r)))
+                let sc = crate::shortcuts::shortcut_of(&app.ui.settings.keymap, &format!("photo.rate{r}"));
+                item("photo.rate", json!({"rating": r}), label, sc, has, Some(active.as_ref().is_some_and(|p| p.rating == r)))
             })
             .collect(),
         "Set Flag" => [
@@ -701,8 +771,9 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
         "Set Color Label" => {
             let mut v: Vec<MenuNode> = lightcraft_catalog::ColorLabel::ALL
                 .iter()
-                .zip([Some("6"), Some("7"), Some("8"), Some("9"), None])
-                .map(|(l, sc)| {
+                .zip([Some("photo.labelRed"), Some("photo.labelYellow"), Some("photo.labelGreen"), Some("photo.labelBlue"), None])
+                .map(|(l, key)| {
+                    let sc = key.and_then(|id| crate::shortcuts::shortcut_of(&app.ui.settings.keymap, id));
                     let name = format!("{l:?}");
                     let label = match app.session.catalog.custom_label_name(*l) {
                         Some(custom) => format!("{custom} ({})", crate::i18n::tr(&name)),
@@ -776,6 +847,7 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
             }
             v
         }
+        "Loupe Background" => loupe_background_items(app.ui.settings.loupe_background),
         "Loupe Overlay" => {
             // Lightroom Classic's View ▸ Loupe Overlay ▸ Layout Image: choose the graphic, show it,
             // and how opaque it is and how dark the photo is outside it
@@ -825,7 +897,8 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
             ));
             v.push(MenuNode::Separator);
             let colors = crate::panels::masking::OVERLAY_COLORS.into_iter().zip(crate::panels::masking::OVERLAY_COLOR_NAMES);
-            v.extend(colors.map(|(c, name)| {
+            let custom = app.ui.overlay_custom_color().map(|c| (c, "Custom"));
+            v.extend(colors.chain(custom).map(|(c, name)| {
                 let hex = format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]);
                 item("view.maskOverlayColor", json!({"color": hex}), name, None, true, Some(app.ui.mask_overlay_color == c))
             }));
@@ -858,19 +931,36 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
             .collect(),
         "Sort" => {
             use lightcraft_catalog::SortKey::*;
-            let cur = app.session.sort;
-            let mut v: Vec<MenuNode> = [
-                ("Capture Date", CaptureDate, "captureDate"),
-                ("Import Date", ImportDate, "importDate"),
-                ("Modified Date", EditDate, "editDate"),
-                ("File Name", FileName, "fileName"),
-                ("Rating", Rating, "rating"),
-                ("File Size", FileSize, "fileSize"),
-                ("Random", Random, "random"),
-            ]
-            .into_iter()
-            .map(|(label, key, k)| item("library.sort", json!({"key": k}), label, None, true, Some(cur.key == key)))
-            .collect();
+            let cur = app.session.view_sort();
+            // Custom Order outside a regular album sorts by capture date (`SortKey::Custom`): that row shows as on
+            let in_album = crate::panels::grid::custom_order_album(app).is_some();
+            let shown_key = cur.key;
+            // only Recently Deleted has deletion dates to sort by
+            let by_deletion =
+                (app.session.source == lightcraft_engine::LibrarySource::RecentlyDeleted).then_some(("Date Deleted", DeleteDate, "deleteDate"));
+            let mut v: Vec<MenuNode> = by_deletion
+                .into_iter()
+                .chain([
+                    ("Capture Date", CaptureDate, "captureDate"),
+                    ("Import Date", ImportDate, "importDate"),
+                    ("Modified Date", EditDate, "editDate"),
+                    ("File Name", FileName, "fileName"),
+                    ("Rating", Rating, "rating"),
+                    ("Flag", Flag, "flag"),
+                    ("File Size", FileSize, "fileSize"),
+                    ("Random", Random, "random"),
+                ])
+                .map(|(label, key, k)| item("library.sort", json!({"key": k}), label, None, true, Some(shown_key == key)))
+                .collect();
+            v.push(item("library.sort", json!({"key": "custom"}), "Custom Order", None, in_album, Some(shown_key == Custom)));
+            // the drag's keyboard alternative: the selection one place earlier or later in the album's order
+            // as the commands' own check (`in_custom_album`): an album shown and photos selected
+            let sel = &app.session.selection;
+            let can_move = in_album && !(sel.ids.is_empty() && sel.active.is_none());
+            let keymap = &app.ui.settings.keymap;
+            for (id, label) in [("album.moveEarlier", "Move Earlier in Album"), ("album.moveLater", "Move Later in Album")] {
+                v.push(item(id, json!({}), label, crate::shortcuts::shortcut_of(keymap, id), can_move, None));
+            }
             v.push(item("library.shuffle", json!({}), "Reshuffle", None, cur.key == Random, None));
             v.push(MenuNode::Separator);
             // a shuffle has no direction worth choosing
@@ -906,18 +996,18 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
             let can = crate::panels::settings::can_switch_library(app).is_ok();
             let open = app.session.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone());
             let recent = &app.ui.settings.recent_libraries;
-            let label = |r: &str| {
-                let d = std::path::Path::new(r);
-                format!("{} — {}", crate::panels::settings::library_name(d), d.parent().map(|p| p.display().to_string()).unwrap_or_default())
-            };
+            // names, and folders only where two share a name (issue #4000)
+            let home = lightcraft_engine::library::home_folder().map(|h| h.to_string_lossy().into_owned());
+            let labels = crate::panels::settings::recent_library_labels(recent, home.as_deref());
             let mut v: Vec<MenuNode> = recent
                 .iter()
-                .map(|r| {
+                .zip(&labels)
+                .map(|(r, label)| {
                     let d = std::path::Path::new(r);
                     // a library a check found missing (moved, drive disconnected) is greyed out; the
                     // check runs on a worker (`RecentChecks`), never here: the menu is rebuilt every frame
                     let gone = app.recent_checks.exists(r) == Some(false);
-                    item("app.openLibrary", json!({"path": r}), label(r), None, can && !gone, Some(open.as_deref() == Some(d)))
+                    item("app.openLibrary", json!({"path": r}), label.clone(), None, can && !gone, Some(open.as_deref() == Some(d)))
                 })
                 .collect();
             if v.is_empty() {
@@ -925,8 +1015,9 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
             } else {
                 v.push(MenuNode::Separator);
                 // one entry at a time, missing ones too: only the list forgets it (issue #1290)
-                let forget = recent.iter().map(|r| item("app.recentLibraries", json!({"remove": r}), label(r), None, true, None)).collect();
-                v.push(MenuNode::Submenu { label: "Remove from List".into(), children: forget });
+                let forget =
+                    recent.iter().zip(labels).map(|(r, label)| item("app.recentLibraries", json!({"remove": r}), label, None, true, None)).collect();
+                v.push(MenuNode::Submenu { id: None, label: "Remove from List".into(), children: forget });
                 v.push(item("app.clearRecentLibraries", Value::Null, "Clear Recent Libraries", None, true, None));
             }
             v
@@ -936,7 +1027,10 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
             if devices.is_empty() {
                 vec![item("file.addFromDevice", Value::Null, "No Camera or Card Found", None, false, None)]
             } else {
-                devices.into_iter().map(|d| item("file.addFromDevice", json!({"path": d.path}), format!("{}…", d.name), None, true, None)).collect()
+                devices
+                    .into_iter()
+                    .map(|d| item("file.addFromDevice", crate::camera_import::device_params(&d), format!("{}…", d.name), None, true, None))
+                    .collect()
             }
         }
         "Metadata Preset" => {
@@ -1005,17 +1099,16 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
             v
         }
         "Add to Album" => {
-            let targets = app.session.selected();
+            let targets = app.session.selected_with_stacks();
             let sel = !targets.is_empty();
             // albums hold library photos (issue #684): a Local-only selection finds them off, and Add to My
             // Photos is the Photo menu's own item right below this submenu (not repeated in it: one command,
             // one row)
             let local_only = crate::panels::grid::local_only(app, &targets);
             let mut v: Vec<MenuNode> = vec![];
-            let mut albums: Vec<_> = app.session.catalog.albums().filter(|a| !a.folder && !a.is_smart()).map(|a| (a.name.clone(), a.id.0)).collect();
-            albums.sort_by_key(|(n, _)| n.to_lowercase());
+            let albums = album_destinations::nodes(&app.session.catalog, sel && !local_only);
             let any = !albums.is_empty();
-            v.extend(albums.into_iter().map(|(name, id)| item("album.addPhotos", json!({"id": id}), name, None, sel && !local_only, None)));
+            v.extend(albums);
             if any {
                 v.push(MenuNode::Separator);
             }
@@ -1042,7 +1135,8 @@ fn node(app: &LightcraftApp, e: &MenuEntry) -> MenuNode {
         _ if shortcut.is_some_and(|sc| crate::shortcuts::map_view_takes(app, &e.id, sc)) => None,
         _ => shortcut,
     };
-    item(&e.id, Value::Null, live_label(app, &e.id, &e.label), shortcut, e.enabled, checked(app, &e.id))
+    let enabled = if e.id == "photo.delete" && trash_files::local_delete(app) { trash_files::local_delete_enabled(app) } else { e.enabled };
+    item(&e.id, Value::Null, live_label(app, &e.id, &e.label), shortcut, enabled, checked(app, &e.id))
 }
 
 /// Drop leading, trailing and doubled separators (also inside submenus) and empty submenus.
@@ -1050,12 +1144,12 @@ fn tidy(v: Vec<MenuNode>) -> Vec<MenuNode> {
     let mut out: Vec<MenuNode> = Vec::with_capacity(v.len());
     for n in v {
         let n = match n {
-            MenuNode::Submenu { label, children } => {
+            MenuNode::Submenu { id, label, children } => {
                 let children = tidy(children);
                 if children.is_empty() {
                     continue;
                 }
-                MenuNode::Submenu { label, children }
+                MenuNode::Submenu { id, label, children }
             }
             n => n,
         };
@@ -1088,7 +1182,7 @@ fn submenu_items(app: &LightcraftApp, entries: &[MenuEntry], used: &mut [bool], 
         } else if let Some(nested) = slot.strip_prefix('@') {
             if depth < MAX_SUBMENU_DEPTH {
                 let items = submenu_items(app, entries, used, title, nested, depth + 1);
-                children.push(MenuNode::Submenu { label: nested.to_string(), children: items });
+                children.push(MenuNode::Submenu { id: None, label: nested.to_string(), children: items });
             }
         } else if let Some(i) = entries.iter().position(|e| e.id == *slot && here(e)) {
             if let Some(u) = used.get_mut(i) {
@@ -1131,7 +1225,7 @@ pub fn menu_bar(app: &LightcraftApp) -> Vec<(String, Vec<MenuNode>)> {
                 items.push(MenuNode::Separator);
             } else if let Some(name) = slot.strip_prefix('@') {
                 let children = submenu_items(app, &entries, &mut used, title, name, 1);
-                items.push(MenuNode::Submenu { label: name.to_string(), children });
+                items.push(MenuNode::Submenu { id: None, label: name.to_string(), children });
             } else if let Some(i) = entries.iter().position(|e| e.id == *slot && e.menu.first().map(String::as_str) == Some(title)) {
                 used[i] = true;
                 if LAST.contains(slot) { last.push(node(app, &entries[i])) } else { items.push(node(app, &entries[i])) }
@@ -1153,7 +1247,7 @@ pub fn menu_bar(app: &LightcraftApp) -> Vec<(String, Vec<MenuNode>)> {
         }
         for name in extra_subs {
             let children = submenu_items(app, &entries, &mut used, title, &name, 1);
-            items.push(MenuNode::Submenu { label: name, children });
+            items.push(MenuNode::Submenu { id: None, label: name, children });
         }
         if !last.is_empty() {
             items.push(MenuNode::Separator);
@@ -1184,8 +1278,17 @@ pub fn run_item(app: &mut LightcraftApp, id: &str, params: Value) -> Result<Valu
     if culling_cmd {
         crate::panels::compare::target_active(app, &mut params);
     }
-    if id == "photo.delete" && crate::menus::confirm_delete(app) {
-        return Ok(Value::Null);
+    if id == "photo.delete" {
+        if trash_files::local_delete(app) {
+            return trash_files::open_local(app, &params);
+        }
+        if crate::menus::confirm_delete(app) {
+            return Ok(Value::Null);
+        }
+    }
+    // Open Recent Library: the window says which library is opening before it does (#2718)
+    if let Some(r) = crate::library_open::later(app, id, &params) {
+        return r;
     }
     // Empty Recently Deleted always asks: the photos leave the library and their files stay on disk
     if id == "library.emptyRecentlyDeleted" {
@@ -1223,7 +1326,8 @@ pub enum NativeCommand {
     Run,
     /// Quit stays available: the host still runs the existing tasks/unsaved-changes confirmation.
     Quit,
-    /// A quit/settings notice or the blocking library window owns input: drop the command.
+    /// A quit/settings notice, the blocking library window or a library waiting to open owns
+    /// input: drop the command.
     Blocked,
 }
 
@@ -1238,10 +1342,28 @@ pub fn native_command_policy(app: &LightcraftApp, id: &str) -> NativeCommand {
     if id == "app.quit" {
         return NativeCommand::Quit;
     }
-    if crate::panels::notices::blocks_input(app) || crate::panels::library_problem::blocks_dialog_input(app) {
+    if crate::panels::notices::blocks_input(app) || crate::panels::library_problem::blocks_dialog_input(app) || crate::library_open::blocks_input(app)
+    {
         return NativeCommand::Blocked;
     }
     NativeCommand::Run
+}
+
+/// Menu commands that can refuse after the click (no folder to export to, unsaved changes before a
+/// restore, a photo that can't be copied, a Locate Missing File… while another photo's file dialog is open): their
+/// refusal is shown instead of doing nothing.
+fn says_why_it_refused(app: &LightcraftApp, id: &str) -> bool {
+    matches!(
+        id,
+        "app.export"
+            | "app.exportPrevious"
+            | "app.copyPhoto"
+            | "photo.locate"
+            | "file.backupLibrary"
+            | "file.restoreLibrary"
+            | "dialog.trashFiles"
+            | "photo.restore"
+    ) || id == "photo.delete" && trash_files::local_delete(app)
 }
 
 /// Run one command resolved from a native menu event under [`native_command_policy`].
@@ -1253,7 +1375,11 @@ pub fn run_native_command(app: &mut LightcraftApp, id: &str, params: Value) -> N
     let policy = native_command_policy(app, id);
     match policy {
         NativeCommand::Run => {
-            let _ = run_item(app, id, params);
+            if let Err(e) = run_item(app, id, params)
+                && says_why_it_refused(app, id)
+            {
+                app.toast_error_now(e);
+            }
         }
         NativeCommand::Blocked => log::debug!("native menu: {id} is blocked while another window owns input"),
         NativeCommand::Quit => {}
@@ -1303,7 +1429,12 @@ const MENU_MIN: f32 = 48.0;
 /// Width of the in-window menu bar's titles.
 pub fn bar_width(ui: &egui::Ui) -> f32 {
     let t = crate::theme::Tokens::get(ui.ctx());
-    MENUS.iter().map(|m| ui.painter().layout_no_wrap(crate::i18n::tr(m).to_string(), t.font(13.0), t.text).size().x + TITLE_GAP).sum::<f32>()
+    MENUS
+        .iter()
+        .map(|m| {
+            ui.painter().layout_no_wrap(crate::i18n::tr(m).to_string(), crate::theme::Tokens::role(ui, TypeRole::Body), t.text).size().x + TITLE_GAP
+        })
+        .sum::<f32>()
 }
 
 /// The command a clicked menu row asked for: its id and parameters.
@@ -1391,12 +1522,30 @@ pub fn show_in_window(app: &mut LightcraftApp, ui: &mut egui::Ui, max_width: f32
         // an export that can't start (e.g. no folder), or a backup / restore the host refuses
         // (changes still unsaved, nothing stored in this browser), says why instead of doing nothing
         if let Err(e) = r
-            && matches!(id.as_str(), "app.export" | "app.exportPrevious" | "file.backupLibrary" | "file.restoreLibrary")
+            && says_why_it_refused(app, &id)
         {
             app.toast(ui.ctx(), e);
         }
     }
     used
+}
+
+/// View ▸ Appearance ▸ Loupe Background (also the right-click menu around the photo): one checkable item per colour.
+fn loupe_background_items(current: crate::state::LoupeBackground) -> Vec<MenuNode> {
+    use crate::state::LoupeBackground;
+    let mut v = vec![item(
+        "view.loupeBackground",
+        json!({"color": LoupeBackground::Theme.id()}),
+        LoupeBackground::Theme.label(),
+        None,
+        true,
+        Some(current == LoupeBackground::Theme),
+    )];
+    v.push(MenuNode::Separator);
+    for b in LoupeBackground::ALL.into_iter().skip(1) {
+        v.push(item("view.loupeBackground", json!({"color": b.id()}), b.label(), None, true, Some(current == b)));
+    }
+    v
 }
 
 /// One level of a menu: its rows, separators and submenu rows. `depth` is 1 for a top-level
@@ -1411,10 +1560,12 @@ fn nodes_ui(ui: &mut egui::Ui, nodes: &[MenuNode], mac: bool, clicked: &Clicked,
             MenuNode::Separator => {
                 Divider::horizontal().show(ui);
             }
-            MenuNode::Submenu { label, children } => {
-                let head = Menu::submenu_row(ui, literal(crate::i18n::tr(label)), |ui, _| nodes_ui(ui, children, mac, clicked, depth + 1));
+            MenuNode::Submenu { id, label, children } => {
+                let caption = display_submenu_label(id.as_deref(), label);
+                let head = Menu::submenu_row(ui, literal(caption), |ui, _| nodes_ui(ui, children, mac, clicked, depth + 1));
                 if !measuring(ui) {
-                    crate::widgets::register_response(format!("menusub:{label}"), head.response.rect, &head.response);
+                    let key = id.as_deref().unwrap_or(label);
+                    crate::widgets::register_response(format!("menusub:{key}"), head.response.rect, &head.response);
                 }
             }
             MenuNode::Item { id, params, label, shortcut, enabled, checked } => {
@@ -1431,6 +1582,7 @@ fn nodes_ui(ui: &mut egui::Ui, nodes: &[MenuNode], mac: bool, clicked: &Clicked,
                     continue;
                 }
                 crate::widgets::register_response(format!("menuitem:{id}"), out.response.rect, &out.response);
+                register_album_item(id, params, &out.response);
                 if *enabled && out.ran {
                     *clicked.borrow_mut() = Some((id.clone(), params.clone()));
                 }
@@ -1445,9 +1597,32 @@ fn nodes_ui(ui: &mut egui::Ui, nodes: &[MenuNode], mac: bool, clicked: &Clicked,
     }
 }
 
+/// Parameter-qualified destination IDs, plus the photo context menu's existing aliases.
+fn register_album_item(id: &str, params: &Value, response: &egui::Response) {
+    if id == "album.addPhotos" {
+        crate::widgets::register_response(format!("menuitem:{}", MenuNode::key(id, params)), response.rect, response);
+        if let Some(album) = params.get("id").and_then(Value::as_u64) {
+            crate::widgets::register_response(format!("button:contextAlbum:{album}"), response.rect, response);
+        }
+    } else if id == "dialog.newAlbum" {
+        crate::widgets::register_response("button:contextNewAlbum", response.rect, response);
+    }
+}
+
+/// Draw the same album destinations as the Photo menu, inside a photo's context menu.
+pub(crate) fn album_destinations_menu(app: &LightcraftApp, ui: &mut egui::Ui) -> Option<(String, Value)> {
+    let nodes = expanded(app, "Add to Album").unwrap_or_default();
+    let clicked = Clicked::default();
+    nodes_ui(ui, &nodes, cfg!(target_os = "macos"), &clicked, 1);
+    clicked.into_inner()
+}
+
 #[cfg(test)]
 #[path = "menubar/in_window_title_flow_tests.rs"]
 mod in_window_title_flow_tests;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod album_destinations_tests;

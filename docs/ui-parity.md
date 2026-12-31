@@ -30,7 +30,7 @@ assessment and the notes that don't fit a row. Visual reference for agents: `pla
 | Zoom and navigation | Fit / Fill / 1:1 / 2:1 … 11:1, Navigator, spacebar pan | Fit to 800%, pinch zoom, pan, Navigator-like, Space-held hand over tools; every view, mask and diagnostic overlays (Visualize Spots, Point Color range, HDR range) and soft proofing included, is sharp at 1:1–8:1 | 60% | zoom stops at 800 % (Adobe's reference goes to 11:1) |
 | Library culling and metadata | ratings, flags, labels with keys, painter, keywording, metadata panel, filter bar | ratings / flags / labels and advance, keyword list and sets, keywording box, metadata fields, smart albums, filter bar | 85% | painter tool, quick collection, some Classic keys |
 | Shortcuts | Lightroom desktop and Classic keymaps | Lightroom-desktop keymap with Classic additions, editable | 85% | deliberate differences below; no Classic keymap layer |
-| Context menus | everywhere | 31 sites (grid, filmstrip, albums, folders, keywords, masks, presets, text fields…), all through `widgets::context_menu` (`crates/ui-egui/src/widgets.rs`): a right-click elsewhere while a menu is open closes it and opens the menu there, also on the same widget (issue #1877: that one flashed at the new spot and closed, as egui counts the opening click as a click while open) | 70% | unaudited against Lightroom's menus item by item |
+| Context menus | everywhere | Add to Album follows the sidebar folder hierarchy and custom order (#3525); 31 sites (grid, filmstrip, albums, folders, keywords, masks, presets, text fields…), all through `widgets::context_menu` (`crates/ui-egui/src/widgets.rs`): a right-click elsewhere while a menu is open closes it and opens the menu there, also on the same widget (issue #1877: that one flashed at the new spot and closed, as egui counts the opening click as a click while open) | 70% | unaudited against Lightroom's menus item by item |
 | Text fields | native editing behaviour | custom text field (LR-BEHAV-TEXTFIELD) | 70% | IME and selection edge cases |
 | Accessibility | VoiceOver / Narrator, keyboard navigation | AccessKit tree audited by a test in every view, Develop tool and the main dialogs: every control named, sliders with value, range and Increment / Decrement, dialogs titled, tool sliders reachable with Tab; crop handles, spots, gradient handles and mask pins by keyboard | 75% | brush strokes and red-eye ellipses need the pointer; not tried with a real screen reader ([audit](#accessibility-audit)) |
 | Feel and responsiveness | GPU-interactive sliders (15.3) | ≤ 16 ms slider budget on GPU; background renders | 75% | colour NR at half resolution, 100k-photo grid test |
@@ -148,7 +148,8 @@ and Space, and the app's other shortcuts still work.
   `tests/point_pick_keys.rs`): while the White Balance selector, the Channel Mixer's Neutral pick, Point Color's
   sampler or Convert Negative's Film Base or Gray Point selector is armed, one cursor ("White Balance selector point", "x 50%, y 50%")
   starts at the center of the photo; Tab reaches it, the arrows move it, and Return picks there
-  through the code a click uses. Esc puts the picker away as before. After a pick or Esc, the focus
+  through the code a click uses. Esc puts the picker away as before. With Close after a pick off, the
+  White Balance selector stays armed and its cursor keeps its place and focus. After a pick that ends the picker, or Esc, the focus
   goes back to the button that armed the picker (once Return or Space is released). A pick that fails
   shows its error as a toast. The cursor is on the After view in a Before / After layout. The
   Film Base and Gray Point selectors act only with the Convert Negative panel open. The Color
@@ -189,6 +190,7 @@ establish OS keyboard delivery or cross-platform acceptance.
 |---|---|---|
 | 2026-11-29 | patch | Settings ▸ General: Language is a boxed dropdown (as Export ▸ Resize to is) and When importing a Lightroom catalog a dropdown, instead of rows of buttons |
 | 2026-11-25 | patch | Export dialog: Format, Amount and Metadata are a dropdown beside their label, and Color space and Sharpen a boxed dropdown as Resize to is, instead of rows of buttons; the dialog keeps its width |
+| 2026-11-09 | minor | Add to Album follows the sidebar folder order on both menus (#3525). Deep branches are bounded, user names stay literal, and the control menu tree documents its optional submenu ID. Ranked gaps and feature counts are unchanged. |
 | 2026-11-08 | patch | Crop panel Overlay and Perspective Correction, and the Remove panel's mode, are a label with a dropdown beside it (as White Balance is) instead of rows of buttons |
 | 2026-10-28 | minor | Shortcuts: in the Masking panel H toggles the mask pins (the same switch as View → Show Mask Pins) instead of opening Remove; only an unmodified H toggles and it yields only to an explicit assignment of H itself, a Remove key reassigned in Help → Keyboard Shortcuts still opens Remove there, and outside Masking — and the full-screen preview, where no panel shows — H keeps its own binding (Remove, by default) |
 | 2026-10-24 | minor | KEYC-METADATA: ⌘⌥K / Ctrl+Alt+K (Photo ▸ Enable Painting) paints the painter box's keyword, stops painting when pressed again, and with the box empty opens the Keywords panel |

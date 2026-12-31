@@ -4,8 +4,8 @@ use super::builtin::{BuiltinModel, builtin_marker};
 use super::model::{Loader, Model, ModelSlot, RunOn, STACK};
 use super::settings::EXT;
 use super::{
-    Arc, AtomicBool, AtomicUsize, ByteReader, Condvar, Control, DenoiserManifest, Domain, HashSet, Hasher128, Layout, LinearSpace, Mutex, OnceLock,
-    Ordering, Params, Path, PathBuf, Photo, PoisonError, RunError, Source, SystemTime, denoise_bayer, denoise_linear_rgb, product,
+    Arc, AtomicBool, AtomicUsize, ByteReader, Condvar, Control, DenoiserManifest, DevelopSettings, Domain, HashSet, Hasher128, Layout, LinearSpace,
+    Mutex, OnceLock, Ordering, Params, Path, PathBuf, Photo, PoisonError, RunError, Source, SystemTime, denoise_bayer, denoise_linear_rgb, product,
 };
 
 /// Most bytes of a raw file read for a denoise product.
@@ -38,10 +38,20 @@ pub(crate) fn eligible(p: &Photo) -> bool {
     p.develops_raw() && matches!(p.source, Source::File { .. }) && !p.deleted
 }
 
-/// A product's name: what it was made from and with.
-pub(crate) fn product_key(fingerprint: &str, p: &Photo) -> String {
+/// The Hot Pixel Limit a product of a photo developed with `settings` is made with: `Some` when Remove Hot Pixels is on,
+/// so the denoised picture starts from the same mosaic as the plain one (#5650).
+pub(crate) fn hot_pixel_share(settings: &DevelopSettings) -> Option<f64> {
+    settings.removes_hot_pixels().then(crate::files::hot_pixel_limit)
+}
+
+/// A product's name: what it was made from and with (`hot_pixels` from [`hot_pixel_share`]; a product made without
+/// Remove Hot Pixels keeps the name it had before the step was part of it).
+pub(crate) fn product_key(fingerprint: &str, p: &Photo, hot_pixels: Option<f64>) -> String {
     let mut h = Hasher128::new();
     h.str("lcdn").u64(u64::from(product::ALGORITHM)).str(fingerprint).str(&crate::media::content_key(p));
+    if let Some(share) = hot_pixels {
+        h.str("hot pixels").u64(share.to_bits());
+    }
     h.finish().to_string()
 }
 
@@ -110,6 +120,8 @@ pub(crate) struct JobSpec {
     pub parallel: usize,
     /// Where the model runs (the setting).
     pub run_on: RunOn,
+    /// Replace the raw's single outlier photosites first, with this Hot Pixel Limit ([`hot_pixel_share`]).
+    pub hot_pixels: Option<f64>,
 }
 
 /// Why a product was not made.
@@ -276,12 +288,17 @@ pub(crate) fn make_product(spec: &JobSpec, progress: Option<&Progress>) -> Resul
     let read = began.elapsed();
     let demosaic_started = web_time::Instant::now();
     let input = {
-        let raw = match lightcraft_raw::decode(&bytes) {
+        let mut raw = match lightcraft_raw::decode(&bytes) {
             Ok(r) => r,
             Err(lightcraft_raw::RawError::Unsupported(why)) => return Err(MakeError::Unsupported(why)),
             Err(e) => return Err(MakeError::Failed(e.to_string())),
         };
         drop(bytes);
+        // the photosites the plain development replaces (`files::load`) are replaced here too, or the model keeps them;
+        // before the demosaic, which would spread one over its neighbours
+        if let Some(share) = spec.hot_pixels {
+            raw.suppress_hot_pixels_with(share);
+        }
         match spec.manifest.domain {
             Domain::BayerToRgb => {
                 let n = raw.normalized().map_err(|e| MakeError::Failed(e.to_string()))?;
@@ -346,6 +363,8 @@ pub(crate) fn make_product(spec: &JobSpec, progress: Option<&Progress>) -> Resul
         overlap: spec.manifest.overlap as usize,
         gain: spec.manifest.gain,
         clip: Some(CLIP),
+        // the models draw a checkerboard on saturated near-white areas (#4845); the built-in denoiser does not
+        protect_saturated: spec.manifest.id != lightcraft_denoise::builtin::ID,
         parallel: parallel.max(1),
     };
     let report = |done: usize, total: usize| {

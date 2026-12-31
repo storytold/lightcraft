@@ -41,6 +41,8 @@ pub(crate) struct Dev {
 }
 
 static DEV: OnceLock<Result<Dev, String>> = OnceLock::new();
+/// Makes the callers of [`DEV`] take turns creating it.
+static DEV_TURN: Mutex<()> = Mutex::new(());
 static BROKEN: AtomicBool = AtomicBool::new(false);
 static BROKEN_WHY: Mutex<Option<String>> = Mutex::new(None);
 
@@ -69,28 +71,23 @@ pub(crate) fn dev() -> Result<&'static Dev, String> {
         Some(_) => None,
         None => Some(crate::exit::enter().ok_or(CLOSING)?),
     };
-    DEV.get_or_init(create_device).as_ref().map_err(|e| e.clone())
+    // (a creation refused because another one given up on is still in the driver is returned as it
+    // is and not remembered: `init::once`)
+    crate::init::once(&DEV, &DEV_TURN, create_device)?.as_ref().map_err(|e| e.clone())
 }
 
 /// Why nothing runs on the GPU once [`crate::begin_shutdown`] was called.
 pub(crate) const CLOSING: &str = "LightCraft is closing";
 
-fn create_device() -> Result<Dev, String> {
-    let Some(backends) = crate::backend::compute_backends() else { return Err("disabled by LIGHTCRAFT_GPU_BACKEND=off".into()) };
-    crate::backend::with_init_marker(backends, || {
-        std::panic::catch_unwind(|| make_device(backends)).unwrap_or_else(|_| Err("device creation panicked".into()))
-    })
+/// The device, or why a creation was refused (not tried: nothing to remember).
+fn create_device() -> Result<Result<Dev, String>, String> {
+    let Some(backends) = crate::backend::compute_backends() else { return Ok(Err("disabled by LIGHTCRAFT_GPU_BACKEND=off".into())) };
+    // on a thread of its own, under the crash sentinel, with a time limit (#3068, `init.rs`)
+    crate::init::try_create(backends, move || make_device(backends))
 }
 
 fn make_device(backends: wgpu::Backends) -> Result<Dev, String> {
-    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-    desc.backends = backends;
-    // DX12 shaders compile with FXC (issue #471)
-    desc.backend_options = crate::backend::backend_options();
-    // no indirect-call validation pipeline: Intel Metal fails to compile it (#250)
-    desc.flags = crate::backend::instance_flags_from_env(desc.flags);
-    let instance = wgpu::Instance::new(desc);
-    let adapter = crate::backend::pick_adapter(&instance, backends)?;
+    let (_instance, adapter) = crate::backend::compute_adapter(backends)?;
     let info = adapter.get_info();
     if info.device_type == wgpu::DeviceType::Cpu {
         return Err(format!("software adapter ({}) skipped: the CPU is faster", info.name));

@@ -32,10 +32,15 @@ pub const H_REACH: f32 = 0.8;
 pub const H_AMP_MIN: f32 = 0.2;
 pub const H_SPAN_MAX: f32 = 8.0;
 
-/// Whether `s` uses the frame's range: process V18 with Highlights, globally or in a visible mask.
+/// Whether the settings alone can require the frame's range, before accounting for the source's tone chain.
 pub fn wanted(s: &lightcraft_develop::DevelopSettings) -> bool {
-    let v18 = s.process.process() >= Process::V18;
-    v18 && (s.light.highlights != 0.0 || s.masks.iter().any(|m| m.visible && !m.components.is_empty() && m.adjust.highlights != 0.0))
+    wanted_for_source(s, false)
+}
+
+/// The ProRAW chain already handles global Highlights. Only masks still use the frame range there.
+pub(crate) fn wanted_for_source(s: &lightcraft_develop::DevelopSettings, lr_tone: bool) -> bool {
+    s.process.process() >= Process::V18
+        && ((!lr_tone && s.light.highlights != 0.0) || s.masks.iter().any(|m| m.visible && !m.components.is_empty() && m.adjust.highlights != 0.0))
 }
 
 impl FrameRange {
@@ -68,13 +73,25 @@ impl FrameRange {
 
     /// The change in log₂ luminance that Highlights (−1..1) makes at base-layer value `base`.
     pub fn highlights(&self, highlights: f32, base: f32) -> f32 {
-        if highlights == 0.0 {
-            return 0.0;
-        }
+        self.highlight_curve().apply(highlights, base)
+    }
+
+    pub(crate) fn highlight_curve(&self) -> HighlightCurve {
         let span = (self.hi - self.lo).clamp(0.1, H_SPAN_MAX);
-        let amp = (H_AMP * (span / H_SPAN).powf(H_POW)).max(H_AMP_MIN);
-        let low = -1.0 - H_REACH * (span - H_SPAN).max(0.0);
-        highlights * amp * smooth(low, 2.8, base)
+        HighlightCurve { amp: (H_AMP * (span / H_SPAN).powf(H_POW)).max(H_AMP_MIN), low: -1.0 - H_REACH * (span - H_SPAN).max(0.0) }
+    }
+}
+
+/// Frame-dependent part of the highlight weight, shared by all pixels.
+pub(crate) struct HighlightCurve {
+    amp: f32,
+    low: f32,
+}
+
+impl HighlightCurve {
+    #[inline]
+    pub(crate) fn apply(&self, highlights: f32, base: f32) -> f32 {
+        if highlights == 0.0 { 0.0 } else { highlights * self.amp * smooth(self.low, 2.8, base) }
     }
 }
 

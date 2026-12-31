@@ -5,7 +5,7 @@ use super::look_fit::{
     vignetting_amount_from_gains, without_clipped,
 };
 use super::mono::monochrome;
-use super::pairs::{collect_pairs, fit_matrix, luma};
+use super::pairs::{FitPolicy, collect_pairs, fit_matrix, luma};
 use super::tone::fit_tone;
 use super::{CameraTone, CameraTransform, Filter, HsvTable, Mat3, RawFormat, RawImage, Rgb32f, fit, luminance_2020, resize};
 
@@ -104,9 +104,9 @@ pub(super) fn proxies(
     min_fraction: f64,
     lens: Option<&LensGeometry>,
     embedded: Option<&lightcraft_develop::EmbeddedLens>,
-) -> Option<(Rgb32f, Rgb32f, Vec<bool>)> {
+) -> Option<(Rgb32f, Rgb32f, Vec<bool>, Option<lightcraft_codecs::NamedSpace>)> {
     framed_proxies(raw, bytes, transform, size, min_fraction, lens, ProxyLens::PerFile(embedded))
-        .map(|(sensor, reference, clipped, _)| (sensor, reference, clipped))
+        .map(|(sensor, reference, clipped, _, jpeg_space)| (sensor, reference, clipped, jpeg_space))
 }
 
 /// [`proxies`], and the mapping from the selected proxy to its oriented sensor, used for database vignetting.
@@ -118,7 +118,7 @@ pub(super) fn framed_proxies<'a>(
     min_fraction: f64,
     lens: Option<&LensGeometry>,
     profile: ProxyLens<'a>,
-) -> Option<(Rgb32f, Rgb32f, Vec<bool>, ProxyFrame<'a>)> {
+) -> Option<(Rgb32f, Rgb32f, Vec<bool>, ProxyFrame<'a>, Option<lightcraft_codecs::NamedSpace>)> {
     let edge = (2 * size).max(384) as u32;
     let decoded = crate::files::decode_raw_preview(
         bytes,
@@ -131,6 +131,10 @@ pub(super) fn framed_proxies<'a>(
     {
         return None;
     }
+    let jpeg_space = match decoded.space.origin {
+        lightcraft_codecs::SpaceOrigin::Container | lightcraft_codecs::SpaceOrigin::IccMatrixTrc => decoded.space.named,
+        _ => None,
+    };
     let mut reference = decoded.into_working();
     if crop.width == 0 || crop.height == 0 || reference.width == 0 || reference.height == 0 {
         return None;
@@ -232,7 +236,7 @@ pub(super) fn framed_proxies<'a>(
     if let Some(vignette) = database_vignette.filter(|_| !external_applied && !cr3_pool) {
         database_vignetting(&mut sensor, &reference, &clipped, &vignette, frame);
     }
-    Some((sensor, reference, clipped, frame))
+    Some((sensor, reference, clipped, frame, jpeg_space))
 }
 
 fn clipped_pixels(mask: &Rgb32f, sensor: &Rgb32f) -> Vec<bool> {
@@ -671,7 +675,7 @@ pub(crate) fn profile_samples(
         return None;
     }
     let transform = lightcraft_raw::color::camera_transform(raw, lightcraft_raw::color::as_shot_white_xy(raw));
-    let (sensor, reference, clipped, _) = framed_proxies(raw, bytes, &transform, PROFILE_PROXY, 0.0, lens, ProxyLens::Pooled(correction))?;
+    let (sensor, reference, clipped, _, _) = framed_proxies(raw, bytes, &transform, PROFILE_PROXY, 0.0, lens, ProxyLens::Pooled(correction))?;
     let to_camera = transform.matrix.inverse()?;
     // clipped sensor pixels don't record the scene's colour (see `fit_look`)
     let sensor = without_clipped(&sensor, &clipped).unwrap_or(sensor);
@@ -804,7 +808,7 @@ fn thinned_knots(knots: &[[f32; 2]; 32], keep: usize) -> Option<Vec<[f32; 2]>> {
 /// A camera profile's colour model (matrix from white-balanced camera RGB, hue/saturation table)
 /// fitted to pairs pooled from many photos.
 pub(crate) fn fit_profile(pairs: &[([f64; 3], [f64; 3])]) -> Option<(Mat3, Option<HsvTable>)> {
-    let matrix = fit_matrix(pairs, false)?;
+    let matrix = fit_matrix(pairs, FitPolicy::Pooled)?;
     Some((matrix, fit_hue_sat(pairs, &matrix)))
 }
 

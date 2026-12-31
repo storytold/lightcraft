@@ -115,7 +115,7 @@ type FileId = (u64, u64);
 type FileId = PathBuf;
 
 /// What the file or folder at `path` is on disk (links followed), if it is there.
-fn file_id(path: &Path, meta: Option<&std::fs::Metadata>) -> Option<FileId> {
+pub(crate) fn file_id(path: &Path, meta: Option<&std::fs::Metadata>) -> Option<FileId> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;

@@ -1,5 +1,6 @@
 use super::{Align2, Icon, LightcraftApp, PhotoId, Rect, Tokens, header, json, padded, paint, pos2, text_button, vec2};
 use crate::panels::detail::host;
+use craft::theme::TypeRole;
 use craft::ui::contract::{Props as _, Show as _, ShowContainer as _};
 use craft::ui::display::Divider;
 
@@ -9,6 +10,7 @@ pub(super) fn versions(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) 
     // These commands resolve the active photo; a stale, disabled or speculative panel must not edit another target.
     let interactive = ui.is_enabled() && !measuring && app.session.active() == Some(id);
     header(ui, "Versions");
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let t = Tokens::get(ui.ctx());
     padded(ui, |ui| {
         if !interactive {
@@ -17,7 +19,7 @@ pub(super) fn versions(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) 
         if text_button(ui, "versionCreate", crate::i18n::tr("Create Version"), false).clicked() {
             let _ = app.run("version.create", json!({}));
         }
-        ui.add_space(8.0);
+        ui.add_space(gap.item);
         // Named (made by you) and Auto (made by LightCraft) versions
         let tab_id = egui::Id::unique("versions-tab");
         let mut auto: bool = ui.data(|d| d.get_temp(tab_id)).unwrap_or(false);
@@ -30,7 +32,7 @@ pub(super) fn versions(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) 
             auto = i == 1;
             ui.data_mut(|d| d.insert_temp(tab_id, auto));
         }
-        ui.add_space(6.0);
+        ui.add_space(gap.stack);
         let shown: Vec<(usize, &lightcraft_catalog::Version)> = p.versions.iter().enumerate().filter(|(_, v)| v.auto == auto).collect();
         if shown.is_empty() {
             let msg = if auto { "No automatic versions." } else { "No versions yet. Create one to keep this look." };
@@ -71,11 +73,11 @@ pub(super) fn versions(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) 
                     pos2(x, r.top() + 18.0),
                     Align2::LEFT_CENTER,
                     &v.name,
-                    t.semibold(13.0),
+                    Tokens::role(ui, TypeRole::BodyStrong),
                     t.text,
                 );
                 let painter = ui.painter().with_clip_rect(r);
-                painter.text(pos2(x, r.top() + 38.0), Align2::LEFT_CENTER, short_time(&v.created), t.font(11.0), t.text_dim);
+                painter.text(pos2(x, r.top() + 38.0), Align2::LEFT_CENTER, short_time(&v.created), Tokens::role(ui, TypeRole::Caption), t.text_dim);
                 if current {
                     paint(ui.painter(), Rect::from_center_size(pos2(r.right() - 14.0, r.center().y), vec2(14.0, 14.0)), Icon::Check, t.accent);
                 }
@@ -145,7 +147,7 @@ pub(super) fn versions(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) 
                                 );
                             }
                             Some(VersionMenuAction::Before) => {
-                                let _ = app.run("beforeAfter.setBefore", json!({"source": "version", "name": v.name}));
+                                let _ = app.run("beforeAfter.setBefore", json!({"source": "version", "index": i}));
                             }
                             Some(VersionMenuAction::Delete) => {
                                 let _ = app.run("version.delete", json!({"index": i}));
@@ -229,7 +231,7 @@ pub(super) fn activity(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) 
                     pos2(r.left() + 24.0, r.center().y),
                     Align2::LEFT_CENTER,
                     crate::i18n::history_label(&h.label, &app.session.presets),
-                    t.font(12.5),
+                    Tokens::role(ui, TypeRole::Body),
                     text,
                 );
                 if resp.clicked() {
@@ -256,6 +258,10 @@ pub(super) fn activity(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) 
                                 menu.request_close();
                             }
                             Divider::horizontal().show(ui);
+                            if history_menu_action(ui, ("history", id.0, i, "compress"), "Compress History", &mut targets) {
+                                action = Some(HistoryMenuAction::Compress);
+                                menu.request_close();
+                            }
                             if history_menu_action(ui, ("history", id.0, i, "clear"), "Clear History", &mut targets) {
                                 action = Some(HistoryMenuAction::Clear);
                                 menu.request_close();
@@ -272,6 +278,14 @@ pub(super) fn activity(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) 
                                 let _ = app.run("history.restore", json!({"index": i}));
                                 let _ = app.run("version.create", json!({"name": h.label}));
                             }
+                            Some(HistoryMenuAction::Compress) => match app.run("history.compress", json!({})) {
+                                Ok(result) => {
+                                    let message =
+                                        if result["removed"].as_u64() == Some(0) { "No History steps removed" } else { "History compressed" };
+                                    app.toast(ui.ctx(), crate::i18n::tr(message));
+                                }
+                                Err(error) => app.toast(ui.ctx(), error),
+                            },
                             Some(HistoryMenuAction::Clear) => {
                                 let _ = app.run("history.clear", json!({}));
                             }
@@ -294,6 +308,7 @@ enum VersionMenuAction {
 enum HistoryMenuAction {
     Before,
     CreateVersion,
+    Compress,
     Clear,
 }
 
