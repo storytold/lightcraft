@@ -160,8 +160,15 @@ pub fn denoise(m: &[f32], w: usize, h: usize, pattern: &Pattern, noise: (f32, f3
             }
             let (x0, y0) = (cx.saturating_sub(pad), cy.saturating_sub(pad));
             let (x1, y1) = ((cx + CORE + pad).min(w), (cy + CORE + pad).min(h));
-            let (tw, th) = (x1 - x0, y1 - y0);
-            let tile: Vec<f32> = (y0..y1).flat_map(|r| y.get(r * w + x0..r * w + x1).unwrap_or(&[]).iter().copied()).collect();
+            // blocks start every `GRID` samples: at the far edges the tile goes on, with the samples of one pattern before,
+            // until the last block ends past the picture
+            let more = |from: usize, to: usize, size: usize| if to == size { (GRID - (to - from - n) % GRID) % GRID } else { 0 };
+            let (tw, th) = (x1 - x0 + more(x0, x1, w), y1 - y0 + more(y0, y1, h));
+            let inside = |i: usize, size: usize| if i < size { i } else { i - PERIOD };
+            let tile: Vec<f32> = (y0..y0 + th)
+                .flat_map(|r| (x0..x0 + tw).map(move |c| inside(r, h) * w + inside(c, w)))
+                .map(|i| y.get(i).copied().unwrap_or(0.0))
+                .collect();
             let t = Tile { w: tw, h: th, n, shifts: &shifts, p };
             let out = t.run(&tile);
             let (ox, oy) = (cx - x0, cy - y0);
@@ -174,6 +181,9 @@ pub fn denoise(m: &[f32], w: usize, h: usize, pattern: &Pattern, noise: (f32, f3
             Ok(core)
         })
         .collect::<Result<_, Error>>()?;
+    if cancelled() {
+        return Err(Error::Cancelled);
+    }
     let mut clean = y.clone();
     for (&(cx, cy), d) in tiles.iter().zip(&done) {
         let cw = CORE.min(w - cx);
@@ -479,11 +489,11 @@ impl Tile<'_> {
         let mut runs = vec![0f32; gw * self.h];
         let mut col = vec![0f32; gw];
         for &(dx, dy) in self.shifts {
-            let (x0, x1) = ((-dx).max(0) as usize, (self.w as isize - dx.max(0)) as usize);
-            let (y0, y1) = ((-dy).max(0) as usize, (self.h as isize - dy.max(0)) as usize);
-            if x1 < x0 + n || y1 < y0 + n {
+            if self.w < n + dx.unsigned_abs() || self.h < n + dy.unsigned_abs() {
                 continue;
             }
+            let (x0, x1) = ((-dx).max(0) as usize, (self.w as isize - dx.max(0)) as usize);
+            let (y0, y1) = ((-dy).max(0) as usize, (self.h as isize - dy.max(0)) as usize);
             let (g0, g1) = (x0 / GRID, (x1 - n) / GRID);
             for r in y0..y1 {
                 let o = ((r as isize + dy) * self.w as isize + x0 as isize + dx) as usize;
@@ -652,6 +662,37 @@ mod tests {
         let out = denoise(&noisy, SIDE, SIDE, &PATTERN, NOISE, &Params::default(), &Control::default()).unwrap();
         assert!((out[dark] - clean[dark]).abs() < 0.25 * clean[dark], "{} for {}", out[dark], clean[dark]);
         assert_eq!(out[white], 1.0);
+    }
+
+    /// Whatever the size is a multiple of, the last rows and columns are cleaned like the first ones.
+    #[test]
+    fn the_far_edges_are_cleaned_too() {
+        let (clean, noisy) = pictures();
+        for side in [SIDE, SIDE - 1, SIDE - 2] {
+            let cut = |m: &[f32]| -> Vec<f32> { m.as_chunks::<SIDE>().0.iter().take(side).flat_map(|r| r[..side].to_vec()).collect() };
+            let (clean, noisy) = (cut(&clean), cut(&noisy));
+            let out = denoise(&noisy, side, side, &PATTERN, NOISE, &Params::default(), &Control::default()).unwrap();
+            let last = |m: &[f32]| -> Vec<f32> { (0..side).flat_map(|i| [m[i * side + side - 1], m[(side - 1) * side + i]]).collect() };
+            let (before, after) = (error(&last(&noisy), &last(&clean)), error(&last(&out), &last(&clean)));
+            assert!(after < 0.7 * before, "side {side}: {after} of {before}");
+        }
+    }
+
+    #[test]
+    fn a_job_cancelled_during_its_last_tile_gives_no_picture() {
+        let (_, noisy) = pictures();
+        let stop = AtomicBool::new(false);
+        let at_the_end = |done: usize, total: usize| stop.store(done == total, Ordering::Relaxed);
+        let ctl = Control { cancel: Some(&stop), progress: Some(&at_the_end) };
+        assert!(matches!(denoise(&noisy, SIDE, SIDE, &PATTERN, NOISE, &Params::default(), &ctl), Err(Error::Cancelled)));
+    }
+
+    #[test]
+    fn a_search_wider_than_the_picture_is_harmless() {
+        let (_, noisy) = pictures();
+        let small: Vec<f32> = noisy.as_chunks::<SIDE>().0.iter().take(96).flat_map(|r| r[..96].to_vec()).collect();
+        let p = Params { search: 102, ..Params::default() };
+        assert!(denoise(&small, 96, 96, &PATTERN, NOISE, &p, &Control::default()).is_ok());
     }
 
     #[test]

@@ -281,6 +281,9 @@ pub(crate) fn make_product(spec: &JobSpec, progress: Option<&Progress>) -> Resul
             // the mosaic, its working copies and the RGB picture
             let _held = crate::memory::work_gate().acquire(raw.width.saturating_mul(raw.height).saturating_mul(40));
             let rgb = denoise_xtrans(raw, spec.parallel, &ctl)?;
+            if cancelled() {
+                return Err(MakeError::Cancelled);
+            }
             product::write(&spec.product, &rgb, &spec.key).map_err(|e| MakeError::Failed(format!("could not save the denoised picture: {e}")))?;
             return Ok(true);
         }

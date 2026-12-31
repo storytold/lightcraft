@@ -67,8 +67,10 @@ fn colour(a: &[f32], b: &[f32], w: usize, p: &Pattern) -> (f64, f64) {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let cut = args.iter().position(|a| a == "--").unwrap_or(0);
-    let files = &args[cut + 1..];
+    // (cargo takes the first `--` for itself: without one here, everything is a file)
+    let split = args.iter().position(|a| a == "--");
+    let cut = split.unwrap_or(0);
+    let files = &args[split.map_or(0, |i| i + 1)..];
     let raws: Vec<_> = files
         .iter()
         .map(|f| (f.rsplit(['/', '\\']).next().unwrap().to_string(), lightcraft_raw::decode(&std::fs::read(f).unwrap()).unwrap()))

@@ -717,7 +717,7 @@ fn xtrans_body(make: &str, camera: &str) -> bool {
     let model = name.strip_prefix("FUJIFILM").unwrap_or(&name).trim();
     let fuji = name.starts_with("FUJIFILM") || make.to_ascii_uppercase().contains("FUJI");
     let other = matches!(model, "X100" | "X-S1" | "X-T100" | "X-T200") || model.starts_with("X-A");
-    fuji && !other && ["X-", "X100", "X70", "X20", "X30"].iter().any(|m| model.starts_with(m))
+    fuji && !other && ["X-", "X100", "X70", "X20", "X30", "XQ1", "XQ2"].iter().any(|m| model.starts_with(m))
 }
 
 /// A per-photo switch, independent of the selection and Auto Sync. Turning on starts at 50%, or 70% on X-Trans bodies.
@@ -847,7 +847,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "AI Denoise",
             [],
             None,
-            "{id?: photoId, enabled?: bool} → {id, enabled, amount} — turn AI Denoise on (50% initially) or off for one raw photo, independent of selection and Auto Sync; remembers the current default on first use",
+            "{id?: photoId, enabled?: bool} → {id, enabled, amount} — turn AI Denoise on (initially at 50%, or 70% for a Fujifilm X-Trans camera) or off for one raw photo, independent of selection and Auto Sync; remembers the current default on first use",
             always,
             toggle
         ),
@@ -891,7 +891,7 @@ fn a_sidecar_without_a_checksum_keeps_the_recognized_onnx_digest() {
 mod xtrans_tests {
     #[test]
     fn only_fujifilm_bodies_with_an_x_trans_sensor_start_at_its_amount() {
-        for yes in ["FUJIFILM X-T5", "FUJIFILM X100VI", "Fujifilm X-Pro2", "FUJIFILM X-S10"] {
+        for yes in ["FUJIFILM X-T5", "FUJIFILM X100VI", "Fujifilm X-Pro2", "FUJIFILM X-S10", "FUJIFILM XQ1"] {
             assert!(super::xtrans_body("FUJIFILM", yes), "{yes}");
         }
         for no in ["FUJIFILM X-A7", "FUJIFILM X-T200", "FUJIFILM GFX100S", "FUJIFILM X100", "FUJIFILM XF10"] {
