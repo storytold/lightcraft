@@ -48,7 +48,7 @@ impl HueRule {
     }
 
     /// Whether the hues of `g` are where the rule puts them, to within a degree.
-    fn fits(self, g: &ColorGrading) -> bool {
+    pub(crate) fn fits(self, g: &ColorGrading) -> bool {
         let [s, m, h] = self.bases(g);
         [m, h].into_iter().all(|base| {
             let apart = (base - s).rem_euclid(360.0);
@@ -148,8 +148,9 @@ fn wheels_mut(g: &mut ColorGrading) -> [&mut Wheel; 3] {
 impl Session {
     /// The rule that links the hues of photo `id`'s wheels. A chosen rule counts only while the hues are where it puts
     /// them: after an undo, a preset or a paste that moved them it is off, so the next turn of a wheel doesn't make
-    /// the others jump. Kept until the library closes, not with the photo. A drag keeps to what held when it began, so
-    /// where it ends doesn't depend on the hues it was previewed at.
+    /// the others jump. Kept until the library closes, not with the photo. A drag keeps to what held when it began, until
+    /// an edit in it moves the hues off the rule: a wheel dragged past the hue where the rule fits again leaves the others
+    /// alone.
     pub fn hue_rule(&self, id: PhotoId) -> Option<HueRule> {
         let rule = match self.interaction.as_ref().filter(|i| i.photo == id) {
             Some(interaction) => interaction.hue_rule?,

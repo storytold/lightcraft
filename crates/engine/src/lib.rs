@@ -676,8 +676,9 @@ pub struct Interaction {
     /// has the components it started with, in their places. Cleared with [`Self::replaced_masks`], both when a committed
     /// edit, an undo or a redo of the photo gives the interaction other settings to come back to ([`Self::superseded`]).
     pub component_slots: Vec<(u32, Vec<Option<usize>>)>,
-    /// The rule that linked the photo's grading wheels when the interaction began. A drag of an unlinked wheel past the hue
-    /// where the rule fits again leaves the others alone ([`Session::hue_rule`]).
+    /// The rule that linked the photo's grading wheels when the interaction began, until an edit in it moves them off the
+    /// rule. A drag of an unlinked wheel past the hue where the rule fits again leaves the others alone
+    /// ([`Session::hue_rule`]).
     hue_rule: Option<hue_rule::HueRule>,
 }
 
@@ -3245,6 +3246,7 @@ impl Session {
                 let one_step = || layout_steps(&shown, &new) <= 1 && shown == mask_layout(i.base());
                 i.masks_in_place &= self.editing_masks == Some(id) && (shown == new || one_step());
                 i.masks_changed |= shown_now.masks != settings.masks;
+                i.hue_rule = i.hue_rule.filter(|rule| rule.fits(&settings.grading));
                 // an Auto request that the preview shows as itself has nothing left to work out
                 i.auto_unresolved &= settings.wb != i.requested_wb;
             }
