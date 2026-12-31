@@ -113,7 +113,7 @@ fn sample_target(
         ops.vibrance = 0.;
         ops.saturation = 0.;
     }
-    // V18's Colour Grading acts after every target except a mask's Point Color
+    // V22's Colour Grading acts after every target except a mask's Point Color
     if !mask_point {
         fp.ops.measured_grading = None;
     }
@@ -159,7 +159,7 @@ fn sample_target(
 #[derive(Clone, Debug)]
 pub struct ColorOps {
     pub ops: craft_develop::colorops::ColorOps,
-    /// Process V18's Colour Grading from its fitted model (`ops.grading` is `None` from V18 on).
+    /// Process V22's Colour Grading from its fitted model (`ops.grading` is `None` from V22 on).
     pub measured_grading: Option<crate::grading_stage::GradingStage>,
 }
 
@@ -204,10 +204,10 @@ impl ColorOps {
         if let Some((wheels, _, _)) = ops.grading.as_mut() {
             wheels[3] = global_wheel(wheels[3], s.process.process());
         }
-        // from process V18 the colour stage applies the mixer (`crate::mixer_stage`)
-        ops.mixer &= s.process.process() < Process::V18;
+        // from process V22 the colour stage applies the mixer (`crate::mixer_stage`)
+        ops.mixer &= s.process.process() < Process::V22;
         // and Colour Grading from its fitted model (`crate::grading_stage`), last, as the earlier grading
-        if s.process.process() >= Process::V18 {
+        if s.process.process() >= Process::V22 {
             ops.grading = None;
         }
         ColorOps { ops, measured_grading: crate::grading_stage::GradingStage::new(s) }
@@ -217,7 +217,7 @@ impl ColorOps {
         self.ops.is_identity() && self.measured_grading.is_none()
     }
 
-    /// The colour tools on linear Rec.2020, then V18's Colour Grading on OkLab. `local_sat` (−1..1) and `local_hue`
+    /// The colour tools on linear Rec.2020, then V22's Colour Grading on OkLab. `local_sat` (−1..1) and `local_hue`
     /// (radians) come from masks.
     #[inline]
     pub fn apply(&self, rgb: [f32; 3], local_sat: f32, local_hue: f32) -> [f32; 3] {
@@ -424,7 +424,7 @@ mod tests {
         look.grading.global.sat = 100.0;
         info.profiles
             .set("test:grading-look", crate::imported::Registration { look: Some(crate::profiles::Look::new(&look, true)), ..Default::default() });
-        for process in [Process::V17, Process::V18] {
+        for process in [Process::V17, Process::V19, Process::V22] {
             let mut s = DevelopSettings { process: process.version(), ..Default::default() };
             s.profile.id = "test:color-look".into();
             let plain = sample_grading(&src, &info, &s, pos).unwrap();
@@ -444,7 +444,7 @@ mod tests {
         let src = lightcraft_raster::Rgb32f::filled(32, 32, [0.35, 0.13, 0.03]);
         let info = crate::SourceInfo::default();
         let pos = lightcraft_geom::Point::new(0.5, 0.5);
-        let mut s = DevelopSettings { process: Process::V18.version(), ..Default::default() };
+        let mut s = DevelopSettings { process: Process::V22.version(), ..Default::default() };
         s.profile.id = "lc.color".into();
         s.mixer.orange.sat = -60.0;
         let adjusted = sample_grading(&src, &info, &s, pos).unwrap();
@@ -481,18 +481,25 @@ mod tests {
         assert_eq!(tint(Process::V10, false), tint(Process::V13, false), "the shadows wheel is unchanged");
     }
 
+    /// V18 and V19 keep the mixer and the grading that 0.23.0 shipped them with (#7576).
     #[test]
-    fn v18_leaves_the_mixer_to_the_mixer_stage() {
-        // from V18 `crate::mixer_stage` applies the mixer, so `ColorOps` must not apply it again
+    fn v22_leaves_the_mixer_and_grading_to_their_stages() {
+        // from V22 `crate::mixer_stage` applies the mixer, so `ColorOps` must not apply it again
         let mut s = DevelopSettings { process: Process::V7.version(), ..DevelopSettings::default() };
         s.mixer.blue.sat = -100.0;
         assert!(ColorOps::new(&s).mixer);
-        // V17 still applies the earlier mixer, and has no mixer stage
-        s.process = Process::V17.version();
-        assert!(ColorOps::new(&s).mixer);
-        assert!(crate::mixer_stage::MixerStage::new(&s).is_none());
-        s.process = Process::V18.version();
-        assert!(!ColorOps::new(&s).mixer);
+        s.grading.shadows.sat = 40.0;
+        // up to V19 the earlier mixer and grading apply, and neither has a stage
+        for process in [Process::V17, Process::V18, Process::V19] {
+            s.process = process.version();
+            let ops = ColorOps::new(&s);
+            assert!(ops.mixer && ops.grading.is_some() && ops.measured_grading.is_none(), "{process:?}");
+            assert!(crate::mixer_stage::MixerStage::new(&s).is_none(), "{process:?}");
+        }
+        s.process = Process::V22.version();
+        let ops = ColorOps::new(&s);
+        assert!(!ops.mixer && ops.grading.is_none() && ops.measured_grading.is_some());
+        assert!(crate::mixer_stage::MixerStage::new(&s).is_some());
     }
 
     /// Issue #2158: the channel mixer is a plain output × input matrix, applied ahead of the calibration primaries.

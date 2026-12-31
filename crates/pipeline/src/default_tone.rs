@@ -1,9 +1,9 @@
-//! The default base curve for a profile without a tone curve of its own (process V18). `docs/default-tone.md`
+//! The default base curve for a profile without a tone curve of its own (process V22). `docs/default-tone.md`
 //! records how it was measured and fitted.
 //!
 //! A camera profile without a tone curve of its own (a DCP without `ProfileToneCurve`) leaves the base tone to the
-//! raw converter. Up to V17 LightCraft keeps the photo's own tone (the curve fitted to its camera JPEG,
-//! `lightcraft_engine::files`). From V18 such a raw ([`SourceInfo::default_tone`]) gets a fitted default curve
+//! raw converter. Up to V19 LightCraft keeps the photo's own tone (the curve fitted to its camera JPEG,
+//! `lightcraft_engine::files`). From V22 such a raw ([`SourceInfo::default_tone`]) gets a fitted default curve
 //! (`tools/lr_tone_charts.py base`, [`crate::default_tone_model`]): a monotone curve through 12 knots evenly spaced
 //! in stops, applied hue preserving on linear ProPhoto channels ([`rgb_tone`]). The curve is fitted to a chart
 //! without a baseline exposure, and raws of other formats need an exposure offset per camera: [`camera_ev`] holds
@@ -20,7 +20,7 @@ use lightcraft_develop::{DevelopSettings, Process};
 /// of the curve that leaves the camera's unedited photos no brighter or darker on average than the reference renders
 /// they were measured against. Each offset's photos, days and before/after error are in `docs/default-tone.md`, "The
 /// exposure offset"; the measurements stay outside the repository and only the fitted offsets are kept, as for the
-/// other V18 stages.
+/// other V22 stages.
 const CAMERA_EV: [(&str, &str, f32); 4] =
     [("Panasonic", "DC-S9", -0.10), ("Panasonic", "DC-S5", -0.04), ("Panasonic", "DC-S5M2", -0.03), ("Panasonic", "DC-S5M2X", -0.05)];
 
@@ -29,7 +29,7 @@ pub fn camera_ev(make: &str, model: &str) -> f32 {
     offset(&CAMERA_EV, make, model)
 }
 
-/// Exposure offsets measured after V18's, which apply from process V49 ([`SourceInfo::default_tone_later`]).
+/// Exposure offsets measured after V22's, which apply from process V49 ([`SourceInfo::default_tone_later`]).
 const CAMERA_EV_LATER: [(&str, &str, f32); 1] = [("Sony", "ILCE-7CR", 0.35)];
 
 /// The exposure offset in stops that a camera's raws get from process V49 on, on top of [`camera_ev`]. It was measured
@@ -48,14 +48,16 @@ fn offset(table: &[(&str, &str, f32)], make: &str, model: &str) -> f32 {
     table.iter().find(|(m, n, _)| make.trim().eq_ignore_ascii_case(m) && model.trim().eq_ignore_ascii_case(n)).map_or(0.0, |c| c.2)
 }
 
-/// The default curve of `info` under `s`: from process V18, for a raw whose profile has no tone curve.
+/// The default curve of `info` under `s`: from process V22, for a raw whose profile has no tone curve. From V18 for one
+/// whose own fit was discarded ([`SourceInfo::fit_discarded`]), which has no other base contrast.
 pub fn for_source(s: &DevelopSettings, info: &SourceInfo) -> Option<CameraTone> {
     curve(source_ev(s, info)?)
 }
 
 /// The exposure offset in stops of `info`'s default curve under `s`; `None` where the raw doesn't use that curve.
 pub fn source_ev(s: &DevelopSettings, info: &SourceInfo) -> Option<f32> {
-    let ev = info.default_tone.filter(|_| s.process.process() >= Process::V18 && info.raw)?;
+    let since = if info.fit_discarded { Process::V18 } else { Process::V22 };
+    let ev = info.default_tone.filter(|_| s.process.process() >= since && info.raw)?;
     Some(if uses_later_ev(s) { ev + info.default_tone_later } else { ev })
 }
 
@@ -137,13 +139,17 @@ mod tests {
     }
 
     #[test]
-    fn only_v18_raws_whose_profile_has_no_curve_get_it() {
-        assert!(for_source(&on(Process::V18), &raw(Some(0.0))).is_some());
+    fn only_v22_raws_whose_profile_has_no_curve_get_it() {
+        assert!(for_source(&on(Process::V22), &raw(Some(0.0))).is_some());
         assert!(for_source(&on(Process::V7), &raw(Some(0.0))).is_none());
-        assert!(for_source(&on(Process::V17), &raw(Some(0.0))).is_none());
-        assert!(for_source(&on(Process::V18), &raw(None)).is_none());
+        assert!(for_source(&on(Process::V19), &raw(Some(0.0))).is_none());
+        assert!(for_source(&on(Process::V22), &raw(None)).is_none());
+        // (instead of the photo's own fit, which 0.23.0 had on V18 and V19)
+        let discarded = SourceInfo { fit_discarded: true, ..raw(Some(0.0)) };
+        assert!(for_source(&on(Process::V18), &discarded).is_some());
+        assert!(for_source(&on(Process::V17), &discarded).is_none());
         let rendered = SourceInfo { raw: false, ..raw(Some(0.0)) };
-        assert!(for_source(&on(Process::V18), &rendered).is_none());
+        assert!(for_source(&on(Process::V22), &rendered).is_none());
     }
 
     #[test]
@@ -175,13 +181,13 @@ mod tests {
         assert_eq!(camera_ev("Sony", "ILCE-7M4"), 0.0);
     }
 
-    /// An offset measured after V18 leaves every earlier process as it was, saved numbers without a process of their
+    /// An offset measured after V22 leaves every earlier process as it was, saved numbers without a process of their
     /// own (42 to 47) included, and shifts the curve from V49.
     #[test]
     fn a_later_offset_applies_from_v49_only() {
         let ev = camera_ev_later("SONY ", "ilce-7cr");
         assert!(ev > 0.0);
-        assert_eq!(camera_ev("Sony", "ILCE-7CR"), 0.0, "V18 to V48 have none");
+        assert_eq!(camera_ev("Sony", "ILCE-7CR"), 0.0, "V22 to V48 have none");
         assert_eq!(camera_ev_later("Panasonic", "DC-S9"), 0.0);
         let info = SourceInfo { default_tone_later: ev, ..raw(Some(0.0)) };
         let mid = |v: u32, info: &SourceInfo| {
