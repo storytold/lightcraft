@@ -97,7 +97,7 @@ pub struct PreviewUse {
 /// `None`: not known, so no file can be told to be the one allowed.
 enum Known {
     Now(Option<Hash128>),
-    /// Which `file` was allowed is known already ([`allowed_files`], [`prepare_copy`]), so its bytes are read only when they
+    /// Which `file` was allowed is known already ([`allowed_files`], [`noting_files`]), so its bytes are read only when they
     /// are asked for, on the export's worker: the window's thread, which sets the export up, must not wait for a whole raw.
     Later {
         photo: Arc<Photo>,
@@ -191,7 +191,7 @@ impl ExportOptions {
 
 /// The hash of the bytes of a photo's file that the library took in without reading all of them (a Lightroom import
 /// describes a raw from its headers), read when its embedded JPEG is allowed, or later when it is known which file was
-/// `allowed` ([`allowed_files`], [`prepare_copy`]). `None` when the file can't be read, is not that one, or is not the one
+/// `allowed` ([`allowed_files`], [`noting_files`]). `None` when the file can't be read, is not that one, or is not the one
 /// imported any more by its size or modification time.
 fn fingerprint(p: &Photo, allowed: Option<&str>) -> Option<Hash128> {
     use std::io::Read;
@@ -229,18 +229,42 @@ fn fingerprint(p: &Photo, allowed: Option<&str>) -> Option<Hash128> {
 /// exFAT) can't tell a file written into since, with the same size and its modification time put back: only reading the
 /// whole raw here would, and the window must not wait for that.
 pub fn prepare_copy(session: &mut crate::Session, id: PhotoId, o: &ExportOptions) -> Result<super::PreparedExport, String> {
-    let mut o = o.clone();
-    if o.allows_preview_of(id)
-        && !o.preview_only_files.contains_key(&id)
-        && let Some(p) = session.catalog.photo(id)
-        && (p.kind == MediaKind::Raw || o.preview_only_photos.is_some())
-        && crate::cmd::missing::stored_hash(p).is_none()
-        && let Source::File { path } = &p.source
-    {
+    let o = noting_files(&session.catalog, &[id], o, |path| {
         let now = crate::read_file::open_regular(path).ok().and_then(|file| identity(&file));
-        Arc::make_mut(&mut o.preview_only_files).insert(id, now.map(|(file, _)| file).unwrap_or_default());
-    }
+        Some(now.map(|(file, _)| file).unwrap_or_default())
+    });
     super::prepare_export(session, id, &o, 1)
+}
+
+/// [`super::prepare_batch`] on the window's thread, for an export that runs on a worker. As in [`prepare_copy`], which file a
+/// raw without a hash has now is only noted, and the worker reads it if its embedded JPEG is needed. A file whose [`stamp`]
+/// doesn't tell a later change is still read whole here: read by the worker, one replaced meanwhile would pass for the one
+/// allowed.
+pub fn prepare_background(session: &mut crate::Session, ids: &[PhotoId], o: &ExportOptions) -> Result<Vec<super::PreparedExport>, String> {
+    let o = noting_files(&session.catalog, ids, o, |path| stamp(&crate::read_file::open_regular(path).ok()?));
+    super::prepare_batch(session, ids, &o)
+}
+
+/// `o` with what `note` says of the file at the path of each photo that [`PreviewUse::of`] would read whole to tell its file;
+/// `None` leaves it to that.
+fn noting_files(cat: &Catalog, ids: &[PhotoId], o: &ExportOptions, note: impl Fn(&str) -> Option<String>) -> ExportOptions {
+    let mut o = o.clone();
+    if !o.format.is_rendered() {
+        return o;
+    }
+    for id in ids {
+        if o.allows_preview_of(*id)
+            && !o.preview_only_files.contains_key(id)
+            && let Some(p) = cat.photo(*id)
+            && (p.kind == MediaKind::Raw || o.preview_only_photos.is_some())
+            && crate::cmd::missing::stored_hash(p).is_none()
+            && let Source::File { path } = &p.source
+            && let Some(file) = note(path)
+        {
+            Arc::make_mut(&mut o.preview_only_files).insert(*id, file);
+        }
+    }
+    o
 }
 
 /// Which files are at `paths` now, for [`ExportOptions::preview_only_files`]; empty for one that can't be read, which no

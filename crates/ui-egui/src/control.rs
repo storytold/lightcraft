@@ -1100,7 +1100,7 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
     let warning = lightcraft_engine::export::subfolder_album_warning_for(&app.session, &opts, &to, &ids);
     let mut out = if background {
         crate::export_task::check_room(app)?;
-        let items = lightcraft_engine::export::prepare_batch(&mut app.session, &ids, &opts)?;
+        let items = lightcraft_engine::export::prepare_background(&mut app.session, &ids, &opts)?;
         crate::export_task::start(app, items, opts, to, after, warning.clone())?
     } else {
         let after = match after {

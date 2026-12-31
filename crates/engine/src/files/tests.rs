@@ -2436,10 +2436,12 @@ fn allowing_the_preview_of_a_header_only_import_is_for_the_file_it_has_then() {
 
 /// Setting up an export happens on the window's thread. When the file the preview was allowed for is noted already, as the
 /// Export dialog's worker does, the raw isn't read there, but by the export: which still finds another file at its place.
-/// Copy Active Photo notes the file itself, and doesn't read it there either.
+/// A background export that names no file and Copy Active Photo note the file themselves, and don't read it there either.
 #[test]
 fn setting_up_an_export_does_not_read_a_file_noted_before() {
-    use crate::export::{BEFORE_HASH, ExportFormat, ExportOptions, PreviewOnlyPhotos, Resize, allowed_files, prepare_batch, prepare_copy};
+    use crate::export::{
+        BEFORE_HASH, ExportFormat, ExportOptions, PreviewOnlyPhotos, Resize, allowed_files, prepare_background, prepare_batch, prepare_copy,
+    };
     use std::time::{Duration, UNIX_EPOCH};
     let dir = std::env::temp_dir().join(format!("lc-preview-only-noted-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -2476,6 +2478,23 @@ fn setting_up_an_export_does_not_read_a_file_noted_before() {
         assert!(BEFORE_HASH.take().is_some(), "the file was read while the export was set up");
         if replaced {
             // (the same size and time)
+            write(&other);
+        }
+        match waiting.run() {
+            Ok(_) => assert!(!replaced, "another file was exported"),
+            Err(e) => assert!(replaced && e.contains("headers.cr3"), "{e}"),
+        }
+    }
+
+    // (as a script asks for with `allowPreviewOnly: true`)
+    let unnamed = ExportOptions { preview_only_photos: None, preview_only_files: Default::default(), ..allowed.clone() };
+    write(&imported);
+    for replaced in [false, true] {
+        BEFORE_HASH.set(Some(Box::new(|| ())));
+        let waiting = prepare_background(&mut s, &[id], &unnamed).unwrap().pop().unwrap();
+        assert!(BEFORE_HASH.take().is_some(), "the file was read while the background export was set up");
+        if replaced {
+            std::fs::rename(&path, dir.join("replaced.cr3")).unwrap();
             write(&other);
         }
         match waiting.run() {
