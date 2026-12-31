@@ -438,13 +438,13 @@ impl<'a> LookRun<'a> {
     #[inline]
     pub fn apply(&self, c: [f32; 3], finished: impl Fn([f32; 3]) -> [f32; 3], base: impl FnOnce() -> [f32; 3]) -> [f32; 3] {
         let p = self.params;
-        let mut m = p.look.apply(self.camera_rgb(c));
+        // Vibrance reads the look's own colour, so it comes before Contrast, Whites and Blacks (docs/vibrance-stage.md)
+        let mut m = finished(p.look.apply(self.camera_rgb(c)));
         if let Some(t) = &p.tone {
             let y = luminance_2020(m);
             let o = t.apply(y);
             m = if y > 1e-9 { m.map(|v| v * o / y) } else { [0.0; 3] };
         }
-        m = finished(m);
         if p.amount == 1.0 {
             return m;
         }
@@ -725,6 +725,35 @@ mod tests {
         }
         assert_eq!(at(V56.version(), look, 0.0, 70.0), at(V56.version(), "look:test/none", 0.0, 70.0));
         unregister(look);
+    }
+
+    /// Vibrance reads the colour the look gives, whatever Contrast is: on a raw with neither a camera curve nor the
+    /// default one, a look applies Contrast itself, and that comes after.
+    #[test]
+    fn a_looks_vibrance_comes_before_its_contrast() {
+        let id = "look:test/vibrance-contrast";
+        register(look_of(id, |_| [0.3, 0.25, 0.2]));
+        let run = |contrast: f64| {
+            let mut s = settings(id, 100.0);
+            s.light.contrast = contrast;
+            let params = LookParams::new(&s, &raw_info(Some(camera("X-T4")))).unwrap();
+            assert_eq!(params.tone.is_some(), contrast != 0.0);
+            let read = std::cell::Cell::new([0.0; 3]);
+            let out = LookRun::new(&params, 1.0, None).unwrap().apply(
+                [0.18; 3],
+                |d| {
+                    read.set(d);
+                    d
+                },
+                || [0.0; 3],
+            );
+            (read.get(), out)
+        };
+        let ((plain, flat), (read, contrasted)) = (run(0.0), run(60.0));
+        assert_eq!(plain, flat);
+        assert_eq!(read, plain, "the look's own colour");
+        assert_ne!(contrasted, flat, "Contrast still applies, after it");
+        unregister(id);
     }
 
     /// A look renders its own colour, only on raws of its camera whose decoder recorded their camera colour; at amount
