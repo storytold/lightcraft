@@ -417,8 +417,10 @@ only the photos that need it in a large export. (A `background` export of the de
 preview is needed. That needs a drive that tells whether the file was changed since. FAT and exFAT don't, nor does any drive
 for a file changed in the last seconds, or one whose last change was a write to its content, such as one copied with a plain
 `cp` on Linux: such a photo is refused then, and `app.copyPhoto` refuses it too. The Export dialog reads the whole file
-before its checkbox can be turned on, so it can export and copy it; an `export` without `background` reads it when it is asked for.) Another file of the same
-size and modification time put there before the permission is given passes for it. It holds for that one call: no preset, nor Export with Previous, keeps it. `format: "original"` copies the raw file and needs no permission;
+before its checkbox can be turned on, so it can export and copy it; an `export` without `background` reads it when it is
+asked for.) Another file of the same size and modification time put there before that call passes for it, also when the user
+had already agreed. The permission holds for that one call: no preset, nor Export with Previous, keeps it.
+`format: "original"` copies the raw file and needs no permission;
 `format: "dng"` never uses the preview: such a photo fails on its own if its raw data still can't be decoded, and the
 others of the batch are written. The command line takes it as `lightcraft-cli render … --opt allowPreviewOnly=true`. If the original may be readable by now,
 reload it first (`photo.reload`).
