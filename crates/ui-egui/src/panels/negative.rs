@@ -369,7 +369,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     header(ui, "Convert Negative");
     padded(ui, |ui| {
         let mut on = shown;
-        let r = crate::widgets::checkbox(ui, "check:negativeOn", crate::i18n::tr("Film negative"), None, &mut on);
+        let r = ui.checkbox(&mut on, crate::i18n::tr("Film negative"));
+        register(ui, "check:negativeOn", r.rect);
         if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) && ui.data_mut(|d| d.remove_temp::<bool>(focus_request())).is_some()
         {
             craft::ui::runtime::focus::request(ui.ctx(), craft::ui::runtime::focus::FocusTarget::Id(r.id));
