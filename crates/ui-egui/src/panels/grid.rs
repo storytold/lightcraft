@@ -381,7 +381,7 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let (generation, ids) = app.session.visible_shared();
     // header: source title + count
     let sel_n = app.session.selection.ids.len();
-    let chips = lightcraft_engine::filter_chips(&app.session.filter, &app.session.catalog);
+    let chips = app.session.view_chips();
     let total = app.session.source_total();
     let counted = super::chips::count_text(ids.len(), total, !chips.is_empty());
     let cnt = if sel_n > 0 { crate::i18n::tr_format!("{sel_n} selected · {counted}", counted = counted, sel_n = sel_n) } else { counted };
@@ -411,6 +411,9 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         };
         if let Some((title, body)) = loop_note {
             super::empty_message(ui, ui.max_rect(), &title, &body);
+        } else if chips.iter().any(|c| c.hidden().is_some()) {
+            // (also with a filter on: these match it)
+            super::empty_message(ui, ui.max_rect(), "These photos are hidden", "Choose View → Show Hidden Photos to see them again");
         } else if !chips.is_empty() {
             let body = match total {
                 Some(n) if n > 0 => {
@@ -2160,6 +2163,11 @@ pub(crate) fn preset_export_done(app: &mut LightcraftApp, ctx: &egui::Context, r
 }
 
 fn context_menu_delete(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    if Row::new(crate::i18n::tr("Hide Until Restart")).named("button:contextHide").show(ui)
+        && let Err(e) = app.run("photo.hide", json!({}))
+    {
+        app.toast_error(ui.ctx(), e);
+    }
     if crate::panels::trash_files::local_delete(app) {
         if Row::new(crate::i18n::tr(crate::panels::trash_files::MENU_LABEL))
             .enabled(crate::panels::trash_files::local_delete_enabled(app))

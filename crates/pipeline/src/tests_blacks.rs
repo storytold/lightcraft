@@ -46,7 +46,7 @@ fn camera_look() -> SourceInfo {
     SourceInfo { camera_tone: Some(curve), ..raw() }
 }
 
-/// A raw through a camera profile without a tone curve of its own: from V18 the fitted default curve
+/// A raw through a camera profile without a tone curve of its own: from V22 the fitted default curve
 /// ([`crate::default_tone`]).
 fn default_curve() -> SourceInfo {
     SourceInfo { default_tone: Some(0.0), ..raw() }
@@ -146,6 +146,76 @@ fn v31_keeps_local_proraw_and_display_blacks() {
     }
 }
 
+/// From V50 Blacks below 0 moves the black point of a rendered image: it darkens all the way down the slider, crushes a
+/// large share of the frame to black at -100 where V48 barely does, and leaves white on white.
+#[test]
+fn v50_blacks_move_the_black_point_of_rendered_images() {
+    let src = scene(1.0);
+    let at = |process, b| luma(&src, &SourceInfo::default(), &settings(process, &[("light.blacks", b)]));
+    let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len() as f32;
+    let black = |v: &[f32]| v.iter().filter(|&&y| y == 0.0).count();
+
+    let sweep = [0., -25., -50., -75., -100.].map(|b| at(Process::V50, b));
+    let means = sweep.each_ref().map(|v| mean(v));
+    assert!(means.windows(2).all(|w| w[1] < w[0]), "{means:?}");
+
+    let (neutral, full, old) = (&sweep[0], &sweep[4], at(Process::V48, -100.0));
+    let gained = black(full).saturating_sub(black(neutral));
+    assert!(gained > neutral.len() / 4, "V50 gained {gained} black pixels");
+    let old_gained = black(&old).saturating_sub(black(neutral));
+    assert!(old_gained < gained / 4, "V48 gained {old_gained}, V50 {gained}");
+
+    // inside a clipped highlight
+    let white = 480 + 460;
+    assert!(full[white] >= neutral[white] - 0.5 && full[white] > 254.0, "white {} vs {}", full[white], neutral[white]);
+}
+
+/// V50's rendered-source Blacks keeps hue: a dark orange gets darker and stays orange. Per channel its green reaches
+/// black while red is still well above it, which turns it red.
+#[test]
+fn v50_blacks_keep_the_hue_of_dark_orange() {
+    // sRGB (134, 70, 1) in the linear Rec.2020 working space, hue about 31°
+    let to_working = lightcraft_color::SRGB.to_space(&lightcraft_color::REC2020);
+    let orange = to_working.apply_f32([134u8, 70, 1].map(|v| lightcraft_color::transfer::srgb_to_linear(f32::from(v) / 255.0)));
+    let src = Rgb32f::filled(32, 32, orange);
+    // hue (degrees, for a colour with red largest and blue smallest) and Rec. 709 luma of the patch's mean
+    let at = |blacks| {
+        let mut s = DevelopSettings { process: Process::V50.version(), ..Default::default() };
+        controls::set(&mut s, "light.blacks", blacks);
+        let img = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(32, 32)).image;
+        let [r, g, b] = std::array::from_fn(|k| img.data.iter().map(|p| f32::from(p[k])).sum::<f32>() / img.data.len() as f32);
+        assert!(r > g && g >= b, "{blacks}: {r} {g} {b}");
+        (60.0 * (g - b) / (r - b), 0.2126 * r + 0.7152 * g + 0.0722 * b)
+    };
+    let (neutral, full) = (at(0.0), at(-100.0));
+    assert!((full.0 - neutral.0).abs() < 8.0, "hue {} -> {}", neutral.0, full.0);
+    assert!(full.1 < 0.8 * neutral.1, "luma {} -> {}", neutral.1, full.1);
+}
+
+/// V50 changes only Blacks below 0 on rendered images: Blacks above 0, Contrast, masked Blacks and every raw render as
+/// on V49.
+#[test]
+fn v50_keeps_every_other_blacks_and_contrast() {
+    let src = scene(1.0);
+    let at = |info: &SourceInfo, v: ProcessVersion, s: &DevelopSettings| deep(&src, info, &DevelopSettings { process: v, ..s.clone() });
+    let same = |info: &SourceInfo, s: &DevelopSettings| at(info, Process::V49.version(), s) == at(info, Process::V50.version(), s);
+    let rendered = SourceInfo::default();
+
+    let darker = settings(Process::V49, &[("light.blacks", -50.0), ("light.contrast", 20.0)]);
+    assert!(!same(&rendered, &darker));
+
+    assert!(same(&rendered, &settings(Process::V49, &[("light.blacks", 50.0), ("light.contrast", 20.0)])), "Blacks +50");
+    assert!(same(&rendered, &settings(Process::V49, &[("light.contrast", 20.0)])), "Contrast alone");
+    let mut masked = settings(Process::V49, &[]);
+    masked.masks = vec![gradient(lightcraft_develop::LocalAdjustments { blacks: -50.0, ..Default::default() })];
+    assert!(same(&rendered, &masked), "masked Blacks");
+    for info in [raw(), camera_look(), default_curve(), crate::tests_proraw::proraw_info()] {
+        for blacks in [-50.0, 50.0] {
+            assert!(same(&info, &settings(Process::V49, &[("light.blacks", blacks), ("light.contrast", 20.0)])), "raw Blacks {blacks}");
+        }
+    }
+}
+
 /// 16-bit samples of renders with global Blacks (and Contrast) set, on every kind of raw and a rendered image, for
 /// processes up to V30.
 fn locked_samples() -> Vec<[u16; 3]> {
@@ -168,7 +238,7 @@ fn locked_samples() -> Vec<[u16; 3]> {
 
 /// V1 to V30 render global Blacks exactly as main did before the even Blacks (V1 to V24 samples captured at
 /// d40eeca51, V28's at 325a11d72, V30's at ef072e5f9; V26's, which bounds white balance only at extreme tint,
-/// match V24's here), a saved 25 renders as V24, a saved 27 as V26 and a saved 29 as V28, and V31 takes the even
+/// match V24's here; V18's on the default curve are the generic curve's again, as in 0.23.0, #7576), a saved 25 renders as V24, a saved 27 as V26 and a saved 29 as V28, and V31 takes the even
 /// Blacks.
 #[test]
 fn processes_before_v31_keep_their_blacks() {
@@ -228,8 +298,8 @@ const LOCKED: [[u16; 3]; 420] = [
     [7403, 7403, 7403], [10621, 6563, 3775], [0, 8542, 10770], [13144, 4527, 12836], [0, 18040, 22010], [34949, 34949, 34949],
     [1, 1, 1], [4, 2, 1], [0, 7, 10], [32, 6, 31], [0, 10648, 13262], [33221, 33221, 33221],
     [7403, 7403, 7403], [10625, 6561, 3768], [0, 8542, 10770], [13143, 4528, 12835], [0, 18040, 22010], [34949, 34949, 34949],
-    [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 11726, 15769], [46609, 46609, 46609],
-    [25, 25, 25], [25, 25, 25], [25, 25, 25], [1843, 0, 1742], [0, 20507, 25221], [49022, 49022, 49022],
+    [1, 1, 1], [4, 2, 1], [0, 7, 10], [32, 6, 31], [0, 10648, 13262], [33221, 33221, 33221],
+    [7403, 7403, 7403], [10625, 6561, 3768], [0, 8542, 10770], [13143, 4528, 12835], [0, 18040, 22010], [34949, 34949, 34949],
     [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 11726, 15769], [46609, 46609, 46609],
     [25, 25, 25], [25, 25, 25], [25, 25, 25], [1843, 0, 1742], [0, 20507, 25221], [49022, 49022, 49022],
     [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 11726, 15769], [46609, 46609, 46609],

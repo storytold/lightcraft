@@ -28,6 +28,10 @@ Checked on 22 December 2026 against other camera makers' own names for their col
 
 The import dialog's option to copy each imported file to a second folder is labelled **Backup to**, and its parameter is `backup`. Both are ordinary descriptive words for what the option does: it keeps a backup copy. The label does not use another photo library's name for its version of this option. Checked 2026-11-27 against the naming standard's names list; no trademark search was run, since the label is plain descriptive wording.
 
+## Glow
+
+Effects > Glow is labelled **Glow**, with the styles **Bloom**, **Diffusion**, **Halation**, **Motion** and **Streak** and the sliders **Glow** (its amount), **Range**, **Spread**, **Warmth**, **Direction** and **Softness**. Each is an ordinary descriptive or optics word for what it does: bloom, diffusion and halation are the light-scattering effects of lenses, diffusion filters and film; motion and streak describe the shape of the trail. None is on the naming standard's names list. Checked 2026-12-10 against that list only; no trademark register search was run, since the labels are plain descriptive wording. The setting keys (`effects.glow.*`) and stored style values stay stable if a label changes.
+
 ## Temp slider scale
 
 The setting that spreads the Kelvin Temp slider is labelled **Temp slider scale**, with the choices **Standard**, **Logarithmic** and **Even in mireds**. Each is an ordinary descriptive word for how the track is spread. The stored value of Standard stays `lightroom`: an internal name, not shown. No trademark search was run, since the labels are plain descriptive wording.
@@ -65,3 +69,17 @@ The three metadata fields for scanned film (#5897) are labelled **Film stock**, 
 ## Measure Selection as a Roll and Negative Measurement
 
 The button that measures several selected scans of film negatives together (#5780) is labelled **Measure Selection as a Roll**, and the settings group that holds a scan's measurement in the copy, paste, sync and preset checklists is **Negative Measurement** (its partner is **Convert Negative**). Both are plain descriptive words for what they do: a roll is a roll of film, and the measurement is the scan's measurement. They use no other product's feature name. Checked 2026-12-16 against the naming standard's rules; no trademark search was run, since no product name is used.
+
+## Balanced Color
+
+The optional XMP example uses **Balanced Color** to describe a look that reduces saturation and lifts vibrance.
+[VSCO](https://vsco.co/vsco-education/journal/film-x-agfa-ultra-100), [Mastin Labs](https://mastinlabs.com/collections/lightroom-presets/products/fuji-pushed-lightroom)
+and [Skylum](https://marketplace.skylum.com/products/primary-colors) use the words descriptively in photography.
+[Topaz's Balance Color](https://docs.topazlabs.com/photo-ai/enhancements/balance-color) has a similar name and addresses colour casts.
+This example leaves white balance alone.
+
+On 2026-12-30 I checked the spaced and unspaced spellings of Balanced Color and Balanced Colour in
+[USPTO](https://tmsearch.uspto.gov/), [TMview](https://www.tmdn.org/tmview/) and [WIPO](https://branddb.wipo.int/).
+WIPO returned six exact matches for Balanced Color in Indonesia in Nice classes 29, 30 and 32 (food and drinks).
+I found no matching photography software mark in these searches or on [Adobe's list](https://www.adobe.com/legal/permissions/trademarks.html).
+The name describes the sample file only. This check does not establish legal clearance.

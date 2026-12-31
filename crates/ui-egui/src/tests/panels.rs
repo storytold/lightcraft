@@ -1115,6 +1115,9 @@ fn a_header_button_stays_with_a_folded_header() {
         assert!(h.app.ui.sidebar_section_collapsed(section));
         let (count, plus) = (widget(&h, &format!("sidebarSectionCount:{section}")), widget(&h, button));
         assert!(count.right() <= plus.left(), "{section}: the count {count:?} is left of the button {plus:?}");
+        assert!(plus.left() - count.right() < plus.width() / 2.0, "{section}: the count {count:?} sits next to the button {plus:?}");
+        let hit = h.app.widget_hits.iter().find(|(name, _)| name == button).expect("the header button has a real response").1.interact_rect;
+        assert!(hit.width() >= 24.0 && hit.height() >= 24.0, "{section}: the button remains an accessible target: {hit:?}");
         assert!((count.center().y - plus.center().y).abs() <= 0.5, "{section}: the header's row {count:?} and its button {plus:?} share a line");
     }
     // By Date has no button: its count goes where the others have theirs

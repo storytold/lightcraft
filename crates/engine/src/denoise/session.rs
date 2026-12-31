@@ -170,7 +170,7 @@ impl Session {
             self.denoise_cancel_outdated() == Some(id)
         };
         self.media.denoise.remove(id);
-        self.media.forget(id);
+        self.media.forget_pixels(id);
         self.denoise.failed.remove(&id);
         self.denoise_check_photo(id);
         if restart {
@@ -244,14 +244,14 @@ impl Session {
         for id in self.media.denoise.ids() {
             if !now.contains_key(&id) {
                 self.media.denoise.remove(id);
-                self.media.forget(id);
+                self.media.forget_pixels(id);
                 changed = true;
             }
         }
         for (id, spec) in now {
             if self.media.denoise.spec(id).is_none_or(|old| old.key != spec.key) {
                 self.media.denoise.set(id, spec);
-                self.media.forget(id);
+                self.media.forget_pixels(id);
                 changed = true;
             }
         }
@@ -274,14 +274,14 @@ impl Session {
         match self.media.denoise.spec(id) {
             Some(have) if have.key != spec.key => {
                 self.media.denoise.remove(id);
-                self.media.forget(id);
+                self.media.forget_pixels(id);
                 self.denoise.generation += 1;
             }
             None if spec.product.is_file() && product::is_current(&spec.product, &spec.key) => {
                 // made by an export, or by another session
                 self.denoise.products.insert(spec.key.clone());
                 self.media.denoise.set(id, spec);
-                self.media.forget(id);
+                self.media.forget_pixels(id);
                 self.denoise.generation += 1;
             }
             _ => {}
@@ -546,7 +546,7 @@ impl Session {
         for id in self.media.denoise.ids() {
             if self.media.denoise.spec(id).is_some_and(|s| gone.contains(&s.product)) {
                 self.media.denoise.remove(id);
-                self.media.forget(id);
+                self.media.forget_pixels(id);
             }
         }
         self.denoise.generation += 1;
