@@ -21,7 +21,7 @@
 
 use std::sync::{Arc, Mutex, Weak};
 
-use lightcraft_develop::{DevelopSettings, Process};
+use lightcraft_develop::{DevelopSettings, Process, Spot};
 use lightcraft_geom::{CropGeometry, Point};
 use lightcraft_raster::resample::Filter;
 use lightcraft_raster::{Plane, Rgb32f, par_join, par_rows};
@@ -577,9 +577,11 @@ pub fn clear_cache() {
 }
 
 /// The map of the photo `frame` shows (part of), measured or reused. Slider amounts, Exposure and the crop are
-/// independent of it; lens corrections, perspective, white balance and what runs before them are part of its key.
+/// independent of it; lens corrections, perspective, white balance, what runs before them, `spots` and the corrected eyes
+/// are part of its key. `spots`: the photo's as saved, not with the sources a window picks, so that a window and the
+/// whole picture share a map.
 /// Only a shared source's map is reused: nothing tells whether a borrowed one was edited since.
-pub(crate) fn for_frame(source: &Src<'_>, info: &SourceInfo, s: &DevelopSettings, frame: &Frame) -> Option<Arc<ClarityMap>> {
+pub(crate) fn for_frame(source: &Src<'_>, info: &SourceInfo, s: &DevelopSettings, spots: &[Spot], frame: &Frame) -> Option<Arc<ClarityMap>> {
     let src = source.image();
     if src.data.is_empty() || src.width == 0 || src.height == 0 {
         return None;
@@ -593,7 +595,8 @@ pub(crate) fn for_frame(source: &Src<'_>, info: &SourceInfo, s: &DevelopSettings
     let wb = crate::local::wb_matrix_for(info, s).map(|m| m.map(|r| r.map(f32::to_bits)));
     let negative = crate::negative::enabled(s).then(|| format!("{:?}", s.negative));
     let tones: Vec<u32> = curve.light.iter().map(|v| v.to_bits()).collect();
-    let key = crate::hash_of((format!("{frame:?}"), (w, h), wb, negative, (tones, curve.raw), s.process.process()));
+    let repairs = (!spots.is_empty() || !s.red_eye.is_empty()).then(|| format!("{spots:?} {:?}", s.red_eye));
+    let key = crate::hash_of((format!("{frame:?}"), (w, h), wb, negative, (tones, curve.raw), s.process.process(), repairs));
     let shared = source.shared();
     let find = |entries: &[CacheEntry], of: &Arc<Rgb32f>| {
         entries.iter().position(|e| {
@@ -614,6 +617,10 @@ pub(crate) fn for_frame(source: &Src<'_>, info: &SourceInfo, s: &DevelopSettings
         crate::negative::apply_in(&mut proxy, s, Some(&frame));
         crate::local_tone::apply_in(&mut proxy, info, s, &frame);
         crate::local::white_balance(&mut proxy, info, s);
+        // what a repair removed must not come back through the blur
+        let ppl = frame.px_per_long(w);
+        crate::spots::apply(&mut proxy, spots, &frame, ppl, crate::spots::HealMethod::of(s));
+        crate::redeye::apply(&mut proxy, &crate::redeye::resolve(src, s, &frame, w, h, ppl));
         let valid = shown(&frame, w, h);
         ClarityMap::build(proxy.map(log_lum), valid.as_deref(), curve).map(Arc::new)
     });

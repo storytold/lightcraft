@@ -18,6 +18,9 @@ map is measured on a render of the uncropped photo of at most 512 px, and every 
 coordinates: previews, crops, zoomed windows and exports, on the CPU and the GPU. It takes about 13 MB for a 3:2 photo,
 and up to four are kept, each for as long as its picture is the one it was measured on.
 
+The map is measured after Remove, Heal, Clone, Fill, Red Eye and Pet Eye, so what a repair took out doesn't come back
+through it. Changing a repair measures it again.
+
 A mask scales the strength at each pixel. Its Clarity adds to the global one, and the sum is held to −100..100.
 
 ## Tones
@@ -65,4 +68,5 @@ The finest detail is computed at the output's own resolution, from the pixel's o
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-31 | minor | The map is measured after repairs (#209) |
 | 2026-12-27 | minor | First version: process V46 (#209) |

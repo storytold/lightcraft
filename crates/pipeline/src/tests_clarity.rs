@@ -2,12 +2,12 @@
 
 use std::sync::Arc;
 
-use lightcraft_develop::{DevelopSettings, LocalAdjustments, Mask, MaskComponent, MaskOp, MaskShape, Process, WbMode};
+use lightcraft_develop::{DevelopSettings, LocalAdjustments, Mask, MaskComponent, MaskOp, MaskShape, Process, RedEye, Spot, SpotMode, WbMode};
 use lightcraft_geom::{Point, Rect};
 use lightcraft_raster::{Rgb32f, Rgba8};
 
 use crate::clarity::STRIDE;
-use crate::{RenderRequest, SourceInfo, plan, plan_shared, render};
+use crate::{RenderRequest, SourceInfo, StageCache, plan, plan_shared, render, render_cached};
 
 const W: usize = 480;
 const H: usize = 320;
@@ -157,6 +157,53 @@ fn an_edited_picture_gets_a_map_of_its_own() {
     edit(Arc::make_mut(&mut shared)); // (the same pixels in memory, edited)
     let map = || plan_shared(&shared, &info, &s, &req).clarity.expect("the square needs a map");
     assert!(Arc::ptr_eq(&map(), &map()), "the same picture's map is reused");
+}
+
+#[test]
+fn a_removed_object_stays_removed() {
+    // gray with a band of another tone, so that the repaired picture still needs a map
+    let picture = |object: f32| {
+        Rgb32f::from_fn(512, 512, |x, y| {
+            let on = (240..272).contains(&x) && (240..272).contains(&y);
+            [if on {
+                object
+            } else if y >= 448 {
+                0.05
+            } else {
+                0.18
+            }; 3]
+        })
+    };
+    let (info, req) = (SourceInfo::default(), RenderRequest::fit(512, 512));
+    let clean = picture(0.18);
+    let clone = Spot {
+        mode: SpotMode::Clone,
+        points: vec![Point::new(0.5, 0.5)],
+        size: 32.0 / 512.0,
+        feather: 0.0,
+        source_offset: Some(Point::new(0.25, 0.0)),
+        ..Default::default()
+    };
+    for amount in [-100.0, 100.0] {
+        let object = Arc::new(picture(1.0));
+        let mut s = settings(amount);
+        let expected = render(&clean, &info, &s, &req).image;
+        // its map without the repair is in the cache when the repair is made
+        assert!(plan_shared(&object, &info, &s, &req).clarity.is_some());
+        s.spots = vec![clone.clone()];
+        assert!(render(&object, &info, &s, &req).image == expected, "measured anew, Clarity {amount}");
+        assert!(render_cached(&object, &info, &s, &req, &StageCache::default()).image == expected, "after the unrepaired map, Clarity {amount}");
+    }
+}
+
+#[test]
+fn a_corrected_eye_does_not_shine_again() {
+    // Pet Eye turns both glows equally dark, so Clarity can't tell them apart
+    let picture = |glow: f32| Rgb32f::from_fn(512, 512, |x, y| [if (x as f32 - 255.5).hypot(y as f32 - 255.5) < 20.0 { glow } else { 0.1 }; 3]);
+    let mut s = settings(-100.0);
+    s.red_eye = vec![RedEye { rx: 0.06, ry: 0.06, pet: true, ..Default::default() }];
+    let centre = |glow| shot(&picture(glow), false, &s, 512, 512).get(256, 256);
+    assert_eq!(centre(0.5), centre(1.0));
 }
 
 #[test]

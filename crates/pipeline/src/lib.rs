@@ -689,6 +689,7 @@ pub fn plan_shared<'a>(src: &Arc<Rgb32f>, info: &SourceInfo, s: &'a DevelopSetti
 // Scene-linear taps and brush validation use the frame without measuring the haze and Clarity maps (`maps`).
 fn plan_with<'a>(source: &Src<'_>, info: &SourceInfo, s: &'a DevelopSettings, req: &RenderRequest, maps: bool) -> Plan<'a> {
     let src = source.image();
+    let saved_spots = &s.spots;
     let (resolved, profile_look_applied) = profiles::resolve(s, info);
     let mut settings: Cow<'a, DevelopSettings> = match resolved {
         Cow::Borrowed(b) => upright::resolve(src, info, b),
@@ -726,7 +727,7 @@ fn plan_with<'a>(source: &Src<'_>, info: &SourceInfo, s: &'a DevelopSettings, re
     });
     let hs_range = hs_range.flatten();
     let haze = (maps && haze::wanted(s)).then(|| haze::for_frame(src, info, s, &frame));
-    let clarity = if maps && clarity::wanted(s) { clarity::for_frame(source, info, s, &frame) } else { None };
+    let clarity = if maps && clarity::wanted(s) { clarity::for_frame(source, info, s, saved_spots, &frame) } else { None };
     let full = (frame.clone(), full_w, full_h);
     let (frame, w, h) = match req.window {
         Some(win) => {

@@ -1431,6 +1431,12 @@ fn v46_clarity_matches_cpu() {
         check_hdr(&format!("V46 raw HDR Clarity {amount}"), &src, &raw, &s, &whole, false);
     }
 
+    // a repair, which the map holds too
+    let spot =
+        lightcraft_develop::Spot { points: vec![Point::new(0.4, 0.5)], size: 0.05, source_offset: Some(Point::new(0.2, 0.0)), ..Default::default() };
+    let repaired = DevelopSettings { spots: vec![spot], ..s.clone() };
+    check("V46 Clarity 100 over a repair", &src, &raw, &repaired, &whole);
+
     // what follows it: Exposure with its shoulder, Dehaze, local tone
     s.light.exposure = 1.2;
     s.light.highlights = -60.0;
