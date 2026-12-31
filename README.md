@@ -693,6 +693,11 @@ Current prebuilt FreeBSD release packages require FreeBSD 15.1 or later. They ar
 |---|---|---|
 | Static site | `lightcraft-web-<ver>.zip` | Runs in a modern browser; host it on any static server |
 
+### iPad (community app)
+
+[LightCraft for iPad](https://github.com/XRTce/lightcraft-ipados) is a native iPadOS app on LightCraft's engine, for iPadOS 26 or later. It is an
+independent community project, not made or supported by the ArtCraft team: please report its problems [there](https://github.com/XRTce/lightcraft-ipados/issues).
+
 <br>
 
 ## The Crafting Apps
