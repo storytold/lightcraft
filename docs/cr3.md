@@ -223,8 +223,11 @@ The white level is Canon's specular white from `ColorData` (the word after the
 normal white level), not the sensor's saturation point. On the RP at ISO 100
 it is 14558 while samples clip at 16383. At the −⅓-stop ISOs, which pull a
 higher analog ISO down digitally, it drops further: 11062 at ISO 5000, where
-red saturates near 13668. Samples above the white level render as clipped.
-Whether Lightroom recovers them has not been measured.
+red saturates near 13668. When enough samples lie above that level, a full decode
+raises the white level to cover them (16383 on the RP at ISO 100) and adds the
+difference to `baseline_exposure`, so lower tones keep their brightness. A
+header-only probe reports the exposure without it. Whether Lightroom recovers
+these samples has not been measured.
 
 ## Colour limits
 

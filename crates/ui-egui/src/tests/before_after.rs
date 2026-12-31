@@ -72,6 +72,40 @@ fn wb_selector_picks_the_same_point_in_the_before_view() {
     }
 }
 
+/// A targeted drag adjusts the colour under the point it was pressed at, whichever view of a side-by-side Before / After
+/// layout that is, also when the pointer is in the other view by the time the drag is recognized.
+#[test]
+fn a_targeted_drag_stays_with_the_view_it_was_pressed_in() {
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+    let id = h.app.session.visible_cloned()[2];
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id.0], "active": id.0}}), T);
+    h.app.ui.view = ViewMode::Detail;
+    h.app.ui.before_after = BeforeAfter::SideBySide;
+    h.settle(SETTLE);
+    let (img, canvas) = (h.app.image_rect.expect("After view on screen"), h.app.canvas_rect.expect("canvas"));
+    let after = img.center();
+    let before = egui::pos2(2.0 * canvas.center().x - after.x, after.y);
+    assert!(before.x < canvas.center().x && after.x > canvas.center().x, "a view on each side: {before:?} {after:?}");
+    let unedited = h.app.session.develop_of(id);
+    let up = egui::vec2(0.0, -60.0);
+    let mut drag = |from: egui::Pos2, to: egui::Pos2| {
+        h.app.ui.tool = "tat:lum".into();
+        h.step();
+        let r = h.request("ui.drag", json!({"x": from.x, "y": from.y, "toX": to.x, "toY": to.y, "steps": 1}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        let edited = h.app.session.develop_of(id);
+        h.request("engine.execute", json!({"command": "edit.undo"}), T);
+        edited
+    };
+    let within = drag(after, after + up);
+    assert_ne!(within, unedited, "the drag adjusts the photo");
+    assert_eq!(drag(before, before + up), within, "in the Before view");
+    assert_eq!(drag(before, after + up), within, "from the Before view into the After view");
+    assert_eq!(drag(after, before + up), within, "and back");
+}
+
 /// A click at Fit zooms in on the point clicked whichever view of a side-by-side or top/bottom
 /// Before / After layout it lands in: both views then show the same part of the photo. A click
 /// on the Before view used to be measured against the After view's rectangle, so it zoomed in on

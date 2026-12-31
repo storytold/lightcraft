@@ -14,6 +14,7 @@ use serde_json::json;
 
 use crate::LightcraftApp;
 use crate::panels::detail::Gesture;
+use crate::state::ClippingWarnings;
 use crate::theme::Tokens;
 use crate::widgets::{register, shown_value};
 
@@ -123,9 +124,70 @@ pub fn clipping_rects_in(plot: Rect, scroll_bar_width: f32, scroll_bar_outer_mar
     ]
 }
 
+/// A left click on the plot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PlotClick {
+    First,
+    /// The second one of a double-click, and the clipping warnings shown before its first.
+    Second {
+        before: ClippingWarnings,
+    },
+}
+
+/// A plot click's time and place, the histogram it was on (each photo has its own) and the clipping warnings shown
+/// before it.
+type LastClick = (f64, Pos2, egui::Id, ClippingWarnings);
+
+fn last_click_id() -> egui::Id {
+    egui::Id::unique("histogram-last-plot-click")
+}
+
+/// Forget the plot's last click: the next one is a first one. For a click on a corner button, or outside the plot, as it
+/// comes between.
+pub fn forget_plot_click(ctx: &egui::Context) {
+    let _ = take_plot_click(ctx);
+}
+
+/// Whether a mouse button went down outside `resp` this frame.
+pub fn pressed_elsewhere(ctx: &egui::Context, resp: &Response) -> bool {
+    ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::PointerButton { pos, pressed: true, .. } if !resp.rect.contains(*pos))))
+}
+
+fn take_plot_click(ctx: &egui::Context) -> Option<LastClick> {
+    ctx.data_mut(|d| {
+        let last = d.get_temp::<LastClick>(last_click_id());
+        d.remove::<LastClick>(last_click_id());
+        last
+    })
+}
+
+/// What this frame's click on the plot (`resp`) is, with the warnings `shown` now. Only two clicks on the plot itself
+/// make a double-click: the framework also counts one on a corner button, or with another mouse button, before them.
+pub fn plot_click(ctx: &egui::Context, resp: &Response, shown: ClippingWarnings) -> PlotClick {
+    let last = take_plot_click(ctx);
+    // (none for a click from the keyboard)
+    let Some(pos) = resp.interact_pointer_pos() else { return PlotClick::First };
+    let (now, releases) = ctx.input(|i| {
+        let left = |e: &&egui::Event| matches!(e, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. });
+        (i.time, i.events.iter().filter(left).count())
+    });
+    // both clicks in one slow frame: the first has switched nothing
+    if releases > 1 && resp.double_clicked() {
+        return PlotClick::Second { before: shown };
+    }
+    let (delay, dist) = ctx.options(|o| (o.input_options.max_double_click_delay, o.input_options.max_click_dist));
+    match last {
+        Some((at, from, on, before)) if on == resp.id && now - at < delay && from.distance(pos) < dist => PlotClick::Second { before },
+        _ => {
+            ctx.data_mut(|d| d.insert_temp::<LastClick>(last_click_id(), (now, pos, resp.id, shown)));
+            PlotClick::First
+        }
+    }
+}
+
 /// The histogram's pointer input for this frame: the press locks its zone and opens the interaction,
-/// the drag moves that control, a double-click resets it. Returns what the highlight and the readout
-/// should show, `None` when the pointer is nowhere near a zone.
+/// the drag moves that control, a double-click (`double`: this is its second click, [`plot_click`]) resets it. Returns
+/// what the highlight and the readout should show, `None` when the pointer is nowhere near a zone.
 ///
 /// Call it only on a pass that draws for real: it writes develop commands and closes the interaction, so a
 /// measuring run (a sizing pass, the SDK's measure) must not take the pointer's release (`histogram` gates it on
@@ -133,7 +195,7 @@ pub fn clipping_rects_in(plot: Rect, scroll_bar_width: f32, scroll_bar_outer_mar
 ///
 /// `plot` is the plot's rect: the strip under it (the readout and the EXIF line) is not a zone, and
 /// neither are the clipping buttons in the plot's top corners, which take their own presses.
-pub fn interact(app: &mut LightcraftApp, ui: &egui::Ui, resp: &Response, plot: Rect, id: PhotoId) -> Option<Active> {
+pub fn interact(app: &mut LightcraftApp, ui: &egui::Ui, resp: &Response, plot: Rect, id: PhotoId, double: bool) -> Option<Active> {
     let width = plot.width();
     let clips = clipping_rects(ui, plot);
     let in_plot = |q: Pos2| plot.contains(q) && !clips.iter().any(|c| c.contains(q));
@@ -188,7 +250,7 @@ pub fn interact(app: &mut LightcraftApp, ui: &egui::Ui, resp: &Response, plot: R
         }
     }
     // 3. a double-click in a zone puts that control back to its default, in one undo step
-    if resp.double_clicked()
+    if double
         && let Some(zone) = pressed
         && let Some(spec) = zone.spec()
     {
