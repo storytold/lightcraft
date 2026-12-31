@@ -1764,6 +1764,11 @@ fn exported_spreads(tag: &str, dng: Vec<u8>) -> (f64, f64) {
     (plain, clean)
 }
 
+/// Not denoised, to within what an export on the GPU and one on the CPU differ by (the GPU may become ready in between).
+fn same_spread(plain: f64, clean: f64) -> bool {
+    (plain - clean).abs() < 0.1 * plain + 1e-4
+}
+
 /// A frame that is bright all over, but not clipped, still has noise to measure; a blown one has none, and is exported
 /// as it is instead of failing.
 #[test]
@@ -1771,7 +1776,7 @@ fn an_x_trans_photo_that_is_bright_all_over_is_exported() {
     let (plain, clean) = exported_spreads("xtrans-bright", six_by_six_dng(240, 240, "X-Trans", 14_750));
     assert!(clean < 0.5 * plain, "less noise: {plain} then {clean}");
     let (plain, clean) = exported_spreads("xtrans-blown", six_by_six_dng(240, 240, "X-Trans", 17_000));
-    assert_eq!(plain, clean);
+    assert!(same_spread(plain, clean), "{plain} then {clean}");
 }
 
 /// Another 6 × 6 layout with X-Trans's 20 greens is not X-Trans: its export comes out without denoise, not as an error.
@@ -1781,7 +1786,7 @@ fn only_the_x_trans_layout_is_taken_for_x_trans() {
     assert!((0..36).all(|i| crate::denoise::is_xtrans(&xtrans.shifted(i % 6, i / 6))));
     let other = "GGGGGRBGBGBGGRGRGRBGBGBGGRGRGRRGBGBG";
     let (plain, clean) = exported_spreads("not-xtrans", six_by_six_dng(240, 240, other, 4000));
-    assert_eq!(plain, clean);
+    assert!(same_spread(plain, clean), "{plain} then {clean}");
 }
 
 /// A model for Bayer sensors is never run on, or silently swapped for, an X-Trans photo: the reason says what to choose.

@@ -78,6 +78,7 @@
   into a coarse mottle first. The switch, the Amount and exports work as for other raws. The Amount starts at 70 the first
   time on these cameras. An installed model for Bayer sensors is still not used on them: the panel says to choose
   Built-in. It runs on the processor only for now. See [AI Denoise](denoise.md#x-trans).
+
 ### Large libraries
 - The catalog takes less space on disk: a photo's record states only what was set (no empty fields, no default develop
   settings). A synthetic test photo with no metadata went from 3.2 kB to 0.2 kB. The saving depends on your photos:
