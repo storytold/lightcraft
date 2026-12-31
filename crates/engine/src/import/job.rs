@@ -1754,7 +1754,12 @@ impl ImportJob {
                     // (Before shows the import look, which a preset or sidecar can leave out of the settings; a raw that
                     // brings a deleted DNG back is converted anyway: that photo keeps its own settings)
                     let restores = info.content_hash.as_ref().is_some_and(|hash| out.regenerate.contains_key(hash));
-                    let dng = AsDng::of(asked, &info, || !restores && self.scan_reader.uses_infrared(&path, &info, sidecar.as_ref()));
+                    let dng = AsDng::of(
+                        asked,
+                        &info,
+                        || !restores && self.scan_reader.uses_infrared(&path, &info, sidecar.as_ref()),
+                        || !restores && self.scan_reader.uses_camera_offset(&path, &info, sidecar.as_ref()),
+                    );
                     plan.slots.push(Slot::Transfer);
                     // (transfers of one folder and name family can take each other's names, so they never run together)
                     plan.pending_families.insert(family);

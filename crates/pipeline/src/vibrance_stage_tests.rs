@@ -117,6 +117,16 @@ fn v41_changes_only_vibrance_on_raws() {
     assert!(VibranceStage::new(&on(Process::V41, 60.0), &raw(), true).is_none());
 }
 
+/// An offset that applies from V49 only (the Sony α7CR's) reaches the rule there and not on V41.
+#[test]
+fn the_rule_reads_a_v49_offset_from_v49() {
+    let later = SourceInfo { default_tone_later: 0.35, ..default_curve(0.0) };
+    let stage = |p: Process, info: &SourceInfo| VibranceStage::new(&on(p, 60.0), info, false).unwrap();
+    assert_eq!(stage(Process::V41, &later), stage(Process::V41, &default_curve(0.0)));
+    assert_eq!(stage(Process::V49, &later), stage(Process::V49, &default_curve(0.35)));
+    assert_ne!(stage(Process::V49, &later), stage(Process::V49, &default_curve(0.0)));
+}
+
 /// A raw saved on V37, the latest process before V41, or on a number between them, keeps its Vibrance until Update to
 /// Current Process: it renders as on V31, whose Vibrance V37 kept, and changes only once its process does.
 #[test]

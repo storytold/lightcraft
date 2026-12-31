@@ -5923,6 +5923,7 @@ name = "lightcraft-engine"
 version = "0.24.0"
 dependencies = [
  "ab_glyph",
+ "bytemuck",
  "chrono",
  "craft-control",
  "craft-docpath",
