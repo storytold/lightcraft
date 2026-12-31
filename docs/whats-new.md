@@ -53,6 +53,11 @@
 - Print… and Contact Sheet PDF… placed the selected photos in the order you had clicked them, so a Shift+click upwards
   or a new sort left them mixed up on the page. They now come in the order the grid shows them, as exports do.
 
+### File and folder names use the camera's plain name
+- `{camera}` in a file name, a subfolder or a slideshow caption now gives the name the Info panel shows: "Nikon Z 8"
+  instead of "NIKON CORPORATION NIKON Z 8", "Canon EOS R5" instead of "Canon Canon EOS R5". Existing files keep their
+  names. If your import folders contain `{camera}`, new imports go into a folder with the new name.
+
 ### Set as Before uses the version you picked
 - With two versions of the same name, for example made from two "Exposure" steps, Set as Before on the newer one showed
   the older one on the Before side. It now uses the version you right-clicked.
@@ -696,6 +701,11 @@
 - A photo's only file could be deleted, or replaced by another shot of the same name, when a camera connected by cable
   was read again. It happened when the library had added the file from LightCraft's temporary camera folder through a
   link to that folder. Such a file is now recognised as in use and left alone (issue #7088).
+
+### Locate Missing File says when a raw keeps its embedded preview
+- A raw shown from its embedded preview is developed from its raw data once a version of LightCraft can read it. When
+  you located such a photo's moved file and its old Smart Preview couldn't be replaced, the photo kept the embedded
+  preview without a word. A notice now says so, why, and how to try again (issue #7342).
 
 ## 0.24.0 (2026-12-24)
 
