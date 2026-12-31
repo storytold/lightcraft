@@ -404,6 +404,22 @@ fn compose_to_apply(
     Some(composed)
 }
 
+/// Measure the scan of photo `id` again for `next`, what `preset` gives it, when the preset changes the balance choice
+/// ([`super::negative::measure_for_preset_choice`]). That can decode the file, which records its white: the number the
+/// preset leaves alone is the old one's then, so the white balance is composed again. The measurement stays.
+fn measure_to_apply(s: &mut Session, id: PhotoId, before: &DevelopSettings, next: &mut DevelopSettings, preset: &Preset, amount: f64) -> Result<()> {
+    let as_shot = |s: &Session| s.catalog.photo(id).and_then(|p| p.as_shot_wb);
+    let stored = as_shot(s);
+    super::negative::measure_for_preset_choice(s, id, before, next, &preset.settings, "preset.apply")?;
+    if wb_partial_names_one_field(&preset.settings)
+        && as_shot(s) != stored
+        && let Some(again) = s.preset_composed(id, preset, amount)
+    {
+        next.wb = again.wb;
+    }
+    Ok(())
+}
+
 /// Whether `partial`'s white balance names one of the two numbers, and not both or neither: the partials
 /// [`prepare_photo_for_wb_partial`] prepares the photo for.
 pub(crate) fn wb_partial_names_one_field(partial: &Value) -> bool {
@@ -2110,7 +2126,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     masks_skipped += fallbacks.masks_skipped;
                     // (a preset that names only the balance choice measures the scan again)
                     // (a photo whose scan can't be measured keeps its own settings, as its preview shows, and doesn't stop the others)
-                    if let Err(e) = super::negative::measure_for_preset_choice(s, id, &before, &mut next, &preset.settings, "preset.apply") {
+                    if let Err(e) = measure_to_apply(s, id, &before, &mut next, &preset, amount) {
                         log::warn!("Measuring photo {} for preset {}: {e}", id.0, preset.id);
                         continue;
                     }

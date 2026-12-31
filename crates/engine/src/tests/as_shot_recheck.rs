@@ -268,7 +268,63 @@ fn a_white_that_a_measurement_brings_counts_for_the_other_number() {
     let measured = json!({"base": [0.8, 0.6, 0.4], "black": [0.7, 0.5, 0.3], "white": [0.1, 0.1, 0.1]});
     s.execute("develop.merge", &json!({"settings": {"negative": {"enabled": true, "measured": measured}}})).unwrap();
     assert_eq!(s.catalog.photo(ids[0]).unwrap().as_shot_wb, Some(WRONG), "not decoded yet");
-    s.media.file_loader = Some(Arc::new(|_, _, _| {
+    decoding_a_scan(&mut s, &Arc::default());
+    let settings = json!({"wb": {"temp": 5500.0, "scale": "kelvin"}, "negative": {"measure_neutral": false}});
+    s.execute("develop.merge", &json!({"settings": settings})).unwrap();
+    assert_eq!(s.catalog.photo(ids[0]).unwrap().as_shot_wb, Some(RIGHT));
+    assert_eq!(wb(&s, ids[0]), (5500.0, RIGHT.1));
+
+    // the same for a preset on two photos without a content hash, whose headers aren't read for their white
+    let preset = lightcraft_develop::Preset {
+        id: "user.scan".into(),
+        name: "Scan".into(),
+        group: "User".into(),
+        settings: json!({"wb": {"mode": "custom", "temp": 5500.0, "scale": "kelvin"}, "negative": {"measure_neutral": false}}),
+        builtin: false,
+        favorite: false,
+    };
+    for (amount, temp) in [(100, 5500.0), (50, 5000.0)] {
+        let (_dir, mut s, ids, _) = imported(&format!("measured-preset{amount}"), WRONG);
+        for &id in &ids {
+            let p = s.catalog.photo(id).unwrap().clone();
+            let op = lightcraft_catalog::Op::SetContent {
+                id,
+                width: p.width,
+                height: p.height,
+                file_size: p.file_size,
+                content_hash: None,
+                preview_only: None,
+                preview_checked: p.preview_checked.clone(),
+            };
+            s.catalog.apply(op).unwrap();
+            s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+            // (with a tint stored under As Shot, which never showed it)
+            let white = json!({"mode": "asShot", "temp": 5000.0, "tint": 35.0, "scale": "kelvin"});
+            s.execute("develop.merge", &json!({"settings": {"wb": white, "negative": {"enabled": true, "measured": measured}}})).unwrap();
+            assert_eq!(s.catalog.photo(id).unwrap().as_shot_wb, Some(WRONG), "not decoded yet");
+        }
+        let loads = Arc::new(AtomicUsize::new(0));
+        decoding_a_scan(&mut s, &loads);
+        let before = s.develop_of(ids[0]).unwrap().negative.measured;
+        s.add_presets(vec![preset.clone()]);
+        let params = json!({"id": s.presets.last().unwrap().id, "ids": [ids[0].0, ids[1].0], "amount": amount});
+        s.execute("preset.apply", &params).unwrap();
+        for &id in &ids {
+            let (t, tint) = wb(&s, id);
+            assert!((t - temp).abs() < 1.0 && (tint - RIGHT.1).abs() < 0.5, "{amount} %: {t} / {tint}");
+            let d = s.develop_of(id).unwrap();
+            let kept = !d.negative.measure_neutral && d.negative.measured.is_some() && d.negative.measured != before;
+            assert!(kept, "{amount} %: the new measurement");
+        }
+        assert_eq!(loads.load(Ordering::Relaxed), ids.len(), "{amount} %: one read of each photo");
+    }
+}
+
+/// The photo's decode gives a scan that can be measured, with [`RIGHT`] as its white; `loads` counts them.
+fn decoding_a_scan(s: &mut Session, loads: &Arc<AtomicUsize>) {
+    let loads = loads.clone();
+    s.media.file_loader = Some(Arc::new(move |_, _, _| {
+        loads.fetch_add(1, Ordering::Relaxed);
         let info = lightcraft_pipeline::SourceInfo { raw: true, as_shot_temp: RIGHT.0, as_shot_tint: RIGHT.1, ..Default::default() };
         let mut scan = lightcraft_raster::Rgb32f::filled(60, 40, [0.0; 3]);
         for (i, px) in scan.data.iter_mut().enumerate() {
@@ -277,10 +333,6 @@ fn a_white_that_a_measurement_brings_counts_for_the_other_number() {
         }
         Ok((scan, info))
     }));
-    let settings = json!({"wb": {"temp": 5500.0, "scale": "kelvin"}, "negative": {"measure_neutral": false}});
-    s.execute("develop.merge", &json!({"settings": settings})).unwrap();
-    assert_eq!(s.catalog.photo(ids[0]).unwrap().as_shot_wb, Some(RIGHT));
-    assert_eq!(wb(&s, ids[0]), (5500.0, RIGHT.1));
 }
 
 /// A file that can't be read is tried once in a drag, not at every step, and again by the next edit. So is each of two.
