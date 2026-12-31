@@ -1614,6 +1614,13 @@ fn a_rejects_folder_that_is_a_link_takes_nothing() {
     assert_eq!((file_of(&s, ids[0]), file_of(&s, ids[1])), (dir.path("one/a.jpg"), dir.path("two/Rejects/a.jpg")), "{r}");
     assert!(dir.0.join("two/Rejects/a.jpg").is_file());
     assert!(std::fs::read_dir(dir.0.join("all")).unwrap().next().is_none(), "nothing went through the link");
+
+    // nor back out of it
+    let archived = add_file(&mut s, &dir.path("one/Rejects/b.jpg"), "JPEG");
+    std::fs::write(dir.0.join("all/b.xmp"), "<x/>").unwrap();
+    let r = s.execute("photo.returnRejects", &json!({"ids": [archived.0]})).unwrap();
+    assert_eq!((&r["moved"], &r["stayed"][0]["id"]), (&json!(0), &json!(archived.0)), "{r}");
+    assert!(["all/b.jpg", "all/b.xmp"].iter().all(|file| dir.0.join(file).is_file()));
 }
 
 /// Else the missing photo would be found again, as the file of the one that moved.

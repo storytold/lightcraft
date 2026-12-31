@@ -17,6 +17,15 @@ fn is_rejects(dir: &Path) -> bool {
     dir.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.eq_ignore_ascii_case(FOLDER))
 }
 
+/// Refuse a `Rejects` folder that is a link. Other shoots can have a link to the same folder, where photos and sidecars of
+/// one name would meet, and what is in it isn't from beside the link.
+fn not_a_link(rejects: &Path) -> std::result::Result<(), String> {
+    if rejects.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!("{} is a link to another folder", rejects.display()));
+    }
+    Ok(())
+}
+
 /// Whether a photo of the library has its file at `path`, there or missing, without regard to case or to the links that
 /// lead there. Only a folder named like the one of `path` is looked up on disk: the library can have files of this name in
 /// many folders, some on a drive that takes long to answer.
@@ -161,10 +170,7 @@ fn move_rejects(s: &mut Session, p: &Value) -> Result<Value> {
                 Err("another photo of the same file is not rejected".into())
             } else {
                 let into = dir.join(FOLDER);
-                // (other shoots can have a link to the same folder, where photos and sidecars of one name would meet)
-                if into.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
-                    return Err(format!("{} is a link to another folder", into.display()));
-                }
+                not_a_link(&into)?;
                 Ok(Some(into))
             }
         });
@@ -198,7 +204,13 @@ fn return_rejects(s: &mut Session, p: &Value) -> Result<Value> {
     let mut moves = Moves::default();
     for id in s.targets(p)? {
         let photo = s.catalog.photo(id).ok_or_else(|| bad(C, format!("no photo {}", id.0)))?;
-        moves.add(&s.catalog, photo, |dir| Ok(is_rejects(dir).then(|| dir.parent().map(Path::to_path_buf)).flatten()));
+        moves.add(&s.catalog, photo, |dir| {
+            if !is_rejects(dir) {
+                return Ok(None);
+            }
+            not_a_link(dir)?;
+            Ok(dir.parent().map(Path::to_path_buf))
+        });
     }
     moves.leave_refused(s);
     moves.run(s, &|n| format!("Move {n} Photo{} Back from “{FOLDER}”", if n == 1 { "" } else { "s" }))
@@ -227,7 +239,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Back from Rejects Folder",
             ["Photo", "Set Flag"],
             None,
-            "{ids?, id?} — move the files of the photos (default: the selection) that are in a `Rejects` folder, whatever their flag is now, with their XMP sidecars back into the folder that holds it, and relink them. Never overwrites; photos elsewhere are ignored; what can't move stays, with the reason. One undo step → {moved: files, stayed: [{id, name, reason}]}",
+            "{ids?, id?} — move the files of the photos (default: the selection) that are in a `Rejects` folder, whatever their flag is now, with their XMP sidecars back into the folder that holds it, and relink them. Never overwrites; photos elsewhere are ignored; what can't move stays, with the reason, also when that `Rejects` folder is a link. One undo step → {moved: files, stayed: [{id, name, reason}]}",
             always,
             return_rejects
         ),
