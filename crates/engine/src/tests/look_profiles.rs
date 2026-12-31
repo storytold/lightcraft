@@ -1361,6 +1361,318 @@ fn read_their_sidecar_after_a_profile_change(src: &Path, lib: &Path) -> (Session
     (s, photo, imported_with)
 }
 
+/// Rewrite a closed library's snapshot as catalog format `version`, clearing `sidecar_read_profile` on every photo and
+/// dropping its log, so opening it reproduces a library written by that earlier format (#6079).
+fn rewrite_library_as_version(lib: &Path, version: u32) {
+    let snap_path = lib.join("catalog.snap");
+    let mut snap: Value = serde_json::from_slice(&std::fs::read(&snap_path).unwrap()).unwrap();
+    snap["version"] = json!(version);
+    if version < 34
+        && let Some(obj) = snap.as_object_mut()
+    {
+        obj.remove("defaults");
+    }
+    if let Some(photos) = snap.pointer_mut("/catalog/photos").and_then(Value::as_object_mut) {
+        for photo in photos.values_mut() {
+            if let Some(obj) = photo.as_object_mut() {
+                obj.remove("sidecar_read_profile");
+            }
+        }
+    }
+    std::fs::write(&snap_path, serde_json::to_vec(&snap).unwrap()).unwrap();
+    let _ = std::fs::remove_file(lib.join("catalog.log"));
+}
+
+/// A pre-v23 sidecar with another app's `crs:Look` and no `lc:settings`.
+fn foreign_look_xmp(name: &str, uuid: &str) -> String {
+    preset_naming_mb1(uuid).replace(r#"crs:Name="mb1 profile""#, &format!(r#"crs:Name="{name}""#))
+}
+
+/// A minimal raw container (TIFF whose IFD0 points at an embedded JPEG) for shared-stem sidecar ownership tests.
+fn write_raw_fixture(path: &Path) {
+    use lightcraft_codecs::{ChromaSubsampling, EncodeImage, EncodeMeta, Samples, encode_jpeg};
+    let px: Vec<u8> = (0..48 * 32).flat_map(|i| [(i % 251) as u8, 91, 201]).collect();
+    let j = encode_jpeg(&EncodeImage::new(48, 32, 3, Samples::U8(&px)), 90, ChromaSubsampling::S444, &EncodeMeta::default()).unwrap();
+    let off = 8 + 2 + 24 + 4;
+    let mut f = b"II*\0\x08\0\0\0\x02\0".to_vec();
+    for (tag, v) in [(513u16, off as u32), (514, j.len() as u32)] {
+        f.extend_from_slice(&tag.to_le_bytes());
+        f.extend_from_slice(&[4, 0, 1, 0, 0, 0]);
+        f.extend_from_slice(&v.to_le_bytes());
+    }
+    f.extend_from_slice(&[0, 0, 0, 0]);
+    f.extend_from_slice(&j);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, f).unwrap();
+}
+
+/// A distinct JPEG per `seed` so `library.import` does not deduplicate multiple fixtures as one photo.
+fn write_unique_jpeg(path: &Path, seed: u8) {
+    use lightcraft_codecs::{ChromaSubsampling, EncodeImage, EncodeMeta, Samples, encode_jpeg};
+    let (w, h) = (32usize, 24usize);
+    let px: Vec<u8> = (0..w * h).flat_map(|i| [(i % w * 7) as u8, (i / w * 9) as u8, seed]).collect();
+    let bytes = encode_jpeg(&EncodeImage::new(w as u32, h as u32, 3, Samples::U8(&px)), 90, ChromaSubsampling::S444, &EncodeMeta::default()).unwrap();
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// Opening a library catalogued before format 23 backfills `sidecar_read_profile` once for photos whose own sidecar
+/// carries another app's `crs:Look` (without writing any sidecar files even with `autoWrite` enabled). A subsequent
+/// profile change drops the stale `crs:Look`, while a rating-only save keeps it. Already-upgraded libraries do not
+/// backfill newly appearing foreign sidecars.
+#[test]
+fn a_pre_v23_library_backfills_sidecar_read_profile_on_open() {
+    let (src, lib) = (temp_dir("backfill-v22"), temp_dir("backfill-v22-lib"));
+    std::fs::create_dir_all(&src).unwrap();
+    for (i, name) in ["a.jpg", "b.jpg", "c.jpg", "d.jpg", "e.jpg"].iter().enumerate() {
+        write_unique_jpeg(&src.join(name), (i as u8) * 40 + 10);
+    }
+    let theirs = foreign_look_xmp("Their Profile", "FEEDFACE");
+    let no_look = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="3"/></rdf:RDF></x:xmpmeta>"#;
+
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let paths: Vec<String> = ["a.jpg", "b.jpg", "c.jpg", "d.jpg", "e.jpg"].iter().map(|n| src.join(n).to_string_lossy().into_owned()).collect();
+    let imported = s.execute("library.import", &json!({"paths": paths})).unwrap();
+    let ids: Vec<lightcraft_catalog::PhotoId> =
+        imported["imported"].as_array().unwrap().iter().map(|v| lightcraft_catalog::PhotoId(v.as_u64().unwrap())).collect();
+    let (a, b, c, d, e) = (ids[0], ids[1], ids[2], ids[3], ids[4]);
+    let initial_profiles: Vec<String> = ids.iter().map(|id| s.develop_of(*id).unwrap().profile.id.clone()).collect();
+
+    // Save a LightCraft sidecar for `d` carrying both `lc:settings` and a `crs:Look`.
+    let d_packet = crate::sidecar::with_look(
+        crate::sidecar::sidecar_packet(s.catalog.photo(d).unwrap(), &s.catalog),
+        Some(&json!({"name": "Their Profile", "group": "Test", "uuid": "feedface", "amount": 100.0})),
+    );
+    std::fs::write(src.join("a.xmp"), &theirs).unwrap();
+    std::fs::write(src.join("b.xmp"), &theirs).unwrap();
+    std::fs::write(src.join("c.xmp"), no_look).unwrap();
+    std::fs::write(src.join("d.xmp"), &d_packet).unwrap();
+    std::fs::write(src.join("e.xmp"), &theirs).unwrap();
+
+    // Enable auto-write so open must prove it never touches sidecars on disk.
+    s.xmp.auto_write = true;
+    s.save_prefs().unwrap();
+    s.close_library().unwrap();
+    drop(s);
+
+    rewrite_library_as_version(&lib, 22);
+    let before_bytes: Vec<(&str, Vec<u8>)> =
+        ["a.xmp", "b.xmp", "c.xmp", "d.xmp", "e.xmp"].iter().map(|n| (*n, std::fs::read(src.join(n)).unwrap())).collect();
+
+    let mut s = Session::new().with_fs();
+    let report = s.open_library(&lib, false).unwrap();
+    assert_eq!(report.upgraded_from, Some(22));
+    for (name, bytes) in &before_bytes {
+        assert_eq!(&std::fs::read(src.join(name)).unwrap(), bytes, "open must not modify {name}");
+    }
+    assert_eq!(s.catalog.photo(a).unwrap().sidecar_read_profile.as_deref(), Some(initial_profiles[0].as_str()));
+    assert_eq!(s.catalog.photo(b).unwrap().sidecar_read_profile.as_deref(), Some(initial_profiles[1].as_str()));
+    assert_eq!(s.catalog.photo(c).unwrap().sidecar_read_profile, None, "sidecar without crs:Look is skipped");
+    assert_eq!(s.catalog.photo(d).unwrap().sidecar_read_profile, None, "sidecar with lc:settings is skipped");
+    assert_eq!(s.catalog.photo(e).unwrap().sidecar_read_profile.as_deref(), Some(initial_profiles[4].as_str()));
+
+    // Changing `a`'s profile removes the stale `crs:Look` on its first save and clears the record.
+    let other_a = if initial_profiles[0] == "lc.vivid" { "lc.color" } else { "lc.vivid" };
+    s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
+    s.execute("develop.profile", &json!({"id": other_a, "amount": 100})).unwrap();
+    s.save_sidecar(a).unwrap();
+    assert_eq!(sidecar_look_on_disk(&s, a), None, "first save after profile change drops stale crs:Look");
+    assert_eq!(s.catalog.photo(a).unwrap().sidecar_read_profile, None);
+
+    // Rating `b` without changing its profile keeps the foreign `crs:Look`.
+    s.execute("library.select", &json!({"ids": [b.0]})).unwrap();
+    s.execute("photo.increaseRating", &json!({})).unwrap();
+    s.save_sidecar(b).unwrap();
+    assert_eq!(sidecar_look_on_disk(&s, b).as_ref().and_then(|l| l["name"].as_str()), Some("Their Profile"));
+
+    // Write a brand-new foreign sidecar beside `c` after upgrade; reopening must NOT backfill `c` again.
+    s.close_library().unwrap();
+    drop(s);
+    std::fs::write(src.join("c.xmp"), &theirs).unwrap();
+
+    let mut s = Session::new().with_fs();
+    let report = s.open_library(&lib, false).unwrap();
+    assert_eq!(report.upgraded_from, None);
+    assert_eq!(s.catalog.photo(c).unwrap().sidecar_read_profile, None, "one-time backfill does not rerun after upgrade");
+    assert_eq!(s.catalog.photo(e).unwrap().sidecar_read_profile.as_deref(), Some(initial_profiles[4].as_str()));
+
+    let other_e = if initial_profiles[4] == "lc.vivid" { "lc.color" } else { "lc.vivid" };
+    s.execute("library.select", &json!({"ids": [e.0]})).unwrap();
+    s.execute("develop.profile", &json!({"id": other_e, "amount": 100})).unwrap();
+    s.save_sidecar(e).unwrap();
+    assert_eq!(sidecar_look_on_disk(&s, e), None, "backfill persisted across reopen");
+    s.close_library().unwrap();
+    drop(s);
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// Libraries already at format 23 are never backfilled on open.
+#[test]
+fn a_format_23_library_does_not_backfill_sidecar_read_profile() {
+    let (src, lib) = (temp_dir("backfill-v23"), temp_dir("backfill-v23-lib"));
+    std::fs::create_dir_all(&src).unwrap();
+    super::xmp::write_jpeg(&src.join("photo.jpg"), None);
+    let theirs = foreign_look_xmp("Their Profile", "FEEDFACE");
+    std::fs::write(src.join("photo.xmp"), &theirs).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let p = lightcraft_catalog::PhotoId(
+        s.execute("library.import", &json!({"paths": [src.join("photo.jpg").to_string_lossy()]})).unwrap()["imported"][0].as_u64().unwrap(),
+    );
+    s.close_library().unwrap();
+    drop(s);
+    rewrite_library_as_version(&lib, 23);
+    let mut s = Session::new().with_fs();
+    let report = s.open_library(&lib, false).unwrap();
+    assert_eq!(report.upgraded_from, Some(23));
+    assert_eq!(s.catalog.photo(p).unwrap().sidecar_read_profile, None, "v23 already had sidecar profile recording");
+    s.close_library().unwrap();
+    drop(s);
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// In pre-v23 libraries, shared stem sidecars belong only to the owning photo (never a JPEG sibling or virtual copy).
+#[test]
+fn a_pre_v23_backfill_respects_shared_stem_ownership_and_skips_virtual_copies() {
+    let (src, lib) = (temp_dir("backfill-pair"), temp_dir("backfill-pair-lib"));
+    std::fs::create_dir_all(&src).unwrap();
+    write_raw_fixture(&src.join("pair.dng"));
+    super::xmp::write_jpeg(&src.join("pair.jpg"), None);
+    let theirs = foreign_look_xmp("Their Profile", "FEEDFACE");
+    std::fs::write(src.join("pair.xmp"), &theirs).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let raw_id = lightcraft_catalog::PhotoId(
+        s.execute("library.import", &json!({"paths": [src.join("pair.dng").to_string_lossy()]})).unwrap()["imported"][0].as_u64().unwrap(),
+    );
+    let jpg_id = lightcraft_catalog::PhotoId(
+        s.execute("library.import", &json!({"paths": [src.join("pair.jpg").to_string_lossy()]})).unwrap()["imported"][0].as_u64().unwrap(),
+    );
+    let copy_id = lightcraft_catalog::PhotoId(s.execute("photo.virtualCopy", &json!({"ids": [raw_id.0]})).unwrap()["ids"][0].as_u64().unwrap());
+    let raw_profile = s.develop_of(raw_id).unwrap().profile.id.clone();
+    s.close_library().unwrap();
+    drop(s);
+    rewrite_library_as_version(&lib, 22);
+    let mut s = Session::new().with_fs();
+    let report = s.open_library(&lib, false).unwrap();
+    assert_eq!(report.upgraded_from, Some(22));
+    assert_eq!(s.catalog.photo(raw_id).unwrap().sidecar_read_profile.as_deref(), Some(raw_profile.as_str()));
+    assert_eq!(s.catalog.photo(jpg_id).unwrap().sidecar_read_profile, None, "JPEG sibling does not own the shared stem sidecar");
+    assert_eq!(s.catalog.photo(copy_id).unwrap().sidecar_read_profile, None, "virtual copy has no sidecar of its own");
+    s.close_library().unwrap();
+    drop(s);
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+#[derive(Clone)]
+struct FailSnapStore {
+    files: lightcraft_catalog::MemStore,
+    fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl lightcraft_catalog::Store for FailSnapStore {
+    fn read(&mut self, name: &str) -> std::io::Result<Option<Vec<u8>>> {
+        self.files.read(name)
+    }
+    fn write_atomic(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+        if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(std::io::Error::other("read-only"));
+        }
+        self.files.write_atomic(name, data)
+    }
+    fn append(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+        self.files.append(name, data)
+    }
+    fn truncate(&mut self, name: &str, len: u64) -> std::io::Result<()> {
+        self.files.truncate(name, len)
+    }
+    fn describe(&self) -> String {
+        "fail-snap".into()
+    }
+}
+
+/// When a pre-v23 upgrade snapshot is deferred at open (`behind < 23`), the backfill applies cleanly in memory (no
+/// unsaved log ops), drops stale `crs:Look` on save, and persists once the deferred upgrade snapshot lands on close.
+#[test]
+fn a_pre_v23_deferred_upgrade_backfills_in_memory_and_persists_on_snapshot() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (src_def, lib_def) = (temp_dir("backfill-def"), temp_dir("backfill-def-lib"));
+    std::fs::create_dir_all(&src_def).unwrap();
+    write_unique_jpeg(&src_def.join("one.jpg"), 30);
+    write_unique_jpeg(&src_def.join("two.jpg"), 180);
+    let theirs = foreign_look_xmp("Their Profile", "FEEDFACE");
+    std::fs::write(src_def.join("one.xmp"), &theirs).unwrap();
+    std::fs::write(src_def.join("two.xmp"), &theirs).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib_def, false).unwrap();
+    let paths = [src_def.join("one.jpg").to_string_lossy().into_owned(), src_def.join("two.jpg").to_string_lossy().into_owned()];
+    let imported = s.execute("library.import", &json!({"paths": paths})).unwrap();
+    let one = lightcraft_catalog::PhotoId(imported["imported"][0].as_u64().unwrap());
+    let two = lightcraft_catalog::PhotoId(imported["imported"][1].as_u64().unwrap());
+    let one_profile = s.develop_of(one).unwrap().profile.id.clone();
+    let two_profile = s.develop_of(two).unwrap().profile.id.clone();
+    s.close_library().unwrap();
+    drop(s);
+
+    rewrite_library_as_version(&lib_def, 22);
+    let mem = lightcraft_catalog::MemStore::new();
+    mem.set("catalog.snap", std::fs::read(lib_def.join("catalog.snap")).unwrap());
+    let fail = Arc::new(AtomicBool::new(true));
+    let store = FailSnapStore { files: mem.clone(), fail: fail.clone() };
+    let mut s = Session::new().with_fs();
+    let report = s
+        .open_library_in(
+            crate::library::LibraryStores {
+                dir: lib_def.clone(),
+                catalog: Box::new(store),
+                files: Box::new(lightcraft_catalog::MemStore::new()),
+                on_disk: false,
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(report.upgraded_from, None);
+    assert!(s.unsaved().is_none(), "deferred backfill must not leave unsaved log ops");
+    assert_eq!(s.catalog.photo(one).unwrap().sidecar_read_profile.as_deref(), Some(one_profile.as_str()));
+    assert_eq!(s.catalog.photo(two).unwrap().sidecar_read_profile.as_deref(), Some(two_profile.as_str()));
+
+    let other_one = if one_profile == "lc.vivid" { "lc.color" } else { "lc.vivid" };
+    s.execute("library.select", &json!({"ids": [one.0]})).unwrap();
+    s.execute("develop.profile", &json!({"id": other_one, "amount": 100})).unwrap();
+    s.save_sidecar(one).unwrap();
+    assert_eq!(sidecar_look_on_disk(&s, one), None, "deferred backfill still removes stale crs:Look on first save");
+
+    // Allow writes and close so the deferred upgrade snapshot writes the catalog with `two`'s backfilled profile.
+    fail.store(false, Ordering::SeqCst);
+    s.close_library().unwrap();
+    drop(s);
+
+    let mut s = Session::new().with_fs();
+    let report = s
+        .open_library_in(
+            crate::library::LibraryStores {
+                dir: lib_def.clone(),
+                catalog: Box::new(mem),
+                files: Box::new(lightcraft_catalog::MemStore::new()),
+                on_disk: false,
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(report.upgraded_from, None, "deferred upgrade completed on close");
+    assert_eq!(s.catalog.photo(one).unwrap().sidecar_read_profile, None);
+    assert_eq!(s.catalog.photo(two).unwrap().sidecar_read_profile.as_deref(), Some(two_profile.as_str()));
+    s.close_library().unwrap();
+    drop(s);
+    let _ = std::fs::remove_dir_all(&src_def);
+    let _ = std::fs::remove_dir_all(&lib_def);
+}
+
 /// A sidecar's develop settings name an imported profile by this library's id, which another library may give
 /// another profile (ids come from group and name). Read in library B, the sidecar's `crs:Look` finds the profile
 /// again by its UUID, like a preset's reference, and wins over the id: the photo gets B's copy of the same profile,

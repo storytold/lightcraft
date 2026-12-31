@@ -1479,6 +1479,8 @@ impl Session {
         {
             log::error!("library: {e}");
         }
+        // libraries catalogued before format 23 did not record the profile beside another app's sidecar (#6079)
+        self.backfill_legacy_sidecar_profiles();
         // smart previews written by an older camera-look fit are brought up to date in the background
         #[cfg(not(target_arch = "wasm32"))]
         if on_disk {
@@ -1500,6 +1502,31 @@ impl Session {
             self.save_preview_sizes();
         }
         Ok(())
+    }
+
+    /// Backfill `Photo.sidecar_read_profile` once when opening a library catalogued before format 23 (#6079).
+    fn backfill_legacy_sidecar_profiles(&mut self) {
+        let pre_sidecar_profile = self.library.as_ref().and_then(|lib| {
+            if lib.report.upgraded_from.is_some_and(|v| v < lightcraft_catalog::journal::SIDECAR_READ_PROFILE_FORMAT_VERSION) {
+                Some(true)
+            } else if !lib.report.created
+                && lib.journal.behind_version().is_some_and(|v| v < lightcraft_catalog::journal::SIDECAR_READ_PROFILE_FORMAT_VERSION)
+            {
+                Some(false)
+            } else {
+                None
+            }
+        });
+        if let Some(persist) = pre_sidecar_profile {
+            let journaled = self.pending_log.len();
+            if self.backfill_sidecar_read_profiles(persist) > 0
+                && persist
+                && self.pending_log.len() > journaled
+                && let Err(e) = self.persist()
+            {
+                log::error!("library: {e}");
+            }
+        }
     }
 
     /// Photos whose keywords hold line breaks (a camera preset's whole keyword list read as one

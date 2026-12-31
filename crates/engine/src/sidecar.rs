@@ -1770,6 +1770,21 @@ pub fn read_packet(original: &str, kind: MediaKind, lookup: SidecarLookup) -> st
 /// Most bytes of a sidecar read whole (the opened file must be a regular file).
 const SIDECAR_READ_MAX: u64 = 256 << 20;
 
+/// Whether the XMP sidecar at `path` is another app's packet (no `lc:settings`) naming a profile (`crs:Look`).
+fn sidecar_has_foreign_look(path: &Path) -> bool {
+    let bytes = match crate::read_file::read_regular(path, SIDECAR_READ_MAX) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(e) => {
+            log::warn!("library: sidecar {}: {e}", path.display());
+            return false;
+        }
+    };
+    let Ok(text) = String::from_utf8(bytes) else { return false };
+    let Ok(parsed) = lightcraft_meta::parse_xmp(text.strip_prefix('\u{feff}').unwrap_or(&text)) else { return false };
+    parsed.lc_settings.is_none() && crate::profile_refs::look_ref(&parsed.properties).is_some()
+}
+
 /// The text of an XMP sidecar next to a photo being imported: `None` for one that is unreadable, not text, not a
 /// regular file or over [`SIDECAR_READ_MAX`], so the photo imports without it (#6000).
 pub(crate) fn read_import_sidecar(path: &std::path::Path) -> Option<String> {
@@ -2191,6 +2206,56 @@ impl Session {
     /// [`Session::sidecar_lookup`] for many photos, their stems' owners worked out once.
     pub fn sidecar_lookups(&self, ids: &[PhotoId]) -> Vec<SidecarLookup> {
         lookups_in(&self.catalog, self.xmp.naming, self.xmp.region_frame, ids)
+    }
+
+    /// Record each photo's current profile in `Photo.sidecar_read_profile` when it has none yet and its own sidecar
+    /// holds another app's `crs:Look` (one-time backfill for libraries catalogued before format 23, #6079).
+    /// When `persist` is false (a deferred upgrade), the records are applied in memory only so they join the next
+    /// snapshot without leaving unsaved log ops behind. Never writes sidecars.
+    pub(crate) fn backfill_sidecar_read_profiles(&mut self, persist: bool) -> usize {
+        let candidates: Vec<(PhotoId, String, String)> = self
+            .catalog
+            .photos()
+            .filter(|p| p.sidecar_read_profile.is_none() && p.copy_of.is_none())
+            .filter_map(|p| {
+                let orig = file_path(p)?;
+                (!Path::new(orig).is_relative()).then(|| (p.id, orig.to_string(), p.develop.profile.id.clone()))
+            })
+            .collect();
+        if candidates.is_empty() {
+            return 0;
+        }
+        let ids: Vec<PhotoId> = candidates.iter().map(|(id, _, _)| *id).collect();
+        let lookups = self.sidecar_lookups(&ids);
+        let mut dir_exists: std::collections::HashMap<PathBuf, bool> = std::collections::HashMap::new();
+        let mut to_record = Vec::new();
+        for ((id, orig, profile), lookup) in candidates.into_iter().zip(lookups) {
+            let Some(parent) = Path::new(&orig).parent() else { continue };
+            let present = *dir_exists.entry(parent.to_path_buf()).or_insert_with(|| parent.is_dir());
+            if !present {
+                continue;
+            }
+            if lookup.find(&orig).is_some_and(|sc| sidecar_has_foreign_look(&sc)) {
+                to_record.push((id, profile));
+            }
+        }
+        let mut recorded = 0usize;
+        for (id, profile) in to_record {
+            let op = Op::SetSidecarReadProfile { id, profile: Some(profile) };
+            match self.catalog.apply(op.clone()) {
+                Ok(_) => {
+                    recorded += 1;
+                    if persist {
+                        self.pending_log.push(op);
+                    }
+                }
+                Err(e) => log::warn!("library: could not record sidecar profile for photo {}: {e}", id.0),
+            }
+        }
+        if recorded > 0 {
+            log::info!("library: recorded the current profile of {recorded} photo(s) whose sidecar already named a Look");
+        }
+        recorded
     }
 
     pub fn sidecar_naming(&self, id: PhotoId) -> SidecarNaming {

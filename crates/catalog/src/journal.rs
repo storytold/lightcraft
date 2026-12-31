@@ -280,6 +280,8 @@ const ATTENUATION_FORMAT_VERSION: u32 = 20;
 const MISSING_FORMAT_VERSION: u32 = 21;
 /// The format that marks History's Import step (`HistoryStep.start`).
 const START_STEP_FORMAT_VERSION: u32 = 22;
+/// The format that records the profile a photo had when another app's sidecar was read (`Photo.sidecar_read_profile`).
+pub const SIDECAR_READ_PROFILE_FORMAT_VERSION: u32 = 23;
 /// The format that records and replays film notes, film rules and film search tokens.
 const FILM_FORMAT_VERSION: u32 = 25;
 /// The format that records and replays an album's Custom Order (`Album.photo_order`); an older reader keeps the
@@ -1639,6 +1641,11 @@ impl Journal {
     /// open kept. Empty when there are none.
     pub fn take_kept(&mut self) -> Vec<String> {
         std::mem::take(&mut self.kept_written)
+    }
+
+    /// The older catalog format the library is still in on disk when opening could not upgrade it yet (`None` once current).
+    pub fn behind_version(&self) -> Option<u32> {
+        self.behind
     }
 
     /// Presets and smart albums must wait for a snapshot if an older
