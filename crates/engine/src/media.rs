@@ -42,13 +42,16 @@ pub(crate) use cache::rendered_budget;
 pub(crate) use cache::{FailedScan, FlatScan, scan_fingerprint};
 pub use quick::{QuickJob, QuickSource, content_key, lens_key, source_info};
 pub(crate) use quick::{decoder_key, uses_infrared};
+#[cfg(test)]
+pub(crate) use render::BEFORE_WRITING_CACHED;
 pub use render::{ONLINE_ONLY, OriginalKeys, RenderJob, RenderResult, ScreenFrame, develop, develop_reporting, fit_cached, fit_for_display};
 pub(crate) use session::{FrameRead, LearnedFacts};
 #[cfg(test)]
 use settings_hash::SETTINGS_HASH_ENTRIES;
 use settings_hash::SettingsHashes;
+pub(crate) use source::{BuiltShapes, ShapeWatch};
 pub use source::{
-    DISK_CACHE_BYTES, DISK_CACHE_PER_PHOTO, DecodedSource, DenoiseSpec, FACE_EDGE_STEP, FileLoader, FileProbe, MakeProduct, PairLoader,
+    DISK_CACHE_BYTES, DISK_CACHE_PER_PHOTO, DecodedShape, DecodedSource, DenoiseSpec, FACE_EDGE_STEP, FileLoader, FileProbe, MakeProduct, PairLoader,
     PreviewLoader, ProbeInfo, RENDER_CACHE_VERSION, RawDecode, ReducedLoader, SourceLevel, SourceRef, THUMB_SIZES, Twin, default_disk_cache_bytes,
     face_edge, thumb_bucket,
 };
@@ -84,6 +87,10 @@ pub struct MediaCache {
     /// The photos whose header couldn't be read for that in the running command, or in the drag it belongs to: the rest
     /// of it, a drag's commit included, doesn't try them again and goes on with the white it started from.
     pub(crate) as_shot_unread: HashSet<PhotoId>,
+    /// The shapes each photo's original decoded to; they outlive the pixels ([`crate::Session::stored_shape_is_wrong`]).
+    shapes: HashMap<PhotoId, source::KnownShapes>,
+    /// What preview builds found out for [`Self::shapes`] and the session hasn't learnt yet.
+    pub(crate) built_shapes: BuiltShapes,
     /// Full-resolution sources (about 275 MiB at 24 MP).
     full: Vec<cache::FullSource>,
     /// The one source the White Balance Selector reads that the preview slot does not have: one it loaded that the slot

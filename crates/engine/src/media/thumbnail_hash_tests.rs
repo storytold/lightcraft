@@ -685,6 +685,7 @@ fn a_render_that_panics_fails_instead_of_never_answering() {
         small: None,
         cache_only: None,
         tone_reference: None,
+        shapes: Default::default(),
     };
     let r = quick.run();
     assert_eq!((r.request_id, r.key), (7, 9));
@@ -789,6 +790,7 @@ fn a_camera_jpeg_decoded_across_a_cache_clear_is_not_kept() {
             small: None,
             cache_only: None,
             tone_reference: None,
+            shapes: Default::default(),
         };
         // the user discards the cache while the job is on its way
         cache.clear();
@@ -807,6 +809,7 @@ fn a_camera_jpeg_decoded_across_a_cache_clear_is_not_kept() {
             small: None,
             cache_only: None,
             tone_reference: None,
+            shapes: Default::default(),
         };
         assert!(quick.run().rendered.is_ok());
         assert!(cache.get_memory(key).is_some(), "on disk {on_disk}: kept when made after the clear");
