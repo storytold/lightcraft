@@ -363,11 +363,15 @@ pub fn gpu_status(wait: bool) -> Value {
             });
         }
     }
+    // `available` and `reason` from one look at a late render, so they agree; `in_use` first, which
+    // may settle the device
+    let in_use = lightcraft_gpu::in_use();
+    let reason = lightcraft_gpu::unavailable_reason();
     json!({
         "enabled": lightcraft_gpu::enabled(),
-        "available": lightcraft_gpu::available(),
+        "available": in_use && reason.is_none(),
         "adapter": lightcraft_gpu::adapter_name(),
-        "reason": lightcraft_gpu::unavailable_reason(),
+        "reason": reason,
         "lastFallback": lightcraft_gpu::last_fallback(),
     })
 }
@@ -417,7 +421,11 @@ pub fn specs() -> Vec<CommandSpec> {
                 (LibrarySource::LibraryFolder, Some(path)) => lightcraft_catalog::folders::folder_label(path),
                 _ => s.source.label(&s.catalog),
             };
-            let n = s.visible().len();
+            let (generation, visible) = s.visible_shared();
+            let n = visible.len();
+            let hidden = s.hidden_in_view();
+            // counted from 1, as the bottom bar shows it
+            let position = s.selection.active.and_then(|id| s.visible_position(generation, &visible, id)).map(|at| at + 1);
             Ok(json!({
                 "source": s.source,
                 "libraryFolder": s.library_folder.as_ref().filter(|_| s.source == LibrarySource::LibraryFolder),
@@ -426,6 +434,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 "sort": s.chosen_sort(),
                 "selection": s.selection,
                 "visibleCount": n,
+                "activePosition": position,
+                "hiddenInView": hidden,
                 "activeMask": s.active_mask,
                 "activeSpot": s.active_spot,
                 "undo": s.undo.last().map(|u| crate::undo_label_text(&u.label).to_string()),

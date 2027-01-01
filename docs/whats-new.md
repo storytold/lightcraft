@@ -7,6 +7,11 @@
   including quick turns with a small brush. Before, it could start late and leave parts of the path unretouched.
   Strokes you already made keep their look.
 
+### Crop to Frame finds the frame on more camera scans
+- Crop to Frame in the Convert Negative panel now reads the holder and the bare film around the picture before it looks
+  at the film's size. That helps most with 120 film in a holder that covers the film's edges, 35 mm film that fills the
+  scan, and slides. Check the crop: some scans still get a wrong one or none (#6104).
+
 ### A converted negative keeps its highlights for the Edit panel
 - Tones that Convert Negative puts above white are no longer lost: lowering Exposure or Highlights in Edit brings them
   back. They roll off softly into white, and an HDR edit shows them as highlights.
@@ -65,6 +70,15 @@
   The catalog format is now version 41 (`FolderRecord.made`). Once this version has opened a library, older versions
   refuse it, as with every format change.
 
+### Photos edited in 0.23 look as they did there
+- 0.24.0 rendered photos edited in 0.23.0 with a newer Color Mixer, Color Grading, Highlights and Shadows, so their
+  colours changed without an edit (a green cast in one report). They now look as they did in 0.23.0 (#7576).
+- This covers every photo whose saved settings use process 18 or 19. A photo imported in 0.23.0 has them, so one that you
+  adjusted in 0.24.0, also for the first time, changes too; **Photo ▸ Update to Current Process** gives it the newer tools.
+  Photos on 0.24.0's own process 28 are not affected.
+- One exception: a DNG with another raw converter's edits saved inside it can look different in its base contrast. Both
+  versions took that from a preview which already showed the edits, so they counted twice (#6762).
+
 ### Print and contact sheets follow the grid's order
 - Print… and Contact Sheet PDF… placed the selected photos in the order you had clicked them, so a Shift+click upwards
   or a new sort left them mixed up on the page. They now come in the order the grid shows them, as exports do.
@@ -106,6 +120,14 @@
   whether a scroll is a swipe, so there it still resizes.
 - On macOS, a swipe that starts right after a turn of the mouse wheel now pans instead of carrying on the wheel's zoom.
 
+### The built-in denoiser works on Fujifilm X-Trans photos
+- Turning on AI Denoise for an X-Trans raw used to say that only Bayer raw files can be denoised. The built-in
+  denoiser (a classical filter, nothing to download) now cleans them too, before the demosaic, so the noise is not spread
+  into a coarse mottle first. The switch, the Amount and exports work as for other raws. The default Amount on first use
+  is 70 on these cameras. An installed model for Bayer sensors is still not used on them: the panel says to choose
+  Built-in. It runs on the processor only for now. In the storytold/lightcraft GitHub repository, see the X-Trans section
+  of [docs/denoise.md](denoise.md#x-trans).
+
 ### Large libraries
 - The catalog takes less space on disk: a photo's record states only what was set (no empty fields, no default develop
   settings). A synthetic test photo with no metadata went from 3.2 kB to 0.2 kB. The saving depends on your photos:
@@ -118,6 +140,10 @@
   infrared edit in an older library) are not saved until the upgrade succeeds. Writing the full form doesn't make
   saving work on a full disk. Some libraries must be upgraded before they open: newer settings their old format can't
   protect, a damaged log, or different stated defaults.
+
+### Square Grid without captions
+- View ▸ Grid Info has None, which hides the text above each photo in Square Grid and gives the photo that room.
+  The menu's check mark also shows None when captions are off in Settings.
 
 ### Rename and Move to Folder keep a photo's metadata with it
 - Renaming or moving a photo to a name where a different XMP sidecar already sat, one that belonged to no photo
@@ -196,6 +222,12 @@
   Vertical and Full.
 - Guided Upright doesn't come across yet (Lightroom's guides aren't read), and the import report says so. The
   report no longer lists Lightroom's Upright analysis fields as adjustments that weren't imported.
+
+### Export shows the file size before you export
+- The Export dialog says how large the export will be, next to the number of photos, in every format. For one photo it is the size the file will have with the
+  settings chosen. For several, up to eight spread through them are exported in memory and the rest projected from those. It is worked out in the background a moment after
+  the settings change, and nothing is written. When the first photo has AI Denoise or AI Defringe on and it hasn't run yet,
+  the dialog says to open that photo.
 
 ### Export with Previous tells automation how it went
 - In the desktop app, a control or MCP client that runs Export with Previous to a saved folder now gets its answer
@@ -661,6 +693,23 @@
   of the other selected photos, and the photo itself no longer counts as cropped. A few other sizes had the same
   rounding, such as 7728 × 5152 with 3 × 2 (issue #7398).
 
+- On Windows, choosing photos on a camera or phone in the Import Photos dialog says that they have no path there, and
+  that **File ▸ Import from Device** imports them. Nothing happened before (#4155).
+
+### Hide photos until you restart
+- **Photo ▸ Hide Until Restart** (also in the grid's right-click menu) takes the selected photos out of the grid, the
+  filmstrip and the map while you cull, without rejecting, rating or removing them. A collapsed stack goes whole. A
+  chip above the grid and the label on the photo in Detail say how many the current view would show. Click the chip's × or
+  the label, or choose **View ▸ Show Hidden Photos**, to have all hidden photos back. With filters on, a click
+  on the label in Detail clears those too. If it named only filters, because they leave the hidden photos out as well,
+  click it again once it counts them. Nothing is saved: hidden photos also return when LightCraft restarts or opens
+  another library (issue #7338).
+- Automation: `photo.hide`, `library.showHidden` and `library.hidden`; `library.state` says `hiddenInView`. In Compare
+  and Survey `library.select` refuses a hidden photo.
+- Hiding or deleting the photo whose mask or retouching spot is chosen no longer leaves that choice on the next photo,
+  where Delete could take away a mask of its own.
+- **Remove GPS Coordinates** moved to **Photo ▸ Metadata**, beside Copy and Paste Coordinates.
+
 ### A virtual copy relinked to another file keeps its own Upright correction
 - Paste, Sync, Paste from Previous and Auto Sync no longer give a virtual copy that was relinked to another file the
   original's Upright correction, or the original the copy's: each was worked out for its own picture. The Upright mode
@@ -698,6 +747,21 @@
   export. The profile now gives the same colours everywhere, highlights of an HDR photo included. sRGB exports are
   unchanged (issue #7331).
 
+### Filter the import review
+- The import review can show only some of the files it found: by file type, by colour label and by whether they are
+  **locked** (read-only, the mark a camera's protect button leaves on the card). **Check All**, **Uncheck All** and
+  Shift-click then keep to the files shown; the review says how many checked files are hidden, and **Uncheck Hidden**
+  leaves them out of the import. A file the library already has goes by its photo's label and doesn't count as locked;
+  with **Import as new**, a deleted photo's file goes by its own. `library.importPreview` takes the same `filter`, and
+  `onDeleted` (#7337).
+
+### A background result is not applied after its edit has ended
+
+- **When you or an agent end an edit, background work asked for as part of it no longer lands afterwards.** Read
+  Metadata from File, Reload from Disk, Auto Settings, Auto Fix, converting several negatives, measuring a roll and Find
+  Similar Photos still applied their result when the `interaction` the call named ended while the files were being
+  read. Nothing is applied now, and a message says why (issue #7246).
+
 ### Reading a folder's metadata keeps edits made meanwhile to virtual copies
 - While `folder.readMetadata` reads a folder in the background, an edit of a virtual copy whose photo's file has changed
   no longer disappears when the read ends (issue #7445).
@@ -728,6 +792,27 @@
 - A raw shown from its embedded preview is developed from its raw data once a version of LightCraft can read it. When
   you located such a photo's moved file and its old Smart Preview couldn't be replaced, the photo kept the embedded
   preview without a word. A notice now says so, why, and how to try again (issue #7342).
+
+### See where you are in the photos
+The bottom bar shows which photo of the grid and filmstrip is active, such as 612 / 1807. It follows the sort order and the filter, and is left out when the window is too narrow for it.
+
+### Skin and red clothes no longer turn yellow in snow photos
+- LightCraft learns a raw's starting colour from the JPEG the camera stored in it. A photo of almost only white and blue,
+  such as people in the snow, has too little red to learn from, and its few reds, pinks and faces could come out yellow
+  or green. Such a colour is now refused, and the photo starts from its camera's measured colour where LightCraft has
+  one, or else from the average colour of the cameras it knows (issue #7421).
+
+### The choice of an AI Denoise or face model is saved while another program looks at the file
+- On Windows, choosing or removing an AI Denoise or face model, or turning face recognition on or off, no longer fails at
+  once when a virus scanner or the search indexer has the settings file open for a moment. It is tried again for a short
+  while, as other settings files are (issue #7456).
+
+### Pasted Geometry settings fit the crop with Constrain Crop on
+- Paste, Sync and Paste from Previous now shrink the photo's crop to fit its new warp when Constrain Crop is on, as
+  moving the sliders does. The Crop tool used to show the old crop, blank corners included. Quick Develop and
+  `develop.set` with `ids` do the same (issue #7399).
+- When an Offset moves the photo past the crop's centre, the crop now moves onto the photo. It used to shrink to a
+  sliver that the picture could miss altogether.
 
 ## 0.24.0 (2026-12-24)
 
