@@ -952,8 +952,18 @@ fn dot_dot_folder_keeps_its_group_and_duplicate_copies_report_one_final_group() 
     assert_eq!(s.profile_info(&id).map(|(_, g)| g), Some("Film Looks"));
     let via_parent = sub.join("..");
     let r2 = s.execute("profile.import", &json!({"paths": [via_parent.to_string_lossy()]})).unwrap();
+    assert_eq!(r2["imported"][0]["id"], id.as_str(), "{r2}");
     assert_eq!(r2["imported"][0]["group"], json!("Film Looks"), "path ending in .. keeps group: {r2}");
     assert_eq!(s.profile_info(&id).map(|(_, g)| g), Some("Film Looks"));
+
+    // A selected generic folder must not inherit a group from above the selection.
+    let generic = film.join("DCP");
+    let child = generic.join("Child");
+    std::fs::create_dir_all(&child).unwrap();
+    std::fs::write(generic.join("Swap.dcp"), &swap).unwrap();
+    let r = s.execute("profile.import", &json!({"paths": [child.join("..").to_string_lossy()]})).unwrap();
+    assert_eq!(r["imported"][0]["id"], id.as_str(), "{r}");
+    assert_eq!(r["imported"][0]["group"], crate::cmd::dcp_profiles::DCP_GROUP, "{r}");
 
     // 2. Identical copies in two folders in one batch produce one row with the final group and no `existing` flag.
     let r3 = s.execute("profile.import", &json!({"paths": [pack_a.to_string_lossy(), pack_b.to_string_lossy()]})).unwrap();
@@ -961,6 +971,16 @@ fn dot_dot_folder_keeps_its_group_and_duplicate_copies_report_one_final_group() 
     assert_eq!(rows.len(), 1, "one row per profile id: {r3}");
     assert_eq!(rows[0]["group"], json!("Pack B"), "{r3}");
     assert!(rows[0].get("existing").is_none(), "newly imported in this batch: {r3}");
+    let twin_id = rows[0]["id"].as_str().unwrap();
+    assert_eq!(s.profile_info(twin_id).map(|(_, g)| g), Some("Pack B"));
+
+    let retry = s.execute("profile.import", &json!({"paths": [pack_b.to_string_lossy(), pack_a.to_string_lossy()]})).unwrap();
+    let rows = retry["imported"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "one row per profile id on retry: {retry}");
+    assert_eq!(rows[0]["id"], twin_id, "{retry}");
+    assert_eq!(rows[0]["group"], "Pack A", "{retry}");
+    assert_eq!(rows[0]["existing"], true, "already imported before this batch: {retry}");
+    assert_eq!(s.profile_info(twin_id).map(|(_, g)| g), Some("Pack A"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

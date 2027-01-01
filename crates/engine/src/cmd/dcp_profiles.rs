@@ -105,7 +105,8 @@ pub(super) fn library_copy(dir: &Path, file: &str) -> Option<PathBuf> {
 }
 
 /// `.dcp` files under `paths` (folders searched), each once, as first given, with the nearest non-generic folder name
-/// within the import (`Some("")` for only generic folders, `None` for a file named on its own).
+/// within the import (`Some("")` for only generic folders, `None` for a file named on its own). For grouping, a
+/// selected `.` or `..` uses the name of the folder it resolves to.
 pub fn dcp_files(paths: &[String]) -> Vec<(PathBuf, Option<String>)> {
     dcp_files_excluding(paths, None)
 }
@@ -161,6 +162,8 @@ fn dcp_files_excluding(paths: &[String], library: Option<&Path>) -> Vec<(PathBuf
 /// Import the `.dcp` files under `paths` → (imported `[{id, name, cameraModel, group}]`, failed `[[file, error]]`).
 /// Folder scans skip the open library's managed data folders. A profile already imported (same camera and bytes,
 /// whatever it is named now) keeps its ID and takes the source folder's group when found by a folder scan.
+/// The result has one row per profile ID with its final group. `existing: true` means the profile was present
+/// before the batch started.
 pub fn import_files(s: &mut Session, paths: &[String]) -> Result<(Vec<Value>, Vec<Value>)> {
     let dir = profiles_dir(s);
     // (a folder that can't be made fails each file's copy, reported with them, as for `.cube` and XMP profiles)
