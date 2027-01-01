@@ -78,6 +78,7 @@ jobs:
         crates/engine/src/cmd/geocode.rs
         crates/engine/src/tests/sync.rs
         crates/engine/src/tests/import.rs
+        crates/engine/src/tests/recycle_bin.rs
         crates/engine/src/tests/trash.rs
         crates/engine/Cargo.toml
         crates/ui-egui/Cargo.toml
