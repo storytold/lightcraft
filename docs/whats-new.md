@@ -311,7 +311,7 @@
   larger than the Recycle Bin stays too. If Windows cannot identify the drive, the move fails. Paths recorded with
   forward slashes also work for Trash, Undo and Redo on Windows. Trash refuses paths with a file or folder name
   ending in a dot or space, because Windows could shorten the name and select a different file.
-  A photo that stays in the library still protects the file Windows opens for its recorded path.
+  A photo that stays in the library protects the file Windows opens for its recorded path and the sidecars it may use.
 - If Windows reports a move and LightCraft cannot verify where the photo's file went, LightCraft tells you to look for
   it in the Recycle Bin and the photo stays in the library. When that happens to a sidecar the photo still leaves the
   library, and `photo.trashFiles` names the sidecar in `sidecarsLost`. The command keeps the file report with `notSaved`

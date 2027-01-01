@@ -92,18 +92,21 @@ struct Kept {
 }
 
 impl Kept {
-    fn add_under(&mut self, key: &str, path: &Path) {
-        if let Some(name) = path.file_name() {
-            self.names.insert((key.to_string(), name.to_string_lossy().to_lowercase()));
-        }
-        if let Some(stem) = path.file_stem() {
-            self.stems.insert((key.to_string(), stem.to_string_lossy().to_lowercase()));
+    /// Sidecar lookup uses the recorded name. The spelling the OS opens can also own a sidecar.
+    fn add_under(&mut self, key: &str, recorded: &Path, owner: &Path) {
+        for path in std::iter::once(recorded).chain((recorded != owner).then_some(owner)) {
+            if let Some(name) = path.file_name() {
+                self.names.insert((key.to_string(), name.to_string_lossy().to_lowercase()));
+            }
+            if let Some(stem) = path.file_stem() {
+                self.stems.insert((key.to_string(), stem.to_string_lossy().to_lowercase()));
+            }
         }
     }
 
-    fn add(&mut self, path: &Path) {
-        if let Some(key) = photo_folder_index_key(&path.to_string_lossy()) {
-            self.add_under(&key, path);
+    fn add(&mut self, recorded: &Path, owner: &Path, real: Option<&str>) {
+        for key in owner_folder_keys(recorded, owner, real) {
+            self.add_under(&key, recorded, owner);
         }
     }
 
@@ -519,14 +522,18 @@ impl TrashPlan {
             }
         }
         let mut owners = Ownership::default();
+        let mut owner_folders = HashMap::new();
         for (_, path) in paths.filter(|(id, _)| !self.going.contains(id)) {
-            let owner = trash_owner_path(Path::new(path));
-            let text = owner.to_string_lossy();
-            let Some(keys) = photo_folder_index_key(&text).and_then(|key| folders.get(&key)) else { continue };
-            let name = file_name_index_key(&text).unwrap_or_default();
-            for &key in keys {
-                owners.near.entry((key.to_owned(), name.clone())).or_default().push(owner.to_path_buf());
-                owners.beside.add_under(key, &owner);
+            let recorded = Path::new(path);
+            let owner = trash_owner_path(recorded);
+            let real = if matches!(&owner, Cow::Owned(_)) { real_owner_folder_key(&owner, &mut owner_folders) } else { None };
+            for folder in owner_folder_keys(recorded, &owner, real) {
+                let Some(keys) = folders.get(&folder) else { continue };
+                let name = file_name_index_key(&owner.to_string_lossy()).unwrap_or_default();
+                for &key in keys {
+                    owners.near.entry((key.to_owned(), name.clone())).or_default().push(owner.to_path_buf());
+                    owners.beside.add_under(key, recorded, &owner);
+                }
             }
         }
         owners
@@ -688,14 +695,19 @@ impl TrashPlan {
         }
         // the sidecars of the files that went to the Trash follow them there: those that are
         // theirs alone. One that can't go stays behind (and is counted); nothing is lost by that.
+        let mut owner_folders = HashMap::new();
         for path in &w.stayed {
-            beside.add(&trash_owner_path(Path::new(path)));
+            let recorded = Path::new(path);
+            let owner = trash_owner_path(recorded);
+            let real = if matches!(&owner, Cow::Owned(_)) { real_owner_folder_key(&owner, &mut owner_folders) } else { None };
+            beside.add(recorded, &owner, real);
         }
         let mut sidecars = Sidecars {
             fs,
             bin: bin.as_ref(),
             should_stop: &stopped,
             beside: &beside,
+            real_folders: &real_folders,
             listings: HashMap::new(),
             taken: HashSet::new(),
             per_folder: HashMap::new(),
@@ -756,15 +768,30 @@ fn check_trash_path(path: &Path) -> std::io::Result<()> {
 }
 
 /// An owner protects the entry Windows opens for its recorded path. Use the ordinary Win32
-/// spelling even when that path is unsafe to move. This also works when its file has already moved.
+/// spelling even when that path is unsafe to move. Resolve it as a whole before taking its
+/// parent, so that a space which is significant in a folder name stays significant.
 fn trash_owner_path(path: &Path) -> Cow<'_, Path> {
     #[cfg(windows)]
     if check_trash_path(path).is_err()
-        && let Ok(absolute) = std::path::absolute(path)
+        && let Ok(absolute) = lightcraft_recycle::owner_path(path)
     {
         return Cow::Owned(absolute);
     }
     Cow::Borrowed(path)
+}
+
+/// Resolve only the parent so that an offline or already moved original can still have sidecars.
+fn real_owner_folder_key<'a>(owner: &Path, folders: &'a mut HashMap<PathBuf, Option<String>>) -> Option<&'a str> {
+    let parent = owner.parent()?;
+    folders.entry(parent.to_path_buf()).or_insert_with(|| parent.canonicalize().ok().map(|p| folder_index_key(&p.to_string_lossy()))).as_deref()
+}
+
+fn owner_folder_keys(recorded: &Path, owner: &Path, real: Option<&str>) -> impl Iterator<Item = String> {
+    let recorded_key = photo_folder_index_key(&recorded.to_string_lossy());
+    let owner_key =
+        (recorded != owner).then(|| photo_folder_index_key(&owner.to_string_lossy())).flatten().filter(|key| Some(key) != recorded_key.as_ref());
+    let real = real.filter(|key| Some(*key) != recorded_key.as_deref() && Some(*key) != owner_key.as_deref()).map(str::to_owned);
+    [recorded_key, owner_key, real].into_iter().flatten()
 }
 
 /// Resolve a folder for a move or erase only if its spelling identifies it unambiguously.
@@ -788,30 +815,68 @@ fn real_entry(folders: &HashMap<PathBuf, Option<PathBuf>>, path: &Path) -> Optio
 struct LibraryKept {
     indexed: HashSet<String>,
     kept: Kept,
+    #[cfg(windows)]
+    aliases: Option<Vec<(PathBuf, PathBuf)>>,
+    #[cfg(windows)]
+    folders: HashMap<PathBuf, Option<String>>,
 }
 
 impl LibraryKept {
     /// Index the folder `sidecar` is in, unless it is already.
     fn index(&mut self, s: &Session, sidecar: &Path) {
         let Some(key) = sidecar.to_str().and_then(photo_folder_index_key) else { return };
-        if self.indexed.insert(key.clone()) {
-            for id in s.catalog.photos_in_folder_any_case(&key) {
-                if let Some(path) = file_of(s, id) {
-                    self.kept.add_under(&key, &trash_owner_path(Path::new(path)));
-                }
+        if !self.indexed.insert(key.clone()) {
+            return;
+        }
+        #[cfg(windows)]
+        self.aliases.get_or_insert_with(|| {
+            // An ambiguous owner can be cataloged in another folder, such as a junction.
+            // Keep the path snapshot here and resolve its folders with the file work.
+            catalog_paths(&s.catalog)
+                .filter_map(|(_, path)| {
+                    let recorded = Path::new(path);
+                    match trash_owner_path(recorded) {
+                        Cow::Owned(owner) => Some((recorded.to_path_buf(), owner)),
+                        Cow::Borrowed(_) => None,
+                    }
+                })
+                .collect()
+        });
+        for id in s.catalog.photos_in_folder_any_case(&key) {
+            if let Some(path) = file_of(s, id) {
+                let path = Path::new(path);
+                self.kept.add_under(&key, path, path);
             }
         }
     }
 
     /// Whether a photo may use `sidecar`: also when it can't be told (its folder is not indexed).
-    fn holds(&self, sidecar: &Path) -> bool {
+    fn holds(&mut self, sidecar: &Path) -> bool {
         let (Some(text), Some(stem)) = (sidecar.to_str(), sidecar.file_stem()) else { return true };
         let Some(key) = photo_folder_index_key(text) else { return true };
-        !self.indexed.contains(&key) || self.kept.holds(&key, &stem.to_string_lossy().to_lowercase())
+        let stem = stem.to_string_lossy().to_lowercase();
+        #[cfg(windows)]
+        {
+            let held = !self.indexed.contains(&key) || self.kept.holds(&key, &stem);
+            held || {
+                if let Some(aliases) = &mut self.aliases {
+                    for (recorded, owner) in aliases.drain(..) {
+                        self.kept.add(&recorded, &owner, real_owner_folder_key(&owner, &mut self.folders));
+                    }
+                }
+                self.kept.holds(&key, &stem)
+                    || (!self.folders.is_empty()
+                        && real_owner_folder_key(&trash_owner_path(sidecar), &mut self.folders).is_some_and(|real| self.kept.holds(real, &stem)))
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            !self.indexed.contains(&key) || self.kept.holds(&key, &stem)
+        }
     }
 }
 
-/// Recheck the catalog after redo, indexing each sidecar folder only once for this step.
+/// Recheck the catalog after redo, indexing each sidecar folder and Windows aliases once for this step.
 pub(crate) fn library_holds(s: &Session) -> impl FnMut(&Path) -> bool + '_ {
     let mut library = LibraryKept::default();
     move |sidecar| {
@@ -863,7 +928,7 @@ impl HistoryFiles {
     /// Do the file work. It never touches the catalog, and a panic is reported by
     /// [`HistoryDone::finish`].
     pub fn run(self) -> HistoryDone {
-        let Self { step, on_undo, label, bin, library_kept, library, lease } = self;
+        let Self { step, on_undo, label, bin, mut library_kept, library, lease } = self;
         let ran = crate::guard::catch(WHAT, || {
             let ran = step.run(bin.as_ref(), |sidecar| library_kept.holds(sidecar));
             for path in ran.back.iter().filter(|p| p.is_file()).filter_map(|p| p.to_str()) {
@@ -1610,6 +1675,7 @@ struct Sidecars<'a> {
     bin: &'a dyn Bin,
     should_stop: &'a dyn Fn() -> bool,
     beside: &'a Kept,
+    real_folders: &'a HashMap<PathBuf, Option<PathBuf>>,
     /// One listing per folder, taken on first need after the originals moved.
     listings: HashMap<PathBuf, Option<SidecarListing>>,
     /// Sidecars moved to the Trash: each goes once (a raw and a JPEG may share one).
@@ -1670,11 +1736,16 @@ impl Sidecars<'_> {
             // The names are still reported as left behind when ownership cannot be checked.
             None => candidates,
         };
+        let real_key = if cfg!(windows) {
+            self.real_folders.get(&g.folder).and_then(Option::as_ref).map(|folder| folder_index_key(&folder.to_string_lossy()))
+        } else {
+            None
+        };
         for sidecar in found {
             if self.taken.contains(&sidecar) {
                 continue;
             }
-            if g.erased || (self.should_stop)() || !self.is_free(g, &sidecar) || (self.should_stop)() {
+            if g.erased || (self.should_stop)() || !self.is_free(g, real_key.as_deref(), &sidecar) || (self.should_stop)() {
                 self.leave_behind(sidecar);
                 continue;
             }
@@ -1701,9 +1772,9 @@ impl Sidecars<'_> {
     /// Whether `sidecar` (`S.xmp`) is nobody's but the original's (gone from the folder by now):
     /// no file in the folder may use it, and no photo that stays in the
     /// library is such a file there. When in doubt (a folder that can't be listed): not free.
-    fn is_free(&mut self, g: &Gone, sidecar: &Path) -> bool {
+    fn is_free(&mut self, g: &Gone, real_key: Option<&str>, sidecar: &Path) -> bool {
         let Some(of) = sidecar.file_stem().map(|s| s.to_string_lossy().to_lowercase()) else { return false };
-        if self.beside.holds(&g.key, &of) {
+        if self.beside.holds(&g.key, &of) || real_key.is_some_and(|key| key != g.key && self.beside.holds(key, &of)) {
             return false;
         }
         let Some(entries) = self.listing(&g.folder) else { return false };
@@ -1830,15 +1901,9 @@ impl<'a> NewOwners<'a> {
         let mut beside = Kept::default();
         let mut folders = HashMap::new();
         for (_, path) in paths {
-            let path = trash_owner_path(Path::new(path));
-            beside.add(&path);
-            if let Some(parent) = path.parent() {
-                let key =
-                    folders.entry(parent.to_path_buf()).or_insert_with(|| parent.canonicalize().ok().map(|p| folder_index_key(&p.to_string_lossy())));
-                if let Some(key) = key {
-                    beside.add_under(key, &path);
-                }
-            }
+            let recorded = Path::new(path);
+            let owner = trash_owner_path(recorded);
+            beside.add(recorded, &owner, real_owner_folder_key(&owner, &mut folders));
         }
         Some(Self { originals, beside, real_folders })
     }

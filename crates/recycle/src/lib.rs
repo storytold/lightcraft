@@ -300,19 +300,29 @@ fn absolute_preserving_name(path: &Path) -> std::io::Result<PathBuf> {
     std::path::absolute(path)
 }
 
+/// Resolve a catalog owner's spelling using ordinary Win32 rules for the whole path.
+/// The verbatim prefix preserves the resulting folder spelling when the caller looks up its parent.
+/// For paths used to move files, use the checked spelling instead.
+pub fn owner_path(path: &Path) -> std::io::Result<PathBuf> {
+    std::path::absolute(path).map(with_verbatim_prefix)
+}
+
 /// Normalize the path before adding `\\?\`, under which Windows no longer treats `/` as a separator.
 fn verbatim(path: &Path) -> std::io::Result<PathBuf> {
-    let path = absolute_preserving_name(path)?;
-    let Some(Component::Prefix(prefix)) = path.components().next() else { return Ok(path) };
+    absolute_preserving_name(path).map(with_verbatim_prefix)
+}
+
+fn with_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let Some(Component::Prefix(prefix)) = path.components().next() else { return path };
     let (start, skip) = match prefix.kind() {
         Prefix::Disk(_) => (r"\\?\", 0),
         Prefix::UNC(..) => (r"\\?\UNC\", 2),
-        _ => return Ok(path),
+        _ => return path,
     };
     let rest: Vec<u16> = path.as_os_str().encode_wide().skip(skip).collect();
     let mut long = OsString::from(start);
     long.push(OsString::from_wide(&rest));
-    Ok(PathBuf::from(long))
+    PathBuf::from(long)
 }
 
 #[cfg(test)]

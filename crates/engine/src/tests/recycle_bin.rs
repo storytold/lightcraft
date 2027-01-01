@@ -500,6 +500,18 @@ fn ordinary_trash_test_path(path: &str) -> String {
     if let Some(unc) = path.strip_prefix(r"\\?\UNC\") { format!(r"\\{unc}") } else { path.strip_prefix(r"\\?\").unwrap_or(path).to_owned() }
 }
 
+fn add_spaced_junction(dir: &Scratch, target: &str) {
+    use std::os::windows::process::CommandExt;
+
+    let link = dir.at("alias");
+    let target = ordinary_trash_test_path(&dir.at(target));
+    let ordinary_link = ordinary_trash_test_path(&link);
+    let output = std::process::Command::new("cmd").arg("/C").raw_arg(format!(r#"mklink /J "{ordinary_link}" "{target}""#)).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    std::fs::rename(&link, dir.at("alias ")).unwrap();
+    assert!(!exists(&link));
+}
+
 #[test]
 fn a_photo_that_stays_protects_the_file_windows_opens_for_its_path() {
     const C: &str = "photo.trashFiles";
@@ -511,10 +523,13 @@ fn a_photo_that_stays_protects_the_file_windows_opens_for_its_path() {
     }
     for (owner, erase) in [(Owner::Unselected, false), (Owner::Refused, false), (Owner::AddedDuringMove, false), (Owner::Unselected, true)] {
         let folder = if erase { "nas" } else { "shoot" };
-        for alias in [format!(r"{folder}.\1.jpg"), format!(r"{folder}\1.jpg."), format!(r"{folder}\1.jpg ")] {
+        for alias in [format!(r"{folder}.\1.jpg"), format!(r"{folder}\1.jpg."), format!(r"{folder}\1.jpg "), r"alias \1.jpg".into()] {
             let dir = Scratch::new("shortened-owner");
             let file = dir.file(&format!(r"{folder}\1.jpg"), "original");
             let sidecar = dir.file(&format!(r"{folder}\1.xmp"), "sidecar");
+            if alias.starts_with(r"alias \") {
+                add_spaced_junction(&dir, folder);
+            }
             let alias = ordinary_trash_test_path(&dir.at(&alias));
             assert_eq!(std::fs::read_to_string(&alias).unwrap(), "original", "{alias:?}");
             let mut s = session(&dir);
@@ -569,6 +584,72 @@ fn a_photo_with_a_shortened_path_keeps_the_sidecar_it_may_use() {
         assert_eq!((result["trashed"].as_u64(), result["sidecarsLeft"].as_u64()), (Some(1), Some(1)), "{result}");
         assert!(!exists(&original));
         assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), "sidecar");
+    }
+}
+
+#[test]
+fn a_staying_photo_keeps_the_sidecar_named_for_its_recorded_path() {
+    const C: &str = "photo.trashFiles";
+    for through_junction in [false, true] {
+        for when in ["unselected", "refused", "added during move", "added before redo"] {
+            let dir = Scratch::new("recorded-sidecar-owner");
+            let original = dir.file(r"shoot\1.dng..jpg", "original");
+            let sidecar = dir.file(r"shoot\1.dng..xmp", "sidecar");
+            let owner = if through_junction {
+                add_spaced_junction(&dir, "shoot");
+                dir.at(r"alias \1.dng.")
+            } else {
+                dir.at(r"shoot\1.dng.")
+            };
+            let owner = ordinary_trash_test_path(&owner);
+            assert_eq!(std::fs::read_to_string(format!("{owner}.xmp")).unwrap(), "sidecar");
+            let mut s = session(&dir);
+            let original_id = add(&mut s, &original);
+            let owner_id = match when {
+                "added during move" => {
+                    let cancel = AtomicBool::new(false);
+                    let plan = TrashPlan::new(&s, &[PhotoId(original_id)], C).unwrap();
+                    let survey = plan.survey(&cancel, None);
+                    let work = plan.resolve(&s, survey).unwrap().work_real(&cancel, None);
+                    assert!(!exists(&sidecar), "the owner arrives after the sidecar has moved");
+                    let id = add(&mut s, &owner);
+                    let result = work.finish(&mut s, C).result.unwrap();
+                    assert_eq!(result["sidecarsLeft"], 1, "{result}");
+                    id
+                }
+                "added before redo" => {
+                    let result = trash(&mut s, &[original_id]);
+                    assert_eq!(result["trashed"], 2, "{result}");
+                    s.execute("edit.undo", &json!({})).unwrap();
+                    let id = s.catalog.alloc_photo_id();
+                    let photo = Photo::new(id, Source::File { path: owner }, "1.dng.", "DNG", 60, 40, "2026-01-01T10:00:00");
+                    s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+                    if through_junction {
+                        let (redone, files) = s.execute_trash_history_apart("edit.redo", &json!({}));
+                        redone.unwrap();
+                        let note = files.unwrap().run().finish(&mut s);
+                        assert!(note.as_deref().is_some_and(|note| note.contains("1 sidecar stays")), "{note:?}");
+                    } else {
+                        s.execute("edit.redo", &json!({})).unwrap();
+                    }
+                    id.0
+                }
+                _ => {
+                    let id = add(&mut s, &owner);
+                    let ids = if when == "refused" { vec![original_id, id] } else { vec![original_id] };
+                    let result = trash(&mut s, &ids);
+                    assert_eq!(result["sidecarsLeft"], 1, "{when}: {result}");
+                    if when == "refused" {
+                        assert_eq!(result["failed"][0]["id"], id, "{result}");
+                    }
+                    id
+                }
+            };
+            assert!(!has(&s, original_id) && has(&s, owner_id), "{when}");
+            assert!(!exists(&original), "{when}");
+            assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), "sidecar", "{when}");
+            assert_eq!(in_bin(&dir).len(), 1, "{when}");
+        }
     }
 }
 
