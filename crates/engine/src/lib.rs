@@ -1042,7 +1042,7 @@ pub struct Session {
     /// Set by a command that takes the active photo out of the view and must not write to the library: the edits of that
     /// photo get no automatic version then ([`Session::auto_version`]); consumed when the command ends.
     pub(crate) skip_auto_version: bool,
-    /// Set by a command that has made or erased files a caller must learn of even when the catalog can't be saved: the
+    /// Set by a command with file results a caller must learn of even when the catalog can't be saved: the
     /// save's error is then `notSaved` in its result, in place of [`EngineError::NotSaved`]; consumed when the command ends.
     pub(crate) not_saved_in_result: bool,
     /// The running command published files whose History boundaries are still queued, perhaps from an earlier export:
@@ -2726,6 +2726,7 @@ impl Session {
         for path in ran.left.iter().filter_map(|p| p.to_str()) {
             self.media.availability.invalidate(path);
         }
+        self.not_saved_in_result |= self.depth > 0 && ran.reported_loss;
         (Some(ran.next), ran.note)
     }
 
@@ -3944,6 +3945,14 @@ impl Session {
     /// gone) no longer holds it.
     pub fn interaction_serial(&self) -> Option<u64> {
         self.interaction.as_ref().map(|i| i.serial)
+    }
+
+    /// Settle a preview before writing to its photo. Writes to other photos leave it open.
+    fn end_interaction_on(&mut self, photo: PhotoId) -> Result<()> {
+        if self.interaction.as_ref().is_some_and(|i| i.photo == photo) {
+            self.end_interaction()?;
+        }
+        Ok(())
     }
 
     /// Commit the interaction as one undo step (no-op if nothing changed).

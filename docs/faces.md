@@ -389,7 +389,17 @@ suggestions below that score, previously confirmed faces and hidden suggestions 
 without this explicit action.
 **Show photos** puts their photos in the grid; **‹ People** or Escape goes back. "More" only holds faces the scan has
 already embedded, so it fills in as the scan goes; it shows faces scoring above four fifths of the model's suggestion bar,
-since you look at each one before anything is named.
+since you look at each one before anything is named. A face is left out when it does not look clearly more like this person
+than like anyone else already named, by the margin name suggestions ask for: two people who look alike do not fill each
+other's page, and a poor face that looks a little like everybody is offered to nobody. Up to 2,000 of the faces most like
+the person are checked, a little at a time, so checked suggestions can appear while scoring continues. New embeddings
+from the scan are picked up after the active pass finishes.
+When another person's faces are added, suggestions already shown stay visible until they are checked again.
+
+**Settings ▸ Faces ▸ Matching ▸ Ignore a person's odd faces (from behind, misnamed)**, off by default, leaves out the faces
+far from a person's average face, both when looking for faces like theirs and when checking against everyone else
+(`faces.matching {skipOdd}`). Changing it through Settings or app automation refreshes the open person page. It brings
+fewer backs of heads, and fewer photos of someone that look very different (as a child, with a beard).
 
 How well it works: on 755 named faces of marble busts from one museum folder (each face hidden in turn and matched against
 shots taken more than five seconds apart), SFace named the right person first 95.5% of the time and AuraFace 94.7%; at
@@ -436,7 +446,7 @@ reuses the pictures of its step instead of rendering every face again.
 
 All of this is reachable from the control channel, the CLI and MCP: `faces.models.list`, `faces.models.inspect {path}`,
 `faces.models.install {path, acknowledged: true, activate?}`, `faces.models.download {id, acknowledged: true}` (then `faces.models.downloads`, which also installs what has arrived, and `faces.models.downloadCancel {id}`), `faces.models.remove {id}`, `faces.models.select {id}`,
-`faces.enable {enabled?}`, `faces.detect {ids?, apply?}`, `faces.index {budgetMs?, ids?}`, `faces.pump` (what the app calls every frame), `faces.suggest {ids?, threshold?, margin?}`, `faces.person {name, more?, budgetMs?, moreOnly?}` (a person's faces and the unnamed faces that look like them. Pass a matching budget of 1–20 ms to receive suggestions as candidates finish. Poll until `complete` is true. The `matching` counts show progress through the current set of candidates. Set `moreOnly` when the caller already holds the confirmed list), `faces.unnamed {limit?, scope?, wait?}` (every unnamed face, look-alikes together, with suggested names; `scope: "view"` keeps to the photos the view shows, as the People view does; `wait: false` answers at once with the last finished order and says in `ordering` whether a newer one is on its way), `faces.setName {id?, index, name}`, `faces.nameFaces {faces: [{photo, index}], name}` (name many at once, one undo step), `faces.renamePerson {from, to, merge?}` (rename every in-library face of one person, or merge two when `merge` is true, one undo step) and `faces.evaluate`. `acknowledged` must be `true`: the caller has shown the user the terms and the user agreed. Installing makes the model the one in use and switches recognition on unless `activate` is `false`.
+`faces.enable {enabled?}`, `faces.detect {ids?, apply?}`, `faces.index {budgetMs?, ids?}`, `faces.pump` (what the app calls every frame), `faces.suggest {ids?, threshold?, margin?}`, `faces.person {name, more?, budgetMs?, moreOnly?}` (a person's faces and the unnamed faces that look like them. Pass a matching budget of 1–20 ms for scoring and checking candidates against other named people. While scoring continues, rival checks can run one small batch past the shared deadline. The `matching` counts track both stages. Poll until `complete` is true, including after the scan adds embeddings during an active pass. Set `moreOnly` when the caller already holds the confirmed list), `faces.unnamed {limit?, scope?, wait?}` (every unnamed face, look-alikes together, with suggested names; `scope: "view"` keeps to the photos the view shows, as the People view does; `wait: false` answers at once with the last finished order and says in `ordering` whether a newer one is on its way), `faces.setName {id?, index, name}`, `faces.nameFaces {faces: [{photo, index}], name}` (name many at once, one undo step), `faces.renamePerson {from, to, merge?}` (rename every in-library face of one person, or merge two when `merge` is true, one undo step) and `faces.evaluate`. `acknowledged` must be `true`: the caller has shown the user the terms and the user agreed. Installing makes the model the one in use and switches recognition on unless `activate` is `false`.
 
 ## Find Blemishes
 

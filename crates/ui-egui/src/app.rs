@@ -453,6 +453,10 @@ impl LightcraftApp {
 
     /// A command that ends a drag must report a failed write to its caller.
     pub(crate) fn try_end_drag(&mut self) -> Result<(), String> {
+        // A panel or tool change interrupts the mixer. Its SDK release commits through its own serial.
+        if let Some(ctx) = self.egui_ctx.clone() {
+            panels::masking::mixer::cancel(self, &ctx);
+        }
         // (with none open the command would do nothing but add an entry to the command journal)
         if self.session.interaction.is_none() {
             return Ok(());
@@ -477,6 +481,7 @@ impl LightcraftApp {
         if brush_stroke_ends_before(id) {
             self.cancel_brush_gesture();
         }
+        panels::masking::mixer::before_command(self, id, &params);
         // (seen before and after each command, so a selection changed and changed back between two
         // UI passes still counts as changed)
         self.selection_changes();
@@ -521,6 +526,7 @@ impl LightcraftApp {
         self.ui.scope_region = self.ui.scope_region.for_session(&self.session);
         self.end_stale_mask_preview();
         self.end_stale_mask_curve_drag();
+        self.cancel_stale_spot_stroke();
         // after each command, not at the next frame: the next command of the same frame (a script) must not find
         // a way back left over from a loupe since left
         self.forget_person_from_outside_loupe();
@@ -838,11 +844,39 @@ impl LightcraftApp {
         self.set_picked_aspect(builtin);
     }
 
+    fn invalidate_face_matching(&mut self, top_changed: bool) {
+        self.caches.faces_epoch = self.caches.faces_epoch.wrapping_add(1);
+        self.caches.person_page = None;
+        if top_changed {
+            self.caches.unnamed = None;
+        }
+    }
+
+    /// The matching settings are shared between sessions. Recheck them before reusing cached suggestions.
+    pub(crate) fn check_face_matching(&mut self) {
+        let now = self.tick_now();
+        let previous = self.caches.face_matching_seen;
+        if previous.is_some_and(|(at, _)| (0.0..1.0).contains(&(now - at))) {
+            return;
+        }
+        let basis = self.session.face_matching_basis();
+        if let Some((_, old)) = previous
+            && old != basis
+        {
+            self.invalidate_face_matching(old.0 != basis.0);
+        }
+        self.caches.face_matching_seen = Some((now, basis));
+    }
+
     /// Brings the UI in line with a command's result: crop/filter/mask controls, completion toasts, the
     /// kept Auto white balance warning, the unmeasured-negative notice, and status or follow-up on errors.
     pub(crate) fn after_command(&mut self, id: &str, params: &Value, r: &Result<Value, CommandError>) {
         if r.is_ok() {
             self.picked_aspect_after(id, params);
+            if id == "faces.matching" && (params.get("topFaces").is_some() || params.get("skipOdd").is_some()) {
+                self.invalidate_face_matching(true);
+                self.caches.face_matching_seen = None;
+            }
         }
         let applied = r.as_ref().map_or_else(|e| e.kind == ErrorKind::NotSaved, |_| true);
         crate::panels::masking::color_range_target_after(self, id, params, applied);
@@ -1443,7 +1477,7 @@ impl LightcraftApp {
         let polled = self.session.segment_poll();
         self.apply_ai_mask_results(ctx, now, polled);
         let seg = &self.session.segmenter;
-        if seg.busy() || seg.pending_clicks().is_some() {
+        if seg.busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
         let download = seg.download_status();
@@ -1591,6 +1625,13 @@ impl LightcraftApp {
             }
             self.expire_full_sources(ctx);
             panels::edit::wheel_pointer_frame_end(self, ctx);
+            // The loupe may have been hidden or skipped when the primary button was released.
+            self.cancel_stale_spot_stroke();
+            if matches!(self.gesture, Some(panels::detail::Gesture::Spot { .. }))
+                && ctx.input(|i| !i.pointer.primary_down() || i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))))
+            {
+                self.cancel_spot_stroke();
+            }
         }
         panels::right::forget_stale_enter_keywords(self, ctx);
         ctx.output(|o| {

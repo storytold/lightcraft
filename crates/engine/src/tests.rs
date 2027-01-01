@@ -64,6 +64,7 @@ mod map;
 mod mask_effects;
 mod mask_geometry;
 mod mask_limit;
+mod mask_mixer;
 mod merge;
 mod move_to_share;
 mod negative;
@@ -82,6 +83,8 @@ mod print;
 mod process;
 mod recently_deleted;
 mod recheck;
+#[cfg(windows)]
+mod recycle_bin;
 mod relocate;
 mod saved_locations;
 mod segment;

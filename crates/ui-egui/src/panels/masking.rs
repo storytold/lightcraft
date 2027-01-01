@@ -18,6 +18,8 @@ pub(in crate::panels) mod controls;
 use controls::{Fill, Hit, measuring};
 #[path = "mask_layout.rs"]
 mod layout;
+#[path = "mask_mixer.rs"]
+pub(crate) mod mixer;
 use craft::ui::contract::{Props as _, Show as _, ShowContainer as _};
 use craft::ui::menu::{Menu, MenuItem};
 
@@ -659,7 +661,7 @@ fn mask_action(ui: &mut egui::Ui, id: &str, icon: Icon, size: egui::Vec2, active
     response
 }
 
-/// The selected mask's adjustments: Effect, Amount, the groups of sliders, Curve, Point Color and Lens Blur.
+/// The selected mask's adjustments: Effect, Amount, the groups of sliders, Curve, Color Mixer, Point Color and Lens Blur.
 fn adjustments(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, m: &lightcraft_develop::Mask) {
     divider(ui);
     super::mask_effects::effect_row(app, ui, m);
@@ -687,10 +689,11 @@ pub(crate) fn open_all_mask_groups(app: &mut LightcraftApp) {
     app.ui.mask_open_groups = layout::GROUPS.iter().map(|group| group.id.to_string()).collect();
 }
 
-/// Whether `id` is one of the foldable groups of a mask's sliders, its Curve, its Point Color or its Color Grading (what
+/// Whether `id` is one of the foldable groups of a mask's sliders, its Curve, Color Mixer, Point Color or Color Grading (what
 /// [`crate::state::UiState::mask_open_groups`] names).
 pub(crate) fn is_mask_group(id: &str) -> bool {
-    [layout::CURVE_GROUP, layout::POINT_COLOR_GROUP, layout::GRADING_GROUP].contains(&id) || layout::GROUPS.iter().any(|group| group.id == id)
+    [layout::CURVE_GROUP, mixer::GROUP, layout::POINT_COLOR_GROUP, layout::GRADING_GROUP].contains(&id)
+        || layout::GROUPS.iter().any(|group| group.id == id)
 }
 
 /// LightCraft's shortcut gate lets a focused develop slider keep only its arrow keys; the framework may put

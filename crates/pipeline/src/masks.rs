@@ -450,6 +450,7 @@ pub fn alpha_key(m: &Mask, keys: AlphaKeys, ev: f32) -> u64 {
         disabled_sections: _,
         point_colors: _,
         curve: _,
+        mixer: _,
         grading: _,
     } = m;
     let (image, exposure) = reads(m);
