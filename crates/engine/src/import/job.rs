@@ -53,6 +53,10 @@ pub struct ImportJob {
     /// Incoming paths allowed to replace their original catalog record on a Fresh import.
     fresh_paths: std::collections::HashSet<String>,
     links: Option<LinkFolders>,
+    /// What the first batch's survey of [`ImportJob::links`] found, shared by the later batches: they
+    /// only decide whether a file is placed or left where it is. Removing a Move's source is decided
+    /// by the fresh survey after the commit ([`super::commit::ImportCleanup`]).
+    link_targets: Option<std::sync::Arc<LinkTargets>>,
     transfer_catalog: Option<(std::sync::Arc<()>, u64)>,
     /// path → the recorded size and format of a browsed (Local) file
     local_files: HashMap<String, (u64, String)>,
@@ -1010,6 +1014,7 @@ impl ImportJob {
             stored_paths: CatalogPaths::default(),
             fresh_paths: Default::default(),
             links: None,
+            link_targets: None,
             transfer_catalog: matches!(mode, ImportMode::Copy | ImportMode::Move).then(|| (s.library_identity.clone(), s.catalog.revision)),
             local_files: HashMap::new(),
             by_hash: HashMap::new(),
@@ -1235,13 +1240,18 @@ impl ImportJob {
     }
 
     /// Search catalog links even for an entirely external batch. An alias can name a file anywhere.
-    fn index_links(&mut self, cancel: &std::sync::atomic::AtomicBool) -> Option<LinkTargets> {
+    /// The catalog's folders are listed once for the whole job, with the first batch that needs them.
+    fn index_links(&mut self, cancel: &std::sync::atomic::AtomicBool) -> Option<std::sync::Arc<LinkTargets>> {
+        if let Some(targets) = &self.link_targets {
+            return Some(targets.clone());
+        }
         let folders = match &self.links {
             Some(folders) => folders.clone(),
             None => LinkFolders::new(&self.catalog_paths, cancel)?,
         };
-        let targets = folders.survey(cancel)?;
+        let targets = std::sync::Arc::new(folders.survey(cancel)?);
         self.links = Some(folders);
+        self.link_targets = Some(targets.clone());
         Some(targets)
     }
 
@@ -1301,9 +1311,9 @@ impl ImportJob {
         todo: &[String],
         cancel: &std::sync::atomic::AtomicBool,
         out: &mut Prepared,
-    ) -> Option<LinkTargets> {
+    ) -> Option<std::sync::Arc<LinkTargets>> {
         use std::sync::atomic::Ordering::Relaxed;
-        let mut targets = LinkTargets::default();
+        let mut targets = std::sync::Arc::<LinkTargets>::default();
         if !todo.is_empty() {
             if cancel.load(Relaxed) {
                 out.cut_short = true;
@@ -1618,13 +1628,21 @@ impl ImportJob {
     /// Verify originals left at their own path, including watched arrivals that needed no copy.
     /// Commit checks the file stamp again and keeps the Windows read guard alive until then.
     /// A cancelled read leaves the file unprepared. A failed read is refused during commit.
+    /// A probe that supplied no hash (`hash` is `None`) leaves the worker to read the file for the
+    /// hash its check holds; a hash the probe did supply is checked as it is.
     fn verify_in_place(out: &mut Prepared, path: &str, hash: Option<&str>, cancel: &std::sync::atomic::AtomicBool) -> bool {
-        let (Some(hash), Some(snapshot)) = (hash, out.transfer_catalog.as_mut()) else { return true };
-        let (source, expected) = (path.to_owned(), hash.to_owned());
-        match cancellable_restore(cancel, move || check_in_place_file(source, expected)) {
-            Ok(check) => {
+        let Some(snapshot) = out.transfer_catalog.as_mut() else { return true };
+        let (source, expected) = (path.to_owned(), hash.map(str::to_owned));
+        let verify = move || {
+            let expected = expected.or_else(|| crate::cmd::missing::file_hash(&source))?;
+            Some(check_in_place_file(source, expected))
+        };
+        match cancellable_restore(cancel, verify) {
+            Ok(Some(check)) => {
                 snapshot.in_place_checks.insert(path.to_owned(), check);
             }
+            // (the file is gone or unreadable: no check is kept, and commit refuses it)
+            Ok(None) => log::warn!("import {path}: the original could not be read to verify it"),
             Err(RestoreError::Cancelled) => {
                 out.cut_short = true;
                 return false;

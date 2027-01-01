@@ -9,8 +9,8 @@ const BATCH: usize = 8;
 /// A running import (see the module docs). The file-system work — expanding folders, probing,
 /// reading sidecars, copying or placing files — runs on a worker thread
 /// ([`lightcraft_engine::import::ImportJob`]); each batch it readies is added to the catalog on the
-/// UI thread between frames. A Move checks catalog links again on a worker after the batch is saved,
-/// before the engine finishes removing its sources.
+/// UI thread between frames. A Move checks catalog links again on a worker once a group of batches is
+/// saved (and after the last batch), before the engine finishes removing their sources.
 #[derive(Debug, Default)]
 pub struct ImportTask {
     /// Files and folders to import (handed to the worker when the task starts).
@@ -295,7 +295,7 @@ impl ImportRun {
             #[cfg(not(target_arch = "wasm32"))]
             Runner::Thread(rx) => {
                 let mut out = Vec::new();
-                // A Move batch finishes checking its sources before the next batch is committed.
+                // A Move survey, once started, finishes before the next batch is committed (it is void after any change).
                 let limit = if self.opts.mode == lightcraft_engine::import::ImportMode::Move { 1 } else { 4 };
                 while out.len() < limit {
                     match rx.try_recv() {
@@ -457,6 +457,7 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
                 {
                     let ctx = ctx.clone();
                     task.cleanup.defer_move_surveys(run.cancel.clone(), move || ctx.request_repaint());
+                    task.cleanup.survey_moves_in_groups();
                 }
                 task.run = Some(run);
             }
@@ -511,6 +512,19 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
         // ✕ in the stack (or `activity.cancel`): no further files are started
         if guard.is_cancelled() {
             task.cancelled = true;
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if finished && !task.cleanup_started {
+        // The Move batches saved since the last survey are surveyed together; the import ends after it.
+        let report = task.cleanup.survey_pending_moves(&mut app.session);
+        task.kept += report.kept.len();
+        for kept in report.kept {
+            log::warn!("import: kept {}: {}", kept.path, kept.reason);
+        }
+        if task.cleanup.moves_pending() {
+            app.import = Some(task);
+            return;
         }
     }
     if finished && !task.cleanup_started {

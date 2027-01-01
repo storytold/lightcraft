@@ -9,10 +9,24 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use crate::import_move::{canonical_key, compare_key, entry_key, same_file};
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct CatalogPaths(HashMap<String, Vec<PathBuf>>);
 
+/// Whether two catalog or source paths are written alike. `Path` equality also ignores interior `.`
+/// components, which would let a live record's spelling pass for the deleted record a Fresh import
+/// replaces.
+fn same_spelling(a: &Path, b: &Path) -> bool {
+    a.as_os_str() == b.as_os_str()
+}
+
 impl CatalogPaths {
+    /// Take over the paths of `other`.
+    pub(super) fn merge(&mut self, other: CatalogPaths) {
+        for (name, paths) in other.0 {
+            self.0.entry(name).or_default().extend(paths);
+        }
+    }
+
     pub(super) fn add(&mut self, path: &str) {
         let path = Path::new(path);
         if let Some(name) = Self::name(path) {
@@ -52,8 +66,11 @@ impl CatalogPaths {
         named.iter().any(|other| entry_key(other) == key)
     }
 
+    /// Whether a catalog original names the file `path`. A `fresh` source is exempt from the records
+    /// spelled exactly like it (the deleted ones the import replaces), never from another spelling of
+    /// the same file.
     pub(super) fn names_source(&self, path: &Path, fresh: bool) -> bool {
-        let matches = |candidate: &PathBuf| !(fresh && candidate == path) && same_file(candidate, path);
+        let matches = |candidate: &PathBuf| !(fresh && same_spelling(candidate, path)) && same_file(candidate, path);
         if self.named(path).iter().any(matches) {
             return true;
         }
@@ -149,14 +166,18 @@ impl LinkTargets {
     }
 
     pub(super) fn keep_reason(&self, source: &Path, fresh: bool) -> Option<&'static str> {
-        if !self.targets.is_empty()
+        (!self.targets.is_empty()
             && self
                 .targets
                 .get(&compare_key(source))
-                .is_some_and(|paths| paths.iter().any(|path| !(fresh && path == source) && same_file(path, source)))
-        {
-            return Some("a library photo already uses this file");
-        }
+                .is_some_and(|paths| paths.iter().any(|path| !(fresh && same_spelling(path, source)) && same_file(path, source))))
+        .then_some("a library photo already uses this file")
+    }
+
+    /// Why the survey could not look at every library original. That confirms no reference to any
+    /// source, so it is no reason to leave a file where it is: a Move places and verifies its copy,
+    /// and only the removal of the source waits.
+    pub(super) fn incomplete(&self) -> Option<&'static str> {
         self.unreadable.then_some("some library originals could not be checked")
     }
 }

@@ -1325,3 +1325,157 @@ fn a_rollback_leaves_a_file_that_replaced_the_placed_one() {
     assert!(src.join("b.png").exists(), "the source is never touched");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A Fresh Move replaces the deleted record spelled like its source. A live record that spells the
+/// same file another way (`./`) still owns it, so the file stays where it is.
+#[test]
+fn a_fresh_move_leaves_a_file_a_live_record_spells_another_way() {
+    let base = temp_dir("fresh-spelling");
+    let dest = base.join("out");
+    let file = dest.join("inbox/a.png");
+    let live = dest.join("inbox").join(".").join("a.png");
+    write_png(&file, 1);
+    let mut s = session();
+    let added = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    s.execute("photo.delete", &json!({"ids": [added["imported"][0].as_u64().unwrap()]})).unwrap();
+    write_png(&file, 2);
+    s.execute("library.import", &json!({"paths": [live.to_string_lossy()]})).unwrap();
+    assert!(photo_paths(&s).contains(&live.to_string_lossy().to_string()));
+    // the file has changed since, so no record holds its content
+    write_png(&file, 5);
+    let r = import_move(&mut s, &[&file], &dest, json!({"organize": "flat", "onDeleted": "fresh"}));
+    assert_eq!(len(&r, "moved"), 0, "{r}");
+    assert!(r["kept"][0]["reason"].as_str().unwrap().contains("library photo"), "{r}");
+    assert!(file.is_file(), "{r}");
+    assert!(photo_paths(&s).contains(&live.to_string_lossy().to_string()));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A library folder that cannot be looked into confirms no use of any source: a Move from elsewhere
+/// is still filed and verified, and its source stays for the reason.
+#[test]
+fn a_move_is_filed_when_a_catalog_folder_cannot_be_checked() {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let base = temp_dir("unchecked-catalog-folder");
+        let (card, dest, links) = (base.join("card"), base.join("out"), base.join("links"));
+        write_png(&links.join("kept.png"), 3);
+        let mut s = session();
+        s.execute("library.import", &json!({"paths": [links.join("kept.png").to_string_lossy()]})).unwrap();
+        write_png(&card.join("a.png"), 1);
+        let old = links.metadata().unwrap().permissions();
+        std::fs::set_permissions(&links, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // (the super-user ignores permissions: the test then has nothing to check)
+        let report = std::fs::read_dir(&links).is_err().then(|| import_move(&mut s, &[&card.join("a.png")], &dest, json!({"organize": "flat"})));
+        std::fs::set_permissions(&links, old).unwrap();
+        if let Some(r) = report {
+            assert_eq!((len(&r, "imported"), len(&r, "moved"), len(&r, "kept")), (1, 0, 1), "{r}");
+            assert!(r["kept"][0]["reason"].as_str().unwrap().contains("could not be checked"), "{r}");
+            assert_eq!(files_under(&dest), ["a.png"], "the photo is filed in the destination");
+            assert!(card.join("a.png").is_file(), "{r}");
+            assert!(photo_paths(&s).contains(&dest.join("a.png").to_string_lossy().to_string()));
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+/// The desktop surveys the library once for the batches it saved, not once per batch: their sources
+/// stay until the survey, which still sees what the library gained between the batches.
+#[test]
+fn move_batches_are_surveyed_together_and_see_what_was_added_between_them() {
+    #[cfg(unix)]
+    {
+        use crate::import::{ImportCleanup, ImportJob, ImportMode, ImportOptions, Organize, commit_batch};
+        use std::sync::{Arc, atomic::AtomicBool};
+        let base = temp_dir("move-survey-group");
+        let (card, dest) = (base.join("card"), base.join("out"));
+        let (first, second, other) = (card.join("a.png"), card.join("b.png"), base.join("other.png"));
+        write_png(&first, 1);
+        write_png(&second, 2);
+        let mut s = session();
+        let opts = ImportOptions {
+            mode: ImportMode::Move,
+            destination: Some(dest.to_string_lossy().into()),
+            organize: Organize::Flat,
+            ..Default::default()
+        };
+        let mut job = ImportJob::new(&mut s, opts).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut cleanup = ImportCleanup::default();
+        cleanup.defer_move_surveys(cancel.clone(), || {});
+        cleanup.survey_moves_in_groups();
+        let prepared = job.prepare(&[first.to_string_lossy().into()], &cancel);
+        let one = commit_batch(&mut s, &job.opts, job.now(), prepared, &mut cleanup).unwrap();
+        assert_eq!(one.imported.len(), 1, "{one:?}");
+        assert!(first.is_file(), "its source waits for the survey of the group");
+        let prepared = job.prepare(&[second.to_string_lossy().into()], &cancel);
+        // another writer adds a photo after the first batch, and it comes to name the second source
+        write_png(&other, 9);
+        s.execute("library.import", &json!({"paths": [other.to_string_lossy()]})).unwrap();
+        std::fs::remove_file(&other).unwrap();
+        std::os::unix::fs::symlink(&second, &other).unwrap();
+        let two = commit_batch(&mut s, &job.opts, job.now(), prepared, &mut cleanup).unwrap();
+        assert_eq!(two.imported.len(), 1, "{two:?}");
+        assert!(first.is_file() && second.is_file());
+        assert!(cleanup.moves_pending());
+        let started = cleanup.survey_pending_moves(&mut s);
+        assert!(started.kept.is_empty(), "{started:?}");
+        let report = poll_move_completion(&mut s, &mut cleanup);
+        assert_eq!(report.moved.len(), 1, "{report:?}");
+        assert_eq!(report.kept.len(), 1, "{report:?}");
+        assert!(report.kept[0].reason.contains("library photo"), "{report:?}");
+        assert!(!first.exists() && second.is_file() && other.is_file());
+        assert!(!cleanup.moves_pending());
+        let _ = std::fs::remove_dir_all(base);
+    }
+}
+
+/// A file already at its target needs a check of what it holds when the probe gave no content hash
+/// (no probe at all, or one that leaves the hash out). The file that goes or changes is still refused.
+#[test]
+fn a_file_at_its_own_target_is_verified_without_a_probe_hash() {
+    use crate::import::{ImportJob, ImportMode, ImportOptions, Organize, commit_prepared};
+    for (tag, probe) in [("no-probe", false), ("no-hash", true)] {
+        for mode in [ImportMode::Copy, ImportMode::Move] {
+            let base = temp_dir(&format!("in-place-{tag}-{mode:?}"));
+            let dest = base.join("out");
+            let file = dest.join("c.png");
+            let make = || {
+                let mut s = if probe { session() } else { Session::new() };
+                s.clock = Box::new(|| CLOCK.to_string());
+                if let Some(real) = s.media.file_probe.clone() {
+                    s.media.file_probe = Some(std::sync::Arc::new(move |path: &str| {
+                        let mut info = real(path)?;
+                        info.content_hash = None;
+                        Ok(info)
+                    }));
+                }
+                s
+            };
+            let opts = || ImportOptions { mode, destination: Some(dest.to_string_lossy().into()), organize: Organize::Flat, ..Default::default() };
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let run = |gone: Option<fn(&Path)>| {
+                write_png(&file, 3);
+                let mut s = make();
+                let mut job = ImportJob::new(&mut s, opts()).unwrap();
+                let prepared = job.prepare(&[file.to_string_lossy().into()], &cancel);
+                if let Some(change) = gone {
+                    change(&file);
+                }
+                commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap()
+            };
+            let report = run(None);
+            assert_eq!((report.imported.len(), report.failed.len()), (1, 0), "{tag} {mode:?}: {report:?}");
+            assert!(file.is_file());
+            let report = run(Some(|path| std::fs::remove_file(path).unwrap()));
+            assert_eq!((report.imported.len(), report.failed.len()), (0, 1), "{tag} {mode:?}: {report:?}");
+            #[cfg(unix)]
+            {
+                let report = run(Some(|path| write_png(path, 7)));
+                assert_eq!((report.imported.len(), report.failed.len()), (0, 1), "{tag} {mode:?}: {report:?}");
+            }
+            let _ = std::fs::remove_dir_all(base);
+        }
+    }
+}
