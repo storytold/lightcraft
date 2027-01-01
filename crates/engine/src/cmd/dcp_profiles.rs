@@ -52,7 +52,7 @@ impl DcpEntry {
 /// The group of a profile found in folder `dir` while importing a folder: the folder's name, unless it says no more
 /// than that it holds profiles (`Profiles`, `DCP`, `Camera Profiles`, `Lightroom`…) — then empty, for [`DCP_GROUP`].
 fn group_of_folder(dir: &Path) -> String {
-    const PROFILE_WORDS: &[&str] = &["profile", "profiles", "dcp", "dcps", "camera", "imported"];
+    const PROFILE_WORDS: &[&str] = &["profile", "profiles", "dcp", "dcps", "camera", "imported", "cameraprofiles", "cameraraw"];
     // `file_name` is already one path component, including any literal backslashes on Unix.
     dir.file_name()
         .map(|n| n.to_string_lossy())
