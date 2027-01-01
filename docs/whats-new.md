@@ -729,6 +729,13 @@
   export. The profile now gives the same colours everywhere, highlights of an HDR photo included. sRGB exports are
   unchanged (issue #7331).
 
+### A background result is not applied after its edit has ended
+
+- **When you or an agent end an edit, background work asked for as part of it no longer lands afterwards.** Read
+  Metadata from File, Reload from Disk, Auto Settings, Auto Fix, converting several negatives, measuring a roll and Find
+  Similar Photos still applied their result when the `interaction` the call named ended while the files were being
+  read. Nothing is applied now, and a message says why (issue #7246).
+
 ### Reading a folder's metadata keeps edits made meanwhile to virtual copies
 - While `folder.readMetadata` reads a folder in the background, an edit of a virtual copy whose photo's file has changed
   no longer disappears when the read ends (issue #7445).
