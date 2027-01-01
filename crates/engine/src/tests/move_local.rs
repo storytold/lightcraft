@@ -651,30 +651,38 @@ fn a_hard_link_whose_name_differs_only_in_case_stays() {
 
 #[test]
 fn a_local_record_about_to_give_way_does_not_keep_the_sidecar() {
-    let dir = Scratch::new("case-sidecar");
-    png(&dir.path("in/a.png"), 1);
-    if !dir.has("IN") {
-        lightcraft_testkit::skip!(System, "this volume tells letter case apart: IN is not another spelling of in");
-        return;
+    // alone, and beside a file of the stem that ranks after it and so leaves the sidecar to it
+    for beside in [false, true] {
+        let dir = Scratch::new(&format!("case-sidecar-{beside}"));
+        png(&dir.path("in/a.png"), 1);
+        if !dir.has("IN") {
+            lightcraft_testkit::skip!(System, "this volume tells letter case apart: IN is not another spelling of in");
+            return;
+        }
+        if beside {
+            png(&dir.path("in/a.tif"), 2);
+        }
+        let mut s = Session::new().with_fs();
+        browse(&mut s, &dir.path("IN"));
+        let local = the(&s, &dir.path("IN/a.png"));
+        // the library record of the same file, numbered after the Local one, which ranks first by that
+        let mut photo = lightcraft_catalog::Photo::clone(s.catalog.photo(local).unwrap());
+        photo.id = PhotoId(local.0 + 100);
+        photo.local = false;
+        photo.source = Source::File { path: dir.path("in/a.png") };
+        let library = photo.id;
+        s.commit("Add", lightcraft_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        std::fs::write(dir.path("in/a.xmp"), "<a/>").unwrap();
+        select(&mut s, library);
+        move_to(&mut s, &[library], &dir.path("out")).unwrap();
+        assert!(!dir.has("in/a.xmp"), "beside {beside}: the sidecar travels with its photo");
+        assert_eq!(dir.read("out/a.xmp"), "<a/>", "beside {beside}");
+        for (command, there, gone) in [("edit.undo", "in", "out"), ("edit.redo", "out", "in")] {
+            s.execute(command, &json!({})).unwrap();
+            assert!(!dir.has(&format!("{gone}/a.xmp")), "beside {beside}, {command}");
+            assert_eq!(dir.read(&format!("{there}/a.xmp")), "<a/>", "beside {beside}, {command}");
+        }
     }
-    let mut s = Session::new().with_fs();
-    browse(&mut s, &dir.path("IN"));
-    let local = the(&s, &dir.path("IN/a.png"));
-    // the library record of the same file, numbered after the Local one, which ranks first by that
-    let mut photo = lightcraft_catalog::Photo::clone(s.catalog.photo(local).unwrap());
-    photo.id = PhotoId(local.0 + 100);
-    photo.local = false;
-    photo.source = Source::File { path: dir.path("in/a.png") };
-    let library = photo.id;
-    s.commit("Add", lightcraft_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
-    std::fs::write(dir.path("in/a.xmp"), "<a/>").unwrap();
-    select(&mut s, library);
-    move_to(&mut s, &[library], &dir.path("out")).unwrap();
-    assert!(dir.has("out/a.xmp") && !dir.has("in/a.xmp"), "the sidecar travels with its photo");
-    s.execute("edit.undo", &json!({})).unwrap();
-    assert!(dir.has("in/a.xmp") && !dir.has("out/a.xmp"));
-    s.execute("edit.redo", &json!({})).unwrap();
-    assert!(dir.has("out/a.xmp") && !dir.has("in/a.xmp"), "and again on redo");
 }
 
 /// A move that fails, and can't be taken back either, records the removals made for the files that
@@ -709,6 +717,83 @@ fn a_move_stuck_partway_still_removes_the_record_it_made_way_for() {
     assert!(s.catalog.photo(PhotoId(3)).is_none(), "made way for the file that stayed moved");
     assert!(s.catalog.photo(PhotoId(4)).is_some(), "its file never moved");
     assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().source, Source::File { path: "/q/a.jpg".into() });
+}
+
+/// Redo that fails and can't take a file back removes the record made way for it, and only that one; doing it again
+/// and then taking it back leaves the library as it was.
+#[test]
+fn a_redo_stuck_partway_removes_the_record_it_made_way_for_and_undo_brings_it_back() {
+    use crate::rename::{RenamePlan, tests::FakeFs};
+    let fs = FakeFs::new(false, &[("/p/a.jpg", "A"), ("/p/b.jpg", "B")]);
+    let mut s = Session::new();
+    for (id, path) in [(1, "/p/a.jpg"), (2, "/p/b.jpg"), (3, "/q/a.jpg"), (4, "/q/b.jpg")] {
+        let name = Path::new(path).file_name().unwrap().to_string_lossy();
+        let photo = lightcraft_catalog::Photo::new(PhotoId(id), Source::File { path: path.into() }, &name, "JPEG", 16, 16, "");
+        s.commit("Add", lightcraft_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    }
+    let plan = |id: u64, file: &str| RenamePlan {
+        id,
+        from: file.into(),
+        to: file.into(),
+        from_path: Some(format!("/p/{file}")),
+        to_path: Some(format!("/q/{file}")),
+    };
+    let removal = |id: u64, file: &str| (lightcraft_catalog::Op::RemovePhoto { id: PhotoId(id) }, format!("/p/{file}"));
+    let plans = [plan(1, "a.jpg"), plan(2, "b.jpg")];
+    let first = vec![removal(3, "a.jpg"), removal(4, "b.jpg")];
+    s.execute_fn("photo.moveToFolder", |s| {
+        s.apply_file_plans_after(&fs, &plans, first.clone(), &|n| format!("Move {n}"))?;
+        Ok(serde_json::Value::Null)
+    })
+    .unwrap();
+    let records = |s: &Session| {
+        let mut all: Vec<_> = s.catalog.photos().map(|p| (p.id, p.source.clone())).collect();
+        all.sort_by_key(|p| p.0);
+        all
+    };
+    s.undo_step_with(&fs).unwrap();
+    let before = records(&s);
+    // the first file moves, the second fails, and the first can't be moved back
+    let made = fs.renames.get();
+    *fs.fail_renames.borrow_mut() = vec![made + 1, made + 2];
+    assert!(s.redo_step_with(&fs).is_err());
+    assert!(s.catalog.photo(PhotoId(3)).is_none(), "made way for the file that stayed moved");
+    assert!(s.catalog.photo(PhotoId(4)).is_some(), "its file never moved");
+    assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().source, Source::File { path: "/q/a.jpg".into() });
+    fs.fail_renames.borrow_mut().clear();
+    s.redo_step_with(&fs).unwrap();
+    assert!(s.catalog.photo(PhotoId(4)).is_none());
+    s.undo_step_with(&fs).unwrap();
+    assert_eq!(records(&s), before);
+}
+
+/// A library record that reaches its file through a link that moves would be left reaching nothing; one that reaches
+/// the file another way keeps it.
+#[cfg(unix)]
+#[test]
+fn a_link_does_not_move_from_under_a_library_record() {
+    for (tag, target, refused) in [("chain", "in/mid.png", true), ("direct", "far/real.png", false)] {
+        let dir = Scratch::new(&format!("record-{tag}"));
+        for folder in ["far", "else"] {
+            std::fs::create_dir_all(dir.0.join(folder)).unwrap();
+        }
+        png(&dir.path("far/real.png"), 1);
+        std::os::unix::fs::symlink(dir.0.join("far/real.png"), dir.0.join("in/mid.png")).unwrap();
+        std::os::unix::fs::symlink(dir.0.join(target), dir.0.join("else/record.png")).unwrap();
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [dir.path("else/record.png")]})).unwrap();
+        browse(&mut s, &dir.path("in"));
+        let mid = the(&s, &dir.path("in/mid.png"));
+        let moved = move_to(&mut s, &[mid], &dir.path("out"));
+        if refused {
+            let e = moved.unwrap_err().to_string();
+            assert!(e.contains("is also recorded as") && dir.has("in/mid.png") && !dir.has("out/mid.png"), "{tag}: {e}");
+        } else {
+            moved.unwrap();
+            assert!(dir.has("out/mid.png"), "{tag}");
+        }
+        assert!(dir.has("else/record.png"), "{tag}: the record still reaches its file");
+    }
 }
 
 /// Undo and redo take a sidecar along or do nothing: another one that turned up at the photo's other place refuses them.

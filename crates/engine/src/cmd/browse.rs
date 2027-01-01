@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use lightcraft_catalog::query::in_folder;
-use lightcraft_catalog::{Op, PhotoId, Source};
+use lightcraft_catalog::{Catalog, Op, PhotoId, Source};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, bool_or, cmd, str_param};
@@ -519,7 +519,8 @@ impl Clashes {
 
 /// Whether moving the file at `from` leaves the path `other` without it: `other` is the same
 /// directory entry spelled another way (through a linked folder, in other letter case), or a link
-/// to the file. A hard link of its own stays, as does the target of a link that moves.
+/// to the file, or, for a link that moves, a link that leads through it. A hard link of its own stays,
+/// as does the target of a link that moves.
 fn goes_with(from: &Path, other: &Path) -> bool {
     use lightcraft_catalog::safe_file::{has_multiple_links, same_file};
     if !same_file(from, other) {
@@ -534,7 +535,27 @@ fn goes_with(from: &Path, other: &Path) -> bool {
         return true;
     }
     let link = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
-    !link(from) && if link(other) { std::fs::canonicalize(other).ok() == std::fs::canonicalize(from).ok() } else { !has_multiple_links(from) }
+    if link(from) {
+        // (one that reaches the file another way keeps it)
+        return link_hops(other).any(|at| is_entry(&at, from));
+    }
+    if link(other) { std::fs::canonicalize(other).ok() == std::fs::canonicalize(from).ok() } else { !has_multiple_links(from) }
+}
+
+/// The path each link on the way from `link` to its file names, in order; empty when `link` is no link.
+fn link_hops(link: &Path) -> impl Iterator<Item = PathBuf> {
+    let next = |at: &Path| Some(at.parent()?.join(std::fs::read_link(at).ok()?));
+    // (no system follows more links than this)
+    std::iter::successors(next(link), move |at| next(at)).take(40)
+}
+
+/// Whether `at` is the directory entry `file`, however its folder, or its letter case where the disk ignores that, is
+/// spelled (another hard link to the same file is not it).
+fn is_entry(at: &Path, file: &Path) -> bool {
+    use lightcraft_catalog::safe_file::same_file;
+    lower_name(at) == lower_name(file)
+        && at.parent().zip(file.parent()).is_some_and(|(a, b)| same_file(a, b))
+        && (at.file_name() == file.file_name() || (at.symlink_metadata().is_ok() && !crate::rename::both_listed(&crate::rename::RealFs, file, at)))
 }
 
 /// Whether the folder `dir` finds a file under another letter case than its own, asked of an entry
@@ -556,35 +577,16 @@ fn ignores_case(dir: &Path) -> bool {
 /// A moving link, and the moving entry it reaches by a path that would not find it from another folder (any but a
 /// bare file name, which names the file that moves along): the file it ends at, or another link on the way there.
 fn stranded_link(plans: &[crate::rename::RenamePlan]) -> Option<(&str, &str)> {
-    use lightcraft_catalog::safe_file::same_file;
     let mut named: HashMap<String, Vec<&str>> = HashMap::new();
     for file in plans.iter().filter_map(|p| p.from_path.as_deref()) {
         named.entry(lower_name(Path::new(file))).or_default().push(file);
     }
-    // the moving entry at `at`, however its folder, or its letter case where the disk ignores that, is spelled (another
-    // hard link to the same file is not it)
-    let moving = |at: &Path| {
-        named.get(&lower_name(at))?.iter().copied().find(|file| {
-            let file = Path::new(file);
-            at.parent().zip(file.parent()).is_some_and(|(a, b)| same_file(a, b))
-                && (at.file_name() == file.file_name()
-                    || (at.symlink_metadata().is_ok() && !crate::rename::both_listed(&crate::rename::RealFs, file, at)))
-        })
-    };
+    let moving = |at: &Path| named.get(&lower_name(at))?.iter().copied().find(|file| is_entry(at, Path::new(file)));
     named.values().flatten().copied().find_map(|link| {
-        let mut at = PathBuf::from(link);
-        // (no system follows more links than this)
-        for hop in 0..40 {
-            let to = std::fs::read_link(&at).ok()?;
-            if hop == 0 && to.components().count() == 1 {
-                return None;
-            }
-            at = at.parent()?.join(to);
-            if let Some(file) = moving(&at).filter(|file| *file != link) {
-                return Some((link, file));
-            }
+        if std::fs::read_link(link).ok()?.components().count() == 1 {
+            return None;
         }
-        None
+        link_hops(Path::new(link)).find_map(|at| moving(&at).filter(|file| *file != link)).map(|file| (link, file))
     })
 }
 
@@ -702,6 +704,25 @@ fn make_way(s: &Session, plans: &[crate::rename::RenamePlan], dir: &Path) -> std
         .filter(|(p, ..)| gone.contains(&p.id))
         .map(|(p, _, (from, _), _)| (Op::RemovePhoto { id: p.id }, from.to_string()))
         .collect())
+}
+
+/// The removals of a step done again (those [`make_way`] planned), each with the moving file it makes way for. Asked
+/// before the files move: a record of a moving file still finds it, and a missing file's record is where one arrives.
+pub(crate) fn made_way(catalog: &Catalog, removals: &[&Op], moves: &[(String, String)]) -> Vec<(Op, String)> {
+    use lightcraft_catalog::safe_file::same_file;
+    let arrives_at =
+        |to: &Path, at: &Path| lower_name(to) == lower_name(at) && to.parent().zip(at.parent()).is_some_and(|(a, b)| a == b || same_file(a, b));
+    removals
+        .iter()
+        .filter_map(|&op| {
+            let Op::RemovePhoto { id } = op else { return None };
+            let Source::File { path } = &catalog.photo(*id)?.source else { return None };
+            let at = Path::new(path);
+            let there = at.exists();
+            let (from, _) = moves.iter().find(|(from, to)| if there { goes_with(Path::new(from), at) } else { arrives_at(Path::new(to), at) })?;
+            Some((op.clone(), from.clone()))
+        })
+        .collect()
 }
 
 /// `photo.moveToFolder`: move the photos' files (with their sidecars) into `folder` and relink

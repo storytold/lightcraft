@@ -568,6 +568,24 @@ impl Session {
     }
 }
 
+/// The `RemovePhoto` ops of `op`, nested batches included.
+pub(crate) fn removals(op: &Op) -> Vec<&Op> {
+    match op {
+        Op::Batch { ops } => ops.iter().flat_map(removals).collect(),
+        Op::RemovePhoto { .. } => vec![op],
+        _ => Vec::new(),
+    }
+}
+
+/// Take the removals of the photos `done` out of `op`, nested batches included.
+pub(crate) fn drop_removals(op: &mut Op, done: &HashSet<PhotoId>) {
+    let Op::Batch { ops } = op else { return };
+    ops.retain(|op| !matches!(op, Op::RemovePhoto { id } if done.contains(id)));
+    for op in ops {
+        drop_removals(op, done);
+    }
+}
+
 /// The file path each photo ends at after `op` (nested batches included: the last `SetFile` of a
 /// photo), in the order photos first appear: what [`Session::file_moves`] moves them to, with the
 /// display name that `SetFile` gives.

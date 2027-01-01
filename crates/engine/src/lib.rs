@@ -3115,9 +3115,14 @@ impl Session {
             }
         };
         let moves = self.file_moves(op);
+        // The records a step done again removes (they made way for its files), and the file each made way for, asked
+        // before the files move. They own no sidecar.
+        let removals = rename::removals(op);
+        let gone = self.removed_files(removals.iter().copied());
+        let made_way = cmd::browse::made_way(&self.catalog, &removals, &moves);
         // The step's own decisions first; a move it has none for (an older step, or one merged
         // from several renames of a photo) is decided by the library as it is now.
-        let (mut shares, displaces, arrives_owning) = self.stem_shares(fs, &moves, &HashSet::new());
+        let (mut shares, displaces, arrives_owning) = self.stem_shares(fs, &moves, &gone);
         // (a file recorded as owner of a stem it had no packet at yet stays the owner only while the library still ranks
         // it first there: a file that ranks higher now owns the packet, and it is not this photo's to take)
         let decided: rename::StemShares = entry
@@ -3141,7 +3146,14 @@ impl Session {
                 if e.stuck.is_empty() {
                     undo_folder();
                 }
-                let (message, mut inverses) = self.follow_stuck(op, e, false, Vec::new());
+                // the removals made for the files that stayed moved happen with them, as in the first move
+                let stayed = made_way.into_iter().filter(|(_, from)| e.stuck.iter().any(|(moved, _)| moved == from));
+                let (also, removed): (Vec<Op>, Vec<PhotoId>) =
+                    stayed.filter_map(|(op, _)| if let Op::RemovePhoto { id } = op { Some((op, id)) } else { None }).unzip();
+                let (message, mut inverses) = self.follow_stuck(op, e, false, also);
+                // (a retry must not remove them a second time: their inverses are kept below)
+                let removed = removed.into_iter().filter(|id| self.catalog.photo(*id).is_none()).collect();
+                rename::drop_removals(&mut entry.op, &removed);
                 // A later successful retry observes the corrected paths. Retain their old paths
                 // now, so the opposite history direction still restores the entire original step.
                 inverses.append(&mut entry.retry_inverse);
