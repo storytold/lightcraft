@@ -125,6 +125,9 @@ fn a_redo_refusal_that_nobody_waits_for_is_toasted() {
 fn a_redo_of_a_converted_dng_whose_interaction_ends_meanwhile_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let (mut h, id, dng) = converted_and_undone(dir.path());
+    // (another date, as an unchanged DNG is read again only on Windows)
+    let other_date = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+    std::fs::File::options().write(true).open(&dng).unwrap().set_modified(other_date).unwrap();
     let ctx = egui::Context::default();
     for meanwhile in [Some("develop.cancelInteraction"), Some("develop.endInteraction"), Some("develop.beginInteraction"), None] {
         let scope = h.app.run("develop.beginInteraction", json!({"label": "Exposure"})).unwrap()["interaction"].clone();
