@@ -39,10 +39,14 @@ const PROVISIONAL: &str = "provisional";
 
 /// The key of `profile.look` that keeps the fingerprints of the profiles that filled in while none has the file of
 /// [`FINGERPRINT`], so that they too are found by their files: not by their names, which can change, nor by their ids,
-/// which are other profiles' in another library. The first that is there applies: a namesake that fills in for now comes
-/// last, so it doesn't take the place of one from before, while another file of the profile the reference names comes
-/// before all. (Empty: a profile whose file has no fingerprint.)
+/// which are other profiles' in another library. The first that is there applies ([`APPLIES`]: the one that does now):
+/// a namesake that fills in for now comes last, so it doesn't take the place of one from before, while another file of
+/// the profile the reference names comes before all. (Empty: a profile whose file has no fingerprint.)
 const FILLS_IN: &str = "fills_in";
+
+/// The key of `profile.look` that says, beside [`FILLS_IN`], which of those applies: the fingerprint its file had when
+/// the reference found it (absent: none). Without [`FILLS_IN`] it is the one of [`FINGERPRINT`].
+const APPLIES: &str = "applies";
 
 /// The most profiles [`FILLS_IN`] keeps: past it the last gives way, so that a list can't grow without end.
 const MAX_FILL_INS: usize = 16;
@@ -72,15 +76,15 @@ impl FillIns {
     }
 
     /// The profile with the fingerprint `now` applies from now on. `named`: it is the one the reference names, so it
-    /// comes before the others. Else those after it are forgotten: they only filled in because it was gone.
+    /// comes before the others. One that is there already keeps its place, and all others stay: which applies can change
+    /// again, when that profile is deleted.
     fn then(mut self, now: Option<u128>, named: bool) -> Self {
         if named {
             self.0.retain(|f| *f != now);
             self.0.insert(0, now);
             self.0.truncate(MAX_FILL_INS);
-        } else {
-            let known = self.0.iter().position(|f| *f == now);
-            self.0.truncate(known.unwrap_or(MAX_FILL_INS - 1));
+        } else if !self.0.contains(&now) {
+            self.0.truncate(MAX_FILL_INS - 1);
             self.0.push(now);
         }
         self
@@ -120,13 +124,23 @@ impl KeptFiles {
     }
 }
 
+/// The id of the profile a preset's `settings` apply and the fingerprint its file had when they found it (`None`: it
+/// had none; no pair: they apply no profile, or keep no fingerprint). Kept with the preset, so that a file changed
+/// outside LightCraft is noticed whatever prefs.json says, which is written separately.
+pub(crate) fn applied_file(settings: &Value) -> Option<(&str, Option<u128>)> {
+    let look = settings.pointer("/profile/look")?;
+    let kept = kept_fingerprint(look)?;
+    let file = if look.get(FILLS_IN).is_none() { Some(kept) } else { look.get(APPLIES).and_then(fingerprint) };
+    Some((settings.pointer("/profile/id")?.as_str()?, file))
+}
+
 /// Take what [`apply`] sets in a preset that names a profile out of its `settings`, leaving what the reference itself
 /// says. Returns the files it kept (`None`: no fingerprint).
 pub(crate) fn take_resolved(settings: &mut Value) -> Option<KeptFiles> {
     let kept = kept_files(settings);
     let profile = settings.get_mut("profile")?.as_object_mut()?;
     if let Some(look) = profile.get_mut("look")?.as_object_mut() {
-        for key in [FINGERPRINT, PROVISIONAL, FILLS_IN] {
+        for key in [FINGERPRINT, PROVISIONAL, FILLS_IN, APPLIES] {
             look.remove(key);
         }
     }
@@ -135,37 +149,26 @@ pub(crate) fn take_resolved(settings: &mut Value) -> Option<KeptFiles> {
     kept
 }
 
-/// Presets that apply the imported profile `id` and keep the fingerprint `old` of its file keep `new` instead, and
-/// resolve against the new version (its Amount rule may have changed): the profile, already in `s`'s list, was
-/// replaced by a new version of its file and kept its id. One whose UUID rules the new version out keeps `old`, the file
-/// it used. (Resolving them alone would not do: the name still finds
+/// Presets that apply the imported profile `id` keep the fingerprint `new` of its file instead of the one it had when they
+/// found it ([`applied_file`]), and resolve against the new version (its Amount rule may have changed): the profile,
+/// already in `s`'s list, was replaced by a new version of its file and kept its id. One whose UUID rules the new version
+/// out keeps the file it used. (Resolving them alone would not do: the name still finds
 /// the profile, but a name never replaces a kept fingerprint, and after a rename neither would find it.)
-///
-/// `old` is `None` when the file couldn't be read before, so what it was isn't known: the presets that apply `id` stayed
-/// with it meanwhile, by the fingerprint they keep for it (that of the profile that fills in, if one does).
-pub(crate) fn follow_new_version(s: &mut Session, id: &str, old: Option<u128>, new: u128) {
+pub(crate) fn follow_new_version(s: &mut Session, id: &str, new: u128) {
     let Some(profile) = s.lut_profiles.iter().find(|p| p.id == id) else { return };
-    // what a preset that applies `id` keeps instead of `old`: a fingerprint, or those that filled in
+    // what a preset that applies `id` keeps instead of the file it had: a fingerprint, or those that filled in
     let with_new = |p: &lightcraft_develop::Preset| {
-        if p.settings.pointer("/profile/id").and_then(Value::as_str) != Some(id) {
-            return None;
-        }
+        let (_, had) = applied_file(&p.settings).filter(|(applied, had)| *applied == id && *had != Some(new))?;
         let look = p.settings.pointer("/profile/look").filter(|look| !uuid_rules_out(look, &s.lut_profiles, profile))?;
-        let kept = kept_fingerprint(look)?;
-        let of_own = if old.is_some() { Some(kept) == old } else { kept != new && look.get(FILLS_IN).is_none() };
-        if of_own {
+        if look.get(FILLS_IN).is_none() {
             return Some((FINGERPRINT, json!(Hash128(new).to_string())));
         }
         let mut fill_ins = FillIns::of(look);
-        let entry = fill_ins.0.iter().position(|f| *f == old);
-        // one that had a fingerprint until its file went missing is the last, or the first if the reference names it
-        let lost = if names(look, profile) { 0 } else { fill_ins.0.len().saturating_sub(1) };
-        let entry = entry.or((kept != new && old.is_none()).then_some(lost))?;
-        *fill_ins.0.get_mut(entry)? = Some(new);
+        *fill_ins.0.iter_mut().find(|f| **f == had)? = Some(new);
         Some((FILLS_IN, fill_ins.to_value()))
     };
     // (looked for first: `iter_mut` marks the list as changed)
-    if old == Some(new) || !s.presets.iter().any(|p| with_new(p).is_some()) {
+    if !s.presets.iter().any(|p| with_new(p).is_some()) {
         return;
     }
     for p in s.presets.iter_mut() {
@@ -335,9 +338,9 @@ fn resolve_in(look: &Value, luts: &[LutProfile], current: Option<&str>) -> Resol
         let unknown = |p: &LutProfile| p.digest.is_none() || kept_fingerprint(look).is_none() && provisional(look).is_some();
         luts.iter().find(|p| Some(p.id.as_str()) == current && unknown(p) && !uuid_rules_out(look, luts, p))
     };
-    // (the last is the one it applies, if that isn't the one it names)
     let fill_ins = FillIns::of(look).0;
-    let (last, before) = fill_ins.split_last().map_or((None, &[][..]), |(last, before)| (Some(last), before));
+    let applies = look.get(APPLIES).and_then(fingerprint);
+    let fill_in = |f: &Option<u128>| (*f == applies).then(by_id).flatten().or_else(|| f.and_then(of_file));
     // that profile is the reference's own, not one that stands or fills in
     let own = look.get(FILLS_IN).is_none() && provisional(look).map_or(kept_fingerprint(look).is_some(), |stands_in| !stands_in);
     let found = is_provisional(look)
@@ -346,9 +349,8 @@ fn resolve_in(look: &Value, luts: &[LutProfile], current: Option<&str>) -> Resol
         .or_else(|| kept_fingerprint(look).and_then(of_file))
         .or_else(|| own.then(by_id).flatten())
         .or_else(named_itself)
-        .or_else(|| before.iter().find_map(|f| f.map_or_else(by_id, of_file)))
-        .or_else(by_id)
-        .or_else(|| last.copied().flatten().and_then(of_file));
+        .or_else(|| fill_ins.iter().find_map(fill_in))
+        .or_else(by_id);
     found.map_or_else(|| resolve(look, luts), |p| Resolved::Imported(p.id.clone()))
 }
 
@@ -392,7 +394,9 @@ fn apply(settings: &mut Value, luts: &[LutProfile]) -> Option<(Resolved, bool)> 
                         let fingerprint = json!(Hash128(fp).to_string());
                         if replaces || kept == Some(fp) {
                             o.remove(FILLS_IN);
+                            o.remove(APPLIES);
                         } else {
+                            o.insert(APPLIES.into(), fingerprint.clone());
                             o.insert(FILLS_IN.into(), fill_ins.then(Some(fp), is_named).to_value());
                         }
                         if replaces {
@@ -408,12 +412,14 @@ fn apply(settings: &mut Value, luts: &[LutProfile]) -> Option<(Resolved, bool)> 
                         if !applied || o.contains_key(FILLS_IN) {
                             o.remove(FINGERPRINT);
                             o.remove(FILLS_IN);
+                            o.remove(APPLIES);
                         }
                         o.insert(PROVISIONAL.into(), json!(!own));
                     } else if !applied {
                         // one that starts to fill in is noted without a fingerprint, so that the one it has once its file
                         // is back isn't taken for another's ([`follow_new_version`])
                         o.insert(FILLS_IN.into(), fill_ins.then(None, is_named).to_value());
+                        o.remove(APPLIES);
                     }
                 }
             }
@@ -600,7 +606,7 @@ mod tests {
         refresh(&mut s);
         assert_eq!(applied(&s, "id"), Some(json!("lut:b")), "no UUID");
         s.lut_profiles = vec![LutProfile { digest: Some(99), ..look_profile("lut:b", "Portra", "Pack A", "bbbb") }];
-        follow_new_version(&mut s, "lut:b", Some(20), 99);
+        follow_new_version(&mut s, "lut:b", 99);
         refresh(&mut s);
         assert_eq!((applied(&s, "id"), applied(&s, "look/fingerprint")), (None, Some(json!(Hash128(20).to_string()))));
     }

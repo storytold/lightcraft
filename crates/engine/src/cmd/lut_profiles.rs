@@ -722,9 +722,8 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
             // and its digest is of the file that table is in, which presets that applied the profile follow
             let before = s.lut_profiles.iter_mut().find(|q| q.id == p.id).map(|q| std::mem::replace(q, LutProfile { digest: p.digest, ..q.clone() }));
             if let Some((before, new)) = before.zip(p.digest).filter(|(before, new)| before.digest != Some(*new)) {
-                let old = before.digest;
                 s.profile_replaced(before);
-                crate::profile_refs::follow_new_version(s, &p.id, old, new);
+                crate::profile_refs::follow_new_version(s, &p.id, new);
             }
             continue;
         }
