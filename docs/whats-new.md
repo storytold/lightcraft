@@ -670,6 +670,11 @@
 - The same goes for a folder's metadata read in the background: a photo read before such a change is left as it is
   (issue #7271).
 
+### Saving metadata while it is being read keeps what you saved
+- If a photo's metadata was saved to its file while Read Metadata from File was still reading it, the photo could get
+  the values from before the save, and the library and the file then disagreed. The photo now keeps what it has and is
+  listed as failed, to be read again. The same goes for a folder's metadata read in the background.
+
 ### Open Original no longer holds up the window
 - Photo ▸ Edit In ▸ Open Original in Other Editor now looks for the original files in the background, so the window
   keeps answering while a sleeping or disconnected drive is asked; the editor starts when the check is done. A check

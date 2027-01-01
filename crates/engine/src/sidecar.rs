@@ -2200,6 +2200,13 @@ impl Session {
         }
     }
 
+    /// How often photo `id`'s sidecar was written since the library was opened. A read that takes its time compares it
+    /// with what it was when the read began: the photo can look the same (it was saved as it is, or an edit that
+    /// auto-write saved was undone) while the sidecar says something else than what was read.
+    pub(crate) fn sidecar_saves(&self, id: PhotoId) -> u64 {
+        self.sidecar_saves.get(&id).copied().unwrap_or(0)
+    }
+
     /// Write the photo's XMP sidecar, merged into an existing one (see the module docs).
     pub fn save_sidecar(&mut self, id: PhotoId) -> Result<SidecarSaved> {
         self.save_sidecar_with(id, &StemOwners::among(&self.catalog, &[id]))
@@ -2249,6 +2256,7 @@ impl Session {
             sidecar_contents(&path, self.sidecar_packet_of(p), &(self.clock)(), gps_owned, captured_owned, &profile).map_err(err)?;
         write_atomic(&path, data.as_bytes()).map_err(err)?;
         self.note_sidecar_write(&path, data.as_bytes());
+        *self.sidecar_saves.entry(id).or_default() += 1;
         // our develop settings now stand beside the reference: from here on they say which profile it stood beside
         if read && let Err(e) = self.apply_system(Op::SetSidecarReadProfile { id, profile: None }) {
             log::warn!("{}: the profile read with its sidecar stays recorded: {e}", path.display());

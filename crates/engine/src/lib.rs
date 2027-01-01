@@ -1263,6 +1263,8 @@ pub struct Session {
     /// detection is not one of them. A saved folder scan ignores a photo's detector-made regions only while its count
     /// stays as it was when the scan began.
     pub(crate) detector_region_edits: HashMap<PhotoId, u64>,
+    /// For each photo, how many times its XMP sidecar was written ([`Session::sidecar_saves`]); absent: never.
+    pub(crate) sidecar_saves: HashMap<PhotoId, u64>,
     /// Background tasks in flight (imports, exports, preview builds…), for the activity stack and
     /// `activity.list` / `activity.cancel`.
     pub activity: activity::Activity,
@@ -1523,6 +1525,7 @@ impl Session {
             sync_frames: Default::default(),
             folder_scans: Default::default(),
             detector_region_edits: Default::default(),
+            sidecar_saves: Default::default(),
             activity: Default::default(),
             preview_build: None,
             immich_servers: Vec::new(),

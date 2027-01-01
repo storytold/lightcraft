@@ -13,10 +13,10 @@ use crate::sidecar::{OriginalProbe, PacketRead, SidecarLookup, SidecarNaming, ac
 use crate::sync::FileStamp;
 use crate::{Result, Session};
 
-/// Why a photo is left unread when it was edited, its file changed, or another sidecar became its own, while its files
-/// were read.
+/// Why a photo is left unread when it was edited, its file changed, its sidecar was saved, or another sidecar became its
+/// own, while its files were read.
 const CHANGED_WHILE_READ_FILES: &str = "the photo, or which sidecar is its own, changed while its metadata was being read \
-     (an edit, or an update made in the background): read it again";
+     (an edit, a save, or an update made in the background): read it again";
 
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
     let mut written = Vec::new();
@@ -56,6 +56,8 @@ pub struct ReadItem {
     id: PhotoId,
     photo: Option<Arc<Photo>>,
     lookup: SidecarLookup,
+    /// [`Session::sidecar_saves`] when the read was planned.
+    saves: u64,
 }
 
 /// What [`read_files`] found for one photo: its packet and the probe of its original, to be merged by [`read_apply`].
@@ -64,6 +66,7 @@ pub struct ReadFiles {
     /// The photo as it was when the read was planned: the read is dropped if it is not that photo any more.
     photo: Option<Arc<Photo>>,
     lookup: SidecarLookup,
+    saves: u64,
     /// The original's stamp from before anything was read.
     stamp: Option<FileStamp>,
     read: std::result::Result<Option<PacketRead>, String>,
@@ -76,7 +79,11 @@ pub struct ReadFiles {
 pub fn read_plan(s: &Session, p: &Value) -> Result<Vec<ReadItem>> {
     let ids = s.targets(p)?;
     let lookups = s.sidecar_lookups(&ids);
-    Ok(ids.into_iter().zip(lookups).map(|(id, lookup)| ReadItem { id, photo: s.catalog.photo(id).cloned(), lookup }).collect())
+    Ok(ids
+        .into_iter()
+        .zip(lookups)
+        .map(|(id, lookup)| ReadItem { id, photo: s.catalog.photo(id).cloned(), lookup, saves: s.sidecar_saves(id) })
+        .collect())
 }
 
 /// The session's file probe, to [`read_files`] with on a worker thread (`None` without file access).
@@ -93,8 +100,15 @@ pub fn read_files(probe: Option<&FileProbe>, items: &[ReadItem], cancel: &Atomic
         .iter()
         .enumerate()
         .map(|(done, item)| {
-            let mut found =
-                ReadFiles { id: item.id, photo: item.photo.clone(), lookup: item.lookup, stamp: None, read: Ok(None), probe: Default::default() };
+            let mut found = ReadFiles {
+                id: item.id,
+                photo: item.photo.clone(),
+                lookup: item.lookup,
+                saves: item.saves,
+                stamp: None,
+                read: Ok(None),
+                probe: Default::default(),
+            };
             match &item.photo {
                 _ if cancel.load(Ordering::Relaxed) => found.read = Err("stopped before its files were read".into()),
                 None => found.read = Err(lightcraft_catalog::CatalogError::NoPhoto(item.id).to_string()),
@@ -117,17 +131,18 @@ pub fn read_files(probe: Option<&FileProbe>, items: &[ReadItem], cancel: &Atomic
 /// Commit what [`read_files`] read, as `photo.readMetadataFromFile` does: one undo step. A photo that was deleted, edited
 /// or updated meanwhile, whose file changed, or that is read for other preferences than the library has now, is left as it
 /// is and listed in `failed`: the read would put the sidecar over the edit. So is one whose sidecar is looked for in
-/// another place now: the naming preference changed, or a file that owns the shared sidecar was imported or removed.
+/// another place now: the naming preference changed, or a file that owns the shared sidecar was imported or removed. And so
+/// is one whose sidecar was saved meanwhile: what was read is no longer what it says.
 pub fn read_apply(s: &mut Session, files: Vec<ReadFiles>) -> Result<Value> {
     let mut ops = Vec::new();
     let mut read = Vec::new();
     let mut failed = Vec::new();
     let mut warnings = Vec::new();
     let lookups = s.sidecar_lookups(&files.iter().map(|f| f.id).collect::<Vec<_>>());
-    for (ReadFiles { id, photo, lookup, stamp, read: packet, probe }, lookup_now) in files.into_iter().zip(lookups) {
+    for (ReadFiles { id, photo, lookup, saves, stamp, read: packet, probe }, lookup_now) in files.into_iter().zip(lookups) {
         let result = match packet {
             Err(e) => Err(e),
-            Ok(_) if lookup != lookup_now => Err(CHANGED_WHILE_READ_FILES.to_string()),
+            Ok(_) if lookup != lookup_now || saves != s.sidecar_saves(id) => Err(CHANGED_WHILE_READ_FILES.to_string()),
             Ok(None) => Ok(None),
             Ok(Some(packet)) => {
                 let changed = match (s.catalog.photo(id), &photo) {
