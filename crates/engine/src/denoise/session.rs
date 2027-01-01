@@ -724,7 +724,12 @@ impl Session {
         let dir = self.denoise_products_dir().ok_or_else(|| format!("{name}: Denoise needs a library on disk to keep its pictures in"))?;
         if !make_missing {
             let key = product_key(&active.fingerprint, p, hot_pixel_share(settings));
-            return Ok(self.denoise.products.contains(&key).then(|| (DenoiseSpec { product: product_path(&dir, &key), key, make: None }, loader)));
+            let product = product_path(&dir, &key);
+            // The index learns of a picture when a render that read it is accepted, or at a reindex. One made since by a
+            // render that was not kept, an export or another session is on disk all the same: without this check a
+            // variant of these settings would render (and be keyed) as the plain picture until something noticed it (#5543).
+            let ready = self.denoise.products.contains(&key) || product::is_current(&product, &key);
+            return Ok(ready.then(|| (DenoiseSpec { product, key, make: None }, loader)));
         }
         let Some(job) = self.denoise_job_spec(p, settings, Pace::Full.parallel(std::thread::available_parallelism().map_or(1, |n| n.get()), None))
         else {
