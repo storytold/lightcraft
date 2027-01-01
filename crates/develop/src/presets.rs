@@ -903,12 +903,14 @@ mod tests {
             "lens_blur": {"enabled": true, "area": {"center": {"x": 0.3, "y": 0.4}, "rx": 0.2, "ry": 0.1}},
         }));
         let moved = original.merged(&json!({"lens_blur": {"area": {"center": {"x": 0.7, "y": 0.6}, "rx": 0.4, "ry": 0.3}}})).unwrap();
+        let whole = p.apply_on(&original, &original, 1.0);
+        assert_eq!(whole.lens_blur.area.map(|a| (a.center.x, a.center.y, a.rx, a.ry)), Some((0.3, 0.4, 0.2, 0.1)));
         for current in [&original, &moved] {
             for t in [0.3, 0.5, 0.7] {
                 let out = p.apply_on(current, &original, t);
                 assert!((out.light.exposure - t).abs() < 1e-9, "{t}: {}", out.light.exposure);
-                let area = if t >= 0.5 { Some((0.2, 0.1)) } else { current.lens_blur.area.map(|a| (a.rx, a.ry)) };
-                assert_eq!(out.lens_blur.area.map(|a| (a.rx, a.ry)), area, "{t}");
+                let area = if t >= 0.5 { whole.lens_blur.area } else { current.lens_blur.area };
+                assert_eq!(out.lens_blur.area, area, "{t}");
             }
         }
     }
