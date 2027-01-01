@@ -207,3 +207,50 @@ fn an_in_the_last_filter_follows_the_clock_in_the_people_view() {
     assert!(!shows(&mut h, "person:Jane Doe"), "the person's card left with the photo");
     assert!(!shows(&mut h, &unnamed), "and so did the unnamed face");
 }
+
+/// People lists the faces of the album on show. A face's photo opens among others (its own folder's, or the person's), and
+/// Escape, or People, finds the album's faces again, with what was selected; but not once something else was chosen to see.
+#[test]
+fn going_back_from_a_face_shows_the_source_it_was_opened_from() {
+    let mut h = demo();
+    let ids: Vec<PhotoId> = h.app.session.catalog.photos().map(|p| p.id).take(3).collect();
+    set_faces(&mut h, ids[0], vec![face(0.1, Some("Jane Doe"))]);
+    set_faces(&mut h, ids[1], vec![face(0.3, None)]);
+    set_faces(&mut h, ids[2], vec![face(0.3, None)]);
+    let album = exec(&mut h, "album.create", json!({"name": "Shoot"}))["id"].clone();
+    exec(&mut h, "album.addPhotos", json!({"id": album, "ids": [ids[0].0, ids[1].0, ids[2].0]}));
+    exec(&mut h, "library.source", json!({"kind": "album", "id": album}));
+    let source = h.app.session.source;
+    let tile = |id: PhotoId| format!("unnamed-face:{}:0", id.0);
+    let open = |h: &mut Headless, id: String| {
+        let r = h.request("ui.clickWidget", json!({"id": id, "count": 2}), T);
+        assert_eq!(r["ok"], true, "{id}: {r}");
+        h.step();
+        h.step();
+        assert_eq!(h.app.ui.view, ViewMode::Detail);
+        assert_ne!(h.app.session.source, source, "the photo shows among others");
+    };
+    exec(&mut h, "view.people", json!({}));
+    click(&mut h, &tile(ids[1]));
+    for _ in 0..30 {
+        h.step();
+    }
+    open(&mut h, tile(ids[2]));
+    h.request("ui.key", json!({"key": "escape"}), T);
+    h.step();
+    h.step();
+    assert_eq!((h.app.ui.view, h.app.session.source), (ViewMode::People, source), "Escape finds the album's faces");
+    assert_eq!(h.app.ui.unnamed_selected, [(ids[1].0, 0)].into(), "and the one selected there");
+
+    exec(&mut h, "view.person", json!({"name": "Jane Doe"}));
+    open(&mut h, format!("person-face:{}:0", ids[0].0));
+    exec(&mut h, "view.people", json!({}));
+    assert_eq!((h.app.session.source, h.app.session.filter.person.as_deref()), (source, None), "so does the People view");
+
+    exec(&mut h, "view.person", json!({"name": "Jane Doe"}));
+    open(&mut h, format!("person-face:{}:0", ids[0].0));
+    exec(&mut h, "library.source", json!({"kind": "recentlyAdded"}));
+    let chosen = h.app.session.source;
+    exec(&mut h, "view.people", json!({}));
+    assert_eq!(h.app.session.source, chosen, "a source chosen since stays");
+}

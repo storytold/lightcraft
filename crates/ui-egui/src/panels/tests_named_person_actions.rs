@@ -7,7 +7,7 @@ use super::*;
 use crate::headless::HeadlessView;
 use crate::state::{Dialog, ViewMode};
 use crate::widgets::{WidgetHit, take_registries};
-use egui::{Event, Key, Modifiers, PointerButton};
+use egui::{Event, Key, Modifiers, PointerButton, Pos2};
 use lightcraft_catalog::{Op, Photo, PhotoId, Source};
 
 const CANONICAL: &str = "Jane Doe";

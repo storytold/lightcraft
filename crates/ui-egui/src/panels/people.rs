@@ -136,7 +136,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // source or filter changed while the view stayed open) is dropped before the box below can name it
     let unnamed = super::unnamed::faces(app, now);
     // what is selected below, and the box to name it with
-    super::unnamed::naming_bar(app, ui);
+    super::unnamed::naming_bar(app, ui, !unnamed.faces.is_empty());
     if app.caches.faces_ordering {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
     }

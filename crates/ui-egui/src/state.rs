@@ -24,6 +24,17 @@ pub use view::{
     film_height,
 };
 
+/// What a click on an unnamed face can change, as it was before the click: a double click on that face puts it back.
+#[derive(Clone, Debug)]
+pub struct UnnamedBeforeClick {
+    /// The face clicked (photo, region).
+    pub face: (u64, usize),
+    pub selected: std::collections::HashSet<(u64, usize)>,
+    pub anchor: Option<(u64, usize)>,
+    /// The name being typed, which is cleared when the click leaves nothing selected.
+    pub name: String,
+}
+
 /// Distribution shown in the Edit panel's histogram.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -660,6 +671,9 @@ pub struct UiState {
     /// Escape goes back there (not to the grid), also after stepping to other photos, until the loupe is left.
     #[serde(skip)]
     pub person_from: Option<(Option<String>, u64)>,
+    /// What the People view listed the faces of then, to go back to with it.
+    #[serde(skip)]
+    pub person_opened_from: Option<crate::panels::person::OpenedFrom>,
     /// The last person page left: the People view offers a way back to it next to its title.
     #[serde(skip)]
     pub last_person: Option<String>,
@@ -670,9 +684,10 @@ pub struct UiState {
     /// Whether Assisted Culling stacked its bursts the last time it was confirmed (this session).
     #[serde(skip)]
     pub cull_stack: bool,
-    /// "More" faces the user hid with ×, for this session: (photo, region index).
+    /// "More" faces the user hid, for this session: per photo, the box of each. Not the region's index, which another
+    /// face gets when a region before it is removed.
     #[serde(skip)]
-    pub dismissed_faces: std::collections::HashSet<(u64, usize)>,
+    pub dismissed_faces: std::collections::HashMap<u64, Vec<lightcraft_geom::Rect>>,
     /// The unnamed faces selected in the People view (photo, region), the name being typed for them, the face last
     /// clicked (Shift-click selects a range from it) and whether the name box should take the keyboard.
     #[serde(skip)]
@@ -680,9 +695,33 @@ pub struct UiState {
     #[serde(skip)]
     pub unnamed_name: String,
     #[serde(skip)]
-    pub unnamed_anchor: Option<usize>,
+    pub unnamed_anchor: Option<(u64, usize)>,
     #[serde(skip)]
     pub unnamed_focus: bool,
+    /// The unnamed face last clicked and what that click changed, as `more_before_click`.
+    #[serde(skip)]
+    pub unnamed_before_click: Option<UnnamedBeforeClick>,
+    /// The row of names offered above the unnamed faces: its height and when it was last shown (egui's time).
+    #[serde(skip)]
+    pub unnamed_names_row: Option<(f32, f64)>,
+    /// The suggested ("More") faces selected on a person's page, to Confirm or Hide together: whose page, which faces
+    /// (photo, region) and the one last clicked, for Shift-click ranges.
+    #[serde(skip)]
+    pub more_selected: (String, std::collections::HashSet<(u64, usize)>),
+    /// While the suggestions are matched again: the boxes of those listed before and not yet again. A selected one stays
+    /// selected until the list is complete.
+    #[serde(skip)]
+    pub more_awaited: std::collections::HashMap<(u64, usize), lightcraft_geom::Rect>,
+    /// The suggestion a Shift-click range starts from: the face, not its place, which moves as the scan adds suggestions.
+    #[serde(skip)]
+    pub more_anchor: Option<(u64, usize)>,
+    /// The suggestion last clicked and the selection before that click: a double click puts it back, so opening a face
+    /// to look at it doesn't select it.
+    #[serde(skip)]
+    pub more_before_click: Option<((u64, usize), std::collections::HashSet<(u64, usize)>, Option<(u64, usize)>)>,
+    /// The similarity of the suggestion whose ✓✓ is under the pointer or focused (last frame): the faces it covers show it.
+    #[serde(skip)]
+    pub more_above_hover: Option<f32>,
     /// Local sidebar locations hidden with “Remove from Local” (folders on disk are untouched).
     pub hidden_locations: Vec<String>,
     /// Copies opened in an external editor this session (reloaded when the window is focused
@@ -1278,6 +1317,7 @@ impl Default for UiState {
             name_edit: None,
             person_page: None,
             person_from: None,
+            person_opened_from: None,
             last_person: None,
             cull_burst: None,
             cull_stack: false,
@@ -1286,6 +1326,13 @@ impl Default for UiState {
             unnamed_name: String::new(),
             unnamed_anchor: None,
             unnamed_focus: false,
+            unnamed_before_click: None,
+            unnamed_names_row: None,
+            more_selected: Default::default(),
+            more_awaited: Default::default(),
+            more_anchor: None,
+            more_before_click: None,
+            more_above_hover: None,
             hidden_locations: Vec::new(),
             dragging_control: None,
             dragging_interaction: None,

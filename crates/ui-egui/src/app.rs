@@ -415,7 +415,7 @@ impl LightcraftApp {
         self.clock.simulated = seconds.filter(|s| s.is_finite() && *s >= 0.0);
     }
 
-    /// The open person page, the way back to it, and the photo it was opened from follow a rename.
+    /// The open person page, what is selected on it, the way back to it, and the photo it was opened from follow a rename.
     fn follow_renamed_person(&mut self, from: &str, to: &str) {
         let same = |n: &str| n.trim().to_lowercase() == from.trim().to_lowercase();
         if self.ui.person_page.as_deref().is_some_and(same) {
@@ -428,6 +428,9 @@ impl LightcraftApp {
             && same(&name)
         {
             self.ui.person_from = Some((Some(to.to_string()), photo));
+        }
+        if same(&self.ui.more_selected.0) {
+            self.ui.more_selected.0 = to.to_string();
         }
     }
 
@@ -536,6 +539,7 @@ impl LightcraftApp {
             state::ViewMode::Detail | state::ViewMode::Compare | state::ViewMode::Survey | state::ViewMode::Reference | state::ViewMode::People
         ) {
             self.ui.person_from = None;
+            self.ui.person_opened_from = None;
         }
     }
 

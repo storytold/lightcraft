@@ -917,6 +917,7 @@ fn ui_commands_2(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                 app.ui.last_person = Some(name);
             }
             app.ui.person_from = None;
+            crate::panels::person::put_back_shown(app);
             app.ui.view = ViewMode::People;
             // and the source they come from (null: the whole library)
             let people = app.caches.people(&app.session).len();
@@ -1045,6 +1046,7 @@ fn ui_commands_2(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             };
             app.ui.view = ViewMode::People;
             app.ui.person_from = None;
+            crate::panels::person::put_back_shown(app);
             app.ui.person_page = Some(name.to_string());
             Ok(json!({"person": name}))
         }
@@ -2764,6 +2766,7 @@ fn view_back_command(app: &mut LightcraftApp, ctx: &egui::Context) -> Result<Val
         // other photos in the loupe. Otherwise return to the last grid.
         match app.ui.person_from.take() {
             Some((name, _)) => {
+                crate::panels::person::put_back_shown(app);
                 app.ui.view = ViewMode::People;
                 app.ui.person_page = name;
             }
