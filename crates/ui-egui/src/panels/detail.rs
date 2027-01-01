@@ -92,8 +92,9 @@ pub enum Gesture {
         /// how many points it had then; `None` until it first does (its undo step is open meanwhile).
         live: Option<(f64, usize)>,
     },
-    /// A primary press painting a Remove spot, with its library, photo and brush mode.
+    /// A primary press with a Remove brush, with its library, photo and brush mode.
     Spot {
+        /// Empty when the press hit an existing spot, so a drag can move that spot.
         points: Vec<Point>,
         press: Pos2,
         owner: (u64, PhotoId, &'static str),

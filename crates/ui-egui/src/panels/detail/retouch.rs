@@ -118,8 +118,8 @@ impl LightcraftApp {
 }
 
 /// The Remove tool on the photo: every spot's outline and pin (the selected one with its source),
-/// click a pin to select its spot, drag a target or source to move it, paint elsewhere to add one
-/// (only while a brush is chosen: with Mode ▸ None nothing is painted and no brush circle shows).
+/// release a click over a spot to select it, or elsewhere to place one with the brush. Drag a target
+/// or source to move it, or drag elsewhere to paint (with Mode ▸ None no brush is chosen).
 /// The Tool Overlay mode (Shift+H) says which spots show; a hidden spot can't be grabbed, so a
 /// click there adds a new one.
 pub(super) fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, map: &CanvasMap, d: &DevelopSettings) {
@@ -130,7 +130,8 @@ pub(super) fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &
     let (mode, live) = (app.ui.tool_overlay, pins_live(app, resp, map));
     let dragging = resp.dragged_by(PointerButton::Primary);
     // Auto also hides them while a new spot is being painted.
-    let painting = mode == ToolOverlay::Auto && matches!(&app.gesture, Some(Gesture::Spot { points, .. }) if dragging || points.len() > 1);
+    let painting = mode == ToolOverlay::Auto
+        && matches!(&app.gesture, Some(Gesture::Spot { points, .. }) if !points.is_empty() && (dragging || points.len() > 1));
     // while a spot's target or source is dragged, its target's outline is hidden, so the edge being matched shows
     let moving = match app.gesture {
         Some(Gesture::SpotMove { spot, held: Some(_), .. }) => Some(spot),
@@ -201,7 +202,7 @@ pub(super) fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &
     }
     let press = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos());
     if !app.drawing_offscreen
-        && !matches!(app.gesture, Some(Gesture::Spot { .. }))
+        && !matches!(&app.gesture, Some(Gesture::Spot { points, .. }) if !points.is_empty())
         && resp.drag_started()
         && let Some(p0) = press
         && let Some((spot, source, ..)) = hit(p0)
@@ -242,7 +243,7 @@ pub(super) fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &
     }
     let finished = capture_spot_stroke(app, ui, resp, map, r, hit);
     let visible = finished.as_ref().or(match &app.gesture {
-        Some(Gesture::Spot { points, .. }) if dragging || points.len() > 1 => Some(points),
+        Some(Gesture::Spot { points, .. }) if !points.is_empty() && (dragging || points.len() > 1) => Some(points),
         _ => None,
     });
     if let Some(points) = visible {
@@ -310,9 +311,10 @@ fn capture_spot_stroke(
                         && !(modifiers.ctrl && modifiers.alt)
                         && let Some(owner) = owner
                         && pos.is_finite()
-                        && hit(pos).is_none()
                     {
-                        app.gesture = Some(Gesture::Spot { points: vec![map.norm(pos)], press: pos, owner });
+                        // A press on a spot can still click outside it. Keep ownership while leaving its drag to SpotMove.
+                        let points = if hit(pos).is_some() { Vec::new() } else { vec![map.norm(pos)] };
+                        app.gesture = Some(Gesture::Spot { points, press: pos, owner });
                     }
                 }
                 Event::PointerMoved(q) => {
@@ -332,7 +334,7 @@ fn capture_spot_stroke(
                         } else {
                             extend(&mut points, pos, true);
                         }
-                        if select.is_none() {
+                        if select.is_none() && !points.is_empty() {
                             finished = Some(points);
                         }
                     } else if clicked {

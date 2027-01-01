@@ -221,6 +221,41 @@ fn a_click_is_still_a_single_point_spot() {
 }
 
 #[test]
+fn a_click_crossing_the_spot_boundary_uses_the_release_position() {
+    let mut h = remove_tool();
+    let size = h.app.ui.remove_size;
+    h.app.run("spot.add", json!({"mode": "fill", "points": [[0.5, 0.5]], "size": size, "feather": 0})).expect("add a spot with no source handle");
+    h.step();
+    let img = h.app.image_rect.expect("photo drawn");
+    // The unfeathered spot's grab boundary is three points outside its brush radius.
+    let edge = img.center() + egui::vec2(size * img.width().max(img.height()) + 3.0, 0.0);
+    let inside = edge - egui::vec2(1.0, 0.0);
+    let outside = edge + egui::vec2(1.0, 0.0);
+    let click = |h: &mut Headless, from, to| {
+        h.events.extend([egui::Event::PointerMoved(from), primary(from, true)]);
+        h.step();
+        h.events.extend([egui::Event::PointerMoved(to), primary(to, false)]);
+        h.step();
+    };
+    h.app.session.active_spot = None;
+    click(&mut h, outside, inside);
+    assert_eq!(h.app.session.active_spot, Some(0), "a release over the spot selects it");
+    assert_eq!(spots(&h).len(), 1);
+
+    h.app.ui.tool.clear();
+    click(&mut h, inside, outside);
+    assert_eq!(spots(&h).len(), 1, "placement requires a brush");
+
+    h.app.ui.tool = "fill".into();
+    click(&mut h, inside, outside);
+    let s = spots(&h);
+    assert_eq!(s.len(), 2, "the release outside the spot places a new spot");
+    assert_eq!(s[1].points.len(), 1, "the click places one point");
+    let q = s[1].points[0];
+    assert!(img.lerp_inside(egui::vec2(q.x as f32, q.y as f32)).distance(outside) < 0.5, "the point is at the release: {q:?}");
+}
+
+#[test]
 fn a_stroke_is_grabbed_anywhere_along_it() {
     let mut h = remove_tool();
     let r = h.request(
