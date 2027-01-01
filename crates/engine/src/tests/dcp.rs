@@ -907,6 +907,7 @@ fn importing_a_folder_containing_the_open_library_keeps_saved_groups() {
     let ext_r = s.execute("profile.import", &json!({"paths": [outside.to_string_lossy()]})).unwrap();
     let ext_id = ext_r["imported"][0]["id"].as_str().unwrap().to_string();
     assert_eq!(s.profile_info(&ext_id).map(|(_, g)| g), Some("Outside Pack"));
+    s.execute("profile.renameGroup", &json!({"group": "Outside Pack", "name": "My Camera Looks"})).unwrap();
 
     let first = s.execute("profile.import", &json!({"paths": [packs.to_string_lossy()]})).unwrap();
     let swap_id = first["imported"][0]["id"].as_str().unwrap().to_string();
@@ -914,9 +915,14 @@ fn importing_a_folder_containing_the_open_library_keeps_saved_groups() {
 
     let second = s.execute("profile.import", &json!({"paths": [packs.to_string_lossy()]})).unwrap();
     assert_eq!(second["imported"].as_array().unwrap().len(), 1, "library copy skipped: {second}");
+    assert_eq!(second["imported"][0]["id"], swap_id.as_str(), "{second}");
     assert_eq!(s.profile_info(&swap_id).map(|(_, g)| g), Some("Film Looks"), "source group preserved");
-    assert_eq!(s.profile_info(&ext_id).map(|(_, g)| g), Some("Outside Pack"), "unrelated profile group preserved");
+    assert_eq!(s.profile_info(&ext_id).map(|(_, g)| g), Some("My Camera Looks"), "manually renamed group preserved");
 
+    s.close_library().unwrap();
+    s.open_library(&lib, false).unwrap();
+    assert_eq!(s.profile_info(&swap_id).map(|(_, g)| g), Some("Film Looks"), "source group persisted");
+    assert_eq!(s.profile_info(&ext_id).map(|(_, g)| g), Some("My Camera Looks"), "manually renamed group persisted");
     s.close_library().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }

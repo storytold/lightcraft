@@ -728,6 +728,7 @@ The same command (and File ▸ Import Profiles & Presets…, drag & drop) reads 
 files, e.g. made with a colour-checker tool — as camera profiles (`dcp:<camera>-<file>` ids, listed by `profiles.camera`).
 The nearest non-generic folder in the import names the group. Generic folders such as `CameraProfiles` and `CameraRaw`
 are skipped. Single files start in *Camera Profiles*, which is also the fallback for profiles with only generic folders.
+Folder scans skip the open library's managed data folders, including its `Profiles/` copies.
 Read per DNG specification chapter 6 (`crates/raw/src/dcp.rs`): `ProfileName`,
 `UniqueCameraModel`, `CalibrationIlluminant1/2`, `ColorMatrix1/2`, `ForwardMatrix1/2`, `ProfileHueSatMap*`,
 `ProfileLookTable*`, `ProfileToneCurve` and `BaselineExposureOffset`. Choosing one (`develop.profile {id}`) replaces a raw

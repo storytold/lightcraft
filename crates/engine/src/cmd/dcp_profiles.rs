@@ -9,7 +9,7 @@
 //!
 //! Profiles imported from a folder take the nearest non-generic folder name within the import. Generic names
 //! include `Profiles`, `DCP`, `CameraProfiles` and `CameraRaw`. Single files start in [`DCP_GROUP`], which is also
-//! the fallback for profiles with only generic folders.
+//! the fallback for profiles with only generic folders. Folder imports skip the open library's managed data folders.
 
 use std::path::{Path, PathBuf};
 
@@ -149,8 +149,8 @@ fn dcp_files_excluding(paths: &[String], library: Option<&Path>) -> Vec<(PathBuf
 }
 
 /// Import the `.dcp` files under `paths` → (imported `[{id, name, cameraModel, group}]`, failed `[[file, error]]`).
-/// A profile already imported (same camera and bytes, whatever it is named now) is not added twice; imported again
-/// from a folder, it moves to that folder's group.
+/// Folder scans skip the open library's managed data folders. A profile already imported (same camera and bytes,
+/// whatever it is named now) keeps its ID and takes the source folder's group when found by a folder scan.
 pub fn import_files(s: &mut Session, paths: &[String]) -> Result<(Vec<Value>, Vec<Value>)> {
     let dir = profiles_dir(s);
     // (a folder that can't be made fails each file's copy, reported with them, as for `.cube` and XMP profiles)
