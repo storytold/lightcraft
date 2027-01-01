@@ -34,6 +34,9 @@
 //! - a sidecar is found as Read Metadata from File finds it, including the other naming
 //!   scheme's file (`IMG_1.xmp` for `IMG_1.JPG` beside `IMG_1.CR3`).
 //!
+//! A synchronize can also be ordered while the folder is still being scanned ([`EarlySync`]): the same changes are
+//! made, and new photos join the library while the rest of the folder is listed.
+//!
 //! The walk for new files stops at the import's limits on depth and entries (logged), or when the
 //! scan is cancelled.
 
@@ -44,10 +47,14 @@ use std::sync::{Arc, Mutex};
 use lightcraft_catalog::{Catalog, Filter, Op, Photo, PhotoId, Sort, Source};
 use serde::{Deserialize, Serialize};
 
-use crate::import::{ImportCandidate, ImportMode, ImportOptions, ScanInput, ScanProgress};
+use crate::import::{ImportCandidate, ImportMode, ImportOptions, ScanInput, ScanOutput, ScanProgress};
 use crate::media::ProbeInfo;
 use crate::sidecar::{SidecarLookup, SidecarNaming};
 use crate::{EngineError, Result, Session};
+
+mod early;
+use early::Running;
+pub use early::{EarlySync, EarlyWork, SendStep};
 
 /// How much to check at a path already in the library. Both modes probe new
 /// files so duplicate detection, relinking and unreadable files work alike.
@@ -167,6 +174,15 @@ impl SyncProgress {
         // over, so is what was stored before it, and the counts that follow are the final ones)
         (!self.listed.load(Acquire)).then(|| (self.folders_listed.load(Relaxed), self.files_listed.load(Relaxed)))
     }
+
+    /// The scan was stopped before it could say what is to be done: something is left undone.
+    fn cut_short(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        // (files imported while the folder was listed are counted as done before there is a total)
+        self.files.total.store(self.files.done.load(Relaxed), Relaxed);
+        self.checked.store(0, Relaxed);
+        self.to_check.store(1, Relaxed);
+    }
 }
 
 /// What a scan of a folder needs, taken from the session so it can run on a worker thread.
@@ -193,6 +209,23 @@ pub struct SyncInput {
     luts: Arc<[crate::cmd::lut_profiles::LutProfile]>,
     /// [`Session::detector_region_edits`] of the folder's photos when the scan began.
     detector_edits: HashMap<PhotoId, u64>,
+}
+
+/// The library a scan was started in, as far as its answer rests on it ([`SyncInput::basis`]): what a synchronize
+/// ordered before the scan is over starts from ([`SyncJob::start_early`]). The fields are those of
+/// [`FolderChanges`] with the same names.
+#[derive(Clone, Debug, Default)]
+pub struct SyncBasis {
+    seen: Vec<Arc<Photo>>,
+    detector_edits: HashMap<PhotoId, u64>,
+    luts: Arc<[crate::cmd::lut_profiles::LutProfile]>,
+}
+
+impl SyncBasis {
+    /// The folder's photos as they were when the scan began.
+    fn photos(&self) -> PhotosAsked {
+        PhotosAsked(self.seen.iter().map(|p| (p.id, (Arc::clone(p), self.detector_edits.get(&p.id).copied().unwrap_or(0)))).collect())
+    }
 }
 
 /// What changed in a folder since it came into the library.
@@ -314,6 +347,9 @@ pub struct SyncReport {
     /// Photos whose sidecar was read and that kept their own profile (the one it names is made for another camera).
     /// Counted here too because a step that can't be saved returns an error instead of a command's result.
     pub kept_own_profile: usize,
+    /// The folder was not there, or not any more: nothing was removed (said in `failed` too).
+    #[serde(skip)]
+    pub offline: bool,
 }
 
 fn invalid(msg: impl Into<String>) -> EngineError {
@@ -373,6 +409,15 @@ impl SyncInput {
     pub fn folder(&self) -> &str {
         &self.folder
     }
+
+    /// What the scan's answer will rest on, for a synchronize ordered before it is there ([`SyncJob::start_early`]).
+    pub fn basis(&self) -> SyncBasis {
+        SyncBasis {
+            seen: self.ids.iter().filter_map(|id| self.labels.photo(*id)).map(Arc::clone).collect(),
+            detector_edits: self.detector_edits.clone(),
+            luts: self.luts.clone(),
+        }
+    }
 }
 
 /// Find what changed in the folder (see the module docs). Reads the disk, never the session.
@@ -387,11 +432,34 @@ pub fn scan_with(input: SyncInput, progress: &SyncProgress) -> FolderChanges {
 
 /// Like [`scan_with`], with an explicit choice of checks for known photos.
 pub fn scan_with_mode(input: SyncInput, progress: &SyncProgress, mode: SyncMode) -> FolderChanges {
-    let SyncInput { folder, number, scan, ids, naming, region_frame, labels, luts, detector_edits, probe, frames } = input;
-    let seen: Vec<Arc<Photo>> = ids.iter().filter_map(|id| labels.photo(*id)).map(Arc::clone).collect();
+    // (nobody can order a synchronize here, so there is always an answer)
+    scan_or_synchronize(input, progress, mode, &EarlySync::default()).unwrap_or_default()
+}
+
+/// [`scan_with_mode`] that goes on as a synchronize as soon as `early` is given one ([`EarlySync::order`]): new
+/// photos are handed over while the folder is still being listed, the rest once it is known what changed. `None`
+/// when it did. See `sync/early.rs`.
+pub fn scan_or_synchronize(input: SyncInput, progress: &SyncProgress, mode: SyncMode, early: &EarlySync) -> Option<FolderChanges> {
+    let basis = input.basis();
+    let SyncInput { folder, number, mut scan, ids, naming, region_frame, labels, luts, probe, frames, .. } = input;
+    // (the answer, before anything is found)
+    let empty = |folder: String| FolderChanges {
+        path: folder,
+        number,
+        mode,
+        seen: basis.seen.clone(),
+        detector_edits: basis.detector_edits.clone(),
+        luts: basis.luts.clone(),
+        frames: frames.clone(),
+        ..Default::default()
+    };
     if !cfg!(target_arch = "wasm32") && !Path::new(&folder).is_dir() {
         progress.listed.store(true, std::sync::atomic::Ordering::Release);
-        return FolderChanges { path: folder, number, mode, seen, detector_edits, luts, offline: true, ..Default::default() };
+        if let Some(mut order) = early.close() {
+            (order.send)(SyncStep::Offline(folder));
+            return None;
+        }
+        return Some(FolderChanges { offline: true, ..empty(folder) });
     }
     // (how each photo's sidecar is named: a pass over the library, made here and not while the
     // session waits, and not at all for a folder that is not there)
@@ -406,42 +474,54 @@ pub fn scan_with_mode(input: SyncInput, progress: &SyncProgress, mode: SyncMode)
     // folders and files it listed tell how far it is)
     progress.to_check.store(photos.len(), std::sync::atomic::Ordering::Relaxed);
     let mut listing = Listing { mode, ..Default::default() };
-    let known = (mode == SyncMode::Fast).then(|| seen.iter().filter_map(|p| p.library_file().map(Path::new)).collect());
-    let (files, _) = crate::import::expand_noting(
+    let known = (mode == SyncMode::Fast).then(|| basis.seen.iter().filter_map(|p| p.library_file().map(Path::new)).collect());
+    let skip = scan.skip().map(Path::to_path_buf);
+    let mut running: Option<Running> = None;
+    let found = std::cell::RefCell::new(Vec::new());
+    let files = crate::import::expand_noting_finding(
         std::slice::from_ref(&folder),
-        scan.skip(),
-        crate::walk::Limits::default(),
-        Some(&mut |dir, names, complete, _| {
+        skip.as_deref(),
+        &mut |dir, names, complete, _| {
             use std::sync::atomic::Ordering::Relaxed;
             progress.folders_listed.fetch_add(1, Relaxed);
             let files = names.iter().filter(|(_, kind)| matches!(kind, crate::walk::EntryKind::File(_))).count();
             progress.files_listed.fetch_add(files, Relaxed);
-            listing.note(dir, names, complete, || progress.files.cancel.load(Relaxed))
-        }),
+            if !listing.note(dir, names, complete, || progress.files.cancel.load(Relaxed)) {
+                return false;
+            }
+            if running.is_none() && early.importing() {
+                running = early.close().map(|order| Running::new(order, scan.part_all(), &basis, progress));
+            }
+            running.as_mut().is_none_or(|r| r.add(found.take(), &listing))
+        },
         known.as_ref(),
+        &|f| found.borrow_mut().push(f.to_string_lossy().to_string()),
     );
     drop(known);
+    drop(found);
     progress.listed.store(true, std::sync::atomic::Ordering::Release);
     // ✕ during the listing: its result is not used, so nothing more is asked of the disk (the files' cached probes
     // would each be checked against the file, a round trip per file on a network share)
     if progress.files.cancel.load(std::sync::atomic::Ordering::Relaxed) {
-        return FolderChanges { path: folder, number, mode, seen, detector_edits, luts, ..Default::default() };
+        if running.is_some() || early.close().is_some() {
+            progress.cut_short();
+            return None;
+        }
+        return Some(empty(folder));
     }
     let listing = &listing;
+    let look = |running: Option<Running>| look_at_files(running, scan, files, listing, (&basis, progress), early);
     // (no threads on the web: one after the other there)
     #[cfg(target_arch = "wasm32")]
-    let (out, checks) = (
-        crate::import::scan_files(scan, files, &progress.files),
-        check_photos(&photos, (&labels, &luts), listing, probe.as_ref(), &frames, progress),
-    );
+    let ((order, out), checks) = (look(running), check_photos(&photos, (&labels, &luts), listing, probe.as_ref(), &frames, progress));
     #[cfg(not(target_arch = "wasm32"))]
-    let (out, checks) = std::thread::scope(|sc| {
+    let ((order, out), checks) = std::thread::scope(|sc| {
         let photos = &photos;
         let library = (&*labels, &*luts);
         let probe = probe.as_ref();
         let frames = &frames;
         let checks = sc.spawn(move || check_photos(photos, library, listing, probe, frames, progress));
-        let out = crate::import::scan_files(scan, files, &progress.files);
+        let out = look(running);
         // (a check that panicked counts as nothing found; the scan still reports the rest)
         (out, checks.join().unwrap_or_default())
     });
@@ -450,44 +530,102 @@ pub fn scan_with_mode(input: SyncInput, progress: &SyncProgress, mode: SyncMode)
         listing.folders.len(),
         listing.asked.load(std::sync::atomic::Ordering::Relaxed)
     );
-    let mut changes = FolderChanges { path: folder, number, mode, seen, detector_edits, luts: luts.clone(), frames, ..Default::default() };
-    for ((p, _), (check, replaced)) in photos.iter().zip(checks) {
-        let Some(file) = p.library_file() else { continue };
-        let found = FolderPhoto { id: p.id.0, path: file.to_string() };
-        if replaced {
-            changes.changed.push(found.clone());
-        }
-        match check {
-            Check::Missing => changes.missing.push(found),
-            Check::News => changes.metadata.push(found),
-            Check::Sidecar => changes.sidecars += 1,
-            Check::Nothing => {}
-        }
+    let mut changes = empty(folder);
+    changes.sort_out(&photos, checks, out, &labels);
+    // (ordered since the files were read, too)
+    let Some(order) = order.or_else(|| early.close()) else { return Some(changes) };
+    if progress.files.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        progress.cut_short();
+        return None;
     }
-    let moved_from = match_moved(&changes.missing, &out.candidates, &out.probes, &labels);
-    for c in out.candidates {
-        if moved_from.values().any(|to| *to == c.path) {
-            continue;
-        }
-        match (c.duplicate.as_deref(), &c.error) {
-            (Some("path"), _) => {}
-            (Some(_), _) => changes.duplicates += 1,
-            // (a deleted photo's file, as the library has it: not new)
-            (None, None) if c.restore_refused.is_some() => {}
-            (None, Some(_)) => changes.unreadable.push(c),
-            // (a file only looked at in Local is not in the library yet: it is new)
-            (None, None) => changes.new.push(ImportCandidate { existing: None, local: false, ..c }),
-        }
+    let early::Order { work: EarlyWork { job, choice, probe, full_probe }, send } = *order;
+    let lookups: HashMap<PhotoId, (&Arc<Photo>, SidecarLookup)> = photos.iter().map(|(p, naming)| (p.id, (p, *naming))).collect();
+    let sidecars = std::mem::take(&mut changes.metadata)
+        .into_iter()
+        .filter(|_| choice.read_metadata)
+        .filter_map(|m| lookups.get(&PhotoId(m.id)).map(|(p, naming)| (Arc::clone(p), m.path, *naming, crate::crs::Target::for_photo(p))))
+        .collect();
+    let import = job.map(|mut job| {
+        job.keep_probes(std::mem::take(&mut changes.probes));
+        (job, std::mem::take(&mut changes.new))
+    });
+    let probe = changes.frames.probe(probe);
+    SyncWork::new(changes, choice, import, sidecars, (probe, full_probe)).run(progress, send);
+    None
+}
+
+/// Read the files of a folder that was listed, going on as the synchronize when one is ordered (`running`: it is
+/// already): the order, if there is one, and what was found and not imported yet.
+fn look_at_files(
+    running: Option<Running>,
+    mut scan: ScanInput,
+    files: Vec<String>,
+    listing: &Listing,
+    (basis, progress): (&SyncBasis, &SyncProgress),
+    early: &EarlySync,
+) -> (Option<Box<early::Order>>, ScanOutput) {
+    let finish = |running: Running, files: Vec<String>| {
+        let (order, rest) = running.finish(files, listing);
+        (Some(order), rest)
+    };
+    if let Some(running) = running {
+        return finish(running, files);
     }
-    let missing = std::mem::take(&mut changes.missing);
-    for m in missing {
-        match moved_from.get(&m.path) {
-            Some(to) => changes.moved.push(FolderMoved { id: m.id, from: m.path, to: to.clone() }),
-            None => changes.missing.push(m),
-        }
+    let out = crate::import::scan_files_until(scan.part_all(), files.clone(), &progress.files, Some(&|| early.ordered()));
+    if early.ordered()
+        && let Some(order) = early.close()
+    {
+        let mut running = Running::new(order, scan, basis, progress);
+        running.take_read(out);
+        return finish(running, files);
     }
-    changes.probes = out.probes;
-    changes
+    (None, out)
+}
+
+/// Whether a file the folder's scan found is new to the library (unless it is a photo's that moved).
+fn is_new(c: &ImportCandidate) -> bool {
+    // (a deleted photo's file, as the library has it: not new)
+    c.duplicate.is_none() && c.error.is_none() && c.restore_refused.is_none()
+}
+
+impl FolderChanges {
+    /// Fill in the changes from what the checks of the folder's photos and the look at its files found.
+    fn sort_out(&mut self, photos: &[(Arc<Photo>, SidecarLookup)], checks: Vec<(Check, bool)>, out: ScanOutput, labels: &Catalog) {
+        for ((p, _), (check, replaced)) in photos.iter().zip(checks) {
+            let Some(file) = p.library_file() else { continue };
+            let found = FolderPhoto { id: p.id.0, path: file.to_string() };
+            if replaced {
+                self.changed.push(found.clone());
+            }
+            match check {
+                Check::Missing => self.missing.push(found),
+                Check::News => self.metadata.push(found),
+                Check::Sidecar => self.sidecars += 1,
+                Check::Nothing => {}
+            }
+        }
+        let moved_from = match_moved(&self.missing, &out.candidates, &out.probes, labels);
+        for c in out.candidates {
+            if moved_from.values().any(|to| *to == c.path) {
+                continue;
+            }
+            match (c.duplicate.as_deref(), &c.error) {
+                (Some("path"), _) => {}
+                (Some(_), _) => self.duplicates += 1,
+                (None, None) if c.restore_refused.is_some() => {}
+                (None, Some(_)) => self.unreadable.push(c),
+                // (a file only looked at in Local is not in the library yet: it is new)
+                (None, None) => self.new.push(ImportCandidate { existing: None, local: false, ..c }),
+            }
+        }
+        for m in std::mem::take(&mut self.missing) {
+            match moved_from.get(&m.path) {
+                Some(to) => self.moved.push(FolderMoved { id: m.id, from: m.path, to: to.clone() }),
+                None => self.missing.push(m),
+            }
+        }
+        self.probes = out.probes;
+    }
 }
 
 /// Whether a photo is the same as far as synchronizing goes: its file, its place in the library
@@ -525,6 +663,11 @@ fn same_for_sync(a: &Arc<Photo>, b: &Arc<Photo>) -> bool {
         == (&b.source, b.deleted, b.local, b.copy_of, &b.content_hash, b.file_size, b.rating, b.flag, b.label, &b.captured, &b.edited)
         && same_develop()
         && meta(a) == meta(b)
+}
+
+/// What tells a file whose content isn't on record, if anything does.
+fn size_key(size: u64, w: u32, h: u32) -> Option<(u64, u32, u32)> {
+    (size > 0 && w > 0 && h > 0).then_some((size, w, h))
 }
 
 /// The content a hash stands for: a Duplicate's own hash is the original's plus `:dup<id>`.
@@ -567,11 +710,10 @@ fn match_moved(
             moved.insert(from.to_string(), c.path.clone());
         }
     }
-    let key = |size: u64, w: u32, h: u32| (size > 0 && w > 0 && h > 0).then_some((size, w, h));
     let mut hashless: HashMap<(u64, u32, u32), Vec<&str>> = HashMap::new();
     for (path, p) in &files {
         if let Some(p) = p.filter(|p| p.content_hash.is_none())
-            && let Some(k) = key(p.file_size, p.width, p.height)
+            && let Some(k) = size_key(p.file_size, p.width, p.height)
         {
             hashless.entry(k).or_default().push(path);
         }
@@ -579,7 +721,7 @@ fn match_moved(
     let mut found: HashMap<(u64, u32, u32), Vec<&str>> = HashMap::new();
     let taken: std::collections::HashSet<&str> = moved.values().map(String::as_str).collect();
     for c in candidates.iter().filter(usable).filter(|c| !taken.contains(c.path.as_str())) {
-        if let Some(k) = key(c.file_size, c.width, c.height) {
+        if let Some(k) = size_key(c.file_size, c.width, c.height) {
             found.entry(k).or_default().push(c.path.as_str());
         }
     }
@@ -891,20 +1033,30 @@ impl Session {
         if lightcraft_catalog::query::folder_key(&c.path) != lightcraft_catalog::query::folder_key(path) {
             return None;
         }
+        self.still_as_seen(path, &c.seen, &c.detector_edits, &c.luts).then_some(c)
+    }
+
+    /// Whether folder `path` holds exactly the photos `seen`, all unchanged, and the profiles are still `luts`.
+    fn still_as_seen(
+        &self,
+        path: &str,
+        seen: &[Arc<Photo>],
+        detector_edits: &HashMap<PhotoId, u64>,
+        luts: &[crate::cmd::lut_profiles::LutProfile],
+    ) -> bool {
         let f = Filter { library_folder: Some(path.to_string()), ..Default::default() };
         let mut now: Vec<PhotoId> = self.catalog.query(&f, &Sort::default());
-        let mut then: Vec<PhotoId> = c.seen.iter().map(|p| p.id).collect();
+        let mut then: Vec<PhotoId> = seen.iter().map(|p| p.id).collect();
         now.sort();
         then.sort();
         // (the scan read the sidecars in the profiles the library had: an import or deletion since changes what is news)
         // (an empty made folder removed from the library since holds the same photos, none, but a new scan of it
         // would be refused)
-        let unchanged = *c.luts == *self.lut_profiles
+        *luts == *self.lut_profiles
             && now == then
             && (!now.is_empty() || self.catalog.holds_made_folder(path))
-            && c.seen.iter().all(|p| c.detector_edits.get(&p.id).copied().unwrap_or(0) == region_edits(self, p.id))
-            && c.seen.iter().all(|p| self.catalog.photo(p.id).is_some_and(|q| same_for_sync(p, q)));
-        unchanged.then_some(c)
+            && seen.iter().all(|p| detector_edits.get(&p.id).copied().unwrap_or(0) == region_edits(self, p.id))
+            && seen.iter().all(|p| self.catalog.photo(p.id).is_some_and(|q| same_for_sync(p, q)))
     }
 }
 
@@ -983,6 +1135,7 @@ pub struct SyncJob;
 
 /// The file-system half of a synchronize (see [`SyncJob`]).
 pub struct SyncWork {
+    folder: String,
     /// The import of the new files, and the files.
     import: Option<(crate::import::ImportJob, Vec<String>)>,
     moved: Vec<FolderMoved>,
@@ -1079,6 +1232,8 @@ pub struct SyncCommit {
 
 /// A piece of work done, for [`SyncCommit::apply`].
 pub enum SyncStep {
+    /// The folder (given) is not there any more.
+    Offline(String),
     /// A batch of new files, readied for the catalog.
     Import(Box<crate::import::Prepared>),
     /// Moved photos whose file is still at its new place.
@@ -1100,12 +1255,12 @@ impl SyncJob {
         if changes.mode == SyncMode::Fast && choice.read_metadata {
             return Err(invalid("Reading sidecar updates requires a Full scan"));
         }
-        let FolderChanges { new, missing, metadata, moved, probes, frames, asked_with, .. } = changes;
+        let FolderChanges { path, new, missing, metadata, moved, probes, frames, asked_with, .. } = changes;
         let opts = ImportOptions { mode: ImportMode::Add, ..Default::default() };
         let import = if choice.import_new && !new.is_empty() {
             s.import_probes = probes;
             let job = crate::import::ImportJob::new(s, opts.clone())?;
-            Some((job, new.into_iter().map(|c| c.path).collect()))
+            Some((job, new))
         } else {
             None
         };
@@ -1133,37 +1288,61 @@ impl SyncJob {
         } else {
             Vec::new()
         };
-        let work = SyncWork {
+        let work = SyncWork::new(
+            FolderChanges { path, moved, missing, ..Default::default() },
+            choice,
             import,
-            moved: if choice.relink_moved { moved } else { Vec::new() },
-            missing: if choice.remove_missing { missing } else { Vec::new() },
             sidecars,
-            probe: frames.probe(s.media.frame_probe.clone().or_else(|| s.media.file_probe.clone())),
-            full_probe: s.media.file_probe.clone(),
-        };
-        let commit = SyncCommit {
-            opts,
-            now,
-            library: Arc::clone(&s.library_identity),
-            own: 0,
-            after_last: None,
-            interleaved: false,
-            asked_with,
-            reloads: HashMap::new(),
-            report,
-        };
-        Ok((work, commit))
+            (frames.probe(s.media.frame_probe.clone().or_else(|| s.media.file_probe.clone())), s.media.file_probe.clone()),
+        );
+        Ok((work, SyncCommit::new(s, opts, now, asked_with, report)))
+    }
+
+    /// Ready a synchronize of folder `path` while its scan (of `basis`, in `mode`) still runs: the work is for
+    /// [`EarlySync::order`]. Reads no file.
+    pub fn start_early(s: &mut Session, path: &str, basis: SyncBasis, mode: SyncMode, choice: SyncChoice) -> Result<(EarlyWork, SyncCommit)> {
+        if mode == SyncMode::Fast && choice.read_metadata {
+            return Err(invalid("Reading sidecar updates requires a Full scan"));
+        }
+        if !s.still_as_seen(path, &basis.seen, &basis.detector_edits, &basis.luts) {
+            return Err(invalid(format!("{path} changed since it was scanned: scan again")));
+        }
+        let opts = ImportOptions { mode: ImportMode::Add, ..Default::default() };
+        let job = if choice.import_new { Some(crate::import::ImportJob::new(s, opts.clone())?) } else { None };
+        let now = job.as_ref().map_or_else(|| (s.clock)(), |j| j.now().to_string());
+        // (the app is in use while the folder is listed: a photo edited meanwhile keeps the edit, [`edited_since`])
+        let probe = s.media.frame_probe.clone().or_else(|| s.media.file_probe.clone());
+        let full_probe = s.media.file_probe.clone();
+        Ok((EarlyWork { job, choice, probe, full_probe }, SyncCommit::new(s, opts, now, basis.photos(), SyncReport::default())))
     }
 }
 
 impl SyncWork {
+    fn new(
+        changes: FolderChanges,
+        choice: SyncChoice,
+        import: Option<(crate::import::ImportJob, Vec<ImportCandidate>)>,
+        sidecars: Vec<(Arc<Photo>, String, SidecarLookup, crate::crs::Target)>,
+        (probe, full_probe): (Option<crate::media::FileProbe>, Option<crate::media::FileProbe>),
+    ) -> SyncWork {
+        SyncWork {
+            folder: changes.path,
+            import: import.map(|(job, new)| (job, new.into_iter().map(|c| c.path).collect())),
+            moved: if choice.relink_moved { changes.moved } else { Vec::new() },
+            missing: if choice.remove_missing { changes.missing } else { Vec::new() },
+            sidecars,
+            probe,
+            full_probe,
+        }
+    }
+
     /// Do the work, handing each step to `send` (`false`: nobody takes them any more — stop).
     /// Stops before the next piece once `progress.files.cancel` is set; what was handed over
     /// stays handed over.
     pub fn run(self, progress: &SyncProgress, mut send: impl FnMut(SyncStep) -> bool) {
         use std::sync::atomic::Ordering::Relaxed;
         let cancel = &progress.files.cancel;
-        let SyncWork { import, moved, missing, sidecars, probe, full_probe } = self;
+        let SyncWork { folder, import, moved, missing, sidecars, probe, full_probe } = self;
         let pieces = import.as_ref().map_or(0, |(_, f)| f.len()) + moved.len() + missing.len() + sidecars.len();
         progress.to_check.store(pieces, Relaxed);
         progress.checked.store(0, Relaxed);
@@ -1200,6 +1379,12 @@ impl SyncWork {
             return;
         }
         let gone = looked_at(missing, cancel, step, |m| !Path::new(&m.path).exists());
+        // (gone with the whole folder, say a share that dropped meanwhile: not missing; said also when nothing was to
+        // be removed, else the end can call a folder that isn't there up to date)
+        if !cfg!(target_arch = "wasm32") && !Path::new(&folder).is_dir() {
+            send(SyncStep::Offline(folder));
+            return;
+        }
         if !gone.is_empty() && !send(SyncStep::Remove(gone)) {
             return;
         }
@@ -1316,6 +1501,11 @@ fn edited_since(s: &Session, id: PhotoId, path: &str, asked: &PhotosAsked, faile
 }
 
 impl SyncCommit {
+    fn new(s: &Session, opts: ImportOptions, now: String, asked_with: PhotosAsked, report: SyncReport) -> SyncCommit {
+        let library = Arc::clone(&s.library_identity);
+        SyncCommit { opts, now, library, own: 0, after_last: None, interleaved: false, asked_with, reloads: HashMap::new(), report }
+    }
+
     /// Put a step into the catalog (no file is touched). A part that fails is reported in the
     /// end, and the rest is still done.
     pub fn apply(&mut self, s: &mut Session, step: SyncStep) {
@@ -1338,6 +1528,10 @@ impl SyncCommit {
     fn apply_step(&mut self, s: &mut Session, step: SyncStep) {
         let report = &mut self.report;
         match step {
+            SyncStep::Offline(folder) => {
+                report.offline = true;
+                report.failed.push((folder, "the folder is not there any more: nothing was removed".into()));
+            }
             SyncStep::Import(prepared) => match crate::import::commit_prepared(s, &self.opts, &self.now, *prepared) {
                 Ok(r) => {
                     report.imported += r.imported.len();
@@ -1462,3 +1656,8 @@ mod tests_listing;
 #[cfg(test)]
 #[path = "sync/tests_browsed.rs"]
 mod tests_browsed;
+
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "sync/tests_early.rs"]
+mod tests_early;

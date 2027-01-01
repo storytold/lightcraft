@@ -1240,6 +1240,27 @@ impl ImportJob {
         })
     }
 
+    /// Probes at hand of files it is about to import ([`crate::sync`]).
+    pub(crate) fn keep_probes(&mut self, probes: impl IntoIterator<Item = (String, ProbeInfo)>) {
+        self.cache.extend(probes);
+    }
+
+    /// Rank the files the import adds against `files` too, whose batch may still be to come ([`crate::sync`]): a
+    /// JPEG readied before its raw leaves the shared stem sidecar to it.
+    pub(crate) fn rank_against<'a>(&mut self, files: impl Iterator<Item = (&'a str, MediaKind)>) {
+        self.stem_rivals().add(files);
+    }
+
+    /// What arriving files are ranked against for the shared stem sidecars: at first, the library's files.
+    fn stem_rivals(&mut self) -> &mut crate::sidecar::StemRivals {
+        // the library as it was, kept for the ownership of the shared stem sidecars
+        if let Some(library) = self.look_up_library() {
+            self.stem_rivals.add_library(&library);
+            self.library_identity = self.library_identity.resolve();
+        }
+        &mut self.stem_rivals
+    }
+
     /// The file-system half of importing `paths`: expand folders, skip known paths, probe, skip
     /// duplicates by content, read sidecars, copy or place (Move) the files — several at once,
     /// with the names and outcomes of one after another. Nothing in the catalog changes. Stops
@@ -1562,11 +1583,8 @@ impl ImportJob {
     /// [`ImportJob::prepare`] for files [`ImportJob::expand`] returned.
     pub fn prepare_files(&mut self, files: Vec<String>, cancel: &std::sync::atomic::AtomicBool) -> Prepared {
         use std::sync::atomic::Ordering::Relaxed;
-        // the library as it was, kept for the ownership of the shared stem sidecars below
-        if let Some(library) = self.look_up_library() {
-            self.stem_rivals.add_library(&library);
-            self.library_identity = self.library_identity.resolve();
-        }
+        // (first: it looks the library up, which the sorting below needs)
+        self.stem_rivals();
         self.listed.new_batch();
         let opts = self.opts.clone();
         let mode = self.mode;
