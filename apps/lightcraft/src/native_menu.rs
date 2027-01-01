@@ -28,8 +28,9 @@ fn rows(app: &LightcraftApp, nodes: &[MenuNode], seen: &mut HashSet<(String, Str
                     let sub = Node::submenu(menubar::display_submenu_label(id.as_deref(), label), rows(app, children, seen)).english(label);
                     if let Some(id) = id { sub.keyed(id) } else { sub }
                 }
-                // craft-menu's guarded Quit remains available even if a library/prompt blocks commands.
-                MenuNode::Item { id, .. } if id == "app.quit" => return None,
+                // The shared layout supplies Cmd+Q, but the app command must remain explicit:
+                // LightCraft saves and exits without closing the eframe viewport (#444).
+                MenuNode::Item { id, label, .. } if id == "app.quit" => Item::new(CommandRef::new(id), label.clone()).role(ItemRole::Quit).into(),
                 MenuNode::Item { id, params, label, shortcut, enabled, checked } => {
                     let (mut text, native_key) = menubar::native_item_presentation(&app.ui.settings.keymap, id, params, label, shortcut.as_deref());
                     let duplicate = !seen.insert((id.clone(), params.to_string()));
@@ -133,6 +134,7 @@ impl NativeMenu {
             return None;
         };
         PANEL_CONTEXT.with_borrow_mut(|slot| *slot = Some(ctx.clone()));
+        driver.set_modal_rules(craft_menu::ModalRules::default().in_dialogs(["app.quit"]));
         driver.set_gate(gate(app, ctx));
         let _ = driver.sync_with(&0_u64, || layout.clone());
         Some(Self { driver, layout, revision: 0 })
@@ -182,11 +184,18 @@ mod tests {
         let menu = model.bar.menu(MenuRole::App).unwrap();
         assert!(menu.children.iter().any(|node| matches!(node, Node::Item(item) if item.command.id == "app.about")));
         assert!(menu.children.iter().any(|node| matches!(node, Node::Item(item) if item.command.id == "app.settings")));
-        assert!(
-            menu.children
-                .iter()
-                .any(|node| matches!(node, Node::Item(item) if craft_menu::Builtin::of(&item.command) == Some(craft_menu::Builtin::Quit)))
-        );
+        let quit = menu
+            .children
+            .iter()
+            .find_map(|node| match node {
+                Node::Item(item) if item.role == Some(ItemRole::Quit) => Some(item),
+                _ => None,
+            })
+            .expect("explicit native Quit");
+        assert_eq!(quit.command.id, "app.quit");
+        assert_eq!(quit.shortcut, Chord::parse("Cmd+Q").ok());
+        assert!(quit.layout_shortcut, "shared driver must return Quit as a click, not close the viewport");
+        assert!(Gate::default().modal(true).allows_under(&craft_menu::ModalRules::default().in_dialogs(["app.quit"]), &quit.command));
         assert!(model.bar.menu(MenuRole::Window).is_some());
         assert!(model.bar.items().iter().all(|item| item.shortcut.is_none_or(|chord| chord.mods.cmd || chord.mods.ctrl)));
     }
