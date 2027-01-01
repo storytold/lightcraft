@@ -243,7 +243,8 @@ impl Catalog {
         timed.dedup_by_key(|(_, _, id)| *id);
         // ... unless the camera told the fraction of the second for each: the names start over after DSC_9999
         let fraction = |id: PhotoId| -> Option<&str> {
-            crate::bursts::wall_clock(self.photos.get(&id)?.captured.as_deref()?)?.get(20..).filter(|f| !f.is_empty())
+            let digits = crate::bursts::wall_clock(self.photos.get(&id)?.captured.as_deref()?)?.get(20..).filter(|f| !f.is_empty())?;
+            Some(digits.trim_end_matches('0')) // (.1 and .100 are one time)
         };
         for second in timed.chunk_by_mut(|a, b| a.0 == b.0) {
             if second.iter().all(|x| fraction(x.2).is_some()) {
@@ -591,6 +592,9 @@ mod tests {
         };
         let (groups, ids) = stacked([".10", ".21", ".32", ".43"]);
         assert_eq!(groups, vec![ids], "in capture order, the first shot on top");
+        // one time written in two ways is a tie, for the names to decide
+        let (groups, ids) = stacked([".0", ".3", ".10", ".1"]);
+        assert_eq!(groups, vec![vec![ids[0], ids[2], ids[3], ids[1]]]);
         // one without a fraction can't be placed among the others: the names decide, as before
         let (groups, ids) = stacked([".10", ".21", "", ".43"]);
         assert_eq!(groups, vec![vec![ids[2], ids[3], ids[0], ids[1]]]);
