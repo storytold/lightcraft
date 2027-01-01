@@ -1824,7 +1824,7 @@ pub(crate) fn sidecar_returned(p: &Photo, path: &str, sidecar: &Path, saved: boo
 /// the record names is looked at for itself: that `.dng` has lost `IMG_1.CR3.xmp`, and still has `IMG_1.xmp`.
 pub(crate) fn sidecar_unread_at(p: &Photo, path: &str, folders: &mut SameFolders) -> Option<Op> {
     let old = file_path(p).unwrap_or_default();
-    let mut there = |ending: &SidecarEnding| folders.same_sidecar(ending, old, path);
+    let mut there = |ending: &SidecarEnding| folders.still_beside(ending, old, path);
     let Some((profile, read)) = sidecar_read(p) else {
         // (without a record, the one named after the photo's stem stands for all of them)
         return if there(&SidecarEnding(".xmp".to_string())) { None } else { sidecars_unnamed(p) };
@@ -1869,11 +1869,18 @@ impl SameFolders {
         ending.beside(old).zip(ending.beside(new)).is_some_and(|(old, new)| self.same_entry(&old, &new))
     }
 
+    /// Whether the sidecar with `ending` of the photo with the file `old` is beside `new` too: it is that one, or `new` is in
+    /// the same folder with the same stem, as a file that only got another extension, and still has one with that ending.
+    fn still_beside(&mut self, ending: &SidecarEnding, old: &str, new: &str) -> bool {
+        let stem = SidecarEnding(".xmp".to_string());
+        ending.beside(new).is_some() && (self.same_sidecar(ending, old, new) || self.same_sidecar(&stem, old, new))
+    }
+
     /// Those of `known` ([`known_sidecars`] of the photo with the file `old`) that are beside `new` too, as they are now.
     pub(crate) fn seen_beside(&mut self, known: Vec<FoundSidecar>, old: &str, new: &str) -> Vec<FoundSidecar> {
         let (mut found, mut looked_at) = (Vec::new(), Vec::<PathBuf>::new());
         for mut sidecar in known {
-            let same = sidecar.endings.first().filter(|ending| self.same_sidecar(ending, old, new));
+            let same = sidecar.endings.first().filter(|ending| self.still_beside(ending, old, new));
             let Some(at) = same.and_then(|ending| ending.beside(new)) else { continue };
             // (one file answers to `.xmp` and `.XMP` where letter case makes no difference)
             if looked_at.iter().any(|other| one_entry(other, &at)) {

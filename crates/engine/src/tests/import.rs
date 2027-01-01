@@ -3075,12 +3075,12 @@ fn a_photo_found_beside_an_upper_case_sidecar_that_it_saved_keeps_it() {
     let mut s = Session::new().with_fs();
     s.execute("library.xmpPreferences", &json!({"naming": "stem", "autoWrite": true})).unwrap();
     let ids = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap()["imported"].clone();
-    s.execute("photo.setMeta", &json!({"ids": ids, "title": "Mine"})).unwrap();
-    std::fs::rename(&lower, &upper).unwrap();
+    std::fs::write(&upper, lightcraft_meta::write_xmp(&lightcraft_meta::Metadata::default(), None)).unwrap();
     if lower.is_file() {
         lightcraft_testkit::skip!(System, "this disk takes photo.xmp and photo.XMP for one file");
         return;
     }
+    s.execute("photo.setMeta", &json!({"ids": ids, "title": "Mine"})).unwrap();
     s.execute("library.xmpPreferences", &json!({"autoWrite": false})).unwrap();
     s.execute("photo.setMeta", &json!({"ids": ids, "title": ""})).unwrap();
     std::fs::rename(&file, dir.join("photo.jpeg")).unwrap();
@@ -3107,13 +3107,13 @@ fn reading_a_sidecar_leaves_the_saved_one_that_differs_in_letter_case_ours() {
     let mut s = Session::new().with_fs();
     s.execute("library.xmpPreferences", &json!({"naming": "stem", "autoWrite": true})).unwrap();
     let ids = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap()["imported"].clone();
-    s.execute("photo.setMeta", &json!({"ids": ids, "title": "Mine"})).unwrap();
-    s.execute("library.xmpPreferences", &json!({"autoWrite": false})).unwrap();
-    std::fs::rename(&lower, &upper).unwrap();
+    std::fs::write(&upper, lightcraft_meta::write_xmp(&lightcraft_meta::Metadata::default(), None)).unwrap();
     if lower.is_file() {
         lightcraft_testkit::skip!(System, "this disk takes photo.xmp and photo.XMP for one file");
         return;
     }
+    s.execute("photo.setMeta", &json!({"ids": ids, "title": "Mine"})).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": false})).unwrap();
     std::fs::write(&lower, titled("Theirs")).unwrap();
     s.execute("photo.readMetadataFromFile", &json!({"ids": ids})).unwrap();
     assert_eq!(s.catalog.photos().next().unwrap().meta.title, "Theirs");
