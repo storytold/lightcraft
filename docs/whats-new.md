@@ -46,6 +46,10 @@
   tries to learn it from what little contrast there is. A photo whose camera JPEG doesn't clearly match the raw still
   opens as before, and so do photos that already got their look from the JPEG (issue #7557).
 
+### Photos moved to another drive keep their file date
+- Moving photos to a folder on another drive or a network share no longer changes their modification date to the time of
+  the move. For a scan or another photo without a capture time, that is the only date it has (#7722).
+
 ### Your own fonts in the browser version
 - A site that hosts LightCraft can add fonts for album names, keywords and other interface text, for example Vazirmatn
   for Persian, without rebuilding it: put them in the fonts folder next to the page and list them in
