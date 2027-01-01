@@ -857,6 +857,30 @@ fn camera_profiles_from_a_folder_are_grouped_by_its_name() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn camera_profile_group_keeps_a_literal_backslash_in_the_folder_name() {
+    let dir = temp_dir("backslash-group");
+    let (pack_name, generic_name, bundle_name) = if std::path::is_separator('\\') {
+        ("Film Pack", "Lightroom Classic", "Look Pack.lmp")
+    } else {
+        (r"Film\Pack", r"Lightroom\Classic", r"Look\Pack.lmp")
+    };
+    let pack = dir.join(pack_name);
+    for (folder, name) in [(&pack, "Film"), (&pack.join(generic_name), "Classic"), (&pack.join(bundle_name), "Bundle")] {
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(folder.join(format!("{name}.dcp")), write_dcp(&swapping_profile(name)).unwrap()).unwrap();
+    }
+
+    let mut s = Session::new().with_fs();
+    let r = s.execute("profile.import", &json!({"paths": [pack.to_string_lossy()]})).unwrap();
+    let imported = r["imported"].as_array().unwrap();
+    assert_eq!(imported.len(), 3, "{r}");
+    for profile in imported {
+        assert_eq!(profile["group"], pack_name, "{profile}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Renaming and deleting an imported profile group also moves and deletes folder-grouped camera profiles (both
 /// DCP-only groups and mixed LUT + DCP groups), leaving ungrouped profiles in Camera Profiles alone.
 #[test]

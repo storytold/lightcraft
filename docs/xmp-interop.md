@@ -736,3 +736,6 @@ photo's source is decoded again when its profile changes; rendered (non-raw) pho
 web build's render worker keep the file's own colour. A library on disk keeps a copy of each file in `Profiles/`;
 `profile.deleteCamera` (or `profile.deleteImported`) removes one. No profile ships with LightCraft, and the repository
 holds none: tests build theirs in memory (`lightcraft_raw::dcp::write_dcp`).
+
+On Unix, a backslash in a folder name is preserved in the camera profile group. An imported LUT can join a named
+camera profile group through **Move to Group** in the profile browser.

@@ -53,14 +53,12 @@ impl DcpEntry {
 /// than that it holds profiles (`Profiles`, `DCP`, `Camera Profiles`, `Lightroom`…) — then empty, for [`DCP_GROUP`].
 fn group_of_folder(dir: &Path) -> String {
     const PROFILE_WORDS: &[&str] = &["profile", "profiles", "dcp", "dcps", "camera", "imported"];
-    let generic = |g: &str| {
-        let lower = g.to_ascii_lowercase();
-        // each word either says "profiles" or is one `group_from_dir` passes over (an app, a format…)
-        let filler = |w: &str| PROFILE_WORDS.contains(&w) || crate::preset_import::group_from_dir(w).is_none();
-        lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).all(filler)
-    };
-    let name = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    crate::preset_import::group_from_dir(&name).filter(|g| !generic(g)).unwrap_or_default()
+    // `file_name` is already one path component, including any literal backslashes on Unix.
+    dir.file_name()
+        .map(|n| n.to_string_lossy())
+        .filter(|name| crate::preset_import::is_group_name(name, PROFILE_WORDS))
+        .map(std::borrow::Cow::into_owned)
+        .unwrap_or_default()
 }
 
 /// Is `id` an imported camera profile id?

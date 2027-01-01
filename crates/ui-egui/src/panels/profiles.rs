@@ -604,12 +604,17 @@ pub(crate) fn profile_context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, t
         }
         // only imported LUT profiles change group (camera profiles keep theirs)
         if lightcraft_engine::cmd::lut_profiles::is_lut_id(p_id) {
-            // the groups of imported LUT profiles other than the profile's own
-            let own = app.session.profile_info(p_id).map(|(_, g)| g.to_string()).unwrap_or_default();
+            // named imported groups other than the profile's own
+            let own = app.session.profile_info(p_id).map(|(_, g)| g).unwrap_or_default();
             let mut other_groups: Vec<String> = Vec::new();
-            for x in &app.session.lut_profiles {
-                if x.group != own && !other_groups.contains(&x.group) {
-                    other_groups.push(x.group.clone());
+            let groups = app.session.lut_profiles.iter().map(|x| &x.group).chain(app.session.dcp_profiles.iter().map(|x| &x.group));
+            for group in groups {
+                if group != own
+                    && !group.trim().is_empty()
+                    && !group.trim().eq_ignore_ascii_case(lightcraft_engine::cmd::dcp_profiles::DCP_GROUP)
+                    && !other_groups.contains(group)
+                {
+                    other_groups.push(group.clone());
                 }
             }
             Menu::submenu_row(ui, crate::i18n::tr("Move to Group"), |ui, _| {
