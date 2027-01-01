@@ -55,6 +55,11 @@ fn a_toast_that_answers_a_button_of_the_open_dialog_is_drawn_over_it() {
     h.step();
     h.step();
     assert!(on_top(&h, "What you chose"));
+    let r = h.request("ui.set", json!({"filmstrip": false}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+    assert!(on_top(&h, "What you chose"), "still, after a ui.set");
     // the next toast is not an answer to the dialog
     let ctx = h.view.ctx.clone();
     h.app.toast_for(&ctx, "Saved", 600.0);
