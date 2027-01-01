@@ -771,6 +771,9 @@ pub struct ProbeInfo {
     /// A DNG that LightCraft wrote itself (its Software tag says so): the writer keeps no Exif IFD or
     /// MakerNote, so the file holds no film recipe whatever its source raw had.
     pub generated_dng: bool,
+    /// The raw metadata's merge flag used for lens lookup. Only a decoded DNG can
+    /// certify absence. A failed read or an embedded preview tells us nothing.
+    pub panorama: Option<bool>,
 }
 
 impl ProbeInfo {
