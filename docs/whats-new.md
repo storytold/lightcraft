@@ -735,6 +735,9 @@
   Metadata from File, Reload from Disk, Auto Settings, Auto Fix, converting several negatives, measuring a roll and Find
   Similar Photos still applied their result when the `interaction` the call named ended while the files were being
   read. Nothing is applied now, and a message says why (issue #7246).
+- **The same now holds for Find Missing Photos and for redoing a Convert to DNG.** An agent's search in a folder or on
+  the other drives relinks nothing, and the redo stays available, when the `interaction` the call named ended meanwhile
+  (issues #7633 and #7634).
 
 ### Reading a folder's metadata keeps edits made meanwhile to virtual copies
 - While `folder.readMetadata` reads a folder in the background, an edit of a virtual copy whose photo's file has changed
