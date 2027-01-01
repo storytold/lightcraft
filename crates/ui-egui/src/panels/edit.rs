@@ -405,11 +405,11 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     if app.session.auto_sync && n > 1 {
         egui::Frame::NONE.inner_margin(panel_margin(0.0, gap.section)).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(crate::i18n::tr_format!("Auto Sync: edits apply to {n} photos", n = n))
-                        .font(Tokens::role(ui, TypeRole::Label))
-                        .color(t.accent),
-                );
+                // the line wraps in what Turn Off leaves of the row
+                let width = (ui.available_width() - crate::widgets::text_button_size(ui, "Turn Off") - ui.spacing().item_spacing.x).max(0.0);
+                let line = crate::i18n::tr_format!("Auto Sync: edits apply to {n} photos", n = n);
+                let line = ui.painter().layout(line, Tokens::role(ui, TypeRole::Label), t.accent, width);
+                ui.label(line);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if text_button_quiet(ui, "autoSyncOff", crate::i18n::tr("Turn Off"), false).clicked() {
                         let _ = app.run("develop.autoSync", json!({"on": false}));

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### The Auto Sync line is readable again
+- With Auto Sync on, the line in the Edit panel that says how many photos your edits apply to ran under its Turn Off
+  button, which hid the end of it. It now wraps beside the button.
+
 ### Crop to Frame finds the frame on more camera scans
 - Crop to Frame in the Convert Negative panel now reads the holder and the bare film around the picture before it looks
   at the film's size. That helps most with 120 film in a holder that covers the film's edges, 35 mm film that fills the
