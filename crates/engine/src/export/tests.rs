@@ -2092,6 +2092,36 @@ fn side_by_side_batches_report_failures_in_order() {
     assert_eq!(written.len(), 1, "only the photo before the failure");
 }
 
+/// Issue #7462: a photo that has gone from the library (an undone import, say) fails on its own, and the rest of the
+/// batch is exported under the names and numbers it would have had.
+#[test]
+fn a_photo_gone_from_the_library_does_not_stop_the_batch() {
+    use lightcraft_catalog::PhotoId;
+    let mut s = crate::Session::with_demo();
+    let mut ids: Vec<_> = s.visible().iter().copied().take(3).collect();
+    let gone = PhotoId(987_654);
+    assert!(s.catalog.photo(gone).is_none());
+    ids.insert(1, gone);
+    let o = ExportOptions::from_json(&json!({"format": "jpeg", "width": 40, "naming": "{seq}"}));
+    for lanes in [1, 3] {
+        let (files, written, _) = lanes_batch(&mut s, &ids, &o, lanes, false, usize::MAX);
+        let files = files.unwrap();
+        assert_eq!((files.len(), files[1]["photo"].as_u64()), (4, Some(gone.0)), "{lanes} lanes: {files:?}");
+        assert!(files[1]["error"].as_str().is_some_and(|e| e.contains("no longer in the library")), "{lanes} lanes: {files:?}");
+        assert!([0, 2, 3].iter().all(|&i| files[i]["path"].is_string()), "{lanes} lanes: {files:?}");
+        let names: Vec<_> = written.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(names, ["out/001.jpg", "out/003.jpg", "out/004.jpg"], "{lanes} lanes");
+    }
+
+    // exported next to the originals, it still says that the photo has gone, not that it has no folder
+    let beside = ExportOptions { destination_mode: DestinationMode::SameAsOriginal, ..o.clone() };
+    let files = lanes_batch(&mut s, &ids, &beside, 1, false, usize::MAX).0.unwrap();
+    assert!(files[1]["error"].as_str().is_some_and(|e| e.contains("no longer in the library")), "{files:?}");
+
+    // with none of them left there is nothing to export
+    assert!(prepare_batch(&mut s, &[gone], &o).is_err());
+}
+
 /// Issue #2976: a file that can carry transparency, exported to a format that keeps it, has its
 /// alpha planes counted; any other export weighs what it did.
 #[test]

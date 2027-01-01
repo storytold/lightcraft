@@ -508,7 +508,11 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         let dl = downloads.iter().find(|d| d["id"] == m["id"]);
         model_row(app, ui, t, m, dl, runtime);
     }
-    hint(ui, t, "Works on raw files from cameras with a standard (Bayer) sensor. Other files keep their normal noise reduction.");
+    hint(
+        ui,
+        t,
+        "Works on raw files from cameras with a standard (Bayer) sensor. The built-in denoiser also works on Fujifilm X-Trans raw files. Other files keep their normal noise reduction.",
+    );
     work_section(app, ui, t, &list);
 }
 
@@ -571,7 +575,7 @@ fn speed_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, list: &
     hint(
         ui,
         t,
-        "Automatic uses whichever is faster on this computer, the graphics card or the processor. Both are timed the first time a photo is denoised.",
+        "For photos that can use the graphics card, Automatic times the graphics card and processor at setup and uses whichever is faster. X-Trans denoising always uses the processor.",
     );
     hint(ui, t, &device_line(&status["device"], run_on));
     if run_on != "cpu" && status["device"]["retry"] == true {
@@ -747,7 +751,7 @@ fn device_line(d: &Value, run_on: &str) -> String {
         Some("cpu") => {
             tr_format!("Running on the processor: {}.", tr(d["reason"].as_str().unwrap_or("the graphics card is not used")).trim_end_matches('.'))
         }
-        _ => tr("The graphics card is set up when the next photo is denoised.").into(),
+        _ => tr(d["reason"].as_str().unwrap_or("The graphics card is set up when the next eligible photo is denoised.")).into(),
     }
 }
 

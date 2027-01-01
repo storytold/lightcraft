@@ -103,10 +103,11 @@ pub(super) fn with_pooled_tone(look: CameraLook, profile_matrix: Option<Mat3>, p
 }
 
 /// `fitted`, the photo's own look, or when no look fits it (a black-and-white JPEG has no colour; a dark one too few
-/// colour pairs) its camera profile's `colour`: with the JPEG's tone curve when [`fit_tone_only`] finds one
-/// (`monochrome_look` does it without a profile), else the profile's pooled tone curve, else the default raw one. Dropping the profile there for the
-/// neutral fallback left a NIKON D780 frame 3.7 EV under, pushed back up, at 37% of its properly exposed twin's chroma
-/// (88-99% with the profile's colour). Without a profile, `fitted` may be a partial look in the measured colour.
+/// colour pairs; one that loses a colour is refused) its camera profile's `colour`: with the JPEG's tone curve when
+/// [`fit_tone_only`] finds one (`monochrome_look` does it without a profile), else the profile's pooled tone curve, else the
+/// default raw one. Dropping the profile there for the neutral fallback left a NIKON D780 frame 3.7 EV under, pushed back
+/// up, at 37% of its properly exposed twin's chroma (88-99% with the profile's colour). Without a profile, `fitted` may be
+/// a partial look in the measured colour.
 pub(super) fn with_profile_colour(
     fitted: Option<CameraLook>,
     colour: Option<(Mat3, Option<HsvTable>)>,
@@ -165,8 +166,9 @@ pub(super) const TYPICAL_COLOUR: Mat3 = Mat3([[1.938, -0.942, 0.004], [-0.236, 1
 /// left, the partial look takes the [`TYPICAL_COLOUR`] unless the model has a measured one: the generic colour is much
 /// paler than any camera's. A refused photo of a model without a profile (`colour`) never ends up with no look: when the
 /// unclipped pixels give no partial look, the one on all pixels is used if it is in that colour (never in a matrix of the
-/// photo's own, which the clipped pixels would teach), and else the refused look's tone curve in that colour. With a
-/// profile and no partial look, the caller has the profile's colour to go on with ([`with_profile_colour`]).
+/// photo's own, which the clipped pixels would teach), and else the refused look's tone curve in that colour. A refused
+/// photo of a model with a profile gets no partial look: the caller goes on with the profile's colour
+/// ([`with_profile_colour`]), which is that camera's and not a typical one's.
 ///
 /// Without a profile's colour, a nearly uniform scene gets a last attempt ([`fit_partial_narrow`], issue #7557).
 pub(super) fn fit_look_with(
@@ -205,10 +207,13 @@ pub(super) fn fit_look_with(
     };
     let partial = || {
         let tone = refused.get();
+        if profiled && tone.is_some() {
+            return None;
+        }
         let colour = measured.or_else(|| tone.map(|_| TYPICAL_COLOUR));
         let fit = |pixels: &Rgb32f| fit_partial(pixels, reference, context, colour);
         let look = fit(unclipped.as_ref().unwrap_or(sensor));
-        let (Some(tone), Some(colour), false) = (tone, colour, profiled) else { return look };
+        let (Some(tone), Some(colour)) = (tone, colour) else { return look };
         look.or_else(|| unclipped.as_ref().and_then(|_| fit(sensor)).filter(|look| look.matrix == colour)).or_else(|| {
             // without its chroma curve, which was fitted to the refused matrix
             Some(CameraLook { matrix: colour, tone: CameraTone::new(*tone.knots())?, hue_sat: None })

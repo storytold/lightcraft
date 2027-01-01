@@ -29,13 +29,14 @@ pub(super) fn performance_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &To
                 "GPU: starting…".to_string()
             }
         }
-    } else if !gpu::available() {
+    } else {
+        // (`in_use` first, which may settle the device; the reason is the one look at a late render)
+        let in_use = gpu::in_use();
         match gpu::unavailable_reason() {
             Some(why) => crate::i18n::tr_format!("Rendering on the CPU: {why}", why = why),
-            None => "No usable GPU found: rendering on the CPU".to_string(),
+            None if !in_use => "No usable GPU found: rendering on the CPU".to_string(),
+            None => format!("GPU: {}", gpu::adapter_name().unwrap_or_else(|| "starting…".into())),
         }
-    } else {
-        format!("GPU: {}", gpu::adapter_name().unwrap_or_else(|| "starting…".into()))
     };
     // One line, the whole text on hover: the reason can be a long driver message (no adapter
     // among the backends …), and the GPU state is process-wide, so it may change between frames;

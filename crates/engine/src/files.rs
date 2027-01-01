@@ -50,6 +50,7 @@ mod probe;
 pub use colour::bin_factor;
 pub(crate) use colour::clipped_white;
 pub use frame::fs_frame_probe;
+pub(crate) use fs::modified_stamp;
 #[cfg(test)]
 use fs::quick_image_srgb;
 pub(crate) use fs::read_video_metadata_file;
