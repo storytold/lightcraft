@@ -7,10 +7,13 @@ use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use windows::Win32::Foundation::{E_ABORT, HANDLE, HWND, LPARAM, MAX_PATH, WPARAM};
+use windows::Win32::Foundation::{
+    E_ABORT, ERROR_CALL_NOT_IMPLEMENTED, ERROR_INVALID_FUNCTION, ERROR_INVALID_LEVEL, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, HANDLE, HWND,
+    LPARAM, MAX_PATH, WPARAM,
+};
 use windows::Win32::Storage::FileSystem::{
-    FILE_ID_INFO, FileIdInfo, GetDriveTypeW, GetFileInformationByHandleEx, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, MOVE_FILE_FLAGS,
-    MoveFileExW,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FileIdInfo, GetDriveTypeW, GetFileInformationByHandleEx,
+    GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, MOVE_FILE_FLAGS, MoveFileExW,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -26,29 +29,37 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, IsWindowVisible, PostMessageW, WM_CLOSE};
 use windows::core::{BOOL, HRESULT, PCWSTR, Ref, Result, implement_decl};
 
-use crate::Error;
+use crate::{BinStatus, Error, FileEntry, FileNumber};
 
-/// `GetDriveTypeW` for a disk that stays in the computer (or one like it, on a cable).
-const DRIVE_FIXED: u32 = 3;
-
-/// A file's number on its volume, and the volume's.
-pub type FileNumber = (u64, [u8; 16]);
-
-/// The number of the file (or link itself) at `path`. `None`: there is none, or the disk doesn't say.
-pub fn file_id(path: &Path) -> Option<FileNumber> {
+pub(crate) fn file_entry(path: &Path) -> std::io::Result<FileEntry> {
     use std::os::windows::fs::OpenOptionsExt;
-    /// The link itself, not what it leads to.
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    // (no access is asked for, so a file another program has open answers too)
-    let file = std::fs::OpenOptions::new().access_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path).ok()?;
+
+    // Zero desired access still lets us read metadata. Open a link itself, and let the caller see a directory's type.
+    let file = std::fs::OpenOptions::new().access_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_BACKUP_SEMANTICS.0).open(path)?;
+    let metadata = file.metadata()?;
+    let number = if metadata.is_dir() { None } else { file_number(&file)? };
+    Ok(FileEntry { metadata, number })
+}
+
+fn file_number(file: &std::fs::File) -> std::io::Result<Option<FileNumber>> {
+    let handle = HANDLE(file.as_raw_handle());
     let mut info = FILE_ID_INFO::default();
-    // SAFETY: the open `file` owns the handle for the call, and the writable buffer has exactly the type and size asked
-    // for with `FileIdInfo`.
-    let asked =
-        unsafe { GetFileInformationByHandleEx(HANDLE(file.as_raw_handle()), FileIdInfo, (&raw mut info).cast(), size_of::<FILE_ID_INFO>() as u32) };
-    asked.ok()?;
-    let id = info.FileId.Identifier;
-    (id != [0; 16]).then_some((info.VolumeSerialNumber, id))
+    // SAFETY: `file` owns the handle and the writable buffer has the type and size requested by `FileIdInfo`.
+    let asked = unsafe { GetFileInformationByHandleEx(handle, FileIdInfo, (&raw mut info).cast(), size_of::<FILE_ID_INFO>() as u32) };
+    match asked {
+        Ok(()) => {
+            let number = info.FileId.Identifier;
+            Ok((number != [0; 16]).then_some((info.VolumeSerialNumber, number)))
+        }
+        Err(e) if id_unavailable(&e) => Ok(None),
+        Err(e) => Err(std::io::Error::other(e.to_string())),
+    }
+}
+
+fn id_unavailable(error: &windows::core::Error) -> bool {
+    [ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_INVALID_PARAMETER, ERROR_INVALID_LEVEL, ERROR_CALL_NOT_IMPLEMENTED]
+        .into_iter()
+        .any(|code| error.code() == code.to_hresult())
 }
 
 fn wide(path: &Path) -> Vec<u16> {
@@ -182,7 +193,7 @@ pub(crate) fn recycle(path: &Path, before: Option<FileNumber>) -> std::result::R
         return Err(Error::Replaced("something else may have just been put in its place, so nothing was moved".into()));
     }
     if said.not_the_bin {
-        return Err(Error::NoBin);
+        return Err(Error::Failed("Windows did not offer to recycle the file, so the move was stopped".into()));
     }
     match (said.moved, ran) {
         (Some((ended, at)), _) if ended.is_ok() => Ok(at),
@@ -221,11 +232,9 @@ fn run(path: &Path, said: &Arc<Mutex<Said>>) -> Result<()> {
 
 /// Why the shell didn't move the file, from its answer.
 fn why(code: HRESULT) -> Error {
-    if code == COPYENGINE_E_RECYCLE_BIN_NOT_FOUND {
-        return Error::NoBin;
-    }
     // (the shell's own codes have no message in the system)
     Error::Failed(match code {
+        COPYENGINE_E_RECYCLE_BIN_NOT_FOUND => "Windows could not find the Recycle Bin".into(),
         COPYENGINE_E_SHARING_VIOLATION_SRC => "another app is using the file".into(),
         COPYENGINE_E_ACCESS_DENIED_SRC => "Windows doesn't allow moving the file".into(),
         // (what `answer_no` leads to)
@@ -247,10 +256,31 @@ fn top_of(path: &Path) -> Option<Vec<u16>> {
     unsafe { GetVolumePathNameW(PCWSTR(name.as_ptr()), &mut top) }.is_ok().then_some(top)
 }
 
-/// Whether `folder` is on a fixed disk.
-pub(crate) fn on_fixed_disk(folder: &Path) -> bool {
-    // SAFETY: `top` is NUL-terminated and outlives the call.
-    top_of(folder).is_some_and(|top| unsafe { GetDriveTypeW(PCWSTR(top.as_ptr())) } == DRIVE_FIXED)
+fn drive_type(top: &[u16]) -> u32 {
+    // SAFETY: `top` comes from `top_of`, is NUL-terminated, and outlives the call.
+    unsafe { GetDriveTypeW(PCWSTR(top.as_ptr())) }
+}
+
+/// Whether the drive is fixed or is a known type that cannot have a bin.
+pub(super) fn fixed_drive_type(kind: Option<u32>) -> Option<bool> {
+    match kind {
+        Some(3) => Some(true),              // DRIVE_FIXED
+        Some(2 | 4 | 5 | 6) => Some(false), // DRIVE_REMOVABLE, DRIVE_REMOTE, DRIVE_CDROM, DRIVE_RAMDISK
+        _ => None,                          // Failed root lookup, DRIVE_UNKNOWN, DRIVE_NO_ROOT_DIR, or an unrecognized answer
+    }
+}
+
+pub(crate) fn on_fixed_disk(folder: &Path) -> Option<bool> {
+    fixed_drive_type(top_of(folder).as_deref().map(drive_type))
+}
+
+pub(crate) fn bin_status(folder: &Path) -> BinStatus {
+    let Some(top) = top_of(folder) else { return BinStatus::Unknown };
+    match fixed_drive_type(Some(drive_type(&top))) {
+        Some(true) => limits(&top),
+        Some(false) => BinStatus::Unavailable,
+        None => BinStatus::Unknown,
+    }
 }
 
 /// Closes the windows the shell opened on `thread`, which is what their Cancel or No does. (The thread
@@ -276,27 +306,25 @@ pub(crate) fn answer_no(thread: &impl AsRawHandle) {
     }
 }
 
-/// What the person set for the Recycle Bin of one disk (its Properties window in Explorer).
-pub(crate) struct Limits {
-    /// "Don't move files to the Recycle Bin. Remove files immediately when deleted."
-    pub(crate) off: bool,
-    /// The largest file the bin takes, in bytes.
-    pub(crate) largest: u64,
+/// The settings Explorer recorded for this volume. A missing setting leaves the shell's safeguards in force.
+fn limits(top: &[u16]) -> BinStatus {
+    let key = volume_key(top);
+    if key.as_deref().and_then(|key| setting(key, "NukeOnDelete")).is_some_and(|on| on != 0) {
+        return BinStatus::Unavailable;
+    }
+    let largest = key.as_deref().and_then(|key| setting(key, "MaxCapacity")).map(|megabytes| u64::from(megabytes) << 20);
+    BinStatus::Available { largest }
 }
 
-/// The settings of the Recycle Bin for the disk that holds `path`. `None`: Windows has none noted.
-pub(crate) fn limits(path: &Path) -> Option<Limits> {
-    let top = top_of(path)?;
+fn volume_key(top: &[u16]) -> Option<String> {
     let mut volume = [0u16; 64];
     // SAFETY: `top` is NUL-terminated and ends in a backslash, as `GetVolumePathNameW` leaves it, and
     // `volume` is given with its true length; both outlive the call.
     unsafe { GetVolumeNameForVolumeMountPointW(PCWSTR(top.as_ptr()), &mut volume) }.ok()?;
     // (`\\?\Volume{…}\`)
     let volume = String::from_utf16_lossy(&volume);
-    let id = &volume[volume.find('{')?..=volume.find('}')?];
-    let key = format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{id}");
-    let megabytes = setting(&key, "MaxCapacity")?;
-    Some(Limits { off: setting(&key, "NukeOnDelete").is_some_and(|on| on != 0), largest: u64::from(megabytes) << 20 })
+    let id = volume.get(volume.find('{')?..=volume.find('}')?)?;
+    Some(format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{id}"))
 }
 
 /// A number from the person's part of the registry.

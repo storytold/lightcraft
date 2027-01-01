@@ -308,10 +308,12 @@
 - On Windows (issue #1849) the files go to the Recycle Bin, and Explorer can restore them too. Windows deletes a file
   for good when it can't put it there. LightCraft doesn't let it: a photo on a network share, a memory card or a disk
   whose Recycle Bin is turned off stays where it is until you answer the separate question about erasing it, and a file
-  larger than the Recycle Bin stays too.
-- If Windows takes a photo's file away without saying where it is, LightCraft tells you to look for it in the Recycle
-  Bin and the photo stays in the library. When that happens to a sidecar the photo still leaves the library, and the
-  `photo.trashFiles` answer names the sidecar in `sidecarsLost`.
+  larger than the Recycle Bin stays too. If Windows cannot identify the drive, the move fails.
+- If Windows reports a move and LightCraft cannot verify where the photo's file went, LightCraft tells you to look for
+  it in the Recycle Bin and the photo stays in the library. When that happens to a sidecar the photo still leaves the
+  library, and `photo.trashFiles` names the sidecar in `sidecarsLost`. The command keeps the file report with `notSaved`
+  if the catalog cannot be saved after a file is erased or its location becomes unknown. Undo and Redo also preserve
+  lost-file warnings when the catalog cannot be saved.
 - Delete in a Local folder on Windows now asks to move the files to the Recycle Bin, as on the other systems. It used to
   put the photos in Recently Deleted.
 - Not available in the browser.

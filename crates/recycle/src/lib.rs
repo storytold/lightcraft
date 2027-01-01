@@ -3,9 +3,10 @@
 //!
 //! The shell does the move (`IFileOperation`), so Explorer lists the file and can restore it too.
 //! What the shell does with a file the bin doesn't take is delete it for good, by itself or after a
-//! question of its own. Here such a file is an error, and stays where it was:
+//! question of its own. These checks guard against an unapproved permanent deletion:
 //! - only fixed disks have a bin (not a network share, a memory card or a USB stick), and only while
-//!   the person hasn't turned it off: elsewhere nothing is tried ([`Error::NoBin`]);
+//!   the person hasn't turned it off. An unsupported disk or a disabled bin returns [`Error::NoBin`].
+//!   An indeterminate drive lookup fails without offering permanent deletion;
 //! - a file larger than the bin is found by the size noted for the bin;
 //! - whatever else would delete a file is stopped when the shell announces it, or by answering its
 //!   question with No.
@@ -23,17 +24,16 @@ use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::mpsc;
 use std::time::Duration;
 
-/// Why a file did not go to the Recycle Bin. It is where it was, unless it is [`Error::Lost`] or [`Error::Replaced`].
+/// Why a file could not be confirmed in the Recycle Bin.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     /// There is no Recycle Bin for the disk: Windows could only delete its files for good.
     NoBin,
     /// Anything else, as a sentence for the person.
     Failed(String),
-    /// The file is gone from its folder, and Windows did not say where it is, or moved another one put in its place: a
-    /// sentence for the person.
+    /// The original is gone from its folder or Windows reported a move whose destination could not be verified.
     Lost(String),
-    /// Another program put another file in its place, and nothing was moved: a sentence for the person.
+    /// The move was stopped because the source could not be verified. The original may still be there.
     Replaced(String),
 }
 
@@ -43,76 +43,144 @@ const TOO_LARGE: &str = "the file is too large for the Recycle Bin of its disk";
 /// How often to look for a question of the shell's (moving a file takes far less).
 const QUESTION_CHECK: Duration = Duration::from_millis(200);
 
-/// Moves the file (or link) at `path` to the Recycle Bin, and says where it is there. Without a
-/// file there it is an error, whatever Windows says: it calls a file deleted for good a success too.
-pub fn recycle(path: &Path) -> Result<PathBuf, Error> {
-    recycle_through(path, on_its_thread)
+/// A volume serial number and a file ID that can be compared across a move on that volume.
+pub type FileNumber = (u64, [u8; 16]);
+
+/// Metadata and identity read from the same open entry. A filesystem may supply no file number.
+pub struct FileEntry {
+    pub metadata: std::fs::Metadata,
+    pub number: Option<FileNumber>,
 }
 
-/// [`recycle`], with the shell's part given: `ask` gets the file's name and its number. (For tests, which put another file
-/// at the path before the shell takes it, or answer for the shell.)
+/// Read the entry itself, including when it is a link. An open or read error leaves its identity unverified.
+pub fn file_entry(path: &Path) -> std::io::Result<FileEntry> {
+    shell::file_entry(&verbatim(path))
+}
+
+/// What the drive type and the current Recycle Bin settings establish.
 #[doc(hidden)]
-pub fn recycle_through(path: &Path, ask: impl FnOnce(&Path, Option<shell::FileNumber>) -> Result<Option<PathBuf>, Error>) -> Result<PathBuf, Error> {
+pub enum BinStatus {
+    Unknown,
+    Unavailable,
+    Available { largest: Option<u64> },
+}
+
+/// Moves the file (or link) at `path` to the Recycle Bin and verifies the returned location.
+#[doc(hidden)]
+pub fn recycle(path: &Path) -> Result<PathBuf, Error> {
+    recycle_checked(path, None).map(|(at, _)| at)
+}
+
+/// Require the caller's file number when available and return the verified destination entry for Undo.
+pub fn recycle_checked(path: &Path, expected: Option<FileNumber>) -> Result<(PathBuf, FileEntry), Error> {
+    recycle_with(path, expected, shell::bin_status, on_its_thread, file_entry)
+}
+
+/// [`recycle`], with the shell operation supplied by a test.
+#[doc(hidden)]
+pub fn recycle_through(path: &Path, ask: impl FnOnce(&Path, Option<FileNumber>) -> Result<Option<PathBuf>, Error>) -> Result<PathBuf, Error> {
+    recycle_with(path, None, shell::bin_status, ask, file_entry).map(|(at, _)| at)
+}
+
+/// Test seam for the Recycle Bin probe, shell operation and destination lookup.
+#[doc(hidden)]
+pub fn recycle_with(
+    path: &Path,
+    expected: Option<FileNumber>,
+    probe: impl FnOnce(&Path) -> BinStatus,
+    ask: impl FnOnce(&Path, Option<FileNumber>) -> Result<Option<PathBuf>, Error>,
+    destination: impl FnOnce(&Path) -> std::io::Result<FileEntry>,
+) -> Result<(PathBuf, FileEntry), Error> {
     let name = shell_name(path)?;
-    let size = std::fs::symlink_metadata(verbatim(&name)).map_err(|e| Error::Failed(format!("{}: {e}", path.display())))?.len();
+    let entry = match file_entry(&name) {
+        Ok(entry) => entry,
+        Err(e) if expected.is_none() => return Err(Error::Failed(format!("{}: {e}", path.display()))),
+        Err(_) => return outcome(path, Err(source_changed()), expected, || still_there(&name, expected), destination),
+    };
+    if expected.is_some() && expected != entry.number {
+        return outcome(path, Err(source_changed()), expected, || still_there(&name, expected), destination);
+    }
+    if entry.metadata.is_dir() {
+        return Err(Error::Failed(format!("{}: only files go to the Recycle Bin", path.display())));
+    }
+    let before = entry.number;
     let folder = real_folder(name.parent().unwrap_or(&name));
-    if !shell::on_fixed_disk(&folder) {
-        return Err(Error::NoBin);
+    let bin = probe(&folder);
+    let said = if !is_the_file(&name, before) {
+        Err(source_changed())
+    } else {
+        match bin {
+            BinStatus::Unknown => return Err(Error::Failed(format!("{}: Windows could not identify the drive for the Recycle Bin", path.display()))),
+            BinStatus::Unavailable => return Err(Error::NoBin),
+            BinStatus::Available { largest: Some(largest) } if entry.metadata.len() > largest => {
+                return Err(Error::Failed(format!("{}: {TOO_LARGE}", path.display())));
+            }
+            BinStatus::Available { .. } => ask(&name, before),
+        }
+    };
+    outcome(path, said, before, || still_there(&name, before), destination)
+}
+
+fn source_changed() -> Error {
+    Error::Replaced("the source file could not be verified, so nothing was moved".into())
+}
+
+/// A directory or a read error cannot pass this check. A known file number requires a matching number.
+fn is_the_file(path: &Path, before: Option<FileNumber>) -> bool {
+    file_entry(path).is_ok_and(|entry| matches_entry(&entry, before))
+}
+
+fn matches_entry(entry: &FileEntry, before: Option<FileNumber>) -> bool {
+    !entry.metadata.is_dir() && before.is_none_or(|id| entry.number == Some(id))
+}
+
+/// Whether the original is still at `name`. `None` means the path or its identity could not be verified.
+fn still_there(name: &Path, before: Option<FileNumber>) -> Option<bool> {
+    match file_entry(name) {
+        Ok(entry) if entry.metadata.is_dir() => Some(false),
+        Ok(entry) => before.zip(entry.number).map(|(was, is)| was == is),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
     }
-    match shell::limits(&folder) {
-        Some(bin) if bin.off => return Err(Error::NoBin),
-        Some(bin) if size > bin.largest => return Err(Error::Failed(format!("{}: {TOO_LARGE}", path.display()))),
-        _ => {}
-    }
-    let before = shell::file_id(&verbatim(&name));
-    outcome(path, ask(&name, before), before, || still_there(&name, before))
 }
 
-/// Whether the file at `path` is certainly not the one that had the number `before`.
-fn is_another(path: &Path, before: Option<shell::FileNumber>) -> bool {
-    before.zip(shell::file_id(&verbatim(path))).is_some_and(|(was, is)| was != is)
-}
-
-/// Whether the shell may take what is at `path` for the file that had the number `before`. A folder never is one (the
-/// whole of it would go), and neither is anything whose number can't be read when the file had one.
-fn is_the_file(path: &Path, before: Option<shell::FileNumber>) -> bool {
-    let path = verbatim(path);
-    std::fs::symlink_metadata(&path).is_ok_and(|is| !is.is_dir()) && (before.is_none() || shell::file_id(&path) == before)
-}
-
-/// Whether the file that was at `name` as `before` ([`shell::file_id`]) still is. `None`: something is there, or the
-/// folder can't be read just then, and it can't be told whether it is that file.
-fn still_there(name: &Path, before: Option<shell::FileNumber>) -> Option<bool> {
-    let name = verbatim(name);
-    if std::fs::symlink_metadata(&name).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
-        return Some(false);
-    }
-    // (another file can have its name by now: a sync program puts one back)
-    before.zip(shell::file_id(&name)).map(|(was, is)| was == is)
-}
-
-/// What became of the file that was at `path` as `before`, from what the shell said of it and whether it is `still_there`.
+/// What became of the original, from the shell's answer and whether it is still in its folder.
 fn outcome(
     path: &Path,
     said: Result<Option<PathBuf>, Error>,
-    before: Option<shell::FileNumber>,
+    before: Option<FileNumber>,
     still_there: impl FnOnce() -> Option<bool>,
-) -> Result<PathBuf, Error> {
+    destination: impl FnOnce(&Path) -> std::io::Result<FileEntry>,
+) -> Result<(PathBuf, FileEntry), Error> {
     let failed = |why: &str| Err(Error::Failed(format!("{}: {why}", path.display())));
     let lost = |why: &str| Err(Error::Lost(format!("{}: {why}. Look for it in the Recycle Bin", path.display())));
     match said {
-        // (a file keeps its number on its way to the bin, which is on the same disk)
-        Ok(Some(at)) if is_another(&at, before) => lost("another file was put in its place, and Windows moved that one"),
-        // (that another file has its old name by now changes nothing)
-        Ok(Some(at)) if std::fs::symlink_metadata(&at).is_ok() => Ok(at),
-        Ok(_) => match still_there() {
-            Some(true) => failed("Windows says the file is in the Recycle Bin, but it is still in its folder"),
-            Some(false) => lost("Windows took the file away without saying where it is"),
-            None => lost("Windows says it took the file away, but not where to, and the file in its folder may be another one"),
+        Ok(at) => {
+            if let Some(at) = at {
+                match destination(&at) {
+                    Ok(entry) if matches_entry(&entry, before) => return Ok((at, entry)),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    _ => return lost("Windows reported a Recycle Bin location that could not be verified as the original file"),
+                }
+            }
+            match still_there() {
+                Some(true) => failed("Windows says the file is in the Recycle Bin, but it is still in its folder"),
+                Some(false) => lost("Windows took the file away without saying where it is"),
+                None => lost("Windows says it took the file away, but not where to, and the file in its folder may be another one"),
+            }
+        }
+        Err(Error::Failed(why)) => {
+            if still_there() == Some(false) {
+                lost(&why)
+            } else {
+                failed(&why)
+            }
+        }
+        Err(Error::Replaced(why)) => match still_there() {
+            Some(false) => Err(Error::Lost(format!("{}: {why}. The original is no longer at its path", path.display()))),
+            Some(true) => failed(&why),
+            None => Err(Error::Replaced(format!("{}: {why}. The original may no longer be at its path", path.display()))),
         },
-        Err(Error::Failed(why)) if still_there() == Some(false) => lost(&why),
-        Err(Error::Failed(why)) => failed(&why),
-        Err(Error::Replaced(why)) => Err(Error::Replaced(format!("{}: {why}", path.display()))),
         Err(e) => Err(e),
     }
 }
@@ -121,7 +189,7 @@ fn outcome(
 /// thread may be in another one. Any question the shell asks there is answered with No. Another file than the one with the
 /// number `before` is left where it is.
 #[doc(hidden)]
-pub fn on_its_thread(name: &Path, before: Option<shell::FileNumber>) -> Result<Option<PathBuf>, Error> {
+pub fn on_its_thread(name: &Path, before: Option<FileNumber>) -> Result<Option<PathBuf>, Error> {
     let (say, said) = mpsc::channel();
     let name = name.to_path_buf();
     let work = move || {
@@ -138,8 +206,8 @@ pub fn on_its_thread(name: &Path, before: Option<shell::FileNumber>) -> Result<O
     }
 }
 
-/// Whether the disk `folder` is on can have a Recycle Bin: only fixed disks do.
-pub fn can_have_bin(folder: &Path) -> bool {
+/// Whether the disk can have a Recycle Bin. `None` means the drive lookup was indeterminate.
+pub fn can_have_bin(folder: &Path) -> Option<bool> {
     shell::on_fixed_disk(&real_folder(folder))
 }
 
@@ -231,11 +299,14 @@ mod tests {
         let (file, other) = (dir.join("a.nef"), dir.join("b.nef"));
         std::fs::write(&file, b"photo").unwrap();
         std::fs::write(&other, b"photo").unwrap();
-        let before = shell::file_id(&file);
+        let before = file_entry(&file).unwrap().number;
         assert!(before.is_some(), "the disk of {} tells files apart", dir.display());
         let answers = [Ok(None), Ok(Some(dir.join("nowhere"))), Err(Error::Failed("the shell's reason".into()))];
-        let lost = |before: Option<shell::FileNumber>| -> Vec<bool> {
-            answers.iter().map(|said| matches!(outcome(&file, said.clone(), before, || still_there(&file, before)), Err(Error::Lost(_)))).collect()
+        let lost = |before: Option<FileNumber>| -> Vec<bool> {
+            answers
+                .iter()
+                .map(|said| matches!(outcome(&file, said.clone(), before, || still_there(&file, before), file_entry), Err(Error::Lost(_))))
+                .collect()
         };
         assert_eq!(lost(before), [false; 3], "it is still there");
         assert_eq!(lost(None), [true, true, false], "it can't be told");
@@ -244,5 +315,25 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
         assert_eq!(lost(before), [true; 3], "nothing is there");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_aborted_move_reports_only_what_the_source_check_establishes() {
+        let path = Path::new("photo.nef");
+        let check = |there| outcome(path, Err(source_changed()), None, || there, file_entry);
+        assert!(matches!(check(Some(true)), Err(Error::Failed(_))));
+        assert!(matches!(check(None), Err(Error::Replaced(why)) if why.contains("may no longer be at its path")));
+        assert!(matches!(check(Some(false)), Err(Error::Lost(why)) if why.contains("no longer at its path") && !why.contains("Recycle Bin")));
+    }
+
+    #[test]
+    fn failed_drive_lookups_are_distinct_from_a_known_unsupported_drive() {
+        for answer in [None, Some(0), Some(1), Some(u32::MAX)] {
+            assert_eq!(shell::fixed_drive_type(answer), None);
+        }
+        for answer in [2, 4, 5, 6] {
+            assert_eq!(shell::fixed_drive_type(Some(answer)), Some(false));
+        }
+        assert_eq!(shell::fixed_drive_type(Some(3)), Some(true));
     }
 }

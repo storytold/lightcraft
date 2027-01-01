@@ -33,7 +33,7 @@
 //! - Undo when another file took the trashed file's name in the Trash: it is not put back.
 //! - A Trash whose folder name is not valid text works the same.
 //! - Photos on a disk the system says has no Trash are named before any file there is touched;
-//!   when erasing was asked for, one real attempt per folder confirms it first.
+//!   when erasing was asked for, a real attempt confirms it first.
 //! - A cancelled job keeps the photos it did not reach; a job that ends in another library, or
 //!   on a photo that changed, puts the files back.
 //! - Renaming and Undo wait while files move; a second job waits for the first.

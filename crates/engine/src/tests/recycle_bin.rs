@@ -3,15 +3,16 @@
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use lightcraft_catalog::{Op, Photo, Source};
-use lightcraft_recycle::Error;
+use lightcraft_recycle::{BinStatus, Error};
 use serde_json::json;
 
 use crate::Session;
-use crate::trash::{Bin, BinError, SystemBin};
+use crate::trash::{Bin, BinError, FileMark, SystemBin, TrashHere, recycle_error, trash_here_for_drive};
 
 /// A folder of the test's own, removed at the end, and what the test put into the Recycle Bin with it.
 struct Folder(PathBuf, RefCell<Vec<PathBuf>>);
@@ -111,7 +112,10 @@ fn a_file_put_in_the_place_of_the_one_meant_is_not_recycled() {
         return;
     }
     folder.1.borrow_mut().extend(said.clone().ok());
-    assert!(matches!(said, Err(Error::Replaced(_))), "{said:?}");
+    assert!(
+        matches!(said, Err(Error::Lost(ref why)) if why.contains("nothing was moved") && !why.contains("Look for it in the Recycle Bin")),
+        "{said:?}"
+    );
     assert_eq!(std::fs::read_to_string(&photo).unwrap(), "another");
     assert_eq!(std::fs::read_to_string(&aside).unwrap(), "photo");
 }
@@ -130,12 +134,16 @@ impl Bin for FolderTakesThePlace {
             lightcraft_recycle::on_its_thread(name, before)
         });
         *self.0.lock().unwrap() = Some(said.clone());
-        said.map(Some).map_err(|e| match e {
-            Error::NoBin => BinError::NoTrash,
-            Error::Failed(why) | Error::Replaced(why) => BinError::Failed(why),
-            Error::Lost(why) => BinError::Lost(why),
-        })
+        said.map(Some).map_err(recycle_error)
     }
+}
+
+fn add_photo(s: &mut Session, path: &Path) -> lightcraft_catalog::PhotoId {
+    let id = s.catalog.alloc_photo_id();
+    let source = Source::File { path: path.to_string_lossy().into_owned() };
+    let added = Photo::new(id, source, "1.nef", "NEF", 60, 40, "2026-01-01T10:00:00");
+    s.commit("Add Photo", Op::AddPhoto { photo: Box::new(added) }).unwrap();
+    id
 }
 
 /// The same with a folder, which would go with all that is in it. The photo stays in the library.
@@ -146,10 +154,7 @@ fn a_folder_put_in_the_place_of_the_file_meant_is_not_recycled() {
     let bin = Arc::new(FolderTakesThePlace::default());
     let mut s = Session::new();
     s.trash = bin.clone();
-    let id = s.catalog.alloc_photo_id();
-    let source = Source::File { path: photo.to_string_lossy().into_owned() };
-    let added = Photo::new(id, source, "1.nef", "NEF", 60, 40, "2026-01-01T10:00:00");
-    s.commit("Add Photo", Op::AddPhoto { photo: Box::new(added) }).unwrap();
+    let id = add_photo(&mut s, &photo);
     s.selection.ids = vec![id];
     s.selection.active = Some(id);
     let answer = s.execute("photo.trashFiles", &json!({"ids": [id.0]}));
@@ -159,7 +164,10 @@ fn a_folder_put_in_the_place_of_the_file_meant_is_not_recycled() {
         return;
     }
     folder.1.borrow_mut().extend(said.clone().ok());
-    assert!(matches!(said, Err(Error::Replaced(_))), "{said:?}");
+    assert!(
+        matches!(said, Err(Error::Lost(ref why)) if why.contains("nothing was moved") && !why.contains("Look for it in the Recycle Bin")),
+        "{said:?}"
+    );
     assert!(photo.is_dir(), "the folder is still there");
     assert_eq!(std::fs::read_to_string(photo.join("keep.txt")).unwrap(), "keep");
     assert!(s.catalog.photo(id).is_some(), "the photo stays in the library");
@@ -200,6 +208,168 @@ fn only_the_file_meant_counts_as_recycled() {
     assert!(matches!(nowhere, Err(Error::Lost(_))), "another file has its name: {nowhere:?}");
     let stayed = recycle(false, false, false);
     assert!(matches!(stayed, Err(Error::Failed(_))), "it is still there: {stayed:?}");
+}
+
+#[test]
+fn a_reported_destination_must_be_a_file_with_the_original_id() {
+    let folder = Folder::new("unverified-location");
+    let photo = folder.file("1.nef", "photo");
+    let directory = folder.0.join("directory");
+    std::fs::create_dir(&directory).unwrap();
+    let candidate = folder.file("candidate.nef", "candidate");
+    for (at, unreadable) in [(&directory, false), (&candidate, true), (&candidate, false)] {
+        let said = lightcraft_recycle::recycle_with(
+            &photo,
+            None,
+            |_| BinStatus::Available { largest: None },
+            |_, before| {
+                assert!(before.is_some(), "the source has an ID");
+                Ok(Some(at.clone()))
+            },
+            |at| {
+                if unreadable {
+                    return Err(std::io::ErrorKind::PermissionDenied.into());
+                }
+                let mut entry = lightcraft_recycle::file_entry(at)?;
+                entry.number = None;
+                Ok(entry)
+            },
+        );
+        assert!(matches!(said, Err(Error::Lost(why)) if why.contains("Look for it in the Recycle Bin")));
+    }
+}
+
+#[test]
+fn the_entry_is_captured_before_probing_the_bin() {
+    let folder = Folder::new("preflight-swap");
+    let photo = folder.file("1.nef", "photo");
+    let aside = folder.0.join("aside.nef");
+    let said = lightcraft_recycle::recycle_with(
+        &photo,
+        None,
+        |_| {
+            std::fs::rename(&photo, &aside).unwrap();
+            folder.file("1.nef", "replacement");
+            BinStatus::Available { largest: None }
+        },
+        |_, _| panic!("a replacement reached the shell"),
+        lightcraft_recycle::file_entry,
+    );
+    assert!(matches!(said, Err(Error::Lost(why)) if why.contains("nothing was moved")));
+    assert_eq!(std::fs::read_to_string(&photo).unwrap(), "replacement");
+    assert_eq!(std::fs::read_to_string(&aside).unwrap(), "photo");
+}
+
+/// Swap the source after the engine has checked it but before Windows opens it.
+struct BeforeOpen {
+    temporarily_missing: bool,
+    moved: Mutex<Option<PathBuf>>,
+}
+
+impl Bin for BeforeOpen {
+    fn trash(&self, _: &Path) -> Result<Option<PathBuf>, BinError> {
+        panic!("the engine must supply its checked mark");
+    }
+
+    fn trash_checked(&self, path: &Path, expected: Option<&FileMark>) -> Result<Option<(PathBuf, Option<FileMark>)>, BinError> {
+        let aside = path.with_file_name("aside.nef");
+        std::fs::rename(path, &aside).unwrap();
+        if !self.temporarily_missing {
+            std::fs::write(path, "replacement").unwrap();
+        }
+        let result = SystemBin.trash_checked(path, expected);
+        if let Ok(Some((at, _))) = &result {
+            *self.moved.lock().unwrap() = Some(at.clone());
+        }
+        if self.temporarily_missing {
+            std::fs::rename(&aside, path).unwrap();
+        }
+        result
+    }
+}
+
+#[test]
+fn a_replaced_or_temporarily_missing_entry_does_not_move() {
+    for temporarily_missing in [false, true] {
+        let folder = Folder::new("engine-expected");
+        let photo = folder.file("1.nef", "photo");
+        let mut s = Session::new();
+        let id = add_photo(&mut s, &photo);
+        let bin = Arc::new(BeforeOpen { temporarily_missing, moved: Mutex::default() });
+        s.trash = bin.clone();
+        let result = s.execute("photo.trashFiles", &json!({"id": id.0}));
+        folder.1.borrow_mut().extend(bin.moved.lock().unwrap().take());
+        let why = result.unwrap_err().to_string();
+        assert!(why.contains("nothing was moved"), "{why}");
+        assert!(s.catalog.photo(id).is_some());
+        assert_eq!(std::fs::read_to_string(&photo).unwrap(), if temporarily_missing { "photo" } else { "replacement" });
+    }
+}
+
+struct IndeterminateBin {
+    survey: Option<bool>,
+    erases: AtomicUsize,
+}
+
+impl Bin for IndeterminateBin {
+    fn trash_here(&self, _: &Path) -> TrashHere {
+        trash_here_for_drive(self.survey)
+    }
+
+    fn trash(&self, path: &Path) -> Result<Option<PathBuf>, BinError> {
+        lightcraft_recycle::recycle_with(
+            path,
+            None,
+            |_| if path.file_name().is_some_and(|name| name == "known.nef") { BinStatus::Unavailable } else { BinStatus::Unknown },
+            |_, _| panic!("the shell was called without a verified Recycle Bin"),
+            lightcraft_recycle::file_entry,
+        )
+        .map(|(at, _)| Some(at))
+        .map_err(recycle_error)
+    }
+
+    fn erase(&self, path: &Path) -> std::io::Result<()> {
+        self.erases.fetch_add(1, Ordering::Relaxed);
+        std::fs::remove_file(path)
+    }
+}
+
+#[test]
+fn an_indeterminate_drive_cannot_authorize_erasing() {
+    for survey in [None, Some(false)] {
+        let folder = Folder::new("unknown-drive");
+        let photo = folder.file("1.nef", "photo");
+        let mut s = Session::new();
+        let id = add_photo(&mut s, &photo);
+        let bin = Arc::new(IndeterminateBin { survey, erases: AtomicUsize::new(0) });
+        s.trash = bin.clone();
+        let plan = crate::trash_job::TrashPlan::new(&s, &[id], "photo.trashFiles").unwrap();
+        let surveyed = plan.survey(&std::sync::atomic::AtomicBool::new(false), None);
+        drop(plan);
+        assert_eq!(surveyed.no_trash_ids().collect::<Vec<_>>(), if survey.is_none() { vec![] } else { vec![id] });
+        let why = s.execute("photo.trashFiles", &json!({"id": id.0, "noTrash": "delete"})).unwrap_err().to_string();
+        assert!(why.contains("could not identify the drive"), "{why}");
+        assert_eq!(bin.erases.load(Ordering::Relaxed), 0);
+        assert!(s.catalog.photo(id).is_some() && photo.is_file());
+    }
+}
+
+#[test]
+fn an_earlier_no_bin_result_does_not_authorize_a_later_erasure() {
+    let folder = Folder::new("changed-drive-result");
+    let known = folder.file("known.nef", "photo");
+    let unknown = folder.file("unknown.nef", "photo");
+    let mut s = Session::new();
+    let first = add_photo(&mut s, &known);
+    let second = add_photo(&mut s, &unknown);
+    let bin = Arc::new(IndeterminateBin { survey: Some(false), erases: AtomicUsize::new(0) });
+    s.trash = bin.clone();
+    let result = s.execute("photo.trashFiles", &json!({"ids": [first.0, second.0], "noTrash": "delete"})).unwrap();
+    assert_eq!(result["erased"], 1, "{result}");
+    assert_eq!(result["failed"][0]["id"], second.0, "{result}");
+    assert!(result["failed"][0]["why"].as_str().is_some_and(|why| why.contains("could not identify the drive")), "{result}");
+    assert_eq!(bin.erases.load(Ordering::Relaxed), 1);
+    assert!(!known.exists() && unknown.is_file());
 }
 
 /// The shell deletes a file that is larger than the bin for good, saying it went well.

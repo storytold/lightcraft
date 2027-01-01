@@ -163,8 +163,8 @@ impl FileMarks {
     }
 
     /// Whether the file at `path` is the one marked for photo `id`.
-    fn still(&self, id: PhotoId, path: &Path) -> bool {
-        self.0.get(&id).is_some_and(|was| was.is_some() && *was == FileMark::of(path))
+    fn still(&self, id: PhotoId, current: Option<&FileMark>) -> bool {
+        current.is_some() && self.0.get(&id).and_then(Option::as_ref) == current
     }
 }
 
@@ -1083,6 +1083,7 @@ impl<'a> Worker<'a> {
     }
 
     /// Whether folder `folder` is on the disk a real attempt said has no Trash.
+    #[cfg(not(windows))]
     fn same_disk(&self, folder: &Path) -> bool {
         let was = self.confirmed.get(folder).and_then(|c| c.1.as_deref());
         was.is_some_and(|was| disk_of(folder).as_ref() == Some(was))
@@ -1108,7 +1109,17 @@ impl<'a> Worker<'a> {
             self.leave(p.id);
             return;
         }
-        let symlink = match std::fs::symlink_metadata(&p.file) {
+        #[cfg(windows)]
+        let (metadata, checked_mark) = match lightcraft_recycle::file_entry(&p.file) {
+            Ok(entry) => {
+                let mark = FileMark::from_entry(&entry);
+                (Ok(entry.metadata), Some(mark))
+            }
+            Err(e) => (Err(e), None),
+        };
+        #[cfg(not(windows))]
+        let metadata = std::fs::symlink_metadata(&p.file);
+        let symlink = match metadata {
             Ok(meta) => {
                 let t = meta.file_type();
                 if !(t.is_file() || (t.is_symlink() && std::fs::metadata(&p.file).is_ok_and(|m| m.is_file()))) {
@@ -1137,7 +1148,9 @@ impl<'a> Worker<'a> {
                 return;
             }
         };
-        if self.marks.is_some_and(|marks| !marks.still(p.id, &p.file)) {
+        #[cfg(not(windows))]
+        let checked_mark = self.marks.and_then(|_| FileMark::of(&p.file));
+        if self.marks.is_some_and(|marks| !marks.still(p.id, checked_mark.as_ref())) {
             self.fail(p, format!("{}: the original file changed since you were asked, so it was not moved", p.path));
             return;
         }
@@ -1158,7 +1171,9 @@ impl<'a> Worker<'a> {
             return;
         }
         // a disk known to have no Trash this run: erased (it is in `erase`, see above), as long
-        // as the folder is on the disk that said so
+        // as the folder is on the disk that said so. Windows checks each file because the bin
+        // can be turned on again on the same disk, or the next drive lookup can fail.
+        #[cfg(not(windows))]
         if trash == TrashHere::No && self.confirmed.contains_key(&p.folder) {
             if self.same_disk(&p.folder) {
                 self.erase_one(p, &others);
@@ -1167,10 +1182,10 @@ impl<'a> Worker<'a> {
             // (a link now leads to another disk: what was learned of the old one says nothing)
             self.confirmed.remove(&p.folder);
         }
-        self.trash_one(p, &others, erasing, symlink);
+        self.trash_one(p, &others, erasing, symlink, checked_mark.as_ref());
     }
 
-    fn trash_one(&mut self, p: &'a Planned, others: &[&'a Planned], erasing: bool, symlink: bool) {
+    fn trash_one(&mut self, p: &'a Planned, others: &[&'a Planned], erasing: bool, symlink: bool, checked_mark: Option<&FileMark>) {
         let entry = real_entry(self.real_folders, &p.file);
         if self.stopped_at(p) {
             return;
@@ -1202,7 +1217,7 @@ impl<'a> Worker<'a> {
         if self.stopped_at(p) {
             return;
         }
-        match Trashed::take(&p.file, self.bin) {
+        match Trashed::take(&p.file, self.bin, checked_mark) {
             Ok(original) => {
                 #[cfg(unix)]
                 if let (Some((before, handle)), Whereabouts::At { path, .. }) = (link, &original.now) {
@@ -1224,7 +1239,7 @@ impl<'a> Worker<'a> {
                     self.no_trash(p, attempted_disk, attempted_identity);
                 }
             }
-            Err(BinError::Failed(why)) => self.fail(p, why),
+            Err(BinError::Failed(why) | BinError::Unverified(why)) => self.fail(p, why),
             Err(BinError::Lost(why)) => self.lose(p, others, &why),
         }
     }
@@ -1622,7 +1637,7 @@ impl Sidecars<'_> {
                 continue;
             }
             let mark = FileMark::of(&sidecar);
-            let went = match Trashed::take(&sidecar, self.bin) {
+            let went = match Trashed::take(&sidecar, self.bin, mark.as_ref()) {
                 // (it isn't left: undo tells of it)
                 Err(BinError::Lost(why)) => Ok(Trashed::lost(&sidecar, why, mark)),
                 other => other,
@@ -1869,6 +1884,7 @@ impl<'a> NewOwners<'a> {
 #[must_use]
 pub struct TrashFinish {
     pub result: Result<Value>,
+    pub(crate) lost_original: bool,
     pub recovery: TrashRecovery,
     /// Evidence for asking permission to erase photos reported in `noTrash`.
     pub retry_survey: Survey,
@@ -2127,8 +2143,9 @@ impl TrashWork {
         let candidates = std::mem::take(&mut self.retry_candidates);
         let order = std::mem::take(&mut self.retry_order);
         let retry_survey = Survey { library: Arc::clone(&self.moved.library), folders: HashMap::new(), candidates, order };
+        let lost_original = self.first_lost.is_some();
         let result = self.finish_with_recovery(s, c, &mut recovery, commit);
-        TrashFinish { result, recovery, retry_survey }
+        TrashFinish { result, lost_original, recovery, retry_survey }
     }
 
     fn finish_with_recovery(
