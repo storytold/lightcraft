@@ -10,6 +10,11 @@
 - Backlit photos start darker than before. Exposure in Edit lifts them.
 - This is process V53. Photos converted before keep their look until you choose Update to Current Process.
 
+### Removing a model that fails can be tried again
+- When a Denoise or face recognition model is removed while its settings can't be saved (a full or read-only drive), or
+  while another program has the model open, the model stays installed and can be removed again. Before, its files could
+  be gone while the settings still named it, and removing it again said that it isn't installed (issue #7469).
+
 ### Convert Negative keeps the scene's color by default
 - A new conversion makes only the film's black and white points neutral (Measure: Scene Color in Advanced). Before, it
   also made each picture average gray, which gave night, flash and one-color scenes a cast. Neutral is still there

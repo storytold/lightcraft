@@ -35,6 +35,48 @@ pub(crate) fn temp_dir(tag: &str) -> PathBuf {
     d
 }
 
+/// While it lives, its file can be read, but not replaced or removed.
+pub(crate) struct Held {
+    #[cfg(windows)]
+    _open: std::fs::File,
+    #[cfg(unix)]
+    folder: PathBuf,
+}
+
+impl Held {
+    /// `None` (the test is skipped) as root, whom a read-only folder doesn't stop.
+    pub(crate) fn new(file: &Path) -> Option<Held> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // (1: FILE_SHARE_READ)
+            Some(Held { _open: std::fs::OpenOptions::new().read(true).share_mode(1).open(file).unwrap() })
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let folder = file.parent().unwrap();
+            std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let held = Held { folder: folder.to_path_buf() };
+            let probe = folder.join("probe");
+            if std::fs::File::create(&probe).is_ok() {
+                let _ = std::fs::remove_file(&probe);
+                lightcraft_testkit::skip!(System, "running as root: a read-only folder can still be written");
+                return None;
+            }
+            Some(held)
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Held {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.folder, std::fs::Permissions::from_mode(0o755));
+    }
+}
+
 fn write_png(path: &Path, seed: u8) {
     let (w, h) = (40usize, 24usize);
     let data: Vec<[u8; 4]> = (0..w * h).map(|i| [(i % w * 6) as u8, (i / w * 9) as u8, seed, 255]).collect();

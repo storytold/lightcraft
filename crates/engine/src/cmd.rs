@@ -295,6 +295,14 @@ pub(crate) fn photo_id(p: &Value, cmd: &str) -> Result<Option<lightcraft_catalog
 pub(crate) fn bad(cmd: &str, msg: impl Into<String>) -> EngineError {
     EngineError::BadParams { cmd: cmd.into(), msg: msg.into() }
 }
+/// Remove the folder of an installed model. Its weights go first, the file that is most likely open in another program:
+/// while they can't go nothing does, so the model stays installed and removing it can be tried again.
+pub(crate) fn remove_model_folder(home: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::remove_file(home.join("model.onnx")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => std::fs::remove_dir_all(home),
+    }
+}
 pub(crate) fn f64_req(p: &Value, key: &str, cmd: &str) -> Result<f64> {
     p.get(key).and_then(Value::as_f64).ok_or_else(|| bad(cmd, format!("missing number `{key}`")))
 }

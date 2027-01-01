@@ -420,6 +420,32 @@ fn installing_runs_the_self_test_and_refuses_models_that_do_not_work() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+#[test]
+fn a_model_removal_that_fails_can_be_tried_again() {
+    use crate::tests_xmp::Held;
+    let d = temp("remove-again");
+    let mut s = session(&d);
+    let r = s.execute("faces.models.install", &json!({"path": model_file(&d, "Mine.onnx", 64), "acknowledged": true})).unwrap();
+    let id = r["installed"]["id"].as_str().unwrap().to_string();
+    let (models, home) = (d.join("models"), d.join("models").join(&id));
+    let remove = |s: &mut Session| s.execute("faces.models.remove", &json!({"id": id}));
+    // the settings can't be written: the model is still there, and still the one in use
+    let Some(held) = Held::new(&models.join("settings.json")) else { return };
+    assert!(remove(&mut s).is_err());
+    drop(held);
+    assert!(home.join("model.onnx").exists() && home.join("face-model.json").exists());
+    assert_eq!(settings_of(&d), json!({"enabled": true, "embedder": id}));
+    // its weights can't go: it is still installed, and no longer in use
+    let held = Held::new(&home.join("model.onnx"));
+    assert!(remove(&mut s).is_err());
+    drop(held);
+    assert!(home.join("model.onnx").exists() && home.join("face-model.json").exists());
+    assert_eq!(s.execute("faces.models.list", &json!({})).unwrap()["embedder"], Value::Null);
+    remove(&mut s).unwrap();
+    assert!(!home.exists());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn failed_replacement_keeps_the_installed_model_and_records() {

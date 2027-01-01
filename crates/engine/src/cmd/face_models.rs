@@ -526,17 +526,18 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     if !home.join("face-model.json").is_file() {
         return Err(bad(C, "that model is not installed"));
     }
-    std::fs::remove_dir_all(&home).map_err(|e| fail("could not remove the model", e))?;
+    // the settings go first: when they can't be written, the model is still there and in use, and this can be tried again
     let mut st = read_settings(&dir);
     if st.embedder.as_deref() == Some(id) {
-        #[cfg(not(target_arch = "wasm32"))]
-        s.faces.model_changed();
         // another installed recogniser takes over, so recognition keeps working; with none left nothing is chosen
         st.embedder = installed_models(&dir).into_iter().find(|i| i.manifest.id != id && i.manifest.role == Role::Embedder).map(|i| i.manifest.id);
         // on with nothing to run is not a state (issue #678)
         st.enabled &= st.embedder.is_some();
         write_settings(&dir, &st)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        s.faces.model_changed();
     }
+    super::remove_model_folder(&home).map_err(|e| fail("could not remove the model", e))?;
     Ok(json!({"removed": id, "embedder": st.embedder}))
 }
 

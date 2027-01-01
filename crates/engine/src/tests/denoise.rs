@@ -15,7 +15,7 @@ use web_time::Duration;
 use crate::Session;
 use crate::denoise::{Loader, Model, PhotoState, RunOn};
 use crate::export::{ExportOptions, export_photo};
-use crate::tests_xmp::{synthetic_dng_of, temp_dir};
+use crate::tests_xmp::{Held, synthetic_dng_of, temp_dir};
 
 /// A model that makes every output pixel half of its cell's colour: a picture that is plainly not the plain one.
 struct Dim {
@@ -242,6 +242,31 @@ fn download_activation_keeps_a_default_selected_during_installation() {
 #[test]
 fn download_activation_chooses_the_download_when_the_default_is_cleared_during_installation() {
     select_during_download_install("clear-during-download", Some("stand-in"), None, "downloaded");
+}
+
+#[test]
+fn a_model_removal_that_fails_can_be_tried_again() {
+    let mut x = setup("remove-again", true);
+    let models = x.dir.join("denoise-models");
+    let home = models.join("stand-in");
+    let remove = |s: &mut Session| s.execute("denoise.models.remove", &json!({"id": "stand-in"}));
+    // the settings can't be written: the model is still there, and still the one in use
+    let Some(held) = Held::new(&models.join("settings.json")) else { return };
+    assert!(remove(&mut x.s).is_err());
+    drop(held);
+    assert!(home.join("model.onnx").exists() && home.join("denoise-model.json").exists());
+    assert_eq!(x.s.execute("denoise.models.list", &json!({})).unwrap()["model"], "stand-in");
+    // its weights can't go: it is still installed, and no longer in use
+    let held = Held::new(&home.join("model.onnx"));
+    assert!(remove(&mut x.s).is_err());
+    drop(held);
+    assert!(home.join("model.onnx").exists() && home.join("denoise-model.json").exists());
+    assert_eq!(x.s.execute("denoise.models.list", &json!({})).unwrap()["model"], Value::Null);
+    assert_eq!(x.s.denoise.active.as_ref().map(|a| a.id.as_str()), Some("builtin"));
+    remove(&mut x.s).unwrap();
+    assert!(!home.exists());
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
 }
 
 #[test]

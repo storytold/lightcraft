@@ -568,14 +568,17 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     if !home.join("denoise-model.json").is_file() {
         return Err(bad(C, "that model is not installed"));
     }
-    std::fs::remove_dir_all(&home).map_err(|e| fail("could not remove the model", e))?;
+    // the settings go first: when they can't be written, the model is still there and in use, and this can be tried again
     let mut st = read_settings(&dir);
     if st.model.as_deref() == Some(id) {
         st.model = installed_models(&dir).into_iter().map(|i| i.manifest.id).find(|m| m != id);
         write_settings(&dir, &st).map_err(EngineError::Other)?;
     }
+    let removed = super::remove_model_folder(&home);
+    // (also when the folder stays: another model may have been chosen)
     s.denoise.touch();
     s.denoise_refresh_active(true);
+    removed.map_err(|e| fail("could not remove the model", e))?;
     Ok(json!({"removed": id, "model": st.model}))
 }
 
