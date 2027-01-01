@@ -123,6 +123,10 @@
   saving work on a full disk. Some libraries must be upgraded before they open: newer settings their old format can't
   protect, a damaged log, or different stated defaults.
 
+### Square Grid without captions
+- View ▸ Grid Info has None, which hides the text above each photo in Square Grid and gives the photo that room.
+  The menu's check mark also shows None when captions are off in Settings.
+
 ### Rename and Move to Folder keep a photo's metadata with it
 - Renaming or moving a photo to a name where a different XMP sidecar already sat, one that belonged to no photo
   in your library, reported success but left the photo's own sidecar at the old name, so the photo then read the
@@ -731,6 +735,13 @@
   sRGB export, most of all in greens and yellows, and a photo on a wide-gamut display could look different from its
   export. The profile now gives the same colours everywhere, highlights of an HDR photo included. sRGB exports are
   unchanged (issue #7331).
+
+### A background result is not applied after its edit has ended
+
+- **When you or an agent end an edit, background work asked for as part of it no longer lands afterwards.** Read
+  Metadata from File, Reload from Disk, Auto Settings, Auto Fix, converting several negatives, measuring a roll and Find
+  Similar Photos still applied their result when the `interaction` the call named ended while the files were being
+  read. Nothing is applied now, and a message says why (issue #7246).
 
 ### Reading a folder's metadata keeps edits made meanwhile to virtual copies
 - While `folder.readMetadata` reads a folder in the background, an edit of a virtual copy whose photo's file has changed
