@@ -50,6 +50,8 @@ pub struct Walked {
     pub unreadable: usize,
     /// The first [`REFUSED_NAMED`] of those folders and why, without the ones that vanished meanwhile.
     pub refused: Vec<(PathBuf, String)>,
+    /// How many more were refused after those.
+    pub refused_unnamed: usize,
     /// Entries of listed folders that were left out because they couldn't be examined: the listing broke off
     /// or skipped one, or its kind or a link's folder couldn't be read. Not one that was deleted meanwhile.
     pub unexamined: usize,
@@ -67,8 +69,13 @@ impl Walked {
         std::fs::read_dir(folder)
             .inspect_err(|e| {
                 self.unreadable = self.unreadable.saturating_add(1);
-                if e.kind() != std::io::ErrorKind::NotFound && self.refused.len() < REFUSED_NAMED {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    return;
+                }
+                if self.refused.len() < REFUSED_NAMED {
                     self.refused.push((folder.to_path_buf(), e.to_string()));
+                } else {
+                    self.refused_unnamed = self.refused_unnamed.saturating_add(1);
                 }
             })
             .ok()

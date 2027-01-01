@@ -1222,17 +1222,46 @@ fn auto_import_drops_a_listing_made_before_subfolders_were_turned_off() {
 /// What a listing left out is said once, not every few seconds, and again when it changes.
 #[test]
 fn auto_import_says_once_what_it_left_out() {
-    use lightcraft_engine::cmd::library::AutoImportWarning;
+    use lightcraft_engine::cmd::library::{AutoImportWalk, AutoImportWarning};
     let dir = Scratch::new("auto-warned");
     let mut h = app(&dir);
     let ctx = h.view.ctx.clone();
+    let walk = AutoImportWalk::new(&dir.path("watch"), true, None);
     let mut said = |folder: &str| {
         h.app.ui.toast = None;
         let warning = AutoImportWarning::Unreadable { folder: folder.into(), error: "denied".into() };
-        crate::import::auto_warnings(&mut h.app, &ctx, vec![warning]);
+        crate::import::auto_warnings(&mut h.app, &ctx, &walk, vec![warning]);
         h.app.ui.toast.as_ref().is_some_and(|t| t.0.contains(folder))
     };
     assert_eq!([said("one"), said("one"), said("two")], [true, false, true]);
+}
+
+/// What one watched folder left out is not shown for the next one, nor for the same one once it can't be read at all,
+/// and the same warning is said again for another folder.
+#[test]
+fn auto_import_forgets_what_another_folder_left_out() {
+    use lightcraft_engine::cmd::library::{AutoImportWalk, AutoImportWarning};
+    let dir = Scratch::new("auto-warned-other");
+    let mut h = app(&dir);
+    let ctx = h.view.ctx.clone();
+    h.app.session.import_defaults.auto_subfolders = true;
+    let warning = || vec![AutoImportWarning::Stopped { levels: 16, entries: 200_000 }];
+    for folder in ["one", "two"] {
+        // (neither exists: nothing but this test lists them without an error)
+        h.app.session.import_defaults.auto_folder = Some(dir.path(folder));
+        h.app.ui.auto_import_at = f64::MAX;
+        h.step();
+        assert!(h.app.ui.auto_import_warnings.is_empty(), "{folder}: {:?}", h.app.ui.auto_import_warnings);
+        let walk = AutoImportWalk::of(&h.app.session).unwrap();
+        h.app.ui.toast = None;
+        crate::import::auto_warnings(&mut h.app, &ctx, &walk, warning());
+        assert!(h.app.ui.toast.is_some(), "{folder}: said");
+        h.step();
+        assert_eq!(h.app.ui.auto_import_warnings, warning(), "{folder}: kept while it is watched");
+    }
+    h.app.ui.auto_import_at = f64::MIN;
+    assert!(h.step_until(T, |h| h.app.ui.auto_import_error.is_some()), "the folder can't be read");
+    assert!(h.app.ui.auto_import_warnings.is_empty(), "only that is told");
 }
 
 #[test]

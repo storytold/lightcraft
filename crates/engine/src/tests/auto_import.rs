@@ -183,6 +183,52 @@ fn a_missing_folder_errs_and_an_unreadable_subfolder_warns() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Lets nobody list `folder`, or lets them again. Returns whether that holds (not for root).
+#[cfg(any(unix, windows))]
+fn refuse_listing(folder: &Path, refuse: bool) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(if refuse { 0o000 } else { 0o755 })).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        // (S-1-1-0: everyone, under any language's name)
+        let args: &[&str] = if refuse { &["/deny", "*S-1-1-0:(RD)"] } else { &["/remove:d", "*S-1-1-0"] };
+        assert!(std::process::Command::new("icacls").arg(folder).args(args).output().unwrap().status.success());
+    }
+    std::fs::read_dir(folder).is_err() == refuse
+}
+
+/// One more folder refused than can be named: the names stay the same, so the count has to tell.
+#[cfg(any(unix, windows))]
+#[test]
+fn a_folder_refused_beyond_the_named_ones_changes_the_warnings() {
+    let dir = temp_dir("many-refused");
+    write_png(&dir.join("readable").join("a.png"), 1);
+    let refused: Vec<PathBuf> = (0..21).map(|n| dir.join(format!("closed-{n:02}"))).collect();
+    for folder in &refused {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    let held = refused[..20].iter().all(|folder| refuse_listing(folder, true));
+    let list = || AutoImportWalk::new(&dir.to_string_lossy(), true, None).list().unwrap();
+    let named = list();
+    let more = refuse_listing(&refused[20], true).then(list);
+    for folder in &refused {
+        refuse_listing(folder, false);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    let Some(more) = more.filter(|_| held) else {
+        // root reads any folder
+        return;
+    };
+    assert_eq!(named.warnings.len(), 20, "{named:?}");
+    assert!(named.warnings.iter().all(|w| matches!(w, AutoImportWarning::Unreadable { .. })), "{named:?}");
+    assert_eq!(more.warnings[0], AutoImportWarning::ManyUnreadable { count: 21 }, "said first");
+    assert_eq!(more.warnings[1..], named.warnings, "the same folders are named");
+    assert_eq!((named.files.len(), more.files.len()), (1, 1), "the readable folder's photo is listed");
+}
+
 /// Links to folders (on Windows, junctions) aren't followed: one back up would loop, and one to a photo's folder would
 /// add the photo twice. Links to files are files.
 #[test]

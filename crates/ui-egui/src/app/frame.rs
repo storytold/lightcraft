@@ -216,7 +216,11 @@ impl LightcraftApp {
             self.ui.auto_import_error = None;
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(walk) = lightcraft_engine::cmd::library::AutoImportWalk::of(&self.session) {
+        let watched = lightcraft_engine::cmd::library::AutoImportWalk::of(&self.session);
+        #[cfg(not(target_arch = "wasm32"))]
+        import::keep_auto_warnings_of(self, watched.as_ref());
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(walk) = watched {
             use lightcraft_engine::cmd::library::{AutoImportListing, AutoImportWalk};
             const LABEL: &str = "Auto Import";
             if now - self.ui.auto_import_at >= 3.0
@@ -238,18 +242,20 @@ impl LightcraftApp {
                     if AutoImportWalk::of(&app.session).as_ref() != Some(&walk) {
                         return;
                     }
-                    let folder = walk.folder;
+                    let folder = walk.folder.clone();
                     let mut listing = match listing {
                         Ok(l) => {
                             if app.ui.auto_import_error.as_ref().is_some_and(|(f, _)| *f == folder) {
                                 app.ui.auto_import_error = None;
                                 log::info!("auto import: the watched folder can be read again: {folder}");
                             }
-                            import::auto_warnings(app, ctx, l.warnings);
+                            import::auto_warnings(app, ctx, &walk, l.warnings);
                             l.files
                         }
                         // removed, renamed, unmounted or not allowed: said once, not every few seconds
                         Err(e) => {
+                            // (what the last listing left out is not what is wrong now)
+                            import::keep_auto_warnings_of(app, None);
                             let error = Some((folder, e));
                             if app.ui.auto_import_error != error {
                                 if let Some((_, e)) = &error {

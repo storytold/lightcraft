@@ -32,6 +32,8 @@ pub struct AutoImportListing {
 pub enum AutoImportWarning {
     /// This folder, or files in it, couldn't be read, and why.
     Unreadable { folder: String, error: String },
+    /// Folders that couldn't be read, in all, when they are too many to name each.
+    ManyUnreadable { count: usize },
     /// Entries whose kind couldn't be read.
     Unexamined { count: usize },
     /// Photos whose path isn't valid Unicode.
@@ -44,6 +46,7 @@ impl std::fmt::Display for AutoImportWarning {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unreadable { folder, error } => write!(f, "Auto Import can't read everything in {folder}: {error}"),
+            Self::ManyUnreadable { count } => write!(f, "Auto Import can't read {count} folders"),
             Self::Unexamined { count } => write!(f, "Auto Import skipped {count} files or folders it couldn't examine"),
             Self::NotUnicode { count } => write!(f, "Auto Import skipped {count} photos whose names aren't valid Unicode"),
             Self::Stopped { levels, entries } => write!(
@@ -100,10 +103,14 @@ impl AutoImportWalk {
                 }
             }
         }
-        let mut warnings: Vec<AutoImportWarning> = unreadable
-            .into_iter()
-            .map(|(folder, error)| AutoImportWarning::Unreadable { folder: folder.to_string_lossy().to_string(), error })
-            .collect();
+        let mut warnings = Vec::new();
+        // (first, as it is the one that is said: the folders named can stay the same while more are refused)
+        if walked.refused_unnamed > 0 {
+            warnings.push(AutoImportWarning::ManyUnreadable { count: unreadable.len().saturating_add(walked.refused_unnamed) });
+        }
+        warnings.extend(
+            unreadable.into_iter().map(|(folder, error)| AutoImportWarning::Unreadable { folder: folder.to_string_lossy().to_string(), error }),
+        );
         if walked.unexamined > 0 {
             warnings.push(AutoImportWarning::Unexamined { count: walked.unexamined });
         }

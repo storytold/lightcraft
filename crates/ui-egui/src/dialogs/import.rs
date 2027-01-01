@@ -52,10 +52,10 @@ pub(crate) use scan::{busy_importing, busy_photo_server, busy_synchronizing, imp
 #[cfg(test)]
 pub(crate) use tags::tag_toggle;
 pub(crate) use tags::{insert_at_cursor, tag_help, template_field, unknown_tags_warning};
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) use task::auto_warnings;
 pub(crate) use task::{AutoRetries, auto_warning_text, log_warnings, xmp_warnings_text};
 pub use task::{ImportTask, start, start_paths, tick};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use task::{auto_warnings, keep_auto_warnings_of};
 
 /// The review and the watched folder offer the same layouts and fallback choices.
 pub(super) fn organize_picker(ui: &mut egui::Ui, id: &str, key: &str) -> Option<String> {
