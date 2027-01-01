@@ -398,6 +398,17 @@ pub fn parse_sidecar(xmp: &str, target: crate::crs::Target) -> std::result::Resu
 
 /// [`parse_sidecar`], reading face regions that don't say how the photo was turned in the frame `frame` says.
 pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcraft_meta::RegionFrame) -> std::result::Result<SidecarData, String> {
+    parse_sidecar_with_as_shot(xmp, target, frame, None)
+}
+
+/// [`parse_sidecar_with`] with the photo's own as-shot white as the white-balance anchor when the
+/// packet carries no `AsShotTemperature` of its own (#4432).
+pub fn parse_sidecar_with_as_shot(
+    xmp: &str,
+    target: crate::crs::Target,
+    frame: lightcraft_meta::RegionFrame,
+    as_shot: Option<(f64, f64)>,
+) -> std::result::Result<SidecarData, String> {
     let d = lightcraft_meta::parse_xmp(xmp).map_err(|e| e.to_string())?;
     let hint = d.region_frame_hint();
     let stored_regions = frame == lightcraft_meta::RegionFrame::Stored && hint.is_some();
@@ -471,7 +482,8 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
             Some(DevelopPatch::Full(Box::new(s)))
         }
         None if crate::crs::has_adjustments(&d.properties) => {
-            let (partial, unmapped) = crate::crs::to_partial_report(&d.properties, Some(&d.values), target, crate::crs_masks::DEFAULT_ASPECT);
+            let (partial, unmapped) =
+                crate::crs::to_partial_report_with_as_shot(&d.properties, Some(&d.values), target, crate::crs_masks::DEFAULT_ASPECT, as_shot);
             // Lightroom's default profiles are named by nearly every sidecar; our own starting look stands
             // in for them, so only another profile is worth a warning
             let profile = crate::crs::camera_profile_name(&d.properties)
@@ -1709,7 +1721,8 @@ fn parse_packet(
     orig: &str,
     region_frame: lightcraft_meta::RegionFrame,
 ) -> std::result::Result<SidecarData, String> {
-    let mut sc = parse_sidecar_with(packet, crate::crs::Target::for_photo(photo), region_frame).map_err(|e| format!("{}: {e}", from.display()))?;
+    let mut sc = parse_sidecar_with_as_shot(packet, crate::crs::Target::for_photo(photo), region_frame, photo.as_shot_physical)
+        .map_err(|e| format!("{}: {e}", from.display()))?;
     // A rendered file's own packet describes adjustments already baked into its pixels: as import does, only a raw
     // keeps the develop settings in its embedded XMP (a sidecar's are always read).
     if photo.kind != MediaKind::Raw && from == Path::new(orig) {
@@ -3003,6 +3016,18 @@ mod tests {
         };
         let sc = super::parse_sidecar(&lightcraft_meta::write_xmp(&m, None), crate::crs::Target::Rendered).unwrap();
         assert_eq!(sc.keywords, Some(vec!["Places|Lisbon".to_string()]));
+    }
+
+    /// A custom white balance in a packet without an as-shot reference takes the photo's own
+    /// as-shot white as its anchor instead of staying As Shot (#4432).
+    #[test]
+    fn a_custom_wb_without_a_packet_anchor_comes_from_the_photo() {
+        let x = r#"<rdf:Description xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+                 crs:WhiteBalance="Custom" crs:Temperature="3578" crs:Tint="-5"/>"#;
+        let sc = super::parse_sidecar_with_as_shot(x, crate::crs::Target::RawRelative, lightcraft_meta::RegionFrame::Detect, Some((3650.0, -2.0)))
+            .unwrap();
+        let Some(DevelopPatch::Partial(p)) = sc.develop else { panic!("expected a partial patch") };
+        assert_eq!(p["wb"]["mode"], "custom");
     }
 
     /// Issue #2556: a sidecar's `lc:settings` colour-range mask keeps at most `MAX_COLOR_RANGE_SAMPLES` samples.

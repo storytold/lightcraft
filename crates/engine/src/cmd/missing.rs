@@ -342,6 +342,12 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
             *format = Some(info.format.clone());
             *kind = (ph.kind != info.kind).then_some(info.kind);
         }
+        // The new file's own white is the baseline a later XMP import anchors a custom white at, so
+        // a relink to another raw does not keep the old file's; a file that names none clears it.
+        // Only a probe that classified the file read one (#4432).
+        if known_type && info.as_shot_physical != ph.as_shot_physical {
+            ops.push(Op::SetAsShotPhysical { id, anchor: info.as_shot_physical });
+        }
         let format = if known_type { &info.format } else { &ph.format };
         ops.extend(convert::content_facts_op(id, ph, format, &info).map(|op| keep_stamp(op, ph, photo_held)));
         // the same bytes at a new place keep the person's corrected names (only empty fields are filled);

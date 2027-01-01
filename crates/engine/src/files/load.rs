@@ -477,6 +477,23 @@ impl WbScaleOf {
         let (t, tint) = xy_to_temp_tint(self.scale_white.unwrap_or(own));
         (t.round(), tint.round())
     }
+    /// The physical white the file recorded (Kelvin, tint) on every scale: the relative scale
+    /// shows its as-shot as 6500 / 0, so another app's custom white balance has to shift from
+    /// the file's own white instead (#4432).
+    pub(super) fn as_shot_physical(&self, own: lightcraft_color::Xy) -> (f64, f64) {
+        if self.relative {
+            let (t, tint) = xy_to_temp_tint(own);
+            (t.round(), tint.round())
+        } else {
+            self.as_shot(own)
+        }
+    }
+    /// Whether this scale reads a white through a calibrated colour model: the file's own measured
+    /// matrices, or the camera's model or Kelvin presets. Without one the file's gains give no
+    /// white point to anchor a later import at (#4432).
+    pub(super) fn calibrated(&self) -> bool {
+        self.own_matrix || self.scale_white.is_some()
+    }
 }
 
 /// The as-shot white `xy` (read from the file's tags or its multipliers) unless the samples were balanced before

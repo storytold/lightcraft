@@ -1056,6 +1056,7 @@ fn op_variants_are_versioned() {
             Op::SetAlbumPhotoOrder { .. } => 26,
             Op::SetCountryCode { .. } => 32,
             Op::SetHistoryExports { .. } => 40,
+            Op::SetAsShotPhysical { .. } => 42,
         }
     }
     // each op a later format added is named in the row of its format, and no other format says it adds one
@@ -1075,6 +1076,7 @@ fn op_variants_are_versioned() {
         Op::SetDngOrigin { id, origin: None },
         Op::SetCountryCode { id, code: String::new() },
         Op::SetHistoryExports { id, serials: Vec::new() },
+        Op::SetAsShotPhysical { id, anchor: None },
     ];
     let mut versions = Vec::new();
     for op in &added {
@@ -1168,6 +1170,7 @@ fn fixture(version: u32) -> Option<(&'static str, &'static str)> {
         39 => Some((include_str!("fixtures/v39-catalog.snap.json"), include_str!("fixtures/v39-catalog.log.jsonl"))),
         40 => Some((include_str!("fixtures/v40-catalog.snap.json"), include_str!("fixtures/v40-catalog.log.jsonl"))),
         41 => Some((include_str!("fixtures/v41-catalog.snap.json"), include_str!("fixtures/v41-catalog.log.jsonl"))),
+        42 => Some((include_str!("fixtures/v42-catalog.snap.json"), include_str!("fixtures/v42-catalog.log.jsonl"))),
         _ => None,
     }
 }
@@ -1310,6 +1313,30 @@ fn fuji_recipes_wait_for_the_snapshot_upgrade_and_replay() {
     assert_eq!(reopened.photo(id).unwrap().meta, meta);
     let absent = &reopened.photo(added_id).unwrap().meta;
     assert!(absent.fuji_recipe_known && absent.fuji_recipe.is_none());
+}
+
+/// A v30 reader drops a photo's as-shot white. Require the snapshot before writing one; a photo
+/// without one is an old-format record and journals as it is.
+#[test]
+fn as_shot_whites_wait_for_the_snapshot_upgrade() {
+    let (base, _, _) = legacy_parts();
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(30, &base, ""));
+    let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, catalog, report) = Journal::open(Box::new(blocked)).unwrap();
+    assert_eq!(report.upgraded_from, None);
+
+    let id = catalog.photos().next().unwrap().id;
+    let mut with = (**catalog.photo(id).unwrap()).clone();
+    with.as_shot_physical = Some((5200.0, 5.0));
+    let add = Op::AddPhoto { photo: Box::new(with) };
+    assert!(journal.needs_snapshot_for(std::slice::from_ref(&add)));
+    assert!(journal.append(std::slice::from_ref(&add)).is_err());
+
+    let mut plain = (**catalog.photo(id).unwrap()).clone();
+    plain.as_shot_physical = None;
+    let old = Op::AddPhoto { photo: Box::new(plain) };
+    assert!(!journal.needs_snapshot_for(std::slice::from_ref(&old)));
 }
 
 #[test]

@@ -994,6 +994,11 @@ impl serde::ser::SerializeStruct for &mut Skipped {
 /// in the snapshot, with a log of later changes.
 pub(crate) fn fixture_library(version: u32) -> Catalog {
     let mut library = fixture_snapshot();
+    if version < 42 {
+        for (_, p) in library.photos.iter_mut() {
+            Arc::make_mut(p).as_shot_physical = None;
+        }
+    }
     for op in fixture_ops(version) {
         library.apply(op).unwrap();
     }
@@ -1019,7 +1024,9 @@ fn fixture_snapshot() -> Catalog {
     rich_photo.develop = Arc::new(rich());
     rich_photo.local = true;
     rich_photo.set_local_baseline();
-    catalog_of([full(), plain(8), rich_photo])
+    let mut anchor = full();
+    anchor.as_shot_physical = Some((5200.0, 3.0));
+    catalog_of([anchor, plain(8), rich_photo])
 }
 
 /// Writes this build's fixture, `fixtures/v<VERSION>-catalog.*`: the fixture library as this
@@ -1087,6 +1094,7 @@ fn everything() -> Photo {
     p.history_cursor = Some(0);
     p.deleted_at = Some("2026-10-11T10:00:00".into());
     p.source_relative_wb = Some(true);
+    p.as_shot_physical = Some((5200.0, 3.0));
     let path = "/pictures/2019/trip/IMG_0007.dng".to_owned();
     p.header_probe_source = Some(Box::new(HeaderProbeSource { path, modified: std::time::Duration::new(1_602_650_000, 123_456_789) }));
     p.dng_origin = Some(Box::new(("00000000000000000000000000000001".into(), "00000000000000000000000000000002".into())));
@@ -1211,6 +1219,7 @@ fn the_full_fixture_sets_every_field() {
         "deleted_at",
         "local",
         "source_relative_wb",
+        "as_shot_physical",
         "content_hash",
         "header_probe_source",
         "dng_origin",

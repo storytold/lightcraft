@@ -323,6 +323,14 @@ pub enum Op {
         id: PhotoId,
         wb: Option<(f64, f64)>,
     },
+    /// A raw's as-shot white as its file reads now, when a fresh probe of it gave one (Relink to
+    /// another file, #4432): the white point a later XMP import anchors a custom white at, so a
+    /// relink does not keep the old file's baseline. `None` clears an anchor when the new file
+    /// names no white. Bookkeeping, not an edit: the look does not change.
+    SetAsShotPhysical {
+        id: PhotoId,
+        anchor: Option<(f64, f64)>,
+    },
     /// Source white balance verified from the file when its camera and catalog metadata disagree.
     SetSourceWb {
         id: PhotoId,
@@ -1254,6 +1262,7 @@ impl Catalog {
             | Op::SetContent { .. }
             | Op::SetEmbeddedLens { .. }
             | Op::SetAsShotWb { .. }
+            | Op::SetAsShotPhysical { .. }
             | Op::SetSourceWb { .. } => self.changes.now = Aspects::ALL,
             Op::SetRating { .. } => self.changes.now = Aspects::RATING,
             Op::SetFlag { .. } => self.changes.now = Aspects::FLAG,
@@ -1644,6 +1653,13 @@ impl Catalog {
                 let p = self.photo_mut(id)?;
                 Op::SetAsShotWb { id, wb: std::mem::replace(&mut p.as_shot_wb, wb) }
             }
+            Op::SetAsShotPhysical { id, anchor } => {
+                if anchor.is_some_and(|(t, tint)| !(t.is_finite() && tint.is_finite())) {
+                    return Err(CatalogError::Invalid("as-shot white is not a number".into()));
+                }
+                let p = self.photo_mut(id)?;
+                Op::SetAsShotPhysical { id, anchor: std::mem::replace(&mut p.as_shot_physical, anchor) }
+            }
             Op::SetSourceWb { id, wb, relative } => {
                 if wb.is_some_and(|(t, tint)| !(t.is_finite() && tint.is_finite())) {
                     return Err(CatalogError::Invalid("as-shot white balance is not a number".into()));
@@ -1996,6 +2012,7 @@ fn changes_what_albums_test(op: &Op) -> bool {
         | Op::SetDngOrigin { .. }
         | Op::SetSidecarReadProfile { .. }
         | Op::SetAsShotWb { .. }
+        | Op::SetAsShotPhysical { .. }
         | Op::SetSourceWb { .. }
         | Op::SetRating { .. }
         | Op::SetFlag { .. }

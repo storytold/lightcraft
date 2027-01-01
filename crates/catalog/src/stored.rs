@@ -992,6 +992,8 @@ impl Serialize for StoredPhoto<'_> {
             #[serde(skip_serializing_if = "Option::is_none")]
             as_shot_wb: Option<(f64, f64)>,
             #[serde(skip_serializing_if = "Option::is_none")]
+            as_shot_physical: Option<(f64, f64)>,
+            #[serde(skip_serializing_if = "Option::is_none")]
             source_relative_wb: Option<bool>,
             #[serde(skip_serializing_if = "Option::is_none")]
             content_hash: Option<&'a str>,
@@ -1051,6 +1053,7 @@ impl Serialize for StoredPhoto<'_> {
             local,
             duration,
             as_shot_wb,
+            as_shot_physical,
             source_relative_wb,
             content_hash,
             header_probe_source,
@@ -1094,6 +1097,7 @@ impl Serialize for StoredPhoto<'_> {
             local: *local,
             duration: *duration,
             as_shot_wb: *as_shot_wb,
+            as_shot_physical: *as_shot_physical,
             source_relative_wb: *source_relative_wb,
             content_hash: content_hash.as_deref(),
             header_probe_source,

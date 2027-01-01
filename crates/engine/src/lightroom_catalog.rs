@@ -983,12 +983,27 @@ struct MappedSettings {
     preserve_crop: bool,
 }
 
+// the crate compiles this no-anchor wrapper only for its tests; the import path passes an anchor
+#[cfg(test)]
 fn mapped_settings(
     text: &str,
     target: crate::crs::Target,
     aspect: f64,
     frame: Option<crate::sidecar::StoredFrame>,
     user: Orientation,
+) -> Result<MappedSettings, String> {
+    mapped_settings_with_as_shot(text, target, aspect, frame, user, None)
+}
+
+/// The catalog mapping with the photo's own as-shot white as the white-balance anchor when the
+/// packet carries no `AsShotTemperature` of its own (#4432).
+fn mapped_settings_with_as_shot(
+    text: &str,
+    target: crate::crs::Target,
+    aspect: f64,
+    frame: Option<crate::sidecar::StoredFrame>,
+    user: Orientation,
+    as_shot: Option<(f64, f64)>,
 ) -> Result<MappedSettings, String> {
     use crate::crs::CROP_FIELDS;
     use crate::preset_import::Lua;
@@ -1043,7 +1058,9 @@ fn mapped_settings(
     let orientation = frame.as_ref().map(|f| f.orientation).unwrap_or_default();
     let stored_aspect = frame.as_ref().and_then(crate::sidecar::StoredFrame::aspect).unwrap_or(aspect);
     let mask_aspect = if stored_aspect.is_finite() && stored_aspect > 0.0 { stored_aspect } else { aspect };
-    let (mut partial, mut unknown) = crate::crs::to_partial_report(&props, Some(&values), target, mask_aspect);
+    // the photo's own as-shot white anchors a relative-scale custom white the packet gives no
+    // AsShotTemperature for, as the sidecar route does (#4432)
+    let (mut partial, mut unknown) = crate::crs::to_partial_report_with_as_shot(&props, Some(&values), target, mask_aspect, as_shot);
     // The empty placeholders above only mark the crop invalid; they are not fields LightCraft failed to map.
     let placeholders: Vec<&str> =
         CROP_FIELDS.into_iter().zip(crop_fields).filter(|&(_, f)| f == Some(false)).map(|(k, _)| k.trim_start_matches("crs:")).collect();
@@ -1240,7 +1257,8 @@ fn in_photo_frame(catalog: Orientation, user: Orientation) -> Orientation {
     (0..turns).fold(o, |o, _| o.rotated(true))
 }
 
-/// Rename a catalog Lua component's `Inverted` to XMP's `MaskInverted` (see [`mapped_settings`]);
+/// Rename a catalog Lua component's `Inverted` to XMP's `MaskInverted` (see
+/// [`mapped_settings_with_as_shot`]);
 /// a `crs:MaskInverted` already present wins, and this does not touch `Flipped`.
 fn alias_catalog_inverted(v: &mut lightcraft_meta::XmpValue) {
     use lightcraft_meta::XmpValue;
@@ -1258,7 +1276,8 @@ fn alias_catalog_inverted(v: &mut lightcraft_meta::XmpValue) {
     }
 }
 
-/// Rename legacy LR4 brush fields to modern `Mask/Paint` names (see [`mapped_settings`]).
+/// Rename legacy LR4 brush fields to modern `Mask/Paint` names (see
+/// [`mapped_settings_with_as_shot`]).
 /// Modern names already present win. `BrushFeather` is a feather fraction, while `CenterWeight`
 /// (which the mask reader turns into the feather) is the brush's hardness, so it is stored as
 /// `1 - feather`; a value that is not a number is dropped, leaving the default feather.
@@ -1721,24 +1740,25 @@ fn leave_masters_text(copy: &mut Photo, data: &CatalogImport) {
 }
 
 /// The shape that determines whether worker mapping can be reused on the owner.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct Shape {
     target: crate::crs::Target,
     width: u32,
     height: u32,
     user: Orientation,
+    as_shot: Option<(f64, f64)>,
 }
 
 impl Shape {
     pub(crate) fn of(p: &Photo) -> Self {
-        Self { target: crate::crs::Target::for_photo(p), width: p.width, height: p.height, user: p.develop.orientation }
+        Self { target: crate::crs::Target::for_photo(p), width: p.width, height: p.height, user: p.develop.orientation, as_shot: p.as_shot_physical }
     }
 
     fn map_settings(self, src: &CatalogPhoto) -> Result<MappedSettings, String> {
         let shown = self.width.max(1) as f64 / self.height.max(1) as f64;
         let stored = stored_aspect(src);
         let aspect = if stored.is_finite() && stored > 0.0 { stored } else { shown };
-        mapped_settings(&src.settings, self.target, aspect, crop_frame(src), self.user)
+        mapped_settings_with_as_shot(&src.settings, self.target, aspect, crop_frame(src), self.user, self.as_shot)
     }
 }
 
@@ -1759,7 +1779,7 @@ fn crop_frame(src: &CatalogPhoto) -> Option<crate::sidecar::StoredFrame> {
     Some(crate::sidecar::StoredFrame { orientation, width: number(&src.image, "fileWidth") as f64, height: number(&src.image, "fileHeight") as f64 })
 }
 
-type SidecarKey = (crate::crs::Target, lightcraft_meta::RegionFrame);
+type SidecarKey = (crate::crs::Target, lightcraft_meta::RegionFrame, Option<(f64, f64)>);
 type FramedSidecar = Parsed<SidecarKey, CatalogPacket>;
 
 struct CatalogPacket {
@@ -1768,8 +1788,8 @@ struct CatalogPacket {
 }
 
 impl CatalogPacket {
-    fn parse(src: &CatalogPhoto, (target, frame): SidecarKey) -> Result<Self, String> {
-        let data = crate::sidecar::parse_sidecar_with(&src.xmp, target, frame)?;
+    fn parse(src: &CatalogPhoto, (target, frame, as_shot): SidecarKey) -> Result<Self, String> {
+        let data = crate::sidecar::parse_sidecar_with_as_shot(&src.xmp, target, frame, as_shot)?;
         let has_edit = !src.untouched && src.settings.is_empty() && Self::has_edit(&src.xmp, &data);
         Ok(Self { data, has_edit })
     }
@@ -1804,7 +1824,7 @@ pub(crate) struct MappedPhoto {
 
 impl MappedPhoto {
     pub(crate) fn new(src: CatalogPhoto, shape: Shape, region_frame: lightcraft_meta::RegionFrame) -> Self {
-        let key = (shape.target, region_frame);
+        let key = (shape.target, region_frame, shape.as_shot);
         let sidecar = (!src.xmp.is_empty()).then(|| Parsed(key, CatalogPacket::parse(&src, key)));
         let settings = (!src.settings.is_empty()).then(|| Parsed(shape, shape.map_settings(&src)));
         Self { src, sidecar, settings }
@@ -1860,7 +1880,7 @@ fn apply_row_xmp(
             && (i64::from(p.width), i64::from(p.height)) == (number(&src.image, "fileWidth"), number(&src.image, "fileHeight")));
     let shape = XmpShape { orientation, stored_aspect, offline: stored_sized, untouched: src.untouched, crop_frame };
     let before = p.develop.profile.clone();
-    let key = (crate::crs::Target::for_photo(p), stored_frame);
+    let key = (crate::crs::Target::for_photo(p), stored_frame, p.as_shot_physical);
     match sidecar.get(key, || CatalogPacket::parse(src, key)) {
         Ok(packet) => {
             let (merged, xmp_notes) = merge_catalog_xmp(p, packet.data, shape, &s.lut_profiles, now);
@@ -1926,6 +1946,7 @@ fn content_duplicate(
     p.file_size = duplicate.file_size;
     p.duration = duplicate.duration;
     p.as_shot_wb = duplicate.as_shot_wb;
+    p.as_shot_physical = duplicate.as_shot_physical;
     p.content_hash = duplicate.content_hash.clone();
     p.embedded_lens = duplicate.embedded_lens.clone();
     // what the file's own probe says when it was read: the other photo may predate the flag
@@ -2173,7 +2194,7 @@ impl LightroomApply {
                         !row.added
                             && (!src.settings.is_empty()
                                 || mapped.sidecar.as_mut().is_some_and(|sidecar| {
-                                    let key = (crate::crs::Target::for_photo(id), s.xmp.region_frame);
+                                    let key = (crate::crs::Target::for_photo(id), s.xmp.region_frame, p.as_shot_physical);
                                     if sidecar.0 != key {
                                         *sidecar = Parsed(key, CatalogPacket::parse(src, key));
                                     }
