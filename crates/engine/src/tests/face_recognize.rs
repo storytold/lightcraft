@@ -202,6 +202,65 @@ fn a_face_seen_in_a_mirrored_photo_is_stored_as_the_same_face() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A photo stored lying on its side and put upright with Rotate Right: its face is read from the picture as it is
+/// shown, also when the photo was scanned before it was turned (issue #6620).
+#[test]
+fn a_face_is_read_again_the_way_a_rotated_photo_is_shown() {
+    use lightcraft_geom::Orientation;
+    let d = temp("turned");
+    let lib = d.join("lib");
+    let mut s = Session::new().with_fs();
+    s.face_models_dir = Some(d.join("models"));
+    keep_on_cpu(&mut s);
+    s.open_library(&lib, false).unwrap();
+    // a network that tells a face from the same face on its side (the mirror average only hides left from right)
+    let model = d.join("upright.onnx");
+    std::fs::write(&model, lightcraft_faces::synthetic::upright_embedder_model(8)).unwrap();
+    let r = s.execute("faces.models.install", &json!({"path": model.to_string_lossy(), "acknowledged": true})).unwrap();
+    s.execute("faces.models.select", &json!({"id": r["installed"]["id"]})).unwrap();
+    // bright above, dim below, and the same picture a quarter turn to the left: Rotate Right shows that one upright
+    let (w, h) = (1024usize, 768usize);
+    let data = (0..w * h).map(|i| if i / w < h / 2 { [255, 255, 255, 255] } else { [64, 64, 64, 255] }).collect();
+    let upright = lightcraft_raster::Rgba8 { width: w, height: h, data };
+    let sideways = upright.oriented(Orientation::Rotate90.inverse());
+    let mut paths = Vec::new();
+    for (name, img) in [("upright.png", &upright), ("sideways.png", &sideways)] {
+        let bytes = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+        let path = d.join("photos").join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        paths.push(path.to_string_lossy().into_owned());
+    }
+    let r = s.execute("library.import", &json!({"paths": paths})).unwrap();
+    let ids: Vec<PhotoId> = r["imported"].as_array().unwrap().iter().map(|v| PhotoId(v.as_u64().unwrap())).collect();
+    let (a, b) = (ids[0], ids[1]);
+    // one face, the same square of the picture in each file's own frame; it is off the middle, so that a box turned the
+    // wrong way round lands on another part of the picture
+    let face = |rect: Rect| Region { rect, kind: RegionKind::Face, name: None, description: None };
+    let on_upright = Rect { x0: 0.0625, y0: 0.125, x1: 0.4375, y1: 0.625 };
+    let on_sideways = Orientation::Rotate90.inverse().map_norm_rect(on_upright);
+    set_regions(&mut s, a, vec![face(on_upright)]);
+    set_regions(&mut s, b, vec![face(on_sideways)]);
+    let index = |s: &mut Session| {
+        for _ in 0..2 {
+            if s.execute("faces.index", &json!({"budgetMs": 60_000})).unwrap()["pendingPhotos"] == 0 {
+                break;
+            }
+        }
+    };
+    index(&mut s);
+    let (seen_upright, before) = (s.faces.index.get(a.0, &on_upright).unwrap().clone(), s.faces.index.get(b.0, &on_sideways).unwrap().clone());
+    s.execute("photo.rotateRight", &json!({"ids": [b.0]})).unwrap();
+    index(&mut s);
+    let after = s.faces.index.get(b.0, &on_sideways).expect("the turned photo's face is embedded again").clone();
+    assert_ne!(after, before, "the face is read from the turned picture, not kept from the one lying on its side");
+    let cos = |x: &[f32], y: &[f32]| x.iter().zip(y).map(|(p, q)| p * q).sum::<f32>();
+    let (turned, lying) = (cos(&after, &seen_upright), cos(&before, &seen_upright));
+    assert!(turned > lying, "put upright, it looks more like the same face in the upright file: {turned} against {lying}");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[test]
 fn suggestions_come_from_the_named_faces_and_are_never_applied() {
     let d = temp("suggest");
@@ -234,6 +293,21 @@ fn suggestions_come_from_the_named_faces_and_are_never_applied() {
     // odd parameters are tolerated
     for p in [json!({"threshold": "x"}), json!({"margin": null}), json!({"budgetMs": 0}), json!({"ids": []}), json!({"ids": [999999]})] {
         assert!(s.execute("faces.suggest", &p).is_ok(), "{p}");
+    }
+    // how many faces a match is based on: the count asked for, else the one chosen in Settings (also for null)
+    for (asked, used) in [(json!(1), 1), (json!(8), 8), (json!(null), 2)] {
+        let r = s.execute("faces.suggest", &json!({"ids": [b.0], "topFaces": asked, "budgetMs": 0})).unwrap();
+        assert_eq!(r["topFaces"], used, "{asked}: {r}");
+    }
+    assert_eq!(s.execute("faces.evaluate", &json!({"topFaces": 4})).unwrap()["topFaces"], 4);
+    s.execute("faces.matching", &json!({"topFaces": 3})).unwrap();
+    assert_eq!(s.execute("faces.suggest", &json!({"ids": [b.0], "budgetMs": 0})).unwrap()["topFaces"], 3);
+    assert_eq!(s.execute("faces.evaluate", &json!({"topFaces": null})).unwrap()["topFaces"], 3);
+    // and refused, as `faces.matching` refuses it, when it is no count from 1 to 8
+    for bad in [json!(0), json!(9), json!(-1), json!(2.5), json!("3")] {
+        for cmd in ["faces.suggest", "faces.evaluate"] {
+            assert!(s.execute(cmd, &json!({"ids": [b.0], "topFaces": bad})).is_err(), "{cmd} {bad}");
+        }
     }
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -370,6 +444,24 @@ fn without_a_chosen_model_recognition_says_so() {
         assert!(e.contains("no recognition model is chosen"), "{cmd}: {e}");
     }
     let _: Value = json!(null);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn an_unloaded_recogniser_runs_on_no_device() {
+    let d = temp("unloaded-recogniser");
+    let (mut s, id) = setup(&d, 64);
+    let loaded = |s: &mut Session| {
+        s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+        let on = s.execute("faces.gpu", &json!({})).unwrap()["recognition"].clone();
+        assert!(on["device"].is_null() && on["why"].is_string(), "on the CPU, and why: {on}");
+    };
+    loaded(&mut s);
+    s.execute("faces.models.select", &json!({"id": null})).unwrap();
+    assert_eq!(s.execute("faces.gpu", &json!({})).unwrap()["recognition"], Value::Null);
+    s.execute("faces.models.select", &json!({"id": id})).unwrap();
+    assert_eq!(s.execute("faces.gpu", &json!({})).unwrap()["recognition"], Value::Null, "chosen, but not loaded yet");
+    loaded(&mut s);
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -812,6 +904,39 @@ fn unnamed_faces_come_with_look_alikes_together_and_the_name_the_named_ones_sugg
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Every face `faces.unnamed` can list (beyond the old 1,500 ordering cap) is placed in look-alike order and gets
+/// name suggestions (#6812).
+#[test]
+fn unnamed_faces_past_1500_are_ordered_and_suggested() {
+    let d = temp("unnamed-past-1500");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (a, b) = two_photos(&s);
+    let ann = unit64(&[(0, 1.0)]);
+    let other = unit64(&[(1, 1.0)]);
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann"))]);
+    s.faces.index.insert(a.0, &region(0.1, None).rect, ann.clone());
+    // 1,501 embedded unnamed faces on `b`: face 0 and the 1,501st both match Ann, while 1..1,500 match nobody.
+    let count = 1501_usize;
+    let mut regions = Vec::with_capacity(count);
+    for i in 0..count {
+        let r = region(i as f64 * 0.0005, None);
+        let emb = if i == 0 || i == count - 1 { ann.clone() } else { other.clone() };
+        s.faces.index.insert(b.0, &r.rect, emb);
+        regions.push(r);
+    }
+    set_regions(&mut s, b, regions);
+    let r = s.execute("faces.unnamed", &json!({"limit": 3000})).unwrap();
+    assert_eq!((r["total"].clone(), r["ordered"].clone(), r["ready"].clone()), (json!(count), json!(true), json!(true)), "{r}");
+    let faces = r["faces"].as_array().unwrap();
+    assert_eq!(faces.len(), count);
+    let pos = |index: usize| faces.iter().position(|f| f["photo"] == b.0 && f["index"] == index).unwrap();
+    assert_eq!(pos(0).abs_diff(pos(count - 1)), 1, "the 1,501st face should sit beside its look-alike");
+    let last = &faces[pos(count - 1)];
+    assert_eq!(last["suggestion"]["name"], "Ann", "{last}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// `scope: "view"` lists the unnamed faces of the photos the view shows (here an album, the person filter aside), as
 /// the People view does (#2516); without it every unnamed face in the library. Recently Deleted shows photos out of
 /// the library, so there it is the library's faces. An unknown scope is an error.
@@ -969,6 +1094,29 @@ fn the_pump_goes_on_saying_how_the_order_of_the_unnamed_faces_is_doing_while_the
         assert!(std::time::Instant::now() < deadline, "the order never finished: {v}");
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn an_older_order_does_not_offer_a_name_only_a_pet_region_has() {
+    let d = temp("unnamed-pet");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (a, b) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann"))]);
+    set_regions(&mut s, b, vec![region(0.1, None)]);
+    s.faces.index.insert(a.0, &region(0.1, None).rect, unit64(&[(0, 1.0)]));
+    s.faces.index.insert(b.0, &region(0.1, None).rect, unit64(&[(0, 0.97), (2, 0.2)]));
+    let offered = |r: &Value| r["faces"][0]["suggestion"]["name"].as_str().map(str::to_string);
+    let before = s.execute("faces.unnamed", &json!({})).unwrap();
+    assert_eq!(offered(&before).as_deref(), Some("Ann"), "{before}");
+
+    s.faces.arrange.fail_next = true;
+    let mut pet = region(0.6, Some("Ann"));
+    pet.kind = RegionKind::Pet;
+    set_regions(&mut s, a, vec![region(0.1, Some("Anna")), pet]);
+    let failed = s.execute("faces.unnamed", &json!({})).unwrap();
+    assert_eq!(offered(&failed), None, "no face is named Ann any more: {failed}");
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -1155,7 +1303,7 @@ fn rename_person_covers_more_than_the_person_query_and_rejects_bad_input() {
     let regions: Vec<_> = (0..5001).map(|i| region(0.1, Some(if i == 0 { "ANN" } else { "Ann" }))).collect();
     set_regions(&mut s, a, regions);
     set_regions(&mut s, b, vec![region(0.2, Some("Ann"))]);
-    s.commit("delete", Op::SetDeleted { id: b, deleted: true }).unwrap();
+    s.commit("delete", Op::SetDeleted { id: b, deleted: true, deleted_at: None }).unwrap();
     let listed = s.execute("faces.person", &json!({"name": "Ann"})).unwrap();
     assert_eq!((listed["total"].clone(), listed["confirmed"].as_array().unwrap().len()), (json!(5001), 5000));
     let r = s.execute("faces.renamePerson", &json!({"from": "ann", "to": "Ada"})).unwrap();
@@ -1219,4 +1367,102 @@ fn converting_to_dng_keeps_the_faces() {
         }
         let _ = std::fs::remove_dir_all(&d);
     }
+}
+
+/// A face that looks like a person but even more like someone else already named (two people who look alike) is not offered
+/// on that person's page: it is offered on the other one's. A face about as much like both is offered to neither.
+#[test]
+fn a_face_that_looks_more_like_someone_else_is_offered_to_them_only() {
+    let d = temp("elsewhere");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (a, b) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, Some("Paul")), region(0.5, Some("Paul Jr"))]);
+    set_regions(&mut s, b, vec![region(0.1, None), region(0.5, None)]);
+    let unit = |parts: &[(usize, f32)]| {
+        let mut v = vec![0.0f32; 64];
+        for (i, x) in parts {
+            v[*i] = *x;
+        }
+        let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        v.iter().map(|x| x / n).collect::<Vec<f32>>()
+    };
+    // Paul and Paul Jr look alike; the first unnamed face is Paul Jr's, the second Paul's
+    let (paul, junior) = (unit(&[(0, 1.0), (1, 0.6)]), unit(&[(0, 0.6), (1, 1.0)]));
+    let (like_junior, like_paul) = (unit(&[(0, 0.55), (1, 1.0)]), unit(&[(0, 1.0), (1, 0.55)]));
+    for (id, x, v) in [(a, 0.1, paul), (a, 0.5, junior), (b, 0.1, like_junior), (b, 0.5, like_paul)] {
+        s.faces.index.insert(id.0, &region(x, None).rect, v);
+    }
+    let more = |s: &mut Session, name: &str| -> Vec<u64> {
+        let r = s.execute("faces.person", &json!({"name": name})).unwrap();
+        r["more"].as_array().unwrap().iter().map(|f| f["index"].as_u64().unwrap()).collect()
+    };
+    assert_eq!(more(&mut s, "Paul"), vec![1], "Paul Jr's face, alike enough to pass the bar, is not offered to Paul");
+    assert_eq!(more(&mut s, "Paul Jr"), vec![0]);
+    // a poor face, about as much like both, is offered to neither (it would fill both pages)
+    set_regions(&mut s, b, vec![region(0.1, None), region(0.5, None), region(0.7, None)]);
+    s.faces.index.insert(b.0, &region(0.7, None).rect, unit(&[(0, 1.0), (1, 0.97)]));
+    assert_eq!(more(&mut s, "Paul"), vec![1]);
+    assert_eq!(more(&mut s, "Paul Jr"), vec![0]);
+    // someone else is judged like anyone, by the mean of their closest faces: Zed has one face even more like this one
+    // than Paul's and one nothing like it, so the face is still Paul's (judged by Zed's best face alone, it would be Zed's)
+    let near = unit(&[(0, 1.0), (1, 0.6), (2, 0.3)]);
+    let (zed_close, zed_far) = (unit(&[(0, 1.0), (1, 0.6), (2, 0.35)]), unit(&[(3, 1.0)]));
+    set_regions(&mut s, a, vec![region(0.1, Some("Paul")), region(0.5, Some("Paul Jr")), region(0.7, Some("Zed")), region(0.75, Some("Zed"))]);
+    set_regions(&mut s, b, vec![region(0.1, None), region(0.5, None), region(0.7, None), region(0.3, None)]);
+    for (id, x, v) in [(a, 0.7, zed_close), (a, 0.75, zed_far), (b, 0.3, near)] {
+        s.faces.index.insert(id.0, &region(x, None).rect, v);
+    }
+    assert_eq!(more(&mut s, "Paul"), vec![1, 3], "Zed's mean is far below Paul's score");
+    // with one face per match, Zed is judged by that close face alone, and both faces like Paul's look more like Zed's
+    s.execute("faces.matching", &json!({"topFaces": 1})).unwrap();
+    assert_eq!(more(&mut s, "Paul"), Vec::<u64>::new(), "the count chosen in Settings judges someone else too");
+    s.execute("faces.matching", &json!({"topFaces": null})).unwrap();
+    assert_eq!(more(&mut s, "Paul"), vec![1, 3]);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// With Ignore a person's odd faces on, a face of a person far from their average face (from behind, someone else named
+/// by mistake) does not bring its look-alikes onto their page: every back of a head looks like every other.
+#[test]
+fn a_persons_odd_face_brings_no_look_alikes() {
+    let d = temp("odd");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (a, b) = two_photos(&s);
+    let named = |x: f64| region(x, Some("Ann"));
+    set_regions(&mut s, a, vec![named(0.0), named(0.2), named(0.4), named(0.6), named(0.7)]);
+    set_regions(&mut s, b, vec![region(0.1, None), region(0.5, None)]);
+    let unit = |parts: &[(usize, f32)]| {
+        let mut v = vec![0.0f32; 64];
+        for (i, x) in parts {
+            v[*i] = *x;
+        }
+        let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        v.iter().map(|x| x / n).collect::<Vec<f32>>()
+    };
+    // four faces of Ann, one from behind; and two unnamed faces: another one of her, and another back of a head
+    for (id, x, v) in [
+        (a, 0.0, unit(&[(0, 1.0)])),
+        (a, 0.2, unit(&[(0, 1.0), (1, 0.1)])),
+        (a, 0.4, unit(&[(0, 1.0), (2, 0.1)])),
+        (a, 0.6, unit(&[(5, 1.0)])),
+        (a, 0.7, unit(&[(0, 1.0), (4, 0.1)])),
+        (b, 0.1, unit(&[(0, 1.0), (3, 0.2)])),
+        (b, 0.5, unit(&[(5, 1.0), (6, 0.1)])),
+    ] {
+        s.faces.index.insert(id.0, &region(x, None).rect, v);
+    }
+    let more = |s: &mut Session| -> Vec<u64> {
+        let r = s.execute("faces.person", &json!({"name": "Ann"})).unwrap();
+        r["more"].as_array().unwrap().iter().map(|f| f["index"].as_u64().unwrap()).collect()
+    };
+    // off by default: every face of hers counts, the back of a head too
+    assert_eq!(more(&mut s), vec![0, 1]);
+    // Settings ▸ Faces ▸ Ignore a person's odd faces
+    assert_eq!(s.execute("faces.matching", &json!({"skipOdd": true})).unwrap()["skipOdd"], true);
+    assert_eq!(more(&mut s), vec![0], "her face, not the other back of a head");
+    assert_eq!(s.execute("faces.matching", &json!({"skipOdd": false})).unwrap()["skipOdd"], false);
+    assert_eq!(more(&mut s), vec![0, 1]);
+    let _ = std::fs::remove_dir_all(&d);
 }

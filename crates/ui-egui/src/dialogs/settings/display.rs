@@ -58,7 +58,7 @@ fn monitor_profile_sdk(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         }
     });
     if let Some(e) = &app.display_error {
-        ui.label(RichText::new(e).font(Tokens::role(ui, TypeRole::Caption)).color(t.reject));
+        ui.label(RichText::new(e).font(Tokens::role(ui, TypeRole::Caption)).color(t.error));
     }
     if let Some(d) = &current {
         let info = d.describe();
@@ -323,8 +323,8 @@ pub(super) fn duration_slider(
 // ---------------------------------------------------------------------------- Display profile
 
 /// `app.displayProfile {path?: string | null}`: show previews through this monitor ICC profile
-/// (`""` or `null`: none, the profile of the screen showing the window where the host knows it
-/// (macOS), else the display is treated as sRGB) and keep it as the setting; no `path`: report
+/// (`""` or `null`: none, the profile of the screen showing the window where the host knows it,
+/// else the display is treated as sRGB) and keep it as the setting; no `path`: report
 /// only. A file that can't be used is an error and changes nothing. Returns the profile in use:
 /// `{path, description, kind (matrix|lut), primaries {red, green, blue: [x, y]}}`, with
 /// `path: null, screen: true` for the screen's profile.
@@ -332,7 +332,8 @@ pub fn display_profile(app: &mut LightcraftApp, p: &Value) -> Result<Value, Stri
     let path = match p.get("path") {
         None => None,
         Some(Value::Null) => Some(String::new()),
-        Some(Value::String(s)) => Some(s.trim().to_string()),
+        Some(Value::String(s)) if s.trim().is_empty() => Some(String::new()),
+        Some(Value::String(s)) => Some(s.clone()),
         Some(_) => return Err("app.displayProfile: path must be a string or null".into()),
     };
     if let Some(path) = path {
@@ -343,9 +344,7 @@ pub fn display_profile(app: &mut LightcraftApp, p: &Value) -> Result<Value, Stri
         app.display_error = None;
         app.screen_profile = None;
         app.screen_profile_read = None;
-        if app.ui.settings.display_profile.is_empty() {
-            app.apply_screen_profile();
-        }
+        app.apply_screen_profile();
     }
     Ok(match app.renderer.display() {
         Some(d) if d.path == crate::SCREEN_PROFILE => {

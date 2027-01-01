@@ -65,6 +65,7 @@ fn zoom_shortcuts_zoom_the_photo_and_leave_the_interface_scale_alone() {
 #[test]
 fn ctrl_wheel_over_the_photo_zooms_it_in_the_edit_view() {
     let mut h = edit_view();
+    h.app.run("view.clickZoom", json!({"ratio": "lastUsed"})).unwrap();
     let img = h.app.image_rect.unwrap();
     let canvas = h.app.canvas_rect.unwrap();
     assert!(canvas.contains(img.center()), "{img:?} outside {canvas:?}");
@@ -77,6 +78,7 @@ fn ctrl_wheel_over_the_photo_zooms_it_in_the_edit_view() {
     }
     assert!(matches!(h.app.ui.zoom, Zoom::Percent(p) if p > 0.0), "Ctrl+wheel did not zoom: {:?}", h.app.ui.zoom);
     assert!(h.app.image_rect.unwrap().width() > img.width(), "the photo did not grow");
+    let manual = h.app.ui.zoom;
     // a plain wheel over the photo pans (or does nothing at Fit): never zooms further
     let zoomed = h.app.image_rect.unwrap();
     let r = h.request("ui.scroll", json!({"dy": 120.0}), T);
@@ -85,6 +87,241 @@ fn ctrl_wheel_over_the_photo_zooms_it_in_the_edit_view() {
         h.step();
     }
     assert!((h.app.image_rect.unwrap().width() - zoomed.width()).abs() < 0.01, "a plain wheel changed the zoom");
+    h.app.run("view.zoomFit", json!({})).unwrap();
+    press(&mut h, "z", false, false);
+    assert_eq!(h.app.ui.zoom, manual, "restore the percentage reached by the wheel");
+}
+
+fn click_photo(h: &mut Headless) {
+    let r = h.request("ui.clickWidget", json!({"id": "canvas:image"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+}
+
+fn choose_zoom_row(h: &mut Headless, dropdown: &str, label: &str) {
+    let r = h.request("ui.clickWidget", json!({"id": dropdown}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).unwrap();
+    let bounds =
+        tree.update().nodes.iter().find(|(_, n)| n.label() == Some(label)).unwrap_or_else(|| panic!("no row named {label}")).1.bounds().unwrap();
+    let r = h.request("ui.click", json!({"x": (bounds.x0 + bounds.x1) / 2.0, "y": (bounds.y0 + bounds.y1) / 2.0}), T);
+    assert_eq!(r["ok"], true, "{r}");
+}
+
+#[test]
+fn last_used_click_restores_manual_percentages_even_when_the_photo_fits() {
+    let mut h = edit_view();
+    h.view.ctx.enable_accesskit();
+    choose_zoom_row(&mut h, "dropdown:clickZoom", "Last Used");
+    assert!(h.app.run("view.clickZoom", json!({"ratio": 2.001})).is_err());
+    assert_eq!(h.request("ui.set", json!({"clickZoom": 0}), T)["ok"], false);
+    assert_eq!(h.app.run("view.clickZoom", json!({})).unwrap()["ratio"], "lastUsed");
+    assert_eq!(h.app.run("view.clickZoom", json!({"ratio": null})).unwrap()["ratio"], "lastUsed");
+    click_photo(&mut h);
+    assert_eq!(h.app.ui.zoom, Zoom::Percent(100.0));
+    click_photo(&mut h);
+    assert_eq!(h.app.ui.zoom, Zoom::Fit);
+
+    choose_zoom_row(&mut h, "dropdown:zoom", "50%");
+    assert_eq!(h.app.ui.zoom, Zoom::Percent(50.0));
+    click_photo(&mut h);
+    assert_eq!(h.app.ui.zoom, Zoom::Fit);
+    click_photo(&mut h);
+    assert_eq!(h.app.ui.zoom, Zoom::Percent(50.0));
+    key(&mut h, "-");
+    assert_eq!(h.app.ui.zoom, Zoom::Percent(25.0));
+    key(&mut h, "-");
+    assert_eq!(h.app.ui.zoom, Zoom::Fit);
+    click_photo(&mut h);
+    assert_eq!(h.app.ui.zoom, Zoom::Percent(25.0));
+    key(&mut h, "=");
+    key(&mut h, "0");
+    click_photo(&mut h);
+    assert_eq!(h.app.ui.zoom, Zoom::Percent(50.0));
+
+    // At this explicit magnification the entire demo photo is smaller than the canvas.
+    let small = 5.375;
+    h.app.run("view.navigate", json!({"zoom": {"percent": small}})).unwrap();
+    h.step();
+    assert!(h.app.canvas_rect.unwrap().contains_rect(h.app.image_rect.unwrap()));
+    click_photo(&mut h);
+    assert_eq!(h.app.ui.zoom, Zoom::Fit);
+    let photo = h.app.session.active();
+    press(&mut h, "right", false, false);
+    assert_ne!(h.app.session.active(), photo);
+    click_photo(&mut h);
+    assert_eq!(h.app.ui.zoom, Zoom::Percent(small));
+}
+
+#[test]
+fn last_used_keeps_a_zoom_out_that_stops_above_fit() {
+    let mut h = edit_view();
+    h.app.run("view.clickZoom", json!({"ratio": "lastUsed"})).unwrap();
+    h.app.run("view.zoom100", json!({})).unwrap();
+    h.request("ui.hoverWidget", json!({"id": "canvas:image"}), T);
+    for factor in [0.8, 0.75] {
+        h.request("ui.zoom", json!({"factor": factor}), T);
+    }
+    let stopped = h.app.ui.zoom;
+    assert!(matches!(stopped, Zoom::Percent(p) if p < 80.0));
+    // Let this pinch finish before the next one goes in the same direction.
+    h.time += 1.0;
+    h.request("ui.zoom", json!({"factor": 0.000001}), T);
+    assert_eq!(h.app.ui.zoom, Zoom::Fit);
+    click_photo(&mut h);
+    assert_eq!(h.app.ui.zoom, stopped);
+}
+
+#[test]
+fn last_used_zoom_survives_a_paused_trackpad_pinch_without_touch_ids() {
+    let mut h = edit_view();
+    h.app.run("view.clickZoom", json!({"ratio": "lastUsed"})).unwrap();
+    h.app.run("view.navigate", json!({"zoom": {"percent": 67.0}})).unwrap();
+    h.request("ui.hoverWidget", json!({"id": "canvas:image"}), T);
+    let original = h.app.ui.zoom;
+    h.events.push(egui::Event::Zoom(0.75));
+    h.step();
+    assert!(matches!(h.app.ui.zoom, Zoom::Percent(p) if (p - 50.0).abs() < 1.0));
+    h.time += 0.3;
+    h.step();
+    h.events.push(egui::Event::Zoom(0.2));
+    h.step();
+    assert_eq!(h.app.ui.zoom, Zoom::Fit);
+    press(&mut h, "z", false, false);
+    assert_eq!(h.app.ui.zoom, original);
+}
+
+#[test]
+fn last_used_zoom_survives_regripping_the_mouse_wheel() {
+    let mut h = edit_view();
+    h.app.run("view.clickZoom", json!({"ratio": "lastUsed"})).unwrap();
+    h.app.run("view.navigate", json!({"zoom": {"percent": 67.0}})).unwrap();
+    h.request("ui.hoverWidget", json!({"id": "canvas:image"}), T);
+    let original = h.app.ui.zoom;
+    let r = h.request("ui.scroll", json!({"dy": -1.0, "unit": "line"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    // Let the smoothed notch run out, so the pause is measured from about its last zoom frame.
+    let mut still = 0;
+    for _ in 0..60 {
+        let before = h.app.ui.zoom;
+        h.step();
+        still = if h.app.ui.zoom == before { still + 1 } else { 0 };
+        if still == 3 {
+            break;
+        }
+    }
+    assert!(matches!(h.app.ui.zoom, Zoom::Percent(p) if p < 67.0), "{:?}", h.app.ui.zoom);
+    h.time += 0.4;
+    let r = h.request("ui.scroll", json!({"dy": -30.0, "unit": "line"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    for _ in 0..60 {
+        h.step();
+    }
+    assert_eq!(h.app.ui.zoom, Zoom::Fit);
+    press(&mut h, "z", false, false);
+    assert_eq!(h.app.ui.zoom, original);
+}
+
+#[test]
+fn last_used_zoom_survives_scroll_momentum_reaching_fit() {
+    use egui::MouseWheelSource::{Momentum, Trackpad};
+    use egui::TouchPhase::{End, Move, Start};
+
+    let mut h = edit_view();
+    h.app.run("view.clickZoom", json!({"ratio": "lastUsed"})).unwrap();
+    h.app.run("view.navigate", json!({"zoom": {"percent": 67.0}})).unwrap();
+    h.request("ui.hoverWidget", json!({"id": "canvas:image"}), T);
+    let original = h.app.ui.zoom;
+    let scroll = |dy, phase, source| egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, dy),
+        phase,
+        source,
+        modifiers: egui::Modifiers::COMMAND,
+    };
+    for (dy, phase) in [(0.0, Start), (-80.0, Move), (0.0, End)] {
+        h.events.push(scroll(dy, phase, Trackpad));
+        h.step();
+    }
+    assert!(matches!(h.app.ui.zoom, Zoom::Percent(p) if p < 67.0), "{:?}", h.app.ui.zoom);
+    // The momentum's first two events can arrive in the same frame.
+    h.events.extend([scroll(0.0, Start, Momentum), scroll(-1000.0, Move, Momentum)]);
+    h.step();
+    assert_eq!(h.app.ui.zoom, Zoom::Fit);
+    press(&mut h, "z", false, false);
+    assert_eq!(h.app.ui.zoom, original);
+}
+
+#[test]
+fn last_used_tracks_finger_lifts_even_when_a_touch_pinch_pauses() {
+    use egui::TouchPhase::{End, Move, Start};
+
+    let mut h = edit_view();
+    h.app.run("view.clickZoom", json!({"ratio": "lastUsed"})).unwrap();
+    h.app.run("view.zoom100", json!({})).unwrap();
+    h.request("ui.hoverWidget", json!({"id": "canvas:image"}), T);
+    let center = h.app.canvas_rect.unwrap().center();
+    let touch = |h: &mut Headless, phase, radius: f32| {
+        for (id, x) in [(1, -radius), (2, radius)] {
+            h.events.push(egui::Event::Touch {
+                device_id: egui::TouchDeviceId(1),
+                id: egui::TouchId(id),
+                phase,
+                pos: center + egui::vec2(x, 0.0),
+                force: None,
+            });
+        }
+        h.step();
+    };
+    touch(&mut h, Start, 100.0);
+    touch(&mut h, Move, 70.0);
+    touch(&mut h, End, 70.0);
+    let stopped = h.app.ui.zoom;
+    assert!(matches!(stopped, Zoom::Percent(p) if p < 100.0));
+    touch(&mut h, Start, 100.0);
+    touch(&mut h, Move, 50.0);
+    assert_ne!(h.app.ui.zoom, stopped);
+    h.time += 1.0;
+    touch(&mut h, Move, 5.0);
+    touch(&mut h, End, 5.0);
+    assert_eq!(h.app.ui.zoom, Zoom::Fit);
+    press(&mut h, "z", false, false);
+    assert_eq!(h.app.ui.zoom, stopped);
+}
+
+#[test]
+fn last_used_restores_the_pinch_level_after_pinching_back_to_fit() {
+    let mut h = edit_view();
+    h.app.run("view.navigate", json!({"zoom": {"percent": 50.0}})).unwrap();
+    let r = h.request("ui.hoverWidget", json!({"id": "canvas:image"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.request("ui.zoom", json!({"factor": 1.3375}), T);
+    let pinched = h.app.ui.zoom;
+    assert!(matches!(pinched, Zoom::Percent(p) if p > 66.0 && p < 67.0), "{pinched:?}");
+    // One pinch back to Fit passes through roughly 50% and 35% on separate frames.
+    for (factor, expected) in [(0.75, 50.0), (0.7, 35.0)] {
+        h.request("ui.zoom", json!({"factor": factor}), T);
+        assert!(matches!(h.app.ui.zoom, Zoom::Percent(p) if (p - expected).abs() < 1.0), "{:?}", h.app.ui.zoom);
+    }
+    h.request("ui.zoom", json!({"factor": 0.2}), T);
+    assert_eq!(h.app.ui.zoom, Zoom::Fit);
+
+    // A fixed click and the frames that animate it must leave the manual percentage available.
+    h.app.run("view.clickZoom", json!({"ratio": 2})).unwrap();
+    click_photo(&mut h);
+    assert_eq!(h.app.ui.zoom, Zoom::Percent(200.0));
+    h.app.run("view.navigate", json!({"pan": [0.6, 0.4]})).unwrap();
+    h.request("ui.resize", json!({"width": 1200, "height": 800}), T);
+    click_photo(&mut h);
+    assert_eq!(h.app.ui.zoom, Zoom::Fit);
+    h.app.run("view.clickZoom", json!({"ratio": "lastUsed"})).unwrap();
+    click_photo(&mut h);
+    assert_eq!(h.app.ui.zoom, pinched, "click");
+    for k in ["z", "Space"] {
+        h.app.run("view.zoomFit", json!({})).unwrap();
+        press(&mut h, k, false, false);
+        assert_eq!(h.app.ui.zoom, pinched, "{k}");
+    }
 }
 
 fn grid_view(view: crate::state::ViewMode) -> Headless {

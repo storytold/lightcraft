@@ -27,6 +27,7 @@ const MODULES: &[Module] = &[
         ],
         entries: &["main"],
     },
+    Module { src: include_str!("wgsl/pack_u16.wgsl"), bindings: &[("marked", false, "u32"), ("dst", true, "u32")], entries: &["pack_u16"] },
     Module {
         src: include_str!("wgsl/blur.wgsl"),
         bindings: &[("src", false, "f32"), ("dst", true, "f32")],
@@ -61,6 +62,10 @@ const MODULES: &[Module] = &[
             "clamp_rgb_k",
             "nr_lum",
             "chroma_k",
+            "lum_pos_k",
+            "chroma_weigh_k",
+            "chroma_weight_k",
+            "chroma_unweigh_k",
             "nr_col",
             "subsample",
             "redeye_k",
@@ -103,6 +108,11 @@ const MODULES: &[Module] = &[
     },
     Module { src: include_str!("wgsl/hist.wgsl"), bindings: &[("px", false, "u32"), ("bins", true, "atomic<u32>")], entries: &["histogram"] },
     Module {
+        src: concat!(include_str!("wgsl/hist.wgsl"), include_str!("wgsl/profile_hist.wgsl")),
+        bindings: &[("px", false, "u32"), ("bins", true, "atomic<u32>"), ("srgb", false, "f32")],
+        entries: &["profile_histogram"],
+    },
+    Module {
         src: include_str!("wgsl/mask.wgsl"),
         bindings: &[("img", false, "f32"), ("log_l", false, "f32"), ("aux", false, "f32"), ("c", true, "f32"), ("alpha", true, "f32")],
         entries: &["shape", "shape_pressure", "combine", "finalize"],
@@ -111,6 +121,11 @@ const MODULES: &[Module] = &[
         src: include_str!("wgsl/present.wgsl"),
         bindings: &[("px", false, "u32"), ("dst", true, "u32"), ("count", true, "atomic<u32>")],
         entries: &["unwritten", "pad_rows"],
+    },
+    Module {
+        src: include_str!("wgsl/correct_rows.wgsl"),
+        bindings: &[("px", false, "u32"), ("dst", true, "u32"), ("curves", false, "u32")],
+        entries: &["correct_rows"],
     },
     Module {
         src: concat!(include_str!("wgsl/grid.wgsl"), include_str!("wgsl/geom.wgsl")),
@@ -138,10 +153,12 @@ fn push_scopes(device: &wgpu::Device) -> [wgpu::ErrorScopeGuard; 2] {
     [device.push_error_scope(wgpu::ErrorFilter::Validation), device.push_error_scope(wgpu::ErrorFilter::Internal)]
 }
 
-/// The error the scopes caught, if any (popped innermost first).
-fn pop_scopes(scopes: [wgpu::ErrorScopeGuard; 2]) -> Option<String> {
+/// The error the scopes caught, if any (popped innermost first). In a browser the answers come later.
+async fn pop_scopes(scopes: [wgpu::ErrorScopeGuard; 2]) -> Option<String> {
     let [validation, internal] = scopes;
-    let (internal, validation) = (pollster::block_on(internal.pop()), pollster::block_on(validation.pop()));
+    // (both popped before the first is waited for)
+    let (internal, validation) = (internal.pop(), validation.pop());
+    let (internal, validation) = (internal.await, validation.await);
     internal.or(validation).map(|e| e.to_string())
 }
 
@@ -155,24 +172,8 @@ fn pop_scopes(scopes: [wgpu::ErrorScopeGuard; 2]) -> Option<String> {
 /// threads. This thread works too: every kernel is built even when no thread can be started.
 fn build_kernels(device: &wgpu::Device) -> Result<HashMap<&'static str, Kernel>, String> {
     let scopes = push_scopes(device);
-    let consts = constants();
-    let prepared: Vec<Prepared> = MODULES
-        .iter()
-        .map(|m| {
-            let src = module_source(m, &consts);
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(src.into()) });
-            let mut entries = vec![storage_entry(0, true)];
-            entries.extend(m.bindings.iter().enumerate().map(|(i, (_, w, _))| storage_entry(i as u32 + 1, !w)));
-            let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &entries });
-            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: None,
-                bind_group_layouts: &[Some(&layout)],
-                immediate_size: 0,
-            });
-            Prepared { module, layout, pipeline_layout, nbuf: m.bindings.len() }
-        })
-        .collect();
-    if let Some(e) = pop_scopes(scopes) {
+    let prepared = prepare_modules(device);
+    if let Some(e) = pollster::block_on(pop_scopes(scopes)) {
         return Err(e);
     }
     let jobs: Vec<(&Prepared, &'static str)> = MODULES.iter().zip(&prepared).flat_map(|(m, p)| m.entries.iter().map(move |e| (p, *e))).collect();
@@ -198,6 +199,43 @@ fn build_kernels(device: &wgpu::Device) -> Result<HashMap<&'static str, Kernel>,
     Ok(built.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner))
 }
 
+/// Every module's shader and layouts.
+fn prepare_modules(device: &wgpu::Device) -> Vec<Prepared> {
+    let consts = constants();
+    MODULES
+        .iter()
+        .map(|m| {
+            let src = module_source(m, &consts);
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(src.into()) });
+            let mut entries = vec![storage_entry(0, true)];
+            entries.extend(m.bindings.iter().enumerate().map(|(i, (_, w, _))| storage_entry(i as u32 + 1, !w)));
+            let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &entries });
+            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: None,
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
+            });
+            Prepared { module, layout, pipeline_layout, nbuf: m.bindings.len() }
+        })
+        .collect()
+}
+
+fn build_kernel(device: &wgpu::Device, p: &Prepared, entry: &'static str) -> Kernel {
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(entry),
+        layout: Some(&p.pipeline_layout),
+        module: &p.module,
+        entry_point: Some(entry),
+        // The kernels using workgroup memory write every workgroup element they
+        // read before the barrier, so wgpu's default zeroing is not needed. On DX12 it is
+        // written out as one assignment per element, which made FXC take about 87 s over
+        // these kernels at every start of a release build.
+        compilation_options: wgpu::PipelineCompilationOptions { zero_initialize_workgroup_memory: false, ..Default::default() },
+        cache: None,
+    });
+    Kernel { pipeline, layout: p.layout.clone(), nbuf: p.nbuf }
+}
+
 /// One worker of [`build_kernels`]: build kernels until none is left; the first error its scopes caught.
 fn build_jobs(
     device: &wgpu::Device,
@@ -207,22 +245,10 @@ fn build_jobs(
 ) -> Option<String> {
     let scopes = push_scopes(device);
     while let Some(&(p, entry)) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some(entry),
-            layout: Some(&p.pipeline_layout),
-            module: &p.module,
-            entry_point: Some(entry),
-            // The median, transpose and Lens Blur kernels write every workgroup element they
-            // read before the barrier, so wgpu's default zeroing is not needed. On DX12 it is
-            // written out as one assignment per element, which made FXC take about 87 s over
-            // these kernels at every start of a release build.
-            compilation_options: wgpu::PipelineCompilationOptions { zero_initialize_workgroup_memory: false, ..Default::default() },
-            cache: None,
-        });
-        let kernel = Kernel { pipeline, layout: p.layout.clone(), nbuf: p.nbuf };
+        let kernel = build_kernel(device, p, entry);
         built.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(entry, kernel);
     }
-    pop_scopes(scopes)
+    pollster::block_on(pop_scopes(scopes))
 }
 
 /// A device buffer of `len` 32-bit values.
@@ -359,6 +385,8 @@ pub(crate) fn stops_renderer(window: bool, error: &str) -> bool {
 thread_local! {
     /// Polls on this thread panic as wgpu's do once a Vulkan or DX12 device is lost (#1858).
     static SIMULATED_LOST_POLL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Waits on this thread time out as wgpu's do while the GPU is still busy.
+    static SIMULATED_SLOW_GPU: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 thread_local! {
@@ -416,6 +444,8 @@ pub struct Gpu {
     dummy: wgpu::Buffer,
     /// Recycled buffers (see [`Buf`]).
     free: std::sync::Mutex<Vec<Tracked>>,
+    /// Submissions whose render stopped waiting for them (see [`Gpu::behind`]).
+    late: std::sync::Mutex<Vec<wgpu::SubmissionIndex>>,
     /// Largest storage buffer the device accepts (bytes).
     pub max_buffer: u64,
     /// The crystal grain tables of the last grain pattern, resident: a render (each Amount step
@@ -476,6 +506,21 @@ fn constants() -> String {
     use lightcraft_pipeline::masks::{AUTO_TOL_CHROMA, AUTO_TOL_EV};
     s += &format!("const AUTO_TOL_EV: f32 = {AUTO_TOL_EV:?};\nconst AUTO_TOL_CHROMA: f32 = {AUTO_TOL_CHROMA:?};\n");
     s += &format!("const SHADOW_TINT_K: f32 = {:?};\n", lightcraft_pipeline::colorops::SHADOW_TINT);
+    {
+        use lightcraft_pipeline::haze;
+        for (name, value) in [
+            ("HZ_G_MAX", haze::G_MAX),
+            ("HZ_OMEGA", haze::OMEGA),
+            ("HZ_T_FLOOR", haze::T_FLOOR),
+            ("HZ_SKY_K", haze::SKY_K),
+            ("HZ_CHROMA_KEEP", haze::CHROMA_KEEP),
+            ("HZ_VEIL", haze::VEIL),
+            ("HZ_VEIL_LIMIT", haze::VEIL_LIMIT),
+        ] {
+            s += &format!("const {name}: f32 = {value:?};\n");
+        }
+        s += &format!("const HZ_COMP_N: u32 = {}u;\n", haze::COMP_N);
+    }
     s += &format!("const GAMUT_WARN: f32 = {:?};\n", lightcraft_pipeline::finish::GAMUT_WARN);
     s += &format!("const NCAND: u32 = {}u;\n", lightcraft_pipeline::spots::candidates(1.0).len());
     use lightcraft_pipeline::output::{PROOF_DEST_WARNING, PROOF_DISPLAY_WARNING};
@@ -491,6 +536,8 @@ fn constants() -> String {
         TORI[0], TORI[1], TILE_PER_LONG as f32
     );
     s += &format!("const DEEP_WRITTEN: u32 = {}u;\n", crate::params::DEEP_WRITTEN);
+    s += &format!("const U16_PACK_PIXELS: u32 = {}u;\n", crate::render::U16_PACK_PIXELS);
+    s += &format!("const DEEP_U16: u32 = {}u;\n", crate::params::DEEP_U16);
     for (name, idx) in crate::params::finish_fields() {
         s += &format!("const F_{name}: u32 = {idx}u;\n");
     }
@@ -513,10 +560,8 @@ impl Gpu {
     /// Create a device on the best available adapter (no software adapter unless
     /// `LIGHTCRAFT_GPU_ALLOW_SOFTWARE`), or why there is none.
     pub fn new(backends: wgpu::Backends) -> Result<Gpu, String> {
-        // only these drivers are loaded (`crate::backend`: never Vulkan on Windows unless asked)
-        let instance = crate::backend::compute_instance(backends);
         // the card LIGHTCRAFT_GPU_ADAPTER names, else the high-performance one
-        let adapter = crate::backend::pick_adapter(&instance, backends)?;
+        let (_instance, adapter) = crate::backend::compute_adapter(backends)?;
         let info = adapter.get_info();
         if refuse_adapter(info.device_type, software_allowed()) {
             log::info!("gpu: only a software adapter ({}), using the CPU pipeline", info.name);
@@ -525,12 +570,9 @@ impl Gpu {
         if info.device_type == wgpu::DeviceType::Cpu {
             log::info!("gpu: LIGHTCRAFT_GPU_ALLOW_SOFTWARE: using the software adapter {}", info.name);
         }
-        let mut limits = adapter.limits();
-        if limits.max_storage_buffers_per_shader_stage < 10 {
-            log::info!("gpu: {} has too few storage buffers per stage", info.name);
-            return Err(format!("{} has too few storage buffers per shader stage ({} < 10)", info.name, limits.max_storage_buffers_per_shader_stage));
-        }
-        limits = capped(limits, limits_override());
+        let limits = adapter.limits();
+        enough_bindings(&info, &limits)?;
+        let limits = capped(limits, limits_override());
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("lightcraft"),
             required_limits: limits.clone(),
@@ -555,9 +597,7 @@ impl Gpu {
     /// The renderer on an existing device: the window's (`window`, see [`crate::adopt_window_device`])
     /// or one [`Gpu::new`] created with `limits`. Builds the kernels (~0.4–2 s: not on the UI thread).
     pub fn with_device(device: wgpu::Device, queue: wgpu::Queue, info: wgpu::AdapterInfo, limits: wgpu::Limits, window: bool) -> Result<Gpu, String> {
-        if limits.max_storage_buffers_per_shader_stage < 10 {
-            return Err(format!("{} has too few storage buffers per shader stage ({} < 10)", info.name, limits.max_storage_buffers_per_shader_stage));
-        }
+        enough_bindings(&info, &limits)?;
         let started = std::time::Instant::now();
         let kernels = match build_kernels(&device) {
             Ok(kernels) => kernels,
@@ -566,7 +606,19 @@ impl Gpu {
                 return Err(format!("{}: kernels failed to build ({e})", info.name));
             }
         };
-        let build_ms = started.elapsed().as_millis();
+        Ok(Gpu::assemble(device, queue, info, limits, window, kernels, started.elapsed().as_millis()))
+    }
+
+    /// The renderer from its device and the kernels built on it.
+    fn assemble(
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        info: wgpu::AdapterInfo,
+        limits: wgpu::Limits,
+        window: bool,
+        kernels: HashMap<&'static str, Kernel>,
+        build_ms: u128,
+    ) -> Gpu {
         // Only a device the renderer keeps gets these: a window's device declined above keeps the
         // window's own handler, so a later error of the window's can't stop the renderer's device
         // (review of PR #1065).
@@ -603,7 +655,7 @@ impl Gpu {
             max_buffer >> 20,
             if window { ", the window's device" } else { "" }
         );
-        Ok(Gpu { device, queue, info, kernels, dummy, free: Default::default(), max_buffer, window, grain: Default::default() })
+        Gpu { device, queue, info, kernels, dummy, free: Default::default(), late: Default::default(), max_buffer, window, grain: Default::default() }
     }
 
     /// A buffer of `len` 32-bit values with undefined contents (a recycled one when possible).
@@ -696,7 +748,29 @@ impl Gpu {
     /// second panic while a failed render unwinds aborts the process. A lost device is not polled
     /// again; a poll that panics counts as one and stops the GPU.
     pub(crate) fn poll(&self, t: wgpu::PollType) -> Result<wgpu::PollStatus, String> {
-        poll_device(&self.device, t)
+        poll_device(&self.device, t)?.map_err(|e| e.to_string())
+    }
+
+    /// Wait up to `timeout` for a submission: `false` when the GPU is still working on it.
+    fn wait(&self, index: wgpu::SubmissionIndex, timeout: std::time::Duration) -> Result<bool, String> {
+        match poll_device(&self.device, wgpu::PollType::Wait { submission_index: Some(index), timeout: Some(timeout) })? {
+            Ok(_) => Ok(true),
+            Err(wgpu::PollError::Timeout) => Ok(false),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// Whether the GPU is still working on a render that timed out ([`FailKind::Timeout`]): the queue
+    /// is ordered, so another render would only wait behind it. Never blocks. Once the process is ending
+    /// the device is not asked again ([`crate::exit`]), and stays behind.
+    pub(crate) fn behind(&self) -> bool {
+        let mut late = self.late.lock().unwrap_or_else(|e| e.into_inner());
+        if late.is_empty() {
+            return false;
+        }
+        let Some(_work) = crate::exit::enter() else { return true };
+        late.retain(|index| matches!(self.wait(index.clone(), std::time::Duration::ZERO), Ok(false)));
+        !late.is_empty()
     }
 
     /// Upload 32-bit values.
@@ -879,11 +953,15 @@ impl Gpu {
 
     /// Submit `enc`, then read back the first `len` 32-bit values of `src`.
     ///
-    /// A failed readback (device lost, map error, timeout) or a `len` past the buffer's end fails
-    /// the render ([`FailKind::Fatal`]) and returns zeros, which the caller discards; after an
-    /// earlier failure in the same render nothing more is submitted. `T` is always a 32-bit type
-    /// at the call sites (the copy and the readback tail are defined in 32-bit words).
-    pub fn finish_and_read<T: bytemuck::Pod>(&self, mut enc: wgpu::CommandEncoder, src: &Buf, len: usize) -> Vec<T> {
+    /// A failed readback (device lost, map error) or a `len` past the buffer's end fails the render
+    /// ([`FailKind::Fatal`]) and returns zeros, which the caller discards, as does work that is not
+    /// done in time ([`FailKind::Timeout`]); after an earlier failure in the same render nothing more
+    /// is submitted. On success the returned vector contains as many `T` values as fit in the
+    /// requested words.
+    ///
+    /// Natively this blocks until the values are there, so the future is always ready; in a browser
+    /// it yields to the event loop, which is the only way the map callback can run.
+    pub async fn finish_and_read<T: bytemuck::Pod>(&self, mut enc: wgpu::CommandEncoder, src: &Buf, len: usize) -> Vec<T> {
         let zeros = || vec![<T as bytemuck::Zeroable>::zeroed(); len];
         if failed() {
             return zeros();
@@ -917,30 +995,16 @@ impl Gpu {
             return zeros();
         };
         let slice = staging.0.slice(..size);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
-        });
-        let failed = |why: String| {
-            fail(FailKind::Fatal, format!("readback failed: {why}"));
-            zeros()
-        };
-        // A lost device makes the wait fail ([`Gpu::poll`] turns wgpu's panic into the error) and
-        // the map callback never run: checking both keeps this from blocking forever (or handing
-        // back an unwritten buffer as the image). The wait is for this submission only: the queue
-        // is ordered, so it also covers earlier ones, but not later ones from other threads.
-        if let Err(e) = self.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: Some(READBACK_TIMEOUT) }) {
-            return failed(e);
-        }
-        // another thread's poll may be the one that runs the callback: allow it a moment
-        match rx.recv_timeout(std::time::Duration::from_secs(10)) {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => return failed(format!("{e}")),
-            Err(e) => return failed(format!("map callback: {e}")),
+        if let Err(f) = self.map_now(&slice, index) {
+            fail(f.kind, f.reason);
+            return zeros();
         }
         let data = match slice.get_mapped_range() {
             Ok(d) => d,
-            Err(e) => return failed(format!("{e:?}")),
+            Err(e) => {
+                fail(FailKind::Fatal, format!("readback failed: {e:?}"));
+                return zeros();
+            }
         };
         // one thread reads mapped memory slowly (~2 GB/s, so ~45 ms for a 24 MP export's pixels), and the new
         // vector's pages are first touched there too: a large copy is split over a few threads, a small one runs
@@ -961,6 +1025,38 @@ impl Gpu {
         self.pool([staging]);
         out
     }
+
+    /// Map `slice` and wait for it: the copy into it was submission `index`.
+    fn map_now(&self, slice: &wgpu::BufferSlice<'_>, index: wgpu::SubmissionIndex) -> Result<(), Failure> {
+        let failed = |why: String| Failure { kind: FailKind::Fatal, reason: format!("readback failed: {why}") };
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        // A lost device makes the wait fail ([`Gpu::poll`] turns wgpu's panic into the error) and
+        // the map callback never run: checking both keeps this from blocking forever (or handing
+        // back an unwritten buffer as the image). The wait is for this submission only: the queue
+        // is ordered, so it also covers earlier ones, but not later ones from other threads.
+        if !self.wait(index.clone(), READBACK_TIMEOUT).map_err(failed)? {
+            self.late.lock().unwrap_or_else(|e| e.into_inner()).push(index);
+            return Err(Failure { kind: FailKind::Timeout, reason: format!("the GPU was not done after {} s", READBACK_TIMEOUT.as_secs()) });
+        }
+        // another thread's poll may be the one that runs the callback: allow it a moment
+        match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+            Ok(r) => r.map_err(|e| failed(e.to_string())),
+            Err(e) => Err(failed(format!("map callback: {e}"))),
+        }
+    }
+}
+
+/// The finish kernel binds ten storage buffers (WebGPU promises eight).
+fn enough_bindings(info: &wgpu::AdapterInfo, limits: &wgpu::Limits) -> Result<(), String> {
+    let n = limits.max_storage_buffers_per_shader_stage;
+    if n >= 10 {
+        return Ok(());
+    }
+    log::info!("gpu: {} has too few storage buffers per stage", info.name);
+    Err(format!("{} has too few storage buffers per shader stage ({n} < 10)", info.name))
 }
 
 /// Chunk size of the copies into and out of mapped staging memory.
@@ -1020,7 +1116,7 @@ fn capped(mut limits: wgpu::Limits, cap: Option<(u64, u64)>) -> wgpu::Limits {
 
 /// `device.poll` that never panics: see [`Gpu::poll`]. [`read_texture`] uses it too: its device
 /// (the window's, when adopted) shares the device-lost flag.
-fn poll_device(device: &wgpu::Device, t: wgpu::PollType) -> Result<wgpu::PollStatus, String> {
+fn poll_device(device: &wgpu::Device, t: wgpu::PollType) -> Result<Result<wgpu::PollStatus, wgpu::PollError>, String> {
     if DEVICE_LOST.load(Ordering::Relaxed) {
         return Err("the device is lost".into());
     }
@@ -1029,10 +1125,14 @@ fn poll_device(device: &wgpu::Device, t: wgpu::PollType) -> Result<wgpu::PollSta
         if SIMULATED_LOST_POLL.with(std::cell::Cell::get) {
             panic!("Error in Device::poll: Validation Error\n\nCaused by:\n  Parent device is lost (simulated)");
         }
+        #[cfg(test)]
+        if SIMULATED_SLOW_GPU.with(std::cell::Cell::get) && matches!(t, wgpu::PollType::Wait { .. }) {
+            return Err(wgpu::PollError::Timeout);
+        }
         device.poll(t)
     }));
     match polled {
-        Ok(r) => r.map_err(|e| e.to_string()),
+        Ok(r) => Ok(r),
         Err(_) => {
             DEVICE_LOST.store(true, Ordering::Relaxed);
             crate::mark_broken("device lost: Device::poll failed");
@@ -1090,7 +1190,7 @@ pub(crate) fn read_texture(
     });
     // (the render path's wait: queued work ahead of the copy can take that long too)
     let wait = READBACK_TIMEOUT;
-    poll_device(device, wgpu::PollType::Wait { submission_index: None, timeout: Some(wait) })?;
+    poll_device(device, wgpu::PollType::Wait { submission_index: None, timeout: Some(wait) })?.map_err(|e| e.to_string())?;
     match rx.recv_timeout(wait) {
         Ok(Ok(())) => {}
         Ok(Err(e)) => return Err(format!("{e}")),
@@ -1135,6 +1235,8 @@ pub(crate) enum FailKind {
     OutOfMemory,
     /// The image came back entirely black: redone on the CPU in case the GPU dropped work.
     Blank,
+    /// The GPU was not done after [`READBACK_TIMEOUT`]: this render, and those until it is ([`Gpu::behind`]).
+    Timeout,
     /// Device error or loss, readback failure: the GPU is not used again.
     Fatal,
     /// The image came back with pixels the kernels never wrote (a driver that dropped work): handled
@@ -1210,12 +1312,11 @@ impl ErrorScopes {
 
     /// Pop the scopes: the most telling error captured (out of memory first — an allocation
     /// failure makes later commands invalid too — then internal, then validation).
-    pub fn pop(self) -> Option<Failure> {
+    pub async fn pop(self) -> Option<Failure> {
         let [oom, validation, internal] = self.0;
         // scopes pop in reverse order of their creation
-        let internal = pollster::block_on(internal.pop());
-        let validation = pollster::block_on(validation.pop());
-        let oom = pollster::block_on(oom.pop());
+        let (internal, validation, oom) = (internal.pop(), validation.pop(), oom.pop());
+        let (internal, validation, oom) = (internal.await, validation.await, oom.await);
         if let Some(e) = oom {
             return Some(Failure { kind: FailKind::OutOfMemory, reason: format!("out of device memory: {e}") });
         }
@@ -1431,7 +1532,8 @@ mod tests {
 
     /// Every `lut_hold` call in the finish kernel runs only under the clipping-HDR condition (`clips`): a hold under
     /// another condition (the table being on, or HDR alone), even in a branch of its own, holds colours a table that
-    /// extends its space, or an SDR render, must keep. The check itself is shown to catch such a hold.
+    /// extends its space, or an SDR render, must keep. ([`the_check_of_the_hold_catches_a_misplaced_one`] shows what the
+    /// check catches.)
     #[test]
     fn the_finish_kernel_holds_to_a_tables_space_only_for_a_table_that_clips_in_hdr() {
         let finish = super::MODULES.iter().find(|m| m.src.contains("fn lut_hold(")).unwrap();
@@ -1439,32 +1541,52 @@ mod tests {
         let (outside, calls) = holds_outside_clipping_hdr(&src);
         assert!(calls > 0, "the kernel holds a colour somewhere");
         assert_eq!(outside, 0, "`lut_hold` runs outside the clipping-HDR condition");
-        let guarded = "if (clips) {\n            held = lut_hold(e);";
-        assert!(src.contains(guarded), "the hold the check is shown against");
-        for (name, moved) in [
-            ("under the table being on", "if (pu(F_LUT) != 0u) {\n            held = lut_hold(e);"),
-            ("under HDR alone", "if (hdr) {\n            held = lut_hold(e);"),
-            ("for every pixel", "held = lut_hold(e);\n        if (clips) {"),
+    }
+
+    /// What [`holds_outside_clipping_hdr`] catches, shown on a small kernel with the finish kernel's functions and
+    /// names, so the finish kernel's own text can be laid out in any way.
+    #[test]
+    fn the_check_of_the_hold_catches_a_misplaced_one() {
+        let outside = |hdr: &str, clips: &str, body: &str| {
+            let (outside, calls) = holds_outside_clipping_hdr(&format!(
+                "const F_PEAK: u32 = 0u;
+                const F_LUT: u32 = 1u;
+                const F_LUT_CLIP: u32 = 2u;
+                @group(0) @binding(0) var<storage, read_write> P: array<u32>;
+                fn pu(i: u32) -> u32 {{ return P[i]; }}
+                fn pf(i: u32) -> f32 {{ return bitcast<f32>(P[i]); }}
+                fn lut_hold(c: f32) -> f32 {{ return min(c, 1.0); }}
+                @compute @workgroup_size(1)
+                fn main() {{
+                    let peak = pf(F_PEAK);
+                    let hdr = {hdr};
+                    let clips = {clips};
+                    var e = pf(3u);
+                    {body}
+                    P[3] = bitcast<u32>(e);
+                }}"
+            ));
+            assert_eq!(calls, 1, "the sample holds once: {hdr} / {clips} / {body}");
+            outside
+        };
+        let (hdr, clips, body) = ("peak > 1.0", "hdr && pu(F_LUT_CLIP) != 0u", "if (clips) { e = lut_hold(e); }");
+        assert_eq!(outside(hdr, clips, body), 0, "the hold where it belongs");
+        assert_eq!(outside(hdr, clips, "if (clips) { if (e > 0.5) { e = lut_hold(e); } }"), 0, "a branch further in");
+        for body in [
+            "if (pu(F_LUT) != 0u) { e = lut_hold(e); }",
+            "if (hdr) { e = lut_hold(e); }",
+            "e = lut_hold(e); if (clips) { e = 0.0; }",
+            "if (clips) { e = 0.0; } else { e = lut_hold(e); }",
         ] {
-            assert!(holds_outside_clipping_hdr(&src.replace(guarded, moved)).0 > 0, "a hold {name} is caught");
+            assert_eq!(outside(hdr, clips, body), 1, "a hold elsewhere is caught: {body}");
         }
-        // `clips` must be the clipping-HDR condition in the parsed kernel: its definition surviving only in a comment,
-        // or with `hdr` or the clip flag swapped out, is caught
-        let clips = "let clips = hdr && pu(F_LUT_CLIP) != 0u;";
-        assert!(src.contains(clips), "the definition the check is shown against");
-        for (name, changed) in [
-            ("only in a comment", "let clips = pu(F_LUT) != 0u; // let clips = hdr && pu(F_LUT_CLIP) != 0u;"),
-            ("without HDR", "let clips = true && pu(F_LUT_CLIP) != 0u;"),
-            ("on another flag", "let clips = hdr && pu(F_LUT) != 0u;"),
-            ("on HDR alone", "let clips = hdr && 1u != 0u;"),
-        ] {
-            let mutated = src.replace(clips, changed);
-            assert!(holds_outside_clipping_hdr(&mutated).0 > 0, "`clips` defined {name} is caught");
+        // `clips` must be the clipping-HDR condition as the kernel is parsed: a comment doesn't count
+        for clips in
+            ["pu(F_LUT) != 0u /* hdr && pu(F_LUT_CLIP) != 0u */", "true && pu(F_LUT_CLIP) != 0u", "hdr && pu(F_LUT) != 0u", "hdr && 1u != 0u"]
+        {
+            assert_eq!(outside(hdr, clips, body), 1, "another condition named `clips` is caught: {clips}");
         }
-        let hdr = "let hdr = peak > 1.0;";
-        assert!(src.contains(hdr), "the `hdr` the check is shown against");
-        let mutated = src.replace(hdr, "let hdr = peak > 0.0; // let hdr = peak > 1.0;");
-        assert!(holds_outside_clipping_hdr(&mutated).0 > 0, "`hdr` true for SDR is caught");
+        assert_eq!(outside("peak > 0.0", clips, body), 1, "`hdr` true for SDR is caught");
     }
 
     #[test]
@@ -1491,12 +1613,16 @@ mod tests {
         assert_eq!((c.max_storage_buffer_binding_size, c.max_buffer_size), (1 << 30, 1 << 31));
 
         let _lock = crate::DEVICE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some((device, queue, info)) = test_device() else {
-            lightcraft_testkit::skip!(Gpu, "no GPU adapter");
-            return;
+        let (device, queue, info) = match test_device() {
+            Ok(device) => device,
+            Err(why) => {
+                lightcraft_testkit::skip!(Gpu, "{why}");
+                return;
+            }
         };
         let full = device.limits().max_storage_buffer_binding_size.min(device.limits().max_buffer_size);
         if full <= 12 << 20 {
+            // a reason xtask's HARDWARE_SKIPS accepts in a `--hardware` run: keep the two in step
             lightcraft_testkit::skip!(Gpu, "the adapter's buffers are already ≤ 12 MiB");
             return;
         }
@@ -1519,25 +1645,27 @@ mod tests {
         assert_eq!((c.max_storage_buffer_binding_size, c.max_buffer_size), (1 << 30, 1 << 31));
     }
 
-    /// A device as eframe makes the window's (the adapter's own limits).
-    fn test_device() -> Option<(wgpu::Device, wgpu::Queue, wgpu::AdapterInfo)> {
-        let backends = crate::backend::compute_backends()?;
+    /// A device as eframe makes the window's (the adapter's own limits), or why there is none.
+    fn test_device() -> Result<(wgpu::Device, wgpu::Queue, wgpu::AdapterInfo), String> {
+        let backends = crate::backend::compute_backends().ok_or("no GPU backend to use")?;
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = backends;
         desc.backend_options = crate::backend::backend_options();
-        let instance = wgpu::Instance::new(desc);
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
+        let (_instance, adapter) = crate::backend::instance_and_adapter(desc, |instance| {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).map_err(|e| e.to_string())
+        })
+        .map_err(|e| format!("no GPU adapter ({e})"))?;
         let info = adapter.get_info();
         if info.device_type == wgpu::DeviceType::Cpu {
-            return None;
+            return Err("software adapter".to_owned());
         }
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("test window"),
             required_limits: adapter.limits(),
             ..Default::default()
         }))
-        .ok()?;
-        Some((device, queue, info))
+        .map_err(|e| format!("no GPU device ({e})"))?;
+        Ok((device, queue, info))
     }
 
     /// Issue #2936: the kernels are built on several threads; every entry point of every module has one.
@@ -1555,8 +1683,9 @@ mod tests {
     }
 
     /// Run `child` (an ignored test in this module) in its own process: it loses the device, which
-    /// no other test running beside it may see. Returns its stdout, or `None` without a GPU.
-    fn run_child(child: &str) -> Option<String> {
+    /// no other test running beside it may see. Returns its stdout, or why it couldn't run: "no GPU
+    /// device", or what the child printed after `CHILD: skip: ` when its device can't do it.
+    fn run_child(child: &str) -> Result<String, String> {
         let exe = std::env::current_exe().unwrap();
         // output goes to files: a pipe nobody reads while we wait could fill and stall the child
         let log = |stream: &str| std::env::temp_dir().join(format!("lc-gpu-{child}-{}.{stream}", std::process::id()));
@@ -1583,13 +1712,53 @@ mod tests {
         let stdout = std::fs::read_to_string(&out_path).unwrap_or_default();
         let stderr = std::fs::read_to_string(&err_path).unwrap_or_default();
         let _ = (std::fs::remove_file(&out_path), std::fs::remove_file(&err_path));
-        if stdout.contains("CHILD: no GPU") {
-            return None;
-        }
+        child_outcome(child, if status.success() { Ok(()) } else { Err(format!("{status:?}")) }, stdout, &stderr)
+    }
+
+    /// What a child's run says: its stdout when it survived, or why it couldn't run here. A child
+    /// that didn't exit successfully failed, whatever skip it printed first: an out-of-memory
+    /// probe can print one and then abort during GPU cleanup.
+    fn child_outcome(child: &str, exit: Result<(), String>, stdout: String, stderr: &str) -> Result<String, String> {
         // an abort (SIGABRT, "panic in a destructor during cleanup") has no exit code
-        assert!(status.success(), "{child}: {status:?}\n{stdout}\n{stderr}");
+        if let Err(status) = exit {
+            panic!("{child}: {status}\n{stdout}\n{stderr}");
+        }
+        if let Some(why) = child_skip(&stdout) {
+            return Err(why.to_owned());
+        }
+        if stdout.contains("CHILD: no GPU") {
+            return Err("no GPU device".to_owned());
+        }
         assert!(stdout.contains("CHILD: survived"), "{child}: {stdout}");
-        Some(stdout)
+        Ok(stdout)
+    }
+
+    /// A child that printed a skip, or that it had no GPU, and then crashed is a failure, not a
+    /// skip; one that exited cleanly after either is a skip.
+    #[test]
+    fn a_child_that_crashes_after_a_skip_fails() {
+        for out in ["CHILD: skip: its memory never ran out\n", "CHILD: no GPU\n"] {
+            let crashed = std::panic::catch_unwind(|| child_outcome("c", Err("signal: 6 (SIGABRT)".to_owned()), out.to_owned(), ""));
+            assert!(crashed.is_err(), "{out}");
+            assert!(child_outcome("c", Ok(()), out.to_owned(), "").is_err(), "{out}");
+        }
+    }
+
+    /// What a child printed after `CHILD: skip: `, when it did. The marker may come after other text
+    /// on its line: with `--nocapture` at one test thread, libtest writes `test <name> ... ` first.
+    fn child_skip(stdout: &str) -> Option<&str> {
+        const MARKER: &str = "CHILD: skip: ";
+        stdout.lines().find_map(|l| l.find(MARKER).and_then(|at| l.get(at + MARKER.len()..)))
+    }
+
+    /// A child's skip reason is found after the test name libtest prints on the same line, and a
+    /// child that printed none has none.
+    #[test]
+    fn a_child_skip_is_found_after_libtests_test_line() {
+        let out = "\nrunning 1 test\ntest ctx::tests::really_lost_child ... CHILD: skip: not a Metal device\nok\n";
+        assert_eq!(child_skip(out), Some("not a Metal device"));
+        assert_eq!(child_skip("CHILD: skip: its memory never ran out\n"), Some("its memory never ran out"));
+        assert_eq!(child_skip("test ctx::tests::x ... CHILD: survived\nok\n"), None);
     }
 
     /// A small copy is one task and a large one a few, never more, and the task count never falls as the size grows.
@@ -1620,13 +1789,13 @@ mod tests {
         for len in [1usize, 1000, (3 << 20) / 4 + 777, (super::COPY_TASK_MIN * 2 + 12345) / 4] {
             let data: Vec<u32> = (0..len as u32).map(|i| i.wrapping_mul(2_654_435_761)).collect();
             let b = g.upload(&data);
-            let back: Vec<u32> = g.finish_and_read(g.encoder(), &b, len);
+            let back: Vec<u32> = pollster::block_on(g.finish_and_read(g.encoder(), &b, len));
             assert!(back == data, "{len} values");
         }
         // read back as wider values (`len` counts 32-bit words), as `read_rgb` does
         let data: Vec<u32> = (0..3 << 20).collect();
         let b = g.upload(&data);
-        let back: Vec<[u32; 3]> = g.finish_and_read(g.encoder(), &b, data.len());
+        let back: Vec<[u32; 3]> = pollster::block_on(g.finish_and_read(g.encoder(), &b, data.len()));
         assert!(back.len() == 1 << 20 && back.as_flattened() == data.as_slice());
     }
     /// Readback staging buffers are pooled and reused, and never handed out as storage buffers.
@@ -1649,11 +1818,11 @@ mod tests {
         };
         let data: Vec<u32> = (0..len as u32).map(|i| i.wrapping_mul(2_654_435_761)).collect();
         let b = g.upload(&data);
-        let back: Vec<u32> = g.finish_and_read(g.encoder(), &b, len);
+        let back: Vec<u32> = pollster::block_on(g.finish_and_read(g.encoder(), &b, len));
         assert!(back == data);
         assert!(count() >= 1, "the staging buffer went back to the pool");
         let before = count();
-        let back: Vec<u32> = g.finish_and_read(g.encoder(), &b, len);
+        let back: Vec<u32> = pollster::block_on(g.finish_and_read(g.encoder(), &b, len));
         assert!(back == data, "a reused staging buffer reads back exactly");
         assert!(count() <= before, "the second readback reused a pooled buffer instead of adding one");
         assert!(g.buffer(len).raw().usage().contains(wgpu::BufferUsages::STORAGE), "a storage request got a staging buffer");
@@ -1683,8 +1852,8 @@ mod tests {
     /// the pool polls again from a destructor, and that second panic aborted the app.
     #[test]
     fn a_poll_on_a_lost_device_neither_panics_nor_aborts() {
-        if run_child("lost_poll_child").is_none() {
-            lightcraft_testkit::skip!(Gpu, "no GPU device");
+        if let Err(why) = run_child("lost_poll_child") {
+            lightcraft_testkit::skip!(Gpu, "{why}");
         }
     }
 
@@ -1692,8 +1861,8 @@ mod tests {
     /// returns an error instead of panicking, stops the GPU, and doesn't poll the device again.
     #[test]
     fn a_view_readback_on_a_lost_device_fails_without_a_panic() {
-        if run_child("lost_readback_child").is_none() {
-            lightcraft_testkit::skip!(Gpu, "no GPU device");
+        if let Err(why) = run_child("lost_readback_child") {
+            lightcraft_testkit::skip!(Gpu, "{why}");
         }
     }
 
@@ -1727,8 +1896,8 @@ mod tests {
     /// A Metal device really lost (its command buffers exhausted) is never polled again.
     #[test]
     fn a_really_lost_device_is_not_polled_again() {
-        if run_child("really_lost_child").is_none() {
-            lightcraft_testkit::skip!(Gpu, "no GPU device, or one that can't be lost on purpose here");
+        if let Err(why) = run_child("really_lost_child") {
+            lightcraft_testkit::skip!(Gpu, "{why}");
         }
     }
 
@@ -1757,16 +1926,16 @@ mod tests {
         g.submit([first.finish()]);
         // each render read its own tile's tables
         let tables = |t: &lightcraft_pipeline::crystal::CrystalTile| t.sats.concat();
-        assert!(g.finish_and_read::<f32>(second, &dst_a, len) == tables(&a), "the first render copied other tables");
-        assert!(g.finish_and_read::<f32>(g.encoder(), &dst_b, len) == tables(&b), "the second render copied other tables");
+        assert!(pollster::block_on(g.finish_and_read::<f32>(second, &dst_a, len)) == tables(&a), "the first render copied other tables");
+        assert!(pollster::block_on(g.finish_and_read::<f32>(g.encoder(), &dst_b, len)) == tables(&b), "the second render copied other tables");
     }
 
     /// A GPU retired by another failure (a validation error) keeps a live device: its buffers are
     /// still released, which takes a poll.
     #[test]
     fn a_retired_but_live_device_is_still_polled() {
-        if run_child("retired_child").is_none() {
-            lightcraft_testkit::skip!(Gpu, "no GPU device");
+        if let Err(why) = run_child("retired_child") {
+            lightcraft_testkit::skip!(Gpu, "{why}");
         }
     }
 
@@ -1789,8 +1958,8 @@ mod tests {
     /// mapping the second failed buffer, and the panic stopped GPU use for the session (issue #1764).
     #[test]
     fn running_out_of_device_memory_falls_back_without_stopping_the_gpu() {
-        if run_child("out_of_memory_child").is_none() {
-            lightcraft_testkit::skip!(Gpu, "no GPU device, or its memory never ran out");
+        if let Err(why) = run_child("out_of_memory_child") {
+            lightcraft_testkit::skip!(Gpu, "{why}");
         }
     }
 
@@ -1826,7 +1995,8 @@ mod tests {
             }
         }
         if !full {
-            println!("CHILD: no GPU (its memory never ran out)");
+            // the `CHILD: skip: ` reasons are ones xtask's HARDWARE_SKIPS accepts: keep the two in step
+            println!("CHILD: skip: its memory never ran out");
             return;
         }
         // a render that needs more than is left: a larger one when the driver still finds room for the first
@@ -1846,9 +2016,64 @@ mod tests {
         assert_eq!(crate::unavailable_reason(), None, "the GPU stays in use");
         drop(held);
         if !ran_out {
-            println!("CHILD: no GPU (the renders found room anyway)");
+            println!("CHILD: skip: the renders found room anyway");
             return;
         }
+        println!("CHILD: survived");
+    }
+
+    /// Issue #1948: a render that is not done in time is redone on the CPU, and renders use the GPU
+    /// again once it has caught up. It used to be off for the rest of the session.
+    #[test]
+    fn a_render_that_times_out_does_not_retire_the_gpu() {
+        if let Err(why) = run_child("slow_gpu_child") {
+            lightcraft_testkit::skip!(Gpu, "{why}");
+        }
+    }
+
+    #[test]
+    #[ignore = "run in its own process by a_render_that_times_out_does_not_retire_the_gpu"]
+    fn slow_gpu_child() {
+        if crate::device().is_none() {
+            println!("CHILD: no GPU");
+            return;
+        }
+        let src = std::sync::Arc::new(lightcraft_scenes::demo_library()[0].render(320, 200));
+        let (info, req) = (lightcraft_pipeline::SourceInfo::default(), lightcraft_pipeline::RenderRequest::fit(320, 200));
+        let render_with = |s: &lightcraft_develop::DevelopSettings| crate::try_render(&src, &info, s, &req, None).map(|_| ());
+        let render = || render_with(&Default::default());
+        assert_eq!(render(), Ok(()));
+        super::SIMULATED_SLOW_GPU.with(|c| c.set(true));
+        assert!(matches!(render(), Err(crate::Fallback::Failed(_))), "the CPU renders what the GPU was too slow for");
+        assert_eq!(render(), Err(crate::Fallback::NotTried), "no render queues up behind the slow one");
+        assert!(!crate::available(), "callers plan for the CPU meanwhile");
+        assert!(crate::in_use(), "but a long job plans for the GPU's return");
+        assert!(crate::unavailable_reason().is_some(), "and status displays say why");
+        super::SIMULATED_SLOW_GPU.with(|c| c.set(false));
+        while crate::unavailable_reason().is_some_and(|why| !why.contains("stopped")) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(crate::available(), "{:?}", crate::unavailable_reason());
+        assert!(crate::in_use());
+        assert_eq!(render(), Ok(()), "the GPU is used again: {:?}", crate::unavailable_reason());
+
+        // a spot filled on the CPU is written back after its readback timed out
+        let spot = lightcraft_develop::Spot {
+            mode: lightcraft_develop::SpotMode::Fill,
+            points: vec![lightcraft_geom::Point::new(0.5, 0.5)],
+            size: 0.05,
+            ..Default::default()
+        };
+        let filled = lightcraft_develop::DevelopSettings { spots: vec![spot], ..Default::default() };
+        assert_eq!(render_with(&filled), Ok(()));
+        super::SIMULATED_SLOW_GPU.with(|c| c.set(true));
+        assert!(matches!(render_with(&filled), Err(crate::Fallback::Failed(_))));
+        assert!(crate::enabled(), "{:?}", crate::unavailable_reason());
+        super::SIMULATED_SLOW_GPU.with(|c| c.set(false));
+        crate::begin_shutdown();
+        super::SIMULATED_LOST_POLL.with(|c| c.set(true)); // (a poll would stop the GPU)
+        assert!(!crate::available());
+        assert!(crate::enabled(), "the device is not polled once the process is ending");
         println!("CHILD: survived");
     }
 
@@ -1875,7 +2100,7 @@ mod tests {
         // a render (caught as `try_render` catches it) whose readback finds the device lost
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _trim = TrimOnDrop(g);
-            let v: Vec<u32> = g.finish_and_read(g.encoder(), &src, 1024);
+            let v: Vec<u32> = pollster::block_on(g.finish_and_read(g.encoder(), &src, 1024));
             assert!(v.iter().all(|x| *x == 0), "a failed readback hands back zeros");
         }));
         assert!(r.is_ok(), "the lost device fails the render without a panic");
@@ -1894,10 +2119,14 @@ mod tests {
     #[test]
     #[ignore = "run in its own process by a_really_lost_device_is_not_polled_again"]
     fn really_lost_child() {
-        let Some(g) = crate::device().filter(|g| g.info.backend == wgpu::Backend::Metal) else {
+        let Some(g) = crate::device() else {
             println!("CHILD: no GPU");
             return;
         };
+        if g.info.backend != wgpu::Backend::Metal {
+            println!("CHILD: skip: not a Metal device"); // one of xtask's HARDWARE_SKIPS
+            return;
+        }
         // wgpu-hal's Metal backend treats a command buffer past its 4096 unsubmitted as a lost device
         let b = g.upload(&[1u32; 16]);
         let held: Vec<wgpu::CommandBuffer> = (0..4200)

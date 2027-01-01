@@ -270,6 +270,9 @@ impl LensDb {
                 && !lens.mounts.is_empty()
                 && !lens.mounts.iter().any(|m| m.eq_ignore_ascii_case(&cam.mount))
             {
+                if cam.mount.starts_with(char::is_lowercase) {
+                    continue;
+                }
                 score *= 0.8;
             }
             if score >= 0.6 && best.is_none_or(|(s, b)| score > s || (score == s && b.crop_factor.is_none() && lens.crop_factor.is_some())) {
@@ -616,6 +619,42 @@ fn by_focal<T: Copy>(points: &[(f64, T)], focal: f64, eval: impl Fn(&T) -> f64) 
     Some(a + (b - a) * t)
 }
 
+/// The warp `planes` (R, G, B, DNG `WarpRectilinear` with radius 1 at the half diagonal of the `w × h` image) zoomed
+/// in so the corrected picture fills the frame, as the camera's own corrections do: without it, a distortion that
+/// stretches the frame (pincushion, or a wave that turns outward toward the corners) reads past the image's edges
+/// and leaves an empty border (issue #3547). The zoom is the largest one [`lightcraft_geom::fill_zoom_in`] finds for
+/// any of the three planes, so a plane whose TCA scale reaches past green's edge stays inside the image too; every
+/// plane becomes `f(r / z) / z`, so red and blue keep their scale to green, and
+/// the vignetting, which is evaluated at the source position, is unchanged. Only a zoom in is applied: a
+/// distortion whose border already reads inside the image (barrel) is left as converted, and so is one for which any
+/// plane has no zoom up to 2 that fills the frame.
+fn fill_frame(planes: [[f64; 6]; 3], w: f64, h: f64) -> [[f64; 6]; 3] {
+    let d = w.hypot(h);
+    let mut zoom = 1.0_f64;
+    for &[k0, k1, k2, k3, ..] in &planes {
+        let source = |r: f64| {
+            let r2 = r * r;
+            r * (k0 + r2 * (k1 + r2 * (k2 + r2 * k3)))
+        };
+        match lightcraft_geom::fill_zoom_in(&source, w / d, h / d) {
+            Some(z) => zoom = zoom.max(z),
+            None => return planes,
+        }
+    }
+    if zoom <= 1.0 {
+        return planes;
+    }
+    planes.map(|p| {
+        let mut s = 1.0 / zoom;
+        let mut out = p;
+        for k in out.iter_mut().take(4) {
+            *k *= s;
+            s /= zoom * zoom;
+        }
+        out
+    })
+}
+
 /// A lens name built from a lens specification (min / max focal length, f-number at each), for files that name
 /// no lens model, only its specification (Nikon DSLRs' maker note): "24-70mm f/2.8", "18-55mm f/3.5-5.6",
 /// "85mm f/1.8". Such a name says nothing about the maker, so [`Profile::names_exactly`] must confirm a match.
@@ -693,6 +732,7 @@ impl Profile {
     /// planes when any plane's plain fit misses [`MAX_WARP_ERROR`]. A plane's error may then reach a twentieth of the
     /// largest displacement it removes, never more than [`MAX_STRONG_WARP_ERROR`]. Shading is a gain polynomial, or,
     /// when none follows it, the attenuation curve itself (its reciprocal is taken at render time).
+    /// A distortion that stretches the frame past its edges is zoomed in until it fills the frame again ([`fill_frame`]).
     /// An unknown or invalid calibration crop factor cannot be converted.
     pub fn correction(&self, shot: &Shot) -> Option<EmbeddedLens> {
         let (w, h) = (shot.width, shot.height);
@@ -736,7 +776,7 @@ impl Profile {
                 None => None,
             };
             if let Some(planes) = method.and_then(fit) {
-                lens.warp = Some(EmbeddedWarp { planes, center, radius });
+                lens.warp = Some(EmbeddedWarp { planes: fill_frame(planes, w, h), center, radius });
             }
         }
         if let Some(model) = self.vignetting_model(f, shot.aperture, shot.distance) {

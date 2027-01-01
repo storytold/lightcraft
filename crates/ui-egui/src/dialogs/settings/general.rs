@@ -5,11 +5,19 @@ use super::{LightcraftApp, RichText, StartupView, Tokens, json};
 
 pub(super) fn general_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     row(ui, t, "Language", |ui| {
-        // each language by its own name (the catalogs keep the names as they are), keyed by its code
-        let languages: Vec<_> = crate::i18n::Locale::for_picker().into_iter().map(|language| (language, language.name(), language.code())).collect();
-        if let Some(language) = crate::widgets::boxed_menu_dropdown(ui, "settingsLanguage", "Language", &languages, app.ui.language, 150.0) {
-            app.ui.language = language;
-            crate::i18n::set_language(language);
+        // "Sync with System" first (as Appearance has it), then each language by its own name (the
+        // catalogs keep the names as they are), keyed by its code
+        let languages: Vec<_> = std::iter::once((None, "Sync with System", "system"))
+            .chain(crate::i18n::Locale::for_picker().into_iter().map(|language| (Some(language), language.name(), language.code())))
+            .collect();
+        let chosen = (!app.ui.follow_system_language).then_some(app.ui.language);
+        if let Some(choice) = crate::widgets::boxed_menu_dropdown(ui, "settingsLanguage", "Language", &languages, chosen, 150.0) {
+            app.ui.follow_system_language = choice.is_none();
+            match choice {
+                Some(language) => app.ui.language = language,
+                None => app.ui.resolve_language(),
+            }
+            crate::i18n::set_language(app.ui.language);
         }
     });
     library_launch_section(app, ui, t);
@@ -176,15 +184,16 @@ fn library_launch_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens
         path_label(ui, "settingsLocation", &location, egui::TextStyle::Body.resolve(ui.style()), t.text, 0.0);
     });
     row(ui, t, "", |ui| {
-        let can = app.services.pick_folder.is_some();
+        let switch = if app.services.pick_folder.is_some() { super::can_switch_library(app) } else { Err("not available here".into()) };
+        let can = switch.is_ok();
         if library_launch_button(ui, "button:settingsOpenLibrary", "Open Library…", can) {
             let _ = app.run("app.openLibrary", json!({}));
         }
         if library_launch_button(ui, "button:settingsNewLibrary", "New Library…", can) {
             let _ = app.run("app.newLibrary", json!({}));
         }
-        if !can {
-            hint(ui, t, crate::i18n::tr("not available here"));
+        if let Err(reason) = switch {
+            hint(ui, t, &reason);
         }
     });
     // Preserve the host's existing capability rule, including the whole native Settings route.
@@ -259,6 +268,15 @@ fn lens_profiles(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     if check(ui, "settings.lensDatabaseOffer", &mut offer, "Offer the lens database download when LightCraft starts") {
         app.ui.settings.lens_database = if offer { Offer::Ask } else { Offer::Declined };
     }
+    row(ui, t, crate::i18n::tr("Lens list order"), |ui| {
+        use lightcraft_engine::lens_profiles::LensOrder;
+        let mut order = app.ui.settings.lens_order;
+        if choices(ui, "settingsLensOrder", &[(LensOrder::Name, "By name"), (LensOrder::MakerFocal, "By make and focal length")], &mut order)
+            && library_launch_input(ui)
+        {
+            app.ui.settings.lens_order = order;
+        }
+    });
     hint(
         ui,
         t,
