@@ -339,8 +339,8 @@ pub struct Library {
     blocked: Vec<&'static str>,
     /// The folder the library was opened from (`None`: its stores were given, not opened here). The
     /// stores hold their own copy; this one is for what is not a store, so far the thumbnail cache
-    /// (issue #3240).
-    folder: Option<OpenedFolder>,
+    /// (issue #3240) and the record of exports.
+    pub(crate) folder: Option<OpenedFolder>,
     /// Keeps other openers out while the library is open or Trash work still holds a copy.
     /// The library drops its own copy after the journal's background snapshot has landed.
     pub(crate) lock: Option<Arc<LibraryLock>>,
@@ -1508,6 +1508,7 @@ impl Session {
             folder,
             lock: lock.take(),
         });
+        self.read_export_record_id();
         // forget untouched Local records of folders not browsed for a while (journaled at once)
         if self.forget_local_days > 0 {
             let plan = self.forget_local(false, None);

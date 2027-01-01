@@ -753,6 +753,27 @@
   people are read, for a search, a rule or the People view: 40,000 names took about half a minute, now a few
   milliseconds. Grouping a very large selection into one stack is quicker too (#2566).
 
+### Export: overwrite only what changed
+
+**If file exists** in the Export dialog has a fourth choice, **Update** (#7309). Exporting a set again then renders
+only the photos whose original, edit, metadata, export options or watermark graphic changed since, and replaces their
+files. After an update of LightCraft all of them are rendered once more, as it may render them differently, and a file
+is replaced only if it comes out different. Update leaves up-to-date files alone and keeps any file this library
+didn't export or whose content or identity can't be verified. Update checks an image and its recorded XMP sidecar
+together while they still belong to the same photo, even when switching to a format that writes only the image or
+recreating a missing image. A surviving XMP that the filesystem recognizes under another spelling is checked before
+Update recreates its image. Every conflict policy carries forward a verified sidecar from the same photo when
+recreating its image. An image-only overwrite leaves the sidecar with the photo whose export last wrote it.
+Update checks the files again just before replacing them and reports an incomplete export if an output it skipped as
+identical has disappeared. A save between that final check and replacement can still be overwritten. You can cancel
+while Update looks for existing files or while the batch runs. The desktop end message says how many were exported,
+up to date and kept. Update works in export presets, as
+`conflict=update` in the CLI and as `"conflict": "update"` in automation, whose results now count written, up to date,
+skipped and failed photos. The library keeps the record this needs from the first export with this version: files
+exported earlier are kept as they are until you export them once more with **Overwrite**. It remembers up to 50,000
+of the latest export records that still own files after compaction. A session without a library on disk forgets them
+when it ends, so use a library for command-line exports you want to update later.
+
 ### Crop says when a photo's stored size is wrong
 - Crops are worked out from the size LightCraft stored when it added the photo. When that no longer matches the file,
   a 3:2 crop can come out as a long strip. That happens, for example, when a landscape picture takes the place of a

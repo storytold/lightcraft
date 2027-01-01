@@ -935,6 +935,7 @@ pub struct Session {
     library_generation: u64,
     history_serial: u64,
     pending_history_exports: Vec<std::sync::Weak<export::PreparedHistoryExport>>,
+    export_record: export::ExportRecord,
     /// Opaque crop choices can outlive the process, whose library counter restarts.
     crop_session: u64,
     /// Auto Sync: edits to the active photo also change the other selected photos (the settings
@@ -1385,6 +1386,7 @@ impl Session {
             library_generation: LIBRARY_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             history_serial: 0,
             pending_history_exports: Vec::new(),
+            export_record: Default::default(),
             crop_session: RandomState::new().hash_one(web_time::SystemTime::now()),
             auto_sync: false,
             kept_own_profile: Default::default(),

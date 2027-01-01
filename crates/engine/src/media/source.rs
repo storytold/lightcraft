@@ -402,6 +402,8 @@ pub struct DecodedSource {
     /// The camera profiles there were when the decode began ([`crate::camera_profiles::profiles_key`]): a raw's pixels
     /// hold their colours.
     pub profiles: u64,
+    /// The original as it was right before it was decoded. `None`: not decoded from the photo's file, or not known.
+    pub read_from: Option<crate::sync::FileStamp>,
 }
 
 impl DecodedSource {
@@ -418,6 +420,7 @@ impl DecodedSource {
             from_proxy: false,
             reduced: false,
             profiles: crate::camera_profiles::profiles_key(),
+            read_from: None,
         }
     }
 
@@ -608,6 +611,14 @@ pub enum SourceRef {
 }
 
 impl SourceRef {
+    /// The pixels this reference has in memory, if it does.
+    pub(crate) fn in_memory(&self) -> Option<&DecodedSource> {
+        match self {
+            SourceRef::Loaded(source) | SourceRef::Fit { from: source, .. } => Some(source),
+            _ => None,
+        }
+    }
+
     pub fn load(&self) -> Result<Arc<Rgb32f>, String> {
         self.load_source().map(|s| s.image)
     }
@@ -635,6 +646,7 @@ impl SourceRef {
                 };
                 // (asked before the file is read: a profile that changes during the decode may not be in it)
                 let profiles = crate::camera_profiles::profiles_key();
+                let read_from = crate::sync::FileStamp::read(path);
                 let made_lens = lens.as_deref().copied();
                 let made_with = camera_profile.as_ref().map(|(id, _)| id.clone());
                 let plain = || match (reduced, loader) {
@@ -682,6 +694,7 @@ impl SourceRef {
                                     from_proxy: false,
                                     reduced: false,
                                     profiles,
+                                    read_from: None,
                                 })
                             })
                         } else {
@@ -694,7 +707,7 @@ impl SourceRef {
                     if *infrared && !source.info.as_ref().is_some_and(|info| info.raw) {
                         return Err("infrared requires the original RAW sensor data".into());
                     }
-                    Ok(DecodedSource { profiles, ..source })
+                    Ok(DecodedSource { profiles, read_from, ..source })
                 });
                 // An offline original renders from its smart preview (no decoder facts: header ones).
                 return match (r, fallback) {

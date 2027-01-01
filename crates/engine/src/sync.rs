@@ -86,8 +86,11 @@ pub struct FileStamp {
 
 impl FileStamp {
     pub(crate) fn read(path: &str) -> Option<Self> {
-        let meta = std::fs::metadata(path).ok()?;
-        Some(Self { len: meta.len(), modified: meta.modified().ok()? })
+        Self::of(&std::fs::metadata(path).ok()?).ok()
+    }
+
+    pub(crate) fn of(meta: &std::fs::Metadata) -> std::io::Result<Self> {
+        Ok(Self { len: meta.len(), modified: meta.modified()? })
     }
 }
 

@@ -1074,7 +1074,7 @@ fn export_here(
     let disk = Disk { publish_new: app.services.publish_new, ..Disk::native() };
     let items = prepare_batch(&mut app.session, ids, opts)?;
     let single = items.len() == 1;
-    let PublishedBatch { files, history } =
+    let PublishedBatch { files, history, .. } =
         run_batch_with_history(items, opts, to, &mut |path, bytes| write(path, bytes), disk, single, &mut |_, _| true);
     let not_saved = app.session.record_history_exports(history).err().map(|e| e.to_string());
     if let Some(error) = &not_saved {
@@ -1148,7 +1148,7 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
             None => app.session.after_export(&opts)?,
         };
         let (files, not_saved) = export_here(app, &ids, &opts, &to)?;
-        let mut out = json!({"files": files});
+        let mut out = json!({"files": files, "counts": lightcraft_engine::export::counts(&files)});
         if let Some(error) = not_saved {
             out["notSaved"] = json!(error);
         }
