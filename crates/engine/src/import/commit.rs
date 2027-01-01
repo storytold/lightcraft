@@ -11,10 +11,12 @@ use super::{HashMap, MediaKind, Op, Path, PathBuf, Photo, PhotoId, ProbeInfo, Se
 pub(super) struct Plan {
     pub(super) slots: Vec<Slot>,
     pub(super) transfers: Vec<Transfer>,
-    /// The content hashes and name families of [`Plan::transfers`], so each new file is checked against them in
+    /// The content hashes and names of [`Plan::transfers`], so each new file is checked against them in
     /// constant time rather than by scanning the pending transfers.
     pub(super) pending_hashes: std::collections::HashSet<String>,
-    pub(super) pending_families: std::collections::HashSet<(String, String)>,
+    pub(super) pending_names: PendingNames,
+    /// One of them converts a raw to a DNG, whose content is known only afterwards.
+    pub(super) pending_conversion: bool,
 }
 
 pub(super) enum Slot {
@@ -72,22 +74,70 @@ pub(super) enum How {
     Place { name: String, owns_stem: bool },
 }
 
-/// The names a file called `name` could end up with, as one key: the transfers number a taken name
-/// `IMG-1.JPG`, `IMG-2.JPG`…, and Copy as DNG names its DNG `IMG.dng`, `IMG-2.dng`…, so `IMG.JPG`,
-/// `IMG-1.jpg` and `img.dng` are all `img` (case-insensitive: so are some file systems).
-pub(super) fn name_family(name: &str) -> String {
-    let mut stem = match name.rsplit_once('.') {
-        Some((s, _)) if !s.is_empty() => s,
-        _ => name,
-    };
-    while let Some((head, tail)) = stem.rsplit_once('-')
-        && !head.is_empty()
-        && !tail.is_empty()
-        && tail.bytes().all(|b| b.is_ascii_digit())
-    {
-        stem = head;
+/// The names one transfer could end up with. A taken name is numbered: `IMG.JPG` becomes `IMG-1.JPG`, `IMG-2.JPG`…, and
+/// Copy as DNG numbers its DNG on top of that.
+pub(super) struct NameClaim {
+    dir: String,
+    stem: String,
+    /// The extension of each file it writes.
+    extensions: Vec<String>,
+}
+
+impl NameClaim {
+    /// For a file going into `dir` as `name`. `dng`: it may become a DNG there. `sidecar`: it may bring the `.xmp` named
+    /// after its stem. (In lower case: some file systems don't tell the case apart.)
+    pub(super) fn new(dir: &Path, name: &str, dng: bool, sidecar: bool) -> Self {
+        let (stem, extension) = match name.rsplit_once('.') {
+            Some((s, e)) if !s.is_empty() => (s, e),
+            _ => (name, ""),
+        };
+        let more = [(dng, "dng"), (sidecar, "xmp")].into_iter().filter(|(wanted, _)| *wanted).map(|(_, e)| e.to_string());
+        Self {
+            dir: dir.to_string_lossy().to_lowercase(),
+            stem: stem.to_lowercase(),
+            extensions: std::iter::once(extension.to_lowercase()).chain(more).collect(),
+        }
     }
-    stem.to_lowercase()
+
+    fn keys<'a>(&'a self, stem: &'a str) -> impl Iterator<Item = (String, String, String)> + 'a {
+        self.extensions.iter().map(move |e| (self.dir.clone(), e.clone(), stem.to_string()))
+    }
+
+    /// The stems that numbering could have turned into this one: `a-1` and `a` for `a-1-2`.
+    fn unnumbered(&self) -> impl Iterator<Item = &str> {
+        std::iter::successors(Some(self.stem.as_str()), |stem| {
+            let (head, number) = stem.rsplit_once('-')?;
+            (!head.is_empty() && !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())).then_some(head)
+        })
+        .skip(1)
+    }
+}
+
+/// The [`NameClaim`]s of the pending transfers.
+#[derive(Default)]
+pub(super) struct PendingNames {
+    /// The names as asked for, and those that numbering could have turned into them.
+    asked: std::collections::HashSet<(String, String, String)>,
+    unnumbered: std::collections::HashSet<(String, String, String)>,
+}
+
+impl PendingNames {
+    /// Whether `new` and a pending transfer could take each other's names, so that which of them goes first matters.
+    /// `DSC_1.JPG` and `DSC_1.NEF` can't, nor can `Trip-1.NEF` and `Trip-2.NEF`.
+    pub(super) fn could_meet(&self, new: &NameClaim) -> bool {
+        new.keys(&new.stem).any(|k| self.asked.contains(&k) || self.unnumbered.contains(&k))
+            || new.unnumbered().any(|stem| new.keys(stem).any(|k| self.asked.contains(&k)))
+    }
+
+    pub(super) fn add(&mut self, new: &NameClaim) {
+        self.asked.extend(new.keys(&new.stem));
+        self.unnumbered.extend(new.unnumbered().flat_map(|stem| new.keys(stem)));
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.asked.clear();
+        self.unnumbered.clear();
+    }
 }
 
 /// Threads for `jobs` file reads (probes, copies) at once.
@@ -1815,6 +1865,34 @@ mod clock_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #7665: a file waits for a pending one only when they could take each other's names, whichever comes first.
+    #[test]
+    fn only_files_that_could_take_each_others_names_wait() {
+        let claim = |dir: &str, name: &str, dng, sidecar| NameClaim::new(Path::new(dir), name, dng, sidecar);
+        let plain = |name: &str| claim("out", name, false, false);
+        for (a, b, meet) in [
+            (plain("DSC_1.JPG"), plain("dsc_1.jpg"), true),
+            (plain("DSC_1.JPG"), plain("DSC_1.NEF"), false),
+            (plain("DSC_1.JPG"), claim("other", "DSC_1.JPG", false, false), false),
+            // a second DSC_1.JPG becomes DSC_1-1.JPG, and a second Trip-1 isn't Trip-2
+            (plain("DSC_1.JPG"), plain("DSC_1-1.JPG"), true),
+            (plain("Trip-1.NEF"), plain("Trip-2.NEF"), false),
+            (plain("Trip-1.NEF"), plain("Trip-1-3.NEF"), true),
+            // the raw of a pair becomes a DNG, or brings the sidecar both are named after
+            (claim("out", "DSC_1.NEF", true, false), plain("DSC_1.DNG"), true),
+            (claim("out", "DSC_1.NEF", true, false), claim("out", "DSC_1.CR2", true, false), true),
+            (claim("out", "DSC_1.NEF", true, false), plain("DSC_1.JPG"), false),
+            (claim("out", "DSC_1.NEF", false, true), plain("DSC_1.JPG"), false),
+            (claim("out", "DSC_1.NEF", false, true), claim("out", "DSC_1.JPG", false, true), true),
+        ] {
+            for (first, second) in [(&a, &b), (&b, &a)] {
+                let mut pending = PendingNames::default();
+                pending.add(first);
+                assert_eq!(pending.could_meet(second), meet, "{}.{:?}, then {}.{:?}", first.stem, first.extensions, second.stem, second.extensions);
+            }
+        }
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Faster import of RAW+JPEG cards and with Rename
+- Import copies the two files of a RAW+JPEG shot at the same time as others, and so it does files you rename with a
+  numbered template such as Trip-{seq}. Before, these copies mostly waited for each other (issue #7665).
+
 ### Crop to Frame finds the frame on more camera scans
 - Crop to Frame in the Convert Negative panel now reads the holder and the bare film around the picture before it looks
   at the film's size. That helps most with 120 film in a holder that covers the film's edges, 35 mm film that fills the
