@@ -233,7 +233,7 @@ fn a_move_across_devices_copies_checks_and_removes_and_undoes_the_same_way() {
 }
 
 /// A writable folder on another device than `here`, if there is one.
-fn other_device(here: &std::path::Path) -> Option<std::path::PathBuf> {
+pub(super) fn other_device(here: &std::path::Path) -> Option<std::path::PathBuf> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -320,6 +320,11 @@ fn tree(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
     out
 }
 
+/// What `dir` holds itself, hidden and empty folders too.
+fn names(dir: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect()
+}
+
 /// A folder moved to another device (a NAS on another drive) can't be renamed there: its files
 /// are copied, checked and only then removed, and Undo brings it back the same way.
 #[test]
@@ -339,13 +344,13 @@ fn a_folder_moves_across_devices_and_back() {
     let before = tree(&trip);
     let r = s.execute("folder.move", &json!({"path": trip.to_string_lossy(), "into": share.to_string_lossy()}));
     let moved = share.join("trip");
-    let (after, there, gone, linked) = (tree(&moved), tree(&share), !trip.exists(), file_of(&s, b) == moved.join("day 2/b.jpg").to_string_lossy());
+    let (after, there, gone, linked) = (tree(&moved), names(&share), !trip.exists(), file_of(&s, b) == moved.join("day 2/b.jpg").to_string_lossy());
     let undone = r.is_ok() && s.execute("edit.undo", &json!({})).is_ok();
-    let (back, share_left) = (tree(&trip), tree(&share));
+    let (back, share_left) = (tree(&trip), names(&share));
     let _ = std::fs::remove_dir_all(&share);
     assert!(r.is_ok(), "moved across devices: {r:?}");
     assert_eq!(after, before, "every file arrived whole");
-    assert_eq!(there.len(), before.len(), "nothing else (no hidden partial copy) on the share: {there:?}");
+    assert_eq!(there, ["trip"], "nothing else (no hidden partial copy) on the share");
     assert!(gone, "the original folder is gone");
     assert!(linked, "the photos point at the moved files");
     assert!(undone, "and back");
@@ -406,10 +411,11 @@ fn a_link_to_a_folder_is_not_moved_across_devices_through_it() {
     assert!(share_left.is_empty(), "nothing left on the other device: {share_left:?}");
 }
 
-/// The move in steps, as the app does it: the photos point at the originals until `apply`, and an original edited
-/// after the copy refuses the move, which leaves the edit where it is and no copy.
+/// The move in steps, as the app does it: an edit saved to the folder while it is copied refuses the move, which leaves
+/// the edit where it is and no copy. The photos point at the originals until `apply`, and an original whose copy went
+/// missing before it was removed stays: it is the last one.
 #[test]
-fn a_folder_copied_apart_is_applied_only_while_it_is_unchanged() {
+fn a_folder_copied_in_steps_keeps_what_changed_and_what_lost_its_copy() {
     use std::sync::atomic::AtomicBool;
     let dir = Scratch::new("folder-steps");
     let Some(other) = other_device(&dir.0) else { return };
@@ -419,28 +425,54 @@ fn a_folder_copied_apart_is_applied_only_while_it_is_unchanged() {
     let mut s = Session::new();
     std::fs::create_dir_all(dir.0.join("local/trip")).unwrap();
     let a = add_file(&mut s, &dir.path("local/trip/a.jpg"), "A");
+    add_file(&mut s, &dir.path("local/trip/b.jpg"), "B");
     let p = json!({"path": dir.path("local/trip"), "into": share.to_string_lossy()});
     let never = AtomicBool::new(false);
-    let copy = |s: &mut Session| crate::cmd::FolderCopy::plan(s, &p).unwrap().expect("another drive").run(&never, &|_, _, _| {});
-    let mut stale = copy(&mut s).unwrap();
+    let edit = dir.0.join("local/trip/a.xmp");
+    let plan = |s: &mut Session| crate::cmd::FolderCopy::plan(s, &p).unwrap().expect("another drive");
+    let refused = plan(&mut s).run(&never, &|_, _, _| std::fs::write(&edit, b"edit").unwrap()).map(|_| ());
+    let (no_copy, edited) = (names(&share).is_empty(), edit.exists());
+    let mut copied = plan(&mut s).run(&never, &|_, _, _| {}).unwrap();
     let before = file_of(&s, a);
-    std::fs::write(dir.0.join("local/trip/a.xmp"), b"edit").unwrap();
-    let refused = stale.apply(&mut s).map(|_| ());
-    drop(stale);
-    let (still, no_copy, edit) = (file_of(&s, a), !share.join("trip").exists(), dir.0.join("local/trip/a.xmp").exists());
-    let mut fresh = copy(&mut s).unwrap();
-    let applied = fresh.apply(&mut s).map(|(_, originals)| (dir.0.join("local/trip/a.jpg").exists(), originals.remove()));
-    let (linked, gone) = (file_of(&s, a), !dir.0.join("local/trip").exists());
-    drop(fresh);
-    let there = tree(&share.join("trip")).len();
+    let (_, originals) = copied.apply(&mut s).unwrap();
+    let linked = file_of(&s, a);
+    std::fs::remove_file(share.join("trip/b.jpg")).unwrap();
+    let kept = originals.remove();
+    let left = tree(&dir.0.join("local/trip"));
     let _ = std::fs::remove_dir_all(&share);
-    assert!(refused.is_err());
-    assert_eq!((before.as_str(), still.as_str()), (dir.path("local/trip/a.jpg").as_str(), dir.path("local/trip/a.jpg").as_str()));
-    assert!(no_copy && edit, "the stale copy is gone, the edit is kept");
-    assert_eq!(applied.unwrap(), (true, None), "the originals stay until they are removed apart");
+    assert!(refused.is_err_and(|e| e.contains("a.xmp")));
+    assert!(no_copy && edited, "the stale copy is gone, the edit is kept");
+    assert_eq!(before, dir.path("local/trip/a.jpg"));
     assert_eq!(linked, share.join("trip/a.jpg").to_string_lossy());
-    assert!(gone);
-    assert_eq!(there, 2, "the photo and its sidecar are on the other drive");
+    assert!(kept.is_some_and(|why| why.contains("b.jpg")), "says what was kept");
+    assert_eq!(left, [("b.jpg".to_string(), b"B".to_vec())], "only the original without a copy is left");
+}
+
+/// Undo that can't remove what it copied back says so: here the folder on the other device takes no changes.
+#[cfg(unix)]
+#[test]
+fn undo_across_devices_says_what_it_left_behind() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Scratch::new("undo-left");
+    let Some(other) = other_device(&dir.0) else { return };
+    let share = other.join(format!("lc-share-undo-left-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&share);
+    std::fs::create_dir_all(&share).unwrap();
+    let mut s = Session::new();
+    std::fs::create_dir_all(dir.0.join("local/trip")).unwrap();
+    let a = add_file(&mut s, &dir.path("local/trip/a.jpg"), "A");
+    s.execute("folder.move", &json!({"path": dir.path("local/trip"), "into": share.to_string_lossy()})).unwrap();
+    let mode = |p: std::path::PathBuf, m| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m));
+    mode(share.join("trip"), 0o500).unwrap();
+    let undone = s.execute("edit.undo", &json!({}));
+    mode(share.join("trip"), 0o700).unwrap();
+    let _ = mode(dir.0.join("local/trip"), 0o700);
+    let left = share.join("trip/a.jpg").exists();
+    let _ = std::fs::remove_dir_all(&share);
+    let said = undone.unwrap()["undone"].as_str().unwrap().to_string();
+    assert_eq!(file_of(&s, a), dir.path("local/trip/a.jpg"));
+    // (root writes to a read-only folder all the same)
+    assert_eq!(left, said.contains("kept"), "{said}");
 }
 
 /// Two photos in `local/trip` in one stack, and a catalog batch that the catalog can only take in part: the photo
@@ -473,7 +505,7 @@ fn a_partly_applied_folder_move_across_devices_can_be_undone() {
     let change = crate::cmd::browse::rename_folder_on_disk(&from, &to).unwrap();
     let folder = crate::FolderMove { from: to.clone(), to: from.clone(), on_disk: true };
     let e = s.commit_with_folder("Move Folder", torn, folder).unwrap_err();
-    crate::cmd::browse::keep_partly_applied(&mut s, change);
+    crate::cmd::browse::keep_both(&mut s, change);
     let both = std::path::Path::new(&from).is_dir() && std::path::Path::new(&to).is_dir();
     let undone = s.execute("edit.undo", &json!({}));
     let (after, copy_left) = ((s.catalog.to_snapshot(), tree(&dir.0.join("local/trip"))), std::path::Path::new(&to).exists());

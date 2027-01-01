@@ -4,7 +4,10 @@ use crate::LightcraftApp;
 use lightcraft_engine::activity::Unit;
 use lightcraft_engine::cmd::{CopiedFolder, FolderCopy, Originals};
 use serde_json::{Value, json};
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 pub(crate) const COPYING: &str = "Copying a folder to another drive";
 pub(crate) const REMOVING: &str = "Removing the originals of a moved folder";
@@ -20,7 +23,7 @@ pub(crate) fn start(app: &mut LightcraftApp, ctx: &egui::Context, path: &str, in
         return true;
     }
     let cancel = Arc::new(AtomicBool::new(false));
-    let flag = cancel.clone();
+    let (flag, stopped) = (cancel.clone(), cancel.clone());
     let started = crate::tasks::spawn_tracked(
         app,
         COPYING,
@@ -33,8 +36,13 @@ pub(crate) fn start(app: &mut LightcraftApp, ctx: &egui::Context, path: &str, in
             })
         },
         move |app, ctx, copied| match copied {
+            // (stopped after the last file, before this frame: the row still offered it)
+            Ok(copied) if stopped.load(Ordering::Relaxed) => {
+                drop_copy(app, copied);
+                say_stopped(app, ctx);
+            }
             Ok(copied) => finish(app, ctx, params, copied),
-            Err(e) if e == "cancelled" => app.toast(ctx, crate::i18n::tr("Moving the folder stopped: it is where it was")),
+            Err(e) if e == "cancelled" => say_stopped(app, ctx),
             Err(e) => app.toast_error(ctx, e),
         },
     );
@@ -57,14 +65,26 @@ fn finish(app: &mut LightcraftApp, ctx: &egui::Context, params: Value, mut copie
     app.after_command(ID, &params, &r);
     match (r, originals) {
         (Ok(answer), Some(originals)) => remove(app, ctx, answer, originals),
-        // (when the library could not be saved it still names the originals on disk: they stay)
-        (Err(e), _) => {
+        // the library could not be saved, so on disk it still names the originals: they stay, for Undo too
+        (Err(e), Some(originals)) => {
+            originals.keep(&mut app.session);
+            app.toast_error(ctx, format!("{} {}", e.message, crate::i18n::tr("The original folder was kept beside the copy.")));
+        }
+        (Err(e), None) => {
             app.toast_error(ctx, e.message);
-            // a refused copy is removed again, which can take a while on a share
-            let _ = crate::tasks::spawn(app, REMOVING, None, move || drop(copied), |_, _, ()| {});
+            drop_copy(app, copied);
         }
         (Ok(_), None) => {}
     }
+}
+
+fn say_stopped(app: &mut LightcraftApp, ctx: &egui::Context) {
+    app.toast(ctx, crate::i18n::tr("Moving the folder stopped: it is where it was"));
+}
+
+/// Removes a copy that isn't used, off the UI thread: that can take a while on a share.
+fn drop_copy(app: &mut LightcraftApp, copied: CopiedFolder) {
+    let _ = crate::tasks::spawn(app, REMOVING, None, move || drop(copied), |_, _, ()| {});
 }
 
 fn remove(app: &mut LightcraftApp, ctx: &egui::Context, mut answer: Value, originals: Originals) {

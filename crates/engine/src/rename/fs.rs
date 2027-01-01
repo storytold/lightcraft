@@ -674,8 +674,8 @@ fn move_across_volumes(fs: &RealFs, a: &Path, b: &Path) -> std::io::Result<()> {
 /// Move the folder `a` to `b` (which must not exist) on another volume, where a rename can't: the
 /// folder is built under a hidden name beside `b`, each file copied with
 /// [`MoveFs::copy_no_replace`] and compared with its original byte for byte, and it takes `b`'s
-/// name only once complete. Anything that fails before that removes the partial copy and keeps `a`
-/// as it was. The originals are not removed here: the caller removes them with
+/// name only once complete, with the originals unchanged meanwhile. Anything that fails before that
+/// removes the partial copy and keeps `a` as it was. The originals are not removed here: the caller removes them with
 /// [`Copied::remove_originals`] once the move is final (the photos point at `b`), or takes the
 /// copy back with [`Copied::remove_copies`]. A link or other special file inside `a` is refused: a
 /// link's target isn't the folder's to move, and copying it would turn it into a plain file.
@@ -688,7 +688,7 @@ pub(crate) fn move_folder_across_volumes(a: &Path, b: &Path, watch: &CopyWatch<'
     let mut partial = None;
     for k in 0..1000u32 {
         let candidate = temporary_beside(b, "partial", k);
-        match std::fs::create_dir(&candidate) {
+        match create_private_dir(&candidate) {
             Ok(()) => {
                 partial = Some(candidate);
                 break;
@@ -700,6 +700,8 @@ pub(crate) fn move_folder_across_volumes(a: &Path, b: &Path, watch: &CopyWatch<'
     let partial = partial.ok_or_else(|| std::io::Error::other(format!("no free temporary name beside {}", b.display())))?;
     let mut copied = Copied::default();
     let placed = copy_tree(a, &partial, &mut copied, &Copying { watch, total, done: std::cell::Cell::new(0) }).and_then(|()| {
+        copied.dirs.push((Checked { path: a.to_path_buf(), stamp: None }, Checked { path: partial.clone(), stamp: None }));
+        copied.still_whole(watch)?;
         keep_folder_attributes(a, &partial);
         watch.check()?;
         if b.exists() {
@@ -714,11 +716,23 @@ pub(crate) fn move_folder_across_volumes(a: &Path, b: &Path, watch: &CopyWatch<'
     // the copies were checked under the hidden name, which is `b` now
     for (_, copy) in copied.files.iter_mut().chain(copied.dirs.iter_mut()) {
         if let Ok(rel) = copy.path.strip_prefix(&partial) {
-            copy.path = b.join(rel);
+            // (joining an empty path would leave a slash at the end)
+            copy.path = if rel.as_os_str().is_empty() { b.to_path_buf() } else { b.join(rel) };
         }
     }
-    copied.dirs.push((Checked { path: a.to_path_buf(), stamp: None }, Checked { path: b.to_path_buf(), stamp: None }));
     Ok(copied)
+}
+
+/// A folder only its owner can look into, so nobody else reads a private folder's files while they are copied. It gets
+/// the original's permissions once whole ([`keep_folder_attributes`]).
+fn create_private_dir(p: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(p)
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir(p)
 }
 
 /// Follows a copy to another drive: `progress` gets the bytes copied, the bytes in all and the name of the file being
@@ -894,6 +908,20 @@ impl Stamp {
     }
 }
 
+/// Whether the file of a pair that stays still is the one that was checked: a plain file of that size and date. It is
+/// opened, so a share answers for it now and not from what the system remembers. Its identity isn't compared: the folder
+/// it is in was renamed since, and some shares make the identity up from the path. Nor is the date to the last digit: a
+/// drive can round it once the file is closed (FAT to two seconds).
+fn still_holds(f: &Checked) -> bool {
+    let now = crate::import_move::open_input(&f.path).and_then(|(file, len)| Ok((len, file.metadata()?.modified().ok())));
+    let (Some(then), Ok((len, modified))) = (f.stamp, now) else { return false };
+    let close = match (then.modified, modified) {
+        (Some(a), Some(b)) => a.duration_since(b).unwrap_or_else(|e| e.duration()) <= std::time::Duration::from_secs(2),
+        (a, b) => a == b,
+    };
+    len == then.len && close
+}
+
 /// A path [`copy_tree`] checked; files carry their [`Stamp`] at the check, folders none.
 #[derive(Debug)]
 pub(crate) struct Checked {
@@ -912,17 +940,23 @@ pub(crate) struct Copied {
 }
 
 impl Copied {
-    /// Whether the folder still holds exactly the files that were copied, none changed, added or gone since: the copy
-    /// can take its place. Names the first difference.
-    pub(crate) fn originals_unchanged(&self) -> std::io::Result<()> {
-        let changed = |p: &Path| Err(std::io::Error::other(format!("{} changed while the folder was being copied", p.display())));
-        for (original, _) in &self.files {
+    /// Whether the folder still holds exactly the files that were copied, none changed, added or gone since, and every
+    /// copy is there: the copy can take its place. Names the first difference.
+    fn still_whole(&self, watch: &CopyWatch<'_>) -> std::io::Result<()> {
+        let changed =
+            |p: &Path| Err(std::io::Error::other(format!("{} changed while the folder was being copied: nothing was moved, try again", p.display())));
+        for (original, copy) in &self.files {
+            watch.check()?;
             if Stamp::of(&original.path).ok() != original.stamp {
                 return changed(&original.path);
+            }
+            if !still_holds(copy) {
+                return changed(&copy.path);
             }
         }
         let known: HashSet<&Path> = self.files.iter().chain(&self.dirs).map(|(o, _)| o.path.as_path()).collect();
         for (dir, _) in &self.dirs {
+            watch.check()?;
             for entry in std::fs::read_dir(&dir.path)? {
                 let p = entry?.path();
                 if !known.contains(p.as_path()) && !self.companions.contains(&p) {
@@ -934,18 +968,23 @@ impl Copied {
     }
 
     /// The move is final: remove the originals, each only while it is still the file that was
-    /// checked (one changed or replaced since stays), then their folders, each only when empty (a
+    /// checked (one changed or replaced since stays) and its copy is there, then their folders, each only when empty (a
     /// file that arrived after its folder was copied keeps its folder). The first error, after
     /// trying everything.
     pub(crate) fn remove_originals(&self) -> std::io::Result<()> {
-        remove_checked(self.files.iter().map(|(o, _)| o), self.dirs.iter().map(|(o, _)| o))
+        remove_checked(self.files.iter().map(|(o, c)| (o, still_holds(c), c)), self.dirs.iter().map(|(o, _)| o))
     }
 
     /// The move is taken back while the originals are all still in place: remove the copies the
-    /// same way (one changed since stays, with its folder).
+    /// same way (one changed since stays, with its folder, and so does one whose original is gone; an original edited
+    /// since is the newer of the two).
     pub(crate) fn remove_copies(&self) -> std::io::Result<()> {
-        remove_checked(self.files.iter().map(|(_, c)| c), self.dirs.iter().map(|(_, c)| c))
+        remove_checked(self.files.iter().map(|(o, c)| (c, is_there(o), o)), self.dirs.iter().map(|(_, c)| c))
     }
+}
+
+fn is_there(f: &Checked) -> bool {
+    crate::import_move::open_input(&f.path).is_ok()
 }
 
 /// Copies and originals that are both on disk after a step the catalog took only in part, carried by the undo or redo
@@ -968,10 +1007,21 @@ impl KeptCopies {
         KeptCopies { to_originals: !self.to_originals, ..self }
     }
 
+    /// Refuses the step back to the originals when one of them is gone: the photos stay with the copies.
+    pub(crate) fn can_step(&self) -> std::io::Result<()> {
+        match self.copied.files.iter().find(|(o, _)| self.to_originals && !is_there(o)) {
+            Some((o, _)) => Err(std::io::Error::other(format!("{} is not there any more", o.path.display()))),
+            None => Ok(()),
+        }
+    }
+
     /// The catalog took the step: remove the copies when no photo points at them any more, else what the opposite
-    /// step carries.
-    pub(crate) fn step_taken(self) -> Option<KeptCopies> {
-        if !self.to_originals {
+    /// step carries. A step taken only in part before can end with photos on both sides, whichever way it went, so the
+    /// catalog itself is asked.
+    pub(crate) fn step_taken(self, catalog: &lightcraft_catalog::Catalog) -> Option<KeptCopies> {
+        let copies: HashSet<&Path> = self.copied.files.iter().map(|(_, c)| c.path.as_path()).collect();
+        let in_use = |s: &lightcraft_catalog::Source| matches!(s, lightcraft_catalog::Source::File { path } if copies.contains(Path::new(path)));
+        if !self.to_originals || catalog.photos().any(|p| in_use(&p.source)) {
             return Some(self.turned());
         }
         if let Err(e) = self.copied.remove_copies() {
@@ -1018,7 +1068,7 @@ fn copy_tree(a: &Path, b: &Path, copied: &mut Copied, at: &Copying<'_>) -> std::
                     Ok(())
                 }),
             )?;
-            if !same_contents(&from, &to)? {
+            if !crate::import_move::same_bytes_while(&from, &to, &|| at.watch.check())? {
                 return Err(std::io::Error::other(format!("the copy at {} did not match the original; the original was kept", to.display())));
             }
             keep_file_attributes(&from, &to);
@@ -1033,11 +1083,17 @@ fn copy_tree(a: &Path, b: &Path, copied: &mut Copied, at: &Copying<'_>) -> std::
 
 /// Remove `files`, then `dirs` when empty. A file is first moved aside to a hidden name, so no
 /// one can put another file under its name in the meantime, and removed only when it is still the
-/// one checked; otherwise it gets its name back.
-fn remove_checked<'a>(files: impl Iterator<Item = &'a Checked>, dirs: impl Iterator<Item = &'a Checked>) -> std::io::Result<()> {
+/// one checked; otherwise it gets its name back. Each comes with the other file of its pair, and stays when that one
+/// isn't there to stand in for it (`false`): it may be the last one.
+fn remove_checked<'a>(files: impl Iterator<Item = (&'a Checked, bool, &'a Checked)>, dirs: impl Iterator<Item = &'a Checked>) -> std::io::Result<()> {
     let mut first = Ok(());
-    for f in files {
-        if let Err(e) = remove_if_unchanged(f) {
+    for (f, other_there, other) in files {
+        let removed = if other_there {
+            remove_if_unchanged(f)
+        } else {
+            Err(std::io::Error::other(format!("{} is missing or has changed, so {} was kept", other.path.display(), f.path.display())))
+        };
+        if let Err(e) = removed {
             first = first.and(Err(e));
         }
     }
@@ -1384,6 +1440,57 @@ mod folder_move_tests {
         assert_eq!(left, ["b.xmp"], "nothing hidden is left");
     }
 
+    /// Cleaning up either side never takes the last file of a pair: one whose other half is gone, or (an original) whose
+    /// copy no longer holds what was checked, stays.
+    #[test]
+    fn the_last_file_of_a_pair_is_kept() {
+        let dir = scratch("last");
+        let pair = |tag: &str| {
+            let a = dir.join(tag).join("trip");
+            std::fs::create_dir_all(&a).unwrap();
+            for n in ["a.jpg", "b.jpg", "c.jpg"] {
+                std::fs::write(a.join(n), b"photo").unwrap();
+            }
+            let copied = copied_from(&a);
+            (a.clone(), a.with_file_name("copy"), copied)
+        };
+        let (a, b, copied) = pair("forward");
+        std::fs::remove_file(b.join("a.jpg")).unwrap();
+        std::fs::write(b.join("b.jpg"), b"cut").unwrap();
+        let (forward, originals) = (copied.remove_originals(), names(&a));
+        let (a, b, copied) = pair("back");
+        std::fs::remove_file(a.join("a.jpg")).unwrap();
+        let (back, copies) = (copied.remove_copies(), names(&b));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(forward.is_err() && back.is_err(), "says what was kept");
+        assert_eq!(originals, ["a.jpg", "b.jpg"]);
+        assert_eq!(copies, ["a.jpg"]);
+    }
+
+    /// The step back to the originals leaves the copies while a photo still points at one (a step taken in part before
+    /// can end that way), and is refused once an original is gone.
+    #[test]
+    fn kept_copies_in_use_stay() {
+        use lightcraft_catalog::{Catalog, Op, Photo, Source};
+        let dir = scratch("in-use");
+        let (a, b) = (dir.join("trip"), dir.join("copy"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::write(a.join("a.jpg"), b"A").unwrap();
+        let kept = super::KeptCopies::new(unwatched(|w| move_folder_across_volumes(&a, &b, w)).unwrap());
+        let mut catalog = Catalog::default();
+        let id = catalog.alloc_photo_id();
+        let source = Source::File { path: b.join("a.jpg").to_string_lossy().into() };
+        catalog.apply(Op::AddPhoto { photo: Box::new(Photo::new(id, source, "a.jpg", "JPEG", 60, 40, "")) }).unwrap();
+        let could = kept.can_step().is_ok();
+        let still_tracked = kept.clone().step_taken(&catalog).is_some();
+        let copy = b.join("a.jpg").exists();
+        std::fs::remove_file(a.join("a.jpg")).unwrap();
+        let can = kept.can_step().is_ok();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(could && still_tracked && copy);
+        assert!(!can, "the photos stay with the copies");
+    }
+
     /// Copies some photos still point at survive a step away from the originals, and go with the one back to them.
     #[test]
     fn kept_copies_go_only_with_the_step_back_to_the_originals() {
@@ -1392,9 +1499,10 @@ mod folder_move_tests {
         std::fs::create_dir_all(&a).unwrap();
         std::fs::write(a.join("a.jpg"), b"A").unwrap();
         let kept = super::KeptCopies::new(unwatched(|w| move_folder_across_volumes(&a, &b, w)).unwrap());
-        let back = kept.turned().step_taken();
+        let catalog = lightcraft_catalog::Catalog::default();
+        let back = kept.turned().step_taken(&catalog);
         let after_away = b.join("a.jpg").exists();
-        let left = back.map(super::KeptCopies::step_taken);
+        let left = back.map(|k| k.step_taken(&catalog));
         let (after_back, original) = (b.exists(), a.join("a.jpg").exists());
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(after_away, "still tracked, still there");
@@ -1424,30 +1532,32 @@ mod folder_move_tests {
         assert!(left.is_empty(), "nothing left at the destination: {left:?}");
     }
 
-    /// A file edited, added or removed after the copy shows, so the stale copy isn't taken for the folder.
+    /// A file edited, added or removed after the copy shows, and so does a copy that went missing, so neither a stale nor
+    /// a broken copy is taken for the folder.
     #[test]
     fn a_change_after_the_copy_is_noticed() {
         let dir = scratch("noticed");
-        type Change = fn(&std::path::Path);
-        let changes: [Change; 3] = [
-            |a| std::fs::write(a.join("a.xmp"), b"edited").unwrap(),
-            |a| std::fs::write(a.join("sub/new.xmp"), b"new").unwrap(),
-            |a| std::fs::remove_file(a.join("a.xmp")).unwrap(),
+        type Change = fn(&std::path::Path, &std::path::Path);
+        let changes: [Change; 4] = [
+            |a, _| std::fs::write(a.join("a.xmp"), b"edited").unwrap(),
+            |a, _| std::fs::write(a.join("sub/new.xmp"), b"new").unwrap(),
+            |a, _| std::fs::remove_file(a.join("a.xmp")).unwrap(),
+            |_, b| std::fs::remove_file(b.join("a.xmp")).unwrap(),
         ];
         let seen = changes.map(|change| {
             let (a, b) = (dir.join("trip"), dir.join("copy"));
             std::fs::create_dir_all(a.join("sub")).unwrap();
             std::fs::write(a.join("a.xmp"), b"old").unwrap();
             let copied = unwatched(|w| move_folder_across_volumes(&a, &b, w)).unwrap();
-            let before = copied.originals_unchanged().is_ok();
-            change(&a);
-            let after = copied.originals_unchanged().is_ok();
+            let before = unwatched(|w| copied.still_whole(w)).is_ok();
+            change(&a, &b);
+            let after = unwatched(|w| copied.still_whole(w)).is_ok();
             std::fs::remove_dir_all(&a).unwrap();
             std::fs::remove_dir_all(&b).unwrap();
             (before, after)
         });
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(seen, [(true, false); 3]);
+        assert_eq!(seen, [(true, false); 4]);
     }
 
     /// A folder and a file with names at the length limit copy and are removed: the temporary names fit too.

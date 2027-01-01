@@ -261,3 +261,19 @@ fn a_move_to_another_drive_can_be_stopped() {
     assert!(dir.0.join("trip/a.png").exists() && dir.0.join("trip/large.bin").exists());
     assert_eq!(std::fs::read_dir(&there.0).unwrap().count(), 0, "nothing is left on the other drive");
 }
+
+/// The row still offers ✕ once the last file is copied, until the next frame: stopped then, nothing is moved either.
+#[cfg(unix)]
+#[test]
+fn a_move_to_another_drive_stopped_after_the_last_file_is_not_applied() {
+    let dir = Scratch::new("other-drive-late");
+    let Some(there) = other_drive(&dir, "late") else { return };
+    let (mut h, _, _) = app_with_trip(&dir);
+    let ctx = egui::Context::default();
+    crate::panels::left::move_folder_to(&mut h.app, &ctx, &dir.path("trip"), &there.path(""));
+    crate::tasks::wait_until_ready(&mut h.app, crate::folder_copy::COPYING);
+    assert_eq!(h.app.session.activity.cancel_all(), 1);
+    assert!(h.step_until(SETTLE, |h| h.app.tasks.is_empty()));
+    assert!(dir.0.join("trip/a.png").exists(), "the folder is where it was");
+    assert_eq!(std::fs::read_dir(&there.0).unwrap().count(), 0, "nothing is left on the other drive");
+}

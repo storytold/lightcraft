@@ -438,8 +438,9 @@ impl FolderCopy {
         Ok(Some(FolderCopy { from, to, library: s.library_generation() }))
     }
 
-    /// Copy and check every file. `progress` gets the bytes done, the bytes in all and the file's name. Stopped through
-    /// `cancel` it fails with `"cancelled"`, and leaves nothing behind.
+    /// Copy and check every file, and check at the end that the folder is still the one that was copied (an edit saved to
+    /// a sidecar meanwhile refuses the move). `progress` gets the bytes done, the bytes in all and the file's name.
+    /// Stopped through `cancel` it fails with `"cancelled"`. Failed, it leaves nothing behind.
     pub fn run(self, cancel: &std::sync::atomic::AtomicBool, progress: &dyn Fn(u64, u64, &str)) -> std::result::Result<CopiedFolder, String> {
         let change = copy_folder(&self.from, &self.to, &crate::rename::CopyWatch { cancel, progress })?;
         Ok(CopiedFolder { plan: self, change: Some(change) })
@@ -454,15 +455,16 @@ pub struct CopiedFolder {
 
 impl CopiedFolder {
     /// Point the photos at the copy, as one undo step → the command's answer, and the originals left to remove. Refused
-    /// when another library is open or the folder changed since it was copied (an edit saved to a sidecar, say).
+    /// when another library is open or the copy is gone. It looks at no file: [`FolderCopy::run`] did, off the UI thread,
+    /// and [`Originals::remove`] keeps an original that changed since or whose copy is missing.
     pub fn apply(&mut self, s: &mut Session) -> Result<(Value, Originals)> {
         s.refuse_while_trashing(MOVE)?;
         if s.library_generation() != self.plan.library {
             return Err(bad(MOVE, "another library was opened while the folder was being copied"));
         }
         let (from, to) = check_folder_move(s, &self.plan.from, &self.plan.to).map_err(|e| bad(MOVE, e))?;
-        if let Some(copied) = self.change.as_ref().and_then(|c| c.copied.as_ref()) {
-            copied.originals_unchanged().map_err(|e| bad(MOVE, format!("{e}: nothing was moved, try again")))?;
+        if !Path::new(&to).is_dir() {
+            return Err(bad(MOVE, format!("{to} is gone: nothing was moved")));
         }
         let change = self.change.take().ok_or_else(|| bad(MOVE, "the folder was moved already"))?;
         let (moved, change) = commit_folder_move(s, &from, &to, change).map_err(|e| bad(MOVE, e))?;
@@ -485,6 +487,15 @@ impl Originals {
     /// Remove them; what had to be kept, if anything, and why.
     pub fn remove(self) -> Option<String> {
         self.0.finish()
+    }
+
+    /// Keep them beside the copy: the move was applied but the library could not be saved, so on disk it still names
+    /// them. Undo then points the photos back at them and removes the copy, rather than moving the folder onto them.
+    pub fn keep(self, s: &mut Session) {
+        let is_this_move = |e: &crate::UndoEntry| e.folder.as_ref().is_some_and(|f| f.from == self.0.to && f.to == self.0.from);
+        if s.undo.last().is_some_and(is_this_move) {
+            keep_both(s, self.0);
+        }
     }
 }
 
@@ -1072,7 +1083,7 @@ fn commit_folder_move(s: &mut Session, from: &str, to: &str, change: FolderChang
     if let Err(e) = s.commit_with_folder(&label, Op::Batch { ops }, folder) {
         if matches!(e, crate::EngineError::Catalog(lightcraft_catalog::CatalogError::PartlyApplied { .. })) {
             // part of it stays, and the undo step that takes it back renames the folder: it stays where it is
-            keep_partly_applied(s, change);
+            keep_both(s, change);
             return Err(e.to_string());
         }
         // the catalog didn't take it: put the folder back where the photos still point
@@ -1083,10 +1094,11 @@ fn commit_folder_move(s: &mut Session, from: &str, to: &str, change: FolderChang
     Ok((Moved { relinked: n, in_library, kept: None }, change))
 }
 
-/// A folder change whose step the catalog took only in part. A rename stays, for the step's undo to rename it back.
-/// A copy to another drive keeps its originals too, where the photos not relinked still point: the undo step can't
-/// move the folder back onto them, so it only takes the catalog back and then removes the checked copies.
-pub(crate) fn keep_partly_applied(s: &mut Session, change: FolderChange) {
+/// A folder change whose step the catalog took only in part, or could not save. A rename stays, for the step's undo to
+/// rename it back. A copy to another drive keeps its originals too, where photos not relinked (or the library on disk)
+/// still point: the undo step can't move the folder back onto them, so it only takes the catalog back and then removes
+/// the checked copies.
+pub(crate) fn keep_both(s: &mut Session, change: FolderChange) {
     if let Some(copies) = change.into_copies()
         && let Some(e) = s.undo.last_mut()
     {

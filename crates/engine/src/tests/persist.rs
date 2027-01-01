@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use lightcraft_catalog::{Flag, MemStore, SnapshotPolicy, Store};
+use lightcraft_catalog::{Flag, MemStore, Op, Photo, SnapshotPolicy, Source, Store};
 use serde_json::json;
 
 use crate::library::{LibraryStores, LibraryWarningKind};
@@ -922,6 +922,45 @@ fn failed_append_of_undo_is_reported_and_retried() {
     s.persist().unwrap();
     drop(s);
     assert_eq!(open(&store, true).catalog.photo(id).unwrap().rating, before);
+}
+
+/// A folder moved to another drive when the library can't be saved: on disk it still names the originals, so they stay
+/// beside the copy, and Undo points the photos back at them and removes the copy.
+#[test]
+fn a_folder_moved_to_another_drive_unsaved_keeps_its_originals_for_undo() {
+    let dir = super::TestDir::new("unsaved-folder-move");
+    let Some(other) = super::move_to_share::other_device(&dir) else { return };
+    let share = other.join(format!("lc-share-unsaved-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&share);
+    std::fs::create_dir_all(&share).unwrap();
+    let store = Flaky::default();
+    let mut s = open(&store, false);
+    std::fs::create_dir_all(dir.join("trip")).unwrap();
+    let original = dir.join("trip/a.jpg");
+    std::fs::write(&original, b"A").unwrap();
+    let id = s.catalog.alloc_photo_id();
+    let source = Source::File { path: original.to_string_lossy().into() };
+    s.commit("Add", Op::AddPhoto { photo: Box::new(Photo::new(id, source.clone(), "a.jpg", "JPEG", 60, 40, "")) }).unwrap();
+    let p = json!({"path": dir.join("trip").to_string_lossy(), "into": share.to_string_lossy()});
+    let copy = crate::cmd::FolderCopy::plan(&mut s, &p).unwrap().expect("another drive");
+    let mut copied = copy.run(&AtomicBool::new(false), &|_, _, _| {}).unwrap();
+    store.set_failing(true);
+    let mut left = None;
+    let moved = s.execute_fn("folder.move", |s| {
+        let (answer, originals) = copied.apply(s)?;
+        left = Some(originals);
+        Ok(answer)
+    });
+    left.expect("applied in memory").keep(&mut s);
+    store.set_failing(false);
+    let both = original.exists() && share.join("trip/a.jpg").exists();
+    let undone = s.execute("edit.undo", &json!({}));
+    let (back, copy_gone) = (s.catalog.photo(id).unwrap().source == source, !share.join("trip").exists());
+    let _ = std::fs::remove_dir_all(&share);
+    assert!(matches!(moved, Err(EngineError::NotSaved(_))), "{moved:?}");
+    assert!(both, "the originals stay while the library on disk names them");
+    assert!(undone.is_ok(), "{undone:?}");
+    assert!(back && copy_gone && original.exists());
 }
 
 /// A failed compaction is not a failed command: the command's own records were appended.

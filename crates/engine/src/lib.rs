@@ -1026,6 +1026,9 @@ pub struct Session {
     /// Set by a command that has made or erased files a caller must learn of even when the catalog can't be saved: the
     /// save's error is then `notSaved` in its result, in place of [`EngineError::NotSaved`]; consumed when the command ends.
     pub(crate) not_saved_in_result: bool,
+    /// What an undo or redo that moved a folder to another drive had to leave of the original, and why; taken by the
+    /// step's result.
+    pub(crate) folder_kept: Option<String>,
     /// The running command published files whose History boundaries are still queued, perhaps from an earlier export:
     /// a failed save is that command's too, though it added no record of its own. Consumed when the command ends.
     pub(crate) boundary_to_save: bool,
@@ -1414,6 +1417,7 @@ impl Session {
             skip_auto_write: false,
             skip_auto_version: false,
             not_saved_in_result: false,
+            folder_kept: None,
             boundary_to_save: false,
             boundary_unsaved: false,
             prefs_not_saved_told: false,
@@ -2719,7 +2723,8 @@ impl Session {
             leave_sidecars: e.leave_sidecars,
             masks_in_place,
         });
-        Ok(noted(undo_label_text(&e.label).to_string(), note))
+        let kept = self.folder_kept.take().map(|why| format!("some of the original folder was kept: {why}"));
+        Ok(noted(undo_label_text(&e.label).to_string(), note.or(kept)))
     }
 
     /// The step that takes back what an undo or redo step (`e`) left in the catalog when it failed part-way
@@ -2877,7 +2882,8 @@ impl Session {
         {
             log::warn!("library: the folder {} was made again, but its record is not on disk yet: {err}", f.to);
         }
-        Ok(noted(undo_label_text(&e.label).to_string(), note))
+        let kept = self.folder_kept.take().map(|why| format!("some of the original folder was kept: {why}"));
+        Ok(noted(undo_label_text(&e.label).to_string(), note.or(kept)))
     }
 
     /// The mark ([`UndoEntry::masks_in_place`]) of a step about to be taken back or done again, for the step that does
@@ -2978,6 +2984,9 @@ impl Session {
         // Unrelated metadata history must remain usable while a sidecar is still unwritable.
         // the folder to rename on disk, if the step has one (one whose copies are already beside the originals moves nothing)
         let own_copies = entry.copies.clone();
+        if let Some(c) = &own_copies {
+            c.can_step().map_err(|e| EngineError::Other(format!("can't move the folder back: {e}")))?;
+        }
         let on_disk = entry.folder.as_ref().filter(|f| f.on_disk && own_copies.is_none());
         if on_disk.is_some() || !entry.retry_sidecars.is_empty() || !self.file_moves(&entry.op).is_empty() {
             self.repair_sidecars_with(fs).map_err(|e| EngineError::Other(format!("can't move the files back: {e}")))?;
@@ -3033,10 +3042,8 @@ impl Session {
         match self.apply_through(op.clone(), Catalog::apply, true, verified.as_ref()) {
             Ok(mut inv) => {
                 self.remember_committed_develop(op, true);
-                if let Some(c) = change.take() {
-                    c.finish();
-                }
-                entry.copies = own_copies.and_then(rename::KeptCopies::step_taken);
+                self.folder_kept = change.take().and_then(cmd::browse::FolderChange::finish);
+                entry.copies = own_copies.and_then(|c| c.step_taken(&self.catalog));
                 if !completed.is_empty() {
                     rename::repair_inverse_names(&mut inv);
                 }
