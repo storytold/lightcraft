@@ -8,7 +8,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
-use crate::import::{ScanRead, TurnedLook, Unmeasured};
+use crate::import::{CatalogScans, ScanRead, TurnedLook, Unmeasured};
 use crate::lightroom_sqlite::{Database, FileSource, LiveTable, Value as SqlValue};
 use lightcraft_catalog::{Album, Flag, Op, Photo, PhotoId, Source};
 use lightcraft_geom::Orientation;
@@ -1152,8 +1152,8 @@ fn back_to_file_import_look(p: &mut Photo, untouched: bool) -> bool {
 }
 
 /// A new virtual copy that took its master's import look (`took_look`) has the look's measurement, made under the
-/// look's own orientation. Where the copy's orientation puts the crop on another part of the scan, a measurement this
-/// import's scan made gives way to the one `read` made of that part, and the reason it is reported with is that part's.
+/// look's own orientation. A different orientation can change which pixels the crop samples. Replace a scan-derived
+/// measurement with the copy's own result and use its Auto white balance on the resulting conversion.
 fn measure_turned_copy(
     s: &crate::Session,
     copy: &mut Photo,
@@ -1162,11 +1162,12 @@ fn measure_turned_copy(
     failures: &mut HashMap<PhotoId, Unmeasured>,
 ) {
     let Some(read) = read.filter(|_| took_look) else { return };
-    if crate::import::same_scan_area(&copy.import_defaults(), &copy.develop) {
+    if crate::import::same_scan_inputs(&copy.import_defaults(), &copy.develop) {
         return;
     }
     let mut d = (*copy.develop).clone();
     if let Some(why) = read.fill(s, &mut d) {
+        read.apply_auto(s, copy, &mut d);
         copy.develop = Arc::new(d);
         failures.entry(copy.id).or_default().settings = why;
     }
@@ -1861,6 +1862,38 @@ struct RowMerge<'a> {
     notes: &'a mut Vec<String>,
 }
 
+fn xmp_shape(p: &Photo, src: &CatalogPhoto, offline: bool) -> XmpShape {
+    let crop_frame = crop_frame(src);
+    let orientation = crop_frame.map(|frame| frame.orientation).unwrap_or_default();
+    // Offline records have the file's stored size. Earlier imports can still carry that size.
+    let offline = offline
+        || (orientation.swaps_axes()
+            && p.width != p.height
+            && (i64::from(p.width), i64::from(p.height)) == (number(&src.image, "fileWidth"), number(&src.image, "fileHeight")));
+    XmpShape { orientation, stored_aspect: stored_aspect(src), offline, untouched: src.untouched, crop_frame }
+}
+
+pub(crate) type CatalogScanRows<'a> = HashMap<String, Vec<&'a CatalogPhoto>>;
+
+/// Predict the packet's conversion, keeping the file's crop for measurement.
+pub(crate) fn catalog_scan_settings(
+    file: &Photo,
+    src: &CatalogPhoto,
+    frame: lightcraft_meta::RegionFrame,
+    luts: &[crate::cmd::lut_profiles::LutProfile],
+    now: &str,
+) -> Option<Arc<lightcraft_develop::DevelopSettings>> {
+    let mut p = file.clone();
+    let key = (crate::crs::Target::for_photo(&p), frame);
+    let packet = CatalogPacket::parse(src, key).ok()?;
+    packet.data.develop.as_ref()?;
+    let shape = xmp_shape(&p, src, false);
+    merge_catalog_xmp(&mut p, packet.data, shape, luts, now);
+    // Crop geometry from the packet takes effect after measuring.
+    Arc::make_mut(&mut p.develop).crop.geometry = file.develop.crop.geometry;
+    Some(p.develop)
+}
+
 fn apply_row_xmp(
     s: &crate::Session,
     p: &mut Photo,
@@ -1870,18 +1903,9 @@ fn apply_row_xmp(
     merge: &mut RowMerge<'_>,
 ) -> bool {
     let RowMerge { now, kept, warnings, notes } = merge;
-    let crop_frame = crop_frame(src);
-    let orientation = crop_frame.map(|frame| frame.orientation).unwrap_or_default();
-    let stored_aspect = stored_aspect(src);
     let Some(sidecar) = sidecar else { return false };
     let stored_frame = s.xmp.region_frame;
-    // a record kept from an earlier offline import (or a copy of one) still has the file's size as stored: it
-    // is the catalog's own size for the file, and only a turned photo's shown size differs from it
-    let stored_sized = offline
-        || (orientation.swaps_axes()
-            && p.width != p.height
-            && (i64::from(p.width), i64::from(p.height)) == (number(&src.image, "fileWidth"), number(&src.image, "fileHeight")));
-    let shape = XmpShape { orientation, stored_aspect, offline: stored_sized, untouched: src.untouched, crop_frame };
+    let shape = xmp_shape(p, src, offline);
     let before = p.develop.profile.clone();
     let key = (crate::crs::Target::for_photo(p), stored_frame);
     match sidecar.get(key, || CatalogPacket::parse(src, key)) {
@@ -1928,7 +1952,6 @@ fn content_duplicate(
     file: Option<&crate::import::FileFacts>,
     now: &str,
     kept: &mut bool,
-    scan_failures: &mut HashMap<PhotoId, Unmeasured>,
 ) -> Photo {
     // Catalogs can contain distinct originals with identical bytes and independent edits.
     // The new record takes only what the bytes determine from the photo with the same
@@ -1957,7 +1980,7 @@ fn content_duplicate(
     p.preview_only = duplicate.preview_only.clone();
     p.preview_checked = duplicate.preview_checked.clone();
     p.sensor_promoted = duplicate.sensor_promoted;
-    let mut file = file.cloned().unwrap_or_else(|| {
+    let file = file.cloned().unwrap_or_else(|| {
         // (the file wasn't read: only the exposure description, which no command edits;
         // not GPS, which placing a photo on the map does, nor the capture time, which
         // Edit Capture Time does)
@@ -1982,23 +2005,17 @@ fn content_duplicate(
     // (as-shot white balance, embedded lens corrections, the default preset), its XMP
     // sidecar; the catalog's settings and metadata apply on top
     let look = crate::import::LookDefaults::of(s);
-    let scan = file.scan.take();
     crate::import::start_from_file(s, look, &mut p, file, now, kept, &mut crate::import::OwnAuto::unread());
-    // a negative is measured as a file import measures it; why not, when it isn't
-    let failures = crate::import::store_measurement(s, scan, &mut p);
-    if failures.settings.is_some() || failures.look.is_some() {
-        scan_failures.insert(p.id, failures);
-    }
     p
 }
 
-fn file_scan_failures(files: &crate::import::ImportReport) -> HashMap<PhotoId, Unmeasured> {
+fn file_scan_failures(files: &crate::import::ImportReport, looks: HashMap<PhotoId, String>) -> HashMap<PhotoId, Unmeasured> {
     let mut failures: HashMap<PhotoId, Unmeasured> = HashMap::new();
     for n in &files.not_measured {
         failures.entry(PhotoId(n.id)).or_default().settings = Some(n.reason.clone());
     }
-    for (id, why) in &files.look_not_measured {
-        failures.entry(PhotoId(*id)).or_default().look = Some(why.clone());
+    for (id, why) in looks {
+        failures.entry(id).or_default().look = Some(why);
     }
     failures
 }
@@ -2139,10 +2156,27 @@ struct RowResults {
     unmeasured: BTreeMap<PhotoId, Option<String>>,
     /// The settings and import look can have different scan failures. Copies inherit the ones for their starting state.
     scan_failures: HashMap<PhotoId, Unmeasured>,
-    /// The scan reads for the untouched virtual copies of photos whose orientation turns the import look's crop.
-    turned_looks: HashMap<PhotoId, TurnedLook>,
+    /// File reads and original crops needed by later catalog packets and copies.
+    scans: HashMap<PhotoId, FileScan>,
     failed: Vec<(String, String)>,
     cloud_only: usize,
+}
+
+#[derive(Clone)]
+struct FileScan {
+    read: Arc<ScanRead>,
+    crop: lightcraft_develop::Crop,
+}
+
+impl FileScan {
+    fn new(read: Arc<ScanRead>, p: &Photo) -> Self {
+        Self { read, crop: p.develop.crop }
+    }
+}
+
+fn measure_catalog_packet(s: &crate::Session, p: &mut Photo, scan: Option<&FileScan>, failures: &mut HashMap<PhotoId, Unmeasured>) {
+    let Some(scan) = scan.filter(|_| !p.is_video() && crate::import::needs_measuring(&p.develop)) else { return };
+    failures.entry(p.id).or_default().settings = scan.read.fill_catalog(s, Arc::make_mut(&mut p.develop), scan.crop);
 }
 
 /// State a later row of the same file needs. Restore the original settings only while the live develop state still
@@ -2217,7 +2251,7 @@ impl LightroomApply {
         &mut self,
         s: &mut crate::Session,
         photos: Vec<MappedPhoto>,
-        files: crate::import::ImportReport,
+        (files, CatalogScans { added: reads, duplicates: mut duplicate_reads, look_failures }): (crate::import::ImportReport, CatalogScans),
         missing_sources: &HashSet<String>,
         cloud_only: usize,
     ) -> crate::Result<()> {
@@ -2234,8 +2268,9 @@ impl LightroomApply {
         let mut imported = files.imported.len();
         let just_imported: HashSet<PhotoId> = files.imported.iter().copied().map(PhotoId).collect();
         let mut promoted = HashSet::new();
-        let mut scan_failures = file_scan_failures(&files);
-        let mut turned_looks: HashMap<PhotoId, TurnedLook> = files.turned_looks.iter().map(|(id, read)| (PhotoId(*id), read.clone())).collect();
+        let mut scan_failures = file_scan_failures(&files, look_failures);
+        let mut scans: HashMap<PhotoId, FileScan> =
+            reads.into_iter().filter_map(|(id, read)| s.catalog.photo(id).map(|p| (id, FileScan::new(Arc::new(read), p)))).collect();
         let mut unmeasured = BTreeMap::new();
         let mut unmapped = BTreeMap::new();
         let mut preserved = HashSet::new();
@@ -2352,13 +2387,17 @@ impl LightroomApply {
                 // an untouched copy has its master's import look, not the edits the master was given
                 let took_look = back_to_file_import_look(&mut p, src.untouched);
                 inherit_scan_failures(&mut scan_failures, &self.rows.scan_failures, master_id, p.id, took_look);
-                let turned = turned_looks.get(&master_id).or_else(|| self.rows.turned_looks.get(&master_id));
+                let scan = scans.get(&master_id).or_else(|| self.rows.scans.get(&master_id)).cloned();
+                let turned = scan.as_ref().and_then(|scan| scan.read.turned_look(&p.develop));
                 measure_turned_copy(s, &mut p, took_look, turned, &mut scan_failures);
+                scans.extend(scan.map(|scan| (p.id, scan)));
                 p
             } else if let Some((duplicate, file)) = duplicates.get(&path).and_then(|(id, meta)| s.catalog.photo(*id).cloned().map(|p| (p, *meta))) {
-                let turned = file.and_then(|file| file.scan.as_ref()).and_then(ScanRead::turned_look);
-                let p = content_duplicate(s, &src.path, &duplicate, file, &now, &mut kept, &mut scan_failures);
-                turned_looks.extend(turned.map(|turned| (p.id, turned.clone())));
+                let mut p = content_duplicate(s, &src.path, &duplicate, file, &now, &mut kept);
+                let read = duplicate_reads.remove(&path);
+                let failures = crate::import::store_measurement(s, read.as_deref(), &mut p);
+                scan_failures.insert(p.id, failures);
+                scans.extend(read.map(|read| (p.id, FileScan::new(Arc::from(read), &p))));
                 p
             } else {
                 offline = true;
@@ -2447,6 +2486,8 @@ impl LightroomApply {
             if keep_develop {
                 (p.develop, p.edited, p.sidecar_read_profile, kept) = previous_develop;
             }
+            let scan = (read_xmp && !keep_develop && !src.untouched).then(|| scans.get(&p.id).or_else(|| self.rows.scans.get(&p.id))).flatten();
+            measure_catalog_packet(s, &mut p, scan, &mut scan_failures);
             profile_after_catalog_read(&mut p, read_xmp && !keep_develop);
             kept_own_profile.insert(p.id, kept);
             s.pin_import_denoisers(&mut p, &mut default_denoiser);
@@ -2505,6 +2546,8 @@ impl LightroomApply {
         self.index.photos.extend(indexed_photos);
         self.data.warnings.extend(warnings);
         self.rows.ids.extend(ids);
+        let copy_ids: HashSet<_> = copy_master_states.values().map(|p| p.id).collect();
+        scans.retain(|id, _| copy_ids.contains(id) || repeated_rows.contains_key(id));
         self.rows.copy_master_states.extend(copy_master_states);
         self.rows.repeated.extend(repeated_rows);
         self.rows.missing_listed.extend(missing_listed);
@@ -2516,7 +2559,7 @@ impl LightroomApply {
         self.rows.unmapped.extend(unmapped);
         self.rows.unmeasured.extend(unmeasured);
         self.rows.scan_failures.extend(scan_failures);
-        self.rows.turned_looks.extend(turned_looks);
+        self.rows.scans.extend(scans);
         self.rows.failed.extend(files.failed);
         self.rows.cloud_only += cloud_only;
         Ok(())
@@ -2774,7 +2817,7 @@ fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, context: Appl
             MappedPhoto::new(src, shape, s.xmp.region_frame)
         })
         .collect();
-    apply.batch(s, photos, files, missing_sources, 0)?;
+    apply.batch(s, photos, (files, CatalogScans::default()), missing_sources, 0)?;
     let report = apply.finish(s, true, archive_path.as_deref(), 0)?;
     *index = apply.index;
     s.merge_undo(s.undo.len().saturating_sub(undo0), "Import Lightroom Catalog");

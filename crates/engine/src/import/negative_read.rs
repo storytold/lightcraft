@@ -39,9 +39,13 @@ struct ScanInputs {
 
 impl ScanInputs {
     fn of(d: &DevelopSettings) -> Self {
+        Self::with_crop(d, d.crop)
+    }
+
+    fn with_crop(d: &DevelopSettings, crop: lightcraft_develop::Crop) -> Self {
         ScanInputs {
             orientation: d.orientation,
-            crop: d.crop,
+            crop,
             border: d.negative.measure_border,
             neutral: d.negative.measure_neutral,
             profile: Some(d.profile.id.clone()).filter(|id| crate::cmd::dcp_profiles::is_dcp_id(id)),
@@ -56,16 +60,9 @@ fn decoded_with(s: &crate::Session, inputs: &ScanInputs) -> Option<String> {
     inputs.profile.as_deref().and_then(|id| s.media.camera_profile_named(id)).map(|(id, _)| id)
 }
 
-/// Whether `a` and `b` frame the same part of the stored scan. A photo turned with its crop does; one turned under a crop
-/// that stays put only does when the crop is symmetric (the whole scan, say).
-pub(crate) fn same_scan_area(a: &DevelopSettings, b: &DevelopSettings) -> bool {
-    let area = |d: &DevelopSettings| {
-        let r = d.orientation.inverse().map_norm_rect(d.crop.geometry.rect);
-        let (mirrored, _) = d.orientation.to_parts();
-        let angle = if mirrored { -d.crop.geometry.angle } else { d.crop.geometry.angle };
-        [r.x0, r.y0, r.x1, r.y1, angle]
-    };
-    area(a).iter().zip(area(b)).all(|(a, b)| (a - b).abs() < 1e-9)
+/// A changed orientation or crop can change which stored pixels the measurement samples.
+pub(crate) fn same_scan_inputs(a: &DevelopSettings, b: &DevelopSettings) -> bool {
+    ScanInputs::of(a) == ScanInputs::of(b)
 }
 
 /// A file's measurement, with the inputs it was made with, or why the scan has none.
@@ -81,8 +78,10 @@ pub(crate) struct ScanRead {
     /// only the look needs a measurement, the whole read is the look's and this is `None`.)
     look: Option<Box<ScanRead>>,
     /// A catalog import's: the scan of the import look as an untouched virtual copy takes it, under the photo's own
-    /// orientation, when that frames another part of the scan than the look does.
-    turned: Option<Box<TurnedLook>>,
+    /// orientation, when its scan inputs differ from the look's.
+    turned: Vec<TurnedLook>,
+    /// Additional reads for conversions supplied by catalog XMP.
+    catalog: Vec<ScanRead>,
 }
 
 /// [`ScanRead::turned`].
@@ -92,6 +91,7 @@ pub(crate) struct TurnedLook {
     /// was stated (by a preset, say) and stays.
     replaces: Option<NegativeMeasurement>,
     read: ScanRead,
+    auto: Option<Arc<AutoRead>>,
 }
 
 impl TurnedLook {
@@ -108,6 +108,15 @@ impl TurnedLook {
             let failed = read.found.as_ref().err().filter(|_| read.inputs == ScanInputs::of(d) && read.is_current(s));
             failed.cloned().unwrap_or_else(|| CHANGED.into())
         }))
+    }
+
+    pub(crate) fn apply_auto(&self, s: &crate::Session, p: &Photo, d: &mut DevelopSettings) {
+        if d.wb.mode == lightcraft_develop::WbMode::Auto
+            && self.read.inputs == ScanInputs::of(d)
+            && let Some(auto) = &self.auto
+        {
+            auto.apply(s, p, d);
+        }
     }
 }
 
@@ -147,9 +156,25 @@ impl ScanRead {
         self.is_current(s)
     }
 
+    /// Catalog crops are applied after measurement. Match the conversion and decode against the file's crop.
+    pub(crate) fn fill_catalog(&self, s: &crate::Session, d: &mut DevelopSettings, file_crop: lightcraft_develop::Crop) -> Option<String> {
+        let crop = lightcraft_develop::Crop { geometry: file_crop.geometry, ..d.crop };
+        let inputs = ScanInputs::with_crop(d, crop);
+        let matched = self.reads().chain(&self.catalog).find(|r| r.inputs == inputs && r.is_current(s));
+        match matched.map(|r| &r.found) {
+            Some(Ok(m)) => {
+                d.negative.measured = Some(*m);
+                None
+            }
+            Some(Err(why)) => Some(why.clone()),
+            None => Some(CHANGED.into()),
+        }
+    }
+
     /// This read's [`ScanRead::turned`] one.
-    pub(crate) fn turned_look(&self) -> Option<&TurnedLook> {
-        self.turned.as_deref()
+    pub(crate) fn turned_look(&self, d: &DevelopSettings) -> Option<&TurnedLook> {
+        let inputs = ScanInputs::of(d);
+        self.turned.iter().find(|read| read.read.inputs == inputs).or(self.turned.first())
     }
 }
 
@@ -174,7 +199,7 @@ pub(crate) struct Unmeasured {
 /// inputs they were made with: its settings, its import look and its History steps (an Auto white balance is then worked
 /// out on the positive). Each takes its own, whether or not the others need one. A measurement made with a camera profile
 /// that the session no longer has (or has replaced) was made for other settings.
-pub(crate) fn store(s: &crate::Session, read: Option<ScanRead>, p: &mut Photo) -> Unmeasured {
+pub(crate) fn store(s: &crate::Session, read: Option<&ScanRead>, p: &mut Photo) -> Unmeasured {
     if p.is_video() {
         return Unmeasured::default();
     }
@@ -219,6 +244,113 @@ pub(super) struct ScanReader {
     now: String,
     /// A catalog import, whose virtual copies take a photo's import look under the photo's orientation.
     catalog: bool,
+}
+
+fn add_inputs(seen: &mut Vec<ScanInputs>, d: &DevelopSettings) -> bool {
+    let inputs = ScanInputs::of(d);
+    if seen.contains(&inputs) {
+        return false;
+    }
+    seen.push(inputs);
+    true
+}
+
+type ScanSource = (SourceRef, Option<String>);
+type ScanRequest = (ScanSource, Arc<DevelopSettings>);
+
+struct TurnedRequest {
+    scan: ScanRequest,
+    thumb: Option<SourceRef>,
+}
+
+struct Ask {
+    i: usize,
+    /// The scan to measure, with the profile it is decoded with.
+    scan: Option<ScanSource>,
+    /// The import look's own scan, when it converts a negative and `scan` can't give it the measurement.
+    look_scan: Option<ScanSource>,
+    /// Scans of [`ScanRead::turned`], with the settings they are for.
+    turned: Vec<TurnedRequest>,
+    catalog: Vec<ScanRequest>,
+    /// The thumbnail for Auto, and the import look's thumbnail when it uses a different decode.
+    auto: Option<(SourceRef, Option<SourceRef>)>,
+    /// The settings the photo is predicted to end with.
+    d: Arc<DevelopSettings>,
+    look: Option<Arc<DevelopSettings>>,
+    /// The settings on the way to `d`: the commit may ask their Auto too.
+    on_the_way: Vec<Arc<DevelopSettings>>,
+}
+
+impl Ask {
+    fn read(&self, cancel: &std::sync::atomic::AtomicBool) -> Option<(Option<ScanRead>, Option<AutoRead>)> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if cancel.load(Relaxed) {
+            return None;
+        }
+        let measure = |(from, decoded_with): &(SourceRef, Option<String>), d: &DevelopSettings| {
+            let found = from.load_source().and_then(|src| crate::cmd::measure_read(&src.image, d, "library.import").map_err(|u| u.why));
+            ScanRead { inputs: ScanInputs::of(d), decoded_with: decoded_with.clone(), found, look: None, turned: Vec::new(), catalog: Vec::new() }
+        };
+        let settings = self.scan.as_ref().map(|from| measure(from, &self.d));
+        let look = self.look_scan.as_ref().zip(self.look.as_deref()).map(|(from, d)| measure(from, d));
+        let mut catalog = Vec::new();
+        for (from, d) in &self.catalog {
+            if cancel.load(Relaxed) {
+                return None;
+            }
+            catalog.push(measure(from, d));
+        }
+        let mut catalog = catalog.into_iter();
+        let mut scan = match &settings {
+            Some(settings) => Some(ScanRead { look: look.map(Box::new), ..settings.clone() }),
+            None => look.or_else(|| catalog.next()),
+        };
+        if let Some(scan) = &mut scan {
+            let look = self.look.as_deref().map(ScanInputs::of);
+            let replaces = look.and_then(|look| scan.measurements(|_| true).into_iter().find(|(i, _)| **i == look).map(|(_, m)| m));
+            for TurnedRequest { scan: (from, d), thumb } in &self.turned {
+                if cancel.load(Relaxed) {
+                    return None;
+                }
+                let read = match &settings {
+                    Some(read) if read.inputs == ScanInputs::of(d) => read.clone(),
+                    _ => measure(from, d),
+                };
+                let auto = thumb.as_ref().and_then(|from| from.load_source().ok()).map(|src| {
+                    let mut d = (**d).clone();
+                    d.negative.measured = read.found.as_ref().ok().copied();
+                    Arc::new(AutoRead::new_for(src, &[&d]))
+                });
+                scan.turned.push(TurnedLook { replaces, read, auto });
+            }
+            scan.catalog.extend(catalog);
+        }
+        let auto_read = self.auto.as_ref().and_then(|(from, look_from)| match from.load_source() {
+            Ok(src) => {
+                // (the settings the commit will hold, each with the measurement `store` gives it: one Auto per
+                // distinct conversion, and one result where they match)
+                let with_scan = |d: &Arc<DevelopSettings>| {
+                    let mut d = (**d).clone();
+                    if let Some(scan) = &scan {
+                        scan.fill(&mut d, |_| true);
+                    }
+                    d
+                };
+                let all: Vec<DevelopSettings> = std::iter::once(&self.d).chain(&self.look).chain(&self.on_the_way).map(with_scan).collect();
+                let refs: Vec<&DevelopSettings> = all.iter().collect();
+                let mut read = AutoRead::new_for(src, &refs);
+                if let Some((from, look)) = look_from.as_ref().zip(self.look.as_ref()) {
+                    read.read_look(from, &[&with_scan(look)]);
+                }
+                Some(read)
+            }
+            Err(e) => {
+                log::warn!("Auto white balance on imported photo {}: {e}", self.i);
+                None
+            }
+        });
+        Some((scan, auto_read))
+    }
 }
 
 impl ScanReader {
@@ -294,6 +426,34 @@ impl ScanReader {
         [&*p.develop, &p.import_defaults()].into_iter().any(|d| crate::cmd::convert::uses_camera_offset(d, profile))
     }
 
+    fn turned_requests(
+        &self,
+        file: &Photo,
+        look: &DevelopSettings,
+        packets: &[(&crate::lightroom_catalog::CatalogPhoto, Arc<DevelopSettings>)],
+        source: impl Fn(&DevelopSettings, usize) -> ScanSource,
+    ) -> Vec<TurnedRequest> {
+        if !self.catalog || !needs_measuring(look) {
+            return Vec::new();
+        }
+        let master_settings = packets.iter().filter(|(row, _)| crate::lightroom_catalog::number_for_job(&row.image, "masterImage") == 0);
+        let mut seen = Vec::new();
+        std::iter::once(&*file.develop)
+            .chain(master_settings.map(|(_, d)| &**d))
+            .filter_map(|d| {
+                let mut copy = look.clone();
+                copy.orientation = d.orientation;
+                copy.crop.flip_h = d.crop.flip_h;
+                copy.crop.flip_v = d.crop.flip_v;
+                (!same_scan_inputs(&copy, look) && add_inputs(&mut seen, &copy)).then(|| {
+                    let thumb =
+                        (copy.wb.mode == lightcraft_develop::WbMode::Auto).then(|| source(&copy, crate::media::SourceLevel::Thumb.max_edge()).0);
+                    TurnedRequest { scan: (source(&copy, crate::cmd::SCAN.max_edge()), Arc::new(copy)), thumb }
+                })
+            })
+            .collect()
+    }
+
     /// Measure the scan of every ready file in `items` (and of every duplicate that gets a record of its own) whose settings will convert a negative without a measurement, a few
     /// at a time: a scan is decoded, measured and dropped before the next one is started. A file that can't be read, or
     /// whose frame has no tonal range, gets the reason instead of a measurement (it imports converted).
@@ -306,47 +466,35 @@ impl ScanReader {
     /// import, not reported as a failure (what the import wrote for it, a copy or a Move's placed file and its backup, is
     /// removed), nor are the files skipped as copies of it reported as duplicates, and the result is `true`: the batch is
     /// cut short.
-    pub(super) fn read(&self, auto: &AutoReader, items: &mut [PreparedItem], cancel: &std::sync::atomic::AtomicBool) -> bool {
+    pub(super) fn read(
+        &self,
+        auto: &AutoReader,
+        items: &mut [PreparedItem],
+        rows: &crate::lightroom_catalog::CatalogScanRows,
+        frame: lightcraft_meta::RegionFrame,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> bool {
         use rayon::prelude::*;
-        use std::sync::atomic::Ordering::Relaxed;
-        struct Ask {
-            i: usize,
-            /// The scan to measure, with the profile it is decoded with.
-            scan: Option<(SourceRef, Option<String>)>,
-            /// The import look's own scan, when it converts a negative and `scan` can't give it the measurement.
-            look_scan: Option<(SourceRef, Option<String>)>,
-            /// The scan of [`ScanRead::turned`], with the settings it is for.
-            turned: Option<((SourceRef, Option<String>), Arc<DevelopSettings>)>,
-            /// The thumbnail for Auto, and the import look's thumbnail when it uses a different decode.
-            auto: Option<(SourceRef, Option<SourceRef>)>,
-            /// The settings the photo is predicted to end with.
-            d: Arc<DevelopSettings>,
-            look: Option<Arc<DevelopSettings>>,
-            /// The settings on the way to `d`: the commit may ask their Auto too.
-            on_the_way: Vec<Arc<DevelopSettings>>,
-        }
         let mut asked: Vec<Ask> = Vec::new();
         for (i, it) in items.iter().enumerate() {
-            let (stored, info, sidecar, ready) = match it {
-                PreparedItem::Ready(r) => (&r.stored, &r.info, r.sidecar.as_ref(), Some(r)),
-                PreparedItem::Duplicate { path, file: Some(f), .. } => {
-                    let Some(info) = f.probe.as_deref() else { continue };
-                    (path, info, f.sidecar.as_ref(), None)
-                }
+            let (path, stored, info, sidecar, ready) = match it {
+                PreparedItem::Ready(r) => (&r.path, &r.stored, &r.info, r.sidecar.as_ref(), Some(r)),
+                PreparedItem::Duplicate { path, file: Some(f), probe: Some(info), .. } => (path, path, info.as_ref(), f.sidecar.as_ref(), None),
                 _ => continue,
             };
-            if !auto.may_convert(info, sidecar) {
+            let rows = (!rows.is_empty()).then(|| rows.get(&crate::lightroom_catalog::key(path))).flatten();
+            if rows.is_none() && !auto.may_convert(info, sidecar) {
                 continue;
             }
             let (p, on_the_way) = self.predicted(stored, info, sidecar);
             if p.is_video() {
                 continue;
             }
-            let scan_of = |d: &DevelopSettings| {
+            let source_of = |d: &DevelopSettings, max_edge| {
                 let profile = ScanInputs::of(d).profile.and_then(|id| self.profiles.get(&id).cloned());
                 let from = SourceRef::File {
                     path: stored.clone(),
-                    max_edge: crate::cmd::SCAN.max_edge(),
+                    max_edge,
                     loader: self.loader.clone(),
                     fallback: None,
                     denoise: None,
@@ -358,6 +506,7 @@ impl ScanReader {
                 };
                 (from, profile.map(|(id, _)| id))
             };
+            let scan_of = |d: &DevelopSettings| source_of(d, crate::cmd::SCAN.max_edge());
             let scan = needs_measuring(&p.develop).then(|| scan_of(&p.develop));
             // (an import look that can't take the settings' measurement, because they need none (a sidecar states its own,
             // say) or have another infrared mode or profile, is measured on the scan decoded for it)
@@ -366,15 +515,26 @@ impl ScanReader {
                 .as_deref()
                 .filter(|l| needs_measuring(l) && (scan.is_none() || ScanInputs::of(l) != ScanInputs::of(&p.develop)))
                 .map(scan_of);
-            let turned = self
-                .catalog
-                .then(|| crate::lightroom_catalog::file_import_look(&p))
-                .filter(|copy| needs_measuring(copy) && !same_scan_area(copy, &p.import_defaults()))
-                .map(|copy| (scan_of(&copy), copy));
-            // (a duplicate's Auto white balance is not read)
-            let auto = ready.and_then(|r| auto.ask(r).map(|from| (from, auto.ask_look(r))));
-            if scan.is_some() || look_scan.is_some() || auto.is_some() {
-                asked.push(Ask { i, scan, look_scan, turned, auto, d: p.develop, look: p.import_look, on_the_way });
+            let packets: Vec<_> = rows
+                .into_iter()
+                .flatten()
+                .filter_map(|row| crate::lightroom_catalog::catalog_scan_settings(&p, row, frame, &self.luts, &self.now).map(|d| (*row, d)))
+                .collect();
+            let look = p.import_defaults();
+            let turned = self.turned_requests(&p, &look, &packets, source_of);
+            let mut seen = Vec::new();
+            seen.extend(scan.as_ref().map(|_| ScanInputs::of(&p.develop)));
+            seen.extend(look_scan.as_ref().map(|_| ScanInputs::of(&look)));
+            let catalog = packets
+                .into_iter()
+                .map(|(_, d)| d)
+                .filter(|d| needs_measuring(d) && add_inputs(&mut seen, d))
+                .map(|d| (scan_of(&d), d))
+                .collect::<Vec<_>>();
+            // The original record of a content duplicate keeps its own white balance.
+            let auto = ready.filter(|_| auto.may_convert(info, sidecar)).and_then(|r| auto.ask(r).map(|from| (from, auto.ask_look(r))));
+            if scan.is_some() || look_scan.is_some() || !turned.is_empty() || !catalog.is_empty() || auto.is_some() {
+                asked.push(Ask { i, scan, look_scan, turned, catalog, auto, d: p.develop, look: p.import_look, on_the_way });
             }
         }
         if asked.is_empty() {
@@ -386,59 +546,7 @@ impl ScanReader {
         let mut cut = false;
         let mut gone = std::collections::HashSet::new();
         for chunk in asked.chunks(batch) {
-            let read: Vec<Option<(Option<ScanRead>, Option<AutoRead>)>> = on_read_pool(|| {
-                let read_one = |a: &Ask| {
-                    if cancel.load(Relaxed) {
-                        return None;
-                    }
-                    let measure = |(from, decoded_with): &(SourceRef, Option<String>), d: &DevelopSettings| {
-                        let found = from.load_source().and_then(|src| crate::cmd::measure_read(&src.image, d, "library.import").map_err(|u| u.why));
-                        ScanRead { inputs: ScanInputs::of(d), decoded_with: decoded_with.clone(), found, look: None, turned: None }
-                    };
-                    let settings = a.scan.as_ref().map(|from| measure(from, &a.d));
-                    let look = a.look_scan.as_ref().zip(a.look.as_deref()).map(|(from, d)| measure(from, d));
-                    // (settings with the same inputs as the copy's have its scan read already)
-                    let turned = a.turned.as_ref().map(|(from, d)| match &settings {
-                        Some(read) if read.inputs == ScanInputs::of(d) => read.clone(),
-                        _ => measure(from, d),
-                    });
-                    let mut scan = match settings {
-                        Some(settings) => Some(ScanRead { look: look.map(Box::new), ..settings }),
-                        None => look,
-                    };
-                    if let Some(scan) = &mut scan {
-                        let look = a.look.as_deref().map(ScanInputs::of);
-                        let replaces = look.and_then(|look| scan.measurements(|_| true).into_iter().find(|(i, _)| **i == look).map(|(_, m)| m));
-                        scan.turned = turned.map(|read| Box::new(TurnedLook { replaces, read }));
-                    }
-                    let auto_read = a.auto.as_ref().and_then(|(from, look_from)| match from.load_source() {
-                        Ok(src) => {
-                            // (the settings the commit will hold, each with the measurement `store` gives it: one Auto per
-                            // distinct conversion, and one result where they match)
-                            let with_scan = |d: &Arc<DevelopSettings>| {
-                                let mut d = (**d).clone();
-                                if let Some(scan) = &scan {
-                                    scan.fill(&mut d, |_| true);
-                                }
-                                d
-                            };
-                            let all: Vec<DevelopSettings> = std::iter::once(&a.d).chain(&a.look).chain(&a.on_the_way).map(with_scan).collect();
-                            let refs: Vec<&DevelopSettings> = all.iter().collect();
-                            let mut read = AutoRead::new_for(src, &refs);
-                            if let Some((from, look)) = look_from.as_ref().zip(a.look.as_ref()) {
-                                read.read_look(from, &[&with_scan(look)]);
-                            }
-                            Some(read)
-                        }
-                        Err(e) => {
-                            log::warn!("Auto white balance on imported photo {}: {e}", a.i);
-                            None
-                        }
-                    });
-                    Some((scan, auto_read))
-                };
-                chunk.par_iter().map(read_one).collect()
-            });
+            let read: Vec<_> = on_read_pool(|| chunk.par_iter().map(|a| a.read(cancel)).collect());
             for (a, read) in chunk.iter().zip(read) {
                 let Some(slot) = items.get_mut(a.i) else { continue };
                 match read {
@@ -450,12 +558,16 @@ impl ScanReader {
                             r.scan = scan;
                             r.auto_read = auto_read;
                         }
-                        PreparedItem::Duplicate { file: Some(f), .. } => f.scan = scan,
+                        PreparedItem::Duplicate { scan: dst, .. } => *dst = scan.map(Box::new),
                         _ => {}
                     },
                     None => {
                         cut = true;
-                        let what = if a.scan.is_some() || a.look_scan.is_some() { "measured" } else { "read" };
+                        let what = if a.scan.is_some() || a.look_scan.is_some() || !a.catalog.is_empty() || !a.turned.is_empty() {
+                            "measured"
+                        } else {
+                            "read"
+                        };
                         if let Some(r) = super::job::cancel_file(items, a.i, &mut gone) {
                             log::info!("import: {} was not {what}: cancelled", r.stored);
                         }

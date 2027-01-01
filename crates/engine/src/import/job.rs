@@ -550,6 +550,8 @@ pub(super) enum PreparedItem {
         restore: RestoreTarget,
         /// What the file itself says, when it was read ([`Duplicate::file`]).
         file: Option<Box<FileFacts>>,
+        probe: Option<Box<ProbeInfo>>,
+        scan: Option<Box<super::negative_read::ScanRead>>,
     },
     Failed(String, String),
     /// The file was readable but the destination could not accept it.
@@ -689,7 +691,7 @@ impl Prepared {
 
     #[cfg(test)]
     pub(crate) fn read_scans(&mut self, job: &ImportJob, cancel: &std::sync::atomic::AtomicBool) -> bool {
-        job.scan_reader.read(&job.auto_reader, &mut self.items, cancel)
+        job.scan_reader.read(&job.auto_reader, &mut self.items, &Default::default(), job.region_frame, cancel)
     }
 
     /// Undo what the batch did on disk that only a commit would make permanent: files placed by a
@@ -842,9 +844,9 @@ impl Prepared {
                         sidecar,
                         proraw_local_tone: info.proraw_local_tone,
                         camera_detail: info.camera_detail,
-                        probe: None,
-                        scan,
                     })),
+                    probe: None,
+                    scan: scan.map(Box::new),
                 });
             } else {
                 items.push(PreparedItem::Ready(Box::new(ReadyFile {
@@ -1455,6 +1457,8 @@ impl ImportJob {
                         hash: None,
                         restore: RestoreTarget::Decide { format: None },
                         file: None,
+                        probe: None,
+                        scan: None,
                     });
                     self.done.fetch_add(1, Relaxed);
                 }
@@ -1479,6 +1483,8 @@ impl ImportJob {
                     hash,
                     restore: RestoreTarget::Decide { format },
                     file: None,
+                    probe: None,
+                    scan: None,
                 };
             }
             self.by_hash.insert(h.clone(), Some(id));
@@ -1583,6 +1589,15 @@ impl ImportJob {
 
     /// [`ImportJob::prepare`] for files [`ImportJob::expand`] returned.
     pub fn prepare_files(&mut self, files: Vec<String>, cancel: &std::sync::atomic::AtomicBool) -> Prepared {
+        self.prepare_catalog_files(files, &Default::default(), cancel)
+    }
+
+    pub(crate) fn prepare_catalog_files(
+        &mut self,
+        files: Vec<String>,
+        rows: &crate::lightroom_catalog::CatalogScanRows,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Prepared {
         use std::sync::atomic::Ordering::Relaxed;
         // the library as it was, kept for the ownership of the shared stem sidecars below
         if let Some(library) = self.look_up_library() {
@@ -1714,9 +1729,9 @@ impl ImportJob {
                         sidecar,
                         proraw_local_tone: info.proraw_local_tone,
                         camera_detail: info.camera_detail,
-                        probe,
-                        scan: None,
                     })),
+                    probe,
+                    scan: None,
                 }));
                 continue;
             }
@@ -1829,7 +1844,7 @@ impl ImportJob {
         // (the slow part of Auto white balance for the preset's photos: here, not in the commit on the session's thread)
         out.cut_short |= self.auto_reader.read(&mut out.items, cancel);
         // (and the measurement of the scans the import converts, which Auto white balance is worked out after)
-        out.cut_short |= self.scan_reader.read(&self.auto_reader, &mut out.items, cancel);
+        out.cut_short |= self.scan_reader.read(&self.auto_reader, &mut out.items, rows, self.region_frame, cancel);
         // (`cut_short` says whether a Cancel stopped a file from being prepared: the flag itself may
         // have been set after the last one was)
         self.release_input_aliases(&out);
@@ -1881,6 +1896,8 @@ impl ImportJob {
                         hash: Some(hash),
                         restore: RestoreTarget::Keep,
                         file: None,
+                        probe: None,
+                        scan: None,
                     }
                 }
                 Ok(_) => {}

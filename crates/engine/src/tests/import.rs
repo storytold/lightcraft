@@ -10704,6 +10704,10 @@ fn one_photo_catalog(dir: &Path, file: &str) -> std::path::PathBuf {
 
 /// [`one_photo_catalog`], with an untouched virtual copy of the photo too (`copy`).
 fn catalog_of_one_file(dir: &Path, file: &str, copy: bool) -> std::path::PathBuf {
+    catalog_with_packet(dir, file, copy, None)
+}
+
+fn catalog_with_packet(dir: &Path, file: &str, copy: bool, packet: Option<String>) -> std::path::PathBuf {
     use crate::lightroom_catalog::tests::{native_catalog_rows, photo_tables};
     use crate::lightroom_sqlite::Value as V;
     let root = format!("{}/", dir.to_string_lossy());
@@ -10711,6 +10715,14 @@ fn catalog_of_one_file(dir: &Path, file: &str, copy: bool) -> std::path::PathBuf
     tables[2].2[0][2] = V::Text(file.into());
     let untouched = |image| vec![V::Null, V::Integer(image), V::Text("s = { Exposure2012 = 0 }".into()), V::Integer(-1)];
     let mut settings = vec![untouched(1)];
+    if let Some(packet) = packet {
+        settings[0][2] = V::Text(String::new());
+        settings[0][3] = V::Integer(1);
+        // Keep the full generated packet in the fixture's single SQLite leaf page.
+        let mut bytes = (packet.len() as u32).to_be_bytes().to_vec();
+        bytes.extend(miniz_oxide::deflate::compress_to_vec_zlib(packet.as_bytes(), 9));
+        tables.push(("Adobe_AdditionalMetadata", "id_local INTEGER PRIMARY KEY, image, xmp", vec![vec![V::Null, V::Integer(1), V::Blob(bytes)]]));
+    }
     if copy {
         let images = &mut tables[3];
         images.1 = "id_local INTEGER PRIMARY KEY, id_global, rootFile, fileFormat, fileWidth, fileHeight, rating, pick, masterImage, copyName";
@@ -10921,6 +10933,96 @@ fn write_sided_png(path: &Path, flat_right: bool) {
 /// The crop of the left part of a scan, as preset settings.
 fn left_crop() -> serde_json::Value {
     json!({"geometry": {"rect": {"x0": 0.0, "y0": 0.0, "x1": 0.4, "y1": 1.0}, "angle": 0.0}})
+}
+
+/// The generated packet replaces the file settings and supplies a crop which is applied after measurement.
+#[test]
+fn a_catalog_packet_keeps_or_gets_its_scan_measurement() {
+    use lightcraft_develop::{DevelopSettings, NegativeMeasurement};
+    let stated = NegativeMeasurement { base: [0.9, 0.6, 0.4], black: [0.8, 0.5, 0.3], white: [0.1, 0.05, 0.02], balance: [1.0, 1.1, 0.9] };
+    for duplicate in [false, true] {
+        for (preset, measured) in [(true, None), (false, None), (true, Some(stated))] {
+            let dir = temp_dir(&format!("negative-catalog-packet-{duplicate}-{preset}-{}", measured.is_some()));
+            std::fs::create_dir_all(dir.join("Photos")).unwrap();
+            let file = dir.join("Photos/one.png");
+            write_sided_png(&file, true);
+            let mut s = Session::new().with_fs();
+            if duplicate {
+                let first = dir.join("first.png");
+                std::fs::copy(&file, &first).unwrap();
+                s.execute("library.import", &json!({"paths": [first]})).unwrap();
+            }
+            if preset {
+                s.presets.push(converting_preset("user.2.convert", json!({"crop": null})));
+                s.import_defaults.other_preset = Some("user.2.convert".into());
+            }
+            let mut d = DevelopSettings::default();
+            d.negative.enabled = true;
+            d.negative.measure_border = 0.2;
+            d.negative.measured = measured;
+            d.crop.geometry.rect.x0 = 0.6; // the flat part of the scan would not measure
+            let packet = lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata::default(), &[("settings", &serde_json::to_string(&d).unwrap())]);
+            let catalog = catalog_with_packet(&dir, "one.png", false, Some(packet));
+            let report = s.execute("library.importLightroom", &json!({"path": catalog})).unwrap();
+            assert!(report.get("notMeasured").is_none(), "{duplicate}, {preset}: {report}");
+            let p = photo_named(&s, "one.png");
+            assert_eq!(p.develop.crop, d.crop);
+            let expected = measured.unwrap_or_else(|| {
+                let src = s.source_now(p.id, crate::cmd::SCAN).unwrap();
+                d.crop = Default::default();
+                crate::cmd::measure_read(&src, &d, "test").map_err(|e| e.why).unwrap()
+            });
+            assert_eq!(p.develop.negative.measured, Some(expected));
+        }
+    }
+}
+
+/// The same normalized crop under a half turn reads the extra column at the rounded left endpoint.
+#[test]
+fn a_centered_catalog_copy_measures_its_rounded_crop() {
+    for (duplicate, catalog_turn) in [(false, false), (true, false), (false, true), (true, true)] {
+        let dir = temp_dir(&format!("negative-centered-catalog-copy-{duplicate}-{catalog_turn}"));
+        std::fs::create_dir_all(dir.join("Photos")).unwrap();
+        let file = dir.join("Photos/one.png");
+        let (width, height) = (202, 100);
+        let data = (0..width * height).map(|i| if i % width == 50 { [220, 180, 150, 255] } else { [80, 60, 40, 255] }).collect();
+        let img = lightcraft_raster::Rgba8 { width, height, data };
+        let bytes = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+        std::fs::write(&file, bytes).unwrap();
+        let mut s = Session::new().with_fs();
+        if duplicate {
+            let first = dir.join("first.png");
+            std::fs::copy(&file, &first).unwrap();
+            s.execute("library.import", &json!({"paths": [first]})).unwrap();
+        }
+        let master = lightcraft_develop::DevelopSettings { orientation: lightcraft_geom::Orientation::Rotate180, ..Default::default() };
+        let packet = lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata::default(), &[("settings", &serde_json::to_string(&master).unwrap())]);
+        if !catalog_turn {
+            std::fs::write(file.with_extension("xmp"), &packet).unwrap();
+        }
+        s.presets.push(converting_preset(
+            "user.2.convert",
+            json!({
+                "negative": {"enabled": true, "measure_border": 0.0},
+                "crop": {"geometry": {"rect": {"x0": 0.25, "y0": 0.0, "x1": 0.75, "y1": 1.0}}},
+                "wb": {"mode": "auto", "temp": 3000.0, "tint": 40.0, "scale": "kelvin"},
+            }),
+        ));
+        s.import_defaults.other_preset = Some("user.2.convert".into());
+        let catalog = catalog_with_packet(&dir, "one.png", true, catalog_turn.then_some(packet));
+        let report = s.execute("library.importLightroom", &json!({"path": catalog})).unwrap();
+        assert!(report.get("notMeasured").is_none(), "{duplicate}: {report}");
+        let copy = s.catalog.photos().find(|p| p.copy_of.is_some()).unwrap().clone();
+        assert!(copy.import_defaults().negative.measured.is_none());
+        let measured = copy.develop.negative.measured.expect("the rounded crop has tonal range");
+        let thumb = s.source_now(copy.id, crate::media::SourceLevel::Thumb).unwrap();
+        let mut expected = (*copy.develop).clone();
+        crate::work_out_auto_wb(&thumb, &s.source_info(copy.id), &mut expected);
+        assert_eq!(copy.develop.wb, expected.wb, "{duplicate}: Auto is measured on the copy's positive");
+        s.execute("library.select", &json!({"ids": [copy.id.0]})).unwrap();
+        s.execute("develop.negative", &json!({"measure": true})).unwrap();
+        assert_eq!(s.develop_of(copy.id).unwrap().negative.measured, Some(measured));
+    }
 }
 
 /// The master's sidecar turns it half round; its untouched virtual copy takes the default preset's look, cropping the

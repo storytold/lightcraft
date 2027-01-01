@@ -360,6 +360,9 @@ pub struct LightroomJob {
     shapes: HashMap<i64, Option<Shape>>,
     /// The originals looked for so far (by [`key`]).
     seen: HashSet<String>,
+    /// Queue positions of catalog packets that can supply a file's conversion.
+    scan_rows: HashMap<String, Vec<usize>>,
+    scan_offset: usize,
 }
 
 impl LightroomJob {
@@ -400,6 +403,8 @@ impl LightroomJob {
             queue: VecDeque::new(),
             shapes: HashMap::new(),
             seen: HashSet::new(),
+            scan_rows: HashMap::new(),
+            scan_offset: 0,
         })
     }
 
@@ -494,6 +499,14 @@ impl LightroomJob {
             })
             .collect();
         let apply = LightroomApply::new(data, &photos, self.update_existing, index);
+        let masters: HashMap<_, _> = photos.iter().filter(|p| is_master(p)).map(|p| (p.source_id, &p.path)).collect();
+        self.scan_rows.clear();
+        self.scan_offset = 0;
+        for (i, p) in photos.iter().enumerate().filter(|(_, p)| !p.untouched && !p.xmp.is_empty()) {
+            let master = lightroom_catalog::number_for_job(&p.image, "masterImage");
+            let path = masters.get(&master).copied().filter(|_| master != 0).unwrap_or(&p.path);
+            self.scan_rows.entry(key(path)).or_default().push(i);
+        }
         self.queue = photos.into();
         Ok(LightroomStart {
             apply,
@@ -573,7 +586,18 @@ impl LightroomJob {
                 paths.push(p.path.clone());
             }
         }
-        let normal = if paths.is_empty() { Prepared::default() } else { self.import.prepare_files(paths, cancel) };
+        let mut scan_rows = lightroom_catalog::CatalogScanRows::new();
+        for path in &paths {
+            let k = key(path);
+            let Some(rows) = self.scan_rows.remove(&k) else { continue };
+            let rows = rows.into_iter().filter_map(|i| {
+                let i = i.checked_sub(self.scan_offset)?;
+                photos.get(i).or_else(|| self.queue.get(i.saturating_sub(n)))
+            });
+            scan_rows.insert(k, rows.collect());
+        }
+        self.scan_offset += n;
+        let normal = if paths.is_empty() { Prepared::default() } else { self.import.prepare_catalog_files(paths, &scan_rows, cancel) };
         if cancel.load(Ordering::Relaxed) {
             normal.rollback();
             return Some(Err(cancelled()));
@@ -686,7 +710,7 @@ impl LightroomImport {
         let commits = s.commits();
         let before = steps.run(s, |s| {
             let before = s.before_steps(2);
-            let files = match crate::import::commit_prepared(s, &options(), now, batch.normal) {
+            let files = match crate::import::commit_with_scans(s, &options(), now, batch.normal) {
                 Ok(files) => files,
                 Err(e) => {
                     s.step_kept(before);
