@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### The Auto Sync line is readable again
+- With Auto Sync on, the line in the Edit panel that says how many photos your edits apply to ran under its Turn Off
+  button, which hid the end of it. It now wraps beside the button.
+
 ### A converted negative keeps its highlights for the Edit panel
 - Tones that Convert Negative puts above white are no longer lost: lowering Exposure or Highlights in Edit brings them
   back. They roll off softly into white, and an HDR edit shows them as highlights.

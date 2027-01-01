@@ -124,6 +124,28 @@ fn the_camera_is_named_above_the_edit_header_and_a_photo_without_one_keeps_the_h
     assert_eq!(without.text("Edit").pos, edit.pos, "the header stays in place");
 }
 
+#[test]
+fn the_auto_sync_line_stays_clear_of_its_button_in_every_language() {
+    use crate::i18n::Locale;
+
+    let original = crate::i18n::language();
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default());
+    app.run("library.selectAll", json!({})).unwrap();
+    app.run("develop.autoSync", json!({"on": true})).unwrap();
+    let (photo, n) = (app.session.active().unwrap(), app.session.selection.ids.len());
+    for &locale in Locale::ALL {
+        crate::i18n::set_language(locale);
+        let line = crate::i18n::tr_format!("Auto Sync: edits apply to {n} photos", n = n);
+        for width in [crate::state::RIGHT_WIDTH.min, crate::state::RIGHT_WIDTH.default] {
+            let drawn = draw(&mut app, photo, width);
+            let (text, button) = (drawn.text(&line).visual_bounding_rect(), drawn.rect("button:autoSyncOff"));
+            assert!(!text.intersects(button), "{locale:?} {width}: {text:?} runs into {button:?}");
+            assert!(text.left() >= 0.0 && button.right() <= width, "{locale:?} {width}: {text:?} and {button:?} leave the panel");
+        }
+    }
+    crate::i18n::set_language(original);
+}
+
 /// A single over-wide row grows the scroll area and pushes even the following section off screen.
 #[test]
 fn white_balance_and_color_mixer_fit_the_edit_panel_in_every_language() {
