@@ -1670,3 +1670,103 @@ fn a_second_change_is_followed_while_only_one_file_has_the_first() {
         }
     }
 }
+
+/// A profile saved before profiles had digests gets its copy's when the library opens, and that is saved at once: a copy
+/// changed after that is a new version, not the one it was saved with.
+#[test]
+fn a_copy_changed_after_an_older_library_was_opened_is_read() {
+    let table = crate::tests::look_profiles::bw_table();
+    for with_table in [false, true] {
+        for saved_digest in [None, Some(json!("not a digest"))] {
+            let what = format!("with a table: {with_table}, saved digest: {saved_digest:?}");
+            let src = TestDir::new("refs-older-src");
+            let lib = TestDir::new("refs-older-lib");
+            let look = |saturation: &str| {
+                let settings = format!(r#"crs:Saturation="{saturation}""#);
+                crate::tests::look_profiles::look_xmp("Portra", Some("Pack B"), "", &settings, with_table.then_some(table.as_str()))
+            };
+            let mut s = Session::new().with_fs();
+            s.open_library(&*lib, true).unwrap();
+            s.execute("profile.import", &json!({"paths": [write(&src, "Pack B", "portra.xmp", &look("-40"))]})).unwrap();
+            let id = id_of(&s, "Portra", "Pack B");
+            let copy = s.lut_profiles[0].file.clone();
+            s.persist().unwrap();
+            s.close_library().unwrap();
+            let prefs_file = lib.join("prefs.json");
+            let mut prefs: Value = serde_json::from_slice(&std::fs::read(&prefs_file).unwrap()).unwrap();
+            set_digest(&mut prefs, &id, saved_digest);
+            std::fs::write(&prefs_file, prefs.to_string()).unwrap();
+            // opened and closed, nothing else
+            s.open_library(&*lib, false).unwrap();
+            s.close_library().unwrap();
+            std::fs::write(&copy, look("+10")).unwrap();
+            s.open_library(&*lib, false).unwrap();
+            s.save_prefs().unwrap();
+            let s = reopen(s, &lib);
+            let saturation = s.lut_profiles[0].look.as_ref().and_then(|l| l.settings.pointer("/color/saturation").cloned());
+            assert_eq!(saturation, Some(json!(10.0)), "{what}");
+        }
+    }
+}
+
+/// While presets.json can't be read, nobody knows which of its presets find a profile only by its name: no command gives a
+/// profile another one, and the presets have their profile when the file is back. What keeps the names still works.
+#[test]
+fn profiles_keep_their_names_while_presets_json_cannot_be_read() {
+    let src = TestDir::new("refs-unread-src");
+    let look = |name: &str, group: &str, saturation: &str| {
+        crate::tests::look_profiles::look_xmp(name, Some(group), "0b0b", &format!(r#"crs:Saturation="{saturation}""#), None)
+    };
+    let import = |folder: &str, text: &str| ("profile.import", json!({"paths": [write(&src, folder, "portra.xmp", text)]}));
+    let first = import("v1", &look("Portra", "Pack B", "-40"));
+    let id = json!("lut:pack-b-portra");
+    for (command, params) in [
+        ("profile.renameImported", json!({"id": id, "name": "Warm"})),
+        ("profile.moveImported", json!({"id": id, "group": "Mine"})),
+        ("profile.renameGroup", json!({"group": "Pack B", "name": "Mine"})),
+        import("renamed", &look("Portra 2", "Pack B", "+10")),
+        import("moved", &look("Portra", "Pack C", "+10")),
+        import("changed", &look("Portra", "Pack B", "+10")),
+    ] {
+        let what = format!("{command} {params}");
+        let keeps_name = params.to_string().contains("changed");
+        let lib = TestDir::new("refs-unread-lib");
+        let mut s = Session::new().with_fs();
+        s.open_library(&*lib, true).unwrap();
+        s.execute(first.0, &first.1).unwrap();
+        s.execute("preset.import", &json!({"paths": [write(&src, "Presets", "portra.xmp", PRESET)]})).unwrap();
+        assert_eq!(applied(&s), Some(id.clone()), "{what}");
+        // as an earlier version saved it: the preset finds the profile only by its name
+        for p in s.presets.iter_mut().filter(|p| p.name == "Portra preset") {
+            p.settings.pointer_mut("/profile/look").and_then(Value::as_object_mut).unwrap().remove("fingerprint");
+        }
+        s.persist().unwrap();
+        s.close_library().unwrap();
+        // (a folder in its place can't be read)
+        let (file, aside) = (lib.join("presets.json"), lib.join("aside.json"));
+        std::fs::rename(&file, &aside).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        s.open_library(&*lib, false).unwrap();
+        let before = s.lut_profiles.clone();
+        let refused = match s.execute(command, &params) {
+            Ok(r) => r["failed"].as_array().is_some_and(|f| f.iter().any(|row| row.to_string().contains("presets.json"))),
+            Err(e) => e.to_string().contains("presets.json"),
+        };
+        assert_eq!(refused, !keeps_name, "{what}");
+        assert_eq!(s.lut_profiles == before, refused, "what is refused changes nothing ({what})");
+        // another profile can still be imported
+        let (other, paths) = ("profile.import", json!({"paths": [folder(&write(&src, "Pack N", "New.cube", &cube(0.3)))]}));
+        s.execute(other, &paths).unwrap();
+        s.close_library().unwrap();
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::rename(&aside, &file).unwrap();
+        s.open_library(&*lib, false).unwrap();
+        assert_eq!(applied(&s), Some(id.clone()), "{what}");
+        let p = s.lut_profiles.iter().find(|p| json!(p.id) == id).unwrap();
+        assert_eq!((p.name.as_str(), p.group.as_str()), ("Portra", "Pack B"), "{what}");
+        let saturation = p.look.as_ref().and_then(|l| l.settings.pointer("/color/saturation").cloned());
+        assert_eq!(saturation, Some(json!(if keeps_name { 10.0 } else { -40.0 })), "{what}");
+        assert!(s.lut_profiles.iter().any(|p| p.group == "Pack N"), "{what}");
+        s.close_library().unwrap();
+    }
+}

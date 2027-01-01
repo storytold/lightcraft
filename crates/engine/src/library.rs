@@ -1369,8 +1369,8 @@ impl Session {
         settings.warnings.extend(refused);
         let saved_digests: Vec<Option<u128>> = self.lut_profiles.iter().map(|p| p.digest).collect();
         settings.warnings.extend(crate::cmd::lut_profiles::register_all(self, profiles.as_deref()));
-        // (one saved before profiles had digests didn't change)
-        let copies_changed = self.lut_profiles.iter().zip(saved_digests).any(|(p, old)| old.zip(p.digest).is_some_and(|(old, new)| old != new));
+        // (one without a saved digest too: until the digest of its copy is saved, a later change of the copy goes unnoticed)
+        let copies_changed = self.lut_profiles.iter().zip(saved_digests).any(|(p, old)| p.digest.is_some() && p.digest != old);
         self.dcp_profiles = prefs.dcp_profiles;
         crate::cmd::dcp_profiles::register_all(self, profiles.as_deref());
         self.keyword_sets = prefs.keyword_sets;
@@ -1732,12 +1732,24 @@ impl Session {
     }
 
     /// Save the presets before the imported profiles get other names: presets.json may not hold yet what opening resolved,
-    /// and then only the old names find the profiles its presets apply.
+    /// and then only the old names find the profiles its presets apply. (Also when it couldn't be read: what its presets
+    /// need isn't known.)
     pub(crate) fn save_presets_before_renaming(&mut self) -> std::result::Result<(), String> {
+        self.presets_readable()?;
         if let Some(lib) = self.library.as_mut() {
             lib.presets_opened_unwritable = false;
         }
         self.write_presets_if_due()
+    }
+
+    /// An error when presets.json couldn't be read, so that it isn't written either: it isn't what this session has.
+    pub(crate) fn presets_readable(&self) -> std::result::Result<(), String> {
+        match &self.library {
+            Some(l) if l.blocked.contains(&"presets.json") => {
+                Err("presets.json couldn't be read when the library opened; open the library again to try again".into())
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Write presets.json if the preset list (presets, made groups, stars) changed since it was last
@@ -1755,7 +1767,10 @@ impl Session {
 
     /// [`Self::save_presets_if_due`] without prefs.json, which the caller writes next.
     fn write_presets_if_due(&mut self) -> std::result::Result<(), String> {
-        let due = self.library.as_ref().is_some_and(|l| l.presets_saved.differs(self) && !l.blocked.contains(&"presets.json"));
+        if self.presets_readable().is_err() {
+            return Ok(());
+        }
+        let due = self.library.as_ref().is_some_and(|l| l.presets_saved.differs(self));
         if !due {
             if let Some(lib) = self.library.as_mut() {
                 lib.presets_on_disk();

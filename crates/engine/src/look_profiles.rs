@@ -610,7 +610,8 @@ fn with_targets(looks: Vec<LookFile>, lib: &[LutProfile]) -> (Vec<TargetedLook>,
 /// group, settings and the library's copy of its file are the new file's. It is reported as
 /// `existing`, so a pack read by both import commands is imported once, and as `updated` too when the
 /// file changed what the profile is or renders with (a new version, not the same file again). A file whose copy can't be
-/// written is a `failed` row ([`Added::failed`]): the others are still added, and saved.
+/// written is a `failed` row ([`Added::failed`]), and so is one that gives a profile another name while presets.json
+/// couldn't be read: the others are still added, and saved.
 pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> crate::Result<Added> {
     let mut out = Added { rows: Vec::new(), provisional: Vec::new(), failed: Vec::new(), skipped: Vec::new() };
     if looks.is_empty() {
@@ -674,6 +675,14 @@ pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> crate::Result<Ad
                 )
             }
         };
+        // (presets that couldn't be read may find it only by the name it has)
+        if before.as_ref().is_some_and(|b| (&b.name, &b.group) != (&p.name, &p.group))
+            && let Err(e) = s.presets_readable()
+        {
+            out.failed.push(json!([l.file, format!("presets could lose the profile it gives another name: {e}")]));
+            kept_failed.insert(at);
+            continue;
+        }
         if let Some(d) = dir.as_ref().filter(|_| !dry) {
             let written = write_copy(d, &p.id, &p.file, &l.text, dir_error.as_deref());
             match written {
