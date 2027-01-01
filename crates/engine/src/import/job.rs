@@ -46,6 +46,8 @@ pub struct ImportJob {
     pub(crate) stem_rivals: crate::sidecar::StemRivals,
     /// path → (photo, a Local browse record?)
     pub(super) by_path: HashMap<String, (PhotoId, bool, Option<String>)>,
+    /// lowercased file name → the paths of the library's photos of that name, to know one again under another path
+    by_name: HashMap<String, Vec<String>>,
     /// path → the recorded size and format of a browsed (Local) file
     local_files: HashMap<String, (u64, String)>,
     /// content hash → the photo that has it (`None`: a file earlier in this import)
@@ -180,6 +182,16 @@ impl RestoreIdentity {
             Some(Self::Resolved(std::fs::canonicalize(path).ok()?.to_string_lossy().to_lowercase()))
         }
     }
+}
+
+/// The one of `others` that is the very file `path` leads to.
+pub(super) fn same_file_among<'a>(path: &str, others: &'a [String]) -> Option<&'a String> {
+    let identity = RestoreIdentity::of(path)?;
+    others.iter().find(|o| RestoreIdentity::of(o).as_ref() == Some(&identity))
+}
+
+pub(super) fn lower_file_name(path: &str) -> Option<String> {
+    Some(Path::new(path).file_name()?.to_string_lossy().to_lowercase())
 }
 
 impl RestorePaths {
@@ -1207,6 +1219,7 @@ impl ImportJob {
             library: Some((s.catalog.clone(), fresh)),
             stem_rivals: crate::sidecar::StemRivals::default(),
             by_path: HashMap::new(),
+            by_name: HashMap::new(),
             local_files: HashMap::new(),
             by_hash: HashMap::new(),
             restore_sources: HashMap::new(),
@@ -1315,6 +1328,12 @@ impl ImportJob {
             if let Source::File { path } = &p.source {
                 if original.is_none_or(|o| o.source != p.source) {
                     self.by_path.insert(path.clone(), (p.id, p.local, p.content_hash.clone()));
+                    if !p.local
+                        && !p.deleted
+                        && let Some(name) = lower_file_name(path)
+                    {
+                        self.by_name.entry(name).or_default().push(path.clone());
+                    }
                 }
                 if p.local {
                     self.local_files.insert(path.clone(), (p.file_size, p.format.clone()));
@@ -1436,10 +1455,32 @@ impl ImportJob {
                     });
                     self.done.fetch_add(1, Relaxed);
                 }
-                None => todo.push(f),
+                // the content match misses a file whose stored hash is out of date
+                None => match (!local).then(|| self.same_library_file(&f)).flatten() {
+                    Some(id) => {
+                        out.items.push(PreparedItem::Duplicate {
+                            path: f,
+                            existing: Some(id),
+                            reason: "path",
+                            hash: None,
+                            restore: RestoreTarget::Decide { format: None },
+                            file: None,
+                        });
+                        self.done.fetch_add(1, Relaxed);
+                    }
+                    None => todo.push(f),
+                },
             }
         }
         (todo, changed)
+    }
+
+    /// The library photo whose file `path` also leads to: through a linked folder or another hard link.
+    // shortcut: only photos of the same file name are looked at, so a renamed hard link or another mount (another
+    // device number) is still added; widen when someone needs it, at a stat per library file.
+    fn same_library_file(&self, path: &str) -> Option<PhotoId> {
+        let same = same_file_among(path, self.by_name.get(&lower_file_name(path)?)?)?;
+        self.by_path.get(same).map(|(id, _, _)| *id)
     }
 
     /// A browsed file this import brings into the library (its size unchanged): a duplicate of a library photo with
