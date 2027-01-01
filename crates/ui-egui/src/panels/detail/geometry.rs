@@ -196,6 +196,31 @@ fn wheel_notches(events: &[egui::Event]) -> f32 {
         .sum()
 }
 
+/// The points a two-finger swipe, or its glide, moved by in this frame's events, mapped as egui maps a scroll (Shift:
+/// all sideways, ⌥: all up and down; ⌘-swipe zooms instead). `None` without a swipe. Only macOS says a scroll is one.
+pub(super) fn swiped(ui: &egui::Ui) -> Option<egui::Vec2> {
+    let (sideways, upright) = ui.ctx().options(|o| (o.input_options.horizontal_scroll_modifier, o.input_options.vertical_scroll_modifier));
+    ui.input(|i| {
+        i.events
+            .iter()
+            .filter_map(|e| match e {
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta,
+                    modifiers,
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Trackpad | egui::MouseWheelSource::Momentum,
+                } if delta.is_finite() && !modifiers.command => Some(match (modifiers.matches_any(sideways), modifiers.matches_any(upright)) {
+                    (true, false) => vec2(delta.x + delta.y, 0.0),
+                    (false, true) => vec2(0.0, delta.x + delta.y),
+                    _ => *delta,
+                }),
+                _ => None,
+            })
+            .reduce(|a, b| a + b)
+    })
+}
+
 /// Native pinch (also modifier-wheel zoom) and two-finger scroll, scoped to this image view.
 pub(crate) fn navigate_gesture(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, area: Rect, img: Rect, native: [usize; 2]) -> bool {
     if !crate::panels::wheel_hovered(ui.ctx(), resp) {
@@ -205,18 +230,25 @@ pub(crate) fn navigate_gesture(app: &mut LightcraftApp, ui: &mut egui::Ui, resp:
         ui.input(|i| (i.zoom_delta(), i.translation_delta(), i.multi_touch().map(|t| t.center_pos).or(i.pointer.hover_pos())));
     // A notched mouse wheel (line/page units, no modifier) zooms around the pointer, through egui's smoothed wheel
     // delta like Ctrl+wheel (so it glides instead of jumping); trackpads report points and still pan.
+    // Kept while a notch's glide lasts: `true` as it zooms, `false` once a swipe has taken over from it, which pans by
+    // its own movement while what is left of the glide moves nothing.
     let wheel_id = egui::Id::unique("loupe-wheel-zoom");
+    let swipe = swiped(ui);
     if ui.input(|i| wheel_notches(&i.events)) != 0.0 {
         ui.data_mut(|d| d.insert_temp(wheel_id, true));
+    } else if swipe.is_some() && ui.data(|d| d.get_temp::<bool>(wheel_id)).is_some() {
+        ui.data_mut(|d| d.insert_temp(wheel_id, false));
     }
-    if ui.data(|d| d.get_temp::<bool>(wheel_id)).unwrap_or(false) {
-        let smooth = ui.input(|i| i.smooth_scroll_delta.y);
+    if let Some(zooming) = ui.data(|d| d.get_temp::<bool>(wheel_id)) {
+        let smooth = ui.input(|i| i.smooth_scroll_delta);
         let speed = ui.ctx().options(|o| o.input_options.scroll_zoom_speed);
-        if smooth == 0.0 {
+        if smooth.y == 0.0 && (zooming || (smooth.x == 0.0 && swipe.is_none())) {
             ui.data_mut(|d| d.remove_temp::<bool>(wheel_id));
-        } else {
-            factor *= (speed * smooth).exp();
+        } else if zooming {
+            factor *= (speed * smooth.y).exp();
             delta = egui::Vec2::ZERO;
+        } else {
+            delta = swipe.unwrap_or_default();
         }
     }
     if !factor.is_finite() || factor <= 0.0 || !delta.is_finite() || (factor == 1.0 && delta == egui::Vec2::ZERO) {

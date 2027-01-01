@@ -183,7 +183,13 @@ impl ScanReader {
         p.meta = info.meta.clone();
         super::defaults::apply_default_look(self.start.look(), &self.luts, info.camera_detail.as_ref(), &mut p);
         if let Some(sc) = sidecar {
-            let develop = SidecarData { develop: sc.develop.clone(), ..Default::default() };
+            let develop = SidecarData {
+                develop: sc.develop.clone(),
+                // (the crop and saved Upright are placed by these: without them the prediction differs from the commit)
+                frame: sc.frame,
+                placed_upright: sc.placed_upright,
+                ..Default::default()
+            };
             crate::sidecar::merge_into(&mut p, &develop, &self.luts, &self.now);
         }
         let mut on_the_way = Vec::new();
@@ -208,6 +214,14 @@ impl ScanReader {
     pub(super) fn uses_infrared(&self, path: &str, info: &ProbeInfo, sidecar: Option<&SidecarData>) -> bool {
         let (p, _) = self.predicted(path, info, sidecar);
         crate::media::uses_infrared(&p, &p.develop) || crate::media::uses_infrared(&p, &p.import_defaults())
+    }
+
+    /// Whether the settings or the import look (Before) of the new photo of this file use the exposure offset its camera's own
+    /// files get with an imported camera profile, if the camera has one.
+    pub(super) fn uses_camera_offset(&self, path: &str, info: &ProbeInfo, sidecar: Option<&SidecarData>) -> bool {
+        let (p, _) = self.predicted(path, info, sidecar);
+        let profile = |id: &str| self.profiles.get(id).map(|(_, dcp)| dcp.clone());
+        [&*p.develop, &p.import_defaults()].into_iter().any(|d| crate::cmd::convert::uses_camera_offset(d, profile))
     }
 
     /// Measure the scan of every ready file in `items` whose settings will convert a negative without a measurement, a few

@@ -28,6 +28,8 @@ mod focus;
 pub mod folder_metadata;
 pub mod geocode;
 mod grading;
+pub mod hide;
+pub mod immich;
 pub mod keywords;
 pub(crate) mod lens_choice;
 pub mod lens_refresh;
@@ -58,7 +60,7 @@ pub mod similar;
 mod slideshow;
 pub mod sync;
 mod trash;
-mod xmp;
+pub mod xmp;
 
 use serde::Serialize;
 use serde_json::Value;
@@ -223,6 +225,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(metadata::specs());
         v.extend(geocode::specs());
         v.extend(filters::specs());
+        v.extend(hide::specs());
         v.extend(denoise::specs());
         v.extend(aidefringe::specs());
         v.extend(face_models::specs());
@@ -231,6 +234,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(focus::specs());
         v.extend(folder_metadata::specs());
         v.extend(activity::specs());
+        v.extend(immich::specs());
         v
     })
 }

@@ -16,6 +16,44 @@ pub struct ScanInput {
     cache: HashMap<String, ProbeInfo>,
     /// The folders the scan listed, for the import that follows.
     listed: ListedFolders,
+    /// How the library names sidecars, to find a file's own.
+    naming: crate::sidecar::SidecarNaming,
+}
+
+/// The photo that `p` is a virtual copy of, while the library has it (not in Recently Deleted, nor only browsed in
+/// Local). A file that matches both is that photo's: the lookup by path passes over the copy (even one that was itself
+/// only browsed in Local), and the lookup by content names the original in the copy's place ([`content_owner`]).
+pub(super) fn library_original<'a>(library: &'a lightcraft_catalog::Catalog, p: &Photo) -> Option<&'a Photo> {
+    p.copy_of.and_then(|id| library.photo(id)).map(|o| &**o).filter(|o| !o.deleted && !o.local)
+}
+
+/// The photo a lookup by the content of `p` names: `p`, or its original when the library has that with the same
+/// content, so that an older photo with this content cannot win over the virtual copy's original.
+pub(super) fn content_owner(library: &lightcraft_catalog::Catalog, p: &Photo) -> PhotoId {
+    library_original(library, p).filter(|o| o.content_hash == p.content_hash).map_or(p.id, |o| o.id)
+}
+
+/// Which photo a lookup names for a content that several have: one in use before one in Recently Deleted (a file whose
+/// content the library has in use brings nothing back), and before a virtual copy in use whose original is there.
+fn standing(library: &lightcraft_catalog::Catalog, id: PhotoId) -> u8 {
+    let deleted = |id: PhotoId| library.photo(id).is_some_and(|p| p.deleted);
+    match library.photo(id) {
+        Some(p) if p.deleted => 0,
+        Some(p) if p.copy_of.is_some_and(deleted) => 1,
+        _ => 2,
+    }
+}
+
+/// Whether the lookup by content names `photo` instead of `named`, which it named so far: of two that stand alike
+/// ([`standing`]) the later one.
+pub(super) fn named_instead(library: &lightcraft_catalog::Catalog, photo: PhotoId, named: Option<PhotoId>) -> bool {
+    named.is_none_or(|named| standing(library, photo) >= standing(library, named))
+}
+
+/// [`named_instead`] for a photo that was converted from a raw with this content: of two that stand alike the one named
+/// already.
+pub(super) fn conversion_named_instead(library: &lightcraft_catalog::Catalog, photo: PhotoId, named: Option<PhotoId>) -> bool {
+    named.is_none_or(|named| standing(library, photo) > standing(library, named))
 }
 
 /// The library's photos of `files`: path → (photo, its summary as a candidate that is there
@@ -30,6 +68,7 @@ pub(super) fn library_files(library: &lightcraft_catalog::Catalog, files: &[Stri
     for p in library.photos() {
         if let Source::File { path } = &p.source
             && found.contains(Path::new(path))
+            && library_original(library, p).is_none_or(|o| o.source != p.source)
         {
             let c = ImportCandidate {
                 path: path.clone(),
@@ -44,6 +83,7 @@ pub(super) fn library_files(library: &lightcraft_catalog::Catalog, files: &[Stri
                 duplicate: (!p.local || p.deleted).then(|| "path".into()),
                 existing: Some(p.id.0),
                 local: p.local && !p.deleted,
+                label: p.label,
                 ..Default::default()
             };
             by_path.insert(PathBuf::from(path), (p.id, c, p.content_hash.clone()));
@@ -52,9 +92,11 @@ pub(super) fn library_files(library: &lightcraft_catalog::Catalog, files: &[Stri
     by_path
 }
 
-/// Which photo of the library has each of the contents `hashes` (the later one where several
-/// have it). One pass over the library, and an entry only for a content that was asked about.
+/// Which photo of the library has each of the contents `hashes` (where several have it, one in use and then the later
+/// one: [`named_instead`]; a virtual copy counts as its original: [`content_owner`]). One pass over the library, and an
+/// entry only for a content that was asked about.
 pub(super) fn library_hashes<'a>(
+    library: &lightcraft_catalog::Catalog,
     photos: impl Iterator<Item = &'a std::sync::Arc<Photo>>,
     hashes: impl Iterator<Item = &'a str>,
 ) -> HashMap<String, PhotoId> {
@@ -66,13 +108,17 @@ pub(super) fn library_hashes<'a>(
     for p in photos {
         if let Some(raw) = p.imported_raw_hash()
             && wanted.contains(raw)
+            && conversion_named_instead(library, p.id, by_hash.get(raw).copied())
         {
-            by_hash.entry(raw.to_owned()).or_insert(p.id);
+            by_hash.insert(raw.to_owned(), p.id);
         }
         if let Some(h) = &p.content_hash
             && wanted.contains(h.as_str())
         {
-            by_hash.insert(h.clone(), p.id);
+            let owner = content_owner(library, p);
+            if named_instead(library, owner, by_hash.get(h).copied()) {
+                by_hash.insert(h.clone(), owner);
+            }
         }
     }
     by_hash
@@ -116,6 +162,7 @@ impl ScanInput {
             library,
             cache: std::mem::take(&mut s.import_probes),
             listed: ListedFolders::default(),
+            naming: s.xmp.naming,
         };
         (input, paths.to_vec())
     }
@@ -321,7 +368,8 @@ fn browse_order_until(files: &mut [String], sort: &lightcraft_catalog::Sort, can
             !cancel.load(Relaxed)
         }
         SortKey::FileSize => by_key(files, &|f| std::fs::metadata(f).ok().map(|m| m.len())),
-        SortKey::Random => !cancel.load(Relaxed),
+        // nothing on disk has been deleted from the library
+        SortKey::Random | SortKey::DeleteDate => !cancel.load(Relaxed),
     }
 }
 
@@ -358,7 +406,9 @@ pub fn scan_with(mut input: ScanInput, paths: &[String], progress: &ScanProgress
         true,
         &|_| false,
     );
+    let (library, naming) = (input.library(), input.naming);
     let mut out = scan_files(input, expansion.files, progress);
+    super::filter::read_marks(&mut out, &library, naming, &progress.cancel);
     out.truncated = expansion.truncated;
     out.unreadable = expansion.unreadable;
     out.inaccessible = expansion.inaccessible;
@@ -405,11 +455,14 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
         todo.push(file.clone());
     }
     progress.total.store(todo.len(), Relaxed);
-    // probes from a preceding `scan` are reused when the file is unchanged (same size); a file that
-    // can't be looked at counts as unchanged (✕ set while they are checked: no more round trips to the
+    // probes from a preceding `scan` are reused when the file is unchanged (same size and date, locked as it was: its
+    // embedded label can change without its size, and a file whose date isn't known, or lies before 1970, is read
+    // again); a file that can't be looked at counts as unchanged (✕ set while they are checked: no more round trips to the
     // disk; what is not reached counts as not probed, like the files after it)
     let cached = reusable_probes(&todo, &mut input.cache, &progress.cancel, |seen, info| match seen {
-        Seen::At { len, .. } => len == info.file_size,
+        Seen::At { len, locked, modified, .. } => {
+            len == info.file_size && locked == info.locked && modified.is_some() && modified == info.file_modified_stamp
+        }
         Seen::Gone => true,
         Seen::Unchecked => false,
     });
@@ -427,8 +480,10 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
         .filter_map(|info| info.content_hash.as_deref())
         // (and the browsed files the library has by path: they are offered unless it has the content too)
         .chain(by_path.values().filter(|(_, c, _)| c.local).filter_map(|(_, _, h)| h.as_deref()));
-    let mut seen_hash: HashMap<String, Option<u64>> =
-        library_hashes(input.library.photos().filter(|p| !p.local), probed_hashes).into_iter().map(|(h, id)| (h, Some(id.0))).collect();
+    let mut seen_hash: HashMap<String, Option<u64>> = library_hashes(&input.library, input.library.photos().filter(|p| !p.local), probed_hashes)
+        .into_iter()
+        .map(|(h, id)| (h, Some(id.0)))
+        .collect();
     let mut out = Vec::with_capacity(files.len());
     let mut kept = HashMap::new();
     // (a content's browsed first copy: its path, until the first file of its own with that content stands in for it)
@@ -512,6 +567,8 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
                     // still the browsed record's file, as for one that is as browsed: Copy and Move leave it out, and the
                     // first twin of its own stands in for it there
                     c.local = true;
+                    // (the import keeps the record's label)
+                    c.label = input.library.photo(*id).and_then(|p| p.label);
                     if c.duplicate.is_none() {
                         c.existing = Some(id.0);
                         if let Some(h) = &info.content_hash {

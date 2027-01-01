@@ -1243,6 +1243,96 @@ fn find_missing_planned_on_a_worker_matches_the_command() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A folder that is there but may not be listed is an error, not a search that found nothing, as in an empty folder.
+#[test]
+fn find_missing_fails_for_a_folder_it_cannot_list() {
+    let (dir, mut s) = renamed_and_ambiguous_scene("missing-unlistable");
+    let folder = dir.join("closed");
+    std::fs::create_dir_all(&folder).unwrap();
+    let p = json!({"folder": folder.to_string_lossy()});
+    let empty = s.execute("library.findMissing", &p).unwrap();
+    assert_eq!((empty["found"].as_array().map(Vec::len), &empty["missing"]), (Some(0), &json!(3)), "{empty}");
+    match Unlistable::new(&folder) {
+        Some(_closed) => {
+            let e = s.execute("library.findMissing", &p).unwrap_err().to_string();
+            assert!(e.contains("couldn't be listed"), "{e}");
+        }
+        None => lightcraft_testkit::skip!(System, "a folder can't be made unlistable here (running as root)"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What can't be seen may be a photo's file, or a look-alike of the one that was found: a file with only the name and
+/// size is then left for the user to check, while one the content confirms is still relinked. So for a subfolder that
+/// can't be listed, one whose files' sizes can't be read, and a file whose content can't be read.
+#[cfg(unix)]
+#[test]
+fn find_missing_relinks_only_confirmed_files_when_part_of_the_folder_cannot_be_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |path: &Path, mode| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    for (closed, closed_mode, usual) in [("moved/real", 0o000, 0o755), ("moved/real", 0o444, 0o755), ("moved/real/Trip-002.png", 0o000, 0o644)] {
+        let (dir, mut s) = renamed_and_ambiguous_scene("missing-incomplete");
+        let p = json!({"folder": dir.join("moved").to_string_lossy()});
+        mode(&dir.join(closed), closed_mode);
+        let root = std::fs::File::open(dir.join("moved/real/Trip-002.png")).is_ok();
+        let partial = s.execute("library.findMissing", &p);
+        // (before anything is asserted: a folder left closed can't be removed)
+        mode(&dir.join(closed), usual);
+        if root {
+            lightcraft_testkit::skip!(System, "permissions don't stop this process (running as root)");
+            return;
+        }
+        let r = partial.unwrap();
+        assert_eq!(r["incomplete"], true, "{closed} {closed_mode:o}: {r}");
+        assert_eq!(r["found"].as_array().map(Vec::len), Some(1), "{closed} {closed_mode:o}: {r}");
+        assert_eq!(r["found"][0]["verified"], true, "{closed} {closed_mode:o}: {r}");
+        assert_eq!(r["ambiguous"].as_array().map(Vec::len), Some(2), "the look-alikes that could be seen are offered: {r}");
+        // everything can be read again: b's own file is found, and c has two look-alikes
+        let r = s.execute("library.findMissing", &p).unwrap();
+        assert!(r.get("incomplete").is_none(), "{r}");
+        assert_eq!(r["found"][0]["verified"], true, "{r}");
+        assert_eq!(r["ambiguous"].as_array().map(Vec::len), Some(1), "{r}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // neither photo has a hash, and only the second one's file can't be read: the first is not relinked either,
+    // though it is matched before the second one's size is needed
+    let dir = temp_dir("missing-incomplete-later");
+    std::fs::create_dir_all(dir.join("found/closed")).unwrap();
+    std::fs::write(dir.join("found/a.png"), b"pixels").unwrap();
+    std::fs::write(dir.join("found/closed/b.png"), b"pixels").unwrap();
+    let mut s = Session::new().with_fs();
+    for name in ["a.png", "b.png"] {
+        let source = lightcraft_catalog::Source::File { path: dir.join(name).to_string_lossy().into_owned() };
+        let mut p = lightcraft_catalog::Photo::new(s.catalog.alloc_photo_id(), source, name, "PNG", 48, 32, CLOCK);
+        p.file_size = 6;
+        s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    mode(&dir.join("found/closed"), 0o444);
+    let partial = s.execute("library.findMissing", &json!({"folder": dir.join("found").to_string_lossy()}));
+    mode(&dir.join("found/closed"), 0o755);
+    let r = partial.unwrap();
+    assert_eq!(
+        (&r["incomplete"], r["found"].as_array().map(Vec::len), r["ambiguous"].as_array().map(Vec::len)),
+        (&json!(true), Some(0), Some(1)),
+        "{r}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A link to a file that is gone hides nothing: the search is complete, and the one file with the name and size is taken.
+#[cfg(unix)]
+#[test]
+fn find_missing_is_complete_beside_a_link_to_nothing() {
+    let (dir, mut s) = renamed_and_ambiguous_scene("missing-dangling");
+    std::fs::remove_file(dir.join("moved/real/c.png")).unwrap();
+    std::os::unix::fs::symlink(dir.join("nowhere/c.png"), dir.join("moved/real/c.png")).unwrap();
+    let r = s.execute("library.findMissing", &json!({"folder": dir.join("moved").to_string_lossy()})).unwrap();
+    assert!(r.get("incomplete").is_none(), "{r}");
+    assert_eq!((r["found"].as_array().map(Vec::len), &r["missing"]), (Some(3), &json!(0)), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A second copy of A has the name B is missing. With A located elsewhere the
 /// worker can only offer it to B. Undo makes A a contender again (#5539).
 #[test]
@@ -1292,8 +1382,8 @@ fn find_missing_undo_restores_a_content_claim_before_a_name_only_relink() {
     assert_eq!(s.execute("library.findMissing", &retry.to_json()).unwrap()["found"], json!([]));
     // A redo that restores membership can revive a content claim too.
     s.execute("edit.undo", &json!({})).unwrap();
-    s.commit("Delete", Op::SetDeleted { id: a, deleted: true }).unwrap();
-    s.commit("Restore", Op::SetDeleted { id: a, deleted: false }).unwrap();
+    s.commit("Delete", Op::SetDeleted { id: a, deleted: true, deleted_at: None }).unwrap();
+    s.commit("Restore", Op::SetDeleted { id: a, deleted: false, deleted_at: None }).unwrap();
     s.execute("edit.undo", &json!({})).unwrap();
     let pending = search(&s);
     assert_eq!(pending.found[0].id, b);
@@ -2683,6 +2773,97 @@ fn auto_import_folders_keep_the_layout_and_separate_files_without_a_capture_date
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// Auto import lists the watched folder's visible files: a dot name or (on Windows and macOS) the
+/// hidden attribute leaves a file out, as Local and import do (#3045), from the metadata it reads
+/// anyway.
+#[test]
+fn auto_import_lists_no_hidden_files() {
+    let dir = temp_dir("watch-hidden");
+    // shown.jpg's size is its own, so a link listed with the link's size (the length of the path it
+    // holds) rather than the file's shows
+    std::fs::write(dir.join("shown.jpg"), b"shown").unwrap();
+    for name in [".dot.jpg", "hidden.jpg"] {
+        std::fs::write(dir.join(name), b"x").unwrap();
+    }
+    std::fs::create_dir_all(dir.join("folder")).unwrap();
+    #[cfg(windows)]
+    assert!(std::process::Command::new("attrib").arg("+h").arg(dir.join("hidden.jpg")).status().unwrap().success());
+    #[cfg(target_os = "macos")]
+    assert!(std::process::Command::new("chflags").arg("hidden").arg(dir.join("hidden.jpg")).status().unwrap().success());
+    // a link to a file is listed as that file, with its size; a link to a folder is not a file; an entry whose
+    // metadata can't be read (a dangling link) is left out without failing the listing
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(dir.join("shown.jpg"), dir.join("link.jpg")).unwrap();
+        symlink(dir.join("folder"), dir.join("folder-link")).unwrap();
+        symlink(dir.join("missing.jpg"), dir.join("dangling.jpg")).unwrap();
+    }
+    let mut listed = crate::cmd::library::list_auto_import_folder(&dir.to_string_lossy()).unwrap();
+    listed.sort();
+    let entry = |name: &str, size: u64| (dir.join(name).to_string_lossy().to_string(), size);
+    let mut expected = vec![entry("shown.jpg", 5)];
+    if !cfg!(any(windows, target_os = "macos")) {
+        expected.push(entry("hidden.jpg", 1));
+    }
+    if cfg!(unix) {
+        expected.push(entry("link.jpg", 5));
+    }
+    expected.sort();
+    assert_eq!(listed, expected);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Auto import judges a link by its own hidden attribute, as a folder walk does, not its target's
+/// (which `fs::metadata` reads through the link): a hidden link to a visible photo is left out, a
+/// visible link to a hidden photo is listed (with its target's size). Only Windows and macOS have
+/// the attribute; on Windows, making the links needs a privilege or Developer Mode.
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn auto_import_judges_a_link_by_its_own_hidden_attribute() {
+    let dir = temp_dir("watch-hidden-links");
+    std::fs::write(dir.join("shown.jpg"), b"shown").unwrap();
+    std::fs::write(dir.join("hidden.jpg"), b"hidden!").unwrap();
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_file(dir.join("shown.jpg"), dir.join("hidden-link.jpg"))
+        .and_then(|()| std::os::windows::fs::symlink_file(dir.join("hidden.jpg"), dir.join("shown-link.jpg")));
+    #[cfg(target_os = "macos")]
+    let made = std::os::unix::fs::symlink(dir.join("shown.jpg"), dir.join("hidden-link.jpg"))
+        .and_then(|()| std::os::unix::fs::symlink(dir.join("hidden.jpg"), dir.join("shown-link.jpg")));
+    if let Err(e) = made {
+        let _ = std::fs::remove_dir_all(&dir);
+        lightcraft_testkit::skip!(System, "can't make a file link here: {e}");
+        return;
+    }
+    // the hidden attribute on the link itself, not its target (`/L`, `-h`), and on hidden.jpg
+    #[cfg(windows)]
+    let hide = |path: &std::path::Path, link: bool| {
+        let mut c = std::process::Command::new("attrib");
+        c.arg("+h");
+        if link {
+            c.arg("/L");
+        }
+        assert!(c.arg(path).status().unwrap().success());
+    };
+    #[cfg(target_os = "macos")]
+    let hide = |path: &std::path::Path, link: bool| {
+        let mut c = std::process::Command::new("chflags");
+        if link {
+            c.arg("-h");
+        }
+        assert!(c.arg("hidden").arg(path).status().unwrap().success());
+    };
+    hide(&dir.join("hidden-link.jpg"), true);
+    hide(&dir.join("hidden.jpg"), false);
+    assert!(crate::walk::is_hidden_path(&dir.join("hidden-link.jpg")), "the link itself is hidden");
+    assert!(!crate::walk::is_hidden_path(&dir.join("shown.jpg")), "its target isn't");
+    let mut listed = crate::cmd::library::list_auto_import_folder(&dir.to_string_lossy()).unwrap();
+    listed.sort();
+    let entry = |name: &str, size: u64| (dir.join(name).to_string_lossy().to_string(), size);
+    assert_eq!(listed, vec![entry("shown-link.jpg", 7), entry("shown.jpg", 5)]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Auto import: files in the watched folder are added once their size held between two scans,
 /// into the named album; non-photos are tried once; the selection stays put.
 #[test]
@@ -3782,7 +3963,7 @@ fn assisted_culling_stacks_two_bursts_and_leaves_deleted_photos_out() {
     }
     let [soft, sharp, softer, d, e] = files.map(|f| by_name(&s, f.0));
     let ids: Vec<u64> = [soft, sharp, softer, d, e].iter().map(|p| p.0).collect();
-    s.commit("t", lightcraft_catalog::Op::SetDeleted { id: sharp, deleted: true }).unwrap();
+    s.commit("t", lightcraft_catalog::Op::SetDeleted { id: sharp, deleted: true, deleted_at: None }).unwrap();
     let n = s.commits();
     let r = s.execute("photo.analyze", &json!({"ids": ids, "stackGroups": true})).unwrap();
     assert_eq!((r["groups"].clone(), r["stacks"].clone()), (json!(2), json!(2)), "{r}");
@@ -3914,6 +4095,193 @@ fn smart_previews_folder_is_chosen_per_library() {
     // (the open library's files are removed below: on Windows an open file cannot be)
     drop(again);
     for d in [&lib, &away, &src.with_extension("offline")] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// A library with two smart previews built in its own folder: (session, library, sources, the
+/// previews' bytes by photo).
+fn library_with_smart_previews(tag: &str) -> (Session, PathBuf, PathBuf, Vec<(PhotoId, Vec<u8>)>) {
+    let src = temp_dir(&format!("{tag}-src"));
+    let lib = temp_dir(&format!("{tag}-lib"));
+    write_png(&src.join("a.png"), 3);
+    write_png(&src.join("b.png"), 4);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    s.execute("library.smartPreviews", &json!({"ids": s.catalog.photos().map(|p| p.id.0).collect::<Vec<_>>()})).unwrap();
+    let held = smart_bytes(&s);
+    assert_eq!(held.len(), 2, "two smart previews built");
+    (s, lib, src, held)
+}
+
+/// The bytes of each photo's smart preview in the folder in use (missing ones left out).
+fn smart_bytes(s: &Session) -> Vec<(PhotoId, Vec<u8>)> {
+    let dir = s.media.smart_dir.clone().unwrap();
+    s.catalog.photos().filter_map(|p| std::fs::read(crate::smart::sharded_file_path(&dir, p)).ok().map(|b| (p.id, b))).collect()
+}
+
+/// Choose `path` with `existing` and check that every smart preview is still there unchanged, in the
+/// folder now in use, and nothing was counted as moved or deleted.
+fn choose_again(s: &mut Session, path: &Path, existing: &str, held: &[(PhotoId, Vec<u8>)]) -> Value {
+    let r = s.execute("library.smartPreviewsLocation", &json!({"path": path.to_string_lossy(), "existing": existing})).unwrap();
+    assert_eq!(smart_bytes(s), held, "{existing}: every smart preview is kept byte for byte");
+    assert_eq!(r["count"], json!(held.len()), "{r}");
+    assert_eq!(r["handled"].as_u64().unwrap_or(0), 0, "{existing}: nothing moved or deleted: {r}");
+    r
+}
+
+/// The smart previews folder in use, chosen again under another name, keeps its previews whatever
+/// is chosen for them: the name is saved, nothing is moved or deleted (issue #6896). A `..` spelling
+/// works on every system.
+#[test]
+fn smart_previews_folder_chosen_again_by_another_name_keeps_its_previews() {
+    let (mut s, lib, src, held) = library_with_smart_previews("smart-same");
+    // the library's own folder by another spelling: that name is saved
+    let spelled = lib.join("Smart Previews").join("..").join("Smart Previews");
+    for existing in ["move", "discard", "leave"] {
+        let r = choose_again(&mut s, &spelled, existing, &held);
+        assert_eq!((r["custom"].clone(), r["path"].clone()), (json!(true), json!(spelled.to_string_lossy())), "{r}");
+    }
+    // a chosen folder, then the same one spelled with `..`: the new name is saved
+    let away = temp_dir("smart-same-away");
+    let chosen = away.join("proxies");
+    s.execute("library.smartPreviewsLocation", &json!({"path": chosen.to_string_lossy(), "existing": "move"})).unwrap();
+    assert_eq!(smart_bytes(&s), held);
+    std::fs::create_dir_all(away.join("x")).unwrap();
+    let other = away.join("x").join("..").join("proxies");
+    for existing in ["move", "discard", "leave"] {
+        let r = choose_again(&mut s, &other, existing, &held);
+        assert_eq!((r["custom"].clone(), r["path"].clone()), (json!(true), json!(other.to_string_lossy())), "{r}");
+    }
+    drop(s);
+    let mut again = Session::new().with_fs();
+    again.open_library(&lib, false).unwrap();
+    assert_eq!(
+        again.execute("library.smartPreviewsLocation", &json!({})).unwrap()["path"],
+        other.to_string_lossy().as_ref(),
+        "the new name is saved"
+    );
+    assert_eq!(smart_bytes(&again), held);
+    drop(again);
+    for d in [&lib, &away, &src] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// A smart preview a crash left set aside is one of the folder's previews: changing the folder asks
+/// what to do with it even when it is the only one, and Move or Delete leave nothing of it behind,
+/// also when a file that is not ours holds its name (review of #6896).
+#[test]
+fn smart_previews_left_aside_are_counted_and_follow_the_choice() {
+    for existing in ["move", "discard"] {
+        for taken in [false, true] {
+            let tag = format!("smart-aside-{existing}-{taken}");
+            let (mut s, lib, src, held) = library_with_smart_previews(&tag);
+            let from = s.media.smart_dir.clone().unwrap();
+            let (id, bytes) = held[0].clone();
+            let name = crate::smart::sharded_file_path(&from, s.catalog.photo(id).unwrap());
+            let mut aside = name.clone().into_os_string();
+            aside.push(".aside");
+            let aside = PathBuf::from(aside);
+            std::fs::rename(&name, &aside).unwrap();
+            let other = crate::smart::sharded_file_path(&from, s.catalog.photo(held[1].0).unwrap());
+            std::fs::remove_file(&other).unwrap();
+            if taken {
+                std::fs::write(&name, b"theirs").unwrap();
+            }
+            let away = temp_dir(&format!("{tag}-away"));
+            let to = away.join("proxies");
+            let err = s.execute("library.smartPreviewsLocation", &json!({"path": to.to_string_lossy()})).unwrap_err().to_string();
+            assert!(err.contains("existing"), "{existing} {taken}: the user is asked: {err}");
+            let r = s.execute("library.smartPreviewsLocation", &json!({"path": to.to_string_lossy(), "existing": existing})).unwrap();
+            assert_eq!(r["handled"], json!(1), "{existing} {taken}: {r}");
+            assert!(!aside.exists(), "{existing} {taken}: nothing of ours stays set aside in the old folder");
+            let moved = std::fs::read(crate::smart::sharded_file_path(&to, s.catalog.photo(id).unwrap())).ok();
+            assert_eq!(moved, (existing == "move").then_some(bytes), "{existing} {taken}");
+            if taken {
+                assert_eq!(std::fs::read(&name).unwrap(), b"theirs", "{existing}: a file that is not ours is kept");
+                assert_eq!(r["failed"].as_array().map(Vec::len), Some(1), "{existing}: and reported: {r}");
+            } else {
+                assert!(!name.exists(), "{existing}");
+            }
+            drop(s);
+            for d in [&lib, &away, &src] {
+                let _ = std::fs::remove_dir_all(d);
+            }
+        }
+    }
+}
+
+/// A link to the folder in use, a link to the library, and a shard of the new folder linked to one of
+/// the folder in use: no smart preview is ever removed as "already at its destination" (issue #6896).
+#[cfg(unix)]
+#[test]
+fn smart_previews_reached_through_a_link_are_never_removed() {
+    let (mut s, lib, src, held) = library_with_smart_previews("smart-link");
+    let in_use = lib.join("Smart Previews");
+    let links = temp_dir("smart-link-links");
+    // a link to the library: its `Smart Previews` is the default folder
+    let to_lib = links.join("library");
+    std::os::unix::fs::symlink(&lib, &to_lib).unwrap();
+    for existing in ["move", "discard", "leave"] {
+        let via = to_lib.join("Smart Previews");
+        let r = choose_again(&mut s, &via, existing, &held);
+        assert_eq!((r["custom"].clone(), r["path"].clone()), (json!(true), json!(via.to_string_lossy())), "{r}");
+    }
+    // a link to a chosen folder in use: chosen by that name
+    let real = links.join("real");
+    s.execute("library.smartPreviewsLocation", &json!({"path": real.to_string_lossy(), "existing": "move"})).unwrap();
+    assert_eq!(smart_bytes(&s), held);
+    let to_folder = links.join("previews");
+    std::os::unix::fs::symlink(&real, &to_folder).unwrap();
+    for existing in ["move", "discard", "leave"] {
+        let r = choose_again(&mut s, &to_folder, existing, &held);
+        assert_eq!((r["custom"].clone(), r["path"].clone()), (json!(true), json!(to_folder.to_string_lossy())), "{r}");
+    }
+    s.execute("library.smartPreviewsLocation", &json!({"reset": true, "existing": "move"})).unwrap();
+    assert_eq!(smart_bytes(&s), held);
+
+    // a new folder whose shards are links to the shards in use: each preview is its own destination
+    for existing in ["discard", "move"] {
+        let shared = links.join(format!("shared-{existing}"));
+        std::fs::create_dir_all(&shared).unwrap();
+        for shard in std::fs::read_dir(&in_use).unwrap().flatten().filter(|e| e.file_type().unwrap().is_dir()) {
+            std::os::unix::fs::symlink(shard.path(), shared.join(shard.file_name())).unwrap();
+        }
+        let r = s.execute("library.smartPreviewsLocation", &json!({"path": shared.to_string_lossy(), "existing": existing})).unwrap();
+        assert_eq!(smart_bytes(&s), held, "{existing}: the previews behind the linked shards are kept: {r}");
+        assert_eq!(r["handled"], json!(0), "{existing}: a preview that is its own destination is not counted as moved: {r}");
+        s.execute("library.smartPreviewsLocation", &json!({"reset": true, "existing": "leave"})).unwrap();
+        assert_eq!(smart_bytes(&s), held, "{existing}: still in the library's folder");
+    }
+    drop(s);
+    for d in [&lib, &links, &src] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// The library folder itself as the smart previews folder, then Use Library Folder, and a subfolder
+/// of the folder in use (also one named like a shard): each change works, and every preview survives.
+#[test]
+fn smart_previews_folder_nested_with_the_one_in_use_keeps_its_previews() {
+    let (mut s, lib, src, held) = library_with_smart_previews("smart-nest");
+    let in_use = lib.join("Smart Previews");
+    let r = s.execute("library.smartPreviewsLocation", &json!({"path": lib.to_string_lossy(), "existing": "move"})).unwrap();
+    assert_eq!(r["custom"], true, "{r}");
+    assert_eq!(smart_bytes(&s), held, "the previews moved up to the library folder");
+    let r = s.execute("library.smartPreviewsLocation", &json!({"reset": true, "existing": "move"})).unwrap();
+    assert_eq!((r["custom"].clone(), r["path"].clone()), (json!(false), json!(in_use.to_string_lossy())), "Use Library Folder works: {r}");
+    assert_eq!(smart_bytes(&s), held, "the previews are back in the library's own folder");
+    for inner in [in_use.join("sub"), in_use.join("ab")] {
+        let r = s.execute("library.smartPreviewsLocation", &json!({"path": inner.to_string_lossy(), "existing": "move"})).unwrap();
+        assert_eq!(r["path"], inner.to_string_lossy().as_ref(), "{r}");
+        assert_eq!(smart_bytes(&s), held, "{}: the previews moved into the subfolder", inner.display());
+        s.execute("library.smartPreviewsLocation", &json!({"reset": true, "existing": "move"})).unwrap();
+        assert_eq!(smart_bytes(&s), held, "{}: and back", inner.display());
+    }
+    drop(s);
+    for d in [&lib, &src] {
         let _ = std::fs::remove_dir_all(d);
     }
 }
@@ -4168,6 +4536,124 @@ fn browsing_and_auto_import_never_restore_a_deleted_photo() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// A photo in the library with a virtual copy: the session, the photo's file, the photo and the copy.
+fn photo_with_virtual_copy(dir: &super::TestDir) -> (Session, std::path::PathBuf, PhotoId, PhotoId) {
+    let file = dir.join("a.png");
+    write_png(&file, 1);
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let original = r["imported"][0].as_u64().unwrap();
+    let r = s.execute("photo.virtualCopy", &json!({"ids": [original]})).unwrap();
+    (s, file, PhotoId(original), PhotoId(r["ids"][0].as_u64().unwrap()))
+}
+
+/// While a photo is in the library, a file with its content (or its own file again) is a duplicate of that photo, not of
+/// a virtual copy of it, and doesn't bring a deleted virtual copy back (issue #6863).
+#[test]
+fn a_file_of_a_library_photo_is_its_duplicate_and_not_its_virtual_copys() {
+    // (each answer that isn't the photo, so a failure shows all of them)
+    let mut wrong = Vec::new();
+    for own_file in [true, false] {
+        let dir = super::TestDir::new("duplicate-of-original");
+        let (mut s, file, original, copy) = photo_with_virtual_copy(&dir);
+        let again = if own_file { file.clone() } else { dir.join("b.png") };
+        if !own_file {
+            std::fs::copy(&file, &again).unwrap();
+        }
+        let paths = [again.to_string_lossy().into_owned()];
+        for deleted in [false, true] {
+            if deleted {
+                s.execute("photo.delete", &json!({"ids": [copy.0]})).unwrap();
+            }
+            let case = format!("own file: {own_file}, copy deleted: {deleted}");
+            let reviewed = crate::import::scan(&mut s, &paths)[0].existing;
+            if reviewed != Some(original.0) {
+                wrong.push(format!("review, {case}: {reviewed:?}"));
+            }
+            for on_deleted in ["skip", "restore"] {
+                let r = s.execute("library.import", &json!({"paths": paths, "onDeleted": on_deleted})).unwrap();
+                let duplicate = &r["duplicates"][0];
+                if duplicate["existing"] != original.0 || !duplicate["existingDeleted"].is_null() || s.catalog.photo(copy).unwrap().deleted != deleted
+                {
+                    wrong.push(format!("import ({on_deleted}), {case}: duplicates {}, restored {}", r["duplicates"], r["restored"]));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "the photo is 1, its virtual copy 2: {wrong:#?}");
+}
+
+/// A separate photo with the same content in Recently Deleted does not win over a virtual copy's original: the file is
+/// a duplicate of the library photo, and the deleted one stays deleted.
+#[test]
+fn a_virtual_copy_stands_in_for_its_original_ahead_of_an_older_deleted_photo_with_the_same_content() {
+    let dir = super::TestDir::new("copy-stands-in-for-original");
+    let (a, b, c) = (dir.join("a.png"), dir.join("b.png"), dir.join("c.png"));
+    write_png(&a, 1);
+    std::fs::copy(&a, &b).unwrap();
+    std::fs::copy(&a, &c).unwrap();
+    let mut s = Session::new().with_fs();
+    // (browsing keeps both, as does Add to My Photos)
+    let r = s.execute("library.import", &json!({"paths": [a.to_string_lossy(), b.to_string_lossy()], "local": true})).unwrap();
+    let ids: Vec<u64> = r["imported"].as_array().unwrap().iter().map(|id| id.as_u64().unwrap()).collect();
+    assert_eq!(ids.len(), 2, "{r}");
+    s.execute("photo.addToLibrary", &json!({"ids": ids})).unwrap();
+    let (original, separate) = (PhotoId(ids[0]), PhotoId(ids[1]));
+    s.execute("photo.delete", &json!({"ids": [separate.0]})).unwrap();
+    let r = s.execute("photo.virtualCopy", &json!({"ids": [original.0]})).unwrap();
+    let copy = PhotoId(r["ids"][0].as_u64().unwrap());
+    let paths = [c.to_string_lossy().into_owned()];
+    let reviewed = crate::import::scan(&mut s, &paths)[0].existing;
+    assert_eq!(reviewed, Some(original.0), "review: the copy is {}, the other photo {}", copy.0, separate.0);
+    for on_deleted in ["skip", "restore"] {
+        let r = s.execute("library.import", &json!({"paths": paths, "onDeleted": on_deleted})).unwrap();
+        assert_eq!(r["duplicates"][0]["existing"], original.0, "{on_deleted}: {r}");
+        assert!(r["restored"].as_array().is_none_or(|a| a.is_empty()), "{on_deleted}: {r}");
+        assert!(s.catalog.photo(separate).unwrap().deleted, "{on_deleted}: stays in Recently Deleted");
+    }
+}
+
+/// A virtual copy that is itself still only browsed doesn't take the file of its original, which was added to the
+/// library: the file is the original's duplicate, and the copy stays browsed.
+#[test]
+fn a_browsed_virtual_copy_doesnt_take_the_file_of_its_library_original() {
+    let dir = super::TestDir::new("browsed-copy-of-library-photo");
+    let file = dir.join("a.png");
+    write_png(&file, 1);
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.import", &json!({"paths": [file.to_string_lossy()], "local": true})).unwrap();
+    let original = PhotoId(r["imported"][0].as_u64().unwrap());
+    let r = s.execute("photo.virtualCopy", &json!({"ids": [original.0]})).unwrap();
+    let copy = PhotoId(r["ids"][0].as_u64().unwrap());
+    assert!(s.catalog.photo(copy).unwrap().local, "the copy is a clone, so it is browsed too");
+    s.execute("photo.addToLibrary", &json!({"ids": [original.0]})).unwrap();
+    assert!(s.catalog.photo(copy).unwrap().local);
+    let paths = [file.to_string_lossy().into_owned()];
+    let reviewed = &crate::import::scan(&mut s, &paths)[0];
+    assert_eq!((reviewed.existing, reviewed.local), (Some(original.0), false), "review: {reviewed:?}");
+    let r = s.execute("library.import", &json!({"paths": paths})).unwrap();
+    assert_eq!(r["imported"], json!([]), "{r}");
+    assert_eq!(r["duplicates"][0]["existing"], original.0, "{r}");
+    assert!(s.catalog.photo(copy).unwrap().local, "the copy is still only browsed");
+}
+
+/// The other way round, the photo in Recently Deleted and its virtual copy in the library: a file with its content
+/// brings the photo back, and an import that leaves deleted photos alone names the copy, which the library still has.
+#[test]
+fn a_deleted_original_comes_back_ahead_of_its_live_virtual_copy() {
+    let dir = super::TestDir::new("restore-original-of-copy");
+    let (mut s, file, original, copy) = photo_with_virtual_copy(&dir);
+    s.execute("photo.delete", &json!({"ids": [original.0]})).unwrap();
+    let again = dir.join("b.png");
+    std::fs::copy(&file, &again).unwrap();
+    let r = s.execute("library.import", &json!({"paths": [again.to_string_lossy()], "onDeleted": "skip"})).unwrap();
+    assert_eq!(r["duplicates"][0]["existing"], copy.0, "{r}");
+    assert!(s.catalog.photo(original).unwrap().deleted, "skip: left in Recently Deleted");
+    let r = s.execute("library.import", &json!({"paths": [again.to_string_lossy()], "onDeleted": "restore"})).unwrap();
+    assert_eq!(r["restored"], json!([original.0]), "{r}");
+    assert!([original, copy].iter().all(|id| !s.catalog.photo(*id).unwrap().deleted));
+}
+
 /// `onDeleted: skip` keeps the old behaviour for callers that want it: nothing imported, the
 /// duplicate reported with `existingDeleted`.
 #[test]
@@ -4219,6 +4705,31 @@ fn import_restores_a_deleted_photo_duplicate_from_its_own_file() {
             assert!(s.catalog.photo(PhotoId(copy)).unwrap().deleted);
         }
     }
+}
+
+/// Reload from Disk of a Duplicate whose file is as it was made: another file with that content is still the original's
+/// duplicate. Once the Duplicate's file has another content, a file with that one is the Duplicate's.
+#[test]
+fn a_reloaded_photo_duplicate_does_not_pass_for_its_original() {
+    let dir = super::TestDir::new("reload-photo-duplicate");
+    let (file, elsewhere) = (dir.join("a.png"), dir.join("b.png"));
+    write_png(&file, 3);
+    write_png(&elsewhere, 3);
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let original = r["imported"][0].as_u64().unwrap();
+    let made = s.execute("photo.duplicate", &json!({"ids": [original]})).unwrap();
+    let copy = made["ids"][0].as_u64().unwrap();
+    let existing = |s: &mut Session| {
+        s.execute("photo.reload", &json!({"ids": [copy]})).unwrap();
+        let r = s.execute("library.import", &json!({"paths": [elsewhere.to_string_lossy()]})).unwrap();
+        r["duplicates"][0]["existing"].as_u64()
+    };
+    assert_eq!(existing(&mut s), Some(original));
+
+    write_png(Path::new(&file_source_path(s.catalog.photo(PhotoId(copy)).unwrap())), 8);
+    write_png(&elsewhere, 8);
+    assert_eq!(existing(&mut s), Some(copy));
 }
 
 #[test]
@@ -4596,12 +5107,12 @@ fn scan_with_reports_a_walk_that_stopped_at_a_bound() {
 
 /// A folder this process is not allowed to list, until it is dropped (Unix: no permissions;
 /// Windows: a deny entry for Everyone on listing it).
-struct Unlistable(std::path::PathBuf);
+pub(super) struct Unlistable(std::path::PathBuf);
 
 impl Unlistable {
     /// `None` when the folder can still be listed (the super-user ignores permissions) or the
     /// means to deny it is missing: the test then has nothing to check.
-    fn new(dir: &Path) -> Option<Unlistable> {
+    pub(super) fn new(dir: &Path) -> Option<Unlistable> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -4902,7 +5413,7 @@ fn smart_previews_from_an_older_look_fit_are_refreshed() {
 }
 
 fn smart_look_refresh_for(format: &str) {
-    let mut case = SmartLookCase::new(format);
+    let mut case = SmartLookCase::new("refresh", format);
     assert_current_smart_look_is_not_rebuilt(&mut case);
     let (old_bytes, png_bytes) = keep_offline_previews(&mut case);
     refresh_online_previews(&mut case, &old_bytes, &png_bytes);
@@ -4925,9 +5436,10 @@ struct SmartLookCase {
 }
 
 impl SmartLookCase {
-    fn new(format: &str) -> Self {
-        let src = temp_dir(&format!("smartlook-src-{format}"));
-        let lib = temp_dir(&format!("smartlook-lib-{format}"));
+    /// (`tag` keeps the folders of tests that run at the same time apart)
+    fn new(tag: &str, format: &str) -> Self {
+        let src = temp_dir(&format!("smartlook-src-{tag}-{format}"));
+        let lib = temp_dir(&format!("smartlook-lib-{tag}-{format}"));
         std::fs::write(src.join("a.dng"), crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
         write_png(&src.join("b.png"), 9);
         let mut session = Session::new().with_fs();
@@ -5035,6 +5547,42 @@ fn refresh_online_previews(case: &mut SmartLookCase, old_bytes: &[u8], png_bytes
     let r = case.session.execute("library.smartPreviews", &json!({})).unwrap();
     assert_eq!(r["refreshed"], 1, "{r}");
     assert_eq!(crate::smart::decode(&std::fs::read(&case.file).unwrap()).unwrap().1, None, "this fit gives no curve: none is kept");
+}
+
+/// Issue #7148: the refresh when a library opens leaves an original that is only in the cloud alone, since reading it
+/// downloads it. Build Smart Previews, which the user asks for, reads it.
+#[test]
+fn the_opening_refresh_does_not_read_an_online_only_original() {
+    use std::sync::atomic::Ordering;
+    let mut case = SmartLookCase::new("online-only", "ARW");
+    case.session.execute("library.smartPreviews", &json!({})).unwrap();
+    // (a damaged preview is rebuilt by the refresh too, when its original is here)
+    for damaged in [false, true] {
+        if damaged {
+            std::fs::write(&case.file, b"cut short").unwrap();
+        } else {
+            edit_smart_header(&case.file, |h| h["look_version"] = json!(0));
+        }
+        std::fs::write(case.dir.join("look-version"), b"0\n").unwrap();
+        let kept = std::fs::read(&case.file).unwrap();
+        for online_only in [true, false] {
+            case.session.media.online_only = if online_only { |p| p.ends_with("a.dng") } else { |_| false };
+            case.session.media.forget(case.id);
+            case.calls.store(0, Ordering::SeqCst);
+            std::fs::write(case.dir.join("look-version"), b"0\n").unwrap();
+            crate::cmd::previews::refresh_stale_smart_previews(&mut case.session).unwrap().join().unwrap();
+            assert_eq!(case.calls.load(Ordering::SeqCst), usize::from(!online_only), "damaged: {damaged}");
+            assert_eq!(std::fs::read(&case.file).unwrap() == kept, online_only, "damaged: {damaged}");
+        }
+    }
+    edit_smart_header(&case.file, |h| h["look_version"] = json!(0));
+    case.session.media.online_only = |_| true;
+    case.session.media.forget(case.id);
+    case.calls.store(0, Ordering::SeqCst);
+    let r = case.session.execute("library.smartPreviews", &json!({})).unwrap();
+    assert_eq!((r["refreshed"].as_u64(), case.calls.load(Ordering::SeqCst)), (Some(1), 1), "{r}");
+    let _ = std::fs::remove_dir_all(&case.src);
+    let _ = std::fs::remove_dir_all(&case.lib);
 }
 
 /// Issue #1534 (review): a proxy's encoding version is migrated independently of the per-file
@@ -5649,8 +6197,13 @@ fn raw_sidecar_rating_and_crop_survive_naming_and_encoding_variants() {
         assert_eq!((ids(&r, "imported"), r["sidecars"].as_u64()), (1, Some(1)), "{name}: {r}");
         let p = s.catalog.photos().next().unwrap();
         assert_eq!(p.rating, 3, "{name}");
-        let c = p.develop.to_json()["crop"]["geometry"].clone();
-        assert!((c["rect"]["x0"].as_f64().unwrap_or(0.0) - 0.2).abs() < 1e-6, "{name}: {c}");
+        let c = p.develop.crop.geometry;
+        // The stored 60 by 40 frame turns by -1.5 degrees about its centre. Check the
+        // converted corners, rather than the unconverted CropLeft written in the packet.
+        let expected = [0.1931222829585667, 0.11191669674832003, 0.8068777170414335, 0.8880833032516801];
+        let edges = [c.rect.x0, c.rect.y0, c.rect.x1, c.rect.y1];
+        assert!(edges.into_iter().zip(expected).all(|(got, want)| (got - want).abs() < 1e-9), "{name}: {c:?}");
+        assert_eq!(c.angle, -1.5, "{name}: {c:?}");
         if name == "lower-full" {
             // a move takes that sidecar along
             let dest = temp_dir("sc-variant-dest");
@@ -5658,6 +6211,7 @@ fn raw_sidecar_rating_and_crop_survive_naming_and_encoding_variants() {
             let args = json!({"paths": [src.to_string_lossy()], "mode": "move", "destination": dest.to_string_lossy(), "organize": "flat"});
             let r = s.execute("library.import", &args).unwrap();
             assert_eq!(s.catalog.photos().next().unwrap().rating, 3, "{r}");
+            assert_eq!(s.catalog.photos().next().unwrap().develop.crop.geometry, c, "{r}");
             assert!(std::fs::read_dir(&dest).unwrap().flatten().any(|e| e.file_name().to_string_lossy().to_lowercase().ends_with(".xmp")), "{r}");
             assert!(!src.join(file).exists(), "no sidecar left behind: {r}");
             let _ = std::fs::remove_dir_all(&dest);
@@ -7552,7 +8106,7 @@ fn copy_as_dng_compares_a_replaced_browsed_file_using_its_fresh_hash() {
         let raw = dir.join("source.orf");
         let sensor = crate::files::tests::sensor_orf();
         std::fs::write(&raw, &sensor).unwrap();
-        let (encoded, _, _) = crate::cmd::convert::write_dng_with(None, &raw.to_string_lossy(), None).unwrap();
+        let (encoded, _, _) = crate::cmd::convert::write_dng_with(None, &raw.to_string_lossy(), None, false).unwrap();
         let dng = std::fs::read(encoded).unwrap();
         let mut changed = lightcraft_raw::decode(&sensor).unwrap();
         crate::camera_preview::with_starting_colour(&mut changed, &sensor);
@@ -7603,7 +8157,7 @@ fn copy_as_dng_with_local_match(promote: bool) {
     let dir = super::TestDir::new(&format!("copy-dng-local-output-{promote}"));
     let input = dir.join("sensor.nef");
     std::fs::write(&input, crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
-    let (generated, _, _) = crate::cmd::convert::write_dng_with(None, &input.to_string_lossy(), None).unwrap();
+    let (generated, _, _) = crate::cmd::convert::write_dng_with(None, &input.to_string_lossy(), None, false).unwrap();
     let browsed = dir.join("browsed.dng");
     std::fs::rename(generated, &browsed).unwrap();
     let expected = std::fs::read(&browsed).unwrap();
@@ -7946,7 +8500,7 @@ fn copy_as_dng_restore_uses_the_verified_output_across_batches() {
         let Source::File { path: old } = session.catalog.photo(id).unwrap().source.clone() else { panic!("file photo") };
         let output = std::fs::read(&old).unwrap();
         assert_ne!(output, raw);
-        session.catalog.apply(Op::SetDeleted { id, deleted: true }).unwrap();
+        session.catalog.apply(Op::SetDeleted { id, deleted: true, deleted_at: None }).unwrap();
 
         if *case != 0 {
             // A new job sees the deleted record and verifies that its old DNG is still intact.
@@ -8051,7 +8605,7 @@ fn legacy_copy_as_dng_restores_only_the_matching_converted_sensor() {
             })
             .unwrap();
         s.catalog.apply(Op::SetDngOrigin { id, origin: None }).unwrap();
-        s.catalog.apply(Op::SetDeleted { id, deleted: true }).unwrap();
+        s.catalog.apply(Op::SetDeleted { id, deleted: true, deleted_at: None }).unwrap();
         let before = s.catalog.photo(id).unwrap().clone();
         if replaced {
             let mut other = lightcraft_raw::decode(&std::fs::read(&original).unwrap()).unwrap();
@@ -8130,7 +8684,7 @@ fn assert_regenerated_dng_copies(s: &mut Session, id: PhotoId, raw_path: String,
     let preset = serde_json::from_value(json!({"id": "ir", "name": "IR", "group": "Mine", "settings": {"infrared": true}})).unwrap();
     let opts = ImportOptions { preset: Some(preset), ..opts };
     std::fs::remove_file(&repaired_path).unwrap();
-    s.catalog.apply(Op::SetDeleted { id, deleted: true }).unwrap();
+    s.catalog.apply(Op::SetDeleted { id, deleted: true, deleted_at: None }).unwrap();
     let recovered = crate::import::import_with(s, &[raw_path], &opts).unwrap();
     assert_eq!(recovered.restored, [id.0], "{recovered:?}");
     let master = s.catalog.photo(id).unwrap();
@@ -8171,6 +8725,37 @@ fn copy_as_dng_restores_the_original_conversion_with_its_embedded_edits() {
     assert_eq!(s.catalog.photo(id).unwrap(), &original);
     assert_eq!(std::fs::read(output).unwrap(), bytes);
     assert!(copy_dng_output_names(&destination).is_empty());
+}
+
+/// A raw converted while importing turns out to be a DNG the library has: the duplicate is of that photo, and its
+/// deleted virtual copy stays deleted (issue #6863).
+#[test]
+fn copy_as_dng_leaves_a_deleted_virtual_copy_of_a_library_dng_deleted() {
+    use crate::import::{ImportMode, ImportOptions, Organize};
+    let dir = super::TestDir::new("convert-to-copied-dng");
+    let source = dir.join("source.orf");
+    std::fs::write(&source, crate::files::tests::sensor_orf()).unwrap();
+    let raw = [source.to_string_lossy().into_owned()];
+    let convert_into = |folder: &str| ImportOptions {
+        mode: ImportMode::Copy,
+        destination: Some(dir.join(folder).to_string_lossy().into_owned()),
+        organize: Organize::Flat,
+        convert_dng: true,
+        ..Default::default()
+    };
+    let mut other = Session::new().with_fs();
+    let made = crate::import::import_with(&mut other, &raw, &convert_into("other")).unwrap();
+    let dng = file_source_path(other.catalog.photo(PhotoId(made.imported[0])).unwrap());
+
+    // (this library took the DNG as a file: it doesn't know which raw it was made from)
+    let mut s = Session::new().with_fs();
+    let original = crate::import::import_with(&mut s, &[dng], &ImportOptions::default()).unwrap().imported[0];
+    s.execute("library.select", &json!({"ids": [original]})).unwrap();
+    let r = s.execute("photo.virtualCopy", &json!({"ids": [original]})).unwrap();
+    s.execute("photo.delete", &json!({"ids": r["ids"]})).unwrap();
+    let report = crate::import::import_with(&mut s, &raw, &convert_into("copies")).unwrap();
+    assert!(report.imported.is_empty() && report.restored.is_empty() && report.failed.is_empty(), "{report:?}");
+    assert_eq!(report.duplicates[0].existing, Some(original), "{report:?}");
 }
 
 #[test]
@@ -8308,7 +8893,7 @@ fn copy_as_dng_preserves_a_replaced_duplicate_output_and_refuses_it_for_restore(
         let id = PhotoId(report.imported[0]);
         let original = file_source_path(session.catalog.photo(id).unwrap());
         if deleted {
-            session.catalog.apply(Op::SetDeleted { id, deleted: true }).unwrap();
+            session.catalog.apply(Op::SetDeleted { id, deleted: true, deleted_at: None }).unwrap();
             std::fs::remove_file(&original).unwrap();
         }
         let mut job = ImportJob::new(&mut session, opts.clone()).unwrap();
@@ -8361,7 +8946,7 @@ fn a_reused_deleted_path_does_not_claim_a_dng_restore() {
     let id = PhotoId(report.imported[0]);
     let old = file_source_path(s.catalog.photo(id).unwrap());
     let wanted = std::fs::read(&old).unwrap();
-    s.catalog.apply(Op::SetDeleted { id, deleted: true }).unwrap();
+    s.catalog.apply(Op::SetDeleted { id, deleted: true, deleted_at: None }).unwrap();
     let other = changed_dng_sample(&wanted);
     std::fs::write(&old, &other).unwrap();
     let report = crate::import::import_with(&mut s, &[old.clone(), input], &opts).unwrap();
@@ -9961,5 +10546,153 @@ fn convert_to_dng_replaces_source_facts_without_reusing_old_sensor_proxies() {
         assert_eq!(s.catalog.photo(id).unwrap(), &after);
         assert_eq!(after.source, Source::File { path: output.into() });
         assert_eq!(std::fs::read(&raw).unwrap(), input);
+    }
+}
+
+/// Issue #7337: the review reads each file's lock and the label an import of it would give, and its filter leaves out the
+/// rest. The files are locked, unlocked and labelled between two reviews, which a kept probe must not hide.
+#[test]
+fn an_import_review_filters_by_type_label_and_lock() {
+    let src = temp_dir("review-filter");
+    let label = |name: &str| {
+        format!(
+            "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description \
+             xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmp:Label=\"{name}\"/></rdf:RDF></x:xmpmeta>"
+        )
+    };
+    let lock = |name: &str, on: bool| {
+        let mut p = std::fs::metadata(src.join(name)).unwrap().permissions();
+        p.set_readonly(on);
+        std::fs::set_permissions(src.join(name), p).unwrap();
+    };
+    write_png(&src.join("plain.png"), 1);
+    write_png(&src.join("locked.png"), 2);
+    write_png_with_metadata(&src.join("embedded.png"), 3, None, Some(&label("Red")));
+    write_png_with_metadata(&src.join("both.png"), 4, None, Some(&label("Red")));
+    std::fs::write(src.join("both.xmp"), label("To Do")).unwrap();
+    lock("locked.png", true);
+    let mut s = Session::new().with_fs();
+    s.execute("label.setNames", &json!({"names": {"blue": "To Do"}})).unwrap();
+    let review = |s: &mut Session, paths: Value, filter: Value| -> Vec<String> {
+        let r = s.execute("library.importPreview", &json!({"paths": paths, "filter": filter})).unwrap();
+        let names: Vec<String> = r["candidates"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(r["scanned"], 4, "{r}");
+        assert_eq!(r["filteredOut"], json!(4 - names.len()), "{r}");
+        names
+    };
+    // the folder, and its files picked one by one
+    let picked = ["plain.png", "locked.png", "embedded.png", "both.png"].map(|n| src.join(n).to_string_lossy().into_owned());
+    for paths in [json!([src.to_string_lossy()]), json!(picked)] {
+        assert_eq!(review(&mut s, paths.clone(), json!({"locked": true})), ["locked.png"]);
+        assert_eq!(review(&mut s, paths.clone(), json!({"labels": ["red"]})), ["embedded.png"]);
+        assert_eq!(review(&mut s, paths.clone(), json!({"labels": ["blue"]})), ["both.png"], "the sidecar's label wins, by its own name");
+        assert_eq!(review(&mut s, paths.clone(), json!({"labels": ["red", "blue"], "locked": true})), [""; 0]);
+        assert_eq!(review(&mut s, paths, json!({"types": ["NEF"]})), [""; 0]);
+    }
+    lock("locked.png", false);
+    lock("plain.png", true);
+    std::fs::write(src.join("plain.xmp"), label("Red")).unwrap();
+    let folder = json!([src.to_string_lossy()]);
+    assert_eq!(review(&mut s, folder.clone(), json!({"locked": true})), ["plain.png"]);
+    assert_eq!(review(&mut s, folder.clone(), json!({"labels": ["red"]})), ["embedded.png", "plain.png"]);
+    assert!(s.execute("library.importPreview", &json!({"paths": folder, "filter": {"lock": true}})).is_err());
+    // the label in the file itself changed after the review read it, and the file kept its size
+    let embedded = src.join("embedded.png");
+    let was = std::fs::metadata(&embedded).unwrap();
+    let date = |at| std::fs::File::options().write(true).open(&embedded).unwrap().set_modified(at).unwrap();
+    write_png_with_metadata(&embedded, 3, None, Some(&label("Tan")));
+    s.execute("label.setNames", &json!({"names": {"blue": "To Do", "yellow": "Tan"}})).unwrap();
+    date(was.modified().unwrap() + std::time::Duration::from_secs(60));
+    assert_eq!(std::fs::metadata(&embedded).unwrap().len(), was.len());
+    assert_eq!(review(&mut s, folder.clone(), json!({"labels": ["yellow"]})), ["embedded.png"]);
+    assert_eq!(review(&mut s, folder.clone(), json!({"labels": ["red"]})), ["plain.png"]);
+    // and in a file dated before 1970, whose date can't tell
+    let old = std::time::UNIX_EPOCH - std::time::Duration::from_secs(86_400);
+    date(old);
+    assert_eq!(review(&mut s, folder.clone(), json!({"labels": ["yellow"]})), ["embedded.png"]);
+    write_png_with_metadata(&embedded, 3, None, Some(&label("Red")));
+    date(old);
+    assert_eq!(review(&mut s, folder.clone(), json!({"labels": ["red"]})), ["embedded.png", "plain.png"]);
+    // the label shown is the one the import gives
+    let all = s.execute("library.importPreview", &json!({"paths": folder})).unwrap();
+    assert!(all.get("filteredOut").is_none(), "{all}");
+    s.execute("library.import", &json!({"paths": folder})).unwrap();
+    for c in all["candidates"].as_array().unwrap() {
+        let p = s.catalog.photos().find(|p| p.file_name == c["name"].as_str().unwrap()).unwrap();
+        assert_eq!(c.get("label").cloned().unwrap_or(Value::Null), json!(p.label), "{c}");
+    }
+    // a deleted photo is restored with the label it has in the library, not the file's
+    let id = s.catalog.photos().find(|p| p.file_name == "embedded.png").unwrap().id;
+    s.execute("photo.label", &json!({"ids": [id.0], "label": "green"})).unwrap();
+    s.execute("photo.delete", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(review(&mut s, folder.clone(), json!({"labels": ["green"]})), ["embedded.png"]);
+    assert_eq!(review(&mut s, folder.clone(), json!({"labels": ["red"]})), ["plain.png"]);
+    // and, like the photos the library shows, doesn't count as locked
+    lock("embedded.png", true);
+    assert_eq!(review(&mut s, folder.clone(), json!({"locked": true})), [""; 0]);
+    // unless it is imported as new: then it goes by its own marks
+    let listed = |s: &mut Session, paths: &Value, filter: Value, on_deleted: &str| -> Vec<String> {
+        let r = s.execute("library.importPreview", &json!({"paths": paths, "filter": filter, "onDeleted": on_deleted})).unwrap();
+        r["candidates"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap().to_owned()).collect()
+    };
+    assert_eq!(listed(&mut s, &folder, json!({"locked": true}), "fresh"), ["embedded.png"]);
+    assert_eq!(listed(&mut s, &folder, json!({"labels": ["green"]}), "fresh"), [""; 0]);
+    assert_eq!(listed(&mut s, &folder, json!({"labels": ["red"]}), "fresh"), ["embedded.png", "plain.png"]);
+    assert!(s.execute("library.importPreview", &json!({"paths": folder, "onDeleted": "new"})).is_err());
+    lock("embedded.png", false);
+    lock("plain.png", false);
+    let _ = std::fs::remove_dir_all(src);
+}
+
+/// Issue #7337: a file the library has under another path (a copied photo) is filtered by that photo's marks, by its own
+/// when the deleted photo is imported as new; a browsed file, by its record's label.
+#[test]
+fn an_import_review_filters_a_library_file_by_its_photos_marks() {
+    let card = temp_dir("review-filter-card");
+    let lib = temp_dir("review-filter-lib");
+    let label = |name: &str| {
+        format!(
+            "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description \
+             xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmp:Label=\"{name}\"/></rdf:RDF></x:xmpmeta>"
+        )
+    };
+    let listed = |s: &mut Session, paths: &Value, filter: Value, on_deleted: &str| -> Vec<String> {
+        let r = s.execute("library.importPreview", &json!({"paths": paths, "filter": filter, "onDeleted": on_deleted})).unwrap();
+        r["candidates"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap().to_owned()).collect()
+    };
+    // a photo copied into the library is found by its content: the card's file goes by that photo's marks
+    let file = card.join("card.png");
+    write_png_with_metadata(&file, 5, None, Some(&label("Red")));
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let r = s.execute("library.import", &json!({"paths": [file], "mode": "copy"})).unwrap();
+    let id = r["imported"][0].as_u64().unwrap();
+    s.execute("photo.label", &json!({"ids": [id], "label": "green"})).unwrap();
+    let unlocked = std::fs::metadata(&file).unwrap().permissions();
+    let mut locked = unlocked.clone();
+    locked.set_readonly(true);
+    std::fs::set_permissions(&file, locked).unwrap();
+    let paths = json!([file]);
+    for deleted in [false, true] {
+        if deleted {
+            s.execute("photo.delete", &json!({"ids": [id]})).unwrap();
+        }
+        assert_eq!(listed(&mut s, &paths, json!({"labels": ["green"], "locked": false}), "restore"), ["card.png"], "deleted: {deleted}");
+        assert_eq!(listed(&mut s, &paths, json!({"labels": ["red"]}), "restore"), [""; 0], "deleted: {deleted}");
+        assert_eq!(listed(&mut s, &paths, json!({"locked": true}), "restore"), [""; 0], "deleted: {deleted}");
+    }
+    assert_eq!(listed(&mut s, &paths, json!({"labels": ["red"], "locked": true}), "fresh"), ["card.png"]);
+    assert_eq!(listed(&mut s, &paths, json!({"labels": ["green"]}), "fresh"), [""; 0]);
+    std::fs::set_permissions(&file, unlocked).unwrap();
+
+    // a browsed file changed since keeps its record's label when imported, and is filtered by it
+    let browsed = card.join("browsed.png");
+    write_png(&browsed, 6);
+    let r = s.execute("library.import", &json!({"paths": [browsed], "local": true})).unwrap();
+    s.execute("photo.label", &json!({"ids": [r["imported"][0]], "label": "purple"})).unwrap();
+    write_png_with_metadata(&browsed, 7, None, Some(&label("Red")));
+    assert_eq!(listed(&mut s, &json!([browsed]), json!({"labels": ["purple"]}), "restore"), ["browsed.png"]);
+    for dir in [card, lib] {
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

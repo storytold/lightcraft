@@ -13,11 +13,14 @@ use crate::media::{FailedScan, FlatScan, LearnedFacts, NegativeFrame, SourceLeve
 use crate::{PhotoId, Result, Session};
 
 /// The photo's conversion as the panel and the control channel see it.
-fn state(n: &Negative, c: &str) -> Result<Value> {
+fn state(d: &DevelopSettings, c: &str) -> Result<Value> {
+    let n = &d.negative;
     let mut v = serde_json::to_value(n).map_err(|e| bad(c, format!("the conversion could not be described: {e}")))?;
     if let Some(o) = v.as_object_mut() {
         o.insert("presetName".into(), json!(lightcraft_pipeline::negative::preset_of(n).name));
         o.insert("balance".into(), json!(if n.measure_neutral { "neutral" } else { "scene" }));
+        // (`range` is the stored number, which can mean automatic)
+        o.insert("dynamicRange".into(), json!(lightcraft_pipeline::negative::dynamic_range(d)));
     }
     Ok(v)
 }
@@ -89,7 +92,7 @@ impl Reading {
         if let Self::Measured(m) = self {
             d.negative.measured = Some(m);
         }
-        let mut out = state(&d.negative, c)?;
+        let mut out = state(&d, c)?;
         s.set_develop(id, d, label)?;
         if let Self::Unmeasurable { image, frame, reason } = self {
             s.media.remember_unmeasurable(id, &image, frame);
@@ -119,28 +122,23 @@ fn crop_meets_scan(px: &lightcraft_geom::Rect, ow: f64, oh: f64, angle: f64) -> 
 }
 
 /// Whether the measurement of a `w x h` framing of the turned scan reads a sample inside the scan.
-/// It reads what `pipeline::negative::measure` and `film::measure` keep: every `step`th pixel of
-/// every `step`th row (for at most `max_samples`), then the grid inside `border` of each edge,
-/// again every `step`th. A kept pixel `(x, y)` is read at its center `(x + 0.5, y + 0.5)` of the
-/// framing, which `frame` maps to the oriented scan (rotation about its center, the inverse of
+/// It reads the blocks `pipeline::negative::MeasureGrid` gives (the framing inside `border` of each
+/// edge, in blocks of whole pixels, for at most `max_samples`). A block is taken at its center in
+/// the framing, which `frame` maps to the oriented scan (rotation about its center, the inverse of
 /// `crop_quad_norm`); the sampler reads the edge pixel for a center outside `[0, ow) x [0, oh)`.
 /// Stops at the first sample inside the scan, and allocates nothing.
 fn samples_reach_scan(frame: &lightcraft_pipeline::geometry::Frame, w: usize, h: usize, border: f64) -> bool {
-    let max_samples = lightcraft_pipeline::negative::film::MeasureOptions::default().max_samples.max(1) as f64;
-    let step1 = (((w as f64 * h as f64) / max_samples).sqrt().ceil() as usize).max(1);
-    let (sw, sh) = (w.div_ceil(step1), h.div_ceil(step1));
-    let border = if border.is_finite() { (border as f32).clamp(0.0, 0.45) } else { 0.0 };
-    let (bx, by) = ((sw as f32 * border) as usize, (sh as f32 * border) as usize);
-    let (x0, x1, y0, y1) = (bx, sw.saturating_sub(bx), by, sh.saturating_sub(by));
-    if x1 <= x0 || y1 <= y0 {
+    let max_samples = lightcraft_pipeline::negative::film::MeasureOptions::default().max_samples;
+    let Some(grid) = lightcraft_pipeline::negative::MeasureGrid::new(w, h, border, max_samples) else {
         return false;
-    }
-    let area = (x1 - x0).saturating_mul(y1 - y0);
-    let step2 = ((area as f64 / max_samples).sqrt().ceil() as usize).max(1);
+    };
+    let (sw, sh) = grid.size();
+    let center = |r: std::ops::Range<usize>| (r.start + r.end) as f64 / 2.0;
     let to_scan = frame.out_to_oriented(w, h);
-    (y0..y1).step_by(step2).any(|y| {
-        (x0..x1).step_by(step2).any(|x| {
-            let p = to_scan.apply(lightcraft_geom::Point::new((x * step1) as f64 + 0.5, (y * step1) as f64 + 0.5));
+    (0..sh).any(|y| {
+        let cy = center(grid.rows(y));
+        (0..sw).any(|x| {
+            let p = to_scan.apply(lightcraft_geom::Point::new(center(grid.cols(x)), cy));
             p.x >= 0.0 && p.x < frame.ow && p.y >= 0.0 && p.y < frame.oh
         })
     })
@@ -184,7 +182,7 @@ fn frame_scan(src: &lightcraft_raster::Rgb32f, d: &DevelopSettings, border: f64,
         let (ow, oh) = if d.orientation.swaps_axes() { (src.height as f64, src.width as f64) } else { (src.width as f64, src.height as f64) };
         let px = d.crop.geometry.rect_px(ow, oh);
         let finite = [px.x0, px.y0, px.x1, px.y1].iter().all(|v| v.is_finite());
-        // (the whole crop is checked here: the measurement's border is whole pixels of a sample grid, which
+        // (the whole crop is checked here: the measurement's border is whole pixels of the framing, which
         // `samples_reach_scan` walks, and every sample center lies inside the crop)
         if finite && !px.is_empty() && !crop_meets_scan(&px, ow, oh, angle) {
             return Err(bad(c, "the crop is too small to measure: it has no pixels at the size of the scan"));
@@ -290,15 +288,15 @@ pub(crate) fn remeasure_for_choice(
 
 /// Whether `a` and `b` give the same positive of a scan.
 pub(crate) fn converts_alike(a: &DevelopSettings, b: &DevelopSettings) -> bool {
-    use lightcraft_pipeline::negative::enabled;
-    enabled(a) == enabled(b) && (!enabled(a) || read_by_conversion(&a.negative) == read_by_conversion(&b.negative))
+    use lightcraft_pipeline::negative::{carried, enabled};
+    enabled(a) == enabled(b) && carried(a) == carried(b) && (!enabled(a) || read_by_conversion(a) == read_by_conversion(b))
 }
 
-/// `n` as the conversion reads it: out of range numbers fitted, and the Advanced-only choices
+/// The conversion settings of `s` as the conversion reads them: out of range numbers fitted, and the Advanced-only choices
 /// (including the picked base and gray point) left out in Simple. Advanced with all of them at their
 /// defaults converts as Simple does, so the flag alone is left out too.
-fn read_by_conversion(n: &lightcraft_develop::Negative) -> lightcraft_develop::Negative {
-    let mut n = n.sanitized();
+fn read_by_conversion(s: &DevelopSettings) -> lightcraft_develop::Negative {
+    let mut n = s.negative.sanitized();
     // (the balance choice reaches the positive only through the measurement it made, compared as stored)
     n.measure_neutral = Negative::default().measure_neutral;
     n.measure_border = Negative::default().measure_border;
@@ -348,7 +346,7 @@ fn read_by_conversion(n: &lightcraft_develop::Negative) -> lightcraft_develop::N
         simple.advanced = false;
         return simple;
     }
-    if lightcraft_pipeline::negative::gray_overrides_balance(&n) {
+    if lightcraft_pipeline::negative::gray_overrides_balance(s) {
         // (a picked gray point that can be made gray states what is neutral: the renderer ignores the measured balance)
         if let Some(m) = n.measured.as_mut() {
             m.balance = [1.0; 3];
@@ -847,7 +845,7 @@ impl ConvertRun {
             let mut next = (**d).clone();
             let measured_now = measured.is_some();
             edit.apply(&mut next, plan, measured);
-            let mut out = state(&next.negative, c)?;
+            let mut out = state(&next, c)?;
             out["id"] = json!(id.0);
             if measured_now {
                 out["border"] = json!(plan.percent);
@@ -916,7 +914,7 @@ impl RollPlan {
         let own = |id| s.develop_of(id).map(|d| d.negative.measure_neutral);
         let neutral = match balance(p, c)? {
             Some(n) => n,
-            None => s.active().filter(|a| ids.contains(a)).and_then(own).or_else(|| own(first)).unwrap_or(true),
+            None => s.active().filter(|a| ids.contains(a)).and_then(own).or_else(|| own(first)).unwrap_or(Negative::default().measure_neutral),
         };
         let before: Vec<_> = ids.iter().filter_map(|id| s.develop_of(*id).map(|d| (*id, d))).collect();
         let wanted: Vec<_> = before.iter().map(|(id, d)| (*id, Some(d.clone()))).collect();
@@ -1006,7 +1004,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Convert Negative",
                 [],
                 None,
-                "{photos?: [photo ids] (default: the active photo with Auto Sync; a list, even of one photo, converts only those photos, no Auto Sync, one undo step; with several, the ones that have no measurement are measured, each on its own scan, and `measure: true` measures each again, one undo step, a slider drag in progress on one of them is an error: end or cancel it first, the result is {photos: [{id, …the conversion}], notMeasured?: [{id, reason}]} (a list of one photo returns the conversion itself) and a frame that has no measurement and no tonal range converts without one), on?: bool (default true; false changes the other choices and leaves the conversion off), advanced?: bool, preset?: film preset name, tone?, look?: names (\"\" = the preset's), wb?: name (\"\" = As Shot: presets set none), balance?: \"neutral\" (default: the measurement brings the channel medians together) | \"scene\" (the scene keeps its own colour); a change measures the scan again, also while off, measure?: bool (measure the scan again, also while off), border?: 0..45 (% of each edge the measurement leaves out, default 8, kept for the photo's later measurements; stating it measures the scan again, not with measure: false; the result's `border` is the one used), clearBase?: bool, clearGray?: bool} — the photo is a film negative, converted to a positive; switching it on measures the scan when it has no measurement yet (if the frame has no tonal range the conversion goes on with no measurement and the result has `notMeasured`: the reason, for the active photo once for the current preview and framing while conversion stays on; an unreadable scan, a crop with no pixels, a stated measure, border or balance still fails); an Auto white balance is worked out again on the positive → the conversion",
+                "{photos?: [photo ids] (default: the active photo with Auto Sync; a list, even of one photo, converts only those photos, no Auto Sync, one undo step; with several, the ones that have no measurement are measured, each on its own scan, and `measure: true` measures each again, one undo step, a slider drag in progress on one of them is an error: end or cancel it first, the result is {photos: [{id, …the conversion}], notMeasured?: [{id, reason}]} (a list of one photo returns the conversion itself) and a frame that has no measurement and no tonal range converts without one), on?: bool (default true; false changes the other choices and leaves the conversion off), advanced?: bool, preset?: film preset name, tone?, look?: names (\"\" = the preset's), wb?: name (\"\" = As Shot: presets set none), balance?: \"scene\" (default for a new conversion: only the black and white points are neutral, the scene keeps its own colour) | \"neutral\" (the measurement also brings the channel medians together); a change measures the scan again, also while off, measure?: bool (measure the scan again, also while off), border?: 0..45 (% of each edge the measurement leaves out, default 8, kept for the photo's later measurements; stating it measures the scan again, not with measure: false; the result's `border` is the one used), clearBase?: bool, clearGray?: bool} — the photo is a film negative, converted to a positive; switching it on measures the scan when it has no measurement yet (if the frame has no tonal range the conversion goes on with no measurement and the result has `notMeasured`: the reason, for the active photo once for the current preview and framing while conversion stays on; an unreadable scan, a crop with no pixels, a stated measure, border or balance still fails); an Auto white balance is worked out again on the positive → the conversion",
                 has_active,
                 |s, p| {
                     let c = "develop.negative";
@@ -1066,7 +1064,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Crop to Frame",
             [],
             None,
-            "{margin?: 0..10 (% of the shorter side the crop is inset from the frame's edges, default 1), method?: auto|holder|picture (default auto), format?: auto|35mm|half|pano|6x4.5|6x6|6x7|6x8|6x9 (default auto)} — finds the exposed frame of the film scan (turned by up to 10°) and crops to it, setting the crop and the straighten angle. holder reads the film's geometry (strip edges, sprocket holes, the format's frame size, so it needs the holder and film border in view) and declines when unsure; picture reads the picture against the film base (for scans with no film structure, such as a flatbed scan of one frame); auto tries holder, then picture when holder finds no film structure (also a 120 strip whose edges it finds but whose frame size it can't establish); a strip whose frames holder places but can't choose between, or whose nearest frame is blank, is declined. format states the film format for holder (auto detects it). With Convert Negative on, the scan is measured again inside the new crop in the same step. Only the active photo changes, with Auto Sync on too. An error while a slider drag is open on the photo (develop.endInteraction or develop.cancelInteraction first). A picked film base that finds no frame is dropped for the base estimated from the scan (`note` says so). A crop that can't be measured keeps the frame found and drops the old measurement (`notMeasured`: the reason). No clear frame: an error naming the method tried, nothing changes → {rect, angle, measured, method: holder|picture, format?, confidence?, notMeasured?, note?}",
+            "{margin?: 0..10 (% of the shorter side the crop is inset from the frame's edges, default 1), method?: auto|holder|picture (default auto), format?: auto|35mm|half|pano|6x4.5|6x6|6x7|6x8|6x9 (default auto)} — finds the exposed frame of the film scan (turned by up to 10°) and crops to it, setting the crop and the straighten angle. holder reads the border around the picture (holder, film border, sprocket holes) and then the film's geometry (strip edges, the format's frame size), declines when unsure and leaves format out when the scan does not show it; picture reads the picture against the film base (for scans with no film structure, such as a flatbed scan of one frame); auto tries holder, then picture when holder finds no film structure (also a 120 strip whose edges it finds but whose frame size it can't establish); a strip whose frames holder places but can't choose between, or whose nearest frame is blank, is declined. format states the film format for holder (auto detects it). With Convert Negative on, the scan is measured again inside the new crop in the same step. Only the active photo changes, with Auto Sync on too. An error while a slider drag is open on the photo (develop.endInteraction or develop.cancelInteraction first). A picked film base that finds no frame is dropped for the base estimated from the scan (`note` says so). A crop that can't be measured keeps the frame found and drops the old measurement (`notMeasured`: the reason). No clear frame: an error naming the method tried, nothing changes → {rect, angle, measured, method: holder|picture, format?, confidence?, notMeasured?, note?}",
             has_active,
             |s, p| {
                 let c = "crop.toFilmFrame";

@@ -28,7 +28,11 @@ pub const STANDARD_EDGE: usize = 2048;
 pub(crate) struct BuildSizes {
     /// Automatic builds can accept an existing view between the loupe and the next step.
     minimum: Option<usize>,
+    /// The long edge the build renders at; a photo asked for less has a smaller original.
+    step: Option<usize>,
     smaller: AtomicBool,
+    /// The long edge of the smallest reused view that falls short of what was asked of it.
+    smallest_reused: Mutex<Option<usize>>,
     pub(crate) planned: u64,
     views: Option<Arc<std::sync::Mutex<crate::prep::ViewEdges>>>,
     /// Retiring a library waits for a view write or an accepted cache hit and its accounting.
@@ -38,7 +42,9 @@ pub(crate) struct BuildSizes {
 
 impl BuildSizes {
     fn record(&self, photo: lightcraft_catalog::PhotoId, edge: usize, requested: usize) {
-        if self.minimum.is_some() && (edge as f64) < requested as f64 * 0.99 {
+        // A cache hit already used the size tolerance. Only a full view earns the whole step
+        // (a small original's view within the tolerance of its own size is full).
+        if self.minimum.is_some() && self.falls_short(edge, requested) {
             self.smaller.store(true, Ordering::Relaxed);
         }
         if edge > STANDARD_EDGE
@@ -48,8 +54,29 @@ impl BuildSizes {
         }
     }
 
+    /// Whether a view of `edge` is short of `requested`. A small original's view at its own size
+    /// (within the tolerance) covers any larger request, so it is not short.
+    fn falls_short(&self, edge: usize, requested: usize) -> bool {
+        let small_original = self.step.is_some_and(|step| requested < step);
+        edge < requested && (!small_original || (edge as f64) < requested as f64 * 0.99)
+    }
+
+    /// A reused view may be up to the size tolerance short of what was asked. Keep its real size,
+    /// so a later size check doesn't allow that tolerance a second time.
+    fn record_reused(&self, edge: usize, requested: usize) {
+        if self.falls_short(edge, requested) {
+            let mut smallest = self.smallest_reused.lock().unwrap_or_else(PoisonError::into_inner);
+            *smallest = Some(smallest.map_or(edge, |smallest| smallest.min(edge)));
+        }
+    }
+
     pub(crate) fn prepared_edge(&self, step: usize) -> usize {
         if self.smaller.load(Ordering::Relaxed) { self.minimum.unwrap_or(step) } else { step }
+    }
+
+    /// `claimed`, limited to the real size of the smallest reused view that fell short.
+    pub(crate) fn limit_to_reused(&self, claimed: usize) -> usize {
+        self.smallest_reused.lock().unwrap_or_else(PoisonError::into_inner).map_or(claimed, |edge| edge.min(claimed))
     }
 }
 
@@ -77,8 +104,20 @@ pub struct PreviewBuild {
     /// Photos whose previews were there already (from an earlier build, the loupe or the photos
     /// prepared ahead): counted as done, not rendered again (PERF-PREVIEW-REUSE).
     pub skipped: AtomicUsize,
+    /// Photos (ids) whose view was rendered but not kept, because their stored size doesn't match their file
+    /// ([`Session::stored_shape_is_wrong`]); their grid thumbnail is built. Reload from Disk corrects the size.
+    pub wrong_size: Mutex<Vec<u64>>,
+    /// Where the build leaves the shapes it decoded, for its session ([`Session::learn_built_shapes`]).
+    pub(crate) shapes: crate::media::BuiltShapes,
     /// Photos left alone because another job was building them at that moment.
     pub shared: AtomicUsize,
+    /// The photos of the build that are developed with a camera profile.
+    pub(crate) raws: std::collections::HashSet<u64>,
+    /// Of those, the ones whose jobs were made before the camera profiles changed, set aside while the build runs: they
+    /// are neither done nor failed, and are built again with new jobs ([`PreviewBuild::again`]).
+    pub(crate) outdated: Mutex<Vec<u64>>,
+    /// Nothing follows for the photos set aside any more ([`Session::drop_follow_ups`], [`Session::cancel_follow_up`]).
+    pub(crate) nothing_follows: AtomicBool,
     /// Started by an automatic preparation plan. Explicit requests can also use background pacing.
     pub automatic: bool,
     /// Yield to the photo on screen and to foreground build requests.
@@ -141,6 +180,8 @@ impl PreviewBuild {
             "repaired": self.repaired.load(Ordering::Relaxed),
             "skipped": skipped,
             "shared": shared,
+            "wrongSize": *self.wrong_size.lock().unwrap_or_else(PoisonError::into_inner),
+            "again": self.again(),
             "background": self.background,
             "held": held,
             "deferred": self.deferred_for_visibility() && done < self.total && !cancelled,
@@ -234,6 +275,33 @@ impl PreviewBuild {
         next.map(|(&index, _)| index)
     }
 
+    /// How many photos the build left out because the camera profiles changed after it was asked for. A build of them
+    /// follows once this one has ended (`line_up_follow_ups`), or the background preparation starts over. 0 when
+    /// the build was stopped, its library closed, every task cancelled or its follow-up cancelled in the line, as
+    /// nothing follows then.
+    pub fn again(&self) -> usize {
+        if self.stopping() || self.nothing_follows.load(Ordering::Relaxed) {
+            return 0;
+        }
+        self.outdated.lock().unwrap_or_else(PoisonError::into_inner).len()
+    }
+
+    fn take_outdated(&self) -> Vec<u64> {
+        std::mem::take(&mut *self.outdated.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// The photos set aside can't be built again: they count as failed.
+    fn give_up_outdated(&self) {
+        let left = self.take_outdated().len();
+        self.failed.fetch_add(left, Ordering::Relaxed);
+        self.done.fetch_add(left, Ordering::Relaxed);
+    }
+
+    /// Whether the jobs of photo `id`, made with the camera profiles `made_with`, would make pictures that aren't kept.
+    fn is_outdated(&self, id: u64, made_with: Option<u64>) -> bool {
+        self.raws.contains(&id) && made_with != Some(crate::camera_profiles::profiles_key())
+    }
+
     pub fn error(&self) -> Option<String> {
         self.error.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
@@ -308,6 +376,10 @@ fn built_for(jobs: &[RenderJob], sizes: Option<&BuildSizes>) -> bool {
     let mut view = None;
     for j in jobs {
         if j.view_cache.is_some() {
+            // (what is kept shows the file that was there before: the build looks at the photo again, and says so)
+            if j.views_outdated() {
+                return false;
+            }
             let requested = j.request.max_w.max(j.request.max_h);
             let need = sizes.and_then(|s| s.minimum).unwrap_or(requested).min(requested);
             let Some(edge) = j
@@ -333,6 +405,7 @@ fn built_for(jobs: &[RenderJob], sizes: Option<&BuildSizes>) -> bool {
             return false;
         }
         sizes.record(photo, edge, requested);
+        sizes.record_reused(edge, requested);
     }
     !jobs.is_empty()
 }
@@ -502,13 +575,35 @@ fn wait_in_line(s: &Session, c: &str, p: &Value, what: &str, busy: bool, request
     Some(s.activity.enqueue(kind, label, request.clone()).map(|(id, place)| json!({"queued": id, "place": place})).map_err(|e| bad(c, e)))
 }
 
+/// List photo `id` as [`PreviewBuild::wrong_size`]: its stored size doesn't match its file. (What was kept of it before,
+/// the session drops: [`Session::learn_built_shapes`].)
+/// (Not after the file was read again: its size is stored anew then.)
+fn list_wrong_size(id: lightcraft_catalog::PhotoId, build: Option<&PreviewBuild>, shapes: &crate::media::ShapeWatch) {
+    if shapes.read_again() {
+        return;
+    }
+    log::warn!("building previews: no view of photo {} is kept: its stored size doesn't match its file (Reload from Disk)", id.0);
+    if let Some(build) = build {
+        let mut listed = build.wrong_size.lock().unwrap_or_else(PoisonError::into_inner);
+        if !listed.contains(&id.0) {
+            listed.push(id.0);
+        }
+    }
+}
+
 /// Render one photo's jobs in order. The source the first job decodes serves the ones after it
 /// (the grid thumbnail is made from the view's source instead of decoding the file again).
 /// `None` when `cancel` was asked for before a job started: that photo is not counted as done.
 /// `force`: the grid thumbnail is rendered too, not taken from the cache it is written to.
-fn run_photo_cancellable(jobs: Vec<RenderJob>, build: Option<&PreviewBuild>, force: bool) -> Option<bool> {
+pub(crate) fn run_photo_cancellable(mut jobs: Vec<RenderJob>, build: Option<&PreviewBuild>, force: bool) -> Option<bool> {
+    // (the jobs may have been planned long ago: a Reload until now is no reason not to keep what they read from here on,
+    // unless it gave the photo another size or content: then they are for the ones before, and the photo isn't built)
+    for j in jobs.iter_mut().filter(|j| !matches!(j.source, crate::media::SourceRef::Loaded(_) | crate::media::SourceRef::Fit { .. })) {
+        j.last_read = j.shapes.reads_now(j.last_read);
+    }
     let mut decoded: Option<crate::media::DecodedSource> = None;
     let mut ok = true;
+    let mut outdated = false;
     for mut j in jobs {
         // between a photo's own previews too (a cancelled 1:1 view skips its grid thumbnail)
         if build.is_some_and(|b| b.cancel.load(Ordering::Relaxed)) {
@@ -534,20 +629,45 @@ fn run_photo_cancellable(jobs: Vec<RenderJob>, build: Option<&PreviewBuild>, for
         // forced: the thumbnail job's cache is only written to, after the render (a job reads its cache first;
         // CodeRabbit on #3577)
         let rewrite = if force { j.cache.take().map(|c| (c, j.cache_generation)) } else { None };
+        let reads_denoised = j.reads_denoised();
         let reads_file = matches!(j.source, crate::media::SourceRef::File { .. });
+        let (header, shapes) = (j.info.clone(), j.shapes.clone());
+        let held_fits = match &j.source {
+            crate::media::SourceRef::Loaded(from) | crate::media::SourceRef::Fit { from, .. } => from.fits_photo(&header),
+            _ => true,
+        };
         let r = j.run_for_preview_build();
-        // a Smart Preview standing in for an original that failed to read is not the original's preview; the
-        // photo's other jobs would read the same unreadable file, so they are left
-        if reads_file && r.loaded.as_ref().is_some_and(|l| l.from_proxy) {
+        if let (Some(build), Some(shape)) = (build, r.loaded.as_ref().and_then(|l| l.shape())) {
+            build.shapes.lock().unwrap_or_else(PoisonError::into_inner).push((r.photo, r.source_key, r.last_read, shape));
+        }
+        // (what was read may be a picture that was in the photo's place until a Reload: the photo isn't built)
+        if shapes.read_again() {
+            log::warn!("building previews: photo {} was reloaded or relinked while it was built: build it again", r.photo.0);
             ok = false;
             break;
         }
+        // a Smart Preview standing in for an original that failed to read is not the original's preview; the
+        // photo's other jobs would read the same unreadable file, so they are left
+        // (nor is the plain picture, when the photo's denoised one is gone: #7260)
+        if reads_file && r.loaded.as_ref().is_some_and(|l| l.from_proxy || (reads_denoised && l.denoised.is_none())) {
+            ok = false;
+            break;
+        }
+        let fits = held_fits && r.loaded.as_ref().is_none_or(|l| l.fits_photo(&header));
+        // (one of the earlier file is not kept over the new one's: that is no failure)
         if let (Some(((cache, key), generation)), Ok(img)) = (rewrite, r.rendered.as_ref())
-            && !cache.put_at(generation, key, Arc::new(img.image.clone()))
+            && shapes.keep(fits, &cache, generation, key, |since| cache.put_since(since, generation, key, Arc::new(img.image.clone()))) == Some(false)
         {
             log::warn!("building previews: the grid thumbnail could not be kept");
             ok = false;
         }
+        // (the view of a photo whose stored size is wrong isn't kept, as for the loupe; that is no failure, but the build
+        // says so, whichever job finds it, or a render of the session's meanwhile)
+        if !outdated && (!fits || shapes.file_is_another()) {
+            outdated = true;
+            list_wrong_size(r.photo, build, &shapes);
+        }
+        let keep = keep.filter(|_| !outdated);
         if let (Some(((cache, key), generation, photo, requested)), Ok(img)) = (keep, r.rendered.as_ref()) {
             // Hold the read guard across both put_at and record. A switch
             // must see the write in the old library's budget or prevent it.
@@ -555,10 +675,14 @@ fn run_photo_cancellable(jobs: Vec<RenderJob>, build: Option<&PreviewBuild>, for
             if retired.as_deref() == Some(&true) {
                 return None;
             }
-            if cache.put_at(generation, key, Arc::new(img.image.clone())) {
+            let kept = shapes.keep(true, &cache, generation, key, |since| cache.put_since(since, generation, key, Arc::new(img.image.clone())));
+            if kept == Some(true) {
                 if let Some(b) = build {
                     b.sizes.record(photo, img.image.width.max(img.image.height), requested);
                 }
+            } else if kept.is_none() {
+                outdated = true;
+                list_wrong_size(photo, build, &shapes);
             } else {
                 if cache.generation() == generation {
                     log::warn!("building previews: the view preview could not be written to the cache folder");
@@ -568,7 +692,7 @@ fn run_photo_cancellable(jobs: Vec<RenderJob>, build: Option<&PreviewBuild>, for
                 ok = false;
             }
         }
-        ok &= r.rendered.is_ok();
+        ok &= r.rendered.is_ok() && !shapes.read_again();
         if decoded.is_none() {
             decoded = r.loaded;
         }
@@ -725,11 +849,63 @@ fn online_only(jobs: &[RenderJob]) -> bool {
     })
 }
 
+/// What came of one photo of a build.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Built {
+    /// Built, there already, or failed: counted.
+    Done,
+    /// The camera profiles changed since its jobs were made: what was made of it, if anything, is not for those now.
+    Outdated,
+    /// The build is stopping: not counted.
+    Stopped,
+}
+
+/// Build photo `id` from its `jobs`, and count how it went (all but done).
+pub(crate) fn build_photo(state: &PreviewBuild, id: u64, jobs: Vec<RenderJob>, force: bool, light: &AtomicBool) -> Built {
+    let made_with = jobs.first().and_then(|j| j.profiles).filter(|first| jobs.iter().all(|j| j.profiles == Some(*first)));
+    // (before the file is read: a whole decode and render would be thrown away)
+    if state.is_outdated(id, made_with) {
+        return Built::Outdated;
+    }
+    if (!force && built_for(&jobs, Some(&state.sizes))) || (state.background && online_only(&jobs)) {
+        state.skipped.fetch_add(1, Ordering::Relaxed);
+        return Built::Done;
+    }
+    // (cancelled while another build was rendering it: not counted)
+    let Some((held, shared)) = Building::wait(id, &jobs, || state.stopping()) else { return Built::Stopped };
+    if state.stopping() {
+        return Built::Stopped;
+    }
+    // (they changed during that wait)
+    if state.is_outdated(id, made_with) {
+        return Built::Outdated;
+    }
+    // another build was rendering this photo: what it made counts, if it made it (not
+    // for a forced build, which renders every photo itself)
+    if !force && shared && (held.is_none() || built_for(&jobs, Some(&state.sizes))) {
+        state.shared.fetch_add(1, Ordering::Relaxed);
+        return Built::Done;
+    }
+    #[cfg(test)]
+    if let Some(gate) = &state.gate {
+        gate.enter();
+    }
+    match crate::guard::catch("building previews", || state.render(jobs, force, light)).unwrap_or(Some(false)) {
+        None => return Built::Stopped,
+        // (they changed while it was read or rendered: its pictures are refused, or kept only for the profiles before)
+        Some(_) if state.is_outdated(id, made_with) => return Built::Outdated,
+        Some(true) => {}
+        Some(false) => {
+            state.failed.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    Built::Done
+}
+
 /// Build every photo of `jobs` on `lanes` threads. `force`: render even the photos whose previews
 /// are there. `task`: the build's own row (`None`: another job's row shows it, e.g. the import's
 /// Getting photos ready).
 fn run_all(jobs: Vec<PhotoJobs>, state: &PreviewBuild, task: Option<&TaskGuard>, lanes: usize, force: bool, light: &AtomicBool) {
-    let total = jobs.len();
     let queue = Mutex::new(jobs.into_iter().enumerate().collect::<BTreeMap<_, _>>());
     let work = || {
         loop {
@@ -756,36 +932,19 @@ fn run_all(jobs: Vec<PhotoJobs>, state: &PreviewBuild, task: Option<&TaskGuard>,
             if state.stopping() {
                 break;
             }
-            if (!force && built_for(&photo_jobs, Some(&state.sizes))) || (state.background && online_only(&photo_jobs)) {
-                state.skipped.fetch_add(1, Ordering::Relaxed);
-            } else if let Some((held, shared)) = Building::wait(id, &photo_jobs, || state.stopping()) {
-                if state.stopping() {
-                    break;
+            match build_photo(state, id, photo_jobs, force, light) {
+                Built::Done => {}
+                Built::Outdated => {
+                    state.outdated.lock().unwrap_or_else(PoisonError::into_inner).push(id);
+                    continue;
                 }
-                // another build was rendering this photo: what it made counts, if it made it (not
-                // for a forced build, which renders every photo itself)
-                if !force && shared && (held.is_none() || built_for(&photo_jobs, Some(&state.sizes))) {
-                    state.shared.fetch_add(1, Ordering::Relaxed);
-                } else {
-                    #[cfg(test)]
-                    if let Some(gate) = &state.gate {
-                        gate.enter();
-                    }
-                    let outcome = crate::guard::catch("building previews", || state.render(photo_jobs, force, light)).unwrap_or(Some(false));
-                    let Some(ok) = outcome else { break };
-                    if !ok {
-                        state.failed.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-            } else {
-                // cancelled while another build was rendering it: not counted
-                break;
+                Built::Stopped => break,
             }
             // Publish the count and activity row in the same order across lanes.
             let _progress = state.lock_scan_hold();
             let done = state.done.fetch_add(1, Ordering::Relaxed).saturating_add(1);
             if let Some(task) = task {
-                task.progress(done as u64, total as u64);
+                task.progress(done as u64, state.total as u64);
             }
         }
     };
@@ -804,8 +963,85 @@ fn run_all(jobs: Vec<PhotoJobs>, state: &PreviewBuild, task: Option<&TaskGuard>,
         let _ = lanes;
         work();
     }
-    state.finished.store(true, Ordering::Release);
 }
+
+/// A build on a worker, with what to ask for the photos it sets aside ([`PreviewBuild::again`]) once it has ended.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct FollowUp {
+    pub build: Arc<PreviewBuild>,
+    pub edge: Option<usize>,
+    pub force: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl FollowUp {
+    /// The build of the photos set aside, in the size and way the first one ran. It has a row of its own in any case: the
+    /// job whose row showed the first build may be over by now.
+    fn request(&self) -> Request {
+        let ids = self.build.outdated.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let mut params = json!({"ids": ids, "force": self.force, "background": self.build.background});
+        match self.edge {
+            // (the standard size: asked for as such, so it fits the loupe as it is when the follow-up starts)
+            Some(_) if self.build.sizes.minimum.is_some() => {}
+            Some(edge) => params["edge"] = json!(edge),
+            None => params["size"] = json!("full"),
+        }
+        Request { command: "library.buildPreviews".into(), params }
+    }
+}
+
+/// Put a build of the photos each ended build set aside in the line for builds. The session does it, not the build's
+/// worker: a build stopped until then has none, and neither has one of a library closed since (its photo ids are
+/// another library's by now).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn line_up_follow_ups(s: &mut Session) {
+    let ended: Vec<FollowUp> = s.follow_ups.extract_if(.., |f| f.build.finished.load(Ordering::Acquire)).collect();
+    for f in ended.into_iter().filter(|f| f.build.again() > 0) {
+        let (kind, label) = row_of(f.build.what, f.build.background);
+        // (the line is full: it is asked again when it is looked at next)
+        match s.activity.enqueue(kind, label, f.request()) {
+            Ok((id, _)) => s.queued_follow_ups.push((id, f.build)),
+            Err(_) => s.follow_ups.push(f),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Session {
+    /// No build follows for the photos that builds have set aside so far: the library closes, or every task is cancelled
+    /// (one waiting build of them cancelled by its id: [`Session::cancel_follow_up`]).
+    /// Also of a build whose follow-up is in the line already, which is cleared next: the end of that build may not have
+    /// been announced yet ([`Session::take_unreported_builds`]).
+    pub(crate) fn drop_follow_ups(&mut self) {
+        let follow_ups = self.follow_ups.drain(..).map(|f| f.build);
+        let queued = self.queued_follow_ups.drain(..).map(|(_, build)| build);
+        for build in follow_ups.chain(queued).chain(self.unreported_builds.iter().cloned()).chain(self.preview_build.clone()) {
+            build.nothing_follows.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Task `id` was taken out of the line ([`crate::activity::Activity::cancel`]): when it was the follow-up of a build,
+    /// nothing follows that build's photos any more, and the build stops saying so.
+    pub(crate) fn cancel_follow_up(&mut self, id: u64) {
+        if let Some(at) = self.queued_follow_ups.iter().position(|(queued, _)| *queued == id) {
+            let (_, build) = self.queued_follow_ups.remove(at);
+            build.nothing_follows.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Whether a waiting `request` would be refused now, its lane free as it looks: a build without a row of its own
+/// (another job's row shows it) runs, and does not give way to it. It keeps its place until that build has ended.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn held_back(s: &Session, request: &Request) -> bool {
+    // (`background` of a smart preview build only says that it runs on a worker)
+    let background = request.command == "library.buildPreviews" && request.params.get("background").and_then(Value::as_bool) == Some(true);
+    give_way(s, background).1
+}
+
+/// How often a build that is waited for makes the jobs of the photos it set aside again, the camera profiles changing
+/// each time.
+const REMADE_AT_MOST: usize = 3;
 
 /// The minimum size the loupe needs. A preview already on disk at this size still serves,
 /// even if a new build would round up to a larger [`preview_step`].
@@ -1029,6 +1265,8 @@ fn launch_build(
 ) -> Result<Value> {
     let (edge, background, force, row, wait, from) = (launch.edge, launch.background, launch.force, launch.row, launch.wait, launch.from);
     let order = jobs.iter().map(|j| j.0).collect();
+    let develops_raw = |id: &u64| s.catalog.photo(lightcraft_catalog::PhotoId(*id)).is_some_and(|p| p.develops_raw());
+    let raws = jobs.iter().map(|j| j.0).filter(develops_raw).collect();
     // Each job already caps its view at the original's size. An explicit selection
     // needs room for those photos only, even when it asks for the largest edge.
     let planned = if edge.is_some() {
@@ -1042,11 +1280,20 @@ fn launch_build(
     };
     // Full-size builds don't participate in the standard preview budget.
     let views = edge.map(|_| s.prep.view_edges.clone());
-    let sizes = BuildSizes { minimum: launch.minimum, planned, views, ..Default::default() };
+    let sizes = BuildSizes { minimum: launch.minimum, step: edge, planned, views, ..Default::default() };
     let (adopted_task, cancel) = adopted.map_or_else(|| (None, Arc::default()), |(task, cancel)| (Some(task), cancel));
     #[cfg_attr(not(test), allow(unused_mut))]
-    let mut build_state =
-        PreviewBuild { total: jobs.len(), automatic: adopted_task.is_some(), background, order, cancel, sizes, ..Default::default() };
+    let mut build_state = PreviewBuild {
+        total: jobs.len(),
+        automatic: adopted_task.is_some(),
+        background,
+        order,
+        raws,
+        cancel,
+        sizes,
+        shapes: s.media.built_shapes.clone(),
+        ..Default::default()
+    };
     #[cfg(test)]
     {
         build_state.gate = launch.gate;
@@ -1072,16 +1319,36 @@ fn launch_build(
     // the background preparation leaves most of the machine to the photo on screen and the user
     let lanes = if background { crate::prep::background_lanes() } else { lanes(jobs.len(), edge.is_none()) };
     let light = s.prep.light.clone();
-    let work = move || run_all(jobs, &run.state, run.task.as_ref(), lanes, force, &light);
     if wait {
         set_current(s, state.clone(), gives_way);
-        work();
+        run_all(jobs, &state, run.task.as_ref(), lanes, force, &light);
+        for _ in 0..REMADE_AT_MOST {
+            if state.again() == 0 {
+                break;
+            }
+            let ids = state.take_outdated();
+            let jobs = ids.into_iter().map(|id| (id, jobs_for(s, lightcraft_catalog::PhotoId(id), edge))).collect();
+            run_all(jobs, &state, run.task.as_ref(), lanes, force, &light);
+        }
+        if !state.stopping() {
+            state.give_up_outdated();
+        }
+        state.finished.store(true, Ordering::Release);
+        drop(run);
         s.finish_preview_budget();
         return Ok(state.json());
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
         const C: &str = "library.buildPreviews";
+        // (the background preparation starts over by itself when its build ends with some not done)
+        if !state.automatic {
+            s.follow_ups.push(FollowUp { build: state.clone(), edge, force });
+        }
+        let work = move || {
+            run_all(jobs, &run.state, run.task.as_ref(), lanes, force, &light);
+            run.state.finished.store(true, Ordering::Release);
+        };
         // the row stays while the worker runs (it is dropped with the closure, however that ends)
         #[cfg(test)]
         let started = if test_gate::take_fail_spawn() {
@@ -1243,6 +1510,8 @@ struct SmartJob {
     /// The photos a verified build of this job's proxy teaches ([`smart_whites_by_path`]).
     whites: Arc<[SmartWhiteTarget]>,
     refresh_only: bool,
+    /// Whether an original is online only: a refresh leaves it alone, since reading it downloads it.
+    online_only: fn(&Path) -> bool,
     id: lightcraft_catalog::PhotoId,
     path: crate::smart::PreviewPath,
     source: Option<crate::media::SourceRef>,
@@ -1512,6 +1781,10 @@ const ORIGINAL_DIFFERS: &str = "the original changed on disk; use Reload from Di
 #[cfg(not(target_arch = "wasm32"))]
 const ORIGINAL_UNAVAILABLE: &str = "original unavailable; reconnect it and use Build Smart Previews";
 
+/// What a refresh nobody asked for says of an original that is only in the cloud.
+#[cfg(not(target_arch = "wasm32"))]
+const ORIGINAL_ONLINE_ONLY: &str = "the original is online only";
+
 /// Decode a job's source. With `hash` (a reading is to be learned from it), the original must still hold that content.
 #[cfg(not(target_arch = "wasm32"))]
 fn load_original(source: crate::media::SourceRef, hash: Option<&str>) -> std::result::Result<crate::media::DecodedSource, String> {
@@ -1545,8 +1818,8 @@ struct SmartCounts {
     /// Of those, proxies written by an older camera-look fit (or, for raws, raw decode) that were rebuilt from their
     /// online originals.
     refreshed: usize,
-    /// Of those kept as they were: out of date, but the original can't be read now (offline), so
-    /// the stored look stays and the next run with the original online rebuilds them.
+    /// Of those kept as they were: out of date, but the original can't be read now (offline), or a refresh would
+    /// download it (online only), so the stored look stays and the next build with the original there rebuilds them.
     stale_kept: usize,
     /// Of those kept as they were: written by a newer build (a look, encode or raw decode version above this build's).
     newer_kept: usize,
@@ -1862,7 +2135,7 @@ fn build_smart_once(
     state: Option<(&PreviewBuild, &TaskGuard)>,
     n: &mut SmartCounts,
 ) -> std::result::Result<SmartLook, String> {
-    let SmartJob { path, source, ages, availability, refresh_only, whites, .. } = job;
+    let SmartJob { path, source, ages, availability, refresh_only, online_only, whites, .. } = job;
     let (ages, refresh_only) = (*ages, *refresh_only);
     let hash = whites.first().map(|target| target.hash.as_str());
     // A retired folder gets nothing: do not decode an original only to throw the result away at the lock.
@@ -1889,7 +2162,10 @@ fn build_smart_once(
     let mut mismatch = false;
     let mut differs = false;
     let prepared = (!newer_target && (!valid || stale)).then(|| {
-        let original = source.clone().and_then(original_only).ok_or_else(|| ORIGINAL_UNAVAILABLE.to_string()).and_then(|s| load_original(s, hash));
+        let original = source.clone().and_then(original_only).ok_or_else(|| ORIGINAL_UNAVAILABLE.to_string()).and_then(|s| match &s {
+            crate::media::SourceRef::File { path, .. } if refresh_only && online_only(Path::new(path)) => Err(ORIGINAL_ONLINE_ONLY.into()),
+            _ => load_original(s, hash),
+        });
         unavailable = original.is_err();
         differs = original.as_ref().is_err_and(|e| e == ORIGINAL_DIFFERS);
         original.and_then(|src| {
@@ -1994,6 +2270,7 @@ fn smart(s: &mut Session, p: &Value) -> Result<Value> {
         jobs.push(SmartJob {
             whites: whites.get(path.write_path()).cloned().unwrap_or_default(),
             refresh_only: false,
+            online_only: s.media.online_only,
             id,
             path,
             source,
@@ -2083,7 +2360,8 @@ fn pending_discard_retains_the_proxy_an_unselected_photo_regains_on_undo() {
 /// Refresh existing proxies for the Compact encoding, preview-fitted look, and raw-source versions.
 /// Every file photo can need an encoding refresh. Vendor raws and DNGs can need a look refresh,
 /// and photos developed from sensor data can need a raw-source refresh. A worker checks the
-/// versions and reads available originals. Offline originals keep their existing proxies.
+/// versions and reads available originals. Photos with an offline or online-only original keep their existing proxies
+/// (reading an online-only one would download it).
 /// The folder is never created and no missing proxy is built.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn refresh_stale_smart_previews(s: &mut Session) -> Option<std::thread::JoinHandle<()>> {
@@ -2101,6 +2379,7 @@ pub(crate) fn refresh_stale_smart_previews(s: &mut Session) -> Option<std::threa
             SmartJob {
                 whites: whites.get(path.write_path()).cloned().unwrap_or_default(),
                 refresh_only: true,
+                online_only: s.media.online_only,
                 id: p.id,
                 path,
                 source: Some(s.media.origin_ref_of(p, max_edge)),
@@ -2139,7 +2418,7 @@ fn refresh_stale(dir: &Path, jobs: Vec<SmartJob>, folder: &FolderEpoch) {
                 return;
             }
             Ok(n) => log::info!(
-                "smart previews: {} refreshed to the current camera look and raw decode, {} kept (original offline)",
+                "smart previews: {} refreshed to the current camera look and raw decode, {} kept (original offline or online only)",
                 n.refreshed,
                 n.stale_kept
             ),
@@ -2201,16 +2480,32 @@ fn smart_location(s: &mut Session, p: &Value) -> Result<Value> {
     if new_dir == current {
         return Ok(location_json(s));
     }
+    let existing = str_param(p, "existing")
+        .map(|x| crate::smart::Existing::parse(x).ok_or_else(|| bad(C, "existing must be move, leave or discard")))
+        .transpose()?;
     let whites = s.smart_whites.clone();
     let gate = whites.try_publication()?;
+    // The folder in use by another name that the system recognises (a link, letter case, `..`):
+    // nothing to move, only the name is saved. Other names (a share under another host name) go
+    // through migrate, which never removes a preview that is its own destination (issue #6896). Only
+    // an identity that is known to be the same counts: a folder whose identity can't be read, or
+    // that only a lower-case path comparison would equate, goes through migrate too.
+    if lightcraft_catalog::safe_file::same_file_identity(&new_dir, &current) == Some(true) {
+        crate::smart::check_writable(&new_dir).map_err(|e| bad(C, e))?;
+        retire_smart_folder(s, &gate);
+        s.smart_previews_dir = custom;
+        s.media.smart_dir = Some(new_dir);
+        drop(gate);
+        s.save_prefs()?;
+        let mut r = location_json(s);
+        r["handled"] = json!(0);
+        r["failed"] = json!([]);
+        return Ok(r);
+    }
     // the new place must work before anything moves; there is no fallback to another drive
     crate::smart::check_writable(&new_dir).map_err(|e| bad(C, e))?;
     let (held, _) = crate::smart::stats(&current);
-    let existing = match str_param(p, "existing") {
-        Some(x) => Some(crate::smart::Existing::parse(x).ok_or_else(|| bad(C, "existing must be move, leave or discard"))?),
-        None if held == 0 => Some(crate::smart::Existing::Leave),
-        None => None,
-    };
+    let existing = existing.or((held == 0).then_some(crate::smart::Existing::Leave));
     let Some(existing) = existing else {
         return Err(bad(C, format!("{held} smart preview(s) are in {}: pass existing = move, leave or discard", current.display())));
     };
@@ -2270,7 +2565,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Smart Previews Location",
             [],
             None,
-            "{path?: absolute folder, reset?: bool, existing?: move|leave|discard} — without path/reset: where this library keeps its smart previews → {path, default, custom, available, count, bytes}. With path (or reset = back to `Smart Previews` in the library): use that folder instead (must exist or have an existing parent, and accept writes; never falls back to another drive). Smart previews already in the old folder need `existing`: move them, leave them (build again), or discard them → also {handled, failed}",
+            "{path?: absolute folder, reset?: bool, existing?: move|leave|discard} — without path/reset: where this library keeps its smart previews → {path, default, custom, available, count, bytes}. With path (or reset = back to `Smart Previews` in the library): use that folder instead (must exist or have an existing parent, and accept writes; never falls back to another drive). Smart previews already in the old folder need `existing`: move them, leave them (build again), or discard them → also {handled, failed}. A smart preview is never removed while the new folder holds it only as the same file under another name (the folder in use chosen by another name keeps its previews; handled 0). A file that is not a smart preview of LightCraft (another name, other contents, a link or a folder) is never moved, replaced or deleted: it stays and is listed in failed",
             always,
             smart_location
         ),
@@ -2282,11 +2577,11 @@ pub fn specs() -> Vec<CommandSpec> {
             "Build Previews",
             [],
             None,
-            "{size?: standard (2048 px minimum, rounded up in 512 px steps to fit the loupe up to 8192 px, or an explicit `edge` of 256–8192 px) | full (1:1), ids?, wait?: bool, force?: bool, from?: id, backward?: bool, background?: bool, row?: bool, queue?: bool} — render the grid thumbnail and loupe view of the selected photos (when more than one is selected; else all in view) into the preview cache (memory and disk), in the background unless `wait`. Photos whose previews are there already (big enough) are skipped unless `force`; the photos nearest `from` go first. `background`: the background preparation's build (two lanes, waits while the photo on screen renders; a build asked for replaces it). `row: false`: no row of its own in the activity stack (the caller's row shows it) → {total, done, failed, skipped, shared, running}. One build runs at a time (this, or Build / Discard Smart Previews in the background; the background preparation gives way to a build asked for): while one runs another is refused, or with queue waits in line for it and starts by itself when the builds ahead of it end → {queued: its activity id, place: 1 = next}. It builds the photos chosen when it was asked; activity.list shows it waiting, activity.cancel takes it out of the line. Not with wait while one runs",
+            "{size?: standard (2048 px minimum, rounded up in 512 px steps to fit the loupe up to 8192 px, or an explicit `edge` of 256–8192 px) | full (1:1), ids?, wait?: bool, force?: bool, from?: id, backward?: bool, background?: bool, row?: bool, queue?: bool} — render the grid thumbnail and loupe view of the selected photos (when more than one is selected; else all in view) into the preview cache (memory and disk), in the background unless `wait`. Photos whose previews are there already (big enough) are skipped unless `force`; the photos nearest `from` go first. `background`: the background preparation's build (two lanes, waits while the photo on screen renders; a build asked for replaces it). `row: false`: no row of its own in the activity stack (the caller's row shows it) → {total, done, failed, skipped, shared, wrongSize, running}. `wrongSize`: photos (ids) whose view wasn't kept, because the stored size doesn't match the file; photo.reload corrects it. One build runs at a time (this, or Build / Discard Smart Previews in the background; the background preparation gives way to a build asked for): while one runs another is refused, or with queue waits in line for it and starts by itself when the builds ahead of it end → {queued: its activity id, place: 1 = next}. It builds the photos chosen when it was asked; activity.list shows it waiting, activity.cancel takes it out of the line. Not with wait while one runs",
             always,
             build
         ),
-        cmd!(read "library.previewProgress", "Preview Build Progress", [], None, "{} → {total, done, failed, repaired, skipped, shared, background, held, deferred, running, cancelled, what, error} | null — `held`: the background build has finished its in-flight photos and is waiting for the face scan; `deferred`: the window is hidden, so the automatic build finishes its in-flight photos and stops; it resumes when the window is shown again", always, |s, _| {
+        cmd!(read "library.previewProgress", "Preview Build Progress", [], None, "{} → {total, done, failed, repaired, skipped, shared, wrongSize, again, background, held, deferred, running, cancelled, what, error} | null — `again`: photos left out because a camera profile changed after the build was asked for (not in `done`); a build of them follows by itself, unless this one is stopped, its library closed or the waiting build of them cancelled; `held`: the background build has finished its in-flight photos and is waiting for the face scan; `deferred`: the window is hidden, so the automatic build finishes its in-flight photos and stops; it resumes when the window is shown again", always, |s, _| {
             Ok(s.preview_build.as_ref().map_or(Value::Null, |b| b.json()))
         }),
         cmd!(read "prefs.backgroundPrep", "Background Preparation Settings", [], None, "{} → {app, library|null, settings (in use), own: bool (this library keeps its own), building} — what is prepared in the background per mode (culling | library: previews of every photo in view, ahead = maximum photos ahead rendered for the loupe, eyeAhead = photos ahead whose eye focus strip is worked out, scope all|marked|onScreen; develop: ahead = maximum photos kept decoded ready to edit, scope). Set ahead to 0 to turn off neighbour preparation. The loupe may prepare fewer photos when memory is tight.", always, |s, _| {
@@ -2423,6 +2718,24 @@ mod tests {
         assert_eq!(old.sizes.prepared_edge(640), 640, "the old build's accounting is frozen");
     }
 
+    // A small original's cached view within the tolerance of its own size is a full view.
+    #[test]
+    fn a_small_original_within_tolerance_keeps_the_prepared_edge() {
+        let sizes = |step| super::BuildSizes { minimum: Some(2048), step, ..Default::default() };
+        let small = sizes(Some(3072));
+        small.record(lightcraft_catalog::PhotoId(1), 2975, 3000);
+        small.record_reused(2975, 3000);
+        assert_eq!(small.prepared_edge(3072), 3072);
+        assert_eq!(small.limit_to_reused(3072), 3072);
+        small.record(lightcraft_catalog::PhotoId(1), 2900, 3000);
+        small.record_reused(2900, 3000);
+        assert_eq!(small.prepared_edge(3072), 2048);
+        assert_eq!(small.limit_to_reused(3072), 2900);
+        let full = sizes(Some(3000));
+        full.record(lightcraft_catalog::PhotoId(1), 2975, 3000);
+        assert_eq!(full.prepared_edge(3000), 2048, "a view short of a full-sized request is short");
+    }
+
     #[test]
     fn preview_build_fails_when_only_the_thumbnail_cannot_be_written() {
         let dir = crate::tests::TestDir::new("preview-thumbnail-write");
@@ -2519,6 +2832,34 @@ mod smart_provenance_tests {
         Ok(dir)
     }
 
+    // A batch during a slider drag needs a running discard's lock only when one of its edits does.
+    #[test]
+    fn a_batch_in_a_drag_is_refused_by_a_discard_only_when_it_needs_the_lock() {
+        let mut s = crate::Session::with_demo();
+        let id = s.active().unwrap();
+        let other = s.catalog.photos().map(|p| p.id).find(|other| *other != id).unwrap();
+        let retention = super::DiscardRetention::new(std::path::Path::new("unused"), Default::default(), &[], &s.catalog);
+        let retention = Arc::new(std::sync::Mutex::new(retention));
+        s.preview_build = Some(Arc::new(super::PreviewBuild { discard_retention: Some(retention.clone()), ..Default::default() }));
+        let mut settings = (*s.develop_of(id).unwrap()).clone();
+        s.begin_interaction("Exposure").unwrap();
+        let mut preview = settings.clone();
+        preview.light.exposure += 1.0;
+        s.set_develop(id, preview, "Exposure").unwrap();
+        let preview = s.develop_of(id).unwrap();
+        settings.light.contrast += 10.0;
+        let develop = Op::SetDevelop { id, settings: Arc::new(settings), label: "Batch".into(), edited: None };
+
+        let removing = retention.lock().unwrap();
+        // removing a photo changes what the discard has to keep, so it needs the lock
+        let needs_lock = Op::Batch { ops: vec![develop.clone(), Op::RemovePhoto { id: other }] };
+        assert!(s.commit_keeping_wb_in_a_drag("Batch", needs_lock).is_err());
+        assert_eq!(s.develop_of(id).unwrap(), preview, "the drag's preview is back");
+        assert!(s.catalog.photo(other).is_some());
+        s.commit_keeping_wb_in_a_drag("Batch", Op::Batch { ops: vec![develop] }).unwrap();
+        drop(removing);
+    }
+
     fn rendered_photo(dir: &Path, id: u64, name: &str) -> Photo {
         let source = Source::File { path: dir.join(name).to_string_lossy().into_owned() };
         Photo::new(PhotoId(id), source, name, "JPEG", 32, 24, "")
@@ -2540,6 +2881,7 @@ mod smart_provenance_tests {
         SmartJob {
             whites: Default::default(),
             refresh_only: false,
+            online_only: |_| false,
             id: photo.id,
             path: PreviewPath::new(dir, photo),
             source: Some(source),

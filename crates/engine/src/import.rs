@@ -36,10 +36,14 @@ use crate::Session;
 use crate::media::ProbeInfo;
 
 mod auto_read;
+pub(crate) mod claims;
 mod commit;
 mod defaults;
 mod files;
+mod filter;
 mod job;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod leftovers;
 mod naming;
 mod negative_read;
 mod reads;
@@ -65,6 +69,8 @@ pub use files::{
     launch_path, launch_path_until,
 };
 pub(crate) use files::{expand_noting, probe_all, probe_paths, probe_with};
+pub use filter::ReviewFilter;
+pub(crate) use filter::is_locked;
 #[cfg(test)]
 use job::PreparedItem;
 pub(crate) use job::{CopyOutput, RestoreCheck, RestoreStamp, check_dng_redo, copy_path_stamp, restore_stamp};
@@ -81,8 +87,8 @@ pub use scan::{
 #[cfg(test)]
 use scan::{library_files, library_hashes};
 pub use types::{
-    BackupCopy, Duplicate, FileFacts, ImportCandidate, ImportMode, ImportOptions, ImportReport, ImportUprightMode, ImportWarning, ImportWarningCode,
-    Kept, MissingDate, Moved, NotMeasured, OnDeleted, Organize, Skipped,
+    BackupCopy, Duplicate, FileFacts, FileMarks, ImportCandidate, ImportMode, ImportOptions, ImportReport, ImportUprightMode, ImportWarning,
+    ImportWarningCode, Kept, MissingDate, Moved, NotMeasured, OnDeleted, Organize, Skipped,
 };
 
 mod listed_folders;

@@ -1,4 +1,4 @@
-//! Layout pieces of the Masking panel: the overlay row and the foldable groups of a mask's sliders.
+//! Layout pieces of the Masking panel: the overlay row and the foldable groups of a mask's sliders, Curve and Point Color.
 
 use craft::theme::TypeRole;
 use egui::{Rect, Stroke, pos2, vec2};
@@ -23,7 +23,8 @@ pub(super) struct Group {
     pub sliders: &'static [&'static str],
 }
 
-/// The groups, in the order the panel shows them. Lens Blur has its own block.
+/// The groups of sliders, in the order the panel shows them ([`groups`] puts the Curve after Light). Lens Blur has its
+/// own block.
 pub(super) const GROUPS: &[Group] = &[
     Group { id: "maskLight", title: "Light", section: "tone", sliders: &["exposure", "contrast", "highlights", "shadows", "whites", "blacks"] },
     Group { id: "maskColor", title: "Color", section: "color", sliders: &["temp", "tint", "hue", "saturation"] },
@@ -36,10 +37,14 @@ pub(super) fn group_specs(group: &Group) -> impl Iterator<Item = &'static Contro
     group.sliders.iter().filter_map(|id| LOCAL.iter().find(|s| s.id == *id))
 }
 
+/// The group of the mask's Curve, after Light; closed at first.
+pub(super) const CURVE_GROUP: &str = "maskCurve";
+
 /// The group of the mask's Point Color, after the sliders' groups; closed at first.
 pub(super) const POINT_COLOR_GROUP: &str = "maskPointColor";
+pub(super) const GRADING_GROUP: &str = "maskGrading";
 
-/// The groups of sliders, each open one with its sliders, then the Point Color group.
+/// The groups of sliders, each open one with its sliders, with the Curve after Light, then the Point Color group.
 pub(super) fn groups(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: PhotoId, m: &Mask) {
     for group in GROUPS {
         let changed = group_specs(group).any(|s| local_get(&m.adjust, s.id).abs() > f64::EPSILON);
@@ -47,6 +52,9 @@ pub(super) fn groups(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: PhotoId,
             for s in group_specs(group) {
                 mask_local_scalar(app, ui, (photo, m.id), s, local_get(&m.adjust, s.id));
             }
+        }
+        if group.id == "maskLight" {
+            curve_group(app, ui, photo, m);
         }
     }
     let open = group_header(app, ui, m, (POINT_COLOR_GROUP, "Point Color", "pointColor"), !m.point_colors.is_empty());
@@ -56,14 +64,28 @@ pub(super) fn groups(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: PhotoId,
         // the eyedropper only lives while its block is shown
         app.ui.tool.clear();
     }
+    if group_header(app, ui, m, (GRADING_GROUP, "Color Grading", "grading"), !m.grading.is_default()) {
+        super::super::edit::mask_grading(app, ui, photo, m);
+    }
+}
+
+/// The mask's own point curves: the Tone Curve's editor, for the mask.
+fn curve_group(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: PhotoId, m: &Mask) {
+    use super::super::edit::{CurveTarget, curve_editor};
+    if group_header(app, ui, m, (CURVE_GROUP, "Curve", "curve"), !m.curve.is_identity())
+        && let Some(d) = app.session.develop_of(photo)
+    {
+        curve_editor(app, ui, photo, &d, CurveTarget::Mask(m.id));
+    }
 }
 
 /// A group's header: it folds the group (kept in `mask_open_groups`) and has the mask's eye for its engine `section`
-/// (`mask.sectionEnabled`, one undo step; a section that is off keeps its values). A folded group that is `changed` says
-/// so. Returns whether the group is open.
+/// (`mask.sectionEnabled`, one undo step; a section that is off keeps its values). The grading eye is reachable by
+/// Tab even with the pointer away. A folded group that is `changed` says so. Returns whether the group is open.
 fn group_header(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &Mask, (id, title, section): (&str, &str, &str), changed: bool) -> bool {
     let open = app.ui.mask_group_open(id);
-    let (head, toggled) = crate::widgets::section_header(ui, id, title, open, Some(m.section_enabled(section)), false);
+    let eye_label = (id == GRADING_GROUP).then(|| format!("{} ({})", crate::i18n::tr(title), crate::i18n::tr("Show / hide")));
+    let (head, toggled) = crate::widgets::section_header_with_eye_label(ui, id, title, open, Some(m.section_enabled(section)), false, eye_label);
     if !open && changed {
         changed_mark(ui, head.rect, id);
     }

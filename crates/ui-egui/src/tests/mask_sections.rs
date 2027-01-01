@@ -40,8 +40,15 @@ fn mask(h: &Headless) -> Mask {
 }
 
 /// The panel's foldable groups, with the engine section each one's eye switches.
-const GROUPS: [(&str, &str); 5] =
-    [("maskLight", "tone"), ("maskColor", "color"), ("maskEffectsGroup", "effects"), ("maskDetail", "detail"), ("maskPointColor", "pointColor")];
+const GROUPS: [(&str, &str); 7] = [
+    ("maskLight", "tone"),
+    ("maskColor", "color"),
+    ("maskEffectsGroup", "effects"),
+    ("maskDetail", "detail"),
+    ("maskPointColor", "pointColor"),
+    ("maskCurve", "curve"),
+    ("maskGrading", "grading"),
+];
 
 /// Opens the groups of sliders, as a user does by clicking their headers (Light is open at first).
 fn open_slider_groups(h: &mut Headless) {
@@ -128,7 +135,7 @@ fn a_header_eye_toggles_that_masks_section_in_one_undo_step() {
     let mut h = mask_panel();
     exec(&mut h, "mask.adjust", json!({"values": {"exposure": 1.0}}));
     h.step();
-    for section in ["tone", "color", "effects", "detail", "pointColor"] {
+    for section in ["tone", "curve", "color", "effects", "detail", "pointColor", "grading"] {
         let before = h.app.session.undo.len();
         click_eye(&mut h, section);
         assert!(!mask(&h).section_enabled(section), "{section} is off");
@@ -146,4 +153,110 @@ fn a_header_eye_toggles_that_masks_section_in_one_undo_step() {
     let r = h.request("ui.clickWidget", json!({"id": "slider:exposure", "fx": 0.8}), T);
     assert_eq!(r["ok"], true, "{r}");
     assert!(mask(&h).adjust.exposure > 1.0, "still editable: {}", mask(&h).adjust.exposure);
+}
+
+#[test]
+fn a_keyboard_user_can_bypass_mask_grading_without_hovering() {
+    use egui::accesskit::Toggled;
+
+    let mut h = mask_panel();
+    h.view.ctx.enable_accesskit();
+    exec(&mut h, "mask.grading.set", json!({"values": {"grading.midtones.hue": 30, "grading.midtones.sat": 50}}));
+    let grade = mask(&h).grading;
+    h.events.push(egui::Event::PointerGone);
+    h.step();
+    let eye = h.app.widget_hits.iter().find(|(name, _)| *name == "sectionEye:maskGrading").map(|(_, hit)| hit.id).expect("grading bypass");
+    let key = |h: &mut Headless, key| {
+        assert_eq!(h.request("ui.key", json!({"key": key}), T)["ok"], true);
+        h.step();
+    };
+    let focused = |h: &Headless| craft::ui::runtime::focus::focused_rec(&h.view.ctx).map(|focus| focus.stop.id);
+    for _ in 0..200 {
+        if focused(&h) == Some(eye) {
+            break;
+        }
+        key(&mut h, "Tab");
+    }
+    assert_eq!(focused(&h), Some(eye));
+    let toggled = |h: &Headless| {
+        let tree = h.view.accesskit.as_ref().expect("accessibility tree");
+        let (_, node) = tree.nodes.iter().find(|(id, _)| *id == eye.accesskit_id()).expect("grading bypass node");
+        assert!(node.label().is_some_and(|label| label.starts_with(crate::i18n::tr("Color Grading"))));
+        node.toggled()
+    };
+    assert_eq!(toggled(&h), Some(Toggled::True));
+    let undo = h.app.session.undo.len();
+    key(&mut h, "Space");
+    assert!(!mask(&h).section_enabled("grading"));
+    assert_eq!(mask(&h).grading, grade);
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    assert_eq!(toggled(&h), Some(Toggled::False));
+    assert!(!h.app.ui.mask_group_open("maskGrading"));
+    exec(&mut h, "edit.undo", json!({}));
+    h.step();
+    assert!(mask(&h).section_enabled("grading"));
+    assert_eq!(mask(&h).grading, grade);
+    assert_eq!(toggled(&h), Some(Toggled::True));
+}
+
+#[test]
+fn a_focused_mask_wheel_edits_its_grade_and_announces_its_value() {
+    let mut h = mask_panel();
+    h.view.ctx.enable_accesskit();
+    h.app.ui.toggle_mask_group("maskGrading");
+    exec(&mut h, "mask.grading.set", json!({"values": {"grading.midtones.hue": 30, "grading.midtones.sat": 50}}));
+    h.step();
+    h.step();
+    let wheel = h.app.widget_hits.iter().find(|(name, _)| *name == "maskGradingWheel").map(|(_, hit)| hit.id).expect("mask wheel");
+    let focused = |h: &Headless| craft::ui::runtime::focus::focused_rec(&h.view.ctx).map(|focus| focus.stop.id);
+    let key = |h: &mut Headless, key| {
+        assert_eq!(h.request("ui.key", json!({"key": key}), T)["ok"], true);
+        h.step();
+    };
+    for _ in 0..200 {
+        if focused(&h) == Some(wheel) {
+            break;
+        }
+        key(&mut h, "Tab");
+    }
+    assert_eq!(focused(&h), Some(wheel));
+    let before = h.app.session.undo.len();
+    key(&mut h, "ArrowRight");
+    assert_eq!(focused(&h), Some(wheel));
+    assert_eq!(mask(&h).grading.midtones.hue, 31.0);
+    assert_eq!(h.app.session.undo.len(), before + 1);
+    let tree = h.view.accesskit.as_ref().expect("accessibility tree");
+    let (_, node) = tree.nodes.iter().find(|(id, _)| *id == wheel.accesskit_id()).expect("mask wheel's node");
+    assert!(node.value().is_some_and(|value| value.contains("31") && value.contains("50")));
+    let all = widgets(&mut h);
+    for id in ["grading.midtones.hue", "grading.midtones.sat", "grading.midtones.lum", "grading.blending", "grading.balance"] {
+        assert!(all.contains(&format!("sliderField:maskLocal:{id}")), "typed value for {id}");
+    }
+}
+
+#[test]
+fn escaping_a_mask_wheel_drag_restores_the_grade_without_an_undo_step() {
+    let mut h = mask_panel();
+    h.app.ui.toggle_mask_group("maskGrading");
+    h.step();
+    h.step();
+    let before = mask(&h).grading;
+    let undo = h.app.session.undo.len();
+    let wheel = crate::control::widget_rect(&h.app, "maskGradingWheel").expect("mask wheel");
+    let start = wheel.center();
+    h.events.push(egui::Event::PointerMoved(start));
+    h.step();
+    h.events.push(egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    h.step();
+    for fraction in [0.125, 0.25] {
+        h.events.push(egui::Event::PointerMoved(start + egui::vec2(wheel.width() * fraction, 0.0)));
+        h.step();
+    }
+    assert_ne!(mask(&h).grading, before);
+    assert!(h.app.session.interaction.is_some());
+    assert_eq!(h.request("ui.key", json!({"key": "Escape"}), T)["ok"], true);
+    h.step();
+    assert!(h.app.session.interaction.is_none());
+    assert_eq!(mask(&h).grading, before);
+    assert_eq!(h.app.session.undo.len(), undo);
 }

@@ -141,6 +141,26 @@ fn opaque_eight_bit_exports_are_rgb() {
     }
 }
 
+/// A TIFF export of a Samsung photo comes back as an ordinary image at every compression (PackBits has the number of a
+/// Samsung raw coding), with the caption and copyright its ASCII fields can't hold.
+#[test]
+fn a_tiff_export_of_a_samsung_photo_is_not_a_raw() {
+    let img = test_image();
+    let metadata =
+        Metadata {
+            make: Some("SAMSUNG".into()), caption: Some("é".into()), copyright: Some("© Test".into()), iso: Some(400), ..Default::default()
+        };
+    for compression in [TiffCompression::None, TiffCompression::Lzw, TiffCompression::Deflate, TiffCompression::PackBits] {
+        let options = ExportOptions { format: ExportFormat::Tiff, tiff_compression: compression, ..Default::default() };
+        let bytes = encode_with_metadata(&img, &options, Some(&metadata)).unwrap();
+        let info = crate::files::probe_bytes("a.tif", &bytes).unwrap();
+        assert_eq!((info.kind, info.width, info.height), (lightcraft_catalog::MediaKind::Image, 96, 64), "{compression:?}");
+        assert_eq!(lightcraft_codecs::decode(&bytes, Default::default()).unwrap().to_srgb8().data, img.data, "{compression:?}");
+        let back = lightcraft_meta::extract(&bytes);
+        assert_eq!((&back.make, &back.caption, &back.copyright), (&metadata.make, &metadata.caption, &metadata.copyright), "{compression:?}");
+    }
+}
+
 #[test]
 fn eight_bit_exports_preserve_real_alpha() {
     let mut img = test_image();
@@ -2072,6 +2092,36 @@ fn side_by_side_batches_report_failures_in_order() {
     assert_eq!(written.len(), 1, "only the photo before the failure");
 }
 
+/// Issue #7462: a photo that has gone from the library (an undone import, say) fails on its own, and the rest of the
+/// batch is exported under the names and numbers it would have had.
+#[test]
+fn a_photo_gone_from_the_library_does_not_stop_the_batch() {
+    use lightcraft_catalog::PhotoId;
+    let mut s = crate::Session::with_demo();
+    let mut ids: Vec<_> = s.visible().iter().copied().take(3).collect();
+    let gone = PhotoId(987_654);
+    assert!(s.catalog.photo(gone).is_none());
+    ids.insert(1, gone);
+    let o = ExportOptions::from_json(&json!({"format": "jpeg", "width": 40, "naming": "{seq}"}));
+    for lanes in [1, 3] {
+        let (files, written, _) = lanes_batch(&mut s, &ids, &o, lanes, false, usize::MAX);
+        let files = files.unwrap();
+        assert_eq!((files.len(), files[1]["photo"].as_u64()), (4, Some(gone.0)), "{lanes} lanes: {files:?}");
+        assert!(files[1]["error"].as_str().is_some_and(|e| e.contains("no longer in the library")), "{lanes} lanes: {files:?}");
+        assert!([0, 2, 3].iter().all(|&i| files[i]["path"].is_string()), "{lanes} lanes: {files:?}");
+        let names: Vec<_> = written.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(names, ["out/001.jpg", "out/003.jpg", "out/004.jpg"], "{lanes} lanes");
+    }
+
+    // exported next to the originals, it still says that the photo has gone, not that it has no folder
+    let beside = ExportOptions { destination_mode: DestinationMode::SameAsOriginal, ..o.clone() };
+    let files = lanes_batch(&mut s, &ids, &beside, 1, false, usize::MAX).0.unwrap();
+    assert!(files[1]["error"].as_str().is_some_and(|e| e.contains("no longer in the library")), "{files:?}");
+
+    // with none of them left there is nothing to export
+    assert!(prepare_batch(&mut s, &[gone], &o).is_err());
+}
+
 /// Issue #2976: a file that can carry transparency, exported to a format that keeps it, has its
 /// alpha planes counted; any other export weighs what it did.
 #[test]
@@ -2396,6 +2446,7 @@ fn photos_of_one_batch_with_the_same_name_never_replace_or_skip_each_other() {
         location_removed: None,
         limit_quality: None,
         transparency_warning: None,
+        exposure_warning: None,
     };
     for conflict in [Conflict::Overwrite, Conflict::Skip, Conflict::Unique] {
         let o = ExportOptions { conflict, ..Default::default() };
@@ -2463,6 +2514,7 @@ fn the_conflict_policy_still_applies_to_files_already_on_disk() {
         location_removed: None,
         limit_quality: None,
         transparency_warning: None,
+        exposure_warning: None,
     };
     for (conflict, want) in [(Conflict::Overwrite, Some("out/a.jpg")), (Conflict::Skip, None), (Conflict::Unique, Some("out/a-2.jpg"))] {
         let o = ExportOptions { conflict, ..Default::default() };
@@ -2511,6 +2563,7 @@ fn export_on_disk(blind: bool, before: &[(&str, &[u8])], batch: &[(&str, &[u8])]
             location_removed: None,
             limit_quality: None,
             transparency_warning: None,
+            exposure_warning: None,
         };
         placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), name.to_string(), None, None, &guard, Ok(e)).unwrap();
     }
@@ -2646,6 +2699,7 @@ fn names_keep_both_photos_on_the_real_disk(tag: &str, first: &str, second: &str)
                 location_removed: None,
                 limit_quality: None,
                 transparency_warning: None,
+                exposure_warning: None,
             };
             placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), name.into(), None, None, &guard, Ok(e)).unwrap();
         }
@@ -2778,6 +2832,7 @@ fn late_export_collisions_preserve_the_winner_and_keep_the_group_together() {
                 location_removed: None,
                 limit_quality: None,
                 transparency_warning: None,
+                exposure_warning: None,
             };
             placer.place(lightcraft_catalog::PhotoId(1), "image.jpg".into(), None, None, &guard, Ok(e)).unwrap();
             assert_eq!(std::fs::read(&winner).unwrap(), b"winner");
@@ -2805,6 +2860,7 @@ fn image_with_sidecars(sidecars: Vec<(&'static str, Vec<u8>)>) -> Exported {
         location_removed: None,
         limit_quality: None,
         transparency_warning: None,
+        exposure_warning: None,
     }
 }
 
