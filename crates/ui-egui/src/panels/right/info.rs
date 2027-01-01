@@ -403,12 +403,14 @@ fn camera_card(ui: &mut egui::Ui, p: &lightcraft_catalog::Photo, body: &egui::Fo
         // for a photo in Recently Deleted; first, to be seen without scrolling before emptying
         let deleted =
             p.deleted.then(|| p.deleted_at.as_deref().map_or_else(|| crate::i18n::tr("Not recorded").to_string(), crate::i18n::display_time));
+        // (a photo relinked to a file that can't be read has no known size)
+        let size = (p.file_size > 0).then(|| human_size(p.file_size));
         let rows = [
             ("Date Deleted", deleted),
             ("Camera", m.camera_name()),
             ("Lens", (!m.lens.is_empty()).then(|| m.lens.clone())),
             ("Dimensions", Some(format!("{} × {}", p.width, p.height))),
-            ("File size", Some(format!("{} · {}", human_size(p.file_size), p.format.to_uppercase()))),
+            ("File size", size.map(|size| format!("{size} · {}", p.format.to_uppercase()))),
             ("Focal length", m.focal_mm.map(|f| format!("{f:.1} mm").replace(".0 mm", " mm"))),
             ("Shutter speed", (!m.shutter.is_empty()).then(|| crate::i18n::tr_format!("{} sec", m.shutter))),
             ("Aperture", m.aperture.map(|f| format!("f / {f:.1}").replace(".0", ""))),

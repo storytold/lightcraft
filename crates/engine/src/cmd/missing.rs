@@ -393,7 +393,8 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         // unknown until Reload reads it. (An original without a hash counts as never read, so it keeps its facts.)
         // The same file under another spelling (case, a symlinked folder, `..`) is not a move, as in `at_destination`.
         let moved = !matches!(&ph.source, Source::File { path } if one_file(path, &abs));
-        if moved && ph.copy_of.is_some() && ph.content_hash.is_some() {
+        // (a copy of a raw read from its headers alone has a size, but no hash)
+        if moved && ph.copy_of.is_some() && (ph.content_hash.is_some() || ph.file_size != 0) {
             ops.push(Op::SetContent {
                 id,
                 width: ph.width,
