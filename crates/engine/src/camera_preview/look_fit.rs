@@ -1,21 +1,22 @@
 use super::colour::{PROXY, file_local_look};
 use super::mono::{fit_tone_only_with, monochrome};
-use super::pairs::{Attempt, TONE_FITS, fit_attempt, fit_partial, search_ordered};
+use super::pairs::{Attempt, FitPolicy, TONE_FITS, fit_attempt, fit_partial, fit_partial_narrow, search_ordered, search_where};
 use super::proxy::{CLIP_TOLERANCE, Cr3Framing, LensGeometry, MIN_PREVIEW_FRACTION, extend_tone, proxies, structure_agrees};
-use super::tone::{HighlightCheck, clipped_highlights, highlights};
+use super::tone::FitContext;
 use super::{CameraLook, CameraTone, CameraTransform, HsvTable, Mat3, RawImage, Rgb32f, ToneMap, luminance_2020};
 
 /// The look fitted to the file's camera JPEG, and whether that JPEG is black and white ([`monochrome`]).
 /// `embedded`: the file's embedded lens correction, whose vignetting the render applies ([`look_proxies`]).
-pub(crate) fn fit_preview(
+pub(super) fn fit_preview(
     raw: &RawImage,
     bytes: &[u8],
     transform: &CameraTransform,
     lens: Option<&LensGeometry>,
     embedded: Option<&lightcraft_develop::EmbeddedLens>,
+    policy: FitPolicy,
 ) -> (Option<CameraLook>, bool) {
     let profile = raw.metadata.model.as_deref().and_then(crate::camera_profiles::get);
-    fit_preview_with(raw, bytes, transform, lens, embedded, profile.as_deref())
+    fit_preview_with(raw, bytes, transform, lens, embedded, profile.as_deref(), policy)
 }
 
 /// [`fit_preview`] with the model's camera profile given (`None`: none), so tests don't depend on
@@ -27,14 +28,14 @@ pub(super) fn fit_preview_with(
     lens: Option<&LensGeometry>,
     embedded: Option<&lightcraft_develop::EmbeddedLens>,
     profile: Option<&crate::camera_profiles::CameraProfile>,
+    policy: FitPolicy,
 ) -> (Option<CameraLook>, bool) {
     if !transform.matrix_is_fallback || !file_local_look(raw.format) {
         return (None, false);
     }
     let Some((sensor, reference, clipped, jpeg_space)) = look_proxies(raw, bytes, transform, lens, embedded) else { return (None, false) };
     let black_and_white = monochrome(&reference);
-    // A camera profile pooled from many photos knows colours this photo shows too little of;
-    // try its colour first and fit tone/chroma per photo (picture styles vary).
+    // A camera profile pooled from many photos knows colours this photo shows too little of.
     let colour = profile.and_then(|p| Some((p.matrix().mul(&transform.matrix.inverse()?), p.hue_sat.clone())));
     // Sony's Dynamic Range Optimizer (on by default) brightens the camera JPEG's darker regions,
     // not the raw: keep the colour fitted to the JPEG, take the tone curve without DRO.
@@ -43,17 +44,13 @@ pub(super) fn fit_preview_with(
     let profile_matrix = colour.as_ref().map(|c| c.0);
     // Without a profile, a model with measured spectral matrices gives its partial look their colour (`fit_partial`).
     let measured = if profile.is_none() { measured_colour(raw, transform) } else { None };
-    let fitted = fit_look_with(&sensor, &reference, &clipped, colour.clone(), dro, jpeg_space, measured);
+    let context = FitContext::new(&sensor, &reference, &clipped, jpeg_space, dro, policy);
+    let fitted = fit_look_with(&sensor, &reference, &clipped, colour.clone(), &context, measured);
     let tone_only = |colour| {
         let unclipped = without_clipped(&sensor, &clipped);
-        let bright = HighlightCheck {
-            jpeg_space,
-            pairs: highlights(&sensor, &reference),
-            clipped: clipped_highlights(&sensor, &reference, &clipped),
-            dro,
-            grey: true,
-        };
-        fit_tone_only_with(unclipped.as_ref().unwrap_or(&sensor), &reference, Some(colour), &bright)
+        let bright = FitContext { grey: true, ..context };
+        // a pooled curve is the camera's own: better than a nearly uniform scene's extended one
+        fit_tone_only_with(unclipped.as_ref().unwrap_or(&sensor), &reference, Some(colour), &bright, pooled.is_none())
     };
     let Some(look) = with_profile_colour(fitted, colour, pooled, tone_only) else { return (None, black_and_white) };
     // the camera's own curve past what this photo's JPEG showed
@@ -132,8 +129,14 @@ pub(super) const SENSOR_CLIP: f32 = 0.99;
 /// [`fit_look_with`] for a photo without Sony's DRO.
 #[cfg(test)]
 pub(super) fn fit_look(sensor: &Rgb32f, reference: &Rgb32f, clipped: &[bool], colour: Option<(Mat3, Option<HsvTable>)>) -> Option<CameraLook> {
-    fit_look_with(sensor, reference, clipped, colour, false, None, None)
+    let context = FitContext::new(sensor, reference, clipped, None, false, FitPolicy::StandardPhoto);
+    fit_look_with(sensor, reference, clipped, colour, &context, None)
 }
+
+/// The colour of an average camera, in the space of the sensor proxy (the generic colour of a raw without matrices): the
+/// mean matrix of the 13 bundled camera profiles, which are alike across Canon, Fujifilm, Nikon and Sony. 36 Nikon photos
+/// that measure their colour well have about the same mean.
+pub(super) const TYPICAL_COLOUR: Mat3 = Mat3([[1.938, -0.942, 0.004], [-0.236, 1.36, -0.124], [0.022, -1.104, 2.082]]);
 
 /// The photo's look, refitted without the proxy pixels whose sensor values are clipped.
 ///
@@ -154,37 +157,71 @@ pub(super) fn fit_look(sensor: &Rgb32f, reference: &Rgb32f, clipped: &[bool], co
 /// without the clipped pixels finds it, and otherwise the [`fit_partial`] look when that is clearly
 /// closer to the camera JPEG than the neutral fallback: in the `measured` colour when the model has
 /// one and that passes, else in the generic colour, so a measured colour never costs a photo its look.
+/// An infrared photo tries the full and partial per-photo fits before using the pooled profile.
+///
+/// A look whose own matrix ends up losing a colour or turning it into another ([`FitPolicy::keeps_colours`]) isn't used:
+/// the attempts are searched again for one that doesn't, without the clipped pixels. This looks at the result, not at the
+/// first search: clipped pixels alone can make a colour seem lost there, which the refit puts right. When no attempt is
+/// left, the partial look takes the [`TYPICAL_COLOUR`] unless the model has a measured one: the generic colour is much
+/// paler than any camera's. A refused photo of a model without a profile (`colour`) never ends up with no look: when the
+/// unclipped pixels give no partial look, the one on all pixels is used if it is in that colour (never in a matrix of the
+/// photo's own, which the clipped pixels would teach), and else the refused look's tone curve in that colour. With a
+/// profile and no partial look, the caller has the profile's colour to go on with ([`with_profile_colour`]).
+///
+/// Without a profile's colour, a nearly uniform scene gets a last attempt ([`fit_partial_narrow`], issue #7557).
 pub(super) fn fit_look_with(
     sensor: &Rgb32f,
     reference: &Rgb32f,
     clipped: &[bool],
     colour: Option<(Mat3, Option<HsvTable>)>,
-    dro: bool,
-    jpeg_space: Option<lightcraft_codecs::NamedSpace>,
+    context: &FitContext,
     measured: Option<Mat3>,
 ) -> Option<CameraLook> {
     let unclipped = without_clipped(sensor, clipped);
-    // from the proxies as they are: the retries' filters (clipped pixels, edges) don't remove them
-    let bright = HighlightCheck {
-        jpeg_space,
-        pairs: highlights(sensor, reference),
-        clipped: clipped_highlights(sensor, reference, clipped),
-        dro,
-        grey: false,
+    let profiled = colour.is_some();
+    // the tone curve of a refused look
+    let refused = std::cell::Cell::new(None::<CameraTone>);
+    let first = |colour: Option<(Mat3, Option<HsvTable>)>| {
+        let Some((look, attempt)) = search_ordered(sensor, reference, colour.clone(), TONE_FITS, context) else {
+            return unclipped.as_ref().and_then(|u| search_ordered(u, reference, colour, TONE_FITS, context)).map(|(look, _)| look);
+        };
+        let Some(unclipped) = &unclipped else { return Some(look) };
+        let refit = fit_attempt(unclipped, reference, &colour, attempt, context);
+        if refit.is_none() && lightcraft_pipeline::profiling() {
+            eprintln!("[profile] camera look: no fit without the clipped pixels on the accepted attempt, keeping the fit on all pixels");
+        }
+        Some(refit.unwrap_or(look))
     };
-    let Some((look, attempt)) = search_ordered(sensor, reference, colour.clone(), TONE_FITS, &bright) else {
-        return unclipped
-            .as_ref()
-            .and_then(|u| search_ordered(u, reference, colour, TONE_FITS, &bright))
-            .map(|(look, _)| look)
-            .or_else(|| fit_partial(unclipped.as_ref().unwrap_or(sensor), reference, &bright, measured));
+    let full = |colour: Option<(Mat3, Option<HsvTable>)>| {
+        let given = colour.as_ref().map(|(matrix, _)| *matrix);
+        let keeps = |look: &CameraLook| given == Some(look.matrix) || context.policy.keeps_colours(&look.matrix);
+        let look = first(colour.clone())?;
+        if keeps(&look) {
+            return Some(look);
+        }
+        refused.set(Some(look.tone));
+        let sensor = unclipped.as_ref().unwrap_or(sensor);
+        search_where(sensor, reference, colour, TONE_FITS, context, keeps).map(|(look, _)| look)
     };
-    let Some(unclipped) = unclipped else { return Some(look) };
-    let refit = fit_attempt(&unclipped, reference, &colour, attempt, &bright);
-    if refit.is_none() && lightcraft_pipeline::profiling() {
-        eprintln!("[profile] camera look: no fit without the clipped pixels on the accepted attempt, keeping the fit on all pixels");
+    let partial = || {
+        let tone = refused.get();
+        let colour = measured.or_else(|| tone.map(|_| TYPICAL_COLOUR));
+        let fit = |pixels: &Rgb32f| fit_partial(pixels, reference, context, colour);
+        let look = fit(unclipped.as_ref().unwrap_or(sensor));
+        let (Some(tone), Some(colour), false) = (tone, colour, profiled) else { return look };
+        look.or_else(|| unclipped.as_ref().and_then(|_| fit(sensor)).filter(|look| look.matrix == colour)).or_else(|| {
+            // without its chroma curve, which was fitted to the refused matrix
+            Some(CameraLook { matrix: colour, tone: CameraTone::new(*tone.knots())?, hue_sat: None })
+        })
+    };
+    if context.policy == FitPolicy::InfraredPhoto && colour.is_some() {
+        full(None).or_else(partial).or_else(|| full(colour))
+    } else {
+        // the narrow attempt has its own colour, which must not replace a profile's
+        let own_colour = colour.is_none();
+        let narrow = || own_colour.then(|| fit_partial_narrow(unclipped.as_ref().unwrap_or(sensor), reference, context, measured)).flatten();
+        full(colour).or_else(partial).or_else(narrow)
     }
-    Some(refit.unwrap_or(look))
 }
 
 /// `sensor` with its clipped pixels set to NaN (left out of every training pair), or `None` when
@@ -324,13 +361,7 @@ pub(super) fn fit_dng_tone(
     let unclipped = without_clipped(&sensor, &clipped);
     let fit_on = unclipped.as_ref().unwrap_or(&sensor);
     let colour = Some((Mat3::IDENTITY, None));
-    let bright = HighlightCheck {
-        jpeg_space,
-        pairs: highlights(&sensor, &reference),
-        clipped: clipped_highlights(&sensor, &reference, &clipped),
-        dro: false,
-        grey: false,
-    };
+    let bright = FitContext::new(&sensor, &reference, &clipped, jpeg_space, false, FitPolicy::StandardPhoto);
     let look = TONE_FITS.iter().find_map(|&tone| {
         [false, true].into_iter().find_map(|away_from_edges| {
             fit_attempt(fit_on, &reference, &colour, Attempt { tone, profile: true, away_from_edges, dark: true }, &bright)

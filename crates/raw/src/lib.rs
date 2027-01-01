@@ -49,11 +49,13 @@ pub use craft_raw::sparse;
 pub mod spectral;
 mod wb_estimate;
 
+pub use convert::{dng_lacks_analog_balance, is_supported_downsized_sony_arw};
 pub use craft_raw::{
     BlackLevel, Cfa, MAX_SAMPLES, PREVIEW_PREFIX, PreviewColorSpace, PreviewRange, RawData, RawError, RawFormat, Rect, Result, SemanticMask,
     bounded_preview, embedded_preview, embedded_preview_color_space, embedded_preview_covering, embedded_preview_dynamic_range_optimized,
-    embedded_preview_from_range, ljpeg, probe, semantic_masks, stretched_height,
+    embedded_preview_from_range, ljpeg, semantic_masks, stretched_height,
 };
+pub use craft_tiff::TiffError;
 pub use demosaic::{Method, demosaic};
 pub use dngwrite::{DngCompression, DngWriteOptions, write_dng, write_dng_with_size, write_rendered_dng};
 pub use hotpixel::HOT_PIXEL_MAX_SHARE;
@@ -71,6 +73,16 @@ pub const ORF_DECODER_VERSION: &str = "orf-shared-sensor-v1";
 use lightcraft_color::Xy;
 use serde::{Deserialize, Serialize};
 
+/// Whether a preview in a DNG names the application that made it (`PreviewApplicationName`, DNG 1.2). A raw
+/// converter writes it beside the previews it renders; a camera's own JPEG comes without it. `false` for a file
+/// that doesn't parse as TIFF.
+pub fn dng_preview_names_application(bytes: &[u8]) -> bool {
+    const PREVIEW_APPLICATION_NAME: u16 = 50966;
+    craft_tiff::Tiff::parse(bytes).is_ok_and(|tiff| {
+        tiff.all_ifds().into_iter().any(|ifd| ifd.get(PREVIEW_APPLICATION_NAME).and_then(|e| e.value.as_str()).is_some_and(|name| !name.is_empty()))
+    })
+}
+
 /// Checked product of input-derived dimensions, in u64 so it cannot wrap
 /// on either 32-bit (wasm32) or 64-bit targets. The arguments are u64 too, so callers can feed
 /// unchecked products of header values (row bytes, sample counts) without truncating on 32-bit.
@@ -78,6 +90,32 @@ use serde::{Deserialize, Serialize};
 /// Returns `None` on overflow, zero, or when the product exceeds [`MAX_SAMPLES`].
 pub(crate) fn checked_pixel_count(width: u64, height: u64) -> Option<u64> {
     width.checked_mul(height).filter(|&n| n > 0 && n <= MAX_SAMPLES as u64)
+}
+
+/// Recognise a raw file from its first bytes / TIFF structure (`craft_raw::probe`), except that a Samsung photo saved
+/// as a PackBits TIFF is an ordinary image. PackBits is compression 32773, which the NX1 and NX500 also use for their
+/// raw image, but there the image carries a CFA pattern.
+pub fn probe(bytes: &[u8]) -> Option<RawFormat> {
+    craft_raw::probe(bytes).filter(|f| *f != RawFormat::Srw || !is_packbits_image(bytes))
+}
+
+/// Whether PackBits is all that makes this TIFF look like a Samsung raw: every directory of it could be read, and none
+/// is marked as sensor data (the marks `craft_raw::probe` goes by). A file cut short, such as the first part that a
+/// quick look reads, may hold its sensor data further on.
+fn is_packbits_image(bytes: &[u8]) -> bool {
+    use craft_tiff::tags as t;
+    const SONY_TONE_CURVE: u16 = 0x7010;
+    let opts = craft_tiff::ParseOptions { max_ifds: 256, ..Default::default() };
+    craft_tiff::Tiff::parse_with_status(bytes, &opts).is_ok_and(|(tiff, complete)| {
+        complete
+            && !tiff.all_ifds().iter().any(|i| {
+                i.u16(t::COMPRESSION).is_some_and(|c| matches!(c, 99 | 32767 | 32769..=32772 | 34713 | 65535))
+                    || i.u16(t::PHOTOMETRIC) == Some(t::photometric::CFA)
+                    || i.contains(SONY_TONE_CURVE)
+                    || i.contains(t::CFA_REPEAT_PATTERN_DIM)
+                    || i.contains(t::CFA_PATTERN_EP)
+            })
+    })
 }
 
 /// Whether [`decode`] reads this container (possibly not every compression inside it): `craft-raw`'s makers and
@@ -112,8 +150,9 @@ pub fn decode_reduced(bytes: &[u8], min_long: usize) -> Result<Option<RawImage>>
 /// Everything [`decode`] learns about a raw file except its samples: geometry, orientation, CFA,
 /// colour data, as-shot white balance, opcode lists (embedded lens corrections), metadata — read
 /// from the headers without decompressing the pixel data, for imports. Equal to
-/// [`RawImage::info`] of the decoded image. Black and white levels are not included (some formats
-/// measure them from the samples).
+/// [`RawImage::info`] of the decoded image, except for the `baseline_exposure` of a CR3: a full
+/// decode adds any white headroom it measures in the samples. Black and white levels are not
+/// included (some formats measure them from the samples).
 ///
 /// A few formats derive part of this from the samples themselves (Nikon NEF: optically masked trailing columns;
 /// Olympus ORF: the bit depth of 16-bit files, and the CFA phase of files without an Exif `CFAPattern`; Pentax PEF
@@ -192,6 +231,8 @@ pub struct ColorData {
     pub forward_matrix: [Option<Mat3>; 2],
     /// `CameraCalibration1/2`.
     pub camera_calibration: [Option<Mat3>; 2],
+    /// `AnalogBalance`: gains already applied to the samples, including the baked-in, green-normalised white balance
+    /// of downsized lossless Sony ILCE-7M4, ILCE-7RM5 and ILCE-7CM2 ARWs. Those files have unit `wb_multipliers`.
     pub analog_balance: Option<[f64; 3]>,
     pub as_shot_neutral: Option<[f64; 3]>,
     pub as_shot_white_xy: Option<Xy>,
@@ -213,13 +254,9 @@ pub struct ColorData {
     /// matrices a Kelvin scale ([`kelvin_presets`]). Not a DNG tag: nothing else reads it.
     #[serde(default)]
     pub kelvin_presets: Option<kelvin_presets::KelvinPresets>,
-    /// The as-shot multipliers (green = 1) the samples were already balanced with: Sony's downsized lossless (M / S)
-    /// ARWs store white-balanced linear YCbCr, so their `wb_multipliers` are unit and render as delivered. A white
-    /// balance scale reads As Shot from these instead. Not a DNG tag.
-    ///
-    /// Preparatory (issue #4078): nothing sets this for a decoded file yet. The RAW converter (`convert::color`)
-    /// passes `None` until LightCraft's `craft-raw` pin includes craft-libs#1413 and a follow-up maps its value, so
-    /// real M / S files still read As Shot from their unit multipliers.
+    /// Optional recorded as-shot multipliers for already balanced samples in the application data model. The RAW
+    /// converter represents supported Sony downsized lossless ARWs using [`Self::analog_balance`].
+    /// For the RX1RM3, only the gains already applied to the samples belong there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub balanced_with: Option<[f32; 3]>,
 }
@@ -266,7 +303,8 @@ pub struct RawImage {
 pub use craft_develop::sensor::Normalized;
 
 impl RawImage {
-    /// The description without the samples (what [`probe_info`] returns for the same file).
+    /// The description without the samples (what [`probe_info`] returns for the same file, except
+    /// for the `baseline_exposure` of a CR3).
     pub fn info(&self) -> RawInfo {
         RawInfo {
             format: self.format,

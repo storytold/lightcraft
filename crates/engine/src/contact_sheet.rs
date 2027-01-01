@@ -64,6 +64,7 @@ struct Layout {
 pub struct Prepared {
     options: Options,
     items: Vec<(String, RenderJob)>,
+    pub history: Vec<crate::export::HistoryExport>,
 }
 
 pub struct Document {
@@ -83,7 +84,7 @@ pub fn prepare(session: &mut Session, p: &Value) -> Result<Prepared, String> {
     if p.get("id").is_some_and(|v| v.as_u64().is_none()) {
         return Err("id must be a photo id".into());
     }
-    let ids = session.targets(p).map_err(|e| e.to_string())?;
+    let ids = session.targets_in_shown_order(p).map_err(|e| e.to_string())?;
     if ids.is_empty() || ids.len() > 1000 {
         return Err("select between 1 and 1000 photos".into());
     }
@@ -91,13 +92,17 @@ pub fn prepare(session: &mut Session, p: &Value) -> Result<Prepared, String> {
     if ids.len().div_ceil(options.columns * options.rows) > 100 {
         return Err("contact sheets are limited to 100 pages; increase the grid size or select fewer photos".into());
     }
-    let mut items = Vec::with_capacity(ids.len());
-    for id in ids {
-        let name = session.catalog.photo(id).ok_or("no such photo")?.file_name.clone();
-        let job = session.export_job(id, l.cell_w - 16, l.cell_h - 48, OutputSpace::Srgb, OutputDepth::U8)?;
-        items.push((name, job));
-    }
-    Ok(Prepared { options, items })
+    let (items, history) = session.prepare_settled(&ids, |session| {
+        let mut items = Vec::with_capacity(ids.len());
+        let history = ids.iter().filter_map(|&id| session.prepare_history_export(id)).collect();
+        for &id in &ids {
+            let name = session.catalog.photo(id).ok_or("no such photo")?.file_name.clone();
+            let job = session.export_job(id, l.cell_w - 16, l.cell_h - 48, OutputSpace::Srgb, OutputDepth::U8)?;
+            items.push((name, job));
+        }
+        Ok((items, history))
+    })?;
+    Ok(Prepared { options, items, history })
 }
 
 impl Prepared {

@@ -2,7 +2,7 @@ use super::layers::cmd_layers;
 use super::raw_samples::RAW_SAMPLES;
 use super::wasm::{cmd_wasm, cmd_wasm_for};
 use super::{
-    Command, PathBuf, USAGE, assets, cargo, ci_affected, ci_lock, ci_prebuilt, ci_quick, ci_report, metadata, parity, root, roots, run, shard, test,
+    Command, USAGE, assets, cargo, ci_affected, ci_lock, ci_prebuilt, ci_quick, ci_report, metadata, parity, root, roots, run, shard, test,
     use_ci_caps,
 };
 
@@ -120,7 +120,7 @@ const TRANSLATION_GAPS_TEST: &str = "i18n::tests::translation_gaps_report";
 /// Print the translation gaps report into the log: [`TRANSLATION_GAPS_TEST`] of lightcraft-ui-egui,
 /// run from the test binary the test step built (found with `--no-run` and the step's own
 /// arguments, so nothing rebuilds). A report that can't run is a note, never a failed step.
-fn translation_gaps() {
+fn translation_gaps(root: &std::path::Path) {
     eprintln!("\n=== ci: translation gaps ===");
     let mut c = cargo();
     c.args(["test", "--no-run", "--message-format=json"]).args(with_test_targets(&["--workspace"]));
@@ -134,14 +134,17 @@ fn translation_gaps() {
                     && m["profile"]["test"] == true
                     && m["target"]["kind"].as_array().is_some_and(|kinds| kinds.iter().any(|kind| kind == "lib"))
             })
-            .and_then(|m| m["executable"].as_str().map(PathBuf::from))
+            .and_then(|m| {
+                Some(test::Binary {
+                    key: "lightcraft-ui-egui/lib/lightcraft_ui_egui".to_owned(),
+                    package: "lightcraft-ui-egui".to_owned(),
+                    manifest: m["manifest_path"].as_str()?.to_owned(),
+                    exe: m["executable"].as_str()?.to_owned(),
+                })
+            })
             .ok_or_else(|| format!("no lightcraft-ui-egui test binary in the build (cargo exited with {})", out.status))
     });
-    let ran = binary.and_then(|binary| {
-        let mut c = Command::new(&binary);
-        c.args(["--exact", TRANSLATION_GAPS_TEST, "--nocapture", "--quiet"]);
-        run(c, &format!("{} --exact {TRANSLATION_GAPS_TEST} --nocapture --quiet", binary.display()))
-    });
+    let ran = binary.and_then(|binary| test::run_binary(root, &binary, &["--exact", TRANSLATION_GAPS_TEST, "--nocapture", "--quiet"], None));
     if let Err(e) = ran {
         eprintln!("note: the translation gaps report did not run: {e}");
     }
@@ -366,15 +369,20 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
                 for (backend, adapter) in backends {
                     let step = format!("gpu-{backend}");
                     let (mut c, what) = tests(&with_test_targets(&["-p", "lightcraft-gpu", "--features", "denoise,sam"]));
-                    c.env("LIGHTCRAFT_GPU_BACKEND", &backend).env(ci_report::SKIP_LOG_ENV, ci_report::skip_log(&root, &step));
+                    // a new log of this invocation's own: no earlier or concurrent run's skips decide this one
+                    let log = ci_report::run_skip_log(&root, &step);
+                    c.env("LIGHTCRAFT_GPU_BACKEND", &backend);
+                    match &log {
+                        Ok(log) => c.env(ci_report::SKIP_LOG_ENV, log),
+                        Err(_) => c.env_remove(ci_report::SKIP_LOG_ENV),
+                    };
                     let t = std::time::Instant::now();
                     let ok = run(c, &format!("LIGHTCRAFT_GPU_BACKEND={backend} {what}")).is_ok();
-                    hardware_runs.borrow_mut().push(serde_json::json!({
-                        "backend": backend,
-                        "adapter": adapter,
-                        "status": if ok { "ok" } else { "fail" },
-                        "seconds": t.elapsed().as_secs_f64(),
-                    }));
+                    // tests that didn't get the device skip and pass: the run's own skips decide `ok` (#4451)
+                    let skips = log.and_then(|log| ci_report::finish_run_skip_log(&root, &step, &log));
+                    let entry =
+                        ci_report::hardware_entry(&backend, &adapter, ok, skips.as_deref().map_err(String::as_str), &root, t.elapsed().as_secs_f64());
+                    hardware_runs.borrow_mut().push(entry);
                     if !ok {
                         failed.push(backend);
                     }
@@ -418,7 +426,7 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
         if *name == "test" && workspace_extras {
             // right after the workspace tests, before parity and wasm build other feature sets
             probe();
-            translation_gaps();
+            translation_gaps(&root);
         }
         if let Err(e) = r {
             failure = Some((*name, e));

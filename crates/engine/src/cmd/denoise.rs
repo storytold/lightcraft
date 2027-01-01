@@ -416,15 +416,30 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Identify the model and its terms without extracting or executing it.
 fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
-    const C: &str = "denoise.models.inspect";
-    let path = str_param(p, "path").ok_or_else(|| bad(C, "missing `path`"))?;
-    let source = identify(Path::new(path), C)?;
-    let dir = models_dir(s, C)?;
-    Ok(json!({
-        "kind": "model", "domain": "denoise", "path": path, "fileName": source.file_name,
-        "sizeBytes": source.size_bytes, "ignoredManifest": source.ignored_manifest, "alreadyInstalled": dir.join(&source.manifest.id).join("model.onnx").is_file(),
-        "model": source.manifest, "catalogIdentity": source.catalog_identity,
-    }))
+    let path = str_param(p, "path").ok_or_else(|| bad("denoise.models.inspect", "missing `path`"))?;
+    s.denoise_inspect_job(path.to_string())()
+}
+
+impl Session {
+    /// Whether installing model `id` would be refused because its folder already holds a model file (the installer's own check).
+    pub fn denoise_model_present(&self, id: &str) -> bool {
+        models_dir(self, "denoise.models.inspect").is_ok_and(|d| d.join(id).join("model.onnx").exists())
+    }
+
+    /// `denoise.models.inspect` for the file at `path`, to run on any thread: it may hash the whole file (up to 2 GiB).
+    pub fn denoise_inspect_job(&self, path: String) -> impl FnOnce() -> Result<Value> + Send + use<> {
+        const C: &str = "denoise.models.inspect";
+        let dir = models_dir(self, C);
+        move || {
+            let source = identify(Path::new(&path), C)?;
+            let dir = dir?;
+            Ok(json!({
+                "kind": "model", "domain": "denoise", "path": path, "fileName": source.file_name,
+                "sizeBytes": source.size_bytes, "ignoredManifest": source.ignored_manifest, "alreadyInstalled": dir.join(&source.manifest.id).join("model.onnx").is_file(),
+                "model": source.manifest, "catalogIdentity": source.catalog_identity,
+            }))
+        }
+    }
 }
 
 /// What an error says, without the command it came from (for a line shown to the user).

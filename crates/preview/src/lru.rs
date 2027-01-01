@@ -86,6 +86,10 @@ impl<K: Eq + Hash + Clone, V> Lru<K, V> {
         Some(v)
     }
 
+    pub fn keys(&self) -> impl Iterator<Item = &K> {
+        self.map.keys()
+    }
+
     pub fn retain(&mut self, mut f: impl FnMut(&K) -> bool) {
         let drop: Vec<K> = self.map.keys().filter(|k| !f(k)).cloned().collect();
         for k in drop {

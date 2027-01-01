@@ -332,7 +332,7 @@ pub(crate) fn follow(app: &mut LightcraftApp, from: &str, to: &str) {
 /// The pointer is on the part of `rect` that is shown: inside it and inside the panel's visible
 /// (scrolled) area, so a drop never lands on a row or title hidden under the top bar.
 fn shown_under(ui: &egui::Ui, rect: Rect, pointer: Option<egui::Pos2>) -> bool {
-    crate::docking::drop_target(ui, rect, pointer)
+    crate::docking::panel_drop_target(ui, rect, pointer)
 }
 
 /// What the dragged keyword's label says this frame instead of its name (a row refusing it sets it).
@@ -477,15 +477,19 @@ fn row(app: &mut LightcraftApp, ui: &mut egui::Ui, r: &Row, place: SetPosition, 
     let state = ticks.tick(r.path);
     let inside = ticks.inside(r.path);
     let boxr = Rect::from_center_size(pos2(x + 22.0, cy), vec2(13.0, 13.0));
-    let on = !selection.is_empty();
-    // The actual SDK tick owns CLICK|DRAG|FOCUS when enabled, so moving a press
-    // on it cannot become a drag on the row underneath. No photo selection: no stop.
+    // Count each existing selected photo once, including when the selection still names a
+    // photo taken away by undo.
+    let reached = ticks.photos();
+    let action = tick_action(state, r.path, reached);
+    let on = reached > 0;
+    // The SDK tick owns clicks, drags and focus when enabled, so moving a press
+    // on it cannot become a drag on the row underneath.
     let tb = controls::show(
         ui,
         &format!("keywordCheck:{}", r.path),
         boxr.expand(3.0),
         Face::Check { state, inside: !inside.is_empty(), on },
-        format!("{} {}", crate::i18n::tr("Keyword"), visible_path),
+        action.clone().unwrap_or_else(|| format!("{} {}", crate::i18n::tr("Keyword"), visible_path)),
         on,
     );
     note(&tb);
@@ -493,23 +497,21 @@ fn row(app: &mut LightcraftApp, ui: &mut egui::Ui, r: &Row, place: SetPosition, 
         let dot = Rect::from_center_size(boxr.center(), vec2(5.0, 5.0));
         crate::widgets::register_geometry(ui.ctx(), format!("keywordInside:{}", r.path), dot);
     }
-    // Keep published visual geometry separate from the larger real tick hit area.
-    // register_response uses the visual rect for automation and the actual owner's hit.
-    // (with nothing selected it does nothing, and says nothing)
-    let tb = if on {
-        let does = crate::i18n::tr(match state {
-            Tick::All => "Remove from Selected Photos",
-            _ => "Add to Selected Photos",
-        });
-        // what is inside comes first: it is what the box shows
-        match inside_said(inside) {
-            Some(said) => tb.on_hover_text(format!("{said}\n{does}")),
-            None => tb.on_hover_text(does),
+    let clicked = tb.clicked();
+    match action {
+        Some(action) => {
+            // What is inside comes first: it is what the box shows.
+            let tip = match inside_said(inside) {
+                Some(said) => format!("{said}\n{action}"),
+                None => action,
+            };
+            tb.response.on_hover_text(tip);
         }
-    } else {
-        tb
-    };
-    if tb.clicked() {
+        None => {
+            tb.response.on_disabled_hover_text(crate::i18n::tr("Select photos to tick"));
+        }
+    }
+    if clicked {
         let key = if state == Tick::All { "removeKeywords" } else { "addKeywords" };
         let _ = app.run("photo.setMeta", json!({key: [r.path]}));
     }
@@ -590,6 +592,17 @@ fn inside_said(inside: &[String]) -> Option<String> {
     let more = inside.len().saturating_sub(INSIDE_NAMED);
     let names = if more > 0 { format!("{named} {}", crate::i18n::tr_format!("+{n} more", n = more)) } else { named };
     (!inside.is_empty()).then(|| crate::i18n::tr_format!("Inside: {names}", names = names))
+}
+
+/// What the tick box does when clicked, as one sentence: it gives the keyword to the selected
+/// photos or, when all of them have it, takes it away. Nothing selected: the box does nothing.
+fn tick_action(state: Tick, path: &str, selected: usize) -> Option<String> {
+    let shown = hover_path(path);
+    match (selected, state) {
+        (0, _) => None,
+        (n, Tick::All) => Some(crate::i18n::tr_format!("Take {path} off the selected photos ({n})", path = shown, n = n)),
+        (n, _) => Some(crate::i18n::tr_format!("Add {path} to the selected photos ({n})", path = shown, n = n)),
+    }
 }
 
 /// A row while a keyword or photos are dragged: outlined under the pointer when the drop would
@@ -1001,6 +1014,11 @@ impl Ticks {
     /// keywords below it, at any depth. Empty for a keyword with nothing applied inside.
     pub(crate) fn inside(&self, path: &str) -> &[String] {
         self.inside.get(&lightcraft_catalog::keywords::clean(path).to_lowercase()).map_or(&[], Vec::as_slice)
+    }
+
+    /// How many photos the selection reaches: each once, those the library has.
+    fn photos(&self) -> usize {
+        self.photos
     }
 
     /// The tick box of `path`: a photo counts when it has the keyword itself (any case); one with

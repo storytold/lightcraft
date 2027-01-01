@@ -89,7 +89,7 @@ fn slideshow_controls_confirm_keeps_webm_picker_and_cancel_semantics() {
     h.app.services.picker = Some(Box::new(move |request| {
         seen.lock().unwrap().push(request);
         let (tx, rx) = std::sync::mpsc::channel();
-        tx.send(Vec::new()).unwrap(); // The user cancels the real save picker.
+        tx.send(Ok(Vec::new())).unwrap(); // The user cancels the real save picker.
         Ok(rx)
     }));
     click(&mut h, "button:slideshowExportContainer-1");

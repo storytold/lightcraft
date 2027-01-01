@@ -6,13 +6,15 @@ use super::prefs::display_profile_dir;
 use super::win_screen_profile;
 use super::{Launch, LibraryProblem, Services, Session, appearance, editors};
 #[cfg(target_os = "macos")]
-use super::{reduce_motion, screen_profile};
+use super::{keep_awake, reduce_motion, screen_profile};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use lightcraft_ui_egui::ScreenProfile;
 
 /// The platform services; `cc` is the window the file dialogs belong to (its `egui_ctx` repaints
 /// when a dialog closes), and `log_file` is for Help ▸ Open Log Folder.
 pub(crate) fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::path::Path>) -> Services {
     let ctx = cc.egui_ctx.clone();
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
     super::platform::set_dialog_parent(cc);
     Services {
         local_places: None,
@@ -38,14 +40,12 @@ pub(crate) fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::
                         d = d.set_file_name(n);
                     }
                     let s = |p: std::path::PathBuf| p.to_string_lossy().to_string();
-                    let paths: Vec<String> = match req.kind {
-                        PickKind::Files => d.pick_files().unwrap_or_default().into_iter().map(s).collect(),
-                        PickKind::File => d.pick_file().map(s).into_iter().collect(),
-                        PickKind::Folder => d.pick_folder().map(s).into_iter().collect(),
-                        PickKind::Save => d.save_file().map(s).into_iter().collect(),
+                    let paths = match req.kind {
+                        PickKind::Save => Ok(d.save_file().into_iter().collect()),
+                        kind => d.open(kind),
                     };
                     // the app may have quit meanwhile: nobody to tell
-                    let _ = tx.send(paths);
+                    let _ = tx.send(paths.map(|paths: Vec<std::path::PathBuf>| paths.into_iter().map(s).collect()));
                     repaint.request_repaint();
                 })
                 .map_err(|e| format!("could not start the file dialog: {e}"))?;
@@ -149,7 +149,7 @@ pub(crate) fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::
         })),
         // macOS doesn't colour-manage the window: previews follow the screen's profile (#787)
         #[cfg(target_os = "macos")]
-        screen_profile: Some(Box::new(screen_profile::icc)),
+        screen_profile: Some(ScreenProfile::Poll(Box::new(|| screen_profile::icc().map(std::sync::Arc::new)))),
         // Follow System Settings ▸ Accessibility ▸ Display ▸ Reduce motion until the user chooses
         #[cfg(target_os = "macos")]
         system_reduce_motion: Some(Box::new(reduce_motion::system)),
@@ -157,7 +157,7 @@ pub(crate) fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::
         system_reduce_motion: None,
         // Linux: the profile the desktop assigns in colord, read off the UI thread
         #[cfg(target_os = "linux")]
-        screen_profile: Some(colord::service()),
+        screen_profile: Some(ScreenProfile::Watch(colord::service(cc.egui_ctx.clone()))),
         // Windows: the profile it uses for the window's monitor, unless it colour-manages the
         // desktop itself (HDR, Auto Color Management)
         #[cfg(windows)]
@@ -257,6 +257,7 @@ pub(crate) fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::
                 .map(|p| p.to_string_lossy().to_string())
         })),
         // atomic (temp file + sync + rename): a failed write never leaves a truncated file
+        publish_new: lightcraft_engine::export::Disk::native().publish_new,
         write_shared: Some(std::sync::Arc::new(lightcraft_engine::export::write_file)),
         write: Some(Box::new(lightcraft_engine::export::write_file)),
         write_new: Some(Box::new(lightcraft_engine::export::write_file_new)),
@@ -274,6 +275,17 @@ pub(crate) fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::
 /// (`<config>/slideshow-templates`) are kept in. With [`Launch::Ask`] no library is opened yet:
 /// the window lists the recent ones.
 pub(crate) fn open_session(in_memory: bool, launch: &Launch, seed_demo: bool) -> (Session, Option<LibraryProblem>) {
+    open_session_with_servers(in_memory, launch, seed_demo, None)
+}
+
+/// [`open_session`], reading the Photo Servers from `immich_store` instead of the per-user settings file when it is given
+/// (tests, so they never read the real file).
+pub(crate) fn open_session_with_servers(
+    in_memory: bool,
+    launch: &Launch,
+    seed_demo: bool,
+    immich_store: Option<std::path::PathBuf>,
+) -> (Session, Option<LibraryProblem>) {
     let (mut s, problem) = match launch {
         Launch::Ask => (Session::new().with_fs().with_default_denoise_models().with_default_map_cache().with_system_clock(), None),
         Launch::Open { dir, remembered, .. } => open_library_session(in_memory, dir.clone(), *remembered, seed_demo),
@@ -286,6 +298,12 @@ pub(crate) fn open_session(in_memory: bool, launch: &Launch, seed_demo: bool) ->
     s.slide_templates_dir = lightcraft_engine::config::config_dir().map(|d| d.join(lightcraft_engine::slide_template::DIR_NAME));
     // Control requests are answered on the UI thread: Add to Apple Photos must not wait there
     s.apple_photos_background = true;
+    // The Photo Servers are per-user settings, not the library's: a session that opens no library (the launch that asks,
+    // `--memory`, a library that failed to open) lists and offers them as well. Opening a library loads them too.
+    if immich_store.is_some() {
+        s.immich_store = immich_store;
+    }
+    s.load_immich();
     (s, problem)
 }
 

@@ -8,7 +8,8 @@
 //! and a full-size export all convert with the same numbers.
 
 use lightcraft_color::{Mat3, REC2020, SRGB};
-use lightcraft_develop::{DevelopSettings, Negative, NegativeMeasurement};
+use lightcraft_develop::{DevelopSettings, Negative, NegativeMeasurement, Process};
+use lightcraft_film::rows::LANES;
 use lightcraft_film::{Analysis, Converter, Encoding, Look, Measurement, Params, Preset, Sliders, Tables, Tone, WbPreset};
 use lightcraft_raster::{Rgb32f, par_rows};
 
@@ -39,6 +40,25 @@ pub fn enabled(s: &DevelopSettings) -> bool {
     s.negative.enabled && s.section_enabled("negative")
 }
 
+/// The first process that converts for the edits that follow: the positive keeps its tones above white as linear
+/// values above 1, the Dynamic Range is automatic until one is set, and
+/// the Standard preset's tone profile is [`Tone::Film`].
+const CARRIED_FROM: Process = Process::OPEN_NEGATIVE;
+
+/// Whether the conversion of `s` keeps the tones above white for the later stages ([`CARRIED_FROM`]).
+pub fn carried(s: &DevelopSettings) -> bool {
+    enabled(s) && carries(s)
+}
+
+fn carries(s: &DevelopSettings) -> bool {
+    s.process.process() >= CARRIED_FROM
+}
+
+/// What the positive of a scan depends on in `s`, for cache keys: `None` while it converts no negative.
+pub fn cache_key(s: &DevelopSettings) -> Option<String> {
+    enabled(s).then(|| format!("{:?} {}", s.negative, carried(s)))
+}
+
 /// The film preset `n` names (Standard for a name no preset has).
 pub fn preset_of(n: &Negative) -> &'static Preset {
     Preset::parse(&n.preset).unwrap_or_else(Preset::default_preset)
@@ -46,8 +66,14 @@ pub fn preset_of(n: &Negative) -> &'static Preset {
 
 /// The conversion parameters and levels of `n`: the preset with the sliders on top, the advanced
 /// controls when the panel is in Advanced, and the levels from the measurement (with a picked film
-/// base as black), else from the film base alone.
+/// base as black), else from the film base alone. As the processes before [`CARRIED_FROM`] convert.
 pub fn params(n: &Negative) -> (Params, Analysis) {
+    params_for(n, false)
+}
+
+/// [`params`], or with `open` the ones since [`CARRIED_FROM`]: the preset's open tone profile and the automatic range,
+/// where none is chosen.
+fn params_for(n: &Negative, open: bool) -> (Params, Analysis) {
     // (numbers out of range or not numbers, and scan colours outside 0..1, never reach the film model)
     let n = &n.sanitized();
     let preset = preset_of(n);
@@ -63,7 +89,7 @@ pub fn params(n: &Negative) -> (Params, Analysis) {
     let mut p = preset.params(&sliders);
     let picked = if n.advanced { n.base.map(f32x3) } else { None };
     if n.advanced {
-        if let Some(t) = Tone::parse(&n.tone) {
+        if let Some(t) = tone_stated(n) {
             p.tone = t;
         }
         if let Some(l) = Look::parse(&n.look) {
@@ -78,7 +104,7 @@ pub fn params(n: &Negative) -> (Params, Analysis) {
         p.blacks = f(n.blacks);
         p.fade = f(n.fade);
         p.glow = f(n.glow);
-        p.range = f(n.range);
+        p.range = f(n.stated_range().unwrap_or(n.range));
         p.presat += f(n.separation) * SEPARATION_PER_STEP;
         let add = |base: [f32; 3], hue: f64, amount: f64| {
             let t = tint_offsets(f(hue), f(amount));
@@ -96,17 +122,37 @@ pub fn params(n: &Negative) -> (Params, Analysis) {
         let m = measurement_of(&m);
         Some((m.analysis(picked)?, m.balance))
     });
-    let analysis = match measured {
-        Some((a, balance)) => {
-            // (a picked gray point states what is neutral: the scene-average balance, which acts
-            // on the mid-tones after the white balance, would tint it again. One that can't be made
-            // gray, on the film base for one, is ignored by the converter, and the balance stays)
-            p.balance = if gray_used(n, &a, &p) { [1.0; 3] } else { balance };
-            a
-        }
-        None => Analysis::from_base(picked.unwrap_or_else(|| preset.base_linear()), p.film_gamma),
+    let (analysis, balance) = match measured {
+        Some((a, balance)) => (a, Some(balance)),
+        None => (Analysis::from_base(picked.unwrap_or_else(|| preset.base_linear()), p.film_gamma), None),
     };
+    if open {
+        if tone_stated(n).is_none() {
+            p.tone = preset.open_tone();
+        }
+        if n.stated_range().is_none() {
+            p.range = automatic_range(n, &analysis) as f32;
+        }
+    }
+    if let Some(balance) = balance {
+        // (a picked gray point states what is neutral: the scene-average balance, which acts
+        // on the mid-tones after the white balance, would tint it again. One that can't be made
+        // gray, on the film base for one, is ignored by the converter, and the balance stays. Whether it can depends on
+        // the range, so this comes after it)
+        p.balance = if gray_used(n, &analysis, &p) { [1.0; 3] } else { balance };
+    }
     (p, analysis)
+}
+
+/// The tone profile chosen in Advanced; `None`: the preset's.
+fn tone_stated(n: &Negative) -> Option<Tone> {
+    if n.advanced { Tone::parse(&n.tone) } else { None }
+}
+
+/// The tone profile the preset of `s` brings to the conversion of `s`'s process.
+pub fn preset_tone(s: &DevelopSettings) -> Tone {
+    let preset = preset_of(&s.negative);
+    if carries(s) { preset.open_tone() } else { preset.tone }
 }
 
 /// Film-model pre-saturation units one step of the Color Separation slider (-50..50) adds to the
@@ -137,11 +183,11 @@ fn gray_used(n: &Negative, a: &Analysis, p: &Params) -> bool {
     n.advanced && n.gray.is_some_and(|g| Converter::new(a, p, Encoding::Linear, Some(f32x3(g))).neutral_used())
 }
 
-/// Whether the picked gray point of `n` replaces the measured balance: it is used (Advanced, and it
+/// Whether the picked gray point of `s` replaces the measured balance in its conversion: it is used (Advanced, and it
 /// can be made gray).
-pub fn gray_overrides_balance(n: &Negative) -> bool {
-    let n = &n.sanitized();
-    let (p, a) = params(n);
+pub fn gray_overrides_balance(s: &DevelopSettings) -> bool {
+    let n = &s.negative.sanitized();
+    let (p, a) = params_for(n, carries(s));
     gray_used(n, &a, &p)
 }
 
@@ -149,12 +195,36 @@ fn measurement_of(m: &NegativeMeasurement) -> Measurement {
     Measurement { base: f32x3(m.base), black: f32x3(m.black), white: f32x3(m.white), balance: f32x3(m.balance) }
 }
 
-/// The converter of `n`, for linear sRGB samples.
+/// The Dynamic Range the settings of a photo converted with `s` stand for, in stops: the one that was set, else the
+/// automatic one of its process (from the measurement since [`CARRIED_FROM`], to a hundredth of a stop as the panel
+/// shows it; 3 before).
+pub fn dynamic_range(s: &DevelopSettings) -> f64 {
+    let n = &s.negative.sanitized();
+    n.stated_range().unwrap_or_else(|| if carries(s) { automatic_range(n, &params(n).1) } else { f64::from(film::DISPLAY_STOPS) })
+}
+
+/// The automatic Dynamic Range of `n` with the levels `a`, to a hundredth of a stop, so that the number a user reads
+/// off the slider and sets again renders the same.
+fn automatic_range(n: &Negative, a: &Analysis) -> f64 {
+    (f64::from(a.automatic_range(preset_of(n).gamma[film::GREEN])) * 100.0).round() / 100.0
+}
+
+/// The converter of `n`, for linear sRGB samples, as the processes before [`CARRIED_FROM`] convert.
 pub fn converter(n: &Negative) -> Converter {
     let n = &n.sanitized();
-    let (p, a) = params(n);
+    converter_with(n, params(n))
+}
+
+fn converter_with(n: &Negative, (p, a): (Params, Analysis)) -> Converter {
     let neutral = if n.advanced { n.gray.map(f32x3) } else { None };
     Converter::new(&a, &p, Encoding::Linear, neutral)
+}
+
+/// The converter `s` renders with.
+fn rendering_converter(s: &DevelopSettings) -> Converter {
+    let n = &s.negative.sanitized();
+    let c = converter_with(n, params_for(n, carries(s)));
+    if carries(s) { c.with_headroom() } else { c }
 }
 
 /// The conversion of `s` one pixel at a time, for stages that read only some of the source's
@@ -172,7 +242,7 @@ impl Pixels {
         if !enabled(s) {
             return None;
         }
-        let converter = converter(&s.negative);
+        let converter = rendering_converter(s);
         let mut tables = Box::new(Tables::blank());
         converter.tables(&mut tables);
         Some(Pixels { converter, tables, into: to_srgb().to_f32(), back: to_rec2020().to_f32() })
@@ -183,6 +253,23 @@ impl Pixels {
         let mul = |m: &[[f32; 3]; 3], v: [f32; 3]| m.map(|r| r[0] * v[0] + r[1] * v[1] + r[2] * v[2]);
         let scan = mul(&self.into, px).map(unit);
         mul(&self.back, self.converter.convert_with(&self.tables, scan))
+    }
+
+    /// [`Pixels::convert`] on a whole row, [`LANES`] pixels at a time.
+    pub fn convert_row(&self, row: &mut [[f32; 3]]) {
+        let mut v = [[0.0f32; LANES]; 3];
+        for run in row.chunks_mut(LANES) {
+            for (i, px) in run.iter().enumerate() {
+                for (lane, m) in v.iter_mut().zip(&self.into) {
+                    lane[i] = unit(m[0] * px[0] + m[1] * px[1] + m[2] * px[2]);
+                }
+            }
+            self.converter.convert_lanes(&self.tables, &mut v, run.len());
+            for (i, px) in run.iter_mut().enumerate() {
+                let p = [v[0][i], v[1][i], v[2][i]];
+                *px = self.back.map(|m| m[0] * p[0] + m[1] * p[1] + m[2] * p[2]);
+            }
+        }
     }
 }
 
@@ -203,11 +290,11 @@ pub fn apply_in(img: &mut Rgb32f, s: &DevelopSettings, frame: Option<&Frame>) {
         let (w, h) = (img.width, img.height);
         let cover = frame.and_then(|f| f.warp.as_ref().map(|wp| (wp, f.out_to_oriented(w, h))));
         par_rows(&mut img.data, w, |y, row| {
+            let Some((wp, o2t)) = &cover else { return pixels.convert_row(row) };
             for (x, px) in row.iter_mut().enumerate() {
-                if cover.as_ref().is_some_and(|(wp, o2t)| !wp.covers(o2t, x, y)) {
-                    continue;
+                if wp.covers(o2t, x, y) {
+                    *px = pixels.convert(*px);
                 }
-                *px = pixels.convert(*px);
             }
         });
     });
@@ -217,7 +304,7 @@ pub fn apply_in(img: &mut Rgb32f, s: &DevelopSettings, frame: Option<&Frame>) {
 /// few samples (a picker): the identity while the settings convert no negative.
 pub fn pixel_converter(s: &DevelopSettings) -> impl Fn([f32; 3]) -> [f32; 3] + use<> {
     let on = enabled(s).then(|| {
-        let c = converter(&s.negative);
+        let c = rendering_converter(s);
         let mut tables = Box::new(Tables::blank());
         c.tables(&mut tables);
         (c, tables)
@@ -282,6 +369,70 @@ pub fn measure(src: &Rgb32f, border: f64, neutral: bool) -> Result<NegativeMeasu
     roll.finish()
 }
 
+/// The blocks the measurement of a `w × h` scan reads: the scan inside `border` of each edge (a fraction of it, cut
+/// in whole pixels), in blocks all of one size, `step` pixels square (or the whole side, when that is shorter), the
+/// smallest `step` with no more than `max_samples` blocks. What is left of a side after its whole blocks, less than
+/// one block, is left out evenly at both ends, so every block counts as many pixels as the next. A scan of no more
+/// pixels than `max_samples` is read pixel by pixel (`step` 1). The grid has no border of its own, so the film
+/// measurement keeps every block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MeasureGrid {
+    xs: std::ops::Range<usize>,
+    ys: std::ops::Range<usize>,
+    bw: usize,
+    bh: usize,
+}
+
+impl MeasureGrid {
+    /// The grid of a `w × h` scan, or `None` when `border` (0 to 0.45, else none) leaves no pixels.
+    pub fn new(w: usize, h: usize, border: f64, max_samples: usize) -> Option<Self> {
+        let border = if border.is_finite() { (border as f32).clamp(0.0, 0.45) } else { 0.0 };
+        let (bx, by) = ((w as f32 * border) as usize, (h as f32 * border) as usize);
+        let (xs, ys) = (bx..w.saturating_sub(bx), by..h.saturating_sub(by));
+        if xs.is_empty() || ys.is_empty() {
+            return None;
+        }
+        let max = max_samples.max(1);
+        let blocks = |len: usize, step: usize| (len / step.min(len)).max(1);
+        let fits = |step: usize| blocks(xs.len(), step).saturating_mul(blocks(ys.len(), step)) <= max;
+        let mut step = (((xs.len() as f64 * ys.len() as f64) / max as f64).sqrt().ceil() as usize).max(1);
+        while !fits(step) {
+            step += 1;
+        }
+        while step > 1 && fits(step - 1) {
+            step -= 1;
+        }
+        let whole = |inside: std::ops::Range<usize>| {
+            let size = step.min(inside.len());
+            let used = blocks(inside.len(), step) * size;
+            let start = inside.start + (inside.len() - used) / 2;
+            (start..start + used, size)
+        };
+        let ((xs, bw), (ys, bh)) = (whole(xs), whole(ys));
+        Some(Self { xs, ys, bw, bh })
+    }
+
+    /// The number of blocks across and down.
+    pub fn size(&self) -> (usize, usize) {
+        (self.xs.len() / self.bw, self.ys.len() / self.bh)
+    }
+
+    /// The scan's columns that block column `i` reads.
+    pub fn cols(&self, i: usize) -> std::ops::Range<usize> {
+        Self::block(&self.xs, i, self.bw)
+    }
+
+    /// The scan's rows that block row `j` reads.
+    pub fn rows(&self, j: usize) -> std::ops::Range<usize> {
+        Self::block(&self.ys, j, self.bh)
+    }
+
+    fn block(inside: &std::ops::Range<usize>, i: usize, size: usize) -> std::ops::Range<usize> {
+        let start = inside.start.saturating_add(i.saturating_mul(size)).min(inside.end);
+        start..start.saturating_add(size).min(inside.end)
+    }
+}
+
 /// The measurement of a roll: the frames' samples pooled into one ([`lightcraft_film::Pool`]), added one
 /// frame at a time, so the pool keeps their histogram and not the scans. The engine reads up to `read_batch()`
 /// scans at once and adds them in turn.
@@ -305,22 +456,31 @@ impl RollMeasure {
         }
         let m = to_srgb().to_f32();
         let o = &self.options;
-        // The film measurement reads at most `max_samples` pixels on a regular grid: convert only a
-        // grid of that size (every `step`th pixel of every `step`th row), not the whole scan.
+        // Each sample is the mean of a block of the scan inside the border ([`MeasureGrid`]), in linear
+        // light, before the conversion and its clamp, so grain in a dense channel averages out instead of
+        // setting its white point (#6577).
         let (w, h) = (src.width, src.height);
-        let step = (((w as f64 * h as f64) / o.max_samples.max(1) as f64).sqrt().ceil() as usize).max(1);
-        let (sw, sh) = (w.div_ceil(step), h.div_ceil(step));
+        let grid = MeasureGrid::new(w, h, border, o.max_samples).ok_or("the border leaves no pixels to measure")?;
+        let (sw, sh) = grid.size();
         let px: Vec<[f32; 3]> = (0..sh)
             .into_par_iter()
             .flat_map_iter(|y| {
-                let row = &src.data[(y * step * w).min(src.data.len())..];
-                (0..sw).map(move |x| match row.get(x * step) {
-                    Some(v) => m.map(|r| unit(r[0] * v[0] + r[1] * v[1] + r[2] * v[2])),
-                    None => [0.0; 3],
+                let (rows, grid) = (grid.rows(y), &grid);
+                (0..sw).map(move |x| {
+                    let cols = grid.cols(x);
+                    let (mut sum, mut n) = ([0.0f64; 3], 0usize);
+                    for v in rows.clone().filter_map(|r| src.data.get(r * w + cols.start..r * w + cols.end)).flatten() {
+                        if v.iter().all(|c| c.is_finite()) {
+                            (0..3).for_each(|c| sum[c] += f64::from(v[c]));
+                            n += 1;
+                        }
+                    }
+                    let v = sum.map(|s| (s / n.max(1) as f64) as f32);
+                    m.map(|r| unit(r[0] * v[0] + r[1] * v[1] + r[2] * v[2]))
                 })
             })
             .collect();
-        self.pool.add(&lightcraft_film::measure::Frame { pixels: &px, w: sw, h: sh, border: border as f32 }, o)
+        self.pool.add(&lightcraft_film::measure::Frame { pixels: &px, w: sw, h: sh, border: 0.0 }, o)
     }
 
     /// The one measurement of the frames added.
@@ -364,6 +524,22 @@ mod tests {
         }
         img
     }
+
+    /// What `earlier_processes_convert_as_they_did` expects: Standard, then Portra 400 edited.
+    const PINNED_A: [[f32; 3]; 5] = [
+        [0.0031889002, 0.0033492416, 0.00349676],
+        [0.09207726, 0.10159425, 0.11098391],
+        [0.3550675, 0.39731786, 0.43850172],
+        [0.84584093, 0.9227565, 0.98761964],
+        [1.0, 1.0, 1.0],
+    ];
+    const PINNED_B: [[f32; 3]; 5] = [
+        [7.6458906e-5, 0.00021351558, 2.0436526e-5],
+        [0.05200165, 0.06206683, 0.05641032],
+        [0.33608925, 0.39858562, 0.3667024],
+        [0.9982356, 0.9995371, 0.9635153],
+        [0.99824756, 0.99954027, 0.9637641],
+    ];
 
     fn advanced() -> Negative {
         Negative { enabled: true, advanced: true, ..Negative::default() }
@@ -473,6 +649,154 @@ mod tests {
         assert!(chroma(40.0) > chroma(0.0) && chroma(0.0) > chroma(-40.0), "{} {} {}", chroma(-40.0), chroma(0.0), chroma(40.0));
     }
 
+    /// Two tones the conversion puts above white, and what the Edit panel makes of them.
+    #[test]
+    fn exposure_and_highlights_bring_back_tones_above_white() {
+        // (over dark tones: Highlights works by the frame's range)
+        let bright = |x| if x < 32 { 1.05 } else { 1.15 };
+        let src = Rgb32f::from_fn(64, 64, |x, y| scan_of([if y < 32 { x as f32 / 80.0 } else { bright(x) }; 3]));
+        let gap = |process: Process, edit: &dyn Fn(&mut DevelopSettings)| {
+            let mut s = DevelopSettings { process: process.version(), ..Default::default() };
+            s.negative.enabled = true;
+            edit(&mut s);
+            let img = crate::render(&src, &crate::SourceInfo::default(), &s, &crate::RenderRequest::fit(64, 64)).image;
+            i32::from(img.get(56, 56)[1]) - i32::from(img.get(8, 56)[1])
+        };
+        let edits: [(&str, &dyn Fn(&mut DevelopSettings)); 2] =
+            [("Exposure", &|s| s.light.exposure = -2.0), ("Highlights", &|s| s.light.highlights = -100.0)];
+        for (name, edit) in edits {
+            assert!(gap(Process::V48, edit) <= 1, "{name}: V48 clips both to one tone");
+            assert!(gap(CARRIED_FROM, edit) > 1, "{name}: {}", gap(CARRIED_FROM, edit));
+        }
+    }
+
+    /// The range is worked out from the measurement until one is set, and the number the panel then shows renders the
+    /// same when it is set. Before [`CARRIED_FROM`] it is 3 whatever was measured.
+    #[test]
+    fn the_dynamic_range_is_automatic_until_one_is_set() {
+        let scan = scan(200, 100);
+        let negative = Negative { measured: Some(measure(&scan, 0.15, false).unwrap()), ..advanced() };
+        let mut s = DevelopSettings { negative, ..Default::default() };
+        let render = |s: &DevelopSettings| {
+            let mut img = scan.clone();
+            apply(&mut img, s);
+            img
+        };
+        let automatic = dynamic_range(&s);
+        assert!(automatic > 3.5 && automatic < 7.0, "{automatic}");
+        let image = render(&s);
+        lightcraft_develop::controls::set(&mut s, lightcraft_develop::controls::RANGE, automatic);
+        assert_eq!(render(&s), image);
+        lightcraft_develop::controls::set(&mut s, lightcraft_develop::controls::RANGE, 3.0);
+        assert_eq!(dynamic_range(&s), 3.0);
+        let three = render(&s);
+        assert!(three.data[100 * 50 + 100][1] > image.data[100 * 50 + 100][1], "fewer stops: brighter mid-tones");
+        // Simple leaves it alone
+        s.negative.advanced = false;
+        assert_eq!((dynamic_range(&s), render(&s)), (automatic, image));
+        // an older process
+        s.process = Process::V48.version();
+        assert_eq!(dynamic_range(&s), 3.0);
+        let old = render(&s);
+        s.negative.advanced = true;
+        assert_eq!(render(&s), old, "3 set and 3 by default are one number there");
+    }
+
+    /// Standard has another tone profile since [`CARRIED_FROM`]; a profile chosen in Advanced, and a film stock's own,
+    /// are the same in every process.
+    #[test]
+    fn only_standards_own_tone_profile_depends_on_the_process() {
+        let tone = |process: Process, preset: &str, tone: &str| {
+            let negative = Negative { preset: preset.into(), tone: tone.into(), range: 5.0, ..advanced() };
+            let mut img = scan(100, 40);
+            apply(&mut img, &DevelopSettings { process: process.version(), negative, ..Default::default() });
+            // (a mid-tone: nothing above white is kept there)
+            img.data[100 * 20 + 60]
+        };
+        let (old, new) = (Process::V48, CARRIED_FROM);
+        assert_ne!(tone(old, "Standard", ""), tone(new, "Standard", ""));
+        assert_eq!(tone(old, "Standard", "lab_standard"), tone(old, "Standard", ""));
+        assert_eq!(tone(new, "Standard", "film"), tone(new, "Standard", ""));
+        assert_eq!(tone(old, "Standard", "lab_standard"), tone(new, "Standard", "lab_standard"));
+        assert_eq!(tone(old, "Portra 400", ""), tone(new, "Portra 400", ""));
+    }
+
+    /// The render of a converted ramp whose tones run past white: under white and still apart in SDR, over it in HDR,
+    /// and in both the same where the roll-off has not started.
+    #[test]
+    fn a_converted_photo_rolls_off_into_white_in_sdr_only() {
+        let src = Rgb32f::from_fn(256, 8, |x, _| scan_of([x as f32 / 220.0; 3]));
+        let render = |edit: &dyn Fn(&mut DevelopSettings)| {
+            let mut s = DevelopSettings::default();
+            s.negative.enabled = true;
+            edit(&mut s);
+            let depth = if s.hdr.enabled { crate::OutputDepth::F32Hdr } else { crate::OutputDepth::F32Linear };
+            let req = crate::RenderRequest { depth, ..crate::RenderRequest::fit(256, 8) };
+            let deep = crate::render(&src, &crate::SourceInfo::default(), &s, &req).deep.unwrap();
+            let crate::DeepSamples::F32(v) = deep.samples else { panic!("float samples") };
+            (0..256).map(|x| v[(4 * 256 + x) * 3 + 1]).collect::<Vec<_>>()
+        };
+        let sdr = render(&|_| {});
+        let hdr = render(&|s| s.hdr.enabled = true);
+        let knee = crate::finish::ROLLOFF_KNEE;
+        assert!(sdr.iter().all(|v| *v < 1.0));
+        let bright: Vec<_> = (0..256).filter(|x| hdr[*x] > 1.0).collect();
+        assert!(bright.len() > 20, "the ramp runs past white");
+        assert!(bright.windows(2).all(|w| sdr[w[1]] > sdr[w[0]]), "SDR keeps them apart");
+        for x in (0..256).filter(|x| sdr[*x] < 0.98 * knee) {
+            assert!((sdr[x] - hdr[x]).abs() < 2e-3, "at {x}: {} {}", sdr[x], hdr[x]);
+        }
+        // lowering Exposure in Edit gives the tones past white as the conversion made them, half as bright
+        let lower = render(&|s| s.light.exposure = -1.0);
+        let x = (0..256).find(|x| hdr[*x] > 1.2).unwrap();
+        assert!((lower[x] / hdr[x] - 0.5).abs() < 0.02, "{} {}", lower[x], hdr[x]);
+    }
+
+    /// Blacks below 0 on a converted photo is the operator after the tone map, as on any rendered photo from V50: the
+    /// tone map must leave it out, or it would act twice.
+    #[test]
+    fn blacks_below_zero_is_not_in_the_tone_map_as_well() {
+        let info = crate::SourceInfo::default();
+        let mut s = DevelopSettings::default();
+        s.negative.enabled = true;
+        let plain = [1.0, 4.0].map(|peak| crate::finish::base_tone(&s, &info, peak).apply(0.02));
+        s.light.blacks = -60.0;
+        assert!(crate::light_v3::applies(&s, &info));
+        assert_eq!([1.0, 4.0].map(|peak| crate::finish::base_tone(&s, &info, peak).apply(0.02)), plain);
+    }
+
+    /// Photos converted before [`CARRIED_FROM`] keep their look: every earlier process gives the positive that
+    /// main gave when V48 was the latest, for tones from black to past white.
+    #[test]
+    fn earlier_processes_convert_as_they_did() {
+        let scans = [0.02f32, 0.3, 0.6, 0.95, 1.3].map(|u| scan_of([0.9 * u, u, 1.05 * u]));
+        let portra = Negative { preset: "Portra 400".into(), range: 5.0, exposure: 0.5, glow: 30.0, blacks: -10.0, ..advanced() };
+        let cases: [(Negative, [[f32; 3]; 5]); 2] = [(Negative { enabled: true, ..Negative::default() }, PINNED_A), (portra, PINNED_B)];
+        for process in Process::ALL.into_iter().filter(|p| *p < CARRIED_FROM) {
+            for (negative, pinned) in &cases {
+                let s = DevelopSettings { process: process.version(), negative: negative.clone(), ..Default::default() };
+                let convert = pixel_converter(&s);
+                for (scan, want) in scans.iter().zip(pinned) {
+                    let got = convert(*scan);
+                    assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 2e-5), "{process:?} {}: {got:?}, not {want:?}", negative.preset);
+                }
+            }
+        }
+    }
+
+    /// Update to Current Process changes the positive, so nothing cached of the old one is reused.
+    #[test]
+    fn a_process_that_converts_another_way_has_another_cache_key() {
+        let on = |process: Process| {
+            let mut s = DevelopSettings { process: process.version(), ..Default::default() };
+            s.negative.enabled = true;
+            s
+        };
+        assert_ne!(cache_key(&on(Process::V48)), cache_key(&on(CARRIED_FROM)));
+        assert_eq!(cache_key(&on(Process::V41)), cache_key(&on(Process::V48)));
+        assert_eq!(cache_key(&DevelopSettings::default()), None);
+    }
+
     #[test]
     fn off_leaves_the_image_alone() {
         let mut img = scan(60, 40);
@@ -515,7 +839,7 @@ mod tests {
         let mut simple = scan(w, h);
         s.negative.advanced = false;
         apply(&mut simple, &s);
-        let gap = simple.data[0].iter().zip(img.data[0]).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        let gap = simple.data.iter().flatten().zip(img.data.iter().flatten()).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
         assert!(gap > 1e-4, "{:?} {:?}", simple.data[0], img.data[0]);
         let mid = scan(w, h).data[h / 2 * w + w / 2];
         let mut inner = scan(w, h);
@@ -584,6 +908,7 @@ mod tests {
         measured.balance = [0.8, 1.0, 1.25];
         let base = measured.base.map(f64::from);
         let mut n = Negative { enabled: true, advanced: true, measured: Some(measured), gray: Some(base), ..Negative::default() };
+        let gray_overrides_balance = |n: &Negative| gray_overrides_balance(&DevelopSettings { negative: n.clone(), ..Default::default() });
         assert!(!gray_overrides_balance(&n), "the base is black: nothing to make gray");
         assert_eq!(params(&n).0.balance, f32x3([0.8, 1.0, 1.25].map(f64::from)));
         n.gray = Some(scan_colour(raw.data[60 * 40 / 2 + 20]));
@@ -591,6 +916,25 @@ mod tests {
         assert_eq!(params(&n).0.balance, [1.0; 3]);
         n.advanced = false;
         assert!(!gray_overrides_balance(&n), "Simple ignores the gray point");
+    }
+
+    /// Whether a gray point next to black can be made gray depends on the range, so the balance goes by the range that
+    /// renders: a pick the automatic range can't use leaves the measured balance, though 3 stops could use it.
+    #[test]
+    fn a_gray_point_next_to_black_is_judged_at_the_range_that_renders() {
+        let mut measured = measure(&scan(200, 100), 0.12, true).unwrap();
+        measured.balance = [0.8, 1.0, 1.25];
+        let settings = |red: f64| {
+            let gray = Some([red, measured.white[1], measured.white[2]]);
+            DevelopSettings { negative: Negative { measured: Some(measured), gray, ..advanced() }, ..Default::default() }
+        };
+        let split = (1..4000)
+            .map(|i| settings(measured.black[0] * (1.0 - f64::from(i) * 1e-8)))
+            .find(|s| gray_overrides_balance(s) != gray_used(&s.negative, &params(&s.negative).1, &params(&s.negative).0))
+            .expect("a pick that one range can use and the other can't");
+        let (p, a) = params_for(&split.negative, true);
+        assert_eq!(p.balance == [1.0; 3], converter_with(&split.negative, (p, a)).neutral_used());
+        assert_eq!(gray_overrides_balance(&split), rendering_converter(&split).neutral_used());
     }
 
     #[test]
@@ -686,6 +1030,28 @@ mod tests {
     }
 
     #[test]
+    fn a_photo_of_any_width_converts_every_pixel_as_it_does_alone() {
+        let mut s = DevelopSettings::default();
+        s.negative.enabled = true;
+        let mut grey = s.clone();
+        grey.negative.preset = "Monochrome".into();
+        let legacy = DevelopSettings { process: Process::V48.version(), ..s.clone() };
+        // Narrower than a run of the row conversion, one run, and a last run that is not full.
+        for (s, w) in [&s, &grey, &legacy].into_iter().flat_map(|s| [1, LANES - 1, LANES, 2 * LANES + 3].map(|w| (s, w))) {
+            let mut raw = scan(w, 20);
+            raw.data[w * 7] = [f32::NAN, 0.1, 0.1];
+            let highlight = raw.data.len() - 1;
+            raw.data[highlight] = scan_of([1.15; 3]);
+            let mut img = raw.clone();
+            apply(&mut img, s);
+            let alone = pixel_converter(s);
+            for (i, (a, b)) in raw.data.iter().zip(&img.data).enumerate() {
+                assert_eq!(alone(*a), *b, "width {w}, pixel {i}, preset {:?}", s.negative.preset);
+            }
+        }
+    }
+
+    #[test]
     fn the_cpu_stage_runs_for_a_negative_only_when_it_is_on() {
         let info = crate::SourceInfo::default();
         let mut s = DevelopSettings::default();
@@ -704,6 +1070,167 @@ mod tests {
         let m = measure(&img, 0.12, true).unwrap();
         for c in [m.base, m.black, m.white, m.balance].into_iter().flatten() {
             assert!(c.is_finite());
+        }
+    }
+
+    /// A scan larger than the measurement reads is measured in blocks: grain in a dense channel moves the white point
+    /// by the noise of a block's mean, not by the tail of single pixels' noise, so it moves less than when every pixel
+    /// is read. Here the blue channel of the sky passes 0.0008 and grain adds up to ±0.0005 to each pixel; before, one
+    /// pixel of each block was read and the white point moved as much as with every pixel (#6577).
+    #[test]
+    fn grain_in_a_dense_channel_moves_the_white_point_less_measured_in_blocks() {
+        let (w, h) = (480, 320);
+        let (base, sky) = ([0.31f32, 0.083, 0.020], [0.020f32, 0.0019, 0.0008]);
+        let negative = |noise: f32| {
+            let back = to_rec2020().to_f32();
+            let mut seed = 0x6577u32;
+            let mut draw = move || {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                seed as f32 / u32::MAX as f32 - 0.5
+            };
+            let mut img = Rgb32f::new(w, h);
+            for y in 0..h {
+                for x in 0..w {
+                    // a log ramp from the base to the sky over two thirds of the width, then flat sky
+                    let t = (x as f32 / (w as f32 * 2.0 / 3.0)).min(1.0);
+                    let srgb = [0, 1, 2].map(|c| (base[c].ln() + t * (sky[c].ln() - base[c].ln())).exp() + noise * (draw() + draw()));
+                    img.data[y * w + x] = back.map(|r| r[0] * srgb[0] + r[1] * srgb[1] + r[2] * srgb[2]);
+                }
+            }
+            img
+        };
+        let white = |img: &Rgb32f, max_samples: usize| {
+            let mut roll = RollMeasure::new(true);
+            roll.options.max_samples = max_samples;
+            roll.add(img, 0.08).unwrap();
+            roll.finish().unwrap().white
+        };
+        let (clean, grainy) = (negative(0.0), negative(0.0005));
+        // grain's move of the white point, in density, with every pixel read and with 10 000 samples (4 × 4 blocks of
+        // this scan, as a 16 MP scan is of the default)
+        let moved = |max_samples: usize| {
+            let (a, b) = (white(&clean, max_samples), white(&grainy, max_samples));
+            [0, 1, 2].map(|c| (a[c] / b[c]).log10().abs())
+        };
+        let (pixels, blocks) = (moved(w * h), moved(10_000));
+        for c in 1..3 {
+            assert!(
+                blocks[c] < 0.5 * pixels[c],
+                "channel {c}: grain moved the white point by {:.3} density in blocks and {:.3} reading every pixel",
+                blocks[c],
+                pixels[c]
+            );
+        }
+    }
+
+    /// What the border leaves out stays out of the blocks at its edge: a scan whose size isn't a multiple of the block
+    /// measures the same whatever its border holds. (At 398 × 398 in 4 × 4 blocks, the last block on the right and at
+    /// the bottom reaches into a border of 0.08, and lies inside one of 0.008.)
+    #[test]
+    fn the_blocks_at_the_border_read_nothing_of_it() {
+        let (w, h) = (398, 398);
+        let with_border = |border: f64, edge: [f32; 3]| {
+            let back = to_rec2020().to_f32();
+            let (bx, by) = ((w as f32 * border as f32) as usize, (h as f32 * border as f32) as usize);
+            let mut img = Rgb32f::new(w, h);
+            for y in 0..h {
+                for x in 0..w {
+                    let inside = (bx..w - bx).contains(&x) && (by..h - by).contains(&y);
+                    let t = x as f32 / w as f32;
+                    let srgb = if inside { [0.3, 0.1, 0.03].map(|v: f32| v * (1.0 - 0.9 * t)) } else { edge };
+                    img.data[y * w + x] = back.map(|r| r[0] * srgb[0] + r[1] * srgb[1] + r[2] * srgb[2]);
+                }
+            }
+            let mut roll = RollMeasure::new(true);
+            roll.options.max_samples = 10_000;
+            roll.add(&img, border).unwrap();
+            roll.finish().unwrap()
+        };
+        // (at 0.008 the border is 3 pixels: less than a block, so the last block on each side lies in it)
+        for border in [0.08, 0.008] {
+            assert_eq!(with_border(border, [0.9, 0.9, 0.9]), with_border(border, [0.0, 0.0, 0.0]), "border {border}");
+        }
+    }
+
+    /// Every block is measured: a scan whose second half of colour lies only in the blocks a second thinning of an
+    /// oversized grid would drop (201 × 199 at 10 000 samples: odd columns of blocks of 2) measures apart from one
+    /// without it.
+    #[test]
+    fn colour_only_in_every_other_column_of_blocks_is_measured() {
+        let (w, h) = (201, 199);
+        let measure = |stripes: bool| {
+            let back = to_rec2020().to_f32();
+            let mut img = Rgb32f::new(w, h);
+            for y in 0..h {
+                for x in 0..w {
+                    let t = y as f32 / h as f32;
+                    let base = if stripes && (x / 2) % 2 == 1 { [0.05, 0.2, 0.4] } else { [0.3, 0.1, 0.03] };
+                    let srgb = base.map(|v: f32| v * (1.0 - 0.9 * t));
+                    img.data[y * w + x] = back.map(|r| r[0] * srgb[0] + r[1] * srgb[1] + r[2] * srgb[2]);
+                }
+            }
+            let mut roll = RollMeasure::new(true);
+            roll.options.max_samples = 10_000;
+            roll.add(&img, 0.0).unwrap();
+            roll.finish().unwrap()
+        };
+        assert_ne!(measure(true), measure(false), "the stripes are measured");
+    }
+
+    /// The measurement's blocks fit `max_samples`, so the film measurement keeps them all. They are all of one size,
+    /// they meet, and what they leave of the scan inside the border is less than a block, split evenly between the two
+    /// ends. (An inside of 201 × 199 at 10 000 samples has 101 × 100 blocks of 2 when they're rounded up: one too many.)
+    #[test]
+    fn the_measurement_blocks_fit_the_samples_and_cover_the_inside() {
+        for (w, h, border) in [(201, 199, 0.0), (2381, 2379, 0.08), (398, 398, 0.008), (100, 40, 0.08), (5000, 7, 0.0), (1191, 1191, 0.08)] {
+            let grid = MeasureGrid::new(w, h, border, 10_000).unwrap();
+            let (sw, sh) = grid.size();
+            assert!(sw * sh <= 10_000, "{w} × {h}: {sw} × {sh} blocks");
+            let (bx, by) = ((w as f32 * border as f32) as usize, (h as f32 * border as f32) as usize);
+            let (cols, rows) = ((0..sw).map(|i| grid.cols(i)).collect::<Vec<_>>(), (0..sh).map(|j| grid.rows(j)).collect::<Vec<_>>());
+            for (blocks, lo, hi) in [(cols, bx, w - bx), (rows, by, h - by)] {
+                let (n, block) = (blocks.len(), |i: usize| blocks[i].clone());
+                let size = block(0).len();
+                assert!((0..n).all(|i| block(i).len() == size), "{w} × {h}: the blocks are of one size");
+                assert!((1..n).all(|i| block(i).start == block(i - 1).end), "{w} × {h}: the blocks meet");
+                let (before, after) = (block(0).start - lo, hi - block(n - 1).end);
+                assert!(before + after < size && before.abs_diff(after) <= 1, "{w} × {h}: {before} and {after} left of {size}");
+            }
+        }
+        assert!(MeasureGrid::new(10, 10, 0.45, 10_000).is_some());
+        assert!(MeasureGrid::new(2, 2, 0.45, 10_000).is_some());
+        assert!(MeasureGrid::new(1, 1, 0.45, 10_000).is_some());
+        assert!(MeasureGrid::new(0, 5, 0.0, 10_000).is_none());
+    }
+
+    /// A dense stripe along the right and bottom edges of what is measured counts by its area: one pixel wide, 0.2 %
+    /// of it, is under the 0.3 % the white point is taken from and moves it much less than four pixels, 0.8 %, do. (As
+    /// the short last block of each row and column, counted as a whole block, the one-pixel stripe was 0.4 % and set
+    /// the white point.) 1191 × 1191 with the default border of 8 % leaves 1001 × 1001, in blocks of 2.
+    #[test]
+    fn a_stripe_along_the_edge_counts_by_its_area() {
+        let (w, h, border) = (1191, 1191, 0.08);
+        let (bx, by) = ((w as f32 * border as f32) as usize, (h as f32 * border as f32) as usize);
+        let measure = |width: usize| {
+            let back = to_rec2020().to_f32();
+            let mut img = Rgb32f::new(w, h);
+            for y in 0..h {
+                for x in 0..w {
+                    let stripe = x + width >= w - bx && x < w - bx || y + width >= h - by && y < h - by;
+                    let t = x as f32 / w as f32;
+                    let srgb = if stripe { [0.0005; 3] } else { [0.3, 0.1, 0.03].map(|v: f32| v * (1.0 - 0.9 * t)) };
+                    img.data[y * w + x] = back.map(|r| r[0] * srgb[0] + r[1] * srgb[1] + r[2] * srgb[2]);
+                }
+            }
+            let mut roll = RollMeasure::new(false);
+            roll.add(&img, border).unwrap();
+            roll.finish().unwrap().white
+        };
+        let (plain, thin, wide) = (measure(0), measure(1), measure(4));
+        for ch in 0..3 {
+            assert!((thin[ch] - plain[ch]).abs() < 0.5 * (wide[ch] - plain[ch]).abs(), "{ch}: {plain:?} {thin:?} {wide:?}");
         }
     }
 

@@ -22,10 +22,14 @@ mod export;
 pub(crate) mod face_detect;
 mod face_models;
 mod face_recognize;
+pub mod film_defects;
 pub mod filters;
 mod focus;
 pub mod folder_metadata;
 pub mod geocode;
+mod grading;
+pub mod hide;
+pub mod immich;
 pub mod keywords;
 pub(crate) mod lens_choice;
 pub mod lens_refresh;
@@ -49,12 +53,15 @@ pub mod previews;
 mod print;
 pub(crate) mod profile_delete;
 mod query;
+pub use face_detect::set_gpu_rendering;
+pub use query::gpu_status;
 pub mod recheck;
 pub mod reload;
 pub mod similar;
 mod slideshow;
-mod sync;
-mod xmp;
+pub mod sync;
+mod trash;
+pub mod xmp;
 
 use serde::Serialize;
 use serde_json::Value;
@@ -184,8 +191,10 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(negative::specs());
         v.extend(color::specs());
         v.extend(curves::specs());
+        v.extend(grading::specs());
         v.extend(crop_aspects::specs());
         v.extend(masks::specs());
+        v.extend(film_defects::specs());
         v.extend(organize::specs());
         v.extend(keywords::specs());
         v.extend(manage::specs());
@@ -214,9 +223,11 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(lens_choice::specs());
         v.extend(sync::specs());
         v.extend(map::specs());
+        v.extend(trash::specs());
         v.extend(metadata::specs());
         v.extend(geocode::specs());
         v.extend(filters::specs());
+        v.extend(hide::specs());
         v.extend(denoise::specs());
         v.extend(aidefringe::specs());
         v.extend(face_models::specs());
@@ -225,6 +236,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(focus::specs());
         v.extend(folder_metadata::specs());
         v.extend(activity::specs());
+        v.extend(immich::specs());
         v
     })
 }
