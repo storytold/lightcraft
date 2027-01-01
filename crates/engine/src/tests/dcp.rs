@@ -808,7 +808,13 @@ fn a_profile_outside_the_roots_counts_as_missing() {
     let roots = AutomationRoots::new(Some(&root), Some(&root)).unwrap().unwrap();
 
     let mut s = Session::new().with_fs();
-    s.dcp_profiles.push(DcpEntry { id: "dcp:swap".into(), name: "Swap".into(), camera_model: "LightCraft Test Camera".into(), file: shown.clone(), group: String::new() });
+    s.dcp_profiles.push(DcpEntry {
+        id: "dcp:swap".into(),
+        name: "Swap".into(),
+        camera_model: "LightCraft Test Camera".into(),
+        file: shown.clone(),
+        group: String::new(),
+    });
     confine(Some(&roots), || register_all(&mut s, None));
     assert!(s.media.camera_profiles.is_empty());
     register_all(&mut s, None);
@@ -885,8 +891,13 @@ fn a_library_outside_the_roots_keeps_its_own_profiles() {
     std::fs::write(&secret, &bytes).unwrap();
     let link = profiles.join("link.dcp");
     std::os::unix::fs::symlink(&secret, &link).unwrap();
-    s.dcp_profiles =
-        vec![DcpEntry { id: "dcp:link".into(), name: "Link".into(), camera_model: String::new(), file: link.to_string_lossy().to_string(), group: String::new() }];
+    s.dcp_profiles = vec![DcpEntry {
+        id: "dcp:link".into(),
+        name: "Link".into(),
+        camera_model: String::new(),
+        file: link.to_string_lossy().to_string(),
+        group: String::new(),
+    }];
     confine(Some(&roots), || register_all(&mut s, Some(&profiles)));
     assert!(s.media.camera_profiles.is_empty());
     let _ = std::fs::remove_dir_all(&base);
