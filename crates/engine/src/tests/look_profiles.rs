@@ -375,6 +375,40 @@ fn the_ai_models_look_again_after_a_new_version_of_the_photos_profile() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// Keep the downloadable example in sync with the recipe in docs/xmp-interop.md.
+#[test]
+fn balanced_color_example_scales_without_a_table_or_changing_the_photos_sliders() {
+    let path = lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../docs/examples/balanced-color.xmp");
+    let mut s = Session::with_demo();
+    let result = s.execute("profile.import", &json!({"paths": [path]})).unwrap();
+    assert_eq!(result["failed"], json!([]), "{result}");
+    let row = &result["imported"][0];
+    assert_eq!((row["name"].as_str(), row["group"].as_str()), (Some("Balanced Color"), Some("Creative")));
+    assert!(row.get("unmapped").is_none(), "{row}");
+    let p = the_profile(&s);
+    let look = p.look.as_ref().unwrap();
+    assert!(look.supports_amount);
+    assert_eq!(look.color_table, crate::cmd::lut_profiles::ColorTable::None);
+
+    let photo = s.active().unwrap();
+    s.execute("develop.set", &json!({"control": "light.contrast", "value": 10})).unwrap();
+    let before = s.develop_of(photo).unwrap();
+    let original = s.render_now(photo, 48, 32).unwrap().image.data;
+    for amount in [50, 100, 200, 0] {
+        s.execute("develop.profile", &json!({"id": p.id, "amount": amount})).unwrap();
+        let d = s.develop_of(photo).unwrap();
+        let mut stored = (*d).clone();
+        stored.profile = before.profile.clone();
+        assert_eq!(stored, *before);
+        let k = f64::from(amount) / 100.0;
+        let e = lightcraft_pipeline::profiles::effective(&d, &info(&s)).into_owned();
+        assert_eq!((e.color.saturation, e.color.vibrance), (-10.0 * k, 8.0 * k));
+        assert_eq!((e.light.highlights, e.light.shadows, e.light.contrast), (-8.0 * k, 6.0 * k, 10.0 + 4.0 * k));
+        assert_eq!(e.wb, before.wb);
+        assert_eq!(s.render_now(photo, 48, 32).unwrap().image.data == original, amount == 0);
+    }
+}
+
 /// The profile's own settings are part of its look: they apply on top of the photo's sliders, in
 /// proportion to the Amount (0 % = none of them), and the sliders themselves don't move.
 #[test]

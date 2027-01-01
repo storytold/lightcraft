@@ -577,6 +577,15 @@ its `Profiles/` folder.
 
 ## Profiles written as XMP (`PresetType="Look"`)
 
+Try [Balanced Color](examples/balanced-color.xmp) to see how a profile works without a colour table.
+Save the XMP file, choose **File → Import Profiles & Presets…**, then open the profile browser in **Edit**
+and select **Creative → Balanced Color**. Try a photo with bright colours and deep shadows.
+
+At **Amount 100%**, the profile lowers Saturation by 10 and Highlights by 8, raises Vibrance by 8 and
+Shadows by 6, and adds 4 to Contrast. It leaves white balance and your slider positions alone. Set Amount
+to 50% to halve the adjustments or 200% to double them, up to each slider's limits. At 0% you get the
+same rendering as **Color** with your edits intact. To return to a different previous profile, select it again.
+
 A third-party creative profile is an XMP file with `crs:PresetType="Look"`. Both `profile.import` and `preset.import`
 (single files, folders and `.zip` packs, which mix presets and profiles) make it an imported profile, never a preset:
 its name (`crs:Name`, else the file name), group (`crs:Group`, else `crs:Cluster`, else the folder, named as both commands
@@ -742,8 +751,14 @@ again, and a save keeps the reference.
 ## Profiles: camera profiles (`.dcp`)
 
 The same command (and File ▸ Import Profiles & Presets…, drag & drop) reads DNG Camera Profiles — the user's own `.dcp`
-files, e.g. made with a colour-checker tool — as camera profiles (`dcp:<camera>-<file>` ids, group *Camera Profiles*,
-listed by `profiles.camera`). Read per DNG specification chapter 6 (`crates/raw/src/dcp.rs`): `ProfileName`,
+files, e.g. made with a colour-checker tool — as camera profiles (`dcp:<camera>-<file>` ids, listed by `profiles.camera`).
+The nearest non-generic folder in the import names the group. Generic folders such as `CameraProfiles` and `CameraRaw`
+are skipped. Single files start in *Camera Profiles*, which is also the fallback for profiles with only generic folders.
+For grouping, a folder path ending in `.` or `..` uses the name of the folder it resolves to. Folder scans skip the
+open library's managed data folders, including its `Profiles/` copies. When `profile.import` encounters identical
+camera profiles in one batch, it reports one row per profile ID with the final group. The row has `existing: true`
+when the profile was already imported before the batch.
+Read per DNG specification chapter 6 (`crates/raw/src/dcp.rs`): `ProfileName`,
 `UniqueCameraModel`, `CalibrationIlluminant1/2`, `ColorMatrix1/2`, `ForwardMatrix1/2`, `ProfileHueSatMap*`,
 `ProfileLookTable*`, `ProfileToneCurve` and `BaselineExposureOffset`. Choosing one (`develop.profile {id}`) replaces a raw
 file's colour model when it is decoded — the file's own white balance, analog balance and baseline exposure stay, and a
@@ -753,3 +768,6 @@ photo's source is decoded again when its profile changes; rendered (non-raw) pho
 web build's render worker keep the file's own colour. A library on disk keeps a copy of each file in `Profiles/`;
 `profile.deleteCamera` (or `profile.deleteImported`) removes one. No profile ships with LightCraft, and the repository
 holds none: tests build theirs in memory (`lightcraft_raw::dcp::write_dcp`).
+
+On Unix, a backslash in a folder name is preserved in the camera profile group. An imported LUT can join a named
+camera profile group through **Move to Group** in the profile browser.

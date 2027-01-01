@@ -172,6 +172,8 @@ enum Work {
         label: String,
         size: (usize, usize),
     },
+    /// The photo is not in the library any more (an undone import, say): nothing to export, and why.
+    Missing(String),
 }
 
 /// What the Export Subfolder template's `{album}` expands to: the name of the album the library
@@ -306,15 +308,50 @@ pub fn prepare_export(
     prepare_guarded(session, id, o, seq, guard, None, album_name.as_deref())
 }
 
+/// [`prepare_export`] for an export that stays in memory and that nobody asked for: without the list of the library's
+/// originals, which only a file written to disk is checked against, and never running a model to keep what it makes
+/// in the library (a denoised picture, an AI Defringe correction).
+pub(super) fn prepare_in_memory(session: &mut crate::Session, id: lightcraft_catalog::PhotoId, o: &ExportOptions) -> Result<PreparedExport, String> {
+    let prepare = |session: &mut crate::Session| prepare_guarded(session, id, o, 1, Default::default(), None, None);
+    let mut export = session.denoise_held_only(|session| session.aidefringe_held_only(prepare))?;
+    // (nothing is written, so no History step has to be kept for it)
+    export.history = None;
+    if let Work::Render(r) = &mut export.work {
+        std::iter::once(&mut r.job).chain(&mut r.hdr_job).try_for_each(|job| makes_nothing(session, id, job))?;
+    }
+    Ok(export)
+}
+
+/// `job` unable to make its denoised picture: whether it needs one only the file says, so a missing one is refused
+/// when it runs. (Its AI Defringe correction was set up that way already.)
+fn makes_nothing(session: &crate::Session, id: lightcraft_catalog::PhotoId, job: &mut crate::media::RenderJob) -> Result<(), String> {
+    if let crate::media::SourceRef::File { denoise: Some((spec, _)), .. } = &mut job.source
+        && spec.make.is_some()
+    {
+        spec.make = Some(session.denoise_without_making(id, &job.settings).ok_or(super::NOT_DENOISED)?);
+    }
+    Ok(())
+}
+
 /// [`prepare_export`] for each of `ids` in order (`{seq}` = position, from 1), after committing an edit in progress
-/// on one of them; a batch that can't be prepared leaves it open.
+/// on one of them; a batch that can't be prepared leaves it open. A photo of several that has gone from the library
+/// fails on its own when the batch runs, like one that can't be read, and the others are exported.
 pub fn prepare_batch(session: &mut crate::Session, ids: &[lightcraft_catalog::PhotoId], o: &ExportOptions) -> Result<Vec<PreparedExport>, String> {
     let guard = std::sync::Arc::new(session.original_guard());
     // the whole batch goes to one dated folder: the time is read once
     let now = super::place::local_now();
     let album_name = export_album_name(session);
     session.prepare_settled(ids, |session| {
-        ids.iter().enumerate().map(|(i, id)| prepare_guarded(session, *id, o, i + 1, guard.clone(), now, album_name.as_deref())).collect()
+        let some_exist = ids.iter().any(|id| session.catalog.photo(*id).is_some());
+        ids.iter()
+            .enumerate()
+            .map(|(i, id)| {
+                if some_exist && session.catalog.photo(*id).is_none() {
+                    return Ok(PreparedExport::missing(*id, guard.clone()));
+                }
+                prepare_guarded(session, *id, o, i + 1, guard.clone(), now, album_name.as_deref())
+            })
+            .collect()
     })
 }
 
@@ -528,23 +565,53 @@ fn spot_snapshot_bytes(p: &lightcraft_catalog::Photo, s: &lightcraft_develop::De
 }
 
 impl PreparedExport {
+    /// The place in a batch of a photo that isn't in the library any more: it only reports that.
+    fn missing(photo: lightcraft_catalog::PhotoId, guard: std::sync::Arc<crate::originals::OriginalGuard>) -> Self {
+        let file_name = format!("photo {}", photo.0);
+        let work = Work::Missing(format!("{file_name} is no longer in the library"));
+        PreparedExport { photo, history: None, file_name, source_dir: None, subfolder: String::new(), work, guard, weight: 0 }
+    }
+
+    /// The original file this export reads; `None` when it renders from what is in memory or from a smart preview.
+    pub(super) fn original_read(&self) -> Option<&str> {
+        match &self.work {
+            Work::Render(r) => std::iter::once(&r.job).chain(&r.hdr_job).find_map(|job| match &job.source {
+                crate::media::SourceRef::File { path, .. } => Some(path.as_str()),
+                _ => None,
+            }),
+            Work::File { path, .. } => Some(path),
+            Work::Missing(_) => None,
+        }
+    }
+
     /// A 16-bit or linear float render the GPU will attempt (not a device-profile soft proof, which
     /// the CPU renders): the photos a batch can stage behind one render slot without serialising
     /// CPU renders. A file that can carry transparency, exported to a format that keeps it, doesn't
     /// count: if it has any, its render stays on the CPU (whether it has is only known once it is
-    /// decoded), and holding the slot would serialise it.
+    /// decoded), and holding the slot would serialise it. A photo that is missing renders nothing, so it doesn't keep
+    /// the others from being staged.
     pub(super) fn is_deep_render(&self) -> bool {
-        matches!(&self.work, Work::Render(w) if matches!(w.job.request.depth, OutputDepth::U16 | OutputDepth::F32Linear)
-            && w.hdr_job.is_none()
-            && !w.keeps_alpha
-            && lightcraft_gpu::will_try(&w.job.request))
+        match &self.work {
+            Work::Render(w) => {
+                matches!(w.job.request.depth, OutputDepth::U16 | OutputDepth::F32Linear)
+                    && w.hdr_job.is_none()
+                    && !w.keeps_alpha
+                    && lightcraft_gpu::will_try(&w.job.request)
+            }
+            Work::File { .. } => false,
+            Work::Missing(_) => true,
+        }
     }
 
     pub(super) fn render_for_batch(
         self,
         before_develop: &mut dyn FnMut() -> Result<bool, String>,
     ) -> Result<impl FnOnce() -> Result<Exported, String> + use<>, String> {
-        let Work::Render(w) = self.work else { return Err("only a rendered export can be staged for encoding".into()) };
+        let w = match self.work {
+            Work::Render(w) => w,
+            Work::File { .. } => return Err("only a rendered export can be staged for encoding".into()),
+            Work::Missing(why) => return Err(why),
+        };
         w.render(self.file_name, before_develop)
     }
 
@@ -600,6 +667,7 @@ impl PreparedExport {
     pub fn run(self) -> Result<Exported, String> {
         let file_name = self.file_name;
         match self.work {
+            Work::Missing(why) => Err(why),
             Work::Render(w) => w.render(file_name, &mut || Ok(true))?(),
             Work::File { path, read, packet, dng, infrared, offset, quality, lossy_edge, label, size, remove_location, locations_unknown } => {
                 // (as Convert to DNG does; said here, so the rest of a batch is still exported)
@@ -854,6 +922,10 @@ pub fn export_batch(
 ) -> Result<Vec<serde_json::Value>, String> {
     // (refused here too, before preparing commits an edit in progress)
     to.validate_count(ids.len())?;
+    // this export stops at the first error: one that is certain is refused before anything is written
+    if ids.iter().any(|id| session.catalog.photo(*id).is_none()) {
+        return Err("no such photo".into());
+    }
     let items = prepare_batch(session, ids, o)?;
     let PublishedBatch { files, history } = run_batch_with_history(items, o, to, write, disk, true, &mut |_, _| true);
     if let Err(e) = session.record_history_exports(history) {

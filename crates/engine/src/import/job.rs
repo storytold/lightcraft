@@ -1592,7 +1592,7 @@ impl ImportJob {
         // as long as they are still there, as they were: a file gone or changed since is probed again
         let cached = reusable_probes(&todo, &mut self.cache, cancel, |seen, info| {
             // (the web's files are not std::fs files: kept as probed)
-            cfg!(target_arch = "wasm32") || matches!(seen, Seen::At { is_file: true, len } if len == info.file_size)
+            cfg!(target_arch = "wasm32") || matches!(seen, Seen::At { is_file: true, len, .. } if len == info.file_size)
         });
         let missing: Vec<String> = todo.iter().zip(&cached).filter(|(_, c)| c.is_none()).map(|(f, _)| f.clone()).collect();
         // Reading the files is the slow part of adding them where they are: it is counted on its
@@ -2244,6 +2244,7 @@ impl Session {
             cache_generation: self.media.rendered.generation(),
             profiles: None,
             source_key: None,
+            last_read: 0,
             photo: id,
             level,
             source,
@@ -2266,6 +2267,7 @@ impl Session {
             curve_input: None,
             cache_only: None,
             source_edge: None,
+            shapes: Default::default(),
         };
         let embedded = match (&self.media.preview_loader, c.kind) {
             (Some(l), MediaKind::Raw) => Some((c.path.clone(), l.clone(), edge)),
@@ -2284,6 +2286,7 @@ impl Session {
             small: Some(Box::new(small)),
             cache_only: None,
             tone_reference: None,
+            shapes: Default::default(),
         })
     }
 
