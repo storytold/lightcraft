@@ -20,7 +20,7 @@ fn temp_dir(tag: &str) -> PathBuf {
 
 /// A profile whose matrix swaps the camera's red and blue (our own numbers): photos developed with it
 /// come out with red and blue exchanged, which is easy to see in a test.
-fn swapping_profile(name: &str) -> DcpProfile {
+pub(super) fn swapping_profile(name: &str) -> DcpProfile {
     let m = Mat3([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]]);
     let xyz_to_cam = m.mul(&Mat3([[3.2406, -1.5372, -0.4986], [-0.9689, 1.8758, 0.0415], [0.0557, -0.2040, 1.0570]]));
     DcpProfile {
@@ -338,7 +338,7 @@ fn hover_previews_and_browser_thumbnails_decode_with_the_hovered_camera_profile(
 }
 
 /// A library with one raw photo and the `Swap` profile imported from `files/<sub>/Swap.dcp` and selected for it.
-fn library_with_profile(dir: &std::path::Path) -> (Session, PhotoId, String) {
+pub(super) fn library_with_profile(dir: &std::path::Path) -> (Session, PhotoId, String) {
     let (lib, files) = (dir.join("lib"), dir.join("files"));
     std::fs::create_dir_all(files.join("a")).unwrap();
     let raw = files.join("IMG_0003.dng");
@@ -650,11 +650,10 @@ fn importing_an_unsupported_profile_file_reports_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A library copy that can't be removed after `prefs.json` saves does not undo the deletion: the profile is forgotten
-/// and saved as deleted, and the copy that stayed behind is reported in `failed` as `[file, reason]` (matching
-/// `profile.deleteImported` for LUT profiles, #7164). A copy already gone (`NotFound`) reports no failure.
+/// A library copy that can't be removed keeps its profile whole (issue #6347): it stays listed, loaded and a favourite,
+/// also after reopening, and the error says that the file is why. A copy already gone (`NotFound`) is no reason to stay.
 #[test]
-fn a_profile_whose_copy_cannot_be_deleted_is_forgotten_and_reported() {
+fn a_profile_whose_copy_cannot_be_deleted_stays() {
     for cmd in ["profile.deleteCamera", "profile.deleteImported"] {
         let dir = temp_dir(&format!("delete-fails-{}", cmd.replace('.', "-")));
         let (mut s, _, dcp_id) = library_with_profile(&dir);
@@ -663,35 +662,29 @@ fn a_profile_whose_copy_cannot_be_deleted_is_forgotten_and_reported() {
         // a folder in the copy's place: removing it as a file fails (as a file in use does)
         std::fs::remove_file(&file).unwrap();
         std::fs::create_dir_all(&file).unwrap();
-        let r = s.execute(cmd, &json!({"id": dcp_id})).unwrap();
-        assert_eq!(r["deleted"], dcp_id.as_str(), "{cmd}: {r}");
-        let failed = r["failed"].as_array().expect("failed array");
-        assert_eq!(failed.len(), 1, "{cmd}: {r}");
-        assert_eq!(failed[0][0], file.display().to_string(), "{cmd}: {r}");
-        assert!(failed[0][1].as_str().is_some_and(|m| !m.is_empty()), "{cmd}: {r}");
-        assert!(s.dcp_profiles.iter().all(|p| p.id != dcp_id), "{cmd}: forgotten");
-        assert!(!s.media.camera_profiles.contains_key(&dcp_id), "{cmd}: unloaded");
-        assert!(!s.profile_favorites.contains(&dcp_id), "{cmd}: dropped from favourites");
-        assert!(!s.profile_recent.contains(&dcp_id), "{cmd}: dropped from recent");
-        assert!(file.is_dir(), "{cmd}: unremovable entry stayed");
+        let said = s.execute(cmd, &json!({"id": dcp_id})).unwrap_err().to_string();
+        assert!(said.contains("The file of the profile “Swap” couldn't be deleted"), "{cmd}: {said}");
+        assert!(s.dcp_profiles.iter().any(|p| p.id == dcp_id), "{cmd}: still listed");
+        assert!(s.media.camera_profiles.contains_key(&dcp_id), "{cmd}: still loaded");
+        assert!(s.profile_favorites.contains(&dcp_id), "{cmd}: still a favourite");
+        assert!(file.is_dir(), "{cmd}: what is in the copy's place stayed");
         s.close_library().unwrap();
         drop(s);
-        // Reopening confirms the deletion was saved in `prefs.json`.
+        // the saved list has it too
         let mut s = Session::new().with_fs();
         s.open_library(dir.join("lib"), false).unwrap();
-        assert!(s.dcp_profiles.is_empty(), "{cmd}: stays deleted after reopen");
+        assert!(s.dcp_profiles.iter().any(|p| p.id == dcp_id), "{cmd}: still listed after reopening");
         s.close_library().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // gone already: deleting forgets it with an empty `failed` list
+    // gone already: deleting forgets it
     let dir = temp_dir("delete-already-gone");
     let (mut s, _, dcp_id) = library_with_profile(&dir);
     let file = s.dcp_profiles.iter().find(|p| p.id == dcp_id).map(|p| PathBuf::from(&p.file)).unwrap();
     std::fs::remove_file(&file).unwrap();
     let r = s.execute("profile.deleteCamera", &json!({"id": dcp_id})).unwrap();
     assert_eq!(r["deleted"], dcp_id.as_str(), "{r}");
-    assert_eq!(r["failed"], json!([]), "{r}");
     assert!(s.dcp_profiles.iter().all(|p| p.id != dcp_id));
     s.close_library().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
@@ -1205,7 +1198,6 @@ fn a_failed_prefs_save_keeps_the_camera_profile_and_its_file() {
     // Once saves work again, deleting forgets the profile and removes its copy.
     let r = s.execute("profile.deleteCamera", &json!({"id": dcp_id})).unwrap();
     assert_eq!(r["deleted"], dcp_id.as_str(), "{r}");
-    assert_eq!(r["failed"], json!([]), "{r}");
     assert!(s.dcp_profiles.is_empty() && !s.media.camera_profiles.contains_key(&dcp_id) && !copy.exists());
     s.close_library().unwrap();
     drop(s);
@@ -1235,11 +1227,11 @@ fn deleting_a_camera_profile_keeps_a_copy_still_named_by_another_entry() {
     s.save_prefs().unwrap();
 
     let r = s.execute("profile.deleteCamera", &json!({"id": dcp_id})).unwrap();
-    assert_eq!(r["failed"], json!([]), "{r}");
+    assert_eq!(r["deleted"], json!(dcp_id), "{r}");
     assert!(copy.is_file(), "still referenced by the remaining entry");
 
     let r = s.execute("profile.deleteCamera", &json!({"id": second_id})).unwrap();
-    assert_eq!(r["failed"], json!([]), "{r}");
+    assert_eq!(r["deleted"], json!(second_id), "{r}");
     assert!(!copy.exists(), "removed once no entry references it");
     s.close_library().unwrap();
     let _ = std::fs::remove_dir_all(&dir);

@@ -7,7 +7,7 @@
 //! deleted profile: going back to one shows it as missing. The settings a default preset gave a photo on import keep it
 //! too, but Reset Edits and the other readers take Color in its place ([`Session::import_settings_of`]).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 
@@ -29,8 +29,15 @@ struct Usage {
     for_album: Vec<PhotoId>,
 }
 
-/// The user presets and photos whose profile is one of `ids`.
-fn usage(s: &Session, ids: &[String]) -> Usage {
+/// The user presets and photos whose profile is one of `ids`, as they are saved: the preview of a drag in progress doesn't
+/// count. Refused while the library has presets that couldn't be read, since one of them may use a profile.
+fn usage(s: &Session, ids: &[String]) -> Result<Usage> {
+    if s.presets_unread() {
+        return Err(EngineError::Other(
+            "This library's presets couldn't be read, so LightCraft can't tell whether one of them uses the profile. Open the library again, then delete it"
+                .into(),
+        ));
+    }
     let wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
     let presets = s
         .presets
@@ -41,11 +48,11 @@ fn usage(s: &Session, ids: &[String]) -> Usage {
         .collect();
     let (mut photos, mut recently_deleted, mut rest) = (Vec::new(), Vec::new(), Vec::new());
     // (in id order: the catalogue keeps its photos by id)
-    for p in s.catalog.photos().filter(|p| wanted.contains(p.develop.profile.id.as_str())) {
+    for p in s.catalog.photos().filter(|p| wanted.contains(s.develop_without_preview(p).profile.id.as_str())) {
         photos.push(p.id);
         if p.deleted { recently_deleted.push(p.id) } else { rest.push(p.id) }
     }
-    Usage { presets, photos, recently_deleted, for_album: super::library::album_targets(s, rest).0 }
+    Ok(Usage { presets, photos, recently_deleted, for_album: super::library::album_targets(s, rest).0 })
 }
 
 /// What the `profile.usage` answer and those of the delete commands share.
@@ -56,12 +63,24 @@ fn usage_json(s: &Session, u: &Usage) -> Value {
 }
 
 /// A short stand-in for exactly these profiles, presets and photos: `profile.usage` hands it out as `state`, and a
-/// delete command given it as `expect` refuses when others use the profiles by then, even if as many.
+/// delete command given it as `expect` refuses when others use the profiles by then, even if as many, and when the ids
+/// name other profiles by then (ids are unique only within a library, and are given again once their profile is gone).
 fn state(s: &Session, ids: &[String], u: &Usage) -> String {
     let mut h = DefaultHasher::new();
+    s.library.as_ref().map(|l| &l.dir).hash(&mut h);
+    for (_, name, file) in entries(s, ids) {
+        // (none for one that can't be read)
+        (name, file, std::fs::read(file).ok()).hash(&mut h);
+    }
     let presets: Vec<&str> = u.presets.iter().filter_map(|i| s.presets.get(*i)).map(|p| p.id.as_str()).collect();
     (ids, presets, &u.photos, &u.recently_deleted, &u.for_album).hash(&mut h);
     format!("{:016x}", h.finish())
+}
+
+/// Id, name and file of the imported profiles `ids`, LUT and camera ones.
+fn entries<'a>(s: &'a Session, ids: &'a [String]) -> impl Iterator<Item = (&'a String, &'a String, &'a String)> {
+    let luts = s.lut_profiles.iter().map(|x| (&x.id, &x.name, &x.file));
+    luts.chain(s.dcp_profiles.iter().map(|x| (&x.id, &x.name, &x.file))).filter(|(id, ..)| ids.contains(id))
 }
 
 /// Refuse when the call says what it `expect`s (the `state` the person was asked about) and that isn't so any more.
@@ -95,12 +114,19 @@ const LABEL: &str = "Change Profile to “Color”";
 /// instead of to no profile.
 pub(super) fn delete(s: &mut Session, p: &Value, c: &str, ids: &[String]) -> Result<Value> {
     let album = album_param(p, c)?;
-    let used = usage(s, ids);
+    let used = usage(s, ids)?;
     expect_holds(s, p, c, ids, &used)?;
     // (for the History steps: gone from the lists once they are removed)
     let names: HashMap<String, String> = ids.iter().filter_map(|id| Some((id.clone(), s.profile_info(id)?.0.to_string()))).collect();
     remove_profiles(s, ids)?;
-    let moved = to_color(s, &used, &names, album);
+    let moved = s.apart_from_interaction(
+        |s| to_color(s, &used, &names, album),
+        |preview| {
+            if ids.contains(&preview.profile.id) {
+                preview.profile = on_color(&preview.profile);
+            }
+        },
+    );
     // (references name LUT profiles only)
     if !ids.iter().all(|id| super::dcp_profiles::is_dcp_id(id)) {
         crate::profile_refs::refresh(s);
@@ -109,28 +135,39 @@ pub(super) fn delete(s: &mut Session, p: &Value, c: &str, ids: &[String]) -> Res
 }
 
 /// Take the imported profiles `ids` (LUT or camera) out of the lists, the favourites and the recent list, and delete the
-/// library's copies of their files (never a file outside the library). All or nothing: when one copy can't be removed
-/// (in use, no access) or the prefs can't be saved, every profile stays as it was, with its copy, and the error says so.
+/// library's copies of their files (never a file outside the library, nor one another profile uses). All or nothing: when
+/// one copy can't be removed (in use, no access) or the prefs can't be saved, every profile stays as it was, with its
+/// copy, and the error says so.
 /// What a crash in between leaves is put right when the library opens ([`tidy_copies`]).
 fn remove_profiles(s: &mut Session, ids: &[String]) -> Result<()> {
-    let luts = s.lut_profiles.iter().map(|x| (&x.id, &x.name, &x.file));
-    let copies: Vec<(String, PathBuf)> = luts
-        .chain(s.dcp_profiles.iter().map(|x| (&x.id, &x.name, &x.file)))
-        .filter(|(id, ..)| ids.contains(id))
+    let luts = s.lut_profiles.iter().map(|x| (&x.id, &x.file));
+    let mut kept: HashSet<PathBuf> =
+        luts.chain(s.dcp_profiles.iter().map(|x| (&x.id, &x.file))).filter(|(id, _)| !ids.contains(id)).map(|(_, file)| file.into()).collect();
+    let copies: Vec<(String, PathBuf)> = entries(s, ids)
         .filter_map(|(_, name, file)| Some((name.clone(), super::lut_profiles::library_file(s, file)?)))
+        // (each once)
+        .filter(|(_, copy)| kept.insert(copy.clone()))
         .collect();
     let aside = set_aside(&copies)?;
     let before = (s.lut_profiles.clone(), s.dcp_profiles.clone(), s.deleted_profiles.clone(), s.profile_favorites.clone(), s.profile_recent.clone());
+    let going = s.profile_copies_going.clone();
     s.lut_profiles.retain(|x| !ids.contains(&x.id));
     s.dcp_profiles.retain(|x| !ids.contains(&x.id));
     s.deleted_profiles.extend(ids.iter().cloned());
+    s.profile_copies_going.extend(aside.iter().filter_map(|(_, now)| Some(now.file_name()?.to_str()?.to_string())));
     s.profile_favorites.retain(|f| !ids.contains(f));
     s.profile_recent.retain(|f| !ids.contains(f));
-    if let Err(e) = s.save_prefs_or_undo(|s| (s.lut_profiles, s.dcp_profiles, s.deleted_profiles, s.profile_favorites, s.profile_recent) = before) {
+    if let Err(e) = s.save_prefs_or_undo(|s| {
+        (s.lut_profiles, s.dcp_profiles, s.deleted_profiles, s.profile_favorites, s.profile_recent) = before;
+        s.profile_copies_going = going;
+    }) {
         aside.iter().for_each(|(copy, now)| put_back(now, copy));
         return Err(e);
     }
-    aside.iter().for_each(|(_, now)| discard(now));
+    // (prefs.json still names the removed ones until it is next written, which does no harm)
+    aside.iter().filter(|(_, now)| discard(now)).filter_map(|(_, now)| now.file_name()?.to_str()).for_each(|name| {
+        s.profile_copies_going.remove(name);
+    });
     for id in ids {
         s.media.imported_profiles.remove(id);
         s.media.camera_profiles.remove(id);
@@ -155,7 +192,9 @@ fn set_aside(copies: &[(String, PathBuf)]) -> Result<Vec<(PathBuf, PathBuf)>> {
             Err(e) => {
                 log::warn!("profiles: {} can't be removed: {e}", copy.display());
                 aside.iter().for_each(|(copy, now)| put_back(now, copy));
-                return Err(EngineError::Other(format!("“{name}” could not be deleted: {e}")));
+                return Err(EngineError::Other(format!(
+                    "The file of the profile “{name}” couldn't be deleted: {e}. Another app may have it open, or the library's folder may be write-protected"
+                )));
             }
         }
     }
@@ -169,10 +208,15 @@ fn put_back(now: &Path, copy: &Path) {
     }
 }
 
-/// Remove the copy set aside as `now`. One that stays is tried again when the library opens ([`tidy_copies`]).
-fn discard(now: &Path) {
-    if let Err(e) = std::fs::remove_file(now) {
-        log::warn!("profiles: a deleted profile's copy stays behind: {}: {e}", now.display());
+/// Remove the copy set aside as `now`; returns whether it is gone. One that stays is tried again when the library opens
+/// ([`tidy_copies`]).
+fn discard(now: &Path) -> bool {
+    match std::fs::remove_file(now) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            log::warn!("profiles: a deleted profile's copy stays behind: {}: {e}", now.display());
+            false
+        }
+        _ => true,
     }
 }
 
@@ -187,26 +231,20 @@ fn aside_name(f: &Path) -> PathBuf {
 }
 
 /// Finish the deletions that were cut short in the `Profiles/` folder `dir` of a library being opened, whose imported
-/// profiles have `files`: the copy of one still listed gets its name back, and the others go. Only names [`aside_name`]
-/// makes are touched.
-pub(crate) fn tidy_copies<'a>(dir: &Path, files: impl Iterator<Item = &'a str>) {
-    let ours = |f: &Path| {
-        let name = f.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(ASIDE));
-        name.is_some_and(|n| n.len() == 16 && n.bytes().all(|b| b.is_ascii_hexdigit()))
-    };
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    let left: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|f| ours(f)).collect();
-    if left.is_empty() {
-        return;
-    }
-    let listed: HashMap<PathBuf, PathBuf> =
-        files.filter_map(|f| super::dcp_profiles::copy_path(dir, f)).map(|copy| (aside_name(&copy), copy)).collect();
-    for now in left {
-        match listed.get(&now) {
-            Some(copy) if std::fs::symlink_metadata(copy).is_err() => put_back(&now, copy),
-            _ => discard(&now),
+/// profiles have `files`: the copy of one still listed gets its name back, and those `going` (saved with the deletion)
+/// are removed and leave that list. Any other file there isn't ours to remove, whatever its name.
+pub(crate) fn tidy_copies<'a>(dir: &Path, files: impl Iterator<Item = &'a str>, going: &mut BTreeSet<String>) {
+    for copy in files.filter_map(|f| super::dcp_profiles::copy_path(dir, f)) {
+        let now = aside_name(&copy);
+        if std::fs::symlink_metadata(&copy).is_err() && std::fs::symlink_metadata(&now).is_ok() {
+            put_back(&now, &copy);
         }
     }
+    going.retain(|name| {
+        // (only a name `aside_name` makes: the list comes from a file)
+        let ours = name.strip_suffix(ASIDE).is_some_and(|n| n.len() == 16 && n.bytes().all(|b| b.is_ascii_hexdigit()));
+        ours && !discard(&dir.join(name))
+    });
 }
 
 /// Color in place of the profile `from`, whose local tone choice stays: that is the photo's, not the profile's.
@@ -275,7 +313,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 vec![id.to_string()]
             };
-            let u = usage(s, &ids);
+            let u = usage(s, &ids)?;
             let mut out = usage_json(s, &u);
             out["state"] = json!(state(s, &ids, &u));
             out["ids"] = json!(ids);

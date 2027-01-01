@@ -837,7 +837,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Imported Profile",
             [],
             None,
-            "{id: lut:… | dcp:…, album?: name, expect?: state} — the user presets and photos using it move to Color (profile.usage tells which first): the photos in one undo step, a History step each at the end of their History (a photo gone back in History keeps its later steps); `album` puts those photos in a new album (not Local ones or ones in Recently Deleted); `expect`, the `state` profile.usage told, deletes nothing when other presets or photos use it by now → {deleted, presets: [{id, name, group}], photos, inRecentlyDeleted, forAlbum: count (of the photos, those an album can hold), album?: id}; a profile that can't be deleted is an error and changes nothing",
+            "{id: lut:… | dcp:…, album?: name, expect?: state} — the user presets and photos using it move to Color (profile.usage tells which first): the photos in one undo step, a History step each at the end of their History (a photo gone back in History keeps its later steps); `album` puts those photos in a new album (not Local ones or ones in Recently Deleted); `expect`, the `state` profile.usage told, deletes nothing when other presets or photos use it by now, or when the id names another profile or library → {deleted, presets: [{id, name, group}], photos, inRecentlyDeleted, forAlbum: count (of the photos, those an album can hold), album?: id}; a profile that can't be deleted is an error and changes nothing",
             always,
             |s, p| {
                 const C: &str = "profile.deleteImported";

@@ -21,7 +21,7 @@ fn temp_dir(tag: &str) -> PathBuf {
 }
 
 /// A warm `.cube` look of `n` points per axis: red up by `red`, blue down to `blue`.
-fn warm_cube(n: usize, red: f32, blue: f32) -> String {
+pub(super) fn warm_cube(n: usize, red: f32, blue: f32) -> String {
     let mut cube = format!("TITLE \"Warm Regression\"\nLUT_3D_SIZE {n}\n");
     let f = |v: usize| v as f32 / (n - 1) as f32;
     for b in 0..n {
@@ -36,7 +36,7 @@ fn warm_cube(n: usize, red: f32, blue: f32) -> String {
 
 /// `cube` imported from `src/Warm Regression Looks/warm.cube` into `s`, on its first photo at
 /// 100 %: the profile's id and the photo.
-fn import_on_first_photo(s: &mut Session, src: &Path, cube: &str) -> (String, PhotoId) {
+pub(super) fn import_on_first_photo(s: &mut Session, src: &Path, cube: &str) -> (String, PhotoId) {
     let pack = src.join("Warm Regression Looks");
     std::fs::create_dir_all(&pack).unwrap();
     std::fs::write(pack.join("warm.cube"), cube).unwrap();
@@ -51,7 +51,7 @@ fn import_on_first_photo(s: &mut Session, src: &Path, cube: &str) -> (String, Ph
 
 /// A new library with the warm look imported and on its first photo: the source folder and the library's (gone with the
 /// test), the session, the profile's id and the photo.
-fn library_with_warm_look(tag: &str) -> (TestDir, TestDir, Session, String, PhotoId) {
+pub(super) fn library_with_warm_look(tag: &str) -> (TestDir, TestDir, Session, String, PhotoId) {
     let (src, lib) = (TestDir::new(&format!("{tag}-src")), TestDir::new(&format!("{tag}-lib")));
     let mut s = Session::new().with_fs();
     s.open_library(&*lib, true).unwrap();
@@ -395,13 +395,17 @@ fn opening_a_library_tidies_copies_a_deletion_left_aside() {
     let aside = copy.with_file_name(format!("{}.deleted", &hash[..16]));
     std::fs::rename(&copy, &aside).unwrap();
     let left = copy.with_file_name("0123456789abcdef.deleted");
-    let theirs = copy.with_file_name("notes.deleted");
-    for f in [&left, &theirs] {
+    // (a file of someone else's may have any name, one like ours too)
+    let theirs = [copy.with_file_name("notes.deleted"), copy.with_file_name("fedcba9876543210.deleted"), lib.join("outside.deleted")];
+    for f in theirs.iter().chain([&left]) {
         std::fs::write(f, b"left").unwrap();
     }
-    // damaged prefs don't tell which copies are still needed: nothing goes
+    // the deletion noted what it was about to remove; names it can't have noted are left alone
     let prefs = lib.join("prefs.json");
-    let good = std::fs::read(&prefs).unwrap();
+    let mut saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&prefs).unwrap()).unwrap();
+    saved["profileCopiesGoing"] = json!(["0123456789abcdef.deleted", "notes.deleted", "../outside.deleted"]);
+    let good = serde_json::to_vec(&saved).unwrap();
+    // damaged prefs don't tell which copies are still needed: nothing goes
     std::fs::write(&prefs, b"{").unwrap();
     let mut s = Session::new().with_fs();
     s.open_library(&*lib, false).unwrap();
@@ -413,7 +417,7 @@ fn opening_a_library_tidies_copies_a_deletion_left_aside() {
     let mut s = Session::new().with_fs();
     s.open_library(&*lib, false).unwrap();
     assert!(copy.is_file() && !s.profile_is_missing(&id), "the listed profile has its copy again");
-    assert!(!left.exists() && theirs.exists());
+    assert!(!left.exists() && theirs.iter().all(|f| f.exists()));
 }
 
 /// Adds a copy of `photo` as a default preset with its profile leaves it, as imported on that profile, and selects it.

@@ -1184,6 +1184,9 @@ pub struct Session {
     pub dcp_profiles: Vec<cmd::dcp_profiles::DcpEntry>,
     /// Ids of the imported profiles deleted from this library ([`Session::profile_was_deleted`]).
     pub(crate) deleted_profiles: std::collections::BTreeSet<String>,
+    /// The names, in the library's `Profiles/` folder, of the copies of deleted profiles that may not be removed yet
+    /// ([`cmd::profile_delete::tidy_copies`]).
+    pub(crate) profile_copies_going: std::collections::BTreeSet<String>,
     /// Mask effect presets (the Masking panel's Effect menu).
     pub mask_effects: Vec<cmd::mask_effects::MaskEffect>,
     /// The effect a new mask of each kind (`brush`, `linear`…) starts with: the one last applied
@@ -1483,6 +1486,7 @@ impl Session {
             crop_aspects: Default::default(),
             dcp_profiles: Vec::new(),
             deleted_profiles: Default::default(),
+            profile_copies_going: Default::default(),
             mask_effects: Vec::new(),
             mask_tool_effects: Default::default(),
             label_sets: Vec::new(),
@@ -3923,6 +3927,39 @@ impl Session {
             self.write_deferred_sidecar(i.photo, i.deferred_sidecar);
         }
         Ok(())
+    }
+
+    /// The settings photo `p` has apart from a drag: what it comes back to when the drag is cancelled.
+    pub(crate) fn develop_without_preview<'a>(&'a self, p: &'a Photo) -> &'a Arc<DevelopSettings> {
+        self.interaction.as_ref().filter(|i| i.photo == p.id).map_or(&p.develop, |i| i.base())
+    }
+
+    /// Run `edit`, one that isn't about the drag in progress, as if there were none: it works on the settings without the
+    /// drag's preview and commits nothing of it. The drag then goes on over what the edit left: `adapt` changes the
+    /// previewed settings to suit it, and ending or cancelling the drag comes back to it. (`edit` leaves the masks alone.)
+    pub(crate) fn apart_from_interaction<T>(
+        &mut self,
+        edit: impl FnOnce(&mut Self) -> Result<T>,
+        adapt: impl FnOnce(&mut DevelopSettings),
+    ) -> Result<T> {
+        let shown = self.interaction.as_ref().and_then(|i| self.catalog.photo(i.photo)).map(|p| (p.develop.clone(), p.edited.clone()));
+        let Some((mut i, (mut preview, preview_edited))) = self.interaction.take().zip(shown) else { return edit(self) };
+        let base = i.base().clone();
+        let base_edited = i.superseded.as_ref().map_or(&i.original_edited, |(_, edited)| edited).clone();
+        let set = |settings, edited| Op::SetDevelop { id: i.photo, settings, label: i.label.clone(), edited };
+        let done = self.apply_silent(set(base.clone(), base_edited)).and_then(|()| edit(self));
+        if let Some(p) = self.catalog.photo(i.photo) {
+            let after = (p.develop.clone(), p.edited.clone());
+            adapt(Arc::make_mut(&mut preview));
+            let shown = self.apply_silent(set(preview, preview_edited));
+            if after.0 != base {
+                // (not a rebase: the masks are as they were, so what the drag did to them still stands)
+                i.superseded = Some(after);
+            }
+            self.interaction = Some(i);
+            shown?;
+        }
+        done
     }
 
     pub fn cancel_interaction(&mut self) -> Result<()> {
