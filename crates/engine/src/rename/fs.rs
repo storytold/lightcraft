@@ -223,7 +223,7 @@ impl RealFs {
         let copied = copied
             // after the bytes, so a read-only original can't stop the writes
             .and_then(|_| keep_permissions(&f, &checked))
-            .and_then(|()| f.sync_all());
+            .and_then(|()| lightcraft_catalog::safe_file::sync_file(&f));
         drop(f);
         let placed = copied.and_then(|()| self.rename_no_replace(&partial, b));
         if placed.is_err() {
@@ -703,6 +703,11 @@ pub(crate) fn move_folder_across_volumes(a: &Path, b: &Path, watch: &CopyWatch<'
         copied.dirs.push((Checked { path: a.to_path_buf(), stamp: None }, Checked { path: partial.clone(), stamp: None }));
         copied.still_whole(watch)?;
         keep_folder_attributes(a, &partial);
+        // (the originals go later: a power cut then must not take the copies' names)
+        for (_, copy) in &copied.dirs {
+            watch.check()?;
+            sync_names(&copy.path)?;
+        }
         watch.check()?;
         if b.exists() {
             return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{} already exists", b.display())));
@@ -724,6 +729,12 @@ pub(crate) fn move_folder_across_volumes(a: &Path, b: &Path, watch: &CopyWatch<'
             // (joining an empty path would leave a slash at the end)
             copy.path = if rel.as_os_str().is_empty() { b.to_path_buf() } else { b.join(rel) };
         }
+    }
+    if let Err(e) = sync_parent(b) {
+        return Err(match copied.remove_copies() {
+            Ok(()) => e,
+            Err(left) => std::io::Error::new(e.kind(), format!("{e}; some of the copy is still at {} ({left})", b.display())),
+        });
     }
     Ok(copied)
 }
@@ -834,7 +845,7 @@ fn keep_file_attributes(a: &Path, b: &Path) {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(b, std::fs::Permissions::from_mode(of.permissions().mode() & 0o777))?;
         }
-        kept
+        stay_private_without(ACCESS_LIST, a, b, &of).and(kept)
     });
     if let Err(e) = kept {
         log::warn!("{}: not all dates and attributes of the original could be kept: {e}", b.display());
@@ -846,7 +857,8 @@ fn keep_file_attributes(a: &Path, b: &Path) {
 fn keep_folder_attributes(a: &Path, b: &Path) {
     let kept = std::fs::metadata(a).and_then(|of| {
         let f = std::fs::File::open(b)?;
-        copy_xattrs(a, &f).and(f.set_times(times_of(&of))).and(keep_permissions(&f, &of))
+        let kept = copy_xattrs(a, &f).and(f.set_times(times_of(&of))).and(keep_permissions(&f, &of));
+        stay_private_without(ACCESS_LIST, a, b, &of).and(kept)
     });
     if let Err(e) = kept {
         log::warn!("{}: not all dates and attributes of the original could be kept: {e}", b.display());
@@ -876,36 +888,93 @@ fn times_of(of: &std::fs::Metadata) -> std::fs::FileTimes {
 /// Copies the extended attributes of `a` to the open file or folder `b`: all are tried, the first error is returned.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn copy_xattrs(a: &Path, b: &std::fs::File) -> std::io::Result<()> {
-    use rustix::fs::{XattrFlags, fgetxattr, flistxattr, fsetxattr};
-    use rustix::io::Errno;
-    let from = std::fs::File::open(a)?;
-    // (asked with a buffer that grows: macOS refuses the empty one that asks for the size)
-    let whole = |read: &dyn Fn(&mut [u8]) -> Result<usize, Errno>| {
-        let mut buf = vec![0u8; 4 << 10];
-        loop {
-            match read(&mut buf) {
-                Ok(n) => {
-                    buf.truncate(n);
-                    return Ok(buf);
-                }
-                Err(Errno::RANGE) if buf.len() < 256 << 20 => buf.resize(buf.len() * 4, 0),
-                Err(e) => return Err(e),
-            }
-        }
-    };
-    let names = whole(&|buf| flistxattr(&from, buf))?;
+    use rustix::fs::{XattrFlags, fsetxattr};
     let mut first = Ok(());
-    for name in names.split(|b| *b == 0).filter(|n| !n.is_empty()) {
-        // (the system's own mark of which app wrote a file: it sets it itself and refuses it from others)
-        if name == b"com.apple.provenance" || (cfg!(target_os = "linux") && !name.starts_with(b"user.")) {
-            continue;
-        }
-        let copied = whole(&|buf| fgetxattr(&from, name, buf)).and_then(|value| fsetxattr(b, name, &value, XattrFlags::empty()));
-        if let Err(e) = copied {
+    for (name, value) in xattrs(&std::fs::File::open(a)?)? {
+        if let Err(e) = value.and_then(|value| fsetxattr(b, name.as_slice(), &value, XattrFlags::empty())) {
             first = first.and(Err(std::io::Error::from(e)));
         }
     }
     first
+}
+
+/// An extended attribute's name, and its value or why it can't be read.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+type Xattr = (Vec<u8>, Result<Vec<u8>, rustix::io::Errno>);
+
+/// The extended attributes of an open file or folder that are its user's to keep. On Linux that includes the access lists.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn xattrs(f: &std::fs::File) -> std::io::Result<Vec<Xattr>> {
+    use rustix::fs::{fgetxattr, flistxattr};
+    let names = whole_xattr(&|buf| flistxattr(f, buf))?;
+    // (the provenance mark says which app wrote a file: the system sets it itself and refuses it from others)
+    let kept = |n: &&[u8]| {
+        !n.is_empty()
+            && *n != b"com.apple.provenance"
+            && (!cfg!(target_os = "linux") || n.starts_with(b"user.") || n.starts_with(b"system.posix_acl_"))
+    };
+    Ok(names.split(|b| *b == 0).filter(kept).map(|n| (n.to_vec(), whole_xattr(&|buf| fgetxattr(f, n, buf)))).collect())
+}
+
+/// Asks with a buffer that grows: macOS refuses the empty one that asks for the size.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn whole_xattr(read: &dyn Fn(&mut [u8]) -> Result<usize, rustix::io::Errno>) -> Result<Vec<u8>, rustix::io::Errno> {
+    let mut buf = vec![0u8; 4 << 10];
+    loop {
+        match read(&mut buf) {
+            Ok(n) => {
+                buf.truncate(n);
+                return Ok(buf);
+            }
+            Err(rustix::io::Errno::RANGE) if buf.len() < 256 << 20 => buf.resize(buf.len() * 4, 0),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Linux's list of who else may open a file, beyond its mode.
+const ACCESS_LIST: &str = "system.posix_acl_access";
+
+/// Where the drive of the copy `b` did not take the access list `list` of `a`, only the owner may open `b`: with a list, the
+/// group's part of the mode is the most anyone on it may do, so without it the group could read what the list kept from it.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn stay_private_without(list: &str, a: &Path, b: &Path, of: &std::fs::Metadata) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let on = |p: &Path| whole_xattr(&|buf| rustix::fs::getxattr(p, list, buf));
+    match on(a) {
+        Ok(original) if on(b).ok().as_ref() != Some(&original) => {
+            std::fs::set_permissions(b, std::fs::Permissions::from_mode(of.permissions().mode() & 0o700))
+        }
+        _ => Ok(()),
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn stay_private_without(_list: &str, _a: &Path, _b: &Path, _of: &std::fs::Metadata) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Tells one set of extended attributes (Finder tags) from another: changing them leaves the file's size and date as they
+/// were. `None` where they can't be read.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn attributes_mark(p: &Path) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    // (macOS sets these by itself when the file is only opened)
+    let opened = [b"com.apple.lastuseddate#PS".as_slice(), b"com.apple.macl", b"com.apple.quarantine"];
+    let (file, _) = crate::import_move::open_input(p).ok()?;
+    let mut all = xattrs(&file).ok()?;
+    all.retain(|(name, _)| !opened.contains(&name.as_slice()));
+    all.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut mark = std::hash::DefaultHasher::new();
+    for (name, value) in all {
+        (name, value.ok()).hash(&mut mark);
+    }
+    Some(mark.finish())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn attributes_mark(_p: &Path) -> Option<u64> {
+    None
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -914,7 +983,7 @@ fn copy_xattrs(_a: &Path, _b: &std::fs::File) -> std::io::Result<()> {
 }
 
 /// What a file was when it was checked, to tell later whether it is still that file with those
-/// contents: its identity where the system has one, its size and its modification time.
+/// contents: its identity where the system has one, its size, its modification time and its attributes.
 #[cfg(not(windows))]
 type FileId = (u64, u64);
 #[cfg(windows)]
@@ -925,6 +994,7 @@ struct Stamp {
     id: Option<FileId>,
     len: u64,
     modified: Option<std::time::SystemTime>,
+    attributes: Option<u64>,
 }
 
 impl Stamp {
@@ -939,7 +1009,8 @@ impl Stamp {
         let id = std::fs::File::open(p).ok().and_then(|f| lightcraft_catalog::safe_file::open_full_file_id(&f));
         #[cfg(not(any(unix, windows)))]
         let id = None;
-        Ok(Stamp { id, len: m.len(), modified: m.modified().ok() })
+        let attributes = if m.is_file() { attributes_mark(p) } else { None };
+        Ok(Stamp { id, len: m.len(), modified: m.modified().ok(), attributes })
     }
 }
 
@@ -1190,7 +1261,7 @@ fn remove_if_unchanged(f: &Checked) -> std::io::Result<()> {
     RealFs.rename_no_replace(&f.path, &aside)?;
     // (some shares make a file's identity up from its name, so the renamed file is compared without it: it was the
     // checked one, identity included, just before)
-    let same = |now: Stamp| f.stamp.is_some_and(|s| (s.len, s.modified) == (now.len, now.modified));
+    let same = |now: Stamp| f.stamp.is_some_and(|s| (s.len, s.modified, s.attributes) == (now.len, now.modified, now.attributes));
     if is_checked.unwrap_or(false) && Stamp::of(&aside).is_ok_and(same) {
         // (a share that drops now leaves the file under the hidden name: it gets its own name back)
         return std::fs::remove_file(&aside).map_err(|e| match RealFs.rename_no_replace(&aside, &f.path) {
@@ -1214,10 +1285,15 @@ fn remove_if_unchanged(f: &Checked) -> std::io::Result<()> {
 /// write to but not read) leaves nothing more to do.
 #[cfg(unix)]
 fn sync_parent(b: &Path) -> std::io::Result<()> {
+    sync_names(b.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new(".")))
+}
+
+/// Makes the names in the folder `dir` durable, as [`sync_parent`] says.
+#[cfg(unix)]
+fn sync_names(dir: &Path) -> std::io::Result<()> {
     use rustix::io::Errno;
-    let dir = b.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let cannot = [Errno::INVAL, Errno::NOTSUP, Errno::OPNOTSUPP, Errno::NOTTY, Errno::NOSYS, Errno::ACCESS];
-    match std::fs::File::open(dir).and_then(|d| d.sync_all()) {
+    match std::fs::File::open(dir).and_then(|d| lightcraft_catalog::safe_file::sync_file(&d)) {
         Err(e) if !cannot.iter().any(|n| e.raw_os_error() == Some(n.raw_os_error())) => Err(e),
         _ => Ok(()),
     }
@@ -1226,6 +1302,11 @@ fn sync_parent(b: &Path) -> std::io::Result<()> {
 /// Windows can't open a folder to sync it (NTFS journals the new name), and the web has none.
 #[cfg(not(unix))]
 fn sync_parent(_b: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn sync_names(_dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
@@ -1770,6 +1851,92 @@ mod folder_move_tests {
             assert_eq!(original, copy);
         }
         assert!(!tagged || !both[0].1.2.is_empty(), "the tag arrived");
+    }
+
+    /// A tag changed after the copy leaves the file's size and date as they were, but the copy has the old one: it isn't
+    /// taken for the folder, and the original stays. What macOS notes when a file is opened is no such change.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn an_original_tagged_after_the_copy_is_kept() {
+        use rustix::fs::{XattrFlags, setxattr};
+        let dir = scratch("tagged");
+        let tags: &[(&str, bool)] =
+            if cfg!(target_os = "macos") { &[("user.tag", true), ("com.apple.lastuseddate#PS", false)] } else { &[("user.tag", true)] };
+        for (tag, counts) in tags {
+            let a = dir.join("trip");
+            std::fs::create_dir_all(&a).unwrap();
+            std::fs::write(a.join("a.jpg"), b"A").unwrap();
+            let copied = unwatched(|w| move_folder_across_volumes(&a, &dir.join("copy"), w)).unwrap();
+            let tagged = setxattr(a.join("a.jpg"), *tag, b"red", XattrFlags::empty()).is_ok();
+            let whole = unwatched(|w| copied.still_whole(w)).is_ok();
+            let removed = copied.remove_originals().is_ok();
+            let there = a.join("a.jpg").exists();
+            std::fs::remove_dir_all(&dir).unwrap();
+            // (tmpfs of an old kernel has no user attributes)
+            if tagged {
+                assert_eq!((whole, removed, there), (!counts, !counts, *counts), "{tag}");
+            }
+        }
+    }
+
+    /// An access list goes along, and where the copy didn't get it, only its owner can open it.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_copy_is_no_more_open_than_its_original() {
+        use rustix::fs::{XattrFlags, getxattr, setxattr};
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("access-list");
+        let (a, b) = (dir.join("trip"), dir.join("copy"));
+        std::fs::create_dir_all(&a).unwrap();
+        for n in ["a.jpg", "other.jpg"] {
+            std::fs::write(a.join(n), b"A").unwrap();
+            std::fs::set_permissions(a.join(n), std::fs::Permissions::from_mode(0o640)).unwrap();
+        }
+        // the owner may write, user 12345 may read, the group may do nothing: (tag, rights, id) for each, and the mask
+        let mut list = 2u32.to_le_bytes().to_vec();
+        for (tag, rights, id) in [(1u16, 6u16, u32::MAX), (2, 4, 12345), (4, 0, u32::MAX), (0x10, 4, u32::MAX), (0x20, 0, u32::MAX)] {
+            list.extend([tag.to_le_bytes(), rights.to_le_bytes()].concat());
+            list.extend(id.to_le_bytes());
+        }
+        // (macOS has no such lists: any attribute shows there what happens without it)
+        let name = if cfg!(target_os = "linux") { super::ACCESS_LIST } else { "user.list" };
+        let listed = setxattr(a.join("a.jpg"), name, &list, XattrFlags::empty()).is_ok();
+        let copied = unwatched(|w| move_folder_across_volumes(&a, &b, w));
+        let mode = |n: &str| std::fs::metadata(b.join(n)).unwrap().permissions().mode() & 0o777;
+        let mut buf = [0u8; 256];
+        let arrived = getxattr(b.join("a.jpg"), name, &mut buf).map(|n| buf[..n].to_vec());
+        let with = mode("a.jpg");
+        let without = ["a.jpg", "other.jpg"].map(|n| {
+            let _ = rustix::fs::removexattr(b.join(n), name);
+            std::fs::set_permissions(b.join(n), std::fs::Permissions::from_mode(0o640)).unwrap();
+            super::stay_private_without(name, &a.join(n), &b.join(n), &std::fs::metadata(a.join(n)).unwrap()).unwrap();
+            mode(n)
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+        copied.unwrap();
+        // (a drive without access lists: nothing to lose)
+        if listed {
+            assert_eq!((arrived.unwrap(), with), (list, 0o640));
+            assert_eq!(without, [0o600, 0o640], "only the one that had a list is closed");
+        }
+    }
+
+    /// Before the originals can go, every folder of the copy and the one it is in are on disk, so a power cut can't take
+    /// the copies' names.
+    #[cfg(unix)]
+    #[test]
+    fn the_folders_of_a_copy_are_synced() {
+        let syncs = lightcraft_catalog::safe_file::syncs_on_this_thread;
+        let dir = scratch("synced");
+        let a = dir.join("trip");
+        std::fs::create_dir_all(a.join("one/two")).unwrap();
+        std::fs::write(a.join("one/two/a.jpg"), b"A").unwrap();
+        let before = syncs();
+        unwatched(|w| move_folder_across_volumes(&a, &dir.join("copy"), w)).unwrap();
+        let (files, folders, parent) = (1, 3, 1);
+        let seen = syncs() - before;
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(seen >= files + folders + parent, "{seen}");
     }
 }
 
