@@ -849,6 +849,42 @@ fn faces_people_pages_can_be_retried_and_reject_a_changed_list() {
     assert!(s.execute("faces.people", &next).is_err(), "a changed list must start over");
 }
 
+#[test]
+fn faces_people_can_continue_after_a_name_that_exceeds_the_page_budget() {
+    let mut s = Session::with_demo();
+    let (a, _) = two_photos(&s);
+    // The first chunk's byte limit falls inside `é`. The controls expand to six bytes each on the wire.
+    let name = format!("{}é{}A", "A".repeat((1 << 20) - 1), "\u{0001}".repeat(1 << 20));
+    set_regions(&mut s, a, vec![region(0.1, Some(&name)), region(0.5, Some("Zoe"))]);
+    let first = s.execute("faces.people", &json!({"sort": "name", "limit": 1})).unwrap();
+    let cards = first["people"].as_array().unwrap();
+    assert_eq!(cards.len(), 1);
+    assert!(cards[0]["name"].is_null());
+    let name_cursor = cards[0]["nameCursor"].as_str().unwrap();
+    let fetch = |cursor: &Value| json!({"sort": "name", "cursor": cursor});
+    let last = s.execute("faces.people", &fetch(&first["nextCursor"])).unwrap();
+    assert_eq!(last["people"][0]["name"], "Zoe");
+    assert!(last["nextCursor"].is_null());
+
+    let (prefix, _) = name_cursor.rsplit_once(':').unwrap();
+    for invalid in [format!("{prefix}:{}", 1 << 20), format!("{prefix}:{}", name.len())] {
+        assert!(s.execute("faces.people", &fetch(&json!(invalid))).is_err());
+    }
+    let mut cursor = json!(name_cursor);
+    let mut fetched = String::new();
+    while !cursor.is_null() {
+        let part = s.execute("faces.people", &fetch(&cursor)).unwrap();
+        let text = part["namePart"].as_str().unwrap();
+        assert!(!text.is_empty());
+        fetched.push_str(text);
+        assert!(name.starts_with(&fetched), "name chunks must advance in order");
+        cursor = part["nextCursor"].clone();
+    }
+    assert!(fetched == name, "the name must survive paging in full");
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann")), region(0.5, Some("Zoe"))]);
+    assert!(s.execute("faces.people", &fetch(&json!(name_cursor))).is_err());
+}
+
 /// Renaming onto someone else is refused until merge is asked for; then one undo step restores both people.
 #[test]
 fn rename_person_refuses_a_merge_until_it_is_asked_for() {

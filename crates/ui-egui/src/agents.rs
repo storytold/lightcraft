@@ -193,11 +193,12 @@ mod tests {
         let mut meta = photo.meta.clone();
         // Escaped names make a full list exceed the wire limit without requiring a huge catalog.
         let suffix = "\"".repeat(60 * 1024);
+        let oversized = format!("00{}", "a".repeat((7 << 20) - 2));
         meta.regions = (0..80)
             .map(|i| lightcraft_meta::Region {
                 rect: lightcraft_geom::Rect { x0: 0.1, y0: 0.1, x1: 0.3, y1: 0.3 },
                 kind: lightcraft_meta::RegionKind::Face,
-                name: Some(format!("{i:02}{suffix}")),
+                name: Some(if i == 0 { oversized.clone() } else { format!("{i:02}{suffix}") }),
                 description: None,
             })
             .collect();
@@ -215,7 +216,25 @@ mod tests {
                 let page = client.call("engine.execute", json!({"command": "faces.people", "params": {"cursor": cursor}})).unwrap();
                 let rows = page["people"].as_array().unwrap();
                 assert!(!rows.is_empty());
-                cards.extend(rows.iter().map(|row| row["name"].as_str().unwrap()[..2].parse::<usize>().unwrap()));
+                for row in rows {
+                    let mut name_cursor = row["nameCursor"].clone();
+                    let mut assembled = String::new();
+                    while !name_cursor.is_null() {
+                        let part = client.call("engine.execute", json!({"command": "faces.people", "params": {"cursor": name_cursor}})).unwrap();
+                        let text = part["namePart"].as_str().unwrap();
+                        assert!(!text.is_empty());
+                        assembled.push_str(text);
+                        assert!(oversized.starts_with(&assembled));
+                        name_cursor = part["nextCursor"].clone();
+                    }
+                    let name = if let Some(name) = row["name"].as_str() {
+                        name
+                    } else {
+                        assert!(assembled == oversized, "the complete oversized name must fit across live replies");
+                        &assembled
+                    };
+                    cards.push(name[..2].parse::<usize>().unwrap());
+                }
                 assert!(cards.len() <= 80, "the cursor must advance without repeating cards");
                 cursor = page["nextCursor"].clone();
                 if cursor.is_null() {

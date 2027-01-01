@@ -327,8 +327,10 @@ nothing in the header overlaps.
 `faces.people {sort?: "photos" | "name", limit?, cursor?}` returns a page of cards as data, with the total card count and
 `nextCursor`. Start without a cursor and pass `nextCursor` as `cursor` with the same sort until it is `null`. An optional
 positive `limit` caps the number of cards. The serialized cards and their separators also have a 6 MiB budget per page.
-If the list changes between calls, start again without a cursor. A single card that exceeds the page budget returns an
-error.
+If a name would make its card exceed the page budget, the card has `name: null` and a `nameCursor`. To recover its
+full name, pass `nameCursor` as `cursor` with the same sort. Append each returned `namePart` in order, passing its
+`nextCursor` back until it is `null`. Use the card page's own `nextCursor` to continue listing cards. If the list
+changes between calls, start again without a cursor.
 
 Right-click a person's card, or use **Rename Person…** on their page, to rename every face of that person in the library
 at once (`faces.renamePerson`). The name is matched the way the cards are grouped (trimmed, ignoring capitalization) and
