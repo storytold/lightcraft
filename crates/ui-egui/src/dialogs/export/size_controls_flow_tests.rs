@@ -292,6 +292,20 @@ fn export_size_full_size_roundtrip_retains_resize_and_dont_enlarge_while_ppi_sta
     assert_eq!(r.unchanged_document(), before);
 }
 
+/// A HEIC file has no resolution written, so the field can't be edited there. Back on JPEG it can.
+#[test]
+fn the_resolution_is_editable_only_in_a_format_that_has_it_written() {
+    let mut r = Review::new();
+    for (format, editable) in [(F::Heic, false), (F::Jpeg, true)] {
+        let Some(Dialog::Export { opts, .. }) = &mut r.app.ui.dialog else { panic!("not Export") };
+        opts.format = format;
+        r.frame(vec![]);
+        r.frame(vec![]);
+        let field = r.hits.iter().find(|(name, _)| name == "sliderValue:export.ppi");
+        assert_eq!(field.is_some_and(|(_, hit)| hit.enabled), editable, "{format:?}");
+    }
+}
+
 #[test]
 fn export_size_cancel_and_actual_no_writer_confirmation_preserve_the_size_draft_without_work() {
     for confirm in [false, true] {

@@ -212,7 +212,7 @@ pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: 
     export_color_rows(ui, t, opts);
     export_quality_rows(ui, t, opts, limit_kb);
     if opts.format.is_rendered() {
-        export_size(ui, full_size, resize, &mut opts.ppi);
+        export_size(ui, full_size, resize, &mut opts.ppi, opts.format != lightcraft_engine::export::ExportFormat::Heic);
         if opts.format == lightcraft_engine::export::ExportFormat::Jpeg && *limit_kb > 0 && size_limit_tight(app, held, *full_size, resize, *limit_kb)
         {
             export_limit_warning(ui, t);
@@ -335,7 +335,8 @@ fn export_format_rows(app: &LightcraftApp, ui: &mut egui::Ui, t: &Tokens, opts: 
         opts.bit_depth = None;
     }
     if opts.format == F::Heic {
-        let note = "HEIC stores color at half resolution and has no transparency: transparent areas are written white.";
+        let note =
+            "HEIC stores color at half resolution and has no transparency: transparent areas are written white. The resolution (ppi) is not written.";
         ui.label(egui::RichText::new(crate::i18n::tr(note)).color(t.text_dim));
     }
     let rendered = opts.format.is_rendered();

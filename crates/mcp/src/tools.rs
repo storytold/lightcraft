@@ -268,7 +268,7 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
                     "megapixels": {"type": "number", "description": "Output size in megapixels"},
                     "percent": {"type": "number", "description": "Output size as a percentage of full size"},
                     "dontEnlarge": {"type": "boolean", "description": "Never upscale past the photo's own size (default true)"},
-                    "ppi": {"type": "integer", "description": "Print resolution written into the file (default 240)"},
+                    "ppi": {"type": "integer", "description": "Print resolution written into the file (default 240); not written into HEIC"},
                     "quality": {"type": "integer", "description": "JPEG/AVIF/lossy JPEG XL quality 1..100"},
                     "jxlLossless": {"type": "boolean", "description": "JPEG XL: mathematically lossless (quality unused); default false"},
                     "jxlEffort": {"type": "string", "enum": ["fast", "normal"], "description": "JPEG XL encoder effort: normal (default) makes files about a quarter smaller than fast, in about twice the time"},

@@ -400,8 +400,9 @@ pub(super) const START_NUMBER: ControlSpec = spec("export.startNumber", "Start n
 
 const PPI: ControlSpec = spec("export.ppi", "Resolution (ppi)", 1.0, 1200.0, 240.0, 1.0);
 
-/// Image Sizing: full size, or a resize mode and its value(s), don't enlarge, ppi.
-pub(super) fn export_size(ui: &mut egui::Ui, full: &mut bool, r: &mut lightcraft_engine::export::Resize, ppi: &mut u16) {
+/// Image Sizing: full size, or a resize mode and its value(s), don't enlarge, ppi (shown but not editable in a format that
+/// has none written: not `writes_ppi`).
+pub(super) fn export_size(ui: &mut egui::Ui, full: &mut bool, r: &mut lightcraft_engine::export::Resize, ppi: &mut u16, writes_ppi: bool) {
     use lightcraft_engine::export::ResizeMode as R;
     const MODES: [(R, &str, &str); 8] = [
         (R::LongEdge, "Long Edge", "longEdge"),
@@ -448,7 +449,7 @@ pub(super) fn export_size(ui: &mut egui::Ui, full: &mut bool, r: &mut lightcraft
         check(ui, "check:exportDontEnlarge", "Don't enlarge", &mut r.dont_enlarge);
     }
     let mut p = *ppi as f64;
-    if num(ui, &PPI, &mut p) {
+    if ui.add_enabled_ui(writes_ppi, |ui| num(ui, &PPI, &mut p)).inner {
         *ppi = p as u16;
     }
 }
