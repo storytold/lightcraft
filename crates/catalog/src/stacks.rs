@@ -280,7 +280,7 @@ impl Catalog {
     pub fn one_per_shot(&self, ids: &[PhotoId]) -> Vec<PhotoId> {
         let mut frames = self.one_per_file(ids);
         let raws = self.raw_shots(&frames);
-        frames.retain(|id| !self.is_beside_raw(*id, &raws));
+        frames.retain(|id| self.raw_beside(*id, &raws).is_none());
         frames
     }
 
@@ -320,6 +320,9 @@ impl Catalog {
                 None => loose.push(*id),
             }
         }
+        self.stacks_as_raws(&mut sets, &loose);
+        let in_stacks: HashSet<PhotoId> = sets.iter().flatten().copied().collect();
+        loose.retain(|id| !in_stacks.contains(id));
         let mut timed: Vec<Timed<'_>> = loose
             .iter()
             .filter_map(|id| self.photos.get(id))
@@ -339,9 +342,24 @@ impl Catalog {
         timed.retain(|x| !self.is_copy(x.2) || self.file_of(x.2).is_none_or(|path| !stacked.contains(path)));
         // nor is the JPEG beside a raw that is a frame already or may become one
         let raws = self.raw_shots(sets.iter().flatten().chain(timed.iter().map(|x| &x.2)));
-        timed.retain(|x| !self.is_beside_raw(x.2, &raws));
+        timed.retain(|x| self.raw_beside(x.2, &raws).is_none());
         sets.extend(self.loose_sets(timed));
         sets
+    }
+
+    /// A stacked bracket (one of `sets`) of JPEGs whose raws are all in another stack or among the unstacked photos
+    /// `loose` is merged as those raws, and once.
+    fn stacks_as_raws(&self, sets: &mut Vec<Vec<PhotoId>>, loose: &[PhotoId]) {
+        let loose = self.one_per_file(loose);
+        let raws = self.raw_shots(sets.iter().flatten().chain(&loose));
+        for set in sets.iter_mut() {
+            let as_raws = set.iter().map(|id| if self.is_raw(*id) { Some(*id) } else { self.raw_beside(*id, &raws) });
+            if let Some(as_raws) = as_raws.collect() {
+                *set = as_raws;
+            }
+        }
+        let mut framed = HashSet::new();
+        sets.retain(|set| set.iter().filter(|id| framed.insert(**id)).count() > 0);
     }
 
     /// The bracket sets among unstacked photos, in capture order. The photos' own brackets come first, looked for without
@@ -468,16 +486,26 @@ impl Catalog {
         self.photos.get(&id).is_some_and(|p| p.copy_of.is_some())
     }
 
-    /// The shots ([`shot_of`]) the raws among `ids` are of. A raw in Recently Deleted leaves its shot to the image beside it.
-    fn raw_shots<'a>(&self, ids: impl IntoIterator<Item = &'a PhotoId>) -> HashSet<(String, String)> {
-        let raw = |id: &&PhotoId| self.photos.get(id).is_some_and(|p| p.kind == MediaKind::Raw && !p.deleted);
-        ids.into_iter().filter(raw).filter_map(|id| shot_of(self.file_of(*id)?)).collect()
+    /// A raw in Recently Deleted leaves its shot to the image beside it.
+    fn is_raw(&self, id: PhotoId) -> bool {
+        self.photos.get(&id).is_some_and(|p| p.kind == MediaKind::Raw && !p.deleted)
     }
 
-    /// Whether photo `id` is an image of one of the shots `raws`.
-    fn is_beside_raw(&self, id: PhotoId, raws: &HashSet<(String, String)>) -> bool {
-        self.photos.get(&id).is_some_and(|p| p.kind == MediaKind::Image)
-            && self.file_of(id).and_then(shot_of).is_some_and(|shot| raws.contains(&shot))
+    /// The raws among `ids` by the shot ([`shot_of`]) they are of, the first one of each.
+    fn raw_shots<'a>(&self, ids: impl IntoIterator<Item = &'a PhotoId>) -> HashMap<(String, String), PhotoId> {
+        let mut raws = HashMap::new();
+        for id in ids.into_iter().filter(|id| self.is_raw(**id)) {
+            if let Some(shot) = self.file_of(*id).and_then(shot_of) {
+                raws.entry(shot).or_insert(*id);
+            }
+        }
+        raws
+    }
+
+    /// The one of `raws` that photo `id` is an image beside.
+    fn raw_beside(&self, id: PhotoId, raws: &HashMap<(String, String), PhotoId>) -> Option<PhotoId> {
+        let image = self.photos.get(&id).is_some_and(|p| p.kind == MediaKind::Image);
+        raws.get(&image.then(|| self.file_of(id).and_then(shot_of)).flatten()?).copied()
     }
 
     /// The files the photos of `sets` are of.
@@ -494,12 +522,12 @@ impl Catalog {
     }
 }
 
-/// What a raw and the JPEG beside it have in common: their folder (on Windows a path may have either slash) and their
-/// file name without its extension, in lower case.
+/// What a raw and the JPEG beside it have in common: their folder (on Windows a path may have either slash; elsewhere a
+/// backslash is part of a name) and their file name without its extension, in lower case.
 fn shot_of(path: &str) -> Option<(String, String)> {
-    let (folder, name) = path.split_at(path.rfind(['/', '\\']).map_or(0, |i| i + 1));
+    let (folder, name) = path.split_at(path.rfind(std::path::is_separator).map_or(0, |i| i + 1));
     let (stem, _) = name.rsplit_once('.')?;
-    Some((folder.replace('\\', "/"), stem.to_lowercase()))
+    Some((folder.replace(std::path::is_separator, "/"), stem.to_lowercase()))
 }
 
 /// A photo in a capture run: capture second, file name, id, shutter seconds, EV.
@@ -933,7 +961,19 @@ mod tests {
         c.apply(Op::RemoveStack { id: pair }).unwrap();
         let id = c.alloc_stack_id();
         c.apply(Op::AddStack { stack: Stack { id, photos: raws.clone(), collapsed: false } }).unwrap();
-        assert_eq!(c.bracket_sets(&all), vec![raws]);
+        assert_eq!(c.bracket_sets(&all), vec![raws.clone()]);
+        let of_jpegs = c.alloc_stack_id();
+        c.apply(Op::AddStack { stack: Stack { id: of_jpegs, photos: jpegs.clone(), collapsed: false } }).unwrap();
+        assert_eq!(c.bracket_sets(&all), vec![raws.clone()], "two stacks of the same shots");
+        c.apply(Op::RemoveStack { id }).unwrap();
+        assert_eq!(c.bracket_sets(&all), vec![raws], "a stack of the JPEGs only");
+        assert_eq!(c.bracket_sets(&jpegs), vec![jpegs], "the raws weren't asked for");
+    }
+
+    #[test]
+    fn a_backslash_separates_folders_on_windows_only() {
+        assert_eq!(shot_of("/p/trip/A.NEF"), shot_of("/p/trip/a.jpg"));
+        assert_eq!(shot_of("/p/trip/A.NEF") == shot_of("/p/trip\\a.jpg"), cfg!(windows));
     }
 
     #[test]
