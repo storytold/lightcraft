@@ -725,16 +725,22 @@ fn ui_commands_1(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             Ok(Value::Null)
         }
         "view.gridInfo" => {
-            // {info?: filename | exposure | date} (cycles when omitted)
+            // {info?: filename | exposure | date | none} (cycles when omitted)
             let next = match p.get("info").and_then(Value::as_str) {
-                Some(i @ ("filename" | "exposure" | "date")) => i.to_string(),
-                Some(other) => return Some(Err(format!("view.gridInfo: unknown `{other}` (filename|exposure|date)"))),
-                None => match app.ui.grid_info.as_str() {
+                Some(i @ ("filename" | "exposure" | "date" | "none")) => i.to_string(),
+                Some(other) => return Some(Err(format!("view.gridInfo: unknown `{other}` (filename|exposure|date|none)"))),
+                None => match app.ui.grid_caption() {
+                    "none" => "filename".into(),
                     "filename" => "exposure".into(),
                     "exposure" => "date".into(),
-                    _ => "filename".into(),
+                    _ => "none".into(),
                 },
             };
+            // None is the captions' own switch (Settings ▸ Display); Photo Grid already shows none
+            if next == "none" {
+                app.ui.show_filenames = false;
+                return Some(Ok(json!({"info": next})));
+            }
             app.ui.grid_info = next;
             app.ui.show_filenames = true;
             // the caption is drawn on Square Grid cells only: from Photo Grid, show it there
