@@ -581,7 +581,7 @@ fn command_tool_schemas_list_documented_keys() {
     assert_eq!(s["additionalProperties"], true);
     assert!(schema("cmd_album_addPhotos")["properties"]["id"].is_object());
     let export = schema("cmd_app_export");
-    for k in ["longEdge", "shortEdge", "width", "height", "megapixels", "percent", "hdr"] {
+    for k in ["resize", "longEdge", "shortEdge", "width", "height", "megapixels", "percent", "hdr"] {
         assert!(export["properties"][k].is_object(), "app.export lists `{k}`: {export}");
     }
     assert_eq!(export["properties"]["photosAlbum"]["type"], "string");
