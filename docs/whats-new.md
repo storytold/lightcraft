@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Color Mixer for masks
+
+- Open Color Mixer in a mask to adjust Hue, Saturation and Luminance across eight color bands inside the selection.
+  The section has its own visibility control, and you can include the mixer in an Effect preset (#5491).
+  Catalog format 43 stores the adjustments.
+
 ### Fast strokes with the Remove tool have no gaps
 - A quick stroke with Remove, Heal, Clone or Content-Aware Fill now follows the pointer from press to release,
   including quick turns with a small brush. Before, it could start late and leave parts of the path unretouched.
@@ -71,8 +77,8 @@
 
 ### Virtual copies survive permanent deletion of their original
 - The oldest surviving virtual copy becomes the original, and the other copies point to it and keep their names.
-  Undo restores the previous copy relationships. Catalog format 43 records these changes with `Op::SetCopy`.
-  Older versions refuse format 43 snapshots and logs that use this operation.
+  Undo restores the previous copy relationships. Catalog format 44 records these changes with `Op::SetCopy`.
+  Older versions refuse format 44 snapshots and logs that use this operation.
 
 ### Photos edited in 0.23 look as they did there
 - 0.24.0 rendered photos edited in 0.23.0 with a newer Color Mixer, Color Grading, Highlights and Shadows, so their

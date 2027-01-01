@@ -182,9 +182,10 @@ copies of the files beside the library, byte for byte:
   in LightCraft (format 41) doesn't wait either: its record is logged under such a tag. The date a
   photo moved to Recently Deleted (format 36) doesn't wait either, and has no such tag: an older version replays the
   deletion and drops only the date, while a tag it refused would lock it out of the log after one deletion. Changes
-  carrying a mask's Curve require a format 38 snapshot first. If an older snapshot or a replayed log
-  record already contains enabled infrared settings, mask effects or mask Curves, or the snapshot
-  states other develop defaults than this version's, the library requires a successful upgrade to open. (If the
+  carrying a mask's Curve, Color Grading or Color Mixer adjustments require a snapshot in format 38, 42 or 43,
+  respectively. If an older snapshot or a replayed log record already contains enabled infrared settings, mask
+  effects, mask Curves, mask grading or mask Color Mixer adjustments, or the snapshot states other develop defaults
+  than this version's, the library requires a successful upgrade to open. (If the
   session ends without that snapshot, the next open keeps the log as it is then, which holds those changes, and tells
   so; the files kept earlier stay beside it.)
 - A library whose log was damaged is upgraded like any other. The upgrade notice names its kept snapshot and its kept

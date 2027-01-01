@@ -3953,6 +3953,14 @@ impl Session {
         self.interaction.as_ref().map(|i| i.serial)
     }
 
+    /// Settle a preview before writing to its photo. Writes to other photos leave it open.
+    fn end_interaction_on(&mut self, photo: PhotoId) -> Result<()> {
+        if self.interaction.as_ref().is_some_and(|i| i.photo == photo) {
+            self.end_interaction()?;
+        }
+        Ok(())
+    }
+
     /// Commit the interaction as one undo step (no-op if nothing changed).
     pub fn end_interaction(&mut self) -> Result<()> {
         let Some(i) = self.interaction.take() else { return Ok(()) };

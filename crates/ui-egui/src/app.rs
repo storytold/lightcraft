@@ -453,6 +453,10 @@ impl LightcraftApp {
 
     /// A command that ends a drag must report a failed write to its caller.
     pub(crate) fn try_end_drag(&mut self) -> Result<(), String> {
+        // A panel or tool change interrupts the mixer. Its SDK release commits through its own serial.
+        if let Some(ctx) = self.egui_ctx.clone() {
+            panels::masking::mixer::cancel(self, &ctx);
+        }
         // (with none open the command would do nothing but add an entry to the command journal)
         if self.session.interaction.is_none() {
             return Ok(());
@@ -477,6 +481,7 @@ impl LightcraftApp {
         if brush_stroke_ends_before(id) {
             self.cancel_brush_gesture();
         }
+        panels::masking::mixer::before_command(self, id, &params);
         // (seen before and after each command, so a selection changed and changed back between two
         // UI passes still counts as changed)
         self.selection_changes();
@@ -1472,7 +1477,7 @@ impl LightcraftApp {
         let polled = self.session.segment_poll();
         self.apply_ai_mask_results(ctx, now, polled);
         let seg = &self.session.segmenter;
-        if seg.busy() || seg.pending_clicks().is_some() {
+        if seg.busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
         let download = seg.download_status();

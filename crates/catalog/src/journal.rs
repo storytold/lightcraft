@@ -76,7 +76,8 @@
 //! filters before v21, film fields (film notes, film rules and film search tokens) before v25,
 //! DNG origins before v27, Fujifilm recipes before v28, JPEG-only filters before v29, enabled
 //! infrared settings before v30, sensor promotion history before v31, country codes before v32,
-//! mask effects (Grain, section eyes, Point Color) before v33, mask Curves before v38 and mask grading before v42.
+//! mask effects (Grain, section eyes, Point Color) before v33, mask Curves before v38, mask grading before v42,
+//! and mask Color Mixer adjustments before v43.
 //! A deletion's date (v36) does not wait: an older build replays the deletion and drops only the date,
 //! and a tag it refused would lock it out of the log after one deletion. Nor does History control provenance and
 //! export boundaries (v40): it is left out of the entries appended meanwhile
@@ -149,7 +150,7 @@
 //!   Otherwise they would accept the op and silently drop the new field. An op that
 //!   holds more than one of these takes the tag of the newest format among them.
 //!   If an older snapshot or a replayed log record already carries enabled infrared settings,
-//!   sensor promotion history, mask effects or mask Curves, the upgrade must succeed before
+//!   sensor promotion history, mask effects, mask Curves or mask Color Mixer adjustments, the upgrade must succeed before
 //!   the library opens. The same holds when the snapshot states other develop defaults than this build's.
 //! - **A newer format is refused, untouched**: a snapshot whose `version` is above [`VERSION`],
 //!   or a log record whose CRC matches (so it is exactly what was written) but whose op doesn't
@@ -262,7 +263,8 @@ pub const FORMATS: &[Format] = &[
     format(40, "History compression (#7307)", NEW_OP, "`HistoryStep.control`, `Photo.history_exports`, `Op::SetHistoryExports`"),
     format(41, "folders made in LightCraft keep their row while empty", FIELDS, "`FolderRecord.made`"),
     format(42, "independent color grading on masks", FIELDS, "`Mask.grading` and the grading section eye"),
-    format(43, "promote virtual copies without replacing the whole photo (#6868)", NEW_OP, "`Op::SetCopy`"),
+    format(43, "per-mask Color Mixer adjustments (#5491)", FIELDS, "`Mask.mixer` (develop settings, left out while neutral)"),
+    format(44, "promote virtual copies without replacing the whole photo (#6868)", NEW_OP, "`Op::SetCopy`"),
 ];
 
 /// The catalog format this build writes (and the newest it reads): the newest of [`FORMATS`]
@@ -332,12 +334,15 @@ pub(crate) const COMPACT_RECORDS_FORMAT_VERSION: u32 = 39;
 pub(crate) const HISTORY_EXPORTS_FORMAT_VERSION: u32 = 40;
 /// The format that records that a folder was made through LightCraft (`FolderRecord.made`).
 pub(crate) const MADE_FOLDER_FORMAT_VERSION: u32 = 41;
-/// The format that promotes or repoints virtual copies without replacing the photo (`Op::SetCopy`).
-#[cfg(test)]
-pub(crate) const COPY_PROMOTION_FORMAT_VERSION: u32 = 43;
-
 /// Older readers silently drop a mask's grade.
 pub(crate) const MASK_GRADING_FORMAT_VERSION: u32 = 42;
+
+/// The format that preserves a mask's Color Mixer adjustments.
+pub(crate) const MASK_MIXER_FORMAT_VERSION: u32 = 43;
+
+/// The format that promotes or repoints virtual copies without replacing the photo (`Op::SetCopy`).
+#[cfg(test)]
+pub(crate) const COPY_PROMOTION_FORMAT_VERSION: u32 = 44;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 ///
@@ -400,8 +405,8 @@ impl SnapshotPolicy {
 enum Upgrade<'a> {
     /// The library may go on as it is if it can't be upgraded now.
     May,
-    /// The library already contains infrared settings, sensor promotion history, mask effects or mask Curves
-    /// its format cannot protect, or it states other develop defaults than this build's.
+    /// The library already contains infrared settings, sensor promotion history, mask effects, mask Curves or
+    /// mask Color Mixer adjustments its format cannot protect, or it states other develop defaults than this build's.
     Required,
     /// The library can't be used as it is: its damaged log would be appended to after the damage,
     /// so the snapshot must also have replaced that log.
@@ -754,6 +759,10 @@ fn settings_have_mask_grading(s: &lightcraft_develop::DevelopSettings) -> bool {
 
 fn settings_have_mask_curve(s: &lightcraft_develop::DevelopSettings) -> bool {
     s.masks.iter().any(|m| !m.curve.is_empty())
+}
+
+fn settings_have_mask_mixer(s: &lightcraft_develop::DevelopSettings) -> bool {
+    s.masks.iter().any(|m| !m.mixer.is_neutral())
 }
 
 fn has_sensor_promotion(op: &Op) -> bool {
@@ -1328,11 +1337,13 @@ impl Journal {
         let predates_mask_effects = snapshot_version.unwrap_or(0) < MASK_EFFECTS_FORMAT_VERSION;
         let predates_mask_grading = snapshot_version.unwrap_or(0) < MASK_GRADING_FORMAT_VERSION;
         let predates_mask_curve = snapshot_version.unwrap_or(0) < MASK_CURVE_FORMAT_VERSION;
+        let predates_mask_mixer = snapshot_version.unwrap_or(0) < MASK_MIXER_FORMAT_VERSION;
         let mut requires_upgrade = (predates_infrared && catalog.photos().any(|photo| photo.settings_holders().any(|s| s.infrared)))
             || (predates_sensor_promotion && catalog.photos().any(|photo| photo.sensor_promoted))
             || (predates_mask_effects && catalog.photos().any(|photo| photo.settings_holders().any(|s| settings_have_mask_effects(s))))
             || (predates_mask_curve && catalog.photos().any(|photo| photo.settings_holders().any(|s| settings_have_mask_curve(s))))
-            || (predates_mask_grading && catalog.photos().any(|photo| photo.settings_holders().any(|s| settings_have_mask_grading(s))));
+            || (predates_mask_grading && catalog.photos().any(|photo| photo.settings_holders().any(|s| settings_have_mask_grading(s))))
+            || (predates_mask_mixer && catalog.photos().any(|photo| photo.settings_holders().any(|s| settings_have_mask_mixer(s))));
 
         // Scan records; `good_end` is the byte offset just past the last good record.
         let mut pos = 0usize;
@@ -1379,7 +1390,8 @@ impl Journal {
                         || (predates_sensor_promotion && has_sensor_promotion(&op))
                         || (predates_mask_effects && has_mask_effects(&op))
                         || (predates_mask_curve && any_settings(&op, settings_have_mask_curve))
-                        || (predates_mask_grading && any_settings(&op, settings_have_mask_grading));
+                        || (predates_mask_grading && any_settings(&op, settings_have_mask_grading))
+                        || (predates_mask_mixer && any_settings(&op, settings_have_mask_mixer));
                     // (a batch that was only partly taken back when it was applied is logged as it was: replaying it is
                     // not damage, see `Catalog::replay_op`)
                     if catalog.replay_op(op).is_err() {
@@ -1890,8 +1902,9 @@ impl Journal {
     /// filters on missing metadata before v21, film notes and film rules before v25, DNG origins before v27,
     /// Fujifilm recipes before v28, enabled infrared settings before v30, sensor promotion history before v31,
     /// country codes before v32, mask effects (Grain, section eyes, Point Color) before v33, mask Curves
-    /// before v38 and mask grading before v42. Check each change against its own minimum version. In this build's
-    /// format, this always returns false. Other format changes can still be written when an upgrade is deferred.
+    /// before v38, mask grading before v42, and mask Color Mixer adjustments before v43. Check each change against
+    /// its own minimum version. In this build's format, this always returns false. Other format changes can still be
+    /// written when an upgrade is deferred.
     /// History provenance (v40) does not wait: it is stripped from the pending entries
     /// ([`Journal::omit_deferred_history_provenance`]). If the last repair snapshot could not be
     /// verified, queued ops are saved by snapshot so they cannot append against a different owner.
@@ -1911,6 +1924,7 @@ impl Journal {
         let mask_effects = behind < MASK_EFFECTS_FORMAT_VERSION;
         let mask_curve = behind < MASK_CURVE_FORMAT_VERSION;
         let mask_grading = behind < MASK_GRADING_FORMAT_VERSION;
+        let mask_mixer = behind < MASK_MIXER_FORMAT_VERSION;
         let mut pending: Vec<_> = ops.iter().collect();
         while let Some(op) = pending.pop() {
             match op {
@@ -1934,6 +1948,7 @@ impl Journal {
                 _ if sensor_promotion && has_sensor_promotion(op) => return true,
                 _ if (mask_effects && has_mask_effects(op)) || (mask_curve && any_settings(op, settings_have_mask_curve)) => return true,
                 _ if mask_grading && any_settings(op, settings_have_mask_grading) => return true,
+                _ if mask_mixer && any_settings(op, settings_have_mask_mixer) => return true,
                 _ => {}
             }
         }
@@ -1961,7 +1976,7 @@ impl Journal {
         }
         if self.needs_snapshot_for(ops) {
             return Err(CatalogError::Io(format!(
-                "save a format v{VERSION} snapshot before journaling source facts, lens shading, newer filter conditions, film fields, DNG origins, Fujifilm recipes, infrared settings, sensor promotion history, country codes, mask effects, mask Curves or mask grading"
+                "save a format v{VERSION} snapshot before journaling source facts, lens shading, newer filter conditions, film fields, DNG origins, Fujifilm recipes, infrared settings, sensor promotion history, country codes, mask effects, mask Curves, mask grading or mask Color Mixer adjustments"
             )));
         }
         let t0 = web_time::Instant::now();
