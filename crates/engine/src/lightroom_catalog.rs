@@ -2110,6 +2110,8 @@ impl LightroomApply {
         let mut repeated_rows: HashMap<PhotoId, PriorRow> = HashMap::new();
         let mut default_denoiser = None;
         let mut added = AddedRecords::default();
+        let default_owns_url = s.import_sets_copyright_url(None);
+        let mut owned_urls: Vec<PhotoId> = Vec::new();
         for mut mapped in photos {
             let src = &mapped.src;
             let master = number(&src.image, "masterImage");
@@ -2215,7 +2217,9 @@ impl LightroomApply {
                 back_to_file_import_look(&mut p, src.untouched);
                 p
             } else if let Some((duplicate, file)) = duplicates.get(&path).and_then(|(id, meta)| s.catalog.photo(*id).cloned().map(|p| (p, *meta))) {
-                content_duplicate(s, &src.path, &duplicate, file, &now, &mut kept)
+                let p = content_duplicate(s, &src.path, &duplicate, file, &now, &mut kept);
+                owned_urls.extend(default_owns_url.then_some(p.id));
+                p
             } else {
                 offline = true;
                 catalog_photo(src, s.catalog.alloc_photo_id(), &now)
@@ -2341,6 +2345,7 @@ impl LightroomApply {
         if !ops.is_empty() {
             s.prepare_additions(&ops)?;
             s.commit_keeping_wb("Import Lightroom Catalog", Op::Batch { ops })?;
+            s.own_copyright_url(owned_urls);
         }
         self.index.photos.extend(indexed_photos);
         self.data.warnings.extend(warnings);

@@ -127,6 +127,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     // `format`, its `bitDepth` is judged when it exports, against the format written then
     let format = params.get("format").and_then(Value::as_str).map(|_| crate::export::ExportOptions::export_format(&params, Default::default()));
     crate::export::ExportOptions::validate_as(ID, &params, format)?;
+    crate::export::ExportOptions::normalize_rights_url(&mut params);
     let preset = ExportPreset { name: name.to_string(), params };
     match s.export_presets.iter_mut().find(|x| x.name.eq_ignore_ascii_case(name)) {
         Some(x) => *x = preset,

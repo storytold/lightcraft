@@ -1093,6 +1093,8 @@ pub fn commit_batch(
     let (trash_hash, trash_path) = fresh_replacement_targets(s, opts.on_deleted);
     let mut purge: Vec<PhotoId> = Vec::new();
     let mut purged: std::collections::HashSet<PhotoId> = Default::default();
+    let preset_owns_url = s.import_sets_copyright_url(opts.metadata_preset.as_deref());
+    let mut owned_urls: Vec<PhotoId> = Vec::new();
     let mut existing_by_hash = None;
     let mut finished = opts.watch.as_ref().map(|batch| batch.stage(s, &prepared.items)).unwrap_or_default();
     let mut held_paths = prepared.held_paths;
@@ -1223,6 +1225,9 @@ pub fn commit_batch(
                     }));
                 }
                 apply_import_metadata(s, opts, &mut p);
+                if preset_owns_url {
+                    owned_urls.push(id);
+                }
                 if let Some(preset) = &opts.preset {
                     let before = p.develop.profile.clone();
                     let preset_kept = auto.stage(s, &mut p, WbNamed::by_preset(&preset.settings), |p| {
@@ -1315,6 +1320,7 @@ pub fn commit_batch(
         return Err(e);
     }
     cleanup.placed.extend(batch.cleanup.placed);
+    s.own_copyright_url(owned_urls);
     // A failed Restore must leave any verified duplicate available. Remove unused copies only
     // after the catalog publishes its choice, and only when their original identity still matches.
     for copy in batch.cleanup.copies {

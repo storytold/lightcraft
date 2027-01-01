@@ -1136,6 +1136,7 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
         o.remove("path");
         o.insert("dir".into(), json!(dir));
     }
+    ExportOptions::normalize_rights_url(&mut last);
     app.session.last_export = Some(last);
     let _ = app.session.save_prefs();
     Ok(out)
