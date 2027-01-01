@@ -886,8 +886,10 @@ pub struct Caches {
     pub denoise: panels::denoise::Ui,
     /// AI Defringe: what the pump last saw and a model file waiting to be accepted.
     pub aidefringe: panels::aidefringe::Ui,
-    /// Bumped when a face model is installed, removed or chosen, so Settings re-reads the list at once.
+    /// Bumped when a face model or matching setting changes, so Settings re-reads the list at once.
     pub faces_epoch: u64,
+    /// The time and matching settings last checked for the cached face views.
+    face_matching_seen: Option<(f64, (usize, bool))>,
     /// Face model downloads the user started, followed until installed (see `panels::faces::pump`).
     pub faces_dl_watch: Vec<String>,
     /// Whether the background face indexer is running, how many faces it has embedded, how many photos are left, and
