@@ -322,28 +322,74 @@ fn photos(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog, bott
     // candidate grid: a thumbnail larger than the pane shrinks to it, so a whole one can be seen
     let avail = ui.available_width();
     let cell = thumb_size(app.ui.import_thumb_size).min(avail.max(1.0)).min((grid_h - NAME_ROW).max(THUMB_SIZE_MIN));
+    photo_grid(app, ui, d, n, avail, cell, grid_h);
+}
+
+fn photo_grid(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog, n: usize, avail: f32, cell: f32, grid_h: f32) {
     let cols = ((avail + 6.0) / (cell + 6.0)).floor().max(1.0) as usize;
     let rows = n.div_ceil(cols);
     let mut visible = std::collections::HashSet::new();
+    let focus_id = egui::Id::unique("import-cell-focus");
+    let roving_id = egui::Id::unique("import-cell-roving");
+    let want_focus = (!controls::measuring(ui)).then(|| ui.data_mut(|m| m.remove_temp::<usize>(focus_id))).flatten();
+    let stored_roving = (!controls::measuring(ui)).then(|| ui.data(|m| m.get_temp::<usize>(roving_id))).flatten();
+    let mut focused = false;
+    let mut move_to = None;
     let grid =
         egui::ScrollArea::vertical().id_salt("import-grid").max_height(grid_h).min_scrolled_height(0.0).auto_shrink([false, false]).show_viewport(
             ui,
             |ui, viewport| {
                 let (area, _) = ui.allocate_exact_size(vec2(avail, rows as f32 * (cell + NAME_ROW)), Sense::hover());
-                for i in 0..n {
+                let overscan = viewport.expand(cell);
+                let cell_local = |i: usize| {
                     let (c, r) = (i % cols, i / cols);
-                    let local = Rect::from_min_size(pos2(c as f32 * (cell + 6.0), r as f32 * (cell + NAME_ROW)), vec2(cell, cell + 20.0));
-                    if !local.intersects(viewport.expand(cell)) {
+                    Rect::from_min_size(pos2(c as f32 * (cell + 6.0), r as f32 * (cell + NAME_ROW)), vec2(cell, cell + 20.0))
+                };
+                if let Some(target) = want_focus
+                    && target < n
+                {
+                    ui.scroll_to_rect_animation(cell_local(target).translate(area.min.to_vec2()), None, egui::style::ScrollAnimation::none());
+                }
+                // Roving Tab stop: keep a single keyboard entry point for the whole grid so Tab
+                // moves into the grid (even when duplicates or unreadable files fill the viewport
+                // and overscan) and the next Tab exits cleanly into the options pane (#7203, #7470).
+                let visible_roving = stored_roving.filter(|&i| i < n && d.importable(i) && cell_local(i).intersects(overscan));
+                let first_visible_importable = (0..n).find(|&i| cell_local(i).intersects(overscan) && d.importable(i));
+                let fallback_entry = first_visible_importable.is_none().then(|| (0..n).find(|&i| d.importable(i))).flatten();
+                let tab_entry = want_focus.filter(|&i| i < n && d.importable(i)).or(visible_roving).or(first_visible_importable).or(fallback_entry);
+                for i in 0..n {
+                    let local = cell_local(i);
+                    if !local.intersects(overscan) && fallback_entry != Some(i) && want_focus != Some(i) {
                         continue;
                     }
                     let Ok(slot) = u32::try_from(i) else { continue };
                     visible.insert(slot);
                     let rect = local.translate(area.min.to_vec2());
-                    candidate_cell(app, ui, d, i, rect);
+                    let cell_focus = if want_focus == Some(i) {
+                        focused = true;
+                        CellFocus::Request
+                    } else if tab_entry == Some(i) {
+                        CellFocus::TabStop
+                    } else {
+                        CellFocus::None
+                    };
+                    let moves = candidate_cell(app, ui, d, i, rect, cell_focus);
+                    if !moves.is_empty()
+                        && let Some(next) = next_importable_after(d, i, cols, &moves)
+                    {
+                        move_to = Some(next);
+                    }
                 }
             },
         );
     if !controls::measuring(ui) {
+        if let Some(next) = move_to.or(want_focus.filter(|&target| !focused && target < n)) {
+            ui.data_mut(|m| {
+                m.insert_temp(focus_id, next);
+                m.insert_temp(roving_id, next);
+            });
+            ui.ctx().request_repaint();
+        }
         app.renderer.retain_imports(&visible);
     }
     register(ui, "import:grid", grid.inner_rect);
@@ -787,14 +833,91 @@ pub(super) fn candidate_tip(c: &super::ImportCandidate) -> String {
     )
 }
 
+fn candidate_label(name: &str, badge: Option<&str>) -> String {
+    match badge {
+        Some(b) => format!("{name}, {}", crate::i18n::tr(b)),
+        None => name.to_string(),
+    }
+}
+
+fn candidate_badge(
+    app: &LightcraftApp,
+    d: &ImportDialog,
+    i: usize,
+    c: &super::ImportCandidate,
+    on: bool,
+    refused: Option<&str>,
+) -> Option<&'static str> {
+    let in_trash = c.existing.is_some_and(|id| app.session.catalog.photo(lightcraft_catalog::PhotoId(id)).is_some_and(|p| p.deleted));
+    match (&c.duplicate, &c.error) {
+        // checked with "Leave them", the file goes without `onDeleted`: the engine restores it
+        (Some(_), _) if in_trash && on => Some(if d.on_deleted == "fresh" { "Will be replaced" } else { "Will be restored" }),
+        (Some(_), _) if d.is_copy_twin(i) => None,
+        // (a restore would be refused: the tooltip says why)
+        (Some(_), _) if in_trash => Some("In Recently Deleted"),
+        (Some(r), _) if r == "path" => Some("In library"),
+        (Some(_), _) => Some("Duplicate"),
+        // (its restore would be refused: the tooltip says why)
+        (None, None) if refused.is_some() => Some("In Recently Deleted"),
+        (None, None) if d.copy && d.is_browsed(i) => Some("In library"),
+        (None, Some(_)) => Some("Unreadable"),
+        _ => None,
+    }
+}
+
+fn next_importable(d: &ImportDialog, i: usize, cols: usize, mv: craft::behavior::NavMove) -> Option<usize> {
+    use craft::behavior::NavMove;
+    let n = d.candidates.len();
+    let step = |cur: usize| match mv {
+        NavMove::Back => cur.checked_sub(1),
+        NavMove::Forward => (cur + 1 < n).then_some(cur + 1),
+        NavMove::Up => cur.checked_sub(cols),
+        NavMove::Down => (cur + cols < n).then_some(cur + cols),
+        _ => None,
+    };
+    let mut cur = step(i)?;
+    loop {
+        if d.importable(cur) {
+            return Some(cur);
+        }
+        cur = step(cur)?;
+    }
+}
+
+fn next_importable_after(d: &ImportDialog, start: usize, cols: usize, moves: &[craft::behavior::NavMove]) -> Option<usize> {
+    let mut cur = start;
+    let mut moved = false;
+    for &mv in moves {
+        if let Some(next) = next_importable(d, cur, cols, mv) {
+            cur = next;
+            moved = true;
+        }
+    }
+    moved.then_some(cur)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CellFocus {
+    None,
+    TabStop,
+    Request,
+}
+
 /// Draw one import-dialog candidate cell: register `import:{i}`, request the cell's thumbnail,
-/// paint the selection checkbox, and label duplicates, unreadable or trashed files. A click on an
-/// importable cell toggles it (Shift extends the range); `rect` is the full cell and the thumbnail
-/// uses its width as height.
-fn candidate_cell(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog, i: usize, rect: Rect) {
+/// paint the selection checkbox, and label duplicates, unreadable or trashed files. A click or
+/// Space/Enter on an importable cell toggles it (Shift extends the range); arrow keys move focus
+/// to the next importable cell. `rect` is the full cell and the thumbnail uses its width as height.
+fn candidate_cell(
+    app: &mut LightcraftApp,
+    ui: &mut egui::Ui,
+    d: &mut ImportDialog,
+    i: usize,
+    rect: Rect,
+    focus: CellFocus,
+) -> Vec<craft::behavior::NavMove> {
     let t = Tokens::get(ui.ctx());
-    let Some(c) = d.candidates.get(i).cloned() else { return };
-    let Ok(slot_index) = u32::try_from(i) else { return };
+    let Some(c) = d.candidates.get(i).cloned() else { return Vec::new() };
+    let Ok(slot_index) = u32::try_from(i) else { return Vec::new() };
     let ok = d.importable(i);
     let img = Rect::from_min_size(rect.min, vec2(rect.width(), rect.width()));
     let refused = d.restore_refused(i).map(str::to_owned);
@@ -803,18 +926,40 @@ fn candidate_cell(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDial
         None => candidate_tip(&c),
     };
     let on = d.checked.get(i).copied().unwrap_or(false) && ok;
-    // The cell is host-painted; the framework senses it (click, tooltip, its accessible node), no Tab stop as before;
-    // none in speculative layout.
-    let clicked = (!controls::measuring(ui)).then(|| {
-        let out = crate::panels::detail::host::target(
-            ui,
-            ("import-cell", i),
-            img,
-            crate::panels::detail::host::Target::new(c.name.clone()).tooltip(tip).selected(on).pointer_only(),
-        );
+    let badge = candidate_badge(app, d, i, &c, on, refused.as_deref());
+    let accessible = candidate_label(&c.name, badge);
+    // The cell is host-painted; only the roving importable cell is a Tab stop with arrow
+    // navigation so Tab moves past a large grid in one step while arrow keys traverse every
+    // importable cell. Non-importable cells stay hover-only labels (#3342, #7470).
+    let (mut clicked, mut focused_now, mut arrows) = (false, false, Vec::new());
+    if !controls::measuring(ui) {
+        let spec = if !ok {
+            crate::panels::detail::host::Target::new(accessible).tooltip(tip).hover_only()
+        } else if focus != CellFocus::None {
+            crate::panels::detail::host::Target::new(accessible).tooltip(tip).selected(on).arrows()
+        } else {
+            crate::panels::detail::host::Target::new(accessible).tooltip(tip).selected(on).pointer_only()
+        };
+        let out = crate::panels::detail::host::target(ui, ("import-cell", i), img, spec);
+        if focus == CellFocus::Request && ok {
+            out.response.request_focus();
+        }
+        if ok && out.response.gained_focus() {
+            let clip = ui.clip_rect();
+            let in_view = if img.height() <= clip.height() && img.width() <= clip.width() { clip.contains_rect(img) } else { clip.intersects(img) };
+            if !in_view {
+                ui.scroll_to_rect_animation(img, None, egui::style::ScrollAnimation::none());
+                ui.ctx().request_discard("import cell focused outside the visible grid");
+            }
+        }
+        focused_now = ok && out.response.has_focus();
+        clicked = out.clicked();
+        if ok && (focused_now || clicked) {
+            ui.data_mut(|m| m.insert_temp(egui::Id::unique("import-cell-roving"), i));
+        }
+        arrows = out.arrows().iter().map(|(mv, _)| *mv).collect();
         crate::widgets::register_response(format!("import:{i}"), img, &out.response);
-        out.clicked()
-    });
+    }
     let p = ui.painter();
     p.rect_filled(img, 3.0, t.skeleton);
     // thumbnail (background job; the grid only asks for the cells in view)
@@ -834,6 +979,9 @@ fn candidate_cell(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDial
     if on {
         p.rect_stroke(img, 3.0, Stroke::new(2.0, t.accent), StrokeKind::Inside);
     }
+    if focused_now {
+        p.rect_stroke(img.expand(1.0), 3.0, Stroke::new(1.5, t.accent), StrokeKind::Outside);
+    }
     // checkbox
     let cb = Rect::from_min_size(img.min + vec2(6.0, 6.0), vec2(16.0, 16.0));
     p.rect(cb, 3.0, if on { t.accent } else { t.shade(150) }, Stroke::new(1.0, t.photo_text), StrokeKind::Inside);
@@ -841,21 +989,6 @@ fn candidate_cell(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDial
         p.line_segment([cb.left_center() + vec2(3.5, 0.5), cb.center_bottom() + vec2(-1.0, -4.0)], Stroke::new(2.0, t.on_accent));
         p.line_segment([cb.center_bottom() + vec2(-1.0, -4.0), cb.right_top() + vec2(-3.5, 4.0)], Stroke::new(2.0, t.on_accent));
     }
-    let in_trash = c.existing.is_some_and(|id| app.session.catalog.photo(lightcraft_catalog::PhotoId(id)).is_some_and(|p| p.deleted));
-    let badge = match (&c.duplicate, &c.error) {
-        // checked with "Leave them", the file goes without `onDeleted`: the engine restores it
-        (Some(_), _) if in_trash && on => Some(if d.on_deleted == "fresh" { "Will be replaced" } else { "Will be restored" }),
-        (Some(_), _) if d.is_copy_twin(i) => None,
-        // (a restore would be refused: the tooltip says why)
-        (Some(_), _) if in_trash => Some("In Recently Deleted"),
-        (Some(r), _) if r == "path" => Some("In library"),
-        (Some(_), _) => Some("Duplicate"),
-        // (its restore would be refused: the tooltip says why)
-        (None, None) if refused.is_some() => Some("In Recently Deleted"),
-        (None, None) if d.copy && d.is_browsed(i) => Some("In library"),
-        (None, Some(_)) => Some("Unreadable"),
-        _ => None,
-    };
     if let Some(b) = badge {
         let mut label = egui::text::LayoutJob::simple_singleline(crate::i18n::tr(b).to_string(), Tokens::role(ui, TypeRole::Caption), t.photo_mark);
         label.wrap.max_width = (img.width() - 16.0).max(1.0);
@@ -871,10 +1004,11 @@ fn candidate_cell(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDial
     name.wrap.max_rows = 1;
     let name = p.layout_job(name);
     p.galley(pos2(rect.left() + 2.0, img.bottom() + 2.0), name, color);
-    if clicked == Some(true) && ok {
+    if clicked && ok {
         let shift = ui.input(|input| input.modifiers.shift);
         d.click(i, shift);
     }
+    arrows
 }
 
 /// Where a cell's badge goes: top right, or under the checkbox when the text is too wide to sit
@@ -1015,3 +1149,33 @@ fn field<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -> R
 #[cfg(test)]
 #[path = "recipe_controls_flow_tests.rs"]
 mod recipe_controls_flow_tests;
+
+#[cfg(test)]
+mod a11y_tests {
+    use super::*;
+    use craft::behavior::NavMove;
+    use lightcraft_engine::import::ImportCandidate;
+
+    #[test]
+    fn candidate_label_appends_badge_text() {
+        assert_eq!(candidate_label("IMG_0001.JPG", None), "IMG_0001.JPG");
+        assert_eq!(candidate_label("IMG_0001.JPG", Some("Duplicate")), "IMG_0001.JPG, Duplicate");
+        assert_eq!(candidate_label("bad.ARW", Some("Unreadable")), "bad.ARW, Unreadable");
+    }
+
+    #[test]
+    fn next_importable_skips_unimportable_candidates() {
+        let ok = |name: &str| ImportCandidate { name: name.into(), format: "JPG".into(), ..Default::default() };
+        let bad = |name: &str| ImportCandidate { name: name.into(), format: "ARW".into(), error: Some("unreadable".into()), ..Default::default() };
+        let d = ImportDialog::new(vec![ok("0.jpg"), bad("1.arw"), ok("2.jpg"), bad("3.arw"), ok("4.jpg")]);
+        assert_eq!(next_importable(&d, 0, 2, NavMove::Forward), Some(2));
+        assert_eq!(next_importable(&d, 2, 2, NavMove::Back), Some(0));
+        assert_eq!(next_importable(&d, 0, 2, NavMove::Down), Some(2));
+        assert_eq!(next_importable(&d, 2, 2, NavMove::Up), Some(0));
+        assert_eq!(next_importable(&d, 0, 2, NavMove::Back), None);
+        assert_eq!(next_importable(&d, 4, 2, NavMove::Forward), None);
+        assert_eq!(next_importable_after(&d, 0, 2, &[NavMove::Forward, NavMove::Forward]), Some(4));
+        assert_eq!(next_importable_after(&d, 0, 2, &[NavMove::Forward, NavMove::Back]), Some(0));
+        assert_eq!(next_importable_after(&d, 2, 2, &[NavMove::Forward, NavMove::Forward]), Some(4));
+    }
+}

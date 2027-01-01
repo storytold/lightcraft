@@ -379,3 +379,95 @@ fn sdk_import_rename_focus_and_caret_survive_measurement_without_disabling_calle
     assert!(r.h.app.import.is_none());
     r.unchanged_files();
 }
+
+struct KeyboardReview {
+    h: Headless,
+    dir: PathBuf,
+}
+
+impl KeyboardReview {
+    fn new(candidates_spec: &[bool], size: [f32; 2]) -> Self {
+        let dir = std::env::temp_dir().join(format!("lc-sdk-import-keys-{}-{}", std::process::id(), lightcraft_preview::next_tick()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut candidates = Vec::new();
+        for (i, &importable) in candidates_spec.iter().enumerate() {
+            let name = format!("item-{i:02}.png");
+            let path = dir.join(&name);
+            let mut candidate =
+                ImportCandidate { path: path.to_string_lossy().into(), name, format: "PNG".into(), width: 24, height: 16, ..Default::default() };
+            if importable {
+                let image = lightcraft_raster::Rgba8 { width: 24, height: 16, data: vec![[(i as u8).wrapping_mul(17), 90, 40, 255]; 24 * 16] };
+                let bytes = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&image), &Default::default()).unwrap();
+                std::fs::write(&path, &bytes).unwrap();
+                candidate.file_size = bytes.len() as u64;
+            } else {
+                candidate.error = Some("fixture unreadable".into());
+            }
+            candidates.push(candidate);
+        }
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::new().with_fs(), Services { png: None, ..Default::default() });
+        app.ui.view = ViewMode::PhotoGrid;
+        app.ui.dialog = Some(Dialog::Import { opts: Box::new(ImportDialog::new(candidates)) });
+        let mut h = Headless::new(app, size, 1.0);
+        assert!(h.settle(T));
+        Self { h, dir }
+    }
+}
+
+impl Drop for KeyboardReview {
+    fn drop(&mut self) {
+        self.h.app.ui.dialog = None;
+        self.h.app.renderer.forget_imports();
+        if !std::thread::panicking() {
+            self.h.settle(T);
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn sdk_import_tab_reaches_first_importable_below_disabled_rows_and_space_toggles() {
+    let mut spec = vec![false; 30];
+    spec.extend([true, true]);
+    let mut r = KeyboardReview::new(&spec, [1000.0, 520.0]);
+    let target = egui::Id::unique(("import-cell", 30usize));
+    let mut reached = false;
+    for _ in 0..30 {
+        ask(&mut r.h, "ui.key", json!({"key": "tab"}));
+        if r.h.view.ctx.memory(|m| m.focused()) == Some(target) {
+            reached = true;
+            break;
+        }
+    }
+    assert!(reached, "Tab must reach the first importable cell below disabled rows");
+    let grid = r.h.app.widgets.iter().find(|(k, _)| k == "import:grid").unwrap().1;
+    let cell = r.h.app.widgets.iter().find(|(k, _)| k == "import:30").unwrap().1;
+    assert!(cell.top() < grid.bottom() && cell.bottom() > grid.top(), "cell {cell:?} must scroll into grid {grid:?}");
+    assert!(draft(&r.h).checked[30]);
+    ask(&mut r.h, "ui.key", json!({"key": "space"}));
+    assert!(!draft(&r.h).checked[30], "Space must toggle the focused importable cell");
+}
+
+#[test]
+fn sdk_import_two_right_presses_in_one_frame_move_two_cells() {
+    let mut r = KeyboardReview::new(&[true, false, true, true, true], [1600.0, 900.0]);
+    let first = egui::Id::unique(("import-cell", 0usize));
+    let target = egui::Id::unique(("import-cell", 3usize));
+    r.h.view.ctx.memory_mut(|m| m.request_focus(first));
+    r.h.step();
+    r.h.step();
+    assert_eq!(r.h.view.ctx.memory(|m| m.focused()), Some(first));
+    let press = |pressed| egui::Event::Key {
+        key: egui::Key::ArrowRight,
+        physical_key: Some(egui::Key::ArrowRight),
+        pressed,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    r.h.events.extend([press(true), press(false), press(true), press(false)]);
+    r.h.step();
+    r.h.step();
+    assert_eq!(r.h.view.ctx.memory(|m| m.focused()), Some(target));
+    ask(&mut r.h, "ui.key", json!({"key": "space"}));
+    assert_eq!(draft(&r.h).checked, vec![true, false, true, false, true]);
+}
