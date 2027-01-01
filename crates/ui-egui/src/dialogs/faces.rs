@@ -242,20 +242,25 @@ fn matching_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, list
     if let Some(n) = pick {
         // the default entry is saved as no choice, so it follows the default if that changes
         let top = if n == default { Value::Null } else { json!(n) };
-        match app.run("faces.matching", json!({"topFaces": top})) {
-            Ok(_) => {
-                app.caches.faces_epoch += 1;
-                // a person's page asks again for the faces that look like them, and the photo shown for its names
-                app.caches.person_page = None;
-                app.caches.face_hints = None;
-            }
-            Err(e) => app.toast(ui.ctx(), e),
+        if let Err(e) = app.run("faces.matching", json!({"topFaces": top})) {
+            app.toast(ui.ctx(), e);
         }
     }
     hint(
         ui,
         t,
         "A face is matched to a person by the mean of that many of their faces that look most like it. More faces: fewer wrong suggestions for people with many photos. A person with fewer faces than that is scored on the ones they have.",
+    );
+    let mut skip = list["skipOdd"].as_bool().unwrap_or(false);
+    if check(ui, "settings.facesSkipOdd", &mut skip, "Ignore a person's odd faces (from behind, misnamed)")
+        && let Err(e) = app.run("faces.matching", json!({"skipOdd": skip}))
+    {
+        app.toast(ui.ctx(), e);
+    }
+    hint(
+        ui,
+        t,
+        "Improves suggestions by leaving out faces seen from behind or misnamed. Double-edged: it also leaves out some for photos that look very different (childhood, beard…). Best used for a while, if you have many photos.",
     );
 }
 
@@ -700,11 +705,12 @@ pub struct Hints {
 }
 
 /// Suggestions for `photo`'s unnamed faces from what is already indexed (nothing is embedded for this: the background
-/// indexer does that). `None` while recognition is off. Asked again only when the catalog or the index changed.
+/// indexer does that). `None` while recognition is off. Refreshed after catalog, index or matching settings changes.
 pub fn hints_for(app: &mut LightcraftApp, photo: u64) -> Option<std::sync::Arc<Hints>> {
     if !app.caches.faces_active {
         return None;
     }
+    app.check_face_matching();
     let (rev, generation, epoch) = (app.session.catalog.revision, app.session.face_index_generation(), app.caches.faces_epoch);
     // A model change or a replacement embedding can leave the number of indexed faces unchanged.
     if let Some((p, r, i, e, h)) = &mut app.caches.face_hints
