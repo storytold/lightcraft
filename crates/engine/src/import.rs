@@ -58,6 +58,7 @@ pub(crate) use watch::WatchedCopies;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use commit::workers;
+pub(crate) use commit::{CatalogScans, commit_with_scans};
 pub use commit::{ImportCleanup, RefusedBatch, batch_size, civil, commit_batch, commit_prepared, local_civil, local_instant, system_clock};
 pub(crate) use commit::{OwnAuto, start_from_file};
 pub(crate) use defaults::LookDefaults;
@@ -78,6 +79,7 @@ pub use job::{ImportJob, Prepared, backup_folder_error, backup_refusal, candidat
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use job::{with_verified_source, with_verified_source_or};
 pub use naming::{IMPORT_TOKENS, file_name, folder_substitutes_event, import_tag, substitutes_event, uses_event};
+pub(crate) use negative_read::{ScanRead, TurnedLook, Unmeasured, needs_measuring, same_scan_inputs, store as store_measurement};
 pub use reads::{MAX_SKIPPED, MAX_STUCK_READERS, ReadWatch, STALL_AFTER, StalledRead, StuckReaders};
 pub(crate) use scan::scan_files;
 pub use scan::{

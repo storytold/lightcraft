@@ -360,6 +360,9 @@ pub struct LightroomJob {
     shapes: HashMap<i64, Option<Shape>>,
     /// The originals looked for so far (by [`key`]).
     seen: HashSet<String>,
+    /// Queue positions of catalog packets that can supply a file's conversion.
+    scan_rows: HashMap<String, Vec<usize>>,
+    scan_offset: usize,
 }
 
 impl LightroomJob {
@@ -400,6 +403,8 @@ impl LightroomJob {
             queue: VecDeque::new(),
             shapes: HashMap::new(),
             seen: HashSet::new(),
+            scan_rows: HashMap::new(),
+            scan_offset: 0,
         })
     }
 
@@ -494,6 +499,14 @@ impl LightroomJob {
             })
             .collect();
         let apply = LightroomApply::new(data, &photos, self.update_existing, index);
+        let masters: HashMap<_, _> = photos.iter().filter(|p| is_master(p)).map(|p| (p.source_id, &p.path)).collect();
+        self.scan_rows.clear();
+        self.scan_offset = 0;
+        for (i, p) in photos.iter().enumerate().filter(|(_, p)| !p.untouched && !p.xmp.is_empty()) {
+            let master = lightroom_catalog::number_for_job(&p.image, "masterImage");
+            let path = masters.get(&master).copied().filter(|_| master != 0).unwrap_or(&p.path);
+            self.scan_rows.entry(key(path)).or_default().push(i);
+        }
         self.queue = photos.into();
         Ok(LightroomStart {
             apply,
@@ -573,7 +586,18 @@ impl LightroomJob {
                 paths.push(p.path.clone());
             }
         }
-        let normal = if paths.is_empty() { Prepared::default() } else { self.import.prepare_files(paths, cancel) };
+        let mut scan_rows = lightroom_catalog::CatalogScanRows::new();
+        for path in &paths {
+            let k = key(path);
+            let Some(rows) = self.scan_rows.remove(&k) else { continue };
+            let rows = rows.into_iter().filter_map(|i| {
+                let i = i.checked_sub(self.scan_offset)?;
+                photos.get(i).or_else(|| self.queue.get(i.saturating_sub(n)))
+            });
+            scan_rows.insert(k, rows.collect());
+        }
+        self.scan_offset += n;
+        let normal = if paths.is_empty() { Prepared::default() } else { self.import.prepare_catalog_files(paths, &scan_rows, cancel) };
         if cancel.load(Ordering::Relaxed) {
             normal.rollback();
             return Some(Err(cancelled()));
@@ -686,7 +710,7 @@ impl LightroomImport {
         let commits = s.commits();
         let before = steps.run(s, |s| {
             let before = s.before_steps(2);
-            let files = match crate::import::commit_prepared(s, &options(), now, batch.normal) {
+            let files = match crate::import::commit_with_scans(s, &options(), now, batch.normal) {
                 Ok(files) => files,
                 Err(e) => {
                     s.step_kept(before);
@@ -1536,6 +1560,127 @@ mod tests {
         assert_eq!(s.undo.len(), 1);
         s.undo_step().unwrap();
         assert!(s.catalog.is_empty());
+    }
+
+    #[test]
+    fn repeated_rows_report_unmeasured_photos_the_same_across_batches() {
+        use lightroom_catalog::Original;
+
+        let run = |local: Option<bool>, split: bool| {
+            let mut s = crate::Session::new();
+            let path = "/missing/repeated-negative.jpg";
+            let id = s.catalog.alloc_photo_id();
+            let mut p = Photo::new(id, Source::File { path: path.into() }, "repeated-negative.jpg", "JPEG", 1, 1, "now");
+            let mut first = photo(1, path, &[]);
+            let mut second = photo(2, path, &[]);
+            first.original = Original::NotHere;
+            second.original = Original::NotHere;
+            first.xmp = crate::sidecar::sidecar_packet(&p, &s.catalog);
+            Arc::make_mut(&mut p.develop).negative.enabled = true;
+            second.settings = "s = { Contrast2012 = 20 }".into();
+            if let Some(local) = local {
+                p.local = local;
+                s.commit("Add", Op::AddPhoto { photo: Box::new(p) }).unwrap();
+            } else {
+                second.xmp = crate::sidecar::sidecar_packet(&p, &s.catalog);
+            }
+            // Refused rows fill the first batch without affecting the target photo or the measurement report.
+            let mut photos = Vec::new();
+            if split {
+                photos.extend((0..BATCH - 1).map(|i| {
+                    let mut row = photo(3 + i as i64, "/missing/refused.jpg", &[]);
+                    row.original = Original::Refused("fixture".into());
+                    row
+                }));
+            }
+            photos.extend([first, second]);
+            let start = start_with_photos(&s, empty_data(), &photos, photos.len());
+            let mut job = LightroomJob::new(&mut s, "fixture.lrcat".into(), false).unwrap();
+            job.queue = photos.into();
+            let cancel = AtomicBool::new(false);
+            let mut import = LightroomImport::begin(&s, start).unwrap();
+            let first_batch = job.next_batch(&cancel).unwrap().unwrap();
+            assert_eq!(first_batch.len(), if split { BATCH } else { 2 });
+            import.commit(&mut s, first_batch).unwrap();
+            if split {
+                assert!(s.catalog.photos().all(|p| !p.develop.negative.enabled), "the first row switches conversion off");
+                let second_batch = job.next_batch(&cancel).unwrap().unwrap();
+                assert_eq!(second_batch.len(), 1);
+                import.commit(&mut s, second_batch).unwrap();
+            }
+            let report = import.finish(&mut s, true).unwrap().report;
+            let id = PhotoId(report["mapping"]["1"].as_u64().unwrap());
+            assert_eq!(report["mapping"]["2"], id.0, "{report}");
+            assert!(crate::import::needs_measuring(&s.catalog.photo(id).unwrap().develop));
+            let listed = report.get("notMeasured").cloned();
+            if local == Some(false) {
+                assert!(listed.is_none(), "the library photo was already unmeasured: {report}");
+            } else {
+                assert_eq!(report["notMeasured"][0]["id"], id.0, "{report}");
+            }
+            listed
+        };
+        for local in [Some(false), Some(true), None] {
+            assert_eq!(run(local, false), run(local, true));
+        }
+    }
+
+    #[test]
+    fn a_catalog_copy_keeps_its_looks_scan_failure_across_batches() {
+        let (dir, source) = catalog_with_original("split-negative-look");
+        let file = dir.0.join("Photos/flat.png");
+        let img = lightcraft_raster::Rgba8 { width: 32, height: 24, data: vec![[120, 90, 60, 255]; 32 * 24] };
+        let bytes = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+        std::fs::write(&file, bytes).unwrap();
+        let path = file.to_str().unwrap();
+        let run = |split| {
+            let mut s = crate::Session::new().with_fs();
+            let preset = lightcraft_develop::Preset {
+                id: "user.job-convert-flat".into(),
+                name: "Convert flat fixture".into(),
+                group: "User Presets".into(),
+                settings: serde_json::json!({"negative": {"enabled": true}}),
+                favorite: false,
+                builtin: false,
+            };
+            s.import_defaults.other_preset = s.add_presets(vec![preset]).into_iter().next();
+            let mut data = empty_data();
+            let mut first = photo(1, path, &[]);
+            first.untouched = true;
+            data.photos.push(first);
+            if split {
+                // Only the first row of the readable scan fits in this batch.
+                data.photos.extend((0..BATCH - 1).map(|i| {
+                    let mut row = photo(4 + i as i64, "/missing/refused.png", &[]);
+                    row.original = lightroom_catalog::Original::Refused("fixture".into());
+                    row
+                }));
+            }
+            let mut second = photo(2, path, &[]);
+            let mut settings = lightcraft_develop::DevelopSettings::default();
+            settings.negative.enabled = true;
+            second.xmp =
+                lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata::default(), &[("settings", &serde_json::to_string(&settings).unwrap())]);
+            let mut copy = photo(3, path, &[("masterImage", serde_json::json!(2))]);
+            copy.untouched = true;
+            data.photos.extend([second, copy]);
+            let mut job = LightroomJob::new(&mut s, source.clone(), false).unwrap().with_placeholder_check(|_| false);
+            let cancel = AtomicBool::new(false);
+            let start = job.ready(data, ImportIndex::default(), None, 0, &cancel).unwrap();
+            let mut import = LightroomImport::begin(&s, start).unwrap();
+            let first = job.next_batch(&cancel).unwrap().unwrap();
+            assert_eq!(first.len(), if split { BATCH } else { 3 });
+            import.commit(&mut s, first).unwrap();
+            add_batches(&mut s, &mut job, &mut import, &cancel).unwrap();
+            let report = import.finish(&mut s, true).unwrap().report;
+            assert_eq!(report["mapping"]["1"], report["mapping"]["2"]);
+            let listed = report["notMeasured"].as_array().unwrap();
+            let copy = listed.iter().find(|row| row["id"] == report["mapping"]["3"]).unwrap();
+            copy["reason"].as_str().unwrap().to_owned()
+        };
+        let reason = run(false);
+        assert!(reason.contains("no tonal range"), "{reason}");
+        assert_eq!(run(true), reason);
     }
 
     #[test]
