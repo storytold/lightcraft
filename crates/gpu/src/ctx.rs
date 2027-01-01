@@ -2047,14 +2047,14 @@ mod tests {
         assert!(matches!(render(), Err(crate::Fallback::Failed(_))), "the CPU renders what the GPU was too slow for");
         assert_eq!(render(), Err(crate::Fallback::NotTried), "no render queues up behind the slow one");
         assert!(!crate::available(), "callers plan for the CPU meanwhile");
-        assert!(crate::catching_up(), "but a long job plans for the GPU's return");
+        assert!(crate::in_use(), "but a long job plans for the GPU's return");
         assert!(crate::unavailable_reason().is_some(), "and status displays say why");
         super::SIMULATED_SLOW_GPU.with(|c| c.set(false));
         while crate::unavailable_reason().is_some_and(|why| !why.contains("stopped")) {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(crate::available(), "{:?}", crate::unavailable_reason());
-        assert!(!crate::catching_up());
+        assert!(crate::in_use());
         assert_eq!(render(), Ok(()), "the GPU is used again: {:?}", crate::unavailable_reason());
 
         // a spot filled on the CPU is written back after its readback timed out

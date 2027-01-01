@@ -363,11 +363,15 @@ pub fn gpu_status(wait: bool) -> Value {
             });
         }
     }
+    // `available` and `reason` from one look at a late render, so they agree; `in_use` first, which
+    // may settle the device
+    let in_use = lightcraft_gpu::in_use();
+    let reason = lightcraft_gpu::unavailable_reason();
     json!({
         "enabled": lightcraft_gpu::enabled(),
-        "available": lightcraft_gpu::available(),
+        "available": in_use && reason.is_none(),
         "adapter": lightcraft_gpu::adapter_name(),
-        "reason": lightcraft_gpu::unavailable_reason(),
+        "reason": reason,
         "lastFallback": lightcraft_gpu::last_fallback(),
     })
 }

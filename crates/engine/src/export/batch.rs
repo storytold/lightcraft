@@ -93,17 +93,18 @@ pub(super) fn run_batch_with(
     progress: &mut dyn FnMut(usize, &str) -> bool,
     lanes: usize,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let staged = stages_gpu(items.len(), items.iter().all(PreparedExport::is_deep_render), lightcraft_gpu::available, lightcraft_gpu::catching_up);
+    let staged = stages_gpu(items.len(), items.iter().all(PreparedExport::is_deep_render), lightcraft_gpu::in_use);
     run_scheduled(items, placer, progress, lanes.max(1), staged)
 }
 
 /// Whether a batch of `n` photos (`deep`: all of them 16-bit or linear float renders) goes through the
-/// GPU's one render slot ([`Stages`]). Also while the GPU is only busy with a render that timed out
-/// (`catching_up`): the whole-photo lanes have no slot, and several of them would render on the GPU
-/// together once it is back. Each photo asks again when it develops, so one that finds the GPU still
-/// busy renders on the CPU. `gpu` and `catching_up` are asked only for a batch that could be staged.
-fn stages_gpu(n: usize, deep: bool, gpu: fn() -> bool, catching_up: fn() -> bool) -> bool {
-    n > 1 && deep && (gpu() || catching_up())
+/// GPU's one render slot ([`Stages`]). `in_use` ([`lightcraft_gpu::in_use`]) also holds while the GPU
+/// is only busy with a render that timed out: the whole-photo lanes have no slot, and several of them
+/// would render on the GPU together once it is back. Each photo asks whether it is available when it
+/// develops, so one that finds the GPU still busy renders on the CPU. `in_use` is asked only for a
+/// batch that could be staged.
+fn stages_gpu(n: usize, deep: bool, in_use: fn() -> bool) -> bool {
+    n > 1 && deep && in_use()
 }
 
 fn run_scheduled(
@@ -364,11 +365,10 @@ mod tests {
     #[test]
     fn a_batch_stays_staged_while_the_gpu_catches_up_on_a_late_render() {
         use super::stages_gpu;
-        assert!(stages_gpu(2, true, || true, || false), "the GPU is in use");
-        assert!(stages_gpu(2, true, || false, || true), "busy for now: its renders stay behind one slot once it is back");
-        assert!(!stages_gpu(2, true, || false, || false), "no GPU (or it has stopped)");
-        assert!(!stages_gpu(1, true, || true, || false), "a single photo has nothing to stage");
-        assert!(!stages_gpu(2, false, || true, || true), "photos the GPU does not all attempt");
+        assert!(stages_gpu(2, true, || true), "the GPU is in use, also while it catches up on a late render");
+        assert!(!stages_gpu(2, true, || false), "no GPU (or it has stopped)");
+        assert!(!stages_gpu(1, true, || true), "a single photo has nothing to stage");
+        assert!(!stages_gpu(2, false, || true), "photos the GPU does not all attempt");
     }
 
     #[test]

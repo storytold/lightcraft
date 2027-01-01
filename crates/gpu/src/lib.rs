@@ -708,14 +708,15 @@ pub fn available() -> bool {
     }
 }
 
-/// Whether the GPU is only unavailable for now ([`available`] is `false`) because the device is still
-/// working on a render that timed out: it takes renders again once it has caught up. A caller that
-/// plans for the GPU over a longer job (a batch export) plans for it meanwhile too. Never blocks.
-pub fn catching_up() -> bool {
+/// Whether the GPU is in use: as [`available`] (it too creates the device on first use), but also
+/// `true` while the device is still working on a render that timed out. A caller that plans a longer
+/// job (a batch export) asks this. It does not poll the device, so a late render that finishes
+/// meanwhile cannot change the answer; asking [`available`] and then whether the GPU is only busy could
+/// get `false` from both.
+pub fn in_use() -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        // (`enabled` last: `behind` may be what finds the device lost)
-        enabled() && device().is_some_and(|g| g.behind() && enabled())
+        enabled() && device().is_some()
     }
     #[cfg(target_arch = "wasm32")]
     {
