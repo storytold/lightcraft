@@ -637,6 +637,8 @@ fn ready_duplicate(
             sidecar: ready.sidecar,
             proraw_local_tone: ready.info.proraw_local_tone,
             camera_detail: ready.info.camera_detail,
+            probe: None,
+            scan: None,
         })),
     }
 }
@@ -1211,6 +1213,8 @@ pub fn commit_batch(
                         sidecar,
                         proraw_local_tone: info.proraw_local_tone,
                         camera_detail: info.camera_detail,
+                        probe: None,
+                        scan: None,
                     },
                     &now,
                     &mut kept_own_profile,
@@ -1269,7 +1273,9 @@ pub fn commit_batch(
                     report.kept_own_profile_photos.insert(id.0);
                 }
                 s.pin_import_denoisers(&mut p, &mut default_denoiser);
-                report.not_measured.extend(super::negative_read::store(s, scan, &mut p).map(|reason| NotMeasured { id: id.0, reason }));
+                let unmeasured = super::negative_read::store(s, scan, &mut p);
+                report.not_measured.extend(unmeasured.settings.map(|reason| NotMeasured { id: id.0, reason }));
+                report.look_not_measured.extend(unmeasured.look.map(|reason| (id.0, reason)));
                 p.local = opts.local;
                 if opts.local {
                     // the state as browsed, after every change the import made: a later change keeps the record from

@@ -8,6 +8,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
+use crate::import::Unmeasured;
 use crate::lightroom_sqlite::{Database, FileSource, LiveTable, Value as SqlValue};
 use lightcraft_catalog::{Album, Flag, Op, Photo, PhotoId, Source};
 use lightcraft_geom::Orientation;
@@ -1905,6 +1906,7 @@ fn content_duplicate(
     file: Option<&crate::import::FileFacts>,
     now: &str,
     kept: &mut bool,
+    scan_failures: &mut HashMap<PhotoId, Unmeasured>,
 ) -> Photo {
     // Catalogs can contain distinct originals with identical bytes and independent edits.
     // The new record takes only what the bytes determine from the photo with the same
@@ -1933,7 +1935,7 @@ fn content_duplicate(
     p.preview_only = duplicate.preview_only.clone();
     p.preview_checked = duplicate.preview_checked.clone();
     p.sensor_promoted = duplicate.sensor_promoted;
-    let file = file.cloned().unwrap_or_else(|| {
+    let mut file = file.cloned().unwrap_or_else(|| {
         // (the file wasn't read: only the exposure description, which no command edits;
         // not GPS, which placing a photo on the map does, nor the capture time, which
         // Edit Capture Time does)
@@ -1958,8 +1960,41 @@ fn content_duplicate(
     // (as-shot white balance, embedded lens corrections, the default preset), its XMP
     // sidecar; the catalog's settings and metadata apply on top
     let look = crate::import::LookDefaults::of(s);
+    let scan = file.scan.take();
     crate::import::start_from_file(s, look, &mut p, file, now, kept, &mut crate::import::OwnAuto::unread());
+    // a negative is measured as a file import measures it; why not, when it isn't
+    let failures = crate::import::store_measurement(s, scan, &mut p);
+    if failures.settings.is_some() || failures.look.is_some() {
+        scan_failures.insert(p.id, failures);
+    }
     p
+}
+
+fn file_scan_failures(files: &crate::import::ImportReport) -> HashMap<PhotoId, Unmeasured> {
+    let mut failures: HashMap<PhotoId, Unmeasured> = HashMap::new();
+    for n in &files.not_measured {
+        failures.entry(PhotoId(n.id)).or_default().settings = Some(n.reason.clone());
+    }
+    for (id, why) in &files.look_not_measured {
+        failures.entry(PhotoId(*id)).or_default().look = Some(why.clone());
+    }
+    failures
+}
+
+/// The copy's settings inherit the failure for whichever of the master's states it takes.
+fn inherit_scan_failures(
+    failures: &mut HashMap<PhotoId, Unmeasured>,
+    committed: &HashMap<PhotoId, Unmeasured>,
+    master: PhotoId,
+    copy: PhotoId,
+    took_look: bool,
+) {
+    if let Some(mut inherited) = failures.get(&master).or_else(|| committed.get(&master)).cloned() {
+        if took_look {
+            inherited.settings.clone_from(&inherited.look);
+        }
+        failures.insert(copy, inherited);
+    }
 }
 
 fn stage_existing(ops: &mut Vec<Op>, before: &Photo, p: &Photo, promoted: bool) {
@@ -2010,14 +2045,20 @@ struct RowResults {
     in_trash: HashSet<PhotoId>,
     kept_own_profile: HashMap<PhotoId, bool>,
     unmapped: BTreeMap<i64, Vec<String>>,
+    /// The photos this import left converting a negative without a measurement, with the reason when known.
+    unmeasured: BTreeMap<PhotoId, Option<String>>,
+    /// The settings and import look can have different scan failures. Copies inherit the ones for their starting state.
+    scan_failures: HashMap<PhotoId, Unmeasured>,
     failed: Vec<(String, String)>,
     cloud_only: usize,
 }
 
-/// Keep only the state a later row of the same file needs. Use it while the live develop state
-/// still matches what the import left, so an edit between batches can take precedence.
+/// State a later row of the same file needs. Restore the original settings only while the live develop state still
+/// matches what the import left, so an edit between batches can take precedence.
 struct PriorRow {
     original: StartState,
+    /// Whether this was already an unmeasured library photo before the import first handled it.
+    already_unmeasured: bool,
     added: bool,
     from_file: bool,
     new_file: bool,
@@ -2101,6 +2142,8 @@ impl LightroomApply {
         let mut imported = files.imported.len();
         let just_imported: HashSet<PhotoId> = files.imported.iter().copied().map(PhotoId).collect();
         let mut promoted = HashSet::new();
+        let mut scan_failures = file_scan_failures(&files);
+        let mut unmeasured = BTreeMap::new();
         let mut unmapped = BTreeMap::new();
         let mut preserved = HashSet::new();
         let mut kept_own_profile = HashMap::new();
@@ -2212,10 +2255,11 @@ impl LightroomApply {
                 p.deleted_at = None;
                 leave_masters_text(&mut p, &self.data);
                 // an untouched copy has its master's import look, not the edits the master was given
-                back_to_file_import_look(&mut p, src.untouched);
+                let took_look = back_to_file_import_look(&mut p, src.untouched);
+                inherit_scan_failures(&mut scan_failures, &self.rows.scan_failures, master_id, p.id, took_look);
                 p
             } else if let Some((duplicate, file)) = duplicates.get(&path).and_then(|(id, meta)| s.catalog.photo(*id).cloned().map(|p| (p, *meta))) {
-                content_duplicate(s, &src.path, &duplicate, file, &now, &mut kept)
+                content_duplicate(s, &src.path, &duplicate, file, &now, &mut kept, &mut scan_failures)
             } else {
                 offline = true;
                 catalog_photo(src, s.catalog.alloc_photo_id(), &now)
@@ -2230,9 +2274,19 @@ impl LightroomApply {
             let start = (!staged_record && repeated).then(|| StartState::of(&p, kept));
             let from_file = just_imported.contains(&p.id) || prior.is_some_and(|row| row.from_file);
             let new_file = (just_imported.contains(&p.id) && !files.promoted.contains(&p.id.0)) || prior.is_some_and(|row| row.new_file);
+            // Earlier rows can change the live photo between batches. Its reporting baseline stays the same even if
+            // an intervening edit makes the earlier develop state ineligible for restoration.
+            let already_unmeasured = self.rows.repeated.get(&p.id).map_or_else(
+                || {
+                    !just_imported.contains(&p.id)
+                        && s.catalog.photo(p.id).is_some_and(|stored| !stored.local && crate::import::needs_measuring(&stored.develop))
+                },
+                |row| row.already_unmeasured,
+            );
             if repeated {
                 repeated_rows.entry(p.id).or_insert_with(|| PriorRow {
                     original: prior.map_or_else(|| StartState::of(&p, kept), |row| row.original.clone()),
+                    already_unmeasured,
                     added: staged_record || existing_id.is_none(),
                     from_file,
                     new_file,
@@ -2301,6 +2355,11 @@ impl LightroomApply {
             let was_local = p.local;
             p.local = false;
             let photo_id = p.id;
+            if !already_unmeasured && !p.is_video() && crate::import::needs_measuring(&p.develop) {
+                let failure = scan_failures.get(&p.id).or_else(|| self.rows.scan_failures.get(&p.id));
+                let reason = failure.and_then(|failure| if reset { failure.look.clone() } else { failure.settings.clone() });
+                unmeasured.insert(p.id, reason);
+            }
             // A record an earlier release stored with Lightroom's zeroed date keeps it when this import's
             // value is left out too. `SetCaptured` would refuse it and the whole batch, and a new virtual
             // copy cloned from `planned` below would store it through `AddPhoto`, so clear it first. A new
@@ -2354,6 +2413,8 @@ impl LightroomApply {
         self.rows.in_trash.extend(in_trash);
         self.rows.kept_own_profile.extend(kept_own_profile);
         self.rows.unmapped.extend(unmapped);
+        self.rows.unmeasured.extend(unmeasured);
+        self.rows.scan_failures.extend(scan_failures);
         self.rows.failed.extend(files.failed);
         self.rows.cloud_only += cloud_only;
         Ok(())
@@ -2405,10 +2466,27 @@ impl LightroomApply {
         if kept_own_profile > 0 {
             report["keptOwnProfile"] = Value::from(kept_own_profile);
         }
+        let not_measured = self.not_measured(&s.catalog);
+        if !not_measured.is_empty() {
+            report["notMeasured"] = json!(not_measured);
+        }
         if !complete {
             report["cancelled"] = Value::Bool(true);
         }
         Ok(report)
+    }
+
+    /// The photos the import converts that have no measurement, and why, as a file import reports them.
+    fn not_measured(&self, catalog: &lightcraft_catalog::Catalog) -> Vec<crate::import::NotMeasured> {
+        self.rows
+            .unmeasured
+            .iter()
+            .filter(|(id, _)| catalog.photo(**id).is_some_and(|p| crate::import::needs_measuring(&p.develop)))
+            .map(|(id, why)| {
+                let reason = why.clone().unwrap_or_else(|| "the import did not read the scan".into());
+                crate::import::NotMeasured { id: id.0, reason }
+            })
+            .collect()
     }
 }
 

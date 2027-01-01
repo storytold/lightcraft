@@ -10548,3 +10548,207 @@ fn convert_to_dng_replaces_source_facts_without_reusing_old_sensor_proxies() {
         assert_eq!(std::fs::read(&raw).unwrap(), input);
     }
 }
+
+/// A one-photo Lightroom catalog naming `dir/Photos/<file>`, that Lightroom never developed: the import gives it the import defaults.
+fn one_photo_catalog(dir: &Path, file: &str) -> std::path::PathBuf {
+    catalog_of_one_file(dir, file, false)
+}
+
+/// [`one_photo_catalog`], with an untouched virtual copy of the photo too (`copy`).
+fn catalog_of_one_file(dir: &Path, file: &str, copy: bool) -> std::path::PathBuf {
+    use crate::lightroom_catalog::tests::{native_catalog_rows, photo_tables};
+    use crate::lightroom_sqlite::Value as V;
+    let root = format!("{}/", dir.to_string_lossy());
+    let mut tables: Vec<(&str, &str, Vec<Vec<V>>)> = photo_tables((root.as_str(), "")).into_iter().map(|(n, c, r)| (n, c, vec![r])).collect();
+    tables[2].2[0][2] = V::Text(file.into());
+    let untouched = |image| vec![V::Null, V::Integer(image), V::Text("s = { Exposure2012 = 0 }".into()), V::Integer(-1)];
+    let mut settings = vec![untouched(1)];
+    if copy {
+        let images = &mut tables[3];
+        images.1 = "id_local INTEGER PRIMARY KEY, id_global, rootFile, fileFormat, fileWidth, fileHeight, rating, pick, masterImage, copyName";
+        images.2[0].extend([V::Null, V::Null]);
+        let mut row = images.2[0].clone();
+        row[1] = V::Text("fixture-copy".into());
+        row[8] = V::Integer(1);
+        row[9] = V::Text("Copy".into());
+        images.2.push(row);
+        settings.push(untouched(2));
+    }
+    tables.push(("Adobe_imageDevelopSettings", "id_local INTEGER PRIMARY KEY, image, text, hasDevelopAdjustmentsEx", settings));
+    let path = dir.join("source.lrcat");
+    std::fs::write(&path, native_catalog_rows(&tables, None)).unwrap();
+    path
+}
+
+/// A catalog photo whose bytes the library already has, at another path, gets a record of its own: the default preset
+/// converts it, and it is measured as a file import measures it.
+#[test]
+fn a_catalog_import_measures_a_content_duplicate() {
+    let dir = temp_dir("negative-catalog-duplicate");
+    for folder in ["Other", "Photos"] {
+        std::fs::create_dir_all(dir.join(folder)).unwrap();
+    }
+    write_scan_png(&dir.join("Other/first.png"), 40, 200, 140);
+    std::fs::copy(dir.join("Other/first.png"), dir.join("Photos/one.png")).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [dir.join("Other").to_string_lossy()]})).unwrap();
+    s.presets.push(converting_preset("user.2.convert", json!({})));
+    s.import_defaults.other_preset = Some("user.2.convert".into());
+
+    let report = s.execute("library.importLightroom", &json!({"path": one_photo_catalog(&dir, "one.png").to_string_lossy()})).unwrap();
+    assert!(report.get("notMeasured").is_none(), "{report}");
+    let p = photo_named(&s, "one.png");
+    let imported = p.develop.negative.measured.expect("measured by the import");
+    s.execute("library.select", &json!({"ids": [p.id.0]})).unwrap();
+    s.execute("develop.negative", &json!({"measure": true})).unwrap();
+    assert_eq!(s.develop_of(p.id).unwrap().negative.measured, Some(imported), "as Measure Again has it");
+}
+
+/// The master's sidecar states its measurement, so only the import look of its untouched virtual copy needs the scan:
+/// the copy is measured, or listed with the scan's reason. Both as a new file and as a content duplicate.
+#[test]
+fn a_catalog_copy_is_measured_when_its_master_states_a_measurement() {
+    use lightcraft_develop::{DevelopSettings, NegativeMeasurement};
+    let stated = NegativeMeasurement { base: [0.9, 0.6, 0.4], black: [0.8, 0.5, 0.3], white: [0.1, 0.05, 0.02], balance: [1.0, 1.1, 0.9] };
+    let mut from_sidecar = DevelopSettings::default();
+    from_sidecar.negative.enabled = true;
+    from_sidecar.negative.measured = Some(stated);
+    let xmp =
+        lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata::default(), &[("settings", serde_json::to_string(&from_sidecar).unwrap().as_str())]);
+    for (duplicate, flat) in [(true, false), (false, false), (true, true), (false, true)] {
+        let case = format!("duplicate {duplicate}, flat {flat}");
+        let dir = temp_dir(&format!("negative-catalog-copy-{duplicate}-{flat}"));
+        for folder in ["Other", "Photos"] {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
+        }
+        let file = dir.join("Photos/one.png");
+        if flat {
+            write_flat_png(&file);
+        } else {
+            write_scan_png(&file, 40, 200, 140);
+        }
+        let mut s = Session::new().with_fs();
+        if duplicate {
+            std::fs::copy(&file, dir.join("Other/first.png")).unwrap();
+            s.execute("library.import", &json!({"paths": [dir.join("Other").to_string_lossy()]})).unwrap();
+        }
+        std::fs::write(dir.join("Photos/one.xmp"), &xmp).unwrap();
+        s.presets.push(converting_preset("user.2.convert", json!({})));
+        s.import_defaults.other_preset = Some("user.2.convert".into());
+
+        let catalog = catalog_of_one_file(&dir, "one.png", true);
+        let report = s.execute("library.importLightroom", &json!({"path": catalog.to_string_lossy()})).unwrap();
+        let find = |copy: bool| {
+            let found = s.catalog.photos().find(|p| p.file_name == "one.png" && p.copy_of.is_some() == copy);
+            found.unwrap_or_else(|| panic!("{case}: {report}")).clone()
+        };
+        let (master, copy) = (find(false), find(true));
+        assert_eq!(master.develop.negative.measured, Some(stated), "{case}: the sidecar's");
+        assert!(copy.develop.negative.enabled, "{case}");
+        let imported = copy.develop.negative.measured;
+        s.execute("library.select", &json!({"ids": [copy.id.0]})).unwrap();
+        let again = s.execute("develop.negative", &json!({"measure": true}));
+        if flat {
+            assert!(imported.is_none(), "{case}");
+            let listed = report["notMeasured"].as_array().unwrap_or_else(|| panic!("{case}: {report}"));
+            assert_eq!(listed.len(), 1, "{case}: {report}");
+            assert_eq!(listed[0]["id"], copy.id.0, "{case}: {report}");
+            let why = listed[0]["reason"].as_str().unwrap_or_default();
+            let refused = again.expect_err("a flat frame").to_string();
+            assert!(!why.is_empty() && refused.contains(why), "{case}: the scan's own reason: {why} / {refused}");
+        } else {
+            assert!(report.get("notMeasured").is_none(), "{case}: {report}");
+            assert!(imported.is_some(), "{case}: measured by the import");
+            again.unwrap();
+            assert_eq!(s.develop_of(copy.id).unwrap().negative.measured, imported, "{case}: as Measure Again has it");
+        }
+    }
+}
+
+/// A failed settings scan and a failed import-look scan can fail for different reasons. An untouched copy uses the look.
+#[test]
+fn a_catalog_copy_reports_its_own_scan_failure() {
+    let mut settings = lightcraft_develop::DevelopSettings::default();
+    settings.negative.enabled = true;
+    settings.crop.geometry.rect.x1 = 0.001;
+    let settings = serde_json::to_string(&settings).unwrap();
+    let xmp = lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata::default(), &[("settings", &settings)]);
+    for duplicate in [false, true] {
+        let dir = temp_dir(&format!("negative-catalog-copy-reason-{duplicate}"));
+        std::fs::create_dir_all(dir.join("Photos")).unwrap();
+        let file = dir.join("Photos/one.png");
+        write_flat_png(&file);
+        let mut s = Session::new().with_fs();
+        if duplicate {
+            let other = dir.join("first.png");
+            std::fs::copy(&file, &other).unwrap();
+            s.execute("library.import", &json!({"paths": [other.to_string_lossy()]})).unwrap();
+        }
+        std::fs::write(file.with_extension("xmp"), &xmp).unwrap();
+        s.presets.push(converting_preset("user.2.convert", json!({})));
+        s.import_defaults.other_preset = Some("user.2.convert".into());
+
+        let catalog = catalog_of_one_file(&dir, "one.png", true);
+        let report = s.execute("library.importLightroom", &json!({"path": catalog.to_string_lossy()})).unwrap();
+        let listed = report["notMeasured"].as_array().unwrap();
+        assert_eq!(listed.len(), 2, "{report}");
+        for (row, expected) in [("1", "crop is too small"), ("2", "no tonal range")] {
+            let id = &report["mapping"][row];
+            let entry = listed.iter().find(|entry| &entry["id"] == id).unwrap_or_else(|| panic!("{report}"));
+            let reason = entry["reason"].as_str().unwrap();
+            assert!(reason.contains(expected), "duplicate {duplicate}, row {row}: {report}");
+        }
+    }
+}
+
+/// A file that becomes a content duplicate only after it was prepared (another path's photo with its bytes arrives
+/// before the commit) keeps the measurement of the scan read for it.
+#[test]
+fn a_late_content_duplicate_keeps_its_measurement() {
+    let dir = temp_dir("negative-catalog-late-duplicate");
+    for folder in ["Other", "Photos"] {
+        std::fs::create_dir_all(dir.join(folder)).unwrap();
+    }
+    write_scan_png(&dir.join("Photos/one.png"), 40, 200, 140);
+    std::fs::copy(dir.join("Photos/one.png"), dir.join("Other/first.png")).unwrap();
+    let mut s = Session::new().with_fs();
+    s.presets.push(converting_preset("user.2.convert", json!({})));
+    s.import_defaults.other_preset = Some("user.2.convert".into());
+
+    let mut job = crate::lightroom_job::LightroomJob::new(&mut s, one_photo_catalog(&dir, "one.png"), false).unwrap();
+    let prepared = job.prepare(&std::sync::atomic::AtomicBool::new(false)).unwrap();
+    s.execute("library.import", &json!({"paths": [dir.join("Other").to_string_lossy()]})).unwrap();
+    let report = crate::lightroom_job::commit_prepared(&mut s, prepared).unwrap().report;
+    assert!(report.get("notMeasured").is_none(), "{report}");
+    assert_eq!(s.catalog.photos().count(), 2, "{report}");
+    let p = photo_named(&s, "one.png");
+    let imported = p.develop.negative.measured.expect("measured by the import");
+    s.execute("library.select", &json!({"ids": [p.id.0]})).unwrap();
+    s.execute("develop.negative", &json!({"measure": true})).unwrap();
+    assert_eq!(s.develop_of(p.id).unwrap().negative.measured, Some(imported), "as Measure Again has it");
+}
+
+/// Every photo a catalog import leaves converted without a measurement is listed: a flat frame, with the scan's reason,
+/// and a missing original.
+#[test]
+fn a_catalog_import_reports_the_scans_it_did_not_measure() {
+    for flat in [true, false] {
+        let dir = temp_dir(&format!("negative-catalog-unmeasured-{flat}"));
+        std::fs::create_dir_all(dir.join("Photos")).unwrap();
+        if flat {
+            write_flat_png(&dir.join("Photos/one.png"));
+        }
+        let mut s = Session::new().with_fs();
+        s.presets.push(converting_preset("user.2.convert", json!({})));
+        s.import_defaults.other_preset = Some("user.2.convert".into());
+        // (a missing original has only the catalog's word for what it is: a raw)
+        s.import_defaults.raw_preset = Some("user.2.convert".into());
+
+        let report = s.execute("library.importLightroom", &json!({"path": one_photo_catalog(&dir, "one.png").to_string_lossy()})).unwrap();
+        let p = photo_named(&s, "one.png");
+        assert!(p.develop.negative.enabled && p.develop.negative.measured.is_none(), "converted, not measured");
+        let listed = report["notMeasured"].as_array().expect("listed");
+        assert_eq!(listed.len(), 1, "{report}");
+        assert_eq!(listed[0]["id"], p.id.0, "{report}");
+    }
+}
