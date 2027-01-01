@@ -96,6 +96,13 @@ impl LookAhead {
         Some(at)
     }
 
+    /// Test seam: the state a plan that did not settle within [`PLAN_PASSES`] leaves (no plan, while
+    /// the work its passes asked for stays).
+    #[cfg(test)]
+    pub(crate) fn unsettle(&mut self) {
+        self.made_for = None;
+    }
+
     #[cfg(test)]
     fn targets_n(&self, ids: &[PhotoId], i: usize, ahead: usize, behind: usize) -> Vec<PhotoId> {
         self.targets_at(ids, i, ahead, behind).into_iter().map(|(_, id)| id).collect()
@@ -175,8 +182,10 @@ pub(crate) fn update(app: &mut LightcraftApp, id: PhotoId, edge: usize, crop: bo
     }
     // (a view that held a neighbour's thumbnail request no longer does: the plan stands, the request is made now)
     let released = app.look_ahead.held_back.iter().any(|&nid| !app.renderer.thumbnail_held_by_view(nid));
+    // (unfinished work dropped since, when Detail was left: asked for again; the photos whose thumbnails were)
+    let dropped = app.renderer.take_ahead_dropped();
     // what the look-ahead's jobs hold changes when one is done: that frees room for new work
-    if !changed && !released && app.look_ahead.room == room && app.look_ahead.held == app.renderer.ahead_held() {
+    if !changed && !released && dropped.is_none() && app.look_ahead.room == room && app.look_ahead.held == app.renderer.ahead_held() {
         return;
     }
     // Settle the obsolete work of all three queues first: queued jobs are dropped, and running ones
@@ -224,13 +233,23 @@ pub(crate) fn update(app: &mut LightcraftApp, id: PhotoId, edge: usize, crop: bo
         app.look_ahead.made_for = None;
         return;
     }
-    if changed || plan.quick != app.look_ahead.plan.quick {
+    // (the renderer's record says what was asked for: only what has no entry is asked for now)
+    if changed || dropped.is_some() || plan.quick != app.look_ahead.plan.quick {
         app.renderer.submit_ahead(jobs, AHEAD_PRIORITY);
     }
-    if changed || released || plan.thumbnails != app.look_ahead.plan.thumbnails || plan.thumbnail_fallback != app.look_ahead.plan.thumbnail_fallback {
-        app.look_ahead.held_back.clear();
+    // (a finished thumbnail leaves no entry: with the plan unchanged, only the photos whose work was dropped)
+    let all =
+        changed || released || plan.thumbnails != app.look_ahead.plan.thumbnails || plan.thumbnail_fallback != app.look_ahead.plan.thumbnail_fallback;
+    let dropped = dropped.unwrap_or_default();
+    if all || !dropped.is_empty() {
+        if all {
+            app.look_ahead.held_back.clear();
+        }
         for &i in &plan.thumbnails {
             let nid = app.look_ahead.targets[i].1;
+            if (!all && !dropped.contains(&nid)) || app.look_ahead.held_back.contains(&nid) {
+                continue;
+            }
             // (a view's request for this photo stays in flight: taking it over would make it ours to cancel)
             if app.renderer.thumbnail_held_by_view(nid) {
                 app.look_ahead.held_back.push(nid);
@@ -248,12 +267,22 @@ pub(crate) fn update(app: &mut LightcraftApp, id: PhotoId, edge: usize, crop: bo
     app.look_ahead.held = app.renderer.ahead_held();
 }
 
-pub(super) fn clear(app: &mut LightcraftApp) {
-    if app.look_ahead.made_for.take().is_some() {
-        app.renderer.look_ahead(Vec::new(), AHEAD_PRIORITY);
-        app.renderer.retain_ahead_thumbnails(&[]);
-    }
+/// Detail shows no photo: nothing is planned, and everything the look-ahead holds goes (its
+/// stand-ins, its queued work and its outcomes), whatever the last plan did. Cheap once done (it
+/// runs every frame while there is no photo).
+pub(crate) fn clear(app: &mut LightcraftApp) {
+    app.look_ahead.made_for = None;
+    app.renderer.look_ahead(Vec::new(), AHEAD_PRIORITY);
+    app.renderer.retain_ahead_thumbnails(&[]);
     app.renderer.retain_prefetches(&[]);
+}
+
+/// The Detail view is no longer shown: the look-ahead's queued and running work goes and its finished
+/// outcomes stay, see [`crate::render::Renderer::drop_ahead_work`]. The plan stays too: on return the
+/// planner asks again for the photos whose work was dropped. Runs on every frame outside
+/// Detail, whatever the last plan did (one that did not settle left work its passes asked for).
+pub(super) fn leave(app: &mut LightcraftApp) {
+    app.renderer.drop_ahead_work();
 }
 
 /// Speculation can resume on the same photo once headroom recovers. Finished plans need no tick.

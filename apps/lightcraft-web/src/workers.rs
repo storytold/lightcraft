@@ -87,6 +87,15 @@ pub fn worker_main(store: String) {
 
 /// Run one job message and post the result.
 async fn handle(scope: &web_sys::DedicatedWorkerGlobalScope, backend: Option<Backend>, msg: JsValue) {
+    // the main thread let go of these views' stages: drop them now, before a job sent earlier resumes from its storage
+    // read (it then renders without them); no reply
+    let retire = get(&msg, "retire");
+    if !retire.is_undefined() {
+        let views: Vec<String> = Array::from(&retire).iter().filter_map(|v| v.as_string()).collect();
+        let epoch = get(&msg, "epoch").as_f64().unwrap_or(0.0).max(0.0) as u64;
+        CORE.with(|c| c.borrow_mut().retire_stages(&views, epoch));
+        return;
+    }
     let id = get(&msg, "id");
     let t0 = now();
     let out = Object::new();
@@ -217,6 +226,9 @@ struct Inner {
     remote_done: u64,
     inline_done: u64,
     inline_this_frame: bool,
+    /// Stage retirements sent to the workers ([`RenderOffload::retire_stages`]); every job carries the count at its
+    /// sending.
+    stage_epoch: u64,
 }
 
 impl Inner {
@@ -273,6 +285,7 @@ impl Workers {
             remote_done: 0,
             inline_done: 0,
             inline_this_frame: false,
+            stage_epoch: 0,
         })));
         let module = get(&js_sys::global(), "lightcraftModule");
         if module.is_undefined() {
@@ -539,6 +552,7 @@ impl RenderOffload for Workers {
         let mut wire = WireJob::from_job(&job, thumb_cached, &format!("{slot:?}"));
         // The namespace also changes when a new library's cache starts again at generation zero.
         wire.cache_generation = g.index.namespace();
+        wire.stage_epoch = g.stage_epoch;
         wire.thumb = disk_key.clone();
         // the profile's content only to a worker that doesn't hold it; its mirror moves on once the job is posted
         let mut profiles = g.workers.get(i).map(|w| w.profiles.clone()).unwrap_or_default();
@@ -582,5 +596,19 @@ impl RenderOffload for Workers {
         }
         g.inline_this_frame = false;
         std::mem::take(&mut g.done)
+    }
+
+    fn retire_stages(&mut self, views: &[Slot]) {
+        let mut g = self.0.borrow_mut();
+        g.stage_epoch += 1;
+        let msg = Object::new();
+        // (named as the jobs name their view: `WireJob::from_job`)
+        set(&msg, "retire", &views.iter().map(|v| JsValue::from(format!("{v:?}"))).collect::<Array>());
+        set(&msg, "epoch", &(g.stage_epoch as f64).into());
+        for (i, w) in g.workers.iter().enumerate().filter(|(_, w)| w.ready && !w.dead) {
+            if let Err(e) = w.worker.post_message(&msg) {
+                log::warn!("render worker {i}: {e:?}");
+            }
+        }
     }
 }

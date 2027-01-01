@@ -366,6 +366,10 @@ pub trait RenderOffload {
     fn try_start(&mut self, slot: Slot, job: RenderJob) -> Option<RenderJob>;
     /// Finished jobs since the last call: (slot, result, run time in ms).
     fn finished(&mut self) -> Vec<(Slot, RenderResult, f64)>;
+    /// The views' stage caches are let go of (every way one leaves the renderer: [`Renderer::release`],
+    /// [`Renderer::leave_detail`], [`Renderer::forget_all`]): an offload that keeps its own per-view
+    /// caches drops them, and a job of those views it was given before this call doesn't fill them again.
+    fn retire_stages(&mut self, _views: &[Slot]) {}
 }
 
 /// A job's result as the pool hands it back: the render and its texture pixels, converted on the
@@ -736,7 +740,8 @@ pub struct Renderer {
     pub(crate) host_mirrors_textures: bool,
     /// Per-view intermediate results (loupe and "before"), so slider drags redo only what changed.
     stages: HashMap<Slot, Arc<StageCache>>,
-    /// Slot → key of the last quick job requested for it (each is tried once).
+    /// Slot → key of the last quick job requested for it (each is tried once). The look-ahead's
+    /// stand-ins ([`Slot::QuickAhead`]) are in [`Self::ahead`] instead.
     quick_tried: HashMap<Slot, u64>,
     /// The tick of the last [`Self::retry_online_only`]: an online-only answer to a request made before it is stale
     /// (a build of previews or the loupe's download may have finished meanwhile) and is asked again, not remembered.
@@ -769,20 +774,13 @@ pub struct Renderer {
     missing_failed: std::collections::HashSet<PhotoId>,
     /// Photo → (the photo as it failed, the thumbnail buckets that failed for it since its failure first stood): see [`Self::thumb_failed_as_is`].
     thumb_failed_at: HashMap<PhotoId, (std::sync::Weak<lightcraft_catalog::Photo>, Vec<usize>)>,
-    /// Prefetch slot → last key and photo submitted (each runs once).
-    prefetched: HashMap<Slot, (u64, PhotoId)>,
-    /// Thumbnail requests owned solely by loupe look-ahead, keyed by slot and request id.
-    ahead_thumbnails: HashMap<Slot, u64>,
+    /// Everything the loupe's look-ahead asked for (stand-ins, prepared decodes, thumbnails), how it
+    /// went and what it holds: see [`ahead::Attempts`].
+    pub(crate) ahead: ahead::Attempts,
     /// Stand-ins asked for with permission to fall back to developing the original.
     ahead_fallback: std::collections::HashSet<Slot>,
-    /// The working memory the look-ahead estimated for the job it asked for in a slot: a stand-in
-    /// ([`Slot::QuickAhead`]), a prepared-ahead decode ([`Slot::Prefetch`]) or a thumbnail.
-    ahead_cost: HashMap<Slot, u64>,
     /// Thumbnail requests made without the render to fall back to: slot → request id.
     fallback_deferred: HashMap<Slot, u64>,
-    /// Look-ahead jobs no longer wanted while their worker was still running: request id → estimated
-    /// working memory, held until that worker's result arrives (see [`Self::ahead_orphaned`]).
-    ahead_orphans: HashMap<u64, u64>,
     /// Variant key → frame it was last asked for (LRU of [`Slot::Variant`] textures).
     variant_used: HashMap<u64, u64>,
     /// How many variants the last frame's views showed at once (see [`Self::want_variants`]).
@@ -877,6 +875,38 @@ impl Slot {
     pub fn is_view(self) -> bool {
         matches!(self, Slot::Main | Slot::Region | Slot::RegionBefore | Slot::Before | Slot::Hover | Slot::HdrHistogram | Slot::Scopes)
     }
+
+    /// Whether only the Detail view asks for this slot, so that leaving Detail drops its queued job
+    /// and stage cache ([`Renderer::leave_detail`]). Every kind of slot is named (no wildcard): one
+    /// added later has to be placed here.
+    pub fn only_in_detail(self) -> bool {
+        match self {
+            // the loupe, its zoomed-in windows (After and Before), Before, Hover, and the loupe's
+            // stand-ins: the photo's while Main renders it, and the full-size camera preview
+            Slot::Main | Slot::Region | Slot::RegionBefore | Slot::Before | Slot::Hover | Slot::Preview | Slot::QuickFull => true,
+            // the look-ahead's own work, also Detail's: dropped by its own leave
+            // (`Renderer::drop_ahead_work`, `retain_prefetches`), which keeps count of the memory
+            // its running jobs still hold
+            Slot::QuickAhead(_) | Slot::Prefetch(_) => false,
+            // asked for by views other than Detail too: the grid, filmstrip and Compare
+            // (thumbnails), the right panel (histograms, scopes, profile and preset browsers),
+            // Compare and Reference, the second window (it borrows only Main's finished picture),
+            // the slideshow and its settings, the import dialog
+            Slot::Thumb(_)
+            | Slot::ThumbQuick(_)
+            | Slot::Compare(_)
+            | Slot::CompareRegion(_)
+            | Slot::Variant(_)
+            | Slot::Import(_)
+            | Slot::Second
+            | Slot::SecondTile(_)
+            | Slot::Slide(_)
+            | Slot::SlidePreview
+            | Slot::HdrHistogram
+            | Slot::CurveHistogram
+            | Slot::Scopes => false,
+        }
+    }
 }
 
 /// Render workers of an app built by this crate's own tests. Most of them build an app, several
@@ -970,12 +1000,9 @@ impl Renderer {
             files_generation: 0,
             missing_failed: std::collections::HashSet::new(),
             thumb_failed_at: HashMap::new(),
-            prefetched: HashMap::new(),
-            ahead_thumbnails: HashMap::new(),
+            ahead: ahead::Attempts::default(),
             ahead_fallback: std::collections::HashSet::new(),
-            ahead_cost: HashMap::new(),
             fallback_deferred: HashMap::new(),
-            ahead_orphans: HashMap::new(),
             variant_used: HashMap::new(),
             variant_want: 0,
             frame: 0,
@@ -1340,9 +1367,113 @@ impl Renderer {
     /// Free a view slot's texture and stage cache (the view is no longer shown).
     pub fn release(&mut self, slot: Slot) {
         self.textures.remove(&slot);
-        self.stages.remove(&slot);
+        self.drop_stages(&[slot]);
         // and its GPU-resident texture, which can be window-sized (review of PR #1065)
         self.free_native(slot);
+    }
+
+    /// The Detail view is no longer shown: let go of what only it uses ([`Slot::only_in_detail`]). The
+    /// stage caches of the loupe, its zoomed-in windows, Before and Hover go (a slider drag's
+    /// intermediate images, often over 100 MB), here and in an offload's workers, and so does the
+    /// queued work of those views and of the loupe's stand-ins (a queued job holds its view's stage
+    /// cache, an edit not rendered yet is rendered on return rather than in a view that doesn't show
+    /// it, and a stand-in would run before the grid's thumbnails); a dropped stand-in is asked for
+    /// again on return. Every finished picture stays (the loupe, Before, Hover, the stand-ins; the
+    /// windows' are released by [`crate::panels::compare::prepare`]), so going back shows them at
+    /// once and only the first edit there redoes every stage. A job already running finishes and
+    /// lets go of its stage cache; its picture is kept unless a newer request of its view was still
+    /// queued behind it (a drag's draft with its final render waiting): that request is dropped, so
+    /// the draft is too, and the edit renders on return. Cheap when there is nothing to let go of
+    /// (it runs every frame outside Detail).
+    pub fn leave_detail(&mut self) {
+        let asked: Vec<Slot> = self.pending.keys().copied().filter(|s| s.only_in_detail()).collect();
+        for slot in asked {
+            // (`pending` also holds a running job: only a queued one is dropped, and no longer
+            // counts as asked for)
+            if self.is_queued(slot) && self.drop_queued(slot) {
+                self.quick_tried.remove(&slot);
+            }
+        }
+        let held: Vec<Slot> = self.stages.keys().copied().filter(|s| s.only_in_detail()).collect();
+        self.drop_stages(&held);
+    }
+
+    /// Let go of `views`' stage caches: the only way one leaves the map ([`Self::release`],
+    /// [`Self::leave_detail`], [`Self::forget_all`]), so an offload's workers always drop their copies
+    /// too and a job of those views still queued goes with them (it holds the cache here, and a worker
+    /// given it later would build the stages again). A view that held none sends nothing, so a caller
+    /// may run every frame. The trims ([`Self::trim_stages`], the idle trim) only empty a cache the
+    /// view keeps using, so they stay out.
+    fn drop_stages(&mut self, views: &[Slot]) {
+        let gone: Vec<Slot> = views.iter().copied().filter(|s| self.stages.remove(s).is_some()).collect();
+        if gone.is_empty() {
+            return;
+        }
+        for &slot in &gone {
+            // (a running job finishes and then lets go of its cache)
+            if self.pending.contains_key(&slot) && self.is_queued(slot) {
+                self.drop_queued(slot);
+            }
+        }
+        if let Some(off) = self.offload.as_mut() {
+            off.retire_stages(&gone);
+        }
+    }
+
+    /// The stage cache `slot`'s next render reuses, to check its lifetime.
+    #[cfg(test)]
+    pub(crate) fn stage_cache(&self, slot: Slot) -> Option<std::sync::Weak<StageCache>> {
+        self.stages.get(&slot).map(Arc::downgrade)
+    }
+
+    /// The Detail view is no longer shown: the look-ahead's unfinished work goes as a whole, and its
+    /// finished outcomes stay ([`ahead::Attempts`]): a stand-in made (going back and stepping to a
+    /// neighbour shows it at once) or one that failed (not tried again while its key stays). Queued
+    /// jobs are dropped. A running stand-in is detached: its result is thrown away when it arrives,
+    /// so no stand-in is made outside the plan's budget. A running decode or thumbnail can't be
+    /// stopped and its result is used (the source caches, the photo's thumbnail), so it is let go:
+    /// its memory counts until it ends, and a plan on return may take it back. A thumbnail request a
+    /// view took over stays.
+    ///
+    /// Only work that will not run, or whose result nobody gets, is noted as dropped (see
+    /// [`ahead::Attempts::note_dropped`]): on return the planner asks again for that alone. A job let
+    /// go runs on and its result is used, so it is not asked again, however it ends. Runs every frame
+    /// outside Detail and finds nothing to do once its work is dropped or let go.
+    pub(crate) fn drop_ahead_work(&mut self) {
+        let ours: Vec<(ahead::Work, Slot, PhotoId)> = [ahead::Work::StandIn, ahead::Work::Decode, ahead::Work::Thumbnail]
+            .into_iter()
+            .flat_map(|w| {
+                self.ahead
+                    .of(w)
+                    .filter(|a| matches!(a.outcome, ahead::Outcome::Pending { ours: true, .. }))
+                    .map(|a| (a.work, a.slot, a.photo))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        for (work, slot, photo) in ours {
+            let dropped = if self.drop_queued(slot) {
+                if let Slot::ThumbQuick(id) = slot {
+                    self.forget_quick_note(id);
+                }
+                true
+            } else if !self.pending.contains_key(&slot) {
+                // (its job is gone already: nothing runs for it)
+                self.ahead.remove(slot);
+                true
+            } else if work == ahead::Work::StandIn {
+                self.ahead.detach(slot, true);
+                self.pending.remove(&slot);
+                self.requests.remove(&slot);
+                true
+            } else {
+                // (running on, its result used: let go, not dropped; a no-op when it already was)
+                self.ahead.unwant(slot);
+                false
+            };
+            if dropped {
+                self.ahead.note_dropped(work, photo);
+            }
+        }
     }
 
     /// Let go of `slot`'s GPU-resident texture: its registration with the window, and the frame
@@ -1463,7 +1594,7 @@ impl Renderer {
     /// a stand-in already made ahead for the same photo ([`Slot::QuickAhead`]) instead of making it
     /// again: shown in this frame when it is ready, or as soon as that job finishes.
     pub fn request_quick(&mut self, slot: Slot, mut job: QuickJob, priority: u32) {
-        if self.quick_tried.get(&slot) == Some(&job.key) {
+        if self.quick_tried_key(slot) == Some(job.key) {
             if self.pending.get(&slot).is_some_and(|p| p.0 == job.key && p.1 != priority) {
                 // Scrolling changes a stand-in's priority too. Keep the original closure and
                 // request identity; running or completed work must never be started again.
@@ -1487,7 +1618,9 @@ impl Renderer {
             }
             return;
         }
-        self.quick_tried.insert(slot, job.key);
+        if !matches!(slot, Slot::QuickAhead(_)) {
+            self.quick_tried.insert(slot, job.key);
+        }
         if matches!(slot, Slot::QuickAhead(_)) {
             if job.small.is_some() {
                 self.ahead_fallback.insert(slot);
@@ -1516,6 +1649,9 @@ impl Renderer {
             slot,
             Requested { look: job.small.as_ref().map(|j| (geometry_look(&j.settings), j.request.apply_crop)), id: job.request_id, source },
         );
+        if matches!(slot, Slot::QuickAhead(_)) {
+            self.ahead.ask(ahead::Work::StandIn, job.photo, job.key, slot, job.request_id, 0);
+        }
         let key = job.key;
         let display = self.display.clone();
         let background = matches!(slot, Slot::QuickAhead(_));
@@ -1535,21 +1671,20 @@ impl Renderer {
     /// the old one, that request and estimate (see [`Self::settle_superseded`]). Whoever asks (a
     /// view that takes over a request in flight, or the look-ahead itself), the old job's memory is
     /// not forgotten with its slot's entry.
-    fn supersede_ahead(&mut self, slot: Slot) -> Option<(u64, u64)> {
-        let cost = self.ahead_cost.remove(&slot)?;
-        let old = self.requests.get(&slot)?.id;
-        self.pending.contains_key(&slot).then_some((old, cost))
+    fn supersede_ahead(&mut self, slot: Slot) -> Option<ahead::Attempt> {
+        let old = self.ahead.supersede(slot)?;
+        self.pending.contains_key(&slot).then_some(old)
     }
 
     /// The new request has been queued: `replaced` says it took the place of a job that still waited
     /// (which never runs). Otherwise the old job has started, and goes on holding its memory, counted by
     /// [`Self::ahead_orphaned`] until its worker is done (decided by the queue, not by an earlier look:
     /// a worker can take the job in between).
-    fn settle_superseded(&mut self, superseded: Option<(u64, u64)>, replaced: bool) {
-        if let Some((request, cost)) = superseded
+    fn settle_superseded(&mut self, superseded: Option<ahead::Attempt>, replaced: bool) {
+        if let Some(old) = superseded
             && !replaced
         {
-            self.ahead_orphans.insert(request, cost);
+            self.ahead.let_go(&old);
         }
     }
 
@@ -1570,7 +1705,7 @@ impl Renderer {
             return false;
         };
         let Some(tex) = self.textures.remove(&slot) else { return false };
-        self.quick_tried.remove(&slot);
+        self.ahead.remove(slot);
         self.textures.insert(Slot::Preview, tex);
         true
     }
@@ -1596,7 +1731,7 @@ impl Renderer {
     /// charge for them: a running job keeps what its larger loupe size asked for.
     pub fn settle_ahead(&mut self, jobs: &[(QuickJob, u64)]) -> u64 {
         let slots: Vec<Slot> = (0..AHEAD_SLOTS).map(Slot::QuickAhead).collect();
-        let held = |r: &Self, s: Slot| r.textures.get(&s).map(|t| t.key).or_else(|| r.quick_tried.get(&s).copied());
+        let held = |r: &Self, s: Slot| r.textures.get(&s).map(|t| t.key).or_else(|| r.ahead.stand_in_key(s));
         // (a stand-in asked for at a smaller loupe size isn't kept for a larger one)
         let wanted: HashMap<u64, _> = jobs.iter().map(|(j, cost)| (j.key, (quick_edge(j), j.small.is_some(), *cost))).collect();
         let mut excess = 0u64;
@@ -1608,7 +1743,7 @@ impl Renderer {
             if !obsolete
                 && !fallback_changed
                 && self.pending.contains_key(&s)
-                && let (Some(&(.., charged)), Some(&running)) = (key.and_then(|k| wanted.get(&k)), self.ahead_cost.get(&s))
+                && let (Some(&(.., charged)), Some(running)) = (key.and_then(|k| wanted.get(&k)), self.ahead.pending_cost(s))
             {
                 excess = excess.saturating_add(running.saturating_sub(charged));
             }
@@ -1622,11 +1757,11 @@ impl Renderer {
                     key.is_some_and(|k| self.pending.get(&Slot::Preview).is_some_and(|p| p.0 == k)) && self.ahead_covers(s, preview_edge);
                 if !self.drop_queued(s) && loupe_waits {
                     // (kept for the loupe: all of what it holds is spent, though the plan has no charge for it)
-                    excess = excess.saturating_add(self.ahead_cost.get(&s).copied().unwrap_or(0));
+                    excess = excess.saturating_add(self.ahead.pending_cost(s).unwrap_or(0));
                     continue;
                 }
-                self.orphan_ahead(s);
-                self.quick_tried.remove(&s);
+                // (a running job's result is thrown away when it arrives; its memory counts until then)
+                self.ahead.detach(s, self.pending.contains_key(&s));
                 self.pending.remove(&s);
                 self.requests.remove(&s);
             }
@@ -1638,7 +1773,7 @@ impl Renderer {
     /// the free slots, and move the ones kept to their new place in the order.
     pub fn submit_ahead(&mut self, jobs: Vec<(QuickJob, u64)>, priority: u32) {
         let slots: Vec<Slot> = (0..AHEAD_SLOTS).map(Slot::QuickAhead).collect();
-        let held = |r: &Self, s: Slot| r.textures.get(&s).map(|t| t.key).or_else(|| r.quick_tried.get(&s).copied());
+        let held = |r: &Self, s: Slot| r.textures.get(&s).map(|t| t.key).or_else(|| r.ahead.stand_in_key(s));
         let have: HashMap<u64, Slot> = slots.iter().filter_map(|&s| held(self, s).map(|k| (k, s))).collect();
         let free: Vec<Slot> = slots.iter().copied().filter(|&s| held(self, s).is_none() && !self.pending.contains_key(&s)).collect();
         let mut free = free.into_iter();
@@ -1646,14 +1781,14 @@ impl Renderer {
             let priority = priority.saturating_sub(rank as u32);
             if let Some(&s) = have.get(&job.key) {
                 // kept: a job still queued moves to its new place in the order
-                if self.quick_tried.get(&s) == Some(&job.key) {
+                if self.ahead.stand_in_key(s) == Some(job.key) {
                     self.request_quick(s, job, priority);
                 }
                 continue;
             }
             let Some(slot) = free.next() else { break };
             self.request_quick(slot, job, priority);
-            self.ahead_cost.insert(slot, cost);
+            self.ahead.set_cost(slot, cost);
         }
     }
 
@@ -1693,28 +1828,15 @@ impl Renderer {
     /// Note the working memory (bytes) the look-ahead estimated for the job just asked for in `slot`
     /// (a stand-in, a prepared-ahead decode or a look-ahead thumbnail), for [`Self::ahead_orphaned`].
     pub(crate) fn note_ahead_cost(&mut self, slot: Slot, cost: u64) {
-        self.ahead_cost.insert(slot, cost);
-    }
-
-    /// With the job of `slot` no longer wanted: when it is not queued but running (it cannot be
-    /// stopped), remember its request and estimated memory in `ahead_orphans`, so the memory counts
-    /// until the worker's result arrives, whoever wants the result.
-    fn orphan_ahead(&mut self, slot: Slot) {
-        let cost = self.ahead_cost.remove(&slot);
-        if self.pending.contains_key(&slot)
-            && let (Some(request), Some(cost)) = (self.requests.get(&slot), cost)
-        {
-            self.ahead_orphans.insert(request.id, cost);
-        }
+        self.ahead.set_cost(slot, cost);
     }
 
     /// The running job of `slot` is wanted again: its memory is the plan's to count, not the orphans'.
     fn reclaim_ahead(&mut self, slot: Slot) {
         if self.pending.contains_key(&slot)
             && let Some(request) = self.requests.get(&slot)
-            && let Some(cost) = self.ahead_orphans.remove(&request.id)
         {
-            self.ahead_cost.insert(slot, cost);
+            self.ahead.reclaim(slot, request.id);
         }
     }
 
@@ -1722,7 +1844,27 @@ impl Renderer {
     /// and thumbnails) let go while their workers still run: it stays spent until they finish,
     /// which the look-ahead takes off its allowance.
     pub(crate) fn ahead_orphaned(&self) -> u64 {
-        self.ahead_orphans.values().fold(0, |sum, cost| sum.saturating_add(*cost))
+        self.ahead.orphaned()
+    }
+
+    /// Whether look-ahead work was dropped since the last call (Detail was left, see
+    /// [`Self::drop_ahead_work`]: it will not run, or its result is thrown away), and the photos whose thumbnails were: the plan stands, and that
+    /// work is asked for again (a stand-in's or decode's by its entry, see [`Self::submit_ahead`]).
+    pub(crate) fn take_ahead_dropped(&mut self) -> Option<Vec<PhotoId>> {
+        let dropped = self.ahead.take_dropped();
+        (!dropped.is_empty()).then(|| dropped.into_iter().filter(|&(w, _)| w == ahead::Work::Thumbnail).map(|(_, p)| p).collect())
+    }
+
+    /// Test seam: the look-ahead's stand-in slots that hold an attempt (made, on its way or failed) and its key.
+    #[cfg(test)]
+    pub(crate) fn ahead_tried(&self) -> Vec<(Slot, u64)> {
+        self.ahead.of(ahead::Work::StandIn).map(|a| (a.slot, a.key)).collect()
+    }
+
+    /// Test seam: the thumbnail slots the look-ahead's own requests (queued or running) are in.
+    #[cfg(test)]
+    pub(crate) fn ahead_thumbnail_slots(&self) -> Vec<Slot> {
+        self.ahead.of(ahead::Work::Thumbnail).filter(|a| matches!(a.outcome, ahead::Outcome::Pending { ours: true, .. })).map(|a| a.slot).collect()
     }
 
     /// Test seam: [`Self::look_ahead`] for jobs of unknown cost.
@@ -1756,7 +1898,6 @@ impl Renderer {
         if self.prefetch_asked(slot, job.key) {
             return;
         }
-        self.prefetched.insert(slot, (job.key, job.photo));
         self.note_request(slot, job.key, priority, "prefetch requested", || render_subject(slot, job.photo, Some(&job.origin)));
         let superseded = self.supersede_ahead(slot);
         self.pending.insert(slot, (job.key, priority));
@@ -1765,6 +1906,7 @@ impl Renderer {
             slot,
             Requested { look: Some((geometry_look(&job.settings), job.request.apply_crop)), id: job.request_id, source: Some(job.origin.clone()) },
         );
+        self.ahead.ask(ahead::Work::Decode, job.photo, job.key, slot, job.request_id, 0);
         let key = job.key;
         let replaced = self.pool.submit(
             slot,
@@ -1785,20 +1927,18 @@ impl Renderer {
     pub(crate) fn retain_prefetches(&mut self, keep: &[(Slot, PhotoId)]) -> bool {
         let mut waiting = false;
         let (mut obsolete, mut wanted) = (Vec::new(), Vec::new());
-        for (&slot, &(_, photo)) in &self.prefetched {
-            if self.pending.contains_key(&slot) {
-                if keep.contains(&(slot, photo)) { wanted.push(slot) } else { obsolete.push(slot) }
+        for a in self.ahead.of(ahead::Work::Decode) {
+            if a.pending() && self.pending.contains_key(&a.slot) {
+                if keep.contains(&(a.slot, a.photo)) { wanted.push(a.slot) } else { obsolete.push(a.slot) }
             }
         }
         for slot in wanted {
             self.reclaim_ahead(slot);
         }
         for slot in obsolete {
-            if self.drop_queued(slot) {
-                self.prefetched.remove(&slot);
-                self.ahead_cost.remove(&slot);
-            } else {
-                self.orphan_ahead(slot);
+            // (a queued one goes with its entry, see `drop_queued`)
+            if !self.drop_queued(slot) {
+                self.ahead.unwant(slot);
                 waiting = true;
             }
         }
@@ -1806,8 +1946,8 @@ impl Renderer {
     }
 
     pub(crate) fn neighbours_pending(&self) -> bool {
-        !self.ahead_orphans.is_empty()
-            || self.pending.keys().any(|s| matches!(s, Slot::Prefetch(_) | Slot::QuickAhead(_)) || self.ahead_thumbnails.contains_key(s))
+        self.ahead.any_in_flight(|s| self.pending.contains_key(&s))
+            || self.pending.keys().any(|s| matches!(s, Slot::Prefetch(_) | Slot::QuickAhead(_)))
     }
 
     /// Whether another view (not the look-ahead) has a thumbnail request in flight for `id`. The
@@ -1819,31 +1959,27 @@ impl Renderer {
 
     /// Snapshot the thumbnail requests that another view already owns.
     pub(crate) fn existing_thumbnails(&self, id: PhotoId) -> [Option<u64>; 2] {
-        [Slot::Thumb(id), Slot::ThumbQuick(id)]
-            .map(|slot| self.requests.get(&slot).filter(|r| self.ahead_thumbnails.get(&slot) != Some(&r.id)).map(|r| r.id))
+        [Slot::Thumb(id), Slot::ThumbQuick(id)].map(|slot| self.requests.get(&slot).filter(|r| !self.ahead.owns(slot, r.id)).map(|r| r.id))
     }
 
-    /// Own the thumbnail requests just made for `id` that no view had (`existing`). `cost` is the
-    /// working memory estimated for the photo's thumbnail: noted on the first request taken, which
-    /// holds it until its worker is done (see [`Self::ahead_orphaned`]).
+    /// Own the thumbnail requests just made for `id` that no view had (`existing`), under the
+    /// thumbnail's render `key` when one was asked for. `cost` is the working memory estimated for the
+    /// photo's thumbnail: noted on the first request taken, which holds it until its worker is done
+    /// (see [`Self::ahead_orphaned`]).
     ///
     /// A request kept from before (a job asked for with the render to fall back to stays as it was,
     /// whatever a later ask leaves out) keeps the larger of the memory it holds and `cost`.
     pub(crate) fn remember_ahead_thumbnails(&mut self, id: PhotoId, existing: [Option<u64>; 2], cost: u64) {
         // (what a request cancelled before it started held is nobody's)
         let pending = &self.pending;
-        self.ahead_cost.retain(|slot, _| pending.contains_key(slot));
+        self.ahead.retain(|a| !a.pending() || pending.contains_key(&a.slot));
         let mut charged = false;
         for (slot, old) in [Slot::Thumb(id), Slot::ThumbQuick(id)].into_iter().zip(existing) {
             if let Some(request) = self.requests.get(&slot)
                 && Some(request.id) != old
             {
-                self.ahead_thumbnails.insert(slot, request.id);
-                if !charged {
-                    let held = self.ahead_cost.entry(slot).or_insert(0);
-                    *held = (*held).max(cost);
-                    charged = true;
-                }
+                self.ahead.own_thumbnail(id, slot, request.id, if charged { 0 } else { cost });
+                charged = true;
             }
         }
     }
@@ -1855,8 +1991,8 @@ impl Renderer {
         wanted.iter().fold(0, |sum, &(id, charged)| {
             let held = [Slot::Thumb(id), Slot::ThumbQuick(id)]
                 .into_iter()
-                .filter(|slot| self.pending.contains_key(slot) && self.ahead_thumbnails.contains_key(slot))
-                .map(|slot| self.ahead_cost.get(&slot).copied().unwrap_or(0))
+                .filter(|slot| self.pending.contains_key(slot) && self.requests.get(slot).is_some_and(|r| self.ahead.owns(*slot, r.id)))
+                .map(|slot| self.ahead.wanted_cost(slot).unwrap_or(0))
                 .fold(0u64, u64::saturating_add);
             sum.saturating_add(held.saturating_sub(charged))
         })
@@ -1865,41 +2001,46 @@ impl Renderer {
     /// Everything the look-ahead has an estimate for, running or not, and let go while running: the
     /// look-ahead plans again when it changes (a job done frees its room).
     pub(crate) fn ahead_held(&self) -> u64 {
-        self.ahead_cost.values().fold(self.ahead_orphaned(), |sum, cost| sum.saturating_add(*cost))
+        self.ahead.held()
     }
 
     /// Drop the look-ahead's queued thumbnail requests of photos not in `keep`; one already running
     /// stays ours, and its memory counts in [`Self::ahead_orphaned`] until its worker is done.
+    /// A finished outcome of a photo not in `keep` goes too (it left the plan: asked again if it
+    /// comes back).
     pub(crate) fn retain_ahead_thumbnails(&mut self, keep: &[PhotoId]) {
-        let owned = std::mem::take(&mut self.ahead_thumbnails);
+        let owned: Vec<(Slot, u64)> = self
+            .ahead
+            .of(ahead::Work::Thumbnail)
+            .filter(|a| matches!(a.outcome, ahead::Outcome::Pending { ours: true, .. }))
+            .map(|a| (a.slot, a.request))
+            .collect();
         for (slot, request) in owned {
             let (Slot::Thumb(id) | Slot::ThumbQuick(id)) = slot else { continue };
             if self.requests.get(&slot).is_none_or(|r| r.id != request) {
+                // (replaced or gone without our knowing: nothing of ours runs there)
+                self.ahead.remove(slot);
                 continue;
             }
             if keep.contains(&id) {
                 self.reclaim_ahead(slot);
-                self.ahead_thumbnails.insert(slot, request);
             } else if !self.drop_queued(slot) {
-                self.orphan_ahead(slot);
-                self.ahead_thumbnails.insert(slot, request);
-            } else {
-                self.ahead_cost.remove(&slot);
-                if slot == Slot::ThumbQuick(id) {
-                    self.forget_quick_note(id);
-                }
+                self.ahead.unwant(slot);
+            } else if slot == Slot::ThumbQuick(id) {
+                self.forget_quick_note(id);
             }
         }
+        self.ahead.retain(|a| a.work != ahead::Work::Thumbnail || a.pending() || keep.contains(&a.photo));
     }
 
     /// Prepared-ahead slots asked for since the renderer last forgot everything.
     pub fn prefetch_slots_asked(&self) -> usize {
-        self.prefetched.keys().filter(|s| matches!(s, Slot::Prefetch(_))).count()
+        self.ahead.of(ahead::Work::Decode).count()
     }
 
     /// Whether `slot` was last asked for the job of `key` (queued, running or done).
     pub fn prefetch_asked(&self, slot: Slot, key: u64) -> bool {
-        self.prefetched.get(&slot).is_some_and(|&(k, _)| k == key)
+        self.ahead.at(slot).is_some_and(|a| a.work == ahead::Work::Decode && a.key == key)
     }
 
     /// The tile slot of each of `photos` in the second window: the one it had, else the lowest
@@ -1950,11 +2091,8 @@ impl Renderer {
         // nothing waits for it.
         let mut dropped: std::collections::HashSet<Slot> = self.pool.reprioritize(|_, _| None).into_iter().collect();
         dropped.extend(self.queue.drain(..).map(|q| q.slot));
-        let running: Vec<Slot> = self.ahead_cost.keys().copied().filter(|s| !dropped.contains(s)).collect();
-        for slot in running {
-            self.orphan_ahead(slot);
-        }
-        self.ahead_cost.clear();
+        let pending = &self.pending;
+        self.ahead.clear(|a| !dropped.contains(&a.slot) && pending.contains_key(&a.slot));
         self.fallback_deferred.clear();
         self.requests.clear();
         self.offload_looks.clear();
@@ -1981,12 +2119,12 @@ impl Renderer {
         self.scope_turns.clear();
         self.lab_measure_failed = None;
         self.curve_input_request = None;
-        self.stages.clear();
+        // (and an offload's workers drop their copies, which nothing would retire otherwise)
+        let held: Vec<Slot> = self.stages.keys().copied().collect();
+        self.drop_stages(&held);
         lightcraft_pipeline::haze::clear_cache();
         self.quick_tried.clear();
         self.failed.clear();
-        self.prefetched.clear();
-        self.ahead_thumbnails.clear();
         self.ahead_fallback.clear();
         self.pending.clear();
         self.queue.clear();
@@ -2019,7 +2157,15 @@ impl Renderer {
     /// Whether a stand-in was asked for in `slot` and not forgotten since: made, on its way, or
     /// failed ([`Self::request_quick`] asks once per key; [`Self::forget`] lets it ask again).
     pub fn quick_asked(&self, slot: Slot) -> bool {
-        self.quick_tried.contains_key(&slot)
+        self.quick_tried_key(slot).is_some()
+    }
+
+    /// The key of the stand-in last asked for in `slot` (made, on its way, or failed).
+    fn quick_tried_key(&self, slot: Slot) -> Option<u64> {
+        match slot {
+            Slot::QuickAhead(_) => self.ahead.stand_in_key(slot),
+            _ => self.quick_tried.get(&slot).copied(),
+        }
     }
 
     /// The app is closing: drop the jobs that have not started and wait up to `timeout` for the
@@ -2839,7 +2985,8 @@ impl Renderer {
         }
         self.pending.remove(&Slot::Preview);
         self.requests.remove(&Slot::Preview);
-        self.quick_tried.remove(&slot);
+        // (handed over: the slot is free for the plan)
+        self.ahead.remove(slot);
         Slot::Preview
     }
 
@@ -2949,6 +3096,20 @@ impl Renderer {
         self.failed.insert(slot, (key, e, self.catalog_rev, photo));
     }
 
+    /// How the look-ahead's attempt in `slot` went, if `r` was one and the slot's own request (`current`);
+    /// an online-only answer gone stale is asked for again, see [`ahead::Attempts::finished`].
+    fn note_ahead_outcome(&mut self, slot: Slot, r: &RenderResult, current: bool) {
+        if !current {
+            return;
+        }
+        let outcome = match &r.rendered {
+            Ok(_) => Some(ahead::Outcome::Done),
+            Err(e) if e == lightcraft_engine::media::ONLINE_ONLY && self.online_only_is_stale(r.photo, r.request_id) => None,
+            Err(_) => Some(ahead::Outcome::Failed),
+        };
+        self.ahead.finished(slot, r.request_id, outcome);
+    }
+
     /// Turn finished jobs into textures. Returns true if anything changed.
     fn collect(&mut self, ctx: &egui::Context, session: &mut Session, inline_ms: f64) -> bool {
         let mut finished = self.take_finished(inline_ms);
@@ -2962,8 +3123,8 @@ impl Renderer {
         let mut changed = false;
         for (mut slot, mut r, mut color, completed_look, full_res, ms) in finished {
             self.completed += 1;
-            // the worker is done with a stand-in nobody owned any more: its memory is free again
-            self.ahead_orphans.remove(&r.request_id);
+            // the worker is done with a job nobody owned any more: its memory is free again
+            self.ahead.ended(r.request_id);
             // made for another display profile than the one in use: obsolete
             if r.display.is_some_and(|id| Some(id) != self.display_id()) {
                 self.decided(|| {
@@ -2976,7 +3137,8 @@ impl Renderer {
             // an interactive view still takes a superseded draft that is newer than what it
             // shows, and the source it decoded: a drag supersedes every request before it
             // finishes, and a source thrown away with them is decoded again for every tick.
-            let (source, look) = if self.requests.get(&slot).map(|request| request.id) != Some(r.request_id) {
+            let ours = self.requests.get(&slot).map(|request| request.id) == Some(r.request_id);
+            let (source, look) = if !ours {
                 if !self.is_newer_draft(slot, &r) {
                     self.discarded += 1;
                     let replaced = self.requests.contains_key(&slot);
@@ -2991,7 +3153,6 @@ impl Renderer {
                 (None, completed_look) // retain the geometry of these pixels, never borrow the newer request’s identity
             } else {
                 let request = self.requests.remove(&slot);
-                self.ahead_cost.remove(&slot);
                 let look = request.as_ref().and_then(|request| request.look);
                 let source = request.and_then(|request| request.source);
                 session.accept(&r);
@@ -2999,6 +3160,7 @@ impl Renderer {
             };
             // (a look-ahead thumbnail asked for without the render to fall back to)
             let deferred = self.take_deferred_fallback(slot, r.request_id);
+            self.note_ahead_outcome(slot, &r, ours);
             if slot.is_view() {
                 self.shown_ids.insert(slot, r.request_id);
             }
@@ -3254,7 +3416,7 @@ impl Renderer {
     /// for (so asking again makes it again).
     pub fn forget(&mut self, slot: Slot) {
         self.drop_queued(slot);
-        self.orphan_ahead(slot);
+        self.ahead.detach(slot, self.pending.contains_key(&slot));
         self.pending.remove(&slot);
         self.requests.remove(&slot);
         self.quick_tried.remove(&slot);
@@ -3270,6 +3432,8 @@ impl Renderer {
         if any {
             self.pending.remove(&slot);
             self.requests.remove(&slot);
+            // (the look-ahead's job never ran: it held nothing, and isn't asked for any more)
+            self.ahead.dropped(slot);
         }
         any
     }
@@ -3384,8 +3548,8 @@ impl Renderer {
         self.thumbs_asked.insert(id);
         // (a view's ask takes the request over: it is no longer the look-ahead's to keep or cancel. What the
         // job holds stays noted: a request that replaces it counts it as let go while it runs)
-        self.ahead_thumbnails.remove(&Slot::Thumb(id));
-        self.ahead_thumbnails.remove(&Slot::ThumbQuick(id));
+        self.ahead.adopt(Slot::Thumb(id));
+        self.ahead.adopt(Slot::ThumbQuick(id));
     }
 
     /// A frame was drawn: what was asked for in it is the frame before's now. The host's UI pass
@@ -3629,6 +3793,8 @@ fn abandoned_line(slot: Slot, request: Option<&Requested>, why: &str) -> String 
         (_, None) => format!("render {slot:?}: abandoned, {why}"),
     }
 }
+
+mod ahead;
 
 #[cfg(test)]
 mod thumbnail_tests;

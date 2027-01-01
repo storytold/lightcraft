@@ -635,14 +635,11 @@ fn draw_window(p: &egui::Painter, app: &LightcraftApp, pane: u8, id: PhotoId, lo
     p.image(tex.id(), dst, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
 }
 
-/// Release window renders belonging to views that are no longer drawn.
+/// Release window renders belonging to views that are no longer drawn. Other views than Detail also free its stage
+/// caches and its look-ahead ([`detail_hidden`]).
 pub fn prepare(app: &mut LightcraftApp) {
     if app.ui.view != ViewMode::Detail {
-        app.region_view = None;
-        app.region_before_view = None;
-        app.region_tiles.clear();
-        app.renderer.release(Slot::Region);
-        app.renderer.release(Slot::RegionBefore);
+        detail_hidden(app);
     }
     // Reference with no live pin draws no panes: release them as other views do.
     let reference_shown = app.ui.reference.is_some_and(|r| live(app, PhotoId(r)));
@@ -662,6 +659,19 @@ pub fn prepare(app: &mut LightcraftApp) {
         }
     }
     app.compare_tiles.clear();
+}
+
+/// Something else is drawn in Detail's place this frame (another view, or a slideshow, which takes
+/// the screen whatever view it started from): its zoomed-in windows are released, and what only it
+/// uses is let go of ([`crate::panels::detail::leave`]). Cheap once done (it runs every such frame).
+pub fn detail_hidden(app: &mut LightcraftApp) {
+    app.region_view = None;
+    app.region_before_view = None;
+    app.region_tiles.clear();
+    // (first: it retires the windows' stage caches, also in an offload's workers, and their queued jobs)
+    crate::panels::detail::leave(app);
+    app.renderer.release(Slot::Region);
+    app.renderer.release(Slot::RegionBefore);
 }
 
 fn slot_index(s: Slot) -> u8 {

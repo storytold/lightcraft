@@ -65,6 +65,10 @@ pub struct WireJob {
     /// Reuse the worker's intermediate results for this view (the loupe), like the desktop's
     /// per-slot stage cache: slider drags then only redo what changed.
     pub stages: Option<String>,
+    /// The stage-retirement count when the job was sent ([`WorkerCore::retire_stages`]): a job sent before its view's
+    /// stages were retired renders without them, so it doesn't fill them again.
+    #[serde(default)]
+    pub stage_epoch: u64,
     /// The request's diagnostic overlay (`Overlay::to_parts`).
     #[serde(default)]
     pub overlay: (u8, f64),
@@ -196,6 +200,7 @@ impl WireJob {
             thumb: job.cache.as_ref().map(|(_, k)| k.to_string()),
             thumb_cached,
             stages: job.stages.is_some().then(|| view.to_string()),
+            stage_epoch: 0,
             overlay: job.request.overlay.to_parts(),
             window: job.request.window.map(|w| [w.x, w.y, w.w, w.h]),
             curve_input: job.curve_input,
@@ -296,13 +301,21 @@ pub struct WorkerCore {
     sources: Lru<String, DecodedSource>,
     media: MediaCache,
     stages: HashMap<String, Arc<StageCache>>,
+    /// View → the stage epoch its stages were last retired at ([`WorkerCore::retire_stages`]).
+    retired: HashMap<String, u64>,
     /// The imported profiles jobs brought (see [`ProfileSlots`]).
     profiles: ProfileSlots<Arc<ImportedProfile>>,
 }
 
 impl Default for WorkerCore {
     fn default() -> Self {
-        WorkerCore { sources: Lru::new(WORKER_SOURCE_BYTES), media: MediaCache::default(), stages: HashMap::new(), profiles: ProfileSlots::default() }
+        WorkerCore {
+            sources: Lru::new(WORKER_SOURCE_BYTES),
+            media: MediaCache::default(),
+            stages: HashMap::new(),
+            retired: HashMap::new(),
+            profiles: ProfileSlots::default(),
+        }
     }
 }
 
@@ -331,6 +344,31 @@ impl WorkerCore {
             None => return Err(format!("profile {}: this worker doesn't hold it", p.id)),
         };
         Ok(ImportedProfiles::only(&p.id, profile))
+    }
+
+    /// The main thread let go of these views' stage caches (Detail is no longer shown): drop the worker's, and keep
+    /// the jobs sent before `epoch` (still waiting for a storage read) from filling them again.
+    pub fn retire_stages(&mut self, views: &[String], epoch: u64) {
+        for view in views {
+            self.stages.remove(view);
+            let at = self.retired.entry(view.clone()).or_default();
+            *at = (*at).max(epoch);
+        }
+    }
+
+    /// The stage cache `job` renders with: none for a job that keeps none or was sent before its view's stages were
+    /// retired.
+    fn stages_for(&mut self, job: &WireJob) -> Option<Arc<StageCache>> {
+        let view = job.stages.as_ref()?;
+        if self.retired.get(view).is_some_and(|&at| job.stage_epoch < at) {
+            return None;
+        }
+        Some(self.stages.entry(view.clone()).or_default().clone())
+    }
+
+    /// The bytes the worker's stage caches hold.
+    pub fn stage_bytes(&self) -> usize {
+        self.stages.values().map(|s| s.bytes()).sum()
     }
 
     /// The content hash of the original to read from storage before [`WorkerCore::render`], if
@@ -386,7 +424,7 @@ impl WorkerCore {
         let shape = src.shape();
         let info = src.info_or(SourceInfo { profiles: self.job_profiles(job)?, ..job.info() });
         if let Some(input) = job.curve_input {
-            let stages = job.stages.as_ref().map(|view| self.stages.entry(view.clone()).or_default().clone());
+            let stages = self.stages_for(job);
             // (checks the brush budget at the diagnostic's own size, so an over-budget mask fails as below)
             let rendered =
                 lightcraft_engine::pipeline::curve_input::render(&src.image, &info, &job.settings, &job.request(), stages.as_deref(), input);
@@ -394,11 +432,8 @@ impl WorkerCore {
         }
         // an over-budget brush mask is an error for the caller, not a preview missing its later strokes
         lightcraft_engine::pipeline::check_brush_budget(&src.image, &info, &job.settings, &job.request())?;
-        let mut rendered = match &job.stages {
-            Some(view) => {
-                let st = self.stages.entry(view.clone()).or_default().clone();
-                lightcraft_engine::pipeline::render_cached(&src.image, &info, &job.settings, &job.request(), &st)
-            }
+        let mut rendered = match self.stages_for(job) {
+            Some(st) => lightcraft_engine::pipeline::render_cached(&src.image, &info, &job.settings, &job.request(), &st),
             None => lightcraft_engine::pipeline::render(&src.image, &info, &job.settings, &job.request()),
         };
         // an HDR edit's histogram shows its HDR range (as on native)
@@ -737,6 +772,48 @@ mod tests {
         assert_ne!(core.render(&old, None).unwrap().0.image.data, p3.image.data, "sRGB is another rendering");
     }
 
+    // Given a worker holding the loupe's stages, when the main thread retires them (Detail left), then they go, a job
+    // sent before the retirement (still waiting for its original) doesn't fill them again, and one sent after does
+    // (#6792)
+    #[test]
+    fn retired_stages_are_not_filled_again_by_an_earlier_job() {
+        let mut s = Session::with_demo();
+        let id = s.visible_cloned()[0];
+        let job = s.thumb_job(id, 128).unwrap();
+        let early = WireJob { stages: Some("Main".into()), ..WireJob::from_job(&job, false, "Main") };
+        let mut core = WorkerCore::default();
+        core.render(&early, None).unwrap();
+        assert!(core.stage_bytes() > 0, "the loupe's job keeps its stages");
+        core.retire_stages(&["Main".to_string()], 1);
+        assert_eq!(core.stage_bytes(), 0, "retired stages go");
+        let a = core.render(&early, None).unwrap();
+        assert_eq!(core.stage_bytes(), 0, "a job sent before the retirement doesn't bring them back");
+        let late = WireJob { stage_epoch: 1, ..early.clone() };
+        let b = core.render(&late, None).unwrap();
+        assert!(core.stage_bytes() > 0, "a job sent after it keeps stages again");
+        assert_eq!(a.image.data, b.image.data, "with or without stages, the same picture");
+    }
+
+    // Given a worker holding the stages of the loupe and of a zoomed-in window, when the main thread retires both
+    // (Detail left), then both go, and a window job sent before the retirement doesn't fill them again (#6792)
+    #[test]
+    fn retired_window_stages_are_not_filled_again_by_an_earlier_job() {
+        let mut s = Session::with_demo();
+        let id = s.visible_cloned()[0];
+        let job = s.thumb_job(id, 128).unwrap();
+        let main = WireJob { stages: Some("Main".into()), ..WireJob::from_job(&job, false, "Main") };
+        let window = WireJob { stages: Some("Region".into()), window: Some([8, 8, 64, 48]), ..WireJob::from_job(&job, false, "Region") };
+        let mut core = WorkerCore::default();
+        core.render(&main, None).unwrap();
+        let main_only = core.stage_bytes();
+        core.render(&window, None).unwrap();
+        assert!(core.stage_bytes() > main_only, "the window keeps stages of its own");
+        core.retire_stages(&["Main".to_string(), "Region".to_string()], 1);
+        assert_eq!(core.stage_bytes(), 0, "both views' stages go");
+        core.render(&window, None).unwrap();
+        assert_eq!(core.stage_bytes(), 0, "a window job sent before the retirement doesn't bring them back");
+    }
+
     #[test]
     fn wire_job_renders_like_the_engine() {
         let mut s = Session::with_demo();
@@ -857,6 +934,7 @@ mod tests {
             thumb: None,
             thumb_cached: false,
             stages: Some("Main".into()),
+            stage_epoch: 0,
             overlay: (0, 0.0),
             window: None,
             curve_input: None,

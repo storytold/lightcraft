@@ -66,7 +66,7 @@ use lens_blur::{lens_blur_brush_overlay, lens_blur_shape_overlay};
 pub use look_ahead::LookAhead;
 pub(crate) use look_ahead::{Prepare, thumbs_around};
 #[cfg(test)]
-pub(crate) use look_ahead::{look_ahead, update as update_look_ahead};
+pub(crate) use look_ahead::{clear as clear_look_ahead, look_ahead, update as update_look_ahead};
 use masks::{RegionContext, RegionEdit, color_range_pick, mask_overlay, region_overlay};
 pub(crate) use retouch::spot_brush;
 use retouch::{eye_overlay, remove_overlay};
@@ -194,6 +194,15 @@ pub enum Gesture {
         /// Library generation and serial of the interaction the drag began.
         owner: (u64, u64),
     },
+}
+
+/// Outside the Detail view (every frame; cheap once done): let go of what only it uses, see
+/// [`crate::render::Renderer::leave_detail`], and drop its look-ahead's work (stand-ins, prepared
+/// decodes and thumbnails of the photos next to the open one), whose queued jobs would otherwise run
+/// before the view now shown gets its own; finished stand-ins stay for a quick return.
+pub(crate) fn leave(app: &mut LightcraftApp) {
+    app.renderer.leave_detail();
+    look_ahead::leave(app);
 }
 
 /// Draw the Develop loupe: the optional filmstrip, the fitted or zoomed photo (before/after and

@@ -353,6 +353,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     app.canvas_rect = Some(canvas);
     // (`ui.pointer` positions are relative to it)
     app.image_rect = Some(canvas);
+    // (drawn in Detail's place: what only Detail uses goes, as for any other view; its pictures stay)
+    super::compare::detail_hidden(app);
     let Some(run) = app.ui.slideshow.as_ref() else { return };
     let now = app.tick_now();
     let ppp = ui.ctx().pixels_per_point();
