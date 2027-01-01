@@ -710,8 +710,13 @@ pub(crate) fn move_folder_across_volumes(a: &Path, b: &Path, watch: &CopyWatch<'
         std::fs::rename(&partial, b)
     });
     if let Err(e) = placed {
-        let _ = std::fs::remove_dir_all(&partial);
-        return Err(e);
+        return Err(match remove_partial(&partial) {
+            Ok(()) => e,
+            Err(left) => {
+                log::warn!("the partial copy {} could not be removed: {left}", partial.display());
+                std::io::Error::new(e.kind(), format!("{e}; the partial copy is still at {} ({left})", partial.display()))
+            }
+        });
     }
     // the copies were checked under the hidden name, which is `b` now
     for (_, copy) in copied.files.iter_mut().chain(copied.dirs.iter_mut()) {
@@ -721,6 +726,36 @@ pub(crate) fn move_folder_across_volumes(a: &Path, b: &Path, watch: &CopyWatch<'
         }
     }
     Ok(copied)
+}
+
+/// Removes an unfinished copy. Its folders can be read-only already, as their originals are.
+fn remove_partial(partial: &Path) -> std::io::Result<()> {
+    fn open_up(dir: &Path) {
+        make_writable(dir);
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                open_up(&entry.path());
+            }
+        }
+    }
+    open_up(partial);
+    std::fs::remove_dir_all(partial)
+}
+
+/// Lets the owner change what is in the folder `dir` (what can't be changed shows when it is removed).
+fn make_writable(dir: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(m) = std::fs::symlink_metadata(dir)
+            && m.is_dir()
+            && m.permissions().mode() & 0o700 != 0o700
+        {
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(m.permissions().mode() & 0o777 | 0o700));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
 }
 
 /// A folder only its owner can look into, so nobody else reads a private folder's files while they are copied. It gets
@@ -913,6 +948,9 @@ impl Stamp {
 /// it is in was renamed since, and some shares make the identity up from the path. Nor is the date to the last digit: a
 /// drive can round it once the file is closed (FAT to two seconds).
 fn still_holds(f: &Checked) -> bool {
+    if !is_real_file(&f.path) {
+        return false;
+    }
     let now = crate::import_move::open_input(&f.path).and_then(|(file, len)| Ok((len, file.metadata()?.modified().ok())));
     let (Some(then), Ok((len, modified))) = (f.stamp, now) else { return false };
     let close = match (then.modified, modified) {
@@ -976,14 +1014,25 @@ impl Copied {
     /// file that arrived after its folder was copied keeps its folder). The first error, after
     /// trying everything.
     pub(crate) fn remove_originals(&self) -> std::io::Result<()> {
-        remove_checked(self.files.iter().map(|(o, c)| (o, still_holds(c), c)), &self.dirs.iter().map(|(o, _)| o.path.as_path()).collect::<Vec<_>>())
+        let (originals, copies) = self.folders();
+        let stands_in = |c: &Checked| in_real_folders(&c.path, &copies) && still_holds(c);
+        remove_checked(self.files.iter().map(|(o, c)| (o, stands_in(c), c)), &originals)
     }
 
     /// The move is taken back while the originals are all still in place: remove the copies the
     /// same way (one changed since stays, with its folder, and so does one whose original is gone; an original edited
     /// since is the newer of the two).
     pub(crate) fn remove_copies(&self) -> std::io::Result<()> {
-        remove_checked(self.files.iter().map(|(o, c)| (c, is_there(o), o)), &self.dirs.iter().map(|(_, c)| c.path.as_path()).collect::<Vec<_>>())
+        let (originals, copies) = self.folders();
+        // (a read-only folder was copied as one)
+        copies.iter().for_each(|d| make_writable(d));
+        let stands_in = |o: &Checked| in_real_folders(&o.path, &originals) && is_there(o);
+        remove_checked(self.files.iter().map(|(o, c)| (c, stands_in(o), o)), &copies)
+    }
+
+    /// The original folders and the copied ones, each side ending with the moved folder itself.
+    fn folders(&self) -> (Vec<&Path>, Vec<&Path>) {
+        self.dirs.iter().map(|(o, c)| (o.path.as_path(), c.path.as_path())).unzip()
     }
 }
 
@@ -992,8 +1041,19 @@ fn is_real_folder(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
 }
 
+/// Whether no link took the place of one of the folders that lead from the moved folder (the last of `dirs`) to `p`:
+/// what is behind one isn't what was copied, and can be the other file of the pair.
+fn in_real_folders(p: &Path, dirs: &[&Path]) -> bool {
+    dirs.last().is_none_or(|top| p.ancestors().skip(1).take_while(|d| d.starts_with(top)).all(is_real_folder))
+}
+
+/// A file itself, not a link to one (which can lead to the other file of the pair).
+fn is_real_file(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file())
+}
+
 fn is_there(f: &Checked) -> bool {
-    crate::import_move::open_input(&f.path).is_ok()
+    is_real_file(&f.path) && crate::import_move::open_input(&f.path).is_ok()
 }
 
 /// Copies and originals that are both on disk after a step the catalog took only in part, carried by the undo or redo
@@ -1016,10 +1076,10 @@ impl KeptCopies {
         KeptCopies { to_originals: !self.to_originals, ..self }
     }
 
-    /// Refuses the step back to the originals when one of them is gone: the photos stay with the copies.
+    /// Refuses the step when a file it points the photos at is gone: they stay where they are.
     pub(crate) fn can_step(&self) -> std::io::Result<()> {
-        match self.copied.files.iter().find(|(o, _)| self.to_originals && !is_there(o)) {
-            Some((o, _)) => Err(std::io::Error::other(format!("{} is not there any more", o.path.display()))),
+        match self.copied.files.iter().map(|(o, c)| if self.to_originals { o } else { c }).find(|f| !is_there(f)) {
+            Some(f) => Err(std::io::Error::other(format!("{} is not there any more", f.path.display()))),
             None => Ok(()),
         }
     }
@@ -1096,9 +1156,8 @@ fn copy_tree(a: &Path, b: &Path, copied: &mut Copied, at: &Copying<'_>) -> std::
 /// where a link took the place of one, nothing behind it is touched.
 fn remove_checked<'a>(files: impl Iterator<Item = (&'a Checked, bool, &'a Checked)>, dirs: &[&Path]) -> std::io::Result<()> {
     let mut first = Ok(());
-    let inside = |p: &Path| dirs.last().is_none_or(|top| p.ancestors().skip(1).take_while(|d| d.starts_with(top)).all(is_real_folder));
     for (f, other_there, other) in files {
-        let removed = if !inside(&f.path) {
+        let removed = if !in_real_folders(&f.path, dirs) {
             Err(std::io::Error::other(format!("{} is not in the folder that was copied any more, so it was kept", f.path.display())))
         } else if other_there {
             remove_if_unchanged(f)
@@ -1499,10 +1558,13 @@ mod folder_move_tests {
         let still_tracked = !kept.unused(&catalog);
         let copy = b.join("a.jpg").exists();
         std::fs::remove_file(a.join("a.jpg")).unwrap();
-        let can = kept.can_step().is_ok();
+        let (can, can_away) = (kept.can_step().is_ok(), kept.clone().turned().can_step().is_ok());
+        std::fs::remove_file(b.join("a.jpg")).unwrap();
+        let away_without_copy = kept.turned().can_step().is_ok();
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(could && still_tracked && copy);
         assert!(!can, "the photos stay with the copies");
+        assert!(can_away && !away_without_copy, "nor do they go to copies that are gone");
     }
 
     /// Copies some photos still point at survive a step away from the originals, and go with the one back to them.
@@ -1592,6 +1654,70 @@ mod folder_move_tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(!whole && removed.is_err());
         assert!(there, "the file behind the link stays");
+    }
+
+    /// A link to the other file of a pair, or to its folder, doesn't stand in for it: that file is the last one and stays,
+    /// whichever side is cleaned up.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_the_other_side_does_not_stand_in_for_a_file() {
+        use std::os::unix::fs::symlink;
+        let dir = scratch("linked");
+        let seen = [false, true].map(|whole_folder| {
+            [false, true].map(|back| {
+                let (a, b) = (dir.join("trip"), dir.join("copy"));
+                std::fs::create_dir_all(&a).unwrap();
+                std::fs::write(a.join("a.jpg"), b"A").unwrap();
+                let copied = unwatched(|w| move_folder_across_volumes(&a, &b, w)).unwrap();
+                let (stays, linked) = if back { (&b, &a) } else { (&a, &b) };
+                if whole_folder {
+                    std::fs::remove_dir_all(linked).unwrap();
+                    symlink(stays, linked).unwrap();
+                } else {
+                    std::fs::remove_file(linked.join("a.jpg")).unwrap();
+                    symlink(stays.join("a.jpg"), linked.join("a.jpg")).unwrap();
+                }
+                let refused = if back { copied.remove_copies() } else { copied.remove_originals() }.is_err();
+                let there = std::fs::read(stays.join("a.jpg")).is_ok_and(|bytes| bytes == b"A");
+                std::fs::remove_dir_all(&dir).unwrap();
+                (refused, there)
+            })
+        });
+        assert_eq!(seen, [[(true, true); 2]; 2]);
+    }
+
+    /// Stopped once a read-only folder was copied, or taken back whole, the copy goes all the same.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_with_read_only_folders_can_be_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("read-only");
+        let (a, b) = (dir.join("trip"), dir.join("dest/trip"));
+        std::fs::create_dir_all(dir.join("dest")).unwrap();
+        let mode = |m| ["one", "two"].iter().for_each(|d| std::fs::set_permissions(a.join(d), std::fs::Permissions::from_mode(m)).unwrap());
+        for d in ["one", "two"] {
+            std::fs::create_dir_all(a.join(d)).unwrap();
+            std::fs::write(a.join(d).join(format!("{d}.jpg")), b"A").unwrap();
+        }
+        mode(0o555);
+        // (at the second file the folder of the first is finished, whichever comes first)
+        let (cancel, first) = (AtomicBool::new(false), std::cell::RefCell::new(String::new()));
+        let stop = |_, _, name: &str| {
+            let mut first = first.borrow_mut();
+            if first.is_empty() {
+                *first = name.to_string();
+            }
+            cancel.store(*first != name, Ordering::Relaxed);
+        };
+        let stopped = move_folder_across_volumes(&a, &b, &CopyWatch { cancel: &cancel, progress: &stop }).is_err();
+        let after_stop = names(&dir.join("dest"));
+        let taken_back = unwatched(|w| move_folder_across_volumes(&a, &b, w)).and_then(|c| c.remove_copies());
+        let after_back = names(&dir.join("dest"));
+        mode(0o755);
+        super::remove_partial(&dir).unwrap();
+        assert!(stopped && after_stop.is_empty(), "{after_stop:?}");
+        taken_back.unwrap();
+        assert!(after_back.is_empty(), "{after_back:?}");
     }
 
     /// A folder and a file with names at the length limit copy and are removed: the temporary names fit too.
