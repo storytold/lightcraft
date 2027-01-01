@@ -620,13 +620,18 @@ fn snapshot_subcommand_renders_the_ui_headlessly() {
 fn snapshot_script_failure_exits_non_zero() {
     let script = tmp("snap-fail.jsonl");
     let out = tmp("snap-fail.png");
+    let copies = tmp("snap-fail-copies");
+    let _ = std::fs::remove_dir_all(&copies);
+    std::fs::create_dir_all(&copies).unwrap();
     std::fs::write(
         &script,
         format!(
-            "{}\n{}\n{}\n",
+            "{}\n{}\n{}\n{}\n",
             json!({"id": 47, "command": "catalog.query"}),
             json!({"method": "ui.set", "params": {"view": "grid"}}), // not a view: `photoGrid`, `detail`, …
             json!({"method": "ui.set", "params": {"view": "photoGrid"}}),
+            // no editor can open from here, so no copy is made for one (#7572)
+            json!({"method": "engine.execute", "params": {"command": "photo.editInExternal", "params": {"dir": copies.to_string_lossy()}}}),
         ),
     )
     .unwrap();
@@ -637,15 +642,18 @@ fn snapshot_script_failure_exits_non_zero() {
         .unwrap();
     let stderr = String::from_utf8_lossy(&o.stderr);
     assert!(!o.status.success(), "a failed scripted request must fail the run\n{stderr}");
-    assert!(stderr.contains("2 scripted request(s) failed"), "{stderr}");
+    assert!(stderr.contains("3 scripted request(s) failed"), "{stderr}");
     let replies: Vec<Value> = String::from_utf8_lossy(&o.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-    assert_eq!(replies.len(), 3, "{replies:?}");
+    assert_eq!(replies.len(), 4, "{replies:?}");
     assert_eq!(replies[0]["id"], 47);
     assert!(replies[0]["error"].as_str().unwrap_or("").contains("engine.execute"));
     assert_eq!(replies[1]["ok"], false);
     assert_eq!(replies[0]["ok"], false, "{replies:?}");
     assert!(replies[1]["error"].as_str().unwrap_or("").contains("grid"), "{replies:?}");
     assert_eq!(replies[2]["ok"], true, "{replies:?}");
+    assert_eq!(replies[3]["ok"], false, "{replies:?}");
+    assert!(replies[3]["error"].as_str().unwrap_or("").contains("another application"), "{replies:?}");
+    assert_eq!(std::fs::read_dir(&copies).unwrap().count(), 0, "{replies:?}");
     // continue-and-report: the final screenshot is still written
     let d = lightcraft_codecs::decode(&std::fs::read(&out).unwrap(), Default::default()).unwrap();
     assert_eq!((d.width, d.height), (320, 200));

@@ -166,7 +166,16 @@
   "effects": {
     "texture": 0.0,
     "clarity": 0.0,
-    "dehaze": 0.0
+    "dehaze": 0.0,
+    "glow": {
+      "style": "bloom",
+      "amount": 0.0,
+      "range": 50.0,
+      "spread": 50.0,
+      "warmth": 0.0,
+      "direction": 0.0,
+      "softness": 50.0
+    }
   },
   "vignette": {
     "amount": 0.0,

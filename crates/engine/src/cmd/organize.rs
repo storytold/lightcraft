@@ -171,6 +171,7 @@ fn virtual_copies(s: &mut Session, targets: &[PhotoId], name: Option<&str>) -> R
     for (source, copies) in copies {
         for copy in copies.into_iter().filter(|id| s.catalog.photo(*id).is_some()) {
             s.reload_tickets.inherit_copy(copy, source);
+            s.media.inherit_shapes(copy, source);
         }
     }
     result?;

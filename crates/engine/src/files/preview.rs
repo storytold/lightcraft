@@ -80,7 +80,7 @@ pub fn load_embedded_preview(bytes: &[u8], max_edge: usize) -> Option<(Rgb32f, S
     let orientation = d.orientation;
     let img = d.into_working();
     let img = if img.width.max(img.height) > max_edge { fit(&img, max_edge, max_edge, Filter::Mitchell) } else { img };
-    Some((img.oriented(preview_orientation(bytes, orientation)), SourceInfo::default()))
+    Some((img.oriented(preview_orientation(bytes, orientation)), SourceInfo { embedded_preview: true, ..SourceInfo::default() }))
 }
 
 /// The embedded preview of a raw file for display (sRGB, oriented, no larger than `max_edge`): the

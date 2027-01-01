@@ -725,16 +725,22 @@ fn ui_commands_1(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             Ok(Value::Null)
         }
         "view.gridInfo" => {
-            // {info?: filename | exposure | date} (cycles when omitted)
+            // {info?: filename | exposure | date | none} (cycles when omitted)
             let next = match p.get("info").and_then(Value::as_str) {
-                Some(i @ ("filename" | "exposure" | "date")) => i.to_string(),
-                Some(other) => return Some(Err(format!("view.gridInfo: unknown `{other}` (filename|exposure|date)"))),
-                None => match app.ui.grid_info.as_str() {
+                Some(i @ ("filename" | "exposure" | "date" | "none")) => i.to_string(),
+                Some(other) => return Some(Err(format!("view.gridInfo: unknown `{other}` (filename|exposure|date|none)"))),
+                None => match app.ui.grid_caption() {
+                    "none" => "filename".into(),
                     "filename" => "exposure".into(),
                     "exposure" => "date".into(),
-                    _ => "filename".into(),
+                    _ => "none".into(),
                 },
             };
+            // None is the captions' own switch (Settings ▸ Display); Photo Grid already shows none
+            if next == "none" {
+                app.ui.show_filenames = false;
+                return Some(Ok(json!({"info": next})));
+            }
             app.ui.grid_info = next;
             app.ui.show_filenames = true;
             // the caption is drawn on Square Grid cells only: from Photo Grid, show it there
@@ -1053,6 +1059,9 @@ fn ui_commands_2(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             let active = app.session.active().map(|a| a.0);
             let reference = app.ui.reference.filter(|r| live(*r)).or_else(|| active.filter(|a| live(*a)));
             let Some(r) = reference else {
+                if let Some(Err(e)) = active.map(|a| crate::panels::compare::refuse_hidden(app, lightcraft_catalog::PhotoId(a))) {
+                    return Some(Err(e));
+                }
                 return Some(Err(match active {
                     Some(a) => format!("photo {a} is in Recently Deleted: restore it to use it as the reference"),
                     None => "select a photo to use as the reference".into(),
@@ -1083,8 +1092,10 @@ fn ui_commands_2(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                 Some(p) if p.deleted => return Some(Err(format!("photo {id} is in Recently Deleted: restore it to use it as the reference"))),
                 Some(_) => {}
             }
-            app.ui.reference = Some(id);
-            Ok(json!({"reference": id}))
+            crate::panels::compare::refuse_hidden(app, lightcraft_catalog::PhotoId(id)).map(|()| {
+                app.ui.reference = Some(id);
+                json!({"reference": id})
+            })
         }
         "compare.swap" => crate::panels::compare::swap(app),
         "compare.topBottom" => bool_param(id, p, "on").map(|on| {
@@ -2717,7 +2728,7 @@ fn finish_export_previous(
 fn export_and_warn(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value) -> Result<Value, String> {
     let r = crate::control::export_active(app, p)?;
     let files = r.get("files").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
-    let needs_summary = files.iter().any(|f| f.get("error").is_some()) || crate::export_task::transparency_note(files).is_some();
+    let needs_summary = files.iter().any(|f| f.get("error").is_some()) || crate::export_task::loss_note(files).is_some();
     let summary = needs_summary.then(|| crate::export_task::export_summary(files, None, files.len(), false, None));
     let warning = r.get("warning").and_then(Value::as_str).filter(|_| r.get("background").is_none()).map(|w| crate::i18n::tr(w).to_string());
     let notes: Vec<String> = summary.into_iter().chain(warning).collect();
