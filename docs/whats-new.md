@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Lens Blur with Auto Sync and presets
+- With Auto Sync on, setting Lens Blur's Boost or Transition back to its default now reaches the other selected photos.
+- A preset with a moved Lens Blur focus area can be applied below 50%. Before, none of its settings applied then to a
+  photo that came in without such an area.
+
 ### Crop to Frame finds the frame on more camera scans
 - Crop to Frame in the Convert Negative panel now reads the holder and the bare film around the picture before it looks
   at the film's size. That helps most with 120 film in a holder that covers the film's edges, 35 mm film that fills the
