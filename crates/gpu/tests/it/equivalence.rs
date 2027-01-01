@@ -2294,6 +2294,48 @@ fn mask_point_color_matches() {
     check("mask point colour, B&W", &src, &raw, &s, &req);
 }
 
+#[test]
+fn overlapping_mask_grades_match_the_cpu() {
+    use lightcraft_develop::{ColorGrading, LocalAdjustments, Wheel};
+    if !gpu() {
+        return;
+    }
+    let mask = |id, x, amount, grading| Mask {
+        id,
+        components: vec![MaskComponent {
+            name: None,
+            op: MaskOp::Add,
+            invert: false,
+            shape: MaskShape::Radial { center: Point::new(x, 0.5), rx: 0.4, ry: 0.4, angle: 0.0, feather: 65.0, invert: false },
+        }],
+        adjust: LocalAdjustments { amount, ..Default::default() },
+        grading,
+        ..Default::default()
+    };
+    let warm = ColorGrading { shadows: Wheel { hue: 30.0, sat: 55.0, lum: 10.0 }, blending: 70.0, ..Default::default() };
+    let cool = ColorGrading { global: Wheel { hue: 240.0, sat: 40.0, lum: -15.0 }, ..Default::default() };
+    let lum = ColorGrading { midtones: Wheel { lum: 40.0, ..Default::default() }, ..Default::default() };
+    let s = DevelopSettings {
+        grading: warm,
+        masks: vec![
+            mask(4, 0.5, 100.0, ColorGrading::default()),
+            Mask { disabled_sections: vec!["grading".into()], ..mask(8, 0.5, 100.0, lum) },
+            Mask { visible: false, ..mask(5, 0.5, 100.0, cool) },
+            mask(9, 0.35, 65.0, warm),
+            mask(2, 0.6, 125.0, cool),
+            mask(3, 0.5, 40.0, lum),
+        ],
+        ..Default::default()
+    };
+    let src = scene(0, 640, 480);
+    let info = SourceInfo::default();
+    let req = RenderRequest::fit(640, 480);
+    check("mask color grades", &src, &info, &s, &req);
+    let plain = DevelopSettings { masks: Vec::new(), ..s.clone() };
+    let (mean, _, _) = diff(&render(&src, &info, &s, &req).image, &render(&src, &info, &plain, &req).image);
+    assert!(mean > 0.05, "the mask grades affect the result ({mean:.4})");
+}
+
 /// Issue #323: windows of a zoomed frame. The GPU renders the window like the CPU does: the
 /// vignette and airlight belong to the whole frame, spots grow the window they work on.
 #[test]

@@ -1,9 +1,13 @@
 //! Finds the exposed frame of a film scan: the picture inside the film holder, the unexposed film
 //! border (the film base) and the sprocket holes, as a rectangle turned by a small angle.
 //!
-//! There are two detectors ([`Method`]). The holder detector reads the film's geometry (see
-//! the `strip` module) and declines when unsure. The picture detector, described next, reads the
-//! picture against the film base. [`find_frame`] runs either, or the holder detector first.
+//! There are two detectors ([`Method`]). The holder detector reads the border around the picture
+//! as a camera scan shows it (holder, rebate, sprocket holes: the `border` module) and, when that
+//! finds nothing to go on, needs a turn from the holes, or measures a length that disagrees with
+//! the hole pitch, the film's geometry from a whole strip (the `strip` module). Both decline when
+//! unsure. The picture detector, described next, reads the picture against the film base.
+//! [`find_frame`] runs either, or the holder detector first. Only the holder detector reports a
+//! format (none when the scan does not show it) and a confidence.
 //!
 //! The picture detector reduces the scan to a grid of about 320 cells on its long side. Each cell is a holder (much
 //! darker than the film base and flat), film base or light (close to the base colour or brighter,
@@ -28,7 +32,7 @@
 //! degrees about its center (`x' = x cos a - y sin a`, `y' = x sin a + y cos a`, y down), and `rect`
 //! is normalized in that frame.
 
-use crate::strip;
+use crate::{border, strip};
 use core::fmt;
 
 /// The largest turn the search considers, in degrees.
@@ -89,7 +93,8 @@ impl Format {
 pub enum Method {
     /// The holder detector, then the picture detector when the scan shows no film structure.
     Auto,
-    /// The film's geometry: strip edges, sprocket holes, format sizes. Never falls back.
+    /// The film's border and geometry: holder, rebate, strip edges, sprocket holes, format sizes.
+    /// Never falls back.
     Holder,
     /// The picture's content: the exposed area against the film base.
     Picture,
@@ -227,7 +232,7 @@ pub(crate) fn texture(c: &Cells) -> Vec<f32> {
 }
 
 /// The `q`-quantile (0..1) of `v`.
-fn quantile(v: &[f32], q: f32) -> f32 {
+pub(crate) fn quantile(v: &[f32], q: f32) -> f32 {
     if v.is_empty() {
         return 0.0;
     }
@@ -304,7 +309,7 @@ fn morph(m: &[bool], w: usize, h: usize, erode: bool) -> Vec<bool> {
 }
 
 /// Keeps the largest 4-connected group of `m`.
-fn largest_group(m: &[bool], w: usize, h: usize) -> Vec<bool> {
+pub(crate) fn largest_group(m: &[bool], w: usize, h: usize) -> Vec<bool> {
     let mut label = vec![0usize; m.len()];
     let (mut best, mut best_size, mut next) = (0usize, 0usize, 0usize);
     let mut stack = Vec::new();
@@ -696,20 +701,37 @@ fn by_picture(pixels: &[[f32; 3]], w: usize, h: usize, base: Option<[f32; 3]>, m
     Ok(FilmFrame { angle: found.angle, rect, method: Method::Picture, format: None, confidence: None })
 }
 
-/// The holder detector: the film's geometry (see the `strip` module).
+/// The holder detector reads the border around the picture. It also consults the strip when the
+/// border lacks holes or a turn, or when the holes' pitch does not fit the measured length.
 fn by_holder(pixels: &[[f32; 3]], w: usize, h: usize, base: Option<[f32; 3]>, margin: f32, format: Option<Format>) -> Result<FilmFrame, NoFrame> {
+    let given = base.filter(|b| b.iter().all(|v| v.is_finite() && *v > 0.0));
     let cells = reduce(pixels, w, h, strip::GRID);
-    let base = base.filter(|b| b.iter().all(|v| v.is_finite() && *v > 0.0)).unwrap_or_else(|| estimate_base(&cells, &texture(&cells)));
-    if !(base.iter().sum::<f32>() > 0.0 && base.iter().all(|v| v.is_finite())) {
-        return Err(NoFrame::NoImage);
+    let border = border::locate(pixels, w, h, given, format).transpose()?;
+    let by_border = |f: border::Found| {
+        let rect = inset(f.angle, f.rect, margin, (cells.w, cells.h), 0.04)?;
+        Ok(FilmFrame { angle: f.angle, rect, method: Method::Holder, format: f.format, confidence: Some(f.confidence) })
+    };
+    if let Some(f) = border.filter(|f| f.holes && f.has_turn && !f.pitch_mismatch) {
+        return by_border(f);
     }
-    match strip::locate(&cells, base, format) {
-        strip::Outcome::Found(f) => {
+    let base = given.unwrap_or_else(|| estimate_base(&cells, &texture(&cells)));
+    let strip = if base.iter().sum::<f32>() > 0.0 && base.iter().all(|v| v.is_finite()) {
+        strip::locate(&cells, base, format)
+    } else {
+        strip::Outcome::Declined(NoFrame::NoImage)
+    };
+    match (strip, border) {
+        // A strip read as 35 mm can supply missing geometry or place a frame whose border length
+        // disagrees with the pitch. A width-based 120 reading can still supply a missing turn.
+        (strip::Outcome::Found(f), b) if b.is_none_or(|b| b.holes && !b.pitch_mismatch) || !f.format.is_120() => {
             let rect = inset(f.angle, f.rect, margin, (cells.w, cells.h), 0.04)?;
             Ok(FilmFrame { angle: f.angle, rect, method: Method::Holder, format: Some(f.format), confidence: Some(f.confidence) })
         }
-        strip::Outcome::NotFilm => Err(NoFrame::NoStructure),
-        strip::Outcome::Declined(e) => Err(e),
+        (strip::Outcome::HolesContradictFormat, _) => Err(NoFrame::FormatMismatch),
+        (strip::Outcome::Declined(NoFrame::Blank), Some(f)) if !f.holes => Err(NoFrame::Blank),
+        (_, Some(f)) => by_border(f),
+        (strip::Outcome::Declined(e), None) => Err(e),
+        (_, None) => Err(NoFrame::NoStructure),
     }
 }
 
@@ -719,8 +741,9 @@ fn by_holder(pixels: &[[f32; 3]], w: usize, h: usize, base: Option<[f32; 3]>, ma
 /// edges as a share of the scan's short side (0.01 = 1 %), clamped to `0..=0.1`. `format` is the
 /// film format when the user states it (the holder detector then reads only that format).
 ///
-/// `method` picks the detector: the holder detector reads the strip's geometry and declines when
-/// it is unsure, the picture detector reads the picture against the film base, and `Auto` tries
+/// `method` picks the detector: the holder detector reads the border around the picture, then the
+/// film's geometry, and declines when it is unsure (it leaves the result's `format` out when the
+/// scan does not show it), the picture detector reads the picture against the film base, and `Auto` tries
 /// the holder detector first and the picture detector when the scan shows no film structure.
 pub fn find_frame(
     pixels: &[[f32; 3]],
@@ -1021,6 +1044,29 @@ mod tests {
             let found = find_frame(&scan, w, h, Some(base.map(|v| v * scale)), 0.0).unwrap_or_else(|e| panic!("scale {scale}: {e}"));
             assert!(found.rect[0] >= 0.05 && found.rect[2] <= 0.95 && found.rect[2] - found.rect[0] > 0.6, "scale {scale}: {found:?}");
         }
+    }
+
+    /// A holder hides the film's edges, so the strip reader's scale is off: it neither overrules the
+    /// border on a stated format nor names the border's rectangle.
+    #[test]
+    fn the_border_is_not_relabelled_by_the_strip_reader() {
+        let scan: Vec<[f32; 3]> = (0..600 * 400)
+            .map(|i| {
+                let (u, v) = ((i % 600) as f32 / 600.0, (i / 600) as f32 / 400.0);
+                if (0.11..0.89).contains(&u) && (0.11..0.89).contains(&v) {
+                    let t = 0.5 + 0.25 * ((u * 23.0).sin() + (v * 31.0 + u * 7.0).cos());
+                    BASE.map(|b| b * (0.25 + 0.4 * t))
+                } else if (0.08..0.92).contains(&u) && (0.10..0.90).contains(&v) {
+                    BASE
+                } else {
+                    [0.002; 3]
+                }
+            })
+            .collect();
+        let read = |format| super::find_frame(&scan, 600, 400, None, 0.0, format, Method::Holder).expect("a frame");
+        let stated = read(Some(Format::F69));
+        assert!(stated.rect[0] > 0.09 && stated.rect[2] < 0.91, "{stated:?}");
+        assert_eq!(read(None).format, None);
     }
 
     #[test]
