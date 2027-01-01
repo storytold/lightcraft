@@ -16,7 +16,13 @@ other tools), and let LightCraft pick up edits made elsewhere.
 During a slider drag, automatic writes and retries for that photo wait until the preview ends.
 If you cancel or return the slider to its starting value, a rating or other edit committed during
 the drag still reaches XMP with the restored settings. Edits and retries for other photos
-continue during the drag, even when one command changes several photos.
+continue during the drag, even when one command changes several photos. Permanent deletion keeps a surviving copy's
+slider drag active, even if that copy becomes the original.
+
+With auto-write on, an ownership handoff in a virtual-copy family updates the shared XMP after the catalog change
+is on disk. LightCraft merges the new owner's settings into packets it wrote after an ownership handoff for that family
+in this session, provided the packet is still present and its contents match what LightCraft wrote.
+A metadata read for the new owner reports a pending handoff so it can be retried after saving.
 
 When switching libraries, LightCraft retries waiting writes against the previous library.
 If any still fail, it reports them and stops retrying. Reopen that library and use

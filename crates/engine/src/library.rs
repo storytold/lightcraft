@@ -1159,11 +1159,11 @@ impl Session {
             // Opening directly, without close_library, discards the preview.
             self.cancel_interaction()?;
         }
-        if self.unsaved_sidecars.is_empty() {
+        if self.unsaved_sidecars() == 0 {
             return Ok(None);
         }
         self.retry_unsaved_sidecars();
-        if self.unsaved_sidecars.is_empty() {
+        if self.unsaved_sidecars() == 0 {
             return Ok(None);
         }
         self.unsaved_sidecars.clear();
@@ -1242,6 +1242,7 @@ impl Session {
         static LOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         catalog.revision = LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_add(1) << 32;
         self.catalog = catalog;
+        self.copy_sidecars = Default::default();
         // nor does a folder's metadata job (dropped here, after the steps that can fail: a library that stays open keeps its job)
         self.folder_metadata = None;
         // nor do tasks waiting in line carry over: they name the old library's photos and folders
@@ -1579,7 +1580,10 @@ impl Session {
     fn persist_changes(&mut self) -> Result<()> {
         #[cfg(not(target_arch = "wasm32"))]
         self.apply_smart_whites();
-        let Some(lib) = self.library.as_mut() else { return Ok(()) };
+        let Some(lib) = self.library.as_mut() else {
+            self.finish_copy_sidecars();
+            return Ok(());
+        };
         if !self.pending_log.is_empty() {
             lib.journal.omit_deferred_recipes(&mut self.pending_log);
             lib.journal.omit_deferred_history_provenance(&mut self.pending_log);
@@ -1655,6 +1659,7 @@ impl Session {
             }
         }
         let _ = self.save_presets_if_due();
+        self.finish_copy_sidecars();
         Ok(())
     }
 

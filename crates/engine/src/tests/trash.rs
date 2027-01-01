@@ -3553,7 +3553,7 @@ fn unlinking_one_hard_link_does_not_approve_a_replacement_for_another() {
 fn removing_an_original_keeps_a_surviving_copys_drag_out_of_the_journal() {
     use lightcraft_catalog::{Journal, MemStore};
 
-    for empty in [false, true] {
+    for command in ["photo.deletePermanently", "library.emptyRecentlyDeleted", "photo.trashFiles"] {
         for drag_oldest in [false, true] {
             let dir = Scratch::new("drag-on-copy");
             let path = dir.file("shared.jpg", "A");
@@ -3577,9 +3577,13 @@ fn removing_an_original_keeps_a_surviving_copys_drag_out_of_the_journal() {
             let oldest = make_copy("First");
             let younger = make_copy("Second");
             let dragged = if drag_oldest { oldest } else { younger };
-            if empty {
+            if command == "library.emptyRecentlyDeleted" {
                 run(&mut s, "photo.delete", &[original], json!({})).unwrap();
             }
+            let sidecar = Path::new(&path).with_extension("xmp");
+            s.save_sidecar(PhotoId(original)).unwrap();
+            let packet = std::fs::read(&sidecar).unwrap();
+            s.xmp.auto_write = true;
             s.compact_library().unwrap();
             select(&mut s, &[dragged]);
             let id = PhotoId(dragged);
@@ -3590,11 +3594,13 @@ fn removing_an_original_keeps_a_surviving_copys_drag_out_of_the_journal() {
             s.set_develop(id, preview.clone(), "Shadows").unwrap();
             let steps = s.undo.len();
 
-            if empty {
-                s.execute("library.emptyRecentlyDeleted", &json!({})).unwrap();
-            } else {
+            if command == "photo.trashFiles" {
                 assert_eq!(trash(&mut s, &[original])["shared"], 1);
+            } else {
+                let params = if command == "photo.deletePermanently" { json!({"ids": [original]}) } else { json!({}) };
+                s.execute(command, &params).unwrap();
             }
+            assert_eq!(std::fs::read(&sidecar).unwrap(), packet);
             assert!(!has(&s, original) && exists(&path));
             assert_eq!(s.undo.len(), steps + 1);
             assert!(s.interaction.is_some());

@@ -857,7 +857,8 @@ impl HistoryDone {
             // (the files may be anywhere: the step stays, to be tried again)
             Err(why) => (step, Some(format!("the files could not be moved: {why}"))),
         };
-        if Arc::ptr_eq(&library, &s.library_identity) {
+        let current = Arc::ptr_eq(&library, &s.library_identity);
+        if current {
             let stack = if on_undo { &mut s.undo } else { &mut s.redo };
             match stack.iter_mut().rev().find(|entry| matches!(entry.trash, Some(TrashStep::Pending))) {
                 Some(entry) => entry.trash = Some(next),
@@ -871,6 +872,10 @@ impl HistoryDone {
             if recovery.pending() > 0 {
                 lease.recovery.lock().unwrap_or_else(PoisonError::into_inner).push(recovery);
             }
+        }
+        drop(lease);
+        if current {
+            s.finish_copy_sidecars();
         }
         note.map(|note| crate::noted(label, Some(note)))
     }

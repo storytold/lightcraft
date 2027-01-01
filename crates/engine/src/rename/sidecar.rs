@@ -24,7 +24,7 @@ pub(crate) struct PacketVersion {
 }
 
 impl PacketVersion {
-    pub(super) fn of(bytes: &[u8]) -> Self {
+    pub(crate) fn of(bytes: &[u8]) -> Self {
         Self { len: bytes.len() as u64, hash: lightcraft_preview::hash_bytes(bytes) }
     }
 }

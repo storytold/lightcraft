@@ -196,7 +196,7 @@ fn albums_and_folders() {
 }
 
 /// Issue #6868: deleting an original photo permanently promotes its oldest surviving virtual copy
-/// (preferring a live copy over one in Recently Deleted) and points the remaining copies at it,
+/// by `PhotoId`, including copies in Recently Deleted, and points the remaining copies at it,
 /// all in one undoable batch.
 #[test]
 fn deleting_an_original_promotes_its_oldest_surviving_virtual_copy_and_undoes() {

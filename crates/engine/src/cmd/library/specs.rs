@@ -1072,8 +1072,10 @@ pub fn specs() -> Vec<CommandSpec> {
             ..cmd!("photo.deletePermanently", "Delete Permanently", ["Photo"], None, "{ids?}", has_selection, |s, p| {
                 let before = s.visible_cloned();
                 let t = s.targets(p)?;
-                // before the inverse ops are taken, so undo brings the photo back with its edit
-                s.end_interaction()?;
+                // Commit a departing photo's drag so Undo can bring it back with its edit.
+                if s.interaction.as_ref().is_some_and(|i| t.contains(&i.photo)) {
+                    s.end_interaction()?;
+                }
                 let op = s.catalog.delete_photos_permanently_ops(&t);
                 s.commit("Delete Permanently", op)?;
                 select_after_deletion(s, &before);

@@ -1704,3 +1704,40 @@ fn background_compaction_installs_deferred_copy_repair_before_the_next_command()
         assert_eq!((named.copy_of, named.copy_name.as_deref()), (Some(orphan), Some("After compaction")));
     }
 }
+
+#[test]
+fn copy_sidecar_handoff_waits_for_ownership_to_reach_disk() {
+    use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+
+    let store = Flaky::default();
+    let mut s = open(&store, false);
+    let dir = super::TestDir::new("copy-sidecar-handoff");
+    let file = dir.join("shared.jpg");
+    std::fs::write(&file, b"original").unwrap();
+    let sidecar = file.with_extension("xmp");
+    let original = s.catalog.alloc_photo_id();
+    let mut photo = Photo::new(original, Source::File { path: file.to_string_lossy().into_owned() }, "shared.jpg", "JPEG", 10, 10, "");
+    photo.rating = 3;
+    s.commit("Add Photo", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    s.execute("library.select", &json!({"ids": [original]})).unwrap();
+    let copy = PhotoId(s.execute("photo.virtualCopy", &json!({"ids": [original]})).unwrap()["ids"][0].as_u64().unwrap());
+    s.execute("photo.rate", &json!({"ids": [copy], "rating": 5})).unwrap();
+    s.xmp.auto_write = true;
+    s.execute("photo.deletePermanently", &json!({"ids": [original]})).unwrap();
+    s.execute("photo.rate", &json!({"ids": [copy], "rating": 4})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let packet = std::fs::read(&sidecar).unwrap();
+    store.flush_times_out.store(true, Ordering::SeqCst);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(copy).unwrap().copy_of, Some(original));
+    assert_eq!(std::fs::read(&sidecar).unwrap(), packet);
+    assert_eq!(s.unsaved_sidecars(), 1);
+    assert_eq!(s.retry_unsaved_sidecars(), 0);
+    assert!(s.read_sidecar_op(original).unwrap_err().to_string().contains("ownership change"));
+
+    store.flush_times_out.store(false, Ordering::SeqCst);
+    assert_eq!(s.retry_unsaved_sidecars(), 1);
+    let saved = lightcraft_meta::parse_xmp(&std::fs::read_to_string(&sidecar).unwrap()).unwrap();
+    assert_eq!(saved.metadata.rating, Some(3));
+    assert_eq!(s.unsaved_sidecars(), 0);
+}

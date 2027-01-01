@@ -1046,6 +1046,7 @@ pub struct Session {
     /// Photos whose automatic XMP sidecar write failed (their folder offline, read-only or full), written again by
     /// [`Session::retry_unsaved_sidecars`] once their file is reachable.
     pub(crate) unsaved_sidecars: std::collections::BTreeSet<PhotoId>,
+    copy_sidecars: sidecar::CopySidecars,
     /// AI denoise: the model in use, the photos that have their picture and the work in progress.
     pub(crate) denoise: denoise::State,
     /// AI Defringe: the installed model, the corrections in memory and the one being made.
@@ -1408,6 +1409,7 @@ impl Session {
             auto_wb_memo_denoise: 0,
             reload_tickets: Default::default(),
             unsaved_sidecars: Default::default(),
+            copy_sidecars: Default::default(),
             denoise: Default::default(),
             aidefringe: Default::default(),
             face_models_dir: None,
@@ -1800,6 +1802,9 @@ impl Session {
                 }
             }
         }
+        if self.depth == 0 && self.library.is_none() {
+            self.finish_copy_sidecars();
+        }
         r
     }
 
@@ -2006,6 +2011,7 @@ impl Session {
         // import batch here would clone every photo, although commit already keeps the journal copy.
         let mut invalidated = Vec::new();
         let mut ownership = Vec::new();
+        let mut copy_handoffs = Vec::new();
         if !self.cleanup_changes.is_empty() && Arc::weak_count(&self.cleanup_identity) == 0 {
             self.cleanup_changes.clear();
         }
@@ -2069,6 +2075,7 @@ impl Session {
                 // membership at completion, so a restored same-file copy can use the result.
                 Op::RemovePhoto { id } => invalidated.push((*id, false)),
                 Op::AddPhoto { photo } => invalidated.push((photo.id, false)),
+                Op::SetCopy { id, copy_of, .. } => copy_handoffs.extend(self.copy_sidecar_change(*id, *copy_of)),
                 // Original decodes supply their own WB. User edits and Undo still supersede pending probes.
                 Op::SetAsShotWb { id, .. } | Op::SetSourceWb { id, .. } if invalidate_reads => reads_only.push(*id),
                 Op::SetMeta { id, meta } => {
@@ -2131,6 +2138,7 @@ impl Session {
             self.cleanup_changes.retain(|tx| tx.send((id, path.clone())).is_ok());
         }
         drop(claim);
+        self.queue_copy_sidecar_handoffs(copy_handoffs);
 
         #[cfg(not(target_arch = "wasm32"))]
         if requeue_faces {
