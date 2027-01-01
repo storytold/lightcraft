@@ -165,6 +165,29 @@ fn mask_sections(s: &Session, id: u32) -> Vec<String> {
 }
 
 #[test]
+fn mask_grading_updates_only_its_target_and_undoes_the_whole_edit() {
+    let mut s = Session::with_demo();
+    s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    let first = s.active_mask.unwrap();
+    s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    let photo = s.active().unwrap();
+    let before = s.develop_of(photo).unwrap();
+    let values = json!({"grading.shadows.hue": 220, "grading.shadows.sat": 160, "grading.blending": 70});
+    s.execute("mask.grading.set", &json!({"id": first, "values": values})).unwrap();
+    let edited = s.develop_of(photo).unwrap();
+    let grade = edited.masks.iter().find(|m| m.id == first).unwrap().grading;
+    assert_eq!((grade.shadows.hue, grade.shadows.sat, grade.blending), (220.0, 100.0, 70.0));
+    assert_eq!(edited.grading, before.grading);
+    assert!(edited.masks.iter().filter(|m| m.id != first).all(|m| m.grading.is_default()));
+    assert!(s.execute("mask.grading.set", &json!({"id": first, "values": {"grading.balance": 50, "light.exposure": 2}})).is_err());
+    assert_eq!(s.develop_of(photo).unwrap(), edited);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.develop_of(photo).unwrap(), before);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.develop_of(photo).unwrap(), edited);
+}
+
+#[test]
 fn mask_section_eyes_toggle_with_undo_and_travel_with_the_mask() {
     let mut s = Session::with_demo();
     s.execute("mask.add", &json!({"kind": "radial"})).unwrap();

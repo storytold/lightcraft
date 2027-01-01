@@ -927,10 +927,12 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
             v.push(item("view.toolOverlay", Value::Null, "Cycle Tool Overlay", shortcut, true, None));
             v
         }
-        "Grid Info" => ["filename", "exposure", "date"]
+        "Grid Info" => ["none", "filename", "exposure", "date"]
             .into_iter()
-            .zip(["File Name", "Exposure (shutter · aperture · ISO)", "Capture Date"])
-            .map(|(k, label)| item("view.gridInfo", json!({"info": k}), label, None, true, Some(app.ui.grid_info == k)))
+            .zip(["None", "File Name", "Exposure (shutter · aperture · ISO)", "Capture Date"])
+            .map(|(k, label)| item("view.gridInfo", json!({"info": k}), label, None, true, Some(app.ui.grid_caption() == k)))
+            // Capture Date Timeline follows: a switch of its own, not a caption
+            .chain([MenuNode::Separator])
             .collect(),
         "Sort" => {
             use lightcraft_catalog::SortKey::*;

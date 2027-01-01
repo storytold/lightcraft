@@ -425,6 +425,21 @@ fn film_scan() -> lightcraft_raster::Rgb32f {
     img
 }
 
+/// The frame of [`film_scan`] on plain film base with a little noise, with no holder and no sprocket holes, as a
+/// flatbed scan of one frame shows it.
+fn flatbed_scan() -> lightcraft_raster::Rgb32f {
+    let mut img = film_scan();
+    let (w, h) = (360usize, 240usize);
+    for (i, px) in img.data.iter_mut().enumerate() {
+        let (u, v) = ((i % w) as f32 / w as f32, (i / w) as f32 / h as f32);
+        let ripple = 0.02 * (((i * 7919) % 1000) as f32 / 500.0 - 1.0);
+        if !(0.15..0.85).contains(&u) || !(0.2..0.8).contains(&v) {
+            *px = [0.8 + ripple, 0.45 + ripple, 0.2 + ripple];
+        }
+    }
+    img
+}
+
 /// The Crop to Frame button crops the active photo to the frame of its scan.
 #[test]
 fn the_crop_to_frame_button_crops_the_active_photo() {
@@ -497,14 +512,14 @@ fn toast(h: &Headless) -> String {
 fn the_format_and_method_choices_reach_the_crop_command() {
     let mut h = demo();
     let id = h.app.session.active().unwrap();
-    h.app.session.media.insert(id, lightcraft_engine::media::SourceLevel::Preview, std::sync::Arc::new(film_scan()));
+    h.app.session.media.insert(id, lightcraft_engine::media::SourceLevel::Preview, std::sync::Arc::new(flatbed_scan()));
     h.request("ui.menu.invoke", json!({"command": "photo.convertNegative"}), T);
     h.settle(SETTLE);
     let crop = |h: &Headless| h.app.session.develop_of(id).unwrap().crop.geometry.rect;
     let before = crop(&h);
     assert_eq!((h.app.ui.settings.film_format.as_str(), h.app.ui.settings.frame_method.as_str()), ("auto", "auto"));
 
-    // Film holder on a scan whose holder and holes are not those of a film format: declined, nothing changes
+    // Film holder on a scan with no holder and no holes: declined, nothing changes
     choose(&mut h, "negative-frameMethod", "holder");
     assert_eq!(h.app.ui.settings.frame_method, "holder");
     let text = crop_and_toast(&mut h);
