@@ -605,6 +605,8 @@ fn commit_tracked<T>(app: &mut LightcraftApp, group: Option<u64>, f: impl FnOnce
 fn commit_batch(app: &mut LightcraftApp, task: &mut ImportTask, prepared: lightcraft_engine::import::Prepared) {
     let Some(run) = task.run.as_ref() else { return };
     let n = prepared.len();
+    // (counted before the commit: a batch that fails has no report to list them in)
+    let changed = prepared.changed_since_review();
     let (opts, now, album, album_name) = (&run.opts, run.now.as_str(), run.album, run.album_name.clone());
     let r = commit_tracked(app, task.undo_group, |s| {
         s.execute_fn("library.import", |s| {
@@ -670,6 +672,7 @@ fn commit_batch(app: &mut LightcraftApp, task: &mut ImportTask, prepared: lightc
         Err(e) => {
             log::warn!("import: {e}");
             task.failed += n;
+            task.changed += changed;
             if task.auto {
                 task.placement_failed += n;
             }
@@ -1411,6 +1414,50 @@ mod kept_profile_tests {
         (task.failed, task.changed) = (3, 2);
         let msg = import_summary(&app, &task);
         assert!(msg.contains("1 not readable") && msg.contains("2 raw photos changed since the review"), "{msg}");
+    }
+
+    /// A batch that fails, here because its album was deleted while the files were read, has no report: its raw that
+    /// changed since the review still gets the rescan hint.
+    #[test]
+    fn a_failed_batch_still_says_which_raws_changed_since_the_review() {
+        let dir = std::env::temp_dir().join(format!("lc-ui-failed-batch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = lightcraft_raster::Rgba8 { width: 4, height: 4, data: vec![[90, 120, 150, 255]; 16] };
+        let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+        let [changed, other] = ["changed.png", "other.png"].map(|name| {
+            let path = dir.join(name);
+            std::fs::write(&path, &png).unwrap();
+            path.to_string_lossy().to_string()
+        });
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::new().with_fs(), crate::Services { png: None, ..Default::default() });
+        // what a review that read the headers only would have kept, of the file as it was then
+        let shown = lightcraft_engine::media::ProbeInfo {
+            format: "PNG".into(),
+            file_size: png.len() as u64,
+            sparse_header: true,
+            file_modified_stamp: Some(std::time::Duration::from_secs(1)),
+            ..Default::default()
+        };
+        app.session.import_probes.insert(changed.clone(), shown);
+        let album = app.session.execute("album.create", &json!({"name": "Destination"})).unwrap()["id"].as_u64().unwrap();
+        let job = lightcraft_engine::import::ImportJob::new(&mut app.session, Default::default()).unwrap();
+        let mut run = ImportRun::start(job, vec![changed, other], Some(album), None, &egui::Context::default()).unwrap();
+        let mut batches = Vec::new();
+        while let Some(ready) = run.next_batches() {
+            batches.extend(ready);
+            std::thread::yield_now();
+        }
+        app.session.execute("album.delete", &json!({"id": album})).unwrap();
+        let mut task = ImportTask::new(Vec::new(), json!({"mode": "add"}), 0, false);
+        task.run = Some(run);
+        for prepared in batches {
+            commit_batch(&mut app, &mut task, prepared);
+        }
+        let msg = import_summary(&app, &task);
+        assert!(msg.contains("1 raw photo changed since the review, not imported: scan again"), "{msg}");
+        assert!(task.unreadable() < task.failed, "the changed raw is not counted as unreadable: {msg}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A browse with warnings and photos it could not read says both: the count first, then the rest. Before, the

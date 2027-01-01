@@ -781,6 +781,12 @@ impl Prepared {
         self.items.is_empty()
     }
 
+    /// How many entries are raws that changed since the review listed them ([`ImportReport::changed`]). Read before the
+    /// commit, it lets a caller whose batch fails, and so has no report, still tell them from files it could not read.
+    pub fn changed_since_review(&self) -> usize {
+        self.items.iter().filter(|it| matches!(it, PreparedItem::ChangedSinceReview(..))).count()
+    }
+
     /// Recheck Add-only entries against the owner catalog immediately before commit.
     /// Preparation may have run while another import added the same path or content.
     pub fn revalidate_add(&mut self, s: &Session) {
