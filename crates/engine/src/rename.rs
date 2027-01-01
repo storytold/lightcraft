@@ -52,10 +52,8 @@ pub(crate) use moves::{move_all, move_all_shared, move_file_shared, move_file_wi
 pub(crate) use plan::{file_sources, sidecar_records};
 pub use plan::{plan_rename_photos, rename_photos};
 #[cfg(test)]
-pub(crate) use sidecar::PacketVersion;
-#[cfg(test)]
 use sidecar::RetainedPacket;
-pub(crate) use sidecar::{SidecarMove, retry_sidecars, validate_sidecars};
+pub(crate) use sidecar::{PacketVersion, SidecarMove, retry_sidecars, validate_sidecars};
 pub(crate) use tokens::replace_reserved;
 pub use tokens::{
     DATE_DIRECTIVES, TEMPLATE_NOTES, TOKENS, TokenHelp, expand, expand_folder, expand_tokens, expand_tokens_with, folder_template_error, name_input,

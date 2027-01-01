@@ -412,7 +412,7 @@ impl Session {
             };
             let ending = there.and_then(|there| crate::sidecar::SidecarEnding::of(there, read.destination));
             if read.known == KnownBy::Found {
-                if let (Some(there), Some(ending)) = (there, &ending) {
+                if let Some(ending) = &ending {
                     self.found_sidecar_moved(read.photo.id, &read.ending, ending);
                 }
                 continue;
