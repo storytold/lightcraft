@@ -130,8 +130,7 @@ pub enum Process {
     /// V17, with Whites and the parametric curve from a fitted model, and the tone curves applied
     /// hue-preserving: Whites, the parametric and point curve in linear ProPhoto RGB, then the red, green and
     /// blue curves per channel, before the colour stage (`lightcraft_pipeline::curve_stage`,
-    /// `docs/curve-stage.md`). Global Shadows takes its amount linearly again, without V13's easing
-    /// (`lightcraft_pipeline::finish::tone_slider`, `docs/hs-range.md`).
+    /// `docs/curve-stage.md`).
     V18,
     /// V18 with signed shadow samples retained through RAW joint colour noise reduction.
     V19,
@@ -139,6 +138,10 @@ pub enum Process {
     /// clipping: past half of white a brightening gain follows a shoulder that keeps every lighter tone lighter and
     /// puts white on white, and what is already above white grows with the gain, so raising Exposure never darkens
     /// a pixel (`lightcraft_pipeline::finish::expose`, issue #4586); V1 to V19 multiply by the gain.
+    /// Also the measured colour mixer and Colour Grading (`lightcraft_pipeline::mixer_stage`, `grading_stage`), Highlights
+    /// relative to the frame's range (`hs_range`), a default base curve for a profile without one (`default_tone`) and
+    /// global Shadows linear again, without V13's easing (`finish::tone_slider`): 0.23.0 shipped V18 and V19 without them,
+    /// so those two render as they did there (issue #7576).
     /// `ProcessVersion(20)` and `ProcessVersion(21)` name no process: a saved 20 or 21 renders as V19.
     V22,
     /// V22, with an imported camera profile's own tone curve (a `.dcp`'s `ProfileToneCurve`) applied hue preserving
@@ -177,7 +180,7 @@ pub enum Process {
     /// Processes 42 to 47 are taken by open work and render as V41 in this build.
     V48,
     /// V48, with the Sony ILCE-7CR's exposure offset on the default base curve, for its raws other than DNG
-    /// (`lightcraft_pipeline::default_tone::camera_ev_later`, issue #523); V18 to V48 render them without one.
+    /// (`lightcraft_pipeline::default_tone::camera_ev_later`, issue #523); V22 to V48 render them without one.
     V49,
     /// V49, with global Blacks below 0 on a rendered (non-raw) source applied by V4's fitted Blacks operator after
     /// the tone map, so it moves the black point, keeping hue (`lightcraft_pipeline::light_v3`, `docs/light-v3.md`,

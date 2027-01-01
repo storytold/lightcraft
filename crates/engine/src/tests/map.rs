@@ -376,7 +376,7 @@ fn set_gps_wraps_longitude_and_refuses_hostile_values() {
     assert_eq!(s.catalog.photo(lightcraft_catalog::PhotoId(id)).and_then(|p| p.meta.gps), Some((-33.9, -170.0)));
 }
 
-/// `photo.removeGps` (Photo ▸ Remove GPS Coordinates, a pin's menu) clears the selection's position
+/// `photo.removeGps` (Photo ▸ Metadata ▸ Remove GPS Coordinates, a pin's menu) clears the selection's position
 /// in one undo step; ids the library doesn't have are refused; `photo.clearGps` is the same command.
 #[test]
 fn remove_gps_clears_in_one_undo_step_and_refuses_unknown_ids() {

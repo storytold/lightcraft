@@ -271,6 +271,31 @@ fn automation_develop_edit_survives_an_open_mask_mixer_drag() {
 }
 
 #[test]
+fn automation_develop_merge_survives_switching_masks_during_a_mixer_drag() {
+    let mut h = mask_panel();
+    let other = mask(&h).id;
+    exec(&mut h, "mask.add", json!({"kind": "radial"}));
+    let photo = h.app.session.active().unwrap();
+    let before = h.app.session.develop_of(photo).unwrap();
+    let undo = h.app.session.undo.len();
+    click(&mut h, "section:maskMixer");
+    let end = drag_saturation(&mut h);
+    assert!(!mask(&h).mixer.is_neutral());
+
+    let exposure = before.light.exposure + 1.0;
+    exec(&mut h, "develop.merge", json!({"settings": {"light": {"exposure": exposure}}, "label": "Exposure"}));
+    exec(&mut h, "mask.select", json!({"id": other}));
+    pointer(&mut h, end, false);
+
+    let after = h.app.session.develop_of(photo).unwrap();
+    assert_eq!(after.light.exposure, exposure);
+    assert_eq!(after.masks, before.masks);
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    exec(&mut h, "edit.undo", json!({}));
+    assert_eq!(h.app.session.develop_of(photo).unwrap().light.exposure, before.light.exposure);
+}
+
+#[test]
 fn black_and_white_disables_the_mask_mixer_and_preserves_its_values() {
     let mut h = mask_panel();
     let id = mask(&h).id;

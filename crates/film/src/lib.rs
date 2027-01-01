@@ -38,7 +38,9 @@ pub mod film;
 pub mod frame;
 pub mod look;
 pub mod measure;
+mod power;
 pub mod preset;
+pub mod rows;
 mod strip;
 pub mod tone;
 
@@ -390,7 +392,7 @@ impl Converter {
         out = self.toning.apply(out);
         match self.enc {
             Encoding::Srgb => out,
-            Encoding::Linear => [color::srgb_decode(out[0]), color::srgb_decode(out[1]), color::srgb_decode(out[2])],
+            Encoding::Linear => out.map(rows::decoded),
         }
     }
 

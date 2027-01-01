@@ -202,6 +202,7 @@ impl LightcraftApp {
         self.ai_mask_detail(ctx, now);
         self.place_names_outcome(ctx);
         panels::detail::settle_wheel_edit(self, ctx);
+        crate::dialogs::export::size_estimate::forget_when_closed(self);
         self.slideshow_tick(ctx, now);
         panels::denoise::pump_background(self, ctx, now);
         self.prep_index_wake(ctx, now);
@@ -465,6 +466,9 @@ impl LightcraftApp {
         // Recent-library checks and launch-list keys read focus/time/keys: they belong to the UI
         // phase, not the hidden-capable `logic` tick (plan §4.5 / migration input contract).
         panels::library_problem::logic(self, ctx);
+        // (a view set without a command, as `ui.set` does) before the keys and the panels, which act on the selection
+        // (a failed save is told once, by `save_status`)
+        let _ = panels::compare::deselect_hidden(self);
         if self.fonts_ready && !updates_ui::blocks_input(self) {
             shortcuts::handle(self, ctx);
         }
