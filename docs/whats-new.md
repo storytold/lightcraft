@@ -789,6 +789,13 @@ The bottom bar shows which photo of the grid and filmstrip is active, such as 61
   once when a virus scanner or the search indexer has the settings file open for a moment. It is tried again for a short
   while, as other settings files are (issue #7456).
 
+### Pasted Geometry settings fit the crop with Constrain Crop on
+- Paste, Sync and Paste from Previous now shrink the photo's crop to fit its new warp when Constrain Crop is on, as
+  moving the sliders does. The Crop tool used to show the old crop, blank corners included. Quick Develop and
+  `develop.set` with `ids` do the same (issue #7399).
+- When an Offset moves the photo past the crop's centre, the crop now moves onto the photo. It used to shrink to a
+  sliver that the picture could miss altogether.
+
 ## 0.24.0 (2026-12-24)
 
 ### Faces stay on the GPU after it once runs out of memory
