@@ -110,6 +110,14 @@
   whether a scroll is a swipe, so there it still resizes.
 - On macOS, a swipe that starts right after a turn of the mouse wheel now pans instead of carrying on the wheel's zoom.
 
+### The built-in denoiser works on Fujifilm X-Trans photos
+- Turning on AI Denoise for an X-Trans raw used to say that only Bayer raw files can be denoised. The built-in
+  denoiser (a classical filter, nothing to download) now cleans them too, before the demosaic, so the noise is not spread
+  into a coarse mottle first. The switch, the Amount and exports work as for other raws. The default Amount on first use
+  is 70 on these cameras. An installed model for Bayer sensors is still not used on them: the panel says to choose
+  Built-in. It runs on the processor only for now. In the storytold/lightcraft GitHub repository, see the X-Trans section
+  of [docs/denoise.md](denoise.md#x-trans).
+
 ### Large libraries
 - The catalog takes less space on disk: a photo's record states only what was set (no empty fields, no default develop
   settings). A synthetic test photo with no metadata went from 3.2 kB to 0.2 kB. The saving depends on your photos:
