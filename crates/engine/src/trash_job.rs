@@ -19,6 +19,7 @@
 //! session. An abandoned job tries to restore its files, but its retry queue is in memory.
 //! The synchronous commands run these steps on the session's thread.
 
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::ffi::OsString;
@@ -100,9 +101,9 @@ impl Kept {
         }
     }
 
-    fn add(&mut self, path: &str) {
-        if let Some(key) = photo_folder_index_key(path) {
-            self.add_under(&key, Path::new(path));
+    fn add(&mut self, path: &Path) {
+        if let Some(key) = photo_folder_index_key(&path.to_string_lossy()) {
+            self.add_under(&key, path);
         }
     }
 
@@ -519,14 +520,13 @@ impl TrashPlan {
         }
         let mut owners = Ownership::default();
         for (_, path) in paths.filter(|(id, _)| !self.going.contains(id)) {
-            if check_trash_path(Path::new(path)).is_err() {
-                continue;
-            }
-            let Some(keys) = photo_folder_index_key(path).and_then(|key| folders.get(&key)) else { continue };
-            let name = file_name_index_key(path).unwrap_or_default();
+            let owner = trash_owner_path(Path::new(path));
+            let text = owner.to_string_lossy();
+            let Some(keys) = photo_folder_index_key(&text).and_then(|key| folders.get(&key)) else { continue };
+            let name = file_name_index_key(&text).unwrap_or_default();
             for &key in keys {
-                owners.near.entry((key.to_owned(), name.clone())).or_default().push(PathBuf::from(path));
-                owners.beside.add_under(key, Path::new(path));
+                owners.near.entry((key.to_owned(), name.clone())).or_default().push(owner.to_path_buf());
+                owners.beside.add_under(key, &owner);
             }
         }
         owners
@@ -689,7 +689,7 @@ impl TrashPlan {
         // the sidecars of the files that went to the Trash follow them there: those that are
         // theirs alone. One that can't go stays behind (and is counted); nothing is lost by that.
         for path in &w.stayed {
-            beside.add(path);
+            beside.add(&trash_owner_path(Path::new(path)));
         }
         let mut sidecars = Sidecars {
             fs,
@@ -755,7 +755,19 @@ fn check_trash_path(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Resolve a folder for ownership and disk checks only if its spelling identifies it unambiguously.
+/// An owner protects the entry Windows opens for its recorded path. Use the ordinary Win32
+/// spelling even when that path is unsafe to move. This also works when its file has already moved.
+fn trash_owner_path(path: &Path) -> Cow<'_, Path> {
+    #[cfg(windows)]
+    if check_trash_path(path).is_err()
+        && let Ok(absolute) = std::path::absolute(path)
+    {
+        return Cow::Owned(absolute);
+    }
+    Cow::Borrowed(path)
+}
+
+/// Resolve a folder for a move or erase only if its spelling identifies it unambiguously.
 fn canonical_trash_folder(folder: &Path) -> Option<PathBuf> {
     check_trash_path(folder).ok()?;
     folder.canonicalize().ok()
@@ -785,7 +797,7 @@ impl LibraryKept {
         if self.indexed.insert(key.clone()) {
             for id in s.catalog.photos_in_folder_any_case(&key) {
                 if let Some(path) = file_of(s, id) {
-                    self.kept.add_under(&key, Path::new(path));
+                    self.kept.add_under(&key, &trash_owner_path(Path::new(path)));
                 }
             }
         }
@@ -1437,13 +1449,10 @@ impl EntryOwners {
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
-            let mut at = PathBuf::from(path);
+            let mut at = trash_owner_path(Path::new(path)).into_owned();
             let mut followed = HashSet::new();
             while let (Some(parent), Some(name)) = (at.parent(), at.file_name()) {
-                if check_trash_path(&at).is_err() {
-                    break;
-                }
-                let resolved = folders.entry(parent.to_path_buf()).or_insert_with(|| canonical_trash_folder(parent));
+                let resolved = folders.entry(parent.to_path_buf()).or_insert_with(|| parent.canonicalize().ok());
                 let Some(folder) = resolved else { break };
                 let entry = folder.join(name);
                 if followed.contains(&entry) || cancel.load(Ordering::Relaxed) {
@@ -1475,6 +1484,9 @@ impl EntryOwners {
                 let Some(to) = to else { break };
                 followed.insert(entry);
                 at = folder.join(to);
+                if let Cow::Owned(normalized) = trash_owner_path(&at) {
+                    at = normalized;
+                }
             }
         }
         owners
@@ -1818,15 +1830,13 @@ impl<'a> NewOwners<'a> {
         let mut beside = Kept::default();
         let mut folders = HashMap::new();
         for (_, path) in paths {
-            if check_trash_path(Path::new(path)).is_err() {
-                continue;
-            }
-            beside.add(path);
-            let path = Path::new(path);
+            let path = trash_owner_path(Path::new(path));
+            beside.add(&path);
             if let Some(parent) = path.parent() {
-                let key = folders.entry(parent).or_insert_with(|| canonical_trash_folder(parent).map(|p| folder_index_key(&p.to_string_lossy())));
+                let key =
+                    folders.entry(parent.to_path_buf()).or_insert_with(|| parent.canonicalize().ok().map(|p| folder_index_key(&p.to_string_lossy())));
                 if let Some(key) = key {
-                    beside.add_under(key, path);
+                    beside.add_under(key, &path);
                 }
             }
         }

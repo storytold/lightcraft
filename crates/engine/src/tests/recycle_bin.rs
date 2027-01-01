@@ -3,16 +3,18 @@
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use lightcraft_catalog::{Op, Photo, Source};
+use lightcraft_catalog::{Op, Photo, PhotoId, Source};
 use lightcraft_recycle::{BinStatus, Error};
 use serde_json::json;
 
+use super::trash::{add, exists, has, in_bin, run, session, trash};
 use crate::Session;
-use crate::trash::{Bin, BinError, FileMark, SystemBin, TrashHere, TrashStep, Whereabouts, recycle_error, trash_here_for_drive};
+use crate::trash::{Bin, BinError, FileMark, Scratch, SystemBin, TrashHere, TrashStep, Whereabouts, recycle_error, trash_here_for_drive};
+use crate::trash_job::TrashPlan;
 
 /// A folder of the test's own, removed at the end, and what the test put into the Recycle Bin with it.
 struct Folder(PathBuf, RefCell<Vec<PathBuf>>);
@@ -491,6 +493,82 @@ fn a_catalog_path_that_windows_would_shorten_keeps_both_files_and_the_photo() {
             assert!(why.contains("Windows would shorten"), "{why}");
         }
         std::fs::remove_file(&original).unwrap();
+    }
+}
+
+fn ordinary_trash_test_path(path: &str) -> String {
+    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") { format!(r"\\{unc}") } else { path.strip_prefix(r"\\?\").unwrap_or(path).to_owned() }
+}
+
+#[test]
+fn a_photo_that_stays_protects_the_file_windows_opens_for_its_path() {
+    const C: &str = "photo.trashFiles";
+    #[derive(Clone, Copy)]
+    enum Owner {
+        Unselected,
+        Refused,
+        AddedDuringMove,
+    }
+    for (owner, erase) in [(Owner::Unselected, false), (Owner::Refused, false), (Owner::AddedDuringMove, false), (Owner::Unselected, true)] {
+        let folder = if erase { "nas" } else { "shoot" };
+        for alias in [format!(r"{folder}.\1.jpg"), format!(r"{folder}\1.jpg."), format!(r"{folder}\1.jpg ")] {
+            let dir = Scratch::new("shortened-owner");
+            let file = dir.file(&format!(r"{folder}\1.jpg"), "original");
+            let sidecar = dir.file(&format!(r"{folder}\1.xmp"), "sidecar");
+            let alias = ordinary_trash_test_path(&dir.at(&alias));
+            assert_eq!(std::fs::read_to_string(&alias).unwrap(), "original", "{alias:?}");
+            let mut s = session(&dir);
+            let original = add(&mut s, &file);
+            let (owner, result) = if matches!(owner, Owner::AddedDuringMove) {
+                let cancel = AtomicBool::new(false);
+                let plan = TrashPlan::new(&s, &[PhotoId(original)], C).unwrap();
+                let survey = plan.survey(&cancel, None);
+                let work = plan.resolve(&s, survey).unwrap().work_real(&cancel, None);
+                assert!(!exists(&file) && !exists(&sidecar), "the owner arrives after the move");
+                let owner = add(&mut s, &alias);
+                (owner, work.finish(&mut s, C).result.unwrap())
+            } else {
+                let id = add(&mut s, &alias);
+                let ids = if matches!(owner, Owner::Refused) { vec![original, id] } else { vec![original] };
+                let params = if erase { json!({"noTrash": "delete"}) } else { json!({}) };
+                (id, run(&mut s, C, &ids, params).unwrap())
+            };
+            assert_eq!((result["removed"].as_u64(), result["shared"].as_u64()), (Some(1), Some(1)), "{alias:?}: {result}");
+            assert_eq!(result["erased"], 0, "{result}");
+            assert!(!has(&s, original) && has(&s, owner));
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
+            assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), "sidecar");
+            assert!(in_bin(&dir).is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_photo_with_a_shortened_path_keeps_the_sidecar_it_may_use() {
+    const C: &str = "photo.trashFiles";
+    for arrives_during_move in [false, true] {
+        let dir = Scratch::new("shortened-sidecar-owner");
+        let original = dir.file(r"shoot\1.jpg", "original");
+        let sidecar = dir.file(r"shoot\1.xmp", "sidecar");
+        // The potential owner is offline, so it is known only through the catalog.
+        let owner = ordinary_trash_test_path(&dir.at(r"shoot.\1.dng."));
+        let mut s = session(&dir);
+        let original_id = add(&mut s, &original);
+        let result = if arrives_during_move {
+            let cancel = AtomicBool::new(false);
+            let plan = TrashPlan::new(&s, &[PhotoId(original_id)], C).unwrap();
+            let survey = plan.survey(&cancel, None);
+            let work = plan.resolve(&s, survey).unwrap().work_real(&cancel, None);
+            assert!(!exists(&sidecar), "the owner arrives after the sidecar has moved");
+            add(&mut s, &owner);
+            work.finish(&mut s, C).result.unwrap()
+        } else {
+            add(&mut s, &owner);
+            trash(&mut s, &[original_id])
+        };
+        assert_eq!((result["trashed"].as_u64(), result["sidecarsLeft"].as_u64()), (Some(1), Some(1)), "{result}");
+        assert!(!exists(&original));
+        assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), "sidecar");
     }
 }
 

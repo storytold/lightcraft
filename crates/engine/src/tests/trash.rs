@@ -82,7 +82,7 @@ use crate::trash::{Bin, BinError, Scratch, TrashHere};
 use crate::trash_job::{FileMarks, TrashPlan};
 
 impl Scratch {
-    fn new(tag: &str) -> Self {
+    pub(super) fn new(tag: &str) -> Self {
         let mut dir = Scratch::claim(tag);
         // On macOS `temp_dir()` can be reached through the `/var` symlink.
         dir.0 = dir.0.canonicalize().unwrap();
@@ -91,13 +91,13 @@ impl Scratch {
         dir
     }
 
-    fn file(&self, rel: &str, contents: &str) -> String {
+    pub(super) fn file(&self, rel: &str, contents: &str) -> String {
         let p = self.0.join("photos").join(rel);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(&p, contents).unwrap();
         p.to_string_lossy().to_string()
     }
-    fn at(&self, rel: &str) -> String {
+    pub(super) fn at(&self, rel: &str) -> String {
         self.0.join("photos").join(rel).to_string_lossy().to_string()
     }
 }
@@ -148,13 +148,13 @@ fn bin(dir: &Scratch) -> Arc<FolderBin> {
     Arc::new(FolderBin { dir: dir.0.join("bin"), ..FolderBin::default() })
 }
 
-fn session(dir: &Scratch) -> Session {
+pub(super) fn session(dir: &Scratch) -> Session {
     let mut s = Session::new();
     s.trash = bin(dir);
     s
 }
 
-fn add(s: &mut Session, path: &str) -> u64 {
+pub(super) fn add(s: &mut Session, path: &str) -> u64 {
     let id = s.catalog.alloc_photo_id();
     let name = Path::new(path).file_name().unwrap().to_string_lossy().to_string();
     let p = Photo::new(id, Source::File { path: path.into() }, &name, "JPEG", 60, 40, "2026-01-01T10:00:00");
@@ -162,22 +162,22 @@ fn add(s: &mut Session, path: &str) -> u64 {
     id.0
 }
 
-fn exists(path: &str) -> bool {
+pub(super) fn exists(path: &str) -> bool {
     Path::new(path).exists()
 }
 
-fn in_bin(dir: &Scratch) -> Vec<String> {
+pub(super) fn in_bin(dir: &Scratch) -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(dir.0.join("bin")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
     v.sort();
     v
 }
 
-fn has(s: &Session, id: u64) -> bool {
+pub(super) fn has(s: &Session, id: u64) -> bool {
     s.catalog.photo(PhotoId(id)).is_some()
 }
 
 /// (Photo commands want a selection to be enabled, whatever `ids` says.)
-fn run(s: &mut Session, command: &str, ids: &[u64], more: Value) -> crate::Result<Value> {
+pub(super) fn run(s: &mut Session, command: &str, ids: &[u64], more: Value) -> crate::Result<Value> {
     select(s, ids);
     let mut params = json!({"ids": ids});
     if let (Some(p), Some(m)) = (params.as_object_mut(), more.as_object()) {
@@ -190,7 +190,7 @@ fn try_trash(s: &mut Session, ids: &[u64]) -> crate::Result<Value> {
     job(s, ids, &[], &RealFs)
 }
 
-fn trash(s: &mut Session, ids: &[u64]) -> Value {
+pub(super) fn trash(s: &mut Session, ids: &[u64]) -> Value {
     try_trash(s, ids).unwrap()
 }
 
