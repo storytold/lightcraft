@@ -28,6 +28,9 @@ const REPLACEMENT_PENDING: &str = "replacement-pending:";
 // it with the lens checks so changing the file invalidates both, even on relink.
 const MERGED: &str = "merged-dng:";
 const SINGLE: &str = "single-dng:";
+// An ordinary lookup found another file than the record describes. This is not a merge
+// flag: it only keeps sweeps from reading that file again to look for one.
+const CHANGED: &str = "changed-dng:";
 
 fn panorama_check(checked: &str) -> (Option<bool>, &str) {
     if let Some(rest) = checked.strip_prefix(MERGED) {
@@ -35,8 +38,14 @@ fn panorama_check(checked: &str) -> (Option<bool>, &str) {
     } else if let Some(rest) = checked.strip_prefix(SINGLE) {
         (Some(false), rest)
     } else {
-        (None, checked)
+        (None, checked.strip_prefix(CHANGED).unwrap_or(checked))
     }
+}
+
+/// What the stamp says about the file itself, ahead of its lookup stamps.
+fn file_mark(checked: &str) -> &str {
+    let (_, stamps) = panorama_check(checked);
+    checked.strip_suffix(stamps).unwrap_or_default()
 }
 
 pub(crate) fn import_check(panorama: Option<bool>) -> String {
@@ -71,8 +80,9 @@ pub(crate) fn without_lens_miss(checked: &str, same_bytes: bool) -> Option<Strin
     if checked.is_empty() {
         return None;
     }
-    let panorama = panorama_check(checked).0.filter(|_| same_bytes);
-    let next = reloaded_check(checked, panorama, true);
+    let mark = if same_bytes { file_mark(checked) } else { "" };
+    let (pending, _) = lens_checks(checked);
+    let next = mark.to_string() + &lens_check_value(pending, "");
     (next != checked).then_some(next)
 }
 
@@ -204,7 +214,7 @@ fn database_profile(p: &Photo) -> bool {
 // Before the merge flag was read a DNG could have acquired even a complete
 // profile. Don't use the current database's coverage as evidence about that file.
 fn unchecked_dng(p: &Photo) -> bool {
-    database_profile(p) && p.format.eq_ignore_ascii_case("dng") && panorama_check(&p.lens_checked).0.is_none()
+    database_profile(p) && p.format.eq_ignore_ascii_case("dng") && file_mark(&p.lens_checked).is_empty()
 }
 
 /// A name match can rule out a second correction without opening the raw. The fit itself depends on the shot.
@@ -395,7 +405,7 @@ impl Plan {
                     .filter_map(|item| {
                         let p = s.catalog.photo(item.id)?;
                         let (_, miss) = lens_checks(&p.lens_checked);
-                        let pending = import_check(panorama_check(&p.lens_checked).0) + &lens_check_value(Some(&checked), miss);
+                        let pending = file_mark(&p.lens_checked).to_string() + &lens_check_value(Some(&checked), miss);
                         (p.lens_checked != pending).then_some(Op::SetLensChecked { id: item.id, checked: pending })
                     })
                     .collect();
@@ -511,8 +521,13 @@ fn apply_with_copies(s: &mut Session, results: Vec<Probed>, copies: &Copies) -> 
             }
             // A negative is evidence too, but never a reason to recompute an
             // ordinary working profile. Don't certify changed files or previews.
-            if (item.verify_panorama || info.panorama.is_some()) && (!fresh || info.sparse_header || !matches_probe(p, &info)) {
+            // Any other read takes the ordinary path, which records no merge flag for them.
+            if (item.verify_panorama || merged) && !certifies(p, &info, fresh) {
                 family_complete &= !in_scope;
+                // An ordinary lookup of a replaced file still counts as read, or every open reads it again.
+                if !item.verify_panorama && in_scope && fresh && !info.sparse_header && !same_file(p, &info) {
+                    record_lookup(p, &item, true, fresh, false, &info, &mut ops);
+                }
                 continue;
             }
             if item.verify_panorama && info.panorama.is_none() {
@@ -567,7 +582,7 @@ fn apply_with_copies(s: &mut Session, results: Vec<Probed>, copies: &Copies) -> 
             if id == item.id {
                 root_miss = Some(missed);
             } else if in_scope {
-                record_lookup(p, &item, missed, fresh, can_apply, info.panorama, &mut ops);
+                record_lookup(p, &item, missed, fresh, can_apply, &info, &mut ops);
             }
         }
         // The root's pending replacement includes any database profiles the read left alone on same-file copies.
@@ -579,7 +594,7 @@ fn apply_with_copies(s: &mut Session, results: Vec<Probed>, copies: &Copies) -> 
                 }
             }
         } else if let Some(missed) = root_miss {
-            record_lookup(root, &item, missed, fresh, family_complete, info.panorama, &mut ops);
+            record_lookup(root, &item, missed, fresh, family_complete, &info, &mut ops);
         }
     }
     if !ops.is_empty() {
@@ -589,6 +604,11 @@ fn apply_with_copies(s: &mut Session, results: Vec<Probed>, copies: &Copies) -> 
         s.media.forget(*id);
     }
     Ok(found)
+}
+
+/// Only a whole read of the file the record describes says whether that record is merged.
+fn certifies(p: &Photo, info: &ProbeInfo, fresh: bool) -> bool {
+    fresh && !info.sparse_header && matches_probe(p, info)
 }
 
 fn matches_probe(p: &Photo, info: &ProbeInfo) -> bool {
@@ -643,7 +663,7 @@ fn apply_photo_lookup(s: &Session, p: &Photo, info: &ProbeInfo, automatic: bool,
     Some(changed)
 }
 
-fn record_lookup(p: &Photo, item: &Missing, missed: bool, fresh: bool, replacement_complete: bool, panorama: Option<bool>, ops: &mut Vec<Op>) {
+fn record_lookup(p: &Photo, item: &Missing, missed: bool, fresh: bool, replacement_complete: bool, info: &ProbeInfo, ops: &mut Vec<Op>) {
     let (mut pending, _) = lens_checks(&p.lens_checked);
     let matching = pending == Some(item.checked.as_str());
     let settled = fresh && replacement_complete && !(item.complete_only && missed);
@@ -655,7 +675,16 @@ fn record_lookup(p: &Photo, item: &Missing, missed: bool, fresh: bool, replaceme
         pending = None;
     }
     let miss = if fresh && missed { item.checked.as_str() } else { "" };
-    let checked = import_check(panorama.or(panorama_check(&p.lens_checked).0)) + &lens_check_value(pending, miss);
+    let panorama = info.panorama.filter(|_| certifies(p, info, fresh));
+    let replaced = fresh && !info.sparse_header && !same_file(p, info) && p.format.eq_ignore_ascii_case("dng");
+    let mark = if panorama.is_some() {
+        import_check(panorama)
+    } else if replaced && file_mark(&p.lens_checked).is_empty() {
+        CHANGED.to_string()
+    } else {
+        file_mark(&p.lens_checked).to_string()
+    };
+    let checked = mark + &lens_check_value(pending, miss);
     if p.lens_checked != checked {
         ops.push(Op::SetLensChecked { id: p.id, checked });
     }
@@ -799,7 +828,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Look Up Lens Profiles Again",
             [],
             None,
-            "{ids?: [photo ids], all?: bool} — Reads again the files of library raws that have no lens profile but whose lens the lens database knows. Explicit ids can also include raws browsed under Local. Each gets the profile its file gives; the correction is switched on where the photo's settings are still as imported. Without ids or all, photos whose file was already read against this database and gave no profile are skipped. With all, also reads raws whose profile came from the database (it may give another, or none) and raws whose file named no lens at import. The app runs this by itself when the database arrives (with all when its files were replaced) and when Enable Lens Corrections is ticked. Not an undo step. → {checked, found: [ids], database: bool}",
+            "{ids?: [photo ids], all?: bool} — Reads again the files of library raws that have no lens profile but whose lens the lens database knows. Explicit ids can also include raws browsed under Local. Each gets the profile its file gives; the correction is switched on where the photo's settings are still as imported. Without ids or all, photos whose file was already read against this database and gave no profile are skipped; each DNG with a database profile not yet checked for a panorama merge is read for that too, and a merged one loses the database profile. With all, also reads raws whose profile came from the database (it may give another, or none) and raws whose file named no lens at import. The app runs this by itself when the database arrives (with all when its files were replaced) and when Enable Lens Corrections is ticked. Not an undo step. → {checked, found: [ids], database: bool}",
             always,
             refresh
         ),

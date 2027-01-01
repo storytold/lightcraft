@@ -186,6 +186,34 @@ fn failed_incomplete_or_stale_panorama_reads_leave_the_correction_retryable() {
 }
 
 #[test]
+fn an_ordinary_lookup_of_a_changed_dng_is_remembered_without_a_merge_flag() {
+    use crate::cmd::lens_refresh::{NoProfile, apply, missing, no_profile_reason};
+    use crate::media::ProbeInfo;
+
+    let db = db_with_shading();
+    let warp = lens(-0.01);
+    let both = EmbeddedLens { vignette: Some(Default::default()), ..warp };
+    for (before, merged) in [(Some(warp), false), (Some(warp), true), (None, false), (None, true)] {
+        let mut s = Session::new();
+        let mut p = with_lens(raw(1, "50mm F1.8", false), before, before.is_some());
+        p.format = "DNG".into();
+        p.content_hash = Some("aaaa".into());
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        let listed = missing(&s.catalog, &db, None, false);
+        assert_eq!(listed.len(), 1);
+        let changed =
+            ProbeInfo { content_hash: Some("bbbb".into()), panorama: Some(merged), embedded_lens: (!merged).then_some(both), ..Default::default() };
+        apply(&mut s, listed.into_iter().map(|m| (m, Ok(changed.clone()))).collect()).unwrap();
+        // A working profile stays; a photo without one takes what a single frame gives.
+        assert_eq!(lens_of(&s, PhotoId(1)), before.or((!merged).then_some(both)));
+        assert!(missing(&s.catalog, &db, None, false).is_empty(), "the next sweep doesn't read the file again");
+        let p = s.catalog.photo(PhotoId(1)).unwrap();
+        assert!(!p.lens_checked.is_empty());
+        assert_ne!(no_profile_reason(p), Some(NoProfile::MergedPanorama), "another file's flag says nothing about this record");
+    }
+}
+
+#[test]
 fn a_late_metadata_update_drops_the_miss_but_keeps_the_verified_panorama() {
     use crate::cmd::convert::superseded_read_ops;
     use crate::media::ProbeInfo;

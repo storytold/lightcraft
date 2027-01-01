@@ -481,7 +481,8 @@ pub struct Photo {
     /// An ordinary sweep skips a matching stamp (#3767). A pending replacement marker requests a retry
     /// even for a complete database profile. A pending replacement and a miss from another database
     /// can coexist. A DNG can also carry the result of checking its merge flag, independent
-    /// of the database version. Empty in older catalogs or when none of these applies.
+    /// of the database version, or a mark that a lookup found its file changed, which leaves
+    /// the flag unknown. Empty in older catalogs or when none of these applies.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub lens_checked: String,
     /// An Apple ProRAW carrying its camera's local tone mapping (DNG `ProfileGainTableMap`): new
