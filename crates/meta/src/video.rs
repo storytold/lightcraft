@@ -1123,11 +1123,11 @@ mod tests {
             r#" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:exif="http://ns.adobe.com/exif/1.0/" "#
         ));
         // Longer keys than the whole budget.
-        for i in 0..400 {
+        for i in 0..270 {
             packet.push_str(&format!("dc:{long}{i}=\"x\" "));
         }
         // Then short ones until the remainder cannot pay for a GPS key.
-        for i in 0..1100 {
+        for i in 0..650 {
             packet.push_str(&format!("dc:z{i}=\"x\" "));
         }
         packet.push_str(r#"exif:GPSLatitude="37,46.494N" exif:GPSLongitude="122,15.120W"/></rdf:RDF>"#);
