@@ -2396,3 +2396,131 @@ fn case_insensitive_volume_preserves_xmp_titlecase_and_recased_extension() {
         assert_eq!(fs.listing(), before, "undo removes the copied .{xmp_ext} once without alias error");
     }
 }
+
+/// Issue #7550 follow-up: on a case-sensitive volume, `a.jpg` and `a.JPG` can be two distinct
+/// photos; moving `a.jpg` must not take `a.JPG`'s exact-name sidecar (`a.JPG.xmp` / `.Xmp` /
+/// `.XMP`). On a case-insensitive volume, `a.JPG` resolves to `a.jpg` itself (`same_file`), so
+/// `a.JPG.xmp` still moves with `a.jpg`.
+#[test]
+fn case_sensitive_move_does_not_take_another_photos_exact_sidecar() {
+    // 1. Distinct `a.jpg` and `a.JPG` in one folder: moving `a.jpg` moves only `a.jpg.xmp` and
+    //    leaves `a.JPG`'s sidecars (`.xmp`, `.Xmp`, `.XMP`) untouched beside `a.JPG`.
+    let fs = FakeFs::new(
+        false,
+        &[
+            ("/p/a.jpg", "lower-photo"),
+            ("/p/a.JPG", "upper-photo"),
+            ("/p/a.jpg.xmp", "lower-edits"),
+            ("/p/a.JPG.xmp", "upper-edits"),
+            ("/p/a.JPG.Xmp", "upper-title"),
+            ("/p/a.JPG.XMP", "upper-upper"),
+        ],
+    );
+    move_all_guarded(
+        &fs,
+        &[("/p/a.jpg".into(), "/p/b.jpg".into())],
+        &StemShares::new(),
+        &HashMap::new(),
+        &HashSet::new(),
+        OccupiedPackets::Refuse(SidecarNaming::Full),
+    )
+    .unwrap();
+    assert_eq!(
+        fs.listing(),
+        vec![
+            ("/p/a.JPG".into(), "upper-photo".into()),
+            ("/p/a.JPG.XMP".into(), "upper-upper".into()),
+            ("/p/a.JPG.Xmp".into(), "upper-title".into()),
+            ("/p/a.JPG.xmp".into(), "upper-edits".into()),
+            ("/p/b.jpg".into(), "lower-photo".into()),
+            ("/p/b.jpg.xmp".into(), "lower-edits".into()),
+        ]
+    );
+
+    // 2. When `a.jpg` has no sidecar of its own, moving it still leaves `a.JPG.xmp` with `a.JPG`.
+    let fs = FakeFs::new(false, &[("/p/a.jpg", "lower-photo"), ("/p/a.JPG", "upper-photo"), ("/p/a.JPG.xmp", "upper-edits")]);
+    move_file_with(&fs, "/p/a.jpg", "/p/b.jpg").unwrap();
+    assert_eq!(
+        fs.listing(),
+        vec![("/p/a.JPG".into(), "upper-photo".into()), ("/p/a.JPG.xmp".into(), "upper-edits".into()), ("/p/b.jpg".into(), "lower-photo".into()),]
+    );
+
+    // 3. Mixed-case `a.Jpg` beside both `a.jpg` and `a.JPG` moves only `a.Jpg.xmp`.
+    let fs = FakeFs::new(
+        false,
+        &[
+            ("/p/a.Jpg", "mixed-photo"),
+            ("/p/a.jpg", "lower-photo"),
+            ("/p/a.JPG", "upper-photo"),
+            ("/p/a.Jpg.xmp", "mixed-edits"),
+            ("/p/a.jpg.xmp", "lower-edits"),
+            ("/p/a.JPG.xmp", "upper-edits"),
+        ],
+    );
+    move_file_with(&fs, "/p/a.Jpg", "/p/b.Jpg").unwrap();
+    assert_eq!(
+        fs.listing(),
+        vec![
+            ("/p/a.JPG".into(), "upper-photo".into()),
+            ("/p/a.JPG.xmp".into(), "upper-edits".into()),
+            ("/p/a.jpg".into(), "lower-photo".into()),
+            ("/p/a.jpg.xmp".into(), "lower-edits".into()),
+            ("/p/b.Jpg".into(), "mixed-photo".into()),
+            ("/p/b.Jpg.xmp".into(), "mixed-edits".into()),
+        ]
+    );
+
+    // 4. Moving both `a.jpg` and `a.JPG` in one batch keeps each photo paired with its own sidecar
+    //    even when `a.jpg` runs first and has no sidecar of its own.
+    let fs = FakeFs::new(false, &[("/src/a.jpg", "lower-photo"), ("/src/a.JPG", "upper-photo"), ("/src/a.JPG.xmp", "upper-edits")]);
+    move_all_guarded(
+        &fs,
+        &[("/src/a.jpg".into(), "/dst/a.jpg".into()), ("/src/a.JPG".into(), "/dst/a.JPG".into())],
+        &StemShares::new(),
+        &HashMap::new(),
+        &HashSet::new(),
+        OccupiedPackets::Refuse(SidecarNaming::Full),
+    )
+    .unwrap();
+    assert_eq!(
+        fs.listing(),
+        vec![
+            ("/dst/a.JPG".into(), "upper-photo".into()),
+            ("/dst/a.JPG.xmp".into(), "upper-edits".into()),
+            ("/dst/a.jpg".into(), "lower-photo".into()),
+        ]
+    );
+
+    // 5. Full Session rename consumer (both photos catalogued) + `chain_share` full-packet check:
+    //    renaming `a.jpg` leaves `a.JPG.xmp` with `a.JPG`, and `chain_share` does not treat
+    //    `end.JPG.xmp` as a full sidecar belonging to `end.jpg`.
+    let fs = FakeFs::new(
+        false,
+        &[("/p/a.jpg", "lower-photo"), ("/p/a.JPG", "upper-photo"), ("/p/a.jpg.xmp", "lower-edits"), ("/p/a.JPG.xmp", "upper-edits")],
+    );
+    let mut s = Session::new();
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(1, "/p/a.jpg")) }).unwrap();
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(2, "/p/a.JPG")) }).unwrap();
+    let plans = s.plan_rename_with(&fs, &[PhotoId(1)], "renamed", 1);
+    assert_eq!(s.apply_rename_with(&fs, &plans).unwrap(), 1);
+    assert_eq!(
+        fs.listing(),
+        vec![
+            ("/p/a.JPG".into(), "upper-photo".into()),
+            ("/p/a.JPG.xmp".into(), "upper-edits".into()),
+            ("/p/renamed.jpg".into(), "lower-photo".into()),
+            ("/p/renamed.jpg.xmp".into(), "lower-edits".into()),
+        ]
+    );
+    let chain_fs = FakeFs::new(false, &[("/p/end.jpg", "lower-photo"), ("/p/end.JPG", "upper-photo"), ("/p/end.JPG.xmp", "upper-edits")]);
+    assert_eq!(
+        chain_share(&chain_fs, "/p/start.jpg", &[("/p/mid.jpg".into(), StemShare::Promoted), ("/p/end.jpg".into(), StemShare::Owner)]),
+        Some(Some(StemShare::Promoted)),
+        "chain_share must not treat another photo's exact sidecar as a picked-up full packet"
+    );
+
+    // 6. Case-insensitive volume: `a.JPG` is the same file as `a.jpg`, so `a.JPG.xmp` still moves.
+    let fs = FakeFs::new(true, &[("/p/a.jpg", "photo"), ("/p/a.JPG.xmp", "recased-edits")]);
+    move_file_with(&fs, "/p/a.jpg", "/p/b.jpg").unwrap();
+    assert_eq!(fs.listing(), vec![("/p/b.JPG.xmp".into(), "recased-edits".into()), ("/p/b.jpg".into(), "photo".into())]);
+}

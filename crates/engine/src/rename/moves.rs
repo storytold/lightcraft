@@ -122,7 +122,8 @@ pub(crate) fn has_stem_packet(fs: &dyn MoveFs, from: &str) -> bool {
 
 /// The sidecar on disk, keeping its extension's spelling for recovery messages.
 fn packet_path(fs: &dyn MoveFs, path: &str, naming: SidecarNaming) -> Option<PathBuf> {
-    sidecars(path).into_iter().find(|sc| sc.1 == naming && is_present(fs, sc)).map(|(sc, _, _)| sc)
+    let owner = Path::new(path);
+    sidecars(path).into_iter().find(|sc| sc.1 == naming && is_present(fs, sc) && !owned_by_other_photo(fs, owner, sc)).map(|(sc, _, _)| sc)
 }
 
 /// Whether a file other than `path` shares its stem in its folder on `fs` (sidecars aside); `true` when the folder can't
@@ -264,9 +265,20 @@ fn own_sidecars(
         });
     }
     // An extensionless photo has just one pair of names. Keep the stem classification.
-    if Path::new(from).extension().is_none() {
+    let from_path = Path::new(from);
+    if from_path.extension().is_none() {
         all.retain(|(_, naming, _)| *naming == SidecarNaming::Stem);
     }
+    // On a case-sensitive volume, another photo whose extension differs only in case (e.g.
+    // `a.JPG` beside `a.jpg`) owns its exact-name sidecar (`a.JPG.xmp`); on a case-insensitive
+    // volume `same_file` shows both names are the moving photo itself, so its sidecar still moves.
+    all.retain(|sc| {
+        let (_, naming, spelling) = sc;
+        if *naming == SidecarNaming::Full && spelling.photo_ext != PhotoExtCase::Exact {
+            return is_present(fs, sc) && !owned_by_other_photo(fs, from_path, sc);
+        }
+        true
+    });
     let leaves_stem = matches!(share, StemShare::Sibling | StemShare::Promoted | StemShare::UncopiedAlone);
     let stem_paths: Vec<PathBuf> = all.iter().filter(|(_, naming, _)| *naming == SidecarNaming::Stem).map(|(sc, _, _)| sc.clone()).collect();
     all.into_iter().filter(|(sc, naming, _)| !leaves_stem || (*naming != SidecarNaming::Stem && !stem_paths.contains(sc))).collect()
@@ -277,6 +289,17 @@ fn own_sidecars(
 /// or `b.Xmp`, and `a.CR3.xmp` doesn't become `b.cr3.xmp`.
 fn is_present(fs: &dyn MoveFs, (sc, _, spelling): &(PathBuf, SidecarNaming, SidecarSpelling)) -> bool {
     fs.is_file(sc) && (!spelling.is_case_variant() || fs.listed(sc))
+}
+
+/// Whether a recased full-name candidate (such as `a.JPG.xmp` beside `a.jpg`) belongs to another
+/// distinct photo file on disk (`a.JPG`). On a case-insensitive volume `a.JPG` resolves to `from`
+/// itself (`same_file`), so the candidate still belongs to `from`.
+fn owned_by_other_photo(fs: &dyn MoveFs, from: &Path, (sc, naming, spelling): &(PathBuf, SidecarNaming, SidecarSpelling)) -> bool {
+    if *naming != SidecarNaming::Full || spelling.photo_ext == PhotoExtCase::Exact {
+        return false;
+    }
+    let other = sc.with_extension("");
+    fs.is_file(&other) && !fs.same_file(&other, from)
 }
 
 /// Where a move to `to` decided as `share` takes the sidecar named `naming` with `spelling`,
