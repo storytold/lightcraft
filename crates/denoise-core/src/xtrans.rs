@@ -89,7 +89,9 @@ fn shifts(p: &Pattern, search: usize) -> Vec<(isize, isize)> {
 
 /// The noise as `(a, b)`, variance = `a · signal + b`, from the 2 × 2 clusters of green photosites: the mixed difference
 /// of a cluster has no signal where the picture is flat or slopes. The quietest areas at each brightness are the noise.
-/// `None` when the pattern has no such cluster or nothing could be measured.
+/// When too few blocks are fully below 0.9, use blocks with at least half their clusters below the clipping threshold.
+/// Correct each block's variance for the low quantile using its own cluster count. `None` when the pattern has no such
+/// cluster or nothing could be measured.
 pub fn measure_noise(m: &[f32], w: usize, h: usize, p: &Pattern) -> Option<(f32, f32)> {
     const SIDE: usize = 48;
     if w.checked_mul(h) != Some(m.len()) || w < 2 * SIDE || h < 2 * SIDE {
@@ -104,7 +106,7 @@ pub fn measure_noise(m: &[f32], w: usize, h: usize, p: &Pattern) -> Option<(f32,
     }
     let per = quads.len() * (SIDE / PERIOD) * (SIDE / PERIOD);
     let at = |x: usize, y: usize| m.get(y * w + x).copied().unwrap_or(0.0);
-    // the blocks' mean and variance, from their clusters below `limit`, of which at least `least` are left
+    // the blocks' mean and corrected variance, from their clusters below `limit`, of which at least `least` are left
     let measure = |limit: f32, least: usize| -> Vec<(f32, f32)> {
         let row = |by: usize| {
             let quads = &quads;
@@ -123,8 +125,15 @@ pub fn measure_noise(m: &[f32], w: usize, h: usize, p: &Pattern) -> Option<(f32,
                         }
                     }
                 }
-                let (mean, var) = ((sum / (4 * found) as f64) as f32, (sq / (4 * found) as f64) as f32);
-                (found >= least && mean.is_finite() && var.is_finite()).then_some((mean, var))
+                if found < least {
+                    return None;
+                }
+                let mean = (sum / (4 * found) as f64) as f32;
+                // the 5% quantile of the variance of `found` differences of pure noise, over the true variance
+                let count = found as f32;
+                let bias = 1.0 - 1.645 * (2.0 / count).sqrt() + 0.6 / count;
+                let var = (sq / (4 * found) as f64) as f32 / bias;
+                (mean.is_finite() && var.is_finite()).then_some((mean, var))
             })
         };
         (0..(h - 1) / SIDE).into_par_iter().flat_map_iter(row).collect()
@@ -137,10 +146,7 @@ pub fn measure_noise(m: &[f32], w: usize, h: usize, p: &Pattern) -> Option<(f32,
     if blocks.len() < 8 {
         return None;
     }
-    // the 5 % quantile of the variance of `per` differences of pure noise, over the true variance
-    let quantile = 0.05;
-    let bias = 1.0 - 1.645 * (2.0 / per as f32).sqrt() + 0.6 / per as f32;
-    Some(crate::builtin::fit_quiet_blocks(blocks, quantile, bias))
+    Some(crate::builtin::fit_quiet_blocks(blocks, 0.05, 1.0))
 }
 
 /// Clean a whole mosaic (black = 0, white = 1) with noise of variance `a · signal + b`.
@@ -662,6 +668,20 @@ mod tests {
                 assert!((mean(&out) / mean(&clean) - 1.0).abs() < 0.03, "colour {colour}, half {half}");
             }
         }
+    }
+
+    #[test]
+    fn the_noise_quantile_accounts_for_clusters_lost_to_clipping() {
+        // Above the first pass's cutoff, with the same mixed difference in every green quad.
+        let mut bright: Vec<f32> = (0..SIDE * SIDE).map(|i| if (i / SIDE + i % SIDE).is_multiple_of(2) { 0.9375 } else { 0.9296875 }).collect();
+        let (_, full) = measure_noise(&bright, SIDE, SIDE, &PATTERN).unwrap();
+        for row in bright.as_chunks_mut::<SIDE>().0 {
+            for block in row.as_chunks_mut::<48>().0 {
+                block[24..].fill(1.0);
+            }
+        }
+        let (_, half) = measure_noise(&bright, SIDE, SIDE, &PATTERN).unwrap();
+        assert!(half > full, "a lower quantile needs a larger correction with half the clusters: {half} vs {full}");
     }
 
     #[test]

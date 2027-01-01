@@ -60,10 +60,10 @@ pub fn load_vec_pair(
 }
 
 /// The denoised camera RGB of `raw` from its cached product, as the plain development would have it: the default
-/// crop, and `factor` × `factor` blocks averaged into one pixel when the plain one was binned. Unbinned twins are
-/// already RGB (cell-protected by the product), so highlight reconstruction on them is value-based; binned twins
-/// still share the block clip mask with the plain development. `None` when the product is missing, damaged, made
-/// from something else or not the size of this raw's active area.
+/// crop, and `factor` × `factor` blocks averaged into one pixel when the plain one was binned. Highlight reconstruction
+/// is value-based for unbinned Bayer twins, whose product may protect clipped cells. Unbinned X-Trans twins and
+/// binned twins share the clip mask of the plain development. `None` when the product is missing, damaged, made from
+/// something else or not the size of this raw's active area.
 fn denoised_camera_rgb(raw: &lightcraft_raw::RawImage, spec: &DenoiseSpec, factor: usize) -> Option<Rgb32f> {
     use lightcraft_denoise::product::{self, Window};
     let a = raw.active_area;
@@ -273,7 +273,8 @@ fn load_bytes_now(
         // fitted to `max_edge` and upright (the same for the plain and the denoised picture)
         // Unbinned denoised Bayer twins are already RGB (the product's cell-protected representation). The
         // ordinary demosaic's sensor mask does not describe them; applying it would put Bayer-pattern
-        // colour into a uniform protected cell. Binned twins keep the existing block mask.
+        // colour into a uniform protected cell. Unbinned X-Trans twins use the sensor mask, and binned twins use
+        // the block mask of the plain development.
         let finish = |mut img: Rgb32f, use_mask: bool| {
             let mut stages = vec![("develop", t0.elapsed())];
             stages.push(("transform", t0.elapsed()));

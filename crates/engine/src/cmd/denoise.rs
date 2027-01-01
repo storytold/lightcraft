@@ -720,7 +720,7 @@ fn xtrans_body(make: &str, camera: &str) -> bool {
     fuji && !other && ["X-", "X100", "X70", "X20", "X30", "XQ1", "XQ2"].iter().any(|m| model.starts_with(m))
 }
 
-/// A per-photo switch, independent of the selection and Auto Sync. Turning on starts at 50%, or 70% on X-Trans bodies.
+/// A per-photo switch, independent of the selection and Auto Sync. On first use, Amount defaults to 50%, or 70% on Fujifilm X-Trans bodies.
 fn toggle(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "denoise.toggle";
     let id = target_photo(s, p, C)?;

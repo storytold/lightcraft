@@ -1824,22 +1824,25 @@ fn an_x_trans_photo_is_denoised_by_the_built_in_denoiser() {
     let _ = std::fs::remove_dir_all(&x.dir);
 }
 
-/// The green spread of an export made with denoise off and on, without the queue having seen the photo.
+/// Compare brightness and return the green spreads for exports made with denoise off and on, before the queue sees the photo.
 fn exported_spreads(tag: &str, dng: Vec<u8>) -> (f64, f64) {
     let mut x = setup_with(tag, false, dng);
     let id = photo(&x.s);
     let o = ExportOptions::from_json(&json!({"format": "png", "bitDepth": 16, "width": 240, "height": 240}));
-    let spread = |s: &mut Session| {
+    let stats = |s: &mut Session| {
         let bytes = export_photo(s, id, &o, 1).unwrap().bytes;
         let picture = lightcraft_codecs::decode(&bytes, lightcraft_codecs::DecodeOptions::fit(240, 240)).unwrap().to_working();
-        let v: Vec<f64> = picture.data.iter().map(|p| f64::from(p[1])).collect();
-        let mean = v.iter().sum::<f64>() / v.len() as f64;
-        (v.iter().map(|a| (a - mean).powi(2)).sum::<f64>() / v.len() as f64).sqrt()
+        let count = picture.data.len() as f64;
+        let means: [f64; 3] = std::array::from_fn(|c| picture.data.iter().map(|p| f64::from(p[c])).sum::<f64>() / count);
+        let spread = (picture.data.iter().map(|p| (f64::from(p[1]) - means[1]).powi(2)).sum::<f64>() / count).sqrt();
+        (means, spread)
     };
-    let plain = spread(&mut x.s);
+    let (plain_mean, plain) = stats(&mut x.s);
     x.s.execute("denoise.toggle", &json!({"id": id.0, "enabled": true})).unwrap();
     set_amount(&mut x.s, 100.0);
-    let clean = spread(&mut x.s);
+    let (clean_mean, clean) = stats(&mut x.s);
+    // The GPU may become ready between exports. Allow the same brightness difference as the CPU fallback test.
+    assert!(plain_mean.into_iter().zip(clean_mean).all(|(a, b)| (a - b).abs() < 0.01), "{tag}: brightness {plain_mean:?} then {clean_mean:?}");
     let _ = std::fs::remove_dir_all(&x.dir);
     (plain, clean)
 }

@@ -7,8 +7,9 @@ model-specific values to the model's documented input and output; the example is
 not a compatibility converter for arbitrary ONNX models.
 
 Edit ▸ Detail ▸ **AI Denoise** is a per-photo switch above **Amount** (0–100).
-Turning it on starts at 50, or preserves an already positive Amount. Turning it off
-preserves Amount and mixes none of the cleaned picture. It affects only the requesting
+On first use, Amount defaults to 50, or 70 on a Fujifilm X-Trans body, unless the
+photo already has a positive Amount. Later toggles preserve Amount, including zero.
+When off, the switch mixes none of the cleaned picture. It affects only the requesting
 photo, independently of Auto Sync, and is undoable. Manual luminance and colour noise
 reduction remain separate controls.
 
@@ -85,13 +86,13 @@ need a graphics card and record a skip without one.
 
 The built-in denoiser also cleans X-Trans raws (`crates/denoise-core/src/xtrans.rs`). It works on the mosaic, before the
 demosaic, because a demosaic spreads each photosite's noise into its neighbours and leaves a coarse mottle that is hard to
-remove afterwards. Blocks of the mosaic are only compared at shifts that keep the 6 × 6 pattern (multiples of 3 along both
-axes), so a red photosite always meets a red one; this is the published cross-colour form of BM3D (Danielyan and others,
-2009). The steps are: the variance-stabilising transform, each colour's local mean brought to green's, a hard-threshold pass
+remove afterwards. Blocks of the mosaic are compared on a grid of 3, only at shifts where the 6 × 6 pattern repeats.
+A red photosite always meets a red one, as in the published cross-colour form of BM3D (Danielyan and others, 2009).
+The steps are the variance-stabilising transform, each colour's local mean brought to green's, a hard-threshold pass
 and a Wiener pass, then the colour that stands out beyond chance in what was removed is put back. Single photosites far
 outside every near one of their colour are brought back to them first, and clipped photosites are left alone. The cleaned
-mosaic is then demosaiced like the plain picture, and the result is cached and mixed in by the Amount as for Bayer. The first
-time it is switched on for a Fujifilm X-Trans body the Amount starts at 70 instead of 50. It runs on the processor only. An
+mosaic is then demosaiced like the plain picture, and the result is cached and mixed in by the Amount as for Bayer. The
+default Amount on first use for a Fujifilm X-Trans body is 70 instead of 50. It runs on the processor only. An
 installed Bayer model is not used on these files: the panel says to choose the built-in denoiser.
 
 To measure a change: `cargo run --release -p lightcraft-engine --example xtrans_denoise_bench -- FILES` adds known noise to
