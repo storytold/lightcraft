@@ -36,7 +36,7 @@
 //! standard XMP APP1 in a bounded header (see `read_jpeg_xmp`). Only a raw's embedded packet gives develop settings:
 //! a rendered file's are already in its pixels and are dropped.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -46,6 +46,8 @@ use lightcraft_develop::DevelopSettings;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::rename::sidecar::PacketVersion;
+use crate::rename::{MoveFs, RealFs};
 use crate::{EngineError, Result, Session};
 
 mod mask_curves;
@@ -1584,23 +1586,18 @@ pub struct SidecarSaved {
 /// replaced ([`ProfileAtSave`]).
 fn sidecar_contents(
     path: &Path,
+    bytes: &[u8],
     fresh: String,
     stamp: &str,
     gps_owned: bool,
     captured_owned: bool,
     profile: &ProfileAtSave,
 ) -> std::io::Result<(String, bool, Option<PathBuf>)> {
-    let bytes = match crate::read_file::read_regular(path, SIDECAR_READ_MAX) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((fresh, false, None)),
-        // can't see what is there: never overwrite it blindly
-        Err(e) => return Err(e),
-    };
     if bytes.iter().all(u8::is_ascii_whitespace) {
         return Ok((fresh, false, None));
     }
     let mut owned = owned_properties(&fresh, gps_owned, captured_owned);
-    let text = std::str::from_utf8(&bytes);
+    let text = std::str::from_utf8(bytes);
     if !profile.known || text.is_ok_and(|old| !look_reference_replaced(old, &fresh, profile)) {
         owned.retain(|p| !DEVELOP_OWNED.contains(p));
     }
@@ -2172,6 +2169,20 @@ pub(crate) fn lookups_in(
         .collect()
 }
 
+/// Tracks packets written for copy families whose ownership changed in this session.
+#[derive(Default)]
+pub(crate) struct CopySidecars {
+    written: HashMap<String, HashMap<PathBuf, (PhotoId, PacketVersion)>>,
+    pending: BTreeMap<PhotoId, String>,
+}
+
+/// A photo assuming or relinquishing XMP ownership of its family's file.
+pub(crate) struct CopySidecarChange {
+    from: PhotoId,
+    to: PhotoId,
+    path: String,
+}
+
 impl Session {
     /// The sidecar naming for photo `id`: the library's, except under Stem naming when another
     /// catalogued file shares the stem (`IMG_0001.CR3` + `IMG_0001.JPG`) and owns the stem
@@ -2210,19 +2221,47 @@ impl Session {
     }
 
     pub(crate) fn save_sidecar_with(&mut self, id: PhotoId, owners: &StemOwners) -> Result<SidecarSaved> {
+        let refreshed = if self.copy_sidecars.pending.contains_key(&id) {
+            self.refuse_while_trashing("XMP ownership handoff")?;
+            self.persist_and_flush()?;
+            Some(StemOwners::among(&self.catalog, &[id]))
+        } else {
+            None
+        };
+        let (preferred, candidates) = self.sidecar_write_paths(id, refreshed.as_ref().unwrap_or(owners))?;
+        // A separated packet is still the photo's metadata. Repair it before a fresh write
+        // occupies its destination; a failure preserves the queue and both existing packets.
+        self.repair_sidecars_for_paths(&candidates, &RealFs)
+            .map_err(|e| EngineError::Other(format!("{}: unfinished XMP repair: {e}", preferred.display())))?;
+        // Keep an existing packet's spelling/style so foreign properties survive this save and
+        // subsequent Undo/Redo writes. Shared stems owned by another photo were excluded above.
+        // On a case-insensitive volume `a.xmp` also answers for `a.XMP`: the spelling the folder
+        // lists comes first, so the atomic write doesn't rename the packet.
+        let existing: Vec<PathBuf> = candidates.into_iter().filter(|path| path.is_file()).collect();
+        let listed = existing.iter().find(|path| RealFs.listed(path)).cloned();
+        let path = listed.or_else(|| existing.into_iter().next()).unwrap_or(preferred);
+        let err = |e: std::io::Error| EngineError::Other(format!("{}: {e}", path.display()));
+        let bytes = match crate::read_file::read_regular(&path, SIDECAR_READ_MAX) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(err(e)),
+        };
+        self.write_sidecar_packet(id, path, &bytes, None)
+    }
+
+    fn sidecar_write_paths(&self, id: PhotoId, owners: &StemOwners) -> Result<(PathBuf, Vec<PathBuf>)> {
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
         if p.copy_of.is_some() {
             return Err(EngineError::Other(format!("{} is a virtual copy: its settings live only in the library", p.file_name)));
         }
         let orig = file_path(p).ok_or_else(|| EngineError::Other(format!("{} is not a file on disk", p.file_name)))?;
-        // A relative path would be taken from the working directory.
         if Path::new(orig).is_relative() || !Path::new(orig).is_file() {
             return Err(EngineError::Other(format!("{}: the original {orig} is missing; no XMP sidecar is written", p.file_name)));
         }
         let naming = owners.naming(p, self.xmp.naming);
         let preferred = sidecar_path(orig, naming);
         let other = if naming == SidecarNaming::Stem { SidecarNaming::Full } else { SidecarNaming::Stem };
-        let candidates: Vec<PathBuf> = [naming, other]
+        let candidates = [naming, other]
             .into_iter()
             .filter(|n| *n != SidecarNaming::Stem || owners.naming(p, SidecarNaming::Stem) == SidecarNaming::Stem)
             .flat_map(|n| {
@@ -2230,34 +2269,122 @@ impl Session {
                 [path.clone(), path.with_extension("XMP")]
             })
             .collect();
-        // A separated packet is still the photo's metadata. Repair it before a fresh write
-        // occupies its destination; a failure preserves the queue and both existing packets.
-        self.repair_sidecars_for_paths(&candidates, &crate::rename::RealFs)
-            .map_err(|e| EngineError::Other(format!("{}: unfinished XMP repair: {e}", preferred.display())))?;
-        // Keep an existing packet's spelling/style so foreign properties survive this save and
-        // subsequent Undo/Redo writes. Shared stems owned by another photo were excluded above.
-        // On a case-insensitive volume `a.xmp` also answers for `a.XMP`: the spelling the folder
-        // lists comes first, so the atomic write doesn't rename the packet.
-        use crate::rename::MoveFs;
-        let existing: Vec<PathBuf> = candidates.into_iter().filter(|path| path.is_file()).collect();
-        let listed = existing.iter().find(|path| crate::rename::RealFs.listed(path)).cloned();
-        let path = listed.or_else(|| existing.into_iter().next()).unwrap_or(preferred);
-        self.validate_sidecar_packets_for_paths(std::slice::from_ref(&path), &crate::rename::RealFs)?;
+        Ok((preferred, candidates))
+    }
+
+    fn write_sidecar_packet(&mut self, id: PhotoId, path: PathBuf, bytes: &[u8], handoff: Option<(PhotoId, PacketVersion)>) -> Result<SidecarSaved> {
+        self.validate_sidecar_packets_for_paths(std::slice::from_ref(&path), &RealFs)?;
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
         let err = |e: std::io::Error| EngineError::Other(format!("{}: {e}", path.display()));
-        let (gps_owned, captured_owned) = (self.gps_edited.contains(&id), self.captured_edited.contains(&id));
+        let gps_owned = self.gps_edited.contains(&id) || handoff.is_some_and(|(from, _)| self.gps_edited.contains(&from));
+        let captured_owned = self.captured_edited.contains(&id) || handoff.is_some_and(|(from, _)| self.captured_edited.contains(&from));
         let read = p.sidecar_read_profile.is_some();
         let profile =
             ProfileAtSave { known: self.profile_reference_known(&p.develop), at_read: p.sidecar_read_profile.as_deref(), luts: &self.lut_profiles };
         let (data, merged, backup) =
-            sidecar_contents(&path, self.sidecar_packet_of(p), &(self.clock)(), gps_owned, captured_owned, &profile).map_err(err)?;
-        write_atomic(&path, data.as_bytes()).map_err(err)?;
+            sidecar_contents(&path, bytes, self.sidecar_packet_of(p), &(self.clock)(), gps_owned, captured_owned, &profile).map_err(err)?;
+        if let Some((_, version)) = handoff {
+            let mut unchanged = || crate::read_file::read_regular(&path, SIDECAR_READ_MAX).is_ok_and(|bytes| PacketVersion::of(&bytes) == version);
+            if !unchanged() {
+                return Err(EngineError::Other(format!("{} changed during the XMP handoff", path.display())));
+            }
+            lightcraft_catalog::safe_file::write_atomic_if_unchanged(&path, data.as_bytes(), &mut unchanged).map_err(err)?;
+        } else {
+            write_atomic(&path, data.as_bytes()).map_err(err)?;
+        }
+        if let Some(written) = file_path(p).and_then(|path| self.copy_sidecars.written.get_mut(path)) {
+            written.insert(path.clone(), (id, PacketVersion::of(data.as_bytes())));
+        }
         self.note_sidecar_write(&path, data.as_bytes());
-        // our develop settings now stand beside the reference: from here on they say which profile it stood beside
+        // Our develop settings now stand beside the reference.
         if read && let Err(e) = self.apply_system(Op::SetSidecarReadProfile { id, profile: None }) {
             log::warn!("{}: the profile read with its sidecar stays recorded: {e}", path.display());
         }
         Ok(SidecarSaved { path, merged, backup })
+    }
+
+    pub(crate) fn copy_sidecar_change(&self, id: PhotoId, copy_of: Option<PhotoId>) -> Option<CopySidecarChange> {
+        let photo = self.catalog.photo(id)?;
+        let path = file_path(photo)?;
+        let (from, to) = match (photo.copy_of, copy_of) {
+            (Some(from), None) if self.catalog.photo(from).and_then(|p| file_path(p)) == Some(path) => (from, id),
+            (None, Some(to)) => (id, to),
+            _ => return None,
+        };
+        Some(CopySidecarChange { from, to, path: path.to_owned() })
+    }
+
+    pub(crate) fn queue_copy_sidecar_handoffs(&mut self, changes: Vec<CopySidecarChange>) {
+        for CopySidecarChange { from, to, path } in changes {
+            if self.catalog.photo(from).is_none_or(|p| p.copy_of == Some(to)) && self.is_copy_sidecar_owner(to, &path) {
+                self.copy_sidecars.pending.remove(&from);
+                self.copy_sidecars.written.entry(path.clone()).or_default();
+                self.copy_sidecars.pending.insert(to, path);
+            }
+        }
+    }
+
+    fn is_copy_sidecar_owner(&self, id: PhotoId, path: &str) -> bool {
+        self.catalog.photo(id).is_some_and(|p| p.copy_of.is_none() && file_path(p) == Some(path))
+    }
+
+    fn has_copy_sidecar_to_reconcile(&self, id: PhotoId, path: &str) -> bool {
+        self.copy_sidecars.written.get(path).is_some_and(|packets| packets.values().any(|(from, _)| *from != id))
+    }
+
+    /// Publish an automatic handoff only after the new catalog owner is durable. Failed reads
+    /// and writes stay pending, and a retry checks the current owner and exact packet again.
+    pub(crate) fn finish_copy_sidecars(&mut self) -> usize {
+        if self.copy_sidecars.pending.is_empty()
+            || self.trash_busy()
+            || (self.library.is_some() && !self.pending_log.is_empty())
+            || self.flush_log().is_err()
+        {
+            return 0;
+        }
+        let mut written = 0;
+        for (id, path) in std::mem::take(&mut self.copy_sidecars.pending) {
+            if !self.xmp.auto_write || !self.is_copy_sidecar_owner(id, &path) || !self.has_copy_sidecar_to_reconcile(id, &path) {
+                continue;
+            }
+            if self.interaction.as_ref().is_some_and(|drag| drag.photo == id) {
+                self.copy_sidecars.pending.insert(id, path);
+                continue;
+            }
+            match self.reconcile_copy_sidecars(id, &path) {
+                Ok(count) => written += count,
+                Err(e) => {
+                    log::warn!("XMP ownership handoff: {e}");
+                    self.copy_sidecars.pending.insert(id, path);
+                }
+            }
+        }
+        written
+    }
+
+    fn reconcile_copy_sidecars(&mut self, id: PhotoId, original: &str) -> Result<usize> {
+        let Some(packets) = self.copy_sidecars.written.get(original) else { return Ok(0) };
+        let (_, candidates) = self.sidecar_write_paths(id, &StemOwners::among(&self.catalog, &[id]))?;
+        let handoffs: Vec<_> = candidates
+            .into_iter()
+            .filter_map(|path| {
+                let handoff = packets.get(&path).copied().filter(|(from, _)| *from != id)?;
+                Some((path, handoff))
+            })
+            .collect();
+        let mut written = 0;
+        for (path, handoff) in handoffs {
+            let bytes = match crate::read_file::read_regular(&path, SIDECAR_READ_MAX) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(EngineError::Other(format!("{}: {e}", path.display()))),
+            };
+            if PacketVersion::of(&bytes) == handoff.1 {
+                self.write_sidecar_packet(id, path, &bytes, Some(handoff))?;
+                written += 1;
+            }
+        }
+        Ok(written)
     }
 
     /// Whether a sidecar save of settings `d` knows what to say of the profile reference (`crs:Look`) beside them: their
@@ -2345,6 +2472,16 @@ impl Session {
         info: Option<&crate::media::ProbeInfo>,
         parsed: impl FnOnce(&Photo, bool) -> Result<SidecarData>,
     ) -> Result<(Op, Vec<crate::import::ImportWarning>, Option<Value>)> {
+        if self
+            .copy_sidecars
+            .pending
+            .get(&id)
+            .is_some_and(|path| self.is_copy_sidecar_owner(id, path) && self.has_copy_sidecar_to_reconcile(id, path))
+        {
+            return Err(EngineError::Other(
+                "XMP is waiting for the virtual-copy ownership change to be saved. Try reading it again after saving.".into(),
+            ));
+        }
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
         let mut content = Vec::new();
         if let Some(info) = info.filter(|info| content_changed(p, info)) {
@@ -2436,6 +2573,10 @@ impl Session {
         }
         let owners = StemOwners::among(&self.catalog, &ids);
         for id in ids {
+            if self.copy_sidecars.pending.contains_key(&id) {
+                self.unsaved_sidecars.insert(id);
+                continue;
+            }
             if self.catalog.photo(id).is_some_and(|p| file_path(p).is_some() && p.copy_of.is_none()) {
                 match self.save_sidecar_with(id, &owners) {
                     Ok(_) => {
@@ -2454,13 +2595,14 @@ impl Session {
 
     /// How many photos have an automatic sidecar write waiting (it failed: the folder offline, read-only or full).
     pub fn unsaved_sidecars(&self) -> usize {
-        self.unsaved_sidecars.len()
+        self.unsaved_sidecars.len() + self.copy_sidecars.pending.keys().filter(|id| !self.unsaved_sidecars.contains(id)).count()
     }
 
     /// Write the waiting sidecars whose originals are reachable again (the availability cache answers without
     /// touching the disk for the others); photos that are gone, or with auto-write off, are dropped from the wait.
     /// Returns how many were written.
     pub fn retry_unsaved_sidecars(&mut self) -> usize {
+        let mut written = self.finish_copy_sidecars();
         if !self.xmp.auto_write {
             self.unsaved_sidecars.clear();
             return 0;
@@ -2469,7 +2611,7 @@ impl Session {
         for id in self.unsaved_sidecars.clone() {
             // A retry reads the current settings too. Leave a live preview
             // queued until it has been committed or cancelled.
-            if self.interaction.as_ref().is_some_and(|drag| drag.photo == id) {
+            if self.interaction.as_ref().is_some_and(|drag| drag.photo == id) || self.copy_sidecars.pending.contains_key(&id) {
                 continue;
             }
             match self.catalog.photo(id).filter(|p| p.copy_of.is_none()).and_then(|p| file_path(p).map(str::to_owned)) {
@@ -2481,10 +2623,9 @@ impl Session {
             }
         }
         if ready.is_empty() {
-            return 0;
+            return written;
         }
         let owners = StemOwners::among(&self.catalog, &ready);
-        let mut written = 0;
         for id in ready {
             match self.save_sidecar_with(id, &owners) {
                 Ok(_) => {
@@ -2942,8 +3083,16 @@ mod tests {
         std::fs::write(&path, &old).unwrap();
         let fresh = lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata { rating: Some(3), ..Default::default() }, &[("settings", "{}")]);
         assert!(
-            super::sidecar_contents(&path, fresh, "t", false, false, &super::ProfileAtSave { known: true, at_read: Some("lc.color"), luts: &[] })
-                .is_err()
+            super::sidecar_contents(
+                &path,
+                &std::fs::read(&path).unwrap(),
+                fresh,
+                "t",
+                false,
+                false,
+                &super::ProfileAtSave { known: true, at_read: Some("lc.color"), luts: &[] }
+            )
+            .is_err()
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no backup was made");
@@ -2961,6 +3110,7 @@ mod tests {
         let fresh = lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata { rating: Some(3), ..Default::default() }, &[("settings", "{}")]);
         let (data, merged, backup) = super::sidecar_contents(
             &path,
+            &std::fs::read(&path).unwrap(),
             fresh.clone(),
             "t",
             false,
@@ -2988,8 +3138,16 @@ mod tests {
         std::fs::write(&path, &old).unwrap();
         let fresh = lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata { rating: Some(3), ..Default::default() }, &[("settings", "{}")]);
         assert!(
-            super::sidecar_contents(&path, fresh, "t", false, false, &super::ProfileAtSave { known: true, at_read: Some("lc.color"), luts: &[] })
-                .is_err()
+            super::sidecar_contents(
+                &path,
+                &std::fs::read(&path).unwrap(),
+                fresh,
+                "t",
+                false,
+                false,
+                &super::ProfileAtSave { known: true, at_read: Some("lc.color"), luts: &[] }
+            )
+            .is_err()
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no backup was made");

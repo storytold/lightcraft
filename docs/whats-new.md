@@ -73,8 +73,12 @@
   of the creation removes the folder and its row, Redo brings both back. Renaming or moving the folder in
   LightCraft takes the row along. A folder you rename or delete outside LightCraft keeps its row, empty, like a folder
   whose photos are missing.
-  The catalog format is now version 41 (`FolderRecord.made`). Once this version has opened a library, older versions
-  refuse it, as with every format change.
+  Since catalog format 41, `FolderRecord.made` records which folders LightCraft created.
+
+### Virtual copies survive permanent deletion of their original
+- The oldest surviving virtual copy becomes the original, and the other copies point to it and keep their names.
+  Undo restores the previous copy relationships. Catalog format 44 records these changes with `Op::SetCopy`.
+  Older versions refuse format 44 snapshots and logs that use this operation.
 
 ### Photos edited in 0.23 look as they did there
 - 0.24.0 rendered photos edited in 0.23.0 with a newer Color Mixer, Color Grading, Highlights and Shadows, so their

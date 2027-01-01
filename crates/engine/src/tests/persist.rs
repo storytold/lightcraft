@@ -2037,3 +2037,134 @@ fn ownership_due_at_close_is_written_after_the_closing_snapshot() {
     let v: serde_json::Value = serde_json::from_slice(&prefs).unwrap();
     assert_eq!(v["gpsOwned"], json!([id.0]), "written after the snapshot");
 }
+
+#[test]
+fn background_compaction_installs_deferred_copy_repair_before_the_next_command() {
+    use lightcraft_catalog::{Catalog, Op, Photo, PhotoId, Source, journal::VERSION};
+
+    let mut store = Flaky { snapshots_only: true, ..Default::default() };
+    store.files.background = true;
+    let mut initial = Catalog::new();
+    let original = initial.alloc_photo_id();
+    let orphan = initial.alloc_photo_id();
+    let mut photo = Photo::new(orphan, Source::File { path: "orphan.jpg".into() }, "orphan.jpg", "JPEG", 4, 3, "");
+    photo.copy_of = Some(original);
+    photo.copy_name = Some("Old copy".into());
+    initial.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let version = VERSION - 1;
+    let snapshot = format!("{{\"format\":\"lightcraft-catalog\",\"version\":{version},\"seq\":0,\"catalog\":{}}}\n", initial.to_snapshot());
+    store.files.set("catalog.snap", snapshot.into_bytes());
+    store.set_failing(true);
+    let mut s = open(&store, false);
+    assert_eq!(s.catalog.photo(orphan).unwrap().copy_of, Some(original));
+
+    store.set_failing(false);
+    s.compact_soon();
+    s.selection.ids = vec![orphan];
+    s.selection.active = Some(orphan);
+    let copy = s.execute("photo.virtualCopy", &json!({"ids": [orphan], "name": "After compaction"})).unwrap();
+    let named = PhotoId(copy["ids"][0].as_u64().unwrap());
+    s.flush_log().unwrap();
+    let reopened = open(&store.crash_copy(), false);
+    for session in [&s, &reopened] {
+        let promoted = session.catalog.photo(orphan).unwrap();
+        assert_eq!((promoted.copy_of, promoted.copy_name.as_deref()), (None, None));
+        let named = session.catalog.photo(named).unwrap();
+        assert_eq!((named.copy_of, named.copy_name.as_deref()), (Some(orphan), Some("After compaction")));
+    }
+}
+
+#[test]
+fn undo_and_redo_restore_named_copies_after_deferred_repair() {
+    use lightcraft_catalog::{Catalog, Op, Photo, PhotoId, Source, journal::VERSION};
+
+    for background in [false, true] {
+        let mut store = Flaky { snapshots_only: true, ..Default::default() };
+        store.files.background = background;
+        let mut initial = Catalog::new();
+        let missing = initial.alloc_photo_id();
+        let older = initial.alloc_photo_id();
+        let younger = initial.alloc_photo_id();
+        for (id, name) in [(older, "Older copy"), (younger, "Younger copy")] {
+            let mut photo = Photo::new(id, Source::File { path: "orphan.jpg".into() }, "orphan.jpg", "JPEG", 4, 3, "");
+            photo.copy_of = Some(missing);
+            photo.copy_name = Some(name.into());
+            initial.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        }
+        let version = VERSION - 1;
+        let snapshot = format!("{{\"format\":\"lightcraft-catalog\",\"version\":{version},\"seq\":0,\"catalog\":{}}}\n", initial.to_snapshot());
+        store.files.set("catalog.snap", snapshot.into_bytes());
+        store.set_failing(true);
+        let mut s = open(&store, false);
+        assert_eq!(s.catalog.photo(younger).unwrap().copy_of, Some(missing));
+        s.execute("photo.deletePermanently", &json!({"ids": [younger]})).unwrap();
+        let add = s.execute("photo.virtualCopy", &json!({"ids": [older], "name": "Redo copy"})).unwrap();
+        let redone = PhotoId(add["ids"][0].as_u64().unwrap());
+        assert_eq!(s.catalog.photo(redone).unwrap().copy_of, Some(missing));
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.catalog.photo(younger).is_none() && s.catalog.photo(redone).is_none());
+        assert_eq!(s.catalog.photo(older).unwrap().copy_of, Some(missing));
+
+        store.set_failing(false);
+        if background {
+            s.compact_soon();
+        } else {
+            s.compact_library().unwrap();
+        }
+
+        let assert_family = |s: &Session, id, name| {
+            let original = s.catalog.photo(older).unwrap();
+            assert_eq!((original.copy_of, original.copy_name.as_deref()), (None, None));
+            let copy = s.catalog.photo(id).unwrap();
+            assert_eq!((copy.copy_of, copy.copy_name.as_deref()), (Some(older), Some(name)));
+            assert!(s.catalog.photo(missing).is_none());
+        };
+        s.execute("edit.redo", &json!({})).unwrap();
+        s.flush_log().unwrap();
+        assert_family(&s, redone, "Redo copy");
+        assert_family(&open(&store.crash_copy(), false), redone, "Redo copy");
+
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.flush_log().unwrap();
+        assert_family(&s, younger, "Younger copy");
+        assert_family(&open(&store.crash_copy(), false), younger, "Younger copy");
+    }
+}
+
+#[test]
+fn copy_sidecar_handoff_waits_for_ownership_to_reach_disk() {
+    use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+
+    let store = Flaky::default();
+    let mut s = open(&store, false);
+    let dir = super::TestDir::new("copy-sidecar-handoff");
+    let file = dir.join("shared.jpg");
+    std::fs::write(&file, b"original").unwrap();
+    let sidecar = file.with_extension("xmp");
+    let original = s.catalog.alloc_photo_id();
+    let mut photo = Photo::new(original, Source::File { path: file.to_string_lossy().into_owned() }, "shared.jpg", "JPEG", 10, 10, "");
+    photo.rating = 3;
+    s.commit("Add Photo", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    s.execute("library.select", &json!({"ids": [original]})).unwrap();
+    let copy = PhotoId(s.execute("photo.virtualCopy", &json!({"ids": [original]})).unwrap()["ids"][0].as_u64().unwrap());
+    s.execute("photo.rate", &json!({"ids": [copy], "rating": 5})).unwrap();
+    s.xmp.auto_write = true;
+    s.execute("photo.deletePermanently", &json!({"ids": [original]})).unwrap();
+    s.execute("photo.rate", &json!({"ids": [copy], "rating": 4})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let packet = std::fs::read(&sidecar).unwrap();
+    store.flush_times_out.store(true, Ordering::SeqCst);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(copy).unwrap().copy_of, Some(original));
+    assert_eq!(std::fs::read(&sidecar).unwrap(), packet);
+    assert_eq!(s.unsaved_sidecars(), 1);
+    assert_eq!(s.retry_unsaved_sidecars(), 0);
+    assert!(s.read_sidecar_op(original).unwrap_err().to_string().contains("ownership change"));
+
+    store.flush_times_out.store(false, Ordering::SeqCst);
+    assert_eq!(s.retry_unsaved_sidecars(), 1);
+    let saved = lightcraft_meta::parse_xmp(&std::fs::read_to_string(&sidecar).unwrap()).unwrap();
+    assert_eq!(saved.metadata.rating, Some(3));
+    assert_eq!(s.unsaved_sidecars(), 0);
+}

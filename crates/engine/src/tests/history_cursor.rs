@@ -202,8 +202,7 @@ fn successful_file_publication_protects_the_prepared_look_across_replay() {
     s.record_history_exports(history).unwrap();
     assert_eq!(s.undo.len(), undo);
     let log: String = s.drain_log().iter().map(lightcraft_catalog::Catalog::op_to_log_line).collect();
-    let mut reloaded = lightcraft_catalog::Catalog::from_snapshot(&snapshot).unwrap();
-    reloaded.replay(&log).unwrap();
+    let (reloaded, _) = lightcraft_catalog::Catalog::from_snapshot_and_log(&snapshot, &log).unwrap();
     s.catalog = reloaded;
     set(&mut s, 4);
     // Returning to the same settings later does not make those new edits export boundaries.
@@ -324,8 +323,7 @@ fn compression_preserves_the_current_step_and_every_later_snapshot_across_replay
     assert_eq!(s.catalog.photo(id).unwrap().as_ref(), &expected);
 
     let log: String = s.drain_log().iter().map(lightcraft_catalog::Catalog::op_to_log_line).collect();
-    let mut reloaded = lightcraft_catalog::Catalog::from_snapshot(&snapshot).unwrap();
-    reloaded.replay(&log).unwrap();
+    let (reloaded, _) = lightcraft_catalog::Catalog::from_snapshot_and_log(&snapshot, &log).unwrap();
     assert_eq!(reloaded.to_snapshot(), s.catalog.to_snapshot());
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(s.catalog.photo(id).unwrap(), &before);
@@ -346,8 +344,7 @@ fn the_cursor_survives_the_op_log_and_old_catalogs_load_at_the_end() {
     let (n, _) = list(&mut s);
     s.execute("history.restore", &json!({"index": n - 2})).unwrap();
     let log: String = s.drain_log().iter().map(lightcraft_catalog::Catalog::op_to_log_line).collect();
-    let mut c = lightcraft_catalog::Catalog::from_snapshot(&snap).unwrap();
-    c.replay(&log).unwrap();
+    let (c, _) = lightcraft_catalog::Catalog::from_snapshot_and_log(&snap, &log).unwrap();
     assert_eq!(c.to_snapshot(), s.catalog.to_snapshot());
     let id = s.active().unwrap();
     assert_eq!(c.photo(id).unwrap().history_cursor, Some(n - 2));

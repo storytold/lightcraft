@@ -183,12 +183,13 @@ struct Read {
 const IDLE_LIMIT: Duration = Duration::from_secs(60);
 
 /// Whether the photo is still as it was when its sidecar was read, as far as that read goes: the fields a read of a
-/// sidecar sets are as they were, and the photo is in the library and has the file it had. Any other change (the
+/// sidecar sets are as they were, and the photo is in the library with the same source and copy ownership. Any other change (the
 /// engine's own bookkeeping, such as a focus scan or an as-shot white balance read) leaves the read valid.
 pub(crate) fn unchanged_for_read(now: &Arc<Photo>, then: &Arc<Photo>) -> bool {
     Arc::ptr_eq(now, then)
         || (now.in_library()
             && now.source == then.source
+            && now.copy_of == then.copy_of
             && now.rating == then.rating
             && now.flag == then.flag
             && now.label == then.label

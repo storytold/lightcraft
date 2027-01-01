@@ -34,7 +34,7 @@ use crate::{EngineError, Result, Session};
 mod fs;
 mod moves;
 mod plan;
-mod sidecar;
+pub(super) mod sidecar;
 mod tokens;
 
 #[cfg(test)]

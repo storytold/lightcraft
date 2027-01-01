@@ -213,7 +213,7 @@ fn kelvin_ops() -> Vec<Op> {
 /// History cursor, from format 9 on a preview-only recheck, from format 36 on a dated deletion and from
 /// format 37 on a photo described by a header probe, from format 38 on a mask's Curve, from format 40 on History
 /// export boundaries, from format 41 on a folder made through LightCraft, from format 42 on a mask color grade,
-/// and from format 43 on a mask's Color Mixer.
+/// from format 43 on a mask's Color Mixer, and from format 44 on a virtual-copy relationship change.
 fn fixture_ops(version: u32) -> Vec<Op> {
     let mut ops = later_ops();
     if version >= 7 {
@@ -285,6 +285,9 @@ fn fixture_ops(version: u32) -> Vec<Op> {
             s.masks.push(mask);
         });
         ops.push(Op::SetDevelop { id: PhotoId(9), settings, label: "Mask Color Grading".into(), edited: Some("2026-10-11T11:00:00".into()) });
+    }
+    if version >= crate::journal::COPY_PROMOTION_FORMAT_VERSION {
+        ops.push(Op::SetCopy { id: PhotoId(9), copy_of: None, copy_name: None });
     }
     ops
 }
@@ -1025,6 +1028,8 @@ pub(crate) fn fixture_library(version: u32) -> Catalog {
             Arc::make_mut(p).local_baseline = Some(5_167_973_575_965_256_545);
         }
     }
+    // Photo 7's fixture carries `copy_of: Some(PhotoId(3))` with no photo 3; opening repairs it (#6868).
+    library.repair_orphaned_copies();
     library
 }
 
@@ -1274,7 +1279,9 @@ fn the_full_fixture_sets_every_field() {
 /// Given a photo with everything set, when the library is saved and reopened, nothing is lost.
 #[test]
 fn a_photo_with_everything_set_reads_back_exactly() {
-    let c = catalog_of([everything(), plain(8)]);
+    // Include photo 3 so photo 7's `copy_of: Some(PhotoId(3))` and `copy_name` round-trip without
+    // being promoted as an orphan on reopen (#6868).
+    let c = catalog_of([plain(3), everything(), plain(8)]);
     assert_eq!(reopened(&c), c);
 }
 
