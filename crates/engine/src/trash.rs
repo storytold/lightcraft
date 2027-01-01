@@ -123,6 +123,7 @@ impl Bin for SystemBin {
         available()
     }
 
+    /// Whether the system's Trash is on the disk `folder` is on, asked through the system's own rules ([`system_trash_here`]).
     fn trash_here(&self, folder: &Path) -> TrashHere {
         system_trash_here(folder)
     }
