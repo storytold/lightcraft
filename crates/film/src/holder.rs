@@ -5,7 +5,8 @@
 //! [`film_window`] reads the scan reduced to cells. The holder is an area that reaches along a whole side of the scan and
 //! lets less light through than film does. A picture has dense areas too: a lamp or the sun is not as long as a side,
 //! and a sky lets more light through. What the holder leaves free is the window. The rebate and the holes of 35 mm film
-//! take [`REBATE`] of the window on each side, and are left out with it.
+//! take [`REBATE`] of the window on each side, and are left out with it. A scan cropped inside the holder can still show the
+//! holes: they are bare light at one pitch along a side, and what is past them is left out.
 
 use crate::frame::{morph, quantile};
 use crate::{FILM_DENSITY, GREEN};
@@ -64,7 +65,7 @@ pub fn film_window(cells: &[[f32; 3]], w: usize, h: usize, border: f64) -> Optio
     };
     let reaches = opaque.iter().enumerate().any(|(i, &o)| o && inside(i));
     if !reaches && !past_film(cells.iter().enumerate().filter(|(i, _)| inside(*i)).map(|(_, c)| c[GREEN])) {
-        return None;
+        return past_holes(cells, w, h, border);
     }
     let free = |i: usize| usize::from(!holder.get(i).copied().unwrap_or(true));
     let cols = inset((0..w).map(|x| (0..h).map(|y| free(y * w + x)).sum()), border.max(REBATE))?;
@@ -72,6 +73,21 @@ pub fn film_window(cells: &[[f32; 3]], w: usize, h: usize, border: f64) -> Optio
     let window = Window { cols, rows, w, opaque };
     let left = window.rows.clone().flat_map(|y| window.cols.clone().map(move |x| (x, y))).filter(|&(x, y)| !window.is_holder(x, y)).count();
     (left * MIN_AREA > w * h).then_some(window)
+}
+
+/// The part of a scan with no holder in view that its rows of sprocket holes leave, less `border` of it on each side.
+/// `None` when it shows none past the border.
+fn past_holes(cells: &[[f32; 3]], w: usize, h: usize, border: f64) -> Option<Window> {
+    let [left, top, right, bottom] = crate::strip::holes_take(cells, w, h);
+    let reach = |n: usize, side: usize| n as f64 > side as f64 * border;
+    if !reach(left.max(right), w) && !reach(top.max(bottom), h) {
+        return None;
+    }
+    let run = |low: usize, high: usize, side: usize| {
+        let free = (0..side).map(|i| usize::from((low..side.saturating_sub(high)).contains(&i)));
+        inset(free, border)
+    };
+    Some(Window { cols: run(left, right, w)?, rows: run(top, bottom, h)?, w, opaque: vec![false; cells.len()] })
 }
 
 /// The cells of the holder: the connected areas past [`HOLDER_DENSITY`] that cover one side of the scan, if a cell of
@@ -140,22 +156,47 @@ fn inset(free: impl Iterator<Item = usize>, share: f64) -> Option<core::ops::Ran
 mod tests {
     use super::*;
 
-    /// Sprocket holes with no holder in view show by the density they add to the picture's: past what film has, the window
-    /// starts inside them.
-    #[test]
-    fn bare_light_past_the_density_of_film_is_left_out() {
-        let (w, h) = (90, 60);
-        // (film with a base a third as bright as the light, holes along its long edges, and a picture of `density`)
-        let scan = |density: f32| -> Vec<[f32; 3]> {
-            let cell = |x: usize, y: usize| match y.min(h - 1 - y) {
-                5..8 if x % 8 < 4 => 1.0,
-                0..9 => 0.33,
+    /// 35 mm film at 5 cells per mm with no holder in view: a base a third as bright as the light, a picture that spans `density`, and holes along
+    /// the sides `holes` says (top, bottom).
+    fn film(density: f32, holes: [bool; 2]) -> (Vec<[f32; 3]>, usize, usize) {
+        let (w, h) = (270, 177);
+        let cell = |x: usize, y: usize| {
+            let (edge, shown) = if y < h / 2 { (y, holes[0]) } else { (h - 1 - y, holes[1]) };
+            match edge {
+                10..24 if shown && x % 24 < 10 => 1.0,
+                0..28 if shown => 0.33,
                 _ => 0.33 * libm::exp10f(-density * x as f32 / (w - 1) as f32),
-            };
-            (0..w * h).map(|i| [cell(i % w, i / w); 3]).collect()
+            }
         };
-        assert_eq!(film_window(&scan(1.2), w, h, 0.08), None);
-        let window = film_window(&scan(1.8), w, h, 0.08).expect("more than film has");
-        assert!(window.rows.start >= 8 && window.rows.end <= h - 8, "{window:?}");
+        ((0..w * h).map(|i| [cell(i % w, i / w); 3]).collect(), w, h)
+    }
+
+    /// Sprocket holes inside the crop are left out whatever density the picture has, on the sides that show them and
+    /// whichever way the film lies.
+    #[test]
+    fn sprocket_holes_are_left_out_without_a_holder() {
+        for density in [1.2, 1.8] {
+            for holes in [[true, true], [true, false], [false, true]] {
+                let (cells, w, h) = film(density, holes);
+                let turned: Vec<[f32; 3]> = (0..w * h).map(|i| cells[(i % h) * w + i / h]).collect();
+                let lying = film_window(&cells, w, h, 0.08).expect("holes").rows;
+                let standing = film_window(&turned, h, w, 0.08).expect("holes").cols;
+                for run in [lying, standing] {
+                    assert!((!holes[0] || run.start >= 24) && (!holes[1] || run.end <= h - 24), "{density} {holes:?} {run:?}");
+                }
+            }
+        }
+    }
+
+    /// A picture's own pattern is part of it: a row of lights no brighter than the rest, or one away from the side.
+    #[test]
+    fn a_pattern_in_the_picture_is_measured() {
+        let (plain, w, h) = film(1.2, [false, false]);
+        assert_eq!(film_window(&plain, w, h, 0.08), None);
+        let with = |rows: core::ops::Range<usize>, light: f32| -> Vec<[f32; 3]> {
+            plain.iter().enumerate().map(|(i, c)| if rows.contains(&(i / w)) && i % w % 24 < 10 { [light; 3] } else { *c }).collect()
+        };
+        assert_eq!(film_window(&with(10..25, 0.33), w, h, 0.08), None);
+        assert_eq!(film_window(&with(80..95, 1.0), w, h, 0.08), None);
     }
 }
