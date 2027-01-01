@@ -541,7 +541,7 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 if near || r.intersects(clip) || interactions.keeps_near(&ids, i, "cell", crate::thumb::Surface::Grid) {
                     cell(app, ui, id, r, CellView { square, onscreen, ppp, stack: stacks.get(&id).copied() });
                 } else {
-                    request_cell_thumb(app, id, cell_image_rect(r, square), ppp, onscreen);
+                    request_cell_thumb(app, id, cell_image_rect(r, square, app.ui.show_filenames), ppp, onscreen);
                 }
             }
         }
@@ -1098,8 +1098,10 @@ impl CellInteractions {
     }
 }
 
-fn cell_image_rect(r: Rect, square: bool) -> Rect {
-    if square { Rect::from_min_max(r.min + vec2(10.0, 24.0), r.max - vec2(10.0, 10.0)) } else { r }
+/// Where a cell's photo goes. A Square Grid cell keeps a strip above it for the caption, when there is one.
+fn cell_image_rect(r: Rect, square: bool, caption: bool) -> Rect {
+    let top = if caption { 24.0 } else { 10.0 };
+    if square { Rect::from_min_max(r.min + vec2(10.0, top), r.max - vec2(10.0, 10.0)) } else { r }
 }
 
 fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: CellView) {
@@ -1114,7 +1116,7 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: 
         p.rect_filled(r, 0.0, crate::theme::label_background(base, photo.label, selected));
     }
     let flags = ThumbFlags { state, onscreen, ppp, aspect: photo_aspect(Some(&*photo)) };
-    let (photo_rect, failure) = paint_cell_thumbnail(app, p, &t, id, cell_image_rect(r, square), flags);
+    let (photo_rect, failure) = paint_cell_thumbnail(app, p, &t, id, cell_image_rect(r, square, app.ui.show_filenames), flags);
     let mut spoken = photo_spoken(&app.session.catalog, &photo);
     if thumb_loading(app, id) {
         spoken.push_str(&format!(", {}", crate::i18n::tr("Thumbnail loading")));

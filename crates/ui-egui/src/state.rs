@@ -632,7 +632,7 @@ pub struct UiState {
     pub crop_aspect_picked_last: Option<PickedAspect>,
     pub show_filenames: bool,
     /// What the square grid's caption shows: `filename`, `exposure` (shutter · aperture · ISO ·
-    /// focal length) or `date`.
+    /// focal length) or `date`; any other value is drawn as `filename`. Captions off is `show_filenames`.
     pub grid_info: String,
     /// Photo counts next to sources and albums in the left panel.
     pub show_counts: bool,
@@ -1025,6 +1025,16 @@ pub struct UiState {
 pub const TOGGLE_HISTORY: usize = 16;
 
 impl UiState {
+    /// The caption a Square Grid cell shows, as View ▸ Grid Info names it: `none` when captions are off,
+    /// else `exposure` or `date`, and `filename` for that and any other value (as the grid paints it).
+    pub(crate) fn grid_caption(&self) -> &str {
+        match self.grid_info.as_str() {
+            _ if !self.show_filenames => "none",
+            i @ ("exposure" | "date") => i,
+            _ => "filename",
+        }
+    }
+
     /// Older clients select a fixed ratio by sending `ui.set` only the numeric percentage.
     pub(crate) fn settle_click_zoom(&mut self, asked_for: &serde_json::Value) {
         if asked_for.get("clickZoom").is_some() && asked_for.get("clickZoomLastUsed").is_none() {
