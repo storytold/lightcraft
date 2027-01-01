@@ -573,7 +573,9 @@ fn plan(net: &Net, tile: usize, max_binding: u64, work_cap: u64) -> Result<(Layo
     if layers.iter().any(|l| (l.weight.len() as u64).saturating_mul(4) > max_binding) {
         return unsupported("a weight buffer is larger than this GPU allows");
     }
-    let out_floats = if ends_bayer { 3 * (2 * tile) * (2 * tile) } else { 3 * tile * tile };
+    // from the last layer's own size: an upscaling end answers at the input's size when the network pooled before it
+    let out_side = side(n_ops);
+    let out_floats = chan(n_ops) * out_side * out_side;
     let gpu_in_floats = round_up(net.in_channels, 4) * tile * tile;
     Ok((Layout { steps, slots, in_floats: net.in_channels * tile * tile, gpu_in_floats, out_floats }, layers))
 }
@@ -1104,8 +1106,8 @@ mod tests {
             .collect()
     }
 
-    /// The GPU runner for `net`, or `None` when this machine has no usable GPU (a skip). Only a missing adapter
-    /// skips: a planner or pipeline error is a real failure and panics, so a broken kernel cannot hide behind a skip.
+    /// The GPU runner for `net`, or `None` when no GPU device can be set up here (a skip). A planner or pipeline error is
+    /// a real failure and panics, so a broken kernel cannot hide behind a skip.
     fn gpu(net: &Net, tile: usize) -> Option<NetRunner> {
         gpu_with_cap(net, tile, WORK_PER_SUBMIT)
     }
@@ -1115,13 +1117,11 @@ mod tests {
         // creating the device and building the kernels arms the crash sentinel: take turns with
         // the tests that set its path (`backend::tests`)
         let _serial = crate::DEVICE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        match runner_with_cap(net, tile, cap) {
-            Ok(r) => Some(r),
-            Err(e) => {
-                lightcraft_testkit::skip!(Gpu, "no GPU runner here ({e})");
-                None
-            }
+        if let Err(e) = adapter() {
+            lightcraft_testkit::skip!(Gpu, "no GPU here ({e})");
+            return None;
         }
+        Some(runner_with_cap(net, tile, cap).unwrap_or_else(|e| panic!("the GPU cannot run this network: {e}")))
     }
 
     fn worst(a: &[f32], b: &[f32]) -> f32 {
@@ -1220,6 +1220,21 @@ mod tests {
         let e = worst(&got, &cpu);
         eprintln!("{}: linear RGB two-source conv tile {tile}: off by {e:e} of CPU output", g.adapter());
         assert!(e < 1e-3, "linear RGB two-source conv GPU differs from CPU ({e:e})");
+    }
+
+    /// A network that pools and ends in depth-to-space answers at its input's size: the plan must make room for that many
+    /// values, not for the doubled picture a Bayer network ends in.
+    #[test]
+    fn the_planned_output_is_the_size_the_cpu_gives() {
+        use lightcraft_denoise::net::Conv;
+        let tile = 64usize;
+        let first = Conv { src: 0, src2: None, cin: 3, cout: 4, k: 1, weight: picture(12, 1), bias: picture(4, 2), leaky: None };
+        let pooled = Net::new(3, vec![Op::Conv(first), Op::MaxPool2 { src: 1 }, copy(2, 12), Op::DepthToSpace2 { src: 3 }]).unwrap();
+        for (n, channels) in [(pooled, 3), (net(tile as u64, 8, 2, 3), 4), (linear_rgb_net(tile as u64, 8, 2, 3), 3)] {
+            let (layout, _) = plan(&n, tile, u64::MAX, WORK_PER_SUBMIT).unwrap();
+            let cpu = lightcraft_denoise::cpu::NetRunner::new(&n, tile).unwrap().run(&picture(channels * tile * tile, 5)).unwrap();
+            assert_eq!(layout.out_floats, cpu.len());
+        }
     }
 
     /// A tile is recorded into several queue submissions: a new one starts before the dispatch that would pass the cap.
