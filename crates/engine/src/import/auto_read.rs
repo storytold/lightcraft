@@ -40,9 +40,9 @@ struct Measured {
 }
 
 impl Measured {
-    /// Whether the settings `d` give the positive this Auto was worked out on.
-    fn fits(&self, d: &lightcraft_develop::DevelopSettings) -> bool {
-        self.negative == lightcraft_pipeline::negative::cache_key(d)
+    /// Whether the settings `d` give, of a source `info`, the positive this Auto was worked out on.
+    fn fits(&self, d: &lightcraft_develop::DevelopSettings, info: &lightcraft_pipeline::SourceInfo) -> bool {
+        self.negative == lightcraft_pipeline::negative::cache_key(d, info)
     }
 }
 
@@ -93,11 +93,11 @@ impl AutoRead {
         };
         let mut measured: Vec<Measured> = Vec::new();
         for d in ds {
-            if measured.iter().any(|m| m.fits(d)) {
+            if measured.iter().any(|m| m.fits(d, info)) {
                 continue;
             }
-            let wb = lightcraft_pipeline::auto::auto_wb(&lightcraft_pipeline::negative::positive(&src.image, d), info);
-            let negative = lightcraft_pipeline::negative::cache_key(d);
+            let wb = lightcraft_pipeline::auto::auto_wb(&lightcraft_pipeline::negative::positive(&src.image, info, d), info);
+            let negative = lightcraft_pipeline::negative::cache_key(d, info);
             measured.push(Measured { wb, negative });
         }
         if ds.is_empty() {
@@ -136,7 +136,7 @@ impl AutoRead {
             return self.look.as_ref().and_then(|look| look.any_wb(s, p));
         }
         let info = self.src.info_or(crate::media::source_info(p));
-        let m = self.measured.iter().find(|m| m.fits(&p.develop)).or(self.measured.first())?;
+        let m = self.measured.iter().find(|m| m.fits(&p.develop, &info)).or(self.measured.first())?;
         let mut d = (*p.develop).clone();
         crate::store_auto_wb(m.wb, &info, &mut d);
         Some(d.wb)
@@ -160,7 +160,7 @@ impl AutoRead {
         }
         // (right only while `d` gives a positive one of the Autos was worked out on; the camera profile deleted since the
         // decode is caught by `decoded_fits`)
-        let Some(m) = self.measured.iter().find(|m| m.fits(d)) else { return false };
+        let Some(m) = self.measured.iter().find(|m| m.fits(d, &info)) else { return false };
         crate::store_auto_wb(m.wb, &info, d);
         true
     }

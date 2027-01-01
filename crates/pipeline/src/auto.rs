@@ -167,7 +167,7 @@ const CAST_TINT: f64 = 4.0;
 pub fn auto_fix(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> DevelopSettings {
     let mut d = s.clone();
     // a negative is measured as the positive it converts to, as Auto Settings does
-    let src = &*crate::negative::positive(src, s);
+    let src = &*crate::negative::positive(src, info, s);
     let (temp, tint) = auto_wb(src, info);
     let (now_temp, now_tint) = current_wb(info, s);
     let mired = |t: f64| 1.0e6 / t.max(1.0);

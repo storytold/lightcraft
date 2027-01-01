@@ -36,6 +36,7 @@
 use lightcraft_develop::{Bokeh, BrushStroke, DevelopSettings, Mask, MaskShape};
 use lightcraft_raster::{Plane, Rgb32f};
 
+use crate::SourceInfo;
 use crate::geometry::Frame;
 use crate::masks::{self, Mattes};
 
@@ -320,7 +321,7 @@ impl SubjectEstimate {
 /// The [`SubjectEstimate`] the lens blur of `s` focuses on, when it focuses on the automatic
 /// subject estimate (switched on, no focus mask, no fixed shape) of a photo without a person
 /// matte; `None` otherwise (the focus then needs no whole-photo data).
-pub fn subject_estimate(src: &Rgb32f, s: &DevelopSettings, mattes: Option<&Mattes>) -> Option<SubjectEstimate> {
+pub fn subject_estimate(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, mattes: Option<&Mattes>) -> Option<SubjectEstimate> {
     if !active(s) || focus_mask(s).is_some() || s.lens_blur.focus_area(s.crop_center()).is_some() || mattes.is_some_and(Mattes::selects_subject) {
         return None;
     }
@@ -336,7 +337,7 @@ pub fn subject_estimate(src: &Rgb32f, s: &DevelopSettings, mattes: Option<&Matte
     }
     let mut img = frame.sample(src, w, h);
     // the subject of a negative is the positive's
-    crate::negative::apply_in(&mut img, s, Some(&frame));
+    crate::negative::apply_in(&mut img, info, s, Some(&frame));
     let log_l = img.map(crate::local::log_lum);
     let mut plane = masks::shape_alpha(&MaskShape::Subject, &frame, w, h, &img, &log_l, 0.0, None);
     // the saliency heuristic gives a flat centre about 0.5: in focus too
@@ -347,7 +348,7 @@ pub fn subject_estimate(src: &Rgb32f, s: &DevelopSettings, mattes: Option<&Matte
 /// Where the photo's subject most likely is, for a photo whose camera recorded no focus point: the
 /// peak of the subject estimate (person mattes, else the saliency heuristic) over the whole,
 /// uncropped photo, in normalized mask coordinates. `None` for an empty source.
-pub fn subject_point(src: &Rgb32f, s: &DevelopSettings, mattes: Option<&Mattes>) -> Option<lightcraft_geom::Point> {
+pub fn subject_point(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, mattes: Option<&Mattes>) -> Option<lightcraft_geom::Point> {
     if src.width == 0 || src.height == 0 || src.data.len() != src.width.saturating_mul(src.height) {
         return None;
     }
@@ -358,7 +359,7 @@ pub fn subject_point(src: &Rgb32f, s: &DevelopSettings, mattes: Option<&Mattes>)
     }
     let mut img = frame.sample(src, w, h);
     // the subject of a negative is the positive's
-    crate::negative::apply_in(&mut img, s, Some(&frame));
+    crate::negative::apply_in(&mut img, info, s, Some(&frame));
     let log_l = img.map(crate::local::log_lum);
     let a = masks::shape_alpha(&MaskShape::Subject, &frame, w, h, &img, &log_l, 0.0, mattes);
     let (i, _) = a.data.iter().enumerate().filter(|(_, v)| v.is_finite()).max_by(|x, y| x.1.total_cmp(y.1))?;
@@ -1134,7 +1135,7 @@ mod tests {
     /// cached) must not do it again (#5346); a change to the blur does.
     #[test]
     fn a_render_whose_blurred_stage_is_cached_makes_no_subject_estimate() {
-        use crate::{RenderRequest, SourceInfo, StageCache, render, render_cached};
+        use crate::{RenderRequest, StageCache, render, render_cached};
         let src = std::sync::Arc::new(Rgb32f::from_fn(96, 64, |x, y| if (32..64).contains(&x) && y > 16 { [0.6; 3] } else { [0.1; 3] }));
         let (info, req, cache) = (SourceInfo::default(), RenderRequest::fit(96, 64), StageCache::default());
         let made = |s: &DevelopSettings| {
@@ -1155,7 +1156,7 @@ mod tests {
     /// The exposure moves what a luminance range selects, so a blur that follows one is rendered again.
     #[test]
     fn a_cached_blur_follows_the_exposure_its_mask_selects_on() {
-        use crate::{RenderRequest, SourceInfo, StageCache, render, render_cached};
+        use crate::{RenderRequest, StageCache, render, render_cached};
         let src = std::sync::Arc::new(Rgb32f::from_fn(96, 64, |x, y| if (x / 4 + y / 4) % 2 == 0 { [0.6; 3] } else { [0.3; 3] }));
         let shape = MaskShape::LuminanceRange { lo: 0.5, hi: 1.0, lo_feather: 0.1, hi_feather: 0.1 };
         let range = Mask { id: 7, components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }], ..Mask::default() };
@@ -1185,9 +1186,9 @@ mod tests {
         let off = DevelopSettings { process: lightcraft_develop::Process::V48.version(), ..on(50.0) };
         let mut converting = off.clone();
         converting.negative.enabled = true;
-        let estimate = |img: &Rgb32f, s: &DevelopSettings| subject_estimate(img, s, None).unwrap().plane.data;
+        let estimate = |img: &Rgb32f, s: &DevelopSettings| subject_estimate(img, &SourceInfo::default(), s, None).unwrap().plane.data;
         let apart = |p: &[f32], q: &[f32]| p.iter().zip(q).map(|(p, q)| (p - q).abs()).fold(0.0f32, f32::max);
-        let of_positive = estimate(&positive(&scan, &converting), &off);
+        let of_positive = estimate(&positive(&scan, &crate::SourceInfo::default(), &converting), &off);
         assert!(apart(&of_positive, &estimate(&scan, &off)) > 0.5, "the fixture tells the scan from the positive");
         assert!(apart(&estimate(&scan, &converting), &of_positive) < 0.05);
     }
@@ -1210,9 +1211,9 @@ mod tests {
         let off = DevelopSettings { process: lightcraft_develop::Process::V48.version(), ..on(50.0) };
         let mut converting = off.clone();
         converting.negative.enabled = true;
-        let point = |img: &Rgb32f, s: &DevelopSettings| subject_point(img, s, None).unwrap();
+        let point = |img: &Rgb32f, s: &DevelopSettings| subject_point(img, &SourceInfo::default(), s, None).unwrap();
         let apart = |p: Point, q: Point| (p.x - q.x).hypot(p.y - q.y);
-        let of_positive = point(&positive(&scan, &converting), &off);
+        let of_positive = point(&positive(&scan, &crate::SourceInfo::default(), &converting), &off);
         assert!(apart(of_positive, point(&scan, &off)) > 0.1, "the fixture tells the scan from the positive");
         assert!(apart(point(&scan, &converting), of_positive) < 0.05);
     }
@@ -1619,12 +1620,12 @@ mod tests {
         }
         let mut mattes = Mattes::default();
         mattes.push(MatteKind::Person, person);
-        let p = subject_point(&src, &s, Some(&mattes)).unwrap();
+        let p = subject_point(&src, &SourceInfo::default(), &s, Some(&mattes)).unwrap();
         assert!(p.x > 0.72 && p.x < 0.97 && p.y > 0.04 && p.y < 0.3, "{p:?}");
         // without mattes: somewhere in the photo (the heuristic's centre-weighted peak)
-        let p = subject_point(&src, &s, None).unwrap();
+        let p = subject_point(&src, &SourceInfo::default(), &s, None).unwrap();
         assert!((0.0..=1.0).contains(&p.x) && (0.0..=1.0).contains(&p.y), "{p:?}");
-        assert!(subject_point(&Rgb32f::new(0, 0), &s, None).is_none());
+        assert!(subject_point(&Rgb32f::new(0, 0), &SourceInfo::default(), &s, None).is_none());
     }
 
     /// One level gathered cell by cell, as the one-pass fill replaced it: the reference for [`levels_banded`].

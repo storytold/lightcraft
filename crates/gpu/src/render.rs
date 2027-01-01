@@ -1783,7 +1783,7 @@ async fn linear_effects(cx: &mut Cx<'_>, img: Buf, src: &Rgb32f, info: &SourceIn
     let s = &plan.settings;
     let (w, h) = (plan.w, plan.h);
     let (img, host_blur) = if lens_blur::renders(s, masks::max_masks(&plan.frame, w, h)) {
-        let subject = lens_blur::subject_estimate(src, s, plan.mattes.as_deref());
+        let subject = lens_blur::subject_estimate(src, info, s, plan.mattes.as_deref());
         match device_lens_blur(cx, img, plan, subject.as_ref()) {
             Ok(blurred) => (blurred, None),
             Err(original) => (original, Some(subject)),

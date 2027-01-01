@@ -72,7 +72,7 @@ impl Prepared {
                 lightcraft_pipeline::auto::auto_fix(&source.image, &info, &input.settings)
             } else {
                 let auto = lightcraft_pipeline::auto::auto_tone(
-                    &lightcraft_pipeline::negative::positive(&source.image, &input.settings),
+                    &lightcraft_pipeline::negative::positive(&source.image, &info, &input.settings),
                     &info,
                     &input.settings,
                 );

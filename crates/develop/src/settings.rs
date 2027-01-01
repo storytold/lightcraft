@@ -418,11 +418,11 @@ pub struct Negative {
     /// ([`Negative::stated_range`]): from process V53 the conversion works it out from the measurement, and before it
     /// uses this number.
     pub range: f64,
-    /// Advanced: the film base picked from the unexposed border (linear sRGB, 0..1). Over the
-    /// measured base; the measured white point still applies.
+    /// Advanced: the film base picked from the unexposed border (linear sRGB, 0..1, or outside as in a
+    /// [`NegativeMeasurement`]). Over the measured base; the measured white point still applies.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base: Option<[f64; 3]>,
-    /// Advanced: a scan colour that should come out grey (linear sRGB, 0..1).
+    /// Advanced: a scan colour that should come out grey (linear sRGB, as [`Negative::base`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gray: Option<[f64; 3]>,
     /// The whole-scan measurement; `None` converts from the film base alone (the picked one in
@@ -625,7 +625,8 @@ impl Negative {
     /// does). Settings read from a file or a client are untrusted until they pass here.
     pub fn sanitized(&self) -> Negative {
         let fit = |v: f64, lo: f64, hi: f64, d: f64| if v.is_finite() { v.clamp(lo, hi) } else { d };
-        let unit = |c: [f64; 3]| c.map(|v| fit(v, 0.0, 1.0, 0.0));
+        // (a scan's colour, in linear sRGB also where it lies outside it)
+        let scan = |c: [f64; 3]| c.map(|v| fit(v, -1.0, 2.0, 0.0));
         let mut n = self.clone();
         n.exposure = fit(n.exposure, -5.0, 5.0, 0.0);
         for v in [
@@ -656,19 +657,21 @@ impl Negative {
         n.mid_amount = fit(n.mid_amount, 0.0, 100.0, 0.0);
         n.highlight_rolloff = fit(n.highlight_rolloff, 0.0, 100.0, 0.0);
         n.shadow_rolloff = fit(n.shadow_rolloff, 0.0, 100.0, 0.0);
-        n.base = n.base.map(unit);
-        n.gray = n.gray.map(unit);
+        n.base = n.base.map(scan);
+        n.gray = n.gray.map(scan);
         n.measured = n.measured.map(|m| NegativeMeasurement {
-            base: unit(m.base),
-            black: unit(m.black),
-            white: unit(m.white),
+            base: scan(m.base),
+            black: scan(m.black),
+            white: scan(m.white),
             balance: m.balance.map(|v| fit(v, 0.4, 2.5, 1.0)),
         });
         n
     }
 }
 
-/// A scan's measurement for [`Negative`]: scan values in linear sRGB, 0..1, per channel.
+/// A scan's measurement for [`Negative`]: scan values in linear sRGB, per channel. They are 0..1, or for a raw from
+/// process V53 the values measured in linear Rec.2020 written in linear sRGB, where they can lie outside 0..1
+/// (`lightcraft_pipeline::negative::Channels`).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NegativeMeasurement {

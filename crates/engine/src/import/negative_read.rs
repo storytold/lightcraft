@@ -18,16 +18,18 @@ use super::{Photo, PhotoId, Source};
 use crate::media::{FileLoader, ProbeInfo, SourceRef};
 use crate::sidecar::SidecarData;
 use lightcraft_develop::{DevelopSettings, NegativeMeasurement, Preset};
+use lightcraft_pipeline::negative::Channels;
 use lightcraft_raw::dcp::DcpProfile;
 
 /// What a measurement of a scan reads of the photo's settings: the framing the scan is measured in, the balance choice
-/// and border, and what the scan is decoded with.
+/// and border, the channels it is measured in, and what the scan is decoded with.
 #[derive(Clone, Debug, PartialEq)]
 struct ScanInputs {
     orientation: lightcraft_geom::Orientation,
     crop: lightcraft_develop::Crop,
     border: f64,
     neutral: bool,
+    channels: Channels,
     /// The imported camera profile the scan is decoded with.
     profile: Option<String>,
     /// Remove Hot Pixels (a raw's decode).
@@ -36,12 +38,14 @@ struct ScanInputs {
 }
 
 impl ScanInputs {
-    fn of(d: &DevelopSettings) -> Self {
+    /// `raw`: the scan is a raw.
+    fn of(d: &DevelopSettings, raw: bool) -> Self {
         ScanInputs {
             orientation: d.orientation,
             crop: d.crop,
             border: d.negative.measure_border,
             neutral: d.negative.measure_neutral,
+            channels: Channels::of(d, raw),
             profile: Some(d.profile.id.clone()).filter(|id| crate::cmd::dcp_profiles::is_dcp_id(id)),
             outliers: d.removes_hot_pixels(),
             infrared: d.infrared && !crate::cmd::dcp_profiles::is_dcp_id(&d.profile.id),
@@ -58,6 +62,8 @@ fn decoded_with(s: &crate::Session, inputs: &ScanInputs) -> Option<String> {
 #[derive(Debug)]
 pub(super) struct ScanRead {
     inputs: ScanInputs,
+    /// The scan is a raw.
+    raw: bool,
     /// The imported camera profile the scan was decoded with, as the worker's snapshot gave it (its id with the
     /// fingerprint of its file); `None`: the scan was decoded without one.
     decoded_with: Option<String>,
@@ -68,11 +74,15 @@ pub(super) struct ScanRead {
 }
 
 impl ScanRead {
-    /// The measurements this read made (the settings' and the import look's) that `usable` accepts, each with the inputs it
-    /// was made with.
-    fn measurements(&self, usable: impl Fn(&ScanRead) -> bool) -> Vec<(&ScanInputs, NegativeMeasurement)> {
+    /// Whether a measurement with the settings `d` has the inputs of this one.
+    fn fits(&self, d: &DevelopSettings) -> bool {
+        self.inputs == ScanInputs::of(d, self.raw)
+    }
+
+    /// The measurements this read made (the settings' and the import look's) that `usable` accepts, each with its read.
+    fn measurements(&self, usable: impl Fn(&ScanRead) -> bool) -> Vec<(&ScanRead, NegativeMeasurement)> {
         let reads = std::iter::once(self).chain(self.look.as_deref());
-        reads.filter(|r| usable(r)).filter_map(|r| r.found.as_ref().ok().map(|m| (&r.inputs, *m))).collect()
+        reads.filter(|r| usable(r)).filter_map(|r| r.found.as_ref().ok().map(|m| (r, *m))).collect()
     }
 
     /// Give `d` the measurement a `usable` scan of this read made, when `d` converts a negative without one and has the
@@ -81,8 +91,7 @@ impl ScanRead {
         if !needs_measuring(d) {
             return;
         }
-        let inputs = ScanInputs::of(d);
-        if let Some((_, m)) = self.measurements(usable).into_iter().find(|(i, _)| **i == inputs) {
+        if let Some((_, m)) = self.measurements(usable).into_iter().find(|(r, _)| r.fits(d)) {
             d.negative.measured = Some(m);
         }
     }
@@ -117,7 +126,7 @@ pub(super) fn store(s: &crate::Session, read: Option<ScanRead>, p: &mut Photo) -
         return None;
     }
     let read = match read {
-        Some(read) if read.inputs == ScanInputs::of(&p.develop) && read.is_current(s) => read,
+        Some(read) if read.fits(&p.develop) && read.is_current(s) => read,
         // (no read: none was asked for, the worker predicted settings that don't convert)
         Some(_) | None => return Some(CHANGED.into()),
     };
@@ -126,7 +135,7 @@ pub(super) fn store(s: &crate::Session, read: Option<ScanRead>, p: &mut Photo) -
     let found = read.measurements(|r| r.is_current(s));
     let put = |d: &mut Arc<DevelopSettings>| {
         if needs_measuring(d)
-            && let Some((_, m)) = found.iter().find(|(inputs, _)| ScanInputs::of(d) == **inputs)
+            && let Some((_, m)) = found.iter().find(|(r, _)| r.fits(d))
         {
             Arc::make_mut(d).negative.measured = Some(*m);
         }
@@ -241,6 +250,8 @@ impl ScanReader {
         use std::sync::atomic::Ordering::Relaxed;
         struct Ask {
             i: usize,
+            /// The photo is a raw, for a decoder that doesn't say.
+            raw: bool,
             /// The scan to measure, with the profile it is decoded with.
             scan: Option<(SourceRef, Option<String>)>,
             /// The import look's own scan, when it converts a negative with other scan inputs than the settings.
@@ -263,8 +274,9 @@ impl ScanReader {
             if p.is_video() {
                 continue;
             }
+            let raw = crate::media::source_info(&p).raw;
             let scan_of = |d: &DevelopSettings| {
-                let profile = ScanInputs::of(d).profile.and_then(|id| self.profiles.get(&id).cloned());
+                let profile = ScanInputs::of(d, raw).profile.and_then(|id| self.profiles.get(&id).cloned());
                 let from = SourceRef::File {
                     path: r.stored.clone(),
                     max_edge: crate::cmd::SCAN.max_edge(),
@@ -285,11 +297,11 @@ impl ScanReader {
             let look_scan = p
                 .import_look
                 .as_deref()
-                .filter(|l| scan.is_some() && needs_measuring(l) && ScanInputs::of(l) != ScanInputs::of(&p.develop))
+                .filter(|l| scan.is_some() && needs_measuring(l) && ScanInputs::of(l, raw) != ScanInputs::of(&p.develop, raw))
                 .map(scan_of);
             let auto = auto.ask(r).map(|from| (from, auto.ask_look(r)));
             if scan.is_some() || auto.is_some() {
-                asked.push(Ask { i, scan, look_scan, auto, d: p.develop, look: p.import_look, on_the_way });
+                asked.push(Ask { i, raw, scan, look_scan, auto, d: p.develop, look: p.import_look, on_the_way });
             }
         }
         if asked.is_empty() {
@@ -307,8 +319,10 @@ impl ScanReader {
                         return None;
                     }
                     let measure = |(from, decoded_with): &(SourceRef, Option<String>), d: &DevelopSettings| {
-                        let found = from.load_source().and_then(|src| crate::cmd::measure_read(&src.image, d, "library.import").map_err(|u| u.why));
-                        ScanRead { inputs: ScanInputs::of(d), decoded_with: decoded_with.clone(), found, look: None }
+                        let src = from.load_source();
+                        let raw = src.as_ref().ok().and_then(|src| src.info.as_ref()).map_or(a.raw, |i| i.raw);
+                        let found = src.and_then(|src| crate::cmd::measure_read(&src.image, raw, d, "library.import").map_err(|u| u.why));
+                        ScanRead { inputs: ScanInputs::of(d, raw), raw, decoded_with: decoded_with.clone(), found, look: None }
                     };
                     let scan = a.scan.as_ref().map(|from| {
                         let look = a.look_scan.as_ref().zip(a.look.as_deref()).map(|(from, d)| Box::new(measure(from, d)));

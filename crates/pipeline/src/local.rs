@@ -594,7 +594,7 @@ pub(crate) fn frame_airlight(
 ) -> f32 {
     let mut img = Rgb32f::clone(&frame_proxy(src, frame, proxy_w, proxy_h));
     // (the positive of a negative, as the render it stands in for sees it)
-    crate::negative::apply_in(&mut img, s, Some(frame));
+    crate::negative::apply_in(&mut img, info, s, Some(frame));
     white_balance(&mut img, info, s);
     if let Some(f) = glow {
         f.add_to(&mut img, (0, 0), (proxy_w, proxy_h));
@@ -634,7 +634,7 @@ pub(crate) fn frame_range(
         base_keeps_gaps(s),
         wb_matrix_for(info, s).map(|m| m.map(|r| r.map(f32::to_bits))),
         local_tone,
-        crate::negative::cache_key(s),
+        crate::negative::cache_key(s, info),
     );
     if let Some(e) = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|e| e.0 == key) {
         return e.1;
@@ -662,7 +662,7 @@ fn frame_range_uncached(
 ) -> Option<crate::hs_range::FrameRange> {
     let mut img = Rgb32f::clone(&frame_proxy(src, frame, proxy_w, proxy_h));
     // (the positive of a negative, as the render it stands in for sees it)
-    crate::negative::apply_in(&mut img, s, Some(frame));
+    crate::negative::apply_in(&mut img, info, s, Some(frame));
     crate::local_tone::apply_in(&mut img, info, s, frame);
     white_balance(&mut img, info, s);
     let ppl = frame.px_per_long(proxy_w);
@@ -686,7 +686,7 @@ pub(crate) fn frame_context(
 ) -> Plane {
     let mut img = Rgb32f::clone(&frame_proxy(src, frame, proxy_w, proxy_h));
     // (the positive of a negative, as the render it stands in for sees it)
-    crate::negative::apply_in(&mut img, s, Some(frame));
+    crate::negative::apply_in(&mut img, info, s, Some(frame));
     // (with the camera's local tone mapping, as the whole render's source has it)
     crate::local_tone::apply_in(&mut img, info, s, frame);
     white_balance(&mut img, info, s);
@@ -859,7 +859,7 @@ mod tests {
         s.negative.enabled = true;
         let converted = frame_airlight(&scan, &info, &s, &frame, 48, 32, None);
         let mut positive = frame.sample(&scan, 48, 32);
-        crate::negative::apply_in(&mut positive, &s, Some(&frame));
+        crate::negative::apply_in(&mut positive, &SourceInfo::default(), &s, Some(&frame));
         white_balance(&mut positive, &info, &s);
         let want = airlight(&gaussian(&positive.map(dark_of), (0.02 * frame.px_per_long(48)).max(1.0) as f32));
         assert_eq!(converted.to_bits(), want.to_bits());
@@ -881,7 +881,7 @@ mod tests {
         s.negative.enabled = true;
         let converted = frame_context(&scan, &info, &s, &frame, 48, 32, None);
         let mut positive = frame.sample(&scan, 48, 32);
-        crate::negative::apply_in(&mut positive, &s, Some(&frame));
+        crate::negative::apply_in(&mut positive, &SourceInfo::default(), &s, Some(&frame));
         white_balance(&mut positive, &info, &s);
         let want = gaussian(&positive.map(log_lum), (crate::proraw::LR_CONTEXT_SIGMA as f64 * frame.px_per_long(48)).max(1.0) as f32);
         assert!(converted.data.iter().zip(&want.data).all(|(a, b)| a.to_bits() == b.to_bits()));

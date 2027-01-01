@@ -830,7 +830,8 @@ impl FinishParams {
         };
         let calibration = s.section_enabled("calibration");
         let peak = s.hdr.peak();
-        let expo_knee = if s.process.process() >= Process::V22 && !info.raw && peak <= 1.0 { EXPOSURE_KNEE } else { 0.0 };
+        let raw = crate::negative::raw_tone(s, info);
+        let expo_knee = if s.process.process() >= Process::V22 && !raw && peak <= 1.0 { EXPOSURE_KNEE } else { 0.0 };
         let l = &s.light;
         let lr = crate::proraw::active(s, info);
         let lr_hs = lr.and_then(|_| crate::proraw::LrHs::new(l.highlights, l.shadows));
@@ -849,7 +850,7 @@ impl FinishParams {
         let table = if cube.is_some() { None } else { table_at(s, info) };
         let to_out = space.from_working();
         // from V23; `base_tone` takes the camera curve exactly when the source is a raw with one
-        let profile_rgb = s.process.process() >= Process::V23 && info.raw && info.camera_tone.is_some() && info.camera_tone_rgb;
+        let profile_rgb = s.process.process() >= Process::V23 && raw && info.camera_tone.is_some() && info.camera_tone_rgb;
         let rgb_tone = profile_rgb || crate::default_tone::for_source(s, info).is_some();
         let vibrance = crate::vibrance_stage::VibranceStage::new(s, info, look.is_some());
         let mut ops = ColorOps::new(s);
@@ -879,7 +880,7 @@ impl FinishParams {
             shadow_tint: if calibration { (s.calibration.shadows_tint / 100.0) as f32 } else { 0.0 },
             tone,
             rgb_tone,
-            rolloff: rolls_off(s, info, peak),
+            rolloff: rolls_off(s, peak),
             vibrance,
             light: crate::light_v3::LightOps::new(s, info),
             cube,
@@ -1168,6 +1169,7 @@ pub fn exposure_scale(c: [f32; 3], gain: f32, knee: f32) -> f32 {
 /// lifts its highlights past white ([`ToneMap::camera_hdr`]), so it matches the SDR render below them.
 pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
     let l = &s.light;
+    let raw = crate::negative::raw_tone(s, info);
     match s.process.process() {
         // V2 changes the Highlights/Shadows base (`local::tone_base`), not the tone map
         Process::V1 | Process::V2 | Process::V3 => match info.camera_tone.as_ref().filter(|_| info.raw) {
@@ -1218,13 +1220,13 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
         | Process::V49
         | Process::V50
         | Process::V52
-        | Process::V53 => match crate::default_tone::for_source(s, info).or(info.camera_tone.filter(|_| info.raw)) {
+        | Process::V53 => match crate::default_tone::for_source(s, info).or(info.camera_tone.filter(|_| raw)) {
             Some(curve) => ToneMap::camera_rolloff_hdr(&curve, 0.0, 0.0, 0.0, peak),
             None if crate::light_v3::even_blacks(s, info) => ToneMap::rolloff_hdr(l.contrast, 0.0, 0.0, peak),
-            None if info.raw => ToneMap::rolloff_hdr(l.contrast, 0.0, l.blacks, peak),
+            None if raw => ToneMap::rolloff_hdr(l.contrast, 0.0, l.blacks, peak),
             None => {
                 let blacks = if crate::light_v3::rendered_blacks(s, info) { 0.0 } else { l.blacks };
-                ToneMap::display_hdr(l.contrast, 0.0, blacks, if rolls_off(s, info, peak) { OPEN_PEAK } else { peak })
+                ToneMap::display_hdr(l.contrast, 0.0, blacks, if rolls_off(s, peak) { OPEN_PEAK } else { peak })
             }
         },
     }
@@ -1238,10 +1240,10 @@ pub const ROLLOFF_KNEE: f32 = 0.88;
 const OPEN_PEAK: f32 = 4096.0;
 
 /// Whether a render of `s` ends in [`roll_off`]: a photo converted with its tones above white
-/// ([`crate::negative::carried`]), whose tone map would clip them at white. A raw's tone curve has a roll-off of its
-/// own, and an HDR render keeps them up to its peak.
-fn rolls_off(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> bool {
-    peak <= 1.0 && !info.raw && crate::negative::carried(s)
+/// ([`crate::negative::carried`]), whose tone map would clip them at white. An HDR render keeps them up to its
+/// peak.
+fn rolls_off(s: &DevelopSettings, peak: f32) -> bool {
+    peak <= 1.0 && crate::negative::carried(s)
 }
 
 /// The end of a converted negative's tone map: a colour `d` that the tone map left unclipped, brought under white. Up

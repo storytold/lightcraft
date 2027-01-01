@@ -495,7 +495,8 @@ const RESET_RANGE: f64 = 0.0;
 fn range_slider(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings) {
     let Some(spec) = controls::find(controls::RANGE) else { return };
     let spec = ControlSpec { default: RESET_RANGE, ..*spec };
-    let shown = lightcraft_pipeline::negative::dynamic_range(d);
+    let raw = app.session.active().is_some_and(|id| app.session.source_info(id).raw);
+    let shown = lightcraft_pipeline::negative::dynamic_range(d, raw);
     let out = crate::widgets::slider_salted(ui, &spec, shown, true, None, egui::Id::unique(app.session.active()));
     crate::panels::edit::apply_slider_out(app, &spec, out, |app, v| {
         if v == RESET_RANGE {

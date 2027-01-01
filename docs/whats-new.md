@@ -7,6 +7,11 @@
   back. They roll off softly into white, and an HDR edit shows them as highlights.
 - Dynamic Range is worked out from each scan until you move it. It was 3 stops for every scan, which flattened most.
 - Standard has a new tone profile, Film, which keeps the film's own contrast. Lab Standard is still in the Tone menu.
+- A camera raw of a negative no longer gets the camera's tone curve on top of the conversion, and the orange of color
+  film is no longer cut before it. Colors are closer to the scene's, and many of these photos start darker.
+  Update to Current Process keeps the measurement and the picked film base or gray point of a raw converted before. If
+  its colors look off, choose Measure Again, and pick again if you had.
+- The brightest spots of a scan with no blue left in them come out white. Some raws had bright blue patches there.
 - Backlit photos start darker than before. Exposure in Edit lifts them.
 - This is process V53. Photos converted before keep their look until you choose Update to Current Process.
 
