@@ -72,18 +72,105 @@ pub(crate) fn frame_begin(app: &mut LightcraftApp, ctx: &Context) {
     }
 }
 
-/// Cancel before a selection or mask edit, so that command can't land inside our preview transaction.
+/// Cancel before a selection change or an independent edit of the previewed photo. Such an edit can
+/// otherwise become part of the preview or commit the preview along with its own change.
 pub(crate) fn before_command(app: &mut LightcraftApp, id: &str, params: &Value) {
     // The engine handles Undo and validates commands bearing a serial, including stale preview updates.
-    let has_serial = params.get("interaction").is_some_and(|value| !value.is_null());
-    let mask_edit = id.starts_with("mask.") && !matches!(id, "mask.refineDetail" | "mask.effects");
-    let photo_edit = matches!(id, "develop.merge" | "develop.treatment" | "develop.profile")
-        || (id == "develop.set" && params.get("ids").is_none_or(Value::is_null));
-    if !has_serial
-        && (mask_edit || photo_edit || (id != "edit.undo" && crate::app::brush_stroke_ends_before(id)))
-        && let Some(ctx) = app.egui_ctx.clone()
-    {
+    if id == "edit.undo" || (id != "develop.beginInteraction" && params.get("interaction").is_some_and(|value| !value.is_null())) {
+        return;
+    }
+    let Some(ctx) = app.egui_ctx.clone() else { return };
+    let key = active_key();
+    let Some(target) = ctx.data(|data| {
+        data.get_temp::<SdkSliderDrag>(key)?;
+        data.get_temp::<Target>(key.with("target"))
+    }) else {
+        return;
+    };
+    if crate::app::brush_stroke_ends_before(id) || edits_photo(app, id, params, target.photo) {
         cancel(app, &ctx);
+    }
+}
+
+fn edits_photo(app: &LightcraftApp, id: &str, params: &Value, photo: PhotoId) -> bool {
+    let session = &app.session;
+    let active = session.active() == Some(photo);
+    let has_ids = params.get("ids").is_some_and(|value| !value.is_null());
+    let targets_photo = || session.targets(params).is_ok_and(|ids| ids.contains(&photo));
+    match id {
+        // `develop.set` falls back to the active photo and `preset.apply` to the selection.
+        // Neither command interprets `id` as a photo ID.
+        "develop.set" | "preset.apply" if has_ids => targets_photo(),
+        "develop.set" => active,
+        "preset.apply" => session.selected().contains(&photo),
+        "develop.reset"
+        | "develop.updateProcess"
+        | "develop.auto"
+        | "develop.autoFix"
+        | "develop.paste"
+        | "develop.pastePrevious"
+        | "develop.quickAdjust"
+        | "photo.rotateLeft"
+        | "photo.rotateRight"
+        | "photo.flipHorizontal"
+        | "photo.flipVertical"
+        | "photo.readMetadataFromFile" => targets_photo(),
+        // Explicit negative-conversion plans check for an open drag on their targets themselves.
+        "develop.negative" => params.get("photos").is_none_or(Value::is_null) && active,
+        "develop.negativeRoll"
+        | "develop.matchExposure"
+        | "develop.sync"
+        | "develop.autoSync"
+        | "develop.copy"
+        | "develop.endInteraction"
+        | "develop.cancelInteraction" => false,
+        // Queries, scheduling and preset management leave the photo and mask selection alone.
+        // Saving or updating an effect samples the mask, so those commands must see the restored values.
+        "mask.refineDetail"
+        | "mask.effects"
+        | "mask.toolEffect"
+        | "mask.renameEffect"
+        | "mask.duplicateEffect"
+        | "mask.deleteEffect"
+        | "mask.favoriteEffect"
+        | "mask.setEffectGroup"
+        | "mask.renameEffectGroup"
+        | "mask.importEffects"
+        | "mask.exportEffects" => false,
+        "crop.applySuggestion"
+        | "crop.set"
+        | "crop.drag"
+        | "crop.box"
+        | "crop.straighten"
+        | "crop.autoStraighten"
+        | "crop.aspect"
+        | "crop.rotateAspect"
+        | "crop.reset"
+        | "crop.toFilmFrame"
+        | "curve.reset"
+        | "curve.applyPreset"
+        | "pointColor.pick"
+        | "pointColor.delete"
+        | "grading.pasteWheel"
+        | "grading.setWheelColor"
+        | "grading.pickWheelColor"
+        | "grading.resetWheel"
+        | "version.restore"
+        | "version.update"
+        | "history.clear"
+        | "history.compress"
+        | "history.restore"
+        | "history.previous"
+        | "history.next"
+        | "beforeAfter.copyBeforeToAfter"
+        | "beforeAfter.swap" => active,
+        _ => {
+            active
+                && (id.starts_with("mask.")
+                    || id.starts_with("lensBlur.")
+                    || id.starts_with("geometry.")
+                    || (id.starts_with("develop.") && lightcraft_engine::find_command(id).is_some_and(|cmd| !cmd.read_only)))
+        }
     }
 }
 

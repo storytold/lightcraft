@@ -249,12 +249,21 @@ fn library_and_read_only_mask_changes_leave_a_mixer_preview_running() {
     let rev = h.app.session.catalog.revision;
     exec(&mut h, "develop.set", json!({"ids": [other.0], "control": "light.exposure", "value": 1}));
     assert_ne!(h.app.session.catalog.revision, rev);
+    exec(&mut h, "develop.set", json!({"ids": [], "control": "light.exposure", "value": 1}));
+    let invalid = h.request(
+        "engine.execute",
+        json!({"command": "develop.set", "params": {"ids": [photo.0, "bad target"], "control": "light.exposure", "value": 1}}),
+        T,
+    );
+    assert_eq!(invalid["ok"], false);
     exec(&mut h, "mask.effects", json!({}));
     assert_eq!(mask(&h).mixer, mixer);
     assert!(h.app.session.interaction.is_some());
+    let undo = h.app.session.undo.len();
     pointer(&mut h, end, false);
     assert_eq!(mask(&h).mixer, mixer);
     assert!(h.app.session.interaction.is_none());
+    assert_eq!(h.app.session.undo.len(), undo + 1);
 }
 
 #[test]
@@ -268,6 +277,34 @@ fn automation_develop_edit_survives_an_open_mask_mixer_drag() {
     pointer(&mut h, end, false);
     assert!(mask(&h).mixer.is_neutral());
     assert_eq!(h.app.session.develop_of(photo).unwrap().light.exposure, 1.0);
+}
+
+#[test]
+fn targeted_writes_and_nudges_survive_an_open_mask_mixer_drag() {
+    let mut h = mask_panel();
+    click(&mut h, "section:maskMixer");
+    let photo = h.app.session.active().unwrap();
+    let other = h.app.session.catalog.photos().find(|p| p.id != photo).unwrap().id;
+    let before = h.app.session.develop_of(photo).unwrap();
+    let exposure = before.light.exposure + 1.0;
+    let undo = h.app.session.undo.len();
+    for (command, params) in [
+        ("develop.set", json!({"ids": null, "values": {"light.exposure": exposure}})),
+        ("develop.set", json!({"ids": [photo.0], "control": "light.exposure", "value": exposure})),
+        ("develop.set", json!({"ids": [other.0, photo.0], "control": "light.exposure", "value": exposure})),
+        ("develop.adjust", json!({"control": "light.exposure", "delta": 1})),
+        ("develop.quickAdjust", json!({"ids": [photo.0], "control": "light.exposure", "delta": 1})),
+    ] {
+        let end = drag_saturation(&mut h);
+        assert!(!mask(&h).mixer.is_neutral());
+        exec(&mut h, command, params);
+        pointer(&mut h, end, false);
+        assert!(mask(&h).mixer.is_neutral(), "{command} kept the preview");
+        assert_eq!(h.app.session.develop_of(photo).unwrap().light.exposure, exposure, "{command} lost its edit");
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+        exec(&mut h, "edit.undo", json!({}));
+        assert_eq!(h.app.session.develop_of(photo).unwrap().light.exposure, before.light.exposure);
+    }
 }
 
 #[test]
