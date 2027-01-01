@@ -970,7 +970,8 @@ fn fs_store_roundtrip() {
 
 /// A library on an SMB share (issue #1407): macOS can't make the full flush there (`F_FULLFSYNC`
 /// fails with ENOTSUP), so the files are flushed with a plain `fsync` and the new library's
-/// snapshot, its log and `prefs.json` are still written. A failed append can be rolled back and retried.
+/// snapshot, its log and `prefs.json` are still written. Compaction also attempts plain `fsync`
+/// on the directory after each rename. A failed append can be rolled back and retried.
 #[cfg(unix)]
 #[test]
 fn a_volume_without_a_full_flush_still_gets_its_files() {
@@ -995,7 +996,9 @@ fn a_volume_without_a_full_flush_still_gets_its_files() {
         assert!(failed.is_err());
         assert!(std::fs::read(dir.join(LOG)).unwrap().is_empty(), "the failed append was rolled back");
         j.append(&[add]).unwrap();
+        let dir_fsyncs = crate::safe_file::dir_plain_fsyncs();
         j.snapshot(&c).unwrap();
+        assert_eq!(crate::safe_file::dir_plain_fsyncs() - dir_fsyncs, 2, "snapshot and log renames each fall back to a directory fsync");
         let mut s = FsStore::open(&dir).unwrap();
         s.write_atomic("prefs.json", b"{}").unwrap();
         s.truncate(LOG, 0).unwrap();

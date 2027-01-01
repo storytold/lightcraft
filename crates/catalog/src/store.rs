@@ -29,7 +29,7 @@ pub trait Store: Send {
     /// The whole file, or `None` if it doesn't exist.
     fn read(&mut self, name: &str) -> io::Result<Option<Vec<u8>>>;
     /// Replace a file atomically: after a crash either the old or the new content is visible,
-    /// never a mix (native: write temp + fsync + rename + fsync directory).
+    /// never a mix (native: write temp + fsync + rename + best-effort directory flush).
     fn write_atomic(&mut self, name: &str, data: &[u8]) -> io::Result<()>;
     /// The length of a file, or `None` if it doesn't exist. The default reads it whole; a store
     /// that can say it without reading ([`FsStore`], [`MemStore`]) overrides it.
@@ -314,11 +314,7 @@ impl FsStore {
     }
 
     fn sync_dir(&self) {
-        // Makes the rename durable on POSIX; opening a directory fails on Windows (where
-        // `rename` is already journaled by NTFS), so errors are ignored.
-        if let Ok(d) = std::fs::File::open(&self.dir) {
-            let _ = d.sync_all();
-        }
+        crate::safe_file::sync_dir(&self.dir);
     }
 }
 

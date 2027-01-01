@@ -112,9 +112,12 @@ thread_local! {
     static NO_FULL_FLUSH: Cell<bool> = const { Cell::new(false) };
     #[cfg(test)]
     static REFUSE_REOPEN: Cell<bool> = const { Cell::new(false) };
-    /// Plain `fsync` fallbacks on regular files (not folders: `sync_dir` uses `sync_file` too).
+    /// Plain `fsync` fallbacks on regular files.
     #[cfg(all(test, unix))]
     static FILE_PLAIN_FSYNCS: Cell<u64> = const { Cell::new(0) };
+    /// Plain `fsync` fallbacks on directories.
+    #[cfg(all(test, unix))]
+    static DIR_PLAIN_FSYNCS: Cell<u64> = const { Cell::new(0) };
 }
 
 /// How many file and folder syncs this module made **on the calling thread** (for tests: a
@@ -163,8 +166,14 @@ pub(crate) fn plain_fsyncs() -> u64 {
     FILE_PLAIN_FSYNCS.with(Cell::get)
 }
 
-/// Tests: while the guard lives, every file sync on the calling thread fails as on an SMB share
-/// mounted by macOS (`ENOTSUP` from `F_FULLFSYNC`).
+/// Tests: how many plain `fsync` fallbacks on directories happened on the calling thread.
+#[cfg(all(test, unix))]
+pub(crate) fn dir_plain_fsyncs() -> u64 {
+    DIR_PLAIN_FSYNCS.with(Cell::get)
+}
+
+/// Tests: while the guard lives, every full flush on the calling thread returns `ENOTSUP`,
+/// as `F_FULLFSYNC` does on an SMB share mounted by macOS.
 #[cfg(all(test, unix))]
 pub(crate) fn full_sync_unsupported() -> NoFullSync {
     NO_FULL_FLUSH.with(|c| c.set(true));
@@ -193,8 +202,12 @@ fn full_flush_unsupported(e: &io::Error) -> bool {
 #[cfg(unix)]
 fn plain_fsync(f: &File) -> io::Result<()> {
     #[cfg(test)]
-    if f.metadata().is_ok_and(|m| m.is_file()) {
-        FILE_PLAIN_FSYNCS.with(|c| c.set(c.get() + 1));
+    if let Ok(metadata) = f.metadata() {
+        if metadata.is_file() {
+            FILE_PLAIN_FSYNCS.with(|c| c.set(c.get() + 1));
+        } else if metadata.is_dir() {
+            DIR_PLAIN_FSYNCS.with(|c| c.set(c.get() + 1));
+        }
     }
     loop {
         match rustix::fs::fsync(f) {
@@ -371,8 +384,8 @@ fn parent_of(path: &Path) -> &Path {
     path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."))
 }
 
-/// Make a rename or a new name in `dir` durable (POSIX). Opening a directory fails on Windows,
-/// where NTFS journals the rename itself, so errors are ignored.
+/// Best-effort directory flush after a rename or creation, using the [`sync_file`] fallback on
+/// Unix. Opening a directory fails on Windows, where NTFS journals the rename itself.
 pub fn sync_dir(dir: &Path) {
     if let Ok(d) = File::open(dir) {
         let _ = sync_file(&d);
