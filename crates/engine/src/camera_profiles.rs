@@ -646,10 +646,19 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
         let level = crate::media::SourceLevel::Preview;
         let saves = std::sync::Arc::new(AtomicUsize::new(0));
-        let save_newer = move || {
+        let save_newer = move || -> Result<(), String> {
             let mut newer = profile.clone();
             newer.samples += 1 + saves.fetch_add(1, SeqCst);
-            save(&newer, &directory).map(|_| ()).map_err(|e| e.to_string())
+            // The folder's fingerprint is each file's length and modification time: a file of the same length written
+            // within one tick of the file system's clock looks unchanged, so write it again until it does not.
+            let before = cache_key_for(Some(&directory));
+            loop {
+                save(&newer, &directory)?;
+                if cache_key_for(Some(&directory)) != before {
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
         };
         // how many of the next reads are caught by a new profile, and how many there were
         let [caught, reads] = [(); 2].map(|_| std::sync::Arc::new(AtomicUsize::new(0)));
