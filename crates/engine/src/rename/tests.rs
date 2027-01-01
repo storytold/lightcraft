@@ -153,6 +153,79 @@ impl MoveFs for FakeFs {
     }
 }
 
+/// A case-insensitive model volume that answers "done" to a one-step respelling and keeps the old spelling (Linux on a
+/// FAT or exFAT volume), so every change of letter case goes through a temporary name.
+pub(crate) struct HopFs {
+    pub fs: FakeFs,
+    pub faults: RefCell<Vec<Fault>>,
+}
+
+/// Renames that fail: the next `times` of a file named `name`, or, with `hop`, of a file under a temporary name whose
+/// kept part ends in `name` (the second step of a change of letter case, and the move back when that step fails).
+pub(crate) struct Fault {
+    pub hop: bool,
+    pub name: &'static str,
+    pub times: usize,
+}
+
+impl HopFs {
+    pub fn new(files: &[(&str, &str)]) -> HopFs {
+        HopFs { fs: FakeFs::new(true, files), faults: RefCell::default() }
+    }
+    /// The files under a temporary name.
+    pub fn temporary(&self) -> Vec<String> {
+        self.fs.listing().into_iter().map(|(p, _)| p).filter(|p| p.contains(".lc-respell-")).collect()
+    }
+}
+
+impl MoveFs for HopFs {
+    fn exists(&self, p: &Path) -> bool {
+        self.fs.exists(p)
+    }
+    fn is_file(&self, p: &Path) -> bool {
+        self.fs.is_file(p)
+    }
+    fn same_file(&self, a: &Path, b: &Path) -> bool {
+        self.fs.same_file(a, b)
+    }
+    fn rename_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        let name = a.file_name().unwrap().to_string_lossy();
+        let hit = |f: &&mut Fault| f.times > 0 && if f.hop { name.starts_with(".lc-respell-") && name.ends_with(f.name) } else { name == f.name };
+        if let Some(fault) = self.faults.borrow_mut().iter_mut().find(hit) {
+            fault.times -= 1;
+            return Err(std::io::Error::other("injected failure"));
+        }
+        self.fs.rename_no_replace(a, b)
+    }
+    fn respell(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        super::fs::respell_checked(self, a, b).map(|_| ())
+    }
+    fn respell_unchecked(&self, _a: &Path, _b: &Path) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn copy_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        self.fs.copy_no_replace(a, b)
+    }
+    fn remove_file(&self, p: &Path) -> std::io::Result<()> {
+        self.fs.remove_file(p)
+    }
+    fn stem_sibling(&self, sidecar: &Path) -> Option<String> {
+        self.fs.stem_sibling(sidecar)
+    }
+    fn listed(&self, p: &Path) -> bool {
+        self.fs.listed(p)
+    }
+    fn list_dir(&self, dir: &Path, budget: usize) -> Option<Vec<std::ffi::OsString>> {
+        let dir = format!("{}/", FakeFs::norm(dir));
+        let files = self.fs.listing();
+        let names: Vec<_> = files.iter().filter_map(|(p, _)| p.strip_prefix(&dir).filter(|n| !n.contains('/')).map(Into::into)).collect();
+        (names.len() <= budget).then_some(names)
+    }
+    fn packet_version(&self, path: &Path) -> std::io::Result<PacketVersion> {
+        self.fs.packet_version(path)
+    }
+}
+
 fn file_photo(id: u64, path: &str) -> Photo {
     let name = Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     // the host's separator, so `dir.join(name)` in the planner spells the same path the same way
@@ -1298,6 +1371,36 @@ fn a_failed_move_back_of_a_copied_stem_sidecar_keeps_the_copy_only_with_its_file
     let after = fs.listing();
     assert!(after.contains(&("/p/a.jpg".into(), "Jpeg".into())) && after.contains(&("/p/a.xmp".into(), "shared".into())), "{after:?}");
     assert!(!after.iter().any(|(path, _)| path == "/p/b.jpg.xmp"), "the copy is gone: {after:?}");
+}
+
+/// A batch that moves a photo back from beside a raw, and so removes the copy of the stem sidecar, and then fails: when the
+/// copy can't be made again at once, a retry makes it, once, and the stem sidecar stays.
+#[test]
+fn a_removed_stem_copy_that_cannot_be_made_again_is_left_to_a_retry() {
+    let files =
+        [("/p/b.jpg", "Jpeg"), ("/p/b.jpg.xmp", "shared"), ("/p/b.dng", "Raw"), ("/p/a.xmp", "shared"), ("/p/a.tif", "Tiff"), ("/p/x.jpg", "X")];
+    let fs = FakeFs::new(false, &files);
+    let before = fs.listing();
+    let moves: [(String, String); 2] = [("/p/b.jpg".into(), "/p/a.jpg".into()), ("/p/x.jpg".into(), "/p/y.jpg".into())];
+    let shares = StemShares::from([(share_key(&moves[0].0, &moves[0].1), StemShare::UncopiedAlone)]);
+    fs.fail.borrow_mut().extend(["/p/x.jpg".into(), "/p/a.xmp".into()]);
+    let mut error = move_all_shared(&fs, &moves, &shares).unwrap_err();
+    assert!(error.stuck.is_empty() && !fs.exists(Path::new("/p/b.jpg.xmp")), "{error:?}");
+    fs.fail.borrow_mut().clear();
+    retry_sidecars(&fs, &mut error.pending_sidecars).unwrap();
+    assert_eq!(fs.listing(), before);
+}
+
+/// Issue #5848: a photo that was given a copy of each sidecar it shares under its temporary name leaves none behind when it
+/// is beside them again. On this volume `.XMP` and `.xmp` are two files, alike as they are.
+#[test]
+fn a_photo_back_from_its_temporary_name_leaves_no_copy_in_either_spelling() {
+    let shared = [("/p/IMG_1.CR3", "Raw"), ("/p/IMG_1.XMP", "Edits"), ("/p/IMG_1.xmp", "Edits")];
+    let left = [("/p/.lc-respell-1-0-IMG_1.JPG", "Jpeg"), ("/p/.lc-respell-1-0-IMG_1.XMP", "Edits"), ("/p/.lc-respell-1-0-IMG_1.xmp", "Edits")];
+    let fs = FakeFs::new(false, &[shared, left].concat());
+    move_file_with(&fs, left[0].0, "/p/IMG_1.JPG").unwrap();
+    let expected = FakeFs::new(false, &[&shared[..], &[("/p/IMG_1.JPG", "Jpeg")]].concat());
+    assert_eq!(fs.listing(), expected.listing());
 }
 
 /// `a.jpg`, owner of `a.xmp` beside `a.tif`, renamed to `b.jpg` beside the raw `b.dng`: the packet goes to `b.jpg.xmp`, and
