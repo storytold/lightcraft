@@ -195,13 +195,23 @@ fn closing_the_dialog_drops_the_estimate() {
     }
 }
 
-/// The Export dialog on the first three photos of a grid sorted by file name.
-fn batch() -> Headless {
-    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+/// The Export dialog on three photos in `dir`, in a grid sorted by file name. They are small: a demo photo is generated at
+/// its full size for an export, which takes minutes of a small machine's time for each that no other test uses.
+fn batch(dir: &std::path::Path) -> Headless {
+    let files = ["a.png", "b.png", "c.png"].map(|name| dir.join(name));
+    for (file, shade) in files.iter().zip([40, 120, 200]) {
+        let image = lightcraft_raster::Rgba8::filled(60, 40, [shade, 90, 90, 255]);
+        let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&image), &Default::default()).unwrap();
+        std::fs::write(file, png).unwrap();
+    }
+    let mut session = lightcraft_engine::Session::new().with_fs();
+    session.execute("library.import", &json!({"paths": files})).unwrap();
+    let app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1400.0, 1300.0], 1.0);
     h.settle(T);
     h.app.run("library.sort", json!({"key": "fileName", "ascending": true})).unwrap();
-    let ids: Vec<u64> = h.app.session.visible().iter().take(3).map(|id| id.0).collect();
+    let ids: Vec<u64> = h.app.session.visible().iter().map(|id| id.0).collect();
+    assert_eq!(ids.len(), 3);
     h.app.run("library.select", json!({"ids": ids})).unwrap();
     h.app.run("dialog.export", json!({})).unwrap();
     h
@@ -211,7 +221,8 @@ fn batch() -> Headless {
 /// it. One photo has none to work out.
 #[test]
 fn the_order_of_a_batch_is_kept_until_the_grid_changes() {
-    let mut h = batch();
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = batch(dir.path());
     bytes(&mut h);
     let first = h.app.export_size.order().expect("an order");
     h.step();
@@ -228,7 +239,8 @@ fn the_order_of_a_batch_is_kept_until_the_grid_changes() {
 /// A batch is projected from its first photo, so sorting the grid while the dialog is open starts over.
 #[test]
 fn sorting_the_grid_starts_a_batch_over() {
-    let mut h = batch();
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = batch(dir.path());
     bytes(&mut h);
     h.app.run("library.sort", json!({"key": "fileName", "ascending": false})).unwrap();
     h.step();
