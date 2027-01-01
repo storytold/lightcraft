@@ -1827,3 +1827,55 @@ fn a_profile_with_a_deleted_ones_id_does_not_replace_the_file_a_preset_knows() {
         }
     }
 }
+
+/// Of two profiles with the same name and group a preset keeps the one it applies, though its name finds the first: also
+/// when its copy changed outside LightCraft while only one of the two settings files could be written.
+#[test]
+fn a_preset_keeps_its_own_of_two_profiles_with_the_same_name() {
+    for second in [false, true] {
+        for blocked in ["presets.json.tmp", "prefs.json.tmp"] {
+            for changed_again in [false, true] {
+                let what = format!("its profile is the second: {second}, {blocked} blocked, changed again: {changed_again}");
+                let src = TestDir::new("refs-twins-src");
+                let lib = TestDir::new("refs-twins-lib");
+                let mut s = Session::new().with_fs();
+                s.open_library(&*lib, true).unwrap();
+                let import = |s: &mut Session, from: &str, red: f32| {
+                    let pack = folder(&write(&src.join(from), "Pack B", "Portra.cube", &cube(red)));
+                    let r = s.execute("profile.import", &json!({"paths": [pack]})).unwrap();
+                    r["imported"][0]["id"].as_str().unwrap().to_owned()
+                };
+                let first = import(&mut s, "own", 0.9);
+                s.execute("preset.import", &json!({"paths": [write(&src, "Presets", "portra.xmp", PRESET)]})).unwrap();
+                let id = if second {
+                    // deleted and imported again after another of its name
+                    s.execute("profile.deleteImported", &json!({"id": first})).unwrap();
+                    import(&mut s, "other", 0.6);
+                    import(&mut s, "own", 0.9)
+                } else {
+                    import(&mut s, "other", 0.6);
+                    first
+                };
+                assert_eq!(s.lut_profiles.iter().position(|p| p.id == id), Some(usize::from(second)), "{what}");
+                let mut s = reopen(s, &lib);
+                assert_eq!(applied(&s), Some(json!(id)), "{what}");
+                let copy = s.lut_profiles.iter().find(|p| p.id == id).map(|p| p.file.clone()).unwrap();
+                s.close_library().unwrap();
+                std::fs::write(&copy, cube(0.4)).unwrap();
+                // (a folder in its place can't be written)
+                std::fs::create_dir(lib.join(blocked)).unwrap();
+                s.open_library(&*lib, false).unwrap();
+                assert_eq!(applied(&s), Some(json!(id)), "followed ({what})");
+                drop(s);
+                std::fs::remove_dir(lib.join(blocked)).unwrap();
+                if changed_again {
+                    std::fs::write(&copy, cube(0.2)).unwrap();
+                }
+                let mut s = Session::new().with_fs();
+                s.open_library(&*lib, false).unwrap();
+                assert_eq!(applied(&s), Some(json!(id)), "{what}");
+                s.close_library().unwrap();
+            }
+        }
+    }
+}

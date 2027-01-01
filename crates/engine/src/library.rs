@@ -1198,8 +1198,10 @@ impl Session {
     }
 
     /// Bring the presets' profile references up to date with the imported profiles just loaded. `saved` holds the digests
-    /// they were saved with, in the order of `lut_profiles`.
-    fn refresh_profile_refs(&mut self, saved: &[Option<u128>]) {
+    /// they were saved with, in the order of `lut_profiles` (`None`: their list couldn't be read, so nothing can be
+    /// resolved).
+    fn refresh_profile_refs(&mut self, saved: Option<&[Option<u128>]>) {
+        let Some(saved) = saved else { return };
         // a library copy changed outside LightCraft is a new version of its profile: presets follow it. (Each one followed
         // looks through all presets, so only those of which a preset knows another file)
         let digests: std::collections::HashMap<&str, (Option<u128>, u128)> =
@@ -1473,10 +1475,7 @@ impl Session {
         // presets.json is as read: saved again only after the list changes (hash 0 = unknown bytes)
         let presets_saved = PresetsSaved::state_of(self);
         // (after `presets_saved`, so presets changed here count as unsaved)
-        // (without the list of profiles nothing can be resolved)
-        if profiles_known {
-            self.refresh_profile_refs(&saved_digests);
-        }
+        self.refresh_profile_refs(profiles_known.then_some(&saved_digests));
         let presets_opened = (self.presets.generation(), self.lut_profiles.clone());
         // photo ids are per library: drop decoded sources of the previous one
         self.media.clear_sources();

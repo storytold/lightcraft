@@ -158,7 +158,7 @@ pub(crate) fn take_resolved(settings: &mut Value) -> Option<KeptFiles> {
 /// `old` is the fingerprint the list of profiles had for `id` before. Where a preset knows another file, `id` may have
 /// gone to another profile since (one imported under the name of a deleted one gets its id). If the preset finds the
 /// profile by name, resolving it is enough: the profile fills in, and the file the preset knows is still found when it is
-/// back.
+/// back. (Of two with that name and group the name finds the first: a preset that applies the other follows it.)
 pub(crate) fn follow_new_version(s: &mut Session, id: &str, old: Option<u128>) {
     let Some(profile) = s.lut_profiles.iter().find(|p| p.id == id) else { return };
     let Some(new) = profile.digest else { return };
@@ -166,7 +166,8 @@ pub(crate) fn follow_new_version(s: &mut Session, id: &str, old: Option<u128>) {
     let with_new = |p: &lightcraft_develop::Preset| {
         let (_, had) = applied_file(&p.settings).filter(|(applied, had)| *applied == id && *had != Some(new))?;
         let look = p.settings.pointer("/profile/look").filter(|look| !uuid_rules_out(look, &s.lut_profiles, profile))?;
-        if had.is_some() && had != old && names(look, profile) {
+        let other_file = had.is_some() && had != old;
+        if other_file && names(look, profile) && named(look, s.lut_profiles.iter()).is_some_and(|p| p.id == id) {
             return None;
         }
         if look.get(FILLS_IN).is_none() {
