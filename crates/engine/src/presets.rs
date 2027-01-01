@@ -1039,7 +1039,10 @@ pub fn apply_preset_to_photo_reporting(
     let prepared_original = original.map(|o| crate::cmd::prepare_photo_for_wb_partial(o, &preset.settings, info).unwrap_or_else(|| o.clone()));
     let apply = |preset: &Preset| {
         let (mut next, fallbacks) = preset.apply_on_reporting(base, prepared_original.as_ref().unwrap_or(base), amount);
-        if on_kelvin_scale {
+        if fallbacks.merge_failed {
+            // (nothing of the preset but its masks came through: the photo keeps its own white, not the one prepared for it)
+            next.wb = current.wb;
+        } else if on_kelvin_scale {
             lightcraft_pipeline::local::normalize_wb(&mut next, info);
         }
         // a preset carries no Upright correction: the photo keeps its own, turned with it, or

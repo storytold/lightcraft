@@ -3,12 +3,13 @@
 use std::collections::HashSet;
 
 use lightcraft_catalog::{HistoryStep, Op, PhotoId, Version};
+use lightcraft_develop::presets::PresetFallbacks;
 use lightcraft_develop::{DevelopSettings, Preset, ProcessVersion, Section, SettingsGroup, Treatment, Upright, WbMode, controls};
 use lightcraft_geom::{CropGeometry, CropHandle, MIN_CROP_FRACTION, Point, Rect, crop_box, crop_fit_angle, drag_crop};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, bool_or, cmd, f64_or, f64_req, has_active, has_clipboard, has_selection, index_req, ok, opt_crop, str_param};
-use crate::{Result, Session, media::SourceLevel, wb_sample};
+use crate::{NamedWb, Result, Session, media::SourceLevel, wb_sample};
 
 /// The optional `size` of the White Balance Selector's sample ([`wb_sample`]).
 fn size_param(p: &Value, c: &str) -> Result<usize> {
@@ -38,16 +39,17 @@ fn check_infrared(s: &Session, id: PhotoId, profile: &str, command: &str) -> Res
 
 /// Modify the active photo's settings with `f` and commit (or preview during an interaction).
 pub(super) fn edit(s: &mut Session, c: &str, label: &str, f: impl FnOnce(&mut DevelopSettings) -> Result<()>) -> Result<Value> {
-    edit_naming_wb(s, c, label, false, f)
+    edit_naming_wb(s, c, label, None, f)
 }
 
-/// [`edit`] for a command that may name a white balance (`names_wb`): during a drag the preview then records it as
-/// the requested one even when it equals the white balance shown, which an edit that doesn't name it carries along.
+/// [`edit`] for a command that may name a white balance (`names_wb`: what it does with the two numbers): during a drag
+/// the preview then records it as the requested one even when it equals the white balance shown, which an edit that
+/// doesn't name it carries along.
 pub(super) fn edit_naming_wb(
     s: &mut Session,
     c: &str,
     label: &str,
-    names_wb: bool,
+    names_wb: Option<NamedWb>,
     f: impl FnOnce(&mut DevelopSettings) -> Result<()>,
 ) -> Result<Value> {
     edit_naming_wb_as(s, c, label, names_wb, false, f)
@@ -59,7 +61,7 @@ fn edit_naming_wb_as(
     s: &mut Session,
     c: &str,
     label: &str,
-    names_wb: bool,
+    names_wb: Option<NamedWb>,
     resolved: bool,
     f: impl FnOnce(&mut DevelopSettings) -> Result<()>,
 ) -> Result<Value> {
@@ -75,7 +77,7 @@ pub(super) fn edit_if_changed(
     s: &mut Session,
     c: &str,
     label: &str,
-    names_wb: bool,
+    names_wb: Option<NamedWb>,
     resolved: bool,
     f: impl FnOnce(&mut DevelopSettings) -> Result<()>,
 ) -> Result<Value> {
@@ -101,7 +103,7 @@ pub(super) fn shown_value(d: &DevelopSettings, id: &str) -> Option<f64> {
     Some(lightcraft_pipeline::negative::dynamic_range(&d))
 }
 
-fn store_edit(s: &mut Session, id: PhotoId, d: DevelopSettings, label: &str, names_wb: bool, resolved: bool) -> Result<Value> {
+fn store_edit(s: &mut Session, id: PhotoId, d: DevelopSettings, label: &str, names_wb: Option<NamedWb>, resolved: bool) -> Result<Value> {
     s.names_wb = names_wb;
     if resolved {
         s.set_develop_with_wb_numbers(id, d, label)?;
@@ -354,7 +356,7 @@ fn wb_mode_ignores_its_numbers(mode: WbMode, info: &lightcraft_pipeline::SourceI
 
 /// Bring a photo's settings onto the scale and mode a white balance partial names, so a one-field partial means
 /// what it says (issue #2910, and its review). `None` when the partial needs no such preparation: it names both
-/// numbers, neither, or a mode of its own. [`merge_settings_for_photo`] and `preset.apply` both start here, and
+/// numbers or neither. [`merge_settings_for_photo`] and `preset.apply` both start here, and
 /// both finish with `normalize_wb` so the photo ends on the scale it is edited on.
 pub(crate) fn prepare_photo_for_wb_partial(d: &DevelopSettings, partial: &Value, info: &lightcraft_pipeline::SourceInfo) -> Option<DevelopSettings> {
     if !wb_partial_names_one_field(partial) {
@@ -373,8 +375,10 @@ pub(crate) fn prepare_photo_for_wb_partial(d: &DevelopSettings, partial: &Value,
     // scale converted to the Kelvin / tint that renders the same
     lightcraft_pipeline::local::normalize_wb(&mut d, info);
     // a mode that answers its own white would swallow the partial's number: write the white the photo really
-    // renders as Custom values, so the number means what it says and the other field carries that white's look
-    if !wb.is_some_and(|wb| wb.contains_key("mode")) && wb_mode_ignores_its_numbers(d.wb.mode, info) {
+    // renders as Custom values, so the number means what it says and the other field carries that white's look.
+    // A partial that names Custom asks for just that: the stored numbers it would otherwise uncover were never shown
+    let ends_custom = wb.and_then(|wb| wb.get("mode")).is_none_or(|mode| mode == "custom");
+    if ends_custom && wb_mode_ignores_its_numbers(d.wb.mode, info) {
         let (t, tint) = lightcraft_pipeline::local::effective_wb(info, &d);
         (d.wb.mode, d.wb.temp, d.wb.tint) = (WbMode::Custom, t, tint);
     }
@@ -389,10 +393,12 @@ pub(crate) fn prepare_photo_for_wb_partial(d: &DevelopSettings, partial: &Value,
     Some(d)
 }
 
-/// Whether `partial`'s white balance holds a field of [`lightcraft_develop::WhiteBalance`]: an empty or null `wb`
-/// changes nothing, so it names no white balance.
-fn wb_partial_names_a_field(partial: &Value) -> bool {
-    partial.get("wb").and_then(Value::as_object).is_some_and(|wb| ["mode", "temp", "tint", "scale"].iter().any(|k| wb.contains_key(*k)))
+/// The white balance `partial` names: `None` unless it holds a field of [`lightcraft_develop::WhiteBalance`] (an empty
+/// or null `wb` changes nothing).
+fn wb_named_by_partial(partial: &Value) -> Option<NamedWb> {
+    let wb = partial.get("wb").and_then(Value::as_object)?;
+    let sets = |k: &str| wb.contains_key(k).then_some(true);
+    ["mode", "temp", "tint", "scale"].iter().any(|k| wb.contains_key(*k)).then(|| NamedWb { temp: sets("temp"), tint: sets("tint") })
 }
 
 /// Whether a preset whose settings are `preset`, applied to a photo that has `before`, gives `next`, keeps the white
@@ -402,6 +408,50 @@ pub(crate) fn preset_keeps_wb_numbers(preset: &Value, before: &DevelopSettings, 
     preset.get("wb").and_then(Value::as_object).is_some_and(|w| !w.contains_key("mode"))
         && before.wb.mode == WbMode::Auto
         && super::converts_alike(before, next)
+}
+
+/// Whether the commit of `next`, which the settings `partial` give a photo that has `before`, works out Auto on the
+/// photo's own pixels ([`Session::refresh_auto_wb_in`]). That read brings the as-shot white too, so the header needn't be
+/// read for it first.
+fn commit_works_out_auto(partial: &Value, before: &DevelopSettings, next: &DevelopSettings) -> bool {
+    crate::needs_own_auto(before, next) && !preset_keeps_wb_numbers(partial, before, next)
+}
+
+/// [`Session::preset_composed_reporting`] for `preset.apply` on photo `id`, which has `before`: from the as-shot white
+/// its file has now, when the preset names one white balance number ([`Session::recheck_as_shot_wb`]). `read`: the files
+/// that the command read for that so far.
+fn compose_to_apply(
+    s: &mut Session,
+    id: PhotoId,
+    before: &DevelopSettings,
+    preset: &Preset,
+    amount: f64,
+    read: &mut crate::media::HeaderReads,
+) -> Option<(DevelopSettings, bool, PresetFallbacks)> {
+    let composed = s.preset_composed_reporting(id, preset, amount)?;
+    let (next, _, fallbacks) = &composed;
+    // (one whose settings can't be merged changes nothing, the photo's as-shot white included)
+    let recheck = wb_partial_names_one_field(&preset.settings) && !fallbacks.merge_failed && !commit_works_out_auto(&preset.settings, before, next);
+    if recheck && s.recheck_as_shot_wb_with(&[id], read) {
+        return s.preset_composed_reporting(id, preset, amount);
+    }
+    Some(composed)
+}
+
+/// Measure the scan of photo `id` again for `next`, what `preset` gives it, when the preset changes the balance choice
+/// ([`super::negative::measure_for_preset_choice`]). That can decode the file, which records its white: the number the
+/// preset leaves alone is the old one's then, so the white balance is composed again. The measurement stays.
+fn measure_to_apply(s: &mut Session, id: PhotoId, before: &DevelopSettings, next: &mut DevelopSettings, preset: &Preset, amount: f64) -> Result<()> {
+    let as_shot = |s: &Session| s.catalog.photo(id).and_then(|p| p.as_shot_wb);
+    let stored = as_shot(s);
+    super::negative::measure_for_preset_choice(s, id, before, next, &preset.settings, "preset.apply")?;
+    if wb_partial_names_one_field(&preset.settings)
+        && as_shot(s) != stored
+        && let Some(again) = s.preset_composed(id, preset, amount)
+    {
+        next.wb = again.wb;
+    }
+    Ok(())
 }
 
 /// Whether `partial`'s white balance names one of the two numbers, and not both or neither: the partials
@@ -420,7 +470,8 @@ pub(crate) fn wb_partial_names_one_field(partial: &Value) -> bool {
 /// Partials naming both fields, or neither, mean the same as before. A photo whose white balance mode renders its
 /// own white — `As Shot`, or a named preset on a raw edited in Kelvin — has that white written out as Custom values
 /// first ([`wb_mode_ignores_its_numbers`]), because a mode that answers its own white would otherwise store the
-/// partial's number without any render reading it; a partial that names a `mode` itself stays authoritative.
+/// partial's number without any render reading it. That holds for a partial that names the mode `custom` too; one
+/// that names another mode stays authoritative.
 pub(crate) fn merge_settings_for_photo(
     d: &DevelopSettings,
     partial: &Value,
@@ -666,8 +717,12 @@ pub fn specs() -> Vec<CommandSpec> {
                     }
                     refit_crop_angle(angle, before, d, dims);
                 };
+                let one_wb_number = vals.iter().any(|(k, _)| k == "wb.temp" || k == "wb.tint");
                 let control = (vals.len() == 1).then(|| history_control_id(&vals[0].0));
                 if let Some(ids) = super::photo_ids(p, "develop.set")? {
+                    if one_wb_number {
+                        s.recheck_as_shot_wb(&ids);
+                    }
                     let single = ids.len() == 1;
                     let ops = ids
                         .iter()
@@ -687,11 +742,14 @@ pub fn specs() -> Vec<CommandSpec> {
                     return ok();
                 }
                 let id = active(s, "develop.set")?;
+                if one_wb_number {
+                    s.recheck_as_shot_wb(&[id]);
+                }
                 let info = s.source_info(id);
                 let dims = crop_dims(s, id);
                 let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
                 apply(&mut d, &info, dims);
-                s.names_wb = vals.iter().any(|(k, _)| k.starts_with("wb."));
+                s.names_wb = NamedWb::of_controls(vals.iter().map(|(k, _)| k.as_str()));
                 s.set_develop_control(id, d, &label, control)?;
                 ok()
             }
@@ -701,6 +759,9 @@ pub fn specs() -> Vec<CommandSpec> {
             let spec = controls::find(&c).ok_or_else(|| bad("develop.adjust", "unknown control"))?;
             let delta = f64_req(p, "delta", "develop.adjust")?;
             let id = active(s, "develop.adjust")?;
+            if c == "wb.temp" || c == "wb.tint" {
+                s.recheck_as_shot_wb(&[id]);
+            }
             let (info, dims) = (s.source_info(id), crop_dims(s, id));
             let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
             let before = d.crop.geometry;
@@ -715,7 +776,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let v = shown_value(&d, &c).unwrap_or(spec.default);
             controls::set(&mut d, &c, v + delta);
             refit_crop_angle(c == CROP_ANGLE, before, &mut d, dims);
-            s.names_wb = c.starts_with("wb.");
+            s.names_wb = NamedWb::of_controls([c.as_str()]);
             s.set_develop_control(id, d, spec.label, Some(history_control_id(&c)))?;
             ok()
         }),
@@ -733,17 +794,29 @@ pub fn specs() -> Vec<CommandSpec> {
             {
                 return Err(bad("develop.merge", why));
             }
-            let info = s.source_info(id);
             let before = s.develop_of(id).unwrap_or_default();
-            let mut d = merge_settings_for_photo(&before, &partial, &info).map_err(|e| bad("develop.merge", e.to_string()))?;
-            crate::upright_transfer::settle_json(&before, &mut d, &partial);
-            if partial.get("infrared").is_some() && d.infrared {
-                check_infrared(s, id, &d.profile.id, "develop.merge")?;
+            let merged = |s: &mut Session| -> Result<DevelopSettings> {
+                let info = s.source_info(id);
+                let mut d = merge_settings_for_photo(&before, &partial, &info).map_err(|e| bad("develop.merge", e.to_string()))?;
+                crate::upright_transfer::settle_json(&before, &mut d, &partial);
+                if partial.get("infrared").is_some() && d.infrared {
+                    check_infrared(s, id, &d.profile.id, "develop.merge")?;
+                }
+                // (a changed balance choice without a measurement of its own measures the scan again)
+                super::negative::measure_for_choice(s, id, &before, &mut d, &partial, "develop.merge")?;
+                Ok(d)
+            };
+            // (settings that are refused leave the photo's as-shot white as it is too)
+            let as_shot = |s: &Session| s.catalog.photo(id).and_then(|p| p.as_shot_wb);
+            let stored = as_shot(s);
+            let mut d = merged(s)?;
+            let keeps_a_number = wb_partial_names_one_field(&partial) && !commit_works_out_auto(&partial, &before, &d);
+            // (measuring a scan can decode the file, which records its white: the number kept above is the old one's then)
+            if keeps_a_number && (s.recheck_as_shot_wb(&[id]) || as_shot(s) != stored) {
+                d = merged(s)?;
             }
-            // (a changed balance choice without a measurement of its own measures the scan again)
-            super::negative::measure_for_choice(s, id, &before, &mut d, &partial, "develop.merge")?;
             // (a white balance the merge names is asked for, also during a drag: see `edit_naming_wb`)
-            s.names_wb = wb_partial_names_a_field(&partial);
+            s.names_wb = wb_named_by_partial(&partial);
             // a partial that names white balance numbers but no mode on a photo already on Auto sets those numbers
             // (Auto keeps its mode and reads them back); a partial that names Auto, or brings it, is the photo's own
             // Auto, worked out by the commit
@@ -837,10 +910,17 @@ pub fn specs() -> Vec<CommandSpec> {
             has_active,
             |s, p| {
                 let sec = section_param(p, "develop.resetSection")?;
-                edit_if_changed(s, "develop.resetSection", &format!("Reset {}", sec.label()), sec == Section::Color, false, |d| {
-                    d.reset_section(sec);
-                    Ok(())
-                })
+                edit_if_changed(
+                    s,
+                    "develop.resetSection",
+                    &format!("Reset {}", sec.label()),
+                    (sec == Section::Color).then_some(NamedWb::BOTH),
+                    false,
+                    |d| {
+                        d.reset_section(sec);
+                        Ok(())
+                    },
+                )
             }
         ),
         cmd!("develop.resetControl", "Reset Control", [], None, "{control, interaction?: number}", has_active, |s, p| {
@@ -849,8 +929,8 @@ pub fn specs() -> Vec<CommandSpec> {
             let dims = crop_dims(s, active(s, "develop.resetControl")?);
             // (a white balance control reset on a photo on Auto sets its number and keeps the mode: the numbers are stored as
             // they are, not worked out on the photo again)
-            let wb = c.starts_with("wb.");
-            edit_if_changed(s, "develop.resetControl", spec.label, wb, wb, |d| {
+            let wb = NamedWb::of_controls([c.as_str()]);
+            edit_if_changed(s, "develop.resetControl", spec.label, wb, wb.is_some(), |d| {
                 let before = d.crop.geometry;
                 controls::reset(d, &c);
                 refit_crop_angle(c == CROP_ANGLE, before, d, dims);
@@ -1005,7 +1085,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("develop.sectionEnabled", "Toggle Section", [], None, "{section: string, enabled: bool, interaction?: number}", has_active, |s, p| {
             let sec = str_param(p, "section").ok_or_else(|| bad("develop.sectionEnabled", "missing section"))?.to_string();
             let on = bool_or(p, "enabled", true);
-            edit_if_changed(s, "develop.sectionEnabled", "Toggle Section", false, false, |d| {
+            edit_if_changed(s, "develop.sectionEnabled", "Toggle Section", None, false, |d| {
                 if d.section_enabled(&sec) != on {
                     d.set_section_enabled(&sec, on);
                 }
@@ -1136,10 +1216,13 @@ pub fn specs() -> Vec<CommandSpec> {
                 let mode: WbMode =
                     serde_json::from_value(p.get("mode").cloned().unwrap_or(json!("custom"))).map_err(|e| bad("develop.wb", e.to_string()))?;
                 let id = active(s, "develop.wb")?;
-                // (the pixels first: reading the photo again can change its facts)
+                // (the pixels first: reading the photo again can change its facts, its as-shot white among them)
                 let src = match mode {
                     WbMode::Auto => Some(s.source_now(id, SourceLevel::Thumb).map_err(|e| bad("develop.wb", e))?),
-                    _ => None,
+                    _ => {
+                        s.recheck_as_shot_wb(&[id]);
+                        None
+                    }
                 };
                 let info = s.source_info(id);
                 let (mut t, mut tint) = match (mode, src) {
@@ -1162,7 +1245,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 // The resolved temperature/tint is stored, so rendering never depends on the mode; the
                 // mode is kept for the UI's WB dropdown.
                 // (Auto was worked out above, on the photo as it is now: stored as it is, not worked out again)
-                edit_naming_wb_as(s, "develop.wb", "White Balance", true, mode == WbMode::Auto, |d| {
+                // (on Custom, a number that isn't given is the as-shot one)
+                let given = |k: &str| Some(p.get(k).and_then(Value::as_f64).is_some());
+                let named = NamedWb { temp: given("temp"), tint: given("tint") };
+                edit_naming_wb_as(s, "develop.wb", "White Balance", Some(named), mode == WbMode::Auto, |d| {
                     lightcraft_pipeline::local::normalize_wb(d, &info);
                     d.wb.mode = mode;
                     d.wb.temp = t;
@@ -1190,7 +1276,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let side = wb_sample::actual_side(size, src.width.max(src.height));
                 let patch = lightcraft_raster::Rgb32f::filled(4, 4, wb_sample::sample_point_with(&src, d.orientation, x, y, side, positive));
                 let (t, tint) = lightcraft_pipeline::auto::auto_wb(&patch, &info);
-                edit_naming_wb(s, "develop.wbPick", "White Balance", true, |d| {
+                edit_naming_wb(s, "develop.wbPick", "White Balance", Some(NamedWb::BOTH), |d| {
                     lightcraft_pipeline::local::normalize_wb(d, &info);
                     d.wb.mode = WbMode::Custom;
                     d.wb.temp = t;
@@ -1966,8 +2052,11 @@ pub fn specs() -> Vec<CommandSpec> {
                 let spec = controls::find(&ctl).ok_or_else(|| bad(c, format!("unknown control `{ctl}`")))?;
                 let delta = f64_req(p, "delta", c)?;
                 let label = format!("Quick Develop: {}", spec.label);
-                let ops: Vec<Op> = s
-                    .targets(p)?
+                let ids = s.targets(p)?;
+                if ctl == "wb.temp" || ctl == "wb.tint" {
+                    s.recheck_as_shot_wb(&ids);
+                }
+                let ops: Vec<Op> = ids
                     .into_iter()
                     .filter_map(|id| s.develop_of(id).map(|d| (id, d)))
                     .filter_map(|(id, d)| {
@@ -2066,17 +2155,18 @@ pub fn specs() -> Vec<CommandSpec> {
                 // a preset that names white balance numbers and no mode, applied to a photo on Auto: the numbers are set (Auto
                 // keeps its mode and reads them back), as `develop.merge` does; the photo's own Auto is worked out for the rest
                 let mut numbers: Vec<PhotoId> = Vec::new();
+                let mut read = crate::media::HeaderReads::new();
                 for id in ids {
                     let Some(before) = s.develop_of(id) else { continue };
                     // the same composition, white balance preparation and final scale as previews and import
                     // (`Session::preset_composed`, issues #2159 and #2910); the commit works an Auto white balance the preset brings out on the photo's own pixels ([`Session::refresh_auto_wb_in`])
                     // (a profile made for another camera than this photo's stays off it, counted for the report)
-                    let Some((mut next, kept_own, fallbacks)) = s.preset_composed_reporting(id, &preset, amount) else { continue };
+                    let Some((mut next, kept_own, fallbacks)) = compose_to_apply(s, id, &before, &preset, amount, &mut read) else { continue };
                     kept += usize::from(fallbacks.merge_failed);
                     masks_skipped += fallbacks.masks_skipped;
                     // (a preset that names only the balance choice measures the scan again)
                     // (a photo whose scan can't be measured keeps its own settings, as its preview shows, and doesn't stop the others)
-                    if let Err(e) = super::negative::measure_for_preset_choice(s, id, &before, &mut next, &preset.settings, "preset.apply") {
+                    if let Err(e) = measure_to_apply(s, id, &before, &mut next, &preset, amount) {
                         log::warn!("Measuring photo {} for preset {}: {e}", id.0, preset.id);
                         continue;
                     }

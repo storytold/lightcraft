@@ -529,10 +529,18 @@ impl DecodedSource {
     ///
     /// A lens profile from the lens database is the catalog's too ([`pinned_lens`]): the decoder looks the lens up in
     /// the database in use when it reads the file, which may be newer than the one the photo's profile came from.
+    ///
+    /// A smart preview from a build that misread the as-shot white ([`possible_as_shot`]) still has that one: the
+    /// catalog's stands in for it, once that was read again.
     pub fn info_or(&self, header: SourceInfo) -> SourceInfo {
+        let white = |i: &SourceInfo| (i.as_shot_temp, i.as_shot_tint);
+        let kelvin = |i: &SourceInfo| i.raw && !i.relative_wb;
+        let misread = |i: &SourceInfo| self.from_proxy && kelvin(i) && kelvin(&header) && !possible_as_shot(white(i));
         match &self.info {
             // (the imported profiles are the job's snapshot: the decoder never has them)
             Some(info) => SourceInfo {
+                as_shot_temp: if misread(info) { header.as_shot_temp } else { info.as_shot_temp },
+                as_shot_tint: if misread(info) { header.as_shot_tint } else { info.as_shot_tint },
                 native_long: info.native_long.or(header.native_long),
                 native_size: info.native_size.or(header.native_size),
                 lens: pinned_lens(info.lens, header.lens),
@@ -542,6 +550,13 @@ impl DecodedSource {
             None => SourceInfo { camera_tone: self.camera_tone.or(header.camera_tone), ..header },
         }
     }
+}
+
+/// Whether a raw can have been shot at this white balance (Kelvin, tint): one outside the sliders' range was misread by
+/// an earlier build (issue #6754).
+pub(crate) fn possible_as_shot((temp, tint): (f64, f64)) -> bool {
+    let fits = |control: &str, v: f64| lightcraft_develop::controls::find(control).is_none_or(|c| (c.min..=c.max).contains(&v));
+    fits("wb.temp", temp) && fits("wb.tint", tint)
 }
 
 /// The lens profile a render uses: the file's own correction as decoded (`decoded`, it is part of the file), else the

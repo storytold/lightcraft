@@ -678,6 +678,12 @@
 - On Windows, choosing photos on a camera or phone in the Import Photos dialog says that they have no path there, and
   that **File ▸ Import from Device** imports them. Nothing happened before (#4155).
 
+### White balance edits no longer start from a wrong As Shot value stored by an earlier version
+- Some raws, such as downsized Sony A7 IV files, were added with an impossible As Shot white balance (about 1691 K,
+  tint −190). When an agent or a preset set only Temp or only Tint before the photo was opened, the other number came
+  from it, and the photo got a strong colour cast. LightCraft now reads the file's white balance again first
+  (issue #6754).
+
 ### Hide photos until you restart
 - **Photo ▸ Hide Until Restart** (also in the grid's right-click menu) takes the selected photos out of the grid, the
   filmstrip and the map while you cull, without rejecting, rating or removing them. A collapsed stack goes whole. A

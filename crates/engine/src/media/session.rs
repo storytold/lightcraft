@@ -5,6 +5,11 @@ use super::source::{PreviewLoader, RENDER_CACHE_VERSION, SourceLevel, SourceRef,
 use super::{Arc, DevelopSettings, Hash128, Hasher128, MediaKind, Op, Photo, PhotoId, RenderRequest, Rendered, Rgb32f, Source, SourceInfo};
 use crate::wb_sample::{WbLoadJob, WbLoaded, WbSourceKey};
 
+/// What one command read of the headers of each file, by its path: a photo and its virtual copies share one, and it is read
+/// once for all of them. `None`: it couldn't be read. With each, the file's stamp from just before that read: the file there by
+/// now can be another one.
+pub(crate) type HeaderReads = std::collections::HashMap<String, (Option<crate::import::RestoreStamp>, Option<super::ProbeInfo>)>;
+
 /// Every render uses the same interpretation, including original-cache fallback
 /// and relative white balance. Keep the existing decoder-specific ORF identity.
 pub(super) fn render_interpretation(p: &Photo, settings: &DevelopSettings) -> u64 {
@@ -1144,6 +1149,71 @@ impl crate::Session {
         }
         let read = (info.as_shot_temp, info.as_shot_tint);
         (read.0.is_finite() && read.1.is_finite() && p.as_shot_wb != Some(read)).then_some(read)
+    }
+
+    /// Read the headers of `ids` again where the catalog's as-shot white balance can't be right: an earlier build
+    /// stored about 1691 K / −190 for some raws (issue #6754), and an edit of one white balance number made before
+    /// the photo is decoded would start from it. Such a value lies outside the sliders' range, so no other photo's
+    /// file is read. Each file is read once. Only one with the content hash the catalog has says something about the
+    /// photo: another one can be at its path now, and without either hash nothing rules that out. One that can't
+    /// be read now (offline, or online-only: reading it would download it) keeps its value; a later edit tries again,
+    /// but not the rest of the same command or drag. Bookkeeping, not an undo step.
+    /// Returns whether a value was recorded.
+    pub(crate) fn recheck_as_shot_wb(&mut self, ids: &[PhotoId]) -> bool {
+        self.recheck_as_shot_wb_with(ids, &mut HeaderReads::new())
+    }
+
+    /// [`Self::recheck_as_shot_wb`] for a command that asks photo by photo: with what it has `read` so far.
+    pub(crate) fn recheck_as_shot_wb_with(&mut self, ids: &[PhotoId], read: &mut HeaderReads) -> bool {
+        let mut recorded = false;
+        let Some(probe) = self.media.file_probe.clone() else { return recorded };
+        for &id in ids {
+            let Some(p) = self.catalog.photo(id) else { continue };
+            let impossible = p.as_shot_wb.is_some_and(|wb| !super::source::possible_as_shot(wb));
+            let Source::File { path } = &p.source else { continue };
+            if !impossible || !p.develops_raw() || p.relative_wb() || self.media.as_shot_unread.contains(&id) {
+                continue;
+            }
+            // (without a hash to compare with, the read, which takes the whole file, could tell nothing)
+            let Some(known) = crate::cmd::missing::stored_hash(p) else { continue };
+            if self.media.availability.is_offline(path) || (self.media.online_only)(std::path::Path::new(path)) {
+                self.media.as_shot_unread.insert(id);
+                continue;
+            }
+            // (taken before the read: a file put there during it is read by a later edit)
+            let stamp = read.get(path).map_or_else(|| crate::import::restore_stamp(path), |(stamp, _)| *stamp);
+            if self.media.as_shot_rechecked.get(&id).is_some_and(|other| other.is_none() || *other == stamp) {
+                self.media.as_shot_unread.insert(id);
+                continue;
+            }
+            // (someone waits for the edit: the read doesn't queue behind background decodes)
+            let (_, info) = read.entry(path.clone()).or_insert_with(|| (stamp, crate::memory::urgently(|| probe(path)).ok()));
+            let Some(info) = info.as_ref() else {
+                self.media.as_shot_unread.insert(id);
+                continue;
+            };
+            let own = info.content_hash.as_deref() == Some(known);
+            if own || stamp.is_some() {
+                self.media.as_shot_rechecked.insert(id, stamp.filter(|_| !own));
+            } else {
+                // (another file, and nothing to tell by when it changes: a later edit reads it again)
+                self.media.as_shot_unread.insert(id);
+            }
+            if !own {
+                continue;
+            }
+            // (only the value: a file now read on another scale, which gives none here, is for Reload from Disk)
+            let Some(Op::SetAsShotWb { wb: Some(wb), .. } | Op::SetSourceWb { wb: Some(wb), .. }) =
+                crate::cmd::convert::reload_wb_op(p, info, &p.meta.camera, true)
+            else {
+                continue;
+            };
+            match self.apply_system(Op::SetAsShotWb { id, wb: Some(wb) }) {
+                Ok(_) => recorded = true,
+                Err(e) => log::warn!("photo {}: as-shot white balance not recorded: {e}", id.0),
+            }
+        }
+        recorded
     }
 
     /// Synchronous render (CLI, MCP, tests).

@@ -45,7 +45,7 @@ pub(crate) use quick::{decoder_key, uses_infrared};
 #[cfg(test)]
 pub(crate) use render::BEFORE_WRITING_CACHED;
 pub use render::{ONLINE_ONLY, OriginalKeys, RenderJob, RenderResult, ScreenFrame, develop, develop_reporting, fit_cached, fit_for_display};
-pub(crate) use session::{FrameRead, LearnedFacts};
+pub(crate) use session::{FrameRead, HeaderReads, LearnedFacts};
 #[cfg(test)]
 use settings_hash::SETTINGS_HASH_ENTRIES;
 use settings_hash::SettingsHashes;
@@ -82,6 +82,12 @@ pub struct MediaCache {
     /// Frames that failed automatic film measurement on a read that may not be cached (a batch, a
     /// paste), with the fingerprint of the scan read. Dropped when a preview of other pixels arrives.
     unmeasurable_scans: HashMap<PhotoId, (NegativeFrame, Hash128)>,
+    /// Photos whose header was read again for their as-shot white balance ([`crate::Session::recheck_as_shot_wb`]). With
+    /// a stamp, that was another file than the photo's: it isn't read again until the file at the path changes.
+    pub(crate) as_shot_rechecked: HashMap<PhotoId, Option<crate::import::RestoreStamp>>,
+    /// The photos whose header couldn't be read for that in the running command, or in the drag it belongs to: the rest
+    /// of it, a drag's commit included, doesn't try them again and goes on with the white it started from.
+    pub(crate) as_shot_unread: HashSet<PhotoId>,
     /// The shapes each photo's original decoded to; they outlive the pixels ([`crate::Session::stored_shape_is_wrong`]).
     shapes: HashMap<PhotoId, source::KnownShapes>,
     /// What preview builds found out for [`Self::shapes`] and the session hasn't learnt yet.
