@@ -66,10 +66,7 @@ fn finish(app: &mut LightcraftApp, ctx: &egui::Context, params: Value, mut copie
     match (r, originals) {
         (Ok(answer), Some(originals)) => remove(app, ctx, answer, originals),
         // the library could not be saved, so on disk it still names the originals: they stay, for Undo too
-        (Err(e), Some(originals)) => {
-            originals.keep(&mut app.session);
-            app.toast_error(ctx, format!("{} {}", e.message, crate::i18n::tr("The original folder was kept beside the copy.")));
-        }
+        (Err(e), Some(originals)) => keep(app, ctx, &e.message, originals),
         (Err(e), None) => {
             app.toast_error(ctx, e.message);
             drop_copy(app, copied);
@@ -87,13 +84,26 @@ fn drop_copy(app: &mut LightcraftApp, copied: CopiedFolder) {
     let _ = crate::tasks::spawn(app, REMOVING, None, move || drop(copied), |_, _, ()| {});
 }
 
+fn keep(app: &mut LightcraftApp, ctx: &egui::Context, why: &str, originals: Originals) {
+    originals.keep(&mut app.session);
+    app.toast_error(ctx, format!("{why} {}", crate::i18n::tr("The original folder was kept beside the copy.")));
+}
+
+/// Removes the originals once the library on disk names the copy; while it can't be written, they stay.
 fn remove(app: &mut LightcraftApp, ctx: &egui::Context, mut answer: Value, originals: Originals) {
+    let saved = app.session.flush_log_later().map_err(|e| e.to_string());
     let started = crate::tasks::spawn(
         app,
         REMOVING,
         Some("folderMove"),
-        move || originals.remove(),
-        move |app, ctx, kept| {
+        move || match saved.and_then(|wait| wait().map_err(|e| e.to_string())) {
+            Ok(()) => (originals.remove(), None),
+            Err(e) => (Some(e), Some(originals)),
+        },
+        move |app, ctx, (kept, unsaved)| {
+            if let Some(originals) = unsaved {
+                return keep(app, ctx, &kept.unwrap_or_default(), originals);
+            }
             if let Some(kept) = kept {
                 answer["originalKept"] = json!(kept);
             }

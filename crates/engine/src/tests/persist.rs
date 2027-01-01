@@ -963,6 +963,50 @@ fn a_folder_moved_to_another_drive_unsaved_keeps_its_originals_for_undo() {
     assert!(back && copy_gone && original.exists());
 }
 
+/// `folder.move` to another drive, its Undo and the Undo after that, each while the log takes the change but can't get it
+/// onto the disk: a stop then leaves a library that names the old place, so the files stay in both, and the answer says
+/// so. Saved again, the step back removes the copy.
+#[test]
+fn a_folder_on_another_drive_keeps_both_sides_until_the_library_is_on_disk() {
+    let dir = super::TestDir::new("unflushed-folder-move");
+    let Some(other) = super::move_to_share::other_device(&dir) else { return };
+    let share = other.join(format!("lc-share-unflushed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&share);
+    std::fs::create_dir_all(&share).unwrap();
+    let store = Flaky::default();
+    let mut s = open(&store, false);
+    std::fs::create_dir_all(dir.join("trip")).unwrap();
+    let (original, copy) = (dir.join("trip/a.jpg"), share.join("trip/a.jpg"));
+    std::fs::write(&original, b"A").unwrap();
+    let id = s.catalog.alloc_photo_id();
+    let source = Source::File { path: original.to_string_lossy().into() };
+    s.commit("Add", Op::AddPhoto { photo: Box::new(Photo::new(id, source, "a.jpg", "JPEG", 60, 40, "")) }).unwrap();
+    let there = || (original.exists(), copy.exists());
+    let p = json!({"path": dir.join("trip").to_string_lossy(), "into": share.to_string_lossy()});
+    let stuck = |on| store.flush_times_out.store(on, Ordering::SeqCst);
+    stuck(true);
+    let moved = s.execute("folder.move", &p);
+    let after_move = there();
+    stuck(false);
+    let taken_back = s.execute("edit.undo", &json!({}));
+    let after_undo = there();
+    let again = s.execute("edit.redo", &json!({}));
+    let after_redo = there();
+    stuck(true);
+    let undone = s.execute("edit.undo", &json!({}));
+    let after_stuck_undo = there();
+    stuck(false);
+    let last = s.execute("edit.redo", &json!({}));
+    let and_back = s.execute("edit.undo", &json!({}));
+    let at_the_end = there();
+    let _ = std::fs::remove_dir_all(&share);
+    assert!(moved.unwrap()["originalKept"].is_string());
+    assert!(taken_back.is_ok() && again.is_ok() && last.is_ok() && and_back.is_ok(), "{taken_back:?} {again:?} {last:?} {and_back:?}");
+    assert_eq!((after_move, after_undo, after_redo), ((true, true), (true, false), (false, true)));
+    assert!(undone.unwrap()["undone"].as_str().is_some_and(|said| said.contains("kept")));
+    assert_eq!((after_stuck_undo, at_the_end), ((true, true), (true, false)));
+}
+
 /// A failed compaction is not a failed command: the command's own records were appended.
 #[test]
 fn failed_snapshot_does_not_fail_the_command() {

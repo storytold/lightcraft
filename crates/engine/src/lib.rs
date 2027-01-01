@@ -1026,9 +1026,9 @@ pub struct Session {
     /// Set by a command that has made or erased files a caller must learn of even when the catalog can't be saved: the
     /// save's error is then `notSaved` in its result, in place of [`EngineError::NotSaved`]; consumed when the command ends.
     pub(crate) not_saved_in_result: bool,
-    /// What an undo or redo that moved a folder to another drive had to leave of the original, and why; taken by the
-    /// step's result.
-    pub(crate) folder_kept: Option<String>,
+    /// The folder change of the undo or redo step just applied, and the copies it came with, until
+    /// [`Session::settle_folder_step`] removes what the step left over.
+    folder_step: (Option<cmd::browse::FolderChange>, Option<rename::KeptCopies>),
     /// The running command published files whose History boundaries are still queued, perhaps from an earlier export:
     /// a failed save is that command's too, though it added no record of its own. Consumed when the command ends.
     pub(crate) boundary_to_save: bool,
@@ -1417,7 +1417,7 @@ impl Session {
             skip_auto_write: false,
             skip_auto_version: false,
             not_saved_in_result: false,
-            folder_kept: None,
+            folder_step: (None, None),
             boundary_to_save: false,
             boundary_unsaved: false,
             prefs_not_saved_told: false,
@@ -2613,6 +2613,9 @@ impl Session {
             Some(at) => self.pending_log.truncate(at),
             None => self.pending_log.push(e.op),
         }
+        if let (_, Some(kept)) = self.settle_folder_step() {
+            log::warn!("{kept}");
+        }
         // The step is gone, so what it displaced comes back.
         drop(self.undo.splice(..0, before.oldest));
         self.restore_redo(before.redo);
@@ -2707,6 +2710,7 @@ impl Session {
         // (consumed when the command ends: a call outside one must not hold back a later command's write)
         self.skip_auto_write |= e.leave_sidecars && self.depth > 0;
         self.pending_log.push(e.op);
+        let (copies, kept) = self.settle_folder_step();
         forget_mask_marks(&mut self.redo, displaced);
         self.redo.push(UndoEntry {
             label: e.label.clone(),
@@ -2714,7 +2718,7 @@ impl Session {
             folder: e.folder.as_ref().map(FolderMove::reversed),
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
-            copies: e.copies.take(),
+            copies,
             trash,
             stem_shares: std::mem::take(&mut e.stem_shares),
             album_selection,
@@ -2723,7 +2727,6 @@ impl Session {
             leave_sidecars: e.leave_sidecars,
             masks_in_place,
         });
-        let kept = self.folder_kept.take().map(|why| format!("some of the original folder was kept: {why}"));
         Ok(noted(undo_label_text(&e.label).to_string(), note.or(kept)))
     }
 
@@ -2858,6 +2861,7 @@ impl Session {
         // (consumed when the command ends: a call outside one must not hold back a later command's write)
         self.skip_auto_write |= e.leave_sidecars && self.depth > 0;
         self.pending_log.push(e.op);
+        let (copies, kept) = self.settle_folder_step();
         forget_mask_marks(&mut self.undo, displaced);
         self.undo.push(UndoEntry {
             label: e.label.clone(),
@@ -2865,7 +2869,7 @@ impl Session {
             folder: e.folder.as_ref().map(FolderMove::reversed),
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
-            copies: e.copies.take(),
+            copies,
             trash,
             stem_shares: std::mem::take(&mut e.stem_shares),
             album_selection,
@@ -2882,7 +2886,6 @@ impl Session {
         {
             log::warn!("library: the folder {} was made again, but its record is not on disk yet: {err}", f.to);
         }
-        let kept = self.folder_kept.take().map(|why| format!("some of the original folder was kept: {why}"));
         Ok(noted(undo_label_text(&e.label).to_string(), note.or(kept)))
     }
 
@@ -2961,6 +2964,25 @@ impl Session {
             }
         }
         Ok(Some(unchanged))
+    }
+
+    /// Remove what an applied undo or redo step left over of a folder on two drives → the copies the opposite step has to
+    /// carry, and a note on what was kept. Called once the step is queued for the library's log: until the library on disk
+    /// names the files that stay, both folders do.
+    fn settle_folder_step(&mut self) -> (Option<rename::KeptCopies>, Option<String>) {
+        let (change, copies) = std::mem::take(&mut self.folder_step);
+        let unsaved = |e: EngineError| Some(format!("both folders were kept, as the library could not be saved: {e}"));
+        match (change.filter(cmd::browse::FolderChange::is_copy), copies) {
+            (Some(change), _) => match self.persist_and_flush() {
+                Ok(()) => (None, change.finish().map(|why| format!("some of the original folder was kept: {why}"))),
+                Err(e) => (change.into_copies(), unsaved(e)),
+            },
+            (None, Some(copies)) if copies.unused(&self.catalog) => match self.persist_and_flush() {
+                Ok(()) => (None, copies.remove().err().map(|why| format!("some of the copied folder was kept: {why}"))),
+                Err(e) => (Some(copies.turned()), unsaved(e)),
+            },
+            (None, copies) => (copies.map(rename::KeptCopies::turned), None),
+        }
     }
 
     /// Apply an undo/redo op, first renaming the step's folder and moving the files its renames
@@ -3042,8 +3064,7 @@ impl Session {
         match self.apply_through(op.clone(), Catalog::apply, true, verified.as_ref()) {
             Ok(mut inv) => {
                 self.remember_committed_develop(op, true);
-                self.folder_kept = change.take().and_then(cmd::browse::FolderChange::finish);
-                entry.copies = own_copies.and_then(|c| c.step_taken(&self.catalog));
+                self.folder_step = (change.take(), own_copies);
                 if !completed.is_empty() {
                     rename::repair_inverse_names(&mut inv);
                 }

@@ -957,6 +957,10 @@ impl Copied {
         let known: HashSet<&Path> = self.files.iter().chain(&self.dirs).map(|(o, _)| o.path.as_path()).collect();
         for (dir, _) in &self.dirs {
             watch.check()?;
+            // (a link put in a folder's place would lead to files outside)
+            if !is_real_folder(&dir.path) {
+                return changed(&dir.path);
+            }
             for entry in std::fs::read_dir(&dir.path)? {
                 let p = entry?.path();
                 if !known.contains(p.as_path()) && !self.companions.contains(&p) {
@@ -972,15 +976,20 @@ impl Copied {
     /// file that arrived after its folder was copied keeps its folder). The first error, after
     /// trying everything.
     pub(crate) fn remove_originals(&self) -> std::io::Result<()> {
-        remove_checked(self.files.iter().map(|(o, c)| (o, still_holds(c), c)), self.dirs.iter().map(|(o, _)| o))
+        remove_checked(self.files.iter().map(|(o, c)| (o, still_holds(c), c)), &self.dirs.iter().map(|(o, _)| o.path.as_path()).collect::<Vec<_>>())
     }
 
     /// The move is taken back while the originals are all still in place: remove the copies the
     /// same way (one changed since stays, with its folder, and so does one whose original is gone; an original edited
     /// since is the newer of the two).
     pub(crate) fn remove_copies(&self) -> std::io::Result<()> {
-        remove_checked(self.files.iter().map(|(o, c)| (c, is_there(o), o)), self.dirs.iter().map(|(_, c)| c))
+        remove_checked(self.files.iter().map(|(o, c)| (c, is_there(o), o)), &self.dirs.iter().map(|(_, c)| c.path.as_path()).collect::<Vec<_>>())
     }
+}
+
+/// A folder itself, not a link to one.
+fn is_real_folder(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
 }
 
 fn is_there(f: &Checked) -> bool {
@@ -1015,19 +1024,18 @@ impl KeptCopies {
         }
     }
 
-    /// The catalog took the step: remove the copies when no photo points at them any more, else what the opposite
-    /// step carries. A step taken only in part before can end with photos on both sides, whichever way it went, so the
-    /// catalog itself is asked.
-    pub(crate) fn step_taken(self, catalog: &lightcraft_catalog::Catalog) -> Option<KeptCopies> {
+    /// The catalog took the step: whether the copies can go, as no photo points at them any more; else the opposite step
+    /// carries them on. A step taken only in part before can end with photos on both sides, whichever way it went, so
+    /// the catalog itself is asked.
+    pub(crate) fn unused(&self, catalog: &lightcraft_catalog::Catalog) -> bool {
         let copies: HashSet<&Path> = self.copied.files.iter().map(|(_, c)| c.path.as_path()).collect();
         let in_use = |s: &lightcraft_catalog::Source| matches!(s, lightcraft_catalog::Source::File { path } if copies.contains(Path::new(path)));
-        if !self.to_originals || catalog.photos().any(|p| in_use(&p.source)) {
-            return Some(self.turned());
-        }
-        if let Err(e) = self.copied.remove_copies() {
-            log::warn!("the folder copied to another drive was taken back, but some of the copy was kept: {e}");
-        }
-        None
+        self.to_originals && !catalog.photos().any(|p| in_use(&p.source))
+    }
+
+    /// Remove the copies, once they are [`Self::unused`] and the library on disk says so too. The error names what was kept.
+    pub(crate) fn remove(self) -> std::io::Result<()> {
+        self.copied.remove_copies().inspect_err(|e| log::warn!("some of a folder's copy on another drive was kept: {e}"))
     }
 }
 
@@ -1084,11 +1092,15 @@ fn copy_tree(a: &Path, b: &Path, copied: &mut Copied, at: &Copying<'_>) -> std::
 /// Remove `files`, then `dirs` when empty. A file is first moved aside to a hidden name, so no
 /// one can put another file under its name in the meantime, and removed only when it is still the
 /// one checked; otherwise it gets its name back. Each comes with the other file of its pair, and stays when that one
-/// isn't there to stand in for it (`false`): it may be the last one.
-fn remove_checked<'a>(files: impl Iterator<Item = (&'a Checked, bool, &'a Checked)>, dirs: impl Iterator<Item = &'a Checked>) -> std::io::Result<()> {
+/// isn't there to stand in for it (`false`): it may be the last one. `dirs` ends with the folder all of them are in;
+/// where a link took the place of one, nothing behind it is touched.
+fn remove_checked<'a>(files: impl Iterator<Item = (&'a Checked, bool, &'a Checked)>, dirs: &[&Path]) -> std::io::Result<()> {
     let mut first = Ok(());
+    let inside = |p: &Path| dirs.last().is_none_or(|top| p.ancestors().skip(1).take_while(|d| d.starts_with(top)).all(is_real_folder));
     for (f, other_there, other) in files {
-        let removed = if other_there {
+        let removed = if !inside(&f.path) {
+            Err(std::io::Error::other(format!("{} is not in the folder that was copied any more, so it was kept", f.path.display())))
+        } else if other_there {
             remove_if_unchanged(f)
         } else {
             Err(std::io::Error::other(format!("{} is missing or has changed, so {} was kept", other.path.display(), f.path.display())))
@@ -1098,8 +1110,10 @@ fn remove_checked<'a>(files: impl Iterator<Item = (&'a Checked, bool, &'a Checke
         }
     }
     for d in dirs {
-        if let Err(e) = std::fs::remove_dir(&d.path) {
-            first = first.and(Err(std::io::Error::new(e.kind(), format!("{}: {e}", d.path.display()))));
+        // (Windows would remove the link)
+        let removed = if is_real_folder(d) { std::fs::remove_dir(d) } else { Err(std::io::ErrorKind::NotADirectory.into()) };
+        if let Err(e) = removed {
+            first = first.and(Err(std::io::Error::new(e.kind(), format!("{}: {e}", d.display()))));
         }
     }
     first
@@ -1482,7 +1496,7 @@ mod folder_move_tests {
         let source = Source::File { path: b.join("a.jpg").to_string_lossy().into() };
         catalog.apply(Op::AddPhoto { photo: Box::new(Photo::new(id, source, "a.jpg", "JPEG", 60, 40, "")) }).unwrap();
         let could = kept.can_step().is_ok();
-        let still_tracked = kept.clone().step_taken(&catalog).is_some();
+        let still_tracked = !kept.unused(&catalog);
         let copy = b.join("a.jpg").exists();
         std::fs::remove_file(a.join("a.jpg")).unwrap();
         let can = kept.can_step().is_ok();
@@ -1500,13 +1514,13 @@ mod folder_move_tests {
         std::fs::write(a.join("a.jpg"), b"A").unwrap();
         let kept = super::KeptCopies::new(unwatched(|w| move_folder_across_volumes(&a, &b, w)).unwrap());
         let catalog = lightcraft_catalog::Catalog::default();
-        let back = kept.turned().step_taken(&catalog);
-        let after_away = b.join("a.jpg").exists();
-        let left = back.map(|k| k.step_taken(&catalog));
+        let away = kept.clone().turned().unused(&catalog);
+        let back = kept.unused(&catalog);
+        kept.remove().unwrap();
         let (after_back, original) = (b.exists(), a.join("a.jpg").exists());
         std::fs::remove_dir_all(&dir).unwrap();
-        assert!(after_away, "still tracked, still there");
-        assert!(matches!(left, Some(None)) && !after_back && original);
+        assert!(!away && back);
+        assert!(!after_back && original);
     }
 
     /// Stopped part-way, the copy leaves nothing at the destination and every original in place.
@@ -1558,6 +1572,26 @@ mod folder_move_tests {
         });
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(seen, [(true, false); 4]);
+    }
+
+    /// A link that took the place of a folder inside leads to files outside: the copy isn't taken for the folder, and
+    /// nothing behind the link is removed, though the files there are the very ones that were copied.
+    #[cfg(unix)]
+    #[test]
+    fn nothing_behind_a_link_put_in_a_folders_place_is_removed() {
+        let dir = scratch("swapped");
+        let (a, outside) = (dir.join("trip"), dir.join("outside"));
+        std::fs::create_dir_all(a.join("sub")).unwrap();
+        std::fs::write(a.join("sub/a.jpg"), b"A").unwrap();
+        let copied = unwatched(|w| move_folder_across_volumes(&a, &dir.join("copy"), w)).unwrap();
+        std::fs::rename(a.join("sub"), &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, a.join("sub")).unwrap();
+        let whole = unwatched(|w| copied.still_whole(w)).is_ok();
+        let removed = copied.remove_originals();
+        let there = outside.join("a.jpg").exists();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!whole && removed.is_err());
+        assert!(there, "the file behind the link stays");
     }
 
     /// A folder and a file with names at the length limit copy and are removed: the temporary names fit too.

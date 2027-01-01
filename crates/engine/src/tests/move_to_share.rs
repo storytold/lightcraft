@@ -465,7 +465,9 @@ fn undo_across_devices_says_what_it_left_behind() {
     let mode = |p: std::path::PathBuf, m| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m));
     mode(share.join("trip"), 0o500).unwrap();
     let undone = s.execute("edit.undo", &json!({}));
-    mode(share.join("trip"), 0o700).unwrap();
+    if share.join("trip").exists() {
+        mode(share.join("trip"), 0o700).unwrap();
+    }
     let _ = mode(dir.0.join("local/trip"), 0o700);
     let left = share.join("trip/a.jpg").exists();
     let _ = std::fs::remove_dir_all(&share);

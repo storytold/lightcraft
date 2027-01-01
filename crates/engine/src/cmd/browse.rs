@@ -484,7 +484,8 @@ impl Drop for CopiedFolder {
 pub struct Originals(FolderChange);
 
 impl Originals {
-    /// Remove them; what had to be kept, if anything, and why.
+    /// Remove them, once the library that points at the copy is on disk ([`Session::flush_log_later`]; else
+    /// [`Self::keep`] them); what had to be kept, if anything, and why.
     pub fn remove(self) -> Option<String> {
         self.0.finish()
     }
@@ -492,9 +493,10 @@ impl Originals {
     /// Keep them beside the copy: the move was applied but the library could not be saved, so on disk it still names
     /// them. Undo then points the photos back at them and removes the copy, rather than moving the folder onto them.
     pub fn keep(self, s: &mut Session) {
-        let is_this_move = |e: &crate::UndoEntry| e.folder.as_ref().is_some_and(|f| f.from == self.0.to && f.to == self.0.from);
-        if s.undo.last().is_some_and(is_this_move) {
-            keep_both(s, self.0);
+        let is_this_move = |e: &&mut crate::UndoEntry| e.folder.as_ref().is_some_and(|f| f.from == self.0.to && f.to == self.0.from);
+        // (not always the last step: the library can turn out unsaved after the next edit)
+        if let Some(e) = s.undo.iter_mut().rev().find(is_this_move) {
+            e.copies = self.0.into_copies();
         }
     }
 }
@@ -992,6 +994,14 @@ pub(crate) fn move_folder(s: &mut Session, from: &str, to: &str) -> std::result:
     let (from, to) = check_folder_move(s, from, to)?;
     let change = rename_folder_on_disk(&from, &to)?;
     let (moved, change) = commit_folder_move(s, &from, &to, change)?;
+    // the originals go only once the library on disk names the copy (a save that fails is the command's error, unless
+    // the next try succeeds)
+    if change.is_copy()
+        && let Err(e) = s.persist_and_flush()
+    {
+        keep_both(s, change);
+        return Ok(Moved { kept: Some(e.to_string()), ..moved });
+    }
     Ok(Moved { kept: change.finish(), ..moved })
 }
 

@@ -277,3 +277,32 @@ fn a_move_to_another_drive_stopped_after_the_last_file_is_not_applied() {
     assert!(dir.0.join("trip/a.png").exists(), "the folder is where it was");
     assert_eq!(std::fs::read_dir(&there.0).unwrap().count(), 0, "nothing is left on the other drive");
 }
+
+/// The log's own thread took the move but can't write it: the library on disk still names the originals, so they stay
+/// beside the copy, the message says so, and Undo after another edit has been undone goes back to them.
+#[cfg(unix)]
+#[test]
+fn a_move_to_another_drive_keeps_the_originals_while_the_log_cannot_be_written() {
+    use lightcraft_catalog::fault::{self, Step};
+    let dir = Scratch::new("other-drive-unwritten");
+    let Some(there) = other_drive(&dir, "unwritten") else { return };
+    let library = dir.path("Library");
+    let (mut h, _, _) = app_with_trip_in(&dir, Some(&library));
+    let ids: Vec<u64> = h.app.session.catalog.photos().map(|p| p.id.0).collect();
+    let ctx = egui::Context::default();
+    crate::panels::left::move_folder_to(&mut h.app, &ctx, &dir.path("trip"), &there.path(""));
+    crate::tasks::wait_until_ready(&mut h.app, crate::folder_copy::COPYING);
+    let fail = |step| if step == Step::Write { Err(std::io::Error::other("the drive is gone (test)")) } else { Ok(()) };
+    fault::install(std::path::Path::new(&library), Arc::new(fail));
+    h.step();
+    h.app.run("photo.rate", json!({"rating": 3, "ids": ids})).ok();
+    let done = h.step_until(SETTLE, |h| h.app.tasks.is_empty());
+    let both = dir.0.join("trip/a.png").exists() && there.0.join("trip/a.png").exists();
+    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    fault::remove(std::path::Path::new(&library));
+    assert!(done && both, "both folders stay: {toast:?}");
+    assert!(h.step_until(SETTLE, |h| h.app.session.unsaved().is_none()), "saving works again");
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(dir.0.join("trip/a.png").exists() && !there.0.join("trip").exists(), "Undo goes back to the originals");
+}
