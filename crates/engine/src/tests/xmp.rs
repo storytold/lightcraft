@@ -1639,6 +1639,29 @@ fn another_apps_later_edits_in_a_dng_we_made_are_read() {
     }
 }
 
+/// The same two blocks in a JPEG describe what its pixels already show, so the photo keeps its edits in the library.
+#[test]
+fn another_apps_later_edits_in_a_jpeg_leave_the_photos_own() {
+    let scene = lightcraft_catalog::Source::Demo { scene: 0 };
+    let mut made = lightcraft_catalog::Photo::new(lightcraft_catalog::PhotoId(1), scene, "a.nef", "nef", 32, 24, "2027-01-01T00:00:00");
+    std::sync::Arc::make_mut(&mut made.develop).light.exposure = 0.7;
+    let ours = crate::sidecar::sidecar_packet(&made, &lightcraft_catalog::Catalog::new());
+    let crs = r#"<rdf:Description xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:ProcessVersion="6.7" crs:Shadows2012="+40""#;
+    let src = temp_dir("jpeg-edited-later");
+    let file = src.join("a.jpg");
+    write_jpeg_xmp(&file, &ours.replacen("<rdf:Description", crs, 1));
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    s.execute("develop.set", &json!({"control": "light.contrast", "value": -10})).unwrap();
+    let edited = s.develop_of(id).unwrap();
+    let read = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(read["failed"], json!([]));
+    assert_eq!(s.develop_of(id).unwrap(), edited);
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 fn warm_green_raw_dng(w: usize, h: usize) -> Vec<u8> {
     use lightcraft_raw::{ColorData, DngCompression, DngWriteOptions, RawFormat, color::has_matrix, decode, write_dng};
 

@@ -26,13 +26,17 @@ const MAX_LENS_BLUR_STROKES: usize = 2000;
 /// built-in ones (raws: capture sharpening and colour noise reduction, embedded lens corrections), as at import, with the
 /// white balance of its current as-shot reference. A fresh start renders with the current process (a section or slider
 /// reset doesn't change it).
-pub(crate) fn fresh_settings(s: &Session, id: PhotoId) -> DevelopSettings {
-    let photo = s.catalog.photo(id);
-    let fresh = match photo.and_then(|p| p.import_look.clone()) {
-        Some(look) => (*look).clone(),
+fn fresh_settings(s: &Session, id: PhotoId) -> DevelopSettings {
+    s.catalog.photo(id).map_or_else(DevelopSettings::default, |photo| fresh_settings_of(s, photo))
+}
+
+/// [`fresh_settings`] of `photo` as given (its record may be newer than the catalog's).
+pub(crate) fn fresh_settings_of(s: &Session, photo: &lightcraft_catalog::Photo) -> DevelopSettings {
+    let fresh = match &photo.import_look {
+        Some(look) => (**look).clone(),
         None => {
-            let info = s.source_info(id);
-            let defaults = photo.map(|p| p.camera_defaults()).unwrap_or_default();
+            let info = s.source_info_of(photo);
+            let defaults = photo.camera_defaults();
             let wb =
                 lightcraft_develop::WhiteBalance { mode: WbMode::AsShot, temp: info.as_shot_temp, tint: info.as_shot_tint, ..Default::default() };
             let mut fresh = DevelopSettings { wb, ..defaults };

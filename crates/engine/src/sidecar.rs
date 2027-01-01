@@ -3164,8 +3164,10 @@ impl Session {
     fn sidecar_op_on(&self, id: PhotoId, p: &lightcraft_catalog::Photo, sc: SidecarData) -> Op {
         let sc = sc.resolve_label(&self.catalog);
         let mut q = p.clone();
-        if sc.replaces_ours {
-            let fresh = crate::cmd::develop::fresh_settings(self, id);
+        // (a rendered file's embedded settings are in its pixels already and were left out: nothing replaces the edits then)
+        let replaces_ours = sc.replaces_ours && sc.develop.is_some();
+        if replaces_ours {
+            let fresh = crate::cmd::develop::fresh_settings_of(self, p);
             q.develop = Arc::new(DevelopSettings { orientation: p.develop.orientation, ..fresh });
         }
         let merged = merge_into(&mut q, &sc, &self.lut_profiles, &(self.clock)());
@@ -3186,7 +3188,7 @@ impl Session {
         }
         if merged.develop || q.develop != p.develop {
             let supplied = match &sc.develop {
-                Some(DevelopPatch::Partial(v)) if !sc.replaces_ours => crate::Supplied::of_partial(v),
+                Some(DevelopPatch::Partial(v)) if !replaces_ours => crate::Supplied::of_partial(v),
                 _ => crate::Supplied::ALL,
             };
             ops.extend(self.develop_op_reloaded(id, p, (*q.develop).clone(), "Read Metadata from File", supplied));
