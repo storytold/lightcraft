@@ -112,10 +112,21 @@ fn record_fallback(reason: String) {
     *LAST_FALLBACK.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason);
 }
 
+/// Why the GPU is not used again after a failure (real, or simulated on this thread), if it had one.
+fn stopped_reason() -> Option<String> {
+    let r = if BROKEN.load(Ordering::Relaxed) {
+        BROKEN_REASON.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_else(|| "device error".into())
+    } else {
+        broken_here()?
+    };
+    Some(format!("stopped after a GPU failure: {r}"))
+}
+
 /// Why renders do not use the GPU, or `None` when they do (or will, once the device is created).
 /// E.g. "disabled by LIGHTCRAFT_GPU=0", "software adapter (llvmpipe …) skipped", "device lost …".
 /// While the render device is turned away because another device's creation passed its time limit
-/// ([`creation_refused`]), that creation's reason. Never blocks.
+/// ([`creation_refused`]), that creation's reason. Also set, for as long as that lasts, while the
+/// device is still working on a render that timed out. Never blocks.
 pub fn unavailable_reason() -> Option<String> {
     if let Some(why) = env_off_reason() {
         return Some(why.into());
@@ -126,18 +137,16 @@ pub fn unavailable_reason() -> Option<String> {
     if shutting_down() {
         return Some("LightCraft is closing".into());
     }
-    if BROKEN.load(Ordering::Relaxed) {
-        let r = BROKEN_REASON.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_else(|| "device error".into());
-        return Some(format!("stopped after a GPU failure: {r}"));
-    }
-    if let Some(r) = broken_here() {
-        return Some(format!("stopped after a GPU failure: {r}"));
+    if let Some(why) = stopped_reason() {
+        return Some(why);
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
         match GPU.get() {
             Some(Err(e)) => Some(e.clone()),
-            Some(Ok(_)) => None,
+            Some(Ok(g)) if g.behind() => Some("the GPU is still working on a render that timed out".into()),
+            // asked again: `behind` may be what finds the device lost
+            Some(Ok(_)) => stopped_reason(),
             // no render device yet: still to be created, or turned away for now ([`creation_refused`])
             None => init::refused(),
         }
@@ -679,9 +688,32 @@ impl Drop for WarmUpHold {
     }
 }
 
+/// Whether `gpu` can start a render now: not while it still works on one that timed out.
+#[cfg(not(target_arch = "wasm32"))]
+fn takes_renders(gpu: &ctx::Gpu) -> bool {
+    // (`enabled` last: `behind` may be what finds the device lost)
+    !gpu.behind() && enabled()
+}
+
 /// Whether a usable GPU adapter exists and GPU rendering is enabled (creates the device on first
-/// use).
+/// use). `false` while the device is still working on a render that timed out.
 pub fn available() -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        enabled() && device().is_some_and(takes_renders)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        false
+    }
+}
+
+/// Whether the GPU is in use: as [`available`] (it too creates the device on first use), but also
+/// `true` while the device is still working on a render that timed out. A caller that plans a longer
+/// job (a batch export) asks this. It does not poll the device, so a late render that finishes
+/// meanwhile cannot change the answer; asking [`available`] and then whether the GPU is only busy could
+/// get `false` from both.
+pub fn in_use() -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     {
         enabled() && device().is_some()
@@ -1032,6 +1064,9 @@ fn run(
         // in flight until this returns; not tried once the process is ending (issue #620)
         let _work = exit::enter().ok_or(Fallback::NotTried)?;
         let gpu = device().ok_or(Fallback::NotTried)?;
+        if !takes_renders(gpu) {
+            return Err(Fallback::NotTried);
+        }
         // marked on disk while the driver renders (until a first render succeeded, or one runs long)
         let mut marked = backend::render_guard();
         let ext = stages.map(|c| c.extension::<GpuStages>());
@@ -1119,7 +1154,7 @@ fn conclude(
                     gpu.trim(0);
                     format!("{what}: {}", f.reason)
                 }
-                ctx::FailKind::Limit | ctx::FailKind::Blank => format!("{what}: {}", f.reason),
+                ctx::FailKind::Limit | ctx::FailKind::Blank | ctx::FailKind::Timeout => format!("{what}: {}", f.reason),
             };
             log::warn!("gpu: rendering on the CPU instead: {reason}");
             if render::profiling() {
