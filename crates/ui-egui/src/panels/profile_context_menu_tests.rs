@@ -54,17 +54,25 @@ fn imported_profile_tile_offers_rename_move_and_delete_but_a_built_in_one_only_t
     h.run_steps(3);
     right_click(&mut h, "profileCell:lc.cine.teal-amber");
     assert!(h.query_by_label("Add to Favorites").is_some());
-    for entry in ["Rename…", "Move to Group", "Delete Profile"] {
+    for entry in ["Rename…", "Move to Group", "Delete Profile…"] {
         assert!(h.query_by_label(entry).is_none(), "built-in: {entry}");
     }
     h.key_press(egui::Key::Escape);
     h.run_steps(3);
     right_click(&mut h, &format!("profileCell:{id}"));
-    for entry in ["Add to Favorites", "Rename…", "Move to Group", "Delete Profile"] {
+    for entry in ["Add to Favorites", "Rename…", "Move to Group", "Delete Profile…"] {
         assert!(h.query_by_role_and_label(Role::MenuItem, entry).is_some(), "imported: {entry} is a named menu item");
     }
-    h.get_by_label("Delete Profile").click();
+    h.get_by_label("Delete Profile…").click();
     h.run_steps(3);
+    // asked also though nothing uses it (#6347), without the album: there are no photos to put in one
+    let dlg = h.state().ui.dialog.clone().expect("the question");
+    assert!(
+        matches!(&dlg, crate::state::Dialog::DeleteProfiles { group: false, usage, album: false, .. } if usage.presets.is_empty() && usage.photos == 0),
+        "{dlg:?}"
+    );
+    assert!(h.state().session.profile_info(&id).is_some(), "nothing deleted before the answer");
+    crate::dialogs::confirm_dialog(h.state_mut(), &dlg).unwrap();
     assert!(h.state().session.profile_info(&id).is_none(), "deleted");
 }
 
@@ -138,8 +146,79 @@ fn imported_group_header_offers_rename_and_delete_but_built_in_ones_do_not() {
     h.get_by_label("Delete Group…").click();
     h.run_steps(3);
     assert!(
-        matches!(&h.state().ui.dialog, Some(crate::state::Dialog::DeleteProfileGroup { group, ids, .. }) if group == "Imported" && ids.len() == 1)
+        matches!(&h.state().ui.dialog, Some(crate::state::Dialog::DeleteProfiles { group: true, name, usage, .. }) if name == "Imported" && usage.ids.len() == 1)
     );
+}
+
+/// The active photo uses the imported profile and Delete Profile… was clicked on that: the profile's id, the photo and
+/// the question.
+fn asked_to_delete_a_used_profile() -> (Harness<'static, LightcraftApp>, String, lightcraft_catalog::PhotoId, crate::state::Dialog) {
+    let (mut h, id) = harness();
+    h.state_mut().run("develop.profile", json!({"id": id})).unwrap();
+    let photo = h.state().session.active().unwrap();
+    h.run_steps(3);
+    right_click(&mut h, &format!("profileCell:{id}"));
+    h.get_by_label("Delete Profile…").click();
+    h.run_steps(3);
+    let dlg = h.state().ui.dialog.clone().expect("the question");
+    (h, id, photo, dlg)
+}
+
+/// #6347: Delete Profile… on a profile a photo uses asks first, saying what uses it; nothing is deleted until the
+/// question is answered. Delete then moves the photo to Color and puts it in the album the ticked box asks for.
+#[test]
+fn delete_profile_asks_first_when_a_photo_uses_it() {
+    let (mut h, id, photo, dlg) = asked_to_delete_a_used_profile();
+    assert!(
+        matches!(&dlg, crate::state::Dialog::DeleteProfiles { group: false, usage, album: true, .. } if usage.presets.is_empty() && usage.photos == 1),
+        "{dlg:?}"
+    );
+    assert!(h.state().session.profile_info(&id).is_some(), "nothing deleted before the answer");
+    crate::dialogs::confirm_dialog(h.state_mut(), &dlg).unwrap();
+    let session = &h.state().session;
+    assert!(session.profile_info(&id).is_none(), "deleted");
+    assert_eq!(session.catalog.photo(photo).unwrap().develop.profile.id, "lc.color");
+    assert!(session.catalog.albums().any(|a| a.photos == vec![photo] && a.name.contains("Ctx")), "the album of the photo");
+}
+
+/// The question is refused when what uses the profile changed meanwhile (an agent): applied to another photo too, or to
+/// that one in place of the first, so as many photos use it as when it was asked.
+#[test]
+fn delete_profile_question_refuses_when_its_use_changed_since_it_was_asked() {
+    for swapped in [false, true] {
+        let (mut h, id, first, dlg) = asked_to_delete_a_used_profile();
+        let other = h.state_mut().session.visible_cloned().into_iter().find(|p| *p != first).unwrap();
+        if swapped {
+            h.state_mut().run("develop.profile", json!({"id": "lc.color"})).unwrap();
+        }
+        h.state_mut().run("library.select", json!({"ids": [other.0], "active": other.0})).unwrap();
+        h.state_mut().run("develop.profile", json!({"id": id})).unwrap();
+        assert!(crate::dialogs::confirm_dialog(h.state_mut(), &dlg).is_err(), "swapped: {swapped}");
+        assert!(h.state().session.profile_info(&id).is_some(), "nothing was deleted (swapped: {swapped})");
+    }
+}
+
+/// A profile that can't be deleted stays, and the message says that nothing was deleted, which profile and why.
+#[test]
+fn a_deletion_that_fails_says_nothing_was_deleted() {
+    let (mut h, _) = harness();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("ctx.cube");
+    std::fs::write(&file, CUBE).unwrap();
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    app.session.open_library(dir.path().join("lib"), true).unwrap();
+    let r = app.run("profile.import", json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let id = r["imported"][0]["id"].as_str().unwrap().to_string();
+    // a folder in the copy's place: removing it as a file fails (as a file in use does)
+    let copy = std::path::PathBuf::from(&app.session.lut_profiles[0].file);
+    std::fs::remove_file(&copy).unwrap();
+    std::fs::create_dir_all(&copy).unwrap();
+    ask_deletion(app, &ctx, "Ctx Look", Some(&id));
+    let dlg = app.ui.dialog.clone().expect("the question");
+    let said = crate::dialogs::confirm_dialog(app, &dlg).unwrap_err();
+    assert!(said.starts_with("Nothing was deleted.") && said.contains("Ctx Look"), "{said}");
+    assert!(app.session.profile_info(&id).is_some());
 }
 
 #[test]

@@ -92,7 +92,7 @@ fn right_click_on_a_dropdown_row_offers_rename_move_and_delete_for_imported_prof
     go(&mut h, "ui.clickWidget", "dropdown:profile");
     go(&mut h, "ui.hoverWidget", &format!("profileMenu:lutGroupMenu:{FOLDER}"));
     right_click(&mut h, "profileMenu:group:lut:imported-0");
-    for entry in ["Rename…", "Move to Group", "Delete Profile"] {
+    for entry in ["Rename…", "Move to Group", "Delete Profile…"] {
         assert!(has_text(&h, entry), "imported row: {entry}");
     }
     assert!(h.painted_text().iter().any(|s| s.ends_with("Favorites")), "favourite entry");
@@ -102,7 +102,7 @@ fn right_click_on_a_dropdown_row_offers_rename_move_and_delete_for_imported_prof
     go(&mut h, "ui.hoverWidget", "profileMenu:groupMenu:Cinematic");
     right_click(&mut h, "profileMenu:group:lc.cine.teal-amber");
     assert!(h.painted_text().iter().any(|s| s.ends_with("Favorites")), "favourite entry");
-    for entry in ["Rename…", "Move to Group", "Delete Profile"] {
+    for entry in ["Rename…", "Move to Group", "Delete Profile…"] {
         assert!(!has_text(&h, entry), "built-in row: {entry}");
     }
 }
@@ -302,13 +302,8 @@ fn the_browser_does_not_restore_a_hover_for_a_profile_that_no_longer_fits() {
     assert!(ctx.data(|m| m.get_temp::<(lightcraft_catalog::PhotoId, String)>(saved)).is_none(), "the saved hover is dropped");
 }
 
-/// #6346: a photo whose profile was deleted names the profile as missing in the Profile dropdown, to screen readers
-/// too, not as "Color" (which it doesn't render as), and offers no Amount for it.
-#[test]
-fn a_deleted_profile_shows_as_missing_in_the_dropdown() {
-    let mut h = edit_view(false);
-    h.view.ctx.enable_accesskit();
-    // a profile read from XMP: usable without a file
+/// An imported profile `lut:gone`, “Gone Look”, read from XMP: usable without a file.
+fn import_gone_look(h: &mut Headless) {
     h.app.session.lut_profiles.push(lightcraft_engine::cmd::lut_profiles::LutProfile {
         id: "lut:gone".into(),
         name: "Gone Look".into(),
@@ -317,6 +312,16 @@ fn a_deleted_profile_shows_as_missing_in_the_dropdown() {
         look: Some(Default::default()),
         imported_as: None,
     });
+}
+
+/// #6346: a photo whose profile was deleted names the profile as missing in the Profile dropdown, to screen readers
+/// too, not as "Color" (which it doesn't render as), and offers no Amount for it. Deleting moves the photo to Color
+/// (#6347); Undo takes it back to the deleted profile.
+#[test]
+fn a_deleted_profile_shows_as_missing_in_the_dropdown() {
+    let mut h = edit_view(false);
+    h.view.ctx.enable_accesskit();
+    import_gone_look(&mut h);
     let combo = |h: &Headless, name: &str| {
         h.view.accesskit.as_ref().unwrap().nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::ComboBox && n.label() == Some(name))
     };
@@ -328,22 +333,65 @@ fn a_deleted_profile_shows_as_missing_in_the_dropdown() {
     run(&mut h, "develop.profile");
     assert!(combo(&h, "Gone Look") && widget(&h, "slider:profile.amount").is_some(), "applied, with its Amount");
     run(&mut h, "profile.deleteImported");
+    assert!(combo(&h, "Color") && !combo(&h, "Gone Look"), "deleted: the photo moved to Color");
+    let r = h.request("engine.execute", json!({"command": "edit.undo", "params": {}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
     assert!(combo(&h, "Missing Profile") && !combo(&h, "Gone Look") && !combo(&h, "Color"), "deleted: named as missing");
     assert!(widget(&h, "slider:profile.amount").is_none(), "deleted: no Amount");
+}
+
+/// #6347: the Delete Profile… question says what uses the profile and offers the album box, ticked, as a named,
+/// checked checkbox for screen readers; unticked, Delete makes no album. No box when an album can hold none of the photos.
+#[test]
+fn the_delete_question_names_what_uses_the_profile_and_offers_the_album() {
+    let mut h = edit_view(false);
+    h.view.ctx.enable_accesskit();
+    import_gone_look(&mut h);
+    let r = h.request("engine.execute", json!({"command": "develop.profile", "params": {"id": "lut:gone"}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let usage = crate::panels::profiles::profile_usage(&mut h.app, &json!({"id": "lut:gone"})).unwrap();
+    let library = h.app.session.library_generation();
+    let ask = |h: &mut Headless, usage: &crate::state::ProfileUsage| {
+        h.app.ui.dialog = Some(crate::state::Dialog::DeleteProfiles {
+            group: false,
+            name: "Gone Look".into(),
+            usage: usage.clone().into(),
+            album: usage.for_album > 0,
+            library,
+        });
+        h.settle(SETTLE);
+    };
+    let label = "Create an album with the affected photos";
+    let checkbox = |h: &Headless| {
+        h.view
+            .accesskit
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == egui::accesskit::Role::CheckBox && n.label() == Some(label))
+            .map(|(_, n)| n.toggled())
+    };
+    ask(&mut h, &crate::state::ProfileUsage { for_album: 0, ..usage.clone() });
+    assert_eq!(checkbox(&h), None, "no album to offer");
+    ask(&mut h, &usage);
+    let said = crate::panels::profiles::usage_line(&usage).unwrap();
+    assert!(has_text(&h, &said), "{said}: {:?}", h.painted_text());
+    assert_eq!(checkbox(&h), Some(Some(egui::accesskit::Toggled::True)), "a named checkbox, ticked");
+    go(&mut h, "ui.clickWidget", "check:profileDeleteAlbum");
+    assert_eq!(checkbox(&h), Some(Some(egui::accesskit::Toggled::False)), "unticked");
+    let albums = h.app.session.catalog.albums().count();
+    go(&mut h, "ui.clickWidget", "button:dialogOk");
+    assert!(h.app.ui.dialog.is_none() && h.app.session.profile_info("lut:gone").is_none(), "deleted");
+    assert_eq!(h.app.session.catalog.albums().count(), albums, "no album when unticked");
 }
 
 #[test]
 fn deleting_the_profile_mid_drag_ends_the_amount_drag() {
     use egui::{Event, Modifiers, PointerButton};
     let mut h = edit_view(false);
-    h.app.session.lut_profiles.push(lightcraft_engine::cmd::lut_profiles::LutProfile {
-        id: "lut:gone".into(),
-        name: "Gone Look".into(),
-        group: FOLDER.into(),
-        file: String::new(),
-        look: Some(Default::default()),
-        imported_as: None,
-    });
+    import_gone_look(&mut h);
     let run = |h: &mut Headless, command: &str| {
         let r = h.request("engine.execute", json!({"command": command, "params": {"id": "lut:gone"}}), T);
         assert_eq!(r["ok"], true, "{command}: {r}");

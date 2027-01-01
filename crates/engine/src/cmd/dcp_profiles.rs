@@ -70,12 +70,16 @@ pub fn register_all(s: &mut Session, profiles: Option<&Path>) {
 }
 
 /// The copy of saved profile file `file` in the open library's profiles folder `dir`, when it is there under the
-/// same name and `file` is not already it. The name is the part after the last `/` or `\`: a library made on Windows
-/// keeps Windows paths, whose `\` isn't a separator to `Path` on macOS or Linux (the copies' own names hold neither).
+/// same name and `file` is not already it.
 pub(super) fn library_copy(dir: &Path, file: &str) -> Option<PathBuf> {
-    let saved = Path::new(file);
-    let here = dir.join(Path::new(file.rsplit(['/', '\\']).next()?).file_name()?);
-    (here != saved && here.is_file()).then_some(here)
+    copy_path(dir, file).filter(|here| here != Path::new(file) && here.is_file())
+}
+
+/// Where the copy of saved profile file `file` belongs in the profiles folder `dir`. The name is the part after the last
+/// `/` or `\`: a library made on Windows keeps Windows paths, whose `\` isn't a separator to `Path` on macOS or Linux
+/// (the copies' own names hold neither).
+pub(super) fn copy_path(dir: &Path, file: &str) -> Option<PathBuf> {
+    Some(dir.join(Path::new(file.rsplit(['/', '\\']).next()?).file_name()?))
 }
 
 /// `.dcp` files under `paths` (folders searched), each once, as first given.
@@ -174,47 +178,15 @@ pub fn import_files(s: &mut Session, paths: &[String]) -> Result<(Vec<Value>, Ve
     Ok((imported, failed))
 }
 
-/// The library's copy of `entry`'s file: the saved path inside the library's `Profiles/` folder. A path with `..` in
-/// it is never the library's copy (it could lead out of the folder), and neither is a file outside it (the user's own).
-fn library_file(s: &Session, entry: &DcpEntry) -> Option<PathBuf> {
-    let dir = profiles_dir(s)?;
-    let file = Path::new(&entry.file);
-    (file != dir && file.starts_with(&dir) && !file.components().any(|c| c == std::path::Component::ParentDir)).then(|| file.to_path_buf())
-}
-
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "profile.deleteCamera";
     let id = str_param(p, "id").ok_or_else(|| bad(C, "missing id"))?.to_string();
-    let Some(i) = s.dcp_profiles.iter().position(|x| x.id == id) else {
+    if !s.dcp_profiles.iter().any(|x| x.id == id) {
         return Err(bad(C, format!("no imported camera profile `{id}`")));
-    };
-    // Forget the profile and save the prefs before touching its library copy, so a failed save leaves the profile
-    // and its file intact. A file outside the library is the user's and stays; a copy that can't be removed
-    // afterwards (in use, no access) stays behind and is returned in `failed` as `[file, reason]`, matching
-    // `profile.deleteImported` for LUT profiles.
-    let file = library_file(s, &s.dcp_profiles[i]);
-    let before = s.dcp_profiles.clone();
-    let (favorites, recent) = (s.profile_favorites.clone(), s.profile_recent.clone());
-    s.dcp_profiles.remove(i);
-    s.profile_favorites.retain(|f| f != &id);
-    s.profile_recent.retain(|f| f != &id);
-    s.save_prefs_or_undo(|s| {
-        s.dcp_profiles = before;
-        (s.profile_favorites, s.profile_recent) = (favorites, recent);
-    })?;
-    s.media.camera_profiles.remove(&id);
-    let mut stayed = Vec::new();
-    if let Some(f) = file
-        && !s.dcp_profiles.iter().any(|x| Path::new(&x.file) == f.as_path())
-        && !s.lut_profiles.iter().any(|x| Path::new(&x.file) == f.as_path())
-    {
-        match std::fs::remove_file(&f) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => stayed.push(json!([f.display().to_string(), e.to_string()])),
-        }
     }
-    Ok(json!({"deleted": id, "failed": stayed}))
+    let mut out = super::profile_delete::delete(s, p, C, std::slice::from_ref(&id))?;
+    out["deleted"] = json!(id);
+    Ok(out)
 }
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -233,7 +205,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Imported Camera Profile",
             [],
             None,
-            "{id: dcp:…} — photos using it develop with their file's own colour again → {deleted, failed: [[file, reason]]} (failed: a copy that could not be removed)",
+            "{id: dcp:…, album?: name, expect?: state} — the user presets and photos using it move to Color as with profile.deleteImported → {deleted, presets: [{id, name, group}], photos, inRecentlyDeleted, forAlbum, album?: id}",
             always,
             delete
         ),

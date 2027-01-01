@@ -346,7 +346,7 @@ impl Session {
     /// here, and the callers that store the result work out the photo's own (the commit of `preset.apply` on a photo
     /// in the catalog, and the import commit on its new records, whose pixels it reads first).
     ///
-    /// The settings the preset names are computed on the photo's import state ([`lightcraft_catalog::Photo::import_defaults`])
+    /// The settings the preset names are computed on the photo's import state ([`Session::import_settings_of`])
     /// when a default preset recorded one (`import_look`); a photo without one (its settings came
     /// from an XMP sidecar or a catalog import, which record none) composes them on its current
     /// settings instead, since the camera defaults are not its import state. Either way, the
@@ -381,7 +381,7 @@ impl Session {
         let photo = self.catalog.photo(id)?;
         // The original is read only below 100 %: the panel asks for every visible row at 100 % on
         // every frame, and then neither the import state nor a copy of the photo's settings is built.
-        let original = photo.import_look.as_ref().filter(|_| (amount - 1.0).abs() >= 1e-9).map(|_| photo.import_defaults());
+        let original = photo.import_look.as_ref().filter(|_| (amount - 1.0).abs() >= 1e-9).map(|_| self.import_settings_of(photo));
         // the photo's source is read only for a preset that needs it (one white balance number):
         // the panel asks for every visible row on every frame
         let info = if crate::cmd::wb_partial_names_one_field(&preset.settings) { self.source_info(id) } else { Default::default() };

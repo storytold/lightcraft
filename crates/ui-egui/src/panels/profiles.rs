@@ -11,7 +11,7 @@ use serde_json::json;
 
 use super::presets::cover_uv;
 use crate::icons::Icon;
-use crate::state::RightPanel;
+use crate::state::{ProfileUsage, RightPanel};
 use crate::theme::Tokens;
 use crate::widgets::{divider, icon_button, one_line};
 use crate::{HoverPreview, LightcraftApp};
@@ -327,9 +327,7 @@ pub(crate) fn profile_group_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, hea
             );
         }
         if MenuItem::new(crate::i18n::tr("Delete Group…")).show(ui).ran {
-            let ids = app.session.lut_profiles.iter().filter(|x| x.group == title).map(|x| x.id.clone()).collect();
-            app.ui.dialog =
-                Some(crate::state::Dialog::DeleteProfileGroup { group: title.to_string(), ids, library: app.session.library_generation() });
+            ask_deletion(app, ui.ctx(), title, None);
         }
     });
 }
@@ -617,40 +615,144 @@ pub(crate) fn profile_context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, t
             });
         }
         craft::ui::display::Divider::horizontal().show(ui);
-        if MenuItem::new(crate::i18n::tr("Delete Profile")).show(ui).ran {
-            match app.run("profile.deleteImported", json!({"id": p_id})) {
-                Ok(r) => {
-                    if let Some(said) = copies_left(&r) {
-                        app.toast_error(ui.ctx(), said);
-                    }
-                }
-                Err(e) => app.toast_error(ui.ctx(), e),
-            }
+        if MenuItem::new(crate::i18n::tr("Delete Profile…")).show(ui).ran {
+            ask_deletion(app, ui.ctx(), p_name, Some(p_id));
         }
     });
 }
 
-/// After Delete Group…: tell the user why it was refused, or which copies stayed behind (nothing when all went).
-pub(crate) fn tell_group_deletion(app: &mut LightcraftApp, ctx: &egui::Context, r: Result<serde_json::Value, String>) {
-    if let Some(said) = r.map_or_else(Some, |r| copies_left(&r)) {
-        app.toast_error(ctx, said);
+/// Ask whether to delete the profile `id` named `name`, or without an `id` the group `name`, also when nothing uses it: a
+/// deletion can't be undone.
+fn ask_deletion(app: &mut LightcraftApp, ctx: &egui::Context, name: &str, id: Option<&str>) {
+    let target = id.map_or_else(|| json!({"group": name}), |id| json!({"id": id}));
+    let usage = match profile_usage(app, &target) {
+        Ok(usage) => usage,
+        Err(e) => return app.toast_error(ctx, e),
+    };
+    let (library, album) = (app.session.library_generation(), usage.for_album > 0);
+    app.ui.dialog = Some(crate::state::Dialog::DeleteProfiles { group: id.is_none(), name: name.to_string(), usage: usage.into(), album, library });
+}
+
+/// Delete the profiles `usage` is about, after the DeleteProfiles question: refused when another library opened, or others
+/// use the profiles than when asked (an agent, Undo); else the profiles go, with the album the box asks for.
+pub(crate) fn confirm_deletion(
+    app: &mut LightcraftApp,
+    group: bool,
+    name: &str,
+    usage: &ProfileUsage,
+    album: bool,
+    library: u64,
+) -> Result<serde_json::Value, String> {
+    if library != app.session.library_generation() {
+        return Err(crate::i18n::tr("Another library was opened since you were asked: nothing was deleted").to_string());
+    }
+    let id = usage.ids.first();
+    let (command, mut params) = if group { ("profile.deleteGroup", json!({"group": name})) } else { ("profile.deleteImported", json!({"id": id})) };
+    params["expect"] = json!(usage.state);
+    if album {
+        params["album"] = json!(if group {
+            crate::i18n::tr_format!("Profile Group “{name}” (deleted)", name = name)
+        } else {
+            crate::i18n::tr_format!("Profile “{name}” (deleted)", name = name)
+        });
+    }
+    app.run_typed(command, params).map_err(|e| {
+        if e.kind == crate::ErrorKind::Changed {
+            return crate::i18n::tr("The profiles or what uses them changed since you were asked: nothing was deleted").to_string();
+        }
+        // all of them stay when it fails; an error about anything after the deletion (the photos' changes not written to
+        // disk yet) is told as it is
+        match id.and_then(|id| app.session.profile_info(id)) {
+            Some(_) => crate::i18n::tr_format!("Nothing was deleted. {reason}", reason = e.message),
+            None => e.message,
+        }
+    })
+}
+
+/// What `profile.usage` tells about `target` (`{id}` or `{group}`).
+pub(crate) fn profile_usage(app: &mut LightcraftApp, target: &serde_json::Value) -> Result<ProfileUsage, String> {
+    app.session.execute("profile.usage", target).map(|r| usage_in(&r)).map_err(|e| e.to_string())
+}
+
+/// The usage in the answer of `profile.usage`, or of a command that deleted profiles (without `ids` and `state`).
+fn usage_in(r: &serde_json::Value) -> ProfileUsage {
+    let text = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_string();
+    let count = |v: &serde_json::Value| v.as_u64().unwrap_or(0) as usize;
+    ProfileUsage {
+        ids: r["ids"].as_array().into_iter().flatten().map(text).collect(),
+        presets: r["presets"].as_array().into_iter().flatten().map(|p| text(&p["name"])).collect(),
+        photos: count(&r["photos"]),
+        recently_deleted: count(&r["inRecentlyDeleted"]),
+        for_album: count(&r["forAlbum"]),
+        state: text(&r["state"]),
     }
 }
 
-/// What to tell the user when a deleted profile's copy in the library could not be removed (`failed` of the answer of
-/// `profile.deleteImported` / `profile.deleteGroup`): the profile is gone, the file stays. `None` when all went.
-pub(crate) fn copies_left(r: &serde_json::Value) -> Option<String> {
-    let left: Vec<String> = r["failed"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|f| format!("{}: {}", f.get(0).and_then(|v| v.as_str()).unwrap_or_default(), f.get(1).and_then(|v| v.as_str()).unwrap_or_default()))
-        .collect();
-    if left.is_empty() {
-        return None;
+/// After Delete Profile… or Delete Group…: tell the user why nothing was deleted, else what moved to Color (nothing when
+/// nothing used the profiles).
+pub(crate) fn tell_profile_deletion(app: &mut LightcraftApp, ctx: &egui::Context, r: Result<serde_json::Value, String>) {
+    match r {
+        Err(e) => app.toast_error(ctx, e),
+        Ok(r) => {
+            if let Some(said) = moved_to_color(&r) {
+                app.toast(ctx, said);
+            }
+        }
     }
-    let more = if left.len() > 2 { "…" } else { "" };
-    Some(crate::i18n::tr_format!("Deleted, but a copy could not be removed from the library: {}{}", left[..left.len().min(2)].join("; "), more))
+}
+
+/// How many presets the DeleteProfiles question names before it only counts the rest.
+const NAMED_PRESETS: usize = 5;
+
+/// “1 preset” / “3 presets”; `None` for none.
+fn presets_counted(n: usize) -> Option<String> {
+    let s = crate::i18n::plural_s(n);
+    (n > 0).then(|| crate::i18n::tr_format!("{n} preset{}", s, n = n))
+}
+
+/// “1 photo” / “312 photos”; `None` for none.
+pub(crate) fn photos_counted(n: usize) -> Option<String> {
+    (n > 0).then(|| crate::i18n::photo_count_text(n))
+}
+
+/// “A and B”, either alone, or `None`.
+fn and(a: Option<String>, b: Option<String>) -> Option<String> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(crate::i18n::tr_format!("{a} and {b}", a = a, b = b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// What the DeleteProfiles question says uses the profiles: “Used by 2 presets (A, B) and 312 photos.” `None`: nothing.
+pub(crate) fn usage_line(usage: &ProfileUsage) -> Option<String> {
+    let named = usage.presets.iter().take(NAMED_PRESETS).map(String::as_str).collect::<Vec<_>>().join(", ");
+    let names = match usage.presets.len().saturating_sub(NAMED_PRESETS) {
+        0 => named,
+        more => format!("{named} {}", crate::i18n::tr_format!("+{n} more", n = more)),
+    };
+    let presets = presets_counted(usage.presets.len()).map(|p| crate::i18n::tr_format!("{presets} ({names})", presets = p, names = names));
+    let photos = photos_counted(usage.photos).map(|p| match usage.recently_deleted {
+        0 => p,
+        d => crate::i18n::tr_format!("{photos} ({d} in Recently Deleted)", photos = p, d = d),
+    });
+    and(presets, photos).map(|what| crate::i18n::tr_format!("Used by {what}.", what = what))
+}
+
+/// What a deletion's answer says moved to Color: “3 presets and 312 photos now use “Color”.”, and how many photos the new
+/// album holds (it can't hold all of them). `None`: nothing did.
+fn moved_to_color(r: &serde_json::Value) -> Option<String> {
+    let moved = usage_in(r);
+    let what = and(presets_counted(moved.presets.len()), photos_counted(moved.photos))?;
+    let said = if moved.presets.len() + moved.photos == 1 {
+        crate::i18n::tr_format!("Deleted. {what} now uses “Color”.", what = what)
+    } else {
+        crate::i18n::tr_format!("Deleted. {what} now use “Color”.", what = what)
+    };
+    let in_album = photos_counted(moved.for_album).filter(|_| r["album"].is_u64());
+    Some(match in_album {
+        Some(photos) => crate::i18n::tr_format!("{said} A new album holds {photos}.", said = said, photos = photos),
+        None => said,
+    })
 }
 
 /// What a profile tile says about an imported profile ([`profile_tile_note`]).

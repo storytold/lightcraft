@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use lightcraft_pipeline::lut::Lut3d;
 use serde_json::{Value, json};
 
-use super::{CommandSpec, always, bad, cmd, str_param};
+use super::{CommandSpec, always, bad, cmd, profile_delete, str_param};
 use crate::{Result, Session};
 
 /// One imported LUT profile.
@@ -452,7 +452,7 @@ pub(crate) fn profiles_dir(s: &Session) -> Option<PathBuf> {
 /// Most bytes of one `.cube` file. The parser accepts `LUT_3D_SIZE` up to 256 (16.8M entries,
 /// about 450 MB at 6-decimal lines), so the cap must stay above that or large profiles imported
 /// earlier would stop registering.
-const MAX_CUBE_BYTES: u64 = 1 << 30;
+pub(super) const MAX_CUBE_BYTES: u64 = 1 << 30;
 
 /// A `.cube` file's text; the opened file must be a regular file within [`MAX_CUBE_BYTES`].
 fn read_cube(path: &Path) -> std::io::Result<String> {
@@ -694,7 +694,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// A required text parameter: trimmed and not empty.
-fn text_param(p: &Value, key: &str, c: &str) -> Result<String> {
+pub(super) fn text_param(p: &Value, key: &str, c: &str) -> Result<String> {
     str_param(p, key).map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).ok_or_else(|| bad(c, format!("missing {key}")))
 }
 
@@ -702,6 +702,16 @@ fn text_param(p: &Value, key: &str, c: &str) -> Result<String> {
 /// edges): only not empty.
 fn existing_group_param(p: &Value, key: &str, c: &str) -> Result<String> {
     str_param(p, key).filter(|n| !n.trim().is_empty()).map(str::to_string).ok_or_else(|| bad(c, format!("missing {key}")))
+}
+
+/// The ids of the LUT profiles in the imported group `p.group` names, exactly (at least one).
+pub(super) fn existing_group(s: &Session, p: &Value, c: &str) -> Result<Vec<String>> {
+    let group = existing_group_param(p, "group", c)?;
+    let ids: Vec<String> = s.lut_profiles.iter().filter(|x| x.group == group).map(|x| x.id.clone()).collect();
+    if ids.is_empty() {
+        return Err(bad(c, format!("no imported profile group `{group}`")));
+    }
+    Ok(ids)
 }
 
 /// A group name from `p[key]`: also not the camera profiles' group (that one is not a folder of LUTs).
@@ -766,41 +776,12 @@ fn save_lists_or_undo(s: &mut Session, before: Lists) -> Result<()> {
     })
 }
 
-/// The library's copy of `p`'s file: the saved path inside the library's `Profiles/` folder. A path with `..` in it is
-/// never the library's copy (it could lead out of the folder), and neither is a file outside it (the user's own).
-fn library_file(s: &Session, p: &LutProfile) -> Option<PathBuf> {
+/// The library's copy of a profile's `file`: the saved path inside the library's `Profiles/` folder. A path with `..` in
+/// it is never the library's copy (it could lead out of the folder), and neither is a file outside it (the user's own).
+pub(super) fn library_file(s: &Session, file: &str) -> Option<PathBuf> {
     let dir = profiles_dir(s)?;
-    let file = Path::new(&p.file);
+    let file = Path::new(file);
     (file.starts_with(dir) && !file.components().any(|c| c == std::path::Component::ParentDir)).then(|| file.to_path_buf())
-}
-
-/// Forget the imported LUT profiles `ids` (and their place in the favourites and the recent list), then delete the
-/// library's copies of their files (never a file outside the library). The profiles go first and the prefs are saved
-/// before any file is touched, so a failed save changes nothing; a copy that can't be removed stays behind and is
-/// returned as `[file, reason]`. The caller refreshes the presets.
-fn remove_luts(s: &mut Session, ids: &[String]) -> Result<Vec<Value>> {
-    let before = lists(s);
-    let (favorites, recent) = (s.profile_favorites.clone(), s.profile_recent.clone());
-    let files: Vec<PathBuf> = s.lut_profiles.iter().filter(|x| ids.contains(&x.id)).filter_map(|x| library_file(s, x)).collect();
-    s.lut_profiles.retain(|x| !ids.contains(&x.id));
-    s.profile_favorites.retain(|f| !ids.contains(f));
-    s.profile_recent.retain(|f| !ids.contains(f));
-    s.save_prefs_or_undo(|s| {
-        (s.lut_profiles, s.dcp_profiles) = before;
-        (s.profile_favorites, s.profile_recent) = (favorites, recent);
-    })?;
-    for id in ids {
-        s.media.imported_profiles.remove(id);
-    }
-    let mut stayed = Vec::new();
-    for f in files {
-        match std::fs::remove_file(&f) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => stayed.push(json!([f.display().to_string(), e.to_string()])),
-        }
-    }
-    Ok(stayed)
 }
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -856,19 +837,20 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Imported Profile",
             [],
             None,
-            "{id: lut:… | dcp:…} → {deleted, failed: [[file, reason]]} (failed: a copy that could not be removed)",
+            "{id: lut:… | dcp:…, album?: name, expect?: state} — the user presets and photos using it move to Color (profile.usage tells which first): the photos in one undo step, a History step each at the end of their History (a photo gone back in History keeps its later steps); `album` puts those photos in a new album (not Local ones or ones in Recently Deleted); `expect`, the `state` profile.usage told, deletes nothing when other presets or photos use it by now, or when the id names another profile or library → {deleted, presets: [{id, name, group}], photos, inRecentlyDeleted, forAlbum: count (of the photos, those an album can hold), album?: id}; a profile that can't be deleted is an error and changes nothing",
             always,
             |s, p| {
-                let id = str_param(p, "id").ok_or_else(|| bad("profile.deleteImported", "missing id"))?.to_string();
+                const C: &str = "profile.deleteImported";
+                let id = str_param(p, "id").ok_or_else(|| bad(C, "missing id"))?.to_string();
                 if super::dcp_profiles::is_dcp_id(&id) {
                     return s.execute("profile.deleteCamera", p);
                 }
                 if !s.lut_profiles.iter().any(|x| x.id == id) {
-                    return Err(bad("profile.deleteImported", format!("no imported profile `{id}`")));
+                    return Err(bad(C, format!("no imported profile `{id}`")));
                 }
-                let stayed = remove_luts(s, std::slice::from_ref(&id))?;
-                crate::profile_refs::refresh(s);
-                Ok(json!({"deleted": id, "failed": stayed}))
+                let mut out = profile_delete::delete(s, p, C, std::slice::from_ref(&id))?;
+                out["deleted"] = json!(id);
+                Ok(out)
             }
         ),
         cmd!(
@@ -929,18 +911,14 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Imported Profile Group",
             [],
             None,
-            "{group} — deletes every imported LUT profile in `group` (the library's copies; the original files stay) → {deleted: [id], failed: [[file, reason]]} (failed: copies that could not be removed)",
+            "{group, album?: name, expect?: state} — deletes every imported LUT profile in `group` (the library's copies; the original files stay); the user presets and photos using any of them move to Color as with profile.deleteImported → {deleted: [id], presets: [{id, name, group}], photos, inRecentlyDeleted, forAlbum, album?: id}; when one can't be deleted that is an error and all of them stay",
             always,
             |s, p| {
                 const C: &str = "profile.deleteGroup";
-                let group = existing_group_param(p, "group", C)?;
-                let ids: Vec<String> = s.lut_profiles.iter().filter(|x| x.group == group).map(|x| x.id.clone()).collect();
-                if ids.is_empty() {
-                    return Err(bad(C, format!("no imported profile group `{group}`")));
-                }
-                let stayed = remove_luts(s, &ids)?;
-                crate::profile_refs::refresh(s);
-                Ok(json!({"deleted": ids, "failed": stayed}))
+                let ids = existing_group(s, p, C)?;
+                let mut out = profile_delete::delete(s, p, C, &ids)?;
+                out["deleted"] = json!(ids);
+                Ok(out)
             }
         ),
     ]

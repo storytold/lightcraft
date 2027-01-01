@@ -604,6 +604,24 @@ fn update_existing_gives_an_untouched_photo_its_import_look_or_camera_defaults_i
         assert_eq!(*copy.develop, expected, "{case}: the copy has its master's import look");
     }
 }
+/// The file import look of an untouched photo, and of its new untouched virtual copy, doesn't bring back a profile the
+/// library no longer has: that is Color, and the rest of the look stays (issue #6347).
+#[test]
+fn an_import_look_on_a_deleted_profile_comes_back_on_color() {
+    let mut look = lightcraft_develop::DevelopSettings::default();
+    look.light.exposure = 0.7;
+    look.profile.id = "lut:deleted".into();
+    let mut s = crate::Session::new();
+    s.deleted_profiles.insert("lut:deleted".into());
+    library_photo(&mut s, "/missing/test.ARW", |p| p.import_look = Some(Arc::new(look)));
+    let mut data = sample();
+    data.photos.iter_mut().for_each(|p| p.untouched = true);
+    let r = apply(&mut s, data, true).unwrap();
+    for row in ["1", "2"] {
+        let p = s.catalog.photo(PhotoId(r["mapping"][row].as_u64().unwrap())).unwrap();
+        assert_eq!((p.develop.profile.id.as_str(), p.develop.light.exposure), ("lc.color", 0.7), "row {row}");
+    }
+}
 /// An untouched raw whose original is missing has no file to read, but it still gets what a file import gives a raw
 /// (sharpening and colour noise reduction), as its untouched virtual copy does, and is not edited.
 #[test]

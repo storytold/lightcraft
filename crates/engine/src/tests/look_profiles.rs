@@ -213,7 +213,7 @@ fn a_zip_of_a_preset_and_its_profile_works_in_either_order() {
 }
 
 /// A preset imported before its profile (separate files) picks it up when the profile arrives,
-/// and lets go of it when the profile is deleted.
+/// and moves to Color when the profile is deleted (#6347).
 #[test]
 fn presets_resolve_again_when_a_look_profile_comes_and_goes() {
     let src = temp_dir("later");
@@ -228,7 +228,7 @@ fn presets_resolve_again_when_a_look_profile_comes_and_goes() {
     let named = |s: &Session| s.presets.iter().find(|x| x.name == "mb1 preset").unwrap().settings["profile"].get("id").cloned();
     assert_eq!(named(&s), Some(json!(p.id)));
     s.execute("profile.deleteImported", &json!({"id": p.id})).unwrap();
-    assert_eq!(named(&s), None);
+    assert_eq!(named(&s), Some(json!("lc.color")));
     let _ = std::fs::remove_dir_all(&src);
 }
 
@@ -278,11 +278,12 @@ fn a_failed_prefs_save_still_resolves_the_presets_naming_a_profile() {
     };
     let mut s = Session::new();
     s.open_library_in(stores, false).unwrap();
-    s.execute("preset.import", &json!({"paths": [preset]})).unwrap();
     let named = |s: &Session| s.presets.iter().find(|x| x.name == "mb1 preset").unwrap().settings["profile"].get("id").cloned();
-    assert_eq!(named(&s), None, "not imported yet");
-    fail.store(true, std::sync::atomic::Ordering::SeqCst);
     for cmd in ["profile.import", "preset.import"] {
+        // (deleting the profile moves the preset to Color for good, #6347: each round imports it afresh)
+        s.execute("preset.import", &json!({"paths": [&preset]})).unwrap();
+        assert_eq!(named(&s), None, "not imported yet");
+        fail.store(true, std::sync::atomic::Ordering::SeqCst);
         let r = s.execute(cmd, &json!({"paths": [&profile]}));
         assert!(r.is_err(), "{cmd}: the save failed and the command says so: {r:?}");
         let p = the_profile(&s);
@@ -295,8 +296,9 @@ fn a_failed_prefs_save_still_resolves_the_presets_naming_a_profile() {
         // delete it with the save working, so the next round starts without it
         fail.store(false, std::sync::atomic::Ordering::SeqCst);
         s.execute("profile.deleteImported", &json!({"id": p.id})).unwrap();
-        assert_eq!(named(&s), None, "{cmd}: the preset no longer names the deleted profile");
-        fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(named(&s), Some(json!("lc.color")), "{cmd}: the preset no longer names the deleted profile");
+        let id = s.presets.iter().find(|x| x.name == "mb1 preset").unwrap().id.clone();
+        s.execute("preset.delete", &json!({"id": id})).unwrap();
     }
     let _ = std::fs::remove_dir_all(&src);
 }

@@ -7,6 +7,18 @@ pub fn import_defaults(p: &Photo) -> lightcraft_develop::DevelopSettings {
     p.import_defaults()
 }
 
+impl Session {
+    /// The settings import gave `p` ([`Photo::import_defaults`]), on Color when the profile they name was deleted from
+    /// the library: going back to them must not bring a deleted profile back. What applies or shows them uses this.
+    pub fn import_settings_of(&self, p: &Photo) -> lightcraft_develop::DevelopSettings {
+        let mut d = p.import_defaults();
+        if self.profile_was_deleted(&d.profile.id) {
+            d.profile = crate::cmd::profile_delete::on_color(&d.profile);
+        }
+        d
+    }
+}
+
 /// Does the photo still look as the camera rendered it (its embedded camera preview is then a
 /// fair stand-in)? Not when a default preset or the camera's recorded detail
 /// ([`ImportDefaults::camera_detail`]) changed it on import. As Shot counts as As Shot

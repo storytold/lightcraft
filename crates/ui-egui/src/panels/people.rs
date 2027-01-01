@@ -220,11 +220,6 @@ fn badge_count(count: usize) -> String {
     count.to_string()
 }
 
-/// "6110 photos", for what assistive tools announce.
-fn photo_count_text(count: usize) -> String {
-    crate::i18n::tr_format!("{n} photo{}", if count == 1 { "" } else { "s" }, n = count)
-}
-
 fn card(app: &mut LightcraftApp, ui: &mut egui::Ui, person: &Person, r: Rect, edge: f32, ppp: f32, selected: bool) {
     let t = Tokens::get(ui.ctx());
     let face = Rect::from_min_size(r.min, vec2(edge, edge));
@@ -232,7 +227,7 @@ fn card(app: &mut LightcraftApp, ui: &mut egui::Ui, person: &Person, r: Rect, ed
         ui,
         ("person-card", &person.name),
         r,
-        super::detail::host::Target::new(format!("{}, {}", person.name, photo_count_text(person.count)))
+        super::detail::host::Target::new(format!("{}, {}", person.name, crate::i18n::photo_count_text(person.count)))
             .tooltip(crate::i18n::tr_format!("{} — show their photos", person.name)),
     );
     if super::detail::host::live(ui) {
@@ -289,8 +284,8 @@ mod tests {
     #[test]
     fn the_badge_shows_the_full_count_not_a_capped_one() {
         assert_eq!((badge_count(6110), badge_count(1), badge_count(999_999)), ("6110".to_string(), "1".to_string(), "999999".to_string()));
-        assert_eq!(photo_count_text(6110), "6110 photos");
-        assert_eq!(photo_count_text(1), "1 photo");
+        assert_eq!(crate::i18n::photo_count_text(6110), "6110 photos");
+        assert_eq!(crate::i18n::photo_count_text(1), "1 photo");
     }
 
     #[test]

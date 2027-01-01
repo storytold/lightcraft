@@ -743,5 +743,6 @@ profile without a `ProfileToneCurve` (most chart-made ones) keeps the photo's ow
 tone of the look fitted to its camera JPEG — so the
 photo's source is decoded again when its profile changes; rendered (non-raw) photos ignore it. Smart previews and the
 web build's render worker keep the file's own colour. A library on disk keeps a copy of each file in `Profiles/`;
-`profile.deleteCamera` (or `profile.deleteImported`) removes one. No profile ships with LightCraft, and the repository
+`profile.deleteCamera` (or `profile.deleteImported`) removes one; the user presets and photos using it move to Color
+(`profile.usage` tells which first). No profile ships with LightCraft, and the repository
 holds none: tests build theirs in memory (`lightcraft_raw::dcp::write_dcp`).

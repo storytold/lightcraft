@@ -119,7 +119,7 @@ pub(super) fn strs(p: &Value, key: &str) -> Vec<String> {
 /// An id the catalog doesn't have (named outright, or kept selected after an undo took its photo
 /// away) is dropped before anything changes, and isn't counted: `skipped` stays the Local count
 /// the toasts name. A photo named twice is taken once, at its first place.
-pub(super) fn album_targets(s: &Session, targets: Vec<PhotoId>) -> (Vec<PhotoId>, usize) {
+pub(crate) fn album_targets(s: &Session, targets: Vec<PhotoId>) -> (Vec<PhotoId>, usize) {
     let mut skipped = 0;
     let mut seen = std::collections::HashSet::new();
     let kept: Vec<PhotoId> = targets

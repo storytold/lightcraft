@@ -3069,7 +3069,9 @@ fn redo_keeps_an_a7cr_original_whose_profile_came_back() {
     let profile = s.catalog.photo(ids[0]).unwrap().develop.profile.id.clone();
     let formats = |s: &crate::Session| ids.map(|p| s.catalog.photo(p).unwrap().format.clone());
     s.execute("profile.deleteCamera", &json!({"id": profile})).unwrap();
-    assert_eq!(s.catalog.photo(ids[0]).unwrap().develop.profile.id, profile, "the edit still names it");
+    // (deleting moved the photo to Color: taken back, the edit names the missing profile, #6347)
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(ids[0]).unwrap().develop.profile.id, profile, "the edit names it again");
     let r = s.execute("photo.convertToDng", &json!({"ids": [ids[0].0]})).unwrap();
     assert_eq!(r["converted"].as_array().unwrap().len(), 1, "{r}");
     s.execute("edit.undo", &json!({})).unwrap();

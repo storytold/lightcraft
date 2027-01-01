@@ -520,6 +520,12 @@ struct PrefsFile {
     lut_profiles: Vec<crate::cmd::lut_profiles::LutProfile>,
     /// Imported camera profiles (`.dcp`).
     dcp_profiles: Vec<crate::cmd::dcp_profiles::DcpEntry>,
+    /// Left out while no imported profile was deleted.
+    #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    deleted_profiles: std::collections::BTreeSet<String>,
+    /// Copies of deleted profiles still to remove ([`Session::profile_copies_going`]).
+    #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    profile_copies_going: std::collections::BTreeSet<String>,
     /// Keyword sets, the one in use, recent keywords.
     keyword_sets: Vec<crate::cmd::keywords::KeywordSet>,
     keyword_set: Option<String>,
@@ -1297,7 +1303,8 @@ impl Session {
         }
         let mut settings = SettingsLoad::default();
         // preferences
-        let prefs = settings.read::<PrefsFile>(files.as_mut(), "prefs.json").unwrap_or_default();
+        let prefs = settings.read::<PrefsFile>(files.as_mut(), "prefs.json");
+        let prefs = prefs.unwrap_or_default();
         self.xmp = prefs.xmp;
         self.last_export = prefs.last_export;
         self.last_merge = prefs.last_merge;
@@ -1315,12 +1322,19 @@ impl Session {
         self.mask_tool_effects = prefs.mask_tool_effects;
         self.label_sets = prefs.label_sets;
         let profiles = on_disk.then(|| dir.join("Profiles"));
+        self.profile_copies_going = prefs.profile_copies_going;
+        if let Some(dir) = profiles.as_ref() {
+            let luts = prefs.lut_profiles.iter().map(|p| p.file.as_str());
+            let listed = luts.chain(prefs.dcp_profiles.iter().map(|p| p.file.as_str()));
+            crate::cmd::profile_delete::tidy_copies(dir, listed, &mut self.profile_copies_going);
+        }
         // (an id is trusted from here on: one that can't name its copy in Profiles/ is refused, not kept to be written through)
         let (luts, refused) = crate::cmd::lut_profiles::trusted(prefs.lut_profiles);
         self.lut_profiles = luts;
         settings.warnings.extend(refused);
         settings.warnings.extend(crate::cmd::lut_profiles::register_all(self, profiles.as_deref()));
         self.dcp_profiles = prefs.dcp_profiles;
+        self.deleted_profiles = prefs.deleted_profiles;
         crate::cmd::dcp_profiles::register_all(self, profiles.as_deref());
         self.keyword_sets = prefs.keyword_sets;
         self.keyword_set = prefs.keyword_set;
@@ -2072,6 +2086,17 @@ impl Session {
         saved
     }
 
+    /// Whether the imported profile `id` was deleted from this library, and not imported again since. One that is only not
+    /// listed (preferences that couldn't be read) is not: it may come back.
+    pub(crate) fn profile_was_deleted(&self, id: &str) -> bool {
+        self.deleted_profiles.contains(id) && self.profile_info(id).is_none()
+    }
+
+    /// Whether the library has presets that couldn't be read, so the ones listed aren't all there are.
+    pub(crate) fn presets_unread(&self) -> bool {
+        self.library.as_ref().is_some_and(|l| l.blocked.contains(&"presets.json"))
+    }
+
     /// Save the library preferences (no-op for in-memory sessions).
     pub fn save_prefs(&mut self) -> Result<()> {
         let v = serde_json::to_vec_pretty(&PrefsFile {
@@ -2089,6 +2114,8 @@ impl Session {
             label_sets: self.label_sets.clone(),
             lut_profiles: self.lut_profiles.clone(),
             dcp_profiles: self.dcp_profiles.clone(),
+            deleted_profiles: self.deleted_profiles.clone(),
+            profile_copies_going: self.profile_copies_going.clone(),
             keyword_sets: self.keyword_sets.clone(),
             keyword_set: self.keyword_set.clone(),
             recent_keywords: self.recent_keywords.clone(),

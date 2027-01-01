@@ -430,19 +430,8 @@ fn confirm_here(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_json::Val
             crate::panels::mask_effects::save_confirm(app, name, group, fields, *amount, *brush)
         }
         Dialog::DeleteEffects { names } => app.run("mask.deleteEffect", json!({"names": names})),
-        Dialog::DeleteProfileGroup { group, ids, library } => {
-            if *library != app.session.library_generation() {
-                return Err(crate::i18n::tr("Another library was opened since you were asked: nothing was deleted").to_string());
-            }
-            // profiles moved in or out of the group meanwhile (an agent): the question was about others
-            let mut now: Vec<&str> = app.session.lut_profiles.iter().filter(|x| x.group == *group).map(|x| x.id.as_str()).collect();
-            let mut asked: Vec<&str> = ids.iter().map(String::as_str).collect();
-            now.sort_unstable();
-            asked.sort_unstable();
-            if now != asked {
-                return Err(crate::i18n::tr("The group changed since you were asked: nothing was deleted").to_string());
-            }
-            app.run("profile.deleteGroup", json!({"group": group}))
+        Dialog::DeleteProfiles { group, name, usage, album, library } => {
+            crate::panels::profiles::confirm_deletion(app, *group, name, usage, *album, *library)
         }
         Dialog::DeletePresetGroup { name, ids, library } => {
             if *library != app.session.library_generation() {

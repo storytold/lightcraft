@@ -51,6 +51,7 @@ mod preset_files;
 mod preset_groups;
 pub mod previews;
 mod print;
+pub(crate) mod profile_delete;
 mod query;
 pub use face_detect::set_gpu_rendering;
 pub use query::gpu_status;
@@ -200,6 +201,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(previews::specs());
         v.extend(lut_profiles::specs());
         v.extend(dcp_profiles::specs());
+        v.extend(profile_delete::specs());
         v.extend(mask_effects::specs());
         v.extend(cull::specs());
         v.extend(convert::specs());

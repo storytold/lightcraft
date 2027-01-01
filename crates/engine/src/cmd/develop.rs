@@ -766,11 +766,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 .iter()
                 .filter_map(|id| s.develop_of(*id).map(|d| (*id, d)))
                 .filter_map(|(id, _d)| {
-                    // back to the photo's import defaults when a default preset gave it its look
-                    let look = s.catalog.photo(id).and_then(|p| p.import_look.clone());
-                    let fresh = match look {
-                        Some(l) => (*l).clone(),
-                        None => {
+                    let fresh = match s.catalog.photo(id) {
+                        // back to the photo's import defaults when a default preset gave it its look
+                        Some(p) if p.import_look.is_some() => s.import_settings_of(p),
+                        _ => {
                             // the photo's built-in defaults (raws: capture sharpening and colour noise
                             // reduction, embedded lens corrections), as at import, with the white balance
                             // of its current as-shot reference

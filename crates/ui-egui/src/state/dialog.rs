@@ -475,12 +475,17 @@ pub enum Dialog {
     DeleteEffects {
         names: Vec<String>,
     },
-    /// Confirm deleting every imported LUT profile of a group (the profile browser's group menu).
-    DeleteProfileGroup {
-        group: String,
-        /// The profiles it held when the question was asked: if it holds others by the time it is
-        /// answered, nothing is deleted.
-        ids: Vec<String>,
+    /// Confirm deleting an imported profile (Delete Profile…) or every imported LUT profile of a group (Delete Group…),
+    /// asked also when nothing uses them: what moves to Color, and an album of the photos.
+    DeleteProfiles {
+        /// Deleting the whole group `name`; else the one profile of `usage` (named `name`).
+        group: bool,
+        name: String,
+        /// What `profile.usage` told when asking: if others use the profiles by the time the question is answered,
+        /// nothing is deleted. (Shared: the dialog is copied every frame it is open.)
+        usage: std::sync::Arc<ProfileUsage>,
+        /// Put the photos in a new album (ticked at first; offered only when an album can hold any of them).
+        album: bool,
         /// The library the question was asked in (`Session::library_generation`): in another one the
         /// name is another group.
         library: u64,
@@ -598,4 +603,20 @@ impl SyncCounts {
     pub fn up_to_date(&self) -> bool {
         !self.offline && self.new + self.moved + self.missing + self.metadata == 0
     }
+}
+
+/// What `profile.usage` tells about imported profiles: who would move to Color if they were deleted.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProfileUsage {
+    /// The profiles asked about.
+    pub ids: Vec<String>,
+    /// The names of the user presets using them.
+    pub presets: Vec<String>,
+    pub photos: usize,
+    /// Of `photos`, those in Recently Deleted.
+    pub recently_deleted: usize,
+    /// Of `photos`, those an album can hold (not in Recently Deleted, not Local).
+    pub for_album: usize,
+    /// Stands for exactly these profiles, presets and photos: what deleting `expect`s.
+    pub state: String,
 }

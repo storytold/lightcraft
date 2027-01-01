@@ -6281,10 +6281,12 @@ fn presets_apply_the_imported_profile_they_name() {
     preset("a4", "Portra Hard", "portra  400");
     let r = s.execute("preset.import", &json!({"paths": [src.join("a4.xmp").to_string_lossy()]})).unwrap();
     assert_eq!((r["imported"][0]["profile"]["id"].as_str(), r["imported"][0]["unmapped"].clone()), (Some(lut.as_str()), json!([])), "{r}");
-    // deleting the profile leaves the photo's own profile alone again
+    // deleting the profile moves the preset to Color (#6347), also after the profile is imported again
     s.execute("profile.deleteImported", &json!({"id": lut})).unwrap();
     s.execute("develop.profile", &json!({"id": "lc.vivid", "amount": 100})).unwrap();
-    assert_eq!(apply(&mut s, "Portra Soft").profile.id, "lc.vivid");
+    assert_eq!(apply(&mut s, "Portra Soft").profile.id, "lc.color");
+    s.execute("profile.import", &json!({"paths": [src.join("profiles").to_string_lossy()]})).unwrap();
+    assert_eq!(apply(&mut s, "Portra Soft").profile.id, "lc.color", "it no longer names the profile");
     let _ = std::fs::remove_dir_all(&src);
 }
 

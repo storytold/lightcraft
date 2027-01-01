@@ -80,6 +80,7 @@ mod presets_scale;
 mod preview_prep;
 mod print;
 mod process;
+mod profile_delete;
 mod recently_deleted;
 mod recheck;
 mod relocate;

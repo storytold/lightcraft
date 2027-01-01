@@ -972,7 +972,8 @@ fn dialog_title(app: &LightcraftApp, dlg: &Dialog) -> String {
         Dialog::ManageEffects { .. } => "Manage Effect Presets",
         Dialog::DeleteEffects { names } if names.len() == 1 => "Delete Effect Preset",
         Dialog::DeleteEffects { .. } => "Delete Effect Presets",
-        Dialog::DeleteProfileGroup { .. } => "Delete Profile Group",
+        Dialog::DeleteProfiles { group: true, .. } => "Delete Profile Group",
+        Dialog::DeleteProfiles { .. } => "Delete Profile",
         Dialog::DeletePresetGroup { .. } => "Delete Preset Group",
         Dialog::RemoveFolder { disk: true, .. } => "Remove Disk from Library",
         Dialog::RemoveFolder { .. } => "Remove Folder from Library",
@@ -1084,7 +1085,7 @@ fn fixed_ok_label(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> &'s
         Dialog::ConfirmDelete { .. }
         | Dialog::DeleteKeyword { .. }
         | Dialog::DeleteEffects { .. }
-        | Dialog::DeleteProfileGroup { .. }
+        | Dialog::DeleteProfiles { .. }
         | Dialog::DeletePresetGroup { .. } => "Delete",
         Dialog::EmptyRecentlyDeleted { .. } => "Empty",
         Dialog::SaveEffect { .. }
@@ -1243,10 +1244,10 @@ fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> 
             app.toast(ctx, e);
             closed = !dlg.waits_for_path_copy();
         }
-        // a group that can't be deleted (changed meanwhile, another library, a prefs file that won't save) says why,
-        // and so does a copy that stayed behind
-        r if matches!(dlg, Dialog::DeleteProfileGroup { .. }) => {
-            crate::panels::profiles::tell_group_deletion(app, ctx, r);
+        // profiles that can't be deleted (their use or group changed meanwhile, another library, a prefs file that
+        // won't save, a file in use) say why; what moved to Color is said too
+        r if matches!(dlg, Dialog::DeleteProfiles { .. }) => {
+            crate::panels::profiles::tell_profile_deletion(app, ctx, r);
             closed = true;
         }
         // photos whose capture time doesn't read are left as they were: say so
@@ -2482,19 +2483,44 @@ fn delete_effects_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
     ui.label(egui::RichText::new(crate::i18n::tr("Masks keep their sliders. Export presets first to keep a copy.")).color(t.text_dim));
 }
 
-/// The body of the DeleteProfileGroup dialog.
-fn delete_profile_group_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
-    let Dialog::DeleteProfileGroup { group, ids, .. } = dlg else { return };
-    let count = ids.len();
-    ui.label(if count == 1 {
-        crate::i18n::tr_format!("Delete the group “{group}” and its profile?", group = group)
-    } else {
-        crate::i18n::tr_format!("Delete the group “{group}” and its {n} profiles?", group = group, n = count)
+/// The body of the DeleteProfiles dialog.
+fn delete_profiles_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
+    let Dialog::DeleteProfiles { group, name, usage, album, .. } = dlg else { return };
+    let count = usage.ids.len();
+    ui.label(match group {
+        false => crate::i18n::tr_format!("Delete the profile “{name}”?", name = name),
+        true if count == 1 => crate::i18n::tr_format!("Delete the group “{group}” and its profile?", group = name),
+        true => crate::i18n::tr_format!("Delete the group “{group}” and its {n} profiles?", group = name, n = count),
     });
-    ui.label(
-        egui::RichText::new(crate::i18n::tr("Photos using them develop with their own colour again. The files you imported stay where they are."))
-            .color(t.text_dim),
-    );
+    let changes = match crate::panels::profiles::usage_line(usage) {
+        Some(used) => {
+            ui.label(used);
+            match usage.presets.len() + usage.photos {
+                1 => crate::i18n::tr("It changes its profile to “Color”."),
+                _ => crate::i18n::tr("They change their profile to “Color”."),
+            }
+        }
+        None if count == 1 => crate::i18n::tr("Nothing uses it."),
+        None => crate::i18n::tr("Nothing uses them."),
+    };
+    // (Undo sets the photos back to the deleted profile, but nothing brings that back: not worth a promise here)
+    let gone = if count == 1 {
+        crate::i18n::tr("This can't be undone. To get the profile back, import it again.")
+    } else {
+        crate::i18n::tr("This can't be undone. To get the profiles back, import them again.")
+    };
+    ui.label(egui::RichText::new(format!("{changes} {gone}")).color(t.text_dim));
+    let Some(in_album) = crate::panels::profiles::photos_counted(usage.for_album) else { return };
+    ui.add_space(craft::ui::runtime::env::Env::of(ui).tokens.space.gap.stack);
+    dialog_check(ui, "check:profileDeleteAlbum", "Create an album with the affected photos", album);
+    if usage.for_album < usage.photos {
+        let note = if usage.for_album == 1 {
+            crate::i18n::tr_format!("Only {photos} goes into the album. It can't hold photos from Recently Deleted or Local.", photos = in_album)
+        } else {
+            crate::i18n::tr_format!("Only {photos} go into the album. It can't hold photos from Recently Deleted or Local.", photos = in_album)
+        };
+        ui.label(egui::RichText::new(note).color(t.text_dim));
+    }
 }
 
 /// The body of the DeletePresetGroup dialog. Presets have no undo.
@@ -2709,7 +2735,7 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
             crate::panels::mask_effects::manage_body(app, ui, search, selected, rename, confirm_delete, new_group)
         }
         Dialog::DeleteEffects { .. } => delete_effects_body(ui, t, dlg),
-        Dialog::DeleteProfileGroup { .. } => delete_profile_group_body(ui, t, dlg),
+        Dialog::DeleteProfiles { .. } => delete_profiles_body(ui, t, dlg),
         Dialog::DeletePresetGroup { .. } => delete_preset_group_body(ui, t, dlg),
         Dialog::TrashFiles(ask) => crate::panels::trash_files::body(app, ui, ask),
         Dialog::ConfirmDelete { count } => {

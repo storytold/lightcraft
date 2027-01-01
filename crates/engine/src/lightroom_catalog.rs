@@ -1119,12 +1119,12 @@ fn at_text_defaults(p: &Photo, preserve_crop: bool) -> Result<lightcraft_develop
 }
 
 /// The look a file import of `p` gives its settings, without what the file's XMP sidecar adds: its import look
-/// when a default preset gave it one, else its built-in defaults, in the photo's own process. What an untouched
-/// catalog photo gets instead of settings it already has (its master's edits, or those of an earlier import that
-/// `updateExisting` replaces). The photo keeps its own Rotate Left / Right and Flip: they are not Lightroom
-/// settings and no file import gives them.
-fn file_import_look(p: &Photo) -> Arc<lightcraft_develop::DevelopSettings> {
-    let mut look = p.import_defaults();
+/// when a default preset gave it one ([`crate::Session::import_settings_of`]), else its built-in defaults, in the
+/// photo's own process. What an untouched catalog photo gets instead of settings it already has (its master's edits,
+/// or those of an earlier import that `updateExisting` replaces). The photo keeps its own Rotate Left / Right and Flip:
+/// they are not Lightroom settings and no file import gives them.
+fn file_import_look(s: &crate::Session, p: &Photo) -> Arc<lightcraft_develop::DevelopSettings> {
+    let mut look = s.import_settings_of(p);
     look.orientation = p.develop.orientation;
     look.crop.flip_h = p.develop.crop.flip_h;
     look.crop.flip_v = p.develop.crop.flip_v;
@@ -1141,9 +1141,9 @@ fn offline_import_defaults(s: &crate::Session, p: &mut Photo, wanted: bool) -> b
 
 /// Puts `p` back to the look a file import gives it ([`file_import_look`]), unedited, when `untouched` (the other app
 /// marks it untouched); returns whether it did.
-fn back_to_file_import_look(p: &mut Photo, untouched: bool) -> bool {
+fn back_to_file_import_look(s: &crate::Session, p: &mut Photo, untouched: bool) -> bool {
     if untouched {
-        p.develop = file_import_look(p);
+        p.develop = file_import_look(s, p);
         p.edited = None;
     }
     untouched
@@ -1151,11 +1151,11 @@ fn back_to_file_import_look(p: &mut Photo, untouched: bool) -> bool {
 
 /// [`back_to_file_import_look`] for a photo the library has as `stored`: the profile recorded when a sidecar was read goes
 /// back to the library's too, not the one an earlier row's packet recorded, as this row alone would leave it.
-fn back_to_library_import_look(p: &mut Photo, untouched: bool, stored: Option<&Arc<Photo>>) -> bool {
+fn back_to_library_import_look(s: &crate::Session, p: &mut Photo, untouched: bool, stored: Option<&Arc<Photo>>) -> bool {
     if untouched {
         p.sidecar_read_profile = stored.and_then(|stored| stored.sidecar_read_profile.clone());
     }
-    back_to_file_import_look(p, untouched)
+    back_to_file_import_look(s, p, untouched)
 }
 
 /// Whether the library photo a catalogue row resolves to (`existing_id`) already kept its own profile before the row:
@@ -2267,7 +2267,7 @@ impl LightroomApply {
                 p.deleted_at = None;
                 leave_masters_text(&mut p, &self.data);
                 // an untouched copy has its master's import look, not the edits the master was given
-                back_to_file_import_look(&mut p, src.untouched);
+                back_to_file_import_look(s, &mut p, src.untouched);
                 p
             } else if let Some((duplicate, file)) = duplicates.get(&path).and_then(|(id, meta)| s.catalog.photo(*id).cloned().map(|p| (p, *meta))) {
                 content_duplicate(s, &src.path, &duplicate, file, &now, &mut kept)
@@ -2314,7 +2314,7 @@ impl LightroomApply {
             // it: nothing this one carried, an earlier row's included, is left on it to have been kept.)
             // (not a record an earlier row of this import added: it is this import's own, put back to its start above)
             let reset = !staged_record && existing_id.is_some() && !from_file && self.update_existing && src.untouched;
-            kept &= !back_to_library_import_look(&mut p, reset, existing_id.and_then(|id| s.catalog.photo(id)));
+            kept &= !back_to_library_import_look(s, &mut p, reset, existing_id.and_then(|id| s.catalog.photo(id)));
             if reset && let Some(row) = repeated_rows.get(&p.id) {
                 p.sidecar_read_profile.clone_from(&row.original.sidecar_read_profile);
             }
