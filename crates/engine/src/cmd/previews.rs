@@ -2832,6 +2832,34 @@ mod smart_provenance_tests {
         Ok(dir)
     }
 
+    // A batch during a slider drag needs a running discard's lock only when one of its edits does.
+    #[test]
+    fn a_batch_in_a_drag_is_refused_by_a_discard_only_when_it_needs_the_lock() {
+        let mut s = crate::Session::with_demo();
+        let id = s.active().unwrap();
+        let other = s.catalog.photos().map(|p| p.id).find(|other| *other != id).unwrap();
+        let retention = super::DiscardRetention::new(std::path::Path::new("unused"), Default::default(), &[], &s.catalog);
+        let retention = Arc::new(std::sync::Mutex::new(retention));
+        s.preview_build = Some(Arc::new(super::PreviewBuild { discard_retention: Some(retention.clone()), ..Default::default() }));
+        let mut settings = (*s.develop_of(id).unwrap()).clone();
+        s.begin_interaction("Exposure").unwrap();
+        let mut preview = settings.clone();
+        preview.light.exposure += 1.0;
+        s.set_develop(id, preview, "Exposure").unwrap();
+        let preview = s.develop_of(id).unwrap();
+        settings.light.contrast += 10.0;
+        let develop = Op::SetDevelop { id, settings: Arc::new(settings), label: "Batch".into(), edited: None };
+
+        let removing = retention.lock().unwrap();
+        // removing a photo changes what the discard has to keep, so it needs the lock
+        let needs_lock = Op::Batch { ops: vec![develop.clone(), Op::RemovePhoto { id: other }] };
+        assert!(s.commit_keeping_wb_in_a_drag("Batch", needs_lock).is_err());
+        assert_eq!(s.develop_of(id).unwrap(), preview, "the drag's preview is back");
+        assert!(s.catalog.photo(other).is_some());
+        s.commit_keeping_wb_in_a_drag("Batch", Op::Batch { ops: vec![develop] }).unwrap();
+        drop(removing);
+    }
+
     fn rendered_photo(dir: &Path, id: u64, name: &str) -> Photo {
         let source = Source::File { path: dir.join(name).to_string_lossy().into_owned() };
         Photo::new(PhotoId(id), source, name, "JPEG", 32, 24, "")
