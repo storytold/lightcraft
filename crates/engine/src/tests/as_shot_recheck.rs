@@ -278,6 +278,35 @@ fn a_file_that_is_put_back_is_read_again() {
     }
 }
 
+/// So is one that is put back while a command goes through a photo and its virtual copies: what was read of the other file is
+/// not taken for what this one holds, for any of them.
+#[test]
+fn a_file_put_back_between_a_photo_and_its_copy_is_read_again_for_both() {
+    for (command, params) in [("develop.set", json!({"control": "wb.temp", "value": 5500})), ("preset.apply", json!({"id": "user.warm"}))] {
+        let (dir, mut s, ids, reads) = imported("put-back-between", WRONG);
+        s.presets.push(warm());
+        s.execute("photo.virtualCopy", &json!({"ids": [ids[0].0]})).unwrap();
+        let copy = s.catalog.photos().find(|p| p.copy_of == Some(ids[0])).unwrap().id;
+        let own = s.media.file_probe.clone().unwrap();
+        let (probe, file) = (own.clone(), dir.join("a.dng"));
+        std::fs::write(&file, [7; 20]).unwrap();
+        s.media.file_probe = Some(Arc::new(move |path| {
+            let info = probe(path).map(|info| crate::media::ProbeInfo { content_hash: Some("another".into()), ..info });
+            std::fs::write(&file, [0; 16]).unwrap();
+            info
+        }));
+        let mut params = params;
+        params["ids"] = json!([ids[0].0, copy.0]);
+        s.execute(command, &params).unwrap();
+        assert_eq!(reads.load(Ordering::Relaxed), 1, "{command}");
+        s.media.file_probe = Some(own);
+        s.execute(command, &params).unwrap();
+        for id in [ids[0], copy] {
+            assert_eq!(s.catalog.photo(id).unwrap().as_shot_wb, Some(RIGHT), "{command}");
+        }
+    }
+}
+
 /// A smart preview from before the fix, loaded while the original was offline, doesn't bring its wrong white back.
 #[test]
 fn an_old_smart_preview_does_not_override_the_corrected_white() {

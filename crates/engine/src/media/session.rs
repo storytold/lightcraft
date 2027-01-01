@@ -6,8 +6,9 @@ use super::{Arc, DevelopSettings, Hash128, Hasher128, MediaKind, Op, Photo, Phot
 use crate::wb_sample::{WbLoadJob, WbLoaded, WbSourceKey};
 
 /// What one command read of the headers of each file, by its path: a photo and its virtual copies share one, and it is read
-/// once for all of them. `None`: it couldn't be read.
-pub(crate) type HeaderReads = std::collections::HashMap<String, Option<super::ProbeInfo>>;
+/// once for all of them. `None`: it couldn't be read. With each, the file's stamp from just before that read: the file there by
+/// now can be another one.
+pub(crate) type HeaderReads = std::collections::HashMap<String, (Option<crate::import::RestoreStamp>, Option<super::ProbeInfo>)>;
 
 /// Every render uses the same interpretation, including original-cache fallback
 /// and relative white balance. Keep the existing decoder-specific ORF identity.
@@ -1180,13 +1181,13 @@ impl crate::Session {
                 continue;
             }
             // (taken before the read: a file put there during it is read by a later edit)
-            let stamp = crate::import::restore_stamp(path);
+            let stamp = read.get(path).map_or_else(|| crate::import::restore_stamp(path), |(stamp, _)| *stamp);
             if self.media.as_shot_rechecked.get(&id).is_some_and(|other| other.is_none() || *other == stamp) {
                 self.media.as_shot_unread.insert(id);
                 continue;
             }
             // (someone waits for the edit: the read doesn't queue behind background decodes)
-            let info = read.entry(path.clone()).or_insert_with(|| crate::memory::urgently(|| probe(path)).ok());
+            let (_, info) = read.entry(path.clone()).or_insert_with(|| (stamp, crate::memory::urgently(|| probe(path)).ok()));
             let Some(info) = info.as_ref() else {
                 self.media.as_shot_unread.insert(id);
                 continue;
