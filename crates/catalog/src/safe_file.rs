@@ -132,7 +132,7 @@ pub fn sync_file(f: &File) -> io::Result<()> {
     sync_file_mode(f, false)
 }
 
-/// Like [`sync_file`], with `sync_data` instead of `sync_all` (for log appends).
+/// Like [`sync_file`], with `sync_data` instead of `sync_all` for log appends and their rollbacks.
 pub(crate) fn sync_data_file(f: &File) -> io::Result<()> {
     sync_file_mode(f, true)
 }

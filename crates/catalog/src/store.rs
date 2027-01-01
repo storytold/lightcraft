@@ -180,7 +180,7 @@ pub(crate) fn rollback_torn(file: &mut Option<std::fs::File>, good: u64) -> io::
             return Err(io::Error::other("the failed log was shortened: a snapshot must replace it"));
         }
         f.set_len(good)?;
-        f.sync_data()?;
+        crate::safe_file::sync_data_file(f)?;
         *file = None;
     }
     Ok(())
