@@ -1627,9 +1627,11 @@ impl ImportJob {
                 continue;
             }
             // a copy of a file whose transfer is still pending: a duplicate only if that one succeeds. A DNG can also be
-            // what a pending conversion makes, so that one goes first (before this one takes a number and a backup)
+            // what a pending conversion makes, so that one goes first (before this one takes a number and a backup; a
+            // browsed file replaced since takes neither: it joins the library where it is)
             let pending = info.content_hash.as_ref().is_some_and(|h| plan.pending_hashes.contains(h));
-            if !opts.local && (pending || plan.pending_conversion && info.format.eq_ignore_ascii_case("DNG")) {
+            let takes_number = !changed.contains_key(&path);
+            if !opts.local && (pending || plan.pending_conversion && takes_number && info.format.eq_ignore_ascii_case("DNG")) {
                 self.run_plan(&mut plan, &mut out, cancel);
                 if cancel.load(Relaxed) {
                     out.cut_short = true;
