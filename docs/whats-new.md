@@ -809,6 +809,11 @@ The bottom bar shows which photo of the grid and filmstrip is active, such as 61
 - When an Offset moves the photo past the crop's centre, the crop now moves onto the photo. It used to shrink to a
   sliver that the picture could miss altogether.
 
+### Updating photos from a catalog adds a History step
+- Importing a Lightroom catalog again with existing photos updated replaced a photo's settings but not its History, whose
+  last step was then settings the photo no longer had. The new settings are now a History step, and the earlier edit
+  stays listed to go back to (issue #7175).
+
 ## 0.24.0 (2026-12-24)
 
 ### Faces stay on the GPU after it once runs out of memory
