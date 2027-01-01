@@ -34,7 +34,6 @@ mod task;
 #[cfg(test)]
 pub(crate) use body::grid_height;
 use body::recipe_items;
-pub(crate) use body::scan_note;
 #[cfg(test)]
 pub(crate) use body::thumb_edge;
 #[cfg(test)]
@@ -43,6 +42,7 @@ pub use body::{DEFAULT_FOLDER_TEMPLATE, body, example_destination, source_summar
 pub(crate) use body::{DIALOG_SIZE, THUMB_SIZE_DEFAULT, note_body_room, thumb_size};
 #[cfg(test)]
 use body::{RECIPE_CONTROLS, note_recipe_value};
+pub(crate) use body::{scan_note, unsupported_note};
 pub(crate) use scan::StoppingScans;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use scan::cards_seen;
