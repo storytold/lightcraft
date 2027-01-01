@@ -1112,6 +1112,10 @@ impl Default for ColorGrading {
 }
 
 impl ColorGrading {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
     pub fn is_neutral(&self) -> bool {
         [self.shadows, self.midtones, self.highlights, self.global].iter().all(|w| w.sat == 0.0 && w.lum == 0.0)
     }
@@ -1957,11 +1961,15 @@ pub struct Mask {
     /// no points, so masks without one keep their JSON (and every cached preview its `hash64`).
     #[serde(skip_serializing_if = "PointCurves::is_empty")]
     pub curve: PointCurves,
+    /// This mask's color grade, applied with its own alpha after the other color tools.
+    /// Keep hue, blending and balance edits even when no wheel currently changes the image.
+    #[serde(skip_serializing_if = "ColorGrading::is_default")]
+    pub grading: ColorGrading,
 }
 
 impl Mask {
     /// The section names a mask's eyes can switch off.
-    pub const SECTIONS: [&'static str; 6] = ["tone", "curve", "color", "pointColor", "effects", "detail"];
+    pub const SECTIONS: [&'static str; 7] = ["tone", "curve", "color", "pointColor", "grading", "effects", "detail"];
 
     /// True when the section's eye is on (every section is, by default).
     pub fn section_enabled(&self, section: &str) -> bool {
@@ -1979,8 +1987,8 @@ impl Mask {
     /// This mask as rendered: the fields of every section whose eye is off are neutral (the stored values stay).
     /// Sections of the sliders in [`LocalAdjustments`]: tone = exposure, contrast, highlights, shadows, whites,
     /// blacks; color = temp, tint, hue, saturation, color_hue, color_sat; effects = texture, clarity, dehaze,
-    /// grain; detail = sharpness, noise, moire, defringe; curve = `curve`; pointColor = `point_colors`. `amount` (the
-    /// mask's strength) belongs to no section.
+    /// grain; detail = sharpness, noise, moire, defringe; curve = `curve`; pointColor = `point_colors`; grading = `grading`.
+    /// `amount` (the mask's strength) belongs to no section.
     pub fn effective(&self) -> std::borrow::Cow<'_, Mask> {
         if self.disabled_sections.is_empty() {
             return std::borrow::Cow::Borrowed(self);
@@ -2006,6 +2014,9 @@ impl Mask {
         }
         if !self.section_enabled("curve") {
             m.curve = PointCurves::default();
+        }
+        if !self.section_enabled("grading") {
+            m.grading = ColorGrading::default();
         }
         std::borrow::Cow::Owned(m)
     }
@@ -2041,6 +2052,7 @@ impl Default for Mask {
             disabled_sections: Vec::new(),
             point_colors: Vec::new(),
             curve: PointCurves::default(),
+            grading: ColorGrading::default(),
         }
     }
 }
