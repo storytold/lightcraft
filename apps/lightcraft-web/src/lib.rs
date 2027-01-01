@@ -80,7 +80,7 @@ mod notices {
 
     // Async reads can finish in different frames. Keep the current group until its
     // toast expires or is dismissed, without retaining every refused filename.
-    type Toast = (String, f64, Option<lightcraft_engine::catalog::ColorLabel>);
+    type Toast = (String, f64, Option<lightcraft_engine::catalog::ColorLabel>, Option<Vec<lightcraft_engine::import::ImportWarning>>);
 
     #[derive(Default)]
     pub(crate) struct VisibleNotices {
@@ -108,23 +108,27 @@ mod notices {
                 // An app toast can replace the composed text or append to it.
                 // Keep only the app's contribution when it appends, and keep the
                 // action already on screen: the app's text is built on top of it.
-                let live = self.action.take().filter(|(_, end, _)| now <= *end);
-                self.action = ui.toast.take().and_then(|(text, end, label)| {
-                    let appended = self.shown.as_ref().and_then(|(shown, _, _)| text.strip_prefix(shown));
+                let live = self.action.take().filter(|(_, end, _, _)| now <= *end);
+                self.action = ui.toast.take().and_then(|(text, end, label, details)| {
+                    let appended = self.shown.as_ref().and_then(|(shown, _, _, _)| text.strip_prefix(shown));
                     match appended {
                         Some(suffix) if suffix.is_empty() || suffix.starts_with(' ') => {
                             let suffix = suffix.trim();
                             match live {
-                                Some((old, old_end, old_label)) if suffix.is_empty() => Some((old, old_end.max(end), old_label)),
-                                Some((old, old_end, old_label)) => Some((format!("{old} {suffix}"), old_end.max(end), old_label.or(label))),
-                                None => (!suffix.is_empty()).then(|| (suffix.to_owned(), end, label)),
+                                Some((old, old_end, old_label, old_details)) if suffix.is_empty() => {
+                                    Some((old, old_end.max(end), old_label, old_details))
+                                }
+                                Some((old, old_end, old_label, old_details)) => {
+                                    Some((format!("{old} {suffix}"), old_end.max(end), old_label.or(label), old_details.or(details)))
+                                }
+                                None => (!suffix.is_empty()).then(|| (suffix.to_owned(), end, label, details)),
                             }
                         }
-                        Some(_) => Some((text, end, label)),
-                        None => (!text.trim().is_empty()).then_some((text, end, label)),
+                        Some(_) => Some((text, end, label, details)),
+                        None => (!text.trim().is_empty()).then_some((text, end, label, details)),
                     }
                 });
-            } else if ui.toast == self.shown && empty && self.shown.as_ref().is_some_and(|(_, end, _)| now <= *end) {
+            } else if ui.toast == self.shown && empty && self.shown.as_ref().is_some_and(|(_, end, _, _)| now <= *end) {
                 return;
             }
             if now > self.until {
@@ -137,7 +141,7 @@ mod notices {
                 self.message = Some((pending.messages.join("\n"), now + NOTICE_SECS));
             }
             self.message = self.message.take().filter(|(_, end)| now <= *end);
-            self.action = self.action.take().filter(|(_, end, _)| now <= *end);
+            self.action = self.action.take().filter(|(_, end, _, _)| now <= *end);
             if self.batch.refused == 0 && pending.refused == 0 && self.message.is_none() {
                 ui.toast = self.action.take();
                 self.shown = None;
@@ -167,11 +171,11 @@ mod notices {
                     lines.push(format!("{reason}\n{names}{more}"));
                 }
             }
-            if let Some((text, expires, _)) = &self.action {
+            if let Some((text, expires, _, _)) = &self.action {
                 lines.push(text.clone());
                 end = end.min(*expires);
             }
-            self.shown = Some((lines.join("\n"), end, self.action.as_ref().and_then(|a| a.2)));
+            self.shown = Some((lines.join("\n"), end, self.action.as_ref().and_then(|a| a.2), self.action.as_ref().and_then(|a| a.3.clone())));
             ui.toast.clone_from(&self.shown);
         }
     }
@@ -190,7 +194,7 @@ mod notices {
             visible.show(pending, &mut ui, 1.0);
             let deadline = ui.toast.as_ref().unwrap().1;
 
-            ui.toast = Some(("Added one".into(), 3.0, None));
+            ui.toast = Some(("Added one".into(), 3.0, None, None));
             visible.show(Notices::default(), &mut ui, 2.0);
             visible.show(Notices::default(), &mut ui, 2.1);
             let text = &ui.toast.as_ref().unwrap().0;
@@ -198,14 +202,14 @@ mod notices {
             assert_eq!(text.matches("first.jpg").count(), 1);
             ui.toast = None; // the renderer expired the action before the next frame
             visible.show(Notices::default(), &mut ui, 3.1);
-            let (text, until, _) = ui.toast.as_ref().unwrap();
+            let (text, until, _, _) = ui.toast.as_ref().unwrap();
             assert!(!text.contains("Added one") && text.contains("second.jpg"));
             assert!(*until <= deadline);
 
             let mut pending = Notices::default();
             pending.refuse("third.jpg");
             pending.messages.push("Backup failed".into());
-            ui.toast = Some(("Another drop".into(), deadline + 2.0, None));
+            ui.toast = Some(("Another drop".into(), deadline + 2.0, None, None));
             visible.show(pending, &mut ui, deadline - 0.5);
             let text = &ui.toast.as_ref().unwrap().0;
             assert!(text.contains("first.jpg, second.jpg, third.jpg") && text.contains("Another drop") && text.contains("Backup failed"));
@@ -231,10 +235,10 @@ mod notices {
                 pending.messages.push("Storage refused a file".into());
                 pending.refuse("large.jpg");
                 visible.show(pending, &mut ui, 1.0);
-                let (shown, deadline, _) = ui.toast.clone().unwrap();
-                ui.toast = Some((format!("{shown}{suffix}"), deadline + 2.0, None));
+                let (shown, deadline, _, _) = ui.toast.clone().unwrap();
+                ui.toast = Some((format!("{shown}{suffix}"), deadline + 2.0, None, None));
                 visible.show(Notices::default(), &mut ui, 2.0);
-                let (text, until, _) = ui.toast.as_ref().unwrap();
+                let (text, until, _, _) = ui.toast.as_ref().unwrap();
                 assert_eq!(*until, deadline);
                 let action = suffix.trim();
                 let expected = if action.is_empty() { shown } else { format!("{shown}\n{action}") };
@@ -251,20 +255,20 @@ mod notices {
             let mut visible = VisibleNotices::default();
             let mut pending = Notices::default();
             pending.refuse("large.jpg");
-            ui.toast = Some(("Imported one".into(), 20.0, None));
+            ui.toast = Some(("Imported one".into(), 20.0, None, None));
             visible.show(pending, &mut ui, 1.0);
-            let (shown, deadline, _) = ui.toast.clone().unwrap();
+            let (shown, deadline, _, _) = ui.toast.clone().unwrap();
 
             // The app appends a sentence to the toast on screen.
-            ui.toast = Some((format!("{shown} Mask limit reached"), 30.0, None));
+            ui.toast = Some((format!("{shown} Mask limit reached"), 30.0, None, None));
             visible.show(Notices::default(), &mut ui, 2.0);
-            let (text, until, _) = ui.toast.clone().unwrap();
+            let (text, until, _, _) = ui.toast.clone().unwrap();
             assert_eq!(text.matches("large.jpg").count(), 1);
             assert!(text.ends_with("Imported one Mask limit reached"));
             assert_eq!(until, deadline);
 
             // It repeats the sentence: the text stays and the deadline moves.
-            ui.toast = Some((text.clone(), 40.0, None));
+            ui.toast = Some((text.clone(), 40.0, None, None));
             visible.show(Notices::default(), &mut ui, 3.0);
             assert_eq!(ui.toast.as_ref().unwrap().0, text);
             visible.show(Notices::default(), &mut ui, deadline + 1.0);
@@ -278,7 +282,7 @@ mod notices {
             let mut visible = VisibleNotices::default();
             let mut pending = Notices::default();
             pending.refuse("large.jpg");
-            ui.toast = Some(("Added one".into(), 3.0, None));
+            ui.toast = Some(("Added one".into(), 3.0, None, None));
             visible.show(pending, &mut ui, 1.0);
             let deadline = ui.toast.as_ref().unwrap().1;
 
@@ -300,7 +304,7 @@ mod notices {
             pending.refuse("a.jpg");
             pending.refuse("b.jpg");
             visible.show(pending, &mut ui, 1.0);
-            let (text, until, _) = ui.toast.as_ref().unwrap();
+            let (text, until, _, _) = ui.toast.as_ref().unwrap();
             assert!(text.contains("Save failed") && text.contains("a.jpg") && text.contains("b.jpg"));
             assert!(*until > 1.0);
 

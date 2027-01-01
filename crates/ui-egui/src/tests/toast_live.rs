@@ -86,7 +86,7 @@ fn undo_and_redo_keys_on_an_auto_import_step_give_the_plain_toast() {
     let tag = crate::auto_import_undo_tag(3);
     h.app.session.undo.last_mut().unwrap().label.push_str(&tag);
     h.settle(T);
-    let toast = |h: &Headless| h.app.ui.toast.as_ref().map(|(t, _, _)| t.clone()).unwrap_or_default();
+    let toast = |h: &Headless| h.app.ui.toast.as_ref().map(|(t, _, _, _)| t.clone()).unwrap_or_default();
     let r = h.request("ui.key", json!({"key": "Z", "cmd": true}), T);
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(toast(&h), "Undo", "the tagged step's label is not an error message");

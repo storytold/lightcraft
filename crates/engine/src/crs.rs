@@ -199,11 +199,25 @@ fn mask_adjusts(mask: &lightcraft_develop::Mask) -> bool {
 /// An unmapped `crs:` field that cannot change how the photo renders: a digest of state
 /// LightCraft does not reuse rather than an adjustment (#3050). Lightroom writes several
 /// variants beside each other (`AutoToneDigestNoSat`, `InputDigestVersion`), so any field named
-/// around a digest counts: a checksum carries no rendering data. Warnings split these out, so
-/// skipped bookkeeping never reads like an adjustment that may make the photo differ. A dropped
+/// around a digest counts: a checksum carries no rendering data. `GrainSeed` only
+/// reproduces grain another app generated (#4434). `ColorVariance` is Lightroom's Point Color
+/// variance: the single `-50` it writes for a photo with no Point Color set is a constant across
+/// a shoot and carries nothing, while any other value may change the render and stays an
+/// adjustment until its effect is verified. Warnings split these out, so skipped
+/// bookkeeping never reads like an adjustment that may make the photo differ. A dropped
 /// mask or spot changes the render whatever its component is called, so its label never counts.
-pub fn non_rendering(name: &str) -> bool {
-    !name.starts_with("Mask:") && !name.starts_with("Spot:") && name.contains("Digest")
+pub fn non_rendering(props: &Props, name: &str) -> bool {
+    !name.starts_with("Mask:")
+        && !name.starts_with("Spot:")
+        && (name.contains("Digest") || name == "GrainSeed" || (name == "ColorVariance" && states_no_variance(props)))
+}
+
+/// Whether `crs:ColorVariance` states no Point Color variance: the single `-50` Lightroom writes
+/// beside an empty Point Color set - every frame of a real 348-photo set carries exactly that,
+/// element-form. A value that is not that, or none read at all, is a variance whose effect on the
+/// render is unverified (#4434).
+fn states_no_variance(props: &Props) -> bool {
+    props.get("crs:ColorVariance").is_some_and(|v| !v.is_empty() && v.iter().all(|s| s.trim().parse::<f64>().is_ok_and(|n| n == -50.0)))
 }
 
 thread_local! {

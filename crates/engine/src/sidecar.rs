@@ -504,7 +504,7 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
                 unmapped.iter().map(String::as_str).filter(|name| *name != "CameraProfile" && !name.starts_with("Upright")).collect();
             // adjustments that may make the photo differ, and bookkeeping that cannot, are
             // separate warnings so the report never sells skipped digests as lost edits (#3050)
-            let (adjustments, metadata): (Vec<&str>, Vec<&str>) = other.into_iter().partition(|name| !crate::crs::non_rendering(name));
+            let (adjustments, metadata): (Vec<&str>, Vec<&str>) = other.into_iter().partition(|name| !crate::crs::non_rendering(&d.properties, name));
             if !adjustments.is_empty() {
                 out.warnings.push(crate::import::ImportWarning {
                     path: String::new(),

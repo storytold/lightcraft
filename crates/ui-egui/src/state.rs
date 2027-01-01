@@ -10,7 +10,7 @@ mod settings;
 mod view;
 
 pub(crate) use dialog::RegionTarget;
-pub use dialog::{ClearedAlbumFilters, Dialog, NameEdit, SyncCounts, default_preset_groups};
+pub use dialog::{ClearedAlbumFilters, Dialog, NameEdit, SyncCounts, WarningGroup, default_preset_groups};
 pub use map::{MapUi, RECENT_TRACKS};
 pub use settings::{
     AppSettings, AppearanceMode, DarkTheme, EditFile, EditFormat, EditSpace, GridBadges, HOT_PIXEL_LIMIT_DEFAULT, HOT_PIXEL_LIMITS, KeywordChips,
@@ -949,9 +949,10 @@ pub struct UiState {
     /// Reference view: the reference photo.
     #[serde(skip)]
     pub reference: Option<u64>,
-    /// Transient toast text, expiry (seconds of app time), and optional colour-label styling.
+    /// Transient toast text, expiry (seconds of app time), optional colour-label styling, and
+    /// the warnings behind a warning toast (their details dialog opens from it, #3050).
     #[serde(skip)]
-    pub toast: Option<(String, f64, Option<lightcraft_catalog::ColorLabel>)>,
+    pub toast: Option<(String, f64, Option<lightcraft_catalog::ColorLabel>, Option<Vec<lightcraft_engine::import::ImportWarning>>)>,
     /// The toast renderer received an explicit dismissal for the host to consume.
     #[serde(skip)]
     pub toast_dismissed: bool,

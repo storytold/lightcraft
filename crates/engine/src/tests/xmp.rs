@@ -795,25 +795,26 @@ fn foreign_profile_and_upright_import_diagnostics_are_actionable() {
 }
 
 /// Unmapped XMP splits into adjustments that may make the photo differ and non-rendering
-/// bookkeeping that cannot: each kind is its own report warning with its own code (#3050).
+/// bookkeeping that cannot: each kind is its own report warning with its own code (#3050, #4434).
 #[test]
-fn digests_report_as_skipped_metadata_next_to_real_adjustments() {
+fn analysis_and_seed_join_the_digest_as_skipped_metadata() {
     let src = temp_dir("xmp-metadata-split");
     let both = src.join("both.png");
     write_png(&both, 6);
     let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
       <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
-        crs:Exposure2012="0.50" crs:ColorVariance="-50" crs:AutoToneDigest="0123456789ABCDEF0123456789ABCDEF"/>
+        crs:Exposure2012="0.50" crs:ColorVariance="-50" crs:GrainSeed="12345"
+        crs:AutoToneDigest="0123456789ABCDEF0123456789ABCDEF"/>
     </rdf:RDF></x:xmpmeta>"#;
     std::fs::write(src.join("both.xmp"), xmp).unwrap();
     let mut s = Session::new().with_fs();
     let r = s.execute("library.import", &json!({"paths": [both.to_string_lossy()]})).unwrap();
     let warnings = r["warnings"].as_array().unwrap();
-    let adjustment = warnings.iter().find(|w| w["code"] == "unmappedXmp").unwrap_or_else(|| panic!("{r}"));
-    assert_eq!(adjustment["fields"], json!(["ColorVariance"]), "{r}");
+    // the mapped exposure reports nothing; analysis and seed join the digest as skipped metadata
+    assert!(warnings.iter().all(|w| w["code"] != "unmappedXmp"), "{r}");
     let metadata = warnings.iter().find(|w| w["code"] == "skippedXmpMetadata").unwrap_or_else(|| panic!("{r}"));
-    assert_eq!(metadata["fields"], json!(["AutoToneDigest"]), "{r}");
-    assert_eq!(warnings.len(), 2, "each kind is one warning: {r}");
+    assert_eq!(metadata["fields"], json!(["AutoToneDigest", "ColorVariance", "GrainSeed"]), "{r}");
+    assert_eq!(warnings.len(), 1, "one warning: {r}");
 
     // A packet with only bookkeeping never claims an adjustment was dropped.
     let quiet = src.join("quiet.png");
@@ -831,6 +832,24 @@ fn digests_report_as_skipped_metadata_next_to_real_adjustments() {
     let warnings2 = r2["warnings"].as_array().unwrap();
     assert!(warnings2.iter().all(|w| w["code"] != "unmappedXmp"), "{r2}");
     assert!(warnings2.iter().any(|w| w["code"] == "skippedXmpMetadata"), "{r2}");
+
+    // An edited Point Color variance is an adjustment, not skipped metadata: its effect on the
+    // render is not the default Lightroom writes for none (#4434).
+    let varied = src.join("varied.png");
+    write_png(&varied, 8);
+    std::fs::write(
+        src.join("varied.xmp"),
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+      <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="0.50">
+       <crs:ColorVariance><rdf:Seq><rdf:li>-12.500000</rdf:li></rdf:Seq></crs:ColorVariance>
+      </rdf:Description></rdf:RDF></x:xmpmeta>"#,
+    )
+    .unwrap();
+    let r3 = s.execute("library.import", &json!({"paths": [varied.to_string_lossy()]})).unwrap();
+    let warnings3 = r3["warnings"].as_array().unwrap();
+    let adjustment = warnings3.iter().find(|w| w["code"] == "unmappedXmp").unwrap_or_else(|| panic!("{r3}"));
+    assert!(adjustment["fields"].as_array().unwrap().iter().any(|f| f == "ColorVariance"), "{r3}");
+    assert!(warnings3.iter().all(|w| w["code"] != "skippedXmpMetadata"), "{r3}");
     let _ = std::fs::remove_dir_all(&src);
 }
 
