@@ -215,8 +215,12 @@ fn whole_photo_masks_outlive_a_save_by_a_version_without_them() {
     s.execute("mask.addComponent", &json!({"kind": "wholePhoto", "op": "intersect"})).unwrap();
     let mask = s.develop_of(id).unwrap().masks[0].id;
     s.execute("develop.curve", &json!({"channel": "blue", "points": [[0.0, 0.1], [1.0, 1.0]], "mask": mask})).unwrap();
+    // a gradient someone made as large as the one written for Whole Photo, which has to stay a gradient
+    s.execute("mask.addComponent", &json!({"kind": "radial", "op": "add", "rx": 200_000.0, "ry": 300_000.0, "angle": 17.0})).unwrap();
     s.execute("photo.saveMetadataToFile", &json!({})).unwrap();
     let edited = s.develop_of(id).unwrap();
+    let large = &edited.masks[0].components.last().unwrap().shape;
+    assert!(matches!(large, MaskShape::Radial { rx, ry, angle, .. } if (*rx, *ry, *angle) == (200_000.0, 300_000.0, 17.0)), "{large:?}");
     let ours = std::fs::read_to_string(&xmp).unwrap();
 
     // only shapes that version has, and what was written for Whole Photo covers wide and tall photos
@@ -239,7 +243,7 @@ fn whole_photo_masks_outlive_a_save_by_a_version_without_them() {
     fresh.execute("library.import", &json!({"paths": [src.join("dune.png").to_string_lossy()]})).unwrap();
     assert_eq!(fresh.develop_of(only(&fresh)).unwrap(), edited);
 
-    // the gradient moved there still covers the photo; resized or inverted it is a gradient
+    // the gradient moved there still covers the photo; resized, inverted or with another feather it is a gradient
     let first = |name: &str, value: serde_json::Value| {
         let text = saved_by_a_version_without_mask_curves(&ours, 3, |v| v["masks"][0]["components"][0]["shape"][name] = value.clone());
         let sc = crate::sidecar::parse_sidecar(&text, crate::crs::Target::Rendered).unwrap();
@@ -249,6 +253,7 @@ fn whole_photo_masks_outlive_a_save_by_a_version_without_them() {
     assert_eq!(first("center", json!({"x": 0.9, "y": 0.1})), MaskShape::WholePhoto);
     assert!(matches!(first("rx", json!(0.3)), MaskShape::Radial { .. }));
     assert!(matches!(first("invert", json!(true)), MaskShape::Radial { .. }));
+    assert!(matches!(first("feather", json!(0.0)), MaskShape::Radial { .. }));
     let _ = std::fs::remove_dir_all(&src);
 }
 
