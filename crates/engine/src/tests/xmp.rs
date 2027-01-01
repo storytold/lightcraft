@@ -2545,8 +2545,14 @@ fn redo_accepts_the_returned_verified_dng_after_refusing_a_replacement() {
     let result = s.execute("photo.convertToDng", &json!({"ids":[id.0]})).unwrap();
     let dng = result["converted"][0]["path"].as_str().unwrap();
     let bytes = std::fs::read(dng).unwrap();
+    let converted = crate::import::copy_path_stamp(dng);
     s.execute("edit.undo", &json!({})).unwrap();
-    std::fs::write(dng, vec![1; bytes.len()]).unwrap();
+    // Rewritten in place within one tick of the file system's clock, a file keeps its length, times and inode, all
+    // Redo goes by on Unix: the replacement must land in a later tick to be seen as one.
+    while crate::import::copy_path_stamp(dng) == converted {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        std::fs::write(dng, vec![1; bytes.len()]).unwrap();
+    }
     assert!(s.execute("edit.redo", &json!({})).is_err());
     std::fs::write(dng, bytes).unwrap();
     let checked = std::thread::spawn(s.dng_redo_job().unwrap()).join().unwrap().unwrap();
