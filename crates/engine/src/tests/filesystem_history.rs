@@ -595,6 +595,7 @@ fn a_partly_applied_step_whose_files_cannot_be_moved_back_keeps_what_is_left_of_
             sort: None,
             preserve_faces: None,
             leave_sidecars: false,
+            masks_in_place: None,
         };
         if redo {
             s.redo.push(entry);
@@ -655,6 +656,7 @@ fn what_is_left_of_a_rollback_moves_no_file_that_is_already_back() {
             sort: None,
             preserve_faces: None,
             leave_sidecars: false,
+            masks_in_place: None,
         };
         if redo {
             s.redo.push(entry);
@@ -766,6 +768,7 @@ fn three_photos_whose_old_names_are_empty(redo: bool, through_rename: bool) {
             sort: None,
             preserve_faces: None,
             leave_sidecars: false,
+            masks_in_place: None,
         };
         if redo {
             s.redo.push(entry);
@@ -887,6 +890,7 @@ fn partial_rollback_follows_a_stranded_original_and_recovers_it() {
                 sort: None,
                 preserve_faces: None,
                 leave_sidecars: false,
+                masks_in_place: None,
             };
             if command == "undo" {
                 s.undo.push(entry);
@@ -941,6 +945,7 @@ fn refused_catalog_rename_with_stranded_file_can_be_undone() {
                 sort: None,
                 preserve_faces: None,
                 leave_sidecars: false,
+                masks_in_place: None,
             };
             if command == "undo" {
                 s.undo.push(entry)
@@ -1258,6 +1263,47 @@ fn a_refused_rename_that_leaves_a_photo_under_its_temporary_name_can_be_undone()
     assert_undo_recovers(&mut s, &fs, &store, Recovery { before: &before, redone: &redone, copied: &[] }, "refused");
 }
 
+/// Issue #5848: on the way back after such a refusal a sidecar can stop at a temporary name as well, and then the photo that
+/// is to rejoin it. The error says where both are, undo brings everything back, and a packet another file shares stays with
+/// that file.
+#[test]
+fn a_refused_rename_that_leaves_a_sidecar_under_its_temporary_name_can_be_undone() {
+    // (the renames that fail, by number: a name alone would stop the way there, too. Photo 1 goes back last. Its own sidecar
+    // takes three, the third to put it back, then the photo another three; the last number is the one more try each gets)
+    let cases: [(_, _, &[usize], _); 5] = [
+        ("sidecar", false, &[21, 22, 25], 1),
+        ("sidecar and photo", false, &[21, 22, 24, 25, 32], 2),
+        ("sidecar that can't start, and photo", false, &[20, 22, 23, 30], 1),
+        ("sidecar whose photo stays at the old name", false, &[21, 22, 23], 1),
+        ("sidecar and photo beside a raw", true, &[15, 16, 18, 19, 24], 2),
+    ];
+    for (case, shared, failing, left) in cases {
+        let (mut s, fs, store) = if shared { shared_packet_library() } else { two_step_library(&TWO_STEP_FILES) };
+        let before = fs.fs.listing();
+        let mut plans = s.plan_rename_with(&fs, &[PhotoId(1), PhotoId(2), PhotoId(3)], "img_{seq}", 1);
+        plans[1].to.clear(); // (the catalog refuses an empty file name)
+        *fs.fs.fail_renames.borrow_mut() = failing.to_vec();
+        let error = s.execute_fn("photo.rename", |s| Ok(json!({"renamed": s.apply_rename_with(&fs, &plans)?}))).unwrap_err();
+        let (error, temporary) = (slash(&error.to_string()), fs.temporary());
+        assert_eq!(temporary.len(), left, "{case}: {:?}", fs.fs.listing());
+        assert!(temporary.iter().all(|path| error.contains(path)), "{case}: {error}");
+        assert_library_follows_files(&s, &fs, &store, case);
+        if shared {
+            // (renamed again from there, the photo gets a copy of the raw's packet)
+            rename_photos(&mut s, &fs, 1, "Trip_{seq}").unwrap();
+            let files = fs.fs.listing();
+            assert!(["/p/IMG_1.xmp", "/p/Trip_1.xmp"].iter().all(|path| files.contains(&(path.to_string(), "One edits".into()))), "{files:?}");
+            file_history_step(&mut s, &fs, false).unwrap();
+        }
+        file_history_step(&mut s, &fs, false).unwrap();
+        assert_eq!(fs.fs.listing(), before, "{case}");
+        assert_library_follows_files(&s, &fs, &store, case);
+        file_history_step(&mut s, &fs, true).unwrap();
+        assert!(fs.temporary().is_empty(), "{case}: {:?}", fs.fs.listing());
+        assert_library_follows_files(&s, &fs, &store, case);
+    }
+}
+
 /// Issue #5848: a sidecar still waiting for its repair can be left under a temporary name by the repair itself; the next
 /// try takes it from there.
 #[test]
@@ -1505,5 +1551,34 @@ fn a_stem_sidecar_whose_name_does_not_change_follows_a_photo_left_under_its_temp
         assert!(files.contains(&("/p/Trip_1.xmp".into(), "One edits".into())), "{case}: {files:?}");
         assert!(!files.iter().any(|(path, _)| path == "/p/IMG_1.xmp") && fs.temporary().is_empty(), "{case}: {files:?}");
         assert_library_follows_files(&s, &fs, &store, case);
+    }
+}
+
+/// A folder whose files may be changed but not listed: a photo's name can still change its letter case there. A file
+/// with another hard link gets a numbered name, because the folder could hold both spellings (#6854).
+#[cfg(windows)]
+#[test]
+fn a_case_only_rename_works_in_a_folder_that_cannot_be_listed() {
+    for linked in [false, true] {
+        let dir = super::TestDir::new(&format!("case-unlisted-{linked}"));
+        let folder = dir.join("photos");
+        std::fs::create_dir_all(&folder).unwrap();
+        super::xmp::write_jpeg(&folder.join("img.jpg"), None);
+        if linked {
+            std::fs::hard_link(folder.join("img.jpg"), folder.join("other.jpg")).unwrap();
+        }
+        let mut s = Session::new().with_fs();
+        let ids = s.execute("library.import", &json!({"paths": [folder.join("img.jpg").to_string_lossy()]})).unwrap()["imported"].clone();
+        let Some(locked) = super::import::Unlistable::new(&folder) else {
+            lightcraft_testkit::skip!(System, "this process can still list a folder it was denied");
+            return;
+        };
+        let r = s.execute("photo.rename", &json!({"ids": ids, "template": "IMG"}));
+        drop(locked);
+        assert!(r.is_ok(), "linked {linked}: {r:?}");
+        let names: Vec<String> = std::fs::read_dir(&folder).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        let renamed = if linked { "IMG-1.jpg" } else { "IMG.jpg" };
+        assert!(names.iter().any(|n| n == renamed) && !names.iter().any(|n| n == "img.jpg"), "linked {linked}: {names:?}");
+        assert_eq!(s.catalog.photos().next().unwrap().file_name, renamed);
     }
 }

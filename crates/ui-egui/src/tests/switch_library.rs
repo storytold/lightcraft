@@ -270,7 +270,7 @@ fn reference_photo_ids_do_not_cross_library_boundaries() {
     app.run("library.select", json!({"ids": [old_reference.0]})).unwrap();
     app.run("photo.setReference", json!({})).unwrap();
     app.run("view.reference", json!({})).unwrap();
-    let held = lightcraft_catalog::LibraryLock::acquire(&second, "another program").unwrap();
+    let held = crate::tests_fixtures::lock_as_another_process(&second, "another program");
     assert!(app.run("app.openLibrary", json!({"path": second.to_string_lossy()})).is_err());
     assert_eq!(app.ui.reference, Some(old_reference.0), "a refused switch keeps the live pin");
     assert_eq!(app.ui.view, crate::state::ViewMode::Reference);
@@ -300,9 +300,9 @@ fn switching_to_a_locked_library_keeps_the_current_one_open() {
     app.run("app.openLibrary", json!({"path": dir.join("first").to_string_lossy()})).unwrap();
     // "another program" holds Other's lock
     let other = dir.join("Other");
-    let held = lightcraft_catalog::LibraryLock::acquire(&other, "someone else").unwrap();
+    let held = crate::tests_fixtures::lock_as_another_process(&other, "someone else");
     let e = app.run("app.openLibrary", json!({"path": other.to_string_lossy()})).unwrap_err();
-    assert!(e.contains("already open"), "{e}");
+    assert!(e.contains("already open in someone else"), "{e}");
     assert!(app.session.library.as_ref().unwrap().dir.ends_with("first"), "the current library stays");
     assert!(app.session.library.as_ref().unwrap().on_disk);
     assert!(app.ui.settings.library_path.ends_with("first"));
@@ -398,7 +398,7 @@ fn a_library_chosen_in_open_library_says_it_is_opening_before_it_opens() {
     let dir = temp("open-picked-message");
     let second = dir.join("second");
     let mut app = app_in(&dir);
-    let answer: std::sync::Arc<std::sync::Mutex<Vec<std::sync::mpsc::Sender<Vec<String>>>>> = Default::default();
+    let answer: std::sync::Arc<std::sync::Mutex<Vec<std::sync::mpsc::Sender<crate::pick::Answer>>>> = Default::default();
     let a = answer.clone();
     app.services.picker = Some(Box::new(move |_| {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -408,7 +408,7 @@ fn a_library_chosen_in_open_library_says_it_is_opening_before_it_opens() {
     let mut h = crate::headless::Headless::new(app, [1200.0, 800.0], 1.0);
     h.settle(std::time::Duration::from_secs(10));
     assert_eq!(h.app.run("app.openLibrary", json!({})).unwrap(), serde_json::Value::Null);
-    answer.lock().unwrap()[0].send(vec![second.to_string_lossy().into_owned()]).unwrap();
+    answer.lock().unwrap()[0].send(Ok(vec![second.to_string_lossy().into_owned()])).unwrap();
     let t = std::time::Duration::from_secs(5);
     assert!(h.step_until(t, |h| h.app.opening_library.is_some()), "the answer waits");
     assert_eq!(h.app.session.library.as_ref().map(|l| l.dir.clone()), Some(dir.join("first")), "not opened yet");
@@ -515,11 +515,16 @@ fn shortcuts_wait_while_a_library_is_opening() {
     let mut frames = 0;
     while first_open(&h) {
         assert!(h.app.opening_library.is_some(), "the open is still waiting");
-        press(&mut h, egui::Key::Num5);
+        // (Tab and Right ahead of the rating key: a batch cut at the Tab must not keep the key for after the wait)
+        for key in [egui::Key::Tab, egui::Key::ArrowRight, egui::Key::Num5] {
+            press(&mut h, key);
+        }
         h.step();
         frames += 1;
         assert!(frames < 10, "the library never opened");
     }
+    h.step();
+    h.step();
     // the last of those keys came in the frame that opened the new library
     assert!(!first_open(&h), "the new library is open: {:?}", h.app.ui.toast.as_ref().map(|t| &t.0));
     assert!(h.app.opening_library.is_none());
@@ -569,7 +574,7 @@ fn a_successful_command_open_wins_over_an_older_waiting_one() {
 
     // a command that fails leaves A waiting, and A opens
     wait_for(&mut h, &a);
-    let held = lightcraft_catalog::LibraryLock::acquire(&locked, "someone else").unwrap();
+    let held = crate::tests_fixtures::lock_as_another_process(&locked, "someone else");
     let r = h.request("engine.execute", json!({"command": "app.openLibrary", "params": {"path": locked.to_string_lossy()}}), t);
     assert_ne!(r["ok"], true, "the locked library is refused: {r}");
     assert!(h.app.opening_library.is_some(), "the refusal keeps the waiting open");

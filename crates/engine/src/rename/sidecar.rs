@@ -106,6 +106,13 @@ impl SidecarMove {
     pub(super) fn apply(&self, fs: &dyn MoveFs) -> std::io::Result<()> {
         if self.copied { fs.copy_no_replace(&self.from, &self.to) } else { move_one(fs, &self.from, &self.to) }
     }
+
+    /// This operation after it failed: as far as it got, when it left the sidecar under the temporary name `at`
+    /// ([`left_at`]), and what is still to do, which goes on from there.
+    pub(super) fn stopped_at(self, at: Option<&Path>) -> (Option<SidecarMove>, SidecarMove) {
+        let Some(at) = at else { return (None, self) };
+        (Some(SidecarMove { to: at.to_path_buf(), ..self.clone() }), SidecarMove { from: at.to_path_buf(), ..self })
+    }
 }
 
 /// Complete known unfinished sidecars before moving any more photos. Completed operations

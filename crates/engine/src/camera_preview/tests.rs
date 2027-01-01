@@ -759,114 +759,10 @@ fn rejected_profile_preserves_a_usable_per_photo_fit() {
     assert_eq!(look.tone, per_photo.tone);
 }
 
+/// The hue/saturation fit needs samples (`HueSat`'s own tests are in `lightcraft_pipeline::hue_sat`).
 #[test]
-fn hue_sat_passes_black_and_non_finite_pixels_through() {
-    let table = HsvTable { hue_divisions: 4, sat_divisions: 2, val_divisions: 1, data: vec![[10.0, 1.5, 1.0]; 8], srgb_value: false };
-    let hue_sat = HueSat::new(&table).unwrap();
-    assert_eq!(hue_sat.apply([0.0; 3]), [0.0; 3]);
-    let nan = hue_sat.apply([f32::NAN, 0.2, 0.1]);
-    assert!(nan[0].is_nan() && nan[1] == 0.2 && nan[2] == 0.1);
+fn hue_sat_fit_needs_samples() {
     assert!(fit_hue_sat(&[], &Mat3::IDENTITY).is_none(), "too few samples");
-}
-
-#[test]
-fn hue_sat_never_turns_near_black_noise_white() {
-    // a saturating table, as fitted to high-ISO Sony files; near-black noise with mixed-sign channels
-    let table = HsvTable { hue_divisions: 4, sat_divisions: 2, val_divisions: 1, data: vec![[10.0, 1.5, 1.0]; 8], srgb_value: false };
-    let hue_sat = HueSat::new(&table).unwrap();
-    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
-    let mut next = || {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        (seed >> 11) as f32 / (1u64 << 53) as f32 * 2.0 - 1.0
-    };
-    let mut worst = 0.0f32;
-    for _ in 0..200_000 {
-        let rgb = [0.002 + 0.004 * next(), 0.002 + 0.004 * next(), 0.002 + 0.004 * next()];
-        if luminance_2020(rgb) <= 0.0 {
-            continue;
-        }
-        let out = hue_sat.apply(rgb);
-        let scale = rgb.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-        worst = worst.max(out.iter().fold(0.0f32, |m, v| m.max(v.abs())) / scale);
-    }
-    assert!(worst < 20.0, "a near-black pixel came out {worst}× its largest channel");
-}
-
-/// `apply_lanes` gives `apply`'s bits for any colour: random, near-black noise (the restore's blend), grey,
-/// negative, tiny, above 1, huge, NaN and infinite components; on a fitted look's shape and a saturating table.
-#[test]
-fn hue_sat_lanes_match_one_by_one_bit_for_bit() {
-    let mut seed = 0x2545_f491_4f6c_dd1du64;
-    let mut next = move || {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        seed
-    };
-    let unit = |r: u64, i: usize| ((r >> (16 * i)) & 0xffff) as f32 / 65535.0;
-    let fitted = (0..72 * 5 * 5)
-        .map(|_| {
-            let r = next();
-            [unit(r, 0) * 60.0 - 30.0, 0.5 + unit(r, 1), 1.0]
-        })
-        .collect();
-    let fitted = HsvTable { hue_divisions: 72, sat_divisions: 5, val_divisions: 5, data: fitted, srgb_value: true };
-    let saturating = HsvTable { hue_divisions: 4, sat_divisions: 2, val_divisions: 1, data: vec![[10.0, 1.5, 1.0]; 8], srgb_value: false };
-    let special = [0.0, -0.0, 1e-30, -1e-6, 0.002, 0.5, 1.0, 3.0, 1e30, f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
-    let mut colours = Vec::new();
-    for a in special {
-        for b in special {
-            colours.extend(special.map(|c| [a, b, c]));
-        }
-    }
-    for _ in 0..60_000 {
-        let r = next();
-        let (offset, scale) = [(0.15, 1.3), (0.15e-3, 1.3e-3), (0.6, 5.0), (-0.002, 0.008)][(r >> 62) as usize];
-        colours.push(std::array::from_fn(|i| unit(r, i) * scale - offset));
-    }
-    for table in [fitted, saturating] {
-        let hue_sat = HueSat::new(&table).unwrap();
-        for chunk in colours.chunks(16) {
-            let rgb: [[f32; 16]; 3] = std::array::from_fn(|c| std::array::from_fn(|l| chunk.get(l).map_or(0.0, |p| p[c])));
-            let out = hue_sat.apply_lanes(rgb);
-            for (l, p) in chunk.iter().enumerate() {
-                let (got, want) = ([out[0][l], out[1][l], out[2][l]], hue_sat.apply(*p));
-                assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits), "{p:?}: {got:?} vs {want:?}");
-            }
-        }
-    }
-}
-
-#[test]
-fn hue_sat_restore_weight_blends_smoothly_between_the_thresholds() {
-    assert_eq!(restore_weight(0.0), 0.0);
-    assert_eq!(restore_weight(NO_LUMINANCE_KEPT), 0.0);
-    assert_eq!(restore_weight(MIN_LUMINANCE_KEPT), 1.0);
-    assert_eq!(restore_weight(1.0), 1.0);
-    assert_eq!(restore_weight(f32::NAN), 0.0);
-    // monotonic and without a step: neighbouring shares 0.001 apart differ by little
-    let mut last = 0.0f32;
-    for i in 0..=400 {
-        let w = restore_weight(i as f32 * 0.001);
-        assert!(w >= last && w - last < 0.02, "step at {}: {last} → {w}", i as f32 * 0.001);
-        last = w;
-    }
-}
-
-#[test]
-fn hue_sat_keeps_colours_the_table_leaves_bright_exactly_as_before() {
-    // the blend only touches colours whose luminance the table cut below MIN_LUMINANCE_KEPT
-    let table = HsvTable { hue_divisions: 4, sat_divisions: 2, val_divisions: 1, data: vec![[10.0, 1.5, 1.0]; 8], srgb_value: false };
-    let hue_sat = HueSat::new(&table).unwrap();
-    let mul = |m: &[[f32; 3]; 3], v: [f32; 3]| -> [f32; 3] { std::array::from_fn(|i| m[i][0] * v[0] + m[i][1] * v[1] + m[i][2] * v[2]) };
-    for rgb in [[0.4, 0.2, 0.1], [0.05, 0.3, 0.2], [0.18, 0.18, 0.18], [0.6, 0.1, 0.5]] {
-        let out = mul(&hue_sat.from, table.apply(mul(&hue_sat.to, rgb)));
-        let (before, after) = (luminance_2020(rgb), luminance_2020(out));
-        assert!(after >= MIN_LUMINANCE_KEPT * before);
-        assert_eq!(hue_sat.apply(rgb), out.map(|v| v * before / after));
-    }
 }
 
 fn raw_of(format: RawFormat, make: &str, model: &str, color: lightcraft_raw::ColorData) -> RawImage {
@@ -4951,31 +4847,36 @@ fn a_narrow_curve_that_darkens_the_bright_areas_is_refused() {
         ("scattered bright pixels", 0.9, &|i: usize| i.is_multiple_of(8)),
         ("sky over the pairs' range", 1.6, &|i: usize| i < 5600),
     ] {
-        let mut sensor = Rgb32f::new(96, 64);
-        let mut reference = sensor.clone();
-        let mut clipped = vec![false; sensor.data.len()];
-        for (i, (src, dst)) in sensor.data.iter_mut().zip(&mut reference.data).enumerate() {
-            if is_sky(i) {
-                // bright, nearly white in the camera JPEG
-                *src = [sky_value; 3];
-                *dst = [0.93; 3];
-                clipped[i] = case == "clipped sky";
-                continue;
+        // midtones under 1.5×, then under 1.2×, where only the narrow fit is left
+        for (step, red, blue, limit) in LOW_CONTRAST_MIDTONES {
+            let mut sensor = Rgb32f::new(96, 64);
+            let mut reference = sensor.clone();
+            let mut clipped = vec![false; sensor.data.len()];
+            for (i, (src, dst)) in sensor.data.iter_mut().zip(&mut reference.data).enumerate() {
+                if is_sky(i) {
+                    // bright, nearly white in the camera JPEG
+                    *src = [sky_value; 3];
+                    *dst = [0.93; 3];
+                    clipped[i] = case == "clipped sky";
+                    continue;
+                }
+                let ev = 0.06 + (i % 31) as f32 * step;
+                *src = [ev * (0.8 + (i % 11) as f32 * red), ev, ev * (0.8 + (i % 17) as f32 * blue)];
+                let p = known.apply_f32(*src);
+                let y = luminance_2020(p);
+                // nearly flat midtones: the fitted curve's extrapolation can't reach the sky
+                *dst = p.map(|v| v * (0.2 + (y - 0.07) * 0.05) / y);
             }
-            let ev = 0.06 + (i % 31) as f32 * 0.0008;
-            *src = [ev * (0.8 + (i % 11) as f32 * 0.025), ev, ev * (0.8 + (i % 17) as f32 * 0.014)];
-            let p = known.apply_f32(*src);
-            let y = luminance_2020(p);
-            // nearly flat midtones: the fitted curve's extrapolation can't reach the sky
-            *dst = p.map(|v| v * (0.2 + (y - 0.07) * 0.05) / y);
+            let midtones = sensor.data.iter().enumerate().filter(|(i, _)| !is_sky(*i)).map(|(_, x)| luma(x.map(f64::from))).collect();
+            assert!(knot_range(midtones) < limit);
+            let Some(look) = fit_look(&sensor, &reference, &clipped, None) else { continue };
+            let tone = ToneMap::camera(&look.tone, 0.0, 0.0, 0.0);
+            let correction = look.hue_sat.as_ref().and_then(HueSat::new);
+            let p = look.matrix.apply([f64::from(sky_value); 3]);
+            let p = correction.as_ref().map_or(p, |c| c.apply(p.map(|v| v as f32)).map(f64::from));
+            let sky = luma(displayed(p, &tone));
+            assert!(sky > 0.8, "{case}, {limit}: an accepted look must not darken what the camera renders at 0.93: {sky}");
         }
-        let Some(look) = fit_look(&sensor, &reference, &clipped, None) else { continue };
-        let tone = ToneMap::camera(&look.tone, 0.0, 0.0, 0.0);
-        let correction = look.hue_sat.as_ref().and_then(HueSat::new);
-        let p = look.matrix.apply([f64::from(sky_value); 3]);
-        let p = correction.as_ref().map_or(p, |c| c.apply(p.map(|v| v as f32)).map(f64::from));
-        let sky = luma(displayed(p, &tone));
-        assert!(sky > 0.8, "{case}: an accepted look must not darken what the camera renders at 0.93: {sky}");
     }
 }
 
@@ -5013,45 +4914,171 @@ fn a_narrow_curve_is_checked_as_lowered_for_dro() {
     }
 }
 
-/// A black-and-white JPEG of a low-contrast scene (issues #577 and #631): grey pixels, scene luminance spanning
-/// under 1.5×, which the old range limit refused before any gate. Its tone curve is fitted.
+/// Each case's midtones: the scene's luminance step, its red and blue variation per step, and the range they stay under.
+const LOW_CONTRAST_MIDTONES: [(f32, f32, f32, f64); 2] = [(0.0008, 0.025, 0.014, 1.5), (0.0002, 0.002, 0.001, 1.2)];
+
+/// A black-and-white JPEG of a low-contrast scene (issues #577, #631 and #7557): grey pixels, scene luminance spanning
+/// under 1.5×, which the old range limit refused before any gate, or under 1.2×. Its tone curve is fitted.
 #[test]
 fn a_low_contrast_black_and_white_jpeg_gives_its_tone_curve() {
-    let mut sensor = Rgb32f::new(96, 64);
-    let mut reference = sensor.clone();
-    for (i, (src, dst)) in sensor.data.iter_mut().zip(&mut reference.data).enumerate() {
-        let ev = 0.06 + (i % 31) as f32 * 0.0008;
-        *src = [ev * (0.8 + (i % 11) as f32 * 0.025), ev, ev * (0.8 + (i % 17) as f32 * 0.014)];
-        *dst = [0.2 + (luminance_2020(*src) - 0.06) * 3.0; 3];
+    for (step, red, blue, limit) in LOW_CONTRAST_MIDTONES {
+        let mut sensor = Rgb32f::new(96, 64);
+        let mut reference = sensor.clone();
+        for (i, (src, dst)) in sensor.data.iter_mut().zip(&mut reference.data).enumerate() {
+            let ev = 0.06 + (i % 31) as f32 * step;
+            *src = [ev * (0.8 + (i % 11) as f32 * red), ev, ev * (0.8 + (i % 17) as f32 * blue)];
+            *dst = [0.2 + (luminance_2020(*src) - 0.06) * 3.0; 3];
+        }
+        let range = knot_range(sensor.data.iter().map(|x| luma(x.map(f64::from))).collect());
+        assert!(range < limit, "the scene sits below {limit}: {range}");
+        let look = fit_tone_only(&sensor, &reference, None).expect("the JPEG's tone curve");
+        let tone = ToneMap::camera(&look.tone, 0.0, 0.0, 0.0);
+        let error = sensor.data.iter().zip(&reference.data).map(|(x, y)| (luma(displayed(x.map(f64::from), &tone)) - f64::from(y[0])).powi(2));
+        let rms = (error.sum::<f64>() / sensor.data.len() as f64).sqrt();
+        assert!(rms < 0.02, "{limit}: {rms}");
     }
-    let range = knot_range(sensor.data.iter().map(|x| luma(x.map(f64::from))).collect());
-    assert!(range < 1.5, "the scene sits below the old limit of 1.5: {range}");
-    let look = fit_tone_only(&sensor, &reference, None).expect("the JPEG's tone curve");
-    let tone = ToneMap::camera(&look.tone, 0.0, 0.0, 0.0);
-    let error = sensor.data.iter().zip(&reference.data).map(|(x, y)| (luma(displayed(x.map(f64::from), &tone)) - f64::from(y[0])).powi(2));
-    let rms = (error.sum::<f64>() / sensor.data.len() as f64).sqrt();
-    assert!(rms < 0.02, "{rms}");
 }
 
 /// [`a_narrow_curve_that_darkens_the_bright_areas_is_refused`] for a black-and-white JPEG: its tone curve is
-/// fitted to nearly flat midtones under 1.5×, and the bright sky (camera JPEG 0.93) is left out of the fit.
+/// fitted to nearly flat midtones, and the bright sky (camera JPEG 0.93) is left out of the fit.
 #[test]
 fn a_narrow_black_and_white_curve_that_darkens_the_bright_areas_is_refused() {
-    let mut sensor = Rgb32f::new(96, 64);
+    for (step, red, blue, limit) in LOW_CONTRAST_MIDTONES {
+        let mut sensor = Rgb32f::new(96, 64);
+        let mut reference = sensor.clone();
+        for (i, (src, dst)) in sensor.data.iter_mut().zip(&mut reference.data).enumerate() {
+            if i < 5600 {
+                *src = [0.9; 3];
+                *dst = [0.93; 3];
+                continue;
+            }
+            let ev = 0.06 + (i % 31) as f32 * step;
+            *src = [ev * (0.8 + (i % 11) as f32 * red), ev, ev * (0.8 + (i % 17) as f32 * blue)];
+            *dst = [0.2 + (luminance_2020(*src) - 0.06) * 0.05; 3];
+        }
+        assert!(knot_range(sensor.data.iter().skip(5600).map(|x| luma(x.map(f64::from))).collect()) < limit);
+        if let Some(look) = fit_tone_only(&sensor, &reference, None) {
+            let sky = luma(displayed(look.matrix.apply([0.9; 3]), &ToneMap::camera(&look.tone, 0.0, 0.0, 0.0)));
+            assert!(sky > 0.8, "{limit}: an accepted curve must not darken what the camera renders at 0.93: {sky}");
+        }
+    }
+}
+
+/// Issue #7557: a frame of almost only plain blue sky (scene luminance under 1.2× apart, with a small dark subject
+/// that is too few pixels to widen it) still opens with a look from its camera JPEG.
+#[test]
+fn a_nearly_uniform_scene_gets_a_camera_look() {
+    let (w, h) = (96usize, 64usize);
+    let base = [0.7f32, 1.0, 1.5];
+    let unit = base.map(|v| v / luminance_2020(base));
+    let subject = |i: usize| i % w < 8 && i / w >= h - 8;
+    let mut sensor = Rgb32f::new(w, h);
     let mut reference = sensor.clone();
     for (i, (src, dst)) in sensor.data.iter_mut().zip(&mut reference.data).enumerate() {
-        if i < 5600 {
-            *src = [0.9; 3];
-            *dst = [0.93; 3];
-            continue;
-        }
-        let ev = 0.06 + (i % 31) as f32 * 0.0008;
-        *src = [ev * (0.8 + (i % 11) as f32 * 0.025), ev, ev * (0.8 + (i % 17) as f32 * 0.014)];
-        *dst = [0.2 + (luminance_2020(*src) - 0.06) * 0.05; 3];
+        let sky = 0.25 * 1.12f32.powf(i as f32 / (w * h - 1) as f32);
+        let level = if subject(i) { sky / 8.0 } else { sky };
+        *src = unit.map(|v| v * level);
+        // the camera renders it brighter and bluer than the neutral fallback
+        let shown = 2.0 * level;
+        *dst = unit.map(|v| shown + (v * shown - shown) * 1.2);
     }
-    if let Some(look) = fit_tone_only(&sensor, &reference, None) {
-        let sky = luma(displayed(look.matrix.apply([0.9; 3]), &ToneMap::camera(&look.tone, 0.0, 0.0, 0.0)));
-        assert!(sky > 0.8, "an accepted curve must not darken what the camera renders at 0.93: {sky}");
+    let range = knot_range(sensor.data.iter().map(|x| luma(x.map(f64::from))).collect());
+    assert!(range < 1.2, "a nearly uniform scene: {range}");
+    let look = fit_look(&sensor, &reference, &vec![false; w * h], None).expect("a camera look, not the neutral fallback");
+    // the sky's RMS against the JPEG and its mean blue over red
+    let sky = |matrix: Mat3, tone: ToneMap| {
+        let (mut error, mut spread, mut n) = (0.0, 0.0, 0.0);
+        for (_, (x, y)) in sensor.data.iter().zip(&reference.data).enumerate().filter(|(i, _)| !subject(*i)) {
+            let p = displayed(matrix.apply(x.map(f64::from)), &tone);
+            error += (0..3).map(|c| (p[c] - f64::from(y[c])).powi(2)).sum::<f64>() / 3.0;
+            spread += p[2] - p[0];
+            n += 1.0;
+        }
+        ((error / n).sqrt(), spread / n)
+    };
+    let (error, spread) = sky(look.matrix, ToneMap::camera(&look.tone, 0.0, 0.0, 0.0));
+    let (neutral_error, neutral_spread) = sky(Mat3::IDENTITY, ToneMap::new(0.0, 0.0, 0.0));
+    let jpeg = reference.data.iter().enumerate().filter(|(i, _)| !subject(*i)).map(|(_, y)| f64::from(y[2] - y[0]));
+    let jpeg_spread = jpeg.sum::<f64>() / (w * h - 64) as f64;
+    assert!(error < neutral_error * 0.3, "sky RMS {error} against the fallback's {neutral_error}");
+    assert!((spread - jpeg_spread).abs() < (neutral_spread - jpeg_spread).abs(), "blue {spread}, JPEG {jpeg_spread}, neutral {neutral_spread}");
+}
+
+/// Outside what a nearly uniform photo shows, its curve goes on like a camera's: closer to the camera curve that
+/// rendered it than the matched part alone, whose ends run straight into black and white.
+#[test]
+fn a_narrow_curve_continues_like_a_camera_outside_what_the_photo_shows() {
+    // more contrast than the typical curve the extension follows
+    let camera = |x: f64| {
+        let t = (x / 0.2).powf(1.5);
+        0.97 * t / (1.0 + t)
+    };
+    let scene = |t: f64| 0.3 * 1.12f64.powf(t);
+    let pairs: Vec<(f64, f64)> = (0..4096).map(|i| scene(f64::from(i) / 4095.0)).map(|x| (x, camera(x))).collect();
+    let curve = ToneFit::Narrow.fit(pairs).expect("a curve from a nearly uniform scene");
+    let matched = CameraTone::new(std::array::from_fn(|i| {
+        let x = scene(i as f64 / 31.0);
+        [x as f32, camera(x) as f32]
+    }))
+    .unwrap();
+    for x in [scene(0.1), scene(0.5), scene(0.9)] {
+        assert!((f64::from(curve.apply(x as f32)) - camera(x)).abs() < 0.01, "inside the range at {x}");
+    }
+    let error = |tone: &CameraTone| {
+        [-4.0f64, -2.0, 1.5, 2.5]
+            .iter()
+            .map(|ev| {
+                let x = scene(0.5) * ev.exp2();
+                (f64::from(tone.apply(x as f32)).powf(1.0 / 2.2) - camera(x).powf(1.0 / 2.2)).abs()
+            })
+            .sum::<f64>()
+    };
+    assert!(error(&curve) < error(&matched), "{} against {}", error(&curve), error(&matched));
+    let mut previous = 0.0;
+    for i in 0..10_000 {
+        let y = curve.apply(i as f32 / 2_000.0);
+        assert!(y >= previous && y <= 1.0);
+        previous = y;
+    }
+}
+
+/// A near-black frame with an even patch is no nearly uniform scene: the patch must not teach the frame's look, which
+/// the tone fit for near-black frames, tried after it, may give.
+#[test]
+fn an_even_patch_in_a_near_black_frame_is_not_a_nearly_uniform_scene() {
+    use super::pairs::fit_partial_narrow;
+    let look = |patch: usize| {
+        let mut sensor = Rgb32f::new(96, 64);
+        let mut reference = sensor.clone();
+        for (i, (src, dst)) in sensor.data.iter_mut().zip(&mut reference.data).enumerate() {
+            let level = if i < patch { 0.05 * 1.12f32.powf(i as f32 / (patch - 1) as f32) } else { 0.003 };
+            *src = [0.8, 1.0, 1.3].map(|v| v * level);
+            *dst = src.map(|v| v * 2.5);
+        }
+        fit_partial_narrow(&sensor, &reference, &FitContext::default(), None)
+    };
+    assert!(look(5600).is_some(), "the same tones over most of the frame do");
+    assert!(look(500).is_none());
+}
+
+/// A nearly uniform scene's JPEG must show the same picture: neither noise nor one flat colour does. The flat one
+/// only fails the rank check with tied values sharing their rank, on a sky stored darkest first.
+#[test]
+fn noise_does_not_teach_a_nearly_uniform_scene_a_look() {
+    let n = 96 * 64;
+    let mut sensor = Rgb32f::new(96, 64);
+    for (i, p) in sensor.data.iter_mut().enumerate() {
+        *p = [0.2, 0.28, 0.4].map(|v| v * 1.12f32.powf(i as f32 / (n - 1) as f32));
+    }
+    let noise = |i: usize, stride: usize| 0.2 + (i * stride % n) as f32 / n as f32 * 0.5;
+    let mut unrelated = sensor.clone();
+    for (i, p) in unrelated.data.iter_mut().enumerate() {
+        *p = [noise(i, 7919), noise(i, 5521), noise(i, 4093)];
+    }
+    let mut flat = sensor.clone();
+    flat.data.fill([0.35, 0.5, 0.7]);
+    for (case, reference) in [("noise", unrelated), ("a flat colour", flat)] {
+        assert!(fit_look(&sensor, &reference, &vec![false; n], None).is_none(), "{case}");
     }
 }
 
@@ -5279,6 +5306,29 @@ fn a_fit_from_one_hue_keeps_grey_neutral_and_a_diverse_fit_is_unchanged() {
             assert!((got - want).abs() < 0.03, "{:?} vs {:?}", kept.0, z7_ii.0);
         }
     }
+}
+
+/// #6584: a NIKON D800E photo of skin under flash fitted a matrix that tinted grey, and with grey anchored its blue row
+/// was still green's weight against blue's: right on skin, but green leaves turned neon and blown skin pink. Pairs of
+/// skin hues made by that matrix give no fit; an infrared photo keeps its channel weights.
+#[test]
+fn a_fit_from_one_hue_with_strongly_cancelling_channels_is_refused() {
+    use super::pairs::{MAX_NEUTRAL_TINT, fit_matrix, neutral_tint, plausible_matrix};
+    let d800e = Mat3([[1.4609, 0.6691, -0.8806], [-0.2140, 1.0263, 0.0797], [0.4049, -3.2648, 3.9896]]);
+    assert!(neutral_tint(&d800e) > MAX_NEUTRAL_TINT && plausible_matrix(&d800e));
+    let mut skin = Vec::new();
+    for level in [0.15, 0.4, 0.8] {
+        for r in 0..5 {
+            for g in 0..5 {
+                for b in 0..5 {
+                    let x = [1.0 + 0.15 * f64::from(r), 0.75 + 0.0625 * f64::from(g), 0.62 + 0.0575 * f64::from(b)].map(|v| level * v);
+                    skin.push((x, d800e.apply(x)));
+                }
+            }
+        }
+    }
+    assert_eq!(fit_matrix(&skin, FitPolicy::StandardPhoto), None);
+    assert!(fit_matrix(&skin, FitPolicy::InfraredPhoto).is_some());
 }
 
 #[test]

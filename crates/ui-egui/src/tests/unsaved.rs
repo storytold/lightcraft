@@ -79,3 +79,47 @@ fn failed_save_is_reported_and_shown_until_a_save_succeeds() {
     assert!(!has_indicator(&h));
     assert_eq!(h.app.ui.toast.clone().map(|t| t.0).as_deref(), Some("Library saved"));
 }
+
+/// Compare and Survey take a hidden photo that is active out of the selection, and it gets its automatic version then. When
+/// that can't be saved, the command or `ui.set` that opened the view says so, and a photo on show is active all the same.
+#[test]
+fn opening_a_comparison_reports_the_unsaved_version_of_the_hidden_photo_it_leaves() {
+    let ways = [("engine.execute", json!({"command": "view.survey"})), ("ui.set", json!({"view": "survey"})), ("ui.set", json!({"view": "compare"}))];
+    for (method, way) in ways {
+        let store = Flaky::default();
+        let mut s = lightcraft_engine::Session::new();
+        let stores = LibraryStores { dir: "flaky".into(), catalog: Box::new(store.clone()), files: Box::new(MemStore::new()), on_disk: false };
+        s.open_library_in(stores, true).unwrap();
+        let mut h = Headless::new(LightcraftApp::new(s, Services { png: None, ..Default::default() }), [1200.0, 800.0], 1.0);
+        h.step();
+        let ids = h.app.session.visible_cloned();
+        let (shown, hidden) = (ids[0], ids[1]);
+        for (command, params) in [
+            ("view.detail", json!({})),
+            ("photo.hide", json!({"ids": [hidden]})),
+            ("library.select", json!({"ids": [shown, hidden], "active": hidden})),
+            ("develop.set", json!({"control": "light.exposure", "value": 1.5})),
+        ] {
+            h.app.run(command, params).unwrap();
+        }
+        assert_eq!(h.app.session.active(), Some(hidden));
+        // (in Compare the candidate is active: the photo after it)
+        let active = if way["view"] == "compare" { h.app.session.visible_cloned()[1] } else { shown };
+
+        store.fail.store(true, Ordering::SeqCst);
+        let r = h.request(method, way.clone(), T);
+        assert_eq!(r["ok"], false, "{way}: {r}");
+        assert!(r["error"].as_str().unwrap().contains("not written to disk"), "{way}: {r}");
+        let selection = &h.app.session.selection;
+        assert_eq!(selection.active, Some(active), "{way}");
+        assert!(selection.ids.contains(&shown) && !selection.ids.contains(&hidden), "{way}: {:?}", selection.ids);
+
+        h.step();
+        h.step();
+        let toast = h.app.ui.toast.take().map(|t| t.0).unwrap_or_default();
+        assert!(toast.contains("not written to disk"), "{way}: {toast}");
+        h.step();
+        h.step();
+        assert!(h.app.ui.toast.is_none(), "{way}: told once");
+    }
+}

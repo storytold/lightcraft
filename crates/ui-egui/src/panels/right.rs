@@ -24,10 +24,10 @@ pub(crate) use crop::{tool_overlay_options, upright_note};
 #[cfg(test)]
 use history::{HistoryRow, history_row, short_time};
 use history::{activity, versions};
-pub(crate) use info::InfoData;
 use info::info;
 #[cfg(test)]
 pub(crate) use info::mixed_meta;
+pub(crate) use info::{InfoData, human_size};
 pub(crate) use keywords::forget_stale_enter_keywords;
 use keywords::keywords;
 
@@ -129,7 +129,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 RightPanel::Profiles => super::profiles::show(app, ui, id),
                 RightPanel::Crop => crop(app, ui, id),
                 RightPanel::Remove => remove(app, ui, id),
-                RightPanel::Masking => super::masking::show_in_panel(app, ui, id, panel_rect),
+                RightPanel::Masking => super::masking::show(app, ui, id),
                 RightPanel::RedEye => red_eye(app, ui, id),
                 RightPanel::Negative => super::negative::show(app, ui, id),
                 RightPanel::Info => info(app, ui, id),

@@ -1,7 +1,7 @@
 use super::completion::Snapshot;
 use super::{
     LightcraftApp, drop_overlay, export_task, focus_scan, import, lightroom_import, merge, monotonic_ms, panels, pick, recheck, shortcuts,
-    slideshow_export, state, sync, tasks, theme, updates_ui, widgets,
+    slideshow_export, state, sync, tasks, theme, trash_run, updates_ui, widgets,
 };
 use crate::startup;
 
@@ -17,13 +17,14 @@ impl LightcraftApp {
             #[cfg(not(target_arch = "wasm32"))]
             theme::install_fonts_with_os_fallback(ctx, self.chinese_font.as_ref(), self.os_font_candidates.clone());
             #[cfg(target_arch = "wasm32")]
-            if let Some(fetcher) = self.font_fetcher.clone() {
+            if let Some(fetcher) = &self.font_fetcher {
                 theme::install_fonts_with_served(
                     ctx,
                     self.chinese_font.as_ref(),
                     lightcraft_engine::CRAFT_FONTS,
+                    &fetcher.faces(),
                     lightcraft_engine::SERVED_FONTS,
-                    Some(fetcher),
+                    Some(fetcher.clone()),
                 );
             } else {
                 theme::install_fonts_with_chinese(ctx, self.chinese_font.as_ref());
@@ -33,6 +34,11 @@ impl LightcraftApp {
 
     /// Install/refresh fonts once and watch the device and availability caches. Setup, not input.
     pub(super) fn ensure_fonts(&mut self, ctx: &egui::Context) {
+        // which characters a font of the web host has is known once its file is here
+        #[cfg(target_arch = "wasm32")]
+        let host_font_read = self.font_fetcher.as_ref().is_some_and(|fonts| fonts.take_changed());
+        #[cfg(not(target_arch = "wasm32"))]
+        let host_font_read = false;
         if !self.styled {
             self.install_ui_fonts(ctx);
             theme::apply(ctx);
@@ -55,7 +61,7 @@ impl LightcraftApp {
             self.session.media.smart_availability.run_in_background(std::sync::Arc::new(move || repaint.request_repaint()));
             self.styled = true;
             self.font_language = self.ui.language;
-        } else if self.font_language != self.ui.language {
+        } else if self.font_language != self.ui.language || host_font_read {
             // Shared Han characters take the active language's forms (Japanese faces for 日本語,
             // the Simplified Chinese face for 简体中文): rebuild the fallback order.
             self.install_ui_fonts(ctx);
@@ -164,11 +170,18 @@ impl LightcraftApp {
         self.renderer.measure_scopes = panels::scopes::drawn(self);
         self.renderer.measure_lab = self.ui.histogram && self.ui.histogram_mode == crate::state::HistogramMode::Lab;
         self.renderer.scope_region = self.ui.scope_region;
+        // Alt may have changed since the last frame: the renders collected now are judged against what it wants now
+        let alt = ctx.input(|i| i.modifiers.alt);
+        self.renderer.want_preview_states(panels::detail::active_previews_saturated_grading(self, alt));
         self.renderer.poll(ctx, &mut self.session);
+        self.expire_full_sources(ctx);
         merge::poll(self, ctx);
+        crate::camera_import::poll(self, ctx);
         import::poll_scan(self, ctx);
         sync::poll(self, ctx);
         sync::poll_run(self, ctx);
+        trash_run::poll(self, ctx);
+        panels::notices::poll_trash_quit(self);
         // Import commits batches and must not run twice in one host frame. The first layout pass
         // and a hidden logic tick both report pass index 0; a second pass reports 1. A wall-clock
         // gate cannot express that (a slow discarded first pass would re-run it).
@@ -176,6 +189,8 @@ impl LightcraftApp {
             import::tick(self, ctx);
         }
         panels::library_problem::import_waiting(self, ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::immich::tick(self, ctx);
         lightroom_import::tick(self, ctx);
         recheck::tick(self);
         tasks::poll(self, ctx);
@@ -187,6 +202,7 @@ impl LightcraftApp {
         self.ai_mask_detail(ctx, now);
         self.place_names_outcome(ctx);
         panels::detail::settle_wheel_edit(self, ctx);
+        crate::dialogs::export::size_estimate::forget_when_closed(self);
         self.slideshow_tick(ctx, now);
         panels::denoise::pump_background(self, ctx, now);
         self.prep_index_wake(ctx, now);
@@ -209,6 +225,8 @@ impl LightcraftApp {
                 && self.sync_run.is_none()
                 && !sync::scanning_for_request(self)
                 && self.lightroom.is_none()
+                // the other import path commits through the engine: do not overlap undo windows
+                && self.session.immich_import.as_ref().is_none_or(|j| j.finished.is_some())
                 && !self.tasks.is_running(LABEL)
             {
                 self.ui.auto_import_at = now;
@@ -240,11 +258,12 @@ impl LightcraftApp {
                         }
                     };
                     // an import, a scan (a finished Local browse replaces `app.import`), a Synchronize Folder (its scan,
-                    // the dialog's or a control request's, or its run) or a Lightroom migration that started while the
-                    // folder was listed: scanning now would mark the new files as tried without importing them; the next
-                    // listing picks them up
+                    // the dialog's or a control request's, or its run), a Lightroom migration or an Immich import that
+                    // started while the folder was listed: scanning now would mark the new files as tried without
+                    // importing them; the next listing picks them up
                     let synchronizing = app.sync.is_some() || app.sync_run.is_some() || sync::scanning_for_request(app);
-                    if import::running(app) || synchronizing || app.lightroom.is_some() {
+                    let downloading = app.session.immich_import.as_ref().is_some_and(|j| j.finished.is_none());
+                    if import::running(app) || synchronizing || app.lightroom.is_some() || downloading {
                         return;
                     }
                     app.auto_import_retries.filter(&mut listing, &app.session, app.tick_now());
@@ -379,15 +398,18 @@ impl LightcraftApp {
     }
 
     /// A hidden window needs a real UI pass for queued/settling captures, for control gestures
-    /// that still have to resolve or deliver, and for an injected synthetic step. An already
-    /// issued screenshot has its own compositor-driven paint and must not request another
-    /// `RequestPaintWhileHidden`; its fallback and timeout keep running from `logic`.
+    /// that still have to resolve or deliver, and for an injected synthetic step. So does a
+    /// command run since the last pass while originals are in demand: only a pass can drop that
+    /// demand and let them expire. An already issued screenshot has its own compositor-driven
+    /// paint and must not request another `RequestPaintWhileHidden`; its fallback and timeout
+    /// keep running from `logic`.
     pub(crate) fn needs_ui_pass_while_hidden(&self) -> bool {
         !self.pending_gestures.is_empty()
             || self.pointer_cleanup
             || self.pending_screenshots.iter().any(|shot| shot.sent_at_ms.is_none())
             || !self.synthetic.is_empty()
             || self.synthetic_in_flight
+            || (self.full_demand_stale && self.session.media.has_full_demand())
     }
 
     /// Queued synthetic input, including a queued pointer cancellation that is not part of
@@ -444,12 +466,16 @@ impl LightcraftApp {
         // Recent-library checks and launch-list keys read focus/time/keys: they belong to the UI
         // phase, not the hidden-capable `logic` tick (plan §4.5 / migration input contract).
         panels::library_problem::logic(self, ctx);
+        // (a view set without a command, as `ui.set` does) before the keys and the panels, which act on the selection
+        // (a failed save is told once, by `save_status`)
+        let _ = panels::compare::deselect_hidden(self);
         if self.fonts_ready && !updates_ui::blocks_input(self) {
             shortcuts::handle(self, ctx);
         }
         // the side buttons' presses are for this pass's shortcuts only: a second pass in the frame must not step again
         self.side_button_presses.clear();
         panels::edit::color_frame_begin(self, ctx);
+        panels::edit::curve_frame_begin(self);
     }
 
     /// Lights Out: veil everything but the photo (the loupe's image, or the grid / Compare /
@@ -637,6 +663,7 @@ impl LightcraftApp {
         match self.save_unfinished_edits(ctx) {
             Ok(()) => panels::notices::may_close(self),
             Err(e) => {
+                panels::notices::quit_refused(self);
                 self.toast_error(ctx, e);
                 false
             }
@@ -675,6 +702,26 @@ impl LightcraftApp {
         }
         ctx.request_repaint();
         refused
+    }
+
+    pub(crate) fn request_view_render(&mut self, slot: crate::render::Slot, job: lightcraft_engine::media::RenderJob, priority: u32) {
+        if job.needs_full_source() {
+            self.need_full_source(job.photo);
+        }
+        self.renderer.request(slot, job, priority);
+    }
+
+    pub(crate) fn need_full_source(&mut self, photo: lightcraft_catalog::PhotoId) {
+        if !self.drawing_offscreen {
+            self.session.media.need_full_source(photo);
+        }
+    }
+
+    pub(super) fn expire_full_sources(&mut self, ctx: &egui::Context) {
+        let now = std::time::Duration::try_from_secs_f64(self.tick_now()).unwrap_or(std::time::Duration::MAX);
+        if let Some(delay) = self.session.media.expire_full_sources(now) {
+            ctx.request_repaint_after(delay);
+        }
     }
 
     /// Presentation only: the window's panels, dialogs and overlays.
@@ -745,9 +792,11 @@ impl LightcraftApp {
             // Capture pointer, scroll/wheel, pinch and touch activity before panels::detail::show
             // can consume and zero `smooth_scroll_delta` during gesture navigation (#5532).
             let pointer_active = Self::fullscreen_pointer_active(&ctx);
-            // full-screen preview: the photo alone on black
+            // full-screen preview: the photo alone on the theme's photo shade, or on the chosen loupe
+            // background (a slideshow composes its own slides on the photo shade)
+            let fixed = if self.ui.slideshow.is_some() { None } else { self.ui.settings.loupe_background.color() };
             egui::CentralPanel::default()
-                .frame(egui::Frame::NONE.fill(crate::theme::Tokens::get(&ctx).photo_shade))
+                .frame(egui::Frame::NONE.fill(fixed.unwrap_or_else(|| crate::theme::Tokens::get(&ctx).photo_shade)))
                 .show(background, |ui| if self.ui.slideshow.is_some() { panels::slideshow::show(self, ui) } else { panels::detail::show(self, ui) });
             panels::second::show(self, &ctx);
             updates_ui::show(self, &ctx);
@@ -772,7 +821,9 @@ impl LightcraftApp {
             self.repaint_on_mask_hover_change(&ctx);
             self.update_fullscreen_cursor(&ctx, notice_blocks, pointer_active);
             (self.next_widgets, self.next_widget_hits) = widgets::take_registries(&ctx);
-            // the docking pass, which says so otherwise, doesn't run: no map is drawn, stop fetching its tiles
+            // the docking pass, which says so otherwise, doesn't run: no map is drawn, clear its
+            // state and stop fetching its tiles
+            self.mini_map = None;
             panels::map::tiles::end_frame(&self.session, &ctx);
             self.end_frame(&ctx, t0);
             return;
