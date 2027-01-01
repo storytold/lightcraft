@@ -144,7 +144,7 @@ the only copy of those edits outside that application's catalog. Saving never dr
   After Find Missing Photos, Locate Folder or Synchronize Folder pointed the photo at another path that has the sidecars it
   had read or saved beside it, those count as read or saved only while what they hold is unchanged since the search and the library
   stays open. A rename, move, or repair carries that check to the packet's new name, even if the photo's other sidecar
-  was read after the search.
+  was read or saved after the search.
 - The **capture time** (`exif:DateTimeOriginal`, `photoshop:DateCreated`) and **GPS** (`exif:GPSLatitude`,
   `exif:GPSLongitude`) are replaced only when LightCraft has a value; otherwise the file's stay.
 - **Everything else is kept byte for byte**: other namespaces (`crs:`, `xmpMM:`, the rest of `lr:`, unknown

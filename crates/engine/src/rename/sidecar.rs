@@ -14,12 +14,12 @@ pub(crate) struct SidecarMove {
     /// Observed packets in the partial move, including the separated source. Absent planned
     /// destinations are never owned; a completed repair advances these observations.
     pub(super) companions: Vec<RetainedPacket>,
-    /// The photos whose library had read or saved this packet: their records get it back when the repair brings the packet to them.
+    /// Provenance to carry forward when the repair brings the packet to its photos.
     /// The queue isn't saved: after a restart the packet counts as unread, and saves keep what it says.
     pub(super) reads: Vec<PacketRead>,
 }
 
-/// A photo that had read or saved a packet its stuck move left behind.
+/// How a photo knew a packet that its stuck move left behind.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PacketRead {
     /// The library `photo` is of ([`crate::Session::library_generation`]): the queue outlives a library switch.
@@ -27,8 +27,8 @@ pub(crate) struct PacketRead {
     pub(super) photo: PhotoId,
     /// Where the photo's file ended up.
     pub(super) path: String,
-    /// What tells that it had. Where that is only what a search saw of the packet, the photo's record names
-    /// none, and gets none.
+    /// How the packet was known. A search observation follows the repaired packet in the session, alongside any
+    /// catalog record for the photo's other sidecar.
     pub(super) known: super::plan::KnownBy,
     /// The packet's ending before the move.
     pub(super) ending: crate::sidecar::SidecarEnding,

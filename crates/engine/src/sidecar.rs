@@ -1665,8 +1665,9 @@ pub(crate) fn sidecar_saved(p: &Photo) -> Option<SidecarEnding> {
 
 /// A sidecar that a photo knows as its own, beside the file it is pointed at, as a search on a worker saw it. One that was
 /// put in its place since is unread: the next save looks at that ([`ProfileAtSave::seen`]), as the relink, on the app's
-/// drawing thread, must not wait for the drive. The photo's own record names no sidecar until then
-/// ([`Session::note_found_sidecars`]).
+/// drawing thread, must not wait for the drive. Relinking clears the photo's recorded sidecar endings
+/// ([`Session::note_found_sidecars`]). A later read or save of the other sidecar can record its ending while
+/// this observation is pending.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FoundSidecar {
     /// Which of the sidecars beside the photo's file it is, so that it goes along when that is renamed: a photo can have two

@@ -24,7 +24,8 @@ pub(crate) enum KnownBy {
     Read,
     /// The other one that the record names, as read before that.
     Before,
-    /// One that a search saw ([`crate::sidecar::FoundSidecar`]), where the record names none as read.
+    /// One that a search saw ([`crate::sidecar::FoundSidecar`]). The catalog can record a read or save of the
+    /// photo's other sidecar while this observation is pending.
     Found,
     /// The other one that the record names, as saved.
     Saved,
@@ -188,9 +189,9 @@ impl Session {
         result.map_err(EngineError::Other)
     }
 
-    /// The packets of the completed repairs `landed` are beside their photos again: the photos that had read or saved them
-    /// have still done so ([`PacketRead`]). Not a photo that points at another file by now, or whose record has no place left
-    /// for it ([`crate::sidecar::sidecar_returned`]).
+    /// Restore provenance for the packets in the completed repairs `landed` when the photo still matches the library
+    /// and path in [`PacketRead`]. A search observation follows the repaired packet in the session. A catalog entry is
+    /// restored if the record has room for it ([`crate::sidecar::sidecar_returned`]).
     pub(crate) fn restore_packet_reads(&mut self, landed: &[SidecarMove]) {
         for (repair, read) in landed.iter().flat_map(|repair| repair.reads.iter().map(move |read| (repair, read))) {
             let photo = self.catalog.photo(read.photo).filter(|_| read.library == self.library_generation());
@@ -210,10 +211,9 @@ impl Session {
         }
     }
 
-    /// A stuck move takes the read record from a photo whose packet stayed behind ([`Self::follow_stuck`]): keep it with
-    /// the queued repair of that very packet, for when it follows.
+    /// Keep each packet's catalog provenance or session observation with its queued repair when a stuck move leaves
+    /// that packet behind ([`Self::follow_stuck`]).
     pub(crate) fn keep_packet_reads(&self, reads: &[MovingSidecarRead<'_>], e: &mut BatchMoveError) {
-        // (a record that names no sidecar loses nothing, and must not be given one: what the search saw follows the packet)
         for read in reads.iter().filter(|read| e.stuck.iter().any(|(_, to)| to == read.destination)) {
             for repair in e.pending_sidecars.iter_mut().filter(|repair| repair.from == read.source) {
                 repair.reads.push(PacketRead {
