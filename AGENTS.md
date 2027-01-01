@@ -73,6 +73,7 @@ L0 `geom`, `color`, `raster`, `fetch`, `sysmem`, `wincolor`, `cameras` -> L1 `ra
 - CI has a Windows leg (`.github/workflows/ci-windows.yml`): it runs when a pull request touches Windows-only code, and on pull requests labelled `full-ci`.
 - Tests that cannot run here call `lightcraft_testkit::skip!(Gpu, "why")`; `cargo xtask ci` lists the skips.
 - The crash-input sweeps are in `crates/mcp/tests/it/e2e.rs` and `apps/lightcraft-cli/tests/`.
+- `cargo xtask widgets` holds the desktop's literal sizes, named colour constants, style changes and stock tooltips at the counts in `design-lint.baseline.toml`, per file: a count may fall and never rise (`--list` prints every finding, `--write` records lower counts). Take new sizes and colours from theme tokens; content that is not chrome keeps its value with a `// design: allow(<reason>)` marker.
 - `cargo xtask roots` checks the `#![deny(clippy::unwrap_used, ...)]` and `#![forbid(unsafe_code)]` crate-root attributes; crates use `[lints] workspace = true`.
 
 ### Paths and conventions

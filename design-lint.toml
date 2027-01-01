@@ -1,0 +1,7 @@
+# What `cargo xtask widgets` reads with the suite's checker (craft-design-lint): literal sizes, named colour
+# constants, style changes and stock tooltips in the desktop's own sources. Each file's count is held at
+# `design-lint.baseline.toml`; a finding that must stay carries a `// design: allow(<reason>)` marker.
+[lint]
+paths = ["crates/ui-egui/src", "apps/lightcraft/src", "apps/lightcraft-web/src"]
+include-tests = false
+deny-unused = true
