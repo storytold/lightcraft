@@ -239,6 +239,32 @@ fn a_replacement_of_a_changed_merged_dng_settles_without_a_merge_flag() {
 }
 
 #[test]
+fn an_explicit_merged_lookup_leaves_a_copys_database_profile_to_the_sweep() {
+    use crate::cmd::lens_refresh::{apply, missing};
+    use crate::media::ProbeInfo;
+
+    let db = lightcraft_lensdb::LensDb::parse(DB).unwrap();
+    let (id, copy_id) = (PhotoId(1), PhotoId(2));
+    let mut s = Session::new();
+    let mut root = raw(1, "50mm F1.8", false);
+    root.format = "DNG".into();
+    let mut copy = with_lens(root.clone(), Some(lens(-0.01)), true);
+    copy.id = copy_id;
+    copy.copy_of = Some(id);
+    for p in [root, copy] {
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    let merged = ProbeInfo { panorama: Some(true), ..Default::default() };
+    let item = missing(&s.catalog, &db, Some(&[id]), false).pop().unwrap();
+    apply(&mut s, vec![(item, Ok(merged.clone()))]).unwrap();
+    assert_eq!(lens_of(&s, copy_id), Some(lens(-0.01)), "a lookup by id removes no correction");
+    let item = missing(&s.catalog, &db, None, false).pop().expect("the copy still needs its merge check");
+    apply(&mut s, vec![(item, Ok(merged))]).unwrap();
+    assert_eq!(lens_of(&s, copy_id), None);
+    assert!(missing(&s.catalog, &db, None, false).is_empty());
+}
+
+#[test]
 fn a_late_metadata_update_drops_the_miss_but_keeps_the_verified_panorama() {
     use crate::cmd::convert::superseded_read_ops;
     use crate::media::ProbeInfo;

@@ -536,7 +536,8 @@ fn apply_with_copies(s: &mut Session, results: Vec<Probed>, copies: &Copies) -> 
                 continue;
             }
             let from_database = database_profile(p);
-            if checks_panorama {
+            // A lookup by id keeps a database profile; the guard below leaves its check to a sweep.
+            if checks_panorama && (item.automatic || !from_database) {
                 if id == item.id {
                     verify_root = true;
                 } else if in_scope {
