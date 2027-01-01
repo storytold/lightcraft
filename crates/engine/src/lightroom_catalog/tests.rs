@@ -1587,6 +1587,324 @@ fn custom_white_balance_on_relative_wb_raws_is_not_read_as_kelvin() {
     assert!(!unknown.iter().any(|k| k.starts_with("Temperature")), "{unknown:?}");
 }
 
+fn custom_wb_catalog() -> CatalogImport {
+    let mut data = sample();
+    data.photos.retain(|p| p.source_id == 1);
+    data.members.retain(|m| number(m, "image") == 1);
+    let src = &mut data.photos[0];
+    src.path = "/missing/test.NEF".into();
+    src.image.insert("fileFormat".into(), json!("NEF"));
+    src.settings = r#"s = { WhiteBalance = "Custom", Temperature = 5050, Tint = 32, Exposure2012 = 0.5 }"#.into();
+    data
+}
+
+#[test]
+fn a_kelvin_edit_keeps_its_values_and_warns_about_colour_once_per_photo() {
+    let mut s = crate::Session::new();
+    let mut data = custom_wb_catalog();
+    let id = library_photo(&mut s, &data.photos[0].path, |p| {
+        p.kind = lightcraft_catalog::MediaKind::Raw;
+        p.format = "NEF".into();
+        p.meta.camera = "Nikon D5100".into();
+    });
+    let mut twin = data.photos[0].clone();
+    twin.source_id = 3;
+    twin.uuid = "same-file".into();
+    twin.settings.clear();
+    data.photos.push(twin);
+    let report = apply(&mut s, data.clone(), true).unwrap();
+    let p = s.catalog.photo(id).unwrap();
+    assert_eq!((p.develop.wb.temp, p.develop.wb.tint, p.develop.light.exposure), (5050.0, 32.0, 0.5));
+    assert_eq!(p.develop.wb.mode, lightcraft_develop::WbMode::Custom);
+    assert!(report["unmapped"].as_object().unwrap().is_empty(), "{report}");
+    let warnings = warnings_naming(&report, "Custom white balance");
+    assert_eq!(warnings.len(), 1, "{report}");
+    assert!(warnings[0].contains("1 raw photo") && warnings[0].contains("colour cast"), "{report}");
+
+    // A later edit replaces the first, even when both rows resolve to the same photo.
+    data.photos[1].settings = "s = { Exposure2012 = 1 }".into();
+    let replaced = apply(&mut s, data, true).unwrap();
+    assert!(warnings_naming(&replaced, "Custom white balance").is_empty(), "{replaced}");
+}
+
+#[test]
+fn a_second_packet_can_change_temperature_and_keep_the_catalog_tint() {
+    let mut data = custom_wb_catalog();
+    let src = &mut data.photos[0];
+    src.path = "/missing/test.DNG".into();
+    src.image.insert("fileFormat".into(), json!("DNG"));
+    src.settings.clear();
+    src.xmp = STALE_XMP.replace("crs:Exposure2012", r#"crs:WhiteBalance="Custom" crs:Temperature="5050" crs:Tint="32" crs:Exposure2012"#);
+    let mut twin = src.clone();
+    twin.source_id = 3;
+    twin.uuid = "partial-wb".into();
+    twin.xmp = twin.xmp.replace(r#"crs:Temperature="5050" crs:Tint="32""#, r#"crs:Temperature="5100""#);
+    data.photos.push(twin);
+    let mut s = crate::Session::new();
+    let report = apply(&mut s, data, false).unwrap();
+    let wb = s.catalog.photos().next().unwrap().develop.wb;
+    assert_eq!((wb.temp, wb.tint), (5100.0, 32.0));
+    assert_eq!(warnings_naming(&report, "Custom white balance").len(), 1, "{report}");
+}
+
+#[test]
+fn an_untouched_repeat_keeps_a_library_photos_catalog_balance_unless_reset() {
+    let mut data = custom_wb_catalog();
+    let mut twin = data.photos[0].clone();
+    twin.source_id = 3;
+    twin.uuid = "untouched-repeat".into();
+    twin.settings.clear();
+    twin.untouched = true;
+    data.photos.push(twin);
+    for update in [false, true] {
+        let mut s = crate::Session::new();
+        let id = library_photo(&mut s, &data.photos[0].path, |p| {
+            p.kind = lightcraft_catalog::MediaKind::Raw;
+            p.format = "NEF".into();
+            p.meta.camera = "Nikon D5100".into();
+        });
+        let report = apply(&mut s, data.clone(), update).unwrap();
+        let wb = s.catalog.photo(id).unwrap().develop.wb;
+        assert_eq!(wb.mode == lightcraft_develop::WbMode::Custom, !update, "{report}");
+        assert_eq!(warnings_naming(&report, "Custom white balance").len(), usize::from(!update), "{report}");
+    }
+}
+
+#[test]
+fn an_edited_copy_inherits_the_balance_of_its_own_catalog_row() {
+    for (untouched, replace_master, separate_batches, count) in [
+        (false, false, false, "2 raw photos "),
+        (true, false, false, "1 raw photo "),
+        (false, true, false, "1 raw photo "),
+        (false, true, true, "1 raw photo "),
+    ] {
+        let mut data = custom_wb_catalog();
+        let master = &mut data.photos[0];
+        master.path = "/missing/test.DNG".into();
+        master.image.insert("fileFormat".into(), json!("DNG"));
+        let mut copy = master.clone();
+        copy.source_id = 2;
+        copy.uuid = "virtual-wb".into();
+        copy.image = row(json!({"id_local":2, "masterImage":1, "copyName":"Proof"}));
+        copy.settings.clear();
+        copy.xmp.clear();
+        copy.untouched = untouched;
+        if replace_master {
+            let mut alias = master.clone();
+            alias.source_id = 3;
+            alias.uuid = "newer-master".into();
+            alias.settings = "s = { Exposure2012 = 1 }".into();
+            data.photos.push(alias);
+        }
+        data.photos.push(copy);
+        let mut s = crate::Session::new();
+        let report = if separate_batches {
+            let photos = std::mem::take(&mut data.photos);
+            let mut import = LightroomApply::new(data, &photos, false, ImportIndex::default());
+            for src in photos {
+                let missing = HashSet::from([key(&src.path)]);
+                let shape = Shape::of(&catalog_photo(&src, PhotoId(0), ""));
+                let row = MappedPhoto::new(src, shape, s.xmp.region_frame);
+                import.batch(&mut s, vec![row], crate::import::ImportReport::default(), &missing, 0).unwrap();
+            }
+            import.finish(&mut s, true, None, 0).unwrap()
+        } else {
+            apply(&mut s, data, false).unwrap()
+        };
+        let copy = s.catalog.photo(PhotoId(report["mapping"]["2"].as_u64().unwrap())).unwrap();
+        let wb = copy.develop.wb;
+        assert_eq!(wb.mode == lightcraft_develop::WbMode::Custom, !untouched, "{report}");
+        if !untouched {
+            assert_eq!((wb.temp, wb.tint), (5050.0, 32.0), "{report}");
+        }
+        if replace_master {
+            assert_eq!(report["mapping"]["1"], report["mapping"]["3"]);
+            let master = s.catalog.photo(PhotoId(report["mapping"]["1"].as_u64().unwrap())).unwrap();
+            assert_eq!(master.develop.wb.mode, lightcraft_develop::WbMode::AsShot);
+        }
+        assert!(warnings_naming(&report, "Custom white balance").iter().any(|w| w.contains(count)), "{report}");
+    }
+}
+
+#[test]
+fn a_copy_uses_the_kelvin_provenance_of_a_kept_master() {
+    for edited_temp in [5050.0, 6200.0] {
+        let mut rows = custom_wb_catalog();
+        let master = &mut rows.photos[0];
+        master.path = "/missing/test.DNG".into();
+        master.image.insert("fileFormat".into(), json!("DNG"));
+        let mut alias = master.clone();
+        alias.source_id = 3;
+        alias.uuid = "metadata-only".into();
+        alias.image.insert("id_local".into(), json!(3));
+        alias.settings.clear();
+        alias.xmp.clear();
+        alias.untouched = false;
+        let mut copy = alias.clone();
+        copy.source_id = 2;
+        copy.uuid = "virtual-wb".into();
+        copy.image = row(json!({"id_local":2, "masterImage":3, "copyName":"Kept"}));
+        rows.photos.extend([alias, copy]);
+
+        let photos = std::mem::take(&mut rows.photos);
+        let mut import = LightroomApply::new(rows, &photos, false, ImportIndex::default());
+        let mut s = crate::Session::new();
+        for (i, src) in photos.into_iter().enumerate() {
+            let missing = HashSet::from([key(&src.path)]);
+            let shape = Shape::of(&catalog_photo(&src, PhotoId(0), ""));
+            let row = MappedPhoto::new(src, shape, s.xmp.region_frame);
+            import.batch(&mut s, vec![row], crate::import::ImportReport::default(), &missing, 0).unwrap();
+            if i == 0 {
+                let id = import.rows.ids[&1];
+                let mut d = (*s.catalog.photo(id).unwrap().develop).clone();
+                assert_eq!((d.wb.temp, d.wb.tint), (5050.0, 32.0));
+                d.light.exposure = 1.5;
+                d.wb.temp = edited_temp;
+                s.commit(
+                    "Edit master",
+                    Op::SetDevelop { id, settings: Arc::new(d), label: "Edit master".into(), edited: Some("2026-01-01T00:00:00Z".into()) },
+                )
+                .unwrap();
+            }
+        }
+        let report = import.finish(&mut s, true, None, 0).unwrap();
+        assert_eq!(report["mapping"]["1"], report["mapping"]["3"], "{report}");
+        let copy = s.catalog.photo(import.rows.ids[&2]).unwrap();
+        assert_eq!((copy.develop.wb.temp, copy.develop.wb.tint), (edited_temp, 32.0), "{report}");
+        assert_eq!(copy.develop.light.exposure, 1.5, "{report}");
+        let warnings = warnings_naming(&report, "Custom white balance");
+        if edited_temp == 5050.0 {
+            assert!(warnings.iter().any(|w| w.contains("2 raw photos ")), "{report}");
+        } else {
+            assert!(warnings.is_empty(), "{report}");
+        }
+    }
+}
+
+#[test]
+fn restoring_identical_kelvin_values_from_the_file_drops_the_catalog_warning() {
+    let mut s = crate::Session::new();
+    let original = library_photo(&mut s, "/elsewhere/original.DNG", |p| {
+        p.format = "DNG".into();
+        p.kind = lightcraft_catalog::MediaKind::Raw;
+    });
+    let mut data = custom_wb_catalog();
+    let master = &mut data.photos[0];
+    master.path = "/missing/test.DNG".into();
+    master.image.insert("fileFormat".into(), json!("DNG"));
+    let mut twin = master.clone();
+    twin.source_id = 3;
+    twin.uuid = "sidecar-repeat".into();
+    twin.untouched = true;
+    twin.settings.clear();
+    data.photos.push(twin);
+    let wb = json!({"wb":{"mode":"custom","scale":"kelvin","temp":5050,"tint":32}});
+    let sidecar = crate::sidecar::SidecarData { develop: Some(crate::sidecar::DevelopPatch::Partial(wb)), ..Default::default() };
+    let files = crate::import::ImportReport {
+        duplicates: vec![crate::import::Duplicate {
+            path: data.photos[0].path.clone(),
+            existing: Some(original.0),
+            reason: "content",
+            existing_deleted: false,
+            file: Some(Box::new(crate::import::FileFacts { sidecar: Some(sidecar), ..Default::default() })),
+        }],
+        ..Default::default()
+    };
+    let undo0 = s.undo.len();
+    let report = apply_prepared(
+        &mut s,
+        data,
+        ApplyPrepared {
+            update_existing: false,
+            files,
+            index: &mut ImportIndex::default(),
+            archive_path: None,
+            missing_sources: &HashSet::new(),
+            undo0,
+        },
+    )
+    .unwrap()
+    .report;
+    assert_eq!(report["mapping"]["1"], report["mapping"]["3"], "{report}");
+    let id = PhotoId(report["mapping"]["1"].as_u64().unwrap());
+    assert_ne!(id, original);
+    let wb = s.catalog.photo(id).unwrap().develop.wb;
+    assert_eq!((wb.mode, wb.temp, wb.tint), (lightcraft_develop::WbMode::Custom, 5050.0, 32.0));
+    assert!(warnings_naming(&report, "Custom white balance").is_empty(), "{report}");
+}
+
+#[test]
+fn a_user_white_balance_edit_before_the_report_removes_the_catalog_warning() {
+    // With no later row only finish can notice the edit. With a repeat,
+    // the later batch must not reattach the first row's warning.
+    for repeat in [false, true] {
+        let mut s = crate::Session::new();
+        let mut rows = custom_wb_catalog();
+        let src = &mut rows.photos[0];
+        src.path = "/missing/test.DNG".into();
+        src.image.insert("fileFormat".into(), json!("DNG"));
+        if repeat {
+            let mut twin = src.clone();
+            twin.source_id = 3;
+            twin.uuid = "metadata-only".into();
+            twin.settings.clear();
+            twin.xmp.clear();
+            rows.photos.push(twin);
+        }
+        let photos = std::mem::take(&mut rows.photos);
+        let mut import = LightroomApply::new(rows, &photos, true, ImportIndex::default());
+        for (i, src) in photos.into_iter().enumerate() {
+            let missing = HashSet::from([key(&src.path)]);
+            let shape = Shape::of(&catalog_photo(&src, PhotoId(0), ""));
+            let row = MappedPhoto::new(src, shape, s.xmp.region_frame);
+            import.batch(&mut s, vec![row], crate::import::ImportReport::default(), &missing, 0).unwrap();
+            if i == 0 {
+                let id = import.rows.ids[&1];
+                let mut d = (*s.catalog.photo(id).unwrap().develop).clone();
+                assert_eq!(d.wb.mode, lightcraft_develop::WbMode::Custom);
+                d.wb = lightcraft_develop::WhiteBalance::default();
+                s.commit("As Shot", Op::SetDevelop { id, settings: Arc::new(d), label: "As Shot".into(), edited: None }).unwrap();
+            }
+        }
+        let report = import.finish(&mut s, true, None, 0).unwrap();
+        let id = import.rows.ids[&1];
+        assert_eq!(s.catalog.photo(id).unwrap().develop.wb.mode, lightcraft_develop::WbMode::AsShot);
+        assert!(warnings_naming(&report, "Custom white balance").is_empty(), "repeat={repeat}: {report}");
+    }
+}
+
+#[test]
+fn the_kelvin_warning_follows_only_applied_catalog_edits() {
+    let mut data = custom_wb_catalog();
+    let src = &mut data.photos[0];
+    src.image.insert("fileFormat".into(), json!("DNG"));
+    src.path = "/missing/test.DNG".into();
+    src.xmp = STALE_XMP.replace("crs:Exposure2012", r#"crs:WhiteBalance="Custom" crs:Temperature="5050" crs:Tint="32" crs:Exposure2012"#);
+    src.settings.clear();
+    let mut s = crate::Session::new();
+    let report = apply(&mut s, data.clone(), false).unwrap();
+    assert_eq!(warnings_naming(&report, "Custom white balance").len(), 1, "{report}");
+    let preserved = apply(&mut s, data.clone(), false).unwrap();
+    assert_eq!(preserved["preservedExistingEdits"], 1);
+    assert!(warnings_naming(&preserved, "Custom white balance").is_empty(), "{preserved}");
+
+    for (format, untouched, settings) in [
+        ("DNG", true, ""),
+        ("DNG", false, r#"s = { WhiteBalance = "As Shot", Temperature = 5050, Tint = 32 }"#),
+        ("DNG", false, "s = { Exposure2012 = 1 }"),
+        ("NEF", false, ""),
+        ("JPEG", false, ""),
+    ] {
+        let mut row = data.clone();
+        row.photos[0].path = format!("/missing/test.{format}");
+        row.photos[0].image.insert("fileFormat".into(), json!(format));
+        row.photos[0].untouched = untouched;
+        row.photos[0].settings = settings.into();
+        let r = apply(&mut crate::Session::new(), row, false).unwrap();
+        assert!(warnings_naming(&r, "Custom white balance").is_empty(), "{format} {settings}: {r}");
+    }
+}
+
 #[test]
 fn catalog_crops_without_has_crop_are_imported() {
     // Lightroom Classic catalogs store crop edges and angle but never `HasCrop`

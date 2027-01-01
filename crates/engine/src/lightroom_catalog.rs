@@ -1834,8 +1834,16 @@ pub(crate) fn catalog_photo(src: &CatalogPhoto, id: PhotoId, now: &str) -> Photo
 struct RowMerge<'a> {
     now: &'a str,
     kept: &'a mut bool,
+    custom_kelvin: Option<lightcraft_develop::WhiteBalance>,
     warnings: &'a mut Vec<String>,
     notes: &'a mut Vec<String>,
+}
+
+// Only a mapped absolute edit carries the Kelvin marker. Camera defaults and a virtual
+// copy's inherited settings can have the same values without a catalog edit.
+fn custom_kelvin(partial: &Value) -> bool {
+    let wb = &partial["wb"];
+    wb["scale"] == "kelvin" && wb["mode"] == "custom" && wb["temp"].is_number() && wb["tint"].is_number()
 }
 
 fn apply_row_xmp(
@@ -1846,7 +1854,7 @@ fn apply_row_xmp(
     offline: bool,
     merge: &mut RowMerge<'_>,
 ) -> bool {
-    let RowMerge { now, kept, warnings, notes } = merge;
+    let RowMerge { now, kept, warnings, notes, custom_kelvin: applied } = merge;
     let crop_frame = crop_frame(src);
     let orientation = crop_frame.map(|frame| frame.orientation).unwrap_or_default();
     let stored_aspect = stored_aspect(src);
@@ -1863,7 +1871,17 @@ fn apply_row_xmp(
     let key = (crate::crs::Target::for_photo(p), stored_frame);
     match sidecar.get(key, || CatalogPacket::parse(src, key)) {
         Ok(packet) => {
+            // An untouched packet contributes metadata only. A partial edit can
+            // change one channel and keep the other from an earlier catalog row.
+            let supplies_pair =
+                !src.untouched && matches!(&packet.data.develop, Some(crate::sidecar::DevelopPatch::Partial(partial)) if custom_kelvin(partial));
+            let replaces = !src.untouched && matches!(&packet.data.develop, Some(crate::sidecar::DevelopPatch::Full(_)));
             let (merged, xmp_notes) = merge_catalog_xmp(p, packet.data, shape, &s.lut_profiles, now);
+            let wb = p.develop.wb;
+            *applied = (wb.mode == lightcraft_develop::WbMode::Custom
+                && wb.scale == lightcraft_develop::WbScale::Kelvin
+                && (supplies_pair || (!replaces && applied.is_some())))
+            .then_some(wb);
             notes.extend(xmp_notes);
             **kept = crate::presets::still_kept(**kept, &before, &p.develop.profile, merged.kept_own_profile);
             true
@@ -1876,7 +1894,7 @@ fn apply_row_xmp(
 }
 
 fn apply_row_settings(s: &crate::Session, p: &mut Photo, src: &CatalogPhoto, settings: Parsed<Shape, MappedSettings>, merge: &mut RowMerge<'_>) {
-    let RowMerge { now, kept, warnings, notes } = merge;
+    let RowMerge { now, kept, warnings, notes, custom_kelvin: applied } = merge;
     let shape = Shape::of(p);
     match settings.get(shape, || shape.map_settings(src)) {
         Ok(MappedSettings { partial, unknown, .. }) if src.untouched => {
@@ -1891,6 +1909,7 @@ fn apply_row_settings(s: &crate::Session, p: &mut Photo, src: &CatalogPhoto, set
             let fitted = crate::presets::fit_profile(&s.lut_profiles, crate::presets::photo_camera(&p.meta), &p.develop.profile, &mut next);
             **kept = crate::presets::still_kept(**kept, &p.develop.profile, &next.profile, fitted);
             p.develop = Arc::new(next);
+            *applied = custom_kelvin(&partial).then_some(p.develop.wb);
             p.edited = Some((*now).to_owned());
             notes.extend(unknown);
         }
@@ -2001,7 +2020,7 @@ fn photo_at_path(catalog: &lightcraft_catalog::Catalog, path: &str) -> Option<Ph
 #[derive(Default)]
 struct RowResults {
     ids: HashMap<i64, PhotoId>,
-    copy_master_states: HashMap<i64, Photo>,
+    copy_master_states: HashMap<i64, CopyMaster>,
     repeated: HashMap<PhotoId, PriorRow>,
     missing_listed: HashSet<String>,
     missing: Vec<String>,
@@ -2009,6 +2028,7 @@ struct RowResults {
     preserved: HashSet<PhotoId>,
     in_trash: HashSet<PhotoId>,
     kept_own_profile: HashMap<PhotoId, bool>,
+    custom_kelvin: HashMap<PhotoId, Option<lightcraft_develop::WhiteBalance>>,
     unmapped: BTreeMap<i64, Vec<String>>,
     failed: Vec<(String, String)>,
     cloud_only: usize,
@@ -2104,9 +2124,10 @@ impl LightroomApply {
         let mut unmapped = BTreeMap::new();
         let mut preserved = HashSet::new();
         let mut kept_own_profile = HashMap::new();
+        let mut kelvin_rows = HashMap::new();
         let mut in_trash = HashSet::new();
         let mut planned: HashMap<PhotoId, Photo> = HashMap::new();
-        let mut copy_master_states: HashMap<i64, Photo> = HashMap::new();
+        let mut copy_master_states: HashMap<i64, CopyMaster> = HashMap::new();
         let mut repeated_rows: HashMap<PhotoId, PriorRow> = HashMap::new();
         let mut default_denoiser = None;
         let mut added = AddedRecords::default();
@@ -2150,9 +2171,12 @@ impl LightroomApply {
             // settings, import look, edit time, kept profile or packet read an earlier row gave it. A later edited row
             // composes onto what the earlier rows gave it)
             let mut staged_record = false;
+            let mut restored = false;
+            let mut inherited_kelvin = None;
             let mut p = if let Some((staged, was_offline)) = added.staged(existing_id, &s.catalog, &planned, src.untouched, &mut kept) {
                 offline = was_offline;
                 staged_record = true;
+                restored = src.untouched;
                 staged
             } else if let Some(id) = existing_id.and_then(|id| s.catalog.photo(id)) {
                 if id.deleted {
@@ -2181,6 +2205,7 @@ impl LightroomApply {
                                 }))
                     };
                     if restore {
+                        restored = true;
                         row.original.clone().restore(&mut p, &mut kept);
                     }
                 }
@@ -2193,9 +2218,10 @@ impl LightroomApply {
                     .filter(|id| planned.contains_key(id) || s.catalog.photo(*id).is_some())
                     .ok_or_else(|| error(format!("virtual copy {}: missing master", src.source_id)))?;
                 // (the master's own row: two master rows of one new file share a record, and `planned` holds the last row's)
-                let mut p = copy_master_states
-                    .get(&master)
-                    .or_else(|| self.rows.copy_master_states.get(&master))
+                let snapshot = copy_master_states.get(&master).or_else(|| self.rows.copy_master_states.get(&master));
+                inherited_kelvin = snapshot.and_then(|row| row.custom_kelvin).filter(|_| !src.untouched);
+                let mut p = snapshot
+                    .map(|row| &row.photo)
                     .or(planned.get(&master_id))
                     .cloned()
                     .or_else(|| s.catalog.photo(master_id).map(|p| (**p).clone()))
@@ -2264,7 +2290,12 @@ impl LightroomApply {
                 p.sidecar_read_profile.clone_from(&row.original.sidecar_read_profile);
             }
             let mut notes = Vec::new();
-            let mut merge = RowMerge { now: &now, kept: &mut kept, warnings: &mut warnings, notes: &mut notes };
+            // A later metadata-only row can keep an earlier edit, even across batches.
+            let custom_kelvin = (!restored && !reset)
+                .then(|| inherited_kelvin.or_else(|| kelvin_rows.get(&p.id).or_else(|| self.rows.custom_kelvin.get(&p.id)).copied().flatten()))
+                .flatten()
+                .filter(|wb| *wb == p.develop.wb);
+            let mut merge = RowMerge { now: &now, kept: &mut kept, custom_kelvin, warnings: &mut warnings, notes: &mut notes };
             let read_xmp = apply_row_xmp(s, &mut p, src, mapped.sidecar.take(), offline, &mut merge);
             // Lightroom's own caption, over the cached packet's (which can lack it or be older)
             apply_caption(&mut p, src);
@@ -2287,6 +2318,9 @@ impl LightroomApply {
             if !keep_develop {
                 if let Some(settings) = mapped.settings.take() {
                     apply_row_settings(s, &mut p, src, settings, &mut merge);
+                }
+                if repeated || merge.custom_kelvin.is_some() {
+                    kelvin_rows.insert(p.id, merge.custom_kelvin);
                 }
                 note_unmapped(&mut unmapped, src.source_id, notes);
             }
@@ -2319,8 +2353,9 @@ impl LightroomApply {
                 row.develop.clone_from(&p.develop);
                 row.edited.clone_from(&p.edited);
             }
-            keep_copy_master(&mut copy_master_states, &self.copy_masters, src.source_id, &p);
-            let earlier = if self.copy_masters.contains(&src.source_id) || repeated { planned.insert(photo_id, p.clone()) } else { None };
+            let copy_master = self.copy_masters.contains(&src.source_id);
+            keep_copy_master(&mut copy_master_states, copy_master, src.source_id, &p, keep_develop, custom_kelvin, &kelvin_rows);
+            let earlier = if copy_master || repeated { planned.insert(photo_id, p.clone()) } else { None };
             if let Some(stored) = s.catalog.photo(p.id).cloned() {
                 // The photo as the batch has it before this row's ops: what an earlier row of this import staged for it
                 // (its ops come before this row's), else the stored record. Every before/after comparison below goes
@@ -2353,6 +2388,7 @@ impl LightroomApply {
         self.rows.preserved.extend(preserved);
         self.rows.in_trash.extend(in_trash);
         self.rows.kept_own_profile.extend(kept_own_profile);
+        self.rows.custom_kelvin.extend(kelvin_rows);
         self.rows.unmapped.extend(unmapped);
         self.rows.failed.extend(files.failed);
         self.rows.cloud_only += cloud_only;
@@ -2384,6 +2420,22 @@ impl LightroomApply {
             self.data.warnings.extend(warnings);
         }
         let kept_own_profile = self.rows.kept_own_profile.values().filter(|k| **k).count();
+        // A user may have changed the photo since its last batch was committed.
+        let affected = self
+            .rows
+            .custom_kelvin
+            .iter()
+            .filter_map(|(&id, &wb)| wb.map(|wb| (id, wb)))
+            .filter(|&(id, wb)| s.catalog.photo(id).is_some_and(|p| p.develop.wb == wb))
+            .count();
+        if affected > 0 {
+            // The import dialog shows only the first eight warnings.
+            let photos = if affected == 1 { "raw photo" } else { "raw photos" };
+            let warning = format!(
+                "Custom white balance: {affected} {photos} kept the catalog's temperature and tint. Colours may differ from Lightroom. Check for a colour cast."
+            );
+            self.data.warnings.insert(0, warning);
+        }
         let mut report = json!({
             "source": self.data.source,
             "photos": self.rows.ids.len(),
@@ -2412,10 +2464,27 @@ impl LightroomApply {
     }
 }
 
-/// Keeps `p`, the state the row `source_id` gave its record, when virtual copies name that row as their master.
-fn keep_copy_master(states: &mut HashMap<i64, Photo>, copy_masters: &HashSet<i64>, source_id: i64, p: &Photo) {
-    if copy_masters.contains(&source_id) {
-        states.insert(source_id, p.clone());
+/// A virtual copy inherits the edit from its specific master row, even
+/// when a later row for the same file has since replaced that edit.
+struct CopyMaster {
+    photo: Photo,
+    custom_kelvin: Option<lightcraft_develop::WhiteBalance>,
+}
+
+fn keep_copy_master(
+    snapshots: &mut HashMap<i64, CopyMaster>,
+    copy_master: bool,
+    source_id: i64,
+    photo: &Photo,
+    keep_develop: bool,
+    existing_kelvin: Option<lightcraft_develop::WhiteBalance>,
+    kelvin_rows: &HashMap<PhotoId, Option<lightcraft_develop::WhiteBalance>>,
+) {
+    if copy_master {
+        // A kept row restores its develop state and does not write a new marker.
+        let applied_kelvin = if keep_develop { existing_kelvin } else { kelvin_rows.get(&photo.id).copied().flatten() };
+        let custom_kelvin = applied_kelvin.filter(|wb| *wb == photo.develop.wb);
+        snapshots.insert(source_id, CopyMaster { photo: photo.clone(), custom_kelvin });
     }
 }
 
