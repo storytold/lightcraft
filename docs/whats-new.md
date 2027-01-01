@@ -794,8 +794,8 @@ The bottom bar shows which photo of the grid and filmstrip is active, such as 61
 ### Skin and red clothes no longer turn yellow in snow photos
 - LightCraft learns a raw's starting colour from the JPEG the camera stored in it. A photo of almost only white and blue,
   such as people in the snow, has too little red to learn from, and its few reds, pinks and faces could come out yellow
-  or green. Such a colour is now refused, and the photo starts from its camera's measured colour where LightCraft has
-  one, or else from the average colour of the cameras it knows (issue #7421).
+  or green. Such a colour is now refused, and the photo starts from its camera's profile or measured colour where
+  LightCraft has one, or else from the average colour of the cameras it knows (issue #7421).
 
 ### The choice of an AI Denoise or face model is saved while another program looks at the file
 - On Windows, choosing or removing an AI Denoise or face model, or turning face recognition on or off, no longer fails at
