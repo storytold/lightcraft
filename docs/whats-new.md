@@ -7,6 +7,11 @@
 - A preset with a moved Lens Blur focus area can be applied below 50%. Before, none of its settings applied then to a
   photo that came in without such an area.
 
+### Crop to Frame finds the frame on more camera scans
+- Crop to Frame in the Convert Negative panel now reads the holder and the bare film around the picture before it looks
+  at the film's size. That helps most with 120 film in a holder that covers the film's edges, 35 mm film that fills the
+  scan, and slides. Check the crop: some scans still get a wrong one or none (#6104).
+
 ### A converted negative keeps its highlights for the Edit panel
 - Tones that Convert Negative puts above white are no longer lost: lowering Exposure or Highlights in Edit brings them
   back. They roll off softly into white, and an HDR edit shows them as highlights.
@@ -114,6 +119,14 @@
   under the pointer (#7215). The mouse wheel, `[` and `]` still change the brush size. Windows and Linux don't report
   whether a scroll is a swipe, so there it still resizes.
 - On macOS, a swipe that starts right after a turn of the mouse wheel now pans instead of carrying on the wheel's zoom.
+
+### The built-in denoiser works on Fujifilm X-Trans photos
+- Turning on AI Denoise for an X-Trans raw used to say that only Bayer raw files can be denoised. The built-in
+  denoiser (a classical filter, nothing to download) now cleans them too, before the demosaic, so the noise is not spread
+  into a coarse mottle first. The switch, the Amount and exports work as for other raws. The default Amount on first use
+  is 70 on these cameras. An installed model for Bayer sensors is still not used on them: the panel says to choose
+  Built-in. It runs on the processor only for now. In the storytold/lightcraft GitHub repository, see the X-Trans section
+  of [docs/denoise.md](denoise.md#x-trans).
 
 ### Large libraries
 - The catalog takes less space on disk: a photo's record states only what was set (no empty fields, no default develop
@@ -734,6 +747,14 @@
   export. The profile now gives the same colours everywhere, highlights of an HDR photo included. sRGB exports are
   unchanged (issue #7331).
 
+### Filter the import review
+- The import review can show only some of the files it found: by file type, by colour label and by whether they are
+  **locked** (read-only, the mark a camera's protect button leaves on the card). **Check All**, **Uncheck All** and
+  Shift-click then keep to the files shown; the review says how many checked files are hidden, and **Uncheck Hidden**
+  leaves them out of the import. A file the library already has goes by its photo's label and doesn't count as locked;
+  with **Import as new**, a deleted photo's file goes by its own. `library.importPreview` takes the same `filter`, and
+  `onDeleted` (#7337).
+
 ### A background result is not applied after its edit has ended
 
 - **When you or an agent end an edit, background work asked for as part of it no longer lands afterwards.** Read
@@ -785,6 +806,18 @@ The bottom bar shows which photo of the grid and filmstrip is active, such as 61
 - On Windows, choosing or removing an AI Denoise or face model, or turning face recognition on or off, no longer fails at
   once when a virus scanner or the search indexer has the settings file open for a moment. It is tried again for a short
   while, as other settings files are (issue #7456).
+
+### Pasted Geometry settings fit the crop with Constrain Crop on
+- Paste, Sync and Paste from Previous now shrink the photo's crop to fit its new warp when Constrain Crop is on, as
+  moving the sliders does. The Crop tool used to show the old crop, blank corners included. Quick Develop and
+  `develop.set` with `ids` do the same (issue #7399).
+- When an Offset moves the photo past the crop's centre, the crop now moves onto the photo. It used to shrink to a
+  sliver that the picture could miss altogether.
+
+### Updating photos from a catalog adds a History step
+- Importing a Lightroom catalog again with existing photos updated replaced a photo's settings but not its History, whose
+  last step was then settings the photo no longer had. The new settings are now a History step, and the earlier edit
+  stays listed to go back to (issue #7175).
 
 ## 0.24.0 (2026-12-24)
 
