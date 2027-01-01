@@ -347,7 +347,7 @@ fn a_denoised_photo_with_a_look_keeps_its_plain_decode() {
         p.fetch_add(1, SeqCst);
         Ok((Rgb32f::new(8, 8), Some(Rgb32f::new(8, 8)), i2.clone()))
     }));
-    s.media.denoise.set(PhotoId(1), DenoiseSpec { product: "denoised.bin".into(), key: "k".into(), make: None });
+    s.media.denoise.set(PhotoId(1), DenoiseSpec { product: "denoised.bin".into(), key: "k".into(), demosaiced: false, make: None });
     // a look, then slider moves: each render needs the source again
     for i in 0..3 {
         let mut d = (*s.catalog.photo(PhotoId(1)).unwrap().develop).clone();
@@ -497,7 +497,7 @@ fn the_selector_reads_the_decode_a_look_needs() {
 fn the_selector_reads_a_loaded_source_the_preview_cache_refuses() {
     let id = PhotoId(1);
     let mut s = session();
-    s.media.denoise.set(id, source::DenoiseSpec { product: "none.lcdn".into(), key: "k".into(), make: None });
+    s.media.denoise.set(id, source::DenoiseSpec { product: "none.lcdn".into(), key: "k".into(), demosaiced: false, make: None });
     let key = s.wb_source_key(id).unwrap();
     let src = source::DecodedSource::new(Arc::new(Rgb32f::new(64, 64)), Some(SourceInfo::default()));
     s.wb_finish_load(crate::wb_sample::WbLoaded { id, key, result: Ok(src) }).unwrap();
@@ -537,7 +537,7 @@ fn a_pick_falls_back_to_a_thumbnail_in_memory_when_the_preview_cannot_be_loaded(
 fn a_pick_reads_the_held_source_and_a_changed_decode_releases_it() {
     let id = PhotoId(1);
     let mut s = session();
-    s.media.denoise.set(id, source::DenoiseSpec { product: "none.lcdn".into(), key: "k".into(), make: None });
+    s.media.denoise.set(id, source::DenoiseSpec { product: "none.lcdn".into(), key: "k".into(), demosaiced: false, make: None });
     let key = s.wb_source_key(id).unwrap();
     let image = Arc::new(Rgb32f::new(64, 64));
     let src = source::DecodedSource::new(image.clone(), Some(SourceInfo::default()));
@@ -545,7 +545,7 @@ fn a_pick_reads_the_held_source_and_a_changed_decode_releases_it() {
     assert!(s.media.usage().1.bytes > 0, "the held source is counted");
     let (read, _) = s.wb_source_now(id, true).unwrap();
     assert!(Arc::ptr_eq(&read, &image), "the pick reads the held pixels");
-    s.media.denoise.set(id, source::DenoiseSpec { product: "none.lcdn".into(), key: "other".into(), make: None });
+    s.media.denoise.set(id, source::DenoiseSpec { product: "none.lcdn".into(), key: "other".into(), demosaiced: false, make: None });
     assert!(s.wb_source_cached(id).is_none(), "another decode");
     assert_eq!(s.media.usage().1.bytes, 0, "released");
 }

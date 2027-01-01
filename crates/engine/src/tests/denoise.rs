@@ -1716,13 +1716,13 @@ impl Model for GainsLinear {
 }
 
 /// A loader for a linear model whose three planes have gains of their own.
-fn gains_linear_loader(runs: &Arc<AtomicUsize>, gains: [f32; 3]) -> Loader {
+pub(crate) fn gains_linear_loader(runs: &Arc<AtomicUsize>, gains: [f32; 3]) -> Loader {
     let runs = runs.clone();
     Arc::new(move |_, _| Ok(Arc::new(GainsLinear { runs: runs.clone(), gains }) as Arc<dyn Model>))
 }
 
 /// Generates a test DenoiserManifest for a linear RGB model.
-fn linear_manifest(id: &str) -> DenoiserManifest {
+pub(crate) fn linear_manifest(id: &str) -> DenoiserManifest {
     DenoiserManifest {
         id: id.into(),
         name: "Stand-in Linear".into(),
@@ -1750,7 +1750,7 @@ fn linear_model_files(dir: &Path, id: &str) -> PathBuf {
 }
 
 /// Creates a synthetic Fujifilm X-Trans pattern DNG with valid camera color matrices for testing.
-fn synthetic_xtrans_dng_of(w: usize, h: usize, data: Vec<u16>) -> Vec<u8> {
+pub(crate) fn synthetic_xtrans_dng_of(w: usize, h: usize, data: Vec<u16>) -> Vec<u8> {
     use lightcraft_raw::*;
     let cfa = Cfa::xtrans();
     let raw = RawImage {
@@ -1924,11 +1924,10 @@ fn an_xtrans_photo_denoised_by_linear_rec2020_model_transforms_and_exports_clean
     let spec = s.media.denoise.spec(id).unwrap().clone();
     let product = lightcraft_denoise::product::read(&spec.product, &spec.key, 1).unwrap();
     let decoded = lightcraft_raw::decode(&std::fs::read(&xtrans_path).unwrap()).unwrap();
-    let normalized = decoded.normalized().unwrap();
-    let camera = lightcraft_raw::demosaic(&normalized, lightcraft_raw::Method::Ahd);
-    assert_eq!((product.width, product.height), (camera.width, camera.height));
     let as_shot_xy = lightcraft_raw::color::as_shot_white_xy(&decoded);
     let (matrix, wb) = lightcraft_raw::color::camera_to_rec2020(&decoded, as_shot_xy);
+    let camera = decoded.develop_balanced(lightcraft_raw::Method::Ahd, wb).unwrap();
+    assert_eq!((product.width, product.height), (camera.width, camera.height));
     let m = matrix.to_f32();
     let inv = matrix.inverse().unwrap().to_f32();
     let apply = |k: &[[f32; 3]; 3], v: [f32; 3]| -> [f32; 3] {

@@ -824,8 +824,13 @@ fn the_header_probe_refuses_a_fifo_or_a_folder_without_waiting() {
 /// (as-shot neutral 0.5 : 1 : 0.7) records it: through a lens (each pixel the mean of its area, then a binomial
 /// blur of about a pixel), divided by the white balance, clipped at the white level.
 fn photographed_dng(w: usize, h: usize, level: impl Fn(f32, f32) -> f32) -> Vec<u8> {
-    let wb = [2.0, 1.0, 1.0 / 0.7];
     let cfa = lightcraft_raw::Cfa::bayer("RGGB").unwrap();
+    crate::tests_xmp::synthetic_dng_of(w, h, "RGGB", photographed_mosaic(w, h, &cfa, level), None, Default::default())
+}
+
+/// The samples of [`photographed_dng`] on the sensor layout `cfa`.
+fn photographed_mosaic(w: usize, h: usize, cfa: &lightcraft_raw::Cfa, level: impl Fn(f32, f32) -> f32) -> Vec<u16> {
+    let wb = [2.0, 1.0, 1.0 / 0.7];
     let area: Vec<f32> = (0..w * h)
         .map(|i| {
             let (x, y) = ((i % w) as f32, (i / w) as f32);
@@ -842,13 +847,12 @@ fn photographed_dng(w: usize, h: usize, level: impl Fn(f32, f32) -> f32) -> Vec<
             .collect()
     };
     let light = blur(&blur(&area, 1, 0), 0, 1);
-    let data = (0..w * h)
+    (0..w * h)
         .map(|i| {
             let v = (light[i] / wb[cfa.color_at(i % w, i / w) as usize]).min(1.0);
             (256.0 + v * (16000.0 - 256.0)).round() as u16
         })
-        .collect();
-    crate::tests_xmp::synthetic_dng_of(w, h, "RGGB", data, None, Default::default())
+        .collect()
 }
 
 /// Issue #1328: full-size decodes (exports, 1:1) of neutral specular points of 1 to 3 px on a dark neutral
@@ -1027,6 +1031,85 @@ fn full_size_clipped_areas_have_no_coloured_rims() {
     assert!(mean < 0.05 && worst < 0.8, "colour spread around the clipped area mean {mean:.3}, worst {worst:.3} of the pixel's mean");
 }
 
+/// A linear-RGB model sees a demosaiced picture, so the denoised picture's edges are the demosaic's: around clipped lamps
+/// and along sharp edges they must stay as neutral as the plain development's. With a model that changes nothing, any
+/// colour comes from our own steps: demosaiced before white balance, or with the clipped channels told by value alone,
+/// clipped areas had coloured outlines.
+#[test]
+fn a_photo_denoised_by_a_linear_model_has_no_coloured_outlines() {
+    use crate::denoise::{JobSpec, make_product};
+    use crate::tests::denoise::{gains_linear_loader, linear_manifest, synthetic_xtrans_dng_of};
+    use lightcraft_denoise::manifest::LinearSpace;
+    let dir = crate::tests_xmp::temp_dir("linear-outlines");
+    let (w, h) = (96usize, 72usize);
+    let lamp = |x: f32, y: f32| (x - 30.0).powi(2) + (y - 36.0).powi(2) < 14.0f32.powi(2) || ((62.0..80.0).contains(&x) && (20.0..52.0).contains(&y));
+    let inside = |x: usize, y: usize| lamp(x as f32 + 0.5, y as f32 + 0.5);
+    let spread = |img: &Rgb32f| {
+        let (mut n, mut sum) = (0, 0f32);
+        for y in 4..h - 4 {
+            for x in 4..w - 4 {
+                if inside(x, y) || !(x - 3..=x + 3).any(|xx| (y - 3..=y + 3).any(|yy| inside(xx, yy))) {
+                    continue;
+                }
+                let p = img.get(x, y);
+                let mean = (p[0] + p[1] + p[2]) / 3.0;
+                sum += (p[0].max(p[1]).max(p[2]) - p[0].min(p[1]).min(p[2])) / mean.max(1e-3);
+                n += 1;
+            }
+        }
+        sum / n as f32
+    };
+    let scene = |lit: f32| {
+        move |x: f32, y: f32| {
+            if lamp(x, y) {
+                lit
+            } else if x < 48.0 {
+                0.3
+            } else {
+                0.05
+            }
+        }
+    };
+    let bayer = lightcraft_raw::Cfa::bayer("RGGB").unwrap();
+    for (name, lit) in [("clipped", 6.0), ("bright", 0.85)] {
+        let xtrans = synthetic_xtrans_dng_of(w, h, photographed_mosaic(w, h, &lightcraft_raw::Cfa::xtrans(), scene(lit)));
+        let rggb = crate::tests_xmp::synthetic_dng_of(w, h, "RGGB", photographed_mosaic(w, h, &bayer, scene(lit)), None, Default::default());
+        for (sensor, bytes) in [("X-Trans", xtrans), ("Bayer", rggb)] {
+            let path = dir.join(format!("{name}-{sensor}.dng"));
+            std::fs::write(&path, &bytes).unwrap();
+            for space in [LinearSpace::CameraRgb, LinearSpace::LinRec2020] {
+                let mut manifest = linear_manifest("identity");
+                manifest.space = space;
+                let job = JobSpec {
+                    path: path.to_string_lossy().into_owned(),
+                    read: None,
+                    product: dir.join(format!("{name}-{sensor}-{space:?}.lcdn")),
+                    key: "k".into(),
+                    manifest,
+                    onnx: dir.join("model.onnx"),
+                    model: Default::default(),
+                    warm_model: Default::default(),
+                    loader: gains_linear_loader(&Default::default(), [1.0; 3]),
+                    parallel: 2,
+                    run_on: crate::denoise::RunOn::Auto,
+                    hot_pixels: None,
+                };
+                assert_eq!(make_product(&job, None), Ok(true));
+                let spec = DenoiseSpec { product: job.product.clone(), key: "k".into(), demosaiced: true, make: None };
+                let (plain, denoised, _) = load_vec_pair(bytes.clone(), 4096, &spec, Default::default()).unwrap();
+                let denoised = denoised.expect("the denoised picture");
+                assert_eq!((denoised.width, denoised.height), (w, h));
+                let (plain, denoised) = (spread(&plain), spread(&denoised));
+                assert!(
+                    denoised < plain * 1.2 + 0.005,
+                    "{name} {sensor} {space:?}: colour spread {denoised:.3} of the pixel's mean around the lamps, {plain:.3} in the plain picture"
+                );
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// The wrappers used by the full-size path agree with each other (covers the non-`take` APIs).
 #[test]
 fn develop_balanced_wrappers_agree() {
@@ -1062,7 +1145,7 @@ fn cached_denoise_uses_the_same_white_balance_profile_and_orientation_as_plain_r
     let key = "synthetic-color-finish";
     let path = dir.join("same.lcdn");
     product::write(&path, &camera_rgb, key).unwrap();
-    let spec = DenoiseSpec { product: path, key: key.into(), make: None };
+    let spec = DenoiseSpec { product: path, key: key.into(), demosaiced: false, make: None };
     let (ordinary, _) = load_bytes(&bytes, 2048).unwrap();
     let (plain, cached, _) = load_vec_pair(bytes, 2048, &spec, Default::default()).unwrap();
     assert_eq!(plain.data, ordinary.data, "requesting a twin must not change the ordinary path");
@@ -1103,7 +1186,7 @@ fn unbinned_denoised_twin_keeps_a_cell_protected_highlight() {
     let key = "cell-protected";
     let path = dir.join("twin.lcdn");
     product::write(&path, &camera_rgb, key).unwrap();
-    let spec = DenoiseSpec { product: path, key: key.into(), make: None };
+    let spec = DenoiseSpec { product: path, key: key.into(), demosaiced: false, make: None };
     let (_, twin, _) = load_vec_pair(bytes, 2048, &spec, Default::default()).unwrap();
     let twin = twin.expect("denoised twin");
     let mut cell = Vec::new();

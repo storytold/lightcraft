@@ -62,8 +62,8 @@ pub fn load_vec_pair(
 /// The denoised camera RGB of `raw` from its cached product, as the plain development would have it: the default
 /// crop, and `factor` × `factor` blocks averaged into one pixel when the plain one was binned. Unbinned twins are
 /// already RGB (cell-protected by the product), so highlight reconstruction on them is value-based; binned twins
-/// still share the block clip mask with the plain development. `None` when the product is missing, damaged, made
-/// from something else or not the size of this raw's active area.
+/// and those a linear-RGB model made still share the clip mask with the plain development. `None` when the product is
+/// missing, damaged, made from something else or not the size of this raw's active area.
 fn denoised_camera_rgb(raw: &lightcraft_raw::RawImage, spec: &DenoiseSpec, factor: usize) -> Option<Rgb32f> {
     use lightcraft_denoise::product::{self, Window};
     let a = raw.active_area;
@@ -239,7 +239,7 @@ fn load_bytes_now(
             None => None,
         };
         let factor = if binned.is_some() { bin.unwrap_or(1) } else { 1 };
-        let use_twin_mask = binned.is_some();
+        let use_twin_mask = binned.is_some() || denoise.is_some_and(|spec| spec.demosaiced);
         let (img, clip_mask) = match binned {
             Some((img, mask)) => (img, Some(mask)),
             None => {
@@ -270,9 +270,10 @@ fn load_bytes_now(
         };
         // camera RGB → what the pipeline takes: clipped highlights rebuilt, white balance and the colour model applied,
         // fitted to `max_edge` and upright (the same for the plain and the denoised picture)
-        // Unbinned denoised twins are already RGB (the product's cell-protected representation). The
+        // Unbinned twins a Bayer model made are already RGB (the product's cell-protected representation). The
         // ordinary demosaic's sensor mask does not describe them; applying it would put Bayer-pattern
-        // colour into a uniform protected cell. Binned twins keep the existing block mask.
+        // colour into a uniform protected cell. Binned twins keep the existing block mask, and a linear-RGB
+        // model's picture is the ordinary demosaic denoised, so it needs the mask as the plain one does.
         let finish = |mut img: Rgb32f, use_mask: bool| {
             let mut stages = vec![("develop", t0.elapsed())];
             stages.push(("transform", t0.elapsed()));

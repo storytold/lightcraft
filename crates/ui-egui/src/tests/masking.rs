@@ -5754,7 +5754,7 @@ fn crop_suggestions_refresh_when_denoising_finishes_without_replacing_the_photo(
         .session
         .media
         .denoise
-        .set(id, lightcraft_engine::media::DenoiseSpec { product: "finished".into(), key: "new correction".into(), make: None });
+        .set(id, lightcraft_engine::media::DenoiseSpec { product: "finished".into(), key: "new correction".into(), demosaiced: false, make: None });
     let refreshed = lightcraft_engine::crop_suggest::target(&h.app.session, &owner);
     assert_ne!(refreshed, previous, "completing denoise changes the crop inputs");
     h.step();

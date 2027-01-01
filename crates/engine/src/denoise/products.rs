@@ -28,6 +28,11 @@ impl Active {
     pub(super) fn pin(&self) -> super::DenoiseModelPin {
         super::DenoiseModelPin { id: self.id.clone(), version: self.manifest.version.clone(), sha256: self.manifest.sha256.clone() }
     }
+
+    /// Whether the model denoises the picture after its demosaic.
+    pub(super) fn demosaiced(&self) -> bool {
+        self.manifest.domain == Domain::LinearRgb
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -238,8 +243,13 @@ fn read_raw(spec: &JobSpec) -> Result<(Vec<u8>, lightcraft_raw::RawInfo), MakeEr
     if lightcraft_raw::probe(&bytes).is_none() {
         return Err(MakeError::Unsupported("not a raw file".into()));
     }
-    // headers only: how big the picture is decides what making it reserves, before it is allocated
-    let info = match lightcraft_raw::probe_info(&bytes) {
+    // headers only: how big the picture is decides what making it reserves, before it is allocated. (The headers of a few
+    // formats are only complete once their samples are decoded, so the probe waits its turn at the memory gate too)
+    let probed = {
+        let _probing = crate::memory::work_gate().acquire(bytes.len().saturating_mul(4));
+        lightcraft_raw::probe_info(&bytes)
+    };
+    let info = match probed {
         Ok(info) => info,
         Err(lightcraft_raw::RawError::Unsupported(why)) => return Err(MakeError::Unsupported(why)),
         Err(e) => return Err(MakeError::Failed(e.to_string())),
@@ -283,6 +293,20 @@ fn bayer_mosaic(raw: lightcraft_raw::RawImage) -> Result<(lightcraft_raw::Normal
     let layout =
         n.cfa.as_ref().and_then(layout_of).ok_or_else(|| MakeError::Unsupported("the colour filter layout is not a Bayer pattern".into()))?;
     Ok((n, layout))
+}
+
+/// The camera RGB of the whole active area of `raw`. Demosaiced white balanced and divided back, as the plain development
+/// is: on the sensor's own scale the interpolation gives neutral edges coloured outlines, which no later white balance
+/// takes out. What the plain development does after its demosaic (`OpcodeList3`, the crop, the pixels' shape) is left
+/// for the load of the product to do.
+fn balanced_demosaic(mut raw: lightcraft_raw::RawImage, wb: [f32; 3]) -> Result<lightcraft_raster::Rgb32f, MakeError> {
+    raw.opcodes.list3 = Default::default();
+    raw.crop = lightcraft_raw::Rect::new(0, 0, raw.active_area.width, raw.active_area.height);
+    raw.pixel_aspect = 1.0;
+    let (rgb, _) = raw
+        .take_develop_balanced_masked(lightcraft_raw::Method::Ahd, wb, crate::files::HIGHLIGHT_CLIP)
+        .map_err(|e| MakeError::Failed(e.to_string()))?;
+    Ok(rgb)
 }
 
 /// Whether a product of `spec` could be made from its file, without loading the model or demosaicing.
@@ -336,11 +360,10 @@ pub(crate) fn make_product(spec: &JobSpec, progress: Option<&Progress>) -> Resul
                 DenoiseInput::Bayer { mosaic, layout }
             }
             Domain::LinearRgb => {
+                let (matrix, wb) = lightcraft_raw::color::camera_to_rec2020(&raw, lightcraft_raw::color::as_shot_white_xy(&raw));
                 let color_transform_info = match spec.manifest.space {
                     LinearSpace::CameraRgb => None,
                     LinearSpace::LinRec2020 => {
-                        let as_shot_xy = lightcraft_raw::color::as_shot_white_xy(&raw);
-                        let (matrix, wb) = lightcraft_raw::color::camera_to_rec2020(&raw, as_shot_xy);
                         if wb.iter().any(|&w| !w.is_finite() || w <= 0.0) {
                             return Err(MakeError::Failed("invalid camera white balance multipliers".into()));
                         }
@@ -348,10 +371,7 @@ pub(crate) fn make_product(spec: &JobSpec, progress: Option<&Progress>) -> Resul
                         Some((matrix, inv_matrix, wb))
                     }
                 };
-                let n = raw.normalized().map_err(|e| MakeError::Failed(e.to_string()))?;
-                drop(raw);
-                let mut camera_rgb = lightcraft_raw::demosaic(&n, lightcraft_raw::Method::Ahd);
-                drop(n);
+                let mut camera_rgb = balanced_demosaic(raw, wb)?;
                 let (color_transform, clip_from) = match color_transform_info {
                     None => (None, None),
                     Some((matrix, inv_matrix, wb)) => {

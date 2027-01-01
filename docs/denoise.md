@@ -209,7 +209,7 @@ The synchronous command remains available for scripts that require the result im
 
 The supported model contracts are `bayerToRgb` and `linearRgb`:
 - `bayerToRgb`: normalized, black-subtracted, non-white-balanced RGGB planes `[1, 4, tile, tile]` produce camera RGB `[1, 3, 2*tile, 2*tile]`. RawNIND uses a 512-cell tile, 64-cell overlap and a mean-matched nominal gain of 1e6.
-- `linearRgb`: demosaiced linear camera RGB planes `[1, 3, tile, tile]` produce denoised planes `[1, 3, tile, tile]` in the same selected colour space: camera RGB, or Linear Rec. 2020 for a model whose `space` is `"linRec2020"` (the engine converts the answer back to camera RGB). Supports Fujifilm X-Trans (aperiodic $6 \times 6$ sensor mosaic, directional demosaicing) as well as Bayer and monochrome/linear RAW files. Models can specify optional `space`: `"cameraRgb"` (default, native sensor camera RGB) or `"linRec2020"` (standardized Linear Rec. 2020; mapped from as-shot balanced Camera RGB before inference and inverted back after denoising). Each colour plane's output scale is matched to its input on its own, within the model's deviation limit, so a model whose channels drift apart in dark tones does not leave a colour cast; see [Gain matching](#gain-matching).
+- `linearRgb`: demosaiced linear camera RGB planes `[1, 3, tile, tile]` produce denoised planes `[1, 3, tile, tile]` in the same selected colour space: camera RGB, or Linear Rec. 2020 for a model whose `space` is `"linRec2020"` (the engine converts the answer back to camera RGB). Supports Fujifilm X-Trans (aperiodic $6 \times 6$ sensor mosaic, directional demosaicing) as well as Bayer and monochrome/linear RAW files. Models can specify optional `space`: `"cameraRgb"` (default, native sensor camera RGB) or `"linRec2020"` (standardized Linear Rec. 2020; mapped from as-shot balanced Camera RGB before inference and inverted back after denoising). Each colour plane's output scale is matched to its input on its own, within the model's deviation limit, which takes out a colour cast that covers the whole tile (one that differs between a tile's shadows and highlights can remain); see [Gain matching](#gain-matching).
 See `DenoiserManifest` for the validated JSON schema.
 
 ### Denoise manifest example
@@ -267,6 +267,14 @@ green 3 up (8-bit sRGB), and on two ISO 3200/6400 X-T1 files a render at Amount 
 moves each plane by at most 0.2 of a level against the plain render, where one gain moved
 red by 1.7–1.9. Where a model scales the planes equally, the three gains are equal and the
 result is the same as before.
+
+## Demosaicing for a linear-RGB model
+
+The mosaic is white balanced (as shot) before the demosaic and the result divided back to
+camera RGB, exactly as the plain development does it. Interpolated on the sensor's own scale,
+sharp neutral edges get coloured outlines, which the white balance a model's `space` applies
+later cannot take out. When the denoised picture is developed, its clipped channels are told by
+the sensor's clip mask, again as for the plain one.
 
 ## Highlight clipping
 
