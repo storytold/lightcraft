@@ -348,7 +348,7 @@ impl Catalog {
     }
 
     /// A stacked bracket (one of `sets`) of JPEGs whose raws are all in another stack or among the unstacked photos
-    /// `loose` is merged as those raws, and once.
+    /// `loose` is merged as those raws. A set whose shots are all in another one is then left out, whichever comes first.
     fn stacks_as_raws(&self, sets: &mut Vec<Vec<PhotoId>>, loose: &[PhotoId]) {
         let loose = self.one_per_file(loose);
         let raws = self.raw_shots(sets.iter().flatten().chain(&loose));
@@ -358,8 +358,21 @@ impl Catalog {
                 *set = as_raws;
             }
         }
-        let mut framed = HashSet::new();
-        sets.retain(|set| set.iter().filter(|id| framed.insert(**id)).count() > 0);
+        let mut sets_of: HashMap<PhotoId, Vec<usize>> = HashMap::new();
+        for (i, set) in sets.iter().enumerate() {
+            set.iter().for_each(|id| sets_of.entry(*id).or_default().push(i));
+        }
+        // (of two equal sets the first stays)
+        let within = |(i, set): (usize, &Vec<PhotoId>), j: usize| {
+            sets.get(j).is_some_and(|other| (other.len(), i) > (set.len(), j) && set.iter().all(|id| other.contains(id)))
+        };
+        let kept: Vec<Vec<PhotoId>> = sets
+            .iter()
+            .enumerate()
+            .filter(|x| !x.1.first().and_then(|id| sets_of.get(id)).is_some_and(|others| others.iter().any(|j| within(*x, *j))))
+            .map(|(_, set)| set.clone())
+            .collect();
+        *sets = kept;
     }
 
     /// The bracket sets among unstacked photos, in capture order. The photos' own brackets come first, looked for without
@@ -966,7 +979,13 @@ mod tests {
         c.apply(Op::AddStack { stack: Stack { id: of_jpegs, photos: jpegs.clone(), collapsed: false } }).unwrap();
         assert_eq!(c.bracket_sets(&all), vec![raws.clone()], "two stacks of the same shots");
         c.apply(Op::RemoveStack { id }).unwrap();
-        assert_eq!(c.bracket_sets(&all), vec![raws], "a stack of the JPEGs only");
+        assert_eq!(c.bracket_sets(&all), vec![raws.clone()], "a stack of the JPEGs only");
+        let two = c.alloc_stack_id();
+        c.apply(Op::AddStack { stack: Stack { id: two, photos: raws[..2].to_vec(), collapsed: false } }).unwrap();
+        let raws_first = [raws.clone(), jpegs.clone()].concat();
+        for order in [&all, &raws_first] {
+            assert_eq!(c.bracket_sets(order), vec![raws.clone()], "a stack of two of the raws, and one of all the JPEGs");
+        }
         assert_eq!(c.bracket_sets(&jpegs), vec![jpegs], "the raws weren't asked for");
     }
 
