@@ -708,11 +708,11 @@
 only the photos whose original, edit, metadata, export options or watermark graphic changed since, and replaces their
 files. After an update of LightCraft all of them are rendered once more, as it may render them differently, and a file
 is replaced only if it comes out different. Update leaves up-to-date files alone and keeps any file this library
-didn't export or whose content or identity can't be verified. Update checks the image and its
-recorded XMP sidecar together, even when switching to a format that writes only the image. It checks the files again
-just before replacing them. A save between that final check and replacement can still be overwritten. You can cancel
-while Update looks for existing files or while the batch runs. The end message says how many were exported, up to date
-and kept. Update works in export presets, as
+didn't export or whose content or identity can't be verified. Update checks an image and its recorded XMP sidecar
+together while they still belong to the same photo, even when switching to a format that writes only the image. It
+checks the files again just before replacing them. A save between that final check and replacement can still be
+overwritten. You can cancel while Update looks for existing files or while the batch runs. The end message says how
+many were exported, up to date and kept. Update works in export presets, as
 `conflict=update` in the CLI and as `"conflict": "update"` in automation, whose results now count written, up to date,
 skipped and failed photos. The library keeps the record this needs from the first export with this version: files
 exported earlier are kept as they are until you export them once more with **Overwrite**. It remembers the latest 50,000

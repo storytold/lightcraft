@@ -278,6 +278,48 @@ fn update_knows_the_sidecar_that_a_later_export_left_there() {
     assert_eq!(std::fs::read(out.join("shot.xmp")).unwrap(), b"another program's");
 }
 
+#[test]
+fn update_uses_the_latest_owner_of_a_recorded_sidecar() {
+    let dir = TestDir::new("export-update-shared-xmp");
+    let (mut s, ids, _) = one_photo(&dir);
+    let other_source = dir.join("shot.png");
+    std::fs::write(&other_source, picture(90, "png")).unwrap();
+    s.execute("library.import", &json!({"paths": [other_source]})).unwrap();
+    let other = s.catalog.photos().map(|p| p.id).max().unwrap();
+    expose(&mut s, other, 2.0);
+
+    for (folder, already_jpeg, edit) in [("original", false, 0.5), ("jpeg", true, 1.5)] {
+        let out = dir.join(folder);
+        let image = out.join("shot.jpg");
+        let other_image = out.join("shot.png");
+        let sidecar = out.join("shot.xmp");
+        let (files, _) = export(&mut s, &ids, &out, json!({"format": "original"}));
+        assert_eq!(files[0]["path"].as_str().map(Path::new), Some(image.as_path()));
+        let first_xmp = std::fs::read(&sidecar).unwrap();
+        if already_jpeg {
+            let (files, _) = export(&mut s, &ids, &out, json!({}));
+            assert_eq!(files[0]["path"].as_str().map(Path::new), Some(image.as_path()));
+        }
+        let before = std::fs::read(&image).unwrap();
+        let (files, _) = export(&mut s, &[other], &out, json!({"format": "original", "conflict": "overwrite"}));
+        assert_eq!(files[0]["path"].as_str().map(Path::new), Some(other_image.as_path()));
+        let other_bytes = std::fs::read(&other_image).unwrap();
+        let other_xmp = std::fs::read(&sidecar).unwrap();
+        assert_ne!(first_xmp, other_xmp);
+
+        if already_jpeg {
+            assert_eq!(reasons(&export(&mut s, &ids, &out, json!({})).0), [Some("upToDate")]);
+        }
+        expose(&mut s, ids[0], edit);
+        let (files, _) = export(&mut s, &ids, &out, json!({}));
+        assert_eq!(files[0]["path"].as_str().map(Path::new), Some(image.as_path()), "{files:?}");
+        assert_ne!(std::fs::read(&image).unwrap(), before);
+        assert_eq!(reasons(&export(&mut s, &ids, &out, json!({})).0), [Some("upToDate")]);
+        assert_eq!(std::fs::read(&sidecar).unwrap(), other_xmp);
+        assert_eq!(std::fs::read(&other_image).unwrap(), other_bytes);
+    }
+}
+
 /// The image is there and its sidecar failed: the next Update finishes them, it doesn't take the image for a changed one.
 #[test]
 fn update_finishes_an_export_whose_sidecar_failed() {

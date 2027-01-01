@@ -146,7 +146,7 @@ impl Written {
         self.made_from == made_from.name()
     }
 
-    /// The requested outputs followed by sidecars a previous export left beside them.
+    /// The requested outputs followed by sidecars that still belong to this photo in the resolved record.
     pub(super) fn protected_files(&self, files: &[String]) -> Vec<String> {
         let mut protected = files.to_vec();
         let keys: Vec<_> = files.iter().map(|path| key(path)).collect();
@@ -325,6 +325,17 @@ impl Exports {
             .filter_map(|(file, made, _)| self.all.get(file).filter(|(order, _)| order == made && same_path(file, &path, disk)))
             .max_by_key(|(made, _)| *made)
             .map(|(_, written)| written)
+    }
+
+    /// Keep only the sidecars this photo still owns. Another photo's export may have taken a sidecar
+    /// from either the image's current group or the sidecars left beside it by earlier exports.
+    fn with_owned_sidecars(&self, mut written: Written, disk: Disk<'_>) -> Written {
+        let folder = Path::new(&written.path).parent().unwrap_or(Path::new(""));
+        let owns = |(name, _): &(String, String)| !self.took(&folder.join(name).to_string_lossy(), disk, written.photo);
+        let mut image = true;
+        written.files.retain(|file| std::mem::take(&mut image) || owns(file));
+        written.beside.retain(owns);
+        written
     }
 
     /// Whether the export that last wrote the file at `path` was of another photo than `photo`.
@@ -555,12 +566,13 @@ impl KnownExports {
         if sidecars.iter().any(|sidecar| exports.took(sidecar, disk, photo)) {
             return Err(());
         }
-        Ok(written.cloned())
+        Ok(written.cloned().map(|written| exports.with_owned_sidecars(written, disk)))
     }
 
     /// Resolve an earlier export before publishing changes to the path or its aliases.
     pub(super) fn get(&self, path: &str, disk: Disk<'_>) -> Option<Written> {
-        lock(&self.known).exports.get(path, disk).cloned()
+        let exports = &lock(&self.known).exports;
+        exports.get(path, disk).cloned().map(|written| exports.with_owned_sidecars(written, disk))
     }
 
     /// Keep prior hashes for sidecars Update protected but did not write. Overwrite first verifies any such sidecar.
