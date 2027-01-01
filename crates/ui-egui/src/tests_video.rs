@@ -280,10 +280,12 @@ fn the_loupe_shows_a_video_card_instead_of_a_render_error() {
 /// The card is the clip's picture: a right-click on it opens the photo menu, one beside it the canvas's own.
 #[test]
 fn a_right_click_tells_the_video_card_from_the_canvas_around_it() {
-    let mut h = video_app(ViewMode::Detail);
-    select(&mut h, PhotoId(1));
-    let card = h.app.widgets.iter().find(|(w, _)| w == "canvas:videoCard").expect("the card is shown").1;
-    let mut menu_at = |p: egui::Pos2| {
+    // (a fresh window for each click: a menu left open can cover the second point)
+    let menu_at = |point: fn(egui::Rect) -> egui::Pos2| {
+        let mut h = video_app(ViewMode::Detail);
+        select(&mut h, PhotoId(1));
+        let card = h.app.widgets.iter().find(|(w, _)| w == "canvas:videoCard").expect("the card is shown").1;
+        let p = point(card);
         let r = h.request("ui.click", json!({"x": p.x, "y": p.y, "button": "right"}), T);
         assert_eq!(r["ok"], true, "{r}");
         h.step();
@@ -291,8 +293,8 @@ fn a_right_click_tells_the_video_card_from_the_canvas_around_it() {
         let texts = h.painted_text();
         (texts.iter().any(|t| t == "Zoom"), texts.iter().any(|t| t == "Light Gray"))
     };
-    assert_eq!(menu_at(card.center()), (true, false), "the photo menu on the card");
-    assert_eq!(menu_at(egui::pos2(card.center().x, card.top() - 20.0)), (false, true), "the background's beside it");
+    assert_eq!(menu_at(|card| card.center()), (true, false), "the photo menu on the card");
+    assert_eq!(menu_at(|card| egui::pos2(card.center().x, card.top() - 20.0)), (false, true), "the background's beside it");
 }
 
 /// A still keeps the old behaviour: no video card, and Info has no Duration row.
