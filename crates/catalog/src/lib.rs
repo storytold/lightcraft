@@ -432,7 +432,7 @@ impl Aspects {
     /// needs no more; what reads only keywords (the keyword tree and index) reads this one, and a title, a place
     /// or a face region set leaves it as it was.
     pub const KEYWORDS: Aspects = Aspects(1 << 10);
-    /// The camera, lens and film notes (the camera, lens, film stock, film camera and film lens fields of
+    /// The camera, lens and film notes (the make, camera, lens, film stock, film camera and film lens fields of
     /// [`Meta`]). An op that changes them says [`Aspects::META`] too, as for [`Aspects::KEYWORDS`].
     pub const GEAR: Aspects = Aspects(1 << 11);
     /// Everything: the photo may count differently for any tally.

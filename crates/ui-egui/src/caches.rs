@@ -61,7 +61,7 @@ pub(crate) struct AlbumRecount {
 pub struct FilterValues {
     pub cameras: Vec<String>,
     /// What the picker shows for a value of [`Self::cameras`] ([`lightcraft_catalog::Meta::camera_name`]). One whose
-    /// name isn't its own alone has no entry: two rows that read the same could not be told apart.
+    /// name is another's name or value too has no entry: two rows that read the same could not be told apart.
     pub camera_names: BTreeMap<String, String>,
     pub lenses: Vec<String>,
     pub keywords: Vec<String>,
@@ -77,7 +77,12 @@ fn camera_names<'a>(photos: impl Iterator<Item = &'a lightcraft_catalog::Meta>) 
     });
     let names: Vec<(&str, String)> = cameras.into_iter().filter_map(|(camera, meta)| Some((camera, meta.camera_name()?))).collect();
     let mut uses: HashMap<&str, usize> = HashMap::new();
-    names.iter().for_each(|(_, name)| *uses.entry(name).or_default() += 1);
+    // (a row without an entry shows its value)
+    names
+        .iter()
+        .flat_map(|(camera, name)| [Some(name.as_str()), (name != camera).then_some(*camera)])
+        .flatten()
+        .for_each(|text| *uses.entry(text).or_default() += 1);
     names.iter().filter(|(_, name)| uses.get(name.as_str()) == Some(&1)).map(|(camera, name)| ((*camera).to_owned(), name.clone())).collect()
 }
 

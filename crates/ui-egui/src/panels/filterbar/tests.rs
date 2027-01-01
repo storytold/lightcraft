@@ -88,6 +88,26 @@ fn the_camera_picker_shows_plain_names() {
     set(&mut h, 103, "NIKON", "NIKON D7100");
     pick_from(&mut h, "dropdown:filter-camera", "NIKON D7100");
     assert_eq!(visible(&mut h), vec![103]);
+    // the maker alone corrected: it says which words of the name are the model's
+    set(&mut h, 102, "", "ACME COMPUTER Computer 1000");
+    set(&mut h, 102, "ACME COMPUTER", "ACME COMPUTER Computer 1000");
+    pick_from(&mut h, "dropdown:filter-camera", "Acme Computer 1000");
+    assert_eq!(visible(&mut h), vec![102]);
+}
+
+/// A name that is also what another camera's row says is not shown in place of the camera's own text.
+#[test]
+fn no_two_cameras_of_the_picker_read_the_same() {
+    let mut h = fixture(1400.0);
+    for (id, camera) in [(101, "Canon Canon EOS R5"), (102, "CANON Canon EOS R5"), (103, "Canon Canon Canon EOS R5")] {
+        let mut meta = h.app.session.catalog.photo(PhotoId(id)).unwrap().meta.clone();
+        (meta.make, meta.camera) = (camera.split_once(' ').unwrap().0.into(), camera.into());
+        h.app.session.commit("fixture", Op::SetMeta { id: PhotoId(id), meta: Box::new(meta) }).unwrap();
+    }
+    let values = h.app.caches.filter_values(&h.app.session.catalog);
+    let rows: Vec<&String> = values.cameras.iter().map(|c| values.camera_names.get(c).unwrap_or(c)).collect();
+    let distinct: std::collections::HashSet<_> = rows.iter().collect();
+    assert_eq!(distinct.len(), rows.len(), "{rows:?}");
 }
 
 #[test]
