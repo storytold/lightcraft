@@ -683,7 +683,7 @@ fn ui_commands_2(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             app.ui.person_from = None;
             app.ui.view = ViewMode::People;
             // and the source they come from (null: the whole library)
-            let people = app.caches.people(&app.session, app.ui.people_sort).len();
+            let people = app.caches.people_sorted(&app.session, app.ui.people_sort).len();
             let source = app.session.people_follow_source().then(|| crate::i18n::source_title(&app.session));
             Ok(json!({"people": people, "source": source}))
         }

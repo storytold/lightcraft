@@ -109,7 +109,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     let now = ui.input(|i| i.time);
     let thumb = app.ui.thumb_size;
-    let people = app.caches.people(&app.session, app.ui.people_sort);
+    let people = app.caches.people_sorted(&app.session, app.ui.people_sort);
     let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_H), Sense::hover());
     let width_of = |ui: &egui::Ui, text: &str| ui.painter().layout_no_wrap(text.to_string(), t.font(13.0), Color32::WHITE).size().x;
     let count = people.len().to_string();
