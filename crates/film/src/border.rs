@@ -51,6 +51,8 @@ pub(crate) struct Found {
     pub holes: bool,
     /// A holder side or a row of holes established the turn.
     pub has_turn: bool,
+    /// The length along the holes fits none of the 35 mm formats.
+    pub pitch_mismatch: bool,
 }
 
 const LEFT: usize = 0;
@@ -967,37 +969,34 @@ pub(crate) fn locate(pixels: &[[f32; 3]], w: usize, h: usize, given_base: Option
 
 fn finish(angle: f32, has_turn: bool, reading: Reading, (w, h): (usize, usize), hint: Option<Format>) -> Option<Found> {
     let Reading { rect: [x0, y0, x1, y1], rows, confidence, over_holes, .. } = reading;
-    let (width, height) = (x1.saturating_sub(x0) as f32, y1.saturating_sub(y0) as f32);
+    let (width, height) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
+    let measured = [TOP, BOTTOM, LEFT, RIGHT].into_iter().find_map(|s| {
+        let holes = rows.get(s).copied().flatten()?;
+        let (along, across) = if s == TOP || s == BOTTOM { (width, height) } else { (height, width) };
+        Some((along, across, holes.pitch))
+    });
+    // The pitch gives millimetres, so the length along the holes tells what the shape cannot.
+    let fits_length = |f| measured.is_some_and(|(along, _, pitch)| is_length(along, pitch, f));
     if let Some(hint) = hint {
-        let row = rows.iter().enumerate().find_map(|(s, h)| Some((s, (*h)?)));
-        // the holes' pitch gives millimetres, so the length along them tells what the shape cannot
-        let along = |s: usize| if s == TOP || s == BOTTOM { x1.saturating_sub(x0) } else { y1.saturating_sub(y0) };
-        let misfit = |(s, holes): (usize, Holes)| !is_length(along(s), holes.pitch, hint);
-        // (for a picture over the holes the height is the film's, not the frame's)
-        if row.is_some() == hint.is_120() || row.is_some_and(misfit) || (!over_holes && shape_miss(width, height, Some(hint)) > 0.08) {
+        // For a picture over the holes the height is the film's, not the frame's.
+        if measured.is_some() == hint.is_120()
+            || (measured.is_some() && !fits_length(hint))
+            || (!over_holes && shape_miss(width as f32, height as f32, Some(hint)) > 0.08)
+        {
             return None;
         }
     }
-    let format = if over_holes { None } else { read_format(&rows, width, height) };
+    let mut formats = Format::of(false).iter().copied().filter(|&f| fits_length(f));
+    let pitch_mismatch = !over_holes && measured.is_some() && formats.clone().next().is_none();
+    let format = hint.or_else(|| {
+        let (along, across, _) = measured.filter(|_| !over_holes)?;
+        let r = along as f32 / across.max(1) as f32;
+        formats.find(|f| (r / (f.length() / BAND_35)).ln().abs() < 0.08)
+    });
     let (wf, hf) = (w as f32, h as f32);
     let rect = [x0 as f32 / wf, y0 as f32 / hf, x1 as f32 / wf, y1 as f32 / hf];
     let confidence = MIN_CONFIDENCE + (confidence - ACCEPT).max(0.0) / (1.0 - ACCEPT) * (1.0 - MIN_CONFIDENCE);
-    Some(Found { angle, rect, format: hint.or(format), confidence, holes: rows.iter().any(Option::is_some), has_turn })
-}
-
-/// The 35 mm format a frame beside rows of holes has. Without holes the shape alone does not tell
-/// the film's size.
-fn read_format(rows: &[Option<Holes>], width: f32, height: f32) -> Option<Format> {
-    let has = |s: usize| rows.get(s).is_some_and(Option::is_some);
-    let (along, across) = if has(TOP) || has(BOTTOM) {
-        (width, height)
-    } else if has(LEFT) || has(RIGHT) {
-        (height, width)
-    } else {
-        return None;
-    };
-    let r = along / across.max(1.0);
-    [Format::Mm35, Format::Half, Format::Pano].into_iter().find(|f| (r / (f.length() / BAND_35)).ln().abs() < 0.08)
+    Some(Found { angle, rect, format, confidence, holes: measured.is_some(), has_turn, pitch_mismatch })
 }
 
 /// Whether at least 5 % of the middle of the frame is exposed. The rim is left out: slivers of the

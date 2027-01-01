@@ -190,15 +190,17 @@ function of the scan's pixels (film is a layer 1 crate) with two detectors, chos
   stated or 36 mm length runs from the one sharp end, else sits about the middle of the holes. The placed slide must
   contain some picture inside its rim. Bare light both beside and inside the picture band marks the end of the film.
   Film exposed over its holes along nearly its whole length is cropped to the film window, with no `format` unless one
-  is stated. Where rows of holes show, their pitch gives millimetres: a frame whose length along them is not that of the
-  stated format is declined. The border reader leaves
+  is stated. Where rows of holes show, their pitch gives millimetres. The border reader checks the length along the
+  holes against a stated format and infers a format only when both the length and shape fit. The border reader leaves
   the scan to the strip reader when two frames of a negative show with a gap between them, when the frame is blank
   (nothing but slivers of its neighbours) or does not have the shape of the format asked for, or when the evidence is
   weak. An accepted strip reading also takes precedence when the border reader sees holes but cannot establish the turn,
-  or when the strip reader alone sees 35 mm holes. If the border reader sees no holes and the strip reader places a blank
-  centre frame, the holder method declines it.
+  or when the strip reader alone sees 35 mm holes. When the hole pitch puts the border's picture length outside the 35 mm
+  formats, an accepted 35 mm strip reading takes precedence. If the strip cannot confirm another crop, the holder method
+  can keep the border crop and omit `format`. Crops with no confirmed format are usual for 120 film. Fitting sprocket holes
+  rule out a stated 120 format, even if only the strip reader sees them. If the border reader sees no holes and the strip
+  reader places a blank centre frame, the holder method declines it.
   The confidence starts at 0.55. It rates how clear the edges are and is no guarantee: some wrong crops score over 0.9.
-  `format` is left out when the border does not show it, which is usual for 120 film.
   The strip reader ([`crates/film/src/strip.rs`](../crates/film/src/strip.rs)) reads the film's geometry. It reduces the scan to about 480 cells on the long side and tries
   the strip along the rows and along the columns. (1) The strip's long edges are the sharpest steps between holder and
   film across the strip, searched over ±10°. (2) Sprocket holes are rows of bright blobs along the strip at one

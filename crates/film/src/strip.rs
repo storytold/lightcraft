@@ -27,6 +27,8 @@ pub(crate) enum Outcome {
     /// No strip edge and no sprocket holes (or holes that fit no format): nothing to read.
     NotFilm,
     Declined(NoFrame),
+    /// Fitting sprocket holes rule out the requested 120 format.
+    HolesContradictFormat,
 }
 
 /// A frame read from the geometry; `rect` is normalized in the straightened frame.
@@ -74,7 +76,7 @@ impl Format {
         matches!(self, Format::F645 | Format::F66 | Format::F67 | Format::F68 | Format::F69)
     }
 
-    fn of(is_120: bool) -> &'static [Format] {
+    pub(crate) fn of(is_120: bool) -> &'static [Format] {
         if is_120 { &[Format::F645, Format::F66, Format::F67, Format::F68, Format::F69] } else { &[Format::Mm35, Format::Half, Format::Pano] }
     }
 
@@ -525,13 +527,14 @@ fn holes_fit(b: &HoleBand, lo: Option<Step>, hi: Option<Step>, w_cells: Option<f
             return false;
         }
     }
-    // a hole row is 3 mm from the film edge
-    let near = |e: Step, up: bool| {
-        let s = b.pitch / HOLE_PITCH;
-        let want = if up { e.pos + HOLE_ROW * s } else { e.pos - HOLE_ROW * s };
-        (b.centre - want).abs() <= 1.2 * s
-    };
-    lo.is_none_or(|e| !near_any(b, e, true) || near(e, true)) && hi.is_none_or(|e| !near_any(b, e, false) || near(e, false))
+    lo.is_none_or(|e| !near_any(b, e, true) || hole_at_edge(b, e, true)) && hi.is_none_or(|e| !near_any(b, e, false) || hole_at_edge(b, e, false))
+}
+
+/// Whether the band is at the expected distance from a 35 mm film edge.
+fn hole_at_edge(b: &HoleBand, edge: Step, up: bool) -> bool {
+    let s = b.pitch / HOLE_PITCH;
+    let want = if up { edge.pos + HOLE_ROW * s } else { edge.pos - HOLE_ROW * s };
+    (b.centre - want).abs() <= 1.2 * s
 }
 
 /// Whether the band is on the film side of the edge and within 8 mm of it.
@@ -549,8 +552,22 @@ fn decide(lo: Option<Step>, hi: Option<Step>, bands: &[HoleBand], hint: Option<F
     if !bands.is_empty() && fit.is_empty() && width.is_none() {
         return Err(Outcome::NotFilm);
     }
+    let pair = || {
+        fit.iter().enumerate().find_map(|(i, a)| {
+            fit.iter()
+                .skip(i + 1)
+                .find(|b| {
+                    let (pa, pb) = (a.pitch, b.pitch);
+                    let d = (a.centre - b.centre).abs();
+                    (pa / pb - 1.0).abs() < 0.08 && (d / ((pa + pb) / 2.0) / ((WIDTH_35 - 2.0 * HOLE_ROW) / HOLE_PITCH) - 1.0).abs() < 0.07
+                })
+                .map(|b| (*a, *b))
+        })
+    };
     if hint.is_some_and(Format::is_120) && !fit.is_empty() {
-        return Err(Outcome::Declined(NoFrame::FormatMismatch));
+        // A periodic band by itself can be part of the picture, especially in the crosswise read.
+        let at_edge = fit.iter().any(|b| lo.is_some_and(|e| hole_at_edge(b, e, true)) || hi.is_some_and(|e| hole_at_edge(b, e, false)));
+        return Err(if at_edge || pair().is_some() { Outcome::HolesContradictFormat } else { Outcome::Declined(NoFrame::FormatMismatch) });
     }
     if let Some(w) = width {
         let is_120 = fit.is_empty() && !hint.is_some_and(|f| !f.is_120());
@@ -565,17 +582,7 @@ fn decide(lo: Option<Step>, hi: Option<Step>, bands: &[HoleBand], hint: Option<F
         });
     }
     // one edge or none: the scale comes from the holes
-    let pair = fit.iter().enumerate().find_map(|(i, a)| {
-        fit.iter()
-            .skip(i + 1)
-            .find(|b| {
-                let (pa, pb) = (a.pitch, b.pitch);
-                let d = (a.centre - b.centre).abs();
-                (pa / pb - 1.0).abs() < 0.08 && (d / ((pa + pb) / 2.0) / ((WIDTH_35 - 2.0 * HOLE_ROW) / HOLE_PITCH) - 1.0).abs() < 0.07
-            })
-            .map(|b| (*a, *b))
-    });
-    if let Some((a, b)) = pair {
+    if let Some((a, b)) = pair() {
         let s = (a.pitch + b.pitch) / 2.0 / HOLE_PITCH;
         return Ok(Layout { s, centres: vec![(a.centre + b.centre) / 2.0], is_120: false, trust: 0.9, guess: false, stated: false });
     }
@@ -1139,6 +1146,7 @@ fn read_plane(p: &Plane, base: [f32; 3], hint: Option<Format>) -> Outcome {
 }
 
 /// Reads the frame from the geometry of a scan reduced to `cells`, with the film base `base`.
+/// Fitting holes in either orientation rule out a requested 120 format.
 pub(crate) fn locate(cells: &Cells, base: [f32; 3], hint: Option<Format>) -> Outcome {
     let mut best: Option<Found> = None;
     let mut declined: Option<NoFrame> = None;
@@ -1154,6 +1162,7 @@ pub(crate) fn locate(cells: &Cells, base: [f32; 3], hint: Option<Format>) -> Out
                     best = Some(f);
                 }
             }
+            Outcome::HolesContradictFormat => return Outcome::HolesContradictFormat,
             Outcome::Declined(e) => declined = Some(e),
             Outcome::NotFilm => {}
         }
@@ -1487,6 +1496,64 @@ mod tests {
         assert_eq!(find_frame(&px, w, h, None, 0.0, None, Method::Holder), Err(NoFrame::NoStructure));
     }
 
+    /// A square scan with a 38-pixel hole pitch and the film edges or holder visible.
+    const PITCH_SCAN_SIDE: usize = 320;
+
+    fn pitch_scan(window: std::ops::Range<usize>, hole_width: usize, picture: impl Fn(usize, usize) -> Option<[f32; 3]>) -> Vec<[f32; 3]> {
+        (0..PITCH_SCAN_SIDE * PITCH_SCAN_SIDE)
+            .map(|i| {
+                let (x, y) = (i % PITCH_SCAN_SIDE, i / PITCH_SCAN_SIDE);
+                if !window.contains(&y) {
+                    [0.004; 3]
+                } else if ((36..52).contains(&y) || (268..284).contains(&y)) && (x + 19) % 38 < hole_width {
+                    HOLE
+                } else {
+                    picture(x, y).unwrap_or(BASE)
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sprocket_pitch_keeps_a_faint_colored_edge_in_the_crop() {
+        let scan = pitch_scan(20..300, 22, |x, y| {
+            ((16..304).contains(&x) && (64..256).contains(&y)).then(|| if x < 64 { [0.56, 0.45, 0.2] } else { BASE.map(|b| b * 0.5) })
+        });
+        let n = PITCH_SCAN_SIDE;
+        let expected = [16.0, 64.0, 304.0, 256.0].map(|x| x / n as f32);
+        for method in [Method::Holder, Method::Auto] {
+            let found = find_frame(&scan, n, n, None, 0.0, None, method).expect("full frame");
+            assert!(miss(&found, expected) < 0.02, "{method:?}: {found:?}");
+            assert_eq!(found.format, Some(Format::Mm35));
+        }
+    }
+
+    #[test]
+    fn sprocket_pitch_from_narrow_holes_rules_out_a_120_format() {
+        let scan = pitch_scan(20..300, 8, |x, y| ((16..304).contains(&x) && (64..256).contains(&y)).then(|| BASE.map(|b| b * 0.5)));
+        let n = PITCH_SCAN_SIDE;
+        let vertical: Vec<_> = (0..n * n).map(|i| scan[(i % n) * n + i / n]).collect();
+        for pixels in [&scan, &vertical] {
+            for method in [Method::Holder, Method::Auto] {
+                assert_eq!(find_frame(pixels, n, n, None, 0.0, Some(Format::F69), method), Err(NoFrame::FormatMismatch), "{method:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn sprocket_pitch_can_leave_the_format_unknown_without_losing_the_crop() {
+        let scan = pitch_scan(36..284, 22, |x, y| ((40..280).contains(&x) && (80..240).contains(&y)).then(|| BASE.map(|b| b * 0.5)));
+        let n = PITCH_SCAN_SIDE;
+        let expected = [40.0, 80.0, 280.0, 240.0].map(|x| x / n as f32);
+        // The border's pitch contradicts an explicit 35 mm label for these edges too.
+        assert!(crate::border::locate(&scan, n, n, None, Some(Format::Mm35)).is_none());
+        for method in [Method::Holder, Method::Auto] {
+            let found = find_frame(&scan, n, n, None, 0.0, None, method).expect("a crop at the measured edges");
+            assert!(miss(&found, expected) < 0.02, "{method:?}: {found:?}");
+            assert_eq!(found.format, None);
+        }
+    }
+
     #[test]
     fn a_wrong_format_is_declined_and_a_right_one_is_found() {
         let s = Strip { angle: 2.0, ..Strip::mm35(36.0) };
@@ -1524,6 +1591,7 @@ mod tests {
                                     Outcome::Found(found) => format!("found {found:?}"),
                                     Outcome::NotFilm => "not film".into(),
                                     Outcome::Declined(e) => format!("declined: {e:?}"),
+                                    Outcome::HolesContradictFormat => "holes contradict the format".into(),
                                 }
                             );
                         }
