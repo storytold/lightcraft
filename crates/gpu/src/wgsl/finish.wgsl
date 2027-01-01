@@ -1,8 +1,8 @@
 // The per-pixel stage: a straight port of `lightcraft_pipeline::finish` (keep in step with it).
 // Bindings: img (rgb, pre-exposure), log_l, base, clar, tex, dark (legacy dark plane or V30's
 // interleaved haze coefficients), masks (NMASK planes, then chromaticity when HAS_CHROMA), aux
-// (tone LUT | chroma curve | sRGB LUT | curve LUTs | mask terms | mask Point Color | light operators |
-// profile tables | haze compensation | grain tables), out
+// (tone LUT | chroma curve | sRGB LUT | curve LUTs | mask terms | mask Point Color | mask grade table |
+// light operators | profile tables | haze compensation | grain tables), out
 // (packed RGBA8 or three words per pixel for a deep render, see `F_DEEP`).
 
 // `lightcraft_pipeline::finish::PAINT_LEVEL`: where a painted corner settles, as a fraction of white.

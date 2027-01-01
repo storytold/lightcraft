@@ -155,6 +155,50 @@ fn a_header_eye_toggles_that_masks_section_in_one_undo_step() {
 }
 
 #[test]
+fn a_keyboard_user_can_bypass_mask_grading_without_hovering() {
+    use egui::accesskit::Toggled;
+
+    let mut h = mask_panel();
+    h.view.ctx.enable_accesskit();
+    exec(&mut h, "mask.grading.set", json!({"values": {"grading.midtones.hue": 30, "grading.midtones.sat": 50}}));
+    let grade = mask(&h).grading;
+    h.events.push(egui::Event::PointerGone);
+    h.step();
+    let eye = h.app.widget_hits.iter().find(|(name, _)| *name == "sectionEye:maskGrading").map(|(_, hit)| hit.id).expect("grading bypass");
+    let key = |h: &mut Headless, key| {
+        assert_eq!(h.request("ui.key", json!({"key": key}), T)["ok"], true);
+        h.step();
+    };
+    let focused = |h: &Headless| craft::ui::runtime::focus::focused_rec(&h.view.ctx).map(|focus| focus.stop.id);
+    for _ in 0..200 {
+        if focused(&h) == Some(eye) {
+            break;
+        }
+        key(&mut h, "Tab");
+    }
+    assert_eq!(focused(&h), Some(eye));
+    let toggled = |h: &Headless| {
+        let tree = h.view.accesskit.as_ref().expect("accessibility tree");
+        let (_, node) = tree.nodes.iter().find(|(id, _)| *id == eye.accesskit_id()).expect("grading bypass node");
+        assert!(node.label().is_some_and(|label| label.starts_with(crate::i18n::tr("Color Grading"))));
+        node.toggled()
+    };
+    assert_eq!(toggled(&h), Some(Toggled::True));
+    let undo = h.app.session.undo.len();
+    key(&mut h, "Space");
+    assert!(!mask(&h).section_enabled("grading"));
+    assert_eq!(mask(&h).grading, grade);
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    assert_eq!(toggled(&h), Some(Toggled::False));
+    assert!(!h.app.ui.mask_group_open("maskGrading"));
+    exec(&mut h, "edit.undo", json!({}));
+    h.step();
+    assert!(mask(&h).section_enabled("grading"));
+    assert_eq!(mask(&h).grading, grade);
+    assert_eq!(toggled(&h), Some(Toggled::True));
+}
+
+#[test]
 fn a_focused_mask_wheel_edits_its_grade_and_announces_its_value() {
     let mut h = mask_panel();
     h.view.ctx.enable_accesskit();

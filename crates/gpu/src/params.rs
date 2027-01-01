@@ -391,9 +391,9 @@ fn haze_fields(p: &mut Block, aux: &mut Vec<f32>, fp: &FinishParams, haze: Optio
 }
 
 /// The `finish` kernel's parameter block and auxiliary table (tone LUT | chroma curve | sRGB LUT | curve LUTs |
-/// mask terms | mask Point Color | light operator tables | ProRAW tone tables | LUT profile | haze compensation) for
-/// `fp` with `masks` (their local adjustments' terms) and `mask_ids` (in the same order). The crystal
-/// grain's tables go after `aux` in the kernel's buffer ([`crate::render`] copies them there).
+/// mask terms | mask Point Color | mask grade table | light operator tables | ProRAW tone tables | LUT profile |
+/// haze compensation) for `fp` with `masks` (their local adjustments' terms) and `mask_ids` (in the same order).
+/// The crystal grain's tables go after `aux` in the kernel's buffer ([`crate::render`] copies them there).
 ///
 /// A curve whose length is not [`CURVE_N`] fails the render ([`FailKind::Fatal`]) and returns an
 /// empty parameter block with a truncated aux table, which the caller discards (CPU fallback).

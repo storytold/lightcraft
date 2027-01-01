@@ -63,11 +63,12 @@ pub(super) fn groups(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: PhotoId,
 }
 
 /// A group's header: it folds the group (kept in `mask_open_groups`) and has the mask's eye for its engine `section`
-/// (`mask.sectionEnabled`, one undo step; a section that is off keeps its values). A folded group that is `changed` says
-/// so. Returns whether the group is open.
+/// (`mask.sectionEnabled`, one undo step; a section that is off keeps its values). The grading eye is reachable by
+/// Tab even with the pointer away. A folded group that is `changed` says so. Returns whether the group is open.
 fn group_header(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &Mask, (id, title, section): (&str, &str, &str), changed: bool) -> bool {
     let open = app.ui.mask_group_open(id);
-    let (head, toggled) = crate::widgets::section_header(ui, id, title, open, Some(m.section_enabled(section)), false);
+    let eye_label = (id == GRADING_GROUP).then(|| format!("{} ({})", crate::i18n::tr(title), crate::i18n::tr("Show / hide")));
+    let (head, toggled) = crate::widgets::section_header_with_eye_label(ui, id, title, open, Some(m.section_enabled(section)), false, eye_label);
     if !open && changed {
         changed_mark(ui, head.rect, id);
     }
