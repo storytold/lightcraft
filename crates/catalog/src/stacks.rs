@@ -340,11 +340,13 @@ impl Catalog {
         // a copy of a photo in a stacked bracket is no frame of another one
         let stacked = self.files_of(&sets);
         timed.retain(|x| !self.is_copy(x.2) || self.file_of(x.2).is_none_or(|path| !stacked.contains(path)));
-        // nor is the JPEG beside a raw that is a frame already or may become one, or the raw of a JPEG in a stack merged as
-        // its JPEGs (a raw of another one isn't here)
+        // nor is the JPEG beside a raw that is a frame already or may become one
         let raws = self.raw_shots(sets.iter().flatten().chain(timed.iter().map(|x| &x.2)));
-        let of_stacked: HashSet<PhotoId> = sets.iter().flatten().filter_map(|id| self.raw_beside(*id, &raws)).collect();
-        timed.retain(|x| self.raw_beside(x.2, &raws).is_none() && !of_stacked.contains(&x.2));
+        timed.retain(|x| self.raw_beside(x.2, &raws).is_none());
+        // nor is a raw, or a copy of it, of a JPEG in a stack merged as its JPEGs (a raw of another one isn't here)
+        let shot = |id: PhotoId| self.file_of(id).and_then(shot_of);
+        let as_images: HashSet<_> = sets.iter().flatten().filter(|id| !self.is_raw(**id)).filter_map(|id| shot(*id)).collect();
+        timed.retain(|x| !self.is_raw(x.2) || shot(x.2).is_none_or(|of| !as_images.contains(&of)));
         sets.extend(self.loose_sets(timed));
         sets
     }
@@ -994,6 +996,9 @@ mod tests {
         c.apply(Op::RemoveStack { id: two }).unwrap();
         let without_the_last_raw = [&jpegs[..], &raws[..2]].concat();
         assert_eq!(c.bracket_sets(&without_the_last_raw), vec![jpegs.clone()], "one of the stacked JPEGs has no raw here");
+        let copies: Vec<_> = (0..2).map(|i| frame(&mut c, &format!("DSC_{i}.NEF"), "10:00:00", isos[i], Some(raws[i]))).collect();
+        let with_copies = [without_the_last_raw, copies].concat();
+        assert_eq!(c.bracket_sets(&with_copies), vec![jpegs.clone()], "nor do copies of the raws make a bracket of them");
         c.apply(Op::RemoveStack { id: of_jpegs }).unwrap();
         let tiff = frame(&mut c, "DSC_0.tif", "10:00:00", isos[0], None);
         let of_one_shot = c.alloc_stack_id();
