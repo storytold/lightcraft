@@ -46,8 +46,8 @@ pub struct ImportJob {
     pub(crate) stem_rivals: crate::sidecar::StemRivals,
     /// path → (photo, a Local browse record?)
     pub(super) by_path: HashMap<String, (PhotoId, bool, Option<String>)>,
-    /// lowercased file name → the paths of the library's photos of that name, to know one again under another path
-    by_name: HashMap<String, Vec<String>>,
+    /// lowercased file name → the library's photos of that name and their paths, to know one again under another path
+    by_name: HashMap<String, (Vec<String>, Vec<PhotoId>)>,
     /// path → the recorded size and format of a browsed (Local) file
     local_files: HashMap<String, (u64, String)>,
     /// content hash → the photo that has it (`None`: a file earlier in this import)
@@ -1332,7 +1332,9 @@ impl ImportJob {
                         && !p.deleted
                         && let Some(name) = lower_file_name(path)
                     {
-                        self.by_name.entry(name).or_default().push(path.clone());
+                        let (paths, ids) = self.by_name.entry(name).or_default();
+                        paths.push(path.clone());
+                        ids.push(p.id);
                     }
                 }
                 if p.local {
@@ -1456,7 +1458,7 @@ impl ImportJob {
                     self.done.fetch_add(1, Relaxed);
                 }
                 // the content match misses a file whose stored hash is out of date
-                None => match (!local).then(|| self.same_library_file(&f)).flatten() {
+                None => match (!local && !self.opts.read_duplicates).then(|| self.same_library_file(&f)).flatten() {
                     Some(id) => {
                         out.items.push(PreparedItem::Duplicate {
                             path: f,
@@ -1479,8 +1481,10 @@ impl ImportJob {
     // shortcut: only photos of the same file name are looked at, so a renamed hard link or another mount (another
     // device number) is still added; widen when someone needs it, at a stat per library file.
     fn same_library_file(&self, path: &str) -> Option<PhotoId> {
-        let same = same_file_among(path, self.by_name.get(&lower_file_name(path)?)?)?;
-        self.by_path.get(same).map(|(id, _, _)| *id)
+        // (not through `by_path`: a deleted photo of the same path can hold its entry there)
+        let (paths, ids) = self.by_name.get(&lower_file_name(path)?)?;
+        let same = same_file_among(path, paths)?;
+        ids.get(paths.iter().position(|p| p == same)?).copied()
     }
 
     /// A browsed file this import brings into the library (its size unchanged): a duplicate of a library photo with
