@@ -273,9 +273,12 @@ fn capture_spot_stroke(
     if app.drawing_offscreen {
         return None;
     }
-    let (focused, down, released, pressed, any_released) =
-        ui.input(|i| (i.focused, i.pointer.primary_down(), i.pointer.primary_released(), i.pointer.primary_pressed(), i.pointer.any_released()));
-    if !focused || resp.long_touched() {
+    let (focus_lost, down, released, pressed, any_released) = ui.input(|i| {
+        // Control-server gestures can arrive while the window is already unfocused.
+        let focus_lost = i.events.iter().any(|e| matches!(e, Event::WindowFocused(false)));
+        (focus_lost, i.pointer.primary_down(), i.pointer.primary_released(), i.pointer.primary_pressed(), i.pointer.any_released())
+    });
+    if focus_lost || resp.long_touched() {
         app.cancel_spot_stroke();
         return None;
     }

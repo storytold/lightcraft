@@ -1594,7 +1594,9 @@ impl LightcraftApp {
             panels::edit::wheel_pointer_frame_end(self, ctx);
             // The loupe may have been hidden or skipped when the primary button was released.
             self.cancel_stale_spot_stroke();
-            if matches!(self.gesture, Some(panels::detail::Gesture::Spot { .. })) && ctx.input(|i| !i.focused || !i.pointer.primary_down()) {
+            if matches!(self.gesture, Some(panels::detail::Gesture::Spot { .. }))
+                && ctx.input(|i| !i.pointer.primary_down() || i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))))
+            {
                 self.cancel_spot_stroke();
             }
         }

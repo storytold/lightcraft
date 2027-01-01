@@ -90,6 +90,49 @@ fn primary(pos: egui::Pos2, pressed: bool) -> egui::Event {
 }
 
 #[test]
+fn a_control_stroke_and_click_work_in_an_unfocused_window() {
+    let mut h = remove_tool();
+    h.window_focused = false;
+    let r = h.request(
+        "ui.pointer",
+        json!({"events": [{"kind": "down", "x": 0.3, "y": 0.4}, {"kind": "drag", "x": 0.5, "y": 0.4}, {"kind": "up", "x": 0.6, "y": 0.4}]}),
+        T,
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(!h.view.ctx.input(|i| i.focused), "the gesture ran with unfocused input");
+    let s = spots(&h);
+    assert_eq!(s.len(), 1, "the stroke was placed");
+    let p = &s[0].points;
+    assert!(p.len() > 2, "the stroke was interpolated");
+    assert!((p[0].x - 0.3).abs() < 0.01 && (p[p.len() - 1].x - 0.6).abs() < 0.01, "the stroke spans the gesture");
+
+    h.app.run("spot.select", json!({"index": null})).expect("deselect the spot");
+    let pos = h.app.image_rect.expect("photo drawn").lerp_inside(egui::vec2(0.3, 0.4));
+    let r = h.request("ui.click", json!({"x": pos.x, "y": pos.y}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(h.app.session.active_spot, Some(0), "the click selects the painted spot");
+    assert_eq!(spots(&h), s, "selecting the spot leaves the edits alone");
+}
+
+#[test]
+fn a_focus_loss_event_discards_the_held_stroke_even_if_its_release_arrives() {
+    let mut h = remove_tool();
+    pointer(&mut h, "down", 0.3, 0.4);
+    pointer(&mut h, "drag", 0.5, 0.4);
+    let end = h.app.image_rect.expect("photo drawn").lerp_inside(egui::vec2(0.6, 0.4));
+    h.window_focused = false;
+    h.events.extend([egui::Event::WindowFocused(false), primary(end, false)]);
+    h.step();
+    assert!(spots(&h).is_empty(), "focus loss discards the stroke before its release");
+
+    pointer(&mut h, "down", 0.7, 0.6);
+    pointer(&mut h, "up", 0.7, 0.6);
+    let s = spots(&h);
+    assert_eq!(s.len(), 1, "the next gesture paints while the window is unfocused");
+    assert_eq!(s[0].points.len(), 1, "the click starts a fresh spot");
+}
+
+#[test]
 fn a_flick_with_its_first_move_on_the_release_pass_draws_a_stroke() {
     let mut h = remove_tool();
     for tool in ["remove", "heal", "clone", "fill"] {
