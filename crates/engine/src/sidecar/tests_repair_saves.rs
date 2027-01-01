@@ -321,15 +321,24 @@ fn a_repair_keeps_the_read_and_the_saved_sidecar_apart() {
 /// The same for a sidecar that only Find Missing Photos knows to be the one that was read, when the repair brings it to the
 /// photo under another ending, as `Trip.xmp` would be `Trip.dng`'s. Also when it is copied there, because `a.png` keeps
 /// `a.xmp`, by the repair or by the rename itself; not when another file is in its place by then (review of #6787).
+/// Reading and moving aside the full-name packet still leaves the search's observation of the stem packet intact.
 #[test]
 fn a_move_brings_along_what_the_search_saw_of_a_packet() {
-    for (sibling, stuck, replaced) in [(false, true, false), (true, true, false), (true, false, false), (true, false, true)] {
-        a_found_packet_moves(sibling, stuck, replaced);
+    for (sibling, stuck, replaced, read_other) in [
+        (false, true, false, false),
+        (true, true, false, false),
+        (true, false, false, false),
+        (true, false, true, false),
+        (true, true, false, true),
+        (true, false, false, true),
+        (true, false, true, true),
+    ] {
+        a_found_packet_moves(sibling, stuck, replaced, read_other);
     }
 }
 
-fn a_found_packet_moves(sibling: bool, stuck: bool, replaced: bool) {
-    let case = format!("sibling {sibling}, stuck {stuck}, replaced {replaced}");
+fn a_found_packet_moves(sibling: bool, stuck: bool, replaced: bool, read_other: bool) {
+    let case = format!("sibling {sibling}, stuck {stuck}, replaced {replaced}, read other {read_other}");
     let root = crate::tests_xmp::temp_dir("move-keeps-found");
     let (a, b) = (root.join("a.jpg"), root.join("Trip.jpg"));
     let sidecar = a.with_extension("xmp");
@@ -347,6 +356,15 @@ fn a_found_packet_moves(sibling: bool, stuck: bool, replaced: bool) {
     let seen = crate::sidecar::sidecar_content(&sidecar);
     s.apply_system(Op::SetSidecarReadProfile { id, profile: Some("lc.color".into()) }).unwrap();
     s.found_sidecars.lock().unwrap().insert(id, vec![crate::sidecar::FoundSidecar { endings: vec![ending], saved: false, seen }]);
+    if read_other {
+        let full = root.join("a.jpg.xmp");
+        std::fs::write(&full, lightcraft_meta::write_xmp(&titled, None)).unwrap();
+        s.execute("library.xmpPreferences", &json!({"naming": "full"})).unwrap();
+        let read = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+        assert_eq!(read["read"], json!([{"id": id.0, "from": full}]));
+        std::fs::rename(&full, root.join("moved-aside.xmp")).unwrap();
+        s.execute("library.xmpPreferences", &json!({"naming": "stem"})).unwrap();
+    }
     if replaced {
         let other = lightcraft_meta::Metadata { title: Some("Never read".into()), ..Default::default() };
         std::fs::write(&sidecar, lightcraft_meta::write_xmp(&other, None)).unwrap();

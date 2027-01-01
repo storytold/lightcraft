@@ -376,16 +376,13 @@ impl Session {
         for photo in self.catalog.photos() {
             let Source::File { path: from } = &photo.source else { continue };
             let Some(&destination) = to.get(from.as_str()) else { continue };
-            let mut packets = match crate::sidecar::sidecar_read(photo) {
-                Some((_, Some(ending))) => vec![(KnownBy::Read, ending)],
-                Some((_, None)) => {
-                    let endings = found.get(&photo.id).into_iter().flatten().flat_map(|found| &found.endings);
-                    endings.map(|ending| (KnownBy::Found, ending.clone())).collect()
-                }
-                None => continue,
-            };
+            let read = crate::sidecar::sidecar_read(photo).and_then(|(_, ending)| ending);
+            let mut packets: Vec<_> = read.into_iter().map(|ending| (KnownBy::Read, ending)).collect();
             packets.extend(crate::sidecar::sidecar_read_before(photo).map(|ending| (KnownBy::Before, ending)));
             packets.extend(crate::sidecar::sidecar_saved(photo).map(|ending| (KnownBy::Saved, ending)));
+            // A search can still know the other packet after a read or save records this one.
+            let observed = found.get(&photo.id).into_iter().flatten().flat_map(|found| &found.endings);
+            packets.extend(observed.map(|ending| (KnownBy::Found, ending.clone())));
             for (known, ending) in packets {
                 let Some(beside) = ending.beside(from) else { continue };
                 let source = super::moves::sidecar_move_source(&*listed, from, beside);
