@@ -114,7 +114,7 @@ pub(crate) fn needs_measuring(d: &DevelopSettings) -> bool {
 }
 
 /// Why a new photo has no measurement after [`store`].
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Unmeasured {
     /// Its settings convert it and have none.
     pub(crate) settings: Option<String>,

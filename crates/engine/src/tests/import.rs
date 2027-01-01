@@ -10665,6 +10665,42 @@ fn a_catalog_copy_is_measured_when_its_master_states_a_measurement() {
     }
 }
 
+/// A failed settings scan and a failed import-look scan can fail for different reasons. An untouched copy uses the look.
+#[test]
+fn a_catalog_copy_reports_its_own_scan_failure() {
+    let mut settings = lightcraft_develop::DevelopSettings::default();
+    settings.negative.enabled = true;
+    settings.crop.geometry.rect.x1 = 0.001;
+    let settings = serde_json::to_string(&settings).unwrap();
+    let xmp = lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata::default(), &[("settings", &settings)]);
+    for duplicate in [false, true] {
+        let dir = temp_dir(&format!("negative-catalog-copy-reason-{duplicate}"));
+        std::fs::create_dir_all(dir.join("Photos")).unwrap();
+        let file = dir.join("Photos/one.png");
+        write_flat_png(&file);
+        let mut s = Session::new().with_fs();
+        if duplicate {
+            let other = dir.join("first.png");
+            std::fs::copy(&file, &other).unwrap();
+            s.execute("library.import", &json!({"paths": [other.to_string_lossy()]})).unwrap();
+        }
+        std::fs::write(file.with_extension("xmp"), &xmp).unwrap();
+        s.presets.push(converting_preset("user.2.convert", json!({})));
+        s.import_defaults.other_preset = Some("user.2.convert".into());
+
+        let catalog = catalog_of_one_file(&dir, "one.png", true);
+        let report = s.execute("library.importLightroom", &json!({"path": catalog.to_string_lossy()})).unwrap();
+        let listed = report["notMeasured"].as_array().unwrap();
+        assert_eq!(listed.len(), 2, "{report}");
+        for (row, expected) in [("1", "crop is too small"), ("2", "no tonal range")] {
+            let id = &report["mapping"][row];
+            let entry = listed.iter().find(|entry| &entry["id"] == id).unwrap_or_else(|| panic!("{report}"));
+            let reason = entry["reason"].as_str().unwrap();
+            assert!(reason.contains(expected), "duplicate {duplicate}, row {row}: {report}");
+        }
+    }
+}
+
 /// A file that becomes a content duplicate only after it was prepared (another path's photo with its bytes arrives
 /// before the commit) keeps the measurement of the scan read for it.
 #[test]
