@@ -42,11 +42,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     s.hidden.extend(&ids);
                     s.visible_key = None;
                     if s.selection.active.is_some_and(|id| ids.contains(&id)) {
+                        // (also where the drag's preview had taken the photo out of the view already)
                         select_after_deletion(s, &before);
-                        if s.active().is_none() {
-                            // the drag's preview had taken the photo out of the view already: it has no place to go on from
-                            s.keep_active_in_view();
-                        }
                     } else {
                         // (the active photo stays, also one that was opened from outside the view)
                         s.selection.ids.retain(|id| !ids.contains(id));
@@ -261,8 +258,8 @@ mod tests {
         assert_eq!(versions(&s), none + 1);
     }
 
-    /// A drag that is under way ends first, as its own step. When its edit already took the photo out of the view, a
-    /// photo the view shows is active all the same.
+    /// A drag that is under way ends first, as its own step. When its edit already took the photo out of the view, the
+    /// one beside its place is active all the same.
     #[test]
     fn hiding_in_a_drag_that_left_the_view_leaves_a_photo_active() {
         let mut s = session();
@@ -272,7 +269,7 @@ mod tests {
         s.execute("develop.beginInteraction", &json!({"label": "Exposure"})).unwrap();
         s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.5})).unwrap();
         s.execute("photo.hide", &json!({})).unwrap();
-        assert_eq!((shown(&mut s), s.active()), (vec![1, 2, 4, 5], Some(PhotoId(1))));
+        assert_eq!((shown(&mut s), s.active()), (vec![1, 2, 4, 5], Some(PhotoId(4))));
         s.execute("edit.undo", &json!({})).unwrap();
         assert!(!s.catalog.photo(PhotoId(3)).unwrap().is_edited(), "the drag is a step of its own");
     }

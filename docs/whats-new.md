@@ -400,6 +400,15 @@
   Vibrance they had. This is rendering process 41: photos you already edited keep their look until you choose Photo ▸
   Update to Current Process. See [Vibrance on a raw](vibrance-stage.md).
 
+### Your place is kept when a filter, stack or source changes
+- When a filter or another source hides the active photo, the photo next to it becomes active, not the first one.
+  With several photos selected, it is the next of those still shown, else the one before. Clear the filter or go
+  back, and the photo you were on is selected again, unless you selected something else in the meantime
+  (issue #4837).
+- Applying or clearing a filter, switching Include subfolders, and expanding or collapsing stacks no longer leave
+  the active photo off screen if it was on screen. (Photos of a folder not read before still arrive a few at a time
+  and don't scroll the view.) Left, Right and Delete also go on from where a hidden photo was.
+
 ### Local Moiré and Noise keep the colour of dark areas (process 37)
 - In a mask, Moiré and positive Noise smooth colour without tinting noisy shadows: very dark, noisy areas used to
   drift towards a colour cast, mostly purple or blue (#2866). This is rendering process 37: photos you already

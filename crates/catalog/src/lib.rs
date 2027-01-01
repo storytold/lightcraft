@@ -569,6 +569,8 @@ struct Changes {
     /// The latest revision made by an op that changed more than photos of its own (an album, a stack…): what it
     /// changed for which photos is not known.
     broad: u64,
+    /// How many ops changed a stack ([`Catalog::stack_changes`]).
+    stacks: u64,
     /// The latest revision made by an op that changed the keyword list ([`Aspects::KEYWORD_LIST`]).
     keyword_list: u64,
     /// Changes up to this revision are no longer all in `touched`.
@@ -1067,6 +1069,12 @@ impl Catalog {
         }
     }
 
+    /// Moves on whenever an op makes, changes or removes a stack (expanding one included), so that a view can tell
+    /// its cells were rearranged. Not saved.
+    pub fn stack_changes(&self) -> u64 {
+        self.changes.stacks
+    }
+
     /// What of its photos the ops since `revision` changed, taken together ([`Aspects::NONE`] when there were
     /// none). `None` when that is not known ([`Catalog::touched_since`]). A tally of the library that reads only
     /// other things of a photo is still right.
@@ -1134,9 +1142,11 @@ impl Catalog {
     pub fn apply(&mut self, op: Op) -> Result<Op> {
         if self.changes.seen != self.revision {
             // the revision was set from outside: what is remembered is of another past
-            self.changes = Changes { loaded: self.revision, seen: self.revision, ..Default::default() };
+            // (the stack count goes on: a view compares it with the one it drew last)
+            self.changes = Changes { loaded: self.revision, seen: self.revision, stacks: self.changes.stacks, ..Default::default() };
         }
         let broad = self.changes.broad;
+        let stacks = self.changes.stacks;
         let keyword_list = self.changes.keyword_list;
         let before = self.revision;
         let inv = match self.apply_inner(op) {
@@ -1152,6 +1162,7 @@ impl Catalog {
                         self.changes.touched.pop_back();
                     }
                     self.changes.broad = broad;
+                    self.changes.stacks = stacks;
                     self.changes.keyword_list = keyword_list;
                     return Err(cause);
                 }
@@ -1291,12 +1302,13 @@ impl Catalog {
             | Op::SetAlbumPhotoOrder { .. }
             | Op::SetAlbumCover { .. }
             | Op::SetAlbumRules { .. }
-            | Op::AddStack { .. }
-            | Op::RemoveStack { .. }
-            | Op::SetStack { .. }
             | Op::SetLabelName { .. }
             | Op::SetBrowsed { .. }
             | Op::SetFolderRecord { .. } => self.changes.broad = self.revision.saturating_add(1),
+            Op::AddStack { .. } | Op::RemoveStack { .. } | Op::SetStack { .. } => {
+                self.changes.broad = self.revision.saturating_add(1);
+                self.changes.stacks = self.changes.stacks.saturating_add(1);
+            }
             // A change to synonyms also affects searches, checked below.
             Op::SetKeyword { .. } => self.changes.keyword_list = self.revision.saturating_add(1),
         }

@@ -46,13 +46,14 @@ fn browse(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // looking at a folder never brings its deleted photos back (importing the files does)
     let opts = ImportOptions { mode: ImportMode::Add, local: true, on_deleted: crate::import::OnDeleted::Skip, ..Default::default() };
+    let before = s.view_listing();
     let report = import_with(s, &listing.files, &opts)?;
     let forgotten =
         if listing.truncated || listing.unreadable > 0 || listing.inaccessible > 0 { 0 } else { forget_gone(s, &dir_s, subfolders, &listing.files) };
     stamp_browsed(s, &dir_s, &listing.files);
     s.browse = Some(Browse { path: dir_s.clone(), subfolders });
     s.source = LibrarySource::Folder;
-    s.keep_active_in_view();
+    s.follow_view_change(&before);
     let shown = s.visible().len();
     let mut result = json!({
         "path": dir_s,

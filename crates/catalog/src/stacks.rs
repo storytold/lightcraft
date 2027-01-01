@@ -565,6 +565,24 @@ mod tests {
         assert_eq!(groups[0][0], by_name[0], "the first file is the stack's cover");
     }
 
+    /// A view takes a move of [`Catalog::stack_changes`] to mean its cells were rearranged (#4837).
+    #[test]
+    fn the_stack_change_count_moves_only_with_a_stack_that_changed() {
+        let (mut c, ids) = cat(2, &[]);
+        let id = StackId(1);
+        c.apply(Op::AddStack { stack: Stack { id, photos: ids.clone(), collapsed: true } }).unwrap();
+        let made = c.stack_changes();
+        // a failed op, and a batch rolled back after one, change no stack
+        let gone = Op::RemoveStack { id: StackId(99) };
+        assert!(c.apply(gone.clone()).is_err());
+        assert!(c.apply(Op::Batch { ops: vec![Op::RemoveStack { id }, gone] }).is_err());
+        assert_eq!(c.stack_changes(), made);
+        // a loaded library's revision is set from outside: the next change still tells itself apart
+        c.revision += 1 << 32;
+        c.apply(Op::SetStack { id, photos: ids, collapsed: false }).unwrap();
+        assert_ne!(c.stack_changes(), made);
+    }
+
     #[test]
     fn iso_seconds_parses() {
         assert_eq!(iso_seconds("1970-01-01T00:00:00"), Some(0));

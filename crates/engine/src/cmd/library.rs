@@ -15,7 +15,7 @@ mod specs;
 
 pub(crate) use filters::covers_other_disks;
 pub use import::{ImportRequest, import_batch_done, import_finished, import_params, list_auto_import_folder};
-pub(crate) use selection::select_after_deletion;
+pub(crate) use selection::{Displaced, select_after_deletion};
 pub use specs::{recently_deleted_files, specs};
 
 #[cfg(test)]
@@ -29,6 +29,10 @@ mod flag_cycle_tests;
 #[cfg(test)]
 #[path = "library/tests_rated_out.rs"]
 mod rated_out_tests;
+
+#[cfg(test)]
+#[path = "library/tests_keep_place.rs"]
+mod keep_place_tests;
 
 #[cfg(test)]
 #[path = "library/tests_clear_label.rs"]

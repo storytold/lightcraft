@@ -174,10 +174,12 @@ pub fn apply(s: &mut Session, search: &Search) -> Result<Value> {
     }
     hits.sort_by(|a, b| b.1.total_cmp(&a.1));
     if search.filter {
-        s.shelved_filter = None;
-        s.filter.only = hits.iter().map(|h| h.0).collect();
-        // an empty `only` means "no constraint": no hits is its own state that shows no photos
-        s.filter.only_none = s.filter.only.is_empty();
+        s.change_filter(|s| {
+            s.shelved_filter = None;
+            s.filter.only = hits.iter().map(|h| h.0).collect();
+            // an empty `only` means "no constraint": no hits is its own state that shows no photos
+            s.filter.only_none = s.filter.only.is_empty();
+        });
     }
     Ok(json!({"photos": hits.iter().map(|(i, v)| json!({"id": i.0, "similarity": (v * 1000.0).round() / 1000.0})).collect::<Vec<_>>()}))
 }

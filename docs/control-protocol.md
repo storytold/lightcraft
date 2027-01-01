@@ -558,6 +558,16 @@ use control ids and ranges from `develop.controls` rather than translated labels
 | Change photo | `library.select {ids: [photoId]}` / `library.next {}` / `library.previous {}` | Changes the active photo; next/previous follow the current view's order |
 | Undo / redo | `edit.undo {}` / `edit.redo {}` | Restore settings; poll again for feedback. A redo of Convert to DNG that must read the DNG again first (always on Windows, elsewhere when the file changed) is answered when the redo is done, with its `{redone}`, or with the error that refused it: the DNG changed, the redo step changed during the check, another library was opened during the check (nothing is redone), or the check failed unexpectedly. A check that takes longer than the 60 s reply limit is answered `timeout` although the redo may still be applied afterwards, so read the state again before repeating it; the window's own Redo answers `{pending: true, checkingDng: true}` and toasts a refusal, another library opened during the check included. The window also toasts a refusal whose control request already stopped waiting |
 
+A change of the source or filter (`library.source`, `library.browse`, `library.filter`, `library.clearFilter`, …)
+that hides the active photo makes the next photo still shown active, else the one before it, or nothing when the
+view is empty. With several photos selected, the same rule picks among the selected ones still shown, and the hidden
+ones are set aside. A collapsed stack stands in for its own photos. The source or filter change that lists the
+active photo again selects it again, with those set aside that it lists; the others follow with a later change that
+lists them. While the active photo stays hidden, the ones set aside stay so (after a view that showed nothing, the
+next one selects those it shows). Nothing is given back once a selection command (`library.select`, `library.next`,
+…) ran or another command changed the selection. A photo only outside the Map view's location filter is not hidden
+by such a change and stays active. Read `library.state` after the change.
+
 With Auto Sync enabled, `develop.set` and `develop.adjust` can also change the other selected photos.
 Only changed settings propagate; spot removal, red eye and the rendering process stay per photo.
 During an interaction, propagation occurs when it ends. Re-read affected photos after the edit.

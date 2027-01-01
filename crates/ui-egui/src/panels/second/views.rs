@@ -18,21 +18,43 @@ pub(super) fn grid(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let width = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(1.0);
     let columns = ((width / app.ui.thumb_size.max(1.0)).floor() as usize).clamp(1, ids.len());
     let edge = (width / columns as f32).min(app.ui.thumb_size * 1.5);
-    let scroll = egui::ScrollArea::vertical().id_salt("second-grid").auto_shrink([false, false]);
+    let mut scroll = egui::ScrollArea::vertical().id_salt("second-grid").auto_shrink([false, false]);
     let active = app.session.active();
     let follow = thumbnails::follow_active(ui.ctx(), egui::Id::unique("second-grid-follow"), thumbnails::Seen::strip(app));
-    // this grid has no date headers, so a new order only brings the active photo into view
-    let scroll_to = active.filter(|_| follow != thumbnails::Follow::Stay).and_then(|id| app.session.visible_position(generation, &ids, id));
-    scroll.show(ui, |ui| {
+    // this grid has no date headers, so a new order only brings the active photo into view; a filter or stack
+    // change does while it was on screen
+    let position = active.and_then(|id| app.session.visible_position(generation, &ids, id));
+    let seen_key = egui::Id::unique("second-grid-active-seen");
+    let was_in_view = thumbnails::was_in_view(ui.ctx(), seen_key);
+    let keep = follow.jumps(was_in_view);
+    let follow = follow.scrolls(was_in_view);
+    let offset_key = egui::Id::unique("second-grid-offset");
+    if keep && let Some(index) = position {
+        // set outright, as in the filmstrip, and only as far as needed from where the grid was
+        let (pitch, height) = (edge + ui.spacing().item_spacing.y, ui.available_height());
+        let top = (index / columns) as f32 * pitch;
+        let was = ui.ctx().data(|d| d.get_temp::<f32>(offset_key)).unwrap_or(0.0);
+        let total = (ids.len().div_ceil(columns) - 1) as f32 * pitch + edge;
+        scroll = scroll.vertical_scroll_offset(was.max(top + edge - height).min(top).min(total - height).max(0.0));
+    }
+    scroll.show_viewport(ui, |ui, viewport| {
+        ui.ctx().data_mut(|d| d.insert_temp(offset_key, viewport.top()));
         let rows = ids.len().div_ceil(columns);
         let pitch = edge + ui.spacing().item_spacing.y;
         let height = (rows - 1) as f32 * pitch + edge;
         let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), egui::Sense::hover());
         let step = (area.width() / columns as f32).min(edge);
         // as in the main grid: only as far as needed, so a clicked photo stays under the pointer
-        if let Some(index) = scroll_to {
-            let at = area.min + vec2((index % columns) as f32 * step, (index / columns) as f32 * pitch);
-            ui.scroll_to_rect(Rect::from_min_size(at, vec2(step, edge)), None);
+        if let Some(index) = position {
+            let at = Rect::from_min_size(area.min + vec2((index % columns) as f32 * step, (index / columns) as f32 * pitch), vec2(step, edge));
+            let scrolls = follow && !keep && !ui.clip_rect().contains_rect(at);
+            if scrolls {
+                ui.scroll_to_rect(at, None);
+            }
+            thumbnails::note_in_view(ui.ctx(), seen_key, scrolls, keep, ui.clip_rect().intersects(at));
+        } else {
+            // as in the filmstrip: a photo hidden from the grid is no longer on screen
+            thumbnails::note_hidden(ui.ctx(), seen_key);
         }
         let (first, end) = crate::widgets::visible_rows(area.top(), pitch, rows, ui.clip_rect().expand2(vec2(0.0, pitch)));
         for row in first..end {

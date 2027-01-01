@@ -2,9 +2,9 @@ use super::filters::{covers_other_disks, merge_rules, moved_loop_in, smart_loop_
 use super::gps::parse_gps;
 use super::import::{import_batch_done, import_finished, import_params, list_auto_import_folder, missing_date, organization};
 use super::selection::{
-    album_param, album_targets, album_targets_or_err, change_flag, change_rating, cull, custom_album, flip, for_targets, has_library,
+    album_param, album_targets, album_targets_or_err, arrow, change_flag, change_rating, cull, custom_album, flip, for_targets, has_library,
     in_custom_album, mark_deleted, mark_deleted_with, move_before, move_step, opt_album_param, order_ids, rotate, row_step, select_after_deletion,
-    select_by, set_custom_order, shown_order, step, strs,
+    select_by, set_custom_order, shown_order, strs,
 };
 use super::{
     Album, AlbumId, ColorLabel, CommandSpec, CopyrightStatus, Filter, Flag, GroupBy, LibrarySource, Op, PhotoId, Result, Selection, Session, Sort,
@@ -197,6 +197,7 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             |s, p| {
                 let kind = str_param(p, "kind").unwrap_or("all");
+                let before = s.view_listing();
                 s.source = match kind {
                     "all" => LibrarySource::All,
                     "recentlyAdded" => LibrarySource::RecentlyAdded,
@@ -235,7 +236,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     }
                     other => return Err(bad("library.source", format!("unknown source `{other}`"))),
                 };
-                s.keep_active_in_view();
+                s.follow_view_change(&before);
                 Ok(json!({"count": s.visible().len()}))
             }
         ),
@@ -287,8 +288,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 if p.get("album").is_some_and(|a| !a.is_null()) && f.album.is_some_and(|a| s.catalog.album(a).is_none()) {
                     return Err(bad("library.filter", "no such album"));
                 }
-                s.filter = f;
-                s.shelved_filter = None;
+                s.change_filter(|s| {
+                    s.filter = f;
+                    s.shelved_filter = None;
+                });
                 Ok(json!({"count": s.visible().len()}))
             }
         ),
@@ -434,8 +437,10 @@ pub fn specs() -> Vec<CommandSpec> {
             }
         ),
         cmd!("library.clearFilter", "Clear Filters", ["View"], None, "{}", always, |s, _| {
-            s.filter = Default::default();
-            s.shelved_filter = None;
+            s.change_filter(|s| {
+                s.filter = Default::default();
+                s.shelved_filter = None;
+            });
             Ok(json!({"count": s.visible().len()}))
         }),
         // Classic: Library > Enable Filters (Cmd+L) switches the filter off and on again as it was
@@ -447,15 +452,17 @@ pub fn specs() -> Vec<CommandSpec> {
             "{} — with a filter set, puts it aside and shows everything; with one put aside, brings it back as it was (stars, flag, text… together). Setting or clearing a filter while it is off forgets the one put aside → {enabled, count}",
             always,
             |s, _| {
-                if s.filter != Filter::default() {
-                    s.shelved_filter = Some(std::mem::take(&mut s.filter));
-                } else if let Some(mut f) = s.shelved_filter.take() {
-                    // one folder at a time: the folder shown now wins over the one the filter had
-                    if s.source == LibrarySource::LibraryFolder {
-                        f.library_folder = None;
+                s.change_filter(|s| {
+                    if s.filter != Filter::default() {
+                        s.shelved_filter = Some(std::mem::take(&mut s.filter));
+                    } else if let Some(mut f) = s.shelved_filter.take() {
+                        // one folder at a time: the folder shown now wins over the one the filter had
+                        if s.source == LibrarySource::LibraryFolder {
+                            f.library_folder = None;
+                        }
+                        s.filter = f;
                     }
-                    s.filter = f;
-                }
+                });
                 Ok(json!({"enabled": s.shelved_filter.is_none(), "count": s.visible().len()}))
             }
         ),
@@ -644,12 +651,14 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 s.active_mask = None;
                 s.active_spot = None;
+                s.selection_chosen();
                 Ok(json!({"selected": s.selection.ids.len()}))
             }
         ),
         cmd!("library.selectAll", "Select All", ["Edit"], Some("Cmd+A"), "{}", always, |s, _| {
             let vis = s.visible_cloned();
             s.selection = Selection { active: s.selection.active.filter(|a| vis.contains(a)).or(vis.first().copied()), ids: vis };
+            s.selection_chosen();
             Ok(json!({"selected": s.selection.ids.len()}))
         }),
         cmd!(read "library.devices", "Cameras and Cards", [], None, "{} → [{name, path (its DCIM folder), root, camera}] — mounted volumes with a DCIM folder, and cameras/phones that don't mount as a disk (`camera`: their id, `path` empty; Windows and macOS)", always, |_, _| {
@@ -706,15 +715,20 @@ pub fn specs() -> Vec<CommandSpec> {
             None,
             "{flag?: pick|reject|none, rating?: 0..5, ratingOp?: gte|eq|lte (default gte), label?: red|…|none, add?: bool (extend the selection)} — among the photos in view",
             always,
-            select_by
+            |s, p| {
+                let v = select_by(s, p)?;
+                s.selection_chosen();
+                Ok(v)
+            }
         ),
         cmd!("library.selectNone", "Deselect All", ["Edit"], Some("Cmd+Shift+A"), "{}", always, |s, _| {
             let a = s.selection.active;
             s.selection = Selection { ids: a.into_iter().collect(), active: a };
+            s.selection_chosen();
             ok()
         }),
-        cmd!("library.next", "Next Photo", [], Some("Right"), "{}", always, |s, _| step(s, 1)),
-        cmd!("library.previous", "Previous Photo", [], Some("Left"), "{}", always, |s, _| step(s, -1)),
+        cmd!("library.next", "Next Photo", [], Some("Right"), "{}", always, |s, _| arrow(s, 1)),
+        cmd!("library.previous", "Previous Photo", [], Some("Left"), "{}", always, |s, _| arrow(s, -1)),
         cmd!(
             "library.down",
             "Photo Below",
@@ -722,7 +736,7 @@ pub fn specs() -> Vec<CommandSpec> {
             Some("Down"),
             "{rows?: n (photos to move forward; default 1, the grid passes the distance to the cell below)}",
             always,
-            |s, p| { step(s, row_step(p)) }
+            |s, p| { arrow(s, row_step(p)) }
         ),
         cmd!(
             "library.up",
@@ -731,7 +745,7 @@ pub fn specs() -> Vec<CommandSpec> {
             Some("Up"),
             "{rows?: n (photos to move back; default 1, the grid passes the distance to the cell above)}",
             always,
-            |s, p| { step(s, -row_step(p)) }
+            |s, p| { arrow(s, -row_step(p)) }
         ),
         // ---- rating / flags / labels
         CommandSpec {

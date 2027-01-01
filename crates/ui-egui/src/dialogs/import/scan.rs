@@ -234,16 +234,18 @@ pub fn browse(app: &mut LightcraftApp, path: &str, subfolders: Option<bool>) -> 
     let through_dotdot = std::path::Path::new(path).components().any(|c| c == std::path::Component::ParentDir);
     if running && !through_dotdot && app.session.browse.as_ref().is_some_and(|b| b.path == dir_s && b.subfolders == subfolders) {
         // already reading this folder: clicking it again must not restart the progress
+        let before = app.session.view_listing();
         app.session.source = lightcraft_engine::LibrarySource::Folder;
-        app.session.keep_active_in_view();
+        app.session.follow_view_change(&before);
         return Ok(json!({"path": dir_s, "subfolders": subfolders, "scanning": true}));
     }
     stop_scan(app);
     app.import = None;
+    let before = app.session.view_listing();
     app.session.browse = Some(lightcraft_engine::Browse { path: dir_s.clone(), subfolders });
     app.session.source = lightcraft_engine::LibrarySource::Folder;
     // the photos the library already knows from this folder show at once: keep or pick the active one
-    app.session.keep_active_in_view();
+    app.session.follow_view_change(&before);
     let (mut input, _) = ScanInput::new(&mut app.session, std::slice::from_ref(&dir_s));
     let progress = std::sync::Arc::new(ScanProgress::default());
     let (tx, rx) = std::sync::mpsc::channel();
@@ -361,10 +363,13 @@ pub fn poll_scan(app: &mut LightcraftApp, ctx: &egui::Context) {
     ctx.request_repaint_after(std::time::Duration::from_millis(100));
     // the worker resolved the browsed folder: the view takes its spelling (before its listing, sent after it)
     if let Some(root) = task.resolved.as_ref().and_then(|r| r.try_recv().ok())
-        && let Some(b) = app.session.browse.as_mut().filter(|b| b.path != root)
+        && app.session.browse.as_ref().is_some_and(|b| b.path != root)
     {
-        b.path = root;
-        app.session.keep_active_in_view();
+        let before = app.session.view_listing();
+        if let Some(b) = app.session.browse.as_mut() {
+            b.path = root;
+        }
+        app.session.follow_view_change(&before);
     }
     let Some(task) = app.scan.as_ref() else { return };
     let end = match task.rx.try_recv() {

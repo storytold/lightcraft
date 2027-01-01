@@ -1,7 +1,7 @@
 //! Showing a Local folder picks the active photo the way every other source does (issue #1447):
-//! the current one when the folder shows it, else the folder's first photo, so Photo Grid marks
-//! it, the info and histogram describe it, and Detail opens on it instead of a photo from
-//! another source.
+//! the current one when the folder shows it, else its nearest neighbour there (#4837; the folder's
+//! first photo where the two views have none in common), so Photo Grid marks it, the info and
+//! histogram describe it, and Detail opens on it instead of a photo from another source.
 
 use std::time::Duration;
 
@@ -107,13 +107,57 @@ fn choosing_an_album_keeps_or_picks_the_active_photo() {
     h.settle(SETTLE);
     let album = h.app.session.catalog.albums().find(|a| !a.folder && !a.is_smart() && a.photos.len() > 1).map(|a| (a.id, a.photos.clone()));
     let (album, photos) = album.expect("the demo library has an album");
-    let outside = h.app.session.visible_cloned().into_iter().find(|p| !photos.contains(p)).expect("a photo outside the album");
-    exec(&mut h, "library.select", json!({"ids": [outside.0]}));
+    let all = h.app.session.visible_cloned();
+    let at = all.iter().position(|p| !photos.contains(p)).expect("a photo outside the album");
+    let neighbour = all[at..].iter().chain(all[..at].iter().rev()).find(|p| photos.contains(p)).copied();
+    exec(&mut h, "library.select", json!({"ids": [all[at].0]}));
     exec(&mut h, "library.source", json!({"kind": "album", "id": album.0}));
-    let vis = h.app.session.visible_cloned();
-    assert_eq!(active(&h), vis.first().copied());
-    exec(&mut h, "library.select", json!({"ids": [vis[1].0]}));
+    assert_eq!(active(&h), neighbour, "the next photo the album has");
+    let chosen = h.app.session.visible_cloned().into_iter().find(|p| Some(*p) != neighbour).expect("another photo in the album");
+    exec(&mut h, "library.select", json!({"ids": [chosen.0]}));
     exec(&mut h, "library.source", json!({"kind": "all"}));
     exec(&mut h, "library.source", json!({"kind": "album", "id": album.0}));
-    assert_eq!(active(&h), Some(vis[1]));
+    assert_eq!(active(&h), Some(chosen));
+}
+
+/// #4837: "Include subfolders" lists more photos around the active one; the grid goes with it.
+#[test]
+fn include_subfolders_keeps_the_active_photo_in_view() {
+    let mut h = demo();
+    h.settle(SETTLE);
+    let dir = folder("browse-subfolders", 3);
+    std::fs::create_dir_all(dir.join("more")).unwrap();
+    let o = lightcraft_engine::export::ExportOptions { format: lightcraft_engine::export::ExportFormat::Png, ..Default::default() };
+    for i in 0..60u8 {
+        let img = lightcraft_raster::Rgba8::from_fn(24, 16, |x, y| [(x * 9) as u8, i * 4, (y * 12) as u8, 255]);
+        // named to sort before the folder's own photos, which they then push far down
+        std::fs::write(dir.join(format!("more/a{i:02}.png")), lightcraft_engine::export::encode_image(&img, &o).unwrap()).unwrap();
+    }
+    let path = dir.to_string_lossy().to_string();
+    exec(&mut h, "library.sort", json!({"key": "fileName", "ascending": true}));
+    // the subfolder is listed once, so its photos show at once when asked for again
+    exec(&mut h, "library.browse", json!({"path": path, "subfolders": true}));
+    exec(&mut h, "library.browse", json!({"path": path, "subfolders": false}));
+    let top = h.app.session.visible_cloned();
+    assert_eq!(top.len(), 3);
+    exec(&mut h, "library.select", json!({"ids": [top[1].0]}));
+    let in_viewport = |h: &Headless| {
+        let rect = |id: &str| h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| *r);
+        let cell = rect(&format!("thumb:{}", top[1].0));
+        rect("grid:scroll").zip(cell).is_some_and(|(viewport, cell)| viewport.contains_rect(cell))
+    };
+    assert!(in_viewport(&h));
+    exec(&mut h, "library.browse", json!({"path": path, "subfolders": true}));
+    assert_eq!(h.app.session.visible_cloned().len(), 63);
+    assert_eq!(active(&h), Some(top[1]));
+    assert!(in_viewport(&h), "the active photo left the screen");
+    // and by the folder header's own checkbox, which browses while the grid is being drawn
+    exec(&mut h, "library.browse", json!({"path": path, "subfolders": false}));
+    assert!(in_viewport(&h));
+    let r = h.request("ui.clickWidget", json!({"id": "check:includeSubfolders"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert_eq!(h.app.session.visible_cloned().len(), 63);
+    assert!(in_viewport(&h), "the checkbox moved the active photo off screen");
+    let _ = std::fs::remove_dir_all(&dir);
 }

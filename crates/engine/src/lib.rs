@@ -969,6 +969,14 @@ pub struct Session {
     /// date grouping is not used). See [`Session::chosen_sort`].
     pub deleted_sort: Sort,
     pub selection: Selection,
+    /// What a change of source or filter moved the selection off, while its choice still stands
+    /// ([`Session::keep_active_in_view`]).
+    displaced: Option<cmd::library::Displaced>,
+    /// The active photo, once an edit took it out of the view, and the list that showed it last
+    /// ([`Session::note_place`]).
+    shown_in: Option<(PhotoId, Arc<[PhotoId]>)>,
+    /// [`Session::view_changes`].
+    view_changes: u64,
     /// The grid order for the current source/filter/sort (cached by catalog revision, and kept through an edit
     /// that changed nothing the view reads: see [`Session::visible`]).
     /// Shared, so frontends can hold it across frames without copying ([`Session::visible_shared`]).
@@ -1398,6 +1406,9 @@ impl Session {
             sort: Sort::default(),
             deleted_sort: view::recently_deleted_sort(),
             selection: Selection::default(),
+            displaced: None,
+            shown_in: None,
+            view_changes: 0,
             visible: Vec::new().into(),
             visible_key: None,
             visible_clock_minute: None,
@@ -1806,6 +1817,10 @@ impl Session {
         if self.depth == 0 {
             // whatever the command changed, and however it ended: the view points at what is there
             self.reconcile_view();
+            // only a command someone ran: a frontend's own step (an import's batch) puts the selection back after
+            if journal.is_some() {
+                self.forget_displaced();
+            }
         }
         let in_result = self.depth == 0 && std::mem::take(&mut self.not_saved_in_result);
         let prefs_told = self.depth == 0 && std::mem::take(&mut self.prefs_not_saved_told);
@@ -4281,7 +4296,9 @@ impl Session {
             if self.source != LibrarySource::RecentlyDeleted {
                 visible = self.catalog.arrange_stacks(&visible);
             }
-            self.visible = visible.into();
+            let resorted = self.visible_key.as_ref().and_then(|k| k.view.as_ref()).is_some_and(|(_, sort)| *sort != self.chosen_sort());
+            let before = std::mem::replace(&mut self.visible, visible.into());
+            self.note_place(before, resorted);
             self.visible_gen = VISIBLE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.visible_key = Some(key);
             self.visible_clock_minute = clocked.then(|| clock_minute(&now).to_owned());
@@ -4497,21 +4514,6 @@ impl Session {
     /// copies it each time shows here).
     pub fn visible_copies(&self) -> u64 {
         self.visible_copies
-    }
-
-    /// After the source changes, the active photo follows the rule every source shares: it stays
-    /// when the view shows it, else the view's first photo becomes the active (and only selected)
-    /// one, or nothing when the view is empty. A view never keeps an active photo it doesn't show
-    /// (issue #1447: a Local folder kept a library photo active, so Detail and the info showed a
-    /// photo the grid didn't).
-    pub fn keep_active_in_view(&mut self) {
-        let active = self.selection.active;
-        let vis = self.visible();
-        if active.is_some_and(|a| vis.contains(&a)) {
-            return;
-        }
-        let first = vis.first().copied();
-        self.selection = first.map(Selection::single).unwrap_or_default();
     }
 
     /// The visible photos without copying them, with their generation: equal generations mean

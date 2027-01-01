@@ -554,3 +554,133 @@ fn the_empty_views_way_in_wraps_in_a_narrow_grid_and_keeps_its_shortcut() {
     let key = crate::menubar::shortcut_text("Cmd+Shift+I", cfg!(target_os = "macos"));
     assert!(h.painted_text().iter().any(|t| t.contains(&key)), "the shortcut stays visible: {:?}", h.painted_text());
 }
+
+fn run(h: &mut Headless, command: &str, params: serde_json::Value) {
+    let r = h.request("engine.execute", json!({"command": command, "params": params}), T);
+    assert_eq!(r["ok"], true, "{command}: {r}");
+    h.settle(SETTLE);
+}
+
+/// #4837: expanding stacks or clearing a filter moves the active photo's cell; the grid and the filmstrip go with it.
+/// A grid the user has scrolled away from the photo stays where they left it.
+#[test]
+fn the_grid_keeps_the_active_photo_in_view_when_stacks_or_the_filter_change() {
+    let mut h = grid(ViewMode::PhotoGrid);
+    run(&mut h, "stack.collapseAll", json!({}));
+    // far down, below 20 collapsed stacks
+    let target = PhotoId(2050);
+    select(&mut h, target);
+    let cell = format!("thumb:{}", target.0);
+    let in_viewport = |h: &Headless| {
+        let viewport = widget(h, "grid:scroll").expect("grid drawn");
+        widget(h, &cell).is_some_and(|r| viewport.contains_rect(r))
+    };
+    assert!(in_viewport(&h));
+    for (command, params) in [
+        ("stack.expandAll", json!({})),
+        ("stack.collapseAll", json!({})),
+        ("library.filter", json!({"text": "IMG_020"})),
+        ("library.clearFilter", json!({})),
+    ] {
+        run(&mut h, command, params);
+        assert_eq!(h.app.session.selection.active, Some(target), "{command}");
+        assert!(in_viewport(&h), "{command} moved the active photo off screen");
+    }
+    let r = h.request("ui.hoverWidget", json!({"id": "grid:scroll"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.request("ui.scroll", json!({"dy": 100_000.0}), T);
+    h.settle(SETTLE);
+    assert_eq!(h.app.grid_scroll, Some(0.0));
+    run(&mut h, "stack.expandAll", json!({}));
+    assert_eq!(h.app.grid_scroll, Some(0.0), "the photo was not on screen: the scroll position is the user's");
+
+    h.app.ui.view = ViewMode::Detail;
+    h.settle(SETTLE);
+    for command in ["stack.collapseAll", "stack.expandAll"] {
+        run(&mut h, command, json!({}));
+        let strip = widget(&h, "filmstrip").expect("filmstrip drawn");
+        let tile = widget(&h, &format!("film:{}", target.0));
+        assert!(tile.is_some_and(|r| strip.contains(r.center())), "{command} moved the active photo out of the filmstrip: {tile:?}");
+    }
+}
+
+/// #4837: a filter that lands while the filmstrip is still gliding to the active photo doesn't leave it behind.
+#[test]
+fn a_filter_during_the_filmstrips_glide_still_ends_on_the_active_photo() {
+    let mut h = grid(ViewMode::Detail);
+    select(&mut h, PhotoId(1));
+    let target = PhotoId(2050);
+    let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [target.0]}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    // the strip is on its way
+    for _ in 0..3 {
+        h.step();
+    }
+    run(&mut h, "library.filter", json!({"text": "IMG_020"}));
+    let strip = widget(&h, "filmstrip").expect("filmstrip drawn");
+    let tile = widget(&h, &format!("film:{}", target.0));
+    assert!(tile.is_some_and(|r| strip.contains(r.center())), "the active photo is out of the filmstrip: {tile:?}");
+}
+
+/// The same in the second window's grid.
+#[test]
+fn a_filter_during_the_second_windows_glide_still_ends_on_the_active_photo() {
+    let mut h = grid(ViewMode::Detail);
+    select(&mut h, PhotoId(1));
+    run(&mut h, "view.secondWindow", json!({"view": "grid"}));
+    let target = PhotoId(2050);
+    let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [target.0]}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    for _ in 0..3 {
+        h.step();
+    }
+    run(&mut h, "library.filter", json!({"text": "IMG_020"}));
+    let tile = crate::control::widget_hit(&h.app, &format!("secondPhoto:{}", target.0));
+    assert!(tile.is_some_and(|w| w.interact_rect.is_positive()), "the active photo is out of the second window's grid");
+}
+
+/// An active photo an edit hid is not one the strips still show: a later filter change leaves a strip scrolled
+/// elsewhere where it is.
+#[test]
+fn a_strip_scrolled_away_from_a_hidden_active_photo_stays_there_when_it_returns() {
+    for (window, tile) in [(false, "film:"), (true, "secondPhoto:")] {
+        let mut h = grid(ViewMode::Detail);
+        let target = PhotoId(2050);
+        run(&mut h, "library.filter", json!({"flags": ["pick", "none"]}));
+        select(&mut h, target);
+        if window {
+            run(&mut h, "view.secondWindow", json!({"view": "grid"}));
+        }
+        let shown = |h: &Headless| crate::control::widget_hit(&h.app, &format!("{tile}{}", target.0)).is_some_and(|w| w.interact_rect.is_positive());
+        assert!(shown(&h), "{tile}");
+        // named, so it stays active though the view no longer shows it
+        run(&mut h, "photo.reject", json!({"ids": [target.0]}));
+        assert_eq!(h.app.session.selection.active, Some(target));
+        let near = if window { "secondPhoto:2049" } else { "film:2049" };
+        let r = h.request("ui.hoverWidget", json!({"id": near}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.request("ui.scroll", json!({"dy": 100_000.0}), T);
+        h.settle(SETTLE);
+        run(&mut h, "library.clearFilter", json!({}));
+        assert_eq!(h.app.session.selection.active, Some(target));
+        assert!(!shown(&h), "{tile} scrolled back to the photo");
+    }
+}
+
+/// #4837: a filter that hides the photo the grid is still gliding to leaves the grid on the one that stands in.
+#[test]
+fn a_filter_that_replaces_the_active_photo_during_a_glide_ends_on_its_stand_in() {
+    let mut h = grid(ViewMode::PhotoGrid);
+    let target = PhotoId(2050);
+    run(&mut h, "photo.reject", json!({"ids": [target.0]}));
+    select(&mut h, PhotoId(1));
+    let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [target.0]}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    run(&mut h, "library.filter", json!({"flags": ["pick", "none"]}));
+    let active = h.app.session.selection.active.expect("a stand-in");
+    assert_ne!(active, target);
+    let viewport = widget(&h, "grid:scroll").expect("grid drawn");
+    let cell = widget(&h, &format!("thumb:{}", active.0));
+    assert!(cell.is_some_and(|r| viewport.contains_rect(r)), "the stand-in is off screen: {cell:?}");
+}

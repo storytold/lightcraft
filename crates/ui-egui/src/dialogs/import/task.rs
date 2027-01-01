@@ -643,14 +643,17 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
         task.moved_on = true;
     }
     for prepared in batches.into_iter().flatten() {
+        let before = task.browse.then(|| app.session.view_listing());
         commit_batch(app, &mut task, prepared);
         // arriving photos don't take over the selection
         if let Some(sel) = &task.keep_selection {
             app.session.selection = sel.clone();
         }
         // a Local folder still on screen: its first photo becomes active once there is one (#1447)
-        if task.browse && app.session.source == lightcraft_engine::LibrarySource::Folder {
-            app.session.keep_active_in_view();
+        if let Some(before) = before
+            && app.session.source == lightcraft_engine::LibrarySource::Folder
+        {
+            app.session.keep_active_in_view(&before);
         }
     }
     task.left = Some((app.session.selection.clone(), app.session.source));

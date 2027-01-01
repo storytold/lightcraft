@@ -224,6 +224,36 @@ pub(crate) fn toast_close_id() -> egui::Id {
     egui::Id::unique("toast-close")
 }
 
+/// What [`announce_view_photo`] last saw, and says.
+#[derive(Default)]
+pub(crate) struct ViewPhoto {
+    view: (u64, u64),
+    active: Option<lightcraft_catalog::PhotoId>,
+    /// How many photos were announced, and the one being announced: each gets a node of its own.
+    said: (u64, Option<String>),
+}
+
+/// A filter, source or stack change that makes another photo active tells a screen reader which: the change is made
+/// away from the photo, and nobody picked that one. A photo picked after it ends the message.
+pub(crate) fn announce_view_photo(app: &mut LightcraftApp, ctx: &egui::Context) {
+    let (view, active) = (grid::Seen::view_of(app), app.session.selection.active);
+    if active != app.view_photo.active {
+        let photo = active.filter(|_| view != app.view_photo.view).and_then(|id| app.session.catalog.photo(id));
+        let text = photo.map(|p| crate::i18n::tr_format!("Photo: {name}", name = grid::photo_spoken(&app.session.catalog, p)));
+        app.view_photo.said.0 += u64::from(text.is_some());
+        app.view_photo.said.1 = text;
+        app.view_photo.active = active;
+    }
+    app.view_photo.view = view;
+    if let (n, Some(text)) = &app.view_photo.said {
+        ctx.accesskit_node_builder(egui::Id::unique(("view-photo", n)), |node| {
+            node.set_role(egui::accesskit::Role::Label);
+            node.set_value(text.clone());
+            node.set_live(egui::accesskit::Live::Polite);
+        });
+    }
+}
+
 /// A new toast or warning has a new expiry, but its live node stays the same during the fade.
 /// Unlike a focusable widget, the paint's accessible label does not intercept any input.
 fn toast_live_region(ctx: &egui::Context, ends: [u64; 3], text: String, rect: Rect) {
