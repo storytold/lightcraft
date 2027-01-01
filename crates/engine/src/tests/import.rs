@@ -10944,7 +10944,8 @@ fn a_catalog_copy_is_measured_under_its_masters_orientation() {
         (true, false, false, Some("later")),
     ] {
         let case = format!("duplicate {duplicate}, master converts {master_converts}, flat {flat}, preset states {states:?}");
-        let dir = temp_dir(&format!("negative-catalog-turned-{duplicate}-{master_converts}-{flat}-{states:?}").replace(' ', "-"));
+        let preset_timing = states.unwrap_or("unstated").replace(' ', "-");
+        let dir = temp_dir(&format!("negative-catalog-turned-{duplicate}-{master_converts}-{flat}-{preset_timing}"));
         for folder in ["Other", "Photos"] {
             std::fs::create_dir_all(dir.join(folder)).unwrap();
         }
