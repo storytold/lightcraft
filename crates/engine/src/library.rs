@@ -1290,6 +1290,7 @@ impl Session {
         self.captured_unconfirmed.clear();
         // nor do counts of edits to the last one's detector-made regions
         self.detector_region_edits.clear();
+        self.sidecar_saves.clear();
         // a saved scan recorded its counts against those edits (and names the last library's
         // photos), so it can't be reused
         self.folder_changes = None;

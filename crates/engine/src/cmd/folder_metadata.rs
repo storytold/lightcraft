@@ -94,6 +94,8 @@ struct Probing {
     photo: Arc<Photo>,
     /// Where the worker was told to look for the sidecar.
     lookup: SidecarLookup,
+    /// [`Session::sidecar_saves`] when the worker started.
+    saves: u64,
     result: Receiver<Fetched>,
 }
 
@@ -111,8 +113,7 @@ enum Step {
 type SidecarRead = Option<(PacketRead, OriginalProbe)>;
 
 /// Why a photo is left unread when it was edited, or updated in the background, after its sidecar was read.
-pub(crate) const CHANGED_WHILE_READ: &str =
-    "the photo changed while the folder was being read (an edit, an update made in the background, or another sidecar became its own): read it again";
+pub(crate) const CHANGED_WHILE_READ: &str = "the photo changed while the folder was being read (an edit, a save, an update made in the background, or another sidecar became its own): read it again";
 
 /// Whether the catalog says the same of the photo's file in `a` and `b` (a reload in between changes this).
 pub(crate) fn same_file_facts(a: &Photo, b: &Photo) -> bool {
@@ -174,6 +175,8 @@ struct Read {
     photo: Arc<Photo>,
     /// Where its sidecar was looked for.
     lookup: SidecarLookup,
+    /// [`Session::sidecar_saves`] when it was read.
+    saves: u64,
     packet: PacketRead,
     probe: OriginalProbe,
 }
@@ -374,7 +377,7 @@ impl FolderMetadataJob {
                     match (read, photo) {
                         (Ok(Some((mut packet, mut probe))), Some(photo)) => {
                             packet.drop_spent_text(&photo, &mut probe);
-                            self.reads.push(Read { id, photo, lookup, packet, probe });
+                            self.reads.push(Read { id, photo, lookup, saves: s.sidecar_saves(id), packet, probe });
                         }
                         (Ok(_), None) | (Ok(None), _) => self.failed.push(json!({"id": id.0, "error": "no XMP sidecar or embedded XMP"})),
                         (Err(e), _) => self.failed.push(json!({"id": id.0, "error": e.to_string()})),
@@ -420,10 +423,11 @@ impl FolderMetadataJob {
                     if photo.is_none_or(|now| !unchanged_for_read(now, &probing.photo)) {
                         return Poll::Ready(Err(EngineError::Other(CHANGED_WHILE_READ.into())));
                     }
-                    // the packet was read from another place (the sidecar naming changed) or parsed for another photo
-                    // (its kind or white balance scale): the files are read again
+                    // the packet was read from another place (the sidecar naming changed), saved meanwhile, or parsed for
+                    // another photo (its kind or white balance scale): the files are read again
                     let outdated = photo.is_none_or(|now| {
                         probing.lookup != lookup
+                            || probing.saves != s.sidecar_saves(id)
                             || now.kind != probing.photo.kind
                             || crate::crs::Target::for_photo(now) != crate::crs::Target::for_photo(&probing.photo)
                     });
@@ -445,7 +449,7 @@ impl FolderMetadataJob {
                         s.known_frame(photo),
                     )
                 {
-                    self.probing = Some(Probing { photo: photo.clone(), lookup, result });
+                    self.probing = Some(Probing { photo: photo.clone(), lookup, saves: s.sidecar_saves(id), result });
                     return Poll::Pending;
                 }
                 let read = s.read_sidecar_packet(id, lookup);
@@ -463,8 +467,8 @@ impl FolderMetadataJob {
     }
 
     /// Ends the job: a read commits what it read as one undo step, except for a photo that was
-    /// edited, deleted or moved since its file was read, or whose own sidecar is another one now (the naming preference
-    /// changed, or a file that owns the shared one was imported): it goes to `failed`. The result is
+    /// edited, deleted or moved since its file was read, or whose own sidecar was saved since or is another one now (the
+    /// naming preference changed, or a file that owns the shared one was imported): it goes to `failed`. The result is
     /// `{total, done, cancelled, written, merged, backups, failed}` for a save and
     /// `{total, done, cancelled, read, failed, warnings?}` for a read.
     pub fn finish(mut self, s: &mut Session) -> Result<Value> {
@@ -479,6 +483,7 @@ impl FolderMetadataJob {
                 let lookups = s.sidecar_lookups(&reads.iter().map(|r| r.id).collect::<Vec<_>>());
                 for (r, lookup) in reads.into_iter().zip(lookups) {
                     let current = r.lookup == lookup
+                        && r.saves == s.sidecar_saves(r.id)
                         && s.catalog.photo(r.id).is_some_and(|now| unchanged_for_read(now, &r.photo) && same_file_facts(now, &r.photo));
                     if !current {
                         self.failed.push(json!({"id": r.id.0, "error": CHANGED_WHILE_READ}));

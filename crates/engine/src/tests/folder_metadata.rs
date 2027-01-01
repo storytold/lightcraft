@@ -636,6 +636,50 @@ fn a_read_is_not_applied_when_another_sidecar_became_the_photos_own() {
     }
 }
 
+/// A sidecar saved after Read Metadata from File read it says something else now, while the photo may look as it did: it
+/// was saved as it is, or an edit that auto-write saved was undone. What was read isn't applied then.
+#[test]
+fn a_read_is_not_applied_when_the_sidecar_was_saved_meanwhile() {
+    use crate::cmd::xmp::{read_apply, read_files, read_plan, read_probe};
+    fn save(f: &mut Fixture, id: u64) {
+        f.s.execute("photo.saveMetadataToFile", &json!({"ids": [id]})).unwrap();
+    }
+    fn edit_and_undo(f: &mut Fixture, id: u64) {
+        f.s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+        f.s.execute("photo.rate", &json!({"ids": [id], "rating": 2})).unwrap();
+        f.s.execute("edit.undo", &json!({})).unwrap();
+    }
+    for (tag, meanwhile) in [("read-saved", save as fn(&mut Fixture, u64)), ("read-undone", edit_and_undo)] {
+        let mut f = Fixture::new(tag);
+        saved_at_three(&mut f);
+        let (one, two) = (f.id("one.png").0, f.id("two.png").0);
+        let items = read_plan(&f.s, &json!({"ids": [one, two]})).unwrap();
+        let files = read_files(read_probe(&f.s).as_ref(), &items, &std::sync::atomic::AtomicBool::new(false), &|_| {});
+        meanwhile(&mut f, one);
+        let r = f.s.execute_fn("photo.readMetadataFromFile", |s| read_apply(s, files)).unwrap();
+        assert_eq!((count(&r, "read"), count(&r, "failed")), (1, 1), "{tag}: {r}");
+        assert_eq!(r["failed"][0]["id"], one, "{tag}: {r}");
+        assert_eq!((f.rating("one.png"), f.rating("two.png")), (1, 3), "{tag}: the other photo's read stands");
+        // read again, it gets what was saved
+        let r = f.s.execute("photo.readMetadataFromFile", &json!({"ids": [one]})).unwrap();
+        assert_eq!((count(&r, "read"), f.rating("one.png")), (1, 1), "{tag}: {r}");
+    }
+}
+
+/// The same for a folder read in the background, for the photo already read and the one a worker may be reading.
+#[test]
+fn a_paced_read_drops_what_it_read_before_the_sidecars_were_saved() {
+    let mut f = Fixture::new("bg-read-saved");
+    saved_at_three(&mut f);
+    f.s.execute("folder.readMetadata", &json!({"path": f.folder("a"), "background": true})).unwrap();
+    pump_photos(&mut f, 1);
+    let ids: Vec<u64> = f.s.catalog.photos().map(|p| p.id.0).collect();
+    f.s.execute("photo.saveMetadataToFile", &json!({"ids": ids})).unwrap();
+    let r = pump_until_done(&mut f, 1000);
+    assert_eq!((count(&r["result"], "read"), count(&r["result"], "failed")), (2, 1), "{r}");
+    assert!(f.s.catalog.photos().all(|p| p.rating == 1), "a rating from before the save was applied: {r}");
+}
+
 #[test]
 fn a_paced_read_follows_a_change_of_the_sidecar_naming() {
     let mut f = Fixture::new("bg-read-naming");
