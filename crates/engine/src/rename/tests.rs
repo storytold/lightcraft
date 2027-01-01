@@ -2674,24 +2674,7 @@ fn recased_sidecar_move_refuses_destination_owned_by_other_photo() {
         assert_eq!(fs.listing(), before, "{moves:?}");
     }
 
-    // 5. Real-disk `photo.moveToFolder` consumer with Full naming: refuses and leaves all files intact.
-    let root = crate::tests_xmp::temp_dir("7550-dst-owner");
-    let (src, dst) = (root.join("src"), root.join("dst"));
-    std::fs::create_dir_all(&src).unwrap();
-    std::fs::create_dir_all(&dst).unwrap();
-    let (src_photo, src_xmp, dst_other) = (src.join("a.jpg"), src.join("a.JPG.xmp"), dst.join("a.JPG"));
-    std::fs::write(&src_photo, b"src-photo").unwrap();
-    std::fs::write(&src_xmp, b"src-edits").unwrap();
-    std::fs::write(&dst_other, b"dst-photo").unwrap();
-    let mut s = Session::new();
-    s.xmp.naming = SidecarNaming::Full;
-    s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(1, &src_photo.to_string_lossy())) }).unwrap();
-    let res = s.execute("photo.moveToFolder", &serde_json::json!({"ids": [1], "folder": dst}));
-    assert!(res.is_err(), "moveToFolder must refuse placing a.JPG.xmp beside dst/a.JPG");
-    assert!(src_photo.is_file() && src_xmp.is_file() && dst_other.is_file() && !dst.join("a.jpg").exists() && !dst.join("a.JPG.xmp").exists());
-    let _ = std::fs::remove_dir_all(&root);
-
-    // 6. Nearby allowed cases: case-insensitive same-folder respell and renaming the photo itself to `.JPG`.
+    // 5. Nearby allowed cases: case-insensitive same-folder respell and renaming the photo itself to `.JPG`.
     let fs = FakeFs::new(true, &[("/p/a.jpg", "photo"), ("/p/a.JPG.xmp", "recased-edits")]);
     move_all_guarded(
         &fs,
@@ -2717,6 +2700,157 @@ fn recased_sidecar_move_refuses_destination_owned_by_other_photo() {
     assert_eq!(fs.listing(), vec![("/dst/a.JPG".into(), "photo".into()), ("/dst/a.JPG.xmp".into(), "recased-edits".into())]);
 }
 
+/// Issue #7550 follow-up v2: `Session` consumers (`apply_file_plans` on a deterministic
+/// case-sensitive model volume, plus real-disk `photo.moveToFolder`) refuse placing a recased
+/// full-name sidecar under another photo's exact name without altering files or catalog paths.
+#[test]
+fn recased_sidecar_move_to_folder_refuses_destination_owned_by_other_photo() {
+    let fs = FakeFs::new(false, &[("/src/a.jpg", "src-photo"), ("/src/a.JPG.xmp", "src-edits"), ("/dst/a.JPG", "dst-photo")]);
+    let before = fs.listing();
+    let mut s = Session::new();
+    s.xmp.naming = SidecarNaming::Full;
+    let src_model = "/src/a.jpg".replace('/', std::path::MAIN_SEPARATOR_STR);
+    let dst_model = "/dst/a.jpg".replace('/', std::path::MAIN_SEPARATOR_STR);
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(1, "/src/a.jpg")) }).unwrap();
+    let plan = RenamePlan { id: 1, from: "a.jpg".into(), to: "a.jpg".into(), from_path: Some(src_model.clone()), to_path: Some(dst_model) };
+    let err = s.apply_file_plans(&fs, &[plan], &|_| "Move 1 Photo".into()).unwrap_err().to_string();
+    assert!(err.contains("another photo's name"), "expected destination-owner refusal, got: {err}");
+    assert_eq!(fs.listing(), before);
+    assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().source, Source::File { path: src_model });
+
+    let root = crate::tests::TestDir::new("7550-dst-owner");
+    let (src, dst) = (root.join("src"), root.join("dst"));
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(&dst).unwrap();
+    let (src_photo, src_xmp, dst_other) = (src.join("a.jpg"), src.join("a.JPG.xmp"), dst.join("a.JPG"));
+    std::fs::write(&src_photo, b"src-photo").unwrap();
+    std::fs::write(&src_xmp, b"src-edits").unwrap();
+    std::fs::write(&dst_other, b"dst-photo").unwrap();
+    let before = files_under(&root);
+    let case_sensitive = !dst.join("a.jpg").exists();
+    let mut s = Session::new();
+    s.xmp.naming = SidecarNaming::Full;
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(1, &src_photo.to_string_lossy())) }).unwrap();
+    let err = s.execute("photo.moveToFolder", &serde_json::json!({"ids": [1], "folder": dst})).unwrap_err().to_string();
+    if case_sensitive {
+        assert!(err.contains("another photo's name"), "expected destination-owner refusal on case-sensitive disk, got: {err}");
+    }
+    assert_eq!(files_under(&root), before, "moveToFolder refusal must leave all files intact");
+}
+
+/// Deterministic model of a case-sensitive volume where a set of distinct directory entries share
+/// one inode (`same_file == true`, while `same_entry == false` because both names are listed).
+struct HardLinkModel {
+    fs: FakeFs,
+    linked: Vec<String>,
+}
+
+impl MoveFs for HardLinkModel {
+    fn exists(&self, p: &Path) -> bool {
+        self.fs.exists(p)
+    }
+    fn is_file(&self, p: &Path) -> bool {
+        self.fs.is_file(p)
+    }
+    fn same_file(&self, a: &Path, b: &Path) -> bool {
+        if self.fs.same_file(a, b) {
+            return true;
+        }
+        let (na, nb) = (FakeFs::norm(a), FakeFs::norm(b));
+        self.fs.exists(a) && self.fs.exists(b) && self.linked.contains(&na) && self.linked.contains(&nb)
+    }
+    fn rename_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        self.fs.rename_no_replace(a, b)
+    }
+    fn respell(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        self.fs.respell(a, b)
+    }
+    fn copy_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        self.fs.copy_no_replace(a, b)
+    }
+    fn remove_file(&self, p: &Path) -> std::io::Result<()> {
+        self.fs.remove_file(p)
+    }
+    fn stem_sibling(&self, sidecar: &Path) -> Option<String> {
+        self.fs.stem_sibling(sidecar)
+    }
+    fn listed(&self, p: &Path) -> bool {
+        self.fs.listed(p)
+    }
+    fn list_dir(&self, dir: &Path, budget: usize) -> Option<Vec<std::ffi::OsString>> {
+        let prefix = format!("{}/", FakeFs::norm(dir));
+        let names: Vec<_> =
+            self.fs.listing().into_iter().filter_map(|(p, _)| p.strip_prefix(&prefix).filter(|n| !n.contains('/')).map(Into::into)).collect();
+        (names.len() <= budget).then_some(names)
+    }
+    fn packet_version(&self, path: &Path) -> std::io::Result<PacketVersion> {
+        self.fs.packet_version(path)
+    }
+}
+
+/// Issue #7550 follow-up v2: deterministic cross-platform coverage that `StemShare::UncopiedAlone`
+/// removes every hard-linked sidecar copy (same inode, distinct directory entries) both directly
+/// and through `ListedSources`.
+#[test]
+fn uncopied_alone_removes_hard_linked_sidecar_copies_in_model_volume() {
+    let model = HardLinkModel {
+        fs: FakeFs::new(
+            false,
+            &[
+                ("/p/a.raw", "R"),
+                ("/p/a.XMP", "shared"),
+                ("/p/a.xmp", "shared"),
+                ("/p/c.jpg", "J"),
+                ("/p/c.jpg.XMP", "shared"),
+                ("/p/c.jpg.xmp", "shared"),
+                ("/p/c.JPG.xmp", "shared"),
+            ],
+        ),
+        linked: vec!["/p/c.jpg.XMP".into(), "/p/c.jpg.xmp".into(), "/p/c.JPG.xmp".into()],
+    };
+    assert!(model.same_file(Path::new("/p/c.jpg.XMP"), Path::new("/p/c.jpg.xmp")));
+    assert!(!model.same_entry(Path::new("/p/c.jpg.XMP"), Path::new("/p/c.jpg.xmp")));
+    assert!(model.same_file(Path::new("/p/c.jpg.XMP"), Path::new("/p/c.JPG.xmp")));
+    assert!(!model.same_entry(Path::new("/p/c.jpg.XMP"), Path::new("/p/c.JPG.xmp")));
+
+    move_file_shared(&model, "/p/c.jpg", "/p/a.jpg", StemShare::UncopiedAlone).unwrap();
+    assert_eq!(
+        model.fs.listing(),
+        vec![
+            ("/p/a.XMP".into(), "shared".into()),
+            ("/p/a.jpg".into(), "J".into()),
+            ("/p/a.raw".into(), "R".into()),
+            ("/p/a.xmp".into(), "shared".into())
+        ],
+        "all hard-linked sidecar copies must be removed"
+    );
+
+    let mut files: Vec<(String, String)> = vec![
+        ("/p/a.raw".into(), "R".into()),
+        ("/p/a.XMP".into(), "shared".into()),
+        ("/p/a.xmp".into(), "shared".into()),
+        ("/p/c.jpg".into(), "J".into()),
+        ("/p/c.jpg.XMP".into(), "shared".into()),
+        ("/p/c.jpg.xmp".into(), "shared".into()),
+    ];
+    let mut moves = vec![("/p/c.jpg".to_string(), "/p/a.jpg".to_string())];
+    for i in 0..super::fs::LIST_FOLDER_AT {
+        let src = format!("/p/extra_{i:02}.jpg");
+        let dst = format!("/p/moved_{i:02}.jpg");
+        files.push((src.clone(), "P".into()));
+        moves.push((src, dst));
+    }
+    let refs: Vec<(&str, &str)> = files.iter().map(|(p, c)| (p.as_str(), c.as_str())).collect();
+    let model = HardLinkModel { fs: FakeFs::new(false, &refs), linked: vec!["/p/c.jpg.XMP".into(), "/p/c.jpg.xmp".into()] };
+    let listed_check = ListedSources::new(&model, &moves);
+    assert!(!listed_check.same_entry(Path::new("/p/c.jpg.XMP"), Path::new("/p/c.jpg.xmp")));
+    let mut shares = StemShares::new();
+    shares.insert(share_key(&moves[0].0, &moves[0].1), StemShare::UncopiedAlone);
+    move_all_guarded(&model, &moves, &shares, &HashMap::new(), &HashSet::new(), OccupiedPackets::RefuseUnlessCopied(SidecarNaming::Stem)).unwrap();
+    assert!(!model.exists(Path::new("/p/c.jpg.XMP")) && !model.exists(Path::new("/p/c.jpg.xmp")));
+    assert!(model.is_file(Path::new("/p/a.jpg")) && model.is_file(Path::new("/p/a.XMP")) && model.is_file(Path::new("/p/a.xmp")));
+}
+
 /// Issue #7550 follow-up v2: on a case-sensitive Unix volume, two hard-linked directory entries
 /// (`c.jpg.XMP` and `c.jpg.xmp`) share one inode (`same_file == true`) but are distinct entries.
 /// Undoing a `DemotedAlone` copy (`StemShare::UncopiedAlone`) must remove both copies rather than
@@ -2724,9 +2858,19 @@ fn recased_sidecar_move_refuses_destination_owned_by_other_photo() {
 #[cfg(unix)]
 #[test]
 fn uncopied_alone_removes_hard_linked_sidecar_copies_on_case_sensitive_volume() {
-    let root = crate::tests_xmp::temp_dir("7550-hardlink-uncopy");
-    std::fs::create_dir_all(&root).unwrap();
-    let p = |name: &str| root.join(name);
+    let base = crate::tests::TestDir::new("7550-hardlink-uncopy");
+    let probe = base.join("case-probe.XMP");
+    std::fs::write(&probe, b"p").unwrap();
+    let case_sensitive = !base.join("case-probe.xmp").exists();
+    std::fs::remove_file(&probe).unwrap();
+    if !case_sensitive {
+        lightcraft_testkit::skip!(System, "the temporary folder folds letter case");
+        return;
+    }
+
+    let direct = base.join("direct");
+    std::fs::create_dir_all(&direct).unwrap();
+    let p = |name: &str| direct.join(name);
     std::fs::write(p("a.raw"), b"R").unwrap();
     std::fs::write(p("a.XMP"), b"shared").unwrap();
     std::fs::write(p("a.xmp"), b"shared").unwrap();
@@ -2741,15 +2885,14 @@ fn uncopied_alone_removes_hard_linked_sidecar_copies_on_case_sensitive_volume() 
     let a_jpg = p("a.jpg").to_string_lossy().into_owned();
     move_file_shared(&RealFs, &c_jpg, &a_jpg, StemShare::UncopiedAlone).unwrap();
 
-    let mut names: Vec<String> = std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    let mut names: Vec<String> = std::fs::read_dir(&direct).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
     names.sort();
-    let _ = std::fs::remove_dir_all(&root);
     assert_eq!(names, vec!["a.XMP", "a.jpg", "a.raw", "a.xmp"], "all hard-linked sidecar copies must be removed");
 
     // Also through `ListedSources` (batch with >= `LIST_FOLDER_AT` photos leaving the folder).
-    let root = crate::tests_xmp::temp_dir("7550-hardlink-uncopy-listed");
-    std::fs::create_dir_all(&root).unwrap();
-    let p = |name: &str| root.join(name);
+    let listed = base.join("listed");
+    std::fs::create_dir_all(&listed).unwrap();
+    let p = |name: &str| listed.join(name);
     std::fs::write(p("a.raw"), b"R").unwrap();
     std::fs::write(p("a.XMP"), b"shared").unwrap();
     std::fs::write(p("a.xmp"), b"shared").unwrap();
@@ -2768,5 +2911,4 @@ fn uncopied_alone_removes_hard_linked_sidecar_copies_on_case_sensitive_volume() 
     move_all_guarded(&RealFs, &moves, &shares, &HashMap::new(), &HashSet::new(), OccupiedPackets::RefuseUnlessCopied(SidecarNaming::Stem)).unwrap();
     assert!(!p("c.jpg.XMP").exists() && !p("c.jpg.xmp").exists(), "ListedSources must remove both hard-linked copies");
     assert!(p("a.jpg").is_file() && p("a.XMP").is_file() && p("a.xmp").is_file());
-    let _ = std::fs::remove_dir_all(&root);
 }
