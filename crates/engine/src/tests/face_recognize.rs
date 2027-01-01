@@ -815,6 +815,40 @@ fn faces_people_lists_the_cards_by_photos_or_by_name() {
     assert!(s.execute("faces.people", &json!({"sort": "age"})).is_err(), "an unknown sort is refused, not ignored");
 }
 
+#[test]
+fn faces_people_pages_can_be_retried_and_reject_a_changed_list() {
+    let mut s = Session::with_demo();
+    assert_eq!(s.execute("faces.people", &json!({})).unwrap(), json!({"people": [], "total": 0, "nextCursor": null}));
+    let (a, b) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, Some("zoe")), region(0.5, Some("Ann"))]);
+    set_regions(&mut s, b, vec![region(0.1, Some("zoe")), region(0.5, Some("Bob"))]);
+    for sort in ["photos", "name"] {
+        let all = s.execute("faces.people", &json!({"sort": sort})).unwrap();
+        let first = s.execute("faces.people", &json!({"sort": sort, "limit": 1})).unwrap();
+        let params = json!({"sort": sort, "cursor": first["nextCursor"], "limit": 2});
+        let last = s.execute("faces.people", &params).unwrap();
+        assert_eq!(s.execute("faces.people", &params).unwrap(), last, "a retry returns the same page");
+        assert!(last["nextCursor"].is_null(), "exactly two cards remained");
+        assert_eq!(first["total"], last["total"]);
+        let cards: Vec<_> = first["people"].as_array().unwrap().iter().chain(last["people"].as_array().unwrap()).cloned().collect();
+        assert_eq!(json!(cards), all["people"]);
+    }
+    let first = s.execute("faces.people", &json!({"limit": 1})).unwrap();
+    let next = json!({"cursor": first["nextCursor"]});
+    assert!(s.execute("faces.people", &json!({"sort": "name", "cursor": first["nextCursor"]})).is_err());
+    for limit in [json!(0), json!(-1), json!(1.5), json!("1")] {
+        assert!(s.execute("faces.people", &json!({"limit": limit})).is_err());
+    }
+    assert!(s.execute("faces.people", &json!({"cursor": ""})).is_err());
+    let mut other = Session::with_demo();
+    let (other_a, other_b) = two_photos(&other);
+    set_regions(&mut other, other_a, vec![region(0.1, Some("zoe")), region(0.5, Some("Ann"))]);
+    set_regions(&mut other, other_b, vec![region(0.1, Some("zoe")), region(0.5, Some("Bob"))]);
+    assert!(other.execute("faces.people", &next).is_err(), "a cursor from another in-memory library is refused");
+    set_regions(&mut s, b, vec![region(0.1, Some("Ada")), region(0.5, Some("Bob"))]);
+    assert!(s.execute("faces.people", &next).is_err(), "a changed list must start over");
+}
+
 /// Renaming onto someone else is refused until merge is asked for; then one undo step restores both people.
 #[test]
 fn rename_person_refuses_a_merge_until_it_is_asked_for() {

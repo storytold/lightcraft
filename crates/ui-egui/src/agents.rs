@@ -184,6 +184,60 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn faces_people_can_page_a_large_list_through_the_live_window() {
+        let _one = one_link_at_a_time();
+        let mut session = lightcraft_engine::Session::with_demo();
+        let photo = session.catalog.photos().next().unwrap();
+        let id = photo.id;
+        let mut meta = photo.meta.clone();
+        // Escaped names make a full list exceed the wire limit without requiring a huge catalog.
+        let suffix = "\"".repeat(60 * 1024);
+        meta.regions = (0..80)
+            .map(|i| lightcraft_meta::Region {
+                rect: lightcraft_geom::Rect { x0: 0.1, y0: 0.1, x1: 0.3, y1: 0.3 },
+                kind: lightcraft_meta::RegionKind::Face,
+                name: Some(format!("{i:02}{suffix}")),
+                description: None,
+            })
+            .collect();
+        session.commit("Add named faces", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+        let mut app = crate::LightcraftApp::new(session, crate::Services::default());
+        let ctx = egui::Context::default();
+        let token = "0123456789abcdef".repeat(4);
+        let (requests, server) = craft::automation::server::listen(0, token.clone(), WindowHost::of(&ctx)).unwrap();
+        let addr = server.addr;
+        let client = std::thread::spawn(move || {
+            let mut client = ControlClient::connect(addr, &token).unwrap();
+            let mut cursor = Value::Null;
+            let mut cards = Vec::new();
+            loop {
+                let page = client.call("engine.execute", json!({"command": "faces.people", "params": {"cursor": cursor}})).unwrap();
+                let rows = page["people"].as_array().unwrap();
+                assert!(!rows.is_empty());
+                cards.extend(rows.iter().map(|row| row["name"].as_str().unwrap()[..2].parse::<usize>().unwrap()));
+                assert!(cards.len() <= 80, "the cursor must advance without repeating cards");
+                cursor = page["nextCursor"].clone();
+                if cursor.is_null() {
+                    return cards;
+                }
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !client.is_finished() {
+            assert!(Instant::now() < deadline, "the client did not finish reading the pages");
+            if let Ok(req) = requests.recv_timeout(Duration::from_millis(10)) {
+                assert!(req.dispatch.start());
+                let (request, _) = ControlRequest::new(req.method, req.params);
+                let crate::control::Outcome::Done(reply) = crate::control::handle(&mut app, &ctx, &request) else {
+                    panic!("faces.people should answer immediately");
+                };
+                req.reply.send(reply).unwrap();
+            }
+        }
+        assert_eq!(client.join().unwrap(), (0..80).collect::<Vec<_>>());
+    }
+
     /// The server refuses a client that signs in with the wrong token: nothing reaches the app.
     #[test]
     fn a_wrong_token_is_refused() {

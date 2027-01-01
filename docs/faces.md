@@ -320,9 +320,15 @@ the grid does.
 
 The cards come with the most photos first. The **Sort** menu in the header, left of the count, shows them **By name**
 instead: A to Z, ignoring capitals. The choice is saved with the window's settings; `people.sort {by?: "photos" | "name"}`,
-without `by`, switches between the two. `faces.people {sort?: "photos" | "name"}` lists the cards as data, in either order.
+without `by`, switches between the two.
 In a narrow window the menu loses its label and narrows, and the source's name and the way back to a person shorten, so
 nothing in the header overlaps.
+
+`faces.people {sort?: "photos" | "name", limit?, cursor?}` returns a page of cards as data, with the total card count and
+`nextCursor`. Start without a cursor and pass `nextCursor` as `cursor` with the same sort until it is `null`. An optional
+positive `limit` caps the number of cards. The serialized cards and their separators also have a 6 MiB budget per page.
+If the list changes between calls, start again without a cursor. A single card that exceeds the page budget returns an
+error.
 
 Right-click a person's card, or use **Rename Person…** on their page, to rename every face of that person in the library
 at once (`faces.renamePerson`). The name is matched the way the cards are grouped (trimmed, ignoring capitalization) and

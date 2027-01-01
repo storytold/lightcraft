@@ -59,6 +59,8 @@ The CLI signs in with a challenge handshake: the app first proves it holds the t
 never crosses the wire, so a program that took the port of an app that quit learns nothing. The window's
 requests run through the same control methods as `--control` ([control-protocol.md](control-protocol.md));
 replies are capped at 8 MiB on this channel, so ask for screenshots and renders with a `path` or a `maxSize`.
+For Named People, call `faces.people` through `command_run` or `cmd_faces_people`. Pass each returned `nextCursor`
+as `cursor` with the same `sort` until `nextCursor` is `null`.
 
 While agents may use LightCraft but it is closed, Settings › AI Agents › *When LightCraft is closed* decides
 (`--when-closed` overrides it for one session): open LightCraft and wait for it, work without a window, or an
