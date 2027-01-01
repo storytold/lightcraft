@@ -146,9 +146,11 @@ fn a_sigma_edition_code_only_the_file_has_does_not_hide_the_lens() {
         assert_eq!(find(&[other], fifty), None, "{other}");
     }
     // the name with the same code wins over the one without, wherever it stands
-    let (coded, plain) = ("Sigma 20mm f/1.4 DG HSM | Art 015", "Sigma 20mm f/1.4 DG HSM | A");
-    for names in [[coded, plain], [plain, coded]] {
-        assert_eq!(find(&names, "20mm F1.4 DG HSM | Art 015").as_deref(), Some(coded));
+    let plain = "Sigma 20mm f/1.4 DG HSM | A";
+    for coded in ["Sigma 20mm f/1.4 DG HSM | Art 015", "Sigma 20mm f/1.4 DG HSM | A 015"] {
+        for names in [[coded, plain], [plain, coded]] {
+            assert_eq!(find(&names, "20mm F1.4 DG HSM | Art 015").as_deref(), Some(coded));
+        }
     }
 }
 

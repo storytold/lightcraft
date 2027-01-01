@@ -484,7 +484,8 @@ fn name_score(db: &[String], exif: &[String], maker: &[String]) -> f64 {
 /// [`name_score`] when only one of the names has a Sigma edition code, the year in "Art 012": files write
 /// "35mm F1.4 DG HSM | Art 012", and the database often "Sigma 35mm f/1.4 DG HSM | A". The code then says nothing
 /// against the match, but every other word must agree, with A, C and S read as Art, Contemporary and Sports: "DG DN" for
-/// "DG HSM" is another lens of the same focal length and aperture. `None`: both have a code, or neither.
+/// "DG HSM" is another lens of the same focal length and aperture. Two names with a code match in full when they differ
+/// only in how they write the product line ("A 015", "Art 015"). `None`: no code in either, or coded names that differ.
 fn edition_score(db: &[&String], exif: &[&String]) -> Option<f64> {
     let line = |t: &str| match t {
         "a" | "art" => Some("a"),
@@ -494,14 +495,16 @@ fn edition_score(db: &[&String], exif: &[&String]) -> Option<f64> {
     };
     let is_code = |t: &str| t.len() == 3 && t.starts_with('0') && t.bytes().all(|b| b.is_ascii_digit());
     let code = |name: &[&String]| name.windows(2).position(|w| matches!(w, [l, c] if line(l).is_some() && is_code(c))).map(|i| i + 1);
+    let word = |t: &String| line(t).unwrap_or(t).to_string();
+    let all = |name: &[&String]| name.iter().map(|t| word(t)).collect::<std::collections::BTreeSet<String>>();
     let (coded, at, plain) = match (code(db), code(exif)) {
         (Some(at), None) => (db, at, exif),
         (None, Some(at)) => (exif, at, db),
-        _ => return None,
+        (Some(_), Some(_)) => return (all(db) == all(exif)).then_some(1.0),
+        (None, None) => return None,
     };
-    let word = |t: &String| line(t).unwrap_or(t).to_string();
     let rest: std::collections::BTreeSet<String> = coded.iter().enumerate().filter(|(i, _)| *i != at).map(|(_, t)| word(t)).collect();
-    let plain: std::collections::BTreeSet<String> = plain.iter().map(|t| word(t)).collect();
+    let plain = all(plain);
     // (a name with the same code is the better match)
     Some(if rest == plain { rest.len() as f64 / (rest.len() + 1) as f64 } else { 0.0 })
 }
