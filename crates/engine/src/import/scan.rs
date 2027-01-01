@@ -1,5 +1,6 @@
 use super::files::{
-    BrowsedFile, Expansion, Seen, browsed_files_changed, expand_report, expand_report_knowing, is_supported, probe_all, reusable_probes,
+    BrowsedFile, Expansion, Seen, browsed_files_changed, expand_report, expand_report_knowing, expand_shallow, is_supported, probe_all,
+    reusable_probes,
 };
 use super::types::ImportCandidate;
 use super::{HashMap, ListedFolders, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
@@ -143,6 +144,8 @@ pub struct ScanOutput {
     pub inaccessible: usize,
     /// Files inside the folders that are not a supported photo type (XMP sidecars not counted).
     pub unsupported: usize,
+    /// Entries of the folders left out because they couldn't be examined ([`Expansion::unexamined`]).
+    pub unexamined: usize,
     /// The folders the scan listed (kept with the probes, for the import that follows).
     pub listed: ListedFolders,
 }
@@ -407,6 +410,20 @@ pub fn scan_with(mut input: ScanInput, paths: &[String], progress: &ScanProgress
     out.unreadable = expansion.unreadable;
     out.inaccessible = expansion.inaccessible;
     out.unsupported = expansion.unsupported;
+    out.unexamined = expansion.unexamined;
+    out
+}
+
+/// [`scan_with`] that stays out of the subfolders of the folders in `paths`: only the photos directly in each one
+/// (and the files named) are looked at, once each however their paths are written.
+pub fn scan_shallow(input: ScanInput, paths: &[String], progress: &ScanProgress) -> ScanOutput {
+    let found = expand_shallow(paths, input.skip.as_deref(), crate::walk::Limits::default());
+    let mut out = scan_files(input, found.files, progress);
+    out.truncated = found.truncated;
+    out.unreadable = found.unreadable;
+    out.inaccessible = found.inaccessible;
+    out.unsupported = found.unsupported;
+    out.unexamined = found.unexamined;
     out
 }
 
@@ -573,5 +590,14 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
         out.push(c);
     }
     // (the walks' diagnostics are [`scan_with`]'s: these files were found already)
-    ScanOutput { candidates: out, probes: kept, truncated: false, unreadable: 0, inaccessible: 0, unsupported: 0, listed: input.listed }
+    ScanOutput {
+        candidates: out,
+        probes: kept,
+        truncated: false,
+        unreadable: 0,
+        inaccessible: 0,
+        unsupported: 0,
+        unexamined: 0,
+        listed: input.listed,
+    }
 }

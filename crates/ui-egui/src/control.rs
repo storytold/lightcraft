@@ -705,6 +705,8 @@ fn confirm_dialog(app: &mut LightcraftApp, ctx: &egui::Context) -> Outcome {
                     opts.error = r.as_ref().err().cloned();
                 }
                 app.ui.dialog = Some(d);
+            } else if matches!(d, crate::state::Dialog::Import { .. }) {
+                crate::import::review_closed(app);
             }
             wrap(r)
         }
@@ -727,6 +729,7 @@ fn cancel_dialog(app: &mut LightcraftApp, ctx: &egui::Context) -> Outcome {
     if matches!(app.ui.dialog, Some(crate::state::Dialog::Import { .. })) {
         app.renderer.forget_imports();
         app.review_listed = None;
+        crate::import::review_closed(app);
     }
     app.ui.dialog = None;
     ctx.request_repaint();

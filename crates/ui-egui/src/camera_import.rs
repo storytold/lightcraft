@@ -85,7 +85,9 @@ pub fn start(app: &mut LightcraftApp, id: &str, name: &str, album: Option<u64>) 
         return Err("an import is running".into());
     }
     // the review imports staged files: a read now could replace them or clean them away under it
-    if app.review_pending.is_some() || matches!(app.ui.dialog, Some(crate::state::Dialog::Import { .. })) {
+    // (the full-window screen shows them itself, in place of a source that isn't staged)
+    let in_the_way = matches!(&app.ui.dialog, Some(crate::state::Dialog::Import { opts }) if !opts.full || opts.staged);
+    if app.review_pending.is_some() || in_the_way {
         return Err("an import review is open".into());
     }
     crate::import::busy_synchronizing(app)?;

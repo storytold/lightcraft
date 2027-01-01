@@ -29,6 +29,7 @@ mod scan;
 mod sdk_tests;
 mod tags;
 mod task;
+mod workspace;
 
 #[cfg(test)]
 pub(crate) use body::grid_height;
@@ -45,6 +46,7 @@ use body::{RECIPE_CONTROLS, note_recipe_value};
 pub(crate) use scan::StoppingScans;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use scan::cards_seen;
+pub(crate) use scan::review_closed;
 #[cfg(test)]
 pub(crate) use scan::{HELD_RESOLVES, ScanEnd, scan_by_hand, stall_scan, stall_scan_of};
 pub use scan::{ScanTask, browse, open, open_staged, poll_scan, running};
@@ -54,6 +56,10 @@ pub(crate) use tags::tag_toggle;
 pub(crate) use tags::{insert_at_cursor, tag_help, template_field, unknown_tags_warning};
 pub(crate) use task::{AutoRetries, log_warnings, xmp_warnings_text};
 pub use task::{ImportTask, start, start_paths, tick};
+pub use workspace::settings::ImportSettings;
+pub(crate) use workspace::{
+    body as workspace_body, choose_album, choose_copy, fits as workspace_fits, leave_loupe, open as open_workspace, size as workspace_size,
+};
 
 /// The review and the watched folder offer the same layouts and fallback choices.
 pub(super) fn organize_picker(ui: &mut egui::Ui, id: &str, key: &str) -> Option<String> {
@@ -160,9 +166,45 @@ pub struct ImportDialog {
     /// decisions and album ids belong to that catalog, so the review is not shown or confirmed in another.
     #[serde(skip)]
     pub library: Option<u64>,
+    /// Shown as the full-window import screen ([`workspace`]) instead of the compact review.
+    pub full: bool,
+    /// Copy or Move: a folder inside the destination everything goes under ("" = none).
+    pub subfolder: String,
+    /// Copy with a rename template: the number `{seq}` starts at (0 counts as 1).
+    pub rename_start: usize,
+    /// The full-window screen: scan the subfolders of the chosen folders too (`Some(false)` = only the folders themselves).
+    pub subfolders: Option<bool>,
+    /// The full-window screen: `` (every photo), `new` (what the library doesn't have) or `folders` (grouped by destination).
+    pub filter: String,
+    /// The full-window screen: `` (capture time), `checked`, `name` or `type`, and whether it runs backwards.
+    pub sort: String,
+    pub sort_desc: bool,
+    /// The full-window screen: the photo the keyboard and the loupe are on.
+    pub active: Option<usize>,
+    /// The full-window screen: the active photo fills the middle instead of the grid.
+    pub loupe: bool,
+    /// The loupe shows the photo's own pixels instead of the whole photo.
+    pub zoomed: bool,
+    /// The loupe has the whole window: the sources and the options are out of the way.
+    pub wide: bool,
+    /// The photos highlighted in the grid: checking one of them checks them all.
+    #[serde(skip)]
+    pub highlighted: std::collections::BTreeSet<usize>,
+    /// The full-window screen: no source was chosen yet, so a card found connected is shown by itself.
+    #[serde(skip)]
+    pub awaits_card: bool,
+    /// Bring the active photo into view on the next frame.
+    #[serde(skip)]
+    pub reveal: bool,
+    /// Entries of the scanned folders left out because they couldn't be examined.
+    pub unexamined: usize,
     /// The source is a camera's staging folder: copy or move only.
     #[serde(skip)]
     pub staged: bool,
+    /// While the full-window screen reads its sources again: the check marks of the photos it listed before, by path.
+    /// A photo listed again keeps its mark ([`workspace::arrived`]).
+    #[serde(skip)]
+    pub kept_checks: std::collections::HashMap<String, bool>,
 }
 
 /// A candidate's file type, as the review groups them: its format, or its extension when the
@@ -348,9 +390,12 @@ impl ImportDialog {
     /// How many of the checked files come back as the photo Recently Deleted holds: the import restores
     /// those without copying or moving their files (only "Import as new" imports them like any other file).
     pub fn restored_count(&self) -> usize {
-        let restoring = self.on_deleted != "fresh";
         let checked = self.checked.iter().enumerate().filter(|(i, on)| **on && self.importable(*i));
-        checked.filter(|(i, _)| restoring && self.is_trashed(*i)).count()
+        checked.filter(|(i, _)| self.restores(*i)).count()
+    }
+    /// Whether candidate `i` comes back as the photo Recently Deleted holds, its file staying where it is, if imported.
+    pub fn restores(&self, i: usize) -> bool {
+        self.on_deleted != "fresh" && self.is_trashed(i)
     }
     /// How many files the import would take: [`ImportDialog::selected_paths`]'s length, without copying a path.
     pub fn selected_count(&self) -> usize {
@@ -372,6 +417,29 @@ impl ImportDialog {
             && app.session.library.as_ref().is_none_or(|l| l.on_disk)
             && (lightcraft_engine::import::uses_event(&self.rename)
                 || self.organize == "custom" && lightcraft_engine::import::folder_substitutes_event(&self.folder_template, ""))
+    }
+
+    /// The folder the copies go to (the subfolder asked for included); `None` when it is the library's and the
+    /// library is not on disk.
+    pub fn destination_root(&self, app: &LightcraftApp) -> Option<String> {
+        let chosen = self.destination.trim();
+        let root = if chosen.is_empty() { app.session.library.as_ref().map(|l| l.dir.join("Originals"))? } else { std::path::PathBuf::from(chosen) };
+        Some(self.under_subfolder(root))
+    }
+
+    /// The subfolder asked for, in `root` (the destination or the backup folder).
+    fn under_subfolder(&self, root: std::path::PathBuf) -> String {
+        // only names go under it: no way out (on Windows `D:x` is one component, but joined it would take the place of
+        // `root`; read on its own it is not a plain name)
+        let plain = |name: &std::ffi::OsStr| {
+            let mut parts = std::path::Path::new(name).components();
+            matches!(parts.next(), Some(std::path::Component::Normal(_))) && parts.next().is_none()
+        };
+        let names = std::path::Path::new(self.subfolder.trim()).components().filter_map(|c| match c {
+            std::path::Component::Normal(name) if plain(name) => Some(name.to_owned()),
+            _ => None,
+        });
+        names.fold(root, |path, name| path.join(name)).to_string_lossy().into_owned()
     }
 
     /// The `organize` param of `library.import` (`None` = the default, by day); an unusable

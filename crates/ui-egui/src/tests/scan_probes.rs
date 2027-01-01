@@ -75,6 +75,7 @@ fn a_scan_closed_with_its_cross_hands_back_its_probes_when_the_worker_ends() {
         unreadable: 0,
         inaccessible: 0,
         unsupported: 0,
+        unexamined: 0,
         listed: Default::default(),
     }))
     .unwrap();
