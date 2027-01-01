@@ -814,6 +814,16 @@ The bottom bar shows which photo of the grid and filmstrip is active, such as 61
   last step was then settings the photo no longer had. The new settings are now a History step, and the earlier edit
   stays listed to go back to (issue #7175).
 
+### An import the library refuses says why
+- When the library could not take the photos of an import (for example an older library in a folder that can't be written
+  to), the message counted them as "not readable". It now says that adding them failed, and why. Photos that were added
+  but could not be saved to disk yet are counted as added, with that reason.
+- A new album chosen for an import is made with its first photos. An import that adds none no longer leaves an empty
+  album behind (issue #6873).
+- Copying or moving photos into the library first asks whether the library's folder can be written to, and copies nothing
+  if it can't. A slow drive no longer holds the window while it answers, and the import can be cancelled meanwhile
+  (issue #6873).
+
 ## 0.24.0 (2026-12-24)
 
 ### Faces stay on the GPU after it once runs out of memory

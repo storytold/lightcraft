@@ -2586,6 +2586,97 @@ fn a_snapshot_that_landed_after_its_files_were_kept_is_tried_again() {
     assert!(j.take_kept().is_empty(), "told once");
 }
 
+/// Given a library left in its old format whose upgrade in the background lands but reports a failure, on a drive that then
+/// takes long to read, when the window polls it, then the poll does not wait for that read, which is the snapshot's own
+/// thread's to make; once it is done the failure is returned, and the files kept are told (review of #6905).
+#[test]
+fn polling_a_failed_background_upgrade_never_reads_the_drive() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use std::sync::{Arc, Mutex};
+    use std::thread::ThreadId;
+    use std::time::{Duration, Instant};
+
+    const LIMIT: Duration = Duration::from_secs(20);
+
+    #[derive(Clone)]
+    struct SlowToRead {
+        files: MemStore,
+        caller: ThreadId,
+        /// The snapshot is written, and says it was not.
+        lands: Arc<AtomicBool>,
+        failed: Arc<AtomicBool>,
+        /// The threads that read the snapshot after that. All but the caller's wait for `released`.
+        readers: Arc<Mutex<Vec<ThreadId>>>,
+        released: Arc<AtomicBool>,
+    }
+    impl Store for SlowToRead {
+        fn read(&mut self, name: &str) -> std::io::Result<Option<Vec<u8>>> {
+            if name == SNAPSHOT && self.failed.load(SeqCst) {
+                let reader = std::thread::current().id();
+                self.readers.lock().unwrap().push(reader);
+                let t0 = Instant::now();
+                while reader != self.caller && !self.released.load(SeqCst) && t0.elapsed() < LIMIT {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            self.files.read(name)
+        }
+        fn write_atomic(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+            if name != SNAPSHOT {
+                return self.files.write_atomic(name, data);
+            }
+            if self.lands.load(SeqCst) {
+                self.files.write_atomic(name, data)?;
+                self.failed.store(true, SeqCst);
+            }
+            Err(std::io::Error::other("the share went away"))
+        }
+        fn append(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+            self.files.append(name, data)
+        }
+        fn truncate(&mut self, name: &str, len: u64) -> std::io::Result<()> {
+            self.files.truncate(name, len)
+        }
+        fn remove(&mut self, name: &str) -> std::io::Result<()> {
+            self.files.remove(name)
+        }
+        fn describe(&self) -> String {
+            "slow to read".into()
+        }
+        fn background_writer(&self) -> Option<Box<dyn Store>> {
+            Some(Box::new(self.clone()))
+        }
+    }
+
+    let (files, _, _) = v6_library();
+    let caller = std::thread::current().id();
+    let store =
+        SlowToRead { files: files.clone(), caller, lands: Arc::default(), failed: Arc::default(), readers: Arc::default(), released: Arc::default() };
+    let (mut j, c, r) = Journal::open(Box::new(store.clone())).unwrap();
+    assert_eq!(r.upgraded_from, None, "left in its old format");
+    store.lands.store(true, SeqCst);
+    j.snapshot_in_background(&c).unwrap();
+    let t0 = Instant::now();
+    while store.readers.lock().unwrap().is_empty() && !j.snapshot_written() {
+        assert!(t0.elapsed() < LIMIT, "the snapshot never failed");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(!j.snapshot_written(), "the snapshot's own thread looks what is on the drive, and is held");
+    assert!(!j.poll().unwrap(), "nothing to finish yet, and nothing waited for");
+    assert!(j.upgrade_running() && j.take_kept().is_empty());
+    store.released.store(true, SeqCst);
+    let t0 = Instant::now();
+    while !j.snapshot_written() {
+        assert!(t0.elapsed() < LIMIT, "the snapshot's thread never ended");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let failed = j.poll().unwrap_err();
+    assert!(failed.to_string().contains("the share went away"), "{failed}");
+    assert!(!store.readers.lock().unwrap().contains(&caller), "polling reads nothing");
+    assert_eq!(snapshot_version(&files), u64::from(VERSION), "it did land");
+    assert_eq!(j.take_kept(), ["catalog.snap.v6-8", "catalog.log.v6-8"]);
+}
+
 /// Given a library left in its old format whose snapshot failed after its files were kept, when
 /// the snapshot is tried again (a compaction retries as the log grows), then the files are not
 /// copied again: a large library is not written out in full at every retry.
