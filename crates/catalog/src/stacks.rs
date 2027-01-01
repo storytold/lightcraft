@@ -340,9 +340,11 @@ impl Catalog {
         // a copy of a photo in a stacked bracket is no frame of another one
         let stacked = self.files_of(&sets);
         timed.retain(|x| !self.is_copy(x.2) || self.file_of(x.2).is_none_or(|path| !stacked.contains(path)));
-        // nor is the JPEG beside a raw that is a frame already or may become one
+        // nor is the JPEG beside a raw that is a frame already or may become one, or the raw of a JPEG in a stack merged as
+        // its JPEGs (a raw of another one isn't here)
         let raws = self.raw_shots(sets.iter().flatten().chain(timed.iter().map(|x| &x.2)));
-        timed.retain(|x| self.raw_beside(x.2, &raws).is_none());
+        let of_stacked: HashSet<PhotoId> = sets.iter().flatten().filter_map(|id| self.raw_beside(*id, &raws)).collect();
+        timed.retain(|x| self.raw_beside(x.2, &raws).is_none() && !of_stacked.contains(&x.2));
         sets.extend(self.loose_sets(timed));
         sets
     }
@@ -990,6 +992,8 @@ mod tests {
         }
         assert_eq!(c.bracket_sets(&jpegs), vec![jpegs.clone()], "the raws weren't asked for");
         c.apply(Op::RemoveStack { id: two }).unwrap();
+        let without_the_last_raw = [&jpegs[..], &raws[..2]].concat();
+        assert_eq!(c.bracket_sets(&without_the_last_raw), vec![jpegs.clone()], "one of the stacked JPEGs has no raw here");
         c.apply(Op::RemoveStack { id: of_jpegs }).unwrap();
         let tiff = frame(&mut c, "DSC_0.tif", "10:00:00", isos[0], None);
         let of_one_shot = c.alloc_stack_id();
