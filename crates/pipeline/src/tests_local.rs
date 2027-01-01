@@ -47,6 +47,53 @@ fn chroma(p: [u8; 4]) -> f32 {
 }
 
 #[test]
+fn a_mask_grade_follows_its_alpha_amount_and_eye() {
+    let src = Rgb32f::filled(W, H, [0.18; 3]);
+    let mut s = left_mask(LocalAdjustments::default());
+    let base = shot(&src, &s);
+    let mask = &mut s.masks[0];
+    mask.grading.global.hue = 35.0;
+    mask.grading.global.sat = 65.0;
+    mask.grading.global.lum = 15.0;
+    let full = shot(&src, &s);
+    let inside = |img: &Rgba8| img.get(W / 4, H / 2);
+    assert_ne!(inside(&base), inside(&full));
+    assert_eq!(full.get(3 * W / 4, H / 2), base.get(3 * W / 4, H / 2));
+
+    let photo_grade = DevelopSettings { grading: s.masks[0].grading, ..Default::default() };
+    let photo = shot(&src, &photo_grade);
+    assert!(inside(&photo).into_iter().zip(inside(&full)).all(|(a, b)| a.abs_diff(b) <= 1));
+
+    s.masks[0].adjust.amount = 50.0;
+    let half = shot(&src, &s);
+    let tint = |img: &Rgba8| chroma(inside(img));
+    assert!(tint(&base) < tint(&half) && tint(&half) < tint(&full));
+
+    s.masks[0].adjust.amount = 0.0;
+    assert_eq!(shot(&src, &s).data, base.data);
+    s.masks[0].adjust.amount = 100.0;
+    s.masks[0].set_section_enabled("grading", false);
+    assert_eq!(shot(&src, &s).data, base.data);
+    s.masks[0].set_section_enabled("grading", true);
+    assert_eq!(shot(&src, &s).data, full.data);
+    s.masks[0].visible = false;
+    assert_eq!(shot(&src, &s).data, base.data);
+}
+
+#[test]
+fn masks_with_the_same_id_keep_separate_grades() {
+    let src = Rgb32f::filled(W, H, [0.18; 3]);
+    let mut s = left_mask(LocalAdjustments::default());
+    s.masks[0].grading.global.lum = 45.0;
+    let expected = shot(&src, &s);
+    let mut other = s.masks[0].clone();
+    other.grading = Default::default();
+    other.components[0].invert = true;
+    s.masks.push(other);
+    assert_eq!(shot(&src, &s).data, expected.data, "the ungraded mask must not take the grade of the first mask");
+}
+
+#[test]
 fn local_clarity_changes_only_the_visible_mask() {
     // Two identical midtone edges, well inside and well outside the mask.
     let src = Rgb32f::from_fn(W, H, |x, _| [if x % (W / 2) < W / 4 { 0.10 } else { 0.28 }; 3]);

@@ -212,7 +212,8 @@ fn kelvin_ops() -> Vec<Op> {
 /// The changes a fixture's log holds: [`later_ops`], from format 7 on [`kelvin_ops`], from format 8 on a move of the
 /// History cursor, from format 9 on a preview-only recheck, from format 36 on a dated deletion and from
 /// format 37 on a photo described by a header probe, from format 38 on a mask's Curve, from format 40 on History
-/// export boundaries, from format 41 on a folder made through LightCraft and from format 42 on a mask's Color Mixer.
+/// export boundaries, from format 41 on a folder made through LightCraft, from format 42 on a mask color grade,
+/// and from format 43 on a mask's Color Mixer.
 fn fixture_ops(version: u32) -> Vec<Op> {
     let mut ops = later_ops();
     if version >= 7 {
@@ -274,6 +275,16 @@ fn fixture_ops(version: u32) -> Vec<Op> {
         let folder = "/pictures/2019/new".to_owned();
         let record = crate::FolderRecord { made: Some(folder.clone()), ..Default::default() };
         ops.push(Op::SetFolderRecord { folder, record: Some(record) });
+    }
+    if version >= crate::journal::MASK_GRADING_FORMAT_VERSION {
+        let settings = edited(|s| {
+            let mut mask = lightcraft_develop::Mask { id: 1, ..Default::default() };
+            mask.grading.shadows.hue = 205.0;
+            mask.grading.shadows.sat = 40.0;
+            mask.set_section_enabled("grading", false);
+            s.masks.push(mask);
+        });
+        ops.push(Op::SetDevelop { id: PhotoId(9), settings, label: "Mask Color Grading".into(), edited: Some("2026-10-11T11:00:00".into()) });
     }
     ops
 }

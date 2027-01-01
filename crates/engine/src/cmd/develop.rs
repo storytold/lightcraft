@@ -165,7 +165,7 @@ pub(crate) fn paste_items(
             if kept_own {
                 kept_profiles.insert(*id);
             }
-            Some((*id, d))
+            Some((*id, s.fit_carried_crop(*id, d, partial)))
         })
         .collect();
     let failed = super::negative::measure_unmeasured(s, &mut settings, partial);
@@ -676,7 +676,7 @@ pub fn specs() -> Vec<CommandSpec> {
                             let mut d = (*d).clone();
                             let info = s.source_info(id);
                             apply(&mut d, &info, crop_dims(s, id));
-                            let mut op = s.develop_op(id, d, &label)?;
+                            let mut op = s.develop_op(id, s.fit_constrained_crop(id, d), &label)?;
                             if single {
                                 s.note_history_control(&mut op, control.clone());
                             }
@@ -1988,7 +1988,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         if ctl == "wb.temp" || ctl == "wb.tint" {
                             nd.wb.mode = WbMode::Custom;
                         }
-                        s.develop_op(id, nd, &label)
+                        s.develop_op(id, s.fit_constrained_crop(id, nd), &label)
                     })
                     .collect();
                 let n = ops.len();

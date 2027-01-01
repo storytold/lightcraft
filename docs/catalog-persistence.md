@@ -5,9 +5,11 @@ the whole catalog, and `catalog.log`, one JSON line per change made since. Every
 its command returns; natively the log's own thread writes and fsyncs it right after, so appending a change never waits for the
 drive (a write that fails is held and retried, and switching the library or quitting waits for it). `library.compact` does
 wait: it writes and syncs its snapshot before it returns, and the first snapshot after a deferred upgrade copies the files
-it keeps on the caller's thread. Now and then the log is
-compacted into a new snapshot. This page covers when the log is compacted, what it costs, what a record in those files
-states, and what happens to a library's files when a newer version opens it.
+it keeps before that. Now and then the log is compacted into a new snapshot, natively on a worker thread, which copies
+those files too; the log's own thread then replaces the log with what was changed since. Native compaction attempts to
+flush the library directory after each rename. On Unix, it falls back to plain `fsync` if the full directory flush is
+unsupported. This page covers when the log is compacted, what it costs, what a record in those files states, and what
+happens to a library's files when a newer version opens it.
 
 ## When the log is compacted
 
@@ -169,10 +171,10 @@ copies of the files beside the library, byte for byte:
   in LightCraft (format 41) doesn't wait either: its record is logged under such a tag. The date a
   photo moved to Recently Deleted (format 36) doesn't wait either, and has no such tag: an older version replays the
   deletion and drops only the date, while a tag it refused would lock it out of the log after one deletion. Changes
-  carrying a mask's Curve require a format 38 snapshot first, and those carrying a mask's Color Mixer adjustments
-  require format 42. If an older snapshot or a replayed log record already contains enabled infrared settings, mask
-  effects, mask Curves or mask Color Mixer adjustments, or the snapshot
-  states other develop defaults than this version's, the library requires a successful upgrade to open. (If the
+  carrying a mask's Curve, Color Grading or Color Mixer adjustments require a snapshot in format 38, 42 or 43,
+  respectively. If an older snapshot or a replayed log record already contains enabled infrared settings, mask
+  effects, mask Curves, mask grading or mask Color Mixer adjustments, or the snapshot states other develop defaults
+  than this version's, the library requires a successful upgrade to open. (If the
   session ends without that snapshot, the next open keeps the log as it is then, which holds those changes, and tells
   so; the files kept earlier stay beside it.)
 - A library whose log was damaged is upgraded like any other. The upgrade notice names its kept snapshot and its kept

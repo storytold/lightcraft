@@ -770,7 +770,7 @@ impl Session {
         if let Some(p) = self.lut_profiles.iter().find(|p| p.id == id) {
             return Some((p.name.as_str(), p.group.as_str()));
         }
-        self.dcp_profiles.iter().find(|p| p.id == id).map(|p| (p.name.as_str(), crate::cmd::dcp_profiles::DCP_GROUP))
+        self.dcp_profiles.iter().find(|p| p.id == id).map(|p| (p.name.as_str(), p.group()))
     }
 
     /// Whether a photo's profile setting `id` names a profile this library can't render with: one that was deleted (a
@@ -797,7 +797,7 @@ impl Session {
             .dcp_profiles
             .iter()
             .filter(|p| self.media.camera_profiles.contains_key(&p.id))
-            .map(|p| (p.id.clone(), p.name.clone(), crate::cmd::dcp_profiles::DCP_GROUP.to_string()));
+            .map(|p| (p.id.clone(), p.name.clone(), p.group().to_string()));
         luts.chain(dcps).collect()
     }
 
@@ -914,7 +914,6 @@ impl Session {
         let item =
             |p: &ProfileInfo| json!({"id": p.id, "name": p.name, "group": p.group, "favorite": self.profile_favorites.iter().any(|f| f == p.id)});
         let imported = self.offered_profiles();
-        let fits = |id: &str| imported.iter().any(|p| p.0 == id) || !self.lut_profiles.iter().any(|p| p.id == id);
         let imported_item = |(id, name, group): &(String, String, String)| {
             let mut v = json!({"id": id, "name": name, "group": group, "favorite": self.profile_favorites.contains(id), "imported": true});
             if let Some(d) = self.dcp_profiles.iter().find(|d| &d.id == id) {
@@ -956,8 +955,8 @@ impl Session {
             let profiles: Vec<Value> = here.iter().filter(|l| l.group == g).filter_map(|l| look_item(&l.id)).collect();
             groups.push(json!({"name": g, "profiles": profiles}));
         }
-        // imported LUT profiles by their groups, then camera profiles
-        let mut lut_groups: Vec<&str> = self.lut_profiles.iter().filter(|p| fits(&p.id)).map(|p| p.group.as_str()).collect();
+        // imported LUT and camera profiles by their groups, then the camera profiles without a group of their own
+        let mut lut_groups: Vec<&str> = imported.iter().map(|p| p.2.as_str()).collect();
         lut_groups.sort_unstable();
         lut_groups.dedup();
         // the camera profiles' group once, last (a LUT group of the same name joins it rather than showing twice)

@@ -867,9 +867,12 @@ fn prefetch_neighbours(app: &mut LightcraftApp, main_area: Rect, ppp: f32, textu
         if app.renderer.prefetch_asked(slot, job.key) {
             continue;
         }
-        room -= 1;
         app.renderer.prefetch(slot, job, PREFETCH_PRIORITY);
-        app.renderer.note_ahead_cost(slot, cost);
+        // (nothing runs for one whose view is kept already)
+        if app.renderer.is_pending(slot) {
+            room -= 1;
+            app.renderer.note_ahead_cost(slot, cost);
+        }
     }
 }
 
@@ -2050,13 +2053,14 @@ pub(crate) fn overlay_shown(app: &LightcraftApp, m: &lightcraft_develop::Mask) -
     app.ui.mask_overlay || !mask_has_settings(m, bw)
 }
 
-/// Whether mask `m` changes the photo by itself: any adjustment off its default, a local Curve that isn't linear, a Color Mixer edit, or a
-/// Point Color sample of its own. (Its shape, Refine Edges included, is not a setting: it is what the overlay is for.)
+/// Whether mask `m` changes the photo by itself: any adjustment off its default, a local Curve that isn't linear, a Color Mixer edit, a
+/// Point Color sample, or a color grade of its own. (Its shape, Refine Edges included, is not a setting: it is what the overlay is for.)
 fn mask_has_settings(m: &lightcraft_develop::Mask, bw: bool) -> bool {
     m.adjust != lightcraft_develop::LocalAdjustments::default()
         || !m.curve.is_identity()
         || (!bw && !m.mixer.is_neutral())
         || !m.point_colors.is_empty()
+        || !m.grading.is_default()
 }
 
 /// Whether a mask is being shaped on the photo right now: a handle or the gradient dragged, a brush

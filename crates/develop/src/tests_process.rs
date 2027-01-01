@@ -234,3 +234,21 @@ fn old_masks_keep_their_json_and_preview_hash_until_a_mixer_edit() {
     assert!(edited.effective().masks[0].mixer.is_neutral());
     assert_eq!(edited.masks[0].mixer.orange.sat, -40.0);
 }
+
+#[test]
+fn mask_grade_keeps_even_render_neutral_edits_and_the_eye() {
+    let legacy = legacy();
+    let mut s = DevelopSettings::from_json(&legacy).unwrap();
+    assert!(s.masks[0].grading.is_default());
+    assert!(s.to_json()["masks"][0].get("grading").is_none());
+
+    let original_hash = s.hash64();
+    s.masks[0].grading.shadows.hue = 215.0;
+    assert!(s.masks[0].grading.is_neutral());
+    assert_ne!(s.hash64(), original_hash, "a hue is saved even before saturation is added");
+    s.masks[0].grading.shadows.sat = 45.0;
+    s.masks[0].set_section_enabled("grading", false);
+    let restored = DevelopSettings::from_json(&s.to_json()).unwrap();
+    assert_eq!(restored.masks[0], s.masks[0]);
+    assert!(restored.effective().masks[0].grading.is_default());
+}
