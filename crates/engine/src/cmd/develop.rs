@@ -89,6 +89,18 @@ pub(super) fn edit_if_changed(
     store_edit(s, id, d, label, names_wb, resolved)
 }
 
+/// The value of a control as its slider shows it: [`controls::get`], and for Convert Negative's Dynamic Range the
+/// automatic number while none is set. That slider is in Advanced, so in Simple too this is Advanced's range, which the
+/// conversion then leaves alone.
+pub(super) fn shown_value(d: &DevelopSettings, id: &str) -> Option<f64> {
+    if id != controls::RANGE {
+        return controls::get(d, id);
+    }
+    let mut d = d.clone();
+    d.negative.advanced = true;
+    Some(lightcraft_pipeline::negative::dynamic_range(&d))
+}
+
 fn store_edit(s: &mut Session, id: PhotoId, d: DevelopSettings, label: &str, names_wb: bool, resolved: bool) -> Result<Value> {
     s.names_wb = names_wb;
     if resolved {
@@ -700,7 +712,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 d.wb.mode = WbMode::Custom;
             }
-            let v = controls::get(&d, &c).unwrap_or(spec.default);
+            let v = shown_value(&d, &c).unwrap_or(spec.default);
             controls::set(&mut d, &c, v + delta);
             refit_crop_angle(c == CROP_ANGLE, before, &mut d, dims);
             s.names_wb = c.starts_with("wb.");
@@ -840,7 +852,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let wb = c.starts_with("wb.");
             edit_if_changed(s, "develop.resetControl", spec.label, wb, wb, |d| {
                 let before = d.crop.geometry;
-                controls::set(d, &c, spec.default);
+                controls::reset(d, &c);
                 refit_crop_angle(c == CROP_ANGLE, before, d, dims);
                 Ok(())
             })
@@ -1208,7 +1220,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Channel Mixer Neutral",
             [],
             None,
-            "Params: {x, y} normalized image coords (0..1) of a spot that should be neutral (white or grey). Returns: {scaled: the factor (0..1] the new mixer was scaled down by to fit the ±200 % sliders, 1 when it fit; darker: the stops the photo came out darker by because of that scaling, log2(1/scaled), 0 when none; mixer: the new mixer as {red, green, blue} rows of {red, green, blue} percentages}. Notes: the mixer and switching the section on (when its eye was off) are one undo step; Exposure is never changed; the white balance is read as the render does (Color's eye off means its defaults); a mask's local temperature/tint is not modelled, as the mixer is global; the spot keeps the brightness it has with no mix (through Calibration, before its shadow tint), whatever mix the pick starts from, so picking the same spot again changes nothing; refused (bad params) when the spot or the mixer can't be made neutral",
+            "Params: {x, y} normalized image coords (0..1) of a spot that should be neutral (white or grey). Returns: {scaled: the factor (0..1] the new mixer was scaled down by to fit the ±200 % sliders, 1 when it fit; darker: the mixer's gain reduction from that scaling in stops, log2(1/scaled), 0 when none (not a promise of how the spot looks: a saturated spot past the display peak can still look brighter than before); mixer: the new mixer as {red, green, blue} rows of {red, green, blue} percentages}. Notes: the mixer and switching the section on (when its eye was off) are one undo step; Exposure is never changed; the white balance is read as the render does (Color's eye off means its defaults); a mask's local temperature/tint is not modelled, as the mixer is global; the spot keeps the brightness it has with no mix (through Calibration, before its shadow tint), whatever mix the pick starts from, so picking the same spot again changes nothing; refused (bad params) when the spot or the mixer can't be made neutral",
             has_active,
             |s, p| {
                 let (x, y) = (f64_req(p, "x", "develop.mixerNeutralPick")?, f64_req(p, "y", "develop.mixerNeutralPick")?);
@@ -1257,9 +1269,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 };
                 let (mixer, scaled) = lightcraft_pipeline::colorops::mixer_neutral(&current, c.map(f64::from), calib)
                     .map_err(|e| bad("develop.mixerNeutralPick", e))?;
-                // A mixer scaled down to fit the ±200 % sliders is a gain lost: the photo comes out
-                // darker by log2(1/scaled) stops, and the result says so (`darker`) for the picker's
-                // message. Exposure is left alone. Testers of the PR found that raising Exposure to
+                // A mixer scaled down to fit the ±200 % sliders is a gain lost: log2(1/scaled) stops, which
+                // the result gives (`darker`) for the picker's message (the spot itself can still look
+                // brighter: past the display peak a saturated colour is shown under its luminance).
+                // Exposure is left alone. Testers of the PR found that raising Exposure to
                 // make up for it piled up: the next pick can't tell the Exposure an earlier pick
                 // added from the photographer's own, so picking the same spot again, or after
                 // another mix, added the raise again each time.
@@ -1969,7 +1982,7 @@ pub fn specs() -> Vec<CommandSpec> {
                             }
                         }
                         let before = nd.crop.geometry;
-                        let v = controls::get(&nd, &ctl).unwrap_or(spec.default);
+                        let v = shown_value(&nd, &ctl).unwrap_or(spec.default);
                         controls::set(&mut nd, &ctl, v + delta);
                         refit_crop_angle(ctl == CROP_ANGLE, before, &mut nd, crop_dims(s, id));
                         if ctl == "wb.temp" || ctl == "wb.tint" {

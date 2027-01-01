@@ -225,7 +225,7 @@ fn grain_past_white_shows_through_a_cube_lut_as_in_srgb() {
 /// out leaves no tint.
 #[test]
 fn a_cube_lut_keeps_a_dark_colour_outside_srgb_whatever_chroma_its_srgb_colour_has() {
-    let space = color_table::ContinueSpace::new(&OutputSpace::ProPhoto.from_working(), 1.0);
+    let space = color_table::ContinueSpace::new(&OutputSpace::ProPhoto.from_working(), 1.0, true);
     let identity = cube_of(33, [0.0, 1.0], |c| c);
     let grey = cube_of(33, [0.0, 1.0], |c| [(c[0] + c[1] + c[2]) / 3.0; 3]);
     let dark = 1.0 / 64.0;
@@ -357,7 +357,7 @@ fn the_cache_charges_a_cube_lut_for_all_it_keeps_allocated() {
     for (title, data) in [(Some("x".repeat(color_table::CACHE_BUDGET)), vec![[0.5f32; 3]; 8]), (None, spare)] {
         let lut = Arc::new(crate::lut::Lut3d { size: 2, data, domain_min: [0.0; 3], domain_max: [1.0; 3], title });
         let held = Arc::downgrade(&lut);
-        let table = color_table::ColorTable::of_cube(lut);
+        let table = color_table::ColorTable::of_cube(lut, true);
         assert!(table.bake_cube(&to_out, 0.5).is_some());
         drop(table);
         assert!(held.upgrade().is_none(), "the cache keeps the LUT of a removed profile alive");
@@ -369,7 +369,7 @@ fn the_cache_charges_a_cube_lut_for_all_it_keeps_allocated() {
 /// output matrix and Amount: the next render with them neither bakes nor rewrites it.
 #[test]
 fn a_cube_luts_final_bake_is_cached_per_matrix_and_amount() {
-    let table = color_table::ColorTable::of_cube(Arc::new(cube_of(17, [0.0, 1.0], |c| c.map(|v| v * v))));
+    let table = color_table::ColorTable::of_cube(Arc::new(cube_of(17, [0.0, 1.0], |c| c.map(|v| v * v))), true);
     let to_out = OutputSpace::DisplayP3.from_working();
     let before = color_table::computing::count();
     let (first, k) = table.bake_cube(&to_out, 0.5).unwrap();
