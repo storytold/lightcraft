@@ -118,9 +118,19 @@ fn dcp_files_excluding(paths: &[String], library: Option<&Path>) -> Vec<(PathBuf
     for p in paths {
         let path = Path::new(p);
         if path.is_dir() {
+            // resolve `.` / `..` at the end of the selected folder so its real name is used while preserving aliases
+            let resolved_root = matches!(path.components().next_back(), Some(std::path::Component::CurDir | std::path::Component::ParentDir))
+                .then(|| crate::import::browse_path(path).ok())
+                .flatten();
             for f in crate::walk::files_in(path, library, crate::walk::Limits::default(), is_dcp).files {
-                let group =
-                    f.ancestors().skip(1).take_while(|d| d.starts_with(path)).map(group_of_folder).find(|g| !g.is_empty()).unwrap_or_default();
+                let group = f
+                    .ancestors()
+                    .skip(1)
+                    .take_while(|d| d.starts_with(path))
+                    .map(|d| if d == path { resolved_root.as_deref().unwrap_or(d) } else { d })
+                    .map(group_of_folder)
+                    .find(|g| !g.is_empty())
+                    .unwrap_or_default();
                 out.push((f, Some(group)));
             }
         } else if is_dcp(path) {
@@ -155,7 +165,8 @@ pub fn import_files(s: &mut Session, paths: &[String]) -> Result<(Vec<Value>, Ve
     let dir = profiles_dir(s);
     // (a folder that can't be made fails each file's copy, reported with them, as for `.cube` and XMP profiles)
     let dir_error = super::lut_profiles::ready_profiles_dir(dir.as_deref());
-    let (mut imported, mut failed) = (Vec::new(), Vec::new());
+    let (mut imported, mut failed): (Vec<Value>, Vec<Value>) = (Vec::new(), Vec::new());
+    let mut by_id: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut taken: std::collections::HashSet<String> = s.dcp_profiles.iter().map(|x| x.id.clone()).collect();
     let mut next = std::collections::HashMap::new();
     let library = s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone());
@@ -198,7 +209,12 @@ pub fn import_files(s: &mut Session, paths: &[String]) -> Result<(Vec<Value>, Ve
             if let Some(g) = group {
                 p.group = g;
             }
-            imported.push(json!({"id": p.id, "name": p.name, "cameraModel": p.camera_model, "group": p.group(), "existing": true}));
+            if let Some(&i) = by_id.get(&p.id) {
+                imported[i]["group"] = json!(p.group());
+            } else {
+                by_id.insert(p.id.clone(), imported.len());
+                imported.push(json!({"id": p.id, "name": p.name, "cameraModel": p.camera_model, "group": p.group(), "existing": true}));
+            }
             // what its copy holds now is what renders from now on (one not loaded, or loaded from other bytes)
             s.media.camera_profiles.insert(p.id.clone(), loaded);
             continue;
@@ -227,6 +243,7 @@ pub fn import_files(s: &mut Session, paths: &[String]) -> Result<(Vec<Value>, Ve
         };
         s.media.camera_profiles.insert(id.clone(), loaded);
         let entry = DcpEntry { id: id.clone(), name: name.clone(), camera_model: profile.camera_model.clone(), file, group };
+        by_id.insert(id.clone(), imported.len());
         imported.push(json!({"id": id, "name": name, "cameraModel": profile.camera_model, "group": entry.group()}));
         s.dcp_profiles.push(entry);
     }

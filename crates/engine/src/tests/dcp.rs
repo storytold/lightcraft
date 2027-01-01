@@ -927,6 +927,44 @@ fn importing_a_folder_containing_the_open_library_keeps_saved_groups() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Importing a folder through a path ending in `..` (or `.`) still resolves its folder name for grouping, and
+/// byte-identical copies in two different folders in one import report one row with the final group.
+#[test]
+fn dot_dot_folder_keeps_its_group_and_duplicate_copies_report_one_final_group() {
+    let dir = temp_dir("dotdot-and-dupes");
+    let film = dir.join("Film Looks");
+    let sub = film.join("Sub");
+    let pack_a = dir.join("Pack A");
+    let pack_b = dir.join("Pack B");
+    for d in [&sub, &pack_a, &pack_b] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let swap = write_dcp(&swapping_profile("Swap")).unwrap();
+    std::fs::write(film.join("Swap.dcp"), &swap).unwrap();
+    let twin = write_dcp(&swapping_profile("Twin")).unwrap();
+    std::fs::write(pack_a.join("Twin.dcp"), &twin).unwrap();
+    std::fs::write(pack_b.join("Twin.dcp"), &twin).unwrap();
+
+    let mut s = Session::new().with_fs();
+    // 1. Named path and `Sub/..` path both resolve to "Film Looks".
+    let r1 = s.execute("profile.import", &json!({"paths": [film.to_string_lossy()]})).unwrap();
+    let id = r1["imported"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(s.profile_info(&id).map(|(_, g)| g), Some("Film Looks"));
+    let via_parent = sub.join("..");
+    let r2 = s.execute("profile.import", &json!({"paths": [via_parent.to_string_lossy()]})).unwrap();
+    assert_eq!(r2["imported"][0]["group"], json!("Film Looks"), "path ending in .. keeps group: {r2}");
+    assert_eq!(s.profile_info(&id).map(|(_, g)| g), Some("Film Looks"));
+
+    // 2. Identical copies in two folders in one batch produce one row with the final group and no `existing` flag.
+    let r3 = s.execute("profile.import", &json!({"paths": [pack_a.to_string_lossy(), pack_b.to_string_lossy()]})).unwrap();
+    let rows = r3["imported"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "one row per profile id: {r3}");
+    assert_eq!(rows[0]["group"], json!("Pack B"), "{r3}");
+    assert!(rows[0].get("existing").is_none(), "newly imported in this batch: {r3}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Renaming and deleting an imported profile group also moves and deletes folder-grouped camera profiles (both
 /// DCP-only groups and mixed LUT + DCP groups), leaving ungrouped profiles in Camera Profiles alone.
 #[test]
