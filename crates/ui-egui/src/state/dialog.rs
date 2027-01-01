@@ -108,6 +108,16 @@ pub struct NameEdit {
     pub fresh: bool,
 }
 
+/// One group of the import-warnings report: the key its collapsing header keeps its open
+/// state under, the group's line, and every member's detail line — text built once when
+/// the report opens, not on every repaint (#4429).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct WarningGroup {
+    pub key: String,
+    pub header: String,
+    pub details: Vec<String>,
+}
+
 impl NameEdit {
     /// Once the slot changes, even Undo or an identical replacement cannot
     /// prove it holds the face whose name the user began typing.
@@ -129,6 +139,18 @@ pub enum Dialog {
         library: Option<String>,
         details: Vec<String>,
         first: Option<u64>,
+    },
+    /// The full report behind an import's warning toast: the same groups, each openable to
+    /// every photo's line. Pressing the toast opens it; closing it clears the toast it
+    /// emptied (#3050, #4429).
+    ImportWarnings {
+        /// The groups as display lines, built once when the report opens: a repaint lays
+        /// them out and never regroups or reformats them (#4429).
+        groups: std::sync::Arc<Vec<WarningGroup>>,
+        /// The toast this report emptied, as its text and expiry: closing clears that
+        /// toast and no other that arrived while the report was open (#4429).
+        #[serde(default)]
+        toast: Option<(String, f64)>,
     },
     /// A finished panorama that left photos out: its message and the omitted files' paths, taken from the final
     /// result (the preview registered smaller copies and can leave out other photos).

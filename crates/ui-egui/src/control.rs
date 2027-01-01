@@ -682,7 +682,8 @@ fn execute(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest) -
     wrap(r)
 }
 
-/// `ui.dialog.confirm`: the open dialog's OK button.
+/// `ui.dialog.confirm`: the open dialog's OK button. A report closed by its confirm shares
+/// the toast cleanup with every other close (#4429).
 fn confirm_dialog(app: &mut LightcraftApp, ctx: &egui::Context) -> Outcome {
     if crate::panels::trash_files::checking(app) {
         return err(crate::i18n::tr(crate::panels::trash_files::CHECKING));
@@ -709,6 +710,9 @@ fn confirm_dialog(app: &mut LightcraftApp, ctx: &egui::Context) -> Outcome {
                     opts.error = r.as_ref().err().cloned();
                 }
                 app.ui.dialog = Some(d);
+            } else {
+                // a report closed by its confirm shares the toast cleanup with every other close (#4429)
+                crate::dialogs::report_toast_goes_with(&d, &mut app.ui);
             }
             wrap(r)
         }
@@ -716,7 +720,9 @@ fn confirm_dialog(app: &mut LightcraftApp, ctx: &egui::Context) -> Outcome {
     }
 }
 
-/// `ui.dialog.cancel`: the open dialog's Cancel button.
+/// `ui.dialog.cancel`: the open dialog's Cancel button. The report's own toast goes with it,
+/// shared with confirm and the GUI close - a toast that arrived while the report was open stays
+/// (#4429).
 fn cancel_dialog(app: &mut LightcraftApp, ctx: &egui::Context) -> Outcome {
     // closing the Immich dialog stops a running import first; an active one instead
     // takes the same cancellation path as its Cancel button, keeping completed downloads
@@ -732,7 +738,10 @@ fn cancel_dialog(app: &mut LightcraftApp, ctx: &egui::Context) -> Outcome {
         app.renderer.forget_imports();
         app.review_listed = None;
     }
-    app.ui.dialog = None;
+    let closed = app.ui.dialog.take();
+    if let Some(closed) = &closed {
+        crate::dialogs::report_toast_goes_with(closed, &mut app.ui);
+    }
     ctx.request_repaint();
     ok(Value::Null)
 }

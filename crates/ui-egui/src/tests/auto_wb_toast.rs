@@ -133,7 +133,7 @@ fn a_toast_written_directly_leaves_the_kept_warning() {
     h.step();
     h.app.set_simulated_clock(Some(100.0));
     h.app.run("develop.merge", json!({"settings": {"negative": {"enabled": true}}})).unwrap();
-    h.app.ui.toast = Some(("Layout restored".into(), 102.0, None));
+    h.app.ui.toast = Some(("Layout restored".into(), 102.0, None, None));
     let toast = shown(&h);
     assert!(toast.contains("Layout restored") && toast.contains("Auto white balance kept"), "{toast}");
 }
