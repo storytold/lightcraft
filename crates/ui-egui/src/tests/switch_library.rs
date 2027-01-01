@@ -398,7 +398,7 @@ fn a_library_chosen_in_open_library_says_it_is_opening_before_it_opens() {
     let dir = temp("open-picked-message");
     let second = dir.join("second");
     let mut app = app_in(&dir);
-    let answer: std::sync::Arc<std::sync::Mutex<Vec<std::sync::mpsc::Sender<Vec<String>>>>> = Default::default();
+    let answer: std::sync::Arc<std::sync::Mutex<Vec<std::sync::mpsc::Sender<crate::pick::Answer>>>> = Default::default();
     let a = answer.clone();
     app.services.picker = Some(Box::new(move |_| {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -408,7 +408,7 @@ fn a_library_chosen_in_open_library_says_it_is_opening_before_it_opens() {
     let mut h = crate::headless::Headless::new(app, [1200.0, 800.0], 1.0);
     h.settle(std::time::Duration::from_secs(10));
     assert_eq!(h.app.run("app.openLibrary", json!({})).unwrap(), serde_json::Value::Null);
-    answer.lock().unwrap()[0].send(vec![second.to_string_lossy().into_owned()]).unwrap();
+    answer.lock().unwrap()[0].send(Ok(vec![second.to_string_lossy().into_owned()])).unwrap();
     let t = std::time::Duration::from_secs(5);
     assert!(h.step_until(t, |h| h.app.opening_library.is_some()), "the answer waits");
     assert_eq!(h.app.session.library.as_ref().map(|l| l.dir.clone()), Some(dir.join("first")), "not opened yet");

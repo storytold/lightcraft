@@ -5758,6 +5758,7 @@ dependencies = [
  "craft-update",
  "eframe",
  "egui",
+ "lightcraft-cameras",
  "lightcraft-codecs",
  "lightcraft-engine",
  "lightcraft-raster",

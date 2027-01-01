@@ -201,6 +201,12 @@
 - Guided Upright doesn't come across yet (Lightroom's guides aren't read), and the import report says so. The
   report no longer lists Lightroom's Upright analysis fields as adjustments that weren't imported.
 
+### Export shows the file size before you export
+- The Export dialog says how large the export will be, next to the number of photos, in every format. For one photo it is the size the file will have with the
+  settings chosen. For several, up to eight spread through them are exported in memory and the rest projected from those. It is worked out in the background a moment after
+  the settings change, and nothing is written. When the first photo has AI Denoise or AI Defringe on and it hasn't run yet,
+  the dialog says to open that photo.
+
 ### Export with Previous tells automation how it went
 - In the desktop app, a control or MCP client that runs Export with Previous to a saved folder now gets its answer
   once the folder has been checked: what the export gave, the Export dialog that opened to choose another folder, or
@@ -665,6 +671,9 @@
   of the other selected photos, and the photo itself no longer counts as cropped. A few other sizes had the same
   rounding, such as 7728 × 5152 with 3 × 2 (issue #7398).
 
+- On Windows, choosing photos on a camera or phone in the Import Photos dialog says that they have no path there, and
+  that **File ▸ Import from Device** imports them. Nothing happened before (#4155).
+
 ### Thumbnails load ahead while you review an import
 - The review before an import loads the thumbnails in view first, from the top, and then those of the next rows in the
   direction you scroll, up to two screens of them, so they are mostly there when you get to them.
@@ -753,6 +762,9 @@
 - A raw shown from its embedded preview is developed from its raw data once a version of LightCraft can read it. When
   you located such a photo's moved file and its old Smart Preview couldn't be replaced, the photo kept the embedded
   preview without a word. A notice now says so, why, and how to try again (issue #7342).
+
+### See where you are in the photos
+The bottom bar shows which photo of the grid and filmstrip is active, such as 612 / 1807. It follows the sort order and the filter, and is left out when the window is too narrow for it.
 
 ## 0.24.0 (2026-12-24)
 

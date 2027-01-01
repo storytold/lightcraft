@@ -40,14 +40,12 @@ pub(crate) fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::
                         d = d.set_file_name(n);
                     }
                     let s = |p: std::path::PathBuf| p.to_string_lossy().to_string();
-                    let paths: Vec<String> = match req.kind {
-                        PickKind::Files => d.pick_files().unwrap_or_default().into_iter().map(s).collect(),
-                        PickKind::File => d.pick_file().map(s).into_iter().collect(),
-                        PickKind::Folder => d.pick_folder().map(s).into_iter().collect(),
-                        PickKind::Save => d.save_file().map(s).into_iter().collect(),
+                    let paths = match req.kind {
+                        PickKind::Save => Ok(d.save_file().into_iter().collect()),
+                        kind => d.open(kind),
                     };
                     // the app may have quit meanwhile: nobody to tell
-                    let _ = tx.send(paths);
+                    let _ = tx.send(paths.map(|paths: Vec<std::path::PathBuf>| paths.into_iter().map(s).collect()));
                     repaint.request_repaint();
                 })
                 .map_err(|e| format!("could not start the file dialog: {e}"))?;
