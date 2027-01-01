@@ -545,9 +545,9 @@ fn manifest_help(ui: &mut egui::Ui, t: &Tokens) {
     let help = egui::CollapsingHeader::new(tr("Model manifest help")).id_salt("denoiseManifestHelp").show(ui, |ui| {
         hint(ui, t, "Save denoise-model.json beside the ONNX file. This example describes the format; tile, overlap and gain must match your model. A manifest cannot make an incompatible ONNX model compatible.");
         hint(ui, t, "Required: id, name, version, domain, tile, overlap and gain. Use a unique id of 1–64 lowercase letters, digits, dots, underscores or hyphens, starting with a letter or digit. Do not use builtin. name allows 1–80 characters; version allows 1–40.");
-        hint(ui, t, "domain must be bayerToRgb: packed Bayer input, RGB output. tile is the model's input size in packed cells: a multiple of 16 from 64 to 2048. overlap must be even, at least 16 and less than half of tile.");
-        hint(ui, t, "gain uses kind: none when output and input have the same scale. For matchMean, supply nominal (0.000001–1000000000000) and max_deviation (0–0.5). These values describe the model, not the desired denoising strength.");
-        hint(ui, t, "Optional: licence, source, sha256, sizeBytes and provenance. source must be an HTTPS address; sha256 is 64 lowercase hexadecimal digits; sizeBytes is the ONNX file size, up to 2 GiB. The JSON file may be at most 64 KiB.");
+        hint(ui, t, "domain is bayerToRgb (packed Bayer input, RGB output) or linearRgb (demosaiced RGB in and out, for X-Trans and other sensors too). tile is the model's input size, in packed cells for bayerToRgb and in pixels for linearRgb: a multiple of 16 from 64 to 2048. overlap must be even, at least 16 and less than half of tile.");
+        hint(ui, t, "gain uses kind: none when output and input have the same scale. For matchMean, supply nominal (0.000001–1000000000000; a linearRgb model may also use a negative one) and max_deviation (0–0.5). These values describe the model, not the desired denoising strength.");
+        hint(ui, t, "Optional: space, licence, source, sha256, sizeBytes and provenance. space is for linearRgb only: cameraRgb (when left out) or linRec2020. source must be an HTTPS address; sha256 is 64 lowercase hexadecimal digits; sizeBytes is the ONNX file size, up to 2 GiB. The JSON file may be at most 64 KiB.");
         ui.label(RichText::new(MANIFEST_EXAMPLE).monospace());
         if crate::button::Button::new("Copy JSON example").widget("denoise:copyManifestExample").show(ui).clicked() {
             ui.ctx().copy_text(MANIFEST_EXAMPLE.to_owned());

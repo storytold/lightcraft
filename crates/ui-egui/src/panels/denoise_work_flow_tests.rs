@@ -276,18 +276,25 @@ impl Review {
             .or_else(|| self.nodes.iter().find(|node| node.name.as_deref() == Some(name) && node.role == "ComboBox").and_then(|node| node.rect))
     }
     fn reveal(&mut self, name: &str) -> Rect {
+        // the page scrolls inside the Settings window: a control past the page's edge is on screen but cannot be clicked
+        let view = self.rect("settings:pageRoom").map_or(egui::Rangef::new(0.0, self.size.y), |room| room.y_range());
         for _ in 0..10 {
-            if let Some(rect) = self.rect(name)
-                && rect.min.y >= 0.0
-                && rect.max.y < self.size.y
-            {
-                return rect;
+            // (a control registers what the page's edge leaves of it: nothing, for one that is past it)
+            let shown = |rect: &Rect| rect.is_positive() && rect.min.y >= view.min && rect.max.y <= view.max + 0.5;
+            if let Some(rect) = self.rect(name).filter(shown) {
+                // the page may still be gliding: the place to click is where it comes to rest
+                self.idle(30);
+                if self.rect(name) == Some(rect) {
+                    return rect;
+                }
+                continue;
             }
+            let above = self.rect(name).is_some_and(|rect| rect.min.y < view.min);
             self.frame(vec![
                 Event::PointerMoved(egui::pos2(self.size.x / 2.0, self.size.y / 2.0)),
                 Event::MouseWheel {
                     unit: egui::MouseWheelUnit::Point,
-                    delta: egui::vec2(0.0, -180.0),
+                    delta: egui::vec2(0.0, if above { 180.0 } else { -180.0 }),
                     phase: egui::TouchPhase::Move,
                     source: egui::MouseWheelSource::Unknown,
                     modifiers: Modifiers::NONE,
@@ -391,7 +398,12 @@ impl Review {
         for _ in 0..180 {
             self.key(Key::Tab, reverse);
             let id = self.ctx.memory(|m| m.focused());
-            let response = id.and_then(|id| self.ctx.read_response(id));
+            let mut response = id.and_then(|id| self.ctx.read_response(id));
+            // (a control past the page's edge: the page glides to it)
+            if response.as_ref().is_some_and(|r| r.rect != r.interact_rect) {
+                self.idle(30);
+                response = id.and_then(|id| self.ctx.read_response(id));
+            }
             trace.push(format!("{:?}: {:?}", id, response.as_ref().map(|r| (r.rect, r.interact_rect))));
             if let (Some(response), Some(rect)) = (response, self.rect(name))
                 && (response.rect == rect || response.interact_rect == rect)
