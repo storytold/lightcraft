@@ -1186,6 +1186,7 @@ fn a_library_folder_swapped_for_a_link_is_no_longer_the_librarys_own() {
     std::os::unix::fs::symlink(&elsewhere, &lib).unwrap();
     assert!(!library_owned(&s, Some(&dir), &file), "a link to somewhere else now stands at its name");
     let _ = std::fs::remove_dir_all(&base);
+}
 
 /// Camera profiles imported from a folder are listed in a group named after it, as LUT profiles are; one imported on
 /// its own stays in Camera Profiles until it is imported again from a folder, and the group is kept with the library.
