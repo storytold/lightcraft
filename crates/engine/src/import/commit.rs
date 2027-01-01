@@ -3,6 +3,7 @@ use super::files::copy_into;
 use super::job::{
     CopyOutput, OnDemandHash, Prepared, PreparedItem, ReadyFile, RestoreCheck, RestorePaths, RestoreTarget, normalize_import_path, restore_stamp,
 };
+use super::trash_files::TrashCheck;
 use super::types::{BackupCopy, Duplicate, FileFacts, ImportOptions, ImportReport, Kept, Moved, NotMeasured, OnDeleted};
 use super::{HashMap, MediaKind, Op, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
 
@@ -848,19 +849,46 @@ fn prepared_hashes(s: &Session, opts: &ImportOptions, items: &[PreparedItem]) ->
 }
 
 /// Deleted records that Fresh can replace, indexed by their last known hash and path.
-fn fresh_replacement_targets(s: &Session, on_deleted: OnDeleted) -> (HashMap<String, PhotoId>, HashMap<String, PhotoId>) {
-    let (mut hashes, mut paths) = (HashMap::new(), HashMap::new());
-    if on_deleted == OnDeleted::Fresh {
-        for photo in s.catalog.photos().filter(|p| p.deleted) {
-            if let Some(hash) = &photo.content_hash {
-                hashes.insert(hash.clone(), photo.id);
-            }
-            if let Source::File { path } = &photo.source {
-                paths.insert(path.clone(), photo.id);
+#[derive(Default)]
+struct FreshTargets {
+    by_hash: HashMap<String, PhotoId>,
+    by_path: HashMap<String, Vec<PhotoId>>,
+    /// The files this batch moved that belong to deleted photos, as found while it was prepared: no disk is asked here.
+    moved: HashMap<String, Vec<String>>,
+    /// Why any other moved file may belong to one of them too ([`TrashFiles::unchecked`](super::trash_files::TrashFiles::unchecked)).
+    unchecked: Option<String>,
+    files: Option<std::sync::Arc<super::trash_files::TrashFiles>>,
+}
+
+impl FreshTargets {
+    fn new(s: &Session, on_deleted: OnDeleted, trash: Option<TrashCheck>) -> Self {
+        let mut targets = Self::default();
+        if on_deleted == OnDeleted::Fresh {
+            for photo in s.catalog.photos().filter(|p| p.deleted) {
+                if let Some(hash) = &photo.content_hash {
+                    targets.by_hash.insert(hash.clone(), photo.id);
+                }
+                if let Source::File { path } = &photo.source {
+                    targets.by_path.entry(path.clone()).or_default().push(photo.id);
+                }
             }
         }
+        if let Some(trash) = trash {
+            let deleted = targets.by_path.iter().flat_map(|(path, ids)| ids.iter().map(|id| (*id, path.as_str())));
+            targets.unchecked = trash.files.unchecked(deleted);
+            targets.moved = trash.at;
+            targets.files = Some(trash.files);
+        }
+        targets
     }
-    (hashes, paths)
+
+    /// The records whose file is `source`, however its path is spelled, or that are a link to it. A Move takes that file
+    /// away, so they are replaced also when their hash is unknown or the file has other content by now: they would be
+    /// left without a file.
+    fn at_source(&self, source: &str) -> Vec<PhotoId> {
+        let paths = self.moved.get(source).into_iter().flatten().map(String::as_str);
+        paths.filter_map(|path| self.by_path.get(path)).flatten().copied().collect()
+    }
 }
 
 /// A missing legacy DNG can be replaced only by the verified conversion of its known raw.
@@ -1090,7 +1118,7 @@ pub fn commit_batch(
         regenerate: &prepared.regenerate,
     };
     // Fresh: trashed photos a new import replaces (by content or by file), each removed once
-    let (trash_hash, trash_path) = fresh_replacement_targets(s, opts.on_deleted);
+    let trashed_targets = FreshTargets::new(s, opts.on_deleted, prepared.trash.take());
     let mut purge: Vec<PhotoId> = Vec::new();
     let mut purged: std::collections::HashSet<PhotoId> = Default::default();
     let mut existing_by_hash = None;
@@ -1108,7 +1136,7 @@ pub fn commit_batch(
                 note_no_backup_in_place(s, opts, id, &mut report);
                 // "Import as new": a trashed photo with the same content is replaced, as for a new file
                 let content = promotion_hash(s, id, fresh.as_deref());
-                if let Some(old) = content.and_then(|h| trash_hash.get(h))
+                if let Some(old) = content.and_then(|h| trashed_targets.by_hash.get(h))
                     && purged.insert(*old)
                 {
                     purge.push(*old);
@@ -1172,14 +1200,17 @@ pub fn commit_batch(
                 s.note_orientation(&info);
                 let not_converted = not_converted.map(|reason| Kept { path: stored.clone(), reason });
                 let backed_up = note_backup(&mut report, &path, &stored, backup);
+                let moved = pl.is_some();
                 placed.extend(pl.map(|p| (p, backed_up)));
                 let id = s.catalog.alloc_photo_id();
                 for h in info.content_hash.iter().chain(&input_hash) {
                     batch.owners.insert(h.clone(), id);
                 }
-                for old in info.content_hash.iter().chain(&input_hash).filter_map(|h| trash_hash.get(h)).chain(trash_path.get(&stored)) {
-                    if purged.insert(*old) {
-                        purge.push(*old);
+                let known = info.content_hash.iter().chain(&input_hash).filter_map(|h| trashed_targets.by_hash.get(h));
+                let left_behind = if moved { trashed_targets.at_source(&path) } else { Vec::new() };
+                for old in known.chain(trashed_targets.by_path.get(&stored).into_iter().flatten()).copied().chain(left_behind) {
+                    if purged.insert(old) {
+                        purge.push(old);
                     }
                 }
                 // a copy is catalogued under its new name
@@ -1282,7 +1313,7 @@ pub fn commit_batch(
     }
     // Capture paths of purged deleted photos before committing so Move keeps any source that Undo
     // would restore into Recently Deleted (#7205).
-    let purged_paths: Vec<String> = if purge.is_empty() {
+    let mut purged_paths: Vec<String> = if purge.is_empty() {
         Vec::new()
     } else {
         s.catalog
@@ -1294,6 +1325,11 @@ pub fn commit_batch(
             })
             .collect()
     };
+    if let Some(files) = &trashed_targets.files {
+        files.replace(purged_paths.iter().cloned());
+    }
+    // (also those an earlier batch of this import purged, which are no longer in the catalog)
+    purged_paths.extend(trashed_targets.moved.keys().cloned());
     // (built against the catalog as it is: one op list for all of them, ahead of the additions)
     if !purge.is_empty() {
         ops.insert(0, s.catalog.delete_photos_permanently_ops(&purge));
@@ -1314,6 +1350,10 @@ pub fn commit_batch(
         cleanup.placed.extend(placed.into_iter().map(|(p, _)| p));
         return Err(e);
     }
+    if let Some(files) = &trashed_targets.files {
+        // (a photo browsed in Local joined where it is, which can be a link)
+        files.add(report.imported.iter().filter(|id| !report.promoted.contains(id)).map(|id| PhotoId(*id)));
+    }
     cleanup.placed.extend(batch.cleanup.placed);
     // A failed Restore must leave any verified duplicate available. Remove unused copies only
     // after the catalog publishes its choice, and only when their original identity still matches.
@@ -1328,7 +1368,12 @@ pub fn commit_batch(
     // A failed catalog commit must not mark the source as complete.
     s.complete_watched_copies(finished);
     if !placed.is_empty() {
-        finish_moves(s, placed, log0, &purged_paths, &mut report);
+        let in_use = |sources| match (&trashed_targets.unchecked, &trashed_targets.files) {
+            (Some(why), _) => Err(why.clone()),
+            (None, Some(files)) => files.relinked(sources),
+            (None, None) => Ok(Default::default()),
+        };
+        finish_moves(s, placed, log0, &purged_paths, in_use, &mut report);
     }
     Ok(report)
 }
@@ -1576,12 +1621,14 @@ fn note_no_backup_in_place(s: &Session, opts: &ImportOptions, id: PhotoId, repor
 /// still intact. Nothing is removed when the library can't be saved: saved is on disk, not just
 /// handed to the catalog log's thread, which looks at the folder only when it writes (issue #3240),
 /// so the log is flushed first. Sources that a purged deleted photo still points to stay too,
-/// because undoing this import restores that record.
+/// because undoing this import restores that record. `in_use` tells which sources a deleted photo, purged or not, uses
+/// through a link by now, or why any of them may be a deleted photo's file: then every source stays.
 fn finish_moves(
     s: &mut Session,
     placed: Vec<(crate::import_move::Placed, Option<Result<PathBuf, String>>)>,
     log0: usize,
     purged_paths: &[String],
+    in_use: impl FnOnce(Vec<String>) -> Result<std::collections::HashSet<String>, String>,
     report: &mut ImportReport,
 ) {
     // (saving here clears the pending ops, so the sidecars `execute` would auto-write are written here)
@@ -1594,8 +1641,11 @@ fn finish_moves(
         }
         return;
     }
+    let (in_use, unchecked) = match in_use(placed.iter().map(|(p, _)| p.src.to_string_lossy().into_owned()).collect()) {
+        Ok(in_use) => (in_use, None),
+        Err(why) => (Default::default(), Some(why)),
+    };
     let purged_normalized: std::collections::HashSet<String> = purged_paths.iter().map(|old| normalize_import_path(old)).collect();
-    let purged_canonical: std::collections::HashSet<PathBuf> = purged_paths.iter().filter_map(|old| std::fs::canonicalize(old).ok()).collect();
     // sidecars go once every photo is finished: a pair sharing one would keep it for each other
     let mut gone = Vec::new();
     for (p, backup) in placed {
@@ -1607,17 +1657,8 @@ fn finish_moves(
             Some(Ok(to)) => crate::import_move::backup_intact(&p, to).err(),
             None => None,
         };
-        let is_purged_source = !purged_paths.is_empty()
-            && (purged_normalized.contains(&normalize_import_path(&from))
-                || (!purged_canonical.is_empty() && std::fs::canonicalize(&from).ok().is_some_and(|path| purged_canonical.contains(&path))));
-        if is_purged_source {
-            let mut reason = match crate::import_move::destination_intact(&p) {
-                Ok(()) => format!(
-                    "a deleted photo still points here if this import is undone: the original stays; the photo uses the copy at {}",
-                    p.dst.display()
-                ),
-                Err(why) => format!("a deleted photo still points here if this import is undone; {why}"),
-            };
+        if in_use.contains(&from) || purged_normalized.contains(&normalize_import_path(&from)) {
+            let mut reason = original_stays(&p, "a deleted photo still points here if this import is undone");
             if let Some(why) = no_backup {
                 reason.push_str(&format!("; it has no backup copy ({why})"));
             }
@@ -1626,6 +1667,11 @@ fn finish_moves(
         }
         if let Some(why) = no_backup {
             let reason = format!("it has no backup copy ({why}): the original stays; the photo uses the copy at {}", p.dst.display());
+            report.kept.push(Kept { path: from, reason });
+            continue;
+        }
+        if let Some(why) = &unchecked {
+            let reason = original_stays(&p, why);
             report.kept.push(Kept { path: from, reason });
             continue;
         }
@@ -1646,6 +1692,13 @@ fn finish_moves(
     }
     if s.pending_log.len() < before && !auto.is_empty() {
         s.auto_write_sidecars(&auto);
+    }
+}
+
+fn original_stays(p: &crate::import_move::Placed, because: &str) -> String {
+    match crate::import_move::destination_intact(p) {
+        Ok(()) => format!("{because}: the original stays; the photo uses the copy at {}", p.dst.display()),
+        Err(why) => format!("{because}; {why}"),
     }
 }
 

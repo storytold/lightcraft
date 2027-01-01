@@ -4,7 +4,7 @@
 //! that answers "would writing here replace one?" by file identity (the same file under another
 //! spelling, through `..`, a link or a case-insensitive volume counts), not by comparing strings.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 #[cfg(not(any(unix, windows)))]
 use std::time::SystemTime;
@@ -244,48 +244,14 @@ impl OriginalGuard {
         Ok(())
     }
 
-    /// The indexed entries that are symlinks, keyed by the lower-case name of the file each one
-    /// resolves to. Each folder is listed once; only the entries the listing reports as symlinks
-    /// are resolved, so a library of plain files costs one listing per folder. A folder that is
-    /// there but can't be listed has each of its entries asked instead.
+    /// The indexed entries that are symlinks ([`follow_symlinks`]), keyed by the lower-case name of the file each one
+    /// resolves to.
     fn resolve_symlinks(&self) -> HashMap<String, Vec<(PathBuf, String)>> {
-        let mut by_folder: HashMap<&Path, Vec<(String, &PathBuf, &String)>> = HashMap::new();
-        for (p, what) in self.by_name.values().flatten() {
-            if let Some(name) = p.file_name() {
-                by_folder.entry(folder_of(p)).or_default().push((name.to_string_lossy().to_lowercase(), p, what));
-            }
-        }
         let mut out: HashMap<String, Vec<(PathBuf, String)>> = HashMap::new();
-        for (folder, entries) in by_folder {
-            let listed = std::fs::read_dir(folder).and_then(|listing| {
-                let mut links = std::collections::HashSet::new();
-                for e in listing {
-                    let e = e?;
-                    // an entry whose type can't be read is resolved below, like a link
-                    if e.file_type().map_or(true, |t| t.is_symlink()) {
-                        links.insert(e.file_name().to_string_lossy().to_lowercase());
-                    }
-                }
-                Ok(links)
-            });
-            let links = match listed {
-                Ok(links) if links.is_empty() => continue,
-                Ok(links) => Some(links),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue, // gone: nothing to replace there
-                Err(_) => None,
-            };
-            for (name, p, what) in entries {
-                let is_link = match &links {
-                    Some(links) => links.contains(&name),
-                    None => std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()),
-                };
-                if !is_link {
-                    continue;
-                }
-                let Some(resolved) = std::fs::canonicalize(p).ok().and_then(|c| c.file_name().map(|n| n.to_string_lossy().to_lowercase())) else {
-                    continue; // a dangling link: no file for a write to replace through it
-                };
-                out.entry(resolved).or_default().push((p.clone(), what.clone()));
+        let entries = self.by_name.values().flatten().map(|(p, what)| (p.as_path(), what));
+        for (p, what, file) in follow_symlinks(entries, || false) {
+            if let Some(name) = file.ok().and_then(|f| f.file_name().map(|n| n.to_string_lossy().to_lowercase())) {
+                out.entry(name).or_default().push((p.to_path_buf(), what.clone()));
             }
         }
         out
@@ -307,12 +273,73 @@ impl OriginalGuard {
     }
 }
 
+/// Those of `paths` that are symlinks, with the file each one leads to. Each folder is listed once; only the entries
+/// the listing reports as symlinks, or beside a symlink doesn't have under that spelling (a short 8.3 name, another
+/// Unicode form), are resolved, so a folder of plain files costs one listing. A folder that is there but can't be
+/// listed has each of its entries asked instead. A folder or a drive that isn't there is left out. An error is for a
+/// path that may be a link but couldn't be followed: "not found" for a dangling one. Ends early, with what was found,
+/// once `stop` says so.
+pub(crate) fn follow_symlinks<'a, T>(
+    paths: impl IntoIterator<Item = (&'a Path, T)>,
+    stop: impl Fn() -> bool,
+) -> Vec<(&'a Path, T, std::io::Result<PathBuf>)> {
+    let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    let mut by_folder: HashMap<&Path, Vec<(String, &Path, T)>> = HashMap::new();
+    for (p, what) in paths {
+        if let Some(name) = p.file_name() {
+            by_folder.entry(folder_of(p)).or_default().push((name.to_string_lossy().to_lowercase(), p, what));
+        }
+    }
+    let mut out = Vec::new();
+    for (folder, entries) in by_folder {
+        if stop() {
+            break;
+        }
+        let listed = std::fs::read_dir(folder).and_then(|listing| {
+            let (mut links, mut plain) = (HashSet::new(), HashSet::new());
+            for e in listing {
+                let e = e?;
+                // an entry whose type can't be read is resolved below, like a link
+                let of_its_kind = if e.file_type().map_or(true, |t| t.is_symlink()) { &mut links } else { &mut plain };
+                of_its_kind.insert(e.file_name().to_string_lossy().to_lowercase());
+            }
+            Ok((links, plain))
+        });
+        let listed = match listed {
+            Ok(listed) => Some(listed),
+            Err(e) if gone(&e) || drive_is_gone(folder) => continue,
+            Err(_) => None,
+        };
+        for (name, p, what) in entries {
+            let is_link = match &listed {
+                Some((links, plain)) => Ok(links.contains(&name) || (!links.is_empty() && !plain.contains(&name))),
+                None => std::fs::symlink_metadata(p).map(|m| m.file_type().is_symlink()),
+            };
+            let file = match is_link {
+                Ok(false) => continue,
+                Ok(true) => std::fs::canonicalize(p),
+                Err(e) if gone(&e) => continue,
+                Err(e) => Err(e),
+            };
+            out.push((p, what, file));
+        }
+    }
+    out
+}
+
+/// Whether the drive or share of `folder` isn't there, as with an empty card reader ("the device is not ready").
+fn drive_is_gone(folder: &Path) -> bool {
+    let folder = std::path::absolute(folder).unwrap_or_else(|_| folder.into());
+    let root = folder.ancestors().last().unwrap_or(&folder);
+    std::fs::metadata(root).is_err_and(|e| e.kind() != std::io::ErrorKind::PermissionDenied)
+}
+
 fn is_xmp(path: &Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case("xmp"))
 }
 
 /// The folder `path` is in (`.` for a bare file name).
-fn folder_of(path: &Path) -> &Path {
+pub(crate) fn folder_of(path: &Path) -> &Path {
     path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."))
 }
 
