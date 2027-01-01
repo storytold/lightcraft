@@ -723,7 +723,8 @@ files. After an update of LightCraft all of them are rendered once more, as it m
 is replaced only if it comes out different. Update leaves up-to-date files alone and keeps any file this library
 didn't export or whose content or identity can't be verified. Update checks an image and its recorded XMP sidecar
 together while they still belong to the same photo, even when switching to a format that writes only the image or
-recreating a missing image. An image-only overwrite leaves the sidecar with the photo whose export last wrote it.
+recreating a missing image. Every conflict policy carries forward a verified sidecar from the same photo when
+recreating its image. An image-only overwrite leaves the sidecar with the photo whose export last wrote it.
 Update checks the files again just before replacing them and reports an incomplete export if an output it skipped as
 identical has disappeared. A save between that final check and replacement can still be overwritten. You can cancel
 while Update looks for existing files or while the batch runs. The desktop end message says how many were exported,

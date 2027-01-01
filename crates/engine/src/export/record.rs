@@ -615,14 +615,17 @@ impl KnownExports {
         exports.get(path, disk).cloned().map(|written| exports.with_owned_sidecars(written, disk))
     }
 
-    /// Keep prior hashes for sidecars Update protected but did not write. Overwrite first verifies any such sidecar.
+    /// Keep prior hashes for untouched sidecars, verifying each sidecar that Update did not already protect.
     pub(super) fn with_beside(&self, mut export: Written, before: Option<&Written>, disk: Disk<'_>, update: bool) -> Written {
-        let Some(before) = before.filter(|before| before.is_of(export.photo)) else { return export };
+        // A newly created image can make an alternate spelling verifiable for the first time.
+        let resolved = if before.is_none() { self.get(&export.path, disk) } else { None };
+        let protected = update && before.is_some();
+        let Some(before) = before.or(resolved.as_ref()).filter(|before| before.is_of(export.photo)) else { return export };
         let exports = &lock(&self.known).exports;
         for (path, file) in before.paths().zip(before.ours()).skip(1) {
             if !export.paths().any(|new| same_path(&new, &path, disk))
                 && !exports.took(&path, disk, export.photo)
-                && (update || before.check(std::slice::from_ref(&path), 1, disk) == Some(true))
+                && (protected || before.check(std::slice::from_ref(&path), 1, disk) == Some(true))
             {
                 export.beside.push(file.clone());
             }

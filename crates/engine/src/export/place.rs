@@ -750,11 +750,11 @@ impl<'a> Placer<'a> {
                 let replace = conflict == Conflict::Overwrite || known.is_some();
                 if !busy || replace {
                     let _lock = if update { None } else { locked()? };
-                    let before = if conflict == Conflict::Overwrite && busy {
+                    let before = if update {
+                        None
+                    } else {
                         self.known.refresh();
                         self.known.get(&file, self.disk).filter(|before| before.is_of(photo))
-                    } else {
-                        None
                     };
                     let before = known.or(before.as_ref());
                     let protected = known.map_or_else(|| files.clone(), |written| written.protected_files(&files));
@@ -778,7 +778,7 @@ impl<'a> Placer<'a> {
                     if let Some(publish) = self.disk.publish_new.filter(|_| !replace) {
                         match publish_group(publish, &file, &files[1..], &e) {
                             Ok(()) => {
-                                self.record(Written::new(photo, made_from, &new), None, update);
+                                self.record(Written::new(photo, made_from, &new), before, update);
                                 return Ok(Ok(files));
                             }
                             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}

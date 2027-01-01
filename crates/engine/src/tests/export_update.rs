@@ -306,6 +306,41 @@ fn update_checks_a_recorded_sidecar_when_recreating_its_image() {
 }
 
 #[test]
+fn recreating_an_image_preserves_its_verified_sidecar_for_update() {
+    let dir = TestDir::new("export-recreate-image");
+    let (mut s, ids, _) = one_photo(&dir);
+    let original = json!({"format": "original"});
+    for (conflict, edit) in [("overwrite", 0.5), ("unique", 1.0), ("skip", 1.5)] {
+        let out = dir.join(conflict);
+        let image = out.join("shot.jpg");
+        let sidecar = out.join("shot.xmp");
+        export(&mut s, &ids, &out, original.clone());
+        let xmp = std::fs::read(&sidecar).unwrap();
+        // Where the filesystem folds case, also recreate the image under a spelling absent from the journal.
+        let naming = if conflict == "overwrite" && out.join("SHOT.jpg").is_file() { "SHOT" } else { "shot" };
+        let recreated = out.join(format!("{naming}.jpg"));
+        let jpeg = json!({"conflict": conflict, "naming": naming});
+        std::fs::remove_file(&image).unwrap();
+        let (files, _) = export(&mut s, &ids, &out, jpeg.clone());
+        assert_eq!(files[0]["path"].as_str().map(Path::new), Some(recreated.as_path()), "{conflict}: {files:?}");
+        assert_eq!(std::fs::read(&sidecar).unwrap(), xmp);
+
+        expose(&mut s, ids[0], edit);
+        let (files, _) = export(&mut s, &ids, &out, original.clone());
+        assert_eq!(files[0]["path"].as_str().map(Path::new), Some(image.as_path()), "{conflict}: {files:?}");
+        assert_ne!(std::fs::read(&sidecar).unwrap(), xmp);
+        assert_eq!(reasons(&export(&mut s, &ids, &out, original.clone()).0), [Some("upToDate")]);
+
+        std::fs::remove_file(&image).unwrap();
+        std::fs::write(&sidecar, b"external edit").unwrap();
+        let (files, _) = export(&mut s, &ids, &out, json!({"conflict": conflict}));
+        assert_eq!(files[0]["path"].as_str().map(Path::new), Some(image.as_path()), "{conflict}: {files:?}");
+        assert_eq!(reasons(&export(&mut s, &ids, &out, original.clone()).0), [Some("changed")]);
+        assert_eq!(std::fs::read(&sidecar).unwrap(), b"external edit");
+    }
+}
+
+#[test]
 fn update_uses_the_latest_owner_of_a_recorded_sidecar() {
     let dir = TestDir::new("export-update-shared-xmp");
     let (mut s, ids, _) = one_photo(&dir);
