@@ -14,8 +14,15 @@ use super::{
 };
 
 impl Session {
-    /// Where the active model's tiles run (see [`Model::device`]); `{kind: "none"}` while no model is loaded.
+    /// The processor for an X-Trans job of the built-in denoiser, otherwise the active model's device (see [`Model::device`]).
     pub(crate) fn denoise_device(&self) -> Value {
+        if let Some(running) = &self.denoise.running {
+            match running.progress.is_xtrans.get() {
+                Some(true) => return json!({"kind": "cpu", "reason": "X-Trans denoising uses the processor"}),
+                None => return json!({"kind": "pending", "reason": "Preparing the photo."}),
+                Some(false) => {}
+            }
+        }
         let loaded = self.denoise.active.as_ref().and_then(|a| a.model.lock().unwrap_or_else(PoisonError::into_inner).clone());
         match loaded {
             Some(m) => m.device(self.denoise.settings.run_on()),

@@ -81,9 +81,19 @@ fn settling(app: &LightcraftApp, ask: &TrashAsk) -> f64 {
     }
 }
 
-/// Whether this build can move files to a Trash at all (not on Windows or in the browser yet).
+/// Whether this build can move files to a Trash at all (not in the browser).
 pub fn available() -> bool {
+    #[cfg(test)]
+    if NO_TRASH.get() {
+        return false;
+    }
     lightcraft_engine::trash::available()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Set by a test that is about an app without a Trash, as in the browser.
+    pub(crate) static NO_TRASH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub(crate) fn in_local_folder(app: &LightcraftApp) -> bool {
@@ -401,12 +411,19 @@ pub(crate) fn report(app: &mut LightcraftApp, r: &Value, library: u64, local_fol
     if n("sidecarsLeft") > 0 {
         said.push(crate::i18n::tr_format!("Sidecars left in place: {n}", n = n("sidecarsLeft")));
     }
+    let sidecars_lost = list("sidecarsLost");
+    if let Some(why) = sidecars_lost.first().and_then(|f| f["why"].as_str()) {
+        said.push(crate::i18n::tr_format!("Sidecars gone from their folders ({n}): {why}", n = sidecars_lost.len(), why = why));
+    }
     let save_error = r["notSaved"].as_str();
     if save_error.is_some() {
         app.ui.unsaved_seen = app.session.unsaved().is_some();
     }
-    let plain =
-        save_error.is_none() && failed.is_empty() && changed == 0 && ["stopped", "missing", "sidecarsLeft", "shared"].iter().all(|key| n(key) == 0);
+    let plain = save_error.is_none()
+        && failed.is_empty()
+        && changed == 0
+        && sidecars_lost.is_empty()
+        && ["stopped", "missing", "sidecarsLeft", "shared"].iter().all(|key| n(key) == 0);
     said.extend(save_error.map(str::to_string));
     if !said.is_empty() {
         crate::trash_run::say(app, said.join(" · "), if plain { 4.0 } else { 12.0 });

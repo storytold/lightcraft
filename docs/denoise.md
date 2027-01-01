@@ -7,8 +7,9 @@ model-specific values to the model's documented input and output; the example is
 not a compatibility converter for arbitrary ONNX models.
 
 Edit ▸ Detail ▸ **AI Denoise** is a per-photo switch above **Amount** (0–100).
-Turning it on starts at 50, or preserves an already positive Amount. Turning it off
-preserves Amount and mixes none of the cleaned picture. It affects only the requesting
+On first use, Amount defaults to 50, or 70 on a Fujifilm X-Trans body, unless the
+photo already has a positive Amount. Later toggles preserve Amount, including zero.
+When off, the switch mixes none of the cleaned picture. It affects only the requesting
 photo, independently of Auto Sync, and is undoable. Manual luminance and colour noise
 reduction remain separate controls.
 
@@ -80,6 +81,26 @@ non-local means +3.70 / 0.62, +7.22 / 0.42, +9.69 / 0.22, +10.37 / 0.09; block m
 RTX 4080 SUPER. The tests `lightcraft-gpu` `bm3d::tests` (the card against `bm3d::filter` on synthetic tiles, shared between
 threads) and the engine's `gpu_tests` (set-up check, fallback after wrong tiles, the processor chosen, a marker left behind)
 need a graphics card and record a skip without one.
+
+### X-Trans
+
+The built-in denoiser also cleans X-Trans raws (`crates/denoise-core/src/xtrans.rs`). It works on the mosaic, before the
+demosaic, because a demosaic spreads each photosite's noise into its neighbours and leaves a coarse mottle that is hard to
+remove afterwards. Blocks of the mosaic are compared on a grid of 3, only at shifts where the 6 × 6 pattern repeats.
+A red photosite always meets a red one, as in the published cross-colour form of BM3D (Danielyan and others, 2009).
+The steps are the variance-stabilising transform, each colour's local mean brought to green's, a hard-threshold pass
+and a Wiener pass, then the colour that stands out beyond chance in what was removed is put back. Single photosites far
+outside every near one of their colour are brought back to them first, and clipped photosites are left alone. The cleaned
+mosaic is then demosaiced like the plain picture, and the result is cached and mixed in by the Amount as for Bayer. The
+default Amount on first use for a Fujifilm X-Trans body is 70 instead of 50. The built-in denoiser always
+uses the processor for these files, and Settings and `denoise.status` report that while it works on one. An installed Bayer
+model is not used on them: the panel says to choose the built-in denoiser or a linear-RGB model, which can use the graphics
+card.
+
+To measure a change: `cargo run --release -p lightcraft-engine --example xtrans_denoise_bench -- FILES` adds known noise to
+clean low-ISO raws and scores the result. The `search` radius is limited separately on each axis to shifts that can fit a
+complete block at both positions, including the repeated samples at the far edge. A search grid that still exceeds 65,536
+positions is rejected before matching.
 
 ### Why block matching
 
@@ -433,4 +454,9 @@ Native apps enable inference through their `denoise` feature. A build without it
 the web build report inference unavailable. Manifest/cache primitives still compile
 for WASM. Settings and models remain opt-in; nothing is downloaded on launch.
 
-This implementation supports **Bayer and Fujifilm X-Trans RAW** (X-Trans supported via models implementing the `linearRgb` domain contract). Foveon and non-RAW images remain unsupported by this model contract. No measured quality parity with Lightroom is claimed. The graphics-card path is verified on Metal (Apple M3 Max and M4 Pro), on DX12 (RTX 4090 Laptop and RTX 3050 Ti Laptop), and on Vulkan (Intel UHD Graphics, Mesa, on Linux, where both conformance tests match the CPU and the CPU and card exports of one photo are byte-identical; that card is slower than the CPU, so the engine picks the CPU there). Model policy and a side-by-side fidelity suite remain future work.
+The built-in denoiser supports **Bayer and X-Trans raws**; Bayer models support Bayer raws, and models with the `linearRgb`
+domain contract also support X-Trans, monochrome and linear raws. Foveon and non-RAW images remain unsupported by this
+model contract. No measured quality parity with Lightroom is claimed. The graphics-card path for models is verified on
+Metal (Apple M3 Max and M4 Pro), on DX12 (RTX 4090 Laptop and RTX 3050 Ti Laptop), and on Vulkan (Intel UHD Graphics, Mesa,
+on Linux, where both conformance tests match the CPU and the CPU and card exports of one photo are byte-identical; that card
+is slower than the CPU, so the engine picks the CPU there). Model policy and a side-by-side fidelity suite remain future work.

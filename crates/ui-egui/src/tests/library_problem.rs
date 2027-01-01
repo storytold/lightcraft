@@ -964,7 +964,7 @@ fn library_recovery_actions_155_choose_uses_only_a_cancelled_fake_picker() {
         assert_eq!(request.kind, crate::pick::PickKind::Folder);
         observed.set(observed.get() + 1);
         let (tx, rx) = std::sync::mpsc::channel();
-        tx.send(Vec::new()).expect("cancel fake chooser");
+        tx.send(Ok(Vec::new())).expect("cancel fake chooser");
         Ok(rx)
     }));
     let problem = h.app.library_problem.clone();

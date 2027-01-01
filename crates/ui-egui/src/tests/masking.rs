@@ -3165,6 +3165,37 @@ fn grid_info_cycles_caption() {
     exec(&mut h, "view.photoGrid", json!({}));
     exec(&mut h, "view.gridInfo", json!({"info": "date"}));
     assert_eq!(h.app.ui.view, crate::state::ViewMode::SquareGrid);
+    // None hides the caption, wherever it is picked, and the next one in the cycle brings it back
+    assert_eq!(exec(&mut h, "view.gridInfo", json!({}))["info"], "none");
+    assert!(!h.app.ui.show_filenames);
+    fn walk(n: &serde_json::Value, out: &mut Vec<String>) {
+        if n["id"] == "view.gridInfo" && n["checked"] == true {
+            out.push(n["params"]["info"].as_str().unwrap().into());
+        }
+        match n {
+            serde_json::Value::Array(v) => v.iter().for_each(|n| walk(n, out)),
+            serde_json::Value::Object(o) => o.values().for_each(|n| walk(n, out)),
+            _ => {}
+        }
+    }
+    let checked = |h: &mut Headless| {
+        let mut out = Vec::new();
+        walk(&h.request("ui.menu.tree", json!({}), T), &mut out);
+        out
+    };
+    assert_eq!(checked(&mut h), ["none"]);
+    exec(&mut h, "view.photoGrid", json!({}));
+    exec(&mut h, "view.gridInfo", json!({"info": "none"}));
+    assert_eq!(h.app.ui.view, crate::state::ViewMode::PhotoGrid, "Photo Grid shows none already");
+    assert_eq!(exec(&mut h, "view.gridInfo", json!({}))["info"], "filename");
+    assert!(h.app.ui.show_filenames);
+    assert_eq!(checked(&mut h), ["filename"]);
+    // a value `ui.set` accepts but no caption has is drawn as the file name: the menu checks that, and None is only for captions off
+    let r = h.request("ui.set", json!({"gridInfo": "none"}), T);
+    assert_eq!(r["ok"], true);
+    assert!(h.app.ui.show_filenames);
+    assert_eq!(checked(&mut h), ["filename"]);
+    assert_eq!(exec(&mut h, "view.gridInfo", json!({}))["info"], "exposure");
 }
 
 #[test]

@@ -14,6 +14,7 @@ pub mod nlm;
 pub mod product;
 pub mod run;
 pub mod tiles;
+pub mod xtrans;
 
 pub use manifest::{DenoiserManifest, Domain, Gain, LinearSpace, ManifestError, gain_window};
 pub use run::{Control, Error, Params, TileRunner, denoise_bayer, denoise_linear_rgb, grid_linear_rgb, tile_count_linear_rgb};
