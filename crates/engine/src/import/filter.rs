@@ -239,7 +239,7 @@ mod tests {
         library.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
         let file = |path: &str| ImportCandidate { path: path.into(), ..Default::default() };
         let deleted = ImportCandidate { duplicate: Some("path".into()), existing: Some(id.0), ..file("deleted.jpg") };
-        let probe = |name: Option<&str>| ProbeInfo { xmp: name.map(&xmp), ..Default::default() };
+        let probe = |name: Option<&str>| ProbeInfo { xmp: name.map(xmp), ..Default::default() };
         let mut out = ScanOutput {
             candidates: vec![deleted, file("red.jpg"), file("none.jpg")],
             probes: [("deleted.jpg", probe(Some("Red"))), ("red.jpg", probe(Some("Red"))), ("none.jpg", probe(None))]
