@@ -157,6 +157,33 @@ fn codes_between_two_whole_ones_follow_the_gamma() {
     assert!(differences.iter().all(|d| *d < 0.001), "gamma 10, gamma 2.2, one per colour: {differences:?}");
 }
 
+/// A gain below one takes a dark, saturated colour below zero in some channel of the file's own
+/// primaries, and is cut off there: cut off in the working space, it would leave another colour.
+#[test]
+fn a_single_gain_clamps_in_the_files_own_colours() {
+    let own = lightcraft_color::SRGB.to_space(&lightcraft_color::REC2020);
+    let dark = Rgb32f::from_fn(W, H, |x, y| {
+        let (u, v) = (x as f32 / W as f32, y as f32 / H as f32);
+        [0.06 * u, 0.06 * v, 0.06 * (1.0 - u)]
+    });
+    let offset = [1.0 / 64.0; 3];
+    let meta = |channels| GainMapMeta { min: [-2.0; 3], max: [0.0; 3], base_offset: offset, alternate_offset: offset, ..meta(channels) };
+    let one = map(1);
+    let mut before = dark.clone();
+    craft_gainmap::apply(&mut before.data, W, H, &one, &GainMapMeta { alternate_offset: [0.0; 3], ..meta(1) }, 1.0).unwrap();
+    let below = before.data.iter().filter(|p| p.iter().any(|v| *v < offset[0])).count();
+    assert!(below > 0 && below < W * H, "some colours go below zero and some don't: {below}");
+
+    let equal = GainImage { channels: 3, data: one.data.iter().flat_map(|c| [*c; 3]).collect(), ..one };
+    let stored = dark.map(|p| through(&own, p));
+    let [(single, lit), (planes, _)] = [(1, one), (3, equal)].map(|(channels, gain)| {
+        let (src, info, lit) = sources_of(&stored, gain, &meta(channels), &own, Orientation::Normal);
+        (deep(&src, &info, &hdr(), None), deep(&lit, &SourceInfo::default(), &hdr(), None))
+    });
+    let differences = [difference(&single, &planes), difference(&single, &lit), difference(&planes, &lit)];
+    assert!(differences.iter().all(|d| *d < 1e-5), "single and planes, single and whole, planes and whole: {differences:?}");
+}
+
 /// An HDR edit's SDR and HDR renders share a view's stage cache; only the HDR one has the gain.
 #[test]
 fn renditions_sharing_a_stage_cache_stay_apart() {

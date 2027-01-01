@@ -30,9 +30,9 @@ pub struct GainMap {
     exponent: [f32; 3],
     base_offset: [f32; 3],
     alternate_offset: [f32; 3],
-    /// Working space to the primaries the gains apply in, and back. Only a map with a gain per
-    /// colour needs it: one gain scales a colour alike in any primaries with the same white.
-    primaries: Option<[Matrix; 2]>,
+    /// Working space to the primaries the gains apply in, and back. One gain scales a colour alike in
+    /// any primaries with the same white, but what it takes below zero is cut off in these.
+    primaries: [Matrix; 2],
     /// The file's EXIF orientation: the map is stored as its pixels are.
     orientation: Orientation,
     /// Hash of everything above, for the render caches.
@@ -77,7 +77,7 @@ impl GainMap {
         if len == 0 || codes.len() != len || channels != if meta.multichannel { 3 } else { 1 } {
             return None;
         }
-        let primaries = if meta.multichannel { Some([to_working.inverse()?.to_f32(), to_working.to_f32()]) } else { None };
+        let primaries = [to_working.inverse()?.to_f32(), to_working.to_f32()];
         let (base_offset, alternate_offset) = (meta.base_offset, meta.alternate_offset);
         let (stops, exponent) = (stops_of(meta)?, meta.gamma.map(|g| 1.0 / g));
         let map = GainMap { width, height, channels, codes, stops, exponent, base_offset, alternate_offset, primaries, orientation, key: 0 };
@@ -90,7 +90,7 @@ impl GainMap {
             (self.width, self.height, self.channels, &self.codes),
             self.stops.iter().map(bits).collect::<Vec<_>>(),
             [bits(&self.exponent), bits(&self.base_offset), bits(&self.alternate_offset)],
-            self.primaries.map(|p| p.map(|m| m.map(|r| r.map(f32::to_bits)))),
+            self.primaries.map(|m| m.map(|r| r.map(f32::to_bits))),
             self.orientation.to_exif(),
         ));
         self
@@ -166,11 +166,20 @@ impl GainMap {
 
     /// The HDR rendition of the pixel `p` (linear Rec.2020), whose gains are `stops`.
     fn lit(&self, p: [f32; 3], stops: [f32; 3]) -> [f32; 3] {
-        let mut p = self.primaries.as_ref().map_or(p, |[into, _]| transformed(into, p));
-        for c in 0..3 {
-            p[c] = ((p[c] + self.base_offset[c]) * stops[c].exp2() - self.alternate_offset[c]).max(0.0);
-        }
-        self.primaries.as_ref().map_or(p, |[_, back]| transformed(back, p))
+        let [into, back] = &self.primaries;
+        let gained = |p: [f32; 3]| std::array::from_fn(|c| (p[c] + self.base_offset[c]) * stops[c].exp2() - self.alternate_offset[c]);
+        let own = if self.channels == 3 {
+            gained(transformed(into, p))
+        } else {
+            // (one gain needs no other primaries, which would mix the colours, until something is cut off)
+            let lit = gained(p);
+            let own = transformed(into, lit);
+            if own.iter().all(|v| *v >= 0.0) {
+                return lit;
+            }
+            own
+        };
+        transformed(back, own.map(|v| v.max(0.0)))
     }
 }
 
@@ -208,7 +217,8 @@ pub(crate) fn apply_in(img: &mut Rgb32f, info: &SourceInfo, s: &DevelopSettings,
             map.stops_at((u as f32, v as f32))
         };
         // Lateral CA correction reads red and blue at places of their own, so their gains are there too.
-        // (Approximate for a map with a gain per colour in other primaries, whose red and blue mix the planes.)
+        // (Approximate where `lit` works in other primaries, whose red and blue mix the planes: for a map with a
+        // gain per colour, and for a single gain where something is cut off at zero.)
         let apart = frame.warp.as_ref().filter(|wp| wp.per_channel());
         par_rows(&mut img.data, w, |y, row| {
             for (x, px) in row.iter_mut().enumerate() {
