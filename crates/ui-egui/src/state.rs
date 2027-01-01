@@ -952,6 +952,10 @@ pub struct UiState {
     /// Transient toast text, expiry (seconds of app time), and optional colour-label styling.
     #[serde(skip)]
     pub toast: Option<(String, f64, Option<lightcraft_catalog::ColorLabel>)>,
+    /// The expiry of the toast that is shown over an open dialog, as it answers a press in that dialog; any other toast
+    /// shows below dialogs.
+    #[serde(skip)]
+    pub toast_over_dialogs: Option<f64>,
     /// The toast renderer received an explicit dismissal for the host to consume.
     #[serde(skip)]
     pub toast_dismissed: bool,
@@ -1375,6 +1379,7 @@ impl Default for UiState {
             compare_top_bottom: false,
             reference: None,
             toast: None,
+            toast_over_dialogs: None,
             toast_dismissed: false,
             legacy_sky_noticed: false,
             legacy_subject_noticed: false,

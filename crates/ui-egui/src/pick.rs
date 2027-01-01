@@ -205,8 +205,14 @@ pub fn with_answer(params: &Value, key: &str, kind: PickKind, paths: &[String]) 
 /// nothing ([`Services::pick_refused`]). Each frame does so for the buttons that don't themselves.
 pub fn say_refused(app: &mut LightcraftApp, ctx: &egui::Context, command: &str) {
     if let Some(why) = app.services.pick_refused.as_ref().and_then(|refused| refused.try_iter().last()) {
-        app.toast_error(ctx, why.message(command));
+        tell(app, ctx, command, &why);
     }
+}
+
+/// Show `why`, over the dialog whose button asked for `command`'s file or folder if one is open.
+fn tell(app: &mut LightcraftApp, ctx: &egui::Context, command: &str, why: &Unusable) {
+    app.toast_error(ctx, why.message(command));
+    app.ui.toast_over_dialogs = app.ui.toast.as_ref().map(|(_, until, _)| *until);
 }
 
 /// Each frame: run the commands whose dialogs have closed with something chosen; forget the
@@ -221,7 +227,7 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
         match p.rx.try_recv() {
             Ok(Ok(paths)) if paths.is_empty() => {}
             Ok(Ok(paths)) => answered.push((p, paths)),
-            Ok(Err(why)) => app.toast_error(ctx, why.message(&p.command)),
+            Ok(Err(why)) => tell(app, ctx, &p.command, &why),
             Err(TryRecvError::Empty) => waiting.push(p),
             Err(TryRecvError::Disconnected) => log::warn!("{}: the file dialog ended without an answer", p.command),
         }

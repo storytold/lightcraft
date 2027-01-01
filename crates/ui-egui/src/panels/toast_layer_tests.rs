@@ -34,3 +34,31 @@ fn a_toast_is_drawn_below_an_open_dialog_and_above_its_backdrop() {
         "the toast leaves the middle order once the dialog closes"
     );
 }
+
+/// Issue #7604: what a button of the dialog came to is not hidden by that dialog, which can fill the window.
+#[test]
+fn a_toast_that_answers_a_button_of_the_open_dialog_is_drawn_over_it() {
+    let (refused, pick_refused) = std::sync::mpsc::channel();
+    let services = crate::Services { png: None, pick_refused: Some(pick_refused), ..Default::default() };
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    let mut h = crate::headless::Headless::new(app, [1200.0, 800.0], 1.0);
+    h.settle(Duration::from_secs(120));
+    h.app.run("dialog.export", json!({})).unwrap();
+    h.settle(T);
+    // (texts are painted in the order of their layers: the last one is on top)
+    let on_top = |h: &crate::headless::Headless, text: &str| {
+        let painted = h.painted_text();
+        assert!(painted.iter().any(|t| t.starts_with(text)), "{text} is shown");
+        painted.last().is_some_and(|t| t.starts_with(text))
+    };
+    refused.send(crate::pick::Unusable::NoPath).unwrap();
+    h.step();
+    h.step();
+    assert!(on_top(&h, "What you chose"));
+    // the next toast is not an answer to the dialog
+    let ctx = h.view.ctx.clone();
+    h.app.toast_for(&ctx, "Saved", 600.0);
+    h.step();
+    h.step();
+    assert!(!on_top(&h, "Saved"));
+}

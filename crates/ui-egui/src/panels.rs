@@ -150,6 +150,10 @@ pub(crate) fn shown_toast(ui: &crate::state::UiState, now: f64) -> Option<(Strin
 /// dialog's folder row). While one is open the toast is a non-interactive middle-order area kept topmost there:
 /// above the dialog's dim backdrop and the activity stack, below every dialog and popup. (With Lights Out on, a
 /// toast over a dialog is veiled by it, as the backdrop veils it.)
+///
+/// The toast that answers a button of the dialog itself ([`crate::state::UiState::toast_over_dialogs`]) is drawn over
+/// it, or a large dialog would hide the answer: at the top of the window, clear of the dialog's buttons, and it takes
+/// no input.
 pub fn toast(app: &mut LightcraftApp, ctx: &egui::Context) {
     let now = app.tick_now();
     if app.ui.toast.as_ref().is_some_and(|(_, until, _)| now > *until) {
@@ -166,12 +170,21 @@ pub fn toast(app: &mut LightcraftApp, ctx: &egui::Context) {
         .map(|e| e.map_or(0, f64::to_bits));
     let label = app.ui.toast.as_ref().and_then(|(_, _, label)| *label);
     let Some(canvas) = app.canvas_rect else { return };
+    use craft::ui::runtime::overlay::{OpenFilter, any_open};
+    let open = any_open(ctx, OpenFilter::Any) || egui::Popup::is_any_open(ctx);
+    let over = open && app.ui.toast.as_ref().is_some_and(|(_, until, _)| app.ui.toast_over_dialogs == Some(*until));
+    let under = open && !over;
+    let canvas = if over { ctx.content_rect() } else { canvas };
     // a slideshow's playback controls sit at the bottom: the toast goes to the top there, clear of them
-    let y = if app.ui.slideshow.is_some() { canvas.top() + TOAST_EDGE_OFFSET } else { canvas.bottom() - TOAST_EDGE_OFFSET };
+    let y = if over {
+        canvas.top() + TOAST_MIN_HEIGHT
+    } else if app.ui.slideshow.is_some() {
+        canvas.top() + TOAST_EDGE_OFFSET
+    } else {
+        canvas.bottom() - TOAST_EDGE_OFFSET
+    };
     let fade = ((until - now) / TOAST_FADE_SECONDS).clamp(0.0, 1.0) as f32;
     let (galley, rect, background, foreground) = toast_layout(ctx, text.clone(), label, fade, canvas, y);
-    use craft::ui::runtime::overlay::{OpenFilter, any_open};
-    let under = any_open(ctx, OpenFilter::Any) || egui::Popup::is_any_open(ctx);
     if under {
         let area = egui::Area::new(toast_id())
             .order(egui::Order::Middle)
@@ -184,7 +197,7 @@ pub fn toast(app: &mut LightcraftApp, ctx: &egui::Context) {
         toast_paint(&ctx.layer_painter(toast_layer()), &galley, rect, background, foreground);
     }
     toast_live_region(ctx, ends, text, rect);
-    if !under && toast_dismissed(ctx, rect) {
+    if !open && toast_dismissed(ctx, rect) {
         app.ui.toast_dismissed = true;
         app.ui.toast = None;
         app.ui.kept_wb_toast = None;
