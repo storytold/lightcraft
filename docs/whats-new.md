@@ -794,8 +794,8 @@ The bottom bar shows which photo of the grid and filmstrip is active, such as 61
 ### Skin and red clothes no longer turn yellow in snow photos
 - LightCraft learns a raw's starting colour from the JPEG the camera stored in it. A photo of almost only white and blue,
   such as people in the snow, has too little red to learn from, and its few reds, pinks and faces could come out yellow
-  or green. Such a colour is now refused, and the photo starts from its camera's measured colour where LightCraft has
-  one, or else from the average colour of the cameras it knows (issue #7421).
+  or green. Such a colour is now refused, and the photo starts from its camera's profile or measured colour where
+  LightCraft has one, or else from the average colour of the cameras it knows (issue #7421).
 
 ### The choice of an AI Denoise or face model is saved while another program looks at the file
 - On Windows, choosing or removing an AI Denoise or face model, or turning face recognition on or off, no longer fails at
@@ -808,6 +808,21 @@ The bottom bar shows which photo of the grid and filmstrip is active, such as 61
   `develop.set` with `ids` do the same (issue #7399).
 - When an Offset moves the photo past the crop's centre, the crop now moves onto the photo. It used to shrink to a
   sliver that the picture could miss altogether.
+
+### Updating photos from a catalog adds a History step
+- Importing a Lightroom catalog again with existing photos updated replaced a photo's settings but not its History, whose
+  last step was then settings the photo no longer had. The new settings are now a History step, and the earlier edit
+  stays listed to go back to (issue #7175).
+
+### An import the library refuses says why
+- When the library could not take the photos of an import (for example an older library in a folder that can't be written
+  to), the message counted them as "not readable". It now says that adding them failed, and why. Photos that were added
+  but could not be saved to disk yet are counted as added, with that reason.
+- A new album chosen for an import is made with its first photos. An import that adds none no longer leaves an empty
+  album behind (issue #6873).
+- Copying or moving photos into the library first asks whether the library's folder can be written to, and copies nothing
+  if it can't. A slow drive no longer holds the window while it answers, and the import can be cancelled meanwhile
+  (issue #6873).
 
 ## 0.24.0 (2026-12-24)
 

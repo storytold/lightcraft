@@ -5354,7 +5354,8 @@ fn a_fit_from_one_hue_with_strongly_cancelling_channels_is_refused() {
 
 /// #7421: in a D5500 photo of snow and blue shade the fit had only noise to measure red against green by, and skin and
 /// pink turned yellow. Such a scene gives a look with a typical camera's colour, which strengthens red; the same scene
-/// with a few red things in it one that is learned from them.
+/// with a few red things in it one that is learned from them. A camera whose profile doesn't fit the first scene still
+/// gives it the profile's colour, not a typical camera's, though a partial look in that one passes.
 #[test]
 fn a_scene_without_red_does_not_turn_red_yellow() {
     let camera = Mat3([[1.8, -0.6, -0.2], [-0.3, 1.45, -0.15], [-0.1, -0.9, 2.0]]);
@@ -5392,6 +5393,15 @@ fn a_scene_without_red_does_not_turn_red_yellow() {
     let look = fit_look(&sensor, &reference, &[], None).expect("the photo still gets the camera's tone");
     assert!(against_green(&look) > 1.05, "{}", against_green(&look));
     assert!(shown(&look) > 1.05, "with its chroma and hue table: {}", shown(&look));
+
+    let check = FitContext::new(&sensor, &reference, &[], None, false, FitPolicy::StandardPhoto);
+    let typical = fit_partial(&sensor, &reference, &check, Some(super::look_fit::TYPICAL_COLOUR)).expect("a partial look");
+    assert_eq!(typical.matrix, super::look_fit::TYPICAL_COLOUR);
+    // a grey that is red minus blue: black for the blues of this scene, so no look in it passes the gates
+    let profile = (Mat3([[1.0, 0.0, -1.0], [1.0, 0.0, -1.0], [1.0, 0.0, -1.0]]), None);
+    let fitted = fit_look(&sensor, &reference, &[], Some(profile.clone()));
+    let look = with_profile_colour(fitted, Some(profile.clone()), None, |_| None).expect("the profile's colour");
+    assert_eq!(look.matrix, profile.0);
 
     let (sensor, reference) = scene(true);
     let look = fit_look(&sensor, &reference, &[], None).expect("a look");

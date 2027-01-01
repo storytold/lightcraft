@@ -71,6 +71,7 @@ mod immich;
 mod import_layout;
 mod import_not_measured;
 mod import_recipe;
+mod import_refused;
 mod import_review_frame;
 mod import_scan_note;
 mod import_thumbnails;

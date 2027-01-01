@@ -42,6 +42,7 @@ pub(super) const CURVE_GROUP: &str = "maskCurve";
 
 /// The group of the mask's Point Color, after the sliders' groups; closed at first.
 pub(super) const POINT_COLOR_GROUP: &str = "maskPointColor";
+pub(super) const GRADING_GROUP: &str = "maskGrading";
 
 /// The groups of sliders, each open one with its sliders, with the Curve after Light, then the Point Color group.
 pub(super) fn groups(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: PhotoId, m: &Mask) {
@@ -63,6 +64,9 @@ pub(super) fn groups(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: PhotoId,
         // the eyedropper only lives while its block is shown
         app.ui.tool.clear();
     }
+    if group_header(app, ui, m, (GRADING_GROUP, "Color Grading", "grading"), !m.grading.is_default()) {
+        super::super::edit::mask_grading(app, ui, photo, m);
+    }
 }
 
 /// The mask's own point curves: the Tone Curve's editor, for the mask.
@@ -76,11 +80,12 @@ fn curve_group(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: PhotoId, m: &M
 }
 
 /// A group's header: it folds the group (kept in `mask_open_groups`) and has the mask's eye for its engine `section`
-/// (`mask.sectionEnabled`, one undo step; a section that is off keeps its values). A folded group that is `changed` says
-/// so. Returns whether the group is open.
+/// (`mask.sectionEnabled`, one undo step; a section that is off keeps its values). The grading eye is reachable by
+/// Tab even with the pointer away. A folded group that is `changed` says so. Returns whether the group is open.
 fn group_header(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &Mask, (id, title, section): (&str, &str, &str), changed: bool) -> bool {
     let open = app.ui.mask_group_open(id);
-    let (head, toggled) = crate::widgets::section_header(ui, id, title, open, Some(m.section_enabled(section)), false);
+    let eye_label = (id == GRADING_GROUP).then(|| format!("{} ({})", crate::i18n::tr(title), crate::i18n::tr("Show / hide")));
+    let (head, toggled) = crate::widgets::section_header_with_eye_label(ui, id, title, open, Some(m.section_enabled(section)), false, eye_label);
     if !open && changed {
         changed_mark(ui, head.rect, id);
     }

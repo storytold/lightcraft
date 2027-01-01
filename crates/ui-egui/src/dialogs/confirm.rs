@@ -435,7 +435,14 @@ fn confirm_here(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_json::Val
                 return Err(crate::i18n::tr("Another library was opened since you were asked: nothing was deleted").to_string());
             }
             // profiles moved in or out of the group meanwhile (an agent): the question was about others
-            let mut now: Vec<&str> = app.session.lut_profiles.iter().filter(|x| x.group == *group).map(|x| x.id.as_str()).collect();
+            let mut now: Vec<&str> = app
+                .session
+                .lut_profiles
+                .iter()
+                .filter(|x| x.group == *group)
+                .map(|x| x.id.as_str())
+                .chain(app.session.dcp_profiles.iter().filter(|x| x.group == *group).map(|x| x.id.as_str()))
+                .collect();
             let mut asked: Vec<&str> = ids.iter().map(String::as_str).collect();
             now.sort_unstable();
             asked.sort_unstable();

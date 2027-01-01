@@ -120,7 +120,8 @@ use tone::{FitContext, ToneFit, fit_tone, fit_tone_conditional, highlights};
 /// 42: RX1RM3 downsized YCbCr fits use the remaining white-balance gains.
 /// 43: a nearly uniform scene (plain sky) with no other look gets one with an extended tone curve (#7557).
 /// 44: a fit that loses a colour the photo has next to nothing of, or turns it into another, is refused (#7421).
-pub const LOOK_VERSION: u32 = 44;
+/// 45: a photo whose own fit is refused takes its camera profile's colour, not a typical camera's (#7421).
+pub const LOOK_VERSION: u32 = 45;
 
 #[derive(Clone, Debug)]
 pub(crate) struct CameraLook {
