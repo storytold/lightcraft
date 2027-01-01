@@ -790,7 +790,7 @@ fn copies_run_side_by_side_with_the_same_outcome() {
         )
         .unwrap();
     inject(Fault::None);
-    let threads: std::collections::HashSet<_> = crate::import_move::copy_threads().into_iter().collect();
+    let threads = crate::import_move::copy_threads_into(&dest);
     if std::thread::available_parallelism().map_or(1, |n| n.get()) > 1 {
         assert!(threads.len() > 1, "copies ran on {} thread(s)", threads.len());
     }
@@ -822,6 +822,41 @@ fn copies_run_side_by_side_with_the_same_outcome() {
     assert_eq!(r["duplicates"][0]["existing"], ids[8], "{r}");
     let first = s.catalog.photo(lightcraft_catalog::PhotoId(ids[0])).unwrap();
     assert_eq!(first.file_name, "IMG_1.png");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Issue #7665: files that can't take each other's names copy side by side too: those of one shot, which differ in the
+/// extension, and those a rename template numbers.
+#[test]
+fn files_of_one_shot_and_renamed_files_copy_side_by_side() {
+    let base = temp_dir("parallel-names");
+    let (shot, roll) = (base.join("shot"), base.join("roll"));
+    let extensions = ["png", "jpg", "jpeg", "tif", "tiff", "webp"];
+    for (i, extension) in extensions.iter().enumerate() {
+        write_png(&shot.join(format!("DSC_0001.{extension}")), 1 + i as u8);
+        write_png(&roll.join(format!("p{i}.png")), 101 + i as u8);
+    }
+    for (card, rename, copies) in
+        [(&shot, "", extensions.map(|e| format!("DSC_0001.{e}"))), (&roll, "Trip-{seq:3}", std::array::from_fn(|i| format!("Trip-{:03}.png", i + 1)))]
+    {
+        let dest = base.join("out").join(card.file_name().unwrap());
+        inject(Fault::Slow);
+        let r = session()
+            .execute(
+                "library.import",
+                &json!({"paths": [card.to_string_lossy()], "mode": "copy", "destination": dest.to_string_lossy(), "organize": "flat", "rename": rename}),
+            )
+            .unwrap();
+        inject(Fault::None);
+        assert_eq!(len(&r, "imported"), copies.len(), "{r}");
+        for copy in &copies {
+            assert!(dest.join(copy).is_file(), "{copy}: {:?}", files_under(&dest));
+        }
+        if std::thread::available_parallelism().map_or(1, |n| n.get()) > 1 {
+            let threads = crate::import_move::copy_threads_into(&dest).len();
+            assert!(threads > 1, "{copies:?} were copied on {threads} thread(s)");
+        }
+    }
     let _ = std::fs::remove_dir_all(&base);
 }
 

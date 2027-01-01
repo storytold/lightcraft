@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Faster import of RAW+JPEG cards and with Rename
+- Import copies the two files of a RAW+JPEG shot at the same time as others, and so it does files you rename with a
+  numbered template such as Trip-{seq}. Before, these copies mostly waited for each other (issue #7665).
+
 ### A converted negative keeps its highlights for the Edit panel
 - Tones that Convert Negative puts above white are no longer lost: lowering Exposure or Highlights in Edit brings them
   back. They roll off softly into white, and an HDR edit shows them as highlights.

@@ -1,5 +1,5 @@
 use super::claims::{ImportClaim, ImportClaims, ImportLibrary};
-use super::commit::{AsDng, How, Plan, Slot, Transfer, commit_prepared, name_family, presets_give_country_code, run_transfers, system_clock};
+use super::commit::{AsDng, How, NameClaim, Plan, Slot, Transfer, commit_prepared, presets_give_country_code, run_transfers, system_clock};
 use super::files::{BrowsedFile, Seen, browsed_files_changed, expand_report_knowing, probe_all, reusable_probes, sidecars_of};
 #[cfg(not(target_arch = "wasm32"))]
 use super::leftovers::Leftover;
@@ -1724,11 +1724,14 @@ impl ImportJob {
                     let dir = folders.iter().fold(root.to_path_buf(), |d, f| d.join(f));
                     let root = root.to_path_buf();
                     let backup = self.backup_root.clone();
-                    // the name this file gets depends on what a pending transfer of a like-named file
-                    // into the same folder ends up with: that one goes first
+                    // Copy as DNG: the copied raw becomes a DNG (the copy is ours to replace)
+                    let asked = opts.convert_dng && mode == ImportMode::Copy;
+                    // the name this file gets depends on what a pending transfer that could take the same
+                    // name in the same folder ends up with: that one goes first
                     let as_named = name.as_deref().unwrap_or(if own.is_empty() { "photo" } else { own.as_str() });
-                    let family = (dir.to_string_lossy().to_lowercase(), name_family(as_named));
-                    if plan.pending_families.contains(&family) {
+                    let brings_sidecar = mode == ImportMode::Move && stems.owns(&path);
+                    let names = NameClaim::new(&dir, as_named, asked && info.kind == MediaKind::Raw, brings_sidecar);
+                    if plan.pending_names.could_meet(&names) {
                         self.run_plan(&mut plan, &mut out, cancel);
                         if cancel.load(Relaxed) {
                             out.cut_short = true;
@@ -1749,8 +1752,6 @@ impl ImportJob {
                         }
                         How::Copy { name }
                     };
-                    // Copy as DNG: the copied raw becomes a DNG (the copy is ours to replace)
-                    let asked = opts.convert_dng && mode == ImportMode::Copy;
                     // (Before shows the import look, which a preset or sidecar can leave out of the settings; a raw that
                     // brings a deleted DNG back is converted anyway: that photo keeps its own settings)
                     let restores = info.content_hash.as_ref().is_some_and(|hash| out.regenerate.contains_key(hash));
@@ -1761,8 +1762,8 @@ impl ImportJob {
                         || !restores && self.scan_reader.uses_camera_offset(&path, &info, sidecar.as_ref()),
                     );
                     plan.slots.push(Slot::Transfer);
-                    // (transfers of one folder and name family can take each other's names, so they never run together)
-                    plan.pending_families.insert(family);
+                    // (transfers that could take each other's names never run together)
+                    plan.pending_names.add(&names);
                     plan.pending_hashes.extend(info.content_hash.clone());
                     plan.transfers.push(Transfer { path, info, sidecar, root, dir, how, dng, backup });
                     continue;
@@ -1995,7 +1996,7 @@ impl ImportJob {
     /// note of what a Move did with the file.
     fn run_plan(&mut self, plan: &mut Plan, out: &mut Prepared, cancel: &std::sync::atomic::AtomicBool) {
         plan.pending_hashes.clear();
-        plan.pending_families.clear();
+        plan.pending_names.clear();
         let mut paths = plan.transfers.iter().map(|t| t.path.clone()).collect::<Vec<_>>().into_iter();
         let mut done = run_transfers(std::mem::take(&mut plan.transfers), self.file_bytes.as_ref(), cancel, &self.done).into_iter();
         for slot in std::mem::take(&mut plan.slots) {

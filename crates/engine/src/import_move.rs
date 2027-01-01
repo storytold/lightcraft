@@ -91,7 +91,7 @@ pub(crate) enum Fault {
     /// A backup copy ([`backup_copy`]) comes out different from the file it copies; the main copy
     /// is unaffected.
     CorruptBackup,
-    /// Each copy takes a little longer and notes the thread it ran on ([`copy_threads`]), to see
+    /// Each copy takes a little longer and notes the thread it ran on ([`copy_threads_into`]), to see
     /// an import's copies run side by side.
     Slow,
 }
@@ -113,9 +113,9 @@ pub(crate) fn injected_fault() -> Fault {
     FAULT.with(|c| c.get())
 }
 
-/// The threads copies made under [`Fault::Slow`] ran on (tests only).
+/// The copies made under [`Fault::Slow`], each with the thread it ran on (tests only).
 #[cfg(test)]
-static COPY_THREADS: std::sync::Mutex<Vec<std::thread::ThreadId>> = std::sync::Mutex::new(Vec::new());
+static COPY_THREADS: std::sync::Mutex<Vec<(PathBuf, std::thread::ThreadId)>> = std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
 thread_local! {
@@ -124,9 +124,11 @@ thread_local! {
     pub(crate) static CHUNKED_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// The threads that copied into `dir` or a folder in it (tests only).
 #[cfg(test)]
-pub(crate) fn copy_threads() -> Vec<std::thread::ThreadId> {
-    COPY_THREADS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+pub(crate) fn copy_threads_into(dir: &Path) -> std::collections::HashSet<std::thread::ThreadId> {
+    let copies = COPY_THREADS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    copies.iter().filter(|(to, _)| to.starts_with(dir)).map(|(_, thread)| *thread).collect()
 }
 
 fn injected(f: Fault) -> bool {
@@ -812,7 +814,7 @@ pub(crate) fn copy_verified(src: &Path, dst: &Path, expect: Option<lightcraft_pr
         copy_in_chunks(&mut inp, &mut out)?;
         #[cfg(test)]
         if injected(Fault::Slow) {
-            COPY_THREADS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(std::thread::current().id());
+            COPY_THREADS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((dst.to_path_buf(), std::thread::current().id()));
             std::thread::sleep(std::time::Duration::from_millis(30));
         }
         if injected(Fault::Corrupt) {
