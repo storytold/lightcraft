@@ -939,6 +939,25 @@ fn v18_and_v19_can_still_journal_source_facts_during_a_deferred_lens_upgrade() {
     }
 }
 
+/// While an upgrade is deferred, an import is still journaled, without the Remove Hot Pixels record the library's
+/// format would lose.
+#[test]
+fn an_import_record_is_left_out_while_the_upgrade_is_deferred() {
+    let (base, _, _) = legacy_parts();
+    let id = base.photos().next().unwrap().id;
+    let mut added = (**base.photos().next().unwrap()).clone();
+    added.imported_hot_pixels_on = Some(false);
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(41, &base, ""));
+    let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, _, _) = Journal::open(Box::new(store)).unwrap();
+    let mut ops = vec![Op::Batch { ops: vec![Op::AddPhoto { photo: Box::new(added) }] }, Op::SetImportedHotPixels { id, on: Some(true) }];
+    journal.omit_deferred_import_record(&mut ops);
+    journal.append(&ops).unwrap();
+    let log = String::from_utf8(files.get(LOG).unwrap()).unwrap();
+    assert!(!log.contains("imported_hot_pixels_on") && !log.contains("SetImportedHotPixels"), "{log}");
+}
+
 /// A blocked snapshot upgrade must leave earlier features writable. Check the
 /// next format as well so a newly added field cannot borrow its predecessor's stamp.
 #[test]
@@ -1053,6 +1072,7 @@ fn op_variants_are_versioned() {
             Op::SetSourceWb { .. } => 18,
             Op::SetDngOrigin { .. } => 27,
             Op::SetSidecarReadProfile { .. } => 23,
+            Op::SetImportedHotPixels { .. } => 42,
             Op::SetAlbumPhotoOrder { .. } => 26,
             Op::SetCountryCode { .. } => 32,
             Op::SetHistoryExports { .. } => 40,
@@ -1071,6 +1091,7 @@ fn op_variants_are_versioned() {
         Op::SetLensChecked { id, checked: String::new() },
         Op::SetSourceWb { id, wb: None, relative: None },
         Op::SetSidecarReadProfile { id, profile: None },
+        Op::SetImportedHotPixels { id, on: None },
         Op::SetAlbumPhotoOrder { id: album, order: Vec::new() },
         Op::SetDngOrigin { id, origin: None },
         Op::SetCountryCode { id, code: String::new() },
@@ -1168,6 +1189,7 @@ fn fixture(version: u32) -> Option<(&'static str, &'static str)> {
         39 => Some((include_str!("fixtures/v39-catalog.snap.json"), include_str!("fixtures/v39-catalog.log.jsonl"))),
         40 => Some((include_str!("fixtures/v40-catalog.snap.json"), include_str!("fixtures/v40-catalog.log.jsonl"))),
         41 => Some((include_str!("fixtures/v41-catalog.snap.json"), include_str!("fixtures/v41-catalog.log.jsonl"))),
+        42 => Some((include_str!("fixtures/v42-catalog.snap.json"), include_str!("fixtures/v42-catalog.log.jsonl"))),
         _ => None,
     }
 }
@@ -1732,6 +1754,25 @@ fn format_21_toning_controls_survive_the_upgrade() {
     drop(journal);
     let (_, again, _) = Journal::open(Box::new(files)).unwrap();
     assert_eq!(again.photo(id).unwrap().develop.negative, expected);
+}
+
+#[test]
+fn format_19_library_upgrades_and_keeps_the_import_hot_pixels_record() {
+    let (mut catalog, _, _) = legacy_parts();
+    let id = catalog.photos().next().unwrap().id;
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(19, &catalog, ""));
+    let (journal, reopened, report) = Journal::open(Box::new(files.clone())).unwrap();
+    assert_eq!(report.upgraded_from, Some(19));
+    assert_eq!(reopened.photo(id).unwrap().imported_hot_pixels_on, None, "older photos have no record");
+    assert_eq!(snapshot_version(&files), u64::from(VERSION));
+    drop(journal);
+
+    catalog.photo_mut(id).unwrap().imported_hot_pixels_on = Some(false);
+    let snapshot = catalog.to_snapshot();
+    assert!(snapshot.contains("imported_hot_pixels_on"));
+    let restored = Catalog::from_snapshot(&snapshot).unwrap();
+    assert_eq!(restored.photo(id).unwrap().imported_hot_pixels_on, Some(false));
 }
 
 #[test]

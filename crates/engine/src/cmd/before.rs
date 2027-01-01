@@ -15,9 +15,30 @@ use crate::{Result, Session};
 impl Session {
     /// The settings the "before" side of photo `p` renders with.
     pub fn before_settings(&self, p: &Photo) -> DevelopSettings {
-        let base = self.before.get(&p.id).map(|b| (**b).clone()).unwrap_or_else(|| p.import_defaults());
+        let base = self.before.get(&p.id).map(|b| (**b).clone()).unwrap_or_else(|| default_before(p));
         DevelopSettings { crop: p.develop.crop, orientation: p.develop.orientation, ..base }
     }
+}
+
+/// Whether import gave the photo Remove Hot Pixels on: as recorded, else what History shows.
+pub(crate) fn imported_hot_pixels(p: &Photo) -> bool {
+    // the Import step holds the settings from before the first edit; an older history without one starts after an
+    // edit, which left the box as it was unless that edit is the box's own
+    p.imported_hot_pixels_on.unwrap_or_else(|| match p.history.first() {
+        Some(h) => h.settings.detail.nr_outliers != (!h.start && h.label == "Remove Hot Pixels"),
+        None => p.develop.detail.nr_outliers,
+    })
+}
+
+/// The before side nobody has set: the photo as imported. A raw imported before Remove Hot Pixels existed has the box
+/// off, so a camera default must not switch it on (#4256). Import records the box ([`Photo::imported_hot_pixels_on`]);
+/// a photo imported before that was recorded reads it from its oldest History step, else from its settings now.
+fn default_before(p: &Photo) -> DevelopSettings {
+    let mut d = p.import_defaults();
+    if p.import_look.is_none() {
+        d.detail.nr_outliers &= imported_hot_pixels(p);
+    }
+    d
 }
 
 fn active(s: &Session, c: &str) -> Result<lightcraft_catalog::PhotoId> {

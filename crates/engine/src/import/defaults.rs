@@ -174,7 +174,7 @@ pub(crate) fn apply_default_look(
     }
     // a raw shown from its embedded JPEG gets the rendered-file default, not the raw one
     let preset = look.preset(&p.meta.camera, p.develops_raw());
-    match preset {
+    let kept = match preset {
         Some(pr) => {
             let fits = |id: &str| crate::presets::profile_fits(luts, id, &*p);
             let (look, kept) = crate::presets::apply_preset_to_photo(pr, &start, None, 1.0, &crate::media::source_info(p), &fits);
@@ -189,7 +189,9 @@ pub(crate) fn apply_default_look(
             p.import_look = (*look != base).then_some(look);
             false
         }
-    }
+    };
+    p.imported_hot_pixels_on = Some(p.develop.detail.nr_outliers);
+    kept
 }
 
 /// Whether any default preset of `d` names the Auto white balance mode: an import may then end with a photo on the

@@ -1781,6 +1781,78 @@ fn before_is_the_import_state_and_can_be_set_copied_and_swapped() {
     assert_ne!(k1, k2);
 }
 
+/// #4256: a raw imported before Remove Hot Pixels existed has the box off; its untouched Before must match it.
+#[test]
+fn before_of_an_older_raw_leaves_remove_hot_pixels_off() {
+    use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+    let mut s = Session::new();
+    let mut raw = Photo::new(PhotoId(1), Source::File { path: "a.arw".into() }, "a.arw", "ARW", 6000, 4000, "2026-10-01");
+    raw.kind = MediaKind::Raw;
+    let mut older = raw.camera_defaults();
+    assert!(older.detail.nr_outliers, "the premise: a raw imported now has the box on");
+    older.detail.nr_outliers = false;
+    raw.develop = std::sync::Arc::new(older);
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(raw) }).unwrap();
+    s.execute("library.select", &json!({"ids": [1]})).unwrap();
+    let photo = s.catalog.photo(PhotoId(1)).unwrap();
+    assert!(!s.before_settings(photo).detail.nr_outliers);
+    s.execute("beforeAfter.copyBeforeToAfter", &json!({})).unwrap();
+    assert!(!s.develop_of(PhotoId(1)).unwrap().detail.nr_outliers);
+    // ticking the box afterwards leaves Before as it was, so copying it back clears the box
+    let tick = json!({"settings": {"detail": {"nr_outliers": true}}, "label": "Remove Hot Pixels"});
+    s.execute("develop.merge", &tick).unwrap();
+    assert!(!s.before_settings(s.catalog.photo(PhotoId(1)).unwrap()).detail.nr_outliers);
+    s.execute("beforeAfter.copyBeforeToAfter", &json!({})).unwrap();
+    assert!(!s.develop_of(PhotoId(1)).unwrap().detail.nr_outliers);
+    // the same from a history that starts with that tick, with no Import step under it
+    s.execute("develop.merge", &tick).unwrap();
+    let photo = s.catalog.photo(PhotoId(1)).unwrap();
+    let ticked: Vec<_> = photo.history.iter().rev().find(|h| h.label == "Remove Hot Pixels").cloned().into_iter().collect();
+    s.catalog.apply(Op::SetHistory { id: PhotoId(1), history: ticked }).unwrap();
+    assert!(!s.before_settings(s.catalog.photo(PhotoId(1)).unwrap()).detail.nr_outliers);
+}
+
+/// #4256: clearing History on a raw without an import record keeps what its history said about the box.
+#[test]
+fn clearing_history_keeps_how_an_older_raw_came_in() {
+    use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+    let mut s = Session::new();
+    let mut raw = Photo::new(PhotoId(1), Source::File { path: "a.arw".into() }, "a.arw", "ARW", 6000, 4000, "2026-10-01");
+    raw.kind = MediaKind::Raw;
+    let mut older = raw.camera_defaults();
+    older.detail.nr_outliers = false;
+    raw.develop = std::sync::Arc::new(older);
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(raw) }).unwrap();
+    s.execute("library.select", &json!({"ids": [1]})).unwrap();
+    let tick = json!({"settings": {"detail": {"nr_outliers": true}}, "label": "Remove Hot Pixels"});
+    s.execute("develop.merge", &tick).unwrap();
+    s.execute("history.clear", &json!({})).unwrap();
+    assert!(!s.before_settings(s.catalog.photo(PhotoId(1)).unwrap()).detail.nr_outliers);
+    s.execute("beforeAfter.copyBeforeToAfter", &json!({})).unwrap();
+    assert!(!s.develop_of(PhotoId(1)).unwrap().detail.nr_outliers);
+}
+
+/// #4256: a raw imported now whose Remove Hot Pixels the user switches off keeps it on in Before, and Copy Before to
+/// After turns it back on.
+#[test]
+fn before_of_a_new_raw_keeps_remove_hot_pixels_on_after_the_user_turns_it_off() {
+    use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+    let mut s = Session::new();
+    let mut raw = Photo::new(PhotoId(1), Source::File { path: "a.arw".into() }, "a.arw", "ARW", 6000, 4000, "2026-10-01");
+    raw.kind = MediaKind::Raw;
+    crate::import::apply_import_defaults(&s, &mut raw);
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(raw) }).unwrap();
+    s.execute("library.select", &json!({"ids": [1]})).unwrap();
+    // no label, so no history step names the box; then no history at all
+    s.execute("develop.merge", &json!({"settings": {"detail": {"nr_outliers": false}}})).unwrap();
+    s.execute("history.clear", &json!({})).unwrap();
+    assert!(!s.develop_of(PhotoId(1)).unwrap().detail.nr_outliers, "the premise: the box is off now");
+    let photo = s.catalog.photo(PhotoId(1)).unwrap();
+    assert!(s.before_settings(photo).detail.nr_outliers);
+    s.execute("beforeAfter.copyBeforeToAfter", &json!({})).unwrap();
+    assert!(s.develop_of(PhotoId(1)).unwrap().detail.nr_outliers);
+}
+
 /// Two versions can have one name (made from two steps called "Exposure"): `index` sets the one that was picked.
 #[test]
 fn before_can_be_set_from_a_version_whose_name_another_one_has() {

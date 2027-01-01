@@ -256,6 +256,12 @@ pub const FORMATS: &[Format] = &[
     format(39, "compact records", FIELDS, "the stored form (`crate::stored`): unset fields and default develop settings are left out"),
     format(40, "History compression (#7307)", NEW_OP, "`HistoryStep.control`, `Photo.history_exports`, `Op::SetHistoryExports`"),
     format(41, "folders made in LightCraft keep their row while empty", FIELDS, "`FolderRecord.made`"),
+    format(
+        42,
+        "Remove Hot Pixels as import left it, for Before / After (#4256)",
+        NEW_OP,
+        "`Photo.imported_hot_pixels_on`, `Op::SetImportedHotPixels`",
+    ),
 ];
 
 /// The catalog format this build writes (and the newest it reads): the newest of [`FORMATS`]
@@ -325,6 +331,9 @@ pub(crate) const COMPACT_RECORDS_FORMAT_VERSION: u32 = 39;
 pub(crate) const HISTORY_EXPORTS_FORMAT_VERSION: u32 = 40;
 /// The format that records that a folder was made through LightCraft (`FolderRecord.made`).
 pub(crate) const MADE_FOLDER_FORMAT_VERSION: u32 = 41;
+/// The format that records and replays Remove Hot Pixels as import left it (`Photo.imported_hot_pixels_on`); an older
+/// reader silently drops it.
+const HOT_PIXELS_FORMAT_VERSION: u32 = 42;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 ///
@@ -1695,6 +1704,34 @@ impl Journal {
             meta.fuji_recipe = None;
             meta.fuji_recipe_known = false;
             meta.fuji_recipe_recheck = false;
+        }
+    }
+
+    /// Strip the import's Remove Hot Pixels record (v42) from pending log entries while the upgrade is deferred: the
+    /// live catalog keeps it for the next snapshot, and imports keep being saved. A photo reopened from such a log
+    /// has no record, and History says how it came in, as for a photo imported before it was recorded.
+    pub fn omit_deferred_import_record(&mut self, ops: &mut [Op]) {
+        if self.behind.is_none_or(|version| version >= HOT_PIXELS_FORMAT_VERSION) {
+            return;
+        }
+        // An in-flight upgrade decides which format this edit is written in.
+        if self.snapshot_running() {
+            if let Err(e) = self.wait() {
+                log::warn!("catalog: finishing the deferred upgrade before an edit: {e}");
+            }
+            if self.behind.is_none() {
+                return;
+            }
+        }
+        let mut pending: Vec<_> = ops.iter_mut().collect();
+        while let Some(op) = pending.pop() {
+            match op {
+                // stays as an empty batch, so the queue keeps its length
+                Op::SetImportedHotPixels { .. } => *op = Op::Batch { ops: Vec::new() },
+                Op::AddPhoto { photo } => photo.imported_hot_pixels_on = None,
+                Op::Batch { ops } => pending.extend(ops),
+                _ => {}
+            }
         }
     }
 

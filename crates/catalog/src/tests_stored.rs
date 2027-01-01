@@ -212,7 +212,8 @@ fn kelvin_ops() -> Vec<Op> {
 /// The changes a fixture's log holds: [`later_ops`], from format 7 on [`kelvin_ops`], from format 8 on a move of the
 /// History cursor, from format 9 on a preview-only recheck, from format 36 on a dated deletion and from
 /// format 37 on a photo described by a header probe, from format 38 on a mask's Curve, from format 40 on History
-/// export boundaries and from format 41 on a folder made through LightCraft.
+/// export boundaries, from format 41 on a folder made through LightCraft and from format 42 on the import's Remove Hot
+/// Pixels record.
 fn fixture_ops(version: u32) -> Vec<Op> {
     let mut ops = later_ops();
     if version >= 7 {
@@ -269,6 +270,9 @@ fn fixture_ops(version: u32) -> Vec<Op> {
         let folder = "/pictures/2019/new".to_owned();
         let record = crate::FolderRecord { made: Some(folder.clone()), ..Default::default() };
         ops.push(Op::SetFolderRecord { folder, record: Some(record) });
+    }
+    if version >= 42 {
+        ops.push(Op::SetImportedHotPixels { id: PhotoId(8), on: Some(false) });
     }
     ops
 }

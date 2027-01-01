@@ -2285,7 +2285,12 @@ pub fn specs() -> Vec<CommandSpec> {
             let d = s.develop_of(id).unwrap_or_default();
             // the settings it keeps are where History starts again, kept below the edits after it as the Import step is (#4203)
             let history = vec![HistoryStep { label: "Cleared History".into(), settings: d, start: true, control: None }];
-            s.commit("Clear History", Op::Batch { ops: vec![Op::SetHistory { id, history }, Op::SetHistoryCursor { id, cursor: None }] })?;
+            let mut ops = vec![Op::SetHistory { id, history }, Op::SetHistoryCursor { id, cursor: None }];
+            // the history being cleared is what says how a photo without an import record came in (#4256)
+            if let Some(p) = s.catalog.photo(id).filter(|p| p.imported_hot_pixels_on.is_none() && p.import_look.is_none()) {
+                ops.push(Op::SetImportedHotPixels { id, on: Some(crate::cmd::before::imported_hot_pixels(p)) });
+            }
+            s.commit("Clear History", Op::Batch { ops })?;
             ok()
         }),
         cmd!(

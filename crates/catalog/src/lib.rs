@@ -316,6 +316,13 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         profile: Option<String>,
     },
+    /// Whether import gave the photo Remove Hot Pixels on ([`Photo::imported_hot_pixels_on`]): what clearing History
+    /// records for a photo that had no record. Not an edit: only the Before side reads it.
+    SetImportedHotPixels {
+        id: PhotoId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on: Option<bool>,
+    },
     /// A raw's as-shot white balance (Kelvin, tint) as its file reads now: what a decode or Reload finds when the
     /// camera's colour matrices give the file a Kelvin scale it was imported without (issue #730). Bookkeeping,
     /// not an edit: the look does not change, only the As Shot readout.
@@ -1277,9 +1284,12 @@ impl Catalog {
             Op::SetLensChecked { .. } | Op::SetDngOrigin { .. } | Op::SetSidecarReadProfile { .. } | Op::SetHistoryExports { .. } => {
                 self.changes.now = Aspects::NONE
             }
-            Op::SetDevelop { .. } | Op::SetVersions { .. } | Op::SetHistory { .. } | Op::PushHistory { .. } | Op::SetHistoryCursor { .. } => {
-                self.changes.now = Aspects::DEVELOP
-            }
+            Op::SetImportedHotPixels { .. }
+            | Op::SetDevelop { .. }
+            | Op::SetVersions { .. }
+            | Op::SetHistory { .. }
+            | Op::PushHistory { .. }
+            | Op::SetHistoryCursor { .. } => self.changes.now = Aspects::DEVELOP,
             // (its ops say for themselves, one by one)
             Op::Batch { .. } => {}
             Op::AddAlbum { .. }
@@ -1636,6 +1646,10 @@ impl Catalog {
             Op::SetSidecarReadProfile { id, profile } => {
                 let p = self.photo_mut(id)?;
                 Op::SetSidecarReadProfile { id, profile: std::mem::replace(&mut p.sidecar_read_profile, profile) }
+            }
+            Op::SetImportedHotPixels { id, on } => {
+                let p = self.photo_mut(id)?;
+                Op::SetImportedHotPixels { id, on: std::mem::replace(&mut p.imported_hot_pixels_on, on) }
             }
             Op::SetAsShotWb { id, wb } => {
                 if wb.is_some_and(|(t, tint)| !(t.is_finite() && tint.is_finite())) {
@@ -1995,6 +2009,7 @@ fn changes_what_albums_test(op: &Op) -> bool {
         | Op::SetLensChecked { .. }
         | Op::SetDngOrigin { .. }
         | Op::SetSidecarReadProfile { .. }
+        | Op::SetImportedHotPixels { .. }
         | Op::SetAsShotWb { .. }
         | Op::SetSourceWb { .. }
         | Op::SetRating { .. }

@@ -1014,6 +1014,8 @@ impl Serialize for StoredPhoto<'_> {
             #[serde(skip_serializing_if = "Option::is_none")]
             sidecar_read_profile: Option<&'a str>,
             #[serde(skip_serializing_if = "Option::is_none")]
+            imported_hot_pixels_on: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
             analysis: &'a Option<crate::Analysis>,
             #[serde(skip_serializing_if = "Option::is_none")]
             preview_only: Option<&'a str>,
@@ -1062,6 +1064,7 @@ impl Serialize for StoredPhoto<'_> {
             copy_name,
             import_look,
             sidecar_read_profile,
+            imported_hot_pixels_on,
             analysis,
             preview_only,
             preview_checked,
@@ -1105,6 +1108,7 @@ impl Serialize for StoredPhoto<'_> {
             copy_name: copy_name.as_deref(),
             import_look: import_look.as_deref().map(StoredSettings),
             sidecar_read_profile: sidecar_read_profile.as_deref(),
+            imported_hot_pixels_on: *imported_hot_pixels_on,
             analysis,
             preview_only: preview_only.as_deref(),
             preview_checked,

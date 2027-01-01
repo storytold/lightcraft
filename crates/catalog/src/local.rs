@@ -367,6 +367,7 @@ impl Op {
             | Op::SetDngOrigin { id, .. }
             | Op::SetLensChecked { id, .. }
             | Op::SetSidecarReadProfile { id, .. }
+            | Op::SetImportedHotPixels { id, .. }
             | Op::SetAsShotWb { id, .. }
             | Op::SetSourceWb { id, .. } => out(*id),
             Op::AddAlbum { album } => {
