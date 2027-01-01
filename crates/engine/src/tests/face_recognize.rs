@@ -1254,6 +1254,93 @@ fn rename_person_rewrites_every_spelling_and_undoes() {
     assert_eq!(face_names(&s, b)[0], Some("ann".into()));
 }
 
+/// `faces.people` lists the People view's cards with the most photos first, or A to Z whatever the capitals.
+#[test]
+fn faces_people_lists_the_cards_by_photos_or_by_name() {
+    let mut s = Session::with_demo();
+    let (a, b) = two_photos(&s);
+    // zoe is in both photos, so she leads by photos; her small z checks that capitals are ignored by name
+    set_regions(&mut s, a, vec![region(0.1, Some("zoe")), region(0.5, Some("Ann"))]);
+    set_regions(&mut s, b, vec![region(0.1, Some("zoe")), region(0.5, Some("Bob"))]);
+    let names = |r: &Value| r["people"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let by_photos = s.execute("faces.people", &json!({})).unwrap();
+    assert_eq!(names(&by_photos).first().map(String::as_str), Some("zoe"), "{by_photos}");
+    assert_eq!(by_photos["people"][0]["photos"], 2);
+    let by_name = s.execute("faces.people", &json!({"sort": "name"})).unwrap();
+    assert_eq!(names(&by_name), ["Ann", "Bob", "zoe"], "{by_name}");
+    assert!(s.execute("faces.people", &json!({"sort": "age"})).is_err(), "an unknown sort is refused, not ignored");
+}
+
+#[test]
+fn faces_people_pages_can_be_retried_and_reject_a_changed_list() {
+    let mut s = Session::with_demo();
+    assert_eq!(s.execute("faces.people", &json!({})).unwrap(), json!({"people": [], "total": 0, "nextCursor": null}));
+    let (a, b) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, Some("zoe")), region(0.5, Some("Ann"))]);
+    set_regions(&mut s, b, vec![region(0.1, Some("zoe")), region(0.5, Some("Bob"))]);
+    for sort in ["photos", "name"] {
+        let all = s.execute("faces.people", &json!({"sort": sort})).unwrap();
+        let first = s.execute("faces.people", &json!({"sort": sort, "limit": 1})).unwrap();
+        let params = json!({"sort": sort, "cursor": first["nextCursor"], "limit": 2});
+        let last = s.execute("faces.people", &params).unwrap();
+        assert_eq!(s.execute("faces.people", &params).unwrap(), last, "a retry returns the same page");
+        assert!(last["nextCursor"].is_null(), "exactly two cards remained");
+        assert_eq!(first["total"], last["total"]);
+        let cards: Vec<_> = first["people"].as_array().unwrap().iter().chain(last["people"].as_array().unwrap()).cloned().collect();
+        assert_eq!(json!(cards), all["people"]);
+    }
+    let first = s.execute("faces.people", &json!({"limit": 1})).unwrap();
+    let next = json!({"cursor": first["nextCursor"]});
+    assert!(s.execute("faces.people", &json!({"sort": "name", "cursor": first["nextCursor"]})).is_err());
+    for limit in [json!(0), json!(-1), json!(1.5), json!("1")] {
+        assert!(s.execute("faces.people", &json!({"limit": limit})).is_err());
+    }
+    assert!(s.execute("faces.people", &json!({"cursor": ""})).is_err());
+    let mut other = Session::with_demo();
+    let (other_a, other_b) = two_photos(&other);
+    set_regions(&mut other, other_a, vec![region(0.1, Some("zoe")), region(0.5, Some("Ann"))]);
+    set_regions(&mut other, other_b, vec![region(0.1, Some("zoe")), region(0.5, Some("Bob"))]);
+    assert!(other.execute("faces.people", &next).is_err(), "a cursor from another in-memory library is refused");
+    set_regions(&mut s, b, vec![region(0.1, Some("Ada")), region(0.5, Some("Bob"))]);
+    assert!(s.execute("faces.people", &next).is_err(), "a changed list must start over");
+}
+
+#[test]
+fn faces_people_can_continue_after_a_name_that_exceeds_the_page_budget() {
+    let mut s = Session::with_demo();
+    let (a, _) = two_photos(&s);
+    // The first chunk's byte limit falls inside `é`. The controls expand to six bytes each on the wire.
+    let name = format!("{}é{}A", "A".repeat((1 << 20) - 1), "\u{0001}".repeat(1 << 20));
+    set_regions(&mut s, a, vec![region(0.1, Some(&name)), region(0.5, Some("Zoe"))]);
+    let first = s.execute("faces.people", &json!({"sort": "name", "limit": 1})).unwrap();
+    let cards = first["people"].as_array().unwrap();
+    assert_eq!(cards.len(), 1);
+    assert!(cards[0]["name"].is_null());
+    let name_cursor = cards[0]["nameCursor"].as_str().unwrap();
+    let fetch = |cursor: &Value| json!({"sort": "name", "cursor": cursor});
+    let last = s.execute("faces.people", &fetch(&first["nextCursor"])).unwrap();
+    assert_eq!(last["people"][0]["name"], "Zoe");
+    assert!(last["nextCursor"].is_null());
+
+    let (prefix, _) = name_cursor.rsplit_once(':').unwrap();
+    for invalid in [format!("{prefix}:{}", 1 << 20), format!("{prefix}:{}", name.len())] {
+        assert!(s.execute("faces.people", &fetch(&json!(invalid))).is_err());
+    }
+    let mut cursor = json!(name_cursor);
+    let mut fetched = String::new();
+    while !cursor.is_null() {
+        let part = s.execute("faces.people", &fetch(&cursor)).unwrap();
+        let text = part["namePart"].as_str().unwrap();
+        assert!(!text.is_empty());
+        fetched.push_str(text);
+        assert!(name.starts_with(&fetched), "name chunks must advance in order");
+        cursor = part["nextCursor"].clone();
+    }
+    assert!(fetched == name, "the name must survive paging in full");
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann")), region(0.5, Some("Zoe"))]);
+    assert!(s.execute("faces.people", &fetch(&json!(name_cursor))).is_err());
+}
+
 /// Renaming onto someone else is refused until merge is asked for; then one undo step restores both people.
 #[test]
 fn rename_person_refuses_a_merge_until_it_is_asked_for() {

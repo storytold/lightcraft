@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Sort people by name
+- The People view's header has a **Sort** menu: the Named People cards **Most photos first**, as before, or **By name**,
+  A to Z (#2496). The choice is kept. `people.sort` changes it through the control channel, and the new `faces.people` lists pages of cards in either order from the command line and MCP.
+
 ### Color Mixer for masks
 
 - Open Color Mixer in a mask to adjust Hue, Saturation and Luminance across eight color bands inside the selection.

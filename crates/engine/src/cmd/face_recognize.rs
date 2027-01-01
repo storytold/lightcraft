@@ -7,7 +7,9 @@
 //! Everything here is a suggestion for the user to confirm; nothing is ever named automatically. All of it is
 //! catalog-only (no sidecar is written) and naming is undoable.
 
-use lightcraft_catalog::Op;
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+use lightcraft_catalog::{Op, Person};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, bad, cmd};
@@ -257,6 +259,96 @@ struct Similar {
 
 fn rect_json(r: &lightcraft_geom::Rect) -> Value {
     json!({"x0": r.x0, "y0": r.y0, "x1": r.x1, "y1": r.y1})
+}
+
+/// Budget for serialized cards and separators. Leave room under the live channel's 8 MiB line limit for
+/// the page fields and the control envelope, including the request id.
+const PEOPLE_PAGE_BYTES: usize = 6 * 1024 * 1024;
+/// A UTF-8 byte in a name can take up to six bytes when escaped for JSON.
+const PEOPLE_NAME_PART_BYTES: usize = PEOPLE_PAGE_BYTES / 6;
+
+/// Fingerprint of the ordered result, including changes caused by relative-date filters. A disk library can be
+/// opened by separate CLI invocations. In-memory libraries use the session's library generation instead.
+fn people_stamp(s: &Session, by_name: bool, people: &[Person]) -> String {
+    let mut hash = DefaultHasher::new();
+    match &s.library {
+        Some(library) if library.on_disk => library.dir.hash(&mut hash),
+        _ => s.library_generation().hash(&mut hash),
+    }
+    by_name.hash(&mut hash);
+    for card in people {
+        let face = &card.face;
+        (card.name.as_str(), card.count, card.photo, [face.x0, face.y0, face.x1, face.y1].map(f64::to_bits)).hash(&mut hash);
+    }
+    format!("{:016x}", hash.finish())
+}
+
+/// `faces.people`: a bounded page of Named People cards of the People view, with a continuation for the same order.
+fn people(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "faces.people";
+    let by_name = match p.get("sort") {
+        None | Some(Value::Null) => false,
+        Some(v) if v == "photos" => false,
+        Some(v) if v == "name" => true,
+        Some(v) => return Err(bad(C, format!("`sort` must be \"photos\" or \"name\", not {v}"))),
+    };
+    let limit = match p.get("limit") {
+        None | Some(Value::Null) => usize::MAX,
+        Some(v) => {
+            let n = v.as_u64().filter(|&n| n > 0).ok_or_else(|| bad(C, "`limit` must be a positive integer"))?;
+            usize::try_from(n).unwrap_or(usize::MAX)
+        }
+    };
+    let people = s.people_in_view_sorted(by_name);
+    let stamp = people_stamp(s, by_name, &people);
+    let start = match p.get("cursor") {
+        None | Some(Value::Null) => 0,
+        Some(v) => {
+            let (index, previous) = v.as_str().and_then(|c| c.split_once(':')).ok_or_else(|| bad(C, "`cursor` must be a returned nextCursor"))?;
+            let (previous, name_offset) = previous.split_once(':').map_or((previous, None), |(stamp, offset)| (stamp, Some(offset)));
+            if previous != stamp {
+                return Err(bad(C, "the People list or sort changed. Start again without a cursor"));
+            }
+            let index = index
+                .parse::<usize>()
+                .ok()
+                .filter(|&i| i < people.len() && (i > 0 || name_offset.is_some()))
+                .ok_or_else(|| bad(C, "`cursor` is out of range"))?;
+            if let Some(offset) = name_offset {
+                let name = &people[index].name;
+                let start = offset
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&start| start < name.len() && name.is_char_boundary(start))
+                    .ok_or_else(|| bad(C, "`cursor` is out of range for the name"))?;
+                let end = name.floor_char_boundary(start.saturating_add(PEOPLE_NAME_PART_BYTES));
+                let next = (end < name.len()).then(|| format!("{index}:{stamp}:{end}"));
+                return Ok(json!({"namePart": &name[start..end], "nextCursor": next}));
+            }
+            index
+        }
+    };
+    let mut cards = Vec::new();
+    let mut bytes = 0;
+    for (index, c) in people.iter().enumerate().skip(start).take(limit) {
+        let name = (c.name.len() <= PEOPLE_PAGE_BYTES).then_some(c.name.as_str());
+        let mut card = json!({"name": name, "photos": c.count, "photo": c.photo.0, "face": rect_json(&c.face)});
+        let mut size = card.to_string().len();
+        if name.is_none() || size > PEOPLE_PAGE_BYTES {
+            card["name"] = Value::Null;
+            card["nameCursor"] = json!(format!("{index}:{stamp}:0"));
+            size = card.to_string().len();
+        }
+        let size = size + usize::from(!cards.is_empty());
+        if size > PEOPLE_PAGE_BYTES - bytes {
+            break;
+        }
+        bytes += size;
+        cards.push(card);
+    }
+    let end = start + cards.len();
+    let next = (end < people.len()).then(|| format!("{end}:{stamp}"));
+    Ok(json!({"people": cards, "total": people.len(), "nextCursor": next}))
 }
 
 /// Most confirmed faces `faces.person` lists.
@@ -1528,6 +1620,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{faces: [{photo, index}], name} → {named, photos} — name (or, with a null or empty name, clear) many face regions as one undoable step; the sidecar is not touched",
             super::always,
             name_faces
+        ),
+        cmd!(
+            query "faces.people",
+            "Named People",
+            [],
+            None,
+            "{sort?: \"photos\" | \"name\", limit?: positive integer, cursor?: string} → {people: [{name: string | null, nameCursor?, photos, photo, face: {x0, y0, x1, y1}}], total, nextCursor: string | null} or {namePart, nextCursor} — a page of the Named People cards for the view's source and filter bar, the person filter aside. All Photos, Missing Photos and Recently Deleted use the library and filter bar. `photos` is how many photos each person is in, `photo` and `face` their largest face there. Most photos first, then by name, or `sort: \"name\"` for A to Z, ignoring capitals. Each page fits a 6 MiB serialized card budget and the optional card limit. Pass `nextCursor` as `cursor` with the same sort until it is null. If a card's name would exceed the budget, `name` is null. Pass its `nameCursor` as `cursor` with the same sort and join the `namePart` strings, following their own `nextCursor` until null. The card page's `nextCursor` continues the list. If the list changes, restart without a cursor",
+            super::always,
+            people
         ),
         cmd!(
             query "faces.person",
