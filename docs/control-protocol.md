@@ -548,7 +548,7 @@ use control ids and ranges from `develop.controls` rather than translated labels
 
 | Task | Command through `engine.execute` | Result / effect |
 |---|---|---|
-| Read selection and active photo | `library.state {}` | `selection: {ids, active}`; `active` is `null` when no photo is active |
+| Read selection and active photo | `library.state {}` | `selection: {ids, active}`; `active` is `null` when no photo is active. `activePosition` is the active photo's place in the grid and filmstrip, from 1 to `visibleCount`, or `null` when no photo is active or the view doesn't show it |
 | Read photo identity and settings together | `photo.inspect {}` | Active photo's `id`, `develop`, rating, flag and history in one reply |
 | Read a specific photo without selecting it | `photo.inspect {id}` / `develop.get {id}` | Photo details / full develop JSON; omitting `id` reads the active photo. When the profile a photo names can't be rendered with (deleted, or its file missing or damaged), `develop.get` adds `profile.missing: true` and `photo.inspect` adds `develop.profile.missing: true`: the photo keeps the id and renders without the profile |
 | Read global slider metadata and values | `develop.controls {section?}` | Array of `{id, label, section, min, max, default, step, decimals, track, value}` for the active photo |

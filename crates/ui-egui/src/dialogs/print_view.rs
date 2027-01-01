@@ -242,7 +242,7 @@ pub fn body(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens) -> bool {
     let mut close = false;
     let st = app.session.print.clone();
     // (no `id`/`ids` given: the selection, which never fails to parse)
-    let ids = app.session.targets(&json!({})).unwrap_or_default();
+    let ids = app.session.targets_in_shown_order(&json!({})).unwrap_or_default();
     // the page shown stays inside the print
     let pages = st.layout.page_count(ids.len());
     pu.page = pu.page.min(pages.saturating_sub(1));

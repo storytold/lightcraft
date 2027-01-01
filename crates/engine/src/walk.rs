@@ -56,7 +56,8 @@ pub struct Walked {
     pub skipped: usize,
 }
 
-/// Whether the entry has a dot-prefixed name or a Windows or macOS hidden attribute.
+/// Whether the entry has a dot-prefixed name or a Windows or macOS hidden attribute (a link's
+/// own, not its target's).
 pub fn is_hidden_entry(entry: &std::fs::DirEntry) -> bool {
     hidden_with_metadata(&entry.path(), || entry.metadata())
 }
@@ -126,7 +127,7 @@ fn settled_time(dir: &Path) -> Option<std::time::SystemTime> {
     modified.checked_add(TIME_GRAIN).filter(|t| *t <= now).map(|_| modified)
 }
 
-/// The files below folder `root` that `keep` accepts. Hidden entries (names starting with `.`)
+/// The files below folder `root` that `keep` accepts. Hidden entries (see [`is_hidden_entry`])
 /// are left out, the walk stays out of what [`keeps_out`] says of the folder `library` (the open
 /// library's: its data folders, and the library reached under another name), and stops at
 /// `limits` (see [`Walked::truncated`]). Unreadable folders are skipped and counted
@@ -659,6 +660,49 @@ mod tests {
         expected.sort();
         assert_eq!(found, expected);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Given a link to a folder of photos, when the link itself is hidden (not the folder it leads
+    /// to), then a walk no longer goes through it: the link's own attribute counts, as a hidden
+    /// folder's does. A macOS symbolic link (`chflags -h`), a Windows junction (`attrib /L`).
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn a_hidden_link_to_a_folder_is_not_followed() {
+        let root = tmp("hidden-link");
+        let target = tmp("hidden-link-target");
+        std::fs::write(target.join("inside.jpg"), b"x").unwrap();
+        let link = root.join("Linked");
+        #[cfg(windows)]
+        let linked = {
+            use std::os::windows::process::CommandExt;
+            let quoted = |p: &Path| format!("\"{}\"", p.display());
+            std::process::Command::new("cmd")
+                .arg("/C")
+                .raw_arg(format!("mklink /J {} {}", quoted(&link), quoted(&target)))
+                .output()
+                .is_ok_and(|o| o.status.success())
+        };
+        #[cfg(target_os = "macos")]
+        let linked = std::os::unix::fs::symlink(&target, &link).is_ok();
+        if !linked {
+            std::fs::remove_dir_all(&root).unwrap();
+            std::fs::remove_dir_all(&target).unwrap();
+            lightcraft_testkit::skip!(System, "can't link to a folder here");
+            return;
+        }
+        assert_eq!(files_in(&root, None, Limits::default(), |_| true).files, vec![link.join("inside.jpg")], "a visible link is followed");
+        #[cfg(windows)]
+        assert!(std::process::Command::new("attrib").args(["+h", "/L"]).arg(&link).status().unwrap().success());
+        #[cfg(target_os = "macos")]
+        assert!(std::process::Command::new("chflags").args(["-h", "hidden"]).arg(&link).status().unwrap().success());
+        assert!(!is_hidden_path(&target), "the folder it leads to isn't hidden");
+        assert_eq!(files_in(&root, None, Limits::default(), |_| true).files, Vec::<PathBuf>::new());
+        #[cfg(windows)]
+        std::fs::remove_dir(&link).unwrap();
+        #[cfg(target_os = "macos")]
+        std::fs::remove_file(&link).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(target).unwrap();
     }
 
     /// Given a folder with files, a folder inside it, a hidden file and a link, when it is walked
