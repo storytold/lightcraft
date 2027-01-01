@@ -36,7 +36,7 @@ craft-mime = { git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc7
 craft-nightly = { git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc77558e2c2caea9664c19b35c31a54456" }
 craft-gif = { git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc77558e2c2caea9664c19b35c31a54456", features = ["frames"] }
 craft-jxl = { git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc77558e2c2caea9664c19b35c31a54456", default-features = false, features = ["decode", "encode"] }
-jixel = "=0.5.17"
+jixel = "=0.6.1"
 # Photo metadata: EXIF, IPTC-IIM, XMP packets and GPX track logs (craft-libs#949)
 craft-metadata = { git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc77558e2c2caea9664c19b35c31a54456" }
 craft-jpeg = { git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc77558e2c2caea9664c19b35c31a54456" }
@@ -161,7 +161,7 @@ objc2-metal = { version = "0.3.2", default-features = false, features = ["std", 
 block2 = { version = "0.6", default-features = false, features = ["std"] }
 # Linux: the desktop's dark/light setting from the XDG settings portal (Settings ▸ Interface ▸
 # Appearance Mode ▸ Auto). Pure Rust; the version accesskit already brings in, pinned to it.
-zbus = "=5.19.1"
+zbus = "=5.19.2"
 web-time = "1"
 
 # web (apps/lightcraft-web)

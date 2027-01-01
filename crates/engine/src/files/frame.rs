@@ -31,8 +31,7 @@ fn read_frame(reader: &mut (impl Read + Seek), total: u64) -> Result<(ProbeInfo,
     if total > MAX_FRAME_BYTES {
         return Err("file too large for a sidecar geometry probe".into());
     }
-    let len = usize::try_from(total).map_err(|_| "file too large")?;
-    let mut bytes = vec![0u8; len];
+    let mut bytes = crate::read_file::zeroed(total).map_err(|e| e.to_string())?;
     let mut loaded = Ranges::new();
     read_ranges(reader, &mut bytes, &mut loaded, &[(0, total.min(PREFIX))])?;
     let mut preview = lightcraft_raw::probe(&bytes).is_some_and(|f| !f.is_supported());

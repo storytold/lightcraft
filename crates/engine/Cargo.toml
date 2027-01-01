@@ -48,6 +48,8 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 log = { workspace = true }
 ab_glyph = { workspace = true }
+# a zeroed buffer whose allocation can fail without ending the app (`read_file::zeroed`)
+bytemuck = { workspace = true, features = ["extern_crate_alloc"] }
 # Apply the font’s vertical substitutions and origins to Japanese watermarks.
 harfrust = { version = "0.16", default-features = false, features = ["std"] }
 unicode-normalization = "0.1"

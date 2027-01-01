@@ -23,7 +23,8 @@ fn temp_dir(tag: &str) -> PathBuf {
 }
 
 fn write_png(p: &Path, seed: u8) {
-    let img = Rgba8::from_fn(16, 12, |x, y| [(x * 9) as u8, (y * 11) as u8, seed, 255]);
+    // (3:2, as the raws the loaders give for them)
+    let img = Rgba8::from_fn(18, 12, |x, y| [(x * 9) as u8, (y * 11) as u8, seed, 255]);
     std::fs::write(p, crate::export::encode_image(&img, &png_export()).unwrap()).unwrap();
 }
 

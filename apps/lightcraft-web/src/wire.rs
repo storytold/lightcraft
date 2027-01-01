@@ -15,7 +15,7 @@ use std::sync::{Arc, Weak};
 
 use lightcraft_engine::catalog::Source;
 use lightcraft_engine::develop::{DevelopSettings, EmbeddedLens};
-use lightcraft_engine::media::{DecodedSource, MediaCache, RenderJob, SourceLevel, SourceRef};
+use lightcraft_engine::media::{DecodedShape, DecodedSource, MediaCache, RenderJob, SourceLevel, SourceRef};
 use lightcraft_engine::pipeline::imported::{ImportedProfile, ImportedProfiles, ProfileContent};
 use lightcraft_engine::pipeline::upright::Solved;
 use lightcraft_engine::pipeline::{OutputSpace, Quality, RenderRequest, Rendered, SourceInfo, StageCache};
@@ -165,7 +165,8 @@ impl WireJob {
         };
         WireJob {
             cache_generation: job.cache_generation,
-            source_identity: job.source_key.map(|key| key.to_string()),
+            // (a reload reads the file again, also when it finds the content the catalog has)
+            source_identity: job.source_key.map(|key| format!("{key}:{}", job.last_read)),
             infrared: match &job.source {
                 SourceRef::File { infrared, .. } => *infrared,
                 SourceRef::Loaded(src) => src.infrared,
@@ -344,9 +345,16 @@ impl WorkerCore {
         }
     }
 
-    /// Render `job`; `original` holds the file's bytes when [`WorkerCore::needs_original`] asked. Also returns the
-    /// perspective correction the render worked out ([`lightcraft_engine::media::RenderResult::solved_upright`]).
+    /// [`Self::render_decoded`] without the shape.
+    #[cfg(test)]
     pub fn render(&mut self, job: &WireJob, original: Option<&[u8]>) -> Result<(Rendered, Option<Solved>), String> {
+        self.render_decoded(job, original).map(|(rendered, solved, _)| (rendered, solved))
+    }
+
+    /// Render `job`; `original` holds the file's bytes when [`WorkerCore::needs_original`] asked. Also returns the
+    /// perspective correction the render worked out ([`lightcraft_engine::media::RenderResult::solved_upright`]) and the
+    /// shape of the original it was made from, which the main thread can't learn otherwise: the pixels stay here.
+    pub fn render_decoded(&mut self, job: &WireJob, original: Option<&[u8]>) -> Result<(Rendered, Option<Solved>, Option<DecodedShape>), String> {
         let key = job.source_key();
         let src = match self.sources.get(&key).cloned() {
             Some(s) => s,
@@ -375,13 +383,14 @@ impl WorkerCore {
             Some(max_edge) => SourceRef::Fit { from: Box::new(src), max_edge }.load_source()?,
             None => src,
         };
+        let shape = src.shape();
         let info = src.info_or(SourceInfo { profiles: self.job_profiles(job)?, ..job.info() });
         if let Some(input) = job.curve_input {
             let stages = job.stages.as_ref().map(|view| self.stages.entry(view.clone()).or_default().clone());
             // (checks the brush budget at the diagnostic's own size, so an over-budget mask fails as below)
             let rendered =
                 lightcraft_engine::pipeline::curve_input::render(&src.image, &info, &job.settings, &job.request(), stages.as_deref(), input);
-            return rendered.map(|rendered| (rendered, None));
+            return rendered.map(|rendered| (rendered, None, shape));
         }
         // an over-budget brush mask is an error for the caller, not a preview missing its later strokes
         lightcraft_engine::pipeline::check_brush_budget(&src.image, &info, &job.settings, &job.request())?;
@@ -396,7 +405,7 @@ impl WorkerCore {
         if let Some(h) = lightcraft_engine::pipeline::hdr_histogram(&src.image, &info, &job.settings, &job.request()) {
             rendered.histogram = h;
         }
-        Ok((rendered, Solved::of(&src.image, &info, &job.settings)))
+        Ok((rendered, Solved::of(&src.image, &info, &job.settings), shape))
     }
 }
 
@@ -750,6 +759,73 @@ mod tests {
         assert_eq!((a.image.width, a.image.height), (b.image.width, b.image.height));
         assert_eq!(a.image.data, b.image.data);
         assert_eq!(a.histogram, b.histogram);
+    }
+
+    /// Issue #7049: the worker keeps the pixels it decodes, so the shape of the file comes back with the render. It
+    /// warns of a wrong stored size, unless the photo was reloaded while the worker was busy.
+    #[test]
+    fn a_worker_render_tells_the_shape_of_the_file() {
+        let dir = std::env::temp_dir().join(format!("lightcraft-wire-shape-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.png");
+        std::fs::write(&file, crate::store::png_bytes(64, 96)).unwrap();
+        let mut s = Session::new().with_fs();
+        let r = s.execute("library.import", &serde_json::json!({"paths": [file.to_string_lossy()]})).unwrap();
+        let id = lightcraft_engine::catalog::PhotoId(r["imported"][0].as_u64().unwrap());
+        let replaced = crate::store::png_bytes(96, 64);
+        std::fs::write(&file, &replaced).unwrap();
+        let worker = |s: &mut Session, core: &mut WorkerCore, original: &[u8]| {
+            let job = s.thumb_job(id, 64).unwrap();
+            let wire = WireJob::from_job(&job, false, "Thumb");
+            let (rendered, _, shape) = core.render_decoded(&wire, Some(original)).unwrap();
+            lightcraft_engine::media::RenderResult {
+                request_id: job.request_id,
+                source_key: job.source_key,
+                last_read: job.last_read,
+                photo: job.photo,
+                level: job.level,
+                key: job.key,
+                rendered: Ok(rendered),
+                gpu_fallback: None,
+                loaded: None,
+                quick: None,
+                display: None,
+                frame: None,
+                slide_photo: None,
+                solved_upright: None,
+                // (through JSON, as it crosses the worker boundary)
+                decoded: serde_json::from_str(&serde_json::to_string(&shape).unwrap()).unwrap(),
+            }
+        };
+        let late = worker(&mut s, &mut WorkerCore::default(), &replaced);
+        s.accept(&late);
+        assert!(s.stored_shape_is_wrong(id));
+        // the file changes once more, and the reload reads that one: a third shape, so the late render would be seen
+        let latest = crate::store::png_bytes(64, 160);
+        std::fs::write(&file, &latest).unwrap();
+        s.execute("photo.reload", &serde_json::json!({"ids": [id.0]})).unwrap();
+        s.accept(&late);
+        assert!(!s.stored_shape_is_wrong(id), "the render was made from the file before the reload");
+        let now = worker(&mut s, &mut WorkerCore::default(), &latest);
+        s.accept(&now);
+        assert!(!s.stored_shape_is_wrong(id));
+
+        // replaced again and put back before the reload, which then finds the file the catalog has: neither a late render
+        // nor the pixels the worker still holds bring the warning back
+        std::fs::write(&file, &replaced).unwrap();
+        let mut core = WorkerCore::default();
+        let [first, late] = [(); 2].map(|_| worker(&mut s, &mut core, &replaced));
+        s.accept(&first);
+        assert!(s.stored_shape_is_wrong(id));
+        std::fs::write(&file, &latest).unwrap();
+        s.execute("photo.reload", &serde_json::json!({"ids": [id.0]})).unwrap();
+        s.accept(&late);
+        assert!(!s.stored_shape_is_wrong(id), "a render from before the reload");
+        let now = worker(&mut s, &mut core, &latest);
+        assert_eq!(now.source_key, late.source_key, "the catalog has the same file");
+        s.accept(&now);
+        assert!(!s.stored_shape_is_wrong(id), "the worker reads the file again");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
