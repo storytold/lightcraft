@@ -267,7 +267,7 @@ fn forgetting_is_journaled_and_replays() {
     browsed(&mut c, "old", OLD);
     browsed(&mut c, "new", NOW);
     j.append(&ops).unwrap();
-    j.snapshot(&c).unwrap();
+    j.snapshot(&mut c).unwrap();
     drop(j);
     // reload from the snapshot: baselines still match
     let (mut j, mut c, _) = Journal::open(Box::new(m.clone())).unwrap();

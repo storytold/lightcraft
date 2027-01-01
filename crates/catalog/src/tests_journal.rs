@@ -129,7 +129,7 @@ proptest! {
                 j.append(&[op]).unwrap();
             }
             match ctl {
-                0 => j.snapshot(&live).unwrap(),
+                0 => j.snapshot(&mut live).unwrap(),
                 1 => {
                     let (j2, c2, _) = open(&m);
                     prop_assert_eq!(c2.to_snapshot(), live.to_snapshot());
@@ -205,8 +205,8 @@ fn torn_last_record_is_tolerated() {
 fn stale_log_after_snapshot_is_skipped() {
     let (m, _, full) = sample_catalog_with_log();
     let old_log = m.get(LOG).unwrap();
-    let (mut j, c, _) = open(&m);
-    j.snapshot(&c).unwrap();
+    let (mut j, mut c, _) = open(&m);
+    j.snapshot(&mut c).unwrap();
     assert!(m.get(LOG).unwrap().is_empty());
     m.set(LOG, old_log);
     let (_, c2, r) = open(&m);
@@ -935,7 +935,7 @@ fn the_import_step_stays_at_the_bottom_after_a_reopen() {
             .chain((1..HISTORY_LIMIT).map(step))
             .collect();
     c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
-    j.snapshot(&c).unwrap();
+    j.snapshot(&mut c).unwrap();
     drop(j);
     let (_, mut c, _) = open(&m);
     c.apply(Op::PushHistory { id, step: step(HISTORY_LIMIT) }).unwrap();
@@ -956,10 +956,10 @@ fn fs_store_roundtrip() {
     c.apply(Op::SetRating { id, rating: 4 }).unwrap();
     j.append(&[add, Op::SetRating { id, rating: 4 }]).unwrap();
     drop(j);
-    let (mut j, c2, r) = Journal::open(Box::new(FsStore::open(&dir).unwrap())).unwrap();
+    let (mut j, mut c2, r) = Journal::open(Box::new(FsStore::open(&dir).unwrap())).unwrap();
     assert_eq!((r.replayed, r.created), (2, false));
     assert_eq!(c2.to_snapshot(), c.to_snapshot());
-    j.snapshot(&c2).unwrap();
+    j.snapshot(&mut c2).unwrap();
     assert_eq!(std::fs::metadata(dir.join(LOG)).unwrap().len(), 0);
     assert!(!dir.join(format!("{SNAPSHOT}.tmp")).exists());
     let (_, c3, r) = Journal::open(Box::new(FsStore::open(&dir).unwrap())).unwrap();
@@ -973,9 +973,9 @@ fn fs_store_roundtrip() {
 #[test]
 fn streamed_snapshot_keeps_the_on_disk_format() {
     let (m, _, full) = sample_catalog_with_log();
-    let (mut j, c, _) = open(&m);
+    let (mut j, mut c, _) = open(&m);
     assert_eq!(c.to_snapshot(), full.to_snapshot());
-    j.snapshot(&c).unwrap();
+    j.snapshot(&mut c).unwrap();
     let legacy = format!(
         "{{\"format\":\"lightcraft-catalog\",\"version\":{},\"seq\":{},\"defaults\":{},\"catalog\":{}}}\n",
         crate::journal::VERSION,
@@ -991,9 +991,9 @@ fn streamed_snapshot_keeps_the_on_disk_format() {
     std::fs::create_dir_all(&dir).unwrap();
     // an old-style snapshot (written by a build before streaming) loads, and is rewritten the same
     std::fs::write(dir.join(SNAPSHOT), legacy.as_bytes()).unwrap();
-    let (mut fj, fc, r) = Journal::open(Box::new(FsStore::open(&dir).unwrap())).unwrap();
+    let (mut fj, mut fc, r) = Journal::open(Box::new(FsStore::open(&dir).unwrap())).unwrap();
     assert_eq!((fc.to_snapshot(), r.snapshot_seq), (c.to_snapshot(), j.seq()));
-    fj.snapshot(&fc).unwrap();
+    fj.snapshot(&mut fc).unwrap();
     assert_eq!(std::fs::read(dir.join(SNAPSHOT)).unwrap(), legacy.as_bytes());
     drop(fj);
     let _ = std::fs::remove_dir_all(&dir);

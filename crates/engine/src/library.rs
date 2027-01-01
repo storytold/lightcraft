@@ -617,7 +617,7 @@ fn presets_json(s: &Session) -> String {
 /// Write a format upgrade with the changes that cannot be appended to the old journal.
 fn snapshot_for_upgrade(
     journal: &mut Journal,
-    catalog: &Catalog,
+    catalog: &mut Catalog,
     unlogged: u64,
     interaction: Option<&Interaction>,
 ) -> lightcraft_catalog::Result<()> {
@@ -628,14 +628,15 @@ fn snapshot_for_upgrade(
     // on disk and keep the live catalog's preview in memory.
     let (settings, edited) =
         interaction.superseded.as_ref().map_or((&interaction.original, &interaction.original_edited), |(settings, edited)| (settings, edited));
-    let mut committed = catalog.clone();
-    committed.apply(Op::SetDevelop {
-        id: interaction.photo,
-        settings: settings.clone(),
-        label: interaction.label.clone(),
-        edited: edited.clone(),
-    })?;
-    journal.snapshot_with_unlogged(&committed, unlogged)
+    journal.snapshot_with_unlogged_adjusted(catalog, unlogged, |committed| {
+        committed.apply(Op::SetDevelop {
+            id: interaction.photo,
+            settings: settings.clone(),
+            label: interaction.label.clone(),
+            edited: edited.clone(),
+        })?;
+        Ok(())
+    })
 }
 
 /// Finish a background compaction that is done (cheap otherwise). A failed one lost nothing (the
@@ -1290,7 +1291,7 @@ impl Session {
         self.before.clear();
         if report.created && seed_demo {
             crate::demo::load(self);
-            journal.snapshot(&self.catalog)?;
+            journal.snapshot(&mut self.catalog)?;
         }
         let mut settings = SettingsLoad::default();
         // preferences
@@ -1590,7 +1591,7 @@ impl Session {
             let saved = if upgrade {
                 let unlogged = self.pending_log.len() as u64;
                 let before = lib.journal.seq();
-                let result = snapshot_for_upgrade(&mut lib.journal, &self.catalog, unlogged, self.interaction.as_ref());
+                let result = snapshot_for_upgrade(&mut lib.journal, &mut self.catalog, unlogged, self.interaction.as_ref());
                 match result {
                     Err(e) if lib.journal.seq() > before => {
                         log::warn!("library: the format upgrade saved the changes, but could not reset the log: {e}");
@@ -1622,12 +1623,13 @@ impl Session {
         }
         poll_compaction(lib);
         // Never snapshot mid-interaction: the catalog then holds an uncommitted preview value.
-        // The snapshot is written by a worker thread (natively); appends go on meanwhile.
+        // Ordinarily a worker writes the snapshot (natively) while appends continue. A deferred
+        // copy repair publishes the saved relationships before this call returns.
         // A failed compaction loses nothing (the log is kept whole and compacted later): it is
         // reported (`library.info` → `lastError`), not returned.
         if lib.journal.wants_snapshot()
             && self.interaction.is_none()
-            && let Err(e) = lib.journal.snapshot_in_background(&self.catalog)
+            && let Err(e) = lib.journal.snapshot_in_background(&mut self.catalog)
         {
             log::error!("library: compaction: {e}");
             lib.last_error = Some(format!("compaction: {e}"));
@@ -1873,7 +1875,7 @@ impl Session {
             // a failure to write the snapshot is let go: one that landed (the header is whole) and
             // then couldn't empty the log is still an error.
             let optional = saved && flushed && lib.journal.snapshot_on_close_only_restates_header();
-            match lib.journal.snapshot_with_unlogged(&self.catalog, unlogged) {
+            match lib.journal.snapshot_with_unlogged(&mut self.catalog, unlogged) {
                 Err(e) if optional && lib.journal.snapshot_on_close_only_restates_header() => {
                     log::warn!("library: the library's defaults weren't restated at close ({e}); everything is saved in the log");
                     Ok(())
@@ -2453,8 +2455,8 @@ impl Session {
         self.save_prefs()
     }
 
-    /// Save, then start compacting in the background (natively; synchronously elsewhere): after
-    /// a change that shrinks the catalog a lot, so the smaller snapshot replaces the old one.
+    /// Save, then compact after a change that shrinks the catalog considerably. Compaction is
+    /// normally background work natively. A deferred copy repair is installed synchronously.
     /// Errors are logged and reported like other persistence errors (nothing is lost).
     pub fn compact_soon(&mut self) {
         if let Err(e) = self.persist() {
@@ -2465,7 +2467,7 @@ impl Session {
             return;
         }
         let Some(lib) = self.library.as_mut() else { return };
-        if let Err(e) = lib.journal.snapshot_in_background(&self.catalog) {
+        if let Err(e) = lib.journal.snapshot_in_background(&mut self.catalog) {
             log::error!("library: compaction: {e}");
             lib.last_error = Some(format!("compaction: {e}"));
         }
@@ -2511,7 +2513,7 @@ impl Session {
         if let Some(lib) = self.library.as_mut()
             && needed(&lib.journal)
         {
-            let saved = snapshot_for_upgrade(&mut lib.journal, &self.catalog, 0, self.interaction.as_ref());
+            let saved = snapshot_for_upgrade(&mut lib.journal, &mut self.catalog, 0, self.interaction.as_ref());
             note_upgrade_kept(lib);
             saved?;
         }
@@ -2525,7 +2527,7 @@ impl Session {
             return Err(EngineError::Other("can't compact during an interaction".into()));
         }
         if let Some(lib) = self.library.as_mut() {
-            let snapshot = lib.journal.snapshot(&self.catalog);
+            let snapshot = lib.journal.snapshot(&mut self.catalog);
             note_upgrade_kept(lib);
             snapshot?;
         }

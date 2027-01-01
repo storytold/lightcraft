@@ -217,7 +217,7 @@ fn deleting_an_original_promotes_its_oldest_surviving_virtual_copy_and_undoes() 
     let other = photo(&mut c, "other.jpg", "2026-05-02T10:00:00");
     let other_copy = add_copy(&mut c, other, "Copy 1", false);
 
-    // Single permanent delete: oldest live copy (c1) becomes the photo; c2 points at c1.
+    // Single permanent delete: oldest copy (c1) becomes the photo; c2 points at c1.
     let before = c.to_snapshot();
     let inv = c.apply(c.delete_permanently_ops(orig)).unwrap();
     assert!(c.photo(orig).is_none());
@@ -230,16 +230,16 @@ fn deleting_an_original_promotes_its_oldest_surviving_virtual_copy_and_undoes() 
     c.apply(inv).unwrap();
     assert_eq!(c.to_snapshot(), before);
 
-    // Batch permanent delete of orig + c1 when c2 is trashed and c3 is live: c3 is promoted.
+    // Batch permanent delete of orig + c1 when c2 is trashed and c3 is live: c2 is promoted.
     let c3 = add_copy(&mut c, orig, "Copy 3", false);
     c.apply(Op::SetDeleted { id: c2, deleted: true, deleted_at: None }).unwrap();
     let before_batch = c.to_snapshot();
     let inv_batch = c.apply(c.delete_photos_permanently_ops(&[orig, c1])).unwrap();
     assert!(c.photo(orig).is_none() && c.photo(c1).is_none());
-    let p3 = c.photo(c3).unwrap();
-    assert_eq!((p3.copy_of, p3.copy_name.as_deref()), (None, None));
     let p2 = c.photo(c2).unwrap();
-    assert_eq!((p2.copy_of, p2.copy_name.as_deref()), (Some(c3), Some("Copy 2")));
+    assert_eq!((p2.copy_of, p2.copy_name.as_deref(), p2.deleted), (None, None, true));
+    let p3 = c.photo(c3).unwrap();
+    assert_eq!((p3.copy_of, p3.copy_name.as_deref()), (Some(c2), Some("Copy 3")));
     c.apply(inv_batch).unwrap();
     assert_eq!(c.to_snapshot(), before_batch);
 }
@@ -525,10 +525,10 @@ fn snapshot_and_log_replay() {
         log.push_str(&Catalog::op_to_log_line(&op));
         c.apply(op).unwrap();
     }
-    let mut r = Catalog::from_snapshot(&snap0).unwrap();
     // torn last line is tolerated
     let torn = format!("{log}{{\"op\":\"setRat");
-    assert_eq!(r.replay(&torn).unwrap(), 3);
+    let (r, replayed) = Catalog::from_snapshot_and_log(&snap0, &torn).unwrap();
+    assert_eq!(replayed, 3);
     assert_eq!(r.to_snapshot(), c.to_snapshot());
     assert!(Catalog::from_snapshot("{nope").is_err());
 }

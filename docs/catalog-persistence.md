@@ -34,6 +34,12 @@ In the browser (`Store::appends_in_place` is `false`) an append is not an append
 it back whole, and OPFS copies the file it extends, so every save costs the log's length. There the log is compacted by
 its length alone, as before (2000 records or 16 MB), whatever the snapshot's size.
 
+When replay leaves virtual copies whose original is missing, LightCraft promotes the oldest surviving copy and
+repoints the others after the complete log. It publishes the repair to the session when the snapshot is written.
+If an optional format upgrade or copy repair cannot be written and the previous snapshot is still in place,
+compatible edits can still be appended while the repair waits for a later snapshot. A compaction that retries the
+repair waits for the snapshot so subsequent edits use the saved copy relationships.
+
 ## Measurements
 
 `cargo run --release -p lightcraft-catalog --example persist_bench -- <scratch dir> <photos…>`, on an Apple M1 Max

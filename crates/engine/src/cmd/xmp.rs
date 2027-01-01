@@ -115,8 +115,8 @@ pub fn read_files(probe: Option<&FileProbe>, items: &[ReadItem], cancel: &Atomic
 }
 
 /// Commit what [`read_files`] read, as `photo.readMetadataFromFile` does: one undo step. A photo that was deleted, edited
-/// or updated meanwhile, whose file changed, or that is read for other preferences than the library has now, is left as it
-/// is and listed in `failed`: the read would put the sidecar over the edit. So is one whose sidecar is looked for in
+/// or updated meanwhile, whose file or copy ownership changed, or that is read for other preferences than the library
+/// has now, is left as it is and listed in `failed`. So is one whose sidecar is looked for in
 /// another place now: the naming preference changed, or a file that owns the shared sidecar was imported or removed.
 pub fn read_apply(s: &mut Session, files: Vec<ReadFiles>) -> Result<Value> {
     let mut ops = Vec::new();

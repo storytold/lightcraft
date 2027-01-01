@@ -43,7 +43,7 @@ fn sound() -> (Catalog, Vec<PhotoId>) {
 fn load_edited(c: &Catalog, edit: impl FnOnce(&mut serde_json::Value)) -> (Catalog, LoadReport) {
     let m = MemStore::new();
     let (mut j, _, _) = Journal::open(Box::new(m.clone())).unwrap();
-    j.snapshot(c).unwrap();
+    j.snapshot(&mut c.clone()).unwrap();
     let mut v: serde_json::Value = serde_json::from_slice(&m.get(SNAPSHOT).unwrap()).unwrap();
     edit(&mut v["catalog"]);
     m.set(SNAPSHOT, serde_json::to_vec(&v).unwrap());
@@ -277,7 +277,7 @@ fn a_repair_forgets_what_was_worked_out_from_the_albums() {
 }
 
 /// Issue #6868: virtual copies whose original is missing are repaired on open by promoting the
-/// oldest live copy (or oldest trashed copy if none are live) and repointing the rest.
+/// oldest surviving copy and repointing the rest.
 #[test]
 fn repair_promotes_virtual_copies_of_missing_originals() {
     let (mut c, ids) = sound();
@@ -288,17 +288,17 @@ fn repair_promotes_virtual_copies_of_missing_originals() {
         p.copy_name = Some(name.into());
         p.deleted = deleted;
     };
-    // older copy is trashed, so the newer live copy is promoted instead
+    // the older copy is promoted even though it is in Recently Deleted
     set_copy(ids[1], missing, "Copy 1", true);
     set_copy(ids[2], missing, "Copy 2", false);
     // another copy pointing at a surviving photo stays untouched
     set_copy(ids[3], ids[0], "Copy of zero", false);
 
     assert!(!c.repair().is_empty());
-    let promoted = c.photo(ids[2]).unwrap();
-    assert_eq!((promoted.copy_of, promoted.copy_name.as_deref()), (None, None));
-    let trashed = c.photo(ids[1]).unwrap();
-    assert_eq!((trashed.copy_of, trashed.copy_name.as_deref()), (Some(ids[2]), Some("Copy 1")));
+    let promoted = c.photo(ids[1]).unwrap();
+    assert_eq!((promoted.copy_of, promoted.copy_name.as_deref(), promoted.deleted), (None, None, true));
+    let live = c.photo(ids[2]).unwrap();
+    assert_eq!((live.copy_of, live.copy_name.as_deref()), (Some(ids[1]), Some("Copy 2")));
     let valid = c.photo(ids[3]).unwrap();
     assert_eq!((valid.copy_of, valid.copy_name.as_deref()), (Some(ids[0]), Some("Copy of zero")));
     assert!(c.repair().is_empty(), "a second repair is idempotent");
@@ -331,9 +331,14 @@ fn journal_open_repairs_orphaned_copies_after_replay() {
 
         let m = MemStore::new();
         let (mut j, _, _) = Journal::open(Box::new(m.clone())).unwrap();
-        j.snapshot(&c).unwrap();
+        j.snapshot(&mut c).unwrap();
         drop(j);
-        m.set(LOG, format!("{}\n", encode_record(1, &Op::RemovePhoto { id: orig })).into_bytes());
+        let remove = Op::RemovePhoto { id: orig };
+        let (plain, replayed) = Catalog::from_snapshot_and_log(&c.to_snapshot(), &Catalog::op_to_log_line(&remove)).unwrap();
+        assert_eq!(replayed, 1);
+        assert_eq!(plain.photo(c2).unwrap().copy_of, Some(c1));
+        assert_eq!(plain.photo(c1).unwrap().copy_name, None);
+        m.set(LOG, format!("{}\n", encode_record(1, &remove)).into_bytes());
 
         let (j, loaded, report) = Journal::open(Box::new(m.clone())).unwrap();
         assert!(loaded.photo(orig).is_none());
@@ -361,9 +366,16 @@ fn journal_open_repairs_orphaned_copies_after_replay() {
 
         let m = MemStore::new();
         let (mut j, _, _) = Journal::open(Box::new(m.clone())).unwrap();
-        j.snapshot(&c).unwrap();
+        j.snapshot(&mut c).unwrap();
         drop(j);
-        m.set(LOG, format!("{}\n", encode_record(1, &Op::AddPhoto { photo: Box::new(orig_photo) })).into_bytes());
+        let restore = Op::AddPhoto { photo: Box::new(orig_photo) };
+        let snapshot = c.to_snapshot();
+        assert_eq!(Catalog::from_snapshot(&snapshot).unwrap().photo(c1).unwrap().copy_of, None);
+        let (plain, replayed) = Catalog::from_snapshot_and_log(&snapshot, &Catalog::op_to_log_line(&restore)).unwrap();
+        assert_eq!(replayed, 1);
+        let copy = plain.photo(c1).unwrap();
+        assert_eq!((copy.copy_of, copy.copy_name.as_deref()), (Some(orig), Some("Copy 1")));
+        m.set(LOG, format!("{}\n", encode_record(1, &restore)).into_bytes());
 
         let (_, loaded, report) = Journal::open(Box::new(m)).unwrap();
         let po = loaded.photo(orig).unwrap();
@@ -400,7 +412,7 @@ fn undoing_original_delete_keeps_promoted_copys_export_marker() {
 
     let m = MemStore::new();
     let (mut j, _, _) = Journal::open(Box::new(m.clone())).unwrap();
-    j.snapshot(&c).unwrap();
+    j.snapshot(&mut c).unwrap();
 
     let delete = c.delete_permanently_ops(orig);
     let inv = c.apply(delete.clone()).unwrap();
@@ -434,11 +446,11 @@ fn undoing_original_delete_keeps_promoted_copys_export_marker() {
 /// a later successful snapshot retries repairing the copy before persisting the upgraded file.
 #[test]
 fn deferred_optional_upgrade_retries_copy_repair_on_save() {
-    use crate::journal::{SNAPSHOT, VERSION};
+    use crate::journal::{LOG, SNAPSHOT, VERSION};
     use std::sync::atomic::{AtomicBool, Ordering};
 
     static REFUSE_SNAPSHOT: AtomicBool = AtomicBool::new(true);
-    REFUSE_SNAPSHOT.store(true, Ordering::SeqCst);
+    static REFUSE_LOG_RESET: AtomicBool = AtomicBool::new(false);
 
     let mut c = Catalog::new();
     let missing = c.alloc_photo_id();
@@ -450,24 +462,57 @@ fn deferred_optional_upgrade_retries_copy_repair_on_save() {
 
     let m = MemStore::new();
     let (mut old_j, _, _) = Journal::open(Box::new(m.clone())).unwrap();
-    old_j.snapshot(&c).unwrap();
+    old_j.snapshot(&mut c).unwrap();
     drop(old_j);
-    let older = VERSION - 1;
     let snap = String::from_utf8(m.get(SNAPSHOT).unwrap()).unwrap();
-    let older_snap = snap.replacen(&format!("\"version\":{VERSION},"), &format!("\"version\":{older},"), 1);
-    assert_ne!(older_snap, snap);
-    m.set(SNAPSHOT, older_snap.into_bytes());
+    for (version, fail_log_reset) in [(VERSION - 1, false), (VERSION, false), (VERSION - 1, true)] {
+        let files = MemStore::new();
+        let versioned = snap.replacen(&format!("\"version\":{VERSION},"), &format!("\"version\":{version},"), 1);
+        if version != VERSION {
+            assert_ne!(versioned, snap, "the older-format fixture must differ from the current snapshot");
+        }
+        let header: serde_json::Value = serde_json::from_str(&versioned).unwrap();
+        assert_eq!(header["version"].as_u64(), Some(u64::from(version)));
+        files.set(SNAPSHOT, versioned.into_bytes());
+        REFUSE_SNAPSHOT.store(true, Ordering::SeqCst);
+        REFUSE_LOG_RESET.store(false, Ordering::SeqCst);
+        let store = crate::tests_format_version::Refusing {
+            files: files.clone(),
+            refuse: |name| (name == SNAPSHOT && REFUSE_SNAPSHOT.load(Ordering::SeqCst)) || (name == LOG && REFUSE_LOG_RESET.load(Ordering::SeqCst)),
+        };
+        let (mut j, mut loaded, report) = Journal::open(Box::new(store)).unwrap();
+        assert_eq!(report.upgraded_from, None);
+        assert!(report.repaired.is_empty());
+        assert_eq!(loaded.photo(c1).unwrap().copy_of, Some(missing));
+        let rate = Op::SetRating { id: c1, rating: 4 };
+        loaded.apply(rate.clone()).unwrap();
+        j.append(&[rate]).unwrap();
+        assert!(j.snapshot(&mut loaded).is_err());
+        assert_eq!(loaded.photo(c1).unwrap().copy_of, Some(missing));
 
-    let store = crate::tests_format_version::Refusing { files: m.clone(), refuse: |name| name == SNAPSHOT && REFUSE_SNAPSHOT.load(Ordering::SeqCst) };
-    let (mut j, loaded, report) = Journal::open(Box::new(store)).unwrap();
-    assert_eq!(report.upgraded_from, None);
-    assert_eq!(loaded.photo(c1).unwrap().copy_of, Some(missing));
+        REFUSE_SNAPSHOT.store(false, Ordering::SeqCst);
+        REFUSE_LOG_RESET.store(fail_log_reset, Ordering::SeqCst);
+        assert_eq!(j.snapshot(&mut loaded).is_err(), fail_log_reset);
+        assert_eq!(j.snapshot_seq(), j.seq());
+        let promoted = loaded.photo(c1).unwrap();
+        assert_eq!((promoted.copy_of, promoted.copy_name.as_deref(), promoted.rating), (None, None, 4));
+        let mut named = (**promoted).clone();
+        named.id = loaded.alloc_photo_id();
+        named.copy_of = Some(named.copy_of.unwrap_or(c1));
+        named.copy_name = Some("After retry".into());
+        let named_id = named.id;
+        let add = Op::AddPhoto { photo: Box::new(named) };
+        loaded.apply(add.clone()).unwrap();
+        j.append(&[add]).unwrap();
+        drop(j);
 
-    REFUSE_SNAPSHOT.store(false, Ordering::SeqCst);
-    j.snapshot(&loaded).unwrap();
-    drop(j);
-
-    let (_, reopened, reopen_report) = Journal::open(Box::new(m)).unwrap();
-    assert!(reopen_report.repaired.is_empty(), "{:?}", reopen_report.repaired);
-    assert_eq!((reopened.photo(c1).unwrap().copy_of, reopened.photo(c1).unwrap().copy_name.as_deref()), (None, None));
+        let (_, reopened, reopen_report) = Journal::open(Box::new(files)).unwrap();
+        assert!(reopen_report.repaired.is_empty(), "{:?}", reopen_report.repaired);
+        for catalog in [&loaded, &reopened] {
+            let promoted = catalog.photo(c1).unwrap();
+            assert_eq!((promoted.copy_of, promoted.copy_name.as_deref()), (None, None));
+            let named = catalog.photo(named_id).unwrap();
+            assert_eq!((named.copy_of, named.copy_name.as_deref()), (Some(c1), Some("After retry")));
+        }
+    }
 }

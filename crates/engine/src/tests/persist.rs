@@ -711,7 +711,7 @@ fn deferred_recipe_upgrade_keeps_imports_and_edits_writable() {
     // An edit in the tail of the upgrading snapshot must not erase its recipe on replay.
     store.set_failing(false);
     let journal = s.library.as_mut().unwrap().journal_mut();
-    journal.snapshot_in_background(&s.catalog).unwrap();
+    journal.snapshot_in_background(&mut s.catalog).unwrap();
     assert!(journal.snapshot_running());
     let mut edited = s.catalog.photo(id).unwrap().meta.clone();
     edited.title = "During upgrade".into();
@@ -1667,4 +1667,40 @@ fn ownership_due_at_close_is_written_after_the_closing_snapshot() {
     let prefs = files.files.lock().unwrap().get("prefs.json").cloned().unwrap_or_default();
     let v: serde_json::Value = serde_json::from_slice(&prefs).unwrap();
     assert_eq!(v["gpsOwned"], json!([id.0]), "written after the snapshot");
+}
+
+#[test]
+fn background_compaction_installs_deferred_copy_repair_before_the_next_command() {
+    use lightcraft_catalog::{Catalog, Op, Photo, PhotoId, Source, journal::VERSION};
+
+    let mut store = Flaky { snapshots_only: true, ..Default::default() };
+    store.files.background = true;
+    let mut initial = Catalog::new();
+    let original = initial.alloc_photo_id();
+    let orphan = initial.alloc_photo_id();
+    let mut photo = Photo::new(orphan, Source::File { path: "orphan.jpg".into() }, "orphan.jpg", "JPEG", 4, 3, "");
+    photo.copy_of = Some(original);
+    photo.copy_name = Some("Old copy".into());
+    initial.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let version = VERSION - 1;
+    let snapshot = format!("{{\"format\":\"lightcraft-catalog\",\"version\":{version},\"seq\":0,\"catalog\":{}}}\n", initial.to_snapshot());
+    store.files.set("catalog.snap", snapshot.into_bytes());
+    store.set_failing(true);
+    let mut s = open(&store, false);
+    assert_eq!(s.catalog.photo(orphan).unwrap().copy_of, Some(original));
+
+    store.set_failing(false);
+    s.compact_soon();
+    s.selection.ids = vec![orphan];
+    s.selection.active = Some(orphan);
+    let copy = s.execute("photo.virtualCopy", &json!({"ids": [orphan], "name": "After compaction"})).unwrap();
+    let named = PhotoId(copy["ids"][0].as_u64().unwrap());
+    s.flush_log().unwrap();
+    let reopened = open(&store.crash_copy(), false);
+    for session in [&s, &reopened] {
+        let promoted = session.catalog.photo(orphan).unwrap();
+        assert_eq!((promoted.copy_of, promoted.copy_name.as_deref()), (None, None));
+        let named = session.catalog.photo(named).unwrap();
+        assert_eq!((named.copy_of, named.copy_name.as_deref()), (Some(orphan), Some("After compaction")));
+    }
 }

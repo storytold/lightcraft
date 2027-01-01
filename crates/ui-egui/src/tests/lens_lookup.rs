@@ -367,7 +367,7 @@ fn cancelling_a_lookup_keeps_the_saved_batch_and_retries_only_unfinished_reads_o
         photo.meta.lens = "50mm F1.8".into();
         catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
     }
-    journal.snapshot(&catalog).unwrap();
+    journal.snapshot(&mut catalog).unwrap();
     let open = || {
         let mut session = Session::new();
         let stores = LibraryStores { dir: "lens-lookup".into(), catalog: Box::new(store.clone()), files: Box::new(MemStore::new()), on_disk: false };

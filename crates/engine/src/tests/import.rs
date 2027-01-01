@@ -4940,8 +4940,7 @@ fn deleting_several_photos_permanently_leaves_nothing_dangling() {
     assert!(ids.iter().all(|i| s.catalog.photo(lightcraft_catalog::PhotoId(*i)).is_none()));
     let removed = s.catalog.to_snapshot();
     let log: String = s.drain_log().iter().map(lightcraft_catalog::Catalog::op_to_log_line).collect();
-    let mut reopened = lightcraft_catalog::Catalog::from_snapshot(&snapshot).unwrap();
-    reopened.replay(&log).unwrap();
+    let (reopened, _) = lightcraft_catalog::Catalog::from_snapshot_and_log(&snapshot, &log).unwrap();
     assert_eq!(reopened.to_snapshot(), removed);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(s.catalog.to_snapshot(), snapshot, "one undo restores photos, album and stack");

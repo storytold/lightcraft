@@ -135,16 +135,16 @@ fn the_snapshot_writer_of_a_store_is_bound_to_the_folder_the_store_opened() {
 fn a_journal_cannot_snapshot_into_a_folder_that_replaced_the_one_it_opened() {
     let base = scratch("journal");
     let dir = base.join("lib");
-    let (mut journal, catalog, _) = Journal::open(Box::new(FsStore::open(&dir).unwrap())).unwrap();
+    let (mut journal, mut catalog, _) = Journal::open(Box::new(FsStore::open(&dir).unwrap())).unwrap();
     let away = put_another_folder_at(&dir);
     let theirs = files_in(&dir);
-    let e = journal.snapshot(&catalog).expect_err("the path leads to another library's folder");
+    let e = journal.snapshot(&mut catalog).expect_err("the path leads to another library's folder");
     assert!(e.to_string().contains(REFUSED), "{e}");
     assert_eq!(files_in(&dir), theirs);
 
     std::fs::rename(&dir, base.join("lib.theirs")).unwrap();
     std::fs::rename(&away, &dir).unwrap();
-    journal.snapshot(&catalog).expect("the folder is back");
+    journal.snapshot(&mut catalog).expect("the folder is back");
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -444,7 +444,7 @@ fn a_caller_append_refuses_a_changed_log_and_a_snapshot_preserves_every_op() {
         assert_eq!(std::fs::read(dir.join(LOG)).unwrap(), replacement, "even the failed-append cleanup must leave the foreign log alone");
         assert_eq!(std::fs::read(away.join(LOG)).unwrap(), acknowledged);
         assert!(journal.wants_snapshot(), "the synchronous error requests a snapshot of the live catalog");
-        journal.snapshot_with_unlogged(&catalog, 1).unwrap();
+        journal.snapshot_with_unlogged(&mut catalog, 1).unwrap();
         let fourth = add(4);
         catalog.apply(fourth.clone()).unwrap();
         journal.append(&[fourth]).unwrap();
@@ -502,7 +502,7 @@ fn a_log_open_expectation_survives_a_copy_before_the_first_append() {
         crate::fault::write_on_caller(&dir, false);
         assert!(refused, "the first append must use the log length read at open");
         assert_eq!(std::fs::read(dir.join(LOG)).unwrap(), replacement);
-        journal.snapshot_with_unlogged(&catalog, unlogged).unwrap();
+        journal.snapshot_with_unlogged(&mut catalog, unlogged).unwrap();
         drop(journal);
         let (reopened, loaded, _) = open();
         assert_eq!(reopened.seq(), 3);

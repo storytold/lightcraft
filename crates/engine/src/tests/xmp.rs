@@ -4323,3 +4323,31 @@ fn reading_metadata_refuses_a_virtual_copy_and_still_reads_its_master() {
     assert!(r["failed"][0]["error"].as_str().is_some_and(|e| e.contains("virtual copy")), "{r}");
     let _ = std::fs::remove_dir_all(&src);
 }
+
+#[test]
+fn undoing_promotion_invalidates_a_completed_metadata_read() {
+    use crate::cmd::xmp::{read_apply, read_files, read_plan, read_probe};
+
+    let src = temp_dir("read-undone-promotion");
+    write_png(&src.join("lone.png"), 7);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let master = only(&s);
+    s.execute("photo.rate", &json!({"ids": [master], "rating": 3})).unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [master]})).unwrap();
+    let copy = PhotoId(s.execute("photo.virtualCopy", &json!({"ids": [master], "name": "Independent"})).unwrap()["ids"][0].as_u64().unwrap());
+    s.execute("photo.rate", &json!({"ids": [copy], "rating": 5})).unwrap();
+    s.execute("photo.deletePermanently", &json!({"ids": [master]})).unwrap();
+    assert_eq!(s.catalog.photo(copy).unwrap().copy_of, None);
+
+    let plan = read_plan(&s, &json!({"ids": [copy]})).unwrap();
+    let files = read_files(read_probe(&s).as_ref(), &plan, &std::sync::atomic::AtomicBool::new(false), &|_| {});
+    s.execute("edit.undo", &json!({})).unwrap();
+    let result = s.execute_fn("photo.readMetadataFromFile", |s| read_apply(s, files)).unwrap();
+    assert_eq!(result["read"], json!([]));
+    assert_eq!(result["failed"][0]["id"], copy.0);
+    assert!(result["failed"][0]["error"].as_str().unwrap().contains("changed while"));
+    let copy = s.catalog.photo(copy).unwrap();
+    assert_eq!((copy.copy_of, copy.copy_name.as_deref(), copy.rating), (Some(master), Some("Independent"), 5));
+    let _ = std::fs::remove_dir_all(&src);
+}
