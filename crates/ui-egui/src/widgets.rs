@@ -15,6 +15,20 @@ fn measuring(ui: &Ui) -> bool {
     ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx())
 }
 
+/// Preserve Enter activation for an app choice that owns it. SDK checkboxes and radios take Space
+/// and leave Enter as a Submit, which the surrounding dialog can take after its body runs.
+pub(crate) fn take_choice_enter(ui: &Ui, response: &Response) -> bool {
+    use craft::ui::runtime::{focus, keys};
+
+    ui.is_enabled() && response.enabled() && !measuring(ui) && focus::is_focused(ui.ctx(), response.id) && keys::take_submit(ui.ctx())
+}
+
+/// Read a checkbox's proposal and keep a focused Enter on the checkbox.
+pub(crate) fn checkbox_change(ui: &Ui, shown: &craft::ui::contract::EditResponse<bool>, current: bool) -> Option<bool> {
+    let enter = take_choice_enter(ui, &shown.response);
+    shown.events.committed().copied().or_else(|| enter.then_some(!current)).filter(|next| ui.is_enabled() && *next != current)
+}
+
 /// A framework dropdown (`Select`) named `label` over `entries`, showing `current` (or `placeholder` while `current` is
 /// none of them), registered as `name` with its real response. `width` fixes the field's width; without it the field
 /// is as wide as its widest entry. Returns the entry picked in this pass when it differs from `current`.

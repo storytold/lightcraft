@@ -714,12 +714,13 @@ fn mask_local_field(spec: &ControlSpec, current: f64, id: egui::Id) -> craft::ui
     use craft::behavior::{NumberCodec, Reader};
     use craft::ui::contract::{Bind, Props as _};
     use craft::ui::form::SliderField;
+    use craft::ui::value_drag::SliderFill;
 
     let number_spec = *spec;
     let mut field = SliderField::new(crate::i18n::tr(spec.label).to_owned(), Bind::given(current).reset(spec.default), spec.min..=spec.max)
         .id(id)
         .step(spec.step)
-        .fill(false)
+        .fill(SliderFill::None)
         .number_codec(
             NumberCodec::new(Reader::new(), usize::from(spec.decimals)).parse_with(move |text| crate::widgets::typed_value(&number_spec, text)),
         );

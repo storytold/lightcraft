@@ -77,6 +77,20 @@ pub fn parse_xmp(s: &str) -> Result<XmpData, XmpError> {
     parse_xmp_with(s, LC_NAMESPACES).map(xmp_from_craft)
 }
 
+/// Parse a packet's full inventory, including LightCraft properties identified by namespace URI.
+/// A caller proving absence checks [`craft_metadata::XmpData::properties_truncated`] first.
+pub fn parse_xmp_inventory(s: &str) -> Result<craft_metadata::XmpData, XmpError> {
+    parse_xmp_with(s, LC_NAMESPACES)
+}
+
+pub(crate) fn inventory_has_location(packet: &craft_metadata::XmpData) -> bool {
+    packet.has_location_metadata()
+        || packet
+            .properties
+            .iter()
+            .any(|(path, values)| path.split('/').any(|field| field == "lc:location") && values.iter().any(|v| !v.trim().is_empty()))
+}
+
 pub fn write_xmp(meta: &Metadata, lc_settings: Option<&str>) -> String {
     let settings = lc_settings.map(|s| [("settings", s)]);
     write_xmp_lc(meta, settings.as_ref().map_or(&[], |a| a.as_slice()))

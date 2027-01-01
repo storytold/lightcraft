@@ -131,7 +131,7 @@ fn profile_checkbox(ui: &mut egui::Ui, owner: PhotoId, key: &str, label: &str, t
     let shown = checkbox().show(ui);
     // The SDK's interaction rectangle includes the whole localized label, not just its mark.
     crate::widgets::register_response(key, shown.response.interact_rect, &shown.response);
-    shown.events.committed().copied().filter(|on| ui.is_enabled() && *on != current)
+    crate::widgets::checkbox_change(ui, &shown, current)
 }
 
 /// One-shot SDK proposals: develop.merge remains the only owner of the photo value.
@@ -206,9 +206,8 @@ fn vignette_style(
                             if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
                                 // rect is the mark; the actual SDK interaction rectangle includes its whole label.
                                 crate::widgets::register_response(format!("button:vignetteStyle-{key}"), response.interact_rect, &response);
-                                // The original action also runs when its current style is genuinely reactivated.
-                                // Read that real response, never infer activation from a changed binding or focus.
-                                if interactive && response.enabled() && response.clicked() {
+                                // Reactivating the selected style runs the same action.
+                                if interactive && response.enabled() && (crate::widgets::take_choice_enter(ui, &response) || response.clicked()) {
                                     activated = Some(index);
                                 }
                             }

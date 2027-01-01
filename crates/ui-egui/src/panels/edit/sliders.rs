@@ -471,7 +471,7 @@ pub(super) fn section(
         }
         let shown = item().show(ui);
         crate::widgets::register_response("sectionMenu:solo", shown.response.interact_rect, &shown.response);
-        if let Some(solo) = shown.events.committed().copied().filter(|on| ui.is_enabled() && *on != current) {
+        if let Some(solo) = crate::widgets::checkbox_change(ui, &shown, current) {
             // The existing command also keeps the last open section. A local bool assignment is not equivalent.
             if let Err(e) = app.run("view.soloSections", json!({"on": solo})) {
                 app.toast(ui.ctx(), e);
@@ -519,7 +519,7 @@ fn hdr_settings(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings)
         }
         let shown = checkbox().show(ui);
         crate::widgets::register_response("check:hdrVisualize", shown.response.interact_rect, &shown.response);
-        if let Some(on) = shown.events.committed().copied().filter(|on| ui.is_enabled() && *on != current) {
+        if let Some(on) = crate::widgets::checkbox_change(ui, &shown, current) {
             app.ui.hdr_visualize = on;
         }
     });

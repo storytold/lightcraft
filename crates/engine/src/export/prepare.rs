@@ -684,25 +684,12 @@ impl PreparedExport {
                     // the file is copied byte for byte: refuse rather than leak a location it embeds
                     if remove_location {
                         let why = locations_unknown.map(|w| format!(" ({w})")).unwrap_or_default();
-                        let metadata = lightcraft_meta::try_extract(&bytes)
+                        let has_location = super::location::original_has_location(&bytes)
                             .map_err(|e| format!("{label}: can't verify location metadata in this original file{why}: {e}"))?;
-                        if !bytes.starts_with(b"8BPS") {
-                            let embedded = lightcraft_meta::embedded(&bytes);
-                            if let Some(xmp) = embedded.xmp.as_deref() {
-                                lightcraft_meta::parse_xmp(xmp).map_err(|e| {
-                                    format!("{label}: can't verify location metadata in this original file{why}: malformed embedded XMP: {e}")
-                                })?;
-                            }
-                        }
-                        let embeds_place_name =
-                            [metadata.sublocation.as_deref(), metadata.city.as_deref(), metadata.state.as_deref(), metadata.country.as_deref()]
-                                .into_iter()
-                                .flatten()
-                                .any(|value| !value.trim().is_empty());
-                        if metadata.gps.is_some() || embeds_place_name || lightcraft_meta::embeds_location(&bytes) {
+                        if has_location {
                             let instead = if lightcraft_raw::probe(&bytes).is_some() { "JPEG, TIFF or DNG" } else { "JPEG or TIFF" };
                             return Err(format!(
-                                "{label}: can't remove the location from this original file{why}: it contains GPS or place names, or its location metadata could not be fully checked; export as {instead} instead"
+                                "{label}: can't remove the location from this original file{why}: it contains GPS, place names, or other XMP location metadata, or its location metadata could not be fully checked; export as {instead} instead"
                             ));
                         }
                     }

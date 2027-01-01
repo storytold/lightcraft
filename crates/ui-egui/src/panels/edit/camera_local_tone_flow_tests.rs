@@ -315,6 +315,14 @@ impl Fixture {
             self.frame(vec![]);
         }
     }
+    fn hover_help(&mut self) {
+        let at = self.rect(KEY).center();
+        self.frame(vec![Event::PointerMoved(at)]);
+        // Keep the hover deadline and give the native tooltip area its sizing pass before observing the paint.
+        self.tick += 58;
+        self.settle();
+        assert!(self.texts.iter().any(|text| text.text == crate::i18n::tr(HELP)), "localized tooltip is visible; trace={:#?}", self.trace);
+    }
     fn rect(&self, name: &str) -> Rect {
         self.rects.iter().find(|(id, _)| id == name).unwrap_or_else(|| panic!("missing {name}; trace={:#?}", self.trace)).1
     }
@@ -729,40 +737,16 @@ fn camera_tone_localized_narrow_checkbox_has_one_real_owner_checked_cue_and_tool
             let mut f = Fixture::new(width, locale, false);
             f.geometry();
             let before = f.document();
-            let rect = f.rect(KEY);
-            f.frame(vec![Event::PointerMoved(rect.center())]);
-            f.tick += 60;
-            f.frame(vec![]);
+            f.hover_help();
             assert_eq!(f.document(), before, "a tooltip is never an edit");
-            // Compare the actual checkbox nodes, not the same-labelled SDK text node.
-            // Native and SDK keep the identical existing hover schedule; do not extend the deadline.
             let mut original_native = Fixture::new(width, locale, false);
             original_native.native = true;
             original_native.settle();
             let native_before = original_native.state();
-            let native_at = original_native.rect(KEY).center();
-            original_native.frame(vec![Event::PointerMoved(native_at)]);
-            original_native.tick += 60;
-            original_native.frame(vec![]);
+            original_native.hover_help();
             assert_eq!(original_native.state(), native_before, "the original native tooltip is also passive");
             assert_eq!(f.checkbox_description(), crate::i18n::tr(HELP));
             assert_eq!(original_native.checkbox_description(), crate::i18n::tr(HELP));
-            assert_eq!(f.checkbox_description(), original_native.checkbox_description(), "actual localized owner descriptions preserve native help");
-            let sdk_help_painted = f.texts.iter().any(|text| text.text == crate::i18n::tr(HELP));
-            let native_help_painted = original_native.texts.iter().any(|text| text.text == crate::i18n::tr(HELP));
-            eprintln!(
-                "camera-tone help parity locale={locale:?} width={width} sdk_frame={} native_frame={} sdk_checkbox={:?} native_checkbox={:?} sdk_description={:?} native_description={:?} sdk_help_painted={sdk_help_painted} native_help_painted={native_help_painted}",
-                f.tick,
-                original_native.tick,
-                f.hit(KEY).id,
-                original_native.hit(KEY).id,
-                f.checkbox_description(),
-                original_native.checkbox_description()
-            );
-            assert_eq!(
-                sdk_help_painted, native_help_painted,
-                "visual help observations at the original fixed schedule match native; neither false result claims a shown tooltip"
-            );
             for at_right in [true, false] {
                 let before = f.value(0);
                 let rect = f.rect(KEY);
