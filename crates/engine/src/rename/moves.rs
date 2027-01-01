@@ -507,6 +507,10 @@ fn move_recorded(
     let mut partway: Option<SidecarMove> = None;
     let mut skipped: Vec<SidecarMove> = Vec::new();
     for m in remaining.by_ref() {
+        // (where `.XMP` answers to `.xmp` too, one that just moved is there under both names: one file, which moves once)
+        if done.iter().any(|d| is_respelling(fs, &m.from, &d.to)) && !fs.listed(&m.from) {
+            continue;
+        }
         if !m.needed(fs) {
             if let Some(g) = guard.filter(|g| !g.allowed.contains(&m.to))
                 && fs.is_file(&m.from)

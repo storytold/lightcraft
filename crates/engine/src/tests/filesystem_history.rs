@@ -1554,6 +1554,60 @@ fn a_stem_sidecar_whose_name_does_not_change_follows_a_photo_left_under_its_temp
     }
 }
 
+/// [`two_step_library`] of [`TWO_STEP_FILES`] with both sidecars of the first photo spelled `.XMP`, which answer to `.xmp`
+/// too on a volume that ignores letter case.
+fn upper_case_packet_library() -> (Session, crate::rename::tests::HopFs, lightcraft_catalog::MemStore) {
+    let (s, fs, store) = two_step_library(&TWO_STEP_FILES);
+    for (path, _) in fs.fs.files.borrow_mut().iter_mut().filter(|(path, _)| path.starts_with("/p/IMG_1.")) {
+        *path = path.replace(".xmp", ".XMP");
+    }
+    (s, fs, store)
+}
+
+/// Issue #5848: a packet that answers to two spellings is still one file, which moves once. When the way back after a
+/// refused rename leaves it under a temporary name, and then its photo, undo brings both back.
+#[test]
+fn a_refused_rename_that_leaves_an_upper_case_sidecar_under_its_temporary_name_can_be_undone() {
+    // (how many renames the way there takes)
+    let (mut s, fs, _) = upper_case_packet_library();
+    rename_photos(&mut s, &fs, 1, "img_1").unwrap();
+    let there = fs.fs.renames.get();
+
+    let (mut s, fs, store) = upper_case_packet_library();
+    let before = fs.fs.listing();
+    let mut plans = s.plan_rename_with(&fs, &[PhotoId(1)], "img_1", 1);
+    plans[0].to.clear(); // (the catalog refuses an empty file name)
+    // (the renames of the way back that fail, from 0: the photo takes two, its own sidecar three, the third to put it back,
+    // then the photo another three; the last number is the one more try it gets)
+    *fs.fs.fail_renames.borrow_mut() = [3, 4, 6, 7, 8].map(|n| there + n).to_vec();
+    s.execute_fn("photo.rename", |s| Ok(json!({"renamed": s.apply_rename_with(&fs, &plans)?}))).unwrap_err();
+    assert_eq!(fs.temporary().len(), 2, "the sidecar and its photo: {:?}", fs.fs.listing());
+    assert_library_follows_files(&s, &fs, &store, "refused");
+
+    fs.fs.fail_renames.borrow_mut().clear();
+    file_history_step(&mut s, &fs, false).unwrap();
+    assert_eq!(fs.fs.listing(), before);
+    assert_library_follows_files(&s, &fs, &store, "undone");
+}
+
+/// A change of a photo's letter case keeps `.XMP` as its sidecars have it, as any other rename does, so undo brings back
+/// the names there were: on a volume that takes one step for it, and on one that takes two.
+#[test]
+fn a_case_only_rename_keeps_upper_case_sidecars() {
+    for two_steps in [false, true] {
+        let (mut s, hop, _) = upper_case_packet_library();
+        let fs: &dyn crate::rename::MoveFs = if two_steps { &hop } else { &hop.fs };
+        let before = hop.fs.listing();
+        rename_photos(&mut s, fs, 1, "img_1").unwrap();
+        let files = hop.fs.listing();
+        for (path, bytes) in [("/p/img_1.XMP", "One edits"), ("/p/img_1.JPG.XMP", "One own edits")] {
+            assert!(files.contains(&(path.to_string(), bytes.to_string())), "two steps {two_steps}: {path}: {files:?}");
+        }
+        file_history_step(&mut s, fs, false).unwrap();
+        assert_eq!(hop.fs.listing(), before, "two steps {two_steps}");
+    }
+}
+
 /// A folder whose files may be changed but not listed: a photo's name can still change its letter case there. A file
 /// with another hard link gets a numbered name, because the folder could hold both spellings (#6854).
 #[cfg(windows)]
@@ -1581,4 +1635,27 @@ fn a_case_only_rename_works_in_a_folder_that_cannot_be_listed() {
         assert!(names.iter().any(|n| n == renamed) && !names.iter().any(|n| n == "img.jpg"), "linked {linked}: {names:?}");
         assert_eq!(s.catalog.photos().next().unwrap().file_name, renamed);
     }
+}
+
+/// In such a folder nothing tells which spelling a sidecar has: the usual `.xmp` never becomes `.XMP` there.
+#[cfg(windows)]
+#[test]
+fn a_case_only_rename_keeps_a_lower_case_sidecar_in_a_folder_that_cannot_be_listed() {
+    let dir = super::TestDir::new("case-unlisted-sidecar");
+    let folder = dir.join("photos");
+    std::fs::create_dir_all(&folder).unwrap();
+    for name in ["img.jpg", "img.xmp"] {
+        std::fs::write(folder.join(name), name).unwrap();
+    }
+    let path = |name: &str| folder.join(name).to_string_lossy().to_string();
+    let Some(locked) = super::import::Unlistable::new(&folder) else {
+        lightcraft_testkit::skip!(System, "this process can still list a folder it was denied");
+        return;
+    };
+    let moved = crate::rename::move_file(&path("img.jpg"), &path("IMG.jpg"));
+    drop(locked);
+    moved.unwrap();
+    let mut names: Vec<_> = std::fs::read_dir(&folder).unwrap().flatten().map(|e| e.file_name()).collect();
+    names.sort();
+    assert_eq!(names, ["IMG.jpg", "IMG.xmp"]);
 }
