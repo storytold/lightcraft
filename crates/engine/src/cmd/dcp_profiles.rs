@@ -115,7 +115,8 @@ pub fn dcp_files(paths: &[String]) -> Vec<(PathBuf, Option<String>)> {
         let path = Path::new(p);
         if path.is_dir() {
             for f in crate::walk::files_in(path, None, crate::walk::Limits::default(), is_dcp).files {
-                let group = f.parent().map(group_of_folder).unwrap_or_default();
+                let group =
+                    f.ancestors().skip(1).take_while(|d| d.starts_with(path)).map(group_of_folder).find(|g| !g.is_empty()).unwrap_or_default();
                 out.push((f, Some(group)));
             }
         } else if is_dcp(path) {

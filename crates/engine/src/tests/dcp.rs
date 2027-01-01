@@ -836,6 +836,15 @@ fn camera_profiles_from_a_folder_are_grouped_by_its_name() {
         let extra_id = r["imported"].as_array().unwrap().iter().find(|p| p["name"] == "Extra").and_then(|p| p["id"].as_str()).unwrap().to_string();
         assert_eq!(group_of(&s, &extra_id).as_deref(), Some("Film Looks"), "file before folder in one request: {r}");
         s.execute("profile.deleteImported", &json!({"id": extra_id})).unwrap();
+        // a pack whose .dcp sits in a generic subfolder (`Acme Pack/DCP/Nested.dcp`) takes the pack's name
+        let pack = dir.join("Acme Pack");
+        let nested_dir = pack.join("DCP");
+        std::fs::create_dir_all(&nested_dir).unwrap();
+        std::fs::write(nested_dir.join("Nested.dcp"), write_dcp(&swapping_profile("Nested")).unwrap()).unwrap();
+        let r = s.execute("profile.import", &json!({"paths": [pack.to_string_lossy()]})).unwrap();
+        let nested_id = r["imported"][0]["id"].as_str().unwrap().to_string();
+        assert_eq!(group_of(&s, &nested_id).as_deref(), Some("Acme Pack"), "generic subfolder falls back to parent pack: {r}");
+        s.execute("profile.deleteImported", &json!({"id": nested_id})).unwrap();
         s.close_library().unwrap();
     }
     let mut s = Session::new().with_fs();
