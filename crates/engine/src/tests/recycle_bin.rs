@@ -98,6 +98,32 @@ fn a_file_goes_to_the_recycle_bin_and_comes_back() {
     assert!(kept_for(&first).is_empty() && kept_for(&second).is_empty(), "no note of a file that isn't there");
 }
 
+/// In the Recycle Bin a file has the bin's access rights, which keep the other people on the computer out. Put back, it has
+/// those of its folder again, and its own.
+#[test]
+fn a_file_put_back_has_the_access_rights_it_had() {
+    let icacls = |path: &Path, more: &[&str]| {
+        let said = std::process::Command::new("icacls").arg(path).args(more).output().unwrap();
+        assert!(said.status.success(), "{said:?}");
+        String::from_utf8_lossy(&said.stdout).into_owned()
+    };
+    for own_only in [false, true] {
+        let folder = Folder::new(if own_only { "own-rights" } else { "folder-rights" });
+        // (everyone with an account may read what is in the folder, and the system's LOCAL SERVICE this file)
+        icacls(&folder.0, &["/grant", "*S-1-5-32-545:(OI)(CI)R"]);
+        let photo = folder.file("1.nef", "photo");
+        icacls(&photo, &["/grant", "*S-1-5-19:R"]);
+        if own_only {
+            icacls(&photo, &["/inheritance:d"]);
+            icacls(&photo, &["/remove:g", "*S-1-5-32-545"]);
+        }
+        let before = icacls(&photo, &[]);
+        let Some(at) = folder.recycled(&photo) else { return };
+        SystemBin.put_back(&at, &photo).unwrap();
+        assert_eq!(icacls(&photo, &[]), before, "only its own: {own_only}");
+    }
+}
+
 /// A sync program can put another file at the path after LightCraft looked at the photo's file and before the shell does:
 /// the shell would take that one for it.
 #[test]

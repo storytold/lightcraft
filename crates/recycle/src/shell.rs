@@ -8,12 +8,16 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use windows::Win32::Foundation::{
-    E_ABORT, ERROR_CALL_NOT_IMPLEMENTED, ERROR_INVALID_FUNCTION, ERROR_INVALID_LEVEL, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, HANDLE, HWND,
-    LPARAM, MAX_PATH, WPARAM,
+    E_ABORT, ERROR_CALL_NOT_IMPLEMENTED, ERROR_INVALID_FUNCTION, ERROR_INVALID_LEVEL, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, ERROR_SUCCESS,
+    HANDLE, HLOCAL, HWND, LPARAM, LocalFree, MAX_PATH, WIN32_ERROR, WPARAM,
+};
+use windows::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT, SetSecurityInfo};
+use windows::Win32::Security::{
+    ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorControl, PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED, UNPROTECTED_DACL_SECURITY_INFORMATION,
 };
 use windows::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FileIdInfo, GetDriveTypeW, GetFileInformationByHandleEx,
-    GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, MOVE_FILE_FLAGS, MoveFileExW,
+    GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, MOVE_FILE_FLAGS, MoveFileExW, READ_CONTROL, WRITE_DAC,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -353,4 +357,56 @@ pub(crate) fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
     // SAFETY: both strings are NUL-terminated and outlive the call. Without flags it neither
     // replaces a file nor copies one to another disk.
     unsafe { MoveFileExW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()), MOVE_FILE_FLAGS(0)) }.map_err(|_| std::io::Error::last_os_error())
+}
+
+fn said(code: WIN32_ERROR) -> std::io::Result<()> {
+    if code == ERROR_SUCCESS { Ok(()) } else { Err(std::io::Error::from_raw_os_error(code.0.cast_signed())) }
+}
+
+/// An access list as Windows hands it out, freed at the end.
+struct Rights {
+    descriptor: PSECURITY_DESCRIPTOR,
+    /// Inside `descriptor`; null where the disk keeps no rights.
+    list: *mut ACL,
+}
+
+impl Rights {
+    fn of(file: &std::fs::File) -> std::io::Result<Self> {
+        let mut rights = Self { descriptor: PSECURITY_DESCRIPTOR::default(), list: std::ptr::null_mut() };
+        let (list, descriptor) = (Some(&raw mut rights.list), Some(&raw mut rights.descriptor));
+        // SAFETY: `file` owns the handle, and both places outlive the call. What it puts there is freed once, in `drop`.
+        let asked =
+            unsafe { GetSecurityInfo(HANDLE(file.as_raw_handle()), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, None, None, list, None, descriptor) };
+        said(asked)?;
+        Ok(rights)
+    }
+
+    /// Whether the file takes no rights from its folder.
+    fn protected(&self) -> std::io::Result<bool> {
+        let (mut control, mut revision) = (0, 0);
+        // SAFETY: the descriptor is valid until `drop`, and both numbers outlive the call.
+        unsafe { GetSecurityDescriptorControl(self.descriptor, &raw mut control, &raw mut revision) }.map_err(|_| std::io::Error::last_os_error())?;
+        Ok(control & SE_DACL_PROTECTED.0 != 0)
+    }
+}
+
+impl Drop for Rights {
+    fn drop(&mut self) {
+        // SAFETY: `GetSecurityInfo` allocated it for the caller to free this way; `LocalFree` does nothing with null.
+        unsafe { LocalFree(Some(HLOCAL(self.descriptor.0))) };
+    }
+}
+
+/// Have Windows work out the inherited part of the rights of the file (or link) at `path` again, from the folder it is in.
+pub(crate) fn inherit_rights(path: &Path) -> std::io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let file = std::fs::OpenOptions::new().access_mode(READ_CONTROL.0 | WRITE_DAC.0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(path)?;
+    let rights = Rights::of(&file)?;
+    if rights.list.is_null() || rights.protected()? {
+        return Ok(());
+    }
+    let what = DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION;
+    // SAFETY: `file` owns the handle, and the list belongs to `rights`, which outlives the call.
+    said(unsafe { SetSecurityInfo(HANDLE(file.as_raw_handle()), SE_FILE_OBJECT, what, None, None, Some(rights.list.cast_const()), None) })
 }

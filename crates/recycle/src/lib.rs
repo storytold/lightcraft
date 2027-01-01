@@ -1,5 +1,5 @@
 //! The Windows Recycle Bin: a file goes there with [`recycle`], which says where it is now, and
-//! comes back with [`rename_no_replace`] and [`remove_note`].
+//! comes back with [`rename_no_replace`], [`inherit_rights`] and [`remove_note`].
 //!
 //! The shell does the move (`IFileOperation`), so Explorer lists the file and can restore it too.
 //! What the shell does with a file the bin doesn't take is delete it for good, by itself or after a
@@ -220,6 +220,13 @@ fn real_folder(folder: &Path) -> std::io::Result<PathBuf> {
 /// Renames a file on its own disk, never replacing what is at `to`.
 pub fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
     shell::rename_no_replace(&verbatim(from)?, &verbatim(to)?)
+}
+
+/// Gives the file at `path` the access rights that its folder passes on, and keeps those given to the file itself. In the
+/// Recycle Bin it got the bin's, which keep the other people on the computer out, and a rename leaves them as they are.
+/// A file that takes none from its folder stays so.
+pub fn inherit_rights(path: &Path) -> std::io::Result<()> {
+    shell::inherit_rights(&verbatim(path)?)
 }
 
 /// Removes the Recycle Bin's note about a file that was at `at` and was put back. Without it,

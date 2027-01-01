@@ -125,6 +125,11 @@ impl Bin for SystemBin {
     #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
     fn put_back(&self, at: &Path, to: &Path) -> std::io::Result<()> {
         move_back(at, to)?;
+        // (the file is back either way, readable for the person who put it there)
+        #[cfg(windows)]
+        if let Err(e) = lightcraft_recycle::inherit_rights(to) {
+            log::warn!("{}: put back without the access rights of its folder: {e}", to.display());
+        }
         // the Trash's note about it goes with it (the file is back either way: a note that
         // can't be removed is written to the log, not reported as a file that stayed out)
         #[cfg(windows)]
