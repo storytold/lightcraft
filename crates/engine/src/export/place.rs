@@ -386,9 +386,7 @@ impl<'a> Placer<'a> {
                         None
                     };
                     // Recheck the whole group after probing and waiting for other writers.
-                    for f in &files {
-                        guard.check(Path::new(f))?;
-                    }
+                    guard.check_export_group(&files)?;
                     if let Some(publish) = self.disk.publish_new.filter(|_| conflict != Conflict::Overwrite) {
                         match publish_group(publish, &file, &files[1..], &e) {
                             Ok(()) => return Ok(Some(files)),

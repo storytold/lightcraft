@@ -2849,6 +2849,43 @@ fn late_export_collisions_preserve_the_winner_and_keep_the_group_together() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(unix)]
+#[test]
+fn overwrite_rechecks_a_retargeted_original_even_on_a_cached_name_hit() {
+    use std::os::unix::fs::symlink;
+    let dir = crate::tests_xmp::temp_dir("export-retarget");
+    let other = dir.join("other");
+    std::fs::create_dir(&other).unwrap();
+    let target = dir.join("image.jpg");
+    let link = dir.join("catalogue.jpg");
+    let decoy = dir.join("decoy.jpg");
+    let old = dir.join("old.jpg");
+    std::fs::write(&old, b"old").unwrap();
+    std::fs::write(&target, b"keep").unwrap();
+    std::fs::write(other.join("image.jpg"), b"other").unwrap();
+    symlink(&old, &link).unwrap();
+    symlink(other.join("image.jpg"), &decoy).unwrap();
+    let mut guard = crate::originals::OriginalGuard::default();
+    guard.add(&link, "catalogue.jpg");
+    guard.add(&decoy, "decoy.jpg");
+    assert!(guard.check(&target).is_ok());
+    let to = Destination { dir: dir.to_string_lossy().into_owned(), exact: None };
+    let options = ExportOptions { conflict: Conflict::Overwrite, ..Default::default() };
+    let exists = |_: &str| {
+        std::fs::remove_file(&link).unwrap();
+        symlink(&target, &link).unwrap();
+        true
+    };
+    let mut write = crate::export::write_file;
+    let mut placer = Placer::new(&options, &to, &mut write, Disk { exists: &exists, ..Disk::native() }, true);
+    let result = placer.place(lightcraft_catalog::PhotoId(1), "image.jpg".into(), None, None, &guard, Ok(image_with_sidecars(vec![])));
+    assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+    assert!(result.unwrap_err().contains("original of catalogue.jpg"));
+    assert!(guard.check(&target).is_err());
+    assert!(guard.check(&old).is_ok());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 fn image_with_sidecars(sidecars: Vec<(&'static str, Vec<u8>)>) -> Exported {
     Exported {
         file_name: "image.jpg".into(),

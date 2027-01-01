@@ -140,21 +140,24 @@ pub(crate) fn find_sidecar_for_import(stems: &ImportStems, naming: SidecarNaming
 /// then under the other naming (the full name also with the photo extension in the other case),
 /// each as `.xmp`, `.XMP` and `.Xmp`.
 pub(crate) fn sidecar_candidates(original: &str, naming: SidecarNaming) -> impl Iterator<Item = PathBuf> {
+    sidecar_candidates_with_naming(original, naming).map(|(path, _)| path)
+}
+
+/// Keep each candidate's naming convention for checks that distinguish a dotted photo stem
+/// from an appended photo extension.
+pub(crate) fn sidecar_candidates_with_naming(original: &str, naming: SidecarNaming) -> impl Iterator<Item = (PathBuf, SidecarNaming)> {
     let other = if naming == SidecarNaming::Stem { SidecarNaming::Full } else { SidecarNaming::Stem };
     let ext = Path::new(original).extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
     let base = Path::new(original).with_extension("");
     let recased = |e: String| (e != ext).then(|| format!("{}.{e}", base.to_string_lossy()));
     let full_variants: Vec<String> = [recased(ext.to_lowercase()), recased(ext.to_uppercase())].into_iter().flatten().collect();
-    [naming, other]
-        .into_iter()
-        .flat_map(move |n| {
-            let mut v = vec![sidecar_path(original, n)];
-            if n == SidecarNaming::Full {
-                v.extend(full_variants.iter().map(|o| sidecar_path(o, n)));
-            }
-            v
-        })
-        .flat_map(xmp_cases)
+    [naming, other].into_iter().flat_map(move |n| {
+        let mut v = vec![sidecar_path(original, n)];
+        if n == SidecarNaming::Full {
+            v.extend(full_variants.iter().map(|o| sidecar_path(o, n)));
+        }
+        v.into_iter().flat_map(xmp_cases).map(move |path| (path, n))
+    })
 }
 
 /// The three ways one sidecar name can be written: `.xmp`, `.XMP` and `.Xmp`.
