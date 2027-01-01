@@ -1,6 +1,6 @@
 //! A failed save is an error, not a silent success: a command whose journal append fails returns
 //! [`EngineError::NotSaved`], its change stays applied and queued, and the next save writes it.
-//! (Edit In, and a command that erased files, say so in the result instead, as `notSaved`.)
+//! (Edit In, and a Trash command reporting erased or lost files, say so in the result instead, as `notSaved`.)
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -585,6 +585,100 @@ fn erased_files_are_told_even_when_the_catalog_cannot_be_saved() {
     assert!(!std::path::Path::new(&src).exists());
     assert!(r["notSaved"].as_str().is_some_and(|e| e.contains("disk full")), "{r}");
     assert!(s.unsaved().is_some(), "queued");
+}
+
+/// The system can take a file without returning a verified location for it.
+struct LosingTrashBin(&'static str);
+
+impl crate::trash::Bin for LosingTrashBin {
+    fn trash(&self, path: &std::path::Path) -> Result<Option<std::path::PathBuf>, crate::trash::BinError> {
+        use crate::trash::BinError;
+        if path.file_name().is_some_and(|name| name == self.0) {
+            std::fs::remove_file(path).map_err(|e| BinError::Failed(e.to_string()))?;
+            return Err(BinError::Lost("Look for it in the Recycle Bin".into()));
+        }
+        let at = path.parent().unwrap().join("bin").join(path.file_name().unwrap());
+        std::fs::rename(path, &at).map_err(|e| BinError::Failed(e.to_string()))?;
+        Ok(Some(at))
+    }
+}
+
+#[test]
+fn a_lost_original_or_sidecar_is_reported_when_the_catalog_cannot_be_saved() {
+    for lost_sidecar in [false, true] {
+        let dir = super::TestDir::new("lost-trash-unsaved");
+        let root = dir.canonicalize().unwrap();
+        let bin = root.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let path = root.join("goes.png");
+        let lost_name = if lost_sidecar { "goes.xmp" } else { "lost.png" };
+        let lost = root.join(lost_name);
+        super::import_move::write_png(&path, 1);
+        let store = Flaky::default();
+        let mut s = open(&store, true).with_fs();
+        s.trash = Arc::new(LosingTrashBin(lost_name));
+        let id = s.execute("library.import", &json!({"paths": [path]})).unwrap()["imported"][0].as_u64().unwrap();
+        let lost_id = if lost_sidecar {
+            std::fs::write(&lost, "<xmp/>").unwrap();
+            None
+        } else {
+            super::import_move::write_png(&lost, 2);
+            let other = s.execute("library.import", &json!({"paths": [lost]})).unwrap()["imported"][0].as_u64().unwrap();
+            s.execute("photo.delete", &json!({"ids": [id, other]})).unwrap();
+            Some(other)
+        };
+        store.set_failing(true);
+
+        let result = match lost_id {
+            Some(_) => s.execute("library.emptyRecentlyDeleted", &json!({"files": "trash"})),
+            None => s.execute("photo.trashFiles", &json!({"id": id})),
+        }
+        .expect("the lost file and save error are both reported");
+        assert_eq!(result["removed"], 1, "{result}");
+        assert_eq!(result["erased"], 0, "{result}");
+        let warning = if let Some(other) = lost_id {
+            assert_eq!(result["deleted"], 1, "{result}");
+            assert_eq!(result["failed"][0]["id"], other, "{result}");
+            assert!(s.catalog.photo(lightcraft_catalog::PhotoId(other)).unwrap().deleted);
+            &result["failed"][0]
+        } else {
+            &result["sidecarsLost"][0]
+        };
+        assert_eq!(warning["path"], json!(lost), "{result}");
+        assert_eq!(warning["why"], "Look for it in the Recycle Bin", "{result}");
+        assert!(result["notSaved"].as_str().is_some_and(|e| e.contains("disk full")), "{result}");
+        assert!(!lost.exists() && bin.join("goes.png").is_file());
+        assert!(s.unsaved().is_some(), "queued");
+
+        store.set_failing(false);
+        s.execute("library.info", &json!({})).unwrap();
+        assert!(s.unsaved().is_none());
+    }
+}
+
+#[test]
+fn undo_and_redo_report_a_lost_file_when_the_catalog_cannot_be_saved() {
+    let dir = super::TestDir::new("trash-replay-unsaved");
+    let root = dir.canonicalize().unwrap();
+    std::fs::create_dir(root.join("bin")).unwrap();
+    let path = root.join("photo.png");
+    super::import_move::write_png(&path, 1);
+    let store = Flaky::default();
+    let mut s = open(&store, true).with_fs();
+    s.trash = Arc::new(LosingTrashBin("other.png"));
+    let id = s.execute("library.import", &json!({"paths": [path]})).unwrap()["imported"][0].as_u64().unwrap();
+    s.execute("photo.trashFiles", &json!({"id": id})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(path.is_file());
+
+    s.trash = Arc::new(LosingTrashBin("photo.png"));
+    store.set_failing(true);
+    for (command, field) in [("edit.redo", "redone"), ("edit.undo", "undone")] {
+        let result = s.execute(command, &json!({})).unwrap();
+        assert!(result[field].as_str().is_some_and(|note| note.contains("Look for it in the Recycle Bin")), "{result}");
+        assert!(result["notSaved"].as_str().is_some_and(|e| e.contains("disk full")), "{result}");
+        assert!(!path.exists());
+    }
 }
 
 /// Takes every file but one named `stays`, as on a disk that has no Trash.

@@ -226,7 +226,7 @@ The older `list_commands` and `run_command` names remain callable but are not ad
 |---|---|---|
 | `command_list` | `filter?`, `enabled_only?` | Command catalog |
 | `command_run` | `id`, `params?` | Command result; one with `notSaved` beside what the command did (see below) has `isError: true` |
-| `command_batch` | `steps: [{id, params?}]`, `stop_on_error?` | Counts and per-step results; stops on error by default. An Edit In, export (photo files or a contact sheet), erased-files, preset import or mask effect import result with `notSaved`, an export that lists a photo with an `error` in `files`, and an Edit In or Open Original with a text in `failed` (the editor didn't open a file) or photos in `notMade`, keep `ok: true` and their contents, and count as failed (a headless export is always synchronous, `background: true` or not, so it lists them; the desktop app's reply to `background: true` has no `files`, so it is not counted). Set `stop_on_error: false` to go on after one |
+| `command_batch` | `steps: [{id, params?}]`, `stop_on_error?` | Counts and per-step results; stops on error by default. An Edit In, export (photo files or a contact sheet), Trash report, preset import or mask effect import result with `notSaved`, an export that lists a photo with an `error` in `files`, and an Edit In or Open Original with a text in `failed` (the editor didn't open a file) or photos in `notMade`, keep `ok: true` and their contents, and count as failed (a headless export is always synchronous, `background: true` or not, so it lists them; the desktop app's reply to `background: true` has no `files`, so it is not counted). Set `stop_on_error: false` to go on after one |
 | `doc_inspect` | none | Library state and catalog counts |
 | `render_preview` | `id?`, `max_side?`, `format?` | Image; neither changes selection nor saves a file |
 
@@ -464,9 +464,10 @@ With `--library`, a command whose change can't be written to disk (disk full, â€
 written by the next successful save (see [control-protocol.md](control-protocol.md#when-the-library-cant-be-saved)).
 The exceptions are Edit In (`photo.editExternal`), which returns the copies it made with that error as `notSaved` in
 the result, `app.export`, the `export` tool and `export.contactSheet`, which return the files they wrote the same way
-(see [Export progress and cancellation](#export-progress-and-cancellation)), `photo.trashFiles` and `library.emptyRecentlyDeleted` when they erased files for good, which return the
-report of them the same way, and `mask.importEffects` and `preset.import`, which return the rows of the mask effects
-they added. The tool that ran such a command has `isError: true` with that result as its content. `command_batch` counts
+(see [Export progress and cancellation](#export-progress-and-cancellation)), and `photo.trashFiles` and
+`library.emptyRecentlyDeleted`, which return their reports of erased or lost files. Undo and Redo keep their warnings
+about lost Trash files alongside `notSaved`. `mask.importEffects` and
+`preset.import` return the rows of the mask effects they added. The tool that ran such a command has `isError: true` with that result as its content. `command_batch` counts
 such a step as failed (so it stops there by default), as does `lightcraft-cli run`.
 
 Use `command_run` with `photo.labHistogram` to count CIE Lab samples in
@@ -482,7 +483,7 @@ Subtract 128 from an a* or b* index for its signed value.
 ## One-shot commands: `lightcraft-cli run`
 
 For agents that prefer a shell over an MCP session: run any chain of commands in one process and read one JSON
-line per command (`{"command", "ok", "result" | "error", "ms"}`; non-zero exit status on failure). An Edit In, export, erased-files,
+line per command (`{"command", "ok", "result" | "error", "ms"}`; non-zero exit status on failure). An Edit In, export, Trash report,
 preset import or mask effect import result with `notSaved`, an export that lists a photo with an `error` in `files` (a headless export is always synchronous, `background: true` or not; with `--connect`, the desktop app's reply to `background: true` has no `files`, so it is not counted), and an Edit In or Open Original with a text in `failed` (the editor didn't open a file) or photos in `notMade`, print as `ok: true`, with their
 contents, and count as a failure: the run stops there unless `--keep-going`, and exits non-zero. A word without
 `=` starts the next command; `key=value` values are JSON when they parse, else strings; a `'{â€¦}'` argument merges a
