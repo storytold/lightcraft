@@ -647,7 +647,7 @@ fn sync_parent(b: &Path) -> std::io::Result<()> {
     use rustix::io::Errno;
     let dir = b.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let cannot = [Errno::INVAL, Errno::NOTSUP, Errno::OPNOTSUPP, Errno::NOTTY, Errno::NOSYS, Errno::ACCESS];
-    match std::fs::File::open(dir).and_then(|d| d.sync_all()) {
+    match std::fs::File::open(dir).and_then(|d| lightcraft_catalog::safe_file::sync_file(&d)) {
         Err(e) if !cannot.iter().any(|n| e.raw_os_error() == Some(n.raw_os_error())) => Err(e),
         _ => Ok(()),
     }
@@ -803,7 +803,7 @@ pub(super) fn move_one(fs: &dyn MoveFs, a: &Path, b: &Path) -> std::io::Result<(
 
 #[cfg(all(test, unix))]
 mod open_regular_tests {
-    use super::{MoveFs, RealFs, open_regular, respell_through_temp, same_contents};
+    use super::{MoveFs, RealFs, move_across_volumes, open_regular, respell_through_temp, same_contents};
     use std::path::{Path, PathBuf};
 
     #[test]
@@ -873,6 +873,26 @@ mod open_regular_tests {
         let mode = |p: &std::path::Path| std::fs::metadata(p).map(|m| m.permissions().mode() & 0o777);
         let (from, to) = (mode(&a)?, mode(&b)?);
         assert_eq!(to, from, "the copy is no more open than the original");
+        Ok(())
+    }
+
+    /// The original goes only once the copy and its name are flushed, both in the way a share takes.
+    #[test]
+    fn a_move_to_another_disk_flushes_the_copy_and_its_folder() -> std::io::Result<()> {
+        use lightcraft_catalog::safe_file::syncs_on_this_thread;
+        let dir = std::env::temp_dir().join(format!("lc-move-flush-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir)?;
+        let (a, b, c) = (dir.join("a.raw"), dir.join("b.raw"), dir.join("c.raw"));
+        std::fs::write(&a, b"photo")?;
+        let start = syncs_on_this_thread();
+        RealFs.copy_no_replace(&a, &b)?;
+        let copied = syncs_on_this_thread();
+        move_across_volumes(&RealFs, &a, &c)?;
+        let moved = syncs_on_this_thread();
+        assert!(!a.exists() && c.exists());
+        std::fs::remove_dir_all(&dir)?;
+        assert!(moved - copied > copied - start, "the folder is flushed too");
         Ok(())
     }
 
