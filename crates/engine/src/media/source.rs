@@ -784,6 +784,12 @@ impl ProbeInfo {
         crate::sidecar::StoredFrame::of_shown(self.frame_orientation?, f64::from(self.width), f64::from(self.height))
     }
 
+    /// The file's own orientation, which a Lightroom import compares with its catalog's: what the decoder applies. A raw
+    /// shown from its embedded preview has the raw's own, when it states one: the preview can be stored upright already.
+    pub fn file_orientation(&self) -> Option<lightcraft_geom::Orientation> {
+        if self.preview_only.is_some() { self.orientation } else { self.frame_orientation }
+    }
+
     /// The file develops as a raw: not one shown from its embedded preview, which is a rendered file
     /// ([`lightcraft_catalog::Photo::develops_raw`] once the photo is made from this).
     pub fn develops_raw(&self) -> bool {

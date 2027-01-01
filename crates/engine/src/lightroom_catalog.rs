@@ -1180,23 +1180,75 @@ fn untouched_crop(p: &mut Photo, partial: &Value, now: &str) {
 /// land in the displayed photo, naming the displayed corners A, B, C, D clockwise from the top left
 /// (`AB` upright, `BC` a quarter turn clockwise, `DA` a quarter turn counter-clockwise, `BA` mirrored).
 fn lightroom_orientation(code: &str) -> Option<Orientation> {
-    const ALL: [Orientation; 8] = [
-        Orientation::Normal,
-        Orientation::FlipH,
-        Orientation::Rotate180,
-        Orientation::FlipV,
-        Orientation::Transpose,
-        Orientation::Rotate90,
-        Orientation::Transverse,
-        Orientation::Rotate270,
-    ];
     let corner = |o: Orientation, x: f64, y: f64| match o.map(x, y, 1.0, 1.0) {
         (u, v) if u < 0.5 && v < 0.5 => 'A',
         (_, v) if v < 0.5 => 'B',
         (u, _) if u >= 0.5 => 'C',
         _ => 'D',
     };
-    ALL.into_iter().find(|&o| code.chars().eq([corner(o, 0.0, 0.0), corner(o, 1.0, 0.0)]))
+    ALL_ORIENTATIONS.into_iter().find(|&o| code.chars().eq([corner(o, 0.0, 0.0), corner(o, 1.0, 0.0)]))
+}
+
+const ALL_ORIENTATIONS: [Orientation; 8] = [
+    Orientation::Normal,
+    Orientation::FlipH,
+    Orientation::Rotate180,
+    Orientation::FlipV,
+    Orientation::Transpose,
+    Orientation::Rotate90,
+    Orientation::Transverse,
+    Orientation::Rotate270,
+];
+
+/// A turn made in Lightroom (`code`, the catalog's orientation, against `file`, the file's own as
+/// this import read it) becomes the photo's own rotation, so it shows as it did there. A photo whose
+/// rotation may be the user's (`keep_own`: one the library already had, with edits of its own)
+/// keeps it, and so does one whose file's orientation isn't known. The catalog's crop and masks,
+/// on the stored image, then go through the file's orientation ([`crop_frame`]) and this rotation; those
+/// the photo has already (its XMP sidecar's) turn with it, as Rotate Left / Right turns them.
+fn take_lightroom_turn(p: &mut Photo, file: Option<Orientation>, keep_own: bool, code: &str) {
+    if let (false, Some(file), Some(shown)) = (keep_own, file, lightroom_orientation(code)) {
+        let user = user_turn(file, shown);
+        let Some(turn) = crate::orientation_change(p.develop.orientation, user) else { return };
+        let before = crate::mask_frame_of(p, &p.develop);
+        let d = Arc::make_mut(&mut p.develop);
+        d.orientation = user;
+        d.crop.geometry.rect = turn.map_norm_rect(d.crop.geometry.rect);
+        if turn.to_parts().0 {
+            d.crop.geometry.angle = -d.crop.geometry.angle;
+        }
+        if turn.swaps_axes() {
+            d.crop.aspect = d.crop.aspect.map(|(w, h)| (h, w));
+        }
+        for m in &mut d.masks {
+            lightcraft_pipeline::mask_space::attach(m, &before);
+            lightcraft_pipeline::mask_space::turn(m, turn);
+        }
+        d.geometry.upright_transform = d.geometry.upright_transform.map(|h| lightcraft_pipeline::upright::turned(&h, turn));
+    }
+}
+
+/// The photo's own rotation in LightCraft (Rotate Left / Right, Flip) that shows a file whose own
+/// orientation is `file` as Lightroom shows it (`shown`, the catalog's orientation). Lightroom keeps
+/// a single orientation: the file's, turned by any Rotate Left / Right made there.
+fn user_turn(file: Orientation, shown: Orientation) -> Orientation {
+    ALL_ORIENTATIONS.into_iter().find(|&u| in_photo_frame(file, u) == shown).unwrap_or_default()
+}
+
+/// The orientation of its own the file of library photo `p` has, when it can't be read now: `p`'s rotation is taken for
+/// the turn `src` was given in Lightroom (an earlier import carried it over) if the size `p` was read at agrees. Else
+/// the catalog's crop and masks would go through that turn twice.
+fn unread_file_orientation(p: &Photo, src: &CatalogPhoto) -> Option<Orientation> {
+    let user = p.develop.orientation;
+    // (a record made from the catalog's row alone has no size of its own to go by)
+    if user == Orientation::Normal || p.file_size == 0 {
+        return None;
+    }
+    let shown = lightroom_orientation(text(&src.image, "orientation"))?;
+    let file = ALL_ORIENTATIONS.into_iter().find(|&f| in_photo_frame(f, user) == shown)?;
+    let (w, h) = if file.swaps_axes() { (p.height, p.width) } else { (p.width, p.height) };
+    // (Lightroom's size for a raw can differ by a few pixels: only the shape is compared)
+    ((w > h) == (number(&src.image, "fileWidth") > number(&src.image, "fileHeight"))).then_some(file)
 }
 
 /// How a catalog import reports Lightroom Upright geometry it doesn't carry over.
@@ -1726,19 +1778,33 @@ pub(crate) struct Shape {
     target: crate::crs::Target,
     width: u32,
     height: u32,
+    file: Option<Orientation>,
     user: Orientation,
 }
 
 impl Shape {
-    pub(crate) fn of(p: &Photo) -> Self {
-        Self { target: crate::crs::Target::for_photo(p), width: p.width, height: p.height, user: p.develop.orientation }
+    /// The shape of `p`, whose file's own orientation is `file` (`None`: not read).
+    pub(crate) fn of(p: &Photo, file: Option<Orientation>) -> Self {
+        Self { target: crate::crs::Target::for_photo(p), width: p.width, height: p.height, file, user: p.develop.orientation }
+    }
+
+    pub(crate) fn with_file(self, file: Option<Orientation>) -> Self {
+        Self { file, ..self }
+    }
+
+    /// The shape once the photo has taken the turn `src` was given in Lightroom ([`take_lightroom_turn`]).
+    pub(crate) fn turned(mut self, src: &CatalogPhoto) -> Self {
+        if let (Some(file), Some(shown)) = (self.file, lightroom_orientation(text(&src.image, "orientation"))) {
+            self.user = user_turn(file, shown);
+        }
+        self
     }
 
     fn map_settings(self, src: &CatalogPhoto) -> Result<MappedSettings, String> {
         let shown = self.width.max(1) as f64 / self.height.max(1) as f64;
         let stored = stored_aspect(src);
         let aspect = if stored.is_finite() && stored > 0.0 { stored } else { shown };
-        mapped_settings(&src.settings, self.target, aspect, crop_frame(src), self.user)
+        mapped_settings(&src.settings, self.target, aspect, crop_frame(src, self.file), self.user)
     }
 }
 
@@ -1754,8 +1820,11 @@ fn stored_aspect(src: &CatalogPhoto) -> f64 {
     number(&src.image, "fileWidth") as f64 / number(&src.image, "fileHeight") as f64
 }
 
-fn crop_frame(src: &CatalogPhoto) -> Option<crate::sidecar::StoredFrame> {
-    let orientation = lightroom_orientation(text(&src.image, "orientation"))?;
+/// The stored image `src`'s crop and masks refer to. The orientation is the file's own (`file`): the catalog's includes
+/// any turn made in Lightroom, which is the photo's own rotation here ([`take_lightroom_turn`]). Without it, the
+/// catalog's is taken for the file's.
+fn crop_frame(src: &CatalogPhoto, file: Option<Orientation>) -> Option<crate::sidecar::StoredFrame> {
+    let orientation = file.or_else(|| lightroom_orientation(text(&src.image, "orientation")))?;
     Some(crate::sidecar::StoredFrame { orientation, width: number(&src.image, "fileWidth") as f64, height: number(&src.image, "fileHeight") as f64 })
 }
 
@@ -1798,6 +1867,8 @@ impl CatalogPacket {
 
 pub(crate) struct MappedPhoto {
     pub(crate) src: CatalogPhoto,
+    /// The file's own orientation, as the worker read it.
+    file: Option<Orientation>,
     sidecar: Option<FramedSidecar>,
     settings: Option<Parsed<Shape, MappedSettings>>,
 }
@@ -1807,7 +1878,7 @@ impl MappedPhoto {
         let key = (shape.target, region_frame);
         let sidecar = (!src.xmp.is_empty()).then(|| Parsed(key, CatalogPacket::parse(&src, key)));
         let settings = (!src.settings.is_empty()).then(|| Parsed(shape, shape.map_settings(&src)));
-        Self { src, sidecar, settings }
+        Self { src, file: shape.file, sidecar, settings }
     }
 }
 
@@ -1832,6 +1903,8 @@ pub(crate) fn catalog_photo(src: &CatalogPhoto, id: PhotoId, now: &str) -> Photo
 }
 
 struct RowMerge<'a> {
+    /// The file's own orientation ([`MappedPhoto::file`], else [`unread_file_orientation`]).
+    file: Option<Orientation>,
     now: &'a str,
     kept: &'a mut bool,
     warnings: &'a mut Vec<String>,
@@ -1846,8 +1919,8 @@ fn apply_row_xmp(
     offline: bool,
     merge: &mut RowMerge<'_>,
 ) -> bool {
-    let RowMerge { now, kept, warnings, notes } = merge;
-    let crop_frame = crop_frame(src);
+    let RowMerge { file, now, kept, warnings, notes } = merge;
+    let crop_frame = crop_frame(src, *file);
     let orientation = crop_frame.map(|frame| frame.orientation).unwrap_or_default();
     let stored_aspect = stored_aspect(src);
     let Some(sidecar) = sidecar else { return false };
@@ -1876,8 +1949,8 @@ fn apply_row_xmp(
 }
 
 fn apply_row_settings(s: &crate::Session, p: &mut Photo, src: &CatalogPhoto, settings: Parsed<Shape, MappedSettings>, merge: &mut RowMerge<'_>) {
-    let RowMerge { now, kept, warnings, notes } = merge;
-    let shape = Shape::of(p);
+    let RowMerge { file, now, kept, warnings, notes } = merge;
+    let shape = Shape::of(p, *file);
     match settings.get(shape, || shape.map_settings(src)) {
         Ok(MappedSettings { partial, unknown, .. }) if src.untouched => {
             untouched_crop(p, &partial, now);
@@ -2298,6 +2371,11 @@ impl LightroomApply {
             }
             // (a record made from the catalog's row alone starts with nothing kept: what its import look keeps is this import's)
             kept |= offline_import_defaults(s, &mut p, offline && src.untouched);
+            // (a new virtual copy has its master's file orientation; a photo the file import just added, even with edits
+            // from its sidecar, takes the turn too, and so does a record an earlier row of this import added)
+            let keep_own = existing_id.is_some() && stored_edited && !new_file;
+            let file = mapped.file.or_else(|| existing_id.and_then(|_| unread_file_orientation(&p, src)));
+            take_lightroom_turn(&mut p, file, keep_own, text(&src.image, "orientation"));
             ids.insert(src.source_id, p.id);
             indexed_photos.insert(identity, p.id.0);
             let keep_develop = existing_id.is_some() && stored_edited && !self.update_existing;
@@ -2319,7 +2397,7 @@ impl LightroomApply {
                 p.sidecar_read_profile.clone_from(&row.original.sidecar_read_profile);
             }
             let mut notes = Vec::new();
-            let mut merge = RowMerge { now: &now, kept: &mut kept, warnings: &mut warnings, notes: &mut notes };
+            let mut merge = RowMerge { file, now: &now, kept: &mut kept, warnings: &mut warnings, notes: &mut notes };
             let read_xmp = apply_row_xmp(s, &mut p, src, mapped.sidecar.take(), offline, &mut merge);
             // Lightroom's own caption, over the cached packet's (which can lack it or be older)
             apply_caption(&mut p, src);
@@ -2650,7 +2728,7 @@ fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, context: Appl
     let photos = photos
         .into_iter()
         .map(|src| {
-            let shape = Shape::of(&catalog_photo(&src, PhotoId(0), ""));
+            let shape = Shape::of(&catalog_photo(&src, PhotoId(0), ""), None);
             MappedPhoto::new(src, shape, s.xmp.region_frame)
         })
         .collect();

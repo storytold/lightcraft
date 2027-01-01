@@ -17,6 +17,7 @@ use std::sync::{
 };
 
 use lightcraft_catalog::{MediaKind, Photo, PhotoId, Source};
+use lightcraft_geom::Orientation;
 use serde_json::Value;
 
 use crate::import::{ImportJob, ImportMode, ImportOptions, Prepared};
@@ -351,8 +352,15 @@ pub struct LightroomJob {
     import: ImportJob,
     token: LightroomLibraryToken,
     archive_dir: Option<PathBuf>,
-    /// Photos already in the library, by path: the shape each catalog record's mapping is for.
-    existing: HashMap<String, Shape>,
+    /// Photos already in the library, by path: the shape each catalog record's mapping is for, and whether the photo
+    /// has edits (it then keeps its own rotation).
+    existing: HashMap<String, (Shape, bool)>,
+    /// Reads an original's own orientation when the file import didn't (it is in the library already, or has another
+    /// photo's bytes): from its headers where its format allows. Without one it stays unknown: a photo in the library isn't
+    /// probed whole again.
+    header_probe: Option<crate::media::FileProbe>,
+    /// Each original's own orientation, as this import read it (by [`key`]): later rows of the same file use it too.
+    orientations: HashMap<String, Orientation>,
     progress: LightroomProgress,
     /// The photos still to prepare, masters ahead of their virtual copies.
     queue: VecDeque<CatalogPhoto>,
@@ -382,7 +390,7 @@ impl LightroomJob {
             .photos()
             .filter(|p| p.copy_of.is_none())
             .filter_map(|p| match &p.source {
-                Source::File { path } => Some((key(path), Shape::of(p))),
+                Source::File { path } => Some((key(path), (Shape::of(p, None), p.edited.is_some()))),
                 _ => None,
             })
             .collect();
@@ -396,6 +404,8 @@ impl LightroomJob {
             token: LightroomLibraryToken::capture(s),
             archive_dir,
             existing,
+            header_probe: s.media.header_probe.clone(),
+            orientations: HashMap::new(),
             progress,
             queue: VecDeque::new(),
             shapes: HashMap::new(),
@@ -573,14 +583,16 @@ impl LightroomJob {
                 paths.push(p.path.clone());
             }
         }
+        let originals = paths.clone();
         let normal = if paths.is_empty() { Prepared::default() } else { self.import.prepare_files(paths, cancel) };
+        self.read_orientations(originals, &normal, cancel);
         if cancel.load(Ordering::Relaxed) {
             normal.rollback();
             return Some(Err(cancelled()));
         }
         // the shape of each photo-to-be: the library's photo, else the probed file, else the catalog's record
         let mut probe = Photo::new(PhotoId(0), Source::File { path: String::new() }, "", "", 0, 0, "");
-        let probed: HashMap<String, Shape> = normal
+        let probed: HashMap<String, (Shape, bool)> = normal
             .readied()
             .map(|(path, info)| {
                 probe.kind = info.kind;
@@ -588,22 +600,24 @@ impl LightroomJob {
                 probe.preview_only.clone_from(&info.preview_only);
                 probe.meta.camera.clone_from(&info.meta.camera);
                 (probe.width, probe.height) = (info.width, info.height);
-                (key(path), Shape::of(&probe))
+                (key(path), (Shape::of(&probe, None), false))
             })
             .collect();
         let mut mapped = Vec::with_capacity(photos.len());
         for src in photos {
             let master = lightroom_catalog::number_for_job(&src.image, "masterImage");
-            let from_catalog = || Shape::of(&catalog_photo(&src, PhotoId(0), ""));
+            let from_catalog = || Shape::of(&catalog_photo(&src, PhotoId(0), ""), None);
             let shape = if master == 0 {
                 let k = key(&src.path);
-                let shape = self.existing.get(&k).or_else(|| probed.get(&k)).copied().unwrap_or_else(from_catalog);
+                let (shape, keep_own) = self.existing.get(&k).or_else(|| probed.get(&k)).copied().unwrap_or_else(|| (from_catalog(), false));
+                let shape = shape.with_file(self.orientations.get(&k).copied());
+                let shape = if keep_own { shape } else { shape.turned(&src) };
                 if let Some(predicted) = self.shapes.get_mut(&src.source_id) {
                     *predicted = Some(shape);
                 }
                 shape
             } else {
-                self.shapes.get(&master).copied().flatten().unwrap_or_else(from_catalog)
+                self.shapes.get(&master).copied().flatten().unwrap_or_else(from_catalog).turned(&src)
             };
             mapped.push(MappedPhoto::new(src, shape, self.region_frame));
         }
@@ -612,6 +626,19 @@ impl LightroomJob {
         self.progress.read_skipped.fetch_add(masters.saturating_sub(probed), Ordering::Relaxed);
         self.progress.prepared_masters.fetch_add(masters, Ordering::Relaxed);
         Some(Ok(LightroomBatch { photos: mapped, normal, missing_sources, cloud_only, token: self.token.clone() }))
+    }
+
+    /// Note the orientation each of `originals` has of its own: from the file import's probe, else read now.
+    fn read_orientations(&mut self, mut originals: Vec<String>, normal: &Prepared, cancel: &AtomicBool) {
+        let read: HashSet<&str> = normal.readied().map(|(path, _)| path).collect();
+        originals.retain(|path| !read.contains(path.as_str()));
+        self.orientations.extend(normal.readied().filter_map(|(path, info)| Some((key(path), info.file_orientation()?))));
+        if self.header_probe.is_none() || originals.is_empty() {
+            return;
+        }
+        // (not counted as files read: the progress counts what the import adds)
+        let probes = crate::import::probe_all(self.header_probe.as_ref(), &originals, &AtomicUsize::new(0), cancel);
+        self.orientations.extend(originals.iter().zip(probes).filter_map(|(path, info)| Some((key(path), info.ok()?.file_orientation()?))));
     }
 }
 
@@ -943,7 +970,7 @@ mod tests {
         let photos = photos
             .into_iter()
             .map(|p| {
-                let shape = Shape::of(&catalog_photo(&p, PhotoId(0), ""));
+                let shape = Shape::of(&catalog_photo(&p, PhotoId(0), ""), None);
                 MappedPhoto::new(p, shape, s.xmp.region_frame)
             })
             .collect();
