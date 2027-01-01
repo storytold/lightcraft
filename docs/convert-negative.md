@@ -144,7 +144,7 @@ side:
 - **The holder** is a connected area that covers at least 90 % of one side of the crop and lets through less light than film
   does: under 3 % of the brightest light in the scan (a density of 1.5), with a part of it under 1 % (2.0). A lamp or the sun
   in the picture does not cover a side, so it is measured.
-- When the holder reaches past the border, or the scan inside the border spans a density of more than 2.0, the measurement
+- When the holder reaches past the border, or is in view and the scan inside the border spans a density of more than 2.0, the measurement
   reads the window that the holder leaves, 16 % in from each of its sides (or the border, when that is more), without the holder's cells. 16 % is
   what the rebate and the sprocket holes take of the width of 35 mm film.
 - **Sprocket holes** in a crop with no holder in it are a row of bright marks at one pitch along a side, at least 1.2 times as
@@ -153,7 +153,7 @@ side:
 - Otherwise the scan is measured inside the border as before. A scan cropped to the picture is one of these.
 
 The crop does not change. What it does not find: a holder that lets light through (white or gray plastic, paper), bare light
-in a scan with no holder that stays within a density of 2.0, and a holder that covers less than 90 % of every side. A sky on
+other than sprocket holes in a scan with no holder, and a holder that covers less than 90 % of every side. A sky on
 very dense film can be taken for a holder when it covers a whole side of the crop at a density over 2.0. Crop to the
 frame in the first cases, and set **Border** to 0 in the last. Photos measured before keep their measurement until
 **Measure Again**.

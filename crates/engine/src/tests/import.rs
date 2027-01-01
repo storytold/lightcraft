@@ -10003,50 +10003,56 @@ fn the_import_look_of_a_converted_import_gets_the_auto_of_its_own_unconverted_po
     let _ = std::fs::remove_dir_all(src);
 }
 
-/// A raw whose sidecar converts it on an older process, and whose import look converts it on the current one, is measured
-/// for each in the channels it converts in, also when only one of them can be.
+/// A scan whose sidecar converts it on an older process, and whose import look converts it on the current one, is measured
+/// for each as it converts: a raw in its channels, also when only one of them can be, and any scan with the film holder
+/// in view or without.
 #[test]
-fn an_import_look_on_another_process_is_measured_in_its_own_channels() {
+fn an_import_look_on_another_process_has_its_own_measurement() {
     use lightcraft_develop::{DevelopSettings, Process};
     use lightcraft_pipeline::negative::measure;
     use std::sync::Arc;
 
     let dir = super::TestDir::new("negative-import-older-process");
-    std::fs::write(dir.join("one.arw"), b"mock raw").unwrap();
-    // (a raw's own defaults, so that the process is all that sets its scan apart from the look's)
-    let mut older = DevelopSettings { process: Process::V48.version(), ..DevelopSettings::for_raw(5500.0, 0.0) };
-    older.negative.enabled = true;
-    let packet = lightcraft_meta::write_xmp_lc(&Default::default(), &[("settings", &serde_json::to_string(&older).unwrap())]);
-    std::fs::write(dir.join("one.xmp"), packet).unwrap();
-    for blue in [0.012, 0.1] {
-        let scan = super::negative::orange_ramp(blue);
+    let ramp = super::negative::orange_ramp;
+    let mut held = ramp(0.1);
+    held.data.iter_mut().enumerate().filter(|(i, _)| i % 96 < 24).for_each(|(_, v)| *v = [0.0005; 3]);
+    let cases = [("a raw with a faint blue", "one.arw", ramp(0.012)), ("a raw", "one.arw", ramp(0.1)), ("a PNG with a holder", "two.png", held)];
+    for (what, file, scan) in cases {
+        let raw = file == "one.arw";
+        // (the file's own defaults, so that the process is all that sets its scan apart from the look's)
+        let defaults = if raw { DevelopSettings::for_raw(5500.0, 0.0) } else { DevelopSettings::default() };
+        let mut older = DevelopSettings { process: Process::V48.version(), ..defaults };
+        older.negative.enabled = true;
+        std::fs::write(dir.join(file), b"mock scan").unwrap();
+        let packet = lightcraft_meta::write_xmp_lc(&Default::default(), &[("settings", &serde_json::to_string(&older).unwrap())]);
+        std::fs::write(dir.join(file).with_extension("xmp"), packet).unwrap();
         let mut s = Session::new().with_fs();
-        s.media.file_probe = Some(Arc::new(|_| {
+        s.media.file_probe = Some(Arc::new(move |_| {
             Ok(crate::media::ProbeInfo {
-                kind: lightcraft_catalog::MediaKind::Raw,
-                format: "ARW".into(),
+                kind: if raw { lightcraft_catalog::MediaKind::Raw } else { lightcraft_catalog::MediaKind::Image },
+                format: if raw { "ARW" } else { "PNG" }.into(),
                 width: 96,
                 height: 64,
                 ..Default::default()
             })
         }));
         let decoded = scan.clone();
-        let info = lightcraft_pipeline::SourceInfo { raw: true, ..Default::default() };
+        let info = lightcraft_pipeline::SourceInfo { raw, ..Default::default() };
         s.media.file_loader = Some(Arc::new(move |_, _, _| Ok((decoded.clone(), info.clone()))));
         let default = lightcraft_develop::Preset {
             settings: json!({"negative": {"enabled": true, "measure_neutral": false}}),
             ..converting_preset("user.0.convert", json!({}))
         };
-        s.import_defaults.raw_preset = Some(default.id.clone());
+        (s.import_defaults.raw_preset, s.import_defaults.other_preset) = (Some(default.id.clone()), Some(default.id.clone()));
         s.presets.push(default);
-        let p = import_with_opts(&mut s, &dir, "one.arw", Default::default());
-        let expected = |d: &DevelopSettings| measure(&scan, d, true, lightcraft_develop::DEFAULT_MEASURE_BORDER, false).ok();
+        let p = import_with_opts(&mut s, &dir, file, Default::default());
+        let expected = |d: &DevelopSettings| measure(&scan, d, raw, lightcraft_develop::DEFAULT_MEASURE_BORDER, false).ok();
         assert_eq!(p.develop.process.process(), Process::V48);
-        assert_eq!(p.develop.negative.measured, expected(&older), "blue {blue}: the settings");
+        assert_eq!(p.develop.negative.measured, expected(&older), "{what}: the settings");
         s.execute("library.select", &json!({"ids": [p.id.0], "active": p.id.0})).unwrap();
         s.execute("develop.reset", &json!({})).unwrap();
         let reset = s.develop_of(p.id).unwrap().negative.measured;
-        assert!(reset.is_some() && reset == expected(&DevelopSettings::default()), "blue {blue}: after Reset, {reset:?}");
+        assert!(reset.is_some() && reset == expected(&DevelopSettings::default()), "{what}: after Reset, {reset:?}");
     }
 }
 

@@ -22,7 +22,7 @@ use lightcraft_pipeline::negative::Channels;
 use lightcraft_raw::dcp::DcpProfile;
 
 /// What a measurement of a scan reads of the photo's settings: the framing the scan is measured in, the balance choice
-/// and border, the channels it is measured in, and what the scan is decoded with.
+/// and border, the channels it is measured in, whether the holder is left out, and what the scan is decoded with.
 #[derive(Clone, Debug, PartialEq)]
 struct ScanInputs {
     orientation: lightcraft_geom::Orientation,
@@ -30,6 +30,8 @@ struct ScanInputs {
     border: f64,
     neutral: bool,
     channels: Channels,
+    /// Whether what the scan shows beside the film is left out.
+    leaves_out_holder: bool,
     /// The imported camera profile the scan is decoded with.
     profile: Option<String>,
     /// Remove Hot Pixels (a raw's decode).
@@ -46,6 +48,7 @@ impl ScanInputs {
             border: d.negative.measure_border,
             neutral: d.negative.measure_neutral,
             channels: Channels::of(d, raw),
+            leaves_out_holder: lightcraft_pipeline::negative::leaves_out_holder(d),
             profile: Some(d.profile.id.clone()).filter(|id| crate::cmd::dcp_profiles::is_dcp_id(id)),
             outliers: d.removes_hot_pixels(),
             infrared: d.infrared && !crate::cmd::dcp_profiles::is_dcp_id(&d.profile.id),

@@ -48,7 +48,7 @@ impl Window {
 
 /// The part of a scan to measure when it shows more than the picture inside `border` of each edge (a fraction, 0 to 0.45).
 /// `cells` are the scan's `w x h` means in linear light, 0 to 1. `None` when nothing beside the picture is found there:
-/// neither the holder, nor a density range over [`FILM_DENSITY`].
+/// neither the holder past the border or with a density range over [`FILM_DENSITY`] inside it, nor sprocket holes.
 pub fn film_window(cells: &[[f32; 3]], w: usize, h: usize, border: f64) -> Option<Window> {
     if w < MIN_CELLS || h < MIN_CELLS || cells.len() != w * h {
         return None;
@@ -64,7 +64,9 @@ pub fn film_window(cells: &[[f32; 3]], w: usize, h: usize, border: f64) -> Optio
         (edge(w)..w - edge(w)).contains(&x) && (edge(h)..h - edge(h)).contains(&y)
     };
     let reaches = opaque.iter().enumerate().any(|(i, &o)| o && inside(i));
-    if !reaches && !past_film(cells.iter().enumerate().filter(|(i, _)| inside(*i)).map(|(_, c)| c[GREEN])) {
+    // (density alone is no sign of a holder: a dense subject has it too)
+    let shown = holder.contains(&true);
+    if !reaches && !(shown && past_film(cells.iter().enumerate().filter(|(i, _)| inside(*i)).map(|(_, c)| c[GREEN]))) {
         return past_holes(cells, w, h, border);
     }
     let free = |i: usize| usize::from(!holder.get(i).copied().unwrap_or(true));
@@ -198,5 +200,14 @@ mod tests {
         };
         assert_eq!(film_window(&with(10..25, 0.33), w, h, 0.08), None);
         assert_eq!(film_window(&with(80..95, 1.0), w, h, 0.08), None);
+    }
+
+    /// A subject denser than film near a side is the picture's white, not a holder.
+    #[test]
+    fn a_dense_subject_near_a_side_is_measured() {
+        let (w, h) = (300, 200);
+        let cell = |x: usize, y: usize| if (33..43).contains(&x) && (50..150).contains(&y) { 0.002 } else { 0.2 + 0.4 * y as f32 / h as f32 };
+        let scan: Vec<[f32; 3]> = (0..w * h).map(|i| [cell(i % w, i / w); 3]).collect();
+        assert_eq!(film_window(&scan, w, h, 0.08), None);
     }
 }
