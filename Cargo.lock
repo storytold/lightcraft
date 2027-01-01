@@ -5914,6 +5914,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "lightcraft-depth"
+version = "0.24.0"
+dependencies = [
+ "candle-core",
+ "candle-nn",
+ "lightcraft-codecs",
+ "lightcraft-fetch",
+ "sha2 0.11.3",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "lightcraft-develop"
 version = "0.24.0"
 dependencies = [

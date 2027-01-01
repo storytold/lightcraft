@@ -90,6 +90,7 @@ lightcraft-immich = { path = "crates/immich" }
 # HEIC/HEIF: the shared decoder (moved from crates/heif; craft-libs#784).
 craft-heif = { git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc77558e2c2caea9664c19b35c31a54456", default-features = false }
 lightcraft-segment = { path = "crates/segment" }
+lightcraft-depth = { path = "crates/depth" }
 lightcraft-geocode = { path = "crates/geocode" }
 lightcraft-slideshow = { path = "crates/slideshow" }
 lightcraft-testkit = { path = "crates/testkit" }
@@ -264,6 +265,9 @@ opt-level = 1
 opt-level = 1
 
 [profile.dev.package.lightcraft-segment]
+opt-level = 1
+
+[profile.dev.package.lightcraft-depth]
 opt-level = 1
 
 [profile.dev.package.lightcraft-mcp]
