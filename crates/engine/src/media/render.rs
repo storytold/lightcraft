@@ -189,7 +189,7 @@ impl RenderJob {
 
     /// Whether the job reads the photo's file with its denoised picture, and shows it. When the source comes back without
     /// that picture (it can go after the job was made), what the job renders isn't what its keys stand for.
-    pub(crate) fn reads_denoised(&self) -> bool {
+    pub fn reads_denoised(&self) -> bool {
         self.settings.denoise_amount() > 0.0 && matches!(self.source, SourceRef::File { denoise: Some(_), .. })
     }
 
@@ -478,28 +478,44 @@ impl RenderJob {
     /// view is: a full-quality, 8-bit, whole-frame SDR render (the cache holds sRGB; a display
     /// profile is applied to it like to any cached picture, [`crate::display::present`]).
     pub fn cached_view(&self) -> Option<Rgba8> {
-        if self.request.quality != Quality::Full
-            || self.request.depth != lightcraft_pipeline::OutputDepth::U8
-            || self.request.window.is_some()
-            || self.settings.hdr.enabled
-            || self.slide.is_some()
-            || self.views_outdated()
-        {
+        if !self.shows_cached_view() {
             return None;
         }
         self.view_reads().find_map(|(cache, key)| {
             let img = cache.get_at(self.cache_generation, key)?;
-            fit_cached(&img, self.request.max_w, self.request.max_h).or_else(|| {
-                // the loupe at rest asks for at least the preview level and shows the render shrunk to
-                // the drawn size (the display fit): a cached view that covers the drawn size is enough,
-                // unless a source edge was asked for explicitly: then the view must reach that edge
-                let (fw, fh) = self.display_fit?;
-                let (w, h) = (img.width, img.height);
-                let s = (fw as f64 / w.max(1) as f64).min(fh as f64 / h.max(1) as f64);
-                let edge_met = self.source_edge.is_none_or(|edge| edge as f64 / w.max(h).max(1) as f64 <= 1.0 + VIEW_REUSE_SLACK);
-                (w > 0 && h > 0 && fw > 0 && fh > 0 && s <= 1.0 + VIEW_REUSE_SLACK && edge_met).then(|| Arc::unwrap_or_clone(img))
-            })
+            fit_cached(&img, self.request.max_w, self.request.max_h)
+                .or_else(|| self.covers_display_fit(img.width, img.height).then(|| Arc::unwrap_or_clone(img)))
         })
+    }
+
+    /// Whether [`Self::cached_view`] has a picture, told from its size: nothing is loaded or shrunk.
+    pub fn has_cached_view(&self) -> bool {
+        self.shows_cached_view()
+            && self.view_reads().any(|(cache, key)| {
+                cache.generation() == self.cache_generation
+                    && cache
+                        .dims(key)
+                        .is_some_and(|(w, h)| cached_scale(w, h, self.request.max_w, self.request.max_h).is_some() || self.covers_display_fit(w, h))
+            })
+    }
+
+    /// Whether the job renders what the view cache holds (see [`Self::cached_view`]).
+    fn shows_cached_view(&self) -> bool {
+        self.request.quality == Quality::Full
+            && self.request.depth == lightcraft_pipeline::OutputDepth::U8
+            && self.request.window.is_none()
+            && !self.settings.hdr.enabled
+            && self.slide.is_none()
+            && !self.views_outdated()
+    }
+
+    /// The loupe at rest asks for at least the preview level and shows the render shrunk to the drawn
+    /// size (the display fit): a cached `w × h` view that covers the drawn size is enough, unless a source
+    /// edge was asked for explicitly: then the view must reach that edge.
+    fn covers_display_fit(&self, w: usize, h: usize) -> bool {
+        let Some((fw, fh)) = self.display_fit else { return false };
+        let edge_met = self.source_edge.is_none_or(|edge| edge as f64 / w.max(h).max(1) as f64 <= 1.0 + VIEW_REUSE_SLACK);
+        cached_scale(w, h, fw, fh).is_some() && edge_met
     }
 
     /// The photo's render (without slide composition).
@@ -896,18 +912,22 @@ impl RenderJob {
 /// enlarging (within [`VIEW_REUSE_SLACK`]): as it is, or shrunk by averaging.
 pub fn fit_cached(img: &Rgba8, max_w: usize, max_h: usize) -> Option<Rgba8> {
     let (w, h) = (img.width, img.height);
-    if w == 0 || h == 0 || max_w == 0 || max_h == 0 {
-        return None;
-    }
-    let s = (max_w as f64 / w as f64).min(max_h as f64 / h as f64);
-    if !s.is_finite() || s > 1.0 + VIEW_REUSE_SLACK {
-        return None;
-    }
+    let s = cached_scale(w, h, max_w, max_h)?;
     let (nw, nh) = (((w as f64 * s).round() as usize).clamp(1, w), ((h as f64 * s).round() as usize).clamp(1, h));
     if nw == w && nh == h {
         return Some(img.clone());
     }
     Some(shrink_rgba(img, nw, nh))
+}
+
+/// The scale that fits a `w × h` picture into `max_w × max_h`, when it needs no enlarging (within
+/// [`VIEW_REUSE_SLACK`]).
+fn cached_scale(w: usize, h: usize, max_w: usize, max_h: usize) -> Option<f64> {
+    if w == 0 || h == 0 || max_w == 0 || max_h == 0 {
+        return None;
+    }
+    let s = (max_w as f64 / w as f64).min(max_h as f64 / h as f64);
+    (s <= 1.0 + VIEW_REUSE_SLACK).then_some(s)
 }
 
 /// `img` shrunk to `nw × nh` (no larger than it), each pixel the average of the ones it covers.

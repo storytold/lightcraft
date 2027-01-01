@@ -110,6 +110,14 @@
   whether a scroll is a swipe, so there it still resizes.
 - On macOS, a swipe that starts right after a turn of the mouse wheel now pans instead of carrying on the wheel's zoom.
 
+### The built-in denoiser works on Fujifilm X-Trans photos
+- Turning on AI Denoise for an X-Trans raw used to say that only Bayer raw files can be denoised. The built-in
+  denoiser (a classical filter, nothing to download) now cleans them too, before the demosaic, so the noise is not spread
+  into a coarse mottle first. The switch, the Amount and exports work as for other raws. The default Amount on first use
+  is 70 on these cameras. An installed model for Bayer sensors is still not used on them: the panel says to choose
+  Built-in. It runs on the processor only for now. In the storytold/lightcraft GitHub repository, see the X-Trans section
+  of [docs/denoise.md](denoise.md#x-trans).
+
 ### Large libraries
 - The catalog takes less space on disk: a photo's record states only what was set (no empty fields, no default develop
   settings). A synthetic test photo with no metadata went from 3.2 kB to 0.2 kB. The saving depends on your photos:
@@ -122,6 +130,10 @@
   infrared edit in an older library) are not saved until the upgrade succeeds. Writing the full form doesn't make
   saving work on a full disk. Some libraries must be upgraded before they open: newer settings their old format can't
   protect, a damaged log, or different stated defaults.
+
+### Square Grid without captions
+- View ▸ Grid Info has None, which hides the text above each photo in Square Grid and gives the photo that room.
+  The menu's check mark also shows None when captions are off in Settings.
 
 ### Rename and Move to Folder keep a photo's metadata with it
 - Renaming or moving a photo to a name where a different XMP sidecar already sat, one that belonged to no photo
@@ -671,6 +683,9 @@
   of the other selected photos, and the photo itself no longer counts as cropped. A few other sizes had the same
   rounding, such as 7728 × 5152 with 3 × 2 (issue #7398).
 
+- On Windows, choosing photos on a camera or phone in the Import Photos dialog says that they have no path there, and
+  that **File ▸ Import from Device** imports them. Nothing happened before (#4155).
+
 ### Hide photos until you restart
 - **Photo ▸ Hide Until Restart** (also in the grid's right-click menu) takes the selected photos out of the grid, the
   filmstrip and the map while you cull, without rejecting, rating or removing them. A collapsed stack goes whole. A
@@ -722,6 +737,21 @@
   export. The profile now gives the same colours everywhere, highlights of an HDR photo included. sRGB exports are
   unchanged (issue #7331).
 
+### Filter the import review
+- The import review can show only some of the files it found: by file type, by colour label and by whether they are
+  **locked** (read-only, the mark a camera's protect button leaves on the card). **Check All**, **Uncheck All** and
+  Shift-click then keep to the files shown; the review says how many checked files are hidden, and **Uncheck Hidden**
+  leaves them out of the import. A file the library already has goes by its photo's label and doesn't count as locked;
+  with **Import as new**, a deleted photo's file goes by its own. `library.importPreview` takes the same `filter`, and
+  `onDeleted` (#7337).
+
+### A background result is not applied after its edit has ended
+
+- **When you or an agent end an edit, background work asked for as part of it no longer lands afterwards.** Read
+  Metadata from File, Reload from Disk, Auto Settings, Auto Fix, converting several negatives, measuring a roll and Find
+  Similar Photos still applied their result when the `interaction` the call named ended while the files were being
+  read. Nothing is applied now, and a message says why (issue #7246).
+
 ### Reading a folder's metadata keeps edits made meanwhile to virtual copies
 - While `folder.readMetadata` reads a folder in the background, an edit of a virtual copy whose photo's file has changed
   no longer disappears when the read ends (issue #7445).
@@ -752,6 +782,27 @@
 - A raw shown from its embedded preview is developed from its raw data once a version of LightCraft can read it. When
   you located such a photo's moved file and its old Smart Preview couldn't be replaced, the photo kept the embedded
   preview without a word. A notice now says so, why, and how to try again (issue #7342).
+
+### See where you are in the photos
+The bottom bar shows which photo of the grid and filmstrip is active, such as 612 / 1807. It follows the sort order and the filter, and is left out when the window is too narrow for it.
+
+### Skin and red clothes no longer turn yellow in snow photos
+- LightCraft learns a raw's starting colour from the JPEG the camera stored in it. A photo of almost only white and blue,
+  such as people in the snow, has too little red to learn from, and its few reds, pinks and faces could come out yellow
+  or green. Such a colour is now refused, and the photo starts from its camera's measured colour where LightCraft has
+  one, or else from the average colour of the cameras it knows (issue #7421).
+
+### The choice of an AI Denoise or face model is saved while another program looks at the file
+- On Windows, choosing or removing an AI Denoise or face model, or turning face recognition on or off, no longer fails at
+  once when a virus scanner or the search indexer has the settings file open for a moment. It is tried again for a short
+  while, as other settings files are (issue #7456).
+
+### Pasted Geometry settings fit the crop with Constrain Crop on
+- Paste, Sync and Paste from Previous now shrink the photo's crop to fit its new warp when Constrain Crop is on, as
+  moving the sliders does. The Crop tool used to show the old crop, blank corners included. Quick Develop and
+  `develop.set` with `ids` do the same (issue #7399).
+- When an Offset moves the photo past the crop's centre, the crop now moves onto the photo. It used to shrink to a
+  sliver that the picture could miss altogether.
 
 ### A person's page no longer offers someone else's faces, nor faces like everybody's
 - A person's More faces left out nobody: a face that looked a little like them was offered even when it looked much more

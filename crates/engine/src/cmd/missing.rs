@@ -333,9 +333,11 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut confirmed = false;
     let mut never_read = false;
+    let mut panorama = None;
     if let Some(info) = probed {
         let photo_held = held.contains_key(&id);
         let info = facts_for(info, ph, photo_held);
+        panorama = info.panorama;
         confirmed = info.content_hash.is_some() && !convert::file_changed(ph, &info);
         let known_type = !info.format.is_empty();
         if known_type && let Some(Op::Relink { format, kind, .. }) = ops.first_mut() {
@@ -406,12 +408,24 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         }
         ops.extend(convert::forget_fuji_recipe_op(ph));
     }
-    // Only a verified match keeps the remembered lens miss for the original and its copies.
-    // Pending database replacements still need a read at the new path.
+    // The photo moved; its old file family did not. Only it can take
+    // the new probe's merge flag. Keep pending replacements on both sides.
     if !confirmed {
-        stale_misses.extend(convert::file_family(&s.catalog, id));
+        let moved = !matches!(&ph.source, Source::File { path } if *path == abs);
+        for member in convert::file_family(&s.catalog, id).into_iter().filter(|&member| member != id) {
+            if !stale_misses.contains(&member)
+                && let Some(sibling) = s.catalog.photo(member)
+                && let Some(checked) = super::lens_refresh::without_lens_miss(&sibling.lens_checked, moved)
+            {
+                ops.push(Op::SetLensChecked { id: member, checked });
+            }
+        }
     }
     ops.extend(convert::clear_lens_misses(&s.catalog, stale_misses));
+    let checked = super::lens_refresh::reloaded_check(&ph.lens_checked, panorama, !confirmed);
+    if checked != ph.lens_checked {
+        ops.push(Op::SetLensChecked { id, checked });
+    }
     let op = match <[Op; 1]>::try_from(ops) {
         Ok([op]) => op,
         Err(ops) => Op::Batch { ops },

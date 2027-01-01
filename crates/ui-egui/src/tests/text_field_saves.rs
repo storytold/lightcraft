@@ -531,7 +531,7 @@ fn a_refused_save_is_given_up_when_the_switch_comes_from_inside_a_pass() {
     let choose = |h: &mut Headless| {
         h.app.run("app.openLibrary", json!({})).unwrap();
         let tx = senders.lock().unwrap().pop().expect("the folder dialog was asked");
-        tx.send(vec![dir.to_string_lossy().into_owned()]).unwrap();
+        tx.send(Ok(vec![dir.to_string_lossy().into_owned()])).unwrap();
         steps(h);
     };
     choose(&mut h);

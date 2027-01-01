@@ -1781,3 +1781,147 @@ fn a_prepared_view_waits_for_the_denoise_index_after_reopening_and_builds_nothin
     drop(s);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A flat grey X-Trans DNG with noise.
+fn xtrans_dng(w: usize, h: usize) -> Vec<u8> {
+    six_by_six_dng(w, h, "X-Trans", 4000)
+}
+
+/// A flat DNG with noise (about ±150) round `level`, black at 256 and white at 16000.
+fn six_by_six_dng(w: usize, h: usize, cfa: &str, level: i32) -> Vec<u8> {
+    let mut state = 7u32;
+    let mut noise = move || {
+        (0..4)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (state >> 24) as i32 - 128
+            })
+            .sum::<i32>()
+    };
+    let data = (0..w * h).map(|_| (level + noise()).min(16000) as u16).collect();
+    synthetic_dng_of(w, h, cfa, data, None, Default::default())
+}
+
+/// An X-Trans photo is denoised by the built-in denoiser through the same switch, cache and Amount as a Bayer one.
+#[test]
+fn an_x_trans_photo_is_denoised_by_the_built_in_denoiser() {
+    let mut x = setup_with("xtrans", false, xtrans_dng(240, 240));
+    let id = photo(&x.s);
+    let spread = |s: &mut Session| {
+        let img = s.render_now(id, 240, 240).unwrap().image;
+        let v: Vec<f64> = img.data.iter().map(|p| f64::from(p[1])).collect();
+        let mean = v.iter().sum::<f64>() / v.len() as f64;
+        (mean, (v.iter().map(|a| (a - mean).powi(2)).sum::<f64>() / v.len() as f64).sqrt())
+    };
+    let plain = spread(&mut x.s);
+    x.s.execute("denoise.toggle", &json!({"id": id.0, "enabled": true})).unwrap();
+    set_amount(&mut x.s, 100.0);
+    let outcome = watch_next_denoise_outcome(&mut x.s);
+    x.s.denoise_pump(crate::denoise::Pace::Full);
+    outcome.recv_timeout(denoise_ready_timeout()).unwrap();
+    let status = x.s.execute("denoise.status", &json!({})).unwrap();
+    assert_eq!(status["running"]["photo"], id.0);
+    assert_eq!(status["device"], json!({"kind": "cpu", "reason": "X-Trans denoising uses the processor"}));
+    pump_until_ready(&mut x.s, 1);
+    assert_eq!(x.s.denoise_photo_state(id), PhotoState::Ready);
+    let idle = x.s.execute("denoise.status", &json!({})).unwrap();
+    assert!(idle["running"].is_null());
+    assert_ne!(idle["device"], status["device"]);
+    let clean = spread(&mut x.s);
+    assert!(clean.1 < 0.5 * plain.1, "less noise: {plain:?} then {clean:?}");
+    assert!((clean.0 - plain.0).abs() < 2.0, "the same brightness: {plain:?} then {clean:?}");
+    let _ = std::fs::remove_dir_all(&x.dir);
+}
+
+/// Compare brightness and return the green spreads for exports made with denoise off and on, before the queue sees the photo.
+fn exported_spreads(tag: &str, dng: Vec<u8>) -> (f64, f64) {
+    let mut x = setup_with(tag, false, dng);
+    let id = photo(&x.s);
+    let o = ExportOptions::from_json(&json!({"format": "png", "bitDepth": 16, "width": 240, "height": 240}));
+    let stats = |s: &mut Session| {
+        let bytes = export_photo(s, id, &o, 1).unwrap().bytes;
+        let picture = lightcraft_codecs::decode(&bytes, lightcraft_codecs::DecodeOptions::fit(240, 240)).unwrap().to_working();
+        let count = picture.data.len() as f64;
+        let means: [f64; 3] = std::array::from_fn(|c| picture.data.iter().map(|p| f64::from(p[c])).sum::<f64>() / count);
+        let spread = (picture.data.iter().map(|p| (f64::from(p[1]) - means[1]).powi(2)).sum::<f64>() / count).sqrt();
+        (means, spread)
+    };
+    let (plain_mean, plain) = stats(&mut x.s);
+    x.s.execute("denoise.toggle", &json!({"id": id.0, "enabled": true})).unwrap();
+    set_amount(&mut x.s, 100.0);
+    let (clean_mean, clean) = stats(&mut x.s);
+    // The GPU may become ready between exports. Allow the same brightness difference as the CPU fallback test.
+    assert!(plain_mean.into_iter().zip(clean_mean).all(|(a, b)| (a - b).abs() < 0.01), "{tag}: brightness {plain_mean:?} then {clean_mean:?}");
+    let _ = std::fs::remove_dir_all(&x.dir);
+    (plain, clean)
+}
+
+/// Not denoised, to within what an export on the GPU and one on the CPU differ by (the GPU may become ready in between).
+fn same_spread(plain: f64, clean: f64) -> bool {
+    (plain - clean).abs() < 0.1 * plain + 1e-4
+}
+
+/// A frame that is bright all over, but not clipped, still has noise to measure; a blown one has none, and is exported
+/// as it is instead of failing.
+#[test]
+fn an_x_trans_photo_that_is_bright_all_over_is_exported() {
+    let (plain, clean) = exported_spreads("xtrans-bright", six_by_six_dng(240, 240, "X-Trans", 14_750));
+    assert!(clean < 0.5 * plain, "less noise: {plain} then {clean}");
+    let (plain, clean) = exported_spreads("xtrans-blown", six_by_six_dng(240, 240, "X-Trans", 17_000));
+    assert!(same_spread(plain, clean), "{plain} then {clean}");
+}
+
+/// Another 6 × 6 layout with X-Trans's 20 greens is not X-Trans: its export comes out without denoise, not as an error.
+#[test]
+fn only_the_x_trans_layout_is_taken_for_x_trans() {
+    let xtrans = lightcraft_raw::Cfa::xtrans();
+    assert!((0..36).all(|i| crate::denoise::is_xtrans(&xtrans.shifted(i % 6, i / 6))));
+    let other = "GGGGGRBGBGBGGRGRGRBGBGBGGRGRGRRGBGBG";
+    let (plain, clean) = exported_spreads("not-xtrans", six_by_six_dng(240, 240, other, 4000));
+    assert!(same_spread(plain, clean), "{plain} then {clean}");
+}
+
+/// The size in the Export dialog agrees with the export about X-Trans photos: one still to be denoised has no size yet
+/// (the noisy picture's would be wrong), and one that is exported without denoise has the plain file's.
+#[test]
+fn a_size_estimate_knows_which_x_trans_photos_are_denoised() {
+    for (tag, level, denoised) in [("xtrans-size", 4000, true), ("xtrans-size-blown", 17_000, false)] {
+        let mut x = setup_with(tag, false, six_by_six_dng(240, 240, "X-Trans", level));
+        let id = photo(&x.s);
+        let o = ExportOptions::default();
+        x.s.execute("denoise.toggle", &json!({"id": id.0, "enabled": true})).unwrap();
+        set_amount(&mut x.s, 100.0);
+        let size =
+            |s: &mut Session| crate::export::prepare_size_estimate(s, &[id], &o).unwrap().run(&Default::default(), |_| ()).map(|e| e.unwrap().bytes);
+        let before = size(&mut x.s);
+        let file = export_photo(&mut x.s, id, &o, 1).unwrap().bytes.len() as u64;
+        if denoised {
+            assert_eq!(before, Err(crate::export::NOT_DENOISED.to_string()));
+        } else {
+            assert_eq!(before, Ok(file));
+        }
+        assert_eq!(size(&mut x.s), Ok(file), "{tag}: after the export");
+        x.s.close_library().unwrap();
+        let _ = std::fs::remove_dir_all(x.dir);
+    }
+}
+
+/// A model for Bayer sensors is never run on, or silently swapped for, an X-Trans photo: the reason says what to choose.
+#[test]
+fn a_bayer_model_on_an_x_trans_photo_says_to_choose_the_built_in_denoiser() {
+    let mut x = setup_with("xtrans-model", true, xtrans_dng(240, 240));
+    let id = photo(&x.s);
+    x.s.execute("denoise.toggle", &json!({"id": id.0, "enabled": true})).unwrap();
+    let deadline = std::time::Instant::now() + denoise_ready_timeout();
+    let why = loop {
+        x.s.execute("denoise.pump", &json!({"pace": "full"})).unwrap();
+        if let PhotoState::Failed { why, unsupported: true } = x.s.denoise_photo_state(id) {
+            break why;
+        }
+        assert!(std::time::Instant::now() < deadline, "never refused");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(why.contains("Built-in"), "{why}");
+    assert_eq!(x.runs.load(Ordering::Relaxed), 0);
+    let _ = std::fs::remove_dir_all(&x.dir);
+}

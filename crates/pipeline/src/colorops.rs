@@ -30,6 +30,7 @@ pub enum ColorInput {
     Point,
     Bw,
     /// The masks' own Point Color: after the photo's colour tools, and the Point Color the masks in the settings hold.
+    /// In colour, like [`sample_grading`].
     MaskPoint,
 }
 
@@ -76,9 +77,10 @@ fn sample_target(
     let color = |input: ColorInput| target == Target::Color(input);
     let mask_point = color(ColorInput::MaskPoint);
     let req = crate::RenderRequest::fit(384, 384);
-    let grading = target == Target::Grading;
+    // Color Grading and a mask's Point Color are picked in colour, whatever the photo's treatment and profile.
+    let in_color = target == Target::Grading || mask_point;
     let mut effective = settings.effective();
-    if grading && (effective.profile.id == "lc.mono" || effective.profile.id.starts_with("lc.bw.")) {
+    if in_color && (effective.profile.id == "lc.mono" || effective.profile.id.starts_with("lc.bw.")) {
         effective.to_mut().profile.id = "lc.color".into();
     }
     let rendition = crate::settings_for(&effective, &req);
@@ -88,7 +90,7 @@ fn sample_target(
     let (w, h) = (plan.w, plan.h);
     let mut resolved = plan.settings;
     // An imported look can set B&W treatment. Build the colour stages with its other edits still applied.
-    if grading && resolved.treatment == Treatment::Bw {
+    if in_color && resolved.treatment == Treatment::Bw {
         resolved.to_mut().treatment = Treatment::Color;
     }
     let mut fp = FinishParams::new(FinishParamsInput {
@@ -436,6 +438,35 @@ mod tests {
             assert_eq!(resolved.treatment, Treatment::Bw);
             assert!(resolved.grading.global.sat > 0.0);
             assert_eq!(sample_grading(&src, &info, &s, pos).unwrap(), adjusted, "{process:?}");
+        }
+    }
+
+    /// A mask's Point Color is picked with the photo's Color Mixer, whether an imported look makes the photo black & white,
+    /// a built-in profile or the treatment does (#7569).
+    #[test]
+    fn a_mask_point_color_pick_keeps_mixer_edits_under_black_and_white_looks() {
+        let src = lightcraft_raster::Rgb32f::filled(32, 32, [0.35, 0.13, 0.03]);
+        let pos = lightcraft_geom::Point::new(0.5, 0.5);
+        let mut info = crate::SourceInfo::default();
+        let mut look = DevelopSettings::default();
+        look.light.exposure = 0.5;
+        for (id, treatment) in [("test:color-look", Treatment::Color), ("test:bw-look", Treatment::Bw)] {
+            look.treatment = treatment;
+            info.profiles.set(id, crate::imported::Registration { look: Some(crate::profiles::Look::new(&look, true)), ..Default::default() });
+        }
+        for process in [Process::V17, Process::V19, Process::V22] {
+            let pick = |profile: &str, treatment: Treatment, sat: f64| {
+                let mut s = DevelopSettings { process: process.version(), treatment, ..Default::default() };
+                s.profile.id = profile.into();
+                s.mixer.orange.sat = sat;
+                sample(&src, &info, &s, pos, ColorInput::MaskPoint).unwrap()
+            };
+            for (color, bw) in [("test:color-look", "test:bw-look"), ("lc.color", "lc.mono")] {
+                let mixed = pick(color, Treatment::Color, -60.0);
+                assert!(mixed[1] < pick(color, Treatment::Color, 0.0)[1], "{process:?}, {color}: the mixer counts");
+                assert_eq!(pick(bw, Treatment::Color, -60.0), mixed, "{process:?}, {bw}");
+                assert_eq!(pick(color, Treatment::Bw, -60.0), mixed, "{process:?}, {color} in black & white");
+            }
         }
     }
 
