@@ -964,9 +964,9 @@ mod issue1771 {
             assert_eq!(h.app.session.active(), Some(PhotoId(2)));
             assert_eq!(h.app.session.selection.ids.len(), 3);
             let mut h = grid(view);
-            h.app.native_shortcuts.insert("Enter".into());
+            h.app.native_menu = true;
             key(&mut h, "Enter", false);
-            assert_eq!(h.app.ui.view, view, "native menu owns Enter");
+            assert_eq!(h.app.ui.view, ViewMode::Detail, "native menu leaves bare Enter to the app");
         }
     }
 

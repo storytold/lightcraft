@@ -357,16 +357,15 @@ pub(crate) fn set_dialog_parent(cc: &eframe::CreationContext<'_>) {
 #[cfg(windows)]
 static WINDOW: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
 
-/// A file dialog owned by the app's window, or a plain one before the window exists. On macOS the
-/// menu bar makes way for the panel's editing keys from here until the dialog has closed
-/// ([`crate::panel_menu`]), so call it on the main thread; the dialog may then run on another.
+/// A file dialog owned by the app's window, or a plain one before the window exists.
+/// The shared macOS responder menu is installed before the system panel enters its modal loop.
 pub(crate) fn file_dialog() -> FileDialog {
     FileDialog {
         dialog: DIALOG_PARENT.get().cloned().unwrap_or_default(),
         #[cfg(windows)]
         own: lightcraft_cameras::open_dialog::OpenDialog { parent: WINDOW.get().copied(), ..Default::default() },
         #[cfg(target_os = "macos")]
-        _menu: crate::panel_menu::enter(),
+        _menu: crate::native_menu::system_panel(),
     }
 }
 
@@ -377,9 +376,9 @@ pub(crate) struct FileDialog {
     /// The same dialog for [`Self::open`].
     #[cfg(windows)]
     own: lightcraft_cameras::open_dialog::OpenDialog,
-    /// Dropped once the dialog has closed.
+    /// Retained until the last native modal dialog closes, including on a worker.
     #[cfg(target_os = "macos")]
-    _menu: Option<crate::panel_menu::PanelOpen>,
+    _menu: Option<craft::window::native_menu::SystemPanelGuard>,
 }
 
 impl FileDialog {

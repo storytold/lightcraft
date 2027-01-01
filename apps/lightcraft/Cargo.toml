@@ -58,7 +58,7 @@ zbus = { workspace = true }
 [target.'cfg(target_os = "macos")'.dependencies]
 craft = { workspace = true, features = ["platform-apple-events"] }
 winit = { version = "0.30", default-features = false }
-muda = { workspace = true }
+craft-menu = { workspace = true }
 objc2 = { workspace = true }
 objc2-app-kit = { workspace = true }
 objc2-foundation = { workspace = true }

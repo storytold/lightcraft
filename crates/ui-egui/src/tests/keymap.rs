@@ -299,7 +299,7 @@ fn opening_numeric_release_keeps_keys_in_the_editor() {
         assert!(h.settle(SETTLE));
         assert!(h.app.fonts_ready);
         assert!(h.app.recording_shortcut.is_none() && h.app.ui.name_edit.is_none());
-        assert!(h.app.native_shortcuts.is_empty() && h.app.synthetic.is_empty() && h.events.is_empty());
+        assert!(h.app.synthetic.is_empty() && h.events.is_empty());
         assert!(!h.view.ctx.egui_wants_keyboard_input());
         assert_eq!(crate::shortcuts::shortcut_of(&h.app.ui.settings.keymap, "photo.increaseRating"), Some("Enter"));
         let active = h.app.session.active().unwrap();
