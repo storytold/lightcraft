@@ -241,7 +241,7 @@ pipeline inside wgpu error scopes, so a driver that cannot compile egui's shader
 incorrect. (0x80070057)" in `egui_pipeline`) is logged and skipped instead of killing the app; no pop-up
 unless that renderer was forced (#1624). The renderer
 that worked is remembered in the settings folder (`window-renderer`); a start that dies before the window is up
-leaves the renderer's name in `window-init.marker` (emptied once the window is up, written again while its first frame is painted), and the next start
+leaves the renderer choice in `window-init.marker` (emptied once the window is up, written again while its first frame is painted), and the next start
 (relaunched automatically, at most 4 times) tries that renderer last. Where the file system supports locks, the
 starting copy holds an
 operating-system lock on the marker until its window is up, so a second copy started on the same settings folder
@@ -297,16 +297,18 @@ library save. A loss before the first frame was presented counts as a failed sta
 tries that renderer last. The watch records the painter handoff state before logging. Until the first
 frame's last pass is built and handed to the painter, a loss on any thread is a failed start. After that,
 one heard on another thread is a loss while running, including while the painter draws the first frame.
-Lost later, it is the GPU loss above.
+A renderer panic that reports loss before the callback uses the UI thread's presentation state.
+On Linux, a failed start with the default wgpu backend set selects Glow for the retry when no
+renderer is forced. Lost later, it is the GPU loss above.
 One rule decides what follows, on every platform (`window_gpu::after_loss`). A quit still in effect ends
 quietly if there are no unsaved changes to report (`quit_intent::QuitIntent`: Quit in either menu,
 `app.quit` on the control channel, Finder, the Dock or a close button; read or not, waiting for an answer in the quit prompt or for
 Trash work, or closing; Cancel takes it back). The closing window runs nothing more, but what it would
-have read is still heard, by one rule from the pass that finds the loss to the exit
-(`App::note_quit_while_closing`): the Quit key as the person bound it, `app.quit` over the control channel
-or the agent link (answered; any other request is answered with an error and not run), the menu bar's queue,
-Finder, and the close button in the pass that finds the loss. After waiting for file work and saving, the
-app closes control intake and checks for queued Quit requests before deciding whether to restart.
+have read is still heard. The closing passes read the Quit key as bound, including keys routed by the
+framework, the menu bar's queue, Finder, and the close button in the pass that finds the loss. Before
+potentially blocking saves or file work, the host switches the control channel and the agent link to
+closing replies. They acknowledge and record `app.quit` and reject other requests without running them.
+This also covers queued requests when a device-loss panic unwinds before the next window pass.
 Unless the person forced the quit, exit stops Move Files to Trash after the file in hand and waits up to
 60 seconds for Trash moves, Undo or Redo. It applies only Trash task results during that wait. A move
 still running at the deadline is detached for the worker to roll back when it can. Unfinished Trash work
@@ -314,15 +316,16 @@ stops automatic recovery and is named in the stop message. If a renderer panic s
 unwinding settles active Trash moves and Trash Undo or Redo before the library save and passes the
 result to the recovery decision.
 Changes left unwritten after Trash settlement and the library's final save (`notices::unsaved_after_close`)
-block automatic recovery. The stop message names them. A panic during that save counts as unsaved.
+block automatic recovery. The stop message names them. A panic during the initial loss save or the
+final save counts as unsaved.
 A loss within two minutes of a GPU-loss restart blocks automatic recovery and shows the stop message.
 The interval ends when the callback or panic hook hears the loss, before logging or cleanup. Launch files,
 held for the library chooser or imported straight away, keep the restart from starting until their import
 has finished, and so do Finder opens once handed to the app. Finder opens not
 handed to the app yet (waiting in Finder's queue, taken by the window, being checked, waiting behind a
 notice, or set aside by a quit that can still be cancelled) are kept in one record the window and `main` share (`finder::FinderRecord`), so every way out gives
-them to the retry once, also after a renderer panic took the window with it. A
-renderer chosen after such a failed start is remembered like any other, even when the memory was short
+them to the retry once, also after a renderer panic took the window with it. On Windows, the
+renderer chosen after such a failed start is remembered even when the memory was short
 only for a moment: `LIGHTCRAFT_GPU_BACKEND=dx12` (or `vulkan`, `gl`) picks one by hand.
 
 **The whole Mac freezes or restarts while photos render (macOS, older AMD cards; issues #5813, #5951).**
@@ -651,7 +654,9 @@ The desktop app creates the window's wgpu device with the adapter's limits and o
 renderer with `lightcraft_gpu::offer_window_device`. When photos, launch files, a render or an explicit
 GPU request first need the GPU, the `gpu::warm_up` thread takes the offer and calls
 `lightcraft_gpu::adopt_window_device`. Rendering and drawing share the device after the kernels
-build under the crash sentinel and the device creation time limit. A slider drag's drafts of the
+build under the crash sentinel and the device creation time limit. The lost callback records loss
+against the offered device. Adoption checks that record before making the device available for
+renders. A separate photo device remains usable if the offer is declined. A slider drag's drafts of the
 views (Detail, Before, the zoomed window, hover, Compare, the second window)
 are then marked `RenderJob::on_screen`: the render ends in an `Rgba8Unorm` texture
 (`lightcraft_gpu::render_display` → `Output::Display`) that egui-wgpu draws as a native texture

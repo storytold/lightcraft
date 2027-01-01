@@ -2,27 +2,6 @@ use super::completion::GestureFacts;
 use super::{ControlResponse, GESTURE_TIMEOUT_MS, GestureFrame, LightcraftApp, MAX_PENDING_GESTURES, PendingGesture, Sender, Value};
 use crate::control;
 
-/// Why a control request was not run while the window closes on a lost GPU device
-/// ([`LightcraftApp::quit_asked_while_closing`]).
-pub(crate) const WINDOW_CLOSING: &str = "not run: the window's GPU device was lost and LightCraft's window is closing";
-
-fn answer_while_closing(requests: impl IntoIterator<Item = control::ControlRequest>) -> bool {
-    let mut quit = false;
-    for req in requests {
-        if !req.take() {
-            continue;
-        }
-        let reply = if control::asks_to_quit(&req) {
-            quit = true;
-            control::success(Value::Null)
-        } else {
-            control::failure(format!("{}: {WINDOW_CLOSING}", req.method))
-        };
-        let _ = req.reply.send(reply);
-    }
-    quit
-}
-
 impl LightcraftApp {
     /// Take the control receiver for this frame, run every queued request whose sender still
     /// wants it, and reply directly or admit its screenshot/gesture to a later completed pass.
@@ -79,25 +58,34 @@ impl LightcraftApp {
 
     /// The window can no longer run anything: its GPU device was lost and it is closing (issue
     /// #6901). Whether the person or an agent asks to quit in this pass, read as the app reads its
-    /// input in [`Self::ui`] and [`Self::drain_control`]: a press of the person's own key for Quit
-    /// LightCraft ([`crate::shortcuts::quit_pressed`]), or Quit sent over the control channel or the
-    /// agent link ([`control::asks_to_quit`]). Nothing else of that input is run. Every request
-    /// taken is answered: a Quit as done (the host obeys it), any other with an error saying why it
-    /// was not run. The host records the answer for what follows the loss.
+    /// input in [`Self::ui`] and [`Self::drain_control`]: the person's own key for Quit LightCraft
+    /// ([`crate::shortcuts::quit_pressed`]) and any queued control request. Closing intake answers
+    /// the remaining control and agent requests while the host saves or waits for file work.
     pub fn quit_asked_while_closing(&mut self, ctx: &egui::Context) -> bool {
         let quit = crate::shortcuts::quit_pressed(self, ctx);
-        answer_while_closing(self.waiting_control(ctx)) || quit
+        let mut quit = quit;
+        for req in self.control_rx.iter().flat_map(|rx| rx.try_iter()) {
+            control::answer_while_closing(req, || quit = true);
+        }
+        quit
     }
 
-    /// After the host has stopped its control transport, answer the requests that arrived during
-    /// exit waits, stop the agent link, and drop both receivers before the restart decision.
-    pub fn finish_control_while_closing(&mut self) -> bool {
-        #[cfg(not(target_arch = "wasm32"))]
-        let quit = answer_while_closing(self.agents.stop_and_drain());
-        #[cfg(target_arch = "wasm32")]
-        let quit = false;
-        let queued = self.control_rx.take();
-        answer_while_closing(queued.iter().flat_map(|rx| rx.try_iter())) || quit
+    /// Answer queued control requests and switch the existing agent link to answering off the
+    /// UI thread while saves or Trash settlement can keep the host from drawing frames.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn begin_control_closing(&mut self, on_quit: impl Fn() + Send + 'static) {
+        for req in self.control_rx.iter().flat_map(|rx| rx.try_iter()) {
+            control::answer_while_closing(req, &on_quit);
+        }
+        self.agents.begin_closing(on_quit);
+    }
+
+    /// Stop the agent link and answer queued requests before the restart decision.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn finish_control_while_closing(&mut self, on_quit: impl Fn()) {
+        for req in self.agents.stop_and_drain().into_iter().chain(self.control_rx.take().iter().flat_map(|rx| rx.try_iter())) {
+            control::answer_while_closing(req, &on_quit);
+        }
     }
 
     /// Settings is closed: control input that reached Settings › AI Agents while it was open no

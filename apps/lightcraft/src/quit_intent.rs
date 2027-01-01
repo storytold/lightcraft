@@ -7,7 +7,7 @@
 //! bar and not read yet, taken from Finder and not handed on yet, and from then on whatever the
 //! window is carrying out ([`lightcraft_ui_egui::LightcraftApp::quitting`]: the quit prompt, the
 //! wait for Trash work, the close), and what was asked for while the window closed on a lost device
-//! (`App::note_quit_while_closing`, the one rule for those passes).
+//! (the closing passes and the control and agent intake, including during panic cleanup).
 
 use std::sync::Arc;
 #[cfg(any(target_os = "macos", test))]

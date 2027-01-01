@@ -111,7 +111,13 @@ pub fn shortcut_of<'a>(keymap: &'a Keymap, id: &str) -> Option<&'a str> {
 pub(crate) fn quit_pressed(app: &LightcraftApp, ctx: &egui::Context) -> bool {
     let Some(sc) = shortcut_of(&app.ui.settings.keymap, "app.quit") else { return false };
     let Some((m, k)) = parse(sc).filter(|_| !app.native_shortcuts.contains(sc)) else { return false };
-    ctx.input(|i| matches(i, m, k))
+    take_alt_digits(ctx);
+    let (held, _) = crate::panels::edit::take_horizontal(ctx);
+    let mut extra = take_shortcut_events(ctx);
+    extra.extend(held);
+    let extra = take_window_edits(ctx, extra);
+    let escape = k == Key::Escape && m == Modifiers::NONE && take_window_escape(ctx);
+    escape || ctx.input(|i| matches_with(i, &extra, m, k))
 }
 
 /// Engine commands that intentionally share a key and are disambiguated by context in [`handle`]:
@@ -554,6 +560,15 @@ fn take_clipboard(ctx: &egui::Context) -> Vec<egui::Event> {
             !edits.contains(command)
         })
         .collect()
+}
+
+/// Recover the raw clipboard and panel shortcut events removed before egui saw the pass.
+fn take_shortcut_events(ctx: &egui::Context) -> Vec<egui::Event> {
+    let mut events = take_clipboard(ctx);
+    if ctx.data_mut(|data| data.remove_temp::<bool>(panel_tab_id())).unwrap_or_default() {
+        events.push(egui::Event::Key { key: Key::Tab, physical_key: Some(Key::Tab), pressed: true, repeat: false, modifiers: Modifiers::SHIFT });
+    }
+    events
 }
 
 fn matches(i: &egui::InputState, m: Modifiers, k: Key) -> bool {
@@ -1039,10 +1054,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
     crate::space_hand::tick(app, ctx);
     // the host's clipboard events of this pass, read now whoever has the keyboard: one a dialog or field had must
     // not fire later
-    let mut clips = take_clipboard(ctx);
-    if ctx.data_mut(|data| data.remove_temp::<bool>(panel_tab_id())).unwrap_or_default() {
-        clips.push(egui::Event::Key { key: Key::Tab, physical_key: Some(Key::Tab), pressed: true, repeat: false, modifiers: Modifiers::SHIFT });
-    }
+    let clips = take_shortcut_events(ctx);
     if !matches!(app.ui.dialog, Some(crate::state::Dialog::Shortcuts)) {
         app.recording_shortcut = None;
     }
@@ -1186,9 +1198,7 @@ fn pressed_commands(
     // the app's own Escape bindings (View ▸ Back and the like) read it there, last in the pass.
     // While a framework popup (a menu, a dropdown) is open the Escape is the popup's: the runtime lends the focused
     // row's unused Escape to the window, so taking it here, before the popup is drawn, would leave the menu open.
-    let popup_owns_escape = craft::ui::runtime::overlay::any_open(ctx, craft::ui::runtime::overlay::OpenFilter::Keys);
-    let window_escape =
-        !popup_owns_escape && craft::ui::runtime::keys::with_window_intents(ctx, false, |w| w.take(craft::ui::runtime::keys::Intent::Cancel));
+    let window_escape = take_window_escape(ctx);
     let popup_open = popup_open(app, ctx);
     // An Escape nothing took also lets go of a focused control that doesn't type, so the arrows go back to
     // the photos (#5656). When the keyboard put the control in charge (Tab), that is all the Escape does and the next
@@ -1203,8 +1213,18 @@ fn pressed_commands(
         ctx.request_repaint();
         escape_spent = crate::panels::scroll_focus::focus_by_keys(ctx);
     }
-    // The same for the clipboard events the runtime routed to the window as edit commands.
-    let mut window_edits: Vec<egui::Event> = clips;
+    let window_edits = take_window_edits(ctx, clips);
+    let scope = KeyScope { box_focus: crate::canvas_keys::box_focus(ctx), side_buttons_ignored: side_buttons_ignored(app, ctx) };
+    ctx.input(|i| pressed_in(app, i, &window_edits, window_escape, popup_open, escape_spent, scope))
+}
+
+fn take_window_escape(ctx: &egui::Context) -> bool {
+    !craft::ui::runtime::overlay::any_open(ctx, craft::ui::runtime::overlay::OpenFilter::Keys)
+        && craft::ui::runtime::keys::with_window_intents(ctx, false, |w| w.take(craft::ui::runtime::keys::Intent::Cancel))
+}
+
+/// Collect clipboard events the runtime routed to the window as edit commands.
+fn take_window_edits(ctx: &egui::Context, mut window_edits: Vec<egui::Event>) -> Vec<egui::Event> {
     craft::ui::runtime::keys::with_window_intents(ctx, false, |w| {
         while let Some(edit) = w.take_edit() {
             match edit {
@@ -1216,8 +1236,7 @@ fn pressed_commands(
         }
         !window_edits.is_empty()
     });
-    let scope = KeyScope { box_focus: crate::canvas_keys::box_focus(ctx), side_buttons_ignored: side_buttons_ignored(app, ctx) };
-    ctx.input(|i| pressed_in(app, i, &window_edits, window_escape, popup_open, escape_spent, scope))
+    window_edits
 }
 
 /// Whether something that closes on Escape is open, or a drag or field focus that Escape ends first: Escape's

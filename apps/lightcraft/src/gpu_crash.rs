@@ -217,6 +217,11 @@ pub(crate) fn catch_window_panic<T>(run: impl FnOnce() -> T) -> (std::thread::Re
     })
 }
 
+/// The renderer is unwinding from a panic that the window's hook recognized as device loss.
+pub(crate) fn window_loss_panicking() -> bool {
+    WINDOW_PANIC.with(|capture| capture.get().1.is_some())
+}
+
 /// Why the window's renderer panicked, when it was on a lost GPU device (issue #1337): wgpu-core
 /// unwraps `Err(Lost)` in `PendingWrites::activate` after a driver reset, before any device-lost
 /// callback runs, so the panic message is the only sign. Issue #5566: on Linux/Vulkan egui-wgpu

@@ -121,6 +121,21 @@ impl ControlRequest {
     }
 }
 
+/// Answer an unread request while the host is closing on device loss. Record Quit before
+/// acknowledging it, so a reply cannot race the host's recovery decision.
+pub fn answer_while_closing(req: ControlRequest, on_quit: impl FnOnce()) {
+    if !req.take() {
+        return;
+    }
+    let reply = if asks_to_quit(&req) {
+        on_quit();
+        success(Value::Null)
+    } else {
+        failure(format!("{}: not run: the window's GPU device was lost and LightCraft's window is closing", req.method))
+    };
+    let _ = req.reply.send(reply);
+}
+
 pub enum Outcome {
     Done(Value),
     /// Answered later, by whoever holds the request's `reply` (a task that is still running).

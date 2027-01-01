@@ -398,13 +398,19 @@ static RETIRED_BYTES: AtomicU64 = AtomicU64::new(0);
 static DEVICE_LOST: AtomicBool = AtomicBool::new(false);
 /// Whether wgpu reported the render device lost.
 pub(crate) fn device_lost() -> bool {
-    DEVICE_LOST.load(Ordering::Relaxed)
+    DEVICE_LOST.load(Ordering::Acquire)
 }
+
+/// Retire a device reported lost, without logging while the adoption record is locked.
+pub(crate) fn retire_lost_device(reason: &str) {
+    DEVICE_LOST.store(true, Ordering::Release);
+    crate::mark_broken(reason);
+}
+
 /// wgpu reported the render device lost (`reason`: wgpu's, as text): stop using the GPU.
 pub(crate) fn device_was_lost(reason: &str, msg: &str) {
-    DEVICE_LOST.store(true, Ordering::Relaxed);
+    retire_lost_device(&format!("device lost ({reason}): {msg}"));
     log::error!("gpu: device lost ({reason}): {msg}");
-    crate::mark_broken(&format!("device lost ({reason}): {msg}"));
 }
 /// Bytes in the free pool.
 static POOLED: AtomicU64 = AtomicU64::new(0);
@@ -620,7 +626,7 @@ impl Gpu {
         // wgpu reports a lost device (driver reset, GPU hang, watchdog) only here — never as an
         // error — so without this callback a lost device went unnoticed. Not on the window's
         // device: a device has one lost callback, and the host owns that one (egui-wgpu and the
-        // window's watch hear it too) and forwards the loss ([`crate::window_device_was_lost`],
+        // window's watch hear it too) and forwards the loss ([`crate::WindowDeviceLoss::record`],
         // issue #6901). Count `Destroyed` as a loss too. wgpu can report it during a poll of an
         // invalid device whose queue has drained. Installing the callback only registers it.
         if !window {
@@ -1059,7 +1065,7 @@ fn capped(mut limits: wgpu::Limits, cap: Option<(u64, u64)>) -> wgpu::Limits {
 /// `device.poll` that never panics: see [`Gpu::poll`]. [`read_texture`] uses it too: its device
 /// (the window's, when adopted) shares the device-lost flag.
 fn poll_device(device: &wgpu::Device, t: wgpu::PollType) -> Result<wgpu::PollStatus, String> {
-    if DEVICE_LOST.load(Ordering::Relaxed) {
+    if device_lost() {
         return Err("the device is lost".into());
     }
     let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1072,8 +1078,7 @@ fn poll_device(device: &wgpu::Device, t: wgpu::PollType) -> Result<wgpu::PollSta
     match polled {
         Ok(r) => r.map_err(|e| e.to_string()),
         Err(_) => {
-            DEVICE_LOST.store(true, Ordering::Relaxed);
-            crate::mark_broken("device lost: Device::poll failed");
+            retire_lost_device("device lost: Device::poll failed");
             Err("the device is lost (Device::poll failed)".into())
         }
     }
@@ -1087,7 +1092,7 @@ pub(crate) fn read_texture(
     width: usize,
     height: usize,
 ) -> Result<lightcraft_raster::Rgba8, String> {
-    if DEVICE_LOST.load(Ordering::Relaxed) {
+    if device_lost() {
         return Err("the device is lost".into());
     }
     if width == 0 || height == 0 {

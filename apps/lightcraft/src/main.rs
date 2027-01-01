@@ -257,9 +257,9 @@ impl lightcraft_ui_egui::render::ScreenTextures for WindowTextures {
 
 /// Offer the window's device for the first photo GPU request, so the loupe can draw renders that
 /// stay on it through [`WindowTextures`].
-fn offer_window_device(rs: &eframe::egui_wgpu::RenderState, ctx: &egui::Context) -> WindowTextures {
+fn offer_window_device(rs: &eframe::egui_wgpu::RenderState, ctx: &egui::Context, loss: lightcraft_engine::gpu::WindowDeviceLoss) -> WindowTextures {
     let ctx = ctx.clone();
-    lightcraft_engine::gpu::offer_window_device(rs.device.clone(), rs.queue.clone(), rs.adapter.get_info(), move || ctx.request_repaint());
+    lightcraft_engine::gpu::offer_window_device(rs.device.clone(), rs.queue.clone(), rs.adapter.get_info(), loss, move || ctx.request_repaint());
     WindowTextures { device: rs.device.clone(), queue: rs.queue.clone(), renderer: rs.renderer.clone() }
 }
 
@@ -276,35 +276,35 @@ impl App {
         match start.watch.check(lightcraft_engine::gpu::window_device_lost()) {
             window_gpu::Check::Run => true,
             window_gpu::Check::Lost => {
+                mark_exit_save_pending(&start.watch);
+                let watch = start.watch.clone();
+                let files = start.files.clone();
+                let renderer = start.renderer;
+                // Accept and answer new control requests before the first potentially blocking save.
+                self.begin_control_closing();
+                let close_button = ctx.input(|i| i.viewport().close_requested());
+                self.note_quit_while_closing(ctx, close_button);
                 log::error!("window: the window's GPU device was lost; closing the window to start again");
                 // lost before the first frame was painted, even before the first pass armed the
                 // marker (a device lost as the window came up): the renderer failed to start
-                if start.watch.closed_on_loss() == Some(true) {
-                    start.files.arm(start.renderer);
+                if watch.closed_on_loss() == Some(true) {
+                    files.arm(renderer);
                 }
                 use lightcraft_ui_egui::i18n::tr;
-                start.watch.text_save(Some(tr("LightCraft stopped before it finished saving text edits").to_string()));
+                watch.text_save(Some(tr("LightCraft stopped before it finished saving text edits").to_string()));
                 let refused = self.0.save_unfinished_edits_on_loss(ctx).err().map(|error| {
                     let message = tr("The following text edits could not be saved.");
                     format!("{message}\n{error}")
                 });
-                start.watch.text_save(refused);
+                watch.text_save(refused);
                 // the close's own save, retried as the close button's is (nobody can answer the
                 // close's question now). Not the verdict: the exit's last close replaces it
                 // (`on_exit`); it stands only when the renderer panics before the exit runs
-                mark_exit_save_pending(&start.watch);
                 let saved = lightcraft_ui_egui::panels::notices::save_for_close(&mut self.0);
                 if let Err(unsaved) = &saved {
                     log::error!("window: closing on a lost GPU device: {}", unsaved.message());
                 }
-                start.watch.last_save(saved.err().map(|u| u.message()));
-                // a quit the window was carrying out (asked, waiting for Trash work, closing) is
-                // still the person's: what follows the loss obeys it
-                start.quit.note_window(self.0.quitting());
-                // and so is one this pass brings, which the app's logic and UI will not run now;
-                // the close button counts in this pass only: the closes after it are the window's own
-                let close_button = ctx.input(|i| i.viewport().close_requested());
-                self.note_quit_while_closing(ctx, close_button);
+                watch.last_save(saved.err().map(|u| u.message()));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 false
             }
@@ -315,15 +315,26 @@ impl App {
         }
     }
 
-    /// The one rule for "did the person ask to quit?" once the window closes on a lost device
-    /// (issue #6901), used by the pass that finds the loss, each closing pass after it and the exit
-    /// (`on_exit`), so no way of asking is left out: what the app will not run now is read here and
-    /// nothing else of it is run. The person's key for Quit, and Quit over the control channel or
-    /// the agent link, are read as the app reads them
-    /// ([`LightcraftApp::quit_asked_while_closing`], which answers every request); the close button
-    /// pressed in the pass that finds the loss (`close_button`); and on macOS the menu bar's queue
-    /// and Finder's, taken now. A quit found counts in [`quit_intent::QuitIntent`] to the end, for
-    /// both ways out. What the window was carrying out already is noted by the caller.
+    fn begin_control_closing(&mut self) {
+        let Some(window) = &self.2 else { return };
+        let Some(start) = &window.start else { return };
+        start.quit.note_window(self.0.quitting());
+        let quit = start.quit.clone();
+        control_server::begin_closing(&window.ctx, quit.clone());
+        self.0.begin_control_closing(move || quit.asked_while_closing());
+    }
+
+    fn finish_control_closing(&mut self) {
+        let Some(window) = &self.2 else { return };
+        let Some(start) = &window.start else { return };
+        control_server::stop_intake(&window.ctx);
+        self.0.finish_control_while_closing(|| start.quit.asked_while_closing());
+    }
+
+    /// Read the Quit binding and host queues in the loss pass, in later closing passes and at
+    /// exit. Only the close button from the loss pass counts. Later viewport closes can be the
+    /// host's own. On macOS the menu bar and Finder still supply Quit. Closing control intake
+    /// records its Quit requests in the same [`quit_intent::QuitIntent`] before replying.
     fn note_quit_while_closing(&mut self, ctx: &egui::Context, close_button: bool) {
         let asked = self.0.quit_asked_while_closing(ctx) || close_button;
         #[cfg(target_os = "macos")]
@@ -476,18 +487,27 @@ fn mark_exit_save_pending(watch: &window_gpu::WindowWatch) {
 
 impl Drop for App {
     fn drop(&mut self) {
-        if !std::thread::panicking() || !self.0.trash_work_needs_exit() {
+        if !std::thread::panicking() {
             return;
         }
         let watch = self.2.as_ref().and_then(|w| w.start.as_ref()).map(|s| s.watch.clone());
         let Some(watch) = watch.as_ref() else { return };
-        // eframe can unwind without calling on_exit. Keep the verdict for main, including
-        // if the cleanup itself panics. The UI's Drop will see the spent wait budget.
-        mark_exit_save_pending(watch);
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.settle_file_work_at_exit(Some(watch));
-            self.close_library_at_exit(Some(watch), true);
-        }));
+        let device_lost = watch.lost().is_some() || gpu_crash::window_loss_panicking();
+        if device_lost {
+            self.begin_control_closing();
+        }
+        if self.0.trash_work_needs_exit() {
+            // Keep the verdict for main, including if cleanup itself panics. The UI's Drop
+            // will see the spent wait budget.
+            mark_exit_save_pending(watch);
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.settle_file_work_at_exit(Some(watch));
+                self.close_library_at_exit(Some(watch), true);
+            }));
+        }
+        if device_lost {
+            self.finish_control_closing();
+        }
     }
 }
 
@@ -563,12 +583,16 @@ impl eframe::App for App {
         if let Some(watch) = &watch {
             mark_exit_save_pending(watch);
         }
+        let loss_exit = watch.as_ref().is_some_and(|watch| watch.lost().is_some());
+        if loss_exit {
+            self.begin_control_closing();
+        }
         if let Some(window) = &self.2 {
             let ctx = window.ctx.clone();
             self.0.drain_ui_completions(&ctx);
             // closing on a lost device: a quit asked for since the last closing pass counts too,
             // before either way out decides (`start_again_after_loss`, `main`)
-            if self.closing_on_loss() {
+            if loss_exit {
                 self.note_quit_while_closing(&ctx, false);
             }
         }
@@ -602,15 +626,8 @@ impl eframe::App for App {
         // Everything is saved and background work has stopped: a controlled quit is a clean exit.
         // (On macOS this must come before the `exit(0)` below, which never returns.)
         self.3.finish();
-        if let Some(window) = &self.2
-            && let Some(start) = &window.start
-            && start.watch.closed_on_loss().is_some()
-        {
-            // A Quit may have arrived while exit was waiting for files or saving the library.
-            control_server::stop_intake(&window.ctx);
-            if self.0.finish_control_while_closing() {
-                start.quit.asked_while_closing();
-            }
+        if loss_exit {
+            self.finish_control_closing();
         }
         // (macOS: before the process ends below; elsewhere `main` does this, issue #6901)
         #[cfg(target_os = "macos")]
@@ -1063,10 +1080,10 @@ fn main() -> eframe::Result {
             Box::new(move |cc| {
                 // Outside Windows, eframe creates the device without our probe. Cover the first
                 // frame and windows the compute renderer never adopts (#2826).
-                if let Some(rs) = &cc.wgpu_render_state {
+                let window_loss = cc.wgpu_render_state.as_ref().map(|rs| {
                     window_gpu::install_error_handler(&rs.device);
-                    window_watch_app.install(rs, cc.egui_ctx.clone());
-                }
+                    window_watch_app.install(rs, cc.egui_ctx.clone())
+                });
                 // the window's renderer is up (eframe calls this after creating it); the marker is
                 // armed again while its first frame is painted (`App::watch_painting`)
                 win_files_app.started(window_renderer);
@@ -1078,7 +1095,8 @@ fn main() -> eframe::Result {
                     .wgpu_render_state
                     .as_ref()
                     .filter(|_| window_device && window_watch_app.lost().is_none() && lightcraft_engine::gpu::enabled())
-                    .map(|rs| offer_window_device(rs, &cc.egui_ctx));
+                    .zip(window_loss)
+                    .map(|(rs, loss)| offer_window_device(rs, &cc.egui_ctx, loss));
                 #[cfg(target_os = "macos")]
                 let (files, launch_notices) = finder.launch(&cc.egui_ctx, files, launch_notices, std::mem::take(retry_paths));
                 // held from here on, before the first pass notes it (`note_for_restart`), and
@@ -1267,7 +1285,7 @@ fn main() -> eframe::Result {
         // memory while it records a frame, and the window then stays blank without a panic), or
         // lost and the renderer panicked before the next pass closed the window. (A window closed
         // by the person as its device was lost is not started again.)
-        let closed_on_loss = if panicked { window_watch.lost() } else { window_watch.closed_on_loss() };
+        let closed_on_loss = if panicked { window_watch.loss_on_panic(window_lost.is_some()) } else { window_watch.closed_on_loss() };
         let stopped = match (stopped, closed_on_loss) {
             (Ok(()), Some(first)) => Err(eframe::Error::AppCreation(window_gpu::lost_window_stop(first).into())),
             (stopped, _) => stopped,

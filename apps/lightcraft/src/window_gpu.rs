@@ -119,7 +119,15 @@ impl Files {
             Self::clear(&f, Some(m));
         }
         let _ = f.unlock();
-        WindowRenderer::parse(&text)
+        let text = text.trim();
+        if text == "wgpu" {
+            // Older markers used the same name for every set of backends.
+            return Some(WindowRenderer::Wgpu(backend::default_window_backends(std::env::consts::OS)));
+        }
+        if let Some(bits) = text.strip_prefix("wgpu:") {
+            return u32::from_str_radix(bits, 16).ok().and_then(Backends::from_bits).filter(|b| !b.is_empty()).map(WindowRenderer::Wgpu);
+        }
+        WindowRenderer::parse(text)
     }
     /// Empty the marker through its locked handle; only if that fails, delete it.
     fn clear(f: &File, path: Option<PathBuf>) {
@@ -155,8 +163,11 @@ impl Files {
         }
         let Some(f) = held.as_mut() else { return };
         // on disk before the driver is touched: a driver fault can take the machine down with it
-        let written =
-            f.set_len(0).and_then(|()| f.rewind()).and_then(|()| f.write_all(format!("{}\n", r.name()).as_bytes())).and_then(|()| f.sync_all());
+        let line = match r {
+            WindowRenderer::Wgpu(b) if r.name() == "wgpu" => format!("wgpu:{:x}\n", b.bits()),
+            _ => format!("{}\n", r.name()),
+        };
+        let written = f.set_len(0).and_then(|()| f.rewind()).and_then(|()| f.write_all(line.as_bytes())).and_then(|()| f.sync_all());
         if let Err(e) = written {
             log::warn!("window: could not write {}: {e}", p.display());
         }
@@ -194,19 +205,22 @@ impl Files {
 pub fn choose(files: &Files, compose_window: bool) -> Chosen {
     let forced =
         backend::forced_window_renderer(std::env::var("LIGHTCRAFT_GPU_BACKEND").ok().as_deref(), std::env::var("WGPU_BACKEND").ok().as_deref());
+    choose_for_platform(files, compose_window, forced, backend::window_backends(), std::env::consts::OS)
+}
+
+fn choose_for_platform(files: &Files, compose_window: bool, forced: Option<WindowRenderer>, default: Backends, os: &str) -> Chosen {
     let failed = files.take_failed();
-    let remembered = if cfg!(windows) { Files::read(files.remembered()) } else { None };
+    let remembered = if os == "windows" { Files::read(files.remembered()) } else { None };
     let compiled = wgpu::Instance::enabled_backend_features();
-    let os = std::env::consts::OS;
     let order = backend::window_renderer_order(forced, remembered, failed, os, compiled, true);
     let mut problems = Vec::new();
-    let chosen = if cfg!(windows) {
+    let chosen = if os == "windows" {
         pick_probed(files, &order, &mut problems, compose_window)
     } else if forced == Some(WindowRenderer::Glow) || (forced.is_none() && failed.is_some_and(|f| f != WindowRenderer::Glow)) {
         // elsewhere eframe's own wgpu set-up stays the default; glow after a failed start
         Some((WindowRenderer::Glow, None))
     } else {
-        Some((WindowRenderer::Wgpu(backend::window_backends()), None))
+        Some((WindowRenderer::Wgpu(default), None))
     };
     let (which, existing) = chosen.unwrap_or((WindowRenderer::Glow, None));
     let notice = user_notice(failed, forced, &problems, which);
@@ -520,18 +534,24 @@ impl WindowWatch {
     /// `Destroyed` for an already lost, idle device, even one handed to egui-wgpu without a
     /// previous callback (the Windows probe). A later loss can also be found by the photo
     /// renderer's poll ([`Self::check`]).
-    pub fn install(&self, rs: &eframe::egui_wgpu::RenderState, ctx: egui::Context) {
+    pub fn install(&self, rs: &eframe::egui_wgpu::RenderState, ctx: egui::Context) -> lightcraft_engine::gpu::WindowDeviceLoss {
         let watch = self.clone();
+        let loss = lightcraft_engine::gpu::WindowDeviceLoss::default();
+        let photo_device_loss = loss.clone();
         rs.set_device_lost_callback(move |reason, message| {
-            watch.record_loss(reason, &message);
-            lightcraft_engine::gpu::window_device_was_lost(&format!("{reason:?}"), &message);
-            ctx.request_repaint();
+            let off_ui_thread = watch.0.ui_thread.get().is_some_and(|t| *t != std::thread::current().id());
+            watch.record_before_report(reason, &message, off_ui_thread, || {
+                photo_device_loss.record(&format!("{reason:?}"), &message);
+                ctx.request_repaint();
+                log::error!("window: the window's GPU device was lost ({reason:?}): {message}");
+            });
         });
         if rs.is_device_lost() {
             self.record_loss(wgpu::DeviceLostReason::Unknown, "lost before the window's watch was set");
         } else if let Err(e) = rs.device.poll(wgpu::PollType::Poll) {
             log::warn!("window: could not poll the window's device: {e}");
         }
+        loss
     }
 
     /// Called once per pass before the app's logic; `renderer_lost`: the photo renderer runs on
@@ -598,6 +618,12 @@ impl WindowWatch {
     /// `true` when no frame had been presented when the loss was heard.
     pub fn lost(&self) -> Option<bool> {
         self.0.lost.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|l| l.first_frame)
+    }
+
+    /// A recognized lost-device panic on the UI thread can precede the callback. Until the
+    /// first presentation is confirmed, that panic is a failed start, even after handoff.
+    pub fn loss_on_panic(&self, reports_loss: bool) -> Option<bool> {
+        self.lost().or_else(|| reports_loss.then(|| !self.0.presented.load(std::sync::atomic::Ordering::Relaxed)))
     }
 
     /// Why the device was lost, when the callback said.
@@ -930,6 +956,50 @@ mod tests {
 
     /// A start that failed for no renderer's fault is not held against the renderer: the next
     /// start reads no failed one, and nothing is remembered.
+    #[test]
+    fn the_linux_default_renderer_marker_selects_glow() {
+        let backends = backend::default_window_backends("linux");
+        let renderer = WindowRenderer::Wgpu(backends);
+        let d = dir("linux-default");
+        let files = Files::new(Some(d.clone()));
+        assert_eq!(choose_for_platform(&files, false, None, backends, "linux").which, renderer);
+        files.arm(renderer);
+        drop(files);
+        let next = Files::new(Some(d.clone()));
+        assert_eq!(next.take_failed(), Some(renderer));
+        next.arm(renderer);
+        drop(next);
+        let retry = Files::new(Some(d.clone()));
+        assert_eq!(choose_for_platform(&retry, false, None, backends, "linux").which, WindowRenderer::Glow);
+        assert_eq!(retry.take_failed(), None);
+        std::fs::write(retry.marker().unwrap(), "wgpu\n").unwrap();
+        assert_eq!(choose_for_platform(&retry, false, None, backends, "linux").which, WindowRenderer::Glow, "legacy marker");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_lost_device_panic_can_classify_the_first_frame_without_a_callback() {
+        let (result, _) = crate::gpu_crash::catch_window_panic(|| panic!("called unwrap on an `Err` value: Lost"));
+        let panic = result.unwrap_err();
+        let reports_loss = crate::gpu_crash::lost_device_panic(panic.as_ref(), false).is_some();
+        assert!(reports_loss);
+        let watch = WindowWatch::default();
+        watch.painting();
+        watch.handoff(false);
+        assert_eq!(watch.loss_on_panic(false), None);
+        assert_eq!(watch.loss_on_panic(reports_loss), Some(true), "the first paint is still in progress");
+        assert_eq!(watch.check(false), Check::Run);
+        assert_eq!(watch.loss_on_panic(reports_loss), Some(false), "a frame has been presented");
+        assert_eq!(watch.lost(), None, "no loss callback ran");
+
+        let watch = WindowWatch::default();
+        watch.painting();
+        watch.handoff(false);
+        let callback = watch.clone();
+        std::thread::spawn(move || callback.record_loss(wgpu::DeviceLostReason::Unknown, "driver reset")).join().unwrap();
+        assert_eq!(watch.loss_on_panic(reports_loss), Some(false), "retain the callback's off-thread classification");
+    }
+
     #[test]
     fn a_disarmed_start_is_not_a_failed_one() {
         let d = dir("disarm-marker");

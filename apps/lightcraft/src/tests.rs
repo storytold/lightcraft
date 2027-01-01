@@ -2264,11 +2264,14 @@ fn a_trash_result_the_exit_cannot_write_keeps_a_lost_window_from_starting_again(
 #[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn a_control_quit_during_the_exit_trash_wait_keeps_a_lost_window_from_starting_again() {
+    use crate::control_server::tests::SocketClient;
     use lightcraft_ui_egui::ControlRequest;
     use serde_json::json;
     const T: std::time::Duration = std::time::Duration::from_secs(30);
     let dir = std::env::temp_dir().join(format!("lightcraft-exit-trash-quit-{}", std::process::id()));
-    let HeldTrash { mut app, watch, go, .. } = lost_window_with_held_trash(&dir, lightcraft_catalog::MemStore::new());
+    let HeldTrash { mut app, watch, go, .. } = window_with_held_trash(&dir, lightcraft_catalog::MemStore::new());
+    watch.record_loss(eframe::wgpu::DeviceLostReason::Unknown, "driver reset");
+    assert_eq!(watch.check(false), window_gpu::Check::Lost);
     let window = app.2.as_ref().unwrap();
     let ctx = window.ctx.clone();
     let quit = window.start.as_ref().unwrap().quit.clone();
@@ -2278,21 +2281,27 @@ fn a_control_quit_during_the_exit_trash_wait_keeps_a_lost_window_from_starting_a
 
     let (first, initial_drain) = ControlRequest::new("ui.inspect", json!({}));
     assert!(control_server::enqueue(&ctx, &tx, first));
-    let reply = std::thread::scope(|scope| {
+    std::thread::scope(|scope| {
         let sender_ctx = ctx.clone();
         let worker = scope.spawn(move || {
-            // The first drain must already have taken its batch, and the fake Trash still holds the file.
+            // Exit has taken the first request and cannot finish while this worker holds the file.
             assert_eq!(initial_drain.recv_timeout(T).unwrap()["ok"], false);
-            let (request, reply) = ControlRequest::new("app.quit", json!({}));
-            assert!(control_server::enqueue(&sender_ctx, &tx, request));
+            let mut client = SocketClient::new_in_context(tx, sender_ctx, T);
+            client.send(1, "app.quit", json!({}));
+            // Keep the file held until the real transport replies. An unanswered request would
+            // reach the socket's no-frames timeout rather than succeeding after exit settled.
+            assert_eq!(client.replies.recv_timeout(T).unwrap(), json!({"id": 1, "ok": true, "result": null}));
+            client.send(2, "ui.inspect", json!({}));
+            let reply = client.replies.recv_timeout(T).unwrap();
+            assert_eq!(reply["id"], 2);
+            assert_eq!(reply["ok"], false);
+            assert!(reply["error"].as_str().unwrap().contains("window is closing"));
             go.send(()).unwrap();
-            reply
         });
         eframe::App::on_exit(&mut app, None);
-        worker.join().unwrap()
+        worker.join().unwrap();
     });
 
-    assert_eq!(reply.try_recv().unwrap()["ok"], true, "the Quit arriving during exit is answered");
     assert_eq!(watch.unsaved(), None, "the finished Trash move was saved");
     let after =
         window_gpu::after_loss(window_gpu::Loss { first_frame: watch.closed_on_loss() == Some(true), quit: quit.asked(), ..Default::default() });
@@ -2474,6 +2483,73 @@ fn an_exit_that_stops_while_saving_keeps_a_lost_window_from_starting_again() {
     assert!(watch.unsaved().is_some(), "a save that did not finish counts as unsaved");
     let after = window_gpu::after_loss(window_gpu::Loss { quit: false, unsaved: watch.unsaved().is_some(), ..Default::default() });
     assert!(!after.restart, "no copy opens the library without the change");
+}
+
+#[cfg(not(target_os = "macos"))]
+mod loss_startup_and_requests {
+    use super::*;
+    use lightcraft_ui_egui::ControlRequest;
+    use serde_json::json;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn a_panic_during_the_first_loss_save_keeps_recovery_from_starting() {
+        let store = Unplugged::default();
+        let watch = window_gpu::WindowWatch::default();
+        let mut app = app_over(&store, Some(&watch));
+        let ctx = app.2.as_ref().unwrap().ctx.clone();
+        store.fail.store(true, Ordering::SeqCst);
+        let _ = app.0.session.execute("album.create", &json!({"name": "Pending"}));
+        assert!(app.0.session.unsaved().is_some());
+        store.panic.store(true, Ordering::SeqCst);
+        watch.record_loss(eframe::wgpu::DeviceLostReason::Unknown, "driver reset");
+        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| app.watch_window(&ctx)));
+        store.panic.store(false, Ordering::SeqCst);
+        assert!(stopped.is_err());
+        let unsaved = watch.unsaved().expect("the first save was incomplete");
+        assert!(unsaved.contains("saving the library"), "{unsaved}");
+        for first_frame in [false, true] {
+            let after = window_gpu::after_loss(window_gpu::Loss { first_frame, unsaved: true, ..Default::default() });
+            assert!(!after.restart && !after.next_renderer);
+        }
+    }
+
+    #[test]
+    fn an_unread_control_quit_survives_a_painter_panic_without_a_callback() {
+        for abandon in [false, true] {
+            let watch = window_gpu::WindowWatch::default();
+            let mut app = app_over(&Unplugged::default(), Some(&watch));
+            let window = app.2.as_ref().unwrap();
+            let ctx = window.ctx.clone();
+            let quit = window.start.as_ref().unwrap().quit.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let inner = std::mem::replace(&mut app.0, LightcraftApp::new(Session::new(), Services::default()));
+            app.0 = inner.with_control(rx);
+            let (request, reply) = ControlRequest::new("app.quit", json!({}));
+            if abandon {
+                assert!(ControlRequest::abandon(&request.state));
+            }
+            let (other, other_reply) = ControlRequest::new("ui.inspect", json!({}));
+            let (result, heard) = gpu_crash::catch_window_panic(move || {
+                let _app = app;
+                assert!(control_server::enqueue(&ctx, &tx, request));
+                assert!(control_server::enqueue(&ctx, &tx, other));
+                panic!("the device is lost");
+            });
+            assert!(result.is_err() && heard.is_some());
+            assert_eq!(watch.lost(), None);
+            assert_eq!(quit.asked(), !abandon);
+            if abandon {
+                assert!(reply.try_recv().is_err());
+            } else {
+                assert_eq!(reply.try_recv().unwrap()["ok"], true);
+            }
+            assert_eq!(other_reply.try_recv().unwrap()["ok"], false);
+            let after = window_gpu::after_loss(window_gpu::Loss { first_frame: true, quit: quit.asked(), ..Default::default() });
+            assert_eq!(after.quiet, !abandon);
+            assert_eq!(after.next_renderer, abandon);
+        }
+    }
 }
 
 /// #6901: an ordinary quit (a watched window, no lost device) waits for the catalog log no more

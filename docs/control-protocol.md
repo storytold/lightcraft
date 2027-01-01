@@ -9,7 +9,7 @@
 ← {"id": 2, "ok": false, "error": "unknown command `nope`"}
 ```
 
-Requests are answered on the UI thread between frames (timeout 60 s). A request is given up
+While the window is running, requests are answered on the UI thread between frames (timeout 60 s). A request is given up
 if the app has not started it and draws no frame for 5 s. Synthetic pointer input is fed one event
 per frame; the same 5 s limit is a delivery stall, restarted whenever the app consumes a batch, so a
 many-step drag on a slow frame is not cut off while an app that stops drawing still fails. The reply is then `{"ok": false, "error": "the app drew no frame for 5 s, …"}`,
@@ -18,6 +18,10 @@ Wayland when the window is on a hidden workspace or minimized: the compositor se
 callbacks, so the app's loop is paused. Keep the window on screen while you drive it, or use
 headless snapshots or `lightcraft-cli mcp` without `--connect`. A request that has already started
 (a long command blocks frames) still gets the full 60 s.
+
+When the window closes on GPU device loss, the control channel and the agent link can answer while
+saves or Trash settlement hold up exit. A pending `app.quit` is acknowledged and vetoes automatic
+recovery. Other pending requests get a closing error. Requests already abandoned stay abandoned.
 
 Connections close after five minutes without incoming bytes while the server is waiting for
 input, including in the middle of an unfinished request line. This allows pauses between
