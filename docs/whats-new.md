@@ -44,7 +44,7 @@
 
 ### Exported photos keep their color label
 - A photo exported with its metadata now carries its color label as well as its stars, so other apps and a later import
-  show both. Before, the label was left out (#7714). AVIF files still carry neither.
+  show both. Before, the label was left out (#7714). AVIF files still carry only the stars.
 
 ### Your own fonts in the browser version
 - A site that hosts LightCraft can add fonts for album names, keywords and other interface text, for example Vazirmatn
