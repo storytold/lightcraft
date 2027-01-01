@@ -6,14 +6,16 @@
 //! 3. Probe the rest — dimensions, metadata, and the **content hash** of the bytes — in parallel
 //!    on native targets.
 //! 4. Skip **duplicates by content** (same bytes already in the library, or twice in this batch).
+//!    If a Copy or Move batch cannot find a matching photo at commit, report the file for retry.
 //!    A duplicate (by path or content) of a photo in Recently Deleted is restored instead, with
 //!    its edits, unless the import says otherwise ([`OnDeleted`]).
 //! 5. *Add* in place, or *Copy* or *Move* into the chosen layout, including sources in nested
 //!    folders under the destination or library. Photos promoted from Local keep their existing
-//!    folder and name. Transfers keep files already at their target after verifying their content
-//!    and choose names that are free on disk and in the catalog. Move also keeps originals used by
-//!    other catalog photos. A moved original and its XMP sidecars are removed only after the
-//!    new record is committed and saved (see [`crate::import_move`] for the safety rules).
+//!    folder and name. Transfers verify files already at their target during preparation and
+//!    check their file stamp again at commit. New names must be free on disk and in the catalog.
+//!    Move keeps originals used by other catalog photos. A moved original and its XMP sidecars
+//!    are removed only after the new record is committed and saved (see [`crate::import_move`]
+//!    for the safety rules). On the desktop, a worker checks catalog links again after saving.
 //! 6. Apply each photo's XMP sidecar (or a raw/DNG file's embedded XMP): the sidecar wins for
 //!    metadata and develop settings are restored (see [`crate::sidecar`]). Its capture time fills
 //!    in when the file has none (read before step 5, so it also files and names the copy).

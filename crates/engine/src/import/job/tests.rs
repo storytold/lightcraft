@@ -127,7 +127,7 @@ fn queued_in_place_originals_reserve_their_names_and_are_rechecked_at_commit() {
             ..Default::default()
         };
         let size = std::fs::metadata(&original).unwrap().len() as usize;
-        std::fs::remove_file(&original).unwrap();
+        std::fs::rename(&original, dir.join("displaced-original.dng")).unwrap();
         job.run_plan(&mut plan, &mut prepared, &cancel);
         assert!(!original.exists(), "the queued path stayed reserved");
         assert_eq!(std::fs::read(dir.join("a-1.dng")).unwrap(), bytes);
@@ -139,6 +139,56 @@ fn queued_in_place_originals_reserve_their_names_and_are_rechecked_at_commit() {
         assert_eq!(report.imported.len(), 1, "{report:?}");
         assert_eq!(report.failed.len(), 1, "{report:?}");
         assert_eq!(report.failed[0].0, original.to_string_lossy());
+    }
+}
+
+#[test]
+fn transfer_duplicate_is_retryable_if_its_in_place_owner_disappears() {
+    use super::{ImportJob, ImportMode, ImportOptions, commit_prepared};
+    use std::sync::atomic::AtomicBool;
+
+    for mode in [ImportMode::Copy, ImportMode::Move] {
+        for split in [false, true] {
+            let dir = crate::tests::TestDir::new("missing-transfer-owner");
+            let destination = dir.join("destination");
+            let owner = destination.join("a.dng");
+            let twin = dir.join("b.dng");
+            let bytes = crate::tests_xmp::synthetic_dng_with(None, Default::default());
+            std::fs::create_dir_all(&destination).unwrap();
+            for path in [&owner, &twin] {
+                std::fs::write(path, &bytes).unwrap();
+            }
+            let mut s = Session::new().with_fs();
+            let opts = ImportOptions {
+                mode,
+                destination: Some(destination.to_string_lossy().into()),
+                organize: crate::import::Organize::Flat,
+                ..Default::default()
+            };
+            let mut job = ImportJob::new(&mut s, opts.clone()).unwrap();
+            let cancel = AtomicBool::new(false);
+            let mut paths = vec![owner.to_string_lossy().into_owned()];
+            let arrival = twin.to_string_lossy().into_owned();
+            if !split {
+                paths.push(arrival.clone());
+            }
+            let prepared = job.prepare_files(paths, &cancel);
+            std::fs::rename(&owner, dir.join("displaced-owner.dng")).unwrap();
+            let result = commit_prepared(&mut s, &opts, job.now(), prepared).unwrap();
+            assert!(result.imported.is_empty() && result.duplicates.is_empty(), "{result:?}");
+            let result = if split {
+                assert_eq!(result.failed.len(), 1, "{result:?}");
+                let prepared = job.prepare_files(vec![arrival.clone()], &cancel);
+                commit_prepared(&mut s, &opts, job.now(), prepared).unwrap()
+            } else {
+                result
+            };
+            assert!(result.duplicates.is_empty(), "{result:?}");
+            assert!(result.failed.iter().any(|(path, why)| *path == arrival && why.contains("try again")), "{result:?}");
+            assert_eq!(std::fs::read(&twin).unwrap(), bytes);
+            let retried = crate::import::import_with(&mut s, &[arrival], &opts).unwrap();
+            assert_eq!(retried.imported.len(), 1, "{retried:?}");
+        }
     }
 }
 

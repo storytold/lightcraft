@@ -9,7 +9,8 @@ const BATCH: usize = 8;
 /// A running import (see the module docs). The file-system work — expanding folders, probing,
 /// reading sidecars, copying or placing files — runs on a worker thread
 /// ([`lightcraft_engine::import::ImportJob`]); each batch it readies is added to the catalog on the
-/// UI thread between frames, so a slow drive never stalls the window.
+/// UI thread between frames. A Move checks catalog links again on a worker after the batch is saved,
+/// before the engine finishes removing its sources.
 #[derive(Debug, Default)]
 pub struct ImportTask {
     /// Files and folders to import (handed to the worker when the task starts).
@@ -294,7 +295,9 @@ impl ImportRun {
             #[cfg(not(target_arch = "wasm32"))]
             Runner::Thread(rx) => {
                 let mut out = Vec::new();
-                while out.len() < 4 {
+                // A Move batch finishes checking its sources before the next batch is committed.
+                let limit = if self.opts.mode == lightcraft_engine::import::ImportMode::Move { 1 } else { 4 };
+                while out.len() < limit {
                     match rx.try_recv() {
                         Ok(p) => out.push(p),
                         Err(std::sync::mpsc::TryRecvError::Empty) => return Some(out),
@@ -450,6 +453,11 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
             Ok(run) => {
                 let label = if task.browse { "Reading folder" } else { "Importing" };
                 task.guard = Some(app.session.activity.start("import", label, lightcraft_engine::activity::Cancel::Flag(run.cancel.clone())));
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let ctx = ctx.clone();
+                    task.cleanup.defer_move_surveys(run.cancel.clone(), move || ctx.request_repaint());
+                }
                 task.run = Some(run);
             }
             Err(e) => {
@@ -464,6 +472,18 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
         }
     }
     ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let Some(report) = task.cleanup.poll_move_survey(&mut app.session) else {
+            app.import = Some(task);
+            return;
+        };
+        task.moved += report.moved.len();
+        task.kept += report.kept.len();
+        for kept in report.kept {
+            log::warn!("import: kept {}: {}", kept.path, kept.reason);
+        }
+    }
     let Some(run) = task.run.as_mut() else { return };
     let batches = run.next_batches();
     let finished = batches.is_none();

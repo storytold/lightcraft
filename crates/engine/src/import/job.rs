@@ -111,6 +111,7 @@ pub(super) struct TransferCatalog {
     pub(super) revision: u64,
     pub(super) paths: std::sync::Arc<CatalogPaths>,
     pub(super) links: Option<LinkFolders>,
+    pub(super) in_place_checks: HashMap<String, RestoreCheck>,
 }
 
 /// A relink must not claim another photo's file, even under a different name. Resolve
@@ -276,6 +277,21 @@ impl RestoreCheck {
     /// Reuse a definite worker verdict while it still describes this source.
     pub(super) fn content_matches(&self, path: &str, hash: &str, stamp: RestoreStamp) -> Option<bool> {
         self.content_matches.filter(|_| self.path == path && self.hash == hash && self.stamp == Some(stamp))
+    }
+
+    pub(super) fn in_place_matches(&self, path: &str, hash: &str) -> bool {
+        let Some(stamp) = restore_stamp(path) else { return false };
+        #[cfg(not(windows))]
+        {
+            self.content_matches(path, hash, stamp) == Some(true)
+        }
+        #[cfg(windows)]
+        {
+            self.content_matches(path, hash, stamp) == Some(true)
+                && self._read_guard.as_deref().and_then(lightcraft_catalog::safe_file::open_file_id).is_none_or(|id| {
+                    crate::read_file::open_regular(path).is_ok_and(|file| lightcraft_catalog::safe_file::open_file_id(&file) == Some(id))
+                })
+        }
     }
 }
 
@@ -766,6 +782,26 @@ fn check_file(path: String, hash: String) -> RestoreCheck {
         #[cfg(windows)]
         _read_guard: read_guard.map(std::sync::Arc::new),
     }
+}
+
+#[cfg(not(windows))]
+fn check_in_place_file(path: String, hash: String) -> RestoreCheck {
+    check_file(path, hash)
+}
+
+#[cfg(windows)]
+fn check_in_place_file(path: String, hash: String) -> RestoreCheck {
+    use std::os::windows::fs::OpenOptionsExt;
+    // Deny writes until commit. With a stable identity we can allow a file to be moved or
+    // replaced and recognize that the path no longer reaches the verified handle.
+    let guard = std::fs::OpenOptions::new().read(true).share_mode(1 | 4).open(&path).ok();
+    if guard.as_ref().and_then(lightcraft_catalog::safe_file::open_file_id).is_none() {
+        drop(guard);
+        return check_file(path, hash);
+    }
+    let stamp = guard.as_ref().and_then(|file| file.metadata().ok()).and_then(RestoreStamp::from_metadata);
+    let content_matches = guard.as_ref().zip(stamp).map(|(file, stamp)| verified_bytes(file, stamp, &hash));
+    RestoreCheck { path, hash, stamp, content_matches, legacy_dng: None, is_dng: false, _read_guard: guard.map(std::sync::Arc::new) }
 }
 
 /// Decode for a key derived from an earlier probe only while the file still matches.
@@ -1286,6 +1322,7 @@ impl ImportJob {
                     revision: *revision,
                     paths: self.catalog_paths.clone(),
                     links: self.links.clone(),
+                    in_place_checks: HashMap::new(),
                 }));
             }
         }
@@ -1495,8 +1532,8 @@ impl ImportJob {
                     // into the same folder ends up with: that one goes first
                     let as_named = name.as_deref().unwrap_or(if own.is_empty() { "photo" } else { own.as_str() });
                     if let Some(reason) = self.stays(&path, &dir, as_named, &links) {
-                        if mode == ImportMode::Move {
-                            plan.slots.push(Slot::Item(PreparedItem::Kept(Kept { path: path.clone(), reason })));
+                        if !self.plan_in_place(&mut plan, &mut out, &path, info.content_hash.as_deref(), reason, cancel) {
+                            break 'files;
                         }
                         break 'transfer path.clone();
                     }
@@ -1558,6 +1595,43 @@ impl ImportJob {
         self.verify_promotion_owners(&mut out, cancel);
         self.prepare_restore_checks(&mut out, cancel);
         out
+    }
+
+    fn plan_in_place(
+        &self,
+        plan: &mut Plan,
+        out: &mut Prepared,
+        path: &str,
+        hash: Option<&str>,
+        reason: String,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> bool {
+        if !Self::verify_in_place(out, path, hash, cancel) {
+            return false;
+        }
+        if self.mode == ImportMode::Move {
+            plan.slots.push(Slot::Item(PreparedItem::Kept(Kept { path: path.to_owned(), reason })));
+        }
+        true
+    }
+
+    /// Verify originals left at their own path, including watched arrivals that needed no copy.
+    /// Commit checks the file stamp again and keeps the Windows read guard alive until then.
+    /// A cancelled read leaves the file unprepared. A failed read is refused during commit.
+    fn verify_in_place(out: &mut Prepared, path: &str, hash: Option<&str>, cancel: &std::sync::atomic::AtomicBool) -> bool {
+        let (Some(hash), Some(snapshot)) = (hash, out.transfer_catalog.as_mut()) else { return true };
+        let (source, expected) = (path.to_owned(), hash.to_owned());
+        match cancellable_restore(cancel, move || check_in_place_file(source, expected)) {
+            Ok(check) => {
+                snapshot.in_place_checks.insert(path.to_owned(), check);
+            }
+            Err(RestoreError::Cancelled) => {
+                out.cut_short = true;
+                return false;
+            }
+            Err(RestoreError::Failed(reason)) => log::warn!("import {path}: {reason}"),
+        }
+        true
     }
 
     fn release_input_aliases(&mut self, out: &Prepared) {
@@ -1763,6 +1837,10 @@ impl ImportJob {
                 },
             };
             if let PreparedItem::Ready(r) = &item {
+                if transferred && r.path == r.stored && !Self::verify_in_place(out, &r.path, r.info.content_hash.as_deref(), cancel) {
+                    r.undo_disk();
+                    continue;
+                }
                 for h in r.info.content_hash.iter().chain(&r.input_hash) {
                     self.by_hash.entry(h.clone()).or_insert(None);
                 }

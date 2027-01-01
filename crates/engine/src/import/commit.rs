@@ -365,15 +365,77 @@ struct RedundantCopy {
     owner_hash: Option<String>,
 }
 
-/// Redundant files from committed batches. The desktop collects these until
-/// the last batch, then runs the readback and removal on a worker.
+/// File cleanup for committed imports. The desktop waits for each Move survey before
+/// its next batch and checks redundant copies on a worker after the last batch.
 #[derive(Debug, Default)]
 pub struct ImportCleanup {
     copies: Vec<RedundantCopy>,
     checks: HashMap<PhotoId, RestoreCheck>,
+    #[cfg(not(target_arch = "wasm32"))]
+    move_worker: Option<MoveSurveyWorker>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pending_moves: std::collections::VecDeque<PendingMoveSurvey>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+struct MoveSurveyWorker {
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    wake: std::sync::Arc<dyn Fn() + Send + Sync>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::fmt::Debug for MoveSurveyWorker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MoveSurveyWorker").field("cancel", &self.cancel).finish_non_exhaustive()
+    }
 }
 
 impl ImportCleanup {
+    /// Desktop imports survey links on a worker after saving each Move batch.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn defer_move_surveys(&mut self, cancel: std::sync::Arc<std::sync::atomic::AtomicBool>, wake: impl Fn() + Send + Sync + 'static) {
+        self.move_worker = Some(MoveSurveyWorker { cancel, wake: std::sync::Arc::new(wake) });
+    }
+
+    /// Finish the batch after its fresh link survey. `None` means the worker is still reading.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn poll_move_survey(&mut self, s: &mut Session) -> Option<ImportReport> {
+        use lightcraft_catalog::Aspects;
+        use std::sync::atomic::Ordering::Relaxed;
+        use std::sync::mpsc::TryRecvError;
+
+        let mut report = ImportReport::default();
+        let Some(pending) = self.pending_moves.front() else { return Some(report) };
+        let cancelled = self.move_worker.as_ref().is_some_and(|worker| worker.cancel.load(Relaxed));
+        let same_library = std::sync::Arc::ptr_eq(&pending.library, &s.library_identity);
+        let result = if cancelled || !same_library {
+            None
+        } else {
+            match pending.result.try_recv() {
+                Ok(targets) => targets,
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => None,
+            }
+        };
+        let pending = self.pending_moves.pop_front()?;
+        let unchanged =
+            same_library && s.catalog.photos_changed_since(pending.revision, Aspects::FILE.with(Aspects::PRESENCE)).is_some_and(|ids| ids.is_empty());
+        if let Some((targets, changes)) = result.filter(|_| unchanged) {
+            remove_move_sources(s, pending.batch, &mut report, targets, changes);
+        } else {
+            let reason = if cancelled {
+                "the import was cancelled"
+            } else if !unchanged {
+                "the library changed while its originals were checked"
+            } else {
+                "the library originals could not be checked"
+            };
+            pending.batch.keep_sources(s, &mut report, reason, same_library);
+        }
+        Some(report)
+    }
+
     /// Snapshot the catalog decision without touching the file system.
     pub fn job(self, s: &mut Session) -> Option<impl FnOnce() -> Vec<(String, String)> + Send + use<>> {
         if self.copies.is_empty() {
@@ -809,9 +871,9 @@ fn restore_by_origin(s: &Session, ready: ReadyFile, id: PhotoId, cleanup: &mut V
     PreparedItem::Duplicate { path: ready.path, existing: Some(id), reason: "content", hash: Some(raw), restore: RestoreTarget::Keep, file: None }
 }
 
-fn existing_hashes(s: &Session) -> HashMap<String, PhotoId> {
+fn existing_hashes(s: &Session, on_deleted: OnDeleted) -> HashMap<String, PhotoId> {
     let mut index = HashMap::new();
-    for photo in s.catalog.photos().filter(|p| !p.local) {
+    for photo in s.catalog.photos().filter(|p| !(p.local || p.deleted && on_deleted == OnDeleted::Fresh)) {
         if let Some(hash) = &photo.content_hash {
             index.entry(hash.clone()).or_insert(photo.id);
         }
@@ -961,7 +1023,9 @@ fn check_transfer_destinations(s: &Session, prepared: &mut Prepared) -> crate::R
     for item in &mut prepared.items {
         let PreparedItem::Ready(r) = item else { continue };
         let reason = if r.path == r.stored {
-            if has_verified_content(&r.path, r.info.content_hash.as_deref(), None) {
+            if let (Some(hash), Some(check)) = (r.info.content_hash.as_deref(), snapshot.in_place_checks.get(&r.path))
+                && check.in_place_matches(&r.path, hash)
+            {
                 continue;
             }
             failed_in_place.insert(r.path.clone());
@@ -978,7 +1042,8 @@ fn check_transfer_destinations(s: &Session, prepared: &mut Prepared) -> crate::R
 }
 
 /// Like [`commit_prepared`], leaving duplicate verification and removal to
-/// [`ImportCleanup::job`] after the last batch.
+/// [`ImportCleanup::job`] after the last batch. Desktop callers that defer Move surveys
+/// finish them through `ImportCleanup::poll_move_survey` before committing the next batch.
 pub fn commit_batch(
     s: &mut Session,
     opts: &ImportOptions,
@@ -1010,7 +1075,7 @@ pub fn commit_batch(
     let mut purge: Vec<PhotoId> = Vec::new();
     let mut purged: std::collections::HashSet<PhotoId> = Default::default();
     let mut existing_by_hash = None;
-    let finished = opts.watch.as_ref().map(|batch| batch.stage(s, &prepared.items)).unwrap_or_default();
+    let mut finished = opts.watch.as_ref().map(|batch| batch.stage(s, &prepared.items)).unwrap_or_default();
     let mut held_paths = prepared.held_paths;
     if let Some(paths) = &mut held_paths {
         paths.include_changes(s);
@@ -1032,15 +1097,26 @@ pub fn commit_batch(
             }
             PreparedItem::UnverifiedDngPath { id, path, hash } => unverified_dng_paths.push((id, path, hash)),
             PreparedItem::Duplicate { path, existing, reason, hash, restore, file } => {
-                let existing = existing.or_else(|| {
-                    let h = hash.as_ref()?;
-                    batch.owners.get(h).copied().or_else(|| {
-                        let index = existing_by_hash.get_or_insert_with(|| existing_hashes(s));
-                        index.get(h).copied()
-                    })
-                });
-                if existing.is_none() && reason == "content" && opts.convert_dng {
-                    report.failed.push((path, "the matching conversion was not imported".into()));
+                let transferred_content = reason == "content" && prepared.transfer_catalog.is_some();
+                let on_deleted = if transferred_content { opts.on_deleted } else { OnDeleted::Restore };
+                let existing = existing
+                    .filter(|id| !transferred_content || s.catalog.photo(*id).is_some_and(|p| !p.deleted || on_deleted != OnDeleted::Fresh))
+                    .or_else(|| {
+                        let h = hash.as_ref()?;
+                        batch.owners.get(h).copied().or_else(|| {
+                            let index = existing_by_hash.get_or_insert_with(|| existing_hashes(s, on_deleted));
+                            index.get(h).copied()
+                        })
+                    });
+                if existing.is_none() && reason == "content" && (opts.convert_dng || transferred_content) {
+                    // The owner may have failed in this batch or an earlier batch of the job.
+                    finished.retain(|finished| finished != &path);
+                    let why = if opts.convert_dng {
+                        "the matching conversion was not imported"
+                    } else {
+                        "try again because the matching photo was not imported"
+                    };
+                    report.failed.push((path, why.into()));
                     continue;
                 }
                 let trashed = existing.filter(|id| s.catalog.photo(*id).is_some_and(|p| p.deleted));
@@ -1207,7 +1283,8 @@ pub fn commit_batch(
     // A failed catalog commit must not mark the source as complete.
     s.complete_watched_copies(finished);
     if !placed.is_empty() {
-        finish_moves(s, placed, log0, &mut report, prepared.transfer_catalog.as_deref(), &trash_path);
+        let batch = MoveBatch { placed, snapshot: prepared.transfer_catalog, trash_paths: trash_path, auto: Vec::new() };
+        finish_moves(s, batch, log0, &mut report, cleanup);
     }
     Ok(report)
 }
@@ -1327,41 +1404,111 @@ fn note_no_backup_in_place(s: &Session, opts: &ImportOptions, id: PhotoId, repor
     }
 }
 
-/// Move, after the commit: save the library, then remove each source whose destination is
-/// still intact. Nothing is removed when the library can't be saved: saved is on disk, not just
-/// handed to the catalog log's thread, which looks at the folder only when it writes (issue #3240),
-/// so the log is flushed first.
-fn finish_moves(
-    s: &mut Session,
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+struct PendingMoveSurvey {
+    library: std::sync::Arc<()>,
+    revision: u64,
+    batch: MoveBatch,
+    result: std::sync::mpsc::Receiver<Option<(LinkTargets, LinkTargets)>>,
+}
+
+#[derive(Debug)]
+struct MoveBatch {
     placed: Vec<(crate::import_move::Placed, Option<Result<PathBuf, String>>)>,
-    log0: usize,
-    report: &mut ImportReport,
-    snapshot: Option<&TransferCatalog>,
-    trash_paths: &HashMap<String, Vec<PhotoId>>,
-) {
-    // (saving here clears the pending ops, so the sidecars `execute` would auto-write are written here)
-    let auto: Vec<Op> = if s.xmp.auto_write { s.pending_log.get(log0..).map(<[Op]>::to_vec).unwrap_or_default() } else { Vec::new() };
+    snapshot: Option<Box<TransferCatalog>>,
+    trash_paths: HashMap<String, Vec<PhotoId>>,
+    auto: Vec<Op>,
+}
+
+/// Save the catalog before any source can be removed. The link survey must read after this save,
+/// since a previous listing can miss a new or retargeted link to a source.
+fn finish_moves(s: &mut Session, mut batch: MoveBatch, log0: usize, report: &mut ImportReport, cleanup: &mut ImportCleanup) {
+    // Saving clears the pending ops that `execute` would auto-write.
+    if s.xmp.auto_write {
+        batch.auto = s.pending_log.get(log0..).map(<[Op]>::to_vec).unwrap_or_default();
+    }
     let before = s.pending_log.len();
     if let Err(e) = s.persist().and_then(|()| s.flush_log()) {
-        for (p, _) in placed {
+        for (p, _) in batch.placed {
             let reason = format!("the library could not be saved ({e}): the original stays; the photo uses the copy at {}", p.dst.display());
             report.kept.push(Kept { path: p.src.to_string_lossy().to_string(), reason });
         }
         return;
     }
-    // Refresh the worker's survey after saving, and include originals added or relinked meanwhile.
-    let mut targets = LinkTargets::default();
+    if s.pending_log.len() >= before {
+        batch.auto.clear();
+    }
+    let (changed, links) = batch.snapshot.as_mut().map_or_else(
+        || (CatalogPaths::default(), None),
+        |snapshot| {
+            snapshot.in_place_checks.clear();
+            (changed_originals(s, snapshot.revision), snapshot.links.clone())
+        },
+    );
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(worker) = cleanup.move_worker.clone() {
+        let (send, result) = std::sync::mpsc::channel();
+        let work = move || {
+            if send.send(survey_move_targets(links, changed, &worker.cancel)).is_ok() {
+                (worker.wake)();
+            }
+        };
+        if let Err(e) = std::thread::Builder::new().name("lc-move-links".into()).spawn(work) {
+            batch.keep_sources(s, report, &format!("could not start the library originals check ({e})"), true);
+        } else {
+            cleanup.pending_moves.push_back(PendingMoveSurvey { library: s.library_identity.clone(), revision: s.catalog.revision, batch, result });
+        }
+        return;
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = cleanup;
+    if let Some((targets, changes)) = survey_move_targets(links, changed, &std::sync::atomic::AtomicBool::new(false)) {
+        remove_move_sources(s, batch, report, targets, changes);
+    } else {
+        batch.keep_sources(s, report, "the library originals could not be checked", true);
+    }
+}
+
+fn survey_move_targets(
+    links: Option<super::paths::LinkFolders>,
+    changed: CatalogPaths,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Option<(LinkTargets, LinkTargets)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let targets = match links {
+        Some(folders) => folders.survey(cancel)?,
+        None => LinkTargets::default(),
+    };
     let mut changes = LinkTargets::default();
-    if let Some(snapshot) = snapshot {
-        targets = snapshot.links.as_ref().and_then(|folders| folders.survey(&std::sync::atomic::AtomicBool::new(false))).unwrap_or_default();
-        for path in changed_originals(s, snapshot.revision).paths() {
-            changes.add(path);
+    for path in changed.paths() {
+        if cancel.load(Relaxed) {
+            return None;
+        }
+        changes.add(path);
+    }
+    (!cancel.load(Relaxed)).then_some((targets, changes))
+}
+
+impl MoveBatch {
+    fn keep_sources(self, s: &mut Session, report: &mut ImportReport, why: &str, write_sidecars: bool) {
+        let reason = format!("{why}. The original stays.");
+        for (p, _) in self.placed {
+            report.kept.push(Kept { path: p.src.to_string_lossy().to_string(), reason: reason.clone() });
+        }
+        if write_sidecars && !self.auto.is_empty() && s.xmp.auto_write {
+            s.auto_write_sidecars(&self.auto);
         }
     }
+}
+
+fn remove_move_sources(s: &mut Session, batch: MoveBatch, report: &mut ImportReport, targets: LinkTargets, changes: LinkTargets) {
+    let MoveBatch { placed, snapshot, trash_paths, auto } = batch;
     for (p, backup) in placed {
         let from = p.src.to_string_lossy().to_string();
         let fresh = trash_paths.get(&from).is_some_and(|ids| ids.iter().all(|id| s.catalog.photo(*id).is_none()));
         let catalog_keep = snapshot
+            .as_deref()
             .filter(|snapshot| snapshot.paths.names_source(&p.src, fresh))
             .map(|_| "a library photo already uses this file")
             .or_else(|| targets.keep_reason(&p.src, fresh))
@@ -1395,7 +1542,7 @@ fn finish_moves(
             }
         }
     }
-    if s.pending_log.len() < before && !auto.is_empty() {
+    if !auto.is_empty() && s.xmp.auto_write {
         s.auto_write_sidecars(&auto);
     }
 }

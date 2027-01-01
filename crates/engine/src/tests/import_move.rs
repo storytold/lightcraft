@@ -646,7 +646,8 @@ fn a_move_leaves_the_target_of_a_library_photos_link() {
     }
 
     fn a_move_checks_a_new_link_even_if_its_directory_time_was_restored() {
-        use crate::import::{ImportJob, ImportMode, ImportOptions, Organize, commit_prepared};
+        use crate::import::{ImportCleanup, ImportJob, ImportMode, ImportOptions, Organize, commit_batch};
+        use std::sync::{Arc, atomic::AtomicBool};
         let base = temp_dir("catalog-link-restored-time");
         let dest = base.join("out");
         let source = dest.join("inbox/real.png");
@@ -663,7 +664,7 @@ fn a_move_leaves_the_target_of_a_library_photos_link() {
             ..Default::default()
         };
         let mut job = ImportJob::new(&mut s, opts).unwrap();
-        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let cancel = Arc::new(AtomicBool::new(false));
         let prepared = job.prepare(&[source.to_string_lossy().into()], &cancel);
         assert!(dest.join("real.png").is_file());
         let time = folder.metadata().unwrap().modified().unwrap();
@@ -671,8 +672,13 @@ fn a_move_leaves_the_target_of_a_library_photos_link() {
         std::os::unix::fs::symlink(&source, &alias).unwrap();
         std::fs::File::open(&folder).unwrap().set_modified(time).unwrap();
         assert_eq!(folder.metadata().unwrap().modified().unwrap(), time);
-        let report = commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
-        assert_eq!(report.imported.len(), 1, "{report:?}");
+        let mut cleanup = ImportCleanup::default();
+        cleanup.defer_move_surveys(cancel, || {});
+        let committed = commit_batch(&mut s, &job.opts, job.now(), prepared, &mut cleanup).unwrap();
+        assert_eq!(committed.imported.len(), 1, "{committed:?}");
+        assert!(committed.moved.is_empty() && committed.kept.is_empty(), "{committed:?}");
+        assert!(source.is_file());
+        let report = poll_move_completion(&mut s, &mut cleanup);
         assert!(report.moved.is_empty(), "{report:?}");
         assert!(report.kept.iter().any(|kept| kept.reason.contains("library photo")), "{report:?}");
         assert!(alias.is_file());
@@ -723,6 +729,65 @@ fn a_move_leaves_the_target_of_a_library_photos_link() {
             assert_eq!(photo_paths(&s), [dest.join("a-1.png").to_string_lossy().to_string()]);
             let _ = std::fs::remove_dir_all(base);
         }
+    }
+}
+
+fn poll_move_completion(s: &mut Session, cleanup: &mut crate::import::ImportCleanup) -> crate::import::ImportReport {
+    let start = std::time::Instant::now();
+    loop {
+        if let Some(report) = cleanup.poll_move_survey(s) {
+            return report;
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "the Move survey did not return");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn a_move_survey_only_removes_sources_for_a_current_batch() {
+    use crate::import::{ImportCleanup, ImportJob, ImportMode, ImportOptions, Organize, commit_batch};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    for action in ["finish", "undo", "cancel", "switch"] {
+        let base = temp_dir(&format!("move-survey-{action}"));
+        let source = base.join("card/a.png");
+        let dest = base.join("out");
+        write_png(&source, 1);
+        let mut s = session();
+        let opts = ImportOptions {
+            mode: ImportMode::Move,
+            destination: Some(dest.to_string_lossy().into()),
+            organize: Organize::Flat,
+            ..Default::default()
+        };
+        let mut job = ImportJob::new(&mut s, opts).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let prepared = job.prepare(&[source.to_string_lossy().into()], &cancel);
+        let mut cleanup = ImportCleanup::default();
+        cleanup.defer_move_surveys(cancel.clone(), || {});
+        let report = commit_batch(&mut s, &job.opts, job.now(), prepared, &mut cleanup).unwrap();
+        assert_eq!(report.imported.len(), 1, "{report:?}");
+        assert!(source.is_file());
+        match action {
+            "undo" => {
+                s.execute("edit.undo", &json!({})).unwrap();
+            }
+            "cancel" => cancel.store(true, Ordering::Relaxed),
+            "switch" => s = session(),
+            _ => {}
+        }
+        let result = poll_move_completion(&mut s, &mut cleanup);
+        if action == "finish" {
+            assert_eq!(result.moved.len(), 1, "{result:?}");
+            assert!(result.kept.is_empty() && !source.exists(), "{result:?}");
+        } else {
+            assert_eq!(result.kept.len(), 1, "{result:?}");
+            assert!(result.moved.is_empty() && source.is_file(), "{result:?}");
+        }
+        let _ = std::fs::remove_dir_all(base);
     }
 }
 
