@@ -446,6 +446,25 @@ fn a_model_removal_that_fails_can_be_tried_again() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+#[test]
+fn removing_a_linked_model_folder_leaves_what_it_points_to() {
+    let d = temp("linked");
+    let mut s = session(&d);
+    let r = s.execute("faces.models.install", &json!({"path": model_file(&d, "Mine.onnx", 64), "acknowledged": true})).unwrap();
+    let id = r["installed"]["id"].as_str().unwrap().to_string();
+    let (home, shared) = (d.join("models").join(&id), d.join("shared"));
+    std::fs::rename(&home, &shared).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&shared, &home).unwrap();
+    // (a junction: a symbolic link needs a privilege)
+    #[cfg(windows)]
+    assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&home).arg(&shared).output().unwrap().status.success());
+    s.execute("faces.models.remove", &json!({"id": id})).unwrap();
+    assert!(std::fs::symlink_metadata(&home).is_err(), "the link is gone");
+    assert!(shared.join("model.onnx").exists() && shared.join("face-model.json").exists());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn failed_replacement_keeps_the_installed_model_and_records() {
