@@ -539,6 +539,34 @@ fn update_existing_in_a_drag_lists_the_settings_from_before_it() {
     assert_eq!(state(&s), updated, "Redo brings the import's settings and History back");
 }
 
+/// An import that leaves the library's own edits alone also leaves a drag alone: it goes on, and taking it back brings
+/// back the settings from before it, not the value it had when the import came.
+#[test]
+fn an_import_that_keeps_the_edits_does_not_commit_a_drag() {
+    let mut s = crate::Session::new();
+    let first = apply(&mut s, sample(), false).unwrap();
+    let id = PhotoId(first["mapping"]["1"].as_u64().unwrap());
+    let exposure = |s: &mut crate::Session, ev| {
+        let mut d = (*s.develop_of(id).unwrap()).clone();
+        d.light.exposure = ev;
+        s.set_develop(id, d, "Exposure").unwrap();
+        s.develop_of(id).unwrap()
+    };
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    let own = exposure(&mut s, -2.0);
+    let edited = s.catalog.photo(id).unwrap().edited.clone();
+    assert!(edited.is_some());
+
+    s.begin_interaction("Exposure").unwrap();
+    let preview = exposure(&mut s, -1.0);
+    let report = apply(&mut s, sample(), false).unwrap();
+    assert_eq!(report["mapping"]["1"], id.0, "the import reached the photo");
+    assert_eq!(s.develop_of(id).unwrap(), preview, "the drag goes on");
+    s.cancel_interaction().unwrap();
+    let photo = s.catalog.photo(id).unwrap();
+    assert_eq!((&photo.develop, &photo.edited), (&own, &edited));
+}
+
 /// The look `updateExisting` gives an untouched photo already in the library keeps the photo's own
 /// rendering process, and its new virtual copy takes its master's: going back to a file import's
 /// look is not a move to a newer process (review of #5062).
