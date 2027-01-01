@@ -237,10 +237,19 @@ impl Catalog {
             .filter(|p| !p.deleted && !index.contains_key(&p.id))
             .filter_map(|p| Some((iso_seconds(p.captured.as_deref()?)?, p.file_name.as_str(), p.id)))
             .collect();
-        // a burst within one second stays in file name order (the first file is the stack's cover)
+        // a burst within one second goes in file name order (the first file is the stack's cover) ...
         timed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| cmp_name(a.1, b.1)).then(a.2.cmp(&b.2)));
         // equal ids are the same photo, so same time and name: adjacent after the sort
         timed.dedup_by_key(|(_, _, id)| *id);
+        // ... unless the camera told the fraction of the second for each: the names start over after DSC_9999
+        let fraction = |id: PhotoId| -> Option<&str> {
+            crate::bursts::wall_clock(self.photos.get(&id)?.captured.as_deref()?)?.get(20..).filter(|f| !f.is_empty())
+        };
+        for second in timed.chunk_by_mut(|a, b| a.0 == b.0) {
+            if second.iter().all(|x| fraction(x.2).is_some()) {
+                second.sort_by_key(|x| fraction(x.2));
+            }
+        }
         let mut groups: Vec<Vec<PhotoId>> = Vec::new();
         let mut last: Option<i64> = None;
         for (t, _, id) in timed {
@@ -563,6 +572,28 @@ mod tests {
         let groups = c.auto_stack_groups(&[by_name[2], by_name[0], by_name[1]], 1.0);
         assert_eq!(groups, vec![by_name.clone()]);
         assert_eq!(groups[0][0], by_name[0], "the first file is the stack's cover");
+    }
+
+    /// A camera's file names start over after 9999, also in the middle of a burst.
+    #[test]
+    fn auto_stack_follows_the_fractions_of_a_second_when_every_photo_has_one() {
+        let stacked = |fractions: [&str; 4]| {
+            let mut c = Catalog::new();
+            let mut ids = Vec::new();
+            for (name, fraction) in ["DSC_9998.NEF", "DSC_9999.NEF", "DSC_0001.NEF", "DSC_0002.NEF"].into_iter().zip(fractions) {
+                let id = c.alloc_photo_id();
+                let mut p = Photo::new(id, Source::Demo { scene: 1 }, name, "NEF", 60, 40, "2026-01-01T00:00:00");
+                p.captured = Some(format!("2026-04-01T10:00:00{fraction}"));
+                c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+                ids.push(id);
+            }
+            (c.auto_stack_groups(&ids, 1.0), ids)
+        };
+        let (groups, ids) = stacked([".10", ".21", ".32", ".43"]);
+        assert_eq!(groups, vec![ids], "in capture order, the first shot on top");
+        // one without a fraction can't be placed among the others: the names decide, as before
+        let (groups, ids) = stacked([".10", ".21", "", ".43"]);
+        assert_eq!(groups, vec![vec![ids[2], ids[3], ids[0], ids[1]]]);
     }
 
     #[test]

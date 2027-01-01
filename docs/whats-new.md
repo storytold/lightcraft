@@ -136,6 +136,10 @@
   saving work on a full disk. Some libraries must be upgraded before they open: newer settings their old format can't
   protect, a damaged log, or different stated defaults.
 
+### Auto-Stack keeps a burst in order when the file numbers start over
+- A burst that ran from DSC_9999 on to DSC_0001 within one second was stacked with DSC_0001 first. When the camera
+  recorded the fraction of the second for every shot, they are now stacked in the order they were taken.
+
 ### Square Grid without captions
 - View ▸ Grid Info has None, which hides the text above each photo in Square Grid and gives the photo that room.
   The menu's check mark also shows None when captions are off in Settings.
