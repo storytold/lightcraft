@@ -63,13 +63,14 @@ pub(crate) fn write_dng_with(
     file_bytes: Option<&crate::merge::ByteReader>,
     path: &str,
     expected: Option<&str>,
+    reserved: &dyn Fn(&Path) -> bool,
 ) -> std::result::Result<WrittenDng, CopyDngError> {
     let (bytes, hash) = raw_input(file_bytes, path).map_err(CopyDngError::Conversion)?;
     if expected.is_some_and(|h| h != hash) {
         return Err(CopyDngError::Changed);
     }
     let (dng, _) = encode_verified_dng(bytes, path, String::new()).map_err(CopyDngError::Conversion)?;
-    write_verified_dng(path, &dng).map_err(CopyDngError::Conversion)
+    write_verified_dng(path, &dng, reserved).map_err(CopyDngError::Conversion)
 }
 
 type WrittenDng = (String, crate::media::ProbeInfo, std::fs::File);
@@ -91,12 +92,13 @@ fn write_or_find_dng_for(
         return Ok(((existing, info, file), true, input_hash, image));
     }
     drop(decoded);
-    write_verified_dng(path, &dng).map(|written| (written, false, input_hash, image))
+    write_verified_dng(path, &dng, &|_| false).map(|written| (written, false, input_hash, image))
 }
 
-fn write_verified_dng(path: &str, dng: &[u8]) -> std::result::Result<WrittenDng, String> {
+fn write_verified_dng(path: &str, dng: &[u8], reserved: &dyn Fn(&Path) -> bool) -> std::result::Result<WrittenDng, String> {
     let info = crate::files::probe_bytes("converted.dng", dng)?;
-    let (out, file) = lightcraft_catalog::safe_file::write_new_unique_open(&mut dng_names(path), dng)
+    let mut candidates = dng_names(path).take(100_000).filter(|path| !reserved(path));
+    let (out, file) = lightcraft_catalog::safe_file::write_new_unique_open(&mut candidates, dng)
         .map_err(|e| format!("{path}: could not write its DNG ({e}); the raw is kept"))?;
     Ok((out.to_string_lossy().to_string(), info, file))
 }

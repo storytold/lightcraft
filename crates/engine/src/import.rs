@@ -8,10 +8,11 @@
 //! 4. Skip **duplicates by content** (same bytes already in the library, or twice in this batch).
 //!    A duplicate (by path or content) of a photo in Recently Deleted is restored instead, with
 //!    its edits, unless the import says otherwise ([`OnDeleted`]).
-//! 5. *Add* in place (the photo points at the original file), *copy* into the library's
-//!    `Originals/YYYY/YYYY-MM-DD/` folder (names made unique) and point at the copy, or *move*
-//!    there: placed like a copy (with its XMP sidecars), and the original removed only once its
-//!    catalog record is committed and saved (see [`crate::import_move`] for the safety rules).
+//! 5. *Add* in place, or *Copy* or *Move* into the chosen layout, including sources in nested
+//!    folders under the destination or library. Transfers keep files already at their target and
+//!    choose names that are free on disk and in the catalog. Move also keeps originals used by
+//!    other catalog photos. A moved original and its XMP sidecars are removed only after the
+//!    new record is committed and saved (see [`crate::import_move`] for the safety rules).
 //! 6. Apply each photo's XMP sidecar (or a raw/DNG file's embedded XMP): the sidecar wins for
 //!    metadata and develop settings are restored (see [`crate::sidecar`]). Its capture time fills
 //!    in when the file has none (read before step 5, so it also files and names the copy).
@@ -42,6 +43,7 @@ mod files;
 mod job;
 mod naming;
 mod negative_read;
+mod paths;
 mod reads;
 mod scan;
 mod types;

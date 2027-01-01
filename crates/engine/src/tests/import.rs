@@ -2223,6 +2223,32 @@ fn auto_import_refuses_an_arrival_in_place_through_a_link_out_of_originals() {
     assert!(watch.join("arrival.png").is_file());
     s.close_library().unwrap();
     let _ = std::fs::remove_dir_all(root);
+
+    auto_import_numbers_a_destination_link_to_the_arrival();
+
+    fn auto_import_numbers_a_destination_link_to_the_arrival() {
+        let root = temp_dir("auto-target-link");
+        let (lib, watch) = (root.join("Library"), root.join("Watch"));
+        let source = watch.join("arrival.png");
+        let out = lib.join("Originals");
+        write_png(&source, 3);
+        let bytes = std::fs::read(&source).unwrap();
+        let mut s = Session::new().with_fs();
+        s.open_library(&lib, false).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        std::os::unix::fs::symlink(&source, out.join("arrival.png")).unwrap();
+        s.execute("library.autoImport", &json!({"folder":watch,"copy":true,"organize":"flat"})).unwrap();
+        s.execute("library.autoImportScan", &json!({})).unwrap();
+        let report = s.execute("library.autoImportScan", &json!({})).unwrap();
+        assert_eq!(ids(&report, "imported"), 1, "{report}");
+        let photo = s.catalog.photos().next().unwrap();
+        let lightcraft_catalog::Source::File { path } = &photo.source else { panic!("expected a copy") };
+        assert_eq!(Path::new(path), out.join("arrival-1.png"));
+        std::fs::remove_file(source).unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+        s.close_library().unwrap();
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
 
 #[test]
@@ -6646,7 +6672,7 @@ fn copy_as_dng_compares_a_replaced_browsed_file_using_its_fresh_hash() {
         let raw = dir.join("source.orf");
         let sensor = crate::files::tests::sensor_orf();
         std::fs::write(&raw, &sensor).unwrap();
-        let (encoded, _, _) = crate::cmd::convert::write_dng_with(None, &raw.to_string_lossy(), None).unwrap();
+        let (encoded, _, _) = crate::cmd::convert::write_dng_with(None, &raw.to_string_lossy(), None, &|_| false).unwrap();
         let dng = std::fs::read(encoded).unwrap();
         let mut changed = lightcraft_raw::decode(&sensor).unwrap();
         crate::camera_preview::with_starting_colour(&mut changed, &sensor);
@@ -6697,7 +6723,7 @@ fn copy_as_dng_with_local_match(promote: bool) {
     let dir = super::TestDir::new(&format!("copy-dng-local-output-{promote}"));
     let input = dir.join("sensor.nef");
     std::fs::write(&input, crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
-    let (generated, _, _) = crate::cmd::convert::write_dng_with(None, &input.to_string_lossy(), None).unwrap();
+    let (generated, _, _) = crate::cmd::convert::write_dng_with(None, &input.to_string_lossy(), None, &|_| false).unwrap();
     let browsed = dir.join("browsed.dng");
     std::fs::rename(generated, &browsed).unwrap();
     let expected = std::fs::read(&browsed).unwrap();
@@ -6925,13 +6951,14 @@ fn assert_raw_duplicates(s: &mut Session, paths: &[String], opts: &crate::import
 }
 
 fn assert_copy_as_dng_restores(s: &mut Session, id: PhotoId, paths: &[String], opts: &crate::import::ImportOptions, bytes: &[u8]) {
+    use crate::import::{ImportJob, commit_prepared};
     use lightcraft_catalog::{MediaKind, Source};
     let dir = Path::new(&paths[0]).parent().unwrap();
     let destination = Path::new(opts.destination.as_deref().unwrap());
     let input = std::fs::read(&paths[0]).unwrap();
     let inventory = || copy_dng_output_names(destination);
-    // Recreate the same destination (also through a directory alias), then a differently named
-    // DNG. None may be deleted as disposable or relinked to the input raw with stale DNG facts.
+    // Restore from the same and differently named inputs, including an old destination named
+    // through a directory alias. The restored DNG must survive with its own file facts.
     for (i, path) in [&paths[0], &paths[0], &paths[1]].into_iter().enumerate() {
         #[cfg(unix)]
         if i == 1 {
@@ -6980,7 +7007,7 @@ fn assert_copy_as_dng_restores(s: &mut Session, id: PhotoId, paths: &[String], o
         assert_eq!(inventory(), [Path::new(restored_path).file_name().unwrap()], "a pending Restore keeps only its live replacement");
         assert_eq!(std::fs::read(&padded_path).unwrap(), padded);
     }
-    // Another transfer may fill the missing name with different pixels before commit.
+    // Imports reserve the missing name, but an outside writer may fill it before commit.
     let Source::File { path: old } = s.catalog.photo(id).unwrap().source.clone() else { panic!("file photo") };
     std::fs::remove_file(&old).unwrap();
     s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
@@ -6991,7 +7018,11 @@ fn assert_copy_as_dng_restores(s: &mut Session, id: PhotoId, paths: &[String], o
     samples[0] ^= 1;
     std::fs::create_dir_all(different.parent().unwrap()).unwrap();
     std::fs::write(&different, lightcraft_raw::write_dng(&raw, &Default::default()).unwrap()).unwrap();
-    let restored = crate::import::import_with(s, &[different.to_string_lossy().into(), paths[1].clone()], opts).unwrap();
+    let mut job = ImportJob::new(s, opts.clone()).unwrap();
+    let prepared = job.prepare(&[different.to_string_lossy().into(), paths[1].clone()], &std::sync::atomic::AtomicBool::new(false));
+    assert!(!Path::new(&old).exists(), "the deleted photo's path was reserved during placement");
+    std::fs::copy(&different, &old).unwrap();
+    let restored = commit_prepared(s, &job.opts, job.now(), prepared).unwrap();
     assert_eq!(restored.restored, [id.0], "{restored:?}");
     assert_eq!(restored.imported.len(), 1, "the different image remains an independent import: {restored:?}");
     let Source::File { path } = &s.catalog.photo(id).unwrap().source else { panic!("file photo") };

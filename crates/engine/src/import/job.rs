@@ -1,5 +1,6 @@
 use super::commit::{How, Plan, Slot, Transfer, commit_prepared, name_family, run_transfers, system_clock};
 use super::files::{BrowsedFile, Seen, browsed_files_changed, expand_report_knowing, probe_all, reusable_probes, sidecars_of};
+use super::paths::{CatalogPaths, LinkFolders, LinkTargets};
 use super::types::{FileFacts, ImportCandidate, ImportMode, ImportOptions, ImportReport, Kept, OnDeleted};
 use super::{HashMap, ListedFolders, MediaKind, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
 
@@ -45,12 +46,14 @@ pub struct ImportJob {
     stem_rivals: Option<crate::sidecar::StemRivals>,
     /// path → (photo, a Local browse record?)
     pub(super) by_path: HashMap<String, (PhotoId, bool, Option<String>)>,
-    /// lower-cased file name → the library's paths and those this import stored of that name, for a Move
-    /// ([`ImportJob::library_uses`])
-    by_name: HashMap<String, Vec<String>>,
-    /// Where the library's symbolic links lead, as [`crate::import_move::compare_key`] gives it. Made by
-    /// [`ImportJob::index_links`] when first needed.
-    links: Option<std::collections::HashSet<PathBuf>>,
+    /// The catalog's original paths, including missing and deleted originals, at the start of this job.
+    catalog_paths: std::sync::Arc<CatalogPaths>,
+    /// The paths placed or added by earlier files of this job.
+    stored_paths: CatalogPaths,
+    /// Incoming paths allowed to replace their original catalog record on a Fresh import.
+    fresh_paths: std::collections::HashSet<String>,
+    links: Option<LinkFolders>,
+    transfer_catalog: Option<(std::sync::Arc<()>, u64)>,
     /// path → the recorded size and format of a browsed (Local) file
     local_files: HashMap<String, (u64, String)>,
     /// content hash → the photo that has it (`None`: a file earlier in this import)
@@ -97,8 +100,17 @@ pub struct Prepared {
     pub(super) restore_checks: HashMap<PhotoId, RestoreCheck>,
     pub(super) replacements: HashMap<String, RestoreCheck>,
     pub(super) held_paths: Option<Box<RestorePaths>>,
+    pub(super) transfer_catalog: Option<Box<TransferCatalog>>,
     /// Deleted DNGs whose input raw is being converted again in this batch.
     pub(super) regenerate: HashMap<String, PhotoId>,
+}
+
+#[derive(Debug)]
+pub(super) struct TransferCatalog {
+    pub(super) library: std::sync::Arc<()>,
+    pub(super) revision: u64,
+    pub(super) paths: std::sync::Arc<CatalogPaths>,
+    pub(super) links: Option<LinkFolders>,
 }
 
 /// A relink must not claim another photo's file, even under a different name. Resolve
@@ -703,11 +715,6 @@ pub fn backup_refusal(s: &Session, opts: &ImportOptions) -> Option<String> {
     backup_folder_error(mode, transfer, root.as_deref(), Path::new(backup))
 }
 
-/// The key of [`ImportJob::library_uses`]'s table: the file name, lower-cased.
-fn name_key(path: &str) -> Option<String> {
-    Path::new(path).file_name().map(|n| n.to_string_lossy().to_lowercase())
-}
-
 pub(super) fn normalize_import_path(path: &str) -> String {
     if cfg!(windows) { path.replace('\\', "/").to_lowercase() } else { path.to_owned() }
 }
@@ -963,8 +970,11 @@ impl ImportJob {
             library: Some((s.catalog.clone(), fresh)),
             stem_rivals: None,
             by_path: HashMap::new(),
-            by_name: HashMap::new(),
+            catalog_paths: Default::default(),
+            stored_paths: CatalogPaths::default(),
+            fresh_paths: Default::default(),
             links: None,
+            transfer_catalog: matches!(mode, ImportMode::Copy | ImportMode::Move).then(|| (s.library_identity.clone(), s.catalog.revision)),
             local_files: HashMap::new(),
             by_hash: HashMap::new(),
             restore_sources: HashMap::new(),
@@ -1046,7 +1056,16 @@ impl ImportJob {
     fn look_up_library(&mut self) -> Option<lightcraft_catalog::Catalog> {
         let (library, fresh) = self.library.take()?;
         let mut trashed = std::collections::HashSet::new();
+        let mut paths = CatalogPaths::default();
         for p in library.photos() {
+            if self.transfer_catalog.is_some()
+                && let Source::File { path } = &p.source
+            {
+                paths.add(path);
+                if p.deleted && fresh {
+                    self.fresh_paths.insert(path.clone());
+                }
+            }
             // a trashed photo is replaced by a fresh import, so it doesn't count as a duplicate
             if p.deleted && fresh {
                 if !self.cache.is_empty()
@@ -1058,11 +1077,6 @@ impl ImportJob {
             }
             if let Source::File { path } = &p.source {
                 self.by_path.insert(path.clone(), (p.id, p.local, p.content_hash.clone()));
-                if self.mode == ImportMode::Move
-                    && let Some(name) = name_key(path)
-                {
-                    self.by_name.entry(name).or_default().push(path.clone());
-                }
                 if p.local {
                     self.local_files.insert(path.clone(), (p.file_size, p.format.clone()));
                 }
@@ -1093,6 +1107,7 @@ impl ImportJob {
         if !trashed.is_empty() {
             self.cache.retain(|file, _| !trashed.contains(Path::new(file)));
         }
+        self.catalog_paths = std::sync::Arc::new(paths);
         Some(library)
     }
 
@@ -1183,66 +1198,33 @@ impl ImportJob {
         !self.copy_root.iter().chain(&self.lib_dir).any(|dir| crate::import_move::inside(Path::new(path), dir))
     }
 
-    /// Find where the library's symbolic links lead, once, for a Move of files it could be using: a link can
-    /// have another name than its target.
-    fn index_links(&mut self, files: &[String], cancel: &std::sync::atomic::AtomicBool) {
-        if self.mode != ImportMode::Move || self.links.is_some() || files.iter().all(|f| self.can_transfer(f)) {
-            return;
-        }
-        // (each folder is listed once, rather than a stat per photo: a network share is slow)
-        let folders: std::collections::HashSet<&Path> = self.by_name.values().flatten().filter_map(|p| Path::new(p).parent()).collect();
-        let mut links = std::collections::HashSet::new();
-        for folder in folders {
-            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                return;
-            }
-            let Ok(entries) = std::fs::read_dir(folder) else { continue };
-            for entry in entries.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_symlink())) {
-                let path = entry.path();
-                let named = name_key(&path.to_string_lossy()).and_then(|name| self.by_name.get(&name));
-                if named.is_some_and(|paths| paths.iter().any(|p| Path::new(p).parent() == Some(folder))) {
-                    links.insert(crate::import_move::compare_key(&path));
-                }
-            }
-        }
-        self.links = Some(links);
-    }
-
-    /// A file this import stored is the library's from now on, for [`ImportJob::library_uses`].
-    fn note_stored(&mut self, stored: &str) {
-        if self.mode != ImportMode::Move {
-            return;
-        }
-        if let Some(name) = name_key(stored) {
-            self.by_name.entry(name).or_default().push(stored.to_owned());
-        }
-        if let Some(links) = &mut self.links
-            && crate::import_move::is_symlink(Path::new(stored))
-        {
-            links.insert(crate::import_move::compare_key(Path::new(stored)));
-        }
-    }
-
-    /// Whether a library photo names this file, by any spelling: moving it would break that photo.
-    fn library_uses(&self, path: &str) -> bool {
-        let named = name_key(path).and_then(|name| self.by_name.get(&name));
-        let links = self.links.as_ref().filter(|links| !links.is_empty());
-        if named.is_none() && links.is_none() {
-            return false;
-        }
-        let key = crate::import_move::compare_key(Path::new(path));
-        named.into_iter().flatten().any(|p| crate::import_move::compare_key(Path::new(p)) == key) || links.is_some_and(|links| links.contains(&key))
+    /// Search catalog links even for an entirely external batch. An alias can name a file anywhere.
+    fn index_links(&mut self, cancel: &std::sync::atomic::AtomicBool) -> Option<LinkTargets> {
+        let mut folders = match &self.links {
+            Some(folders) => folders.clone(),
+            None => LinkFolders::new(&self.catalog_paths, cancel)?,
+        };
+        let targets = folders.refresh(cancel)?;
+        self.links = Some(folders);
+        Some(targets)
     }
 
     /// Why a file a Copy or Move would file as `dir`/`name` is added where it is instead.
-    fn stays(&self, path: &str, dir: &Path, name: &str) -> Option<&'static str> {
-        if self.mode == ImportMode::Move && self.library_uses(path) {
-            return Some("a library photo already uses this file: added where it is");
+    fn stays(&self, path: &str, dir: &Path, name: &str, links: &LinkTargets) -> Option<String> {
+        let source = Path::new(path);
+        if self.mode == ImportMode::Move {
+            let fresh = self.fresh_paths.contains(path) && !self.by_path.contains_key(path);
+            if self.catalog_paths.names_source(source, fresh) || self.stored_paths.names_source(source, false) {
+                return Some("a library photo already uses this file: added where it is".into());
+            }
+            if let Some(reason) = links.keep_reason(source, fresh) {
+                return Some(format!("{reason}: added where it is"));
+            }
         }
         // copying or moving a file onto itself would only make a second name (Auto Import asks in
         // `watch::copy`, after any earlier placement)
         (self.opts.watch.is_none() && crate::import_move::is_at(Path::new(path), dir, name))
-            .then_some("already at the destination: added where it is")
+            .then(|| "already at the destination: added where it is".into())
     }
 
     /// The name the rename template gives `q`, if there is one.
@@ -1277,9 +1259,43 @@ impl ImportJob {
         })
     }
 
+    fn transfer_links(
+        &mut self,
+        mode: ImportMode,
+        todo: &[String],
+        cancel: &std::sync::atomic::AtomicBool,
+        out: &mut Prepared,
+    ) -> Option<LinkTargets> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut targets = LinkTargets::default();
+        if !todo.is_empty() {
+            if cancel.load(Relaxed) {
+                out.cut_short = true;
+                return None;
+            }
+            if mode == ImportMode::Move {
+                let Some(indexed) = self.index_links(cancel) else {
+                    out.cut_short = true;
+                    return None;
+                };
+                targets = indexed;
+            }
+            if let Some((library, revision)) = &self.transfer_catalog {
+                out.transfer_catalog = Some(Box::new(TransferCatalog {
+                    library: library.clone(),
+                    revision: *revision,
+                    paths: self.catalog_paths.clone(),
+                    links: self.links.clone(),
+                }));
+            }
+        }
+        Some(targets)
+    }
+
     /// [`ImportJob::prepare`] for files [`ImportJob::expand`] returned.
     pub fn prepare_files(&mut self, files: Vec<String>, cancel: &std::sync::atomic::AtomicBool) -> Prepared {
         use std::sync::atomic::Ordering::Relaxed;
+        let mut out = Prepared { scanned: files.len(), ..Default::default() };
         // the library as it was, kept for the ownership of the shared stem sidecars below
         if let Some(library) = self.look_up_library() {
             self.stem_rivals = Some(crate::sidecar::StemRivals::of_library(&library));
@@ -1287,9 +1303,12 @@ impl ImportJob {
         self.listed.new_batch();
         let opts = self.opts.clone();
         let mode = self.mode;
-        let mut out = Prepared { scanned: files.len(), ..Default::default() };
         let mut originals = HashMap::new();
         let (todo, mut changed) = self.sort_by_library(files, cancel, &mut out);
+        if cancel.load(Relaxed) && !todo.is_empty() {
+            out.cut_short = true;
+            return out;
+        }
 
         // files a preceding scan already probed are not read again (a network share is slow to read),
         // as long as they are still there, as they were: a file gone or changed since is probed again
@@ -1305,7 +1324,7 @@ impl ImportJob {
         let probed: Vec<Result<ProbeInfo, String>> =
             cached.into_iter().map(|c| c.map(Ok).unwrap_or_else(|| fresh.next().unwrap_or_else(|| Err("not probed".into())))).collect();
         crate::memory::release();
-        self.index_links(&todo, cancel);
+        let Some(links) = self.transfer_links(mode, &todo, cancel, &mut out) else { return out };
         // Who owns the shared stem sidecar (`IMG_0001.xmp`) among the library's files and the ones
         // arriving with this import: a JPEG or a TIFF arriving beside its raw reads its own sidecar
         // and never the raw's packet (issue #1905), in this batch or a later one.
@@ -1472,9 +1491,9 @@ impl ImportJob {
                     // the name this file gets depends on what a pending transfer of a like-named file
                     // into the same folder ends up with: that one goes first
                     let as_named = name.as_deref().unwrap_or(if own.is_empty() { "photo" } else { own.as_str() });
-                    if let Some(reason) = self.stays(&path, &dir, as_named) {
+                    if let Some(reason) = self.stays(&path, &dir, as_named, &links) {
                         if mode == ImportMode::Move {
-                            plan.slots.push(Slot::Item(PreparedItem::Kept(Kept { path: path.clone(), reason: reason.into() })));
+                            plan.slots.push(Slot::Item(PreparedItem::Kept(Kept { path: path.clone(), reason })));
                         }
                         break 'transfer path.clone();
                     }
@@ -1718,7 +1737,8 @@ impl ImportJob {
     fn run_plan(&mut self, plan: &mut Plan, out: &mut Prepared, cancel: &std::sync::atomic::AtomicBool) {
         plan.pending_hashes.clear();
         plan.pending_families.clear();
-        let mut done = run_transfers(std::mem::take(&mut plan.transfers), self.file_bytes.as_ref(), cancel, &self.done).into_iter();
+        let reserved = |path: &Path| self.catalog_paths.reserves(path) || self.stored_paths.reserves(path);
+        let mut done = run_transfers(std::mem::take(&mut plan.transfers), self.file_bytes.as_ref(), cancel, &self.done, &reserved).into_iter();
         for slot in std::mem::take(&mut plan.slots) {
             let item = match slot {
                 Slot::Item(it) => it,
@@ -1734,7 +1754,9 @@ impl ImportJob {
                 for h in r.info.content_hash.iter().chain(&r.input_hash) {
                     self.by_hash.entry(h.clone()).or_insert(None);
                 }
-                self.note_stored(&r.stored);
+                if self.transfer_catalog.is_some() {
+                    self.stored_paths.add(&r.stored);
+                }
             }
             out.items.push(item);
         }

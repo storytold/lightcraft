@@ -211,8 +211,12 @@ pub(crate) fn resolved(path: &Path) -> PathBuf {
 /// `path` as [`resolved`] gives it, in a form to compare by: letter case doesn't tell Windows paths
 /// apart, so there it is lower-cased.
 pub(crate) fn compare_key(path: &Path) -> PathBuf {
-    let r = resolved(path);
-    if cfg!(windows) { PathBuf::from(r.to_string_lossy().to_lowercase()) } else { r }
+    folded_path(resolved(path))
+}
+
+/// A canonical path, in the same key form without resolving it again.
+pub(crate) fn canonical_key(path: PathBuf) -> PathBuf {
+    folded_path(plain_prefix(path))
 }
 
 /// Whether `a` and `b` name one file, however either is spelled.
@@ -237,9 +241,57 @@ fn case_variants(_: &Path, _: &Path) -> bool {
     false
 }
 
-/// Whether `path` already is `dir`/`name`, however either is spelled.
+fn folded_path(path: PathBuf) -> PathBuf {
+    if cfg!(windows) { PathBuf::from(path.to_string_lossy().to_lowercase()) } else { path }
+}
+
+/// Resolve directory aliases while keeping the identity of the final entry, even if it is missing.
+fn entry_path(path: &Path) -> PathBuf {
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => resolved(parent).join(name),
+        _ => resolved(path),
+    }
+}
+
+pub(crate) fn entry_key(path: &Path) -> PathBuf {
+    folded_path(entry_path(path))
+}
+
+/// Whether the arrival already occupies the target entry. Another entry can link to the arrival
+/// and still be a collision, so resolve the parents only.
 pub(crate) fn is_at(path: &Path, dir: &Path, name: impl AsRef<Path>) -> bool {
-    same_file(path, &dir.join(name))
+    let target = dir.join(name);
+    let (source_entry, target_entry) = (entry_path(path), entry_path(&target));
+    if source_entry == target_entry {
+        return true;
+    }
+    cfg!(windows) && folded_path(source_entry) == folded_path(target_entry) && case_aliases(path, &target)
+}
+
+/// The spelling can differ on Windows. Compare the entries themselves, including for symlinks.
+#[cfg(windows)]
+fn case_aliases(a: &Path, b: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let open_entry = |path: &Path| OpenOptions::new().access_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path);
+    let (Ok(first), Ok(second)) = (open_entry(a), open_entry(b)) else { return false };
+    let id = lightcraft_catalog::safe_file::open_file_id(&first);
+    if id.is_none() || id != lightcraft_catalog::safe_file::open_file_id(&second) {
+        return false;
+    }
+    // Two hard links in a case-sensitive folder can share an ID but have different names.
+    winapi_util::file::information(&first).is_ok_and(|info| info.number_of_links() == 1)
+        || (first.metadata().is_ok_and(|meta| meta.is_file()) && fs::canonicalize(a).is_ok_and(|a| fs::canonicalize(b).is_ok_and(|b| a == b)))
+}
+
+#[cfg(not(windows))]
+fn case_aliases(_: &Path, _: &Path) -> bool {
+    false
+}
+
+/// A regular destination entry the source can be removed independently of.
+fn independent_destination(src: &Path, dst: &Path) -> bool {
+    fs::symlink_metadata(dst).is_ok_and(|m| m.is_file()) && dst.parent().zip(dst.file_name()).is_some_and(|(dir, name)| !is_at(src, dir, name))
 }
 
 /// A Windows `\\?\C:\…` or `\\?\UNC\server\…` path in its plain form (`C:\…`, `\\server\…`); any
@@ -293,11 +345,11 @@ pub(crate) fn sidecars_of(src: &Path) -> Vec<(PathBuf, bool)> {
     out
 }
 
-/// Put `src` into `dir` as `name` (-1, -2… when taken) with its sidecars, leaving the source
-/// untouched. On failure nothing is left at the destination. The shared stem sidecar goes along
+/// Put `src` into `dir` as `name` (-1, -2… when taken or reserved by the catalog) with its
+/// sidecars, leaving the source untouched. On failure nothing is left at the destination. The shared stem sidecar goes along
 /// only when `owns_stem`: a file whose sibling owns it (a JPEG beside its raw, issue #4713) never
 /// takes a copy of the sibling's packet under its own new name; the owner takes it.
-pub(crate) fn place(src: &Path, dir: &Path, name: &str, owns_stem: bool) -> Result<Placed, String> {
+pub(crate) fn place(src: &Path, dir: &Path, name: &str, owns_stem: bool, reserved: &dyn Fn(&Path) -> bool) -> Result<Placed, String> {
     fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let (stem, ext) = match name.rsplit_once('.') {
         Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
@@ -306,6 +358,9 @@ pub(crate) fn place(src: &Path, dir: &Path, name: &str, owns_stem: bool) -> Resu
     let mut dst = None;
     for i in 0..100_000u32 {
         let d = if i == 0 { dir.join(name) } else { dir.join(format!("{stem}-{i}{ext}")) };
+        if reserved(&d) {
+            continue;
+        }
         match link_or_copy(src, &d) {
             Ok(()) => {
                 dst = Some(d);
@@ -321,14 +376,19 @@ pub(crate) fn place(src: &Path, dir: &Path, name: &str, owns_stem: bool) -> Resu
         let sc_ext = sc.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_else(|| "xmp".into());
         let sc_dst =
             if stem_named { placed.dst.with_extension(&sc_ext) } else { PathBuf::from(format!("{}.{sc_ext}", placed.dst.to_string_lossy())) };
-        let r = if sc_dst.exists() {
-            match same_bytes(&sc, &sc_dst) {
+        let r = match fs::symlink_metadata(&sc_dst) {
+            Ok(_) if !independent_destination(&sc, &sc_dst) => {
+                Err(format!("{} is not an independent sidecar (the original is kept)", sc_dst.display()))
+            }
+            Ok(_) => match same_bytes(&sc, &sc_dst) {
                 Ok(true) => Ok(false),
                 Ok(false) => Err(format!("a different sidecar is already at {} (the original is kept)", sc_dst.display())),
                 Err(e) => Err(format!("{}: {e} (the original is kept)", sc_dst.display())),
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                link_or_copy(&sc, &sc_dst).map(|()| true).map_err(|e| format!("move {}: {e} (the original is kept)", sc.display()))
             }
-        } else {
-            link_or_copy(&sc, &sc_dst).map(|()| true).map_err(|e| format!("move {}: {e} (the original is kept)", sc.display()))
+            Err(e) => Err(format!("{}: {e} (the original is kept)", sc_dst.display())),
         };
         match r {
             Ok(created) => placed.sidecars.push(PlacedSidecar {
@@ -348,16 +408,21 @@ pub(crate) fn place(src: &Path, dir: &Path, name: &str, owns_stem: bool) -> Resu
 }
 
 /// Import → **Copy**: copy `src` into `dir` as `name` (-1, -2… when taken) with the same checks as
-/// a move's copy — a new file (never overwriting one, even one that appears meanwhile), synced to
-/// disk and verified; a bad copy is removed and reported, so a card is never wiped on the strength
-/// of it. Returns the new path and open file.
+/// a move's copy. Skip names reserved by the catalog and create a new file exclusively, then sync
+/// and verify it. A bad copy is removed and reported. Returns the new path and open file.
 ///
 /// `expect` is the content hash the import's probe computed from its full read of the source
 /// ([`lightcraft_preview::hash_bytes`]): the copy is read back and checked against it, which spares
 /// a third read of the card (issue #134). It also catches a source that changed since the probe
 /// (whose recorded metadata and hash would be stale). Without one the copy is compared byte for
 /// byte with the source.
-pub(crate) fn copy_new(src: &Path, dir: &Path, name: &str, expect: Option<lightcraft_preview::Hash128>) -> Result<(PathBuf, File), String> {
+pub(crate) fn copy_new(
+    src: &Path,
+    dir: &Path,
+    name: &str,
+    expect: Option<lightcraft_preview::Hash128>,
+    reserved: &dyn Fn(&Path) -> bool,
+) -> Result<(PathBuf, File), String> {
     fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let (stem, ext) = match name.rsplit_once('.') {
         Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
@@ -365,6 +430,9 @@ pub(crate) fn copy_new(src: &Path, dir: &Path, name: &str, expect: Option<lightc
     };
     for i in 0..100_000u32 {
         let d = if i == 0 { dir.join(name) } else { dir.join(format!("{stem}-{i}{ext}")) };
+        if reserved(&d) {
+            continue;
+        }
         match copy_verified(src, &d, expect) {
             Ok(file) => return Ok((d, file)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -378,12 +446,24 @@ pub(crate) fn copy_new(src: &Path, dir: &Path, name: &str, expect: Option<lightc
 /// put at a place inside `root`, to the same place inside `backup` — the same folders and the same
 /// name, so the backup mirrors the destination. It gets the checks of [`copy_new`] (a new file,
 /// synced to disk, verified against `expect` or byte for byte against `file`; a bad copy is
-/// removed), but never another name: a file already there with the same bytes counts as the
-/// backup, and one with other bytes is left alone and reported. Returns the backup's path, and whether this call made
-/// it (`false`: an identical file was already there).
-pub(crate) fn backup_copy(file: &Path, root: &Path, backup: &Path, expect: Option<lightcraft_preview::Hash128>) -> Result<(PathBuf, bool), String> {
+/// removed), using only the mirrored name. An existing copy with the same bytes counts as the backup.
+/// An absent name reserved by the catalog is a conflict. Returns the path and whether this call made it.
+pub(crate) fn backup_copy(
+    file: &Path,
+    root: &Path,
+    backup: &Path,
+    expect: Option<lightcraft_preview::Hash128>,
+    reserved: &dyn Fn(&Path) -> bool,
+) -> Result<(PathBuf, bool), String> {
     let rel = file.strip_prefix(root).map_err(|_| format!("{} is not inside {}: no backup copy was made", file.display(), root.display()))?;
     let dst = backup.join(rel);
+    if reserved(&dst) {
+        return if same_bytes(file, &dst).unwrap_or(false) {
+            Ok((dst, false))
+        } else {
+            Err(format!("the library already reserves {}: no backup copy was made", dst.display()))
+        };
+    }
     if let Some(dir) = dst.parent() {
         fs::create_dir_all(dir).map_err(|e| format!("backup copy: {}: {e}", dir.display()))?;
     }
@@ -415,16 +495,17 @@ pub(crate) fn backup_copy(file: &Path, root: &Path, backup: &Path, expect: Optio
 /// beside it with the same bytes as its own (the backup mirrors the destination, so they share a
 /// folder there too). `Err`: what is missing or changed.
 pub(crate) fn backup_intact(p: &Placed, backup: &Path) -> Result<(), String> {
-    let check = |placed: &Path, copy: &Path| match same_bytes(placed, copy) {
-        Ok(true) => Ok(()),
+    let check = |source: &Path, placed: &Path, copy: &Path| match same_bytes(placed, copy) {
+        Ok(true) if independent_destination(source, copy) && independent_destination(placed, copy) => Ok(()),
+        Ok(true) => Err(format!("{} is no longer an independent backup copy", copy.display())),
         Ok(false) => Err(format!("the backup copy {} changed", copy.display())),
         Err(e) => Err(format!("the backup copy {} can't be read: {e}", copy.display())),
     };
-    check(&p.dst, backup)?;
+    check(&p.src, &p.dst, backup)?;
     let dir = backup.parent().unwrap_or(backup);
     for sc in &p.sidecars {
         if let Some(name) = sc.dst.file_name() {
-            check(&sc.dst, &dir.join(name))?;
+            check(&sc.src, &sc.dst, &dir.join(name))?;
         }
     }
     Ok(())
@@ -475,15 +556,16 @@ pub(crate) fn remove_written(files: &[Written]) {
 }
 
 /// Remove a placed photo's source (its catalog record is committed and saved): only when the
-/// destination is still there with the same bytes. Then its sidecars, unless another photo still
-/// uses a shared one. `Err` = the source was kept (why); `Ok` lists sidecars kept (path, why).
+/// destination is still independent and holds the same bytes. Then its sidecars, unless the
+/// destination sidecar depends on the source or another photo still uses a shared one.
+/// `Err` gives the reason the original was kept. `Ok` lists any kept sidecars and their reasons.
 pub(crate) fn finish(p: &Placed) -> Result<Vec<(String, String)>, String> {
     // compare the bytes now: either file may have changed since the copy was verified
     let same = match (fs::metadata(&p.src), fs::metadata(&p.dst)) {
         (Ok(s), Ok(d)) => s.is_file() && d.is_file() && same_bytes(&p.src, &p.dst).unwrap_or(false),
         _ => false,
     };
-    if !same {
+    if !same || !independent_destination(&p.src, &p.dst) {
         return Err(format!("{} is missing or changed: the original is kept", p.dst.display()));
     }
     if injected(Fault::FailRemove) {
@@ -493,7 +575,7 @@ pub(crate) fn finish(p: &Placed) -> Result<Vec<(String, String)>, String> {
     let mut kept = Vec::new();
     for sc in &p.sidecars {
         let path = sc.src.to_string_lossy().to_string();
-        if !same_bytes(&sc.src, &sc.dst).unwrap_or(false) {
+        if !same_bytes(&sc.src, &sc.dst).unwrap_or(false) || !independent_destination(&sc.src, &sc.dst) {
             kept.push((path, format!("{} is missing or changed: the sidecar is kept", sc.dst.display())));
             continue;
         }

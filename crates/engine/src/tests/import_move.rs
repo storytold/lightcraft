@@ -435,6 +435,62 @@ fn collisions_are_numbered_and_files_in_destination_folders_are_filed() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+#[test]
+fn transfers_number_past_missing_catalog_originals() {
+    for mode in ["copy", "move"] {
+        let base = temp_dir(&format!("reserve-{mode}"));
+        let dest = base.join("out");
+        let source = dest.join("inbox/a.png");
+        let old = [dest.join("a.png"), dest.join("a-1.png")];
+        let mut s = session();
+        for (i, path) in old.iter().enumerate() {
+            write_png(path, i as u8);
+            s.execute("library.import", &json!({"paths":[path]})).unwrap();
+            std::fs::remove_file(path).unwrap();
+        }
+        write_png(&source, 5);
+        let bytes = std::fs::read(&source).unwrap();
+        let report = import_move(&mut s, &[&source], &dest, json!({"mode":mode,"organize":"flat"}));
+        assert_eq!(len(&report, "imported"), 1, "{report}");
+        assert_eq!(source.exists(), mode == "copy", "{report}");
+        assert!(old.iter().all(|p| !p.exists()));
+        assert_eq!(std::fs::read(dest.join("a-2.png")).unwrap(), bytes);
+        let paths = photo_paths(&s);
+        assert_eq!(paths.len(), 3);
+        assert!(old.iter().chain(&[dest.join("a-2.png")]).all(|p| paths.iter().any(|path| Path::new(path) == p)));
+        let _ = std::fs::remove_dir_all(base);
+    }
+}
+
+#[test]
+fn a_fresh_transfer_replaces_the_deleted_record_only_after_success() {
+    use lightcraft_catalog::PhotoId;
+    for mode in ["copy", "move"] {
+        let base = temp_dir(&format!("fresh-transfer-{mode}"));
+        let dest = base.join("out");
+        let source = dest.join("inbox/a.png");
+        write_png(&source, 1);
+        let mut s = session();
+        let added = s.execute("library.import", &json!({"paths":[source]})).unwrap();
+        let old = PhotoId(added["imported"][0].as_u64().unwrap());
+        s.execute("photo.delete", &json!({"ids":[old.0]})).unwrap();
+        write_png(&source, 5);
+        inject(Fault::FailWrite);
+        let opts = json!({"mode":mode,"organize":"flat","onDeleted":"fresh"});
+        let failed = import_move(&mut s, &[&source], &dest, opts.clone());
+        inject(Fault::None);
+        assert_eq!((len(&failed, "imported"), len(&failed, "failed")), (0, 1), "{failed}");
+        assert!(s.catalog.photo(old).unwrap().deleted);
+        assert!(source.is_file());
+        let report = import_move(&mut s, &[&source], &dest, opts);
+        assert_eq!(len(&report, "imported"), 1, "{report}");
+        assert!(s.catalog.photo(old).is_none());
+        assert_eq!(source.exists(), mode == "copy", "{report}");
+        assert_eq!(photo_paths(&s), [dest.join("a.png").to_string_lossy().to_string()]);
+        let _ = std::fs::remove_dir_all(base);
+    }
+}
+
 /// A file that is already where the move would put it is added there, under its own name.
 #[test]
 fn a_file_at_its_own_target_is_added_where_it_is() {
@@ -489,6 +545,138 @@ fn a_move_leaves_the_target_of_a_library_photos_link() {
     assert!(real.is_file());
     assert!(photo_paths(&s).contains(&alias.to_string_lossy().to_string()));
     let _ = std::fs::remove_dir_all(&base);
+
+    a_move_checks_known_links_in_a_searchable_unlistable_folder();
+    a_move_keeps_a_source_whose_catalog_link_was_retargeted_during_placement();
+    a_move_refuses_a_destination_link_to_its_full_name_sidecar();
+    a_destination_link_to_the_arrival_is_a_collision();
+
+    fn a_move_checks_known_links_in_a_searchable_unlistable_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = temp_dir("unlistable-link-folder");
+        let dest = base.join("out");
+        let card = base.join("card");
+        let links = base.join("links");
+        let real = card.join("real.png");
+        let alias = links.join("alias.png");
+        write_png(&real, 1);
+        std::fs::create_dir_all(&links).unwrap();
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let mut s = session();
+        s.execute("library.import", &json!({"paths":[alias]})).unwrap();
+        write_png(&real, 5);
+        let old = links.metadata().unwrap().permissions();
+        std::fs::set_permissions(&links, std::fs::Permissions::from_mode(0o111)).unwrap();
+        let report = import_move(&mut s, &[&real], &dest, json!({"organize":"flat"}));
+        std::fs::set_permissions(&links, old).unwrap();
+        assert_eq!(len(&report, "moved"), 0, "{report}");
+        assert!(report["kept"][0]["reason"].as_str().unwrap().contains("library photo"), "{report}");
+        assert!(alias.is_file());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    fn a_move_keeps_a_source_whose_catalog_link_was_retargeted_during_placement() {
+        use crate::import::{ImportJob, ImportMode, ImportOptions, Organize, commit_prepared};
+        let base = temp_dir("retargeted-catalog-link");
+        let dest = base.join("out");
+        let source = dest.join("inbox/a.png");
+        let old = base.join("old.png");
+        let alias = base.join("alias.png");
+        let intermediate = base.join("links/hop.png");
+        write_png(&source, 1);
+        write_png(&old, 3);
+        std::fs::create_dir_all(intermediate.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&old, &intermediate).unwrap();
+        std::os::unix::fs::symlink(&intermediate, &alias).unwrap();
+        let mut s = session();
+        s.execute("library.import", &json!({"paths":[alias]})).unwrap();
+        let opts = ImportOptions {
+            mode: ImportMode::Move,
+            destination: Some(dest.to_string_lossy().into()),
+            organize: Organize::Flat,
+            ..Default::default()
+        };
+        let mut job = ImportJob::new(&mut s, opts).unwrap();
+        let prepared = job.prepare(&[source.to_string_lossy().into()], &std::sync::atomic::AtomicBool::new(false));
+        assert!(dest.join("a.png").is_file());
+        std::fs::remove_file(&intermediate).unwrap();
+        std::os::unix::fs::symlink(&source, &intermediate).unwrap();
+        let report = commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
+        assert_eq!(report.imported.len(), 1, "{report:?}");
+        assert!(report.moved.is_empty(), "{report:?}");
+        assert!(report.kept.iter().any(|kept| kept.reason.contains("library photo")), "{report:?}");
+        assert!(alias.is_file());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    fn a_move_refuses_a_destination_link_to_its_full_name_sidecar() {
+        let base = temp_dir("linked-sidecar");
+        let dest = base.join("out");
+        let source = dest.join("inbox/a.png");
+        let sidecar = dest.join("inbox/a.png.xmp");
+        let linked = dest.join("a.png.xmp");
+        write_png(&source, 1);
+        std::fs::write(&sidecar, xmp(3)).unwrap();
+        std::os::unix::fs::symlink(&sidecar, &linked).unwrap();
+        let mut s = session();
+        let report = import_move(&mut s, &[&source], &dest, json!({"organize":"flat"}));
+        assert_eq!((len(&report, "imported"), len(&report, "failed")), (0, 1), "{report}");
+        assert!(source.is_file());
+        assert!(!dest.join("a.png").exists());
+        assert_eq!(std::fs::read_to_string(&linked).unwrap(), xmp(3));
+
+        // A destination replaced with the same link after placement cannot authorize removal either.
+        std::fs::remove_file(&linked).unwrap();
+        let placed = crate::import_move::place(&source, &dest, "a.png", true, &|_| false).unwrap();
+        std::fs::remove_file(&linked).unwrap();
+        std::os::unix::fs::symlink(&sidecar, &linked).unwrap();
+        let kept = crate::import_move::finish(&placed).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(std::fs::read_to_string(&linked).unwrap(), xmp(3));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    fn a_destination_link_to_the_arrival_is_a_collision() {
+        for mode in ["copy", "move"] {
+            let base = temp_dir(mode);
+            let dest = base.join("out");
+            let source = base.join("card/a.png");
+            write_png(&source, 1);
+            let bytes = std::fs::read(&source).unwrap();
+            std::fs::create_dir_all(&dest).unwrap();
+            std::os::unix::fs::symlink(&source, dest.join("a.png")).unwrap();
+            let mut s = session();
+            let report = import_move(&mut s, &[&source], &dest, json!({"mode":mode,"organize":"flat"}));
+            assert_eq!(len(&report, "imported"), 1, "{report}");
+            assert_eq!(source.exists(), mode == "copy", "{report}");
+            assert_eq!(std::fs::read(dest.join("a-1.png")).unwrap(), bytes);
+            assert_eq!(photo_paths(&s), [dest.join("a-1.png").to_string_lossy().to_string()]);
+            let _ = std::fs::remove_dir_all(base);
+        }
+    }
+}
+
+#[test]
+fn a_transfer_refuses_to_catalogue_a_destination_claimed_after_preparation() {
+    use crate::import::{ImportJob, ImportMode, ImportOptions, Organize, commit_prepared};
+    let base = temp_dir("transfer-claimed-destination");
+    let dest = base.join("out");
+    let source = dest.join("inbox/a.png");
+    write_png(&source, 1);
+    let mut s = session();
+    let opts =
+        ImportOptions { mode: ImportMode::Move, destination: Some(dest.to_string_lossy().into()), organize: Organize::Flat, ..Default::default() };
+    let mut job = ImportJob::new(&mut s, opts).unwrap();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let prepared = job.prepare(&[source.to_string_lossy().into()], &cancel);
+    let placed = dest.join("a.png");
+    s.execute("library.import", &json!({"paths":[placed]})).unwrap();
+    let report = commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
+    assert_eq!(report.failed.len(), 1, "{report:?}");
+    assert!(report.imported.is_empty(), "{report:?}");
+    assert!(source.is_file() && placed.is_file());
+    assert_eq!(photo_paths(&s), [placed.to_string_lossy().to_string()]);
+    let _ = std::fs::remove_dir_all(base);
 }
 
 /// A file an earlier batch of the job added or moved there is the library's: a later batch doesn't
@@ -727,18 +915,18 @@ fn finish_keeps_the_original_when_the_copy_changed_to_the_same_length() {
     std::fs::create_dir_all(src.parent().unwrap()).unwrap();
     std::fs::write(&src, b"original bytes").unwrap();
     inject(Fault::NoLink);
-    let placed = place(&src, &dest, "IMG_1.jpg", true).unwrap();
+    let placed = place(&src, &dest, "IMG_1.jpg", true, &|_| false).unwrap();
     // unchanged copy: the original goes
     assert!(finish(&placed).is_ok());
     assert!(!src.exists());
     // a copy replaced by other bytes of the same length: the original stays
     std::fs::write(&src, b"original bytes").unwrap();
-    let placed = place(&src, &dest, "IMG_1.jpg", true).unwrap();
+    let placed = place(&src, &dest, "IMG_1.jpg", true, &|_| false).unwrap();
     std::fs::write(&placed.dst, b"different byte").unwrap();
     assert!(finish(&placed).is_err());
     assert_eq!(std::fs::read(&src).unwrap(), b"original bytes");
     // an original edited meanwhile to other bytes of the same length: it stays too
-    let placed = place(&src, &dest, "IMG_1.jpg", true).unwrap();
+    let placed = place(&src, &dest, "IMG_1.jpg", true, &|_| false).unwrap();
     std::fs::write(&src, b"edited  bytes!").unwrap();
     assert!(finish(&placed).is_err());
     assert_eq!(std::fs::read(&src).unwrap(), b"edited  bytes!");
@@ -985,8 +1173,8 @@ fn a_rollback_leaves_a_file_that_replaced_the_placed_one() {
     write_png(&src.join("b.png"), 2);
     std::fs::write(src.join("a.png.xmp"), xmp(3)).unwrap();
     std::fs::write(src.join("b.png.xmp"), xmp(4)).unwrap();
-    let untouched = crate::import_move::place(&src.join("a.png"), &dst, "a.png", true).unwrap();
-    let replaced = crate::import_move::place(&src.join("b.png"), &dst, "b.png", true).unwrap();
+    let untouched = crate::import_move::place(&src.join("a.png"), &dst, "a.png", true, &|_| false).unwrap();
+    let replaced = crate::import_move::place(&src.join("b.png"), &dst, "b.png", true, &|_| false).unwrap();
     assert_eq!((untouched.sidecars.len(), replaced.sidecars.len()), (1, 1));
     // another file takes each path of `b.png`: written elsewhere and moved over it, as an editor saves
     for (path, bytes) in [(&replaced.dst, b"other photo".to_vec()), (&replaced.sidecars[0].dst, b"other sidecar".to_vec())] {

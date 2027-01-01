@@ -1,6 +1,9 @@
 use super::defaults::apply_import_defaults;
 use super::files::copy_into;
-use super::job::{CopyOutput, Prepared, PreparedItem, ReadyFile, RestoreCheck, RestorePaths, RestoreTarget, normalize_import_path, restore_stamp};
+use super::job::{
+    CopyOutput, Prepared, PreparedItem, ReadyFile, RestoreCheck, RestorePaths, RestoreTarget, TransferCatalog, normalize_import_path, restore_stamp,
+};
+use super::paths::{CatalogPaths, LinkTargets};
 use super::types::{BackupCopy, Duplicate, FileFacts, ImportOptions, ImportReport, Kept, Moved, NotMeasured, OnDeleted};
 use super::{HashMap, Op, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
 
@@ -90,6 +93,7 @@ pub(super) fn run_transfers(
     file_bytes: Option<&crate::merge::ByteReader>,
     cancel: &std::sync::atomic::AtomicBool,
     done: &std::sync::atomic::AtomicUsize,
+    reserved: &(dyn Fn(&Path) -> bool + Sync),
 ) -> Vec<Option<PreparedItem>> {
     use std::sync::atomic::Ordering::Relaxed;
     let one = |t: Transfer| {
@@ -98,7 +102,7 @@ pub(super) fn run_transfers(
         }
         let path = t.path.clone();
         // last-resort guard: a panic is this file's failure, not the import's
-        let item = crate::guard::catch("import", || run_transfer(t, file_bytes)).unwrap_or_else(|e| PreparedItem::TransferFailed(path, e));
+        let item = crate::guard::catch("import", || run_transfer(t, file_bytes, reserved)).unwrap_or_else(|e| PreparedItem::TransferFailed(path, e));
         done.fetch_add(1, Relaxed);
         Some(item)
     };
@@ -144,7 +148,7 @@ pub(super) fn run_transfers(
 }
 
 /// Copy or move one planned file (and Copy as DNG); its item.
-fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> PreparedItem {
+fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>, reserved: &dyn Fn(&Path) -> bool) -> PreparedItem {
     let Transfer { path, mut info, sidecar, root, dir, how, dng, backup } = t;
     let mut input_hash = None;
     let mut placed = None;
@@ -153,7 +157,7 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
     let mut raw_left = None;
     let copied = matches!(how, How::Copy { .. });
     let mut stored = match how {
-        How::Place { name, owns_stem } => match crate::import_move::place(Path::new(&path), &dir, &name, owns_stem) {
+        How::Place { name, owns_stem } => match crate::import_move::place(Path::new(&path), &dir, &name, owns_stem, reserved) {
             Ok(pl) => {
                 let dst = pl.dst.to_string_lossy().to_string();
                 placed = Some(pl);
@@ -161,11 +165,13 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
             }
             Err(e) => return PreparedItem::TransferFailed(path, e),
         },
-        How::Watched { previous, calendar } => match super::watch::copy(&path, &root, &dir, previous, info.content_hash.as_deref(), calendar) {
-            Ok(p) => p,
-            Err(e) => return PreparedItem::TransferFailed(path, e),
-        },
-        How::Copy { name } => match copy_into(&dir, &path, name.as_deref(), info.content_hash.as_deref()) {
+        How::Watched { previous, calendar } => {
+            match super::watch::copy(&path, &root, &dir, previous, info.content_hash.as_deref(), calendar, reserved) {
+                Ok(p) => p,
+                Err(e) => return PreparedItem::TransferFailed(path, e),
+            }
+        }
+        How::Copy { name } => match copy_into(&dir, &path, name.as_deref(), info.content_hash.as_deref(), reserved) {
             Ok((p, file)) => {
                 // Copy as DNG may remove this raw after conversion. Ordinary transfers
                 // only need to establish that the copy holds the source bytes.
@@ -187,7 +193,7 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
         let weight = usize::try_from(info.file_size).unwrap_or(usize::MAX).saturating_mul(6);
         let _permit = crate::memory::work_gate().acquire(weight);
         use crate::cmd::convert::CopyDngError;
-        match crate::cmd::convert::write_dng_with(file_bytes, &stored, info.content_hash.as_deref()) {
+        match crate::cmd::convert::write_dng_with(file_bytes, &stored, info.content_hash.as_deref(), reserved) {
             Ok((dng, output, file)) => {
                 // The DNG is published and verified: the photo is imported with it. The raw copy goes
                 // only while it is still the file we wrote; one that stays is reported, not failed.
@@ -225,7 +231,7 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
     if copied {
         written.extend(crate::import_move::Written::of(Path::new(&stored)));
     }
-    let backup = backup.map(|to| back_up(&path, &stored, placed.as_ref(), &root, &to, info.content_hash.as_deref(), &mut written));
+    let backup = backup.map(|to| back_up(&path, &stored, placed.as_ref(), (&root, &to), info.content_hash.as_deref(), &mut written, reserved));
     PreparedItem::Ready(Box::new(ReadyFile {
         path,
         stored,
@@ -253,11 +259,12 @@ fn back_up(
     source: &str,
     stored: &str,
     placed: Option<&crate::import_move::Placed>,
-    root: &Path,
-    to: &Path,
+    roots: (&Path, &Path),
     probe_hash: Option<&str>,
     written: &mut Vec<crate::import_move::Written>,
+    reserved: &dyn Fn(&Path) -> bool,
 ) -> Result<String, String> {
+    let (root, to) = roots;
     let expect = probe_hash.and_then(lightcraft_preview::Hash128::parse);
     let same = |a: &Path, b: &Path| crate::import_move::compare_key(a) == crate::import_move::compare_key(b);
     let is_source = |p: &Path| {
@@ -266,7 +273,7 @@ fn back_up(
             || placed.is_some_and(|pl| pl.sidecars.iter().any(|sc| same(p, &sc.src) || same(p, &sc.dst)))
     };
     let refuse = |p: &Path| format!("the backup's place {} is the file being imported or its copy: no backup copy was made", p.display());
-    let (copy, made) = crate::import_move::backup_copy(Path::new(stored), root, to, expect)?;
+    let (copy, made) = crate::import_move::backup_copy(Path::new(stored), root, to, expect, reserved)?;
     if made {
         written.extend(crate::import_move::Written::of(&copy));
     }
@@ -274,7 +281,7 @@ fn back_up(
         return Err(refuse(&copy));
     }
     for sc in placed.map(|p| p.sidecars.as_slice()).unwrap_or_default() {
-        let (c, made) = crate::import_move::backup_copy(&sc.dst, root, to, None)?;
+        let (c, made) = crate::import_move::backup_copy(&sc.dst, root, to, None, reserved)?;
         if made {
             written.extend(crate::import_move::Written::of(&c));
         }
@@ -734,15 +741,15 @@ fn prepared_hashes(s: &Session, opts: &ImportOptions, items: &[PreparedItem]) ->
 }
 
 /// Deleted records that Fresh can replace, indexed by their last known hash and path.
-fn fresh_replacement_targets(s: &Session, on_deleted: OnDeleted) -> (HashMap<String, PhotoId>, HashMap<String, PhotoId>) {
-    let (mut hashes, mut paths) = (HashMap::new(), HashMap::new());
+fn fresh_replacement_targets(s: &Session, on_deleted: OnDeleted) -> (HashMap<String, PhotoId>, HashMap<String, Vec<PhotoId>>) {
+    let (mut hashes, mut paths) = (HashMap::new(), HashMap::<String, Vec<PhotoId>>::new());
     if on_deleted == OnDeleted::Fresh {
         for photo in s.catalog.photos().filter(|p| p.deleted) {
             if let Some(hash) = &photo.content_hash {
                 hashes.insert(hash.clone(), photo.id);
             }
             if let Source::File { path } = &photo.source {
-                paths.insert(path.clone(), photo.id);
+                paths.entry(path.clone()).or_default().push(photo.id);
             }
         }
     }
@@ -928,6 +935,40 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
     Ok(report)
 }
 
+/// Paths other work may have acquired while the import was preparing files.
+fn changed_originals(s: &Session, revision: u64) -> CatalogPaths {
+    use lightcraft_catalog::Aspects;
+    let mut paths = CatalogPaths::default();
+    let mut add = |photo: &Photo| {
+        if let Source::File { path } = &photo.source {
+            paths.add(path);
+        }
+    };
+    match s.catalog.photos_changed_since(revision, Aspects::FILE.with(Aspects::PRESENCE)) {
+        Some(ids) => ids.iter().filter_map(|id| s.catalog.photo(*id)).for_each(|photo| add(photo)),
+        None => s.catalog.photos().for_each(|photo| add(photo)),
+    }
+    paths
+}
+
+fn check_transfer_destinations(s: &Session, prepared: &mut Prepared) -> crate::Result<()> {
+    let Some(snapshot) = &prepared.transfer_catalog else { return Ok(()) };
+    if !std::sync::Arc::ptr_eq(&snapshot.library, &s.library_identity) {
+        return Err(crate::EngineError::Other("the library changed during import".into()));
+    }
+    let changed = changed_originals(s, snapshot.revision);
+    for item in &mut prepared.items {
+        if let PreparedItem::Ready(r) = item
+            && r.path != r.stored
+            && (snapshot.paths.reserves(Path::new(&r.stored)) || changed.reserves(Path::new(&r.stored)))
+        {
+            let reason = format!("a library photo now uses {}: the original and the placed file were kept", r.stored);
+            *item = PreparedItem::TransferFailed(r.path.clone(), reason);
+        }
+    }
+    Ok(())
+}
+
 /// Like [`commit_prepared`], leaving duplicate verification and removal to
 /// [`ImportCleanup::job`] after the last batch.
 pub fn commit_batch(
@@ -937,6 +978,7 @@ pub fn commit_batch(
     mut prepared: Prepared,
     cleanup: &mut ImportCleanup,
 ) -> crate::Result<ImportReport> {
+    check_transfer_destinations(s, &mut prepared)?;
     check_promotions(s, &mut prepared);
     let now = now.to_string();
     let mut report = ImportReport { scanned: prepared.scanned, skipped: prepared.skipped, ..Default::default() };
@@ -1029,7 +1071,14 @@ pub fn commit_batch(
                 for h in info.content_hash.iter().chain(&input_hash) {
                     batch.owners.insert(h.clone(), id);
                 }
-                for old in info.content_hash.iter().chain(&input_hash).filter_map(|h| trash_hash.get(h)).chain(trash_path.get(&stored)) {
+                for old in info
+                    .content_hash
+                    .iter()
+                    .chain(&input_hash)
+                    .filter_map(|h| trash_hash.get(h))
+                    .chain(trash_path.get(&path).into_iter().flatten())
+                    .chain(trash_path.get(&stored).into_iter().flatten())
+                {
                     if purged.insert(*old) {
                         purge.push(*old);
                     }
@@ -1150,7 +1199,7 @@ pub fn commit_batch(
     // A failed catalog commit must not mark the source as complete.
     s.complete_watched_copies(finished);
     if !placed.is_empty() {
-        finish_moves(s, placed, log0, &mut report);
+        finish_moves(s, placed, log0, &mut report, prepared.transfer_catalog.as_deref(), &trash_path);
     }
     Ok(report)
 }
@@ -1274,7 +1323,14 @@ fn note_no_backup_in_place(s: &Session, opts: &ImportOptions, id: PhotoId, repor
 /// still intact. Nothing is removed when the library can't be saved: saved is on disk, not just
 /// handed to the catalog log's thread, which looks at the folder only when it writes (issue #3240),
 /// so the log is flushed first.
-fn finish_moves(s: &mut Session, placed: Vec<(crate::import_move::Placed, Option<Result<PathBuf, String>>)>, log0: usize, report: &mut ImportReport) {
+fn finish_moves(
+    s: &mut Session,
+    placed: Vec<(crate::import_move::Placed, Option<Result<PathBuf, String>>)>,
+    log0: usize,
+    report: &mut ImportReport,
+    snapshot: Option<&TransferCatalog>,
+    trash_paths: &HashMap<String, Vec<PhotoId>>,
+) {
     // (saving here clears the pending ops, so the sidecars `execute` would auto-write are written here)
     let auto: Vec<Op> = if s.xmp.auto_write { s.pending_log.get(log0..).map(<[Op]>::to_vec).unwrap_or_default() } else { Vec::new() };
     let before = s.pending_log.len();
@@ -1285,8 +1341,28 @@ fn finish_moves(s: &mut Session, placed: Vec<(crate::import_move::Placed, Option
         }
         return;
     }
+    // Refresh the worker's survey after saving, and include originals added or relinked meanwhile.
+    let mut targets = LinkTargets::default();
+    let mut changes = LinkTargets::default();
+    if let Some(snapshot) = snapshot {
+        targets = snapshot.links.clone().and_then(|mut folders| folders.refresh(&std::sync::atomic::AtomicBool::new(false))).unwrap_or_default();
+        for path in changed_originals(s, snapshot.revision).paths() {
+            changes.add(path);
+        }
+    }
     for (p, backup) in placed {
         let from = p.src.to_string_lossy().to_string();
+        let fresh = trash_paths.get(&from).is_some_and(|ids| ids.iter().all(|id| s.catalog.photo(*id).is_none()));
+        let catalog_keep = snapshot
+            .filter(|snapshot| snapshot.paths.names_source(&p.src, fresh))
+            .map(|_| "a library photo already uses this file")
+            .or_else(|| targets.keep_reason(&p.src, fresh))
+            .or_else(|| changes.keep_reason(&p.src, false));
+        if let Some(why) = catalog_keep {
+            let reason = format!("{why}: the original stays; the photo uses the copy at {}", p.dst.display());
+            report.kept.push(Kept { path: from, reason });
+            continue;
+        }
         // a card is never wiped while the photo has one copy only: the backup is looked at again now,
         // as the destination is (a backup drive can be unplugged while the library is saved)
         let no_backup = match &backup {
