@@ -8,6 +8,11 @@
   The section has its own visibility control, and you can include the mixer in an Effect preset (#5491).
   Catalog format 43 stores the adjustments.
 
+### Fast strokes with the Remove tool have no gaps
+- A quick stroke with Remove, Heal, Clone or Content-Aware Fill now follows the pointer from press to release,
+  including quick turns with a small brush. Before, it could start late and leave parts of the path unretouched.
+  Strokes you already made keep their look.
+
 ### Crop to Frame finds the frame on more camera scans
 - Crop to Frame in the Convert Negative panel now reads the holder and the bare film around the picture before it looks
   at the film's size. That helps most with 120 film in a holder that covers the film's edges, 35 mm film that fills the
@@ -316,15 +321,30 @@
   Performance ▸ AI masks shows which. Apple silicon Macs with macOS 15 or later are unchanged (#2251).
 
 ### Move Files to Trash in the app
-- On macOS and other Unix systems, choose **Photo ▸ Move Files to Trash…** or use a photo's grid menu. The app asks
-  first, then moves the files and their unshared XMP sidecars in the background. ✕ on the activity row stops after
+- On macOS, Windows, Linux and other Unix systems, choose **Photo ▸ Move Files to Trash…** or use a photo's grid menu.
+  The app asks first, then moves the files and their unshared XMP sidecars in the background. ✕ on the activity row stops after
   the file in hand, and the photos not reached stay in the library.
 - In Recently Deleted, **Move All Files in Recently Deleted to Trash…** does the same for everything there.
 - If a disk has no Trash, a separate question comes after the rest has moved, before anything is erased. Erased
   files can't come back. That erase runs in the foreground.
 - Undo and Redo of the step move the files in the background.
 - MCP clients now need the server option `--allow-trash-files` to move files to the Trash or to redo such a move.
-- Not available on Windows or in the browser.
+- On Windows (issue #1849) the files go to the Recycle Bin, and Explorer can restore them too. Windows deletes a file
+  for good when it can't put it there. LightCraft doesn't let it: a photo on a network share, a memory card or a disk
+  whose Recycle Bin is turned off stays where it is until you answer the separate question about erasing it, and a file
+  larger than the Recycle Bin stays too. If Windows cannot identify the drive, the move fails. Paths recorded with
+  forward slashes also work for Trash, Undo and Redo on Windows. Trash refuses paths with a file or folder name
+  ending in a dot or space, because Windows could shorten the name and select a different file.
+  A photo that stays in the library protects the file Windows opens for its recorded path and the sidecars it may use.
+  A file that Undo puts back has the access rights of its folder again, so other accounts on the computer can open it.
+- If Windows reports a move and LightCraft cannot verify where the photo's file went, LightCraft tells you to look for
+  it in the Recycle Bin and the photo stays in the library. When that happens to a sidecar the photo still leaves the
+  library, and `photo.trashFiles` names the sidecar in `sidecarsLost`. The command keeps the file report with `notSaved`
+  if the catalog cannot be saved after a file is erased or its location becomes unknown. Undo and Redo also preserve
+  lost-file warnings when the catalog cannot be saved.
+- Delete in a Local folder on Windows now asks to move the files to the Recycle Bin, as on the other systems. It used to
+  put the photos in Recently Deleted.
+- Not available in the browser.
 
 ### Reload from Disk picks up a corrected camera or lens name
 - Reload from Disk (`photo.reload`) now takes the camera, make, lens and lens make names the file states, for the
@@ -829,6 +849,22 @@ The bottom bar shows which photo of the grid and filmstrip is active, such as 61
 - Copying or moving photos into the library first asks whether the library's folder can be written to, and copies nothing
   if it can't. A slow drive no longer holds the window while it answers, and the import can be cancelled meanwhile
   (issue #6873).
+
+### A person's page no longer offers someone else's faces, nor faces like everybody's
+- A person's More faces left out nobody: a face that looked a little like them was offered even when it looked much more
+  like someone already named, so when two people look alike, one's page offered the other's faces. And poor faces
+  (tiny, blurred, from behind), which look a little like everybody, filled the pages of people with many photos.
+  A face is now offered only when it looks clearly more like this person than like anyone else already named, by the
+  same margin as name suggestions. The check covers up to 2,000 of the faces most like the person and shares the
+  page's time budget with scoring. Rival checks can run a small batch past the deadline so checked suggestions can
+  appear while scoring continues. The next pass picks up new embeddings from the scan, and suggestions already shown
+  stay visible until they are checked again.
+- Settings ▸ Faces ▸ Matching ▸ Ignore a person's odd faces (from behind, misnamed), off by default: a person's faces
+  far from their average face (a head from behind, a dark profile, someone else named by mistake) no longer count
+  when their page looks for faces like theirs, nor when it checks a face is clearly more like them than like anyone
+  else. In a library where one person's 776 faces included 37 such, nearly every face offered on their page was a
+  back of a head; with it on, the page offers their face. Fewer suggestions, though, for photos of someone that look
+  very different (as a child, thirty years later). Agents: `faces.matching {skipOdd}`.
 
 ## 0.24.0 (2026-12-24)
 

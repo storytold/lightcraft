@@ -33,7 +33,7 @@
 //! - Undo when another file took the trashed file's name in the Trash: it is not put back.
 //! - A Trash whose folder name is not valid text works the same.
 //! - Photos on a disk the system says has no Trash are named before any file there is touched;
-//!   when erasing was asked for, one real attempt per folder confirms it first.
+//!   when erasing was asked for, a real attempt confirms it first.
 //! - A cancelled job keeps the photos it did not reach; a job that ends in another library, or
 //!   on a photo that changed, puts the files back.
 //! - Renaming and Undo wait while files move; a second job waits for the first.
@@ -82,7 +82,7 @@ use crate::trash::{Bin, BinError, Scratch, TrashHere};
 use crate::trash_job::{FileMarks, TrashPlan};
 
 impl Scratch {
-    fn new(tag: &str) -> Self {
+    pub(super) fn new(tag: &str) -> Self {
         let mut dir = Scratch::claim(tag);
         // On macOS `temp_dir()` can be reached through the `/var` symlink.
         dir.0 = dir.0.canonicalize().unwrap();
@@ -91,13 +91,13 @@ impl Scratch {
         dir
     }
 
-    fn file(&self, rel: &str, contents: &str) -> String {
+    pub(super) fn file(&self, rel: &str, contents: &str) -> String {
         let p = self.0.join("photos").join(rel);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(&p, contents).unwrap();
         p.to_string_lossy().to_string()
     }
-    fn at(&self, rel: &str) -> String {
+    pub(super) fn at(&self, rel: &str) -> String {
         self.0.join("photos").join(rel).to_string_lossy().to_string()
     }
 }
@@ -148,13 +148,13 @@ fn bin(dir: &Scratch) -> Arc<FolderBin> {
     Arc::new(FolderBin { dir: dir.0.join("bin"), ..FolderBin::default() })
 }
 
-fn session(dir: &Scratch) -> Session {
+pub(super) fn session(dir: &Scratch) -> Session {
     let mut s = Session::new();
     s.trash = bin(dir);
     s
 }
 
-fn add(s: &mut Session, path: &str) -> u64 {
+pub(super) fn add(s: &mut Session, path: &str) -> u64 {
     let id = s.catalog.alloc_photo_id();
     let name = Path::new(path).file_name().unwrap().to_string_lossy().to_string();
     let p = Photo::new(id, Source::File { path: path.into() }, &name, "JPEG", 60, 40, "2026-01-01T10:00:00");
@@ -162,22 +162,22 @@ fn add(s: &mut Session, path: &str) -> u64 {
     id.0
 }
 
-fn exists(path: &str) -> bool {
+pub(super) fn exists(path: &str) -> bool {
     Path::new(path).exists()
 }
 
-fn in_bin(dir: &Scratch) -> Vec<String> {
+pub(super) fn in_bin(dir: &Scratch) -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(dir.0.join("bin")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
     v.sort();
     v
 }
 
-fn has(s: &Session, id: u64) -> bool {
+pub(super) fn has(s: &Session, id: u64) -> bool {
     s.catalog.photo(PhotoId(id)).is_some()
 }
 
 /// (Photo commands want a selection to be enabled, whatever `ids` says.)
-fn run(s: &mut Session, command: &str, ids: &[u64], more: Value) -> crate::Result<Value> {
+pub(super) fn run(s: &mut Session, command: &str, ids: &[u64], more: Value) -> crate::Result<Value> {
     select(s, ids);
     let mut params = json!({"ids": ids});
     if let (Some(p), Some(m)) = (params.as_object_mut(), more.as_object()) {
@@ -190,7 +190,7 @@ fn try_trash(s: &mut Session, ids: &[u64]) -> crate::Result<Value> {
     job(s, ids, &[], &RealFs)
 }
 
-fn trash(s: &mut Session, ids: &[u64]) -> Value {
+pub(super) fn trash(s: &mut Session, ids: &[u64]) -> Value {
     try_trash(s, ids).unwrap()
 }
 
@@ -1466,6 +1466,126 @@ fn a_file_a_redo_could_not_take_is_taken_at_the_next_redo() {
     assert!(!exists(&a) && !has(&s, id));
     s.execute("edit.undo", &json!({})).unwrap();
     assert!(exists(&a) && in_bin(&dir).is_empty());
+}
+
+/// A Trash that loses the files with an extension the nth time it is asked for one: gone from its folder, and it can't
+/// say where to.
+struct Loses(FolderBin, &'static str, usize);
+
+impl Bin for Loses {
+    fn trash(&self, path: &Path) -> Result<Option<PathBuf>, BinError> {
+        let at = self.0.trash(path)?;
+        let asked = self.0.calls.lock().unwrap().iter().filter(|p| *p == path).count();
+        if asked == self.2 && path.extension().is_some_and(|x| x == self.1) { Err(BinError::Lost("look in the Recycle Bin".into())) } else { Ok(at) }
+    }
+}
+
+/// A session whose Trash is a [`Loses`].
+fn losing(dir: &Scratch, extension: &'static str, nth: usize) -> Session {
+    let mut s = Session::new();
+    s.trash = Arc::new(Loses(FolderBin { dir: dir.0.join("bin"), ..FolderBin::default() }, extension, nth));
+    s
+}
+
+/// Undo or redo, and what it said.
+fn step(s: &mut Session, command: &str) -> String {
+    s.execute(command, &json!({})).unwrap()[if command == "edit.undo" { "undone" } else { "redone" }].as_str().unwrap().to_string()
+}
+
+/// A redo whose move takes the file away without saying where (Windows can) doesn't say that the file stayed: it tells
+/// where to look for it, and so does the undo, until the file is back.
+#[test]
+fn a_file_a_redo_loses_is_not_said_to_be_where_it_was() {
+    let dir = Scratch::new("redo-loses");
+    let (a, sidecar) = (dir.file("a.jpg", "A"), dir.file("a.xmp", "<xmp/>"));
+    let mut s = losing(&dir, "jpg", 2);
+    let id = add(&mut s, &a);
+    trash(&mut s, &[id]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(exists(&a) && exists(&sidecar));
+    let redone = step(&mut s, "edit.redo");
+    assert!(redone.contains("1 file is gone from its folder (look in the Recycle Bin)") && !redone.contains("where it was"), "{redone}");
+    assert!(!exists(&a) && !exists(&sidecar) && !has(&s, id));
+    let undone = step(&mut s, "edit.undo");
+    assert!(undone.contains("1 file is gone from its folder (look in the Recycle Bin)"), "{undone}");
+    assert!(!exists(&a) && exists(&sidecar) && has(&s, id), "the sidecar came back");
+    // found and put back by hand: nothing more to say, and it isn't taken again
+    let lost = in_bin(&dir).into_iter().find(|name| name.ends_with("a.jpg")).unwrap();
+    std::fs::rename(dir.0.join("bin").join(lost), &a).unwrap();
+    for command in ["edit.redo", "edit.undo"] {
+        let said = step(&mut s, command);
+        assert!(!said.contains("gone") && !said.contains("lost") && exists(&a), "{said}");
+    }
+    // another file under its name is not taken for it
+    std::fs::remove_file(&a).unwrap();
+    dir.file("a.jpg", "another");
+    step(&mut s, "edit.redo");
+    let undone = step(&mut s, "edit.undo");
+    assert!(undone.contains("1 file was lost, and the file under its name now may be another one (look in the Recycle Bin)"), "{undone}");
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "another");
+}
+
+/// An original that the move itself loses: its photos stay, for the person to locate it, and the answer doesn't say that
+/// nothing changed. What was known of the file is forgotten.
+#[test]
+fn an_original_the_trash_loses_keeps_its_photos_and_is_not_said_to_be_unchanged() {
+    let dir = Scratch::new("first-loses");
+    let (locked, a, sidecar) = (dir.file("locked.jpg", "L"), dir.file("a.jpg", "A"), dir.file("a.xmp", "<xmp/>"));
+    let mut s = losing(&dir, "jpg", 1);
+    let ids = [add(&mut s, &locked), add(&mut s, &a), add(&mut s, &a)];
+    s.media.availability.found(&a);
+    let said = try_trash(&mut s, &ids).unwrap_err().to_string();
+    assert!(said.contains("look in the Recycle Bin") && !said.contains("nothing was changed"), "{said}");
+    assert!(!exists(&a) && exists(&sidecar) && exists(&locked));
+    assert!(ids.iter().all(|id| has(&s, *id)), "both photos of the lost file stay too");
+    assert_ne!(s.media.availability.known(&a), Some(true), "it isn't there any more");
+}
+
+/// The window shows the first reason only: a lost file's comes before that of a file that stayed, whether or not other
+/// photos left.
+#[test]
+fn a_lost_file_is_told_of_before_one_that_stayed() {
+    for (other, leaves) in [("b.png", 1), ("nas/b.png", 0)] {
+        let dir = Scratch::new(&format!("lost-first-{leaves}"));
+        let (locked, a, b) = (dir.file("locked.jpg", "L"), dir.file("a.jpg", "A"), dir.file(other, "B"));
+        let mut s = losing(&dir, "jpg", 1);
+        let ids = [&locked, &a, &b].map(|file| add(&mut s, file));
+        let r = trash(&mut s, &ids);
+        assert_eq!(r["removed"], leaves, "{r}");
+        let failed: Vec<_> = r["failed"].as_array().unwrap().iter().map(|f| f["id"].as_u64().unwrap()).collect();
+        assert_eq!(failed, [ids[1], ids[0]], "{r}");
+    }
+}
+
+/// Another library was opened meanwhile: what the Trash lost does not come back, and the note says so.
+#[test]
+fn putting_back_says_which_file_is_lost() {
+    let dir = Scratch::new("lost-put-back");
+    let (a, b) = (dir.file("a.jpg", "A"), dir.file("b.png", "B"));
+    let mut s = losing(&dir, "jpg", 1);
+    let ids = [PhotoId(add(&mut s, &a)), PhotoId(add(&mut s, &b))];
+    let never = AtomicBool::new(false);
+    let plan = TrashPlan::new(&s, &ids, "photo.trashFiles").unwrap();
+    let survey = plan.survey(&never, None);
+    let work = plan.resolve(&s, survey).unwrap().work_real(&never, None);
+    let note = work.put_back(&mut s).unwrap_or_default();
+    assert!(note.contains("look in the Recycle Bin"), "{note}");
+    assert!(!exists(&a) && exists(&b), "the other one is back");
+}
+
+/// A sidecar that the move loses is neither in the Trash nor left in its folder: the answer names it, and so does undo.
+#[test]
+fn a_sidecar_the_trash_loses_is_told_of() {
+    let dir = Scratch::new("sidecar-lost");
+    let (a, sidecar) = (dir.file("a.jpg", "A"), dir.file("a.xmp", "<xmp/>"));
+    let mut s = losing(&dir, "xmp", 1);
+    let id = add(&mut s, &a);
+    let r = trash(&mut s, &[id]);
+    assert_eq!((&r["removed"], &r["trashed"], &r["sidecarsLeft"]), (&json!(1), &json!(1), &json!(0)), "{r}");
+    assert_eq!(r["sidecarsLost"], json!([{"path": sidecar, "why": "look in the Recycle Bin"}]), "{r}");
+    let undone = step(&mut s, "edit.undo");
+    assert!(undone.contains("1 file is gone from its folder (look in the Recycle Bin)"), "{undone}");
+    assert!(exists(&a) && !exists(&sidecar) && has(&s, id));
 }
 
 #[test]

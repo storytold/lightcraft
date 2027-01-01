@@ -178,6 +178,7 @@ mod titlebar;
 mod toast_live;
 mod tool_overlay;
 mod trash_files;
+mod undo_drag;
 mod unsaved;
 mod vectorscope;
 mod view_cost;

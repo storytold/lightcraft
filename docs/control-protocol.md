@@ -352,7 +352,8 @@ is `{ops, error}` (else `null`), `library.info` reports `unsavedOps` / `unsavedE
 shows a warning (widget `indicator:unsaved`). The exceptions to `ok: false` are Edit In
 (`photo.editExternal`, `photo.editInExternal`, `photo.editInPhotoCraft`): the copies it made are files the caller
 must learn of, so it replies `ok: true` with them and the save's error as `notSaved` in the result. So do
-`photo.trashFiles` and `library.emptyRecentlyDeleted` when they erased files for good: the report of them comes back.
+`photo.trashFiles` and `library.emptyRecentlyDeleted` when they report erased or lost files. Undo and Redo also keep
+their warnings about lost Trash files alongside `notSaved`.
 So do `mask.importEffects` and `preset.import` when the mask effects they added could not be written: their rows come back.
 So do `app.export` and `export.contactSheet` when the History boundaries of the files they wrote could not be saved.
 `lightcraft-cli run`, `lightcraft-cli snapshot` and the MCP `command_batch` tool still count that step as failed.
@@ -697,7 +698,7 @@ one pixel.
   the tiles of a new mask open with `ui.clickWidget` on `button:maskNewToggle`, and the overlay settings with
   `ui.clickWidget` on `button:maskOverlayOptions`). Replies are printed to stdout. A failed request
   (`"ok": false`) does not stop the script — the remaining lines and the final screenshot still
-  run — but the exit status is non-zero when any request failed (an Edit In, export, erased-files, preset import or mask effect
+  run — but the exit status is non-zero when any request failed (an Edit In, export, Trash report, preset import or mask effect
   import result with `notSaved`, an export without `background: true` that lists a photo with an `error` in `files`, and an Edit In or Open
   Original with a text in `failed` or photos in `notMade`, count as failed), as with
   `run --keep-going`, so

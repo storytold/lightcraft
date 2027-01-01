@@ -92,8 +92,12 @@ pub enum Gesture {
         /// how many points it had then; `None` until it first does (its undo step is open meanwhile).
         live: Option<(f64, usize)>,
     },
+    /// A primary press with a Remove brush, with its library, photo and brush mode.
     Spot {
+        /// Empty when the press hit an existing spot, so a drag can move that spot.
         points: Vec<Point>,
+        press: Pos2,
+        owner: (u64, PhotoId, &'static str),
     },
     /// Remove tool: dragging spot `spot`'s target (or its source), from normalized pointer position `last`.
     SpotMove {
@@ -462,6 +466,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if !navigating && !selecting_area {
         let tv = ToolView { right, map: &map, frame: &frame, d: &d, id, split, native, aspect, painted_at: &painted_at };
         tool_interaction(app, ui, &resp, &tv, &Views { img_rect, target_rect, before_img, before_target, areas: &areas, main_area, canvas });
+    } else {
+        app.cancel_spot_stroke();
     }
     // Space held over a tool: the view's hand takes the pointer from it (#1895)
     crate::space_hand::interact(app, ui, canvas, (main_area, img_rect), split.then(|| (areas[0], before_img)));
@@ -1308,6 +1314,13 @@ fn general_route(right: RightPanel, tool: &str) -> bool {
 /// Route the pointer to the right panel's tool on the photo, or to the general interactions.
 fn tool_interaction(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, tv: &ToolView, v: &Views) {
     let (map, d) = (tv.map, tv.d);
+    // An undo or a script may have ended a drag's undo step: then the drag is over, though the button is still down
+    // (issue #7153).
+    if matches!(app.gesture, Some(Gesture::MaskHandle { .. } | Gesture::LensBlurArea { .. } | Gesture::Targeted { .. }))
+        && app.session.interaction_serial().is_none()
+    {
+        app.gesture = None;
+    }
     if app.ui.cancel_stale_grading_pick(&app.session) {
         point_pick::forget_focus(ui);
         return;
@@ -1321,6 +1334,7 @@ fn tool_interaction(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Res
         }
     }
     if brush_drag(app, ui, resp, tv.right, map) {
+        app.cancel_spot_stroke();
         return;
     }
     match tv.right {
