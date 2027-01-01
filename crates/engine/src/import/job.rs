@@ -339,13 +339,6 @@ impl RestoreStamp {
             created: meta.creation_time(),
         })
     }
-
-    /// Whether this is still the file that `seen` was, under whatever name (a rename changes the ctime).
-    pub(crate) fn same_after_rename(self, seen: Self) -> bool {
-        #[cfg(unix)]
-        let seen = Self { identity: (seen.identity.0, seen.identity.1, self.identity.2, self.identity.3), ..seen };
-        self == seen
-    }
 }
 
 pub(crate) fn restore_stamp(path: &str) -> Option<RestoreStamp> {

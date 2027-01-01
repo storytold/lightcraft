@@ -344,9 +344,9 @@ fn a_found_packet_moves(sibling: bool, stuck: bool, replaced: bool) {
     s.execute("library.import", &json!({"paths": [a, b.with_extension("dng")]})).unwrap();
     let id = s.catalog.photos().find(|p| p.file_name == "a.jpg").unwrap().id;
     let ending = SidecarEnding::of(&sidecar, &a.to_string_lossy()).unwrap();
-    let seen = sidecar_stamp(&sidecar).unwrap();
+    let seen = crate::sidecar::sidecar_content(&sidecar);
     s.apply_system(Op::SetSidecarReadProfile { id, profile: Some("lc.color".into()) }).unwrap();
-    s.found_sidecars.lock().unwrap().insert(id, vec![crate::sidecar::FoundSidecar { endings: vec![ending], saved: false, seen: vec![seen] }]);
+    s.found_sidecars.lock().unwrap().insert(id, vec![crate::sidecar::FoundSidecar { endings: vec![ending], saved: false, seen }]);
     if replaced {
         let other = lightcraft_meta::Metadata { title: Some("Never read".into()), ..Default::default() };
         std::fs::write(&sidecar, lightcraft_meta::write_xmp(&other, None)).unwrap();

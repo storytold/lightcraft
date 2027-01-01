@@ -2156,6 +2156,29 @@ fn a_saved_sidecar_replaced_before_the_relink_counts_as_unread() {
     }
 }
 
+/// Nor when it was changed in place to a packet of the same length, with its date put back (review of #6787).
+#[test]
+fn a_saved_sidecar_changed_with_its_date_and_size_kept_counts_as_unread() {
+    for (record, sidecar, naming, folder) in SAVED_AND_FOUND {
+        let case = format!("{record:?}, {folder}");
+        let dir = super::TestDir::new("find-saved-changed-in-place");
+        let (mut s, one, plan) = saved_photo_found(&dir, record, sidecar, folder);
+        let saved = dir.join("real").join(sidecar);
+        let before = std::fs::metadata(&saved).unwrap();
+        std::fs::write(&saved, saved_titled("Other")).unwrap();
+        std::fs::File::options().write(true).open(&saved).unwrap().set_modified(before.modified().unwrap()).unwrap();
+        let after = std::fs::metadata(&saved).unwrap();
+        assert_eq!((after.len(), after.modified().unwrap()), (before.len(), before.modified().unwrap()), "{case}");
+        s.execute("library.findMissing", &plan.to_json()).unwrap();
+        s.execute("library.xmpPreferences", &json!({"autoWrite": true, "naming": naming})).unwrap();
+        for rating in [4, 5] {
+            s.execute("photo.rate", &json!({"ids": [one.0], "rating": rating})).unwrap();
+            let packet = lightcraft_meta::parse_xmp(&std::fs::read_to_string(&saved).unwrap()).unwrap().metadata;
+            assert_eq!((packet.rating, packet.title.as_deref()), (Some(rating), Some("Other")), "{case}");
+        }
+    }
+}
+
 /// Only what the search itself saw counts: neither a plan that says a sidecar was read, nor a sidecar that was replaced
 /// after the search, makes the next save remove a title LightCraft never read (review of #6787).
 #[test]
@@ -2287,6 +2310,61 @@ fn an_import_leaves_the_sidecar_it_did_not_read_unread() {
         s.execute("photo.rate", &json!({"ids": ids, "rating": 4})).unwrap();
         let saved = lightcraft_meta::parse_xmp(&std::fs::read_to_string(place.join("photo.jpg.xmp")).unwrap()).unwrap().metadata;
         assert_eq!((saved.rating, saved.title.as_deref()), (Some(4), Some("Teton dawn")), "{mode}");
+    }
+}
+
+/// A photo's only sidecar was saved here, or read as LightCraft's own, and then another library puts one beside the photo
+/// under the other name: its title was never read, so it stays at every save there, also after a restart. Both are this
+/// library's from then on, so a title that is given and cleared goes from each (review of #6787).
+#[test]
+fn a_sidecar_put_beside_the_only_one_a_photo_saved_is_unread() {
+    // (what the import finds, whether the photo is from before the read record, and whether this library saves first)
+    let cases = [
+        (None, false, true),
+        (None, true, true),
+        (Some(titled("")), false, true),
+        (Some(saved_titled("")), false, true),
+        (Some(saved_titled("")), false, false),
+    ];
+    for (n, (found, no_record, save_first)) in cases.into_iter().enumerate() {
+        for restarted in [false, true] {
+            let case = format!("case {n}, restarted {restarted}");
+            let dir = super::TestDir::new(&format!("sidecar-beside-saved-{n}-{restarted}"));
+            let title = |name: &str| lightcraft_meta::parse_xmp(&std::fs::read_to_string(dir.join(name)).unwrap()).unwrap().metadata.title;
+            let file = dir.join("photo.jpg");
+            super::xmp::write_jpeg_xmp(&file, &lightcraft_meta::write_xmp(&lightcraft_meta::Metadata::default(), None));
+            if let Some(found) = &found {
+                std::fs::write(dir.join("photo.xmp"), found).unwrap();
+            }
+            let mut s = Session::new().with_fs();
+            s.open_library(dir.join("library"), false).unwrap();
+            let ids = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap()["imported"].clone();
+            if no_record {
+                let id = PhotoId(ids[0].as_u64().unwrap());
+                s.apply_system(lightcraft_catalog::Op::SetSidecarReadProfile { id, profile: None }).unwrap();
+            }
+            if save_first {
+                s.execute("library.xmpPreferences", &json!({"autoWrite": true, "naming": "stem"})).unwrap();
+                s.execute("photo.rate", &json!({"ids": ids, "rating": 3})).unwrap();
+            }
+            std::fs::write(dir.join("photo.jpg.xmp"), saved_titled("Teton dawn")).unwrap();
+            if restarted {
+                s.close_library().unwrap();
+                s.open_library(dir.join("library"), false).unwrap();
+            }
+            s.execute("library.xmpPreferences", &json!({"autoWrite": true, "naming": "full"})).unwrap();
+            for rating in [4, 5] {
+                s.execute("photo.rate", &json!({"ids": ids, "rating": rating})).unwrap();
+                assert_eq!(title("photo.jpg.xmp").as_deref(), Some("Teton dawn"), "{case}: rated {rating}");
+            }
+            for (naming, name) in [("full", "photo.jpg.xmp"), ("stem", "photo.xmp")] {
+                s.execute("library.xmpPreferences", &json!({"naming": naming})).unwrap();
+                s.execute("photo.setMeta", &json!({"ids": ids, "title": "Mine"})).unwrap();
+                assert_eq!(title(name).as_deref(), Some("Mine"), "{case}: {name}");
+                s.execute("photo.setMeta", &json!({"ids": ids, "title": ""})).unwrap();
+                assert_eq!(title(name), None, "{case}: {name} cleared");
+            }
+        }
     }
 }
 

@@ -503,8 +503,8 @@ pub struct Photo {
     /// The photo's profile id when another app's XMP sidecar (one without LightCraft's develop settings, `lc:settings`)
     /// was last read into it: an import, Read Metadata from File, a re-read. LightCraft's read never applies that
     /// sidecar's profile reference (`crs:Look`), so its first save beside it keeps the reference while the photo still
-    /// has this profile, and removes it once the profile changed (the engine's sidecar save). `None` when no such
-    /// sidecar was read, or a save has since written LightCraft's settings beside the reference. After `.xmp/` or
+    /// has this profile, and removes it once the profile changed (the engine's sidecar save). `None`, or an empty id, when
+    /// no such sidecar was read, or a save has since written LightCraft's settings beside the reference. After `.xmp/` or
     /// `.CR3.xmp/` when it was the sidecar beside the file that was read, named so after the photo's stem, not a packet in
     /// the file or in a catalog (the engine's `sidecar_read`); then, after one more `/`, that of the other one when it was
     /// read before that and not saved since (`sidecar_read_before`); then that of another one this library saved since (the

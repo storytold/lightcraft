@@ -136,12 +136,12 @@ the only copy of those edits outside that application's catalog. Saving never dr
   lists them in `lc:unread` (property names separated by spaces), so later saves keep them too. A property leaves the
   list once LightCraft has a value for it, and the list goes once the sidecar has been read; from then on, clearing
   the field clears it in the file (issue #6544). `lc:settings` in the file is no proof of a read, as another library can
-  have written it: the library records which of a photo's two sidecars it read, also when it read both, and the other
-  one once it saved that.
-  Only a photo without a record (it was added by an earlier version, or what LightCraft last read or saved was a
-  sidecar of its own, with no other one beside the photo that it doesn't know) still takes it for one, until the photo is relinked to a file in another folder or with another name.
+  have written it: the library records which of a photo's two sidecars it read, also when it read both, and which one it
+  saved, so that one put beside the photo later counts as unread.
+  Only a photo without a record (it was added by an earlier version and not saved since while it had one sidecar, or the
+  library saved both of its sidecars) still takes it for one, until the photo is relinked to a file in another folder or with another name.
   After Find Missing Photos, Locate Folder or Synchronize Folder pointed the photo at another path that has the sidecars it
-  had read or saved beside it, those count as read or saved only while they are unchanged since the search and the library
+  had read or saved beside it, those count as read or saved only while what they hold is unchanged since the search and the library
   stays open.
 - The **capture time** (`exif:DateTimeOriginal`, `photoshop:DateCreated`) and **GPS** (`exif:GPSLatitude`,
   `exif:GPSLongitude`) are replaced only when LightCraft has a value; otherwise the file's stay.

@@ -197,7 +197,7 @@ impl Session {
             if read.known == KnownBy::Found {
                 let at_path = photo.is_some_and(|p| p.library_file() == Some(read.path.as_str()));
                 if let Some(now) = crate::sidecar::SidecarEnding::of(&repair.to, &read.path).filter(|_| at_path) {
-                    self.found_sidecar_moved(read.photo, &read.ending, &now, &repair.from, &repair.to);
+                    self.found_sidecar_moved(read.photo, &read.ending, &now);
                 }
                 continue;
             }
@@ -413,7 +413,7 @@ impl Session {
             let ending = there.and_then(|there| crate::sidecar::SidecarEnding::of(there, read.destination));
             if read.known == KnownBy::Found {
                 if let (Some(there), Some(ending)) = (there, &ending) {
-                    self.found_sidecar_moved(read.photo.id, &read.ending, ending, &read.source, there);
+                    self.found_sidecar_moved(read.photo.id, &read.ending, ending);
                 }
                 continue;
             }

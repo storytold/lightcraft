@@ -1337,7 +1337,8 @@ fn the_profile_at_a_sidecar_read_survives_a_restart() {
         } else {
             assert_eq!(look.as_ref().and_then(|l| l["name"].as_str()), Some("Their Profile"), "kept: {look:?}");
         }
-        assert_eq!(s.catalog.photo(photo).unwrap().sidecar_read_profile, None, "the save wrote our settings beside it");
+        let read = crate::sidecar::sidecar_read(s.catalog.photo(photo).unwrap());
+        assert_eq!(read, Some((crate::sidecar::NONE_READ, None)), "the save wrote our settings beside it");
         let _ = std::fs::remove_dir_all(&src);
         let _ = std::fs::remove_dir_all(&lib);
     }

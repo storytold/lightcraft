@@ -1675,15 +1675,15 @@ pub struct FoundSidecar {
     pub(crate) endings: Vec<SidecarEnding>,
     /// This library saved it, which doesn't say that it read all of it ([`UNREAD`]).
     pub(crate) saved: bool,
-    /// Which file it was, and each copy that a move made of that very one. None before the search looked.
-    pub(crate) seen: Vec<crate::import::RestoreStamp>,
+    /// What it held. `None` before the search looked.
+    pub(crate) seen: Option<crate::rename::PacketVersion>,
 }
 
 /// The sidecars that a photo with the read record `record` and the file `path` knows as its own, for a search to look at
 /// ([`SameFolders::seen_beside`]), the last one read first. Without a record, each one with LightCraft's settings is taken
 /// for this library's ([`ProfileAtSave::ours`]), also one that ends in `.XMP`, as a save keeps that.
 pub(crate) fn known_sidecars(record: Option<&str>, path: &str) -> Vec<FoundSidecar> {
-    let known = |ending: &str, saved| FoundSidecar { endings: vec![SidecarEnding(ending.to_string())], saved, seen: Vec::new() };
+    let known = |ending: &str, saved| FoundSidecar { endings: vec![SidecarEnding(ending.to_string())], saved, seen: None };
     let Some(record) = record else {
         let full = Path::new(path).extension().map(|extension| format!(".{}", extension.to_string_lossy()));
         let names = std::iter::once("").chain(full.as_deref());
@@ -1721,14 +1721,19 @@ pub(crate) fn read_record(p: &Photo, beside_file: Option<&SidecarEnding>) -> Str
     record(profile, Some(read), before.as_ref(), sidecar_saved(p).as_ref())
 }
 
-/// The record of `p` once the packet `sc` was read into it. `None` for LightCraft's own, unless the photo's other sidecar
-/// was read and not saved since, or is there and `p` has a record: only a record can say that it was read, or was not.
+/// The record of `p` once the packet `sc` was read into it. LightCraft's own counts as saved here, unless the photo's other
+/// sidecar was read and not saved since, or is there and `p` has a record: only a record can say that it was read, or was
+/// not. `None` for LightCraft's own in a photo without a record, or from elsewhere than a sidecar.
 fn record_after_read(p: &Photo, sc: &SidecarData) -> Option<String> {
     let read = sc.beside_file.as_ref();
     if !sc.is_recorded() {
         let other_read = read.is_some_and(|read| sidecars_read(p).any(|before| before != *read));
         let other_there = p.sidecar_read_profile.is_some() && sc.other_beside.is_some();
-        return (other_read || other_there).then(|| read_record(p, read));
+        if other_read || other_there {
+            return Some(read_record(p, read));
+        }
+        // (one put beside it later is not this library's)
+        return read.filter(|_| p.sidecar_read_profile.is_some()).map(|saved| record(NONE_READ, None, None, Some(saved)));
     }
     match &sc.other_beside {
         Some(other) if p.sidecar_read_profile.is_none() => Some(record(&p.develop.profile.id, read, None, Some(other))),
@@ -1750,16 +1755,21 @@ fn record(profile: &str, read: Option<&SidecarEnding>, before: Option<&SidecarEn
     if endings.is_empty() { profile.to_string() } else { format!("{endings}/{profile}") }
 }
 
-/// The op for `p` once its sidecar was saved to `path`, one that was read, or any when the record names none: LightCraft's
-/// settings in it say the rest. A record stays only where the photo's other sidecar was read, as nothing else tells that, or
-/// is there without the record naming it (`other_there`), as one that only a search saw: it can be another library's.
-fn sidecar_settled(p: &Photo, path: &Path, other_there: bool) -> Op {
+/// The op for `p` once its sidecar was saved to `path`, one that was read, or any when the record names none. The record says
+/// which one was saved, as another one can be put beside it later, and which other one was read. None stays only for a photo
+/// whose two sidecars are both this library's, as it has no place for that (`other_beside`: there is another one,
+/// `other_there`: one that the record doesn't know, as one that only a search saw: it can be another library's). No op when
+/// the record stays as it is.
+fn sidecar_settled(p: &Photo, path: &Path, other_there: bool, other_beside: bool) -> Option<Op> {
     let other = sidecars_read(p).find(|read| !is_sidecar_of(p, read, path));
-    let profile = (other.is_some() || other_there).then(|| {
-        let saved = file_path(p).and_then(|original| SidecarEnding::of(path, original));
-        record(sidecar_read(p).map_or(NONE_READ, |(profile, _)| profile), other.as_ref(), None, saved.as_ref())
-    });
-    Op::SetSidecarReadProfile { id: p.id, profile }
+    let saved = file_path(p).and_then(|original| SidecarEnding::of(path, original));
+    let profile = if other.is_some() || other_there {
+        Some(record(sidecar_read(p).map_or(NONE_READ, |(profile, _)| profile), other.as_ref(), None, saved.as_ref()))
+    } else {
+        // (LightCraft's settings are in it now: no profile to go on comparing with)
+        saved.filter(|_| !other_beside).map(|saved| record(NONE_READ, None, None, Some(&saved)))
+    };
+    (profile != p.sidecar_read_profile).then_some(Op::SetSidecarReadProfile { id: p.id, profile })
 }
 
 /// The op for `p` once its sidecar was saved to `path`, which is not the one that was read ([`sidecar_saved`]). `None`
@@ -1835,15 +1845,15 @@ pub(crate) struct SameFolders(HashMap<(PathBuf, PathBuf), bool>);
 
 #[cfg(test)]
 thread_local! {
-    /// How many times this thread asked the disk whether two sidecars are one, or which file one is (tests only).
+    /// How many times this thread asked the disk whether two sidecars are one, or what one holds (tests only).
     pub(crate) static ENTRIES_COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Which file the sidecar `at` is now.
-pub(crate) fn sidecar_stamp(at: &Path) -> Option<crate::import::RestoreStamp> {
+/// What the sidecar `at` holds now. Its content and not its date and size: a packet can be changed with both kept.
+pub(crate) fn sidecar_content(at: &Path) -> Option<crate::rename::PacketVersion> {
     #[cfg(test)]
     ENTRIES_COMPARED.set(ENTRIES_COMPARED.get() + 1);
-    std::fs::metadata(at).ok().and_then(crate::import::RestoreStamp::from_metadata)
+    crate::read_file::read_regular(at, SIDECAR_READ_MAX).ok().map(|bytes| crate::rename::PacketVersion::of(&bytes))
 }
 
 impl SameFolders {
@@ -1863,12 +1873,17 @@ impl SameFolders {
         if !self.same_first(&known, old, new) {
             return Vec::new();
         }
-        let mut found: Vec<FoundSidecar> = Vec::new();
+        let (mut found, mut looked_at) = (Vec::new(), Vec::<PathBuf>::new());
         for mut sidecar in known {
-            sidecar.seen = sidecar.endings.iter().filter_map(|ending| sidecar_stamp(&ending.beside(new)?)).collect();
+            let Some(at) = sidecar.endings.first().and_then(|ending| ending.beside(new)) else { continue };
             // (one file answers to `.xmp` and `.XMP` where letter case makes no difference)
-            if !sidecar.seen.is_empty() && !found.iter().any(|other| other.seen == sidecar.seen) {
+            if looked_at.iter().any(|other| one_entry(other, &at)) {
+                continue;
+            }
+            sidecar.seen = sidecar_content(&at);
+            if sidecar.seen.is_some() {
                 found.push(sidecar);
+                looked_at.push(at);
             }
         }
         found
@@ -1907,9 +1922,9 @@ pub(crate) struct ProfileAtSave<'a> {
     /// Develop settings of LightCraft's in that sidecar are this library's, as far as the photo's record tells: it says
     /// that this library saved there ([`sidecar_saved`]), or the photo has no record ([`sidecar_read`]).
     pub ours: bool,
-    /// Which file that sidecar was when it was found to be the one that was read or saved (or a copy of that one), where only
-    /// that is known: another one in its place was not read, and is not this library's.
-    pub seen: Vec<crate::import::RestoreStamp>,
+    /// What that sidecar held when it was found to be the one that was read or saved, where only that is known: what it holds
+    /// instead by now was not read, and is not this library's.
+    pub(crate) seen: Option<crate::rename::PacketVersion>,
     /// The imported profiles, which the other app's reference is resolved against
     /// ([`crate::profile_refs::resolve`]).
     pub luts: &'a [crate::cmd::lut_profiles::LutProfile],
@@ -2020,8 +2035,7 @@ fn sidecar_contents(
     }
     let mut owned = owned_properties(&fresh, gps_owned, captured_owned);
     let text = std::str::from_utf8(&bytes);
-    // (looked at after its content was read: one put there in between counts as another)
-    let same = profile.seen.is_empty() || sidecar_stamp(path).is_some_and(|now| profile.seen.iter().any(|seen| now.same_after_rename(*seen)));
+    let same = profile.seen.is_none_or(|seen| seen == crate::rename::PacketVersion::of(&bytes));
     let unread = text.map(|old| unread_properties(old, &fresh, profile.read && same, profile.ours && same)).unwrap_or_default();
     owned.retain(|p| !unread.contains(p));
     if !profile.known || text.is_ok_and(|old| !look_reference_replaced(old, &fresh, profile)) {
@@ -2690,7 +2704,7 @@ impl Session {
             at_read: read.as_ref().map(|(profile, _)| *profile).filter(|profile| *profile != NONE_READ),
             read: here,
             ours: read.is_none() || saved_here,
-            seen: seen.map(|found| found.seen).unwrap_or_default(),
+            seen: seen.and_then(|found| found.seen),
             luts: &self.lut_profiles,
         };
         // (without a record, a later save would take the other one for this library's by its settings: right for one that the
@@ -2698,8 +2712,10 @@ impl Session {
         let saved_before = sidecar_saved(p);
         let known = |other: &Path| one_file(other, &path) || saved_before.as_ref().is_some_and(|saved| is_sidecar_of(p, saved, other));
         let other_there = other_found || (read.is_some() && existing.iter().any(|other| !known(other)));
+        // (a photo without a record gets one when this is its only sidecar. With two there, both can be from before the record)
+        let other_beside = existing.iter().any(|other| !one_file(other, &path));
         // our develop settings then stand beside the reference: from there on they say which profile it stood beside
-        let record = if settled { Some(sidecar_settled(p, &path, other_there)) } else { sidecar_saved_to(p, &path) };
+        let record = if settled || read.is_none() { sidecar_settled(p, &path, other_there, other_beside) } else { sidecar_saved_to(p, &path) };
         let (data, merged, backup) =
             sidecar_contents(&path, self.sidecar_packet_of(p), &(self.clock)(), gps_owned, captured_owned, &profile).map_err(err)?;
         write_atomic(&path, data.as_bytes()).map_err(err)?;
@@ -2764,25 +2780,14 @@ impl Session {
         }
     }
 
-    /// LightCraft moved photo `id`, and its sidecar with the ending `was` went along `from` its old place `to` the one where
-    /// its ending is `now`: what a search saw of it holds under both names, as the move can still fail or be undone. It holds
-    /// of a copy too, where the copied file is still there and the one that was seen.
-    pub(crate) fn found_sidecar_moved(&self, id: PhotoId, was: &SidecarEnding, now: &SidecarEnding, from: &Path, to: &Path) {
-        use crate::rename::{MoveFs, RealFs};
+    /// LightCraft moved photo `id`, and its sidecar with the ending `was` went along to where its ending is `now`: what a
+    /// search saw of it holds under both names, as the move can still fail or be undone.
+    pub(crate) fn found_sidecar_moved(&self, id: PhotoId, was: &SidecarEnding, now: &SidecarEnding) {
         let mut found = self.found_sidecars.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let of_photo = found.get_mut(&id).into_iter().flatten();
         for found in of_photo.filter(|found| found.endings.contains(was)) {
             if !found.endings.contains(now) {
                 found.endings.push(now.clone());
-            }
-            if from != to
-                && let (Some(source), Some(copy)) = (sidecar_stamp(from), sidecar_stamp(to))
-                && found.seen.iter().any(|seen| source.same_after_rename(*seen))
-                && !found.seen.contains(&copy)
-                && let (Ok(source), Ok(content)) = (RealFs.packet_version(from), RealFs.packet_version(to))
-                && source == content
-            {
-                found.seen.push(copy);
             }
         }
     }
@@ -3529,7 +3534,7 @@ mod tests {
                 "t",
                 false,
                 false,
-                &super::ProfileAtSave { known: true, at_read: Some("lc.color"), read: true, ours: false, seen: Vec::new(), luts: &[] }
+                &super::ProfileAtSave { known: true, at_read: Some("lc.color"), read: true, ours: false, seen: None, luts: &[] }
             )
             .is_err()
         );
@@ -3553,7 +3558,7 @@ mod tests {
             "t",
             false,
             false,
-            &super::ProfileAtSave { known: true, at_read: Some("lc.color"), read: true, ours: false, seen: Vec::new(), luts: &[] },
+            &super::ProfileAtSave { known: true, at_read: Some("lc.color"), read: true, ours: false, seen: None, luts: &[] },
         )
         .unwrap();
         assert!(!merged && data == fresh);
@@ -3582,7 +3587,7 @@ mod tests {
                 "t",
                 false,
                 false,
-                &super::ProfileAtSave { known: true, at_read: Some("lc.color"), read: true, ours: false, seen: Vec::new(), luts: &[] }
+                &super::ProfileAtSave { known: true, at_read: Some("lc.color"), read: true, ours: false, seen: None, luts: &[] }
             )
             .is_err()
         );
