@@ -1816,8 +1816,17 @@ fn an_x_trans_photo_is_denoised_by_the_built_in_denoiser() {
     let plain = spread(&mut x.s);
     x.s.execute("denoise.toggle", &json!({"id": id.0, "enabled": true})).unwrap();
     set_amount(&mut x.s, 100.0);
+    let outcome = watch_next_denoise_outcome(&mut x.s);
+    x.s.denoise_pump(crate::denoise::Pace::Full);
+    outcome.recv_timeout(denoise_ready_timeout()).unwrap();
+    let status = x.s.execute("denoise.status", &json!({})).unwrap();
+    assert_eq!(status["running"]["photo"], id.0);
+    assert_eq!(status["device"], json!({"kind": "cpu", "reason": "X-Trans denoising uses the processor"}));
     pump_until_ready(&mut x.s, 1);
     assert_eq!(x.s.denoise_photo_state(id), PhotoState::Ready);
+    let idle = x.s.execute("denoise.status", &json!({})).unwrap();
+    assert!(idle["running"].is_null());
+    assert_ne!(idle["device"], status["device"]);
     let clean = spread(&mut x.s);
     assert!(clean.1 < 0.5 * plain.1, "less noise: {plain:?} then {clean:?}");
     assert!((clean.0 - plain.0).abs() < 2.0, "the same brightness: {plain:?} then {clean:?}");

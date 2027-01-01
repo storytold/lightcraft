@@ -65,7 +65,7 @@ fn colour(a: &[f32], b: &[f32], w: usize, p: &Pattern) -> (f64, f64) {
     (-10.0 * e.log10(), x.iter().zip(&y).map(|(x, y)| x * y).sum::<f64>() / x.iter().map(|x| x * x).sum::<f64>())
 }
 
-fn main() {
+fn main() -> Result<(), lightcraft_denoise_core::run::Error> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // (cargo takes the first `--` for itself: without one here, everything is a file)
     let split = args.iter().position(|a| a == "--");
@@ -81,7 +81,7 @@ fn main() {
             let e = measure_noise(&m, w, h, &p).unwrap();
             println!("{n} a={:.3e} b={:.3e} sd at 0.18: {:.4}", e.0, e.1, (e.0 * 0.18 + e.1).sqrt());
         }
-        return;
+        return Ok(());
     }
     let mut noise = (4.0e-3f32, 1.0e-5f32);
     let mut base = Params::default();
@@ -148,7 +148,7 @@ fn main() {
         let mut line = String::new();
         let (mut x, mut y, mut cx, mut cy) = (0.0, 0.0, 0.0, 0.0);
         for (m, noisy, w, h, pat, est, _) in &data {
-            let out = denoise(noisy, *w, *h, pat, *est, &p, &Default::default()).unwrap();
+            let out = denoise(noisy, *w, *h, pat, *est, &p, &Default::default())?;
             let s = score(m, &out, *w, pat);
             let c = colour(m, &out, *w, pat);
             line += &format!(" {:.1}/{:.0}%", c.0, c.1 * 100.0);
@@ -164,4 +164,5 @@ fn main() {
             t.elapsed().as_secs_f64()
         );
     }
+    Ok(())
 }

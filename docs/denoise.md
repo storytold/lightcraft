@@ -92,11 +92,14 @@ The steps are the variance-stabilising transform, each colour's local mean broug
 and a Wiener pass, then the colour that stands out beyond chance in what was removed is put back. Single photosites far
 outside every near one of their colour are brought back to them first, and clipped photosites are left alone. The cleaned
 mosaic is then demosaiced like the plain picture, and the result is cached and mixed in by the Amount as for Bayer. The
-default Amount on first use for a Fujifilm X-Trans body is 70 instead of 50. It runs on the processor only. An
-installed Bayer model is not used on these files: the panel says to choose the built-in denoiser.
+default Amount on first use for a Fujifilm X-Trans body is 70 instead of 50. X-Trans denoising always uses the processor.
+Settings and `denoise.status` report processor use for the running X-Trans job. An installed Bayer model is not used on
+these files: the panel says to choose the built-in denoiser.
 
 To measure a change: `cargo run --release -p lightcraft-engine --example xtrans_denoise_bench -- FILES` adds known noise to
-clean low-ISO raws and scores the result.
+clean low-ISO raws and scores the result. The `search` radius is limited separately on each axis to shifts that can fit a
+complete block at both positions, including the repeated samples at the far edge. A search grid that still exceeds 65,536
+positions is rejected before matching.
 
 ### Why block matching
 

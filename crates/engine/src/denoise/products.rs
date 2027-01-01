@@ -145,6 +145,8 @@ impl From<RunError> for MakeError {
 pub(crate) struct Progress {
     pub(super) done: AtomicUsize,
     pub(super) total: AtomicUsize,
+    /// The decoded layout, once the job knows whether it uses the processor-only X-Trans path.
+    pub(super) is_xtrans: OnceLock<bool>,
     cancel: AtomicBool,
 }
 
@@ -253,7 +255,7 @@ fn denoise_xtrans(x: XTransMosaic, threads: usize, ctl: &Control) -> Result<ligh
 }
 
 /// The mosaic a product of `spec` is made from. [`MakeError::Unsupported`] for a file Denoise does not apply to.
-pub(super) fn sensor_mosaic(spec: &JobSpec) -> Result<SensorMosaic, MakeError> {
+pub(super) fn sensor_mosaic(spec: &JobSpec, progress: Option<&Progress>) -> Result<SensorMosaic, MakeError> {
     let bytes = match &spec.read {
         Some(r) => r(&spec.path).map_err(MakeError::Failed)?,
         None => {
@@ -289,12 +291,18 @@ pub(super) fn sensor_mosaic(spec: &JobSpec) -> Result<SensorMosaic, MakeError> {
             if raw.width.saturating_mul(raw.height) > lightcraft_denoise::run::MAX_PIXELS {
                 return Err(MakeError::Failed("the picture is too large for denoise".into()));
             }
+            if let Some(progress) = progress {
+                let _ = progress.is_xtrans.set(true);
+            }
             return Ok(SensorMosaic::XTrans(Box::new(xtrans_mosaic(raw, spec.parallel)?)));
         }
         if raw.cpp != 1 || !raw.cfa.as_ref().is_some_and(lightcraft_raw::Cfa::is_bayer) {
             return Err(MakeError::Unsupported(
                 "only Bayer and X-Trans raw files can be denoised (this one has another sensor layout or is already demosaiced)".into(),
             ));
+        }
+        if let Some(progress) = progress {
+            let _ = progress.is_xtrans.set(false);
         }
         let n = raw.normalized().map_err(|e| MakeError::Failed(e.to_string()))?;
         drop(raw);
@@ -316,7 +324,7 @@ pub(crate) fn make_product(spec: &JobSpec, progress: Option<&Progress>) -> Resul
     if cancelled() {
         return Err(MakeError::Cancelled);
     }
-    let sensor = sensor_mosaic(spec)?;
+    let sensor = sensor_mosaic(spec, progress)?;
     if cancelled() {
         return Err(MakeError::Cancelled);
     }

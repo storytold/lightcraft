@@ -20,6 +20,8 @@ const CLIPPED: f32 = 0.97;
 const PERIOD: usize = 6;
 /// Blocks start on this grid; every shift that keeps the pattern is a multiple of it, so matches stay on the grid.
 const GRID: usize = 3;
+/// Bound the work of enumerating and comparing candidate shifts, even on a large mosaic.
+const MAX_SEARCH_POSITIONS: usize = 65_536;
 /// Side of the area each task writes.
 const CORE: usize = 384;
 /// A photosite this many noise deviations outside every near one of its colour is a defect, not picture.
@@ -29,7 +31,8 @@ const OUTLIER: f32 = 2.5;
 pub struct Params {
     /// Side of a block, in photosites (4..=16).
     pub block: usize,
-    /// How far a match is looked for, in photosites.
+    /// How far a match is looked for, in photosites. Each axis is limited by how far two complete blocks can be apart.
+    /// A search grid with more than 65,536 positions after that limit is rejected.
     pub search: usize,
     /// Most blocks in a group (a power of two, at most 32).
     pub group: usize,
@@ -73,18 +76,23 @@ impl Default for Params {
 /// The colour (0 red, 1 green, 2 blue) of each photosite of a 6 × 6 pattern anchored at the mosaic's first sample.
 pub type Pattern = [[u8; PERIOD]; PERIOD];
 
-/// The shifts within `search` that lay the pattern over itself (without the zero shift).
-fn shifts(p: &Pattern, search: usize) -> Vec<(isize, isize)> {
-    let r = (search / GRID) as isize;
+/// The shifts within the bounded search distances that lay the pattern over itself (without the zero shift).
+fn shifts(p: &Pattern, search_x: usize, search_y: usize) -> Result<Vec<(isize, isize)>, Error> {
+    let (rx, ry) = (search_x / GRID, search_y / GRID);
+    let positions = |r: usize| 2 * r + 1;
+    if positions(rx).saturating_mul(positions(ry)) > MAX_SEARCH_POSITIONS {
+        return Err(Error::Input("the X-Trans search grid exceeds 65,536 positions".into()));
+    }
+    let (rx, ry) = (rx as isize, ry as isize);
     let period = PERIOD as isize;
     let same = |dx: isize, dy: isize| {
         (0..period)
             .all(|y| (0..period).all(|x| p[y as usize][x as usize] == p[(y + dy).rem_euclid(period) as usize][(x + dx).rem_euclid(period) as usize]))
     };
-    (-r..=r)
-        .flat_map(|j| (-r..=r).map(move |i| (i * GRID as isize, j * GRID as isize)))
+    Ok((-ry..=ry)
+        .flat_map(|j| (-rx..=rx).map(move |i| (i * GRID as isize, j * GRID as isize)))
         .filter(|&(dx, dy)| (dx, dy) != (0, 0) && same(dx, dy))
-        .collect()
+        .collect())
 }
 
 /// The noise as `(a, b)`, variance = `a · signal + b`, from the 2 × 2 clusters of green photosites: the mixed difference
@@ -158,15 +166,18 @@ pub fn denoise(m: &[f32], w: usize, h: usize, pattern: &Pattern, noise: (f32, f3
     if !(p.sigma > 0.0 && (p.sigma * p.sigma).is_normal()) {
         return Err(Error::Input("the noise deviation must be above 0".into()));
     }
+    // Include the last block on the grid, even when it extends into the repeated samples at the far edge.
+    let search = |side: usize| p.search.min((side - n).next_multiple_of(GRID));
+    let (search_x, search_y) = (search(w), search(h));
+    let shifts = shifts(pattern, search_x, search_y)?;
     let cancelled = || ctl.cancel.is_some_and(|c| c.load(Ordering::Relaxed));
     let st = Stabiliser::new(noise.0, noise.1);
     let mut y: Vec<f32> = m.par_iter().map(|&v| st.forward(if v.is_finite() { v } else { 0.0 })).collect();
     y = without_outliers(&y, w, h, pattern);
     let level = if p.level > 0 { levels(&y, w, h, pattern, p.level) } else { vec![0.0; y.len()] };
     y.par_iter_mut().zip(&level).for_each(|(v, l)| *v -= l);
-    let shifts = shifts(pattern, p.search);
     // enough round the core for the blocks of the second pass that reach into it to be complete in the first
-    let pad = (p.search + n).next_multiple_of(GRID);
+    let (pad_x, pad_y) = ((search_x + n).next_multiple_of(GRID), (search_y + n).next_multiple_of(GRID));
     let tiles: Vec<(usize, usize)> = (0..h).step_by(CORE).flat_map(|y| (0..w).step_by(CORE).map(move |x| (x, y))).collect();
     let count = AtomicUsize::new(0);
     let done: Vec<Vec<f32>> = tiles
@@ -175,8 +186,8 @@ pub fn denoise(m: &[f32], w: usize, h: usize, pattern: &Pattern, noise: (f32, f3
             if cancelled() {
                 return Err(Error::Cancelled);
             }
-            let (x0, y0) = (cx.saturating_sub(pad), cy.saturating_sub(pad));
-            let (x1, y1) = ((cx + CORE + pad).min(w), (cy + CORE + pad).min(h));
+            let (x0, y0) = (cx.saturating_sub(pad_x), cy.saturating_sub(pad_y));
+            let (x1, y1) = ((cx + CORE + pad_x).min(w), (cy + CORE + pad_y).min(h));
             // blocks start every `GRID` samples: at the far edges the tile goes on, with the samples of one pattern before,
             // until the last block ends past the picture
             let more = |from: usize, to: usize, size: usize| if to == size { (GRID - (to - from - n) % GRID) % GRID } else { 0 };
@@ -721,9 +732,22 @@ mod tests {
     #[test]
     fn a_search_wider_than_the_picture_is_harmless() {
         let (_, noisy) = pictures();
-        let small: Vec<f32> = noisy.as_chunks::<SIDE>().0.iter().take(96).flat_map(|r| r[..96].to_vec()).collect();
-        let p = Params { search: 102, ..Params::default() };
-        assert!(denoise(&small, 96, 96, &PATTERN, NOISE, &p, &Control::default()).is_ok());
+        let (w, h) = (96, 61);
+        let small: Vec<f32> = noisy.as_chunks::<SIDE>().0.iter().take(h).flat_map(|r| r[..w].to_vec()).collect();
+        let run = |search| denoise(&small, w, h, &PATTERN, NOISE, &Params { search, ..Params::default() }, &Control::default()).unwrap();
+        let useful = (w - Params::default().block).next_multiple_of(GRID);
+        assert_eq!(run(usize::MAX), run(useful));
+    }
+
+    #[test]
+    fn a_search_grid_that_remains_too_large_is_rejected() {
+        // 255 × 257 positions fit the budget, while 257 × 257 do not.
+        assert!(shifts(&PATTERN, 127 * GRID, 128 * GRID).is_ok());
+        let side = 392;
+        let mosaic = vec![0.2; side * side];
+        let wide = Params { search: usize::MAX, ..Params::default() };
+        let result = denoise(&mosaic, side, side, &PATTERN, NOISE, &wide, &Control::default());
+        assert!(matches!(result, Err(Error::Input(why)) if why.contains("search grid")));
     }
 
     /// Without a noise deviation the filter would divide nothing by nothing.
