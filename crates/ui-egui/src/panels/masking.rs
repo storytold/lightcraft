@@ -719,7 +719,7 @@ fn mask_local_field(spec: &ControlSpec, current: f64, id: egui::Id) -> craft::ui
     let mut field = SliderField::new(crate::i18n::tr(spec.label).to_owned(), Bind::given(current).reset(spec.default), spec.min..=spec.max)
         .id(id)
         .step(spec.step)
-        .fill(false)
+        .fill(craft::ui::value_drag::SliderFill::None)
         .number_codec(
             NumberCodec::new(Reader::new(), usize::from(spec.decimals)).parse_with(move |text| crate::widgets::typed_value(&number_spec, text)),
         );

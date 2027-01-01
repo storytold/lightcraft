@@ -197,11 +197,8 @@ pub struct LightcraftApp {
     /// The windowing backend the host opens its window on (`X11` unless it says Wayland). Set it
     /// before [`LightcraftApp::try_install_framework`].
     pub window_backend: craft::host::target::Backend,
-    /// Shortcuts the native menu bar currently handles (`Cmd+Z`, `G`…): the egui shortcut handler
-    /// leaves them alone so nothing fires twice.
-    pub native_shortcuts: std::collections::HashSet<String>,
     /// The keyboard shortcuts editor is waiting for a key press for this command: no shortcut
-    /// fires (the native menu bar drops its accelerators too) until it gets one or is cancelled.
+    /// fires until it gets one or is cancelled. Native key equivalents return as window input.
     pub recording_shortcut: Option<String>,
     /// A text field had the keyboard at the end of the last frame. egui drops the focus as Esc
     /// arrives, before the shortcuts are read, so this is how Esc there stays the field's own.

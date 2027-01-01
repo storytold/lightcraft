@@ -997,6 +997,16 @@ fn placement(layout: &Layout<Panel>, anchor: &Panel, zone: Option<ZoneName>, bef
     }
 }
 
+/// The control protocol rejects malformed geometry before the shared dock's
+/// layout normalization, preserving the command's no-change-on-error contract.
+fn control_rect(rect: [f32; 4]) -> Result<egui::Rect, String> {
+    let r = rect4(rect);
+    if !r.is_finite() || !r.is_positive() {
+        return Err(error(DockError::InvalidGeometry));
+    }
+    Ok(r)
+}
+
 impl DockOperation {
     /// The dock action of an operation on a shown panel.
     fn action(self, layout: &Layout<Panel>) -> Result<Action<Panel>, String> {
@@ -1008,8 +1018,8 @@ impl DockOperation {
                 if panel.scope().is_some() { Action::reveal(panel) } else { Action::activate(panel) }
             }
             Self::Close { panel } => Action::close(panel),
-            Self::Float { panel, rect } => Action::float(panel, rect4(rect)),
-            Self::MoveFloating { panel, rect } => Action::move_floating(panel, rect4(rect)),
+            Self::Float { panel, rect } => Action::float(panel, control_rect(rect)?),
+            Self::MoveFloating { panel, rect } => Action::move_floating(panel, control_rect(rect)?),
             Self::Move { panel, target, zone, before } => Action::move_beside(panel, target, placement(layout, &target, zone, before)?),
             Self::SetStackOpen { panel, open } => Action::set_stack_open(panel, open),
             Self::ResizeStack { panel, height } => Action::resize_stack(panel, height),

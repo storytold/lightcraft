@@ -665,13 +665,12 @@ fn key_matches(key: Key, physical: Option<Key>, modifiers: Modifiers, m: Modifie
 }
 
 /// Whether the chord `mods` + `key` is a command binding the shortcut pass would act on: a bindable command's
-/// shortcut or an alias, not one the native menu bar takes itself.
+/// shortcut or an alias, including native key equivalents replayed by craft-menu.
 pub(crate) fn bound(app: &LightcraftApp, mods: Modifiers, key: Key) -> bool {
-    let native = |sc: &str| app.native_shortcuts.contains(sc);
     let keymap = &app.ui.settings.keymap;
     let assigned = bindable().iter().filter_map(|b| binding(keymap, b.id, b.default));
     let aliases = ALIASES.iter().map(|(sc, _, _)| *sc);
-    assigned.chain(aliases).any(|sc| !native(sc) && parse(sc).is_some_and(|(m, k)| key_matches(key, Some(key), mods, m, k)))
+    assigned.chain(aliases).any(|sc| parse(sc).is_some_and(|(m, k)| key_matches(key, Some(key), mods, m, k)))
 }
 
 /// Default brackets rate in grids, and the default backslash shows / hides the Filter Bar there
@@ -902,7 +901,7 @@ pub(crate) fn folder_branch_batch_end<'a>(app: &LightcraftApp, ctx: &egui::Conte
     }
     let bindings = FOLDER_BRANCH_COMMANDS.map(|id| {
         let shortcut = shortcut_of(&app.ui.settings.keymap, id)?;
-        (!app.native_shortcuts.contains(shortcut)).then(|| parse(shortcut)).flatten()
+        parse(shortcut)
     });
     let mut previous = None;
     let mut modifiers_at = None;
@@ -960,7 +959,6 @@ pub(crate) fn hold_folder_branch_shortcuts(app: &LightcraftApp, ctx: &egui::Cont
     }
     for id in FOLDER_BRANCH_COMMANDS {
         if let Some(sc) = shortcut_of(&app.ui.settings.keymap, id)
-            && !app.native_shortcuts.contains(sc)
             && let Some((m, k)) = parse(sc)
             && (m.command
                 || m.mac_cmd
@@ -978,7 +976,7 @@ pub(crate) fn hold_folder_branch_shortcuts(app: &LightcraftApp, ctx: &egui::Cont
 
 /// Dispatch the global shortcut pass. It yields while a dialog, prompt, blocking library window,
 /// library waiting to open, text field, name edit or shortcut recording owns input, then fires saved command bindings,
-/// aliases and fixed photo keys, respecting native menu ownership and open popups.
+/// aliases and fixed photo keys, respecting open popups.
 pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
     // Left/Right the slider key pass took from the input: taken now, so they are consumed even when this pass
     // returns early. A stash of an earlier pass that never ran has lost its moment.
@@ -1009,15 +1007,12 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
             let mut original = original.iter();
             input.events.retain(|event| {
                 let egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } = event else { return true };
-                let Some((_, binding @ (_, m, k))) = branch_bindings.iter().find(|(_, (_, m, k))| {
+                let Some((_, binding)) = branch_bindings.iter().find(|(_, (_, m, k))| {
                     !matches!(k, Key::Tab | Key::Space | Key::Enter | Key::Escape | Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown)
                         && key_matches(*key, *physical_key, *modifiers, *m, *k)
                 }) else {
                     return true;
                 };
-                if app.native_shortcuts.contains(&format(*m, *k).unwrap_or_default()) {
-                    return true;
-                }
                 let Some((place, _)) = original.find(|(_, before)| before == event) else { return true };
                 claimed_branch.push((Some(*place), *binding));
                 false
@@ -1271,8 +1266,6 @@ fn pressed_in(
         }
         matches_with(i, window_edits, m, k) || (window_escape && k == Key::Escape && m == Modifiers::NONE)
     };
-    // shortcuts the native menu bar handles (it consumes those key presses itself)
-    let native = |sc: &str| app.native_shortcuts.contains(sc);
     let mut aliased: Vec<(&'static str, serde_json::Value)> = Vec::new();
     let h_press;
     let keymap = &app.ui.settings.keymap;
@@ -1287,7 +1280,6 @@ fn pressed_in(
         if grid
             && app.session.active().is_some()
             && !popup_open
-            && !native("Enter")
             && !taken.contains(&(Modifiers::NONE, Key::Enter))
             && matches(i, Modifiers::NONE, Key::Enter)
         {
@@ -1298,7 +1290,6 @@ fn pressed_in(
         for b in bindable() {
             if let Some(sc) = binding(keymap, b.id, b.default)
                 && let Some((m, k)) = parse(sc)
-                && !native(sc)
                 && !(k == Key::Escape && (popup_open || escape_spent))
                 && (pressed(m, k) || digit_by_place(i, keymap, b, sc, k))
                 && let Some(id) = grid_key_command(keymap, grid, app.ui.view == crate::state::ViewMode::Map, app.ui.fullscreen, b.id, (m, k))
@@ -1318,7 +1309,7 @@ fn pressed_in(
             }
         }
         for (sc, id, params) in ALIASES {
-            if let Some((m, k)) = parse(sc).filter(|_| !native(sc))
+            if let Some((m, k)) = parse(sc)
                 && !(k == Key::Escape && (popup_open || escape_spent))
                 && !(k == Key::Space && space_repeat)
                 && !taken.contains(&(m, k))
@@ -1336,7 +1327,7 @@ fn pressed_in(
                 fire.push(if *button == egui::PointerButton::Extra1 { "library.previous" } else { "library.next" }.to_string());
             }
         }
-        h_press = matches(i, Modifiers::NONE, Key::H) && !native("H") && !taken.contains(&(Modifiers::NONE, Key::H));
+        h_press = matches(i, Modifiers::NONE, Key::H) && !taken.contains(&(Modifiers::NONE, Key::H));
     }
     (fire, aliased, h_press)
 }

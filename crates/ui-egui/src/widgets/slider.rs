@@ -331,7 +331,7 @@ fn show_row(props: &mut RowProps<'_>, ui: &mut Ui) {
                         .pointer_modifiers(DragModifiers::new(Some(DragModifier::Shift), None))
                         .number_codec(codec)
                         .scale(if spec.id == "wb.temp" { kelvin_scale(kelvin) } else { SliderScale::Linear })
-                        .fill(false)
+                        .fill(craft::ui::value_drag::SliderFill::None)
                         .tooltip(crate::i18n::tr(VALUE_HINT).to_owned())
                         .enabled(enabled)
                         .sizing(Sizing::FillWidth);

@@ -147,8 +147,18 @@ mod tests {
 
     fn start_link(agents: &mut Agents, ctx: &egui::Context) -> u16 {
         let status = sync_link_start(agents, |agents| {
-            assert!(agents.sync(ctx).is_empty());
-            agents.status()
+            // The shared link now publishes its connection on a worker. Poll the same
+            // frame sync until it reports a terminal result rather than assuming one frame.
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                assert!(agents.sync(ctx).is_empty());
+                let status = agents.status();
+                if !status.starting {
+                    break status;
+                }
+                assert!(Instant::now() < deadline, "the connection never started: {status:?}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
         });
         status.port.unwrap_or_else(|| panic!("listening while the switch allows: {status:?}"))
     }
@@ -225,7 +235,11 @@ mod tests {
         agents.switch = Some(AgentSwitch::fixed(true, false));
         agents.sync(&ctx);
         assert_eq!(agents.status().port, None, "stopped when the switch turned off");
-        assert!(read_connection(&dir).unwrap().is_none(), "and its connection file is gone");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while read_connection(&dir).unwrap().is_some() {
+            assert!(Instant::now() < deadline, "the stopped server's connection file was not removed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         drop(agents);
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -879,8 +879,24 @@ fn each_row_tells_screen_readers_its_place_in_the_whole_list() {
     }
     let tree = h.view.accesskit.as_ref().expect("AccessKit is on");
     let place = |name: &str| {
-        let node = tree.nodes.iter().map(|(_, n)| n).find(|n| n.role() == egui::accesskit::Role::ListItem && n.label() == Some(name));
-        node.map(|n| (n.position_in_set(), n.size_of_set()))
+        let (id, node) = tree.nodes.iter().find(|(_, n)| n.role() == egui::accesskit::Role::ListItem && n.label() == Some(name))?;
+        // AccessKit now carries the set size on the closest relevant container,
+        // where the platform screen readers resolve it, rather than duplicating it on every row.
+        let mut at = *id;
+        let mut size = node.size_of_set();
+        for _ in 0..tree.nodes.len() {
+            if size.is_some() {
+                break;
+            }
+            let Some((parent, container)) = tree.nodes.iter().find(|(_, n)| n.children().contains(&at)) else {
+                break;
+            };
+            at = *parent;
+            if container.role() != egui::accesskit::Role::GenericContainer {
+                size = container.size_of_set();
+            }
+        }
+        Some((node.position_in_set(), size))
     };
     assert!(keyword_rows(&h).len() < KEYWORDS / 10, "only the rows near the view are built");
     let (first, second) = (place("Keyword 00000"), place("Keyword 00001"));

@@ -44,8 +44,6 @@ mod keep_awake;
 mod logging;
 #[cfg(target_os = "macos")]
 mod native_menu;
-#[cfg(target_os = "macos")]
-mod panel_menu;
 #[cfg(any(target_os = "linux", windows))]
 mod profile_file;
 #[cfg(target_os = "macos")]
@@ -259,7 +257,7 @@ impl eframe::App for App {
         self.0.drain_ui_completions(ctx);
         #[cfg(target_os = "macos")]
         {
-            let menu_quit = self.4.as_mut().is_some_and(|menu| menu.update(&mut self.0, ctx));
+            let menu_quit = self.4.as_mut().is_some_and(|menu| menu.run(&mut self.0, ctx));
             let finder_quit = self.2.as_mut().is_some_and(|window| window.finder.update(&mut self.0, ctx, menu_quit));
             if (menu_quit || finder_quit) && self.0.may_close_after_saving_edits(ctx) {
                 // AppKit may already be terminating. Save through the normal exit path
@@ -270,6 +268,10 @@ impl eframe::App for App {
         }
         note_for_restart(self);
         self.0.logic(ctx);
+        #[cfg(target_os = "macos")]
+        if let Some(menu) = &mut self.4 {
+            menu.sync(&self.0, ctx);
+        }
         // AppKit lays the traffic lights out for its own 28 pt title bar and resets that on resize,
         // full screen and appearance changes: keep them centred on our taller top bar, at the
         // height it was drawn at last frame (egui points; AppKit's are `zoom_factor` times as many).
@@ -286,6 +288,10 @@ impl eframe::App for App {
     /// modal/prompt input barriers and queued synthetic or dropped input ahead of the panels.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         self.0.drain_ui_completions(ctx);
+        #[cfg(target_os = "macos")]
+        if let Some(menu) = &mut self.4 {
+            menu.poll(&self.0, ctx);
+        }
         self.0.raw_input_hook(ctx, raw);
     }
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -791,19 +797,27 @@ fn main() -> eframe::Result {
                 // HDR display: SDR unless the surface, platform and display all allow HDR
                 hdr_display::report(cc.wgpu_render_state.as_ref().map(|r| r.target_format));
                 let mut app = LightcraftApp::new(session, services(cc, app_log_file.as_deref()));
-                #[cfg(target_os = "macos")]
-                {
-                    // The SDK needs the same menu choice at install time as the desktop host uses below.
-                    app.native_menu = std::env::var_os("LIGHTCRAFT_NO_NATIVE_MENU").is_none();
-                }
                 #[cfg(all(unix, not(target_os = "macos")))]
                 {
                     app.window_backend = display.backend();
                 }
-                app.try_install_framework(&cc.egui_ctx)?;
                 if let Some(ui) = prefs {
                     app.ui = ui;
                 }
+                // Install before declaring the runtime's menu capability. If AppKit refuses,
+                // retain the in-window menus rather than hiding both menu surfaces.
+                #[cfg(target_os = "macos")]
+                let menu = if std::env::var_os("LIGHTCRAFT_NO_NATIVE_MENU").is_none() {
+                    native_menu::NativeMenu::install(&app, &cc.egui_ctx)
+                } else {
+                    native_menu::install_fallback(&cc.egui_ctx);
+                    None
+                };
+                #[cfg(target_os = "macos")]
+                {
+                    app.native_menu = menu.is_some();
+                }
+                app.try_install_framework(&cc.egui_ctx)?;
                 // Nightly uses the Launcher for updates. On Stable the flag overrides the loaded preference for this run.
                 app.set_startup_update_check(!nightly && !skip_update_check && app.ui.settings.check_for_updates_at_start);
                 // the recent libraries to choose from (issue #1290), checked on a worker once shown
@@ -912,10 +926,6 @@ fn main() -> eframe::Result {
                     lightcraft_engine::gpu::warm_up();
                     start_launch_files(&mut app, files);
                 }
-                // native menu bar generated from the command registry (macOS; elsewhere the menus are
-                // drawn in the window's top bar). LIGHTCRAFT_NO_NATIVE_MENU=1 keeps the in-window menus.
-                #[cfg(target_os = "macos")]
-                let menu = app.native_menu.then(|| native_menu::NativeMenu::install(&mut app, &cc.egui_ctx));
                 Ok(Box::new(App(
                     app,
                     writer,

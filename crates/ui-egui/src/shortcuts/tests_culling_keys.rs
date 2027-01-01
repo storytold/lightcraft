@@ -445,7 +445,7 @@ fn the_menus_rating_and_label_rows_show_the_keys_they_have() {
 }
 
 /// On macOS a ⌘ or function key given to a rating or label reaches the app through the native menu bar, which runs the
-/// row that shows the key with the row's own params (`NativeMenu::update` hands them to `run_native_command`). The row
+/// row that shows the key with the row's own params (the shared menu click hands them to `run_native_command`). The row
 /// that shows a moved key sets that key's rating or label, not another row's.
 #[test]
 fn a_moved_key_runs_its_own_rating_or_label_from_the_native_menu() {

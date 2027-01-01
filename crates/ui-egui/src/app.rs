@@ -180,7 +180,6 @@ impl LightcraftApp {
             window_movable: None,
             native_menu: false,
             window_backend: Default::default(),
-            native_shortcuts: Default::default(),
             recording_shortcut: None,
             text_focus: false,
             headless_host: false,
