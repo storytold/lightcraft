@@ -530,18 +530,18 @@ fn update_resolves_the_same_photo_under_a_changed_spelling() {
     expose(&mut s, ids[0], 1.5);
     if !alternate.exists() {
         let (files, _) = export(&mut s, &ids, &out, json!({"naming": "SHOT"}));
-        assert_eq!(files[0]["path"].as_str(), alternate.to_str());
+        assert_eq!(files[0]["path"].as_str().map(Path::new), Some(alternate.as_path()));
         assert_eq!(std::fs::read(&original).unwrap(), before, "distinct names on this disk");
         std::fs::remove_file(&alternate).unwrap();
         // Use a new spelling without an exact journal entry, verified on this filesystem as an alias.
         let no_exact = out.join("Shot.jpg");
         std::fs::hard_link(&original, &no_exact).unwrap();
         let (files, _) = export(&mut s, &ids, &out, json!({"naming": "Shot"}));
-        assert_eq!(files[0]["path"].as_str(), no_exact.to_str());
+        assert_eq!(files[0]["path"].as_str().map(Path::new), Some(no_exact.as_path()));
         assert_ne!(std::fs::read(no_exact).unwrap(), before);
     } else {
         let (files, _) = export(&mut s, &ids, &out, json!({"naming": "SHOT"}));
-        assert_eq!(files[0]["path"].as_str(), alternate.to_str());
+        assert_eq!(files[0]["path"].as_str().map(Path::new), Some(alternate.as_path()));
         assert_ne!(std::fs::read(&original).unwrap(), before);
         assert_eq!(reasons(&export(&mut s, &ids, &out, json!({"naming": "shot"})).0), [Some("upToDate")]);
     }
