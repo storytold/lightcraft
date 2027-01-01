@@ -292,6 +292,7 @@ impl App {
                 // the close's own save, retried as the close button's is (nobody can answer the
                 // close's question now). Not the verdict: the exit's last close replaces it
                 // (`on_exit`); it stands only when the renderer panics before the exit runs
+                mark_exit_save_pending(&start.watch);
                 let saved = lightcraft_ui_egui::panels::notices::save_for_close(&mut self.0);
                 if let Err(unsaved) = &saved {
                     log::error!("window: closing on a lost GPU device: {}", unsaved.message());
@@ -367,6 +368,29 @@ impl App {
         }
     }
 
+    fn settle_file_work_at_exit(&mut self, watch: Option<&window_gpu::WindowWatch>) {
+        let unfinished = self.0.finish_background_file_work_at_exit();
+        if let Some(watch) = watch {
+            watch.unfinished_trash(unfinished);
+        }
+    }
+
+    fn close_library_at_exit(&mut self, watch: Option<&window_gpu::WindowWatch>, unwinding: bool) {
+        let closed = self.0.session.close_library();
+        if let Err(e) = &closed {
+            log::error!("saving the library failed: {e}");
+        }
+        if let Some(watch) = watch {
+            // A loss can arrive during the save. Ordinary quits keep their existing flush count.
+            let left = if unwinding || watch.lost().is_some() {
+                lightcraft_ui_egui::panels::notices::unsaved_after_close(&mut self.0, closed).err().map(|u| u.message())
+            } else {
+                closed.err().map(|e| e.to_string())
+            };
+            watch.last_save(left);
+        }
+    }
+
     /// The window is closing on a lost device ([`Self::watch_window`]).
     fn closing_on_loss(&self) -> bool {
         self.2.as_ref().and_then(|w| w.start.as_ref()).is_some_and(|s| s.watch.closed_on_loss().is_some())
@@ -394,7 +418,7 @@ impl App {
         // files the app holds already (at the library chooser, waiting to be imported, or handed
         // on and being imported), by the rule `note_for_restart` keeps
         let app_holds = launch_files_held(app, LAUNCH_FILES_HELD.load(std::sync::atomic::Ordering::Relaxed));
-        let running_for = start.watch.lost_after(start.started_at).unwrap_or_else(|| start.started_at.elapsed());
+        let running_for = start.watch.lost_after(start.started_at).unwrap_or_default();
         let unsaved = start.watch.unsaved();
         let after = window_gpu::after_loss(window_gpu::Loss {
             first_frame: before_first_frame,
@@ -443,6 +467,27 @@ impl App {
         if let Err(e) = self.1.save(&mut self.0) {
             log::error!("{e}");
         }
+    }
+}
+
+fn mark_exit_save_pending(watch: &window_gpu::WindowWatch) {
+    watch.last_save(Some(lightcraft_ui_egui::i18n::tr("LightCraft stopped before it finished saving the library").to_string()));
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        if !std::thread::panicking() || !self.0.trash_work_needs_exit() {
+            return;
+        }
+        let watch = self.2.as_ref().and_then(|w| w.start.as_ref()).map(|s| s.watch.clone());
+        let Some(watch) = watch.as_ref() else { return };
+        // eframe can unwind without calling on_exit. Keep the verdict for main, including
+        // if the cleanup itself panics. The UI's Drop will see the spent wait budget.
+        mark_exit_save_pending(watch);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.settle_file_work_at_exit(Some(watch));
+            self.close_library_at_exit(Some(watch), true);
+        }));
     }
 }
 
@@ -516,7 +561,7 @@ impl eframe::App for App {
         // so neither way out starts a copy over a library that may lack a change (issue #6901).
         let watch = self.2.as_ref().and_then(|w| w.start.as_ref()).map(|s| s.watch.clone());
         if let Some(watch) = &watch {
-            watch.last_save(Some(lightcraft_ui_egui::i18n::tr("LightCraft stopped before it finished saving the library").to_string()));
+            mark_exit_save_pending(watch);
         }
         if let Some(window) = &self.2 {
             let ctx = window.ctx.clone();
@@ -530,26 +575,10 @@ impl eframe::App for App {
         // (Trash work is written to the catalog here; on a lost device, a Move Files to Trash run
         // is stopped after the file in hand, and it and the file work of an Undo or Redo are
         // waited for first, as an ordinary close waits for them)
-        let unfinished = self.0.finish_background_file_work_at_exit();
+        self.settle_file_work_at_exit(watch.as_ref());
         self.save_settings_at_exit();
         lightcraft_ui_egui::lightroom_import::drain_index_before_close(&mut self.0);
-        let closed = self.0.session.close_library();
-        if let Err(e) = &closed {
-            log::error!("saving the library failed: {e}");
-        }
-        // the catalog's last write: on a window closed on a lost device, what it left unsaved is
-        // what both ways out decide on. An ordinary quit decides nothing on it, and does not wait
-        // for the catalog log a second time
-        if let Some(watch) = &watch {
-            let left = if self.closing_on_loss() { lightcraft_ui_egui::panels::notices::unsaved_after_close(&mut self.0, closed) } else { Ok(()) };
-            // file work left half done is told as what could not be saved is: no restart opens
-            // the library over it, and the message says what to look for
-            let left = match (left.err().map(|u| u.message()), unfinished.filter(|_| self.closing_on_loss())) {
-                (Some(unsaved), Some(files)) => Some(format!("{unsaved} {files}")),
-                (unsaved, files) => unsaved.or(files),
-            };
-            watch.last_save(left);
-        }
+        self.close_library_at_exit(watch.as_ref(), false);
         // a default library whose catalog only the save above put on disk is remembered now
         if self.1.default_library.is_some()
             && let Err(e) = self.1.save(&mut self.0)
@@ -1024,7 +1053,7 @@ fn main() -> eframe::Result {
     #[cfg(not(target_os = "macos"))]
     let quit_record = quit_intent::QuitIntent::default();
     let quit_record_app = quit_record.clone();
-    let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let (started, panic_at) = gpu_crash::catch_window_panic(|| {
         // Keep the batch available for another retry until eframe calls the app creator.
         #[cfg(target_os = "macos")]
         let retry_paths = &mut retry_paths;
@@ -1216,24 +1245,23 @@ fn main() -> eframe::Result {
                 )))
             }),
         )
-    }));
-    // The watch's install poll can report a loss and then panic before the app creator marks
-    // the renderer up. A recorded loss still uses the shared first-frame loss decision.
-    if came_up.load(std::sync::atomic::Ordering::Relaxed) || window_watch.lost().is_some() {
+    });
+    let panic_loss = started.as_ref().err().and_then(|payload| lost_device_panic(payload.as_ref(), lightcraft_engine::gpu::window_device_lost()));
+    // A callback or a panic during renderer setup can report a loss before the creator marks
+    // the window up. Both use the shared recovery decision and its repeat-loss guard.
+    let came_up = came_up.load(std::sync::atomic::Ordering::Relaxed);
+    if came_up || window_watch.lost().is_some() || panic_loss.is_some() {
         // A panic that escaped the window is typically the renderer after the graphics driver
         // reset the GPU (issue #1337: egui-wgpu
         // panics on the lost device). The watch tells first-frame losses from running losses.
         // A panic can name a loss the compute pipeline never saw. When compute shares the
         // window's device and saw it lost, any panic counts (issue #5566: egui-wgpu's
         // "Failed to create staging buffer" names no loss).
-        let mut window_lost = None;
+        let mut window_lost = panic_loss;
         let panicked = started.is_err();
         let stopped = match started {
             Ok(r) => r,
-            Err(payload) => {
-                window_lost = lost_device_panic(payload.as_ref(), lightcraft_engine::gpu::window_device_lost());
-                Err(eframe::Error::AppCreation("its window stopped drawing (the renderer panicked)".into()))
-            }
+            Err(_) => Err(eframe::Error::AppCreation("its window stopped drawing (the renderer panicked)".into())),
         };
         // closed on a lost window device (issue #6901: wgpu loses a DX12 device that runs out of
         // memory while it records a frame, and the window then stays blank without a panic), or
@@ -1261,10 +1289,15 @@ fn main() -> eframe::Result {
         // on macOS, where the window that held them is gone.
         let files_held = LAUNCH_FILES_HELD.load(std::sync::atomic::Ordering::Relaxed);
         // measured to when the loss was heard, not to the end of the exit work after it
-        let running_for = window_watch.lost_after(started_at).unwrap_or_else(|| started_at.elapsed());
+        let running_for = window_watch
+            .lost_after(started_at)
+            .into_iter()
+            .chain(panic_at.filter(|_| window_lost.is_some() && panicked).map(|at| at.saturating_duration_since(started_at)))
+            .min()
+            .unwrap_or_default();
         let after = window_lost.is_some().then(|| {
             window_gpu::after_loss(window_gpu::Loss {
-                first_frame: closed_on_loss == Some(true),
+                first_frame: !came_up || closed_on_loss == Some(true),
                 quit,
                 unsaved: window_watch.unsaved().is_some(),
                 too_soon: lost_again_too_soon(relaunch_env.after_gpu_lost, running_for),

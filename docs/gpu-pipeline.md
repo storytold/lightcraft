@@ -292,10 +292,12 @@ After installing the callback, the watch checks egui-wgpu's flag and polls once 
 The poll can detect an already lost, idle device. LightCraft tries to save text being typed, then saves
 the library by the close's own rule (`notices::save_for_close`: the log, then a snapshot, retried) and
 the settings as on any quit. If a text edit is refused, automatic recovery stops and the stop message
-names the edit and says why it could not be saved. A loss before the first frame was presented counts as
-a failed start. A renderer retry tries that renderer last. Until the first frame's last pass is built and
-handed to the painter, a loss on any thread is a failed start; after that, one heard on another thread is a
-loss while running, also while the painter still draws that first frame. Lost later, it is the GPU loss above.
+names the edit and says why it could not be saved. A text edit applied in memory is retried with the
+library save. A loss before the first frame was presented counts as a failed start. A renderer retry
+tries that renderer last. The watch records the painter handoff state before logging. Until the first
+frame's last pass is built and handed to the painter, a loss on any thread is a failed start. After that,
+one heard on another thread is a loss while running, including while the painter draws the first frame.
+Lost later, it is the GPU loss above.
 One rule decides what follows, on every platform (`window_gpu::after_loss`). A quit still in effect ends
 quietly if there are no unsaved changes to report (`quit_intent::QuitIntent`: Quit in either menu,
 `app.quit` on the control channel, Finder, the Dock or a close button; read or not, waiting for an answer in the quit prompt or for
@@ -308,14 +310,15 @@ app closes control intake and checks for queued Quit requests before deciding wh
 Unless the person forced the quit, exit stops Move Files to Trash after the file in hand and waits up to
 60 seconds for Trash moves, Undo or Redo. It applies only Trash task results during that wait. A move
 still running at the deadline is detached for the worker to roll back when it can. Unfinished Trash work
-stops automatic recovery and is named in the stop message.
-Changes still not on disk once the exit's last
-save has run, after Trash work handed back at exit and the library's close (`notices::unsaved_after_close`),
-start nothing (a new copy would open the library without them), and the message names them; a panic before
-that save finished counts as unsaved;
-a loss within two minutes of a GPU-loss restart starts nothing again, not even the next renderer, and shows
-the message; launch files, held for the library chooser or imported straight away, keep the restart from
-starting until their import has finished, and so do Finder opens once handed to the app. Finder opens not
+stops automatic recovery and is named in the stop message. If a renderer panic skips the exit hook,
+unwinding settles active Trash moves and Trash Undo or Redo before the library save and passes the
+result to the recovery decision.
+Changes left unwritten after Trash settlement and the library's final save (`notices::unsaved_after_close`)
+block automatic recovery. The stop message names them. A panic during that save counts as unsaved.
+A loss within two minutes of a GPU-loss restart blocks automatic recovery and shows the stop message.
+The interval ends when the callback or panic hook hears the loss, before logging or cleanup. Launch files,
+held for the library chooser or imported straight away, keep the restart from starting until their import
+has finished, and so do Finder opens once handed to the app. Finder opens not
 handed to the app yet (waiting in Finder's queue, taken by the window, being checked, waiting behind a
 notice, or set aside by a quit that can still be cancelled) are kept in one record the window and `main` share (`finder::FinderRecord`), so every way out gives
 them to the retry once, also after a renderer panic took the window with it. A

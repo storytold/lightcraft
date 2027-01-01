@@ -377,6 +377,8 @@ struct Unsaved {
     last_save: Option<String>,
     /// The library save cannot recover text the edit commands refused.
     refused_edit: Option<String>,
+    /// File work still in flight at the exit deadline, independently of the catalog save.
+    unfinished_trash: Option<String>,
 }
 
 /// A recorded loss of the window's device.
@@ -489,15 +491,24 @@ impl WindowWatch {
 
     /// [`Self::record_loss`], heard on the UI thread or not.
     fn record(&self, reason: wgpu::DeviceLostReason, message: &str, off_ui_thread: bool) {
+        self.record_before_report(reason, message, off_ui_thread, || {
+            log::error!("window: the window's GPU device was lost ({reason:?}): {message}");
+        });
+    }
+
+    fn record_before_report(&self, reason: wgpu::DeviceLostReason, message: &str, off_ui_thread: bool, report: impl FnOnce()) {
         use std::sync::atomic::Ordering::Relaxed;
-        log::error!("window: the window's GPU device was lost ({reason:?}): {message}");
+        let at = Instant::now();
         let s = &self.0;
-        let mut lost = s.lost.lock().unwrap_or_else(PoisonError::into_inner);
-        if lost.is_none() {
-            let first_frame = !s.presented.load(Relaxed) && !(s.handed.load(Relaxed) && off_ui_thread);
-            let reason = if message.is_empty() { format!("device lost ({reason:?})") } else { format!("device lost ({reason:?}): {message}") };
-            *lost = Some(Lost { reason, at: Instant::now(), first_frame });
+        let first_frame = !s.presented.load(Relaxed) && !(s.handed.load(Relaxed) && off_ui_thread);
+        {
+            let mut lost = s.lost.lock().unwrap_or_else(PoisonError::into_inner);
+            if lost.is_none() {
+                let reason = if message.is_empty() { format!("device lost ({reason:?})") } else { format!("device lost ({reason:?}): {message}") };
+                *lost = Some(Lost { reason, at, first_frame });
+            }
         }
+        report();
     }
 
     /// Be told when the window's device is lost. The host owns the device's one lost callback:
@@ -611,13 +622,18 @@ impl WindowWatch {
         self.0.unsaved.lock().unwrap_or_else(PoisonError::into_inner).refused_edit = message;
     }
 
-    /// The changes the app could not save, including text that could not be applied.
+    /// Keep unfinished Trash work visible even if the catalog's final save succeeds.
+    pub fn unfinished_trash(&self, message: Option<String>) {
+        self.0.unsaved.lock().unwrap_or_else(PoisonError::into_inner).unfinished_trash = message;
+    }
+
+    /// The changes and file work the app could not finish.
     pub fn unsaved(&self) -> Option<String> {
         let unsaved = self.0.unsaved.lock().unwrap_or_else(PoisonError::into_inner);
-        match (&unsaved.last_save, &unsaved.refused_edit) {
-            (Some(save), Some(edit)) => Some(format!("{save}\n{edit}")),
-            (save, edit) => save.as_ref().or(edit.as_ref()).cloned(),
-        }
+        [&unsaved.last_save, &unsaved.refused_edit, &unsaved.unfinished_trash]
+            .into_iter()
+            .filter_map(|message| message.clone())
+            .reduce(|messages, message| format!("{messages}\n{message}"))
     }
 }
 
@@ -1093,6 +1109,31 @@ mod tests {
         handed.handoff(false);
         off_thread(&handed);
         assert_eq!(handed.lost(), Some(false), "handed to the painter");
+    }
+
+    #[test]
+    fn first_frame_loss_is_recorded_before_reporting_can_block() {
+        let watch = WindowWatch::default();
+        assert_eq!(watch.painting(), Paint::First);
+        std::thread::scope(|scope| {
+            let (reporting, entered) = std::sync::mpsc::channel();
+            let (release, resume) = std::sync::mpsc::channel();
+            let recording = watch.clone();
+            scope.spawn(move || {
+                recording.record_before_report(wgpu::DeviceLostReason::Unknown, "driver reset", true, || {
+                    reporting.send(()).unwrap();
+                    resume.recv_timeout(Duration::from_secs(30)).unwrap();
+                });
+            });
+            entered.recv_timeout(Duration::from_secs(30)).unwrap();
+            let handoff_at = Instant::now();
+            watch.handoff(false);
+            let heard = watch.lost();
+            let at = watch.0.lost.lock().unwrap().as_ref().map(|lost| lost.at);
+            release.send(()).unwrap();
+            assert_eq!(heard, Some(true));
+            assert!(at.is_some_and(|at| at <= handoff_at));
+        });
     }
 
     /// #6901: when the loss was heard, not when the exit work after it ended.

@@ -744,8 +744,11 @@ impl LightcraftApp {
             saves.into_iter().filter(|save| save.overlay_texts.as_ref().is_none_or(|texts| *texts == self.session.slide_overlays.texts)).collect();
         let dropped = total - saves.len();
         for save in saves {
-            if let Err(message) = self.run(save.command, save.params) {
-                refused.push(TextSaveError { command: Some(save.command), message });
+            // NotSaved leaves the edit applied and queued. The library save owns its verdict.
+            if let Err(error) = self.run_typed(save.command, save.params)
+                && error.kind != lightcraft_engine::ErrorKind::NotSaved
+            {
+                refused.push(TextSaveError { command: Some(save.command), message: error.message });
             }
         }
         if dropped > 0 {

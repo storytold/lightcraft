@@ -238,7 +238,9 @@ pub struct LightcraftApp {
     /// ([`Self::finish_background_file_work_at_exit`]). Long enough for a large batch or a Trash on
     /// another disk, but not for ever on a share that stopped answering.
     pub exit_file_work_wait: std::time::Duration,
-    /// A timed-out exit has spent its wait budget. Keep its warning for a repeated exit call.
+    /// Once an exit starts settling file work, it owns the wait budget.
+    exit_file_work_started: bool,
+    /// Keep the timeout warning for a repeated exit call.
     exit_file_work_unfinished: Option<String>,
     /// The host held opens when [`Self::quit_prompt`] was raised, so the prompt covers them.
     pub(crate) quit_warned_of_opens: bool,

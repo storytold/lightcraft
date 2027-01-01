@@ -1969,7 +1969,7 @@ fn a_window_closed_on_a_lost_device_saves_the_text_being_typed() {
     watch.record_loss(eframe::wgpu::DeviceLostReason::Unknown, "out of memory");
     assert!(!app.watch_window(&ctx), "closing on the loss");
     assert_eq!(copyright(&mut app.0), json!("Example Name"), "the typed text was dropped as the window closed");
-    h.app = app.0;
+    std::mem::swap(&mut h.app, &mut app.0);
 }
 
 /// #6901: a device lost as the window came up, before the first pass armed the start marker, is
@@ -2122,6 +2122,37 @@ impl lightcraft_engine::trash::Bin for HeldBin {
     }
 }
 
+#[test]
+fn a_panic_only_device_loss_is_timed_before_unwind() {
+    use std::time::Instant;
+
+    struct ExitWork<'a>(&'a mut Option<Instant>);
+    impl Drop for ExitWork<'_> {
+        fn drop(&mut self) {
+            *self.0 = Some(Instant::now());
+        }
+    }
+
+    let (_, unrelated) = gpu_crash::catch_window_panic(|| panic!("ordinary panic"));
+    assert_eq!(unrelated, None);
+    let mut cleanup = None;
+    let (result, heard) = gpu_crash::catch_window_panic(|| {
+        let _work = ExitWork(&mut cleanup);
+        panic!("the device is lost");
+    });
+    assert!(result.is_err());
+    let heard = heard.expect("the hook heard the loss without a device callback");
+    let cleanup = cleanup.unwrap();
+    assert!(heard <= cleanup);
+    let limit = gpu_crash::RAPID_REPEAT;
+    let started = heard - limit + std::time::Duration::from_secs(30);
+    let after_cleanup = cleanup + std::time::Duration::from_secs(40);
+    assert!(lost_again_too_soon(true, heard.duration_since(started)));
+    assert!(!lost_again_too_soon(true, after_cleanup.duration_since(started)));
+    assert!(!lost_again_too_soon(true, limit));
+    assert_eq!(gpu_crash::catch_window_panic(|| ()).1, None);
+}
+
 #[cfg(all(unix, not(target_os = "macos")))]
 struct HeldTrash {
     app: App,
@@ -2130,10 +2161,21 @@ struct HeldTrash {
     id: lightcraft_catalog::PhotoId,
     go: std::sync::mpsc::Sender<()>,
     moved: std::sync::mpsc::Receiver<()>,
+    arrived: std::sync::mpsc::Receiver<()>,
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn lost_window_with_held_trash(dir: &std::path::Path, store: impl lightcraft_catalog::Store + 'static) -> HeldTrash {
+    let mut held = window_with_held_trash(dir, store);
+    let ctx = held.app.2.as_ref().unwrap().ctx.clone();
+    held.watch.record_loss(eframe::wgpu::DeviceLostReason::Unknown, "out of memory");
+    assert!(!held.app.watch_window(&ctx), "closing on the loss");
+    assert_eq!(held.watch.unsaved(), None, "the close's save in the pass that found the loss wrote everything");
+    held
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn window_with_held_trash(dir: &std::path::Path, store: impl lightcraft_catalog::Store + 'static) -> HeldTrash {
     use lightcraft_ui_egui::headless::Headless;
     use serde_json::json;
     const T: std::time::Duration = std::time::Duration::from_secs(30);
@@ -2181,12 +2223,9 @@ fn lost_window_with_held_trash(dir: &std::path::Path, store: impl lightcraft_cat
     let start =
         WindowStart { watch: watch.clone(), files, renderer: lightcraft_engine::gpu::backend::WindowRenderer::Glow, quit: Default::default() };
     let inner = std::mem::replace(&mut h.app, LightcraftApp::new(Session::new(), Services::default()));
-    let mut app = App(inner, PrefsWriter::default(), Some(HostWindow { ctx: ctx.clone(), textures: None, start: Some(start) }), NightlyExit::none());
-    watch.record_loss(eframe::wgpu::DeviceLostReason::Unknown, "out of memory");
-    assert!(!app.watch_window(&ctx), "closing on the loss");
-    assert_eq!(watch.unsaved(), None, "the close's save in the pass that found the loss wrote everything");
+    let app = App(inner, PrefsWriter::default(), Some(HostWindow { ctx, textures: None, start: Some(start) }), NightlyExit::none());
     assert!(app.0.trash_run.is_some(), "the Trash work is still under way");
-    HeldTrash { app, watch, photo, id, go, moved }
+    HeldTrash { app, watch, photo, id, go, moved, arrived }
 }
 
 /// #6901: whether LightCraft starts again after its window closed on a lost device is decided on
@@ -2201,7 +2240,7 @@ fn a_trash_result_the_exit_cannot_write_keeps_a_lost_window_from_starting_again(
     use std::sync::atomic::Ordering;
     let dir = std::env::temp_dir().join(format!("lightcraft-exit-trash-{}", std::process::id()));
     let store = Unplugged::default();
-    let HeldTrash { mut app, watch, photo, id, go, moved } = lost_window_with_held_trash(&dir, store.clone());
+    let HeldTrash { mut app, watch, photo, id, go, moved, .. } = lost_window_with_held_trash(&dir, store.clone());
 
     // the drive goes; the file moves, and its result reaches the catalog only as the app exits
     store.fail.store(true, Ordering::SeqCst);
@@ -2229,12 +2268,13 @@ fn a_control_quit_during_the_exit_trash_wait_keeps_a_lost_window_from_starting_a
     use serde_json::json;
     const T: std::time::Duration = std::time::Duration::from_secs(30);
     let dir = std::env::temp_dir().join(format!("lightcraft-exit-trash-quit-{}", std::process::id()));
-    let HeldTrash { app: App(inner, prefs, host, nightly), watch, go, .. } = lost_window_with_held_trash(&dir, lightcraft_catalog::MemStore::new());
-    let window = host.as_ref().unwrap();
+    let HeldTrash { mut app, watch, go, .. } = lost_window_with_held_trash(&dir, lightcraft_catalog::MemStore::new());
+    let window = app.2.as_ref().unwrap();
     let ctx = window.ctx.clone();
     let quit = window.start.as_ref().unwrap().quit.clone();
     let (tx, rx) = std::sync::mpsc::channel();
-    let mut app = App(inner.with_control(rx), prefs, host, nightly);
+    let inner = std::mem::replace(&mut app.0, LightcraftApp::new(Session::new(), Services::default()));
+    app.0 = inner.with_control(rx);
 
     let (first, initial_drain) = ControlRequest::new("ui.inspect", json!({}));
     assert!(control_server::enqueue(&ctx, &tx, first));
@@ -2651,6 +2691,83 @@ fn a_window_lost_while_it_quits_does_not_start_again() {
         assert!(!runs, "closing on the loss");
         let after = after();
         assert_eq!((after.quiet, after.restart), (quitting, !quitting), "{case}");
-        h.app = app.0;
+        std::mem::swap(&mut h.app, &mut app.0);
+    }
+}
+
+// These regressions use the desktop fixture that starts a Trash move through the UI.
+#[cfg(all(unix, not(target_os = "macos")))]
+mod panic_trash {
+    use super::*;
+
+    #[test]
+    fn a_panic_before_exit_keeps_the_trash_timeout_verdict() {
+        let root = dir("panic-trash-timeout");
+        let HeldTrash { mut app, watch, photo, go, moved, .. } = window_with_held_trash(&root, lightcraft_catalog::MemStore::new());
+        let bin = std::sync::Arc::clone(&app.0.session.trash);
+        app.0.exit_file_work_wait = std::time::Duration::ZERO;
+        let (result, panic_at) = gpu_crash::catch_window_panic(move || {
+            let _app = app;
+            panic!("the device is lost");
+        });
+        assert!(result.is_err() && panic_at.is_some());
+        assert!(photo.exists(), "the mover is still held");
+        let told = watch.unsaved().expect("the timeout still reaches the host after Drop");
+        assert!(told.contains("Trash") && told.contains("missing"), "{told}");
+        go.send(()).unwrap();
+        moved.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+        let started = std::time::Instant::now();
+        while std::sync::Arc::strong_count(&bin) > 1 && started.elapsed() < std::time::Duration::from_secs(30) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(std::sync::Arc::strong_count(&bin), 1, "the detached worker completed rollback");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_panic_before_exit_settles_trash_history_and_answers_control() {
+        use lightcraft_ui_egui::control::{Outcome, handle};
+        use serde_json::json;
+        const T: std::time::Duration = std::time::Duration::from_secs(30);
+        for undo in [true, false] {
+            let command = if undo { "edit.undo" } else { "edit.redo" };
+            let root = dir(command);
+            let HeldTrash { mut app, watch, photo, id, go, moved, arrived } = window_with_held_trash(&root, lightcraft_catalog::MemStore::new());
+            let ctx = app.2.as_ref().unwrap().ctx.clone();
+            let collect = |app: &mut App| {
+                let started = std::time::Instant::now();
+                while app.0.session.trash_busy() {
+                    ctx.run_ui(egui::RawInput::default(), |ui| app.0.logic(ui.ctx())).drop_without_applying_deltas();
+                    assert!(started.elapsed() < T, "the Trash result should be collected");
+                    std::thread::yield_now();
+                }
+            };
+            go.send(()).unwrap();
+            moved.recv_timeout(T).unwrap();
+            collect(&mut app);
+            assert!(!photo.exists() && app.0.session.catalog.photo(id).is_none());
+            if !undo {
+                app.0.run("edit.undo", json!({})).unwrap();
+                collect(&mut app);
+                assert!(photo.exists());
+            }
+            let (request, reply) = lightcraft_ui_egui::ControlRequest::new("engine.execute", json!({"command": command}));
+            assert!(request.take());
+            assert!(matches!(handle(&mut app.0, &ctx, &request), Outcome::Later));
+            if !undo {
+                arrived.recv_timeout(T).unwrap();
+                go.send(()).unwrap();
+            }
+            assert!(app.0.trash_run.is_none() && app.0.session.trash_busy(), "only the history task holds the lease");
+            let (result, _) = gpu_crash::catch_window_panic(move || {
+                let _app = app;
+                panic!("the device is lost");
+            });
+            assert!(result.is_err());
+            assert_eq!(reply.try_recv().unwrap()["ok"], true);
+            assert_eq!(photo.exists(), undo);
+            assert_eq!(watch.unsaved(), None);
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 }
