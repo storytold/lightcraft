@@ -5,10 +5,11 @@ the whole catalog, and `catalog.log`, one JSON line per change made since. Every
 its command returns; natively the log's own thread writes and fsyncs it right after, so appending a change never waits for the
 drive (a write that fails is held and retried, and switching the library or quitting waits for it). `library.compact` does
 wait: it writes and syncs its snapshot before it returns, and the first snapshot after a deferred upgrade copies the files
-it keeps on the caller's thread. Native compaction attempts to flush the library directory after each rename. On Unix, it
-falls back to plain `fsync` if the full directory flush is unsupported. Now and then the log is
-compacted into a new snapshot. This page covers when the log is compacted, what it costs, what a record in those files
-states, and what happens to a library's files when a newer version opens it.
+it keeps before that. Now and then the log is compacted into a new snapshot, natively on a worker thread, which copies
+those files too; the log's own thread then replaces the log with what was changed since. Native compaction attempts to
+flush the library directory after each rename. On Unix, it falls back to plain `fsync` if the full directory flush is
+unsupported. This page covers when the log is compacted, what it costs, what a record in those files states, and what
+happens to a library's files when a newer version opens it.
 
 ## When the log is compacted
 
@@ -168,7 +169,7 @@ copies of the files beside the library, byte for byte:
   kept by Compress History), while the open library keeps them for the snapshot. Changes carrying a Lens Blur bokeh shape other
   than Circle don't wait for a format 35 snapshot: they are logged under a tag that older versions refuse. A folder made
   in LightCraft (format 41) doesn't wait either: its record is logged under such a tag. The same applies to empty or
-  packed sidecar provenance records (format 42), so an older reader cannot treat one as a profile ID. The date a
+  packed sidecar provenance records (format 43), so an older reader cannot treat one as a profile ID. The date a
   photo moved to Recently Deleted (format 36) doesn't wait either, and has no such tag: an older version replays the
   deletion and drops only the date, while a tag it refused would lock it out of the log after one deletion. Changes
   carrying a mask's Curve require a format 38 snapshot first. If an older snapshot or a replayed log
