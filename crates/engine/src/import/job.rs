@@ -17,7 +17,13 @@ pub fn import(s: &mut Session, paths: &[String], mode: ImportMode) -> crate::Res
 /// copying / placing files) and the catalog half ([`commit_prepared`]) are separate so the app can
 /// run the first on a worker thread; here both run in turn.
 pub fn import_with(s: &mut Session, paths: &[String], opts: &ImportOptions) -> crate::Result<ImportReport> {
-    let mut job = ImportJob::new(s, opts.clone())?;
+    import_listed(s, paths, opts, ListedFolders::default())
+}
+
+/// [`import_with`] for files that `listed` found ([`super::browse_listing`]): what the listing
+/// answers is not asked of the disk again ([`ImportJob::with_listed`]).
+pub(crate) fn import_listed(s: &mut Session, paths: &[String], opts: &ImportOptions, listed: ListedFolders) -> crate::Result<ImportReport> {
+    let mut job = ImportJob::new(s, opts.clone())?.with_listed(listed);
     let prepared = job.prepare(paths, &std::sync::atomic::AtomicBool::new(false));
     // probes a scan left for files not imported now stay for a later import
     s.import_probes.extend(std::mem::take(&mut job.cache));
@@ -1104,7 +1110,7 @@ fn restore_reference(mut source: lightcraft_raw::RawImage, bytes: Vec<u8>, dng: 
 fn import_sidecar(
     path: &str,
     info: &mut ProbeInfo,
-    found_sidecar: Option<std::path::PathBuf>,
+    found_sidecar: Option<String>,
     frame: lightcraft_meta::RegionFrame,
     skip_sidecar: bool,
 ) -> (Option<crate::sidecar::SidecarData>, bool) {
@@ -1125,7 +1131,6 @@ fn import_sidecar(
             sc.warnings.clear();
         }
         let external = found_sidecar
-            .and_then(|f| crate::sidecar::read_import_sidecar(&f))
             .and_then(|x| crate::sidecar::parse_sidecar_with(&x, target, frame).inspect_err(|e| log::warn!("import {path}: XMP: {e}")).ok());
         let mut sidecar = match (embedded, external) {
             (Some(mut embedded), Some(external)) => {
@@ -1509,9 +1514,7 @@ impl ImportJob {
     /// still reading, and an Add batch's catalog record points at its input.
     fn claim_inputs(&self, files: &[String]) -> ImportClaim {
         let claim = ImportClaim::new(self.claims.clone());
-        for file in files {
-            claim.add(Path::new(file));
-        }
+        claim.add_all(&files.iter().map(Path::new).collect::<Vec<_>>());
         claim
     }
 
@@ -2085,7 +2088,7 @@ impl ImportJob {
         files: &[String],
         probed: &[Result<ProbeInfo, String>],
         cancel: &std::sync::atomic::AtomicBool,
-    ) -> (crate::sidecar::ImportStems, Vec<Option<PathBuf>>) {
+    ) -> (crate::sidecar::ImportStems, Vec<Option<String>>) {
         // Who owns the shared stem sidecar (`IMG_0001.xmp`) among the library's files and the ones
         // arriving with this import: a JPEG or a TIFF arriving beside its raw reads its own sidecar
         // and never the raw's packet (issue #1905), in this batch or a later one.
@@ -2109,7 +2112,19 @@ impl ImportJob {
         // (a file that failed to probe has no sidecar to look for)
         self.sidecar_done.fetch_add(files.len().saturating_sub(asked.len()), std::sync::atomic::Ordering::Relaxed);
         let found = self.sidecars(&asked, &known, &stems, cancel);
-        (stems, found)
+        // (read here, several at once, not as each file is planned: on a network share each read is a few round
+        // trips, which the files of a folder full of sidecars waited for one after another)
+        let wanted: Vec<(usize, &Path)> = found.iter().enumerate().filter_map(|(i, f)| Some((i, f.as_deref()?))).collect();
+        let read_one = |(_, f): &(usize, &Path)| {
+            #[cfg(test)]
+            self.listed.readers.lock().unwrap_or_else(|e| e.into_inner()).insert(std::thread::current().id());
+            crate::sidecar::read_import_sidecar(f)
+        };
+        let mut read = vec![None; found.len()];
+        for ((i, _), text) in wanted.iter().zip(super::files::at_once(&wanted, cancel, read_one)) {
+            read[*i] = text.flatten();
+        }
+        (stems, read)
     }
 
     /// Compare a new file only with small groups of unhashed originals of the same size.

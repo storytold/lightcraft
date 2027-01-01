@@ -365,6 +365,105 @@ fn a_batchs_sidecars_are_looked_up_off_the_thread_that_plans_it() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Given photos with sidecars, when a batch of them is handled, then the sidecars found are not
+/// read one after another by the thread that plans the batch (each read is a few round trips on
+/// a network share), and each photo still gets its own.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_batchs_sidecars_are_read_off_the_thread_that_plans_it() {
+    let root = scratch("readers");
+    let files: Vec<String> = (0..6)
+        .map(|n| {
+            let f = root.join(format!("IMG_{n:04}.jpg"));
+            std::fs::write(&f, b"x").unwrap();
+            f.to_string_lossy().to_string()
+        })
+        .collect();
+    for (n, rating) in [(1, 2), (2, 3), (4, 5)] {
+        std::fs::write(root.join(format!("IMG_{n:04}.xmp")), xmp(rating)).unwrap();
+    }
+    let mut job = job(SidecarNaming::Stem);
+    let found = ratings(job.prepare_files(files, &AtomicBool::new(false)));
+    let rated: Vec<(&str, u8)> = found.iter().filter_map(|(n, r)| Some((n.as_str(), (*r)?))).collect();
+    assert_eq!(rated, [("IMG_0001.jpg", 2), ("IMG_0002.jpg", 3), ("IMG_0004.jpg", 5)], "each photo gets its own sidecar");
+    let readers = job.listed.readers.lock().unwrap();
+    assert!(!readers.is_empty(), "no sidecar was read");
+    assert!(!readers.contains(&std::thread::current().id()), "a sidecar was read by the thread that plans the batch, one after another");
+    drop(readers);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Given a folder read by Local browse, when the import that reads its files gets the browse's
+/// listing, then it asks the disk neither whether each file is a folder nor for sidecar names
+/// the listing rules out (on a network share each was a round trip per file), and still reads
+/// the sidecar that is there; with or without subfolders, and a root spelled with a trailing
+/// separator.
+#[test]
+fn a_browsed_folders_listing_spares_its_import_the_questions() {
+    for subfolders in [false, true] {
+        let root = scratch(if subfolders { "browse-deep" } else { "browse-flat" });
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        for n in 0..3 {
+            std::fs::write(root.join(format!("a{n}.jpg")), b"x").unwrap();
+        }
+        std::fs::write(root.join("sub").join("b.jpg"), b"x").unwrap();
+        std::fs::write(root.join("a1.xmp"), xmp(5)).unwrap();
+        settle(&root);
+        let spelled = if subfolders { root.to_string_lossy().to_string() } else { format!("{}{}", root.display(), std::path::MAIN_SEPARATOR) };
+        let (report, listed) = browse_listing(&ScanInput::new(&mut Session::new(), &[]).0, &spelled, subfolders).unwrap();
+        assert_eq!(report.files.len(), if subfolders { 4 } else { 3 }, "{:?}", report.files);
+        assert!(report.files.iter().all(|f| listed.is_known_file(Path::new(f))), "a browsed file is not in the listing under its own folder");
+        let mut job = job(SidecarNaming::Stem).with_listed(listed);
+        let files = job.expand(&report.files);
+        assert_eq!(files.len(), report.files.len());
+        let found = ratings(job.prepare_files(files, &AtomicBool::new(false)));
+        let rated: Vec<(&str, u8)> = found.iter().filter_map(|(n, r)| Some((n.as_str(), (*r)?))).collect();
+        assert_eq!(rated, [("a1.jpg", 5)], "subfolders {subfolders}");
+        assert_eq!(job.listed.asked.load(Relaxed), 1, "subfolders {subfolders}: only the photo with a sidecar is asked about");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+/// Given a folder read by Local browse without its subfolders, when a sidecar is written into it
+/// and a photo removed from it before the import reads the files, then the import reads the
+/// sidecar and fails the photo that is gone: the listing the browse hands over is not trusted for
+/// a folder that changed since.
+#[test]
+fn a_folder_changed_after_a_browse_is_read_as_it_is_now() {
+    let root = scratch("browse-later");
+    for n in 0..3 {
+        std::fs::write(root.join(format!("a{n}.jpg")), b"x").unwrap();
+    }
+    settle(&root);
+    let (report, listed) = browse_listing(&ScanInput::new(&mut Session::new(), &[]).0, &root.to_string_lossy(), false).unwrap();
+    std::fs::write(root.join("a2.xmp"), xmp(4)).unwrap();
+    std::fs::remove_file(root.join("a0.jpg")).unwrap();
+    let mut job = job(SidecarNaming::Stem).with_listed(listed);
+    job.probe = Some(std::sync::Arc::new(|f: &str| {
+        std::fs::metadata(f).map(|_| ProbeInfo { format: "JPEG".into(), ..ProbeInfo::default() }).map_err(|e| e.to_string())
+    }));
+    let files = job.expand(&report.files);
+    let items = job.prepare_files(files, &AtomicBool::new(false)).items;
+    let name = |p: &str| Path::new(p).file_name().unwrap().to_string_lossy().to_string();
+    let failed: Vec<String> = items
+        .iter()
+        .filter_map(|i| match i {
+            PreparedItem::Failed(p, _) => Some(name(p)),
+            _ => None,
+        })
+        .collect();
+    let rated: Vec<(String, Option<u8>)> = items
+        .into_iter()
+        .filter_map(|i| match i {
+            PreparedItem::Ready(r) => Some((name(&r.path), r.sidecar.and_then(|sc| sc.rating))),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(failed, ["a0.jpg"]);
+    assert!(rated.contains(&("a2.jpg".to_string(), Some(4))), "{rated:?}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Given a folder listed in the same clock tick as its files were made, when a sidecar is
 /// written into it right after the listing and the folder's time reads as it did before (a
 /// volume that keeps folder times to the second or two), then the import still reads it: a

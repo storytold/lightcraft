@@ -17,7 +17,7 @@ use lightcraft_catalog::{Op, PhotoId, Source};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, bool_or, cmd, str_param};
-use crate::import::{ImportMode, ImportOptions, import_with};
+use crate::import::{ImportMode, ImportOptions, import_listed};
 use crate::{Browse, LibrarySource, Result, Session};
 
 fn browse(s: &mut Session, p: &Value) -> Result<Value> {
@@ -32,9 +32,9 @@ fn browse(s: &mut Session, p: &Value) -> Result<Value> {
     let dir_s = dir.to_string_lossy().trim_end_matches(['/', '\\']).to_string();
     let subfolders = bool_or(p, "subfolders", s.browse.as_ref().is_some_and(|b| b.subfolders));
     let (mut input, _) = crate::import::ScanInput::new(s, &[]);
-    let listing = crate::import::browse_report(&input, &dir.to_string_lossy(), subfolders);
+    let listing = crate::import::browse_listing(&input, &dir.to_string_lossy(), subfolders);
     s.import_probes = input.take_probes();
-    let listing = listing.map_err(|e| bad(C, format!("{path}: {e}")))?;
+    let (listing, listed) = listing.map_err(|e| bad(C, format!("{path}: {e}")))?;
     let mut deferred = Vec::new();
     if let Some(probe) = super::recheck::file_probe(s) {
         let stale = super::recheck::browsed_orfs(s, &listing.files);
@@ -46,7 +46,7 @@ fn browse(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // looking at a folder never brings its deleted photos back (importing the files does)
     let opts = ImportOptions { mode: ImportMode::Add, local: true, on_deleted: crate::import::OnDeleted::Skip, ..Default::default() };
-    let report = import_with(s, &listing.files, &opts)?;
+    let report = import_listed(s, &listing.files, &opts, listed)?;
     let forgotten =
         if listing.truncated || listing.unreadable > 0 || listing.inaccessible > 0 { 0 } else { forget_gone(s, &dir_s, subfolders, &listing.files) };
     stamp_browsed(s, &dir_s, &listing.files);

@@ -49,6 +49,9 @@ pub struct ListedFolders {
     /// not made one after another by the thread that plans it).
     #[cfg(test)]
     pub(crate) lookers: Mutex<HashSet<std::thread::ThreadId>>,
+    /// The threads that read the sidecars found (for the tests: nor are the reads).
+    #[cfg(test)]
+    pub(crate) readers: Mutex<HashSet<std::thread::ThreadId>>,
 }
 
 impl ListedFolders {
@@ -169,7 +172,7 @@ impl ListedFolders {
     /// Whether a listing says `path` is a file, as it was found: the disk need not be asked.
     /// Only while its folder is as it was listed (a file may have been replaced by a folder since;
     /// a folder with no usable time is never trusted).
-    pub(crate) fn is_known_file(&self, path: &Path) -> bool {
+    pub fn is_known_file(&self, path: &Path) -> bool {
         let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else { return false };
         // (the path ends in that name: no `/.` or separator after it, which the disk would resolve)
         path.to_str().is_some_and(|p| p.ends_with(name))

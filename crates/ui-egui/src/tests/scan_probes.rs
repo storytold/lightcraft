@@ -1,6 +1,6 @@
 //! A scan takes the probes of earlier scans from the session (`ScanInput::new`) and hands them back
 //! however it ends: finished, stopped by another folder or by ✕, or unable to list its folder, so a later
-//! import doesn't read those files again.
+//! import doesn't read those files again. A browse hands its folder's listing to the import that follows.
 
 use std::time::Duration;
 
@@ -209,5 +209,50 @@ fn a_browse_through_dot_dot_reads_again_while_its_spelling_is_being_read() {
     assert_ne!(row(&h), first, "through `..`: read again");
     crate::import::HELD_RESOLVES.lock().unwrap().retain(|p| *p != plain);
     assert!(h.step_until(T, |h| h.app.scan.is_none()), "the browse ended");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Set a folder's modification time (Windows: a handle opened for attributes, with backup semantics, which is how a
+/// folder is opened there).
+fn set_folder_time(dir: &std::path::Path, at: std::time::SystemTime) {
+    #[cfg(windows)]
+    let handle = {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_WRITE_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS
+        std::fs::OpenOptions::new().write(true).access_mode(0x100).custom_flags(0x0200_0000).open(dir)
+    };
+    #[cfg(not(windows))]
+    let handle = std::fs::File::open(dir);
+    handle.unwrap().set_modified(at).unwrap();
+}
+
+/// Given a folder browsed under Local, when the browse's result comes in, then the import that reads its files gets
+/// the folder's listing: it asks the disk neither whether each file is one nor about the sidecar names the listing
+/// shows are missing, which on a network share was a round trip per file, one after another.
+#[test]
+fn a_browse_hands_its_folder_listing_to_the_import_that_reads_it() {
+    let mut h = demo();
+    let dir = std::env::temp_dir().join(format!("lc-ui-browse-listing-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let files: Vec<std::path::PathBuf> = (0..3).map(|n| dir.join(format!("a{n}.jpg"))).collect();
+    for f in &files {
+        std::fs::write(f, b"x").unwrap();
+    }
+    // (an hour old: a folder time from the last clock tick isn't trusted)
+    set_folder_time(&dir, std::time::SystemTime::now() - Duration::from_secs(3600));
+    crate::import::browse(&mut h.app, &dir.to_string_lossy(), Some(false)).unwrap();
+    // the scan's result is taken as a frame takes it, but the import is not started, so its listing is still there
+    let ctx = h.view.ctx.clone();
+    let start = std::time::Instant::now();
+    while h.app.import.is_none() && start.elapsed() < T {
+        crate::import::poll_scan(&mut h.app, &ctx);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let task = h.app.import.as_ref().expect("the browse starts an import of the folder's files");
+    let listing = task.listing().expect("the import gets the browse's listing");
+    for f in &files {
+        assert!(listing.is_known_file(f), "{f:?} is not in the listing the import gets");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
