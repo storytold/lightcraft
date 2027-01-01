@@ -21,8 +21,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// Several photos render side by side ([`export_parallelism`], within the memory of
 /// [`crate::memory::export_gate`]), so one photo's decode, encode or GPU wait overlaps another's
 /// render (issue #496). A batch of 16-bit or linear float photos that the GPU will all attempt
-/// reserves one render slot, held only while a photo develops, beside its encoder lanes (issue #6331);
-/// the others use whole-photo lanes. Paths, writes, results and `progress` still follow the batch order, and the files
+/// reserves one render slot, held only while a photo develops, beside its encoder lanes (issue #6331),
+/// also when the GPU is busy finishing a render that timed out when the batch starts; the others use whole-photo lanes. Paths, writes, results and `progress` still follow the batch order, and the files
 /// are the same as one at a time.
 pub fn run_batch(
     items: Vec<PreparedExport>,
@@ -93,8 +93,17 @@ pub(super) fn run_batch_with(
     progress: &mut dyn FnMut(usize, &str) -> bool,
     lanes: usize,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let staged = items.len() > 1 && items.iter().all(PreparedExport::is_deep_render) && lightcraft_gpu::available();
+    let staged = stages_gpu(items.len(), items.iter().all(PreparedExport::is_deep_render), lightcraft_gpu::available, lightcraft_gpu::catching_up);
     run_scheduled(items, placer, progress, lanes.max(1), staged)
+}
+
+/// Whether a batch of `n` photos (`deep`: all of them 16-bit or linear float renders) goes through the
+/// GPU's one render slot ([`Stages`]). Also while the GPU is only busy with a render that timed out
+/// (`catching_up`): the whole-photo lanes have no slot, and several of them would render on the GPU
+/// together once it is back. Each photo asks again when it develops, so one that finds the GPU still
+/// busy renders on the CPU. `gpu` and `catching_up` are asked only for a batch that could be staged.
+fn stages_gpu(n: usize, deep: bool, gpu: fn() -> bool, catching_up: fn() -> bool) -> bool {
+    n > 1 && deep && (gpu() || catching_up())
 }
 
 fn run_scheduled(
@@ -350,6 +359,16 @@ mod tests {
     /// Stages as when the GPU renders: no device is needed to test the order of the stages.
     fn with_gpu(encoders: usize) -> Stages {
         Stages { gpu: || true, ..Stages::new(encoders) }
+    }
+
+    #[test]
+    fn a_batch_stays_staged_while_the_gpu_catches_up_on_a_late_render() {
+        use super::stages_gpu;
+        assert!(stages_gpu(2, true, || true, || false), "the GPU is in use");
+        assert!(stages_gpu(2, true, || false, || true), "busy for now: its renders stay behind one slot once it is back");
+        assert!(!stages_gpu(2, true, || false, || false), "no GPU (or it has stopped)");
+        assert!(!stages_gpu(1, true, || true, || false), "a single photo has nothing to stage");
+        assert!(!stages_gpu(2, false, || true, || true), "photos the GPU does not all attempt");
     }
 
     #[test]

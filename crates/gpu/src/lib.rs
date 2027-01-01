@@ -708,6 +708,21 @@ pub fn available() -> bool {
     }
 }
 
+/// Whether the GPU is only unavailable for now ([`available`] is `false`) because the device is still
+/// working on a render that timed out: it takes renders again once it has caught up. A caller that
+/// plans for the GPU over a longer job (a batch export) plans for it meanwhile too. Never blocks.
+pub fn catching_up() -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        // (`enabled` last: `behind` may be what finds the device lost)
+        enabled() && device().is_some_and(|g| g.behind() && enabled())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        false
+    }
+}
+
 /// The adapter's name and backend, e.g. "Apple M4 Pro (Metal)".
 pub fn adapter_name() -> Option<String> {
     #[cfg(not(target_arch = "wasm32"))]

@@ -332,6 +332,9 @@ walks the drive.
   soft proof keeps the whole-photo lanes, so its CPU renders still run side by side.
   If the GPU stops in the middle of a staged batch, the remaining photos no longer wait for the
   render slot: they render on the CPU side by side, still within the memory gate and the encoders.
+  A batch that starts while the GPU is still finishing a render that timed out (#1948) takes this
+  path too: each photo asks again when it develops, so one that finds the GPU still busy renders on
+  the CPU, and the GPU never has more than one render of the batch at a time once it is back.
 - Visualize HDR (it draws the float render over the 8-bit one) and soft proofs to an output device's
   profile (a printer or paper profile) render on the CPU.
 - Renders whose masks (those the render applies, so not those past the photo's mask limit) carry more than 128 Point
