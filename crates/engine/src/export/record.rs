@@ -7,6 +7,8 @@
 //! Its first line ([`Header`]) says that it is LightCraft's, and which record it is. A file of that name without one is
 //! another program's: it stays as it is, and the library's exports are known only as long as the library is open.
 //!
+//! Whoever adds to the record or shortens it locks [`LOCK_FILE`] meanwhile.
+//!
 //! Which record is the library's own is in a second file, [`ID_FILE`]. The photos of another library have the same numbers,
 //! so its record, restored here by mistake, must not count. (The id isn't in `prefs.json`: an older version drops from that
 //! what it doesn't know, and only the window's thread writes it, which shouldn't wait for the disk before an export.)
@@ -27,6 +29,10 @@ use super::place::{Disk, fold_key};
 pub const FILE: &str = "exports.jsonl";
 /// The file in the library with the [`Header::id`] that its record must have: a [`Header`] too, and nothing else.
 const ID_FILE: &str = "exports-id.json";
+/// The file in the library that is locked while the record is changed. An export may still run when its library was closed
+/// and another process has opened it. (The record itself is replaced when it is shortened, and on Windows a locked file
+/// can't be read.)
+const LOCK_FILE: &str = "exports.lock";
 /// The most exports remembered; the oldest go first. (A few more in memory, so that not every new one looks for the oldest.)
 const KEPT: usize = 50_000;
 /// A record longer than this, some 200,000 exports, is shortened to what still counts before more is added.
@@ -293,6 +299,16 @@ impl Journal {
 
     fn path(&self) -> PathBuf {
         self.folder.path().join(FILE)
+    }
+
+    /// Keep every other process from changing the record; `None` where it can't be locked.
+    fn hold(&self) -> Option<File> {
+        let held = self.folder.check().and_then(|()| {
+            let options = &mut OpenOptions::new();
+            let (file, _) = safe_file::open_or_create_regular(&self.folder.path().join(LOCK_FILE), options.read(true).write(true))?;
+            file.lock().map(|()| file)
+        });
+        held.inspect_err(|e| log::warn!("{LOCK_FILE}: {e}")).ok()
     }
 
     /// The record's file, if there is one. What is read from it or added to it is this record's, whatever gets its path
@@ -594,7 +610,8 @@ fn unique() -> String {
     format!("{now:x}-{:x}-{count:x}", std::process::id())
 }
 
-/// Held while the record is changed: an export's thread may shorten it as another export is added.
+/// Held while the record is changed: an export's thread may shorten it as another export is added. Between processes it is
+/// [`Journal::hold`].
 static CHANGING: Mutex<()> = Mutex::new(());
 
 /// [`read`], and write the record again without what no longer counts when that is most of it.
@@ -627,7 +644,8 @@ fn read_all(limit: u64, journal: &Journal, to: &mut ReadTo) -> std::io::Result<A
 }
 
 /// [`read_and_shorten`], reading `limit` bytes at a time, with `write` for the shorter record. When it fails, the long one is
-/// as good. One that can't be read to its end stays as it is, as the shorter one would lack that.
+/// as good. One that can't be read to its end stays as it is, as the shorter one would lack that; so does one that can't be
+/// locked, as another process could add to it meanwhile.
 fn read_and_shorten_with(
     limit: u64,
     journal: &Journal,
@@ -635,8 +653,9 @@ fn read_and_shorten_with(
     write: &dyn Fn(&Path, &[u8]) -> std::io::Result<()>,
 ) -> std::io::Result<Added> {
     let _changing = lock(&CHANGING);
+    let held = journal.hold();
     let added = read_all(limit, journal, to)?;
-    if !added.anew || !added.whole || added.lines <= 2 * added.exports.len() + 1000 {
+    if held.is_none() || !added.anew || !added.whole || added.lines <= 2 * added.exports.len() + 1000 {
         return Ok(added);
     }
     let path = journal.path();
@@ -654,6 +673,8 @@ fn append<'a>(journal: &Journal, exports: impl IntoIterator<Item = &'a Written>)
         read_and_shorten(journal, &mut ReadTo::default())?;
     }
     let _changing = lock(&CHANGING);
+    // (where it can't be locked too: one write at the end takes nothing of another's away)
+    let _held = journal.hold();
     let mut opened = journal.open(OpenOptions::new().read(true).append(true))?.ok_or_else(gone)?;
     // (a line cut off by a crash ends here, so it spoils no other)
     let mut lines = vec![b'\n'];
@@ -766,6 +787,39 @@ mod tests {
         let read = read_and_shorten_with(MAX_READ, &journal, &mut ReadTo::default(), &write).unwrap();
         assert_eq!(read.exports, [written("a.jpg", 1)]);
         assert!(std::fs::read(dir.join(FILE)).unwrap() == theirs);
+    }
+
+    /// Another process that has the library by now can't add to the record between the read and the publication of the
+    /// shorter one, which would lose what it added.
+    #[test]
+    fn a_record_is_not_added_to_while_it_is_shortened() {
+        let dir = crate::tests::TestDir::new("export-record-locked");
+        let journal = journal(&dir).unwrap();
+        append(&journal, &vec![written("a.jpg", 1); 1100]).unwrap();
+        // (as another process has it: a handle of its own)
+        let theirs = || OpenOptions::new().read(true).write(true).open(dir.join(LOCK_FILE)).unwrap();
+        let looked = std::cell::Cell::new(false);
+        let meanwhile = || {
+            assert!(theirs().try_lock().is_err());
+            looked.set(true);
+        };
+        let write = |_: &Path, lines: &[u8]| journal.replace(lines, &meanwhile);
+        read_and_shorten_with(MAX_READ, &journal, &mut ReadTo::default(), &write).unwrap();
+        assert!(looked.get());
+
+        // and adding waits while another process shortens it
+        std::thread::scope(|scope| {
+            let held = theirs();
+            held.lock().unwrap();
+            let (added, done) = std::sync::mpsc::channel();
+            scope.spawn(|| {
+                let added = added;
+                added.send(append(&journal, &[written("b.jpg", 1)]).is_ok())
+            });
+            assert!(done.recv_timeout(std::time::Duration::from_millis(200)).is_err());
+            drop(held);
+            assert_eq!(done.recv(), Ok(true));
+        });
     }
 
     /// On a disk that takes `SHOT.xmp` for `shot.xmp`, the names of another photo's export are taken in either spelling.

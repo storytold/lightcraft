@@ -679,8 +679,9 @@ fn no_other_export_comes_between_a_new_file_and_its_record() {
 #[test]
 fn update_keeps_a_file_that_another_photo_took_with_the_same_content() {
     let dir = TestDir::new("export-update-taken");
-    for on_disk in [true, false] {
-        let folder = dir.join(if on_disk { "on-disk" } else { "in-memory" });
+    // (with the photo edited since its export, and not)
+    for (on_disk, by) in [(true, 1.5), (false, 1.5), (true, 0.0), (false, 0.0)] {
+        let folder = dir.join(format!("{on_disk}-{by}"));
         std::fs::create_dir_all(&folder).unwrap();
         let (mut s, mut ids, source) = one_photo(&folder);
         if on_disk {
@@ -696,7 +697,7 @@ fn update_keeps_a_file_that_another_photo_took_with_the_same_content() {
         let path = first[0]["path"].as_str().unwrap().to_owned();
         let before = std::fs::read(&path).unwrap();
 
-        expose(&mut s, ids[0], 1.5);
+        expose(&mut s, ids[0], by);
         let mut all = json!({"format": "jpeg", "longEdge": 48, "conflict": "update"});
         all.as_object_mut().unwrap().extend(plain.as_object().unwrap().clone());
         let options = ExportOptions::from_json(&all);
@@ -768,6 +769,19 @@ fn update_knows_exports_made_since_it_began() {
         };
         assert_eq!(reasons(&run(items, &update, &mut last)), expected);
     }
+
+    // the second's file is recorded, and the same photo is exported over it after Update looked there
+    expose(&mut s, ids[1], 1.5);
+    let items = prepare_batch(&mut s, &ids[1..], &update).unwrap();
+    let mut theirs = Some(prepare_batch(&mut s, &ids[1..], &over).unwrap());
+    let mut again = |_, _: &str| {
+        let exact = Destination { dir: out.to_string_lossy().into_owned(), exact: Some(paths[0].clone()) };
+        let items = theirs.take().unwrap();
+        run_batch_with_history(items, &over, &exact, &mut write_file, Disk::native(), false, &mut |_, _| true).files.unwrap();
+        true
+    };
+    let files = run(items, &update, &mut again);
+    assert_eq!(reasons(&files), [Some("upToDate")], "{files:?}");
 }
 
 /// A sidecar nobody is known to have written becomes another photo's before this one's turn: this one is numbered.

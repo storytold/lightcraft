@@ -115,6 +115,13 @@ pub(crate) fn lock_file(_dir: &std::path::Path) -> std::io::Result<std::fs::File
     lightcraft_catalog::safe_file::open_or_create_regular(&lock, std::fs::OpenOptions::new().read(true).write(true)).map(|(file, _)| file)
 }
 
+/// Hold off exports to the folder of `image` while it and its record are looked at: an export records its files before
+/// it lets go of the folder. The folder isn't made for it; `None` where it can't be locked.
+fn hold_folder(image: &str) -> Option<std::fs::File> {
+    let dir = std::path::Path::new(image).parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    lock_file(dir).and_then(|l| l.lock_shared().map(|()| l)).ok()
+}
+
 /// Publish the image last so it only appears once its sidecars are in place.
 fn publish_group(publish: PublishNew, main: &str, sidecars: &[String], export: &Exported) -> std::io::Result<()> {
     use std::path::Path;
@@ -205,20 +212,22 @@ pub(super) struct LeftAlone {
 
 impl LeftAlone {
     /// Whether the files the photo wasn't made for are still there when its turn comes, those that were up to date or
-    /// changed elsewhere unchanged again and the others still of no known export, nor with a name that another photo's
-    /// took: photos before it may take long.
+    /// changed elsewhere unchanged again and the others still of no known export, and none with a name that another photo's
+    /// export took since, also with the same content: photos before it may take long.
     pub(super) fn holds(&self, disk: Disk<'_>) -> bool {
+        let known = &self.item.known;
+        let _folder = self.files.first().and_then(|image| hold_folder(image));
+        known.refresh();
+        if known.of_another(&self.files, disk, self.item.photo) {
+            return false;
+        }
         if self.why == Left::UpToDate {
             self.stamps.iter().all(Option::is_some) && stamps(&self.files) == self.stamps
         } else if self.why == Left::Changed {
             // (a file of the group that was missing then is missing still)
             stamps(&self.files) == self.stamps
         } else {
-            let known = &self.item.known;
-            known.refresh();
-            self.files.iter().any(|f| (disk.exists)(f))
-                && self.files.first().is_none_or(|image| known.get(image).is_none())
-                && !known.of_another(&self.files, disk, self.item.photo)
+            self.files.iter().any(|f| (disk.exists)(f)) && self.files.first().is_none_or(|image| known.get(image).is_none())
         }
     }
 }
@@ -252,9 +261,20 @@ impl Found {
 impl PreparedExport {
     /// What Update found in the photo's place, when that is left alone without making the photo from `made_from`.
     pub(super) fn left_alone(mut self, made_from: MadeFrom) -> Result<Made, Box<Self>> {
-        let Some(found) = self.found.take() else { return Err(Box::new(self)) };
+        let Some(mut found) = self.found.take() else { return Err(Box::new(self)) };
+        let folder = found.files.first().and_then(|image| hold_folder(image));
         // (before their content is read: a change after that shows)
         let stamps = stamps(&found.files);
+        // Another export of the library may have written the files since the look, so the record is read again. When
+        // it no longer has them as this photo's, `Placer::place` decides.
+        if found.written.is_some() {
+            self.known.refresh();
+            found.written = found.files.first().and_then(|image| self.known.get(image));
+            if !found.written.as_ref().is_some_and(|written| written.is_of(self.photo)) {
+                return Err(Box::new(self));
+            }
+        }
+        drop(folder);
         match found.verdict(made_from) {
             Some(why) => Ok(Made::Left(Box::new(LeftAlone { files: found.files, stamps, why, item: self }))),
             None => Err(Box::new(self)),
