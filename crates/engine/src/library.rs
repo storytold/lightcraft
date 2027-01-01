@@ -313,6 +313,8 @@ pub struct Library {
     /// A `locations.json` write that failed: retried like `prefs_error`, reported by
     /// [`Session::unsaved`], and closing the library refuses while it stands.
     locations_error: Option<String>,
+    /// Why `export-queue.json` is behind: a batch was removed and the write failed. Retried like the others.
+    export_queue_error: Option<String>,
     /// Records the catalog log's own thread holds because writing them failed (it retries them),
     /// and why; refreshed by every persist and every frame ([`Session::persist_if_dirty`]). While
     /// set they count as unsaved ([`Session::unsaved`]), so quitting asks first.
@@ -994,6 +996,96 @@ impl Session {
         Ok(())
     }
 
+    /// The exports kept in the library in `dir` (`export-queue.json`): none of them starts. A damaged file, or one with
+    /// batches that aren't valid, is set aside and written again with the good ones; a file of a newer version or longer
+    /// than [`crate::export::queue::MAX_FILE_BYTES`] isn't read and isn't overwritten. Returns the error of a write that
+    /// failed, to be tried again.
+    fn load_export_queue(&mut self, files: &mut dyn Store, settings: &mut SettingsLoad, dir: &Path) -> Option<String> {
+        use crate::export::queue::{self, FILE, MAX_FILE_BYTES, Unread};
+        // (the library left is still the open one)
+        let left = self.library.as_ref().map(|l| l.dir.clone());
+        self.export_queue.leave(left.as_deref());
+        let said = settings.warnings.len();
+        // not read, and so not overwritten
+        let unread = match files.len(FILE) {
+            Ok(Some(n)) if n > MAX_FILE_BYTES as u64 => Some(format!("it is longer than {} MB", MAX_FILE_BYTES >> 20)),
+            Ok(_) => None,
+            Err(e) => Some(e.to_string()),
+        };
+        let mut read = None;
+        let unread = unread.or_else(|| match queue::read(settings.read::<serde_json::Value>(files, FILE)?) {
+            Ok(r) => {
+                read = Some(r);
+                None
+            }
+            Err(Unread::Newer(v)) => Some(format!("a newer version of LightCraft wrote it (format {v})")),
+            Err(Unread::Damaged(why)) => {
+                settings.set_aside(files, FILE, why);
+                None
+            }
+        });
+        if let Some(why) = unread {
+            log::error!("library: {FILE}: {why}");
+            settings.blocked.push(FILE);
+            settings
+                .warnings
+                .push(format!("{FILE} wasn't read: {why}. LightCraft won't overwrite the file, and exports that wait aren't kept after you quit."));
+        }
+        if let Some(r) = read.as_ref().filter(|r| r.dropped > 0) {
+            settings.set_aside(files, FILE, &format!("{} waiting export(s) in it aren't valid and were left out", r.dropped));
+        }
+        // (every step above that leaves something out of the file says so)
+        let damaged = settings.warnings.len() > said;
+        let released = read.is_some_and(|r| self.export_queue.adopt(dir, r));
+        if settings.blocked.contains(&FILE) {
+            self.export_queue.set_not_read(settings.warnings.last().cloned().unwrap_or_else(|| format!("{FILE} wasn't read")));
+            return None;
+        }
+        if !damaged && !released {
+            return None;
+        }
+        let written = self.export_queue.to_file().and_then(|bytes| files.write_atomic(FILE, &bytes).map_err(|e| e.to_string()));
+        written.err().map(|e| format!("waiting exports: {e}"))
+    }
+
+    /// Write `export-queue.json`, atomically. Fails without a library to keep it in.
+    pub(crate) fn write_export_queue(&mut self) -> std::result::Result<(), String> {
+        use crate::export::queue::FILE;
+        if let Some(why) = self.export_queue.not_read() {
+            return Err(why.to_string());
+        }
+        let Some(lib) = self.library.as_mut() else { return Err("no library is open to keep waiting exports in".into()) };
+        let bytes = self.export_queue.to_file()?;
+        lib.files.write_atomic(FILE, &bytes).map_err(|e| format!("waiting exports: {e}"))?;
+        lib.export_queue_error = None;
+        Ok(())
+    }
+
+    /// [`Session::write_export_queue`] after a batch was removed: a write that fails stays pending (retried by persist,
+    /// counted as unsaved) until one lands.
+    pub(crate) fn save_export_queue(&mut self) {
+        if let Err(e) = self.write_export_queue() {
+            log::error!("library: {e}");
+            if let Some(lib) = self.library.as_mut() {
+                lib.export_queue_error = Some(e);
+                lib.retry_at = Some(web_time::Instant::now() + RETRY_BACKOFF);
+            }
+        }
+    }
+
+    /// Why the exports kept on disk aren't those listed: removing one couldn't be written.
+    pub(crate) fn export_queue_unsaved(&self) -> Option<&str> {
+        self.library.as_ref()?.export_queue_error.as_deref()
+    }
+
+    /// Try again a removal that couldn't be written. One that still can't doesn't keep the library open: at worst a
+    /// batch already exported is listed again, and none starts by itself.
+    fn retry_export_queue(&mut self) {
+        if self.export_queue_unsaved().is_some() && self.export_queue.not_read().is_none() {
+            self.save_export_queue();
+        }
+    }
+
     /// Take over what the thumbnail cache wrote under its name of before (`.jpg` files, which
     /// photo galleries took for the person's photos: issues #610, #1066), once for a cache
     /// folder that was not made or tidied by this build yet. On a thread of its own, with a row
@@ -1389,6 +1481,7 @@ impl Session {
         self.forget_local_days = prefs.forget_local_days.unwrap_or(lightcraft_catalog::DEFAULT_FORGET_DAYS);
         self.hold_view = prefs.hold_view;
         self.load_locations(files.as_mut(), &mut settings, prefs.saved_locations);
+        let export_queue_error = self.load_export_queue(files.as_mut(), &mut settings, &dir);
         // (only ids of this library's photos: the file may be older than the catalog)
         let owned = |ids: &[serde_json::Value]| {
             ids.iter().filter_map(serde_json::Value::as_u64).map(lightcraft_catalog::PhotoId).filter(|id| self.catalog.photo(*id).is_some()).collect()
@@ -1489,6 +1582,7 @@ impl Session {
             presets_error: None,
             prefs_error: None,
             locations_error: None,
+            export_queue_error,
             log_held: None,
             retry_at: None,
             snapshot_retry_at: None,
@@ -1707,6 +1801,7 @@ impl Session {
                 lib.retry_at = Some(web_time::Instant::now() + RETRY_BACKOFF);
             }
         }
+        self.retry_export_queue();
         // GPS ownership of changes now appended: confirmed once the log is on disk, then written
         let confirmed = self.confirm_gps_ownership();
         // a prefs.json write that failed (GPS ownership, a preference): retried until it lands
@@ -1759,6 +1854,7 @@ impl Session {
         let backing_off = self.library.as_ref().and_then(|l| l.retry_at).is_some_and(|t| web_time::Instant::now() < t);
         let presets_unsaved =
             self.library.as_ref().is_some_and(|l| l.presets_error.is_some() || l.prefs_error.is_some() || l.locations_error.is_some())
+                || self.export_queue_unsaved().is_some()
                 || !self.gps_unconfirmed.is_empty()
                 || !self.captured_unconfirmed.is_empty();
         // records the log's thread can't write: a snapshot (a fresh file holding everything) is due
@@ -1860,13 +1956,15 @@ impl Session {
         let presets = lib.presets_error.as_deref();
         let prefs = lib.prefs_error.as_deref();
         let locations = lib.locations_error.as_deref();
+        let exports = lib.export_queue_error.as_deref();
         let held = lib.log_held.as_ref().map(|(n, why)| (*n, why.as_str()));
         let n = ops.map_or(0, |_| self.pending_log.len())
             + held.map_or(0, |(n, _)| n)
             + usize::from(presets.is_some())
             + usize::from(prefs.is_some())
-            + usize::from(locations.is_some());
-        ops.or(held.map(|(_, why)| why)).or(presets).or(prefs).or(locations).map(|why| (n, why))
+            + usize::from(locations.is_some())
+            + usize::from(exports.is_some());
+        ops.or(held.map(|(_, why)| why)).or(presets).or(prefs).or(locations).or(exports).map(|why| (n, why))
     }
 
     /// Save the current library and keep its work alive until the destination catalog has loaded.
@@ -1941,6 +2039,7 @@ impl Session {
         if self.library.as_ref().is_some_and(|l| l.locations_error.is_some()) {
             let _ = self.save_locations();
         }
+        self.retry_export_queue();
         let Some(lib) = self.library.as_mut() else { return Ok(()) };
         let before = lib.journal.seq();
         let saved = unlogged == 0 && persisted.is_ok();
@@ -2124,6 +2223,7 @@ impl Session {
         {
             return Err(EngineError::NotSaved(format!("the open library's saved locations aren't on disk yet, so it stays open: {e}")));
         }
+        self.retry_export_queue();
         if let Err(e) = self.save_presets_if_due() {
             return Err(EngineError::NotSaved(format!("the open library's presets aren't on disk yet, so it stays open: {e}")));
         }

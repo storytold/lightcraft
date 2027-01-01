@@ -5,6 +5,17 @@ use super::source::{PreviewLoader, RENDER_CACHE_VERSION, SourceLevel, SourceRef,
 use super::{Arc, DevelopSettings, Hash128, Hasher128, MediaKind, Op, Photo, PhotoId, RenderRequest, Rendered, Rgb32f, Source, SourceInfo};
 use crate::wb_sample::{WbLoadJob, WbLoaded, WbSourceKey};
 
+/// Whose settings a render job of a photo develops with.
+#[derive(Clone, Copy)]
+enum Look<'a> {
+    /// The photo's own.
+    Own,
+    /// The unedited look.
+    Before,
+    /// Those an export was queued with.
+    Queued(&'a Arc<DevelopSettings>),
+}
+
 /// Every render uses the same interpretation, including original-cache fallback
 /// and relative white balance. Keep the existing decoder-specific ORF identity.
 pub(super) fn render_interpretation(p: &Photo, settings: &DevelopSettings) -> u64 {
@@ -103,7 +114,7 @@ impl crate::Session {
 
     /// Build a render job for `id` fitting `max_w × max_h`. `before` renders the unedited look.
     pub fn render_job(&mut self, id: PhotoId, max_w: usize, max_h: usize, before: bool, apply_crop: bool) -> Option<RenderJob> {
-        self.build_job(id, max_w, max_h, before, apply_crop, None)
+        self.build_job(id, max_w, max_h, if before { Look::Before } else { Look::Own }, apply_crop, None)
     }
 
     /// A grid/filmstrip thumbnail job: the long edge is rounded up to one of [`THUMB_SIZES`]
@@ -138,7 +149,7 @@ impl crate::Session {
             return None;
         }
         let b = thumb_bucket(long_edge);
-        let mut job = self.build_job(id, b, b, false, true, Some(b))?;
+        let mut job = self.build_job(id, b, b, Look::Own, true, Some(b))?;
         // (a thumbnail may develop a smaller copy of the raw image that the file keeps, unless its look needs the
         // look's decode: such copies are in DNGs only, and looks are not)
         let for_look = self.catalog.photo(id).is_some_and(|p| self.media.for_look(p));
@@ -178,16 +189,17 @@ impl crate::Session {
         }
     }
 
+    /// [`Self::render_job`] of the settings `look` names, for a grid thumbnail with `thumb_bucket`.
     fn build_job(
         &mut self,
         id: PhotoId,
         max_w: usize,
         max_h: usize,
-        before: bool,
+        look: Look<'_>,
         apply_crop: bool,
         thumb_bucket: Option<usize>,
     ) -> Option<RenderJob> {
-        self.steady_job(|s| s.build_job_once(id, max_w, max_h, before, apply_crop, thumb_bucket))
+        self.steady_job(|s| s.build_job_once(id, max_w, max_h, look, apply_crop, thumb_bucket))
     }
 
     /// The job `make` makes, its source and its keys all by the same camera profiles, which it then says it stands for.
@@ -201,12 +213,19 @@ impl crate::Session {
         id: PhotoId,
         max_w: usize,
         max_h: usize,
-        before: bool,
+        look: Look<'_>,
         apply_crop: bool,
         thumb_bucket: Option<usize>,
     ) -> Option<RenderJob> {
-        let p = self.catalog.photo(id)?.clone();
-        let settings = if before { Arc::new(self.before_settings(&p)) } else { p.develop.clone() };
+        let mut p = self.catalog.photo(id)?.clone();
+        let settings = match look {
+            Look::Own => p.develop.clone(),
+            Look::Before => Arc::new(self.before_settings(&p)),
+            Look::Queued(settings) => {
+                p = Arc::new(crate::export::queue::as_queued(&p, settings));
+                settings.clone()
+            }
+        };
         let level = SourceLevel::for_size(if thumb_bucket.is_some() {
             max_w.max(max_h) // (grid thumbnails of tight crops stay cheap)
         } else {
@@ -214,21 +233,23 @@ impl crate::Session {
         });
         // the Before side develops with the Before settings' camera profile (or none), not the edit's, from the photo's
         // own decode (a photo with a look has the look's decode, whatever its Before settings name)
-        let (source, denoise_salt) = if before {
-            self.snapshot_source(&p, &settings, level, false)
-        } else {
-            (self.media.source_ref(&p, level), self.media.denoise_salt(id, &settings))
+        let (source, denoise_salt) = match look {
+            Look::Own => (self.media.source_ref(&p, level), self.media.denoise_salt(id, &settings)),
+            Look::Before => self.snapshot_source(&p, &settings, level, false),
+            // (an export: it asks for the denoised picture itself)
+            Look::Queued(_) => (self.media.source_ref_as_queued(&p, level, None), 0),
         };
         let request = RenderRequest { apply_crop, ..RenderRequest::fit(max_w, max_h) };
         // (the photo and its file's content are part of the key: `photo_key`)
         let content_key = content_key(&p);
         let source_key = super::quick::source_identity(&p, &settings);
         let decoder = render_interpretation(&p, &settings);
-        // Temporary "before" settings must not replace the photo's cached develop hash.
+        // Temporary "before" settings, and those of a queued export, must not replace the photo's cached develop hash.
+        let own = matches!(look, Look::Own);
         let settings_hash =
-            if before { settings.hash64() ^ crate::files::hot_pixel_key(&settings) } else { self.media.settings_hashes.get(id, &settings) };
+            if own { self.media.settings_hashes.get(id, &settings) } else { settings.hash64() ^ crate::files::hot_pixel_key(&settings) };
         // AI Defringe's correction, when it is on and made: its key is part of the render's
-        let ai_defringe = if before { None } else { self.aidefringe_for_render(&p, &settings, false).ok().flatten() };
+        let ai_defringe = if own { self.aidefringe_for_render(&p, &settings, false).ok().flatten() } else { None };
         let salt = denoise_salt ^ ai_defringe.as_ref().map_or(0, |a| a.key().rotate_left(11));
         let profile_salt = self.media.camera_profile_salt(&p, &settings.profile.id);
         let lens = super::quick::lens_key(&p);
@@ -1200,14 +1221,31 @@ impl crate::Session {
         depth: lightcraft_pipeline::OutputDepth,
         alpha: bool,
     ) -> Result<RenderJob, String> {
+        self.export_job_as(id, (max_w, max_h), space, depth, alpha, None)
+    }
+
+    /// [`Self::export_job_with_alpha`]; with `queued`, of the photo as an export kept over a restart stored its settings,
+    /// whatever they are now (issue #7310): its source is read afresh for them and nothing of it is kept as the photo's.
+    pub(crate) fn export_job_as(
+        &mut self,
+        id: PhotoId,
+        (max_w, max_h): (usize, usize),
+        space: lightcraft_pipeline::OutputSpace,
+        depth: lightcraft_pipeline::OutputDepth,
+        alpha: bool,
+        queued: Option<&Arc<DevelopSettings>>,
+    ) -> Result<RenderJob, String> {
         lightcraft_pipeline::check_output_size(max_w, max_h)?;
-        let mut job = self.render_job(id, max_w, max_h, false, true).ok_or("no such photo")?;
+        let mut job = self.build_job(id, max_w, max_h, queued.map_or(Look::Own, Look::Queued), true, None).ok_or("no such photo")?;
         // An export develops from a source at least twice its size, so it is resized down with a good filter
         // rather than made from a preview just covering it (for a raw, a binned and box-reduced image)
-        let p = self.catalog.photo(id).ok_or("no such photo")?.clone();
+        let mut p = self.catalog.photo(id).ok_or("no such photo")?.clone();
+        if let Some(settings) = queued {
+            p = Arc::new(crate::export::queue::as_queued(&p, settings));
+        }
         let level = SourceLevel::for_size(source_edge_needed(&p, &job.settings, true, max_w.max(max_h)).saturating_mul(2));
         if level.max_edge() > job.level.max_edge() {
-            job.source = self.media.source_ref(&p, level);
+            job.source = if queued.is_some() { self.media.source_ref_as_queued(&p, level, None) } else { self.media.source_ref(&p, level) };
             job.key ^= ((job.level as u64) << 60) ^ ((level as u64) << 60);
             job.level = level;
         }
@@ -1219,13 +1257,17 @@ impl crate::Session {
             _ => false,
         };
         if reduced {
-            let p = self.catalog.photo(id).ok_or("no such photo")?.clone();
             job.source = self.media.source_ref_uncached(&p, job.level);
         }
         // An export is made from the denoised picture its Denoise amount asks for, made when the job runs if the
         // background queue has not got to it. (A source kept in memory may lack the picture, so the job reads the file.)
-        if let Some(wanted) = self.denoise_for_export(id, &job.settings)? {
-            let p = self.catalog.photo(id).ok_or("no such photo")?.clone();
+        if queued.is_some() {
+            if job.settings.denoise_amount() > 0.0 {
+                self.denoise_refresh_active(false);
+                let wanted = self.denoise_for_settings(&p, &job.settings, true)?;
+                job.source = self.media.source_ref_as_queued(&p, job.level, wanted);
+            }
+        } else if let Some(wanted) = self.denoise_for_export(id, &job.settings)? {
             job.source = self.media.source_ref_uncached(&p, job.level);
             if let SourceRef::File { denoise, .. } = &mut job.source {
                 *denoise = Some(wanted);
@@ -1233,7 +1275,6 @@ impl crate::Session {
         }
         job.needs_look = true;
         // …and with AI Defringe's correction, made when the job runs if it isn't yet
-        let p = self.catalog.photo(id).ok_or("no such photo")?.clone();
         job.ai_defringe = self.aidefringe_for_render(&p, &job.settings, true)?;
         job.request.space = space;
         job.request.depth = depth;
@@ -1273,7 +1314,7 @@ impl crate::Session {
     }
 
     /// [`Session::source_info`] of photo `photo` as given (its develop settings may not be the catalog's).
-    fn source_info_of(&self, photo: &Photo) -> SourceInfo {
+    pub(crate) fn source_info_of(&self, photo: &Photo) -> SourceInfo {
         let profile = self.media.camera_profile_of(photo).map(|(tag, _)| tag);
         let lens = super::cache::chosen_lens(photo);
         let facts = self.media.source_facts(photo, source_info(photo), profile.as_deref(), lens.as_deref());

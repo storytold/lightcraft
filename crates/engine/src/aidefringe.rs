@@ -783,14 +783,15 @@ impl Session {
         Ok((m.sha256, model))
     }
 
-    fn aidefringe_recipe(&mut self, id: PhotoId) -> Result<Recipe, String> {
+    /// What makes the correction of photo `p`, developed with the settings `p` holds (an export's may not be the
+    /// catalog's).
+    fn aidefringe_recipe(&mut self, p: &Photo) -> Result<Recipe, String> {
         let (sha, model) = self.aidefringe_loaded()?;
-        let p = self.catalog.photo(id).ok_or("no such photo")?.clone();
-        let key = key(&p, &sha);
+        let key = key(p, &sha);
         let path = self.aidefringe_path(key);
-        let source = self.media.source_ref_uncached(&p, SourceLevel::Full);
+        let source = self.media.source_ref_uncached(p, SourceLevel::Full);
         let publish = Publish { epoch: self.aidefringe.epoch.clone(), at: self.aidefringe_epoch() };
-        Ok(Recipe { photo: id, key, source, info: self.source_info(id), model, path, publish })
+        Ok(Recipe { photo: p.id, key, source, info: self.source_info_of(p), model, path, publish })
     }
 
     fn aidefringe_epoch(&self) -> u64 {
@@ -870,7 +871,7 @@ impl Session {
         if self.aidefringe.held_only {
             return Ok(Some(ForRender::Stored(self.aidefringe_path(key), key, amount)));
         }
-        let r = self.aidefringe_recipe(p.id).map_err(|e| format!("{}: {e}", p.file_name))?;
+        let r = self.aidefringe_recipe(p).map_err(|e| format!("{}: {e}", p.file_name))?;
         Ok(Some(ForRender::Make(Box::new(r), amount)))
     }
 
@@ -960,7 +961,7 @@ impl Session {
         if self.aidefringe.failed.contains_key(&key) || self.aidefringe.cancelled.contains(&key) || self.aidefringe_get(id, key).is_some() {
             return arrived;
         }
-        match self.aidefringe_recipe(id) {
+        match self.aidefringe_recipe(&p) {
             Ok(r) => self.aidefringe_start(r, &p.file_name),
             Err(e) => {
                 self.aidefringe.failed.insert(key, e);
@@ -992,7 +993,8 @@ impl Session {
 
     /// Make photo `id`'s correction now, on this thread (for scripts and tests) → how many pixels it changes.
     pub fn aidefringe_make_now(&mut self, id: PhotoId) -> Result<usize, String> {
-        let r = self.aidefringe_recipe(id)?;
+        let p = self.catalog.photo(id).ok_or("no such photo")?.clone();
+        let r = self.aidefringe_recipe(&p)?;
         let c = Arc::new(r.make(&|_, _| {}, &AtomicBool::new(false))?);
         let n = c.changed();
         self.aidefringe.failed.remove(&r.key);

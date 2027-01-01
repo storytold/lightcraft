@@ -729,11 +729,8 @@ impl ExportOptions {
         let base = if self.naming.trim().is_empty() { "{name}" } else { self.naming.as_str() };
         let n = self.sequence_number(seq);
         let name = crate::rename::expand_tokens(base, &self.with_creator_override(p), n, 3);
-        // the catalog's own file name is cleaned the same way: a name from a supplied catalog may hold separators.
-        // Windows refuses `* ? " < > |` and control characters in a name, and so do exFAT and SMB volumes elsewhere
-        let clean = |s: &str| -> String {
-            s.chars().map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() { '_' } else { c }).collect()
-        };
+        // the catalog's own file name is cleaned the same way: a name from a supplied catalog may hold separators
+        let clean = |s: &str| -> String { s.chars().map(|c| if never_in_a_name(c) { '_' } else { c }).collect() };
         // a name that starts with a dot is a hidden file (a title `...and then`): the dots are dropped, as Rename
         // Photos and import naming drop them
         let mut name = clean(&name).trim_start_matches('.').to_string();
@@ -838,6 +835,12 @@ impl ExportOptions {
     fn sequence_number(&self, seq: usize) -> usize {
         seq + self.start_number.max(1) as usize - 1
     }
+}
+
+/// A character no exported file's name has ([`ExportOptions::file_name_for`]): a separator, or one that Windows refuses
+/// in a name (`* ? " < > |` and control characters), as exFAT and SMB volumes do elsewhere.
+pub(super) fn never_in_a_name(c: char) -> bool {
+    matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control()
 }
 
 // Only the template can supply a separator. Check the assembled name, since adjacent

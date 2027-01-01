@@ -3,6 +3,7 @@ use super::encoding::{encode_gain_map_with_quality, encode_rendered_with_quality
 use super::options::{DestinationMode, ExportFormat};
 use super::params::apple_photos_unsupported;
 use super::place::Found;
+use super::queue::KeptBatch;
 use super::record::{KnownExports, MadeFrom};
 use super::{ExportOptions, Metadata, OutputDepth};
 use crate::sync::FileStamp;
@@ -64,6 +65,10 @@ pub struct PreparedExport {
     pub source_dir: Option<String>,
     /// Relative folder prepared for this photo. Unknown tokens stay as typed.
     pub subfolder: String,
+    /// The settings it is exported with, and its original's path: what is kept of it while it waits
+    /// ([`super::queue`]). `None` for a photo that isn't in the library any more.
+    pub(super) settings: Option<std::sync::Arc<lightcraft_develop::DevelopSettings>>,
+    pub(super) original: Option<String>,
     work: Work,
     /// The library's originals, which [`run_batch`] never writes over (shared by a batch).
     pub(super) guard: std::sync::Arc<crate::originals::OriginalGuard>,
@@ -357,15 +362,15 @@ pub fn prepare_export(
 ) -> Result<PreparedExport, String> {
     let guard = std::sync::Arc::new(session.original_guard());
     let album_name = export_album_name(session);
-    let known = session.known_exports();
-    prepare_guarded(session, id, o, seq, (guard, known), None, album_name.as_deref())
+    let shared = Shared { guard, known: session.known_exports(), now: None, album: album_name.as_deref() };
+    prepare_guarded(session, id, o, seq, &shared, None)
 }
 
 /// [`prepare_export`] for an export that stays in memory and that nobody asked for: without the list of the library's
 /// originals, which only a file written to disk is checked against, and never running a model to keep what it makes
 /// in the library (a denoised picture, an AI Defringe correction).
 pub(super) fn prepare_in_memory(session: &mut crate::Session, id: lightcraft_catalog::PhotoId, o: &ExportOptions) -> Result<PreparedExport, String> {
-    let prepare = |session: &mut crate::Session| prepare_guarded(session, id, o, 1, Default::default(), None, None);
+    let prepare = |session: &mut crate::Session| prepare_guarded(session, id, o, 1, &Shared::default(), None);
     let mut export = session.denoise_held_only(|session| session.aidefringe_held_only(prepare))?;
     // (nothing is written, so no History step has to be kept for it)
     export.history = None;
@@ -390,40 +395,84 @@ fn makes_nothing(session: &crate::Session, id: lightcraft_catalog::PhotoId, job:
 /// on one of them; a batch that can't be prepared leaves it open. A photo of several that has gone from the library
 /// fails on its own when the batch runs, like one that can't be read, and the others are exported.
 pub fn prepare_batch(session: &mut crate::Session, ids: &[lightcraft_catalog::PhotoId], o: &ExportOptions) -> Result<Vec<PreparedExport>, String> {
-    let guard = std::sync::Arc::new(session.original_guard());
-    // the whole batch goes to one dated folder: the time is read once
-    let now = super::place::local_now();
     let album_name = export_album_name(session);
-    session.open_export_record();
-    // (one for the batch, so that its record is read once)
-    let shared = (guard, session.known_exports());
+    // the whole batch goes to one dated folder: the time is read once
+    let shared = Shared { now: super::place::local_now(), album: album_name.as_deref(), ..Shared::to_publish(session) };
     session.prepare_settled(ids, |session| {
         let some_exist = ids.iter().any(|id| session.catalog.photo(*id).is_some());
         ids.iter()
             .enumerate()
             .map(|(i, id)| {
                 if some_exist && session.catalog.photo(*id).is_none() {
-                    return Ok(PreparedExport::missing(*id, shared.clone()));
+                    return Ok(PreparedExport::missing(*id, &shared));
                 }
-                prepare_guarded(session, *id, o, i + 1, shared.clone(), now, album_name.as_deref())
+                prepare_guarded(session, *id, o, i + 1, &shared, None)
             })
             .collect()
     })
 }
 
+/// The photos of a batch kept in the library's `export-queue.json`, prepared to export them as they were queued: with
+/// the settings they had then, whatever was edited since, under the names worked out then. Title, keywords and rating
+/// are the catalog's as it is now. A photo that has left the library fails on its own when the batch runs, as in
+/// [`prepare_batch`].
+pub(super) fn prepare_kept(session: &mut crate::Session, batch: &KeptBatch) -> Result<Vec<PreparedExport>, String> {
+    batch.destination().validate_count(batch.photos.len())?;
+    let shared = Shared::to_publish(session);
+    let ids: Vec<_> = batch.photos.iter().map(|k| k.photo).collect();
+    session.prepare_settled(&ids, |session| {
+        let prepare = |(i, kept): (usize, &super::queue::KeptPhoto)| {
+            let now = session.catalog.photo(kept.photo).filter(|p| !p.deleted).map(|p| p.develop.clone());
+            let (Some(now), Some(then)) = (now, &kept.settings) else {
+                return Ok(PreparedExport::missing(kept.photo, &shared));
+            };
+            let queued = (now != *then).then_some(then);
+            let mut item = prepare_guarded(session, kept.photo, &batch.options, i + 1, &shared, queued)?;
+            item.file_name.clone_from(&kept.file_name);
+            item.subfolder.clone_from(&kept.subfolder);
+            item.source_dir.clone_from(&kept.source_dir);
+            Ok(item)
+        };
+        batch.photos.iter().enumerate().map(prepare).collect()
+    })
+}
+
+/// What the photos of a batch have in common: the library's originals and its exports so far, the time and the album's
+/// name its folders take.
+#[derive(Default)]
+struct Shared<'a> {
+    guard: std::sync::Arc<crate::originals::OriginalGuard>,
+    /// (one for the batch, so that the library's record is read once)
+    known: KnownExports,
+    now: Option<chrono::NaiveDateTime>,
+    album: Option<&'a str>,
+}
+
+impl Shared<'_> {
+    /// Of a batch whose files are published, and recorded in the library that is open now.
+    fn to_publish(session: &mut crate::Session) -> Self {
+        session.open_export_record();
+        Shared { guard: std::sync::Arc::new(session.original_guard()), known: session.known_exports(), ..Shared::default() }
+    }
+}
+
+/// `queued`: the settings to export photo `id` with when they aren't its own now ([`prepare_kept`]).
 fn prepare_guarded(
     session: &mut crate::Session,
     id: lightcraft_catalog::PhotoId,
     o: &ExportOptions,
     seq: usize,
-    (guard, known): (std::sync::Arc<crate::originals::OriginalGuard>, KnownExports),
-    now: Option<chrono::NaiveDateTime>,
-    album: Option<&str>,
+    shared: &Shared<'_>,
+    queued: Option<&std::sync::Arc<lightcraft_develop::DevelopSettings>>,
 ) -> Result<PreparedExport, String> {
     let p = session.catalog.photo(id).ok_or("no such photo")?;
+    let as_queued = queued.map(|settings| super::queue::as_queued(p, settings));
+    let p = as_queued.as_ref().unwrap_or(p);
+    let settings = Some(p.develop.clone());
+    let original = original_path(&p.source);
     let file_name = o.file_name_for(p, seq);
     let source_dir = original_folder(&p.source);
-    let subfolder = o.subfolder_for(p, seq, album, now);
+    let subfolder = o.subfolder_for(p, seq, shared.album, shared.now);
     // HDR output only for photos edited in HDR; the rest of the batch exports as usual
     let sdr_opts;
     let o = if o.hdr && !p.develop.hdr.enabled {
@@ -463,7 +512,7 @@ fn prepare_guarded(
         // (HDR files are written without alpha: their transparent areas stay on white)
         let alpha = o.format.keeps_alpha() && !o.hdr_output();
         let alpha_file = can_carry_alpha(&p.format);
-        let mut job = session.export_job_with_alpha(id, w, h, o.effective_space(), o.effective_depth(), alpha)?;
+        let mut job = session.export_job_as(id, (w, h), o.effective_space(), o.effective_depth(), alpha, queued)?;
         job.request.exact_size = true;
         job.key ^= 0x86e2_fadc_0917_b435;
         let spot_copies = session.catalog.photo(id).map_or(0, |p| spot_snapshot_bytes(p, &job.settings, job.request.apply_crop, (w, h)));
@@ -480,15 +529,17 @@ fn prepare_guarded(
         // alpha planes
         let weight = if alpha && alpha_file { with_alpha } else { weight };
         let hdr_job = if gain_map {
-            let mut hdr = session.export_job(id, w, h, o.effective_space(), OutputDepth::F32Hdr)?;
+            let mut hdr = session.export_job_as(id, (w, h), o.effective_space(), OutputDepth::F32Hdr, false, queued)?;
             hdr.request.exact_size = true;
             hdr.key ^= 0x86e2_fadc_0917_b435;
             Some(hdr)
         } else {
             None
         };
+        // (a queued look's job never has its pixels from memory: it reads the original as it is when it runs, for those
+        // settings. There is nothing to follow, and the photo's own source would be for the settings it has now.)
         let original = match session.catalog.photo(id) {
-            Some(p) if job.source.in_memory().is_some() => Some(Box::new(session.media.source_ref_uncached(p, job.level))),
+            Some(p) if queued.is_none() && job.source.in_memory().is_some() => Some(Box::new(session.media.source_ref_uncached(p, job.level))),
             _ => None,
         };
         (
@@ -534,14 +585,35 @@ fn prepare_guarded(
         };
         (work, weight)
     };
-    let history = session.prepare_history_export(id);
-    let recipe = recipe(session, id, o, &work);
-    Ok(PreparedExport { photo: id, history, file_name, source_dir, subfolder, work, guard, weight, recipe, known, found: None })
+    // (a look the photo no longer has is no step of its History to keep)
+    let history = if queued.is_none() { session.prepare_history_export(id) } else { None };
+    let exported: &lightcraft_catalog::Photo = match &as_queued {
+        Some(p) => p,
+        None => session.catalog.photo(id).ok_or("no such photo")?,
+    };
+    let recipe = recipe(session, exported, o, &work);
+    Ok(PreparedExport {
+        photo: id,
+        history,
+        file_name,
+        source_dir,
+        subfolder,
+        settings,
+        original,
+        work,
+        guard: shared.guard.clone(),
+        weight,
+        recipe,
+        known: shared.known.clone(),
+        found: None,
+    })
 }
 
-/// Everything the files of an export of photo `id` with `o` depend on: when it is the same, an export would write the
-/// same again. A new version of LightCraft may write them differently, so it is part of it.
-fn recipe(session: &crate::Session, id: lightcraft_catalog::PhotoId, o: &ExportOptions, work: &Work) -> lightcraft_preview::Hasher128 {
+/// Everything the files of an export of photo `p` with `o` depend on: when it is the same, an export would write the
+/// same again. A new version of LightCraft may write them differently, so it is part of it. `p` holds the settings that are
+/// exported, which aren't always the photo's now ([`prepare_kept`]): Update must not take the file for one of the look it
+/// has now.
+fn recipe(session: &crate::Session, p: &lightcraft_catalog::Photo, o: &ExportOptions, work: &Work) -> lightcraft_preview::Hasher128 {
     let mut k = lightcraft_preview::Hasher128::new();
     k.str(env!("CARGO_PKG_VERSION"));
     // (a watermark's tags are filled in the render's own copy)
@@ -563,9 +635,7 @@ fn recipe(session: &crate::Session, id: lightcraft_catalog::PhotoId, o: &ExportO
             let r = &w.job.request;
             k.u64(r.max_w as u64).u64(r.max_h as u64).str(&format!("{:?} {:?} {}", r.space, r.depth, r.alpha));
             k.str(&format!("{:?}", w.meta));
-            if let Some(p) = session.catalog.photo(id) {
-                k.str(&session.kept_view_key(p).to_string());
-            }
+            k.str(&session.kept_view_key(p).to_string());
         }
         Work::File { packet, remove_location, .. } => {
             k.str(packet).u64((*remove_location).into());
@@ -573,6 +643,14 @@ fn recipe(session: &crate::Session, id: lightcraft_catalog::PhotoId, o: &ExportO
         Work::Missing(_) => {}
     }
     k
+}
+
+/// The path of a photo's original; `None` for a demo photo.
+fn original_path(source: &lightcraft_catalog::Source) -> Option<String> {
+    match source {
+        lightcraft_catalog::Source::File { path } => Some(path.clone()),
+        lightcraft_catalog::Source::Demo { .. } => None,
+    }
 }
 
 /// The folder a photo's original is in, for [`DestinationMode::SameAsOriginal`]. None for a demo
@@ -664,7 +742,7 @@ fn spot_snapshot_bytes(p: &lightcraft_catalog::Photo, s: &lightcraft_develop::De
 
 impl PreparedExport {
     /// The place in a batch of a photo that isn't in the library any more: it only reports that.
-    fn missing(photo: lightcraft_catalog::PhotoId, (guard, known): (std::sync::Arc<crate::originals::OriginalGuard>, KnownExports)) -> Self {
+    fn missing(photo: lightcraft_catalog::PhotoId, shared: &Shared<'_>) -> Self {
         let file_name = format!("photo {}", photo.0);
         let work = Work::Missing(format!("{file_name} is no longer in the library"));
         PreparedExport {
@@ -673,11 +751,13 @@ impl PreparedExport {
             file_name,
             source_dir: None,
             subfolder: String::new(),
+            settings: None,
+            original: None,
             work,
-            guard,
+            guard: shared.guard.clone(),
             weight: 0,
             recipe: lightcraft_preview::Hasher128::new(),
-            known,
+            known: shared.known.clone(),
             found: None,
         }
     }

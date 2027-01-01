@@ -1443,7 +1443,9 @@ impl Session {
     }
 
     /// Stop background tasks for quit, leaving interrupted automatic preparation eligible to resume.
+    /// Exports that wait their turn are kept: they stop here too, and are listed again at the next start (issue #7310).
     pub fn cancel_tasks_for_quit(&mut self) {
+        self.export_queue.hold_waiting();
         self.stop_prep_for_handoff();
         self.cancel_all_tasks();
     }

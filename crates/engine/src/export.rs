@@ -21,6 +21,7 @@ mod options;
 mod params;
 mod place;
 mod prepare;
+pub mod queue;
 mod record;
 mod watermark;
 
