@@ -99,6 +99,8 @@ pub struct MergeTask {
     pub progress: Arc<Mutex<(f32, String)>>,
     pub cancel: Arc<AtomicBool>,
     rx: Option<Receiver<Result<MergeOutput, String>>>,
+    /// One set of several (HDR for Each Bracket Set): an error has to say which.
+    in_batch: bool,
     /// The final merge's row in the activity stack (previews have none).
     guard: Option<TaskGuard>,
 }
@@ -170,7 +172,7 @@ impl MergeTask {
         let stage = if !preview && app.merge.retiring.is_some() { "Waiting for preview" } else { "Starting" };
         let progress = Arc::new(Mutex::new((0.0, stage.to_owned())));
         let cancel = Arc::new(AtomicBool::new(false));
-        Ok(Self { preview, job, options: options.clone(), ids: ids.to_vec(), progress, cancel, rx: None, guard: None })
+        Ok(Self { preview, job, options: options.clone(), ids: ids.to_vec(), progress, cancel, rx: None, in_batch: false, guard: None })
     }
 
     fn launch(&mut self) -> Result<(), String> {
@@ -375,8 +377,15 @@ fn next_in_batch(app: &mut LightcraftApp) -> Vec<Value> {
         let photos: Vec<u64> = ids.iter().map(|id| id.0).collect();
         set_ids(app, ids, named);
         let opts = last_options(app, "merge.hdr");
-        let Err(e) = start_final(app, &opts) else { break };
-        refused.push(json!({"photos": photos, "error": e}));
+        match start_final(app, &opts) {
+            Ok(_) => {
+                if let Some(task) = &mut app.merge.final_task {
+                    task.in_batch = true;
+                }
+                break;
+            }
+            Err(e) => refused.push(json!({"photos": photos, "error": e})),
+        }
     }
     if app.merge.final_task.is_some() {
         app.merge.refused.clone_from(&refused);
@@ -407,10 +416,10 @@ pub(crate) fn refusal_message(failed: &[Value], earlier: Option<&str>, prefixed:
     }
 }
 
-/// `error` of the set `ids`, with the set's first file where it names none of them: it is told again after the batch's
-/// later merges, where it wouldn't say which set it was.
-fn named_error(app: &LightcraftApp, ids: &[PhotoId], error: String) -> String {
-    let names: Vec<&str> = ids.iter().filter_map(|id| app.session.catalog.photo(*id)).map(|p| p.file_name.as_str()).collect();
+/// `error` of a batch's set, with the set's first file where it names none of them, or it wouldn't say which set it was.
+/// The files are those the merge was planned with: the photos can have left the library since.
+fn named_error(sources: &[(PhotoId, String)], error: String) -> String {
+    let names: Vec<&str> = sources.iter().filter_map(|(_, path)| std::path::Path::new(path).file_name()?.to_str()).collect();
     match names.first() {
         Some(first) if !names.iter().any(|name| error.contains(name)) => format!("{first}: {error}"),
         _ => error,
@@ -511,10 +520,10 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
                     Ok(v) => finished(app, ctx, what, v),
                     Err(_) if t.cancel.load(Ordering::Relaxed) => app.toast(ctx, crate::i18n::tr_format!("{what} merge cancelled", what = what)),
                     Err(e) => {
-                        app.ui.status = e.to_string();
-                        app.toast(ctx, crate::i18n::tr_format!("{what} merge failed: {e}", e = e, what = what));
+                        let error = if t.in_batch { named_error(&t.job.sources, e.to_string()) } else { e.to_string() };
+                        app.ui.status.clone_from(&error);
+                        app.toast(ctx, crate::i18n::tr_format!("{what} merge failed: {e}", e = error, what = what));
                         let photos: Vec<u64> = t.ids.iter().map(|id| id.0).collect();
-                        let error = named_error(app, &t.ids, e.to_string());
                         failed_running = Some(json!({"photos": photos, "error": error, "ran": true}));
                     }
                 }
@@ -1178,6 +1187,12 @@ mod tests {
     /// while it merges), and B (it merges), and with `refused` a third of demo photos, which is refused before it starts.
     /// Returns the last message.
     fn run_batch_with_a_failing_set(refused: bool, mixed: bool) -> String {
+        run_batch(refused, mixed, "A", false)
+    }
+
+    /// [`run_batch_with_a_failing_set`], with `failing` the set that fails; with `forget` its photos leave the library
+    /// once its merge has started.
+    fn run_batch(refused: bool, mixed: bool, failing: &str, forget: bool) -> String {
         use lightcraft_catalog::{Op, Photo, Source};
 
         let dir = tempfile::tempdir().unwrap();
@@ -1185,7 +1200,7 @@ mod tests {
         // different exposures, or the import would take set B for duplicates of set A
         for (set, evs) in [("A", [-2.0, 0.0, 2.0]), ("B", [-1.5, 0.5, 2.5])] {
             for (i, mut b) in lightcraft_merge::synth::bracket_dngs(240, 160, &evs).unwrap().into_iter().enumerate() {
-                if mixed && set == "A" && i == 2 {
+                if mixed && set == failing && i == 2 {
                     b = lightcraft_merge::synth::bracket_dngs(192, 128, &evs).unwrap().remove(i);
                 }
                 let p = dir.path().join(format!("{set}_{i}.dng"));
@@ -1209,8 +1224,10 @@ mod tests {
             session.execute("stack.group", &json!({"ids": ids[6..]})).unwrap();
         }
         if !mixed {
-            std::fs::remove_file(dir.path().join("A_0.dng")).unwrap();
+            std::fs::remove_file(dir.path().join(format!("{failing}_0.dng"))).unwrap();
         }
+        let failing_ids: Vec<_> = (if failing == "A" { &ids[..3] } else { &ids[3..6] }).iter().map(|id| PhotoId(*id)).collect();
+        let mut forgotten = false;
         let mut app = LightcraftApp::new(session, crate::Services { local_places: Some(vec![]), ..Default::default() });
 
         let started = start_batch(&mut app, &json!({"ids": ids})).unwrap();
@@ -1219,11 +1236,18 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
         while app.merge.final_task.is_some() || !app.merge.batch.is_empty() {
             assert!(std::time::Instant::now() < deadline, "the batch did not end");
+            if forget && !forgotten && app.merge.final_task.as_ref().is_some_and(|t| t.ids == failing_ids) {
+                let ops = failing_ids.iter().map(|id| Op::RemovePhoto { id: *id }).collect();
+                app.session.commit("fixture", Op::Batch { ops }).unwrap();
+                forgotten = true;
+            }
             poll(&mut app, &ctx);
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+        assert_eq!(forgotten, forget);
         assert!(app.merge.refused.is_empty(), "the batch's failures are told once, and forgotten when it ends");
-        assert_eq!(app.merge.last_result.as_ref().and_then(|r| r["path"].as_str()).map(|p| p.ends_with("B_0-HDR.dng")), Some(true));
+        let merged = if failing == "A" { "B_0-HDR.dng" } else { "A_0-HDR.dng" };
+        assert_eq!(app.merge.last_result.as_ref().and_then(|r| r["path"].as_str()).map(|p| p.ends_with(merged)), Some(true));
         app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default()
     }
 
@@ -1238,6 +1262,22 @@ mod tests {
     fn a_failed_set_is_named_when_its_error_names_no_file() {
         let message = run_batch_with_a_failing_set(false, true);
         assert!(message.contains("same size") && message.contains("A_0.dng"), "{message}");
+    }
+
+    /// The last set's failure is told at once, by the same name, with no later merge to tell it again.
+    #[test]
+    fn the_last_set_is_named_when_its_error_names_no_file() {
+        let message = run_batch(false, true, "B", false);
+        assert!(message.contains("same size") && message.contains("B_0.dng"), "{message}");
+    }
+
+    /// The name is the planned file's: photos that left the library while they merged are named all the same.
+    #[test]
+    fn a_failed_set_is_named_after_its_photos_left_the_library() {
+        for failing in ["A", "B"] {
+            let message = run_batch(false, true, failing, true);
+            assert!(message.contains("same size") && message.contains(&format!("{failing}_0.dng")), "{failing}: {message}");
+        }
     }
 
     /// The set that failed while merging and the one refused after it need different fixes: the last message tells both.
