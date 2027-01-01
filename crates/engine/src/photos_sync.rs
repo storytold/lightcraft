@@ -1648,6 +1648,10 @@ pub(crate) fn sync(s: &mut Session, p: &Value) -> crate::Result<Value> {
         None | Some(Value::Null) => None,
         Some(_) => Some(s.targets(p)?),
     };
+    // (also with nothing to send now: a photo may wait for its drive)
+    if let Some(why) = s.photos_sync.settings.paused(takes_heic(s)) {
+        return Err(crate::cmd::bad(C, why));
+    }
     let wait_for_it = p.get("wait").and_then(Value::as_bool) == Some(true);
     let photos = due(s, only.as_deref(), false);
     send(s, C, photos, only.as_deref(), wait_for_it)

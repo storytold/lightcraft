@@ -402,6 +402,30 @@ fn heic_waits_where_photos_cannot_update_heic_copies() {
     assert_eq!((&r["last"]["updated"], f.status(a)), (&json!(1), Status::Current), "{r}");
 }
 
+/// A sync that can't send HEIC says so also when the one photo that waits is on a drive that is away.
+#[test]
+fn a_paused_sync_is_not_up_to_date_while_a_first_copy_waits_for_its_drive() {
+    if !crate::export::ExportFormat::Heic.available() {
+        return;
+    }
+    let mut f = fixture("jpeg-only-offline", true);
+    let (a, _) = f.two();
+    let file = temp_dir("jpeg-only-original").with_extension("jpg");
+    std::fs::write(&file, crate::export::export_photo(&mut f.s, a, &Default::default(), 1).unwrap().bytes).unwrap();
+    let there = Arc::new(AtomicBool::new(true));
+    let probe = there.clone();
+    f.s.media.availability.set_probe(Arc::new(move |_| probe.load(Ordering::SeqCst)));
+    f.run("library.import", json!({"paths": [file.to_str().unwrap()], "mode": "add"}));
+    let id = f.s.catalog.photos().find(|p| matches!(&p.source, lightcraft_catalog::Source::File { .. })).unwrap().id;
+    f.run("applePhotos.settings", json!({"format": "heic"}));
+    there.store(false, Ordering::SeqCst);
+    f.run("applePhotos.keep", json!({"ids": [id.0], "wait": true}));
+    f.photos.look(|p| p.jpeg_only = true);
+    let error = f.s.execute("applePhotos.sync", &json!({"wait": true})).unwrap_err().to_string();
+    assert!(error.contains("macOS 14"), "{error}");
+    assert_eq!(f.photos.look(|p| (p.pictures.len(), p.tried)), (0, 0));
+}
+
 /// A HEIC choice saved by a build that writes HEIC survives one that can't: nothing is sent, so no copy turns into a
 /// JPEG, and saving another setting keeps the choice.
 #[test]
