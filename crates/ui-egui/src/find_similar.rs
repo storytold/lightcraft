@@ -37,6 +37,7 @@ fn start(app: &mut LightcraftApp, p: &Value, end: impl FnOnce(&mut LightcraftApp
     let (search, reads) = similar::plan(&mut app.session, p).map_err(|e| e.to_string())?;
     let count = reads.len();
     let library = app.session.library_generation();
+    let params = p.clone();
     let cancel = Arc::new(AtomicBool::new(false));
     let (flag, stopped) = (cancel.clone(), cancel.clone());
     let work = move |task: lightcraft_engine::activity::TaskHandle| {
@@ -52,6 +53,9 @@ fn start(app: &mut LightcraftApp, p: &Value, end: impl FnOnce(&mut LightcraftApp
                 similar::keep(&mut app.session, found);
                 if stopped.load(Ordering::Relaxed) {
                     End::Dropped("the search was stopped")
+                } else if let Err(e) = app.check_interaction("library.findSimilar", &params) {
+                    // the interaction the call named ended while the photos were read (issue #7246)
+                    End::Failed(e.message)
                 } else {
                     match app.session.execute_fn("library.findSimilar", |s| similar::apply(s, &search)) {
                         Ok(answer) => End::Found(answer),
@@ -72,7 +76,7 @@ pub fn command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     let count = start(app, p, |app, ctx, end| match end {
         End::Found(answer) => {
             let n = answer["photos"].as_array().map_or(0, Vec::len);
-            app.ui.view = crate::state::ViewMode::PhotoGrid;
+            app.ui.view = app.ui.grid();
             app.toast(ctx, crate::i18n::tr_format!("{n} similar photo{} · View → Clear Filters to see all", if n == 1 { "" } else { "s" }, n = n));
         }
         // (whoever stopped it knows; a search of another library has nothing to say about this one)

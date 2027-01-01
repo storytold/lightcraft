@@ -37,10 +37,23 @@ const MAX_FILES: usize = 2000;
 const MAX_PROFILE_COPY_BYTES: usize = 32 << 20;
 /// What one copied name costs besides its bytes: the `String` slot in its `Vec` and the allocator's header and rounding.
 const NAME_ALLOCATION: usize = std::mem::size_of::<String>() + 32;
-/// Largest radial error (half-diagonal units) accepted when converting a distortion to the DNG polynomial.
+/// Radial error (half-diagonal units) always accepted when converting a distortion to the DNG polynomial; a plain
+/// fit that misses it switches to the reweighted one.
 pub const MAX_WARP_ERROR: f64 = 0.001;
+/// Share of the displacement a warp removes that its radial error may reach, when that is above [`MAX_WARP_ERROR`].
+const WARP_ERROR_SHARE: f64 = 0.05;
+/// Largest radial error (half-diagonal units) accepted however strong the distortion.
+pub const MAX_STRONG_WARP_ERROR: f64 = 0.002;
 /// Largest relative error accepted when converting vignetting to the DNG polynomial.
 pub const MAX_VIGNETTE_ERROR: f64 = 0.01;
+
+/// The radial fit error accepted for a warp that removes up to `removed` of displacement (half-diagonal units).
+fn warp_error_limit(removed: f64) -> f64 {
+    if !removed.is_finite() {
+        return MAX_WARP_ERROR;
+    }
+    (WARP_ERROR_SHARE * removed).clamp(MAX_WARP_ERROR, MAX_STRONG_WARP_ERROR)
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Error {
@@ -257,6 +270,9 @@ impl LensDb {
                 && !lens.mounts.is_empty()
                 && !lens.mounts.iter().any(|m| m.eq_ignore_ascii_case(&cam.mount))
             {
+                if cam.mount.starts_with(char::is_lowercase) {
+                    continue;
+                }
                 score *= 0.8;
             }
             if score >= 0.6 && best.is_none_or(|(s, b)| score > s || (score == s && b.crop_factor.is_none() && lens.crop_factor.is_some())) {
@@ -268,9 +284,11 @@ impl LensDb {
 
     /// Compact cameras with a built-in lens: lensfun names the lens after the camera and gives it the camera's own
     /// mount, while EXIF reports only a focal / aperture range ("6.0-72.0 mm f/2.7-3.5"). Match by mount, then by
-    /// how much of the calibrated focal range lies inside the EXIF focal range.
+    /// how much of the calibrated focal range lies inside the EXIF focal range. `None` for a body whose lens can be
+    /// changed (a mount name that starts with a capital, see [`find_built_in_lens`](Self::find_built_in_lens)): a lens
+    /// the database does not know by name is not one of the mount's few profiles named without a focal length (#6058).
     fn find_fixed_lens(&self, exif: &[String], cam: &Camera) -> Option<&Profile> {
-        if cam.mount.is_empty() {
+        if !cam.mount.starts_with(char::is_lowercase) {
             return None;
         }
         let eligible = |l: &Profile| l.mounts.iter().any(|m| m.eq_ignore_ascii_case(&cam.mount)) && !l.named_by_focal_length();
@@ -601,6 +619,42 @@ fn by_focal<T: Copy>(points: &[(f64, T)], focal: f64, eval: impl Fn(&T) -> f64) 
     Some(a + (b - a) * t)
 }
 
+/// The warp `planes` (R, G, B, DNG `WarpRectilinear` with radius 1 at the half diagonal of the `w × h` image) zoomed
+/// in so the corrected picture fills the frame, as the camera's own corrections do: without it, a distortion that
+/// stretches the frame (pincushion, or a wave that turns outward toward the corners) reads past the image's edges
+/// and leaves an empty border (issue #3547). The zoom is the largest one [`lightcraft_geom::fill_zoom_in`] finds for
+/// any of the three planes, so a plane whose TCA scale reaches past green's edge stays inside the image too; every
+/// plane becomes `f(r / z) / z`, so red and blue keep their scale to green, and
+/// the vignetting, which is evaluated at the source position, is unchanged. Only a zoom in is applied: a
+/// distortion whose border already reads inside the image (barrel) is left as converted, and so is one for which any
+/// plane has no zoom up to 2 that fills the frame.
+fn fill_frame(planes: [[f64; 6]; 3], w: f64, h: f64) -> [[f64; 6]; 3] {
+    let d = w.hypot(h);
+    let mut zoom = 1.0_f64;
+    for &[k0, k1, k2, k3, ..] in &planes {
+        let source = |r: f64| {
+            let r2 = r * r;
+            r * (k0 + r2 * (k1 + r2 * (k2 + r2 * k3)))
+        };
+        match lightcraft_geom::fill_zoom_in(&source, w / d, h / d) {
+            Some(z) => zoom = zoom.max(z),
+            None => return planes,
+        }
+    }
+    if zoom <= 1.0 {
+        return planes;
+    }
+    planes.map(|p| {
+        let mut s = 1.0 / zoom;
+        let mut out = p;
+        for k in out.iter_mut().take(4) {
+            *k *= s;
+            s /= zoom * zoom;
+        }
+        out
+    })
+}
+
 /// A lens name built from a lens specification (min / max focal length, f-number at each), for files that name
 /// no lens model, only its specification (Nikon DSLRs' maker note): "24-70mm f/2.8", "18-55mm f/3.5-5.6",
 /// "85mm f/1.8". Such a name says nothing about the maker, so [`Profile::names_exactly`] must confirm a match.
@@ -673,10 +727,12 @@ impl Profile {
     }
 
     /// The correction for `shot`, centred on the image, with warp and shading fitted independently.
-    /// Distortion and TCA are combined per plane (R, G, B); a model the polynomial can't follow closely
-    /// ([`MAX_WARP_ERROR`]) or that would fold the image is left out. The warp polynomial comes from a least-squares
-    /// fit, reweighted for all planes when any plane's plain fit misses that limit. Shading is a gain polynomial, or,
+    /// Distortion and TCA are combined per plane (R, G, B); a model the polynomial can't follow closely enough or
+    /// that would fold the image is left out. The warp polynomial comes from a least-squares fit, reweighted for all
+    /// planes when any plane's plain fit misses [`MAX_WARP_ERROR`]. A plane's error may then reach a twentieth of the
+    /// largest displacement it removes, never more than [`MAX_STRONG_WARP_ERROR`]. Shading is a gain polynomial, or,
     /// when none follows it, the attenuation curve itself (its reciprocal is taken at render time).
+    /// A distortion that stretches the frame past its edges is zoomed in until it fills the frame again ([`fill_frame`]).
     /// An unknown or invalid calibration crop factor cannot be converted.
     pub fn correction(&self, shot: &Shot) -> Option<EmbeddedLens> {
         let (w, h) = (shot.width, shot.height);
@@ -704,8 +760,9 @@ impl Profile {
             let fit = |method: model::WarpFit| -> Option<[[f64; 6]; 3]> {
                 let mut planes = [[0.0; 6]; 3];
                 for (ch, plane) in planes.iter_mut().enumerate() {
-                    let (k, err) = model::fit_even4_as(&|r| ratio(ch, r), method)?;
-                    if err > MAX_WARP_ERROR {
+                    let plane_ratio = |r| ratio(ch, r);
+                    let (k, err) = model::fit_even4_as(&plane_ratio, method)?;
+                    if err > warp_error_limit(model::max_displacement(&plane_ratio)) {
                         return None;
                     }
                     *plane = [k[0], k[1], k[2], k[3], 0.0, 0.0];
@@ -719,7 +776,7 @@ impl Profile {
                 None => None,
             };
             if let Some(planes) = method.and_then(fit) {
-                lens.warp = Some(EmbeddedWarp { planes, center, radius });
+                lens.warp = Some(EmbeddedWarp { planes: fill_frame(planes, w, h), center, radius });
             }
         }
         if let Some(model) = self.vignetting_model(f, shot.aperture, shot.distance) {

@@ -1,4 +1,4 @@
-//! Issue #662: preview-only raws are rechecked when a library opens with another app version.
+//! Issue #662: preview-only raws are rechecked when a library opens with another app or decoder version.
 
 use std::path::PathBuf;
 
@@ -46,6 +46,43 @@ fn library(name: &str) -> Lib {
     .unwrap();
     assert!(s.catalog.photo(id).unwrap().preview_only_stale());
     Lib { s, dir, lib, file, id }
+}
+
+#[test]
+fn rechecking_a_header_probed_preview_only_raw_keeps_its_proxy_key() {
+    let dir = super::TestDir::new("recheck-header-probed");
+    let (lib, file) = (dir.join("lib"), dir.join("IMG_0001.cr3"));
+    std::fs::write(&file, crate::files::tests::sparse_cr3_with_preview()).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let opts = crate::import::ImportOptions { headers_only: true, ..Default::default() };
+    let report = crate::import::import_with(&mut s, &[file.to_string_lossy().into_owned()], &opts).unwrap();
+    let id = PhotoId(report.imported[0]);
+    s.persist().unwrap();
+    drop(s);
+
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let photo = s.catalog.photo(id).unwrap();
+    assert!(photo.header_probe_source.is_some() && photo.content_hash.is_none() && photo.preview_only.is_some());
+    s.apply_system(Op::SetContent {
+        id,
+        width: photo.width,
+        height: photo.height,
+        file_size: photo.file_size,
+        content_hash: None,
+        preview_only: photo.preview_only.clone(),
+        preview_checked: OTHER.into(),
+    })
+    .unwrap();
+
+    let key = crate::smart::file_name(s.catalog.photo(id).unwrap());
+    let report = s.execute("library.recheckPreviewOnly", &json!({})).unwrap();
+    let checked = s.catalog.photo(id).unwrap();
+    assert_eq!(report["updated"], json!([id.0]));
+    assert!(!checked.preview_only_stale());
+    assert!(checked.content_hash.is_none());
+    assert_eq!(crate::smart::file_name(checked), key);
 }
 
 fn decodable_now(x: &Lib) {
@@ -137,6 +174,90 @@ fn virtual_copies_follow_their_photo() {
     assert!(x.s.catalog.photo(copy).unwrap().develops_raw());
 }
 
+/// The recheck keeps every camera and lens name the catalog has, the original's too, when the file states new ones:
+/// it adds no undo step, and an original that moved alone would leave its virtual copies a name it no longer shares.
+/// A later Reload of only the original then gives the original and the copy that shared its names the new ones, and a
+/// copy with names of its own keeps them (#4182).
+#[test]
+fn recheck_keeps_camera_and_lens_names_for_a_later_reload() {
+    use crate::cmd::reload;
+    let mut x = library("copy-names");
+    let copy_of = |x: &mut Lib| PhotoId(x.s.execute("photo.virtualCopy", &json!({"ids": [x.id.0]})).unwrap()["ids"][0].as_u64().unwrap());
+    let (shared, own) = (copy_of(&mut x), copy_of(&mut x));
+    let names = |m: &lightcraft_catalog::Meta| [m.camera.clone(), m.make.clone(), m.lens.clone(), m.lens_make.clone()];
+    let set = |x: &mut Lib, id: PhotoId, [camera, make, lens, lens_make]: [&str; 4]| {
+        let mut meta = x.s.catalog.photo(id).unwrap().meta.clone();
+        (meta.camera, meta.make, meta.lens, meta.lens_make) = (camera.into(), make.into(), lens.into(), lens_make.into());
+        x.s.apply_system(Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    };
+    let old = ["Old Body", "Old Maker", "Old Zoom", "Old Lens Maker"];
+    let mine = ["My Body", "My Maker", "My Zoom", "My Lens Maker"];
+    let new = ["New Body", "New Maker", "New Zoom", "New Lens Maker"];
+    let original = x.id;
+    set(&mut x, original, old);
+    set(&mut x, shared, old);
+    set(&mut x, own, mine);
+    let state = |x: &Lib| [x.id, shared, own].map(|id| names(&x.s.catalog.photo(id).unwrap().meta));
+    let before = state(&x);
+    let state_file = |info: &mut crate::media::ProbeInfo| {
+        let [camera, make, lens, lens_make] = new;
+        (info.meta.camera, info.meta.make, info.meta.lens, info.meta.lens_make) = (camera.into(), make.into(), lens.into(), lens_make.into());
+    };
+    let listed = recheck::stale(&mut x.s, true);
+    let fp = recheck::file_probe(&x.s).unwrap();
+    let mut probed = recheck::probe(&fp, listed);
+    assert!(!probed.is_empty());
+    for (_, info) in &mut probed {
+        state_file(info.as_mut().unwrap());
+    }
+    recheck::apply(&mut x.s, probed).unwrap();
+    assert_eq!(state(&x), before, "the recheck changes no name, the original's included");
+    // Reload of only the original
+    let items = reload::plan(&mut x.s, &json!({"ids": [x.id.0]})).unwrap();
+    let infos = items
+        .iter()
+        .map(|item| {
+            let mut info = reload::file_probe(&x.s).unwrap()(&item.path).unwrap();
+            state_file(&mut info);
+            Ok(info)
+        })
+        .collect();
+    reload::apply(&mut x.s, items, infos).unwrap();
+    let [original, shared, own] = state(&x);
+    let new = new.map(String::from);
+    assert_eq!(original, new, "the original takes the names its file states");
+    assert_eq!(shared, new, "the copy that shared the original's names follows it");
+    assert_eq!(own, mine.map(String::from), "a copy with names of its own keeps them");
+}
+
+/// A recheck takes no names, so a Reload planned before it and finished after it still gives the file's names to the
+/// photos it read and to the copy that shared them, in one undo step (#4182).
+#[test]
+fn a_reload_finishing_after_a_recheck_still_takes_the_names() {
+    use crate::cmd::reload;
+    let mut x = library("recheck-first");
+    let copy_of = |x: &mut Lib| PhotoId(x.s.execute("photo.virtualCopy", &json!({"ids": [x.id.0]})).unwrap()["ids"][0].as_u64().unwrap());
+    let (shared, own) = (copy_of(&mut x), copy_of(&mut x));
+    for (id, lens) in [(x.id, "Old Zoom"), (shared, "Old Zoom"), (own, "My Zoom")] {
+        let mut meta = x.s.catalog.photo(id).unwrap().meta.clone();
+        meta.lens = lens.into();
+        x.s.apply_system(Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    }
+    let items = reload::plan(&mut x.s, &json!({"ids": [x.id.0]})).unwrap();
+    let mut info = reload::file_probe(&x.s).unwrap()(&x.file.to_string_lossy()).unwrap();
+    info.meta.lens = "New Zoom".into();
+    let listed = recheck::stale(&mut x.s, true);
+    let checked = listed.into_iter().map(|item| (item, Ok(info.clone()))).collect();
+    recheck::apply(&mut x.s, checked).unwrap();
+    let lenses = |x: &Lib| [x.id, shared, own].map(|id| x.s.catalog.photo(id).unwrap().meta.lens.clone());
+    assert_eq!(lenses(&x), ["Old Zoom", "Old Zoom", "My Zoom"]);
+    let out = reload::apply(&mut x.s, items, vec![Ok(info)]).unwrap();
+    assert!(out.failed.is_empty());
+    assert_eq!(lenses(&x), ["New Zoom", "New Zoom", "My Zoom"]);
+    x.s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(lenses(&x), ["Old Zoom", "Old Zoom", "My Zoom"]);
+}
+
 /// Without file access every probe would "succeed" knowing nothing and clear every flag: refused.
 #[test]
 fn session_without_file_access_refuses() {
@@ -174,7 +295,7 @@ fn reload_reports_file_read_errors_while_a_target_is_current() {
     assert_eq!(result["failed"], json!([{"id": x.id.0, "path": x.file.to_string_lossy(), "error": "drive offline"}]));
     assert_eq!(x.s.catalog.photo(x.id).unwrap(), &before);
     let items = reload::plan(&mut x.s, &json!({"id": x.id.0})).unwrap();
-    x.s.commit("Delete", Op::SetDeleted { id: x.id, deleted: true }).unwrap();
+    x.s.commit("Delete", Op::SetDeleted { id: x.id, deleted: true, deleted_at: None }).unwrap();
     let failed = reload::apply(&mut x.s, items, vec![Err("drive offline".into())]).unwrap().failed;
     assert_eq!(failed.iter().map(|f| f.id).collect::<Vec<_>>(), [x.id], "a Reload asked for on a deleted photo still reports its failure");
 }
@@ -185,7 +306,7 @@ fn reload_failure_skips_deleted_family_members_that_were_not_selected() {
     let mut x = library("unreadable-deleted-copy");
     let copy = PhotoId(x.s.execute("photo.virtualCopy", &json!({"ids": [x.id.0]})).unwrap()["ids"][0].as_u64().unwrap());
     let items = reload::plan(&mut x.s, &json!({"id": x.id.0})).unwrap();
-    x.s.commit("Delete", Op::SetDeleted { id: copy, deleted: true }).unwrap();
+    x.s.commit("Delete", Op::SetDeleted { id: copy, deleted: true, deleted_at: None }).unwrap();
     let failed = reload::apply(&mut x.s, items, vec![Err("drive offline".into())]).unwrap().failed;
     assert_eq!(failed.iter().map(|f| f.id).collect::<Vec<_>>(), [x.id]);
 }
@@ -403,6 +524,21 @@ fn review_stale_copies_share_one_probe_when_the_parent_is_current() {
 }
 
 #[test]
+fn review_recheck_does_not_report_a_rendered_image_as_raw_recovery() {
+    let mut x = library("rendered-replacement");
+    let image = lightcraft_codecs::EncodeImage::new(1, 1, 3, lightcraft_codecs::Samples::U8(&[10, 20, 30]));
+    let png = lightcraft_codecs::encode_png(&image, &Default::default()).unwrap();
+    std::fs::write(&x.file, png).unwrap();
+    let r = x.s.execute("library.recheckPreviewOnly", &json!({})).unwrap();
+    assert_eq!(r["updated"], json!([x.id.0]));
+    assert_eq!(r["cleared"], json!([]));
+    let photo = x.s.catalog.photo(x.id).unwrap();
+    assert_eq!(photo.kind, lightcraft_catalog::MediaKind::Image);
+    assert_eq!(photo.format, "PNG", "the rendered replacement keeps its detected container");
+    assert!(photo.preview_only.is_none() && !photo.develops_raw());
+}
+
+#[test]
 fn review_recheck_keeps_a_listed_copy_after_its_parent_moves() {
     for relink_copy in [false, true] {
         let mut x = library(&format!("parent-moves-{relink_copy}"));
@@ -501,13 +637,13 @@ fn overlapping_reloads_keep_distinct_metadata_targets_for_the_same_bytes() {
 fn reload_refreshes_a_recently_deleted_virtual_copy() {
     let mut x = checked_orf("deleted-copy");
     let copy = PhotoId(x.s.execute("photo.virtualCopy", &json!({"ids": [x.id.0]})).unwrap()["ids"][0].as_u64().unwrap());
-    x.s.commit("Delete", Op::SetDeleted { id: copy, deleted: true }).unwrap();
+    x.s.commit("Delete", Op::SetDeleted { id: copy, deleted: true, deleted_at: None }).unwrap();
     replace_checked_orf(&x.file);
     let hash = crate::cmd::reload::file_probe(&x.s).unwrap()(&x.file.to_string_lossy()).unwrap().content_hash;
     assert_ne!(x.s.catalog.photo(copy).unwrap().content_hash, hash);
     let r = x.s.execute("photo.reload", &json!({"ids": [x.id.0]})).unwrap();
     assert!(r.get("failed").is_none(), "{r}");
-    x.s.commit("Restore", Op::SetDeleted { id: copy, deleted: false }).unwrap();
+    x.s.commit("Restore", Op::SetDeleted { id: copy, deleted: false, deleted_at: None }).unwrap();
     assert_eq!(x.s.catalog.photo(copy).unwrap().content_hash, hash);
 }
 
@@ -595,6 +731,49 @@ fn checked_orf(name: &str) -> Lib {
     let photo = x.s.catalog.photo(x.id).unwrap();
     assert!(photo.preview_only.is_none() && !photo.preview_only_stale() && photo.format == "ORF");
     x
+}
+
+#[test]
+fn orf_decoder_upgrade_rechecks_legacy_library_and_local_records() {
+    for (name, local, stamp) in [("library", false, APP_VERSION), ("local", true, APP_VERSION), ("legacy-local", true, "")] {
+        let mut x = checked_orf(name);
+        x.s.catalog.apply(Op::SetLocal { id: x.id, local }).unwrap();
+        x.s.execute("develop.set", &json!({"id": x.id.0, "control": "light.exposure", "value": 0.5})).unwrap();
+        let copy = PhotoId(x.s.execute("photo.virtualCopy", &json!({"id": x.id.0})).unwrap()["ids"][0].as_u64().unwrap());
+        for id in [x.id, copy] {
+            let p = x.s.catalog.photo(id).unwrap();
+            x.s.apply_system(Op::SetContent {
+                id,
+                width: p.width,
+                height: p.height,
+                file_size: p.file_size,
+                content_hash: p.content_hash.clone(),
+                preview_only: Some("Olympus compressed ORF".into()),
+                // The withdrawn decoder used the same app version as this build.
+                preview_checked: stamp.into(),
+            })
+            .unwrap();
+        }
+        let before = [x.id, copy].map(|id| x.s.catalog.photo(id).unwrap().clone());
+        let undo = x.s.undo.len();
+        if local {
+            assert_eq!(x.s.execute("library.recheckPreviewOnly", &json!({})).unwrap()["checked"], 0, "automatic checks skip Local history");
+            assert!(x.s.catalog.photo(x.id).unwrap().preview_only_stale(), "the Local record still needs a decoder check");
+        }
+        let r = x.s.execute("library.recheckPreviewOnly", &json!({"all": local})).unwrap();
+        assert_eq!(r["checked"], 1, "a decoder upgrade rechecks the shared file of same-version legacy records");
+        assert_eq!(r["cleared"], json!([x.id.0, copy.0]));
+        for original in before {
+            let current = x.s.catalog.photo(original.id).unwrap();
+            assert!(current.develops_raw() && !current.preview_only_stale());
+            assert_eq!(current.develop, original.develop);
+            assert_eq!(current.history, original.history);
+            assert_eq!(current.meta, original.meta);
+            assert_eq!(current.local, original.local, "a compatibility check does not add Local records to the library");
+        }
+        assert_eq!(x.s.undo.len(), undo, "migration adds no undo step");
+        assert_eq!(x.s.execute("library.recheckPreviewOnly", &json!({})).unwrap()["checked"], 0, "the fresh result is not rechecked again");
+    }
 }
 
 #[test]
@@ -843,19 +1022,4 @@ fn overlapping_source_checks(older_recheck: bool) {
     assert!(updated.is_empty());
     assert_eq!(x.s.catalog.photo(x.id).unwrap(), &current);
     assert_eq!(x.s.catalog.photo(x.id).unwrap().content_hash, replacement);
-}
-
-#[test]
-fn review_recheck_does_not_report_a_rendered_image_as_raw_recovery() {
-    let mut x = library("rendered-replacement");
-    let image = lightcraft_codecs::EncodeImage::new(1, 1, 3, lightcraft_codecs::Samples::U8(&[10, 20, 30]));
-    let png = lightcraft_codecs::encode_png(&image, &Default::default()).unwrap();
-    std::fs::write(&x.file, png).unwrap();
-    let r = x.s.execute("library.recheckPreviewOnly", &json!({})).unwrap();
-    assert_eq!(r["updated"], json!([x.id.0]));
-    assert_eq!(r["cleared"], json!([]));
-    let photo = x.s.catalog.photo(x.id).unwrap();
-    assert_eq!(photo.kind, lightcraft_catalog::MediaKind::Image);
-    assert_eq!(photo.format, "PNG", "the rendered replacement keeps its detected container");
-    assert!(photo.preview_only.is_none() && !photo.develops_raw());
 }

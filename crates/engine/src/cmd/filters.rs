@@ -46,8 +46,29 @@ impl<'de> serde::Deserializer<'de> for CommandFilter {
     }
 }
 
-pub(super) fn command_filter(command: &str, value: Value) -> Result<Filter> {
-    Filter::deserialize(CommandFilter(value)).map_err(|e| bad(command, e.to_string()))
+pub(super) fn merged_filter_value(base: &Filter, patch: &Value) -> Value {
+    let mut value = serde_json::to_value(base).unwrap_or_default();
+    lightcraft_develop::presets::deep_merge(&mut value, patch);
+    value
+}
+
+/// Check the filter supplied by the caller, optionally overlaying it on stored settings.
+pub(super) fn command_filter(command: &str, request: &Value, base: Option<&Filter>) -> Result<Filter> {
+    let value = base.map_or_else(|| request.clone(), |base| merged_filter_value(base, request));
+    let mut f = Filter::deserialize(CommandFilter(value)).map_err(|e| bad(command, e.to_string()))?;
+    // An album or preset may carry a key from a newer version. Only validate and
+    // canonicalise the field when the caller sets it.
+    if request.get("missing").is_some()
+        && let Some(field) = &f.missing
+    {
+        let key =
+            lightcraft_catalog::rules::missing_key(field).ok_or_else(|| bad(command, format!("unknown metadata field for missing: {field:?}")))?;
+        f.missing = Some(key.to_owned());
+    }
+    if let Some(rules) = f.rule_set.as_mut() {
+        rules.upgrade();
+    }
+    Ok(f)
 }
 
 fn list(s: &Session) -> Value {
@@ -61,6 +82,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "the filter is empty: set some filters first"));
     }
     let preset = FilterPreset { name: name.clone(), filter: s.filter.clone() };
+    s.prepare_filter_save(&preset.filter)?;
     match s.filter_presets.iter_mut().find(|f| f.name.eq_ignore_ascii_case(&name)) {
         Some(f) => *f = preset,
         None => s.filter_presets.push(preset),

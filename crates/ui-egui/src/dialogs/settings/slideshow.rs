@@ -7,20 +7,21 @@ use crate::widgets::register;
 /// (the page scrolls; a column beside the preview would be wider than the window). Without
 /// `with_preview` the preview is left out: [`window`] has pinned it above the page.
 pub(super) fn slideshow_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, with_preview: bool) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     if with_preview {
         crate::panels::slide_layout::preview(app, ui, t, f32::INFINITY);
-        ui.add_space(6.0);
+        ui.add_space(gap.stack);
     }
     crate::panels::slide_templates::section(app, ui, t);
-    ui.add_space(6.0);
+    ui.add_space(gap.stack);
     playback_section(app, ui, t);
-    ui.add_space(6.0);
+    ui.add_space(gap.stack);
     crate::panels::slide_layout::sections(app, ui, t);
-    ui.add_space(6.0);
+    ui.add_space(gap.stack);
     crate::panels::slide_overlays::sections(app, ui, t);
-    ui.add_space(6.0);
+    ui.add_space(gap.stack);
     crate::panels::slide_titles::sections(app, ui, t);
-    ui.add_space(6.0);
+    ui.add_space(gap.stack);
     export_section(app, ui, t);
 }
 

@@ -1,18 +1,18 @@
-//! Process V18's mixer stage ([`lightcraft_develop::Process::V18`]): the colour mixer. `docs/mixer-stage.md` records
+//! Process V22's mixer stage ([`lightcraft_develop::Process::V22`]): the colour mixer. `docs/mixer-stage.md` records
 //! how the model was measured and fitted.
 //!
 //! - Each slider's effect comes from a fitted model (`mixer_stage_model`, written by `tools/lr_mixer_charts.py fit`):
 //!   each band has a centre and a width on each side, shared by its Hue, Saturation and Luminance sliders; each kind
 //!   of slider has a gain that grows faster than linearly with the amount and a dependence on the colour's chroma and
 //!   lightness; each band scales them per slider and output ([`response`]).
-//! - The bands differ from those of V17 and earlier: their centres sit elsewhere on the hue circle (Orange at OkLab hue 50, not 82), Blue
+//! - The bands differ from those of V19 and earlier: their centres sit elsewhere on the hue circle (Orange at OkLab hue 50, not 82), Blue
 //!   is wider and Red and Magenta narrower.
 //! - All 24 sliders act on the same input colour: their hue and lightness changes add and their chroma changes
 //!   multiply.
 //! - The mixer acts before the tone curves.
 //!
 //! The stage runs after the tone map and Process V4's calibrated Contrast and Blacks, before the curve stage
-//! ([`crate::curve_stage`]). It replaces the mixer of V17 and earlier in [`crate::colorops::ColorOps`].
+//! ([`crate::curve_stage`]). It replaces the mixer of V19 and earlier in [`crate::colorops::ColorOps`].
 
 use lightcraft_color::perceptual::{lab_to_lch, lch_to_lab, oklab_from_2020, oklab_to_2020};
 use lightcraft_develop::{DevelopSettings, Process, Treatment};
@@ -51,17 +51,24 @@ pub struct MixerStage {
 /// dependence shared by all bands' sliders of one kind (docs/mixer-stage.md).
 fn response(slider: usize, out: usize, t: f64, c: f64, l: f64, h: f64) -> f64 {
     let (band, kind) = (slider / 3, slider % 3);
-    let (Some([centre, left, right]), Some(k), Some(amp)) =
-        (m::BANDS.get(band), m::KINDS.get(kind).and_then(|k| k.get(out)), m::AMPS.get(band).and_then(|a| a.get(kind)).and_then(|a| a.get(out)))
+    let (Some(k), Some(amp)) = (m::KINDS.get(kind).and_then(|k| k.get(out)), m::AMPS.get(band).and_then(|a| a.get(kind)).and_then(|a| a.get(out)))
     else {
         return 0.0;
     };
     let [g1, g2, g3, g4, g5, g6, ac, al] = *k;
     let (at, dc, dl) = (t.abs(), (c - m::REF_CHROMA.0) / m::REF_CHROMA.1, (l - m::REF_LIGHT.0) / m::REF_LIGHT.1);
     let gain = if t < 0.0 { g1 * at + g2 * at * at + g3 * at * at * at } else { g4 * at + g5 * at * at + g6 * at * at * at };
+    amp * gain * band_weight(band, h) * (ac * dc + al * dl).exp()
+}
+
+/// The fitted hue weight for one band at OkLCh hue `h` in degrees.
+pub(crate) fn band_weight(band: usize, h: f64) -> f64 {
+    let Some([centre, left, right]) = m::BANDS.get(band) else {
+        return 0.0;
+    };
     let d = (h - centre + 180.0).rem_euclid(360.0) - 180.0;
     let z = d / (if d < 0.0 { *left } else { *right }).exp();
-    amp * gain * (-0.5 * z * z).exp() * (ac * dc + al * dl).exp()
+    (-0.5 * z * z).exp()
 }
 
 /// The combined table of `(slider, amount)` pairs: hue and lightness changes add, chroma changes multiply.
@@ -105,14 +112,7 @@ fn combine(sliders: &[(usize, f32)]) -> Option<Box<[f32; TABLE_LEN]>> {
 /// that render that colour.
 pub fn band_weights(h: f32) -> [f32; 8] {
     let h = f64::from(h).to_degrees();
-    std::array::from_fn(|band| {
-        let Some([centre, left, right]) = m::BANDS.get(band) else {
-            return 0.0;
-        };
-        let d = (h - centre + 180.0).rem_euclid(360.0) - 180.0;
-        let z = d / (if d < 0.0 { *left } else { *right }).exp();
-        (-0.5 * z * z).exp() as f32
-    })
+    std::array::from_fn(|band| band_weight(band, h) as f32)
 }
 
 /// Position of `x` between the three levels `keys`: (lower, upper, weight of the upper), clamped.
@@ -129,12 +129,12 @@ fn level(keys: &[f32; 3], x: f32) -> (usize, usize, f32) {
 }
 
 impl MixerStage {
-    /// The stage for `s`: `None` before V18, in black and white, or when the mixer is neutral. A B&W photo (B&W
+    /// The stage for `s`: `None` before V22, in black and white, or when the mixer is neutral. A B&W photo (B&W
     /// treatment or a monochrome profile, as `craft_develop::colorops::is_bw`) converts through its B&W mix in the
     /// colour stage; its colour mixer sliders are not shown and must not change the render.
     pub fn new(s: &DevelopSettings) -> Option<MixerStage> {
         let bw = s.treatment == Treatment::Bw || s.profile.id == "lc.mono" || s.profile.id.starts_with("lc.bw.");
-        if s.process.process() < Process::V18 || bw {
+        if s.process.process() < Process::V22 || bw {
             return None;
         }
         let sliders: Vec<(usize, f32)> = s.mixer.bands().iter().flat_map(|b| [b.hue, b.sat, b.lum]).enumerate().map(|(i, v)| (i, v as f32)).collect();
@@ -182,9 +182,9 @@ mod tests {
     use super::*;
     use lightcraft_develop::Hsl;
 
-    /// Default settings on process V18.
-    fn v18() -> DevelopSettings {
-        DevelopSettings { process: Process::V18.version(), ..Default::default() }
+    /// Default settings on process V22.
+    fn v22() -> DevelopSettings {
+        DevelopSettings { process: Process::V22.version(), ..Default::default() }
     }
 
     /// OkLCh of a linear Rec.2020 colour (`h` in radians).
@@ -251,9 +251,9 @@ mod tests {
     }
 
     #[test]
-    fn only_v18_with_a_mixer_gets_the_stage() {
-        assert!(MixerStage::new(&v18()).is_none());
-        let mut s = v18();
+    fn only_v22_with_a_mixer_gets_the_stage() {
+        assert!(MixerStage::new(&v22()).is_none());
+        let mut s = v22();
         s.calibration.blue_hue = -20.0;
         assert!(MixerStage::new(&s).is_none(), "Calibration keeps the earlier operator");
         s.mixer.orange.sat = 30.0;
@@ -265,7 +265,7 @@ mod tests {
     /// A B&W photo converts through its B&W mix: the colour mixer's sliders, kept from colour mode, leave it alone.
     #[test]
     fn a_bw_photo_gets_no_stage() {
-        let mut s = v18();
+        let mut s = v22();
         s.mixer.orange.sat = 30.0;
         assert!(MixerStage::new(&s).is_some());
         s.treatment = Treatment::Bw;
@@ -277,7 +277,7 @@ mod tests {
 
     #[test]
     fn a_band_moves_its_own_colours_and_leaves_the_others() {
-        let mut s = v18();
+        let mut s = v22();
         s.mixer.orange = Hsl { hue: 0.0, sat: -60.0, lum: 0.0 };
         let st = MixerStage::new(&s).expect("stage");
         // the Orange band's centre sits near OkLab hue 51
@@ -291,13 +291,13 @@ mod tests {
 
     #[test]
     fn hue_and_luminance_follow_the_measured_direction() {
-        let mut s = v18();
+        let mut s = v22();
         s.mixer.blue.hue = -100.0;
         let st = MixerStage::new(&s).expect("stage");
         let blue = colour(0.6, 0.1, 255.0);
         // Blue Hue −100 turns blue towards aqua (lower OkLab hue)
         assert!(hue_shift(blue, st.apply(blue)) < -10.0, "{}", hue_shift(blue, st.apply(blue)));
-        let mut s = v18();
+        let mut s = v22();
         s.mixer.green.lum = -80.0;
         let st = MixerStage::new(&s).expect("stage");
         let green = colour(0.7, 0.1, 140.0);
@@ -307,7 +307,7 @@ mod tests {
     #[test]
     fn amounts_interpolate_and_grow_with_the_slider() {
         let shift = |v: f64| {
-            let mut s = v18();
+            let mut s = v22();
             s.mixer.yellow.hue = v;
             let st = MixerStage::new(&s).expect("stage");
             let c = colour(0.85, 0.1, 100.0);
@@ -321,7 +321,7 @@ mod tests {
     #[test]
     fn sliders_combine_on_the_same_input() {
         let one = |f: &dyn Fn(&mut DevelopSettings)| {
-            let mut s = v18();
+            let mut s = v22();
             f(&mut s);
             MixerStage::new(&s).expect("stage")
         };
@@ -340,7 +340,7 @@ mod tests {
 
     #[test]
     fn near_neutral_colours_keep_their_lightness() {
-        let mut s = v18();
+        let mut s = v22();
         s.mixer.red.lum = 100.0;
         s.mixer.blue.sat = 60.0;
         let st = MixerStage::new(&s).expect("stage");

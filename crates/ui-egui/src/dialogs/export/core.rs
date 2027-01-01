@@ -8,11 +8,12 @@ use craft::ui::display::{Shade, Text};
 use craft::ui::pickers::Select;
 use craft::ui::text::{NumberField, TextField};
 use craft::ui::value_drag::Slider;
+use lightcraft_catalog::PhotoId;
 use lightcraft_engine::export::{ExportOptions, Resize};
 use serde_json::json;
 
 use super::{LIMIT_KB, QUALITY, START_NUMBER, WM_IMAGE_WIDTH, WM_INSET_X, WM_INSET_Y, WM_OPACITY, WM_POSITIONS, WM_SIZE};
-use super::{LightcraftApp, Tokens, export_dialog_params, export_size, preset_lzw_note, tiff_lzw_note, watermark_preview};
+use super::{LightcraftApp, Tokens, export_dialog_params, export_size, preset_lzw_note, size_limit_tight, tiff_lzw_note, watermark_preview};
 use crate::dialogs::frame::trailing_button_row;
 use crate::state::Dialog;
 
@@ -24,9 +25,13 @@ fn register(id: impl Into<String>, response: &egui::Response) {
 }
 
 pub(super) fn field<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    const LABEL_H: f32 = 24.0;
     ui.horizontal(|ui| {
-        ui.allocate_ui_with_layout(egui::vec2(super::LABEL_W, 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.allocate_ui_with_layout(egui::vec2(super::LABEL_W, LABEL_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
             ui.set_min_width(super::LABEL_W);
+            // The cell otherwise keeps only its text's height, so a row with a shorter control measured less than
+            // it draws and the dialog's scroll ended before its last row (#6664).
+            ui.set_min_height(LABEL_H);
             Text::new(crate::i18n::tr(label).to_owned()).shade(Shade::Muted).show(ui);
         });
         add(ui)
@@ -36,6 +41,17 @@ pub(super) fn field<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egu
 
 /// Each radio option remains independently addressable, with one roving keyboard group.
 pub(super) fn choices<V: PartialEq + Copy + Send + Sync + 'static>(ui: &mut egui::Ui, label: &str, id: &str, options: &[(V, &str)], value: &mut V) {
+    choices_with_disabled(ui, label, id, options, value, None);
+}
+
+fn choices_with_disabled<V: PartialEq + Copy + Send + Sync + 'static>(
+    ui: &mut egui::Ui,
+    label: &str,
+    id: &str,
+    options: &[(V, &str)],
+    value: &mut V,
+    disabled: Option<(V, &str)>,
+) {
     let body = |ui: &mut egui::Ui, _: &mut craft::ui::contract::BodyCx<'_>| {
         let columns = if id == "exportWmAnchor" { 3 } else { options.len().max(1) };
         ui.vertical(|ui| {
@@ -43,7 +59,11 @@ pub(super) fn choices<V: PartialEq + Copy + Send + Sync + 'static>(ui: &mut egui
                 ui.horizontal_wrapped(|ui| {
                     for (col, (value, label)) in options.iter().enumerate() {
                         let i = row * columns + col;
-                        let response = Radio::new(*value).id_salt((id, i)).label(crate::i18n::tr(label).to_owned()).show(ui);
+                        let mut radio = Radio::new(*value).id_salt((id, i)).label(crate::i18n::tr(label).to_owned());
+                        if let Some((_, reason)) = disabled.filter(|(option, _)| option == value) {
+                            radio = radio.enabled(false).tooltip(reason.to_owned()).description(reason);
+                        }
+                        let response = radio.show(ui);
                         register(format!("button:{id}-{i}"), &response);
                     }
                 });
@@ -174,26 +194,36 @@ fn naming_tags(ui: &mut egui::Ui) -> bool {
 
 /// The body of the Export dialog.
 pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     if craft::ui::runtime::measure::active(ui.ctx()) {
         ui.disable();
     }
     let Dialog::Export { opts, full_size, resize, preset_name, limit_kb, dir, photos } = dlg else { return };
+    let held = photos.as_ref().map(|(_, ids)| ids.as_slice());
     let n = photos.as_ref().map_or_else(|| app.session.selection.ids.len().max(1), |(_, ids)| ids.len());
-    ui.label(egui::RichText::new(crate::i18n::tr_format!("{n} photo{}", if n == 1 { "" } else { "s" }, n = n)).color(t.text_dim));
+    let count = crate::i18n::tr_format!("{n} photo{}", if n == 1 { "" } else { "s" }, n = n);
+    // (photos of a library that is no longer open: their ids name others now, or none)
+    let here = app.session.library_generation();
+    let sized: Option<&[PhotoId]> = photos.as_ref().map(|(library, ids)| if *library == here { ids.as_slice() } else { &[] });
+    super::size_estimate::show(app, ui, t, count, &export_dialog_params(opts, *full_size, resize, *limit_kb), sized);
     export_preset_row(app, ui, opts, full_size, resize, limit_kb);
-    ui.add_space(4.0);
-    export_format_rows(ui, t, opts);
+    ui.add_space(gap.row);
+    export_format_rows(app, ui, t, opts, held);
     export_color_rows(ui, t, opts);
-    export_quality_rows(ui, opts, limit_kb);
+    export_quality_rows(ui, t, opts, limit_kb);
     if opts.format.is_rendered() {
         export_size(ui, full_size, resize, &mut opts.ppi);
-        export_output_rows(app, ui, opts, (!*full_size).then_some(*resize), photos.as_ref().map(|(_, ids)| ids.as_slice()));
+        if opts.format == lightcraft_engine::export::ExportFormat::Jpeg && *limit_kb > 0 && size_limit_tight(app, held, *full_size, resize, *limit_kb)
+        {
+            export_limit_warning(ui, t);
+        }
+        export_output_rows(app, ui, opts, (!*full_size).then_some(*resize), held);
     } else {
         // an original, or a DNG of it, still leaves its location out when this is on (and is refused
         // when its file holds one): the setting stays in view, so it can be seen and turned off
         check(ui, "check:exportRemoveLocation", "Remove location info", &mut opts.remove_location);
     }
-    ui.add_space(4.0);
+    ui.add_space(gap.row);
     export_naming_rows(ui, opts);
     export_destination_rows(app, ui, t, opts, dir);
     export_save_preset_row(app, ui, opts, *full_size, resize, *limit_kb, preset_name);
@@ -248,7 +278,7 @@ fn export_preset_row(
 }
 
 /// Export dialog: the format, its variants and the bit depth.
-fn export_format_rows(ui: &mut egui::Ui, t: &Tokens, opts: &mut ExportOptions) {
+fn export_format_rows(app: &LightcraftApp, ui: &mut egui::Ui, t: &Tokens, opts: &mut ExportOptions, held: Option<&[PhotoId]>) {
     use lightcraft_engine::export::ExportFormat as F;
     let before = opts.format;
     // "Rendered DNG" is a DNG option (below), not a format of its own in this list
@@ -274,7 +304,25 @@ fn export_format_rows(ui: &mut egui::Ui, t: &Tokens, opts: &mut ExportOptions) {
         opts.format = shown;
     }
     if matches!(opts.format, F::Dng | F::RenderedDng) {
-        choices(ui, "DNG of", "exportDngKind", &[(F::Dng, "Raw data"), (F::RenderedDng, "Rendered photo")], &mut opts.format);
+        let selection = &app.session.selection;
+        let ids = held.unwrap_or(if selection.ids.is_empty() { selection.active.as_slice() } else { &selection.ids });
+        let mut targets = ids.iter().filter_map(|id| app.session.catalog.photo(*id)).peekable();
+        let reason = if targets.peek().is_none() {
+            Some(crate::i18n::tr("Rendered photo is selected. There are no export photos in the catalog."))
+        } else if targets.all(|photo| photo.develops_raw()) {
+            None
+        } else {
+            Some(crate::i18n::tr("Rendered photo is selected. Raw data requires readable RAW sensor data for every photo in the batch."))
+        };
+        let disabled = reason.map(|reason| (F::Dng, reason));
+        if disabled.is_some() {
+            opts.format = F::RenderedDng;
+        }
+        choices_with_disabled(ui, "DNG of", "exportDngKind", &[(F::Dng, "Raw data"), (F::RenderedDng, "Rendered photo")], &mut opts.format, disabled);
+        if let Some((_, reason)) = disabled {
+            let note = ui.label(egui::RichText::new(reason).color(t.text_dim));
+            crate::widgets::announce_live(&note);
+        }
     }
     if !opts.format.is_rendered() {
         let note = if opts.format == F::Dng {
@@ -282,7 +330,7 @@ fn export_format_rows(ui: &mut egui::Ui, t: &Tokens, opts: &mut ExportOptions) {
         } else {
             "The original files, unchanged, each with an XMP sidecar holding its edits."
         };
-        ui.label(egui::RichText::new(note).color(t.text_dim));
+        ui.label(egui::RichText::new(crate::i18n::tr(note)).color(t.text_dim));
     }
     if opts.format != before {
         // each format starts at its own default depth (TIFF 16-bit, others 8-bit)
@@ -352,7 +400,7 @@ fn export_color_rows(ui: &mut egui::Ui, t: &Tokens, opts: &mut ExportOptions) {
 }
 
 /// Export dialog: quality and the other options of a lossy or JPEG XL file.
-fn export_quality_rows(ui: &mut egui::Ui, opts: &mut ExportOptions, limit_kb: &mut u32) {
+fn export_quality_rows(ui: &mut egui::Ui, t: &Tokens, opts: &mut ExportOptions, limit_kb: &mut u32) {
     use lightcraft_engine::export::ExportFormat as F;
     if opts.format == F::Jxl {
         let tip = "Mathematically lossless: every pixel is kept exactly (larger files)";
@@ -375,6 +423,25 @@ fn export_quality_rows(ui: &mut egui::Ui, opts: &mut ExportOptions, limit_kb: &m
         if num(ui, &LIMIT_KB, &mut k) {
             *limit_kb = k as u32;
         }
+        if *limit_kb > 0 {
+            let note = "The limit picks the highest quality, up to Quality, whose file fits.";
+            ui.label(egui::RichText::new(crate::i18n::tr(note)).color(t.text_dim));
+        }
+    }
+}
+
+/// Export dialog: the caution when a JPEG size limit is tight at the chosen size. Issue #3033: too
+/// few bytes per pixel break skies into flat blocks.
+fn export_limit_warning(ui: &mut egui::Ui, t: &Tokens) {
+    let warn = "At this size the limit leaves little data per pixel, so skies and other smooth areas can turn blotchy. A smaller size or a larger limit keeps more quality.";
+    // the sentence is in the text colour (the caution colour is under 4.5:1 on the light themes);
+    // the mark in front of it carries the caution colour
+    let mut job = egui::text::LayoutJob::default();
+    egui::RichText::new("⚠ ").color(t.caution).append_to(&mut job, ui.style(), egui::FontSelection::Default, egui::Align::LEFT);
+    egui::RichText::new(crate::i18n::tr(warn)).color(t.text).append_to(&mut job, ui.style(), egui::FontSelection::Default, egui::Align::LEFT);
+    let shown = ui.add(egui::Label::new(job).wrap());
+    if crate::panels::detail::host::live(ui) {
+        crate::widgets::announce_live(&shown);
     }
 }
 
@@ -405,16 +472,23 @@ fn export_output_rows(
         &[(M::All, "All", "all"), (M::AllExceptCamera, "No camera", "noCamera"), (M::Copyright, "Copyright", "copyright"), (M::None, "None", "none")],
         &mut opts.metadata,
     );
-    if !matches!(opts.metadata, M::None | M::Copyright) {
-        check(ui, "check:exportRemoveLocation", "Remove location info", &mut opts.remove_location);
-    }
+    // (on one row: the dialog's height is the room it has)
+    ui.horizontal_wrapped(|ui| {
+        if !matches!(opts.metadata, M::None | M::Copyright) {
+            check(ui, "check:exportRemoveLocation", "Remove location info", &mut opts.remove_location);
+        }
+        // the camera's Model and LensModel name the device that made the file unless this is on; only the `All` policy writes
+        // them, and only a format with XMP keeps the device they replace (this block is for rendered formats only)
+        if opts.metadata == M::All && opts.format.carries_xmp() {
+            check(ui, "check:exportFilmCameraAsExif", "Film camera and lens in Exif", &mut opts.film_camera_as_exif);
+        }
+    });
     export_watermark(app, ui, opts, resize, photos);
 }
 
 /// A batch follows grid order. Avoid rebuilding the ordered selection on every
 /// paint and layout pass of the dialog, especially for a large library.
 fn first_export_photo(app: &mut LightcraftApp, ui: &egui::Ui) -> Option<lightcraft_catalog::PhotoId> {
-    use lightcraft_catalog::PhotoId;
     use std::sync::Arc;
     match app.session.selection.ids.as_slice() {
         [] => return app.session.active(),
@@ -602,7 +676,7 @@ fn export_naming_rows(ui: &mut egui::Ui, opts: &mut ExportOptions) {
     // editor is ported as one unit; replacing only its field would break insertion at the caret.
     let naming_id = egui::Id::unique("export-naming");
     let tags_open = field(ui, "File name", |ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.spacing_mut().item_spacing.x = craft::ui::runtime::env::Env::of(ui).tokens.space.gap.inline;
         // the room the SDK Tags button actually takes (the old reserve was for a smaller native button, which cut
         // the SDK one down to an ellipsis)
         let tags = Button::new(crate::i18n::tr("Tags")).measure_in(ui, Proposal::Ideal).x.ceil();
@@ -746,7 +820,9 @@ fn export_apple_photos_rows(ui: &mut egui::Ui, t: &Tokens, opts: &mut ExportOpti
             text(ui, "field:exportPhotosAlbum", "Album", &mut opts.photos_album, "none");
         });
         ui.label(
-            egui::RichText::new(crate::i18n::tr("The first time, macOS asks whether LightCraft may control Photos.")).size(11.0).color(t.text_dim),
+            egui::RichText::new(crate::i18n::tr("The first time, macOS asks whether LightCraft may control Photos."))
+                .font(Tokens::role(ui, craft::theme::TypeRole::Caption))
+                .color(t.text_dim),
         );
     }
 }
@@ -767,7 +843,7 @@ fn export_save_preset_row(
     limit_kb: u32,
     preset_name: &mut String,
 ) {
-    ui.add_space(4.0);
+    ui.add_space(craft::ui::runtime::env::Env::of(ui).tokens.space.gap.row);
     field(ui, "Save preset", |ui| {
         trailing_button_row(ui, |ui| {
             let named = !preset_name.trim().is_empty();

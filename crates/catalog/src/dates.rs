@@ -153,6 +153,58 @@ impl GroupBy {
     }
 }
 
+/// Capture counts in chronological order, independent of how the grid is sorted.
+/// A date belongs to the day at the camera, including a timestamp with an offset.
+#[derive(Clone, Debug, Serialize)]
+pub struct DateHistogram {
+    pub by: GroupBy,
+    pub counts: std::collections::BTreeMap<String, usize>,
+    pub undated: usize,
+}
+
+fn capture_day(value: &str) -> Option<&str> {
+    // The same shapes the catalog stores and the grid headers group by day: four year digits, a
+    // time with or without seconds, and any of the zone spellings.
+    // Imported RFC 3339 timestamps may use lowercase t or z. Keep their
+    // camera-local day without changing what the capture-time editor accepts.
+    if tail_start(value).is_none() {
+        chrono::DateTime::parse_from_rfc3339(value).ok()?;
+    }
+    iso_seconds(value)?;
+    let day = value.get(..10)?;
+    // a real calendar day: `iso_seconds` lets 2023-02-29 roll over into March
+    chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").ok()?;
+    Some(day)
+}
+
+impl DateHistogram {
+    /// Include another slice of this view. The UI can split a large view across frames.
+    pub fn extend(&mut self, catalog: &Catalog, ids: &[PhotoId]) {
+        for &id in ids {
+            let Some(photo) = catalog.photo(id) else { continue };
+            let Some(key) = photo.captured.as_deref().and_then(capture_day).and_then(|d| d.get(..self.by.prefix())) else {
+                self.undated += 1;
+                continue;
+            };
+            if let Some(count) = self.counts.get_mut(key) {
+                *count += 1;
+            } else {
+                self.counts.insert(key.to_owned(), 1);
+            }
+        }
+    }
+}
+
+impl Catalog {
+    /// Count exactly the supplied scope. Unlike date headers, equal dates form one bucket
+    /// even when the photos are scattered through a name, rating or random sort.
+    pub fn date_histogram(&self, ids: &[PhotoId], by: GroupBy) -> DateHistogram {
+        let mut result = DateHistogram { by, counts: Default::default(), undated: 0 };
+        result.extend(self, ids);
+        result
+    }
+}
+
 /// A run of consecutive photos with the same date (one header in the grid).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DateRun {

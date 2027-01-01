@@ -80,6 +80,49 @@ fn opening_a_library_rechecks_stale_preview_only_raws_in_the_background() {
     assert!(app.tasks.is_empty());
 }
 
+/// A failed preview upgrade leaves the old interpretation usable and explains why no recovery was announced.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn recheck_reports_a_deferred_orf_preview_upgrade() {
+    use lightcraft_engine::smart;
+    use std::sync::Arc;
+    let dir = Dir(std::env::temp_dir().join(format!("lc-ui-recheck-offline-{}", std::process::id())));
+    let (mut app, id) = app_with_stale_raw(&dir.0);
+    let s = &mut app.session;
+    let photo = s.catalog.photo(id).unwrap().clone();
+    s.catalog
+        .apply(Op::Relink { id, source: photo.source.clone(), file_name: photo.file_name.clone(), format: Some("ORF".into()), kind: None })
+        .unwrap();
+    let path = smart::sharded_file_path(s.media.smart_dir.as_ref().unwrap(), s.catalog.photo(id).unwrap());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let proxy = smart::encode(&lightcraft_raster::Rgb32f::filled(16, 12, [0.2; 3]), Some(&Default::default())).unwrap();
+    std::fs::write(&path, &proxy).unwrap();
+    // Another stale raw in the same pass can be upgraded without replacing a proxy.
+    let mut second = (*photo).clone();
+    second.id = s.catalog.alloc_photo_id();
+    second.file_name = "two.dng".into();
+    let other = dir.0.join("files/two.dng");
+    std::fs::copy(dir.0.join("files/one.dng"), &other).unwrap();
+    second.source = lightcraft_catalog::Source::File { path: other.to_string_lossy().into_owned() };
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(second) }).unwrap();
+    let native = s.media.file_probe.clone().unwrap();
+    s.media.file_probe = Some(Arc::new(move |path| {
+        let mut info = native(path)?;
+        if path.ends_with("one.dng") {
+            info.format = "ORF".into();
+        }
+        Ok(info)
+    }));
+    s.media.file_loader = Some(Arc::new(|_, _, _| Err("original disconnected".into())));
+    let ctx = egui::Context::default();
+    crate::recheck::tick(&mut app);
+    assert!(crate::tasks::wait(&mut app, &ctx, Duration::from_secs(10)));
+    assert!(app.ui.toast.as_ref().is_some_and(|(t, _, _)| t.contains("Smart Previews")), "{:?}", app.ui.toast);
+    assert!(app.ui.toast.as_ref().is_some_and(|(t, _, _)| t.contains("1 raw can now be developed")), "{:?}", app.ui.toast);
+    assert!(app.session.catalog.photo(id).unwrap().preview_only_stale());
+    assert_eq!(std::fs::read(path).unwrap(), proxy);
+}
+
 /// A result for a library that was closed meanwhile is dropped, not applied to the new one.
 #[test]
 fn recheck_result_is_dropped_after_switching_libraries() {
@@ -473,5 +516,70 @@ fn a_rendered_replacement_gets_no_raw_recovery_notice() {
         assert_eq!(photo.kind, lightcraft_catalog::MediaKind::Image);
         assert!(photo.preview_only.is_none() && !photo.develops_raw());
         assert!(app.ui.toast.is_none(), "{reload}/{raw}: {:?}", app.ui.toast);
+    }
+}
+
+/// Several raws that stay as they were for different reasons: the notice tells each one's own, and a shared one once.
+#[test]
+fn the_notice_of_raws_that_stay_preview_only_tells_every_reason() {
+    let text = |second: &str| crate::app::still_preview_only(&[("one.dng".into(), "disk full".into()), ("two.dng".into(), second.into())]);
+    let differs = text("read interrupted");
+    assert!(differs.contains("one.dng: disk full") && differs.contains("two.dng: read interrupted"), "{differs:?}");
+    let shared = text("disk full");
+    assert_eq!(shared.matches("disk full").count(), 1, "{shared:?}");
+}
+
+/// Locate relinks a raw even when it, or a copy of it already at that file, can't be switched to its raw data yet: the
+/// window names the one that stays as it was, and why (issue #7342). A copy can be there under another path, where a
+/// reload of the located photo leaves it alone.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn locating_a_raw_names_the_photo_that_stays_preview_only() {
+    use std::sync::Arc;
+    for of_copy in [false, true] {
+        let dir = Dir(std::env::temp_dir().join(format!("lc-ui-relink-held-{of_copy}-{}", std::process::id())));
+        let (mut app, id) = app_with_stale_raw(&dir.0);
+        let s = &mut app.session;
+        let stale = s.catalog.photo(id).unwrap().clone();
+        let copy = of_copy.then(|| {
+            let r = s.execute("photo.virtualCopy", &json!({"ids": [id.0]})).unwrap();
+            // the photo itself is developed already
+            let (width, height, file_size, content_hash) = (stale.width, stale.height, stale.file_size, stale.content_hash.clone());
+            let ready = Op::SetContent { id, width, height, file_size, content_hash, preview_only: None, preview_checked: String::new() };
+            s.catalog.apply(ready).unwrap();
+            PhotoId(r["ids"][0].as_u64().unwrap())
+        });
+        // the raw's own Smart Preview is damaged, and the original can't be read to replace it
+        let mut sensor = (*stale).clone();
+        sensor.preview_only = None;
+        let proxy = lightcraft_engine::smart::sharded_file_path(s.media.smart_dir.as_ref().unwrap(), &sensor);
+        std::fs::create_dir_all(proxy.parent().unwrap()).unwrap();
+        std::fs::write(&proxy, "damaged").unwrap();
+        // (a relink reads a film recipe for the copies at its file too)
+        let native = s.media.file_probe.clone().unwrap();
+        s.media.file_probe = Some(Arc::new(move |path| {
+            let mut info = native(path)?;
+            info.meta.fuji_recipe_known = true;
+            let row = lightcraft_meta::FujiRow { tag: 0x1401, label: "Film simulation".into(), value: "Provia".into() };
+            info.meta.fuji_recipe = Some(lightcraft_meta::FujiRecipe { rows: vec![row] });
+            Ok(info)
+        }));
+        let loader = s.media.file_loader.replace(Arc::new(|_, _, _| Err("sensor read interrupted".into())));
+        let linked = dir.0.join("files/two.dng");
+        std::fs::hard_link(dir.0.join("files/one.dng"), &linked).unwrap();
+
+        app.run("photo.relink", json!({"id": id.0, "path": linked.to_string_lossy()})).unwrap();
+        let held = app.session.catalog.photo(copy.unwrap_or(id)).unwrap().clone();
+        assert!(held.preview_only.is_some());
+        let toast = app.ui.toast.take().map(|t| t.0).unwrap_or_default();
+        let name = held.copy_name.as_ref().map_or_else(|| "two.dng ".to_string(), |copy| format!("one.dng ({copy}) "));
+        assert!(toast.starts_with(&name) && toast.contains("sensor read interrupted"), "{of_copy}: {toast:?}");
+
+        // the photo it names is the one a reload switches, once the original can be read
+        app.session.media.file_loader = loader;
+        app.run("photo.reload", json!({"ids": [held.id.0], "wait": true})).unwrap();
+        assert!(app.session.catalog.photo(held.id).unwrap().develops_raw(), "{of_copy}");
+        app.run("photo.relink", json!({"id": id.0, "path": linked.to_string_lossy()})).unwrap();
+        assert!(app.ui.toast.take().is_none_or(|t| !t.0.contains("not yet developed")), "{of_copy}");
     }
 }
