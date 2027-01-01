@@ -727,8 +727,8 @@ fn ui_commands_1(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             let next = match p.get("info").and_then(Value::as_str) {
                 Some(i @ ("filename" | "exposure" | "date" | "none")) => i.to_string(),
                 Some(other) => return Some(Err(format!("view.gridInfo: unknown `{other}` (filename|exposure|date|none)"))),
-                None if !app.ui.show_filenames => "filename".into(),
-                None => match app.ui.grid_info.as_str() {
+                None => match app.ui.grid_caption() {
+                    "none" => "filename".into(),
                     "filename" => "exposure".into(),
                     "exposure" => "date".into(),
                     _ => "none".into(),

@@ -3190,6 +3190,12 @@ fn grid_info_cycles_caption() {
     assert_eq!(exec(&mut h, "view.gridInfo", json!({}))["info"], "filename");
     assert!(h.app.ui.show_filenames);
     assert_eq!(checked(&mut h), ["filename"]);
+    // a value `ui.set` accepts but no caption has is drawn as the file name: the menu checks that, and None is only for captions off
+    let r = h.request("ui.set", json!({"gridInfo": "none"}), T);
+    assert_eq!(r["ok"], true);
+    assert!(h.app.ui.show_filenames);
+    assert_eq!(checked(&mut h), ["filename"]);
+    assert_eq!(exec(&mut h, "view.gridInfo", json!({}))["info"], "exposure");
 }
 
 #[test]

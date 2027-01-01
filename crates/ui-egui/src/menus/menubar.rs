@@ -927,10 +927,7 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
         "Grid Info" => ["none", "filename", "exposure", "date"]
             .into_iter()
             .zip(["None", "File Name", "Exposure (shutter · aperture · ISO)", "Capture Date"])
-            .map(|(k, label)| {
-                let shown = if app.ui.show_filenames { app.ui.grid_info.as_str() } else { "none" };
-                item("view.gridInfo", json!({"info": k}), label, None, true, Some(shown == k))
-            })
+            .map(|(k, label)| item("view.gridInfo", json!({"info": k}), label, None, true, Some(app.ui.grid_caption() == k)))
             // Capture Date Timeline follows: a switch of its own, not a caption
             .chain([MenuNode::Separator])
             .collect(),
