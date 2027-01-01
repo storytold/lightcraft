@@ -28,7 +28,7 @@ const REPLACEMENT_PENDING: &str = "replacement-pending:";
 // it with the lens checks so changing the file invalidates both, even on relink.
 const MERGED: &str = "merged-dng:";
 const SINGLE: &str = "single-dng:";
-// An ordinary lookup found another file than the record describes. This is not a merge
+// A lookup or merge check found another file than the record describes. This is not a merge
 // flag: it only keeps sweeps from reading that file again to look for one.
 const CHANGED: &str = "changed-dng:";
 
@@ -526,9 +526,14 @@ fn apply_with_copies(s: &mut Session, results: Vec<Probed>, copies: &Copies) -> 
             let checks_panorama = item.verify_panorama || (merged && !item.replacement);
             if checks_panorama && !certifies(p, &info, fresh) {
                 family_complete &= !in_scope;
-                // An ordinary lookup of a replaced file still counts as read, or every open reads it again.
-                if !item.verify_panorama && in_scope && fresh && !info.sparse_header && !same_file(p, &info) {
-                    record_lookup(p, &item, true, fresh, false, &info, &mut ops);
+                // A replaced file still counts as read, or every open reads it again.
+                if in_scope && fresh && !info.sparse_header && !same_file(p, &info) {
+                    if !item.verify_panorama {
+                        record_lookup(p, &item, true, fresh, false, &info, &mut ops);
+                    } else if unchecked_dng(p) {
+                        // A merge check looks up no profile: its miss and queued replacement stay.
+                        ops.push(Op::SetLensChecked { id: p.id, checked: format!("{CHANGED}{}", p.lens_checked) });
+                    }
                 }
                 continue;
             }

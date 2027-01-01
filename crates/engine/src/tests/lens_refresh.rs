@@ -172,7 +172,6 @@ fn failed_incomplete_or_stale_panorama_reads_leave_the_correction_retryable() {
         Ok(ProbeInfo::default()),
         Ok(ProbeInfo { preview_only: Some("preview".into()), ..merged.clone() }),
         Ok(ProbeInfo { sparse_header: true, ..merged.clone() }),
-        Ok(ProbeInfo { content_hash: Some("new".into()), ..merged.clone() }),
     ] {
         apply(&mut s, vec![(check.clone(), result)]).unwrap();
         assert_eq!(missing(&s.catalog, &db, None, false).as_slice(), std::slice::from_ref(&check));
@@ -180,9 +179,14 @@ fn failed_incomplete_or_stale_panorama_reads_leave_the_correction_retryable() {
     }
     let newer = lens(-0.05);
     s.catalog.apply(Op::SetEmbeddedLens { id: PhotoId(1), lens: Some(Box::new(newer)) }).unwrap();
-    apply(&mut s, vec![(check, Ok(merged))]).unwrap();
+    apply(&mut s, vec![(check, Ok(merged.clone()))]).unwrap();
     assert_eq!(lens_of(&s, PhotoId(1)), Some(newer));
     assert_eq!(missing(&s.catalog, &db, None, false).len(), 1, "the superseded read didn't certify the new profile");
+    // No later read of another file than the record can certify it.
+    let check = missing(&s.catalog, &db, None, false).pop().unwrap();
+    apply(&mut s, vec![(check, Ok(ProbeInfo { content_hash: Some("new".into()), ..merged }))]).unwrap();
+    assert!(missing(&s.catalog, &db, None, false).is_empty(), "a changed file waits for Reload or relinking");
+    assert_eq!(lens_of(&s, PhotoId(1)), Some(newer));
 }
 
 #[test]
