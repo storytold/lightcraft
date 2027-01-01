@@ -1,7 +1,7 @@
 use super::fs::{MoveFs, RealFs, folded_path};
 use super::moves::{
-    BatchMoveError, OccupiedPackets, StemShare, StemShares, has_stem_packet, move_all_guarded, other_file_of_stem, rest_after_move_back,
-    reverse_completed, set_file_ops_to, share_key,
+    BatchMoveError, DestinationOwners, OccupiedPackets, StemShare, StemShares, has_stem_packet, move_all_guarded, other_file_of_stem,
+    rest_after_move_back, reverse_completed, set_file_ops_to, share_key,
 };
 use super::sidecar::{PacketVersion, retry_sidecars, retry_sidecars_for_paths};
 use super::tokens::{expand, split_ext};
@@ -235,9 +235,9 @@ impl Session {
                 _ => None,
             })
             .collect();
-        let (shares, displaces, arrives_owning) = self.stem_shares(fs, &moves);
+        let (shares, owners, arrives_owning) = self.stem_shares(fs, &moves);
         let steps = self.commits();
-        let completed = match move_all_guarded(fs, &moves, &shares, &displaces, &arrives_owning, OccupiedPackets::Refuse(self.xmp.naming)) {
+        let completed = match move_all_guarded(fs, &moves, &shares, &owners, &arrives_owning, OccupiedPackets::Refuse(self.xmp.naming)) {
             Ok(completed) => completed,
             Err(e) => {
                 let message = self.follow_stuck(&op, e, true).0;
@@ -429,13 +429,9 @@ impl Session {
     /// Also the moves (by [`share_key`]) whose photo will own the stem sidecar at its new name, whatever its share at the
     /// old one: where it is a sibling of its stem there and not at the new name, a stray stem packet at the new name hides
     /// its own packet.
-    pub(crate) fn stem_shares(
-        &self,
-        fs: &dyn MoveFs,
-        moves: &[(String, String)],
-    ) -> (StemShares, HashMap<String, String>, HashSet<(String, String)>) {
+    pub(crate) fn stem_shares(&self, fs: &dyn MoveFs, moves: &[(String, String)]) -> (StemShares, DestinationOwners, HashSet<(String, String)>) {
         if moves.is_empty() {
-            return (StemShares::new(), HashMap::new(), HashSet::new());
+            return (StemShares::new(), DestinationOwners::default(), HashSet::new());
         }
         let from: HashSet<&str> = moves.iter().map(|(a, _)| a.as_str()).collect();
         let moving: Vec<&std::sync::Arc<Photo>> = self
@@ -471,6 +467,7 @@ impl Session {
             moves.iter().filter_map(|(a, b)| kinds.get(a.as_str()).map(|k| (b.as_str(), *k))).collect();
         let at_destination = (self.xmp.naming == SidecarNaming::Stem)
             .then(|| crate::sidecar::ImportStems::for_moves(Some(&self.catalog), arriving.iter().copied(), &from));
+        let stem_owners = crate::sidecar::ImportStems::owners_of_stems(&self.catalog, arriving.iter().map(|(b, _)| *b), &from);
         let mut shares = StemShares::new();
         let mut arrives_owning = HashSet::new();
         for (a, b) in moves {
@@ -501,7 +498,19 @@ impl Session {
             }
             shares.insert(share_key(a, b), share);
         }
-        (shares, at_destination.map(|s| s.displaces).unwrap_or_default(), arrives_owning)
+        let target_paths: Vec<String> = moves
+            .iter()
+            .flat_map(|(from, to)| [from.as_str(), to.as_str()])
+            .filter(|path| Path::new(path).extension().is_some())
+            .map(|path| crate::sidecar::sidecar_path(path, SidecarNaming::Full).to_string_lossy().into_owned())
+            .collect();
+        let shared_targets = if target_paths.is_empty() {
+            HashSet::new()
+        } else {
+            crate::sidecar::ImportStems::owners_of_stems(&self.catalog, target_paths.iter().map(String::as_str), &from).into_keys().collect()
+        };
+        let owners = DestinationOwners { displaces: at_destination.map(|s| s.displaces).unwrap_or_default(), stem_owners, shared_targets };
+        (shares, owners, arrives_owning)
     }
 
     /// Physical moves to the final `SetFile` destination of each photo. A merged history

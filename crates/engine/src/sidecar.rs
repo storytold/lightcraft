@@ -2144,6 +2144,39 @@ impl ImportStems {
     pub(crate) fn owns(&self, original: &str) -> bool {
         self.owners.contains(original)
     }
+
+    /// For moves, the highest-ranked staying library file at each stem of `destinations`
+    /// (excluding files in `leaving`), keyed by [`stem_key`]. Unlike [`Self::displaces`], this
+    /// includes stems where the library file outranks the arriving one, so Full-naming conflict
+    /// messages can name the owner of a stem sidecar instead of advising the user to move it away.
+    pub(crate) fn owners_of_stems<'a>(
+        cat: &lightcraft_catalog::Catalog,
+        destinations: impl Iterator<Item = &'a str>,
+        leaving: &HashSet<&str>,
+    ) -> HashMap<String, String> {
+        let wanted: HashSet<String> = destinations.map(stem_key).collect();
+        if wanted.is_empty() {
+            return HashMap::new();
+        }
+        let mut best: HashMap<String, (Rank, PhotoId)> = HashMap::new();
+        let mut key = String::new();
+        for p in cat.photos().filter(|p| p.copy_of.is_none()) {
+            let Some(path) = file_path(p).filter(|path| !leaving.contains(*path)) else { continue };
+            stem_key_into(&mut key, path);
+            if !wanted.contains(key.as_str()) {
+                continue;
+            }
+            let rank = rank_of(path, p.kind, p.id.0);
+            match best.get_mut(key.as_str()) {
+                Some(entry) if rank < entry.0 => *entry = (rank, p.id),
+                Some(_) => {}
+                None => {
+                    best.insert(key.clone(), (rank, p.id));
+                }
+            }
+        }
+        best.into_iter().filter_map(|(k, (_, id))| cat.photo(id).and_then(|p| file_path(p)).map(|path| (k, path.to_string()))).collect()
+    }
 }
 
 /// How the sidecar of each of photos `ids` is named in library `cat`, whose naming is `naming`
