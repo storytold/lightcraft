@@ -786,7 +786,7 @@ fn catalog_crop(partial: &mut Value, orientation: Orientation, stored_aspect: f6
 /// The catalog's orientation (the stored image to the photo as Lightroom shows it), then the
 /// photo's own Rotate Left / Right and Flip in LightCraft (`user`), which an update of a photo
 /// already in the library keeps: the frame LightCraft draws masks in.
-fn in_photo_frame(catalog: Orientation, user: Orientation) -> Orientation {
+pub(crate) fn in_photo_frame(catalog: Orientation, user: Orientation) -> Orientation {
     let (flip, turns) = user.to_parts();
     let o = if flip { catalog.flipped_h() } else { catalog };
     (0..turns).fold(o, |o, _| o.rotated(true))
@@ -1289,6 +1289,9 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                         strip_xmp_sentinels(partial);
                         catalog_xmp_masks(partial, in_photo_frame(orientation, p.develop.orientation), stored_aspect, &p);
                     }
+                    // the masks are in the photo's frame already: `merge_into` must not turn a stored
+                    // selection a second time
+                    sc.selections_stored = false;
                     crate::sidecar::merge_into(&mut p, &sc, &now);
                 }
                 Err(e) => warnings.push(format!("image {} XMP: {e}", src.source_id)),

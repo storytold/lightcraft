@@ -985,6 +985,92 @@ fn catalog_xmp_masks_follow_the_photo_orientation() {
     assert_eq!(radii, [0.075, 0.1], "{radial}");
 }
 
+/// The base-85 alphabet of a stored selection's table text, with the XML-safe stand-ins
+/// (`crs_mask_table`, private to it).
+const TABLE_ALPHABET: &[u8; 85] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?`'|()[]{}@%$#";
+
+/// Encode bytes as a selection table's text (the inverse of `crs_mask_table::decode_text`).
+fn encode(bytes: &[u8]) -> String {
+    let mut s = String::new();
+    for w in bytes.chunks(4) {
+        let mut b = [0u8; 4];
+        b[..w.len()].copy_from_slice(w);
+        let mut v = u32::from_le_bytes(b) as u64;
+        for _ in 0..5 {
+            s.push(TABLE_ALPHABET[(v % 85) as usize] as char);
+            v /= 85;
+        }
+    }
+    s
+}
+
+/// An uncompressed 8-bit grey TIFF of `w × h` with these samples, behind the 16-byte header
+/// every selection table has.
+fn tiff(w: u32, h: u32, samples: &[u8]) -> Vec<u8> {
+    let mut t = b"II*\x00\x08\x00\x00\x00".to_vec();
+    let entries: [(u16, u16, u32); 8] =
+        [(0x100, 4, w), (0x101, 4, h), (0x102, 3, 8), (0x103, 3, 1), (0x106, 3, 1), (0x111, 4, 0), (0x115, 3, 1), (0x117, 4, w * h)];
+    let data_at = 8 + 2 + entries.len() as u32 * 12 + 4;
+    t.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    for (tag, typ, v) in entries {
+        let v = if tag == 0x111 { data_at } else { v };
+        t.extend_from_slice(&tag.to_le_bytes());
+        t.extend_from_slice(&typ.to_le_bytes());
+        t.extend_from_slice(&1u32.to_le_bytes());
+        t.extend_from_slice(&v.to_le_bytes());
+    }
+    t.extend_from_slice(&0u32.to_le_bytes());
+    t.extend_from_slice(samples);
+    let mut out = [2u32, 1, 0, 0].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+    out.extend(t);
+    out
+}
+
+/// A selection Lightroom stored in the catalog's XMP (`crs:Table_…`) is turned into the photo's
+/// frame by `catalog_masks` — exactly once: `sidecar::merge_into` must not turn it again for the
+/// orientation the packet also states.
+#[test]
+fn a_catalog_xmp_selection_is_turned_exactly_once() {
+    // a Subject selection, its left half selected, at (2, 1) of an 8 × 4 mask
+    let text = encode(&tiff(4, 2, &[255, 255, 0, 0, 255, 255, 0, 0]));
+    let mut data = sample();
+    data.photos.truncate(1);
+    data.photos[0].image.remove("masterImage");
+    data.photos[0].image.insert("orientation".into(), json!("DA"));
+    data.photos[0].settings = "s = { Exposure2012 = 0.5 }".into();
+    data.photos[0].xmp = format!(
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" xmlns:tiff="http://ns.adobe.com/tiff/1.0/" tiff:Orientation="8" crs:Table_ABCD="{text}">
+ <crs:MaskGroupBasedCorrections><rdf:Seq>
+  <rdf:li><rdf:Description crs:What="Correction" crs:CorrectionAmount="1">
+   <crs:CorrectionMasks><rdf:Seq>
+    <rdf:li crs:What="Mask/Image" crs:MaskSubType="1" crs:MaskDigest="ABCD" crs:Origin="2,1" crs:WholeImageArea="0/1,0/1,4/1,8/1" crs:FullMaskSize="8,4"/>
+   </rdf:Seq></crs:CorrectionMasks>
+  </rdf:Description></rdf:li>
+ </rdf:Seq></crs:MaskGroupBasedCorrections>
+</rdf:Description></rdf:RDF></x:xmpmeta>"#
+    );
+    let mut s = crate::Session::new();
+    apply(&mut s, data, false).unwrap();
+    let p = s.catalog.photos().next().unwrap();
+    assert_eq!(p.develop.light.exposure, 0.5, "the develop row is applied too");
+    let shape = &serde_json::to_value(&p.develop.masks).unwrap()[0]["components"][0]["shape"];
+    let seg: lightcraft_develop::SegMask = serde_json::from_value(shape["seg"].clone()).unwrap();
+    // one turn of `DA` (Exif 8) puts the stored left edge at the bottom; a second turn would put
+    // the selection at the right, and none would leave it at the left
+    let (l, b, side) = (seg.logits().unwrap(), seg.bounds().unwrap(), seg.side as usize);
+    let (mut x, mut y, mut n) = (0.0, 0.0, 0.0);
+    for (i, &v) in l.iter().enumerate() {
+        if v > 0.0 {
+            x += (i % side) as f64 + 0.5;
+            y += (i / side) as f64 + 0.5;
+            n += 1.0;
+        }
+    }
+    let (cx, cy) = (b[0] + x / n / side as f64 * (b[2] - b[0]), b[1] + y / n / side as f64 * (b[3] - b[1]));
+    assert!(cy > 0.55, "the selection is turned once, to the bottom: ({cx}, {cy})");
+}
+
 /// A photo already in the library keeps its Rotate Left / Right on update, so the catalog's masks
 /// go through it too: an upright (`AB`) photo turned right in LightCraft gets its gradient turned.
 #[test]

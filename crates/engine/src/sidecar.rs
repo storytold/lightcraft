@@ -160,11 +160,18 @@ pub struct SidecarData {
     pub keywords: Option<Vec<String>>,
     pub regions: Option<Vec<lightcraft_meta::Region>>,
     /// The size the regions were drawn on, when they don't say how the photo was turned
-    /// ([`lightcraft_meta::XmpData::regions_drawn_on`]), and how the photo's stored pixels turn upright: the
-    /// sidecar's `tiff:Orientation`, or the file's own Exif orientation where the caller knows it. With both,
-    /// [`merge_into`] puts boxes drawn on the photo as stored where the upright photo has them (#2674).
+    /// ([`lightcraft_meta::XmpData::regions_drawn_on`]).
     pub regions_drawn_on: Option<(f64, f64)>,
+    /// How the photo's stored pixels turn upright: the sidecar's `tiff:Orientation`, or the file's own Exif
+    /// orientation where the caller knows it. With [`SidecarData::regions_drawn_on`], [`merge_into`] puts boxes
+    /// drawn on the photo as stored where the upright photo has them (#2674); with
+    /// [`SidecarData::selections_stored`], it turns the stored selections with it.
     pub orientation: Option<lightcraft_meta::Orientation>,
+    /// True when the partial develop ([`SidecarData::develop`]) holds stored selections — what
+    /// [`crate::crs_mask_table`] decoded from Lightroom's tables — still on the photo as stored, before its
+    /// orientation: [`merge_into`] turns them, so [`SidecarData::with_file_orientation`] reads the file's
+    /// orientation for them too.
+    pub selections_stored: bool,
     /// Capture time (ISO 8601) from `exif:DateTimeOriginal`, `photoshop:DateCreated` or
     /// `xmp:CreateDate` (first found). Used only when the file itself has no capture time.
     pub captured: Option<String>,
@@ -220,7 +227,8 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, dng: &crate::cr
         // photo's are kept.
         regions: d.values.contains_key("mwg-rs:Regions").then(|| m.regions.clone()),
         regions_drawn_on: d.regions_drawn_on(),
-        // (only what the regions need: a packet that says nothing else still says nothing)
+        // (only what the regions need so far — a stored selection keeps it below too; a packet that
+        // says nothing else still says nothing)
         orientation: d.regions_drawn_on().and(m.orientation),
         captured: m.capture_time.map(|d| d.to_iso()),
         ..Default::default()
@@ -247,6 +255,9 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, dng: &crate::cr
         None if crate::crs::has_adjustments(&d.properties) => {
             let (partial, unmapped) =
                 crate::crs::to_partial_report_with(&d.properties, Some(&d.values), dng, target, crate::crs_masks::DEFAULT_ASPECT);
+            // a component holding a stored selection (`crate::crs_mask_table`): it is on the photo as
+            // stored, and `merge_into` turns it
+            out.selections_stored = holds_stored_selections(&partial);
             // Lightroom's default profiles are named by nearly every sidecar; our own starting look stands
             // in for them, so only another profile is worth a warning
             let profile = crate::crs::camera_profile_name(&d.properties)
@@ -308,7 +319,44 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, dng: &crate::cr
         }
         None => None,
     };
+    // (a stored selection is turned by `merge_into` as much as the regions' stated size needs the
+    // orientation: a packet that says nothing else still says nothing)
+    if out.selections_stored {
+        out.orientation = out.orientation.or(m.orientation);
+    }
     Ok(out)
+}
+
+/// Whether a partial develop holds a stored selection: a mask component whose `shape.seg` is the
+/// segmentation [`crate::crs_mask_table::image_mask`] decoded from Lightroom's table for it.
+fn holds_stored_selections(partial: &Value) -> bool {
+    partial
+        .get("masks")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .flat_map(|mask| mask.get("components").and_then(Value::as_array).into_iter().flatten())
+        .any(|component| component.get("shape").and_then(|shape| shape.get("seg")).is_some_and(Value::is_object))
+}
+
+/// Turn the stored selections of a partial develop — every component's `seg` and the `detail` patches
+/// over it — from the photo as stored to the frame `o` gives. Only those: the other shapes a foreign
+/// packet carries are left as they are (the Lightroom catalog import turns them in
+/// [`crate::lightroom_catalog::catalog_masks`]), and our own `lc:settings` are already in the photo's frame.
+fn turn_stored_selections(partial: &mut Value, o: lightcraft_meta::Orientation) {
+    if o == lightcraft_meta::Orientation::Normal {
+        return;
+    }
+    let Some(masks) = partial.get_mut("masks").and_then(Value::as_array_mut) else { return };
+    let components = masks.iter_mut().filter_map(|m| m.get_mut("components").and_then(Value::as_array_mut)).flatten();
+    for shape in components.filter_map(|c| c.get_mut("shape").and_then(Value::as_object_mut)) {
+        if let Some(seg) = shape.get_mut("seg").filter(|s| s.is_object()) {
+            crate::crs_mask_table::turn_seg(seg, o);
+        }
+        for seg in shape.get_mut("detail").and_then(Value::as_array_mut).into_iter().flatten() {
+            crate::crs_mask_table::turn_seg(seg, o);
+        }
+    }
 }
 
 /// Apply sidecar data to a photo record (the sidecar wins, except that a capture time embedded in
@@ -366,6 +414,13 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, now: &str) -> bool {
             if p.width > 0 && p.height > 0 {
                 crate::crs_masks::refit_radials(&mut v, crate::crs_masks::DEFAULT_ASPECT, p.width as f64 / p.height as f64);
             }
+            if sc.selections_stored {
+                // (a stored selection is on the photo as stored: turn it to the frame LightCraft draws
+                // masks in, the file's orientation then the photo's own; one nobody knows is Normal, and
+                // the photo's own rotation still applies)
+                let frame = crate::lightroom_catalog::in_photo_frame(sc.orientation.unwrap_or_default(), p.develop.orientation);
+                turn_stored_selections(&mut v, frame);
+            }
             lightcraft_develop::apply_partial(&p.develop, &v, 1.0)
         }
         None => return false,
@@ -389,10 +444,12 @@ impl SidecarData {
     }
 
     /// Take the orientation of the photo file at `original` (LightCraft shows the photo turned by it, and the packet
-    /// may not repeat it) when the regions need it: they were drawn on a stated size ([`SidecarData::regions_drawn_on`]).
-    /// Only then is the file read ([`file_orientation`]).
+    /// may not repeat it) when the regions or a stored selection need it: the regions were drawn on a stated
+    /// size ([`SidecarData::regions_drawn_on`]), or the partial develop holds selections still on the photo as
+    /// stored ([`SidecarData::selections_stored`]), which [`merge_into`] turns. Only then is the file read
+    /// ([`file_orientation`]).
     pub fn with_file_orientation(self, original: &str) -> Self {
-        if self.regions_drawn_on.is_none() {
+        if self.regions_drawn_on.is_none() && !self.selections_stored {
             return self;
         }
         SidecarData { orientation: file_orientation(original).or(self.orientation), ..self }
@@ -1716,6 +1773,186 @@ mod tests {
             &mut v,
         );
         assert_eq!(v, vec![PhotoId(1), PhotoId(3)]);
+    }
+
+    /// The base-85 alphabet of a stored selection's table text, with the XML-safe stand-ins
+    /// (`crs_mask_table`, private to it).
+    const TABLE_ALPHABET: &[u8; 85] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?`'|()[]{}@%$#";
+
+    /// Encode bytes as a selection table's text (the inverse of `crs_mask_table::decode_text`).
+    fn encode(bytes: &[u8]) -> String {
+        let mut s = String::new();
+        for w in bytes.chunks(4) {
+            let mut b = [0u8; 4];
+            b[..w.len()].copy_from_slice(w);
+            let mut v = u32::from_le_bytes(b) as u64;
+            for _ in 0..5 {
+                s.push(TABLE_ALPHABET[(v % 85) as usize] as char);
+                v /= 85;
+            }
+        }
+        s
+    }
+
+    /// An uncompressed 8-bit grey TIFF of `w × h` with these samples, behind the 16-byte header
+    /// every selection table has.
+    fn tiff(w: u32, h: u32, samples: &[u8]) -> Vec<u8> {
+        let mut t = b"II*\x00\x08\x00\x00\x00".to_vec();
+        let entries: [(u16, u16, u32); 8] =
+            [(0x100, 4, w), (0x101, 4, h), (0x102, 3, 8), (0x103, 3, 1), (0x106, 3, 1), (0x111, 4, 0), (0x115, 3, 1), (0x117, 4, w * h)];
+        let data_at = 8 + 2 + entries.len() as u32 * 12 + 4;
+        t.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        for (tag, typ, v) in entries {
+            let v = if tag == 0x111 { data_at } else { v };
+            t.extend_from_slice(&tag.to_le_bytes());
+            t.extend_from_slice(&typ.to_le_bytes());
+            t.extend_from_slice(&1u32.to_le_bytes());
+            t.extend_from_slice(&v.to_le_bytes());
+        }
+        t.extend_from_slice(&0u32.to_le_bytes());
+        t.extend_from_slice(samples);
+        let mut out = [2u32, 1, 0, 0].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+        out.extend(t);
+        out
+    }
+
+    /// A packet holding one Subject `Mask/Image` whose selection is stored as `crs:Table_ABCD`
+    /// (`text`), at (2, 1) of an 8 × 4 mask — its box [0.25, 0.25, 0.75, 0.75] — and stating the
+    /// Exif `orientation` when given.
+    fn stored_selection_packet(text: &str, orientation: Option<u16>) -> String {
+        let tiff = orientation.map(|o| format!(r#" xmlns:tiff="http://ns.adobe.com/tiff/1.0/" tiff:Orientation="{o}""#)).unwrap_or_default();
+        format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+            <rdf:Description xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"{tiff} crs:Table_ABCD="{text}">
+            <crs:MaskGroupBasedCorrections><rdf:Seq><rdf:li><rdf:Description crs:What="Correction">
+            <crs:CorrectionMasks><rdf:Seq><rdf:li crs:What="Mask/Image" crs:MaskSubType="1" crs:MaskDigest="ABCD"
+            crs:Origin="2,1" crs:WholeImageArea="0/1,0/1,4/1,8/1" crs:FullMaskSize="8,4"/></rdf:Seq></crs:CorrectionMasks>
+            </rdf:Description></rdf:li></rdf:Seq></crs:MaskGroupBasedCorrections></rdf:Description></rdf:RDF></x:xmpmeta>"#
+        )
+    }
+
+    /// Where the selected part of a segmentation sits, in photo coordinates: the centroid of its
+    /// positive logits, mapped through the segment's box.
+    fn selected_centroid(seg: &lightcraft_develop::SegMask) -> (f64, f64) {
+        let (l, b, side) = (seg.logits().unwrap(), seg.bounds().unwrap(), seg.side as usize);
+        let (mut x, mut y, mut n) = (0.0, 0.0, 0.0);
+        for (i, &v) in l.iter().enumerate() {
+            if v > 0.0 {
+                x += (i % side) as f64 + 0.5;
+                y += (i / side) as f64 + 0.5;
+                n += 1.0;
+            }
+        }
+        (b[0] + x / n / side as f64 * (b[2] - b[0]), b[1] + y / n / side as f64 * (b[3] - b[1]))
+    }
+
+    /// The stored selection a packet's partial develop gives, merged into a fresh photo the user
+    /// has also turned by `user`.
+    fn merged_selection(sc: &SidecarData, user: lightcraft_meta::Orientation) -> lightcraft_develop::SegMask {
+        let mut p = Photo::new(PhotoId(7), Source::File { path: "/x/IMG_1.jpg".into() }, "IMG_1.jpg", "JPEG", 40, 30, "2026-01-01T00:00:00");
+        p.develop = Arc::new(DevelopSettings { orientation: user, ..Default::default() });
+        assert!(merge_into(&mut p, sc, "now"));
+        let Some(lightcraft_develop::MaskShape::Prompt { seg: Some(seg), .. }) =
+            p.develop.masks.first().and_then(|m| m.components.first()).map(|c| &c.shape)
+        else {
+            panic!("the stored selection, as a Subject");
+        };
+        seg.clone()
+    }
+
+    /// A stored selection is on the photo as stored, so `merge_into` turns it into the photo's frame
+    /// by the packet's `tiff:Orientation` (kept because the selection needs it): Exif 8 puts the
+    /// stored left edge at the displayed bottom, Exif 2 mirrors it to the right, Exif 1 leaves it be.
+    #[test]
+    fn a_stored_selection_is_turned_with_the_photos_orientation() {
+        // a Subject selection, its left half selected, at (2, 1) of an 8 × 4 mask
+        let text = encode(&tiff(4, 2, &[255, 255, 0, 0, 255, 255, 0, 0]));
+        let sc = parse_sidecar(&stored_selection_packet(&text, Some(8)), crate::crs::Target::Rendered).unwrap();
+        assert!(sc.selections_stored, "a component holding a stored table");
+        assert_eq!(sc.orientation, Some(lightcraft_meta::Orientation::Rotate270), "the packet's orientation is kept for the turn");
+        let centroid = |exif: u16| {
+            let sc = parse_sidecar(&stored_selection_packet(&text, Some(exif)), crate::crs::Target::Rendered).unwrap();
+            selected_centroid(&merged_selection(&sc, lightcraft_meta::Orientation::Normal))
+        };
+        let (x, y) = centroid(1);
+        assert!(x < 0.45, "Exif 1: the selection stays on the left: ({x}, {y})");
+        let (x, y) = centroid(8);
+        assert!(y > 0.55, "Exif 8: the stored left edge is at the bottom: ({x}, {y})");
+        let (x, y) = centroid(2);
+        assert!(x > 0.55, "Exif 2 mirrors it to the right: ({x}, {y})");
+        // Exif 1 leaves the segmentation exactly as stored
+        let sc = parse_sidecar(&stored_selection_packet(&text, Some(1)), crate::crs::Target::Rendered).unwrap();
+        let Some(DevelopPatch::Partial(partial)) = &sc.develop else { panic!("a crs: packet reads as mapped settings") };
+        assert_eq!(
+            serde_json::to_value(merged_selection(&sc, lightcraft_meta::Orientation::Normal)).unwrap(),
+            partial["masks"][0]["components"][0]["shape"]["seg"]
+        );
+        // a packet with no stored selection says nothing about them
+        let plain = parse_sidecar(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+            <rdf:Description xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="-0.40"/></rdf:RDF></x:xmpmeta>"#,
+            crate::crs::Target::Rendered,
+        )
+        .unwrap();
+        assert!(!plain.selections_stored);
+        // our own full settings are in the photo's frame already: never flagged, and never turned,
+        // even merged into a photo with an orientation
+        use lightcraft_develop::{Mask, MaskComponent, MaskOp, MaskShape, SegMask};
+        let seg = SegMask::from_logits(4, &[13.8; 16]);
+        let mut d = DevelopSettings::default();
+        d.masks.push(Mask {
+            id: 1,
+            components: vec![MaskComponent {
+                name: None,
+                op: MaskOp::Add,
+                invert: false,
+                shape: MaskShape::Prompt { text: "subject".into(), seg: Some(seg.clone()), detail: vec![], edge: 0.0 },
+            }],
+            ..Default::default()
+        });
+        let mut writer = Photo::new(PhotoId(8), Source::File { path: "/x/IMG_2.jpg".into() }, "IMG_2.jpg", "JPEG", 40, 30, "2026-01-01T00:00:00");
+        writer.develop = Arc::new(d);
+        let full = parse_sidecar(&sidecar_packet(&writer, &lightcraft_catalog::Catalog::new()), crate::crs::Target::Rendered).unwrap();
+        assert!(!full.selections_stored, "lc:settings is not a stored selection");
+        let mut q = Photo::new(PhotoId(9), Source::File { path: "/x/IMG_3.jpg".into() }, "IMG_3.jpg", "JPEG", 40, 30, "2026-01-01T00:00:00");
+        q.develop = Arc::new(DevelopSettings { orientation: lightcraft_meta::Orientation::Rotate270, ..Default::default() });
+        assert!(merge_into(&mut q, &full, "now"));
+        let MaskShape::Prompt { seg: Some(got), .. } = &q.develop.masks[0].components[0].shape else { panic!("the selection, kept") };
+        assert_eq!(got, &seg, "our own settings are never turned");
+    }
+
+    /// The turn uses the frame LightCraft draws masks in: the file's orientation, then the photo's
+    /// own Rotate Left / Right — a photo the user has also rotated follows both.
+    #[test]
+    fn a_stored_selection_follows_the_photos_own_rotation_too() {
+        let text = encode(&tiff(4, 2, &[255, 255, 0, 0, 255, 255, 0, 0]));
+        // Exif 6: the stored left edge is the displayed top
+        let sc = parse_sidecar(&stored_selection_packet(&text, Some(6)), crate::crs::Target::Rendered).unwrap();
+        let (x, y) = selected_centroid(&merged_selection(&sc, lightcraft_meta::Orientation::Normal));
+        assert!(y < 0.45, "the file's orientation alone: ({x}, {y})");
+        // the photo turned right in LightCraft as well: the selection follows both turns, left → top → right
+        let (x, y) = selected_centroid(&merged_selection(&sc, lightcraft_meta::Orientation::Rotate90));
+        assert!(x > 0.55, "and the photo's own rotation: ({x}, {y})");
+    }
+
+    /// `with_file_orientation` reads the file when a stored selection and nothing else needs the
+    /// orientation, so Read Metadata from File and Synchronize Folder turn it by the file's Exif,
+    /// as the import does.
+    #[test]
+    fn with_file_orientation_reads_the_file_when_only_a_selection_needs_it() {
+        let dir = std::env::temp_dir().join(format!("lightcraft-selections-orientation-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // a small TIFF stating Exif orientation 6
+        let mut ifd0 = lightcraft_tiff::IfdBuilder::new();
+        ifd0.set(lightcraft_tiff::tags::ORIENTATION, lightcraft_tiff::Value::Short(vec![6]));
+        let file = dir.join("p.tif");
+        std::fs::write(&file, lightcraft_tiff::TiffWriter::new(lightcraft_tiff::ByteOrder::Little, false).write(&[ifd0]).unwrap()).unwrap();
+        let path = file.to_string_lossy().to_string();
+        let selection = SidecarData { selections_stored: true, ..Default::default() };
+        assert_eq!(selection.with_file_orientation(&path).orientation, Some(lightcraft_meta::Orientation::Rotate90), "the file's, for the turn");
+        // a packet that says nothing else still says nothing: the file is not read for it
+        assert_eq!(SidecarData::default().with_file_orientation(&path).orientation, None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 
