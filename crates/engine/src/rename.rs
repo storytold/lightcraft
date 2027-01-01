@@ -41,7 +41,7 @@ mod tokens;
 pub(crate) use fs::LISTINGS;
 #[cfg(test)]
 use fs::{LIST_FOLDER_AT, ListedSources, folded_path, same_contents};
-pub(crate) use fs::{MoveFs, RealFs};
+pub(crate) use fs::{MoveFs, RealFs, listed_names};
 pub(crate) use moves::{
     CompletedMove, OccupiedPackets, StemShare, StemShares, chain_share, completed_destinations, move_all_guarded, overlay_shares,
     repair_inverse_names, rest_after_move_back, share_of,

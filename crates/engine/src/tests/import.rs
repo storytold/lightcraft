@@ -2954,7 +2954,8 @@ fn a_photo_moved_duplicated_or_converted_has_not_read_another_sidecar_there() {
 
 /// `photo.XMP` and `photo.xmp` are two sidecars where letter case counts, and one where it doesn't. `photo.XMP` is read
 /// and its title cleared. A `photo.xmp` added beside it was never read, so a save there keeps its caption; with no other
-/// one there, the save clears the title in the file that was read, whichever way its name is spelled.
+/// one there, the save clears the title in the file that was read, whichever way its name is spelled. One folder listing
+/// supplies the exact names for both target selection and provenance checks.
 #[test]
 fn a_sidecar_that_differs_in_letter_case_is_read_when_it_is_the_same_file() {
     let packet = |metadata| lightcraft_meta::write_xmp(&metadata, None);
@@ -2976,7 +2977,9 @@ fn a_sidecar_that_differs_in_letter_case_is_read_when_it_is_the_same_file() {
             std::fs::write(dir.join("photo.xmp"), packet(theirs)).unwrap();
         }
         s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+        let listings = crate::rename::LISTINGS.get();
         s.execute("photo.rate", &json!({"ids": ids, "rating": 4})).unwrap();
+        assert_eq!(crate::rename::LISTINGS.get() - listings, 1, "the save shares one listing for both spellings");
         let saved = std::fs::read_to_string(dir.join(if added { "photo.xmp" } else { "photo.XMP" })).unwrap();
         let saved = lightcraft_meta::parse_xmp(&saved).unwrap().metadata;
         assert_eq!((saved.rating, saved.title, saved.caption.as_deref()), (Some(4), None, added.then_some("First light")));

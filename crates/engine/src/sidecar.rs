@@ -126,12 +126,16 @@ impl SidecarEnding {
 /// difference of.
 pub(crate) fn one_file(a: &Path, b: &Path) -> bool {
     use crate::rename::MoveFs;
+    let listed = |p: &Path| crate::rename::RealFs.listed(p);
+    one_file_with(a, b, |_, _| !(listed(a) && listed(b)))
+}
+
+fn one_file_with(a: &Path, b: &Path, aliases: impl FnOnce(&std::ffi::OsStr, &std::ffi::OsStr) -> bool) -> bool {
     let (Some(name_a), Some(name_b)) = (a.file_name(), b.file_name()) else { return false };
     if name_a == name_b {
         return true;
     }
-    let listed = |p: &Path| crate::rename::RealFs.listed(p);
-    name_a.to_string_lossy().to_lowercase() == name_b.to_string_lossy().to_lowercase() && a.is_file() && b.is_file() && !(listed(a) && listed(b))
+    name_a.to_string_lossy().to_lowercase() == name_b.to_string_lossy().to_lowercase() && a.is_file() && b.is_file() && aliases(name_a, name_b)
 }
 
 /// [`one_file`], going through the folder only when nothing else tells, as it is asked for each photo of an import. Two
@@ -162,8 +166,8 @@ fn one_entry(read: &Path, at: &Path) -> bool {
 }
 
 /// Whether `path` is the sidecar with `ending` beside the file of `p`.
-fn is_sidecar_of(p: &Photo, ending: &SidecarEnding, path: &Path) -> bool {
-    file_path(p).and_then(|original| ending.beside(original)).is_some_and(|at| one_file(&at, path))
+fn is_sidecar_of(p: &Photo, ending: &SidecarEnding, path: &Path, same_file: impl FnOnce(&Path, &Path) -> bool) -> bool {
+    file_path(p).and_then(|original| ending.beside(original)).is_some_and(|at| same_file(&at, path))
 }
 
 /// An existing sidecar for `original`: the preferred naming first, then the other one (also
@@ -1762,8 +1766,8 @@ fn record(profile: &str, read: Option<&SidecarEnding>, before: Option<&SidecarEn
 /// whose two sidecars are both this library's, as it has no place for that (`other_beside`: there is another one,
 /// `other_there`: one that the record doesn't know, as one that only a search saw: it can be another library's). No op when
 /// the record stays as it is.
-fn sidecar_settled(p: &Photo, path: &Path, other_there: bool, other_beside: bool) -> Option<Op> {
-    let other = sidecars_read(p).find(|read| !is_sidecar_of(p, read, path));
+fn sidecar_settled(p: &Photo, path: &Path, other_there: bool, other_beside: bool, read_here: impl Fn(&SidecarEnding) -> bool) -> Option<Op> {
+    let other = sidecars_read(p).find(|read| !read_here(read));
     let saved = file_path(p).and_then(|original| SidecarEnding::of(path, original));
     let profile = if other.is_some() || other_there {
         Some(record(sidecar_read(p).map_or(NONE_READ, |(profile, _)| profile), other.as_ref(), None, saved.as_ref()))
@@ -1776,9 +1780,9 @@ fn sidecar_settled(p: &Photo, path: &Path, other_there: bool, other_beside: bool
 
 /// The op for `p` once its sidecar was saved to `path`, which is not the one that was read ([`sidecar_saved`]). `None`
 /// when the record says so already, or `p` has none.
-fn sidecar_saved_to(p: &Photo, path: &Path) -> Option<Op> {
+fn sidecar_saved_to(p: &Photo, path: &Path, saved_here: bool) -> Option<Op> {
     let (profile, read) = sidecar_read(p)?;
-    if sidecar_saved(p).is_some_and(|saved| is_sidecar_of(p, &saved, path)) {
+    if saved_here {
         return None;
     }
     let saved = SidecarEnding::of(path, file_path(p)?)?;
@@ -2685,16 +2689,49 @@ impl Session {
         // subsequent Undo/Redo writes. Shared stems owned by another photo were excluded above.
         // On a case-insensitive volume `a.xmp` also answers for `a.XMP`: the spelling the folder
         // lists comes first, so the atomic write doesn't rename the packet.
-        use crate::rename::MoveFs;
         let existing: Vec<PathBuf> = candidates.into_iter().filter(|path| path.is_file()).collect();
-        let listed = existing.iter().find(|path| crate::rename::RealFs.listed(path)).cloned();
-        let path = listed.or_else(|| existing.first().cloned()).unwrap_or(preferred);
-        self.validate_sidecar_packets_for_paths(std::slice::from_ref(&path), &crate::rename::RealFs)?;
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
+        let saved_before = sidecar_saved(p);
+        // Use one listing for the save target and all record and search-observation comparisons. A new sidecar only
+        // needs a listing if a check must resolve its spelling after the write.
+        let recorded_paths: Vec<_> = {
+            let found = self.found_sidecars.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let found_endings = found.get(&id).into_iter().flatten().flat_map(|found| found.endings.iter().cloned());
+            sidecars_read(p)
+                .chain(saved_before.clone())
+                .chain(found_endings)
+                .filter_map(|ending| file_path(p).and_then(|original| ending.beside(original)))
+                .collect()
+        };
+        let spellings = std::cell::LazyCell::new(|| {
+            let candidates = existing.iter().chain(existing.is_empty().then_some(&preferred));
+            let mut names: HashSet<_> = candidates.filter_map(|path| path.file_name().map(ToOwned::to_owned)).collect();
+            let folded: HashSet<_> = names.iter().map(|name| name.to_string_lossy().to_lowercase()).collect();
+            // A different spelling that only starts answering after this check cannot be taken for an alias.
+            for path in &recorded_paths {
+                if let Some(name) = path.file_name()
+                    && !names.contains(name)
+                    && folded.contains(&name.to_string_lossy().to_lowercase())
+                    && path.is_file()
+                {
+                    names.insert(name.to_owned());
+                }
+            }
+            crate::rename::listed_names(&preferred, names)
+        });
+        let listed = |name: &std::ffi::OsStr| spellings.as_ref().and_then(|names| names.get(name).copied());
+        let same_file = |a: &Path, b: &Path| one_file_with(a, b, |a, b| listed(a).zip(listed(b)).is_some_and(|(a, b)| !a || !b));
+        let path = existing
+            .iter()
+            .find(|path| path.file_name().and_then(listed).unwrap_or(true))
+            .or_else(|| existing.first())
+            .cloned()
+            .unwrap_or_else(|| preferred.clone());
+        self.validate_sidecar_packets_for_paths(std::slice::from_ref(&path), &crate::rename::RealFs)?;
         let err = |e: std::io::Error| EngineError::Other(format!("{}: {e}", path.display()));
         let (gps_owned, captured_owned) = (self.gps_edited.contains(&id), self.captured_edited.contains(&id));
         let read = sidecar_read(p);
-        let read_here = |ending: &SidecarEnding| is_sidecar_of(p, ending, &path);
+        let read_here = |ending: &SidecarEnding| is_sidecar_of(p, ending, &path, same_file);
         let unnamed = matches!(read, Some((_, None)));
         let found = self.found_sidecars.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let found_here = |found: &FoundSidecar| found.endings.iter().any(read_here);
@@ -2704,7 +2741,8 @@ impl Session {
         drop(found);
         // (where the record doesn't name this one, a search may have seen that it is one that was read or saved)
         let here = seen.as_ref().is_some_and(|found| !found.saved) || sidecars_read(p).any(|ending| read_here(&ending));
-        let saved_here = seen.as_ref().is_some_and(|found| found.saved) || sidecar_saved(p).is_some_and(|saved| read_here(&saved));
+        let recorded_saved_here = saved_before.as_ref().is_some_and(read_here);
+        let saved_here = seen.as_ref().is_some_and(|found| found.saved) || recorded_saved_here;
         // (a save to another sidecar of the photo changes nothing about the one that was read)
         let settled = here || seen.is_some() || (unnamed && !other_found);
         let profile = ProfileAtSave {
@@ -2717,13 +2755,17 @@ impl Session {
         };
         // (without a record, a later save would take the other one for this library's by its settings: right for one that the
         // record says it saved, and a new record has no place to go on saying so)
-        let saved_before = sidecar_saved(p);
-        let known = |other: &Path| one_file(other, &path) || saved_before.as_ref().is_some_and(|saved| is_sidecar_of(p, saved, other));
-        let other_there = other_found || (read.is_some() && existing.iter().any(|other| !known(other)));
+        let mut others = existing.iter().filter(|other| !same_file(other, &path)).peekable();
         // (a photo without a record gets one when this is its only sidecar. With two there, both can be from before the record)
-        let other_beside = existing.iter().any(|other| !one_file(other, &path));
+        let other_beside = others.peek().is_some();
+        let was_saved = |other: &Path| saved_before.as_ref().is_some_and(|saved| is_sidecar_of(p, saved, other, same_file));
+        let other_there = other_found || (read.is_some() && others.any(|other| !was_saved(other)));
         // our develop settings then stand beside the reference: from there on they say which profile it stood beside
-        let record = if settled || read.is_none() { sidecar_settled(p, &path, other_there, other_beside) } else { sidecar_saved_to(p, &path) };
+        let record = if settled || read.is_none() {
+            sidecar_settled(p, &path, other_there, other_beside, read_here)
+        } else {
+            sidecar_saved_to(p, &path, recorded_saved_here)
+        };
         let (data, merged, backup) =
             sidecar_contents(&path, self.sidecar_packet_of(p), &(self.clock)(), gps_owned, captured_owned, &profile).map_err(err)?;
         write_atomic(&path, data.as_bytes()).map_err(err)?;
@@ -2733,7 +2775,7 @@ impl Session {
         {
             log::warn!("{}: the save is not recorded: {e}", path.display());
         } else {
-            self.forget_found_sidecar(id, &path);
+            self.forget_found_sidecar(id, &path, same_file);
         }
         Ok(SidecarSaved { path, merged, backup })
     }
@@ -2743,7 +2785,7 @@ impl Session {
     pub(crate) fn commit_sidecar_reads(&mut self, label: &str, ops: Vec<Op>, reads: &[(PhotoId, PathBuf)]) -> Result<()> {
         self.commit_keeping_wb(label, Op::Batch { ops })?;
         for (id, from) in reads {
-            self.forget_found_sidecar(*id, from);
+            self.forget_found_sidecar(*id, from, one_file);
         }
         Ok(())
     }
@@ -2796,11 +2838,11 @@ impl Session {
 
     /// The sidecar `path` of photo `id` was read or saved: how a search saw it says nothing any more. How it saw the photo's
     /// other sidecar still does.
-    fn forget_found_sidecar(&self, id: PhotoId, path: &Path) {
+    fn forget_found_sidecar(&self, id: PhotoId, path: &Path, same_file: impl Fn(&Path, &Path) -> bool) {
         let Some(p) = self.catalog.photo(id) else { return };
         let mut found = self.found_sidecars.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(of_photo) = found.get_mut(&id) else { return };
-        of_photo.retain(|found| !found.endings.iter().any(|ending| is_sidecar_of(p, ending, path)));
+        of_photo.retain(|found| !found.endings.iter().any(|ending| is_sidecar_of(p, ending, path, &same_file)));
         if of_photo.is_empty() {
             found.remove(&id);
         }
