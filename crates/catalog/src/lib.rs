@@ -1284,9 +1284,12 @@ impl Catalog {
             Op::SetLensChecked { .. } | Op::SetDngOrigin { .. } | Op::SetSidecarReadProfile { .. } | Op::SetHistoryExports { .. } => {
                 self.changes.now = Aspects::NONE
             }
-            Op::SetImportedHotPixels { .. } | Op::SetDevelop { .. } | Op::SetVersions { .. } | Op::SetHistory { .. } | Op::PushHistory { .. } | Op::SetHistoryCursor { .. } => {
-                self.changes.now = Aspects::DEVELOP
-            }
+            Op::SetImportedHotPixels { .. }
+            | Op::SetDevelop { .. }
+            | Op::SetVersions { .. }
+            | Op::SetHistory { .. }
+            | Op::PushHistory { .. }
+            | Op::SetHistoryCursor { .. } => self.changes.now = Aspects::DEVELOP,
             // (its ops say for themselves, one by one)
             Op::Batch { .. } => {}
             Op::AddAlbum { .. }
