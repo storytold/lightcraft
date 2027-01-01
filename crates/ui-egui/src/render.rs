@@ -1403,14 +1403,11 @@ impl Renderer {
         // (an offload keeps its own per-view stage caches; the flag tells it to)
         let job = if slot.is_view() || slot == Slot::CurveHistogram { job.with_stages(self.stages.entry(slot).or_default().clone()) } else { job };
         if self.offload.is_some() {
-            self.seq += 1;
-            let waiting = self.queue.len();
-            self.queue.retain(|q| q.slot != slot);
-            self.settle_superseded(superseded, self.queue.len() != waiting);
-            if self.queue.len() != waiting {
+            let replaced = self.enqueue(slot, job, priority);
+            self.settle_superseded(superseded, replaced);
+            if replaced {
                 self.preview_ask_never_runs(slot, displaced);
             }
-            self.queue.push(Queued { slot, priority, seq: self.seq, job });
             self.dispatch(); // an idle worker starts now rather than next frame
             return;
         }
@@ -1757,6 +1754,13 @@ impl Renderer {
             return;
         }
         self.prefetched.insert(slot, (job.key, job.photo));
+        // (an offload doesn't look for a kept view: it would render the photo again, only smaller)
+        if self.offload.is_some() && job.has_cached_view() {
+            if self.drop_queued(slot) {
+                self.ahead_cost.remove(&slot);
+            }
+            return;
+        }
         self.note_request(slot, job.key, priority, "prefetch requested", || render_subject(slot, job.photo, Some(&job.origin)));
         let superseded = self.supersede_ahead(slot);
         self.pending.insert(slot, (job.key, priority));
@@ -1765,6 +1769,12 @@ impl Renderer {
             slot,
             Requested { look: Some((geometry_look(&job.settings), job.request.apply_crop)), id: job.request_id, source: Some(job.origin.clone()) },
         );
+        if self.offload.is_some() {
+            let replaced = self.enqueue(slot, job, priority);
+            self.settle_superseded(superseded, replaced);
+            self.dispatch();
+            return;
+        }
         let key = job.key;
         let replaced = self.pool.submit(
             slot,
@@ -2067,11 +2077,28 @@ impl Renderer {
         self.pool.queued() + self.queue.len()
     }
 
+    /// Queue `job` for the offload. Returns whether it took the place of one still queued for `slot`.
+    fn enqueue(&mut self, slot: Slot, job: RenderJob, priority: u32) -> bool {
+        self.seq += 1;
+        let waiting = self.queue.len();
+        self.queue.retain(|q| q.slot != slot);
+        let replaced = self.queue.len() != waiting;
+        self.queue.push(Queued { slot, priority, seq: self.seq, job });
+        replaced
+    }
+
     /// Hand queued jobs to the offload (best first) while it has room.
     fn dispatch(&mut self) {
         let Some(off) = self.offload.as_mut() else { return };
         while let Some(i) = self.queue.iter().enumerate().max_by_key(|(_, q)| (q.priority, q.seq)).map(|(i, _)| i) {
             let q = self.queue.swap_remove(i);
+            // a view kept while it waited (by the photo's twin, say) makes its render needless
+            if matches!(q.slot, Slot::Prefetch(_)) && q.job.has_cached_view() {
+                self.pending.remove(&q.slot);
+                self.requests.remove(&q.slot);
+                self.ahead_cost.remove(&q.slot);
+                continue;
+            }
             let identity = (q.job.request_id, ((geometry_look(&q.job.settings), q.job.request.apply_crop), PhotoSampling::new(&q.job)));
             if let Some(job) = off.try_start(q.slot, q.job) {
                 self.queue.push(Queued { job, ..q });
