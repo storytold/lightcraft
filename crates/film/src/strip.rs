@@ -1197,6 +1197,7 @@ mod tests {
         len: f32,
         gap: f32,
         holes: bool,
+        rounded_holes: bool,
         /// Centre line of the strip (row) and the start of the frame in pixels.
         centre: f32,
         start: f32,
@@ -1229,6 +1230,7 @@ mod tests {
                 len,
                 gap: 2.0,
                 holes: true,
+                rounded_holes: false,
                 centre: 165.0,
                 start: 130.0,
                 fade: [0.0; 4],
@@ -1280,13 +1282,16 @@ mod tests {
                     if t.abs() <= self.film * k / 2.0 && !ended {
                         px = BASE;
                         let from_edge = self.film * k / 2.0 - t.abs();
-                        if self.holes
-                            && from_edge > 2.0 * k
-                            && from_edge < 4.0 * k
-                            && ((u - 3.0).rem_euclid(4.75 * k)) > 0.975 * k
-                            && ((u - 3.0).rem_euclid(4.75 * k)) < 3.775 * k
-                        {
-                            px = HOLE;
+                        if self.holes && from_edge > 2.0 * k && from_edge < 4.0 * k {
+                            let along = (u - 3.0).rem_euclid(4.75 * k);
+                            let in_hole = if self.rounded_holes {
+                                ((along / k - 2.375) / 1.4).powi(2) + (from_edge / k - 3.0).powi(2) < 1.0
+                            } else {
+                                along > 0.975 * k && along < 3.775 * k
+                            };
+                            if in_hole {
+                                px = HOLE;
+                            }
                         }
                         if self.print
                             && ((from_edge > 0.5 * k && from_edge < 1.7 * k && (u.rem_euclid(12.0 * k)) < 6.0 * k)
@@ -1346,6 +1351,21 @@ mod tests {
     }
 
     #[test]
+    fn a_tilted_35mm_scan_with_both_film_edges_cut_is_straightened() {
+        // Rounded holes show a pitch even when their inner ends give no straight line to fit.
+        let s = Strip { angle: 3.0, k: 10.5, start: 50.0, centre: 160.0, rounded_holes: true, ..Strip::mm35(36.0) };
+        let scan = s.render();
+        let vertical: Vec<_> = (0..s.w * s.h).map(|i| scan[(i % s.h) * s.w + i / s.h]).collect();
+        for method in [Method::Holder, Method::Auto] {
+            for (pixels, w, h, angle) in [(&scan, s.w, s.h, s.angle), (&vertical, s.h, s.w, -s.angle)] {
+                let found = find_frame(pixels, w, h, None, 0.0, None, method).expect("a frame");
+                assert!((found.angle - angle).abs() < 0.4, "{method:?}: {found:?}");
+                assert_eq!(found.format, Some(Format::Mm35));
+            }
+        }
+    }
+
+    #[test]
     fn a_scan_with_the_strip_running_down_the_scan_is_found() {
         let s = Strip { angle: 3.0, ..Strip::mm35(36.0) };
         // the generator draws along the rows: transpose the scan to run the strip along the columns
@@ -1385,6 +1405,14 @@ mod tests {
     }
 
     #[test]
+    fn bare_film_past_the_last_frame_is_left_out() {
+        let s = Strip { start: 40.0, gap: 36.0, ..Strip::mm35(36.0) };
+        finds(&s, Format::Mm35, "bare end of a 35 mm roll");
+        let s = Strip { start: 40.0, gap: 65.0, ..Strip::mm120(56.0) };
+        finds(&s, Format::F66, "bare end of a 120 roll");
+    }
+
+    #[test]
     fn a_blank_frame_between_exposed_ones_is_declined_not_placed_from_its_neighbors() {
         // the frame nearest the center of the scan has no picture; the frames on both sides do
         let exposed = Strip { k: 4.0, start: 168.0, angle: 1.0, ..Strip::mm35(36.0) };
@@ -1417,6 +1445,17 @@ mod tests {
             let blank = Strip { blank: true, ..exposed };
             for method in [Method::Holder, Method::Auto] {
                 assert_eq!(find(&blank, method, None), Err(NoFrame::Blank), "{len} {method:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_blank_120_frame_between_narrow_slivers_is_declined() {
+        // With the blank frame off centre, one neighbour shows farther into the window.
+        for (w, start) in [(270, 28.6), (306, 23.6)] {
+            let blank = Strip { w, start, blank: true, ..Strip::mm120(56.0) };
+            for method in [Method::Holder, Method::Auto] {
+                assert_eq!(find(&blank, method, None), Err(NoFrame::Blank), "{w} {method:?}");
             }
         }
     }

@@ -178,19 +178,25 @@ function of the scan's pixels (film is a layer 1 crate) with two detectors, chos
   brightest flat band just inside them (bare light beside the film, along one side only, is passed over). Each side then gets several candidates for the picture's edge: straight
   density steps, the place where the film leaves the base, the window's own edge, and a place just inside a row of
   sprocket holes. The four edges are chosen together: a candidate loses when the film just outside it is not bare, or
-  when bare film is left just inside it, and the shapes of the film formats are preferred. When no side of the holder shows, the rows of holes give the turn.
+  when bare film is left just inside it, and the shapes of the film formats are preferred. If the chosen edge is the
+  window's own edge with mostly bare film just inside, the border reader leaves the scan to the strip reader. When the
+  holder gives no turn, the border reader tries to measure it from the holes.
   A slide, whose border is as dark as the holder, is turned by its rows of holes and placed between them (a dense colour
   negative exposed over its holes is as dark there, but still has the colour of its orange mask, and is read as a
   negative, as is one whose picked film base is far brighter than the film there): its length is what the picture shows
-  when that is a frame's (36, 18 or 65 mm; 18 mm only when both ends are sharp), dark parts of the scene included, and
-  the frame nearest the middle when dark film parts several. When the picture fades out short of it, the stated or 36 mm
-  length runs from the one sharp end, else sits about the middle of the holes. A line with bare light beside the
-  picture's band is past the film's end and not picture. Film exposed over its holes along nearly its whole length is
-  cropped to the film window, with no `format` unless one is stated. Where rows of holes show, their pitch gives
-  millimetres: a frame whose length along them is not that of the stated format is declined. The border reader leaves
+  when that is a frame's (36, 18 or 65 mm, with sharp ends required to infer 18 mm), dark parts of the scene included, and
+  the frame nearest the middle when dark film parts several. With `auto` or `half`, a complete half frame with sharp ends
+  is preferred over a clipped neighbour across a narrow frame gap. When the picture fades out short of a frame, the
+  stated or 36 mm length runs from the one sharp end, else sits about the middle of the holes. The placed slide must
+  contain some picture inside its rim. Bare light both beside and inside the picture band marks the end of the film.
+  Film exposed over its holes along nearly its whole length is cropped to the film window, with no `format` unless one
+  is stated. Where rows of holes show, their pitch gives millimetres: a frame whose length along them is not that of the
+  stated format is declined. The border reader leaves
   the scan to the strip reader when two frames of a negative show with a gap between them, when the frame is blank
   (nothing but slivers of its neighbours) or does not have the shape of the format asked for, or when the evidence is
-  weak. The strip reader also decides when it reads 35 mm film from holes that the border reader did not see.
+  weak. An accepted strip reading also takes precedence when the border reader sees holes but cannot establish the turn,
+  or when the strip reader alone sees 35 mm holes. If the border reader sees no holes and the strip reader places a blank
+  centre frame, the holder method declines it.
   The confidence starts at 0.55. It rates how clear the edges are and is no guarantee: some wrong crops score over 0.9.
   `format` is left out when the border does not show it, which is usual for 120 film.
   The strip reader ([`crates/film/src/strip.rs`](../crates/film/src/strip.rs)) reads the film's geometry. It reduces the scan to about 480 cells on the long side and tries

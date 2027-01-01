@@ -3,8 +3,9 @@
 //!
 //! There are two detectors ([`Method`]). The holder detector reads the border around the picture
 //! as a camera scan shows it (holder, rebate, sprocket holes: the `border` module) and, when that
-//! finds nothing to go on, the film's geometry from a whole strip (the `strip` module). Both decline
-//! when unsure. The picture detector, described next, reads the picture against the film base.
+//! finds nothing to go on or needs a turn from the holes, the film's geometry from a whole strip
+//! (the `strip` module). Both decline when unsure. The picture detector, described next, reads the
+//! picture against the film base.
 //! [`find_frame`] runs either, or the holder detector first. Only the holder detector reports a
 //! format (none when the scan does not show it) and a confidence.
 //!
@@ -700,17 +701,17 @@ fn by_picture(pixels: &[[f32; 3]], w: usize, h: usize, base: Option<[f32; 3]>, m
     Ok(FilmFrame { angle: found.angle, rect, method: Method::Picture, format: None, confidence: None })
 }
 
-/// The holder detector: the border around the picture (the `border` module), else the film's
-/// geometry (the `strip` module).
+/// The holder detector reads the border around the picture and consults the strip unless the
+/// border shows both sprocket holes and a turn.
 fn by_holder(pixels: &[[f32; 3]], w: usize, h: usize, base: Option<[f32; 3]>, margin: f32, format: Option<Format>) -> Result<FilmFrame, NoFrame> {
     let given = base.filter(|b| b.iter().all(|v| v.is_finite() && *v > 0.0));
     let cells = reduce(pixels, w, h, strip::GRID);
-    let border = border::locate(pixels, w, h, given, format);
+    let border = border::locate(pixels, w, h, given, format).transpose()?;
     let by_border = |f: border::Found| {
         let rect = inset(f.angle, f.rect, margin, (cells.w, cells.h), 0.04)?;
         Ok(FilmFrame { angle: f.angle, rect, method: Method::Holder, format: f.format, confidence: Some(f.confidence) })
     };
-    if let Some(f) = border.filter(|f| f.holes) {
+    if let Some(f) = border.filter(|f| f.holes && f.has_turn) {
         return by_border(f);
     }
     let base = given.unwrap_or_else(|| estimate_base(&cells, &texture(&cells)));
@@ -720,11 +721,13 @@ fn by_holder(pixels: &[[f32; 3]], w: usize, h: usize, base: Option<[f32; 3]>, ma
         strip::Outcome::Declined(NoFrame::NoImage)
     };
     match (strip, border) {
-        // the border was read without seeing holes: a strip read as 35 mm film has them, and they place its frame
-        (strip::Outcome::Found(f), b) if b.is_none() || !f.format.is_120() => {
+        // An accepted strip can supply a missing turn. A strip read as 35 mm also has holes that
+        // can place its frame when the border reader did not see them.
+        (strip::Outcome::Found(f), b) if b.is_none_or(|b| b.holes) || !f.format.is_120() => {
             let rect = inset(f.angle, f.rect, margin, (cells.w, cells.h), 0.04)?;
             Ok(FilmFrame { angle: f.angle, rect, method: Method::Holder, format: Some(f.format), confidence: Some(f.confidence) })
         }
+        (strip::Outcome::Declined(NoFrame::Blank), Some(f)) if !f.holes => Err(NoFrame::Blank),
         (_, Some(f)) => by_border(f),
         (strip::Outcome::Declined(e), None) => Err(e),
         (_, None) => Err(NoFrame::NoStructure),

@@ -9,13 +9,14 @@
 //!    steps, the place the film leaves the base, the window's edge itself and the inner edge of a
 //!    hole row.
 //! 4. The four edges are chosen together. A candidate with anything but rebate outside it loses,
-//!    as does one that leaves rebate inside, and common frame shapes are preferred.
+//!    as does one that leaves rebate inside, and common frame shapes are preferred. A window edge
+//!    with strong evidence of rebate inside it leaves the scan to the strip reader.
 //!
-//! Slides have no bright rebate and are placed from their holes (which also give their turn); film
-//! exposed over its holes along its length is its whole window. A scan showing two frames of a
-//! negative with bare film between them is declined: the `strip` module reads their spacing.
+//! Slides have no bright rebate. Their holes give the turn and place the frame, which must hold
+//! some picture inside its rim. Film exposed over its holes along its length is its whole window.
+//! When two negative frames show with bare film between them, the `strip` module reads their spacing.
 
-use crate::frame::{Cells, Format, largest_group, quantile, reduce};
+use crate::frame::{Cells, Format, NoFrame, largest_group, quantile, reduce};
 use crate::strip::{BAND_35, BAND_120, MIN_CONFIDENCE};
 
 /// Cells on the long side of the grid.
@@ -48,6 +49,8 @@ pub(crate) struct Found {
     pub confidence: f32,
     /// A row of sprocket holes was seen.
     pub holes: bool,
+    /// A holder side or a row of holes established the turn.
+    pub has_turn: bool,
 }
 
 const LEFT: usize = 0;
@@ -609,6 +612,7 @@ fn over_holes(img: &Img, dens: &[f32], win: Window, holder: [bool; 4], rows: &[O
 struct Slide {
     rect: [usize; 4],
     rows: Vec<Option<Holes>>,
+    has_picture: bool,
 }
 
 /// The rows of holes of a slide, read over the whole scan: the rebate can separate them from the
@@ -683,9 +687,8 @@ fn slide(
     let (lo, hi) = ((mid - half) as usize, (mid + half) as usize);
     // along the strip: the runs of lines across it with light in them, dark under 1 mm bridged
     let level = (1.5 * dark).max(0.01 * light);
-    let column = |u: usize| -> Vec<f32> {
-        (lo..hi).filter_map(|c| img.luma.get(if flat { c * img.w + u } else { u * img.w + c }).copied()).filter(|l| l.is_finite()).collect()
-    };
+    let luma_at = |u: usize, v: usize| img.luma.get(if flat { v * img.w + u } else { u * img.w + v }).copied();
+    let column = |u: usize| -> Vec<f32> { (lo..hi).filter_map(|v| luma_at(u, v)).filter(|l| l.is_finite()).collect() };
     // bare light both beside the picture's band and in it: past the film's end (a white picture has
     // dark film beside it; an end that cuts only the film beside the picture leaves the picture whole)
     let past = |u: usize| {
@@ -721,12 +724,6 @@ fn slide(
         .filter_map(|parts| Some((parts.first()?.0, parts.last()?.1)))
         .filter(|&r| fits(r, hint.unwrap_or(Format::Mm35)))
         .min_by_key(from_centre);
-    let several = joined.is_none() && runs.len() > 1 && (long || runs.iter().filter(|&&r| a_frame(r)).count() > 1);
-    if let Some(run) = joined {
-        (start, end) = run;
-    } else if several {
-        (start, end) = runs.iter().copied().min_by_key(from_centre)?;
-    }
     // an end where the light changes at once, as at a picture's edge; not one that fades away
     let sharp = |u: usize| {
         let d = (mm / 2.0).max(1.0) as usize;
@@ -736,6 +733,34 @@ fn slide(
             before.max(after) > 3.0 * before.min(after)
         }
     };
+    // A narrow frame gap can separate a complete half frame from a clipped neighbour.
+    let mut frames = runs.iter().copied().filter(|&r| a_frame(r));
+    let complete_half = match (hint, frames.next(), frames.next()) {
+        (None | Some(Format::Half), Some(half), None) if fits(half, Format::Half) && sharp(half.0) && sharp(half.1) => {
+            let separated = runs.iter().copied().zip(runs.iter().copied().skip(1)).any(|(left, right)| {
+                let neighbour = if left == half {
+                    right
+                } else if right == half {
+                    left
+                } else {
+                    return false;
+                };
+                if neighbour.1 - neighbour.0 >= half.1 - half.0 || (right.0 - left.1) as f32 > 2.5 * mm {
+                    return false;
+                }
+                let gap = column((left.1 + right.0) / 2);
+                !gap.is_empty() && quantile(&gap, 0.75) <= level && sharp(left.1) && sharp(right.0)
+            });
+            separated.then_some(half)
+        }
+        _ => None,
+    };
+    let several = joined.is_none() && runs.len() > 1 && (complete_half.is_some() || long || runs.iter().filter(|&&r| a_frame(r)).count() > 1);
+    if let Some(run) = joined {
+        (start, end) = run;
+    } else if several {
+        (start, end) = complete_half.or_else(|| runs.iter().copied().min_by_key(from_centre))?;
+    }
     // (a picture that fades away at both ends can look like half a frame)
     let kept = a_frame((start, end)) && (hint == Some(Format::Half) || !fits((start, end), Format::Half) || (sharp(start) && sharp(end)));
     // a picture that fades to black: the frame's own length about the middle of the holes in view
@@ -761,7 +786,13 @@ fn slide(
         start = from as usize;
         end = (from + length).min(b as f32) as usize;
     }
-    Some(Some(Slide { rect: if flat { [start, lo, end, hi] } else { [lo, start, hi, end] }, rows }))
+    let rect = if flat { [start, lo, end, hi] } else { [lo, start, hi, end] };
+    // Require some light inside the placed frame, leaving the rim to adjacent frames.
+    let window = Window(rect);
+    let (across, along) = if flat { (LEFT, TOP) } else { (TOP, LEFT) };
+    let has_picture =
+        window.lines(along, 0.12).filter(|&u| lit(u)).any(|u| window.lines(across, 0.12).any(|v| luma_at(u, v).is_some_and(|l| l > level)));
+    Some(Some(Slide { rect, rows, has_picture }))
 }
 
 // ---- more than one frame -----------------------------------------------------------------------
@@ -845,6 +876,10 @@ fn read(img: &Img, mask: &[bool], light: f32, given_base: Option<[f32; 3]>, hint
     }
     let sides: Vec<Vec<Edge>> = (0..4).map(|s| edges(&dens, w, win, s, rows.get(s).copied().flatten())).collect();
     let (best, miss) = choose(win, &sides, hint)?;
+    // A window edge with mostly rebate inside it can hide a picture edge beyond the search.
+    if best.iter().any(|e| e.t == 0 && !e.seen && e.score < -0.5) {
+        return None;
+    }
     let [x0, y0, x1, y1] = win.0;
     let [l, t, r, b] = best.map(|e| e.t);
     let rect = [x0 + l, y0 + t, x1.saturating_sub(r), y1.saturating_sub(b)];
@@ -870,8 +905,9 @@ fn read(img: &Img, mask: &[bool], light: f32, given_base: Option<[f32; 3]>, hint
 }
 
 /// Reads the frame of a `w x h` scan from its border. `given_base` is the film base when known and
-/// `hint` the format when stated. `None` when the scan does not show enough to go on.
-pub(crate) fn locate(pixels: &[[f32; 3]], w: usize, h: usize, given_base: Option<[f32; 3]>, hint: Option<Format>) -> Option<Found> {
+/// `hint` the format when stated. Returns a blank verdict when a slide can be placed but its
+/// centre has no picture, and `None` when the scan does not show enough to go on.
+pub(crate) fn locate(pixels: &[[f32; 3]], w: usize, h: usize, given_base: Option<[f32; 3]>, hint: Option<Format>) -> Option<Result<Found, NoFrame>> {
     let cells = reduce(pixels, w, h, GRID);
     let (w, h) = (cells.w, cells.h);
     let light = quantile(&cells.luma, 0.99);
@@ -883,17 +919,21 @@ pub(crate) fn locate(pixels: &[[f32; 3]], w: usize, h: usize, given_base: Option
     let (whole, rows) = slide_rows(&flat, light);
     // (only a pair of rows can be a slide's)
     let pair = [(TOP, BOTTOM), (LEFT, RIGHT)].iter().any(|&(a, b)| [a, b].iter().all(|&s| rows.get(s).is_some_and(Option::is_some)));
-    let turn = pair.then(|| hole_turn(&flat, whole, &rows, 0.4 * light)).flatten().filter(|t| t.abs() > 0.1);
-    let turned = turn.map(|t| (t, Img::turned(&cells, t)));
+    let turn = pair.then(|| hole_turn(&flat, whole, &rows, 0.4 * light)).flatten();
+    let turned = turn.filter(|t| t.abs() > 0.1).map(|t| (t, Img::turned(&cells, t)));
     let found = turned
         .as_ref()
         .and_then(|(t, img)| Some((*t, slide(img, light, given_base, hint, slide_rows(img, light))?)))
         .or_else(|| Some((0.0, slide(&flat, light, given_base, hint, (whole, rows))?)));
     // (the holder is darker still than the dense picture of such a negative)
     let floor = if matches!(found, Some((_, None))) { FILM / 8.0 } else { FILM };
-    if let Some((angle, Some(Slide { rect, rows }))) = found {
-        // (a slide that does not fit is declined here: it has no rebate to be read as a negative)
-        return finish(angle, Reading { rect, rows, confidence: 0.5, lean: 0.0, over_holes: false }, (w, h), hint);
+    if let Some((angle, Some(Slide { rect, rows, has_picture }))) = found {
+        // A blank slide or one that does not fit has no rebate to be read as a negative.
+        if !has_picture {
+            return Some(Err(NoFrame::Blank));
+        }
+        let has_turn = angle != 0.0 || turn.is_some_and(|t| t.abs() <= 0.1);
+        return finish(angle, has_turn, Reading { rect, rows, confidence: 0.5, lean: 0.0, over_holes: false }, (w, h), hint).map(Ok);
     }
     let lit = |luma: &[f32]| largest_group(&luma.iter().map(|&l| l > floor * light).collect::<Vec<_>>(), w, h);
     let mask = lit(&cells.luma);
@@ -907,7 +947,8 @@ pub(crate) fn locate(pixels: &[[f32; 3]], w: usize, h: usize, given_base: Option
         let rows: Vec<Option<Holes>> = (0..4).map(|s| holes(&flat, win, s, bright_from)).collect();
         hole_turn(&flat, win, &rows, bright_from)
     };
-    let mut angle = window_angle(&mask, w, h, win, holder).or_else(from_holes).unwrap_or(0.0);
+    let turn = window_angle(&mask, w, h, win, holder).or_else(from_holes);
+    let mut angle = turn.unwrap_or(0.0);
     let at = |angle: f32| {
         let img = Img::turned(&cells, angle);
         let mask = lit(&img.luma);
@@ -921,10 +962,10 @@ pub(crate) fn locate(pixels: &[[f32; 3]], w: usize, h: usize, given_base: Option
             (angle, reading) = (turned, again);
         }
     }
-    finish(angle, reading, (w, h), hint)
+    finish(angle, turn.is_some(), reading, (w, h), hint).map(Ok)
 }
 
-fn finish(angle: f32, reading: Reading, (w, h): (usize, usize), hint: Option<Format>) -> Option<Found> {
+fn finish(angle: f32, has_turn: bool, reading: Reading, (w, h): (usize, usize), hint: Option<Format>) -> Option<Found> {
     let Reading { rect: [x0, y0, x1, y1], rows, confidence, over_holes, .. } = reading;
     let (width, height) = (x1.saturating_sub(x0) as f32, y1.saturating_sub(y0) as f32);
     if let Some(hint) = hint {
@@ -941,7 +982,7 @@ fn finish(angle: f32, reading: Reading, (w, h): (usize, usize), hint: Option<For
     let (wf, hf) = (w as f32, h as f32);
     let rect = [x0 as f32 / wf, y0 as f32 / hf, x1 as f32 / wf, y1 as f32 / hf];
     let confidence = MIN_CONFIDENCE + (confidence - ACCEPT).max(0.0) / (1.0 - ACCEPT) * (1.0 - MIN_CONFIDENCE);
-    Some(Found { angle, rect, format: hint.or(format), confidence, holes: rows.iter().any(Option::is_some) })
+    Some(Found { angle, rect, format: hint.or(format), confidence, holes: rows.iter().any(Option::is_some), has_turn })
 }
 
 /// The 35 mm format a frame beside rows of holes has. Without holes the shape alone does not tell
@@ -979,8 +1020,12 @@ fn has_picture(img: &Img, dens: &[f32], [x0, y0, x1, y1]: [usize; 4]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::locate;
-    use crate::frame::Format;
+    use super::{Found, NoFrame};
+    use crate::frame::{Format, Method, find_frame};
+
+    fn locate(scan: &[[f32; 3]], w: usize, h: usize, base: Option<[f32; 3]>, hint: Option<Format>) -> Option<Found> {
+        super::locate(scan, w, h, base, hint).and_then(Result::ok)
+    }
 
     const W: usize = 600;
     const H: usize = 400;
@@ -1150,6 +1195,25 @@ mod tests {
         assert_finds(&render(|x, u, v| slide_sample(x, u, v, &[half])), half);
         let two = [[0.14, 0.24, 0.40, 0.76], [0.44, 0.24, 0.70, 0.76]];
         assert_finds(&render(|x, u, v| slide_sample(x, u, v, &two)), two[1]);
+        for clipped in [[[0.05, 0.24, 0.28, 0.76], [0.31, 0.24, 0.57, 0.76]], [[0.42, 0.24, 0.65, 0.76], [0.68, 0.24, 0.94, 0.76]]] {
+            let scan = render(|x, u, v| slide_sample(x, u, v, &clipped));
+            for method in [Method::Holder, Method::Auto] {
+                let found = find_frame(&scan, W, H, None, 0.0, None, method).expect("a frame");
+                assert_eq!(found.format, Some(Format::Half), "{method:?}: {found:?}");
+                assert!((0..4).all(|i| (found.rect[i] - clipped[1][i]).abs() < 0.02), "{method:?}: {found:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_blank_slide_with_a_sliver_of_its_neighbour_is_declined() {
+        for end in [0.14, 0.21] {
+            let scan = render(|x, u, v| slide_sample(x, u, v, &[[0.06, 0.24, end, 0.76]]));
+            assert!(matches!(super::locate(&scan, W, H, None, None), Some(Err(NoFrame::Blank))));
+            for method in [Method::Holder, Method::Auto] {
+                assert_eq!(find_frame(&scan, W, H, None, 0.0, None, method), Err(NoFrame::Blank), "{end} {method:?}");
+            }
+        }
     }
 
     /// A 36 x 24 mm slide at `frame` whose light falls off to black from `peak` towards the sides
