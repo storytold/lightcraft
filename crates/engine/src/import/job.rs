@@ -1603,7 +1603,7 @@ impl ImportJob {
         crate::memory::release();
         self.listed.list(&folders, &self.folder_done, cancel);
         let (stems, found) = self.batch_sidecars(&todo, &probed, cancel);
-        let mut found = found.into_iter();
+        let mut found = found;
         // Files are planned one by one, in order (duplicates, sidecars, names, folders); their
         // copies or moves — the slow part, reading and writing every byte and verifying it — are
         // collected and run on several threads (issue #367), then their outcomes take their places.
@@ -1623,7 +1623,7 @@ impl ImportJob {
                 }
             };
             // (this file's place in the lookups above: files that failed to probe have none)
-            let found_sidecar = found.next().flatten();
+            let found_sidecar = self.next_sidecar(&mut found, cancel);
             if let Some(item) = self.changed_deleted_path(&path, &info) {
                 self.done.fetch_add(1, Relaxed);
                 plan.slots.push(Slot::Item(item));
@@ -2088,7 +2088,7 @@ impl ImportJob {
         files: &[String],
         probed: &[Result<ProbeInfo, String>],
         cancel: &std::sync::atomic::AtomicBool,
-    ) -> (crate::sidecar::ImportStems, Vec<Option<String>>) {
+    ) -> (crate::sidecar::ImportStems, SidecarQueue) {
         // Who owns the shared stem sidecar (`IMG_0001.xmp`) among the library's files and the ones
         // arriving with this import: a JPEG or a TIFF arriving beside its raw reads its own sidecar
         // and never the raw's packet (issue #1905), in this batch or a later one.
@@ -2112,19 +2112,32 @@ impl ImportJob {
         // (a file that failed to probe has no sidecar to look for)
         self.sidecar_done.fetch_add(files.len().saturating_sub(asked.len()), std::sync::atomic::Ordering::Relaxed);
         let found = self.sidecars(&asked, &known, &stems, cancel);
-        // (read here, several at once, not as each file is planned: on a network share each read is a few round
-        // trips, which the files of a folder full of sidecars waited for one after another)
-        let wanted: Vec<(usize, &Path)> = found.iter().enumerate().filter_map(|(i, f)| Some((i, f.as_deref()?))).collect();
-        let read_one = |(_, f): &(usize, &Path)| {
-            #[cfg(test)]
-            self.listed.readers.lock().unwrap_or_else(|e| e.into_inner()).insert(std::thread::current().id());
-            crate::sidecar::read_import_sidecar(f)
-        };
-        let mut read = vec![None; found.len()];
-        for ((i, _), text) in wanted.iter().zip(super::files::at_once(&wanted, cancel, read_one)) {
-            read[*i] = text.flatten();
+        (stems, SidecarQueue { paths: found, at: 0, ready: std::collections::VecDeque::new() })
+    }
+
+    /// The text of the next sidecar in `queue`'s order. The texts are read a window at a time,
+    /// several at once, not as each file is planned (on a network share each read is a few round
+    /// trips, which the files of a folder full of sidecars waited for one after another), and a
+    /// window is planned before the next is read: a sidecar may be large, and a batch of them
+    /// must not be held whole.
+    fn next_sidecar(&self, queue: &mut SidecarQueue, cancel: &std::sync::atomic::AtomicBool) -> Option<String> {
+        if queue.ready.is_empty() {
+            let end = (queue.at + SIDECAR_WINDOW).min(queue.paths.len());
+            let window = &queue.paths[queue.at..end];
+            let wanted: Vec<(usize, &Path)> = window.iter().enumerate().filter_map(|(i, f)| Some((i, f.as_deref()?))).collect();
+            let read_one = |(_, f): &(usize, &Path)| {
+                #[cfg(test)]
+                self.listed.readers.lock().unwrap_or_else(|e| e.into_inner()).insert(std::thread::current().id());
+                crate::sidecar::read_import_sidecar(f)
+            };
+            let mut read = vec![None; window.len()];
+            for ((i, _), text) in wanted.iter().zip(super::files::at_once(&wanted, cancel, read_one)) {
+                read[*i] = text.flatten();
+            }
+            queue.ready.extend(read);
+            queue.at = end;
         }
-        (stems, read)
+        queue.ready.pop_front().flatten()
     }
 
     /// Compare a new file only with small groups of unhashed originals of the same size.
@@ -2170,6 +2183,18 @@ impl ImportJob {
             None
         }
     }
+}
+
+/// Sidecars read ahead of the planning of their files: a few times the files asked at once, so
+/// the reads of a window still overlap.
+pub(super) const SIDECAR_WINDOW: usize = 64;
+
+/// The sidecars found for a batch, in the order of the files that were probed, whose text is read
+/// a window at a time by [`ImportJob::next_sidecar`].
+struct SidecarQueue {
+    paths: Vec<Option<PathBuf>>,
+    at: usize,
+    ready: std::collections::VecDeque<Option<String>>,
 }
 
 /// Above this many candidates at one size, skip the comparison entirely.

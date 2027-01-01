@@ -393,6 +393,32 @@ fn a_batchs_sidecars_are_read_off_the_thread_that_plans_it() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Given more photos than one window of sidecar reads, with sidecars on either side of each window's
+/// edge, when the batch is handled, then each photo still gets its own sidecar.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn sidecars_read_a_window_at_a_time_still_reach_their_own_photos() {
+    use super::job::SIDECAR_WINDOW as W;
+    let root = scratch("windows");
+    let files: Vec<String> = (0..2 * W + 3)
+        .map(|n| {
+            let f = root.join(format!("IMG_{n:04}.jpg"));
+            std::fs::write(&f, b"x").unwrap();
+            f.to_string_lossy().to_string()
+        })
+        .collect();
+    let edges = [(0, 1), (W - 1, 2), (W, 3), (W + 1, 4), (2 * W, 5)];
+    for (n, rating) in edges {
+        std::fs::write(root.join(format!("IMG_{n:04}.xmp")), xmp(rating)).unwrap();
+    }
+    let mut job = job(SidecarNaming::Stem);
+    let found = ratings(job.prepare_files(files, &AtomicBool::new(false)));
+    let rated: Vec<(String, u8)> = found.into_iter().filter_map(|(n, r)| Some((n, r?))).collect();
+    let expected: Vec<(String, u8)> = edges.iter().map(|&(n, r)| (format!("IMG_{n:04}.jpg"), r)).collect();
+    assert_eq!(rated, expected, "each photo gets its own sidecar, across the edges of the windows");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Given a folder read by Local browse, when the import that reads its files gets the browse's
 /// listing, then it asks the disk neither whether each file is a folder nor for sidecar names
 /// the listing rules out (on a network share each was a round trip per file), and still reads
