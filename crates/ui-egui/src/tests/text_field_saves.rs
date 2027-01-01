@@ -452,6 +452,19 @@ fn a_refused_save_stops_quit_and_a_second_quit_discards() {
     assert!(h.app.may_close_after_saving_edits(&ctx), "Quit again, after the error was shown, gives the text up");
 }
 
+#[test]
+fn a_lost_window_reports_a_refused_text_edit_even_after_an_ordinary_close_attempt() {
+    for tried_to_close in [false, true] {
+        let mut h = typing_refused_gps();
+        let ctx = h.view.ctx.clone();
+        if tried_to_close {
+            assert!(!h.app.may_close_after_saving_edits(&ctx), "the engine refuses the edit");
+        }
+        let refused = h.app.save_unfinished_edits_on_loss(&ctx).expect_err("a forced close reports the refused draft");
+        assert!(refused.contains("coordinates"), "{refused}");
+    }
+}
+
 /// Quit Anyway set photos waiting to be imported aside, and then refused text keeps the app open: that quit is over, so
 /// the photos come back and the next quit asks again. While the quit still waits for Trash work, it isn't over.
 #[test]

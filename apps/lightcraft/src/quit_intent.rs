@@ -61,7 +61,7 @@ impl QuitIntent {
         self.0.menu.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// The window read a Quit from the menu's queue: from now on it is the window's to carry out.
+    /// Remove a Quit from the menu's count after recording who will carry it out.
     #[cfg(any(target_os = "macos", test))]
     pub(crate) fn menu_read(&self) {
         let _ = self.0.menu.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
@@ -76,6 +76,10 @@ impl QuitIntent {
     /// The quit Finder sent is handed to the app, which carries it out from now on: whether one was.
     #[cfg(any(target_os = "macos", test))]
     pub(crate) fn finder_handed_on(&self) -> bool {
+        if !self.0.finder.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.note_window(true);
         self.0.finder.swap(false, Ordering::SeqCst)
     }
 }
@@ -94,9 +98,8 @@ mod tests {
         intent.finder_taken();
         assert!(host.asked(), "taken from Finder, not handed on");
         assert!(intent.finder_handed_on());
-        assert!(!host.asked(), "handed on: the window's");
-        intent.note_window(true);
-        assert!(host.asked(), "the window is carrying it out");
+        assert!(host.asked(), "the window took the quit before it could finish handling it");
+        assert!(!intent.finder_handed_on(), "the same quit isn't delivered twice");
         intent.note_window(false);
         assert!(!host.asked(), "taken back");
     }

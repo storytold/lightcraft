@@ -42,6 +42,7 @@ impl MenuQueue {
     pub fn next(&self) -> Option<String> {
         let key = self.rx.try_recv().ok()?;
         if key == QUIT {
+            self.quit.note_window(true);
             self.quit.menu_read();
         }
         Some(key)
@@ -91,7 +92,9 @@ mod tests {
         assert_eq!(queue.next().as_deref(), Some("photo.rotateLeft"));
         assert!(intent.asked());
         assert_eq!(queue.next().as_deref(), Some(QUIT));
-        assert!(!intent.asked(), "read by the window: counted by what the window carries out, not here");
+        assert!(intent.asked(), "the window took the quit before it could finish handling it");
+        intent.note_window(false);
+        assert!(!intent.asked(), "the window took it back");
         assert_eq!(queue.next().as_deref(), Some("photo.rotateRight"));
         assert_eq!(queue.next(), None);
     }
@@ -129,8 +132,11 @@ mod tests {
         sender.send(QUIT.into());
         sender.send(QUIT.into());
         assert_eq!(queue.next().as_deref(), Some(QUIT));
+        intent.note_window(false);
         assert!(intent.asked(), "the second is not read yet");
         assert_eq!(queue.next().as_deref(), Some(QUIT));
+        assert!(intent.asked(), "the window is carrying out the second quit");
+        intent.note_window(false);
         assert!(!intent.asked());
         drop(queue);
         sender.send(QUIT.into());

@@ -368,8 +368,15 @@ struct WatchState {
     drawn_told: std::sync::atomic::AtomicBool,
     lost_before_first_frame: std::sync::atomic::AtomicBool,
     closing: std::sync::atomic::AtomicBool,
-    /// What the last save on the way out left only in memory ([`WindowWatch::last_save`]).
-    unsaved: Mutex<Option<String>>,
+    unsaved: Mutex<Unsaved>,
+}
+
+#[derive(Default)]
+struct Unsaved {
+    /// What the last library save on the way out left only in memory.
+    last_save: Option<String>,
+    /// The library save cannot recover text the edit commands refused.
+    refused_edit: Option<String>,
 }
 
 /// A recorded loss of the window's device.
@@ -428,9 +435,8 @@ pub struct Loss {
     /// The person asked to quit and did not take it back ([`crate::quit_intent::QuitIntent`]),
     /// whether the window read it or not.
     pub quit: bool,
-    /// Changes applied in memory are not on disk after the last save as the app exited
-    /// ([`WindowWatch::last_save`]): nothing may start a copy that opens the library as it is on
-    /// disk, without them, and a quit is not quiet.
+    /// Text edits were refused or changes remain unwritten after the final library save
+    /// ([`WindowWatch::unsaved`]). Stop and show the unsaved changes.
     pub unsaved: bool,
     /// Lost again soon after a restart made for a lost GPU ([`crate::gpu_crash::lost_again_too_soon`],
     /// measured to when this loss was heard).
@@ -452,7 +458,7 @@ pub struct AfterLoss {
     /// Try the next renderer at once ([`relaunch_after_failure`]); when it is not started (too
     /// many tries), the steps below follow.
     pub next_renderer: bool,
-    /// The person asked to quit: no restart and no message.
+    /// The person asked to quit and there are no unsaved changes to report.
     pub quiet: bool,
     /// Start again on the CPU ([`crate::gpu_crash::restart_after_gpu_lost`]); otherwise, or when
     /// that is not started, the "LightCraft stopped" message says why.
@@ -474,9 +480,8 @@ pub fn after_loss(loss: Loss) -> AfterLoss {
 }
 
 impl WindowWatch {
-    /// Record a loss of the window's device. Every reason counts: nothing destroys the window's
-    /// device while the window is open, so `Destroyed` means a device lost before its callback
-    /// was set.
+    /// Record a loss of the window's device. Every reason counts: while the window is open,
+    /// `Destroyed` can come from polling an already invalid device after its queue drained.
     pub fn record_loss(&self, reason: wgpu::DeviceLostReason, message: &str) {
         let off_ui_thread = self.0.ui_thread.get().is_some_and(|t| *t != std::thread::current().id());
         self.record(reason, message, off_ui_thread);
@@ -499,10 +504,10 @@ impl WindowWatch {
     /// set through egui-wgpu, so its painter knows too (it then keeps the surfaces of the lost
     /// device instead of dropping them, which Vulkan can fault on), and passed on to the photo
     /// renderer, which sets none on the window's device when it adopts it. wgpu only stores a
-    /// callback when it is set, so a device lost before is looked for afterwards: egui-wgpu's
-    /// flag, set by its own callback on a device it created, and one poll, in which wgpu calls the
-    /// callback with `Destroyed` for a device already lost and idle (a device handed to egui-wgpu,
-    /// as on Windows, has no other callback). A lost device still busy is heard by the photo
+    /// callback when it is set. Read egui-wgpu's flag after installing the callback so a loss
+    /// recorded by the previous callback still counts. Otherwise poll once: wgpu can deliver
+    /// `Destroyed` for an already lost, idle device, even one handed to egui-wgpu without a
+    /// previous callback (the Windows probe). A later loss can also be found by the photo
     /// renderer's poll ([`Self::check`]).
     pub fn install(&self, rs: &eframe::egui_wgpu::RenderState, ctx: egui::Context) {
         let watch = self.clone();
@@ -513,8 +518,7 @@ impl WindowWatch {
         });
         if rs.is_device_lost() {
             self.record_loss(wgpu::DeviceLostReason::Unknown, "lost before the window's watch was set");
-        }
-        if let Err(e) = rs.device.poll(wgpu::PollType::Poll) {
+        } else if let Err(e) = rs.device.poll(wgpu::PollType::Poll) {
             log::warn!("window: could not poll the window's device: {e}");
         }
     }
@@ -595,17 +599,25 @@ impl WindowWatch {
         self.0.lost.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|l| l.at.saturating_duration_since(started))
     }
 
-    /// What the last save on the way out left only in memory (`None`: everything is on disk),
-    /// replacing what an earlier one said: the exit's last close is the answer [`after_loss`]
-    /// reads ([`Loss::unsaved`]), and a save still under way when a panic ends the app (marked as
-    /// unsaved as it starts) counts as one that failed.
+    /// What the last library save left only in memory (`None` when that save succeeded).
+    /// The final catalog verdict replaces the earlier one. If the app panics during the save,
+    /// the pending save counts as unsaved ([`Loss::unsaved`]).
     pub fn last_save(&self, unsaved: Option<String>) {
-        *self.0.unsaved.lock().unwrap_or_else(PoisonError::into_inner) = unsaved;
+        self.0.unsaved.lock().unwrap_or_else(PoisonError::into_inner).last_save = unsaved;
     }
 
-    /// What [`Self::last_save`] was told.
+    /// A text save still running or refused is reported independently of the library save.
+    pub fn text_save(&self, message: Option<String>) {
+        self.0.unsaved.lock().unwrap_or_else(PoisonError::into_inner).refused_edit = message;
+    }
+
+    /// The changes the app could not save, including text that could not be applied.
     pub fn unsaved(&self) -> Option<String> {
-        self.0.unsaved.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        let unsaved = self.0.unsaved.lock().unwrap_or_else(PoisonError::into_inner);
+        match (&unsaved.last_save, &unsaved.refused_edit) {
+            (Some(save), Some(edit)) => Some(format!("{save}\n{edit}")),
+            (save, edit) => save.as_ref().or(edit.as_ref()).cloned(),
+        }
     }
 }
 
@@ -1199,6 +1211,40 @@ mod tests {
         .unwrap();
         // outside a scope: logged by our handler, not a panic
         let _ = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl("not wgsl".into()) });
+    }
+
+    #[test]
+    fn the_watch_finds_a_probed_device_lost_before_installation() {
+        let Ok(setup) = probe(backend::window_backends(), false) else {
+            lightcraft_testkit::skip!(Gpu, "no GPU adapter");
+            return;
+        };
+        let instance = setup.instance.clone();
+        let config = WgpuConfiguration { wgpu_setup: WgpuSetup::Existing(setup), ..Default::default() };
+        let rs = pollster::block_on(eframe::egui_wgpu::RenderState::create(&config, &instance, None, Default::default())).unwrap();
+        rs.device.destroy();
+        assert!(!rs.is_device_lost(), "the existing device has no egui-wgpu callback yet");
+
+        let watch = WindowWatch::default();
+        watch.install(&rs, egui::Context::default());
+        assert!(rs.is_device_lost(), "the install poll delivered the loss to egui-wgpu");
+        assert_eq!(watch.check(false), Check::Lost);
+        assert_eq!(watch.closed_on_loss(), Some(true), "no frame was drawn on the lost device");
+    }
+
+    #[test]
+    fn the_last_library_save_cannot_clear_a_refused_text_edit() {
+        let watch = WindowWatch::default();
+        let refused = "The text overlay changed while it was being typed in";
+        watch.text_save(Some(refused.into()));
+        watch.last_save(Some("Catalog changes are still in memory".into()));
+        let both = watch.unsaved().unwrap();
+        assert!(both.contains(refused) && both.contains("Catalog changes"), "{both}");
+        watch.last_save(None);
+        let unsaved = watch.unsaved();
+        let after = after_loss(Loss { first_frame: true, unsaved: unsaved.is_some(), ..Loss::default() });
+        assert!(!after.next_renderer && !after.restart, "the stop message must be shown");
+        assert_eq!(unsaved.as_deref(), Some(refused));
     }
 
     /// The probed device keeps the adapter's own `max_texture_dimension_2d`, so a window

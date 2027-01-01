@@ -621,8 +621,8 @@ impl Gpu {
         // error — so without this callback a lost device went unnoticed. Not on the window's
         // device: a device has one lost callback, and the host owns that one (egui-wgpu and the
         // window's watch hear it too) and forwards the loss ([`crate::window_device_was_lost`],
-        // issue #6901). (`Destroyed` counts too: nothing destroys this device, so it means wgpu
-        // found it lost in a later poll; setting a callback does not call it.)
+        // issue #6901). Count `Destroyed` as a loss too. wgpu can report it during a poll of an
+        // invalid device whose queue has drained. Installing the callback only registers it.
         if !window {
             device.set_device_lost_callback(|reason, msg| device_was_lost(&format!("{reason:?}"), &msg));
         }

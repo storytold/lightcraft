@@ -238,6 +238,8 @@ pub struct LightcraftApp {
     /// ([`Self::finish_background_file_work_at_exit`]). Long enough for a large batch or a Trash on
     /// another disk, but not for ever on a share that stopped answering.
     pub exit_file_work_wait: std::time::Duration,
+    /// A timed-out exit has spent its wait budget. Keep its warning for a repeated exit call.
+    exit_file_work_unfinished: Option<String>,
     /// The host held opens when [`Self::quit_prompt`] was raised, so the prompt covers them.
     pub(crate) quit_warned_of_opens: bool,
     /// The window's egui context, as of the last frame: for work that runs outside a frame's draw
@@ -260,7 +262,7 @@ pub struct LightcraftApp {
     /// leaving (close, Quit, another library): the same text offered again is given up.
     /// With the pass the refusal was in: a box drawn earlier in that same pass records its save
     /// again only in the next one.
-    edit_saves_refused: (u64, Vec<crate::text_field::Save>),
+    edit_saves_refused: Option<app::RefusedTextSaves>,
     /// Escape received before the framework routes it away from egui's input.
     text_save_escape: bool,
     control_rx: Option<Receiver<ControlRequest>>,

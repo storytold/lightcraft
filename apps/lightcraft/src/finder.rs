@@ -338,7 +338,10 @@ mod tests {
         assert!(notices.is_empty());
         let mut app = LightcraftApp::new(Session::new(), Services::default());
         assert!(finder.update(&mut app, &ctx, false));
-        assert!(!finder.update(&mut app, &ctx, false));
+        let record = finder.record();
+        assert!(!finder.update(&mut app, &ctx, false), "the quit was delivered once");
+        drop(finder);
+        assert!(record.for_retry(Vec::new()).1, "a panic before quit handling finished still sees it");
         assert!(app.waiting_import.files.is_empty());
     }
 

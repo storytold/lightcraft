@@ -15,6 +15,7 @@ mod completion;
 mod control;
 mod cull_toast;
 mod frame;
+pub(super) use frame::RefusedTextSaves;
 mod input;
 mod paste;
 mod prefs;
@@ -199,6 +200,7 @@ impl LightcraftApp {
             quit_closing: false,
             quit_force_trash: false,
             exit_file_work_wait: std::time::Duration::from_secs(60),
+            exit_file_work_unfinished: None,
             quit_warned_of_opens: false,
             egui_ctx: None,
             dock_revealed: None,
@@ -207,7 +209,7 @@ impl LightcraftApp {
             dock_flyout: None,
             dock_focus: None,
             scope_strip: None,
-            edit_saves_refused: (0, Vec::new()),
+            edit_saves_refused: None,
             text_save_escape: false,
             control_rx: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -1172,11 +1174,14 @@ impl LightcraftApp {
     /// here, by the rule of an ordinary close, before the library closes. `Some`: file work that
     /// was still under way when the wait for it ended; what to tell the person.
     pub fn finish_background_file_work_at_exit(&mut self) -> Option<String> {
-        let unfinished = trash_run::settle_at_exit(self);
+        if self.exit_file_work_unfinished.is_some() {
+            return self.exit_file_work_unfinished.clone();
+        }
+        self.exit_file_work_unfinished = trash_run::settle_at_exit(self);
         // a Photo Server import quit in the middle leaves its downloads in the temp folder otherwise
         #[cfg(not(target_arch = "wasm32"))]
         self.session.stop_immich_import_at_exit(std::time::Duration::from_secs(2));
-        unfinished
+        self.exit_file_work_unfinished.clone()
     }
 
     pub fn toast(&mut self, ctx: &egui::Context, text: impl Into<String>) {

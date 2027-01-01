@@ -287,22 +287,28 @@ nothing. Turn the GPU back on in Settings ▸ Performance after a driver update.
 wgpu counts an out-of-memory error while it records a frame (`GraphicsCommandList::close failed`) as a
 lost device. egui-wgpu does not panic then: it logs "Dropped frame with error: Validation" for every frame.
 LightCraft now watches the window's own device (`window_gpu::WindowWatch`; the app owns the device's lost
-callback and passes the loss on to egui-wgpu and the photo renderer) and closes the window when it is lost,
-saving text being typed (as the close button does: a value the app refuses is named in the log, not kept),
-then the library by the close's own rule (`notices::save_for_close`: the log, then a snapshot, retried), and
-the settings as on any quit. Lost before the first frame was presented, that is a failed start: the next
-start is relaunched at once and tries that renderer last. Until the first frame's last pass is built and
+callback and passes the loss on to egui-wgpu and the photo renderer) and closes the window when it is lost.
+After installing the callback, the watch checks egui-wgpu's flag and polls once if the flag is clear.
+The poll can detect an already lost, idle device. LightCraft tries to save text being typed, then saves
+the library by the close's own rule (`notices::save_for_close`: the log, then a snapshot, retried) and
+the settings as on any quit. If a text edit is refused, automatic recovery stops and the stop message
+names the edit and says why it could not be saved. A loss before the first frame was presented counts as
+a failed start. A renderer retry tries that renderer last. Until the first frame's last pass is built and
 handed to the painter, a loss on any thread is a failed start; after that, one heard on another thread is a
 loss while running, also while the painter still draws that first frame. Lost later, it is the GPU loss above.
-One rule decides what follows, on every platform (`window_gpu::after_loss`): a quit asked for and not
-taken back ends quietly (`quit_intent::QuitIntent`: Quit in either menu, `app.quit` on the control
-channel, Finder, the Dock or a close button; read or not, waiting for an answer in the quit prompt or for
+One rule decides what follows, on every platform (`window_gpu::after_loss`). A quit still in effect ends
+quietly if there are no unsaved changes to report (`quit_intent::QuitIntent`: Quit in either menu,
+`app.quit` on the control channel, Finder, the Dock or a close button; read or not, waiting for an answer in the quit prompt or for
 Trash work, or closing; Cancel takes it back). The closing window runs nothing more, but what it would
 have read is still heard, by one rule from the pass that finds the loss to the exit
 (`App::note_quit_while_closing`): the Quit key as the person bound it, `app.quit` over the control channel
 or the agent link (answered; any other request is answered with an error and not run), the menu bar's queue,
 Finder, and the close button in the pass that finds the loss. After waiting for file work and saving, the
 app closes control intake and checks for queued Quit requests before deciding whether to restart.
+Unless the person forced the quit, exit stops Move Files to Trash after the file in hand and waits up to
+60 seconds for Trash moves, Undo or Redo. It applies only Trash task results during that wait. A move
+still running at the deadline is detached for the worker to roll back when it can. Unfinished Trash work
+stops automatic recovery and is named in the stop message.
 Changes still not on disk once the exit's last
 save has run, after Trash work handed back at exit and the library's close (`notices::unsaved_after_close`),
 start nothing (a new copy would open the library without them), and the message names them; a panic before

@@ -9,6 +9,30 @@ use crate::startup;
 /// one-second repaint a holding job asks for, and not on every frame of a busy window.
 const AWAKE_RETRY: f64 = 0.5;
 
+pub(crate) struct RefusedTextSaves {
+    pass: u64,
+    saves: Vec<crate::text_field::Save>,
+    errors: Vec<TextSaveError>,
+}
+
+struct TextSaveError {
+    command: Option<&'static str>,
+    message: String,
+}
+
+impl TextSaveError {
+    fn description(self) -> String {
+        match self.command {
+            Some(command) => {
+                let label = lightcraft_engine::cmd::find_command(command).map_or(command, |spec| spec.label);
+                let label = crate::i18n::command_label(command, label);
+                format!("{label} — {}", self.message)
+            }
+            None => self.message,
+        }
+    }
+}
+
 impl LightcraftApp {
     fn install_ui_fonts(&self, ctx: &egui::Context) {
         if self.headless_host {
@@ -515,7 +539,7 @@ impl LightcraftApp {
         // an edit still recorded names photos of the library that was left (their ids are local to
         // it): it is dropped, never run against this one
         drop(crate::text_field::take_all(ctx));
-        self.edit_saves_refused.1.clear();
+        self.edit_saves_refused = None;
         if let Some(l) = self.session.library.as_ref().filter(|l| l.on_disk) {
             let path = l.dir.to_string_lossy().into_owned();
             panels::settings::remember_library(&mut self.ui.settings.recent_libraries, &path);
@@ -590,12 +614,14 @@ impl LightcraftApp {
         self.image_rect = body.image;
         let left = crate::text_field::take_left_behind(ctx, body.viewport, body.text_pass);
         if !self.text_save_library_changed()
-            && let Err(e) = self.run_saves(ctx, left)
+            && let Some(error) = self.run_saves(ctx, left).into_iter().next()
         {
-            self.toast_error(ctx, e);
+            self.toast_error(ctx, error.message);
         }
-        if self.edit_saves_refused.0 < body.text_pass && !crate::text_field::any_unfinished(ctx, body.viewport) {
-            self.edit_saves_refused.1.clear();
+        if self.edit_saves_refused.as_ref().is_some_and(|refused| refused.pass < body.text_pass)
+            && !crate::text_field::any_unfinished(ctx, body.viewport)
+        {
+            self.edit_saves_refused = None;
         }
         // a frame without the loupe (grid, Compare, Survey, slideshow…) ends the loupe's step timing
         self.loupe_timing.end_frame(body.ui_time);
@@ -628,17 +654,36 @@ impl LightcraftApp {
     /// was shown, that text is given up (`Ok`): the person asked to leave twice.
     pub fn save_unfinished_edits(&mut self, ctx: &egui::Context) -> Result<(), String> {
         let saves = crate::text_field::take_all(ctx);
-        // (the same text offered again, after the error was shown: the person asked to leave twice;
-        // text put right or typed since is a new edit and is saved)
-        let refused = std::mem::take(&mut self.edit_saves_refused).1;
-        if self.text_save_library_changed() || (!saves.is_empty() && refused == saves) {
+        // The same text offered again after the error was shown means the person asked twice.
+        let refused = self.edit_saves_refused.take();
+        if self.text_save_library_changed() || refused.is_some_and(|refused| !saves.is_empty() && refused.saves == saves) {
             return Ok(());
         }
-        let saved = self.run_saves(ctx, saves.clone());
-        if saved.is_err() {
-            self.edit_saves_refused = (ctx.cumulative_pass_nr(), saves);
+        let errors = self.run_saves(ctx, saves.clone());
+        if let Some(error) = errors.first() {
+            let message = error.message.clone();
+            self.edit_saves_refused = Some(RefusedTextSaves { pass: ctx.cumulative_pass_nr(), saves, errors });
+            return Err(message);
         }
-        saved
+        Ok(())
+    }
+
+    /// Try to save edits before a lost window is forced closed. Report each refused edit for
+    /// the host's stop notice, including a previous refusal the person did not choose to discard.
+    pub fn save_unfinished_edits_on_loss(&mut self, ctx: &egui::Context) -> Result<(), String> {
+        let saves = crate::text_field::take_all(ctx);
+        let refused = self.edit_saves_refused.take();
+        if self.text_save_library_changed() && (!saves.is_empty() || refused.is_some()) {
+            return Err(crate::i18n::tr("The library changed while text was being typed. The text was not saved.").to_string());
+        }
+        let errors = match refused {
+            Some(refused) if saves.is_empty() || refused.saves == saves => refused.errors,
+            _ => self.run_saves(ctx, saves),
+        };
+        if errors.is_empty() {
+            return Ok(());
+        }
+        Err(errors.into_iter().map(TextSaveError::description).collect::<Vec<_>>().join("\n"))
     }
 
     fn text_save_library_changed(&self) -> bool {
@@ -687,26 +732,25 @@ impl LightcraftApp {
         }
     }
 
-    /// Run the saves fields declared ([`crate::text_field::Save`]), all of them; the first
-    /// refusal's message is the `Err`. A text overlay's save whose list changed while it was
-    /// typed in is not run (it would bring back a removed overlay or overwrite another one); that
-    /// is an `Err` too, so the person is told the text was not saved.
-    fn run_saves(&mut self, ctx: &egui::Context, saves: Vec<crate::text_field::Save>) -> Result<(), String> {
+    /// Run the saves fields declared ([`crate::text_field::Save`]) and collect refusals. An overlay
+    /// save whose list changed could overwrite another overlay or bring back a removed one.
+    fn run_saves(&mut self, ctx: &egui::Context, saves: Vec<crate::text_field::Save>) -> Vec<TextSaveError> {
         if saves.is_empty() {
-            return Ok(());
+            return Vec::new();
         }
-        let mut refused = Ok(());
+        let mut refused = Vec::new();
         let total = saves.len();
         let saves: Vec<_> =
             saves.into_iter().filter(|save| save.overlay_texts.as_ref().is_none_or(|texts| *texts == self.session.slide_overlays.texts)).collect();
         let dropped = total - saves.len();
         for save in saves {
-            if let Err(e) = self.run(save.command, save.params) {
-                refused = refused.and(Err(e));
+            if let Err(message) = self.run(save.command, save.params) {
+                refused.push(TextSaveError { command: Some(save.command), message });
             }
         }
         if dropped > 0 {
-            refused = refused.and(Err(crate::i18n::tr("The text overlay changed while it was being typed in; the text was not saved").to_string()));
+            let message = crate::i18n::tr("The text overlay changed while it was being typed in; the text was not saved").to_string();
+            refused.push(TextSaveError { command: None, message });
         }
         ctx.request_repaint();
         refused

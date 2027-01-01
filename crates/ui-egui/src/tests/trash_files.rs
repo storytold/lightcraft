@@ -1045,9 +1045,44 @@ fn the_exit_after_a_lost_window_gives_up_on_trash_work_at_its_limit() {
     assert!(told.contains("Trash") && told.contains("missing"), "{told}");
     assert!(h.app.session.trash_busy() && exists(&paths[0]), "the work is still held");
     h.app.session.close_library().unwrap();
-    // (the app's end takes the result once the gate opens)
-    h.app.exit_file_work_wait = Duration::from_secs(60);
+    assert!(h.app.trash_run.is_none(), "Drop must not rejoin the detached run");
+    assert_eq!(h.app.finish_background_file_work_at_exit().as_deref(), Some(told.as_str()), "a second call keeps the timeout verdict");
+    let bin = Arc::clone(&h.app.session.trash);
+    drop(h);
+    assert!(exists(&paths[0]), "the mover was still blocked through Drop");
     gate.open();
+    let start = std::time::Instant::now();
+    while Arc::strong_count(&bin) > 1 && start.elapsed() < T {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(Arc::strong_count(&bin), 1, "the detached worker finished");
+    assert!(exists(&paths[0]), "the detached worker put the original back");
+    assert_eq!(std::fs::read_dir(dir.0.join("bin")).unwrap().count(), 0);
+}
+
+fn ready_unrelated_edit(app: &mut LightcraftApp, id: u64) {
+    const LABEL: &str = "Rating from a ready background task";
+    crate::tasks::spawn(
+        app,
+        LABEL,
+        None,
+        || (),
+        move |app, _, ()| {
+            app.run("photo.rate", json!({"rating": 3, "ids": [id]})).unwrap();
+        },
+    )
+    .unwrap();
+    crate::tasks::wait_until_ready(app, LABEL);
+}
+
+#[test]
+fn exit_without_trash_work_does_not_apply_a_ready_edit() {
+    let dir = Scratch::new("exit-no-trash");
+    let (mut h, ids, _, _) = app_gated(&dir, &["a.jpg"]);
+    ready_unrelated_edit(&mut h.app, ids[0]);
+    assert_eq!(h.app.finish_background_file_work_at_exit(), None);
+    assert_eq!(h.app.session.catalog.photo(PhotoId(ids[0])).unwrap().rating, 0);
+    assert!(!h.app.tasks.is_empty(), "exit left the unrelated completion in its queue");
 }
 
 /// The exit after a lost window device ([`LightcraftApp::finish_background_file_work_at_exit`],
@@ -1075,6 +1110,9 @@ fn exit_waits_for_history_file_work(undo: bool) {
     assert_eq!(r["pending"], true, "{r}");
     assert!(h.step_until(T, |_| gate.arrived() > before), "a worker is at the first file");
     assert!(h.app.session.trash_busy());
+    if undo {
+        ready_unrelated_edit(&mut h.app, ids[0]);
+    }
     // the window is gone: nothing runs frames from here
     let opener = std::thread::spawn({
         let gate = Arc::clone(&gate.0);
@@ -1085,7 +1123,12 @@ fn exit_waits_for_history_file_work(undo: bool) {
     });
     assert_eq!(h.app.finish_background_file_work_at_exit(), None, "the work finished within the limit");
     assert!(!h.app.session.trash_busy(), "the lease is free before the library closes");
-    assert!(h.app.tasks.is_empty(), "the work's result was taken");
+    if undo {
+        assert_eq!(h.app.session.catalog.photo(PhotoId(ids[0])).unwrap().rating, 0, "exit did not apply the ready edit");
+        assert_eq!(h.app.tasks.labels(), ["Rating from a ready background task"]);
+    } else {
+        assert!(h.app.tasks.is_empty(), "the Redo completion was taken");
+    }
     assert!(paths.iter().all(|p| exists(p) == undo), "the files are where the catalog says");
     assert!(ids.iter().all(|id| in_library(&h, *id) == undo));
     // the step that reverses it was recorded: undoing (redoing) it moves the files again at once

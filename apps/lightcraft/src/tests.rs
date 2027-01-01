@@ -2332,10 +2332,17 @@ fn trash_work_the_exit_gives_up_on_keeps_a_lost_window_from_starting_again() {
     assert!(told.contains("Trash") && told.contains("missing"), "{told}");
     assert!(!after(false).restart, "no copy opens the library over it");
     assert!(!after(true).quiet);
-    // (the app's end takes the result)
-    app.0.exit_file_work_wait = std::time::Duration::from_secs(60);
-    go.send(()).unwrap();
+    // Keep the worker blocked until both on_exit and Drop have returned.
+    let bin = std::sync::Arc::clone(&app.0.session.trash);
     drop(app);
+    assert!(photo.exists());
+    go.send(()).unwrap();
+    let t0 = std::time::Instant::now();
+    while std::sync::Arc::strong_count(&bin) > 1 && t0.elapsed() < T {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(std::sync::Arc::strong_count(&bin), 1, "the detached worker finished");
+    assert!(photo.exists(), "the detached worker put the original back");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -268,9 +268,9 @@ impl App {
     /// instead of leaving it blank; `main` then starts again. `false`: closing on a lost device, so
     /// the app's logic is not run (it could hold the window open behind a question nobody can
     /// see), nor is any other input: what can carry a quit is read by
-    /// [`Self::note_quit_while_closing`] and the rest is dropped. Text being typed is saved first,
-    /// then the library, by the close's own rule; changes it still cannot write are kept from a
-    /// restart.
+    /// [`Self::note_quit_while_closing`] and the rest is dropped. The host tries to save text
+    /// being typed before saving the library by the close's own rule. A refused edit or unwritten
+    /// library change stops the restart and is named in the stop message.
     fn watch_window(&mut self, ctx: &egui::Context) -> bool {
         let Some(start) = self.2.as_ref().and_then(|w| w.start.as_ref()) else { return true };
         match start.watch.check(lightcraft_engine::gpu::window_device_lost()) {
@@ -282,10 +282,13 @@ impl App {
                 if start.watch.closed_on_loss() == Some(true) {
                     start.files.arm(start.renderer);
                 }
-                // (commands, not the GPU; a refusal is logged: nobody can answer a question now)
-                if let Err(e) = self.0.save_unfinished_edits(ctx) {
-                    log::error!("window: text being typed was not saved: {e}");
-                }
+                use lightcraft_ui_egui::i18n::tr;
+                start.watch.text_save(Some(tr("LightCraft stopped before it finished saving text edits").to_string()));
+                let refused = self.0.save_unfinished_edits_on_loss(ctx).err().map(|error| {
+                    let message = tr("The following text edits could not be saved.");
+                    format!("{message}\n{error}")
+                });
+                start.watch.text_save(refused);
                 // the close's own save, retried as the close button's is (nobody can answer the
                 // close's question now). Not the verdict: the exit's last close replaces it
                 // (`on_exit`); it stands only when the renderer panics before the exit runs
@@ -372,7 +375,8 @@ impl App {
     /// macOS, where [`eframe::App::on_exit`] ends the process: a window closed on a lost device
     /// starts again as `main` does elsewhere. Lost before the first frame, the next renderer is
     /// tried; later, the loss is recorded (the next start renders on the CPU) and the app restarts.
-    /// When it does not start again, it says why, as `main` does elsewhere; a quit stays silent.
+    /// When recovery stops, it says why, as `main` does elsewhere. A quit stays silent if there
+    /// are no unsaved changes to report.
     #[cfg(target_os = "macos")]
     fn start_again_after_loss(&self) {
         let Some(window) = &self.2 else { return };
@@ -458,11 +462,15 @@ impl eframe::App for App {
         {
             let menu_quit = self.4.as_mut().is_some_and(|menu| menu.update(&mut self.0, ctx));
             let finder_quit = self.2.as_mut().is_some_and(|window| window.finder.update(&mut self.0, ctx, menu_quit));
-            if (menu_quit || finder_quit) && self.0.may_close_after_saving_edits(ctx) {
-                // AppKit may already be terminating. Save through the normal exit path
-                // before ending the process instead of closing the viewport (#444).
-                eframe::App::on_exit(self, None);
-                std::process::exit(0);
+            if menu_quit || finder_quit {
+                if self.0.may_close_after_saving_edits(ctx) {
+                    // AppKit may already be terminating. Save through the normal exit path
+                    // before ending the process instead of closing the viewport (#444).
+                    eframe::App::on_exit(self, None);
+                    std::process::exit(0);
+                }
+                // The close may have been refused before a prompt or Trash wait began.
+                self.note_quitting();
             }
         }
         note_for_restart(self);
@@ -1040,7 +1048,7 @@ fn main() -> eframe::Result {
                 let window_textures = cc
                     .wgpu_render_state
                     .as_ref()
-                    .filter(|_| window_device && lightcraft_engine::gpu::enabled())
+                    .filter(|_| window_device && window_watch_app.lost().is_none() && lightcraft_engine::gpu::enabled())
                     .map(|rs| offer_window_device(rs, &cc.egui_ctx));
                 #[cfg(target_os = "macos")]
                 let (files, launch_notices) = finder.launch(&cc.egui_ctx, files, launch_notices, std::mem::take(retry_paths));
@@ -1209,13 +1217,14 @@ fn main() -> eframe::Result {
             }),
         )
     }));
-    if came_up.load(std::sync::atomic::Ordering::Relaxed) {
-        // the window was up: a panic that escaped it now is LightCraft stopping, typically the
-        // window's renderer after the graphics driver reset the GPU (issue #1337: egui-wgpu panics
-        // on the lost device). Not a failed start: no other renderer is tried, and the message
-        // says what happened. The panic names a lost device when the window's own device was
-        // lost, which the compute pipeline may never have seen. When the compute pipeline runs on
-        // the window's device and saw it lost, any panic counts (issue #5566: egui-wgpu's
+    // The watch's install poll can report a loss and then panic before the app creator marks
+    // the renderer up. A recorded loss still uses the shared first-frame loss decision.
+    if came_up.load(std::sync::atomic::Ordering::Relaxed) || window_watch.lost().is_some() {
+        // A panic that escaped the window is typically the renderer after the graphics driver
+        // reset the GPU (issue #1337: egui-wgpu
+        // panics on the lost device). The watch tells first-frame losses from running losses.
+        // A panic can name a loss the compute pipeline never saw. When compute shares the
+        // window's device and saw it lost, any panic counts (issue #5566: egui-wgpu's
         // "Failed to create staging buffer" names no loss).
         let mut window_lost = None;
         let panicked = started.is_err();
