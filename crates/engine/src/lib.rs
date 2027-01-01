@@ -1210,6 +1210,13 @@ pub struct Session {
     /// Of [`Session::captured_edited`], the photos whose change isn't on disk yet
     /// ([`Session::own_captured`]).
     pub(crate) captured_unconfirmed: std::collections::HashSet<PhotoId>,
+    /// Originals whose file had already been read before an unreadable relink cleared their
+    /// content hash ([`cmd::missing`]): a later readable relink must not treat them as never read.
+    /// Kept with the library's preferences (`prefs.json` `contentRead`), as [`Session::gps_edited`] is.
+    pub(crate) content_read: std::collections::HashSet<PhotoId>,
+    /// Of [`Session::content_read`], the photos whose change isn't on disk yet
+    /// ([`Session::mark_content_read`]).
+    pub(crate) content_read_unconfirmed: std::collections::HashSet<PhotoId>,
     /// Auto import: files seen in the watched folder and their size then (a file is imported once
     /// its size held between two scans).
     pub auto_import_seen: std::collections::HashMap<String, u64>,
@@ -1487,6 +1494,8 @@ impl Session {
             gps_unconfirmed: Default::default(),
             captured_edited: Default::default(),
             captured_unconfirmed: Default::default(),
+            content_read: Default::default(),
+            content_read_unconfirmed: Default::default(),
             auto_import_seen: Default::default(),
             watched_copies: Default::default(),
             keyword_sets: Vec::new(),

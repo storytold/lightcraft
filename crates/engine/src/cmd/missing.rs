@@ -333,6 +333,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut confirmed = false;
     let mut never_read = false;
+    let mut cleared_read_original = false;
     if let Some(info) = probed {
         let photo_held = held.contains_key(&id);
         let info = facts_for(info, ph, photo_held);
@@ -361,7 +362,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         let recipe_changed = relink_recipe(&s.catalog, ph, &mut meta, Some(&info));
         // a record that was never read (a catalog import whose file was absent) has no content hash: this is
         // the first read of its file, so its other empty fields (exposure, capture time) are filled as Reload does
-        never_read = stored_hash(ph).is_none() && ph.copy_of.is_none();
+        never_read = stored_hash(ph).is_none() && ph.copy_of.is_none() && !s.content_read.contains(&id);
         if never_read {
             crate::cmd::convert::fill_empty_meta(&mut meta, &device.meta);
             // a position set or removed by hand stays as it is: the file's does not come back
@@ -389,11 +390,13 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
             ops.push(Op::SetEmbeddedLens { id, lens: info.embedded_lens.map(Box::new) });
         }
     } else {
-        // A virtual copy has its original's content facts. At another file that can't be read they are not its own:
-        // unknown until Reload reads it. (An original without a hash counts as never read, so it keeps its facts.)
+        // At another file that can't be read, the stored content facts are not that file's: unknown until
+        // Reload or a later relink reads it. For an original that already had a hash, remember it was read
+        // (`Session::mark_content_read`) so a later readable relink doesn't treat it as never read.
         // The same file under another spelling (case, a symlinked folder, `..`) is not a move, as in `at_destination`.
         let moved = !matches!(&ph.source, Source::File { path } if one_file(path, &abs));
-        if moved && ph.copy_of.is_some() && ph.content_hash.is_some() {
+        if moved && ph.content_hash.is_some() {
+            cleared_read_original = ph.copy_of.is_none() && stored_hash(ph).is_some();
             ops.push(Op::SetContent {
                 id,
                 width: ph.width,
@@ -418,6 +421,9 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let commits = s.commits();
     let committed = s.commit(RELINK_LABEL, op);
+    if cleared_read_original && s.commits() != commits && s.catalog.photo(id).is_some_and(|p| stored_hash(p).is_none()) {
+        s.mark_content_read(id);
+    }
     // (a relink only partly applied has its undo step too, and fails: that step is marked all the same)
     if never_read && s.commits() != commits {
         // the sidecar beside the file was never read either: a write now, or by undo and redo, would drop what it
