@@ -428,7 +428,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                     continue;
                 };
                 let output = crate::import::CopyOutput::new(file, Some(&output_hash), &out);
-                relink_converted_source(group, &out, &file_name, &info, &mut ops);
+                relink_converted_source(s, group, &out, &file_name, &info, &mut ops);
                 // A physical Duplicate deliberately does not claim another import of the original.
                 if input_hash != output_hash && !ph.content_hash.as_deref().is_some_and(|h| h.contains(":dup")) {
                     ops.push(Op::SetDngOrigin { id, origin: Some(Box::new((input_hash.clone(), output_hash.clone()))) });
@@ -576,6 +576,7 @@ fn converted_source_group<'a>(photo: &'a Photo, copies: &'a [Arc<Photo>]) -> imp
 }
 
 fn relink_converted_source<'a>(
+    s: &Session,
     group: impl Iterator<Item = &'a Photo> + Clone,
     path: &str,
     file_name: &str,
@@ -591,7 +592,7 @@ fn relink_converted_source<'a>(
             format: Some(info.format.clone()),
             kind: Some(info.kind),
         });
-        ops.extend(crate::sidecar::sidecar_unread_at(copy, path, &mut folders));
+        ops.extend(s.sidecar_unread_at(copy, path, &mut folders));
         ops.extend(content_facts_op(copy.id, copy, &info.format, info));
         ops.extend(reload_wb_op(copy, info, &info.meta.camera, false));
         ops.extend(fuji_recipe_op(copy, &info.meta));

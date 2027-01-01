@@ -414,7 +414,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         stale_misses.extend(convert::file_family(&s.catalog, id));
     }
     ops.extend(convert::clear_lens_misses(&s.catalog, stale_misses));
-    ops.extend(crate::sidecar::sidecar_unread_at(ph, &abs, &mut Default::default()));
+    ops.extend(s.sidecar_unread_at(ph, &abs, &mut Default::default()));
     let op = match <[Op; 1]>::try_from(ops) {
         Ok([op]) => op,
         Err(ops) => Op::Batch { ops },

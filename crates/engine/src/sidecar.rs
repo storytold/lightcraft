@@ -1822,7 +1822,7 @@ pub(crate) fn sidecar_returned(p: &Photo, path: &str, sidecar: &Path, saved: boo
 /// as unread ([`unread_properties`]). The profile recorded at the read stays. `None` when there is nothing to change:
 /// `IMG_1.xmp` is also the sidecar of an `IMG_1.dng` made from `IMG_1.CR3`, but not of an `IMG_1-2.dng`. Each sidecar that
 /// the record names is looked at for itself: that `.dng` has lost `IMG_1.CR3.xmp`, and still has `IMG_1.xmp`.
-pub(crate) fn sidecar_unread_at(p: &Photo, path: &str, folders: &mut SameFolders) -> Option<Op> {
+fn sidecar_unread_at(p: &Photo, path: &str, folders: &mut SameFolders) -> Option<Op> {
     let old = file_path(p).unwrap_or_default();
     let mut there = |ending: &SidecarEnding| folders.still_beside(ending, old, path);
     let Some((profile, read)) = sidecar_read(p) else {
@@ -2756,6 +2756,8 @@ impl Session {
         let (mut noted, mut found, mut unread) = (Vec::new(), Vec::new(), Vec::new());
         for (id, mut seen) in relinks {
             let Some(p) = self.catalog.photo(id) else { continue };
+            // (an earlier search saw the sidecars of the file that the photo leaves now)
+            self.found_sidecars.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&id);
             let Some(op) = sidecars_unnamed(p) else { continue };
             // (only what the record still says: the photo can have read another sidecar since the search)
             let known = known_sidecars(p.sidecar_read_profile.as_deref(), file_path(p).unwrap_or_default());
@@ -2772,6 +2774,22 @@ impl Session {
             self.found_sidecars.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(found);
         }
         Ok(unread)
+    }
+
+    /// The op of [`sidecar_unread_at`]. What a search saw of the photo's sidecars is forgotten, but for one that is beside
+    /// `path` too: another file's sidecar can hold the very same, and was not read for that.
+    pub(crate) fn sidecar_unread_at(&self, p: &Photo, path: &str, folders: &mut SameFolders) -> Option<Op> {
+        let found = || self.found_sidecars.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // (taken out, as the drive can be slow to answer)
+        let seen = found().remove(&p.id);
+        if let Some(mut seen) = seen {
+            let old = file_path(p).unwrap_or_default();
+            seen.retain(|sidecar| sidecar.endings.iter().any(|ending| folders.still_beside(ending, old, path)));
+            if !seen.is_empty() {
+                found().insert(p.id, seen);
+            }
+        }
+        sidecar_unread_at(p, path, folders)
     }
 
     /// The sidecar `path` of photo `id` was read or saved: how a search saw it says nothing any more. How it saw the photo's

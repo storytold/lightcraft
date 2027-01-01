@@ -2070,6 +2070,28 @@ fn a_photo_pointed_at_its_own_file_keeps_the_sidecar_it_saved() {
     }
 }
 
+/// What the search saw of a sidecar is about the one beside the file it found. Pointed at another file afterwards, the photo
+/// has not read that file's sidecar, though it holds the very same (review of #6787).
+#[test]
+fn a_photo_found_and_then_pointed_elsewhere_has_not_read_the_sidecar_there() {
+    for other in [false, true] {
+        let (dir, mut s, plan) = two_photos_found_through_a_link(&format!("find-then-relink-{other}"));
+        s.execute("library.findMissing", &plan.to_json()).unwrap();
+        let (found, elsewhere) = (dir.join("real").join("one.jpeg"), dir.join("away").join("one.jpeg"));
+        for file in [&found, &found.with_extension("xmp")] {
+            std::fs::copy(file, elsewhere.with_file_name(file.file_name().unwrap())).unwrap();
+        }
+        let id = s.catalog.photos().find(|p| p.library_file().is_some_and(|file| file.ends_with("one.jpeg"))).unwrap().id;
+        // (the file it was found at through a link is the same one in its folder)
+        let to = if other { elsewhere } else { found };
+        s.execute("photo.relink", &json!({"id": id.0, "path": to})).unwrap();
+        s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+        s.execute("photo.rate", &json!({"ids": [id.0], "rating": 4})).unwrap();
+        let saved = lightcraft_meta::parse_xmp(&std::fs::read_to_string(to.with_extension("xmp")).unwrap()).unwrap().metadata;
+        assert_eq!((saved.rating, saved.title), (Some(4), other.then(|| "Read".to_string())), "another file: {other}");
+    }
+}
+
 /// The library in `dir` with the photo `one` of [`find_two_photos_through_a_link`] after this library saved its `sidecar`, as
 /// the read record `record` says, and the plan of a search that found it in `folder`.
 fn saved_photo_found(dir: &Path, record: Option<&str>, sidecar: &str, folder: &str) -> (Session, PhotoId, crate::cmd::missing::FindPlan) {
