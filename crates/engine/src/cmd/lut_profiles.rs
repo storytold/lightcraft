@@ -452,7 +452,7 @@ pub(crate) fn profiles_dir(s: &Session) -> Option<PathBuf> {
 /// Most bytes of one `.cube` file. The parser accepts `LUT_3D_SIZE` up to 256 (16.8M entries,
 /// about 450 MB at 6-decimal lines), so the cap must stay above that or large profiles imported
 /// earlier would stop registering.
-const MAX_CUBE_BYTES: u64 = 1 << 30;
+pub(super) const MAX_CUBE_BYTES: u64 = 1 << 30;
 
 /// A `.cube` file's text; the opened file must be a regular file within [`MAX_CUBE_BYTES`].
 fn read_cube(path: &Path) -> std::io::Result<String> {

@@ -634,3 +634,63 @@ fn a_finished_deletion_leaves_no_note_of_its_files() {
     s.save_prefs().unwrap();
     assert!(!std::fs::read_to_string(lib.join("prefs.json")).unwrap().contains(".deleted"));
 }
+
+/// A library with one imported profile, LUT or camera; its id and the library's copy of its file.
+fn library_with_one(camera: bool, tag: &str) -> (TestDir, Session, String, PathBuf) {
+    let dir = TestDir::new(tag);
+    if camera {
+        let (s, _, id) = dcp::library_with_profile(&dir);
+        let copy = PathBuf::from(&s.dcp_profiles[0].file);
+        return (dir, s, id, copy);
+    }
+    let mut s = Session::new().with_fs();
+    s.open_library(dir.join("lib"), true).unwrap();
+    let (id, _) = cube_profiles::import_on_first_photo(&mut s, &dir, &cube_profiles::warm_cube(5, 1.3, 0.6));
+    let copy = PathBuf::from(&s.lut_profiles[0].file);
+    (dir, s, id, copy)
+}
+
+/// What is in the place of a profile's copy is read only when a profile could be loaded from it: a named pipe, which has
+/// no end to read to, holds up neither the question nor the deletion.
+#[cfg(unix)]
+#[test]
+fn a_pipe_in_the_place_of_a_profile_does_not_hold_up_deleting_it() {
+    for camera in [false, true] {
+        for command in ["profile.deleteImported", if camera { "profile.deleteCamera" } else { "profile.deleteGroup" }] {
+            let (_dir, mut s, id, copy) = library_with_one(camera, "delete-pipe");
+            std::fs::remove_file(&copy).unwrap();
+            if !std::process::Command::new("mkfifo").arg(&copy).status().is_ok_and(|s| s.success()) {
+                lightcraft_testkit::skip!(System, "no mkfifo");
+            }
+            let mut params = json!({"id": id});
+            if command == "profile.deleteGroup" {
+                params = json!({"group": s.lut_profiles[0].group});
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let usage = s.execute("profile.usage", &params).unwrap();
+                params["expect"] = usage["state"].clone();
+                let r = s.execute(command, &params).map(|_| s.profile_info(&id).is_none());
+                let _ = tx.send(r.map_err(|e| e.to_string()));
+            });
+            let r = rx.recv_timeout(std::time::Duration::from_secs(60));
+            assert_eq!(r, Ok(Ok(true)), "{command}, camera profile: {camera}");
+            assert!(std::fs::symlink_metadata(&copy).is_err(), "{command}: the pipe is gone with the profile");
+        }
+    }
+}
+
+/// A file larger than any profile can be isn't read into memory to ask about it: it counts as one that can't be read.
+#[test]
+fn a_file_too_large_for_a_profile_is_not_read_to_ask_about_deleting_it() {
+    for camera in [false, true] {
+        let (_dir, mut s, id, copy) = library_with_one(camera, "delete-oversized");
+        let mut state = || s.execute("profile.usage", &json!({"id": id})).unwrap()["state"].clone();
+        let whole = state();
+        std::fs::File::create(&copy).unwrap().set_len((1 << 30) + 1).unwrap();
+        let oversized = state();
+        std::fs::remove_file(&copy).unwrap();
+        assert_eq!(oversized, state(), "camera profile: {camera}: as when there is no file");
+        assert_ne!(oversized, whole, "camera profile: {camera}: another file is another state");
+    }
+}

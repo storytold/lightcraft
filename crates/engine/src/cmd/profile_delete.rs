@@ -11,7 +11,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 
-use lightcraft_catalog::{Album, Op, PhotoId};
+use lightcraft_catalog::{Album, Op, PhotoId, safe_file};
 use lightcraft_develop::Profile;
 use serde_json::{Value, json};
 
@@ -69,8 +69,8 @@ fn state(s: &Session, ids: &[String], u: &Usage) -> String {
     let mut h = DefaultHasher::new();
     s.library.as_ref().map(|l| &l.dir).hash(&mut h);
     for (_, name, file) in entries(s, ids) {
-        // (none for one that can't be read)
-        (name, file, std::fs::read(file).ok()).hash(&mut h);
+        // (none for one that can't be read, or that no profile is loaded from: not a regular file, or too large)
+        (name, file, safe_file::read_regular(Path::new(file), super::lut_profiles::MAX_CUBE_BYTES).ok()).hash(&mut h);
     }
     let presets: Vec<&str> = u.presets.iter().filter_map(|i| s.presets.get(*i)).map(|p| p.id.as_str()).collect();
     (ids, presets, &u.photos, &u.recently_deleted, &u.for_album).hash(&mut h);
@@ -136,8 +136,9 @@ pub(super) fn delete(s: &mut Session, p: &Value, c: &str, ids: &[String]) -> Res
 
 /// Take the imported profiles `ids` (LUT or camera) out of the lists, the favourites and the recent list, and delete the
 /// library's copies of their files (never a file outside the library, nor one another profile uses). All or nothing: when
-/// one copy can't be removed (in use, no access) or the prefs can't be saved, every profile stays as it was, with its
-/// copy, and the error says so.
+/// one copy can't be set aside (in use, no access) or the prefs can't be saved, every profile stays as it was, with its
+/// copy, and the error says so. A copy set aside that then can't be removed doesn't bring its profile back: it is noted
+/// in the prefs and removed when the library opens.
 /// What a crash in between leaves is put right when the library opens ([`tidy_copies`]).
 fn remove_profiles(s: &mut Session, ids: &[String]) -> Result<()> {
     let luts = s.lut_profiles.iter().map(|x| (&x.id, &x.file));
