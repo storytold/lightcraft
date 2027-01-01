@@ -567,5 +567,17 @@
   "Remove “{name}” from the library?": "Kas eemaldada kaust „{name}“ fotokogust?",
   "{name} was not added: browser storage refused it ({e}). Free up space or back up and clear old photos.": "Faili „{name}“ ei lisatud, sest brauser ei saanud seda salvestada ({e}). Vabasta ruumi või varunda vanad fotod ja seejärel kustuta need.",
   "The profile “{name}” needs the original file, which is offline: its smart preview was made by an older version and can't render it. Reconnect the original or choose another profile.": "Profiili „{name}“ rakendamiseks on vaja originaalfaili, mis pole praegu kättesaadav. Nutikas eelvaade on loodud vanemas versioonis ja selle põhjal ei saa profiili rakendada. Taasta ühendus originaalfailiga või vali muu profiil.",
-  "The profile “{name}” can't be rendered from this file. Choose another profile.": "Sellele failile ei saa profiili „{name}“ rakendada. Vali muu profiil."
+  "The profile “{name}” can't be rendered from this file. Choose another profile.": "Sellele failile ei saa profiili „{name}“ rakendada. Vali muu profiil.",
+  "Projected from {sampled} of {photos} photos. Photos with more detail take more room.": "Hinnangu aluseks on {sampled} fotot kokku {photos} fotost. Detailirohkemad fotod vajavad rohkem ruumi.",
+  "about {size}": "umbes {size}",
+  "Photos hidden: {n} (View → Show Hidden Photos)": "Peidetud fotosid: {n} (Vaade → Näita peidetud fotosid)",
+  "Hide {n} Photos Until Restart": "Peida {n} fotot kuni taaskäivitamiseni",
+  "{n} hidden": "{n} peidetud",
+  " · {wrong} without a large preview: the stored size doesn't match the file (use Reload from Disk)": " · suure eelvaateta: {wrong}. Salvestatud suurus ei vasta failile (vali Laadi kettalt uuesti)",
+  " · {again} photo{plural} will follow with the new camera profile": " · uue kaameraprofiiliga töödeldavate fotode arv: {again}{plural:.0}",
+  "{name} is not yet developed from the raw data. Select it and choose Photo → Reload from Disk to try again. {why}": "Foto „{name}“ on veel toorandmetest ilmutamata. Uuesti proovimiseks vali foto ja seejärel Foto → Laadi kettalt uuesti. {why}",
+  "{names} are not yet developed from the raw data. Select them and choose Photo → Reload from Disk to try again. {why}": "Fotod {names} on veel toorandmetest ilmutamata. Uuesti proovimiseks vali need fotod ja seejärel Foto → Laadi kettalt uuesti. {why}",
+  "Export Group “{name}”": "Ekspordi rühm „{name}“",
+  " ({unsure} not confirmed: check with Locate)": " (kinnitamata: {unsure}. Kontrollimiseks vali Leia asukoht)",
+  " · not written to disk yet: {error}": " · veel kettale kirjutamata: {error}"
 }
