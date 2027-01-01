@@ -84,6 +84,14 @@ pub fn import_params(s: &Session, p: &Value) -> Result<ImportRequest> {
     {
         return Err(bad("library.import", "the {event} tag needs an event name for this import"));
     }
+    let keywords = strs(p, "keywords");
+    if mode.for_library(s) != crate::import::ImportMode::Add
+        && crate::import::entered_keywords(&keywords).is_empty()
+        && (matches!(&organize, crate::import::Organize::Template(t) if crate::import::folder_substitutes_keywords(t))
+            || rename.is_some_and(crate::import::uses_keywords))
+    {
+        return Err(bad("library.import", "the {keywords} tag needs keywords for this import"));
+    }
     let metadata_preset = str_param(p, "metadataPreset").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
     if let Some(n) = &metadata_preset
         && !s.metadata_presets.iter().any(|m| m.name.eq_ignore_ascii_case(n))
@@ -117,7 +125,6 @@ pub fn import_params(s: &Session, p: &Value) -> Result<ImportRequest> {
     {
         return Err(bad("library.import", format!("{path}: {}", crate::camera_import::ADD_REFUSED)));
     }
-    let keywords = strs(p, "keywords");
     for k in &keywords {
         s.catalog.check_keyword_name(k).map_err(|e| bad("library.import", e.to_string()))?;
     }

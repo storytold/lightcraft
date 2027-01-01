@@ -47,11 +47,13 @@ pub trait Backend {
 /// `(completed photos, total photos, next filename)`; false stops before the next photo.
 pub type ProgressHook = Box<dyn FnMut(usize, usize, &str) -> bool + Send>;
 
-/// Older engines ignore unknown import options, even for moves that remove the originals.
+/// Older engines ignore unknown import options, even for moves that remove the originals. `option` is a
+/// parameter (`event`) or a template tag (`{keywords}`).
 pub(crate) fn checked_import(option: &str, params: Value, mut call: impl FnMut(&str, Value) -> Result<Value, String>) -> Result<Value, String> {
     let commands = call("engine.commands", json!({}))?;
     let spec = commands.as_array().and_then(|list| list.iter().find(|c| c["id"] == "library.import")).and_then(|c| c["params"].as_str());
-    if !spec.is_some_and(|s| s.contains(&format!("{option}?:"))) {
+    let advertised = if option.starts_with('{') { option.to_string() } else { format!("{option}?:") };
+    if !spec.is_some_and(|s| s.contains(&advertised)) {
         return Err(format!("The connected LightCraft does not advertise {option}. Update the app before importing."));
     }
     call("engine.execute", json!({"command":"library.import","params":params}))

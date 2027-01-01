@@ -163,6 +163,20 @@ fn event_templates_cannot_start_a_move_on_an_older_desktop() {
     assert!(b.0.iter().any(|(m, _)| m == "engine.execute"));
 }
 
+/// An engine without the tag takes the keywords and would still move the files, into a folder called `{keywords}`.
+#[test]
+fn keyword_templates_cannot_start_a_move_on_an_older_desktop() {
+    let mut b = Recorder(vec![]);
+    let base = json!({"paths":["card/one.png"],"mode":"move","keywords":["Workshop"]});
+    for field in ["rename", "organize"] {
+        let mut args = base.clone();
+        args[field] = json!("{keywords}-{name}");
+        assert!(call_tool(&mut b, "cmd_library_import", &args).is_error);
+    }
+    assert!(!b.0.iter().any(|(m, _)| m == "engine.execute"));
+    assert!(!call_tool(&mut b, "cmd_library_import", &base).is_error, "keywords without the tag work as before");
+}
+
 #[test]
 fn event_support_is_checked_per_folder_but_not_across_parts_of_a_file_name() {
     let mut b = Recorder(vec![]);

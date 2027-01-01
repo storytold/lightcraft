@@ -509,6 +509,9 @@ fn options(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
                 controls::text(ui, "field:importEvent", "Event name", &mut d.event, "For this import only", f32::INFINITY);
             });
         }
+        if d.needs_keywords(app) {
+            keywords_row(ui, d);
+        }
         if let Some(example) = example_destination(app, d) {
             let t = Tokens::get(ui.ctx());
             let r = ui.label(egui::RichText::new(crate::i18n::tr_format!("Example: {example}", example = example)).color(t.text_dim));
@@ -641,10 +644,17 @@ fn options(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
             }
         });
     }
+    // (beside the tags that use them, else here)
+    if !d.needs_keywords(app) {
+        keywords_row(ui, d);
+    }
+    recipe_section(app, ui, d);
+}
+
+fn keywords_row(ui: &mut egui::Ui, d: &mut ImportDialog) {
     field(ui, "Keywords", |ui| {
         controls::text(ui, "field:importKeywords", "Keywords", &mut d.keywords, "comma, separated", f32::INFINITY);
     });
-    recipe_section(app, ui, d);
 }
 
 /// The remaining caret-aware native editors are never mounted by speculative layout.
@@ -912,9 +922,11 @@ pub fn example_backup(app: &LightcraftApp, d: &ImportDialog) -> Option<String> {
 /// The first selected photo's folders and name as the import gives them, under `root`.
 fn example_under(app: &LightcraftApp, d: &ImportDialog, root: String) -> Option<String> {
     let event = d.event.trim();
-    if d.needs_event(app) && event.is_empty() {
+    let keywords = lightcraft_engine::import::entered_keywords(&d.keywords());
+    if d.needs_event(app) && event.is_empty() || d.needs_keywords(app) && keywords.is_empty() {
         return None;
     }
+    let entered = lightcraft_engine::import::Entered { event, keywords: &keywords };
     let c = d.candidates.iter().zip(&d.checked).enumerate().find(|(i, (_, on))| **on && d.importable(*i)).map(|(_, (c, _))| c)?;
     let organize = match d.organize_param().ok()? {
         Some(o) => lightcraft_engine::import::Organize::parse(&o)?,
@@ -949,10 +961,10 @@ fn example_under(app: &LightcraftApp, d: &ImportDialog, root: String) -> Option<
     if let Some(info) = probe {
         q.meta = info.meta.clone();
     }
-    let name = if d.rename.trim().is_empty() { c.name.clone() } else { lightcraft_engine::import::file_name(d.rename.trim(), &q, 1, event) };
+    let name = if d.rename.trim().is_empty() { c.name.clone() } else { lightcraft_engine::import::file_name(d.rename.trim(), &q, 1, entered) };
     let sep = std::path::MAIN_SEPARATOR_STR;
     let mut parts = vec![root];
-    parts.extend(organize.import_folders(&q, event, has_capture, d.missing_date));
+    parts.extend(organize.import_folders(&q, entered, has_capture, d.missing_date));
     parts.push(name);
     Some(parts.join(sep))
 }

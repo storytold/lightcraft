@@ -1706,6 +1706,8 @@ impl ImportJob {
                         // (the templates read no develop setting: `q`'s are dropped, so no profile list is needed)
                         crate::sidecar::merge_into(&mut q, sc, &[], &self.now);
                     }
+                    let keywords = super::entered_keywords(&opts.keywords);
+                    let entered = super::Entered { event: &opts.event, keywords: &keywords };
                     let name = if let Some(template) = opts.rename.as_deref().filter(|t| !t.trim().is_empty()) {
                         let Some(seq) = self.seq else {
                             self.done.fetch_add(1, Relaxed);
@@ -1716,11 +1718,11 @@ impl ImportJob {
                             continue;
                         };
                         self.seq = seq.checked_add(1);
-                        Some(super::file_name(template, &q, seq, &opts.event))
+                        Some(super::file_name(template, &q, seq, entered))
                     } else {
                         None
                     };
-                    let folders = opts.organize.import_folders(&q, &opts.event, has_capture, opts.missing_date);
+                    let folders = opts.organize.import_folders(&q, entered, has_capture, opts.missing_date);
                     let dir = folders.iter().fold(root.to_path_buf(), |d, f| d.join(f));
                     let root = root.to_path_buf();
                     let backup = self.backup_root.clone();
