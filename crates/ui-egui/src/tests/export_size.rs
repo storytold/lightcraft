@@ -8,7 +8,8 @@ use crate::headless::Headless;
 use crate::state::Dialog;
 use crate::{LightcraftApp, Services};
 
-const T: Duration = Duration::from_secs(60);
+/// Two renders of 24 megapixels in a debug build, on a machine busy with other tests, take more than a minute.
+const T: Duration = Duration::from_secs(240);
 
 fn dialog() -> Headless {
     let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });

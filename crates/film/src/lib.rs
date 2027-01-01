@@ -36,6 +36,7 @@ pub mod analysis;
 pub mod color;
 pub mod film;
 pub mod frame;
+mod holder;
 pub mod look;
 pub mod measure;
 mod power;
@@ -47,8 +48,9 @@ pub mod tone;
 pub use analysis::{Analysis, ValueHistogram};
 pub use color::Encoding;
 pub use frame::{FilmFrame, Format, Method, NoFrame, find_frame};
+pub use holder::{Window, film_window};
 pub use look::{Look, WbPreset};
-pub use measure::{Frame, MeasureOptions, Measurement, Pool, measure_pooled};
+pub use measure::{Frame, MeasureOptions, Measurement, Pool, RollColor, measure_pooled};
 pub use preset::{PRESETS, Preset, SCAN_SPREAD, Sliders};
 pub use tone::Tone;
 
@@ -520,11 +522,16 @@ impl Converter {
 
 /// `out`, the conversion of `p` clipped at white, with the part of `p` above white. The toning took the colour of the
 /// clipped sample by the Saturation; a Saturation below 0 takes the colour of the part above white alike.
+///
+/// A channel goes above white no further than the second highest one. Densest film is where a scan runs out of signal in
+/// one channel first (blue, behind the orange mask), and that channel alone would run stops past the others: a blue patch
+/// in the brightest spot of the picture.
 fn lifted(p: [f32; 3], out: [f32; 3], h: Headroom) -> [f32; 3] {
     if p.iter().all(|v| *v <= 1.0) {
         return out;
     }
-    let mut lift = p.map(|v| past_white(v, h.slope));
+    let second = p[0].min(p[1]).max(p[0].max(p[1]).min(p[2]));
+    let mut lift = p.map(|v| past_white(v.min(second), h.slope));
     if h.chroma < 1.0 {
         let y = color::luminance(lift);
         lift = lift.map(|v| y + (v - y) * h.chroma);
@@ -996,6 +1003,28 @@ mod tests {
         }
         let srgb = Converter::new(&film, &Params::default(), Encoding::Srgb, None);
         assert_eq!(srgb.with_headroom(), srgb);
+    }
+
+    /// Densest film with no signal left in blue is white, not blue. Two channels above white still go on, and take the
+    /// third along no further than the second.
+    #[test]
+    fn a_channel_alone_above_white_stays_with_the_others() {
+        let (black, white) = ([0.5f32, 0.3, 0.045], [0.1f32, 0.05, 0.004]);
+        let film = Analysis::from_scan_values([0.57, 0.33, 0.05], black, white, Encoding::Linear).unwrap();
+        for p in [Params::default(), Params { tone: Tone::Film, range: 5.0, ..Params::default() }] {
+            let c = Converter::new(&film, &p, Encoding::Linear, None).with_headroom();
+            let mut t = std::boxed::Box::new(Tables::blank());
+            c.tables(&mut t);
+            // (density as a fraction of each channel's range from black to white)
+            let at = |u: [f32; 3]| [0, 1, 2].map(|ch| black[ch] * libm::powf(white[ch] / black[ch], u[ch]));
+            for convert in [&(|n| c.convert(n)) as &dyn Fn([f32; 3]) -> [f32; 3], &|n| c.convert_with(&t, n)] {
+                let [r, g, b] = convert([white[0], white[1], 0.0]);
+                assert!(b <= 1.02 * r.max(g), "no blue left in the scan: {r} {g} {b}");
+                let ([r, g, b], [_, g1, b1]) = (convert(at([0.9, 1.1, 1.4])), convert(at([0.9, 1.2, 1.4])));
+                assert!(r < g && g > 1.0 && (b - g).abs() < 0.02 * g, "{r} {g} {b}");
+                assert!(g1 > g && b1 > b, "{g1} {b1} over {g} {b}");
+            }
+        }
     }
 
     /// Saturation at its end leaves no colour above white either, as it leaves none below, and neither does a

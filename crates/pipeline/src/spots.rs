@@ -256,7 +256,7 @@ impl SourceProxy {
         }
         let mut img = frame.sample(src, w, h);
         // the spot renders on the positive, so its source is chosen there
-        crate::negative::apply_in(&mut img, s, Some(&frame));
+        crate::negative::apply_in(&mut img, info, s, Some(&frame));
         Some(SourceProxy { img, frame })
     }
 
@@ -1340,7 +1340,7 @@ mod tests {
         let mut on = off.clone();
         on.negative.enabled = true;
         let pick = |img: &Rgb32f, s: &DevelopSettings| pick_source(img, &crate::SourceInfo::default(), s, &spot, None).unwrap();
-        let (of_scan, of_positive) = (pick(&scan, &off), pick(&positive(&scan, &on), &off));
+        let (of_scan, of_positive) = (pick(&scan, &off), pick(&positive(&scan, &crate::SourceInfo::default(), &on), &off));
         assert!(of_scan.x > 0.0 && of_positive.x < 0.0, "the fixture tells the scan from the positive: {of_scan:?} {of_positive:?}");
         let got = pick(&scan, &on);
         assert!(got.x < 0.0, "{got:?}, on the positive {of_positive:?}");

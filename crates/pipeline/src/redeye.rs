@@ -144,12 +144,12 @@ fn detect_in(src: &Rgb32f, o: Orientation, ow: f64, oh: f64, eye: &RedEye, negat
 
 /// Resolve the eyes of `s` for a `w × h` render of `frame` (`ppl` = output pixels per long-edge
 /// unit). `src` is the source as it is: a negative is converted here, where it is read.
-pub fn resolve(src: &Rgb32f, s: &DevelopSettings, frame: &Frame, w: usize, h: usize, ppl: f64) -> Vec<EyeK> {
+pub fn resolve(src: &Rgb32f, info: &crate::SourceInfo, s: &DevelopSettings, frame: &Frame, w: usize, h: usize, ppl: f64) -> Vec<EyeK> {
     let eyes = &s.red_eye;
     if eyes.is_empty() {
         return Vec::new();
     }
-    let negative = Pixels::of(s);
+    let negative = Pixels::of(s, info);
     let to_out = frame.norm_to_out(w, h);
     eyes.iter()
         .take(lightcraft_develop::MAX_RED_EYES)
@@ -282,8 +282,8 @@ mod tests {
         on.red_eye.push(RedEye { center: Point::new(0.47, 0.5), rx: 0.1, ry: 0.08, ..Default::default() });
         let mut off = on.clone();
         off.negative.enabled = false;
-        let run = |img: &Rgb32f, s: &DevelopSettings| resolve(img, s, &Frame::new(200, 100, s, true), 200, 100, 200.0);
-        let of_positive = run(&positive(&scan, &on), &off);
+        let run = |img: &Rgb32f, s: &DevelopSettings| resolve(img, &crate::SourceInfo::default(), s, &Frame::new(200, 100, s, true), 200, 100, 200.0);
+        let of_positive = run(&positive(&scan, &crate::SourceInfo::default(), &on), &off);
         assert_ne!(of_positive, run(&scan, &off), "the fixture tells the scan from the positive");
         assert_eq!(run(&scan, &on), of_positive);
     }
@@ -294,7 +294,7 @@ mod tests {
         let src = eye_image(40, 20, 18.0, 10.0, 2.0, [0.5, 0.04, 0.04]);
         let s = lightcraft_develop::DevelopSettings { red_eye: vec![RedEye::default(); 10_000], ..Default::default() };
         let frame = Frame::new(40, 20, &s, true);
-        let eyes = resolve(&src, &s, &frame, 40, 20, 40.0);
+        let eyes = resolve(&src, &crate::SourceInfo::default(), &s, &frame, 40, 20, 40.0);
         assert_eq!(eyes.len(), lightcraft_develop::MAX_RED_EYES);
     }
 

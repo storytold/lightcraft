@@ -16,7 +16,7 @@ pub struct LocalTone {
 
 /// Whether the render applies the source's local tone mapping.
 pub fn enabled(info: &SourceInfo, s: &DevelopSettings) -> bool {
-    s.profile.camera_local_tone && info.raw && info.local_tone.is_some()
+    s.profile.camera_local_tone && crate::negative::raw_tone(s, info) && info.local_tone.is_some()
 }
 
 /// Multiply the resampled, not yet white-balanced source `img` (the output frame of `p`) by the

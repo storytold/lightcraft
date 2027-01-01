@@ -90,15 +90,15 @@ pub(super) fn edit_if_changed(
 }
 
 /// The value of a control as its slider shows it: [`controls::get`], and for Convert Negative's Dynamic Range the
-/// automatic number while none is set. That slider is in Advanced, so in Simple too this is Advanced's range, which the
-/// conversion then leaves alone.
-pub(super) fn shown_value(d: &DevelopSettings, id: &str) -> Option<f64> {
+/// automatic number while none is set (`raw`: the photo is a raw). That slider is in Advanced, so in Simple too this is
+/// Advanced's range, which the conversion then leaves alone.
+pub(super) fn shown_value(d: &DevelopSettings, id: &str, raw: bool) -> Option<f64> {
     if id != controls::RANGE {
         return controls::get(d, id);
     }
     let mut d = d.clone();
     d.negative.advanced = true;
-    Some(lightcraft_pipeline::negative::dynamic_range(&d))
+    Some(lightcraft_pipeline::negative::dynamic_range(&d, raw))
 }
 
 fn store_edit(s: &mut Session, id: PhotoId, d: DevelopSettings, label: &str, names_wb: bool, resolved: bool) -> Result<Value> {
@@ -566,7 +566,7 @@ pub(super) fn subject_point(s: &mut Session, id: PhotoId, c: &str) -> Result<(Po
         None => {
             let src = s.source_now(id, SourceLevel::Thumb).map_err(|e| bad(c, e))?;
             let info = s.source_info(id);
-            let p = lightcraft_pipeline::lens_blur::subject_point(&src, &d, info.mattes.as_deref())
+            let p = lightcraft_pipeline::lens_blur::subject_point(&src, &info, &d, info.mattes.as_deref())
                 .ok_or_else(|| bad(c, "the photo has no picture to look for a subject in"))?;
             (p, "photo")
         }
@@ -712,7 +712,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 d.wb.mode = WbMode::Custom;
             }
-            let v = shown_value(&d, &c).unwrap_or(spec.default);
+            let v = shown_value(&d, &c, info.raw).unwrap_or(spec.default);
             controls::set(&mut d, &c, v + delta);
             refit_crop_angle(c == CROP_ANGLE, before, &mut d, dims);
             s.names_wb = c.starts_with("wb.");
@@ -804,7 +804,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Update to Current Process",
                 ["Photo"],
                 None,
-                "{ids?}: moves the target photos (`ids`, else the selection) that are on an older rendering process to the current one, as one undo step (their look can change; the sliders keep their values; see docs/process-versions.md). Enabled while a selected photo is on an older process; named photos are checked themselves (each must exist, one must be on an older process) → {changed, process}",
+                "{ids?}: moves the target photos (`ids`, else the selection) that are on an older rendering process to the current one, as one undo step (their look can change; the sliders keep their values; see docs/process-versions.md). Enabled while a selected photo is on an older process; named photos are checked themselves (each must exist, one must be on an older process) → {changed, process, measureAgain?: how many of them are raws of a negative (its conversion on or off) with a measurement, a film base or a gray point read in other channels than the new process converts in. They are kept: develop.negative with measure: true reads the scan again, and develop.negativePick replaces a pick}",
                 has_outdated_process,
                 |s, p| {
                     const C: &str = "develop.updateProcess";
@@ -814,17 +814,32 @@ pub fn specs() -> Vec<CommandSpec> {
                         Some(ids) => ids,
                         None => s.targets(p)?,
                     };
-                    let ops: Vec<Op> = targets
-                        .into_iter()
-                        .filter_map(|id| s.develop_of(id).map(|d| (id, d)))
-                        .filter(|(_, d)| d.process.is_outdated())
-                        .filter_map(|(id, d)| s.develop_op(id, DevelopSettings { process: ProcessVersion::LATEST, ..(*d).clone() }, LABEL))
-                        .collect();
+                    let mut again = 0;
+                    let mut ops: Vec<Op> = Vec::new();
+                    for (id, d) in targets.into_iter().filter_map(|id| s.develop_of(id).map(|d| (id, d))) {
+                        if !d.process.is_outdated() {
+                            continue;
+                        }
+                        let new = DevelopSettings { process: ProcessVersion::LATEST, ..(*d).clone() };
+                        // (what was read stays: a measurement may be a roll's, and a pick is the user's)
+                        let raw = s.source_info(id).raw;
+                        let n = &d.negative;
+                        let stale = (n.measured.is_some() || n.base.is_some() || n.gray.is_some())
+                            && lightcraft_pipeline::negative::Channels::of(&d, raw) != lightcraft_pipeline::negative::Channels::of(&new, raw);
+                        if let Some(op) = s.develop_op(id, new, LABEL) {
+                            again += usize::from(stale);
+                            ops.push(op);
+                        }
+                    }
                     let n = ops.len();
                     if n > 0 {
                         s.commit(LABEL, Op::Batch { ops })?;
                     }
-                    Ok(json!({"changed": n, "process": ProcessVersion::LATEST}))
+                    let mut out = json!({"changed": n, "process": ProcessVersion::LATEST});
+                    if again > 0 {
+                        out["measureAgain"] = json!(again);
+                    }
+                    Ok(out)
                 }
             )
         },
@@ -1024,7 +1039,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let src = s.source_now(id, SourceLevel::Thumb).map_err(|e| bad("develop.autoBwMix", e))?;
                 let info = s.source_info(id);
                 let d = s.develop_of(id).unwrap_or_default();
-                let m = lightcraft_pipeline::auto::auto_bw_mix(&lightcraft_pipeline::negative::positive(&src, &d), &info, &d);
+                let m = lightcraft_pipeline::auto::auto_bw_mix(&lightcraft_pipeline::negative::positive(&src, &info, &d), &info, &d);
                 edit(s, "develop.autoBwMix", "Auto B&W Mix", |d| {
                     d.treatment = Treatment::Bw;
                     let b = &mut d.bw_mix;
@@ -1060,7 +1075,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     };
                     let info = s.source_info(id);
                     let d = s.develop_of(id).unwrap_or_default();
-                    let a = lightcraft_pipeline::auto::auto_tone(&lightcraft_pipeline::negative::positive(&src, &d), &info, &d);
+                    let a = lightcraft_pipeline::auto::auto_tone(&lightcraft_pipeline::negative::positive(&src, &info, &d), &info, &d);
                     if first.is_none() {
                         first = Some(serde_json::to_value(a).unwrap_or_default());
                     }
@@ -1146,7 +1161,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     (WbMode::AsShot, _) => (info.as_shot_temp, info.as_shot_tint),
                     (_, Some(src)) => {
                         let d = s.develop_of(id).unwrap_or_default();
-                        lightcraft_pipeline::auto::auto_wb(&lightcraft_pipeline::negative::positive(&src, &d), &info)
+                        lightcraft_pipeline::auto::auto_wb(&lightcraft_pipeline::negative::positive(&src, &info, &d), &info)
                     }
                     (m, None) => m
                         .preset()
@@ -1186,7 +1201,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let id = active(s, "develop.wbPick")?;
                 let (src, info) = s.wb_source_now(id, true).map_err(|e| bad("develop.wbPick", e))?;
                 let d = s.develop_of(id).unwrap_or_default();
-                let positive = lightcraft_pipeline::negative::pixel_converter(&d);
+                let positive = lightcraft_pipeline::negative::pixel_converter(&d, &info);
                 let side = wb_sample::actual_side(size, src.width.max(src.height));
                 let patch = lightcraft_raster::Rgb32f::filled(4, 4, wb_sample::sample_point_with(&src, d.orientation, x, y, side, positive));
                 let (t, tint) = lightcraft_pipeline::auto::auto_wb(&patch, &info);
@@ -1241,7 +1256,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 // resets it.
                 // a converted negative is picked on its positive, as the render shows it
                 // (always the 5×5 of the thumbnail-level source)
-                let sample = wb_sample::sample_point_with(&src, d.orientation, x, y, 5, lightcraft_pipeline::negative::pixel_converter(&d));
+                let sample = wb_sample::sample_point_with(&src, d.orientation, x, y, 5, lightcraft_pipeline::negative::pixel_converter(&d, &info));
                 let c = lightcraft_pipeline::local::wb_matrix_for(&info, &d.effective()).map_or(sample, |m| {
                     [
                         m[0][0] * sample[0] + m[0][1] * sample[1] + m[0][2] * sample[2],
@@ -1982,7 +1997,7 @@ pub fn specs() -> Vec<CommandSpec> {
                             }
                         }
                         let before = nd.crop.geometry;
-                        let v = shown_value(&nd, &ctl).unwrap_or(spec.default);
+                        let v = shown_value(&nd, &ctl, s.source_info(id).raw).unwrap_or(spec.default);
                         controls::set(&mut nd, &ctl, v + delta);
                         refit_crop_angle(ctl == CROP_ANGLE, before, &mut nd, crop_dims(s, id));
                         if ctl == "wb.temp" || ctl == "wb.tint" {

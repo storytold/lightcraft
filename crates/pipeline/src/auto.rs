@@ -97,10 +97,17 @@ pub fn scene_log_mean(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> O
     measure(src, info, s, Measurement::Tone, craft_develop::auto::scene_log_mean)
 }
 
-/// Auto tone settings for `src`.
+/// Auto tone settings for `src`. Those of a scene are made for a raw: they give its flat, unexposed light an exposure
+/// and contrast. The positive of a negative ([`crate::negative::carried`]) has its white and the film's contrast from
+/// the conversion, so it keeps them, and Auto only makes up for the mid-tones a long Dynamic Range darkens
+/// ([`crate::negative::range_lift`]).
 pub fn auto_tone(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> AutoTone {
     let mut a = measure(src, info, s, Measurement::Tone, craft_develop::auto::auto_tone);
-    let [exp, con, hi, sh, wh, bl, vib, sat] = crate::profiles::slider_deltas(
+    if crate::negative::carried(s) {
+        let exposure = (crate::negative::range_lift(s, info.raw) * 100.0).round() / 100.0;
+        a = AutoTone { exposure, vibrance: a.vibrance, saturation: a.saturation, ..AutoTone::default() };
+    }
+    let mut deltas = crate::profiles::slider_deltas(
         s,
         info,
         [
@@ -114,6 +121,11 @@ pub fn auto_tone(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> AutoTo
             "color.saturation",
         ],
     );
+    if crate::negative::carried(s) {
+        // (what a profile adds to the light is part of the light Auto keeps)
+        deltas[..6].fill(0.0);
+    }
+    let [exp, con, hi, sh, wh, bl, vib, sat] = deltas;
     a.exposure = (a.exposure - exp).clamp(-5.0, 5.0);
     a.contrast = (a.contrast - con).clamp(-100.0, 100.0);
     a.highlights = (a.highlights - hi).clamp(-100.0, 100.0);
@@ -167,7 +179,7 @@ const CAST_TINT: f64 = 4.0;
 pub fn auto_fix(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> DevelopSettings {
     let mut d = s.clone();
     // a negative is measured as the positive it converts to, as Auto Settings does
-    let src = &*crate::negative::positive(src, s);
+    let src = &*crate::negative::positive(src, info, s);
     let (temp, tint) = auto_wb(src, info);
     let (now_temp, now_tint) = current_wb(info, s);
     let mired = |t: f64| 1.0e6 / t.max(1.0);
@@ -211,6 +223,70 @@ mod tests {
             assert_eq!(auto_tone(&src, &info, &s).exposure, 0.0);
             assert_eq!(auto_bw_mix(&src, &info, &s), auto_bw_mix(&src, &info, &plain));
         }
+    }
+
+    /// A negative of a scene `stops` long, evenly spread from black to white, converted in `process`.
+    fn negative_of(stops: f32, process: lightcraft_develop::Process) -> (Rgb32f, DevelopSettings) {
+        let src = Rgb32f::from_fn(256, 32, |x, _| [0.6 * (-0.6 * stops * x as f32 / 255.0).exp2(); 3]);
+        let mut s = DevelopSettings { process: process.version(), ..Default::default() };
+        s.negative.enabled = true;
+        s.negative.measured = Some(crate::negative::measure(&src, &s, false, 0.0, false).unwrap());
+        (src, s)
+    }
+
+    /// Auto leaves a positive as light as the conversion made it, or lighter when its range is long. The light of an
+    /// imported profile stays too.
+    #[test]
+    fn auto_never_darkens_a_converted_photo() {
+        use lightcraft_develop::Process;
+        let mut info = SourceInfo::default();
+        let mut look = DevelopSettings::default();
+        (look.light.exposure, look.light.contrast) = (0.7, 30.0);
+        let look = crate::imported::Registration { look: Some(crate::profiles::Look::new(&look, true)), ..Default::default() };
+        info.profiles.set("test:light", look);
+        let auto_with = |profile: &str, stops: f32, process: Process| {
+            let (src, mut s) = negative_of(stops, process);
+            if !profile.is_empty() {
+                s.profile.id = profile.into();
+            }
+            let a = auto_tone(&crate::negative::positive(&src, &info, &s), &info, &s);
+            let mut after = s.clone();
+            after.light = lightcraft_develop::Light {
+                exposure: a.exposure,
+                contrast: a.contrast,
+                highlights: a.highlights,
+                shadows: a.shadows,
+                whites: a.whites,
+                blacks: a.blacks,
+            };
+            let mean = |s: &DevelopSettings| {
+                let img = crate::render(&src, &info, s, &crate::RenderRequest::fit(256, 32)).image;
+                img.data.iter().map(|p| f64::from(p[1])).sum::<f64>() / img.data.len() as f64
+            };
+            (mean(&after) - mean(&s), a.exposure)
+        };
+        let auto = |stops, process| auto_with("", stops, process);
+        let [short, ordinary, long, longer] = [3.0, 5.0, 7.0, 8.5].map(|stops| auto(stops, Process::LATEST));
+        assert!(short.0 >= 0.0 && ordinary.0 >= 0.0 && long.0 > 0.0, "{short:?} {ordinary:?} {long:?}");
+        assert!(short.1 <= long.1 && long.1 < longer.1, "a longer range is lifted more: {long:?} {longer:?}");
+        let profiled = auto_with("test:light", 5.0, Process::LATEST);
+        assert!(profiled.0 >= 0.0, "with a profile that has light of its own: {profiled:?}");
+        assert!(auto(5.0, Process::V48).0 < 0.0, "earlier processes keep the recipe for a scene");
+    }
+
+    /// Only a photo that converts a negative since V53 has the positive's Auto: with the section off, or converted by an
+    /// earlier process, it is the one of the pixels it is given.
+    #[test]
+    fn auto_of_other_photos_is_that_of_their_pixels() {
+        let info = SourceInfo::default();
+        let (src, converted) = negative_of(6.0, lightcraft_develop::Process::V48);
+        let positive = crate::negative::positive(&src, &info, &converted);
+        let plain = DevelopSettings { negative: Default::default(), ..converted.clone() };
+        assert_eq!(auto_tone(&positive, &info, &converted), auto_tone(&positive, &info, &plain));
+        let (src, mut off) = negative_of(6.0, lightcraft_develop::Process::LATEST);
+        assert_ne!(auto_tone(&src, &info, &off), auto_tone(&src, &info, &DevelopSettings::default()));
+        off.set_section_enabled("negative", false);
+        assert_eq!(auto_tone(&src, &info, &off), auto_tone(&src, &info, &DevelopSettings::default()));
     }
 
     #[test]

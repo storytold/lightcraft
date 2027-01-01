@@ -466,8 +466,14 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             }
             done_button(app, ui);
         });
-        // (several frames selected: the roll's frames measured together, one measurement for all of them)
-        if app.session.selected().len() > 1 && text_button(ui, "negative-roll", "Measure Selection as a Roll", false).clicked() {
+        // (several frames selected: they are measured as the frames of one roll)
+        if app.session.selected().len() > 1
+            && text_button(ui, "negative-roll", "Measure Selection as a Roll", false)
+                .on_hover_text(crate::i18n::tr(
+                    "Each frame keeps its own brightness and takes the color of the roll. Photos on a process before V53 share one measurement instead.",
+                ))
+                .clicked()
+        {
             // (a slider drag still open on one of the frames would make the command refuse)
             app.end_drag();
             if let Err(e) = app.run("develop.negativeRoll", json!({})) {
@@ -495,7 +501,8 @@ const RESET_RANGE: f64 = 0.0;
 fn range_slider(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings) {
     let Some(spec) = controls::find(controls::RANGE) else { return };
     let spec = ControlSpec { default: RESET_RANGE, ..*spec };
-    let shown = lightcraft_pipeline::negative::dynamic_range(d);
+    let raw = app.session.active().is_some_and(|id| app.session.source_info(id).raw);
+    let shown = lightcraft_pipeline::negative::dynamic_range(d, raw);
     let out = crate::widgets::slider_salted(ui, &spec, shown, true, None, egui::Id::unique(app.session.active()));
     crate::panels::edit::apply_slider_out(app, &spec, out, |app, v| {
         if v == RESET_RANGE {

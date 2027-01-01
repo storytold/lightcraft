@@ -7,6 +7,7 @@ use std::ops::Deref;
 use lightcraft_develop::{DevelopSettings, Process};
 
 use crate::SourceInfo;
+use crate::negative::raw_tone;
 
 pub use craft_develop::light_v3::{FITS, Fit, LUT_N, Mode, Operator, PRO_Y, Unpacked, law, prophoto_matrices};
 
@@ -35,22 +36,26 @@ pub fn applies(s: &DevelopSettings, info: &SourceInfo) -> bool {
     crate::proraw::active(s, info).is_none()
         && (even_blacks(s, info)
             || rendered_blacks(s, info)
-            || craft_develop::light_v3::applies(&crate::bridge::to_craft_settings(s), info.raw, camera_curve(s, info)))
+            || craft_develop::light_v3::applies(&crate::bridge::to_craft_settings(s), raw_tone(s, info), camera_curve(s, info)))
 }
 
 /// Whether global Blacks on `info` is V31's even operator ([`linear_blacks`]): a raw from process V31 with Blacks
 /// set, on its own camera curve, on the fitted default curve ([`crate::default_tone`]) or on the generic curve,
 /// whose tone map then leaves Blacks out ([`crate::finish::base_tone`]). Never on the ProRAW chain.
 pub(crate) fn even_blacks(s: &DevelopSettings, info: &SourceInfo) -> bool {
-    info.raw && s.process.process() >= Process::V31 && s.light.blacks.is_finite() && s.light.blacks != 0.0 && crate::proraw::active(s, info).is_none()
+    raw_tone(s, info)
+        && s.process.process() >= Process::V31
+        && s.light.blacks.is_finite()
+        && s.light.blacks != 0.0
+        && crate::proraw::active(s, info).is_none()
 }
 
-/// Whether global Blacks on `info` is V4's Blacks operator on a rendered source (issue #7268): not a raw, from process
-/// V50, with Blacks below 0. The tone map then leaves Blacks out ([`crate::finish::base_tone`]); Contrast stays in it.
+/// Whether global Blacks on `info` is V4's Blacks operator on a rendered source (issue #7268): not a raw's scene
+/// ([`raw_tone`]), from process V50, with Blacks below 0. The tone map then leaves Blacks out ([`crate::finish::base_tone`]); Contrast stays in it.
 /// The operator keeps hue ([`LightOps::hue_preserving`]): per channel, the middle one of a dark saturated colour
 /// reaches black early, which turns orange into red.
 pub(crate) fn rendered_blacks(s: &DevelopSettings, info: &SourceInfo) -> bool {
-    !info.raw && s.process.process() >= Process::V50 && s.light.blacks.is_finite() && s.light.blacks < 0.0
+    !raw_tone(s, info) && s.process.process() >= Process::V50 && s.light.blacks.is_finite() && s.light.blacks < 0.0
 }
 
 /// Whether `info` renders on a camera curve: its own tone, or (process V22) the fitted default curve, even when no
@@ -79,7 +84,7 @@ impl LightOps {
             hue_preserving = true;
             vec![Operator::new(FITS[1], s.light.blacks)?]
         } else {
-            let inner = craft_develop::light_v3::LightOps::new(&crate::bridge::to_craft_settings(s), info.raw, camera);
+            let inner = craft_develop::light_v3::LightOps::new(&crate::bridge::to_craft_settings(s), raw_tone(s, info), camera);
             return inner.map(|inner| LightOps { inner, hue_preserving });
         };
         let (to_pro, from_pro) = prophoto_matrices();

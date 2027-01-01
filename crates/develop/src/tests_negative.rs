@@ -45,11 +45,11 @@ fn untrusted_values_are_kept_in_range() {
     let mut v = on().to_json();
     v["negative"]["range"] = json!(99.0);
     v["negative"]["exposure"] = json!(-40.0);
-    v["negative"]["base"] = json!([5.0, -1.0, 0.5]);
+    v["negative"]["base"] = json!([5.0, -4.0, 0.5]);
     v["negative"]["measured"]["balance"] = json!([100.0, 0.0, 1.0]);
     let n = DevelopSettings::from_untrusted_json(&v).unwrap().negative;
     assert_eq!((n.range, n.exposure), (10.0, -5.0));
-    assert_eq!(n.base, Some([1.0, 0.0, 0.5]));
+    assert_eq!(n.base, Some([2.0, -1.0, 0.5]));
     assert_eq!(n.measured.unwrap().balance, [2.5, 0.4, 1.0]);
 }
 
@@ -64,8 +64,8 @@ fn a_measurement_without_a_balance_has_none() {
 
 #[test]
 fn not_a_number_becomes_the_default() {
-    let n = Negative { range: f64::NAN, contrast: f64::INFINITY, gray: Some([f64::NAN, 0.5, 2.0]), ..Negative::default() }.sanitized();
-    assert_eq!((n.range, n.contrast, n.gray), (3.0, 0.0, Some([0.0, 0.5, 1.0])));
+    let n = Negative { range: f64::NAN, contrast: f64::INFINITY, gray: Some([f64::NAN, 0.5, 20.0]), ..Negative::default() }.sanitized();
+    assert_eq!((n.range, n.contrast, n.gray), (3.0, 0.0, Some([0.0, 0.5, 2.0])));
 }
 
 #[test]

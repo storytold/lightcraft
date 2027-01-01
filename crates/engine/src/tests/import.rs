@@ -9699,22 +9699,26 @@ fn an_import_that_converts_a_negative_measures_the_scan() {
     use crate::import::ImportOptions;
     let src = temp_dir("negative-import-measured");
     write_scan_png(&src.join("one.png"), 40, 200, 140);
+    // (a raw is measured in other channels)
+    std::fs::write(src.join("raw.dng"), crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
     let mut s = Session::new().with_fs();
     let preset = converting_preset("user.2.convert", json!({}));
-    let report = import_report(&mut s, &src, &["one.png"], ImportOptions { preset: Some(preset), ..Default::default() });
+    let report = import_report(&mut s, &src, &["one.png", "raw.dng"], ImportOptions { preset: Some(preset), ..Default::default() });
     assert!(report.not_measured.is_empty(), "{:?}", report.not_measured);
-    let p = photo_named(&s, "one.png");
-    assert!(p.develop.negative.enabled);
-    assert_eq!(p.develop.negative.measure_border, 0.2, "the preset's border");
-    let imported = p.develop.negative.measured.expect("measured by the import");
-    // measured again by the command on the photo as imported
-    s.execute("library.select", &json!({"ids": [p.id.0]})).unwrap();
-    s.execute("develop.negative", &json!({"measure": true})).unwrap();
-    let again = s.develop_of(p.id).unwrap().negative.measured.expect("measured");
-    assert_eq!(imported, again, "the same measurement");
-    // the border matters: the same crop at another one reads other numbers
-    s.execute("develop.negative", &json!({"border": 8.0})).unwrap();
-    assert_ne!(s.develop_of(p.id).unwrap().negative.measured, Some(imported));
+    for name in ["one.png", "raw.dng"] {
+        let p = photo_named(&s, name);
+        assert!(p.develop.negative.enabled);
+        assert_eq!(p.develop.negative.measure_border, 0.2, "the preset's border");
+        let imported = p.develop.negative.measured.expect("measured by the import");
+        // measured again by the command on the photo as imported
+        s.execute("library.select", &json!({"ids": [p.id.0]})).unwrap();
+        s.execute("develop.negative", &json!({"measure": true})).unwrap();
+        let again = s.develop_of(p.id).unwrap().negative.measured.expect("measured");
+        assert_eq!(imported, again, "the same measurement");
+        // the border matters: the same crop at another one reads other numbers
+        s.execute("develop.negative", &json!({"border": 8.0})).unwrap();
+        assert_ne!(s.develop_of(p.id).unwrap().negative.measured, Some(imported));
+    }
     let _ = std::fs::remove_dir_all(src);
 }
 
@@ -9997,6 +10001,59 @@ fn the_import_look_of_a_converted_import_gets_the_auto_of_its_own_unconverted_po
     assert_ne!((look.wb.temp, look.wb.tint), (3000.0, 40.0), "not the preset's numbers");
     assert_ne!((look.wb.temp, look.wb.tint), (p.develop.wb.temp, p.develop.wb.tint), "not the converted positive's Auto");
     let _ = std::fs::remove_dir_all(src);
+}
+
+/// A scan whose sidecar converts it on an older process, and whose import look converts it on the current one, is measured
+/// for each as it converts: a raw in its channels, also when only one of them can be, and any scan with the film holder
+/// in view or without.
+#[test]
+fn an_import_look_on_another_process_has_its_own_measurement() {
+    use lightcraft_develop::{DevelopSettings, Process};
+    use lightcraft_pipeline::negative::measure;
+    use std::sync::Arc;
+
+    let dir = super::TestDir::new("negative-import-older-process");
+    let ramp = super::negative::orange_ramp;
+    let mut held = ramp(0.1);
+    held.data.iter_mut().enumerate().filter(|(i, _)| i % 96 < 24).for_each(|(_, v)| *v = [0.0005; 3]);
+    let cases = [("a raw with a faint blue", "one.arw", ramp(0.012)), ("a raw", "one.arw", ramp(0.1)), ("a PNG with a holder", "two.png", held)];
+    for (what, file, scan) in cases {
+        let raw = file == "one.arw";
+        // (the file's own defaults, so that the process is all that sets its scan apart from the look's)
+        let defaults = if raw { DevelopSettings::for_raw(5500.0, 0.0) } else { DevelopSettings::default() };
+        let mut older = DevelopSettings { process: Process::V48.version(), ..defaults };
+        older.negative.enabled = true;
+        std::fs::write(dir.join(file), b"mock scan").unwrap();
+        let packet = lightcraft_meta::write_xmp_lc(&Default::default(), &[("settings", &serde_json::to_string(&older).unwrap())]);
+        std::fs::write(dir.join(file).with_extension("xmp"), packet).unwrap();
+        let mut s = Session::new().with_fs();
+        s.media.file_probe = Some(Arc::new(move |_| {
+            Ok(crate::media::ProbeInfo {
+                kind: if raw { lightcraft_catalog::MediaKind::Raw } else { lightcraft_catalog::MediaKind::Image },
+                format: if raw { "ARW" } else { "PNG" }.into(),
+                width: 96,
+                height: 64,
+                ..Default::default()
+            })
+        }));
+        let decoded = scan.clone();
+        let info = lightcraft_pipeline::SourceInfo { raw, ..Default::default() };
+        s.media.file_loader = Some(Arc::new(move |_, _, _| Ok((decoded.clone(), info.clone()))));
+        let default = lightcraft_develop::Preset {
+            settings: json!({"negative": {"enabled": true, "measure_neutral": false}}),
+            ..converting_preset("user.0.convert", json!({}))
+        };
+        (s.import_defaults.raw_preset, s.import_defaults.other_preset) = (Some(default.id.clone()), Some(default.id.clone()));
+        s.presets.push(default);
+        let p = import_with_opts(&mut s, &dir, file, Default::default());
+        let expected = |d: &DevelopSettings| measure(&scan, d, raw, lightcraft_develop::DEFAULT_MEASURE_BORDER, false).ok();
+        assert_eq!(p.develop.process.process(), Process::V48);
+        assert_eq!(p.develop.negative.measured, expected(&older), "{what}: the settings");
+        s.execute("library.select", &json!({"ids": [p.id.0], "active": p.id.0})).unwrap();
+        s.execute("develop.reset", &json!({})).unwrap();
+        let reset = s.develop_of(p.id).unwrap().negative.measured;
+        assert!(reset.is_some() && reset == expected(&DevelopSettings::default()), "{what}: after Reset, {reset:?}");
+    }
 }
 
 /// An infrared negative and its stock Before look each get the Auto of their own decode and conversion.

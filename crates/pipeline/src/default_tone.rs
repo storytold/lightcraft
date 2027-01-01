@@ -57,7 +57,7 @@ pub fn for_source(s: &DevelopSettings, info: &SourceInfo) -> Option<CameraTone> 
 /// The exposure offset in stops of `info`'s default curve under `s`; `None` where the raw doesn't use that curve.
 pub fn source_ev(s: &DevelopSettings, info: &SourceInfo) -> Option<f32> {
     let since = if info.fit_discarded { Process::V18 } else { Process::V22 };
-    let ev = info.default_tone.filter(|_| s.process.process() >= since && info.raw)?;
+    let ev = info.default_tone.filter(|_| s.process.process() >= since && crate::negative::raw_tone(s, info))?;
     Some(if uses_later_ev(s) { ev + info.default_tone_later } else { ev })
 }
 

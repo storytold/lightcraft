@@ -567,6 +567,7 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         cmd!(read "develop.controls", "List Develop Controls", [], None, "{section?} — every slider with range, default and current value", always, |s, p| {
             let d = s.active().and_then(|id| s.develop_of(id)).unwrap_or_default();
+            let raw = s.active().is_some_and(|id| s.source_info(id).raw);
             let sec = p.get("section").and_then(|v| serde_json::from_value::<lightcraft_develop::Section>(v.clone()).ok());
             Ok(Value::Array(
                 CONTROLS
@@ -574,7 +575,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     .filter(|c| sec.is_none_or(|x| x == c.section))
                     .map(|c| {
                         let mut v = serde_json::to_value(c).unwrap_or_default();
-                        v["value"] = json!(super::develop::shown_value(&d, c.id));
+                        v["value"] = json!(super::develop::shown_value(&d, c.id, raw));
                         v
                     })
                     // indexed controls of the list elements that exist (`pointColor.0.hueShift`, …)

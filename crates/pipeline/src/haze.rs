@@ -368,7 +368,7 @@ pub(crate) fn for_frame(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, fr
     let (w, h) = proxy_size(&frame);
     let local_tone = info.local_tone.as_ref().filter(|_| crate::local_tone::enabled(info, s));
     let wb = crate::local::wb_matrix_for(info, s).map(|m| m.map(|r| r.map(f32::to_bits)));
-    let negative = crate::negative::cache_key(s);
+    let negative = crate::negative::cache_key(s, info);
     let key =
         crate::hash_of((src.data.as_ptr() as usize, crate::optics::fingerprint(src), format!("{frame:?}"), w, h, wb, negative, s.process.process()));
     let find =
@@ -388,7 +388,7 @@ pub(crate) fn for_frame(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, fr
             return HazeMap::build(src);
         }
         let mut proxy = frame.sample(src, w, h);
-        crate::negative::apply_in(&mut proxy, s, Some(&frame));
+        crate::negative::apply_in(&mut proxy, info, s, Some(&frame));
         crate::local_tone::apply_in(&mut proxy, info, s, &frame);
         crate::local::white_balance(&mut proxy, info, s);
         HazeMap::build(&proxy)

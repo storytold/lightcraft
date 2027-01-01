@@ -19,7 +19,7 @@
 //! profile of the scan. A scan with no strip edge and no sprocket holes is not a film strip as this
 //! module reads it.
 
-use crate::frame::{Cells, Format, NoFrame};
+use crate::frame::{Cells, Format, NoFrame, quantile};
 
 /// What the geometry reading found.
 pub(crate) enum Outcome {
@@ -50,6 +50,12 @@ const BAND_120: f32 = 56.0;
 const HOLE_PITCH: f32 = 4.75;
 /// Distance of a hole row's centre from the film's edge.
 const HOLE_ROW: f32 = 3.0;
+/// From a hole's inner edge to the picture (0.7 mm), and the blur and turn of both.
+const HOLE_TO_PICTURE: f32 = 1.2;
+/// From the inner edge of one row of holes to the other's.
+const BETWEEN_HOLES: f32 = 25.4;
+/// How much brighter than the film the light in the holes is at least.
+const HOLE_LIGHT: f32 = 1.2;
 const MAX_ANGLE: f32 = 10.0;
 
 /// Cells on the long side of the geometry grid.
@@ -300,6 +306,8 @@ fn ordered_edges(rise: Option<Step>, fall: Option<Step>) -> (Option<Step>, Optio
 /// A row band of periodic bright blobs.
 #[derive(Clone, Copy, Debug)]
 struct HoleBand {
+    /// The first and the last row.
+    rows: (usize, usize),
     centre: f32,
     pitch: f32,
 }
@@ -376,6 +384,11 @@ fn row_luma(r: &Raster, v: usize) -> Vec<f32> {
 
 /// Rows of bright periodic blobs in the straightened raster, grouped into bands.
 fn hole_bands(r: &Raster) -> Vec<HoleBand> {
+    periodic_bands(r).into_iter().filter(|b| is_bright_band(r, b.rows.0, b.rows.1)).collect()
+}
+
+/// Rows of periodic blobs in the straightened raster, grouped into bands.
+fn periodic_bands(r: &Raster) -> Vec<HoleBand> {
     // per row: pitch and whether the row is periodic
     let rows: Vec<Option<(f32, f32, f32)>> = (0..r.h).map(|v| periodicity(&row_luma(r, v))).collect();
     let mut bands = Vec::new();
@@ -403,14 +416,48 @@ fn hole_bands(r: &Raster) -> Vec<HoleBand> {
         if end >= v + 2 {
             pitches.sort_by(|a, b| a.total_cmp(b));
             let pitch = pitches.get(pitches.len() / 2).copied().unwrap_or(*p0);
-            let band = HoleBand { centre: (v + end) as f32 / 2.0 + 0.5, pitch };
-            if is_bright_band(r, v, end) {
-                bands.push(band);
-            }
+            bands.push(HoleBand { rows: (v, end), centre: (v + end) as f32 / 2.0 + 0.5, pitch });
         }
         v = end.max(v) + 1;
     }
     bands
+}
+
+/// The cells that the rows of sprocket holes, and the film up to the picture, take on the left, top, right and bottom of a
+/// scan: 0 on a side without holes. One row is enough to place the other, which the film always has too. The holes are
+/// bare light, so they are brighter than all the scan shows between the rows.
+pub(crate) fn holes_take(rgb: &[[f32; 3]], w: usize, h: usize) -> [usize; 4] {
+    let cells = Cells { w, h, rgb: rgb.to_vec(), luma: rgb.iter().map(|c| (c[0] + c[1] + c[2]) / 3.0).collect() };
+    let [(left, right), (top, bottom)] = [true, false].map(|transpose| {
+        let r = straighten(&Plane::from(&cells, transpose), 0.0);
+        let light = |rows: core::ops::Range<usize>, q: f32| {
+            let v: Vec<f32> = rows.flat_map(|v| (0..r.w).map(move |u| (u, v))).map(|(u, v)| r.l(u, v)).collect();
+            quantile(&v, q)
+        };
+        let (mut low, mut high) = (0, 0);
+        for b in periodic_bands(&r) {
+            let mm = b.pitch / HOLE_PITCH;
+            let (near, far) = (HOLE_TO_PICTURE * mm, (BETWEEN_HOLES - HOLE_TO_PICTURE) * mm);
+            let (before, after) = (b.rows.0 as f32, (r.h - 1 - b.rows.1) as f32);
+            // (rows further in are the picture's own)
+            if before.min(after) > HOLE_ROW * mm {
+                continue;
+            }
+            let (from, to) = if before < after {
+                let inner = (b.rows.1 + 1) as f32;
+                (inner + near, inner + far)
+            } else {
+                let inner = b.rows.0 as f32;
+                (inner - far, inner - near)
+            };
+            let picture = from.max(0.0).ceil() as usize..(to.max(0.0) as usize).min(r.h);
+            if !picture.is_empty() && light(b.rows.0..b.rows.1 + 1, 0.9) > HOLE_LIGHT * light(picture.clone(), 0.99) {
+                (low, high) = (low.max(picture.start), high.max(r.h - picture.end));
+            }
+        }
+        (low, high)
+    });
+    [left, top, right, bottom]
 }
 
 /// Whether a periodic band is bright blobs on a darker row (holes) and not dark dashes on a

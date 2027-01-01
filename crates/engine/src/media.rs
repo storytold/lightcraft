@@ -64,11 +64,21 @@ pub(crate) struct NegativeFrame {
     orientation: lightcraft_geom::Orientation,
     neutral: bool,
     border: f64,
+    channels: lightcraft_pipeline::negative::Channels,
+    without_holder: bool,
 }
 
-impl From<&DevelopSettings> for NegativeFrame {
-    fn from(d: &DevelopSettings) -> Self {
-        Self { crop: d.crop, orientation: d.orientation, neutral: d.negative.measure_neutral, border: d.negative.measure_border }
+impl NegativeFrame {
+    /// `raw`: the photo is a raw.
+    pub(crate) fn of(d: &DevelopSettings, raw: bool) -> Self {
+        Self {
+            crop: d.crop,
+            orientation: d.orientation,
+            neutral: d.negative.measure_neutral,
+            border: d.negative.measure_border,
+            channels: lightcraft_pipeline::negative::Channels::of(d, raw),
+            without_holder: lightcraft_pipeline::negative::leaves_out_holder(d),
+        }
     }
 }
 

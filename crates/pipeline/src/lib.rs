@@ -812,7 +812,7 @@ fn plan_with<'a>(
     };
     let geo = hash_of((format!("{frame:?}"), w, h));
     let (wb_t, wb_tint) = local::effective_wb(info, s);
-    let eyes = redeye::resolve(src, s, &frame, w, h, px_per_long);
+    let eyes = redeye::resolve(src, info, s, &frame, w, h, px_per_long);
     let d = &s.detail;
     let signed_nr = uses_signed_nr(s, info, detail_scale);
     let pre_nr_base = hash_of((
@@ -829,7 +829,7 @@ fn plan_with<'a>(
         // and the local tone mapping
         local_tone::enabled(info, s),
         // and Convert Negative
-        negative::cache_key(s),
+        negative::cache_key(s, info),
         src_long,
         // and the lens blur (after noise reduction, but a draft must not reuse planes without it)
         lens_blur::key(s, masks::max_masks(&frame, w, h)),
@@ -1067,7 +1067,7 @@ fn glow_field_in(cache: &GlowFields, src: &Rgb32f, info: &SourceInfo, p: &Plan<'
     let mut extraction = glow::Extraction::at_size(s, (*fw, *fh), (iw, ih))?;
     let noise = colour_noise(src, info, &input);
     let black = black_noise(src, info, &input);
-    let subject = if lens_blur::blurs(s, limit, input.px_per_long) { lens_blur::subject_estimate(src, s, p.mattes.as_deref()) } else { None };
+    let subject = if lens_blur::blurs(s, limit, input.px_per_long) { lens_blur::subject_estimate(src, info, s, p.mattes.as_deref()) } else { None };
     let mut sampler = full.window_sampler_with_alpha(src, render_alpha(src, info, p.alpha));
     for batch in batches {
         let reads: Vec<PixelWindow> = batch.iter().map(|(_, read)| *read).collect();
@@ -1170,7 +1170,7 @@ fn reduced_glow_field(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<g
     lin_cpu_with_alpha(&mut img, alpha.as_mut(), info, &reduced, black_noise(src, info, &reduced));
     // The fallback uses the same mask limit as the render it stands in for.
     let limit = masks::max_masks(full, *fw, *fh);
-    let subject = lens_blur::subject_estimate(src, s, reduced.mattes.as_deref());
+    let subject = lens_blur::subject_estimate(src, info, s, reduced.mattes.as_deref());
     denoise_and_blur(&mut img, info, &reduced, colour_noise(src, info, &reduced).as_ref(), subject.as_ref(), limit);
     glow::field_with_frame(&img, alpha.as_ref(), s, (*fw, *fh), p.px_per_long, Some(full))
 }
@@ -1189,7 +1189,7 @@ fn glow_input_plan<'a>(src: &Rgb32f, info: &SourceInfo, p: &'a Plan<'_>, w: usiz
         px_per_long,
         detail_scale,
         signed_nr: uses_signed_nr(s, info, detail_scale),
-        eyes: redeye::resolve(src, s, full, w, h, px_per_long),
+        eyes: redeye::resolve(src, info, s, full, w, h, px_per_long),
         fixed_air: None,
         keep: None,
         mattes: p.mattes.clone(),
@@ -1262,7 +1262,7 @@ pub fn colour_noise(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<nrc
                     glow_source: None,
                     ..*p
                 };
-                negative::apply_in(img, s, Some(&tile.frame));
+                negative::apply_in(img, info, s, Some(&tile.frame));
                 local_tone::apply(img, info, &tile);
                 local::white_balance_for_nr(img, info, s, p.signed_nr);
                 local::apply_luminance_nr(img, lum, local::nr_contrast_weight(s));
@@ -1314,7 +1314,7 @@ pub fn black_noise(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<f32>
                 glow_source: None,
                 ..*p
             };
-            negative::apply_in(&mut img, s, Some(&tile.frame));
+            negative::apply_in(&mut img, info, s, Some(&tile.frame));
             local_tone::apply(&mut img, info, &tile);
             local::white_balance_for_nr(&mut img, info, s, true);
             img
@@ -1368,7 +1368,7 @@ fn lin_cpu_with_alpha(img: &mut Rgb32f, alpha: Option<&mut Plane>, info: &Source
 fn prepare_spot_input(img: &mut Rgb32f, info: &SourceInfo, p: &Plan<'_>) {
     let s = &*p.settings;
     // The negative becomes a positive first. The camera's gain takes the as-shot development.
-    negative::apply_in(img, s, Some(&p.frame));
+    negative::apply_in(img, info, s, Some(&p.frame));
     local_tone::apply(img, info, p);
     local::white_balance_for_nr(img, info, s, p.signed_nr);
     optics::defringe_for_source(img, s, p.px_per_long / optics::DEFRINGE_REF_LONG, looks::keeps_negatives(info));
@@ -1422,7 +1422,7 @@ pub fn defringe_tap(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, req: &
     let plan = plan_with(src, info, &rendition, req, false, None);
     let mut img = plan.frame.sample(src, plan.w, plan.h);
     // `lin_cpu` up to the Defringe stage: retouching and red-eye come after it
-    negative::apply_in(&mut img, &plan.settings, Some(&plan.frame));
+    negative::apply_in(&mut img, info, &plan.settings, Some(&plan.frame));
     local_tone::apply(&mut img, info, &plan);
     local::white_balance(&mut img, info, &plan.settings);
     (img, plan.frame)
@@ -1553,7 +1553,7 @@ fn prepare_cpu(
                 colour_noise = self::colour_noise(src_img, info, plan).map(|n| (plan.noise_key, n));
             }
             // (made only here: a render that finds this stage cached, as in an exposure drag, doesn't read it)
-            let subject = lens_blur::subject_estimate(src_img, s, plan.mattes.as_deref());
+            let subject = lens_blur::subject_estimate(src_img, info, s, plan.mattes.as_deref());
             denoise_and_blur(&mut img, info, plan, colour_noise.as_ref().map(|c| &c.1), subject.as_ref(), masks::max_masks(frame, w, h));
             apply_glow_with_alpha(&mut img, alpha.as_ref(), src_img, info, plan);
             Arc::new(img)
@@ -1731,7 +1731,7 @@ impl ColorRangePicker {
             denoise_scene(&mut img, info, &plan, colour_noise(src, info, &plan).as_ref());
         }
         if glow || stop_before.is_some() {
-            let subject = lens_blur::subject_estimate(src, &plan.settings, plan.mattes.as_deref());
+            let subject = lens_blur::subject_estimate(src, info, &plan.settings, plan.mattes.as_deref());
             lens_blur::apply_up_to(&mut img, &plan, subject.as_ref(), limit, stop_before);
         }
         if glow && stop_before.is_none() {

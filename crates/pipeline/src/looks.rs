@@ -396,8 +396,10 @@ impl LookParams {
         let camera = info.camera_rgb.clone().filter(|c| info.raw && look.fits(&c.model))?;
         let l = &s.light;
         // from process V4 a camera-look raw's Contrast and Blacks are calibrated operators after the rendering, a look's
-        // as much as the starting look's: applied here too, they would act twice
-        let (contrast, blacks) = if crate::light_v3::applies(s, info) { (0.0, 0.0) } else { (l.contrast, l.blacks) };
+        // as much as the starting look's: applied here too, they would act twice. After a converted negative only Blacks
+        // is one (`light_v3::rendered_blacks`)
+        let contrast = if crate::light_v3::applies(s, info) && !crate::light_v3::rendered_blacks(s, info) { 0.0 } else { l.contrast };
+        let blacks = if crate::light_v3::applies(s, info) { 0.0 } else { l.blacks };
         let tone = (contrast != 0.0 || l.whites != 0.0 || blacks != 0.0).then(|| ToneMap::display(contrast, l.whites, blacks));
         Some(LookParams { look, camera, amount: (s.profile.amount / 100.0).clamp(0.0, 2.0) as f32, tone })
     }
@@ -677,6 +679,22 @@ mod tests {
         assert!(tone(&with(V4, 60.0, 0.0, -40.0), &untoned), "no camera tone: no calibrated operators, so on the look");
         let src = picture();
         assert_ne!(rgba(&src, &toned, &with(V4, 60.0, 0.0, 0.0)), rgba(&src, &toned, &with(V4, 0.0, 0.0, 0.0)), "Contrast still acts");
+    }
+
+    /// The positive of a negative has no calibrated Contrast, only Blacks below 0: the look keeps Contrast then.
+    #[test]
+    fn a_look_on_a_converted_raw_keeps_contrast_with_blacks_below_zero() {
+        register(look_of("look:test/negative", |lab| lab));
+        let info = raw_info(Some(camera("X-T4")));
+        let src = picture();
+        let at = |contrast: f64, blacks: f64| {
+            let mut s = settings("look:test/negative", 100.0);
+            s.negative.enabled = true;
+            (s.light.contrast, s.light.blacks) = (contrast, blacks);
+            rgba(&src, &info, &s)
+        };
+        assert_ne!(at(60.0, -30.0), at(0.0, -30.0), "Contrast");
+        assert_ne!(at(0.0, -30.0), at(0.0, 0.0), "Blacks");
     }
 
     /// V41's Vibrance comes before the tone curve, which a look replaces: with a look the earlier Vibrance still acts on
