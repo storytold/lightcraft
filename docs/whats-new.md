@@ -42,6 +42,10 @@
   tries to learn it from what little contrast there is. A photo whose camera JPEG doesn't clearly match the raw still
   opens as before, and so do photos that already got their look from the JPEG (issue #7557).
 
+### Exported photos keep their color label
+- A photo exported with its metadata now carries its color label as well as its stars, so other apps and a later import
+  show both. Before, the label was left out (#7714). AVIF files still carry neither.
+
 ### Your own fonts in the browser version
 - A site that hosts LightCraft can add fonts for album names, keywords and other interface text, for example Vazirmatn
   for Persian, without rebuilding it: put them in the fonts folder next to the page and list them in

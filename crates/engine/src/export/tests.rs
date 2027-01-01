@@ -659,6 +659,7 @@ fn metadata_policies() {
     p.meta.shutter = "1/250".into();
     p.meta.exposure_bias = Some(-0.5);
     p.meta.gps = Some((43.0, -110.0));
+    (p.rating, p.label) = (4, Some(lightcraft_catalog::ColorLabel::Red));
     let all = export_metadata(&p, &Catalog::new(), &ExportOptions::default()).unwrap();
     assert_eq!(all.model.as_deref(), Some("Synthetic X2"));
     assert!((all.exposure_time.unwrap() - 0.004).abs() < 1e-9);
@@ -669,9 +670,11 @@ fn metadata_policies() {
     let m = export_metadata(&p, &Catalog::new(), &o).unwrap();
     assert!(m.model.is_none() && m.gps.is_none() && m.copyright.is_some());
     assert!(m.exposure_time.is_none() && m.exposure_bias.is_none());
+    // the color label goes where the stars go (issue #7714)
+    assert!(m.rating.is_some() && m.label.is_some());
     let c = export_metadata(&p, &Catalog::new(), &ExportOptions { metadata: MetadataPolicy::Copyright, ..Default::default() }).unwrap();
     assert!(c.model.is_none() && c.gps.is_none() && c.copyright.as_deref() == Some("(c) Me"));
-    assert!(c.exposure_bias.is_none());
+    assert!(c.exposure_bias.is_none() && c.rating.is_none() && c.label.is_none());
     // "copyright only" keeps all the copyright info: status, usage terms, info URL
     assert_eq!(
         (c.copyright_marked, c.usage_terms.as_deref(), c.copyright_url.as_deref()),
@@ -687,6 +690,7 @@ fn metadata_policies() {
     assert_eq!(back.copyright_url.as_deref(), Some("https://example.com/rights"));
     assert!(back.gps.is_some());
     assert_eq!(back.exposure_bias, all.exposure_bias);
+    assert_eq!((back.rating, back.label.as_deref()), (Some(4), Some("Red")));
 }
 
 #[test]
