@@ -7,8 +7,8 @@ name: CI (Windows)
 #
 # Not the full `cargo xtask ci`: its wasm, layers, assets and parity steps don't differ by
 # platform, and doctests and the other Linux-only checks stay in ci.yml. What does differ is the
-# `cfg(windows)` code (title bar theme, monitor profiles, file handling, memory sizing) and its
-# tests.
+# `cfg(windows)` code (title bar theme, monitor profiles, file handling, memory sizing, cameras,
+# the Recycle Bin) and its tests.
 #
 # The Windows test binaries are cross-compiled once on a Linux runner, as is Windows clippy, so no
 # Windows runner spends time compiling: a clippy lint leg and a build leg on Linux, then 4 test
@@ -50,6 +50,8 @@ jobs:
         apps/lightcraft-cli/Cargo.toml
         crates/wincolor/*
         crates/sysmem/*
+        crates/cameras/*
+        crates/recycle/*
         crates/ui-egui/src/theme.rs
         crates/ui-egui/src/panels/left/local.rs
         crates/ui-egui/src/menus/files.rs
@@ -68,12 +70,15 @@ jobs:
         crates/engine/src/lightroom_job.rs
         crates/engine/src/merge.rs
         crates/engine/src/sidecar.rs
+        crates/engine/src/camera_import.rs
+        crates/engine/src/trash*.rs
         crates/engine/src/sync.rs
         crates/engine/src/sync/tests_*.rs
         crates/engine/src/rename/*
         crates/engine/src/cmd/geocode.rs
         crates/engine/src/tests/sync.rs
         crates/engine/src/tests/import.rs
+        crates/engine/src/tests/trash.rs
         crates/engine/Cargo.toml
         crates/ui-egui/Cargo.toml
         xtask/src/ci.rs
@@ -97,7 +102,7 @@ jobs:
     if: needs.windows-scope.outputs.matched == 'true'
     uses: ./.github/workflows/windows-xwin-gate.yml
     with:
-      packages: lightcraft-wincolor lightcraft-sysmem lightcraft-catalog lightcraft-engine lightcraft-ui-egui lightcraft lightcraft-cli xtask
+      packages: lightcraft-wincolor lightcraft-sysmem lightcraft-cameras lightcraft-recycle lightcraft-catalog lightcraft-engine lightcraft-ui-egui lightcraft lightcraft-cli xtask
       # Pull requests (not `full-ci`, not `integration-*`) test only the affected packages among these (see ci.yml).
       affected: ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci') && !startsWith(github.head_ref, 'integration-') }}
       # Same craft-fonts commit as ci.yml and release.yml.
