@@ -53,7 +53,7 @@ pub struct FileEntry {
 }
 
 /// Read the entry itself, including when it is a link. Resolve the path and normalize its separators before opening it.
-/// A path, open or read error leaves its identity unverified.
+/// An ordinary path with a name that Windows would shorten is rejected before opening.
 pub fn file_entry(path: &Path) -> std::io::Result<FileEntry> {
     shell::file_entry(&verbatim(path)?)
 }
@@ -213,7 +213,8 @@ pub fn can_have_bin(folder: &Path) -> Option<bool> {
 
 /// The folder on the disk it is really on: a link may lead to another one.
 fn real_folder(folder: &Path) -> std::io::Result<PathBuf> {
-    folder.canonicalize().or_else(|_| verbatim(folder))
+    let folder = verbatim(folder)?;
+    Ok(folder.canonicalize().unwrap_or(folder))
 }
 
 /// Renames a file on its own disk, never replacing what is at `to`.
@@ -243,14 +244,13 @@ fn note_of(at: &Path) -> Option<PathBuf> {
     Some(at.with_file_name(note))
 }
 
-/// The path as the shell takes it: absolute and without `\\?\`. A name only `\\?\` can reach (one
-/// that ends in a dot or a space, for example) is refused, because the shell would take the file
-/// with the shortened name instead.
+/// The path as the shell takes it: absolute and without `\\?\`. Reject names that would change
+/// when the shell normalizes them, including names supplied with a verbatim prefix.
 fn shell_name(path: &Path) -> Result<PathBuf, Error> {
     let failed = |why: String| Error::Failed(format!("{}: {why}", path.display()));
-    let whole = std::path::absolute(path).map_err(|e| failed(e.to_string()))?;
+    let whole = absolute_preserving_name(path).map_err(|e| failed(e.to_string()))?;
     let plain = without_verbatim(&whole).ok_or_else(|| failed("Windows can't move a file at such a path to the Recycle Bin".into()))?;
-    if std::path::absolute(&plain).map_err(|e| failed(e.to_string()))?.as_os_str() != plain.as_os_str() {
+    if absolute_preserving_name(&plain).map_err(|e| failed(e.to_string()))?.as_os_str() != plain.as_os_str() {
         return Err(failed("Windows can't move a file with such a name to the Recycle Bin".into()));
     }
     Ok(plain)
@@ -271,9 +271,19 @@ fn without_verbatim(path: &Path) -> Option<PathBuf> {
     Some(plain)
 }
 
+/// Windows can trim final dots and spaces when making an ordinary path absolute.
+/// Check the original spelling before it can resolve to a different entry.
+fn absolute_preserving_name(path: &Path) -> std::io::Result<PathBuf> {
+    let verbatim = matches!(path.components().next(), Some(Component::Prefix(prefix)) if prefix.kind().is_verbatim());
+    if !verbatim && path.file_name().is_some_and(|name| matches!(name.as_encoded_bytes().last(), Some(b'.' | b' '))) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "Windows would shorten the final name in this path"));
+    }
+    std::path::absolute(path)
+}
+
 /// Normalize the path before adding `\\?\`, under which Windows no longer treats `/` as a separator.
 fn verbatim(path: &Path) -> std::io::Result<PathBuf> {
-    let path = std::path::absolute(path)?;
+    let path = absolute_preserving_name(path)?;
     let Some(Component::Prefix(prefix)) = path.components().next() else { return Ok(path) };
     let (start, skip) = match prefix.kind() {
         Prefix::Disk(_) => (r"\\?\", 0),
