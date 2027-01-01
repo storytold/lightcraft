@@ -54,7 +54,7 @@ fn ids(bits: u16) -> Vec<PhotoId> {
 
 fn op(c: &Catalog, kind: u8, n: u64, bits: u16, collapsed: bool) -> Op {
     match kind % 8 {
-        0 => Op::AddStack { stack: Stack { id: StackId(n % 4 + 1), photos: ids(bits), collapsed } },
+        0 => Op::AddStack { stack: Stack { id: StackId(n % 4 + 1), photos: ids(bits), collapsed, pair: None } },
         1 => Op::RemoveStack { id: StackId(n % 4 + 1) },
         2 => Op::SetStack { id: StackId(n % 4 + 1), photos: ids(bits), collapsed },
         3 => {
@@ -69,7 +69,7 @@ fn op(c: &Catalog, kind: u8, n: u64, bits: u16, collapsed: bool) -> Op {
             ops: vec![
                 Op::SetAlbumPhotos { id: AlbumId(n % 4 + 1), photos: ids(bits) },
                 Op::SetStack { id: StackId(n % 4 + 1), photos: ids(bits.rotate_left(3)), collapsed },
-                Op::AddStack { stack: Stack { id: StackId(n % 4 + 1), photos: ids(!bits), collapsed } },
+                Op::AddStack { stack: Stack { id: StackId(n % 4 + 1), photos: ids(!bits), collapsed, pair: None } },
             ],
         },
         // as the engine deletes a photo: out of its albums and stacks too, in one batch
@@ -117,8 +117,9 @@ proptest! {
 #[test]
 fn a_photo_in_another_stack_is_refused_by_the_index() {
     let mut c = library();
-    c.apply(Op::AddStack { stack: Stack { id: StackId(1), photos: vec![PhotoId(1), PhotoId(2)], collapsed: false } }).unwrap();
-    let e = c.apply(Op::AddStack { stack: Stack { id: StackId(2), photos: vec![PhotoId(2), PhotoId(3)], collapsed: false } }).unwrap_err();
+    c.apply(Op::AddStack { stack: Stack { id: StackId(1), photos: vec![PhotoId(1), PhotoId(2)], collapsed: false, pair: None } }).unwrap();
+    let e =
+        c.apply(Op::AddStack { stack: Stack { id: StackId(2), photos: vec![PhotoId(2), PhotoId(3)], collapsed: false, pair: None } }).unwrap_err();
     assert_eq!(e, CatalogError::Invalid("a photo can be in only one stack".into()));
     // its own stack may keep it
     c.apply(Op::SetStack { id: StackId(1), photos: vec![PhotoId(2), PhotoId(1), PhotoId(3)], collapsed: true }).unwrap();
@@ -205,8 +206,8 @@ fn rule_names_are_the_variants_in_lower_case() {
 #[test]
 fn a_photo_in_two_stacks_read_from_a_file_answers_as_a_scan() {
     let mut c = library();
-    c.apply(Op::AddStack { stack: Stack { id: StackId(1), photos: vec![PhotoId(1), PhotoId(2)], collapsed: false } }).unwrap();
-    c.apply(Op::AddStack { stack: Stack { id: StackId(2), photos: vec![PhotoId(3), PhotoId(4)], collapsed: false } }).unwrap();
+    c.apply(Op::AddStack { stack: Stack { id: StackId(1), photos: vec![PhotoId(1), PhotoId(2)], collapsed: false, pair: None } }).unwrap();
+    c.apply(Op::AddStack { stack: Stack { id: StackId(2), photos: vec![PhotoId(3), PhotoId(4)], collapsed: false, pair: None } }).unwrap();
     let mut v: serde_json::Value = serde_json::from_str(&c.to_snapshot()).unwrap();
     v["stacks"]["2"]["photos"] = serde_json::json!([2, 3, 4]);
     let mut c = Catalog::from_snapshot(&v.to_string()).unwrap();

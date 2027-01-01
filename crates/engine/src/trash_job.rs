@@ -31,6 +31,7 @@ use lightcraft_catalog::{
 };
 use serde_json::{Value, json};
 
+use crate::KeptRaw;
 use crate::activity::TaskHandle;
 use crate::availability::Availability;
 use crate::cmd::bad;
@@ -132,6 +133,11 @@ fn file_of(s: &Session, id: PhotoId) -> Option<&str> {
     }
 }
 
+/// Why a JPEG whose raw was to be kept stays.
+const RAW_GONE: &str = "its raw cannot be opened or has changed, or the JPEG has edits, so the JPEG was kept";
+/// Why one stays whose raw the reading ahead did not come to.
+const RAW_NOT_CHECKED: &str = "its raw was not checked before the time ran out, so the JPEG was kept";
+
 /// The selection for one Move Files to Trash, before the folders are surveyed.
 pub struct TrashPlan {
     named: Vec<Planned>,
@@ -150,6 +156,10 @@ pub struct TrashPlan {
     /// What the files looked like when the person was asked about them
     /// ([`ResolvedTrashPlan::only_as_marked`]).
     marks: Option<FileMarks>,
+    /// See [`TrashPlan::keeping_raws`].
+    keep_raws: Option<Vec<KeptRaw>>,
+    /// The JPEGs named whose raw is kept, each with that raw (`None`: it cannot stand in); set by `validate`.
+    raws: HashMap<PhotoId, Option<KeptRaw>>,
 }
 
 /// What photos' files looked like when the person was shown them, so that only those files move.
@@ -221,6 +231,8 @@ struct EraseCandidate {
     identity: Option<EraseIdentity>,
     /// A Local report is limited to its confirmed original even if Trash becomes available.
     from_local: bool,
+    /// Asked for as a JPEG whose raw is kept: a retry holds to that raw.
+    keeps_raw: Option<KeptRaw>,
 }
 
 pub(crate) struct TrashRetryReports {
@@ -242,6 +254,14 @@ impl TrashRetryReports {
         self.candidates
             .get(&id)
             .is_some_and(|candidate| candidate.report.as_deref() == Some(report) && (!require_local || candidate.evidence.from_local))
+    }
+
+    /// The raws `report`'s JPEGs may only be erased for.
+    pub(crate) fn kept_raws<'a>(&'a self, report: &'a str) -> impl Iterator<Item = &'a KeptRaw> + 'a {
+        self.candidates
+            .values()
+            .filter(move |candidate| candidate.report.as_deref() == Some(report))
+            .filter_map(|candidate| candidate.evidence.keeps_raw.as_ref())
     }
 
     pub(crate) fn ids<'a>(&'a self, report: &'a str) -> impl Iterator<Item = PhotoId> + 'a {
@@ -450,7 +470,17 @@ impl TrashPlan {
             revision: s.catalog.revision,
             lease,
             marks: None,
+            keep_raws: None,
+            raws: HashMap::new(),
         })
+    }
+
+    /// The photos named are JPEGs going while their raws stay, `reviewed` being the pairs asked about: one whose raw is
+    /// not that raw, unchanged, when its file is about to go is left, and the step is Delete JPEGs, Keep Raws, which is not
+    /// redone without those raws either.
+    pub fn keeping_raws(mut self, reviewed: Vec<KeptRaw>) -> TrashPlan {
+        self.keep_raws = Some(reviewed);
+        self
     }
 
     /// How many selected photos have a file.
@@ -498,7 +528,10 @@ impl TrashPlan {
                     return None;
                 }
                 let identity = meta.ok().and_then(|meta| EraseIdentity::of(&p.file, &meta));
-                Some((p.id, EraseCandidate { path: p.file.clone(), disk: Some(Arc::clone(disk)), identity, from_local: self.include_local }))
+                Some((
+                    p.id,
+                    EraseCandidate { path: p.file.clone(), disk: Some(Arc::clone(disk)), identity, from_local: self.include_local, keeps_raw: None },
+                ))
             })
             .collect();
         let order = candidates.iter().map(|(id, _)| *id).collect();
@@ -570,6 +603,30 @@ impl TrashPlan {
             }
         }
         self.revision = s.catalog.revision;
+        // (a retry holds to the raw its report was about; nothing is looked for again)
+        let by_jpeg = |raws: &'_ [KeptRaw]| -> HashMap<PhotoId, KeptRaw> { raws.iter().map(|k| (k.jpeg, k.clone())).collect() };
+        let reviewed = self.keep_raws.as_deref().map(by_jpeg);
+        let mut asked: Vec<(PhotoId, Option<&KeptRaw>)> = Vec::new();
+        for p in &self.named {
+            let retried = survey.candidates.get(&p.id).and_then(|c| c.keeps_raw.as_ref());
+            if reviewed.is_some() || retried.is_some() {
+                asked.push((p.id, retried.or_else(|| reviewed.as_ref()?.get(&p.id)).filter(|k| k.jpeg == p.id)));
+            }
+        }
+        if asked.is_empty() {
+            return Ok(());
+        }
+        let still = KeptRaw::still_in_library(s, asked.iter().filter_map(|(_, k)| *k));
+        // (read already, before this command: the file is not read again here, on the caller's thread)
+        let checked = s.checked_raws.as_deref().map(by_jpeg);
+        for (id, _) in asked {
+            let raw = still.get(&id).copied();
+            let raw = match &checked {
+                Some(checked) => raw.and_then(|k| checked.get(&id).filter(|c| c.same(k))),
+                None => raw,
+            };
+            self.raws.insert(id, raw.cloned());
+        }
         Ok(())
     }
 
@@ -587,7 +644,8 @@ impl TrashPlan {
             real_folders.entry(p.folder.clone()).or_insert_with(|| std::fs::canonicalize(&p.folder).ok());
         }
         let Ownership { near, mut beside } = self.ownership(paths(), &real_folders);
-        let TrashPlan { named, no_file, browsed, include_local, bin, library, going, revision, lease, marks, .. } = self;
+        let TrashPlan { named, no_file, browsed, include_local, bin, library, going, revision, lease, marks, keep_raws, raws, .. } = self;
+        let (keep_raws, raws_is_empty) = (keep_raws.is_some(), raws.is_empty());
         let erase: HashMap<_, _> = erase.iter().filter_map(|id| Some((*id, survey.candidates.get(id)?))).collect();
         let (changed, no_file): (Vec<_>, Vec<_>) = no_file.into_iter().partition(|id| erase.get(id).is_some_and(|c| c.from_local));
         // The other photos of one selected file are found one folder and name at a time.
@@ -614,6 +672,7 @@ impl TrashPlan {
             near: &near,
             by_place: &by_place,
             going: &going,
+            raws: &raws,
             entry_owners,
             moved_links: HashMap::new(),
             erase: &erase,
@@ -665,7 +724,20 @@ impl TrashPlan {
                 }
                 break;
             }
-            if let Err(why) = crate::guard::catch(WHAT, || w.one(p)) {
+            // looked at here, with the file about to go: the raw may have gone since this was asked for
+            let one = || match raws.get(&p.id) {
+                Some(raw) if !raw.as_ref().is_some_and(|k| k.file_is_still(&mut || !stopped())) => {
+                    // (a stop gives the reading up: that says nothing of the raw)
+                    if stopped() {
+                        w.stopped += 1;
+                        w.stay(p);
+                    } else {
+                        w.fail(p, if raw.as_ref().is_some_and(KeptRaw::not_checked) { RAW_NOT_CHECKED } else { RAW_GONE }.into());
+                    }
+                }
+                _ => w.one(p),
+            };
+            if let Err(why) = crate::guard::catch(WHAT, one) {
                 w.failed.push(json!({"id": p.id.0, "path": p.path, "why": why}));
                 w.stay(p);
             }
@@ -721,6 +793,8 @@ impl TrashPlan {
             browsed,
             include_local,
             revision,
+            kept_raws: raws.values().flatten().map(KeptRaw::unread).collect(),
+            keep_raws: keep_raws || !raws_is_empty,
             moved_links: w.moved_links,
             real_folders,
             moved,
@@ -782,6 +856,8 @@ pub(crate) fn library_holds(s: &Session) -> impl FnMut(&Path) -> bool + '_ {
 #[must_use = "the files are put back or moved only when this is run"]
 pub struct HistoryFiles {
     step: TrashStep,
+    /// See [`TrashStep::run`].
+    stands_in: Option<crate::trash::Raws>,
     /// Whether the entry waits on the undo stack (a redo) or on the redo stack (an undo).
     on_undo: bool,
     label: String,
@@ -794,7 +870,7 @@ pub struct HistoryFiles {
 
 impl HistoryFiles {
     /// Take the lease for `step`. `None`: another job holds it.
-    pub(crate) fn begin(s: &Session, step: &TrashStep, on_undo: bool, label: &str) -> Option<Self> {
+    pub(crate) fn begin(s: &Session, step: &TrashStep, stands_in: Option<&crate::trash::Raws>, on_undo: bool, label: &str) -> Option<Self> {
         let lease = TrashLease::take(s, "edit.undo").ok()?;
         let mut library_kept = LibraryKept::default();
         if let TrashStep::Again(groups) = step {
@@ -806,6 +882,7 @@ impl HistoryFiles {
         }
         Some(Self {
             step: step.clone(),
+            stands_in: stands_in.cloned(),
             on_undo,
             label: label.to_string(),
             bin: Arc::clone(&s.trash),
@@ -818,9 +895,9 @@ impl HistoryFiles {
     /// Do the file work. It never touches the catalog, and a panic is reported by
     /// [`HistoryDone::finish`].
     pub fn run(self) -> HistoryDone {
-        let Self { step, on_undo, label, bin, library_kept, library, lease } = self;
+        let Self { step, stands_in, on_undo, label, bin, library_kept, library, lease } = self;
         let ran = crate::guard::catch(WHAT, || {
-            let ran = step.run(bin.as_ref(), |sidecar| library_kept.holds(sidecar));
+            let ran = step.run(bin.as_ref(), stands_in.as_ref(), |sidecar| library_kept.holds(sidecar));
             for path in ran.back.iter().filter(|p| p.is_file()).filter_map(|p| p.to_str()) {
                 lease.availability.found(path);
             }
@@ -925,6 +1002,8 @@ struct Worker<'a> {
     /// The photos named in this call, by [`place_key`] and file name.
     by_place: &'a HashMap<(String, String), Vec<&'a Planned>>,
     going: &'a HashSet<PhotoId>,
+    /// The JPEGs named whose raw is kept, with the raw's file ([`TrashPlan::keeping_raws`]).
+    raws: &'a HashMap<PhotoId, Option<KeptRaw>>,
     entry_owners: EntryOwners,
     /// The original targets of moved symlinks, for following a new owner's path at finish.
     moved_links: MovedLinks,
@@ -989,7 +1068,8 @@ impl<'a> Worker<'a> {
     fn no_trash(&mut self, p: &Planned, disk: Option<Arc<Disk>>, identity: Option<EraseIdentity>) {
         self.no_trash.push(p.id.0);
         let from_local = self.include_local || self.requires_reported_original(p.id);
-        self.retry_candidates.insert(p.id, EraseCandidate { path: p.file.clone(), disk, identity, from_local });
+        let keeps_raw = self.raws.get(&p.id).and_then(Option::as_ref).map(KeptRaw::unread);
+        self.retry_candidates.insert(p.id, EraseCandidate { path: p.file.clone(), disk, identity, from_local, keeps_raw });
         self.stay(p);
     }
 
@@ -1701,6 +1781,8 @@ pub struct TrashWork {
     real_folders: HashMap<PathBuf, Option<PathBuf>>,
     moved_links: MovedLinks,
     moved: Moved,
+    keep_raws: bool,
+    kept_raws: Vec<KeptRaw>,
 }
 
 struct NewOwners<'a> {
@@ -2127,13 +2209,19 @@ impl TrashWork {
             }
         }
         let mut groups: HashMap<PhotoId, Taken> = groups.into_iter().collect();
+        // the raw a JPEG leaves for must still be in the library as it was reviewed: one deleted while the files moved would
+        // leave nothing of the picture
+        let raws = KeptRaw::still_in_library(s, &self.kept_raws);
+        let raw_gone: HashSet<PhotoId> = self.kept_raws.iter().map(|k| k.jpeg).filter(|id| !raws.contains_key(id)).collect();
         // a photo whose file was changed in the library while the files moved (linked to another
         // file, or gone) does not leave: its file is not the one that was moved
         let changed: Vec<PhotoId> = removed
             .iter()
             .copied()
             .filter(|id| {
-                s.catalog.photo(*id).is_none_or(|p| p.local && !include_local) || file_of(s, *id) != planned.get(id).and_then(|p| p.as_deref())
+                raw_gone.contains(id)
+                    || s.catalog.photo(*id).is_none_or(|p| p.local && !include_local)
+                    || file_of(s, *id) != planned.get(id).and_then(|p| p.as_deref())
             })
             .collect();
         // (erased files can't come back: they are counted all the same)
@@ -2153,7 +2241,12 @@ impl TrashWork {
             shared.remove(id);
         }
         for id in &changed {
-            let mut why = "its file was changed in the library while the files were moving".to_string();
+            let what = if raw_gone.contains(id) {
+                "it was edited, or its raw left the library or was changed there,"
+            } else {
+                "its file was changed in the library"
+            };
+            let mut why = format!("{what} while the files were moving");
             if let Some(taken) = groups.remove(id) {
                 // a photo that left with the file takes it over; else the files go back
                 match heirs.get(id).copied() {
@@ -2209,7 +2302,13 @@ impl TrashWork {
         // counted while the records are there
         let in_my_photos = removed.iter().filter(|id| s.catalog.photo(**id).is_some_and(|p| !p.local)).count();
         let whose = if n == 1 { "Photo's".to_string() } else { format!("{n} Photos'") };
-        let label = if trashed == 0 && erased_now > 0 { format!("Erase {whose} Files") } else { format!("Move {whose} Files to Trash") };
+        let label = if trashed == 0 && erased_now > 0 {
+            format!("Erase {whose} Files")
+        } else if self.keep_raws {
+            crate::KEEP_RAWS_LABEL.to_string()
+        } else {
+            format!("Move {whose} Files to Trash")
+        };
         // a slider drag open on one of the photos that leave is its own undo step first, as for
         // Delete Permanently: undo then brings the photo back with its edit (a drag on a photo
         // that stays goes on: this runs after the files moved, which may have taken a while)
@@ -2266,6 +2365,9 @@ impl TrashWork {
         }
         if let Some(entry) = s.undo.last_mut() {
             entry.trash = Some(TrashStep::PutBack(taken.into_iter().map(|(_, taken)| taken).collect()));
+            // (a JPEG that stayed is no part of the step: its raw is not asked for at Redo)
+            let left: HashSet<PhotoId> = removed.iter().copied().collect();
+            entry.kept_raws = self.kept_raws.into_iter().filter(|k| left.contains(&k.jpeg)).collect();
         }
         crate::cmd::library::select_after_deletion(s, &before);
         let mut result = json!({

@@ -99,6 +99,10 @@ pub struct ImportOptions {
     /// one skipped as a duplicate, restored from Recently Deleted, or joined from a browsed
     /// folder (Local) is never touched, as the preset and keywords never are.
     pub recipe: Vec<(String, f64)>,
+    /// Treat a JPEG (or HEIF) next to a raw of the same name as one photo: each RAW+JPEG pair this
+    /// import adds is put in a collapsed stack of the two, as a rule the raw on top
+    /// ([`lightcraft_catalog::raw_jpeg`]). Off = both files are separate photos, as before.
+    pub pair_raw_jpeg: PairRawJpeg,
 }
 
 /// A separate folder can keep undated files out of the dated folders, without changing
@@ -111,6 +115,23 @@ pub enum MissingDate {
     File,
     Unknown,
     Zero,
+}
+
+/// Whether an import stacks the RAW+JPEG pairs it adds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PairRawJpeg {
+    #[default]
+    Never,
+    Always,
+    /// As the library's preference says when each batch is added: turned off while an import runs, no pair is stacked
+    /// after that.
+    Preference,
+}
+
+impl PairRawJpeg {
+    pub(crate) fn now(self, s: &crate::Session) -> bool {
+        self == Self::Always || self == Self::Preference && s.import_defaults.pair_raw_jpeg
+    }
 }
 
 /// How copies are filed in the destination.
@@ -325,6 +346,12 @@ pub struct ImportReport {
     /// catalogue import counts the edits they already had as kept.
     #[serde(skip)]
     pub promoted: std::collections::BTreeSet<u64>,
+    /// [`ImportOptions::pair_raw_jpeg`]: the RAW+JPEG pairs stacked as one photo.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub paired: usize,
+    /// Why the pairs could not be stacked: the photos are in the library, each on its own.
+    #[serde(rename = "pairError", skip_serializing_if = "Option::is_none")]
+    pub pair_error: Option<String>,
 }
 
 /// A photo imported with Convert Negative on and no measurement.

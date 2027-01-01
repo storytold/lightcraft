@@ -39,6 +39,8 @@ pub struct Tasks {
     /// DNG that reads the DNG again first, Export with Previous checking its folder, Open Original checking its
     /// files): the task takes it and answers it when it ends.
     pub(crate) reply_later: Option<std::sync::mpsc::Sender<serde_json::Value>>,
+    /// Set while the Erase question's answer runs: if it finishes in a task, the task says what it did.
+    pub(crate) report_erase: bool,
 }
 
 impl Tasks {

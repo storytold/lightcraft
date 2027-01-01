@@ -378,6 +378,9 @@ fn each_tab_remembers_how_far_it_was_scrolled() {
         h.request("ui.scroll", json!({"dy": -120.0}), T);
         h.step();
     }
+    // (egui hands a wheel's scroll to the page over several frames, which `settle` doesn't wait
+    // for: the place it was left is where the scroll ends, not a frame of it)
+    assert!(h.step_until(T, |h| !h.view.ctx.input(|i| i.is_scrolling())), "the scroll ends");
     h.settle(T);
     // (the wheel's smooth scroll may still be a point short of where it stops: measured once it is at rest)
     let mut scrolled = rect(&h, "check:settings.perCamera").top();

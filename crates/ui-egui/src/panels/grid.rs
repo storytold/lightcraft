@@ -2041,6 +2041,9 @@ fn context_menu_stack_and_edits(app: &mut LightcraftApp, ui: &mut egui::Ui, id: 
             }
         }
         divider(ui);
+        if Row::new(crate::i18n::tr("Stack RAW+JPEG Pairs")).show(ui) {
+            let _ = app.run("stack.rawJpegPairs", json!({}));
+        }
         if Row::new(crate::i18n::tr("Auto-Stack by Capture Time…")).show(ui) {
             let _ = app.run("dialog.autoStack", json!({}));
         }
@@ -2193,6 +2196,15 @@ fn context_menu_delete(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         }
     } else if Row::new(crate::i18n::tr("Delete Photo")).named("button:contextDeletePhoto").show(ui) {
         let _ = crate::menubar::run_item(app, "photo.delete", json!({}));
+    } else {
+        let several = app.session.selection.ids.len() > 1;
+        let pair = |app: &LightcraftApp| app.session.active().is_some_and(|id| !app.session.catalog.raw_jpeg_pairs_stacked_or_not(&[id]).is_empty());
+        if (several || pair(app))
+            && Row::new(crate::i18n::tr("Delete JPEGs, Keep Raws")).named("button:contextDeletePairJpegs").show(ui)
+            && let Err(e) = crate::menubar::run_item(app, "photo.deletePairJpegs", json!({}))
+        {
+            app.toast_error(ui.ctx(), e);
+        }
     }
     if app.session.source == lightcraft_engine::LibrarySource::RecentlyDeleted
         && crate::panels::trash_files::available()

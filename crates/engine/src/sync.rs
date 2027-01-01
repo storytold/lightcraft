@@ -37,7 +37,7 @@
 //! The walk for new files stops at the import's limits on depth and entries (logged), or when the
 //! scan is cancelled.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -302,6 +302,9 @@ impl Default for SyncChoice {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct SyncReport {
     pub imported: usize,
+    /// RAW+JPEG pairs among the new files stacked as one photo (the library's `import.pairRawJpeg`).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub paired: usize,
     pub relinked: usize,
     pub removed: usize,
     pub read: usize,
@@ -314,6 +317,10 @@ pub struct SyncReport {
     /// Photos whose sidecar was read and that kept their own profile (the one it names is made for another camera).
     /// Counted here too because a step that can't be saved returns an error instead of a command's result.
     pub kept_own_profile: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 fn invalid(msg: impl Into<String>) -> EngineError {
@@ -1074,6 +1081,8 @@ pub struct SyncCommit {
     asked_with: PhotosAsked,
     /// The photos whose files changed, until their sidecars are applied.
     reloads: HashMap<PhotoId, SidecarReload>,
+    /// The raws of the RAW+JPEG pairs the run stacked. A later step can take one apart again, so they are counted at the end.
+    paired: HashSet<PhotoId>,
     report: SyncReport,
 }
 
@@ -1101,7 +1110,8 @@ impl SyncJob {
             return Err(invalid("Reading sidecar updates requires a Full scan"));
         }
         let FolderChanges { new, missing, metadata, moved, probes, frames, asked_with, .. } = changes;
-        let opts = ImportOptions { mode: ImportMode::Add, ..Default::default() };
+        // new files follow the library's RAW+JPEG preference, as an import does
+        let opts = ImportOptions { mode: ImportMode::Add, pair_raw_jpeg: crate::import::PairRawJpeg::Preference, ..Default::default() };
         let import = if choice.import_new && !new.is_empty() {
             s.import_probes = probes;
             let job = crate::import::ImportJob::new(s, opts.clone())?;
@@ -1150,6 +1160,7 @@ impl SyncJob {
             interleaved: false,
             asked_with,
             reloads: HashMap::new(),
+            paired: HashSet::new(),
             report,
         };
         Ok((work, commit))
@@ -1299,6 +1310,11 @@ fn still_of(s: &Session, id: PhotoId, path: &str, failed: &mut Vec<(String, Stri
     same
 }
 
+/// What `failed` says when RAW+JPEG pairs could not be stacked.
+fn not_paired(why: &str) -> String {
+    format!("RAW+JPEG pairs could not be stacked (Stack RAW+JPEG Pairs does it later): {why}")
+}
+
 /// How often the user changed photo `id`'s detected regions, which [`same_for_sync`] leaves out.
 fn region_edits(s: &Session, id: PhotoId) -> u64 {
     s.detector_region_edits.get(&id).copied().unwrap_or(0)
@@ -1341,21 +1357,38 @@ impl SyncCommit {
             SyncStep::Import(prepared) => match crate::import::commit_prepared(s, &self.opts, &self.now, *prepared) {
                 Ok(r) => {
                     report.imported += r.imported.len();
+                    // (a photo new here was in no stack before)
+                    let added = r.imported.iter().chain(&r.restored).map(|id| PhotoId(*id));
+                    self.paired.extend(added.filter_map(|id| s.catalog.raw_jpeg_pair_stack(id)).map(|pair| pair.raw));
+                    report.failed.extend(r.pair_error.map(|e| (String::new(), not_paired(&e))));
                     report.failed.extend(r.failed);
                     report.warnings.extend(r.warnings);
                 }
                 Err(e) => report.failed.push((String::new(), e.to_string())),
             },
             SyncStep::Relink(moved) => {
-                let ops: Vec<Op> = moved
-                    .iter()
-                    .filter(|m| still_of(s, PhotoId(m.id), &m.from, &mut report.failed))
-                    .map(|m| crate::cmd::missing::relink_op(PhotoId(m.id), &m.to))
-                    .collect();
+                let moved: Vec<_> = moved.iter().filter(|m| still_of(s, PhotoId(m.id), &m.from, &mut report.failed)).collect();
+                let mut ops: Vec<Op> = moved.iter().map(|m| crate::cmd::missing::relink_op(PhotoId(m.id), &m.to)).collect();
                 let n = ops.len();
+                let mut ids: Vec<PhotoId> = moved.iter().map(|m| PhotoId(m.id)).collect();
+                // a photo that moves away from the one it is stacked with (new files are added before the moves) leaves the
+                // stack in the same step: once it is relinked, nothing tells that stack from one somebody made
+                // (the preference is about making new pairs: this is one that ends, however it was made)
+                let apart: Vec<PhotoId> = s.catalog.raw_jpeg_pairs_parted_by(&ops).into_iter().flat_map(|pair| [pair.raw, pair.jpeg]).collect();
+                ops.extend(s.catalog.ungroup_ops(&apart));
+                ids.extend(apart);
                 if n > 0 {
                     match s.commit("Relink Moved Photos", Op::Batch { ops }) {
-                        Ok(()) => report.relinked += n,
+                        Ok(()) => {
+                            report.relinked += n;
+                            // a raw that moved to where a new JPEG was just imported, or the other way round
+                            if self.opts.pair_raw_jpeg.now(s) {
+                                match crate::import::stack_raw_jpeg_pairs(s, &ids) {
+                                    Ok(pairs) => self.paired.extend(pairs.iter().map(|pair| pair.raw)),
+                                    Err(e) => report.failed.push((String::new(), not_paired(&e.to_string()))),
+                                }
+                            }
+                        }
                         Err(e) => report.failed.push((String::new(), e.to_string())),
                     }
                 }
@@ -1445,6 +1478,7 @@ impl SyncCommit {
         let same_library = Arc::ptr_eq(&self.library, &s.library_identity);
         // (also when no step came after the switch to say so)
         self.report.library_changed |= !same_library;
+        self.report.paired = self.paired.iter().filter(|raw| !same_library || s.catalog.raw_jpeg_pair_stack(**raw).is_some()).count();
         let ours = same_library && !self.interleaved && self.after_last == Some((s.commits(), s.undo.len()));
         let steps = if ours { self.own.min(s.undo.len()) } else { 0 };
         s.merge_undo(steps, "Synchronize Folder");

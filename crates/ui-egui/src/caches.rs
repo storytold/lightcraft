@@ -507,7 +507,8 @@ const READS_PEOPLE: lightcraft_catalog::Aspects = READS_META.with(lightcraft_cat
 
 pub(crate) const READS_CAPTURED: lightcraft_catalog::Aspects = lightcraft_catalog::Aspects::PRESENCE.with(lightcraft_catalog::Aspects::CAPTURED);
 
-const READS_FLAG: lightcraft_catalog::Aspects = lightcraft_catalog::Aspects::PRESENCE.with(lightcraft_catalog::Aspects::FLAG);
+/// The flags, and what makes a stacked RAW+JPEG pair, which has the flag of the photo on top: its file names and dates.
+const READS_FLAG: lightcraft_catalog::Aspects = READS_FILE.with(lightcraft_catalog::Aspects::FLAG).with(lightcraft_catalog::Aspects::CAPTURED);
 
 /// All catalog aspects except develop settings and history.
 pub(crate) const READS_NO_DEVELOP: lightcraft_catalog::Aspects = lightcraft_catalog::Aspects::ALL_BUT_DEVELOP;
@@ -706,7 +707,7 @@ impl Caches {
             }
         }
     }
-    /// All Photos / Picks / Recently Deleted counts.
+    /// All Photos / Picks / Recently Deleted counts, a collapsed stack counted once.
     pub fn counts(&mut self, cat: &lightcraft_catalog::Catalog) -> LibraryCounts {
         if let Some((r, c)) = self.counts
             && still_right(cat, r, READS_FLAG)
@@ -715,16 +716,20 @@ impl Caches {
             return c;
         }
         let mut c = LibraryCounts::default();
+        // (as the Picks view asks: a stacked RAW+JPEG pair is picked when the photo on top is)
+        let picked = |p: &lightcraft_catalog::Photo| cat.stands_for(p).flag == lightcraft_catalog::Flag::Pick;
         for p in cat.photos() {
             if p.in_library() {
                 c.total += 1;
-                if p.flag == lightcraft_catalog::Flag::Pick {
+                if picked(p) {
                     c.picks += 1;
                 }
             } else if p.deleted {
                 c.deleted += 1;
             }
         }
+        c.total -= cat.folded(|p| p.in_library());
+        c.picks -= cat.folded(|p| p.in_library() && picked(p));
         self.counts = Some((cat.revision, c));
         c
     }

@@ -520,6 +520,8 @@ impl ImmichImportJob {
             temporary_sources: true,
             destination: self.destination.clone(),
             organize: self.organize.as_deref().and_then(crate::import::Organize::parse).unwrap_or_default(),
+            // (as the synchronous path, which is a `library.import`)
+            pair_raw_jpeg: crate::import::PairRawJpeg::Preference,
             ..Default::default()
         };
         let job = match crate::import::ImportJob::new(s, opts) {

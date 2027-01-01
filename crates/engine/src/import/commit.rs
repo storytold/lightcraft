@@ -5,6 +5,7 @@ use super::job::{
 };
 use super::types::{BackupCopy, Duplicate, FileFacts, ImportOptions, ImportReport, Kept, Moved, NotMeasured, OnDeleted};
 use super::{HashMap, MediaKind, Op, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
+use lightcraft_catalog::raw_jpeg::RawJpegPair;
 
 /// A batch's items in file order while its transfers are pending ([`ImportJob::run_plan`]).
 #[derive(Default)]
@@ -1330,6 +1331,13 @@ pub fn commit_batch(
     if !placed.is_empty() {
         finish_moves(s, placed, log0, &purged_paths, &mut report);
     }
+    if opts.pair_raw_jpeg.now(s) && !opts.local {
+        let ids: Vec<PhotoId> = report.imported.iter().chain(&report.restored).map(|id| PhotoId(*id)).collect();
+        match stack_raw_jpeg_pairs(s, &ids) {
+            Ok(pairs) => report.paired = pairs.len(),
+            Err(e) => report.pair_error = Some(e.to_string()),
+        }
+    }
     Ok(report)
 }
 
@@ -1569,6 +1577,42 @@ fn note_no_backup_in_place(s: &Session, opts: &ImportOptions, id: PhotoId, repor
     {
         let reason = "a photo browsed in Local is added where it is, so no backup copy was made".to_string();
         report.backup_failed.push(Kept { path: path.clone(), reason });
+    }
+}
+
+/// The undo step of stacking RAW+JPEG pairs (on import and by `stack.rawJpegPairs`).
+pub const RAW_JPEG_UNDO: &str = "Stack RAW+JPEG Pairs";
+
+/// [`ImportOptions::pair_raw_jpeg`]: stack the RAW+JPEG pairs among `ids`, photos that were just added, restored or
+/// moved, each with its partner wherever it is in the library (an earlier batch of the same import, or a raw imported
+/// before its JPEG). Its own undo step, which the import merges into its one. The photos are already safely
+/// catalogued, so a failure here only leaves them unpaired. The pairs stacked.
+pub(crate) fn stack_raw_jpeg_pairs(s: &mut Session, ids: &[PhotoId]) -> crate::Result<Vec<RawJpegPair>> {
+    let pairs = s.catalog.raw_jpeg_pairs(ids);
+    let ops = s.catalog.raw_jpeg_stack_ops(&pairs);
+    let n = ops.len();
+    if n > 0 {
+        s.commit(RAW_JPEG_UNDO, Op::Batch { ops }).inspect_err(|e| log::warn!("stacking {n} RAW+JPEG pairs: {e}"))?;
+        // a selected JPEG now under its raw (Synchronize Folder, auto-import) gives way to the raw
+        crate::cmd::fix_selection(s);
+    }
+    Ok(pairs)
+}
+
+/// With Keep RAW+JPEG Pairs Stacked on: [`stack_raw_jpeg_pairs`] for photos a command just brought into the library in
+/// its last `steps` undo steps, which stay one step (`label`) with the stacks. `out`, the command's result, gets `paired`
+/// or `pairError`, as an import's has.
+pub(crate) fn stack_joined_pairs(s: &mut Session, ids: &[PhotoId], steps: usize, label: &str, out: &mut serde_json::Value) {
+    if !s.import_defaults.pair_raw_jpeg {
+        return;
+    }
+    match stack_raw_jpeg_pairs(s, ids) {
+        Ok(pairs) if pairs.is_empty() => {}
+        Ok(pairs) => {
+            s.merge_undo(steps + 1, label);
+            out["paired"] = pairs.len().into();
+        }
+        Err(e) => out["pairError"] = e.to_string().into(),
     }
 }
 

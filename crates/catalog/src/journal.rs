@@ -77,7 +77,8 @@
 //! A deletion's date (v36) does not wait: an older build replays the deletion and drops only the date,
 //! and a tag it refused would lock it out of the log after one deletion. Nor does History control provenance and
 //! export boundaries (v40): it is left out of the entries appended meanwhile
-//! ([`Journal::omit_deferred_history_provenance`]), and the live catalog keeps it for the snapshot.)
+//! ([`Journal::omit_deferred_history_provenance`]), and the live catalog keeps it for the snapshot. Nor does the note
+//! that a stack was made of a RAW+JPEG pair (v42): an older build replays the stack and drops only the note.)
 //!
 //! Every format, what it adds and which build wrote it first is one row of [`FORMATS`]: the
 //! newest row that is in this build ([`Format::here`]) is [`VERSION`], what this build writes.
@@ -256,6 +257,7 @@ pub const FORMATS: &[Format] = &[
     format(39, "compact records", FIELDS, "the stored form (`crate::stored`): unset fields and default develop settings are left out"),
     format(40, "History compression (#7307)", NEW_OP, "`HistoryStep.control`, `Photo.history_exports`, `Op::SetHistoryExports`"),
     format(41, "folders made in LightCraft keep their row while empty", FIELDS, "`FolderRecord.made`"),
+    format(42, "stacks LightCraft made of a RAW+JPEG pair (#3439)", FIELDS, "`Stack.pair`"),
 ];
 
 /// The catalog format this build writes (and the newest it reads): the newest of [`FORMATS`]
@@ -325,6 +327,10 @@ pub(crate) const COMPACT_RECORDS_FORMAT_VERSION: u32 = 39;
 pub(crate) const HISTORY_EXPORTS_FORMAT_VERSION: u32 = 40;
 /// The format that records that a folder was made through LightCraft (`FolderRecord.made`).
 pub(crate) const MADE_FOLDER_FORMAT_VERSION: u32 = 41;
+/// The format that notes which stacks LightCraft made of a RAW+JPEG pair (`Stack.pair`). Nothing waits for it: an older
+/// build replays the stack and drops only the note, and a pair without it is looked for again before both files are deleted.
+#[cfg(test)]
+pub(crate) const PAIR_STACK_FORMAT_VERSION: u32 = 42;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 ///

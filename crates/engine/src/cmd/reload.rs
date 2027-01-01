@@ -633,10 +633,18 @@ pub fn apply(s: &mut Session, items: Vec<Item>, results: Vec<std::result::Result
         }
         accepted.push(item);
     }
+    let before = super::recheck::raw_decodes(&s.catalog, &out.reloaded);
     let result = if ops.is_empty() { Ok(()) } else { s.commit_with_read_invalidation("Reload Changed Files", Op::Batch { ops }, false) };
     let finished = finish_reads(&mut s.reload_tickets, accepted, result);
     drop_strangers(s);
     finished?;
+    // a RAW+JPEG pair whose raw decodes now (or no longer) shows the right photo on top; one undo step with the reload
+    let retop = super::recheck::retop_ops(&s.catalog, &before);
+    if !retop.is_empty() {
+        s.commit_with_read_invalidation("Reload Changed Files", Op::Batch { ops: retop }, false)?;
+        s.merge_undo(2, "Reload Changed Files");
+        super::organize::fix_selection(s);
+    }
     // (what a step changes is forgotten with it)
     forget_reads(s, current, &[]);
     Ok(out)

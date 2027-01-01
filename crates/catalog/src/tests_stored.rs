@@ -270,6 +270,14 @@ fn fixture_ops(version: u32) -> Vec<Op> {
         let record = crate::FolderRecord { made: Some(folder.clone()), ..Default::default() };
         ops.push(Op::SetFolderRecord { folder, record: Some(record) });
     }
+    if version >= crate::journal::PAIR_STACK_FORMAT_VERSION {
+        let path = "/pictures/2019/trip/IMG_0010.JPG".to_owned();
+        let mut photo = Photo::new(PhotoId(11), Source::File { path }, "IMG_0010.JPG", "JPEG", 4032, 3024, "2026-10-11T10:00:00");
+        Arc::make_mut(&mut photo.develop).process = lightcraft_develop::Process::V41.version();
+        ops.push(Op::AddPhoto { photo: Box::new(photo) });
+        let pair = crate::raw_jpeg::RawJpegPair { raw: PhotoId(10), jpeg: PhotoId(11) };
+        ops.push(Op::AddStack { stack: Stack { id: StackId(42), photos: vec![pair.raw, pair.jpeg], collapsed: true, pair: Some(pair) } });
+    }
     ops
 }
 

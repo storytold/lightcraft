@@ -148,6 +148,12 @@ fn bin(dir: &Scratch) -> Arc<FolderBin> {
     Arc::new(FolderBin { dir: dir.0.join("bin"), ..FolderBin::default() })
 }
 
+/// A Trash that is the folder `dir`, for tests of other modules.
+pub(super) fn folder_trash(dir: &Path) -> Arc<dyn Bin> {
+    std::fs::create_dir_all(dir).unwrap();
+    Arc::new(FolderBin { dir: dir.to_path_buf(), ..FolderBin::default() })
+}
+
 fn session(dir: &Scratch) -> Session {
     let mut s = Session::new();
     s.trash = bin(dir);
@@ -1266,7 +1272,7 @@ fn partial_trash_undo_and_redo_keep_known_locations_for_file_recovery() {
         let id = add(&mut s, &photo);
         let members = ["b.jpg", "c.jpg"].map(|name| PhotoId(add(&mut s, &dir.file(name, name))));
         let stack = s.catalog.alloc_stack_id();
-        s.commit("Stack", Op::AddStack { stack: Stack { id: stack, photos: members.to_vec(), collapsed: false } }).unwrap();
+        s.commit("Stack", Op::AddStack { stack: Stack { id: stack, photos: members.to_vec(), collapsed: false, pair: None } }).unwrap();
         trash(&mut s, &[id]);
         std::fs::write(&photo, "IN THE WAY").unwrap();
         if redo {

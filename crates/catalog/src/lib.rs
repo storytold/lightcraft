@@ -30,6 +30,7 @@ pub mod model;
 pub mod opened_folder;
 mod photo_map;
 pub mod query;
+pub mod raw_jpeg;
 pub mod reads;
 pub mod rules;
 pub mod safe_file;
@@ -941,16 +942,27 @@ impl Catalog {
         }
     }
 
-    /// Number of photos shown for an album in the sources list (excludes deleted photos).
+    /// Number of photos shown for an album in the sources list (excludes deleted photos; a collapsed stack is one).
     pub fn album_count(&self, id: AlbumId) -> usize {
         match self.albums.get(&id) {
-            Some(a) if a.folder => gathering(|| self.photos.values().filter(|p| !p.deleted && self.album_contains(id, p)).count()),
+            Some(a) if a.folder => gathering(|| {
+                let holds = |p: &Photo| !p.deleted && self.album_contains(id, p);
+                self.photos.values().filter(|p| holds(p)).count() - self.folded(holds)
+            }),
             // counted in place: no id list is built just for its length
             Some(Album { smart: Some(rules), .. }) => {
                 let prepared = rules.prepare(self);
-                gathering(|| self.photos.values().filter(|p| self.smart_album_has(id, rules, &prepared, p)).count())
+                let holds = |p: &Photo| self.smart_album_has(id, rules, &prepared, p);
+                gathering(|| self.photos.values().filter(|p| holds(p)).count() - self.folded(holds))
             }
-            Some(a) => a.photos.iter().filter(|p| self.photos.get(p).is_some_and(|p| !p.deleted)).count(),
+            Some(a) => {
+                let n = a.photos.iter().filter(|p| self.photos.get(p).is_some_and(|p| !p.deleted)).count();
+                if self.stacks.is_empty() {
+                    return n;
+                }
+                let members: std::collections::HashSet<PhotoId> = a.photos.iter().copied().collect();
+                n - self.folded(|p| !p.deleted && members.contains(&p.id))
+            }
             None => 0,
         }
     }
@@ -970,6 +982,9 @@ impl Catalog {
                         *counts.entry(*id).or_default() += 1;
                     }
                 }
+            }
+            for id in &folders {
+                *counts.entry(*id).or_default() -= self.folded(|p| !p.deleted && self.album_contains(*id, p));
             }
         });
         counts
@@ -1119,6 +1134,9 @@ impl Catalog {
             .filter(|(r, _, a)| *r > revision && (reads == Aspects::ALL || a.any_of(reads)))
             .map(|(_, id, _)| *id)
             .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        self.with_pair_partners(&mut ids);
         ids.sort_unstable();
         ids.dedup();
         ids
@@ -2274,6 +2292,8 @@ mod tests_looping_albums;
 mod tests_opened_folder;
 #[cfg(test)]
 mod tests_policy;
+#[cfg(test)]
+mod tests_raw_jpeg;
 #[cfg(test)]
 mod tests_repair;
 #[cfg(test)]

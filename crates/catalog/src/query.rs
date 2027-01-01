@@ -616,6 +616,18 @@ impl Filter {
                 }
             }
         }
+        if !self.only.is_empty() && !prepared.only.as_ref().map_or_else(|| self.only.contains(&p.id), |only| only.contains(&p.id)) {
+            return false;
+        }
+        if let Some(root) = prepared.root.as_deref()
+            && !photo_in_root(p, root)
+        {
+            return false;
+        }
+        // (where the file is, what was picked by hand and what a list in the sidebar holds, a day, a keyword, a person or
+        // the photos just added, is asked of the photo itself, as those lists count it; all else of the one shown for it)
+        let own = p;
+        let p = cat.stands_for(p);
         if self.rating_filters() {
             let ok = match self.rating_op {
                 RatingOp::AtLeast => p.rating >= self.rating,
@@ -642,7 +654,7 @@ impl Filter {
             return false;
         }
         if let Some(rs) = &self.rule_set
-            && !prepared.rules.as_ref().unwrap_or(rs).matches(p, cat)
+            && !prepared.rules.as_ref().unwrap_or(rs).matches_shown(own, p, cat)
         {
             return false;
         }
@@ -655,9 +667,6 @@ impl Filter {
         if self.only_none {
             return false;
         }
-        if !self.only.is_empty() && !prepared.only.as_ref().map_or_else(|| self.only.contains(&p.id), |only| only.contains(&p.id)) {
-            return false;
-        }
         if let Some(want) = &self.merged {
             match merged_kind(&p.file_name) {
                 Some(k) if want == "any" || want == k => {}
@@ -665,7 +674,7 @@ impl Filter {
             }
         }
         if let Some(a) = self.album
-            && !cat.album_contains(a, p)
+            && !cat.album_contains(a, own)
         {
             return false;
         }
@@ -698,22 +707,17 @@ impl Filter {
             }
         }
         if let Some(d) = &self.date
-            && !p.captured.as_deref().is_some_and(|c| c.starts_with(d.as_str()))
-        {
-            return false;
-        }
-        if let Some(root) = prepared.root.as_deref()
-            && !photo_in_root(p, root)
+            && !own.captured.as_deref().is_some_and(|c| c.starts_with(d.as_str()))
         {
             return false;
         }
         if let Some(d) = &self.imported
-            && !p.imported.starts_with(d.as_str())
+            && !own.imported.starts_with(d.as_str())
         {
             return false;
         }
         if let Some(d) = &self.imported_from
-            && p.imported.as_str() < d.as_str()
+            && own.imported.as_str() < d.as_str()
         {
             return false;
         }
@@ -723,12 +727,12 @@ impl Filter {
             return false;
         }
         if let Some(k) = &self.keyword
-            && !p.meta.keywords.iter().any(|x| crate::keywords::is_under(x, k))
+            && !own.meta.keywords.iter().any(|x| crate::keywords::is_under(x, k))
         {
             return false;
         }
         if let Some(n) = &self.person
-            && !has_person(p, n)
+            && !has_person(own, n)
         {
             return false;
         }
@@ -999,11 +1003,14 @@ impl Catalog {
         ids
     }
 
-    /// How many photos match `filter`: [`Catalog::query`]'s length without its sorting.
+    /// How many photos the grid shows for `filter`: [`Catalog::query`]'s length without its sorting, a collapsed stack
+    /// counted once.
     pub fn count(&self, filter: &Filter) -> usize {
         let prepared = filter.prepare(self);
         // one pass: a folder of albums it asks about is gathered once
-        crate::gathering(|| self.photos().filter(|p| filter.matches_in(p, self, &prepared)).count())
+        let counted = |p: &Photo| filter.matches_in(p, self, &prepared);
+        // (Recently Deleted shows every photo, stacked or not)
+        crate::gathering(|| self.photos().filter(|p| counted(p)).count() - if filter.deleted { 0 } else { self.folded(counted) })
     }
 
     /// Whether the album can have a Custom Order (a regular album, not a smart album or folder).
@@ -1022,31 +1029,46 @@ impl Catalog {
         out
     }
 
-    /// Year → month → day counts for the "By Date" section (newest first).
+    /// Year → month → day counts for the "By Date" section (newest first); a collapsed stack counts once a day.
     pub fn date_groups(&self) -> Vec<DateGroup> {
         use std::collections::BTreeMap;
-        let mut years: BTreeMap<&str, (BTreeMap<&str, usize>, BTreeMap<&str, usize>)> = BTreeMap::new();
-        for p in self.photos().filter(|p| p.in_library()) {
-            let Some(d) = p.captured.as_deref() else { continue };
-            // `get`, not `[..]`: a corrupt or foreign `captured` (a Lightroom catalog's
-            // captureTime is copied verbatim) may not be ASCII, and slicing it on a byte index
-            // would panic — the same rule as `dates::group_label`.
-            if let (Some(year), Some(month), Some(day)) = (d.get(..4), d.get(..7), d.get(..10)) {
-                let (months, days) = years.entry(year).or_default();
+        // a year's photos, months and days
+        type Year<'a> = (usize, BTreeMap<&'a str, usize>, BTreeMap<&'a str, usize>);
+        // the first `n` characters of a date (`get`, not `[..]`: a corrupt or foreign `captured`, as a Lightroom catalog's
+        // captureTime copied verbatim, may not be ASCII, and slicing it on a byte index would panic: the same rule as
+        // `dates::group_label`); nothing of one without a day
+        fn upto(p: &Photo, n: usize) -> Option<&str> {
+            let d = p.captured.as_deref().filter(|_| p.in_library())?;
+            d.get(..10).and_then(|_| d.get(..7)).and_then(|_| d.get(..4)).and_then(|_| d.get(..n))
+        }
+        let mut years: BTreeMap<&str, Year<'_>> = BTreeMap::new();
+        for p in self.photos() {
+            if let (Some(year), Some(month), Some(day)) = (upto(p, 4), upto(p, 7), upto(p, 10)) {
+                let (all, months, days) = years.entry(year).or_default();
+                *all += 1;
                 *months.entry(month).or_default() += 1;
                 *days.entry(day).or_default() += 1;
+            }
+        }
+        // each level for itself: a stack from two days of a month is under both days and once in the month
+        for n in [4, 7, 10] {
+            for (d, folded) in self.folded_by(|p| upto(p, n).map(str::to_owned)) {
+                let Some((all, months, days)) = d.get(..4).and_then(|year| years.get_mut(year)) else { continue };
+                let count = match n {
+                    4 => Some(all),
+                    7 => months.get_mut(d.as_str()),
+                    _ => days.get_mut(d.as_str()),
+                };
+                if let Some(count) = count {
+                    *count -= folded;
+                }
             }
         }
         let newest_first = |m: BTreeMap<&str, usize>| m.into_iter().rev().map(|(k, n)| (k.to_string(), n)).collect::<Vec<_>>();
         years
             .into_iter()
             .rev()
-            .map(|(year, (months, days))| DateGroup {
-                year: year.to_string(),
-                count: months.values().sum(),
-                months: newest_first(months),
-                days: newest_first(days),
-            })
+            .map(|(year, (count, months, days))| DateGroup { year: year.to_string(), count, months: newest_first(months), days: newest_first(days) })
             .collect()
     }
 

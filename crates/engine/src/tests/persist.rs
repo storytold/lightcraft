@@ -1408,7 +1408,7 @@ fn a_batch_that_cannot_be_rolled_back_whole_is_journaled_and_undoable() {
     let mut s = open(&store, true);
     let ids: Vec<PhotoId> = s.catalog.photos().map(|p| p.id).take(2).collect();
     let stack = s.catalog.alloc_stack_id();
-    s.commit("Stack", Op::AddStack { stack: Stack { id: stack, photos: ids.clone(), collapsed: false } }).unwrap();
+    s.commit("Stack", Op::AddStack { stack: Stack { id: stack, photos: ids.clone(), collapsed: false, pair: None } }).unwrap();
     s.persist().unwrap();
     let before = s.catalog.to_snapshot();
 
@@ -1443,7 +1443,7 @@ fn an_undo_step_that_cannot_be_rolled_back_whole_is_journaled_and_can_be_taken_b
     let mut s = open(&store, true);
     let ids: Vec<PhotoId> = s.catalog.photos().map(|p| p.id).take(2).collect();
     let stack = s.catalog.alloc_stack_id();
-    s.commit("Stack", Op::AddStack { stack: Stack { id: stack, photos: ids.clone(), collapsed: false } }).unwrap();
+    s.commit("Stack", Op::AddStack { stack: Stack { id: stack, photos: ids.clone(), collapsed: false, pair: None } }).unwrap();
     s.persist().unwrap();
     let before = s.catalog.to_snapshot();
     let torn =
@@ -1461,6 +1461,7 @@ fn an_undo_step_that_cannot_be_rolled_back_whole_is_journaled_and_can_be_taken_b
         preserve_faces: None,
         leave_sidecars: false,
         masks_in_place: None,
+        kept_raws: Vec::new(),
     });
     let (undo_len, redo_len) = (s.undo.len(), s.redo.len());
 
@@ -1485,7 +1486,7 @@ fn a_partly_applied_folder_step_keeps_its_folder_move() {
     let mut s = open(&store, true);
     let ids: Vec<PhotoId> = s.catalog.photos().map(|p| p.id).take(2).collect();
     let stack = s.catalog.alloc_stack_id();
-    s.commit("Stack", Op::AddStack { stack: Stack { id: stack, photos: ids.clone(), collapsed: false } }).unwrap();
+    s.commit("Stack", Op::AddStack { stack: Stack { id: stack, photos: ids.clone(), collapsed: false, pair: None } }).unwrap();
     let torn =
         || Op::Batch { ops: vec![Op::RemovePhoto { id: ids[0] }, Op::RemoveStack { id: stack }, Op::SetRating { id: PhotoId(9_999), rating: 1 }] };
 
@@ -1517,7 +1518,7 @@ fn a_partly_applied_undo_step_keeps_its_retry_inverses() {
     let ids: Vec<PhotoId> = s.catalog.photos().map(|p| p.id).take(2).collect();
     let fix = Op::SetRating { id: ids[1], rating: 4 };
     let stack = s.catalog.alloc_stack_id();
-    s.commit("Stack", Op::AddStack { stack: Stack { id: stack, photos: ids.clone(), collapsed: false } }).unwrap();
+    s.commit("Stack", Op::AddStack { stack: Stack { id: stack, photos: ids.clone(), collapsed: false, pair: None } }).unwrap();
     let step =
         Op::Batch { ops: vec![Op::RemovePhoto { id: ids[0] }, Op::RemoveStack { id: stack }, Op::SetRating { id: PhotoId(9_999), rating: 1 }] };
     s.undo.push(crate::UndoEntry {
@@ -1533,6 +1534,7 @@ fn a_partly_applied_undo_step_keeps_its_retry_inverses() {
         preserve_faces: None,
         leave_sidecars: false,
         masks_in_place: None,
+        kept_raws: Vec::new(),
     });
     assert!(s.execute("edit.undo", &json!({})).is_err());
     let Some(Op::Batch { ops }) = s.redo.last().map(|r| r.op.clone()) else { panic!("the step that takes it back is a batch") };

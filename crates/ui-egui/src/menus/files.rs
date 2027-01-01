@@ -1,4 +1,5 @@
 use super::{Dialog, LightcraftApp, Value, json};
+use lightcraft_engine::KeptRaw;
 
 /// The Delete key in an album: a normal album loses the selected photos (`album.removePhotos`),
 /// which stay in the library and their folder; a smart album keeps them (its rules decide) and
@@ -33,11 +34,75 @@ pub fn confirm_delete(app: &mut LightcraftApp) -> bool {
     if !app.ui.settings.confirm_delete {
         return false;
     }
-    let count = app.session.selected().iter().filter(|id| app.session.catalog.photo(**id).is_some_and(|p| !p.deleted)).count();
-    if count == 0 {
+    // (both files of a stacked RAW+JPEG pair go, and are counted)
+    let ids = app.session.delete_targets(&Value::Null).unwrap_or_default();
+    ask_to_delete(app, "photo.delete", ids, &[], Vec::new())
+}
+
+/// [`confirm_delete`] for Delete JPEGs, Keep Raws. With the setting on, the menu's own run never happens: the files are
+/// read when the question is answered, and a look taken here that found nothing must not let an unasked one delete.
+pub fn confirm_delete_jpegs(app: &mut LightcraftApp) -> bool {
+    if !app.ui.settings.confirm_delete {
         return false;
     }
-    app.ui.dialog = Some(Dialog::ConfirmDelete { count });
+    let raws = app.session.pair_jpegs_to_ask_about(&Value::Null).unwrap_or_default();
+    let jpegs = raws.iter().map(|k| k.jpeg).collect();
+    let kept: Vec<_> = raws.iter().map(|k| k.raw).collect();
+    if !ask_to_delete(app, "photo.deletePairJpegs", jpegs, &kept, raws) {
+        // nothing to ask about: run for its notice, allowed to delete no pair
+        if let Err(e) = app.run("photo.deletePairJpegs", json!({"reviewed": []})) {
+            log::warn!("Delete JPEGs, Keep Raws: {e}");
+        }
+    }
+    true
+}
+
+/// What the open Delete Photos question is about.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeleteAsked {
+    /// The library asked in (`Session::library_generation`).
+    pub library: u64,
+    pub command: &'static str,
+    pub ids: Vec<u64>,
+    /// The files the question was about, as they were: those to go, and the raws that stay for them. An answer holds only
+    /// while each is there and still that file (a relink keeps the id and changes the file).
+    pub files: Vec<AskedFile>,
+    /// Delete JPEGs, Keep Raws: the pairs asked about. No other JPEG goes, and none for another raw.
+    pub raws: Vec<KeptRaw>,
+}
+
+/// A photo's file as a question listed it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AskedFile {
+    pub id: u64,
+    pub source: lightcraft_catalog::Source,
+    pub kind: lightcraft_catalog::MediaKind,
+    pub size: u64,
+    pub hash: Option<String>,
+}
+
+impl AskedFile {
+    pub fn of(p: &lightcraft_catalog::Photo) -> Self {
+        Self { id: p.id.0, source: p.source.clone(), kind: p.kind, size: p.file_size, hash: p.content_hash.clone() }
+    }
+}
+
+/// Ask before `command` deletes `ids`, keeping `kept`; `false` when none of `ids` is there to delete.
+fn ask_to_delete(
+    app: &mut LightcraftApp,
+    command: &'static str,
+    ids: Vec<lightcraft_catalog::PhotoId>,
+    kept: &[lightcraft_catalog::PhotoId],
+    raws: Vec<KeptRaw>,
+) -> bool {
+    let ids: Vec<u64> = ids.iter().filter(|id| app.session.catalog.photo(**id).is_some_and(|p| !p.deleted)).map(|id| id.0).collect();
+    if ids.is_empty() {
+        return false;
+    }
+    app.ui.dialog = Some(Dialog::ConfirmDelete { count: ids.len() });
+    let of = ids.iter().map(|id| lightcraft_catalog::PhotoId(*id)).chain(kept.iter().copied());
+    let files = of.filter_map(|id| app.session.catalog.photo(id)).map(|p| AskedFile::of(p)).collect();
+    app.ui.delete_asked = Some(DeleteAsked { library: app.session.library_generation(), command, ids, files, raws });
     true
 }
 

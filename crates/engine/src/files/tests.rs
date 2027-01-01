@@ -2452,10 +2452,8 @@ fn uncompressed_leaf_mos_imports_as_a_preview_only_raw() {
     assert_eq!((plain.kind, plain.preview_only, plain.width, plain.height), (MediaKind::Image, None, 16, 12));
 }
 
-/// A GoPro GPR (DNG with VC-5 coded data, no preview anywhere) still imports, described from its
-/// headers; loading it says what is wrong instead of naming a bare TIFF compression number.
-#[test]
-fn gopro_vc5_dng_imports_and_fails_to_load_with_a_clear_reason() {
+/// A GoPro GPR: a DNG with VC-5 coded data, which we can't decode, and no preview anywhere.
+pub(crate) fn gopro_vc5_dng() -> Vec<u8> {
     use craft_tiff::{IfdBuilder, ImageData, TiffWriter, Value, tags as t};
     let mut ifd = IfdBuilder::new();
     ifd.set(t::NEW_SUBFILE_TYPE, Value::Long(vec![0]));
@@ -2469,7 +2467,14 @@ fn gopro_vc5_dng_imports_and_fails_to_load_with_a_clear_reason() {
     ifd.set(t::CFA_REPEAT_PATTERN_DIM, Value::Short(vec![2, 2]));
     ifd.set(t::CFA_PATTERN_EP, Value::Byte(vec![0, 1, 1, 2]));
     ifd.set_image(ImageData::Tiles { tile_width: 32, tile_height: 16, tiles: vec![vec![0x5au8; 400]] });
-    let f = TiffWriter::default().write(&[ifd]).unwrap();
+    TiffWriter::default().write(&[ifd]).unwrap()
+}
+
+/// A GoPro GPR still imports, described from its headers; loading it says what is wrong instead of naming a bare TIFF
+/// compression number.
+#[test]
+fn gopro_vc5_dng_imports_and_fails_to_load_with_a_clear_reason() {
+    let f = gopro_vc5_dng();
     let p = probe_bytes("GOPR0001.GPR", &f).unwrap();
     assert_eq!((p.kind, p.preview_only, p.width, p.height), (MediaKind::Raw, None, 32, 16));
     let e = load_bytes(&f, 16).unwrap_err();

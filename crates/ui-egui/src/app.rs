@@ -579,6 +579,39 @@ impl LightcraftApp {
         }
     }
 
+    /// What Delete JPEGs, Keep Raws did: the photos go without a question, so it is said, and also when it found nothing.
+    fn toast_pair_jpegs(&mut self, id: &str, r: &Result<Value, CommandError>) {
+        let Ok(v) = r else { return };
+        if id != "photo.deletePairJpegs" {
+            return;
+        }
+        let n = v["changed"].as_u64().unwrap_or(0);
+        let kept = v["kept"].as_u64().unwrap_or(0);
+        let mut text = if n == 0 {
+            i18n::tr("No JPEG deleted: a pair is a raw and one JPEG of the same name in the same folder").to_owned()
+        } else {
+            i18n::tr_format!("{} JPEG{} moved to Recently Deleted, the raws stay", n, i18n::plural_s(n as usize))
+        };
+        if kept > 0 {
+            text = i18n::tr_format!(
+                "{n} JPEG{} deleted, {kept} kept: they have edits, or their raws may be missing, changed, or show only the embedded preview",
+                i18n::plural_s(n as usize),
+                n = n,
+                kept = kept
+            );
+        }
+        let not_checked = v["notChecked"].as_u64().unwrap_or(0);
+        if not_checked > 0 {
+            let more = i18n::tr_format!(
+                "{} raw{} not checked in time, so the JPEGs stay: choose Delete JPEGs, Keep Raws again",
+                not_checked,
+                i18n::plural_s(not_checked as usize)
+            );
+            text = if n + kept == 0 { more } else { format!("{text}. {more}") };
+        }
+        self.ui.toast = Some((text, self.tick_now() + TOAST_SECONDS, None));
+    }
+
     /// Raws that could be developed now but stay on their embedded preview, because their old Smart Preview couldn't be
     /// replaced: the located photo, or copies of it already at that file. Says which and why. The reload tries that
     /// again; it takes the selected photos, and Locate also works on one that isn't.
@@ -699,6 +732,10 @@ impl LightcraftApp {
         {
             started?;
             return Ok(serde_json::json!({"pending": true, "checkingDng": true}));
+        }
+        // (raws that must be read before their JPEGs go are read on a worker thread, and the command runs after)
+        if let Some(started) = crate::pair_raws_task::command(self, id, &params) {
+            return started;
         }
         // the photos a rating, flag or label command acts on, read before it moves the selection on
         let cull_targets = cull_toast::targets(self, id, &params);
@@ -926,6 +963,7 @@ impl LightcraftApp {
             self.ui.toast = Some((message, until, None));
         }
         self.toast_unmoved(id, r);
+        self.toast_pair_jpegs(id, r);
         self.toast_relinked_preview_only(id, r);
         self.toast_kept_notices(r.as_ref().ok());
         // a conversion that went on without a measurement: the scan could not be measured (rule: no partial result as success)

@@ -50,6 +50,37 @@ fn fix_active(s: &mut Session) {
     }
 }
 
+/// After stacking RAW+JPEG pairs or putting another photo on top of one: each selected photo now
+/// hidden in a collapsed stack is replaced by the stack's visible photo (once), the active one
+/// too, so an edit (or Auto Sync) never reaches a photo the grid doesn't show. A photo hidden for
+/// another reason (a filter) is left as it is, and so is the selection a drag under way edits.
+pub(crate) fn fix_selection(s: &mut Session) {
+    if s.interaction.is_some() {
+        return;
+    }
+    let vis: std::collections::HashSet<PhotoId> = s.visible_cloned().into_iter().collect();
+    // (what the view holds before stacks are arranged: a photo that isn't in it is hidden by a filter)
+    // Some views don't keep that: there the stack is taken to hide it.
+    let held: Option<std::collections::HashSet<PhotoId>> = s.base.as_ref().map(|(_, _, ids)| ids.iter().copied().collect());
+    let shown = |s: &Session, id: PhotoId| -> PhotoId {
+        if vis.contains(&id) || held.as_ref().is_some_and(|held| !held.contains(&id)) {
+            return id;
+        }
+        s.catalog.stack_of(id).filter(|st| st.collapsed).and_then(|st| st.photos.iter().copied().find(|p| vis.contains(p))).unwrap_or(id)
+    };
+    let mut ids: Vec<PhotoId> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for id in s.selection.ids.clone() {
+        let id = shown(s, id);
+        if seen.insert(id) {
+            ids.push(id);
+        }
+    }
+    let active = s.selection.active.map(|a| shown(s, a));
+    s.selection.ids = ids;
+    s.selection.active = active;
+}
+
 fn set_collapsed(s: &mut Session, stacks: Vec<StackId>, collapsed: bool, label: &str) -> Result<Value> {
     let ops = s.catalog.set_collapsed_ops(&stacks, collapsed);
     let n = commit_ops(s, label, ops)?;
@@ -164,7 +195,7 @@ fn virtual_copies(s: &mut Session, targets: &[PhotoId], name: Option<&str>) -> R
         } else {
             let id = s.catalog.alloc_stack_id();
             let photos = std::iter::once(src).chain(copies[&src].iter().rev().copied()).collect();
-            ops.push(Op::AddStack { stack: Stack { id, photos, collapsed: false } });
+            ops.push(Op::AddStack { stack: Stack { id, photos, collapsed: false, pair: None } });
         }
     }
     let result = s.commit("Create Virtual Copy", Op::Batch { ops });
@@ -312,6 +343,67 @@ pub fn specs() -> Vec<CommandSpec> {
                 commit_ops(s, "Auto-Stack", ops)?;
                 fix_active(s);
                 Ok(json!({"stacks": groups.len(), "photos": photos}))
+            }
+        ),
+        cmd!(
+            "stack.rawJpegPairs",
+            "Stack RAW+JPEG Pairs",
+            ["Photo", "Stack"],
+            None,
+            "{ids?, all?: bool (every photo in the library), preview?: bool} → {stacks, photos} — a JPEG or HEIF next to a raw of the same name (same folder, name without the extension, letter case ignored; exactly one raw and one JPEG/HEIF with that name) is stacked with it, collapsed, so the pair shows as one photo: the raw on top, or the JPEG when only the JPEG is edited, or the raw is not and can only be shown from its embedded preview. Photos already in a stack, in Recently Deleted and virtual copies are left alone. Default: the selection if several photos, else the current view. One undo step; Unstack takes a pair apart. library.import's pairRawJpeg does the same on import",
+            always,
+            |s, p| {
+                let pool: Vec<PhotoId> = if bool_or(p, "all", false) {
+                    s.catalog.photos().filter(|ph| !ph.local).map(|ph| ph.id).collect()
+                } else if p.get("ids").is_some() || s.selection.ids.len() > 1 {
+                    s.targets(p)?
+                } else {
+                    s.visible_cloned()
+                };
+                let pairs = s.catalog.raw_jpeg_pairs(&pool);
+                let out = json!({"stacks": pairs.len(), "photos": pairs.len() * 2});
+                if bool_or(p, "preview", false) {
+                    return Ok(out);
+                }
+                // an open drag ends first, as its own undo step (the selection may move on)
+                s.end_interaction()?;
+                let ops = s.catalog.raw_jpeg_stack_ops(&pairs);
+                commit_ops(s, crate::import::RAW_JPEG_UNDO, ops)?;
+                fix_selection(s);
+                Ok(out)
+            }
+        ),
+        cmd!(
+            "stack.keepRawJpegPairs",
+            "Keep RAW+JPEG Pairs Stacked",
+            ["View", "Stacks"],
+            None,
+            "{on?: bool (toggles when omitted)} → {on, stacks} — on: every RAW+JPEG pair in the library is stacked (as stack.rawJpegPairs {all: true}), and so are the pairs that imports, folder.synchronize, photo.addToLibrary, photo.restore and photo.duplicate add or bring back from then on (the library preference import.pairRawJpeg). Off: the pairs' stacks are taken apart; a stack with any other photo in it stays. `stacks` is how many stacks the call made or took apart, in one undo step; undo leaves the preference as it is. Off by default. Asking for the state it already has brings the stacks in line with it",
+            always,
+            |s, p| {
+                let was = s.import_defaults.pair_raw_jpeg;
+                let on = match p.get("on") {
+                    None | Some(Value::Null) => !was,
+                    Some(Value::Bool(on)) => *on,
+                    Some(_) => return Err(bad("stack.keepRawJpegPairs", "on must be true or false")),
+                };
+                s.end_interaction()?;
+                // (asked for the state it has, the stacks are still brought in line with it: a call that was cut short
+                // after the preference was saved is finished by the next one)
+                if on != was {
+                    s.import_defaults.pair_raw_jpeg = on;
+                    s.save_prefs_or_undo(|s| s.import_defaults.pair_raw_jpeg = was)?;
+                }
+                let (label, ops) = if on {
+                    let ids: Vec<PhotoId> = s.catalog.photos().map(|ph| ph.id).collect();
+                    let pairs = s.catalog.raw_jpeg_pairs(&ids);
+                    (crate::import::RAW_JPEG_UNDO, s.catalog.raw_jpeg_stack_ops(&pairs))
+                } else {
+                    ("Unstack RAW+JPEG Pairs", s.catalog.raw_jpeg_unstack_ops())
+                };
+                let stacks = commit_ops(s, label, ops)?;
+                fix_selection(s);
+                Ok(json!({"on": on, "stacks": stacks}))
             }
         ),
     ]

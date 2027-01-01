@@ -303,7 +303,7 @@ fn source_file_and_develop_rules() {
     for p in [&a, &b, &c] {
         cat.apply(Op::AddPhoto { photo: Box::new(p.clone()) }).unwrap();
     }
-    cat.apply(Op::AddStack { stack: Stack { id: StackId(1), photos: vec![a.id, b.id], collapsed: false } }).unwrap();
+    cat.apply(Op::AddStack { stack: Stack { id: StackId(1), photos: vec![a.id, b.id], collapsed: false, pair: None } }).unwrap();
     let m = |p: &Photo, field: &str, op: &str, value: serde_json::Value| {
         rs(json!({"rules": [{"field": field, "op": op, "value": value}]})).matches(p, &cat)
     };

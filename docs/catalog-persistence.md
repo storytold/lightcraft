@@ -168,7 +168,9 @@ copies of the files beside the library, byte for byte:
   than Circle don't wait for a format 35 snapshot: they are logged under a tag that older versions refuse. A folder made
   in LightCraft (format 41) doesn't wait either: its record is logged under such a tag. The date a
   photo moved to Recently Deleted (format 36) doesn't wait either, and has no such tag: an older version replays the
-  deletion and drops only the date, while a tag it refused would lock it out of the log after one deletion. Changes
+  deletion and drops only the date, while a tag it refused would lock it out of the log after one deletion. Nor does the
+  note that LightCraft made a stack of a RAW+JPEG pair (format 42): without it, Delete takes both files of the stack only
+  if they are still found to be a pair. Changes
   carrying a mask's Curve require a format 38 snapshot first. If an older snapshot or a replayed log
   record already contains enabled infrared settings, mask effects or mask Curves, or the snapshot
   states other develop defaults than this version's, the library requires a successful upgrade to open. (If the

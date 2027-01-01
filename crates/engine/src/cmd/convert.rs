@@ -1515,7 +1515,9 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(last) = made.last() {
         s.selection = crate::Selection { ids: made.clone(), active: Some(*last) };
     }
-    Ok(json!({"ids": made.iter().map(|i| i.0).collect::<Vec<_>>()}))
+    let mut out = json!({"ids": made.iter().map(|i| i.0).collect::<Vec<_>>()});
+    crate::import::stack_joined_pairs(s, &made, 1, "Duplicate", &mut out);
+    Ok(out)
 }
 
 pub fn edit_specs() -> Vec<CommandSpec> {
@@ -1525,7 +1527,7 @@ pub fn edit_specs() -> Vec<CommandSpec> {
             "Duplicate",
             ["Photo"],
             None,
-            "{ids?} — copy each photo's file next to it (`-copy`) and add it with the same settings, metadata and albums (a real file, unlike a virtual copy) → {ids}",
+            "{ids?} — copy each photo's file next to it (`-copy`) and add it with the same settings, metadata and albums (a real file, unlike a virtual copy) → {ids, paired?: RAW+JPEG pairs of copies stacked, with stack.keepRawJpegPairs on, pairError?: why they could not be}",
             has_selection,
             duplicate
         ),

@@ -143,8 +143,10 @@ fn photos_move_between_bursts_into_new_ones_and_out() {
 fn a_stacked_burst_follows_its_pick_and_its_members() {
     let (mut s, [a, b, c, d, e, ..]) = library();
     // as Assisted Culling with "Stack each burst" leaves them: collapsed, the best on top
-    s.catalog.apply(Op::AddStack { stack: Stack { id: lightcraft_catalog::StackId(1), photos: vec![a, b, c], collapsed: true } }).unwrap();
-    s.catalog.apply(Op::AddStack { stack: Stack { id: lightcraft_catalog::StackId(2), photos: vec![d, e], collapsed: true } }).unwrap();
+    s.catalog
+        .apply(Op::AddStack { stack: Stack { id: lightcraft_catalog::StackId(1), photos: vec![a, b, c], collapsed: true, pair: None } })
+        .unwrap();
+    s.catalog.apply(Op::AddStack { stack: Stack { id: lightcraft_catalog::StackId(2), photos: vec![d, e], collapsed: true, pair: None } }).unwrap();
     mv(&mut s, json!({"ids": [c.0], "index": 0}));
     let st = s.catalog.stack_of(c).unwrap();
     assert_eq!((st.photos.clone(), st.collapsed), (vec![c, a, b], true), "the new pick tops the stack");
@@ -161,7 +163,7 @@ fn a_stacked_burst_follows_its_pick_and_its_members() {
     assert_eq!(s.catalog.stack_of(c).unwrap().photos, vec![c, a, b]);
     // a photo stacked with something else than its burst keeps that stack when it goes to an unstacked burst
     let (mut s, [a, b, c, _, e, x, _]) = library();
-    s.catalog.apply(Op::AddStack { stack: Stack { id: lightcraft_catalog::StackId(5), photos: vec![x, e], collapsed: false } }).unwrap();
+    s.catalog.apply(Op::AddStack { stack: Stack { id: lightcraft_catalog::StackId(5), photos: vec![x, e], collapsed: false, pair: None } }).unwrap();
     mv(&mut s, json!({"ids": [e.0], "burst": 1}));
     assert_eq!(s.catalog.stack_of(e).unwrap().photos, vec![x, e]);
     assert_eq!(s.catalog.burst(1), vec![a, b, c, e]);

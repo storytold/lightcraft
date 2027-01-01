@@ -13,7 +13,7 @@ use crate::{LightcraftApp, Services};
 const T: Duration = Duration::from_secs(60);
 
 /// A small Bayer raw of our own, written as DNG bytes (the app takes it for a NEF below).
-fn bayer_raw() -> Vec<u8> {
+pub(super) fn bayer_raw() -> Vec<u8> {
     use lightcraft_raw::*;
     let (w, h) = (32usize, 24usize);
     let data: Vec<u16> = (0..w * h).map(|i| 256 + ((i % w) * 300 + (i / w) * 200) as u16).collect();

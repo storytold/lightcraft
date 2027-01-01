@@ -1291,8 +1291,14 @@ fn file_path_matches_slow(op: &str, path: &str, value: &Value) -> bool {
 
 impl Rule {
     pub fn matches(&self, p: &Photo, cat: &Catalog) -> bool {
+        self.matches_shown(p, cat.stands_for(p), cat)
+    }
+
+    /// [`Rule::matches`] for photo `own`, which the grid shows as `p` ([`Catalog::stands_for`]): an album holds the photo
+    /// itself, everything else is asked of the one shown.
+    fn matches_shown(&self, own: &Photo, p: &Photo, cat: &Catalog) -> bool {
         let (field, op, value) = match self {
-            Rule::Group { group } => return group.matches(p, cat),
+            Rule::Group { group } => return group.matches_shown(own, p, cat),
             Rule::Field { field, op, value } => (field.as_str(), op.as_str(), value),
         };
         if field == "filePath" {
@@ -1405,7 +1411,7 @@ impl Rule {
             "album" => {
                 let id = album_rule_id(value);
                 // a smart album's photos are its matches; one being evaluated (a loop) holds none
-                id.is_some_and(|a| cat.album_contains(a, p)) == (op == "is")
+                id.is_some_and(|a| cat.album_contains(a, own)) == (op == "is")
             }
             _ => false,
         }
@@ -1458,13 +1464,18 @@ impl Rule {
 
 impl RuleSet {
     pub fn matches(&self, p: &Photo, cat: &Catalog) -> bool {
+        self.matches_shown(p, cat.stands_for(p), cat)
+    }
+
+    /// [`RuleSet::matches`] for photo `own`, which the grid shows as `p`.
+    pub(crate) fn matches_shown(&self, own: &Photo, p: &Photo, cat: &Catalog) -> bool {
         if self.rules.is_empty() {
             return self.mode != Match::Any;
         }
         match self.mode {
-            Match::All => self.rules.iter().all(|r| r.matches(p, cat)),
-            Match::Any => self.rules.iter().any(|r| r.matches(p, cat)),
-            Match::None => !self.rules.iter().any(|r| r.matches(p, cat)),
+            Match::All => self.rules.iter().all(|r| r.matches_shown(own, p, cat)),
+            Match::Any => self.rules.iter().any(|r| r.matches_shown(own, p, cat)),
+            Match::None => !self.rules.iter().any(|r| r.matches_shown(own, p, cat)),
         }
     }
 

@@ -3164,7 +3164,7 @@ fn native_video_reimport_repairs_kind_without_losing_edits_or_memberships() {
     let mut album = Album::new(s.catalog.alloc_album_id(), "Personal album");
     album.photos = vec![id, peer_id];
     s.commit("Album", Op::AddAlbum { album: album.clone() }).unwrap();
-    let stack = lightcraft_catalog::Stack { id: s.catalog.alloc_stack_id(), photos: vec![id, peer_id], collapsed: false };
+    let stack = lightcraft_catalog::Stack { id: s.catalog.alloc_stack_id(), photos: vec![id, peer_id], collapsed: false, pair: None };
     s.commit("Stack", Op::AddStack { stack: stack.clone() }).unwrap();
     let before = s.catalog.to_snapshot();
     let mut expected = (**s.catalog.photo(id).unwrap()).clone();

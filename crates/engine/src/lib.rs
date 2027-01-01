@@ -58,6 +58,8 @@ pub mod guard;
 pub mod host_fonts;
 pub mod import;
 mod import_move;
+mod kept_raw;
+pub use kept_raw::{KeptRaw, check_raws};
 pub mod lens_profiles;
 pub mod lensfun_download;
 pub mod library;
@@ -316,22 +318,22 @@ impl CheckedDngRedo {
     }
 }
 
-/// What an Auto Import appends to the label of each undo step it commits (and strips when it folds them into one), so its
-/// own steps can be told from those of other callers in between. Invisible; nothing that reports a label shows it
+/// What an import in the app appends to the label of each undo step it commits (and strips when it folds them into one),
+/// so its own steps can be told from those of other callers in between. Invisible; nothing that reports a label shows it
 /// ([`undo_label_text`]).
 const AUTO_IMPORT_UNDO_TAG: &str = "\u{200b}lightcraft-auto-import:";
 
-/// The tag that marks the undo steps of the Auto Import `group`.
+/// The tag that marks the undo steps of the import `group`.
 pub fn auto_import_undo_tag(group: u64) -> String {
     format!("{AUTO_IMPORT_UNDO_TAG}{group}\u{200b}")
 }
 
-/// The label without Auto Import's in-progress tag: what the Edit menu, the state and the results of an undo or redo show.
+/// The label without an import's in-progress tag: what the Edit menu, the state and the results of an undo or redo show.
 pub fn undo_label_text(label: &str) -> &str {
     label.find(AUTO_IMPORT_UNDO_TAG).map_or(label, |at| &label[..at])
 }
 
-/// Remove Auto Import's tag from `label`, in place.
+/// Remove an import's tag from `label`, in place.
 pub fn strip_auto_import_undo_tag(label: &mut String) {
     if let Some(at) = label.find(AUTO_IMPORT_UNDO_TAG) {
         label.truncate(at);
@@ -373,6 +375,8 @@ pub struct UndoEntry {
     /// are. Told by what made the step, never by its label, which a caller can choose (issue #6954). Only that photo:
     /// the masks Auto Sync carried to the other selected photos in the same step took the place of theirs.
     pub(crate) masks_in_place: Option<PhotoId>,
+    /// Delete JPEGs, Keep Raws: the raws the JPEGs were removed for, so Redo removes them for no other.
+    pub(crate) kept_raws: Vec<KeptRaw>,
 }
 
 impl UndoEntry {
@@ -401,6 +405,15 @@ pub(crate) struct SortSwap {
     pub(crate) album: lightcraft_catalog::AlbumId,
     pub(crate) from: lightcraft_catalog::Sort,
     pub(crate) to: lightcraft_catalog::Sort,
+}
+
+/// Whether `op` makes a stack or changes one.
+fn touches_stacks(op: &Op) -> bool {
+    match op {
+        Op::Batch { ops } => ops.iter().any(touches_stacks),
+        Op::AddStack { .. } | Op::SetStack { .. } => true,
+        _ => false,
+    }
 }
 
 /// The one photo an undo step changes, when it changes exactly one through its edit, rating, flag,
@@ -1005,6 +1018,8 @@ pub struct Session {
     last_failed_trash_commit: Vec<Value>,
     /// Reports and original-file evidence for files awaiting erase consent in this library.
     trash_retry_survey: Option<trash_job::TrashRetryReports>,
+    /// See [`Session::set_checked_raws`].
+    checked_raws: Option<Vec<KeptRaw>>,
     pub interaction: Option<Interaction>,
     /// The number the last begun interaction was given ([`Interaction::serial`]).
     interaction_serial: u64,
@@ -1403,6 +1418,7 @@ impl Session {
             pending_trash_restores: Arc::default(),
             last_failed_trash_commit: Vec::new(),
             trash_retry_survey: None,
+            checked_raws: None,
             interaction: None,
             interaction_serial: 0,
             last_cancel_replaced_masks: Vec::new(),
@@ -1929,6 +1945,7 @@ impl Session {
             preserve_faces,
             leave_sidecars: false,
             masks_in_place: self.editing_masks,
+            kept_raws: Vec::new(),
         });
         self.commits = self.commits.wrapping_add(1);
         if self.undo.len() > UNDO_LIMIT {
@@ -2402,6 +2419,7 @@ impl Session {
             preserve_faces: None,
             leave_sidecars,
             masks_in_place,
+            kept_raws: Vec::new(),
         };
         if below {
             self.undo.extend(kept);
@@ -2619,10 +2637,16 @@ impl Session {
     /// Under [`Session::execute_trash_history_apart`] the work is not done here: it is kept for
     /// the caller, and the step is [`trash::TrashStep::Pending`] until that is finished.
     /// `on_undo`: the step's entry goes on the undo stack (a redo).
-    fn trash_step(&mut self, step: Option<&trash::TrashStep>, on_undo: bool, label: &str) -> (Option<trash::TrashStep>, Option<String>) {
+    fn trash_step(
+        &mut self,
+        step: Option<&trash::TrashStep>,
+        stands_in: Option<&trash::Raws>,
+        on_undo: bool,
+        label: &str,
+    ) -> (Option<trash::TrashStep>, Option<String>) {
         let Some(step) = step else { return (None, None) };
         if self.trash_history_apart
-            && let Some(files) = trash_job::HistoryFiles::begin(self, step, on_undo, label)
+            && let Some(files) = trash_job::HistoryFiles::begin(self, step, stands_in, on_undo, label)
         {
             self.trash_history_files = Some(files);
             // no sidecar is written where one is about to be put back
@@ -2630,7 +2654,7 @@ impl Session {
             return (Some(trash::TrashStep::Pending), None);
         }
         let bin = self.trash.clone();
-        let ran = step.run(bin.as_ref(), trash_job::library_holds(self));
+        let ran = step.run(bin.as_ref(), stands_in, trash_job::library_holds(self));
         // (a file that did not come back is left alone: it is checked again as any other)
         self.files_found(&ran.back);
         // what a redo took to the Trash is not there now, whatever was cached about it (an undo that
@@ -2684,10 +2708,14 @@ impl Session {
                 return Err(err);
             }
         };
-        let (trash, note) = self.trash_step(e.trash.as_ref(), false, undo_label_text(&e.label));
+        let (trash, note) = self.trash_step(e.trash.as_ref(), None, false, undo_label_text(&e.label));
         let album_selection = self.follow_album_change(album_order, e.album_selection);
         let sort = self.put_back_sort(e.sort);
         self.show_undone(&e.op);
+        if touches_stacks(&e.op) {
+            // (a photo now under another one of its collapsed stack can't stay selected: the grid doesn't show it)
+            cmd::fix_selection(self);
+        }
         self.reconcile_view();
         self.forget_stale_subject_requests();
         // (consumed when the command ends: a call outside one must not hold back a later command's write)
@@ -2707,6 +2735,7 @@ impl Session {
             preserve_faces: e.preserve_faces.clone(),
             leave_sidecars: e.leave_sidecars,
             masks_in_place,
+            kept_raws: std::mem::take(&mut e.kept_raws),
         });
         Ok(noted(undo_label_text(&e.label).to_string(), note))
     }
@@ -2743,6 +2772,7 @@ impl Session {
             preserve_faces: e.preserve_faces.clone(),
             leave_sidecars: e.leave_sidecars,
             masks_in_place: e.masks_in_place,
+            kept_raws: e.kept_raws.clone(),
         })
     }
 
@@ -2801,6 +2831,10 @@ impl Session {
     }
 
     fn redo_checked_step(&mut self, fs: &dyn rename::MoveFs) -> Result<String> {
+        let stands_in = match self.redo.last().filter(|e| e.label == KEEP_RAWS_LABEL) {
+            Some(e) => Some(self.refuse_redo_without_raws(&e.op, &e.kept_raws)?),
+            None => None,
+        };
         let mut e = self.redo.pop().ok_or_else(|| EngineError::Other("nothing to redo".into()))?;
         match e.label.as_str() {
             cmd::missing::RELINK_LABEL => e.op = cmd::missing::redo_relink(&self.catalog, e.op),
@@ -2828,13 +2862,17 @@ impl Session {
                 return Err(err);
             }
         };
-        let (trash, note) = self.trash_step(e.trash.as_ref(), true, undo_label_text(&e.label));
+        let (trash, note) = self.trash_step(e.trash.as_ref(), stands_in.as_ref(), true, undo_label_text(&e.label));
         let album_selection = self.follow_album_change(album_order, e.album_selection);
         let sort = self.put_back_sort(e.sort);
         // (a drag still open takes the redone edit as its start, as a committed one: its end must not put the
         // white balance from before the redo back)
         self.follow_edit_in_interaction(&e.op);
         self.show_undone(&e.op);
+        if touches_stacks(&e.op) {
+            // (a photo now under another one of its collapsed stack can't stay selected: the grid doesn't show it)
+            cmd::fix_selection(self);
+        }
         self.reconcile_view();
         self.forget_stale_subject_requests();
         // (consumed when the command ends: a call outside one must not hold back a later command's write)
@@ -2854,6 +2892,7 @@ impl Session {
             preserve_faces: e.preserve_faces.clone(),
             leave_sidecars: e.leave_sidecars,
             masks_in_place,
+            kept_raws: std::mem::take(&mut e.kept_raws),
         });
         // a folder made again (redo of New Folder): its record is written before this returns, as for
         // the command, so a stop right after leaves no folder without its row. A failure stays queued
@@ -4321,7 +4360,7 @@ impl Session {
     }
 
     /// Photos in the current source (folder, album, …) before the filter bar and search narrow
-    /// them; `None` where that is not a separate number (Missing Photos).
+    /// them, a collapsed stack counted once; `None` where that is not a separate number (Missing Photos).
     pub fn source_total(&mut self) -> Option<usize> {
         self.reconcile_view();
         if self.source == LibrarySource::Missing {
@@ -4331,10 +4370,8 @@ impl Session {
             // nothing narrows the source: what the view lists is all of it, and is counted already (not a view
             // that holds photos that stopped matching: those are not of the source any more)
             let _ = self.visible();
-            if let Some((_, revision, ids)) = &self.base
-                && *revision == self.catalog.revision
-            {
-                return Some(ids.len());
+            if self.base.as_ref().is_some_and(|(_, revision, _)| *revision == self.catalog.revision) {
+                return Some(self.visible.len());
             }
         }
         let cached_minute = self.total.as_ref().and_then(|total| total.2.as_deref());
@@ -4482,12 +4519,105 @@ impl Session {
         }
     }
 
+    /// [`Self::targets`] as deleting takes them: a RAW+JPEG pair in a collapsed stack shows as one photo and is one
+    /// picture, so both files go with it. Only a partner the view holds too goes: not one its source or filter leaves out
+    /// (the healthy JPEG of a raw listed in Missing Photos). Of any other collapsed stack (a burst, a raw and an unrelated
+    /// JPEG of its name grouped by hand) only the photo shown goes, ids named outright stay as they are, and Local and
+    /// Recently Deleted show no stacks.
+    pub fn delete_targets(&self, p: &Value) -> Result<Vec<PhotoId>> {
+        let named = ["ids", "id"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()));
+        let targets = self.targets(p)?;
+        if named || matches!(self.source, LibrarySource::Folder | LibrarySource::RecentlyDeleted) {
+            return Ok(targets);
+        }
+        let pairs = self.catalog.raw_jpeg_pairs_going_whole(&targets);
+        let mut seen: std::collections::HashSet<PhotoId> = targets.iter().copied().collect();
+        let mut out = Vec::with_capacity(targets.len());
+        for id in targets {
+            out.push(id);
+            let Some(pair) = pairs.get(&id) else { continue };
+            for other in [pair.raw, pair.jpeg] {
+                if !seen.contains(&other) && self.in_view_before_stacking(other) {
+                    seen.insert(other);
+                    out.push(other);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether the view lists photo `id` when its stacks are all open.
+    fn in_view_before_stacking(&self, id: PhotoId) -> bool {
+        self.view_matches(id)
+            && self.catalog.photo(id).is_some_and(|p| !p.deleted)
+            && (self.source != LibrarySource::Missing || cmd::missing::is_missing(&self.catalog, &self.media.availability, id))
+    }
+
+    /// What Delete JPEGs, Keep Raws takes of `p`'s targets ([`Self::targets`]): the pairs whose JPEG goes, how many are
+    /// left whole because the JPEG may be the better picture of the two, or the only one that opens or has edits, and how
+    /// many because there was no time to check the raw. `reviewed`: the pairs (JPEG, raw) a question was about; no other
+    /// goes.
+    pub fn pair_jpegs(&self, p: &Value, reviewed: Option<&[(PhotoId, PhotoId)]>) -> Result<(Vec<KeptRaw>, usize, usize)> {
+        let (mut can, mut kept) = self.kept_raw_candidates(&self.targets(p)?);
+        let n = can.len();
+        if let Some(reviewed) = reviewed {
+            let reviewed: std::collections::HashSet<_> = reviewed.iter().copied().collect();
+            can.retain(|k| reviewed.contains(&(k.jpeg, k.raw)));
+        }
+        let (can, not_checked) = self.verify_kept_raws(can);
+        kept += n - can.len() - not_checked;
+        Ok((can, kept, not_checked))
+    }
+
+    /// The pairs a question about Delete JPEGs, Keep Raws lists for `p`'s targets, by what the library knows: the files are
+    /// read when the answer is given.
+    pub fn pair_jpegs_to_ask_about(&self, p: &Value) -> Result<Vec<KeptRaw>> {
+        Ok(self.kept_raw_candidates(&self.targets(p)?).0)
+    }
+
+    /// Refuse to redo a Delete JPEGs, Keep Raws step (`op`, not applied yet) unless each JPEG it removes still has the raw
+    /// it was removed for (`reviewed`).
+    fn refuse_redo_without_raws(&self, op: &Op, reviewed: &[KeptRaw]) -> Result<trash::Raws> {
+        fn removed(op: &Op, out: &mut Vec<PhotoId>) {
+            match op {
+                Op::RemovePhoto { id } | Op::SetDeleted { id, deleted: true, .. } => out.push(*id),
+                Op::Batch { ops } => ops.iter().for_each(|op| removed(op, out)),
+                _ => {}
+            }
+        }
+        let mut ids = Vec::new();
+        removed(op, &mut ids);
+        let still = KeptRaw::still_in_library(self, reviewed);
+        let kept: Vec<KeptRaw> = ids.iter().filter_map(|id| still.get(id).copied().cloned()).collect();
+        let (stand_in, not_checked) = if kept.len() == ids.len() { self.verify_kept_raws(kept.clone()) } else { (Vec::new(), 0) };
+        if stand_in.len() == ids.len() {
+            // (for the files of a step that goes to the Trash: the records are gone by then)
+            let file = |id| self.catalog.photo(id).and_then(|p| p.library_file());
+            Ok(kept.into_iter().filter_map(|k| Some((file(k.jpeg)?.into(), k))).collect())
+        } else if stand_in.len() + not_checked == ids.len() {
+            // (every raw that was read is sound. Redo is all or nothing, so it would run out of time again)
+            let why = "not redone: some raws were not checked before the time ran out, so the JPEGs stay. Run Delete JPEGs, Keep Raws again instead";
+            Err(EngineError::Other(why.into()))
+        } else {
+            Err(EngineError::Other("not redone: a JPEG's raw cannot be opened or has changed, so the JPEG stays".into()))
+        }
+    }
+
+    /// Put the photo the grid shows in place of each selected one that a collapsed stack hides: for a selection kept from
+    /// before photos were stacked.
+    pub fn select_shown(&mut self) {
+        cmd::fix_selection(self);
+    }
+
     /// [`Self::selected`] as album commands take it: a collapsed stack shows as one photo, but the
     /// stack is what was picked, so it comes whole (issue #4977). Ids named outright stay as they are.
     pub fn selected_with_stacks(&self) -> Vec<PhotoId> {
         self.catalog.with_collapsed_stacks(&self.selected())
     }
 }
+
+/// The undo step of Delete JPEGs, Keep Raws, also when its JPEGs went to the Trash.
+pub(crate) const KEEP_RAWS_LABEL: &str = "Delete JPEGs of RAW+JPEG Pairs";
 
 /// What [`Session::visible`] (or [`Session::source_total`]) was worked out from. Compared every frame, so without
 /// formatting or copying anything.

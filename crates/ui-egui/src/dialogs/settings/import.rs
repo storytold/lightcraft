@@ -340,6 +340,20 @@ pub(super) fn import_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens)
         if check(ui, "settings.importOnCard", &mut on_card, "Show the import review when a camera or card is connected") {
             let _ = app.run("library.preferences", json!({"import": {"showOnCard": on_card}}));
         }
+    }
+    heading(ui, t, "RAW+JPEG");
+    let mut pair = app.session.import_defaults.pair_raw_jpeg;
+    if check(ui, "settings.importPairRawJpeg", &mut pair, "Keep RAW+JPEG pairs stacked") {
+        let _ = app.run("stack.keepRawJpegPairs", json!({"on": pair}));
+    }
+    hint(
+        ui,
+        t,
+        crate::i18n::tr(
+            "A raw and the JPEG or HEIF of the same name in the same folder show as one photo, in the library and in later imports. The raw is on top, or the JPEG when the raw shows only its embedded preview and has no edits. Deleting the photo deletes both files. Ratings and flags still apply to each file on its own.",
+        ),
+    );
+    if !cfg!(target_arch = "wasm32") {
         heading(ui, t, "Auto Import");
         hint(ui, t, crate::i18n::tr("Photos that arrive in this folder (tethering, a scanner, a sync app) are added as soon as they're complete."));
         row(ui, t, crate::i18n::tr("Watched folder"), |ui| {

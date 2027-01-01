@@ -829,7 +829,8 @@ fn settle_dialog(app: &mut LightcraftApp, ctx: &egui::Context, mut dlg: Dialog, 
                 export::copy_photo(app, ctx, &dlg);
             }
             Some(at) if Some(at) == trash_at => {
-                match crate::panels::trash_files::open(app, &json!({"settle": true})) {
+                let asked = confirm::delete_asked(app).map(|a| (a.ids.clone(), (a.command == "photo.deletePairJpegs").then(|| a.raws.clone())));
+                match asked.and_then(|(ids, raws)| crate::panels::trash_files::open_after_delete_question(app, &ids, raws)) {
                     Ok(_) => return,
                     Err(e) => app.toast_error(ctx, e),
                 }
@@ -1239,7 +1240,12 @@ fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> 
         Err(e) if matches!(dlg, Dialog::TextPrompt { .. }) => app.toast_error(ctx, e),
         // (nor is a refusal to empty Recently Deleted, or to delete a preset group, dropped in silence: another
         // library opened, the group changed)
-        Err(e) if matches!(dlg, Dialog::MovePhotos { .. } | Dialog::EmptyRecentlyDeleted { .. } | Dialog::DeletePresetGroup { .. }) => {
+        Err(e)
+            if matches!(
+                dlg,
+                Dialog::MovePhotos { .. } | Dialog::EmptyRecentlyDeleted { .. } | Dialog::DeletePresetGroup { .. } | Dialog::ConfirmDelete { .. }
+            ) =>
+        {
             app.toast(ctx, e);
             closed = !dlg.waits_for_path_copy();
         }

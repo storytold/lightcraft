@@ -112,6 +112,8 @@ struct Level {
     name: String,
     path: String,
     own: usize,
+    /// How many times collapsed stacks are counted too often by what is straight in here and by each folder below.
+    folded: usize,
     volume: bool,
     children: Vec<String>,
 }
@@ -345,22 +347,24 @@ impl Catalog {
     }
 
     /// The library's volumes with their folders and photo counts: volumes by name
-    /// (case-insensitive), each folder with its subfolders the same way.
+    /// (case-insensitive), each folder with its subfolders the same way. A collapsed stack counts once in each folder
+    /// that holds photos of it.
     pub fn folder_tree(&self) -> Vec<FolderNode> {
         // photos per containing folder, as spelled (sorted, so the spelling that names a folder
         // never depends on hash order)
         let mut dirs: BTreeMap<&str, usize> = BTreeMap::new();
-        for p in self.photos().filter(|p| p.in_library()) {
-            if let Source::File { path } = &p.source
-                && let Some(i) = path.rfind(['/', '\\'])
-                // a photo straight in the root has an empty folder part: the root itself
-                && let Some(dir) = path.get(..i.max(1))
-            {
-                *dirs.entry(dir).or_default() += 1;
-            }
+        fn dir_of(p: &crate::Photo) -> Option<&str> {
+            let Source::File { path } = &p.source else { return None };
+            // a photo straight in the root has an empty folder part: the root itself
+            path.get(..path.rfind(['/', '\\'])?.max(1)).filter(|_| p.in_library())
+        }
+        for dir in self.photos().filter_map(|p| dir_of(p)) {
+            *dirs.entry(dir).or_default() += 1;
         }
         let mut levels: HashMap<String, Level> = HashMap::new();
         let mut roots: Vec<String> = Vec::new();
+        // each folder's place in the tree: the volume's key, then the folders' down to its own
+        let mut chains: HashMap<&str, Vec<String>> = HashMap::new();
         // folders made through LightCraft count 0 until photos arrive; read after the photos' own
         // spellings, so a folder that has photos is named as they spell it
         let made = self.folder_records.values().filter_map(|r| r.made.as_deref());
@@ -370,26 +374,52 @@ impl Catalog {
             if !levels.contains_key(&vkey) {
                 levels.insert(
                     vkey.clone(),
-                    Level { name: placed.volume.clone(), path: placed.mount.clone(), own: 0, volume: true, children: Vec::new() },
+                    Level { name: placed.volume.clone(), path: placed.mount.clone(), own: 0, folded: 0, volume: true, children: Vec::new() },
                 );
                 roots.push(vkey.clone());
             }
             let mut prefix = if placed.mount == "/" { String::new() } else { placed.mount.clone() };
-            let mut parent = vkey;
+            let mut parent = vkey.clone();
+            let mut chain = vec![vkey];
             for name in &placed.names {
                 prefix.push('/');
                 prefix.push_str(name);
                 let key = folder_key(&prefix);
                 if !levels.contains_key(&key) {
-                    levels.insert(key.clone(), Level { name: name.clone(), path: prefix.clone(), own: 0, volume: false, children: Vec::new() });
+                    levels.insert(
+                        key.clone(),
+                        Level { name: name.clone(), path: prefix.clone(), own: 0, folded: 0, volume: false, children: Vec::new() },
+                    );
                     if let Some(l) = levels.get_mut(&parent) {
                         l.children.push(key.clone());
                     }
                 }
                 parent = key;
+                chain.push(parent.clone());
             }
+            chains.insert(dir, chain);
             if let Some(l) = levels.get_mut(&parent) {
                 l.own += n;
+            }
+        }
+        // a collapsed stack is one photo in every folder that holds some of it: of the photos straight in a folder and of
+        // the folders below, all but the first that bring it are one too many
+        for stack in self.stacks().filter(|s| s.collapsed) {
+            let mut seen: std::collections::HashSet<(&str, &str)> = Default::default();
+            let mut brought: HashMap<&str, usize> = HashMap::new();
+            for chain in stack.photos.iter().filter_map(|id| chains.get(dir_of(self.photo(*id)?)?)) {
+                let below = chain.iter().skip(1).map(String::as_str).map(Some).chain([None]);
+                for (folder, next) in chain.iter().zip(below) {
+                    // (each photo straight in it counts, a folder below once)
+                    if next.is_none_or(|next| seen.insert((folder.as_str(), next))) {
+                        *brought.entry(folder.as_str()).or_default() += 1;
+                    }
+                }
+            }
+            for (folder, times) in brought {
+                if let Some(l) = levels.get_mut(folder) {
+                    l.folded += times - 1;
+                }
             }
         }
         let order = craft_i18n::Collator::new("und");
@@ -407,7 +437,7 @@ fn build(key: &str, levels: &HashMap<String, Level>, records: &BTreeMap<String, 
     let l = levels.get(key)?;
     let mut children: Vec<FolderNode> = l.children.iter().filter_map(|k| build(k, levels, records, order)).collect();
     sort(&mut children, order);
-    let count = l.own + children.iter().map(|c| c.count).sum::<usize>();
+    let count = (l.own + children.iter().map(|c| c.count).sum::<usize>()).saturating_sub(l.folded);
     Some(FolderNode {
         name: l.name.clone(),
         path: l.path.clone(),

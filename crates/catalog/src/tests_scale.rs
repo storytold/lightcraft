@@ -28,10 +28,9 @@ fn library(n: u64) -> (Catalog, AlbumId) {
             Op::AddPhoto { photo: Box::new(p) }
         })
         .collect();
-    ops.extend(
-        (0..n / 10)
-            .map(|s| Op::AddStack { stack: Stack { id: StackId(s + 1), photos: vec![PhotoId(s * 10 + 1), PhotoId(s * 10 + 2)], collapsed: false } }),
-    );
+    ops.extend((0..n / 10).map(|s| Op::AddStack {
+        stack: Stack { id: StackId(s + 1), photos: vec![PhotoId(s * 10 + 1), PhotoId(s * 10 + 2)], collapsed: false, pair: None },
+    }));
     let album = AlbumId(1);
     let mut a = Album::new(album, "Big");
     a.photos = (0..n).step_by(5).map(|i| PhotoId(i + 1)).collect();

@@ -113,7 +113,7 @@ fn filmstrip_stack_badge_expands_and_collapses_the_stack() {
     let mut app = library.app();
     let vis = app.session.visible_cloned();
     let (loose, top, member) = (vis[0], vis[1], vis[2]);
-    let stack = Stack { id: StackId(1), photos: vec![top, member], collapsed: true };
+    let stack = Stack { id: StackId(1), photos: vec![top, member], collapsed: true, pair: None };
     app.session.catalog.apply(Op::AddStack { stack }).unwrap();
     let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
     // the loose photo is the one in the loupe: the stack isn't selected

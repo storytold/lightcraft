@@ -998,11 +998,11 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Delete Photo",
                 ["Photo"],
                 Some("Delete"),
-                "{ids?} — moves to Recently Deleted and records when (`deleted_at`; a photo already there keeps its date)",
+                "{ids?} — moves to Recently Deleted and records when (`deleted_at`; a photo already there keeps its date). Without ids, a selected RAW+JPEG pair in a collapsed stack goes whole",
                 has_selection,
                 |s, p| {
                     let before = s.visible_cloned();
-                    let targets = s.targets(p)?;
+                    let targets = s.delete_targets(p)?;
                     // an open drag ends first, as its own undo step (the selection moves on)
                     s.end_interaction()?;
                     let n = mark_deleted(s, &targets, "Delete")?;
@@ -1013,11 +1013,68 @@ pub fn specs() -> Vec<CommandSpec> {
         },
         CommandSpec {
             explicit_targets: true,
-            ..cmd!("photo.restore", "Restore", ["Photo"], None, "{ids?}", has_selection, |s, p| {
-                // a photo restored while its file is on the way to the Trash would be taken out again
-                s.refuse_while_trashing("photo.restore")?;
-                for_targets(s, p, "Restore", |id| Some(Op::SetDeleted { id, deleted: false, deleted_at: None }))
-            })
+            ..cmd!(
+                "photo.deletePairJpegs",
+                "Delete JPEGs, Keep Raws",
+                ["Photo", "Stack"],
+                None,
+                "{ids?, reviewed?: [[jpegId, rawId]] (no other pair loses its JPEG)} — of each RAW+JPEG pair (see stack.rawJpegPairs; stacked or not) with a photo among the targets, moves the JPEG or HEIF to Recently Deleted and keeps the raw; every other photo is left alone, and so is a pair whose raw shows only its embedded preview, was not checked by this version yet, or has a file that is missing, is no longer the one in the library or does not decode, as its JPEG may be the better picture, and a pair whose JPEG has edits or saved versions of its own. Redo is refused when a raw can't stand in any more. One undo step; no file is touched → {changed, kept: pairs left whole for one of those reasons, notChecked?: pairs left whole because the time ran out before their raw was read (a session without the app's window reads for 60 s in all, and any session stops at a disk that gives nothing; run the command again to go on; Redo is refused then too)}. The raws are read before anything goes; in the app's window that is a background job (activity kind checkRaws, cancellable), and a control request is answered when it ends",
+                has_selection,
+                |s, p| {
+                    let before = s.visible_cloned();
+                    s.end_interaction()?;
+                    let reviewed = match p.get("reviewed").filter(|v| !v.is_null()) {
+                        Some(v) => Some(
+                            serde_json::from_value::<Vec<(PhotoId, PhotoId)>>(v.clone())
+                                .map_err(|_| crate::cmd::bad("photo.deletePairJpegs", "`reviewed` is a list of [jpegId, rawId]"))?,
+                        ),
+                        None => None,
+                    };
+                    let (delete, kept, not_checked) = s.pair_jpegs(p, reviewed.as_deref())?;
+                    let jpegs: Vec<PhotoId> = delete.iter().map(|pair| pair.jpeg).collect();
+                    let n = mark_deleted(s, &jpegs, crate::KEEP_RAWS_LABEL)?;
+                    if n > 0 {
+                        if let Some(step) = s.undo.last_mut() {
+                            step.kept_raws.clone_from(&delete);
+                        }
+                        // where only the JPEG was selected, its raw is what is left of the picture
+                        for pair in &delete {
+                            for id in s.selection.ids.iter_mut().chain(s.selection.active.as_mut()) {
+                                if *id == pair.jpeg {
+                                    *id = pair.raw;
+                                }
+                            }
+                        }
+                        let mut seen = std::collections::HashSet::new();
+                        s.selection.ids.retain(|id| seen.insert(*id));
+                        select_after_deletion(s, &before);
+                    }
+                    let mut out = json!({"changed": n, "kept": kept});
+                    if not_checked > 0 {
+                        out["notChecked"] = json!(not_checked);
+                    }
+                    Ok(out)
+                }
+            )
+        },
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "photo.restore",
+                "Restore",
+                ["Photo"],
+                None,
+                "{ids?} → {changed, paired?: RAW+JPEG pairs stacked in the same undo step, with stack.keepRawJpegPairs on, pairError?: why they could not be}",
+                has_selection,
+                |s, p| {
+                    // a photo restored while its file is on the way to the Trash would be taken out again
+                    s.refuse_while_trashing("photo.restore")?;
+                    let back: Vec<PhotoId> = s.targets(p)?.into_iter().filter(|id| s.catalog.photo(*id).is_some_and(|p| p.deleted)).collect();
+                    let mut out = for_targets(s, p, "Restore", |id| Some(Op::SetDeleted { id, deleted: false, deleted_at: None }))?;
+                    crate::import::stack_joined_pairs(s, &back, 1, "Restore", &mut out);
+                    Ok(out)
+                }
+            )
         },
         cmd!(
             "library.emptyRecentlyDeleted",
@@ -1921,15 +1978,18 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 let sel = s.selection.clone();
                 let r = s.execute("library.import", &params);
-                // arriving photos don't take over the selection
+                // arriving photos don't take over the selection (but a JPEG they stacked under its raw leaves it)
                 s.selection = sel;
                 let r = r?;
+                crate::cmd::fix_selection(s);
                 let mut result = json!({"imported": r["imported"], "folder": folder});
                 if r["failed"].as_array().is_some_and(|files| !files.is_empty()) {
                     result["failed"] = r["failed"].clone();
                 }
-                if let Some(warnings) = r.get("warnings") {
-                    result["warnings"] = warnings.clone();
+                for key in ["warnings", "paired", "pairError"] {
+                    if let Some(said) = r.get(key) {
+                        result[key] = said.clone();
+                    }
                 }
                 Ok(result)
             }
@@ -1993,7 +2053,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Lightroom Catalog",
             [],
             None,
-            "{path: .lrcat, or a Lightroom catalog backup .zip (unpacked to a temporary folder in the library, removed after reading; the zip is not changed), updateExisting?: false, fileTypes?: [extension, ...]}; only matching originals and their virtual copies are read and imported. Reports excludedImages. Direct import of paths, ratings, flags, metadata, keywords, collections, virtual copies & mapped edits. Archives source settings/history first. Existing edited photos are preserved unless updateExisting=true; source catalog is read-only. → {source, photos, imported, library, collections, preservedExistingEdits, inRecentlyDeleted, missing, failed, warnings, skipped, unmapped, archive, mapping, keptOwnProfile?: photos that kept their own profile and Amount, the one the default preset, the sidecar or the catalog gave being made for another camera}",
+            "{path: .lrcat, or a Lightroom catalog backup .zip (unpacked to a temporary folder in the library, removed after reading; the zip is not changed), updateExisting?: false, fileTypes?: [extension, ...]}; only matching originals and their virtual copies are read and imported. Reports excludedImages. Direct import of paths, ratings, flags, metadata, keywords, collections, virtual copies & mapped edits. Archives source settings/history first. Existing edited photos are preserved unless updateExisting=true; source catalog is read-only. → {source, photos, imported, library, collections, preservedExistingEdits, inRecentlyDeleted, missing, failed, warnings, skipped, unmapped, archive, mapping, keptOwnProfile?: photos that kept their own profile and Amount, the one the default preset, the sidecar or the catalog gave being made for another camera, paired?: RAW+JPEG pairs stacked, with stack.keepRawJpegPairs on, pairError?: why they could not be}",
             always,
             |s, p| {
                 let path = str_param(p, "path").ok_or_else(|| bad("library.importLightroom", "missing path"))?;
@@ -2030,7 +2090,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Photos",
             ["File"],
             Some("Cmd+Shift+I"),
-            "{paths: [file or folder (recursive)], mode?: add|copy|move (add = reference the files in place; copy = into the library's Originals/YYYY/YYYY-MM-DD/; move = as copy, then each original and its XMP sidecars are removed from the source — only after the copy is verified (a hard link on the same volume, else copied, synced and compared byte for byte) and its catalog record is saved; failed, duplicate and unchecked files keep their sources; a taken name gets -1, -2…; undo removes the photos from the library but leaves the files at the destination), destination?: folder for copies / moves, organize?: date (YYYY/YYYY-MM-DD) | month (YYYY/YYYY-MM) | yearMonth (YYYY-MM) | flat | a folder template, e.g. `{date:%Y}/{date:%Y%m%d}` → 2026/20260114 (the template's `/` make the folders, each level expanded with the rename tokens and made a safe folder name: never outside the destination; must be relative, no `..`; a level with missing metadata is `unknown`) — missingDate?: file (default, use file date then import date when no capture date is available) | unknown (Unknown Date folder) | zero (0000-00 folder). Flat ignores this setting. The catalog and file names keep their dates, rename?: file-name template for copies, original extension added (tokens: {name} {num} {seq} {seq:N} {date} {date:%Y%m%d} {folder} {camera} {lens} {iso} {rating} {title} {creator} {ext}; photo.renameTokens explains shared tags. Import also supports {camera_serial_number} (camera body), {camera_make}, {lens_make} and {event} in both templates, e.g. {camera_serial_number}_{date:%Y%m%d%H%M%S}_{num}. Missing metadata leaves an empty gap. Blank = keep names), event?: text for this import only (required when organize or rename uses {event}, for example organize = {date:%Y}/{event} and rename = {event}-{seq:3}. Its text cannot add path levels or tags), renameStart?: 1 (must fit this platform; later files are reported failed if the sequence runs out), metadataPreset?: name, dng?: bool (copy raws as DNG; copy only), backup?: folder (copy or move: each file the import copies or moves is also copied here, under the same folders and name as in the destination — a mirror of it — and verified like the main copy; a bad backup copy is removed and reported, a different file already at its place is left alone and reported; must be outside the destination and not contain it; a move keeps the original of a photo with no backup copy), local?: bool (browsing: the photos stay out of the library, like library.browse; not with move), album?: albumId, albumName?: new album, preset?: presetId, recipe?: [{id: a plain develop control (develop.controls; no white balance, geometry or crop), value}] (a batch-edit recipe: each control is set to its value, clamped to the control's range, on every photo this import adds, after its sidecar, camera default and preset, as one extra History step named Import adjustments; a photo the library already has — a duplicate, one restored from Recently Deleted, one joined from a browsed folder — is not changed; a control a recipe may not name is refused before anything is imported; preset.saveRecipe keeps a recipe for reuse), keywords?: [..], onDeleted?: restore|skip|fresh (a file that is in Recently Deleted: restore (default) = bring the photo back with its edits — relinked to the file when its own is gone, skip = leave it there and say so, fresh = delete the trashed record and import the file as new)} → {imported, duplicates: [{path, existing, reason, existingDeleted?}], restored?: [photoId], failed, skipped: {unreadable, unsupported, inaccessible?} (what the folder walk left out, as library.importPreview counts it; a file named in paths is always tried, so it is never counted here), warnings?: [{path, code: cameraProfile|uprightGeometry|unmappedXmp|skippedXmpMetadata, profile?, mode?: off|auto|level|vertical|full|guided|unknown, fields?}], moved?: [{from, to, sidecars?}], kept?: [{path, reason}] (move: sources left in place and why), backups?: [{path, to}] (backup: the copy in the destination and its backup), backupFailed?: [{path, reason}] (backup: imported photos with no backup copy, and why), notConverted?: [{path, reason}] (dng: raws copied as they are instead, and why), notMeasured?: [{id, reason}] (imported photos whose settings convert a negative and have no measurement of the scan, and why: the film preset's levels apply), album?}. Folder scans skip the library's managed folders; explicitly selected files are still attempted.",
+            "{paths: [file or folder (recursive)], mode?: add|copy|move (add = reference the files in place; copy = into the library's Originals/YYYY/YYYY-MM-DD/; move = as copy, then each original and its XMP sidecars are removed from the source — only after the copy is verified (a hard link on the same volume, else copied, synced and compared byte for byte) and its catalog record is saved; failed, duplicate and unchecked files keep their sources; a taken name gets -1, -2…; undo removes the photos from the library but leaves the files at the destination), destination?: folder for copies / moves, organize?: date (YYYY/YYYY-MM-DD) | month (YYYY/YYYY-MM) | yearMonth (YYYY-MM) | flat | a folder template, e.g. `{date:%Y}/{date:%Y%m%d}` → 2026/20260114 (the template's `/` make the folders, each level expanded with the rename tokens and made a safe folder name: never outside the destination; must be relative, no `..`; a level with missing metadata is `unknown`) — missingDate?: file (default, use file date then import date when no capture date is available) | unknown (Unknown Date folder) | zero (0000-00 folder). Flat ignores this setting. The catalog and file names keep their dates, rename?: file-name template for copies, original extension added (tokens: {name} {num} {seq} {seq:N} {date} {date:%Y%m%d} {folder} {camera} {lens} {iso} {rating} {title} {creator} {ext}; photo.renameTokens explains shared tags. Import also supports {camera_serial_number} (camera body), {camera_make}, {lens_make} and {event} in both templates, e.g. {camera_serial_number}_{date:%Y%m%d%H%M%S}_{num}. Missing metadata leaves an empty gap. Blank = keep names), event?: text for this import only (required when organize or rename uses {event}, for example organize = {date:%Y}/{event} and rename = {event}-{seq:3}. Its text cannot add path levels or tags), renameStart?: 1 (must fit this platform; later files are reported failed if the sequence runs out), metadataPreset?: name, dng?: bool (copy raws as DNG; copy only), backup?: folder (copy or move: each file the import copies or moves is also copied here, under the same folders and name as in the destination — a mirror of it — and verified like the main copy; a bad backup copy is removed and reported, a different file already at its place is left alone and reported; must be outside the destination and not contain it; a move keeps the original of a photo with no backup copy), local?: bool (browsing: the photos stay out of the library, like library.browse; not with move), album?: albumId, albumName?: new album, preset?: presetId, recipe?: [{id: a plain develop control (develop.controls; no white balance, geometry or crop), value}] (a batch-edit recipe: each control is set to its value, clamped to the control's range, on every photo this import adds, after its sidecar, camera default and preset, as one extra History step named Import adjustments; a photo the library already has — a duplicate, one restored from Recently Deleted, one joined from a browsed folder — is not changed; a control a recipe may not name is refused before anything is imported; preset.saveRecipe keeps a recipe for reuse), keywords?: [..], pairRawJpeg?: bool (treat a JPEG or HEIF next to a raw of the same name as one photo: each pair is stacked, collapsed, the raw on top — the JPEG when only it is edited, or the raw can only be shown from its embedded preview; default: the library preference import.pairRawJpeg; never when browsing), onDeleted?: restore|skip|fresh (a file that is in Recently Deleted: restore (default) = bring the photo back with its edits — relinked to the file when its own is gone, skip = leave it there and say so, fresh = delete the trashed record and import the file as new)} → {imported, duplicates: [{path, existing, reason, existingDeleted?}], restored?: [photoId], paired?: number of RAW+JPEG pairs stacked, pairError?: why they could not be stacked (the photos are imported; stack.rawJpegPairs stacks them), failed, skipped: {unreadable, unsupported, inaccessible?} (what the folder walk left out, as library.importPreview counts it; a file named in paths is always tried, so it is never counted here), warnings?: [{path, code: cameraProfile|uprightGeometry|unmappedXmp|skippedXmpMetadata, profile?, mode?: off|auto|level|vertical|full|guided|unknown, fields?}], moved?: [{from, to, sidecars?}], kept?: [{path, reason}] (move: sources left in place and why), backups?: [{path, to}] (backup: the copy in the destination and its backup), backupFailed?: [{path, reason}] (backup: imported photos with no backup copy, and why), notConverted?: [{path, reason}] (dng: raws copied as they are instead, and why), notMeasured?: [{id, reason}] (imported photos whose settings convert a negative and have no measurement of the scan, and why: the film preset's levels apply), album?}. Folder scans skip the library's managed folders; explicitly selected files are still attempted.",
             always,
             |s, p| {
                 let req = import_params(s, p).inspect_err(|_| {

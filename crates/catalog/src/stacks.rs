@@ -104,7 +104,7 @@ impl Catalog {
             Some(keep) => ops.push(Op::SetStack { id: *keep, photos: order, collapsed }),
             None => {
                 let id = self.alloc_stack_id();
-                ops.push(Op::AddStack { stack: Stack { id, photos: order, collapsed } });
+                ops.push(Op::AddStack { stack: Stack { id, photos: order, collapsed, pair: None } });
             }
         }
         Some(Op::Batch { ops })
@@ -147,7 +147,7 @@ impl Catalog {
         }];
         if tail.len() >= 2 {
             let id = self.alloc_stack_id();
-            ops.push(Op::AddStack { stack: Stack { id, photos: tail.to_vec(), collapsed: st.collapsed } });
+            ops.push(Op::AddStack { stack: Stack { id, photos: tail.to_vec(), collapsed: st.collapsed, pair: None } });
         }
         Some(Op::Batch { ops })
     }
@@ -180,6 +180,28 @@ impl Catalog {
         let mut photos = vec![photo];
         photos.extend(s.photos.iter().copied().filter(|p| *p != photo));
         Some(Op::SetStack { id: s.id, photos, collapsed: s.collapsed })
+    }
+
+    /// By `key`, how many photos collapsed stacks fold away: of a stack's photos with one key, all but the one the grid
+    /// shows for them. A count of photos less this is how many the grid shows. Photos without a key are left out.
+    pub fn folded_by<K: std::hash::Hash + Eq>(&self, key: impl Fn(&crate::Photo) -> Option<K>) -> HashMap<K, usize> {
+        let mut folded = HashMap::new();
+        for stack in self.stacks.values().filter(|s| s.collapsed) {
+            let mut shown = HashSet::new();
+            for k in stack.photos.iter().filter_map(|id| self.photo(*id)).filter_map(|p| key(p)) {
+                if shown.contains(&k) {
+                    *folded.entry(k).or_default() += 1;
+                } else {
+                    shown.insert(k);
+                }
+            }
+        }
+        folded
+    }
+
+    /// How many of the photos `counted` picks are folded away in collapsed stacks ([`Catalog::folded_by`]).
+    pub fn folded(&self, counted: impl Fn(&crate::Photo) -> bool) -> usize {
+        self.folded_by(|p| counted(p).then_some(())).remove(&()).unwrap_or(0)
     }
 
     /// Ops that collapse or expand stacks.
@@ -589,7 +611,7 @@ mod tests {
         let pairs = ids
             .chunks(2)
             .enumerate()
-            .map(|(i, pair)| Op::AddStack { stack: Stack { id: StackId(i as u64 + 1), photos: pair.to_vec(), collapsed: true } });
+            .map(|(i, pair)| Op::AddStack { stack: Stack { id: StackId(i as u64 + 1), photos: pair.to_vec(), collapsed: true, pair: None } });
         c.apply(Op::Batch { ops: pairs.collect() }).unwrap();
         let picked: Vec<PhotoId> = ids.iter().copied().step_by(2).collect();
         let members = [picked.clone(), picked.clone()].concat();
@@ -650,12 +672,15 @@ mod tests {
     fn stack_validation_and_permanent_delete() {
         let (mut c, ids) = cat(3, &[]);
         let id = c.alloc_stack_id();
-        assert!(c.apply(Op::AddStack { stack: Stack { id, photos: vec![ids[0]], collapsed: false } }).is_err(), "one photo");
-        assert!(c.apply(Op::AddStack { stack: Stack { id, photos: vec![ids[0], ids[0]], collapsed: false } }).is_err(), "duplicate");
-        assert!(c.apply(Op::AddStack { stack: Stack { id, photos: vec![ids[0], PhotoId(99)], collapsed: false } }).is_err(), "missing");
-        c.apply(Op::AddStack { stack: Stack { id, photos: vec![ids[0], ids[1]], collapsed: true } }).unwrap();
+        assert!(c.apply(Op::AddStack { stack: Stack { id, photos: vec![ids[0]], collapsed: false, pair: None } }).is_err(), "one photo");
+        assert!(c.apply(Op::AddStack { stack: Stack { id, photos: vec![ids[0], ids[0]], collapsed: false, pair: None } }).is_err(), "duplicate");
+        assert!(c.apply(Op::AddStack { stack: Stack { id, photos: vec![ids[0], PhotoId(99)], collapsed: false, pair: None } }).is_err(), "missing");
+        c.apply(Op::AddStack { stack: Stack { id, photos: vec![ids[0], ids[1]], collapsed: true, pair: None } }).unwrap();
         let id2 = c.alloc_stack_id();
-        assert!(c.apply(Op::AddStack { stack: Stack { id: id2, photos: vec![ids[1], ids[2]], collapsed: false } }).is_err(), "one stack per photo");
+        assert!(
+            c.apply(Op::AddStack { stack: Stack { id: id2, photos: vec![ids[1], ids[2]], collapsed: false, pair: None } }).is_err(),
+            "one stack per photo"
+        );
         // deleting a member permanently dissolves the 2-photo stack; undo restores it
         let before = c.to_snapshot();
         let inv = c.apply(c.delete_permanently_ops(ids[1])).unwrap();
@@ -781,7 +806,7 @@ mod tests {
         let away = c.apply(Op::SetCaptured { id: ids[1], captured: Some("2026-08-01T12:00:00".into()) }).unwrap();
         // a copy of a photo in a stacked bracket stays out of another one
         let stack = c.alloc_stack_id();
-        c.apply(Op::AddStack { stack: Stack { id: stack, photos: vec![ids[1], later[0]], collapsed: false } }).unwrap();
+        c.apply(Op::AddStack { stack: Stack { id: stack, photos: vec![ids[1], later[0]], collapsed: false, pair: None } }).unwrap();
         assert_eq!(c.bracket_sets(&[ids[0], ids[1], copy, ids[2]]), vec![vec![ids[1], later[0]], vec![ids[0], ids[2]]]);
         c.apply(Op::RemoveStack { id: stack }).unwrap();
         for op in [away, back] {
@@ -792,7 +817,7 @@ mod tests {
             c.apply(op).unwrap();
         }
         let stack = c.alloc_stack_id();
-        c.apply(Op::AddStack { stack: Stack { id: stack, photos: vec![ids[1], copy], collapsed: false } }).unwrap();
+        c.apply(Op::AddStack { stack: Stack { id: stack, photos: vec![ids[1], copy], collapsed: false, pair: None } }).unwrap();
         assert_eq!(c.bracket_sets(&[ids[1], copy]), Vec::<Vec<PhotoId>>::new());
         assert_eq!(c.bracket_sets(&[ids[0], ids[1], copy, ids[2]]), vec![ids.clone()]);
         // unstacked again, the copy is still the same file
@@ -839,7 +864,7 @@ mod tests {
         let copy = frame(&mut c, "A", "10:01:00", 640, Some(a));
         let (b, d) = (frame(&mut c, "B", "10:00:00", 200, None), frame(&mut c, "D", "10:01:00", 200, None));
         let stack = c.alloc_stack_id();
-        c.apply(Op::AddStack { stack: Stack { id: stack, photos: vec![a, copy], collapsed: false } }).unwrap();
+        c.apply(Op::AddStack { stack: Stack { id: stack, photos: vec![a, copy], collapsed: false, pair: None } }).unwrap();
         assert_eq!(c.bracket_sets(&[copy, b, d]), vec![vec![copy, d]]);
         assert_eq!(c.bracket_sets(&[a, b, d]), vec![vec![a, b]]);
     }

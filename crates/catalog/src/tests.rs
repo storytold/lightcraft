@@ -1823,7 +1823,7 @@ fn a_batch_that_cannot_be_rolled_back_whole_makes_earlier_changes_unknown() {
         ids.push(id);
     }
     let stack = c.alloc_stack_id();
-    c.apply(Op::AddStack { stack: Stack { id: stack, photos: ids.clone(), collapsed: false } }).unwrap();
+    c.apply(Op::AddStack { stack: Stack { id: stack, photos: ids.clone(), collapsed: false, pair: None } }).unwrap();
     let start = c.revision;
     // the photo goes, then its stack, then an op fails: putting the stack back needs the photo, which comes later
     let failing =
@@ -1847,7 +1847,7 @@ fn a_batch_that_cannot_be_rolled_back_whole_hands_out_what_is_left_of_the_rollba
         ids.push(id);
     }
     let stack = c.alloc_stack_id();
-    c.apply(Op::AddStack { stack: Stack { id: stack, photos: ids.clone(), collapsed: false } }).unwrap();
+    c.apply(Op::AddStack { stack: Stack { id: stack, photos: ids.clone(), collapsed: false, pair: None } }).unwrap();
     let before = c.to_snapshot();
     let missing = PhotoId(9_999);
     // the photo goes, then its stack, then an op fails: putting the stack back needs the photo, which comes later
@@ -1889,7 +1889,7 @@ fn the_inverse_of_a_nested_batch_is_taken_back_op_by_op() {
         ids.push(id);
     }
     let stack = c.alloc_stack_id();
-    c.apply(Op::AddStack { stack: Stack { id: stack, photos: ids.clone(), collapsed: false } }).unwrap();
+    c.apply(Op::AddStack { stack: Stack { id: stack, photos: ids.clone(), collapsed: false, pair: None } }).unwrap();
     let before = c.to_snapshot();
     let missing = PhotoId(9_999);
     // the inner batch goes through (the photo goes, then its stack); the outer one fails after it
@@ -1919,7 +1919,7 @@ fn replaying_a_log_goes_on_after_a_partly_applied_batch() {
         ids.push(id);
     }
     let stack = c.alloc_stack_id();
-    c.apply(Op::AddStack { stack: Stack { id: stack, photos: ids.clone(), collapsed: false } }).unwrap();
+    c.apply(Op::AddStack { stack: Stack { id: stack, photos: ids.clone(), collapsed: false, pair: None } }).unwrap();
     let start = c.clone();
     // the photo goes, then its stack, then an op fails: putting the stack back needs the photo, which comes later
     let torn =

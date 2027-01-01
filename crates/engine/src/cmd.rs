@@ -46,6 +46,7 @@ pub mod missing;
 pub mod negative;
 pub(crate) use negative::{SCAN, choice_needs_measuring, converts_alike, measure_read, remeasure_for_choice};
 mod organize;
+pub(crate) use organize::fix_selection;
 mod prefs;
 mod preset_files;
 mod preset_groups;
