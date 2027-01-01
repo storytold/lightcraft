@@ -9285,7 +9285,10 @@ fn the_import_commit_reads_no_pixels_for_an_auto_white_balance() {
     let mut s = Session::new().with_fs();
     let (job, mut prepared) = prepare(&mut s, "unread.png");
     prepared.forget_auto_reads();
-    commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
+    let logs = crate::presets::tests::logged_during(|| {
+        commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
+    });
+    assert!(!logs.iter().any(|line| line.contains("Auto white balance")), "the worker already reports a decode failure: {logs:?}");
     let wb = s.catalog.photos().next().unwrap().develop.wb;
     assert_eq!((wb.mode, wb.temp, wb.tint), (lightcraft_develop::WbMode::Auto, 3000.0, 40.0));
     let _ = std::fs::remove_dir_all(src);
@@ -9529,6 +9532,93 @@ fn only_files_a_negative_default_applies_to_keep_their_read_whole() {
     assert_eq!(kept_with("user.1.negative", "user.0.auto-foreign"), [false], "the raw default's negative is not this file's");
     assert_eq!(kept_with("user.0.auto-foreign", "user.1.negative"), [true], "this file's default converts a negative");
     let _ = std::fs::remove_dir_all(src);
+}
+
+/// A later stage can replace the settings' white balance, but Before still shows the default preset's Auto.
+#[test]
+fn a_default_switched_to_auto_after_preparation_reports_each_affected_import_look_once() {
+    use crate::import::{ImportJob, ImportOptions, commit_prepared};
+    use lightcraft_develop::{DevelopSettings, WbMode, WbScale, WhiteBalance};
+    let src = temp_dir("auto-wb-new-default");
+    write_png(&src.join("one.png"), 40);
+    write_png(&src.join("two.png"), 200);
+    let sidecar =
+        DevelopSettings { wb: WhiteBalance { mode: WbMode::Custom, temp: 4800.0, tint: 12.0, scale: WbScale::Kelvin }, ..Default::default() };
+    let xmp = lightcraft_meta::write_xmp_lc(
+        &lightcraft_meta::Metadata { rating: Some(3), ..Default::default() },
+        &[("settings", serde_json::to_string(&sidecar).unwrap().as_str())],
+    );
+    std::fs::write(src.join("two.xmp"), &xmp).unwrap();
+    let mut s = Session::new().with_fs();
+    s.presets.push(auto_foreign_preset());
+    let mut job = ImportJob::new(&mut s, ImportOptions::default()).unwrap();
+    let paths = ["one.png", "two.png", "one.png"].map(|name| src.join(name).to_string_lossy().into_owned());
+    let prepared = job.prepare(&paths, &std::sync::atomic::AtomicBool::new(false));
+    assert!(prepared.auto_reads_with_pixels().is_empty());
+    s.import_defaults.other_preset = Some("user.0.auto-foreign".into());
+    let logs = crate::presets::tests::logged_during(|| {
+        let report = commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
+        assert_eq!(report.imported.len(), 2);
+    });
+    let warnings: Vec<_> = logs.iter().filter(|line| line.contains("Auto white balance")).collect();
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    for name in ["one.png", "two.png"] {
+        let p = photo_named(&s, name);
+        let wb = p.import_look.as_ref().unwrap().wb;
+        assert_eq!((wb.mode, wb.temp, wb.tint), (WbMode::Auto, 3000.0, 40.0));
+        let message = format!("Auto white balance on imported photo {}:", p.id.0);
+        assert!(warnings.iter().any(|line| line.starts_with(&message) && line.contains("import look")), "{warnings:?}");
+    }
+    let one = photo_named(&s, "one.png").develop.wb;
+    assert_eq!((one.mode, one.temp, one.tint), (WbMode::Auto, 3000.0, 40.0));
+    let two = photo_named(&s, "two.png").develop.wb;
+    assert_eq!((two.mode, two.temp, two.tint), (WbMode::Custom, 4800.0, 12.0));
+    let _ = std::fs::remove_dir_all(src);
+}
+
+#[test]
+fn a_video_skipped_by_the_negative_worker_does_not_report_a_changed_default() {
+    use crate::import::{ImportJob, ImportOptions, commit_prepared};
+    let src = temp_dir("auto-wb-skip-video");
+    write_png(&src.join("clip.png"), 40);
+    let mut s = Session::new().with_fs();
+    let probe = s.media.file_probe.clone().unwrap();
+    s.media.file_probe = Some(std::sync::Arc::new(move |path: &str| {
+        let mut info = probe(path)?;
+        info.kind = lightcraft_catalog::MediaKind::Video;
+        Ok(info)
+    }));
+    let mut preset = auto_foreign_preset();
+    preset.settings["negative"] = json!({"enabled": true});
+    s.import_defaults.other_preset = Some(preset.id.clone());
+    s.presets.push(preset);
+    let mut job = ImportJob::new(&mut s, ImportOptions::default()).unwrap();
+    let prepared = job.prepare(&[src.join("clip.png").to_string_lossy().into_owned()], &std::sync::atomic::AtomicBool::new(false));
+    assert!(prepared.auto_reads_with_pixels().is_empty());
+    let logs = crate::presets::tests::logged_during(|| {
+        commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
+    });
+    let p = photo_named(&s, "clip.png");
+    assert!(p.is_video());
+    assert_eq!(p.import_look.as_ref().unwrap().wb.mode, lightcraft_develop::WbMode::Auto);
+    assert!(!logs.iter().any(|line| line.contains("Auto white balance")), "{logs:?}");
+    let _ = std::fs::remove_dir_all(src);
+}
+
+#[test]
+fn a_catalog_record_with_no_worker_does_not_report_a_missed_auto_read() {
+    use crate::import::{FileFacts, LookDefaults, OwnAuto, start_from_file};
+    use lightcraft_catalog::{Photo, Source};
+    let mut s = Session::new();
+    s.presets.push(auto_foreign_preset());
+    s.import_defaults.other_preset = Some("user.0.auto-foreign".into());
+    let mut p = Photo::new(s.catalog.alloc_photo_id(), Source::File { path: "offline.png".into() }, "offline.png", "PNG", 48, 32, CLOCK);
+    let logs = crate::presets::tests::logged_during(|| {
+        start_from_file(&s, LookDefaults::of(&s), &mut p, FileFacts::default(), CLOCK, &mut false, &mut OwnAuto::unread());
+    });
+    let wb = p.import_look.as_ref().unwrap().wb;
+    assert_eq!((wb.mode, wb.temp, wb.tint), (lightcraft_develop::WbMode::Auto, 3000.0, 40.0));
+    assert!(!logs.iter().any(|line| line.contains("Auto white balance")), "{logs:?}");
 }
 
 /// A file is read for an Auto white balance only when its own settings may end on one: an Auto default preset for raws

@@ -438,12 +438,15 @@ impl AutoReader {
                 Some(Ok(mut read)) => {
                     if let PreparedItem::Ready(r) = slot {
                         self.note_profiles(r, &mut read);
-                        r.auto_read = Some(read);
+                        r.auto_read = Some(Ok(read));
                     }
                 }
                 Some(Err(e)) => {
                     if let SourceRef::File { path, .. } = &from {
                         log::warn!("Auto white balance on imported photo {path}: {e}");
+                    }
+                    if let PreparedItem::Ready(r) = slot {
+                        r.auto_read = Some(Err(()));
                     }
                 }
                 None => {

@@ -301,7 +301,7 @@ impl ScanReader {
         let mut cut = false;
         let mut gone = std::collections::HashSet::new();
         for chunk in asked.chunks(batch) {
-            let read: Vec<Option<(Option<ScanRead>, Option<AutoRead>)>> = on_read_pool(|| {
+            let read = on_read_pool(|| {
                 let read_one = |a: &Ask| {
                     if cancel.load(Relaxed) {
                         return None;
@@ -314,7 +314,7 @@ impl ScanReader {
                         let look = a.look_scan.as_ref().zip(a.look.as_deref()).map(|(from, d)| Box::new(measure(from, d)));
                         ScanRead { look, ..measure(from, &a.d) }
                     });
-                    let auto_read = a.auto.as_ref().and_then(|(from, look_from)| match from.load_source() {
+                    let auto_read = a.auto.as_ref().map(|(from, look_from)| match from.load_source() {
                         Ok(src) => {
                             // (the settings the commit will hold, each with the measurement `store` gives it: one Auto per
                             // distinct conversion, and one result where they match)
@@ -331,23 +331,23 @@ impl ScanReader {
                             if let Some((from, look)) = look_from.as_ref().zip(a.look.as_ref()) {
                                 read.read_look(from, &[&with_scan(look)]);
                             }
-                            Some(read)
+                            Ok(read)
                         }
                         Err(e) => {
                             log::warn!("Auto white balance on imported photo {}: {e}", a.i);
-                            None
+                            Err(())
                         }
                     });
                     Some((scan, auto_read))
                 };
-                chunk.par_iter().map(read_one).collect()
+                chunk.par_iter().map(read_one).collect::<Vec<_>>()
             });
             for (a, read) in chunk.iter().zip(read) {
                 let Some(slot) = items.get_mut(a.i) else { continue };
                 match read {
                     Some((scan, mut auto_read)) => {
                         if let PreparedItem::Ready(r) = slot {
-                            if let Some(read) = &mut auto_read {
+                            if let Some(Ok(read)) = &mut auto_read {
                                 auto.note_profiles(r, read);
                             }
                             r.scan = scan;

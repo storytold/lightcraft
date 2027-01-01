@@ -582,9 +582,9 @@ pub(super) struct ReadyFile {
     /// What this import wrote at the destination for the file and a cancelled import removes: a Copy's photo and each
     /// backup copy this import made (not a backup that was already there). A Move's photo is `placed`.
     pub(super) written: Vec<crate::import_move::Written>,
-    /// The file's thumbnail source, read for the Auto white balance of a preset ([`super::auto_read`]); `None` when
-    /// no preset of the import names Auto and the file's sidecar does not select Auto alone, or the file did not decode.
-    pub(super) auto_read: Option<super::auto_read::AutoRead>,
+    /// The thumbnail for Auto white balance ([`super::auto_read`]). `None`: no read was requested. `Some(Err(()))`:
+    /// the worker already reported a decode failure. Only the former can mean the default changed to Auto.
+    pub(super) auto_read: Option<Result<super::auto_read::AutoRead, ()>>,
     /// The measurement of the scan, when the settings the file is predicted to end with convert a negative without one
     /// ([`super::negative_read`]).
     pub(super) scan: Option<super::negative_read::ScanRead>,
@@ -662,22 +662,32 @@ impl Prepared {
     #[cfg(test)]
     pub(crate) fn forget_auto_reads(&mut self) {
         for it in &mut self.items {
-            if let PreparedItem::Ready(r) = it {
-                r.auto_read = None;
+            if let PreparedItem::Ready(r) = it
+                && r.auto_read.is_some()
+            {
+                r.auto_read = Some(Err(()));
             }
         }
+    }
+
+    #[cfg(test)]
+    fn auto_reads(&self) -> impl Iterator<Item = &super::auto_read::AutoRead> {
+        self.items.iter().filter_map(|it| match it {
+            PreparedItem::Ready(r) => r.auto_read.as_ref()?.as_ref().ok(),
+            _ => None,
+        })
     }
 
     /// Per ready file with an Auto read: whether its Auto is that of a converted negative.
     #[cfg(test)]
     pub(crate) fn auto_reads_converting(&self) -> Vec<bool> {
-        self.items.iter().filter_map(|it| if let PreparedItem::Ready(r) = it { r.auto_read.as_ref().map(|a| a.converts()) } else { None }).collect()
+        self.auto_reads().map(|a| a.converts()).collect()
     }
 
     /// Per ready file with an Auto read: whether its pixels were kept (a negative conversion may need them).
     #[cfg(test)]
     pub(crate) fn auto_reads_with_pixels(&self) -> Vec<bool> {
-        self.items.iter().filter_map(|it| if let PreparedItem::Ready(r) = it { r.auto_read.as_ref().map(|a| a.has_pixels()) } else { None }).collect()
+        self.auto_reads().map(|a| a.has_pixels()).collect()
     }
 
     /// Read the Auto white balance pixels of the batch again, as [`ImportJob::prepare`] does with `cancel` as it is now:

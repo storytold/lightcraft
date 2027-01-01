@@ -1171,7 +1171,7 @@ pub fn photo_camera(m: &lightcraft_catalog::Meta) -> PhotoCamera<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1323,7 +1323,7 @@ mod tests {
     /// A manual edit to a setting a preset does not name survives it, though the preset styles
     /// the same group (Bright & Airy names exposure, contrast, highlights, shadows and whites).
     /// The records logged on this thread while `f` runs (the engine's tests run on many threads).
-    fn logged_during(f: impl FnOnce()) -> Vec<String> {
+    pub(crate) fn logged_during(f: impl FnOnce()) -> Vec<String> {
         use std::cell::RefCell;
         thread_local! { static LINES: RefCell<Option<Vec<String>>> = const { RefCell::new(None) }; }
         struct Capture;
