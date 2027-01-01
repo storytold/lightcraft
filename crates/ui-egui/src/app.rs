@@ -838,11 +838,39 @@ impl LightcraftApp {
         self.set_picked_aspect(builtin);
     }
 
+    fn invalidate_face_matching(&mut self, top_changed: bool) {
+        self.caches.faces_epoch = self.caches.faces_epoch.wrapping_add(1);
+        self.caches.person_page = None;
+        if top_changed {
+            self.caches.unnamed = None;
+        }
+    }
+
+    /// The matching settings are shared between sessions. Recheck them before reusing cached suggestions.
+    pub(crate) fn check_face_matching(&mut self) {
+        let now = self.tick_now();
+        let previous = self.caches.face_matching_seen;
+        if previous.is_some_and(|(at, _)| (0.0..1.0).contains(&(now - at))) {
+            return;
+        }
+        let basis = self.session.face_matching_basis();
+        if let Some((_, old)) = previous
+            && old != basis
+        {
+            self.invalidate_face_matching(old.0 != basis.0);
+        }
+        self.caches.face_matching_seen = Some((now, basis));
+    }
+
     /// Brings the UI in line with a command's result: crop/filter/mask controls, completion toasts, the
     /// kept Auto white balance warning, the unmeasured-negative notice, and status or follow-up on errors.
     pub(crate) fn after_command(&mut self, id: &str, params: &Value, r: &Result<Value, CommandError>) {
         if r.is_ok() {
             self.picked_aspect_after(id, params);
+            if id == "faces.matching" && (params.get("topFaces").is_some() || params.get("skipOdd").is_some()) {
+                self.invalidate_face_matching(true);
+                self.caches.face_matching_seen = None;
+            }
         }
         let applied = r.as_ref().map_or_else(|e| e.kind == ErrorKind::NotSaved, |_| true);
         crate::panels::masking::color_range_target_after(self, id, params, applied);

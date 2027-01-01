@@ -1,9 +1,9 @@
 //! Budgeted More matching. Confirmations extend the gallery without repeating old comparisons.
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use lightcraft_faces::matching::{cosine, person_score};
+use lightcraft_faces::matching::{PersonScore, cosine};
 use lightcraft_geom::Rect;
 use rayon::prelude::*;
 
@@ -18,6 +18,8 @@ pub(crate) const RIVAL_CHECKS: usize = 4;
 /// Past that many, the checks end only after a whole group of this many faces, so that the first face kept there does not
 /// come alone. A slice of work is a part of a group: a page made in slices is the one made at once.
 const RIVAL_GROUP: usize = 128;
+/// Check the clock between small groups of comparisons in either matching phase.
+const COMPARISONS_PER_TICK: usize = 32;
 
 pub(crate) struct Face {
     pub key: Key,
@@ -102,6 +104,8 @@ pub(crate) struct Suggestions {
     /// Counts the changes of `others`: an answer in `rivals` from an earlier count is out of date.
     others_generation: u64,
     rivals: HashMap<Key, Rival>,
+    rival_check: Option<RivalCheck>,
+    screening_complete: bool,
 }
 
 /// How alike a face, as embedded then, and the person closest to it among everyone else are.
@@ -109,6 +113,40 @@ struct Rival {
     embedding: Arc<[f32]>,
     score: Option<f32>,
     others_generation: u64,
+}
+
+/// The in-flight check against the current rival gallery, including a partial score for one rival.
+struct RivalCheck {
+    key: Key,
+    embedding: Arc<[f32]>,
+    person: usize,
+    face: usize,
+    score: PersonScore,
+    closest: Option<f32>,
+}
+
+impl RivalCheck {
+    fn new(face: &Face, top: usize) -> Self {
+        Self { key: face.key, embedding: face.embedding.clone(), person: 0, face: 0, score: PersonScore::new(top), closest: None }
+    }
+
+    fn answer(self, others_generation: u64) -> (Key, Rival) {
+        (self.key, Rival { embedding: self.embedding, score: self.closest, others_generation })
+    }
+
+    fn step(&mut self, others: &[Vec<Arc<[f32]>>], top: usize) -> bool {
+        let Some(faces) = others.get(self.person) else { return true };
+        if let Some(face) = faces.get(self.face) {
+            self.score.compare(&self.embedding, face);
+            self.face += 1;
+        } else {
+            self.closest = self.closest.into_iter().chain(self.score.mean()).max_by(f32::total_cmp);
+            self.score = PersonScore::new(top);
+            self.person += 1;
+            self.face = 0;
+        }
+        false
+    }
 }
 
 impl Suggestions {
@@ -129,6 +167,8 @@ impl Suggestions {
             others: Vec::new(),
             others_generation: 0,
             rivals: HashMap::new(),
+            rival_check: None,
+            screening_complete: false,
         }
     }
 
@@ -150,22 +190,32 @@ impl Suggestions {
         if others.len() != self.others.len() || !others.iter().zip(&self.others).all(|(a, b)| same(a, b)) {
             self.others_generation = self.others_generation.wrapping_add(1);
             self.others = others;
+            self.rival_check = None;
+            self.screening_complete = false;
         }
     }
 
     /// How alike a scored face and the person closest to it among everyone else are, and whether that is up to date.
     /// `None`: never worked out for the face as it is embedded now.
     fn rival(&self, index: usize) -> Option<(Option<f32>, bool)> {
+        if self.others.is_empty() {
+            return Some((None, true));
+        }
         let face = &self.candidates.get(index)?.face;
         let known = self.rivals.get(&face.key).filter(|r| Arc::ptr_eq(&r.embedding, &face.embedding))?;
         Some((known.score, known.others_generation == self.others_generation))
     }
 
-    /// The scored faces at or above `threshold`, best first, without the ones that do not look more like the person than
-    /// like anyone else by `margin`. With a budget, a face never checked yet is left out and one checked before everyone
-    /// else's faces changed keeps its last answer; the second value says whether every answer is up to date.
-    pub fn screened(&mut self, threshold: f32, margin: f32, limit: usize, budget: Option<Duration>) -> (Vec<(&Face, f32)>, bool) {
-        let start = Instant::now();
+    /// Screen ranked faces against the other people. A budgeted call can show earlier answers while rechecking them.
+    /// The counts cover the current answers and the candidates still in scope for this page.
+    pub fn screened(
+        &mut self,
+        threshold: f32,
+        margin: f32,
+        limit: usize,
+        deadline: Option<Instant>,
+        mut worked: bool,
+    ) -> (Vec<(&Face, f32)>, (usize, usize)) {
         let ranked: Vec<(usize, f32)> = self
             .published
             .iter()
@@ -175,39 +225,46 @@ impl Suggestions {
         let ahead = |rival: Option<f32>, score: f32| rival.is_none_or(|rival| rival <= score - margin);
         let window = limit.saturating_mul(RIVAL_CHECKS);
         let full = |kept: usize, looked_at: usize| kept >= limit || (looked_at >= window && looked_at.is_multiple_of(RIVAL_GROUP) && kept > 0);
-        let others: Vec<Vec<&[f32]>> = self.others.iter().map(|faces| faces.iter().map(|e| &e[..]).collect()).collect();
-        let (mut whole, mut worked) = (true, false);
-        // the faces never checked first: they are missing from the page, the others only wait for a newer answer
-        'passes: for renew in [false, true] {
-            let (mut kept, mut looked_at) = (0, 0);
-            for batch in ranked.chunks(if budget.is_some() { RIVAL_GROUP / 8 } else { RIVAL_GROUP }) {
-                if full(kept, looked_at) {
-                    break;
-                }
-                let due: Vec<(Key, Arc<[f32]>)> = batch
-                    .iter()
-                    .filter(|(index, _)| self.rival(*index).is_none_or(|(_, current)| renew && !current))
-                    .filter_map(|(index, _)| self.candidates.get(*index).map(|c| (c.face.key, c.face.embedding.clone())))
-                    .collect();
+        let (mut checked, mut kept) = (0, 0);
+        let mut complete = true;
+        'groups: for group in ranked.chunks(RIVAL_GROUP) {
+            if full(kept, checked) {
+                break;
+            }
+            if deadline.is_none() && !self.others.is_empty() {
+                // Synchronous callers can score a whole group in parallel.
+                let due: Vec<_> = group.iter().filter(|(index, _)| self.rival(*index).is_none_or(|(_, current)| !current)).collect();
                 if !due.is_empty() {
-                    // (after one batch at least: a call that found the time gone would never get further)
-                    if worked && budget.is_some_and(|b| start.elapsed() >= b) {
-                        whole = false;
-                        break 'passes;
-                    }
-                    worked = true;
                     let (top, others_generation) = (self.top, self.others_generation);
-                    self.rivals.par_extend(due.into_par_iter().map(|(key, embedding)| {
-                        let score = others.iter().filter_map(|faces| person_score(&embedding, faces, top)).max_by(f32::total_cmp);
-                        (key, Rival { embedding, score, others_generation })
+                    self.rivals.par_extend(due.into_par_iter().filter_map(|(index, _)| {
+                        let face = &self.candidates.get(*index)?.face;
+                        let mut check = RivalCheck::new(face, top);
+                        while !check.step(&self.others, top) {}
+                        Some(check.answer(others_generation))
                     }));
                 }
-                looked_at += batch.len();
-                kept += batch.iter().filter(|(index, score)| self.rival(*index).is_some_and(|(rival, _)| ahead(rival, *score))).count();
+            }
+            for &(index, score) in group {
+                if kept == limit {
+                    break 'groups;
+                }
+                if let Some(deadline) = deadline
+                    && self.rival(index).is_none_or(|(_, current)| !current)
+                    && !self.check_rival(index, deadline, &mut worked)
+                {
+                    complete = false;
+                    break 'groups;
+                }
+                checked += 1;
+                kept += usize::from(self.rival(index).is_some_and(|(rival, _)| ahead(rival, score)));
             }
         }
+        self.screening_complete = complete;
+        if complete {
+            self.rival_check = None;
+        }
         let mut faces = Vec::new();
-        for (looked_at, (index, score)) in ranked.into_iter().enumerate() {
+        for (looked_at, (index, score)) in ranked.iter().copied().enumerate() {
             if full(faces.len(), looked_at) {
                 break;
             }
@@ -218,7 +275,30 @@ impl Suggestions {
                 faces.push((&candidate.face, score));
             }
         }
-        (faces, whole)
+        (faces, (checked, if complete { checked } else { ranked.len() }))
+    }
+
+    fn check_rival(&mut self, index: usize, deadline: Instant, worked: &mut bool) -> bool {
+        let Some(face) = self.candidates.get(index).map(|c| &c.face) else { return true };
+        let mut check = self
+            .rival_check
+            .take()
+            .filter(|check| check.key == face.key && Arc::ptr_eq(&check.embedding, &face.embedding))
+            .unwrap_or_else(|| RivalCheck::new(face, self.top));
+        // If primary matching used the slice, leave this check for the next call. Otherwise allow one small batch so a
+        // call still makes progress when preparing the ranked list used up the time.
+        while !*worked || Instant::now() < deadline {
+            *worked = true;
+            for _ in 0..COMPARISONS_PER_TICK {
+                if check.step(&self.others, self.top) {
+                    let (key, answer) = check.answer(self.others_generation);
+                    self.rivals.insert(key, answer);
+                    return true;
+                }
+            }
+        }
+        self.rival_check = Some(check);
+        false
     }
 
     /// Removing an example only invalidates candidates whose shortlist no longer proves their best two.
@@ -233,12 +313,14 @@ impl Suggestions {
         self.refresh_with(gallery, candidates, stamp, true);
     }
 
+    /// Scan-only additions wait for both parts of the active pass. A catalog or embedding edit can still invalidate it.
     pub fn refresh_needed(&mut self, stamp: (u64, u64), synchronous: bool) -> bool {
-        if !synchronous && !self.complete() && self.stamp.is_some_and(|old| old.0 == stamp.0 && old.1 != stamp.1) {
+        let finished = self.complete() && self.screening_complete;
+        if !synchronous && !finished && self.stamp.is_some_and(|old| old.0 == stamp.0 && old.1 != stamp.1) {
             self.deferred = true;
             return false;
         }
-        self.stamp != Some(stamp) || (self.deferred && (self.complete() || synchronous))
+        self.stamp != Some(stamp) || (self.deferred && (finished || synchronous))
     }
 
     fn refresh_with(&mut self, gallery: Vec<Face>, candidates: Vec<Face>, stamp: (u64, u64), incremental: bool) {
@@ -303,12 +385,13 @@ impl Suggestions {
         self.next = self.candidates.iter().position(|candidate| candidate.compared < self.gallery.len()).unwrap_or(self.candidates.len());
         self.stamp = Some(stamp);
         self.published_next = 0;
+        self.screening_complete = false;
     }
 
     /// A cursor can yield between individual examples, even when a person has thousands of faces.
-    pub fn step(&mut self, budget: Option<Duration>) {
+    pub fn step(&mut self, deadline: Option<Instant>) -> bool {
         // Synchronous command clients can use every core to finish the remaining comparisons.
-        let Some(budget) = budget else {
+        let Some(deadline) = deadline else {
             self.candidates.par_iter_mut().for_each(|candidate| {
                 for example in self.gallery.iter().skip(candidate.compared) {
                     candidate.compare(example);
@@ -316,16 +399,12 @@ impl Suggestions {
             });
             self.next = self.candidates.len();
             self.publish_progress();
-            return;
+            return true;
         };
-        let start = Instant::now();
-        while !self.complete() {
-            if start.elapsed() >= budget {
-                break;
-            }
-            // Checking the clock for every dot product costs more than the best-two bookkeeping.
-            // A small batch still yields inside a large gallery without paying that overhead per pair.
-            for _ in 0..32 {
+        let mut worked = false;
+        while !self.complete() && Instant::now() < deadline {
+            worked = true;
+            for _ in 0..COMPARISONS_PER_TICK {
                 if self.complete() {
                     break;
                 }
@@ -333,6 +412,7 @@ impl Suggestions {
             }
         }
         self.publish_progress();
+        worked
     }
 
     fn compare_next(&mut self) {
@@ -397,6 +477,7 @@ fn same_face(a: &Face, b: &Face) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn face(id: u64, embedding: Arc<[f32]>) -> Face {
         Face { key: (id, 0), rect: Rect { x0: 0.1, y0: 0.1, x1: 0.5, y1: 0.5 }, view: Rect { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 }, embedding }
@@ -423,7 +504,7 @@ mod tests {
                 job.compare_next();
             }
             // Yield without doing more comparisons, just as the real frame budget does.
-            job.step(Some(Duration::ZERO));
+            job.step(Some(Instant::now()));
             if !job.results(0.5, 1000).is_empty() && first_published.is_none() {
                 first_published = Some(frame);
             }
@@ -437,11 +518,13 @@ mod tests {
         assert!(!job.current_complete(), "newly indexed faces still need their next pass");
         assert_eq!(rebuilds, 1);
         let stamp = (1, completed.unwrap() + 1);
+        job.screened(0.5, 0.02, 1000, None, false);
         assert!(job.refresh_needed(stamp, false), "deferred faces must be picked up even if scanning now stops");
         job.refresh_incremental(gallery(), candidates(count), stamp);
         job.step(None);
         assert!(job.current_complete());
         assert_eq!(job.results(0.5, 1000).len(), count as usize);
+        job.screened(0.5, 0.02, 1000, None, false);
         assert!(!job.refresh_needed(stamp, false));
     }
 
@@ -470,7 +553,7 @@ mod tests {
             vec![face(10, Arc::from([0.0, 1.0])), face(9, Arc::from([0.0, 1.0]))],
             (1, 1),
         );
-        job.step(Some(Duration::ZERO));
+        job.step(Some(Instant::now()));
         assert!(!job.complete(), "zero work budget must yield with work remaining");
         assert!(job.results(-1.0, 100).is_empty(), "never publish an unscored face");
         job.compare_next();
@@ -516,6 +599,25 @@ mod tests {
         assert_eq!(job.candidates[0].compared, 0);
     }
 
+    #[test]
+    fn rival_checks_share_expired_slices_and_resume_inside_one_rival() {
+        let query: Arc<[f32]> = Arc::from([1.0, 0.0]);
+        let far: Arc<[f32]> = Arc::from([0.0, 1.0]);
+        let mut job = Suggestions::new("person".into(), "model".into());
+        job.set_others(vec![vec![far; 256]]);
+        job.refresh(vec![face(1, query.clone())], vec![face(2, query)], (1, 1));
+        job.step(None);
+        let (_, (done, total)) = job.screened(0.5, 0.02, 1, Some(Instant::now()), true);
+        assert!(done < total);
+        assert_eq!(job.rival_check.as_ref().unwrap().face, 0, "primary matching already used the slice");
+        let (_, (done, total)) = job.screened(0.5, 0.02, 1, Some(Instant::now()), false);
+        assert!(done < total);
+        let first = job.rival_check.as_ref().unwrap().face;
+        assert!((1..256).contains(&first));
+        job.screened(0.5, 0.02, 1, Some(Instant::now()), false);
+        assert!(job.rival_check.as_ref().unwrap().face > first, "the next slice resumes the comparison");
+    }
+
     /// A page made a slice at a time is the one made at once, also after faces are named in between.
     #[test]
     fn slices_end_with_the_same_page_as_one_call() {
@@ -544,8 +646,8 @@ mod tests {
             whole.set_others(others[..named].to_vec());
             whole.refresh(gallery(n), candidates(from), stamp);
             whole.step(None);
-            let (expected, done) = whole.screened(0.5, 0.02, 100, None);
-            assert!(done && !expected.is_empty());
+            let (expected, (done, total)) = whole.screened(0.5, 0.02, 100, None, false);
+            assert!(done == total && !expected.is_empty());
             let expected = list(&expected);
             sliced.set_others(others[..named].to_vec());
             sliced.refresh(gallery(n), candidates(from), stamp);
@@ -553,10 +655,11 @@ mod tests {
             loop {
                 calls += 1;
                 assert!(calls < 100_000, "it ends");
-                sliced.step(Some(Duration::from_micros(20)));
+                let deadline = Some(Instant::now() + Duration::from_micros(20));
+                let worked = sliced.step(deadline);
                 let ready = sliced.complete();
-                let (now, done) = sliced.screened(0.5, 0.02, 100, Some(Duration::from_micros(20)));
-                if ready && done {
+                let (now, (done, total)) = sliced.screened(0.5, 0.02, 100, deadline, worked);
+                if ready && done == total {
                     assert_eq!(list(&now), expected);
                     break;
                 }
@@ -578,39 +681,68 @@ mod tests {
         let own = at(0.0);
         job.refresh_incremental(vec![face(1, own.clone())], again(), (1, 1));
         job.step(None);
-        assert_eq!(job.screened(0.5, 0.02, 1000, None).0.len(), 400);
-        let short = Some(Duration::ZERO);
-        // the scan embeds one more face of someone else before each frame
+        assert_eq!(job.screened(0.5, 0.02, 1000, None, false).0.len(), 400);
+        let short = || Some(Instant::now());
         let mut others = vec![far];
-        for frame in 2..20 {
+        let close_frame = 20;
+        // Each of these faraway additions starts a renewal without changing which faces should appear.
+        for frame in 2..close_frame {
             others.push(at(2.0 + frame as f32 * 0.01));
             job.set_others(vec![others.clone()]);
             job.refresh_incremental(vec![face(1, own.clone())], again(), (1, frame));
-            job.step(short);
-            let (listed, whole) = job.screened(0.5, 0.02, 1000, short);
+            let worked = job.step(short());
+            let (listed, (done, total)) = job.screened(0.5, 0.02, 1000, short(), worked);
             assert_eq!(listed.len(), 400, "frame {frame}: the faces on the page stay");
-            assert!(!whole, "they still have to be checked again");
+            assert!(done < total, "they still have to be checked again");
         }
-        // then a person the last faces look more like: they leave as they are checked again
-        job.set_others(vec![others, vec![at(0.4)]]);
-        let mut calls = 0;
+        assert_eq!(job.screened(0.5, 0.02, 1000, None, false).0.len(), 400);
+
+        // The close face arrives early in the sustained scan. Faraway additions keep coming while the last tiles are
+        // still waiting for their check. Take new snapshots by the same rule as faces.person.
+        let close = vec![at(0.4)];
+        let mut last_stamp = (1, close_frame - 1);
+        let mut removed_tail = false;
         let mut before = 400;
-        loop {
-            calls += 1;
-            assert!(calls < 1000, "it ends");
-            let (listed, whole) = job.screened(0.5, 0.02, 1000, short);
-            assert!(listed.len() <= before);
+        for frame in close_frame..close_frame + 2 * found.len() as u64 {
+            last_stamp = (1, frame);
+            others.push(at(2.2));
+            if job.refresh_needed(last_stamp, false) {
+                job.set_others(vec![others.clone(), close.clone()]);
+                job.refresh_incremental(vec![face(1, own.clone())], again(), last_stamp);
+            }
+            let current = job.current_complete();
+            let (listed, (done, total)) = job.screened(0.5, 0.02, 1000, short(), false);
+            if frame == close_frame {
+                assert_eq!(listed.len(), 400, "earlier answers stay visible during renewal");
+                assert!(done < total);
+            }
+            assert!(listed.len() <= before, "frame {frame}: rechecked faces stay out");
             before = listed.len();
-            if whole {
+            assert!(listed.iter().any(|(f, _)| f.key.0 == 1000), "the best face stays visible");
+            if !listed.iter().any(|(f, _)| f.key.0 == 1399) {
+                assert!(!current || done < total, "there is still a newer scan generation to check");
+                removed_tail = true;
                 break;
             }
         }
-        let after: Vec<Key> = job.screened(0.5, 0.02, 1000, short).0.iter().map(|(f, _)| f.key).collect();
+        assert!(removed_tail, "the last face is rechecked while unrelated faces keep arriving");
+        assert!(job.refresh_needed(last_stamp, false));
+        job.set_others(vec![others, close]);
+        job.refresh_incremental(vec![face(1, own.clone())], again(), last_stamp);
+        assert!(job.current_complete());
+        let after: Vec<Key> = (0..10_000)
+            .find_map(|_| {
+                let (listed, (done, total)) = job.screened(0.5, 0.02, 1000, short(), false);
+                assert!(listed.len() <= before, "rechecked faces stay out after the scan stops");
+                before = listed.len();
+                (done == total).then(|| listed.iter().map(|(f, _)| f.key).collect())
+            })
+            .expect("the latest basis finishes after the scan stops");
         let mut afresh = Suggestions::new("person".into(), "model".into());
         afresh.set_others(job.others.clone());
         afresh.refresh(vec![face(1, own)], again(), (1, 1));
         afresh.step(None);
-        let expected: Vec<Key> = afresh.screened(0.5, 0.02, 1000, None).0.iter().map(|(f, _)| f.key).collect();
+        let expected: Vec<Key> = afresh.screened(0.5, 0.02, 1000, None, false).0.iter().map(|(f, _)| f.key).collect();
         assert!(!after.is_empty() && after.len() < 400);
         assert_eq!(after, expected);
     }
@@ -730,7 +862,7 @@ mod tests {
         // Removing an example invalidates the aggregate. No stale suggestion may survive.
         job.refresh((0..6999).map(|id| face(id, ordinary.clone())).collect(), vec![face(6999, removed.clone()), face(10_000, removed)], (2, 1));
         assert!(job.results(-1.0, 100).is_empty());
-        job.step(Some(Duration::ZERO));
+        job.step(Some(Instant::now()));
         assert!(!job.complete(), "a refresh must yield instead of scoring every candidate synchronously");
         job.compare_next();
         assert_eq!(job.candidates[0].compared, 1, "work can yield within a 7000-face gallery");

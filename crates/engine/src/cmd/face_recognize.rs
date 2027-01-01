@@ -251,6 +251,7 @@ struct Similar {
     /// Photos the background scan has still to do.
     pending: usize,
     complete: bool,
+    /// Completed and total candidate scores and rival checks in the current pass.
     matching: (usize, usize),
 }
 
@@ -827,11 +828,12 @@ mod imp {
     }
 
     /// The unnamed faces that look most like the person whose lower-cased name is `key`, best first, at most `limit`: each
-    /// is scored like a suggestion (the mean of its two closest faces of theirs) and kept above four fifths of the
+    /// is scored like a suggestion (the mean of their closest faces, using the configured count) and kept above four fifths of the
     /// model's suggestion bar, since a person looks at these before anything is named; a face that does not look clearly
     /// more like them than like anyone else already named (by [`DEFAULT_MARGIN`]) is left out. Only faces already embedded can be
     /// found, and only named faces already embedded count as someone else: while the scan runs, a face can be offered until
-    /// the faces of the person it looks more like are embedded. `ready` says whether recognition is running at all.
+    /// the faces of the person it looks more like are embedded and checked. Both kinds of comparisons share the slice.
+    /// `ready` says whether recognition is running at all.
     pub fn similar(s: &mut Session, key: &str, limit: usize, budget: Option<Duration>) -> Similar {
         let none = Similar { items: Vec::new(), ready: false, pending: 0, complete: true, matching: (0, 0) };
         let Some(dir) = s.face_models_dir.clone() else { return none };
@@ -840,7 +842,7 @@ mod imp {
         }
         let Ok(embedder) = current_with(s, "faces.person", false) else { return none };
         let pending = s.faces.queue.len() + s.faces.in_flight.len();
-        let (top, skip_odd) = match_basis(s);
+        let (top, skip_odd) = s.face_matching_basis();
         let stamp = (s.catalog.revision, s.faces.index.generation);
         if s.faces
             .suggestions
@@ -903,21 +905,25 @@ mod imp {
             }
         }
         let Some(job) = &mut s.faces.suggestions else { return none };
-        job.step(budget);
+        let deadline = budget.map(|duration| Instant::now() + duration);
+        let worked = job.step(deadline);
         let bar = embedder.manifest().thresholds.match_cosine.unwrap_or(DEFAULT_THRESHOLD) * 0.8;
         let (whole, progress) = (job.current_complete(), job.progress());
         // a face is offered only when it looks clearly more like this person than like anyone else already named, by the
         // margin name suggestions ask for: one that looks more like someone else is theirs (two people who look alike),
         // and one that looks about as much like everybody is a poor face (tiny, blurred, from behind) that would fill
         // the page
-        let (found, screened) = job.screened(bar, DEFAULT_MARGIN, limit, budget);
+        let (found, (checked, to_check)) = job.screened(bar, DEFAULT_MARGIN, limit, deadline, worked);
         let items = found
             .into_iter()
             .map(|(face, score)| {
                 json!({"photo": face.key.0, "index": face.key.1, "rect": super::rect_json(&face.rect), "view": super::rect_json(&face.view), "score": score})
             })
             .collect();
-        Similar { items, ready: true, pending, complete: whole && screened, matching: progress }
+        let complete = whole && checked == to_check;
+        let done = progress.0 + checked;
+        let total = (progress.1 + to_check).max(done + usize::from(!complete));
+        Similar { items, ready: true, pending, complete, matching: (done, total) }
     }
 
     /// The faces of a person that stand for them ([`matching::typical`]), told by where their embedding is.
@@ -968,7 +974,7 @@ mod imp {
             all.iter().zip(&embedded).filter(|(_, e)| e.is_some()).for_each(|((photo, index, _), _)| (photo, index).hash(&mut h));
             h.finish()
         };
-        let top = top_faces(s);
+        let top = s.face_matching_basis().0;
         let stamp = (s.catalog.revision, s.faces.index.generation, listed, top);
         let mut ordering = false;
         if embedded.iter().any(Option::is_some) {
@@ -1028,33 +1034,13 @@ mod imp {
         super::Arranged { ordered, ready: true, ordering, suggestions }
     }
 
-    /// How many of a person's best matching faces a match is based on (Settings ▸ Faces).
-    fn top_faces(s: &mut Session) -> usize {
-        match_basis(s).0
-    }
-
-    /// [`top_faces`], and whether a person's odd faces are left out (Settings ▸ Faces), looked up at most once a second.
-    fn match_basis(s: &mut Session) -> (usize, bool) {
-        if let Some((t, basis)) = s.faces.top_seen
-            && t.elapsed() < RECHECK
-        {
-            return basis;
-        }
-        let basis = s.face_models_dir.as_deref().map_or((matching::TOP_FACES, false), |d| {
-            let settings = read_settings(d);
-            (settings.top_faces(), settings.skip_odd)
-        });
-        s.faces.top_seen = Some((Instant::now(), basis));
-        basis
-    }
-
     /// `topFaces` asked for in a command (1 to 8, refused otherwise, as `faces.matching` refuses it), else the setting.
     fn top_faces_param(s: &mut Session, cmd: &str, p: &Value) -> Result<usize> {
         let asked = match p.get("topFaces") {
             Some(v) => top_faces_value(cmd, v, "the count chosen in Settings")?,
             None => None,
         };
-        Ok(asked.unwrap_or_else(|| top_faces(s)))
+        Ok(asked.unwrap_or_else(|| s.face_matching_basis().0))
     }
 
     /// Whether face recognition is switched on, looked up at most once a second.
@@ -1398,6 +1384,36 @@ mod imp {
         }
 
         #[test]
+        fn a_budgeted_person_query_reports_rival_checks_after_primary_matching() {
+            let (mut s, d) = loaded("similar-progress");
+            let (a, b) = two_photos(&s);
+            let rival_faces: Vec<_> = (0..96).map(|i| region(0.2 + i as f64 * 0.005, Some("Bob"))).collect();
+            set_regions(&mut s, a, std::iter::once(region(0.1, Some("Ann"))).chain(rival_faces.clone()).collect());
+            set_regions(&mut s, b, vec![region(0.1, None)]);
+            let ann = unit(&[(0, 1.0)]);
+            s.faces.index.insert(a.0, &region(0.1, None).rect, ann.clone());
+            s.faces.index.insert(b.0, &region(0.1, None).rect, ann);
+            for rival in rival_faces {
+                s.faces.index.insert(a.0, &rival.rect, unit(&[(1, 1.0)]));
+            }
+            assert!(similar(&mut s, "ann", 0, None).complete, "score the candidates without screening any");
+            let first = similar(&mut s, "ann", 1, Some(Duration::ZERO));
+            assert!(!first.complete && first.items.is_empty(), "a slice can yield inside one rival's gallery");
+            assert!(first.matching.0 > 0 && first.matching.0 < first.matching.1, "primary matching is done: {:?}", first.matching);
+            let done = (0..96)
+                .find_map(|_| {
+                    let next = similar(&mut s, "ann", 1, Some(Duration::ZERO));
+                    next.complete.then_some(next)
+                })
+                .expect("screening resumes and finishes");
+            assert_eq!(done.items.len(), 1);
+            assert_eq!(done.matching.0, done.matching.1);
+            assert!(done.matching.0 > first.matching.0);
+            assert_eq!(similar(&mut s, "ann", 1, None).items, done.items);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        #[test]
         fn a_page_whose_first_faces_all_look_more_like_someone_else_checks_further() {
             let (mut s, d) = loaded("similar-further");
             let (a, b) = two_photos(&s);
@@ -1517,7 +1533,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Faces of a Person",
             [],
             None,
-            "{name, more?: 120, budgetMs?: 1..20, moreOnly?: false} → {name, total, confirmed: [{photo, index, rect, view}], more: [{photo, index, rect, view, score}], ready, pendingPhotos, complete, matching: {done, total}} — the faces named `name` across the library, and the unnamed faces that look most like them (best first, already embedded ones only, once recognition is on). With budgetMs, poll until complete; fully scored suggestions appear during matching, with checked-face progress. New scan arrivals wait for the active pass to finish. moreOnly omits name, total and confirmed for lightweight continuation queries. Without budgetMs, waits for all matches. Confirm with `faces.setName` or `faces.nameFaces`",
+            "{name, more?: 120, budgetMs?: 1..20, moreOnly?: false} → {name, total, confirmed: [{photo, index, rect, view}], more: [{photo, index, rect, view, score}], ready, pendingPhotos, complete, matching: {done, total}} — the faces named `name` across the library, and the unnamed faces that look most like them (best first, already embedded ones only, once recognition is on). With budgetMs, poll until complete; suggestions appear as they are scored and checked against other named people, both within the same budget. Matching counts cover both stages. New scan arrivals wait for the active pass to finish; earlier suggestions stay visible until rechecked. moreOnly omits name, total and confirmed for lightweight continuation queries. Without budgetMs, waits for all matches. Confirm with `faces.setName` or `faces.nameFaces`",
             super::always,
             person
         ),

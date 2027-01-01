@@ -42,7 +42,15 @@ pub(super) struct FaceSettings {
 /// A saved count that is not a whole number (a hand-edited `-1`, `"3"`) is read as no choice: the file is not taken for a
 /// damaged one, which would drop every other face setting with it (recognition switched off, the model forgotten).
 fn lenient_count<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<usize>, D::Error> {
-    Ok(Value::deserialize(d)?.as_u64().and_then(|n| usize::try_from(n).ok()))
+    Ok(whole_count(&Value::deserialize(d)?))
+}
+
+fn whole_count(value: &Value) -> Option<usize> {
+    if let Some(n) = value.as_u64() {
+        return usize::try_from(n).ok();
+    }
+    let n = value.as_f64()?;
+    (n >= 0.0 && n.fract() == 0.0 && n < (usize::MAX as u128 + 1) as f64).then_some(n as usize)
 }
 
 /// A saved switch that is not true or false is off, for the same reason as [`lenient_count`].
@@ -72,8 +80,43 @@ fn read_capped(path: &Path, max: usize) -> Option<Vec<u8>> {
     (buf.len() <= max).then_some(buf)
 }
 
+fn load_settings(path: &Path) -> Option<FaceSettings> {
+    read_capped(path, 4096).and_then(|b| serde_json::from_slice(&b).ok())
+}
+
 pub(super) fn read_settings(dir: &Path) -> FaceSettings {
-    read_capped(&dir.join("settings.json"), 4096).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    load_settings(&dir.join("settings.json")).unwrap_or_default()
+}
+
+impl Session {
+    /// The saved matching count and odd-face switch used by person suggestions.
+    pub fn face_matching_basis(&mut self) -> (usize, bool) {
+        let defaults = (lightcraft_faces::matching::TOP_FACES, false);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Some(dir) = &self.face_models_dir else {
+                self.faces.top_seen = None;
+                return defaults;
+            };
+            let path = dir.join("settings.json");
+            let stamp = std::fs::metadata(&path).ok().and_then(|m| Some((m.modified().ok()?, m.len())));
+            if let Some(seen) = &self.faces.top_seen
+                && stamp == Some(seen.stamp)
+                && path == seen.path
+                && seen.at.elapsed() < std::time::Duration::from_secs(1)
+            {
+                return seen.basis;
+            }
+            // Read a changed file immediately. Recheck even matching stamps on filesystems with coarse timestamps.
+            let settings = load_settings(&path);
+            let basis = settings.as_ref().map_or(defaults, |s| (s.top_faces(), s.skip_odd));
+            self.faces.top_seen =
+                stamp.zip(settings).map(|(stamp, _)| crate::faces_index::MatchingRead { path, stamp, at: std::time::Instant::now(), basis });
+            basis
+        }
+        #[cfg(target_arch = "wasm32")]
+        defaults
+    }
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -92,7 +135,7 @@ pub(super) fn set_cpu_only(dir: &Path, on: bool) -> Result<()> {
     write_settings(dir, &st)
 }
 
-/// `faces.matching`: how many of a person's best matching faces a match is based on (Settings ▸ Faces).
+/// `faces.matching`: the number of best faces per match and whether More ignores odd faces (Settings ▸ Faces).
 fn matching(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "faces.matching";
     let dir = models_dir(s, C)?;
@@ -105,7 +148,7 @@ fn matching(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if p.get("topFaces").is_some() || p.get("skipOdd").is_some() {
         write_settings(&dir, &st)?;
-        // suggestions and a person's "More" faces follow at once, not within the second the last look is trusted
+        // The next match reads the settings written by this command.
         #[cfg(not(target_arch = "wasm32"))]
         {
             s.faces.top_seen = None;
@@ -125,9 +168,7 @@ pub(super) fn top_faces_value(cmd: &str, v: &Value, null_is: &str) -> Result<Opt
     let max = lightcraft_faces::matching::MAX_TOP_FACES;
     match v {
         Value::Null => Ok(None),
-        v => v
-            .as_u64()
-            .and_then(|n| usize::try_from(n).ok())
+        v => whole_count(v)
             .filter(|n| (1..=max).contains(n))
             .map(Some)
             .ok_or_else(|| bad(cmd, format!("`topFaces` is a whole number from 1 to {max}, or null for {null_is}"))),

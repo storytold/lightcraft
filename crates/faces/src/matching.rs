@@ -100,25 +100,45 @@ pub fn rank_top(query: &[f32], gallery: &[(&str, &[f32])], top: usize) -> Vec<Ra
 /// (1 to 8) faces most like it, or of all of them when they have fewer. `None` when no face compares. Made for scoring
 /// many faces against one person: no names to group by and nothing allocated, so it can run on every core.
 pub fn person_score(query: &[f32], gallery: &[&[f32]], top: usize) -> Option<f32> {
-    const MOST: usize = 8;
-    let top = top.clamp(1, MOST);
-    // the best similarities so far, highest first
-    let mut best = [f32::NEG_INFINITY; MOST];
-    let mut seen = 0usize;
+    let mut score = PersonScore::new(top);
     for face in gallery {
-        let Some(c) = cosine(query, face) else { continue };
-        seen += 1;
-        if c > best[top - 1] {
-            let mut i = top - 1;
-            while i > 0 && best[i - 1] < c {
-                best[i] = best[i - 1];
+        score.compare(query, face);
+    }
+    score.mean()
+}
+
+/// A person's top-face score, accumulated one comparison at a time.
+pub struct PersonScore {
+    best: [f32; MAX_TOP_FACES],
+    top: usize,
+    seen: usize,
+}
+
+impl PersonScore {
+    /// Start a score based on up to `top` of the person's faces.
+    pub fn new(top: usize) -> Self {
+        Self { best: [f32::NEG_INFINITY; MAX_TOP_FACES], top: top.clamp(1, MAX_TOP_FACES), seen: 0 }
+    }
+
+    /// Include one face's similarity if the embeddings can be compared.
+    pub fn compare(&mut self, query: &[f32], face: &[f32]) {
+        let Some(c) = cosine(query, face) else { return };
+        self.seen += 1;
+        if c > self.best[self.top - 1] {
+            let mut i = self.top - 1;
+            while i > 0 && self.best[i - 1] < c {
+                self.best[i] = self.best[i - 1];
                 i -= 1;
             }
-            best[i] = c;
+            self.best[i] = c;
         }
     }
-    let n = seen.min(top);
-    (n > 0).then(|| best[..n].iter().sum::<f32>() / n as f32)
+
+    /// Average the best similarities seen so far. With no comparable faces there is no score.
+    pub fn mean(&self) -> Option<f32> {
+        let n = self.seen.min(self.top);
+        (n > 0).then(|| self.best[..n].iter().sum::<f32>() / n as f32)
+    }
 }
 
 /// How close to a person's average face one of theirs must be to stand for them when looking for look-alikes.
