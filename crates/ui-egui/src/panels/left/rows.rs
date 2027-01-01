@@ -1192,8 +1192,32 @@ fn show_side_list(ui: &mut egui::Ui, spec: &SideSpec<'_>, source: &SideRows) -> 
         };
         super::set_focused_folder(ui.ctx(), section.map_or(super::FocusedFolder::Leaf, super::FocusedFolder::SectionLeaf));
     }
-    full_name(ui, &out, source, selected, focused_key.as_deref(), counts, &style);
+    full_name(ui, &out, source, selected, keys_at(ui.ctx(), out.response.has_focus(), focused_key.as_deref()), counts, &style);
     SideOut { shown, events, response: Some(out.response.clone()), focused_key }
+}
+
+/// Where the keyboard is, seen from one of the sidebar's lists.
+#[derive(Clone, Copy)]
+enum KeysAt<'a> {
+    /// On this row of the list.
+    Row(&'a str),
+    /// In another of the lists.
+    OtherList,
+    /// In none of them.
+    Elsewhere,
+}
+
+/// [`KeysAt`] for a list that has the focus or not (`focused`), with its `row` the arrow keys are on.
+fn keys_at<'a>(ctx: &egui::Context, focused: bool, row: Option<&'a str>) -> KeysAt<'a> {
+    // the focus, as the last list that had it on a row found it
+    let id = egui::Id::unique("left-list-with-keys");
+    let focus = ctx.memory(|m| m.focused());
+    if let Some(row) = row {
+        ctx.data_mut(|d| d.insert_temp(id, focus));
+        return KeysAt::Row(row);
+    }
+    let in_a_list = focus.is_some() && ctx.data(|d| d.get_temp::<Option<egui::Id>>(id)) == Some(focus);
+    if in_a_list && !focused { KeysAt::OtherList } else { KeysAt::Elsewhere }
 }
 
 /// The whole name of a row that shows it cut short, where the short one is: on the row the pointer
@@ -1204,7 +1228,7 @@ fn full_name<E>(
     out: &CollectionResponse<String, E>,
     source: &SideRows,
     selected: Option<&str>,
-    focused: Option<&str>,
+    keys: KeysAt<'_>,
     counts: Counts,
     style: &StyleCx<'_>,
 ) {
@@ -1213,7 +1237,12 @@ fn full_name<E>(
         return;
     }
     let by_key = moved_by_key(&ctx);
-    let keyed = focused.filter(|_| by_key);
+    let keyed = match keys {
+        KeysAt::Row(key) if by_key => Some(key),
+        // (that list shows the name its arrow keys are on: not a second one here)
+        KeysAt::OtherList if by_key => return,
+        _ => None,
+    };
     let pressed_at = ctx.input(|i| i.pointer.any_down().then(|| i.pointer.interact_pos()).flatten()).filter(|_| out.response.contains_pointer());
     let row = out.shown.iter().find(|row| match keyed {
         Some(key) => row.key == key,

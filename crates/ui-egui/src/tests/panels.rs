@@ -3334,6 +3334,59 @@ fn full_names_of_a_leaf_and_a_group_line_up_deep_in_the_tree() {
     assert!((leaf - group).abs() < 0.5, "{leaf} {group}");
 }
 
+/// One full name at a time: while the arrow keys are in one of the sidebar's lists, the row the
+/// pointer rests on in another keeps its short name, whichever two lists they are.
+#[test]
+fn the_arrow_keys_in_one_list_leave_no_full_name_in_another() {
+    let services = Services {
+        png: None,
+        local_places: Some(vec![(format!("{LONG_NAME} 1"), "/none/1".into()), ("2".into(), "/none/2".into())]),
+        ..Default::default()
+    };
+    let mut h = folders_app_prepared(&[&format!("/pics/{LONG_NAME}/a.jpg"), "/pics/short/b.jpg"], [1400.0, 1600.0], services, |app| {
+        for name in [format!("A {LONG_NAME}"), "B".into()] {
+            app.session.execute("album.create", &json!({"name": name})).unwrap();
+        }
+        let ids: Vec<_> = app.session.catalog.photos().map(|p| p.id.0).collect();
+        app.session.execute("photo.setMeta", &json!({"ids": ids, "addKeywords": [format!("a {LONG_NAME}"), "b"]})).unwrap();
+    });
+    click(&mut h, "libraryFolderToggle:/pics");
+    h.settle(SETTLE);
+    let fulls = |h: &Headless| h.app.widgets.iter().map(|(id, _)| id.clone()).filter(|id| id.starts_with("fullName:")).collect::<Vec<_>>();
+    let rows: Vec<String> = h
+        .app
+        .widgets
+        .iter()
+        .filter_map(|(id, _)| id.strip_prefix("label:"))
+        .filter(|id| ["album:", "libfolder:/pics/Lake", "local:/none/1", "keyword:a"].iter().any(|list| id.starts_with(list)))
+        .map(str::to_string)
+        .collect();
+    let long: Vec<String> = rows
+        .into_iter()
+        .filter(|id| {
+            assert_eq!(h.request("ui.hoverWidget", json!({"id": format!("source:{id}")}), T)["ok"], true, "{id}");
+            h.settle(SETTLE);
+            has(&h, &format!("fullName:{id}"))
+        })
+        .collect();
+    assert_eq!(long.len(), 4, "a cut name in each list: {long:?}");
+    for keys in &long {
+        for pointer in long.iter().filter(|other| *other != keys) {
+            click(&mut h, &format!("source:{keys}"));
+            h.settle(SETTLE);
+            assert_eq!(h.request("ui.hoverWidget", json!({"id": format!("source:{pointer}")}), T)["ok"], true);
+            h.settle(SETTLE);
+            assert_eq!(fulls(&h), [format!("fullName:{pointer}")], "the pointer moved last");
+            for key in ["ArrowDown", "ArrowUp"] {
+                assert_eq!(h.request("ui.key", json!({"key": key}), T)["ok"], true);
+                h.settle(SETTLE);
+                assert!(!has(&h, &format!("fullName:{pointer}")), "{key} in {keys} leaves {pointer} short");
+            }
+            assert_eq!(fulls(&h), [format!("fullName:{keys}")], "the pointer on {pointer}");
+        }
+    }
+}
+
 /// More room shows more of the name.
 #[test]
 fn widening_the_sidebar_shows_more_of_a_long_name() {
