@@ -121,6 +121,9 @@ impl Net {
         let mut names: HashMap<&str, (usize, Vec<usize>)> = HashMap::new();
         names.insert(input_name.as_str(), (INPUT, input.to_vec()));
         let mut steps: Vec<Step> = Vec::new();
+        // floats the lowered steps own beyond the graph's constants (per-channel coefficients and expanded slopes): a graph
+        // of thousands of such nodes would multiply them, so past the tensor limit it keeps its interpreted form
+        let mut retained = 0usize;
         for (i, node) in g.nodes.iter().enumerate() {
             let Some(out_shape) = shapes.get(i) else { return shape_err("a node has no shape") };
             let Some(out_name) = node.outputs.first() else { return shape_err("a node has no output") };
@@ -148,6 +151,10 @@ impl Net {
                     let (s, b, m, v) =
                         (shape::floats(node, g, 1)?, shape::floats(node, g, 2)?, shape::floats(node, g, 3)?, shape::floats(node, g, 4)?);
                     let eps = shape::float(node, "epsilon", 1e-5);
+                    retained = retained.saturating_add(channels.saturating_mul(2));
+                    if retained > super::MAX_TENSOR {
+                        return Ok(None);
+                    }
                     let mut scale = Vec::with_capacity(channels);
                     let mut offset = Vec::with_capacity(channels);
                     for c in 0..channels {
@@ -173,6 +180,10 @@ impl Net {
                     let slope: Cow<[f32]> = if per_channel {
                         slope
                     } else if let [one] = slope.as_ref() {
+                        retained = retained.saturating_add(channels);
+                        if retained > super::MAX_TENSOR {
+                            return Ok(None);
+                        }
                         vec![*one; channels].into()
                     } else {
                         return Ok(None);
@@ -203,6 +214,10 @@ impl Net {
                     let trans_b = node.int("transB").unwrap_or(0) != 0;
                     if wdims.len() != 2 || weights.len() != k * n_out {
                         return shape_err("Gemm weights do not match");
+                    }
+                    retained = retained.saturating_add(*n_out);
+                    if retained > super::MAX_TENSOR {
+                        return Ok(None);
                     }
                     let mut bias = vec![0.0f32; *n_out];
                     if node.inputs.get(2).is_some_and(|s| !s.is_empty()) {

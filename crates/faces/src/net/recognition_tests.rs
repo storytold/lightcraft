@@ -335,3 +335,13 @@ fn constant_input_copies_count_towards_the_working_limit() {
     assert!(network(30).validate_input(&[1, 1, 2048, 2048]).is_err());
     assert!(network(29).validate_input(&[1, 1, 2048, 2048]).is_ok());
 }
+/// One PRelu slope shared by every channel lowers to the per-channel step with the slope repeated.
+#[test]
+fn a_single_prelu_slope_is_lowered_as_one_slope_per_channel() {
+    let net = Net::new(graph("PRelu", &["s"], vec![("s", weight(&[1], vec![0.3]))], vec![])).unwrap();
+    let lowered = net.program(&[1, 3, 2, 2]).unwrap().unwrap();
+    let [step] = lowered.steps.as_slice() else { panic!("one step") };
+    assert!(matches!(step.op, program::Op::ChannelPrelu { channels: 3, plane: 4 }));
+    let Some(program::Arg::Const { data, .. }) = step.args.get(1) else { panic!("a constant slope") };
+    assert_eq!(data.as_ref(), [0.3; 3]);
+}

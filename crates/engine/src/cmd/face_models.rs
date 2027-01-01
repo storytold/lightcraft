@@ -200,8 +200,7 @@ struct Inspection {
     suggestion: Suggestion,
 }
 
-/// Look at a model file. `known_sha` is its SHA-256 when something already checked it (a finished download), so a
-/// file of hundreds of megabytes is not read again just to be hashed.
+/// Inspect a model file. Reuse the download digest during inspection. Installation hashes the staged file again.
 fn inspect_file(path: &str, cmd: &str, known_sha: Option<&str>, extra: &[ModelManifest]) -> Result<Inspection> {
     let p = Path::new(path);
     let meta = std::fs::metadata(p).map_err(|e| bad(cmd, format!("cannot read `{path}`: {e}")))?;
@@ -307,8 +306,7 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Install the inspected model file `src`. A recognition model that passes its self-test becomes the one in use and
 /// recognition is switched on (`activate`, the default): installing a model is how someone says they want it.
-/// `verified` is for a download that was already checked against its recorded hash: it is moved into place instead
-/// of being copied and read again.
+/// A verified download can be moved instead of copied. Check the staged bytes against the recorded digest before installation.
 fn install_file(s: &mut Session, c: &str, src: &Path, ins: Inspection, acknowledged: bool, activate: bool, verified: bool) -> Result<Value> {
     let dir = models_dir(s, c)?;
     let m = match ins.suggestion {
@@ -327,7 +325,13 @@ fn install_file(s: &mut Session, c: &str, src: &Path, ins: Inspection, acknowled
     let (part, final_path) = (home.join("model.onnx.part"), home.join("model.onnx"));
     let moved = verified && std::fs::rename(src, &part).is_ok();
     let placed = if moved {
-        Ok(())
+        // the staged file was moved, not copied: its name is shared by every download, so what is there now is hashed
+        // here (not taken from the digest an earlier look recorded) before it can be installed under this model
+        match sha256_file(&part) {
+            Ok(h) if h == ins.sha256 => Ok(()),
+            Ok(_) => Err(EngineError::Other("the downloaded file is not the one that was checked (download it again)".into())),
+            Err(e) => Err(fail("could not check the downloaded file", e)),
+        }
     } else {
         std::fs::copy(src, &part).map_err(|e| fail("could not copy the model (is the disk full?)", e)).and_then(|_| match sha256_file(&part) {
             Ok(h) if h == ins.sha256 => Ok(()),
