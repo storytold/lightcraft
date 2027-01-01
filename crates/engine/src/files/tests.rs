@@ -848,12 +848,13 @@ fn the_header_probe_refuses_a_fifo_or_a_folder_without_waiting() {
     // (on a thread: a probe that waits for a writer fails the test instead of hanging it)
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(paths.map(|p| (probe_partial(&p).ok().flatten().is_some(), fs_header_probe()(&p))));
+        let _ = tx.send(paths.map(|p| (probe_partial(&p).ok().flatten().is_some(), fs_header_probe()(&p), read_video_metadata_file(&p))));
     });
     let results = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the probe waited for a writer");
-    for (described, probed) in results {
+    for (described, probed, clip) in results {
         assert!(!described, "not described from its headers");
         assert!(probed.is_err_and(|e| e.contains("not a regular file")), "refused");
+        assert!(clip.is_err_and(|e| e.contains("not a regular file")), "refused as a clip");
     }
     let _ = std::fs::remove_dir_all(dir);
 }

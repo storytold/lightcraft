@@ -272,7 +272,7 @@ pub(crate) fn read_video_metadata_from_with_fragments(
 /// A video's metadata boxes, read box by box under the memory gate as the import probe reads them:
 /// never the whole clip, however large it is.
 pub(crate) fn read_video_metadata_file(path: &str) -> Result<Vec<u8>, String> {
-    let mut file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
+    let mut file = crate::read_file::open_regular(path).map_err(|e| format!("{path}: {e}"))?;
     let len = file.metadata().map_err(|e| format!("{path}: {e}"))?.len();
     let weight = usize::try_from(len).unwrap_or(usize::MAX).min(MAX_VIDEO_METADATA);
     let _permit = crate::memory::work_gate().acquire_urgent(weight);
@@ -391,7 +391,7 @@ pub fn fs_hooks() -> (FileLoader, FileProbe) {
 pub(super) fn probe_file(path: &str) -> Result<ProbeInfo, String> {
     // one open, then everything from the open file: its size and modification time are not
     // round trips of their own (on a network share each of them is one)
-    let mut file = crate::read_file::open_for_read(path).map_err(|e| format!("{path}: {e}"))?;
+    let mut file = crate::read_file::open_regular(path).map_err(|e| format!("{path}: {e}"))?;
     let meta = file.metadata();
     // A video container is read box by box, never whole: a clip cut off before its moov (or
     // with a moov over the cap) is an error, not a multi-gigabyte read. A file merely named

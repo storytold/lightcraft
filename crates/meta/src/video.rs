@@ -1122,13 +1122,13 @@ mod tests {
             r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description"#,
             r#" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:exif="http://ns.adobe.com/exif/1.0/" "#
         ));
-        // Longer keys than the whole budget, repeated under one name.
-        for _ in 0..400 {
-            packet.push_str(&format!("dc:{long}=\"x\" "));
+        // Longer keys than the whole budget.
+        for i in 0..400 {
+            packet.push_str(&format!("dc:{long}{i}=\"x\" "));
         }
-        // Then short ones until the remainder cannot pay for another four-byte key.
-        for _ in 0..1100 {
-            packet.push_str("dc:z=\"x\" ");
+        // Then short ones until the remainder cannot pay for a GPS key.
+        for i in 0..1100 {
+            packet.push_str(&format!("dc:z{i}=\"x\" "));
         }
         packet.push_str(r#"exif:GPSLatitude="37,46.494N" exif:GPSLongitude="122,15.120W"/></rdf:RDF>"#);
 

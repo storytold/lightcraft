@@ -176,11 +176,11 @@ fn original_video_location_removal_refuses_a_packet_past_the_property_budget() {
         r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description"#,
         r#" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:exif="http://ns.adobe.com/exif/1.0/" "#
     ));
-    for _ in 0..400 {
-        packet.push_str(&format!("dc:{long}=\"x\" "));
+    for i in 0..400 {
+        packet.push_str(&format!("dc:{long}{i}=\"x\" "));
     }
-    for _ in 0..1100 {
-        packet.push_str("dc:z=\"x\" ");
+    for i in 0..1100 {
+        packet.push_str(&format!("dc:z{i}=\"x\" "));
     }
     packet.push_str(r#"exif:GPSLatitude="37,46.494N" exif:GPSLongitude="122,15.120W"/></rdf:RDF>"#);
     assert!(lightcraft_meta::parse_xmp(&packet).unwrap().metadata.gps.is_none(), "the fixture hides its coordinates");

@@ -49,7 +49,7 @@ impl VideoOriginal {
         if lightcraft_catalog::safe_file::same_file(path, destination) {
             return Err(io::Error::other("won't overwrite the original"));
         }
-        let mut file = File::open(path)?;
+        let mut file = crate::read_file::open_regular(path)?;
         let before = file.metadata()?;
         if remove_location {
             Self::verify_location(&mut file, before.len(), source)?;

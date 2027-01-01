@@ -555,7 +555,7 @@ pub(super) fn render_weight(full_px: usize, long: usize, level: crate::media::So
 /// allocation. Byte-returning exports check platform capacity and known physical RAM.
 fn read_video_original(path: &str) -> Result<Vec<u8>, String> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
+    let mut file = crate::read_file::open_regular(path).map_err(|e| format!("{path}: {e}"))?;
     let before = file.metadata().map_err(|e| format!("{path}: {e}"))?;
     let size = before.len();
     crate::files::check_buffered_original_size(size).map_err(|e| format!("{path}: {e}"))?;
