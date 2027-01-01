@@ -522,7 +522,9 @@ fn apply_with_copies(s: &mut Session, results: Vec<Probed>, copies: &Copies) -> 
             // A negative is evidence too, but never a reason to recompute an
             // ordinary working profile. Don't certify changed files or previews.
             // Any other read takes the ordinary path, which records no merge flag for them.
-            if (item.verify_panorama || merged) && !certifies(p, &info, fresh) {
+            // A database replacement does even for a merged file, or it would stay queued.
+            let checks_panorama = item.verify_panorama || (merged && !item.replacement);
+            if checks_panorama && !certifies(p, &info, fresh) {
                 family_complete &= !in_scope;
                 // An ordinary lookup of a replaced file still counts as read, or every open reads it again.
                 if !item.verify_panorama && in_scope && fresh && !info.sparse_header && !same_file(p, &info) {
@@ -534,7 +536,7 @@ fn apply_with_copies(s: &mut Session, results: Vec<Probed>, copies: &Copies) -> 
                 continue;
             }
             let from_database = database_profile(p);
-            if item.verify_panorama || (merged && !item.replacement) {
+            if checks_panorama {
                 if id == item.id {
                     verify_root = true;
                 } else if in_scope {

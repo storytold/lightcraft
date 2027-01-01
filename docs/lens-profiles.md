@@ -71,8 +71,9 @@ The same sweep checks once whether a DNG with a database profile is a merged pan
 takes the file's own correction if it has one; its develop settings stay. A single frame keeps its profile. A
 successful result is remembered, whatever the database version, so later opens don't read the file for it again.
 A check that cannot read the original whole, or finds that it is no longer the file the catalog records, keeps the
-profile and is tried again at a later open. If the lookup of a missing or partial profile is what finds the DNG
-changed, LightCraft remembers that and leaves the merge check to **Reload from Disk** or relinking.
+profile and is tried again at a later open. If the lookup of a missing or partial profile, or a database
+replacement, is what finds the DNG changed, LightCraft remembers that and leaves the merge check to **Reload from
+Disk** or relinking.
 
 Strong shading that these library-wide checks find is not saved while the library's format upgrade is deferred; it is
 tried again after the upgrade.

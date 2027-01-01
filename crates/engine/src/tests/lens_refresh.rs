@@ -214,6 +214,31 @@ fn an_ordinary_lookup_of_a_changed_dng_is_remembered_without_a_merge_flag() {
 }
 
 #[test]
+fn a_replacement_of_a_changed_merged_dng_settles_without_a_merge_flag() {
+    use crate::cmd::lens_refresh::{NoProfile, Plan, no_profile_reason};
+    use crate::media::ProbeInfo;
+
+    let db = lightcraft_lensdb::LensDb::parse(DB).unwrap();
+    let id = PhotoId(1);
+    // The desktop's queued sweep, and `all: true` by id.
+    for ids in [None, Some(&[id][..])] {
+        let mut s = Session::new();
+        let mut p = with_lens(raw(1, "50mm F1.8", false), Some(lens(-0.01)), true);
+        p.format = "DNG".into();
+        p.content_hash = Some("aaaa".into());
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        let mut plan = Plan::new(&mut s, &db, ids, true).unwrap();
+        let item = plan.next_batch().pop().unwrap();
+        assert!(item.replacement);
+        let changed = ProbeInfo { content_hash: Some("bbbb".into()), panorama: Some(true), ..Default::default() };
+        plan.apply(&mut s, vec![(item, Ok(changed))]).unwrap();
+        assert_eq!(lens_of(&s, id), None);
+        assert!(Plan::new(&mut s, &db, None, false).unwrap().is_empty(), "the next open doesn't read the file again");
+        assert_ne!(no_profile_reason(s.catalog.photo(id).unwrap()), Some(NoProfile::MergedPanorama));
+    }
+}
+
+#[test]
 fn a_late_metadata_update_drops_the_miss_but_keeps_the_verified_panorama() {
     use crate::cmd::convert::superseded_read_ops;
     use crate::media::ProbeInfo;
