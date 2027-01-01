@@ -26,7 +26,7 @@
 //! can't make is held and retried, counts as unsaved ([`Session::unsaved`]) and makes a snapshot
 //! due. When that write fails the command returns
 //! [`EngineError::NotSaved`] (`photo.editExternal`, whose copies the caller must learn of, answers with
-//! them and the error as `notSaved` instead, as does a command that erased files for good): its
+//! them and the error as `notSaved` instead, as does a Trash command reporting erased or lost files): its
 //! change stays applied in memory and queued, and every later save
 //! retries the queue ([`Session::unsaved`] reports it meanwhile), so nothing is lost once the
 //! disk is writable again. The log is compacted into a snapshot when it

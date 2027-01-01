@@ -521,6 +521,7 @@ impl LightcraftApp {
         self.ui.scope_region = self.ui.scope_region.for_session(&self.session);
         self.end_stale_mask_preview();
         self.end_stale_mask_curve_drag();
+        self.cancel_stale_spot_stroke();
         // after each command, not at the next frame: the next command of the same frame (a script) must not find
         // a way back left over from a loupe since left
         self.forget_person_from_outside_loupe();
@@ -1619,6 +1620,13 @@ impl LightcraftApp {
             }
             self.expire_full_sources(ctx);
             panels::edit::wheel_pointer_frame_end(self, ctx);
+            // The loupe may have been hidden or skipped when the primary button was released.
+            self.cancel_stale_spot_stroke();
+            if matches!(self.gesture, Some(panels::detail::Gesture::Spot { .. }))
+                && ctx.input(|i| !i.pointer.primary_down() || i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))))
+            {
+                self.cancel_spot_stroke();
+            }
         }
         panels::right::forget_stale_enter_keywords(self, ctx);
         ctx.output(|o| {
