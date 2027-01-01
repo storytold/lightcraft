@@ -67,9 +67,11 @@ pub struct ImportTask {
     /// The first reason of a refused batch that had no photo to add or restore (it only confirmed duplicates, say), so
     /// that nothing counts it.
     refusal_alone: Option<String>,
-    /// The first error after the library had taken a batch (its changes not on disk yet, say). The batch need not have
+    /// The first failed save after the library had taken a batch (its changes not on disk yet). The batch need not have
     /// added a photo: it may only have confirmed duplicates.
     after_adding: Option<String>,
+    /// The first other error after the library had taken a batch (the destination album deleted during the import, say).
+    step_failed: Option<String>,
     /// Automatic copies the destination could not take (files still unfinished after their commit).
     /// A non-photo in the watched folder fails its probe but is skipped on purpose, so it is not counted.
     placement_failed: usize,
@@ -718,7 +720,15 @@ fn commit_batch(app: &mut LightcraftApp, task: &mut ImportTask, prepared: lightc
         (Err(e), Some(v)) if !task.auto => {
             log::warn!("import: after adding the photos: {e}");
             note_report(app, task, &v);
-            task.after_adding.get_or_insert_with(|| e.to_string());
+            if matches!(e, lightcraft_engine::EngineError::NotSaved(_)) {
+                task.after_adding.get_or_insert_with(|| e.to_string());
+            } else {
+                task.step_failed.get_or_insert_with(|| e.to_string());
+                // (a command that failed already doesn't return its save's error too)
+                if let Some((_, why)) = app.session.unsaved_catalog() {
+                    task.after_adding.get_or_insert_with(|| why.to_string());
+                }
+            }
         }
         (Err(e), _) => {
             log::warn!("import: {e}");
@@ -1106,6 +1116,7 @@ fn finish(app: &mut LightcraftApp, ctx: &egui::Context, task: ImportTask) {
         && task.failed == 0
         && task.refusal.is_none()
         && task.after_adding.is_none()
+        && task.step_failed.is_none()
         && !task.cleanup_warning
         && task.warnings.is_empty()
         && !task.cancelled
@@ -1125,9 +1136,9 @@ fn finish(app: &mut LightcraftApp, ctx: &egui::Context, task: ImportTask) {
 }
 
 /// What an import has to warn about, one paragraph each: photos the library failed to add or to save (or a change it
-/// refused with no photo in it), XMP settings that were not carried over, raws that were not copied as DNG, and scans
-/// that were converted without a measurement. Empty when there is nothing. A browse adds nothing to the library, so it
-/// doesn't speak of adding.
+/// refused with no photo in it), another step that failed after adding, XMP settings that were not carried over, raws
+/// that were not copied as DNG, and scans that were converted without a measurement. Empty when there is nothing. A
+/// browse adds nothing to the library, so it doesn't speak of adding.
 fn import_notes(task: &ImportTask) -> String {
     let count = task.refused + task.refused_restores.len();
     let refused = task.refusal.as_ref().filter(|_| count > 0).map(|why| {
@@ -1151,11 +1162,19 @@ fn import_notes(task: &ImportTask) -> String {
             crate::i18n::tr_format!("A library change made during the import could not be saved: {why}", why = why)
         }
     });
+    let step = task.step_failed.as_ref().map(|why| {
+        if task.browse {
+            crate::i18n::tr_format!("A step after reading the folder failed: {why}", why = why)
+        } else {
+            crate::i18n::tr_format!("A step of the import failed: {why}", why = why)
+        }
+    });
     let warnings = (!task.warnings.is_empty()).then(|| xmp_warnings_text(&task.warnings));
     refused
         .into_iter()
         .chain(alone)
         .chain(after)
+        .chain(step)
         .chain(warnings)
         .chain(not_converted_text(&task.not_converted))
         .chain(not_measured_text(&task.not_measured))
@@ -1569,6 +1588,93 @@ mod kept_profile_tests {
         assert!(!toast.contains("were added"), "{toast}");
     }
 
+    /// A library folder that takes no more changes while the flag is set.
+    struct Full(lightcraft_catalog::MemStore, std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+    impl Full {
+        fn check(&self) -> std::io::Result<()> {
+            if self.1.load(Ordering::Relaxed) { Err(std::io::Error::other("disk full")) } else { Ok(()) }
+        }
+    }
+
+    impl lightcraft_catalog::Store for Full {
+        fn read(&mut self, name: &str) -> std::io::Result<Option<Vec<u8>>> {
+            self.0.read(name)
+        }
+        fn write_atomic(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+            self.check()?;
+            self.0.write_atomic(name, data)
+        }
+        fn append(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+            self.check()?;
+            self.0.append(name, data)
+        }
+        fn truncate(&mut self, name: &str, len: u64) -> std::io::Result<()> {
+            self.0.truncate(name, len)
+        }
+        fn describe(&self) -> String {
+            "full".into()
+        }
+    }
+
+    /// The destination album is deleted between two batches: the photos of the second are added and that they can't join
+    /// the album is a failed step, not a failed save. A save that fails as well is still said.
+    #[test]
+    fn an_album_deleted_between_batches_is_not_reported_as_a_failed_save() {
+        for full in [false, true] {
+            let dir = std::env::temp_dir().join(format!("lc-ui-import-album-gone-{full}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let count = lightcraft_engine::import::batch_size() + 1;
+            for n in 0..count {
+                let data = (0..40 * 30).map(|i| [(i % 40 * 6) as u8, 90, n as u8, 255]).collect();
+                let img = lightcraft_raster::Rgba8 { width: 40, height: 30, data };
+                let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default());
+                std::fs::write(dir.join(format!("photo{n:02}.png")), png.unwrap()).unwrap();
+            }
+            let failing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut session = lightcraft_engine::Session::new();
+            let stores = lightcraft_engine::library::LibraryStores {
+                dir: dir.join("library"),
+                catalog: Box::new(Full(lightcraft_catalog::MemStore::new(), failing.clone())),
+                files: Box::new(lightcraft_catalog::MemStore::new()),
+                on_disk: false,
+            };
+            session.open_library_in(stores, false).unwrap();
+            let mut app = LightcraftApp::new(session.with_fs(), crate::Services { png: None, ..Default::default() });
+            let ctx = egui::Context::default();
+            let params = json!({"mode": "add", "paths": [dir.to_string_lossy()], "albumName": "Holiday"});
+            let request = lightcraft_engine::cmd::library::import_params(&app.session, &params).unwrap();
+            let job = lightcraft_engine::import::ImportJob::new(&mut app.session, request.opts).unwrap();
+            let mut run = ImportRun::start(job, request.paths, request.album, request.album_name, &ctx).unwrap();
+            let mut batches = Vec::new();
+            let started = std::time::Instant::now();
+            while let Some(ready) = run.next_batches() {
+                batches.extend(ready);
+                assert!(started.elapsed() < std::time::Duration::from_secs(60), "the files are readied");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert_eq!(batches.len(), 2);
+            let mut task = ImportTask::new(Vec::new(), json!({"mode": "add"}), 0, false);
+            task.run = Some(run);
+            let mut batches = batches.into_iter();
+            commit_batch(&mut app, &mut task, batches.next().unwrap());
+            let album = app.session.catalog.albums().next().expect("made with the first photos").id;
+            app.session.execute("album.delete", &json!({"id": album.0})).unwrap();
+            failing.store(full, Ordering::Relaxed);
+            for batch in batches {
+                commit_batch(&mut app, &mut task, batch);
+            }
+            finish(&mut app, &ctx, task);
+            let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+            assert!(toast.contains(&format!("Imported {count} photos")), "{toast}");
+            assert!(toast.contains("A step of the import failed:") && toast.contains("no such album"), "{toast}");
+            assert_eq!(toast.contains("could not be saved") && toast.contains("disk full"), full, "{toast}");
+            assert_eq!(toast.contains("could not be saved"), full, "{toast}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     /// Browsing a folder whose sidecars name a profile made for another camera says how many photos kept their own,
     /// with warnings or without, and never as photos imported (issue #5773). Before, only an Auto Import said it, so a
     /// browse with nothing else to warn about said nothing at all.
@@ -1606,6 +1712,10 @@ mod kept_profile_tests {
         // nothing to say: no toast
         (browse.refused, browse.refusal, browse.after_adding) = (0, None, None);
         assert_eq!(toast_of(&mut app, &browse), "");
+        // another step that failed isn't called a failed save
+        browse.step_failed = Some("no such album".into());
+        let toast = toast_of(&mut app, &browse);
+        assert!(toast.contains("A step after reading the folder failed: no such album") && !toast.contains("saved"), "{toast}");
     }
 
     /// A browse with warnings and photos it could not read says both: the count first, then the rest. Before, the

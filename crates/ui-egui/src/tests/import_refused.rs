@@ -581,6 +581,7 @@ fn an_import_that_cannot_be_saved_yet_keeps_its_photos_in_one_album() {
     let toast = import(&mut h);
     assert!(toast.contains(&format!("Imported {count} photos")) && toast.contains("disk full"), "{toast}");
     assert!(!toast.contains("not readable") && !toast.contains("to the library failed"), "{toast}");
+    assert!(toast.contains("could not be saved") && !toast.contains("A step of the import failed"), "{toast}");
     let catalog = &h.app.session.catalog;
     assert_eq!(catalog.len(), usize::from(count));
     let albums: Vec<usize> = catalog.albums().map(|a| a.photos.len()).collect();
