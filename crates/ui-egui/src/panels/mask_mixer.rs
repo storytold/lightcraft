@@ -55,7 +55,7 @@ pub(crate) fn frame_begin(app: &mut LightcraftApp, ctx: &Context) {
     let key = active_key();
     let (active, target) = ctx.data(|data| (data.get_temp::<SdkSliderDrag>(key), data.get_temp::<Target>(key.with("target"))));
     let Some(active) = active else { return };
-    if !target.is_some_and(|target| target.selected(app))
+    if !target.is_some_and(|target| target.selected(app) && target.mixer(app).is_some())
         || !active.is_live(app)
         || app.ui.right != RightPanel::Masking
         || !app.ui.mask_group_open(GROUP)
@@ -124,9 +124,10 @@ fn edits_photo(app: &LightcraftApp, id: &str, params: &Value, photo: PhotoId) ->
         | "photo.flipHorizontal"
         | "photo.flipVertical"
         | "photo.readMetadataFromFile" => targets_photo(),
-        // Explicit negative-conversion plans check for an open drag on their targets themselves.
+        // Film-frame cropping and explicit negative-conversion plans check for an open drag themselves.
         "develop.negative" => params.get("photos").is_none_or(Value::is_null) && active,
-        "develop.negativeRoll"
+        "crop.toFilmFrame"
+        | "develop.negativeRoll"
         | "develop.matchExposure"
         | "develop.sync"
         | "develop.autoSync"
@@ -155,7 +156,6 @@ fn edits_photo(app: &LightcraftApp, id: &str, params: &Value, photo: PhotoId) ->
         | "crop.aspect"
         | "crop.rotateAspect"
         | "crop.reset"
-        | "crop.toFilmFrame"
         | "curve.reset"
         | "curve.applyPreset"
         | "pointColor.pick"

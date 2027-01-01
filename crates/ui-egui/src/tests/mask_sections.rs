@@ -308,6 +308,97 @@ fn targeted_writes_and_nudges_survive_an_open_mask_mixer_drag() {
 }
 
 #[test]
+fn switching_masks_preserves_independent_batch_edits_and_exposure_nudges() {
+    let mut h = mask_panel();
+    let first = mask(&h).id;
+    exec(&mut h, "mask.add", json!({"kind": "radial"}));
+    let second = mask(&h).id;
+    let photo = h.app.session.active().unwrap();
+    let other = h.app.session.catalog.photos().find(|p| p.id != photo).unwrap().id;
+    click(&mut h, "section:maskMixer");
+    let before = h.app.session.develop_of(photo).unwrap();
+    let undo = h.app.session.undo.len();
+    let other_exposure = h.app.session.develop_of(other).unwrap().light.exposure;
+    for (command, target, params) in [
+        ("develop.set", photo, json!({"ids": [photo.0], "control": "light.exposure", "value": before.light.exposure + 1.0})),
+        ("develop.adjust", photo, json!({"control": "light.exposure", "delta": 1})),
+        ("develop.set", other, json!({"ids": [other.0], "control": "light.exposure", "value": other_exposure + 1.0})),
+    ] {
+        let original = h.app.session.develop_of(target).unwrap();
+        let end = drag_saturation(&mut h);
+        let serial = h.app.session.interaction_serial();
+        assert!(serial.is_some() && !mask(&h).mixer.is_neutral());
+        exec(&mut h, command, params);
+        assert_eq!(h.app.session.interaction_serial(), serial.filter(|_| target == other));
+        exec(&mut h, "mask.select", json!({"id": first}));
+        pointer(&mut h, end, false);
+        assert!(h.app.session.interaction.is_none());
+        assert_eq!(h.app.session.develop_of(photo).unwrap().masks, before.masks);
+        assert!(h.app.session.develop_of(target).unwrap().light.exposure > original.light.exposure);
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+        exec(&mut h, "edit.undo", json!({}));
+        assert_eq!(h.app.session.develop_of(target).unwrap(), original);
+        exec(&mut h, "mask.select", json!({"id": second}));
+    }
+}
+
+#[test]
+fn reset_edits_during_a_mixer_drag_leaves_the_next_edit_independent() {
+    for via_app in [true, false] {
+        let mut h = mask_panel();
+        click(&mut h, "section:maskMixer");
+        let photo = h.app.session.active().unwrap();
+        let before = h.app.session.develop_of(photo).unwrap();
+        let undo = h.app.session.undo.len();
+        let end = drag_saturation(&mut h);
+        assert!(!mask(&h).mixer.is_neutral());
+        if via_app {
+            exec(&mut h, "develop.reset", json!({"ids": [photo.0]}));
+        } else {
+            // Simulate a reset applied before the frame sees that the selected mask is gone.
+            h.app.session.execute("develop.reset", &json!({"ids": [photo.0]})).unwrap();
+            assert!(h.app.session.interaction.is_some());
+            assert!(h.app.session.active_mask.is_some());
+            h.step();
+        }
+        assert!(h.app.session.interaction.is_none());
+        pointer(&mut h, end, false);
+        let reset = h.app.session.develop_of(photo).unwrap();
+        assert!(reset.masks.is_empty());
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+        exec(&mut h, "develop.adjust", json!({"control": "light.exposure", "delta": 1}));
+        assert!(h.app.session.develop_of(photo).unwrap().light.exposure > reset.light.exposure);
+        assert_eq!(h.app.session.undo.len(), undo + 2);
+        exec(&mut h, "edit.undo", json!({}));
+        assert_eq!(h.app.session.develop_of(photo).unwrap(), reset);
+        if via_app {
+            exec(&mut h, "edit.undo", json!({}));
+            assert_eq!(h.app.session.develop_of(photo).unwrap(), before);
+        }
+    }
+}
+
+#[test]
+fn crop_to_film_frame_refuses_while_the_mixer_drag_is_live() {
+    let mut h = mask_panel();
+    click(&mut h, "section:maskMixer");
+    let undo = h.app.session.undo.len();
+    let end = drag_saturation(&mut h);
+    let serial = h.app.session.interaction_serial();
+    let preview = mask(&h).mixer;
+    assert!(serial.is_some() && !preview.is_neutral());
+    let error = h.app.run("crop.toFilmFrame", json!({})).unwrap_err();
+    assert!(error.contains("slider drag in progress"), "{error}");
+    assert_eq!(h.app.session.interaction_serial(), serial);
+    assert_eq!(mask(&h).mixer, preview);
+    assert_eq!(h.app.session.undo.len(), undo);
+    pointer(&mut h, end, false);
+    assert!(h.app.session.interaction.is_none());
+    assert_eq!(mask(&h).mixer, preview);
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+}
+
+#[test]
 fn automation_develop_merge_survives_switching_masks_during_a_mixer_drag() {
     let mut h = mask_panel();
     let other = mask(&h).id;

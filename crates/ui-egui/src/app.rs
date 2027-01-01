@@ -1448,7 +1448,7 @@ impl LightcraftApp {
         let polled = self.session.segment_poll();
         self.apply_ai_mask_results(ctx, now, polled);
         let seg = &self.session.segmenter;
-        if seg.busy() || seg.pending_clicks().is_some() {
+        if seg.busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
         let download = seg.download_status();
