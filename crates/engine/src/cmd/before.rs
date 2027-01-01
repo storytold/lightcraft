@@ -9,7 +9,7 @@ use lightcraft_catalog::Photo;
 use lightcraft_develop::DevelopSettings;
 use serde_json::{Value, json};
 
-use super::{CommandSpec, bad, cmd, has_active};
+use super::{CommandSpec, bad, cmd, has_active, index_req};
 use crate::{Result, Session};
 
 impl Session {
@@ -42,8 +42,18 @@ fn set_before(s: &mut Session, p: &Value) -> Result<Value> {
             Some(photo.history.get(i).ok_or_else(|| bad(C, format!("no history step {i}")))?.settings.clone())
         }
         "version" => {
-            let name = p.get("name").and_then(Value::as_str).ok_or_else(|| bad(C, "version needs `name`"))?;
-            Some(photo.versions.iter().find(|v| v.name == name).ok_or_else(|| bad(C, format!("no version `{name}`")))?.settings.clone())
+            // (several versions can have one name: `index`, as the other version commands take it, says which)
+            let version = match p.get("index").filter(|i| !i.is_null()) {
+                Some(_) => {
+                    let i = index_req(p, "index", C)?;
+                    photo.versions.get(i).ok_or_else(|| bad(C, format!("no version {i}")))?
+                }
+                None => {
+                    let name = p.get("name").and_then(Value::as_str).ok_or_else(|| bad(C, "version needs `index` or `name`"))?;
+                    photo.versions.iter().find(|v| v.name == name).ok_or_else(|| bad(C, format!("no version `{name}`")))?
+                }
+            };
+            Some(version.settings.clone())
         }
         other => return Err(bad(C, format!("unknown source `{other}` (import, current, history, version)"))),
     };
@@ -55,13 +65,14 @@ fn set_before(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Copy the before settings to the photo (an edit, undoable); `swap` also makes the old
-/// current settings the new before.
+/// current settings the new before. The photo gets what the before side shows, so it keeps
+/// its current crop and orientation.
 fn before_to_after(s: &mut Session, swap: bool) -> Result<Value> {
     let c = if swap { "beforeAfter.swap" } else { "beforeAfter.copyBeforeToAfter" };
     let id = active(s, c)?;
     let photo = s.catalog.photo(id).ok_or_else(|| bad(c, "no photo"))?;
     let after = photo.develop.clone();
-    let before = s.before.get(&id).map(|b| (**b).clone()).unwrap_or_else(|| photo.import_defaults());
+    let before = s.before_settings(photo);
     // (the before side shows its own white balance, Auto numbers included: they are restored as they are)
     s.set_develop_keeping_wb(id, before, if swap { "Swap Before and After" } else { "Copy Before to After" })?;
     if swap {
@@ -77,7 +88,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Before",
             [],
             None,
-            "{source: import|current|history|version, index? (history step), name? (version)} — what the before side shows (this session)",
+            "{source: import|current|history|version, index? (history step, or version), name? (version: the first one called so)} — what the before side shows (this session)",
             has_active,
             set_before
         ),

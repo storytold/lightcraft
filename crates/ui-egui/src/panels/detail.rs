@@ -11,7 +11,7 @@ use serde_json::json;
 
 use crate::LightcraftApp;
 use crate::render::Slot;
-use crate::state::{BeforeAfter, RightPanel, ToolOverlay, Zoom};
+use crate::state::{BeforeAfter, ClippingEnd, RightPanel, ToolOverlay, Zoom};
 use crate::theme::Tokens;
 use crate::widgets::{register, register_geometry};
 
@@ -26,9 +26,11 @@ mod info;
 mod lens_blur;
 mod look_ahead;
 mod masks;
+mod pins;
 mod point_pick;
-pub(crate) use masks::{gradient_press, gradient_tool, gradient_wait_release};
+pub(crate) use masks::{forget_color_area_press, gradient_press, gradient_tool, gradient_wait_release};
 mod retouch;
+mod wb_loupe;
 mod window;
 
 pub(crate) use brush::settle_wheel_edit;
@@ -61,13 +63,15 @@ use info::{
 };
 pub(crate) use info::{RENDERING_AFTER_SECS, SLOW_RENDERING_AFTER_SECS, draw_focus_point, failed_pill, loupe_pill, rendering_overdue_for};
 use lens_blur::{lens_blur_brush_overlay, lens_blur_shape_overlay};
-use look_ahead::BEHIND;
 pub use look_ahead::LookAhead;
-pub(crate) use look_ahead::{Prepare, look_ahead, thumbs_around};
+pub(crate) use look_ahead::{Prepare, thumbs_around};
+#[cfg(test)]
+pub(crate) use look_ahead::{look_ahead, update as update_look_ahead};
 use masks::{RegionContext, RegionEdit, color_range_pick, mask_overlay, region_overlay};
 pub(crate) use retouch::spot_brush;
 use retouch::{eye_overlay, remove_overlay};
-use window::{WindowCtx, WindowRequest, WindowView, draw_window, request_window};
+pub(crate) use wb_loupe::State as WbLoupeState;
+use window::{WindowCtx, WindowRequest, WindowView, draw_window, frame_size, request_window};
 pub(crate) use window::{WindowScope, overlay_supports_window};
 
 /// An in-progress on-canvas gesture.
@@ -91,10 +95,14 @@ pub enum Gesture {
     Spot {
         points: Vec<Point>,
     },
-    /// Remove tool: dragging spot `spot`'s target (or its source).
+    /// Remove tool: dragging spot `spot`'s target (or its source), from normalized pointer position `last`.
     SpotMove {
         spot: usize,
         source: bool,
+        last: Point,
+        /// `None` once something else (an undo, a script) ended the drag's undo step or changed its spot: the rest
+        /// of the drag moves nothing.
+        held: Option<retouch::HeldSpot>,
     },
     CropHandle {
         handle: u8,
@@ -163,6 +171,13 @@ pub enum Gesture {
     },
     /// Red Eye: an ellipse being dragged from corner `a` (normalized).
     Eye {
+        a: Point,
+    },
+    /// Colour Range eyedropper: a rectangle being dragged from corner `a` (normalized) over `photo`,
+    /// for the selected mask `mask`.
+    ColorArea {
+        photo: PhotoId,
+        mask: Option<u32>,
         a: Point,
     },
     /// Targeted adjustment drag from `at` (normalized); `acc` = vertical travel not yet applied.
@@ -246,7 +261,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let overlay = view_overlay(app, &d);
     // a drag drafts at full size where the GPU draws the view (by the GPU's own rule, `handles`;
     // `ready` first: `available` would wait for a device still being created)
-    let gpu = interacting && gpu_draws_view(app, overlay);
+    let mask_limit = lightcraft_pipeline::masks::cap_for(photo.width as usize, photo.height as usize);
+    let gpu = interacting && gpu_draws_view(app, overlay, &d, mask_limit);
     let shown = app.renderer.textures.get(&Slot::Main).filter(|t| t.photo == id && t.quick.is_none()).map(|t| (t.key, t.ms));
     let drag = app.session.interaction.as_ref().map(|i| (i.photo, i.label.as_str()));
     let now = ui.input(|i| i.time);
@@ -299,18 +315,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // hovering a preset or profile: the photo with that look, shown instead of the loupe render
     // once it is ready (nothing is committed)
     let hover_key = request_hover(app, &ask, [sw, sh]);
-    // A screenshot can paint a hidden desktop viewport without needing its neighbours.
-    let prepare_neighbours = !interacting && !app.defer_previews(ui.ctx());
-    if prepare_neighbours {
-        prefetch_neighbours(app, id, main_area, ppp, texture_side, !crop_tool);
-    }
     // until the loupe has this photo: show its cached render / embedded preview / a thumbnail
     request_stand_in(app, id, want, !crop_tool);
-    if prepare_neighbours {
-        // (what Settings ▸ Performance lets this mode prepare ahead)
-        let prepare = prepare_ahead(app);
-        look_ahead(app, id, want.max(8), !crop_tool, prepare);
-    }
     let show_before = app.ui.before_after == BeforeAfter::Original || ui.input(|i| i.key_down(egui::Key::Backslash));
     // (the Before render waits for a settled photo like the loupe's own)
     if !settling && (split || show_before || split_view) {
@@ -322,6 +328,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let windowable_view = windows && hover_key.is_none() && crate::region::same_aspect(display_aspect, aspect);
     let holding = navigating || app.size_hold.holding(now);
     let window_edge = if holding { plan.window_edge } else { retry_edge };
+    if windows && hover_key.is_some() && crate::region::same_aspect(display_aspect, aspect) {
+        keep_window_source_while_hovering(app, id, window_edge.map(|edge| frame_size(edge, aspect)), !crop_tool);
+    }
     let window_ctx = WindowCtx {
         scope: window_scope,
         overlay,
@@ -345,9 +354,18 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     }
     let single = hover_key.is_none() && !split && !show_before && !split_view && !interacting;
     let camera_full = request_camera_full(app, &photo, single && !windows.is_empty(), native_long.min(texture_side), !crop_tool, overlay);
+    if let Some(ready) = plan_neighbours(app, ui.ctx(), &ask, &photo, want.max(8), settling) {
+        prefetch_neighbours(app, main_area, ppp, texture_side, !crop_tool, ready);
+    }
     let p = ui.painter_at(canvas);
     let turn = transformed.then_some((crop_pan, crop_angle));
-    let draw = |slot: Slot, r: Rect, clip: Rect| draw_slot(app, &p, id, ppp, &SlotDraw { slot, r, clip, turn });
+    // where each texture was painted, for the right-click menu's hit test (issue #4102)
+    let painted_at = std::cell::RefCell::new(Vec::new());
+    let draw = |slot: Slot, r: Rect, clip: Rect| {
+        let (what, rect, outline) = draw_slot(app, &p, id, ppp, &SlotDraw { slot, r, clip, turn });
+        painted_at.borrow_mut().extend(outline);
+        (what, rect)
+    };
     // soft proofing: a paper-white surround and the proof's name, as Lightroom shows it
     if app.ui.soft_proof && !fullscreen {
         proof_surround(app, &p, canvas);
@@ -369,14 +387,14 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         let (before_shown, _) = draw(Slot::Before, br, areas[0]);
         none_message(app, ui, &p, areas[0], id, Slot::Before, before_shown);
         (shown, painted) = draw(Slot::Main, img_rect, main_area);
-        split_labels(&p, &t, [(br, areas[0]), (img_rect, main_area)]);
+        split_labels(&p, &canvas_text(app, &t), [(br, areas[0]), (img_rect, main_area)]);
     } else if show_before {
         (shown, painted) = draw(Slot::Before, img_rect, canvas);
         // an edited photo has no stand-in for Before (#2248): say why the view is empty
         none_message(app, ui, &p, canvas, id, Slot::Before, shown);
         // on the photo itself, so it gets the hover label's dark pill to stay readable over light
         // pictures; painted after the window renders below, which would cover it zoomed in
-        let g = p.layout_no_wrap(crate::i18n::tr("Before").to_string(), Tokens::role_ctx(p.ctx(), TypeRole::Label), Color32::WHITE);
+        let g = p.layout_no_wrap(crate::i18n::tr("Before").to_string(), Tokens::role_ctx(p.ctx(), TypeRole::Label), t.photo_mark);
         before_badge = Some((label_badge_rect(img_rect, canvas, g.size(), badge_top_inset), g));
     } else if let Some((_key, label)) = &hover_key
         && let Some(tex) = app.renderer.textures.get(&Slot::Hover).filter(|t| t.photo == id)
@@ -384,7 +402,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         // the hovered look is the edits with it, so a wipe keeps it on the After side too (#2248), with its label
         let after_side = wipe.after_clip(app.ui.before_after);
         (_, painted) = draw(Slot::Hover, img_rect, after_side);
-        let g = p.layout_no_wrap(label.to_string(), Tokens::role_ctx(p.ctx(), TypeRole::Label), Color32::WHITE);
+        let g = p.layout_no_wrap(label.to_string(), Tokens::role_ctx(p.ctx(), TypeRole::Label), t.photo_mark);
         let bg = label_badge_rect(fit_texture_rect(img_rect, tex.size), after_side, g.size(), badge_top_inset);
         paint_badge(&p, bg, g);
         shown = "hover";
@@ -399,11 +417,15 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let empty_wait = end_empty_wait(ui.ctx(), id, none_up, now);
     // a wipe shows the Before whole-frame render on its side of the line…
     let line = crate::region::wipe_line(wipe.cut, canvas);
-    draw_wipe_before(app, ui, &p, id, ppp, &wipe, show_before);
-    let camera_drawn = draw_camera_full(app, &p, id, img_rect, display_aspect, window_cover(&windows), &camera_full);
+    let mut painted_at = painted_at.into_inner();
+    painted_at.extend(draw_wipe_before(app, ui, &p, id, ppp, &wipe, show_before));
+    let camera_drawn = draw_camera_full(app, &p, id, img_rect, display_aspect, window_cover(&windows), &camera_full).map(|(matched, outline)| {
+        painted_at.push(outline);
+        matched
+    });
     // …and the window renders go over the whole-frame ones, all of them, where they belong in the
     // frame (clipped to their pane, or their side of the line).
-    let drawn = draw_windows(app, &p, &window_ctx, &windows, [canvas, img_rect], (show_before, split));
+    let drawn = draw_windows(app, &p, &window_ctx, &windows, [canvas, img_rect], (show_before, split), &mut painted_at);
     let shown = shown_after_windows(shown, camera_drawn.is_some(), drawn);
     let grid = app.ui.composition_grid && !crop_tool && !split && !split_view && shown != "none";
     let grid_rect = grid.then(|| {
@@ -431,17 +453,20 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     photo_overlays(app, ui, &p, &over);
     let selecting_area = !navigating && super::scopes::area::select(app, ui, &resp, img_rect, canvas);
     // Cursor selection must also run on gesture frames, when tool input is suppressed.
-    if !selecting_area && !matches!(right, RightPanel::Crop | RightPanel::Masking | RightPanel::Remove | RightPanel::RedEye) {
+    let own_cursor = matches!(right, RightPanel::Crop | RightPanel::Masking | RightPanel::Remove | RightPanel::RedEye);
+    if !selecting_area && (!own_cursor || (right == RightPanel::Masking && app.ui.tool == "maskPointColor")) {
         general_cursor(app, ui, &resp, img_rect, main_area);
     }
+    let busy = navigating || selecting_area || !app.ui.tool.is_empty() || app.space_hand.is_some();
+    pins::show(app, ui, id, img_rect, busy);
     if !navigating && !selecting_area {
-        let tv = ToolView { right, map: &map, frame: &frame, d: &d, id, split, native, aspect };
+        let tv = ToolView { right, map: &map, frame: &frame, d: &d, id, split, native, aspect, painted_at: &painted_at };
         tool_interaction(app, ui, &resp, &tv, &Views { img_rect, target_rect, before_img, before_target, areas: &areas, main_area, canvas });
     }
     // Space held over a tool: the view's hand takes the pointer from it (#1895)
     crate::space_hand::interact(app, ui, canvas, (main_area, img_rect), split.then(|| (areas[0], before_img)));
     // drawn and hit-tested above the loupe and its tools: clicks on it pan
-    let nav = navigator(app, ui, canvas, img_rect, id);
+    let nav = navigator(app, ui, (canvas, main_area), img_rect, id);
     // what is on screen isn't the render on its way (a stand-in, the last render after an edit,
     // a magnified frame under its window): say so once that has lasted a moment
     let coming = render_coming(app, shown, &windows, ViewMode { split, show_before, split_view });
@@ -462,13 +487,30 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if !fullscreen {
         photo.preview_only.as_deref().inspect(|why| preview_only_pill(ui, canvas, why));
     }
-    loupe_context_menu(app, ui, &resp, id);
+    loupe_context_menu(app, ui, &resp, id, &painted_at);
 }
 
 /// Names the loupe for screen readers as the grid names the same photo (file, rating, flag, label), not
 /// just "Photo".
 fn announce_photo(app: &LightcraftApp, resp: &egui::Response, photo: &lightcraft_catalog::Photo) {
     crate::widgets::announce(resp, crate::i18n::tr_format!("Photo: {name}", name = super::grid::photo_spoken(&app.session.catalog, photo)));
+}
+
+/// Where a texture was painted: its outline on screen (moved and turned as it was drawn) and the
+/// clip it was painted under. A click is on the photo when it lands inside both.
+type Outline = ([Pos2; 4], Rect);
+
+/// Whether `p` lands on one of the textures painted this frame.
+fn on_photo(photos: &[Outline], p: Pos2) -> bool {
+    photos.iter().any(|(q, clip)| clip.contains(p) && in_quad(q, p))
+}
+
+/// Whether `p` lies inside (or on the edge of) the convex quadrilateral `q`, corners in order: on
+/// the same side of all four edges.
+fn in_quad(q: &[Pos2; 4], p: Pos2) -> bool {
+    let side = |i: usize| (q[(i + 1) % 4] - q[i]).x * (p - q[i]).y - (q[(i + 1) % 4] - q[i]).y * (p - q[i]).x;
+    let s = [side(0), side(1), side(2), side(3)];
+    s.iter().all(|v| *v >= 0.0) || s.iter().all(|v| *v <= 0.0)
 }
 
 /// The Lightroom-style crop's display transform, as `(on, pan, angle)`: the image turns with the
@@ -520,10 +562,30 @@ fn crop_display(app: &mut LightcraftApp, d: &DevelopSettings, map: &CanvasMap, c
     (true, pan, angle)
 }
 
-/// The loupe's right-click menu: zoom commands and the grid's photo menu.
-fn loupe_context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, id: PhotoId) {
+/// The loupe's right-click menu: zoom commands and the grid's photo menu on the photo; around it,
+/// the Loupe Background colours (issue #4102).
+fn loupe_context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, id: PhotoId, photos: &[Outline]) {
     use craft::ui::contract::Show as _;
+    // where the right-click that opened the menu landed, kept while the menu stays open and
+    // forgotten once it closes: Shift+F10, the Menu key and a screen reader open the photo menu
+    let key = egui::Id::unique("loupe-menu-background");
+    if resp.secondary_clicked() {
+        let around = resp.interact_pointer_pos().is_some_and(|p| !on_photo(photos, p));
+        // (the pointer is on the menu by the time a row runs)
+        let place = super::scopes::hovered_point(app, &resp.ctx);
+        resp.ctx.data_mut(|d| {
+            d.insert_temp(key, around);
+            d.insert_temp(key.with("place"), place);
+        });
+    }
+    let around = resp.ctx.data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
+    let mut open = false;
     host::context_menu(ui, resp, crate::i18n::tr("Photo"), |ui| {
+        open = true;
+        if around {
+            background_menu(app, ui);
+            return;
+        }
         craft::ui::menu::Menu::submenu_row(ui, crate::i18n::tr("Zoom"), |ui, _| {
             for (label, cmd) in [("Fit", "view.zoomFit"), ("100%", "view.zoom100"), ("Zoom In", "view.zoomIn"), ("Zoom Out", "view.zoomOut")] {
                 if craft::ui::menu::MenuItem::new(crate::i18n::tr(label)).show(ui).ran {
@@ -531,9 +593,79 @@ fn loupe_context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::R
                 }
             }
         });
+        if let Some(place) = resp.ctx.data(|d| d.get_temp::<Option<[f32; 2]>>(key.with("place"))).flatten() {
+            pin_here(app, ui, id, place);
+        }
         craft::ui::display::Divider::horizontal().show(ui);
         super::grid::context_menu(app, ui, id);
     });
+    if !open && !resp.secondary_clicked() {
+        resp.ctx.data_mut(|d| {
+            d.remove::<bool>(key);
+            d.remove::<Option<[f32; 2]>>(key.with("place"));
+        });
+    }
+}
+
+/// The photo menu's row that pins the pixel values of the point right-clicked, while the values have a place to show.
+fn pin_here(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, place: [f32; 2]) {
+    use craft::ui::contract::{Props as _, Show as _};
+    if !crate::pixel_pins::on_photo(app) {
+        return;
+    }
+    let room = crate::pixel_pins::of(app, id).len() < crate::pixel_pins::MAX;
+    let row = craft::ui::menu::MenuItem::new(crate::i18n::tr("Pin Pixel Values Here")).enabled(room).show(ui);
+    if host::live(ui) {
+        crate::widgets::register_response("loupeMenu:pinPixelValues", row.response.rect, &row.response);
+    }
+    if row.ran
+        && let Err(e) = app.run("view.pixelPins", json!({"add": place}))
+    {
+        app.toast_error(ui.ctx(), e);
+    }
+}
+
+/// Text painted straight on the canvas (render messages, Before / After labels) in colours that read
+/// on the chosen Loupe Background. The theme colour keeps the theme's text, and so does soft
+/// proofing's paper-white surround, except in full screen, which shows the chosen colour instead.
+fn canvas_text(app: &LightcraftApp, t: &Tokens) -> Tokens {
+    let surround = app.ui.soft_proof && !app.ui.fullscreen;
+    let Some(bg) = app.ui.settings.loupe_background.color().filter(|_| !surround) else { return *t };
+    let (text, text_dim) = canvas_palette(bg);
+    Tokens { text, text_dim, ..*t }
+}
+
+/// Text and dim text for a fixed canvas colour, both at 4.5:1 or more (AGENTS.md rule 21): dark
+/// grays (`#0c0c0c`, `#262626`) where black reads better than white, light ones (`#eeeeee`,
+/// `#b4b4b4`) otherwise, each moved toward black or white only as far as 4.5:1 needs. Only Medium
+/// Gray (`#777777`) needs it: there only near-black reaches 4.5:1 (black 4.69:1, white 4.48:1), so
+/// text and dim text are almost the same.
+pub(crate) fn canvas_palette(bg: Color32) -> (Color32, Color32) {
+    use crate::widgets::button::contrast;
+    let dark = contrast(Color32::BLACK, bg) >= contrast(Color32::WHITE, bg);
+    let readable = |gray: u8| {
+        let mut v = gray;
+        while contrast(Color32::from_gray(v), bg) < 4.5 && v != 0 && v != 255 {
+            v = if dark { v - 1 } else { v + 1 };
+        }
+        Color32::from_gray(v)
+    };
+    if dark { (readable(0x0c), readable(0x26)) } else { (readable(0xee), readable(0xb4)) }
+}
+
+/// The right-click menu around the photo: the Loupe Background colours, the current one checked.
+fn background_menu(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    use crate::state::LoupeBackground;
+    use craft::ui::contract::Show as _;
+    let current = app.ui.settings.loupe_background;
+    for b in LoupeBackground::ALL {
+        if craft::ui::menu::MenuItem::new(crate::i18n::tr(b.label())).check(current == b).show(ui).ran {
+            let _ = app.run("view.loupeBackground", json!({"color": b.id()}));
+        }
+        if b == LoupeBackground::Theme {
+            craft::ui::display::Divider::horizontal().show(ui);
+        }
+    }
 }
 
 /// Place the thirds on the full image before clipping to the viewport. The opposing theme
@@ -561,7 +693,7 @@ pub(super) fn composition_grid(p: &egui::Painter, t: &Tokens, img: Option<Rect>)
 fn transform_grid(app: &LightcraftApp, p: &egui::Painter, img_rect: Rect) {
     if app.ui.dragging_control.as_deref().is_some_and(|c| c.starts_with("geometry.")) {
         let n = 12;
-        let stroke = Stroke::new(1.0, Color32::from_white_alpha(70));
+        let stroke = Stroke::new(1.0, Tokens::get(p.ctx()).mark(70));
         for i in 1..n {
             let fx = img_rect.left() + img_rect.width() * i as f32 / n as f32;
             p.line_segment([pos2(fx, img_rect.top()), pos2(fx, img_rect.bottom())], stroke);
@@ -664,56 +796,86 @@ fn wipe_cut(app: &LightcraftApp, id: PhotoId, turn: Option<(egui::Vec2, f64)>, [
 /// the edits with that look. With `\` held, the Before view covers the canvas and there is no
 /// side to draw. A Before picture drawn unlike the After view ([`Wipe::agrees`]) would not meet it at the line: the
 /// side stays empty until its render agrees.
-fn draw_wipe_before(app: &LightcraftApp, ui: &egui::Ui, p: &egui::Painter, id: PhotoId, ppp: f32, w: &Wipe, show_before: bool) {
+fn draw_wipe_before(app: &LightcraftApp, ui: &egui::Ui, p: &egui::Painter, id: PhotoId, ppp: f32, w: &Wipe, show_before: bool) -> Option<Outline> {
     if show_before || !matches!(app.ui.before_after, BeforeAfter::Split | BeforeAfter::SplitTopBottom) {
-        return;
+        return None;
     }
     let side = crate::region::window_clip(app.ui.before_after, true, w.canvas, w.canvas, w.cut);
-    let shown =
-        if w.agrees { draw_slot(app, p, id, ppp, &SlotDraw { slot: Slot::Before, r: w.img, clip: side, turn: w.before_turn }).0 } else { "none" };
+    let (shown, outline) = if w.agrees {
+        let (shown, _, outline) = draw_slot(app, p, id, ppp, &SlotDraw { slot: Slot::Before, r: w.img, clip: side, turn: w.before_turn });
+        (shown, outline)
+    } else {
+        ("none", None)
+    };
     none_message(app, ui, p, side, id, Slot::Before, shown);
+    outline
+}
+
+/// Plan stand-ins after requesting the foreground views. Decodes wait for those views. Returns
+/// whether the foreground is ready for the neighbours' decodes, or `None` while the user is
+/// interacting or previews are deferred: nothing is planned or dropped then, so the stand-ins and
+/// prefetches already made survive a slider drag (a screenshot can also paint a hidden desktop
+/// viewport without needing its neighbours).
+fn plan_neighbours(
+    app: &mut LightcraftApp,
+    ctx: &egui::Context,
+    ask: &LoupeAsk,
+    photo: &lightcraft_catalog::Photo,
+    edge: usize,
+    settling: bool,
+) -> Option<bool> {
+    if ask.interacting || app.defer_previews(ctx) {
+        return None;
+    }
+    let mode = prep_mode(app);
+    let prep = app.session.prep_settings();
+    let prepare = Prepare::of(prep.ahead(mode), prep.scope(mode));
+    let ready = !settling && foreground_ready(app, ask.id);
+    let room = if prepare == Prepare::Nothing {
+        0
+    } else {
+        let foreground = if ready { 0 } else { lightcraft_engine::prep::NeighbourCost::of(photo, false, None).decode() };
+        look_ahead::room(app, ctx, foreground)
+    };
+    look_ahead::update(app, ask.id, edge, ask.with_crop, prepare, room);
+    Some(ready)
 }
 
 /// Once a photo is on screen, prepare its neighbours in filmstrip order (source decoded and kept,
 /// view render cached) so stepping to them is instant.
-fn prefetch_neighbours(app: &mut LightcraftApp, id: PhotoId, main_area: Rect, ppp: f32, texture_side: usize, with_crop: bool) {
-    // only once this photo is on screen
-    if app.renderer.is_pending(Slot::Main) || app.renderer.textures.get(&Slot::Main).is_none_or(|t| t.photo != id) {
+fn prefetch_neighbours(app: &mut LightcraftApp, main_area: Rect, ppp: f32, texture_side: usize, with_crop: bool, ready: bool) {
+    if !ready {
+        app.renderer.retain_prefetches(&[]);
         return;
     }
-    let mode = prep_mode(app);
-    let prep = app.session.prep_settings();
-    let ahead = prep.ahead(mode);
-    // editing: the next photos are decoded and kept, ready for their edits (their view render is not
-    // what is wanted, and a cached one would leave the photo undecoded)
-    let develop = mode == lightcraft_engine::prep::Mode::Develop;
-    if ahead == 0 {
+    let targets: Vec<_> = app.look_ahead.decode_targets().map(|(at, id, cost)| (prefetch_slot(at), id, cost)).collect();
+    let wanted: Vec<_> = targets.iter().map(|&(slot, id, _)| (slot, id)).collect();
+    if !app.renderer.retain_prefetches(&wanted) {
         return;
-    }
-    let (visible_gen, ids) = app.session.visible_shared();
-    let Some(i) = app.look_ahead.position(&ids, visible_gen, id) else { return };
-    let mut targets = app.look_ahead.targets_at(&ids, i, ahead, BEHIND);
-    if prep.scope(mode) == lightcraft_engine::prep::Scope::Marked {
-        targets.retain(|(_, t)| lightcraft_engine::prep::marked(&app.session, *t));
     }
     // a few at a time, nearest first (the pool keeps workers free for the photo the user goes to)
     let mut room = PREFETCH_AT_ONCE.saturating_sub(app.renderer.prefetches_pending());
-    for (at, nid) in targets {
+    for (slot, nid, cost) in targets {
         if room == 0 {
             break;
         }
-        let n = prefetch_slot(at);
-        let Some(mut job) = neighbour_job(app, nid, main_area, ppp, texture_side, with_crop) else { continue };
-        if develop {
-            job.view_cache = None;
+        if app.renderer.is_pending(slot) {
+            continue;
         }
+        let Some(job) = neighbour_job(app, nid, main_area, ppp, texture_side, with_crop) else { continue };
         // (asked for already, in this slot: queued, running or made)
-        if app.renderer.prefetch_asked(n, job.key) {
+        if app.renderer.prefetch_asked(slot, job.key) {
             continue;
         }
         room -= 1;
-        app.renderer.prefetch(n, job, PREFETCH_PRIORITY);
+        app.renderer.prefetch(slot, job, PREFETCH_PRIORITY);
+        app.renderer.note_ahead_cost(slot, cost);
     }
+}
+
+fn foreground_ready(app: &LightcraftApp, id: PhotoId) -> bool {
+    app.renderer.textures.get(&Slot::Main).is_some_and(|t| t.photo == id)
+        && [Slot::Main, Slot::Region, Slot::RegionBefore, Slot::Before, Slot::Hover, Slot::QuickFull].into_iter().all(|s| !app.renderer.is_pending(s))
 }
 
 /// The render a neighbour is prepared with: its loupe render at the size it will be drawn at.
@@ -731,14 +893,8 @@ fn neighbour_job(
     let nr = fit_rect(main_area, na, app.ui.zoom, output_px(&nf), ppp, app.ui.pan);
     let nw = app.ui.settings.prefetch_edge(nr.width().max(nr.height()) * ppp, output_px(&nf).into_iter().max().unwrap_or(1), texture_side);
     let (w, h) = if na >= 1.0 { (nw, (nw as f32 / na) as usize) } else { ((nw as f32 * na) as usize, nw) };
-    app.session.loupe_job(nid, w.max(8), h.max(8), with_crop)
-}
-
-/// What Settings ▸ Performance lets the mode the user is in prepare ahead.
-fn prepare_ahead(app: &LightcraftApp) -> Prepare {
-    let mode = prep_mode(app);
-    let prep = app.session.prep_settings();
-    Prepare::of(prep.ahead(mode), prep.scope(mode))
+    let develop = prep_mode(app) == lightcraft_engine::prep::Mode::Develop;
+    app.session.neighbour_job(nid, w.max(8), h.max(8), with_crop, develop)
 }
 
 /// The most the loupe shows a whole photo at (the canvas's long side; a photo of another shape than
@@ -831,7 +987,8 @@ fn none_message(app: &LightcraftApp, ui: &egui::Ui, p: &egui::Painter, canvas: R
         }
         return false;
     }
-    let t = Tokens::get(ui.ctx());
+    // in colours that read on the chosen Loupe Background
+    let t = canvas_text(app, &Tokens::get(ui.ctx()));
     let failure = app.renderer.failure_of(slot, id);
     let overdue = empty_rendering_overdue(ui.ctx(), slot, id, failure.is_none(), ui.input(|i| i.time));
     match failure {
@@ -902,7 +1059,7 @@ fn pill_overdue(
 /// ([`crate::thumb::failure_hint`]), wrapped and clipped to `canvas` (a narrow wipe side), one label for screen
 /// readers that is read out when it appears.
 fn before_failed(app: &LightcraftApp, ui: &egui::Ui, p: &egui::Painter, canvas: Rect, id: PhotoId, error: &str) {
-    let t = Tokens::get(ui.ctx());
+    let t = canvas_text(app, &Tokens::get(ui.ctx()));
     let offline = app.session.catalog.photo(id).is_some_and(|ph| crate::thumb::offline_original(app, ph).is_some());
     let hint = crate::thumb::failure_hint(offline);
     let r =
@@ -980,15 +1137,22 @@ fn status_pill(
 
 /// Soft proofing: a paper-white surround and the proof's name, as Lightroom shows it.
 fn proof_surround(app: &LightcraftApp, p: &egui::Painter, canvas: Rect) {
-    p.rect_filled(canvas, 0.0, Color32::from_gray(238));
+    let t = Tokens::get(p.ctx());
+    p.rect_filled(canvas, 0.0, t.proof_surround);
     let label = crate::i18n::tr_format!("Proof Preview · {}", app.ui.proof.space.label());
-    p.text(
-        pos2(canvas.right() - 16.0, canvas.top() + 14.0),
-        Align2::RIGHT_CENTER,
-        label,
-        Tokens::role_ctx(p.ctx(), TypeRole::Body),
-        Color32::from_gray(60),
-    );
+    p.text(pos2(canvas.right() - 16.0, canvas.top() + 14.0), Align2::RIGHT_CENTER, label, Tokens::role_ctx(p.ctx(), TypeRole::Body), t.proof_text);
+}
+
+/// A hovered look suppresses the windows, but they come back when the hover ends: keep the
+/// original they read, so that does not decode the photo again once the grace period is over.
+/// `frame` is the size of the frame the windows are cut from. The level is the one the window's
+/// job asks for, which a crop raises (a tight crop can need the original although its frame fits
+/// the preview).
+fn keep_window_source_while_hovering(app: &mut LightcraftApp, id: PhotoId, frame: Option<(usize, usize)>, with_crop: bool) {
+    let Some((fw, fh)) = frame else { return };
+    if app.session.render_job(id, fw, fh, false, with_crop).is_some_and(|job| job.needs_full_source()) {
+        app.need_full_source(id);
+    }
 }
 
 /// Request the window renders, remember which sides have one, and release the slot of a side without.
@@ -1006,6 +1170,9 @@ fn request_windows(
         refused |= matches!(request, WindowRequest::Refused);
         all_admitted &= matches!(request, WindowRequest::Admitted(_));
         if let WindowRequest::Admitted(view) | WindowRequest::Deferred(Some(view)) = request {
+            if view.needs_full_source {
+                app.need_full_source(view.photo);
+            }
             windows.push((v, view));
         }
     }
@@ -1048,21 +1215,23 @@ fn visible_texture_aspect(app: &LightcraftApp, id: PhotoId, d: &DevelopSettings,
         .map(|tex| tex.size[0].max(1) as f32 / tex.size[1].max(1) as f32)
 }
 
-/// Whether the GPU draws the view (by the GPU's own rule, `handles`; `ready` first: `available`
-/// would wait for a device still being created).
-fn gpu_draws_view(app: &LightcraftApp, overlay: lightcraft_pipeline::Overlay) -> bool {
-    lightcraft_engine::gpu::handles(
-        lightcraft_pipeline::OutputDepth::U8,
-        app.ui.soft_proof && lightcraft_pipeline::proof_profile(app.ui.proof.profile).is_some(),
-        overlay,
-    ) && lightcraft_engine::gpu::ready()
+/// Whether the GPU draws the view (by the GPU's own rules, `handles` and `draws` of the photo's settings and the
+/// `mask_limit` its size gives; `ready` first: `available` would wait for a device still being created).
+fn gpu_draws_view(app: &LightcraftApp, overlay: lightcraft_pipeline::Overlay, d: &DevelopSettings, mask_limit: usize) -> bool {
+    lightcraft_engine::gpu::draws(d, mask_limit)
+        && lightcraft_engine::gpu::handles(
+            lightcraft_pipeline::OutputDepth::U8,
+            app.ui.soft_proof && lightcraft_pipeline::proof_profile(app.ui.proof.profile).is_some(),
+            overlay,
+        )
+        && lightcraft_engine::gpu::ready()
         && lightcraft_engine::gpu::available()
 }
 
 /// The line of a wipe, over the photo as it is seen: `photo` is its (possibly turned) outline.
 fn draw_wipe_line(mode: BeforeAfter, p: &egui::Painter, photo: [Pos2; 4], line: Pos2) {
     if let Some(segment) = wipe_segment(mode, &photo, line) {
-        p.line_segment(segment, Stroke::new(1.5, Color32::WHITE));
+        p.line_segment(segment, Stroke::new(1.5, Tokens::get(p.ctx()).photo_mark));
     }
 }
 
@@ -1118,13 +1287,16 @@ struct ToolView<'a> {
     split: bool,
     native: [usize; 2],
     aspect: f32,
+    /// where the photo is seen
+    painted_at: &'a [Outline],
 }
 
 /// Whether `tool_interaction` hands the photo to `general_interaction` (and so to the point pickers)
-/// for this panel and tool.
+/// for this panel and tool. The Masking panel keeps the photo to itself, except for its Point Color eyedropper.
 fn general_route(right: RightPanel, tool: &str) -> bool {
     match right {
-        RightPanel::Crop | RightPanel::Masking | RightPanel::Remove | RightPanel::RedEye => false,
+        RightPanel::Masking => tool == "maskPointColor",
+        RightPanel::Crop | RightPanel::Remove | RightPanel::RedEye => false,
         RightPanel::Edit => !tool.starts_with("lensBlur"),
         _ => true,
     }
@@ -1133,15 +1305,26 @@ fn general_route(right: RightPanel, tool: &str) -> bool {
 /// Route the pointer to the right panel's tool on the photo, or to the general interactions.
 fn tool_interaction(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, tv: &ToolView, v: &Views) {
     let (map, d) = (tv.map, tv.d);
-    if !general_route(tv.right, &app.ui.tool) {
+    if app.ui.cancel_stale_grading_pick(&app.session) {
         point_pick::forget_focus(ui);
+        return;
+    }
+    if !general_route(tv.right, &app.ui.tool) {
+        // the Masking panel's eyedropper has ended: its button gets the focus back
+        if tv.right == RightPanel::Masking {
+            point_pick::restore_focus(app, ui);
+        } else {
+            point_pick::forget_focus(ui);
+        }
     }
     if brush_drag(app, ui, resp, tv.right, map) {
         return;
     }
     match tv.right {
         RightPanel::Crop => crop_overlay(app, ui, resp, map, tv.frame, d, tv.id),
-        RightPanel::Masking => mask_overlay(app, ui, resp, map, d, if tv.split { v.main_area } else { v.canvas }),
+        RightPanel::Masking if !general_route(tv.right, &app.ui.tool) => {
+            mask_overlay(app, ui, resp, map, d, if tv.split { v.main_area } else { v.canvas })
+        }
         RightPanel::Remove => remove_overlay(app, ui, resp, map, d),
         RightPanel::RedEye => eye_overlay(app, ui, resp, map, d),
         RightPanel::Edit if app.ui.tool == "lensBlurShape" => lens_blur_shape_overlay(app, ui, resp, map, d),
@@ -1151,13 +1334,22 @@ fn tool_interaction(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Res
             // balance, colour samples, targeted adjustment) means the same point of the photo.
             // Zoomed in, a view's image reaches past its pane: what counts is the pane clicked.
             // A click-zoom there centres both views on the point clicked (#1742).
-            let pointer = resp.interact_pointer_pos().or(resp.hover_pos());
+            // A targeted drag stays with the view it was pressed in.
+            let pressed = if app.ui.tool.starts_with("tat:") { ui.input(|i| i.pointer.press_origin()) } else { None };
+            let pointer = pressed.or(resp.interact_pointer_pos()).or(resp.hover_pos());
             let (map, img, pane) = match (tv.split, v.areas.first(), pointer) {
                 (true, Some(before), Some(q)) if before.contains(q) => (CanvasMap::new(tv.frame, v.before_img), v.before_img, *before),
                 _ => (CanvasMap::new(tv.frame, v.img_rect), v.img_rect, v.main_area),
             };
-            let keys_view = (CanvasMap::new(tv.frame, v.img_rect), v.img_rect.intersect(v.main_area));
-            general_interaction(app, ui, resp, &map, &PhotoPlacement { img, canvas: pane, native: tv.native, aspect: tv.aspect }, &keys_view)
+            let keys_view = (CanvasMap::new(tv.frame, v.img_rect), v.img_rect.intersect(v.main_area), v.main_area);
+            general_interaction(
+                app,
+                ui,
+                resp,
+                &map,
+                &PhotoPlacement { img, canvas: pane, native: tv.native, aspect: tv.aspect, painted_at: tv.painted_at },
+                &keys_view,
+            )
         }
     }
 }
@@ -1288,7 +1480,7 @@ fn request_camera_full(
 /// there: only where the window will go (`cover`, see [`window_cover`]). A window capped smaller
 /// than the view leaves strips around it, and those keep the developed whole-frame render rather
 /// than an unlabelled camera JPEG (CodeRabbit on #3544). Whether it was drawn (`Some`), and then
-/// whether it is the one matched to LightCraft's render.
+/// whether it is the one matched to LightCraft's render and where it was painted.
 fn draw_camera_full(
     app: &LightcraftApp,
     p: &egui::Painter,
@@ -1297,14 +1489,15 @@ fn draw_camera_full(
     display_aspect: f32,
     cover: Option<Rect>,
     asked: &CameraFull,
-) -> Option<bool> {
+) -> Option<(bool, Outline)> {
     let cover = cover.filter(|_| asked.wanted)?;
     let tex = app.renderer.textures.get(&Slot::QuickFull).filter(|t| t.photo == id)?;
     if !crate::region::same_aspect(tex.size[0].max(1) as f32 / tex.size[1].max(1) as f32, display_aspect) {
         return None;
     }
-    p.with_clip_rect(p.clip_rect().intersect(cover)).image(tex.id(), img_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-    Some(asked.matched == Some(tex.key))
+    let clip = p.clip_rect().intersect(cover);
+    p.with_clip_rect(clip).image(tex.id(), img_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+    Some((asked.matched == Some(tex.key), (turned_corners(img_rect, None), clip)))
 }
 
 /// Where on screen the requested window renders go (each its window's share of its view's drawn
@@ -1340,6 +1533,7 @@ fn draw_windows(
     windows: &[(WindowView, crate::region::RegionView)],
     [canvas, img_rect]: [Rect; 2],
     (show_before, split): (bool, bool),
+    painted_at: &mut Vec<Outline>,
 ) -> WindowsDrawn {
     let mut out = WindowsDrawn { any: false, shown: false };
     // (holding `\` in a wipe shows the Before everywhere: it is the Before view alone then; side by
@@ -1348,7 +1542,10 @@ fn draw_windows(
     for (v, view) in windows {
         let mode = if before_alone { BeforeAfter::Original } else { app.ui.before_after };
         let clip = crate::region::window_clip(mode, v.before, v.visible, canvas, img_rect);
-        let drawn = draw_window(&p.with_clip_rect(clip), app, ctx, v, view);
+        let clipped = p.with_clip_rect(clip);
+        let at = draw_window(&clipped, app, ctx, v, view);
+        painted_at.extend(at.map(|r| (turned_corners(r, None), clipped.clip_rect())));
+        let drawn = at.is_some();
         out.any |= drawn;
         out.shown |= drawn && (!v.before || before_alone);
     }
@@ -1411,11 +1608,35 @@ fn loupe_request_job(
     job
 }
 
-/// The after image, its zoomed windows and the scopes must agree on what the eyes hide.
+fn preview_blending(app: &LightcraftApp, alt: bool) -> bool {
+    !app.ui.fullscreen
+        && app.ui.right == RightPanel::Edit
+        && alt
+        && app
+            .ui
+            .dragging_interaction
+            .as_ref()
+            .is_some_and(|drag| drag.control == "grading.blending" && super::edit::captured_slider_is_live(app, drag))
+}
+
+/// Whether renders of photo `id` ([`view_edits`]) show the Blending preview's saturated grading now.
+pub(crate) fn previews_saturated_grading(app: &LightcraftApp, id: PhotoId) -> bool {
+    Some(id) == app.session.active() && preview_blending(app, app.ui.alt_held)
+}
+
+/// Whether the active photo's renders show the Blending preview's saturated grading when Alt is `alt` (the frame's
+/// own reading of the modifier, before `alt_held` is refreshed).
+pub(crate) fn active_previews_saturated_grading(app: &LightcraftApp, alt: bool) -> bool {
+    app.session.active().is_some() && preview_blending(app, alt)
+}
+
+/// Apply temporary develop previews to the after image, its zoomed windows and the scopes.
 pub(super) fn view_edits(app: &LightcraftApp, job: lightcraft_engine::media::RenderJob) -> lightcraft_engine::media::RenderJob {
     let id = job.photo;
+    let active = Some(id) == app.session.active();
     let job = job.with_hidden_grading(app.ui.grading_hidden_for(id));
-    if Some(id) == app.session.active() && app.mask_effects_hidden() { job.without_masks() } else { job }
+    let job = if previews_saturated_grading(app, id) { job.with_saturated_grading() } else { job };
+    if active && app.mask_effects_hidden() { job.without_masks() } else { job }
 }
 
 /// Request the loupe's own render at `[rw, rh]` (drafts during drags).
@@ -1425,7 +1646,11 @@ fn request_main(app: &mut LightcraftApp, ui: &egui::Ui, a: &LoupeAsk, [rw, rh]: 
         let job = loupe_request_job(app, job, interacting, fit_px);
         let job = job.with_overlay(overlay).with_proof(app.ui.soft_proof.then_some(app.ui.proof));
         let job = view_edits(app, job);
-        app.renderer.request(Slot::Main, job, 100);
+        // a draft still running from before Alt changed is not shown over the render asked for now
+        // (keyed as the renderer keys the texture: a display profile changes the key)
+        let job = app.renderer.job_for(Slot::Main, job);
+        app.renderer.want_preview_state(Slot::Main, Some(job.key), previews_saturated_grading(app, id));
+        app.request_view_render(Slot::Main, job, 100);
         // the photo on screen comes first: background preparation waits while it is being made
         // (only then: this runs every loupe frame, and a render already shown asks for nothing)
         if app.renderer.is_pending(Slot::Main) {
@@ -1465,7 +1690,7 @@ fn request_hover(app: &mut LightcraftApp, a: &LoupeAsk, [sw, sh]: [usize; 2]) ->
                 // (the same display fit as the After view, drawn texel for texel like it)
                 let job = job.with_display_fit(a.fit_px[0], a.fit_px[1]);
                 let key = job.key;
-                app.renderer.request(Slot::Hover, job, 105);
+                app.request_view_render(Slot::Hover, job, 105);
                 (key, h.label)
             })
         }
@@ -1478,7 +1703,7 @@ fn request_before(app: &mut LightcraftApp, a: &LoupeAsk, [sw, sh]: [usize; 2]) {
     if let Some(job) = app.session.render_job(a.id, sw.max(8), sh.max(8), true, a.with_crop) {
         // (the same display fit as the After view, so both panes are the same texture size)
         let job = if a.interacting { job } else { job.with_display_fit(a.fit_px[0], a.fit_px[1]) };
-        app.renderer.request(Slot::Before, job, 90);
+        app.request_view_render(Slot::Before, job, 90);
     }
 }
 
@@ -1509,19 +1734,22 @@ struct SlotDraw {
     turn: Option<(egui::Vec2, f64)>,
 }
 
-/// What a view slot shows, else the stand-ins. Returns what it drew.
-fn draw_slot(app: &LightcraftApp, p: &egui::Painter, id: PhotoId, ppp: f32, v: &SlotDraw) -> (&'static str, Rect) {
-    let Some((tex, what)) = slot_texture(app, id, v.slot) else { return ("none", v.r) };
+/// What a view slot shows, else the stand-ins. Returns what it drew, the rect it fitted it in, and
+/// where it painted it (the fitted rect as turned, under the clip).
+fn draw_slot(app: &LightcraftApp, p: &egui::Painter, id: PhotoId, ppp: f32, v: &SlotDraw) -> (&'static str, Rect, Option<Outline>) {
+    let Some((tex, what)) = slot_texture(app, id, v.slot) else { return ("none", v.r, None) };
     let image_rect = snap_fit_rect(fit_texture_rect(v.r, tex.size), tex.size, ppp);
     let painter = p.with_clip_rect(v.clip);
-    match v.turn.filter(|_| turns_texture(what, tex.look)) {
+    let turn = v.turn.filter(|_| turns_texture(what, tex.look));
+    let outline = (turned_corners(image_rect, turn), painter.clip_rect());
+    match turn {
         // the image turns with the crop angle; the frame around it stays put
         Some((pan, angle)) => crop::draw_rotated_image(&painter, tex.id(), image_rect.translate(pan), angle),
         None => {
             painter.image(tex.id(), image_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
         }
     }
-    (what, image_rect)
+    (what, image_rect, Some(outline))
 }
 
 /// What may stand in for the Before view of `id` until its own render arrives: only a thumbnail whose pixels are a
@@ -1620,17 +1848,32 @@ fn turned_bounds(r: Rect, turn: Option<(egui::Vec2, f64)>) -> Rect {
 
 /// A label on a dark pill.
 fn paint_badge(p: &egui::Painter, bg: Rect, g: std::sync::Arc<egui::Galley>) {
-    p.rect_filled(bg, 4.0, Color32::from_black_alpha(160));
-    p.galley(bg.min + vec2(8.0, 4.0), g, Color32::WHITE);
+    let t = Tokens::get(p.ctx());
+    p.rect_filled(bg, 4.0, t.shade(160));
+    p.galley(bg.min + vec2(8.0, 4.0), g, t.photo_mark);
 }
 
 /// No photo is active: the empty-library message if the library is empty, else "No photo selected".
 fn show_no_photo(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect) {
-    if super::empty_library::shown(&app.session) {
-        super::empty_library::show(app, ui, canvas);
-    } else {
-        super::empty_message(ui, canvas, "No photo selected", "Choose a photo in the grid or filmstrip");
+    if app.ui.cancel_stale_grading_pick(&app.session) {
+        point_pick::forget_focus(ui);
     }
+    look_ahead::clear(app);
+    // on the chosen Loupe Background, in text that reads on it
+    let t = background_text(app, &Tokens::get(ui.ctx()));
+    if super::empty_library::shown(&app.session) {
+        super::empty_library::show_in(app, ui, &t, canvas);
+    } else {
+        super::empty_message_in(ui, &t, canvas, "No photo selected", "Choose a photo in the grid or filmstrip");
+    }
+}
+
+/// Text for what is painted straight on the chosen Loupe Background with no photo in front of it
+/// (no soft-proofing surround either): the theme's on Theme Color, else `canvas_palette`'s.
+fn background_text(app: &LightcraftApp, t: &Tokens) -> Tokens {
+    let Some(bg) = app.ui.settings.loupe_background.color() else { return *t };
+    let (text, text_dim) = canvas_palette(bg);
+    Tokens { text, text_label: text, text_dim, ..*t }
 }
 
 /// The margin round the photo: none full screen, wide in the crop tool.
@@ -1695,7 +1938,7 @@ fn request_stand_in(app: &mut LightcraftApp, id: PhotoId, edge: usize, with_crop
 const PREFETCH_PRIORITY: u32 = 4;
 /// Photos prepared ahead at once (each render spreads over the cores already): the others wait,
 /// so the photo the user steps to next finds a worker free.
-const PREFETCH_AT_ONCE: usize = 2;
+const PREFETCH_AT_ONCE: usize = lightcraft_engine::prep::DECODES_AT_ONCE;
 /// Prepared-ahead slots, by the photo's place in the view: a step keeps the photos still ahead in
 /// the slots they have (nothing is asked for twice), and the jump to another part of the shoot
 /// replaces what was waiting.
@@ -1719,9 +1962,17 @@ pub fn prep_mode(app: &LightcraftApp) -> lightcraft_engine::prep::Mode {
 /// Targeted adjustment tool: dragging up/down on the photo raises/lowers the tone-curve region or
 /// the colour-mixer bands under the press point (`develop.targeted`, one call per whole step, all
 /// in one interaction = one undo step).
-fn targeted_drag(app: &mut LightcraftApp, resp: &egui::Response, map: &CanvasMap, target: &str) {
+fn targeted_drag(app: &mut LightcraftApp, resp: &egui::Response, map: &CanvasMap, placement: &PhotoPlacement, target: &str) {
+    // A drag whose tool was put away under it (Back, Esc) never saw its release: it is finished before another begins,
+    // so a press beside the photo doesn't go on with it.
+    if resp.drag_started() && matches!(app.gesture, Some(Gesture::Targeted { .. })) {
+        app.gesture = None;
+        app.end_drag();
+    }
+    // (where the button went down: the pointer can have crossed the photo's edge by the time a drag is recognized)
     if resp.drag_started()
-        && let Some(q) = resp.interact_pointer_pos()
+        && let Some(q) = resp.ctx.input(|i| i.pointer.press_origin()).or_else(|| resp.interact_pointer_pos())
+        && placement.holds(q)
     {
         let _ = app.run("develop.beginInteraction", json!({"label": "Targeted Adjustment"}));
         app.gesture = Some(Gesture::Targeted { at: map.norm(q), acc: 0.0 });
@@ -1747,13 +1998,16 @@ fn targeted_drag(app: &mut LightcraftApp, resp: &egui::Response, map: &CanvasMap
     }
 }
 
-/// Whether a slider is adjusting the photo right now. Then the mask overlay, its lines, handles
-/// and pins hide so the effect itself can be judged, even an overlay switched on with O; they come
-/// back as they were when the slider is let go. Sliders that shape the mask itself (Refine,
-/// Smoothness, Feather, a range's edges) keep them.
+/// Whether a slider (or a point of a mask's Curve, [`MASK_CURVE_DRAG`]) is adjusting the photo right
+/// now. Then the mask overlay, its lines, handles and pins hide so the effect itself can be judged,
+/// even an overlay switched on with O; they come back as they were when the slider is let go. Sliders
+/// that shape the mask itself (Refine, Smoothness, Feather, a range's edges) keep them.
 pub(crate) fn adjusting(app: &LightcraftApp) -> bool {
     app.ui.dragging_control.as_deref().is_some_and(|c| !shapes_graphics(c))
 }
+
+/// [`crate::state::UiState::dragging_control`] while a point of a mask's Curve is dragged.
+pub(crate) const MASK_CURVE_DRAG: &str = "maskCurve";
 
 /// Slider ids that change what the mask graphics show rather than the photo's look.
 fn shapes_graphics(id: &str) -> bool {
@@ -1795,10 +2049,10 @@ pub(crate) fn overlay_shown(app: &LightcraftApp, m: &lightcraft_develop::Mask) -
     app.ui.mask_overlay || !mask_has_settings(m)
 }
 
-/// Whether mask `m` changes the photo by itself: any adjustment off its default. (Its shape, Refine
-/// Edges included, is not a setting: it is what the overlay is for.)
+/// Whether mask `m` changes the photo by itself: any adjustment off its default, a local Curve that isn't linear, or a
+/// Point Color sample of its own. (Its shape, Refine Edges included, is not a setting: it is what the overlay is for.)
 pub(crate) fn mask_has_settings(m: &lightcraft_develop::Mask) -> bool {
-    m.adjust != lightcraft_develop::LocalAdjustments::default()
+    m.adjust != lightcraft_develop::LocalAdjustments::default() || !m.curve.is_identity() || !m.point_colors.is_empty()
 }
 
 /// Whether a mask is being shaped on the photo right now: a handle or the gradient dragged, a brush
@@ -1824,11 +2078,22 @@ pub(crate) fn all_masks_showable(d: &DevelopSettings, busy: bool) -> bool {
     d.masks.iter().any(|m| m.visible && !m.components.is_empty()) && !(busy && d.masks.iter().any(|m| m.visible && ai_unfinished(m)))
 }
 
+/// A temporary range preview belongs only to the original sample and slider interaction.
+fn preview_point_color(app: &LightcraftApp) -> bool {
+    let Some((index, drag)) = &app.ui.point_color_drag else { return false };
+    app.ui.alt_held
+        && *index == app.ui.point_color
+        && super::edit::captured_slider_is_live(app, drag)
+        && app.session.interaction.as_ref().is_some_and(|edit| Some(edit.photo) == app.session.active())
+}
+
 /// The diagnostic overlay the loupe shows (an Alt-drag preview, the selected mask, Point Color's
 /// visualized range, Visualize Spots, the clipping warnings).
 pub(crate) fn view_overlay(app: &LightcraftApp, d: &DevelopSettings) -> lightcraft_pipeline::Overlay {
     use lightcraft_pipeline::{MaskView, Overlay};
-    if app.ui.fullscreen {
+    // Blending previews change the render itself. Like other Alt previews, they take priority
+    // over diagnostics such as Visualize HDR, which would grey out the colours being previewed.
+    if app.ui.fullscreen || preview_blending(app, app.ui.alt_held) {
         return Overlay::None;
     }
     // Lightroom's temporary previews: clipping, greyscale, sharpening detail / mask
@@ -1868,11 +2133,11 @@ pub(crate) fn view_overlay(app: &LightcraftApp, d: &DevelopSettings) -> lightcra
     let edit = app.ui.right == RightPanel::Edit;
     // (a B&W photo's mixer shows its B&W mix, not Point Color)
     if edit
-        && app.ui.point_color_visualize
         && app.ui.flyout_open("mixer")
         && app.ui.mixer_tab == "point"
         && !crate::is_bw(d)
         && app.ui.point_color < d.point_colors.len()
+        && (app.ui.point_color_visualize || preview_point_color(app))
     {
         return Overlay::PointColorRange(app.ui.point_color as u8);
     }
@@ -1880,8 +2145,9 @@ pub(crate) fn view_overlay(app: &LightcraftApp, d: &DevelopSettings) -> lightcra
         return Overlay::HdrRange;
     }
     // Clipping warnings (J): clipped highlights red, clipped shadows blue, on the photo itself
-    if app.ui.show_clipping {
-        return Overlay::ClipWarnings;
+    let warnings = app.ui.show_clipping;
+    if warnings.any() {
+        return Overlay::ClipWarnings { shadows: warnings.shows(ClippingEnd::Shadows), highlights: warnings.shows(ClippingEnd::Highlights) };
     }
     Overlay::None
 }
@@ -1892,7 +2158,7 @@ fn general_cursor(app: &LightcraftApp, ui: &egui::Ui, resp: &egui::Response, img
         return;
     }
     let cursor = match app.ui.tool.as_str() {
-        "wbPicker" | "mixerPicker" | "colorRange" | "pointColor" | "negBase" | "negGray" => egui::CursorIcon::Crosshair,
+        tool if point_pick::is_picker(tool) || tool == "colorRange" => egui::CursorIcon::Crosshair,
         tool if tool.starts_with("tat:") => egui::CursorIcon::ResizeVertical,
         _ if img.width() > canvas.width() + 1.0 || img.height() > canvas.height() + 1.0 => {
             if resp.dragged() {
@@ -1907,7 +2173,7 @@ fn general_cursor(app: &LightcraftApp, ui: &egui::Ui, resp: &egui::Response, img
 }
 
 /// Where the photo is on the canvas.
-struct PhotoPlacement {
+struct PhotoPlacement<'a> {
     /// the photo's rectangle
     img: Rect,
     /// the canvas it is shown on
@@ -1915,6 +2181,15 @@ struct PhotoPlacement {
     /// the photo's size in pixels
     native: [usize; 2],
     aspect: f32,
+    /// where it is seen: what is drawn can be a little off `img`, or an earlier render of another shape inside it
+    painted_at: &'a [Outline],
+}
+
+impl PhotoPlacement<'_> {
+    /// Whether `p` is on the photo as it is drawn, or where it will be while nothing of it is drawn yet.
+    fn holds(&self, p: Pos2) -> bool {
+        if self.painted_at.is_empty() { self.img.contains(p) && self.canvas.contains(p) } else { on_photo(self.painted_at, p) }
+    }
 }
 
 fn general_interaction(
@@ -1923,12 +2198,21 @@ fn general_interaction(
     resp: &egui::Response,
     map: &CanvasMap,
     placement: &PhotoPlacement,
-    keys_view: &(CanvasMap, Rect),
+    keys_view: &(CanvasMap, Rect, Rect),
 ) {
-    let PhotoPlacement { img, canvas, native, aspect } = *placement;
+    let PhotoPlacement { img, canvas, native, aspect, .. } = *placement;
+    if app.ui.tool != "wbPicker" {
+        app.wb_loupe = Default::default();
+    }
     // (the Film Base and Gray Point selectors belong to the Convert Negative panel's Advanced rows:
     // anywhere else a click would switch the shown photo's conversion on)
     if matches!(app.ui.tool.as_str(), "negBase" | "negGray") && (app.ui.right != RightPanel::Negative || !super::negative::selectors_available(app)) {
+        app.ui.tool.clear();
+        return;
+    }
+    // (the mask's Point Color eyedropper samples into the Masking panel's selected mask: with that panel closed or
+    // another one shown, a click would add a sample to a mask the user cannot see)
+    if app.ui.tool == "maskPointColor" && app.ui.right != RightPanel::Masking {
         app.ui.tool.clear();
         return;
     }
@@ -1938,21 +2222,25 @@ fn general_interaction(
     if point_pick::is_picker(&app.ui.tool) {
         // the keyboard cursor is on the After view, whatever view the pointer hovers; a click picks
         // in the view clicked
-        let (keys_map, keys_visible) = keys_view;
+        let (keys_map, keys_visible, _) = keys_view;
         point_pick::cursor(app, ui, keys_map, *keys_visible);
+        // (on the photo only: the pixel read for a point beside it would be one at the edge)
         if resp.clicked()
-            && let Some(q) = resp.interact_pointer_pos()
+            && let Some(q) = resp.interact_pointer_pos().filter(|q| placement.holds(*q))
         {
             point_pick::pick_at(app, ui, map, q);
+        }
+        if app.ui.tool == "wbPicker" {
+            wb_loupe::show(app, ui, resp, map, placement, keys_view);
         }
         return;
     }
     if let Some(target) = app.ui.tool.strip_prefix("tat:").map(str::to_string) {
-        targeted_drag(app, resp, map, &target);
+        targeted_drag(app, resp, map, placement, &target);
         return;
     }
     if app.ui.tool == "colorRange" {
-        color_range_pick(app, ui, resp, map);
+        color_range_pick(app, ui, resp, map, canvas);
         return;
     }
     click_zoom_and_pan(app, resp, img, canvas);
@@ -1968,17 +2256,15 @@ pub(crate) fn zoomed(img: Rect, canvas: Rect) -> bool {
 /// Fit ↔ the chosen click-zoom ratio at the clicked point, a drag pans when zoomed.
 pub(crate) fn click_zoom_and_pan(app: &mut LightcraftApp, resp: &egui::Response, img: Rect, canvas: Rect) {
     let zoomed = zoomed(img, canvas);
-    if resp.double_clicked() || (resp.clicked() && !zoomed) {
-        if let Some(q) = resp.interact_pointer_pos() {
+    if resp.clicked() || resp.double_clicked() {
+        if (app.ui.zoom == Zoom::Fit || resp.double_clicked() || !zoomed)
+            && let Some(q) = resp.interact_pointer_pos()
+        {
             let u = ((q.x - img.left()) / img.width()).clamp(0.0, 1.0);
             let v = ((q.y - img.top()) / img.height()).clamp(0.0, 1.0);
             app.ui.pan = (u, v);
         }
-        app.ui.zoom = if matches!(app.ui.zoom, Zoom::Fit) { Zoom::Percent(app.ui.click_zoom as f32) } else { Zoom::Fit };
-        app.ui.zoom_anim = true;
-    } else if resp.clicked() && zoomed {
-        app.ui.zoom = Zoom::Fit;
-        app.ui.zoom_anim = true;
+        app.toggle_zoom();
     }
     if zoomed && resp.dragged() {
         let pan = app.ui.pan;
@@ -1994,6 +2280,72 @@ pub(crate) fn click_zoom_and_pan(app: &mut LightcraftApp, resp: &egui::Response,
 
 #[cfg(test)]
 mod tests {
+    /// The right-click hit test follows the photo as it is drawn: turned by the crop angle, a
+    /// corner that reaches past the upright rect is the photo, and the canvas it uncovers inside
+    /// that rect is not; a clip cuts what reaches past it (issue #4102).
+    #[test]
+    fn a_turned_photo_is_hit_where_it_is_drawn() {
+        use egui::{Rect, pos2, vec2};
+        let canvas = Rect::from_min_max(pos2(0.0, 0.0), pos2(1000.0, 800.0));
+        let img = Rect::from_min_max(pos2(300.0, 300.0), pos2(700.0, 500.0));
+        let turn = Some((vec2(0.0, 0.0), 30.0));
+        let turned = [(super::turned_corners(img, turn), canvas)];
+        let upright = [(super::turned_corners(img, None), canvas)];
+        let corner = super::turned_corners(img, turn)[0];
+        let beyond = corner + (corner - img.center()).normalized() * -4.0;
+        assert!(!img.contains(beyond), "the point lies outside the upright rect: {beyond:?}");
+        assert!(super::on_photo(&turned, beyond), "the turned corner is the photo");
+        let uncovered = img.left_top() + vec2(4.0, 4.0);
+        assert!(super::on_photo(&upright, uncovered), "upright, that corner is the photo");
+        assert!(!super::on_photo(&turned, uncovered), "turned, it is exposed canvas");
+        assert!(super::on_photo(&turned, img.center()), "the middle stays the photo");
+        let pane = Rect::from_min_max(pos2(0.0, 0.0), pos2(500.0, 800.0));
+        assert!(!super::on_photo(&[(super::turned_corners(img, None), pane)], pos2(600.0, 400.0)), "past the clip is not the photo");
+    }
+
+    /// `draw_slot` reports where it painted, not the view's rect: a texture of another aspect (the
+    /// previous crop's render while the uncropped one loads) is fitted inside the rect, and the
+    /// gap beside it is canvas; a render that already has the angle in its pixels is reported
+    /// upright, as it is drawn (issue #4102).
+    #[test]
+    fn a_slot_reports_the_fitted_texture_it_painted() {
+        use crate::render::{Slot, Tex};
+        use egui::{Rect, pos2, vec2};
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services { png: None, ..Default::default() });
+        let id = app.session.catalog.photos().next().map(|p| p.id).expect("a demo photo");
+        let ctx = egui::Context::default();
+        let square = |look: Option<(u64, bool)>| Tex {
+            look,
+            key: 1,
+            photo: id,
+            tex: ctx.load_texture("square", egui::ColorImage::new([32, 32], vec![egui::Color32::GRAY; 32 * 32]), Default::default()),
+            native: None,
+            size: [32, 32],
+            histogram: None,
+            ms: 0.0,
+            quick: None,
+            full_res: false,
+            first_pixel: None,
+            pixels: None,
+            slide_photo: None,
+        };
+        let canvas = Rect::from_min_max(pos2(0.0, 0.0), pos2(1000.0, 800.0));
+        let r = Rect::from_min_max(pos2(200.0, 200.0), pos2(800.0, 600.0));
+        let p = egui::Painter::new(ctx.clone(), egui::LayerId::background(), canvas);
+        let draw =
+            |app: &crate::LightcraftApp, turn| super::draw_slot(app, &p, id, 1.0, &super::SlotDraw { slot: Slot::Main, r, clip: canvas, turn }).2;
+        app.renderer.textures.insert(Slot::Main, square(None));
+        let outline = [draw(&app, None).expect("a texture is painted")];
+        assert!(super::on_photo(&outline, r.center()), "the middle is the photo");
+        let gap = pos2(r.left() + 20.0, r.center().y);
+        assert!(r.contains(gap) && !super::on_photo(&outline, gap), "the gap beside the fitted square is canvas");
+        // the last settled render has the crop and its angle in its pixels: drawn, and hit, upright
+        app.renderer.textures.insert(Slot::Main, square(Some((0, true))));
+        let settled = [draw(&app, Some((vec2(0.0, 0.0), 30.0))).expect("a texture is painted")];
+        let corner = pos2(r.center().x - 195.0, r.top() + 5.0);
+        assert!(super::on_photo(&settled, corner), "the upright square's corner is the photo");
+    }
+
     /// Names on overlapping face boxes don't cover each other: the second label moves clear of the first, and a
     /// box on its own keeps its label against it.
     #[test]
@@ -2090,8 +2442,7 @@ mod tests {
         // the photo is rendered with its view render kept (the Edit panel closed, proofing off)
         assert!(app.session.loupe_job(PhotoId(1), 48, 32, true).unwrap().run().rendered.is_ok());
         frame(&mut app);
-        let first =
-            app.renderer.textures.get(&Slot::QuickFull).filter(|t| t.photo == PhotoId(1)).and_then(|t| t.pixels.as_ref()).map(|p| p.pixels[0]);
+        let first = app.renderer.textures.get(&Slot::QuickFull).filter(|t| t.photo == PhotoId(1)).and_then(Tex::cpu_image).map(|p| p.pixels[0]);
         assert!(first.is_some_and(|c| c.to_array() != CAMERA), "the camera JPEG, matched to LightCraft's render: {first:?}");
         // with the Edit panel open the loupe keeps no view render of its own, but the kept one still matches
         app.ui.right = crate::state::RightPanel::Edit;
@@ -2191,6 +2542,7 @@ mod tests {
             full: (6000, 4000),
             window: PixelWindow { x: 0, y: 1000, w: 3000, h: 2000 },
             settings: 0,
+            needs_full_source: true,
         };
         let r = window_cover(&[(v, w)]).unwrap();
         assert_eq!(r, Rect::from_min_max(pos2(100.0, 150.0), pos2(400.0, 350.0)), "the window's share of the drawn rect");

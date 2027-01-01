@@ -222,7 +222,7 @@ fn locale_tags_normalize() {
     assert_eq!(Locale::parse_tag("xx"), None);
 }
 
-/// The web host's "Auto" (issue #2085): the browser's `navigator.languages` in order, first
+/// The hosts' "Auto" (issue #2085): the browser's `navigator.languages`, or the system's languages, in order, first
 /// shipped language wins, unsupported tags are skipped, an empty or foreign list stays English
 /// ([`default_language`] fallback).
 #[test]
@@ -234,6 +234,9 @@ fn locale_from_tags_takes_the_first_shipped_language() {
     assert_eq!(locale_from_tags(&["zh-TW".into(), "en".into()]), Some(Locale::ZhHant));
     assert_eq!(locale_from_tags(&["ja_JP.UTF-8".into(), "en".into()]), Some(Locale::Ja));
     assert_eq!(locale_from_tags(&["pt".into(), "pt-BR".into()]), Some(Locale::PtBr));
+    // A language set up with a region it has no catalog of its own for (Russian in Slovakia).
+    assert_eq!(locale_from_tags(&["ru-SK".into(), "en-SK".into(), "sk-SK".into()]), Some(Locale::Ru));
+    assert_eq!(locale_from_tags(&["en-US".into(), "ru-RU".into()]), Some(Locale::En));
 }
 
 #[test]
@@ -748,6 +751,26 @@ fn export_preset_names_are_translated_in_every_catalog() {
             assert!(language.catalog().contains_key(key), "{language:?} has no translation for {key:?}");
         }
     }
+}
+
+/// The About dialog fills the font credit's group name into its translated "Fonts: {} (OFL)" sentence, so a
+/// language that translates the sentence must translate the name too, or the line mixes two languages (#6208).
+#[test]
+fn the_font_group_name_is_translated_wherever_the_font_credit_is() {
+    let sentence = "MIT OR Apache-2.0. Fonts: {} (OFL). Icons: original.";
+    let group = crate::theme::CRAFT_FONTS_GROUP;
+    let mut checked = 0;
+    for language in Locale::ALL.iter().filter(|language| **language != Locale::En) {
+        if !formats_catalog(language.code()).get(sentence).is_some_and(|text| !text.is_empty() && text != sentence) {
+            continue;
+        }
+        checked += 1;
+        let name = language.tr(group);
+        assert!(!name.is_empty() && name != group, "{}: the font credit names {name:?} in English", language.code());
+    }
+    // A sentence that no longer matches the dialog's (or an unreadable formats file) would skip every
+    // language and pass without checking anything.
+    assert!(checked > 0, "no language's formats catalog translates {sentence:?}: does it still match the About dialog's sentence?");
 }
 
 /// Smart-album choice values read as words in every language (English "Public Domain", German
@@ -1442,6 +1465,8 @@ fn app_messages() -> std::collections::BTreeSet<String> {
     labels.extend(crate::menus::ui_commands().map(|command| command.1).filter(|label| !Locale::ALL.iter().any(|locale| locale.name() == *label)));
     // a menu row's label that follows the state, returned as a key by `live_label`
     labels.push(crate::menus::menubar::EXIT_FULL_SCREEN);
+    // the font credit's group name reaches `tr` through its constant
+    labels.push(crate::theme::CRAFT_FONTS_GROUP);
     labels.extend(lightcraft_develop::CONTROLS.iter().map(|control| control.label));
     labels.extend(crate::panels::settings::TABS.iter().map(|(_, label)| *label));
     for (_, label, kind) in rules::FIELDS {
@@ -1457,6 +1482,7 @@ fn app_messages() -> std::collections::BTreeSet<String> {
     labels.extend(lightcraft_engine::rename::TOKENS.iter().map(|token| token.meaning));
     labels.extend(lightcraft_engine::rename::TEMPLATE_NOTES);
     labels.extend(lightcraft_engine::export::SUBFOLDER_ALBUM_WARNINGS);
+    labels.push(lightcraft_engine::files::RAW_SAMPLE_GUIDANCE);
     labels.extend(crate::date_picker::WEEKDAY_SHORT);
     labels.extend(["Pick a date", "Year", "Month", "Day", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]);
     // the album pickers
@@ -1695,6 +1721,65 @@ fn polish_switches_formats_dates_and_reads_every_count() {
     let text = painted_text(&ctx, &mut app, Locale::Pl);
     assert!(text.contains("Plik") && text.contains("Ekspozycja"), "{text}");
     assert_polish_glyphs(&ctx);
+    set_language(Locale::En);
+}
+
+/// "Sync with System" (Settings ▸ General ▸ Language): the saved language is the host's default
+/// again at each start, a file without the flag is an explicit choice, and picking a language by
+/// any route (menu command, control channel) leaves the sync.
+#[test]
+fn sync_with_system_takes_the_host_default_until_a_language_is_picked() {
+    use crate::control::{ControlRequest, Outcome};
+    use crate::state::UiState;
+    set_default_language(Locale::De);
+    // The host's answer is whatever `default_language` gives: `LIGHTCRAFT_LANGUAGE`, when the
+    // environment sets it, wins over the installed German. The saved language is one that differs.
+    let host = default_language();
+    let other = if host == Locale::Fr { Locale::Es } else { Locale::Fr };
+    let read = |saved: serde_json::Value| serde_json::from_str::<UiState>(&saved.to_string()).unwrap().sanitized();
+
+    // Given settings saved while syncing, the language is the system's now, not the one beside it
+    let synced = read(serde_json::json!({"language": other, "followSystemLanguage": true}));
+    assert!(synced.follow_system_language);
+    assert_eq!(synced.language, host);
+    // And an older build's file, without the flag, keeps its explicit language
+    let explicit = read(serde_json::json!({"language": other}));
+    assert!(!explicit.follow_system_language);
+    assert_eq!(explicit.language, other);
+    // And the flag is written only while on (an older build reads the same file as before)
+    assert!(!serde_json::to_string(&explicit).unwrap().contains("followSystemLanguage"));
+    let saved = serde_json::to_string(&synced).unwrap();
+    let host_json = format!(r#""language":{}"#, serde_json::to_string(&host).unwrap());
+    assert!(saved.contains(r#""followSystemLanguage":true"#) && saved.contains(&host_json), "{saved}");
+
+    // And a fresh install, with no file, syncs from the start: its first language is the system's
+    // by default, not a choice, so a later change of the system's language is followed
+    let fresh = UiState::default();
+    assert!(fresh.follow_system_language);
+    assert_eq!(fresh.language, host);
+    assert!(serde_json::to_string(&fresh).unwrap().contains(r#""followSystemLanguage":true"#));
+
+    let ctx = egui::Context::default();
+    let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::with_demo(), Default::default());
+    let set = |app: &mut crate::LightcraftApp, params: serde_json::Value| {
+        let (request, _) = ControlRequest::new("ui.set", params);
+        let Outcome::Done(reply) = crate::control::handle(app, &ctx, &request) else { panic!("expected reply") };
+        assert_eq!(reply["ok"], true, "{reply}");
+    };
+    // When the control channel turns it on, the language follows the host at once
+    app.ui.language = other;
+    app.ui.follow_system_language = false;
+    set(&mut app, serde_json::json!({"followSystemLanguage": true}));
+    assert_eq!((app.ui.language, language()), (host, host));
+    // When a language is picked by its command, the sync is off and that language is kept
+    app.run("app.language.french", serde_json::json!({})).unwrap();
+    assert!(!app.ui.follow_system_language);
+    assert_eq!((app.ui.language, language()), (Locale::Fr, Locale::Fr));
+    // And so is a language set by its tag through the control channel
+    set(&mut app, serde_json::json!({"followSystemLanguage": true}));
+    set(&mut app, serde_json::json!({"language": "ja"}));
+    assert!(!app.ui.follow_system_language);
+    assert_eq!((app.ui.language, language()), (Locale::Ja, Locale::Ja));
     set_language(Locale::En);
 }
 

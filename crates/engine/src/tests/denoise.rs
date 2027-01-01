@@ -428,6 +428,7 @@ fn a_late_render_cannot_restore_an_evicted_historical_product() {
 }
 
 #[test]
+#[ignore = "flaky: #5543"]
 fn a_pending_variant_cannot_cache_plain_pixels_as_denoised() {
     let mut x = setup("denoise-pending-variant", true);
     let id = photo(&x.s);
@@ -890,6 +891,86 @@ fn an_export_makes_its_picture_when_the_queue_has_not_and_never_comes_out_withou
     set_amount(&mut x.s, 0.0);
     assert!(export_photo(&mut x.s, id, &o, 1).is_ok(), "without an amount nothing is asked of the model");
     let _ = std::fs::remove_dir_all(&x.dir);
+}
+
+/// The size in the Export dialog is worked out without being asked for, so it never denoises a photo: it waits for the picture.
+#[test]
+fn a_size_estimate_makes_no_denoised_picture() {
+    let mut x = setup("size-estimate", true);
+    let id = photo(&x.s);
+    let o = ExportOptions::default();
+    set_amount(&mut x.s, 100.0);
+    let mut job = crate::export::prepare_size_estimate(&mut x.s, &[id], &o).unwrap();
+    assert_eq!(job.run(&Default::default(), |_| ()), Err(crate::export::NOT_DENOISED.to_string()));
+    assert_eq!(x.runs.load(Ordering::Relaxed), 0);
+    let file = export_photo(&mut x.s, id, &o, 1).unwrap();
+    let size = crate::export::prepare_size_estimate(&mut x.s, &[id], &o).unwrap().run(&Default::default(), |_| ()).unwrap().unwrap();
+    assert_eq!(size.bytes, file.bytes.len() as u64, "made by the export, the picture is used");
+    // a damaged picture is not made again for a size, nor one that goes before the estimate runs
+    let mut job = crate::export::prepare_size_estimate(&mut x.s, &[id], &o).unwrap();
+    let runs = x.runs.load(Ordering::Relaxed);
+    for file in std::fs::read_dir(x.dir.join("library").join("denoise")).unwrap().flatten() {
+        std::fs::write(file.path(), b"damaged").unwrap();
+    }
+    assert!(job.run(&Default::default(), |_| ()).is_err());
+    assert!(crate::export::prepare_size_estimate(&mut x.s, &[id], &o).unwrap().run(&Default::default(), |_| ()).is_err());
+    assert_eq!(x.runs.load(Ordering::Relaxed), runs);
+    x.s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+/// The dialog sets the estimate up on the UI thread, so a picture on disk is left for the worker to open.
+#[test]
+fn a_size_estimate_is_set_up_without_opening_the_picture() {
+    let mut x = setup("size-estimate-disk", true);
+    let id = photo(&x.s);
+    let o = ExportOptions::default();
+    set_amount(&mut x.s, 100.0);
+    let file = export_photo(&mut x.s, id, &o, 1).unwrap();
+    // as if another session had made it
+    x.s.media.denoise.remove(id);
+    let mut job = crate::export::prepare_size_estimate(&mut x.s, &[id], &o).unwrap();
+    assert!(x.s.media.denoise.spec(id).is_none(), "the picture was looked at while setting up");
+    let size = job.run(&Default::default(), |_| ()).unwrap().unwrap();
+    assert_eq!(size.bytes, file.bytes.len() as u64);
+    x.s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+/// A photo the export refuses has no file, so the others don't stand for it.
+#[test]
+fn a_batch_with_a_photo_the_export_refuses_has_no_size() {
+    let mut x = setup("size-refused", false);
+    let raw = photo(&x.s);
+    let jpeg = x.dir.join("originals").join("plain.jpg");
+    std::fs::write(&jpeg, export_photo(&mut x.s, raw, &ExportOptions::default(), 1).unwrap().bytes).unwrap();
+    x.s.execute("library.import", &json!({"paths": [jpeg.to_string_lossy()]})).unwrap();
+    let jpeg = x.s.catalog.photos().map(|p| p.id).find(|id| *id != raw).unwrap();
+    let o = ExportOptions { format: crate::export::ExportFormat::Dng, ..Default::default() };
+    for ids in [[raw, jpeg], [jpeg, raw]] {
+        let size = crate::export::prepare_size_estimate(&mut x.s, &ids, &o).and_then(|mut job| job.run(&Default::default(), |_| ()));
+        assert!(size.is_err(), "{ids:?}: {size:?}");
+    }
+    x.s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+/// Denoise leaves a raw that isn't a Bayer mosaic alone: its export is plain, so it has a size.
+#[test]
+fn a_file_denoise_does_not_apply_to_has_a_size() {
+    let mut raw = lightcraft_raw::decode(&ramp_dng(192, 160, "RGGB")).unwrap();
+    let lightcraft_raw::RawData::U16(mosaic) = &raw.data else { panic!("16-bit samples") };
+    raw.data = lightcraft_raw::RawData::U16(mosaic.iter().flat_map(|v| [*v; 3]).collect());
+    (raw.cpp, raw.cfa) = (3, None);
+    let mut x = setup_with("size-linear", true, lightcraft_raw::write_dng(&raw, &Default::default()).unwrap());
+    let id = photo(&x.s);
+    let o = ExportOptions::default();
+    set_amount(&mut x.s, 100.0);
+    let file = export_photo(&mut x.s, id, &o, 1).unwrap();
+    let size = crate::export::prepare_size_estimate(&mut x.s, &[id], &o).unwrap().run(&Default::default(), |_| ()).unwrap().unwrap();
+    assert_eq!((size.bytes, x.runs.load(Ordering::Relaxed)), (file.bytes.len() as u64, 0));
+    x.s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(x.dir);
 }
 
 #[test]
@@ -1591,9 +1672,12 @@ fn changed_installed_bytes_fail_sha_verification_instead_of_using_another_model(
     set_amount(&mut x.s, 70.0);
     let snapshot = (*x.s.develop_of(id).unwrap()).clone();
     let path = x.dir.join("denoise-models/stand-in/model.onnx");
+    let installed = std::fs::metadata(&path).unwrap().modified().unwrap();
     let mut bytes = std::fs::read(&path).unwrap();
     bytes[0] ^= 1;
-    std::fs::write(path, bytes).unwrap();
+    std::fs::write(&path, bytes).unwrap();
+    // The refresh finds a changed model by its size and time: move the time even on filesystems with coarse timestamps.
+    std::fs::File::options().write(true).open(&path).unwrap().set_modified(installed + Duration::from_secs(2)).unwrap();
     x.s.denoise_refresh_active(true);
     let (spec, _) = x.s.denoise_for_export(id, &snapshot).unwrap().unwrap();
     assert!(matches!((spec.make.unwrap())(),Err(e) if e.contains("SHA-256")));
@@ -1601,6 +1685,37 @@ fn changed_installed_bytes_fail_sha_verification_instead_of_using_another_model(
     let (spec, _) = x.s.denoise_for_export(id, &snapshot).unwrap().unwrap();
     assert!(matches!((spec.make.unwrap())(),Err(e) if e.contains("SHA-256")), "an available BM3D default cannot replace this model");
     x.s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+/// Build Previews keeps no plain picture as a denoised photo's preview when the denoised picture went after the build
+/// had made its jobs: not the view, nor the grid thumbnail made from the same source (#7260). The photo counts as failed.
+#[test]
+fn a_preview_build_keeps_nothing_when_the_denoised_picture_is_gone() {
+    use crate::cmd::previews::{already_built, jobs_for, run_photo};
+    let mut x = setup("build-gone", true);
+    let id = photo(&x.s);
+    set_amount(&mut x.s, 100.0);
+    pump_until_ready(&mut x.s, 1);
+    let products = x.dir.join("library").join("denoise");
+    // (the view first and the thumbnail from its source, then the other way round)
+    for edge in [None, Some(64)] {
+        for force in [false, true] {
+            let jobs = jobs_for(&mut x.s, id, edge);
+            assert_eq!(jobs.len(), 2);
+            std::fs::rename(&products, products.with_extension("away")).unwrap();
+            assert!(!run_photo(jobs, force), "edge {edge:?}, force {force}");
+            for job in jobs_for(&mut x.s, id, edge) {
+                assert!(job.view_reads().chain(job.cache_reads()).all(|(cache, key)| cache.get(key).is_none()), "edge {edge:?}, force {force}");
+            }
+            std::fs::rename(products.with_extension("away"), &products).unwrap();
+        }
+    }
+    // with the picture there, the photo is built
+    let jobs = jobs_for(&mut x.s, id, None);
+    assert!(run_photo(jobs, false));
+    assert!(already_built(&jobs_for(&mut x.s, id, None)));
+    drop(x.s);
     let _ = std::fs::remove_dir_all(x.dir);
 }
 

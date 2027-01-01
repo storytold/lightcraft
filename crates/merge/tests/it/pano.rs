@@ -5,7 +5,7 @@
 use lightcraft_merge::frame::Frame;
 use lightcraft_merge::linalg::{self, M3};
 use lightcraft_merge::no_progress;
-use lightcraft_merge::pano::{PanoOptions, Projection, stitch, stitch_with};
+use lightcraft_merge::pano::{PanoOptions, Projection, stitch, stitch_with, stitch_with_registered};
 use lightcraft_raster::Rgb32f;
 
 const THETA: f64 = 200.0; // degrees of longitude covered by the environment map
@@ -179,7 +179,7 @@ fn column_steps(img: &Rgb32f, alpha: &lightcraft_raster::Plane) -> Vec<Option<f3
                     n += 1;
                 }
             }
-            (n > h / 3).then(|| s / n as f32)
+            (n > h / 3).then_some(s / n as f32)
         })
         .collect()
 }
@@ -333,19 +333,27 @@ fn panoramas_keep_the_photos_resolution_unless_asked() {
 fn the_canvas_size_is_reported_before_the_stitch_and_a_refusal_ends_it() {
     let e = env();
     let shots = [(-8.0, 0.5, 0.3), (0.0, -0.4, 0.0), (8.0, 0.8, -0.4)];
-    let frames = || -> Vec<Frame> { shots.iter().map(|&(y, p, r)| shoot(&e, &rot(y, p, r), 800.0, 800, 600, 1.0)).collect() };
+    let frames = || {
+        let mut frames: Vec<_> = shots.iter().map(|&(y, p, r)| shoot(&e, &rot(y, p, r), 800.0, 800, 600, 1.0)).collect();
+        let blank = Rgb32f::from_fn(800, 600, |_, _| [0.2; 3]);
+        frames.insert(1, Frame::from_linear_rec2020(blank, None));
+        frames
+    };
     let opts = PanoOptions { projection: Projection::Perspective, ..Default::default() };
     let sum = 3.0 * 800.0 * 600.0 / 1e6;
     let seen = std::sync::Mutex::new(Vec::new());
-    let res = stitch_with(frames(), &opts, &no_progress, &|mp| {
-        seen.lock().unwrap().push(mp);
+    let res = stitch_with_registered(frames(), &opts, &no_progress, &|mp, used| {
+        seen.lock().unwrap().push((mp, used.to_vec()));
         Ok(())
     })
     .unwrap();
     let seen = seen.into_inner().unwrap();
     assert_eq!(seen.len(), 1);
-    assert!(seen[0] < sum, "overlapping photos: a canvas of {} MP under their {sum} MP", seen[0]);
-    assert!((seen[0] / res.native_megapixels - 1.0).abs() < 1e-6, "{} MP vs {}", seen[0], res.native_megapixels);
+    let (mp, used) = &seen[0];
+    assert_eq!(used, &[0, 2, 3], "the unregistered frame is absent from the callback");
+    assert_eq!(used, &res.used);
+    assert!(*mp < sum, "overlapping photos: a canvas of {mp} MP under their {sum} MP");
+    assert!((mp / res.native_megapixels - 1.0).abs() < 1e-6, "{mp} MP vs {}", res.native_megapixels);
     let err = stitch_with(frames(), &opts, &no_progress, &|_| Err("too big".into())).unwrap_err();
     assert_eq!(err, lightcraft_merge::MergeError::Refused("too big".into()));
 }

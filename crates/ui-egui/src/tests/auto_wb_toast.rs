@@ -191,6 +191,7 @@ fn a_kept_profile_and_a_kept_auto_white_balance_are_both_toasted() {
         group: "Toast Both".into(),
         file: String::new(),
         look: Some(lightcraft_engine::cmd::lut_profiles::LookInfo { camera_model: "Synthetic S1".into(), ..Default::default() }),
+        imported_as: None,
     });
     let mut preset = s.presets.iter().find(|p| p.id == "user.convert").unwrap().clone();
     (preset.id, preset.name) = ("user.convert-s1".into(), "Convert S1".into());
@@ -227,6 +228,7 @@ fn a_kept_profile_toast_keeps_a_live_auto_white_balance_warning() {
         group: "Toast Later".into(),
         file: String::new(),
         look: Some(lightcraft_engine::cmd::lut_profiles::LookInfo { camera_model: "Synthetic S1".into(), ..Default::default() }),
+        imported_as: None,
     });
     let mut preset = s.presets.iter().find(|p| p.id == "user.convert").unwrap().clone();
     (preset.id, preset.name) = ("user.later-s1".into(), "Later S1".into());

@@ -132,3 +132,179 @@ fn wb_selector_samples_the_pixel_under_the_pointer_on_a_warped_photo() {
         (wb.temp, wb.tint)
     );
 }
+
+/// Detail view with the Edit panel's Color section open on the fixture's photo.
+fn detail(lib: &crate::tests::fixtures::SyntheticLibrary) -> Headless {
+    let mut h = Headless::new(lib.app(), [1400.0, 900.0], 1.0);
+    let r = h.request("ui.set", json!({"view": "detail", "right": "edit"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.app.ui.open_sections = vec!["color".into()];
+    h.view.ctx.enable_accesskit();
+    h.settle(SETTLE);
+    h
+}
+
+fn run(h: &mut Headless, command: &str, params: serde_json::Value) {
+    let r = h.request("engine.execute", json!({"command": command, "params": params}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+}
+
+fn key(h: &mut Headless, name: &str, shift: bool) {
+    let r = h.request("ui.key", json!({"key": name, "shift": shift}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+}
+
+fn rect_of(h: &Headless, id: &str) -> Option<egui::Rect> {
+    h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| *r)
+}
+
+/// Rest the pointer at the fraction `(fx, fy)` of the photo on screen; where that is.
+fn point_at(h: &mut Headless, fx: f32, fy: f32) -> egui::Pos2 {
+    let image = rect_of(h, "canvas:image").expect("the photo on screen");
+    let at = image.min + egui::vec2(image.width() * fx, image.height() * fy);
+    let r = h.request("ui.move", json!({"x": at.x, "y": at.y}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+    at
+}
+
+fn tab_to_cursor(h: &mut Headless) {
+    for _ in 0..300 {
+        key(h, "tab", false);
+        if h.view.ctx.memory(|m| m.focused()) == Some(crate::canvas_keys::id("pick")) {
+            return;
+        }
+    }
+    panic!("Tab never reached the picker's cursor");
+}
+
+/// What the loupe reads out while it follows the keyboard cursor.
+fn read_out(h: &Headless) -> Option<String> {
+    let tree = h.view.accesskit.as_ref()?;
+    tree.nodes.iter().filter_map(|(_, n)| n.label()).find(|l| l.starts_with("White Balance selector reading: R ")).map(str::to_string)
+}
+
+#[test]
+fn with_close_after_a_pick_off_the_selector_stays_until_escape() {
+    let lib = crate::tests::fixtures::SyntheticLibrary::with_image("wb-stay", |_, _| [160, 140, 120, 255]);
+    let mut h = detail(&lib);
+    run(&mut h, "tool.wbOptions", json!({"autoDismiss": false}));
+    run(&mut h, "tool.wbPicker", json!({}));
+    let id = h.app.session.active().expect("an active photo");
+    let before = h.app.session.develop_of(id).unwrap_or_default().wb;
+    let r = h.request("ui.clickWidget", json!({"id": "canvas:image"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert_ne!(h.app.session.develop_of(id).unwrap_or_default().wb, before, "the click picks");
+    assert_eq!(h.app.ui.tool, "wbPicker", "and the selector stays");
+    key(&mut h, "escape", false);
+    assert_eq!(h.app.ui.tool, "");
+}
+
+#[test]
+fn the_loupe_follows_the_pointer_and_the_keyboard_cursor_and_reads_what_the_sample_command_reads() {
+    let lib = crate::tests::fixtures::SyntheticLibrary::new("wb-loupe");
+    let mut h = detail(&lib);
+    run(&mut h, "tool.wbPicker", json!({}));
+    let at = point_at(&mut h, 0.2, 0.3);
+    let by_pointer = rect_of(&h, "wbLoupe").expect("a loupe by the pointer");
+    assert!(!by_pointer.contains(at), "beside the point, not over it: {by_pointer:?} {at:?}");
+
+    tab_to_cursor(&mut h);
+    let centre = rect_of(&h, "wbLoupe").expect("a loupe by the cursor");
+    assert_ne!(centre.min, by_pointer.min, "the cursor that just took the focus has the loupe");
+    key(&mut h, "right", true);
+    key(&mut h, "down", true);
+    let moved = rect_of(&h, "wbLoupe").expect("a loupe by the cursor");
+    assert_ne!(moved.min, centre.min, "and it moves with the cursor");
+
+    assert!(h.step_until(SETTLE, |h| read_out(h).is_some()), "the reading is read out");
+    // the cursor went one big step right and down from the centre
+    let step = crate::canvas_keys::BIG_STEP;
+    let r = h.app.session.execute("develop.wbSample", &json!({"x": 0.5 + step, "y": 0.5 + step})).expect("a reading");
+    let v: Vec<i64> = r["rgb"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap().round() as i64).collect();
+    let expected = format!("R {}  G {}  B {} %", v[0], v[1], v[2]);
+    let read = read_out(&h).expect("the reading");
+    assert!(read.ends_with(&expected), "the loupe reads {read:?}, the command {expected:?}");
+}
+
+#[test]
+fn with_the_loupe_off_there_is_none() {
+    let lib = crate::tests::fixtures::SyntheticLibrary::new("wb-no-loupe");
+    let mut h = detail(&lib);
+    run(&mut h, "tool.wbOptions", json!({"loupe": false}));
+    run(&mut h, "tool.wbPicker", json!({}));
+    point_at(&mut h, 0.4, 0.4);
+    assert_eq!(rect_of(&h, "wbLoupe"), None);
+}
+
+/// The tools that read a colour from the photo do nothing on the empty canvas beside it, and stay armed: such a point was
+/// taken for one on the photo's edge. The same gesture just inside the edge does its work. A targeted drag counts by where it
+/// began, also when it crosses the edge at once.
+#[test]
+fn a_pick_beside_the_photo_changes_nothing() {
+    let lib = crate::tests::fixtures::SyntheticLibrary::with_image("pick-beside", |_, _| [150, 128, 110, 255]);
+    let mut h = detail(&lib);
+    let photo = h.app.session.active().expect("an active photo");
+    let image = rect_of(&h, "canvas:image").expect("the photo on screen");
+    let mut wrong = Vec::new();
+    for tool in ["wbPicker", "mixerPicker", "pointColor", "tat:lum"] {
+        for (x, picks) in [(image.left() - 12.0, false), (image.left() + 12.0, true)] {
+            h.app.ui.tool = tool.into();
+            h.step();
+            let before = h.app.session.develop_of(photo);
+            let y = image.center().y;
+            let to = if tool.starts_with("tat:") { (x + (image.left() - x) * 4.0, y - 60.0) } else { (x, y) };
+            let r = h.request("ui.drag", json!({"x": x, "y": y, "toX": to.0, "toY": to.1, "steps": 2}), T);
+            assert_eq!(r["ok"], true, "{r}");
+            h.settle(SETTLE);
+            let changed = h.app.session.develop_of(photo) != before;
+            if changed != picks || (!picks && h.app.ui.tool != tool) {
+                wrong.push((tool, picks));
+            }
+        }
+    }
+    assert_eq!(wrong, [], "(tool, whether the gesture was on the photo)");
+}
+
+/// A targeted drag whose tool is put away while the button is held doesn't come back: a later drag from beside the photo
+/// used to go on with it, at the point it was pressed on.
+#[test]
+fn a_targeted_drag_left_by_its_tool_is_not_taken_up_from_beside_the_photo() {
+    let lib = crate::tests::fixtures::SyntheticLibrary::with_image("drag-left", |_, _| [150, 128, 110, 255]);
+    let mut h = detail(&lib);
+    let photo = h.app.session.active().expect("an active photo");
+    let image = rect_of(&h, "canvas:image").expect("the photo on screen");
+    let unedited = h.app.session.develop_of(photo);
+    h.app.ui.tool = "tat:lum".into();
+    h.step();
+    for (kind, y) in [("down", 0.6), ("move", 0.5), ("move", 0.4)] {
+        let r = h.request("ui.pointer", json!({"events": [{"kind": kind, "x": 0.5, "y": y}]}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+    }
+    let dragged = h.app.session.develop_of(photo);
+    assert_ne!(dragged, unedited, "the drag adjusts the photo");
+    h.app.run("view.back", json!({})).unwrap();
+    assert_eq!(h.app.ui.tool, "");
+    h.step();
+    h.request("ui.pointer", json!({"events": [{"kind": "up", "x": 0.5, "y": 0.4}]}), T);
+    h.step();
+
+    h.app.ui.tool = "tat:lum".into();
+    h.step();
+    let (x, y) = (image.left() - 12.0, image.center().y);
+    let r = h.request("ui.drag", json!({"x": x, "y": y, "toX": x, "toY": y - 60.0, "steps": 4}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert_eq!(h.app.session.develop_of(photo), dragged);
+    // what it did up to there is one step
+    assert!(h.app.session.interaction.is_none());
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.develop_of(photo), unedited);
+}

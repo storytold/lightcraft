@@ -175,6 +175,22 @@ fn hdr_histogram_shows_the_range_above_sdr_white_on_a_fixed_scale() {
     assert!(render(&src, &raw(), &hdr_on(3.0), &req).histogram.hdr.is_none());
 }
 
+#[test]
+fn hdr_histogram_during_mixer_preview_omits_the_previewed_edit() {
+    let src = sunset();
+    let info = raw();
+    let req = RenderRequest::fit(240, 240);
+    let histogram = |s: &DevelopSettings, req: &RenderRequest| crate::hdr_histogram(&src, &info, s, req).expect("an HDR histogram");
+    let mut s = hdr_on(3.0);
+    let original = histogram(&s, &req);
+
+    s.mixer.orange.sat = -100.0;
+    assert_ne!(histogram(&s, &req), original, "the orange saturation edit changes the histogram");
+
+    let preview = RenderRequest { overlay: crate::Overlay::MixerBand { band: 1, sat: true }, ..req };
+    assert_eq!(histogram(&s, &preview), original, "the mixer preview uses the histogram before the orange edit");
+}
+
 /// A profile made for SDR only (`crs:SupportsHighDynamicRange="False"`) shapes the range up to SDR white: in an HDR
 /// render its look's darkening vignette (a Paint Overlay at -100) darkens that part and leaves the excess above it,
 /// where an ordinary profile's look darkens the whole value as before.

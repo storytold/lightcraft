@@ -18,8 +18,9 @@ use std::sync::Arc;
 
 use js_sys::{Array, Object, Reflect, Uint8Array, Uint32Array};
 use lightcraft_engine::catalog::PhotoId;
-use lightcraft_engine::media::{RenderJob, RenderResult, SourceLevel};
+use lightcraft_engine::media::{DecodedShape, RenderJob, RenderResult, SourceLevel};
 use lightcraft_engine::pipeline::Rendered;
+use lightcraft_engine::pipeline::upright::Solved;
 use lightcraft_preview::{Hash128, PreviewCache};
 use lightcraft_raster::{Histogram, Rgba8};
 use lightcraft_ui_egui::render::{RenderOffload, Slot};
@@ -96,7 +97,7 @@ async fn handle(scope: &web_sys::DedicatedWorkerGlobalScope, backend: Option<Bac
     // sent (the order the main thread's mirror of this worker followed)
     let job = job.and_then(|job| CORE.with(|c| c.borrow_mut().receive_profile(&job)).map(|()| job));
     let mut transfer = Array::new();
-    let result: Result<(Rendered, u32), String> = async {
+    let result: Result<(Rendered, Option<Solved>, Option<DecodedShape>, u32), String> = async {
         let job = job?;
         let mut cache_miss = false;
         // cached thumbnail?
@@ -113,7 +114,7 @@ async fn handle(scope: &web_sys::DedicatedWorkerGlobalScope, backend: Option<Bac
             match cached {
                 Some(image) => {
                     let histogram = Histogram::of_srgb8(&image);
-                    return Ok((Rendered { image, histogram, deep: None }, 0));
+                    return Ok((Rendered { image, histogram, deep: None, alpha: None }, None, None, 0));
                 }
                 None => cache_miss = true,
             }
@@ -126,7 +127,7 @@ async fn handle(scope: &web_sys::DedicatedWorkerGlobalScope, backend: Option<Bac
             },
             None => None,
         };
-        let rendered = CORE.with(|c| c.borrow_mut().render(&job, original.as_deref()))?;
+        let (rendered, solved, shape) = CORE.with(|c| c.borrow_mut().render_decoded(&job, original.as_deref()))?;
         let mut stored = 0;
         if let (Some(b), Some(key)) = (&backend, job.thumb_key())
             && let Some(jpeg) = lightcraft_preview::encode_jpeg(&rendered.image)
@@ -136,11 +137,11 @@ async fn handle(scope: &web_sys::DedicatedWorkerGlobalScope, backend: Option<Bac
                 Err(e) => log::warn!("thumbnail cache write: {e}"),
             }
         }
-        Ok((rendered, stored))
+        Ok((rendered, solved, shape, stored))
     }
     .await;
     match result {
-        Ok((r, stored)) => {
+        Ok((r, solved, shape, stored)) => {
             let rgba = Uint8Array::from(r.image.as_bytes().as_ref());
             let h = &r.histogram;
             let hist = Uint32Array::from(h.to_words().as_slice());
@@ -150,6 +151,12 @@ async fn handle(scope: &web_sys::DedicatedWorkerGlobalScope, backend: Option<Bac
             set(&out, "rgba", &rgba);
             set(&out, "hist", &hist);
             set(&out, "stored", &stored.into());
+            if let Some(shape) = shape.and_then(|s| serde_json::to_string(&s).ok()) {
+                set(&out, "shape", &shape.into());
+            }
+            if let Some(solved) = solved.and_then(|solved| serde_json::to_string(&solved).ok()) {
+                set(&out, "upright", &solved.into());
+            }
             transfer = Array::of2(&rgba.buffer(), &hist.buffer());
         }
         Err(e) => {
@@ -170,6 +177,8 @@ struct Busy {
     disk_key: Option<String>,
     namespace: u64,
     request_id: u64,
+    source_key: Option<Hash128>,
+    last_read: u64,
     cache_generation: u64,
     id: u32,
     slot: Slot,
@@ -328,6 +337,7 @@ impl Workers {
                 let r = RenderResult {
                     request_id: b.request_id,
                     source_key: None,
+                    last_read: 0,
                     photo: b.photo,
                     level: b.level,
                     key: b.key,
@@ -338,6 +348,8 @@ impl Workers {
                     display: None,
                     frame: None,
                     slide_photo: None,
+                    decoded: None,
+                    solved_upright: None,
                 };
                 g.done.push((b.slot, r, 0.0));
             }
@@ -362,7 +374,7 @@ impl Workers {
             let rgba = Uint8Array::new(&get(&data, "rgba")).to_vec();
             let hist = Uint32Array::new(&get(&data, "hist")).to_vec();
             match (Rgba8::from_bytes(wd, ht, &rgba), Histogram::from_words(&hist)) {
-                (Some(image), Some(histogram)) => Ok(Rendered { image, histogram, deep: None }),
+                (Some(image), Some(histogram)) => Ok(Rendered { image, histogram, deep: None, alpha: None }),
                 _ => Err("render worker: bad image".to_string()),
             }
         } else {
@@ -422,7 +434,8 @@ impl Workers {
             b.slot,
             RenderResult {
                 request_id: b.request_id,
-                source_key: None,
+                source_key: b.source_key,
+                last_read: b.last_read,
                 photo: b.photo,
                 level: b.level,
                 key: b.key,
@@ -433,6 +446,8 @@ impl Workers {
                 display: None,
                 frame: None,
                 slide_photo,
+                decoded: get(&data, "shape").as_string().and_then(|s| serde_json::from_str(&s).ok()),
+                solved_upright: get(&data, "upright").as_string().and_then(|solved| serde_json::from_str(&solved).ok()),
             },
             ms,
         ));
@@ -479,16 +494,19 @@ impl RenderOffload for Workers {
             let r = RenderResult {
                 request_id: job.request_id,
                 source_key: job.source_key,
+                last_read: job.last_read,
                 photo: job.photo,
                 level: job.level,
                 key: job.key,
-                rendered: Ok(Rendered { image, histogram, deep: None }),
+                rendered: Ok(Rendered { image, histogram, deep: None, alpha: None }),
                 gpu_fallback: None,
                 loaded: None,
                 quick: None,
                 display: None,
                 frame: None,
                 slide_photo: None,
+                decoded: None,
+                solved_upright: None,
             };
             g.done.push((slot, r, 0.0));
             return None;
@@ -542,6 +560,8 @@ impl RenderOffload for Workers {
             disk_key,
             namespace,
             request_id: job.request_id,
+            source_key: job.source_key,
+            last_read: job.last_read,
             cache_generation: job.cache_generation,
             id,
             slot,

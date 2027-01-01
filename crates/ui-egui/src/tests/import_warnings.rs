@@ -283,7 +283,7 @@ fn a_single_photo_warning_is_capped_too() {
 fn upright_lines_that_say_the_same_are_one_counted_line() {
     let (h, dir, text) = import_with(
         "upright-same",
-        &["crs:PerspectiveUpright=\"0\" crs:UprightTransform_1=\"a{i}\"", "crs:PerspectiveUpright=\"5\" crs:UprightTransform_1=\"b{i}\""],
+        &["crs:PerspectiveUpright=\"9\" crs:UprightTransform_1=\"a{i}\"", "crs:PerspectiveUpright=\"5\" crs:UprightTransform_1=\"b{i}\""],
     );
     assert_eq!(h.app.session.catalog.len(), 2, "both photos imported");
     assert!(text.contains("Import warnings (2):"), "{text}");
