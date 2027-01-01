@@ -127,15 +127,26 @@ impl SidecarEnding {
 pub(crate) fn one_file(a: &Path, b: &Path) -> bool {
     use crate::rename::MoveFs;
     let listed = |p: &Path| crate::rename::RealFs.listed(p);
-    one_file_with(a, b, |_, _| !(listed(a) && listed(b)))
+    one_file_with(a, b, |_, _| a.is_file() && b.is_file() && !(listed(a) && listed(b)))
 }
 
 fn one_file_with(a: &Path, b: &Path, aliases: impl FnOnce(&std::ffi::OsStr, &std::ffi::OsStr) -> bool) -> bool {
     let (Some(name_a), Some(name_b)) = (a.file_name(), b.file_name()) else { return false };
-    if name_a == name_b {
-        return true;
-    }
-    name_a.to_string_lossy().to_lowercase() == name_b.to_string_lossy().to_lowercase() && a.is_file() && b.is_file() && aliases(name_a, name_b)
+    name_a == name_b || (name_a.to_string_lossy().to_lowercase() == name_b.to_string_lossy().to_lowercase() && aliases(name_a, name_b))
+}
+
+/// Compare spellings during a save. A listing can miss an entry that moved while it was being read, so an alias
+/// also needs current evidence that both names lead to the same regular file through the same directory entry.
+fn same_listed_sidecar(a: &Path, b: &Path, listed: impl Fn(&std::ffi::OsStr) -> Option<bool>) -> bool {
+    use lightcraft_catalog::safe_file::{has_multiple_links, same_file_identity};
+    one_file_with(a, b, |name_a, name_b| {
+        let plain = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file());
+        plain(a)
+            && plain(b)
+            && listed(name_a).zip(listed(name_b)).is_some_and(|(a, b)| !a || !b)
+            && same_file_identity(a, b) == Some(true)
+            && (!has_multiple_links(a) || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b))
+    })
 }
 
 /// [`one_file`], going through the folder only when nothing else tells, as it is asked for each photo of an import. Two
@@ -2720,7 +2731,7 @@ impl Session {
             crate::rename::listed_names(&preferred, names)
         });
         let listed = |name: &std::ffi::OsStr| spellings.as_ref().and_then(|names| names.get(name).copied());
-        let same_file = |a: &Path, b: &Path| one_file_with(a, b, |a, b| listed(a).zip(listed(b)).is_some_and(|(a, b)| !a || !b));
+        let same_file = |a: &Path, b: &Path| same_listed_sidecar(a, b, listed);
         let path = existing
             .iter()
             .find(|path| path.file_name().and_then(listed).unwrap_or(true))
@@ -3173,6 +3184,34 @@ mod tests {
                 }
             }
             let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_sidecar_that_returns_after_the_save_listing_keeps_its_own_entry() {
+        let dir = crate::tests::TestDir::new("sidecar-returned-after-listing");
+        let target = dir.join("photo.xmp");
+        let recorded = dir.join("photo.XMP");
+        std::fs::write(&target, b"unread packet").unwrap();
+        if recorded.exists() {
+            lightcraft_testkit::skip!(System, "this folder can't hold photo.XMP and photo.xmp");
+            return;
+        }
+        for linked in [false, true] {
+            if linked {
+                std::fs::hard_link(&target, &recorded).unwrap();
+            } else {
+                std::fs::write(&recorded, b"read packet").unwrap();
+            }
+            let names = [&target, &recorded].into_iter().map(|path| path.file_name().unwrap().to_owned()).collect();
+            let held = dir.join("photo.held");
+            std::fs::rename(&recorded, &held).unwrap();
+            let snapshot = crate::rename::listed_names(&target, names).unwrap();
+            std::fs::rename(&held, &recorded).unwrap();
+            let listed = |name: &std::ffi::OsStr| snapshot.get(name).copied();
+            assert_eq!(listed(recorded.file_name().unwrap()), Some(false));
+            assert!(!super::same_listed_sidecar(&recorded, &target, listed), "linked = {linked}");
+            std::fs::remove_file(&recorded).unwrap();
         }
     }
 
