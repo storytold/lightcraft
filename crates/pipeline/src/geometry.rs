@@ -286,7 +286,7 @@ impl Frame {
     /// Whether both frames show each pixel of the photo at the same place, crop and flips aside: what a control changes
     /// that only brightens the photo, or has no effect now (its section or the lens profile is off), is the same, and so
     /// are lens warps that move nothing, on their own or by undoing each other. Compared where the warps put a grid of
-    /// points, not by their coefficients.
+    /// points, not by their coefficients, and only rounding apart: the smallest change of a slider is a change.
     pub fn same_mapping(&self, other: &Frame) -> bool {
         if (self.orient, self.ow, self.oh) != (other.orient, other.ow, other.oh) {
             return false;
@@ -296,7 +296,8 @@ impl Frame {
         }
         let identity = Warp::identity(self.ow, self.oh);
         let (a, b) = (self.warp.as_ref().unwrap_or(&identity), other.warp.as_ref().unwrap_or(&identity));
-        let near = 1e-6 * self.ow.max(self.oh);
+        // above what `f64` arithmetic leaves between equivalent warps, far below any edit of a control
+        let near = 1e-9 * self.ow.max(self.oh);
         // (bits first: a broken warp's infinite or NaN positions are the same where both have them)
         let same = |x: f64, y: f64| x.to_bits() == y.to_bits() || (x - y).abs() <= near;
         const N: u32 = 32;

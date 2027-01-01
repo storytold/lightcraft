@@ -249,6 +249,21 @@ fn only_lens_settings_that_warp_fit_the_crop() {
     assert!(smaller(crop(&s).rect, whole) && fits(&s), "{:?}", crop(&s).rect);
 }
 
+/// A fraction of a slider's step moves the pixels very little, but is an edit of the warp all the same: a crop drawn by
+/// hand over the blank is fitted again.
+#[test]
+fn a_fractional_warp_change_fits_a_hand_drawn_crop() {
+    let whole = Rect::new(0.0, 0.0, 1.0, 1.0);
+    for (control, value) in [("geometry.offsetY", 25.0), ("optics.distortion", -25.0)] {
+        let mut s = Session::with_demo();
+        constrain(&mut s, true);
+        s.execute("develop.set", &json!({"control": control, "value": value})).unwrap();
+        s.execute("crop.set", &json!({"rect": [0.0, 0.0, 1.0, 1.0]})).unwrap();
+        s.execute("develop.set", &json!({"control": control, "value": value + 0.0003})).unwrap();
+        assert!(smaller(crop(&s).rect, whole) && fits(&s), "{control}: {:?}", crop(&s).rect);
+    }
+}
+
 /// An offset that takes the crop's centre off the photo leaves no centred crop: the stored one moves onto the photo,
 /// where the render keeps it, and where no part of it is on the photo it stays as it was asked for.
 #[test]
