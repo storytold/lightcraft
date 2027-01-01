@@ -112,9 +112,12 @@ thread_local! {
     static NO_FULL_FLUSH: Cell<bool> = const { Cell::new(false) };
     #[cfg(test)]
     static REFUSE_REOPEN: Cell<bool> = const { Cell::new(false) };
-    /// Plain `fsync` fallbacks on regular files (not folders: `sync_dir` uses `sync_file` too).
+    /// Plain `fsync` fallbacks on regular files.
     #[cfg(all(test, unix))]
     static FILE_PLAIN_FSYNCS: Cell<u64> = const { Cell::new(0) };
+    /// Plain `fsync` fallbacks on directories.
+    #[cfg(all(test, unix))]
+    static DIR_PLAIN_FSYNCS: Cell<u64> = const { Cell::new(0) };
 }
 
 /// How many file and folder syncs this module made **on the calling thread** (for tests: a
@@ -129,8 +132,17 @@ pub fn syncs_on_this_thread() -> u64 {
 /// although a plain `fsync` works there (issue #6390): such a volume gets that `fsync`, the
 /// strongest flush it offers. Any other error, or a failing `fsync`, fails the sync.
 pub fn sync_file(f: &File) -> io::Result<()> {
+    sync_file_mode(f, false)
+}
+
+/// Like [`sync_file`], with `sync_data` instead of `sync_all` for log appends and their rollbacks.
+pub(crate) fn sync_data_file(f: &File) -> io::Result<()> {
+    sync_file_mode(f, true)
+}
+
+fn sync_file_mode(f: &File, data_only: bool) -> io::Result<()> {
     SYNCS.with(|c| c.set(c.get() + 1));
-    let r = full_flush(f);
+    let r = full_flush(f, data_only);
     #[cfg(unix)]
     if let Err(e) = &r
         && full_flush_unsupported(e)
@@ -140,12 +152,43 @@ pub fn sync_file(f: &File) -> io::Result<()> {
     r
 }
 
-fn full_flush(f: &File) -> io::Result<()> {
+fn full_flush(f: &File, data_only: bool) -> io::Result<()> {
     #[cfg(all(test, unix))]
     if NO_FULL_FLUSH.with(Cell::get) {
         return Err(io::Error::from_raw_os_error(rustix::io::Errno::NOTSUP.raw_os_error()));
     }
-    f.sync_all()
+    if data_only { f.sync_data() } else { f.sync_all() }
+}
+
+/// Tests: how many plain `fsync` fallbacks on regular files happened on the calling thread.
+#[cfg(all(test, unix))]
+pub(crate) fn plain_fsyncs() -> u64 {
+    FILE_PLAIN_FSYNCS.with(Cell::get)
+}
+
+/// Tests: how many plain `fsync` fallbacks on directories happened on the calling thread.
+#[cfg(all(test, unix))]
+pub(crate) fn dir_plain_fsyncs() -> u64 {
+    DIR_PLAIN_FSYNCS.with(Cell::get)
+}
+
+/// Tests: while the guard lives, every full flush on the calling thread returns `ENOTSUP`,
+/// as `F_FULLFSYNC` does on an SMB share mounted by macOS.
+#[cfg(all(test, unix))]
+pub(crate) fn full_sync_unsupported() -> NoFullSync {
+    NO_FULL_FLUSH.with(|c| c.set(true));
+    NoFullSync(())
+}
+
+/// Ends a [`full_sync_unsupported`] when dropped.
+#[cfg(all(test, unix))]
+pub(crate) struct NoFullSync(());
+
+#[cfg(all(test, unix))]
+impl Drop for NoFullSync {
+    fn drop(&mut self) {
+        NO_FULL_FLUSH.with(|c| c.set(false));
+    }
 }
 
 /// The volume has no full flush: ENOTSUP (smbfs) or EOPNOTSUPP.
@@ -159,8 +202,12 @@ fn full_flush_unsupported(e: &io::Error) -> bool {
 #[cfg(unix)]
 fn plain_fsync(f: &File) -> io::Result<()> {
     #[cfg(test)]
-    if f.metadata().is_ok_and(|m| m.is_file()) {
-        FILE_PLAIN_FSYNCS.with(|c| c.set(c.get() + 1));
+    if let Ok(metadata) = f.metadata() {
+        if metadata.is_file() {
+            FILE_PLAIN_FSYNCS.with(|c| c.set(c.get() + 1));
+        } else if metadata.is_dir() {
+            DIR_PLAIN_FSYNCS.with(|c| c.set(c.get() + 1));
+        }
     }
     loop {
         match rustix::fs::fsync(f) {
@@ -337,8 +384,8 @@ fn parent_of(path: &Path) -> &Path {
     path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."))
 }
 
-/// Make a rename or a new name in `dir` durable (POSIX). Opening a directory fails on Windows,
-/// where NTFS journals the rename itself, so errors are ignored.
+/// Best-effort directory flush after a rename or creation, using the [`sync_file`] fallback on
+/// Unix. Opening a directory fails on Windows, where NTFS journals the rename itself.
 pub fn sync_dir(dir: &Path) {
     if let Ok(d) = File::open(dir) {
         let _ = sync_file(&d);

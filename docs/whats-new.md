@@ -42,7 +42,8 @@
   packets/Extended XMP included. PSD EXIF data 2 (resource 1059) is checked too. Photoshop files (PSD/PSB), WebP,
   TIFF/TIFF raws, Fujifilm RAF, Canon CR3, JPEG XL containers and HEIF/AVIF get the same complete-inventory check.
   Truncated or malformed metadata, unknown formats and an XMP packet too large to read in full are refused too,
-  because they can't be shown to be free of location. Empty place fields still export.
+  because they can't be shown to be free of location. So is a JPEG XL converted losslessly from a JPEG, which keeps
+  some of the JPEG's metadata compressed. Empty place fields still export.
 
 ### A converted negative keeps its highlights for the Edit panel
 - Tones that Convert Negative puts above white are no longer lost: lowering Exposure or Highlights in Edit brings them
@@ -771,6 +772,13 @@
   export. The profile now gives the same colours everywhere, highlights of an HDR photo included. sRGB exports are
   unchanged (issue #7331).
 
+### A background result is not applied after its edit has ended
+
+- **When you or an agent end an edit, background work asked for as part of it no longer lands afterwards.** Read
+  Metadata from File, Reload from Disk, Auto Settings, Auto Fix, converting several negatives, measuring a roll and Find
+  Similar Photos still applied their result when the `interaction` the call named ended while the files were being
+  read. Nothing is applied now, and a message says why (issue #7246).
+
 ### Reading a folder's metadata keeps edits made meanwhile to virtual copies
 - While `folder.readMetadata` reads a folder in the background, an edit of a virtual copy whose photo's file has changed
   no longer disappears when the read ends (issue #7445).
@@ -804,6 +812,12 @@
 
 ### See where you are in the photos
 The bottom bar shows which photo of the grid and filmstrip is active, such as 612 / 1807. It follows the sort order and the filter, and is left out when the window is too narrow for it.
+
+### Skin and red clothes no longer turn yellow in snow photos
+- LightCraft learns a raw's starting colour from the JPEG the camera stored in it. A photo of almost only white and blue,
+  such as people in the snow, has too little red to learn from, and its few reds, pinks and faces could come out yellow
+  or green. Such a colour is now refused, and the photo starts from its camera's measured colour where LightCraft has
+  one, or else from the average colour of the cameras it knows (issue #7421).
 
 ## 0.24.0 (2026-12-24)
 

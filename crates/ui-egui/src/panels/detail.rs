@@ -938,9 +938,12 @@ fn prefetch_neighbours(app: &mut LightcraftApp, main_area: Rect, ppp: f32, textu
         if app.renderer.prefetch_asked(slot, job.key) {
             continue;
         }
-        room -= 1;
         app.renderer.prefetch(slot, job, PREFETCH_PRIORITY);
-        app.renderer.note_ahead_cost(slot, cost);
+        // (nothing runs for one whose view is kept already)
+        if app.renderer.is_pending(slot) {
+            room -= 1;
+            app.renderer.note_ahead_cost(slot, cost);
+        }
     }
 }
 
