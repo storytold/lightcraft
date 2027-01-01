@@ -2019,6 +2019,21 @@ fn inherit_scan_failures(
     }
 }
 
+fn note_unmeasured(
+    unmeasured: &mut BTreeMap<PhotoId, Option<String>>,
+    p: &Photo,
+    already_unmeasured: bool,
+    use_import_look: bool,
+    failures: &HashMap<PhotoId, Unmeasured>,
+    committed: &HashMap<PhotoId, Unmeasured>,
+) {
+    if !already_unmeasured && !p.is_video() && crate::import::needs_measuring(&p.develop) {
+        let failure = failures.get(&p.id).or_else(|| committed.get(&p.id));
+        let reason = failure.and_then(|failure| if use_import_look { failure.look.clone() } else { failure.settings.clone() });
+        unmeasured.insert(p.id, reason);
+    }
+}
+
 fn stage_existing(ops: &mut Vec<Op>, before: &Photo, p: &Photo, promoted: bool) {
     if before.kind != p.kind || before.import_look != p.import_look {
         // Repair older imports with existing reversible operations. Removing just the
@@ -2440,11 +2455,7 @@ impl LightroomApply {
             let was_local = p.local;
             p.local = false;
             let photo_id = p.id;
-            if !already_unmeasured && !p.is_video() && crate::import::needs_measuring(&p.develop) {
-                let failure = scan_failures.get(&p.id).or_else(|| self.rows.scan_failures.get(&p.id));
-                let reason = failure.and_then(|failure| if reset { failure.look.clone() } else { failure.settings.clone() });
-                unmeasured.insert(p.id, reason);
-            }
+            note_unmeasured(&mut unmeasured, &p, already_unmeasured, reset, &scan_failures, &self.rows.scan_failures);
             // A record an earlier release stored with Lightroom's zeroed date keeps it when this import's
             // value is left out too. `SetCaptured` would refuse it and the whole batch, and a new virtual
             // copy cloned from `planned` below would store it through `AddPhoto`, so clear it first. A new
