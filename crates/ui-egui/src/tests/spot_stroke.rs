@@ -85,6 +85,132 @@ fn a_fast_stroke_has_no_gaps_and_starts_at_the_press() {
     }
 }
 
+fn primary(pos: egui::Pos2, pressed: bool) -> egui::Event {
+    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }
+}
+
+#[test]
+fn a_flick_with_its_first_move_on_the_release_pass_draws_a_stroke() {
+    let mut h = remove_tool();
+    for tool in ["remove", "heal", "clone", "fill"] {
+        h.app.ui.tool = tool.into();
+        let img = h.app.image_rect.expect("photo drawn");
+        let (a, b) = (img.lerp_inside(egui::vec2(0.3, 0.4)), img.lerp_inside(egui::vec2(0.6, 0.4)));
+        h.events.extend([egui::Event::PointerMoved(a), primary(a, true), egui::Event::PointerMoved(b), primary(b, false)]);
+        h.step();
+        assert!(spots(&h).is_empty(), "the press alone does not add a spot");
+        h.step();
+        let s = spots(&h);
+        assert_eq!(s.len(), 1, "the flick paints with {tool}");
+        let p = &s[0].points;
+        assert!(p.len() > 2, "the flick is interpolated");
+        assert!((p[0].x - 0.3).abs() < 0.001, "starts at the press: {:?}", p[0]);
+        assert!((p[p.len() - 1].x - 0.6).abs() < 0.001, "ends at the release: {:?}", p[p.len() - 1]);
+        h.app.run("spot.delete", json!({"index": 0})).expect("remove test spot");
+        h.step();
+    }
+}
+
+#[test]
+fn a_stroke_keeps_batched_turns_and_stops_before_the_next_press() {
+    let mut h = remove_tool();
+    pointer(&mut h, "down", 0.2, 0.25);
+    pointer(&mut h, "drag", 0.45, 0.25);
+    let img = h.app.image_rect.expect("photo drawn");
+    let at = |x, y| img.lerp_inside(egui::vec2(x, y));
+    h.events.extend([
+        egui::Event::PointerMoved(at(0.45, 0.65)),
+        egui::Event::PointerMoved(at(0.7, 0.65)),
+        primary(at(0.75, 0.65), false),
+        egui::Event::PointerMoved(at(0.85, 0.3)),
+        primary(at(0.85, 0.3), true),
+        primary(at(0.85, 0.3), false),
+    ]);
+    h.step();
+    let s = spots(&h);
+    assert_eq!(s.len(), 1, "the first release finishes the stroke");
+    let points = &s[0].points;
+    assert!(points.iter().any(|q| (q.x - 0.45).hypot(q.y - 0.65) < 0.01), "the stroke goes through the batched turn");
+    let end = points.last().expect("stroke points");
+    assert!((end.x - 0.75).hypot(end.y - 0.65) < 0.01, "the stroke ends at its release: {end:?}");
+    assert!(points.iter().all(|q| q.x < 0.76), "no paint follows the release");
+    h.step();
+    let s = spots(&h);
+    assert_eq!(s.len(), 2, "the next press has its own stroke");
+    assert_eq!(s[1].points.len(), 1, "the next stroke is a click");
+}
+
+#[test]
+fn a_tiny_brush_keeps_a_turn_shorter_than_two_screen_points() {
+    let mut h = remove_tool();
+    h.app.ui.remove_size = 0.001;
+    pointer(&mut h, "down", 0.3, 0.4);
+    pointer(&mut h, "drag", 0.6, 0.4);
+    let img = h.app.image_rect.expect("photo drawn");
+    let at = img.lerp_inside(egui::vec2(0.6, 0.4));
+    let tip = at + egui::vec2(0.0, 1.8);
+    h.events.extend([egui::Event::PointerMoved(tip), egui::Event::PointerMoved(at), primary(at, false)]);
+    h.step();
+    let s = spots(&h);
+    assert_eq!(s.len(), 1);
+    let radius = s[0].size as f32 * img.width().max(img.height());
+    assert!(radius < tip.distance(at), "the original line does not cover the tip");
+    assert!(
+        s[0].points.iter().any(|q| img.lerp_inside(egui::vec2(q.x as f32, q.y as f32)).distance(tip) < radius / 2.0),
+        "the stored stroke reaches the tip of the short excursion"
+    );
+}
+
+#[test]
+fn a_stroke_released_in_full_screen_preview_cannot_join_the_next_click() {
+    let mut h = remove_tool();
+    pointer(&mut h, "down", 0.3, 0.4);
+    pointer(&mut h, "drag", 0.5, 0.4);
+    h.app.run("view.fullScreenPreview", json!({})).expect("enter preview");
+    h.events.push(primary(egui::Pos2::ZERO, false));
+    h.step();
+    h.app.run("view.fullScreenPreview", json!({})).expect("exit preview");
+    h.app.ui.tool = "remove".into();
+    h.settle(T);
+    assert!(spots(&h).is_empty(), "the unfinished stroke was dropped");
+    pointer(&mut h, "down", 0.75, 0.65);
+    pointer(&mut h, "up", 0.75, 0.65);
+    let s = spots(&h);
+    assert_eq!(s.len(), 1);
+    assert_eq!(s[0].points.len(), 1, "only the click was painted");
+    let q = s[0].points[0];
+    assert!((q.x - 0.75).hypot(q.y - 0.65) < 0.01, "the new spot is at the click: {q:?}");
+}
+
+#[test]
+fn a_stroke_is_dropped_when_the_photo_changes_between_passes() {
+    let mut h = remove_tool();
+    let a = h.app.session.active().expect("active photo");
+    let b = h.app.session.visible_cloned().into_iter().find(|&id| id != a).expect("a second photo");
+    pointer(&mut h, "down", 0.3, 0.4);
+    pointer(&mut h, "drag", 0.5, 0.4);
+    h.app.run("library.select", json!({"ids": [b.0]})).expect("select another photo");
+    assert_eq!(h.app.session.active(), Some(b));
+    h.app.run("library.select", json!({"ids": [a.0]})).expect("return to the starting photo");
+    pointer(&mut h, "up", 0.7, 0.4);
+    assert!(spots(&h).is_empty(), "the earlier stroke lost its photo when the selection changed");
+    assert!(h.app.session.develop_of(b).expect("settings").spots.is_empty());
+}
+
+#[test]
+fn a_screenshot_keeps_the_held_paint_stroke() {
+    let mut h = remove_tool();
+    pointer(&mut h, "down", 0.3, 0.4);
+    pointer(&mut h, "drag", 0.5, 0.4);
+    let ctx = h.view.ctx.clone();
+    h.app.headless_screenshot(&ctx, false);
+    pointer(&mut h, "up", 0.7, 0.4);
+    let s = spots(&h);
+    assert_eq!(s.len(), 1, "the stroke survived the offscreen pass");
+    let p = &s[0].points;
+    assert!((p[0].x - 0.3).abs() < 0.01 && (p[p.len() - 1].x - 0.7).abs() < 0.01, "the stroke spans the whole gesture");
+}
+
 #[test]
 fn a_click_is_still_a_single_point_spot() {
     let mut h = remove_tool();

@@ -908,6 +908,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     let right_changed = u.right != app.ui.right;
                     crate::docking::cancel_replaced_gesture(app, u.docking.as_ref());
                     app.ui = u;
+                    app.cancel_stale_spot_stroke();
                     // it may change what the views show; a hidden window needs a pass to tell
                     app.full_demand_stale = true;
                     app.end_stale_mask_preview();

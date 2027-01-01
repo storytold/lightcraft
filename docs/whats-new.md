@@ -3,8 +3,9 @@
 ## Unreleased
 
 ### Fast strokes with the Remove tool have no gaps
-- A quick stroke with Remove, Heal, Clone or Content-Aware Fill now covers its whole path, from where you pressed.
-  Before, it could start late and leave parts of the path unretouched. Strokes you already made keep their look.
+- A quick stroke with Remove, Heal, Clone or Content-Aware Fill now follows the pointer from press to release,
+  including quick turns with a small brush. Before, it could start late and leave parts of the path unretouched.
+  Strokes you already made keep their look.
 
 ### A converted negative keeps its highlights for the Edit panel
 - Tones that Convert Negative puts above white are no longer lost: lowering Exposure or Highlights in Edit brings them
