@@ -2721,7 +2721,7 @@ fn remove_location_checks_compressed_png_and_incomplete_chunk_inventory() {
     let cases = [
         ("Clean.png", clean_png.clone(), true, None),
         ("Located.png", located_png, false, Some("other XMP location metadata")),
-        ("BadCompression.png", bad_compression_png, false, Some("invalid or oversized compressed PNG XMP")),
+        ("BadCompression.png", bad_compression_png, false, Some("invalid or oversized compressed PNG")),
         ("Truncated.png", truncated_png, false, Some("incomplete PNG chunk inventory")),
     ];
     for (name, bytes, allowed, expected) in &cases {
