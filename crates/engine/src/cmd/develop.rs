@@ -89,6 +89,18 @@ pub(super) fn edit_if_changed(
     store_edit(s, id, d, label, names_wb, resolved)
 }
 
+/// The value of a control as its slider shows it: [`controls::get`], and for Convert Negative's Dynamic Range the
+/// automatic number while none is set. That slider is in Advanced, so in Simple too this is Advanced's range, which the
+/// conversion then leaves alone.
+pub(super) fn shown_value(d: &DevelopSettings, id: &str) -> Option<f64> {
+    if id != controls::RANGE {
+        return controls::get(d, id);
+    }
+    let mut d = d.clone();
+    d.negative.advanced = true;
+    Some(lightcraft_pipeline::negative::dynamic_range(&d))
+}
+
 fn store_edit(s: &mut Session, id: PhotoId, d: DevelopSettings, label: &str, names_wb: bool, resolved: bool) -> Result<Value> {
     s.names_wb = names_wb;
     if resolved {
@@ -273,6 +285,26 @@ pub(super) fn crop_dims(s: &Session, id: PhotoId) -> (f64, f64) {
     let (w, h) = p.map(|p| (p.width.max(1) as f64, p.height.max(1) as f64)).unwrap_or((3.0, 2.0));
     let o = p.map(|p| p.develop.orientation).unwrap_or_default();
     if o.swaps_axes() { (h, w) } else { (w, h) }
+}
+
+/// What a crop command says of a photo whose stored size has another shape than its file
+/// ([`Session::stored_shape_is_wrong`]).
+const WRONG_STORED_SHAPE: &str = "the size stored for this photo doesn't match its file, so the crop comes out in the wrong shape: run photo.reload, then crop.reset, and crop again";
+
+/// [`edit`] for a crop worked out from the photo's size ([`crop_dims`]): the result has a `warning` when that size is
+/// known to be wrong.
+fn crop_edit(s: &mut Session, c: &str, label: &str, f: impl FnOnce(&mut DevelopSettings) -> Result<()>) -> Result<Value> {
+    let id = active(s, c)?;
+    let out = edit(s, c, label, f)?;
+    Ok(warn_wrong_shape(s, id, out))
+}
+
+/// `out`, the answer of a crop command for photo `id`, with the `warning` [`crop_edit`] gives.
+fn warn_wrong_shape(s: &Session, id: PhotoId, mut out: Value) -> Value {
+    if s.stored_shape_is_wrong(id) {
+        out["warning"] = json!(WRONG_STORED_SHAPE);
+    }
+    out
 }
 
 /// A suggestion protects one photo. Keep its validation and commit together:
@@ -680,7 +712,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 d.wb.mode = WbMode::Custom;
             }
-            let v = controls::get(&d, &c).unwrap_or(spec.default);
+            let v = shown_value(&d, &c).unwrap_or(spec.default);
             controls::set(&mut d, &c, v + delta);
             refit_crop_angle(c == CROP_ANGLE, before, &mut d, dims);
             s.names_wb = c.starts_with("wb.");
@@ -820,7 +852,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let wb = c.starts_with("wb.");
             edit_if_changed(s, "develop.resetControl", spec.label, wb, wb, |d| {
                 let before = d.crop.geometry;
-                controls::set(d, &c, spec.default);
+                controls::reset(d, &c);
                 refit_crop_angle(c == CROP_ANGLE, before, d, dims);
                 Ok(())
             })
@@ -1188,7 +1220,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Channel Mixer Neutral",
             [],
             None,
-            "Params: {x, y} normalized image coords (0..1) of a spot that should be neutral (white or grey). Returns: {scaled: the factor (0..1] the new mixer was scaled down by to fit the ±200 % sliders, 1 when it fit; darker: the stops the photo came out darker by because of that scaling, log2(1/scaled), 0 when none; mixer: the new mixer as {red, green, blue} rows of {red, green, blue} percentages}. Notes: the mixer and switching the section on (when its eye was off) are one undo step; Exposure is never changed; the white balance is read as the render does (Color's eye off means its defaults); a mask's local temperature/tint is not modelled, as the mixer is global; the spot keeps the brightness it has with no mix (through Calibration, before its shadow tint), whatever mix the pick starts from, so picking the same spot again changes nothing; refused (bad params) when the spot or the mixer can't be made neutral",
+            "Params: {x, y} normalized image coords (0..1) of a spot that should be neutral (white or grey). Returns: {scaled: the factor (0..1] the new mixer was scaled down by to fit the ±200 % sliders, 1 when it fit; darker: the mixer's gain reduction from that scaling in stops, log2(1/scaled), 0 when none (not a promise of how the spot looks: a saturated spot past the display peak can still look brighter than before); mixer: the new mixer as {red, green, blue} rows of {red, green, blue} percentages}. Notes: the mixer and switching the section on (when its eye was off) are one undo step; Exposure is never changed; the white balance is read as the render does (Color's eye off means its defaults); a mask's local temperature/tint is not modelled, as the mixer is global; the spot keeps the brightness it has with no mix (through Calibration, before its shadow tint), whatever mix the pick starts from, so picking the same spot again changes nothing; refused (bad params) when the spot or the mixer can't be made neutral",
             has_active,
             |s, p| {
                 let (x, y) = (f64_req(p, "x", "develop.mixerNeutralPick")?, f64_req(p, "y", "develop.mixerNeutralPick")?);
@@ -1237,9 +1269,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 };
                 let (mixer, scaled) = lightcraft_pipeline::colorops::mixer_neutral(&current, c.map(f64::from), calib)
                     .map_err(|e| bad("develop.mixerNeutralPick", e))?;
-                // A mixer scaled down to fit the ±200 % sliders is a gain lost: the photo comes out
-                // darker by log2(1/scaled) stops, and the result says so (`darker`) for the picker's
-                // message. Exposure is left alone. Testers of the PR found that raising Exposure to
+                // A mixer scaled down to fit the ±200 % sliders is a gain lost: log2(1/scaled) stops, which
+                // the result gives (`darker`) for the picker's message (the spot itself can still look
+                // brighter: past the display peak a saturated colour is shown under its luminance).
+                // Exposure is left alone. Testers of the PR found that raising Exposure to
                 // make up for it piled up: the next pick can't tell the Exposure an earlier pick
                 // added from the photographer's own, so picking the same spot again, or after
                 // another mix, added the raise again each time.
@@ -1476,7 +1509,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         bad("crop.set", format!("rect is smaller than the smallest crop ({} % of the shorter side)", MIN_CROP_FRACTION * 100.0))
                     })
                 };
-                edit(s, "crop.set", "Crop", |d| {
+                crop_edit(s, "crop.set", "Crop", |d| {
                     if let Some(lock) = initial_lock
                         && d.crop == lightcraft_develop::Crop::default()
                     {
@@ -1541,7 +1574,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     _ => return Err(bad("crop.drag", "`start` needs 4 numbers")),
                 };
                 let keep_ratio = bool_or(p, "keepRatio", false);
-                edit(s, "crop.drag", "Crop", |d| {
+                crop_edit(s, "crop.drag", "Crop", |d| {
                     let start = CropGeometry { rect: given.unwrap_or(d.crop.geometry.rect), angle: d.crop.geometry.angle };
                     // A locked crop keeps the shape it has: the lock stores a width:height tuple whose
                     // orientation is reinterpreted per image, so the frame itself is the truth.
@@ -1570,7 +1603,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 };
                 let (from, to) = (point("from")?, point("to")?);
                 let keep_ratio = bool_or(p, "keepRatio", false);
-                edit(s, "crop.box", "Crop", |d| {
+                crop_edit(s, "crop.box", "Crop", |d| {
                     let angle = d.crop.geometry.angle;
                     // same truth as crop.drag: a locked crop keeps the shape it has; Shift holds it for
                     // one gesture without touching the lock
@@ -1606,7 +1639,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let min_side = MIN_CROP_FRACTION * w.min(h) * (1.0 - 1e-9);
                 let above_min = |g: CropGeometry| g.rect.width() * w >= min_side && g.rect.height() * h >= min_side;
                 let from = from.filter(|c| above_min(*c));
-                edit(s, "crop.straighten", "Straighten", |d| {
+                crop_edit(s, "crop.straighten", "Straighten", |d| {
                     let fitted = match from {
                         Some(c) => d.crop.geometry.with_angle_from(c.rect, c.angle, angle, w, h),
                         None => d.crop.geometry.with_angle(angle, w, h),
@@ -1642,13 +1675,17 @@ pub fn specs() -> Vec<CommandSpec> {
                 let info = s.source_info(id);
                 let d = s.develop_of(id).unwrap_or_default();
                 let Some(level) = lightcraft_pipeline::upright::level_degrees(&src, &info, &d) else {
-                    return Ok(json!({"changed": false, "reason": "no dominant horizontal or vertical lines"}));
+                    return Ok(warn_wrong_shape(s, id, json!({"changed": false, "reason": "no dominant horizontal or vertical lines"})));
                 };
                 // Same convention as the crop angle (verified: a horizon descending 6° to the right
                 // comes out level with angle = level ≈ −6°).
                 let angle = level.clamp(-45.0, 45.0);
-                s.execute("crop.straighten", &json!({"angle": (angle * 100.0).round() / 100.0}))?;
-                Ok(json!({"changed": true, "angle": angle}))
+                let turned = s.execute("crop.straighten", &json!({"angle": (angle * 100.0).round() / 100.0}))?;
+                let mut result = json!({"changed": true, "angle": angle});
+                if let Some(warning) = turned.get("warning") {
+                    result["warning"] = warning.clone();
+                }
+                Ok(result)
             }
         ),
         cmd!(
@@ -1656,7 +1693,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Crop Aspect",
             [],
             None,
-            "{aspect: \"original\"|\"free\"|\"current\" (lock the crop's present shape)|\"toggle\" (lock ↔ free)|\"1x1\"|\"4x5\"|\"8.5x11\"|\"5x7\"|\"2x3\"|\"4x3\"|\"16x9\"|\"16x10\"|[w,h], orientation?: \"crop\"|\"given\", interaction?: number} — a named ratio takes the crop's present orientation (landscape, or portrait after X); [w,h] is used as given (taller than wide → portrait); `orientation` overrides either",
+            "{aspect: \"original\"|\"free\"|\"current\" (lock the crop's present shape)|\"toggle\" (lock ↔ free)|\"1x1\"|\"4x5\"|\"8.5x11\"|\"5x7\"|\"2x3\"|\"4x3\"|\"16x9\"|\"16x10\"|[w,h], orientation?: \"crop\"|\"given\", interaction?: number} — a named ratio takes the crop's present orientation (landscape, or portrait after X); [w,h] is used as given (taller than wide → portrait); `orientation` overrides either. This command, crop.set, crop.drag, crop.box, crop.straighten, crop.autoStraighten and crop.rotateAspect return {warning} when the photo's stored size doesn't match its file, so the crop comes out in the wrong shape (known once the photo was rendered)",
             has_active,
             |s, p| {
                 let id = active(s, "crop.aspect")?;
@@ -1677,7 +1714,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 };
                 if lock_current {
                     // lock to the rectangle as it is: no refit
-                    return edit(s, "crop.aspect", "Lock Crop Aspect", |d| {
+                    return crop_edit(s, "crop.aspect", "Lock Crop Aspect", |d| {
                         let r = d.crop.geometry.rect_px(w, h);
                         d.crop.aspect = Some(((r.width() * 100.0).round().max(1.0) as u32, (r.height() * 100.0).round().max(1.0) as u32));
                         Ok(())
@@ -1699,7 +1736,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     },
                     _ => return Err(bad("crop.aspect", "missing aspect")),
                 };
-                edit(s, "crop.aspect", "Crop Aspect", |d| {
+                crop_edit(s, "crop.aspect", "Crop Aspect", |d| {
                     if aspect.is_none() {
                         d.crop.aspect = None;
                     } else {
@@ -1712,7 +1749,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("crop.rotateAspect", "Rotate Crop Aspect", [], Some("X"), "{interaction?: number}", has_active, |s, _| {
             let id = active(s, "crop.rotateAspect")?;
             let (w, h) = crop_dims(s, id);
-            edit(s, "crop.rotateAspect", "Rotate Crop", |d| {
+            crop_edit(s, "crop.rotateAspect", "Rotate Crop", |d| {
                 let r = d.crop.geometry.rect_px(w, h);
                 // a degenerate crop has no aspect to rotate: fall back to the image's own
                 let a = Some(r.height() / r.width()).filter(|a| a.is_finite() && *a > 0.0);
@@ -1945,7 +1982,7 @@ pub fn specs() -> Vec<CommandSpec> {
                             }
                         }
                         let before = nd.crop.geometry;
-                        let v = controls::get(&nd, &ctl).unwrap_or(spec.default);
+                        let v = shown_value(&nd, &ctl).unwrap_or(spec.default);
                         controls::set(&mut nd, &ctl, v + delta);
                         refit_crop_angle(ctl == CROP_ANGLE, before, &mut nd, crop_dims(s, id));
                         if ctl == "wb.temp" || ctl == "wb.tint" {

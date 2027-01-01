@@ -548,7 +548,7 @@ use control ids and ranges from `develop.controls` rather than translated labels
 
 | Task | Command through `engine.execute` | Result / effect |
 |---|---|---|
-| Read selection and active photo | `library.state {}` | `selection: {ids, active}`; `active` is `null` when no photo is active |
+| Read selection and active photo | `library.state {}` | `selection: {ids, active}`; `active` is `null` when no photo is active. `activePosition` is the active photo's place in the grid and filmstrip, from 1 to `visibleCount`, or `null` when no photo is active or the view doesn't show it |
 | Read photo identity and settings together | `photo.inspect {}` | Active photo's `id`, `develop`, rating, flag and history in one reply |
 | Read a specific photo without selecting it | `photo.inspect {id}` / `develop.get {id}` | Photo details / full develop JSON; omitting `id` reads the active photo. When the profile a photo names can't be rendered with (deleted, or its file missing or damaged), `develop.get` adds `profile.missing: true` and `photo.inspect` adds `develop.profile.missing: true`: the photo keeps the id and renders without the profile |
 | Read global slider metadata and values | `develop.controls {section?}` | Array of `{id, label, section, min, max, default, step, decimals, track, value}` for the active photo |
@@ -698,7 +698,8 @@ one pixel.
   `ui.clickWidget` on `button:maskOverlayOptions`). Replies are printed to stdout. A failed request
   (`"ok": false`) does not stop the script — the remaining lines and the final screenshot still
   run — but the exit status is non-zero when any request failed (an Edit In, export, erased-files, preset import or mask effect
-  import result with `notSaved`, and an export without `background: true` that lists a photo with an `error` in `files`, count as failed), as with
+  import result with `notSaved`, an export without `background: true` that lists a photo with an `error` in `files`, and an Edit In or Open
+  Original with a text in `failed` or photos in `notMade`, count as failed), as with
   `run --keep-going`, so
   CI and nightly runs can judge a snapshot by its exit status. A `ui.screenshot` without
   `path` writes `-o` (then `OUT-2.png`, `OUT-3.png`, …); `ui.settle {timeoutMs?}` waits until no

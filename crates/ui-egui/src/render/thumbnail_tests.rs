@@ -206,6 +206,65 @@ fn capture_readiness_excludes_prefetch_but_keeps_photo_and_thumbnail_work() {
     assert_eq!(renderer.in_flight_without_prefetch(), 0);
     assert_eq!(renderer.in_flight(), 0);
 }
+/// With an offload (the browser's render workers), a prefetch waits for one of them instead of running on the UI thread.
+#[test]
+fn a_prefetch_goes_to_the_offload() {
+    let p = photo();
+    let mut session = Session::new();
+    session.catalog.apply(Op::AddPhoto { photo: Box::new((*p).clone()) }).unwrap();
+    let mut renderer = Renderer { pool: JobPool::new(0), offload: Some(Box::new(Blocked)), ..Default::default() };
+    let slot = Slot::Prefetch(0);
+    renderer.prefetch(slot, session.thumb_job(p.id, 384).unwrap(), 1);
+    assert_eq!(renderer.pool.run_inline(1), 0, "nothing for the UI thread");
+    assert_eq!(renderer.queue.iter().map(|q| q.slot).collect::<Vec<_>>(), [slot]);
+    assert!(renderer.retain_prefetches(&[]), "a queued one can still be dropped");
+    assert_eq!((renderer.queue.len(), renderer.in_flight()), (0, 0));
+}
+/// Review of #7428: after the view shrinks, a neighbour whose larger view is kept isn't rendered again by the offload.
+#[test]
+fn a_prefetch_with_a_larger_view_kept_starts_no_job() {
+    let mut session = Session::with_demo();
+    let id = session.visible_cloned()[0];
+    session.neighbour_job(id, 256, 256, true, false).unwrap().run().rendered.unwrap();
+    let mut renderer = Renderer { pool: JobPool::new(0), offload: Some(Box::new(Blocked)), ..Default::default() };
+    let mut jobs = |edge, develop| {
+        renderer.prefetch(Slot::Prefetch(0), session.neighbour_job(id, edge, edge, true, develop).unwrap(), 1);
+        let jobs = (renderer.queue.len(), renderer.in_flight());
+        renderer.drop_queued(Slot::Prefetch(0));
+        jobs
+    };
+    assert_eq!(jobs(128, false), (0, 0));
+    assert_eq!(jobs(512, false), (1, 1), "the kept view is too small");
+    assert_eq!(jobs(128, true), (1, 1), "editing needs the decoded source");
+}
+/// Review of #7428: a prefetch that waited for a worker while its view got kept (by the photo's twin) isn't sent to one.
+#[test]
+fn a_queued_prefetch_whose_view_got_kept_is_not_started() {
+    struct Counting(std::rc::Rc<std::cell::Cell<usize>>);
+    impl RenderOffload for Counting {
+        fn try_start(&mut self, _: Slot, _: RenderJob) -> Option<RenderJob> {
+            self.0.set(self.0.get() + 1);
+            None
+        }
+        fn finished(&mut self) -> Vec<(Slot, RenderResult, f64)> {
+            vec![]
+        }
+    }
+    let mut session = Session::with_demo();
+    let id = session.visible_cloned()[0];
+    let mut renderer = Renderer { pool: JobPool::new(0), offload: Some(Box::new(Blocked)), ..Default::default() };
+    let slot = Slot::Prefetch(0);
+    renderer.prefetch(slot, session.neighbour_job(id, 256, 256, true, false).unwrap(), 1);
+    assert_eq!((renderer.queue.len(), renderer.in_flight()), (1, 1), "waits for a worker");
+    // the twin's render fills the cache while it waits
+    session.neighbour_job(id, 256, 256, true, false).unwrap().run().rendered.unwrap();
+    let started = std::rc::Rc::new(std::cell::Cell::new(0));
+    renderer.offload = Some(Box::new(Counting(started.clone())));
+    renderer.dispatch();
+    assert_eq!(started.get(), 0, "no worker job");
+    assert_eq!((renderer.queue.len(), renderer.in_flight(), renderer.ahead_cost.len()), (0, 0, 0), "nothing stays pending");
+    assert!(!renderer.requests.contains_key(&slot));
+}
 #[test]
 fn snapshot_tracks_cow_edits_undo_reload_and_replacement() {
     let mut catalog = Catalog::default();
@@ -2491,6 +2550,7 @@ fn look_ahead_backs_off_and_recovers_around_the_same_photo() {
 #[test]
 fn shrinking_look_ahead_drops_only_neighbour_owned_requests() {
     let (mut app, _) = raw_loupe(3);
+    app.renderer.offload = None; // the real job pool
     let current = PhotoId(1);
     let neighbour = PhotoId(2);
     let job = app.session.loupe_job(current, 64, 64, true).unwrap();
@@ -2793,6 +2853,7 @@ fn obsolete_running_work_is_counted_before_replacements_are_asked_for() {
     use crate::panels::detail::{Prepare, update_look_ahead};
     use std::sync::atomic::Ordering;
     let Gated { mut app, ctx, gate, sources, .. } = gated_loupe();
+    app.renderer.offload = None; // the real job pool
     let held = gate.lock().unwrap();
     let job = app.session.neighbour_job(PhotoId(3), 64, 64, true, true).unwrap();
     app.renderer.prefetch(Slot::Prefetch(0), job, 4);
@@ -2949,6 +3010,7 @@ fn dropped_running_decodes_and_thumbnails_keep_counting_until_they_finish() {
             app.renderer.poll(&ctx, &mut app.session);
         }
     };
+    app.renderer.offload = None; // the real job pool
     let held = gate.lock().unwrap();
     let job = app.session.neighbour_job(PhotoId(2), 64, 64, true, true).unwrap();
     app.renderer.prefetch(Slot::Prefetch(0), job, 4);

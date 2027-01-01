@@ -29,7 +29,7 @@ pub trait Store: Send {
     /// The whole file, or `None` if it doesn't exist.
     fn read(&mut self, name: &str) -> io::Result<Option<Vec<u8>>>;
     /// Replace a file atomically: after a crash either the old or the new content is visible,
-    /// never a mix (native: write temp + fsync + rename + fsync directory).
+    /// never a mix (native: write temp + fsync + rename + best-effort directory flush).
     fn write_atomic(&mut self, name: &str, data: &[u8]) -> io::Result<()>;
     /// The length of a file, or `None` if it doesn't exist. The default reads it whole; a store
     /// that can say it without reading ([`FsStore`], [`MemStore`]) overrides it.
@@ -180,7 +180,7 @@ pub(crate) fn rollback_torn(file: &mut Option<std::fs::File>, good: u64) -> io::
             return Err(io::Error::other("the failed log was shortened: a snapshot must replace it"));
         }
         f.set_len(good)?;
-        f.sync_data()?;
+        crate::safe_file::sync_data_file(f)?;
         *file = None;
     }
     Ok(())
@@ -255,8 +255,7 @@ impl FsStore {
         let file = match options.open(&path) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Some(false)),
-            #[cfg(unix)]
-            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Ok(Some(false)),
+            Err(e) if crate::safe_file::refused_by_the_open(&e) => return Ok(Some(false)),
             Err(e) => return Err(e),
         };
         let m = file.metadata()?;
@@ -315,11 +314,7 @@ impl FsStore {
     }
 
     fn sync_dir(&self) {
-        // Makes the rename durable on POSIX; opening a directory fails on Windows (where
-        // `rename` is already journaled by NTFS), so errors are ignored.
-        if let Ok(d) = std::fs::File::open(&self.dir) {
-            let _ = d.sync_all();
-        }
+        crate::safe_file::sync_dir(&self.dir);
     }
 }
 
@@ -451,7 +446,7 @@ impl Store for FsStore {
         let mut f = create_staging(&tmp)?;
         let staged = (|| {
             f.write_all(data)?;
-            f.sync_all()?;
+            crate::safe_file::sync_file(&f)?;
             check_staging(&self.folder, &tmp, &f)?;
             crate::safe_file::rename_over(&tmp, &self.path(name), Some(&f))
         })();
@@ -490,7 +485,7 @@ impl Store for FsStore {
         self.folder.check()?;
         // A retry may find a complete copy whose directory entry was never synced.
         #[cfg(unix)]
-        std::fs::File::open(&self.dir)?.sync_all()?;
+        crate::safe_file::sync_file(&std::fs::File::open(&self.dir)?)?;
         Ok(())
     }
 
@@ -514,7 +509,7 @@ impl Store for FsStore {
             w.flush()?;
             let n = w.n;
             drop(w);
-            file.sync_all()?;
+            crate::safe_file::sync_file(&file)?;
             Ok(n)
         })();
         let n = match written {
@@ -584,9 +579,9 @@ impl Store for FsStore {
         let written = crate::fault::check(&self.dir, crate::fault::Step::Write)
             .and_then(|()| f.write_all(data))
             .and_then(|()| crate::fault::check(&self.dir, crate::fault::Step::Sync))
-            .and_then(|()| f.sync_data());
+            .and_then(|()| crate::safe_file::sync_data_file(&f));
         #[cfg(target_arch = "wasm32")]
-        let written = f.write_all(data).and_then(|()| f.sync_data());
+        let written = f.write_all(data).and_then(|()| crate::safe_file::sync_data_file(&f));
         if name == crate::journal::LOG
             && let Some(log) = self.sync_log.as_mut()
         {
@@ -624,7 +619,7 @@ impl Store for FsStore {
             check_log_len(f.metadata()?.len(), good)?;
         }
         f.set_len(len)?;
-        f.sync_all()?;
+        crate::safe_file::sync_file(&f)?;
         self.reset_sync_log(name, len);
         Ok(())
     }

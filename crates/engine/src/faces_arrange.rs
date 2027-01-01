@@ -43,6 +43,7 @@ pub(crate) struct Input {
     pub faces: Vec<Embedding>,
     pub threshold: f32,
     pub margin: f32,
+    pub top: usize,
 }
 
 /// A person's faces, and the score of each face of an [`Order`] against them.
@@ -60,6 +61,8 @@ pub(crate) struct Order {
     people: HashMap<String, Scores>,
     /// How many times an unnamed face was compared with a person for this.
     compared: usize,
+    /// How many of a person's best matching faces the scores in `people` averaged.
+    top: usize,
 }
 
 impl Order {
@@ -95,14 +98,14 @@ pub(crate) fn arrange(input: &Input, last: &Order) -> Order {
     let mut compared = 0;
     let mut people = HashMap::with_capacity(input.people.len());
     for person in &input.people {
-        let known = last.people.get(&person.key).filter(|k| same_faces(&k.faces, &person.faces));
+        let known = last.people.get(&person.key).filter(|k| last.top == input.top && same_faces(&k.faces, &person.faces));
         let gallery: Vec<&[f32]> = person.faces.iter().map(|e| &e[..]).collect();
         let scored: Vec<(Option<f32>, bool)> = faces
             .iter()
             .zip(&was)
             .map(|(face, was)| match known.zip(*was).and_then(|(known, place)| known.by_place.get(place)) {
                 Some(score) => (*score, false),
-                None => (matching::person_score(face, &gallery, matching::TOP_FACES), true),
+                None => (matching::person_score(face, &gallery, input.top), true),
             })
             .collect();
         compared += scored.iter().filter(|(_, fresh)| *fresh).count();
@@ -111,7 +114,7 @@ pub(crate) fn arrange(input: &Input, last: &Order) -> Order {
     }
     let suggestions = (0..faces.len()).map(|place| suggest(input, &people, place)).collect();
     let places = faces.iter().enumerate().map(|(place, e)| (address(e), place)).collect();
-    Order { faces, places, suggestions, people, compared }
+    Order { faces, places, suggestions, people, compared, top: input.top }
 }
 
 /// The name for the face at `place`, when its best person passes the bars ([`matching::suggest`]).
@@ -125,7 +128,7 @@ fn suggest(input: &Input, people: &HashMap<String, Scores>, place: usize) -> Opt
 }
 
 /// The state a run is for: the catalog's revision, the face index's generation and which faces were asked for.
-pub(crate) type Stamp = (u64, u64, u64);
+pub(crate) type Stamp = (u64, u64, u64, usize);
 
 /// The runs, one at a time, and what the last one worked out.
 #[derive(Default)]
@@ -237,7 +240,7 @@ mod tests {
     }
 
     fn input(people: Vec<Person>, faces: &[&Embedding]) -> Input {
-        Input { people, faces: faces.iter().map(|e| (*e).clone()).collect(), threshold: 0.45, margin: 0.06 }
+        Input { people, faces: faces.iter().map(|e| (*e).clone()).collect(), threshold: 0.45, margin: 0.06, top: matching::TOP_FACES }
     }
 
     /// The order and the names of `input` after `last`, checked against working it out from nothing.
