@@ -637,9 +637,14 @@ mod tests {
         let local = Local::new("idle-on-result", &STUCK, &GATE, &ACTIVE);
         for i in 0..200 {
             let scope = local.scope();
-            let r = within_20_s(move || create_on(scope, Duration::from_secs(30), B, move || Ok::<u32, String>(i)));
+            // the gate is read on the creation's own caller, as soon as it has the device: the handoff
+            // out of `within_20_s` would give the worker time to release its count and hide the window
+            let (r, idle) = within_20_s(move || {
+                let r = create_on(scope, Duration::from_secs(30), B, move || Ok::<u32, String>(i));
+                (r, GATE.wait_idle(Duration::ZERO))
+            });
             assert_eq!(r, Ok(i));
-            assert!(GATE.wait_idle(Duration::ZERO), "the creation is not in flight once the caller has the device");
+            assert!(idle, "the creation is not in flight once the caller has the device");
         }
     }
 
