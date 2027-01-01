@@ -39,6 +39,7 @@ What we write (standard namespaces, so other tools can read the metadata):
 | Values left unread | `lc:unread` (see [Saving into an existing sidecar](#saving-into-an-existing-sidecar)) |
 | Develop settings | `lc:settings` — our complete `DevelopSettings` as JSON (exact round trip, incl. masks, spots, crop and the rendering process; settings without `process` are V1, see [process-versions.md](process-versions.md)) |
 | Masks' local Curves, a second copy | `lcKeep:maskCurves` (JSON, written only when a mask has a Curve; see *Older LightCraft versions* below) |
+| Masks’ Color Mixers, a second copy | `lcKeep:maskMixers` (JSON, written for masks with mixer adjustments) |
 
 `lc:` is `http://ns.lightcraft.app/lc/1.0/`, `lcKeep:` is `http://ns.lightcraft.app/lc-keep/1.0/`.
 
@@ -116,7 +117,8 @@ version reads the sidecar again, each curve goes back to the mask with the same 
 was made for. A mask deleted in the older version stays deleted, and so does its curve. When a mask has the id but none
 of the shapes (its only gradient was moved there, or it is a new mask), it gets no curve and the import or read reports
 "Mask Curve" as not imported. A mask replaced there by one with the same id and the same shape (Sky for Sky) does get
-the curve. The older version itself still shows and exports the photo without the curves.
+the curve. The Color Mixer (catalog format 43) uses the same matching rules with `lcKeep:maskMixers`.
+A restored mixer keeps its section visibility. An older version renders the edits its catalog format supports.
 
 ## Saving into an existing sidecar
 
@@ -126,7 +128,7 @@ the only copy of those edits outside that application's catalog. Saving never dr
 - LightCraft **owns** the properties in the table above: `xmp:Rating`, `xmp:Label`, `dc:title`, `dc:description`,
   `dc:rights`, `dc:creator`, `dc:subject`, `lr:hierarchicalSubject`, `Iptc4xmpCore:Location`, `Iptc4xmpCore:AltTextAccessibility`,
   `Iptc4xmpCore:ExtDescrAccessibility`, `photoshop:City`/`State`/`Country`, `xmpRights:Marked`/`UsageTerms`/
-  `WebStatement`, everything in `lc:` and `lcKeep:maskCurves`. They are replaced on every save, and removed when
+  `WebStatement`, everything in `lc:`, `lcKeep:maskCurves` and `lcKeep:maskMixers`. They are replaced on every save, and removed when
   LightCraft has no value (clearing a title in LightCraft clears it in the file). All of them are read back on import,
   so the library starts from what the sidecar said.
 - A sidecar LightCraft **never read** (a Lightroom catalog imported while the photo's drive was away, a sidecar
@@ -138,7 +140,7 @@ the only copy of those edits outside that application's catalog. Saving never dr
   the field clears it in the file (issue #6544). `lc:settings` in the file is no proof of a read, as another library can
   have written it: the library records which of a photo's two sidecars it read, also when it read both, and which one it
   saved, so that one put beside the photo later counts as unread. This also applies after Read Metadata from File
-  or a folder read takes LightCraft's own settings from inside a raw or DNG. Catalog format 43 stores this record.
+  or a folder read takes LightCraft's own settings from inside a raw or DNG. Catalog format 44 stores this record.
   Only a photo without a record (it was added by an earlier version and not saved since while it had one sidecar, or the
   library saved both of its sidecars) still takes it for one, until the photo is relinked to a file in another folder or with another name.
   After Find Missing Photos, Locate Folder or Synchronize Folder pointed the photo at another path that has the sidecars it

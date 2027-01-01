@@ -2063,13 +2063,18 @@ pub(crate) fn overlay_shown(app: &LightcraftApp, m: &lightcraft_develop::Mask) -
     if app.session.active().is_some_and(|photo| app.ui.mask_overlay_hidden.contains(&(photo, m.id))) {
         return false;
     }
-    app.ui.mask_overlay || !mask_has_settings(m)
+    let bw = app.session.active().and_then(|photo| app.session.develop_of(photo)).is_some_and(|d| crate::is_bw(&d));
+    app.ui.mask_overlay || !mask_has_settings(m, bw)
 }
 
-/// Whether mask `m` changes the photo by itself: any adjustment off its default, a local Curve that isn't linear, a
+/// Whether mask `m` changes the photo by itself: any adjustment off its default, a local Curve that isn't linear, a Color Mixer edit, a
 /// Point Color sample, or a color grade of its own. (Its shape, Refine Edges included, is not a setting: it is what the overlay is for.)
-pub(crate) fn mask_has_settings(m: &lightcraft_develop::Mask) -> bool {
-    m.adjust != lightcraft_develop::LocalAdjustments::default() || !m.curve.is_identity() || !m.point_colors.is_empty() || !m.grading.is_default()
+fn mask_has_settings(m: &lightcraft_develop::Mask, bw: bool) -> bool {
+    m.adjust != lightcraft_develop::LocalAdjustments::default()
+        || !m.curve.is_identity()
+        || (!bw && !m.mixer.is_neutral())
+        || !m.point_colors.is_empty()
+        || !m.grading.is_default()
 }
 
 /// Whether a mask is being shaped on the photo right now: a handle or the gradient dragged, a brush

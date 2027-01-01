@@ -695,7 +695,7 @@ fn photo_model(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "AI Denoise applies to raw photos developed from their sensor data"));
     }
     if photo.develop.enhance.denoise_model.as_ref() != Some(&pin) {
-        s.end_interaction()?;
+        s.end_interaction_on(id)?;
         let mut settings = (*s.develop_of(id).ok_or_else(|| bad(C, "no such photo"))?).clone();
         settings.enhance.denoise_model = Some(pin);
         let op = s.develop_op(id, settings, "Denoise Model").ok_or_else(|| bad(C, "no such photo"))?;
@@ -750,10 +750,14 @@ fn toggle(s: &mut Session, p: &Value) -> Result<Value> {
     // one from an X-Trans body at 70 (the strength its filter was judged best at).
     let amount = if on && d.enhance.denoise_on.is_none() && d.enhance.denoise <= 0.0 { first } else { d.enhance.denoise };
     if assign || d.enhance.denoise != amount || d.enhance.denoise_on != Some(on) {
-        s.end_interaction()?;
-        d.enhance.denoise = amount;
-        d.enhance.denoise_on = Some(on);
-        let op = s.develop_op(id, d, "AI Denoise").ok_or_else(|| bad(C, "no such photo"))?;
+        s.end_interaction_on(id)?;
+        let mut settings = (*s.develop_of(id).ok_or_else(|| bad(C, "no such photo"))?).clone();
+        if assign {
+            settings.enhance.denoise_model = d.enhance.denoise_model;
+        }
+        settings.enhance.denoise = amount;
+        settings.enhance.denoise_on = Some(on);
+        let op = s.develop_op(id, settings, "AI Denoise").ok_or_else(|| bad(C, "no such photo"))?;
         s.commit("AI Denoise", op)?;
     }
     if on {

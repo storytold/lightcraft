@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Color Mixer for masks
+
+- Open Color Mixer in a mask to adjust Hue, Saturation and Luminance across eight color bands inside the selection.
+  The section has its own visibility control, and you can include the mixer in an Effect preset (#5491).
+  Catalog format 43 stores the adjustments.
+
 ### Fast strokes with the Remove tool have no gaps
 - A quick stroke with Remove, Heal, Clone or Content-Aware Fill now follows the pointer from press to release,
   including quick turns with a small brush. Before, it could start late and leave parts of the path unretouched.
@@ -665,7 +671,7 @@
   keywords and other texts the library had no value for from that sidecar. Now they stay in the file until you give
   the photo a value of its own or read the sidecar with **Read Metadata from File**. Rereading a raw or DNG's
   embedded settings leaves a later sidecar unread. The rating is still LightCraft's (issue #6544).
-- Catalog format 43 records which sidecars were read or saved. Older versions refuse to open an upgraded library.
+- Catalog format 44 records which sidecars were read or saved. Older versions refuse to open an upgraded library.
 
 ### Reading a crop from a sidecar when memory is short
 - To place a crop from an XMP sidecar, LightCraft sets aside memory as large as the photo's file, up to 512 MB. When

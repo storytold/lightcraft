@@ -197,6 +197,36 @@ fn mask_curves_outlive_a_save_by_a_version_without_them() {
 }
 
 #[test]
+fn mask_mixer_survives_an_older_sidecar_save_and_clears_on_reset() {
+    use lightcraft_develop::Mixer;
+
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    let mask = s.execute("mask.add", &json!({"kind": "radial"})).unwrap()["activeMask"].clone();
+    let mut mixer = Mixer::default();
+    mixer.orange.sat = 42.0;
+    s.execute("mask.setColorSection", &json!({"id": mask, "section": "mixer", "value": mixer})).unwrap();
+    s.execute("mask.sectionEnabled", &json!({"id": mask, "section": "mixer", "enabled": false})).unwrap();
+    let packet = |s: &Session| crate::sidecar::sidecar_packet(s.catalog.photo(id).unwrap(), &s.catalog);
+    let ours = packet(&s);
+    let old = saved_by_a_version_without_mask_curves(&ours, 3, |v| {
+        v["masks"][0].as_object_mut().unwrap().remove("mixer");
+    });
+    let read = crate::sidecar::parse_sidecar(&old, crate::crs::Target::Rendered).unwrap();
+    let Some(crate::sidecar::DevelopPatch::Full(edited)) = read.develop else { panic!("no lc:settings") };
+    assert_eq!(read.rating, Some(3));
+    assert_eq!(edited.masks[0].mixer, mixer);
+    assert!(!edited.masks[0].section_enabled("mixer"));
+
+    s.execute("mask.adjust", &json!({"id": mask, "values": {}, "resetMixer": true})).unwrap();
+    let fresh = packet(&s);
+    let owned = crate::sidecar::owned_properties(&fresh, false, false);
+    let rules = lightcraft_meta::MergeRules { owned: &owned, owned_if_present: crate::sidecar::OWNED_IF_STATED };
+    let reset = lightcraft_meta::merge_xmp(&old, &fresh, rules).unwrap();
+    assert!(!lightcraft_meta::parse_xmp(&reset).unwrap().properties.contains_key("lcKeep:maskMixers"));
+}
+
+#[test]
 fn auto_write_and_naming_preference() {
     let src = temp_dir("auto");
     let lib = temp_dir("auto-lib");
