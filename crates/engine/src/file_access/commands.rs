@@ -259,6 +259,8 @@ const NO_PATHS: &[&str] = &[
     "grading.pickWheelColor",
     "grading.resetWheel",
     "grading.setWheelColor",
+    // the mask's grading controls: an id and values, no path
+    "mask.grading.set",
     "faces.matching",
     "library.hidden",
     "library.showHidden",
