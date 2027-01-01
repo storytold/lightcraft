@@ -438,8 +438,9 @@ fn interpolate_object(base: Option<&Map<String, Value>>, patch: &Map<String, Val
             // A model's id, version and digest are one discrete choice, and so is a negative's
             // measurement (a half-blended one would be a measurement nobody made).
             Value::Object(_) if k == "denoise_model" || k == "measured" => interpolate_leaf(bv, pv, t),
-            // A focus area has nothing to move from where the base has none, and a part of one is no area.
-            Value::Object(_) if path == "lens_blur" && k == "area" && !bv.is_some_and(Value::is_object) => interpolate_leaf(bv, pv, t),
+            // A focus area has nothing to move from where the base has none, and a part of one is no area. (A base that
+            // states it as null doesn't clear it: the photo keeps the area it has by now.)
+            Value::Object(_) if path == "lens_blur" && k == "area" && !bv.is_some_and(Value::is_object) => interpolate_leaf(None, pv, t),
             Value::Object(p) => {
                 let child = if path.is_empty() { k.clone() } else { format!("{path}.{k}") };
                 Some(Value::Object(interpolate_object(bv.and_then(Value::as_object), p, t, &child)))
@@ -892,8 +893,8 @@ mod tests {
         }
     }
 
-    /// A preset with a moved Lens Blur focus area applies to a photo without one at any amount: the area from half
-    /// amount up, and the other settings all the way.
+    /// A preset with a moved Lens Blur focus area applies to a photo imported without one at any amount: the area from half
+    /// amount up, and the other settings all the way. Below half amount the photo keeps the area it was given since.
     #[test]
     fn a_focus_area_the_original_lacks_does_not_hold_back_the_other_settings() {
         let original = DevelopSettings::default();
@@ -901,10 +902,14 @@ mod tests {
             "light": {"exposure": 1.0},
             "lens_blur": {"enabled": true, "area": {"center": {"x": 0.3, "y": 0.4}, "rx": 0.2, "ry": 0.1}},
         }));
-        for t in [0.3, 0.7] {
-            let out = p.apply_on(&original, &original, t);
-            assert!((out.light.exposure - t).abs() < 1e-9, "{t}: {}", out.light.exposure);
-            assert_eq!(out.lens_blur.area.map(|a| (a.rx, a.ry)), (t >= 0.5).then_some((0.2, 0.1)), "{t}");
+        let moved = original.merged(&json!({"lens_blur": {"area": {"center": {"x": 0.7, "y": 0.6}, "rx": 0.4, "ry": 0.3}}})).unwrap();
+        for current in [&original, &moved] {
+            for t in [0.3, 0.5, 0.7] {
+                let out = p.apply_on(current, &original, t);
+                assert!((out.light.exposure - t).abs() < 1e-9, "{t}: {}", out.light.exposure);
+                let area = if t >= 0.5 { Some((0.2, 0.1)) } else { current.lens_blur.area.map(|a| (a.rx, a.ry)) };
+                assert_eq!(out.lens_blur.area.map(|a| (a.rx, a.ry)), area, "{t}");
+            }
         }
     }
 
