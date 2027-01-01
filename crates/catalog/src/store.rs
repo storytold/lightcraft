@@ -170,17 +170,17 @@ pub trait Store: Send {
         self.write_atomic(name, &buf)?;
         Ok(buf.len() as u64)
     }
-    /// Append and make durable (fsync): before returning, or, natively, by the store's own log
-    /// thread right after ([`FsStore`]: a write that fails is returned by a later append, and a
-    /// read through the store sees every byte handed over). On an error, part of `data` may have
-    /// been written (a full disk, a dropped network share): the journal cuts the file back to its
-    /// previous length with [`Store::truncate`] before appending again.
     /// [`Store::write_atomic`] without waiting for the drive: the answer comes once it is done. What is appended to the
     /// file before then comes after `data`, or after what was there if the write fails. ([`FsStore`] does the log's on
     /// the log's own thread; the default writes before it returns.)
     fn write_atomic_later(&mut self, name: &str, data: &[u8]) -> Receiver<io::Result<()>> {
         answered(self.write_atomic(name, data))
     }
+    /// Append and make durable (fsync): before returning, or, natively, by the store's own log
+    /// thread right after ([`FsStore`]: a write that fails is returned by a later append, and a
+    /// read through the store sees every byte handed over). On an error, part of `data` may have
+    /// been written (a full disk, a dropped network share): the journal cuts the file back to its
+    /// previous length with [`Store::truncate`] before appending again.
     fn append(&mut self, name: &str, data: &[u8]) -> io::Result<()>;
     /// Cut a file to `len` bytes (drop a torn tail before appending again). A missing file is
     /// left missing.

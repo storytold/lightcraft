@@ -64,6 +64,9 @@ pub struct ImportTask {
     refused_restores: std::collections::HashSet<u64>,
     /// The first reason for that.
     refusal: Option<String>,
+    /// The first reason of a refused batch that had no photo to add or restore (it only confirmed duplicates, say), so
+    /// that nothing counts it.
+    refusal_alone: Option<String>,
     /// The first error after a batch was already in the library (its changes not on disk yet, say).
     after_adding: Option<String>,
     /// Automatic copies the destination could not take (files still unfinished after their commit).
@@ -693,6 +696,7 @@ fn commit_tracked<T>(app: &mut LightcraftApp, group: Option<u64>, f: impl FnOnce
 fn commit_batch(app: &mut LightcraftApp, task: &mut ImportTask, prepared: lightcraft_engine::import::Prepared) {
     let Some(run) = task.run.as_ref() else { return };
     let n = prepared.len();
+    let unreadable = prepared.unreadable();
     let (opts, now, album, album_name) = (&run.opts, run.now.as_str(), run.album, run.album_name.clone());
     // (kept outside the command, which can still fail when the photos are in the library already)
     let (mut added, mut attempted) = (None, None);
@@ -721,12 +725,22 @@ fn commit_batch(app: &mut LightcraftApp, task: &mut ImportTask, prepared: lightc
                 task.failed += n;
                 task.placement_failed += n;
             } else {
-                task.refusal.get_or_insert_with(|| e.to_string());
-                // (no report: the commit didn't get as far as looking at the files)
+                let why = e.to_string();
+                task.refusal.get_or_insert_with(|| why.clone());
+                // (no report: the commit didn't get as far as looking at the files, so only the ones that failed to be
+                // read are known)
                 let Some(report) = attempted else {
-                    task.refused += n;
+                    task.failed += unreadable;
+                    task.refused += n - unreadable;
+                    if n == unreadable {
+                        task.refusal_alone.get_or_insert(why);
+                    }
                     return;
                 };
+                // a batch that would have added no photo (duplicates confirmed, say) is refused without a photo to count
+                if report.imported.is_empty() && report.restored.is_empty() {
+                    task.refusal_alone.get_or_insert(why);
+                }
                 task.refused += report.imported.len();
                 task.refused_restores.extend(report.restored);
                 task.failed += report.failed.len();
@@ -1090,6 +1104,7 @@ fn finish(app: &mut LightcraftApp, ctx: &egui::Context, task: ImportTask) {
         && task.restored == 0
         && task.failed == 0
         && task.refusal.is_none()
+        && task.after_adding.is_none()
         && !task.cleanup_warning
         && task.warnings.is_empty()
         && !task.cancelled
@@ -1108,9 +1123,10 @@ fn finish(app: &mut LightcraftApp, ctx: &egui::Context, task: ImportTask) {
     }
 }
 
-/// What an import has to warn about, one paragraph each: photos the library failed to add or to save, XMP settings that
-/// were not carried over, raws that were not copied as DNG, and scans that were converted without a measurement. Empty
-/// when there is nothing. A browse adds nothing to the library, so it doesn't speak of adding.
+/// What an import has to warn about, one paragraph each: photos the library failed to add or to save (or a change it
+/// refused with no photo in it), XMP settings that were not carried over, raws that were not copied as DNG, and scans
+/// that were converted without a measurement. Empty when there is nothing. A browse adds nothing to the library, so it
+/// doesn't speak of adding.
 fn import_notes(task: &ImportTask) -> String {
     let count = task.refused + task.refused_restores.len();
     let refused = task.refusal.as_ref().filter(|_| count > 0).map(|why| {
@@ -1121,6 +1137,12 @@ fn import_notes(task: &ImportTask) -> String {
             crate::i18n::tr_format!("Adding {count} photo{} to the library failed: {why}", plural, count = count, why = why)
         }
     });
+    // a refused batch with no photo to count still says that the library refused it (and why, unless that was said above)
+    let alone = task
+        .refusal_alone
+        .as_ref()
+        .filter(|why| refused.is_none() || task.refusal.as_ref() != Some(*why))
+        .map(|why| crate::i18n::tr_format!("The library refused a change: {why}", why = why));
     let after = task.after_adding.as_ref().map(|why| {
         if task.browse {
             crate::i18n::tr_format!("What was read from the folder could not be saved: {why}", why = why)
@@ -1131,6 +1153,7 @@ fn import_notes(task: &ImportTask) -> String {
     let warnings = (!task.warnings.is_empty()).then(|| xmp_warnings_text(&task.warnings));
     refused
         .into_iter()
+        .chain(alone)
         .chain(after)
         .chain(warnings)
         .chain(not_converted_text(&task.not_converted))
@@ -1505,6 +1528,42 @@ mod kept_profile_tests {
         note_report(&app, &mut task, &json!({"restored": [8]}));
         assert_eq!((import_notes(&task).as_str(), task.restored), ("", 2));
         assert!(import_summary(&app, &task).contains("Restored 2 photos"));
+    }
+
+    /// A refused batch that would have added no photo (it only confirmed duplicates) still says that the library refused
+    /// it, and a failed save after a batch is said even when nothing else is new.
+    #[test]
+    fn a_refusal_without_a_photo_and_a_failed_save_are_still_said() {
+        let mut task = ImportTask::new(Vec::new(), json!({"mode": "add"}), 0, false);
+        (task.refusal, task.refusal_alone) = (Some("disk full".into()), Some("disk full".into()));
+        let notes = import_notes(&task);
+        assert!(notes.contains("The library refused a change: disk full") && !notes.contains("Adding"), "{notes}");
+        // with photos counted for the same reason, it is said once
+        task.refused = 1;
+        let notes = import_notes(&task);
+        assert!(notes.contains("Adding 1 photo to the library failed: disk full") && !notes.contains("refused a change"), "{notes}");
+        task.refusal_alone = Some("read only".into());
+        assert!(import_notes(&task).contains("refused a change: read only"));
+
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services { png: None, ..Default::default() });
+        let ctx = egui::Context::default();
+        let photo = lightcraft_catalog::Photo::new(
+            lightcraft_catalog::PhotoId(1),
+            lightcraft_catalog::Source::File { path: "/a.jpg".into() },
+            "a.jpg",
+            "JPEG",
+            48,
+            32,
+            "2026-01-02T03:04:05",
+        );
+        app.session.commit("Add 1 Photo", lightcraft_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        let mut saved = ImportTask::new(Vec::new(), json!({"mode": "add"}), 0, false);
+        saved.after_adding = Some("no space".into());
+        saved.duplicates = 1;
+        saved.existing = vec![1];
+        finish(&mut app, &ctx, saved);
+        let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        assert!(toast.contains("a step after that failed: no space"), "{toast}");
     }
 
     /// Browsing a folder whose sidecars name a profile made for another camera says how many photos kept their own,

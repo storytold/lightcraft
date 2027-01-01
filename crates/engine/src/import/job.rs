@@ -767,6 +767,11 @@ impl Prepared {
         self.items.len()
     }
 
+    /// Entries that could not be read or transferred: they fail whatever the library does with the rest.
+    pub fn unreadable(&self) -> usize {
+        self.items.iter().filter(|item| matches!(item, PreparedItem::Failed(..) | PreparedItem::TransferFailed(..))).count()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
