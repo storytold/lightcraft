@@ -289,8 +289,9 @@ fn hash_of(file: &std::fs::File, size: u64) -> Option<String> {
 
 /// Which file of the disk `file` is, and when it last changed in any way, for the time until a worker has read it, and that
 /// time alone, in seconds since 1970. Another file at its place, or written into it, has another stamp also with the same
-/// size and modification time: a copy that keeps the dates can't set this one. `None` where it can't be told whether the drive records it: FAT and exFAT have no such time
-/// or give the modification time again, which a file last changed by a write to its content has too.
+/// size and modification time: a copy that keeps the dates can't set this one. `None` where it can't be told whether the
+/// drive records it: FAT and exFAT have no such time or give the modification time again, which a file last changed by a
+/// write to its content has too. `None` too where the drive doesn't say which file it is: another one could have the same times.
 fn stamp(file: &std::fs::File) -> Option<(String, i64)> {
     #[cfg(test)]
     if NO_STAMPS.get() {
@@ -303,7 +304,10 @@ fn stamp(file: &std::fs::File) -> Option<(String, i64)> {
         let changed = (now.ctime(), now.ctime_nsec());
         // (0: a network or phone drive that has no such time to give)
         let tells = changed != (now.mtime(), now.mtime_nsec()) && changed.0 != 0;
-        tells.then(|| (format!("{} {} {changed:?}", now.dev(), now.ino()), changed.0))
+        let inode = Some(now.ino()).filter(|inode| *inode != 0);
+        #[cfg(test)]
+        let inode = inode.filter(|_| !NO_FILE_IDS.get());
+        inode.filter(|_| tells).map(|inode| (format!("{} {inode} {changed:?}", now.dev()), changed.0))
     }
     #[cfg(windows)]
     {
@@ -313,7 +317,10 @@ fn stamp(file: &std::fs::File) -> Option<(String, i64)> {
         let changed = open_file_change_time(file).and_then(|at| u64::try_from(at).ok()).filter(|at| *at != modified)?;
         // (counted in 100 ns since 1601)
         let seconds = i64::try_from(changed / 10_000_000).ok()? - 11_644_473_600;
-        Some((format!("{:?} {changed}", open_file_id(file)), seconds))
+        let id = open_file_id(file);
+        #[cfg(test)]
+        let id = id.filter(|_| !NO_FILE_IDS.get());
+        id.map(|id| (format!("{id:?} {changed}"), seconds))
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -339,6 +346,8 @@ thread_local! {
     pub(crate) static LATER: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
     /// Files have no [`stamp`], as on a drive that records no change time (tests only).
     pub(crate) static NO_STAMPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The drive tells when files last changed, and not which file is which (tests only).
+    pub(crate) static NO_FILE_IDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Called once, when a file was opened and looked at and its bytes are about to be read (tests only).
     pub(crate) static BEFORE_HASH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }

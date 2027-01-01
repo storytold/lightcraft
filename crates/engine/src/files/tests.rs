@@ -2446,8 +2446,8 @@ fn allowing_the_preview_of_a_header_only_import_is_for_the_file_it_has_then() {
 #[test]
 fn setting_up_an_export_does_not_read_a_file_noted_before() {
     use crate::export::{
-        BEFORE_HASH, ExportFormat, ExportOptions, LATER, NO_STAMPS, PreviewOnlyPhotos, Resize, allowed_files, prepare_background, prepare_batch,
-        prepare_copy,
+        BEFORE_HASH, ExportFormat, ExportOptions, LATER, NO_FILE_IDS, NO_STAMPS, PreviewOnlyPhotos, Resize, allowed_files, prepare_background,
+        prepare_batch, prepare_copy,
     };
     use std::time::{Duration, UNIX_EPOCH};
     let dir = std::env::temp_dir().join(format!("lc-preview-only-noted-{}", std::process::id()));
@@ -2521,11 +2521,15 @@ fn setting_up_an_export_does_not_read_a_file_noted_before() {
             let error = run(&mut s, copy, change).expect_err("another file was exported");
             assert!(error.contains("headers.cr3"), "{error}");
         }
-        // a drive that can't tell: the file may have been changed since, so it is refused
-        NO_STAMPS.set(true);
-        let error = run(&mut s, copy, &|| ()).expect_err("a file that can't be told from another was exported");
-        assert!(error.contains("headers.cr3") && error.contains("Export dialog"), "{error}");
-        NO_STAMPS.set(false);
+        // a drive that can't tell when a file changed, or which one it is: it may be another by now, so it is refused
+        for cannot_tell in [&NO_STAMPS, &NO_FILE_IDS] {
+            cannot_tell.set(true);
+            for change in [&(|| ()) as &dyn Fn(), &replaced] {
+                let error = run(&mut s, copy, change).expect_err("a file that can't be told from another was exported");
+                assert!(error.contains("headers.cr3") && error.contains("Export dialog"), "{error}");
+            }
+            cannot_tell.set(false);
+        }
         LATER.set(0);
     }
     // unless a worker has read all of the file that is allowed
