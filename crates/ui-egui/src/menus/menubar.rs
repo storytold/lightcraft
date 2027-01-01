@@ -253,6 +253,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "view.filterBar",
             "library.toggleFilters",
             "library.clearFilter",
+            "library.showHidden",
             "---",
             "view.zoomIn",
             "view.zoomOut",
@@ -321,10 +322,10 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "app.showInFolders",
             "photo.showInMap",
             "dialog.rename",
-            "photo.removeGps",
             "photo.reload",
             "tool.enablePainting",
             "---",
+            "photo.hide",
             "album.removePhotos",
             "photo.delete",
             "photo.restore",
@@ -435,6 +436,7 @@ const SUBMENUS: &[(&str, &str, &[&str])] = &[
             "photo.tagFromTracklog",
             "map.copyCoordinates",
             "map.pasteCoordinates",
+            "photo.removeGps",
             "metadata.reverseGeocode",
             "metadata.fillLocations",
             "metadata.downloadPlaceNames",
@@ -676,6 +678,7 @@ fn live_label(app: &LightcraftApp, id: &str, label: &str) -> String {
             .unwrap_or_else(|| "Redo".into()),
         "photo.delete" if trash_files::local_delete(app) => trash_files::MENU_LABEL.into(),
         "photo.delete" if n > 1 => crate::i18n::tr_format!("Delete {n} Photos", n = n),
+        "photo.hide" if n > 1 => crate::i18n::tr_format!("Hide {n} Photos Until Restart", n = n),
         "photo.virtualCopy" if n > 1 => crate::i18n::tr_format!("Create {n} Virtual Copies", n = n),
         "dialog.rename" if n > 1 => crate::i18n::tr_format!("Rename {n} Photos…", n = n),
         "app.showInFinder" => crate::i18n::tr(crate::menus::reveal_label()).to_string(),
@@ -924,10 +927,12 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
             v.push(item("view.toolOverlay", Value::Null, "Cycle Tool Overlay", shortcut, true, None));
             v
         }
-        "Grid Info" => ["filename", "exposure", "date"]
+        "Grid Info" => ["none", "filename", "exposure", "date"]
             .into_iter()
-            .zip(["File Name", "Exposure (shutter · aperture · ISO)", "Capture Date"])
-            .map(|(k, label)| item("view.gridInfo", json!({"info": k}), label, None, true, Some(app.ui.grid_info == k)))
+            .zip(["None", "File Name", "Exposure (shutter · aperture · ISO)", "Capture Date"])
+            .map(|(k, label)| item("view.gridInfo", json!({"info": k}), label, None, true, Some(app.ui.grid_caption() == k)))
+            // Capture Date Timeline follows: a switch of its own, not a caption
+            .chain([MenuNode::Separator])
             .collect(),
         "Sort" => {
             use lightcraft_catalog::SortKey::*;
