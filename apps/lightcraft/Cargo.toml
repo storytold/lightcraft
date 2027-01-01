@@ -75,4 +75,6 @@ craft-update = { workspace = true }
 winsafe = { version = "0.0.29", features = ["shell"] }
 # the colour profile of the monitor showing the window (`win_screen_profile`)
 lightcraft-wincolor = { workspace = true }
+# the Open dialog that tells files on a camera or phone from Cancel (`platform::FileDialog::open`)
+lightcraft-cameras = { workspace = true }
 raw-window-handle = "0.6"

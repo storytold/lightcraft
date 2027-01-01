@@ -385,6 +385,8 @@ pub(crate) fn stops_renderer(window: bool, error: &str) -> bool {
 thread_local! {
     /// Polls on this thread panic as wgpu's do once a Vulkan or DX12 device is lost (#1858).
     static SIMULATED_LOST_POLL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Waits on this thread time out as wgpu's do while the GPU is still busy.
+    static SIMULATED_SLOW_GPU: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 thread_local! {
@@ -442,6 +444,8 @@ pub struct Gpu {
     dummy: wgpu::Buffer,
     /// Recycled buffers (see [`Buf`]).
     free: std::sync::Mutex<Vec<Tracked>>,
+    /// Submissions whose render stopped waiting for them (see [`Gpu::behind`]).
+    late: std::sync::Mutex<Vec<wgpu::SubmissionIndex>>,
     /// Largest storage buffer the device accepts (bytes).
     pub max_buffer: u64,
     /// The crystal grain tables of the last grain pattern, resident: a render (each Amount step
@@ -651,7 +655,7 @@ impl Gpu {
             max_buffer >> 20,
             if window { ", the window's device" } else { "" }
         );
-        Gpu { device, queue, info, kernels, dummy, free: Default::default(), max_buffer, window, grain: Default::default() }
+        Gpu { device, queue, info, kernels, dummy, free: Default::default(), late: Default::default(), max_buffer, window, grain: Default::default() }
     }
 
     /// A buffer of `len` 32-bit values with undefined contents (a recycled one when possible).
@@ -744,7 +748,29 @@ impl Gpu {
     /// second panic while a failed render unwinds aborts the process. A lost device is not polled
     /// again; a poll that panics counts as one and stops the GPU.
     pub(crate) fn poll(&self, t: wgpu::PollType) -> Result<wgpu::PollStatus, String> {
-        poll_device(&self.device, t)
+        poll_device(&self.device, t)?.map_err(|e| e.to_string())
+    }
+
+    /// Wait up to `timeout` for a submission: `false` when the GPU is still working on it.
+    fn wait(&self, index: wgpu::SubmissionIndex, timeout: std::time::Duration) -> Result<bool, String> {
+        match poll_device(&self.device, wgpu::PollType::Wait { submission_index: Some(index), timeout: Some(timeout) })? {
+            Ok(_) => Ok(true),
+            Err(wgpu::PollError::Timeout) => Ok(false),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// Whether the GPU is still working on a render that timed out ([`FailKind::Timeout`]): the queue
+    /// is ordered, so another render would only wait behind it. Never blocks. Once the process is ending
+    /// the device is not asked again ([`crate::exit`]), and stays behind.
+    pub(crate) fn behind(&self) -> bool {
+        let mut late = self.late.lock().unwrap_or_else(|e| e.into_inner());
+        if late.is_empty() {
+            return false;
+        }
+        let Some(_work) = crate::exit::enter() else { return true };
+        late.retain(|index| matches!(self.wait(index.clone(), std::time::Duration::ZERO), Ok(false)));
+        !late.is_empty()
     }
 
     /// Upload 32-bit values.
@@ -927,10 +953,11 @@ impl Gpu {
 
     /// Submit `enc`, then read back the first `len` 32-bit values of `src`.
     ///
-    /// A failed readback (device lost, map error, timeout) or a `len` past the buffer's end fails
-    /// the render ([`FailKind::Fatal`]) and returns zeros, which the caller discards; after an
-    /// earlier failure in the same render nothing more is submitted. On success the returned
-    /// vector contains as many `T` values as fit in the requested words.
+    /// A failed readback (device lost, map error) or a `len` past the buffer's end fails the render
+    /// ([`FailKind::Fatal`]) and returns zeros, which the caller discards, as does work that is not
+    /// done in time ([`FailKind::Timeout`]); after an earlier failure in the same render nothing more
+    /// is submitted. On success the returned vector contains as many `T` values as fit in the
+    /// requested words.
     ///
     /// Natively this blocks until the values are there, so the future is always ready; in a browser
     /// it yields to the event loop, which is the only way the map callback can run.
@@ -968,8 +995,8 @@ impl Gpu {
             return zeros();
         };
         let slice = staging.0.slice(..size);
-        if let Err(why) = self.map_now(&slice, index) {
-            fail(FailKind::Fatal, format!("readback failed: {why}"));
+        if let Err(f) = self.map_now(&slice, index) {
+            fail(f.kind, f.reason);
             return zeros();
         }
         let data = match slice.get_mapped_range() {
@@ -1000,7 +1027,8 @@ impl Gpu {
     }
 
     /// Map `slice` and wait for it: the copy into it was submission `index`.
-    fn map_now(&self, slice: &wgpu::BufferSlice<'_>, index: wgpu::SubmissionIndex) -> Result<(), String> {
+    fn map_now(&self, slice: &wgpu::BufferSlice<'_>, index: wgpu::SubmissionIndex) -> Result<(), Failure> {
+        let failed = |why: String| Failure { kind: FailKind::Fatal, reason: format!("readback failed: {why}") };
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
@@ -1009,11 +1037,14 @@ impl Gpu {
         // the map callback never run: checking both keeps this from blocking forever (or handing
         // back an unwritten buffer as the image). The wait is for this submission only: the queue
         // is ordered, so it also covers earlier ones, but not later ones from other threads.
-        self.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: Some(READBACK_TIMEOUT) })?;
+        if !self.wait(index.clone(), READBACK_TIMEOUT).map_err(failed)? {
+            self.late.lock().unwrap_or_else(|e| e.into_inner()).push(index);
+            return Err(Failure { kind: FailKind::Timeout, reason: format!("the GPU was not done after {} s", READBACK_TIMEOUT.as_secs()) });
+        }
         // another thread's poll may be the one that runs the callback: allow it a moment
         match rx.recv_timeout(std::time::Duration::from_secs(10)) {
-            Ok(r) => r.map_err(|e| e.to_string()),
-            Err(e) => Err(format!("map callback: {e}")),
+            Ok(r) => r.map_err(|e| failed(e.to_string())),
+            Err(e) => Err(failed(format!("map callback: {e}"))),
         }
     }
 }
@@ -1085,7 +1116,7 @@ fn capped(mut limits: wgpu::Limits, cap: Option<(u64, u64)>) -> wgpu::Limits {
 
 /// `device.poll` that never panics: see [`Gpu::poll`]. [`read_texture`] uses it too: its device
 /// (the window's, when adopted) shares the device-lost flag.
-fn poll_device(device: &wgpu::Device, t: wgpu::PollType) -> Result<wgpu::PollStatus, String> {
+fn poll_device(device: &wgpu::Device, t: wgpu::PollType) -> Result<Result<wgpu::PollStatus, wgpu::PollError>, String> {
     if DEVICE_LOST.load(Ordering::Relaxed) {
         return Err("the device is lost".into());
     }
@@ -1094,10 +1125,14 @@ fn poll_device(device: &wgpu::Device, t: wgpu::PollType) -> Result<wgpu::PollSta
         if SIMULATED_LOST_POLL.with(std::cell::Cell::get) {
             panic!("Error in Device::poll: Validation Error\n\nCaused by:\n  Parent device is lost (simulated)");
         }
+        #[cfg(test)]
+        if SIMULATED_SLOW_GPU.with(std::cell::Cell::get) && matches!(t, wgpu::PollType::Wait { .. }) {
+            return Err(wgpu::PollError::Timeout);
+        }
         device.poll(t)
     }));
     match polled {
-        Ok(r) => r.map_err(|e| e.to_string()),
+        Ok(r) => Ok(r),
         Err(_) => {
             DEVICE_LOST.store(true, Ordering::Relaxed);
             crate::mark_broken("device lost: Device::poll failed");
@@ -1155,7 +1190,7 @@ pub(crate) fn read_texture(
     });
     // (the render path's wait: queued work ahead of the copy can take that long too)
     let wait = READBACK_TIMEOUT;
-    poll_device(device, wgpu::PollType::Wait { submission_index: None, timeout: Some(wait) })?;
+    poll_device(device, wgpu::PollType::Wait { submission_index: None, timeout: Some(wait) })?.map_err(|e| e.to_string())?;
     match rx.recv_timeout(wait) {
         Ok(Ok(())) => {}
         Ok(Err(e)) => return Err(format!("{e}")),
@@ -1200,6 +1235,8 @@ pub(crate) enum FailKind {
     OutOfMemory,
     /// The image came back entirely black: redone on the CPU in case the GPU dropped work.
     Blank,
+    /// The GPU was not done after [`READBACK_TIMEOUT`]: this render, and those until it is ([`Gpu::behind`]).
+    Timeout,
     /// Device error or loss, readback failure: the GPU is not used again.
     Fatal,
     /// The image came back with pixels the kernels never wrote (a driver that dropped work): handled
@@ -1982,6 +2019,61 @@ mod tests {
             println!("CHILD: skip: the renders found room anyway");
             return;
         }
+        println!("CHILD: survived");
+    }
+
+    /// Issue #1948: a render that is not done in time is redone on the CPU, and renders use the GPU
+    /// again once it has caught up. It used to be off for the rest of the session.
+    #[test]
+    fn a_render_that_times_out_does_not_retire_the_gpu() {
+        if let Err(why) = run_child("slow_gpu_child") {
+            lightcraft_testkit::skip!(Gpu, "{why}");
+        }
+    }
+
+    #[test]
+    #[ignore = "run in its own process by a_render_that_times_out_does_not_retire_the_gpu"]
+    fn slow_gpu_child() {
+        if crate::device().is_none() {
+            println!("CHILD: no GPU");
+            return;
+        }
+        let src = std::sync::Arc::new(lightcraft_scenes::demo_library()[0].render(320, 200));
+        let (info, req) = (lightcraft_pipeline::SourceInfo::default(), lightcraft_pipeline::RenderRequest::fit(320, 200));
+        let render_with = |s: &lightcraft_develop::DevelopSettings| crate::try_render(&src, &info, s, &req, None).map(|_| ());
+        let render = || render_with(&Default::default());
+        assert_eq!(render(), Ok(()));
+        super::SIMULATED_SLOW_GPU.with(|c| c.set(true));
+        assert!(matches!(render(), Err(crate::Fallback::Failed(_))), "the CPU renders what the GPU was too slow for");
+        assert_eq!(render(), Err(crate::Fallback::NotTried), "no render queues up behind the slow one");
+        assert!(!crate::available(), "callers plan for the CPU meanwhile");
+        assert!(crate::in_use(), "but a long job plans for the GPU's return");
+        assert!(crate::unavailable_reason().is_some(), "and status displays say why");
+        super::SIMULATED_SLOW_GPU.with(|c| c.set(false));
+        while crate::unavailable_reason().is_some_and(|why| !why.contains("stopped")) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(crate::available(), "{:?}", crate::unavailable_reason());
+        assert!(crate::in_use());
+        assert_eq!(render(), Ok(()), "the GPU is used again: {:?}", crate::unavailable_reason());
+
+        // a spot filled on the CPU is written back after its readback timed out
+        let spot = lightcraft_develop::Spot {
+            mode: lightcraft_develop::SpotMode::Fill,
+            points: vec![lightcraft_geom::Point::new(0.5, 0.5)],
+            size: 0.05,
+            ..Default::default()
+        };
+        let filled = lightcraft_develop::DevelopSettings { spots: vec![spot], ..Default::default() };
+        assert_eq!(render_with(&filled), Ok(()));
+        super::SIMULATED_SLOW_GPU.with(|c| c.set(true));
+        assert!(matches!(render_with(&filled), Err(crate::Fallback::Failed(_))));
+        assert!(crate::enabled(), "{:?}", crate::unavailable_reason());
+        super::SIMULATED_SLOW_GPU.with(|c| c.set(false));
+        crate::begin_shutdown();
+        super::SIMULATED_LOST_POLL.with(|c| c.set(true)); // (a poll would stop the GPU)
+        assert!(!crate::available());
+        assert!(crate::enabled(), "the device is not polled once the process is ending");
         println!("CHILD: survived");
     }
 

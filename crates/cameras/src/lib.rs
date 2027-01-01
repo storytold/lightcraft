@@ -14,9 +14,12 @@
 //!   no platform checks. Linux (PTP over `nusb`) can implement the same three calls: list cameras,
 //!   list a camera's photos, copy one photo.
 //!
+//! - **Windows' Open dialog** ([`open_dialog`]) lists these devices too, without a path to what is on them. It says so,
+//!   where a general dialog library doesn't.
+//!
 //! One of LightCraft's crates allowed `unsafe` (with `crates/sysmem` and `crates/wincolor`, listed
-//! in AGENTS.md and exempt in `cargo xtask roots`): the system calls live in the `wpd` (COM) and
-//! `ica` (Objective-C) modules, each block with a `// SAFETY:` note, behind the safe API below.
+//! in AGENTS.md and exempt in `cargo xtask roots`): the system calls live in the `wpd` and `open_dialog`
+//! (COM) and `ica` (Objective-C) modules, each block with a `// SAFETY:` note, behind the safe API below.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 use std::sync::atomic::AtomicBool;
@@ -26,6 +29,8 @@ use chrono::{DateTime, NaiveDate};
 #[cfg(target_os = "macos")]
 mod ica;
 pub mod layout;
+#[cfg(windows)]
+pub mod open_dialog;
 #[cfg(windows)]
 mod wpd;
 

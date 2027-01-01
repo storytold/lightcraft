@@ -252,6 +252,7 @@ impl LightcraftApp {
             drop_pending: vec![],
             copied: None,
             clipboard_photo: None,
+            export_size: Default::default(),
             pending_picks: vec![],
             opening_library: None,
             missing: Default::default(),
@@ -485,6 +486,10 @@ impl LightcraftApp {
         let (photo, left_out) = self.masks_left_out();
         let toast_before = self.ui.toast.clone();
         let r = self.run_command(id, params);
+        // (any other command that went on to another photo: hiding or deleting the one being painted on)
+        if self.session.active() != photo {
+            self.cancel_brush_gesture();
+        }
         // (the commands that add or show a mask: Lens Blur's Find Subject adds one too)
         if ["mask.", "tool.", "lensBlur."].iter().any(|family| id.starts_with(family)) {
             let (now, past) = self.masks_left_out();
@@ -509,6 +514,7 @@ impl LightcraftApp {
         // of the same frame (a script, queued shortcuts) sees it (Close Panel, B, Done = the column stays hidden)
         self.ui.note_right();
         self.ui.note_grid();
+        let selected = crate::panels::compare::deselect_hidden(self);
         self.selection_changes();
         self.ui.cancel_stale_grading_pick(&self.session);
         // A script can move to another photo and back before a single frame is drawn.
@@ -518,7 +524,8 @@ impl LightcraftApp {
         // after each command, not at the next frame: the next command of the same frame (a script) must not find
         // a way back left over from a loupe since left
         self.forget_person_from_outside_loupe();
-        r
+        // (the command's own error first)
+        r.and_then(|v| selected.map(|()| v))
     }
 
     /// The way back to a person's page lasts while the loupe (or a comparison opened from it) is on show; any other
@@ -569,6 +576,26 @@ impl LightcraftApp {
                 i18n::tr_format!("Auto white balance kept on {count} photo{}: the pixels could not be read.", i18n::plural_s(kept), count = kept);
             let until = self.tick_now() + TOAST_SECONDS;
             self.ui.kept_wb_toast = Some((message, until));
+        }
+    }
+
+    /// Raws that could be developed now but stay on their embedded preview, because their old Smart Preview couldn't be
+    /// replaced: the located photo, or copies of it already at that file. Says which and why. The reload tries that
+    /// again; it takes the selected photos, and Locate also works on one that isn't.
+    fn toast_relinked_preview_only(&mut self, id: &str, r: &Result<Value, CommandError>) {
+        if id != "photo.relink" {
+            return;
+        }
+        let held = r.as_ref().ok().and_then(|v| v["heldBack"].as_array()).map(Vec::as_slice).unwrap_or_default();
+        let photo = |h: &Value| {
+            let p = self.session.catalog.photo(lightcraft_catalog::PhotoId(h["id"].as_u64()?))?;
+            // (a copy by its own name too: it shares the photo's file name)
+            let name = p.copy_name.as_ref().map_or_else(|| p.file_name.clone(), |c| format!("{} ({c})", p.file_name));
+            Some((name, h["reason"].as_str()?.to_string()))
+        };
+        let held: Vec<_> = held.iter().filter_map(photo).collect();
+        if !held.is_empty() {
+            self.toast_error_now(still_preview_only(&held));
         }
     }
 
@@ -645,6 +672,7 @@ impl LightcraftApp {
 
     fn run_command(&mut self, id: &str, params: Value) -> Result<Value, CommandError> {
         self.check_interaction(id, &params)?;
+        panels::compare::check_selection(self, id, &params)?;
         if let Some(r) = menus::run_ui_command(self, id, &params) {
             // a panel this command showed drops Hide All Panels' snapshot at once, so a batch that
             // shows and closes a panel within one frame doesn't leave it stale
@@ -871,6 +899,10 @@ impl LightcraftApp {
                         names.join(", ")
                     )
                 }),
+                "photo.hide" => r.as_ref().ok().and_then(|v| v["hidden"].as_u64()).map(|n| {
+                    // where they went and how to have them back: the next photo is in their place already
+                    i18n::tr_format!("Photos hidden: {n} (View → Show Hidden Photos)", n = n)
+                }),
                 "library.compact" => Some(format!("✓ {}", i18n::tr("Optimize Library"))),
                 "library.clearPreviews" => Some(format!("✓ {}", i18n::tr("Discard Preview Cache"))),
                 "develop.autoSync" => Some(format!("{}: {}", i18n::tr("Auto Sync"), i18n::tr(if self.session.auto_sync { "On" } else { "Off" }))),
@@ -894,6 +926,7 @@ impl LightcraftApp {
             self.ui.toast = Some((message, until, None));
         }
         self.toast_unmoved(id, r);
+        self.toast_relinked_preview_only(id, r);
         self.toast_kept_notices(r.as_ref().ok());
         // a conversion that went on without a measurement: the scan could not be measured (rule: no partial result as success)
         if matches!(id, "develop.negative" | "develop.negativePick")
@@ -1743,6 +1776,25 @@ pub(crate) fn detect_summary(v: &Value) -> String {
         (f, 1) => format!("Found {}", plural(f, "face")),
         (f, _) => format!("Found {} in {}", plural(f, "face"), plural(with, "photo")),
     }
+}
+
+/// What the window says about raws that stay on their embedded preview: their names and why, each with its own reason
+/// where the reasons differ. `held` has at least one.
+pub(crate) fn still_preview_only(held: &[(String, String)]) -> String {
+    if let [(name, why)] = held {
+        return i18n::tr_format!(
+            "{name} is not yet developed from the raw data. Select it and choose Photo → Reload from Disk to try again. {why}",
+            name = name,
+            why = why
+        );
+    }
+    let same = held.windows(2).all(|two| two[0].1 == two[1].1);
+    let why = if same { held[0].1.clone() } else { held.iter().map(|(name, why)| format!("{name}: {why}")).collect::<Vec<_>>().join("; ") };
+    i18n::tr_format!(
+        "{names} are not yet developed from the raw data. Select them and choose Photo → Reload from Disk to try again. {why}",
+        names = held.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", "),
+        why = why
+    )
 }
 
 /// The error toast of a Read Metadata from File or Save Metadata to File (`id`) whose result names photos it couldn't

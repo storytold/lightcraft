@@ -10,16 +10,50 @@
   go along. If something in the folder changes while it is copied, nothing is moved and a message says what changed. Undo
   moves the folder back the same way, but holds the window until it is done.
 
+### A converted negative keeps its highlights for the Edit panel
+- Tones that Convert Negative puts above white are no longer lost: lowering Exposure or Highlights in Edit brings them
+  back. They roll off softly into white, and an HDR edit shows them as highlights.
+- Dynamic Range is worked out from each scan until you move it. It was 3 stops for every scan, which flattened most.
+- Standard has a new tone profile, Film, which keeps the film's own contrast. Lab Standard is still in the Tone menu.
+- Backlit photos start darker than before. Exposure in Edit lifts them.
+- This is process V53. Photos converted before keep their look until you choose Update to Current Process.
+
+### Convert Negative keeps the scene's color by default
+- A new conversion makes only the film's black and white points neutral (Measure: Scene Color in Advanced). Before, it
+  also made each picture average gray, which gave night, flash and one-color scenes a cast. Neutral is still there
+  under Measure.
+- Photos you already converted keep the look they have, and so do presets and sidecars that hold a conversion with its
+  measurement. To give such a photo the new default, choose Scene Color under Measure.
+- A preset that has Convert Negative but not Negative Measurement leaves the balance to the photo. On a photo you never
+  converted, the scan is now measured with Scene Color. A paste and an import measure at once. Applying such a preset
+  doesn't: the photo converts from the film preset's levels until you choose Measure Again.
+
+### Fewer photos of plain sky open dark and grey
+- A raw that shows almost nothing but an even sky (or another nearly uniform surface) could open darker and greyer
+  than the shots around it, because there was too little contrast to learn the camera's look from. LightCraft now
+  tries to learn it from what little contrast there is. A photo whose camera JPEG doesn't clearly match the raw still
+  opens as before, and so do photos that already got their look from the JPEG (issue #7557).
+
 ### Your own fonts in the browser version
 - A site that hosts LightCraft can add fonts for album names, keywords and other interface text, for example Vazirmatn
   for Persian, without rebuilding it: put them in the fonts folder next to the page and list them in
   fonts/manifest.txt (#7503). A font is downloaded when text needs its script. HOSTING.md in the web download has an
   example. Watermarks and slideshow text keep using the fonts built into LightCraft.
 
+### A script hears that Edit In can't open an editor
+- For agents and scripts: `lightcraft-cli snapshot` can't start another program, but `photo.editInExternal` and
+  `photo.editInPhotoCraft` made their copies there and reported success. They now fail and make no copy, so the run
+  exits non-zero. `photo.editExternal` still makes copies without opening them (#7572).
+
 ### Convert Negative and Edit point to each other
 - With a conversion on, Convert Negative says that its edits are for the conversion and that further settings are in
   Edit. On a converted photo the Edit panel says "Converted from a negative", and **Conversion Settings** opens the
   conversion again.
+
+### Blacks below 0 darkens JPEG and TIFF photos properly
+- On JPEG, TIFF and other rendered photos, lowering Blacks now moves the black point. Before, even -100 barely changed
+  the photo (#7268).
+- Photos already in the library keep their look until you choose Update to Current Process or Reset.
 
 ### A folder made with New Folder on Disk… appears in Folders at once
 - Right-click a folder, choose New Folder on Disk…, name it and Create: the new folder now has its own row in Folders
@@ -34,9 +68,23 @@
   The catalog format is now version 41 (`FolderRecord.made`). Once this version has opened a library, older versions
   refuse it, as with every format change.
 
+### Photos edited in 0.23 look as they did there
+- 0.24.0 rendered photos edited in 0.23.0 with a newer Color Mixer, Color Grading, Highlights and Shadows, so their
+  colours changed without an edit (a green cast in one report). They now look as they did in 0.23.0 (#7576).
+- This covers every photo whose saved settings use process 18 or 19. A photo imported in 0.23.0 has them, so one that you
+  adjusted in 0.24.0, also for the first time, changes too; **Photo ▸ Update to Current Process** gives it the newer tools.
+  Photos on 0.24.0's own process 28 are not affected.
+- One exception: a DNG with another raw converter's edits saved inside it can look different in its base contrast. Both
+  versions took that from a preview which already showed the edits, so they counted twice (#6762).
+
 ### Print and contact sheets follow the grid's order
 - Print… and Contact Sheet PDF… placed the selected photos in the order you had clicked them, so a Shift+click upwards
   or a new sort left them mixed up on the page. They now come in the order the grid shows them, as exports do.
+
+### File and folder names use the camera's plain name
+- `{camera}` in a file name, a subfolder or a slideshow caption now gives the name the Info panel shows: "Nikon Z 8"
+  instead of "NIKON CORPORATION NIKON Z 8", "Canon EOS R5" instead of "Canon Canon EOS R5". Existing files keep their
+  names. If your import folders contain `{camera}`, new imports go into a folder with the new name.
 
 ### Set as Before uses the version you picked
 - With two versions of the same name, for example made from two "Exposure" steps, Set as Before on the newer one showed
@@ -51,6 +99,12 @@
 - With the White Balance Selector, the Channel Mixer's or Point Color's picker, the Film Base or Gray Point selector or a
   targeted adjustment armed, a click or drag on the empty canvas beside the photo no longer counts as one on the photo's
   edge. The photo keeps its settings and the tool stays armed (#7530).
+
+### Bright reds and oranges keep their colour (process V52)
+- A saturated colour too bright for the screen, such as a red LED or stage light, went salmon or pink. It now keeps
+  its hue and more of its colour, and gets somewhat darker instead. Very bright lights still go to white (#5368).
+- Photos you have already edited keep their look. Update to Current Process gives them the new one. See
+  [process versions](process-versions.md).
 
 ### Import review: photos beside the options
 - The import review is two panes, the photos and the options, and each scrolls on its own. The window around them doesn't
@@ -76,6 +130,10 @@
   infrared edit in an older library) are not saved until the upgrade succeeds. Writing the full form doesn't make
   saving work on a full disk. Some libraries must be upgraded before they open: newer settings their old format can't
   protect, a damaged log, or different stated defaults.
+
+### Square Grid without captions
+- View ▸ Grid Info has None, which hides the text above each photo in Square Grid and gives the photo that room.
+  The menu's check mark also shows None when captions are off in Settings.
 
 ### Rename and Move to Folder keep a photo's metadata with it
 - Renaming or moving a photo to a name where a different XMP sidecar already sat, one that belonged to no photo
@@ -154,6 +212,12 @@
   Vertical and Full.
 - Guided Upright doesn't come across yet (Lightroom's guides aren't read), and the import report says so. The
   report no longer lists Lightroom's Upright analysis fields as adjustments that weren't imported.
+
+### Export shows the file size before you export
+- The Export dialog says how large the export will be, next to the number of photos, in every format. For one photo it is the size the file will have with the
+  settings chosen. For several, up to eight spread through them are exported in memory and the rest projected from those. It is worked out in the background a moment after
+  the settings change, and nothing is written. When the first photo has AI Denoise or AI Defringe on and it hasn't run yet,
+  the dialog says to open that photo.
 
 ### Export with Previous tells automation how it went
 - In the desktop app, a control or MCP client that runs Export with Previous to a saved folder now gets its answer
@@ -619,6 +683,23 @@
   of the other selected photos, and the photo itself no longer counts as cropped. A few other sizes had the same
   rounding, such as 7728 × 5152 with 3 × 2 (issue #7398).
 
+- On Windows, choosing photos on a camera or phone in the Import Photos dialog says that they have no path there, and
+  that **File ▸ Import from Device** imports them. Nothing happened before (#4155).
+
+### Hide photos until you restart
+- **Photo ▸ Hide Until Restart** (also in the grid's right-click menu) takes the selected photos out of the grid, the
+  filmstrip and the map while you cull, without rejecting, rating or removing them. A collapsed stack goes whole. A
+  chip above the grid and the label on the photo in Detail say how many the current view would show. Click the chip's × or
+  the label, or choose **View ▸ Show Hidden Photos**, to have all hidden photos back. With filters on, a click
+  on the label in Detail clears those too. If it named only filters, because they leave the hidden photos out as well,
+  click it again once it counts them. Nothing is saved: hidden photos also return when LightCraft restarts or opens
+  another library (issue #7338).
+- Automation: `photo.hide`, `library.showHidden` and `library.hidden`; `library.state` says `hiddenInView`. In Compare
+  and Survey `library.select` refuses a hidden photo.
+- Hiding or deleting the photo whose mask or retouching spot is chosen no longer leaves that choice on the next photo,
+  where Delete could take away a mask of its own.
+- **Remove GPS Coordinates** moved to **Photo ▸ Metadata**, beside Copy and Paste Coordinates.
+
 ### A virtual copy relinked to another file keeps its own Upright correction
 - Paste, Sync, Paste from Previous and Auto Sync no longer give a virtual copy that was relinked to another file the
   original's Upright correction, or the original the copy's: each was worked out for its own picture. The Upright mode
@@ -656,6 +737,13 @@
   export. The profile now gives the same colours everywhere, highlights of an HDR photo included. sRGB exports are
   unchanged (issue #7331).
 
+### A background result is not applied after its edit has ended
+
+- **When you or an agent end an edit, background work asked for as part of it no longer lands afterwards.** Read
+  Metadata from File, Reload from Disk, Auto Settings, Auto Fix, converting several negatives, measuring a roll and Find
+  Similar Photos still applied their result when the `interaction` the call named ended while the files were being
+  read. Nothing is applied now, and a message says why (issue #7246).
+
 ### Reading a folder's metadata keeps edits made meanwhile to virtual copies
 - While `folder.readMetadata` reads a folder in the background, an edit of a virtual copy whose photo's file has changed
   no longer disappears when the read ends (issue #7445).
@@ -681,6 +769,25 @@
 - A photo's only file could be deleted, or replaced by another shot of the same name, when a camera connected by cable
   was read again. It happened when the library had added the file from LightCraft's temporary camera folder through a
   link to that folder. Such a file is now recognised as in use and left alone (issue #7088).
+
+### Locate Missing File says when a raw keeps its embedded preview
+- A raw shown from its embedded preview is developed from its raw data once a version of LightCraft can read it. When
+  you located such a photo's moved file and its old Smart Preview couldn't be replaced, the photo kept the embedded
+  preview without a word. A notice now says so, why, and how to try again (issue #7342).
+
+### See where you are in the photos
+The bottom bar shows which photo of the grid and filmstrip is active, such as 612 / 1807. It follows the sort order and the filter, and is left out when the window is too narrow for it.
+
+### Skin and red clothes no longer turn yellow in snow photos
+- LightCraft learns a raw's starting colour from the JPEG the camera stored in it. A photo of almost only white and blue,
+  such as people in the snow, has too little red to learn from, and its few reds, pinks and faces could come out yellow
+  or green. Such a colour is now refused, and the photo starts from its camera's measured colour where LightCraft has
+  one, or else from the average colour of the cameras it knows (issue #7421).
+
+### The choice of an AI Denoise or face model is saved while another program looks at the file
+- On Windows, choosing or removing an AI Denoise or face model, or turning face recognition on or off, no longer fails at
+  once when a virus scanner or the search indexer has the settings file open for a moment. It is tried again for a short
+  while, as other settings files are (issue #7456).
 
 ## 0.24.0 (2026-12-24)
 
@@ -2607,6 +2714,19 @@
   about 18 ms to about 10 ms between a frame being handed to macOS and macOS compositing it, with the same 120 frames
   a second. On a Mac the window also holds one drawable less: its width × height × 4 bytes, 15–22 MB for a
   1200–1500-point-wide window on a Retina display.
+
+## 2026-10-28
+
+### Choose how many of a person's faces a name suggestion is based on
+- Settings ▸ Faces ▸ Matching ▸ Faces per person in a match: a face was always matched to a person by the mean of the
+  2 of their faces most like it, so in a large library two odd photos of someone (blurred, in profile) were enough for
+  a stranger to be suggested as them, and confirming the suggestions in a batch then snowballed. Choose 1 to 8 (2 is
+  still the default): more faces mean fewer wrong suggestions for people with many photos. Only the scores of people
+  with more faces than the count before can fall: a person with fewer faces is scored on the ones they have, so one
+  face keeps the same score at every count. It applies to name suggestions, a person's More faces and the unnamed
+  faces. Agents:
+  `faces.matching {topFaces}`; `faces.suggest` and `faces.evaluate` take `topFaces` too, so `faces.evaluate` can
+  compare counts on your own photos. (#3250)
 
 ## 2026-10-24
 

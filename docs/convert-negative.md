@@ -12,8 +12,8 @@ saved in a preset and undone, and previews and exports convert with the same num
    measured, each measured on its own scan. A frame that is already converted, shown and measured is left as it
    is, with the measurement it has. The app says how many frames could not be measured (they convert from the
    preset's levels). Switching it on measures the scan once: the film base (the unexposed film,
-   orange on colour negative film), each channel's black and white point, and a balance that makes the
-   scene average grey (unless **Measure** in Advanced is set to Scene Color). The measurement looks inside the crop, 8 % in from each edge (or the `border` last stated for the photo), so the film holder
+   orange on colour negative film) and each channel's black and white point, which come out neutral. With
+   **Measure** in Advanced set to Neutral, also a balance that makes the scene average grey. The measurement looks inside the crop, 8 % in from each edge (or the `border` last stated for the photo), so the film holder
    and the sprocket holes stay out of it.
 2. **Simple** shows the film preset (Standard, Portra 160 / 400, Ektar 100, Gold 200, ColorPlus 200,
    UltraMax 400, Superia 400, C200, Pro 400H, CineStill 800, Monochrome) and six sliders: Exposure,
@@ -23,22 +23,30 @@ saved in a preset and undone, and previews and exports convert with the same num
      picked colour is the film base (black) over the measured one; the measured white point still
      applies. **Clear** goes back to the measurement.
    - **Gray Point**: the same selector for something in the scene that should come out grey.
-   - **Measure**: how the scan is measured, which sets how the measurement balances colour. **Neutral**
-     (the default) brings the three channels' medians together, so the scene averages grey. A scene
-     dominated by one colour (a field of green, a sunset) then comes out too neutral: **Scene Color**
-     keeps the scene's own colour and makes only the black and white points neutral. Changing it
-     measures the scan again. The choice is made in Advanced, but the measurement belongs to the scan
+   - **Measure**: how the scan is measured, which sets how the measurement balances colour. **Scene Color**
+     (the default) makes the black and white points neutral and keeps the scene's own colour. **Neutral**
+     also brings the three channels' medians together, so the scene averages grey: it can help a scan with a
+     cast the white point does not remove, and it over-corrects a scene dominated by one colour (a field of
+     green, a sunset, a night scene). Changing it measures the scan again. Photos converted before Scene Color
+     became the default keep Neutral and their measurement, also when they are measured again. A preset without
+     a measurement leaves the choice to the photo: when the scan of one that was never converted is measured, that is
+     Scene Color. Applying the preset does not take that first measurement. The choice is made in Advanced, but the measurement belongs to the scan
      (like the crop and border it is measured inside), so it applies in Simple too. While a Gray Point
      is active in Advanced, the measured balance does not affect the conversion (the gray point states
      what is neutral), whichever Measure is chosen; clearing the Gray Point brings it back.
    - **Border** (0 … 45 %, next to Measure): how much of each edge the measurement leaves out. Releasing
      the slider measures the scan again with it, as one undo step, and the photo keeps it for its later
      measurements (the same as `border` of `develop.negative`).
-   - **Tone** (Lab, Linear and Cinematic profiles) and **Color** (Neutral, Lab Warm, Lab Cool, Print,
+   - **Tone** (Film, Lab, Linear and Cinematic profiles; Film is the film's own contrast raised by 15 % around middle
+     gray, and is Standard's own profile from process V53, where it was Lab Standard) and **Color** (Neutral, Lab Warm, Lab Cool, Print,
      Clean); "From Preset" uses the film preset's own. **White Balance** (As Shot, Warm, Cool, Tungsten
      Film) starts at As Shot: presets carry their warmth in Temp and Tint instead.
    - Highlights, Shadows, Whites, Blacks, Fade, Glow and **Dynamic Range** (stops of scene brightness
-     between black and white; fewer render mid-tones brighter, as lab scans do).
+     between black and white; fewer render mid-tones brighter, as lab scans do). It is automatic until you
+     move it: the slider shows the number worked out from the measurement, half way between 5 stops and the
+     range the film recorded (the green channel's density range over the preset's film contrast), from 3.5
+     to 7. When the scan spans more density than film has (over 2.0, a hundred to one in light), the holder or a mask
+     was measured with the picture, and it is 3: crop to the frame and measure again. Resetting the slider makes it automatic again. Up to process V52 it is 3 until you move it.
    - **Color Separation**: the colour separation before the tone curve (the film model's pre-saturation, 1 … 5,
      3 for Standard). The slider is added to the film preset's own, as the Simple sliders are, so 0 keeps
      the preset: one step is 0.04 of the model's scale, so the range reaches 2 either way (4 in total). The model
@@ -139,12 +147,16 @@ profile the decoder can't use is read as sRGB as well. A floating-point file wit
 | `negative.brightness`, `.contrast`, `.temp`, `.tint`, `.saturation` | −50 … 50 | 0 | Simple |
 | `negative.highlights`, `.shadows`, `.whites`, `.blacks` | −50 … 50 | 0 | Advanced |
 | `negative.fade`, `.glow` | −100 … 100 | 0 | Advanced |
-| `negative.range` (Dynamic Range) | 1 … 10 stops | 3 | Advanced |
+| `negative.range` (Dynamic Range) | 1 … 10 stops | automatic (3 up to process V52) | Advanced |
 | `negative.separation` (Color Separation) | −50 … 50 | 0 | Advanced |
 | `negative.highlightHue`, `.shadowHue`, `.midHue` | 0 … 360° | 0 | Advanced |
 | `negative.highlightAmount`, `.shadowAmount`, `.midAmount` | 0 … 100 | 0 | Advanced |
 | `negative.highlightReach`, `.shadowReach` | 0 … 100 | 30 | Advanced |
 | `negative.highlightRolloff`, `.shadowRolloff` | 0 … 100 | 0 | Advanced |
+
+`develop.controls` and the result of `develop.negative` (`dynamicRange`) give the automatic Dynamic Range while none
+is set, and `develop.adjust` moves on from it. In stored settings and in `develop.merge`, a `range` of exactly 3 means
+automatic; `develop.set` stores a 3 that is set as 3.000001. `develop.resetControl` makes it automatic.
 
 The Border has no `negative.*` control: it is the `border` of `develop.negative`. The Advanced sliders and choices apply only while the panel is in Advanced (the measurement, and so Measure's result, applies in both). Values from a file, a preset
 or a client are kept in these ranges.
@@ -157,6 +169,12 @@ removes the orange mask), levelled between its black and white points in density
 coloured and toned. A preset carries what belongs to the film (the contrast of each layer, its typical
 mask colour, a tone profile, a colour model, warmth and toning); the measurement carries what belongs
 to the scan. Without a measurement the preset's typical mask colour stands in for the film base. A scan with no tonal range to measure (a blank frame of film base) is converted this way, so its film base can still be picked.
+
+Tones the conversion puts above white are kept, up to 4 stops, from process V53 on. Lower **Exposure** or **Highlights** in
+Edit to bring them back. The render of the photo rolls them off into white, from 88 % of white in linear light; an HDR edit
+shows them brighter than SDR white instead. **Whites** in Edit acts after that roll-off. Up to V52 the conversion cuts them,
+and only its own Exposure brings them back. **Update to Current Process** moves an older photo to the new conversion, which
+changes its look.
 
 In the pipeline it is the first step of the scene-linear stage ([`crates/pipeline/src/negative.rs`](../crates/pipeline/src/negative.rs)),
 before the camera's local tone mapping and white balance, so the measurement, the selectors and the
@@ -225,10 +243,10 @@ nothing changes):
 | `on` | bool | `true` | Switches the conversion on (`false`: off, still applying the other choices) |
 | `advanced` | bool | unchanged | The Advanced panel |
 | `preset` | string | unchanged | A film preset, any spelling (`portra400`, `Portra 400`, `PORTRA_400`) |
-| `tone` | string | unchanged | `lab_standard`, `lab_soft`, `lab_hard`, `lab_highlight_soft`, `lab_highlight_hard`, `lab_shadow_soft`, `lab_shadow_hard`, `linear`, `linear_deep`, `linear_flat`, `cinematic`, `cinematic_flat`, `cinematic_rich`; `""` = the preset's |
+| `tone` | string | unchanged | `film`, `lab_standard`, `lab_soft`, `lab_hard`, `lab_highlight_soft`, `lab_highlight_hard`, `lab_shadow_soft`, `lab_shadow_hard`, `linear`, `linear_deep`, `linear_flat`, `cinematic`, `cinematic_flat`, `cinematic_rich`; `""` = the preset's |
 | `look` | string | unchanged | `neutral`, `lab_warm`, `lab_cool`, `print`, `clean`; `""` = the preset's |
 | `wb` | string | unchanged | `as_is`, `warm`, `cool`, `tungsten_film`; `""` = As Shot |
-| `balance` | string | unchanged (`neutral`) | `neutral`: the measurement brings the channel medians together, a grey scene average. `scene`: the scene keeps its own colour. A change measures the scan again in the same edit (also while off); Measure Again and switching on use the stored choice. The result states it as `balance` |
+| `balance` | string | unchanged (`scene`) | `neutral`: the measurement brings the channel medians together, a grey scene average. `scene`: the scene keeps its own colour. A change measures the scan again in the same edit (also while off); Measure Again and switching on use the stored choice. The result states it as `balance` |
 | `measure` | bool | `false`, or `true` when `border` is stated | Measure the scan again (also while off). `false` together with `border` is an error |
 | `border` | number | the photo's (8 until one is stated) | % of each edge the measurement leaves out, 0 … 45. Stating it measures the scan again and the photo keeps it: a change of `balance`, `measure` and switching on later measure with it. The result's `border` is the one used |
 | `clearBase`, `clearGray` | bool | `false` | Forget the picked film base or gray point |

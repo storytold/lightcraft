@@ -939,6 +939,12 @@ pub struct Session {
     pub filter: Filter,
     /// The filter `library.toggleFilters` put aside (Library > Enable Filters off); not persisted.
     pub(crate) shelved_filter: Option<Filter>,
+    /// The photos `photo.hide` keeps out of every view; not persisted.
+    pub(crate) hidden: std::collections::HashSet<PhotoId>,
+    /// Those of them the source and filter would show.
+    pub(crate) hidden_here: Vec<PhotoId>,
+    /// How many of those [`Session::narrow`] would show too.
+    pub(crate) hidden_narrowed: usize,
     pub sort: Sort,
     /// Recently Deleted's own sort, so that looking there leaves the library's order as it was (its
     /// date grouping is not used). See [`Session::chosen_sort`].
@@ -973,7 +979,7 @@ pub struct Session {
     /// is recomputed, so frontends can key their per-view caches on it instead of hashing the ids.
     visible_gen: u64,
     /// The last photo located in a visible list: (generation, photo, position).
-    visible_position: Option<(u64, PhotoId, usize)>,
+    visible_position: Option<(u64, PhotoId, Option<usize>)>,
     #[cfg(test)]
     visible_position_scans: usize,
     /// A view's own narrowing over the library's filter (the Map view's location filter: Tagged,
@@ -1014,6 +1020,9 @@ pub struct Session {
     /// Set by a command whose change must not rewrite the photo's XMP sidecar even with auto-write on
     /// (a catalog-only edit of data the sidecar writer does not emit); consumed when the command ends.
     pub(crate) skip_auto_write: bool,
+    /// Set by a command that takes the active photo out of the view and must not write to the library: the edits of that
+    /// photo get no automatic version then ([`Session::auto_version`]); consumed when the command ends.
+    pub(crate) skip_auto_version: bool,
     /// Set by a command that has made or erased files a caller must learn of even when the catalog can't be saved: the
     /// save's error is then `notSaved` in its result, in place of [`EngineError::NotSaved`]; consumed when the command ends.
     pub(crate) not_saved_in_result: bool,
@@ -1364,6 +1373,9 @@ impl Session {
             source: LibrarySource::All,
             filter: Filter::default(),
             shelved_filter: None,
+            hidden: Default::default(),
+            hidden_here: Vec::new(),
+            hidden_narrowed: 0,
             sort: Sort::default(),
             deleted_sort: view::recently_deleted_sort(),
             selection: Selection::default(),
@@ -1400,6 +1412,7 @@ impl Session {
             last_cancel_component_slots: Vec::new(),
             last_cancel_photo: None,
             skip_auto_write: false,
+            skip_auto_version: false,
             not_saved_in_result: false,
             boundary_to_save: false,
             boundary_unsaved: false,
@@ -1749,9 +1762,10 @@ impl Session {
                 other => other,
             });
         }
+        let skip_auto_version = self.depth == 0 && std::mem::take(&mut self.skip_auto_version);
         if self.depth == 0 && was_active.is_some() && self.active() != was_active {
             self.previous_active = was_active;
-            if let Some(left) = was_active {
+            if let Some(left) = was_active.filter(|_| !skip_auto_version) {
                 self.auto_version(left);
             }
         }
@@ -4069,8 +4083,9 @@ impl Session {
         let key = (self.visible_gen, revision, now.as_deref().map(clock_minute).map(str::to_owned), format!("{rules:?}"));
         if self.narrow_key.as_ref() != Some(&key) {
             lightcraft_catalog::rules::set_now(Some(now.unwrap_or_else(|| (self.clock)())));
-            self.narrowed =
-                self.visible.iter().copied().filter(|id| cat.photo(*id).is_some_and(|p| rules.matches(p, cat))).collect::<Vec<_>>().into();
+            let matches = |id: &PhotoId| cat.photo(*id).is_some_and(|p| rules.matches(p, cat));
+            self.narrowed = self.visible.iter().copied().filter(matches).collect::<Vec<_>>().into();
+            self.hidden_narrowed = self.hidden_here.iter().filter(|id| matches(id)).count();
             self.narrowed_gen = VISIBLE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.narrow_key = Some(key);
         }
@@ -4194,6 +4209,7 @@ impl Session {
                 let (cat, avail) = (&self.catalog, &self.media.availability);
                 visible.retain(|id| cmd::missing::is_missing(cat, avail, *id));
             }
+            self.leave_out_hidden(&mut visible);
             if self.source != LibrarySource::RecentlyDeleted {
                 visible = self.catalog.arrange_stacks(&visible);
             }
@@ -4246,10 +4262,12 @@ impl Session {
         f
     }
 
-    /// Whether photo `id` matches what the view asks (its source, folder, filter bar and [`Session::narrow`]),
-    /// stacks aside: a member of a collapsed stack that matches is shown once the stack opens. Nothing is changed.
+    /// Whether photo `id` matches what the view asks (its source, folder, filter bar and [`Session::narrow`]) and isn't
+    /// hidden, stacks aside: a member of a collapsed stack that matches is shown once the stack opens. Nothing is changed.
     pub fn view_matches(&self, id: PhotoId) -> bool {
-        self.filter_matches(id) && self.catalog.photo(id).is_some_and(|p| self.narrow.as_ref().is_none_or(|rules| rules.matches(p, &self.catalog)))
+        !self.is_hidden(id)
+            && self.filter_matches(id)
+            && self.catalog.photo(id).is_some_and(|p| self.narrow.as_ref().is_none_or(|rules| rules.matches(p, &self.catalog)))
     }
 
     /// [`Session::view_matches`] without the view's narrowing: the source, folder and filter bar alone. Relative
@@ -4439,11 +4457,14 @@ impl Session {
     /// Find `id` in the `ids` and `generation` returned together by [`Self::visible_shared`].
     /// Engine steps remember their destination. Shift+Left/Right select through a separate
     /// command, so check the neighbours before falling back to a search of the whole view.
+    /// That the view doesn't show `id` is remembered too: a filter can hide the active photo for long.
     pub fn visible_position(&mut self, generation: u64, ids: &[PhotoId], id: PhotoId) -> Option<usize> {
-        let near = self.visible_position.and_then(|(last_gen, last_id, at)| {
-            if last_gen != generation {
-                return None;
-            }
+        let last = self.visible_position.filter(|(last_gen, ..)| *last_gen == generation);
+        if matches!(last, Some((_, last_id, None)) if last_id == id) {
+            return None;
+        }
+        let near = last.and_then(|(_, last_id, at)| {
+            let at = at?;
             if last_id == id && ids.get(at) == Some(&id) {
                 return Some(at);
             }
@@ -4455,9 +4476,9 @@ impl Session {
                 self.visible_position_scans += 1;
             }
             ids.iter().position(|&p| p == id)
-        })?;
+        });
         self.visible_position = Some((generation, id, at));
-        Some(at)
+        at
     }
 
     /// Targets of photo commands: the explicit `ids` (photo ids) or `id` (a photo id) param, else [`Self::selected`].

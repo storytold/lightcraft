@@ -118,7 +118,9 @@ use tone::{FitContext, ToneFit, fit_tone, fit_tone_conditional, highlights};
 /// 40: DNG previews that may show embedded develop edits are skipped for tone and chroma fitting (#4197).
 /// 41: a fit that needs the grey anchor is refused when channels cancel too strongly in it (#6584).
 /// 42: RX1RM3 downsized YCbCr fits use the remaining white-balance gains.
-pub const LOOK_VERSION: u32 = 42;
+/// 43: a nearly uniform scene (plain sky) with no other look gets one with an extended tone curve (#7557).
+/// 44: a fit that loses a colour the photo has next to nothing of, or turns it into another, is refused (#7421).
+pub const LOOK_VERSION: u32 = 44;
 
 #[derive(Clone, Debug)]
 pub(crate) struct CameraLook {

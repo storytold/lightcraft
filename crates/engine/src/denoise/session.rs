@@ -3,7 +3,9 @@ use super::builtin::{builtin_card, builtin_marker};
 #[cfg(doc)]
 use super::model::Model;
 use super::model::STACK;
-use super::products::{Active, JobSpec, MakeError, Progress, eligible, hot_pixel_share, make_product, product_key, product_path, products_in};
+use super::products::{
+    Active, JobSpec, MakeError, Progress, eligible, hot_pixel_share, make_product, product_key, product_path, products_in, sensor_mosaic,
+};
 use super::settings::{DIR, SETTINGS_TTL, builtin_pin, configured_pin, installed_models, read_settings};
 use super::state::{AUTO_LOOK, Failure, MAX_QUEUE, Outcome, Pace, PhotoState, Running};
 use super::{
@@ -692,8 +694,18 @@ impl Session {
         }
         let Some(p) = self.catalog.photo(id).cloned() else { return Ok(None) };
         self.denoise_refresh_active(false);
-        self.denoise_check_photo(id);
+        if !self.denoise.held_only {
+            self.denoise_check_photo(id);
+        }
         self.denoise_for_settings(&p, settings, true)
+    }
+
+    /// Run `f`, which sets up a render nobody asked for, without opening a denoised picture on this thread.
+    pub(crate) fn denoise_held_only<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.denoise.held_only = true;
+        let r = f(self);
+        self.denoise.held_only = false;
+        r
     }
 
     /// Resolve the settings supplied by a snapshot or an export, independently of the catalog's live edit.
@@ -727,5 +739,24 @@ impl Session {
             Err(MakeError::Cancelled) => Err(format!("{label}: denoise was cancelled")),
         });
         Ok(Some((DenoiseSpec { product: job.product, key: job.key, make: Some(make) }, loader)))
+    }
+
+    /// The [`MakeProduct`] of an export nobody asked for, which makes nothing: `Ok(true)` when the picture is there,
+    /// `Ok(false)` when Denoise does not apply to the file (the export renders it plain), else an error. It reads the
+    /// raw file, so it belongs on a worker thread. `None` when there is no picture to ask for.
+    pub(crate) fn denoise_without_making(&self, id: PhotoId, settings: &DevelopSettings) -> Option<MakeProduct> {
+        let p = self.catalog.photo(id)?;
+        let spec = self.denoise_job_spec(p, settings, 1)?;
+        let label = p.file_name.clone();
+        Some(Arc::new(move || {
+            if product::is_current(&spec.product, &spec.key) {
+                return Ok(true);
+            }
+            match sensor_mosaic(&spec) {
+                Err(MakeError::Unsupported(_)) => Ok(false),
+                Err(MakeError::Failed(why)) => Err(format!("{label}: could not denoise: {why}")),
+                Ok(_) | Err(MakeError::Cancelled) => Err(crate::export::NOT_DENOISED.into()),
+            }
+        }))
     }
 }
