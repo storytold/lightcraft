@@ -145,13 +145,13 @@ fn start_dock(h: &Harness<'_, LightcraftApp>) -> Vec<Vec<Vec<Panel>>> {
     Vec::new()
 }
 
-/// In a dock column, a group's top third stacks above it, its photo-side third adds a column
-/// there and its middle joins its tabs.
+/// In a dock column, a group's foot stacks below it, its photo-side edge adds a column there and
+/// its middle joins its tabs.
 #[test]
 fn a_tab_dropped_on_a_dock_group_stacks_adds_a_column_or_joins_by_where_it_lands() {
     let cases: [(fn(egui::Rect) -> egui::Pos2, Vec<Vec<Vec<Panel>>>); 3] = [
-        (|r| egui::pos2(r.center().x, r.top() + r.height() / 6.0), vec![vec![vec![Panel::Tools], vec![Panel::Library]]]),
-        (|r| egui::pos2(r.right() - r.width() / 6.0, r.center().y), vec![vec![vec![Panel::Library]], vec![vec![Panel::Tools]]]),
+        (|r| egui::pos2(r.center().x, r.bottom() - 12.0), vec![vec![vec![Panel::Library], vec![Panel::Tools]]]),
+        (|r| egui::pos2(r.right() - 12.0, r.center().y), vec![vec![vec![Panel::Library]], vec![vec![Panel::Tools]]]),
         (|r| r.center(), vec![vec![vec![Panel::Library, Panel::Tools]]]),
     ];
     for (at, expected) in cases {

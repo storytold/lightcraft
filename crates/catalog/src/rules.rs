@@ -1338,7 +1338,7 @@ impl Rule {
                 let resolved = p.label.is_some() && value.as_str().and_then(|s| cat.label_from_name(s)) == p.label;
                 (l == want || named || resolved) == (op == "is")
             }
-            "kind" => (kind_name(p.kind) == want) == (op == "is"),
+            "kind" => (kind_name(p.effective_kind()) == want) == (op == "is"),
             "edited" => yes(p.is_edited()),
             "virtualCopy" => yes(p.copy_of.is_some()),
             "copyName" => text(p.copy_name.as_deref().unwrap_or("")),

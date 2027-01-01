@@ -465,6 +465,8 @@ mod tests {
     fn startup_prompt_waits_for_the_app_dialog_to_close() {
         let mut app = LightcraftApp::new(Session::new(), Default::default());
         let ctx = egui::Context::default();
+        // as the app does before its first pass: the prompt is a framework window, whose commands this declares
+        app.install_framework(&ctx);
         let release = craft_update::Release {
             tag: "v99.0.0".into(),
             version: craft_update::parse_version("99.0.0"),

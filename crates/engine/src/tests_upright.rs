@@ -907,6 +907,7 @@ fn forget_hash(s: &mut Session, id: lightcraft_catalog::PhotoId) {
         content_hash: None,
         preview_only: p.preview_only.clone(),
         preview_checked: p.content_stamp().to_owned(),
+        duration: None,
     };
     s.catalog.apply(op).unwrap();
 }

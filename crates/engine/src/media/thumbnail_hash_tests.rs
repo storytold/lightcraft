@@ -418,6 +418,7 @@ fn source_from_before_content_reload_is_not_accepted() {
             content_hash: Some("replacement".into()),
             preview_only: None,
             preview_checked: String::new(),
+            duration: None,
         })
         .unwrap();
     s.media.forget(PhotoId(1));
@@ -656,6 +657,7 @@ fn a_hover_preview_key_is_the_photos_own() {
             content_hash: Some("replacement".into()),
             preview_only: None,
             preview_checked: String::new(),
+            duration: None,
         })
         .unwrap();
     assert_ne!(before, key(&mut s, 1));

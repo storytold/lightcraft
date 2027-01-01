@@ -2260,7 +2260,9 @@ fn smart(s: &mut Session, p: &Value) -> Result<Value> {
         if discard { Default::default() } else { smart_whites_by_path(s, &dir, ids.iter().filter_map(|id| s.catalog.photo(*id).map(|p| &**p))) };
     for id in ids {
         let Some(ph) = s.catalog.photo(id).cloned() else { continue };
-        if !matches!(ph.source, lightcraft_catalog::Source::File { .. }) {
+        // Videos have no frame to build a proxy from, but their proxy (if one exists from an
+        // earlier version) still follows a Discard.
+        if !matches!(ph.source, lightcraft_catalog::Source::File { .. }) || (ph.is_video() && !discard) {
             continue;
         }
         let path = crate::smart::PreviewPath::new(&dir, &ph);
@@ -2342,6 +2344,7 @@ fn pending_discard_retains_the_proxy_an_unselected_photo_regains_on_undo() {
             content_hash: copy.content_hash,
             preview_only: Some("decoder changed".into()),
             preview_checked: String::new(),
+            duration: None,
         },
     )
     .unwrap();

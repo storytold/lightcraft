@@ -15,6 +15,31 @@ use lightcraft_raw::dcp::DcpProfile;
 
 use crate::media::{DenoiseSpec, FileLoader, FileProbe, PairLoader, PreviewLoader, ProbeInfo, ReducedLoader};
 
+/// Top-level movie boxes may include many fragments; retained metadata still has its own size cap.
+pub const MAX_VIDEO_TOP_LEVEL_BOXES: usize = 1_000_000;
+
+/// Check a whole buffer against the platform's capacity and known physical RAM, never the cache
+/// budget. Destination-backed video exports do not buffer the original.
+pub fn check_buffered_original_size(size: u64) -> Result<(), String> {
+    check_original_buffer_capacity(size, crate::memory::total_ram())
+}
+
+fn check_original_buffer_capacity(size: u64, ram: Option<u64>) -> Result<(), String> {
+    if usize::try_from(size).map_or(true, |n| n > isize::MAX as usize) {
+        return Err("original exceeds this platform's buffer capacity".into());
+    }
+    if let Some(ram) = ram
+        && size > ram
+    {
+        return Err(format!(
+            "this original buffer needs {} MiB, exceeding this computer's {} MiB of physical RAM; use destination-backed Original export",
+            size.div_ceil(1 << 20),
+            ram / (1 << 20)
+        ));
+    }
+    Ok(())
+}
+
 mod colour;
 mod frame;
 mod fs;
@@ -28,9 +53,16 @@ pub use frame::fs_frame_probe;
 pub(crate) use fs::modified_stamp;
 #[cfg(test)]
 use fs::quick_image_srgb;
+pub(crate) use fs::read_video_metadata_file;
+#[cfg(test)]
+pub(crate) use fs::read_video_metadata_from;
+pub(crate) use fs::read_video_metadata_from_with_fragments;
 #[cfg(test)]
 use fs::{PARTIAL_MIN, probe_file, probe_partial};
-pub use fs::{fs_header_probe, fs_hooks, fs_look_loader, fs_pair_loader, fs_reduced_loader};
+pub use fs::{
+    fs_header_probe, fs_hooks, fs_look_loader, fs_pair_loader, fs_reduced_loader, is_video_metadata_box, is_video_trailer,
+    looks_like_video_container, video_box_header_len, video_box_info,
+};
 pub(crate) use load::{DngWhite, WbScaleOf, dng_tone_curve};
 pub use load::{load_bytes, load_bytes_decoded, load_bytes_with, load_vec, load_vec_for_look, load_vec_pair, load_vec_reduced};
 #[cfg(test)]

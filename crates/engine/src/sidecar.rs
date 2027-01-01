@@ -551,11 +551,12 @@ fn reloaded(p: &Photo, id: PhotoId, ops: &[Op]) -> Photo {
     let mut q = p.clone();
     for op in ops {
         match op {
-            Op::SetContent { id: of, width, height, file_size, content_hash, preview_only, preview_checked } if *of == id => {
+            Op::SetContent { id: of, width, height, file_size, content_hash, preview_only, preview_checked, duration } if *of == id => {
                 (q.width, q.height, q.file_size) = (*width, *height, *file_size);
                 q.content_hash.clone_from(content_hash);
                 q.preview_only.clone_from(preview_only);
                 q.preview_checked.clone_from(preview_checked);
+                q.duration = duration.unwrap_or(q.duration);
             }
             Op::SetMeta { id: of, meta } if *of == id => q.meta = (**meta).clone(),
             Op::SetCaptured { id: of, captured } if *of == id => q.captured.clone_from(captured),

@@ -9,6 +9,7 @@ use crate::LightcraftApp;
 use crate::i18n::tr;
 use crate::render::Slot;
 use crate::state::{SecondFollow, SecondView};
+use crate::theme::Tokens;
 use lightcraft_catalog::PhotoId;
 use serde_json::{Value, json};
 
@@ -223,6 +224,15 @@ fn loupe(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 /// view's zoom, pan, or work in progress for the same photo. Return the drawn
 /// rectangle and the key we need, even when drawing an older texture.
 fn fit_photo(app: &mut LightcraftApp, ui: &egui::Ui, id: PhotoId, area: Rect, slot: Slot) -> (Option<Rect>, Option<u64>) {
+    if let Some(photo) = app.session.catalog.photo(id).filter(|p| p.is_video()) {
+        if app.renderer.wanted(slot).is_some() {
+            app.renderer.forget(slot);
+        }
+        let p = ui.painter_at(area);
+        let t = Tokens::get(ui.ctx());
+        super::detail::video_card(ui, &p, &t, photo, area, &format!("second:{}:videoCard", id.0));
+        return (Some(area), None);
+    }
     // a render sized for this window
     let ppp = ui.ctx().pixels_per_point();
     let side = super::detail::texture_side(ui.ctx()).clamp(64, 4096);

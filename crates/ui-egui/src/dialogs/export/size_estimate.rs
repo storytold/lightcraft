@@ -66,8 +66,8 @@ pub(crate) struct Sizing {
     /// The job of the size shown, with the photos it left out that are to be tried again.
     left: Option<Box<SizeJob>>,
     order: Option<Order>,
-    /// The last [`size_inputs`], and what it was worked out for.
-    inputs: Option<(u64, u64)>,
+    /// The last [`size_inputs`] and [`sampled_photos`], and what they were worked out for.
+    inputs: Option<(u64, u64, Vec<PhotoId>)>,
     /// Alive while a worker runs, a stopped one too: it finishes the photo it is on.
     worker: Weak<()>,
 }
@@ -154,17 +154,17 @@ fn key(app: &mut LightcraftApp, params: &Value, ids: &[PhotoId]) -> u64 {
         app.session.catalog.revision.hash(&mut c);
         c.finish()
     };
-    let inputs = match app.export_size.inputs {
-        Some((of, inputs)) if of == changed => inputs,
-        _ => size_inputs(&app.session, ids, &ExportOptions::from_json(&params)),
+    let o = ExportOptions::from_json(&params);
+    let (inputs, sampled) = match app.export_size.inputs.take() {
+        Some((of, inputs, sampled)) if of == changed => (inputs, sampled),
+        _ => (size_inputs(&app.session, ids, &o), sampled_photos(&app.session, ids, &o)),
     };
-    app.export_size.inputs = Some((changed, inputs));
     inputs.hash(&mut h);
     // (a private saved location takes a photo's location out of its file)
     app.session.map.locations.revision().hash(&mut h);
     // what each rendered photo waits for
-    let rendered = ExportOptions::from_json(&params).format.is_rendered();
-    for id in sampled_photos(ids) {
+    let rendered = o.format.is_rendered();
+    for &id in &sampled {
         // (its denoised picture and its AI Defringe correction)
         if rendered {
             (app.session.denoise_photo_state(id) == lightcraft_engine::denoise::PhotoState::Ready).hash(&mut h);
@@ -178,6 +178,7 @@ fn key(app: &mut LightcraftApp, params: &Value, ids: &[PhotoId]) -> u64 {
             media.smart_dir.as_ref().is_some_and(|dir| media.smart_availability.exists(dir, p)).hash(&mut h);
         }
     }
+    app.export_size.inputs = Some((changed, inputs, sampled));
     h.finish()
 }
 

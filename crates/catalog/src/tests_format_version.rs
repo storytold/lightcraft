@@ -2,8 +2,8 @@
 //! refused with a clear error and left untouched (never read in part, truncated or set aside).
 
 use crate::journal::{
-    COMPACT_RECORDS_FORMAT_VERSION, FORMATS, LOG, MASK_CURVE_FORMAT_VERSION, MASK_MIXER_FORMAT_VERSION, SNAPSHOT, VERSION, encode_record,
-    has_history_provenance,
+    COMPACT_RECORDS_FORMAT_VERSION, CONTENT_DURATION_FORMAT_VERSION, FORMATS, LOG, MASK_CURVE_FORMAT_VERSION, MASK_MIXER_FORMAT_VERSION, SNAPSHOT,
+    VERSION, encode_record, has_history_provenance,
 };
 use crate::*;
 use lightcraft_develop::{Mask, PointColor};
@@ -1171,6 +1171,7 @@ fn fixture(version: u32) -> Option<(&'static str, &'static str)> {
         41 => Some((include_str!("fixtures/v41-catalog.snap.json"), include_str!("fixtures/v41-catalog.log.jsonl"))),
         42 => Some((include_str!("fixtures/v42-catalog.snap.json"), include_str!("fixtures/v42-catalog.log.jsonl"))),
         43 => Some((include_str!("fixtures/v43-catalog.snap.json"), include_str!("fixtures/v43-catalog.log.jsonl"))),
+        44 => Some((include_str!("fixtures/v44-catalog.snap.json"), include_str!("fixtures/v44-catalog.log.jsonl"))),
         _ => None,
     }
 }
@@ -1537,6 +1538,51 @@ fn older_catalogs_already_carrying_mask_effects_require_an_upgrade() {
 }
 
 #[test]
+fn reload_duration_distinguishes_missing_from_cleared_across_journal_replay() {
+    let mut base = Catalog::new();
+    let id = base.alloc_photo_id();
+    let mut video = Photo::new(id, Source::File { path: "/p/clip.mp4".into() }, "clip.mp4", "MP4", 640, 360, "");
+    video.kind = MediaKind::Video;
+    video.duration = Some(3.0);
+    base.apply(Op::AddPhoto { photo: Box::new(video) }).unwrap();
+    base.apply(Op::SetRating { id, rating: 1 }).unwrap();
+
+    let content = |duration| Op::SetContent {
+        id,
+        width: 640,
+        height: 360,
+        file_size: 1,
+        content_hash: None,
+        preview_only: None,
+        preview_checked: String::new(),
+        duration,
+    };
+    let files = MemStore::new();
+    let previous = CONTENT_DURATION_FORMAT_VERSION - 1;
+    files.set(SNAPSHOT, snap_at(previous, &base, ""));
+    files.set(LOG, format!("{}\n", encode_record(3, &content(None))).into_bytes());
+    let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, catalog, report) = Journal::open(Box::new(blocked)).unwrap();
+    assert_eq!(report.upgraded_from, None);
+    assert_eq!(catalog.photo(id).unwrap().duration, Some(3.0));
+
+    let clear = content(Some(None));
+    assert!(journal.needs_snapshot_for(std::slice::from_ref(&clear)));
+    assert!(journal.append(std::slice::from_ref(&clear)).is_err());
+    drop(journal);
+
+    let (mut journal, mut catalog, report) = Journal::open(Box::new(files.clone())).unwrap();
+    assert_eq!(report.upgraded_from, Some(previous));
+    let undo = catalog.apply(clear.clone()).unwrap();
+    assert_eq!(catalog.photo(id).unwrap().duration, None);
+    journal.append(&[clear]).unwrap();
+    let (_, mut reopened, _) = Journal::open(Box::new(files)).unwrap();
+    assert_eq!(reopened.photo(id).unwrap().duration, None);
+    reopened.apply(undo).unwrap();
+    assert_eq!(reopened.photo(id).unwrap().duration, Some(3.0));
+}
+
+#[test]
 fn mask_curves_wait_for_the_snapshot_upgrade_and_replay() {
     let (base, log, _) = legacy_parts();
     let id = base.photos().next().unwrap().id;
@@ -1718,6 +1764,7 @@ fn sensor_promotion_waits_for_a_durable_upgrade_and_survives_reopen() {
             content_hash: raw.content_hash.clone(),
             preview_only: None,
             preview_checked: SENSOR_PROMOTION_STAMP.into(),
+            duration: None,
         }],
     };
     let mut promoted = base.clone();

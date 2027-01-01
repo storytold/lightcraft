@@ -3861,6 +3861,7 @@ fn preview_only_raw_shows_badge_and_notices() {
             content_hash: ph.content_hash.clone(),
             preview_only: Some("Nikon Huffman-compressed NEF (no clean-room description available)".into()),
             preview_checked: lightcraft_catalog::APP_VERSION.into(),
+            duration: None,
         })
         .unwrap();
     h.settle(SETTLE);
@@ -3929,6 +3930,7 @@ fn preview_only_notice_offers_a_sample_link_only_where_a_sample_helps() {
                 content_hash: ph.content_hash.clone(),
                 preview_only: Some(why.into()),
                 preview_checked: lightcraft_catalog::APP_VERSION.into(),
+                duration: None,
             })
             .unwrap();
     };
@@ -4020,6 +4022,7 @@ fn preview_only_sample_link_waits_for_a_known_online_original() {
             content_hash: ph.content_hash.clone(),
             preview_only: Some("compression 99 (no description available)".into()),
             preview_checked: lightcraft_catalog::APP_VERSION.into(),
+            duration: None,
         })
         .unwrap();
     let t = Duration::from_secs(10);

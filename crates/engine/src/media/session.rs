@@ -178,6 +178,7 @@ impl crate::Session {
         }
     }
 
+    /// Build a source-backed render job for an image, or return `None` for videos and photos without source.
     fn build_job(
         &mut self,
         id: PhotoId,
@@ -187,6 +188,13 @@ impl crate::Session {
         apply_crop: bool,
         thumb_bucket: Option<usize>,
     ) -> Option<RenderJob> {
+        // A catalogued video has no frame decoder yet (playback, trim and frame capture come in a
+        // later update): there is nothing to render, and asking would read a multi-gigabyte file
+        // to fail. The UI draws its own video placeholder and card instead (the grid's badges and
+        // the loupe's video card).
+        if self.catalog.photo(id)?.is_video() {
+            return None;
+        }
         self.steady_job(|s| s.build_job_once(id, max_w, max_h, before, apply_crop, thumb_bucket))
     }
 
@@ -403,6 +411,9 @@ impl crate::Session {
     /// keep one texture per variant. Its source is decoded for the photo's own profile, as in
     /// [`Self::preview_job`].
     pub fn variant_job(&mut self, id: PhotoId, settings: &DevelopSettings, edge: usize) -> Option<RenderJob> {
+        if self.catalog.photo(id)?.is_video() {
+            return None;
+        }
         self.steady_job(|s| s.variant_job_once(id, settings, edge))
     }
 
@@ -467,6 +478,9 @@ impl crate::Session {
     /// library's thumbnail cache on disk) like [`Self::variant_job`], and `key` likewise follows
     /// the content: a later launch shows the tile without reading the original.
     pub fn face_job(&mut self, id: PhotoId, face: lightcraft_geom::Rect, edge: usize) -> Option<RenderJob> {
+        if self.catalog.photo(id)?.is_video() {
+            return None;
+        }
         self.steady_job(|s| s.face_job_once(id, face, edge))
     }
 
@@ -1148,6 +1162,9 @@ impl crate::Session {
 
     /// Synchronous render (CLI, MCP, tests).
     pub fn render_now(&mut self, id: PhotoId, max_w: usize, max_h: usize) -> Result<Rendered, String> {
+        if self.catalog.photo(id).ok_or("no such photo")?.is_video() {
+            return Err("a video has no frame to render".into());
+        }
         lightcraft_pipeline::check_output_size(max_w, max_h)?;
         let job = self.render_job(id, max_w, max_h, false, true).ok_or("no such photo")?;
         let r = job.run();
@@ -1297,7 +1314,11 @@ impl crate::Session {
         level: SourceLevel,
         image_for: impl FnOnce(&super::source::DecodedSource) -> Arc<Rgb32f>,
     ) -> Result<Arc<Rgb32f>, String> {
-        let p = self.catalog.photo(id).ok_or("no such photo")?.clone();
+        let p = self.catalog.photo(id).ok_or("no such photo")?;
+        if p.is_video() {
+            return Err("a video has no frame to sample".into());
+        }
+        let p = p.clone();
         let r = self.media.source_ref(&p, level).load_source()?;
         let r = read_fitting(r, || self.media.source_ref(&p, level).load_source())?;
         let image = image_for(&r);
@@ -1390,7 +1411,7 @@ impl crate::Session {
         photos
             .into_iter()
             .map(|(id, photo, learns, stores, other_profile)| {
-                let source = photo.as_ref().map(|p| self.media.source_ref(p, level));
+                let source = photo.as_ref().filter(|p| !p.is_video()).map(|p| self.media.source_ref(p, level));
                 FrameRead { id, photo, source, learns, stores, other_profile }
             })
             .collect()
@@ -1467,10 +1488,13 @@ impl FrameRead {
     /// [`Self::load`] after the camera profiles changed: where to read from is worked out again, so a decode in memory
     /// that they caught is not served once more (the cache lets go of it first).
     fn load_again(&self, media: &mut crate::media::MediaCache, level: SourceLevel) -> Result<super::source::DecodedSource, String> {
-        self.load_from(self.photo.as_deref().map(|p| media.source_ref(p, level)))
+        self.load_from(self.photo.as_deref().filter(|p| !p.is_video()).map(|p| media.source_ref(p, level)))
     }
 
     fn load_from(&self, source: Option<SourceRef>) -> Result<super::source::DecodedSource, String> {
+        if self.photo.as_ref().is_some_and(|p| p.is_video()) {
+            return Err("a video has no frame to sample".into());
+        }
         let mut r = source.ok_or_else(|| "no such photo".to_string())?;
         if self.other_profile {
             without_proxy(&mut r)?;

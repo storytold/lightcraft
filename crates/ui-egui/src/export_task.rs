@@ -1,7 +1,7 @@
 //! Background export: the Export dialog, File → Export with Preset and Export with Previous hand
 //! their batch to a worker thread so the window stays responsive. Photos are prepared on the UI
 //! thread ([`lightcraft_engine::export::prepare_export`]: cheap, needs the session) and rendered,
-//! encoded and written on the worker (several side by side: [`run_batch_with_history`]); its row in the
+//! encoded and written on the worker (several side by side: [`run_batch_with_host`]); its row in the
 //! activity stack shows the count, the file in progress and ✕ (issue #345).
 //!
 //! Needs [`crate::Services::write_shared`] (a thread-safe writer); without it (web) the batch runs
@@ -12,7 +12,9 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 
 use lightcraft_engine::activity::{Cancel, MAX_WAITING, TaskGuard};
-use lightcraft_engine::export::{AfterExport, Destination, ExportOptions, HistoryExport, PreparedExport, PublishedBatch, run_batch_with_history};
+use lightcraft_engine::export::{
+    AfterExport, Destination, ExportOptions, HistoryExport, HostOriginals, PreparedExport, PublishedBatch, run_batch_with_host,
+};
 use serde_json::{Value, json};
 
 use crate::LightcraftApp;
@@ -190,6 +192,7 @@ fn start_now(
         None => app.session.after_export(&opts)?,
     };
     let write = app.services.write_shared.clone().ok_or("no background writer")?;
+    let copy = app.services.original_copy_shared.clone();
     let publish_new = app.services.publish_new;
     let total = items.len();
     let limit_from = opts.limit_kb.map(|_| opts.quality);
@@ -204,13 +207,24 @@ fn start_now(
     let adding = crate::i18n::tr("Adding to Apple Photos…").to_string();
     let work = move || {
         let mut w = |path: &str, bytes: &[u8]| write(path, bytes);
+        let mut copier = |from: &str, to: &str, remove: bool| copy.as_ref().ok_or("no Original copier")?(from, to, remove);
+        let can_copy = copy.is_some();
         let disk = lightcraft_engine::export::Disk { publish_new, ..lightcraft_engine::export::Disk::native() };
-        let PublishedBatch { files, history } = run_batch_with_history(items, &opts, &to, &mut w, disk, false, &mut |done, name| {
-            if let Ok(mut g) = p.lock() {
-                *g = (done, name.to_string());
-            }
-            !c.load(Ordering::Relaxed)
-        });
+        let PublishedBatch { files, history } = run_batch_with_host(
+            items,
+            &opts,
+            &to,
+            &mut w,
+            disk,
+            false,
+            &mut |done, name| {
+                if let Ok(mut g) = p.lock() {
+                    *g = (done, name.to_string());
+                }
+                !c.load(Ordering::Relaxed)
+            },
+            HostOriginals { copy: if can_copy { Some(&mut copier) } else { None }, check: None },
+        );
         let photos = files.as_ref().ok().and_then(|files| {
             if !after.is_none() {
                 // Photos can't be stopped once asked: no ✕ from here, before the last look at
@@ -244,6 +258,7 @@ pub fn start_contact_sheet(app: &mut LightcraftApp, params: &Value) -> Result<Va
     let mut prepared = lightcraft_engine::contact_sheet::prepare(&mut app.session, params)?;
     let history = std::mem::take(&mut prepared.history);
     let total = prepared.len();
+    let skipped: Vec<Value> = prepared.skipped().iter().map(|(file, warning)| json!({"file": file, "warning": warning})).collect();
     let write = app.services.write_shared.clone();
     let progress = Arc::new(Mutex::new((0, String::new())));
     let cancel = Arc::new(AtomicBool::new(false));
@@ -266,7 +281,7 @@ pub fn start_contact_sheet(app: &mut LightcraftApp, params: &Value) -> Result<Va
                     Some(write) => write(&path, &doc.bytes)?,
                     None => lightcraft_engine::export::write_file(&path, &doc.bytes)?,
                 }
-                Ok(vec![json!({"path": path, "pages": doc.pages, "photos": doc.photos, "bytes": doc.bytes.len(), "contactSheet": true})])
+                Ok(vec![json!({"path": path, "pages": doc.pages, "photos": doc.photos, "bytes": doc.bytes.len(), "contactSheet": true, "skipped": skipped})])
             });
         // a PDF isn't something Photos imports: contact sheets never add to Apple Photos
         let history = if result.is_ok() { history } else { Vec::new() };
@@ -297,13 +312,14 @@ pub fn start_print(app: &mut LightcraftApp, params: &Value) -> Result<Value, Str
     let ids = app.session.targets_in_shown_order(params).map_err(|e| e.to_string())?;
     let prepared = compose::prepare(&mut app.session, &settings, &ids)?;
     let total = prepared.len();
+    let skipped: Vec<Value> = prepared.skipped().iter().map(|(file, warning)| json!({"file": file, "warning": warning})).collect();
     let title = std::path::Path::new(&path).file_stem().and_then(|n| n.to_str()).unwrap_or("Print").to_string();
     let write = app.services.write_shared.clone();
     let progress = Arc::new(Mutex::new((0, String::new())));
     let cancel = Arc::new(AtomicBool::new(false));
     let (p, c) = (progress.clone(), cancel.clone());
     let (tx, rx) = channel();
-    let photos = ids.len();
+    let photos = prepared.photos();
     let work = move || {
         let result = prepared
             .run(&mut |done, name| {
@@ -322,7 +338,7 @@ pub fn start_print(app: &mut LightcraftApp, params: &Value) -> Result<Value, Str
                     Some(write) => write(&path, &bytes)?,
                     None => lightcraft_engine::export::write_file(&path, &bytes)?,
                 }
-                Ok(vec![json!({"path": path, "pages": pages.len(), "photos": photos, "bytes": bytes.len(), "print": true})])
+                Ok(vec![json!({"path": path, "pages": pages.len(), "photos": photos, "bytes": bytes.len(), "print": true, "skipped": skipped})])
             });
         let _ = tx.send(ExportOutcome { files: result, photos: None, cancelled: c.load(Ordering::Relaxed), history: Vec::new() });
     };
@@ -411,22 +427,32 @@ pub(crate) fn loss_note(files: &[Value]) -> Option<String> {
     transparency.into_iter().chain(exposure).map(str::to_string).reduce(|a, b| format!("{a} · {b}"))
 }
 
+fn export_heading(files: &[Value], total: usize) -> String {
+    if let Some(pdf) = files.first().filter(|f| f["print"] == true) {
+        return format!("Printed to PDF: {} photos, {} pages", pdf["photos"], pdf["pages"]);
+    }
+    if let Some(sheet) = files.first().filter(|f| f["contactSheet"] == true) {
+        return format!("Exported contact sheet: {} photos, {} pages", sheet["photos"], sheet["pages"]);
+    }
+    let ok = files.iter().filter(|f| f.get("path").is_some()).count();
+    crate::i18n::tr_format!("Exported {ok} of {total} photo{}", if total == 1 { "" } else { "s" }, ok = ok, total = total)
+}
+
 /// What a finished export says: how many files were written, skipped or failed, the quality a size
 /// limit (set with quality `limit_from`) settled on, and any Smart Preview or Apple Photos note.
 pub(crate) fn export_summary(files: &[Value], photos: Option<&Value>, total: usize, cancelled: bool, limit_from: Option<u8>) -> String {
-    let sheet = files.first().filter(|f| f["contactSheet"] == true);
-    let ok = files.iter().filter(|f| f.get("path").is_some()).count();
     let failed: Vec<&Value> = files.iter().filter(|f| f.get("error").is_some()).collect();
-    let skipped = files.iter().filter(|f| f.get("skipped").is_some()).count();
-    let mut m = crate::i18n::tr_format!("Exported {ok} of {total} photo{}", if total == 1 { "" } else { "s" }, ok = ok, total = total);
-    if let Some(sheet) = sheet {
-        m = format!("Exported contact sheet: {} photos, {} pages", sheet["photos"], sheet["pages"]);
-    }
-    if let Some(pdf) = files.first().filter(|f| f["print"] == true) {
-        m = format!("Printed to PDF: {} photos, {} pages", pdf["photos"], pdf["pages"]);
-    }
+    // (a conflict leaves `skipped` as the taken path; a print or contact sheet reports its
+    // skipped photos as an array of {file, warning})
+    let skipped = files.iter().filter(|f| f.get("skipped").is_some_and(|v| !v.is_array())).count();
+    let warned = files.iter().filter(|f| f.get("warning").is_some()).count()
+        + files.iter().filter_map(|f| f.get("skipped").and_then(Value::as_array)).map(Vec::len).sum::<usize>();
+    let mut m = export_heading(files, total);
     if skipped > 0 {
         m += &crate::i18n::tr_format!(" · {skipped} skipped (file exists)", skipped = skipped);
+    }
+    if warned > 0 {
+        m += &format!(" · {warned} {}", crate::i18n::tr("not exported"));
     }
     if let Some(first) = failed.first() {
         m += &crate::i18n::tr_format!(" · {} failed: {}", failed.len(), first["error"].as_str().unwrap_or("error"));

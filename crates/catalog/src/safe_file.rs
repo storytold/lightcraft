@@ -640,7 +640,7 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
 /// untouched, and the caller reads the file again before it decides anew. (A check and the rename after it can't be
 /// one step: a save in those few instants is not seen.) Elsewhere nothing is retried and `unchanged` is not asked.
 pub fn write_atomic_if_unchanged(path: &Path, data: &[u8], unchanged: &mut dyn FnMut() -> bool) -> io::Result<()> {
-    replace_waiting_while(path, true, false, &mut |w| w.write_all(data), &mut wait_before_retry, unchanged).map(|_| ())
+    replace_waiting_while(path, true, false, &mut |w| w.write_all(data), None, &mut wait_before_retry, unchanged).map(|_| ())
 }
 
 /// [`write_atomic`] with streamed content: `fill` writes it (an error aborts and leaves the old
@@ -669,9 +669,19 @@ pub fn write_atomic_nosync_with(path: &Path, fill: &mut dyn FnMut(&mut dyn Write
     replace_with(path, false, false, fill)
 }
 
+/// [`write_atomic_nosync_with`], with `check` run on the complete temporary file before it is
+/// renamed over the target. An error leaves any previous file intact.
+pub fn write_atomic_nosync_with_check(
+    path: &Path,
+    fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>,
+    check: &mut dyn FnMut(&Path) -> io::Result<()>,
+) -> io::Result<u64> {
+    replace_waiting(path, false, false, fill, Some(check), &mut wait_before_retry)
+}
+
 /// Temp file (synced when `sync`) renamed over `path`, then the folder synced when `sync`.
 fn replace_with(path: &Path, sync: bool, private: bool, fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>) -> io::Result<u64> {
-    replace_waiting(path, sync, private, fill, &mut wait_before_retry)
+    replace_waiting(path, sync, private, fill, None, &mut wait_before_retry)
 }
 
 /// [`replace_with`], with `wait` called before each new try of a Windows rename. The temp file's handle is kept until the
@@ -681,9 +691,10 @@ fn replace_waiting(
     sync: bool,
     private: bool,
     fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>,
+    check: Option<&mut dyn FnMut(&Path) -> io::Result<()>>,
     wait: &mut dyn FnMut(std::time::Duration),
 ) -> io::Result<u64> {
-    replace_waiting_while(path, sync, private, fill, wait, &mut || true)
+    replace_waiting_while(path, sync, private, fill, check, wait, &mut || true)
 }
 
 /// [`replace_waiting`], where a refused Windows rename is also tried again only while `unchanged` says that what the
@@ -693,12 +704,18 @@ fn replace_waiting_while(
     sync: bool,
     private: bool,
     fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>,
+    check: Option<&mut dyn FnMut(&Path) -> io::Result<()>>,
     wait: &mut dyn FnMut(std::time::Duration),
     unchanged: &mut dyn FnMut() -> bool,
 ) -> io::Result<u64> {
     let (tmp, n, file) = write_temp(path, sync, private, fill)?;
     // (a panic from `wait`, a test hook, must not leave the staged copy behind either)
     let mut cleanup = DiscardOnUnwind { tmp: &tmp, file: &file, armed: true };
+    if let Some(check) = check
+        && let Err(e) = check(&tmp).and_then(|()| crate::store::check_held_file(&tmp, &file, "the temp file was replaced"))
+    {
+        return Err(e);
+    }
     #[cfg(windows)]
     let renamed = rename_retrying(&tmp, path, Some(&file), false, wait, unchanged);
     #[cfg(not(windows))]
@@ -719,7 +736,8 @@ fn replace_waiting_while(
     Ok(n)
 }
 
-/// Removes the temp file ([`discard_temp`]) when dropped while still `armed`: a save that unwound before it was renamed.
+/// Removes the temp file ([`discard_temp`]) when dropped while still `armed`: a save that unwound, or whose check
+/// refused it, before it was renamed.
 struct DiscardOnUnwind<'a> {
     tmp: &'a Path,
     file: &'a File,
@@ -832,14 +850,33 @@ pub fn write_new(path: &Path, data: &[u8]) -> io::Result<()> {
 /// published, but a single file has nothing to roll back and is published without one
 /// ([`publish_unidentified`]).
 pub fn write_new_group(files: &[(&Path, &[u8])]) -> io::Result<()> {
-    write_group(files, false)
+    write_group(files, false, None).map(|_| ())
 }
 
 /// [`write_new_group`] for files that must survive a crash (an edit copy that becomes a library
 /// photo): each file is synced before it is published, and the folders after, as [`write_new`]
 /// does. A single file on a destination without file IDs is published the same way as there.
 pub fn write_new_group_durable(files: &[(&Path, &[u8])]) -> io::Result<()> {
-    write_group(files, true)
+    write_group(files, true, None).map(|_| ())
+}
+
+/// Stage the sidecars and stream the main file to a temporary file. Run `check` on the complete
+/// main file before publishing the group under new names, with the main file last. Returns the
+/// main file's byte count and uses the same rollback as [`write_new_group`]. The checked file
+/// requires a file ID, even when it has no sidecars.
+pub fn write_new_group_with_check(
+    sidecars: &[(&Path, &[u8])],
+    path: &Path,
+    fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>,
+    check: &mut dyn FnMut(&Path) -> io::Result<()>,
+) -> io::Result<u64> {
+    write_group(sidecars, false, Some(CheckedOutput { path, fill, check }))
+}
+
+struct CheckedOutput<'a> {
+    path: &'a Path,
+    fill: &'a mut dyn FnMut(&mut dyn Write) -> io::Result<()>,
+    check: &'a mut dyn FnMut(&Path) -> io::Result<()>,
 }
 
 /// On Windows NTFS, creating a hard link while an unsynced writable handle is still open copies a
@@ -894,22 +931,43 @@ pub fn reopens_read_only(dir: &Path) -> io::Result<bool> {
     Ok(allowed)
 }
 
-fn write_group(files: &[(&Path, &[u8])], durable: bool) -> io::Result<()> {
+fn stage_group_member(path: &Path, durable: bool, fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>) -> io::Result<(PathBuf, u64, File)> {
+    let (tmp, n, file) = write_temp(path, durable, false, fill)?;
+    #[cfg(windows)]
+    let file = finish_temp_writes(&tmp, file, durable)?;
+    Ok((tmp, n, file))
+}
+
+fn write_group(files: &[(&Path, &[u8])], durable: bool, checked: Option<CheckedOutput<'_>>) -> io::Result<u64> {
     let mut staged = Vec::new();
     let result = (|| {
         for &(path, data) in files {
-            let (tmp, _, file) = write_temp(path, durable, false, &mut |w| w.write_all(data))?;
-            #[cfg(windows)]
-            let file = finish_temp_writes(&tmp, file, durable)?;
+            let (tmp, _, file) = stage_group_member(path, durable, &mut |w| w.write_all(data))?;
             if !output_identified(&file) {
-                if files.len() == 1 {
+                if files.len() == 1 && checked.is_none() {
                     publish_unidentified(&tmp, path, &file, data, durable, &|| {})?;
-                    sync_published(files, durable);
-                    return Ok(());
+                    if durable {
+                        sync_dir(parent_of(path));
+                    }
+                    return Ok(0);
                 }
                 return Err(discard_unidentified_output(&tmp, &file));
             }
             staged.push((tmp, path, file));
+        }
+        let mut written = 0;
+        if let Some(CheckedOutput { path, fill, check }) = checked {
+            let (tmp, n, file) = stage_group_member(path, durable, fill)?;
+            if !output_identified(&file) {
+                return Err(discard_unidentified_output(&tmp, &file));
+            }
+            let replaced = "the temp file was replaced";
+            let validation = crate::store::check_held_file(&tmp, &file, replaced)
+                .and_then(|()| check(&tmp))
+                .and_then(|()| crate::store::check_held_file(&tmp, &file, replaced));
+            staged.push((tmp, path, file));
+            validation?;
+            written = n;
         }
         for (i, (tmp, path, _)) in staged.iter().enumerate() {
             if let Err(error) = publish_new(tmp, path) {
@@ -929,8 +987,12 @@ fn write_group(files: &[(&Path, &[u8])], durable: bool) -> io::Result<()> {
                 return Err(io::Error::other(IncompleteRollback { cause: error, remaining }));
             }
         }
-        sync_published(files, durable);
-        Ok(())
+        if durable {
+            for (_, path, _) in &staged {
+                sync_dir(parent_of(path));
+            }
+        }
+        Ok(written)
     })();
     for (tmp, _, file) in staged {
         if names_handle(&tmp, &file) {
@@ -938,15 +1000,6 @@ fn write_group(files: &[(&Path, &[u8])], durable: bool) -> io::Result<()> {
         }
     }
     result
-}
-
-/// Make the new names of a durable group durable (their folders).
-fn sync_published(files: &[(&Path, &[u8])], durable: bool) {
-    if durable {
-        for &(path, _) in files {
-            sync_dir(parent_of(path));
-        }
-    }
 }
 
 /// [`write_new_group`] failed and its rollback could not remove files it had already published:
@@ -1625,13 +1678,13 @@ mod tests {
             fs::write(&tmp, b"other").unwrap();
             swapped = Some(tmp);
         };
-        assert!(replace_waiting(&path, false, false, &mut |w| w.write_all(b"new"), &mut swap).is_err());
+        assert!(replace_waiting(&path, false, false, &mut |w| w.write_all(b"new"), None, &mut swap).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"old");
         assert_eq!(fs::read(swapped.unwrap()).unwrap(), b"other");
 
         // without a swap it goes through once the file is free
         let mut held = open();
-        replace_waiting(&path, false, false, &mut |w| w.write_all(b"new"), &mut |_| held = None).unwrap();
+        replace_waiting(&path, false, false, &mut |w| w.write_all(b"new"), None, &mut |_| held = None).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"new");
 
         // a save made from what the file held stops waiting once that is no longer so, and goes on while it is
@@ -2052,6 +2105,64 @@ mod tests {
         assert_eq!(fs::read(&got).unwrap(), b"fresh");
         assert_eq!(names(&d), vec!["a-2.dng", "a.dng"], "the temp file is gone");
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn failed_stream_or_check_leaves_the_group_unpublished() {
+        let dir = temp("checked-group-failure");
+        let clip = dir.join("clip.mov");
+        let sidecar = dir.join("clip.xmp");
+        let sidecars = [(sidecar.as_path(), b"edits".as_slice())];
+        for write_fails in [true, false] {
+            let mut checked = false;
+            let error = write_new_group_with_check(
+                &sidecars,
+                &clip,
+                &mut |out| {
+                    out.write_all(b"movie")?;
+                    if write_fails { Err(io::Error::other("copy failed")) } else { Ok(()) }
+                },
+                &mut |tmp| {
+                    checked = true;
+                    assert!(!clip.exists() && !sidecar.exists());
+                    assert_eq!(fs::read(tmp)?, b"movie");
+                    Err(io::Error::new(io::ErrorKind::InvalidData, "validation failed"))
+                },
+            )
+            .unwrap_err();
+            assert_eq!(checked, !write_fails);
+            assert_eq!(error.kind(), if write_fails { io::ErrorKind::Other } else { io::ErrorKind::InvalidData });
+            assert!(names(&dir).is_empty(), "failed staging left files behind");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn checked_group_rolls_back_sidecars_when_the_main_name_is_taken() {
+        let dir = temp("checked-group-collision");
+        let clip = dir.join("clip.mov");
+        let sidecar = dir.join("clip.xmp");
+        let sidecars = [(sidecar.as_path(), b"edits".as_slice())];
+        let mut fill = |out: &mut dyn Write| {
+            out.write_all(b"video ")?;
+            out.write_all(b"original")
+        };
+        let error = write_new_group_with_check(&sidecars, &clip, &mut fill, &mut |_| {
+            OpenOptions::new().write(true).create_new(true).open(&clip)?.write_all(b"other writer")
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&clip).unwrap(), b"other writer");
+        assert_eq!(names(&dir), vec!["clip.mov"]);
+
+        fs::remove_file(&clip).unwrap();
+        let n = write_new_group_with_check(&sidecars, &clip, &mut fill, &mut |_| Ok(())).unwrap();
+        let bytes = fs::read(clip).unwrap();
+        assert_eq!(bytes, b"video original");
+        assert_eq!(n, bytes.len() as u64);
+        assert_eq!(fs::read(sidecar).unwrap(), b"edits");
+        assert_eq!(names(&dir), vec!["clip.mov", "clip.xmp"]);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// Publishes a single file, then an image with its sidecar, into the empty folder `dir`, checks

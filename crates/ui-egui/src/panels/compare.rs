@@ -381,20 +381,20 @@ fn photo_tile(
     // The pane is a control over a painted photo: it clicks (select, double-click zoom), drags (pan) and takes the
     // menu. It is a Tab stop, as it was: a context menu opened from a target the keyboard cannot reach would not hand
     // its Escape back to the menu.
-    let resp = super::detail::host::target(
-        ui,
-        ("cull-tile", slot_index(slot), id.0),
-        area,
-        super::detail::host::Target::new(app.session.catalog.photo(id).map(|p| p.file_name.clone()).unwrap_or_default()).drag(),
-    );
-    let Some(photo) = app.session.catalog.photo(id).cloned() else { return (area, area, resp) };
+    let photo = app.session.catalog.photo(id).cloned();
+    let spoken = photo.as_ref().map_or_else(String::new, |photo| {
+        if photo.is_video() { super::grid::photo_spoken(&app.session.catalog, photo) } else { photo.file_name.clone() }
+    });
+    let resp = super::detail::host::target(ui, ("cull-tile", slot_index(slot), id.0), area, super::detail::host::Target::new(spoken).drag());
+    let Some(photo) = photo else { return (area, area, resp) };
+    let video = photo.is_video();
     let caption_h = 26.0;
     let img_area = Rect::from_min_max(area.min, pos2(area.right(), area.bottom() - caption_h));
     let frame = frame_of(&photo);
     let aspect = frame.aspect() as f32;
     let native = super::detail::output_px(&frame);
     let mut img = super::detail::fit_rect(img_area, aspect, zoom, native, ppp, app.ui.pan);
-    if matches!(app.ui.view, ViewMode::Compare | ViewMode::Reference) && navigate_tile(app, ui, &resp, img_area, img, aspect, native) {
+    if !video && matches!(app.ui.view, ViewMode::Compare | ViewMode::Reference) && navigate_tile(app, ui, &resp, img_area, img, aspect, native) {
         img = super::detail::fit_rect(img_area, aspect, app.ui.zoom, native, ppp, app.ui.pan);
     }
     let zoom = tile_texture_zoom(app, slot, zoom);
@@ -403,10 +403,12 @@ fn photo_tile(
         (img.width().max(img.height()).min(img_area.width().max(img_area.height()) * 4.0) * ppp).min(2560.0_f32.min(texture_side as f32)) as usize;
     // a gliding survey tile asks for its render once it has landed, not one per size it passes on
     // the way, and for its thumbnail (one size) meanwhile; tiles that stay put render as usual
-    if app.ui.view == ViewMode::Survey && app.survey_motion.gliding(id, ui.input(|i| i.time)) {
-        request_thumb(app, id);
-    } else {
-        request_tile_renders(app, id, slot, want, aspect);
+    if !video {
+        if app.ui.view == ViewMode::Survey && app.survey_motion.gliding(id, ui.input(|i| i.time)) {
+            request_thumb(app, id);
+        } else {
+            request_tile_renders(app, id, slot, want, aspect);
+        }
     }
     // zoomed past what that render holds (1:1 to check focus): the part on screen as a window, as
     // in the loupe. Compare and Reference only; Survey tiles are fit views.
@@ -429,7 +431,7 @@ fn photo_tile(
             now: ui.input(|i| i.time),
         };
         let plain = shown_aspect.is_none_or(|a| crate::region::same_aspect(a, aspect));
-        let view = if plain { request_window(app, &tile) } else { None };
+        let view = if plain && !video { request_window(app, &tile) } else { None };
         if view.is_some_and(|v| v.needs_full_source) {
             app.need_full_source(id);
         }
@@ -454,15 +456,17 @@ fn photo_tile(
         let texture_aspect = tex.size[0].max(1) as f32 / tex.size[1].max(1) as f32;
         display = super::detail::fit_rect(img_area, texture_aspect, zoom, native, ppp, app.ui.pan);
         p.image(tex.id(), display, uv, Color32::WHITE);
+    } else if video {
+        super::detail::video_card(ui, &p, &t, &photo, img_area, &format!("cull:{}:videoCard", id.0));
     } else {
         p.rect_filled(img.intersect(img_area), 0.0, t.skeleton);
     }
     if photo.flag == Flag::Reject {
         p.rect_filled(display, 0.0, t.shade(110));
     }
-    let grid = app.ui.view == ViewMode::Survey && app.ui.composition_grid;
+    let grid = !video && app.ui.view == ViewMode::Survey && app.ui.composition_grid;
     super::detail::composition_grid(&p, &t, grid.then_some(display));
-    if app.ui.settings.focus_point {
+    if !video && app.ui.settings.focus_point {
         super::detail::draw_focus_point(&p, display, &photo, &format!("compare:focusPoint:{}", id.0));
     }
     let active = app.session.selection.active == Some(id);
@@ -472,7 +476,7 @@ fn photo_tile(
     // Compare and Reference are where sharpness is judged: as in the loupe, say when what is on
     // screen isn't the render on its way (a thumbnail, the last render after an edit, a magnified
     // frame under its window), or when that render failed
-    if matches!(app.ui.view, ViewMode::Compare | ViewMode::Reference) {
+    if !video && matches!(app.ui.view, ViewMode::Compare | ViewMode::Reference) {
         let i = slot_index(slot);
         let r = &app.renderer;
         let mine = |s: Slot| r.textures.get(&s).filter(|t| t.photo == id).map(|t| t.key);

@@ -830,12 +830,14 @@ pub(crate) fn content_facts_op(
     } else {
         lightcraft_catalog::preview_stamp_for(format, &info.preview_only)
     };
+    let duration = (info.duration != ph.duration && (!info.format.is_empty() || info.duration.is_some())).then_some(info.duration);
     let hash = hash_after(ph, info);
     let same = hash == ph.content_hash.as_deref()
         && info.file_size == ph.file_size
         && (info.width, info.height) == (ph.width, ph.height)
         && info.preview_only == ph.preview_only
-        && preview_checked == ph.content_stamp();
+        && preview_checked == ph.content_stamp()
+        && duration.is_none();
     (!same).then(|| Op::SetContent {
         id,
         width: info.width,
@@ -844,6 +846,7 @@ pub(crate) fn content_facts_op(
         content_hash: hash.map(str::to_owned),
         preview_only: info.preview_only.clone(),
         preview_checked,
+        duration,
     })
 }
 
@@ -1386,12 +1389,13 @@ pub(crate) fn unchanged_unhashed_source(photo: &lightcraft_catalog::Photo, info:
 
 /// Whether `op` only sets the content facts `ph` already has.
 fn restates(ph: &lightcraft_catalog::Photo, op: &Op) -> bool {
-    matches!(op, Op::SetContent { width, height, file_size, content_hash, preview_only, preview_checked, .. }
+    matches!(op, Op::SetContent { width, height, file_size, content_hash, preview_only, preview_checked, duration, .. }
         if (*width, *height) == (ph.width, ph.height)
             && *file_size == ph.file_size
             && *content_hash == ph.content_hash
             && *preview_only == ph.preview_only
-            && preview_checked == ph.content_stamp())
+            && preview_checked == ph.content_stamp()
+            && duration.is_none_or(|duration| duration == ph.duration))
 }
 
 /// Photo `id` and the photos of its virtual-copy family (its original when it is a copy, and that original's copies)

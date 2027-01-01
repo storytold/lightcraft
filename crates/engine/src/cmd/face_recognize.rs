@@ -1303,6 +1303,7 @@ mod imp {
                 content_hash: Some("raw".into()),
                 preview_only: p.preview_only.clone(),
                 preview_checked: p.preview_checked.clone(),
+                duration: None,
             };
             s.catalog.apply(hashed).unwrap();
             let rect = region(0.2, None).rect;
@@ -1317,6 +1318,7 @@ mod imp {
                 content_hash: p.content_hash.clone(),
                 preview_only: p.preview_only.clone(),
                 preview_checked: p.preview_checked.clone(),
+                duration: None,
             };
             s.commit("Convert 1 Photo to DNG", resized).unwrap();
             assert!(s.faces.index.get(a.0, &rect).is_some() && s.faces.scanned.contains(a.0), "the faces stay");
@@ -1346,6 +1348,7 @@ mod imp {
                 content_hash: Some("edited".into()),
                 preview_only: None,
                 preview_checked: String::new(),
+                duration: None,
             };
             s.commit("Reload Changed Files", replace).unwrap();
             assert!(s.faces.index.get(a.0, &rect).is_none() && !s.faces.scanned.contains(a.0), "the old file's faces are forgotten");

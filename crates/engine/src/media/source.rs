@@ -763,6 +763,8 @@ pub struct ProbeInfo {
     /// A raw variant that can't be decoded yet: why. The file is described (and will be shown and
     /// edited) from its embedded preview; see [`lightcraft_catalog::Photo::preview_only`].
     pub preview_only: Option<String>,
+    /// Video duration in seconds.
+    pub duration: Option<f64>,
     /// How the stored image is turned into the oriented one `width × height` describes (the
     /// file's EXIF orientation, as the decoder applies it); `None` when not known. Lightroom's
     /// saved Upright matrices are in the stored frame ([`crate::crs::SavedUpright`]). Unlike

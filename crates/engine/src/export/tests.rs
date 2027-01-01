@@ -2458,7 +2458,9 @@ fn photos_of_one_batch_with_the_same_name_never_replace_or_skip_each_other() {
         };
         let mut placer = Placer::new(&o, &to, &mut write, Disk::with_exists(&|_| false), false);
         for (i, bytes) in [b"raw", b"jpg"].into_iter().enumerate() {
-            placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), "IMG_0001.jpg".into(), None, None, &guard, Ok(exported(bytes))).unwrap();
+            placer
+                .place(lightcraft_catalog::PhotoId(i as u64 + 1), "IMG_0001.jpg".into(), None, None, &guard, Ok(Ran::Exported(exported(bytes))))
+                .unwrap();
         }
         let out = std::mem::take(&mut placer.out);
         drop(placer);
@@ -2469,10 +2471,9 @@ fn photos_of_one_batch_with_the_same_name_never_replace_or_skip_each_other() {
     }
 }
 
-/// A photo whose sidecar fails after its image was written keeps its names: the batch goes on, and a later photo of
-/// the same name is numbered instead of replacing that image.
+/// A photo whose first sidecar fails publishes nothing. A later photo can use the original name.
 #[test]
-fn a_photo_whose_sidecar_fails_is_not_replaced_by_a_later_one() {
+fn a_failed_sidecar_does_not_publish_or_take_the_name() {
     let guard = crate::originals::OriginalGuard::default();
     for conflict in [Conflict::Overwrite, Conflict::Skip, Conflict::Unique] {
         let o = ExportOptions { conflict, ..Default::default() };
@@ -2490,12 +2491,12 @@ fn a_photo_whose_sidecar_fails_is_not_replaced_by_a_later_one() {
         let mut placer = Placer::new(&o, &to, &mut write, Disk::with_exists(&|_| false), false);
         for i in [1, 2] {
             let e = image_with_sidecars(vec![("xmp", b"edits".to_vec())]);
-            placer.place(lightcraft_catalog::PhotoId(i), "image.jpg".into(), None, None, &guard, Ok(e)).unwrap();
+            placer.place(lightcraft_catalog::PhotoId(i), "image.jpg".into(), None, None, &guard, Ok(Ran::Exported(e))).unwrap();
         }
         let out = std::mem::take(&mut placer.out);
         drop(placer);
         assert!(out[0].get("error").is_some() && out[1].get("path").is_some(), "{conflict:?}: {out:?}");
-        assert_eq!(written, ["out/image.jpg", "out/image-2.jpg", "out/image-2.xmp"], "{conflict:?}");
+        assert_eq!(written, ["out/image.xmp", "out/image.jpg"], "{conflict:?}");
     }
 }
 
@@ -2526,7 +2527,7 @@ fn the_conflict_policy_still_applies_to_files_already_on_disk() {
         };
         let exists = |p: &str| p == "out/a.jpg";
         let mut placer = Placer::new(&o, &to, &mut write, Disk::with_exists(&exists), false);
-        placer.place(lightcraft_catalog::PhotoId(1), "a.jpg".into(), None, None, &guard, Ok(exported())).unwrap();
+        placer.place(lightcraft_catalog::PhotoId(1), "a.jpg".into(), None, None, &guard, Ok(Ran::Exported(exported()))).unwrap();
         drop(placer);
         assert_eq!(written.first().map(String::as_str), want, "{conflict:?}");
     }
@@ -2565,7 +2566,7 @@ fn export_on_disk(blind: bool, before: &[(&str, &[u8])], batch: &[(&str, &[u8])]
             transparency_warning: None,
             exposure_warning: None,
         };
-        placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), name.to_string(), None, None, &guard, Ok(e)).unwrap();
+        placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), name.to_string(), None, None, &guard, Ok(Ran::Exported(e))).unwrap();
     }
     let missed = placer.out.iter().any(|f| f.get("skipped").is_some() || f.get("error").is_some());
     drop(placer);
@@ -2701,7 +2702,7 @@ fn names_keep_both_photos_on_the_real_disk(tag: &str, first: &str, second: &str)
                 transparency_warning: None,
                 exposure_warning: None,
             };
-            placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), name.into(), None, None, &guard, Ok(e)).unwrap();
+            placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), name.into(), None, None, &guard, Ok(Ran::Exported(e))).unwrap();
         }
         assert!(placer.out.iter().all(|f| f.get("path").is_some()), "round {round}: {:?}", placer.out);
         drop(placer);
@@ -2834,7 +2835,7 @@ fn late_export_collisions_preserve_the_winner_and_keep_the_group_together() {
                 transparency_warning: None,
                 exposure_warning: None,
             };
-            placer.place(lightcraft_catalog::PhotoId(1), "image.jpg".into(), None, None, &guard, Ok(e)).unwrap();
+            placer.place(lightcraft_catalog::PhotoId(1), "image.jpg".into(), None, None, &guard, Ok(Ran::Exported(e))).unwrap();
             assert_eq!(std::fs::read(&winner).unwrap(), b"winner");
             assert!(!main.with_extension(if ext == "jpg" { "xmp" } else { "jpg" }).exists());
             if conflict == Conflict::Skip {
@@ -2899,7 +2900,7 @@ fn an_incomplete_rollback_is_reported_with_the_file_left_behind() {
         {
             let _stuck = fail_rollback_removals();
             let e = image_with_sidecars(vec![("xmp", b"edits".to_vec())]);
-            placer.place(lightcraft_catalog::PhotoId(1), "image.jpg".into(), None, None, &guard, Ok(e)).unwrap();
+            placer.place(lightcraft_catalog::PhotoId(1), "image.jpg".into(), None, None, &guard, Ok(Ran::Exported(e))).unwrap();
         }
         assert_eq!(placer.out.len(), 1, "{conflict:?}: {:?}", placer.out);
         let entry = &placer.out[0];
@@ -2936,7 +2937,9 @@ fn a_single_export_without_file_ids_publishes_without_replacing_anything() {
                 let disk = Disk { exists: &|_| false, ..Disk::native() };
                 let mut write = crate::export::write_file;
                 let mut placer = Placer::new(&o, &to, &mut write, disk, true);
-                placer.place(lightcraft_catalog::PhotoId(1), "image.jpg".into(), None, None, &guard, Ok(image_with_sidecars(Vec::new()))).unwrap();
+                placer
+                    .place(lightcraft_catalog::PhotoId(1), "image.jpg".into(), None, None, &guard, Ok(Ran::Exported(image_with_sidecars(Vec::new()))))
+                    .unwrap();
                 let entry = &placer.out[0];
                 if target == &free {
                     assert_eq!(entry["path"], free.to_string_lossy().as_ref(), "{fallback} {conflict:?}: {entry}");

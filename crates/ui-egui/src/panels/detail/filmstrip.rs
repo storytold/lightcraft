@@ -260,6 +260,7 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
             }
             let mut badge = None;
             if let Some(photo) = app.session.catalog.photo(*id).cloned() {
+                let video = photo.is_video();
                 let (photo_rect, failure) = if let Some(tex) = app.renderer.thumb(*id) {
                     let [tw, th] = tex.size;
                     let s = (img_area.width() / tw as f32).min(img_area.height() / th as f32);
@@ -267,6 +268,10 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
                     p.image(tex.id(), fr, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
                     film_ring(p, &t, fr, state);
                     (fr, None)
+                } else if video {
+                    crate::panels::grid::paint_video_placeholder(p, &t, img_area);
+                    film_ring(p, &t, img_area, state);
+                    (img_area, None)
                 } else {
                     let ph = crate::thumb::placeholder_rect(img_area, crate::panels::grid::photo_aspect(Some(&*photo)));
                     crate::thumb::paint_placeholder(p, ph, &t);
@@ -277,6 +282,25 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
                     }
                     (ph, failure)
                 };
+                // A catalogued video has no frame yet: its running time reads it at a glance in the
+                // strip too (the grid and the loupe show the same badges and card).
+                if video && let Some(d) = photo.duration {
+                    let text = crate::widgets::format_duration(d);
+                    let has_time = !text.is_empty();
+                    let g = p.layout_no_wrap(text, Tokens::role(ui, TypeRole::Caption), Color32::WHITE);
+                    let w = g.size().x + 20.0;
+                    if has_time && w + 4.0 <= img_area.width() && img_area.height() >= 18.0 {
+                        let br = Rect::from_min_size(pos2(img_area.right() - w - 2.0, img_area.bottom() - 16.0), vec2(w, 14.0));
+                        p.rect_filled(br, 3.0, Color32::from_black_alpha(175));
+                        crate::icons::paint(
+                            p,
+                            Rect::from_center_size(pos2(br.left() + 8.0, br.center().y), vec2(9.0, 9.0)),
+                            crate::icons::Icon::Video,
+                            Color32::WHITE,
+                        );
+                        p.galley(pos2(br.left() + 14.0, br.center().y - g.size().y / 2.0), g, Color32::WHITE);
+                    }
+                }
                 let stack = app.session.catalog.stack_of(*id).map(|st| (st.id, st.position(*id).unwrap_or(0)));
                 let overlay = crate::thumb::Thumb {
                     // the marks grow with the strip, as its thumbnails do (#4110)

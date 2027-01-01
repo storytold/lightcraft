@@ -276,8 +276,8 @@ pub(crate) fn keep_stamp(op: Op, photo: &Photo, held: bool) -> Op {
         return op;
     }
     match op {
-        Op::SetContent { id, width, height, file_size, content_hash, preview_only, .. } => {
-            Op::SetContent { id, width, height, file_size, content_hash, preview_only, preview_checked: photo.preview_checked.clone() }
+        Op::SetContent { id, width, height, file_size, content_hash, preview_only, duration, .. } => {
+            Op::SetContent { id, width, height, file_size, content_hash, preview_only, preview_checked: photo.preview_checked.clone(), duration }
         }
         Op::Batch { ops } => Op::Batch { ops: ops.into_iter().map(|op| keep_stamp(op, photo, true)).collect() },
         other => other,
@@ -404,6 +404,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
                 content_hash: None,
                 preview_only: ph.preview_only.clone(),
                 preview_checked: ph.content_stamp().to_owned(),
+                duration: None,
             });
         }
         ops.extend(convert::forget_fuji_recipe_op(ph));

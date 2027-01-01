@@ -200,14 +200,61 @@ pub enum Gesture {
     },
 }
 
-/// Draw the Develop loupe: the optional filmstrip, the fitted or zoomed photo (before/after and
-/// full-screen aware), crop overlays and the render requests for the current view, or, when no
-/// photo is active, the empty-library message if the library is empty and "No photo selected"
-/// otherwise.
-pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
-    let t = Tokens::get(ui.ctx());
+/// The card a catalogued video shows where a frame it can't decode yet would go: what the clip is
+/// (name and running time), and what this build does with it. It keeps a video from reading as a
+/// broken photo in the loupe ("This photo can't be opened" and a warning pill) until playback,
+/// trim and cover frames land.
+pub(super) fn video_card(ui: &egui::Ui, p: &egui::Painter, t: &Tokens, photo: &lightcraft_catalog::Photo, canvas: Rect, widget: &str) -> Rect {
+    let p = &p.with_clip_rect(canvas.intersect(p.clip_rect()));
+    let w = (canvas.width() * 0.6).clamp(160.0, 460.0).min((canvas.width() - 24.0).max(80.0));
+    let wrap = (w - 32.0).max(20.0);
+    let name = crate::widgets::one_line(p, &photo.file_name, t.semibold(14.0), t.text, wrap);
+    let duration = photo.duration.and_then(|d| {
+        let text = crate::widgets::format_duration(d);
+        (!text.is_empty()).then(|| p.layout_no_wrap(format!("{} · {text}", crate::i18n::tr("Duration")), t.font(12.0), t.text_label))
+    });
+    let note = crate::i18n::tr("Video catalogued — playback and trim are coming in a later update");
+    let message = p.layout(note.to_string(), t.font(12.0), t.text_dim, wrap);
+    let icon = 36.0;
+    let name_h = name.size().y;
+    let duration_h = duration.as_ref().map_or(0.0, |g| 6.0 + g.size().y);
+    let content = icon + 14.0 + name_h + duration_h + 14.0 + message.size().y;
+    let h = (content + 40.0).max(120.0).min((canvas.height() - 8.0).max(1.0));
+    let card = Rect::from_center_size(canvas.center(), vec2(w, h));
+    p.rect_filled(card, 10.0, t.cell);
+    p.rect_stroke(card, 10.0, Stroke::new(1.0, t.accent.gamma_multiply(0.6)), StrokeKind::Inside);
+    let mut y = card.center().y - content / 2.0;
+    crate::icons::paint(p, Rect::from_center_size(pos2(card.center().x, y + icon / 2.0), vec2(icon, icon)), crate::icons::Icon::Video, t.text_label);
+    y += icon + 14.0;
+    p.galley(pos2(card.center().x - name.size().x / 2.0, y), name, t.text);
+    y += name_h;
+    if let Some(g) = duration {
+        let (gw, gh) = (g.size().x, g.size().y);
+        y += 6.0;
+        p.galley(pos2(card.center().x - gw / 2.0, y), g, t.text_label);
+        y += gh;
+    }
+    y += 14.0;
+    p.galley(pos2(card.center().x - message.size().x / 2.0, y), message, t.text_dim);
+    register(ui, widget, card);
+    if host::live(ui) {
+        let resp = ui.interact(card.intersect(canvas), egui::Id::unique(("video-card", widget)), Sense::hover());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, note));
+    }
+    card
+}
+
+/// Whether the loupe draws a catalogued video's card: it has no frame on screen to show yet
+/// (playback, trim and cover frames come in a later update), so in every view mode the card stands
+/// in for the picture instead of the error a broken photo shows or a blank pane.
+fn shows_video_card(app: &LightcraftApp, photo: &lightcraft_catalog::Photo, id: PhotoId) -> bool {
+    photo.is_video()
+        && app.renderer.textures.get(&Slot::Main).is_none_or(|t| t.photo != id)
+        && app.renderer.textures.get(&Slot::Preview).is_none_or(|t| t.photo != id)
+}
+
+fn layout_canvas(app: &mut LightcraftApp, ui: &mut egui::Ui, fullscreen: bool) -> Rect {
     let full = ui.max_rect();
-    let fullscreen = app.ui.fullscreen;
     let show_film = app.ui.filmstrip && !fullscreen;
     let film_h = if show_film { crate::state::film_height(app.ui.film_height, full.height()) } else { 0.0 };
     let canvas = Rect::from_min_max(full.min, pos2(full.right(), full.bottom() - film_h));
@@ -215,12 +262,36 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if show_film {
         filmstrip(app, ui, Rect::from_min_max(pos2(full.left(), canvas.bottom()), full.max), full.height());
     }
+    canvas
+}
+
+/// Draw the Develop loupe: the optional filmstrip, the fitted or zoomed photo (before/after and
+/// full-screen aware), crop overlays and the render requests for the current view, or, when no
+/// photo is active, the empty-library message if the library is empty and "No photo selected"
+/// otherwise.
+pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    let t = Tokens::get(ui.ctx());
+    let fullscreen = app.ui.fullscreen;
+    let canvas = layout_canvas(app, ui, fullscreen);
     let Some(id) = app.session.active() else {
         show_no_photo(app, ui, canvas);
         return;
     };
     let Some(photo) = app.session.catalog.photo(id).cloned() else { return };
     brief_info(app, ui.ctx(), id);
+    if shows_video_card(app, &photo, id) {
+        look_ahead::clear(app);
+        let p = ui.painter_at(canvas);
+        let resp = ui.interact(canvas, egui::Id::unique("loupe"), Sense::click());
+        announce_photo(app, &resp, &photo);
+        let card = video_card(ui, &p, &t, &photo, canvas, "canvas:videoCard");
+        app.loupe_shown = Some((id, "video"));
+        app.loupe_timing.observe(id, "video", ui.input(|i| i.time));
+        // the card is the clip's picture: a right-click on it opens the photo menu, one beside it the background's
+        let outline = [card.left_top(), card.right_top(), card.right_bottom(), card.left_bottom()];
+        loupe_context_menu(app, ui, &resp, id, &[(outline, canvas)]);
+        return;
+    }
     let d = (*photo.develop).clone();
     // Hide the mask handles along with their effects. Full-screen preview hides all tools.
     let right = if fullscreen || app.mask_effects_hidden() { RightPanel::None } else { app.ui.right };

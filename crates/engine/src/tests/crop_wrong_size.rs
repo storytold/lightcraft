@@ -655,7 +655,16 @@ fn a_mismatch_learnt_after_a_reload_counts_for_a_build_planned_before_it() {
             let (content_hash, preview_only) = (p.content_hash.clone(), p.preview_only.clone());
             let preview_checked = "0.0.1".to_owned();
             s.catalog
-                .apply(lightcraft_catalog::Op::SetContent { id, width, height, file_size, content_hash, preview_only, preview_checked })
+                .apply(lightcraft_catalog::Op::SetContent {
+                    id,
+                    width,
+                    height,
+                    file_size,
+                    content_hash,
+                    preview_only,
+                    preview_checked,
+                    duration: None,
+                })
                 .unwrap();
         }
         s.media.rendered.clear();

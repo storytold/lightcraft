@@ -128,6 +128,7 @@ fn mark_local_preview_only(s: &mut Session, id: PhotoId) {
         content_hash: p.content_hash.clone(),
         preview_only: Some("Olympus compressed ORF".into()),
         preview_checked: APP_VERSION.into(),
+        duration: None,
     })
     .unwrap();
 }

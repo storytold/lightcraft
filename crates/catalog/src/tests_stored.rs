@@ -212,8 +212,8 @@ fn kelvin_ops() -> Vec<Op> {
 /// The changes a fixture's log holds: [`later_ops`], from format 7 on [`kelvin_ops`], from format 8 on a move of the
 /// History cursor, from format 9 on a preview-only recheck, from format 36 on a dated deletion and from
 /// format 37 on a photo described by a header probe, from format 38 on a mask's Curve, from format 40 on History
-/// export boundaries, from format 41 on a folder made through LightCraft, from format 42 on a mask color grade,
-/// and from format 43 on a mask's Color Mixer.
+/// export boundaries, from format 41 on a folder made through LightCraft, from format 42 on a mask color grade, from
+/// format 43 on a mask's Color Mixer and from format 44 on a clip whose Reload changed its duration.
 fn fixture_ops(version: u32) -> Vec<Op> {
     let mut ops = later_ops();
     if version >= 7 {
@@ -231,6 +231,7 @@ fn fixture_ops(version: u32) -> Vec<Op> {
             content_hash: None,
             preview_only: Some("unsupported raw variant".into()),
             preview_checked: "0.2.0".into(),
+            duration: None,
         });
     }
     if version >= crate::journal::DELETION_DATE_FORMAT_VERSION {
@@ -285,6 +286,26 @@ fn fixture_ops(version: u32) -> Vec<Op> {
             s.masks.push(mask);
         });
         ops.push(Op::SetDevelop { id: PhotoId(9), settings, label: "Mask Color Grading".into(), edited: Some("2026-10-11T11:00:00".into()) });
+    }
+    if version >= crate::journal::CONTENT_DURATION_FORMAT_VERSION {
+        let id = PhotoId(11);
+        let source = Source::File { path: "/pictures/2019/trip/CLIP_0011.mov".into() };
+        let mut clip = Photo::new(id, source, "CLIP_0011.mov", "MOV", 1920, 1080, "2026-10-11T10:00:00");
+        // (as the DNG above: a newer default process must not change what this record reads as)
+        Arc::make_mut(&mut clip.develop).process = lightcraft_develop::Process::V41.version();
+        clip.kind = MediaKind::Video;
+        clip.duration = Some(12.5);
+        ops.push(Op::AddPhoto { photo: Box::new(clip) });
+        ops.push(Op::SetContent {
+            id,
+            width: 1920,
+            height: 1080,
+            file_size: 9_000_000,
+            content_hash: None,
+            preview_only: None,
+            preview_checked: String::new(),
+            duration: Some(Some(8.25)),
+        });
     }
     ops
 }

@@ -34,8 +34,15 @@ pub struct SizeEstimate {
 const SAMPLES: usize = 8;
 
 /// The photos of `ids` that are rendered: what can change the estimate is theirs, besides every photo's size.
-pub fn sampled_photos(ids: &[PhotoId]) -> impl Iterator<Item = PhotoId> + '_ {
-    sample_indices(ids.len()).filter_map(|i| ids.get(i).copied())
+pub fn sampled_photos(session: &crate::Session, ids: &[PhotoId], o: &ExportOptions) -> Vec<PhotoId> {
+    let ids = written(session, ids, o);
+    sample_indices(ids.len()).filter_map(|i| ids.get(i).copied()).collect()
+}
+
+/// The photos of `ids` that the export writes a file for: all, but for the videos, which only Original exports.
+fn written(session: &crate::Session, ids: &[PhotoId], o: &ExportOptions) -> Vec<PhotoId> {
+    let skipped = |id: &PhotoId| o.format != ExportFormat::Original && session.catalog.photo(*id).is_some_and(|p| p.is_video());
+    ids.iter().copied().filter(|id| !skipped(id)).collect()
 }
 
 /// Which of `photos` are rendered: up to [`SAMPLES`], spread from the first to the last, since neighbours tend to look
@@ -101,10 +108,10 @@ fn pixels(photo: &Photo, o: &ExportOptions) -> f64 {
 pub fn size_inputs(session: &crate::Session, ids: &[PhotoId], o: &ExportOptions) -> u64 {
     use std::hash::{Hash as _, Hasher as _};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    for id in ids {
+    for id in &written(session, ids, o) {
         session.catalog.photo(*id).map(|p| (pixels(p, o).to_bits(), p.file_size)).hash(&mut h);
     }
-    for p in sampled_photos(ids).filter_map(|id| session.catalog.photo(id)) {
+    for p in sampled_photos(session, ids, o).into_iter().filter_map(|id| session.catalog.photo(id)) {
         serde_json::to_string(&**p).ok().hash(&mut h);
         // (its keywords are written with their parents and synonyms, which the photo doesn't hold)
         format!("{:?}", export_metadata(p, &session.catalog, o)).hash(&mut h);
@@ -113,9 +120,10 @@ pub fn size_inputs(session: &crate::Session, ids: &[PhotoId], o: &ExportOptions)
 }
 
 /// Set up the estimate of exporting `ids` with `o`. An error when there is nothing to export, when a photo is gone, or
-/// when a sampled photo's export would be refused. [`SizeJob::run`] refuses what only an export the user asked for may
+/// when a sampled photo's export would be refused. A video is left out where the export skips it. [`SizeJob::run`] refuses what only an export the user asked for may
 /// do: run AI Denoise or AI Defringe, or download an original.
 pub fn prepare_size_estimate(session: &mut crate::Session, ids: &[PhotoId], o: &ExportOptions) -> Result<SizeJob, String> {
+    let ids = written(session, ids, o);
     let photos = ids.iter().map(|id| session.catalog.photo(*id).map(|p| &**p)).collect::<Option<Vec<&Photo>>>().ok_or(NO_SUCH_PHOTO)?;
     if photos.is_empty() {
         return Err(NO_PHOTOS.into());
@@ -349,6 +357,23 @@ mod tests {
             .collect();
         assert!(prepare_size_estimate(&mut s, &ids, &o).is_err());
         assert_eq!(estimate(&mut s, &ids[..2], &o), SizeEstimate { bytes: 12_000_000, photos: 2, sampled: 0, basis: SizeBasis::Originals });
+    }
+
+    /// A rendered export writes nothing for a video, so its estimate is that of the photos beside it, and a video alone
+    /// has none. Original copies it, so its size counts.
+    #[test]
+    fn a_video_counts_only_where_it_is_exported() {
+        let mut s = crate::Session::with_demo();
+        let photo = s.active().unwrap();
+        let clip = s.catalog.alloc_photo_id();
+        let video =
+            Photo { id: clip, kind: lightcraft_catalog::MediaKind::Video, file_size: 9_000_000, ..s.catalog.photo(photo).unwrap().as_ref().clone() };
+        s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(video) }).unwrap();
+        let o = ExportOptions { resize: Some(Resize::long_edge(300)), ..Default::default() };
+        assert_eq!(estimate(&mut s, &[clip, photo], &o), estimate(&mut s, &[photo], &o));
+        assert_eq!(prepare_size_estimate(&mut s, &[clip], &o).err().as_deref(), Some(NO_PHOTOS));
+        let original = ExportOptions { format: ExportFormat::Original, ..Default::default() };
+        assert_eq!(estimate(&mut s, &[clip], &original).bytes, 9_000_000);
     }
 
     /// A render nobody asked for never takes more memory than there is, nor, where that isn't known, more than exports

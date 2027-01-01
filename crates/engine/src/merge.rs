@@ -951,6 +951,10 @@ impl Session {
         }
         for id in &self.catalog.one_per_file(ids) {
             let p = self.catalog.photo(*id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(*id))?;
+            // before any read: a clip would be read whole only for the decoder to refuse it
+            if p.is_video() {
+                return Err(EngineError::Other(format!("{} is a video; Photo Merge needs photo files", p.file_name)));
+            }
             match &p.source {
                 Source::File { path } => {
                     sources.push((*id, path.clone()));

@@ -178,7 +178,7 @@ impl Organize {
 }
 
 /// A file found by [`scan`], for the import review.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ImportCandidate {
     pub path: String,
@@ -220,6 +220,9 @@ pub struct ImportCandidate {
     /// A raw variant that can't be decoded yet (why): it imports as preview only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preview_only: Option<String>,
+    /// Video duration in seconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration: Option<f64>,
     /// The colour label the review goes by: the photo's for a file the library has (a `duplicate` of one of its
     /// photos, a deleted one included), the record's for a browsed file, else what the file's XMP says.
     #[serde(skip_serializing_if = "Option::is_none")]

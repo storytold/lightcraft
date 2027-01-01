@@ -859,6 +859,7 @@ fn candidate_cell(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDial
     let Some(c) = d.candidates.get(i).cloned() else { return };
     let Ok(slot_index) = u32::try_from(i) else { return };
     let ok = d.importable(i);
+    let video = c.kind == lightcraft_catalog::MediaKind::Video;
     let img = Rect::from_min_size(rect.min, vec2(rect.width(), rect.width()));
     let refused = d.restore_refused(i).map(str::to_owned);
     let tip = match &refused {
@@ -877,24 +878,39 @@ fn candidate_cell(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDial
     // The cell is host-painted; the framework senses it (click, tooltip, its accessible node), no Tab stop as before;
     // none in speculative layout.
     let clicked = (!controls::measuring(ui)).then(|| {
+        let spoken = if video { format!("{}, {}", c.name, crate::i18n::tr("Video")) } else { c.name.clone() };
         let out = crate::panels::detail::host::target(
             ui,
             ("import-cell", i),
             img,
-            crate::panels::detail::host::Target::new(c.name.clone()).tooltip(tip).selected(on).pointer_only(),
+            crate::panels::detail::host::Target::new(spoken).tooltip(tip).selected(on).pointer_only(),
         );
         crate::widgets::register_response(format!("import:{i}"), img, &out.response);
         out.clicked()
     });
     let p = ui.painter();
     p.rect_filled(img, 3.0, t.skeleton);
+    if video {
+        let side = 32.0;
+        crate::icons::paint(p, Rect::from_center_size(img.center(), vec2(side, side)), crate::icons::Icon::Video, t.icon);
+        if let Some(d) = c.duration {
+            let text = crate::widgets::format_duration(d);
+            if !text.is_empty() {
+                let g = p.layout_no_wrap(text, t.semibold(9.0), Color32::WHITE);
+                let w = g.size().x + 10.0;
+                let br = Rect::from_min_size(pos2(img.right() - w - 4.0, img.bottom() - 18.0), vec2(w, 14.0));
+                p.rect_filled(br, 3.0, Color32::from_black_alpha(175));
+                p.galley(br.min + vec2(5.0, 1.0), g, Color32::WHITE);
+            }
+        }
+    }
     // thumbnail (background job; the grid only asks for the cells in view)
     let slot = Slot::Import(slot_index);
     let edge = thumb_edge(img.width(), ui.ctx().pixels_per_point());
-    if !controls::measuring(ui) {
+    if !video && !controls::measuring(ui) {
         app.renderer.import_preview(&mut app.session, &c, slot_index, edge);
     }
-    if let Some(tex) = app.renderer.textures.get(&slot) {
+    if let Some(tex) = app.renderer.textures.get(&slot).filter(|_| !video) {
         let [tw, th] = tex.size;
         let s = ((img.width() - 8.0) / tw as f32).min((img.height() - 8.0) / th as f32);
         let fit = Rect::from_center_size(img.center(), vec2(tw as f32 * s, th as f32 * s));

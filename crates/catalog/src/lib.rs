@@ -290,6 +290,10 @@ pub enum Op {
         /// retained for supported ORFs and raws promoted from their embedded preview.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         preview_checked: String,
+        /// The newly probed running time in seconds. An omitted field leaves it unchanged,
+        /// while an explicit null clears it.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_content_duration")]
+        duration: Option<Option<f64>>,
     },
     /// The verified raw and DNG hashes paired by a conversion or legacy Restore.
     SetDngOrigin {
@@ -356,6 +360,10 @@ pub enum Op {
     Batch {
         ops: Vec<Op>,
     },
+}
+
+fn deserialize_content_duration<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<Option<f64>>, D::Error> {
+    Option::<f64>::deserialize(d).map(Some)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1606,7 +1614,7 @@ impl Catalog {
                 self.index.text_changed(id, self.photos.get(&id).map(|p| &**p));
                 old
             }
-            Op::SetContent { id, width, height, file_size, content_hash, preview_only, preview_checked } => {
+            Op::SetContent { id, width, height, file_size, content_hash, preview_only, preview_checked, duration } => {
                 let p = self.photo_mut(id)?;
                 let previous_stamp = p.content_stamp().to_owned();
                 p.sensor_promoted = preview_checked == SENSOR_PROMOTION_STAMP;
@@ -1619,6 +1627,7 @@ impl Catalog {
                     content_hash: std::mem::replace(&mut p.content_hash, content_hash),
                     preview_only: std::mem::replace(&mut p.preview_only, preview_only),
                     preview_checked: previous_stamp,
+                    duration: duration.map(|duration| std::mem::replace(&mut p.duration, duration)),
                 }
             }
             Op::SetEmbeddedLens { id, lens } => {

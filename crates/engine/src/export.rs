@@ -17,6 +17,7 @@ use crate::text::{TEXT_FONT as WATERMARK_FONT, cell_glyphs as watermark_cell_gly
 mod batch;
 mod encoding;
 mod estimate;
+mod location;
 mod options;
 mod params;
 mod place;
@@ -25,7 +26,7 @@ mod watermark;
 
 #[cfg(test)]
 use batch::run_batch_with;
-pub use batch::{PublishedBatch, run_batch_with_history};
+pub use batch::{HostOriginals, PublishedBatch, run_batch_with_history, run_batch_with_host};
 pub use batch::{all_failed, export_parallelism, run_batch};
 pub use encoding::{
     encode_deep, encode_gain_map_jpeg, encode_image, encode_rendered, encode_with_metadata, export_metadata, named_space, output_sharpen,
@@ -47,7 +48,11 @@ pub use params::{
 use place::Placer;
 #[cfg(any(test, not(target_arch = "wasm32")))]
 pub(crate) use place::fold_key;
-pub use place::{Disk, PublishNew, clean_album_name, clean_subfolder, expand_subfolder, write_file, write_file_durable, write_file_new};
+pub use place::{
+    Disk, OriginalCheck, OriginalCopier, PublishNew, SharedOriginalCopier, clean_album_name, clean_subfolder, copy_original, expand_subfolder,
+    write_file, write_file_durable, write_file_new,
+};
+use prepare::Ran;
 pub use prepare::{
     AfterExport, Destination, DngCompression, Exported, PreparedExport, SUBFOLDER_ALBUM_NAME_EMPTY_PART, SUBFOLDER_ALBUM_NAME_EMPTY_TO_FOLDER,
     SUBFOLDER_ALBUM_NAME_EMPTY_TO_ORIGINALS, SUBFOLDER_ALBUM_WARNINGS, SUBFOLDER_NO_ALBUM_PART, SUBFOLDER_NO_ALBUM_TO_FOLDER,

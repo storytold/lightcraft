@@ -15,6 +15,7 @@ use craft::ui::docking::{
 };
 use craft::ui::patterns::dock::DockArea;
 use craft::ui::runtime::drag;
+use craft::ui::runtime::focus::{self, FocusTarget};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use std::cell::RefCell;
@@ -367,6 +368,10 @@ fn error(error: DockError) -> String {
 /// collapse the photo view, nor send a hidden panel back onto it.
 pub fn validate(workspace: &Workspace) -> Result<(), String> {
     workspace.model.validate().map_err(error)?;
+    // LightCraft floats have an explicit size. The shared model also allows position-only windows that size to their content.
+    if workspace.layout().floating.iter().any(|window| !window.rect.is_positive()) {
+        return Err(error(DockError::InvalidGeometry));
+    }
     if let Some(saved) = &workspace.saved {
         saved.validate().map_err(error)?;
     }
@@ -869,6 +874,7 @@ fn drop_scope_tab(
 ) {
     let Some(dragged) = drag::active::<ScopeDrag>(ui.ctx()) else { return };
     let panel = Panel::of_scope(dragged.0);
+    let space = space.clone().for_window_of([&panel]);
     // under the histogram the panel is in no layout, and the spots are resolved for a panel that is in one
     let mut trial = shown.clone();
     trial.locked = false;
@@ -885,7 +891,7 @@ fn drop_scope_tab(
         layout: trial.layout(),
         saved: saved.layout(),
         strip: app.scope_strip,
-        space,
+        space: &space,
         sizes: DockSizes::of_scope(ui),
         rtl: craft::ui::runtime::env::Env::of(ui).direction.is_rtl(),
     };
@@ -1424,7 +1430,7 @@ struct Specs {
 
 impl PanelSpecs<Panel> for Specs {
     fn spec(&self, panel: &Panel) -> PanelSpec {
-        let spec = PanelSpec::new(crate::i18n::tr(panel.label()).to_string()).limits(panel_limits(*panel));
+        let spec = PanelSpec::new(crate::i18n::tr(panel.label()).to_string()).limits(panel_limits(*panel)).allow_native(false);
         // LightCraft's panels frame and pad their own content, as they did before the dock: the dock shows their
         // bodies edge to edge, without its panel padding (only a document's group does that; LightCraft has no OS
         // windows for the kind to change). A framework gap: no body-padding option of its own.
@@ -1624,10 +1630,9 @@ fn specs() -> Arc<Tracked<Specs>> {
     })
 }
 
-/// How LightCraft's dock behaves: a panel dropped at an empty window edge makes a dock, the photo
-/// takes no tabs, and floating panels stay in the app window (they had no OS windows before).
+/// The dock uses viewport coordinates for saved floating rectangles. Panel specs keep the windows inside the app.
 fn dock_config() -> DockConfig {
-    DockConfig::default().side_edge_zones(false).new_dock_zones(true).close_others_item(true).native_windows(false)
+    DockConfig::default().side_edge_zones(false).new_dock_zones(true).close_others_item(true)
 }
 
 /// The panel bodies, and the photo view's place: the photo is drawn after the dock, so tool and
@@ -1636,6 +1641,8 @@ struct Content<'a> {
     app: &'a mut crate::LightcraftApp,
     canvas: Option<egui::Ui>,
     dock_height: f32,
+    focus_panel: Option<Panel>,
+    focus_target: Option<FocusTarget>,
 }
 
 impl DockPanels<Panel> for Content<'_> {
@@ -1677,7 +1684,13 @@ impl DockPanels<Panel> for Content<'_> {
                 if let Some(scope) = panel.scope() {
                     crate::widgets::announce_region(ui, egui::accesskit::Role::Complementary, crate::i18n::tr(panel.label()));
                     crate::widgets::register(ui, format!("panel:{}", panel.id()), ui.max_rect());
-                    crate::panels::scopes::show_docked(app, ui, scope);
+                    if self.focus_panel == Some(*panel) && !ui.is_sizing_pass() {
+                        let ctx = ui.ctx().clone();
+                        let (_, stops) = focus::stops_in(&ctx, || crate::panels::scopes::show_docked(app, ui, scope));
+                        self.focus_target = stops.first.or(self.focus_target);
+                    } else {
+                        crate::panels::scopes::show_docked(app, ui, scope);
+                    }
                 }
             }
         }
@@ -1813,10 +1826,11 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
     crate::panels::map::tracks::poll(app, ui.ctx());
     // a panel its menu moved takes the keyboard focus (a screenshot's own draw leaves it for the window's)
     let focus = if app.drawing_offscreen { None } else { app.dock_focus.take() };
+    let focus_panel = focus.filter(|panel| fit.layout().floating.iter().any(|window| window.contains(panel)));
     let was_open = app.dock_flyout;
     let mut open = was_open.filter(|panel| fit.layout().opens_in_flyout(panel));
     let (output, canvas) = {
-        let mut content = Content { app: &mut *app, canvas: None, dock_height: ui.available_height() };
+        let mut content = Content { app: &mut *app, canvas: None, dock_height: ui.available_height(), focus_panel, focus_target: None };
         let mut area = if workspace.locked {
             DockArea::read_only(AREA, &shown, &*specs, &mut content, dock_config())
         } else {
@@ -1826,6 +1840,11 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
             area = area.focus(panel);
         }
         let output = area.flyout(Bind::bound(&mut open)).show(ui);
+        // A newly opened floating window applies its initial focus after drawing the body.
+        // Honor the scope's focus request after that so the keyboard lands inside the panel.
+        if let Some(target) = content.focus_target {
+            focus::request(ui.ctx(), target);
+        }
         (output, content.canvas.take())
     };
     if open != was_open {
@@ -1849,7 +1868,7 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
     ui.ctx().data_mut(|data| data.insert_temp(columns_key(), output.columns.clone()));
     if let Some(space) = &output.float_space {
         let rtl = craft::ui::runtime::env::Env::of(ui).direction.is_rtl();
-        ui.data_mut(|data| data.insert_temp(float_bounds_key(), (space.area, space.chrome, rtl)));
+        ui.data_mut(|data| data.insert_temp(float_bounds_key(), (space.area, space.chrome_of(Panel::ALL), rtl)));
     }
     register_column_widths(ui.ctx(), &output.columns);
     if let Some(mut canvas) = canvas {
@@ -2441,6 +2460,7 @@ mod tests {
             json!({"operation":"resizeStack","panel":"tools"}),
             json!({"operation":"nothing","panel":"tools"}),
             json!({"operation":"float","panel":"tools","rect":[0,0,0,100]}),
+            json!({"action":Action::float(Panel::Tools, rect4([0.0, 0.0, 100.0, 0.0]))}),
         ] {
             assert!(run(&mut workspace, &params).is_err(), "{params}");
             assert_eq!(workspace, before, "{params}");
@@ -2448,5 +2468,8 @@ mod tests {
         run(&mut workspace, &json!({"operation":"float","panel":"tools","rect":[20,30,300,400]})).unwrap();
         let window = workspace.layout().floating.iter().find(|window| window.contains(&Panel::Tools)).unwrap();
         assert_eq!(window.rect, rect4([20.0, 30.0, 300.0, 400.0]));
+        let before = workspace.clone();
+        assert!(run(&mut workspace, &json!({"operation":"moveFloating","panel":"tools","rect":[20,30,300,0]})).is_err());
+        assert_eq!(workspace, before);
     }
 }

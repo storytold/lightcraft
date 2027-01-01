@@ -1283,6 +1283,7 @@ fn date_headings_in_every_language() {
             let fold = date_group_label("2026-09-01/2026-09-18", false);
             assert!(fold.contains("18") && fold.contains("2026"), "{language:?}: {fold}");
             assert_eq!(display_time("2026-09-20T16:04:05"), format!("{day} 16:04:05"), "{language:?}");
+            assert_eq!(display_time("2026-09-20T16:04:05Z"), format!("{day} 16:04:05"), "{language:?}: a movie's UTC time shows without its zone");
         }
         for key in ["", "abcd", "2026-xx", "2026-13", "2026-09-xx", "２０２６-09", "2026-13-01/2026-13-18", "2026-09-0é/2026-09-1"] {
             assert!(!date_group_label(key, false).contains('{'), "{language:?}: {key:?}");

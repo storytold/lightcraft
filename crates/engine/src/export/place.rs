@@ -1,6 +1,9 @@
-use super::ExportOptions;
 use super::options::{Conflict, DestinationMode};
-use super::prepare::{Destination, Exported};
+use super::prepare::Destination;
+use super::{ExportOptions, Exported, Ran};
+use std::fs::{File, Metadata};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::Path;
 
 /// Write an exported or rendered file on disk: its folder is created if needed, and the file is
 /// replaced atomically ([`lightcraft_catalog::safe_file::write_atomic_nosync`]: a temp file
@@ -10,6 +13,86 @@ use super::prepare::{Destination, Exported};
 pub fn write_file(path: &str, bytes: &[u8]) -> Result<(), String> {
     write_with(path, bytes, false)
 }
+
+/// Copy an Original video atomically with bounded memory, checking location on the same open
+/// file when requested. There is no clip-size limit on this destination-backed path.
+pub fn copy_original(source: &str, destination: &str, remove_location: bool) -> Result<u64, String> {
+    let target = Path::new(destination);
+    let mut original = VideoOriginal::open(source, target, remove_location).map_err(|e| format!("{source}: {e}"))?;
+    if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    lightcraft_catalog::safe_file::write_atomic_nosync_with_check(target, &mut |out| original.copy_to(out), &mut |tmp| {
+        VideoOriginal::check_copy(tmp, destination, remove_location)
+    })
+    .map_err(|e| format!("{destination}: {e}"))
+}
+
+/// Publish an Original video and its sidecars as a create-new group, without buffering the clip.
+fn copy_original_new(source: &str, destination: &str, remove_location: bool, sidecars: &[String], export: &Exported) -> io::Result<u64> {
+    let target = Path::new(destination);
+    let mut original = VideoOriginal::open(source, target, remove_location).map_err(|e| io::Error::other(format!("{source}: {e}")))?;
+    let outputs = sidecar_outputs(sidecars, export);
+    lightcraft_catalog::safe_file::write_new_group_with_check(&outputs, target, &mut |out| original.copy_to(out), &mut |tmp| {
+        VideoOriginal::check_copy(tmp, destination, remove_location)
+    })
+}
+
+struct VideoOriginal {
+    file: File,
+    before: Metadata,
+}
+
+impl VideoOriginal {
+    fn open(source: &str, destination: &Path, remove_location: bool) -> io::Result<Self> {
+        let path = Path::new(source);
+        if lightcraft_catalog::safe_file::same_file(path, destination) {
+            return Err(io::Error::other("won't overwrite the original"));
+        }
+        let mut file = crate::read_file::open_regular(path)?;
+        let before = file.metadata()?;
+        if remove_location {
+            Self::verify_location(&mut file, before.len(), source)?;
+            file.seek(SeekFrom::Start(0))?;
+        }
+        Ok(Self { file, before })
+    }
+
+    fn copy_to(&mut self, out: &mut dyn Write) -> io::Result<()> {
+        let n = io::copy(&mut (&mut self.file).take(self.before.len()), out)?;
+        let after = self.file.metadata()?;
+        if n != self.before.len() || after.len() != self.before.len() || after.modified()? != self.before.modified()? {
+            return Err(io::Error::other("original changed during export; retry when the file is no longer being written"));
+        }
+        Ok(())
+    }
+
+    /// Check the bytes that will be published, even if the source changed during the copy.
+    fn check_copy(path: &Path, label: &str, remove_location: bool) -> io::Result<()> {
+        if remove_location {
+            let mut copied = File::open(path)?;
+            let len = copied.metadata()?.len();
+            Self::verify_location(&mut copied, len, label)?;
+        }
+        Ok(())
+    }
+
+    fn verify_location(file: &mut File, len: u64, label: &str) -> io::Result<()> {
+        let metadata = crate::files::read_video_metadata_from_with_fragments(file, len, label, true).map_err(io::Error::other)?;
+        lightcraft_meta::verify_video_location_absent(&metadata).map_err(io::Error::other)
+    }
+}
+
+/// Host copier for an unchanged Original: source path, destination path, location-removal policy.
+pub type OriginalCopier<'a> = dyn FnMut(&str, &str, bool) -> Result<u64, String> + 'a;
+
+/// Thread-safe host copier for background Original exports.
+pub type SharedOriginalCopier = std::sync::Arc<dyn Fn(&str, &str, bool) -> Result<u64, String> + Send + Sync>;
+
+/// Host preflight for an unchanged Original the copier will stream: source path and the
+/// location-removal policy. It only checks (the bytes stay unread), so a host whose download starts
+/// before the copy can refuse before writing anything.
+pub type OriginalCheck<'a> = dyn Fn(&str, bool) -> Result<(), String> + 'a;
 
 /// [`write_file`], synced to disk: for a written file that becomes a library photo (Edit a Copy)
 /// and so can't simply be exported again once the catalog points at it.
@@ -113,11 +196,13 @@ fn prepare_folder(path: &std::path::Path, exclusive: bool) -> std::io::Result<Op
 
 /// Publish the image last so it only appears once its sidecars are in place.
 fn publish_group(publish: PublishNew, main: &str, sidecars: &[String], export: &Exported) -> std::io::Result<()> {
-    use std::path::Path;
-    let path = Path::new(main);
-    let mut outputs: Vec<_> = sidecars.iter().zip(&export.sidecars).map(|(p, (_, bytes))| (Path::new(p), bytes.as_slice())).collect();
-    outputs.push((path, &export.bytes));
+    let mut outputs = sidecar_outputs(sidecars, export);
+    outputs.push((Path::new(main), &export.bytes));
     publish(&outputs)
+}
+
+fn sidecar_outputs<'a>(sidecars: &'a [String], export: &'a Exported) -> Vec<(&'a Path, &'a [u8])> {
+    sidecars.iter().zip(&export.sidecars).map(|(p, (_, bytes))| (Path::new(p), bytes.as_slice())).collect()
 }
 
 /// Native writers use the host's separators. Virtual disks also accept Windows paths on Unix.
@@ -148,6 +233,66 @@ fn exact_target_refusal(requested: &str, guard: &crate::originals::OriginalGuard
     guard.check(path)
 }
 
+/// How large a previous sidecar may be to keep a copy for restoring after a failed export.
+const MAX_SIDECAR_BACKUP: u64 = 16 * 1024 * 1024;
+
+/// Put the sidecars a failed export replaced back, or remove the ones it created. Returns the
+/// paths that could not be restored so the export's own error can name them.
+fn restore_sidecars(write: &mut dyn FnMut(&str, &[u8]) -> Result<(), String>, previous: &[(String, Option<Vec<u8>>)]) -> Vec<String> {
+    let mut unrestored = Vec::new();
+    for (path, bytes) in previous {
+        let restored = match bytes {
+            Some(bytes) => write(path, bytes).is_ok(),
+            // The sidecar did not exist before this export; remove what it created. A file that
+            // was never created is already in the desired state.
+            None => match std::fs::remove_file(path) {
+                Ok(()) => true,
+                Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+            },
+        };
+        if !restored {
+            unrestored.push(path.clone());
+        }
+    }
+    unrestored
+}
+
+/// A failed export's error, keeping its cause first and naming the sidecars it could not put back.
+fn restore_error(error: String, unrestored: Vec<String>) -> String {
+    if unrestored.is_empty() { error } else { format!("{error}; could not restore sidecar(s): {}", unrestored.join(", ")) }
+}
+
+/// Write the sidecars before the main file, which may be a streamed copy. Restore the
+/// earlier sidecars if any write fails. Native Unique and Skip instead use create-new publication.
+fn write_group(
+    write: &mut dyn FnMut(&str, &[u8]) -> Result<(), String>,
+    write_main: &mut dyn FnMut(&mut dyn FnMut(&str, &[u8]) -> Result<(), String>) -> Result<u64, String>,
+    sidecars: &[String],
+    export: &Exported,
+) -> Result<u64, String> {
+    let mut previous = Vec::with_capacity(sidecars.len());
+    for path in sidecars {
+        let saved = match std::fs::metadata(path) {
+            Ok(m) if m.is_file() => {
+                if m.len() > MAX_SIDECAR_BACKUP {
+                    return Err(format!("{path}: the existing sidecar is too large to back up before export"));
+                }
+                Some(std::fs::read(path).map_err(|e| format!("{path}: can't back up the existing sidecar: {e}"))?)
+            }
+            Ok(_) => return Err(format!("{path}: the existing sidecar is not a regular file")),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::Unsupported) => None,
+            Err(e) => return Err(format!("{path}: can't inspect the existing sidecar before export: {e}")),
+        };
+        previous.push((path.clone(), saved));
+    }
+    for (i, (path, (_, bytes))) in sidecars.iter().zip(&export.sidecars).enumerate() {
+        if let Err(err) = write(path, bytes) {
+            return Err(restore_error(err, restore_sidecars(write, &previous[..i])));
+        }
+    }
+    write_main(write).map_err(|err| restore_error(err, restore_sidecars(write, &previous)))
+}
+
 /// Where a batch's files go: each photo's path (destination folder, subfolder, conflict policy,
 /// sidecars, never an original) and its write, in batch order.
 pub(super) struct Placer<'a> {
@@ -165,6 +310,8 @@ pub(super) struct Placer<'a> {
     write: &'a mut dyn FnMut(&str, &[u8]) -> Result<(), String>,
     disk: Disk<'a>,
     stop_on_error: bool,
+    pub(super) copy: Option<&'a mut OriginalCopier<'a>>,
+    pub(super) check: Option<&'a OriginalCheck<'a>>,
 }
 
 /// `path` in one case and one Unicode form, so names that differ only in letter case
@@ -296,7 +443,11 @@ impl<'a> Placer<'a> {
         stop_on_error: bool,
     ) -> Placer<'a> {
         let (taken, taken_folded) = Default::default();
-        Placer { o, to, taken, taken_folded, out: Vec::new(), placed: 0, published: Vec::new(), write, disk, stop_on_error }
+        Placer { o, to, taken, taken_folded, out: Vec::new(), placed: 0, published: Vec::new(), write, disk, stop_on_error, copy: None, check: None }
+    }
+
+    pub(super) fn streaming(&self) -> bool {
+        self.copy.is_some() || self.disk.publish_new.is_some()
     }
 
     /// The folder photo `name` (its original in `source_dir`) is written to: the batch's folder or
@@ -330,12 +481,25 @@ impl<'a> Placer<'a> {
         source_dir: Option<&str>,
         subfolder: Option<&str>,
         guard: &crate::originals::OriginalGuard,
-        e: Result<Exported, String>,
+        e: Result<Ran, String>,
     ) -> Result<(), String> {
         use serde_json::json;
-        use std::path::Path;
         let position = self.placed;
         self.placed += 1;
+        // a photo the batch leaves out (a video in a rendered format) still reports on its entry
+        let mut original = None;
+        let e = match e {
+            Ok(Ran::Exported(e)) => Ok(e),
+            Ok(Ran::Original { exported, source, remove_location }) => {
+                original = Some((source, remove_location));
+                Ok(exported)
+            }
+            Ok(Ran::Skipped(why)) => {
+                self.out.push(json!({"photo": photo.0, "file": name, "warning": why}));
+                return Ok(());
+            }
+            Err(err) => Err(err),
+        };
         let exact = self.to.exact.as_deref();
         // (a photo that failed and has no folder says why it failed: one gone from the library has none either)
         let no_folder = exact.is_some() || (source_dir.is_none() && e.is_err());
@@ -378,38 +542,10 @@ impl<'a> Placer<'a> {
                 }
                 let busy =
                     files.iter().any(|p| (self.disk.exists)(p)) || (exact.is_some() && files.iter().any(|p| guard.check(Path::new(p)).is_err()));
-                if !busy || conflict == Conflict::Overwrite {
-                    let _lock = if self.disk.publish_new.is_some() {
-                        let exclusive = conflict == Conflict::Overwrite || !e.sidecars.is_empty();
-                        prepare_folder(Path::new(&file), exclusive).map_err(|err| format!("{file}: {err}"))?
-                    } else {
-                        None
-                    };
-                    // Recheck the whole group after probing and waiting for other writers.
-                    for f in &files {
-                        guard.check(Path::new(f))?;
-                    }
-                    if let Some(publish) = self.disk.publish_new.filter(|_| conflict != Conflict::Overwrite) {
-                        match publish_group(publish, &file, &files[1..], &e) {
-                            Ok(()) => return Ok(Some(files)),
-                            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-                            Err(err) => return Err(format!("{file}: {err}")),
-                        }
-                    } else {
-                        (self.write)(&file, &e.bytes)?;
-                        let sidecars = files[1..].iter().zip(&e.sidecars).try_for_each(|(p, (_, bytes))| (self.write)(p, bytes));
-                        if let Err(err) = sidecars {
-                            // The image is there: its names stay this photo's, so a later photo of the batch
-                            // doesn't replace it. It is not published: sidecars come only with an original
-                            // file, copied as it is, so the sidecar that failed held the look. No boundary.
-                            for f in &files {
-                                self.taken_folded.entry(fold_key(f)).or_default().push(f.clone());
-                            }
-                            self.taken.extend(files);
-                            return Err(err);
-                        }
-                        return Ok(Some(files));
-                    }
+                if (!busy || conflict == Conflict::Overwrite)
+                    && let Some(bytes) = self.publish(&files, &e, original.as_ref().map(|(path, private)| (path.as_str(), *private)), guard)?
+                {
+                    return Ok(Some((files, bytes)));
                 }
                 // A competing writer can take the name between the probe and publication.
                 if conflict == Conflict::Skip {
@@ -420,14 +556,14 @@ impl<'a> Placer<'a> {
         })();
         match written {
             Ok(None) => self.out.push(json!({"skipped": file})),
-            Ok(Some(files)) => {
+            Ok(Some((files, byte_count))) => {
                 let path = &file;
                 let sidecars = files[1..].to_vec();
                 for f in &files {
                     self.taken_folded.entry(fold_key(f)).or_default().push(f.clone());
                 }
                 self.taken.extend(files);
-                let mut entry = json!({"path": path, "width": e.width, "height": e.height, "bytes": e.bytes.len(), "sidecars": sidecars});
+                let mut entry = json!({"path": path, "width": e.width, "height": e.height, "bytes": byte_count, "sidecars": sidecars});
                 if let Some(why) = &e.gpu_fallback {
                     entry["gpuFallback"] = json!(why);
                 }
@@ -450,6 +586,54 @@ impl<'a> Placer<'a> {
             Err(err) => self.out.push(json!({"photo": photo.0, "file": file, "error": err})),
         }
         Ok(())
+    }
+
+    /// Publish the group, or return no byte count for a late collision under Unique or Skip.
+    fn publish(
+        &mut self,
+        files: &[String],
+        export: &Exported,
+        original: Option<(&str, bool)>,
+        guard: &crate::originals::OriginalGuard,
+    ) -> Result<Option<u64>, String> {
+        let (file, sidecars) = files.split_first().ok_or("export has no file to publish")?;
+        let conflict = self.o.conflict;
+        let native = self.disk.publish_new.is_some();
+        let _lock = if native {
+            let exclusive = conflict == Conflict::Overwrite || !sidecars.is_empty();
+            prepare_folder(Path::new(file), exclusive).map_err(|e| format!("{file}: {e}"))?
+        } else {
+            None
+        };
+        // Recheck the whole group after probing and waiting for other writers.
+        for path in files {
+            guard.check(Path::new(path))?;
+        }
+        if let (Some((source, private)), Some(check)) = (original, self.check) {
+            check(source, private)?;
+        }
+        if let Some(publish) = self.disk.publish_new.filter(|_| conflict != Conflict::Overwrite) {
+            let result = match original {
+                Some((source, private)) => copy_original_new(source, file, private, sidecars, export),
+                None => publish_group(publish, file, sidecars, export).map(|()| export.bytes.len() as u64),
+            };
+            return match result {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(None),
+                Err(e) => Err(format!("{file}: {e}")),
+            };
+        }
+
+        let copy = &mut self.copy;
+        let mut main = |write: &mut dyn FnMut(&str, &[u8]) -> Result<(), String>| match original {
+            Some((source, private)) => match copy.as_deref_mut() {
+                Some(copy) => copy(source, file, private),
+                None if native => copy_original(source, file, private),
+                None => Err("this destination cannot stream an Original video".into()),
+            },
+            None => write(file, &export.bytes).map(|()| export.bytes.len() as u64),
+        };
+        write_group(&mut *self.write, &mut main, sidecars, export).map(Some)
     }
 }
 

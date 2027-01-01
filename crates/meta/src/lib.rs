@@ -23,11 +23,15 @@ pub mod heif;
 mod iptc;
 pub mod mrw;
 mod psd;
+pub mod video;
 mod xmp;
 
 pub use craft_metadata::DateTime;
 pub use craft_metadata::cr3;
-pub use craft_metadata::{Embedded, jpeg_segments, png_chunks, webp_chunks};
+pub use craft_metadata::mpf::markers as jpeg_markers;
+pub use craft_metadata::{
+    Embedded, InventoryError, InventoryXmp, MetadataInventory, XmpKind, extended_xmp_reference, jpeg_segments, png_chunks, webp_chunks,
+};
 pub use craft_metadata::{Flash, Gps, RegionKind};
 pub use craft_metadata::{FujiRecipe, FujiRow, read_recipe_file, recipe_from_bytes, recipe_from_exif};
 pub use craft_metadata::{GpxError, Match, TrackPoint, Tracklog, parse_gpx};
@@ -65,14 +69,114 @@ pub fn embedded(bytes: &[u8]) -> Embedded {
     if heif::is_heif(bytes) {
         return heif::metadata(bytes);
     }
+    if let Some(xmp) = crate::video::extract_video_xmp(bytes) {
+        return Embedded { xmp: Some(xmp), ..Default::default() };
+    }
     craft_metadata::embedded(bytes)
+}
+
+/// Read every metadata block of an original file, or return why the inventory cannot be proven
+/// complete. `craft-metadata` supplies its container walkers; PSD/PSB and HEIF/AVIF use their
+/// shared format crates' complete readers.
+pub fn complete_inventory(bytes: &[u8]) -> Result<MetadataInventory, InventoryError> {
+    if bytes.starts_with(b"8BPS") {
+        return psd::inventory(bytes);
+    }
+    if heif::is_heif(bytes) {
+        return heif::inventory(bytes);
+    }
+    craft_metadata::inventory(bytes)
+}
+
+/// Inventory a TIFF supplied as an Exif block by a container reader.
+fn exif_inventory(tiff: &[u8]) -> Result<MetadataInventory, InventoryError> {
+    // The shared dispatcher checks for CR3 before TIFF, and their header checks can overlap.
+    if craft_tiff::Tiff::sniff(tiff).is_none() || craft_metadata::cr3::is_cr3(tiff) {
+        return Err(InventoryError::Unreadable("expected a TIFF header in Exif metadata".into()));
+    }
+    craft_metadata::inventory(tiff)
+}
+
+/// Any GPS tag counts, not only a complete coordinate pair: the projected [`Metadata`] keeps GPS
+/// only when latitude and longitude both read, yet a lone latitude is still a location. A GPS IFD
+/// pointer whose directory can't be read counts too, and so does any directory the reader couldn't
+/// read in full: an entry past its entry limit can be the GPS pointer.
+pub fn exif_has_location(tiff: &[u8]) -> bool {
+    use craft_tiff::{ParseOptions, Tiff, tags as t};
+    let Ok((parsed, complete)) = Tiff::parse_with_status(tiff, &ParseOptions::default()) else { return true };
+    if !complete {
+        return true;
+    }
+    let gps = parsed.all_ifds().into_iter().any(|ifd| match &ifd.gps {
+        Some(gps) => gps.entries.iter().any(|e| e.tag != t::GPS_VERSION_ID),
+        None => ifd.contains(t::GPS_IFD),
+    });
+    gps || try_read_exif(tiff).map_or(true, |m| has_location(&m))
+}
+
+/// Whether a complete metadata inventory carries GPS or place metadata in Exif, XMP, or IPTC.
+/// XMP parse errors and truncated property inventories are reported as errors instead of being
+/// read as location-free.
+pub fn inventory_has_location(inventory: &MetadataInventory) -> Result<bool, String> {
+    const MISSING_EXTENSION: &str = "the XMP announces Extended XMP that the file doesn't hold in full under the same GUID";
+    let extended: Vec<&str> = inventory
+        .xmp
+        .iter()
+        .filter_map(|entry| match &entry.kind {
+            XmpKind::Extended { guid } => Some(guid.as_str()),
+            _ => None,
+        })
+        .collect();
+    for entry in &inventory.xmp {
+        let what = match &entry.kind {
+            XmpKind::Extended { .. } => "Extended XMP",
+            _ => "embedded XMP",
+        };
+        let packet = xmp::parse_xmp_inventory(&entry.packet).map_err(|error| format!("malformed {what}: {error}"))?;
+        if packet.properties_truncated {
+            return Err(format!("the {what} property inventory exceeds the size limit"));
+        }
+        if matches!(&entry.kind, XmpKind::Standard) {
+            let reference = extended_xmp_reference(&packet).map_err(|error| format!("malformed {what}: {error}"))?;
+            if let Some(guid) = reference
+                && !extended.iter().any(|known| known.eq_ignore_ascii_case(&guid))
+            {
+                return Err(MISSING_EXTENSION.into());
+            }
+        }
+        if xmp::inventory_has_location(&packet) {
+            return Ok(true);
+        }
+    }
+    if inventory.exif.iter().any(|tiff| exif_has_location(tiff)) {
+        return Ok(true);
+    }
+    if let Some(embedded) = inventory.embedded.exif.as_deref()
+        && !inventory.exif.iter().any(|block| block.as_slice() == embedded)
+        && exif_has_location(embedded)
+    {
+        return Ok(true);
+    }
+    for iptc in &inventory.iptc {
+        if craft_metadata::iptc_has_location(iptc).map_err(|error| format!("malformed IPTC-IIM: {error}"))? {
+            return Ok(true);
+        }
+    }
+    if let Some(embedded) = inventory.embedded.iptc.as_deref()
+        && !inventory.iptc.iter().any(|block| block.as_slice() == embedded)
+        && craft_metadata::iptc_has_location(embedded).map_err(|error| format!("malformed IPTC-IIM: {error}"))?
+    {
+        return Ok(true);
+    }
+    Ok(false)
 }
 pub use exif::{from_tiff, read_exif, strip_exif_header, try_read_exif, try_read_exif_with, write_exif};
 pub use focus::FocusPoint;
 pub use fujifilm::fujifilm_dynamic_range;
 pub use iptc::parse_iptc;
 pub use lightcraft_geom::{Orientation, Rect};
-pub use xmp::{CRS_NS, LC_KEEP_NS, LC_NS, RegionFrame, XmpData, XmpError, XmpValue, parse_xmp, write_xmp, write_xmp_lc};
+pub use video::{VideoMeta, probe_video, verify_video_location_absent};
+pub use xmp::{CRS_NS, LC_KEEP_NS, LC_NS, RegionFrame, XmpData, XmpError, XmpValue, parse_xmp, parse_xmp_inventory, write_xmp, write_xmp_lc};
 
 /// Which properties [`merge_xmp`] takes from the fresh packet.
 #[derive(Clone, Copy, Debug, Default)]

@@ -1,6 +1,7 @@
 //! HEIF, HEIC and AVIF metadata through the shared decoder-independent item reader.
 use crate::Embedded;
 pub use craft_heif::items::is_heif;
+use craft_metadata::{InventoryError, InventoryXmp, MetadataInventory, XmpKind};
 
 /// EXIF and XMP of the primary image, or empty metadata when no readable items exist.
 pub fn metadata(bytes: &[u8]) -> Embedded {
@@ -8,57 +9,57 @@ pub fn metadata(bytes: &[u8]) -> Embedded {
     Embedded { exif, xmp, ..Default::default() }
 }
 
-/// Whether any HEIF metadata item contains location; uncertain items count as location.
-pub(crate) fn embeds_location(bytes: &[u8]) -> Option<bool> {
+/// Every metadata item of a HEIF/AVIF file, or why the item inventory cannot be proven complete.
+pub(crate) fn inventory(bytes: &[u8]) -> Result<MetadataInventory, InventoryError> {
     use craft_heif::items::{Kind, exif_tiff, scan};
-    let scan = scan(bytes).ok()?;
+    let scan = scan(bytes).map_err(|error| InventoryError::Incomplete(format!("malformed HEIF item catalog: {error}")))?;
     if !scan.complete() {
-        return Some(true);
+        return Err(InventoryError::Incomplete("HEIF item catalog is incomplete".into()));
     }
+    let mut out = MetadataInventory::default();
     for item in scan {
-        let bytes = match item.data {
-            Ok(bytes) => bytes,
-            Err(_) => return Some(true),
-        };
-        let located = match item.kind {
-            Kind::Exif => match exif_tiff(&bytes) {
-                Some(tiff) => exif_has_location(tiff),
-                None => !bytes.is_empty(),
-            },
-            Kind::Xmp => xmp_has_location(&String::from_utf8_lossy(&bytes)),
-            _ => true,
-        };
-        if located {
-            return Some(true);
+        let data = item.data.map_err(|error| InventoryError::Incomplete(format!("HEIF metadata item is unreadable: {error:?}")))?;
+        match item.kind {
+            Kind::Exif => {
+                let tiff = exif_tiff(&data).ok_or_else(|| InventoryError::Unreadable("malformed HEIF EXIF item".into()))?;
+                let tagged = crate::exif_inventory(tiff)?;
+                out.embedded.exif = out.embedded.exif.or(tagged.embedded.exif);
+                out.embedded.iptc = out.embedded.iptc.or(tagged.embedded.iptc);
+                out.exif.extend(tagged.exif);
+                out.xmp.extend(tagged.xmp);
+                out.iptc.extend(tagged.iptc);
+            }
+            Kind::Xmp => {
+                let end = data.iter().rposition(|&byte| byte != 0).map_or(0, |last| last + 1);
+                let raw = data.get(..end).unwrap_or_default();
+                let packet = std::str::from_utf8(raw).map_err(|_| InventoryError::Unreadable("invalid HEIF XMP text".into()))?.to_string();
+                if out.embedded.xmp.is_none() {
+                    out.embedded.xmp = Some(packet.clone());
+                }
+                out.xmp.push(InventoryXmp { packet, kind: XmpKind::Standard });
+            }
+            Kind::EncodedXmp => return Err(InventoryError::Unreadable("HEIF XMP item is content-encoded and cannot be read".into())),
+            _ => return Err(InventoryError::Unreadable("unknown HEIF metadata item kind".into())),
         }
     }
-    Some(false)
-}
-
-/// Any GPS tag counts, not only a complete coordinate pair: the projected [`crate::Metadata`] keeps
-/// GPS only when latitude and longitude both read, yet a lone latitude is still a location. A GPS
-/// IFD pointer whose directory can't be read counts too, and so does any directory the reader
-/// couldn't read in full: an entry past its entry limit can be the GPS pointer.
-fn exif_has_location(tiff: &[u8]) -> bool {
-    use craft_tiff::{ParseOptions, Tiff, tags as t};
-    let Ok((parsed, complete)) = Tiff::parse_with_status(tiff, &ParseOptions::default()) else { return true };
-    if !complete {
-        return true;
+    // The standalone XMP item takes precedence in the projection.
+    if out.embedded.xmp.is_none() {
+        out.embedded.xmp = out.xmp.first().map(|entry| entry.packet.clone());
     }
-    let gps = parsed.all_ifds().into_iter().any(|ifd| match &ifd.gps {
-        Some(gps) => gps.entries.iter().any(|e| e.tag != t::GPS_VERSION_ID),
-        None => ifd.contains(t::GPS_IFD),
-    });
-    gps || crate::try_read_exif(tiff).map_or(true, |m| crate::has_location(&m))
+    Ok(out)
 }
 
-/// The packet's whole location inventory (IPTC `LocationShown` / `LocationCreated`, GPS
-/// properties), not only the fields projected into [`crate::Metadata`]. A packet whose property
-/// list was cut short can't prove it has none.
-fn xmp_has_location(packet: &str) -> bool {
-    let Ok(xmp) = crate::xmp::parse_xmp_with(packet, &[]) else { return true };
-    xmp.properties_truncated || xmp.has_location_metadata() || crate::parse_xmp(packet).map_or(true, |x| crate::has_location(&x.metadata))
+/// Whether any HEIF metadata item contains location; uncertain items count as location.
+pub(crate) fn embeds_location(bytes: &[u8]) -> Option<bool> {
+    if !is_heif(bytes) {
+        return None;
+    }
+    Some(match inventory(bytes) {
+        Ok(inventory) => crate::inventory_has_location(&inventory).unwrap_or(true),
+        Err(_) => true,
+    })
 }
+
 #[cfg(test)]
 #[allow(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
 mod upstream_tests {
@@ -565,13 +566,16 @@ mod location_tests {
             .item(3, b"Exif", exif_item(&[], &tiff), Store::File, 1)
             .cdsc(3, &[2])
             .build();
+        assert!(crate::complete_inventory(&f).is_err());
         assert!(crate::embeds_location(&f));
     }
 
     /// An IPTC `LocationShown` place is a location even though it isn't projected into
     /// `Metadata`'s city or country (#4315 review).
     #[test]
-    fn an_iptc_location_shown_in_a_thumbnail_is_seen() {
+    fn location_in_thumbnail_xmp_or_tiff_tags_is_seen() {
+        use craft_tiff::{IfdBuilder, TiffWriter, Value, tags};
+
         let packet = |inner: &str| {
             format!(
                 r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:Iptc4xmpExt="http://iptc.org/std/Iptc4xmpExt/2008-02-29/" xmlns:dc="http://purl.org/dc/elements/1.1/">{inner}</rdf:Description></rdf:RDF></x:xmpmeta>"#
@@ -581,13 +585,35 @@ mod location_tests {
             r#"<Iptc4xmpExt:LocationShown><rdf:Bag><rdf:li rdf:parseType="Resource"><Iptc4xmpExt:City>Paris</Iptc4xmpExt:City></rdf:li></rdf:Bag></Iptc4xmpExt:LocationShown>"#,
         );
         let plain = packet(r#"<dc:format>image/heic</dc:format>"#);
-        for (xmp, located) in [(shown, true), (plain, false)] {
-            assert!(crate::parse_xmp(&xmp).is_ok_and(|x| !crate::has_location(&x.metadata)), "not projected into Metadata");
+        for (xmp, located) in [(&shown, true), (&plain, false)] {
+            assert!(crate::parse_xmp(xmp).is_ok_and(|x| !crate::has_location(&x.metadata)), "not projected into Metadata");
             let f = Heif::new()
                 .item(2, b"hvc1", b"thumbnail".to_vec(), Store::File, 1)
-                .xmp(3, ("application/rdf+xml", ""), xmp.into_bytes())
+                .xmp(3, ("application/rdf+xml", ""), xmp.as_bytes().to_vec())
                 .cdsc(3, &[2])
                 .build();
+            assert_eq!(crate::embeds_location(&f), located);
+        }
+
+        for (xmp, dataset, located) in [(&shown, 5, true), (&plain, 90, true), (&plain, 5, false)] {
+            let iim = [0x1c, 2, dataset, 0, 4, b'R', b'o', b'm', b'e'];
+            let mut ifd = IfdBuilder::new();
+            ifd.set(tags::XMP, Value::Byte(xmp.as_bytes().to_vec()));
+            ifd.set(tags::IPTC_NAA, Value::Undefined(iim.to_vec()));
+            let tiff = TiffWriter::default().write(&[ifd]).unwrap();
+            let f = Heif::new()
+                .item(2, b"hvc1", b"thumbnail".to_vec(), Store::File, 1)
+                .item(3, b"Exif", exif_item(&[], &tiff), Store::File, 1)
+                .cdsc(3, &[2])
+                .build();
+
+            let inventory = crate::complete_inventory(&f).unwrap();
+            assert_eq!(inventory.exif, [tiff]);
+            assert_eq!(inventory.embedded.xmp.as_deref(), Some(xmp.as_str()));
+            let packets: Vec<_> = inventory.xmp.iter().map(|entry| entry.packet.as_str()).collect();
+            assert_eq!(packets, [xmp.as_str()]);
+            assert_eq!(inventory.iptc, [iim.to_vec()]);
+            assert_eq!(crate::inventory_has_location(&inventory).unwrap(), located);
             assert_eq!(crate::embeds_location(&f), located);
         }
     }

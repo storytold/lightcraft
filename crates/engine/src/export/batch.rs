@@ -1,16 +1,18 @@
 use super::ExportOptions;
 use super::place::{Disk, Placer};
-use super::prepare::{Destination, Exported, PreparedExport};
+use super::prepare::{Destination, PreparedExport};
+use super::{OriginalCheck, OriginalCopier, Ran};
 use crate::memory::{WorkGate, export_gate};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Run prepared exports in order. Unique and Skip use [`Disk::publish_new`] when supplied.
-/// Overwrite and disks without that operation use `write`. The disk also reports whether a
+/// Native Original videos stream to their destination. Other exports using Overwrite, or a disk
+/// without that operation, use the supplied writer. The disk also reports whether a
 /// path is taken and whether two paths are one file. The conflict
 /// policy applies to a file and its sidecars as one: with Unique both get the same free name, with
 /// Skip the photo is skipped when either is taken. Two photos of the batch with the same name both
 /// get written, the later one numbered, whatever the policy: Overwrite and Skip are for files that
-/// were already there. That holds too when a sidecar of the first fails after its image was written. So are two names that differ only in letter case or Unicode form where
+/// were already there. This includes names that differ only in case or Unicode form where
 /// `disk` says they are one file (`Sunset.jpg` and `sunset.jpg` on a disk that doesn't tell case
 /// apart, a composed and a decomposed `Café.jpg` on APFS). A
 /// path that is a catalogued original (or its sidecar) is refused whatever the policy.
@@ -53,10 +55,37 @@ pub fn run_batch_with_history(
     stop_on_error: bool,
     progress: &mut dyn FnMut(usize, &str) -> bool,
 ) -> PublishedBatch {
+    run_batch_with_host(items, o, to, write, disk, stop_on_error, progress, HostOriginals::default())
+}
+
+/// How a host publishes Original videos ([`run_batch_with_host`]). Without either, the native file system's copy is used.
+#[derive(Default)]
+pub struct HostOriginals<'a> {
+    /// Copies an Original video without buffering its bytes.
+    pub copy: Option<&'a mut OriginalCopier<'a>>,
+    /// Run before an Original's sidecars are written: the browser uses it to refuse a clip that is not loaded (or has a
+    /// location) before it starts a download.
+    pub check: Option<&'a OriginalCheck<'a>>,
+}
+
+/// [`run_batch_with_history`] with the host's own way of copying Original videos.
+#[allow(clippy::too_many_arguments)]
+pub fn run_batch_with_host<'a>(
+    items: Vec<PreparedExport>,
+    o: &'a ExportOptions,
+    to: &'a Destination,
+    write: &'a mut dyn FnMut(&str, &[u8]) -> Result<(), String>,
+    disk: Disk<'a>,
+    stop_on_error: bool,
+    progress: &mut dyn FnMut(usize, &str) -> bool,
+    originals: HostOriginals<'a>,
+) -> PublishedBatch {
     // by position, not photo: a batch may name a photo twice, each time as another look
     let mut looks: Vec<_> = items.iter().map(|item| item.history.clone()).collect();
     let lanes = export_parallelism(items.len());
     let mut placer = Placer::new(o, to, write, disk, stop_on_error);
+    placer.copy = originals.copy;
+    placer.check = originals.check;
     let files = run_batch_with(items, &mut placer, progress, lanes);
     let history = placer.published.into_iter().filter_map(|at| looks.get_mut(at)?.take()).collect();
     PublishedBatch { files, history }
@@ -122,7 +151,7 @@ fn run_scheduled(
             }
             let (photo, name, guard, source_dir, subfolder) =
                 (item.photo, item.file_name.clone(), item.guard.clone(), item.source_dir.clone(), item.subfolder.clone());
-            placer.place(photo, name, source_dir.as_deref(), Some(&subfolder), &guard, run_gated(item, None))?;
+            placer.place(photo, name, source_dir.as_deref(), Some(&subfolder), &guard, run_gated(item, placer.streaming(), None))?;
         }
         return Ok(std::mem::take(&mut placer.out));
     }
@@ -132,6 +161,7 @@ fn run_scheduled(
     let queue = Queue {
         lane: std::sync::Mutex::new(Lane { items: items.into_iter().map(Some).collect(), next: 0, placed: 0, stop: false, done: Default::default() }),
         cv: std::sync::Condvar::new(),
+        streaming: placer.streaming(),
         ahead,
         stages: staged.then(|| Stages::new(lanes)),
     };
@@ -180,14 +210,15 @@ impl Drop for StopOnDrop<'_> {
 
 /// Run one photo's export holding its working memory from [`crate::memory::export_gate`]; a panic
 /// becomes that photo's error, not the batch's end.
-fn run_gated(item: PreparedExport, stages: Option<&Stages>) -> Result<Exported, String> {
+fn run_gated(item: PreparedExport, streaming: bool, stages: Option<&Stages>) -> Result<Ran, String> {
     let what = format!("exporting {}", item.file_name);
     crate::guard::catch(&what, || {
-        if let Some(stages) = stages {
-            stages.run(export_gate(), item.weight, |before_develop| item.render_for_batch(before_develop))
+        // (a video left out renders nothing, and is a warning there, not an error)
+        if let Some(stages) = stages.filter(|_| !item.is_skipped()) {
+            stages.run(export_gate(), item.weight, |before_develop| item.render_for_batch(before_develop)).map(Ran::Exported)
         } else {
             let _memory = export_gate().acquire(item.weight);
-            item.run()
+            item.run_with_copy(streaming)
         }
     })?
 }
@@ -255,6 +286,7 @@ impl Stages {
 struct Queue {
     lane: std::sync::Mutex<Lane>,
     cv: std::sync::Condvar,
+    streaming: bool,
     ahead: usize,
     stages: Option<Stages>,
 }
@@ -266,7 +298,7 @@ struct Lane {
     /// Photos handed to the placer so far.
     placed: usize,
     stop: bool,
-    done: std::collections::HashMap<usize, Result<Exported, String>>,
+    done: std::collections::HashMap<usize, Result<Ran, String>>,
 }
 
 impl Lane {
@@ -283,11 +315,13 @@ impl Queue {
         self.lane.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Waits until a lane frees a slot or the batch stops.
     fn wait<'a>(&self, g: std::sync::MutexGuard<'a, Lane>) -> std::sync::MutexGuard<'a, Lane> {
         self.cv.wait(g).unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn finish(&self, i: usize, r: Result<Exported, String>) {
+    /// Record photo `i`'s result and wake the placer waiting on it.
+    fn finish(&self, i: usize, r: Result<Ran, String>) {
         self.lock().done.insert(i, r);
         self.cv.notify_all();
     }
@@ -309,12 +343,12 @@ impl Queue {
                 l = self.wait(l);
             };
             drop(l);
-            self.finish(i, run_gated(item, self.stages.as_ref()));
+            self.finish(i, run_gated(item, self.streaming, self.stages.as_ref()));
         }
     }
 
     /// Photo `i`'s result, waiting for it; run here when no lane has started it yet.
-    fn result(&self, i: usize) -> Result<Exported, String> {
+    fn result(&self, i: usize) -> Result<Ran, String> {
         let mut l = self.lock();
         loop {
             if l.stop {
@@ -331,7 +365,7 @@ impl Queue {
                     return Err("export: photo missing from the batch".into());
                 };
                 drop(l);
-                self.finish(i, run_gated(item, self.stages.as_ref()));
+                self.finish(i, run_gated(item, self.streaming, self.stages.as_ref()));
                 l = self.lock();
                 continue;
             }
@@ -595,6 +629,30 @@ mod tests {
         });
         assert!(result.unwrap_err().contains("encoding panicked"));
         assert_eq!((stages.render.usage().0, stages.encode.usage().0, memory.usage().0), (0, 0, 0));
+    }
+
+    /// A video among 16-bit renders is left out with its warning there too, not reported as a failed photo that stops
+    /// the batch.
+    #[test]
+    fn a_video_in_a_staged_batch_is_a_warning() {
+        let mut session = crate::Session::with_demo();
+        let photo = session.active().unwrap();
+        let clip = PhotoId(6_332);
+        let mut video = Photo::new(clip, Source::File { path: "no/such/dir/clip.mp4".into() }, "clip.mp4", "MP4", 1920, 1080, "2026-10-09T00:00:00");
+        video.kind = lightcraft_catalog::MediaKind::Video;
+        session.catalog.apply(Op::AddPhoto { photo: Box::new(video) }).unwrap();
+        let o = ExportOptions::from_json(&json!({"format": "png", "bitDepth": 16, "width": 40, "naming": "{seq}"}));
+        let to = Destination { dir: "out".into(), exact: None };
+        let items = prepare_batch(&mut session, &[clip, photo], &o).unwrap();
+        let mut written = 0;
+        let mut write = |_: &str, _: &[u8]| {
+            written += 1;
+            Ok(())
+        };
+        let mut placer = Placer::new(&o, &to, &mut write, Disk::with_exists(&|_| false), true);
+        let files = run_scheduled(items, &mut placer, &mut |_, _| true, 1, true).unwrap();
+        assert!(files[0]["warning"].is_string() && files[0]["error"].is_null(), "{files:?}");
+        assert_eq!(written, 1);
     }
 
     #[test]

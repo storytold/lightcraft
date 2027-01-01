@@ -196,6 +196,7 @@ fn raw_dng_is_disabled_for_a_preview_only_raw() {
         content_hash: photo.content_hash.clone(),
         preview_checked: lightcraft_catalog::preview_stamp_for(&photo.format, &preview_only),
         preview_only,
+        duration: None,
     };
     catalog.apply(op).unwrap();
     choose(&mut h, "dropdown", "exportFormat", "dng");

@@ -409,6 +409,7 @@ fn a_described_mask_past_the_limit_is_told_apart_from_a_finished_paste() {
         content_hash: None,
         preview_only: None,
         preview_checked: String::new(),
+        duration: None,
     };
     s.catalog.apply(size).unwrap();
     let mut full = settings();

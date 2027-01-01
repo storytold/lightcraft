@@ -2,6 +2,49 @@
 
 ## Unreleased
 
+### Videos join the library
+- MP4, MOV and M4V clips are found by folder import and catalogued like photos: LightCraft reads the container's
+  duration, display size (including a phone's rotation), capture date, camera and GPS from the movie header and
+  QuickTime metadata, and the grid's Videos filter lists them with their length and container. The loupe and culling views
+  show a card for the clip, and Info lists its Duration.
+- A clip cannot be played, trimmed or edited yet, and it has no still to render: a JPEG, print, contact sheet or
+  rendered slideshow reports the clip as skipped. Original format copies the clip unchanged.
+
+### Video exports respect memory and location privacy
+- Original video exports stream to disk without loading the clip into memory or imposing a
+  clip-size limit. Remove location info accepts verified location-free clips, but refuses clips
+  with embedded GPS, recognized place names, or unverifiable metadata. The video bytes stay unchanged.
+- The browser stores and downloads videos as Blobs, hashes them in chunks and reads only bounded
+  metadata into WASM. Imports run one at a time and appear in the activity stack. Whole-buffer
+  originals and byte-returning APIs are independent of the cache budget: `app.memoryBudget`
+  controls cache retention and scheduling, not file admission. Platform buffer capacity, known
+  physical RAM and allocation failures are checked explicitly instead of imposing a cache-based
+  file-size restriction. The browser cache takes ownership without another full-buffer copy.
+  Image originals also use Blob storage, avoiding IndexedDB's serialized-buffer size ceiling.
+- Native video probing follows the container's contents, not its extension, so a clip named
+  `.jpg` or `.dng` also uses bounded metadata reads. The CLI reports a rendered video as an
+  explicit error without claiming that it wrote an output; Original copies still work.
+- The Videos filter, `kind:video` search and smart album rules also find legacy video records.
+  Direct rendering of a clip reports that it has no frame, rather than saying the photo is missing.
+
+### A clip's Develop panel says why it cannot be edited
+- Selecting a video leaves Edit, Crop, Remove, Masking, Red Eye and Profiles with a short note instead of live
+  sliders: a clip has no frame to develop yet, so a change would be recorded and never shown. The develop commands
+  (`develop.set`, `develop.reset`, presets, paste and sync, Quick Develop) refuse a clip with the same reason, and a
+  clip is no longer marked edited by them.
+- The catalog format is now version 44 (a clip's duration is refreshed when its file is replaced). Older versions refuse a
+  library this version has opened, as with every format change.
+
+### Remove Location checks all of an Original's embedded metadata
+- An Original copy with “Remove Location Info” on is now also refused when its embedded XMP names a place the
+  catalog doesn't show: an IPTC Extension Location Shown or Location Created (a city, coordinates…), IPTC-IIM
+  City/Sub-location/Province/Country, or GPS in any packet, compressed PNG XMP and all JPEG XMP
+  packets/Extended XMP included. PSD EXIF data 2 (resource 1059) is checked too. Photoshop files (PSD/PSB), WebP,
+  TIFF/TIFF raws, Fujifilm RAF, Canon CR3, JPEG XL containers and HEIF/AVIF get the same complete-inventory check.
+  Truncated or malformed metadata, unknown formats and an XMP packet too large to read in full are refused too,
+  because they can't be shown to be free of location. So is a JPEG XL converted losslessly from a JPEG, which keeps
+  some of the JPEG's metadata compressed. Empty place fields still export.
+
 ### Color Mixer for masks
 
 - Open Color Mixer in a mask to adjust Hue, Saturation and Luminance across eight color bands inside the selection.
@@ -2825,6 +2868,7 @@ The bottom bar shows which photo of the grid and filmstrip is active, such as 61
   closed list and tooltips are not looked through. Scripts: `field:settingsFilter`, `settingsFound:<tab>:<section>`
   for each section found, and `heading:<its English name>` for where a section starts, whatever the interface
   language.
+
 ### AI Denoise follows the photo's real noise
 - The built-in denoiser used to read a photo's fine texture as noise, so it always believed a photo was at least as noisy as
   about ISO 12800 and over-smoothed quiet photos while under-cleaning noisy ones. It now measures each colour channel

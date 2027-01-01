@@ -5935,6 +5935,7 @@ fn a_mask_the_photo_cannot_use_is_marked_in_the_list_and_said_when_added() {
             content_hash: None,
             preview_only: None,
             preview_checked: String::new(),
+            duration: None,
         })
         .unwrap();
     let max = app.session.max_masks(photo).unwrap();

@@ -1115,8 +1115,9 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: 
         let base = if selected { t.cell_selected } else { t.cell };
         p.rect_filled(r, 0.0, crate::theme::label_background(base, photo.label, selected));
     }
-    let flags = ThumbFlags { state, onscreen, ppp, aspect: photo_aspect(Some(&*photo)) };
-    let (photo_rect, failure) = paint_cell_thumbnail(app, p, &t, id, cell_image_rect(r, square, app.ui.show_filenames), flags);
+    let img_rect = cell_image_rect(r, square, app.ui.show_filenames);
+    let flags = ThumbFlags { state, onscreen, ppp, aspect: photo_aspect(Some(&photo)), square };
+    let (photo_rect, failure) = paint_cell_thumbnail(app, p, &t, id, img_rect, flags);
     let mut spoken = photo_spoken(&app.session.catalog, &photo);
     if thumb_loading(app, id) {
         spoken.push_str(&format!(", {}", crate::i18n::tr("Thumbnail loading")));
@@ -1137,6 +1138,9 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: 
     let p = ui.painter();
     // labels and badges
     paint_cell_caption(app, p, &t, &photo, r, square);
+    // a clip's container and running time, under the shared overlay so a rejected clip dims like
+    // any other photo
+    paint_video_badges(app, p, &t, &photo, img_rect, photo_rect, square);
     // Stars on hover: the decision marks (flag, colour label) always show; the stars and the edited
     // mark only while the photo is hovered or selected, so a mostly rated library stays clean.
     let engaged = hovered || selected;
@@ -1175,6 +1179,16 @@ pub(crate) fn deleted_note(photo: &lightcraft_catalog::Photo) -> Option<String> 
 /// then rating / flag / label, and for a photo in Recently Deleted when it was moved there.
 pub(crate) fn photo_spoken(catalog: &lightcraft_catalog::Catalog, photo: &lightcraft_catalog::Photo) -> String {
     let mut spoken = photo.file_name.clone();
+    if photo.is_video() {
+        spoken.push_str(&format!(", {}", crate::i18n::tr("Video")));
+        if let Some(d) = photo.duration {
+            let text = crate::widgets::format_duration(d);
+            if !text.is_empty() {
+                spoken.push(' ');
+                spoken.push_str(&text);
+            }
+        }
+    }
     if photo.rating > 0 {
         spoken.push_str(&crate::thumb::spoken_rating(photo.rating));
     }
@@ -1205,7 +1219,7 @@ pub(super) fn paint_cell_thumbnail(
     img_rect: Rect,
     flags: ThumbFlags,
 ) -> (Rect, Option<String>) {
-    let ThumbFlags { state, onscreen, ppp, aspect } = flags;
+    let ThumbFlags { state, onscreen, ppp, aspect, square } = flags;
     request_cell_thumb(app, id, img_rect, ppp, onscreen);
     let (photo_rect, failure) = if let Some(tex) = app.renderer.thumb(id) {
         let [tw, th] = tex.size;
@@ -1214,6 +1228,11 @@ pub(super) fn paint_cell_thumbnail(
         p.image(tex.id(), fit, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
         selection_ring(p, t, fit, state);
         (fit, None)
+    } else if app.session.catalog.photo(id).is_some_and(|p| p.is_video()) {
+        let ph = if square { img_rect.shrink(20.0) } else { img_rect };
+        paint_video_placeholder(p, t, ph);
+        selection_ring(p, t, ph, state);
+        (ph, None)
     } else {
         let ph = crate::thumb::placeholder_rect(img_rect, aspect);
         crate::thumb::paint_placeholder(p, ph, t);
@@ -1226,6 +1245,13 @@ pub(super) fn paint_cell_thumbnail(
         (ph, failure)
     };
     (photo_rect, failure)
+}
+
+/// A catalogued clip has no decoded thumbnail yet.
+pub(super) fn paint_video_placeholder(p: &egui::Painter, t: &Tokens, rect: Rect) {
+    p.rect_filled(rect, 0.0, t.skeleton);
+    let side = rect.width().min(rect.height()).clamp(0.0, 34.0);
+    paint(p, Rect::from_center_size(rect.center(), vec2(side, side)), Icon::Video, t.icon);
 }
 
 /// Whether a thumbnail of `id` can still arrive, so its placeholder says so with the loading cue: no
@@ -1289,8 +1315,40 @@ fn paint_cell_caption(app: &LightcraftApp, p: &egui::Painter, t: &Tokens, photo:
         let br = Rect::from_min_size(pos2(r.right() - g.size().x - 14.0, r.top() + 5.0), g.size() + vec2(8.0, 3.0));
         p.rect_filled(br, 2.0, t.inset);
         p.galley(br.min + vec2(4.0, 1.5), g, t.text_label);
+        if photo.is_video() {
+            // the same automation id the justified grid's video badge carries
+            crate::widgets::register_geometry(p.ctx(), format!("badge:videoFormat:{}", photo.id.0), br);
+        }
     }
 }
+
+/// A clip's container (where the square grid's filename line doesn't carry it already) and its
+/// running time, which is what tells one clip from another at a glance.
+fn paint_video_badges(
+    app: &LightcraftApp,
+    p: &egui::Painter,
+    t: &Tokens,
+    photo: &lightcraft_catalog::Photo,
+    img_rect: Rect,
+    photo_rect: Rect,
+    square: bool,
+) {
+    if !photo.is_video() {
+        return;
+    }
+    // the running time first: in a short cell it is the pill that stays. It hangs above the
+    // photo's own badge bar (the placeholder's in the square grid), never the cell's margin.
+    let duration = photo.duration.and_then(|d| video_duration_badge(p, t, photo.id, d, img_rect, photo_rect));
+    if !(square && app.ui.show_filenames) && !photo.format.is_empty() {
+        // a virtual copy's tag holds the top right corner: the container sits just below it
+        let below = if photo.copy_name.is_some() { COPY_TAG_HEIGHT + 4.0 } else { 0.0 };
+        video_format_badge(p, t, photo.id, &photo.format, img_rect, below, duration);
+    }
+}
+
+/// The height of the overlay's copy tag below its inset from the top: a clip's container badge
+/// sits below it.
+const COPY_TAG_HEIGHT: f32 = 20.0;
 
 fn cell_interaction(
     app: &mut LightcraftApp,
@@ -1352,6 +1410,7 @@ pub(super) struct ThumbFlags {
     pub onscreen: bool,
     pub ppp: f32,
     pub aspect: f32,
+    pub square: bool,
 }
 
 /// How `cell` is drawn: the layout, whether it is on screen, the pixel scale, and the photo's stack position.
@@ -1360,6 +1419,49 @@ struct CellView {
     onscreen: bool,
     ppp: f32,
     stack: Option<(lightcraft_catalog::StackId, usize)>,
+}
+
+/// A clip's container (`MP4`, `MOV`) in a dark pill at the thumbnail's top right, `below` points
+/// lower when something else holds the corner.
+fn video_format_badge(p: &egui::Painter, t: &Tokens, id: PhotoId, format: &str, img_rect: Rect, below: f32, clear_of: Option<Rect>) {
+    let g = p.layout_no_wrap(format.to_uppercase(), t.semibold(9.0), Color32::WHITE);
+    let br = Rect::from_min_size(pos2(img_rect.right() - g.size().x - 14.0, img_rect.top() + 6.0 + below), g.size() + vec2(8.0, 3.0));
+    // A pill that doesn't fit the cell would spill over its neighbours: skip it instead.
+    // nor cover the running-time pill (short square cells bring the two together)
+    if br.left() < img_rect.left() + 4.0 || br.bottom() > img_rect.bottom() - 4.0 || clear_of.is_some_and(|r| r.expand(2.0).intersects(br)) {
+        return;
+    }
+    p.rect_filled(br, 3.0, Color32::from_black_alpha(170));
+    p.galley(br.min + vec2(4.0, 1.5), g, Color32::WHITE);
+    crate::widgets::register_geometry(p.ctx(), format!("badge:videoFormat:{}", id.0), br);
+}
+
+/// A clip's running time (video icon + `MM:SS`) in a dark pill at the thumbnail's lower edge,
+/// above the rating bar so neither hides the other. Its rect, when drawn.
+fn video_duration_badge(p: &egui::Painter, t: &Tokens, id: PhotoId, seconds: f64, img_rect: Rect, photo_rect: Rect) -> Option<Rect> {
+    let text = crate::widgets::format_duration(seconds);
+    if text.is_empty() {
+        return None;
+    }
+    let g = p.layout_no_wrap(text, t.semibold(10.0), Color32::WHITE);
+    let w = g.size().x + 26.0;
+    // A pill wider than the cell's margins would spill over its neighbours, and in a cell under
+    // 48 points it would sit on the badge bar: skip it instead.
+    if w > img_rect.width() - 10.0 || img_rect.height() < 48.0 {
+        return None;
+    }
+    let x = (img_rect.right() - 6.0 - w).max(img_rect.left() + 4.0);
+    // Hang above the photo's own badge bar (the placeholder's in the square grid), not the cell's
+    // lower margin. A placeholder too short for the pill keeps the old position: it has no room
+    // above its bar.
+    let base = if photo_rect.height() >= 48.0 { photo_rect.bottom() } else { img_rect.bottom() };
+    let y = (base - 24.0 - 20.0).max(img_rect.top() + 4.0);
+    let br = Rect::from_min_size(pos2(x, y), vec2(w, 17.0));
+    p.rect_filled(br, 8.5, Color32::from_black_alpha(175));
+    paint(p, Rect::from_center_size(pos2(br.left() + 11.0, br.center().y), vec2(12.0, 12.0)), Icon::Video, Color32::WHITE);
+    p.galley(pos2(br.left() + 19.0, br.center().y - g.size().y / 2.0), g, Color32::WHITE);
+    crate::widgets::register_geometry(p.ctx(), format!("badge:videoDuration:{}", id.0), br);
+    Some(br)
 }
 
 /// The regular album the library shows: the one whose photos can be put in Custom Order.

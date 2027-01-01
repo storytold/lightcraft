@@ -177,7 +177,13 @@ fn paint_tile(app: &mut LightcraftApp, ui: &egui::Ui, photo: &lightcraft_catalog
         thumbnails::selection_ring(ui.painter(), &t, drawn, state);
         Painted::Render { slot, area: image, drawn, requested }
     } else {
-        let flags = thumbnails::ThumbFlags { state, onscreen: true, ppp: ui.ctx().pixels_per_point(), aspect: thumbnails::photo_aspect(Some(photo)) };
+        let flags = thumbnails::ThumbFlags {
+            state,
+            onscreen: true,
+            ppp: ui.ctx().pixels_per_point(),
+            aspect: thumbnails::photo_aspect(Some(photo)),
+            square: false,
+        };
         let (rect, failure) = thumbnails::paint_cell_thumbnail(app, ui.painter(), &t, id, image, flags);
         Painted::Thumbnail { rect, failure }
     }
@@ -186,6 +192,9 @@ fn paint_tile(app: &mut LightcraftApp, ui: &egui::Ui, photo: &lightcraft_catalog
 /// Why a grid photo has no thumbnail, or that a tile's render is on its way or failed, as the
 /// main window's grid and Compare say it.
 fn paint_status(app: &LightcraftApp, ui: &mut egui::Ui, photo: &lightcraft_catalog::Photo, painted: Painted) {
+    if photo.is_video() {
+        return;
+    }
     let id = photo.id;
     match painted {
         Painted::Thumbnail { rect, failure } => {

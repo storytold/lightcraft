@@ -1,3 +1,41 @@
+/// A same-length rewrite is still a change: the probe's modification-time check sees it even when
+/// the file size and byte count match.
+#[test]
+fn a_same_length_rewrite_changes_the_probe_verdict() {
+    use std::time::{Duration, SystemTime};
+    let dir = std::env::temp_dir().join(format!("lightcraft-probe-mtime-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("clip.mp4");
+    std::fs::write(&path, b"0123456789abcdef").unwrap();
+    let before = std::fs::metadata(&path).unwrap();
+    std::fs::write(&path, b"fedcba9876543210").unwrap();
+    // Force a distinct mtime so the test does not depend on the filesystem's timestamp granularity.
+    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    let later = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+    file.set_times(std::fs::FileTimes::new().set_modified(later)).unwrap();
+    let after = std::fs::metadata(&path).unwrap();
+    assert!(super::fs::changed_while_hashing(&before, &after, 16, 16), "the rewrite is seen");
+    assert!(!super::fs::changed_while_hashing(&after, &after, 16, 16), "an unchanged file passes");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn original_buffers_use_platform_capacity_and_physical_ram_not_cache_budgets() {
+    use super::check_original_buffer_capacity;
+    let large = 257 << 20;
+    assert!(check_original_buffer_capacity(large, Some(512 << 20)).is_ok());
+    assert!(check_original_buffer_capacity(512 << 20, Some(512 << 20)).is_ok());
+    let error = check_original_buffer_capacity((512 << 20) + 1, Some(512 << 20)).unwrap_err();
+    assert!(error.contains("physical RAM") && !error.contains("app.memoryBudget"), "{error}");
+    assert!(check_original_buffer_capacity(large, None).is_ok());
+    assert!(check_original_buffer_capacity(0, Some(0)).is_ok());
+    assert!(check_original_buffer_capacity(isize::MAX as u64, None).is_ok());
+    assert!(check_original_buffer_capacity(isize::MAX as u64 + 1, None).is_err());
+    assert!(check_original_buffer_capacity(u64::MAX, None).is_err());
+    let above_cache_budget = crate::memory::budget() as u64 + 1;
+    assert!(super::check_buffered_original_size(above_cache_budget).is_ok());
+}
+
 /// Keywords from a file keep their hierarchy: the paths of `lr:hierarchicalSubject`, not the
 /// flat names of `dc:subject` that LightCraft's exports (and Lightroom Classic) write besides
 /// them; an exported `travel|Italy|Rome` comes back as itself.
@@ -810,12 +848,13 @@ fn the_header_probe_refuses_a_fifo_or_a_folder_without_waiting() {
     // (on a thread: a probe that waits for a writer fails the test instead of hanging it)
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(paths.map(|p| (probe_partial(&p).ok().flatten().is_some(), fs_header_probe()(&p))));
+        let _ = tx.send(paths.map(|p| (probe_partial(&p).ok().flatten().is_some(), fs_header_probe()(&p), read_video_metadata_file(&p))));
     });
     let results = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the probe waited for a writer");
-    for (described, probed) in results {
+    for (described, probed, clip) in results {
         assert!(!described, "not described from its headers");
         assert!(probed.is_err_and(|e| e.contains("not a regular file")), "refused");
+        assert!(clip.is_err_and(|e| e.contains("not a regular file")), "refused as a clip");
     }
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -2638,6 +2677,7 @@ fn catalog_query_offers_no_sample_link_for_a_damaged_raw() {
                 content_hash: p.content_hash.clone(),
                 preview_only: Some(why),
                 preview_checked: lightcraft_catalog::APP_VERSION.into(),
+                duration: None,
             })
             .unwrap();
     };
@@ -2683,7 +2723,9 @@ fn catalog_query_says_apart_whether_a_sample_helps_and_the_original_was_found() 
         let preview_only = Some(preview_reason(b"x", why).unwrap());
         let (width, height, file_size, content_hash) = (p.width, p.height, p.file_size, p.content_hash.clone());
         let preview_checked = lightcraft_catalog::APP_VERSION.into();
-        s.catalog.apply(lightcraft_catalog::Op::SetContent { id, width, height, file_size, content_hash, preview_only, preview_checked }).unwrap();
+        s.catalog
+            .apply(lightcraft_catalog::Op::SetContent { id, width, height, file_size, content_hash, preview_only, preview_checked, duration: None })
+            .unwrap();
     }
     // the probe says whether the original is there, holds its first check while `gate` is set, and records who asked
     let there = Arc::new(AtomicBool::new(true));

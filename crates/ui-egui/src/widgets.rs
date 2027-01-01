@@ -15,6 +15,20 @@ fn measuring(ui: &Ui) -> bool {
     ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx())
 }
 
+/// Preserve Enter activation for an app choice that owns it. SDK checkboxes and radios take Space
+/// and leave Enter as a Submit, which the surrounding dialog can take after its body runs.
+pub(crate) fn take_choice_enter(ui: &Ui, response: &Response) -> bool {
+    use craft::ui::runtime::{focus, keys};
+
+    ui.is_enabled() && response.enabled() && !measuring(ui) && focus::is_focused(ui.ctx(), response.id) && keys::take_submit(ui.ctx())
+}
+
+/// Read a checkbox's proposal and keep a focused Enter on the checkbox.
+pub(crate) fn checkbox_change(ui: &Ui, shown: &craft::ui::contract::EditResponse<bool>, current: bool) -> Option<bool> {
+    let enter = take_choice_enter(ui, &shown.response);
+    shown.events.committed().copied().or_else(|| enter.then_some(!current)).filter(|next| ui.is_enabled() && *next != current)
+}
+
 /// A framework dropdown (`Select`) named `label` over `entries`, showing `current` (or `placeholder` while `current` is
 /// none of them), registered as `name` with its real response. `width` fixes the field's width; without it the field
 /// is as wide as its widest entry. Returns the entry picked in this pass when it differs from `current`.
@@ -1354,6 +1368,22 @@ mod menu_field;
 pub(crate) use menu_field::{menu_field, menu_field_enabled, menu_field_with_id};
 mod hit_area;
 mod icon_button;
+
+/// A video's running time as the grid badge, the loupe card and Info show it: `MM:SS` under an
+/// hour (`00:15`, `03:42`), `H:MM:SS` from an hour up (`1:15:30`).
+///
+/// The seconds are truncated, not rounded: a player that says `01:24` for an 84.9 s clip is not
+/// promising a second that never plays. A negative, NaN or infinite duration comes back empty
+/// rather than as a wrong time (durations come from a file, so they are hostile input).
+pub fn format_duration(seconds: f64) -> String {
+    if !seconds.is_finite() || seconds < 0.0 {
+        return String::new();
+    }
+    // (a saturating cast: an absurd value must not wrap into a plausible-looking time)
+    let total = seconds.floor().min(u64::MAX as f64) as u64;
+    let (hours, minutes, secs) = (total / 3600, total % 3600 / 60, total % 60);
+    if hours > 0 { format!("{hours}:{minutes:02}:{secs:02}") } else { format!("{minutes:02}:{secs:02}") }
+}
 #[cfg(test)]
 #[path = "widgets/tests_numeric_entry.rs"]
 mod numeric_entry_tests;

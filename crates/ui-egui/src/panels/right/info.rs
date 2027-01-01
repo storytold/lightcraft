@@ -400,6 +400,7 @@ fn camera_card(ui: &mut egui::Ui, p: &lightcraft_catalog::Photo, body: &egui::Fo
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = gap.row;
         ui.spacing_mut().interact_size.y = ui.ctx().fonts_mut(|f| f.row_height(body));
+        let duration = p.duration.filter(|_| p.is_video()).map(crate::widgets::format_duration).filter(|d| !d.is_empty());
         // for a photo in Recently Deleted; first, to be seen without scrolling before emptying
         let deleted =
             p.deleted.then(|| p.deleted_at.as_deref().map_or_else(|| crate::i18n::tr("Not recorded").to_string(), crate::i18n::display_time));
@@ -408,6 +409,7 @@ fn camera_card(ui: &mut egui::Ui, p: &lightcraft_catalog::Photo, body: &egui::Fo
             ("Camera", m.camera_name()),
             ("Lens", (!m.lens.is_empty()).then(|| m.lens.clone())),
             ("Dimensions", Some(format!("{} × {}", p.width, p.height))),
+            ("Duration", duration),
             ("File size", Some(format!("{} · {}", human_size(p.file_size), p.format.to_uppercase()))),
             ("Focal length", m.focal_mm.map(|f| format!("{f:.1} mm").replace(".0 mm", " mm"))),
             ("Shutter speed", (!m.shutter.is_empty()).then(|| crate::i18n::tr_format!("{} sec", m.shutter))),
@@ -429,6 +431,8 @@ fn camera_card(ui: &mut egui::Ui, p: &lightcraft_catalog::Photo, body: &egui::Fo
             });
             if key == "Focus" {
                 register(ui, "info:focus", r.response.rect);
+            } else if key == "Duration" {
+                register(ui, "info:duration", r.response.rect);
             }
         }
     });

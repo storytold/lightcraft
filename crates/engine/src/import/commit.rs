@@ -1231,6 +1231,7 @@ fn commit_batch_inner(
                 let header_probe_source = header_probe_source(opts, &path, &stored, &info);
                 let mut p = Photo::new(id, Source::File { path: stored }, &name, &info.format, info.width, info.height, &now);
                 p.kind = info.kind;
+                p.duration = info.duration;
                 p.header_probe_source = header_probe_source;
                 p.file_size = info.file_size;
                 p.as_shot_wb = info.as_shot_wb;
@@ -1447,6 +1448,7 @@ fn keep_on_demand_hashes(s: &Session, hashes: &HashMap<PhotoId, OnDemandHash>, o
             content_hash: Some(hash.clone()),
             preview_only: photo.preview_only.clone(),
             preview_checked: photo.content_stamp().to_owned(),
+            duration: None,
         });
     }
     confirmed

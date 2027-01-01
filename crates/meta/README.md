@@ -14,6 +14,9 @@ Photo metadata: EXIF, XMP (read + write), IPTC-IIM, and the containers that carr
 | `parse_iptc(&[u8]) -> Metadata` | IIM record 2: title (2:5), keywords (2:25), by-line (2:80), copyright (2:116), caption (2:120), date/time created (2:55/2:60). |
 | `extract(&[u8]) -> Metadata` | Everything for a whole file. Precedence: EXIF → IPTC fills gaps → XMP overrides user fields (rating, label, title, caption, artist, copyright, keywords, GPS) and fills the rest. |
 | `try_extract(&[u8]) -> Result<Metadata, ExtractError>` | Like `extract`, but reports malformed PSD/PSB headers, image-resource sections, or embedded EXIF/XMP structure (including duplicate EXIF/XMP resources) so callers can fail closed when location absence cannot be established. Other formats remain best-effort. |
+| `complete_inventory(&[u8]) -> Result<MetadataInventory, InventoryError>` | Complete metadata inventory for an Original copy with Remove Location enabled: every Exif block and XMP packet (all standard packets and verified Extended XMP), or an explicit refusal from the shared container walkers (PSD/PSB and HEIF/AVIF use their shared complete item/resource readers). |
+| `inventory_has_location(&MetadataInventory) -> Result<bool, String>` | Whether any XMP packet or Exif block in a complete inventory names GPS or a place; malformed XMP, truncated property inventories and missing/mismatched Extended XMP are errors, not location-free. |
+| `exif_has_location(&[u8]) -> bool` | Whether a TIFF-structured Exif block has GPS tags or unreadable GPS structure anywhere in its IFDs. |
 | `embeds_location(&[u8]) -> bool` | Whether a file carries GPS anywhere it can be read from (export's "remove location" check): for HEIF every Exif and XMP item, whichever image it describes, with unreadable items and incomplete item catalogs counted as a location; otherwise what `extract` reads. |
 | `recipe_from_exif(&[u8])` | Fujifilm in-camera recipe from a TIFF-structured EXIF block, with or without the `Exif\0\0` prefix. |
 | `recipe_from_bytes(&[u8])` | Fujifilm in-camera recipe from a TIFF/DNG file, camera JPEG, or RAF. |
@@ -52,6 +55,13 @@ image-resource records with hostile declared lengths. The same sweep feeds trunc
 and TIFF bytes, including declared lengths past the buffer, to the Fujifilm recipe reader.
 PSD/PSB XMP resources require valid UTF-8; trailing NUL padding is trimmed after validation.
 The HEIF truncation and byte-damage tests cover bounded box and item walks; the reader walks `iloc` once.
+Before an unchanged video Original is exported with Remove Location, `verify_video_location_absent`
+checks native location metadata and every embedded XMP packet. It rejects GPS properties and
+non-empty recognized place names (sublocation, city, state, country and `lc:location`), including
+namespace aliases and structured properties. Empty place-name fields — and QuickTime `©xyz`, `loci`
+and mdta location atoms a writer left cleared — do not block export. The check reads the same
+`moov`/`trak`/`mdia`/`udta` boxes the catalog metadata comes from, and an XMP packet whose flattened
+property inventory a size limit cut short is unverifiable, not location-free.
 
 ISO capture-time parsing requires a complete clock and consumes every clock and fractional-second character. Invalid
 XMP capture-time values remain available in the raw property map but are not projected into `Metadata`; a later valid

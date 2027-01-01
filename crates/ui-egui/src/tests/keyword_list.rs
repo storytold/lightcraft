@@ -878,9 +878,19 @@ fn each_row_tells_screen_readers_its_place_in_the_whole_list() {
         h.step();
     }
     let tree = h.view.accesskit.as_ref().expect("AccessKit is on");
+    // AccessKit's adapters read a set's size from the node that holds its items.
+    let held_size = |mut id| {
+        loop {
+            let (holder, node) = tree.nodes.iter().find(|(_, n)| n.children().contains(&id))?;
+            if let Some(size) = node.size_of_set() {
+                return Some(size);
+            }
+            id = *holder;
+        }
+    };
     let place = |name: &str| {
-        let node = tree.nodes.iter().map(|(_, n)| n).find(|n| n.role() == egui::accesskit::Role::ListItem && n.label() == Some(name));
-        node.map(|n| (n.position_in_set(), n.size_of_set()))
+        let row = tree.nodes.iter().find(|(_, n)| n.role() == egui::accesskit::Role::ListItem && n.label() == Some(name));
+        row.map(|(id, n)| (n.position_in_set(), held_size(*id)))
     };
     assert!(keyword_rows(&h).len() < KEYWORDS / 10, "only the rows near the view are built");
     let (first, second) = (place("Keyword 00000"), place("Keyword 00001"));

@@ -215,6 +215,7 @@ fn photos_imports(s: &mut Session, p: &Value) -> Result<Value> {
     }
 }
 
+/// The export commands and their contact-sheet variant.
 pub fn specs() -> Vec<CommandSpec> {
     #[allow(unused_mut)]
     let mut v = vec![
@@ -224,6 +225,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let path = p.get("path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).ok_or_else(|| bad("export.contactSheet", "missing path"))?;
                 s.check_write_target(path).map_err(|e| bad("export.contactSheet", e))?;
                 let mut work = crate::contact_sheet::prepare(s, p).map_err(|e| bad("export.contactSheet", e))?;
+                let skipped: Vec<Value> = work.skipped().iter().map(|(file, warning)| json!({"file": file, "warning": warning})).collect();
                 let history = std::mem::take(&mut work.history);
                 let doc = work.run(&mut |_, _| true).map_err(|e| bad("export.contactSheet", e))?;
                 s.check_write_target(path).map_err(|e| bad("export.contactSheet", e))?;
@@ -232,7 +234,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 // of it. Here the save is the one after the command (`not_saved_in_result`), the record the rest.
                 s.not_saved_in_result = true;
                 let saved = s.record_history_exports(history);
-                let mut reply = json!({"path": path, "pages": doc.pages, "photos": doc.photos, "bytes": doc.bytes.len()});
+                let mut reply = json!({"path": path, "pages": doc.pages, "photos": doc.photos, "bytes": doc.bytes.len(), "skipped": skipped});
                 if let Err(e) = saved {
                     reply["notSaved"] = json!(e.to_string());
                 }
