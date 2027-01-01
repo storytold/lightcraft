@@ -848,7 +848,7 @@ fn build_framework_theme(kind: ThemeKind) -> Option<craft::theme::ThemeDef> {
         (C::LineControlEdge, t.button_border),
         (C::StateHover, t.hover),
         (C::StatePressed, t.pressed),
-        (C::AccentSolid, t.accent),
+        (C::AccentIndicator, t.accent),
     ] {
         pins.colors.insert(token, Rgba::from(color));
     }

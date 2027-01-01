@@ -6,7 +6,7 @@ use craft::ui::buttons::IconButton;
 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::primitives::IconSpec;
-use craft::ui::runtime::access::SetPosition;
+use craft::ui::runtime::access::{OutlineLevel, SetPosition};
 use craft::ui::runtime::focus::focused_rec;
 use craft::ui::text::TextField;
 use egui::{Align2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
@@ -421,7 +421,7 @@ fn row(app: &mut LightcraftApp, ui: &mut egui::Ui, r: &Row, place: SetPosition, 
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
     let picked = app.ui.keyword_list_selected.as_deref().is_some_and(|k| same(k, r.path));
     let visible_path = spoken_path(r.path);
-    let place = place.level(r.depth + 1);
+    let place = place.level(OutlineLevel::from_zero(r.depth));
     let resp = controls::show(ui, &format!("keywordRow:{}", r.path), rect, Face::Row { selected: picked, place }, visible_path.clone(), true);
     if measuring(ui) {
         return;
