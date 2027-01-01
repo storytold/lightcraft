@@ -79,7 +79,7 @@ pub struct PreparedExport {
 }
 
 /// The extension of an original's sidecar.
-const XMP: &str = "xmp";
+pub(super) const XMP: &str = "xmp";
 
 const SMART_PREVIEW_TRANSPARENCY: &str =
     "This export used a Smart Preview and may have lost transparency. Reconnect the original and export again to preserve transparency.";

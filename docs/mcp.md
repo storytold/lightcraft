@@ -340,8 +340,10 @@ exports are then remembered only while it is open: move that file away to have t
   A session without a library on disk remembers its exports only until it ends.
 
 Update also checks the image's recorded XMP sidecar when the new format writes only the image and the sidecar still
-belongs to that photo, including when recreating a missing image. Every conflict policy carries forward a verified
-sidecar from the same photo when recreating its image. An image-only overwrite leaves ownership of the XMP with the
+belongs to that photo, including when recreating a missing image. If the image is missing, Update can find its record
+through the surviving XMP under an alternate spelling that the filesystem identifies as the same sidecar. It checks
+that XMP before writing the image. Every conflict policy carries forward a verified sidecar from the same photo when
+recreating its image. An image-only overwrite leaves ownership of the XMP with the
 photo whose export last wrote it. A file this library exported from another photo counts as taken, so
 the name gets a number as with `unique` when the new export would write that file. Alternate spellings refer to the
 same export when the filesystem identifies them as the same file.

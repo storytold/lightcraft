@@ -754,7 +754,7 @@ impl<'a> Placer<'a> {
                         None
                     } else {
                         self.known.refresh();
-                        self.known.get(&file, self.disk).filter(|before| before.is_of(photo))
+                        self.known.before(&file, self.disk, photo)
                     };
                     let before = known.or(before.as_ref());
                     let protected = known.map_or_else(|| files.clone(), |written| written.protected_files(&files));
@@ -905,6 +905,41 @@ mod tests {
         assert!(matches!(put(&[(&image, b"new"), (&sidecar, b"new sidecar")]), Put::All));
         assert_eq!(std::fs::read(&sidecar).unwrap(), b"new sidecar");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_sidecar_alias_lost_during_staging_stops_image_creation() {
+        use crate::export::record::inspection_fault::{self, Step};
+        use std::path::Path;
+
+        let dir = crate::tests::TestDir::new("export-staged-sidecar-alias");
+        let [image, sidecar, alternate, alias] =
+            ["shot.jpg", "shot.xmp", "SHOT.jpg", "SHOT.xmp"].map(|name| dir.join(name).to_string_lossy().into_owned());
+        std::fs::write(&sidecar, b"before").unwrap();
+        if !Path::new(&alias).exists() {
+            std::fs::hard_link(&sidecar, &alias).unwrap();
+        }
+        let made_from = MadeFrom { hash: lightcraft_preview::Hash128(0), proxy: false };
+        let known = KnownExports::default();
+        known.save(Written::new(PhotoId(1), made_from, &[(&image, b"image"), (&sidecar, b"before")]).unwrap());
+        let outputs = [alternate.clone()];
+        let disk = Disk::native();
+        let before = known.target(&outputs, disk, PhotoId(1), false).unwrap().unwrap();
+        let protected = before.protected_files(&outputs);
+        assert_eq!(before.check(&protected, 1, disk), Some(false));
+
+        let target = alternate.clone();
+        let result = inspection_fault::with(
+            Box::new(move |path, step| {
+                if step == Step::Inspect && path == Path::new(&target) {
+                    std::fs::remove_file(&alias)?;
+                }
+                Ok(())
+            }),
+            || put_group(&mut write_file, &[(&alternate, b"new image")], Some(&before), &protected, disk),
+        );
+        assert!(matches!(result, Put::Changed));
+        assert!(!Path::new(&alternate).exists());
     }
 
     #[test]

@@ -24,6 +24,7 @@ use lightcraft_preview::{Hash128, hash_bytes};
 use serde::{Deserialize, Serialize};
 
 use super::place::{Disk, fold_key};
+use super::prepare::XMP;
 use crate::sync::FileStamp;
 
 #[cfg(test)]
@@ -78,6 +79,9 @@ pub struct Written {
     /// but no part of this export.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     beside: Vec<(String, String)>,
+    /// A surviving sidecar's alternate spelling used to connect it to a missing image. Verify both names before writing.
+    #[serde(skip)]
+    sidecar_alias: Option<String>,
 }
 
 fn hex(hash: Hash128) -> String {
@@ -105,7 +109,7 @@ impl Written {
     pub(super) fn new(photo: PhotoId, made_from: MadeFrom, files: &[(&str, &[u8])]) -> Option<Self> {
         let (path, _) = files.first()?;
         let files = files.iter().map(|(path, bytes)| (name_of(path), hex(hash_bytes(bytes)))).collect();
-        Some(Self { path: key(path), photo, made_from: made_from.name(), files, beside: Vec::new() })
+        Some(Self { path: key(path), photo, made_from: made_from.name(), files, beside: Vec::new(), sidecar_alias: None })
     }
 
     /// The record of an export that failed between its files: `written` are there now, the others as the export `before`
@@ -155,6 +159,11 @@ impl Written {
                 protected.push(sidecar);
             }
         }
+        if let Some(alias) = &self.sidecar_alias
+            && !protected.contains(alias)
+        {
+            protected.push(alias.clone());
+        }
         protected
     }
 
@@ -178,7 +187,20 @@ impl Written {
     /// `None` means a change or inspection failure. Otherwise, whether all requested outputs are present.
     pub(super) fn check(&self, files: &[String], required: usize, disk: Disk<'_>) -> Option<bool> {
         let checked: Vec<_> = files.iter().map(|path| CheckedFile::read(Path::new(path), self.expected(path, disk))).collect::<Option<_>>()?;
-        checked.iter().zip(files).all(|(file, path)| file.holds(Path::new(path))).then(|| checked.iter().take(required).all(CheckedFile::present))
+        checked
+            .iter()
+            .zip(files)
+            .all(|(file, path)| file.holds(Path::new(path)) && (self.sidecar_alias.as_ref() != Some(path) || file.present()))
+            .then(|| checked.iter().take(required).all(CheckedFile::present))
+    }
+
+    /// Verify the surviving sidecar before carrying its hash into the next record.
+    fn verifies_sidecar(&self, path: &String, disk: Disk<'_>) -> bool {
+        if let Some(alias) = &self.sidecar_alias {
+            self.check(&[path.clone(), alias.clone()], 2, disk) == Some(true)
+        } else {
+            self.check(std::slice::from_ref(path), 1, disk) == Some(true)
+        }
     }
 
     /// Whether `files` (path and content) are what was written then.
@@ -344,6 +366,35 @@ impl Exports {
     fn get(&self, path: &str, disk: Disk<'_>) -> Option<&Written> {
         let (file, written) = self.latest(path, disk)?;
         (file == written.path).then_some(written)
+    }
+
+    /// Resolve the same photo's record and the sidecar that can survive when its image is gone. In that case the sidecar's
+    /// directory entry can establish the association even when the image has no file identity, or has an older exact row.
+    fn for_photo(&self, image: &str, disk: Disk<'_>, photo: PhotoId, written: Option<&Written>, image_exists: bool) -> Option<Written> {
+        let mut known = written.filter(|written| written.is_of(photo)).cloned().map(|written| self.with_owned_sidecars(written, disk));
+        if image_exists || self.files.is_empty() {
+            return known;
+        }
+        let sidecar = Path::new(image).with_extension(XMP).to_string_lossy().into_owned();
+        let Some((file, owner)) = self.latest(&sidecar, disk) else { return known };
+        if !owner.is_of(photo) || file == owner.path || fold_key(&key(image)) != fold_key(&owner.path) {
+            return known;
+        }
+        let name = name_of(file);
+        let Some(sidecar_hash) = owner.ours().skip(1).find(|(recorded, _)| *recorded == name) else { return known };
+        let record = known.get_or_insert_with(|| {
+            let mut record = owner.clone();
+            record.files.truncate(1);
+            record.beside.clear();
+            record.made_from.clear();
+            record
+        });
+        if record.expected(&sidecar, disk).is_none() {
+            record.beside.push(sidecar_hash.clone());
+            let sidecar = key(&sidecar);
+            record.sidecar_alias = (file != sidecar).then_some(sidecar);
+        }
+        known
     }
 
     /// Retain sidecars still owned by this photo, with the hash from the last export that wrote them.
@@ -595,22 +646,28 @@ impl KnownExports {
         let exports = &lock(&self.known).exports;
         let written = exports.get(image, disk);
         if !busy {
-            return Ok(written.filter(|written| written.is_of(photo)).cloned().map(|written| exports.with_owned_sidecars(written, disk)));
+            return Ok(exports.for_photo(image, disk, photo, written, false));
         }
         if written.is_some_and(|written| !written.is_of(photo)) || exports.took(image, disk, photo) {
             return Err(());
         }
-        if written.is_none() && (disk.exists)(image) {
+        let image_exists = (disk.exists)(image);
+        if written.is_none() && image_exists {
             return Ok(None);
         }
         if sidecars.iter().any(|sidecar| exports.took(sidecar, disk, photo)) {
             return Err(());
         }
-        Ok(written.cloned().map(|written| exports.with_owned_sidecars(written, disk)))
+        Ok(exports.for_photo(image, disk, photo, written, image_exists))
     }
 
     /// Resolve an earlier export before publishing changes to the path or its aliases.
-    pub(super) fn get(&self, path: &str, disk: Disk<'_>) -> Option<Written> {
+    pub(super) fn before(&self, path: &str, disk: Disk<'_>, photo: PhotoId) -> Option<Written> {
+        let exports = &lock(&self.known).exports;
+        exports.for_photo(path, disk, photo, exports.get(path, disk), (disk.exists)(path))
+    }
+
+    fn get(&self, path: &str, disk: Disk<'_>) -> Option<Written> {
         let exports = &lock(&self.known).exports;
         exports.get(path, disk).cloned().map(|written| exports.with_owned_sidecars(written, disk))
     }
@@ -625,7 +682,7 @@ impl KnownExports {
         for (path, file) in before.paths().zip(before.ours()).skip(1) {
             if !export.paths().any(|new| same_path(&new, &path, disk))
                 && !exports.took(&path, disk, export.photo)
-                && (protected || before.check(std::slice::from_ref(&path), 1, disk) == Some(true))
+                && (protected || before.verifies_sidecar(&path, disk))
             {
                 export.beside.push(file.clone());
             }

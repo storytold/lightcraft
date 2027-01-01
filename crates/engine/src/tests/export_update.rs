@@ -306,6 +306,49 @@ fn update_checks_a_recorded_sidecar_when_recreating_its_image() {
 }
 
 #[test]
+fn update_checks_the_surviving_sidecar_of_a_missing_aliased_image() {
+    let dir = TestDir::new("export-update-missing-alias");
+    let (mut s, ids, _) = one_photo(&dir);
+    let jpeg = json!({"naming": "SHOT"});
+    let original = json!({"format": "original"});
+    for older_exact in [false, true] {
+        let out = dir.join(if older_exact { "exact-before" } else { "no-exact" });
+        let image = out.join("shot.jpg");
+        let alternate = out.join("SHOT.jpg");
+        let sidecar = out.join("shot.xmp");
+        let alternate_sidecar = out.join("SHOT.xmp");
+        if older_exact {
+            let (files, _) = export(&mut s, &ids, &out, jpeg.clone());
+            assert_eq!(files[0]["path"].as_str().map(Path::new), Some(alternate.as_path()));
+            std::fs::remove_file(&alternate).unwrap();
+        }
+        export(&mut s, &ids, &out, original.clone());
+        let xmp = std::fs::read(&sidecar).unwrap();
+        if !alternate_sidecar.exists() {
+            // Where spellings are distinct, let the real file-identity check still see a shared sidecar.
+            std::fs::hard_link(&sidecar, &alternate_sidecar).unwrap();
+        }
+        std::fs::remove_file(&image).unwrap();
+        std::fs::write(&sidecar, b"external edit").unwrap();
+        let (files, _) = export(&mut s, &ids, &out, jpeg.clone());
+        assert_eq!(reasons(&files), [Some("changed")], "{older_exact}: {files:?}");
+        assert!(!alternate.exists());
+        assert_eq!(std::fs::read(&alternate_sidecar).unwrap(), b"external edit");
+
+        std::fs::write(&sidecar, &xmp).unwrap();
+        let (files, _) = export(&mut s, &ids, &out, jpeg.clone());
+        assert_eq!(files[0]["path"].as_str().map(Path::new), Some(alternate.as_path()), "{older_exact}: {files:?}");
+        assert_eq!(std::fs::read(&alternate_sidecar).unwrap(), xmp);
+        expose(&mut s, ids[0], if older_exact { 1.0 } else { 0.5 });
+        let original_at_alias = json!({"format": "original", "naming": "SHOT"});
+        let (files, _) = export(&mut s, &ids, &out, original_at_alias.clone());
+        assert_eq!(files[0]["path"].as_str().map(Path::new), Some(alternate.as_path()), "{older_exact}: {files:?}");
+        assert_ne!(std::fs::read(&alternate_sidecar).unwrap(), xmp);
+        assert_eq!(reasons(&export(&mut s, &ids, &out, original_at_alias).0), [Some("upToDate")]);
+    }
+}
+
+#[test]
 fn recreating_an_image_preserves_its_verified_sidecar_for_update() {
     let dir = TestDir::new("export-recreate-image");
     let (mut s, ids, _) = one_photo(&dir);
