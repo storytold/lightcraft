@@ -325,6 +325,45 @@ fn sparse_positive_samples_do_not_reverse_exposure_order() {
     }
 }
 
+/// When most of the subject clips, its small surviving dim patch is not representative of the
+/// whole subject. The black border is identical in both frames and there are too few usable pairs.
+#[test]
+fn partially_clipped_subject_keeps_bracket_exposure_order() {
+    let dark = Rgb32f::from_fn(100, 100, |_, y| {
+        [if y < 60 {
+            0.0
+        } else if y == 99 {
+            0.1
+        } else {
+            0.5
+        }; 3]
+    });
+    let bright = Rgb32f::from_fn(100, 100, |_, y| {
+        [if y < 60 {
+            0.0
+        } else if y == 99 {
+            0.2
+        } else {
+            1.0
+        }; 3]
+    });
+    let frame = |img| {
+        let mut f = Frame::from_linear_rec2020(img, None);
+        f.clip = 1.0;
+        f
+    };
+    let shot = [frame(dark), frame(bright)];
+    for order in [[0usize, 1], [1, 0]] {
+        let result = merge_hdr(order.iter().map(|&i| shot[i].clone()).collect(), &NO_ALIGN, &no_progress).unwrap();
+        let dark_pos = order.iter().position(|&i| i == 0).unwrap();
+        let bright_pos = order.iter().position(|&i| i == 1).unwrap();
+        assert_eq!(result.reference, bright_pos, "{order:?}: reference, EV {:?}", result.ev);
+        let stops = result.ev[bright_pos] - result.ev[dark_pos];
+        assert!((stops - 1.0).abs() < 1e-6, "{order:?}: EV {:?}", result.ev);
+        assert!(result.ev_exif.is_none());
+    }
+}
+
 /// Gap 29 (#4853): JPEG brackets were merged as if their decoded values were linear light, so the camera's tone curve
 /// stayed in the radiance. The curve recovered from the bracket brings the merge far closer to the scene.
 #[test]

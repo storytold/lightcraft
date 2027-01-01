@@ -60,27 +60,48 @@ pub fn work_image(img: &Rgb32f, gain: f32, max_edge: usize) -> (Plane, f64) {
     (p, scale)
 }
 
-/// Median luminance of unsaturated pixels: a brightness estimate for frames without EXIF.
-/// Ignore black pixels only when enough of the unsaturated samples have positive luminance.
+/// A robust brightness estimate for frames without EXIF. Ignore black when the sampled image
+/// has at least 5% positive or clipped subject pixels, and treat clipped values as right-censored.
 pub fn median_luma(img: &Rgb32f, clip: f32) -> f32 {
     let step = (img.data.len() / 100_000).max(1);
     let limit = clip * 0.98;
-    let mut v: Vec<f32> = img.data.iter().step_by(step).filter(|p| p[0].max(p[1]).max(p[2]) < limit).map(|c| luma(*c)).collect();
+    let mut clipped = 0;
+    let mut v: Vec<f32> = img
+        .data
+        .iter()
+        .step_by(step)
+        .filter_map(|p| {
+            let max = p[0].max(p[1]).max(p[2]);
+            if max < limit {
+                Some(luma(*p))
+            } else {
+                if max >= limit {
+                    clipped += 1;
+                }
+                None
+            }
+        })
+        .collect();
     if v.is_empty() {
         return clip;
     }
     let positive = v.iter().filter(|&&y| y > 0.0).count();
-    if positive == 0 {
-        // A fully clipped subject surrounded by black is still bright.
-        let clipped = img.data.iter().step_by(step).any(|p| p[0].max(p[1]).max(p[2]) >= limit);
-        return if clipped { clip } else { 1e-6 };
-    }
-    // Below 5% positive support, a few surviving highlights can invert low-key bracket order.
-    if positive >= v.len().div_ceil(20) {
+    let mid = if positive + clipped >= (v.len() + clipped).div_ceil(20) {
         v.retain(|&y| y > 0.0);
-    }
+        // Clipping removes the brightest subject samples from the measured luminance list. Keep
+        // their rank above the unsaturated values instead of promoting a small surviving dim patch.
+        let mid = (v.len() + clipped) / 2;
+        if mid >= v.len() {
+            return clip;
+        }
+        mid
+    } else {
+        // A sparse highlight (even if clipped) does not make an otherwise black frame bright.
+        // Fall back to the unfiltered unsaturated median.
+        v.len() / 2
+    };
     v.sort_by(|a, b| a.total_cmp(b));
-    v[v.len() / 2].max(1e-6)
+    v[mid].max(1e-6)
 }
 
 #[derive(Clone, Debug)]
@@ -163,6 +184,14 @@ mod tests {
         let black = Rgb32f::new(10, 4);
         assert_eq!(median_luma(&clipped, 1.0), 1.0);
         assert!(median_luma(&black, 1.0) < median_luma(&clipped, 1.0));
+    }
+
+    #[test]
+    fn sparse_clipping_does_not_make_a_black_frame_bright() {
+        let clipped = Rgb32f::from_fn(100, 100, |x, y| if x == 0 && y == 0 { [1.0; 3] } else { [0.0; 3] });
+        let dim = Rgb32f::from_fn(100, 100, |x, y| if x == 0 && y == 0 { [1.0; 3] } else { [0.1; 3] });
+        assert_eq!(median_luma(&clipped, 1.0), 1e-6);
+        assert!(median_luma(&clipped, 1.0) < median_luma(&dim, 1.0));
     }
 
     #[test]
