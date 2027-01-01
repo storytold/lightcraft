@@ -879,6 +879,13 @@ pub struct Caches {
     /// A count an open dialog shows ([`Caches::dialog_count`]), by what it counts.
     dialog_count: Option<(u64, usize)>,
     pub dialog_count_scans: usize,
+    /// The photos the open Export dialog would export from their embedded JPEG ([`Caches::export_preview_only`]).
+    export_preview_only: Option<(u64, std::sync::Arc<lightcraft_engine::export::PreviewOnlyPhotos>)>,
+    /// Those the dialog's permission to do so is for, and their library ([`dialogs::preview_only_approved`]).
+    export_preview_only_asked: (u64, std::sync::Arc<lightcraft_engine::export::PreviewOnlyPhotos>),
+    /// Which files those the library has no hash of had before it could be given, once a worker has looked. `None`: no
+    /// worker was asked to yet.
+    export_preview_only_files: Option<std::sync::Arc<std::sync::OnceLock<std::collections::HashMap<lightcraft_catalog::PhotoId, String>>>>,
     /// The problems of every saved smart album that has some ([`Caches::smart_album_problems`]).
     smart_problems: Option<(u64, std::sync::Arc<std::collections::HashMap<lightcraft_catalog::AlbumId, Vec<lightcraft_catalog::rules::Problem>>>)>,
     pub smart_problem_scans: usize,

@@ -77,6 +77,8 @@ USAGE:
                              string), e.g. --opt colorSpace=displayP3 --opt bitDepth=16
                              --opt percent=50 --opt shortEdge=1080 --opt ppi=300
                              --opt format=original (copy + XMP sidecar) --opt metadata=none
+                             --opt allowPreviewOnly=true (a raw that can't be decoded: export
+                             the camera's embedded JPEG preview, refused otherwise)
                              --opt addToPhotos=true --opt photosAlbum=NAME (macOS: then add
                              the file to Apple Photos, into that album)
   lightcraft-cli snapshot [OPTIONS] [FILES/FOLDERS…]
@@ -931,7 +933,7 @@ fn render(args: &[String]) -> Result<(), String> {
     if !values.is_empty() {
         run(&mut s, "develop.set", json!({"values": values}))?;
     }
-    use lightcraft_engine::export::{ExportFormat, ExportOptions, export_photo};
+    use lightcraft_engine::export::{ExportFormat, ExportOptions, PreviewOnlyPhotos, export_photo};
     let mut p = json!({"quality": quality});
     if let Some(n) = size {
         p["longEdge"] = json!(n);
@@ -946,6 +948,11 @@ fn render(args: &[String]) -> Result<(), String> {
         p["format"] = json!(ext);
     }
     let o = ExportOptions::from_params(&p).map_err(|e| e.to_string())?;
+    if PreviewOnlyPhotos::refused(&s.catalog, &[lightcraft_engine::catalog::PhotoId(id)], &o).is_some() {
+        return Err(format!(
+            "render: only the camera's embedded JPEG preview can be read from {input}, not the raw data: nothing was written (--opt allowPreviewOnly=true exports that preview)"
+        ));
+    }
     // Add to Apple Photos: refused before anything is written when it can't be done
     let after = s.after_export(&o)?;
     let e = export_photo(&mut s, lightcraft_engine::catalog::PhotoId(id), &o, 1)?;

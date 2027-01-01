@@ -2040,6 +2040,34 @@ fn side_by_side_batches_match_one_at_a_time() {
     assert_eq!((w.len(), sn.len()), (2, 3), "photos past the cancel are never written");
 }
 
+/// Each photo of a batch keeps the export's options until it is rendered: the list of the photos whose embedded preview is
+/// allowed is one for all of them, not a copy in each, and still allows no other photo.
+#[test]
+fn the_photos_of_a_batch_share_the_list_of_allowed_previews() {
+    let mut s = crate::Session::with_demo();
+    let ids: Vec<_> = s.visible().iter().copied().take(4).collect();
+    for &id in &ids {
+        let p = s.catalog.photo(id).unwrap().clone();
+        let op = lightcraft_catalog::Op::SetContent {
+            id,
+            width: p.width,
+            height: p.height,
+            file_size: p.file_size,
+            content_hash: p.content_hash.clone(),
+            preview_only: Some("Nikon High Efficiency NEF".into()),
+            preview_checked: lightcraft_catalog::APP_VERSION.into(),
+        };
+        s.apply_system(op).unwrap();
+    }
+    let (unlisted, listed) = ids.split_last().unwrap();
+    let o = ExportOptions::from_params(&json!({"format": "png", "longEdge": 40, "allowPreviewOnly": listed})).unwrap();
+    let list = o.preview_only_photos.as_ref().unwrap();
+    let items = prepare_batch(&mut s, listed, &o).unwrap();
+    assert!(std::sync::Arc::strong_count(list) > items.len(), "each photo holds the same list");
+    let refused = prepare_batch(&mut s, &ids, &o).err().expect("a photo that isn't in the list was allowed");
+    assert!(refused.contains(&s.catalog.photo(*unlisted).unwrap().file_name), "{refused}");
+}
+
 // A panic in `progress` while lanes run must end the batch (the lanes stop waiting), not hang it
 #[test]
 fn a_panic_in_progress_does_not_hang_the_lanes() {

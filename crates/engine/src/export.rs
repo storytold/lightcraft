@@ -21,6 +21,7 @@ mod options;
 mod params;
 mod place;
 mod prepare;
+mod preview_only;
 mod watermark;
 
 #[cfg(test)]
@@ -32,16 +33,16 @@ pub use encoding::{
     output_sharpen_deep, removes_location, srgb8_in,
 };
 pub use estimate::{
-    MEMORY_RETRIES, NO_MEMORY, NO_PHOTOS, NO_SUCH_PHOTO, NOT_DEFRINGED, NOT_DENOISED, ONLINE_ONLY, SizeBasis, SizeEstimate, SizeJob, TOO_LARGE,
-    UNKNOWN_ORIGINAL_SIZE, prepare_size_estimate, sampled_photos, size_inputs,
+    MEMORY_RETRIES, NO_MEMORY, NO_PHOTOS, NO_SUCH_PHOTO, NOT_DEFRINGED, NOT_DENOISED, ONLINE_ONLY, PREVIEW_NOT_ALLOWED, SizeBasis, SizeEstimate,
+    SizeJob, TOO_LARGE, UNKNOWN_ORIGINAL_SIZE, prepare_size_estimate, sampled_photos, size_inputs,
 };
 pub use options::{
     Conflict, DestinationMode, ExportFormat, ExportPreset, HdrCurve, MAX_ENLARGED_PIXELS, MetadataPolicy, Resize, ResizeMode, RightsOverride,
     SharpenAmount, SharpenFor, TIGHT_LIMIT_BITS_PER_PIXEL, builtin_presets, size_limit_is_tight,
 };
 pub use params::{
-    OPTION_PARAMS, RIGHTS_PARAMS, TARGET_PARAMS, WATERMARK_IMAGE_WIDTH_RANGE, WATERMARK_INSET_RANGE, WATERMARK_PARAMS, WATERMARK_SIZE_RANGE,
-    apple_photos_unsupported,
+    ALLOW_PREVIEW_ONLY, OPTION_PARAMS, RIGHTS_PARAMS, TARGET_PARAMS, WATERMARK_IMAGE_WIDTH_RANGE, WATERMARK_INSET_RANGE, WATERMARK_PARAMS,
+    WATERMARK_SIZE_RANGE, apple_photos_unsupported,
 };
 #[cfg(test)]
 use place::Placer;
@@ -56,6 +57,9 @@ pub use prepare::{
 };
 #[cfg(test)]
 use prepare::{can_carry_alpha, render_weight, too_big_for_memory};
+#[cfg(test)]
+pub(crate) use preview_only::{BEFORE_HASH, LATER, NO_FILE_IDS, NO_STAMPS};
+pub use preview_only::{PreviewOnlyPhotos, PreviewUse, allowed_files, prepare_background, prepare_copy};
 pub(crate) use watermark::watermark_logo;
 pub use watermark::{Anchor, Watermark, draw_watermark, draw_watermark_deep, draw_watermark_in, draw_watermark_preview, read_graphic};
 #[cfg(test)]
@@ -250,6 +254,20 @@ pub struct ExportOptions {
     pub photos_album: String,
     /// The curve of an HDR AVIF: PQ (default) or HLG.
     pub hdr_transfer: HdrCurve,
+    /// Export raws that can't be decoded from the camera's embedded JPEG ([`PreviewOnlyPhotos`]); without it an export
+    /// with such a photo is refused. Asked for each time ([`ALLOW_PREVIEW_ONLY`]): no preset, dialog or Export with
+    /// Previous keeps it, so it is never written out with the other options.
+    #[serde(skip)]
+    pub allow_preview_only: bool,
+    /// The photos `allow_preview_only` is for: another one of the same export that turns out to have only its embedded
+    /// JPEG is refused. `None`: every photo of the export. As short-lived as `allow_preview_only`. Shared: each photo of a
+    /// batch keeps these options until it is rendered, and the list can be as long as the batch.
+    #[serde(skip)]
+    pub preview_only_photos: Option<std::sync::Arc<std::collections::HashSet<lightcraft_catalog::PhotoId>>>,
+    /// Which files those photos had when `allow_preview_only` was chosen, for the ones whose file the library has no hash
+    /// of ([`allowed_files`]): another one that took its place since isn't the file allowed.
+    #[serde(skip)]
+    pub preview_only_files: std::sync::Arc<std::collections::HashMap<lightcraft_catalog::PhotoId, String>>,
 }
 
 #[cfg(test)]

@@ -181,6 +181,8 @@ pub struct RawDecode<'a> {
     /// render applies: the camera look is fitted with it, as with a profile the decode looks up itself, unless the file
     /// has its own correction (what its camera JPEG shows).
     pub lens: Option<&'a lightcraft_develop::EmbeddedLens>,
+    /// Asked before a raw that can't be decoded is read from its embedded preview (an export); `None`: it may be.
+    pub preview: Option<&'a crate::export::PreviewUse>,
 }
 
 /// Decodes a file into a linear Rec.2020 image no larger than `max_edge` (set by the app), as the third argument says.

@@ -41,6 +41,20 @@ fn smart_album_from_an_exclusion_search_shrinks_as_children_are_tagged() {
     assert!(s.visible_cloned().contains(&id));
 }
 
+/// A virtual copy taken away by undo stays selected for the redo; meanwhile an export takes the other selected photos.
+#[test]
+fn an_export_leaves_out_a_selected_copy_that_was_undone() {
+    let mut s = Session::with_demo();
+    let original = s.visible_cloned()[0];
+    let made = s.execute("photo.virtualCopy", &json!({"ids": [original.0]})).unwrap();
+    let copy = lightcraft_catalog::PhotoId(made["ids"][0].as_u64().unwrap());
+    s.execute("library.select", &json!({"ids": [original.0, copy.0]})).unwrap();
+    assert_eq!(s.export_selection().len(), 2);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.catalog.photo(copy).is_none() && s.selection.ids.contains(&copy));
+    assert_eq!(s.export_selection(), [original]);
+}
+
 #[test]
 fn smart_album_from_view_updates_live_and_persists() {
     let dir = temp_dir("smart");

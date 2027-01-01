@@ -1009,6 +1009,25 @@ impl Caches {
         n
     }
 
+    /// The photos the open Export dialog would export from their embedded JPEG: `find` runs again only when the
+    /// catalog or `what` (the library, the files read again and the photos exported) changes.
+    pub(crate) fn export_preview_only(
+        &mut self,
+        cat: &lightcraft_catalog::Catalog,
+        what: impl std::hash::Hash,
+        find: impl FnOnce() -> lightcraft_engine::export::PreviewOnlyPhotos,
+    ) -> std::sync::Arc<lightcraft_engine::export::PreviewOnlyPhotos> {
+        let k = key_of((cat.revision, what));
+        if let Some((key, found)) = &self.export_preview_only
+            && *key == k
+        {
+            return found.clone();
+        }
+        let found = std::sync::Arc::new(find());
+        self.export_preview_only = Some((k, found.clone()));
+        found
+    }
+
     /// The problems of every saved smart album that has some (`Catalog::smart_album_problems`),
     /// for the sidebar's ⚠ marks: worked out again only when the catalog changes.
     pub fn smart_album_problems(

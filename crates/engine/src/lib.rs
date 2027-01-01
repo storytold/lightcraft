@@ -4482,6 +4482,19 @@ impl Session {
         }
     }
 
+    /// The photos an export takes when none are named: the selected ones, in the order the grid shows them (`{seq}`
+    /// follows it), or the active one when none is selected. Like [`Self::selected`], without one taken away by undo.
+    pub fn export_selection(&mut self) -> Vec<PhotoId> {
+        if self.selection.ids.is_empty() {
+            return self.active().into_iter().collect();
+        }
+        let sel: HashSet<_> = self.selection.ids.iter().copied().collect();
+        let mut ids: Vec<_> = self.visible().iter().copied().filter(|id| sel.contains(id)).collect();
+        let shown: HashSet<_> = ids.iter().copied().collect();
+        ids.extend(self.selected().into_iter().filter(|id| !shown.contains(id)));
+        ids
+    }
+
     /// [`Self::selected`] as album commands take it: a collapsed stack shows as one photo, but the
     /// stack is what was picked, so it comes whole (issue #4977). Ids named outright stay as they are.
     pub fn selected_with_stacks(&self) -> Vec<PhotoId> {

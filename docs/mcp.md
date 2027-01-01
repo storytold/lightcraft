@@ -303,7 +303,7 @@ entry. A client with desktop input access can still operate the UI.
 | `apply_preset {preset, amount?, ids?}` | Apply a preset (ids from the `presets.list` command) |
 | `crop {id?, rect?, angle?, reset?}` | Normalized crop rect `[x0,y0,x1,y1]` and straighten angle; at least one of `rect`, `angle`, `reset: true`. The crop always ends inside the photo: an `angle` alone keeps the crop if it still fits, else shrinks it to the largest of its aspect that does |
 | `render_photo {id?, size?, format?, path?}` | Render with current settings → **image content** (PNG, or JPEG with `format: "jpeg"`), long edge `size` (default 1024) |
-| `export {path \| dir, id? \| ids?, format?, longEdge? \| shortEdge? \| width?/height? \| megapixels? \| percent?, dontEnlarge?, ppi?, quality?, colorSpace?, bitDepth?, watermark?, …}` | Full-quality render to `.png` / `.jpg` / `.tif` / `.webp` / `.avif` / `.jxl` (`jxlLossless`, `jxlEffort`, `jxlProgressive`); `format: "original"` copies the file + an XMP sidecar with the edits, `format: "dng"` writes raw photos as DNG with the edits embedded. No size param = 3000 px long edge; `longEdge: 0` = full size (cropped, native resolution); `width` + `height` fit either orientation (Lightroom's Dimensions); with `fit: "widthHeight"` they limit the width and the height as the photo stands (Width & Height); `dontEnlarge` defaults to true |
+| `export {path \| dir, id? \| ids?, format?, longEdge? \| shortEdge? \| width?/height? \| megapixels? \| percent?, dontEnlarge?, ppi?, quality?, colorSpace?, bitDepth?, watermark?, allowPreviewOnly?, …}` | Exports the photos `ids`, or the one photo `id`; with neither, the selected photos, or the active one when none is selected. An empty `ids` is an error, also beside `id`. Full-quality render to `.png` / `.jpg` / `.tif` / `.webp` / `.avif` / `.jxl` (`jxlLossless`, `jxlEffort`, `jxlProgressive`); `format: "original"` copies the file + an XMP sidecar with the edits, `format: "dng"` writes raw photos as DNG with the edits embedded. No size param = 3000 px long edge; `longEdge: 0` = full size (cropped, native resolution); `width` + `height` fit either orientation (Lightroom's Dimensions); with `fit: "widthHeight"` they limit the width and the height as the photo stands (Width & Height); `dontEnlarge` defaults to true |
 | `agent_folders` | Where to open and save files: `read_folder` and `write_folder` (Settings › AI Agents, else `Documents/ArtCraft/Agents/LightCraft`), and `confined: false` (LightCraft doesn't hold an agent to them yet) |
 
 For rendered exports, `"watermark": {"text": "{title} — {caption}", "photoTags": true}`
@@ -403,6 +403,27 @@ from its raw data without a manual Reload. Headless sessions don't do this on th
 `command_run` with `id: "library.recheckPreviewOnly"` (`params: {all: true}` ignores the version stamps, e.g. to test a decoder
 build) → `{checked, updated, cleared}`. Like the app's recheck, it isn't an undo step and keeps
 develop settings and history.
+
+Exporting such a photo renders the camera's JPEG, with its picture style and white balance, so `export` (`app.export`)
+refuses an export that includes one: nothing is written, and the error names the photos (the first five, and how many
+more). To export them from the preview, ask the user, then pass the ids of the photos they agreed to:
+`allowPreviewOnly: [12, 15]`. `allowPreviewOnly: true` allows it for every photo of the export; then name the photos with
+`id` or `ids` (without them the export is of the selection as it is then). A raw the library doesn't list as `previewOnly`
+can turn out to have only its preview while it is exported: it fails on its own, with an error in its result, unless it was
+allowed too. With `--connect`, a desktop app older than this option exports the preview without asking.
+The permission is for the file the library read: one put in its place since isn't exported from its preview. A raw imported
+from its headers alone (a Lightroom import) is read in full for that when the export is set up, also with `true`, so name
+only the photos that need it in a large export. (A `background` export of the desktop app reads it later, and only if its
+preview is needed. That needs a drive that tells which file it is and whether it was changed since. FAT and exFAT don't, nor does any drive
+for a file changed in the last seconds, or one whose last change was a write to its content, such as one copied with a plain
+`cp` on Linux: such a photo is refused then, and `app.copyPhoto` refuses it too. The Export dialog reads the whole file
+before its checkbox can be turned on, so it can export and copy it; an `export` without `background` reads it when it is
+asked for.) Another file of the same size and modification time put there before that call passes for it, also when the user
+had already agreed. The permission holds for that one call: no preset, nor Export with Previous, keeps it.
+`format: "original"` copies the raw file and needs no permission;
+`format: "dng"` never uses the preview: such a photo fails on its own if its raw data still can't be decoded, and the
+others of the batch are written. The command line takes it as `lightcraft-cli render … --opt allowPreviewOnly=true`. If the original may be readable by now,
+reload it first (`photo.reload`).
 
 When a sample file could help a later version decode such a raw (a variant the decoder doesn't
 handle yet; never a file with `previewOnlyDamaged`, nor any other decoder failure that most likely means damage or

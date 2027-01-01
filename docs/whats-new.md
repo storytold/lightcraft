@@ -678,6 +678,20 @@
 - On Windows, choosing photos on a camera or phone in the Import Photos dialog says that they have no path there, and
   that **File ▸ Import from Device** imports them. Nothing happened before (#4155).
 
+### Export asks before it uses a raw file's embedded JPEG
+- LightCraft shows a raw file it can't decode, such as a Nikon High Efficiency NEF, from the camera's embedded JPEG
+  preview. An export was made from that JPEG too, with the camera's picture style in it, and didn't say so. The Export
+  dialog now names those photos (the first five, and how many more there are), and exports them only with **Export from the
+  embedded JPEG preview** turned on. The Original format, which copies the file, doesn't need it. You
+  choose it for each export. Without it nothing is rendered, also when only some of the photos are affected. (A raw found
+  to be unreadable only while it is exported fails on its own.) Export with Previous and Export with Preset don't ask:
+  unless the format is Original, they refuse such photos and name them the same way (issue #7062).
+- Agents and scripts: `app.export` and the MCP `export` tool take `allowPreviewOnly: true` for this, and the command
+  line `lightcraft-cli render … --opt allowPreviewOnly=true`. Without it the error names the first five photos and
+  counts the rest. An `id` that can't
+  be a photo's, such as -1, is an error in the MCP `export`, `set_develop` and `crop` tools: they took the active or
+  selected photos instead.
+
 ### Hide photos until you restart
 - **Photo ▸ Hide Until Restart** (also in the grid's right-click menu) takes the selected photos out of the grid, the
   filmstrip and the map while you cull, without rejecting, rating or removing them. A collapsed stack goes whole. A

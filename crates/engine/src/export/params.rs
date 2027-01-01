@@ -38,6 +38,9 @@ impl Default for ExportOptions {
             add_to_photos: false,
             photos_album: String::new(),
             hdr_transfer: HdrCurve::Pq,
+            allow_preview_only: false,
+            preview_only_photos: None,
+            preview_only_files: Default::default(),
         }
     }
 }
@@ -45,6 +48,18 @@ impl Default for ExportOptions {
 /// The `app.export` params that are not export options: which photos, where to, a preset to start
 /// from, and the desktop app's background flag.
 pub const TARGET_PARAMS: &[&str] = &["id", "ids", "path", "dir", "preset", "background"];
+
+/// The `app.export` param that allows an export from a raw's embedded JPEG ([`ExportOptions::allow_preview_only`]): `true`
+/// for every photo of the export, or the ids of the photos it is for ([`ExportOptions::preview_only_photos`]), an id as
+/// `{id, file}` to say which file it is for too ([`ExportOptions::preview_only_files`]). It is neither an option nor a
+/// target: stored params (a preset, the last export) never keep it.
+pub const ALLOW_PREVIEW_ONLY: &str = "allowPreviewOnly";
+
+/// The photo an entry of an [`ALLOW_PREVIEW_ONLY`] list is for.
+fn allowed_photo(entry: &serde_json::Value) -> Option<lightcraft_catalog::PhotoId> {
+    let id = if entry["file"].is_string() { &entry["id"] } else { entry };
+    id.as_u64().map(lightcraft_catalog::PhotoId)
+}
 
 /// The export option params [`ExportOptions::from_json`] reads (and [`ExportOptions::to_json`] writes).
 pub const OPTION_PARAMS: &[&str] = &[
@@ -181,7 +196,8 @@ impl ExportOptions {
     /// [`ExportOptions::validate`] is strict about what a caller types; settings saved on disk are
     /// not the caller's typo, and refusing them would make a preset or Export with Previous fail
     /// for good after an update. A `bitDepth` the stored format doesn't have (written at the
-    /// format's own depth before issue #1952) is dropped too.
+    /// format's own depth before issue #1952) is dropped too, and so is an `id`: it names a photo of the call it was
+    /// written for, not one for later exports.
     pub fn known_keys_only(p: &serde_json::Value) -> serde_json::Value {
         let mut p = Self::known_keys(p);
         Self::drop_unfit_depth(&mut p, ExportFormat::default());
@@ -193,7 +209,7 @@ impl ExportOptions {
     pub(crate) fn known_keys(p: &serde_json::Value) -> serde_json::Value {
         let mut p = p.clone();
         if let Some(o) = p.as_object_mut() {
-            o.retain(|k, _| OPTION_PARAMS.contains(&k.as_str()) || TARGET_PARAMS.contains(&k.as_str()));
+            o.retain(|k, _| k != "id" && (OPTION_PARAMS.contains(&k.as_str()) || TARGET_PARAMS.contains(&k.as_str())));
             if let Some(w) = o.get_mut("watermark").and_then(serde_json::Value::as_object_mut) {
                 w.retain(|k, _| WATERMARK_PARAMS.contains(&k.as_str()));
             }
@@ -258,7 +274,7 @@ impl ExportOptions {
         use serde_json::Value;
         let bad = |msg: String| crate::cmd::bad(cmd, msg);
         let Some(obj) = p.as_object() else { return Err(bad("params must be an object".into())) };
-        let known: Vec<&str> = OPTION_PARAMS.iter().chain(TARGET_PARAMS).copied().collect();
+        let known: Vec<&str> = OPTION_PARAMS.iter().chain(TARGET_PARAMS).copied().chain([ALLOW_PREVIEW_ONLY]).collect();
         let int = |k: &str, v: &Value, lo: i64, hi: i64| -> crate::Result<i64> {
             whole(v).filter(|i| (lo..=hi).contains(i)).ok_or_else(|| bad(format!("`{k}` must be an integer {lo}..{hi}")))
         };
@@ -317,6 +333,11 @@ impl ExportOptions {
                 }
                 "dontEnlarge" | "removeLocation" | "filmCameraAsExif" | "background" | "hdr" | "jxlLossless" | "jxlProgressive" => {
                     boolean(k, v)?;
+                }
+                ALLOW_PREVIEW_ONLY => {
+                    if !v.is_boolean() && !v.as_array().is_some_and(|ids| ids.iter().all(|id| allowed_photo(id).is_some())) {
+                        return Err(bad(format!("`{k}` must be true, false or a list of photo ids")));
+                    }
                 }
                 "addToPhotos" => {
                     if boolean(k, v)?
@@ -560,6 +581,19 @@ impl ExportOptions {
             add_to_photos: p.get("addToPhotos").and_then(Value::as_bool).unwrap_or(d.add_to_photos),
             photos_album: s("photosAlbum").map_or(d.photos_album, |a| a.trim().to_string()),
             hdr_transfer: s("hdrTransfer").and_then(HdrCurve::parse).unwrap_or(d.hdr_transfer),
+            allow_preview_only: p.get(ALLOW_PREVIEW_ONLY).is_some_and(|v| v.as_bool().unwrap_or(v.is_array())),
+            preview_only_photos: p
+                .get(ALLOW_PREVIEW_ONLY)
+                .and_then(Value::as_array)
+                .map(|ids| ids.iter().filter_map(allowed_photo).collect::<std::collections::HashSet<_>>().into()),
+            preview_only_files: p
+                .get(ALLOW_PREVIEW_ONLY)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|entry| Some((allowed_photo(entry)?, entry["file"].as_str()?.to_string())))
+                .collect::<std::collections::HashMap<_, _>>()
+                .into(),
         }
     }
 

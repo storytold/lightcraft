@@ -321,6 +321,12 @@ impl Tickets {
     }
 }
 
+/// A number that moves on with every Reload and recheck applied, also one that found nothing to change and so left the
+/// catalog's revision as it was.
+pub fn reads(s: &Session) -> u64 {
+    s.reload_tickets.last
+}
+
 /// These photos were pointed at a file, each listed with the one it had: what was read of that one before no longer
 /// counts for the photo, and the pictures kept of what was in its place go.
 pub(crate) fn relinked(s: &mut Session, photos: Vec<(PhotoId, (PhotoId, String))>) {
@@ -381,6 +387,8 @@ pub(crate) fn finish_reads(tickets: &mut Tickets, accepted: Vec<Item>, result: R
             }
         }
     }
+    // (for [`reads`]: these were planned some time ago)
+    tickets.next();
     result
 }
 

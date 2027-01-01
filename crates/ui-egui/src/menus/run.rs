@@ -2337,6 +2337,8 @@ fn open_export_dialog(app: &mut LightcraftApp, prev: &Value, dir: String, photos
     let full_size = opts.resize.is_none() && lightcraft_engine::export::ExportOptions::has_size_param(prev);
     let resize = opts.resize.unwrap_or_default();
     let limit_kb = prev.get("limitKb").and_then(Value::as_u64).unwrap_or(0) as u32;
+    // (what an earlier dialog knew of the files can be out of date)
+    app.caches.export_preview_only_files = None;
     app.ui.dialog = Some(Dialog::Export { opts, full_size, resize, preset_name: String::new(), limit_kb, dir, photos });
 }
 

@@ -75,6 +75,8 @@ pub struct SizeJob {
 pub const NO_PHOTOS: &str = "no photos to export";
 pub const NO_SUCH_PHOTO: &str = "no such photo";
 pub const UNKNOWN_ORIGINAL_SIZE: &str = "the size of an original is not known";
+/// A photo has only the camera's embedded JPEG to export from, and the options don't allow that: no file is written.
+pub const PREVIEW_NOT_ALLOWED: &str = "only an embedded JPEG preview can be exported, and that is not allowed";
 pub const NOT_DENOISED: &str = "AI Denoise has not run on the first photo yet: open that photo to run it";
 pub const ONLINE_ONLY: &str = "the first photo's original is online only: download it to see the size";
 pub const NOT_DEFRINGED: &str = "AI Defringe has not run on the first photo yet: open that photo to run it";
@@ -97,12 +99,14 @@ fn pixels(photo: &Photo, o: &ExportOptions) -> f64 {
 }
 
 /// What the estimate of `ids` with `o` takes from the catalog, hashed: it changes when the size could, not with every
-/// change to the library. The sampled photos are what is rendered; of the others only their pixels and file sizes count.
+/// change to the library. The sampled photos are what is rendered; of the others only their pixels and file sizes count, and
+/// whether they have only a preview, and of which file, which can refuse the export.
 pub fn size_inputs(session: &crate::Session, ids: &[PhotoId], o: &ExportOptions) -> u64 {
     use std::hash::{Hash as _, Hasher as _};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     for id in ids {
-        session.catalog.photo(*id).map(|p| (pixels(p, o).to_bits(), p.file_size)).hash(&mut h);
+        let preview_only = |p: &Photo| (o.format.is_rendered() && p.preview_only.is_some()).then(|| p.content_hash.clone());
+        session.catalog.photo(*id).map(|p| (pixels(p, o).to_bits(), p.file_size, preview_only(p))).hash(&mut h);
     }
     for p in sampled_photos(ids).filter_map(|id| session.catalog.photo(id)) {
         serde_json::to_string(&**p).ok().hash(&mut h);
@@ -119,6 +123,9 @@ pub fn prepare_size_estimate(session: &mut crate::Session, ids: &[PhotoId], o: &
     let photos = ids.iter().map(|id| session.catalog.photo(*id).map(|p| &**p)).collect::<Option<Vec<&Photo>>>().ok_or(NO_SUCH_PHOTO)?;
     if photos.is_empty() {
         return Err(NO_PHOTOS.into());
+    }
+    if super::PreviewOnlyPhotos::refused(&session.catalog, ids, o).is_some() {
+        return Err(PREVIEW_NOT_ALLOWED.into());
     }
     let picked: Vec<(PhotoId, f64)> = sample_indices(photos.len()).filter_map(|i| photos.get(i)).map(|p| (p.id, pixels(p, o))).collect();
     let mut job = SizeJob {

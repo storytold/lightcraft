@@ -378,6 +378,99 @@ fn export_tool_forwards_every_argument_it_lists() {
     assert!(dropped.is_empty(), "listed by the export tool but not passed on: {dropped:?}");
 }
 
+/// The export names the photo it was asked for by itself: a selection changed meanwhile doesn't turn it (and what the
+/// user allowed for that photo) into one of another photo. A list given beside `id` stays the list.
+#[test]
+fn an_export_of_one_photo_names_it() {
+    let cases = [
+        (json!({"id": 7}), json!([7])),
+        (json!({"id": 7, "ids": null}), json!([7])),
+        (json!({"id": 7, "ids": [8, 9]}), json!([8, 9])),
+        (json!({}), Value::Null),
+    ];
+    for (args, ids) in cases {
+        let mut b = Recorder(vec![]);
+        let mut call = json!({"path": "/x.jpg", "allowPreviewOnly": true});
+        call.as_object_mut().unwrap().extend(args.as_object().unwrap().clone());
+        assert!(!call_tool(&mut b, "export", &call).is_error);
+        let sent = b.0.iter().find(|(_, p)| p["command"] == "app.export").map(|(_, p)| &p["params"]).expect("app.export ran");
+        assert_eq!(sent["ids"], ids, "{call}");
+    }
+}
+
+/// An empty list of photos exports none: not the photo given as `id` beside it, nor the selected one, whichever way the
+/// export is called.
+#[test]
+fn an_export_of_an_empty_list_writes_nothing() {
+    let mut b = Headless::demo();
+    let base = std::env::temp_dir().join(format!("lc-mcp-export-empty-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let ids: Vec<u64> = b.session.catalog.photos().map(|p| p.id.0).take(2).collect();
+    b.session.execute("library.select", &json!({"ids": [ids[0]]})).unwrap();
+    for id in [None, Some(ids[1])] {
+        let mut params = json!({"ids": [], "dir": base.to_string_lossy(), "longEdge": 32, "format": "png", "allowPreviewOnly": true});
+        if let Some(id) = id {
+            params["id"] = json!(id);
+        }
+        for (tool, args) in
+            [("export", params.clone()), ("cmd_app_export", params.clone()), ("command_run", json!({"id": "app.export", "params": params}))]
+        {
+            let r = call_tool(&mut b, tool, &args);
+            assert!(r.is_error && format!("{:?}", r.content).contains("`ids` is empty"), "{tool} {args}: {r:?}");
+            assert!(!base.exists(), "{tool} {args}: nothing is written");
+        }
+        assert_eq!(b.session.selected().iter().map(|id| id.0).collect::<Vec<_>>(), [ids[0]], "the selection stays");
+    }
+}
+
+/// Undo takes away the copies that are selected: an export of the selection doesn't write the active photo in their place.
+#[test]
+fn an_export_of_undone_copies_writes_nothing() {
+    let mut session = lightcraft_engine::Session::with_demo();
+    let original = session.active().unwrap().0;
+    let copies = [(); 2].map(|()| session.execute("photo.virtualCopy", &json!({"ids": [original]})).unwrap()["ids"][0].clone());
+    session.execute("library.select", &json!({"ids": copies, "active": original})).unwrap();
+    for _ in &copies {
+        session.execute("edit.undo", &json!({})).unwrap();
+    }
+    let (active, there) = (session.active().map(|id| id.0), session.selected());
+    assert!(active == Some(original) && there.is_empty(), "the copies are still selected: {active:?} {there:?}");
+    let out = std::env::temp_dir().join(format!("lc-mcp-undone-copies-{}.png", std::process::id()));
+    let r = call_tool(&mut Headless::new(session), "export", &json!({"path": out.to_string_lossy(), "longEdge": 32}));
+    assert!(r.is_error && !out.exists(), "{r:?}");
+}
+
+/// An `id` that can't be a photo's exports nothing: not the selected photo in its place, whatever is allowed for it.
+#[test]
+fn an_export_of_an_invalid_id_writes_nothing() {
+    let mut b = Headless::demo();
+    let base = std::env::temp_dir().join(format!("lc-mcp-export-invalid-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let p = b.session.catalog.photos().next().unwrap().clone();
+    let op = lightcraft_engine::catalog::Op::SetContent {
+        id: p.id,
+        width: p.width,
+        height: p.height,
+        file_size: p.file_size,
+        content_hash: p.content_hash.clone(),
+        preview_only: Some("Nikon High Efficiency NEF".into()),
+        preview_checked: String::new(),
+    };
+    b.session.catalog.apply(op).unwrap();
+    b.session.execute("library.select", &json!({"ids": [p.id.0]})).unwrap();
+    let export = |b: &mut Headless, id: Value| {
+        let args = json!({"id": id, "dir": base.to_string_lossy(), "longEdge": 32, "format": "png", "allowPreviewOnly": true});
+        call_tool(b, "export", &args)
+    };
+    let r = export(&mut b, json!(-1));
+    assert!(r.is_error && format!("{:?}", r.content).contains("`id` must be"), "{r:?}");
+    assert!(!base.exists(), "nothing is written");
+    assert_eq!(b.session.selected(), [p.id], "the selection stays");
+    let r = export(&mut b, json!(p.id.0));
+    assert!(!r.is_error && base.exists(), "the photo itself is exported: {r:?}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// Issue #236: `app.export {addToPhotos, photosAlbum}` through the headless backend (the MCP
 /// `export` tool, `lightcraft-cli run`): the files written go to Photos and the result says how
 /// it went; where Photos isn't (not macOS), it is refused before anything is written. A fake
@@ -752,7 +845,11 @@ fn core_tools_have_hints_and_reject_unknown_keys() {
         let writer = tools.iter().find(|t| t["name"] == "render_photo").unwrap();
         assert_eq!(writer["annotations"]["readOnlyHint"], false);
         let export = tools.iter().find(|t| t["name"] == "export").unwrap();
-        for key in lightcraft_engine::export::OPTION_PARAMS.iter().chain(lightcraft_engine::export::TARGET_PARAMS) {
+        for key in lightcraft_engine::export::OPTION_PARAMS
+            .iter()
+            .chain(lightcraft_engine::export::TARGET_PARAMS)
+            .chain(&[lightcraft_engine::export::ALLOW_PREVIEW_ONLY])
+        {
             assert!(export["inputSchema"]["properties"].get(*key).is_some(), "missing export argument {key}");
         }
         let before = rpc(&mut s, 2, "resources/read", json!({"uri":"lightcraft://library"}));

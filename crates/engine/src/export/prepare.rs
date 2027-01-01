@@ -83,6 +83,8 @@ struct RenderWork {
     /// Why the export is refused if the decoded source turns out to have transparency that is kept:
     /// with its alpha planes it needs more memory than the computer has.
     alpha_refusal: Option<String>,
+    /// What `job` and `hdr_job` ask before they render a raw's embedded JPEG.
+    preview: std::sync::Arc<super::PreviewUse>,
     meta: Option<Metadata>,
     opts: ExportOptions,
     /// The location is removed because the saved locations aren't all known: why (as in [`Work::File`]).
@@ -98,7 +100,7 @@ impl RenderWork {
         file_name: String,
         before_develop: &mut dyn FnMut() -> Result<bool, String>,
     ) -> Result<impl FnOnce() -> Result<Exported, String> + use<>, String> {
-        let RenderWork { mut job, hdr_job, warn_on_proxy, keeps_alpha: _, alpha_refusal, meta, opts, locations_unknown } = self;
+        let RenderWork { mut job, hdr_job, warn_on_proxy, keeps_alpha: _, alpha_refusal, preview, meta, opts, locations_unknown } = self;
         job.request.omit_deep_preview = hdr_job.is_none();
         let deep_only = job.request.deep_only();
         // A job with its source already loaded does not return it again in the result.
@@ -107,6 +109,9 @@ impl RenderWork {
             Some(why) if transparent => Err(why.clone()),
             _ => before_develop(),
         });
+        if let Some(why) = preview.refused() {
+            return Err(why);
+        }
         let r = result.rendered?;
         let used_proxy = loaded_proxy || result.loaded.as_ref().is_some_and(|s| s.from_proxy);
         let transparency_warning = (warn_on_proxy && used_proxy).then_some(SMART_PREVIEW_TRANSPARENCY);
@@ -120,7 +125,11 @@ impl RenderWork {
         Ok(move || {
             let (bytes, limit_quality) = match hdr_job {
                 Some(hj) => {
-                    let hr = hj.run().rendered?;
+                    let hr = hj.run().rendered;
+                    if let Some(why) = preview.refused() {
+                        return Err(why);
+                    }
+                    let hr = hr?;
                     let hdr = hr.deep.ok_or("the HDR render has no float samples")?;
                     encode_gain_map_with_quality(&r.image, &hdr, &opts, meta.as_ref())?
                 }
@@ -301,6 +310,7 @@ pub fn prepare_export(
     o: &ExportOptions,
     seq: usize,
 ) -> Result<PreparedExport, String> {
+    super::preview_only::check(&session.catalog, &[id], o)?;
     let guard = std::sync::Arc::new(session.original_guard());
     let album_name = export_album_name(session);
     prepare_guarded(session, id, o, seq, guard, None, album_name.as_deref())
@@ -332,8 +342,10 @@ fn makes_nothing(session: &crate::Session, id: lightcraft_catalog::PhotoId, job:
 }
 
 /// [`prepare_export`] for each of `ids` in order (`{seq}` = position, from 1), after committing an edit in progress
-/// on one of them; a batch that can't be prepared leaves it open.
+/// on one of them; a batch that can't be prepared leaves it open. One photo that has only its preview and isn't allowed
+/// refuses them all, so no batch is exported in part.
 pub fn prepare_batch(session: &mut crate::Session, ids: &[lightcraft_catalog::PhotoId], o: &ExportOptions) -> Result<Vec<PreparedExport>, String> {
+    super::preview_only::check(&session.catalog, ids, o)?;
     let guard = std::sync::Arc::new(session.original_guard());
     // the whole batch goes to one dated folder: the time is read once
     let now = super::place::local_now();
@@ -395,6 +407,7 @@ fn prepare_guarded(
         // (HDR files are written without alpha: their transparent areas stay on white)
         let alpha = o.format.keeps_alpha() && !o.hdr_output();
         let alpha_file = can_carry_alpha(&p.format);
+        let preview = super::PreviewUse::of(p, o);
         let mut job = session.export_job_with_alpha(id, w, h, o.effective_space(), o.effective_depth(), alpha)?;
         job.request.exact_size = true;
         job.key ^= 0x86e2_fadc_0917_b435;
@@ -411,10 +424,13 @@ fn prepare_guarded(
         // a file that can carry transparency, exported to a format that keeps it, is scheduled with its
         // alpha planes
         let weight = if alpha && alpha_file { with_alpha } else { weight };
+        let preview = std::sync::Arc::new(preview);
+        preview.guard(session, &mut job);
         let hdr_job = if gain_map {
             let mut hdr = session.export_job(id, w, h, o.effective_space(), OutputDepth::F32Hdr)?;
             hdr.request.exact_size = true;
             hdr.key ^= 0x86e2_fadc_0917_b435;
+            preview.guard(session, &mut hdr);
             Some(hdr)
         } else {
             None
@@ -426,6 +442,7 @@ fn prepare_guarded(
                 warn_on_proxy: alpha && alpha_file,
                 keeps_alpha: alpha && alpha_file,
                 alpha_refusal,
+                preview,
                 meta,
                 opts,
                 locations_unknown,
@@ -612,7 +629,7 @@ impl PreparedExport {
 
     fn render_clipboard(self, cancel: &std::sync::atomic::AtomicBool) -> Result<Option<super::Rgba8>, String> {
         let Work::Render(work) = self.work else { return Err("only a rendered photo can be copied".into()) };
-        let RenderWork { mut job, opts, .. } = *work;
+        let RenderWork { mut job, opts, preview, .. } = *work;
         if opts.effective_depth() != OutputDepth::U8 || opts.effective_space() != super::OutputSpace::Srgb || opts.hdr_output() {
             return Err("the clipboard needs an 8-bit sRGB photo".into());
         }
@@ -627,7 +644,11 @@ impl PreparedExport {
                 .transpose()?;
             // the clipboard image is opaque: transparency stays composited onto white
             job.request.alpha = false;
-            let mut image = job.run().rendered?.image;
+            let rendered = job.run().rendered;
+            if let Some(why) = preview.refused() {
+                return Err(why);
+            }
+            let mut image = rendered?.image;
             super::encoding::finish_8bit_in_place(&mut image, &opts, logo.as_deref());
             Ok(Some(image))
         })?

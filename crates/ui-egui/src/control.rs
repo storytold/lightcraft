@@ -483,8 +483,8 @@ fn command_request(req: &ControlRequest) -> Result<(&str, Value), &'static str> 
     Ok((id, params))
 }
 
-/// Whether a dialog confirmed over the control channel stays open: the import review, the rule editor and the
-/// one-line prompts stay open on an error, as with their buttons.
+/// Whether a dialog confirmed over the control channel stays open: the import review, the export, the rule editor and
+/// the one-line prompts stay open on an error, as with their buttons.
 fn dialog_stays_open<T>(app: &LightcraftApp, d: &crate::state::Dialog, r: &Result<T, String>) -> bool {
     (r.is_err()
         // (an album dialog or a prompt asked in another library closes: nothing makes it go through)
@@ -494,6 +494,7 @@ fn dialog_stays_open<T>(app: &LightcraftApp, d: &crate::state::Dialog, r: &Resul
             || matches!(
                 d,
                 crate::state::Dialog::Import { .. }
+                    | crate::state::Dialog::Export { .. }
                     | crate::state::Dialog::SamModel { .. }
                     | crate::state::Dialog::SmartRules { .. }
                     | crate::state::Dialog::SaveEffect { .. }
@@ -1015,15 +1016,7 @@ pub fn default_export_dir() -> String {
 
 /// The selection in export order, used for both immediate and deferred exports.
 pub(crate) fn export_selection(app: &mut LightcraftApp) -> Vec<lightcraft_catalog::PhotoId> {
-    if app.session.selection.ids.is_empty() {
-        return app.session.active().into_iter().collect();
-    }
-    // Batch order (and `{seq}`) follows the grid order.
-    let sel: std::collections::HashSet<_> = app.session.selection.ids.iter().copied().collect();
-    let mut ids: Vec<_> = app.session.visible().iter().copied().filter(|id| sel.contains(id)).collect();
-    let shown: std::collections::HashSet<_> = ids.iter().copied().collect();
-    ids.extend(app.session.selection.ids.iter().filter(|id| !shown.contains(id)));
-    ids
+    app.session.export_selection()
 }
 
 /// Export `ids` here and now, on this thread. As in the background and in a headless export, a photo of a batch that fails
@@ -1052,7 +1045,7 @@ fn export_here(
 
 /// Export the selected photos (UI command `app.export`). Params: see
 /// [`lightcraft_engine::export::ExportOptions::from_json`], plus `dir` (output folder) or `path`
-/// (exact output file, single photo), `ids` (default: the selection, else the active photo).
+/// (exact output file, single photo), `ids` or, for one photo, `id` (default: the selection, else the active photo).
 pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     use lightcraft_engine::export::{Destination, ExportOptions};
     let p = &app.session.export_params(p)?;
@@ -1066,11 +1059,17 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
             .iter()
             .map(|v| v.as_u64().map(lightcraft_catalog::PhotoId).ok_or("app.export: `ids` must be photo ids (whole numbers)"))
             .collect::<Result<_, _>>()?,
-        None => export_selection(app),
+        None => match p.get("id").filter(|v| !v.is_null()) {
+            Some(v) => vec![v.as_u64().map(lightcraft_catalog::PhotoId).ok_or("app.export: `id` must be a photo id (a whole number)")?],
+            None => export_selection(app),
+        },
     };
     if ids.is_empty() {
-        return Err("no photo selected".into());
+        return Err(
+            if p.get("ids").is_some_and(Value::is_array) { "app.export: `ids` is empty: nothing was exported" } else { "no photo selected" }.into()
+        );
     }
+    crate::dialogs::check_preview_only(&app.session.catalog, &ids, &opts)?;
     // An exact output file needs no folder. A folder given but left blank (the Export dialog's Folder
     // field cleared) is an error, like Lightroom refusing to export to an unspecified folder, rather
     // than a silent write into the working directory. No folder at all (e.g. File → Export with
@@ -1106,7 +1105,7 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
     let warning = lightcraft_engine::export::subfolder_album_warning_for(&app.session, &opts, &to, &ids);
     let mut out = if background {
         crate::export_task::check_room(app)?;
-        let items = lightcraft_engine::export::prepare_batch(&mut app.session, &ids, &opts)?;
+        let items = lightcraft_engine::export::prepare_background(&mut app.session, &ids, &opts)?;
         crate::export_task::start(app, items, opts, to, after, warning.clone())?
     } else {
         let after = match after {
@@ -1132,8 +1131,10 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
     // remember for Export with Previous (and to prefill the dialog)
     let mut last = p.clone();
     if let Some(o) = last.as_object_mut() {
+        o.remove("id");
         o.remove("ids");
         o.remove("path");
+        o.remove(lightcraft_engine::export::ALLOW_PREVIEW_ONLY);
         o.insert("dir".into(), json!(dir));
     }
     app.session.last_export = Some(last);

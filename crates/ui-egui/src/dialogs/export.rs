@@ -12,11 +12,26 @@ pub(super) fn copy_photo(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &sup
     if !opts.format.is_rendered() {
         return;
     }
+    // `app.copyPhoto` copies the photo as it is shown; this button stands beside the dialog's question, so it follows it.
+    // The answer is for the photos the dialog names: the active one may be outside the selection
+    let active: Vec<_> = app.session.active().into_iter().collect();
+    let asked = preview_only_photos(app, None);
+    let allow_preview_only = preview_only_allowed(app, opts, None) && active.iter().all(|id| asked.ids.contains(id));
+    if let Err(e) = check_preview_only(&app.session.catalog, &active, &ExportOptions { allow_preview_only, ..opts.clone() }) {
+        return app.toast_error(ctx, e);
+    }
+    let allowed: Result<Vec<_>, _> = active.iter().filter(|_| allow_preview_only).map(|id| preview_only_permission(app, &asked, *id)).collect();
+    let allowed = match allowed {
+        Ok(allowed) => allowed,
+        Err(e) => return app.toast_error(ctx, e),
+    };
     // The clipboard never receives file metadata, destinations or naming preferences.
     let pixels = ExportOptions { metadata: MetadataPolicy::None, ..opts.clone() };
     let mut params = export_dialog_params(&pixels, *full_size, resize, 0);
     if let Some(fields) = params.as_object_mut() {
         fields.retain(|key, _| crate::export_task::clipboard_option(key));
+        // (a raw the check above knows nothing about can turn out to have only its embedded JPEG while it is rendered)
+        fields.insert(lightcraft_engine::export::ALLOW_PREVIEW_ONLY.into(), allowed.into());
     }
     if let Err(e) = app.run("app.copyPhoto", params) {
         app.toast_error(ctx, e);
@@ -262,6 +277,138 @@ pub(super) fn size_limit_tight(
         largest.unwrap_or(0)
     });
     size_limit_is_tight(limit_kb, pixels)
+}
+
+/// The photos of this export that have only the camera's embedded JPEG to export from (issue #7062). `photos` are the
+/// ones the dialog holds; without them it exports the live selection.
+pub(super) fn preview_only_photos(
+    app: &mut LightcraftApp,
+    photos: Option<&[lightcraft_catalog::PhotoId]>,
+) -> std::sync::Arc<lightcraft_engine::export::PreviewOnlyPhotos> {
+    let s = &app.session;
+    let live = photos.is_none().then_some((&s.selection.ids, s.selection.active));
+    // (another library's catalog can be at the same revision, and so can this one after Reload from Disk)
+    let reads = lightcraft_engine::cmd::reload::reads(s);
+    app.caches.export_preview_only(&s.catalog, (s.library_generation(), reads, photos, live), || {
+        let ids = photos.map_or_else(|| s.selected(), <[lightcraft_catalog::PhotoId]>::to_vec);
+        lightcraft_engine::export::PreviewOnlyPhotos::to_allow(s, &ids)
+    })
+}
+
+/// Whether the open dialog's permission to export [`preview_only_photos`] (`opts.allow_preview_only`) is on and holds:
+/// not when it was given for other photos (the selection or the library changed under the dialog) or other files (one was
+/// replaced and read again), nor when the export doesn't render.
+fn preview_only_allowed(
+    app: &mut LightcraftApp,
+    opts: &lightcraft_engine::export::ExportOptions,
+    photos: Option<&[lightcraft_catalog::PhotoId]>,
+) -> bool {
+    let found = preview_only_photos(app, photos);
+    let (library, asked) = &app.caches.export_preview_only_asked;
+    let same_photos = *library == app.session.library_generation() && asked.same_files(&found);
+    same_photos && opts.allow_preview_only && opts.format.is_rendered()
+}
+
+/// The photos the open dialog's permission is for, as `allowPreviewOnly` lists them: [`preview_only_photos`] while it
+/// holds ([`preview_only_allowed`]).
+pub(crate) fn preview_only_approved(
+    app: &mut LightcraftApp,
+    opts: &lightcraft_engine::export::ExportOptions,
+    photos: Option<&[lightcraft_catalog::PhotoId]>,
+) -> Result<Vec<serde_json::Value>, String> {
+    if !preview_only_allowed(app, opts, photos) {
+        return Ok(Vec::new());
+    }
+    let found = preview_only_photos(app, photos);
+    found.ids.iter().map(|id| preview_only_permission(app, &found, *id)).collect()
+}
+
+/// The permission given for photo `id` of `found`, as `allowPreviewOnly` lists it: with the file it was given for
+/// ([`note_preview_only_files`]) when the library has no hash to tell that by.
+fn preview_only_permission(
+    app: &LightcraftApp,
+    found: &lightcraft_engine::export::PreviewOnlyPhotos,
+    id: lightcraft_catalog::PhotoId,
+) -> Result<serde_json::Value, String> {
+    if !found.unhashed.contains_key(&id) {
+        return Ok(serde_json::json!(id));
+    }
+    let Some(files) = app.caches.export_preview_only_files.as_ref().and_then(|files| files.get()) else {
+        return Err(crate::i18n::tr("The original files are still being checked. Try again in a moment.").to_string());
+    };
+    Ok(serde_json::json!({"id": id, "file": files.get(&id).map_or("", String::as_str)}))
+}
+
+/// Before the permission can be given: a worker notes which files the photos have that the library has no hash of, so
+/// that another one put in place of one of them from then on isn't taken for it.
+fn note_preview_only_files(app: &mut LightcraftApp, ctx: &egui::Context, found: &lightcraft_engine::export::PreviewOnlyPhotos) {
+    // (a new one each time: what a worker still finds for other photos isn't for these)
+    let noted = std::sync::Arc::new(std::sync::OnceLock::new());
+    app.caches.export_preview_only_files = Some(noted.clone());
+    if found.unhashed.is_empty() {
+        return;
+    }
+    let (paths, looked) = (found.unhashed.clone(), noted.clone());
+    let look = move || {
+        let _ = looked.set(lightcraft_engine::export::allowed_files(&paths));
+    };
+    if let Err(e) = crate::tasks::spawn(app, "Checking original files", Some("fileCheck"), look, |_, _, ()| {}) {
+        // (no file is known, so the export refuses each of them)
+        let _ = noted.set(Default::default());
+        app.toast_error(ctx, e);
+    }
+}
+
+/// Whether the permission has to wait: it is for the files [`note_preview_only_files`] finds, and it hasn't yet.
+fn checking_preview_only_files(app: &LightcraftApp, found: &lightcraft_engine::export::PreviewOnlyPhotos) -> bool {
+    !found.unhashed.is_empty() && app.caches.export_preview_only_files.as_ref().is_none_or(|files| files.get().is_none())
+}
+
+/// [`preview_only_photos`] for the dialog to show, with a permission that doesn't hold ([`preview_only_allowed`]) taken
+/// back: from here on it is asked for these photos. A `measuring` pass works on a copy of `opts` that is thrown away, so
+/// it doesn't count as having asked: the pass that follows would take the old permission for one given for these photos.
+fn settle_preview_only(
+    app: &mut LightcraftApp,
+    measuring: bool,
+    opts: &mut lightcraft_engine::export::ExportOptions,
+    photos: Option<&[lightcraft_catalog::PhotoId]>,
+) -> std::sync::Arc<lightcraft_engine::export::PreviewOnlyPhotos> {
+    opts.allow_preview_only = preview_only_allowed(app, opts, photos);
+    let found = preview_only_photos(app, photos);
+    let library = app.session.library_generation();
+    let (asked_library, asked) = &app.caches.export_preview_only_asked;
+    if !measuring && (*asked_library != library || !asked.same_files(&found)) {
+        app.caches.export_preview_only_asked = (library, found.clone());
+        app.caches.export_preview_only_files = None;
+    }
+    found
+}
+
+/// The photos of `found`, as many as a message has room for: "A.NEF, B.NEF and 3 more".
+fn preview_only_names(found: &lightcraft_engine::export::PreviewOnlyPhotos) -> String {
+    let names = found.names.join(", ");
+    match found.unnamed() {
+        0 => names,
+        more => crate::i18n::tr_format!("{names} and {more} more", names = names, more = more),
+    }
+}
+
+/// The checkbox that allows an export from embedded previews; the refusal names it.
+const ALLOW_PREVIEW_ONLY_LABEL: &str = "Export from the embedded JPEG preview";
+
+/// Refuse an export from embedded previews that wasn't allowed, in the user's language. (The engine refuses it too, for
+/// every other way to export.)
+pub(crate) fn check_preview_only(
+    cat: &lightcraft_catalog::Catalog,
+    ids: &[lightcraft_catalog::PhotoId],
+    opts: &lightcraft_engine::export::ExportOptions,
+) -> Result<(), String> {
+    let Some(found) = lightcraft_engine::export::PreviewOnlyPhotos::refused(cat, ids, opts) else { return Ok(()) };
+    Err(crate::i18n::tr_format!(
+        "Nothing was exported: only the camera's embedded JPEG preview can be read from {names}, not the raw data. To export from the preview, turn on “{option}” in the Export dialog (`allowPreviewOnly`). If the file can be read by now, use Reload from Disk first.",
+        names = preview_only_names(&found),
+        option = crate::i18n::tr(ALLOW_PREVIEW_ONLY_LABEL)
+    ))
 }
 
 /// The 16-bit note: LZW's byte dictionary does worse on 16-bit samples than storing them, so

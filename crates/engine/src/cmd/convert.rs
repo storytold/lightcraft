@@ -656,6 +656,8 @@ fn edit_external(s: &mut Session, p: &Value) -> Result<Value> {
         color_space: space,
         naming: "{name}-Edit".into(),
         conflict: crate::export::Conflict::Unique,
+        // Edit In makes a copy of the photo as it is shown and edited here, also from an embedded preview
+        allow_preview_only: true,
         ..Default::default()
     };
     // An edit in progress on any of the photos is committed before the first copy is rendered: Auto Sync carries it to

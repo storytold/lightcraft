@@ -138,6 +138,9 @@ fn load_bytes_now(
         let mut raw = match decoded.map_err(|e| preview_reason(&bytes, e)) {
             Ok(r) => r,
             Err(Ok(why)) => {
+                if let Some(asked) = with.preview {
+                    asked.check(&bytes)?;
+                }
                 // show the camera's embedded JPEG (rendered, not raw) until the variant is supported
                 return load_embedded_preview(&bytes, max_edge)
                     .map(|(img, info)| (img, None, info, false))

@@ -9,9 +9,10 @@ use craft::ui::pickers::Select;
 use craft::ui::text::{NumberField, TextField};
 use craft::ui::value_drag::Slider;
 use lightcraft_catalog::PhotoId;
-use lightcraft_engine::export::{ExportOptions, Resize};
+use lightcraft_engine::export::{ExportOptions, PreviewOnlyPhotos, Resize};
 use serde_json::json;
 
+use super::{ALLOW_PREVIEW_ONLY_LABEL, checking_preview_only_files, note_preview_only_files, preview_only_names, settle_preview_only};
 use super::{LIMIT_KB, QUALITY, START_NUMBER, WM_IMAGE_WIDTH, WM_INSET_X, WM_INSET_Y, WM_OPACITY, WM_POSITIONS, WM_SIZE};
 use super::{LightcraftApp, Tokens, export_dialog_params, export_size, preset_lzw_note, size_limit_tight, tiff_lzw_note, watermark_preview};
 use crate::dialogs::frame::trailing_button_row;
@@ -194,10 +195,37 @@ fn naming_tags(ui: &mut egui::Ui) -> bool {
 
 /// The body of the Export dialog.
 pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
-    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     if craft::ui::runtime::measure::active(ui.ctx()) {
         ui.disable();
     }
+    let Dialog::Export { opts, photos, .. } = &mut *dlg else { return };
+    let measuring = craft::ui::runtime::measure::active(ui.ctx());
+    let found = settle_preview_only(app, measuring, opts, photos.as_ref().map(|(_, ids)| ids.as_slice()));
+    if found.ids.is_empty() {
+        settings_rows(app, ui, t, dlg);
+        return;
+    }
+    // The question about embedded previews stays beside the export buttons: in a window too short for the whole dialog
+    // the settings above it scroll on their own.
+    let height_id = egui::Id::unique("lightcraft.export.settings-height");
+    let max_height = ui.data(|d| d.get_temp::<f32>(height_id)).map_or(f32::INFINITY, |h| crate::dialogs::list_height(ui, h));
+    let settings = egui::ScrollArea::vertical().id_salt("exportSettings").max_height(max_height).auto_shrink([false, true]);
+    let height = settings.show(ui, |ui| settings_rows(app, ui, t, dlg)).content_size.y;
+    if !measuring && !ui.is_sizing_pass() {
+        ui.data_mut(|d| d.insert_temp(height_id, height));
+    }
+    if let Dialog::Export { opts, .. } = dlg {
+        if !measuring && opts.format.is_rendered() && app.caches.export_preview_only_files.is_none() {
+            note_preview_only_files(app, ui.ctx(), &found);
+        }
+        let checking = checking_preview_only_files(app, &found);
+        export_preview_only_rows(ui, t, opts, &found, checking);
+    }
+}
+
+/// The settings of the Export dialog.
+fn settings_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let Dialog::Export { opts, full_size, resize, preset_name, limit_kb, dir, photos } = dlg else { return };
     let held = photos.as_ref().map(|(_, ids)| ids.as_slice());
     let n = photos.as_ref().map_or_else(|| app.session.selection.ids.len().max(1), |(_, ids)| ids.len());
@@ -205,7 +233,14 @@ pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: 
     // (photos of a library that is no longer open: their ids name others now, or none)
     let here = app.session.library_generation();
     let sized: Option<&[PhotoId]> = photos.as_ref().map(|(library, ids)| if *library == here { ids.as_slice() } else { &[] });
-    super::size_estimate::show(app, ui, t, count, &export_dialog_params(opts, *full_size, resize, *limit_kb), sized);
+    let mut params = export_dialog_params(opts, *full_size, resize, *limit_kb);
+    // (as for the export itself; while the files are still checked the permission can't be given)
+    if let Ok(approved) = super::preview_only_approved(app, opts, held)
+        && !approved.is_empty()
+    {
+        params[lightcraft_engine::export::ALLOW_PREVIEW_ONLY] = json!(approved);
+    }
+    super::size_estimate::show(app, ui, t, count, &params, sized);
     export_preset_row(app, ui, opts, full_size, resize, limit_kb);
     ui.add_space(gap.row);
     export_format_rows(app, ui, t, opts, held);
@@ -227,6 +262,33 @@ pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: 
     export_naming_rows(ui, opts);
     export_destination_rows(app, ui, t, opts, dir);
     export_save_preset_row(app, ui, opts, *full_size, resize, *limit_kb, preset_name);
+}
+
+/// Export dialog: which photos would be exported from the camera's embedded JPEG because their raw data can't be
+/// decoded, and the choice to do so, off each time the dialog opens. Nothing for an export that doesn't render or has
+/// no such photo; a choice made for other photos doesn't hold ([`settle_preview_only`]). While `checking` which files it
+/// would be for ([`checking_preview_only_files`]) it can't be made.
+fn export_preview_only_rows(ui: &mut egui::Ui, t: &Tokens, opts: &mut ExportOptions, found: &PreviewOnlyPhotos, checking: bool) {
+    if !opts.format.is_rendered() {
+        return;
+    }
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    ui.add_space(gap.tight);
+    let text = crate::i18n::tr_format!(
+        "Only the camera's embedded JPEG preview can be read from {names}, not the raw data. An export is made from that JPEG, which already includes the camera's picture style (e.g. Monochrome) and white balance.",
+        names = preview_only_names(found)
+    );
+    let shown = caution_note(ui, t, &text);
+    register("notice:previewOnly:export", &shown);
+    let id = "check:exportAllowPreviewOnly";
+    let choice = Checkbox::new(Bind::bound(&mut opts.allow_preview_only)).id_salt(id).label(crate::i18n::tr(ALLOW_PREVIEW_ONLY_LABEL).to_owned());
+    register(id, &choice.enabled(!checking).show(ui).response);
+    if checking {
+        let line = ui.label(egui::RichText::new(crate::i18n::tr("Checking original files…")).color(t.text_dim));
+        if crate::panels::detail::host::live(ui) {
+            crate::widgets::announce_live(&line);
+        }
+    }
 }
 
 /// Export dialog: load a built-in or saved set of options.
@@ -272,7 +334,8 @@ fn export_preset_row(
             *full_size = o.resize.is_none();
             *resize = o.resize.unwrap_or_default();
             *limit_kb = o.limit_kb.unwrap_or(0);
-            *opts = o;
+            // about these photos, not a setting: a preset leaves it as it is
+            *opts = ExportOptions { allow_preview_only: opts.allow_preview_only, ..o };
         }
     });
 }
@@ -434,15 +497,20 @@ fn export_quality_rows(ui: &mut egui::Ui, t: &Tokens, opts: &mut ExportOptions, 
 /// few bytes per pixel break skies into flat blocks.
 fn export_limit_warning(ui: &mut egui::Ui, t: &Tokens) {
     let warn = "At this size the limit leaves little data per pixel, so skies and other smooth areas can turn blotchy. A smaller size or a larger limit keeps more quality.";
-    // the sentence is in the text colour (the caution colour is under 4.5:1 on the light themes);
-    // the mark in front of it carries the caution colour
+    caution_note(ui, t, crate::i18n::tr(warn));
+}
+
+/// A caution of the Export dialog, announced to screen readers when it appears. The sentence is in the text colour (the
+/// caution colour is under 4.5:1 on the light themes); the mark in front of it carries the caution colour.
+fn caution_note(ui: &mut egui::Ui, t: &Tokens, text: &str) -> egui::Response {
     let mut job = egui::text::LayoutJob::default();
     egui::RichText::new("⚠ ").color(t.caution).append_to(&mut job, ui.style(), egui::FontSelection::Default, egui::Align::LEFT);
-    egui::RichText::new(crate::i18n::tr(warn)).color(t.text).append_to(&mut job, ui.style(), egui::FontSelection::Default, egui::Align::LEFT);
+    egui::RichText::new(text).color(t.text).append_to(&mut job, ui.style(), egui::FontSelection::Default, egui::Align::LEFT);
     let shown = ui.add(egui::Label::new(job).wrap());
     if crate::panels::detail::host::live(ui) {
         crate::widgets::announce_live(&shown);
     }
+    shown
 }
 
 /// Export dialog: sharpening, metadata and the watermark of a rendered photo.
@@ -879,6 +947,10 @@ mod sdk_export_tests {
     type Writes = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
 
     fn fixture() -> (Headless, Writes) {
+        fixture_of(lightcraft_engine::Session::with_demo())
+    }
+
+    fn fixture_of(session: lightcraft_engine::Session) -> (Headless, Writes) {
         let writes: Writes = Arc::default();
         let output = writes.clone();
         let services = Services {
@@ -890,7 +962,7 @@ mod sdk_export_tests {
             })),
             ..Default::default()
         };
-        let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+        let mut app = LightcraftApp::new(session, services);
         app.ui.view = crate::state::ViewMode::PhotoGrid;
         let mut h = Headless::new(app, [1600.0, 1500.0], 1.0);
         h.settle(T);
@@ -1198,6 +1270,512 @@ mod sdk_export_tests {
         assert!(written.iter().all(|(path, _)| path.starts_with("/lc-sdk-export-fixture/corrected/")));
         drop(written);
         h.settle(T);
+    }
+
+    /// Issue #7062: a raw shown only from its embedded JPEG isn't exported until its checkbox is turned on, alone or in
+    /// a batch, and the choice is for that one export: the next one, with the same settings, starts without it,
+    /// also Export with Previous.
+    #[test]
+    fn a_preview_only_raw_is_exported_only_when_the_checkbox_is_on() {
+        let (mut h, writes) = fixture();
+        let ids: Vec<_> = h.app.session.visible_cloned().into_iter().take(2).collect();
+        let p = h.app.session.catalog.photo(ids[1]).unwrap().clone();
+        ask(&mut h, "engine.execute", json!({"command": "library.select", "params": {"ids": [ids[0].0, ids[1].0]}}));
+        h.settle(T);
+        let shown = |h: &Headless, id: &str| h.app.widgets.iter().any(|(key, _)| key == id);
+        assert!(!shown(&h, "check:exportAllowPreviewOnly"), "nothing to ask about photos that are developed from their own data");
+        let preview_only = |h: &mut Headless, id: lightcraft_catalog::PhotoId, file: &str| {
+            let p = h.app.session.catalog.photo(id).unwrap().clone();
+            let op = lightcraft_catalog::Op::SetContent {
+                id,
+                width: p.width,
+                height: p.height,
+                file_size: p.file_size,
+                content_hash: Some(file.into()),
+                preview_only: Some("Nikon High Efficiency NEF".into()),
+                preview_checked: lightcraft_catalog::APP_VERSION.into(),
+            };
+            h.app.session.catalog.apply(op).unwrap();
+        };
+        preview_only(&mut h, ids[1], "a");
+        h.settle(T);
+        assert!(shown(&h, "notice:previewOnly:export") && !opts(&h).allow_preview_only);
+
+        click(&mut h, "button:dialogOk");
+        assert!(h.app.ui.dialog.is_some(), "the refused export leaves the dialog open, to choose");
+        assert!(h.app.ui.toast.as_ref().is_some_and(|t| t.0.contains(&p.file_name)), "{:?}", h.app.ui.toast);
+        assert!(h.app.export.is_none() && writes.lock().unwrap().is_empty() && h.app.session.last_export.is_none());
+
+        let refused = h.request("ui.dialog.confirm", json!({}), T);
+        assert!(!refused["error"].is_null() && h.app.ui.dialog.is_some(), "over the control channel too: {refused}");
+
+        click(&mut h, "check:exportAllowPreviewOnly");
+        assert!(opts(&h).allow_preview_only);
+        // the permission is for this photo: with another one beside it the question is asked again
+        preview_only(&mut h, ids[0], "b");
+        h.settle(T);
+        assert!(!opts(&h).allow_preview_only);
+        click(&mut h, "check:exportAllowPreviewOnly");
+        // and for the files it was asked about: not for another one put in place of one of them and read
+        preview_only(&mut h, ids[1], "c");
+        let refused = h.request("ui.dialog.confirm", json!({}), T);
+        assert!(!refused["error"].is_null() && h.app.ui.dialog.is_some(), "{refused}");
+        h.settle(T);
+        assert!(!opts(&h).allow_preview_only);
+        click(&mut h, "check:exportAllowPreviewOnly");
+        click(&mut h, "button:dialogOk");
+        assert!(h.app.ui.dialog.is_none());
+        assert!(h.step_until(T, |h| h.app.export.is_none()));
+        assert_eq!(writes.lock().unwrap().len(), 2);
+
+        // (a folder that exists, so that the command doesn't ask for another one; the writer is in memory)
+        h.app.session.last_export.as_mut().unwrap()["dir"] = json!(std::env::temp_dir().to_string_lossy());
+        let refused = h.request("engine.execute", json!({"command": "app.exportPrevious", "params": {}}), T);
+        assert!(refused["error"].to_string().contains(&p.file_name), "{refused}");
+        ask(&mut h, "engine.execute", json!({"command": "dialog.export", "params": {}}));
+        assert!(!opts(&h).allow_preview_only);
+        assert_eq!(writes.lock().unwrap().len(), 2);
+        h.settle(T);
+    }
+
+    /// A CR3 without raw data LightCraft can read: only its embedded `w` × `h` JPEG.
+    fn cr3_with_preview(w: u16, h: u16) -> Vec<u8> {
+        use lightcraft_codecs::{ChromaSubsampling, EncodeImage, Samples, encode_jpeg};
+        let px: Vec<u8> = (0..u32::from(w) * u32::from(h)).flat_map(|i| [(i % 251) as u8, 128, 200]).collect();
+        let jpeg = encode_jpeg(&EncodeImage::new(w.into(), h.into(), 3, Samples::U8(&px)), 90, ChromaSubsampling::S444, &Default::default()).unwrap();
+        let mut b = b"\0\0\0\x18ftypcrx \0\0\0\x01crx isom".to_vec();
+        b.extend_from_slice(&((24 + jpeg.len()) as u32).to_be_bytes());
+        b.extend_from_slice(b"PRVW\0\0\0\0\0\x01");
+        b.extend_from_slice(&w.to_be_bytes());
+        b.extend_from_slice(&h.to_be_bytes());
+        b.extend_from_slice(b"\0\x01");
+        b.extend_from_slice(&(jpeg.len() as u32).to_be_bytes());
+        b.extend_from_slice(&jpeg);
+        b
+    }
+
+    /// A library of two raws that have only their embedded JPEG: one listed as such, and one it takes for a raw that can be
+    /// decoded.
+    fn named_and_unlisted(dir: &std::path::Path) -> (lightcraft_engine::Session, [lightcraft_catalog::PhotoId; 2]) {
+        let mut session = lightcraft_engine::Session::new().with_fs();
+        let mut import = |name: &str, width: u16| {
+            let path = dir.join(name);
+            std::fs::write(&path, cr3_with_preview(width, 64)).unwrap();
+            let r = session.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
+            lightcraft_catalog::PhotoId(r["imported"][0].as_u64().unwrap())
+        };
+        let (named, unlisted) = (import("named.cr3", 96), import("unlisted.cr3", 80));
+        let p = session.catalog.photo(unlisted).unwrap().clone();
+        let op = lightcraft_catalog::Op::SetContent {
+            id: unlisted,
+            width: p.width,
+            height: p.height,
+            file_size: p.file_size,
+            content_hash: p.content_hash.clone(),
+            preview_only: None,
+            preview_checked: String::new(),
+        };
+        session.catalog.apply(op).unwrap();
+        (session, [named, unlisted])
+    }
+
+    /// One of a few files of the same size and dates, which differ in a byte outside the picture: each can be exported.
+    fn write_one_of(path: &std::path::Path, last: u8) {
+        let mut raw = cr3_with_preview(96, 64);
+        raw.extend_from_slice(b"\0\0\0\x0cmdat\0\0\0");
+        raw.push(last);
+        std::fs::write(path, raw).unwrap();
+        let at = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        std::fs::OpenOptions::new().write(true).open(path).unwrap().set_modified(at).unwrap();
+    }
+
+    /// The Export dialog for the raw at `path`, of which the library has no hash.
+    fn fixture_without_a_hash(path: &std::path::Path) -> (Headless, Writes) {
+        let mut session = lightcraft_engine::Session::new().with_fs();
+        let r = session.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
+        let id = lightcraft_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
+        let p = session.catalog.photo(id).unwrap().clone();
+        assert!(p.preview_only.is_some());
+        let op = lightcraft_catalog::Op::SetContent {
+            id,
+            width: p.width,
+            height: p.height,
+            file_size: p.file_size,
+            content_hash: None,
+            preview_only: p.preview_only.clone(),
+            preview_checked: lightcraft_catalog::APP_VERSION.into(),
+        };
+        session.catalog.apply(op).unwrap();
+        let (mut h, writes) = fixture_of(session);
+        ask(&mut h, "engine.execute", json!({"command": "library.select", "params": {"ids": [id.0]}}));
+        h.settle(T);
+        (h, writes)
+    }
+
+    /// The library may have no hash of a raw's file (a Lightroom import reads its headers only). The permission is for the
+    /// file there when the checkbox is turned on: another one of the same size and dates, put at its place or written into
+    /// it before the export is confirmed, isn't exported.
+    #[test]
+    fn a_file_replaced_after_the_checkbox_is_turned_on_is_not_exported() {
+        for replaced in [None, Some("another file"), Some("written into")] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("headers.cr3");
+            write_one_of(&path, 0);
+            let (mut h, writes) = fixture_without_a_hash(&path);
+            click(&mut h, "check:exportAllowPreviewOnly");
+            assert!(h.settle(T) && opts(&h).allow_preview_only);
+            // (as if confirmed before the worker had looked at the file: it has to wait)
+            let noted = h.app.caches.export_preview_only_files.replace(Arc::default());
+            let early = h.request("ui.dialog.confirm", json!({}), T);
+            assert!(!early["error"].is_null() && h.app.ui.dialog.is_some(), "{early}");
+            h.app.caches.export_preview_only_files = noted;
+            match replaced {
+                Some("another file") => {
+                    std::fs::rename(&path, dir.path().join("aside.cr3")).unwrap();
+                    write_one_of(&path, 1);
+                }
+                Some(_) => write_one_of(&path, 1),
+                None => {}
+            }
+            click(&mut h, "button:dialogOk");
+            assert!(h.app.ui.dialog.is_none(), "{:?}", h.app.ui.toast);
+            assert!(h.step_until(T, |h| h.app.export.is_none()));
+            let result = h.app.last_export_result.clone().unwrap();
+            assert_eq!(writes.lock().unwrap().len(), usize::from(replaced.is_none()), "{replaced:?}: {result}");
+            assert_eq!(result["files"][0]["error"].is_string(), replaced.is_some(), "{replaced:?}: {result}");
+        }
+    }
+
+    /// Reload from Disk of a file replaced by another of the same size and date can change nothing in a library that has no
+    /// hash of it. The permission was for the file before: it is asked for again, and then holds for the new one.
+    #[test]
+    fn a_reloaded_file_is_asked_about_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("headers.cr3");
+        write_one_of(&path, 0);
+        let (mut h, writes) = fixture_without_a_hash(&path);
+        // (as a Lightroom import leaves it: a reload that finds the same size and date gives it no hash)
+        let mut p = (**h.app.session.catalog.photo(h.app.session.active().unwrap()).unwrap()).clone();
+        let id = h.app.session.catalog.alloc_photo_id();
+        p.id = id;
+        let lightcraft_catalog::Source::File { path: file } = p.source.clone() else { panic!("a file") };
+        let modified = Duration::from_secs(1_700_000_000);
+        p.header_probe_source = Some(Box::new(lightcraft_catalog::HeaderProbeSource { path: file, modified }));
+        h.app.session.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        ask(&mut h, "engine.execute", json!({"command": "library.select", "params": {"ids": [id.0]}}));
+        h.settle(T);
+        click(&mut h, "check:exportAllowPreviewOnly");
+        assert!(h.settle(T) && opts(&h).allow_preview_only);
+
+        std::fs::rename(&path, dir.path().join("aside.cr3")).unwrap();
+        write_one_of(&path, 1);
+        h.app.run("photo.reload", json!({"ids": [id.0]})).unwrap();
+        assert!(h.settle(T));
+        assert!(h.app.session.catalog.photo(id).unwrap().content_hash.is_none(), "the library can't tell the files apart");
+        assert!(!opts(&h).allow_preview_only);
+
+        click(&mut h, "check:exportAllowPreviewOnly");
+        click(&mut h, "button:dialogOk");
+        assert!(h.app.ui.dialog.is_none(), "{:?}", h.app.ui.toast);
+        assert!(h.step_until(T, |h| h.app.export.is_none()));
+        assert_eq!(writes.lock().unwrap().len(), 1, "{:?}", h.app.last_export_result);
+    }
+
+    /// The look at the files can read whole raws, also after the dialog is closed: the activity stack lists it meanwhile.
+    #[test]
+    fn looking_at_the_files_shows_in_the_activity_stack() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("headers.cr3");
+        write_one_of(&path, 0);
+        let (mut h, _) = fixture_without_a_hash(&path);
+        let listed = |h: &Headless| h.app.session.activity.list().iter().any(|t| t.kind == "fileCheck");
+        assert!(!listed(&h));
+        let (ctx, found) = (h.view.ctx.clone(), h.app.caches.export_preview_only_asked.1.clone());
+        super::note_preview_only_files(&mut h.app, &ctx, &found);
+        assert!(listed(&h));
+        // (closed without a click: the dialog changes its height when the worker ends, which can move the button away)
+        h.app.ui.dialog = None;
+        assert!(h.settle(T) && !listed(&h));
+    }
+
+    /// The checkbox can't be turned on before the worker has looked at the file, and says so: a click doesn't count for
+    /// another file put at its place before the worker opens it. A dialog opened later looks again.
+    #[test]
+    fn the_checkbox_waits_until_the_file_has_been_looked_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("headers.cr3");
+        write_one_of(&path, 0);
+        let (mut h, writes) = fixture_without_a_hash(&path);
+        h.view.ctx.enable_accesskit();
+        // (the worker is played here: it has not opened the file yet)
+        let looked: Arc<std::sync::OnceLock<_>> = Arc::default();
+        h.app.caches.export_preview_only_files = Some(looked.clone());
+        let checking = |h: &Headless| {
+            h.view.accesskit.as_ref().is_some_and(|tree| {
+                tree.nodes.iter().any(|(_, node)| {
+                    node.value().or_else(|| node.label()) == Some("Checking original files…") && node.live() == Some(egui::accesskit::Live::Polite)
+                })
+            })
+        };
+        assert!(h.step_until(T, checking), "it is announced");
+        h.request("ui.clickWidget", json!({"id": "check:exportAllowPreviewOnly"}), T);
+        assert!(!opts(&h).allow_preview_only, "too early");
+
+        let replace = |last: u8| {
+            std::fs::rename(&path, dir.path().join(format!("aside{last}.cr3"))).unwrap();
+            write_one_of(&path, last);
+        };
+        replace(1);
+        looked.set(lightcraft_engine::export::allowed_files(&h.app.caches.export_preview_only_asked.1.unhashed)).unwrap();
+        h.settle(T);
+        assert!(!checking(&h) && !opts(&h).allow_preview_only, "the click before doesn't count for the file found");
+        let refused = h.request("ui.dialog.confirm", json!({}), T);
+        assert!(!refused["error"].is_null() && writes.lock().unwrap().is_empty(), "{refused}");
+
+        click(&mut h, "button:dialogCancel");
+        replace(2);
+        ask(&mut h, "engine.execute", json!({"command": "dialog.export", "params": {}}));
+        h.settle(T);
+        let now = h.app.caches.export_preview_only_files.as_ref().and_then(|files| files.get());
+        assert!(now.is_some() && now != looked.get(), "the dialog looked at the file there now");
+        click(&mut h, "check:exportAllowPreviewOnly");
+        assert!(opts(&h).allow_preview_only);
+    }
+
+    /// The checkbox by keyboard, and as a screen reader is told about it.
+    #[test]
+    fn the_question_about_embedded_previews_is_answered_by_keyboard() {
+        use egui::accesskit::{Node, Role, Toggled};
+        let (mut h, _) = fixture();
+        let p = h.app.session.catalog.photo(h.app.session.active().unwrap()).unwrap().clone();
+        let op = lightcraft_catalog::Op::SetContent {
+            id: p.id,
+            width: p.width,
+            height: p.height,
+            file_size: p.file_size,
+            content_hash: p.content_hash.clone(),
+            preview_only: Some("Nikon High Efficiency NEF".into()),
+            preview_checked: lightcraft_catalog::APP_VERSION.into(),
+        };
+        h.app.session.catalog.apply(op).unwrap();
+        h.view.ctx.enable_accesskit();
+        h.settle(T);
+        // whether it has the focus, and its state
+        let checkbox = |h: &Headless| {
+            let host = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).expect("AccessKit is on");
+            let tree = host.update();
+            let named = |n: &Node| n.role() == Role::CheckBox && n.label() == Some(super::ALLOW_PREVIEW_ONLY_LABEL);
+            let (id, node) = tree.nodes.iter().find(|(_, n)| named(n)).expect("a checkbox of that name");
+            (tree.focus == *id, node.toggled())
+        };
+        for _ in 0..120 {
+            if checkbox(&h).0 {
+                break;
+            }
+            ask(&mut h, "ui.key", json!({"key": "Tab"}));
+        }
+        assert_eq!(checkbox(&h), (true, Some(Toggled::False)), "Tab reaches it");
+        for (on, state) in [(true, Toggled::True), (false, Toggled::False)] {
+            ask(&mut h, "ui.key", json!({"key": "Space"}));
+            assert_eq!((opts(&h).allow_preview_only, checkbox(&h)), (on, (true, Some(state))));
+        }
+        assert!(h.app.ui.dialog.is_some() && h.app.export.is_none(), "Space answers the question and starts nothing");
+    }
+
+    /// The dialog's permission is for the photos it names: another raw of the batch that turns out to have only its
+    /// embedded JPEG while it is exported fails, and the photo that was asked about is written.
+    #[test]
+    fn a_raw_the_dialog_did_not_name_takes_no_permission_from_the_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, [named, unlisted]) = named_and_unlisted(dir.path());
+        let (mut h, writes) = fixture_of(session);
+        ask(&mut h, "engine.execute", json!({"command": "library.select", "params": {"ids": [named.0, unlisted.0]}}));
+        h.settle(T);
+        click(&mut h, "check:exportAllowPreviewOnly");
+        click(&mut h, "button:dialogOk");
+        assert!(h.app.ui.dialog.is_none(), "{:?}", h.app.ui.toast);
+        assert!(h.step_until(T, |h| h.app.export.is_none()));
+
+        let written: Vec<_> = writes.lock().unwrap().iter().map(|(path, _)| path.clone()).collect();
+        assert!(written.len() == 1 && written[0].contains("named"), "{written:?}");
+        let result = h.app.last_export_result.clone().unwrap();
+        let failed: Vec<_> = result["files"].as_array().unwrap().iter().filter(|f| f["error"].is_string()).collect();
+        assert!(failed.len() == 1 && failed[0]["photo"] == json!(unlisted.0), "{result}");
+    }
+
+    /// On a window too short for the dialog the question stays where the export starts, however the settings are scrolled.
+    #[test]
+    fn the_question_about_embedded_previews_stays_in_view_on_a_short_window() {
+        let (mut h, _) = fixture();
+        let p = h.app.session.catalog.photo(h.app.session.active().unwrap()).unwrap().clone();
+        let op = lightcraft_catalog::Op::SetContent {
+            id: p.id,
+            width: p.width,
+            height: p.height,
+            file_size: p.file_size,
+            content_hash: p.content_hash.clone(),
+            preview_only: Some("Nikon High Efficiency NEF".into()),
+            preview_checked: lightcraft_catalog::APP_VERSION.into(),
+        };
+        h.app.session.catalog.apply(op).unwrap();
+        h.size = egui::vec2(1000.0, 520.0);
+        h.settle(T);
+        let rect = |h: &Headless, id: &str| h.app.widgets.iter().find(|(key, _)| key == id).unwrap_or_else(|| panic!("missing {id}")).1;
+        let first = rect(&h, "combo:exportPreset");
+        for scroll in [0.0, -2000.0] {
+            let at = rect(&h, "dialog:body").center();
+            ask(&mut h, "ui.move", json!({"x": at.x, "y": at.y}));
+            ask(&mut h, "ui.scroll", json!({"dy": scroll}));
+            h.settle(T);
+            let (body, ok) = (rect(&h, "dialog:body"), rect(&h, "button:dialogOk"));
+            for id in ["notice:previewOnly:export", "check:exportAllowPreviewOnly"] {
+                let shown = rect(&h, id);
+                assert!(body.expand(1.0).contains_rect(shown) && shown.bottom() <= ok.top(), "{id} {shown:?} in {body:?}, after {scroll}");
+            }
+        }
+        assert!(rect(&h, "combo:exportPreset").top() < first.top(), "the settings scrolled");
+    }
+
+    /// Copy Active Photo beside that checkbox: the permission is for the photos the dialog names, and the active one can
+    /// be outside the selection it exports.
+    #[test]
+    fn copy_active_photo_takes_no_permission_given_for_another_photo() {
+        let (mut h, _) = fixture();
+        let ids: Vec<_> = h.app.session.visible_cloned().into_iter().take(2).collect();
+        for &id in &ids {
+            let p = h.app.session.catalog.photo(id).unwrap().clone();
+            let op = lightcraft_catalog::Op::SetContent {
+                id,
+                width: p.width,
+                height: p.height,
+                file_size: p.file_size,
+                content_hash: p.content_hash.clone(),
+                preview_only: Some("Nikon High Efficiency NEF".into()),
+                preview_checked: lightcraft_catalog::APP_VERSION.into(),
+            };
+            h.app.session.catalog.apply(op).unwrap();
+        }
+        for (active, copied) in [(ids[1], false), (ids[0], true)] {
+            ask(&mut h, "engine.execute", json!({"command": "library.select", "params": {"ids": [ids[0].0], "active": active.0}}));
+            assert_eq!((h.app.session.selected(), h.app.session.active()), (vec![ids[0]], Some(active)));
+            h.settle(T);
+            if !opts(&h).allow_preview_only {
+                click(&mut h, "check:exportAllowPreviewOnly");
+            }
+            assert!(opts(&h).allow_preview_only);
+            h.app.ui.toast = None;
+            click(&mut h, "button:exportClipboard");
+            h.settle(T);
+            assert_eq!(h.view.clipboard_image.take().is_some(), copied, "{:?}", h.app.ui.toast);
+        }
+    }
+
+    /// Copy Active Photo of a raw that turns out to have only its embedded JPEG while it is rendered: the dialog didn't ask
+    /// about it, so it isn't copied. The command by itself copies the photo as it is shown.
+    #[test]
+    fn copy_active_photo_takes_no_permission_for_a_raw_the_dialog_did_not_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, [named, unlisted]) = named_and_unlisted(dir.path());
+        let (mut h, _) = fixture_of(session);
+        let params = json!({"ids": [named.0, unlisted.0], "active": unlisted.0});
+        ask(&mut h, "engine.execute", json!({"command": "library.select", "params": params}));
+        assert_eq!(h.app.session.active(), Some(unlisted));
+        h.settle(T);
+        click(&mut h, "check:exportAllowPreviewOnly");
+        assert!(opts(&h).allow_preview_only);
+        let copied = |h: &mut Headless| {
+            assert!(h.step_until(T, |h| !crate::export_task::is_copying(&h.app)), "the copy ends");
+            h.settle(T);
+            let copy = h.app.clipboard_photo.take().expect("a copy was started");
+            (copy["status"].clone(), h.view.clipboard_image.take().is_some())
+        };
+        click(&mut h, "button:exportClipboard");
+        assert_eq!(copied(&mut h), (json!("failed"), false), "{:?}", h.app.ui.toast);
+        h.app.run("app.copyPhoto", json!({})).unwrap();
+        assert_eq!(copied(&mut h), (json!("sent"), true), "{:?}", h.app.ui.toast);
+    }
+
+    /// `app.export {id}` sent straight to the app exports that photo, not the selected one, and a list beside it wins.
+    /// The next Export with Previous is of the selection again.
+    #[test]
+    fn an_export_command_with_an_id_takes_that_photo() {
+        let (mut h, writes) = fixture();
+        click(&mut h, "button:dialogCancel");
+        let ids: Vec<_> = h.app.session.visible_cloned().into_iter().take(2).collect();
+        let p = h.app.session.catalog.photo(ids[1]).unwrap().clone();
+        // (the refusal names the photo the export is of)
+        let op = lightcraft_catalog::Op::SetContent {
+            id: ids[1],
+            width: p.width,
+            height: p.height,
+            file_size: p.file_size,
+            content_hash: p.content_hash.clone(),
+            preview_only: Some("Nikon High Efficiency NEF".into()),
+            preview_checked: lightcraft_catalog::APP_VERSION.into(),
+        };
+        h.app.session.catalog.apply(op).unwrap();
+        let dir = std::env::temp_dir().to_string_lossy().into_owned();
+        let export = |h: &mut Headless, selected: usize, photos: Value| {
+            ask(h, "engine.execute", json!({"command": "library.select", "params": {"ids": [ids[selected].0]}}));
+            // (the fixture only has the writer of background exports)
+            let mut params = json!({"dir": dir, "longEdge": 16, "background": true});
+            params.as_object_mut().unwrap().extend(photos.as_object().unwrap().clone());
+            h.request("engine.execute", json!({"command": "app.export", "params": params}), T)
+        };
+        let (plain, preview) = (ids[0].0, ids[1].0);
+        for photos in [json!({"id": preview}), json!({"id": plain, "ids": [preview]})] {
+            let refused = export(&mut h, 0, photos.clone());
+            assert!(refused["error"].to_string().contains(&p.file_name), "{photos}: {refused}");
+        }
+        assert!(writes.lock().unwrap().is_empty());
+        let exported = export(&mut h, 1, json!({"id": plain}));
+        assert_eq!(exported["ok"], true, "{exported}");
+        assert!(h.settle(T), "the export ends");
+        assert_eq!(writes.lock().unwrap().len(), 1);
+        let previous = h.request("engine.execute", json!({"command": "app.exportPrevious", "params": {}}), T);
+        assert!(previous["error"].to_string().contains(&p.file_name), "{previous}");
+    }
+
+    /// Measuring the dialog for other photos before drawing it for them doesn't use up the question.
+    #[test]
+    fn a_measuring_pass_does_not_carry_the_permission_over_to_other_photos() {
+        let (mut h, _) = fixture();
+        let ids: Vec<_> = h.app.session.visible_cloned().into_iter().take(2).collect();
+        for &id in &ids {
+            let p = h.app.session.catalog.photo(id).unwrap().clone();
+            let op = lightcraft_catalog::Op::SetContent {
+                id,
+                width: p.width,
+                height: p.height,
+                file_size: p.file_size,
+                content_hash: p.content_hash.clone(),
+                preview_only: Some("Nikon High Efficiency NEF".into()),
+                preview_checked: lightcraft_catalog::APP_VERSION.into(),
+            };
+            h.app.session.catalog.apply(op).unwrap();
+        }
+        ask(&mut h, "engine.execute", json!({"command": "library.select", "params": {"ids": [ids[0].0]}}));
+        h.settle(T);
+        click(&mut h, "check:exportAllowPreviewOnly");
+        assert!(opts(&h).allow_preview_only);
+
+        // (straight on the session: no frame is drawn in between)
+        h.app.session.execute("library.select", &json!({"ids": [ids[1].0]})).unwrap();
+        let mut draft = h.app.ui.dialog.clone().unwrap();
+        let view = HeadlessView::new();
+        h.app.install_framework(&view.ctx);
+        let input = HeadlessView::raw_input(egui::vec2(1000.0, 1400.0), 1.0, 0.0, vec![]);
+        let app = &mut h.app;
+        let mut rendered = view.ctx.run_ui(input, |ui| {
+            let ctx = ui.ctx().clone();
+            let tokens = crate::theme::Tokens::get(&ctx);
+            let mut sizing = ui.new_child(egui::UiBuilder::new().max_rect(ui.available_rect_before_wrap()).sizing_pass().invisible());
+            craft::ui::runtime::measure::run(&ctx, || super::super::export_body(app, &mut sizing, &tokens, &mut draft));
+        });
+        rendered.textures_delta.clear();
+        h.settle(T);
+        assert_eq!(h.app.session.selected(), vec![ids[1]]);
+        assert!(!opts(&h).allow_preview_only);
     }
 
     #[test]

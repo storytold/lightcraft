@@ -69,6 +69,55 @@ fn an_estimate_there_is_never_memory_for_stops_being_tried() {
     assert!(!h.app.export_size.retries_pending());
 }
 
+/// A raw that has only its embedded JPEG is exported once the dialog's checkbox allows it, and has a size from then on.
+#[test]
+fn a_preview_only_raw_has_a_size_once_its_export_is_allowed() {
+    let mut h = dialog();
+    bytes(&mut h);
+    let id = h.app.session.active().unwrap();
+    let only_preview = only_preview(h.app.session.catalog.photo(id).unwrap());
+    h.app.session.catalog.apply(only_preview).unwrap();
+    h.step();
+    assert!(h.step_until(T, |h| h.app.export_size.shown().is_some_and(Result::is_err)), "nothing would be written");
+    set(&mut h, |o| o.allow_preview_only = true);
+    assert!(h.step_until(T, |h| h.app.export_size.shown().is_some_and(Result::is_ok)), "no size: {:?}", h.app.export_size.shown());
+}
+
+/// One photo of a large batch can refuse the whole export, also one that isn't rendered for the estimate.
+#[test]
+fn an_estimate_starts_over_when_any_photo_turns_out_to_have_only_a_preview() {
+    use lightcraft_engine::export::{ExportFormat, ExportOptions, sampled_photos, size_inputs};
+    let mut s = lightcraft_engine::Session::with_demo();
+    let ids = s.visible().to_vec();
+    let id = *ids.iter().find(|id| sampled_photos(&ids).all(|sampled| sampled != **id)).unwrap();
+    let (rendered, copied) = (ExportOptions::default(), ExportOptions { format: ExportFormat::Original, ..Default::default() });
+    let before = [&rendered, &copied].map(|o| size_inputs(&s, &ids, o));
+    let mut found = only_preview(s.catalog.photo(id).unwrap());
+    s.catalog.apply(found.clone()).unwrap();
+    let now = size_inputs(&s, &ids, &rendered);
+    assert_ne!(now, before[0]);
+    // another such file at its place, of the same size
+    if let lightcraft_catalog::Op::SetContent { content_hash, .. } = &mut found {
+        *content_hash = Some("b".into());
+    }
+    s.catalog.apply(found).unwrap();
+    assert_ne!(size_inputs(&s, &ids, &rendered), now);
+    assert_eq!(size_inputs(&s, &ids, &copied), before[1], "a copy asks for nothing");
+}
+
+/// The photo turns out to be a raw with only its embedded JPEG.
+fn only_preview(p: &lightcraft_catalog::Photo) -> lightcraft_catalog::Op {
+    lightcraft_catalog::Op::SetContent {
+        id: p.id,
+        width: p.width,
+        height: p.height,
+        file_size: p.file_size,
+        content_hash: Some("a".into()),
+        preview_only: Some("Nikon High Efficiency NEF".into()),
+        preview_checked: lightcraft_catalog::APP_VERSION.into(),
+    }
+}
+
 /// Changes to other photos, such as background work makes all the time, leave the size alone.
 #[test]
 fn only_a_change_to_the_exported_photos_starts_over() {
