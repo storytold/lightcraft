@@ -976,7 +976,7 @@ pub struct Session {
     /// is recomputed, so frontends can key their per-view caches on it instead of hashing the ids.
     visible_gen: u64,
     /// The last photo located in a visible list: (generation, photo, position).
-    visible_position: Option<(u64, PhotoId, usize)>,
+    visible_position: Option<(u64, PhotoId, Option<usize>)>,
     #[cfg(test)]
     visible_position_scans: usize,
     /// A view's own narrowing over the library's filter (the Map view's location filter: Tagged,
@@ -4421,11 +4421,14 @@ impl Session {
     /// Find `id` in the `ids` and `generation` returned together by [`Self::visible_shared`].
     /// Engine steps remember their destination. Shift+Left/Right select through a separate
     /// command, so check the neighbours before falling back to a search of the whole view.
+    /// That the view doesn't show `id` is remembered too: a filter can hide the active photo for long.
     pub fn visible_position(&mut self, generation: u64, ids: &[PhotoId], id: PhotoId) -> Option<usize> {
-        let near = self.visible_position.and_then(|(last_gen, last_id, at)| {
-            if last_gen != generation {
-                return None;
-            }
+        let last = self.visible_position.filter(|(last_gen, ..)| *last_gen == generation);
+        if matches!(last, Some((_, last_id, None)) if last_id == id) {
+            return None;
+        }
+        let near = last.and_then(|(_, last_id, at)| {
+            let at = at?;
             if last_id == id && ids.get(at) == Some(&id) {
                 return Some(at);
             }
@@ -4437,9 +4440,9 @@ impl Session {
                 self.visible_position_scans += 1;
             }
             ids.iter().position(|&p| p == id)
-        })?;
+        });
         self.visible_position = Some((generation, id, at));
-        Some(at)
+        at
     }
 
     /// Targets of photo commands: the explicit `ids` (photo ids) or `id` (a photo id) param, else [`Self::selected`].
