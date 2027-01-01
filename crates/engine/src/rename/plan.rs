@@ -1,3 +1,5 @@
+use std::ffi::OsStr;
+
 use super::fs::{MoveFs, RealFs, folded_path};
 use super::moves::{
     BatchMoveError, OccupiedPackets, StemShare, StemShares, has_stem_packet, move_all_guarded, other_file_of_stem, rest_after_move_back,
@@ -108,6 +110,40 @@ pub(super) fn plan_rename_core(
     out
 }
 
+/// The files `plans` move, to find a photo that names one of them through another path to its folder, such as a link.
+struct MovedFiles<'a> {
+    by_name: HashMap<&'a OsStr, Vec<(&'a Path, &'a RenamePlan)>>,
+    /// Each folder's real path, so the disk is asked once per folder.
+    folders: HashMap<PathBuf, Option<PathBuf>>,
+}
+
+impl<'a> MovedFiles<'a> {
+    fn new(plans: &'a [RenamePlan]) -> Self {
+        let mut by_name: HashMap<_, Vec<_>> = HashMap::new();
+        for plan in plans {
+            if let (Some(from), Some(to)) = (&plan.from_path, &plan.to_path)
+                && Path::new(from) != Path::new(to)
+                && let (Some(name), Some(folder)) = (Path::new(from).file_name(), Path::new(from).parent())
+            {
+                by_name.entry(name).or_default().push((folder, plan));
+            }
+        }
+        Self { by_name, folders: HashMap::new() }
+    }
+
+    /// The plan that moves the file `path` names. Only photos with a moved file's name are asked about.
+    fn through_another_path(&mut self, path: &str) -> Option<&'a RenamePlan> {
+        let path = Path::new(path);
+        let moved = self.by_name.get(path.file_name()?)?;
+        let folders = &mut self.folders;
+        let mut real = |folder: &Path| {
+            folders.entry(folder.into()).or_insert_with(|| lightcraft_sysmem::quiet_drive_errors(|| std::fs::canonicalize(folder).ok())).clone()
+        };
+        let here = real(path.parent()?)?;
+        moved.iter().find(|(folder, _)| real(folder).as_ref() == Some(&here)).map(|(_, plan)| *plan)
+    }
+}
+
 impl Session {
     /// Plan renaming `ids` with `template` (sequence numbers from `start`), resolving collisions.
     pub fn plan_rename(&self, ids: &[PhotoId], template: &str, start: usize) -> Vec<RenamePlan> {
@@ -208,9 +244,10 @@ impl Session {
         // for compensation, including any copies that share a physical move.
         let mut targets = Vec::new();
         let by_path: HashMap<&str, &RenamePlan> = plans.iter().filter_map(|p| p.from_path.as_deref().map(|f| (f, p))).collect();
+        let mut moved = MovedFiles::new(plans);
         for p in self.catalog.photos() {
             let plan = match &p.source {
-                Source::File { path } => by_path.get(path.as_str()).copied(),
+                Source::File { path } => by_path.get(path.as_str()).copied().or_else(|| moved.through_another_path(path)),
                 Source::Demo { .. } => plans.iter().find(|x| x.id == p.id.0 && x.from_path.is_none()),
             };
             let Some(plan) = plan else { continue };

@@ -1358,3 +1358,24 @@ fn the_library_folder_is_protected_however_its_path_is_spelled() {
     assert!(err.contains("library's own folders"), "{err}");
     assert!(lib.is_dir() && !dir.0.join("elsewhere/alias").exists());
 }
+
+/// A photo that is in the library a second time through a linked folder follows the file when it moves (issue #7560).
+#[cfg(unix)]
+#[test]
+fn a_photo_known_through_a_linked_folder_follows_its_moved_file() {
+    let dir = Scratch::new("move-linked");
+    std::fs::create_dir_all(dir.0.join("two")).unwrap();
+    std::fs::create_dir_all(dir.0.join("dst")).unwrap();
+    std::os::unix::fs::symlink(dir.0.join("two"), dir.0.join("alias")).unwrap();
+    let mut s = Session::new();
+    let direct = add_file(&mut s, &dir.path("two/a.jpg"), "A");
+    let linked = add_file(&mut s, &dir.path("alias/a.jpg"), "A");
+    s.execute("photo.moveToFolder", &json!({"ids": [direct.0], "folder": dir.path("dst")})).unwrap();
+    let path = |s: &Session, id| match &s.catalog.photo(id).unwrap().source {
+        lightcraft_catalog::Source::File { path } => path.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(path(&s, linked), dir.path("dst/a.jpg"));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((path(&s, direct), path(&s, linked)), (dir.path("two/a.jpg"), dir.path("alias/a.jpg")));
+}
