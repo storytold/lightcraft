@@ -378,7 +378,7 @@ mod tests {
     fn app_with_import() -> LightcraftApp {
         let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
         app.run("photo.setReference", json!({})).unwrap();
-        app.import = Some(crate::import::ImportTask::new(vec!["a.jpg".into()], json!({"mode": "add"}), 0, false));
+        app.import = Some(crate::import::ImportTask::new(vec!["a.jpg".into()], json!({"mode": "add"}), false));
         app
     }
 
@@ -507,7 +507,7 @@ mod tests {
         app.services.pick_folder = Some(Box::new(|| None));
         assert!(crate::menus::ui_enabled(&app, "app.openLibrary"));
         assert!(crate::menus::ui_enabled(&app, "app.newLibrary"));
-        app.import = Some(crate::import::ImportTask::new(vec!["a.jpg".into()], json!({"mode": "add"}), 0, false));
+        app.import = Some(crate::import::ImportTask::new(vec!["a.jpg".into()], json!({"mode": "add"}), false));
         assert!(!crate::menus::ui_enabled(&app, "app.openLibrary"));
         assert!(!crate::menus::ui_enabled(&app, "app.newLibrary"));
     }
