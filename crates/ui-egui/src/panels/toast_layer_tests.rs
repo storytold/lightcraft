@@ -60,6 +60,14 @@ fn a_toast_that_answers_a_button_of_the_open_dialog_is_drawn_over_it() {
     h.step();
     h.step();
     assert!(on_top(&h, "What you chose"), "still, after a ui.set");
+    // a warning that shows meanwhile is no answer to the dialog: it is drawn for itself, below it
+    h.app.ui.metadata_failed_toast = Some(("Not saved to file".into(), h.app.tick_now() + 600.0));
+    h.step();
+    h.step();
+    assert!(on_top(&h, "What you chose") && !on_top(&h, "Not saved to file"));
+    let warning = egui::LayerId::new(egui::Order::Middle, toast_id());
+    assert!(h.view.ctx.memory(|m| m.areas().visible_last_frame(&warning)), "the warning is below the dialog");
+    h.app.ui.metadata_failed_toast = None;
     // the next toast is not an answer to the dialog
     let ctx = h.view.ctx.clone();
     h.app.toast_for(&ctx, "Saved", 600.0);
