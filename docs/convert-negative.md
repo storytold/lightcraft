@@ -127,6 +127,12 @@ interface thread reads none. The commit stores the measurement when the photo's 
 inputs. Settings that state their own `measured` (a sidecar, or a preset with the Negative Measurement group) keep
 it. An Auto white balance in the same import is worked out afterwards, on the measured positive.
 
+In a Lightroom catalog import, an untouched virtual copy takes its photo's import look under the photo's own
+orientation. Where that puts the look's crop on another part of the scan, the worker reads that part for the copy. A
+measurement a preset states stays. The file of a photo already in the library is not read: when Update Existing, or a
+new virtual copy of it, takes the look to another part, the look's measurement stays, and Measure Again measures the
+new part.
+
 A frame with no tonal range to measure, a scan that can't be read, and a photo whose settings changed while the
 import ran (a default preset was edited) import converted without a measurement, from the film preset's levels. The
 import result lists them as `notMeasured: [{id, reason}]`, and the app shows a toast: the reason for one photo, a

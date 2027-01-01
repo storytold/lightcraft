@@ -8,7 +8,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
-use crate::import::Unmeasured;
+use crate::import::{ScanRead, TurnedLook, Unmeasured};
 use crate::lightroom_sqlite::{Database, FileSource, LiveTable, Value as SqlValue};
 use lightcraft_catalog::{Album, Flag, Op, Photo, PhotoId, Source};
 use lightcraft_geom::Orientation;
@@ -1123,8 +1123,9 @@ fn at_text_defaults(p: &Photo, preserve_crop: bool) -> Result<lightcraft_develop
 /// when a default preset gave it one, else its built-in defaults, in the photo's own process. What an untouched
 /// catalog photo gets instead of settings it already has (its master's edits, or those of an earlier import that
 /// `updateExisting` replaces). The photo keeps its own Rotate Left / Right and Flip: they are not Lightroom
-/// settings and no file import gives them.
-fn file_import_look(p: &Photo) -> Arc<lightcraft_develop::DevelopSettings> {
+/// settings and no file import gives them. A measurement in the look may be of another part of the scan once it is
+/// under that orientation: [`measure_turned_copy`] sees to it for a new copy whose file this import read.
+pub(crate) fn file_import_look(p: &Photo) -> Arc<lightcraft_develop::DevelopSettings> {
     let mut look = p.import_defaults();
     look.orientation = p.develop.orientation;
     look.crop.flip_h = p.develop.crop.flip_h;
@@ -1148,6 +1149,27 @@ fn back_to_file_import_look(p: &mut Photo, untouched: bool) -> bool {
         p.edited = None;
     }
     untouched
+}
+
+/// A new virtual copy that took its master's import look (`took_look`) has the look's measurement, made under the
+/// look's own orientation. Where the copy's orientation puts the crop on another part of the scan, a measurement this
+/// import's scan made gives way to the one `read` made of that part, and the reason it is reported with is that part's.
+fn measure_turned_copy(
+    s: &crate::Session,
+    copy: &mut Photo,
+    took_look: bool,
+    read: Option<&TurnedLook>,
+    failures: &mut HashMap<PhotoId, Unmeasured>,
+) {
+    let Some(read) = read.filter(|_| took_look) else { return };
+    if crate::import::same_scan_area(&copy.import_defaults(), &copy.develop) {
+        return;
+    }
+    let mut d = (*copy.develop).clone();
+    if let Some(why) = read.fill(s, &mut d) {
+        copy.develop = Arc::new(d);
+        failures.entry(copy.id).or_default().settings = why;
+    }
 }
 
 /// [`back_to_file_import_look`] for a photo the library has as `stored`: the profile recorded when a sidecar was read goes
@@ -2049,6 +2071,8 @@ struct RowResults {
     unmeasured: BTreeMap<PhotoId, Option<String>>,
     /// The settings and import look can have different scan failures. Copies inherit the ones for their starting state.
     scan_failures: HashMap<PhotoId, Unmeasured>,
+    /// The scan reads for the untouched virtual copies of photos whose orientation turns the import look's crop.
+    turned_looks: HashMap<PhotoId, TurnedLook>,
     failed: Vec<(String, String)>,
     cloud_only: usize,
 }
@@ -2143,6 +2167,7 @@ impl LightroomApply {
         let just_imported: HashSet<PhotoId> = files.imported.iter().copied().map(PhotoId).collect();
         let mut promoted = HashSet::new();
         let mut scan_failures = file_scan_failures(&files);
+        let mut turned_looks: HashMap<PhotoId, TurnedLook> = files.turned_looks.iter().map(|(id, read)| (PhotoId(*id), read.clone())).collect();
         let mut unmeasured = BTreeMap::new();
         let mut unmapped = BTreeMap::new();
         let mut preserved = HashSet::new();
@@ -2257,9 +2282,14 @@ impl LightroomApply {
                 // an untouched copy has its master's import look, not the edits the master was given
                 let took_look = back_to_file_import_look(&mut p, src.untouched);
                 inherit_scan_failures(&mut scan_failures, &self.rows.scan_failures, master_id, p.id, took_look);
+                let turned = turned_looks.get(&master_id).or_else(|| self.rows.turned_looks.get(&master_id));
+                measure_turned_copy(s, &mut p, took_look, turned, &mut scan_failures);
                 p
             } else if let Some((duplicate, file)) = duplicates.get(&path).and_then(|(id, meta)| s.catalog.photo(*id).cloned().map(|p| (p, *meta))) {
-                content_duplicate(s, &src.path, &duplicate, file, &now, &mut kept, &mut scan_failures)
+                let turned = file.and_then(|file| file.scan.as_ref()).and_then(ScanRead::turned_look);
+                let p = content_duplicate(s, &src.path, &duplicate, file, &now, &mut kept, &mut scan_failures);
+                turned_looks.extend(turned.map(|turned| (p.id, turned.clone())));
+                p
             } else {
                 offline = true;
                 catalog_photo(src, s.catalog.alloc_photo_id(), &now)
@@ -2415,6 +2445,7 @@ impl LightroomApply {
         self.rows.unmapped.extend(unmapped);
         self.rows.unmeasured.extend(unmeasured);
         self.rows.scan_failures.extend(scan_failures);
+        self.rows.turned_looks.extend(turned_looks);
         self.rows.failed.extend(files.failed);
         self.rows.cloud_only += cloud_only;
         Ok(())

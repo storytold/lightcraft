@@ -6,7 +6,9 @@
 //! worker), with the settings the worker predicts for the file (and for its import look, when the look converts a negative
 //! and the settings don't, or do with other scan inputs); a file holds only the measurements and the inputs they were made
 //! with ([`ScanRead`]), never the pixels. [`commit_prepared`](super::commit_prepared) stores a measurement in
-//! the settings and the import look the photo ends with that still have those inputs ([`store`]).
+//! the settings and the import look the photo ends with that still have those inputs ([`store`]). For a catalog import the
+//! worker also reads the part of the scan an untouched virtual copy frames, where that is another one
+//! ([`ScanRead::turned_look`]).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -54,6 +56,18 @@ fn decoded_with(s: &crate::Session, inputs: &ScanInputs) -> Option<String> {
     inputs.profile.as_deref().and_then(|id| s.media.camera_profile_named(id)).map(|(id, _)| id)
 }
 
+/// Whether `a` and `b` frame the same part of the stored scan. A photo turned with its crop does; one turned under a crop
+/// that stays put only does when the crop is symmetric (the whole scan, say).
+pub(crate) fn same_scan_area(a: &DevelopSettings, b: &DevelopSettings) -> bool {
+    let area = |d: &DevelopSettings| {
+        let r = d.orientation.inverse().map_norm_rect(d.crop.geometry.rect);
+        let (mirrored, _) = d.orientation.to_parts();
+        let angle = if mirrored { -d.crop.geometry.angle } else { d.crop.geometry.angle };
+        [r.x0, r.y0, r.x1, r.y1, angle]
+    };
+    area(a).iter().zip(area(b)).all(|(a, b)| (a - b).abs() < 1e-9)
+}
+
 /// A file's measurement, with the inputs it was made with, or why the scan has none.
 #[derive(Clone, Debug)]
 pub(crate) struct ScanRead {
@@ -66,6 +80,35 @@ pub(crate) struct ScanRead {
     /// mode, say) and so can't take this measurement. A failed look scan leaves the look unmeasured, as it was. (When
     /// only the look needs a measurement, the whole read is the look's and this is `None`.)
     look: Option<Box<ScanRead>>,
+    /// A catalog import's: the scan of the import look as an untouched virtual copy takes it, under the photo's own
+    /// orientation, when that frames another part of the scan than the look does.
+    turned: Option<Box<TurnedLook>>,
+}
+
+/// [`ScanRead::turned`].
+#[derive(Clone, Debug)]
+pub(crate) struct TurnedLook {
+    /// What the scan of the look's own part measured: the only measurement in the look that `read` replaces. Any other
+    /// was stated (by a preset, say) and stays.
+    replaces: Option<NegativeMeasurement>,
+    read: ScanRead,
+}
+
+impl TurnedLook {
+    /// Give the untouched virtual copy's settings `d` the measurement of the part of the scan they frame. `None`: theirs
+    /// is not the one the scan of the look's part gave, and stays. Otherwise why they still have none, if they do.
+    pub(crate) fn fill(&self, s: &crate::Session, d: &mut DevelopSettings) -> Option<Option<String>> {
+        if d.negative.measured.is_some() && d.negative.measured != self.replaces {
+            return None;
+        }
+        d.negative.measured = None;
+        self.read.fill(d, |r| r.is_current(s));
+        Some(needs_measuring(d).then(|| {
+            let read = &self.read;
+            let failed = read.found.as_ref().err().filter(|_| read.inputs == ScanInputs::of(d) && read.is_current(s));
+            failed.cloned().unwrap_or_else(|| CHANGED.into())
+        }))
+    }
 }
 
 impl ScanRead {
@@ -102,6 +145,11 @@ impl ScanRead {
     pub(super) fn fill_current(&self, s: &crate::Session, d: &mut DevelopSettings) -> bool {
         self.fill(d, |r| r.is_current(s));
         self.is_current(s)
+    }
+
+    /// This read's [`ScanRead::turned`] one.
+    pub(crate) fn turned_look(&self) -> Option<&TurnedLook> {
+        self.turned.as_deref()
     }
 }
 
@@ -169,6 +217,8 @@ pub(super) struct ScanReader {
     profiles: HashMap<String, (String, Arc<DcpProfile>)>,
     loader: Option<FileLoader>,
     now: String,
+    /// A catalog import, whose virtual copies take a photo's import look under the photo's orientation.
+    catalog: bool,
 }
 
 impl ScanReader {
@@ -181,6 +231,8 @@ impl ScanReader {
             profiles: s.media.camera_profiles_by_id(),
             loader: s.media.file_loader.clone(),
             now: (s.clock)(),
+            // (only a catalog import reads its duplicates)
+            catalog: opts.read_duplicates,
         }
     }
 
@@ -263,6 +315,8 @@ impl ScanReader {
             scan: Option<(SourceRef, Option<String>)>,
             /// The import look's own scan, when it converts a negative and `scan` can't give it the measurement.
             look_scan: Option<(SourceRef, Option<String>)>,
+            /// The scan of [`ScanRead::turned`], with the settings it is for.
+            turned: Option<((SourceRef, Option<String>), Arc<DevelopSettings>)>,
             /// The thumbnail for Auto, and the import look's thumbnail when it uses a different decode.
             auto: Option<(SourceRef, Option<SourceRef>)>,
             /// The settings the photo is predicted to end with.
@@ -312,10 +366,15 @@ impl ScanReader {
                 .as_deref()
                 .filter(|l| needs_measuring(l) && (scan.is_none() || ScanInputs::of(l) != ScanInputs::of(&p.develop)))
                 .map(scan_of);
+            let turned = self
+                .catalog
+                .then(|| crate::lightroom_catalog::file_import_look(&p))
+                .filter(|copy| needs_measuring(copy) && !same_scan_area(copy, &p.import_defaults()))
+                .map(|copy| (scan_of(&copy), copy));
             // (a duplicate's Auto white balance is not read)
             let auto = ready.and_then(|r| auto.ask(r).map(|from| (from, auto.ask_look(r))));
             if scan.is_some() || look_scan.is_some() || auto.is_some() {
-                asked.push(Ask { i, scan, look_scan, auto, d: p.develop, look: p.import_look, on_the_way });
+                asked.push(Ask { i, scan, look_scan, turned, auto, d: p.develop, look: p.import_look, on_the_way });
             }
         }
         if asked.is_empty() {
@@ -334,14 +393,24 @@ impl ScanReader {
                     }
                     let measure = |(from, decoded_with): &(SourceRef, Option<String>), d: &DevelopSettings| {
                         let found = from.load_source().and_then(|src| crate::cmd::measure_read(&src.image, d, "library.import").map_err(|u| u.why));
-                        ScanRead { inputs: ScanInputs::of(d), decoded_with: decoded_with.clone(), found, look: None }
+                        ScanRead { inputs: ScanInputs::of(d), decoded_with: decoded_with.clone(), found, look: None, turned: None }
                     };
                     let settings = a.scan.as_ref().map(|from| measure(from, &a.d));
                     let look = a.look_scan.as_ref().zip(a.look.as_deref()).map(|(from, d)| measure(from, d));
-                    let scan = match settings {
+                    // (settings with the same inputs as the copy's have its scan read already)
+                    let turned = a.turned.as_ref().map(|(from, d)| match &settings {
+                        Some(read) if read.inputs == ScanInputs::of(d) => read.clone(),
+                        _ => measure(from, d),
+                    });
+                    let mut scan = match settings {
                         Some(settings) => Some(ScanRead { look: look.map(Box::new), ..settings }),
                         None => look,
                     };
+                    if let Some(scan) = &mut scan {
+                        let look = a.look.as_deref().map(ScanInputs::of);
+                        let replaces = look.and_then(|look| scan.measurements(|_| true).into_iter().find(|(i, _)| **i == look).map(|(_, m)| m));
+                        scan.turned = turned.map(|read| Box::new(TurnedLook { replaces, read }));
+                    }
                     let auto_read = a.auto.as_ref().and_then(|(from, look_from)| match from.load_source() {
                         Ok(src) => {
                             // (the settings the commit will hold, each with the measurement `store` gives it: one Auto per

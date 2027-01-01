@@ -329,6 +329,10 @@ pub struct ImportReport {
     /// untouched virtual copy takes that look, and is then reported with this reason.
     #[serde(skip)]
     pub(crate) look_not_measured: std::collections::BTreeMap<u64, String>,
+    /// A catalogue import's: the imported photos (ids) whose untouched virtual copy needs a scan read of its own, and that
+    /// read ([`super::negative_read::ScanRead::turned`]).
+    #[serde(skip)]
+    pub(crate) turned_looks: std::collections::BTreeMap<u64, super::negative_read::TurnedLook>,
     /// The ids in [`Self::imported`] that are records browsed in Local and brought into the library, not new ones: a
     /// catalogue import counts the edits they already had as kept.
     #[serde(skip)]

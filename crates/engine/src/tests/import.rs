@@ -10752,3 +10752,145 @@ fn a_catalog_import_reports_the_scans_it_did_not_measure() {
         assert_eq!(listed[0]["id"], p.id.0, "{report}");
     }
 }
+
+/// A PNG scan whose left and right parts differ: a tonal range everywhere, or (`flat_right`) none in the right half.
+fn write_sided_png(path: &Path, flat_right: bool) {
+    let (w, h) = (200, 140);
+    let data: Vec<[u8; 4]> = (0..w * h)
+        .map(|i| {
+            let (x, y) = (i % w, i / w);
+            match flat_right && x >= w / 2 {
+                true => [120, 90, 60, 255],
+                false => [(x * x * 220 / (w * w)) as u8 + 20, (y * 200 / h) as u8 + 30, ((x + y) * 180 / (w + h)) as u8, 255],
+            }
+        })
+        .collect();
+    let img = lightcraft_raster::Rgba8 { width: w, height: h, data };
+    let bytes = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// The crop of the left part of a scan, as preset settings.
+fn left_crop() -> serde_json::Value {
+    json!({"geometry": {"rect": {"x0": 0.0, "y0": 0.0, "x1": 0.4, "y1": 1.0}, "angle": 0.0}})
+}
+
+/// The master's sidecar turns it half round; its untouched virtual copy takes the default preset's look, cropping the
+/// left side, under that turn. The copy is measured on the part it frames, or listed with that part's reason, whether or
+/// not the master converts the same part. A measurement the preset states is no scan's and stays, also one the preset
+/// was given after the files were prepared.
+#[test]
+fn a_catalog_copy_is_measured_under_its_masters_orientation() {
+    use lightcraft_develop::{DevelopSettings, NegativeMeasurement};
+    let stated = NegativeMeasurement { base: [0.9, 0.6, 0.4], black: [0.8, 0.5, 0.3], white: [0.1, 0.05, 0.02], balance: [1.0, 1.1, 0.9] };
+    // (`states`: the preset states a measurement, from the start or only after the files were prepared)
+    for (duplicate, master_converts, flat, states) in [
+        (false, false, false, None),
+        (true, false, false, None),
+        (false, true, false, None),
+        (true, true, false, None),
+        (false, false, true, None),
+        (true, false, true, None),
+        (false, false, false, Some("at the start")),
+        (false, false, false, Some("later")),
+        (true, false, false, Some("later")),
+    ] {
+        let case = format!("duplicate {duplicate}, master converts {master_converts}, flat {flat}, preset states {states:?}");
+        let dir = temp_dir(&format!("negative-catalog-turned-{duplicate}-{master_converts}-{flat}-{states:?}").replace(' ', "-"));
+        for folder in ["Other", "Photos"] {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
+        }
+        let file = dir.join("Photos/one.png");
+        write_sided_png(&file, flat);
+        let mut s = Session::new().with_fs();
+        if duplicate {
+            std::fs::copy(&file, dir.join("Other/first.png")).unwrap();
+            s.execute("library.import", &json!({"paths": [dir.join("Other").to_string_lossy()]})).unwrap();
+        }
+        let mut turned = DevelopSettings { orientation: lightcraft_geom::Orientation::Rotate180, ..Default::default() };
+        if master_converts {
+            turned.negative.enabled = true;
+            turned.negative.measure_border = 0.2;
+            turned.crop = serde_json::from_value(left_crop()).unwrap();
+        }
+        let xmp =
+            lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata::default(), &[("settings", serde_json::to_string(&turned).unwrap().as_str())]);
+        std::fs::write(dir.join("Photos/one.xmp"), xmp).unwrap();
+        let stating = json!({"crop": left_crop(), "negative": {"enabled": true, "measure_border": 0.2, "measured": stated}});
+        let extra = if states == Some("at the start") { stating.clone() } else { json!({"crop": left_crop()}) };
+        s.presets.push(converting_preset("user.2.convert", extra));
+        s.import_defaults.other_preset = Some("user.2.convert".into());
+
+        let catalog = catalog_of_one_file(&dir, "one.png", true);
+        let mut job = crate::lightroom_job::LightroomJob::new(&mut s, catalog, false).unwrap();
+        let prepared = job.prepare(&std::sync::atomic::AtomicBool::new(false)).unwrap();
+        if states == Some("later") {
+            s.presets.retain(|p| p.id != "user.2.convert");
+            s.presets.push(converting_preset("user.2.convert", stating));
+        }
+        let report = crate::lightroom_job::commit_prepared(&mut s, prepared).unwrap().report;
+        let find = |copy: bool| {
+            let found = s.catalog.photos().find(|p| p.file_name == "one.png" && p.copy_of.is_some() == copy);
+            found.unwrap_or_else(|| panic!("{case}: {report}")).clone()
+        };
+        let (master, copy) = (find(false), find(true));
+        assert_eq!(copy.develop.orientation, master.develop.orientation, "{case}");
+        assert_eq!(master.develop.negative.enabled, master_converts, "{case}");
+        let imported = copy.develop.negative.measured;
+        if states.is_some() {
+            assert_eq!(imported, Some(stated), "{case}");
+            assert!(report.get("notMeasured").is_none(), "{case}: {report}");
+            continue;
+        }
+        // (the look keeps the measurement of the part it frames itself)
+        let look = copy.import_look.as_ref().unwrap().negative.measured;
+        assert!(look.is_some(), "{case}");
+        let mut again = |id: PhotoId| {
+            s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+            s.execute("develop.negative", &json!({"measure": true})).map(|_| s.develop_of(id).unwrap().negative.measured)
+        };
+        if flat {
+            assert!(imported.is_none(), "{case}: {imported:?}");
+            let listed = report["notMeasured"].as_array().unwrap_or_else(|| panic!("{case}: {report}"));
+            assert_eq!(listed.len(), 1, "{case}: {report}");
+            assert_eq!(listed[0]["id"], copy.id.0, "{case}: {report}");
+            let why = listed[0]["reason"].as_str().unwrap_or_default();
+            let refused = again(copy.id).expect_err("a flat part").to_string();
+            assert!(!why.is_empty() && refused.contains(why), "{case}: the scan's own reason: {why} / {refused}");
+        } else {
+            assert!(report.get("notMeasured").is_none(), "{case}: {report}");
+            assert_ne!(imported, look, "{case}: another part of the scan");
+            assert_eq!(again(copy.id).unwrap(), imported, "{case}: as Measure Again has it");
+        }
+        if master_converts {
+            let measured = master.develop.negative.measured;
+            assert_eq!(again(master.id).unwrap(), measured, "{case}: the master's own");
+        } else {
+            assert_eq!(master.develop.negative.measured, None, "{case}");
+        }
+    }
+}
+
+/// A stored import look does not say whether its measurement was scanned or stated: Update Existing keeps the one a
+/// preset stated, also once that preset is gone.
+#[test]
+fn a_catalog_update_keeps_a_stated_measurement_of_a_deleted_preset() {
+    let stated =
+        lightcraft_develop::NegativeMeasurement { base: [0.9, 0.6, 0.4], black: [0.8, 0.5, 0.3], white: [0.1, 0.05, 0.02], balance: [1.0, 1.1, 0.9] };
+    let dir = temp_dir("negative-catalog-turned-update");
+    std::fs::create_dir_all(dir.join("Photos")).unwrap();
+    write_sided_png(&dir.join("Photos/one.png"), false);
+    let mut s = Session::new().with_fs();
+    let negative = json!({"enabled": true, "measure_border": 0.2, "measured": stated});
+    s.presets.push(converting_preset("user.2.convert", json!({"crop": left_crop(), "negative": negative})));
+    s.import_defaults.other_preset = Some("user.2.convert".into());
+    s.execute("library.import", &json!({"paths": [dir.join("Photos").to_string_lossy()]})).unwrap();
+    let id = photo_named(&s, "one.png").id;
+    s.execute("photo.rotateRight", &json!({"ids": [id.0]})).unwrap();
+    s.execute("photo.rotateRight", &json!({"ids": [id.0]})).unwrap();
+    s.presets.retain(|p| p.id != "user.2.convert");
+
+    let path = one_photo_catalog(&dir, "one.png").to_string_lossy().into_owned();
+    let report = s.execute("library.importLightroom", &json!({"path": path, "updateExisting": true})).unwrap();
+    assert_eq!(photo_named(&s, "one.png").develop.negative.measured, Some(stated), "{report}");
+}

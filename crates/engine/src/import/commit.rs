@@ -1273,6 +1273,7 @@ pub fn commit_batch(
                     report.kept_own_profile_photos.insert(id.0);
                 }
                 s.pin_import_denoisers(&mut p, &mut default_denoiser);
+                report.turned_looks.extend(scan.as_ref().and_then(super::negative_read::ScanRead::turned_look).map(|turned| (id.0, turned.clone())));
                 let unmeasured = super::negative_read::store(s, scan, &mut p);
                 report.not_measured.extend(unmeasured.settings.map(|reason| NotMeasured { id: id.0, reason }));
                 report.look_not_measured.extend(unmeasured.look.map(|reason| (id.0, reason)));
