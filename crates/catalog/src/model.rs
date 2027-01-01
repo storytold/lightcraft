@@ -508,7 +508,8 @@ pub struct Photo {
     /// `.CR3.xmp/` when it was the sidecar beside the file that was read, named so after the photo's stem, not a packet in
     /// the file or in a catalog (the engine's `sidecar_read`); then, after one more `/`, that of the other one when it was
     /// read before that and not saved since (`sidecar_read_before`); then that of another one this library saved since (the
-    /// engine's `sidecar_saved`). Empty when the photo came into the library without one.
+    /// engine's `sidecar_saved`). An empty record names no sidecar read or saved beside the file, even after reading
+    /// the original's own LightCraft packet. Catalog format 42 records these endings and the empty record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sidecar_read_profile: Option<String>,
     /// Assisted culling scores (`None` until analysed).

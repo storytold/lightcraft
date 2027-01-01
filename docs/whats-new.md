@@ -23,8 +23,7 @@
   of the creation removes the folder and its row, Redo brings both back. Renaming or moving the folder in
   LightCraft takes the row along. A folder you rename or delete outside LightCraft keeps its row, empty, like a folder
   whose photos are missing.
-  The catalog format is now version 41 (`FolderRecord.made`). Once this version has opened a library, older versions
-  refuse it, as with every format change.
+  Catalog format 41 introduced the `FolderRecord.made` field that keeps these folders.
 
 ### Set as Before uses the version you picked
 - With two versions of the same name, for example made from two "Exposure" steps, Set as Before on the newer one showed
@@ -358,10 +357,10 @@
   Curve can be used in a mask and the other way round. It works inside the mask only, faded by its feather and
   Amount, on the rendered tones after the photo's own curves. The group's eye switches it off without losing its
   points. Local adjustment presets don't keep it yet.
-- The catalog format is now version 38 (`Mask.curve`). Once this version has opened a library, older LightCraft
-  versions refuse it ("written by a newer version") instead of dropping the masks' curves. While a library can't be
-  upgraded, a mask's curve is refused rather than saved where an older version would lose it. XMP sidecars keep a second
-  copy of the curves, so they come back after an older version has saved the file.
+- Catalog format 38 introduced `Mask.curve`. A LightCraft version that predates format 38 refuses a library with that
+  format or later. While a library can't be upgraded, a mask's curve is refused rather than saved where an older
+  version would lose it. XMP sidecars keep a second copy of the curves, so they come back after an older version has
+  saved the file.
 
 ### A folder's menu has one order, in Folders and in Local
 - Right-clicking a folder in Folders or in Local opens a menu in the same order, in groups: what it does with the
@@ -563,7 +562,9 @@
   imported while the drive was away, a sidecar another app added after the import, or the sidecar of another file the
   photo was relinked to) removed the title, caption,
   keywords and other texts the library had no value for from that sidecar. Now they stay in the file until you give
-  the photo a value of its own or use **Read Metadata from File**. The rating is still LightCraft's (issue #6544).
+  the photo a value of its own or read the sidecar with **Read Metadata from File**. Rereading a raw or DNG's
+  embedded settings leaves a later sidecar unread. The rating is still LightCraft's (issue #6544).
+- Catalog format 42 records which sidecars were read or saved. Older versions refuse to open an upgraded library.
 
 ### Reading a crop from a sidecar when memory is short
 - To place a crop from an XMP sidecar, LightCraft sets aside memory as large as the photo's file, up to 512 MB. When

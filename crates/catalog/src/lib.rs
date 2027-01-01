@@ -308,8 +308,8 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         checked: String,
     },
-    /// The photo's profile when another app's XMP sidecar (one without LightCraft's develop settings) was last read into
-    /// it ([`Photo::sidecar_read_profile`]; `None` = none since, or a save wrote LightCraft's settings over it).
+    /// Which sidecars the photo has read or saved, and the profile at the last foreign XMP read
+    /// ([`Photo::sidecar_read_profile`]). An empty record means no sidecar is known.
     /// Bookkeeping: nothing a tally or a render depends on.
     SetSidecarReadProfile {
         id: PhotoId,

@@ -1888,6 +1888,39 @@ fn saves_keep_what_a_sidecar_added_after_an_embedded_packet_says() {
     assert_eq!(saved().title, None, "cleared by the user");
 }
 
+/// Rereading LightCraft's settings from inside a DNG leaves a later sidecar from another library unread.
+#[test]
+fn rereading_embedded_lightcraft_settings_leaves_a_later_sidecar_unread() {
+    let demo = Session::with_demo();
+    let mut other = (**demo.catalog.photos().next().unwrap()).clone();
+    other.meta.title.clear();
+    other.rating = 2;
+    let embedded = crate::sidecar::sidecar_packet(&other, &demo.catalog);
+    other.meta.title = "Teton dawn".into();
+    let theirs = crate::sidecar::sidecar_packet(&other, &demo.catalog);
+    assert!(lightcraft_meta::parse_xmp(&theirs).unwrap().lc_settings.is_some());
+    for command in ["photo.readMetadataFromFile", "folder.readMetadata"] {
+        let dir = super::TestDir::new(command);
+        let file = dir.join("photo.dng");
+        std::fs::write(&file, super::xmp::synthetic_dng_with(Some(&embedded), Default::default())).unwrap();
+        let mut s = Session::new().with_fs();
+        let ids = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap()["imported"].clone();
+        let photo = s.catalog.photos().next().unwrap();
+        assert_eq!(photo.kind, lightcraft_catalog::MediaKind::Raw);
+        let expected = json!([{"id": photo.id.0, "from": file.to_string_lossy()}]);
+        let read = s.execute(command, &json!({"ids": ids, "path": file.parent().unwrap()})).unwrap();
+        assert_eq!(read["failed"], json!([]), "{command}: {read}");
+        assert_eq!(read["read"], expected, "{command}: {read}");
+        let sidecar = file.with_extension("xmp");
+        assert!(!sidecar.exists());
+        std::fs::write(&sidecar, &theirs).unwrap();
+        s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+        s.execute("photo.rate", &json!({"ids": ids, "rating": 4})).unwrap();
+        let saved = lightcraft_meta::parse_xmp(&std::fs::read_to_string(&sidecar).unwrap()).unwrap().metadata;
+        assert_eq!((saved.rating, saved.title.as_deref()), (Some(4), Some("Teton dawn")), "{command}");
+    }
+}
+
 /// A photo pointed at another file, by hand or by Find Missing, has a sidecar nobody read: a save there keeps the title
 /// it states. Undo takes the photo back to the sidecar that was read, where an empty title is one the user cleared.
 #[test]

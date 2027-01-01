@@ -404,10 +404,6 @@ pub(crate) fn start_from_file(
     let before = p.develop.profile.clone();
     let merged = auto.stage(s, p, WbNamed::by_sidecar(&sc), |p| crate::sidecar::merge_into(p, &sc, &s.lut_profiles, now));
     *kept = crate::presets::still_kept(*kept, &before, &p.develop.profile, merged.kept_own_profile);
-    // (LightCraft's own packet, but one in the file, or in a sidecar that a copy left behind)
-    if sc.beside_file.is_none() && p.sidecar_read_profile.is_none() {
-        p.sidecar_read_profile = Some(crate::sidecar::NONE_READ.into());
-    }
     Some(sc)
 }
 

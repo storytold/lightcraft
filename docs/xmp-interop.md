@@ -137,7 +137,8 @@ the only copy of those edits outside that application's catalog. Saving never dr
   list once LightCraft has a value for it, and the list goes once the sidecar has been read; from then on, clearing
   the field clears it in the file (issue #6544). `lc:settings` in the file is no proof of a read, as another library can
   have written it: the library records which of a photo's two sidecars it read, also when it read both, and which one it
-  saved, so that one put beside the photo later counts as unread.
+  saved, so that one put beside the photo later counts as unread. This also applies after Read Metadata from File
+  or a folder read takes LightCraft's own settings from inside a raw or DNG. Catalog format 42 stores this record.
   Only a photo without a record (it was added by an earlier version and not saved since while it had one sidecar, or the
   library saved both of its sidecars) still takes it for one, until the photo is relinked to a file in another folder or with another name.
   After Find Missing Photos, Locate Folder or Synchronize Folder pointed the photo at another path that has the sidecars it

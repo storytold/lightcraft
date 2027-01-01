@@ -987,8 +987,8 @@ impl SidecarData {
         }
     }
 
-    /// [`Self::note_other`] for a file that an import adds as `original`: the photo starts with a record, as it has read
-    /// nothing yet, and LightCraft's own packet takes that away.
+    /// [`Self::note_other`] for a file that an import adds as `original`: the photo starts with an empty record.
+    /// A sidecar with LightCraft's own settings may be recorded as saved.
     pub(crate) fn note_other_at_import(&mut self, original: &str) {
         let lookup = SidecarLookup { naming: SidecarNaming::Stem, owns_stem: true, region_frame: Default::default() };
         self.other_beside = if self.is_recorded() { None } else { self.find_other(original, lookup) };
@@ -1723,7 +1723,8 @@ pub(crate) fn read_record(p: &Photo, beside_file: Option<&SidecarEnding>) -> Str
 
 /// The record of `p` once the packet `sc` was read into it. LightCraft's own counts as saved here, unless the photo's other
 /// sidecar was read and not saved since, or is there and `p` has a record: only a record can say that it was read, or was
-/// not. `None` for LightCraft's own in a photo without a record, or from elsewhere than a sidecar.
+/// not. A photo with a record keeps an empty record when LightCraft's own packet came from the original or a copy
+/// left it behind. A photo without a record keeps `None` for LightCraft's own packet.
 fn record_after_read(p: &Photo, sc: &SidecarData) -> Option<String> {
     let read = sc.beside_file.as_ref();
     if !sc.is_recorded() {
@@ -1733,7 +1734,7 @@ fn record_after_read(p: &Photo, sc: &SidecarData) -> Option<String> {
             return Some(read_record(p, read));
         }
         // (one put beside it later is not this library's)
-        return read.filter(|_| p.sidecar_read_profile.is_some()).map(|saved| record(NONE_READ, None, None, Some(saved)));
+        return p.sidecar_read_profile.as_ref().map(|_| record(NONE_READ, None, None, read));
     }
     match &sc.other_beside {
         Some(other) if p.sidecar_read_profile.is_none() => Some(record(&p.develop.profile.id, read, None, Some(other))),
