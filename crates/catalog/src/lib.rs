@@ -33,6 +33,7 @@ pub mod query;
 pub mod reads;
 pub mod rules;
 pub mod safe_file;
+pub mod segments;
 pub mod shared;
 pub mod stacks;
 pub mod store;
@@ -57,6 +58,7 @@ pub use model::*;
 pub use opened_folder::OpenedFolder;
 pub use query::{DateGroup, Filter, Person, RatingOp, Sort, SortKey, mix64};
 pub use rules::{Match, Rule, RuleSet};
+pub use segments::Segment;
 use serde::{Deserialize, Serialize};
 pub use store::{FsStore, MemStore, Store};
 #[cfg(test)]
@@ -2282,6 +2284,8 @@ mod tests_rule_order;
 mod tests_scale;
 #[cfg(test)]
 mod tests_search_text;
+#[cfg(test)]
+mod tests_segments;
 #[cfg(test)]
 mod tests_shared;
 #[cfg(test)]

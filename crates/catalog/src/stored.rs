@@ -1128,3 +1128,20 @@ pub(crate) fn photos<S: Serializer>(v: &PhotoMap, s: S) -> Result<S::Ok, S::Erro
     }
     map.end()
 }
+
+/// A run of the catalog's photos in their stored form (a segment's): those with ids from `lo` to `hi`.
+pub(crate) struct PhotoRange<'a> {
+    pub photos: &'a PhotoMap,
+    pub lo: std::ops::Bound<PhotoId>,
+    pub hi: std::ops::Bound<PhotoId>,
+}
+
+impl Serialize for PhotoRange<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut map = s.serialize_map(None)?;
+        for (id, p) in self.photos.range(self.lo, self.hi) {
+            map.serialize_entry(id, &StoredPhoto(p))?;
+        }
+        map.end()
+    }
+}

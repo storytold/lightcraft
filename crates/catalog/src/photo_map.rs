@@ -11,6 +11,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::marker::PhantomData;
+use std::ops::Bound;
 use std::sync::Arc;
 
 use serde::de::{MapAccess, Visitor};
@@ -94,6 +95,27 @@ impl PhotoMap {
 
     pub(crate) fn values(&self) -> impl DoubleEndedIterator<Item = &Arc<Photo>> {
         self.iter().map(|(_, p)| p)
+    }
+
+    /// The photos with ids from `lo` to `hi`, in id order; none when the bounds are the wrong way
+    /// round, which `BTreeMap::range` would not take.
+    pub(crate) fn range(&self, lo: Bound<PhotoId>, hi: Bound<PhotoId>) -> impl DoubleEndedIterator<Item = (&PhotoId, &Arc<Photo>)> {
+        let ordered = match (lo, hi) {
+            (Bound::Included(a), Bound::Included(b)) => a <= b,
+            (Bound::Included(a) | Bound::Excluded(a), Bound::Excluded(b)) | (Bound::Excluded(a), Bound::Included(b)) => a < b,
+            (Bound::Unbounded, _) | (_, Bound::Unbounded) => true,
+        };
+        let (lo, hi) = if ordered { (lo, hi) } else { (Bound::Included(PhotoId(0)), Bound::Excluded(PhotoId(0))) };
+        // only the shards that can hold such ids
+        let first = match lo {
+            Bound::Included(id) | Bound::Excluded(id) => shard_of(id),
+            Bound::Unbounded => 0,
+        };
+        let last = match hi {
+            Bound::Included(id) | Bound::Excluded(id) => shard_of(id),
+            Bound::Unbounded => u64::MAX,
+        };
+        self.shards.range(first..=last).flat_map(move |(_, s)| s.range((lo, hi)))
     }
 
     /// The highest id held.
@@ -207,6 +229,25 @@ mod tests {
             m.remove(&PhotoId(i));
         }
         assert!(m.shards.values().all(|s| !s.is_empty()), "an emptied shard goes");
+    }
+
+    #[test]
+    fn a_range_across_shards_is_the_plain_maps() {
+        let m: PhotoMap = ids().into_iter().map(|i| (PhotoId(i), photo(i))).collect();
+        let plain: BTreeMap<PhotoId, Arc<Photo>> = ids().into_iter().map(|i| (PhotoId(i), photo(i))).collect();
+        let ends = [0, 1, 2, 1023, 1024, 1025, 3000, 70_000, u64::MAX];
+        let bounds: Vec<Bound<PhotoId>> =
+            ends.iter().flat_map(|&i| [Bound::Included(PhotoId(i)), Bound::Excluded(PhotoId(i))]).chain([Bound::Unbounded]).collect();
+        for &lo in &bounds {
+            for &hi in &bounds {
+                // by filtering, which takes bounds in any order
+                let within = |id: &PhotoId| std::ops::RangeBounds::contains(&(lo, hi), id);
+                let want: Vec<_> = plain.iter().filter(|(id, _)| within(id)).collect();
+                assert!(m.range(lo, hi).eq(want.iter().copied()), "{lo:?} {hi:?}");
+                assert!(m.range(lo, hi).rev().eq(want.iter().rev().copied()), "backwards {lo:?} {hi:?}");
+            }
+        }
+        assert!(m.range(Bound::Included(PhotoId(5000)), Bound::Included(PhotoId(2))).next().is_none());
     }
 
     #[test]
