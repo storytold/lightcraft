@@ -62,6 +62,34 @@ fn pick_from(h: &mut Headless, dropdown: &str, text: &str) {
     ask(h, "ui.click", json!({"x": pos.x, "y": pos.y}));
 }
 
+/// The camera picker shows the names of the Info panel, and filters by what the files say. Cameras that would read the
+/// same (here a raw and its DNG) keep what the files say, so the rows can be told apart.
+#[test]
+fn the_camera_picker_shows_plain_names() {
+    let mut h = fixture(1400.0);
+    let set = |h: &mut Headless, id: u64, make: &str, camera: &str| {
+        let mut meta = h.app.session.catalog.photo(PhotoId(id)).unwrap().meta.clone();
+        (meta.make, meta.camera) = (make.into(), camera.into());
+        h.app.session.commit("fixture", Op::SetMeta { id: PhotoId(id), meta: Box::new(meta) }).unwrap();
+        h.step();
+    };
+    set(&mut h, 101, "NIKON CORPORATION", "NIKON CORPORATION NIKON D7100");
+    set(&mut h, 102, "NIKON CORPORATION", "NIKON CORPORATION NIKON D750");
+    pick_from(&mut h, "dropdown:filter-camera", "Nikon D750");
+    assert_eq!(visible(&mut h), vec![102]);
+    let on_button = |h: &Headless, text: &str| {
+        let button = h.app.widgets.iter().find(|(id, _)| id == "dropdown:filter-camera").unwrap().1;
+        h.view
+            .painted_shapes()
+            .iter()
+            .any(|s| matches!(s, egui::Shape::Text(t) if t.galley.job.text == text && button.contains(t.pos + t.galley.rect.center().to_vec2())))
+    };
+    assert!(on_button(&h, "Nikon D750"));
+    set(&mut h, 103, "NIKON", "NIKON D7100");
+    pick_from(&mut h, "dropdown:filter-camera", "NIKON D7100");
+    assert_eq!(visible(&mut h), vec![103]);
+}
+
 #[test]
 fn missing_metadata_picker_combines_with_the_rating_and_clears_just_itself() {
     let mut h = fixture(1400.0);

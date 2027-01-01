@@ -1,3 +1,5 @@
+use std::collections::{BTreeMap, HashMap};
+
 use super::{Caches, album_picker, i18n, panels};
 
 /// The left panel's counts.
@@ -58,11 +60,25 @@ pub(crate) struct AlbumRecount {
 #[derive(Clone, Debug, Default)]
 pub struct FilterValues {
     pub cameras: Vec<String>,
+    /// What the picker shows for a value of [`Self::cameras`] ([`lightcraft_catalog::Meta::camera_name`]). One whose
+    /// name isn't its own alone has no entry: two rows that read the same could not be told apart.
+    pub camera_names: BTreeMap<String, String>,
     pub lenses: Vec<String>,
     pub keywords: Vec<String>,
     pub film_stocks: Vec<String>,
     pub film_cameras: Vec<String>,
     pub film_lenses: Vec<String>,
+}
+
+fn camera_names<'a>(photos: impl Iterator<Item = &'a lightcraft_catalog::Meta>) -> BTreeMap<String, String> {
+    let mut cameras: BTreeMap<&str, &lightcraft_catalog::Meta> = BTreeMap::new();
+    photos.for_each(|meta| {
+        cameras.entry(&meta.camera).or_insert(meta);
+    });
+    let names: Vec<(&str, String)> = cameras.into_iter().filter_map(|(camera, meta)| Some((camera, meta.camera_name()?))).collect();
+    let mut uses: HashMap<&str, usize> = HashMap::new();
+    names.iter().for_each(|(_, name)| *uses.entry(name).or_default() += 1);
+    names.iter().filter(|(_, name)| uses.get(name.as_str()) == Some(&1)).map(|(camera, name)| ((*camera).to_owned(), name.clone())).collect()
 }
 
 /// What the smart-album rule dialog shows besides the rules themselves: their problems (each row
@@ -868,6 +884,7 @@ impl Caches {
                 let lib = || cat.photos().filter(|p| p.in_library());
                 let v = std::sync::Arc::new(FilterValues {
                     cameras: distinct(lib().map(|p| p.meta.camera.clone()).collect()),
+                    camera_names: camera_names(lib().map(|p| &p.meta)),
                     lenses: distinct(lib().map(|p| p.meta.lens.clone()).collect()),
                     keywords: cat.keywords().into_iter().map(|(k, _)| k).collect(),
                     film_stocks: distinct(lib().map(|p| p.meta.film_stock.clone()).collect()),
