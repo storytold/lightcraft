@@ -2765,6 +2765,34 @@ fn a_sidecar_that_a_rename_gives_the_full_name_is_still_the_one_that_was_read() 
     }
 }
 
+/// A raw has read both of its sidecars, in either order. Converted beside it, the DNG has one of them left, `photo.xmp`, which
+/// still counts as read: a title cleared then is cleared in it and doesn't come back with a read (review of #6787).
+#[test]
+fn a_converted_raw_that_read_both_sidecars_has_read_the_one_it_keeps() {
+    for order in [["stem", "full"], ["full", "stem"]] {
+        let dir = super::TestDir::new(&format!("read-both-then-converted-{}", order[0]));
+        let raw = dir.join("photo.nef");
+        std::fs::write(&raw, super::xmp::synthetic_dng_with(None, Default::default())).unwrap();
+        for name in ["photo.xmp", "photo.nef.xmp"] {
+            std::fs::write(dir.join(name), titled("Read")).unwrap();
+        }
+        let mut s = Session::new().with_fs();
+        let ids = s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap()["imported"].clone();
+        for naming in order {
+            s.execute("library.xmpPreferences", &json!({"naming": naming})).unwrap();
+            s.execute("photo.readMetadataFromFile", &json!({"ids": ids})).unwrap();
+        }
+        let r = s.execute("photo.convertToDng", &json!({"ids": ids})).unwrap();
+        assert!(r["converted"][0]["path"].as_str().is_some_and(|path| path.ends_with("photo.dng")), "{order:?}: {r}");
+        s.execute("library.xmpPreferences", &json!({"autoWrite": true, "naming": "stem"})).unwrap();
+        s.execute("photo.setMeta", &json!({"ids": ids, "title": ""})).unwrap();
+        let title = |name: &str| lightcraft_meta::parse_xmp(&std::fs::read_to_string(dir.join(name)).unwrap()).unwrap().metadata.title;
+        assert_eq!((title("photo.xmp"), title("photo.nef.xmp").as_deref()), (None, Some("Read")), "{order:?}");
+        s.execute("photo.readMetadataFromFile", &json!({"ids": ids})).unwrap();
+        assert_eq!(s.catalog.photos().next().unwrap().meta.title, "", "{order:?}");
+    }
+}
+
 /// `photo.jpg.xmp` beside `photo.JPG` arrives as `photo.JPG.xmp` when both are moved: the one that was read, by the name it
 /// has there, so a title cleared later is cleared in it.
 #[test]

@@ -1820,11 +1820,18 @@ pub(crate) fn sidecar_returned(p: &Photo, path: &str, sidecar: &Path, saved: boo
 /// The op for `p` when it is pointed at the file `path`, which LightCraft did not move it to (or a conversion wrote): a
 /// sidecar beside that file which is not the one that was read, so what it says and the library has no value for counts
 /// as unread ([`unread_properties`]). The profile recorded at the read stays. `None` when there is nothing to change:
-/// `IMG_1.xmp` is also the sidecar of an `IMG_1.dng` made from `IMG_1.CR3`, but not of an `IMG_1-2.dng`. The photo's other
-/// sidecars go with the first of [`known_sidecars`].
+/// `IMG_1.xmp` is also the sidecar of an `IMG_1.dng` made from `IMG_1.CR3`, but not of an `IMG_1-2.dng`. Each sidecar that
+/// the record names is looked at for itself: that `.dng` has lost `IMG_1.CR3.xmp`, and still has `IMG_1.xmp`.
 pub(crate) fn sidecar_unread_at(p: &Photo, path: &str, folders: &mut SameFolders) -> Option<Op> {
-    let same = file_path(p).is_some_and(|old| folders.same_first(&known_sidecars(p.sidecar_read_profile.as_deref(), old), old, path));
-    if same { None } else { sidecars_unnamed(p) }
+    let old = file_path(p).unwrap_or_default();
+    let mut there = |ending: &SidecarEnding| folders.same_sidecar(ending, old, path);
+    let Some((profile, read)) = sidecar_read(p) else {
+        // (without a record, the one named after the photo's stem stands for all of them)
+        return if there(&SidecarEnding(".xmp".to_string())) { None } else { sidecars_unnamed(p) };
+    };
+    let [read, before, saved] = [read, sidecar_read_before(p), sidecar_saved(p)].map(|ending| ending.filter(&mut there));
+    let profile = Some(record(profile, read.as_ref(), before.as_ref(), saved.as_ref()));
+    (profile != p.sidecar_read_profile).then_some(Op::SetSidecarReadProfile { id: p.id, profile })
 }
 
 /// The op that takes the names of its sidecars from the read record of `p`; `None` when it names none. A photo without a
@@ -1862,20 +1869,12 @@ impl SameFolders {
         ending.beside(old).zip(ending.beside(new)).is_some_and(|(old, new)| self.same_entry(&old, &new))
     }
 
-    /// [`Self::same_sidecar`] of the first of `known`, the sidecars of the photo with the file `old`.
-    fn same_first(&mut self, known: &[FoundSidecar], old: &str, new: &str) -> bool {
-        known.first().and_then(|first| first.endings.first()).is_some_and(|ending| self.same_sidecar(ending, old, new))
-    }
-
     /// Those of `known` ([`known_sidecars`] of the photo with the file `old`) that are beside `new` too, as they are now.
-    /// The others go with the first: none when that one is another file there.
     pub(crate) fn seen_beside(&mut self, known: Vec<FoundSidecar>, old: &str, new: &str) -> Vec<FoundSidecar> {
-        if !self.same_first(&known, old, new) {
-            return Vec::new();
-        }
         let (mut found, mut looked_at) = (Vec::new(), Vec::<PathBuf>::new());
         for mut sidecar in known {
-            let Some(at) = sidecar.endings.first().and_then(|ending| ending.beside(new)) else { continue };
+            let same = sidecar.endings.first().filter(|ending| self.same_sidecar(ending, old, new));
+            let Some(at) = same.and_then(|ending| ending.beside(new)) else { continue };
             // (one file answers to `.xmp` and `.XMP` where letter case makes no difference)
             if looked_at.iter().any(|other| one_entry(other, &at)) {
                 continue;
