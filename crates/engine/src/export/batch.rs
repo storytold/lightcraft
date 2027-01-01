@@ -527,6 +527,46 @@ mod tests {
         }
     }
 
+    /// Skip leaves a photo unmade for the file in its place, whoever wrote it, and makes it after all when that file goes
+    /// before the photo's turn. Photos of one name are still told apart when the first is written.
+    #[test]
+    fn skip_makes_no_photo_whose_file_is_there() {
+        let dir = crate::tests::TestDir::new("export-skip-unmade");
+        let mut s = crate::Session::with_demo();
+        let ids: Vec<_> = s.visible().iter().copied().take(2).collect();
+        let options = |naming| ExportOptions::from_json(&json!({"format": "jpeg", "longEdge": 48, "conflict": "skip", "naming": naming}));
+        let to = Destination { dir: dir.to_string_lossy().into_owned(), exact: None };
+        let export = |s: &mut crate::Session, options: &ExportOptions| {
+            let items = prepare_batch(s, &ids, options).unwrap();
+            super::run_batch_with_history(items, options, &to, &mut crate::export::write_file, Disk::native(), false, &mut |_, _| true).files.unwrap()
+        };
+        let looked = |s: &mut crate::Session, options: &ExportOptions| {
+            let mut items = prepare_batch(s, &ids, options).unwrap();
+            Placer::new(options, &to, &mut crate::export::write_file, Disk::native(), false).look(&mut items, &mut || false);
+            items.into_iter().map(|item| still_left(run_gated(item, None), Disk::native(), None)).collect::<Vec<_>>()
+        };
+
+        let each = options("{seq}");
+        let there = dir.join(&prepare_batch(&mut s, &ids, &each).unwrap()[0].file_name);
+        std::fs::write(&there, b"another program's").unwrap();
+        let made = looked(&mut s, &each);
+        assert!(matches!(made[..], [Ok(Made::Left(_)), Ok(Made::Files(..))]));
+        let files = export(&mut s, &each);
+        let (skipped, written) = (files[0]["skipped"].as_str().unwrap(), files[1]["path"].as_str().unwrap());
+        assert_eq!((std::path::Path::new(skipped), files[0].get("reason")), (there.as_path(), None));
+        assert!(std::path::Path::new(written).is_file());
+        assert_eq!(std::fs::read(&there).unwrap(), b"another program's");
+
+        let first = made.into_iter().next().unwrap();
+        std::fs::remove_file(&there).unwrap();
+        assert!(matches!(still_left(first, Disk::native(), None), Ok(Made::Files(..))));
+
+        let same = options("same");
+        let files = export(&mut s, &same);
+        assert!(files.iter().all(|f| f["path"].is_string()) && files[0]["path"] != files[1]["path"], "{files:?}");
+        assert!(looked(&mut s, &same).iter().all(|made| matches!(made, Ok(Made::Left(_)))));
+    }
+
     #[test]
     fn cancellation_stops_update_preflight_between_photos_and_during_numbering() {
         use crate::export::record::{MadeFrom, Written};
