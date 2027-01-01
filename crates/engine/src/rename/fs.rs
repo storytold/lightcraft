@@ -205,7 +205,7 @@ impl MoveFs for RealFs {
         let copied = crate::import_move::copy_in_chunks(&mut from, &mut f)
             // after the bytes, so a read-only original can't stop the writes
             .and_then(|_| keep_permissions(&f, &checked))
-            .and_then(|()| f.sync_all());
+            .and_then(|()| lightcraft_catalog::safe_file::sync_file(&f));
         drop(f);
         let placed = copied.and_then(|()| self.rename_no_replace(&partial, b));
         if placed.is_err() {
