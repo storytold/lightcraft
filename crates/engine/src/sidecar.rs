@@ -498,6 +498,19 @@ pub fn parse_sidecar(xmp: &str, target: crate::crs::Target) -> std::result::Resu
 
 /// [`parse_sidecar`], reading face regions that don't say how the photo was turned in the frame `frame` says.
 pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcraft_meta::RegionFrame) -> std::result::Result<SidecarData, String> {
+    parse_packet_with(xmp, target, frame, false)
+}
+
+/// [`parse_sidecar_with`] for a sidecar, or for the packet `embedded` in a photo's own file. LightCraft embeds its
+/// settings only in a DNG it makes, without another app's beside them, and never writes that packet again. So another
+/// app's edits in it were made after ours and are the ones read (issue #7702). In a sidecar, which both apps save into,
+/// nothing tells which edit came last: ours are read.
+pub(crate) fn parse_packet_with(
+    xmp: &str,
+    target: crate::crs::Target,
+    frame: lightcraft_meta::RegionFrame,
+    embedded: bool,
+) -> std::result::Result<SidecarData, String> {
     let d = lightcraft_meta::parse_xmp(xmp).map_err(|e| e.to_string())?;
     let hint = d.region_frame_hint();
     let stored_regions = frame == lightcraft_meta::RegionFrame::Stored && hint.is_some();
@@ -564,8 +577,8 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
         out.label = Some(ColorLabel::parse(l.trim()));
         out.label_text = Some(l.trim().to_string());
     }
-    let full =
-        d.lc_settings.as_deref().and_then(|j| serde_json::from_str::<Value>(j).ok()).and_then(|v| DevelopSettings::from_untrusted_json(&v).ok());
+    let ours = d.lc_settings.as_deref().filter(|_| !(embedded && crate::crs::has_edits(&d.properties, &d.values)));
+    let full = ours.and_then(|j| serde_json::from_str::<Value>(j).ok()).and_then(|v| DevelopSettings::from_untrusted_json(&v).ok());
     out.develop = match full {
         Some(mut s) => {
             out.warnings.extend(mask_curves::restore(&mut s, &d.properties));
@@ -2175,11 +2188,13 @@ fn parse_packet(
     orig: &str,
     region_frame: lightcraft_meta::RegionFrame,
 ) -> std::result::Result<SidecarData, String> {
-    let mut sc = parse_sidecar_with(packet, crate::crs::Target::for_photo(photo), region_frame).map_err(|e| format!("{}: {e}", from.display()))?;
-    sc.beside_file = (from != Path::new(orig)).then(|| SidecarEnding::of(from, orig)).flatten();
+    let embedded = from == Path::new(orig);
+    let mut sc =
+        parse_packet_with(packet, crate::crs::Target::for_photo(photo), region_frame, embedded).map_err(|e| format!("{}: {e}", from.display()))?;
+    sc.beside_file = (!embedded).then(|| SidecarEnding::of(from, orig)).flatten();
     // A rendered file's own packet describes adjustments already baked into its pixels: as import does, only a raw
     // keeps the develop settings in its embedded XMP (a sidecar's are always read).
-    if photo.kind != MediaKind::Raw && from == Path::new(orig) {
+    if photo.kind != MediaKind::Raw && embedded {
         sc.develop = None;
         sc.upright = None;
         sc.warnings.clear();

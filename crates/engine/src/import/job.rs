@@ -1123,10 +1123,9 @@ fn import_sidecar(
     let sidecar = if skip_sidecar {
         None
     } else {
-        let mut embedded = info
-            .xmp
-            .as_deref()
-            .and_then(|x| crate::sidecar::parse_sidecar_with(x, target, frame).inspect_err(|e| log::warn!("import {path}: embedded XMP: {e}")).ok());
+        let mut embedded = info.xmp.as_deref().and_then(|x| {
+            crate::sidecar::parse_packet_with(x, target, frame, true).inspect_err(|e| log::warn!("import {path}: embedded XMP: {e}")).ok()
+        });
         // Rendered files already have their embedded adjustments baked into the pixels.
         if !raw && let Some(sc) = &mut embedded {
             sc.develop = None;

@@ -42,6 +42,11 @@
   tries to learn it from what little contrast there is. A photo whose camera JPEG doesn't clearly match the raw still
   opens as before, and so do photos that already got their look from the JPEG (issue #7557).
 
+### Edits made elsewhere to a DNG from LightCraft show up
+- When you export or convert a raw to DNG, edit that DNG in Lightroom and save the edits into the file, LightCraft now
+  shows them. Before, it kept to the settings it had written itself, so only the thumbnail showed the edits. For photos
+  already in the library, choose Photo ▸ Metadata ▸ Read Metadata from File (#7702).
+
 ### Your own fonts in the browser version
 - A site that hosts LightCraft can add fonts for album names, keywords and other interface text, for example Vazirmatn
   for Persian, without rebuilding it: put them in the fonts folder next to the page and list them in

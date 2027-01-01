@@ -159,15 +159,36 @@ pub fn has_adjustments(props: &Props) -> bool {
 /// correction without a supported component. `values` are the packet's structured properties,
 /// where the local corrections live.
 pub(crate) fn has_preview_adjustments(props: &Props, values: &crate::crs_masks::Values) -> bool {
-    use lightcraft_develop::{DevelopSettings, Treatment, WbMode};
+    imported_alone(props, values).is_some_and(|s| changes_tone_or_colour(&s))
+}
+
+/// Whether the packet's `crs:` settings are an edit: one of tone or colour ([`has_preview_adjustments`]), or a crop, a
+/// spot, a mask, a geometry correction or grain. An app that only saves a rating writes its neutral settings too, with
+/// its own sharpening, noise reduction and lens profile defaults: those are no edit.
+pub(crate) fn has_edits(props: &Props, values: &crate::crs_masks::Values) -> bool {
+    imported_alone(props, values).is_some_and(|s| {
+        changes_tone_or_colour(&s)
+            || s.crop.geometry != Default::default()
+            || !s.spots.is_empty()
+            || !s.masks.is_empty()
+            || !s.geometry.is_identity()
+            || s.optics.distortion != 0.0
+            || s.grain.amount != 0.0
+    })
+}
+
+/// The packet's `crs:` settings on their own, as the import reads them for a raw. `None` without any adjustment.
+fn imported_alone(props: &Props, values: &crate::crs_masks::Values) -> Option<lightcraft_develop::DevelopSettings> {
     if !has_adjustments(props) {
-        return false;
+        return None;
     }
     // Use the importer's process-specific defaults and its handling of identity point curves.
     let (partial, _) = to_partial_report(props, Some(values), Target::RawAbsolute, crate::crs_masks::DEFAULT_ASPECT);
-    let Ok(s) = DevelopSettings::from_json(&partial) else {
-        return false;
-    };
+    lightcraft_develop::DevelopSettings::from_json(&partial).ok()
+}
+
+fn changes_tone_or_colour(s: &lightcraft_develop::DevelopSettings) -> bool {
+    use lightcraft_develop::{Treatment, WbMode};
     let c = &s.curve;
     s.masks.iter().any(mask_adjusts)
         || s.light != Default::default()

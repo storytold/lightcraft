@@ -1583,6 +1583,58 @@ fn dng_embedded_crs_settings_are_read_on_import() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// Issue #7702: a DNG LightCraft made holds our settings, and another app that edits it leaves them in place beside its
+/// own. Its edits are the later ones. Neutral settings, which it writes with a rating too, are no edit: ours stay.
+#[test]
+fn another_apps_later_edits_in_a_dng_we_made_are_read() {
+    let scene = lightcraft_catalog::Source::Demo { scene: 0 };
+    let mut made = lightcraft_catalog::Photo::new(lightcraft_catalog::PhotoId(1), scene, "a.nef", "nef", 32, 24, "2027-01-01T00:00:00");
+    std::sync::Arc::make_mut(&mut made.develop).light.exposure = 0.7;
+    let ours = crate::sidecar::sidecar_packet(&made, &lightcraft_catalog::Catalog::new());
+    let neutral = r#"crs:ProcessVersion="6.7" crs:WhiteBalance="As Shot" crs:Temperature="5000" crs:Tint="+6" crs:Exposure2012="0.00"
+        crs:Shadows2012="0" crs:Sharpness="25" crs:ColorNoiseReduction="25" crs:LensProfileEnable="1" crs:ToneCurveName2012="Linear"
+        crs:CropTop="0" crs:CropLeft="0" crs:CropBottom="1" crs:CropRight="1" crs:CropAngle="0" crs:HasSettings="True" crs:HasCrop="False""#;
+    let toned = neutral.replace(r#"Shadows2012="0""#, r#"Shadows2012="+40""#);
+    let cropped = neutral.replace(r#"CropTop="0""#, r#"CropTop="0.25""#).replace(r#"HasCrop="False""#, r#"HasCrop="True""#);
+    let saved = |crs: &str| {
+        let ns = r#"xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/""#;
+        synthetic_dng(&ours.replacen("<rdf:Description", &format!("<rdf:Description {ns} {crs}"), 1))
+    };
+    let look = crate::sidecar::with_look(ours.clone(), Some(&json!({"name": "Vivid", "amount": 100.0})));
+    let develop = |s: &Session| {
+        let d = s.catalog.photos().next().unwrap().develop.clone();
+        (d.light.exposure, d.light.shadows, d.crop.geometry != Default::default())
+    };
+    for (case, dng, want) in [
+        ("ours alone", synthetic_dng(&ours), (0.7, 0.0, false)),
+        ("our profile reference", synthetic_dng(&look), (0.7, 0.0, false)),
+        ("neutral", saved(neutral), (0.7, 0.0, false)),
+        ("toned", saved(&toned), (0.0, 40.0, false)),
+        ("cropped", saved(&cropped), (0.0, 0.0, true)),
+    ] {
+        let src = temp_dir("dng-edited-later");
+        let file = src.join("a.dng");
+        let import = || {
+            let mut s = Session::new().with_fs();
+            s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+            s
+        };
+        std::fs::write(&file, &dng).unwrap();
+        assert_eq!(develop(&import()), want, "{case}: imported");
+
+        // in the library since before the other app saved into it
+        std::fs::write(&file, synthetic_dng(&ours)).unwrap();
+        let mut s = import();
+        std::fs::write(&file, &dng).unwrap();
+        let id = s.catalog.photos().next().unwrap().id;
+        let read = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+        assert_eq!(read["failed"], json!([]), "{case}");
+        let (exposure, shadows, crop) = develop(&s);
+        assert_eq!((exposure, shadows, crop), want, "{case}: read from file");
+        let _ = std::fs::remove_dir_all(&src);
+    }
+}
+
 fn warm_green_raw_dng(w: usize, h: usize) -> Vec<u8> {
     use lightcraft_raw::{ColorData, DngCompression, DngWriteOptions, RawFormat, color::has_matrix, decode, write_dng};
 
