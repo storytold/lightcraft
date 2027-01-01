@@ -204,12 +204,15 @@ pub(super) struct LeftAlone {
 }
 
 impl LeftAlone {
-    /// Whether the files the photo wasn't made for are still there when its turn comes, those that were up to date
-    /// unchanged and the others still of no known export, nor with a name that another photo's took: photos before it may
-    /// take long.
+    /// Whether the files the photo wasn't made for are still there when its turn comes, those that were up to date or
+    /// changed elsewhere unchanged again and the others still of no known export, nor with a name that another photo's
+    /// took: photos before it may take long.
     pub(super) fn holds(&self, disk: Disk<'_>) -> bool {
         if self.why == Left::UpToDate {
             self.stamps.iter().all(Option::is_some) && stamps(&self.files) == self.stamps
+        } else if self.why == Left::Changed {
+            // (a file of the group that was missing then is missing still)
+            stamps(&self.files) == self.stamps
         } else {
             let known = &self.item.known;
             known.refresh();
@@ -237,6 +240,8 @@ impl Found {
     fn verdict(&self, made_from: MadeFrom) -> Option<Left> {
         match &self.written {
             None => Some(Left::Unknown),
+            // (another program's change stays whatever the photo is now: not worth making it to find that out, each time)
+            Some(written) if !written.untouched(&self.files) => Some(Left::Changed),
             Some(written) => {
                 (written.made_from(made_from) && self.files.first().is_some_and(|main| written.complete(main))).then_some(Left::UpToDate)
             }

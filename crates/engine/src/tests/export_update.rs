@@ -115,6 +115,26 @@ fn update_keeps_files_it_did_not_write_or_that_changed_since() {
     }
 }
 
+/// A file changed elsewhere is kept without making the photo, each time: with its original gone and no Smart Preview, making
+/// it would fail.
+#[test]
+fn update_does_not_render_a_photo_for_a_file_changed_elsewhere() {
+    let dir = TestDir::new("export-update-kept-unrendered");
+    let (out, shot) = (dir.join("out"), dir.join("shot"));
+    std::fs::create_dir_all(&shot).unwrap();
+    let (mut s, ids, source) = one_photo(&shot);
+    let (first, _) = export(&mut s, &ids, &out, json!({}));
+    let ours = first[0]["path"].as_str().unwrap().to_owned();
+    std::fs::write(&ours, b"retouched elsewhere").unwrap();
+    std::fs::remove_file(&source).unwrap();
+    s.media.clear_sources();
+    for _ in 0..2 {
+        let (files, rendered) = export(&mut s, &ids, &out, json!({}));
+        assert_eq!((reasons(&files), rendered), (vec![Some("changed")], 0), "{files:?}");
+        assert_eq!(std::fs::read(&ours).unwrap(), b"retouched elsewhere");
+    }
+}
+
 /// A file changed while the photo renders is kept too: it is looked at again right before it would be replaced.
 #[test]
 fn update_keeps_a_file_that_changes_while_the_photo_renders() {

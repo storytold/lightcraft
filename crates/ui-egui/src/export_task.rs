@@ -414,7 +414,7 @@ fn left_summary(files: &[Value]) -> String {
         m += &crate::i18n::tr_format!(" · {n} already up to date", n = up_to_date);
     }
     if kept > 0 {
-        m += &crate::i18n::tr_format!(" · {n} kept: not a file this library exported, or changed since", n = kept);
+        m += &crate::i18n::tr_format!(" · {n} kept: no record of this library writing the file, or changed since", n = kept);
     }
     if skipped > 0 {
         m += &crate::i18n::tr_format!(" · {skipped} skipped (file exists)", skipped = skipped);
