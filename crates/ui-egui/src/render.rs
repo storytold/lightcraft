@@ -2092,6 +2092,13 @@ impl Renderer {
         let Some(off) = self.offload.as_mut() else { return };
         while let Some(i) = self.queue.iter().enumerate().max_by_key(|(_, q)| (q.priority, q.seq)).map(|(i, _)| i) {
             let q = self.queue.swap_remove(i);
+            // a view kept while it waited (by the photo's twin, say) makes its render needless
+            if matches!(q.slot, Slot::Prefetch(_)) && q.job.has_cached_view() {
+                self.pending.remove(&q.slot);
+                self.requests.remove(&q.slot);
+                self.ahead_cost.remove(&q.slot);
+                continue;
+            }
             let identity = (q.job.request_id, ((geometry_look(&q.job.settings), q.job.request.apply_crop), PhotoSampling::new(&q.job)));
             if let Some(job) = off.try_start(q.slot, q.job) {
                 self.queue.push(Queued { job, ..q });

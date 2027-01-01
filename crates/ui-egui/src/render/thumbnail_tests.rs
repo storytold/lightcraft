@@ -237,6 +237,34 @@ fn a_prefetch_with_a_larger_view_kept_starts_no_job() {
     assert_eq!(jobs(512, false), (1, 1), "the kept view is too small");
     assert_eq!(jobs(128, true), (1, 1), "editing needs the decoded source");
 }
+/// Review of #7428: a prefetch that waited for a worker while its view got kept (by the photo's twin) isn't sent to one.
+#[test]
+fn a_queued_prefetch_whose_view_got_kept_is_not_started() {
+    struct Counting(std::rc::Rc<std::cell::Cell<usize>>);
+    impl RenderOffload for Counting {
+        fn try_start(&mut self, _: Slot, _: RenderJob) -> Option<RenderJob> {
+            self.0.set(self.0.get() + 1);
+            None
+        }
+        fn finished(&mut self) -> Vec<(Slot, RenderResult, f64)> {
+            vec![]
+        }
+    }
+    let mut session = Session::with_demo();
+    let id = session.visible_cloned()[0];
+    let mut renderer = Renderer { pool: JobPool::new(0), offload: Some(Box::new(Blocked)), ..Default::default() };
+    let slot = Slot::Prefetch(0);
+    renderer.prefetch(slot, session.neighbour_job(id, 256, 256, true, false).unwrap(), 1);
+    assert_eq!((renderer.queue.len(), renderer.in_flight()), (1, 1), "waits for a worker");
+    // the twin's render fills the cache while it waits
+    session.neighbour_job(id, 256, 256, true, false).unwrap().run().rendered.unwrap();
+    let started = std::rc::Rc::new(std::cell::Cell::new(0));
+    renderer.offload = Some(Box::new(Counting(started.clone())));
+    renderer.dispatch();
+    assert_eq!(started.get(), 0, "no worker job");
+    assert_eq!((renderer.queue.len(), renderer.in_flight(), renderer.ahead_cost.len()), (0, 0, 0), "nothing stays pending");
+    assert!(!renderer.requests.contains_key(&slot));
+}
 #[test]
 fn snapshot_tracks_cow_edits_undo_reload_and_replacement() {
     let mut catalog = Catalog::default();
