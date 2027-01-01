@@ -418,19 +418,21 @@ fn commit_works_out_auto(partial: &Value, before: &DevelopSettings, next: &Devel
 }
 
 /// [`Session::preset_composed_reporting`] for `preset.apply` on photo `id`, which has `before`: from the as-shot white
-/// its file has now, when the preset names one white balance number ([`Session::recheck_as_shot_wb`]).
+/// its file has now, when the preset names one white balance number ([`Session::recheck_as_shot_wb`]). `read`: the files
+/// that the command read for that so far.
 fn compose_to_apply(
     s: &mut Session,
     id: PhotoId,
     before: &DevelopSettings,
     preset: &Preset,
     amount: f64,
+    read: &mut crate::media::HeaderReads,
 ) -> Option<(DevelopSettings, bool, PresetFallbacks)> {
     let composed = s.preset_composed_reporting(id, preset, amount)?;
     let (next, _, fallbacks) = &composed;
     // (one whose settings can't be merged changes nothing, the photo's as-shot white included)
     let recheck = wb_partial_names_one_field(&preset.settings) && !fallbacks.merge_failed && !commit_works_out_auto(&preset.settings, before, next);
-    if recheck && s.recheck_as_shot_wb(&[id]) {
+    if recheck && s.recheck_as_shot_wb_with(&[id], read) {
         return s.preset_composed_reporting(id, preset, amount);
     }
     Some(composed)
@@ -2153,12 +2155,13 @@ pub fn specs() -> Vec<CommandSpec> {
                 // a preset that names white balance numbers and no mode, applied to a photo on Auto: the numbers are set (Auto
                 // keeps its mode and reads them back), as `develop.merge` does; the photo's own Auto is worked out for the rest
                 let mut numbers: Vec<PhotoId> = Vec::new();
+                let mut read = crate::media::HeaderReads::new();
                 for id in ids {
                     let Some(before) = s.develop_of(id) else { continue };
                     // the same composition, white balance preparation and final scale as previews and import
                     // (`Session::preset_composed`, issues #2159 and #2910); the commit works an Auto white balance the preset brings out on the photo's own pixels ([`Session::refresh_auto_wb_in`])
                     // (a profile made for another camera than this photo's stays off it, counted for the report)
-                    let Some((mut next, kept_own, fallbacks)) = compose_to_apply(s, id, &before, &preset, amount) else { continue };
+                    let Some((mut next, kept_own, fallbacks)) = compose_to_apply(s, id, &before, &preset, amount, &mut read) else { continue };
                     kept += usize::from(fallbacks.merge_failed);
                     masks_skipped += fallbacks.masks_skipped;
                     // (a preset that names only the balance choice measures the scan again)

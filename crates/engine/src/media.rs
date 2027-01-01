@@ -45,7 +45,7 @@ pub(crate) use quick::{decoder_key, uses_infrared};
 #[cfg(test)]
 pub(crate) use render::BEFORE_WRITING_CACHED;
 pub use render::{ONLINE_ONLY, OriginalKeys, RenderJob, RenderResult, ScreenFrame, develop, develop_reporting, fit_cached, fit_for_display};
-pub(crate) use session::{FrameRead, LearnedFacts};
+pub(crate) use session::{FrameRead, HeaderReads, LearnedFacts};
 #[cfg(test)]
 use settings_hash::SETTINGS_HASH_ENTRIES;
 use settings_hash::SettingsHashes;

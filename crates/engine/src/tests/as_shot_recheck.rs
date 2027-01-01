@@ -61,16 +61,21 @@ fn wb(s: &Session, id: PhotoId) -> (f64, f64) {
     (d.wb.temp, d.wb.tint)
 }
 
-#[test]
-fn an_edit_of_one_white_balance_number_starts_from_the_white_the_file_has_now() {
-    let preset = lightcraft_develop::Preset {
+/// A preset that names the temperature and no tint.
+fn warm() -> lightcraft_develop::Preset {
+    lightcraft_develop::Preset {
         id: "user.warm".into(),
         name: "Warm".into(),
         group: "User".into(),
         settings: json!({"wb": {"temp": 5500.0, "scale": "kelvin"}}),
         builtin: false,
         favorite: false,
-    };
+    }
+}
+
+#[test]
+fn an_edit_of_one_white_balance_number_starts_from_the_white_the_file_has_now() {
+    let preset = warm();
     let cases: [(&str, fn(PhotoId) -> Value); 7] = [
         ("develop.set", |id| json!({"ids": [id.0], "control": "wb.temp", "value": 5500})),
         ("develop.set", |_| json!({"control": "wb.temp", "value": 5500})),
@@ -102,14 +107,19 @@ fn an_edit_of_one_white_balance_number_starts_from_the_white_the_file_has_now() 
 /// A photo and its virtual copies get the right white from one read of their file.
 #[test]
 fn virtual_copies_share_the_read_of_their_file() {
-    let (_dir, mut s, ids, reads) = imported("copies", WRONG);
-    s.execute("photo.virtualCopy", &json!({"ids": [ids[0].0]})).unwrap();
-    let copy = s.catalog.photos().find(|p| p.copy_of == Some(ids[0])).unwrap().id;
-    s.execute("develop.set", &json!({"ids": [ids[0].0, copy.0], "control": "wb.temp", "value": 5500})).unwrap();
-    for id in [ids[0], copy] {
-        assert_eq!((s.catalog.photo(id).unwrap().as_shot_wb, wb(&s, id)), (Some(RIGHT), (5500.0, RIGHT.1)));
+    for (command, params) in [("develop.set", json!({"control": "wb.temp", "value": 5500})), ("preset.apply", json!({"id": "user.warm"}))] {
+        let (_dir, mut s, ids, reads) = imported("copies", WRONG);
+        s.presets.push(warm());
+        s.execute("photo.virtualCopy", &json!({"ids": [ids[0].0]})).unwrap();
+        let copy = s.catalog.photos().find(|p| p.copy_of == Some(ids[0])).unwrap().id;
+        let mut params = params;
+        params["ids"] = json!([ids[0].0, copy.0]);
+        s.execute(command, &params).unwrap();
+        for id in [ids[0], copy] {
+            assert_eq!((s.catalog.photo(id).unwrap().as_shot_wb, wb(&s, id)), (Some(RIGHT), (5500.0, RIGHT.1)), "{command}");
+        }
+        assert_eq!(reads.load(Ordering::Relaxed), 1, "{command}");
     }
-    assert_eq!(reads.load(Ordering::Relaxed), 1);
 }
 
 /// A scale once recorded for the file, which its camera has by itself now, doesn't stop the value from being read.

@@ -5,6 +5,10 @@ use super::source::{PreviewLoader, RENDER_CACHE_VERSION, SourceLevel, SourceRef,
 use super::{Arc, DevelopSettings, Hash128, Hasher128, MediaKind, Op, Photo, PhotoId, RenderRequest, Rendered, Rgb32f, Source, SourceInfo};
 use crate::wb_sample::{WbLoadJob, WbLoaded, WbSourceKey};
 
+/// What one command read of the headers of each file, by its path: a photo and its virtual copies share one, and it is read
+/// once for all of them. `None`: it couldn't be read.
+pub(crate) type HeaderReads = std::collections::HashMap<String, Option<super::ProbeInfo>>;
+
 /// Every render uses the same interpretation, including original-cache fallback
 /// and relative white balance. Keep the existing decoder-specific ORF identity.
 pub(super) fn render_interpretation(p: &Photo, settings: &DevelopSettings) -> u64 {
@@ -1155,10 +1159,13 @@ impl crate::Session {
     /// but not the rest of the same command or drag. Bookkeeping, not an undo step.
     /// Returns whether a value was recorded.
     pub(crate) fn recheck_as_shot_wb(&mut self, ids: &[PhotoId]) -> bool {
+        self.recheck_as_shot_wb_with(ids, &mut HeaderReads::new())
+    }
+
+    /// [`Self::recheck_as_shot_wb`] for a command that asks photo by photo: with what it has `read` so far.
+    pub(crate) fn recheck_as_shot_wb_with(&mut self, ids: &[PhotoId], read: &mut HeaderReads) -> bool {
         let mut recorded = false;
         let Some(probe) = self.media.file_probe.clone() else { return recorded };
-        // (a photo and its virtual copies share a file: one read is for all of them)
-        let mut read = std::collections::HashMap::new();
         for &id in ids {
             let Some(p) = self.catalog.photo(id) else { continue };
             let impossible = p.as_shot_wb.is_some_and(|wb| !super::source::possible_as_shot(wb));
