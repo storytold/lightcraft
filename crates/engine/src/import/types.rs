@@ -292,6 +292,10 @@ pub struct ImportReport {
     pub kept: Vec<Kept>,
     /// (path, error)
     pub failed: Vec<(String, String)>,
+    /// The paths in [`Self::failed`] that are raws the review showed from their headers and that read differently at
+    /// the import (changed since the review: a new scan shows what they are now), not files that could not be read.
+    #[serde(rename = "changedSinceReview", skip_serializing_if = "Vec::is_empty")]
+    pub changed: Vec<String>,
     /// [`ImportOptions::backup`]: the backup copies made.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub backups: Vec<BackupCopy>,

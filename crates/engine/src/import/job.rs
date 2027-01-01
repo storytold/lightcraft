@@ -556,6 +556,9 @@ pub(super) enum PreparedItem {
         file: Option<Box<FileFacts>>,
     },
     Failed(String, String),
+    /// A raw the review showed from its headers reads differently now: it is not imported, and the person is told to scan
+    /// again (the report lists it in [`ImportReport::failed`] and in [`ImportReport::changed`]).
+    ChangedSinceReview(String, String),
     /// The file was readable but the destination could not accept it.
     TransferFailed(String, String),
     /// A file a Cancel stopped before its Auto white balance or scan was read: what the import wrote for it is removed,
@@ -1596,12 +1599,14 @@ impl ImportJob {
             cached.into_iter().map(|c| c.map(Ok).unwrap_or_else(|| fresh.next().unwrap_or_else(|| Err("not probed".into())))).collect();
         crate::memory::release();
         // no content hash was kept to refuse another raw that took the place of one the person looked at
+        let mut changed_since_review = std::collections::HashSet::new();
         for (path, read) in todo.iter().zip(&mut probed) {
             if self.after_review
                 && let (Some(shown), Ok(now)) = (reviewed.get(path), &*read)
                 && !is_as_reviewed(path, shown, now)
             {
                 *read = Err("this file changed since the import listed it, so it was not imported: scan again to see what it is now".into());
+                changed_since_review.insert(path.clone());
             }
         }
         self.listed.list(&folders, &self.folder_done, cancel);
@@ -1621,7 +1626,9 @@ impl ImportJob {
                 Err(e) => {
                     log::warn!("import {path}: {e}");
                     self.done.fetch_add(1, Relaxed);
-                    plan.slots.push(Slot::Item(PreparedItem::Failed(path, e)));
+                    let item =
+                        if changed_since_review.contains(&path) { PreparedItem::ChangedSinceReview(path, e) } else { PreparedItem::Failed(path, e) };
+                    plan.slots.push(Slot::Item(item));
                     continue;
                 }
             };

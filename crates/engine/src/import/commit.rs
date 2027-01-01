@@ -1160,6 +1160,10 @@ pub fn commit_batch(
                 }
             }
             PreparedItem::Failed(path, e) | PreparedItem::TransferFailed(path, e) => report.failed.push((path, e)),
+            PreparedItem::ChangedSinceReview(path, e) => {
+                report.changed.push(path.clone());
+                report.failed.push((path, e));
+            }
             PreparedItem::Cancelled(left) => report.kept.extend(left),
             PreparedItem::Kept(k) => report.kept.push(k),
             PreparedItem::Ready(r) => {

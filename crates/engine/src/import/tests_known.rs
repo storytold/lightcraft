@@ -316,12 +316,18 @@ fn a_raw_replaced_after_its_review_is_not_copied() {
             assert!(hashes.contains(&Some(hash_of(replacement))), "{hashes:?}");
             continue;
         }
-        let report = import_with(&mut card.s, &paths, &opts).unwrap();
+        // (with a file that is gone in the selection: it fails too, but it is not one that changed)
+        let gone = card.dir.join("gone.cr2");
+        let mut selection = paths.clone();
+        selection.push(gone.to_string_lossy().to_string());
+        let report = import_with(&mut card.s, &selection, &opts).unwrap();
         assert_eq!(report.imported.len(), 1, "{tag}: the other raw is copied: {report:?}");
         assert!(
-            report.failed.len() == 1 && format!("{:?}", report.failed).contains("a.cr2") && format!("{:?}", report.failed).contains("scan again"),
+            report.failed.len() == 2 && format!("{:?}", report.failed).contains("a.cr2") && format!("{:?}", report.failed).contains("scan again"),
             "{report:?}"
         );
+        assert!(report.changed.len() == 1 && report.changed[0].ends_with("a.cr2"), "only the raw that changed is said to have: {report:?}");
+        assert!(report.failed.iter().any(|(path, _)| path.ends_with("gone.cr2")), "{report:?}");
 
         let again = files(scan(&mut card.s, &[card.dir.join("a.cr2").to_string_lossy().to_string()]));
         let report = import_with(&mut card.s, &again, &opts).unwrap();

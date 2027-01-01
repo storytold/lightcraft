@@ -58,6 +58,9 @@ pub struct ImportTask {
     /// The library photos the skipped duplicates match (shown when nothing new was added).
     existing: Vec<u64>,
     pub failed: usize,
+    /// How many of [`Self::failed`] are raws that changed since the review listed them (`changedSinceReview`): they are
+    /// readable, and a new scan shows what they are now.
+    changed: usize,
     /// Automatic copies the destination could not take (files still unfinished after their commit).
     /// A non-photo in the watched folder fails its probe but is skipped on purpose, so it is not counted.
     placement_failed: usize,
@@ -621,6 +624,7 @@ fn commit_batch(app: &mut LightcraftApp, task: &mut ImportTask, prepared: lightc
             task.duplicates += len("duplicates");
             task.existing.extend(v["duplicates"].as_array().into_iter().flatten().filter_map(|d| d["existing"].as_u64()));
             task.failed += len("failed");
+            task.changed += len("changedSinceReview");
             if task.auto {
                 // only a copy still unfinished after the commit is a placement failure
                 for entry in v["failed"].as_array().into_iter().flatten() {
@@ -1052,7 +1056,21 @@ fn quiet_finish(app: &mut LightcraftApp, ctx: &egui::Context, task: &ImportTask)
 
 /// How many photos a browse could not read. An Auto Import skips files that are not photos on purpose, so it says none.
 fn not_readable_text(task: &ImportTask) -> Option<String> {
-    (!task.auto && task.failed > 0).then(|| crate::i18n::tr_format!("{} photo{} not readable", task.failed, crate::i18n::plural_s(task.failed)))
+    let unreadable = task.unreadable();
+    (!task.auto && unreadable > 0).then(|| crate::i18n::tr_format!("{} photo{} not readable", unreadable, crate::i18n::plural_s(unreadable)))
+}
+
+impl ImportTask {
+    /// The failed files that could not be read: not the raws that changed since the review ([`Self::changed`]).
+    fn unreadable(&self) -> usize {
+        self.failed.saturating_sub(self.changed)
+    }
+}
+
+/// The raws that changed since the review listed them, as the summary says it: they were not imported, and a new scan
+/// shows what they are now.
+fn changed_since_review_text(changed: usize) -> String {
+    crate::i18n::tr_format!(" · {} raw photo{} changed since the review, not imported: scan again", changed, crate::i18n::plural_s(changed))
 }
 
 /// What an import did, in a sentence.
@@ -1086,8 +1104,11 @@ fn import_summary(app: &LightcraftApp, task: &ImportTask) -> String {
             msg.push_str(&crate::i18n::tr_format!(" ({} in Recently Deleted)", deleted));
         }
     }
-    if task.failed > 0 {
-        msg.push_str(&crate::i18n::tr_format!(" · {} not readable", task.failed));
+    if task.unreadable() > 0 {
+        msg.push_str(&crate::i18n::tr_format!(" · {} not readable", task.unreadable()));
+    }
+    if task.changed > 0 {
+        msg.push_str(&changed_since_review_text(task.changed));
     }
     if task.cleanup_warning {
         msg.push_str(crate::i18n::tr(" · Duplicate cleanup was incomplete. See the log for details."));
@@ -1373,6 +1394,23 @@ mod kept_profile_tests {
         // nothing to say: no toast
         (browse.failed, browse.kept_own_profile) = (0, 0);
         assert_eq!(toast_of(&mut app, &browse), "");
+    }
+
+    /// A raw that changed since the review and a photo that could not be read are said apart: the first gets the rescan
+    /// hint, the second is the only one counted as not readable.
+    #[test]
+    fn a_raw_changed_since_its_review_is_not_said_to_be_unreadable() {
+        let app = LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services { png: None, ..Default::default() });
+        let mut task = ImportTask::new(Vec::new(), json!({"mode": "copy"}), 0, false);
+        (task.imported, task.failed, task.changed) = (1, 2, 1);
+        let msg = import_summary(&app, &task);
+        assert!(msg.contains("1 not readable") && msg.contains("1 raw photo changed since the review, not imported: scan again"), "{msg}");
+        (task.failed, task.changed) = (1, 1);
+        let msg = import_summary(&app, &task);
+        assert!(!msg.contains("not readable") && msg.contains("changed since the review"), "{msg}");
+        (task.failed, task.changed) = (3, 2);
+        let msg = import_summary(&app, &task);
+        assert!(msg.contains("1 not readable") && msg.contains("2 raw photos changed since the review"), "{msg}");
     }
 
     /// A browse with warnings and photos it could not read says both: the count first, then the rest. Before, the

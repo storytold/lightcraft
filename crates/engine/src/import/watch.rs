@@ -65,6 +65,7 @@ impl WatchBatch {
             let path = match item {
                 PreparedItem::Ready(file) => &file.path,
                 PreparedItem::UnverifiedDngPath { path, .. } | PreparedItem::Duplicate { path, .. } | PreparedItem::Failed(path, _) => path,
+                PreparedItem::ChangedSinceReview(..) => continue,
                 PreparedItem::TransferFailed(..) | PreparedItem::Cancelled(_) | PreparedItem::Kept(_) | PreparedItem::Promote(..) => continue,
             };
             if s.watched_copies.pending.get(path) == Some(&self.id) {
