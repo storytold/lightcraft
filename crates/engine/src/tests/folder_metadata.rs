@@ -628,7 +628,7 @@ fn a_read_is_not_applied_when_another_sidecar_became_the_photos_own() {
         let items = read_plan(&f.s, &ids).unwrap();
         let files = read_files(read_probe(&f.s).as_ref(), &items, &std::sync::atomic::AtomicBool::new(false), &|_| {});
         meanwhile(&mut f);
-        let r = f.s.execute_fn("photo.readMetadataFromFile", |s| read_apply(s, files)).unwrap();
+        let r = f.s.execute_fn("photo.readMetadataFromFile", |s| read_apply(s, &ids, files)).unwrap();
         assert_eq!((count(&r, "read"), count(&r, "failed")), (0, 1), "{tag}: {r}");
         assert_eq!(f.rating("one.png"), 1, "{tag}: the other sidecar was applied");
         f.s.execute("photo.readMetadataFromFile", &ids).unwrap();
