@@ -477,10 +477,10 @@
   Curve can be used in a mask and the other way round. It works inside the mask only, faded by its feather and
   Amount, on the rendered tones after the photo's own curves. The group's eye switches it off without losing its
   points. Local adjustment presets don't keep it yet.
-- The catalog format is now version 38 (`Mask.curve`). Once this version has opened a library, older LightCraft
-  versions refuse it ("written by a newer version") instead of dropping the masks' curves. While a library can't be
-  upgraded, a mask's curve is refused rather than saved where an older version would lose it. XMP sidecars keep a second
-  copy of the curves, so they come back after an older version has saved the file.
+- Catalog format 38 introduced `Mask.curve`. A LightCraft version that predates format 38 refuses a library with that
+  format or later. While a library can't be upgraded, a mask's curve is refused rather than saved where an older
+  version would lose it. XMP sidecars keep a second copy of the curves, so they come back after an older version has
+  saved the file.
 
 ### A folder's menu has one order, in Folders and in Local
 - Right-clicking a folder in Folders or in Local opens a menu in the same order, in groups: what it does with the
@@ -676,6 +676,15 @@
 - **Convert to DNG** refused a photo when one of its virtual copies used a measured camera look, even if that copy had
   been relinked to another raw and would have stayed as it was. Only copies on the photo's own file count now
   (issue #7207).
+
+### Saving metadata keeps the title of a sidecar LightCraft never read
+- With automatic XMP writing on, the first change to a photo whose sidecar was never read (a Lightroom catalog
+  imported while the drive was away, a sidecar another app added after the import, or the sidecar of another file the
+  photo was relinked to) removed the title, caption,
+  keywords and other texts the library had no value for from that sidecar. Now they stay in the file until you give
+  the photo a value of its own or read the sidecar with **Read Metadata from File**. Rereading a raw or DNG's
+  embedded settings leaves a later sidecar unread. The rating is still LightCraft's (issue #6544).
+- Catalog format 45 records which sidecars were read or saved. Older versions refuse to open an upgraded library.
 
 ### Reading a crop from a sidecar when memory is short
 - To place a crop from an XMP sidecar, LightCraft sets aside memory as large as the photo's file, up to 512 MB. When

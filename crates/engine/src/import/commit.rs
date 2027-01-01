@@ -261,6 +261,11 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
             Err(_) => return PreparedItem::Failed(path, format!("the copied raw at {stored} changed before conversion; it was left untouched")),
         }
     }
+    let sidecar = sidecar.map(|mut sc| {
+        sc.beside_file = sc.beside_file.and_then(|read| sidecar_after_transfer(&path, &stored, placed.as_ref(), read));
+        sc.note_other_at_import(&stored);
+        sc
+    });
     // (without a hash from the probe: the transfer compared the two files, so a copy has the original's; a DNG does not)
     if original.content.is_none() && !generated_dng && (copied || backup.is_some()) {
         original.content = crate::import_move::hash_file(Path::new(&stored)).ok();
@@ -286,6 +291,20 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
         auto_read: None,
         scan: None,
     }))
+}
+
+/// The sidecar the move actually delivered. Its spelling can change, and another
+/// packet beside the destination has its own read status even under the same naming.
+fn sidecar_after_transfer(
+    path: &str,
+    stored: &str,
+    placed: Option<&crate::import_move::Placed>,
+    read: crate::sidecar::SidecarEnding,
+) -> Option<crate::sidecar::SidecarEnding> {
+    let Some(placed) = placed else { return (stored == path).then_some(read) };
+    let beside = read.beside(path)?;
+    let there = placed.sidecars.iter().find(|m| crate::sidecar::one_file(&m.src, &beside))?;
+    crate::sidecar::SidecarEnding::of(&there.dst, stored)
 }
 
 /// The backup copy of a file an import put at `stored` inside `root` — with a Move's sidecars beside
@@ -372,6 +391,8 @@ pub(crate) fn start_from_file(
     let FileFacts { meta, captured, orientation, stated_orientation, sidecar, camera_detail, .. } = file;
     p.meta = meta;
     p.captured = captured;
+    // (one that is put beside the file later has not been read)
+    p.sidecar_read_profile = Some(crate::sidecar::NONE_READ.into());
     *kept = apply_import_defaults_with(s, look, p, camera_detail.as_ref());
     auto.after_defaults(s, look, p);
     let sc = sidecar.map(|sc| sc.resolve_label(&s.catalog)).filter(|sc| !sc.says_nothing())?;
@@ -777,12 +798,17 @@ fn restore_duplicate(
                 }
             } else {
                 ops.push(crate::cmd::missing::relink_op(photo.id, path));
+                let mut folders = crate::sidecar::SameFolders::default();
+                ops.extend(s.sidecar_unread_at(photo, path, &mut folders));
                 if photo.imported_raw_hash().is_some() {
                     // The replacement is byte-identical to this family's recorded DNG.
                     let siblings = s.catalog.photos().filter(|p| {
                         p.copy_of == Some(photo.id) && p.content_hash == photo.content_hash && crate::cmd::convert::shares_reload_source(p, photo)
                     });
-                    ops.extend(siblings.map(|p| crate::cmd::missing::relink_op(p.id, path)));
+                    for p in siblings {
+                        ops.push(crate::cmd::missing::relink_op(p.id, path));
+                        ops.extend(s.sidecar_unread_at(p, path, &mut folders));
+                    }
                 }
             }
         }
@@ -888,8 +914,10 @@ fn restore_regenerated(
         return None;
     }
     ops.extend(crate::cmd::convert::clear_lens_stamps(&s.catalog, [id]));
+    let mut folders = crate::sidecar::SameFolders::default();
     for sibling in s.catalog.photos().filter(|p| crate::cmd::convert::shares_reload_source(p, photo)) {
         ops.push(crate::cmd::missing::relink_op(sibling.id, &ready.stored));
+        ops.extend(s.sidecar_unread_at(sibling, &ready.stored, &mut folders));
         repair_dng_facts(sibling, &ready.info, input, ops);
     }
     ops.push(Op::SetDeleted { id, deleted: false, deleted_at: None });

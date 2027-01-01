@@ -179,7 +179,8 @@ copies of the files beside the library, byte for byte:
   (format 40) don't wait: they are left out of the changes appended meanwhile (a step logged without a control ID is
   kept by Compress History), while the open library keeps them for the snapshot. Changes carrying a Lens Blur bokeh shape other
   than Circle don't wait for a format 35 snapshot: they are logged under a tag that older versions refuse. A folder made
-  in LightCraft (format 41) doesn't wait either: its record is logged under such a tag. The date a
+  in LightCraft (format 41) doesn't wait either: its record is logged under such a tag. The same applies to empty or
+  packed sidecar provenance records (format 45), so an older reader cannot treat one as a profile ID. The date a
   photo moved to Recently Deleted (format 36) doesn't wait either, and has no such tag: an older version replays the
   deletion and drops only the date, while a tag it refused would lock it out of the log after one deletion. Changes
   carrying a mask's Curve, Color Grading or Color Mixer adjustments require a snapshot in format 38, 42 or 43,

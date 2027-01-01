@@ -42,6 +42,7 @@ What we write (standard namespaces, so other tools can read the metadata):
 | Pick / reject flag | `lc:flag` (`pick`, `reject`, `none`) |
 | Location | `Iptc4xmpCore:Location`, and `lc:location` (read only when the IPTC property is absent or blank) |
 | Film stock / film camera / film lens | `lc:filmStock` / `lc:filmCamera` / `lc:filmLens` (free text, written only when set) |
+| Values left unread | `lc:unread` (see [Saving into an existing sidecar](#saving-into-an-existing-sidecar)) |
 | Develop settings | `lc:settings` — our complete `DevelopSettings` as JSON (exact round trip, incl. masks, spots, crop and the rendering process; settings without `process` are V1, see [process-versions.md](process-versions.md)) |
 | Masks' local Curves, a second copy | `lcKeep:maskCurves` (JSON, written only when a mask has a Curve; see *Older LightCraft versions* below) |
 | Masks’ Color Mixers, a second copy | `lcKeep:maskMixers` (JSON, written for masks with mixer adjustments) |
@@ -136,6 +137,22 @@ the only copy of those edits outside that application's catalog. Saving never dr
   `WebStatement`, everything in `lc:`, `lcKeep:maskCurves` and `lcKeep:maskMixers`. They are replaced on every save, and removed when
   LightCraft has no value (clearing a title in LightCraft clears it in the file). All of them are read back on import,
   so the library starts from what the sidecar said.
+- A sidecar LightCraft **never read** (a Lightroom catalog imported while the photo's drive was away, a sidecar
+  put beside a photo after its import, also when the photo's file has an XMP packet of its own, the sidecar of
+  another file the photo was relinked to, or an `IMG_1.xmp` where `IMG_1.CR3.xmp` was read) keeps the owned properties LightCraft has no value
+  for, except the rating, `lc:` and `lcKeep:maskCurves`: an empty title in the library then doesn't mean that the user cleared it. The save
+  lists them in `lc:unread` (property names separated by spaces), so later saves keep them too. A property leaves the
+  list once LightCraft has a value for it, and the list goes once the sidecar has been read; from then on, clearing
+  the field clears it in the file (issue #6544). `lc:settings` in the file is no proof of a read, as another library can
+  have written it: the library records which of a photo's two sidecars it read, also when it read both, and which one it
+  saved, so that one put beside the photo later counts as unread. This also applies after Read Metadata from File
+  or a folder read takes LightCraft's own settings from inside a raw or DNG. Catalog format 45 stores this record.
+  Only a photo without a record (it was added by an earlier version and not saved since while it had one sidecar, or the
+  library saved both of its sidecars) still takes it for one, until the photo is relinked to a file in another folder or with another name.
+  After Find Missing Photos, Locate Folder or Synchronize Folder pointed the photo at another path that has the sidecars it
+  had read or saved beside it, those count as read or saved only while what they hold is unchanged since the search and the library
+  stays open. A rename, move, or repair carries that check to the packet's new name, even if the photo's other sidecar
+  was read or saved after the search.
 - The **capture time** (`exif:DateTimeOriginal`, `photoshop:DateCreated`) and **GPS** (`exif:GPSLatitude`,
   `exif:GPSLongitude`) are replaced only when LightCraft has a value; otherwise the file's stay.
 - **Everything else is kept byte for byte**: other namespaces (`crs:`, `xmpMM:`, the rest of `lr:`, unknown

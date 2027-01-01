@@ -1026,6 +1026,11 @@ pub struct Session {
     pub(crate) pending_sidecar_repairs: Vec<rename::SidecarMove>,
     /// File restores that no longer have a matching undo or redo step.
     pending_trash_restores: Arc<std::sync::Mutex<Vec<trash_job::TrashRecovery>>>,
+    /// What the last search for missing photos saw of their sidecars, for the relink of what it found.
+    compared_sidecars: Arc<std::sync::Mutex<cmd::missing::ComparedSidecars>>,
+    /// The sidecars that photos were relinked to by a search (Find Missing Photos, Locate Folder, Synchronize Folder) and that
+    /// were not saved or read again since ([`Session::note_found_sidecars`]).
+    found_sidecars: std::sync::Mutex<std::collections::HashMap<PhotoId, Vec<sidecar::FoundSidecar>>>,
     /// Irreversible outcomes of the most recent rejected Trash commit in this session.
     last_failed_trash_commit: Vec<Value>,
     /// Reports and original-file evidence for files awaiting erase consent in this library.
@@ -1428,6 +1433,8 @@ impl Session {
             redo: Vec::new(),
             pending_sidecar_repairs: Vec::new(),
             pending_trash_restores: Arc::default(),
+            compared_sidecars: Arc::default(),
+            found_sidecars: Default::default(),
             last_failed_trash_commit: Vec::new(),
             trash_retry_survey: None,
             interaction: None,
@@ -3069,7 +3076,10 @@ impl Session {
         if on_disk.is_some() || !entry.retry_sidecars.is_empty() || !self.file_moves(&entry.op).is_empty() {
             self.repair_sidecars_with(fs).map_err(|e| EngineError::Other(format!("can't move the files back: {e}")))?;
         }
-        rename::retry_sidecars(fs, &mut entry.retry_sidecars).map_err(|e| EngineError::Other(format!("can't move the files back: {e}")))?;
+        let mut landed = Vec::new();
+        let retried = rename::retry_sidecars(fs, &mut entry.retry_sidecars, &mut landed);
+        self.restore_packet_reads(&landed);
+        retried.map_err(|e| EngineError::Other(format!("can't move the files back: {e}")))?;
         let op = &entry.op;
         let folder = entry.folder.as_ref();
         if let Some(f) = on_disk {
@@ -3093,6 +3103,7 @@ impl Session {
             .map(|(k, s)| (k.clone(), *s))
             .collect();
         rename::overlay_shares(&mut shares, &decided);
+        let reads = self.sidecar_reads_for_moves(fs, &moves);
         let completed = match rename::move_all_guarded(
             fs,
             &moves,
@@ -3103,11 +3114,12 @@ impl Session {
         ) {
             Ok(completed) => completed,
             Err(mut e) => {
+                self.keep_packet_reads(&reads, &mut e);
                 entry.retry_sidecars.append(&mut e.pending_sidecars);
                 if e.stuck.is_empty() {
                     undo_folder();
                 }
-                let (message, mut inverses) = self.follow_stuck(op, e, false);
+                let (message, mut inverses) = self.follow_stuck(op, e, false, reads);
                 // A later successful retry observes the corrected paths. Retain their old paths
                 // now, so the opposite history direction still restores the entire original step.
                 inverses.append(&mut entry.retry_inverse);
@@ -3115,9 +3127,22 @@ impl Session {
                 return Err(EngineError::Other(format!("can't move the files back: {message}")));
             }
         };
+        let records = self.moved_sidecar_records(reads, &rename::completed_destinations(&completed), Some(op));
+        let adjusted = (!records.is_empty()).then(|| {
+            let mut ops = match op.clone() {
+                Op::Batch { ops } => ops,
+                op => vec![op],
+            };
+            ops.extend(records);
+            Op::Batch { ops }
+        });
+        let op = adjusted.as_ref().unwrap_or(op);
         match self.apply_through(op.clone(), Catalog::apply, true, verified.as_ref()) {
             Ok(mut inv) => {
                 self.remember_committed_develop(op, true);
+                if let Some(adjusted) = adjusted {
+                    entry.op = adjusted;
+                }
                 if !completed.is_empty() {
                     rename::repair_inverse_names(&mut inv);
                 }
@@ -3141,9 +3166,10 @@ impl Session {
                 if let EngineError::Catalog(CatalogError::PartlyApplied { remaining, .. }) = &e {
                     // the step changed the catalog in part: the journal has to say so
                     self.remember_committed_develop(remaining, true);
-                    self.pending_log.push(entry.op.clone());
+                    self.pending_log.push(op.clone());
                 }
-                let (moved_back, mut corrections) = self.move_back_after_rejection(fs, completed, rename::file_sources(op), false);
+                let (moved_back, mut corrections) =
+                    self.move_back_after_rejection(fs, completed, rename::file_sources(op), &rename::sidecar_records(op), false);
                 // (what is left of a rollback that failed part-way must follow the files as far as they went back,
                 // not move them again)
                 let e = match e {

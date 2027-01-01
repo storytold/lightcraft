@@ -2228,14 +2228,14 @@ mod tests {
 
             assert_eq!(first.0.light.exposure, -0.75, "{label}: first row sets exposure");
             assert!(first.1, "{label}: first row marks the photo edited");
-            assert!(first.2.is_some(), "{label}: first row records the sidecar-read profile");
+            assert!(first.2.is_some_and(|read| read != crate::sidecar::NONE_READ), "{label}: first row records the sidecar-read profile");
             assert_eq!(both, alone, "{label}: photo ends as the second row alone");
             assert_eq!(split, alone, "{label}: the same result across a batch boundary");
             assert_eq!(both.3, 3, "{label}: second row's rating applies");
             if second_untouched {
                 assert_eq!(both.0.light.exposure, 0.0, "{label}: untouched second row clears exposure");
                 assert!(!both.1, "{label}: untouched second row is unedited");
-                assert_eq!(both.2, None, "{label}: untouched second row clears the sidecar-read profile");
+                assert_eq!(both.2.as_deref(), Some(crate::sidecar::NONE_READ), "{label}: untouched second row clears the sidecar-read profile");
             } else {
                 assert_eq!(both.0.light.exposure, 0.0, "{label}: edited second row replaces exposure");
                 assert_ne!(both.0.light.contrast, lightcraft_develop::DevelopSettings::default().light.contrast, "{label}: second row sets contrast");

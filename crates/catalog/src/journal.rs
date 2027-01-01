@@ -147,8 +147,9 @@
 //!   photo, its versions, history or import look, alone or in a batch) use a tag that every build before
 //!   format 35 refuses. A folder record saying the folder was made through LightCraft
 //!   (`Op::SetFolderRecord`, alone or in a batch) uses a tag that every build before format 41 refuses.
-//!   Otherwise they would accept the op and silently drop the new field. An op that
-//!   holds more than one of these takes the tag of the newest format among them.
+//!   Empty or packed sidecar records likewise use a tag that every build before format 45 refuses, so it
+//!   cannot mistake them for a profile ID. An op that holds more than one of these takes the tag of the
+//!   newest format among them.
 //!   If an older snapshot or a replayed log record already carries enabled infrared settings,
 //!   sensor promotion history, mask effects, mask Curves or mask Color Mixer adjustments, the upgrade must succeed before
 //!   the library opens. The same holds when the snapshot states other develop defaults than this build's.
@@ -265,6 +266,12 @@ pub const FORMATS: &[Format] = &[
     format(42, "independent color grading on masks", FIELDS, "`Mask.grading` and the grading section eye"),
     format(43, "per-mask Color Mixer adjustments (#5491)", FIELDS, "`Mask.mixer` (develop settings, left out while neutral)"),
     format(44, "promote virtual copies without replacing the whole photo (#6868)", NEW_OP, "`Op::SetCopy`"),
+    format(
+        45,
+        "the sidecars read and saved beside a photo",
+        FIELDS,
+        "`Photo.sidecar_read_profile` and `Op::SetSidecarReadProfile.profile` carry sidecar endings with the profile id, or an empty string for none",
+    ),
 ];
 
 /// The catalog format this build writes (and the newest it reads): the newest of [`FORMATS`]
@@ -336,13 +343,13 @@ pub(crate) const HISTORY_EXPORTS_FORMAT_VERSION: u32 = 40;
 pub(crate) const MADE_FOLDER_FORMAT_VERSION: u32 = 41;
 /// Older readers silently drop a mask's grade.
 pub(crate) const MASK_GRADING_FORMAT_VERSION: u32 = 42;
-
 /// The format that preserves a mask's Color Mixer adjustments.
 pub(crate) const MASK_MIXER_FORMAT_VERSION: u32 = 43;
-
 /// The format that promotes or repoints virtual copies without replacing the photo (`Op::SetCopy`).
 #[cfg(test)]
 pub(crate) const COPY_PROMOTION_FORMAT_VERSION: u32 = 44;
+/// The first format that understands sidecar endings and the empty record.
+pub(crate) const SIDECAR_RECORD_FORMAT_VERSION: u32 = 45;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 ///
@@ -684,6 +691,8 @@ enum ProtectedOp<T> {
     /// A folder record saying the folder was made through LightCraft (`FolderRecord.made`, format 41): a build from
     /// format 6 on reads `setFolderRecord` and would keep the record and drop `made`, so this tag is new.
     MadeFolder { change: T },
+    /// An empty or packed sidecar record (format 45): builds from format 23 on would use it as a profile ID.
+    SidecarRecord { change: T },
 }
 
 impl<T> ProtectedOp<T> {
@@ -693,7 +702,8 @@ impl<T> ProtectedOp<T> {
             | ProtectedOp::StartStep { change }
             | ProtectedOp::PinnedAlbumOrder { change }
             | ProtectedOp::BokehShape { change }
-            | ProtectedOp::MadeFolder { change } => change,
+            | ProtectedOp::MadeFolder { change }
+            | ProtectedOp::SidecarRecord { change } => change,
         }
     }
 }
@@ -704,6 +714,20 @@ fn has_start_step(op: &Op) -> bool {
         Op::SetHistory { history, .. } => history.iter().any(|h| h.start),
         Op::PushHistory { step, .. } => step.start,
         Op::Batch { ops } => ops.iter().any(has_start_step),
+        _ => false,
+    }
+}
+
+/// Format 23 stored bare profile IDs. An empty record or a packed ending needs the new format.
+fn is_sidecar_record(profile: Option<&str>) -> bool {
+    profile.is_some_and(|profile| profile.is_empty() || profile.split_once('/').is_some_and(|(read, _)| read.is_empty() || read.starts_with('.')))
+}
+
+fn has_sidecar_record(op: &Op) -> bool {
+    match op {
+        Op::AddPhoto { photo } => is_sidecar_record(photo.sidecar_read_profile.as_deref()),
+        Op::SetSidecarReadProfile { profile, .. } => is_sidecar_record(profile.as_deref()),
+        Op::Batch { ops } => ops.iter().any(has_sidecar_record),
         _ => false,
     }
 }
@@ -1988,7 +2012,9 @@ impl Journal {
             seq = seq.checked_add(1).ok_or_else(|| CatalogError::Corrupt(format!("{LOG}: op counter overflow")))?;
             // newest format first: an op can hold several of these, and its one tag must be refused by every build
             // that would drop any of them
-            let line = if self.behind.is_some_and(|version| version < MADE_FOLDER_FORMAT_VERSION) && has_made_folder(op) {
+            let line = if self.behind.is_some_and(|version| version < SIDECAR_RECORD_FORMAT_VERSION) && has_sidecar_record(op) {
+                record(seq, serde_json::to_string(&ProtectedOp::SidecarRecord { change: op }).unwrap_or_default())
+            } else if self.behind.is_some_and(|version| version < MADE_FOLDER_FORMAT_VERSION) && has_made_folder(op) {
                 record(seq, serde_json::to_string(&ProtectedOp::MadeFolder { change: op }).unwrap_or_default())
             } else if self.behind.is_some_and(|version| version < BOKEH_FORMAT_VERSION) && has_bokeh_shape(op) {
                 record(seq, serde_json::to_string(&ProtectedOp::BokehShape { change: op }).unwrap_or_default())

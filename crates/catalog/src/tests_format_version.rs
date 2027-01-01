@@ -1175,6 +1175,7 @@ fn fixture(version: u32) -> Option<(&'static str, &'static str)> {
         42 => Some((include_str!("fixtures/v42-catalog.snap.json"), include_str!("fixtures/v42-catalog.log.jsonl"))),
         43 => Some((include_str!("fixtures/v43-catalog.snap.json"), include_str!("fixtures/v43-catalog.log.jsonl"))),
         44 => Some((include_str!("fixtures/v44-catalog.snap.json"), include_str!("fixtures/v44-catalog.log.jsonl"))),
+        45 => Some((include_str!("fixtures/v45-catalog.snap.json"), include_str!("fixtures/v45-catalog.log.jsonl"))),
         _ => None,
     }
 }
@@ -1363,6 +1364,48 @@ fn infrared_edits_wait_for_a_durable_upgrade() {
     assert!(photo.develop.infrared);
     assert_eq!(photo.rating, 5);
     assert_eq!(photo.meta, meta);
+}
+
+#[test]
+fn sidecar_records_are_protected_while_the_upgrade_is_deferred() {
+    let (base, _, _) = legacy_parts();
+    let mut photo = (**base.photos().next().unwrap()).clone();
+    let id = photo.id;
+    let files = MemStore::new();
+    let previous = journal::SIDECAR_RECORD_FORMAT_VERSION - 1;
+    files.set(SNAPSHOT, snap_at(previous, &base, ""));
+    let blocked = || Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, mut catalog, report) = Journal::open(Box::new(blocked())).unwrap();
+    assert_eq!(report.upgraded_from, None);
+    let seq = journal.seq();
+
+    let legacy = Op::SetSidecarReadProfile { id, profile: Some("lc.color".into()) };
+    let read = Op::SetSidecarReadProfile { id, profile: Some(".xmp//.XMP/.jpg.xmp/lc.color".into()) };
+    photo.id = catalog.alloc_photo_id();
+    photo.sidecar_read_profile = Some(String::new());
+    let added = photo.id;
+    let batch = Op::Batch { ops: vec![Op::AddPhoto { photo: Box::new(photo) }] };
+    journal.append(&[legacy.clone(), read.clone(), batch.clone()]).unwrap();
+    assert_eq!(snapshot_version(&files), u64::from(previous));
+    let log = String::from_utf8(files.get(LOG).unwrap()).unwrap();
+    let mut tail = log.lines().rev();
+    for op in [batch, read] {
+        let line = tail.next().unwrap();
+        assert_eq!(journal::decode_record(line).map(|(_, change)| change), Some(op));
+        let body = line.split_once(",\"op\":").unwrap().1.strip_suffix('}').unwrap();
+        assert!(serde_json::from_str::<Op>(body).is_err(), "an older build refuses the record");
+    }
+    assert_eq!(tail.next().unwrap(), encode_record(seq + 1, &legacy));
+    drop(journal);
+
+    let (_, reopened, report) = Journal::open(Box::new(blocked())).unwrap();
+    assert_eq!((report.replayed, report.upgraded_from), (3, None));
+    assert_eq!(reopened.photo(id).unwrap().sidecar_read_profile.as_deref(), Some(".xmp//.XMP/.jpg.xmp/lc.color"));
+    assert_eq!(reopened.photo(added).unwrap().sidecar_read_profile.as_deref(), Some(""));
+    let (_, upgraded, report) = Journal::open(Box::new(files.clone())).unwrap();
+    assert_eq!(report.upgraded_from, Some(previous));
+    assert_eq!(upgraded.to_snapshot(), reopened.to_snapshot());
+    assert_eq!(snapshot_version(&files), u64::from(VERSION));
 }
 
 /// History control IDs and export boundaries don't wait for the upgrade: while it is deferred they are left out

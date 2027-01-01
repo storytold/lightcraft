@@ -213,7 +213,8 @@ fn kelvin_ops() -> Vec<Op> {
 /// History cursor, from format 9 on a preview-only recheck, from format 36 on a dated deletion and from
 /// format 37 on a photo described by a header probe, from format 38 on a mask's Curve, from format 40 on History
 /// export boundaries, from format 41 on a folder made through LightCraft, from format 42 on a mask color grade,
-/// from format 43 on a mask's Color Mixer, and from format 44 on a virtual-copy relationship change.
+/// from format 43 on a mask's Color Mixer, from format 44 on a virtual-copy relationship change,
+/// and from format 45 on sidecar provenance.
 fn fixture_ops(version: u32) -> Vec<Op> {
     let mut ops = later_ops();
     if version >= 7 {
@@ -288,6 +289,10 @@ fn fixture_ops(version: u32) -> Vec<Op> {
     }
     if version >= crate::journal::COPY_PROMOTION_FORMAT_VERSION {
         ops.push(Op::SetCopy { id: PhotoId(9), copy_of: None, copy_name: None });
+    }
+    if version >= crate::journal::SIDECAR_RECORD_FORMAT_VERSION {
+        ops.push(Op::SetSidecarReadProfile { id: PhotoId(9), profile: Some(".xmp//.XMP/.dng.xmp/lc.color".into()) });
+        ops.push(Op::SetSidecarReadProfile { id: PhotoId(10), profile: Some(String::new()) });
     }
     ops
 }
