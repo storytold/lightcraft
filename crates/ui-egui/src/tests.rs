@@ -189,6 +189,8 @@ mod zoom_keys;
 pub(super) mod fixtures;
 pub(super) mod render_fixtures;
 
+#[cfg(not(target_arch = "wasm32"))]
+mod photos_sync;
 mod port_screenshots;
 mod read_metadata;
 mod real_journey;

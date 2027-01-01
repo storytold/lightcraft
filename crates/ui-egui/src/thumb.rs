@@ -1,7 +1,7 @@
 //! The overlay a thumbnail wears, drawn the same way in the justified grid, the square grid and the
 //! filmstrip: the stack badge (top left), the virtual-copy tag (top right), the failure mark, the
-//! preview-only pill and the marks row along the photo's lower edge (rating, flag, edited, colour
-//! label).
+//! preview-only pill and the marks row along the photo's lower edge (rating, flag, Apple Photos
+//! copy, edited, colour label).
 //!
 //! Everything is laid out against the picture itself, not its cell, and painted clipped to it: on
 //! a narrow tile (a portrait photo at the smallest thumbnail size) the marks degrade instead of
@@ -44,6 +44,9 @@ pub(crate) struct Metrics {
     /// The edited mark's icon and room.
     edited_icon: f32,
     edited: f32,
+    /// The Apple Photos mark's icon and room.
+    photos_icon: f32,
+    photos: f32,
     /// The label dot's radius and room.
     dot: f32,
     label: f32,
@@ -82,6 +85,8 @@ impl Metrics {
             flag: self.flag * k,
             edited_icon: self.edited_icon * k,
             edited: self.edited * k,
+            photos_icon: self.photos_icon * k,
+            photos: self.photos * k,
             dot: self.dot * k,
             label: self.label * k,
             bar: self.bar * k,
@@ -108,6 +113,8 @@ impl Surface {
                 flag: 18.0,
                 edited_icon: 14.0,
                 edited: 20.0,
+                photos_icon: 15.0,
+                photos: 19.0,
                 dot: 5.0,
                 label: 14.0,
                 bar: 24.0,
@@ -132,6 +139,8 @@ impl Surface {
                 flag: 12.0,
                 edited_icon: 10.0,
                 edited: 14.0,
+                photos_icon: 11.0,
+                photos: 14.0,
                 dot: 3.5,
                 label: 10.0,
                 bar: 15.0,
@@ -186,12 +195,34 @@ pub(crate) struct Marks {
     pub flag: bool,
     pub edited: bool,
     pub label: bool,
+    /// How the photo's copy in Apple Photos stands, when it is part of that sync.
+    pub photos: PhotosMark,
 }
 
 impl Marks {
     pub(crate) fn of(photo: &Photo) -> Self {
-        Marks { rating: photo.rating.min(5), flag: photo.flag != Flag::None, edited: photo.is_edited(), label: photo.label.is_some() }
+        Marks {
+            rating: photo.rating.min(5),
+            flag: photo.flag != Flag::None,
+            edited: photo.is_edited(),
+            label: photo.label.is_some(),
+            photos: PhotosMark::None,
+        }
     }
+}
+
+/// The mark a photo wears for its copy in Apple Photos ([`crate::photos_sync::mark`]). Each has a shape of its own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum PhotosMark {
+    /// No part of the sync: no mark.
+    #[default]
+    None,
+    /// The copy shows the photo as it is: a filled cloud.
+    Current,
+    /// A copy is still to be sent, the first or a newer one: a cloud's outline with an arrow up.
+    Pending,
+    /// The last try failed: a cloud's outline with an exclamation mark.
+    Failed,
 }
 
 /// How the rating is drawn.
@@ -212,6 +243,7 @@ pub(crate) struct BarLayout {
     pub flag: bool,
     pub edited: bool,
     pub label: bool,
+    pub photos: bool,
 }
 
 impl BarLayout {
@@ -227,7 +259,7 @@ impl BarLayout {
             Stars::Compact(_) => m.star + 1.0 + m.digit,
         };
         let left = stars + if self.flag { m.flag } else { 0.0 };
-        let right = if self.edited { m.edited } else { 0.0 } + if self.label { m.label } else { 0.0 };
+        let right = if self.edited { m.edited } else { 0.0 } + if self.label { m.label } else { 0.0 } + if self.photos { m.photos } else { 0.0 };
         if left + right == 0.0 {
             return 0.0;
         }
@@ -240,16 +272,21 @@ impl BarLayout {
 }
 
 /// The marks a photo `width` points wide has room for, as the tile narrows: first all of them;
-/// then without the edited mark; then the stars as one star and the number; then only what fits
+/// then without the edited mark; then without the Apple Photos mark; then the stars as one star and the number; then only what fits
 /// whole, by importance: the flag, the rating, the label. Where the surface has no surround to
 /// tint (`label_first`) the label is the only sign of the label, so it comes first.
 pub(crate) fn bar_layout(width: f32, marks: Marks, m: &Metrics, label_first: bool) -> BarLayout {
     let stars = if marks.rating > 0 { Stars::Row(marks.rating) } else { Stars::None };
-    let full = BarLayout { stars, flag: marks.flag, edited: marks.edited, label: marks.label };
+    let full = BarLayout { stars, flag: marks.flag, edited: marks.edited, label: marks.label, photos: marks.photos != PhotosMark::None };
     if full.fits(width, m) {
         return full;
     }
-    let plain = BarLayout { edited: false, ..full };
+    // (the Apple Photos mark outlasts the edited mark: a photo with a copy was nearly always edited)
+    let unedited = BarLayout { edited: false, ..full };
+    if unedited.fits(width, m) {
+        return unedited;
+    }
+    let plain = BarLayout { photos: false, ..unedited };
     if plain.fits(width, m) {
         return plain;
     }
@@ -506,10 +543,15 @@ pub(crate) fn overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, th: &Thumb) ->
         failure_mark(app, ui, th, &t, error);
     }
     let bar = if th.marks {
-        marks_row(ui.ctx(), &p, &t, &m, th, false)
+        let photos = crate::photos_sync::mark(app, photo.id);
+        let (bar, photos_at) = marks_row(ui.ctx(), &p, &t, &m, th, Some(photos));
+        if let Some(at) = photos_at {
+            photos_tip(app, ui, th, photos, at);
+        }
+        bar
     } else if !th.surround && photo.label.is_some() {
         // the setting is about ratings and flags: where no tinted surround says the label, its dot stays
-        marks_row(ui.ctx(), &p, &t, &m, th, true)
+        marks_row(ui.ctx(), &p, &t, &m, th, None).0
     } else {
         None
     };
@@ -624,8 +666,22 @@ fn offline_mark(ui: &mut egui::Ui, th: &Thumb, t: &Tokens, smart: bool, copy: Op
     Some(br)
 }
 
-/// Draws the marks row; returns the strip it covers, if it drew anything.
-fn marks_row(ctx: &egui::Context, p: &Painter, t: &Tokens, m: &Metrics, th: &Thumb, only_label: bool) -> Option<Rect> {
+/// What the Apple Photos mark says when pointed at, and to assistive technology: the marks row is painted only, and
+/// this mark is the one whose shape needs words.
+fn photos_tip(app: &LightcraftApp, ui: &mut egui::Ui, th: &Thumb, photos: PhotosMark, at: Rect) {
+    let id = th.photo.id;
+    let Some(tip) = crate::photos_sync::tip(app, id, photos) else { return };
+    let target = at.expand(2.0).intersect(th.rect);
+    ui.interact(target, egui::Id::unique((th.surface, "photos-mark", id.0)), Sense::hover())
+        .on_hover_text(&tip)
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, tip.replace('\n', ": ")));
+}
+
+/// Draws the marks row; returns the strip it covers, if it drew anything, and where the Apple Photos mark is, if it
+/// drew one. `photos`: how the photo's copy in Apple Photos stands; `None` draws the colour label alone.
+fn marks_row(ctx: &egui::Context, p: &Painter, t: &Tokens, m: &Metrics, th: &Thumb, photos: Option<PhotosMark>) -> (Option<Rect>, Option<Rect>) {
+    let only_label = photos.is_none();
+    let photos = photos.unwrap_or_default();
     let (photo, rect) = (th.photo, th.rect);
     // (each mark drawn is registered as `badge:{name}:{id}`, in the filmstrip `film:badge:…`)
     let mark = |name: &str, at: Rect| {
@@ -636,12 +692,13 @@ fn marks_row(ctx: &egui::Context, p: &Painter, t: &Tokens, m: &Metrics, th: &Thu
     let marks = if only_label {
         Marks { label: true, ..Marks::default() }
     } else if th.extras {
-        Marks::of(photo)
+        Marks { photos, ..Marks::of(photo) }
     } else {
-        Marks { rating: 0, edited: false, ..Marks::of(photo) }
+        // (the Apple Photos mark stays, as the flag does: it says where the photo stands, not how it is rated)
+        Marks { rating: 0, edited: false, photos, ..Marks::of(photo) }
     };
     let layout = bar_layout(rect.width(), marks, m, !th.surround);
-    let bar = marks_extent(rect, marks, th.hot, only_label, !th.surround, m)?;
+    let Some(bar) = marks_extent(rect, marks, th.hot, only_label, !th.surround, m) else { return (None, None) };
     if !only_label && (th.hot || m.band) {
         p.rect_filled(bar, 0.0, t.shade(120));
     }
@@ -682,8 +739,24 @@ fn marks_row(ctx: &egui::Context, p: &Painter, t: &Tokens, m: &Metrics, th: &Thu
         let at = Rect::from_center_size(pos2(right - m.edited / 2.0, y), vec2(m.edited_icon, m.edited_icon));
         paint(p, at, Icon::Sliders, t.text_label);
         mark("edited", at);
+        right -= m.edited;
     }
-    Some(bar)
+    let mut photos_at = None;
+    if layout.photos {
+        let at = Rect::from_center_size(pos2(right - m.photos / 2.0, y), vec2(m.photos_icon, m.photos_icon));
+        let (icon, color) = match photos {
+            PhotosMark::Current => (Icon::PhotosCurrent, t.photo_mark),
+            PhotosMark::Failed => (Icon::PhotosFailed, t.photo_caution),
+            PhotosMark::Pending | PhotosMark::None => (Icon::PhotosPending, t.photo_mark),
+        };
+        // (the row has no band under it until the photo is pointed at: a darker cloud behind the mark keeps it
+        // readable on a bright photo, as a rim round the filled one and as the body of the outlined ones)
+        paint(p, at.expand(m.photos_icon * 0.09), Icon::PhotosCurrent, t.shade(150));
+        paint(p, at, icon, color);
+        mark("photos", at);
+        photos_at = Some(at);
+    }
+    (Some(bar), photos_at)
 }
 
 /// The stack badge at the photo's top left: the number of photos on a collapsed stack's top,
@@ -784,6 +857,24 @@ fn preview_pill(ui: &mut egui::Ui, th: &Thumb, t: &Tokens, why: &str, stack: Opt
 mod tests {
     use super::*;
 
+    /// As a tile narrows, the Apple Photos mark stays after the edited mark has gone, and goes before the stars shrink.
+    #[test]
+    fn the_apple_photos_mark_outlasts_the_edited_mark() {
+        for surface in [Surface::Grid, Surface::Film] {
+            let m = surface.metrics();
+            let marks = Marks { rating: 5, flag: true, edited: true, label: true, photos: PhotosMark::Current };
+            let full = bar_layout(1000.0, marks, &m, false);
+            assert!(full.photos && full.edited, "{surface:?}: {full:?}");
+            let narrower = bar_layout(full.width(&m) - 1.0, marks, &m, false);
+            assert_eq!(narrower, BarLayout { edited: false, ..full }, "{surface:?}: the edited mark goes first");
+            let narrowest = bar_layout(narrower.width(&m) - 1.0, marks, &m, false);
+            assert_eq!(narrowest, BarLayout { photos: false, ..narrower }, "{surface:?}: then the Apple Photos mark, the stars still a row");
+            // a photo outside the sync takes no room for the mark
+            let plain = bar_layout(1000.0, Marks { photos: PhotosMark::None, ..marks }, &m, false);
+            assert!(!plain.photos && plain.width(&m) < full.width(&m));
+        }
+    }
+
     /// The marks band sits on the photo itself — a portrait's fitted rect is narrower than the
     /// cell's image area, a landscape's is shorter — so it never sticks out past the photo or
     /// crosses its selection frame (#3601).
@@ -812,7 +903,7 @@ mod tests {
         let mut out = Vec::new();
         for rating in 0..=5 {
             for bits in 0..8u8 {
-                out.push(Marks { rating, flag: bits & 1 != 0, edited: bits & 2 != 0, label: bits & 4 != 0 });
+                out.push(Marks { rating, flag: bits & 1 != 0, edited: bits & 2 != 0, label: bits & 4 != 0, ..Marks::default() });
             }
         }
         out
@@ -821,9 +912,9 @@ mod tests {
     #[test]
     fn a_wide_tile_draws_every_mark() {
         let m = Surface::Grid.metrics();
-        let marks = Marks { rating: 5, flag: true, edited: true, label: true };
+        let marks = Marks { rating: 5, flag: true, edited: true, label: true, ..Marks::default() };
         let l = bar_layout(300.0, marks, &m, false);
-        assert_eq!(l, BarLayout { stars: Stars::Row(5), flag: true, edited: true, label: true });
+        assert_eq!(l, BarLayout { stars: Stars::Row(5), flag: true, edited: true, label: true, photos: false });
     }
 
     /// As the photo narrows, the edited mark goes first, then the stars shrink to one star and the
@@ -832,7 +923,7 @@ mod tests {
     fn marks_degrade_in_order_as_the_tile_narrows() {
         for surface in [Surface::Grid, Surface::Film] {
             let m = surface.metrics();
-            let marks = Marks { rating: 5, flag: true, edited: true, label: true };
+            let marks = Marks { rating: 5, flag: true, edited: true, label: true, ..Marks::default() };
             let full = bar_layout(1000.0, marks, &m, false);
             let w_full = full.width(&m);
             let no_edit = bar_layout(w_full - 0.5, marks, &m, false);
@@ -873,10 +964,10 @@ mod tests {
     #[test]
     fn a_narrow_portrait_with_five_stars_and_a_flag_keeps_what_fits() {
         let m = Surface::Grid.metrics();
-        let marks = Marks { rating: 5, flag: true, edited: false, label: false };
+        let marks = Marks { rating: 5, flag: true, edited: false, label: false, ..Marks::default() };
         // justified rows 90 pt high: a 2:3 portrait is 60 wide
         let l = bar_layout(60.0, marks, &m, false);
-        assert_eq!(l, BarLayout { stars: Stars::Compact(5), flag: true, edited: false, label: false });
+        assert_eq!(l, BarLayout { stars: Stars::Compact(5), flag: true, edited: false, label: false, photos: false });
         // a square cell 90 pt wide leaves a 70 × 56 area for the photo: 37 wide
         let narrow = bar_layout(56.0 * 2.0 / 3.0, marks, &m, false);
         assert!(narrow.width(&m) <= 56.0 * 2.0 / 3.0 && narrow.flag, "{narrow:?}");
@@ -886,7 +977,7 @@ mod tests {
     #[test]
     fn one_star_stays_one_star() {
         let m = Surface::Grid.metrics();
-        let marks = Marks { rating: 1, flag: false, edited: false, label: false };
+        let marks = Marks { rating: 1, flag: false, edited: false, label: false, ..Marks::default() };
         assert_eq!(bar_layout(m.star_pitch + 2.0 * m.pad, marks, &m, false).stars, Stars::Row(1));
     }
 
@@ -1056,7 +1147,7 @@ mod tests {
     #[test]
     fn on_a_surfaceless_tile_the_label_is_kept_before_the_stars() {
         let m = Surface::Grid.metrics();
-        let marks = Marks { rating: 5, flag: true, edited: false, label: true };
+        let marks = Marks { rating: 5, flag: true, edited: false, label: true, ..Marks::default() };
         let with_surround = bar_layout(60.0, marks, &m, false);
         assert!(!with_surround.label, "{with_surround:?}");
         let without = bar_layout(60.0, marks, &m, true);

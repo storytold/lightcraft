@@ -38,10 +38,10 @@ default = ["parallel", "jxl", "avif"]
 parallel = ["dep:rayon", "lightcraft-raster/parallel", "craft-jpeg/parallel"]
 ## JPEG XL decoding and encoding via the shared craft-jxl codec.
 jxl = ["dep:craft-jxl"]
-# HEIC/HEIF decode via the optional craft-heif crate (heic-rs, pure Rust). Off by default so
+# HEIC/HEIF decode and HEIC encode via the optional craft-heif crate (pure Rust). Off by default so
 # distributors choose it at build time (HEVC patents are a distributor's call, same policy as
 # PhotoCraft); `cargo xtask ci` clippies and tests it (`--features heif`), releases don't ship it yet.
-heif = ["dep:craft-heif"]
+heif = ["dep:craft-heif", "craft-heif/encode"]
 ## AVIF/AV1 encoding via craft-image-codecs / craft-video (pure Rust), plus the shared AVIF decoder. Native targets only; a no-op on wasm32.
 avif = ["dep:craft-video", "dep:craft-image-codecs", "craft-image-codecs/avif-decode"]
 

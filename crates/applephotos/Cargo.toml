@@ -1,0 +1,47 @@
+[package]
+name = "lightcraft-applephotos"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "LightCraft applephotos (L0): the Mac's Photos library through PhotoKit, the system framework for it: add a picture, replace one that was added, delete some, with the user's permission. The workspace's fourth crate allowed `unsafe` (system calls, isolated in `kit`)."
+
+# Opts out of the workspace lints only to keep `unsafe_code = "deny"` overridable for the system
+# module below, exactly like `crates/cameras`; every other crate root has `#![forbid(unsafe_code)]`.
+# See AGENTS.md ("`unsafe` is allowed only in …").
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+cognitive_complexity = "deny"
+too_many_arguments = "deny"
+wildcard_imports = "deny"
+dbg_macro = "warn"
+todo = "warn"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+dispatch2 = { version = "0.3", default-features = false, features = ["std", "block2", "objc2"] }
+objc2 = { workspace = true }
+objc2-foundation = { workspace = true, features = ["NSArray", "NSBundle", "NSData", "NSDate", "NSDictionary", "NSEnumerator", "NSError", "NSObjCRuntime", "NSRunLoop", "NSString", "NSThread", "NSURL", "block2"] }
+objc2-photos = { version = "0.3", default-features = false, features = [
+    "std",
+    "block2",
+    "dispatch2",
+    "objc2-uniform-type-identifiers",
+    "PHAdjustmentData",
+    "PHAsset",
+    "PHAssetChangeRequest",
+    "PHAssetCollectionChangeRequest",
+    "PHAssetCreationRequest",
+    "PHAssetResource",
+    "PHChangeRequest",
+    "PHCollection",
+    "PHContentEditingInput",
+    "PHContentEditingOutput",
+    "PHFetchOptions",
+    "PHFetchResult",
+    "PHObject",
+    "PHPhotoLibrary",
+    "PhotosTypes",
+] }
+objc2-uniform-type-identifiers = { version = "0.3", default-features = false, features = ["std", "UTCoreTypes", "UTType"] }

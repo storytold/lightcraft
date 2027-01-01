@@ -28,6 +28,8 @@ pub(crate) mod controls;
 mod display;
 mod general;
 pub(crate) use general::{program_field_focused, program_field_targeted};
+#[cfg(not(target_arch = "wasm32"))]
+mod apple_photos;
 mod import;
 mod libraries;
 mod map;
@@ -90,6 +92,9 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &str) {
             crate::immich::settings_tab(app, ui, &t);
             #[cfg(target_arch = "wasm32")]
             ui.label(crate::i18n::tr("Immich import is available in the desktop app."));
+            // Apple Photos sync (the Mac app), after the section that was here first: its controls stay where they were
+            #[cfg(not(target_arch = "wasm32"))]
+            apple_photos::section(app, ui, &t);
         }
         "slideshow" => slideshow_tab(app, ui, &t, true),
         "map" => map_tab(app, ui, &t),

@@ -169,13 +169,14 @@ fn encode_8bit(img: &Rgba8, o: &ExportOptions, meta: Option<&Metadata>) -> Resul
         ExportFormat::Jpeg => {
             // 4:4:4 normally; 4:2:0 when targeting a file size (much smaller at equal visual quality).
             let sub = if o.limit_kb.is_some() { ChromaSubsampling::S420 } else { ChromaSubsampling::S444 };
-            return encode_jpeg_with_limit(o, |q| encode::encode_jpeg(&e, q, sub, &meta));
+            return encode_with_limit(o, |q| encode::encode_jpeg(&e, q, sub, &meta));
         }
         ExportFormat::Png => encode::encode_png_with(&e, &meta, o.png_compression),
         ExportFormat::Tiff => encode::encode_tiff(&e, o.tiff_compression, &meta),
         ExportFormat::Psd => encode::encode_psd(&e, &meta),
         ExportFormat::Webp => encode::encode_webp_lossless(&e, &meta),
         ExportFormat::Avif => encode::encode_avif(&e, o.quality, 8, &meta),
+        ExportFormat::Heic => return encode_with_limit(o, |q| encode::encode_heic(&e, q, &meta)),
         ExportFormat::Jxl => lightcraft_codecs::encode_jxl(&e, &o.jxl(space, false), &meta),
         f @ (ExportFormat::Original | ExportFormat::Dng) => return Err(format!("{f:?} export does not encode pixels")),
         ExportFormat::RenderedDng => return Err("Render to DNG needs a float render".into()),
@@ -183,19 +184,19 @@ fn encode_8bit(img: &Rgba8, o: &ExportOptions, meta: Option<&Metadata>) -> Resul
     r.map(|bytes| (bytes, None)).map_err(|e| e.to_string())
 }
 
-/// Apply the same file-size policy to ordinary JPEGs and complete HDR gain map JPEGs: the file and,
+/// Apply the same file-size policy to ordinary JPEGs, complete HDR gain map JPEGs and HEICs: the file and,
 /// with `o.limit_kb`, the quality it was written at: a bisection up to `o.quality` for the highest
 /// that fits. It assumes the size grows with the quality, which holds but for slight dips (a few
 /// bytes, up to about 24 in measurements), so the result can be a little below the true highest. The
 /// quality returned is always that of the file returned.
-fn encode_jpeg_with_limit(o: &ExportOptions, jpeg: impl Fn(u8) -> lightcraft_codecs::Result<Vec<u8>>) -> Result<(Vec<u8>, Option<u8>), String> {
-    let Some(kb) = o.limit_kb else { return jpeg(o.quality).map(|b| (b, None)).map_err(|e| e.to_string()) };
+fn encode_with_limit(o: &ExportOptions, encode: impl Fn(u8) -> lightcraft_codecs::Result<Vec<u8>>) -> Result<(Vec<u8>, Option<u8>), String> {
+    let Some(kb) = o.limit_kb else { return encode(o.quality).map(|b| (b, None)).map_err(|e| e.to_string()) };
     let limit = u64::from(kb) * 1024;
     let (mut lo, mut hi) = (1u8, o.quality.min(100));
     let mut best = None;
     while lo <= hi {
         let mid = lo + (hi - lo) / 2;
-        let b = jpeg(mid).map_err(|e| e.to_string())?;
+        let b = encode(mid).map_err(|e| e.to_string())?;
         if b.len() as u64 <= limit {
             best = Some((b, Some(mid)));
             lo = mid + 1;
@@ -283,7 +284,7 @@ pub(super) fn encode_gain_map_with_quality(
     let xmp = meta.map(|m| lightcraft_meta::write_xmp(m, None));
     let em = EncodeMeta { icc: Some(&profile), exif: exif.as_deref(), xmp: xmp.as_deref(), ppi: Some(o.ppi) };
     let sub = if o.limit_kb.is_some() { ChromaSubsampling::S420 } else { ChromaSubsampling::S444 };
-    encode_jpeg_with_limit(o, |q| gainmap::encode_jpeg(&EncodeImage::rgba8(&base), &map, &gm, q, sub, &em))
+    encode_with_limit(o, |q| gainmap::encode_jpeg(&EncodeImage::rgba8(&base), &map, &gm, q, sub, &em))
 }
 
 /// The codecs' name of an output space (for its ICC profile).
@@ -328,7 +329,7 @@ pub(super) fn encode_rendered_with_quality(
 ) -> Result<(Vec<u8>, Option<u8>), String> {
     let alpha = r.alpha.as_ref().filter(|_| o.format.keeps_alpha() && !o.hdr_output());
     match &r.deep {
-        Some(d) if o.effective_depth() != OutputDepth::U8 => encode_deep_with_alpha(d, alpha, o, meta).map(|bytes| (bytes, None)),
+        Some(d) if o.effective_depth() != OutputDepth::U8 => encode_deep_with_alpha(d, alpha, o, meta),
         _ => match alpha {
             Some(a) => encode_8bit(&with_alpha(&r.image, a)?, o, meta),
             None => encode_8bit(&r.image, o, meta),
@@ -350,12 +351,17 @@ fn with_alpha(img: &Rgba8, a: &Plane) -> Result<Rgba8, String> {
 
 /// Encode a high-bit-depth image (see [`encode_rendered`]).
 pub fn encode_deep(img: &DeepImage, o: &ExportOptions, meta: Option<&Metadata>) -> Result<Vec<u8>, String> {
-    encode_deep_with_alpha(img, None, o, meta)
+    encode_deep_with_alpha(img, None, o, meta).map(|(bytes, _)| bytes)
 }
 
 /// [`encode_deep`] keeping straight alpha `alpha` (the image's size) in PNG and TIFF when it is
-/// not opaque everywhere.
-fn encode_deep_with_alpha(img: &DeepImage, alpha: Option<&Plane>, o: &ExportOptions, meta: Option<&Metadata>) -> Result<Vec<u8>, String> {
+/// not opaque everywhere. Also the quality a file-size limit settled on (HEIC only; None without one).
+fn encode_deep_with_alpha(
+    img: &DeepImage,
+    alpha: Option<&Plane>,
+    o: &ExportOptions,
+    meta: Option<&Metadata>,
+) -> Result<(Vec<u8>, Option<u8>), String> {
     let meta_src = meta;
     let mut alpha = match alpha {
         Some(a) if (a.width, a.height) != (img.width, img.height) || a.data.len() != img.width.saturating_mul(img.height) => {
@@ -407,19 +413,22 @@ fn encode_deep_with_alpha(img: &DeepImage, alpha: Option<&Plane>, o: &ExportOpti
         (ExportFormat::Psd, _) => encode::encode_psd(&e, &meta),
         (ExportFormat::RenderedDng, DeepSamples::F32(v)) => {
             let m = meta_src.cloned().unwrap_or_default();
-            return lightcraft_raw::write_rendered_dng(img.width, img.height, v, &img.space.rgb_space(), &m, xmp.clone()).map_err(|e| e.to_string());
+            return lightcraft_raw::write_rendered_dng(img.width, img.height, v, &img.space.rgb_space(), &m, xmp.clone())
+                .map(|bytes| (bytes, None))
+                .map_err(|e| e.to_string());
         }
         (ExportFormat::Avif, DeepSamples::F32(v)) if img.space == OutputSpace::Rec2020 => {
             lightcraft_codecs::encode_avif_hdr(w, h, v, o.quality, 8, &meta, o.hdr_transfer.codec())
         }
         (ExportFormat::Avif, _) => encode::encode_avif(&e, o.quality, 8, &meta),
+        (ExportFormat::Heic, _) => return encode_with_limit(o, |q| encode::encode_heic(&e, q, &meta)),
         (ExportFormat::Jxl, DeepSamples::F32(_)) if img.space == OutputSpace::Rec2020 => {
             lightcraft_codecs::encode_jxl(&e, &o.jxl(img.space, true), &meta)
         }
         (ExportFormat::Jxl, DeepSamples::U16(_)) => lightcraft_codecs::encode_jxl(&e, &o.jxl(img.space, false), &meta),
         (f, _) => return Err(format!("{f:?} export is 8-bit only")),
     };
-    r.map_err(|e| e.to_string())
+    r.map(|bytes| (bytes, None)).map_err(|e| e.to_string())
 }
 
 /// Whether the export of `photo` under `o` leaves out its location (GPS and place names).

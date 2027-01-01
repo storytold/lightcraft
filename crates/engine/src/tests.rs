@@ -73,6 +73,8 @@ mod opened_folder;
 mod orf_adoption;
 mod organize;
 mod persist;
+#[cfg(not(target_arch = "wasm32"))]
+mod photos_sync;
 mod prefs;
 mod preset_groups;
 mod preset_ids;

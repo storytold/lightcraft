@@ -64,7 +64,7 @@ USAGE:
         --command-tools   also list one cmd_* tool per command (several hundred; by default commands run through command_run)
         --compact         accepted for old configs; it is now the default
   lightcraft-cli render <IN> -o <OUT> [OPTIONS]
-      Develop one file and export it (.jpg, .png, .tif, .webp, .avif, .jxl, .psd or .dng by extension) with the
+      Develop one file and export it (.jpg, .png, .tif, .webp, .avif, .heic, .jxl, .psd or .dng by extension) with the
       same encoder as the app's Export dialog. Options:
         --set CONTROL=VALUE  set a develop slider, repeatable (e.g. --set light.exposure=0.5)
         --settings FILE      merge a partial develop-settings JSON file, or apply the one preset of a
@@ -910,6 +910,23 @@ fn render(args: &[String]) -> Result<(), String> {
     if Path::new(&input).is_dir() {
         return Err(format!("render: `{input}` is a folder; render takes one photo file (to export several, use `run` with app.export)"));
     }
+    // the export options are checked before the photo is loaded
+    use lightcraft_engine::export::{ExportFormat, ExportOptions, export_photo};
+    let mut p = json!({"quality": quality});
+    if let Some(n) = size {
+        p["longEdge"] = json!(n);
+    }
+    for (k, v) in opts {
+        p[k] = v;
+    }
+    if p.get("format").is_none() {
+        let ext = Path::new(&output).extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
+        ExportFormat::parse(&ext)
+            .ok_or_else(|| format!("{output}: unknown extension (use .jpg .png .tif .webp .avif .heic .dng or --opt format=…)"))?;
+        // given before validating, so `bitDepth` is checked against the format written (issue #1952)
+        p["format"] = json!(ext);
+    }
+    let o = ExportOptions::from_params(&p).map_err(|e| e.to_string())?;
     let mut s = file_session();
     let abs = expand_paths(std::slice::from_ref(&input));
     let r = s.execute("library.import", &json!({"paths": abs})).map_err(|e| e.to_string())?;
@@ -931,21 +948,6 @@ fn render(args: &[String]) -> Result<(), String> {
     if !values.is_empty() {
         run(&mut s, "develop.set", json!({"values": values}))?;
     }
-    use lightcraft_engine::export::{ExportFormat, ExportOptions, export_photo};
-    let mut p = json!({"quality": quality});
-    if let Some(n) = size {
-        p["longEdge"] = json!(n);
-    }
-    for (k, v) in opts {
-        p[k] = v;
-    }
-    if p.get("format").is_none() {
-        let ext = Path::new(&output).extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
-        ExportFormat::parse(&ext).ok_or_else(|| format!("{output}: unknown extension (use .jpg .png .tif .webp .avif .dng or --opt format=…)"))?;
-        // given before validating, so `bitDepth` is checked against the format written (issue #1952)
-        p["format"] = json!(ext);
-    }
-    let o = ExportOptions::from_params(&p).map_err(|e| e.to_string())?;
     // Add to Apple Photos: refused before anything is written when it can't be done
     let after = s.after_export(&o)?;
     let e = export_photo(&mut s, lightcraft_engine::catalog::PhotoId(id), &o, 1)?;
@@ -961,8 +963,9 @@ fn render(args: &[String]) -> Result<(), String> {
         lightcraft_engine::export::write_file(sc, bytes)?;
         eprintln!("lightcraft-cli: wrote {sc}");
     }
+    let name = if o.format == ExportFormat::Heic { "HEIC" } else { "JPEG" };
     let limit =
-        e.limit_quality.filter(|q| *q < o.quality).zip(o.limit_kb).map(|(q, kb)| format!(", JPEG quality {q} to fit {kb} KB")).unwrap_or_default();
+        e.limit_quality.filter(|q| *q < o.quality).zip(o.limit_kb).map(|(q, kb)| format!(", {name} quality {q} to fit {kb} KB")).unwrap_or_default();
     eprintln!("lightcraft-cli: wrote {output} ({}×{}{limit})", e.width, e.height);
     if let Some(photos) = after.run(&[json!({"path": output})], false) {
         if let Some(err) = photos.get("error").and_then(Value::as_str) {

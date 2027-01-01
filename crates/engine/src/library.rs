@@ -561,6 +561,11 @@ struct PrefsFile {
     slide_titles: crate::slide_title::TitleSettings,
     /// A view holds the photos it shows until it is refreshed (`library.holdView`).
     hold_view: bool,
+    /// Apple Photos sync settings (left out while they are the defaults). Read leniently: a value another build
+    /// wrote that this one can't read is the defaults, and the rest of the file is kept.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_prep")]
+    apple_photos_sync: Option<crate::photos_sync::Settings>,
     /// Saved map locations of older builds (`{id, name, lat, lon, radius, isPrivate}`): read once
     /// into `locations.json`, and written back here only until that file is confirmed. Read
     /// leniently (one bad entry costs only itself).
@@ -1343,6 +1348,11 @@ impl Session {
         self.slide_titles = prefs.slide_titles.sanitized();
         self.forget_local_days = prefs.forget_local_days.unwrap_or(lightcraft_catalog::DEFAULT_FORGET_DAYS);
         self.hold_view = prefs.hold_view;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.photos_sync.settings = prefs.apple_photos_sync.unwrap_or_default().sanitized();
+            self.photos_sync.opened = (self.clock)();
+        }
         self.load_locations(files.as_mut(), &mut settings, prefs.saved_locations);
         // (only ids of this library's photos: the file may be older than the catalog)
         let owned = |ids: &[serde_json::Value]| {
@@ -2107,6 +2117,8 @@ impl Session {
             slide_overlays: self.slide_overlays.clone(),
             slide_titles: self.slide_titles.clone(),
             hold_view: self.hold_view,
+            #[cfg(not(target_arch = "wasm32"))]
+            apple_photos_sync: (!self.photos_sync.settings.is_default()).then(|| self.photos_sync.settings.clone()),
             saved_locations: self.legacy_locations.clone(),
             map_source: Some(self.map.source().clone()),
             gps_owned: {

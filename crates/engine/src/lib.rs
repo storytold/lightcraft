@@ -80,6 +80,8 @@ pub mod originals;
 mod pdf;
 #[cfg(not(target_arch = "wasm32"))]
 mod person_suggestions;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod photos_sync;
 pub mod prep;
 pub mod preset_import;
 pub mod preset_luminar;
@@ -1327,6 +1329,13 @@ pub struct Session {
     /// (lightcraft-cli, a script) never ends in the middle of one.
     #[cfg(not(target_arch = "wasm32"))]
     pub apple_photos_background: bool,
+    /// The Mac's Photos library for Apple Photos sync ([`photos_sync`]): installed by [`Session::with_fs`] on macOS;
+    /// `None` elsewhere and in sessions without a file system. Tests put a fake here.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub photos_library: Option<Arc<dyn photos_sync::Library>>,
+    /// Apple Photos sync: its settings, the record of the copies and the run in progress.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) photos_sync: photos_sync::PhotosSync,
 }
 
 impl Default for Session {
@@ -1540,6 +1549,10 @@ impl Session {
             apple_photos_imports: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             apple_photos_background: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            photos_library: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            photos_sync: Default::default(),
         }
     }
 

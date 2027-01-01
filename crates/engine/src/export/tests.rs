@@ -1688,6 +1688,69 @@ fn avif_ten_bit() {
     }
 }
 
+/// HEIC carries the colour space, the depth and the metadata asked for, in builds that have it; the others say so.
+#[test]
+fn heic_keeps_its_space_depth_and_metadata() {
+    for (depth, bits) in [(None, 8), (Some(10), 10)] {
+        let o = ExportOptions { format: ExportFormat::Heic, bit_depth: depth, color_space: OutputSpace::DisplayP3, ..Default::default() };
+        let r = ramp(o.effective_depth(), o.effective_space());
+        let meta = Metadata { title: Some("Ridge".into()), model: Some("X100".into()), ..Default::default() };
+        let bytes = match encode_rendered(&r, &o, Some(&meta)) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                assert!(!ExportFormat::Heic.available() && e.contains("not available"), "{e}");
+                continue;
+            }
+        };
+        assert_eq!(lightcraft_codecs::sniff(&bytes), Some(lightcraft_codecs::Format::Heif));
+        let d = lightcraft_codecs::decode(&bytes, Default::default()).unwrap();
+        assert_eq!((d.width, d.height, d.bit_depth), (1024, 4, bits));
+        assert_eq!(icc::parse(d.icc.as_ref().unwrap()).unwrap().named, Some(named_space(OutputSpace::DisplayP3)));
+        assert_eq!(lightcraft_meta::read_exif(d.exif.as_ref().unwrap()).model, meta.model);
+        assert!(d.xmp.unwrap().contains("Ridge"));
+    }
+}
+
+/// A size limit holds for HEIC as for JPEG: the file fits, at the quality the export reports.
+#[test]
+fn heic_fits_a_size_limit() {
+    let noise = |x: usize, y: usize| (x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(40_503)) as u8;
+    let img = Rgba8::from_fn(512, 512, |x, y| [noise(x, y), noise(y, x), noise(x + y, x), 255]);
+    let o = ExportOptions { format: ExportFormat::Heic, quality: 95, ..Default::default() };
+    let Ok(free) = encode_image(&img, &o) else { return assert!(!ExportFormat::Heic.available()) };
+    let kb = (free.len() / 2048) as u32;
+    let fitted = encode_image(&img, &ExportOptions { limit_kb: Some(kb), ..o }).unwrap();
+    assert!(fitted.len() <= kb as usize * 1024 && fitted.len() > free.len() / 8, "{} of {}, limit {kb} KB", fitted.len(), free.len());
+}
+
+/// A 10-bit HEIC takes the high-bit-depth path, which reports the quality the limit settled on like the 8-bit one.
+#[test]
+fn a_ten_bit_heic_reports_the_quality_of_its_size_limit() {
+    if !ExportFormat::Heic.available() {
+        return;
+    }
+    let r = noisy_render(0.02);
+    let o = ExportOptions { format: ExportFormat::Heic, bit_depth: Some(10), quality: 100, ..Default::default() };
+    let free = encode_rendered(&r, &o, None).unwrap();
+    let limited = ExportOptions { limit_kb: Some((free.len() / 1024).max(2) as u32 - 1), ..o };
+    let (bytes, quality) = super::encoding::encode_rendered_with_quality(&r, &limited, None).unwrap();
+    assert!(bytes.len() < free.len() && quality.is_some_and(|q| q < 100), "{quality:?}");
+}
+
+/// A build without HEIC refuses it however it is named, when the params are read: before anything is loaded.
+#[test]
+fn heic_named_by_the_path_alone_is_refused_without_the_writer() {
+    if ExportFormat::Heic.available() {
+        return;
+    }
+    for path in ["out.heic", "out.HEIF"] {
+        for fallback in [ExportFormat::Jpeg, ExportFormat::Png] {
+            let err = ExportOptions::from_params_or(&serde_json::json!({"path": path}), fallback).unwrap_err().to_string();
+            assert!(err.contains("not available"), "{path}: {err}");
+        }
+    }
+}
+
 /// Issue #181: a command about to export refuses what `from_json` would silently default —
 /// unknown keys (naming the nearest known one) and values of the wrong kind or range.
 #[test]

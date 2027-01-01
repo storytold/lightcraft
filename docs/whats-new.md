@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### Apple Photos sync (macOS)
+- Keep a copy of your photos in the Photos library of your Mac, as they look in LightCraft: select photos and choose
+  **Photo → Apple Photos → Keep a Copy in Apple Photos**, or let a rule choose them in **Settings → Integrations →
+  Apple Photos** (edited, picked or rated photos). When you edit a photo again, its copy in Photos is replaced.
+- **File → Sync with Apple Photos Now** sends what has changed. The first sync asks, through macOS, to use your Photos
+  library. From then on **Sync automatically** (on unless you untick it) updates a copy when you leave the photo, and
+  sends what is left over when LightCraft starts.
+- A cloud on the thumbnail says where a photo stands: filled when its copy is up to date, an outline with an arrow
+  when a copy is still to be sent, an outline with an exclamation mark when the last try failed.
+- **Remove the Copy from Apple Photos** deletes a copy, which macOS asks you to confirm, and keeps the photo out of
+  the sync. Details: [docs/apple-photos-sync.md](apple-photos-sync.md).
+- The copies can be JPEG, or HEIC on macOS 14 and later (**Format** in the same settings, in builds that open HEIC).
+
+### Export to HEIC
+- Export has a **HEIC** format, in the builds that open HEIC: 8- or 10-bit, in any of the export color spaces, with the
+  photo's metadata and a small thumbnail for file browsers. **Limit file size** works for it as for JPEG (issue #1723).
+- HEIC stores color at half resolution (4:2:0) and has no transparency here: transparent areas are white. The
+  **Resolution (ppi)** value is not written into HEIC files. HDR photos are written as SDR.
+
 ### A converted negative keeps its highlights for the Edit panel
 - Tones that Convert Negative puts above white are no longer lost: lowering Exposure or Highlights in Edit brings them
   back. They roll off softly into white, and an HDR edit shows them as highlights.

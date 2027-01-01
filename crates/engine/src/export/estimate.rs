@@ -129,7 +129,7 @@ pub fn prepare_size_estimate(session: &mut crate::Session, ids: &[PhotoId], o: &
         known: 0,
         pixels: photos.iter().map(|p| pixels(p, o)).sum(),
         photos: photos.len(),
-        limit: o.limit_kb.filter(|_| o.format == ExportFormat::Jpeg).map(|kb| u64::from(kb) * 1024),
+        limit: o.limit_kb.filter(|_| matches!(o.format, ExportFormat::Jpeg | ExportFormat::Heic)).map(|kb| u64::from(kb) * 1024),
         online_only: session.media.online_only,
         room,
         short: 0,
@@ -330,6 +330,31 @@ mod tests {
         let limit = u64::from((one.bytes / 2048) as u32) * 1024;
         let limited = estimate(&mut s, &ids, &ExportOptions { limit_kb: Some((limit / 1024) as u32), ..o });
         assert!(limited.bytes <= ids.len() as u64 * limit, "{limited:?}, at most {limit} a file");
+    }
+
+    /// A photo larger than those rendered doesn't take the projection past the size limit's total, in either format that
+    /// has one.
+    #[test]
+    fn a_large_photo_left_out_of_the_samples_keeps_the_batch_in_the_limit() {
+        for format in [ExportFormat::Jpeg, ExportFormat::Heic].into_iter().filter(|f| f.available()) {
+            let mut s = crate::Session::with_demo();
+            let mut ids: Vec<PhotoId> = s.visible().iter().copied().take(SAMPLES + 2).collect();
+            let left_out = (0..ids.len()).find(|i| sample_indices(ids.len()).all(|n| n != *i)).unwrap();
+            let id = s.catalog.alloc_photo_id();
+            let small = s.catalog.photo(ids[left_out]).unwrap().as_ref().clone();
+            let photo = Photo { id, width: small.width * 8, height: small.height * 8, ..small };
+            s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+            ids[left_out] = id;
+            let o = ExportOptions {
+                format,
+                resize: Some(Resize { mode: crate::export::ResizeMode::Percent, value: 10.0, ..Default::default() }),
+                ..Default::default()
+            };
+            let free = estimate(&mut s, &ids, &o);
+            let kb = (free.bytes / ids.len() as u64 / 2 / 1024).max(1) as u32;
+            let limited = estimate(&mut s, &ids, &ExportOptions { limit_kb: Some(kb), ..o });
+            assert!(limited.bytes <= ids.len() as u64 * u64::from(kb) * 1024, "{format:?}: {limited:?}, at most {kb} KB a file");
+        }
     }
 
     /// Originals are copied, so their recorded sizes add up without a render; one that isn't recorded makes no guess.

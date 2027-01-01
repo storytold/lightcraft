@@ -11,5 +11,11 @@
        prompt shows NSAppleEventsUsageDescription from Info.plist. -->
   <key>com.apple.security.automation.apple-events</key>
   <true/>
+  <!-- Apple Photos sync (crates/applephotos, crates/engine/src/photos_sync.rs) adds pictures to the
+       Photos library through PhotoKit, replaces the ones it added and deletes them when asked.
+       Under the hardened runtime macOS refuses the library without this entitlement; the question
+       it puts to the user shows NSPhotoLibraryUsageDescription from Info.plist. -->
+  <key>com.apple.security.personal-information.photos-library</key>
+  <true/>
 </dict>
 </plist>
