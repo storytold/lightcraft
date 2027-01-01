@@ -1838,26 +1838,16 @@ struct RowMerge<'a> {
     notes: &'a mut Vec<String>,
 }
 
-fn apply_row_xmp(
-    s: &crate::Session,
-    p: &mut Photo,
-    src: &CatalogPhoto,
-    sidecar: Option<FramedSidecar>,
-    offline: bool,
-    merge: &mut RowMerge<'_>,
-) -> bool {
+fn apply_row_xmp(s: &crate::Session, p: &mut Photo, src: &CatalogPhoto, sidecar: Option<FramedSidecar>, merge: &mut RowMerge<'_>) -> bool {
     let RowMerge { now, kept, warnings, notes } = merge;
     let crop_frame = crop_frame(src);
     let orientation = crop_frame.map(|frame| frame.orientation).unwrap_or_default();
     let stored_aspect = stored_aspect(src);
     let Some(sidecar) = sidecar else { return false };
     let stored_frame = s.xmp.region_frame;
-    // a record kept from an earlier offline import (or a copy of one) still has the file's size as stored: it
-    // is the catalog's own size for the file, and only a turned photo's shown size differs from it
-    let stored_sized = offline
-        || (orientation.swaps_axes()
-            && p.width != p.height
-            && (i64::from(p.width), i64::from(p.height)) == (number(&src.image, "fileWidth"), number(&src.image, "fileHeight")));
+    // a record not yet turned (this import's, or one an earlier import left) has the file's size as stored: it is the
+    // catalog's own size for the file, and only a turned photo's shown size differs from it
+    let stored_sized = p.width != p.height && has_stored_size(p, src);
     let shape = XmpShape { orientation, stored_aspect, offline: stored_sized, untouched: src.untouched, crop_frame };
     let before = p.develop.profile.clone();
     let key = (crate::crs::Target::for_photo(p), stored_frame);
@@ -1962,6 +1952,29 @@ fn content_duplicate(
     p
 }
 
+/// Whether `p` has the size the catalog stores for its file although the photo is shown a quarter turn from it.
+fn has_stored_size(p: &Photo, src: &CatalogPhoto) -> bool {
+    crop_frame(src).is_some_and(|f| f.orientation.swaps_axes())
+        && (i64::from(p.width), i64::from(p.height)) == (number(&src.image, "fileWidth"), number(&src.image, "fileHeight"))
+}
+
+/// Whether `p` is a record to turn: one made from its catalog row alone (in `made`), or a virtual copy of one. A file
+/// that was read gave its own size, which the catalog's orientation says nothing about.
+fn is_unturned(p: &Photo, src: &CatalogPhoto, made: [&HashSet<PhotoId>; 2]) -> bool {
+    let unread = |id| made.iter().any(|set| set.contains(&id));
+    (unread(p.id) || p.copy_of.is_some_and(unread)) && has_stored_size(p, src)
+}
+
+fn turn_sizes(ops: &mut [Op], turned: &HashSet<PhotoId>) {
+    for op in ops {
+        if let Op::AddPhoto { photo } = op
+            && turned.contains(&photo.id)
+        {
+            std::mem::swap(&mut photo.width, &mut photo.height);
+        }
+    }
+}
+
 fn stage_existing(ops: &mut Vec<Op>, before: &Photo, p: &Photo, promoted: bool) {
     if before.kind != p.kind || before.import_look != p.import_look {
         // Repair older imports with existing reversible operations. Removing just the
@@ -2001,6 +2014,8 @@ fn photo_at_path(catalog: &lightcraft_catalog::Catalog, path: &str) -> Option<Ph
 #[derive(Default)]
 struct RowResults {
     ids: HashMap<i64, PhotoId>,
+    /// The records made from a catalog row alone, no file read.
+    made: HashSet<PhotoId>,
     copy_master_states: HashMap<i64, Photo>,
     repeated: HashMap<PhotoId, PriorRow>,
     missing_listed: HashSet<String>,
@@ -2094,6 +2109,9 @@ impl LightroomApply {
         let mut by_path = HashMap::new();
         let mut ids = HashMap::new();
         let mut indexed_photos = BTreeMap::new();
+        // new records still holding the catalog's stored size of a quarter-turned file
+        let mut turned = HashSet::new();
+        let mut made = HashSet::new();
         let mut ops = Vec::new();
         let now = (s.clock)();
         let mut missing = Vec::new();
@@ -2265,7 +2283,7 @@ impl LightroomApply {
             }
             let mut notes = Vec::new();
             let mut merge = RowMerge { now: &now, kept: &mut kept, warnings: &mut warnings, notes: &mut notes };
-            let read_xmp = apply_row_xmp(s, &mut p, src, mapped.sidecar.take(), offline, &mut merge);
+            let read_xmp = apply_row_xmp(s, &mut p, src, mapped.sidecar.take(), &mut merge);
             // Lightroom's own caption, over the cached packet's (which can lack it or be older)
             apply_caption(&mut p, src);
             p.rating = number(&src.image, "rating").clamp(0, 5) as u8;
@@ -2295,6 +2313,9 @@ impl LightroomApply {
             }
             profile_after_catalog_read(&mut p, read_xmp && !keep_develop);
             kept_own_profile.insert(p.id, kept);
+            let from_row = offline && existing_id.is_none() && master == 0;
+            made.extend(from_row.then_some(p.id));
+            turned.extend(is_unturned(&p, src, [&made, &self.rows.made]).then_some(p.id));
             s.pin_import_denoisers(&mut p, &mut default_denoiser);
             // Missing files bypass normal-file preparation, including its Local promotion.
             // Import still joins the library, and a virtual copy must inherit that membership.
@@ -2338,6 +2359,8 @@ impl LightroomApply {
                 by_path.entry(path).or_insert(photo_id);
             }
         }
+        // A photo's size is the upright one (#7647). The rows above work with the stored size, so it turns only now.
+        turn_sizes(&mut ops, &turned);
         if !ops.is_empty() {
             s.prepare_additions(&ops)?;
             s.commit_keeping_wb("Import Lightroom Catalog", Op::Batch { ops })?;
@@ -2345,6 +2368,7 @@ impl LightroomApply {
         self.index.photos.extend(indexed_photos);
         self.data.warnings.extend(warnings);
         self.rows.ids.extend(ids);
+        self.rows.made.extend(made);
         self.rows.copy_master_states.extend(copy_master_states);
         self.rows.repeated.extend(repeated_rows);
         self.rows.missing_listed.extend(missing_listed);
