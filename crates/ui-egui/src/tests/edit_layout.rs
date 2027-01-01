@@ -42,6 +42,8 @@ fn panel(width: f32) -> (Vec<egui::epaint::TextShape>, Vec<(String, Rect)>) {
 /// What the Edit panel drew in its last pass: its text, its widgets, and its labels' text as a screen reader gets it.
 struct Drawn {
     texts: Vec<egui::epaint::TextShape>,
+    /// What each of `texts` is clipped to.
+    clips: Vec<Rect>,
     widgets: Vec<(String, Rect)>,
     labels: Vec<String>,
 }
@@ -54,6 +56,11 @@ impl Drawn {
     fn text(&self, text: &str) -> &egui::epaint::TextShape {
         self.texts.iter().find(|t| t.galley.job.text == text).unwrap_or_else(|| panic!("{text:?} not drawn"))
     }
+
+    fn clip(&self, text: &str) -> Rect {
+        let mut clipped = self.texts.iter().zip(&self.clips);
+        *clipped.find(|(t, _)| t.galley.job.text == text).unwrap_or_else(|| panic!("{text:?} not drawn")).1
+    }
 }
 
 /// The Edit panel of `photo`, `width` points wide, drawn three times.
@@ -62,7 +69,7 @@ fn draw(app: &mut LightcraftApp, photo: PhotoId, width: f32) -> Drawn {
     crate::theme::install_fonts(&ctx);
     crate::theme::apply(&ctx);
     ctx.enable_accesskit();
-    let mut drawn = Drawn { texts: Vec::new(), widgets: Vec::new(), labels: Vec::new() };
+    let mut drawn = Drawn { texts: Vec::new(), clips: Vec::new(), widgets: Vec::new(), labels: Vec::new() };
     for frame in 0..3 {
         let raw = HeadlessView::raw_input(vec2(width, 4000.0), 1.0, frame as f64 / 60.0, vec![]);
         let mut out = ctx.run_ui(raw, |ui| {
@@ -72,8 +79,10 @@ fn draw(app: &mut LightcraftApp, photo: PhotoId, width: f32) -> Drawn {
         });
         out.textures_delta.clear();
         drawn.texts.clear();
+        drawn.clips.clear();
         for shape in &out.shapes {
             text_shapes(&shape.shape, &mut drawn.texts);
+            drawn.clips.resize(drawn.texts.len(), shape.clip_rect);
         }
         drawn.widgets = crate::widgets::take_registry(&ctx);
         if let Some(update) = out.platform_output.accesskit_update.take() {
@@ -138,9 +147,13 @@ fn the_auto_sync_line_stays_clear_of_its_button_in_every_language() {
         let line = crate::i18n::tr_format!("Auto Sync: edits apply to {n} photos", n = n);
         for width in [crate::state::RIGHT_WIDTH.min, crate::state::RIGHT_WIDTH.default] {
             let drawn = draw(&mut app, photo, width);
+            assert!(!drawn.text(&line).galley.elided, "{locale:?} {width}: the line can be read in full");
             let (text, button) = (drawn.text(&line).visual_bounding_rect(), drawn.rect("button:autoSyncOff"));
             assert!(!text.intersects(button), "{locale:?} {width}: {text:?} runs into {button:?}");
-            assert!(text.left() >= 0.0 && button.right() <= width, "{locale:?} {width}: {text:?} and {button:?} leave the panel");
+            let seen = drawn.clip(&line).x_range().intersection(egui::Rangef::new(0.0, width));
+            for (what, rect) in [("line", text), ("button", button)] {
+                assert!(rect.left() >= seen.min && rect.right() <= seen.max, "{locale:?} {width}: the {what} {rect:?} leaves {seen:?}");
+            }
         }
     }
     crate::i18n::set_language(original);
