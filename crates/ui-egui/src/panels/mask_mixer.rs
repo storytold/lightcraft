@@ -97,7 +97,16 @@ fn edits_photo(app: &LightcraftApp, id: &str, params: &Value, photo: PhotoId) ->
     let active = session.active() == Some(photo);
     let has_ids = params.get("ids").is_some_and(|value| !value.is_null());
     let targets_photo = || session.targets(params).is_ok_and(|ids| ids.contains(&photo));
+    let targets_one_photo = || match params.get("id") {
+        None | Some(Value::Null) => active,
+        Some(id) => id.as_u64() == Some(photo.0),
+    };
     match id {
+        // Spot writers reject a non-null `ids`. Denoise reads only `id`, and Defringe rejects a null `id`.
+        "spot.add" | "spot.update" | "spot.refreshSource" | "spot.delete" => !has_ids && targets_one_photo(),
+        "denoise.toggle" | "denoise.photo.model" => targets_one_photo(),
+        "aiDefringe.toggle" => !params.get("id").is_some_and(Value::is_null) && targets_one_photo(),
+        "spot.findDust" | "spot.findBlemishes" => active && params.get("add").and_then(Value::as_bool) != Some(false),
         // `develop.set` falls back to the active photo and `preset.apply` to the selection.
         // Neither command interprets `id` as a photo ID.
         "develop.set" | "preset.apply" if has_ids => targets_photo(),
@@ -155,6 +164,10 @@ fn edits_photo(app: &LightcraftApp, id: &str, params: &Value, photo: PhotoId) ->
         | "grading.setWheelColor"
         | "grading.pickWheelColor"
         | "grading.resetWheel"
+        | "redeye.add"
+        | "redeye.catchlight"
+        | "redeye.delete"
+        | "version.create"
         | "version.restore"
         | "version.update"
         | "history.clear"

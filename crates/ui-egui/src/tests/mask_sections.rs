@@ -333,6 +333,81 @@ fn automation_develop_merge_survives_switching_masks_during_a_mixer_drag() {
 }
 
 #[test]
+fn corrections_and_saved_versions_are_independent_of_the_mixer_preview() {
+    let mut h = mask_panel();
+    click(&mut h, "section:maskMixer");
+    let photo = h.app.session.active().unwrap();
+    let before = h.app.session.develop_of(photo).unwrap();
+    let undo = h.app.session.undo.len();
+    let commands = [
+        ("spot.add", json!({"id": photo.0, "points": [[0.4, 0.4]], "source": [0.0, 0.2]})),
+        ("redeye.add", json!({"center": [0.4, 0.4]})),
+        ("version.create", json!({"name": "Saved correction"})),
+    ];
+    for (command, params) in commands {
+        let end = drag_saturation(&mut h);
+        assert!(!mask(&h).mixer.is_neutral());
+        exec(&mut h, command, params);
+        pointer(&mut h, end, false);
+        assert!(mask(&h).mixer.is_neutral(), "{command} kept the preview");
+        assert!(h.app.session.interaction.is_none());
+    }
+    let after = h.app.session.catalog.photo(photo).unwrap();
+    assert_eq!(after.develop.spots.len(), before.spots.len() + 1);
+    assert_eq!(after.develop.red_eye.len(), before.red_eye.len() + 1);
+    assert_eq!(after.versions.last().unwrap().settings, after.develop);
+    assert_eq!(h.app.session.undo.len(), undo + 3);
+}
+
+#[test]
+fn photo_corrections_only_interrupt_the_mixer_on_their_target() {
+    use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+
+    let mut h = mask_panel();
+    let photo = PhotoId(101);
+    let other = PhotoId(102);
+    for id in [photo, other] {
+        // These commands only need the catalog's raw metadata. The test neither decodes the files nor queues inference.
+        let name = format!("mixer-target-{}.dng", id.0);
+        let mut raw = Photo::new(id, Source::File { path: name.clone() }, &name, "DNG", 128, 128, "2026-12-31T12:00:00Z");
+        raw.kind = MediaKind::Raw;
+        std::sync::Arc::make_mut(&mut raw.develop).optics.ai_defringe_on = Some(true);
+        h.app.session.commit("Add raw photo", Op::AddPhoto { photo: Box::new(raw) }).unwrap();
+    }
+    exec(&mut h, "library.select", json!({"ids": [photo.0]}));
+    exec(&mut h, "mask.add", json!({"kind": "radial"}));
+    click(&mut h, "section:maskMixer");
+    for (id, same_photo) in [(other, false), (photo, true)] {
+        let commands = [
+            ("denoise.toggle", json!({"id": id.0, "enabled": false})),
+            ("denoise.photo.model", json!({"id": id.0, "model": "builtin"})),
+            ("aiDefringe.toggle", json!({"id": id.0, "enabled": false})),
+        ];
+        for (command, params) in commands {
+            let undo = h.app.session.undo.len();
+            let end = drag_saturation(&mut h);
+            let serial = h.app.session.interaction_serial();
+            assert!(serial.is_some());
+            assert!(!mask(&h).mixer.is_neutral());
+            exec(&mut h, command, params);
+            assert_eq!(h.app.session.interaction_serial(), if same_photo { None } else { serial }, "{command}");
+            let after = h.app.session.develop_of(id).unwrap();
+            match command {
+                "denoise.toggle" => assert_eq!(after.enhance.denoise_on, Some(false)),
+                "denoise.photo.model" => assert_eq!(after.enhance.denoise_model.as_ref().map(|model| model.id.as_str()), Some("builtin")),
+                _ => assert_eq!(after.optics.ai_defringe_on, Some(false)),
+            }
+            if !same_photo {
+                key(&mut h, "Escape");
+            }
+            pointer(&mut h, end, false);
+            assert!(mask(&h).mixer.is_neutral(), "{command} committed the preview");
+            assert_eq!(h.app.session.undo.len(), undo + 1);
+        }
+    }
+}
+
+#[test]
 fn black_and_white_disables_the_mask_mixer_and_preserves_its_values() {
     let mut h = mask_panel();
     let id = mask(&h).id;
