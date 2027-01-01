@@ -309,7 +309,7 @@ impl Server {
                 let message = if done < total {
                     format!("Exporting {name} ({} of {total})", done.saturating_add(1))
                 } else {
-                    format!("Exported {total} photo(s)")
+                    format!("Processed {total} photo(s)")
                 };
                 let notification = json!({"jsonrpc":"2.0","method":"notifications/progress",
                     "params":{"progressToken":token,"progress":done,"total":total,"message":message}});

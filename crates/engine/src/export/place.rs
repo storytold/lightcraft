@@ -221,7 +221,8 @@ impl LeftAlone {
         let known = &self.item.known;
         let _folder = self.files.first().and_then(|image| hold_folder(image));
         known.refresh();
-        let Ok(written) = known.target(&self.requested, disk, self.item.photo) else { return false };
+        let busy = self.requested.iter().any(|f| (disk.exists)(f));
+        let Ok(written) = known.target(&self.requested, disk, self.item.photo, busy) else { return false };
         match self.why {
             Left::Unknown => written.is_none() && self.files.iter().any(|f| (disk.exists)(f)),
             Left::UpToDate | Left::Changed => {
@@ -261,12 +262,13 @@ impl PreparedExport {
         let _folder = requested.first().and_then(|image| hold_folder(image));
         // Another export of the library may have written the files since the look.
         self.known.refresh();
-        let Ok(written) = self.known.target(&requested, disk, self.photo) else { return Err(Box::new(self)) };
+        let busy = requested.iter().any(|f| (disk.exists)(f));
+        let Ok(written) = self.known.target(&requested, disk, self.photo, busy) else { return Err(Box::new(self)) };
         let files = written.as_ref().map_or_else(|| requested.clone(), |written| written.protected_files(&requested));
         let stamps = stamps(&files);
         let why = match written {
             Some(written) => verdict(&written, &files, requested.len(), made_from, disk),
-            None => Some(Left::Unknown),
+            None => busy.then_some(Left::Unknown),
         };
         match why {
             Some(why) => Ok(Made::Left(Box::new(LeftAlone { files, requested, made_from, stamps, why, item: self }))),
@@ -287,7 +289,7 @@ enum Put {
 /// Write `files` (path and content, the image first) over those of the export `known`, each only while it is still as
 /// that export left it; over anything without one. The first goes in place only while all of them are as it left them, so
 /// one that another program saved in the meantime keeps the whole photo as it is. A file that comes out the same keeps its
-/// date.
+/// date and must still be present when the other files are published.
 fn put_group(
     write: &mut dyn FnMut(&str, &[u8]) -> Result<(), String>,
     files: &[(&str, &[u8])],
@@ -296,47 +298,72 @@ fn put_group(
     disk: Disk<'_>,
 ) -> Put {
     let mut wrote = false;
+    let mut identical = Vec::new();
     for (done, (path, bytes)) in files.iter().enumerate() {
         let put = match known {
             None => write(path, bytes).map(|()| true),
-            Some(known) if known.has(path, bytes, disk) => continue,
+            Some(known) if known.has(path, bytes, disk) => {
+                identical.push((*path).to_owned());
+                continue;
+            }
             Some(known) => {
-                let check = if wrote { &protected[done..=done] } else { protected };
-                if disk.publish_new.is_some() {
-                    replace_untouched(path, bytes, known, check, disk)
-                } else if known.check(check, 0, disk).is_some() {
-                    write(path, bytes).map(|()| true)
+                let (check, required) = if wrote {
+                    identical.push((*path).to_owned());
+                    (identical.as_slice(), identical.len() - 1)
                 } else {
-                    Ok(false)
+                    (protected, done)
+                };
+                let put = if disk.publish_new.is_some() {
+                    replace_untouched(path, bytes, known, check, required, disk)
+                } else {
+                    check_for_publication(known, check, required, disk).and_then(|ok| if ok { write(path, bytes).map(|()| true) } else { Ok(false) })
+                };
+                if wrote {
+                    identical.pop();
                 }
+                put.map_err(|err| if disk.publish_new.is_some() { format!("{path}: {err}") } else { err })
             }
         };
         match put {
             Ok(true) => wrote = true,
             Ok(false) if !wrote => return Put::Changed,
             Ok(false) => return Put::Stopped(done, format!("{path}: changed or could not be verified during the export")),
-            Err(err) => return Put::Stopped(done, err),
+            Err(err) => return Put::Stopped(if wrote { done } else { 0 }, err),
         }
     }
-    if !wrote && known.is_some_and(|known| known.check(protected, 0, disk).is_none()) {
-        return Put::Changed;
+    if let Some(known) = known {
+        let (check, required) = if wrote { (identical.as_slice(), identical.len()) } else { (protected, files.len()) };
+        match check_for_publication(known, check, required, disk) {
+            Ok(true) => {}
+            Ok(false) if !wrote => return Put::Changed,
+            Err(err) if !wrote => return Put::Stopped(0, err),
+            _ => return Put::Stopped(files.len(), "An unchanged output went missing or changed during export".into()),
+        }
     }
     Put::All
+}
+
+/// Files skipped as identical must still be present, including when publication retries.
+fn check_for_publication(known: &Written, of: &[String], required: usize, disk: Disk<'_>) -> Result<bool, String> {
+    match known.check(of, required, disk) {
+        Some(true) => Ok(true),
+        Some(false) => Err("An unchanged output went missing during export".into()),
+        None => Ok(false),
+    }
 }
 
 /// Put `bytes` at `path` only while `of` still match `known`. Check content and revalidate each directory entry when
 /// the new file is ready to take its place, before each try of the rename. A save between revalidation and the rename
 /// can still be overwritten.
-fn replace_untouched(path: &str, bytes: &[u8], known: &Written, of: &[String], disk: Disk<'_>) -> Result<bool, String> {
-    let mut untouched = true;
+fn replace_untouched(path: &str, bytes: &[u8], known: &Written, of: &[String], required: usize, disk: Disk<'_>) -> Result<bool, String> {
+    let mut checked = Ok(true);
     let put = lightcraft_catalog::safe_file::write_atomic_nosync_if_unchanged(std::path::Path::new(path), bytes, &mut || {
-        untouched = known.check(of, 0, disk).is_some();
-        untouched
+        checked = check_for_publication(known, of, required, disk);
+        checked == Ok(true)
     });
-    match put {
-        Ok(()) => Ok(true),
-        Err(_) if !untouched => Ok(false),
-        Err(e) => Err(format!("{path}: {e}")),
+    match checked {
+        Ok(true) => put.map(|()| true).map_err(|e| e.to_string()),
+        other => other,
     }
 }
 
@@ -592,16 +619,16 @@ impl<'a> Placer<'a> {
                 if files.iter().any(|f| taken.has(self.disk, f)) {
                     continue;
                 }
-                if !files.iter().any(|f| (self.disk.exists)(f)) {
-                    files.iter().for_each(|f| taken.add(f));
-                    break;
-                }
-                let Ok(written) = self.known.target(&files, self.disk, item.photo) else { continue };
-                match written {
+                let busy = files.iter().any(|f| (self.disk.exists)(f));
+                let Ok(written) = self.known.target(&files, self.disk, item.photo, busy) else { continue };
+                match &written {
                     Some(written) => taken.add_left(&written.protected_files(&files), Left::UpToDate),
-                    None => taken.add_left(&files, Left::Unknown),
+                    None if busy => taken.add_left(&files, Left::Unknown),
+                    None => files.iter().for_each(|f| taken.add(f)),
                 }
-                item.found = Some(Found { files });
+                if busy || written.is_some() {
+                    item.found = Some(Found { files });
+                }
                 break;
             }
         }
@@ -711,10 +738,10 @@ impl<'a> Placer<'a> {
                 let busy =
                     files.iter().any(|p| (self.disk.exists)(p)) || (exact.is_some() && files.iter().any(|p| guard.check(Path::new(p)).is_err()));
                 let mut known = None;
-                if update && busy {
+                if update {
                     self.known.refresh();
-                    let Ok(written) = self.known.target(&files, self.disk, photo) else { continue };
-                    if written.is_none() {
+                    let Ok(written) = self.known.target(&files, self.disk, photo, busy) else { continue };
+                    if busy && written.is_none() {
                         return Ok(Err(Left::Unknown));
                     }
                     known = written;
@@ -845,8 +872,8 @@ mod tests {
         let made_from = MadeFrom { hash: lightcraft_preview::Hash128(0), proxy: false };
         let known = Written::new(PhotoId(1), made_from, &[(&path, b"ours")]).unwrap();
         let of = std::slice::from_ref(&path);
-        assert_eq!(replace_untouched(&path, b"new", &known, of, Disk::native()), Ok(true));
-        assert_eq!(replace_untouched(&path, b"newer", &known, of, Disk::native()), Ok(false));
+        assert_eq!(replace_untouched(&path, b"new", &known, of, 0, Disk::native()), Ok(true));
+        assert_eq!(replace_untouched(&path, b"newer", &known, of, 0, Disk::native()), Ok(false));
         assert_eq!(std::fs::read(&file).unwrap(), b"new");
         let _ = std::fs::remove_file(&file);
     }
@@ -881,6 +908,42 @@ mod tests {
     }
 
     #[test]
+    fn a_deleted_identical_image_stops_sidecar_publication() {
+        use crate::export::record::inspection_fault::{self, Step};
+        use std::path::Path;
+
+        let dir = crate::tests::TestDir::new("export-staged-sidecar");
+        let [image, sidecar] = ["shot.jpg", "shot.xmp"].map(|name| dir.join(name).to_string_lossy().into_owned());
+        std::fs::write(&image, b"image").unwrap();
+        std::fs::write(&sidecar, b"before").unwrap();
+        let made_from = MadeFrom { hash: lightcraft_preview::Hash128(0), proxy: false };
+        let known = Written::new(PhotoId(1), made_from, &[(&image, b"image"), (&sidecar, b"before")]).unwrap();
+        let protected = [image.clone(), sidecar.clone()];
+        let target = image.clone();
+        let mut inspected = false;
+        let put = || put_group(&mut write_file, &[(&image, b"image"), (&sidecar, b"after")], Some(&known), &protected, Disk::native());
+        let result = inspection_fault::with(
+            Box::new(move |path, step| {
+                if step == Step::Inspect && path == Path::new(&target) {
+                    // First the image is skipped as identical, then the staged sidecar asks to publish.
+                    if inspected {
+                        std::fs::remove_file(path)?;
+                    }
+                    inspected = true;
+                }
+                Ok(())
+            }),
+            put,
+        );
+        assert!(matches!(result, Put::Stopped(0, err) if err.contains("went missing")));
+        assert!(!Path::new(&image).exists());
+        assert_eq!(std::fs::read(&sidecar).unwrap(), b"before");
+        assert!(matches!(put(), Put::All));
+        assert_eq!(std::fs::read(&image).unwrap(), b"image");
+        assert_eq!(std::fs::read(&sidecar).unwrap(), b"after");
+    }
+
+    #[test]
     fn a_replacement_during_the_final_content_hash_is_kept() {
         use crate::export::record::inspection_fault::{self, Step};
         use std::{cell::Cell, path::Path, rc::Rc};
@@ -905,7 +968,7 @@ mod tests {
                     }
                     Ok(())
                 }),
-                || replace_untouched(&image, b"new image", &known, &[image.clone(), sidecar.clone()], disk),
+                || replace_untouched(&image, b"new image", &known, &[image.clone(), sidecar.clone()], 0, disk),
             );
             assert!(replaced.get());
             assert_eq!(result, Ok(false));
@@ -933,7 +996,7 @@ mod tests {
                 }
                 Ok(())
             }),
-            || replace_untouched(&path, b"new", &known, group, disk),
+            || replace_untouched(&path, b"new", &known, group, 0, disk),
         );
         assert_eq!(result, Ok(false));
         assert_eq!(std::fs::read(&path).unwrap(), b"ours");

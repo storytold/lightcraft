@@ -13,7 +13,7 @@
 //! so its record, restored here by mistake, must not count. (The id isn't in `prefs.json`: an older version drops from that
 //! what it doesn't know, and only the window's thread writes it, which shouldn't wait for the disk before an export.)
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -267,83 +267,119 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The last export of each path.
+/// The last export of each file, even if its image was written again without it.
 #[derive(Debug, Default)]
 struct Exports {
-    /// By [`Written::path`], each with its number in the order they were made.
-    all: HashMap<String, (u64, Written)>,
+    /// In publication order, with the number of exact paths each row still owns.
+    all: BTreeMap<u64, (Written, usize)>,
     made: u64,
-    /// The files of [`Self::all`] by [`fold_key`]: the path, and the number and photo of an export that wrote it. Two photos'
-    /// exports may have one sidecar.
-    files: HashMap<String, Vec<(String, u64, PhotoId)>>,
+    /// Whether the retention limit removed any live row.
+    discarded: bool,
+    /// By [`fold_key`], the last row for each exact spelling. Aliases are resolved on lookup.
+    files: HashMap<String, Vec<(String, u64)>>,
 }
 
 impl Exports {
     fn add(&mut self, export: Written) {
-        self.remove(&export.path);
         self.made += 1;
+        let mut count = 0;
         for file in export.paths() {
-            self.files.entry(fold_key(&file)).or_default().push((file, self.made, export.photo));
+            let files = self.files.entry(fold_key(&file)).or_default();
+            if let Some((_, made)) = files.iter_mut().find(|(path, _)| *path == file) {
+                if *made == self.made {
+                    continue;
+                }
+                let previous = std::mem::replace(made, self.made);
+                if let Some((_, remaining)) = self.all.get_mut(&previous) {
+                    *remaining -= 1;
+                    if *remaining == 0 {
+                        self.all.remove(&previous);
+                    }
+                }
+            } else {
+                files.push((file, self.made));
+            }
+            count += 1;
         }
-        self.all.insert(export.path.clone(), (self.made, export));
+        if count != 0 {
+            self.all.insert(self.made, (export, count));
+        }
         if self.all.len() > KEPT + KEPT / 8 {
             self.shorten(KEPT);
         }
     }
 
-    fn remove(&mut self, path: &str) {
-        let Some((made, old)) = self.all.remove(path) else { return };
-        for name in old.paths().map(|file| fold_key(&file)) {
-            if let Some(files) = self.files.get_mut(&name) {
-                files.retain(|(_, by, _)| *by != made);
-                if files.is_empty() {
-                    self.files.remove(&name);
+    /// Forget the oldest rows first so a superseded path cannot regain an older owner.
+    fn shorten(&mut self, kept: usize) {
+        let extra = self.all.len().saturating_sub(kept);
+        self.discarded |= extra != 0;
+        for _ in 0..extra {
+            let Some((made, (old, _))) = self.all.pop_first() else { break };
+            for name in old.paths().map(|file| fold_key(&file)) {
+                if let Some(files) = self.files.get_mut(&name) {
+                    files.retain(|(_, by)| *by != made);
+                    if files.is_empty() {
+                        self.files.remove(&name);
+                    }
                 }
             }
         }
     }
 
-    /// Forget the oldest but `kept`.
-    fn shorten(&mut self, kept: usize) {
-        let extra = self.all.len().saturating_sub(kept);
-        let oldest: Vec<_> = self.in_order().take(extra).map(|written| written.path.clone()).collect();
-        oldest.iter().for_each(|path| self.remove(path));
-    }
-
     fn in_order(&self) -> impl Iterator<Item = &Written> {
-        let mut all: Vec<_> = self.all.values().collect();
-        all.sort_unstable_by_key(|(made, _)| *made);
-        all.into_iter().map(|(_, written)| written)
+        self.all.values().map(|(written, _)| written)
     }
 
-    /// The newest record of this image under its exact path or a spelling that names the same file.
-    fn get(&self, path: &str, disk: Disk<'_>) -> Option<&Written> {
+    fn into_order(self) -> Vec<Written> {
+        self.all.into_values().map(|(written, _)| written).collect()
+    }
+
+    /// The last row for this file under its exact path or a spelling that names the same file.
+    fn latest(&self, path: &str, disk: Disk<'_>) -> Option<(&str, &Written)> {
         let path = key(path);
-        self.files
-            .get(&fold_key(&path))?
-            .iter()
-            .filter_map(|(file, made, _)| self.all.get(file).filter(|(order, _)| order == made && same_path(file, &path, disk)))
-            .max_by_key(|(made, _)| *made)
-            .map(|(_, written)| written)
+        let (file, made) = self.files.get(&fold_key(&path))?.iter().filter(|(file, _)| same_path(file, &path, disk)).max_by_key(|(_, made)| *made)?;
+        self.all.get(made).map(|(written, _)| (file.as_str(), written))
     }
 
-    /// Keep only the sidecars this photo still owns. Another photo's export may have taken a sidecar
-    /// from either the image's current group or the sidecars left beside it by earlier exports.
+    fn get(&self, path: &str, disk: Disk<'_>) -> Option<&Written> {
+        let (file, written) = self.latest(path, disk)?;
+        (file == written.path).then_some(written)
+    }
+
+    /// Retain sidecars still owned by this photo, with the hash from the last export that wrote them.
     fn with_owned_sidecars(&self, mut written: Written, disk: Disk<'_>) -> Written {
         let folder = Path::new(&written.path).parent().unwrap_or(Path::new(""));
-        let owns = |(name, _): &(String, String)| !self.took(&folder.join(name).to_string_lossy(), disk, written.photo);
-        let mut image = true;
-        written.files.retain(|file| std::mem::take(&mut image) || owns(file));
-        written.beside.retain(owns);
+        let update = |(name, hash): &mut (String, String)| {
+            let Some((file, last)) = self.latest(&folder.join(name.as_str()).to_string_lossy(), disk) else { return false };
+            if last.photo != written.photo {
+                return false;
+            }
+            let Some((_, current_hash)) = last.ours().find(|(name, _)| Path::new(file).file_name().is_some_and(|file| file == name.as_str())) else {
+                return false;
+            };
+            hash.clone_from(current_hash);
+            true
+        };
+        let (mut image, mut same_recipe) = (true, true);
+        written.files.retain_mut(|file| {
+            if std::mem::take(&mut image) {
+                return true;
+            }
+            let before = file.1.clone();
+            let owned = update(file);
+            same_recipe &= owned && before == file.1;
+            owned
+        });
+        written.beside.retain_mut(update);
+        if !same_recipe {
+            written.made_from.clear();
+        }
         written
     }
 
     /// Whether the export that last wrote the file at `path` was of another photo than `photo`.
     fn took(&self, path: &str, disk: Disk<'_>, photo: PhotoId) -> bool {
-        let path = key(path);
-        let files = self.files.get(&fold_key(&path)).into_iter().flatten();
-        let last = files.filter(|(file, ..)| same_path(file, &path, disk)).max_by_key(|(_, made, _)| *made);
-        last.is_some_and(|(_, _, of)| *of != photo)
+        self.latest(path, disk).is_some_and(|(_, last)| last.photo != photo)
     }
 }
 
@@ -538,7 +574,8 @@ impl KnownExports {
         let Known { exports, read_to } = &mut *known;
         match journal.journal().and_then(|journal| read_and_shorten(journal, read_to)) {
             Ok(added) => {
-                if added.anew {
+                // A discarded row may have superseded a file in the older index.
+                if added.anew || added.discarded {
                     *exports = Exports::default();
                 }
                 added.exports.into_iter().for_each(|written| exports.add(written));
@@ -552,11 +589,14 @@ impl KnownExports {
     }
 
     /// Resolve the latest image record and check ownership of the incoming names. An existing unknown image is kept
-    /// even if another photo owns its sidecar's name.
-    pub(super) fn target(&self, files: &[String], disk: Disk<'_>, photo: PhotoId) -> Result<Option<Written>, ()> {
+    /// even if another photo owns its sidecar's name. A free group can reuse the name, but still checks its own record.
+    pub(super) fn target(&self, files: &[String], disk: Disk<'_>, photo: PhotoId, busy: bool) -> Result<Option<Written>, ()> {
         let Some((image, sidecars)) = files.split_first() else { return Ok(None) };
         let exports = &lock(&self.known).exports;
         let written = exports.get(image, disk);
+        if !busy {
+            return Ok(written.filter(|written| written.is_of(photo)).cloned().map(|written| exports.with_owned_sidecars(written, disk)));
+        }
         if written.is_some_and(|written| !written.is_of(photo)) || exports.took(image, disk, photo) {
             return Err(());
         }
@@ -650,8 +690,10 @@ impl ReadTo {
 /// What [`read`] found.
 #[derive(Debug, Default)]
 struct Added {
-    /// The last export of each path, in the order they were made.
+    /// The rows that still own a file, in publication order.
     exports: Vec<Written>,
+    /// Some rows were dropped at the retention limit, so cached older rows must also be dropped.
+    discarded: bool,
     /// How many lines were read.
     lines: usize,
     /// It starts with the record's first line, and isn't only what was added to it.
@@ -664,20 +706,32 @@ struct Added {
 /// since. A line that can't be read (cut off by a crash) is passed over, and a last one without its end is left for later:
 /// another process may be writing it.
 fn read(journal: &Journal, to: &mut ReadTo) -> std::io::Result<Added> {
-    read_up_to(MAX_READ, journal, to)
+    read_all(MAX_READ, journal, to)
 }
 
-fn read_up_to(limit: u64, journal: &Journal, to: &mut ReadTo) -> std::io::Result<Added> {
+struct ReadChunk {
+    lines: usize,
+    anew: bool,
+    whole: bool,
+}
+
+fn read_up_to(limit: u64, journal: &Journal, to: &mut ReadTo, exports: &mut Exports) -> std::io::Result<ReadChunk> {
     let Some(mut opened) = journal.open(OpenOptions::new().read(true))? else {
         *to = ReadTo::default();
-        return Ok(Added { anew: true, ..Added::default() });
+        *exports = Exports::default();
+        return Ok(ReadChunk { lines: 0, anew: true, whole: true });
     };
     let anew = to.at == 0 || !to.is_in(&mut opened)?;
-    let mut now = if anew { ReadTo::default() } else { to.clone() };
+    let mut now = if anew {
+        *exports = Exports::default();
+        ReadTo::default()
+    } else {
+        to.clone()
+    };
     opened.seek(SeekFrom::Start(now.at))?;
     let mut at = now.at;
     let mut reader = std::io::BufReader::new(opened.take(limit));
-    let (mut order, mut lines, mut line) = (HashMap::new(), 0usize, Vec::new());
+    let (mut lines, mut line) = (0usize, Vec::new());
     loop {
         line.clear();
         at += reader.read_until(b'\n', &mut line)? as u64;
@@ -689,17 +743,14 @@ fn read_up_to(limit: u64, journal: &Journal, to: &mut ReadTo) -> std::io::Result
             now.first.clone_from(&line);
         }
         if let Ok(written) = serde_json::from_slice::<Written>(&line) {
-            order.insert(written.path.clone(), (lines, written));
+            exports.add(written);
             now.at = at;
             now.line.clone_from(&line);
         }
     }
     let whole = reader.into_inner().limit() > 0;
     *to = now;
-    let mut all: Vec<_> = order.into_values().collect();
-    all.sort_unstable_by_key(|(line, _)| *line);
-    let extra = all.len().saturating_sub(KEPT);
-    Ok(Added { exports: all.into_iter().skip(extra).map(|(_, written)| written).collect(), lines, anew, whole })
+    Ok(ReadChunk { lines, anew, whole })
 }
 
 fn to_lines<'a>(exports: impl IntoIterator<Item = &'a Written>) -> std::io::Result<Vec<u8>> {
@@ -732,24 +783,19 @@ fn read_and_shorten(journal: &Journal, to: &mut ReadTo) -> std::io::Result<Added
 /// All that is new in the record, read `limit` bytes at a time. When a part can't be read, `to` stays: the next read has all of it.
 fn read_all(limit: u64, journal: &Journal, to: &mut ReadTo) -> std::io::Result<Added> {
     let mut now = to.clone();
-    let mut all = read_up_to(limit, journal, &mut now)?;
+    let mut exports = Exports::default();
+    let mut all = read_up_to(limit, journal, &mut now, &mut exports)?;
     while !all.whole {
         let at = now.at;
-        let mut next = read_up_to(limit, journal, &mut now)?;
-        if !next.anew {
-            let again: HashSet<&str> = next.exports.iter().map(|written| written.path.as_str()).collect();
-            all.exports.retain(|written| !again.contains(written.path.as_str()));
-            all.exports.append(&mut next.exports);
-            let extra = all.exports.len().saturating_sub(KEPT);
-            next = Added { exports: all.exports.split_off(extra), lines: all.lines + next.lines, anew: all.anew, ..next };
-        }
-        all = next;
+        let next = read_up_to(limit, journal, &mut now, &mut exports)?;
+        all = if next.anew { next } else { ReadChunk { lines: all.lines + next.lines, anew: all.anew, whole: next.whole } };
         if now.at == at {
             break; // (no export in all of that)
         }
     }
     *to = now;
-    Ok(all)
+    exports.shorten(KEPT);
+    Ok(Added { discarded: exports.discarded, exports: exports.into_order(), lines: all.lines, anew: all.anew, whole: all.whole })
 }
 
 /// [`read_and_shorten`], reading `limit` bytes at a time, with `write` for the shorter record. When it fails, the long one is
@@ -941,7 +987,7 @@ mod tests {
         let (one, other): (&dyn Fn(&str, &str) -> bool, &dyn Fn(&str, &str) -> bool) = (&|_, _| true, &|_, _| false);
         let taken = |image: &str, exists: bool, same_file, photo| {
             let files = [image.to_owned(), "SHOT.xmp".to_owned()];
-            known.target(&files, Disk { publish_new: None, exists: &|_| exists, same_file }, PhotoId(photo)).is_err()
+            known.target(&files, Disk { publish_new: None, exists: &|_| exists, same_file }, PhotoId(photo), true).is_err()
         };
         assert!(taken("SHOT.png", false, one, 2), "the sidecar's name");
         assert!(taken("SHOT.jpg", true, one, 2), "the image's name");
@@ -965,7 +1011,7 @@ mod tests {
         let export = |photo, image| Written::new(PhotoId(photo), made_from, &[(image, b"x".as_slice()), ("shot.xmp", b"y")]).unwrap();
         let disk = Disk { publish_new: None, exists: &|_| true, same_file: &|_, _| false };
         let known = KnownExports::default();
-        let taken = |image: &str, photo| known.target(&[image.to_owned(), "shot.xmp".to_owned()], disk, PhotoId(photo)).is_err();
+        let taken = |image: &str, photo| known.target(&[image.to_owned(), "shot.xmp".to_owned()], disk, PhotoId(photo), true).is_err();
         known.save(export(1, "shot.jpg"));
         assert!(!taken("shot.jpg", 1));
         known.save(export(2, "shot.png"));
@@ -976,10 +1022,40 @@ mod tests {
     }
 
     #[test]
+    fn a_sidecar_owner_survives_replay_and_compaction_after_its_image_is_overwritten() {
+        let dir = crate::tests::TestDir::new("export-record-sidecar");
+        let journal = journal(&dir).unwrap();
+        let made_from = MadeFrom { hash: Hash128(1), proxy: false };
+        let first = Written::new(PhotoId(1), made_from, &[("shot.jpg", b"a"), ("shot.xmp", b"first")]).unwrap();
+        let second = Written::new(PhotoId(2), made_from, &[("shot.png", b"b"), ("shot.xmp", b"second")]).unwrap();
+        // These are legacy rows, where the image-only overwrite did not mention the surviving sidecar.
+        append(&journal, &[first, second]).unwrap();
+        append(&journal, &vec![written("shot.png", 2); 1100]).unwrap();
+        let disk = Disk::with_exists(&|_| true);
+        let check = |rows: Vec<Written>| {
+            let mut exports = Exports::default();
+            rows.into_iter().for_each(|row| exports.add(row));
+            assert_eq!(exports.get("shot.png", disk), Some(&written("shot.png", 2)));
+            let (_, owner) = exports.latest("shot.xmp", disk).unwrap();
+            assert_eq!(owner.photo, PhotoId(2));
+            assert_eq!(owner.expected("shot.xmp", disk).unwrap().1, hex(hash_bytes(b"second")));
+        };
+        check(read(&journal, &mut ReadTo::default()).unwrap().exports);
+        let write = |_: &Path, lines: &[u8]| journal.replace(lines, &|| {});
+        let compacted = read_and_shorten_with(4096, &journal, &mut ReadTo::default(), &write).unwrap();
+        assert_eq!(compacted.lines, 4);
+        check(compacted.exports);
+        check(read(&journal, &mut ReadTo::default()).unwrap().exports);
+    }
+
+    #[test]
     fn the_oldest_exports_are_forgotten_first() {
         let mut exports = Exports::default();
         ["a.jpg", "b.jpg", "c.jpg", "a.jpg"].into_iter().for_each(|path| exports.add(written(path, 1)));
+        exports.shorten(3);
+        assert!(!exports.discarded);
         exports.shorten(2);
+        assert!(exports.discarded);
         assert_eq!(exports.in_order().collect::<Vec<_>>(), [&written("c.jpg", 1), &written("a.jpg", 1)]);
         assert_eq!(exports.files.len(), 2);
     }

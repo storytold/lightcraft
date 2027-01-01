@@ -340,13 +340,15 @@ exports are then remembered only while it is open: move that file away to have t
   A session without a library on disk remembers its exports only until it ends.
 
 Update also checks the image's recorded XMP sidecar when the new format writes only the image and the sidecar still
-belongs to that photo. A file this library exported from another photo counts as taken, so the name gets a number as
-with `unique` when the new export would write that file. Alternate spellings refer to the same export when the
-filesystem identifies them as the same file.
+belongs to that photo, including when recreating a missing image. An image-only overwrite leaves ownership of the
+XMP with the photo whose export last wrote it. A file this library exported from another photo counts as taken, so
+the name gets a number as with `unique` when the new export would write that file. Alternate spellings refer to the
+same export when the filesystem identifies them as the same file.
 The result of every export has `counts: {written, upToDate, skipped, failed}`; `skipped` doesn't include the files
 that are up to date.
 
-An Original export keeps the image and XMP sidecar together. A collision on either name,
+An Original export keeps the image and XMP sidecar together. If Update skips an identical output and finds it
+missing at publication, the export is incomplete. A collision on either name,
 including a dangling symlink, applies to both. With an explicit `path`, an absent sidecar reserved
 for a catalogued original also counts as a collision. Folder exports refuse to create that sidecar.
 Overwrite cannot write a protected file. Every policy rejects an explicit `path` naming a folder,
@@ -589,8 +591,8 @@ exposure offset that a DNG doesn't get (see [the default base curve](default-ton
 
 Headless direct `export`, `command_run` with `app.export`, and `cmd_app_export`
 (listed with `--command-tools`) calls report photo-count progress when `params._meta.progressToken` is a string or number.
-Notifications are strictly increasing, at most ten per second plus the final total. No token
-means no notifications. `ping` is answered during Update’s destination preflight and at photo boundaries. Other
+Notifications are strictly increasing, at most ten per second plus the final total. The final message counts photos
+processed, including photos skipped by Update. No token means no notifications. `ping` is answered during Update’s destination preflight and at photo boundaries. Other
 requests wait in order until the export ends. EOF lets a pending export finish and preserves queued requests.
 
 `notifications/cancelled` with `params.requestId` stops the matching export during Update’s destination preflight or

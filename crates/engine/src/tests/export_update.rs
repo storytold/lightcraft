@@ -279,6 +279,33 @@ fn update_knows_the_sidecar_that_a_later_export_left_there() {
 }
 
 #[test]
+fn update_checks_a_recorded_sidecar_when_recreating_its_image() {
+    let dir = TestDir::new("export-update-missing-image");
+    let (mut s, ids, _) = one_photo(&dir);
+    let out = dir.join("out");
+    let image = out.join("shot.jpg");
+    let sidecar = out.join("shot.xmp");
+    let original = json!({"format": "original"});
+    export(&mut s, &ids, &out, original.clone());
+    let xmp = std::fs::read(&sidecar).unwrap();
+    std::fs::remove_file(&image).unwrap();
+    std::fs::write(&sidecar, b"external edit").unwrap();
+    assert_eq!(reasons(&export(&mut s, &ids, &out, json!({})).0), [Some("changed")]);
+    assert!(!image.exists());
+    assert_eq!(std::fs::read(&sidecar).unwrap(), b"external edit");
+
+    std::fs::write(&sidecar, &xmp).unwrap();
+    let (files, _) = export(&mut s, &ids, &out, json!({}));
+    assert_eq!(files[0]["path"].as_str().map(Path::new), Some(image.as_path()));
+    assert_eq!(std::fs::read(&sidecar).unwrap(), xmp);
+    expose(&mut s, ids[0], 0.5);
+    let (files, _) = export(&mut s, &ids, &out, original.clone());
+    assert_eq!(files[0]["path"].as_str().map(Path::new), Some(image.as_path()));
+    assert_ne!(std::fs::read(&sidecar).unwrap(), xmp);
+    assert_eq!(reasons(&export(&mut s, &ids, &out, original).0), [Some("upToDate")]);
+}
+
+#[test]
 fn update_uses_the_latest_owner_of_a_recorded_sidecar() {
     let dir = TestDir::new("export-update-shared-xmp");
     let (mut s, ids, _) = one_photo(&dir);
@@ -317,6 +344,13 @@ fn update_uses_the_latest_owner_of_a_recorded_sidecar() {
         assert_eq!(reasons(&export(&mut s, &ids, &out, json!({})).0), [Some("upToDate")]);
         assert_eq!(std::fs::read(&sidecar).unwrap(), other_xmp);
         assert_eq!(std::fs::read(&other_image).unwrap(), other_bytes);
+
+        let (files, _) = export(&mut s, &ids, &out, json!({"format": "png", "conflict": "overwrite"}));
+        assert_eq!(files[0]["path"].as_str().map(Path::new), Some(other_image.as_path()));
+        let (files, _) = export(&mut s, &ids, &out, json!({"format": "original"}));
+        assert_eq!(files[0]["path"].as_str().map(Path::new), Some(out.join("shot-2.jpg").as_path()), "{files:?}");
+        assert!(out.join("shot-2.xmp").is_file());
+        assert_eq!(std::fs::read(&sidecar).unwrap(), other_xmp);
     }
 }
 
