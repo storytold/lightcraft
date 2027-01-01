@@ -811,6 +811,7 @@ impl LightcraftApp {
                 panels::notices::hide_background_pointer(&ctx);
             }
             crate::library_open::show(self, &ctx);
+            pick::say_refused(self, &ctx, "");
             panels::toast(self, &ctx);
             drop_overlay::show(self, &ctx);
             if notice_blocks {
@@ -859,6 +860,7 @@ impl LightcraftApp {
             panels::keyword_list::drag_feedback(self, &ctx);
         }
         crate::library_open::show(self, &ctx);
+        pick::say_refused(self, &ctx, "");
         panels::toast(self, &ctx);
         drop_overlay::show(self, &ctx);
         // AppKit moves the window on a drag anywhere in the title-bar band unless the window isn't

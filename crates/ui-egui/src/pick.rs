@@ -202,7 +202,7 @@ pub fn with_answer(params: &Value, key: &str, kind: PickKind, paths: &[String]) 
 }
 
 /// Tell the user why what was just chosen for `command` in a synchronous picker can't be used, if that is why it gave
-/// nothing ([`Services::pick_refused`]).
+/// nothing ([`Services::pick_refused`]). Each frame does so for the buttons that don't themselves.
 pub fn say_refused(app: &mut LightcraftApp, ctx: &egui::Context, command: &str) {
     if let Some(why) = app.services.pick_refused.as_ref().and_then(|refused| refused.try_iter().last()) {
         app.toast_error(ctx, why.message(command));
@@ -210,11 +210,8 @@ pub fn say_refused(app: &mut LightcraftApp, ctx: &egui::Context, command: &str) 
 }
 
 /// Each frame: run the commands whose dialogs have closed with something chosen; forget the
-/// cancelled ones and those whose dialog went away without an answer. Say why a choice made for a
-/// button can't be used.
+/// cancelled ones and those whose dialog went away without an answer.
 pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
-    // (for the buttons that don't ask themselves)
-    say_refused(app, ctx, "");
     if app.pending_picks.is_empty() {
         return;
     }
@@ -582,9 +579,14 @@ mod tests {
         let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo().with_fs(), Default::default());
         let (refused, pick_refused) = channel();
         app.services.pick_refused = Some(pick_refused);
+        let refuse = refused.clone();
         app.services.pick_folder = Some(Box::new(move || {
-            refused.send(Unusable::NoPath).unwrap();
+            refuse.send(Unusable::NoPath).unwrap();
             None
+        }));
+        app.services.pick_display_profile = Some(Box::new(move || {
+            refused.send(Unusable::NoPath).unwrap();
+            Vec::new()
         }));
         app.ui.left_panel = true;
         let mut h = Headless::new(app, [1400.0, 1400.0], 1.0);
@@ -611,6 +613,13 @@ mod tests {
         assert!(!said(&mut h, "Copy to").contains("Import from Device"));
         h.settle(SETTLE);
         assert!(!h.painted_text().iter().any(|t| t.starts_with("What you chose")), "said once");
+        // the full-screen preview, which draws its frames by itself, shows dialogs too
+        h.app.ui.dialog = None;
+        h.app.ui.fullscreen = true;
+        h.app.run("app.settings", json!({"tab": "display"})).unwrap();
+        h.settle(SETTLE);
+        click(&mut h, "button:settingsDisplayProfile");
+        assert!(h.app.ui.fullscreen && !said(&mut h, "Choose Profile…").contains("Import from Device"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
