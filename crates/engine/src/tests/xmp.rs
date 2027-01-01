@@ -935,7 +935,7 @@ fn write_turned_jpeg(path: &Path, packet: Option<&str>) {
 }
 
 /// [`write_turned_jpeg`]'s photo turned by Exif orientation `orientation` instead.
-fn write_oriented_jpeg(path: &Path, orientation: lightcraft_meta::Orientation, packet: Option<&str>) {
+pub(crate) fn write_oriented_jpeg(path: &Path, orientation: lightcraft_meta::Orientation, packet: Option<&str>) {
     let img = lightcraft_raster::Rgba8::from_fn(32, 24, |x, y| [(x * 7) as u8, (y * 9) as u8, 90, 255]);
     let exif = lightcraft_meta::write_exif(&lightcraft_meta::Metadata { orientation: Some(orientation), ..Default::default() });
     let meta = lightcraft_codecs::EncodeMeta { exif: Some(&exif), xmp: packet, ..Default::default() };
@@ -1455,10 +1455,20 @@ pub(crate) fn synthetic_dng_with(xmp: Option<&str>, metadata: lightcraft_meta::M
     synthetic_dng_of(w, h, "RGGB", data, xmp, metadata)
 }
 
-/// A synthetic Bayer DNG for denoise and cache tests.
+/// A synthetic DNG for denoise and cache tests: a Bayer layout by name, `"X-Trans"`, or the 36 letters of a 6 × 6 layout.
 pub(crate) fn synthetic_dng_of(w: usize, h: usize, cfa: &str, data: Vec<u16>, xmp: Option<&str>, metadata: lightcraft_meta::Metadata) -> Vec<u8> {
     use lightcraft_raw::*;
-    let cfa = Cfa::bayer(cfa).unwrap();
+    let cfa = match cfa {
+        "X-Trans" => Cfa::xtrans(),
+        c if c.len() == 36 => Cfa {
+            width: 6,
+            height: 6,
+            pattern: c.bytes().map(|b| b"RGB".iter().position(|&v| v == b).unwrap() as u8).collect(),
+            origin_x: 0,
+            origin_y: 0,
+        },
+        c => Cfa::bayer(c).unwrap(),
+    };
     let raw = RawImage {
         format: RawFormat::Dng,
         width: w,
@@ -3608,7 +3618,7 @@ fn dngs_of_raws_without_colour_matrices_carry_the_colour_they_open_with() {
             crate::export::Disk::with_exists(&|_| false),
         )
         .unwrap();
-        let (converted, _, _) = crate::cmd::convert::write_dng_with(None, &path.to_string_lossy(), None).unwrap();
+        let (converted, _, _) = crate::cmd::convert::write_dng_with(None, &path.to_string_lossy(), None, false).unwrap();
         for (how, dng) in [("export", exported), ("convert", std::fs::read(&converted).unwrap())] {
             let back = lightcraft_raw::decode(&dng).unwrap();
             assert!(back.color.color_matrix[0].is_some() && back.color.illuminant[0] != 0, "{model} {how}: {:?}", back.color);

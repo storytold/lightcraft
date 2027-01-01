@@ -12,8 +12,8 @@ saved in a preset and undone, and previews and exports convert with the same num
    measured, each measured on its own scan. A frame that is already converted, shown and measured is left as it
    is, with the measurement it has. The app says how many frames could not be measured (they convert from the
    preset's levels). Switching it on measures the scan once: the film base (the unexposed film,
-   orange on colour negative film), each channel's black and white point, and a balance that makes the
-   scene average grey (unless **Measure** in Advanced is set to Scene Color). The measurement looks inside the crop, 8 % in from each edge (or the `border` last stated for the photo), so the film holder
+   orange on colour negative film) and each channel's black and white point, which come out neutral. With
+   **Measure** in Advanced set to Neutral, also a balance that makes the scene average grey. The measurement looks inside the crop, 8 % in from each edge (or the `border` last stated for the photo), so the film holder
    and the sprocket holes stay out of it.
 2. **Simple** shows the film preset (Standard, Portra 160 / 400, Ektar 100, Gold 200, ColorPlus 200,
    UltraMax 400, Superia 400, C200, Pro 400H, CineStill 800, Monochrome) and six sliders: Exposure,
@@ -23,22 +23,30 @@ saved in a preset and undone, and previews and exports convert with the same num
      picked colour is the film base (black) over the measured one; the measured white point still
      applies. **Clear** goes back to the measurement.
    - **Gray Point**: the same selector for something in the scene that should come out grey.
-   - **Measure**: how the scan is measured, which sets how the measurement balances colour. **Neutral**
-     (the default) brings the three channels' medians together, so the scene averages grey. A scene
-     dominated by one colour (a field of green, a sunset) then comes out too neutral: **Scene Color**
-     keeps the scene's own colour and makes only the black and white points neutral. Changing it
-     measures the scan again. The choice is made in Advanced, but the measurement belongs to the scan
+   - **Measure**: how the scan is measured, which sets how the measurement balances colour. **Scene Color**
+     (the default) makes the black and white points neutral and keeps the scene's own colour. **Neutral**
+     also brings the three channels' medians together, so the scene averages grey: it can help a scan with a
+     cast the white point does not remove, and it over-corrects a scene dominated by one colour (a field of
+     green, a sunset, a night scene). Changing it measures the scan again. Photos converted before Scene Color
+     became the default keep Neutral and their measurement, also when they are measured again. A preset without
+     a measurement leaves the choice to the photo: when the scan of one that was never converted is measured, that is
+     Scene Color. Applying the preset does not take that first measurement. The choice is made in Advanced, but the measurement belongs to the scan
      (like the crop and border it is measured inside), so it applies in Simple too. While a Gray Point
      is active in Advanced, the measured balance does not affect the conversion (the gray point states
      what is neutral), whichever Measure is chosen; clearing the Gray Point brings it back.
    - **Border** (0 … 45 %, next to Measure): how much of each edge the measurement leaves out. Releasing
      the slider measures the scan again with it, as one undo step, and the photo keeps it for its later
      measurements (the same as `border` of `develop.negative`).
-   - **Tone** (Lab, Linear and Cinematic profiles) and **Color** (Neutral, Lab Warm, Lab Cool, Print,
+   - **Tone** (Film, Lab, Linear and Cinematic profiles; Film is the film's own contrast raised by 15 % around middle
+     gray, and is Standard's own profile from process V53, where it was Lab Standard) and **Color** (Neutral, Lab Warm, Lab Cool, Print,
      Clean); "From Preset" uses the film preset's own. **White Balance** (As Shot, Warm, Cool, Tungsten
      Film) starts at As Shot: presets carry their warmth in Temp and Tint instead.
    - Highlights, Shadows, Whites, Blacks, Fade, Glow and **Dynamic Range** (stops of scene brightness
-     between black and white; fewer render mid-tones brighter, as lab scans do).
+     between black and white; fewer render mid-tones brighter, as lab scans do). It is automatic until you
+     move it: the slider shows the number worked out from the measurement, half way between 5 stops and the
+     range the film recorded (the green channel's density range over the preset's film contrast), from 3.5
+     to 7. When the scan spans more density than film has (over 2.0, a hundred to one in light), the holder or a mask
+     was measured with the picture, and it is 3: crop to the frame and measure again. Resetting the slider makes it automatic again. Up to process V52 it is 3 until you move it.
    - **Color Separation**: the colour separation before the tone curve (the film model's pre-saturation, 1 … 5,
      3 for Standard). The slider is added to the film preset's own, as the Simple sliders are, so 0 keeps
      the preset: one step is 0.04 of the model's scale, so the range reaches 2 either way (4 in total). The model
@@ -139,12 +147,16 @@ profile the decoder can't use is read as sRGB as well. A floating-point file wit
 | `negative.brightness`, `.contrast`, `.temp`, `.tint`, `.saturation` | −50 … 50 | 0 | Simple |
 | `negative.highlights`, `.shadows`, `.whites`, `.blacks` | −50 … 50 | 0 | Advanced |
 | `negative.fade`, `.glow` | −100 … 100 | 0 | Advanced |
-| `negative.range` (Dynamic Range) | 1 … 10 stops | 3 | Advanced |
+| `negative.range` (Dynamic Range) | 1 … 10 stops | automatic (3 up to process V52) | Advanced |
 | `negative.separation` (Color Separation) | −50 … 50 | 0 | Advanced |
 | `negative.highlightHue`, `.shadowHue`, `.midHue` | 0 … 360° | 0 | Advanced |
 | `negative.highlightAmount`, `.shadowAmount`, `.midAmount` | 0 … 100 | 0 | Advanced |
 | `negative.highlightReach`, `.shadowReach` | 0 … 100 | 30 | Advanced |
 | `negative.highlightRolloff`, `.shadowRolloff` | 0 … 100 | 0 | Advanced |
+
+`develop.controls` and the result of `develop.negative` (`dynamicRange`) give the automatic Dynamic Range while none
+is set, and `develop.adjust` moves on from it. In stored settings and in `develop.merge`, a `range` of exactly 3 means
+automatic; `develop.set` stores a 3 that is set as 3.000001. `develop.resetControl` makes it automatic.
 
 The Border has no `negative.*` control: it is the `border` of `develop.negative`. The Advanced sliders and choices apply only while the panel is in Advanced (the measurement, and so Measure's result, applies in both). Values from a file, a preset
 or a client are kept in these ranges.
@@ -157,6 +169,12 @@ removes the orange mask), levelled between its black and white points in density
 coloured and toned. A preset carries what belongs to the film (the contrast of each layer, its typical
 mask colour, a tone profile, a colour model, warmth and toning); the measurement carries what belongs
 to the scan. Without a measurement the preset's typical mask colour stands in for the film base. A scan with no tonal range to measure (a blank frame of film base) is converted this way, so its film base can still be picked.
+
+Tones the conversion puts above white are kept, up to 4 stops, from process V53 on. Lower **Exposure** or **Highlights** in
+Edit to bring them back. The render of the photo rolls them off into white, from 88 % of white in linear light; an HDR edit
+shows them brighter than SDR white instead. **Whites** in Edit acts after that roll-off. Up to V52 the conversion cuts them,
+and only its own Exposure brings them back. **Update to Current Process** moves an older photo to the new conversion, which
+changes its look.
 
 In the pipeline it is the first step of the scene-linear stage ([`crates/pipeline/src/negative.rs`](../crates/pipeline/src/negative.rs)),
 before the camera's local tone mapping and white balance, so the measurement, the selectors and the
@@ -173,8 +191,38 @@ Lens and perspective corrections are not.
 Crop to Frame is `lightcraft_film::find_frame` ([`crates/film/src/frame.rs`](../crates/film/src/frame.rs)), a pure
 function of the scan's pixels (film is a layer 1 crate) with two detectors, chosen by `method`:
 
-- **Film holder** ([`crates/film/src/strip.rs`](../crates/film/src/strip.rs)) reads the film's geometry, for camera
-  scans that show the holder and the film border. It reduces the scan to about 480 cells on the long side and tries
+- **Film holder** reads what surrounds the picture, for camera scans that show the holder or the film border. It has
+  two readers.
+  The border reader ([`crates/film/src/border.rs`](../crates/film/src/border.rs)) comes first. A holder often hides
+  the film's edges, so it does not use the film's width. It reduces the scan to 960 cells on the long side, takes the
+  largest lit area as the film window, and turns the scan by the slope of the window's sides. The film base is the
+  brightest flat band just inside them (bare light beside the film, along one side only, is passed over). Each side then gets several candidates for the picture's edge: straight
+  density steps, the place where the film leaves the base, the window's own edge, and a place just inside a row of
+  sprocket holes. The four edges are chosen together: a candidate loses when the film just outside it is not bare, or
+  when bare film is left just inside it, and the shapes of the film formats are preferred. If the chosen edge is the
+  window's own edge with mostly bare film just inside, the border reader leaves the scan to the strip reader. When the
+  holder gives no turn, the border reader tries to measure it from the holes.
+  A slide, whose border is as dark as the holder, is turned by its rows of holes and placed between them (a dense colour
+  negative exposed over its holes is as dark there, but still has the colour of its orange mask, and is read as a
+  negative, as is one whose picked film base is far brighter than the film there): its length is what the picture shows
+  when that is a frame's (36, 18 or 65 mm, with sharp ends required to infer 18 mm), dark parts of the scene included, and
+  the frame nearest the middle when dark film parts several. With `auto` or `half`, a complete half frame with sharp ends
+  is preferred over a clipped neighbour across a narrow frame gap. When the picture fades out short of a frame, the
+  stated or 36 mm length runs from the one sharp end, else sits about the middle of the holes. The placed slide must
+  contain some picture inside its rim. Bare light both beside and inside the picture band marks the end of the film.
+  Film exposed over its holes along nearly its whole length is cropped to the film window, with no `format` unless one
+  is stated. Where rows of holes show, their pitch gives millimetres. The border reader checks the length along the
+  holes against a stated format and infers a format only when both the length and shape fit. The border reader leaves
+  the scan to the strip reader when two frames of a negative show with a gap between them, when the frame is blank
+  (nothing but slivers of its neighbours) or does not have the shape of the format asked for, or when the evidence is
+  weak. An accepted strip reading also takes precedence when the border reader sees holes but cannot establish the turn,
+  or when the strip reader alone sees 35 mm holes. When the hole pitch puts the border's picture length outside the 35 mm
+  formats, an accepted 35 mm strip reading takes precedence. If the strip cannot confirm another crop, the holder method
+  can keep the border crop and omit `format`. Crops with no confirmed format are usual for 120 film. Fitting sprocket holes
+  rule out a stated 120 format, even if only the strip reader sees them. If the border reader sees no holes and the strip
+  reader places a blank centre frame, the holder method declines it.
+  The confidence starts at 0.55. It rates how clear the edges are and is no guarantee: some wrong crops score over 0.9.
+  The strip reader ([`crates/film/src/strip.rs`](../crates/film/src/strip.rs)) reads the film's geometry. It reduces the scan to about 480 cells on the long side and tries
   the strip along the rows and along the columns. (1) The strip's long edges are the sharpest steps between holder and
   film across the strip, searched over ±10°. (2) Sprocket holes are rows of bright blobs along the strip at one
   pitch; the pitch of 4.75 mm gives the scale and marks 35 mm film. With two strip edges the film width gives the
@@ -212,7 +260,7 @@ are their makers' trademarks and only say which stock a recipe takes after.
 | `photo.convertNegative` | Photo ▸ Convert Negative: switches the conversion on for every selected photo that is not converted (measuring each on its own scan if it has no measurement) and opens the panel. No photo selected: an error. A scan with no tonal range to measure (a flat frame) is converted without a measurement, with the reason in `notMeasured` on the first failed attempt only (the app shows it as a toast: the reason for one photo, a count for several; see the paragraph below the `develop.negative` parameter table). A photo that can't be read, or a crop with no scan pixels, is still an error. |
 | `develop.negative` | Switches the conversion on or off and sets its choices; see the parameters below. With `photos: [ids]` (default: the active photo) it converts each listed photo with the same parameters in one undo step, measuring the photos that have no measurement, each on its own scan, while `measure: true` measures each again (an error while a slider drag is in progress on one of the photos: end or cancel the drag first), and returns `{photos: [{id, …the conversion}], notMeasured?: [{id, reason}]}` (the app, with several photos, reads them in the background and answers `{pending: true}` unless `wait: true`): a frame that has no measurement and no tonal range to measure converts without one and is listed, while a stated `measure: true`, `border` or `balance` change that fails for any frame is an error and stores no edit. A list of one photo converts only that photo (no Auto Sync to the other selected photos) and returns the shape below; with `photos` omitted the active photo converts, with Auto Sync. Returns the conversion, with `presetName`, `balance` and, when it measured, the `border` used (%). Switching on a photo with no measurement whose scan has no tonal range to measure (a flat frame) still converts, with no measurement, and `notMeasured` holds the reason on the first failed attempt only (see the paragraph below the `develop.negative` parameter table; a photo that can't be read, or a crop with no scan pixels, is still an error); a stated `measure: true`, `border` or `balance` change is an error instead. |
 | `develop.negativePick` | `{x, y, target?}`: the film base (`target: "base"`, the default) or the gray point (`"gray"`) from the scan at a normalized point (outside 0 … 1: the nearest edge). Switches the conversion on and to Advanced, and measures it first if it has no measurement. If the scan has no tonal range to measure, the pick is kept with no measurement and `notMeasured` holds the reason on the first failed attempt only (see the paragraph below the `develop.negative` parameter table). A photo that can't be read, or a crop with no scan pixels, is still an error. |
-| `crop.toFilmFrame` | Crop to Frame: `{margin?, method?, format?}`. `margin` is 0 … 10 % of the shorter side (default 1). `method` is `auto` (default: the holder method, then the picture method when the holder method finds no film structure), `holder` (the film's geometry only, declines when unsure) or `picture` (the picture's content only). `format` is `auto` (default), `35mm`, `half`, `pano`, `6x4.5`, `6x6`, `6x7`, `6x8` or `6x9` and applies to the holder detector. Finds the exposed frame of the scan and sets the crop and its angle; measures again when the conversion is on, in the same step. It changes the active photo only, also with Auto Sync on (the frame belongs to one scan). Returns `rect` (normalized in the straightened frame), `angle` (degrees), `measured`, `method` (`holder` or `picture`: the detector that found the frame), and `format` and `confidence` (0 … 1) when the holder detector found it (the keys are left out otherwise). A picked film base that finds no frame is dropped for the base the scan shows, and `note` says so. A crop that can't be measured keeps the frame found and drops the old measurement (the preset's levels apply), with `notMeasured` giving the reason. The panel shows both in its toast. No clear frame: an error that names the method tried, nothing changes. An unknown `method` or `format` is an error. |
+| `crop.toFilmFrame` | Crop to Frame: `{margin?, method?, format?}`. `margin` is 0 … 10 % of the shorter side (default 1). `method` is `auto` (default: the holder method, then the picture method when the holder method finds no film structure), `holder` (the border around the picture, then the film's geometry; declines when unsure) or `picture` (the picture's content only). `format` is `auto` (default), `35mm`, `half`, `pano`, `6x4.5`, `6x6`, `6x7`, `6x8` or `6x9` and applies to the holder detector. Finds the exposed frame of the scan and sets the crop and its angle; measures again when the conversion is on, in the same step. It changes the active photo only, also with Auto Sync on (the frame belongs to one scan). Returns `rect` (normalized in the straightened frame), `angle` (degrees), `measured`, `method` (`holder` or `picture`: the detector that found the frame), and `confidence` (0 … 1) when the holder detector found it, with `format` when the film shows it (the keys are left out otherwise). A picked film base that finds no frame is dropped for the base the scan shows, and `note` says so. A crop that can't be measured keeps the frame found and drops the old measurement (the preset's levels apply), with `notMeasured` giving the reason. The panel shows both in its toast. No clear frame: an error that names the method tried, nothing changes. An unknown `method` or `format` is an error. |
 | `develop.negativeRoll` | `{photos?, ids?, id?, balance?}`: Measure Selection as a Roll. Measures the frames `photos` names (or `ids`, or one `id`; default: the selection) together and stores that one measurement, with the balance choice (`neutral` or `scene`; default the active photo's when it is one of the frames, else the first frame's), on every frame that has pixels to contribute, in one undo step (an error while a slider drag is in progress on one of them: end or cancel the drag first). Returns `{measured: [ids], skipped: [{id, reason}], measurement, balance}` (the app reads the frames in the background and answers `{pending: true}` unless `wait: true`). It fails when no frame can contribute or the pooled samples have no tonal range. It is a command of its own, not a mode of `develop.negative`, because it changes no setting but the measurement and its balance. |
 | `develop.copy`, `develop.paste`, `develop.sync` | `groups` may name `convertNegative` and `negativeMeasurement` (see above). A paste or sync that brings the conversion without the measurement to a photo with none measures that photo, and returns `notMeasured: [{id, reason}]` for the ones it could not. |
 | `develop.set` | The sliders above, by id. |
@@ -225,10 +273,10 @@ nothing changes):
 | `on` | bool | `true` | Switches the conversion on (`false`: off, still applying the other choices) |
 | `advanced` | bool | unchanged | The Advanced panel |
 | `preset` | string | unchanged | A film preset, any spelling (`portra400`, `Portra 400`, `PORTRA_400`) |
-| `tone` | string | unchanged | `lab_standard`, `lab_soft`, `lab_hard`, `lab_highlight_soft`, `lab_highlight_hard`, `lab_shadow_soft`, `lab_shadow_hard`, `linear`, `linear_deep`, `linear_flat`, `cinematic`, `cinematic_flat`, `cinematic_rich`; `""` = the preset's |
+| `tone` | string | unchanged | `film`, `lab_standard`, `lab_soft`, `lab_hard`, `lab_highlight_soft`, `lab_highlight_hard`, `lab_shadow_soft`, `lab_shadow_hard`, `linear`, `linear_deep`, `linear_flat`, `cinematic`, `cinematic_flat`, `cinematic_rich`; `""` = the preset's |
 | `look` | string | unchanged | `neutral`, `lab_warm`, `lab_cool`, `print`, `clean`; `""` = the preset's |
 | `wb` | string | unchanged | `as_is`, `warm`, `cool`, `tungsten_film`; `""` = As Shot |
-| `balance` | string | unchanged (`neutral`) | `neutral`: the measurement brings the channel medians together, a grey scene average. `scene`: the scene keeps its own colour. A change measures the scan again in the same edit (also while off); Measure Again and switching on use the stored choice. The result states it as `balance` |
+| `balance` | string | unchanged (`scene`) | `neutral`: the measurement brings the channel medians together, a grey scene average. `scene`: the scene keeps its own colour. A change measures the scan again in the same edit (also while off); Measure Again and switching on use the stored choice. The result states it as `balance` |
 | `measure` | bool | `false`, or `true` when `border` is stated | Measure the scan again (also while off). `false` together with `border` is an error |
 | `border` | number | the photo's (8 until one is stated) | % of each edge the measurement leaves out, 0 … 45. Stating it measures the scan again and the photo keeps it: a change of `balance`, `measure` and switching on later measure with it. The result's `border` is the one used |
 | `clearBase`, `clearGray` | bool | `false` | Forget the picked film base or gray point |

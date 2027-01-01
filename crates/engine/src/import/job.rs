@@ -1586,7 +1586,7 @@ impl ImportJob {
         // as long as they are still there, as they were: a file gone or changed since is probed again
         let cached = reusable_probes(&todo, &mut self.cache, cancel, |seen, info| {
             // (the web's files are not std::fs files: kept as probed)
-            cfg!(target_arch = "wasm32") || matches!(seen, Seen::At { is_file: true, len } if len == info.file_size)
+            cfg!(target_arch = "wasm32") || matches!(seen, Seen::At { is_file: true, len, .. } if len == info.file_size)
         });
         let missing: Vec<String> = todo.iter().zip(&cached).filter(|(_, c)| c.is_none()).map(|(f, _)| f.clone()).collect();
         // Reading the files is the slow part of adding them where they are: it is counted on its
@@ -1754,7 +1754,12 @@ impl ImportJob {
                     // (Before shows the import look, which a preset or sidecar can leave out of the settings; a raw that
                     // brings a deleted DNG back is converted anyway: that photo keeps its own settings)
                     let restores = info.content_hash.as_ref().is_some_and(|hash| out.regenerate.contains_key(hash));
-                    let dng = AsDng::of(asked, &info, || !restores && self.scan_reader.uses_infrared(&path, &info, sidecar.as_ref()));
+                    let dng = AsDng::of(
+                        asked,
+                        &info,
+                        || !restores && self.scan_reader.uses_infrared(&path, &info, sidecar.as_ref()),
+                        || !restores && self.scan_reader.uses_camera_offset(&path, &info, sidecar.as_ref()),
+                    );
                     plan.slots.push(Slot::Transfer);
                     // (transfers of one folder and name family can take each other's names, so they never run together)
                     plan.pending_families.insert(family);
@@ -2233,6 +2238,7 @@ impl Session {
             cache_generation: self.media.rendered.generation(),
             profiles: None,
             source_key: None,
+            last_read: 0,
             photo: id,
             level,
             source,
@@ -2255,6 +2261,7 @@ impl Session {
             curve_input: None,
             cache_only: None,
             source_edge: None,
+            shapes: Default::default(),
         };
         let embedded = match (&self.media.preview_loader, c.kind) {
             (Some(l), MediaKind::Raw) => Some((c.path.clone(), l.clone(), edge)),
@@ -2273,6 +2280,7 @@ impl Session {
             small: Some(Box::new(small)),
             cache_only: None,
             tone_reference: None,
+            shapes: Default::default(),
         })
     }
 

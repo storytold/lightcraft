@@ -39,6 +39,9 @@ mod focus_scan;
 mod frame_rate;
 mod fuji_recipe;
 pub mod headless;
+// The web host's fonts, also compiled natively so that they have tests.
+#[cfg(any(test, target_arch = "wasm32"))]
+mod host_fonts;
 pub mod i18n;
 pub mod icons;
 #[cfg(not(target_arch = "wasm32"))]
@@ -367,6 +370,8 @@ pub struct LightcraftApp {
     pub copied: Option<String>,
     /// Status of the last image sent to the host clipboard, without holding the pixels.
     pub(crate) clipboard_photo: Option<Value>,
+    /// The Export dialog's file size, worked out in the background.
+    pub(crate) export_size: dialogs::export::size_estimate::Sizing,
     /// Native file dialogs up for commands (`pick`): each command runs again when its closes.
     pub(crate) pending_picks: Vec<pick::Pending>,
     /// A library opened from a menu or the Open Library dialog, waiting for its message to show (#2718).
@@ -393,9 +398,9 @@ pub struct LightcraftApp {
     /// installed system fonts, or a fixed list in tests so they never depend on the machine.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) os_font_candidates: std::sync::Arc<dyn craft::ui::fonts::FontCandidates>,
-    /// Browser fetcher for served craft-fonts faces (`fonts/ui/`) on WASM.
+    /// Browser fetcher for served craft-fonts faces (`fonts/ui/`) and the fonts the host lists, on WASM.
     #[cfg(target_arch = "wasm32")]
-    font_fetcher: Option<std::sync::Arc<dyn craft::ui::fonts::FontFetcher>>,
+    font_fetcher: Option<std::sync::Arc<host_fonts::HostFonts>>,
     fonts_ready: bool,
     last_time: f64,
     /// Rect of the photo canvas and the displayed image (screen points) from the last frame.

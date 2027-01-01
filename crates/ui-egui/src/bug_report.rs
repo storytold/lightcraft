@@ -322,8 +322,11 @@ const GPU_STARTING: &str = "starting…";
 
 /// What the GPU row says once the device has been tried: the adapter, or why there is none. Never creates the device.
 fn gpu_text() -> String {
-    let gpu = (lightcraft_engine::gpu::ready() && lightcraft_engine::gpu::available()).then(lightcraft_engine::gpu::adapter_name).flatten();
-    gpu.unwrap_or_else(|| no_gpu(lightcraft_engine::gpu::unavailable_reason()))
+    let adapter = (lightcraft_engine::gpu::ready() && lightcraft_engine::gpu::in_use()).then(lightcraft_engine::gpu::adapter_name).flatten();
+    match lightcraft_engine::gpu::unavailable_reason() {
+        Some(why) => no_gpu(Some(why)),
+        None => adapter.unwrap_or_else(|| no_gpu(None)),
+    }
 }
 
 fn no_gpu(why: Option<String>) -> String {

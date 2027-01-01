@@ -261,15 +261,10 @@ fn photos(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog, bott
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
             if button(ui, "importNone", crate::i18n::tr("Uncheck All"), false).clicked() {
-                d.checked.iter_mut().for_each(|c| *c = false);
+                d.check_shown(false);
             }
             if button(ui, "importAll", crate::i18n::tr("Check All"), false).clicked() {
-                if d.checked.len() < n {
-                    d.checked.resize(n, false);
-                }
-                for i in 0..n {
-                    d.checked[i] = d.checked_by_default(i);
-                }
+                d.check_shown(true);
             }
             let counts = egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true);
             ui.allocate_ui_with_layout(vec2(ui.available_width(), 24.0), counts, |ui| {
@@ -292,6 +287,7 @@ fn photos(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog, bott
         let r = ui.label(egui::RichText::new(note).color(t.caution).small());
         register(ui, "label:importScanNote", r.rect);
     }
+    filter_row(app, ui, d);
     // with more than one file type: a toggle per type checks or unchecks all of its files
     let types = d.file_types();
     if types.len() > 1 {
@@ -323,15 +319,16 @@ fn photos(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog, bott
     let avail = ui.available_width();
     let cell = thumb_size(app.ui.import_thumb_size).min(avail.max(1.0)).min((grid_h - NAME_ROW).max(THUMB_SIZE_MIN));
     let cols = ((avail + 6.0) / (cell + 6.0)).floor().max(1.0) as usize;
-    let rows = n.div_ceil(cols);
+    let shown = d.shown();
+    let rows = shown.len().div_ceil(cols);
     let mut visible = std::collections::HashSet::new();
     let grid =
         egui::ScrollArea::vertical().id_salt("import-grid").max_height(grid_h).min_scrolled_height(0.0).auto_shrink([false, false]).show_viewport(
             ui,
             |ui, viewport| {
                 let (area, _) = ui.allocate_exact_size(vec2(avail, rows as f32 * (cell + NAME_ROW)), Sense::hover());
-                for i in 0..n {
-                    let (c, r) = (i % cols, i / cols);
+                for (at, &i) in shown.iter().enumerate() {
+                    let (c, r) = (at % cols, at / cols);
                     let local = Rect::from_min_size(pos2(c as f32 * (cell + 6.0), r as f32 * (cell + NAME_ROW)), vec2(cell, cell + 20.0));
                     if !local.intersects(viewport.expand(cell)) {
                         continue;
@@ -347,6 +344,72 @@ fn photos(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog, bott
         app.renderer.retain_imports(&visible);
     }
     register(ui, "import:grid", grid.inner_rect);
+}
+
+/// Which of the files found the grid shows (issue #7337): a menu for each thing that tells them apart, what the filter
+/// leaves, and how many checked files it hides.
+fn filter_row(app: &LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
+    use crate::i18n::{tr, tr_format};
+    let t = Tokens::get(ui.ctx());
+    let types = d.found_types();
+    // (a menu appears only when its choices tell some files apart: two labels, no label counting as one; some locked
+    // and some not)
+    let labelled = (1..d.candidates.len()).any(|i| d.marks(i).label != d.marks(0).label);
+    let locked = (0..d.candidates.len()).any(|i| d.marks(i).locked) && (0..d.candidates.len()).any(|i| !d.marks(i).locked);
+    if types.len() < 2 && !labelled && !locked && d.filter.is_empty() {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new(tr("Show:")).color(t.text_dim));
+        if types.len() > 1 || !d.filter.types.is_empty() {
+            let mut choices = vec![("", tr("All types"))];
+            choices.extend(types.iter().map(|(ty, _)| (ty.as_str(), ty.as_str())));
+            let now = d.filter.types.first().cloned().unwrap_or_default();
+            if let Some(ty) = controls::select(ui, "importFilterType", "Show file type", &now, &choices, false) {
+                d.filter.types = if ty.is_empty() { Vec::new() } else { vec![ty] };
+            }
+        }
+        if labelled || !d.filter.labels.is_empty() {
+            let names: Vec<(String, String)> = lightcraft_catalog::ColorLabel::ALL
+                .iter()
+                .map(|l| (format!("{l:?}").to_lowercase(), crate::i18n::color_label(&app.session.catalog, *l)))
+                .collect();
+            let mut choices = vec![("", tr("Any label")), ("none", tr("No label"))];
+            choices.extend(names.iter().map(|(key, name)| (key.as_str(), name.as_str())));
+            let now = match d.filter.labels.first() {
+                None => String::new(),
+                Some(None) => "none".to_owned(),
+                Some(Some(l)) => format!("{l:?}").to_lowercase(),
+            };
+            if let Some(label) = controls::select(ui, "importFilterLabel", "Show color label", &now, &choices, false) {
+                d.filter.labels = if label.is_empty() { Vec::new() } else { vec![lightcraft_catalog::ColorLabel::parse(&label)] };
+            }
+        }
+        if locked || d.filter.locked.is_some() {
+            let choices = [("", "Locked or not"), ("locked", "Locked"), ("unlocked", "Not locked")];
+            let now = d.filter.locked.map_or("", |locked| if locked { "locked" } else { "unlocked" });
+            if let Some(key) = controls::select(ui, "importFilterLocked", "Show locked files", now, &choices, true) {
+                d.filter.locked = (!key.is_empty()).then(|| key == "locked");
+            }
+        }
+        if d.filter.is_empty() {
+            return;
+        }
+        let (shown, found) = (d.shown().len(), d.candidates.len());
+        let r = ui.label(egui::RichText::new(tr_format!("{shown} of {found} shown", shown = shown, found = found)).color(t.text));
+        // (it changes away from the menu that was used)
+        crate::widgets::announce_live(&r);
+        register(ui, "label:importShown", r.rect);
+        let hidden = d.hidden_selected_count();
+        if hidden > 0 {
+            let r = ui.label(egui::RichText::new(tr_format!("{hidden} selected but hidden: still imported", hidden = hidden)).color(t.caution));
+            crate::widgets::announce_live(&r);
+            register(ui, "label:importHiddenSelected", r.rect);
+            if button(ui, "importUncheckHidden", tr("Uncheck Hidden"), false).clicked() {
+                d.uncheck_hidden();
+            }
+        }
+    });
 }
 
 /// Where the files go and what is done to them on the way.
@@ -802,6 +865,14 @@ fn candidate_cell(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDial
         Some(why) => format!("{why}\n{}", candidate_tip(&c)),
         None => candidate_tip(&c),
     };
+    let mut tip = tip;
+    let marks = d.marks(i);
+    if let Some(label) = marks.label {
+        tip = format!("{tip}\n{}", crate::i18n::color_label(&app.session.catalog, label));
+    }
+    if marks.locked {
+        tip = format!("{tip}\n{}", crate::i18n::tr("Locked (read-only)"));
+    }
     let on = d.checked.get(i).copied().unwrap_or(false) && ok;
     // The cell is host-painted; the framework senses it (click, tooltip, its accessible node), no Tab stop as before;
     // none in speculative layout.

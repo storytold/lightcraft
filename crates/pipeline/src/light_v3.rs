@@ -1,5 +1,6 @@
 //! Process V4's Contrast and Blacks on the camera-look path, backed by `craft_develop::light_v3`, and from process
-//! V31 the even global Blacks on every raw outside the ProRAW chain ([`even_blacks`], issue #1371).
+//! V31 the even global Blacks on every raw outside the ProRAW chain ([`even_blacks`], issue #1371), and from process
+//! V50 V4's Blacks below 0 on rendered (non-raw) sources, keeping hue ([`rendered_blacks`], issue #7268).
 
 use std::ops::Deref;
 
@@ -12,21 +13,29 @@ pub use craft_develop::light_v3::{FITS, Fit, LUT_N, Mode, Operator, PRO_Y, Unpac
 /// The active operators of a render, in order (Contrast, Blacks), and the conversions to
 /// and from the space they work in.
 #[derive(Clone, Debug)]
-pub struct LightOps(pub craft_develop::light_v3::LightOps);
+pub struct LightOps {
+    inner: craft_develop::light_v3::LightOps,
+    /// The operators map only the largest and smallest ProPhoto channel; the middle one keeps its place between
+    /// them ([`rendered_blacks`]).
+    pub hue_preserving: bool,
+}
 
 impl Deref for LightOps {
     type Target = craft_develop::light_v3::LightOps;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.inner
     }
 }
 
-/// Whether `s` renders `info` with the V4 operators or V31's even Blacks (except ProRAW from process V17,
-/// whose Contrast and Blacks run inside [`crate::proraw`]). [`LightOps::new`] builds operators exactly then.
+/// Whether `s` renders `info` with the V4 operators, V31's even Blacks or V50's rendered-source Blacks (except ProRAW
+/// from process V17, whose Contrast and Blacks run inside [`crate::proraw`]). [`LightOps::new`] builds operators
+/// exactly then.
 pub fn applies(s: &DevelopSettings, info: &SourceInfo) -> bool {
     crate::proraw::active(s, info).is_none()
-        && (even_blacks(s, info) || craft_develop::light_v3::applies(&crate::bridge::to_craft_settings(s), info.raw, camera_curve(s, info)))
+        && (even_blacks(s, info)
+            || rendered_blacks(s, info)
+            || craft_develop::light_v3::applies(&crate::bridge::to_craft_settings(s), info.raw, camera_curve(s, info)))
 }
 
 /// Whether global Blacks on `info` is V31's even operator ([`linear_blacks`]): a raw from process V31 with Blacks
@@ -36,7 +45,15 @@ pub(crate) fn even_blacks(s: &DevelopSettings, info: &SourceInfo) -> bool {
     info.raw && s.process.process() >= Process::V31 && s.light.blacks.is_finite() && s.light.blacks != 0.0 && crate::proraw::active(s, info).is_none()
 }
 
-/// Whether `info` renders on a camera curve: its own tone, or (process V18) the fitted default curve, even when no
+/// Whether global Blacks on `info` is V4's Blacks operator on a rendered source (issue #7268): not a raw, from process
+/// V50, with Blacks below 0. The tone map then leaves Blacks out ([`crate::finish::base_tone`]); Contrast stays in it.
+/// The operator keeps hue ([`LightOps::hue_preserving`]): per channel, the middle one of a dark saturated colour
+/// reaches black early, which turns orange into red.
+pub(crate) fn rendered_blacks(s: &DevelopSettings, info: &SourceInfo) -> bool {
+    !info.raw && s.process.process() >= Process::V50 && s.light.blacks.is_finite() && s.light.blacks < 0.0
+}
+
+/// Whether `info` renders on a camera curve: its own tone, or (process V22) the fitted default curve, even when no
 /// tone was fitted to its JPEG. [`applies`] and [`LightOps::new`] must agree on it.
 fn camera_curve(s: &DevelopSettings, info: &SourceInfo) -> bool {
     info.camera_tone.is_some() || crate::default_tone::for_source(s, info).is_some()
@@ -48,7 +65,8 @@ impl LightOps {
             return None;
         }
         let camera = camera_curve(s, info);
-        if even_blacks(s, info) {
+        let mut hue_preserving = false;
+        let ops = if even_blacks(s, info) {
             // On a camera or default curve Contrast is V4's calibrated operator; on the generic curve it is
             // already in the tone map.
             let mut ops = Vec::with_capacity(2);
@@ -56,10 +74,42 @@ impl LightOps {
                 ops.extend(Operator::new(FITS[0], s.light.contrast));
             }
             ops.push(linear_blacks(s.light.blacks)?);
-            let (to_pro, from_pro) = prophoto_matrices();
-            return Some(LightOps(craft_develop::light_v3::LightOps { ops, to_pro, from_pro }));
+            ops
+        } else if rendered_blacks(s, info) {
+            hue_preserving = true;
+            vec![Operator::new(FITS[1], s.light.blacks)?]
+        } else {
+            let inner = craft_develop::light_v3::LightOps::new(&crate::bridge::to_craft_settings(s), info.raw, camera);
+            return inner.map(|inner| LightOps { inner, hue_preserving });
+        };
+        let (to_pro, from_pro) = prophoto_matrices();
+        Some(LightOps { inner: craft_develop::light_v3::LightOps { ops, to_pro, from_pro }, hue_preserving })
+    }
+
+    /// The operators on a linear Rec.2020 pixel; `encode`: linear → sRGB-encoded on 0..1. When
+    /// [`Self::hue_preserving`], each acts on the largest and smallest ProPhoto channel and the middle one keeps
+    /// its place between them in linear light.
+    #[inline]
+    pub fn apply(&self, d: [f32; 3], encode: &impl Fn(f32) -> f32) -> [f32; 3] {
+        if !self.hue_preserving {
+            return self.inner.apply(d, encode);
         }
-        craft_develop::light_v3::LightOps::new(&crate::bridge::to_craft_settings(s), info.raw, camera).map(LightOps)
+        let mut p = crate::default_tone::mul3(&self.inner.to_pro, d);
+        for op in &self.inner.ops {
+            let (mut hi, mut lo) = (0, 0);
+            for k in 1..3 {
+                if p[k] > p[hi] {
+                    hi = k;
+                }
+                if p[k] < p[lo] {
+                    lo = k;
+                }
+            }
+            let (a, b) = (p[hi], p[lo]);
+            let (fa, fb) = (op.channel(a, encode), op.channel(b, encode));
+            p = std::array::from_fn(|k| if a > b { fb + (fa - fb) * (p[k] - b) / (a - b) } else { fa });
+        }
+        crate::default_tone::mul3(&self.inner.from_pro, p)
     }
 }
 
@@ -101,7 +151,11 @@ impl Deref for PreviewOps {
 
 impl PreviewOps {
     pub(crate) fn new(exact: &LightOps, encode: &impl Fn(f32) -> f32) -> Option<Self> {
-        craft_develop::light_v3::PreviewOps::new(&exact.0, encode).map(PreviewOps)
+        // Composed per-channel tables would lose the hue: those renders take [`LightOps::apply`] with the shared table.
+        if exact.hue_preserving {
+            return None;
+        }
+        craft_develop::light_v3::PreviewOps::new(&exact.inner, encode).map(PreviewOps)
     }
 }
 

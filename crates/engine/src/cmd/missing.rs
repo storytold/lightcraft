@@ -333,9 +333,11 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut confirmed = false;
     let mut never_read = false;
+    let mut panorama = None;
     if let Some(info) = probed {
         let photo_held = held.contains_key(&id);
         let info = facts_for(info, ph, photo_held);
+        panorama = info.panorama;
         confirmed = info.content_hash.is_some() && !convert::file_changed(ph, &info);
         let known_type = !info.format.is_empty();
         if known_type && let Some(Op::Relink { format, kind, .. }) = ops.first_mut() {
@@ -406,12 +408,24 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         }
         ops.extend(convert::forget_fuji_recipe_op(ph));
     }
-    // Only a verified match keeps the remembered lens miss for the original and its copies.
-    // Pending database replacements still need a read at the new path.
+    // The photo moved; its old file family did not. Only it can take
+    // the new probe's merge flag. Keep pending replacements on both sides.
     if !confirmed {
-        stale_misses.extend(convert::file_family(&s.catalog, id));
+        let moved = !matches!(&ph.source, Source::File { path } if *path == abs);
+        for member in convert::file_family(&s.catalog, id).into_iter().filter(|&member| member != id) {
+            if !stale_misses.contains(&member)
+                && let Some(sibling) = s.catalog.photo(member)
+                && let Some(checked) = super::lens_refresh::without_lens_miss(&sibling.lens_checked, moved)
+            {
+                ops.push(Op::SetLensChecked { id: member, checked });
+            }
+        }
     }
     ops.extend(convert::clear_lens_misses(&s.catalog, stale_misses));
+    let checked = super::lens_refresh::reloaded_check(&ph.lens_checked, panorama, !confirmed);
+    if checked != ph.lens_checked {
+        ops.push(Op::SetLensChecked { id, checked });
+    }
     let op = match <[Op; 1]>::try_from(ops) {
         Ok([op]) => op,
         Err(ops) => Op::Batch { ops },
@@ -431,6 +445,10 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     s.media.forget(id);
     let mut result = json!({"id": id.0, "path": abs});
     if !held.is_empty() {
+        // which photos stay preview-only, and why: the relinked one first, then its copies
+        let mut kept: Vec<_> = held.iter().collect();
+        kept.sort_by_key(|(photo, _)| (**photo != id, photo.0));
+        result["heldBack"] = kept.into_iter().map(|(photo, reason)| json!({"id": photo.0, "reason": reason})).collect();
         let mut warnings: Vec<_> = held.into_values().collect();
         warnings.sort();
         warnings.dedup();
@@ -1345,7 +1363,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Locate Photo",
             [],
             None,
-            "{id?, path} — point a photo at its file's new location; the file's kind and type, white balance and lens profile follow it, and camera and lens names too when it is another file, except a lens name that a chosen lens profile gave, and the camera or lens (and its make) when the file names the film camera or film lens noted on the photo, its original or a virtual copy already at that file; the same bytes at a new place only fill empty names. A photo whose file was never read also gets its empty exposure, position and capture time from the file. A preview-only raw that decodes now is promoted once its old Smart Preview without decoder facts, if any, is replaced by a verified sensor one; when that fails the photo is relinked but stays preview-only (recheck it later). A chosen Smart Previews folder that can't be read does not hold the promotion back: a preview there without decoder facts is not used afterwards. Undo restores the earlier facts and never moves files → {id, path, warnings?: [why]}",
+            "{id?, path} — point a photo at its file's new location; the file's kind and type, white balance and lens profile follow it, and camera and lens names too when it is another file, except a lens name that a chosen lens profile gave, and the camera or lens (and its make) when the file names the film camera or film lens noted on the photo, its original or a virtual copy already at that file; the same bytes at a new place only fill empty names. A photo whose file was never read also gets its empty exposure, position and capture time from the file. A preview-only raw that decodes now is promoted once its old Smart Preview without decoder facts, if any, is replaced by a verified sensor one; when that fails the photo is relinked but stays preview-only (recheck it later). A chosen Smart Previews folder that can't be read does not hold the promotion back: a preview there without decoder facts is not used afterwards. Undo restores the earlier facts and never moves files → {id, path, warnings?: [why], heldBack?: [{id, reason}]}",
             always,
             relink
         ),

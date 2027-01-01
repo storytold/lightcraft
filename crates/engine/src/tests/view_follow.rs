@@ -93,6 +93,18 @@ fn wide_steps_reuse_their_destinations_until_the_view_changes() {
     s.execute("library.next", &json!({})).unwrap();
     assert_eq!(s.active(), narrowed.get(1).copied());
     assert_eq!(s.visible_position_scans - scans, 2, "only one new scan after narrowing");
+
+    // a photo the view doesn't show isn't looked for again, until the view changes
+    s.narrow = Some(serde_json::from_value(json!({"rules": [{"field": "rating", "op": "is", "value": 8 - rating}]})).unwrap());
+    let scans = s.visible_position_scans;
+    for _ in 0..3 {
+        assert!(s.execute("library.state", &json!({})).unwrap()["activePosition"].is_null());
+    }
+    assert_eq!(s.visible_position_scans - scans, 1);
+    s.narrow = None;
+    let (_, ids) = s.visible_shared();
+    let at = ids.iter().position(|id| Some(*id) == s.active()).unwrap() + 1;
+    assert_eq!(s.execute("library.state", &json!({})).unwrap()["activePosition"], at, "its place in the whole view");
 }
 
 /// One edit at random: most touch a photo or a few (what it is rated, flagged, keyworded, developed; when it was

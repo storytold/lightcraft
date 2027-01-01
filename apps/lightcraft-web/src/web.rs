@@ -612,7 +612,12 @@ impl WebApp {
     /// Construct the web app from the boot options: install originals and open the library from
     /// browser storage (a read failure starts an empty session and a blocking `LibraryProblem`),
     /// load the stored UI state, start render workers and the optional benchmark.
-    fn new(cc: &eframe::CreationContext<'_>, boot: Boot, chinese_font: Vec<u8>) -> Result<Self, String> {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        boot: Boot,
+        chinese_font: Vec<u8>,
+        host_fonts: Vec<lightcraft_engine::ServedFace>,
+    ) -> Result<Self, String> {
         let Boot { opts, backend, files, index, lib_dir, bridge, load_error, newest_backup } = boot;
         let originals = Originals::default();
         let t = perf_now();
@@ -668,7 +673,9 @@ impl WebApp {
         // A failed read or a refused catalog must leave the stored library untouched.
         let frozen = Rc::new(Cell::new(problem.is_some()));
         let services = services(originals.clone(), backend.clone(), files.clone(), frozen.clone(), cc.egui_ctx.clone(), bridge.clone());
-        let mut app = LightcraftApp::new(session, services).with_chinese_font(chinese_font).with_font_fetcher(Arc::new(crate::fonts::BrowserFetcher));
+        let mut app = LightcraftApp::new(session, services)
+            .with_chinese_font(chinese_font)
+            .with_font_fetcher(Arc::new(crate::fonts::BrowserFetcher), host_fonts);
         app.try_install_framework(&cc.egui_ctx)?;
         let recovery_allowed = backend.is_some() && safety::tab_lock_held();
         let ui_prefs = ui_prefs::load(&files, problem.is_none(), recovery_allowed, js_sys::Date::now() as u64, newest_backup);
@@ -1081,6 +1088,8 @@ pub fn start(chinese_font: Vec<u8>) {
     if chinese_font.is_empty() {
         log::warn!("lightcraft: no Simplified Chinese font supplied; Chinese-only glyphs will show as boxes");
     }
+    // asked for now, so the answer is usually here by the time the library is open
+    let host_fonts = crate::fonts::request_host_manifest();
     let opts = Options::from_url();
     // `?host=parent`: a same-origin page framing LightCraft hands photos in, stores what would
     // be downloaded and hears about unsaved changes (see `host`). `data-host="page"` on the
@@ -1117,8 +1126,11 @@ pub fn start(chinese_font: Vec<u8>) {
             return;
         };
         let boot = boot(opts, bridge.clone()).await;
+        let host_fonts = crate::fonts::host_faces(host_fonts, !chinese_font.is_empty()).await;
         let runner = eframe::WebRunner::new();
-        let r = runner.start(canvas, eframe::WebOptions::default(), Box::new(move |cc| Ok(Box::new(WebApp::new(cc, boot, chinese_font)?)))).await;
+        let r = runner
+            .start(canvas, eframe::WebOptions::default(), Box::new(move |cc| Ok(Box::new(WebApp::new(cc, boot, chinese_font, host_fonts)?))))
+            .await;
         match r {
             Ok(()) => {
                 if let Some(el) = window().and_then(|w| w.document()).and_then(|d| d.get_element_by_id("lightcraft_loading")) {
