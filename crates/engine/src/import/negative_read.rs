@@ -19,7 +19,7 @@ use super::job::PreparedItem;
 use super::{Photo, PhotoId, Source};
 use crate::media::{FileLoader, ProbeInfo, SourceRef};
 use crate::sidecar::SidecarData;
-use lightcraft_develop::{DevelopSettings, NegativeMeasurement, Preset};
+use lightcraft_develop::{DevelopSettings, NegativeMeasurement, Preset, ProcessVersion};
 use lightcraft_raw::dcp::DcpProfile;
 
 /// What a measurement of a scan reads of the photo's settings: the framing the scan is measured in, the balance choice
@@ -261,6 +261,32 @@ type ScanRequest = (ScanSource, Arc<DevelopSettings>);
 struct TurnedRequest {
     scan: ScanRequest,
     thumb: Option<SourceRef>,
+    /// One scan can serve multiple rendering processes, but Auto works on each process's positive.
+    auto_processes: Vec<ProcessVersion>,
+}
+
+impl TurnedRequest {
+    fn add_auto_process(&mut self, process: ProcessVersion) {
+        if self.thumb.is_some() && !self.auto_processes.iter().any(|p| p.process() == process.process()) {
+            self.auto_processes.push(process);
+        }
+    }
+
+    fn read_auto(&self, measured: Option<NegativeMeasurement>) -> Option<Arc<AutoRead>> {
+        let src = self.thumb.as_ref()?.load_source().ok()?;
+        let settings: Vec<_> = self
+            .auto_processes
+            .iter()
+            .map(|&process| {
+                let mut d = (*self.scan.1).clone();
+                d.process = process;
+                d.negative.measured = measured;
+                d
+            })
+            .collect();
+        let refs: Vec<_> = settings.iter().collect();
+        Some(Arc::new(AutoRead::new_for(src, &refs)))
+    }
 }
 
 struct Ask {
@@ -308,7 +334,8 @@ impl Ask {
         if let Some(scan) = &mut scan {
             let look = self.look.as_deref().map(ScanInputs::of);
             let replaces = look.and_then(|look| scan.measurements(|_| true).into_iter().find(|(i, _)| **i == look).map(|(_, m)| m));
-            for TurnedRequest { scan: (from, d), thumb } in &self.turned {
+            for request in &self.turned {
+                let (from, d) = &request.scan;
                 if cancel.load(Relaxed) {
                     return None;
                 }
@@ -316,11 +343,7 @@ impl Ask {
                     Some(read) if read.inputs == ScanInputs::of(d) => read.clone(),
                     _ => measure(from, d),
                 };
-                let auto = thumb.as_ref().and_then(|from| from.load_source().ok()).map(|src| {
-                    let mut d = (**d).clone();
-                    d.negative.measured = read.found.as_ref().ok().copied();
-                    Arc::new(AutoRead::new_for(src, &[&d]))
-                });
+                let auto = request.read_auto(read.found.as_ref().ok().copied());
                 scan.turned.push(TurnedLook { replaces, read, auto });
             }
             scan.catalog.extend(catalog);
@@ -437,21 +460,21 @@ impl ScanReader {
             return Vec::new();
         }
         let master_settings = packets.iter().filter(|(row, _)| crate::lightroom_catalog::number_for_job(&row.image, "masterImage") == 0);
-        let mut seen = Vec::new();
-        std::iter::once(&*file.develop)
-            .chain(master_settings.map(|(_, d)| &**d))
-            .filter_map(|d| {
-                let mut copy = look.clone();
-                copy.orientation = d.orientation;
-                copy.crop.flip_h = d.crop.flip_h;
-                copy.crop.flip_v = d.crop.flip_v;
-                (!same_scan_inputs(&copy, look) && add_inputs(&mut seen, &copy)).then(|| {
-                    let thumb =
-                        (copy.wb.mode == lightcraft_develop::WbMode::Auto).then(|| source(&copy, crate::media::SourceLevel::Thumb.max_edge()).0);
-                    TurnedRequest { scan: (source(&copy, crate::cmd::SCAN.max_edge()), Arc::new(copy)), thumb }
-                })
-            })
-            .collect()
+        let mut requests: Vec<TurnedRequest> = Vec::new();
+        for d in std::iter::once(&*file.develop).chain(master_settings.map(|(_, d)| &**d)) {
+            let copy = crate::lightroom_catalog::file_import_look_for(look.clone(), d);
+            if same_scan_inputs(&copy, look) {
+                continue;
+            }
+            if let Some(request) = requests.iter_mut().find(|request| same_scan_inputs(&request.scan.1, &copy)) {
+                request.add_auto_process(copy.process);
+                continue;
+            }
+            let thumb = (copy.wb.mode == lightcraft_develop::WbMode::Auto).then(|| source(&copy, crate::media::SourceLevel::Thumb.max_edge()).0);
+            let auto_processes = thumb.as_ref().map(|_| copy.process).into_iter().collect();
+            requests.push(TurnedRequest { scan: (source(&copy, crate::cmd::SCAN.max_edge()), Arc::new(copy)), thumb, auto_processes });
+        }
+        requests
     }
 
     /// Measure the scan of every ready file in `items` (and of every duplicate that gets a record of its own) whose settings will convert a negative without a measurement, a few
@@ -556,7 +579,10 @@ impl ScanReader {
                                 auto.note_profiles(r, read);
                             }
                             r.scan = scan;
-                            r.auto_read = auto_read;
+                            // A catalog-only conversion can need a scan while the file already has its Auto.
+                            if a.auto.is_some() {
+                                r.auto_read = auto_read;
+                            }
                         }
                         PreparedItem::Duplicate { scan: dst, .. } => *dst = scan.map(Box::new),
                         _ => {}

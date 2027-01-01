@@ -1626,6 +1626,64 @@ mod tests {
     }
 
     #[test]
+    fn a_catalog_copy_keeps_its_looks_scan_failure_across_batches() {
+        let (dir, source) = catalog_with_original("split-negative-look");
+        let file = dir.0.join("Photos/flat.png");
+        let img = lightcraft_raster::Rgba8 { width: 32, height: 24, data: vec![[120, 90, 60, 255]; 32 * 24] };
+        let bytes = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+        std::fs::write(&file, bytes).unwrap();
+        let path = file.to_str().unwrap();
+        let run = |split| {
+            let mut s = crate::Session::new().with_fs();
+            let preset = lightcraft_develop::Preset {
+                id: "user.job-convert-flat".into(),
+                name: "Convert flat fixture".into(),
+                group: "User Presets".into(),
+                settings: serde_json::json!({"negative": {"enabled": true}}),
+                favorite: false,
+                builtin: false,
+            };
+            s.import_defaults.other_preset = s.add_presets(vec![preset]).into_iter().next();
+            let mut data = empty_data();
+            let mut first = photo(1, path, &[]);
+            first.untouched = true;
+            data.photos.push(first);
+            if split {
+                // Only the first row of the readable scan fits in this batch.
+                data.photos.extend((0..BATCH - 1).map(|i| {
+                    let mut row = photo(4 + i as i64, "/missing/refused.png", &[]);
+                    row.original = lightroom_catalog::Original::Refused("fixture".into());
+                    row
+                }));
+            }
+            let mut second = photo(2, path, &[]);
+            let mut settings = lightcraft_develop::DevelopSettings::default();
+            settings.negative.enabled = true;
+            second.xmp =
+                lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata::default(), &[("settings", &serde_json::to_string(&settings).unwrap())]);
+            let mut copy = photo(3, path, &[("masterImage", serde_json::json!(2))]);
+            copy.untouched = true;
+            data.photos.extend([second, copy]);
+            let mut job = LightroomJob::new(&mut s, source.clone(), false).unwrap().with_placeholder_check(|_| false);
+            let cancel = AtomicBool::new(false);
+            let start = job.ready(data, ImportIndex::default(), None, 0, &cancel).unwrap();
+            let mut import = LightroomImport::begin(&s, start).unwrap();
+            let first = job.next_batch(&cancel).unwrap().unwrap();
+            assert_eq!(first.len(), if split { BATCH } else { 3 });
+            import.commit(&mut s, first).unwrap();
+            add_batches(&mut s, &mut job, &mut import, &cancel).unwrap();
+            let report = import.finish(&mut s, true).unwrap().report;
+            assert_eq!(report["mapping"]["1"], report["mapping"]["2"]);
+            let listed = report["notMeasured"].as_array().unwrap();
+            let copy = listed.iter().find(|row| row["id"] == report["mapping"]["3"]).unwrap();
+            copy["reason"].as_str().unwrap().to_owned()
+        };
+        let reason = run(false);
+        assert!(reason.contains("no tonal range"), "{reason}");
+        assert_eq!(run(true), reason);
+    }
+
+    #[test]
     fn jpeg_in_an_earlier_batch_reads_its_own_sidecar_beside_a_preview_only_raw() {
         for (case, expected_jpeg) in [("present", 0.5), ("missing", 1.5), ("cloud", 1.5)] {
             let (dir, source) = catalog_with_original(&format!("later-stem-owner-{case}"));

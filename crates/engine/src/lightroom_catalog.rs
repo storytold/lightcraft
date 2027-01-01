@@ -1125,12 +1125,20 @@ fn at_text_defaults(p: &Photo, preserve_crop: bool) -> Result<lightcraft_develop
 /// `updateExisting` replaces). The photo keeps its own Rotate Left / Right and Flip: they are not Lightroom
 /// settings and no file import gives them. A measurement in the look may be of another part of the scan once it is
 /// under that orientation: [`measure_turned_copy`] sees to it for a new copy whose file this import read.
-pub(crate) fn file_import_look(p: &Photo) -> Arc<lightcraft_develop::DevelopSettings> {
-    let mut look = p.import_defaults();
-    look.orientation = p.develop.orientation;
-    look.crop.flip_h = p.develop.crop.flip_h;
-    look.crop.flip_v = p.develop.crop.flip_v;
-    Arc::new(look)
+fn file_import_look(p: &Photo) -> Arc<lightcraft_develop::DevelopSettings> {
+    Arc::new(file_import_look_for(p.import_defaults(), &p.develop))
+}
+
+/// Place the import look in the photo's frame and rendering process, in the worker or at commit.
+pub(crate) fn file_import_look_for(
+    mut look: lightcraft_develop::DevelopSettings,
+    settings: &lightcraft_develop::DevelopSettings,
+) -> lightcraft_develop::DevelopSettings {
+    look.process = settings.process;
+    look.orientation = settings.orientation;
+    look.crop.flip_h = settings.crop.flip_h;
+    look.crop.flip_v = settings.crop.flip_v;
+    look
 }
 
 /// An untouched record made from the catalog's row alone (`wanted`) has no file to read: it still gets what a file
@@ -2174,9 +2182,17 @@ impl FileScan {
     }
 }
 
-fn measure_catalog_packet(s: &crate::Session, p: &mut Photo, scan: Option<&FileScan>, failures: &mut HashMap<PhotoId, Unmeasured>) {
+fn measure_catalog_packet(
+    s: &crate::Session,
+    p: &mut Photo,
+    scan: Option<&FileScan>,
+    failures: &mut HashMap<PhotoId, Unmeasured>,
+    committed: &HashMap<PhotoId, Unmeasured>,
+) {
     let Some(scan) = scan.filter(|_| !p.is_video() && crate::import::needs_measuring(&p.develop)) else { return };
-    failures.entry(p.id).or_default().settings = scan.read.fill_catalog(s, Arc::make_mut(&mut p.develop), scan.crop);
+    // A packet updates the settings result. Later copies can still take the import look's failure.
+    let failure = failures.entry(p.id).or_insert_with(|| committed.get(&p.id).cloned().unwrap_or_default());
+    failure.settings = scan.read.fill_catalog(s, Arc::make_mut(&mut p.develop), scan.crop);
 }
 
 /// State a later row of the same file needs. Restore the original settings only while the live develop state still
@@ -2487,7 +2503,7 @@ impl LightroomApply {
                 (p.develop, p.edited, p.sidecar_read_profile, kept) = previous_develop;
             }
             let scan = (read_xmp && !keep_develop && !src.untouched).then(|| scans.get(&p.id).or_else(|| self.rows.scans.get(&p.id))).flatten();
-            measure_catalog_packet(s, &mut p, scan, &mut scan_failures);
+            measure_catalog_packet(s, &mut p, scan, &mut scan_failures, &self.rows.scan_failures);
             profile_after_catalog_read(&mut p, read_xmp && !keep_develop);
             kept_own_profile.insert(p.id, kept);
             s.pin_import_denoisers(&mut p, &mut default_denoiser);
