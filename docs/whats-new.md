@@ -196,6 +196,10 @@
   owner note is missing. When no one can tell who has the library open, the message says the program can't be
   identified instead of calling it another LightCraft.
 
+### A catalog import leaves a slider you are dragging alone
+- When a Lightroom catalog import that keeps your own edits reached the photo you were editing, it could store the value
+  the slider had at that moment, and Escape no longer brought the old one back (issue #7686).
+
 ### Lightroom Upright comes across
 - Photos edited in Lightroom with Upright Auto, Full, Level or Vertical now keep the correction Lightroom saved
   with the edit instead of being analysed again (issue #205), so they open framed as they are in Lightroom. Upright

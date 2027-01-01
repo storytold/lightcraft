@@ -1962,8 +1962,11 @@ fn content_duplicate(
     p
 }
 
-fn stage_existing(ops: &mut Vec<Op>, before: &Photo, p: &Photo, promoted: bool) {
-    if before.kind != p.kind || before.import_look != p.import_look {
+/// `keeps_settings`: the photo keeps the settings it has, so none are written. A slider may be dragged on it, and the
+/// settings the catalog holds are then the drag's preview, which is the drag's to commit or to take back.
+fn stage_existing(ops: &mut Vec<Op>, before: &Photo, p: &Photo, promoted: bool, keeps_settings: bool) {
+    let repair = before.kind != p.kind || before.import_look != p.import_look;
+    if repair {
         // Repair older imports with existing reversible operations. Removing just the
         // record leaves album/stack membership intact; the enclosing batch is atomic.
         let mut repaired = before.clone();
@@ -1981,19 +1984,21 @@ fn stage_existing(ops: &mut Vec<Op>, before: &Photo, p: &Photo, promoted: bool) 
         Op::SetMeta { id: p.id, meta: Box::new(p.meta.clone()) },
         Op::SetCaptured { id: p.id, captured: p.captured.clone() },
     ]);
-    ops.push(Op::SetDevelop { id: p.id, settings: p.develop.clone(), label: "Lightroom catalog".into(), edited: p.edited.clone() });
+    if repair || !keeps_settings {
+        ops.push(Op::SetDevelop { id: p.id, settings: p.develop.clone(), label: "Lightroom catalog".into(), edited: p.edited.clone() });
+    }
     ops.extend(
         (before.sidecar_read_profile != p.sidecar_read_profile)
             .then(|| Op::SetSidecarReadProfile { id: p.id, profile: p.sidecar_read_profile.clone() }),
     );
 }
 
-/// The library's photo `id` as a row of this import starts from it. An update of existing photos that reaches one while a
-/// slider is dragged on it starts from the settings from before the drag, not from the preview the catalog holds: what the
-/// row doesn't set would else keep a value the drag passed through, in the photo and in its History.
-fn library_photo(s: &crate::Session, id: PhotoId, update_existing: bool) -> Option<Arc<Photo>> {
+/// The library's photo `id` as a row of this import starts from it. One that is reached while a slider is dragged on it
+/// starts from the settings from before the drag, not from the preview the catalog holds: what the row doesn't set would
+/// else keep a value the drag passed through, in the photo and in its History.
+fn library_photo(s: &crate::Session, id: PhotoId) -> Option<Arc<Photo>> {
     let mut photo = s.catalog.photo(id)?.clone();
-    if update_existing && let Some(drag) = s.interaction.as_ref().filter(|i| i.photo == id) {
+    if let Some(drag) = s.interaction.as_ref().filter(|i| i.photo == id) {
         let (develop, edited) = drag.committed();
         let record = Arc::make_mut(&mut photo);
         record.develop = develop.clone();
@@ -2209,7 +2214,7 @@ impl LightroomApply {
                 offline = was_offline;
                 staged_record = true;
                 staged
-            } else if let Some(id) = existing_id.and_then(|id| library_photo(s, id, self.update_existing)) {
+            } else if let Some(id) = existing_id.and_then(|id| library_photo(s, id)) {
                 if id.deleted {
                     in_trash.insert(id.id);
                 }
@@ -2253,7 +2258,7 @@ impl LightroomApply {
                     .or_else(|| self.rows.copy_master_states.get(&master))
                     .or(planned.get(&master_id))
                     .cloned()
-                    .or_else(|| library_photo(s, master_id, self.update_existing).map(|p| (*p).clone()))
+                    .or_else(|| library_photo(s, master_id).map(|p| (*p).clone()))
                     .ok_or_else(|| error("virtual copy master is unavailable"))?;
                 p.id = s.catalog.alloc_photo_id();
                 p.copy_of = Some(master_id);
@@ -2384,7 +2389,8 @@ impl LightroomApply {
                 let before = earlier.map_or(stored, Arc::new);
                 let promoted = was_local && promoted.insert(p.id);
                 imported += usize::from(promoted);
-                stage_existing(&mut ops, &before, &p, promoted);
+                let keeps_settings = keep_develop && library_photo(s, p.id).is_some_and(|own| own.develop == p.develop && own.edited == p.edited);
+                stage_existing(&mut ops, &before, &p, promoted, keeps_settings);
                 // (a photo this import itself added has no earlier settings to keep in its History)
                 if !keep_develop && !new_file && !staged_record {
                     updated.insert(p.id, p.develop.clone());
