@@ -292,6 +292,19 @@ fn photos(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog, bott
         let r = ui.label(egui::RichText::new(note).color(t.caution).small());
         register(ui, "label:importScanNote", r.rect);
     }
+    // deleted photos the card or folder still has: say they are left out, and how to get them back
+    let left = d.left_deleted();
+    if left > 0 {
+        ui.horizontal_wrapped(|ui| {
+            let text =
+                crate::i18n::tr_format!("Left out: {n} photo{} you deleted. Check a photo to restore it.", crate::i18n::plural_s(left), n = left);
+            let r = ui.label(egui::RichText::new(text).color(t.text));
+            register(ui, "label:importLeftDeleted", r.rect);
+            if button(ui, "importRestoreDeleted", crate::i18n::tr("Restore All"), false).clicked() {
+                d.set_on_deleted("restore");
+            }
+        });
+    }
     // with more than one file type: a toggle per type checks or unchecks all of its files
     let types = d.file_types();
     if types.len() > 1 {
@@ -827,8 +840,9 @@ fn candidate_cell(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDial
         let [tw, th] = tex.size;
         let s = ((img.width() - 8.0) / tw as f32).min((img.height() - 8.0) / th as f32);
         let fit = Rect::from_center_size(img.center(), vec2(tw as f32 * s, th as f32 * s));
-        // an image tint, not a theme colour: it greys a file that can't be imported
-        let tint = if ok { Color32::WHITE } else { crate::theme::UNAVAILABLE_TINT };
+        // an image tint, not a theme colour: it greys a file that can't be imported, or a deleted photo left out
+        let left_out = d.is_trashed(i) && !on;
+        let tint = if ok && !left_out { Color32::WHITE } else { crate::theme::UNAVAILABLE_TINT };
         p.image(tex.id(), fit, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), tint);
     }
     if on {

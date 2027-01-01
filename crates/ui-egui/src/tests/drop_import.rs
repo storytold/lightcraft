@@ -246,6 +246,33 @@ fn dropping_imports_directly_when_settings_say_so() {
     assert!(h.app.ui.dialog.is_none(), "no review");
 }
 
+/// A folder dropped again leaves the photos deleted since in Recently Deleted; one's own file brings it back.
+#[test]
+fn dropping_a_folder_directly_leaves_its_deleted_photos_deleted() {
+    let dir = Scratch::new("direct-deleted");
+    let mut h = app(&dir);
+    h.app.ui.settings.import_dropped_directly = true;
+    drop_files(&mut h, &[dir.path("trip/a.png")], false);
+    assert!(h.step_until(SETTLE, |h| photos(h) == 1 && h.app.import.is_none()));
+    let id = h.app.session.catalog.photos().next().unwrap().id;
+    let deleted = |h: &Headless| h.app.session.catalog.photo(id).unwrap().deleted;
+    h.app.run("photo.delete", json!({"ids": [id.0]})).unwrap();
+    drop_files(&mut h, &[dir.path("trip")], false);
+    assert!(h.step_until(SETTLE, |h| h.app.session.catalog.len() == 2 && h.app.import.is_none()), "the new photo arrives");
+    assert!(deleted(&h), "the deleted one stays deleted");
+    let a = dir.path("trip/a.png");
+    let was = std::fs::read(&a).unwrap();
+    std::fs::copy(dir.path("trip/b.png"), &a).unwrap();
+    h.app.ui.toast = None;
+    drop_files(&mut h, &[dir.path("trip")], false);
+    assert!(h.step_until(SETTLE, |h| h.app.import.is_none() && h.app.ui.toast.is_some()));
+    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    assert!(deleted(&h) && !toast.contains("not readable"), "a changed file is no failure: {toast}");
+    std::fs::write(&a, was).unwrap();
+    drop_files(&mut h, &[dir.path("trip/a.png")], false);
+    assert!(h.step_until(SETTLE, |h| !deleted(h) && h.app.import.is_none()), "its own file restores it");
+}
+
 #[test]
 fn a_drop_while_a_dialog_is_open_leaves_the_dialog_and_imports_nothing() {
     let dir = Scratch::new("dialog");

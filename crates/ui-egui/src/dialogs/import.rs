@@ -140,8 +140,9 @@ pub struct ImportDialog {
     pub backup: String,
     /// Per candidate: the library already has it in Recently Deleted ([`ImportDialog::set_trashed`]).
     pub trashed: Vec<bool>,
-    /// What to do with those: `restore` (the default: the photo comes back with its edits), `fresh`
-    /// (imported as a new photo, the old record deleted) or "" (leave them) — the `onDeleted` param.
+    /// What to do with those: `restore` (the photo comes back with its edits), `fresh` (imported as a
+    /// new photo, the old record deleted) or "" (leave them) — the `onDeleted` param. The review starts
+    /// on the choice [`ImportDialog::set_trashed`] makes.
     pub on_deleted: String,
     /// The scan's folder walk stopped at a depth or entry limit: there may be more photos than the
     /// review lists ([`ScanOutput::truncated`]; `scanLimited` in the `library.importPreview` reply).
@@ -200,11 +201,17 @@ impl ImportDialog {
     fn in_library(&self, app: &LightcraftApp) -> bool {
         self.library.is_none_or(|g| g == app.session.library_generation())
     }
-    /// Mark the candidates whose photo is in Recently Deleted. They are checked when the choice
-    /// for them (`on_deleted`) imports them — by default it restores them, so a photo deleted by
-    /// mistake comes back by importing its file again (issue #706).
+    /// Mark the candidates whose photo is in Recently Deleted, and choose what happens to them. A
+    /// card or folder still holds the files of the photos deleted since its last import, so they are
+    /// left out. When the review holds nothing but deleted photos whose files were picked themselves
+    /// (`sources`), it restores them: a photo deleted by mistake comes back by importing its file
+    /// again (issue #706).
     pub fn set_trashed(&mut self, trashed: Vec<bool>) {
         self.trashed = trashed;
+        let sources: std::collections::HashSet<&str> = self.sources.iter().map(String::as_str).collect();
+        let picked = |(i, c): (usize, &ImportCandidate)| self.is_trashed(i) && sources.contains(c.path.as_str());
+        let restore = self.candidates.iter().enumerate().all(picked);
+        self.on_deleted = if restore { "restore" } else { "" }.into();
         for i in 0..self.candidates.len() {
             if !self.is_trashed(i) {
                 continue;
@@ -344,6 +351,14 @@ impl ImportDialog {
             }
         }
         self.last_clicked = Some(i);
+    }
+    /// How many files of photos in Recently Deleted the import leaves out and could restore: unchecked
+    /// ones, while the choice for them is to leave them.
+    pub fn left_deleted(&self) -> usize {
+        if !self.on_deleted.is_empty() {
+            return 0;
+        }
+        self.checked.iter().enumerate().filter(|(i, on)| !**on && self.is_trashed(*i) && self.importable(*i)).count()
     }
     /// How many of the checked files come back as the photo Recently Deleted holds: the import restores
     /// those without copying or moving their files (only "Import as new" imports them like any other file).
@@ -751,13 +766,13 @@ mod tests {
     fn leave_them_keeps_a_trashed_file_out_until_it_is_clicked() {
         let mut d = dialog();
         d.set_trashed(vec![false, false, false, true, false, false]);
-        assert!(d.checked[3], "restored by default");
-        d.set_on_deleted("");
-        assert!(!d.checked[3]);
+        assert!(!d.checked[3], "left out beside new files");
+        assert_eq!(d.left_deleted(), 1);
         d.check_type("JPG", true);
         assert!(!d.checked[3], "the type toggle leaves it out");
         d.click(3, false);
         assert!(d.checked[3], "a click checks it");
+        assert_eq!(d.left_deleted(), 0);
         assert!(d.selected_paths().contains(&"img3.jpg".to_string()));
         d.click(3, false);
         assert!(!d.checked[3]);
@@ -765,6 +780,28 @@ mod tests {
         d.set_trashed(vec![false; 6]);
         d.click(3, false);
         assert!(!d.checked[3]);
+    }
+
+    /// Deleted photos are restored by default only when their files were picked and nothing else was:
+    /// a card or folder, or a picked batch with new files in it, leaves them out.
+    #[test]
+    fn only_deleted_photos_picked_by_file_are_restored_by_default() {
+        let review = |sources: &[&str], trashed: [bool; 2]| {
+            let candidates = trashed
+                .iter()
+                .enumerate()
+                .map(|(i, t)| ImportCandidate { path: format!("/card/{i}.jpg"), duplicate: t.then(|| "content".into()), ..Default::default() })
+                .collect();
+            let mut d = ImportDialog::new(candidates);
+            d.sources = sources.iter().map(|s| s.to_string()).collect();
+            d.set_trashed(trashed.to_vec());
+            d.checked
+        };
+        let files = ["/card/0.jpg", "/card/1.jpg"];
+        assert_eq!(review(&files, [true, true]), [true, true]);
+        assert_eq!(review(&files, [true, false]), [false, true]);
+        assert_eq!(review(&["/card"], [true, true]), [false, false]);
+        assert_eq!(review(&["/card"], [true, false]), [false, true]);
     }
 
     /// A badge too wide to fit beside the checkbox goes under it instead of covering it (issue #1285).

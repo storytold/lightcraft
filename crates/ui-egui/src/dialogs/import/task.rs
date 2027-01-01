@@ -248,6 +248,9 @@ struct ImportRun {
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     total: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     done: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// The deleted photos stay deleted: nothing said what to do with them and a folder was among the paths, which still
+    /// holds the files of those deleted since it was imported (the worker says so before its first batch).
+    leave_deleted: std::sync::Arc<std::sync::atomic::AtomicBool>,
     opts: lightcraft_engine::import::ImportOptions,
     now: String,
     album: Option<u64>,
@@ -273,13 +276,15 @@ impl ImportRun {
         queue: Vec<String>,
         album: Option<u64>,
         album_name: Option<String>,
+        ask_folder: bool,
         ctx: &egui::Context,
     ) -> Result<Self, String> {
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (total, done) = (job.total.clone(), job.done.clone());
         let (opts, now) = (job.opts.clone(), job.now().to_string());
-        let runner = Self::spawn(job, queue, cancel.clone(), ctx)?;
-        Ok(ImportRun { runner, cancel, total, done, opts, now, album, album_name })
+        let leave_deleted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let runner = Self::spawn(job, queue, cancel.clone(), ask_folder.then(|| leave_deleted.clone()), ctx)?;
+        Ok(ImportRun { runner, cancel, total, done, leave_deleted, opts, now, album, album_name })
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -287,12 +292,18 @@ impl ImportRun {
         mut job: lightcraft_engine::import::ImportJob,
         queue: Vec<String>,
         cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        leave_deleted: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
         ctx: &egui::Context,
     ) -> Result<Runner, String> {
         // (bounded: the worker waits while the UI has batches to commit, so the reads and copies it holds stay a few batches)
         let (tx, rx) = std::sync::mpsc::sync_channel(4);
         let ctx = ctx.clone();
         let work = move || {
+            // (before any file is readied: a restore is prepared for, and fails on a file that has changed)
+            if let Some(leave) = leave_deleted.filter(|_| queue.iter().any(|p| std::path::Path::new(p).is_dir())) {
+                job.opts.on_deleted = lightcraft_engine::import::OnDeleted::Skip;
+                leave.store(true, Ordering::Relaxed);
+            }
             let files = job.expand(&queue);
             for chunk in files.chunks(lightcraft_engine::import::batch_size()) {
                 if cancel.load(Ordering::Relaxed) {
@@ -319,6 +330,7 @@ impl ImportRun {
         job: lightcraft_engine::import::ImportJob,
         queue: Vec<String>,
         _cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        _leave_deleted: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
         _ctx: &egui::Context,
     ) -> Result<Runner, String> {
         Ok(Runner::Inline { job: Box::new(job), queue, files: None })
@@ -487,6 +499,8 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
         }
         let mut p = task.params.clone();
         p["paths"] = json!(task.queue);
+        // (a review lists the files it chose: no round trip to a share to ask about each)
+        let ask_folder = task.listed.is_none() && p.get("onDeleted").is_none();
         let started = lightcraft_engine::cmd::library::import_params(&app.session, &p)
             .and_then(|req| Ok((lightcraft_engine::import::ImportJob::new(&mut app.session, req.opts)?, req.album, req.album_name)))
             .map(|(job, album, name)| {
@@ -500,7 +514,7 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
                 )
             })
             .map_err(|e| e.to_string())
-            .and_then(|(job, album, name)| ImportRun::start(job, std::mem::take(&mut task.queue), album, name, ctx));
+            .and_then(|(job, album, name)| ImportRun::start(job, std::mem::take(&mut task.queue), album, name, ask_folder, ctx));
         if task.auto {
             task.keep_selection = Some(app.session.selection.clone());
         }
@@ -595,7 +609,10 @@ fn commit_tracked<T>(app: &mut LightcraftApp, group: Option<u64>, f: impl FnOnce
 
 /// Add one readied batch to the catalog (an undo step merged into the import's at the end).
 fn commit_batch(app: &mut LightcraftApp, task: &mut ImportTask, prepared: lightcraft_engine::import::Prepared) {
-    let Some(run) = task.run.as_ref() else { return };
+    let Some(run) = task.run.as_mut() else { return };
+    if run.leave_deleted.load(Ordering::Relaxed) {
+        run.opts.on_deleted = lightcraft_engine::import::OnDeleted::Skip;
+    }
     let n = prepared.len();
     let (opts, now, album, album_name) = (&run.opts, run.now.as_str(), run.album, run.album_name.clone());
     let r = commit_tracked(app, task.undo_group, |s| {
