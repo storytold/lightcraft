@@ -52,9 +52,10 @@ pub struct FileEntry {
     pub number: Option<FileNumber>,
 }
 
-/// Read the entry itself, including when it is a link. An open or read error leaves its identity unverified.
+/// Read the entry itself, including when it is a link. Resolve the path and normalize its separators before opening it.
+/// A path, open or read error leaves its identity unverified.
 pub fn file_entry(path: &Path) -> std::io::Result<FileEntry> {
-    shell::file_entry(&verbatim(path))
+    shell::file_entry(&verbatim(path)?)
 }
 
 /// What the drive type and the current Recycle Bin settings establish.
@@ -104,8 +105,7 @@ pub fn recycle_with(
         return Err(Error::Failed(format!("{}: only files go to the Recycle Bin", path.display())));
     }
     let before = entry.number;
-    let folder = real_folder(name.parent().unwrap_or(&name));
-    let bin = probe(&folder);
+    let bin = real_folder(name.parent().unwrap_or(&name)).map_or(BinStatus::Unknown, |folder| probe(&folder));
     let said = if !is_the_file(&name, before) {
         Err(source_changed())
     } else {
@@ -208,17 +208,17 @@ pub fn on_its_thread(name: &Path, before: Option<FileNumber>) -> Result<Option<P
 
 /// Whether the disk can have a Recycle Bin. `None` means the drive lookup was indeterminate.
 pub fn can_have_bin(folder: &Path) -> Option<bool> {
-    shell::on_fixed_disk(&real_folder(folder))
+    shell::on_fixed_disk(&real_folder(folder).ok()?)
 }
 
 /// The folder on the disk it is really on: a link may lead to another one.
-fn real_folder(folder: &Path) -> PathBuf {
-    folder.canonicalize().unwrap_or_else(|_| verbatim(folder))
+fn real_folder(folder: &Path) -> std::io::Result<PathBuf> {
+    folder.canonicalize().or_else(|_| verbatim(folder))
 }
 
 /// Renames a file on its own disk, never replacing what is at `to`.
 pub fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
-    shell::rename_no_replace(&verbatim(&std::path::absolute(from)?), &verbatim(&std::path::absolute(to)?))
+    shell::rename_no_replace(&verbatim(from)?, &verbatim(to)?)
 }
 
 /// Removes the Recycle Bin's note about a file that was at `at` and was put back. Without it,
@@ -271,18 +271,19 @@ fn without_verbatim(path: &Path) -> Option<PathBuf> {
     Some(plain)
 }
 
-/// An absolute path with `\\?\`, so that a long one works as well.
-fn verbatim(path: &Path) -> PathBuf {
-    let Some(Component::Prefix(prefix)) = path.components().next() else { return path.to_path_buf() };
+/// Normalize the path before adding `\\?\`, under which Windows no longer treats `/` as a separator.
+fn verbatim(path: &Path) -> std::io::Result<PathBuf> {
+    let path = std::path::absolute(path)?;
+    let Some(Component::Prefix(prefix)) = path.components().next() else { return Ok(path) };
     let (start, skip) = match prefix.kind() {
         Prefix::Disk(_) => (r"\\?\", 0),
         Prefix::UNC(..) => (r"\\?\UNC\", 2),
-        _ => return path.to_path_buf(),
+        _ => return Ok(path),
     };
     let rest: Vec<u16> = path.as_os_str().encode_wide().skip(skip).collect();
     let mut long = OsString::from(start);
     long.push(OsString::from_wide(&rest));
-    PathBuf::from(long)
+    Ok(PathBuf::from(long))
 }
 
 #[cfg(test)]

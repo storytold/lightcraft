@@ -12,7 +12,7 @@ use lightcraft_recycle::{BinStatus, Error};
 use serde_json::json;
 
 use crate::Session;
-use crate::trash::{Bin, BinError, FileMark, SystemBin, TrashHere, recycle_error, trash_here_for_drive};
+use crate::trash::{Bin, BinError, FileMark, SystemBin, TrashHere, TrashStep, Whereabouts, recycle_error, trash_here_for_drive};
 
 /// A folder of the test's own, removed at the end, and what the test put into the Recycle Bin with it.
 struct Folder(PathBuf, RefCell<Vec<PathBuf>>);
@@ -144,6 +144,49 @@ fn add_photo(s: &mut Session, path: &Path) -> lightcraft_catalog::PhotoId {
     let added = Photo::new(id, source, "1.nef", "NEF", 60, 40, "2026-01-01T10:00:00");
     s.commit("Add Photo", Op::AddPhoto { photo: Box::new(added) }).unwrap();
     id
+}
+
+/// A folder synchronization can leave forward slashes in the root of a recorded Windows path.
+#[test]
+fn a_photo_with_forward_slashes_in_its_path_can_be_recycled_undone_and_redone() {
+    let folder = Folder::new("mixed-separators");
+    let photo = folder.file("1.nef", "photo");
+    let root = folder.0.to_str().unwrap();
+    let root = if let Some(unc) = root.strip_prefix(r"\\?\UNC\") {
+        format!("//{}", unc.replace('\\', "/"))
+    } else {
+        root.strip_prefix(r"\\?\").unwrap_or(root).replace('\\', "/")
+    };
+    let recorded = PathBuf::from(format!(r"{root}\1.nef"));
+    assert_eq!(std::fs::read_to_string(&recorded).unwrap(), "photo");
+    let mut s = Session::new();
+    let id = add_photo(&mut s, &recorded);
+    assert!(matches!(&s.catalog.photo(id).unwrap().source, Source::File { path } if path == recorded.to_str().unwrap()));
+    let result = s.execute("photo.trashFiles", &json!({"ids": [id.0]})).unwrap();
+    if result["noTrash"] == json!([id.0]) {
+        lightcraft_testkit::skip!(System, "the temporary folder's disk has no Recycle Bin");
+        return;
+    }
+    let check_recycled = |s: &Session| {
+        let Some(TrashStep::PutBack(taken)) = s.undo.last().and_then(|entry| entry.trash.as_ref()) else {
+            panic!("expected a Trash undo step");
+        };
+        let Whereabouts::At { path, .. } = &taken[0].original.now else { panic!("expected a known Recycle Bin location") };
+        folder.1.borrow_mut().push(path.clone());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "photo");
+        assert!(!photo.exists() && s.catalog.photo(id).is_none());
+    };
+    assert_eq!(result["trashed"], 1, "{result}");
+    check_recycled(&s);
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(std::fs::read_to_string(&photo).unwrap(), "photo");
+    assert!(s.catalog.photo(id).is_some());
+    s.execute("edit.redo", &json!({})).unwrap();
+    check_recycled(&s);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(std::fs::read_to_string(&photo).unwrap(), "photo");
+    assert!(s.catalog.photo(id).is_some());
 }
 
 /// The same with a folder, which would go with all that is in it. The photo stays in the library.
