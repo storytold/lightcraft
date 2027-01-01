@@ -2445,6 +2445,38 @@ fn photos_of_one_batch_with_the_same_name_never_replace_or_skip_each_other() {
     }
 }
 
+#[test]
+fn a_name_the_disk_cannot_inspect_is_a_write_error_under_unique_and_skip() {
+    let dir = crate::tests::TestDir::new("export-long-name");
+    let to = Destination { dir: dir.to_string_lossy().into_owned(), exact: None };
+    let name = format!("{}.jpg", "a".repeat(4096));
+    let target = dir.join(&name);
+    let guard = crate::originals::OriginalGuard::default();
+    for conflict in [Conflict::Skip, Conflict::Unique] {
+        let options = ExportOptions { conflict, ..Default::default() };
+        let mut write = write_file;
+        let mut placer = Placer::new(&options, &to, &mut write, Disk::native(), false);
+        let file = Exported {
+            file_name: name.clone(),
+            bytes: b"image".to_vec(),
+            width: 1,
+            height: 1,
+            sidecars: Vec::new(),
+            gpu_fallback: None,
+            location_removed: None,
+            limit_quality: None,
+            from_proxy: false,
+            transparency_warning: None,
+            exposure_warning: None,
+        };
+        placer.place(lightcraft_catalog::PhotoId(1), name.clone(), None, None, &guard, Ok(made(file))).unwrap();
+        let result = &placer.out[0];
+        assert!(result["error"].is_string(), "{conflict:?} must report the filesystem error");
+        assert_eq!(result["file"].as_str().map(std::path::Path::new), Some(target.as_path()), "{conflict:?} must try the requested file");
+    }
+    assert_eq!(std::fs::read_dir(&*dir).unwrap().count(), 0);
+}
+
 /// A photo whose sidecar fails after its image was written keeps its names: the batch goes on, and a later photo of
 /// the same name is numbered instead of replacing that image.
 #[test]

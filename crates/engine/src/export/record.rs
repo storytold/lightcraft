@@ -15,7 +15,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
@@ -24,6 +24,10 @@ use lightcraft_preview::{Hash128, hash_bytes};
 use serde::{Deserialize, Serialize};
 
 use super::place::{Disk, fold_key};
+use crate::sync::FileStamp;
+
+#[cfg(test)]
+pub(super) use tests::inspection_fault;
 
 /// The record's file in the library.
 pub const FILE: &str = "exports.jsonl";
@@ -106,14 +110,20 @@ impl Written {
 
     /// The record of an export that failed between its files: `written` are there now, the others as the export `before`
     /// left them. It is of nothing the photo could be made from, so it is out of date.
-    pub(super) fn unfinished(photo: PhotoId, written: &[(&str, &[u8])], before: Option<&Self>) -> Option<Self> {
+    pub(super) fn unfinished(photo: PhotoId, written: &[(&str, &[u8])], before: Option<&Self>, disk: Disk<'_>) -> Option<Self> {
         let mut now = Self::new(photo, MadeFrom { hash: Hash128(0), proxy: false }, written)?;
         now.made_from.clear();
-        let others = before.into_iter().flat_map(|before| &before.files).filter(|(name, _)| now.files.iter().all(|(new, _)| new != name));
-        let others: Vec<_> = others.cloned().collect();
-        now.files.extend(others);
-        now.beside = before.map(|before| before.beside.clone()).unwrap_or_default();
-        now.beside.retain(|(name, _)| now.files.iter().all(|(new, _)| new != name));
+        if let Some(before) = before {
+            for (path, file) in before.paths().zip(before.ours()).skip(1) {
+                if !written.iter().any(|(new, _)| same_path(&key(new), &path, disk)) {
+                    if before.files.contains(file) {
+                        now.files.push(file.clone());
+                    } else {
+                        now.beside.push(file.clone());
+                    }
+                }
+            }
+        }
         Some(now)
     }
 
@@ -136,39 +146,120 @@ impl Written {
         self.made_from == made_from.name()
     }
 
-    /// Whether the file at `path` has the content written then. An export writes files: a link someone put in its place is
-    /// theirs, whatever it leads to.
-    fn holds(&self, path: &Path) -> bool {
-        if !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
-            return false;
+    /// The requested outputs followed by sidecars a previous export left beside them.
+    pub(super) fn protected_files(&self, files: &[String]) -> Vec<String> {
+        let mut protected = files.to_vec();
+        let keys: Vec<_> = files.iter().map(|path| key(path)).collect();
+        for sidecar in self.paths().skip(1) {
+            if !keys.contains(&sidecar) {
+                protected.push(sidecar);
+            }
         }
-        let name = path.file_name().map(|n| n.to_string_lossy());
-        self.ours()
-            .find(|(file, _)| name.as_deref() == Some(file.as_str()))
-            .is_some_and(|(_, hash)| crate::import_move::hash_file(path).is_ok_and(|now| hex(now) == *hash))
+        protected
+    }
+
+    fn expected(&self, path: &str, disk: Disk<'_>) -> Option<(String, &str)> {
+        let path = key(path);
+        self.paths()
+            .zip(self.ours())
+            .filter(|(recorded, _)| same_path(recorded, &path, disk))
+            .min_by_key(|(recorded, _)| *recorded != path)
+            .map(|(recorded, (_, hash))| (recorded, hash.as_str()))
     }
 
     /// Whether the file at `path` was written with the content `bytes` and still has it.
-    pub(super) fn has(&self, path: &str, bytes: &[u8]) -> bool {
-        let (name, hash) = (name_of(path), hex(hash_bytes(bytes)));
-        self.ours().any(|(file, written)| *file == name && *written == hash) && self.holds(Path::new(path))
+    pub(super) fn has(&self, path: &str, bytes: &[u8], disk: Disk<'_>) -> bool {
+        let expected = self.expected(path, disk);
+        expected.as_ref().is_some_and(|(_, hash)| *hash == hex(hash_bytes(bytes)))
+            && CheckedFile::read(Path::new(path), expected).is_some_and(|checked| checked.present() && checked.holds(Path::new(path)))
     }
 
-    /// Whether nothing else has written any of `files` that are there.
-    pub(super) fn untouched(&self, files: &[String]) -> bool {
-        files.iter().map(Path::new).all(|path| std::fs::symlink_metadata(path).is_err() || self.holds(path))
-    }
-
-    /// Whether every file beside `main` is there as it was written.
-    pub(super) fn complete(&self, main: &str) -> bool {
-        let folder = Path::new(main).parent().unwrap_or(Path::new(""));
-        self.files.iter().all(|(name, _)| self.holds(&folder.join(name)))
+    /// Verify the content of every existing file, then check that each pathname and handle still agree after the reads.
+    /// `None` means a change or inspection failure. Otherwise, whether all requested outputs are present.
+    pub(super) fn check(&self, files: &[String], required: usize, disk: Disk<'_>) -> Option<bool> {
+        let checked: Vec<_> = files.iter().map(|path| CheckedFile::read(Path::new(path), self.expected(path, disk))).collect::<Option<_>>()?;
+        checked.iter().zip(files).all(|(file, path)| file.holds(Path::new(path))).then(|| checked.iter().take(required).all(CheckedFile::present))
     }
 
     /// Whether `files` (path and content) are what was written then.
-    pub(super) fn same_content(&self, files: &[(&str, &[u8])]) -> bool {
+    pub(super) fn same_content(&self, files: &[(&str, &[u8])], disk: Disk<'_>) -> bool {
         self.files.len() == files.len()
-            && self.files.iter().zip(files).all(|((name, hash), (path, bytes))| *name == name_of(path) && *hash == hex(hash_bytes(bytes)))
+            && self
+                .paths()
+                .zip(&self.files)
+                .zip(files)
+                .all(|((recorded, (_, hash)), (path, bytes))| same_path(&recorded, &key(path), disk) && *hash == hex(hash_bytes(bytes)))
+    }
+}
+
+fn same_path(a: &str, b: &str, disk: Disk<'_>) -> bool {
+    a == b || (fold_key(a) == fold_key(b) && (disk.same_file)(a, b))
+}
+
+/// The open file that supplied the hash, or a path that was absent when checked.
+enum CheckedFile {
+    Missing,
+    Present { file: File, before: FileState, alias: Option<String> },
+}
+
+impl CheckedFile {
+    fn read(path: &Path, expected: Option<(String, &str)>) -> Option<Self> {
+        #[cfg(test)]
+        inspection_fault::check(path, inspection_fault::Step::Inspect).ok()?;
+        let Some(mut file) = safe_file::open_regular(path, OpenOptions::new().read(true)).ok()? else {
+            return Some(Self::Missing);
+        };
+        let (recorded, hash) = expected?;
+        let before = FileState::read(&file).ok()?;
+        #[cfg(test)]
+        let now = crate::import_move::hash_open_file_with(&mut file, || inspection_fault::check(path, inspection_fault::Step::HashChunk));
+        #[cfg(not(test))]
+        let now = crate::import_move::hash_open_file(&mut file);
+        if hex(now.ok()?) != hash || before != FileState::read(&file).ok()? {
+            return None;
+        }
+        let alias = (recorded != key(&path.to_string_lossy())).then_some(recorded);
+        Some(Self::Present { file, before, alias })
+    }
+
+    fn present(&self) -> bool {
+        matches!(self, Self::Present { .. })
+    }
+
+    fn holds(&self, path: &Path) -> bool {
+        match self {
+            Self::Missing => std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound),
+            Self::Present { file, before, alias } => {
+                cfg!(any(unix, windows))
+                    && alias.as_ref().is_none_or(|alias| safe_file::names_handle(Path::new(alias), file))
+                    && safe_file::names_handle(path, file)
+                    && FileState::read(file).is_ok_and(|after| *before == after)
+            }
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct FileState {
+    stamp: FileStamp,
+    #[cfg(unix)]
+    changed: (i64, i64),
+    #[cfg(windows)]
+    changed: Option<i64>,
+}
+
+impl FileState {
+    fn read(file: &File) -> io::Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata()?;
+        Ok(Self {
+            stamp: FileStamp::of(&meta)?,
+            #[cfg(unix)]
+            changed: (meta.ctime(), meta.ctime_nsec()),
+            #[cfg(windows)]
+            changed: safe_file::open_file_change_time(file),
+        })
     }
 }
 
@@ -225,12 +316,22 @@ impl Exports {
         all.into_iter().map(|(_, written)| written)
     }
 
-    /// Whether the export that last wrote the file at `path` was of another photo than `photo`, also under a name in another
-    /// letter case or Unicode form that the disk takes for the same.
+    /// The newest record of this image under its exact path or a spelling that names the same file.
+    fn get(&self, path: &str, disk: Disk<'_>) -> Option<&Written> {
+        let path = key(path);
+        self.files
+            .get(&fold_key(&path))?
+            .iter()
+            .filter_map(|(file, made, _)| self.all.get(file).filter(|(order, _)| order == made && same_path(file, &path, disk)))
+            .max_by_key(|(made, _)| *made)
+            .map(|(_, written)| written)
+    }
+
+    /// Whether the export that last wrote the file at `path` was of another photo than `photo`.
     fn took(&self, path: &str, disk: Disk<'_>, photo: PhotoId) -> bool {
         let path = key(path);
         let files = self.files.get(&fold_key(&path)).into_iter().flatten();
-        let last = files.filter(|(file, ..)| *file == path || (disk.same_file)(file, &path)).max_by_key(|(_, made, _)| *made);
+        let last = files.filter(|(file, ..)| same_path(file, &path, disk)).max_by_key(|(_, made, _)| *made);
         last.is_some_and(|(_, _, of)| *of != photo)
     }
 }
@@ -439,42 +540,38 @@ impl KnownExports {
         lock(&self.unsaved).in_order().for_each(|written| exports.add(written.clone()));
     }
 
-    /// The last export of `path`.
-    pub(super) fn get(&self, path: &str) -> Option<Written> {
-        lock(&self.known).exports.all.get(&key(path)).map(|(_, written)| written.clone())
-    }
-
-    /// Whether `files` (the image and its sidecars) have a name that an export of another photo than `photo` took: the
-    /// image's, or that of a sidecar unless the image is there and no export is known to have written it.
-    pub(super) fn of_another(&self, files: &[String], disk: Disk<'_>, photo: PhotoId) -> bool {
-        let Some((image, sidecars)) = files.split_first() else { return false };
-        let ours = match self.get(image) {
-            Some(written) if !written.is_of(photo) => return true,
-            written => written.is_some(),
-        };
+    /// Resolve the latest image record and check ownership of the incoming names. An existing unknown image is kept
+    /// even if another photo owns its sidecar's name.
+    pub(super) fn target(&self, files: &[String], disk: Disk<'_>, photo: PhotoId) -> Result<Option<Written>, ()> {
+        let Some((image, sidecars)) = files.split_first() else { return Ok(None) };
         let exports = &lock(&self.known).exports;
-        if (disk.exists)(image) {
-            // (also when we wrote it: another photo's export may have since, under another spelling of the name)
-            if exports.took(image, disk, photo) {
-                return true;
-            }
-            if !ours {
-                return false;
-            }
+        let written = exports.get(image, disk);
+        if written.is_some_and(|written| !written.is_of(photo)) || exports.took(image, disk, photo) {
+            return Err(());
         }
-        sidecars.iter().any(|sidecar| exports.took(sidecar, disk, photo))
+        if written.is_none() && (disk.exists)(image) {
+            return Ok(None);
+        }
+        if sidecars.iter().any(|sidecar| exports.took(sidecar, disk, photo)) {
+            return Err(());
+        }
+        Ok(written.cloned())
     }
 
-    /// `export`, with the sidecars that the photo's exports to its path wrote before and that it left there as they were.
-    pub(super) fn with_beside(&self, mut export: Written, disk: Disk<'_>) -> Written {
-        self.refresh();
+    /// Resolve an earlier export before publishing changes to the path or its aliases.
+    pub(super) fn get(&self, path: &str, disk: Disk<'_>) -> Option<Written> {
+        lock(&self.known).exports.get(path, disk).cloned()
+    }
+
+    /// Keep prior hashes for sidecars Update protected but did not write. Overwrite first verifies any such sidecar.
+    pub(super) fn with_beside(&self, mut export: Written, before: Option<&Written>, disk: Disk<'_>, update: bool) -> Written {
+        let Some(before) = before.filter(|before| before.is_of(export.photo)) else { return export };
         let exports = &lock(&self.known).exports;
-        let Some((_, before)) = exports.all.get(&export.path).filter(|(_, before)| before.is_of(export.photo)) else { return export };
-        let folder = Path::new(&export.path).parent().unwrap_or(Path::new("")).to_owned();
-        for file in before.ours() {
-            let path = folder.join(&file.0);
-            let new = export.ours().any(|(name, _)| *name == file.0);
-            if !new && before.holds(&path) && !exports.took(&path.to_string_lossy(), disk, export.photo) {
+        for (path, file) in before.paths().zip(before.ours()).skip(1) {
+            if !export.paths().any(|new| same_path(&new, &path, disk))
+                && !exports.took(&path, disk, export.photo)
+                && (update || before.check(std::slice::from_ref(&path), 1, disk) == Some(true))
+            {
                 export.beside.push(file.clone());
             }
         }
@@ -767,7 +864,7 @@ mod tests {
         known.refresh();
         known.save(written("a.jpg", 1));
         known.refresh();
-        assert_eq!(known.get("a.jpg"), Some(written("a.jpg", 1)));
+        assert_eq!(known.get("a.jpg", Disk::native()), Some(written("a.jpg", 1)));
         assert!(std::fs::read(&file).unwrap() == long);
     }
 
@@ -832,7 +929,7 @@ mod tests {
         let (one, other): (&dyn Fn(&str, &str) -> bool, &dyn Fn(&str, &str) -> bool) = (&|_, _| true, &|_, _| false);
         let taken = |image: &str, exists: bool, same_file, photo| {
             let files = [image.to_owned(), "SHOT.xmp".to_owned()];
-            known.of_another(&files, Disk { publish_new: None, exists: &|_| exists, same_file }, PhotoId(photo))
+            known.target(&files, Disk { publish_new: None, exists: &|_| exists, same_file }, PhotoId(photo)).is_err()
         };
         assert!(taken("SHOT.png", false, one, 2), "the sidecar's name");
         assert!(taken("SHOT.jpg", true, one, 2), "the image's name");
@@ -856,7 +953,7 @@ mod tests {
         let export = |photo, image| Written::new(PhotoId(photo), made_from, &[(image, b"x".as_slice()), ("shot.xmp", b"y")]).unwrap();
         let disk = Disk { publish_new: None, exists: &|_| true, same_file: &|_, _| false };
         let known = KnownExports::default();
-        let taken = |image: &str, photo| known.of_another(&[image.to_owned(), "shot.xmp".to_owned()], disk, PhotoId(photo));
+        let taken = |image: &str, photo| known.target(&[image.to_owned(), "shot.xmp".to_owned()], disk, PhotoId(photo)).is_err();
         known.save(export(1, "shot.jpg"));
         assert!(!taken("shot.jpg", 1));
         known.save(export(2, "shot.png"));
@@ -886,14 +983,17 @@ mod tests {
         assert!(!file.exists());
         let next = KnownExports { known: Arc::default(), ..one };
         next.refresh();
-        assert_eq!(next.get("a.jpg"), Some(written("a.jpg", 1)));
+        assert_eq!(next.get("a.jpg", Disk::native()), Some(written("a.jpg", 1)));
 
         std::fs::create_dir_all(&library).unwrap();
         let next = KnownExports { journal: known_in(&library).journal, ..next };
         next.save(written("b.jpg", 2));
         let reopened = known_in(&library);
         reopened.refresh();
-        assert_eq!([reopened.get("a.jpg"), reopened.get("b.jpg")], [Some(written("a.jpg", 1)), Some(written("b.jpg", 2))]);
+        assert_eq!(
+            [reopened.get("a.jpg", Disk::native()), reopened.get("b.jpg", Disk::native())],
+            [Some(written("a.jpg", 1)), Some(written("b.jpg", 2))]
+        );
         assert!(lock(&next.unsaved).all.is_empty());
     }
 
@@ -959,5 +1059,34 @@ mod tests {
         std::fs::write(&file, [Header::line(&journal.id).unwrap().as_slice(), exports].concat()).unwrap();
         assert!(read(&journal, &mut to).unwrap().anew);
         assert!(!read(&journal, &mut to).unwrap().anew);
+    }
+
+    pub(in crate::export) mod inspection_fault {
+        use std::{cell::RefCell, io, path::Path};
+
+        #[derive(PartialEq, Eq)]
+        pub(in crate::export) enum Step {
+            Inspect,
+            HashChunk,
+        }
+
+        type Hook = Box<dyn FnMut(&Path, Step) -> io::Result<()>>;
+        thread_local! { static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) }; }
+
+        pub(in crate::export) fn with<T>(hook: Hook, check: impl FnOnce() -> T) -> T {
+            struct Clear;
+            impl Drop for Clear {
+                fn drop(&mut self) {
+                    HOOK.take();
+                }
+            }
+            HOOK.replace(Some(hook));
+            let _clear = Clear;
+            check()
+        }
+
+        pub(in crate::export::record) fn check(path: &Path, step: Step) -> io::Result<()> {
+            HOOK.with_borrow_mut(|hook| hook.as_mut().map_or(Ok(()), |hook| hook(path, step)))
+        }
     }
 }

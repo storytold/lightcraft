@@ -76,7 +76,9 @@ impl Headless {
     /// (see `lightcraft_engine::export::ExportOptions::from_json`, plus `ids`, `dir`, `path`).
     /// With `path` and no `format`, the format follows the path's extension.
     fn export(&mut self, p: &Value) -> Result<Value, String> {
-        use lightcraft_engine::export::{Destination, ExportFormat, ExportOptions, PublishedBatch, Resize, prepare_batch, run_batch_with_history};
+        use lightcraft_engine::export::{
+            BatchStep, Destination, ExportFormat, ExportOptions, PublishedBatch, Resize, prepare_batch, run_batch_with_history_cancellable,
+        };
         let p = &self.session.export_params_or(p, ExportFormat::Png)?;
         // PNG for a `path` that names no format; `bitDepth` is checked against the format written
         let mut opts = ExportOptions::from_params_or(p, ExportFormat::Png).map_err(|e| e.to_string())?;
@@ -110,14 +112,18 @@ impl Headless {
         let stop_on_error = total == 1;
         let mut hook = self.progress.take();
         let mut cancelled = false;
-        let PublishedBatch { files, history, .. } = run_batch_with_history(
+        let PublishedBatch { files, history, .. } = run_batch_with_history_cancellable(
             items,
             &opts,
             &Destination { dir: dir.to_string(), exact: exact.map(str::to_string) },
             write,
             lightcraft_engine::export::Disk::native(),
             stop_on_error,
-            &mut |done, name| {
+            &mut |step| {
+                let (done, total, name) = match step {
+                    BatchStep::Preflight => (0, 0, ""),
+                    BatchStep::Photo { done, name } => (done, total, name),
+                };
                 cancelled = hook.as_mut().is_some_and(|h| !h(done, total, name));
                 !cancelled
             },
@@ -453,6 +459,20 @@ mod tests {
             .unwrap();
         assert_eq!(r["files"].as_array().map(Vec::len), Some(1));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_can_be_cancelled_during_headless_preflight() {
+        let mut h = Headless::demo();
+        let id = h.session.visible_cloned()[0].0;
+        let path = std::env::temp_dir().join(format!("lc-mcp-cancel-update-{}.jpg", std::process::id()));
+        h.set_progress(Some(Box::new(|done, total, name| {
+            assert_eq!((done, total, name), (0, 0, ""));
+            false
+        })));
+        let params = json!({"ids": [id], "path": path, "conflict": "update", "longEdge": 64});
+        assert_eq!(h.call("engine.execute", json!({"command": "app.export", "params": params})), Err("cancelled".into()));
+        assert!(!path.exists());
     }
 
     /// The `export` tool's `id` selects the photo, but one that is already the only photo selected is not selected again:

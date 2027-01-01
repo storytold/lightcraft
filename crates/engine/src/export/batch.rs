@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// apart, a composed and a decomposed `Café.jpg` on APFS). A
 /// path that is a catalogued original (or its sidecar) is refused whatever the policy.
 /// `progress(done, next file)` is called before each photo; returning false cancels the rest.
+/// [`run_batch_with_history_cancellable`] can also cancel during Update's destination preflight.
 /// With Update, a photo whose file is up to date isn't rendered.
 /// Returns one JSON object per photo: `{path, width, height, bytes, sidecars}`,
 /// `{skipped: path}` (with Update also `reason`: `upToDate`, `changed` or `unknown`) or (unless `stop_on_error`) `{photo, file, error}`.
@@ -57,12 +58,44 @@ pub fn run_batch_with_history(
     stop_on_error: bool,
     progress: &mut dyn FnMut(usize, &str) -> bool,
 ) -> PublishedBatch {
+    run_batch_with_history_cancellable(items, o, to, write, disk, stop_on_error, &mut |step| photo_progress(step, progress))
+}
+
+/// Where a cancellable export can stop.
+pub enum BatchStep<'a> {
+    /// Looking for existing destinations under Update, before any photo is rendered.
+    Preflight,
+    /// The next photo in batch order, with the number of photos already processed.
+    Photo { done: usize, name: &'a str },
+}
+
+fn photo_progress(step: BatchStep<'_>, progress: &mut dyn FnMut(usize, &str) -> bool) -> bool {
+    match step {
+        BatchStep::Preflight => true,
+        BatchStep::Photo { done, name } => progress(done, name),
+    }
+}
+
+/// Run a catalog export with cancellation during destination preflight as well as between photos.
+/// A `Preflight` callback polls cancellation without advancing photo progress. Return false to stop the batch.
+pub fn run_batch_with_history_cancellable(
+    items: Vec<PreparedExport>,
+    o: &ExportOptions,
+    to: &Destination,
+    write: &mut dyn FnMut(&str, &[u8]) -> Result<(), String>,
+    disk: Disk<'_>,
+    stop_on_error: bool,
+    progress: &mut dyn FnMut(BatchStep<'_>) -> bool,
+) -> PublishedBatch {
+    publish_batch(items, &mut Placer::new(o, to, write, disk, stop_on_error), progress)
+}
+
+fn publish_batch(items: Vec<PreparedExport>, placer: &mut Placer<'_>, progress: &mut dyn FnMut(BatchStep<'_>) -> bool) -> PublishedBatch {
     // by position, not photo: a batch may name a photo twice, each time as another look
     let mut looks: Vec<_> = items.iter().map(|item| item.history.clone()).collect();
     let lanes = export_parallelism(items.len());
-    let mut placer = Placer::new(o, to, write, disk, stop_on_error);
-    let files = run_batch_with(items, &mut placer, progress, lanes);
-    let history = placer.published.into_iter().filter_map(|at| looks.get_mut(at)?.take()).collect();
+    let files = run_batch_until(items, placer, progress, lanes);
+    let history = placer.published.drain(..).filter_map(|at| looks.get_mut(at)?.take()).collect();
     PublishedBatch { files, history, recorded: placer.recorded }
 }
 
@@ -110,6 +143,15 @@ pub(super) fn run_batch_with(
     progress: &mut dyn FnMut(usize, &str) -> bool,
     lanes: usize,
 ) -> Result<Vec<serde_json::Value>, String> {
+    run_batch_until(items, placer, &mut |step| photo_progress(step, progress), lanes)
+}
+
+fn run_batch_until(
+    items: Vec<PreparedExport>,
+    placer: &mut Placer<'_>,
+    progress: &mut dyn FnMut(BatchStep<'_>) -> bool,
+    lanes: usize,
+) -> Result<Vec<serde_json::Value>, String> {
     let staged = items.len() > 1 && items.iter().all(PreparedExport::is_deep_render) && lightcraft_gpu::available();
     run_scheduled(items, placer, progress, lanes.max(1), staged)
 }
@@ -117,15 +159,17 @@ pub(super) fn run_batch_with(
 fn run_scheduled(
     mut items: Vec<PreparedExport>,
     placer: &mut Placer<'_>,
-    progress: &mut dyn FnMut(usize, &str) -> bool,
+    progress: &mut dyn FnMut(BatchStep<'_>) -> bool,
     lanes: usize,
     staged: bool,
 ) -> Result<Vec<serde_json::Value>, String> {
     placer.to.validate_count(items.len())?;
-    placer.look(&mut items);
+    if !placer.look(&mut items, &mut || !progress(BatchStep::Preflight)) {
+        return Ok(Vec::new());
+    }
     if (lanes <= 1 || items.len() <= 1) && !staged {
         for (i, item) in items.into_iter().enumerate() {
-            if !progress(i, &item.file_name) {
+            if !progress(BatchStep::Photo { done: i, name: &item.file_name }) {
                 break;
             }
             let (photo, name, guard, source_dir, subfolder) =
@@ -165,7 +209,7 @@ fn run_scheduled(
         }
         let placed = || {
             for (i, (photo, name, guard, source_dir, subfolder)) in heads.into_iter().enumerate() {
-                if !progress(i, &name) {
+                if !progress(BatchStep::Photo { done: i, name: &name }) {
                     break;
                 }
                 let e = still_left(queue.result(i), placer.disk(), queue.stages.as_ref());
@@ -194,7 +238,7 @@ fn run_gated(mut item: PreparedExport, stages: Option<&Stages>) -> Result<Made, 
     crate::guard::catch(&what, || {
         // (before the original is read: one that changes meanwhile makes the next Update render it again)
         let made_from = item.made_from();
-        let item = match item.left_alone(made_from) {
+        let item = match item.left_alone(made_from, Disk::native()) {
             Ok(left) => return Ok(left),
             Err(item) => *item,
         };
@@ -378,7 +422,7 @@ impl Queue {
 
 #[cfg(test)]
 mod tests {
-    use super::{Destination, Disk, ExportOptions, Made, Placer, Stages, WorkGate, run_gated, run_scheduled, still_left};
+    use super::{BatchStep, Destination, Disk, ExportOptions, Made, Placer, Stages, WorkGate, run_gated, run_scheduled, still_left};
     use crate::export::prepare_batch;
     use lightcraft_catalog::{Op, Photo, PhotoId, Source};
     use serde_json::json;
@@ -400,15 +444,99 @@ mod tests {
 
         let file = batch.files.unwrap()[0]["path"].as_str().unwrap().to_owned();
         let ours = std::fs::read(&file).unwrap();
-        let changes: [&dyn Fn() -> std::io::Result<()>; 2] = [&|| std::fs::write(&file, b"retouched elsewhere"), &|| std::fs::remove_file(&file)];
-        for change in changes {
-            std::fs::write(&file, &ours).unwrap();
-            let mut items = prepare_batch(&mut s, &ids, &options).unwrap();
-            Placer::new(&options, &to, &mut write, Disk::native(), false).look(&mut items);
+        let stamp = std::fs::metadata(&file).unwrap().modified().unwrap();
+        let equal_stamp = || {
+            let mut different = ours.clone();
+            different[0] ^= 1;
+            std::fs::write(&file, different)?;
+            std::fs::File::options().write(true).open(&file)?.set_modified(stamp)?;
+            assert_eq!(std::fs::metadata(&file)?.modified()?, stamp);
+            Ok(())
+        };
+        let check = |s: &mut crate::Session, change: &dyn Fn() -> std::io::Result<()>| {
+            let mut items = prepare_batch(s, &ids, &options).unwrap();
+            let mut write = crate::export::write_file;
+            Placer::new(&options, &to, &mut write, Disk::native(), false).look(&mut items, &mut || false);
             let made = still_left(run_gated(items.remove(0), None), Disk::native(), None);
             assert!(matches!(made, Ok(Made::Left(_))));
             change().unwrap();
             assert!(matches!(still_left(made, Disk::native(), None), Ok(Made::Files(..))));
+        };
+        check(&mut s, &equal_stamp);
+        std::fs::write(&file, &ours).unwrap();
+        check(&mut s, &|| std::fs::write(&file, b"retouched elsewhere"));
+        std::fs::write(&file, &ours).unwrap();
+        check(&mut s, &|| std::fs::remove_file(&file));
+        #[cfg(any(unix, windows))]
+        {
+            std::fs::write(&file, &ours).unwrap();
+            let at = std::path::PathBuf::from(&file);
+            let moved = dir.join("moved.jpg");
+            std::fs::write(&moved, &ours).unwrap();
+            #[cfg(unix)]
+            use std::os::unix::fs::symlink as link;
+            #[cfg(windows)]
+            use std::os::windows::fs::symlink_file as link;
+            let probe = dir.join("probe.jpg");
+            if let Err(err) = link(&moved, &probe) {
+                lightcraft_testkit::skip!(System, "this account can't make symbolic links: {err}");
+                return;
+            }
+            std::fs::remove_file(probe).unwrap();
+            std::fs::remove_file(&moved).unwrap();
+            check(&mut s, &|| {
+                std::fs::rename(&at, &moved)?;
+                link(&moved, &at)
+            });
+        }
+    }
+
+    #[test]
+    fn cancellation_stops_update_preflight_between_photos_and_during_numbering() {
+        use crate::export::record::{MadeFrom, Written};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let mut s = crate::Session::with_demo();
+        let ids: Vec<_> = s.visible().iter().copied().take(2).collect();
+        let options = ExportOptions::from_json(&json!({"format": "jpeg", "longEdge": 48, "conflict": "update", "naming": "{seq}"}));
+        let to = Destination { dir: "out".into(), exact: None };
+        for occupied in [false, true] {
+            let items = prepare_batch(&mut s, &ids, &options).unwrap();
+            let first = format!("out/{}", items[0].file_name);
+            let second = format!("{}-2.jpg", first.strip_suffix(".jpg").unwrap());
+            if occupied {
+                let old = MadeFrom { hash: lightcraft_preview::Hash128(0), proxy: false };
+                for path in [&first, &second] {
+                    items[0].known.save(Written::new(ids[1], old, &[(path, b"already exported")]).unwrap());
+                }
+            }
+            let cancel = AtomicBool::new(false);
+            let probed = std::cell::RefCell::new(Vec::new());
+            let exists = |path: &str| {
+                probed.borrow_mut().push(path.to_owned());
+                if !occupied || path != first {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                occupied && (path == first || path == second)
+            };
+            let disk = Disk::with_exists(&exists);
+            let result =
+                super::run_batch_with_history_cancellable(
+                    items,
+                    &options,
+                    &to,
+                    &mut |_, _| panic!("no writes"),
+                    disk,
+                    false,
+                    &mut |step| match step {
+                        BatchStep::Preflight => !cancel.load(Ordering::Relaxed),
+                        BatchStep::Photo { .. } => panic!("no render progress"),
+                    },
+                );
+            assert!(result.files.unwrap().is_empty());
+            assert!(result.history.is_empty());
+            let expected = if occupied { vec![first, second] } else { vec![first] };
+            assert_eq!(*probed.borrow(), expected);
         }
     }
 
@@ -696,9 +824,12 @@ mod tests {
                 Ok(())
             };
             let mut seen = Vec::new();
-            let mut progress = |i, _: &str| {
-                seen.push(i);
-                i < cancel_at
+            let mut progress = |step: BatchStep<'_>| match step {
+                BatchStep::Preflight => true,
+                BatchStep::Photo { done, .. } => {
+                    seen.push(done);
+                    done < cancel_at
+                }
             };
             let mut placer = Placer::new(&o, &to, &mut write, Disk::with_exists(&|_| false), stop_on_error);
             let result = run_scheduled(items, &mut placer, &mut progress, 1, true);

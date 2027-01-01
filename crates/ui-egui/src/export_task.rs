@@ -1,7 +1,7 @@
 //! Background export: the Export dialog, File → Export with Preset and Export with Previous hand
 //! their batch to a worker thread so the window stays responsive. Photos are prepared on the UI
 //! thread ([`lightcraft_engine::export::prepare_export`]: cheap, needs the session) and rendered,
-//! encoded and written on the worker (several side by side: [`run_batch_with_history`]); its row in the
+//! encoded and written on the worker (several side by side: [`run_batch_with_history_cancellable`]); its row in the
 //! activity stack shows the count, the file in progress and ✕ (issue #345).
 //!
 //! Needs [`crate::Services::write_shared`] (a thread-safe writer); without it (web) the batch runs
@@ -12,7 +12,9 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 
 use lightcraft_engine::activity::{Cancel, MAX_WAITING, TaskGuard};
-use lightcraft_engine::export::{AfterExport, Destination, ExportOptions, HistoryExport, PreparedExport, PublishedBatch, run_batch_with_history};
+use lightcraft_engine::export::{
+    AfterExport, BatchStep, Destination, ExportOptions, HistoryExport, PreparedExport, PublishedBatch, run_batch_with_history_cancellable,
+};
 use serde_json::{Value, json};
 
 use crate::LightcraftApp;
@@ -205,8 +207,10 @@ fn start_now(
     let work = move || {
         let mut w = |path: &str, bytes: &[u8]| write(path, bytes);
         let disk = lightcraft_engine::export::Disk { publish_new, ..lightcraft_engine::export::Disk::native() };
-        let PublishedBatch { files, history, .. } = run_batch_with_history(items, &opts, &to, &mut w, disk, false, &mut |done, name| {
-            if let Ok(mut g) = p.lock() {
+        let PublishedBatch { files, history, .. } = run_batch_with_history_cancellable(items, &opts, &to, &mut w, disk, false, &mut |step| {
+            if let BatchStep::Photo { done, name } = step
+                && let Ok(mut g) = p.lock()
+            {
                 *g = (done, name.to_string());
             }
             !c.load(Ordering::Relaxed)

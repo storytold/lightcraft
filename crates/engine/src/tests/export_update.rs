@@ -251,6 +251,13 @@ fn update_knows_the_sidecar_that_a_later_export_left_there() {
     let original = json!({"format": "original"});
     export(&mut s, &ids, &out, original.clone());
     let sidecar = std::fs::read(out.join("shot.xmp")).unwrap();
+    let image = std::fs::read(out.join("shot.jpg")).unwrap();
+    std::fs::write(out.join("shot.xmp"), b"edited outside LightCraft").unwrap();
+    expose(&mut s, ids[0], 0.5);
+    assert_eq!(reasons(&export(&mut s, &ids, &out, json!({})).0), [Some("changed")]);
+    assert_eq!(std::fs::read(out.join("shot.jpg")).unwrap(), image);
+    assert_eq!(std::fs::read(out.join("shot.xmp")).unwrap(), b"edited outside LightCraft");
+    std::fs::write(out.join("shot.xmp"), &sidecar).unwrap();
     // (twice, by Update and over whatever is there)
     for options in [json!({}), json!({"conflict": "overwrite", "quality": 40})] {
         let (files, _) = export(&mut s, &ids, &out, options);
@@ -447,13 +454,55 @@ fn a_changed_logo_makes_an_export_out_of_date() {
     let (mut s, ids) = demo(1);
     let logo = dir.join("logo.png");
     std::fs::write(&logo, picture(90, "png")).unwrap();
-    let options = json!({"watermark": {"image": format!(" {} ", logo.display())}});
+    let before = std::fs::metadata(&logo).unwrap();
+    let options = |logo: &Path| json!({"metadata": "none", "watermark": {"image": format!(" {} ", logo.display())}});
     let out = dir.join("out");
-    export(&mut s, &ids, &out, options.clone());
-    assert_eq!(reasons(&export(&mut s, &ids, &out, options.clone()).0), [Some("upToDate")]);
-    std::fs::write(&logo, [picture(200, "png"), vec![0]].concat()).unwrap();
-    let (files, _) = export(&mut s, &ids, &out, options);
-    assert!(files[0]["path"].is_string(), "{files:?}");
+    export(&mut s, &ids, &out, options(&logo));
+    assert_eq!(reasons(&export(&mut s, &ids, &out, options(&logo)).0), [Some("upToDate")]);
+    let mut replacement = picture(200, "png");
+    replacement.resize(replacement.len().max(before.len() as usize) + 1, 0);
+    std::fs::write(&logo, &replacement).unwrap();
+    std::fs::File::options().write(true).open(&logo).unwrap().set_modified(before.modified().unwrap()).unwrap();
+    let after = std::fs::metadata(&logo).unwrap();
+    assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+    assert_ne!(before.len(), after.len());
+
+    let (files, _) = export(&mut s, &ids, &out, options(&logo));
+    let actual = std::fs::read(files[0]["path"].as_str().unwrap()).unwrap();
+    let fresh = dir.join("fresh.png");
+    std::fs::write(&fresh, replacement).unwrap();
+    let (files, _) = export(&mut s, &ids, &dir.join("expected"), options(&fresh));
+    assert_eq!(actual, std::fs::read(files[0]["path"].as_str().unwrap()).unwrap());
+    assert_eq!(reasons(&export(&mut s, &ids, &out, options(&logo)).0), [Some("upToDate")]);
+}
+
+#[test]
+fn update_resolves_the_same_photo_under_a_changed_spelling() {
+    let dir = TestDir::new("export-update-name-alias");
+    let (mut s, ids, _) = one_photo(&dir);
+    let out = dir.join("out");
+    export(&mut s, &ids, &out, json!({"naming": "shot"}));
+    let original = out.join("shot.jpg");
+    let alternate = out.join("SHOT.jpg");
+    let before = std::fs::read(&original).unwrap();
+    expose(&mut s, ids[0], 1.5);
+    if !alternate.exists() {
+        let (files, _) = export(&mut s, &ids, &out, json!({"naming": "SHOT"}));
+        assert_eq!(files[0]["path"].as_str(), alternate.to_str());
+        assert_eq!(std::fs::read(&original).unwrap(), before, "distinct names on this disk");
+        std::fs::remove_file(&alternate).unwrap();
+        // Use a new spelling without an exact journal entry, verified on this filesystem as an alias.
+        let no_exact = out.join("Shot.jpg");
+        std::fs::hard_link(&original, &no_exact).unwrap();
+        let (files, _) = export(&mut s, &ids, &out, json!({"naming": "Shot"}));
+        assert_eq!(files[0]["path"].as_str(), no_exact.to_str());
+        assert_ne!(std::fs::read(no_exact).unwrap(), before);
+    } else {
+        let (files, _) = export(&mut s, &ids, &out, json!({"naming": "SHOT"}));
+        assert_eq!(files[0]["path"].as_str(), alternate.to_str());
+        assert_ne!(std::fs::read(&original).unwrap(), before);
+        assert_eq!(reasons(&export(&mut s, &ids, &out, json!({"naming": "shot"})).0), [Some("upToDate")]);
+    }
 }
 
 /// An export that ends after another library was opened is recorded in its own.

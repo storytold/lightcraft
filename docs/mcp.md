@@ -326,20 +326,22 @@ With `skip`, a collision returns a `{"skipped": path}` entry.
 
 `update` exports a set again without touching what needn't be. The library keeps a record of the files its exports wrote
 (`exports.jsonl`: the path, a hash of the content, and a hash of what it was made from: the edit, options, metadata,
-original file and LightCraft version). Its first line, `{"lightcraftExports":1,"id":…}`, marks it as LightCraft's, and
-`exports-id.json` beside it holds the `id` of this library's own record: back both up together. Another program's file of
+original file, watermark graphic and LightCraft version). Its first line, `{"lightcraftExports":1,"id":…}`, marks it as
+LightCraft's, and `exports-id.json` beside it holds the `id` of this library's own record: back both up together. Another program's file of
 that name, another library's record or one without its `exports-id.json` is never used or changed, and the library's
 exports are then remembered only while it is open: move that file away to have the record kept. An existing file is
 
 - replaced when an export of this library wrote it for the same photo, it still has that content, and the photo would
   now come out differently;
 - left alone when it is up to date, without rendering the photo: `{"skipped": path, "reason": "upToDate"}`;
-- kept when it isn't as the export wrote it (`"reason": "changed"`), or no export of this library is known to have
-  written it (`"unknown"`: also files exported before the record existed, or from another library, and every file when the
-  record can't be read or isn't known to be this library's). A session without a library on disk
-  remembers its exports only until it ends.
+- kept when it differs from the export or its content or identity can't be verified (`"reason": "changed"`), or no
+  export of this library is known to have written it (`"unknown"`). This includes exports from before the record
+  existed, exports from another library and every file when the record can't be read or verified as this library's.
+  A session without a library on disk remembers its exports only until it ends.
 
-A file this library exported from another photo counts as taken, so the name gets a number as with `unique`.
+Update also checks the image's recorded XMP sidecar when the new format writes only the image. A file this library
+exported from another photo counts as taken, so the name gets a number as with `unique`. Alternate spellings refer to
+the same export when the filesystem identifies them as the same file.
 The result of every export has `counts: {written, upToDate, skipped, failed}`; `skipped` doesn't include the files
 that are up to date.
 
@@ -587,11 +589,11 @@ exposure offset that a DNG doesn't get (see [the default base curve](default-ton
 Headless direct `export`, `command_run` with `app.export`, and `cmd_app_export`
 (listed with `--command-tools`) calls report photo-count progress when `params._meta.progressToken` is a string or number.
 Notifications are strictly increasing, at most ten per second plus the final total. No token
-means no notifications. `ping` is answered at photo boundaries; other requests wait in order
-until the export ends. EOF lets a pending export finish and preserves queued requests.
+means no notifications. `ping` is answered during Update’s destination preflight and at photo boundaries. Other
+requests wait in order until the export ends. EOF lets a pending export finish and preserves queued requests.
 
-`notifications/cancelled` with `params.requestId` stops the matching export before its next
-photo, suppressing its response. Unknown/completed request ids are ignored. A photo already
+`notifications/cancelled` with `params.requestId` stops the matching export during Update’s destination preflight or
+before its next photo, suppressing its response. Unknown/completed request ids are ignored. A photo already
 being processed finishes first: completed photos remain, each written with the existing atomic
 file writer, and there are no partial files to delete. Unrelated outputs and earlier exports
 are untouched. In a headless batch export, a photo that fails while it is exported (a missing
@@ -604,8 +606,8 @@ tool result. Transport mutexes recover poisoning.
 
 If a protocol write or flush fails, the CLI reports the output error and shuts down without
 waiting for stdin to close. Output failures are observable only when writing. An active direct
-headless export stops at the next photo boundary; a synchronous command and normal backend
-cleanup must finish first. Completed exports and library cleanup retain their usual guarantees.
+headless export stops during Update’s destination preflight or at the next photo boundary. A synchronous command and
+normal backend cleanup must finish first. Completed exports and library cleanup retain their usual guarantees.
 
 Library callers serving process stdin use `Server::serve_stdio(stdout())` once per process and
 exit after it returns. Its single stdin worker may remain blocked until process exit. The generic

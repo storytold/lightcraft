@@ -51,16 +51,15 @@ pub struct Disk<'a> {
 impl Disk<'static> {
     /// The file system the native writers write to (app, CLI, MCP): [`std::fs::symlink_metadata`],
     /// and the files' identity on disk ([`lightcraft_catalog::safe_file::same_file_identity`]).
-    /// Where that can't be read (a volume without file indexes), resolved paths are compared
-    /// ([`lightcraft_catalog::safe_file::same_file`]).
+    /// Where that can't be read (a volume without file indexes), compare the canonical paths.
     pub fn native() -> Disk<'static> {
         fn exists(path: &str) -> bool {
             std::fs::symlink_metadata(path).is_ok()
         }
         fn same_file(a: &str, b: &str) -> bool {
-            use lightcraft_catalog::safe_file::{same_file, same_file_identity};
+            use lightcraft_catalog::safe_file::same_file_identity;
             let (a, b) = (std::path::Path::new(a), std::path::Path::new(b));
-            same_file_identity(a, b).unwrap_or_else(|| same_file(a, b))
+            same_file_identity(a, b).unwrap_or_else(|| std::fs::canonicalize(a).is_ok_and(|a| std::fs::canonicalize(b).is_ok_and(|b| a == b)))
         }
         Disk { publish_new: Some(lightcraft_catalog::safe_file::write_new_group), exists: &exists, same_file: &same_file }
     }
@@ -203,7 +202,11 @@ pub(super) enum Made {
 pub(super) struct LeftAlone {
     /// The image and its sidecars.
     files: Vec<String>,
-    /// What they were like when they were looked at.
+    /// The output paths before adding recorded sidecars.
+    requested: Vec<String>,
+    /// What the photo would be made from.
+    made_from: MadeFrom,
+    /// What a changed group was like when it was looked at.
     stamps: Vec<Option<FileStamp>>,
     why: Left,
     /// To make it after all.
@@ -218,16 +221,17 @@ impl LeftAlone {
         let known = &self.item.known;
         let _folder = self.files.first().and_then(|image| hold_folder(image));
         known.refresh();
-        if known.of_another(&self.files, disk, self.item.photo) {
-            return false;
-        }
-        if self.why == Left::UpToDate {
-            self.stamps.iter().all(Option::is_some) && stamps(&self.files) == self.stamps
-        } else if self.why == Left::Changed {
-            // (a file of the group that was missing then is missing still)
-            stamps(&self.files) == self.stamps
-        } else {
-            self.files.iter().any(|f| (disk.exists)(f)) && self.files.first().is_none_or(|image| known.get(image).is_none())
+        let Ok(written) = known.target(&self.requested, disk, self.item.photo) else { return false };
+        match self.why {
+            Left::Unknown => written.is_none() && self.files.iter().any(|f| (disk.exists)(f)),
+            Left::UpToDate | Left::Changed => {
+                let Some(written) = written else { return false };
+                let files = written.protected_files(&self.requested);
+                if files != self.files || (self.why == Left::Changed && stamps(&files) != self.stamps) {
+                    return false;
+                }
+                verdict(&written, &files, self.requested.len(), self.made_from, disk) == Some(self.why)
+            }
         }
     }
 }
@@ -240,43 +244,32 @@ fn stamps(files: &[String]) -> Vec<Option<FileStamp>> {
 pub(super) struct Found {
     /// The names of the image and its sidecars.
     files: Vec<String>,
-    /// The export of this photo that is there; `None` for files no export is known to have written.
-    written: Option<Written>,
 }
 
-impl Found {
-    /// Why the files are left alone without making the photo, from `made_from`.
-    fn verdict(&self, made_from: MadeFrom) -> Option<Left> {
-        match &self.written {
-            None => Some(Left::Unknown),
-            // (another program's change stays whatever the photo is now: not worth making it to find that out, each time)
-            Some(written) if !written.untouched(&self.files) => Some(Left::Changed),
-            Some(written) => {
-                (written.made_from(made_from) && self.files.first().is_some_and(|main| written.complete(main))).then_some(Left::UpToDate)
-            }
-        }
+/// Why the files are left alone without making the photo.
+fn verdict(written: &Written, files: &[String], required: usize, made_from: MadeFrom, disk: Disk<'_>) -> Option<Left> {
+    match written.check(files, required, disk) {
+        None => Some(Left::Changed),
+        Some(complete) => (complete && written.made_from(made_from)).then_some(Left::UpToDate),
     }
 }
 
 impl PreparedExport {
     /// What Update found in the photo's place, when that is left alone without making the photo from `made_from`.
-    pub(super) fn left_alone(mut self, made_from: MadeFrom) -> Result<Made, Box<Self>> {
-        let Some(mut found) = self.found.take() else { return Err(Box::new(self)) };
-        let folder = found.files.first().and_then(|image| hold_folder(image));
-        // (before their content is read: a change after that shows)
-        let stamps = stamps(&found.files);
-        // Another export of the library may have written the files since the look, so the record is read again. When
-        // it no longer has them as this photo's, `Placer::place` decides.
-        if found.written.is_some() {
-            self.known.refresh();
-            found.written = found.files.first().and_then(|image| self.known.get(image));
-            if !found.written.as_ref().is_some_and(|written| written.is_of(self.photo)) {
-                return Err(Box::new(self));
-            }
-        }
-        drop(folder);
-        match found.verdict(made_from) {
-            Some(why) => Ok(Made::Left(Box::new(LeftAlone { files: found.files, stamps, why, item: self }))),
+    pub(super) fn left_alone(mut self, made_from: MadeFrom, disk: Disk<'_>) -> Result<Made, Box<Self>> {
+        let Some(Found { files: requested }) = self.found.take() else { return Err(Box::new(self)) };
+        let _folder = requested.first().and_then(|image| hold_folder(image));
+        // Another export of the library may have written the files since the look.
+        self.known.refresh();
+        let Ok(written) = self.known.target(&requested, disk, self.photo) else { return Err(Box::new(self)) };
+        let files = written.as_ref().map_or_else(|| requested.clone(), |written| written.protected_files(&requested));
+        let stamps = stamps(&files);
+        let why = match written {
+            Some(written) => verdict(&written, &files, requested.len(), made_from, disk),
+            None => Some(Left::Unknown),
+        };
+        match why {
+            Some(why) => Ok(Made::Left(Box::new(LeftAlone { files, requested, made_from, stamps, why, item: self }))),
             None => Err(Box::new(self)),
         }
     }
@@ -295,35 +288,49 @@ enum Put {
 /// that export left it; over anything without one. The first goes in place only while all of them are as it left them, so
 /// one that another program saved in the meantime keeps the whole photo as it is. A file that comes out the same keeps its
 /// date.
-fn put_group(write: &mut dyn FnMut(&str, &[u8]) -> Result<(), String>, files: &[(&str, &[u8])], known: Option<&Written>) -> Put {
+fn put_group(
+    write: &mut dyn FnMut(&str, &[u8]) -> Result<(), String>,
+    files: &[(&str, &[u8])],
+    known: Option<&Written>,
+    protected: &[String],
+    disk: Disk<'_>,
+) -> Put {
     let mut wrote = false;
     for (done, (path, bytes)) in files.iter().enumerate() {
         let put = match known {
             None => write(path, bytes).map(|()| true),
-            Some(known) if known.has(path, bytes) => continue,
+            Some(known) if known.has(path, bytes, disk) => continue,
             Some(known) => {
-                let of: Vec<_> = if wrote { &files[done..=done] } else { files }.iter().map(|(path, _)| (*path).to_owned()).collect();
-                replace_untouched(path, bytes, known, &of)
+                let check = if wrote { &protected[done..=done] } else { protected };
+                if disk.publish_new.is_some() {
+                    replace_untouched(path, bytes, known, check, disk)
+                } else if known.check(check, 0, disk).is_some() {
+                    write(path, bytes).map(|()| true)
+                } else {
+                    Ok(false)
+                }
             }
         };
         match put {
             Ok(true) => wrote = true,
             Ok(false) if !wrote => return Put::Changed,
-            Ok(false) => return Put::Stopped(done, format!("{path}: changed by another program during the export")),
+            Ok(false) => return Put::Stopped(done, format!("{path}: changed or could not be verified during the export")),
             Err(err) => return Put::Stopped(done, err),
         }
+    }
+    if !wrote && known.is_some_and(|known| known.check(protected, 0, disk).is_none()) {
+        return Put::Changed;
     }
     Put::All
 }
 
-/// Put `bytes` at `path`, unless one of the files `of` the export isn't as `known` says any more (`false`). They are looked
-/// at when the new file is ready to take its place, before each try of the rename. Only what another program saves between
-/// that and the rename, an instant later, isn't seen: file systems have no way to rename over a file only while it has a
-/// certain content.
-fn replace_untouched(path: &str, bytes: &[u8], known: &Written, of: &[String]) -> Result<bool, String> {
+/// Put `bytes` at `path` only while `of` still match `known`. Check content and revalidate each directory entry when
+/// the new file is ready to take its place, before each try of the rename. A save between revalidation and the rename
+/// can still be overwritten.
+fn replace_untouched(path: &str, bytes: &[u8], known: &Written, of: &[String], disk: Disk<'_>) -> Result<bool, String> {
     let mut untouched = true;
     let put = lightcraft_catalog::safe_file::write_atomic_nosync_if_unchanged(std::path::Path::new(path), bytes, &mut || {
-        untouched = known.untouched(of);
+        untouched = known.check(of, 0, disk).is_some();
         untouched
     });
     match put {
@@ -337,6 +344,8 @@ fn replace_untouched(path: &str, bytes: &[u8], known: &Written, of: &[String]) -
 #[derive(Default)]
 struct Names {
     exact: std::collections::HashSet<String>,
+    /// The first suffix whose image name is not already reserved by this batch.
+    next: std::collections::HashMap<String, usize>,
     /// [`Names::exact`] by [`fold_key`]: the batch's files a name in another case or Unicode
     /// form may be.
     folded: std::collections::HashMap<String, Vec<String>>,
@@ -354,6 +363,20 @@ impl Names {
         files.iter().take(if why == Left::Unknown { 1 } else { files.len() }).for_each(|f| self.add(f));
     }
 
+    fn start(&self, requested: &str) -> usize {
+        self.next.get(requested).copied().unwrap_or(1)
+    }
+
+    fn reserved_image(&mut self, requested: &str, suffix: usize, path: &str) -> bool {
+        if !self.exact.contains(path) {
+            return false;
+        }
+        if suffix == self.start(requested) {
+            self.next.insert(requested.to_owned(), suffix + 1);
+        }
+        true
+    }
+
     /// Whether `path` is one of them, including aliases on disks that don't distinguish case or Unicode forms.
     fn has(&self, disk: Disk<'_>, path: &str) -> bool {
         self.exact.contains(path) || self.folded.get(&fold_key(path)).is_some_and(|ours| ours.iter().any(|f| (disk.same_file)(f, path)))
@@ -361,12 +384,17 @@ impl Names {
 }
 
 /// `requested`, then the same name with `-2`, `-3`, ….
-fn numbered(requested: &str, is_separator: fn(char) -> bool) -> impl Iterator<Item = String> + '_ {
+fn numbered(requested: &str, is_separator: fn(char) -> bool, start: usize) -> impl Iterator<Item = (usize, String)> + '_ {
     let (folder, stem, ext) = split_file_name(requested, is_separator);
-    (1..1_000_000).map(move |n| match (n, ext) {
-        (1, _) => requested.to_owned(),
-        (n, None) => format!("{folder}{stem}-{n}"),
-        (n, Some(ext)) => format!("{folder}{stem}-{n}.{ext}"),
+    (start..1_000_000).map(move |n| {
+        (
+            n,
+            match (n, ext) {
+                (1, _) => requested.to_owned(),
+                (n, None) => format!("{folder}{stem}-{n}"),
+                (n, Some(ext)) => format!("{folder}{stem}-{n}.{ext}"),
+            },
+        )
     })
 }
 
@@ -528,15 +556,21 @@ impl<'a> Placer<'a> {
 
     /// Under [`Conflict::Update`], look what is in each photo's place before any is made: one whose file is up to date
     /// needn't be, nor one whose file stays anyway. [`Placer::place`] decides again on what it finds then.
-    pub(super) fn look(&mut self, items: &mut [PreparedExport]) {
+    pub(super) fn look(&mut self, items: &mut [PreparedExport], cancelled: &mut dyn FnMut() -> bool) -> bool {
         self.known = items.first().map(|item| item.known.clone()).unwrap_or_default();
         if self.o.conflict != Conflict::Update {
-            return;
+            return true;
+        }
+        if cancelled() {
+            return false;
         }
         self.known.refresh();
         let is_separator = path_separator(self.disk);
         let mut taken = Names::default();
         for item in items {
+            if cancelled() {
+                return false;
+            }
             let requested = match &self.to.exact {
                 Some(path) => path.clone(),
                 None => match self.folder_for(&item.file_name, item.source_dir.as_deref(), Some(&item.subfolder)) {
@@ -544,7 +578,13 @@ impl<'a> Placer<'a> {
                     Err(_) => continue,
                 },
             };
-            for file in numbered(&requested, is_separator) {
+            for (suffix, file) in numbered(&requested, is_separator, taken.start(&requested)) {
+                if cancelled() {
+                    return false;
+                }
+                if taken.reserved_image(&requested, suffix, &file) {
+                    continue;
+                }
                 let files = group(&file, item.sidecars().iter().copied(), is_separator);
                 if files.iter().any(|f| taken.has(self.disk, f)) {
                     continue;
@@ -553,15 +593,16 @@ impl<'a> Placer<'a> {
                     files.iter().for_each(|f| taken.add(f));
                     break;
                 }
-                if self.known.of_another(&files, self.disk, item.photo) {
-                    continue;
+                let Ok(written) = self.known.target(&files, self.disk, item.photo) else { continue };
+                match written {
+                    Some(written) => taken.add_left(&written.protected_files(&files), Left::UpToDate),
+                    None => taken.add_left(&files, Left::Unknown),
                 }
-                let written = self.known.get(&file);
-                taken.add_left(&files, if written.is_some() { Left::UpToDate } else { Left::Unknown });
-                item.found = Some(Found { files, written });
+                item.found = Some(Found { files });
                 break;
             }
         }
+        !cancelled()
     }
 
     /// The folder photo `name` (its original in `source_dir`) is written to: the batch's folder or
@@ -584,6 +625,14 @@ impl<'a> Placer<'a> {
         };
         let sub = subfolder.map(clean_subfolder).unwrap_or_else(|| expand_subfolder(&self.o.subfolder, None, None));
         Ok(if sub.is_empty() { base } else { join_path(&base, &sub) })
+    }
+
+    /// Publish the record under the folder lock, in the same order as the files.
+    fn record(&mut self, written: Option<Written>, before: Option<&Written>, update: bool) {
+        if let Some(written) = written {
+            self.known.save(self.known.with_beside(written, before, self.disk, update));
+            self.recorded += 1;
+        }
     }
 
     /// Place photo `photo`'s export result (file `name`, its original in `source_dir`): write it
@@ -629,18 +678,15 @@ impl<'a> Placer<'a> {
         let group = |main: &str| group(main, e.sidecars.iter().map(|(ext, _)| *ext), is_separator);
         let requested = exact.map_or_else(|| join_path(dir, &e.file_name), str::to_owned);
         let mut file = requested.clone();
-        // (while the folder is locked, so that the record has two exports of a file in the order they wrote it)
-        let mut record = |files: &[String], over: bool| {
-            if let Some(written) = Written::new(photo, made_from, &contents(files, &e)) {
-                self.known.save(if over { self.known.with_beside(written, self.disk) } else { written });
-                self.recorded += 1;
-            }
-        };
+        let mut skipped_files = Vec::new();
         let written = (|| {
             if exact.is_some() {
                 exact_target_refusal(&requested, guard, is_separator)?;
             }
-            for name in numbered(&requested, is_separator) {
+            for (suffix, name) in numbered(&requested, is_separator, self.taken.start(&requested)) {
+                if self.taken.reserved_image(&requested, suffix, &name) {
+                    continue;
+                }
                 file = name;
                 let files = group(&file);
                 if files[1..].iter().any(|p| p.eq_ignore_ascii_case(&file)) {
@@ -662,49 +708,60 @@ impl<'a> Placer<'a> {
                 let mut known = None;
                 if update && busy {
                     self.known.refresh();
-                    if self.known.of_another(&files, self.disk, photo) {
-                        continue;
-                    }
-                    known = self.known.get(&file);
-                    if known.is_none() {
+                    let Ok(written) = self.known.target(&files, self.disk, photo) else { continue };
+                    if written.is_none() {
                         return Ok(Err(Left::Unknown));
                     }
+                    known = written;
                 }
                 let known = known.as_ref();
                 let replace = conflict == Conflict::Overwrite || known.is_some();
                 if !busy || replace {
                     let _lock = if update { None } else { locked()? };
+                    let before = if conflict == Conflict::Overwrite && busy {
+                        self.known.refresh();
+                        self.known.get(&file, self.disk).filter(|before| before.is_of(photo))
+                    } else {
+                        None
+                    };
+                    let before = known.or(before.as_ref());
+                    let protected = known.map_or_else(|| files.clone(), |written| written.protected_files(&files));
                     // Recheck the whole group after probing and waiting for other writers.
                     for f in &files {
                         guard.check(Path::new(f))?;
                     }
+                    let new = contents(&files, &e);
                     if let Some(written) = known {
-                        if !written.untouched(&files) {
+                        let Some(complete) = written.check(&protected, files.len(), self.disk) else {
+                            skipped_files = protected;
                             return Ok(Err(Left::Changed));
-                        }
+                        };
                         // the same after all: the file keeps its date, and the record says what it is up to date with
-                        if written.complete(&file) && written.same_content(&contents(&files, &e)) {
-                            record(&files, true);
+                        if complete && written.same_content(&new, self.disk) {
+                            self.record(Written::new(photo, made_from, &new), before, update);
+                            skipped_files = protected;
                             return Ok(Err(Left::UpToDate));
                         }
                     }
                     if let Some(publish) = self.disk.publish_new.filter(|_| !replace) {
                         match publish_group(publish, &file, &files[1..], &e) {
                             Ok(()) => {
-                                record(&files, false);
+                                self.record(Written::new(photo, made_from, &new), None, update);
                                 return Ok(Ok(files));
                             }
                             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
                             Err(err) => return Err(format!("{file}: {err}")),
                         }
                     } else {
-                        let new = contents(&files, &e);
-                        match put_group(self.write, &new, known.filter(|_| self.disk.publish_new.is_some())) {
+                        match put_group(self.write, &new, known, &protected, self.disk) {
                             Put::All => {
-                                record(&files, busy);
+                                self.record(Written::new(photo, made_from, &new), before, update);
                                 return Ok(Ok(files));
                             }
-                            Put::Changed => return Ok(Err(Left::Changed)),
+                            Put::Changed => {
+                                skipped_files = protected;
+                                return Ok(Err(Left::Changed));
+                            }
                             Put::Stopped(0, err) => return Err(err),
                             // The image is there: its names stay this photo's, so a later photo of the batch
                             // doesn't replace it. It is not published: sidecars come only with an original
@@ -712,9 +769,7 @@ impl<'a> Placer<'a> {
                             // What was written is recorded, so that a later Update can finish it.
                             Put::Stopped(done, err) => {
                                 files.iter().for_each(|f| self.taken.add(f));
-                                self.known.refresh();
-                                let before = self.known.get(&file).filter(|before| before.is_of(photo));
-                                if let Some(written) = Written::unfinished(photo, &new[..done], before.as_ref()) {
+                                if let Some(written) = Written::unfinished(photo, &new[..done], before, self.disk) {
                                     self.known.save(written);
                                 }
                                 return Err(err);
@@ -733,7 +788,10 @@ impl<'a> Placer<'a> {
             Ok(Err(why)) => {
                 let mut entry = json!({"skipped": file});
                 if conflict == Conflict::Update {
-                    self.taken.add_left(&group(&file), why);
+                    if skipped_files.is_empty() {
+                        skipped_files = group(&file);
+                    }
+                    self.taken.add_left(&skipped_files, why);
                     entry["reason"] = json!(why.reason());
                 }
                 self.out.push(entry);
@@ -782,8 +840,8 @@ mod tests {
         let made_from = MadeFrom { hash: lightcraft_preview::Hash128(0), proxy: false };
         let known = Written::new(PhotoId(1), made_from, &[(&path, b"ours")]).unwrap();
         let of = std::slice::from_ref(&path);
-        assert_eq!(replace_untouched(&path, b"new", &known, of), Ok(true));
-        assert_eq!(replace_untouched(&path, b"newer", &known, of), Ok(false));
+        assert_eq!(replace_untouched(&path, b"new", &known, of, Disk::native()), Ok(true));
+        assert_eq!(replace_untouched(&path, b"newer", &known, of, Disk::native()), Ok(false));
         assert_eq!(std::fs::read(&file).unwrap(), b"new");
         let _ = std::fs::remove_file(&file);
     }
@@ -798,16 +856,82 @@ mod tests {
         std::fs::write(&sidecar, b"sidecar").unwrap();
         let made_from = MadeFrom { hash: lightcraft_preview::Hash128(0), proxy: false };
         let known = Written::new(PhotoId(1), made_from, &[(&image, b"image"), (&sidecar, b"sidecar")]).unwrap();
-        let put = |files: &[(&str, &[u8])]| put_group(&mut |_, _| Err("not over anything".into()), files, Some(&known));
+        let put = |files: &[(&str, &[u8])]| {
+            let outputs = files.iter().map(|(path, _)| (*path).to_owned()).collect::<Vec<_>>();
+            let disk = Disk::native();
+            put_group(&mut |_, _| Err("not over anything".into()), files, Some(&known), &known.protected_files(&outputs), disk)
+        };
 
         std::fs::write(&sidecar, b"retouched elsewhere").unwrap();
         assert!(matches!(put(&[(&image, b"new"), (&sidecar, b"new sidecar")]), Put::Changed));
+        assert_eq!(std::fs::read(&image).unwrap(), b"image");
+        assert_eq!(std::fs::read(&sidecar).unwrap(), b"retouched elsewhere");
+        assert!(matches!(put(&[(&image, b"new")]), Put::Changed));
         assert_eq!(std::fs::read(&image).unwrap(), b"image");
         assert_eq!(std::fs::read(&sidecar).unwrap(), b"retouched elsewhere");
         std::fs::write(&sidecar, b"sidecar").unwrap();
         assert!(matches!(put(&[(&image, b"new"), (&sidecar, b"new sidecar")]), Put::All));
         assert_eq!(std::fs::read(&sidecar).unwrap(), b"new sidecar");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_replacement_during_the_final_content_hash_is_kept() {
+        use crate::export::record::inspection_fault::{self, Step};
+        use std::{cell::Cell, path::Path, rc::Rc};
+
+        let dir = crate::tests::TestDir::new("export-final-hash");
+        let disk = Disk::native();
+        let made_from = MadeFrom { hash: lightcraft_preview::Hash128(0), proxy: false };
+        for change_while_hashing in ["shot.jpg", "shot.xmp"] {
+            let [image, sidecar] = ["shot.jpg", "shot.xmp"].map(|name| dir.join(name).to_string_lossy().into_owned());
+            let original = vec![b'a'; (1 << 20) + 1];
+            std::fs::write(&image, &original).unwrap();
+            std::fs::write(&sidecar, b"sidecar").unwrap();
+            let known = Written::new(PhotoId(1), made_from, &[(&image, &original), (&sidecar, b"sidecar")]).unwrap();
+            let replaced = Rc::new(Cell::new(false));
+            let during_hash = replaced.clone();
+            let target = image.clone();
+            let result = inspection_fault::with(
+                Box::new(move |path, step| {
+                    // Replace the image during its hash, or after its hash while reading the XMP.
+                    if step == Step::HashChunk && path.ends_with(change_while_hashing) && !during_hash.replace(true) {
+                        lightcraft_catalog::safe_file::write_atomic_nosync(Path::new(&target), b"external save")?;
+                    }
+                    Ok(())
+                }),
+                || replace_untouched(&image, b"new image", &known, &[image.clone(), sidecar.clone()], disk),
+            );
+            assert!(replaced.get());
+            assert_eq!(result, Ok(false));
+            assert_eq!(std::fs::read(&image).unwrap(), b"external save");
+            assert_eq!(std::fs::read(&sidecar).unwrap(), b"sidecar");
+        }
+    }
+
+    #[test]
+    fn a_final_inspection_error_keeps_the_destination() {
+        use crate::export::record::inspection_fault::{self, Step};
+
+        let dir = crate::tests::TestDir::new("export-final-inspection");
+        let path = dir.join("shot.jpg").to_string_lossy().into_owned();
+        std::fs::write(&path, b"ours").unwrap();
+        let made_from = MadeFrom { hash: lightcraft_preview::Hash128(0), proxy: false };
+        let known = Written::new(PhotoId(1), made_from, &[(&path, b"ours")]).unwrap();
+        let group = std::slice::from_ref(&path);
+        let disk = Disk::native();
+        assert_eq!(known.check(group, 1, disk), Some(true));
+        let result = inspection_fault::with(
+            Box::new(|_, step| {
+                if step == Step::Inspect {
+                    return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "injected metadata failure"));
+                }
+                Ok(())
+            }),
+            || replace_untouched(&path, b"new", &known, group, disk),
+        );
+        assert_eq!(result, Ok(false));
+        assert_eq!(std::fs::read(&path).unwrap(), b"ours");
     }
 
     #[test]

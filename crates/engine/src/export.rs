@@ -26,7 +26,7 @@ mod watermark;
 
 #[cfg(test)]
 use batch::run_batch_with;
-pub use batch::{PublishedBatch, run_batch_with_history};
+pub use batch::{BatchStep, PublishedBatch, run_batch_with_history, run_batch_with_history_cancellable};
 pub use batch::{all_failed, counts, export_parallelism, run_batch};
 pub use encoding::{
     encode_deep, encode_gain_map_jpeg, encode_image, encode_rendered, encode_with_metadata, export_metadata, named_space, output_sharpen,
