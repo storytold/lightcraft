@@ -63,9 +63,9 @@ every PR would edit and conflict on. A row marked ✅ that is wrong or incomplet
 | Y. Menus | 89 | 2 | 3 | 8 | 46/47 (98%) | 23/23 (100%) |
 | Z. Keyboard shortcuts (desktop) | 76 | 6 | 2 | 1 | 49/52 (94%) | 24/26 (92%) |
 | Lightroom Classic extras | 45 | 26 | 17 | 8 | — | 24/27 (89%) |
-| **Total** | 427 | 82 | 48 | 35 | 190/203 (94%) | 147/164 (90%) |
+| **Total** | 427 | 83 | 47 | 35 | 190/203 (94%) | 147/164 (90%) |
 
-Weighted completion (✅ = 1, 🟡 = ½, 🚫 left out): **84.0%** of 557 in-scope rows — P0 96.8% of 203 · P1 93.9% of 164 · P2 61.6% of 189.
+Weighted completion (✅ = 1, 🟡 = ½, 🚫 left out): **84.1%** of 557 in-scope rows — P0 96.8% of 203 · P1 94.2% of 164 · P2 61.6% of 189.
 
 Headless ([RFC-0052](https://github.com/storytold/craft-contrib/blob/main/rfcs/0052-headless-reach.md), computed from the `cmd:` references): **201 yes**, 0 no (window 0, os 0, engine-gap 0), 0 partial, 391 unknown of 592 rows.
 <!-- /parity:summary -->
