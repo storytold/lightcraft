@@ -354,10 +354,12 @@ impl Catalog {
         let raws = self.raw_shots(sets.iter().flatten().chain(&loose));
         for set in sets.iter_mut() {
             let as_raws = set.iter().map(|id| if self.is_raw(*id) { Some(*id) } else { self.raw_beside(*id, &raws) });
-            if let Some(as_raws) = as_raws.collect() {
-                *set = as_raws;
+            if let Some(as_raws) = as_raws.collect::<Option<Vec<PhotoId>>>() {
+                *set = self.one_per_file(&as_raws);
             }
         }
+        // (two images of one shot are no bracket: its raw stays among the unstacked photos)
+        sets.retain(|set| set.len() >= 2);
         let mut sets_of: HashMap<PhotoId, Vec<usize>> = HashMap::new();
         for (i, set) in sets.iter().enumerate() {
             set.iter().for_each(|id| sets_of.entry(*id).or_default().push(i));
@@ -986,7 +988,14 @@ mod tests {
         for order in [&all, &raws_first] {
             assert_eq!(c.bracket_sets(order), vec![raws.clone()], "a stack of two of the raws, and one of all the JPEGs");
         }
-        assert_eq!(c.bracket_sets(&jpegs), vec![jpegs], "the raws weren't asked for");
+        assert_eq!(c.bracket_sets(&jpegs), vec![jpegs.clone()], "the raws weren't asked for");
+        c.apply(Op::RemoveStack { id: two }).unwrap();
+        c.apply(Op::RemoveStack { id: of_jpegs }).unwrap();
+        let tiff = frame(&mut c, "DSC_0.tif", "10:00:00", isos[0], None);
+        let of_one_shot = c.alloc_stack_id();
+        c.apply(Op::AddStack { stack: Stack { id: of_one_shot, photos: vec![jpegs[0], tiff], collapsed: false } }).unwrap();
+        assert_eq!(c.bracket_sets(&[raws[0], jpegs[0]]), Vec::<Vec<PhotoId>>::new(), "two images of one shot");
+        assert_eq!(c.bracket_sets(&all), vec![raws], "its raw is still a frame of the bracket");
     }
 
     #[test]
