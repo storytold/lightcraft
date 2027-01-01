@@ -8,6 +8,7 @@ use craft::ui::display::{Shade, Text};
 use craft::ui::pickers::Select;
 use craft::ui::text::{NumberField, TextField};
 use craft::ui::value_drag::Slider;
+use lightcraft_catalog::PhotoId;
 use lightcraft_engine::export::{ExportOptions, Resize};
 use serde_json::json;
 
@@ -40,6 +41,17 @@ pub(super) fn field<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egu
 
 /// Each radio option remains independently addressable, with one roving keyboard group.
 pub(super) fn choices<V: PartialEq + Copy + Send + Sync + 'static>(ui: &mut egui::Ui, label: &str, id: &str, options: &[(V, &str)], value: &mut V) {
+    choices_with_disabled(ui, label, id, options, value, None);
+}
+
+fn choices_with_disabled<V: PartialEq + Copy + Send + Sync + 'static>(
+    ui: &mut egui::Ui,
+    label: &str,
+    id: &str,
+    options: &[(V, &str)],
+    value: &mut V,
+    disabled: Option<(V, &str)>,
+) {
     let body = |ui: &mut egui::Ui, _: &mut craft::ui::contract::BodyCx<'_>| {
         let columns = if id == "exportWmAnchor" { 3 } else { options.len().max(1) };
         ui.vertical(|ui| {
@@ -47,7 +59,11 @@ pub(super) fn choices<V: PartialEq + Copy + Send + Sync + 'static>(ui: &mut egui
                 ui.horizontal_wrapped(|ui| {
                     for (col, (value, label)) in options.iter().enumerate() {
                         let i = row * columns + col;
-                        let response = Radio::new(*value).id_salt((id, i)).label(crate::i18n::tr(label).to_owned()).show(ui);
+                        let mut radio = Radio::new(*value).id_salt((id, i)).label(crate::i18n::tr(label).to_owned());
+                        if let Some((_, reason)) = disabled.filter(|(option, _)| option == value) {
+                            radio = radio.enabled(false).tooltip(reason.to_owned()).description(reason);
+                        }
+                        let response = radio.show(ui);
                         register(format!("button:{id}-{i}"), &response);
                     }
                 });
@@ -183,16 +199,20 @@ pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: 
         ui.disable();
     }
     let Dialog::Export { opts, full_size, resize, preset_name, limit_kb, dir, photos } = dlg else { return };
+    let held = photos.as_ref().map(|(_, ids)| ids.as_slice());
     let n = photos.as_ref().map_or_else(|| app.session.selection.ids.len().max(1), |(_, ids)| ids.len());
-    ui.label(egui::RichText::new(crate::i18n::tr_format!("{n} photo{}", if n == 1 { "" } else { "s" }, n = n)).color(t.text_dim));
+    let count = crate::i18n::tr_format!("{n} photo{}", if n == 1 { "" } else { "s" }, n = n);
+    // (photos of a library that is no longer open: their ids name others now, or none)
+    let here = app.session.library_generation();
+    let sized: Option<&[PhotoId]> = photos.as_ref().map(|(library, ids)| if *library == here { ids.as_slice() } else { &[] });
+    super::size_estimate::show(app, ui, t, count, &export_dialog_params(opts, *full_size, resize, *limit_kb), sized);
     export_preset_row(app, ui, opts, full_size, resize, limit_kb);
     ui.add_space(gap.row);
-    export_format_rows(ui, t, opts);
+    export_format_rows(app, ui, t, opts, held);
     export_color_rows(ui, t, opts);
     export_quality_rows(ui, t, opts, limit_kb);
     if opts.format.is_rendered() {
         export_size(ui, full_size, resize, &mut opts.ppi);
-        let held = photos.as_ref().map(|(_, ids)| ids.as_slice());
         if opts.format == lightcraft_engine::export::ExportFormat::Jpeg && *limit_kb > 0 && size_limit_tight(app, held, *full_size, resize, *limit_kb)
         {
             export_limit_warning(ui, t);
@@ -258,7 +278,7 @@ fn export_preset_row(
 }
 
 /// Export dialog: the format, its variants and the bit depth.
-fn export_format_rows(ui: &mut egui::Ui, t: &Tokens, opts: &mut ExportOptions) {
+fn export_format_rows(app: &LightcraftApp, ui: &mut egui::Ui, t: &Tokens, opts: &mut ExportOptions, held: Option<&[PhotoId]>) {
     use lightcraft_engine::export::ExportFormat as F;
     let before = opts.format;
     // "Rendered DNG" is a DNG option (below), not a format of its own in this list
@@ -284,7 +304,25 @@ fn export_format_rows(ui: &mut egui::Ui, t: &Tokens, opts: &mut ExportOptions) {
         opts.format = shown;
     }
     if matches!(opts.format, F::Dng | F::RenderedDng) {
-        choices(ui, "DNG of", "exportDngKind", &[(F::Dng, "Raw data"), (F::RenderedDng, "Rendered photo")], &mut opts.format);
+        let selection = &app.session.selection;
+        let ids = held.unwrap_or(if selection.ids.is_empty() { selection.active.as_slice() } else { &selection.ids });
+        let mut targets = ids.iter().filter_map(|id| app.session.catalog.photo(*id)).peekable();
+        let reason = if targets.peek().is_none() {
+            Some(crate::i18n::tr("Rendered photo is selected. There are no export photos in the catalog."))
+        } else if targets.all(|photo| photo.develops_raw()) {
+            None
+        } else {
+            Some(crate::i18n::tr("Rendered photo is selected. Raw data requires readable RAW sensor data for every photo in the batch."))
+        };
+        let disabled = reason.map(|reason| (F::Dng, reason));
+        if disabled.is_some() {
+            opts.format = F::RenderedDng;
+        }
+        choices_with_disabled(ui, "DNG of", "exportDngKind", &[(F::Dng, "Raw data"), (F::RenderedDng, "Rendered photo")], &mut opts.format, disabled);
+        if let Some((_, reason)) = disabled {
+            let note = ui.label(egui::RichText::new(reason).color(t.text_dim));
+            crate::widgets::announce_live(&note);
+        }
     }
     if !opts.format.is_rendered() {
         let note = if opts.format == F::Dng {
@@ -451,7 +489,6 @@ fn export_output_rows(
 /// A batch follows grid order. Avoid rebuilding the ordered selection on every
 /// paint and layout pass of the dialog, especially for a large library.
 fn first_export_photo(app: &mut LightcraftApp, ui: &egui::Ui) -> Option<lightcraft_catalog::PhotoId> {
-    use lightcraft_catalog::PhotoId;
     use std::sync::Arc;
     match app.session.selection.ids.as_slice() {
         [] => return app.session.active(),

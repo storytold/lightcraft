@@ -80,6 +80,13 @@ fn not_written(why: &str) -> io::Error {
     io::Error::other(format!("the catalog log could not be written: {why}"))
 }
 
+fn receive<T>(rx: Receiver<io::Result<T>>) -> io::Result<T> {
+    rx.recv_timeout(WAIT).map_err(|e| match e {
+        RecvTimeoutError::Timeout => io::Error::new(io::ErrorKind::TimedOut, "the drive took over a minute to write the catalog log"),
+        RecvTimeoutError::Disconnected => stopped(),
+    })?
+}
+
 impl LogWriter {
     /// A writer for `name` in the folder (`None` when no thread can start: the store then writes itself).
     pub(crate) fn start(folder: OpenedFolder, name: &str, expected: Option<u64>) -> Option<LogWriter> {
@@ -97,12 +104,13 @@ impl LogWriter {
     }
 
     fn ask<T>(&self, make: impl FnOnce(Sender<io::Result<T>>) -> Msg) -> io::Result<T> {
+        receive(self.request(make)?)
+    }
+
+    fn request<T>(&self, make: impl FnOnce(Sender<io::Result<T>>) -> Msg) -> io::Result<Receiver<io::Result<T>>> {
         let (tx, rx) = channel();
         self.send(make(tx))?;
-        rx.recv_timeout(WAIT).map_err(|e| match e {
-            RecvTimeoutError::Timeout => io::Error::new(io::ErrorKind::TimedOut, "the drive took over a minute to write the catalog log"),
-            RecvTimeoutError::Disconnected => stopped(),
-        })?
+        Ok(rx)
     }
 
     /// Hand `data` over (never waits for the drive). Refused while bytes handed over before can't
@@ -135,6 +143,12 @@ impl LogWriter {
     /// bytes are still held and retried).
     pub(crate) fn flush(&self) -> io::Result<()> {
         self.ask(Msg::Flush)
+    }
+
+    /// Enqueue the same barrier as `flush`, leaving the caller free to wait elsewhere.
+    pub(crate) fn flush_later(&self) -> io::Result<crate::store::FlushLog> {
+        let rx = self.request(Msg::Flush)?;
+        Ok(Box::new(move || receive(rx)))
     }
 
     /// Records handed over that can't be written yet, and why (`None`: nothing is held back by a
@@ -225,7 +239,7 @@ impl Writer {
         }
         self.hook(crate::fault::Step::Write)?;
         let (mut f, good) = self.open()?;
-        let written = f.write_all(&self.held).and_then(|()| self.hook(crate::fault::Step::Sync)).and_then(|()| f.sync_data());
+        let written = f.write_all(&self.held).and_then(|()| self.hook(crate::fault::Step::Sync)).and_then(|()| crate::safe_file::sync_data_file(&f));
         self.torn = written.is_err().then_some(f);
         written?;
         self.good = Some(good.saturating_add(self.held.len() as u64));
@@ -263,7 +277,7 @@ impl Writer {
             return Err(io::Error::other("the log changed before truncate: a snapshot must replace it"));
         }
         f.set_len(len)?;
-        f.sync_all()?;
+        crate::safe_file::sync_file(&f)?;
         self.good = Some(len);
         self.held.clear();
         Ok(())
@@ -276,7 +290,7 @@ impl Writer {
         let written = (|| {
             file.write_all(data)?;
             self.hook(crate::fault::Step::Sync)?;
-            file.sync_all()?;
+            crate::safe_file::sync_file(&file)?;
             crate::store::check_staging(&self.folder, &self.tmp, &file)?;
             crate::safe_file::rename_over(&self.tmp, &self.path, Some(&file))
         })();

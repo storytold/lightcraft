@@ -34,17 +34,15 @@ pub(super) struct AutoRead {
 /// An Auto `(temp, tint)` and the conversion of a negative it was worked out on.
 struct Measured {
     wb: (f64, f64),
-    /// The `negative` settings of the photo that converts a negative; `None`: the Auto is that of the source as it is.
-    negative: Option<lightcraft_develop::Negative>,
+    /// What the positive of a photo that converts a negative depends on ([`lightcraft_pipeline::negative::cache_key`]);
+    /// `None`: the Auto is that of the source as it is.
+    negative: Option<String>,
 }
 
 impl Measured {
     /// Whether the settings `d` give the positive this Auto was worked out on.
     fn fits(&self, d: &lightcraft_develop::DevelopSettings) -> bool {
-        match &self.negative {
-            None => !lightcraft_pipeline::negative::enabled(d),
-            Some(n) => lightcraft_pipeline::negative::enabled(d) && d.negative == *n,
-        }
+        self.negative == lightcraft_pipeline::negative::cache_key(d)
     }
 }
 
@@ -99,7 +97,7 @@ impl AutoRead {
                 continue;
             }
             let wb = lightcraft_pipeline::auto::auto_wb(&lightcraft_pipeline::negative::positive(&src.image, d), info);
-            let negative = lightcraft_pipeline::negative::enabled(d).then(|| d.negative.clone());
+            let negative = lightcraft_pipeline::negative::cache_key(d);
             measured.push(Measured { wb, negative });
         }
         if ds.is_empty() {

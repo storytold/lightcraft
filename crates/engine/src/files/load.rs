@@ -88,13 +88,13 @@ fn denoised_camera_rgb(raw: &lightcraft_raw::RawImage, spec: &DenoiseSpec, facto
 /// own multipliers (green 1) and scaled so 1 is the sensor's full range (the white level is the top of the data when
 /// the frame is clipped, a little below full range), so the matrix recorded here takes that camera RGB to the decoded
 /// pixels. `for_look`: the decode leaves the starting colour's hue/saturation table out.
-/// `None` without the file's multipliers.
+/// `exposure` is the gain applied by the look. `None` without the file's multipliers.
 fn look_camera_rgb(
     raw: &lightcraft_raw::RawImage,
     t: &lightcraft_raw::color::CameraTransform,
     look: Option<&crate::camera_preview::CameraLook>,
     model: String,
-    dynamic_range: Option<u32>,
+    exposure: f32,
     for_look: bool,
 ) -> Option<lightcraft_pipeline::looks::CameraRgb> {
     let own = raw.wb_multipliers.filter(|m| m.iter().all(|v| v.is_finite() && *v > 0.0))?;
@@ -110,13 +110,7 @@ fn look_camera_rgb(
     let m = look.map_or(t.matrix, |l| l.matrix.mul(&t.matrix)).mul(&lightcraft_color::Mat3::diag(wb[0], wb[1], wb[2]));
     let matrix = lightcraft_color::Mat3(m.0.map(|r| r.map(|v| v * k))).to_f32();
     let hue_sat = look.and_then(|l| l.hue_sat.clone()).map(std::sync::Arc::new);
-    Some(lightcraft_pipeline::looks::CameraRgb {
-        model,
-        matrix,
-        deferred: for_look,
-        hue_sat,
-        exposure: dynamic_range.map_or(1.0, |dr| dr as f32 / 100.0),
-    })
+    Some(lightcraft_pipeline::looks::CameraRgb { model, matrix, deferred: for_look, hue_sat, exposure })
 }
 
 /// Decode `bytes` into the picture the pipeline takes, with its denoised twin when `denoise` asks for one;
@@ -151,6 +145,9 @@ fn load_bytes_now(
             }
             Err(Err(e)) => return Err(e),
         };
+        // the exposure bias a RAF's header records: the decoder keeps its negative as the baseline exposure, 0 when the
+        // file has none (read before a camera profile replaces `raw.color`)
+        let raw_exposure_bias = Some(-raw.color.baseline_exposure).filter(|b| *b != 0.0);
         // single outlier photosites, replaced in the mosaic before anything is developed from it (#1345)
         if with.outliers {
             let t = web_time::Instant::now();
@@ -162,6 +159,9 @@ fn load_bytes_now(
         // Embedded lens corrections are applied by the pipeline ("Enable Profile Corrections"), not baked in
         // (removed before the camera look's binned sensor proxy too, which needs an empty `OpcodeList3`).
         let info = raw.info();
+        // (a smaller copy's size is its own; the picture's is the main image's)
+        let main = if used_reduced { lightcraft_raw::probe_info(&bytes).ok().map(|main| main.developed_size()) } else { Some(info.developed_size()) };
+        let decoded_size = main.map(|size| upright(size, raw.orientation));
         let lens = crate::lens_profiles::for_raw(&info, || lightcraft_meta::extract(&bytes));
         // the camera look is fitted with the profile the render applies: one chosen by hand over one looked up here, as a
         // looked-up one would be (the share its camera JPEG shows); a file's own correction is what that JPEG shows, so
@@ -222,11 +222,12 @@ fn load_bytes_now(
             },
             || dng_mattes(&bytes, &info),
         );
-        // a camera with measured looks: the dynamic range the camera developed the shot at (its looks start a stop
-        // brighter at DR200)
+        // the exposure metadata measured looks need, while the RAF bytes are still available
         let look_model =
             raw.metadata.model.clone().filter(|m| raw.format != lightcraft_raw::RawFormat::Dng && !crate::camera_looks::for_model(m).is_empty());
-        let dynamic_range = look_model.as_ref().and_then(|_| lightcraft_meta::fujifilm_dynamic_range(&bytes));
+        let look_exposure = look_model
+            .as_deref()
+            .map_or(1.0, |model| crate::camera_looks::exposure(model, raw_exposure_bias, lightcraft_meta::fujifilm_dynamic_range(&bytes)));
         drop(bytes);
         // Previews and thumbnails bin the mosaic straight to (about) the size they need; only
         // larger levels (exports, 1:1) demosaic the whole sensor.
@@ -257,7 +258,7 @@ fn load_bytes_now(
         let tables = lightcraft_raw::profile::ProfileTables::new(&raw.color.profile, lightcraft_raw::color::illuminant_weight(&raw.color, xy));
         let camera_rgb = look_model
             .filter(|_| tables.is_none())
-            .and_then(|model| look_camera_rgb(&raw, &t, camera_look.as_ref(), model, dynamic_range, for_look).map(std::sync::Arc::new));
+            .and_then(|model| look_camera_rgb(&raw, &t, camera_look.as_ref(), model, look_exposure, for_look).map(std::sync::Arc::new));
         let deferred = camera_rgb.as_ref().is_some_and(|c| c.deferred);
         let hue_sat = camera_look.as_ref().and_then(|p| p.hue_sat.as_ref()).filter(|_| !deferred).and_then(crate::camera_preview::HueSat::new);
         let colour = CameraColourModel {
@@ -324,12 +325,19 @@ fn load_bytes_now(
             .flatten()
             .map(Arc::new);
         let local_tone = local_tone(&raw);
-        // From process V18 a curve-less imported profile or an edited DNG that skipped the preview
-        // fit uses the default curve, shifted by the camera's measured exposure offset.
-        let default_tone = dcp.map_or(edited_dng_preview, |p| p.color.profile.tone_curve.is_none()).then(|| {
-            let m = &raw.metadata;
-            lightcraft_pipeline::default_tone::camera_ev(m.make.as_deref().unwrap_or(""), m.model.as_deref().unwrap_or(""))
-        });
+        // From process V22 a curve-less imported profile or an edited DNG that skipped the preview
+        // fit (that one from V18) uses the default curve, shifted by the camera's measured exposure offset.
+        let (make, model) = (raw.metadata.make.as_deref().unwrap_or(""), raw.metadata.model.as_deref().unwrap_or(""));
+        let default_tone = dcp
+            .map_or(edited_dng_preview, |p| p.color.profile.tone_curve.is_none())
+            .then(|| lightcraft_pipeline::default_tone::camera_ev(make, model));
+        // A DNG states its exposure itself (`BaselineExposure`, already in the pixels), so an offset measured on the
+        // camera's own files could count twice there.
+        let default_tone_later = if default_tone.is_some() && raw.format != lightcraft_raw::RawFormat::Dng {
+            lightcraft_pipeline::default_tone::camera_ev_later(make, model)
+        } else {
+            0.0
+        };
         let (temp, tint) = scale.as_shot(balanced_white(&raw.color, xy));
         return Ok((
             img,
@@ -346,15 +354,19 @@ fn load_bytes_now(
                 camera_rgb,
                 camera_tone_rgb,
                 default_tone,
+                fit_discarded: edited_dng_preview && default_tone.is_some(),
+                default_tone_later,
                 mattes,
                 local_tone,
                 proraw,
                 // (the catalog knows the original's size: `media::source_info`)
                 native_long: None,
                 native_size: None,
+                decoded_size,
                 // (the render job's snapshot: `MediaCache::with_profiles`)
                 profiles: Default::default(),
                 alpha: None,
+                embedded_preview: false,
             },
             used_reduced,
         ));
@@ -362,6 +374,7 @@ fn load_bytes_now(
     let d = lightcraft_codecs::decode(&bytes, fit_box(max_edge)).map_err(|e| e.to_string())?;
     drop(bytes);
     let orientation = Orientation::from_exif(d.orientation);
+    let decoded_size = Some(upright((d.source_width as usize, d.source_height as usize), orientation));
     let (img, alpha) = d.into_working_with_alpha();
     // Decoder fits can bring opaque samples back just below 1.0. Keep a plane only
     // when the source has actual transparency, and fit and orient it with the pixels.
@@ -371,7 +384,12 @@ fn load_bytes_now(
         Arc::new(a.into_oriented(orientation))
     });
     let img = if img.width.max(img.height) > max_edge { fit(&img, max_edge, max_edge, Filter::Mitchell) } else { img };
-    Ok((img.into_oriented(orientation), None, SourceInfo { alpha, ..SourceInfo::default() }, false))
+    Ok((img.into_oriented(orientation), None, SourceInfo { alpha, decoded_size, ..SourceInfo::default() }, false))
+}
+
+/// A stored picture's size once it is turned the way its orientation says.
+fn upright((w, h): (usize, usize), orientation: Orientation) -> (usize, usize) {
+    if orientation.swaps_axes() { (h, w) } else { (w, h) }
 }
 
 /// Which white-balance scale a raw is edited on, decided from the file alone, the way the catalog decides it from

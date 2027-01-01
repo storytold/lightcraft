@@ -487,12 +487,12 @@ fn section_bypass_and_local_adjustments_keep_v2_behavior() {
     assert_eq!(render_hash(&src, &info, &on(Process::V4, &s), &req), render_hash(&src, &info, &on(Process::V3, &s), &req));
 }
 
-/// Process V18: a raw on the fitted default curve with no tone fitted to its JPEG still has a camera curve, so the
+/// Process V22: a raw on the fitted default curve with no tone fitted to its JPEG still has a camera curve, so the
 /// V4 operators build and Contrast and Blacks change its render (`light_v3::applies` and `LightOps::new` agree).
 #[test]
 fn contrast_and_blacks_act_on_a_default_curve_raw_without_a_camera_tone() {
     let info = SourceInfo { raw: true, camera_tone: None, default_tone: Some(0.0), ..Default::default() };
-    let base = DevelopSettings { process: Process::V18.version(), ..Default::default() };
+    let base = DevelopSettings { process: Process::V22.version(), ..Default::default() };
     let req = RenderRequest::fit(64, 16);
     let src = &scenes()[0];
     let plain = render(src, &info, &base, &req).image;

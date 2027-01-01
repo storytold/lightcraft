@@ -454,6 +454,43 @@ fn the_selector_source_key_follows_a_chosen_lens_profile() {
     assert!(s.wb_source_key(PhotoId(1)).unwrap() != before, "a chosen lens starts a new load");
 }
 
+/// A photo switched to a measured look is decoded for it, so the selector neither shows nor picks from the plain
+/// decode still in memory, at preview size or full size, and a load made before the switch is not the one it waits for.
+#[test]
+fn the_selector_reads_the_decode_a_look_needs() {
+    let id = PhotoId(1);
+    let info = |deferred| SourceInfo {
+        raw: true,
+        camera_rgb: Some(Arc::new(lightcraft_pipeline::looks::CameraRgb {
+            model: "X-T4".into(),
+            matrix: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            hue_sat: None,
+            deferred,
+            exposure: 1.0,
+        })),
+        ..Default::default()
+    };
+    let mut s = session();
+    let made = Arc::new(Rgb32f::new(8, 8));
+    let (pixels, look_info) = ((*made).clone(), info(true));
+    s.media.look_loader = Some(Arc::new(move |_, _, _| Ok((pixels.clone(), look_info.clone()))));
+    for level in [SourceLevel::Preview, SourceLevel::Full] {
+        s.media.insert_source(id, level, source::DecodedSource::new(made.clone(), Some(info(false))));
+    }
+    let before = s.wb_source_key(id).unwrap();
+    assert!(s.wb_source_cached(id).is_some(), "the plain decode serves a photo without a look");
+    let mut d = (*s.catalog.photo(id).unwrap().develop).clone();
+    d.profile.id = "look:x-t4/velvia".into();
+    s.catalog.apply(Op::SetDevelop { id, settings: Arc::new(d), label: "edit".into(), edited: None }).unwrap();
+    assert!(s.wb_source_cached(id).is_none(), "the loupe waits for the look's decode");
+    assert!(s.wb_source_key(id).unwrap() != before, "which is a new load");
+    let deferred = |info: SourceInfo| info.camera_rgb.is_some_and(|c| c.deferred);
+    let (_, picked) = s.wb_source_now(id, true).unwrap();
+    assert!(deferred(picked), "the pick reads the look's decode");
+    let (_, shown) = s.wb_source_cached(id).unwrap();
+    assert!(deferred(shown), "and so does the loupe");
+}
+
 /// A selector load without the denoised picture the photo has on record is not a source renders stand on, but the
 /// loupe still reads its pixels (it did load); another photo's or a forgotten source is not read.
 #[test]
@@ -648,6 +685,7 @@ fn a_render_that_panics_fails_instead_of_never_answering() {
         small: None,
         cache_only: None,
         tone_reference: None,
+        shapes: Default::default(),
     };
     let r = quick.run();
     assert_eq!((r.request_id, r.key), (7, 9));
@@ -752,6 +790,7 @@ fn a_camera_jpeg_decoded_across_a_cache_clear_is_not_kept() {
             small: None,
             cache_only: None,
             tone_reference: None,
+            shapes: Default::default(),
         };
         // the user discards the cache while the job is on its way
         cache.clear();
@@ -770,6 +809,7 @@ fn a_camera_jpeg_decoded_across_a_cache_clear_is_not_kept() {
             small: None,
             cache_only: None,
             tone_reference: None,
+            shapes: Default::default(),
         };
         assert!(quick.run().rendered.is_ok());
         assert!(cache.get_memory(key).is_some(), "on disk {on_disk}: kept when made after the clear");
@@ -925,4 +965,61 @@ fn a_kept_embedded_thumbnail_is_shown_without_asking_whether_the_original_is_onl
     cache.put(super::quick::embedded_thumb_key(key), Arc::new(Rgba8 { width: 4, height: 2, data: vec![[1, 2, 3, 255]; 8] }));
     assert!(s.quick_thumb_job(&job).unwrap().run().rendered.is_ok());
     assert_eq!(ASKED.load(SeqCst), 0, "the file was not looked at");
+}
+
+/// Issue #7278: a raw developed from its sensor data with the camera's local tone mapping on has another
+/// interpretation (so other thumbnail, loupe and variant keys) than before; every other photo keeps its own.
+#[test]
+fn the_camera_local_tone_changes_the_keys_of_a_developed_raw_only() {
+    use super::session::render_interpretation;
+    let off = DevelopSettings::default();
+    let mut on = off.clone();
+    on.profile.camera_local_tone = true;
+    let photo = |format: &str, kind: MediaKind, preview_only: Option<&str>| {
+        let mut p = Photo::new(PhotoId(1), Source::File { path: format!("a.{format}") }, format, format, 6000, 4000, "2026-01-01");
+        p.kind = kind;
+        p.preview_only = preview_only.map(str::to_string);
+        p
+    };
+    // (a raw with a decoder of its own, ORF, and one without)
+    for format in ["DNG", "ORF"] {
+        let raw = photo(format, MediaKind::Raw, None);
+        assert_ne!(render_interpretation(&raw, &on), render_interpretation(&raw, &off), "{format}: developed from the sensor");
+        let embedded = photo(format, MediaKind::Raw, Some("a preview"));
+        assert_eq!(render_interpretation(&embedded, &on), render_interpretation(&embedded, &off), "{format}: shown from its preview");
+    }
+    let jpeg = photo("JPEG", MediaKind::Image, None);
+    assert_eq!(render_interpretation(&jpeg, &on), render_interpretation(&jpeg, &off), "a rendered image");
+    assert_eq!(render_interpretation(&jpeg, &off), 0, "other photos keep their keys");
+}
+
+/// Issue #7278: the camera's own JPEG of an unedited raw never went through the sensor render, so the one kept before
+/// stays its thumbnail, shown for an online-only original without reading it; only the renders are made again.
+#[test]
+fn a_kept_camera_jpeg_of_a_raw_with_the_camera_local_tone_keeps_its_key() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    static READ: AtomicUsize = AtomicUsize::new(0);
+    let mut s = crate::Session::new();
+    s.media.preview_loader = Some(Arc::new(|_: &str, _| {
+        READ.fetch_add(1, SeqCst);
+        None
+    }));
+    s.media.online_only = |_| true;
+    for (id, local_tone) in [(1, true), (2, false)] {
+        let mut raw = Photo::new(PhotoId(id), Source::File { path: "cloud/a.dng".into() }, "a.dng", "DNG", 6000, 4000, "2026-01-01");
+        raw.kind = MediaKind::Raw;
+        raw.proraw_local_tone = local_tone;
+        raw.develop = Arc::new(raw.camera_defaults());
+        assert_eq!(raw.develop.profile.camera_local_tone, local_tone);
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(raw) }).unwrap();
+    }
+    let without = s.thumb_job(PhotoId(2), 256).unwrap();
+    assert_eq!(without.original_keys.embedded, None, "without it the keys are the render's");
+    let job = s.thumb_job(PhotoId(1), 256).unwrap();
+    let kept = job.original_keys.embedded.expect("the camera JPEG has a key of its own");
+    assert_ne!(Some(kept), job.cache.as_ref().map(|c| c.1), "the render's key has the local tone mapping in it");
+    let (cache, _) = job.cache.clone().unwrap();
+    cache.put(super::quick::embedded_thumb_key(kept), Arc::new(Rgba8 { width: 4, height: 2, data: vec![[1, 2, 3, 255]; 8] }));
+    assert!(s.quick_thumb_job(&job).unwrap().run().rendered.is_ok(), "the kept camera JPEG answers");
+    assert_eq!(READ.load(SeqCst), 0, "the original was not read");
 }

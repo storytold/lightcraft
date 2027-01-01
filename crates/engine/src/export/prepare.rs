@@ -1,4 +1,4 @@
-use super::batch::run_batch;
+use super::batch::{PublishedBatch, run_batch_with_history};
 use super::encoding::{encode_gain_map_with_quality, encode_rendered_with_quality, export_metadata, removes_location};
 use super::options::{DestinationMode, ExportFormat};
 use super::params::apple_photos_unsupported;
@@ -26,6 +26,8 @@ pub struct Exported {
     pub limit_quality: Option<u8>,
     /// A Smart Preview supplied the pixels for an export that could keep the original's transparency.
     pub transparency_warning: Option<&'static str>,
+    /// A DNG of the raw data shows the photo darker than its original does under the same settings.
+    pub exposure_warning: Option<&'static str>,
 }
 
 /// Output size of photo `p` under `o` (its cropped full size when `o.resize` is `None`).
@@ -50,6 +52,7 @@ pub fn export_photo(session: &mut crate::Session, id: lightcraft_catalog::PhotoI
 /// thread.
 pub struct PreparedExport {
     pub photo: lightcraft_catalog::PhotoId,
+    pub(super) history: Option<super::HistoryExport>,
     pub file_name: String,
     /// The folder of the photo's original on disk ([`DestinationMode::SameAsOriginal`]); `None`
     /// for a demo photo or one in the browser's storage.
@@ -66,6 +69,8 @@ pub struct PreparedExport {
 
 const SMART_PREVIEW_TRANSPARENCY: &str =
     "This export used a Smart Preview and may have lost transparency. Reconnect the original and export again to preserve transparency.";
+
+const DNG_LOSES_OFFSET: &str = "With the imported camera profile this photo gets an exposure offset that a DNG cannot preserve: opened with that profile, the DNG looks darker than the original.";
 
 struct RenderWork {
     job: crate::media::RenderJob,
@@ -131,6 +136,7 @@ impl RenderWork {
                 location_removed: locations_unknown.map(str::to_string),
                 limit_quality,
                 transparency_warning,
+                exposure_warning: None,
             })
         })
     }
@@ -153,6 +159,8 @@ enum Work {
         dng: Option<DngCompression>,
         /// The photo uses the Infrared camera look, which a DNG of the raw data can't hold.
         infrared: bool,
+        /// The settings use the exposure offset of a camera that has one.
+        offset: bool,
         /// Lossy DNG: JPEG quality and the long edge to scale to (`None`: full size).
         quality: u8,
         lossy_edge: Option<u32>,
@@ -284,8 +292,9 @@ fn album_warning(
     Some(w.to_string())
 }
 
-/// Set up the export of photo `id` at 1-based position `seq` of a batch. (For a whole batch use
-/// [`prepare_batch`]: it looks at the library's originals once.)
+/// Set up the export of photo `id` at 1-based position `seq` of a batch, as the catalog holds it. An edit in progress
+/// on it stays open: files to be published are prepared with [`prepare_batch`], which commits it and looks at the
+/// library's originals once.
 pub fn prepare_export(
     session: &mut crate::Session,
     id: lightcraft_catalog::PhotoId,
@@ -297,13 +306,41 @@ pub fn prepare_export(
     prepare_guarded(session, id, o, seq, guard, None, album_name.as_deref())
 }
 
-/// [`prepare_export`] for each of `ids` in order (`{seq}` = position, from 1).
+/// [`prepare_export`] for an export that stays in memory and that nobody asked for: without the list of the library's
+/// originals, which only a file written to disk is checked against, and never running a model to keep what it makes
+/// in the library (a denoised picture, an AI Defringe correction).
+pub(super) fn prepare_in_memory(session: &mut crate::Session, id: lightcraft_catalog::PhotoId, o: &ExportOptions) -> Result<PreparedExport, String> {
+    let prepare = |session: &mut crate::Session| prepare_guarded(session, id, o, 1, Default::default(), None, None);
+    let mut export = session.denoise_held_only(|session| session.aidefringe_held_only(prepare))?;
+    // (nothing is written, so no History step has to be kept for it)
+    export.history = None;
+    if let Work::Render(r) = &mut export.work {
+        std::iter::once(&mut r.job).chain(&mut r.hdr_job).try_for_each(|job| makes_nothing(session, id, job))?;
+    }
+    Ok(export)
+}
+
+/// `job` unable to make its denoised picture: whether it needs one only the file says, so a missing one is refused
+/// when it runs. (Its AI Defringe correction was set up that way already.)
+fn makes_nothing(session: &crate::Session, id: lightcraft_catalog::PhotoId, job: &mut crate::media::RenderJob) -> Result<(), String> {
+    if let crate::media::SourceRef::File { denoise: Some((spec, _)), .. } = &mut job.source
+        && spec.make.is_some()
+    {
+        spec.make = Some(session.denoise_without_making(id, &job.settings).ok_or(super::NOT_DENOISED)?);
+    }
+    Ok(())
+}
+
+/// [`prepare_export`] for each of `ids` in order (`{seq}` = position, from 1), after committing an edit in progress
+/// on one of them; a batch that can't be prepared leaves it open.
 pub fn prepare_batch(session: &mut crate::Session, ids: &[lightcraft_catalog::PhotoId], o: &ExportOptions) -> Result<Vec<PreparedExport>, String> {
     let guard = std::sync::Arc::new(session.original_guard());
     // the whole batch goes to one dated folder: the time is read once
     let now = super::place::local_now();
     let album_name = export_album_name(session);
-    ids.iter().enumerate().map(|(i, id)| prepare_guarded(session, *id, o, i + 1, guard.clone(), now, album_name.as_deref())).collect()
+    session.prepare_settled(ids, |session| {
+        ids.iter().enumerate().map(|(i, id)| prepare_guarded(session, *id, o, i + 1, guard.clone(), now, album_name.as_deref())).collect()
+    })
 }
 
 fn prepare_guarded(
@@ -365,7 +402,7 @@ fn prepare_guarded(
         let weight = render_weight(full_px, long, job.level, w.saturating_mul(h)).saturating_add(spot_copies);
         // Whether the source has transparency is only known once it is decoded. So refuse here only what
         // the opaque render can't hold; the render refuses a source with transparency that needs too much.
-        let ram = crate::memory::total_ram();
+        let ram = crate::memory::addressable_ram();
         if let Some(why) = too_big_for_memory((w, h), native_px, weight, ram) {
             return Err(format!("{label}: {why}"));
         }
@@ -411,6 +448,7 @@ fn prepare_guarded(
             ),
             dng,
             infrared: crate::media::uses_infrared(p, &p.develop),
+            offset: crate::cmd::convert::uses_camera_offset(&p.develop, |id| session.media.camera_profile_named(id).map(|(_, dcp)| dcp)),
             quality: o.quality,
             lossy_edge: o.resize.is_some().then(|| {
                 let (w, h) = output_size(p, o);
@@ -423,7 +461,8 @@ fn prepare_guarded(
         };
         (work, weight)
     };
-    Ok(PreparedExport { photo: id, file_name, source_dir, subfolder, work, guard, weight })
+    let history = session.prepare_history_export(id);
+    Ok(PreparedExport { photo: id, history, file_name, source_dir, subfolder, work, guard, weight })
 }
 
 /// The folder a photo's original is in, for [`DestinationMode::SameAsOriginal`]. None for a demo
@@ -514,6 +553,17 @@ fn spot_snapshot_bytes(p: &lightcraft_catalog::Photo, s: &lightcraft_develop::De
 }
 
 impl PreparedExport {
+    /// The original file this export reads; `None` when it renders from what is in memory or from a smart preview.
+    pub(super) fn original_read(&self) -> Option<&str> {
+        match &self.work {
+            Work::Render(r) => std::iter::once(&r.job).chain(&r.hdr_job).find_map(|job| match &job.source {
+                crate::media::SourceRef::File { path, .. } => Some(path.as_str()),
+                _ => None,
+            }),
+            Work::File { path, .. } => Some(path),
+        }
+    }
+
     /// A 16-bit or linear float render the GPU will attempt (not a device-profile soft proof, which
     /// the CPU renders): the photos a batch can stage behind one render slot without serialising
     /// CPU renders. A file that can carry transparency, exported to a format that keeps it, doesn't
@@ -587,7 +637,7 @@ impl PreparedExport {
         let file_name = self.file_name;
         match self.work {
             Work::Render(w) => w.render(file_name, &mut || Ok(true))?(),
-            Work::File { path, read, packet, dng, infrared, quality, lossy_edge, label, size, remove_location, locations_unknown } => {
+            Work::File { path, read, packet, dng, infrared, offset, quality, lossy_edge, label, size, remove_location, locations_unknown } => {
                 // (as Convert to DNG does; said here, so the rest of a batch is still exported)
                 if infrared && dng.is_some() {
                     return Err(format!(
@@ -634,12 +684,14 @@ impl PreparedExport {
                         location_removed: locations_unknown.map(str::to_string),
                         limit_quality: None,
                         transparency_warning: None,
+                        exposure_warning: None,
                     });
                 };
                 if lightcraft_raw::probe(&bytes).is_none() {
                     return Err(format!("{label}: DNG export needs a raw photo"));
                 }
                 let mut raw = lightcraft_raw::decode(&bytes).map_err(|e| format!("{label}: {e}"))?;
+                let exposure_warning = (offset && crate::cmd::convert::camera_has_offset(&raw)).then_some(DNG_LOSES_OFFSET);
                 crate::camera_preview::with_starting_colour(&mut raw, &bytes);
                 drop(bytes);
                 let compression = match dng {
@@ -665,6 +717,7 @@ impl PreparedExport {
                     location_removed: locations_unknown.map(str::to_string),
                     limit_quality: None,
                     transparency_warning: None,
+                    exposure_warning,
                 })
             }
         }
@@ -823,7 +876,10 @@ impl crate::Session {
     }
 }
 
-/// Export `ids` in order ([`prepare_batch`] + [`run_batch`]), stopping at the first error.
+/// Export `ids` in order, stopping at the first error and recording the files already written.
+/// A boundary that can't be recorded doesn't fail the export: its files are written, so they are
+/// reported, and the record is logged (a change that was applied but not written stays queued, and
+/// is retried like any other).
 pub fn export_batch(
     session: &mut crate::Session,
     ids: &[lightcraft_catalog::PhotoId],
@@ -832,6 +888,12 @@ pub fn export_batch(
     write: &mut dyn FnMut(&str, &[u8]) -> Result<(), String>,
     disk: super::Disk<'_>,
 ) -> Result<Vec<serde_json::Value>, String> {
+    // (refused here too, before preparing commits an edit in progress)
+    to.validate_count(ids.len())?;
     let items = prepare_batch(session, ids, o)?;
-    run_batch(items, o, to, write, disk, true, &mut |_, _| true)
+    let PublishedBatch { files, history } = run_batch_with_history(items, o, to, write, disk, true, &mut |_, _| true);
+    if let Err(e) = session.record_history_exports(history) {
+        log::warn!("export: the History boundaries of the written files were not saved: {e}");
+    }
+    files
 }

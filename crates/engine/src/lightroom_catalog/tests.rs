@@ -172,6 +172,24 @@ fn a_refused_photo_with_id_zero_leaves_other_virtual_copies_their_master() {
     assert_only_the_sample_imported(&s, &r, true);
 }
 
+/// A refused original with id 0 (a malformed catalog) is left out alone: `masterImage` is 0
+/// for every master, so the catalog's other photos still import.
+#[test]
+fn a_refused_original_with_id_zero_leaves_the_other_masters_alone() {
+    let mut data = sample();
+    let mut refused = data.photos[1].clone();
+    refused.source_id = 0;
+    refused.uuid = "refused".into();
+    refused.path = "/missing/refused.ARW".into();
+    refused.image = row(json!({"id_local":0,"fileFormat":"ARW","fileWidth":20,"fileHeight":10}));
+    refused.original = Original::Refused("it is on another computer".into());
+    data.photos.insert(0, refused);
+    let mut s = crate::Session::new();
+    let r = apply(&mut s, data, false).unwrap();
+    assert_eq!(r["photos"], 2, "the master and its copy: {r}");
+    assert!(s.catalog.photos().all(|p| !matches!(&p.source, Source::File { path } if path.ends_with("refused.ARW"))));
+}
+
 /// A virtual copy of a refused original has no original of its own, so it is refused with it,
 /// even when the catalog gives the copy a path of its own that isn't refused.
 #[test]
@@ -289,6 +307,29 @@ fn a_new_virtual_copy_without_keywords_or_caption_does_not_take_its_masters() {
     let copy = s.catalog.photos().find(|p| p.copy_of.is_some()).unwrap();
     assert!(copy.meta.keywords.is_empty(), "the copy has no keywords in the catalog: {:?}", copy.meta.keywords);
     assert!(copy.meta.caption.is_empty(), "the copy has no caption in the catalog: {:?}", copy.meta.caption);
+}
+/// A new copy starts as its master's record, which may have been edited in the library: the copy has its own settings
+/// from the catalog, so it lists none of its master's History steps and versions.
+#[test]
+fn a_new_virtual_copy_lists_no_edits_of_its_master() {
+    let mut s = crate::Session::new();
+    let mut without_copy = sample();
+    without_copy.photos.retain(|p| p.source_id == 1);
+    let r = apply(&mut s, without_copy, false).unwrap();
+    let master = PhotoId(r["mapping"]["1"].as_u64().unwrap());
+    s.execute("library.select", &json!({"ids": [master.0]})).unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": -2.0})).unwrap();
+    s.execute("version.create", &json!({"name": "Dark"})).unwrap();
+    s.execute("history.restore", &json!({"index": 0})).unwrap();
+    let edited = s.catalog.photo(master).unwrap().clone();
+
+    apply(&mut s, sample(), false).unwrap();
+    let copy = s.catalog.photos().find(|p| p.copy_of == Some(master)).unwrap();
+    assert_ne!(copy.develop, edited.develop, "the copy has settings of its own");
+    assert!(copy.history.is_empty() && copy.history_cursor.is_none(), "{:?}", copy.history);
+    assert!(copy.versions.is_empty(), "{:?}", copy.versions);
+    let now = s.catalog.photo(master).unwrap();
+    assert_eq!((&now.history, &now.versions), (&edited.history, &edited.versions), "the master keeps its own");
 }
 /// The same for a master whose keywords and caption come from its packet: with the catalog's tables read, though empty,
 /// a new copy without a packet of its own has neither. Where they weren't read (the catalog lacks them, or they were
@@ -638,7 +679,12 @@ fn a_content_duplicate_of_a_trashed_photo_or_virtual_copy_is_a_new_live_photo() 
             d.light.shadows = 77.0;
             p.develop = std::sync::Arc::new(d);
             p.edited = Some("earlier".into());
-            p.history.push(lightcraft_catalog::HistoryStep { label: "Other photo's edit".into(), settings: p.develop.clone(), start: false });
+            p.history.push(lightcraft_catalog::HistoryStep {
+                label: "Other photo's edit".into(),
+                settings: p.develop.clone(),
+                start: false,
+                control: None,
+            });
             p.versions.push(lightcraft_catalog::Version {
                 name: "Other photo's version".into(),
                 created: "before".into(),
@@ -2590,10 +2636,12 @@ fn complementary_file_type_imports_reuse_the_complete_recovery_archive() {
     for kind in ["arw", "psd"] {
         let mut job =
             crate::lightroom_job::LightroomJob::new(&mut s, catalog.clone(), false).unwrap().with_file_types(Some(FileTypes::from([kind.into()])));
-        let prepared = job.prepare(&AtomicBool::new(false)).unwrap();
-        assert_eq!(prepared.photo_count(), 1);
-        assert!(prepared.data.photos[0].path.ends_with(kind));
-        let path = prepared.archive_path.unwrap();
+        let cancel = AtomicBool::new(false);
+        let start = job.start(&cancel).unwrap();
+        assert_eq!(start.photo_count(), 1);
+        let batch = job.next_batch(&cancel).unwrap().unwrap();
+        assert!(batch.paths().all(|path| path.ends_with(kind)));
+        let path = start.archive_path().unwrap().to_path_buf();
         let archive = crate::lightroom_fixture::read_archive(&path);
         assert_eq!(archive["photos"].as_array().unwrap().len(), 2, "the recovery copy includes excluded catalog rows");
         assert_eq!(&path, first.get_or_insert_with(|| path.clone()), "another selection must not consume a retention slot");
@@ -2617,9 +2665,11 @@ fn excluded_file_types_are_never_probed_or_imported() {
             assert!(path.ends_with("photo.ArW"), "probed excluded original: {path:?}");
             true
         });
-    let prepared = job.prepare(&AtomicBool::new(false)).unwrap();
-    assert_eq!(prepared.cloud_only.len(), 1);
-    assert_eq!(prepared.photo_count(), 1);
+    let cancel = AtomicBool::new(false);
+    let start = job.start(&cancel).unwrap();
+    assert_eq!(start.photo_count(), 1);
+    let batch = job.next_batch(&cancel).unwrap().unwrap();
+    assert_eq!(batch.cloud_only(), 1);
     for bad in [json!([]), json!("arw"), json!(["*.arw"]), json!(["tif"])] {
         assert!(s.execute("library.importLightroom", &json!({"path": catalog, "fileTypes":bad})).is_err());
         assert!(s.catalog.is_empty());
@@ -4251,6 +4301,8 @@ fn a_later_catalog_row_with_only_metadata_in_its_packet_keeps_the_earlier_rows_s
         r#"crs:ToneCurvePV2012Red="0, NaN""#,
         r#"crs:CropLeft="abc" crs:CropTop="0.1" crs:CropWidth="100""#,
         r#"crs:HasCrop="True" crs:CropLeft="0.8" crs:CropRight="0.2""#,
+        // (the pixels of such a file have its settings, the Upright transform too)
+        r#"crs:AlreadyApplied="True" crs:UprightTransform_0="1,0,0.1,0,1,0,0,0,1""#,
     ] {
         let extra = if extra.is_empty() { String::new() } else { format!(r#"xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" {extra}"#) };
         assert_eq!(later_row_exposure(&extra), -0.75, "{extra:?}: the first row's exposure stays");
@@ -5189,6 +5241,64 @@ fn the_text_defaults_cover_everything_the_text_writes() {
     p.develop = Arc::new(start.merged(&partial).unwrap());
     assert_ne!(*p.develop, start);
     assert_eq!(at_text_defaults(&p, false).unwrap(), start);
+}
+
+fn fixture_catalog() -> Vec<u8> {
+    native_catalog(&photo_tables(("/catalog/", "")))
+}
+
+/// The synchronous import (CLI, MCP): read, batches, collections, one undo step, the index.
+#[test]
+fn import_reads_a_catalog_end_to_end() {
+    let dir = std::env::temp_dir().join(format!("lightcraft-lr-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut s = crate::Session::new().with_fs();
+    s.open_library(dir.join("Library"), false).unwrap();
+    let catalog = dir.join("fixture.lrcat");
+    std::fs::write(&catalog, fixture_catalog()).unwrap();
+    let undo0 = s.undo.len();
+    let report = import(&mut s, &catalog, false).unwrap();
+    assert_eq!(report["photos"], 1, "{report}");
+    assert_eq!(report["missing"].as_array().map(Vec::len), Some(1), "the original is missing: kept for relinking");
+    assert!(report.get("cancelled").is_none());
+    let photo = s.catalog.photos().next().unwrap();
+    assert_eq!((photo.rating, photo.flag), (5, Flag::Pick));
+    assert_eq!(s.undo.len(), undo0 + 1, "one undo step");
+    let index = load_index(Some(&dir.join("Library/Interop/lightroom-index.json"))).unwrap();
+    assert_eq!(index.photos.get("fixture-image"), Some(&photo.id.0));
+    // importing again maps the same photo
+    let again = import(&mut s, &catalog, false).unwrap();
+    assert_eq!(again["mapping"], report["mapping"]);
+    assert_eq!(s.catalog.len(), 1);
+    // (the library's journal writes its snapshot on a thread of its own: dropping the session waits for it)
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The import as a host runs it: the catalog read, every batch added, then the collections.
+fn run_job(s: &mut crate::Session, source: &Path) -> crate::lightroom_job::LightroomCompletion {
+    let cancel = AtomicBool::new(false);
+    let mut job = crate::lightroom_job::LightroomJob::new(s, source.to_path_buf(), false).unwrap();
+    let start = job.start(&cancel).unwrap();
+    let mut import = crate::lightroom_job::LightroomImport::begin(s, start).unwrap();
+    while let Some(batch) = job.next_batch(&cancel) {
+        import.commit(s, batch.unwrap()).unwrap();
+    }
+    import.finish(s, true).unwrap()
+}
+
+#[test]
+fn skipped_images_reach_the_batched_import_report() {
+    use SqlValue::Integer as I;
+    let mut tables = one_row(photo_tables(("/catalog/", "")));
+    tables[3].2[0][2] = I(2); // Adobe_images.rootFile → no such file
+    let path = std::env::temp_dir().join(format!("lightcraft-skipped-batched-{}.lrcat", std::process::id()));
+    std::fs::write(&path, native_catalog_rows(&tables, None)).unwrap();
+    let mut s = crate::Session::new();
+    let report = run_job(&mut s, &path).report;
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(report["skipped"], json!([{"image": 1, "reason": "missingFile"}]), "{report}");
+    assert!(s.catalog.is_empty());
 }
 
 /// Lightroom's saved Upright isn't read from catalogs until a real catalog verifies how it is
