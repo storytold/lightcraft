@@ -453,33 +453,43 @@ fn a_file_whose_name_ends_in_a_dot_is_not_taken_for_its_neighbour() {
 
 #[test]
 fn a_catalog_path_that_windows_would_shorten_keeps_both_files_and_the_photo() {
-    let folder = Folder::new("shortened-catalog-path");
-    let neighbour = folder.file("1.nef", "neighbour");
-    let root = folder.0.canonicalize().unwrap();
-    for name in ["1.nef.", "1.nef "] {
+    for (name, shortened) in
+        [("1.nef.", "1.nef"), ("1.nef ", "1.nef"), (r"Photos.\Trip\1.nef", r"Photos\Trip\1.nef"), (r"Photos \Trip\1.nef", r"Photos\Trip\1.nef")]
+    {
+        let folder = Folder::new("shortened-catalog-path");
+        let root = folder.0.canonicalize().unwrap();
         let original = root.join(name);
-        std::fs::write(&original, "original").unwrap();
+        let neighbour = root.join(shortened);
+        for (path, text) in [(&original, "original"), (&neighbour, "neighbour")] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
         let long = original.to_str().unwrap();
         let recorded = if let Some(unc) = long.strip_prefix(r"\\?\UNC\") {
             PathBuf::from(format!(r"\\{unc}"))
         } else {
             PathBuf::from(long.strip_prefix(r"\\?\").unwrap())
         };
-        let mut s = Session::new();
-        let id = add_photo(&mut s, &recorded);
-        let answer = s.execute("photo.trashFiles", &json!({"ids": [id.0]}));
-        if let Some(TrashStep::PutBack(taken)) = s.undo.last().and_then(|entry| entry.trash.as_ref()) {
-            for group in taken {
-                if let Whereabouts::At { path, .. } = &group.original.now {
-                    folder.1.borrow_mut().push(path.clone());
+        for catalogue_neighbour in [false, true] {
+            let mut s = Session::new();
+            let id = add_photo(&mut s, &recorded);
+            if catalogue_neighbour {
+                add_photo(&mut s, &folder.0.join(shortened));
+            }
+            let answer = s.execute("photo.trashFiles", &json!({"ids": [id.0]}));
+            if let Some(TrashStep::PutBack(taken)) = s.undo.last().and_then(|entry| entry.trash.as_ref()) {
+                for group in taken {
+                    if let Whereabouts::At { path, .. } = &group.original.now {
+                        folder.1.borrow_mut().push(path.clone());
+                    }
                 }
             }
+            assert_eq!(std::fs::read_to_string(&original).unwrap(), "original");
+            assert_eq!(std::fs::read_to_string(&neighbour).unwrap(), "neighbour");
+            assert!(s.catalog.photo(id).is_some());
+            let why = answer.expect_err("the ambiguous path must be refused").to_string();
+            assert!(why.contains("Windows would shorten"), "{why}");
         }
-        assert_eq!(std::fs::read_to_string(&original).unwrap(), "original");
-        assert_eq!(std::fs::read_to_string(&neighbour).unwrap(), "neighbour");
-        assert!(s.catalog.photo(id).is_some());
-        let why = answer.expect_err("the ambiguous path must be refused").to_string();
-        assert!(why.contains("Windows would shorten"), "{why}");
         std::fs::remove_file(&original).unwrap();
     }
 }

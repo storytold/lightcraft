@@ -491,6 +491,7 @@ impl TrashPlan {
             .filter_map(|p| {
                 let folder = folders.get(&p.folder)?;
                 let disk = folder.disk.as_ref().filter(|_| folder.trash == TrashHere::No)?;
+                check_trash_path(&p.file).ok()?;
                 // a file that is gone, or that a photo that stays has at this very path, is not
                 // erased: nothing to ask about (a read error says nothing: it may be there)
                 let meta = p.file.symlink_metadata();
@@ -518,6 +519,9 @@ impl TrashPlan {
         }
         let mut owners = Ownership::default();
         for (_, path) in paths.filter(|(id, _)| !self.going.contains(id)) {
+            if check_trash_path(Path::new(path)).is_err() {
+                continue;
+            }
             let Some(keys) = photo_folder_index_key(path).and_then(|key| folders.get(&key)) else { continue };
             let name = file_name_index_key(path).unwrap_or_default();
             for &key in keys {
@@ -584,7 +588,7 @@ impl TrashPlan {
     ) -> TrashWork {
         let mut real_folders = HashMap::new();
         for p in &self.named {
-            real_folders.entry(p.folder.clone()).or_insert_with(|| std::fs::canonicalize(&p.folder).ok());
+            real_folders.entry(p.folder.clone()).or_insert_with(|| canonical_trash_folder(&p.folder));
         }
         let Ownership { near, mut beside } = self.ownership(paths(), &real_folders);
         let TrashPlan { named, no_file, browsed, include_local, bin, library, going, revision, lease, marks, .. } = self;
@@ -594,6 +598,9 @@ impl TrashPlan {
         let mut by_place: HashMap<(String, String), Vec<&Planned>> = HashMap::new();
         let mut entries = HashSet::new();
         for p in &named {
+            if check_trash_path(&p.file).is_err() {
+                continue;
+            }
             by_place.entry((place_key(&real_folders, p), p.name.clone())).or_default().push(p);
             let Some(name) = p.file.file_name().map(|n| n.to_string_lossy().to_lowercase()) else { continue };
             if let Some(folder) = real_folders.get(&p.folder).and_then(Option::as_ref) {
@@ -642,8 +649,12 @@ impl TrashPlan {
             lost: Vec::new(),
             stopped: 0,
         };
-        // Mark stale records before processing any photo that might share their file.
+        // Reject ambiguous paths and mark stale records before processing photos that might share their files.
         for p in &named {
+            if let Err(e) = check_trash_path(&p.file) {
+                w.fail(p, format!("{}: {e}", p.path));
+                continue;
+            }
             if w.requires_reported_original(p.id) {
                 let disk = disk_of(&p.folder).map(Arc::new);
                 w.check_reported_original(p, disk.as_ref(), EraseIdentity::read(&p.file));
@@ -732,6 +743,22 @@ impl TrashPlan {
             moved,
         }
     }
+}
+
+fn check_trash_path(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    return lightcraft_recycle::check_path_spelling(path);
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+/// Resolve a folder for ownership and disk checks only if its spelling identifies it unambiguously.
+fn canonical_trash_folder(folder: &Path) -> Option<PathBuf> {
+    check_trash_path(folder).ok()?;
+    folder.canonicalize().ok()
 }
 
 /// The key of the folder a named photo's file is in, for finding the other photos of one file:
@@ -903,7 +930,7 @@ struct Disk {
 #[cfg(unix)]
 fn disk_of(folder: &Path) -> Option<Disk> {
     use std::os::unix::fs::MetadataExt;
-    let canonical = std::fs::canonicalize(folder).ok()?;
+    let canonical = canonical_trash_folder(folder)?;
     let device = std::fs::metadata(&canonical).ok()?.dev();
     Some(Disk { canonical, device })
 }
@@ -911,7 +938,7 @@ fn disk_of(folder: &Path) -> Option<Disk> {
 #[cfg(windows)]
 fn disk_of(folder: &Path) -> Option<Disk> {
     use std::os::windows::fs::OpenOptionsExt;
-    let canonical = std::fs::canonicalize(folder).ok()?;
+    let canonical = canonical_trash_folder(folder)?;
     // FILE_FLAG_BACKUP_SEMANTICS allows a handle to a directory.
     let handle = std::fs::OpenOptions::new().access_mode(0).custom_flags(0x0200_0000).open(&canonical).ok()?;
     let device = winapi_util::file::information(&handle).ok()?.volume_serial_number();
@@ -1413,7 +1440,10 @@ impl EntryOwners {
             let mut at = PathBuf::from(path);
             let mut followed = HashSet::new();
             while let (Some(parent), Some(name)) = (at.parent(), at.file_name()) {
-                let resolved = folders.entry(parent.to_path_buf()).or_insert_with(|| std::fs::canonicalize(parent).ok());
+                if check_trash_path(&at).is_err() {
+                    break;
+                }
+                let resolved = folders.entry(parent.to_path_buf()).or_insert_with(|| canonical_trash_folder(parent));
                 let Some(folder) = resolved else { break };
                 let entry = folder.join(name);
                 if followed.contains(&entry) || cancel.load(Ordering::Relaxed) {
@@ -1788,10 +1818,13 @@ impl<'a> NewOwners<'a> {
         let mut beside = Kept::default();
         let mut folders = HashMap::new();
         for (_, path) in paths {
+            if check_trash_path(Path::new(path)).is_err() {
+                continue;
+            }
             beside.add(path);
             let path = Path::new(path);
             if let Some(parent) = path.parent() {
-                let key = folders.entry(parent).or_insert_with(|| parent.canonicalize().ok().map(|p| folder_index_key(&p.to_string_lossy())));
+                let key = folders.entry(parent).or_insert_with(|| canonical_trash_folder(parent).map(|p| folder_index_key(&p.to_string_lossy())));
                 if let Some(key) = key {
                     beside.add_under(key, path);
                 }

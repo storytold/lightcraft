@@ -145,6 +145,11 @@ impl Bin for SystemBin {
 /// missing on the way (removed since, when they were left empty) are made, and taken away again,
 /// while still empty, when the file can't be moved.
 fn move_back(at: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        lightcraft_recycle::check_path_spelling(at)?;
+        lightcraft_recycle::check_path_spelling(to)?;
+    }
     // (deepest first)
     let missing: Vec<&Path> = to.ancestors().skip(1).take_while(|d| !d.as_os_str().is_empty() && std::fs::symlink_metadata(d).is_err()).collect();
     // made one at a time from the top, so what was made is known when one can't be
@@ -269,6 +274,8 @@ pub struct RestoreParent {
 
 impl RestoreParent {
     fn of(file: &Path) -> std::io::Result<Self> {
+        #[cfg(windows)]
+        lightcraft_recycle::check_path_spelling(file)?;
         let folder = file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
         let meta = std::fs::metadata(folder)?;
         if !meta.is_dir() {

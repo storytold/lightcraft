@@ -53,7 +53,7 @@ pub struct FileEntry {
 }
 
 /// Read the entry itself, including when it is a link. Resolve the path and normalize its separators before opening it.
-/// An ordinary path with a name that Windows would shorten is rejected before opening.
+/// An ordinary path with a file or folder name that Windows would shorten is rejected before opening.
 pub fn file_entry(path: &Path) -> std::io::Result<FileEntry> {
     shell::file_entry(&verbatim(path)?)
 }
@@ -271,13 +271,32 @@ fn without_verbatim(path: &Path) -> Option<PathBuf> {
     Some(plain)
 }
 
-/// Windows can trim final dots and spaces when making an ordinary path absolute.
-/// Check the original spelling before it can resolve to a different entry.
-fn absolute_preserving_name(path: &Path) -> std::io::Result<PathBuf> {
+/// Reject ordinary paths with a file or folder name that Win32 could shorten.
+/// Check before resolving the path, so an ambiguous spelling cannot select another entry.
+pub fn check_path_spelling(path: &Path) -> std::io::Result<()> {
     let verbatim = matches!(path.components().next(), Some(Component::Prefix(prefix)) if prefix.kind().is_verbatim());
-    if !verbatim && path.file_name().is_some_and(|name| matches!(name.as_encoded_bytes().last(), Some(b'.' | b' '))) {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "Windows would shorten the final name in this path"));
+    if verbatim {
+        return Ok(());
     }
+    let could_shorten = path
+        .components()
+        .filter_map(|part| match part {
+            Component::Normal(name) => Some(name),
+            Component::Prefix(prefix) => match prefix.kind() {
+                Prefix::UNC(_, share) => Some(share),
+                _ => None,
+            },
+            _ => None,
+        })
+        .any(|name| matches!(name.as_encoded_bytes().last(), Some(b'.' | b' ')));
+    if could_shorten {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "Windows would shorten a file or folder name in this path"));
+    }
+    Ok(())
+}
+
+fn absolute_preserving_name(path: &Path) -> std::io::Result<PathBuf> {
+    check_path_spelling(path)?;
     std::path::absolute(path)
 }
 
