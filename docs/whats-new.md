@@ -673,6 +673,8 @@
 
 - On Windows, choosing photos on a camera or phone in the Import Photos dialog says that they have no path there, and
   that **File ▸ Import from Device** imports them. Nothing happened before (#4155).
+- **Browse Folder…** in Local, **Copy to** and **Backup to** in the import review, and every other button that opens a
+  file or folder say so too when what you chose is on a camera or phone. They did nothing (#7604).
 
 ### Hide photos until you restart
 - **Photo ▸ Hide Until Restart** (also in the grid's right-click menu) takes the selected photos out of the grid, the

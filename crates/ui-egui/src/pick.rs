@@ -105,7 +105,7 @@ impl Unusable {
     /// What the user of `command` is told.
     fn message(&self, command: &str) -> String {
         match self {
-            Self::NoPath if matches!(command, "file.addPhotos" | "file.addFolder") => {
+            Self::NoPath if matches!(command, "file.addPhotos" | "file.addFolder" | "library.browse") => {
                 crate::i18n::tr("What you chose has no path on this computer. To import from a camera or phone, use File → Import from Device.")
                     .to_string()
             }
@@ -201,9 +201,20 @@ pub fn with_answer(params: &Value, key: &str, kind: PickKind, paths: &[String]) 
     Value::Object(p)
 }
 
+/// Tell the user why what was just chosen for `command` in a synchronous picker can't be used, if that is why it gave
+/// nothing ([`Services::pick_refused`]).
+pub fn say_refused(app: &mut LightcraftApp, ctx: &egui::Context, command: &str) {
+    if let Some(why) = app.services.pick_refused.as_ref().and_then(|refused| refused.try_iter().last()) {
+        app.toast_error(ctx, why.message(command));
+    }
+}
+
 /// Each frame: run the commands whose dialogs have closed with something chosen; forget the
-/// cancelled ones and those whose dialog went away without an answer.
+/// cancelled ones and those whose dialog went away without an answer. Say why a choice made for a
+/// button can't be used.
 pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
+    // (for the buttons that don't ask themselves)
+    say_refused(app, ctx, "");
     if app.pending_picks.is_empty() {
         return;
     }
@@ -560,6 +571,46 @@ mod tests {
         let mut bare = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Default::default());
         assert_eq!(bare.run("file.addPhotos", json!({})).unwrap(), Value::Null);
         assert!(bare.run("file.importPresets", json!({})).is_err(), "no dialog on this platform");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #7604: a button that asks at once and gets a phone's folder says why nothing came of it, as a command does.
+    #[test]
+    fn a_button_says_why_a_choice_cannot_be_used() {
+        let dir = std::env::temp_dir().join(format!("lc-pick-refused-{}", std::process::id()));
+        let photo = photo_in(&dir);
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo().with_fs(), Default::default());
+        let (refused, pick_refused) = channel();
+        app.services.pick_refused = Some(pick_refused);
+        app.services.pick_folder = Some(Box::new(move || {
+            refused.send(Unusable::NoPath).unwrap();
+            None
+        }));
+        app.ui.left_panel = true;
+        let mut h = Headless::new(app, [1400.0, 1400.0], 1.0);
+        h.settle(SETTLE);
+        let click = |h: &mut Headless, id: &str| {
+            let r = h.request("ui.clickWidget", json!({"id": id}), SETTLE);
+            assert_eq!(r["ok"], true, "{id}: {r}");
+            h.step();
+            h.step();
+        };
+        let said = |h: &mut Headless, button: &str| {
+            let text = h.painted_text().into_iter().rfind(|t| t.starts_with("What you chose")).unwrap_or_else(|| panic!("{button} says why"));
+            h.app.ui.toast = None;
+            text
+        };
+        // Local's Browse Folder… is for photos: they can be imported from the phone
+        click(&mut h, "source:local:browse");
+        assert!(said(&mut h, "Browse Folder…").contains("Import from Device"));
+        // the import review's Copy to, like every other button, needs another folder
+        h.app.run("file.addPhotos", json!({"paths": [photo]})).unwrap();
+        assert!(import_sources(&mut h).is_some());
+        click(&mut h, "button:importCopy");
+        click(&mut h, "button:importDest");
+        assert!(!said(&mut h, "Copy to").contains("Import from Device"));
+        h.settle(SETTLE);
+        assert!(!h.painted_text().iter().any(|t| t.starts_with("What you chose")), "said once");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
