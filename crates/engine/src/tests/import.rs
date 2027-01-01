@@ -10549,6 +10549,154 @@ fn convert_to_dng_replaces_source_facts_without_reusing_old_sensor_proxies() {
     }
 }
 
+/// Issue #7337: the review reads each file's lock and the label an import of it would give, and its filter leaves out the
+/// rest. The files are locked, unlocked and labelled between two reviews, which a kept probe must not hide.
+#[test]
+fn an_import_review_filters_by_type_label_and_lock() {
+    let src = temp_dir("review-filter");
+    let label = |name: &str| {
+        format!(
+            "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description \
+             xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmp:Label=\"{name}\"/></rdf:RDF></x:xmpmeta>"
+        )
+    };
+    let lock = |name: &str, on: bool| {
+        let mut p = std::fs::metadata(src.join(name)).unwrap().permissions();
+        p.set_readonly(on);
+        std::fs::set_permissions(src.join(name), p).unwrap();
+    };
+    write_png(&src.join("plain.png"), 1);
+    write_png(&src.join("locked.png"), 2);
+    write_png_with_metadata(&src.join("embedded.png"), 3, None, Some(&label("Red")));
+    write_png_with_metadata(&src.join("both.png"), 4, None, Some(&label("Red")));
+    std::fs::write(src.join("both.xmp"), label("To Do")).unwrap();
+    lock("locked.png", true);
+    let mut s = Session::new().with_fs();
+    s.execute("label.setNames", &json!({"names": {"blue": "To Do"}})).unwrap();
+    let review = |s: &mut Session, paths: Value, filter: Value| -> Vec<String> {
+        let r = s.execute("library.importPreview", &json!({"paths": paths, "filter": filter})).unwrap();
+        let names: Vec<String> = r["candidates"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(r["scanned"], 4, "{r}");
+        assert_eq!(r["filteredOut"], json!(4 - names.len()), "{r}");
+        names
+    };
+    // the folder, and its files picked one by one
+    let picked = ["plain.png", "locked.png", "embedded.png", "both.png"].map(|n| src.join(n).to_string_lossy().into_owned());
+    for paths in [json!([src.to_string_lossy()]), json!(picked)] {
+        assert_eq!(review(&mut s, paths.clone(), json!({"locked": true})), ["locked.png"]);
+        assert_eq!(review(&mut s, paths.clone(), json!({"labels": ["red"]})), ["embedded.png"]);
+        assert_eq!(review(&mut s, paths.clone(), json!({"labels": ["blue"]})), ["both.png"], "the sidecar's label wins, by its own name");
+        assert_eq!(review(&mut s, paths.clone(), json!({"labels": ["red", "blue"], "locked": true})), [""; 0]);
+        assert_eq!(review(&mut s, paths, json!({"types": ["NEF"]})), [""; 0]);
+    }
+    lock("locked.png", false);
+    lock("plain.png", true);
+    std::fs::write(src.join("plain.xmp"), label("Red")).unwrap();
+    let folder = json!([src.to_string_lossy()]);
+    assert_eq!(review(&mut s, folder.clone(), json!({"locked": true})), ["plain.png"]);
+    assert_eq!(review(&mut s, folder.clone(), json!({"labels": ["red"]})), ["embedded.png", "plain.png"]);
+    assert!(s.execute("library.importPreview", &json!({"paths": folder, "filter": {"lock": true}})).is_err());
+    // the label in the file itself changed after the review read it, and the file kept its size
+    let embedded = src.join("embedded.png");
+    let was = std::fs::metadata(&embedded).unwrap();
+    let date = |at| std::fs::File::options().write(true).open(&embedded).unwrap().set_modified(at).unwrap();
+    write_png_with_metadata(&embedded, 3, None, Some(&label("Tan")));
+    s.execute("label.setNames", &json!({"names": {"blue": "To Do", "yellow": "Tan"}})).unwrap();
+    date(was.modified().unwrap() + std::time::Duration::from_secs(60));
+    assert_eq!(std::fs::metadata(&embedded).unwrap().len(), was.len());
+    assert_eq!(review(&mut s, folder.clone(), json!({"labels": ["yellow"]})), ["embedded.png"]);
+    assert_eq!(review(&mut s, folder.clone(), json!({"labels": ["red"]})), ["plain.png"]);
+    // and in a file dated before 1970, whose date can't tell
+    let old = std::time::UNIX_EPOCH - std::time::Duration::from_secs(86_400);
+    date(old);
+    assert_eq!(review(&mut s, folder.clone(), json!({"labels": ["yellow"]})), ["embedded.png"]);
+    write_png_with_metadata(&embedded, 3, None, Some(&label("Red")));
+    date(old);
+    assert_eq!(review(&mut s, folder.clone(), json!({"labels": ["red"]})), ["embedded.png", "plain.png"]);
+    // the label shown is the one the import gives
+    let all = s.execute("library.importPreview", &json!({"paths": folder})).unwrap();
+    assert!(all.get("filteredOut").is_none(), "{all}");
+    s.execute("library.import", &json!({"paths": folder})).unwrap();
+    for c in all["candidates"].as_array().unwrap() {
+        let p = s.catalog.photos().find(|p| p.file_name == c["name"].as_str().unwrap()).unwrap();
+        assert_eq!(c.get("label").cloned().unwrap_or(Value::Null), json!(p.label), "{c}");
+    }
+    // a deleted photo is restored with the label it has in the library, not the file's
+    let id = s.catalog.photos().find(|p| p.file_name == "embedded.png").unwrap().id;
+    s.execute("photo.label", &json!({"ids": [id.0], "label": "green"})).unwrap();
+    s.execute("photo.delete", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(review(&mut s, folder.clone(), json!({"labels": ["green"]})), ["embedded.png"]);
+    assert_eq!(review(&mut s, folder.clone(), json!({"labels": ["red"]})), ["plain.png"]);
+    // and, like the photos the library shows, doesn't count as locked
+    lock("embedded.png", true);
+    assert_eq!(review(&mut s, folder.clone(), json!({"locked": true})), [""; 0]);
+    // unless it is imported as new: then it goes by its own marks
+    let listed = |s: &mut Session, paths: &Value, filter: Value, on_deleted: &str| -> Vec<String> {
+        let r = s.execute("library.importPreview", &json!({"paths": paths, "filter": filter, "onDeleted": on_deleted})).unwrap();
+        r["candidates"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap().to_owned()).collect()
+    };
+    assert_eq!(listed(&mut s, &folder, json!({"locked": true}), "fresh"), ["embedded.png"]);
+    assert_eq!(listed(&mut s, &folder, json!({"labels": ["green"]}), "fresh"), [""; 0]);
+    assert_eq!(listed(&mut s, &folder, json!({"labels": ["red"]}), "fresh"), ["embedded.png", "plain.png"]);
+    assert!(s.execute("library.importPreview", &json!({"paths": folder, "onDeleted": "new"})).is_err());
+    lock("embedded.png", false);
+    lock("plain.png", false);
+    let _ = std::fs::remove_dir_all(src);
+}
+
+/// Issue #7337: a file the library has under another path (a copied photo) is filtered by that photo's marks, by its own
+/// when the deleted photo is imported as new; a browsed file, by its record's label.
+#[test]
+fn an_import_review_filters_a_library_file_by_its_photos_marks() {
+    let card = temp_dir("review-filter-card");
+    let lib = temp_dir("review-filter-lib");
+    let label = |name: &str| {
+        format!(
+            "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description \
+             xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmp:Label=\"{name}\"/></rdf:RDF></x:xmpmeta>"
+        )
+    };
+    let listed = |s: &mut Session, paths: &Value, filter: Value, on_deleted: &str| -> Vec<String> {
+        let r = s.execute("library.importPreview", &json!({"paths": paths, "filter": filter, "onDeleted": on_deleted})).unwrap();
+        r["candidates"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap().to_owned()).collect()
+    };
+    // a photo copied into the library is found by its content: the card's file goes by that photo's marks
+    let file = card.join("card.png");
+    write_png_with_metadata(&file, 5, None, Some(&label("Red")));
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let r = s.execute("library.import", &json!({"paths": [file], "mode": "copy"})).unwrap();
+    let id = r["imported"][0].as_u64().unwrap();
+    s.execute("photo.label", &json!({"ids": [id], "label": "green"})).unwrap();
+    let unlocked = std::fs::metadata(&file).unwrap().permissions();
+    let mut locked = unlocked.clone();
+    locked.set_readonly(true);
+    std::fs::set_permissions(&file, locked).unwrap();
+    let paths = json!([file]);
+    for deleted in [false, true] {
+        if deleted {
+            s.execute("photo.delete", &json!({"ids": [id]})).unwrap();
+        }
+        assert_eq!(listed(&mut s, &paths, json!({"labels": ["green"], "locked": false}), "restore"), ["card.png"], "deleted: {deleted}");
+        assert_eq!(listed(&mut s, &paths, json!({"labels": ["red"]}), "restore"), [""; 0], "deleted: {deleted}");
+        assert_eq!(listed(&mut s, &paths, json!({"locked": true}), "restore"), [""; 0], "deleted: {deleted}");
+    }
+    assert_eq!(listed(&mut s, &paths, json!({"labels": ["red"], "locked": true}), "fresh"), ["card.png"]);
+    assert_eq!(listed(&mut s, &paths, json!({"labels": ["green"]}), "fresh"), [""; 0]);
+    std::fs::set_permissions(&file, unlocked).unwrap();
+
+    // a browsed file changed since keeps its record's label when imported, and is filtered by it
+    let browsed = card.join("browsed.png");
+    write_png(&browsed, 6);
+    let r = s.execute("library.import", &json!({"paths": [browsed], "local": true})).unwrap();
+    s.execute("photo.label", &json!({"ids": [r["imported"][0]], "label": "purple"})).unwrap();
+    write_png_with_metadata(&browsed, 7, None, Some(&label("Red")));
+    assert_eq!(listed(&mut s, &json!([browsed]), json!({"labels": ["purple"]}), "restore"), ["browsed.png"]);
+    for dir in [card, lib] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 /// A one-photo Lightroom catalog naming `dir/Photos/<file>`, that Lightroom never developed: the import gives it the import defaults.
 fn one_photo_catalog(dir: &Path, file: &str) -> std::path::PathBuf {
     catalog_of_one_file(dir, file, false)

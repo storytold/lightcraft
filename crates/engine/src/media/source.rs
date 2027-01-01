@@ -3,6 +3,7 @@ use lightcraft_pipeline::RenderRequest;
 use lightcraft_raster::resample;
 
 /// Bump when the pipeline's output changes, to invalidate cached thumbnails.
+/// 111: a camera look that loses a colour the photo has next to nothing of, or turns it into another, is refused (#7421).
 /// 110: processes 18 and 19 render as in 0.23.0 again (#7576).
 /// 109: photos of nearly uniform scenes (plain sky) get a camera look instead of the neutral fallback (#7557).
 /// 108: a thumbnail drawn from a Smart Preview or a built preview is as sharp as one from the original (#7424).
@@ -31,7 +32,7 @@ use lightcraft_raster::resample;
 /// 86: pushed shadows keep the camera profile's colour and tone (#2092).
 /// 85: raw decoding keeps negative channels (#2278).
 /// 84: full-size raw demosaic runs on the white-balanced mosaic with a clip mask (#1328).
-pub const RENDER_CACHE_VERSION: u64 = 110;
+pub const RENDER_CACHE_VERSION: u64 = 111;
 
 /// Thumbnails render at one of these long edges (so window/cell size changes reuse the cache).
 pub const THUMB_SIZES: [usize; 4] = [128, 256, 384, 512];
@@ -727,6 +728,8 @@ pub struct ProbeInfo {
     pub file_modified: Option<String>,
     /// Modification time of a native filesystem probe, since the Unix epoch at filesystem precision.
     pub file_modified_stamp: Option<std::time::Duration>,
+    /// The file is locked: read-only, as a camera's protect button marks it.
+    pub locked: bool,
     /// The native probe successfully read only the raw headers and any required embedded preview.
     pub sparse_header: bool,
     pub meta: lightcraft_catalog::Meta,
