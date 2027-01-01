@@ -1,8 +1,8 @@
 // The per-pixel stage: a straight port of `lightcraft_pipeline::finish` (keep in step with it).
 // Bindings: img (rgb, pre-exposure), log_l, base, clar, tex, dark (legacy dark plane or V30's
 // interleaved haze coefficients), masks (NMASK planes, then chromaticity when HAS_CHROMA), aux
-// (tone LUT | chroma curve | sRGB LUT | curve LUTs | mask terms | mask Point Color | light operators |
-// profile tables | haze compensation | grain tables), out
+// (tone LUT | chroma curve | sRGB LUT | curve LUTs | mask terms | mask Point Color | mask grade table |
+// mask local-Curve slots and tables | light operators | profile tables | haze compensation | grain tables), out
 // (packed RGBA8 or three words per pixel for a deep render, see `F_DEEP`).
 
 // `lightcraft_pipeline::finish::PAINT_LEVEL`: where a painted corner settles, as a fraction of white.
@@ -841,7 +841,7 @@ fn color_ops(rgb: vec3<f32>, local_sat: f32, local_hue: f32) -> vec3<f32> {
         }
     }
     if (pu(F_MGRADE) != 0u) {
-        lab = measured_grade(lab);
+        lab = measured_grade(lab, pu(F_MGRADE_OFF), pu(F_MGRADE) - 1u);
     }
     return oklab_inv(lab);
 }
@@ -854,9 +854,7 @@ fn mgrade_grid(o: u32, l: f32) -> f32 {
 }
 
 // `GradingStage::apply`: each wheel's damped tint by its lightness profile, then the Luminance curve.
-fn measured_grade(lab: vec3<f32>) -> vec3<f32> {
-    let off = pu(F_MGRADE_OFF);
-    let n = pu(F_MGRADE) - 1u;
+fn measured_grade(lab: vec3<f32>, off: u32, n: u32) -> vec3<f32> {
     let c = sqrt(lab.y * lab.y + lab.z * lab.z);
     // atan2(0, 0) is undefined in WGSL; the CPU's gives 0
     let hue = select(atan2(lab.z, lab.y), 0.0, c == 0.0);
@@ -895,6 +893,22 @@ fn measured_grade(lab: vec3<f32>) -> vec3<f32> {
     }
     out.x = max(lab.x + mgrade_grid(off, lab.x), 0.0);
     return out;
+}
+
+fn mask_grades(d_in: vec3<f32>, i: u32, n: u32, nm: u32, head: u32) -> vec3<f32> {
+    var d = d_in;
+    for (var m = 0u; m < nm; m++) {
+        let off = u32(aux[head + m]);
+        if (off != 0u) {
+            let a = masks[m * n + i];
+            if (a > 0.0) {
+                let lab = oklab(d);
+                let to = measured_grade(lab, off + 1u, u32(aux[off]));
+                d = oklab_inv(lab + a * (to - lab));
+            }
+        }
+    }
+    return d;
 }
 
 // `colorops::calibrate`: primaries matrix, then the shadows tint (luminance kept).
@@ -1724,6 +1738,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // --- the masks' own Point Color, in mask order, each weighted by its alpha
     if (pu(F_HAS_MPC) != 0u) {
         d = mask_points(d, i, n, nm);
+    }
+    let mask_grade_off = pu(F_MASK_GRADE_OFF);
+    if (mask_grade_off != 0u) {
+        d = mask_grades(d, i, n, nm, mask_grade_off);
     }
 
     // --- vignette (display linear, post-crop)
