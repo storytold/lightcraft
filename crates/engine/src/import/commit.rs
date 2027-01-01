@@ -15,6 +15,8 @@ pub(super) struct Plan {
     /// constant time rather than by scanning the pending transfers.
     pub(super) pending_hashes: std::collections::HashSet<String>,
     pub(super) pending_names: PendingNames,
+    /// One of them converts a raw to a DNG, whose content is known only afterwards.
+    pub(super) pending_conversion: bool,
 }
 
 pub(super) enum Slot {

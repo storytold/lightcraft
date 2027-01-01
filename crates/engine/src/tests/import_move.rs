@@ -860,6 +860,58 @@ fn files_of_one_shot_and_renamed_files_copy_side_by_side() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// A DNG that is what Copy as DNG makes of a raw earlier in the same import is that photo's duplicate before it takes a
+/// number of the rename template or a place in the backup.
+#[test]
+fn a_dng_equal_to_a_conversion_of_the_same_import_takes_no_number() {
+    let base = temp_dir("converted-twin");
+    let (card, dest, backup) = (base.join("card"), base.join("out"), base.join("backup"));
+    let [raw, first, twin, last] = ["a.orf", "b.png", "c.dng", "d.png"].map(|name| card.join(name));
+    write_png(&first, 1);
+    write_png(&last, 2);
+    std::fs::write(&raw, crate::files::tests::sensor_orf()).unwrap();
+    let (made, _, _) = crate::cmd::convert::write_dng_with(None, &raw.to_string_lossy(), None, false).unwrap();
+    std::fs::rename(made, &twin).unwrap();
+    let opts = crate::import::ImportOptions {
+        mode: crate::import::ImportMode::Copy,
+        destination: Some(dest.to_string_lossy().into_owned()),
+        backup: Some(backup.to_string_lossy().into_owned()),
+        organize: crate::import::Organize::Flat,
+        rename: Some("Trip-{seq:3}".into()),
+        convert_dng: true,
+        ..Default::default()
+    };
+    let paths = [raw, first, twin.clone(), last].map(|path| path.to_string_lossy().into_owned());
+    let report = crate::import::import_with(&mut session(), &paths, &opts).unwrap();
+    assert_eq!((report.imported.len(), report.duplicates.len()), (3, 1), "{report:?}");
+    assert_eq!(report.duplicates[0].path, twin.to_string_lossy());
+    for at in [&dest, &backup] {
+        assert_eq!(files_under(at), ["Trip-001.dng", "Trip-002.png", "Trip-003.png"]);
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Two photos of one name, from two folders, each with its own `IMG.xmp`: in one folder they would share it. The first one
+/// gets it, also when it is slower, and the other stays where it was with its own.
+#[test]
+fn moved_files_that_would_share_a_sidecar_go_one_after_the_other() {
+    let base = temp_dir("one-sidecar-name");
+    let (a, b, dest) = (base.join("a"), base.join("b"), base.join("out"));
+    write_png(&a.join("IMG.png"), 1);
+    write_png(&b.join("IMG.jpg"), 2);
+    std::fs::write(a.join("IMG.xmp"), xmp(2)).unwrap();
+    std::fs::write(b.join("IMG.xmp"), xmp(4)).unwrap();
+    inject(Fault::LatePngSidecar);
+    let r = import_move(&mut session(), &[a.join("IMG.png").as_path(), b.join("IMG.jpg").as_path()], &dest, json!({"organize": "flat"}));
+    inject(Fault::None);
+    assert_eq!((len(&r, "imported"), len(&r, "moved"), len(&r, "failed")), (1, 1, 1), "{r}");
+    assert_eq!(files_under(&dest), ["IMG.png", "IMG.xmp"], "{r}");
+    assert_eq!(std::fs::read_to_string(dest.join("IMG.xmp")).unwrap(), xmp(2), "the first one's");
+    assert_eq!(files_under(&b), ["IMG.jpg", "IMG.xmp"], "{r}");
+    assert_eq!(std::fs::read_to_string(b.join("IMG.xmp")).unwrap(), xmp(4));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 #[test]
 fn finish_keeps_the_original_when_the_copy_changed_to_the_same_length() {
     use crate::import_move::{finish, place};

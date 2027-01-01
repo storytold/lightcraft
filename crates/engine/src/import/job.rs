@@ -1626,11 +1626,10 @@ impl ImportJob {
                 plan.slots.push(Slot::Item(item));
                 continue;
             }
-            // a copy of a file whose transfer is still pending: a duplicate only if that one succeeds
-            if !opts.local
-                && let Some(h) = &info.content_hash
-                && plan.pending_hashes.contains(h)
-            {
+            // a copy of a file whose transfer is still pending: a duplicate only if that one succeeds. A DNG can also be
+            // what a pending conversion makes, so that one goes first (before this one takes a number and a backup)
+            let pending = info.content_hash.as_ref().is_some_and(|h| plan.pending_hashes.contains(h));
+            if !opts.local && (pending || plan.pending_conversion && info.format.eq_ignore_ascii_case("DNG")) {
                 self.run_plan(&mut plan, &mut out, cancel);
                 if cancel.load(Relaxed) {
                     out.cut_short = true;
@@ -1765,6 +1764,7 @@ impl ImportJob {
                     // (transfers that could take each other's names never run together)
                     plan.pending_names.add(&names);
                     plan.pending_hashes.extend(info.content_hash.clone());
+                    plan.pending_conversion |= matches!(dng, AsDng::Yes { .. });
                     plan.transfers.push(Transfer { path, info, sidecar, root, dir, how, dng, backup });
                     continue;
                 }
@@ -1997,6 +1997,7 @@ impl ImportJob {
     fn run_plan(&mut self, plan: &mut Plan, out: &mut Prepared, cancel: &std::sync::atomic::AtomicBool) {
         plan.pending_hashes.clear();
         plan.pending_names.clear();
+        plan.pending_conversion = false;
         let mut paths = plan.transfers.iter().map(|t| t.path.clone()).collect::<Vec<_>>().into_iter();
         let mut done = run_transfers(std::mem::take(&mut plan.transfers), self.file_bytes.as_ref(), cancel, &self.done).into_iter();
         for slot in std::mem::take(&mut plan.slots) {
