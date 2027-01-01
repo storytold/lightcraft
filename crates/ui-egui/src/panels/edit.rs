@@ -668,13 +668,17 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         let has_lens = app.session.catalog.photo(id).is_some_and(|p| p.embedded_lens.is_some());
         egui::Frame::NONE.inner_margin(panel_row(ui)).show(ui, |ui| {
             let lp = optics_checkboxes(app, ui, id, d);
-            if lp && let Some(p) = app.session.catalog.photo(id).cloned() {
+            if let Some(p) = app.session.catalog.photo(id).cloned()
+                && crate::lens_db::show_readout(&p, lp)
+            {
                 let text = crate::lens_db::readout(app, &p);
                 if !text.is_empty() {
                     let r = ui.label(egui::RichText::new(text).font(Tokens::role(ui, TypeRole::Caption)).color(Tokens::get(ui.ctx()).text_dim));
                     crate::widgets::register(ui, "optics:lensProfile", r.rect);
                 }
-                lens_profile_choice(app, ui, id, &p);
+                if lp {
+                    lens_profile_choice(app, ui, id, &p);
+                }
             }
         });
         if d.optics.lens_profile {

@@ -24,8 +24,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// Several photos render side by side ([`export_parallelism`], within the memory of
 /// [`crate::memory::export_gate`]), so one photo's decode, encode or GPU wait overlaps another's
 /// render (issue #496). A batch of 16-bit or linear float photos that the GPU will all attempt
-/// reserves one render slot, held only while a photo develops, beside its encoder lanes (issue #6331);
-/// the others use whole-photo lanes. Paths, writes, results and `progress` still follow the batch order, and the files
+/// reserves one render slot, held only while a photo develops, beside its encoder lanes (issue #6331),
+/// also when the GPU is busy finishing a render that timed out when the batch starts; the others use whole-photo lanes. Paths, writes, results and `progress` still follow the batch order, and the files
 /// are the same as one at a time.
 pub fn run_batch(
     items: Vec<PreparedExport>,
@@ -152,8 +152,18 @@ fn run_batch_until(
     progress: &mut dyn FnMut(BatchStep<'_>) -> bool,
     lanes: usize,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let staged = items.len() > 1 && items.iter().all(PreparedExport::is_deep_render) && lightcraft_gpu::available();
+    let staged = stages_gpu(items.len(), items.iter().all(PreparedExport::is_deep_render), lightcraft_gpu::in_use);
     run_scheduled(items, placer, progress, lanes.max(1), staged)
+}
+
+/// Whether a batch of `n` photos (`deep`: all of them 16-bit or linear float renders) goes through the
+/// GPU's one render slot ([`Stages`]). `in_use` ([`lightcraft_gpu::in_use`]) also holds while the GPU
+/// is only busy with a render that timed out: the whole-photo lanes have no slot, and several of them
+/// would render on the GPU together once it is back. Each photo asks whether it is available when it
+/// develops, so one that finds the GPU still busy renders on the CPU. `in_use` is asked only for a
+/// batch that could be staged.
+fn stages_gpu(n: usize, deep: bool, in_use: fn() -> bool) -> bool {
+    n > 1 && deep && in_use()
 }
 
 fn run_scheduled(
@@ -429,6 +439,32 @@ mod tests {
     use std::sync::mpsc::channel;
     use std::time::Duration;
 
+    #[test]
+    fn update_with_a_missing_first_photo_uses_the_batch_record() {
+        let dir = crate::tests::TestDir::new("export-update-missing-photo");
+        let mut s = crate::Session::with_demo();
+        let photo = s.visible()[0];
+        let missing = PhotoId(987_654);
+        let to = Destination { dir: dir.to_string_lossy().into_owned(), exact: None };
+        let options = |edge| ExportOptions::from_json(&json!({"format": "jpeg", "longEdge": edge, "conflict": "update"}));
+        let export = |s: &mut crate::Session, ids: &[PhotoId], edge| {
+            let options = options(edge);
+            let items = prepare_batch(s, ids, &options).unwrap();
+            super::run_batch_with_history(items, &options, &to, &mut crate::export::write_file, Disk::native(), false, &mut |_, _| true)
+                .files
+                .unwrap()
+        };
+
+        let first = export(&mut s, &[photo], 48);
+        assert!(first[0]["path"].is_string(), "{first:?}");
+        let decoy = dir.join(format!("photo {}", missing.0));
+        std::fs::write(&decoy, b"unrelated file").unwrap();
+        let updated = export(&mut s, &[missing, photo], 64);
+        assert!(updated[0]["error"].as_str().is_some_and(|e| e.contains("no longer in the library")), "{updated:?}");
+        assert_eq!(updated[1]["path"], first[0]["path"], "{updated:?}");
+        assert_eq!(std::fs::read(decoy).unwrap(), b"unrelated file");
+    }
+
     /// Update left a photo unmade for its up-to-date file, which another program saves or deletes before the photo's turn
     /// comes: it is made, and placed by what is there then.
     #[test]
@@ -574,6 +610,15 @@ mod tests {
     /// Stages as when the GPU renders: no device is needed to test the order of the stages.
     fn with_gpu(encoders: usize) -> Stages {
         Stages { gpu: || true, ..Stages::new(encoders) }
+    }
+
+    #[test]
+    fn a_batch_stays_staged_while_the_gpu_catches_up_on_a_late_render() {
+        use super::stages_gpu;
+        assert!(stages_gpu(2, true, || true), "the GPU is in use, also while it catches up on a late render");
+        assert!(!stages_gpu(2, true, || false), "no GPU (or it has stopped)");
+        assert!(!stages_gpu(1, true, || true), "a single photo has nothing to stage");
+        assert!(!stages_gpu(2, false, || true), "photos the GPU does not all attempt");
     }
 
     #[test]

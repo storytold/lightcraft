@@ -571,6 +571,9 @@ impl<'a> Placer<'a> {
             if cancelled() {
                 return false;
             }
+            if item.is_missing() {
+                continue;
+            }
             let requested = match &self.to.exact {
                 Some(path) => path.clone(),
                 None => match self.folder_for(&item.file_name, item.source_dir.as_deref(), Some(&item.subfolder)) {
@@ -651,7 +654,9 @@ impl<'a> Placer<'a> {
         let position = self.placed;
         self.placed += 1;
         let exact = self.to.exact.as_deref();
-        let dir = if exact.is_some() { Ok(String::new()) } else { self.folder_for(&name, source_dir, subfolder) };
+        // (a photo that failed and has no folder says why it failed: one gone from the library has none either)
+        let no_folder = exact.is_some() || (source_dir.is_none() && made.is_err());
+        let dir = if no_folder { Ok(String::new()) } else { self.folder_for(&name, source_dir, subfolder) };
         let conflict = self.o.conflict;
         let is_separator = path_separator(self.disk);
         let (dir, e, made_from) = match dir.and_then(|dir| made.map(|made| (dir, made))) {
