@@ -1580,3 +1580,18 @@ fn move_with_fresh_keeps_a_source_that_undo_would_restore() {
     assert!(s.catalog.photo(lightcraft_catalog::PhotoId(new)).is_none());
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// The copy is flushed through the library's durable flush, which falls back to `fsync` where a volume
+/// refuses the full one (an SMB share on macOS, issue #7641).
+#[test]
+fn a_verified_copy_uses_the_flush_with_a_fallback() {
+    let dir = std::env::temp_dir().join(format!("lc-copy-flush-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (src, dst) = (dir.join("a.bin"), dir.join("b.bin"));
+    std::fs::write(&src, b"bytes").unwrap();
+    let _ = std::fs::remove_file(&dst);
+    let before = lightcraft_catalog::safe_file::syncs_on_this_thread();
+    crate::import_move::copy_verified(&src, &dst, None).unwrap();
+    assert_eq!(lightcraft_catalog::safe_file::syncs_on_this_thread(), before + 1);
+    let _ = std::fs::remove_dir_all(dir);
+}

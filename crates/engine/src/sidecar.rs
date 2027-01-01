@@ -17,7 +17,7 @@
 //! fsync, rename).
 //!
 //! **Older versions** read `lc:settings` without the fields they don't know and replace it on their next save. A
-//! mask's local Curve is therefore also written where they keep it ([`mask_curves`]) and read back from there.
+//! mask's local Curve and Color Mixer are also written where older versions keep them and read back from there.
 //!
 //! **Shared names** (Stem naming): `IMG_0001.CR3` and `IMG_0001.JPG` would share `IMG_0001.xmp`.
 //! When two catalogued files map to one stem sidecar, it belongs to one of them (a raw first, then
@@ -49,6 +49,7 @@ use serde_json::Value;
 use crate::{EngineError, Result, Session};
 
 mod mask_curves;
+mod mask_mixers;
 
 /// Sidecar file naming.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -468,6 +469,7 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
     out.develop = match full {
         Some(mut s) => {
             out.warnings.extend(mask_curves::restore(&mut s, &d.properties));
+            out.warnings.extend(mask_mixers::restore(&mut s, &d.properties));
             Some(DevelopPatch::Full(Box::new(s)))
         }
         None if crate::crs::has_adjustments(&d.properties) => {
@@ -1372,7 +1374,8 @@ pub fn sidecar_packet_with(
             lc.push((key, value.as_str()));
         }
     }
-    mask_curves::with_copy(lightcraft_meta::write_xmp_lc(&meta, &lc), &p.develop)
+    let packet = mask_curves::with_copy(lightcraft_meta::write_xmp_lc(&meta, &lc), &p.develop);
+    mask_mixers::with_copy(packet, &p.develop)
 }
 
 /// `packet` (a fresh sidecar packet from [`sidecar_packet_with`]) with `look` (a
@@ -1436,6 +1439,7 @@ pub const OWNED: &[&str] = &[
     "xmpRights:WebStatement",
     "lc:*",
     mask_curves::PROPERTY,
+    mask_mixers::PROPERTY,
 ];
 
 /// Properties replaced only when LightCraft has a value (capture time; GPS, which a sidecar

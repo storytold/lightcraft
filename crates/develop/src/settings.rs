@@ -995,6 +995,17 @@ impl Mixer {
     pub fn is_neutral(&self) -> bool {
         self.bands().iter().all(|b| *b == Hsl::default())
     }
+
+    /// Keep every band on its slider's range, before narrowing for rendering.
+    pub fn clamped(mut self) -> Self {
+        let clamp = |v: f64| if v.is_finite() { v.clamp(-100.0, 100.0) } else { 0.0 };
+        for band in
+            [&mut self.red, &mut self.orange, &mut self.yellow, &mut self.green, &mut self.aqua, &mut self.blue, &mut self.purple, &mut self.magenta]
+        {
+            *band = Hsl { hue: clamp(band.hue), sat: clamp(band.sat), lum: clamp(band.lum) };
+        }
+        self
+    }
 }
 
 /// Most Point Color samples per photo (Lightroom's limit).
@@ -1961,6 +1972,9 @@ pub struct Mask {
     /// no points, so masks without one keep their JSON (and every cached preview its `hash64`).
     #[serde(skip_serializing_if = "PointCurves::is_empty")]
     pub curve: PointCurves,
+    /// HSL adjustments for the eight colour bands, applied inside this mask.
+    #[serde(skip_serializing_if = "Mixer::is_neutral")]
+    pub mixer: Mixer,
     /// This mask's color grade, applied with its own alpha after the other color tools.
     /// Keep hue, blending and balance edits even when no wheel currently changes the image.
     #[serde(skip_serializing_if = "ColorGrading::is_default")]
@@ -1969,7 +1983,7 @@ pub struct Mask {
 
 impl Mask {
     /// The section names a mask's eyes can switch off.
-    pub const SECTIONS: [&'static str; 7] = ["tone", "curve", "color", "pointColor", "grading", "effects", "detail"];
+    pub const SECTIONS: [&'static str; 8] = ["tone", "curve", "color", "mixer", "pointColor", "grading", "effects", "detail"];
 
     /// True when the section's eye is on (every section is, by default).
     pub fn section_enabled(&self, section: &str) -> bool {
@@ -1987,8 +2001,8 @@ impl Mask {
     /// This mask as rendered: the fields of every section whose eye is off are neutral (the stored values stay).
     /// Sections of the sliders in [`LocalAdjustments`]: tone = exposure, contrast, highlights, shadows, whites,
     /// blacks; color = temp, tint, hue, saturation, color_hue, color_sat; effects = texture, clarity, dehaze,
-    /// grain; detail = sharpness, noise, moire, defringe; curve = `curve`; pointColor = `point_colors`; grading = `grading`.
-    /// `amount` (the mask's strength) belongs to no section.
+    /// grain; detail = sharpness, noise, moire, defringe; curve = `curve`; mixer = `mixer`; pointColor = `point_colors`;
+    /// grading = `grading`. `amount` (the mask's strength) belongs to no section.
     pub fn effective(&self) -> std::borrow::Cow<'_, Mask> {
         if self.disabled_sections.is_empty() {
             return std::borrow::Cow::Borrowed(self);
@@ -2014,6 +2028,9 @@ impl Mask {
         }
         if !self.section_enabled("curve") {
             m.curve = PointCurves::default();
+        }
+        if !self.section_enabled("mixer") {
+            m.mixer = Mixer::default();
         }
         if !self.section_enabled("grading") {
             m.grading = ColorGrading::default();
@@ -2052,6 +2069,7 @@ impl Default for Mask {
             disabled_sections: Vec::new(),
             point_colors: Vec::new(),
             curve: PointCurves::default(),
+            mixer: Mixer::default(),
             grading: ColorGrading::default(),
         }
     }

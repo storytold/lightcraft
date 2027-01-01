@@ -212,7 +212,8 @@ fn kelvin_ops() -> Vec<Op> {
 /// The changes a fixture's log holds: [`later_ops`], from format 7 on [`kelvin_ops`], from format 8 on a move of the
 /// History cursor, from format 9 on a preview-only recheck, from format 36 on a dated deletion and from
 /// format 37 on a photo described by a header probe, from format 38 on a mask's Curve, from format 40 on History
-/// export boundaries, from format 41 on a folder made through LightCraft, and from format 42 on a mask color grade.
+/// export boundaries, from format 41 on a folder made through LightCraft, from format 42 on a mask color grade,
+/// and from format 43 on a mask's Color Mixer.
 fn fixture_ops(version: u32) -> Vec<Op> {
     let mut ops = later_ops();
     if version >= 7 {
@@ -256,7 +257,12 @@ fn fixture_ops(version: u32) -> Vec<Op> {
             mask.curve.master = vec![Point::new(0.0, 0.1), Point::new(0.5, 0.6), Point::new(1.0, 1.0)];
             d.masks.push(mask);
         });
+        let mut mixed = settings.clone();
         ops.push(Op::SetDevelop { id: PhotoId(10), settings, label: "Curve".into(), edited: Some("2026-10-11T10:30:00".into()) });
+        if version >= crate::journal::MASK_MIXER_FORMAT_VERSION {
+            Arc::make_mut(&mut mixed).masks[0].mixer.orange.sat = 40.0;
+            ops.push(Op::SetDevelop { id: PhotoId(10), settings: mixed, label: "Color Mixer".into(), edited: Some("2026-10-11T11:00:00".into()) });
+        }
     }
     if version >= crate::journal::HISTORY_EXPORTS_FORMAT_VERSION {
         let id = PhotoId(8);

@@ -476,6 +476,7 @@ impl LightcraftApp {
         self.side_button_presses.clear();
         panels::edit::color_frame_begin(self, ctx);
         panels::edit::curve_frame_begin(self);
+        panels::masking::mixer::frame_begin(self, ctx);
     }
 
     /// Lights Out: veil everything but the photo (the loupe's image, or the grid / Compare /

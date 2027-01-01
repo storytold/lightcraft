@@ -453,6 +453,10 @@ impl LightcraftApp {
 
     /// A command that ends a drag must report a failed write to its caller.
     pub(crate) fn try_end_drag(&mut self) -> Result<(), String> {
+        // A panel or tool change interrupts the mixer. Its SDK release commits through its own serial.
+        if let Some(ctx) = self.egui_ctx.clone() {
+            panels::masking::mixer::cancel(self, &ctx);
+        }
         // (with none open the command would do nothing but add an entry to the command journal)
         if self.session.interaction.is_none() {
             return Ok(());
@@ -477,6 +481,7 @@ impl LightcraftApp {
         if brush_stroke_ends_before(id) {
             self.cancel_brush_gesture();
         }
+        panels::masking::mixer::before_command(self, id, &params);
         // (seen before and after each command, so a selection changed and changed back between two
         // UI passes still counts as changed)
         self.selection_changes();
@@ -521,6 +526,7 @@ impl LightcraftApp {
         self.ui.scope_region = self.ui.scope_region.for_session(&self.session);
         self.end_stale_mask_preview();
         self.end_stale_mask_curve_drag();
+        self.cancel_stale_spot_stroke();
         // after each command, not at the next frame: the next command of the same frame (a script) must not find
         // a way back left over from a loupe since left
         self.forget_person_from_outside_loupe();
@@ -1471,7 +1477,7 @@ impl LightcraftApp {
         let polled = self.session.segment_poll();
         self.apply_ai_mask_results(ctx, now, polled);
         let seg = &self.session.segmenter;
-        if seg.busy() || seg.pending_clicks().is_some() {
+        if seg.busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
         let download = seg.download_status();
@@ -1619,6 +1625,13 @@ impl LightcraftApp {
             }
             self.expire_full_sources(ctx);
             panels::edit::wheel_pointer_frame_end(self, ctx);
+            // The loupe may have been hidden or skipped when the primary button was released.
+            self.cancel_stale_spot_stroke();
+            if matches!(self.gesture, Some(panels::detail::Gesture::Spot { .. }))
+                && ctx.input(|i| !i.pointer.primary_down() || i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))))
+            {
+                self.cancel_spot_stroke();
+            }
         }
         panels::right::forget_stale_enter_keywords(self, ctx);
         ctx.output(|o| {

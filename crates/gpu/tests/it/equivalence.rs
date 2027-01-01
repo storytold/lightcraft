@@ -2295,6 +2295,91 @@ fn mask_point_color_matches() {
 }
 
 #[test]
+fn mask_hsl_mixer_matches_for_legacy_and_measured_processes() {
+    use lightcraft_develop::{Hsl, LocalAdjustments, Mixer};
+
+    if !gpu() {
+        return;
+    }
+    let mask = |id, x, amount| Mask {
+        id,
+        components: vec![MaskComponent {
+            name: None,
+            op: MaskOp::Add,
+            invert: false,
+            shape: MaskShape::Radial { center: Point::new(x, 0.5), rx: 0.4, ry: 0.4, angle: 0.0, feather: 70.0, invert: false },
+        }],
+        adjust: LocalAdjustments { amount, ..Default::default() },
+        ..Default::default()
+    };
+    let warm = Mixer { orange: Hsl { hue: 65.0, sat: -70.0, lum: 40.0 }, ..Default::default() };
+    let cool = Mixer { blue: Hsl { hue: -75.0, sat: 50.0, lum: -30.0 }, ..Default::default() };
+    let mut s = DevelopSettings {
+        masks: vec![
+            mask(1, 0.5, 100.0),
+            Mask { mixer: cool, disabled_sections: vec!["mixer".into()], ..mask(2, 0.4, 100.0) },
+            Mask { mixer: warm, ..mask(3, 0.4, 65.0) },
+            Mask { mixer: cool, ..mask(4, 0.6, 140.0) },
+        ],
+        ..Default::default()
+    };
+    let src = Arc::new(Rgb32f::from_fn(180, 120, |_, y| if y < 60 { [0.30, 0.16, 0.05] } else { [0.04, 0.10, 0.40] }));
+    let info = SourceInfo::default();
+    let req = RenderRequest::fit(180, 120);
+    let mut neutral = s.clone();
+    neutral.masks.iter_mut().for_each(|m| m.mixer = Mixer::default());
+    for process in [Process::V17, Process::LATEST] {
+        s.process = process.version();
+        neutral.process = s.process;
+        check("masked HSL mixer", &src, &info, &s, &req);
+        let cpu = render(&src, &info, &s, &req).image;
+        let plain = render(&src, &info, &neutral, &req).image;
+        assert_ne!(cpu.data, plain.data, "{process:?}");
+    }
+    s.treatment = Treatment::Bw;
+    neutral.treatment = Treatment::Bw;
+    let gpu = lightcraft_gpu::render(&src, &info, &s, &req, None).expect("GPU B&W mixer render");
+    let plain = lightcraft_gpu::render(&src, &info, &neutral, &req, None).expect("GPU B&W render");
+    assert_eq!(gpu.image.data, plain.image.data);
+}
+
+#[test]
+fn extra_mask_amount_desaturates_without_reversing_orange() {
+    use lightcraft_color::perceptual::{lch_to_lab, oklab_to_2020};
+    if !gpu() {
+        return;
+    }
+    let source = oklab_to_2020(lch_to_lab([0.78, 0.09, 50f32.to_radians()]));
+    let src = Arc::new(Rgb32f::filled(64, 64, source));
+    let req = RenderRequest::fit(64, 64);
+    let info = SourceInfo::default();
+    let mut mask = Mask {
+        id: 1,
+        components: vec![MaskComponent {
+            name: None,
+            op: MaskOp::Add,
+            invert: false,
+            shape: MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 0.5, ry: 0.5, angle: 0.0, feather: 0.0, invert: false },
+        }],
+        ..Default::default()
+    };
+    mask.mixer.orange.sat = -100.0;
+    let mut settings = DevelopSettings { process: Process::V22.version(), masks: vec![mask], ..Default::default() };
+    let chroma = |p: [u8; 4]| i16::from(p[0]) - i16::from(p[2]);
+    let center = |s: &DevelopSettings| {
+        let cpu = render(&src, &info, s, &req).image.get(32, 32);
+        let gpu = lightcraft_gpu::try_render(&src, &info, s, &req, None).expect("GPU render without CPU fallback").image.get(32, 32);
+        [chroma(cpu), chroma(gpu)]
+    };
+    let full = center(&settings);
+    settings.masks[0].adjust.amount = 200.0;
+    let stronger = center(&settings);
+    for (full, stronger) in full.into_iter().zip(stronger) {
+        assert!(stronger >= -1 && stronger < full, "{full} -> {stronger}");
+    }
+}
+
+#[test]
 fn overlapping_mask_grades_match_the_cpu() {
     use lightcraft_develop::{ColorGrading, LocalAdjustments, Wheel};
     if !gpu() {
