@@ -7,15 +7,17 @@ use craft::ui::controls::disclosure::DisclosureGlyph;
 use craft::ui::display::Divider;
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::value_drag::Slider;
-use egui::{Rect, pos2, vec2};
+use egui::{Rect, Sense, pos2, vec2};
 use lightcraft_catalog::Flag;
+use lightcraft_develop::DevelopSettings;
+use lightcraft_pipeline::geometry::Frame;
 use serde_json::json;
 
 use crate::LightcraftApp;
 use crate::icons::{Icon, paint};
-use crate::state::{ClickZoom, ViewMode, Zoom};
+use crate::state::{ClickZoom, RightPanel, ViewMode, Zoom};
 use crate::theme::Tokens;
-use crate::widgets::icon_button;
+use crate::widgets::{HitArea, icon_button};
 
 const VIEW_MODES: &[(&str, Icon, ViewMode, &str)] = &[
     ("photoGrid", Icon::GridPhoto, ViewMode::PhotoGrid, "Photo Grid (G)"),
@@ -58,7 +60,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                     second_window_button(app, ui);
                     // Keep the rating/flag pill and its gap beside the full view/sort row;
                     // otherwise the compact View menu preserves those culling controls.
-                    if ui.available_width() >= 291.0 + 12.0 + PILL_W {
+                    // (in the loupe the face boxes switch and its rule need their room beside the view buttons)
+                    let wide = ui.available_width() >= 291.0 + 12.0 + PILL_W + if app.ui.view == ViewMode::Detail { 90.0 } else { 0.0 };
+                    if wide {
                         for &(id, icon, mode, tip) in VIEW_MODES {
                             if icon_button(ui, id, icon, vec2(32.0, 32.0), app.ui.view == mode, true, tip).clicked() {
                                 let _ = app.run(&format!("view.{id}"), json!({}));
@@ -84,12 +88,34 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                         let sort_enabled = ui.is_enabled();
                         view_menu(app, ui, &more.response, compact_zoom, sort_enabled);
                     }
+                    if app.ui.view == ViewMode::Detail {
+                        // the face boxes' switch, with the line about who is in the photo drawn to its right
+                        if wide {
+                            ui.add_space(10.0);
+                            let (sep, _) = ui.allocate_exact_size(vec2(1.0, 22.0), Sense::hover());
+                            ui.painter().rect_filled(sep, 0.0, t.button_border);
+                            ui.add_space(10.0);
+                        }
+                        if icon_button(ui, "faceBoxes", Icon::FaceBox, vec2(30.0, 30.0), app.ui.face_boxes, true, "Face boxes").clicked() {
+                            let _ = app.run("view.faceBoxes", json!({}));
+                        }
+                    }
                 })
                 .response
                 .rect
                 .right();
             let from = left_end + 12.0;
-            let pill = centre(app, ui, full, from, right_start - 12.0);
+            // the centre group keeps its place whatever the line says; the line gets what is left before it (after the
+            // photo count, when that is drawn). The line is made first, so that Tab reaches it after the face-boxes
+            // button and before the rating pill, as they stand on screen.
+            let plan = centre_plan(ui, full, from, right_start - 12.0, app.session.clipboard.is_some(), app.session.catalog.len());
+            if app.ui.view == ViewMode::Detail {
+                let line_from = count_place(app, ui, from, plan.start()).map_or(left_end + 6.0, |(_, _, size)| from + size.x + 12.0);
+                face_summary(app, ui, full, line_from, plan.start());
+            } else {
+                app.ui.face_summary.clear();
+            }
+            let pill = centre(app, ui, full, &plan);
             active_position(app, ui, full, from, pill.map_or(right_start, |pill| pill.left()) - 12.0);
         });
 }
@@ -109,28 +135,53 @@ fn second_window_button(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 /// and 10-point padding at both ends.
 const PILL_W: f32 = 208.0;
 
-/// The rating/flag pill and copy/paste settings, between `from` and `to` (the side groups): the
-/// copy buttons go first when there is no room (they are in the Edit menu too), then the pill.
-/// Returns where the pill is.
-fn centre(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, from: f32, to: f32) -> Option<Rect> {
+/// Where the rating/flag pill and copy/paste settings go, worked out before anything is drawn.
+struct CentrePlan {
+    /// The copy button's text.
+    label: &'static str,
+    copy_width: f32,
+    /// The side groups' edges the centre group sits between.
+    to: f32,
+    /// The pill's left edge and whether the copy buttons fit too; `None` when not even the pill fits.
+    placed: Option<(f32, bool)>,
+}
+
+impl CentrePlan {
+    /// The centre group's left edge, with its gap (`to` when nothing is drawn).
+    fn start(&self) -> f32 {
+        self.placed.map_or(self.to, |(left, _)| left - 12.0)
+    }
+}
+
+/// Work out the centre group's place between `from` and `to` (the side groups), for a library of `total` photos.
+fn centre_plan(ui: &egui::Ui, full: Rect, from: f32, to: f32, has_clip: bool, total: usize) -> CentrePlan {
     let t = Tokens::get(ui.ctx());
-    let has_clip = app.session.clipboard.is_some();
     let label = crate::i18n::tr(if has_clip { "Paste Edit Settings" } else { "Copy Edit Settings" });
     let copy_width = (ui.painter().layout_no_wrap(label.to_string(), Tokens::role(ui, TypeRole::Body), t.text_label).size().x + 24.0).max(136.0);
     let centre_width = PILL_W + 10.0 + copy_width + 4.0 + 30.0;
     let room = to - from;
     if room < PILL_W {
-        return None;
+        return CentrePlan { label, copy_width, to, placed: None };
     }
     let with_copy = room >= centre_width;
     let w = if with_copy { centre_width } else { PILL_W };
     // Room the controls don't need goes to the photo count before them ([`active_position`]). It is sized for the whole
     // library: rating and flagging can change the view's total, and must not move the buttons under the pointer.
-    let count = count_size(ui, app.session.catalog.len()).x + 12.0;
+    let count = count_size(ui, total).x + 12.0;
     let from = if room - w >= count { from + count } else { from };
     // where it sits with room to spare (slightly left of centre), kept between the side groups
     // (not `clamp`, which panics should rounding put `from` past `to - w`)
     let left = (full.center().x - 60.0 - PILL_W / 2.0).max(from).min(to - w);
+    CentrePlan { label, copy_width, to, placed: Some((left, with_copy)) }
+}
+
+/// The rating/flag pill and copy/paste settings where `plan` puts them, between the side groups: the
+/// copy buttons go first when there is no room (they are in the Edit menu too), then the pill.
+/// Returns where the pill is.
+fn centre(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, plan: &CentrePlan) -> Option<Rect> {
+    let t = Tokens::get(ui.ctx());
+    let CentrePlan { label, copy_width, placed, .. } = *plan;
+    let (left, with_copy) = placed?;
     let active = app.session.active().and_then(|id| app.session.catalog.photo(id).cloned());
     let pill = Rect::from_min_size(pos2(left, full.center().y - 15.0), vec2(PILL_W, 30.0));
     ui.painter().rect_filled(pill, 15.0, t.canvas);
@@ -223,18 +274,22 @@ fn count_size(ui: &egui::Ui, total: usize) -> egui::Vec2 {
     (b'0'..=b'9').map(size).fold(egui::Vec2::ZERO, egui::Vec2::max)
 }
 
-/// "612 / 1807": which photo of the grid and filmstrip the active one is, in the order the Sort button beside it sets.
-/// Shown only where there is room between `from` and `to`.
-fn active_position(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, from: f32, to: f32) {
+/// What [`active_position`] shows between `from` and `to`: the active photo's place, the view's total and the room the
+/// text takes; `None` when there is no active photo in the view or no room for it.
+fn count_place(app: &mut LightcraftApp, ui: &egui::Ui, from: f32, to: f32) -> Option<(usize, usize, egui::Vec2)> {
     let (generation, ids) = app.session.visible_shared();
-    let Some(at) = app.session.active().and_then(|id| app.session.visible_position(generation, &ids, id)) else { return };
-    let (font, ink) = (Tokens::role(ui, TypeRole::Label), Tokens::get(ui.ctx()).text_label);
+    let at = app.session.active().and_then(|id| app.session.visible_position(generation, &ids, id))?;
     let total = ids.len();
     let size = count_size(ui, total);
     // (half a point for the rounding of the room `centre` left)
-    if to - from + 0.5 < size.x {
-        return;
-    }
+    (to - from + 0.5 >= size.x).then_some((at, total, size))
+}
+
+/// "612 / 1807": which photo of the grid and filmstrip the active one is, in the order the Sort button beside it sets.
+/// Shown only where there is room between `from` and `to`.
+fn active_position(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, from: f32, to: f32) {
+    let Some((at, total, size)) = count_place(app, ui, from, to) else { return };
+    let (font, ink) = (Tokens::role(ui, TypeRole::Label), Tokens::get(ui.ctx()).text_label);
     let text = format!("{} / {total}", at + 1);
     let rect = Rect::from_min_size(pos2(from, full.center().y - size.y / 2.0), size);
     ui.painter().text(rect.left_center(), egui::Align2::LEFT_CENTER, &text, font, ink);
@@ -310,6 +365,42 @@ fn settings_transfer_sdk(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens,
     }
 }
 
+/// The loupe's line saying who is in the photo, left-aligned in the free room `from..to` right of the face-boxes
+/// button. It takes no room from anything else, is shortened with an ellipsis to fit (the tooltip then has it whole) and
+/// goes before anything would overlap. It is a toggle for the face boxes, as the button is.
+fn face_summary(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, from: f32, to: f32) {
+    // the Photoshop-style crop tool draws the whole photo straight, whatever its angle (see `detail`'s `crop_display`)
+    let straight = app.ui.right == RightPanel::Crop && (!app.ui.settings.crop_lightroom() || app.ui.tool == "guidedUpright");
+    let who = app.session.active().and_then(|id| app.session.catalog.photo(id)).map(|p| {
+        // only what places the face boxes: they ignore the lens and perspective corrections, which cost more to work out
+        let placed = DevelopSettings { orientation: p.develop.orientation, crop: p.develop.crop, ..Default::default() };
+        let shown = Frame::new(p.width.max(1) as usize, p.height.max(1) as usize, &placed, !straight);
+        crate::panels::face_summary::who(&p.meta.regions, &shown)
+    });
+    let text = who.as_ref().and_then(crate::panels::face_summary::text).unwrap_or_default();
+    app.ui.face_summary.clone_from(&text);
+    let room = to - from;
+    if text.is_empty() || room < 24.0 {
+        return;
+    }
+    let t = Tokens::get(ui.ctx());
+    let mut job = egui::text::LayoutJob::simple(text.clone(), t.font(13.0), t.text_label, room);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    let galley = ui.painter().layout_job(job);
+    let rect = Rect::from_min_size(pos2(from, full.center().y - 15.0), vec2(galley.size().x, 30.0));
+    let resp = HitArea::new(text.clone(), egui::Id::unique("face-summary")).widget("faceSummary").selected(app.ui.face_boxes).show_at(ui, rect);
+    let colour = if resp.hovered() { t.text } else { t.text_label };
+    let resp = if galley.elided { resp.on_hover_text(text) } else { resp };
+    ui.painter().galley_with_override_text_color(pos2(rect.left(), rect.center().y - galley.size().y / 2.0), galley, colour);
+    // the text fills the rectangle the focus ring is drawn in: the ring goes over it
+    resp.face_under_ring();
+    if resp.clicked() {
+        let _ = app.run("view.faceBoxes", json!({}));
+    }
+}
+
 // Only the app's existing glyph ink/geometry is local; the SDK owns all interaction.
 #[derive(craft::ui::contract::MemoProps)]
 struct SettingsGearGlyph {
@@ -370,11 +461,6 @@ fn right_side(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, compact_zo
             .clicked()
         {
             let _ = app.run("view.beforeAfter", json!({}));
-        }
-        if app.ui.view == ViewMode::Detail
-            && icon_button(&mut child, "faceBoxes", Icon::FaceBox, vec2(30.0, 30.0), app.ui.face_boxes, true, "Face boxes").clicked()
-        {
-            let _ = app.run("view.faceBoxes", json!({}));
         }
         if icon_button(&mut child, "filmstrip", Icon::Filmstrip, vec2(30.0, 30.0), app.ui.filmstrip, true, "Filmstrip (/)").clicked() {
             let _ = app.run("view.filmstrip", json!({}));
@@ -1065,7 +1151,8 @@ mod tests {
                     let raw = HeadlessView::raw_input(vec2(700.0, 40.0), scale, frame as f64 / 60.0, vec![]);
                     view.run(raw, |ui| {
                         let full = ui.max_rect();
-                        centre(&mut app, ui, full, 20.0, 20.0 + room);
+                        let plan = centre_plan(ui, full, 20.0, 20.0 + room, app.session.clipboard.is_some(), app.session.catalog.len());
+                        centre(&mut app, ui, full, &plan);
                     });
                     let widgets = crate::widgets::take_registry(&view.ctx);
                     let star = widgets.iter().find(|(id, _)| id == "star:bottom:1").unwrap().1;
