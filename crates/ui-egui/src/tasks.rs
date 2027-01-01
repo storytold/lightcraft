@@ -16,6 +16,7 @@ type Follow = Box<dyn Fn(&lightcraft_engine::activity::TaskGuard, u64) + Send>;
 
 struct Task {
     label: String,
+    kind: Option<&'static str>,
     rx: Receiver<Finish>,
     /// Its row in the activity stack (none for quiet tasks); goes with the task.
     guard: Option<lightcraft_engine::activity::TaskGuard>,
@@ -77,7 +78,7 @@ pub fn spawn<T: Send + 'static>(
     done: impl FnOnce(&mut LightcraftApp, &egui::Context, T) + Send + 'static,
 ) -> Result<(), String> {
     let guard = kind.map(|k| app.session.activity.start(k, label, lightcraft_engine::activity::Cancel::No));
-    start(app, label, guard, work, done)
+    start(app, label, kind, guard, work, done)
 }
 
 /// [`spawn`] for a task with progress that can stop: its row (`kind`, `label`) adopts `cancel`,
@@ -93,7 +94,7 @@ pub fn spawn_tracked<T: Send + 'static>(
 ) -> Result<(), String> {
     let guard = app.session.activity.start(kind, label, lightcraft_engine::activity::Cancel::Flag(cancel));
     let handle = guard.handle();
-    start(app, label, Some(guard), move || work(handle), done)
+    start(app, label, Some(kind), Some(guard), move || work(handle), done)
 }
 
 /// [`spawn`] for work that may never end, as on a network share that doesn't answer: its row's ✕ (and `activity.cancel`)
@@ -118,7 +119,7 @@ pub(crate) fn spawn_stoppable<T: Send + 'static>(
         }
     };
     let (flag, ended) = (cancel.clone(), end.clone());
-    start(app, label, Some(guard), move || work(&flag), ended)?;
+    start(app, label, Some(kind), Some(guard), move || work(&flag), ended)?;
     if let Some(task) = app.tasks.running.last_mut() {
         task.stop = Some((cancel, Box::new(move |app: &mut LightcraftApp, ctx: &egui::Context| end(app, ctx, stopped))));
     }
@@ -139,6 +140,7 @@ pub(crate) fn follow(app: &mut LightcraftApp, library: u64, each: impl Fn(&light
 fn start<T: Send + 'static>(
     app: &mut LightcraftApp,
     label: &str,
+    kind: Option<&'static str>,
     guard: Option<lightcraft_engine::activity::TaskGuard>,
     work: impl FnOnce() -> T + Send + 'static,
     done: impl FnOnce(&mut LightcraftApp, &egui::Context, T) + Send + 'static,
@@ -156,7 +158,7 @@ fn start<T: Send + 'static>(
     std::thread::Builder::new().name(format!("lc-task-{label}")).spawn(job).map_err(|e| format!("{label}: could not start: {e}"))?;
     #[cfg(target_arch = "wasm32")]
     job();
-    app.tasks.running.push(Task { label: label.to_string(), rx, guard, follow: None, library: None, stop: None });
+    app.tasks.running.push(Task { label: label.to_string(), kind, rx, guard, follow: None, library: None, stop: None });
     Ok(())
 }
 
@@ -175,8 +177,24 @@ pub(crate) fn wait_until_ready(app: &mut LightcraftApp, label: &str) {
 /// Apply finished tasks (called every frame).
 pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
     app.tasks.repaint = Some(ctx.clone());
+    poll_matching(app, ctx, None);
+    if !app.tasks.is_empty() {
+        ctx.request_repaint_after(crate::progress::BACKGROUND_REFRESH);
+    }
+}
+
+/// Settle only work of the given kind when the host can no longer run a frame.
+pub(crate) fn poll_kind(app: &mut LightcraftApp, ctx: &egui::Context, kind: &'static str) {
+    poll_matching(app, ctx, Some(kind));
+}
+
+fn poll_matching(app: &mut LightcraftApp, ctx: &egui::Context, kind: Option<&'static str>) {
     let mut i = 0;
     while i < app.tasks.running.len() {
+        if kind.is_some() && app.tasks.running[i].kind != kind {
+            i += 1;
+            continue;
+        }
         // (before a result is looked for: one that a stopped search still brought isn't used)
         if app.tasks.running[i].stop.as_ref().is_some_and(|(cancel, _)| cancel.load(std::sync::atomic::Ordering::Relaxed)) {
             if let Some((_, stop)) = app.tasks.running.remove(i).stop {
@@ -203,9 +221,6 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
                 app.toast(ctx, crate::i18n::tr_format!("{} failed", t.label));
             }
         }
-    }
-    if !app.tasks.is_empty() {
-        ctx.request_repaint_after(crate::progress::BACKGROUND_REFRESH);
     }
 }
 

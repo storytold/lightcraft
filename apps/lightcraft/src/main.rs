@@ -42,12 +42,17 @@ mod hdr_display;
 #[cfg(target_os = "macos")]
 mod keep_awake;
 mod logging;
+// the native menu's queue and its Quit (issue #6901): only macOS has the menu, and its tests
+// build and run on every platform
+#[cfg(any(target_os = "macos", test))]
+mod menu_queue;
 #[cfg(target_os = "macos")]
 mod native_menu;
 #[cfg(target_os = "macos")]
 mod panel_menu;
 #[cfg(any(target_os = "linux", windows))]
 mod profile_file;
+mod quit_intent;
 #[cfg(target_os = "macos")]
 mod reduce_motion;
 #[cfg(target_os = "macos")]
@@ -142,8 +147,31 @@ struct App(LightcraftApp, PrefsWriter, Option<HostWindow>, NightlyExit, #[cfg(ta
 struct HostWindow {
     ctx: egui::Context,
     textures: Option<WindowTextures>,
+    /// The window's renderer start, watched until the window closes (`None` in tests).
+    start: Option<WindowStart>,
     #[cfg(target_os = "macos")]
     finder: finder::Finder,
+}
+
+/// The start marker and the watch on the window's device ([`window_gpu::WindowWatch`]).
+struct WindowStart {
+    watch: window_gpu::WindowWatch,
+    files: std::sync::Arc<window_gpu::Files>,
+    renderer: lightcraft_engine::gpu::backend::WindowRenderer,
+    /// A renderer retry keeps the GPU off (`main`'s `gpu_off_unsaved`); macOS, whose
+    /// `App::on_exit` starts the retry itself (`main` does elsewhere).
+    #[cfg(target_os = "macos")]
+    cpu_only: bool,
+    /// Named in the message when the window stopped and did not start again (macOS).
+    #[cfg(target_os = "macos")]
+    log_file: Option<std::path::PathBuf>,
+    /// When this process started: a loss soon after a GPU-loss restart is not restarted again
+    /// ([`lost_again_too_soon`], macOS).
+    #[cfg(target_os = "macos")]
+    started_at: std::time::Instant,
+    /// Whether the person asked to quit ([`quit_intent::QuitIntent`]; `main` reads the same one):
+    /// the window notes what it is carrying out in it.
+    quit: quit_intent::QuitIntent,
 }
 
 /// What the exit path must finish: the Nightly session record (if this window owns it) and whether
@@ -229,13 +257,218 @@ impl lightcraft_ui_egui::render::ScreenTextures for WindowTextures {
 
 /// Offer the window's device for the first photo GPU request, so the loupe can draw renders that
 /// stay on it through [`WindowTextures`].
-fn offer_window_device(rs: &eframe::egui_wgpu::RenderState, ctx: &egui::Context) -> WindowTextures {
+fn offer_window_device(rs: &eframe::egui_wgpu::RenderState, ctx: &egui::Context, loss: lightcraft_engine::gpu::WindowDeviceLoss) -> WindowTextures {
     let ctx = ctx.clone();
-    lightcraft_engine::gpu::offer_window_device(rs.device.clone(), rs.queue.clone(), rs.adapter.get_info(), move || ctx.request_repaint());
+    lightcraft_engine::gpu::offer_window_device(rs.device.clone(), rs.queue.clone(), rs.adapter.get_info(), loss, move || ctx.request_repaint());
     WindowTextures { device: rs.device.clone(), queue: rs.queue.clone(), renderer: rs.renderer.clone() }
 }
 
 impl App {
+    /// Each pass, before the app's logic (issue #6901): a lost window device closes the window
+    /// instead of leaving it blank; `main` then starts again. `false`: closing on a lost device, so
+    /// the app's logic is not run (it could hold the window open behind a question nobody can
+    /// see), nor is any other input: what can carry a quit is read by
+    /// [`Self::note_quit_while_closing`] and the rest is dropped. The host tries to save text
+    /// being typed before saving the library by the close's own rule. A refused edit or unwritten
+    /// library change stops the restart and is named in the stop message.
+    fn watch_window(&mut self, ctx: &egui::Context) -> bool {
+        let Some(start) = self.2.as_ref().and_then(|w| w.start.as_ref()) else { return true };
+        match start.watch.check(lightcraft_engine::gpu::window_device_lost()) {
+            window_gpu::Check::Run => true,
+            window_gpu::Check::Lost => {
+                mark_exit_save_pending(&start.watch);
+                let watch = start.watch.clone();
+                let files = start.files.clone();
+                let renderer = start.renderer;
+                // Accept and answer new control requests before the first potentially blocking save.
+                self.begin_control_closing();
+                let close_button = ctx.input(|i| i.viewport().close_requested());
+                self.note_quit_while_closing(ctx, close_button);
+                log::error!("window: the window's GPU device was lost; closing the window to start again");
+                // lost before the first frame was painted, even before the first pass armed the
+                // marker (a device lost as the window came up): the renderer failed to start
+                if watch.closed_on_loss() == Some(true) {
+                    files.arm(renderer);
+                }
+                use lightcraft_ui_egui::i18n::tr;
+                watch.text_save(Some(tr("LightCraft stopped before it finished saving text edits").to_string()));
+                let refused = self.0.save_unfinished_edits_on_loss(ctx).err().map(|error| {
+                    let message = tr("The following text edits could not be saved.");
+                    format!("{message}\n{error}")
+                });
+                watch.text_save(refused);
+                // the close's own save, retried as the close button's is (nobody can answer the
+                // close's question now). Not the verdict: the exit's last close replaces it
+                // (`on_exit`); it stands only when the renderer panics before the exit runs
+                let saved = lightcraft_ui_egui::panels::notices::save_for_close(&mut self.0);
+                if let Err(unsaved) = &saved {
+                    log::error!("window: closing on a lost GPU device: {}", unsaved.message());
+                }
+                watch.last_save(saved.err().map(|u| u.message()));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                false
+            }
+            window_gpu::Check::Closing => {
+                self.note_quit_while_closing(ctx, false);
+                false
+            }
+        }
+    }
+
+    fn begin_control_closing(&mut self) {
+        let Some(window) = &self.2 else { return };
+        let Some(start) = &window.start else { return };
+        start.quit.note_window(self.0.quitting());
+        let quit = start.quit.clone();
+        control_server::begin_closing(&window.ctx, quit.clone());
+        self.0.begin_control_closing(move || quit.asked_while_closing());
+    }
+
+    fn finish_control_closing(&mut self) {
+        let Some(window) = &self.2 else { return };
+        let Some(start) = &window.start else { return };
+        control_server::stop_intake(&window.ctx);
+        self.0.finish_control_while_closing(|| start.quit.asked_while_closing());
+    }
+
+    /// Read the Quit binding and host queues in the loss pass, in later closing passes and at
+    /// exit. Only the close button from the loss pass counts. Later viewport closes can be the
+    /// host's own. On macOS the menu bar and Finder still supply Quit. Closing control intake
+    /// records its Quit requests in the same [`quit_intent::QuitIntent`] before replying.
+    fn note_quit_while_closing(&mut self, ctx: &egui::Context, close_button: bool) {
+        let asked = self.0.quit_asked_while_closing(ctx) || close_button;
+        #[cfg(target_os = "macos")]
+        let asked = {
+            // (a quit Finder sent counts in the record of quits once taken; its opens wait in the
+            // record of Finder's opens, which every way out reads)
+            if let Some(window) = self.2.as_ref() {
+                window.finder.receive();
+            }
+            self.4.as_ref().is_some_and(native_menu::NativeMenu::take_quit) || asked
+        };
+        if asked && let Some(start) = self.2.as_ref().and_then(|w| w.start.as_ref()) {
+            start.quit.asked_while_closing();
+        }
+    }
+
+    /// As each pass that builds a frame begins: the start marker is armed again while the first
+    /// frame is built and painted, and emptied once it was (issue #6901). Not the library open
+    /// before it: a slow open ended by the person is not the renderer's failure.
+    fn watch_painting(&self) {
+        let Some(start) = self.2.as_ref().and_then(|w| w.start.as_ref()) else { return };
+        match start.watch.painting() {
+            window_gpu::Paint::First => start.files.arm(start.renderer),
+            window_gpu::Paint::FirstDrawn => start.files.disarm(),
+            window_gpu::Paint::Later => {}
+        }
+    }
+
+    /// As each pass that builds a frame ends, its UI built: unless egui runs another pass of the
+    /// frame, the frame goes to the painter ([`window_gpu::WindowWatch::handoff`]).
+    fn watch_handoff(&self, ctx: &egui::Context) {
+        if let Some(start) = self.2.as_ref().and_then(|w| w.start.as_ref()) {
+            start.watch.handoff(ctx.will_discard());
+        }
+    }
+
+    /// After each pass's logic and UI: whether the window is carrying out a quit, for a renderer
+    /// that panics before the next pass ([`quit_intent::QuitIntent`]).
+    fn note_quitting(&self) {
+        if let Some(start) = self.2.as_ref().and_then(|w| w.start.as_ref()) {
+            start.quit.note_window(self.0.quitting());
+        }
+    }
+
+    fn settle_file_work_at_exit(&mut self, watch: Option<&window_gpu::WindowWatch>) {
+        let unfinished = self.0.finish_background_file_work_at_exit();
+        if let Some(watch) = watch {
+            watch.unfinished_trash(unfinished);
+        }
+    }
+
+    fn close_library_at_exit(&mut self, watch: Option<&window_gpu::WindowWatch>, unwinding: bool) {
+        let closed = self.0.session.close_library();
+        if let Err(e) = &closed {
+            log::error!("saving the library failed: {e}");
+        }
+        if let Some(watch) = watch {
+            // A loss can arrive during the save. Ordinary quits keep their existing flush count.
+            let left = if unwinding || watch.lost().is_some() {
+                lightcraft_ui_egui::panels::notices::unsaved_after_close(&mut self.0, closed).err().map(|u| u.message())
+            } else {
+                closed.err().map(|e| e.to_string())
+            };
+            watch.last_save(left);
+        }
+    }
+
+    /// The window is closing on a lost device ([`Self::watch_window`]).
+    fn closing_on_loss(&self) -> bool {
+        self.2.as_ref().and_then(|w| w.start.as_ref()).is_some_and(|s| s.watch.closed_on_loss().is_some())
+    }
+
+    /// macOS, where [`eframe::App::on_exit`] ends the process: a window closed on a lost device
+    /// starts again as `main` does elsewhere. Lost before the first frame, the next renderer is
+    /// tried; later, the loss is recorded (the next start renders on the CPU) and the app restarts.
+    /// When recovery stops, it says why, as `main` does elsewhere. A quit stays silent if there
+    /// are no unsaved changes to report.
+    #[cfg(target_os = "macos")]
+    fn start_again_after_loss(&self) {
+        let Some(window) = &self.2 else { return };
+        let Some(start) = &window.start else { return };
+        let Some(before_first_frame) = start.watch.closed_on_loss() else {
+            // a clean exit, even one between the first frame's passes: not the renderer's failure
+            start.files.disarm();
+            return;
+        };
+        // (a quit asked for counts whether the window read it or not, until the person took it
+        // back; Finder's opens the app was not handed are given to the retry, as `main` does)
+        let (finder_paths, quit) = window.finder.record().for_retry(Vec::new());
+        let app = &self.0;
+        let in_memory = MEMORY_SESSION.load(std::sync::atomic::Ordering::Relaxed);
+        // files the app holds already (at the library chooser, waiting to be imported, or handed
+        // on and being imported), by the rule `note_for_restart` keeps
+        let app_holds = launch_files_held(app, LAUNCH_FILES_HELD.load(std::sync::atomic::Ordering::Relaxed));
+        let running_for = start.watch.lost_after(start.started_at).unwrap_or_default();
+        let unsaved = start.watch.unsaved();
+        let after = window_gpu::after_loss(window_gpu::Loss {
+            first_frame: before_first_frame,
+            quit,
+            unsaved: unsaved.is_some(),
+            too_soon: lost_again_too_soon(window_gpu::relaunched_after_gpu_lost(), running_for),
+            in_memory,
+            held_for_restart: app_holds || !finder_paths.is_empty(),
+            held_for_retry: app_holds,
+        });
+        if after.next_renderer {
+            let args: Vec<_> = std::env::args_os().skip(1).collect();
+            if window_gpu::relaunch_after_failure(&start.files, &args, &finder_paths, start.cpu_only, || {}) {
+                log::error!("LightCraft could not draw its window with {}: the GPU device was lost; trying the next renderer", start.renderer.name());
+                return;
+            }
+        }
+        start.files.disarm();
+        let reason = gpu_lost_reason().or_else(|| start.watch.reason()).unwrap_or_else(|| "the window's GPU device was lost".into());
+        // recorded first: the next start (the restart below, or the user's) renders on the CPU
+        let recorded = !in_memory && record_gpu_lost(gpu_lost_marker_path().as_deref(), &reason);
+        // the person asked to quit: they expect the window to go
+        if after.quiet {
+            return;
+        }
+        if !after.restart {
+            log::warn!(
+                "window: the GPU was lost; not restarting (changes not saved, lost again right after a restart, files waiting, or a memory session)"
+            );
+        } else {
+            let library = RESTART_LIBRARY.lock().ok().and_then(|l| l.clone());
+            if restart_after_gpu_lost(library.as_deref(), !recorded, || {}) {
+                return;
+            }
+        }
+        let what = with_unsaved(window_gpu::lost_window_stop(before_first_frame).into(), unsaved.as_deref());
+        stopped_while_running(&stopped_text(&what, Some(&reason)), start.log_file.as_deref());
+    }
+
     /// The app settings (`ui.json`) as the app quits: with what the session changed since the last logic pass, and the
     /// window's last size.
     fn save_settings_at_exit(&mut self) {
@@ -248,6 +481,36 @@ impl App {
     }
 }
 
+fn mark_exit_save_pending(watch: &window_gpu::WindowWatch) {
+    watch.last_save(Some(lightcraft_ui_egui::i18n::tr("LightCraft stopped before it finished saving the library").to_string()));
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        let watch = self.2.as_ref().and_then(|w| w.start.as_ref()).map(|s| s.watch.clone());
+        let Some(watch) = watch.as_ref() else { return };
+        let device_lost = watch.lost().is_some() || gpu_crash::window_loss_panicking();
+        if device_lost {
+            self.begin_control_closing();
+        }
+        if self.0.trash_work_needs_exit() {
+            // Keep the verdict for main, including if cleanup itself panics. The UI's Drop
+            // will see the spent wait budget.
+            mark_exit_save_pending(watch);
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.settle_file_work_at_exit(Some(watch));
+                self.close_library_at_exit(Some(watch), true);
+            }));
+        }
+        if device_lost {
+            self.finish_control_closing();
+        }
+    }
+}
+
 impl eframe::App for App {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         // The transparency-capable DirectComposition window is a presentation workaround;
@@ -255,17 +518,24 @@ impl eframe::App for App {
         egui::Color32::from_rgb(12, 12, 12).to_normalized_gamma_f32()
     }
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.watch_window(ctx) {
+            return;
+        }
         remember_incomplete_image(MEMORY_SESSION.load(std::sync::atomic::Ordering::Relaxed), false);
         self.0.drain_ui_completions(ctx);
         #[cfg(target_os = "macos")]
         {
             let menu_quit = self.4.as_mut().is_some_and(|menu| menu.update(&mut self.0, ctx));
             let finder_quit = self.2.as_mut().is_some_and(|window| window.finder.update(&mut self.0, ctx, menu_quit));
-            if (menu_quit || finder_quit) && self.0.may_close_after_saving_edits(ctx) {
-                // AppKit may already be terminating. Save through the normal exit path
-                // before ending the process instead of closing the viewport (#444).
-                eframe::App::on_exit(self, None);
-                std::process::exit(0);
+            if menu_quit || finder_quit {
+                if self.0.may_close_after_saving_edits(ctx) {
+                    // AppKit may already be terminating. Save through the normal exit path
+                    // before ending the process instead of closing the viewport (#444).
+                    eframe::App::on_exit(self, None);
+                    std::process::exit(0);
+                }
+                // The close may have been refused before a prompt or Trash wait began.
+                self.note_quitting();
             }
         }
         note_for_restart(self);
@@ -281,6 +551,7 @@ impl eframe::App for App {
             traffic_lights::centre_on_bar(bar.map(|(_, bar)| bar.height() * ctx.zoom_factor()));
         }
         self.1.tick(&mut self.0, ctx);
+        self.note_quitting();
     }
     /// Forwards the host's raw-input pass to the app's hook before egui processes it, keeping
     /// modal/prompt input barriers and queued synthetic or dropped input ahead of the panels.
@@ -289,6 +560,10 @@ impl eframe::App for App {
         self.0.raw_input_hook(ctx, raw);
     }
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if self.closing_on_loss() {
+            return;
+        }
+        self.watch_painting();
         self.0.perf.host_frame_ms = frame.info().cpu_usage.map(|s| f64::from(s) * 1000.0);
         // the GPU renderer adopted the window's device: its renders can be drawn as they are
         if lightcraft_engine::gpu::on_window_device()
@@ -297,17 +572,37 @@ impl eframe::App for App {
             self.0.renderer.set_screen_textures(Box::new(t));
         }
         self.0.ui(ui);
+        self.note_quitting();
+        self.watch_handoff(ui.ctx());
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        if let Some(window) = &self.2 {
-            self.0.drain_ui_completions(&window.ctx);
+        // Whether anything is left only in memory is asked once, after the last step that can
+        // change the catalog (below); until then a stop (a panic in this hook) counts as unsaved,
+        // so neither way out starts a copy over a library that may lack a change (issue #6901).
+        let watch = self.2.as_ref().and_then(|w| w.start.as_ref()).map(|s| s.watch.clone());
+        if let Some(watch) = &watch {
+            mark_exit_save_pending(watch);
         }
-        self.0.finish_background_file_work_at_exit();
+        let loss_exit = watch.as_ref().is_some_and(|watch| watch.lost().is_some());
+        if loss_exit {
+            self.begin_control_closing();
+        }
+        if let Some(window) = &self.2 {
+            let ctx = window.ctx.clone();
+            self.0.drain_ui_completions(&ctx);
+            // closing on a lost device: a quit asked for since the last closing pass counts too,
+            // before either way out decides (`start_again_after_loss`, `main`)
+            if loss_exit {
+                self.note_quit_while_closing(&ctx, false);
+            }
+        }
+        // (Trash work is written to the catalog here; on a lost device, a Move Files to Trash run
+        // is stopped after the file in hand, and it and the file work of an Undo or Redo are
+        // waited for first, as an ordinary close waits for them)
+        self.settle_file_work_at_exit(watch.as_ref());
         self.save_settings_at_exit();
         lightcraft_ui_egui::lightroom_import::drain_index_before_close(&mut self.0);
-        if let Err(e) = self.0.session.close_library() {
-            log::error!("saving the library failed: {e}");
-        }
+        self.close_library_at_exit(watch.as_ref(), false);
         // a default library whose catalog only the save above put on disk is remembered now
         if self.1.default_library.is_some()
             && let Err(e) = self.1.save(&mut self.0)
@@ -331,6 +626,12 @@ impl eframe::App for App {
         // Everything is saved and background work has stopped: a controlled quit is a clean exit.
         // (On macOS this must come before the `exit(0)` below, which never returns.)
         self.3.finish();
+        if loss_exit {
+            self.finish_control_closing();
+        }
+        // (macOS: before the process ends below; elsewhere `main` does this, issue #6901)
+        #[cfg(target_os = "macos")]
+        self.start_again_after_loss();
         // macOS (#1331): end the process here, before eframe tears the window down, as Quit from
         // the menu bar already does (PR #444). AccessKit's macOS adapter subclasses the window's
         // content view and restores its class on teardown; AppKit's Touch Bar support observes
@@ -682,6 +983,9 @@ fn main() -> eframe::Result {
     let window_gpu::Chosen { renderer, wgpu_options, which: window_renderer, notice: window_notice } = window_gpu::choose(&win_files, compose_window);
     win_files.arm(window_renderer);
     let win_files_app = win_files.clone();
+    // the window's device, watched from its first frame (issue #6901)
+    let window_watch = window_gpu::WindowWatch::default();
+    let window_watch_app = window_watch.clone();
     // the window came up: a failure after this is LightCraft stopping, not a start that failed
     let came_up = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let came_up_app = came_up.clone();
@@ -755,9 +1059,18 @@ fn main() -> eframe::Result {
     }
     #[cfg(target_os = "macos")]
     let (mut finder, _finder_events) = finder::install();
+    // what Finder sent that the app was not handed, which every way out reads (issue #6901)
     #[cfg(target_os = "macos")]
-    let finder_intake = finder.intake.clone();
-    let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let finder_record = finder.record();
+    // whether the person asked to quit, still known after the window is gone (issue #6901): the
+    // menu bar's Quit and Finder's count in it until the window carries them out, and the window
+    // notes what it carries out
+    #[cfg(target_os = "macos")]
+    let quit_record = finder.quit_intent();
+    #[cfg(not(target_os = "macos"))]
+    let quit_record = quit_intent::QuitIntent::default();
+    let quit_record_app = quit_record.clone();
+    let (started, panic_at) = gpu_crash::catch_window_panic(|| {
         // Keep the batch available for another retry until eframe calls the app creator.
         #[cfg(target_os = "macos")]
         let retry_paths = &mut retry_paths;
@@ -767,10 +1080,12 @@ fn main() -> eframe::Result {
             Box::new(move |cc| {
                 // Outside Windows, eframe creates the device without our probe. Cover the first
                 // frame and windows the compute renderer never adopts (#2826).
-                if let Some(rs) = &cc.wgpu_render_state {
+                let window_loss = cc.wgpu_render_state.as_ref().map(|rs| {
                     window_gpu::install_error_handler(&rs.device);
-                }
-                // the window's renderer is up (eframe calls this after creating it)
+                    window_watch_app.install(rs, cc.egui_ctx.clone())
+                });
+                // the window's renderer is up (eframe calls this after creating it); the marker is
+                // armed again while its first frame is painted (`App::watch_painting`)
                 win_files_app.started(window_renderer);
                 came_up_app.store(true, std::sync::atomic::Ordering::Relaxed);
                 // Register the window device before opening the session or starting any workers.
@@ -779,10 +1094,15 @@ fn main() -> eframe::Result {
                 let window_textures = cc
                     .wgpu_render_state
                     .as_ref()
-                    .filter(|_| window_device && lightcraft_engine::gpu::enabled())
-                    .map(|rs| offer_window_device(rs, &cc.egui_ctx));
+                    .filter(|_| window_device && window_watch_app.lost().is_none() && lightcraft_engine::gpu::enabled())
+                    .zip(window_loss)
+                    .map(|(rs, loss)| offer_window_device(rs, &cc.egui_ctx, loss));
                 #[cfg(target_os = "macos")]
                 let (files, launch_notices) = finder.launch(&cc.egui_ctx, files, launch_notices, std::mem::take(retry_paths));
+                // held from here on, before the first pass notes it (`note_for_restart`), and
+                // through their import: a renderer that panics before then must not start again
+                // without them (issue #6901)
+                LAUNCH_FILES_HELD.store(!files.is_empty(), std::sync::atomic::Ordering::Relaxed);
                 let (mut session, mut problem) = open_session(in_memory, &launch, seed_demo && files.is_empty());
                 // AI masks: the SAM 3 checkpoint (facebook/sam3) in <config>/models/sam3, or LIGHTCRAFT_SAM3_DIR
                 // (never required: without it, AI masks offer to download it; see docs/ai-masks.md)
@@ -915,13 +1235,25 @@ fn main() -> eframe::Result {
                 // native menu bar generated from the command registry (macOS; elsewhere the menus are
                 // drawn in the window's top bar). LIGHTCRAFT_NO_NATIVE_MENU=1 keeps the in-window menus.
                 #[cfg(target_os = "macos")]
-                let menu = app.native_menu.then(|| native_menu::NativeMenu::install(&mut app, &cc.egui_ctx));
+                let menu = app.native_menu.then(|| native_menu::NativeMenu::install(&mut app, &cc.egui_ctx, quit_record_app.clone()));
                 Ok(Box::new(App(
                     app,
                     writer,
                     Some(HostWindow {
                         ctx: cc.egui_ctx.clone(),
                         textures: window_textures,
+                        start: Some(WindowStart {
+                            watch: window_watch_app,
+                            files: win_files_app,
+                            renderer: window_renderer,
+                            #[cfg(target_os = "macos")]
+                            cpu_only: gpu_off_unsaved,
+                            #[cfg(target_os = "macos")]
+                            log_file: app_log_file.clone(),
+                            #[cfg(target_os = "macos")]
+                            started_at,
+                            quit: quit_record_app,
+                        }),
                         #[cfg(target_os = "macos")]
                         finder,
                     }),
@@ -931,23 +1263,85 @@ fn main() -> eframe::Result {
                 )))
             }),
         )
-    }));
-    if came_up.load(std::sync::atomic::Ordering::Relaxed) {
-        // the window was up: a panic that escaped it now is LightCraft stopping, typically the
-        // window's renderer after the graphics driver reset the GPU (issue #1337: egui-wgpu panics
-        // on the lost device). Not a failed start: no other renderer is tried, and the message
-        // says what happened. The panic names a lost device when the window's own device was
-        // lost, which the compute pipeline may never have seen. When the compute pipeline runs on
-        // the window's device and saw it lost, any panic counts (issue #5566: egui-wgpu's
+    });
+    let panic_loss = started.as_ref().err().and_then(|payload| lost_device_panic(payload.as_ref(), lightcraft_engine::gpu::window_device_lost()));
+    // A callback or a panic during renderer setup can report a loss before the creator marks
+    // the window up. Both use the shared recovery decision and its repeat-loss guard.
+    let came_up = came_up.load(std::sync::atomic::Ordering::Relaxed);
+    if came_up || window_watch.lost().is_some() || panic_loss.is_some() {
+        // A panic that escaped the window is typically the renderer after the graphics driver
+        // reset the GPU (issue #1337: egui-wgpu
+        // panics on the lost device). The watch tells first-frame losses from running losses.
+        // A panic can name a loss the compute pipeline never saw. When compute shares the
+        // window's device and saw it lost, any panic counts (issue #5566: egui-wgpu's
         // "Failed to create staging buffer" names no loss).
-        let mut window_lost = None;
+        let mut window_lost = panic_loss;
+        let panicked = started.is_err();
         let stopped = match started {
             Ok(r) => r,
-            Err(payload) => {
-                window_lost = lost_device_panic(payload.as_ref(), lightcraft_engine::gpu::window_device_lost());
-                Err(eframe::Error::AppCreation("its window stopped drawing (the renderer panicked)".into()))
-            }
+            Err(_) => Err(eframe::Error::AppCreation("its window stopped drawing (the renderer panicked)".into())),
         };
+        // closed on a lost window device (issue #6901: wgpu loses a DX12 device that runs out of
+        // memory while it records a frame, and the window then stays blank without a panic), or
+        // lost and the renderer panicked before the next pass closed the window. (A window closed
+        // by the person as its device was lost is not started again.)
+        let closed_on_loss = if panicked { window_watch.loss_on_panic(window_lost.is_some()) } else { window_watch.closed_on_loss() };
+        let stopped = match (stopped, closed_on_loss) {
+            (Ok(()), Some(first)) => Err(eframe::Error::AppCreation(window_gpu::lost_window_stop(first).into())),
+            (stopped, _) => stopped,
+        };
+        if closed_on_loss.is_some() {
+            window_lost = window_lost.or_else(|| window_watch.reason()).or_else(|| Some("the window's GPU device was lost".into()));
+        }
+        // Finder opens the app was not handed, taken by the window or not (the window and its
+        // Finder may be gone: a renderer panic), and every quit asked for and not taken back:
+        // chosen in the menu bar or sent by Finder and never read, or one the window was carrying
+        // out
+        #[cfg(target_os = "macos")]
+        let (finder_paths, quit) = finder_record.for_retry(retry_paths);
+        #[cfg(not(target_os = "macos"))]
+        let (finder_paths, quit) = (Vec::<String>::new(), quit_record.asked());
+        // Launch files waiting for the library chooser (and, on macOS, Finder opens handed to
+        // the app): a restart would drop them, and choosing a library afterwards would import
+        // nothing. A renderer retry is handed the launch arguments again, which hold them, except
+        // on macOS, where the window that held them is gone.
+        let files_held = LAUNCH_FILES_HELD.load(std::sync::atomic::Ordering::Relaxed);
+        // measured to when the loss was heard, not to the end of the exit work after it
+        let running_for = window_watch
+            .lost_after(started_at)
+            .into_iter()
+            .chain(panic_at.filter(|_| window_lost.is_some() && panicked).map(|at| at.saturating_duration_since(started_at)))
+            .min()
+            .unwrap_or_default();
+        let after = window_lost.is_some().then(|| {
+            window_gpu::after_loss(window_gpu::Loss {
+                first_frame: !came_up || closed_on_loss == Some(true),
+                quit,
+                unsaved: window_watch.unsaved().is_some(),
+                too_soon: lost_again_too_soon(relaunch_env.after_gpu_lost, running_for),
+                in_memory,
+                held_for_restart: files_held || !finder_paths.is_empty(),
+                held_for_retry: cfg!(target_os = "macos") && files_held,
+            })
+        });
+        // lost before its first frame was presented: the renderer failed to start, so the next
+        // one is tried, as for any start that fails. (macOS reaches this only when the renderer
+        // panicked: a window that closes runs `App::on_exit`, which does this and ends the process.)
+        if after.is_some_and(|a| a.next_renderer) {
+            let finish = || nightly_session::finish_once(&session_state, notice_shown.load(std::sync::atomic::Ordering::Relaxed));
+            let args: Vec<_> = std::env::args_os().skip(1).collect();
+            // (a device lost before the first pass armed the marker)
+            win_files.arm(window_renderer);
+            if window_gpu::relaunch_after_failure(&win_files, &args, &finder_paths, gpu_off_unsaved, finish) {
+                log::error!(
+                    "LightCraft could not draw its window with {}: the GPU device was lost; trying the next renderer",
+                    window_renderer.name()
+                );
+                return Ok(());
+            }
+        }
+        // not the renderer's failure (or not retried): the next start does not blame it
+        win_files.disarm();
         if let Err(e) = &stopped {
             let lost = gpu_lost_reason().or(window_lost.clone());
             // recorded first: the next start (the restart below, or the user's) renders on the CPU
@@ -961,31 +1355,22 @@ fn main() -> eframe::Result {
             // (the Nightly record is finished first, so the new process owns its own session
             // instead of joining this one's doomed record as a secondary)
             let finish = || nightly_session::finish_once(&session_state, notice_shown.load(std::sync::atomic::Ordering::Relaxed));
-            // Not while launch files wait for the library chooser: the restart would drop them, and
-            // choosing a library afterwards would import nothing. Without a marker on disk
-            // (`LIGHTCRAFT_NO_PREFS`, a failed write) the restart is told to use the CPU itself.
-            let files_held = LAUNCH_FILES_HELD.load(std::sync::atomic::Ordering::Relaxed);
-            let too_soon = lost_again_too_soon(relaunch_env.after_gpu_lost, started_at.elapsed());
-            if window_lost.is_some() && too_soon {
-                log::warn!("window: the GPU was lost again right after a restart; not restarting");
+            // the person asked to quit: they expect the window to go, without a message
+            if after.is_some_and(|a| a.quiet) {
+                log::error!("LightCraft stopped as it quit: {e}");
+                finish();
+                return Ok(());
+            }
+            if after.is_some_and(|a| !a.restart) {
+                log::warn!(
+                    "window: the GPU was lost; not restarting (changes not saved, lost again right after a restart, files waiting, or a memory session)"
+                );
             }
             // the library open now, else the launch's choice
             let library = RESTART_LIBRARY.lock().map_or_else(|_| restart_library.clone(), |l| l.clone());
-            // nor over a Finder open or a quit request the window had not taken yet
-            #[cfg(target_os = "macos")]
-            let finder_waiting = {
-                let (paths, quit) = finder::collect_retry_paths(&finder_intake, retry_paths);
-                quit || !paths.is_empty()
-            };
-            #[cfg(not(target_os = "macos"))]
-            let finder_waiting = false;
-            if window_lost.is_some()
-                && !in_memory
-                && !files_held
-                && !finder_waiting
-                && !too_soon
-                && restart_after_gpu_lost(library.as_deref(), !recorded, finish)
-            {
+            // Without a marker on disk (`LIGHTCRAFT_NO_PREFS`, a failed write) the restart is told
+            // to use the CPU itself.
+            if after.is_some_and(|a| a.restart) && restart_after_gpu_lost(library.as_deref(), !recorded, finish) {
                 return Ok(());
             }
             // (not "app creation error: …": the app had been created)
@@ -993,6 +1378,7 @@ fn main() -> eframe::Result {
                 eframe::Error::AppCreation(m) => m.to_string(),
                 e => e.to_string(),
             };
+            let what = with_unsaved(what, window_watch.unsaved().as_deref());
             stopped_while_running(&stopped_text(&what, lost.as_deref()), log_file.as_deref());
         }
         nightly_session::finish_once(&session_state, notice_shown.load(std::sync::atomic::Ordering::Relaxed));
@@ -1010,7 +1396,7 @@ fn main() -> eframe::Result {
         let finish = || nightly_session::finish_once(&session_state, notice_shown.load(std::sync::atomic::Ordering::Relaxed));
         let args: Vec<_> = std::env::args_os().skip(1).collect();
         #[cfg(target_os = "macos")]
-        let (finder_paths, quit_requested) = finder::collect_retry_paths(&finder_intake, retry_paths);
+        let (finder_paths, quit_requested) = finder_record.for_retry(retry_paths);
         #[cfg(not(target_os = "macos"))]
         let (finder_paths, quit_requested) = ([], false);
         // asked to quit while the renderer was starting: no other renderer and no error box
@@ -1031,21 +1417,40 @@ fn main() -> eframe::Result {
 
 /// This is a `--memory` session: it writes nothing to the settings folder.
 static MEMORY_SESSION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// Launch or Finder files are still waiting to be imported.
+/// Launch files, or Finder opens handed to the app, are still waiting to be imported.
 static LAUNCH_FILES_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The library a GPU-loss restart opens: the launch's choice until a library is open on disk,
 /// then that one.
 static RESTART_LIBRARY: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
 
+/// Launch (or Finder) files the app holds, which a restart would drop (issue #6901): waiting for
+/// the library chooser, handed on and waiting for the importer, or, when they were held before
+/// (`held_before`), accepted by the importer and not finished: the import's queues are then
+/// empty, but reopening the library does not resume it.
+fn launch_files_held(app: &LightcraftApp, held_before: bool) -> bool {
+    app.library_problem.as_ref().is_some_and(|p| !p.pending_import.is_empty())
+        || !app.waiting_import.files.is_empty()
+        || (held_before && app.import.is_some())
+}
+
+/// How LightCraft stopped (`what`), and the changes the close could not save as the window
+/// closed on a lost device ([`window_gpu::WindowWatch::unsaved`]): the stop message says both, as
+/// the close would have asked about them.
+fn with_unsaved(what: String, unsaved: Option<&str>) -> String {
+    match unsaved {
+        Some(unsaved) => format!("{what}. {unsaved}"),
+        None => what,
+    }
+}
+
 /// Keep [`LAUNCH_FILES_HELD`] and [`RESTART_LIBRARY`] current, for a restart after the window's
 /// GPU device is lost (it is decided after the app is gone). While the chooser or a library
 /// problem is up, the library stays as it was.
 fn note_for_restart(host: &App) {
     let app = &host.0;
-    let held = app.library_problem.as_ref().is_some_and(|p| !p.pending_import.is_empty());
-    #[cfg(target_os = "macos")]
-    let held = held || !app.waiting_import.files.is_empty() || app.host_import == notices::HostImport::Pending;
+    // (not Finder's opens the app was not handed yet: their own record gives them to a retry)
+    let held = launch_files_held(app, LAUNCH_FILES_HELD.load(std::sync::atomic::Ordering::Relaxed));
     LAUNCH_FILES_HELD.store(held, std::sync::atomic::Ordering::Relaxed);
     if app.library_problem.is_none() {
         let open = app.session.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.as_path());
@@ -1069,7 +1474,7 @@ fn native_exit_drains_the_final_owned_output_before_shutdown() {
         let ctx = egui::Context::default();
         let inner = LightcraftApp::new(Session::new(), Services::default());
         inner.install_framework(&ctx);
-        let mut app = App(inner, PrefsWriter::default(), Some(HostWindow { ctx: ctx.clone(), textures: None }), NightlyExit::none());
+        let mut app = App(inner, PrefsWriter::default(), Some(HostWindow { ctx: ctx.clone(), textures: None, start: None }), NightlyExit::none());
         for _ in 0..3 {
             ctx.run_ui(egui::RawInput::default(), |ui| {
                 app.0.logic(ui.ctx());

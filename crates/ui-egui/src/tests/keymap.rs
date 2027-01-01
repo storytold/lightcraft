@@ -791,6 +791,32 @@ fn a_label_row_records_a_key_that_labels_and_the_digit_stops() {
     assert_eq!(label(&h), Some(ColorLabel::Red));
 }
 
+#[test]
+fn a_closing_window_reads_rebound_quit_through_runtime_input_routing() {
+    use crate::headless::HeadlessView;
+    use egui::{Event, Key, Modifiers};
+    let mut h = demo();
+    for (shortcut, mods, event) in [
+        (
+            "Alt+6",
+            Modifiers::ALT,
+            Event::Key { key: Key::Num6, physical_key: Some(Key::Num6), pressed: true, repeat: false, modifiers: Modifiers::ALT },
+        ),
+        ("Cmd+V", Modifiers::COMMAND, Event::Paste("clipboard".into())),
+    ] {
+        h.app.run("app.setShortcut", json!({"id": "app.quit", "shortcut": shortcut})).unwrap();
+        // A healthy pass advertises captures to the framework. The loss pass still runs the raw
+        // input hook and framework routing, then checks Quit without running the normal UI.
+        h.step();
+        let mut raw = HeadlessView::raw_input(h.size, 1.0, h.time, vec![Event::ModifiersChanged(mods), event]);
+        h.app.raw_input_hook(&h.view.ctx, &mut raw);
+        let mut quit = false;
+        h.view.run(raw, |ui| quit |= h.app.quit_asked_while_closing(ui.ctx()));
+        assert!(quit, "the rebound {shortcut} reached the closing window");
+        assert!(!h.app.quitting(), "the ordinary shortcut dispatcher did not run");
+    }
+}
+
 /// Close Help ▸ Keyboard Shortcuts after a recording: the editor keeps the keyboard focus there, so the first Esc
 /// gives the focus up and the second closes the dialog.
 fn close_editor(h: &mut Headless) {
