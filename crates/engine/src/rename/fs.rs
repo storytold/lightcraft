@@ -624,12 +624,17 @@ impl MoveFs for ListedSources<'_> {
 /// Move `a` to `b` on another volume: copy (never replacing), compare the copy with the original
 /// byte for byte, and only then remove the original. A copy that doesn't match is removed.
 fn move_across_volumes(fs: &RealFs, a: &Path, b: &Path) -> std::io::Result<()> {
+    move_across_volumes_with(fs, a, b, sync_parent)
+}
+
+/// [`move_across_volumes`] with the flush of the copy's name handed in, so a test can make it fail.
+fn move_across_volumes_with(fs: &RealFs, a: &Path, b: &Path, sync_name: impl FnOnce(&Path) -> std::io::Result<()>) -> std::io::Result<()> {
     fs.copy_no_replace(a, b)?;
     if !same_contents(a, b).unwrap_or(false) {
         let _ = std::fs::remove_file(b);
         return Err(std::io::Error::other(format!("the copy at {} did not match the original; the original was kept", b.display())));
     }
-    if let Err(e) = sync_parent(b) {
+    if let Err(e) = sync_name(b) {
         let _ = std::fs::remove_file(b);
         return Err(e);
     }
@@ -799,6 +804,34 @@ fn respell_through_temp(fs: &dyn MoveFs, a: &Path, b: &Path) -> std::io::Result<
 /// third name after a second failure. Use one host rename for a respelling.
 pub(super) fn move_one(fs: &dyn MoveFs, a: &Path, b: &Path) -> std::io::Result<()> {
     if is_respelling(fs, a, b) { fs.respell(a, b) } else { fs.rename_no_replace(a, b) }
+}
+
+#[cfg(test)]
+mod move_across_volumes_tests {
+    use super::{RealFs, move_across_volumes_with};
+
+    /// The original is still there while the copy's name is flushed, so a disk that fails at that moment leaves the
+    /// photo where it was, and only there.
+    #[test]
+    fn a_failed_flush_of_the_new_name_keeps_the_original() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("lc-move-failed-flush-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir)?;
+        let (a, b) = (dir.join("a.raw"), dir.join("b.raw"));
+        std::fs::write(&a, b"photo")?;
+        let mut at_the_flush = None;
+        let moved = move_across_volumes_with(&RealFs, &a, &b, |name| {
+            at_the_flush = Some((a.exists(), name == b && b.exists()));
+            Err(std::io::Error::other("the disk failed"))
+        });
+        let (original, copy_stays) = (std::fs::read(&a), b.exists());
+        std::fs::remove_dir_all(&dir)?;
+        assert_eq!(at_the_flush, Some((true, true)), "the original and the copy are both there at the flush");
+        assert_eq!(moved.map_err(|e| e.to_string()), Err("the disk failed".to_string()));
+        assert_eq!(original?, b"photo");
+        assert!(!copy_stays, "the copy is dropped, so the photo isn't in two places");
+        Ok(())
+    }
 }
 
 #[cfg(all(test, unix))]
