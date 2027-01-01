@@ -332,6 +332,9 @@ walks the drive.
   soft proof keeps the whole-photo lanes, so its CPU renders still run side by side.
   If the GPU stops in the middle of a staged batch, the remaining photos no longer wait for the
   render slot: they render on the CPU side by side, still within the memory gate and the encoders.
+  A batch that starts while the GPU is still finishing a render that timed out (#1948) takes this
+  path too: each photo asks again when it develops, so one that finds the GPU still busy renders on
+  the CPU, and the GPU never has more than one render of the batch at a time once it is back.
 - Visualize HDR (it draws the float render over the 8-bit one) and soft proofs to an output device's
   profile (a printer or paper profile) render on the CPU.
 - Renders whose masks (those the render applies, so not those past the photo's mask limit) carry more than 128 Point
@@ -439,7 +442,9 @@ cannot vouch for:
   (thread-local in wgpu): errors fail that render instead of disappearing into the uncaptured
   handler. The device-lost callback and the uncaptured handler (other threads) stop GPU use.
 - **Readback.** The wait has a timeout (60 s); a failed wait, map error or missing map callback
-  fails the render (before, a lost device left the readback waiting forever).
+  fails the render (before, a lost device left the readback waiting forever). After a timeout,
+  renders stay on the CPU until the device has finished the late work (#1948): the queue is ordered,
+  so they would only wait behind it.
 - **Limits.** The device is created with the adapter's limits; every buffer is checked against
   `min(max_storage_buffer_binding_size, max_buffer_size)` when it is created. If RGB f32 or the packed mask
   and chroma planes exceed that limit (24 MP RGB needs 275 MiB on a 128 MiB adapter), ordinary
@@ -471,7 +476,8 @@ cannot vouch for:
 | buffer over the device limit | CPU | GPU |
 | out of device memory | CPU (buffer pool emptied) | GPU |
 | entirely black 8-bit or HDR preview | CPU | GPU |
-| validation / internal error, device lost, readback failure or timeout, incomplete image, panic | CPU | CPU (whole process) |
+| not done within 60 s | CPU | CPU until the GPU has caught up, then GPU |
+| validation / internal error, device lost, readback failure, incomplete image, panic | CPU | CPU (whole process) |
 
 **Diagnosing.** `ui.inspect` → `perf.gpu` (adapter in use), `perf.gpuReason` (why renders don't use
 the GPU, e.g. `"disabled by LIGHTCRAFT_GPU=0"`, `"software adapter (llvmpipe (LLVM 21.1.8, 256 bits))

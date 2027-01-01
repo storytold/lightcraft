@@ -2011,23 +2011,40 @@ pub fn specs() -> Vec<CommandSpec> {
             "Review Import",
             [],
             None,
-            "{paths: [file or folder (recursive)]} → {candidates: [{path, name, format, kind, width, height, fileSize, captured, duplicate?: path|content, existing?, restoreRefused?: why restoring the deleted photo at this path would fail (its file is not the recorded one; importing the file as new is not affected), error?, previewOnly?: why a raw can only be shown from its embedded preview}], duplicates, scanned, scanLimited: bool (the folder walk stopped at its scan limit: there may be more photos), skipped: {unreadable (folders that could not be listed), inaccessible? (links whose target metadata could not be read, excluding missing targets; they are still tried and reported as failed; omitted when zero), unsupported (files in the folders that are not a supported photo type, XMP sidecars not counted; a file named in paths is always tried)}} — nothing is added. Folder scans skip the library's managed folders; explicitly selected files are still attempted.",
+            "{paths: [file or folder (recursive)], filter?: {types?: [file type, e.g. NEF or JPG], labels?: [red|yellow|green|blue|purple|none], locked?: bool} (only the candidates that pass every part given; import their paths to bring in just those), onDeleted?: restore (default)|skip|fresh (give what library.import will be given: with fresh, a file of a deleted photo is listed and filtered by its own label and lock, else by its photo's)} → {candidates: [{path, name, format, kind, width, height, fileSize, captured, duplicate?: path|content, existing?, restoreRefused?: why restoring the deleted photo at this path would fail (its file is not the recorded one; importing the file as new is not affected), error?, previewOnly?: why a raw can only be shown from its embedded preview, label?: the colour label of its photo for a file the library has (by path or content), of its record for a browsed file, else of its XMP, locked?: true for a read-only file (a camera's protect mark; never for a file the library has), asNew?: {label?, locked?} (on a file of a deleted photo: its own label and lock, which onDeleted fresh goes by)}], filteredOut?: how many the filter left out, duplicates, scanned (both counted before the filter), scanLimited: bool (the folder walk stopped at its scan limit: there may be more photos), skipped: {unreadable (folders that could not be listed), inaccessible? (links whose target metadata could not be read, excluding missing targets; they are still tried and reported as failed; omitted when zero), unsupported (files in the folders that are not a supported photo type, XMP sidecars not counted; a file named in paths is always tried)}} — nothing is added. Folder scans skip the library's managed folders; explicitly selected files are still attempted.",
             always,
             |s, p| {
                 let paths = strs(p, "paths");
                 if paths.is_empty() {
                     return Err(bad("library.importPreview", "no paths"));
                 }
-                let out = crate::import::scan_report(s, &paths);
+                let filter = crate::import::ReviewFilter::parse(&p["filter"]).map_err(|why| bad("library.importPreview", why))?;
+                let on_deleted = match str_param(p, "onDeleted") {
+                    Some(v) => crate::import::OnDeleted::parse(v)
+                        .ok_or_else(|| bad("library.importPreview", format!("unknown onDeleted `{v}` (restore|skip|fresh)")))?,
+                    None => Default::default(),
+                };
+                let as_new = on_deleted == crate::import::OnDeleted::Fresh;
+                let mut out = crate::import::scan_report(s, &paths);
                 let dups = out.candidates.iter().filter(|c| c.duplicate.is_some()).count();
                 let skipped = crate::import::Skipped { unreadable: out.unreadable, unsupported: out.unsupported, inaccessible: out.inaccessible };
-                Ok(json!({
-                    "scanned": out.candidates.len(),
+                let scanned = out.candidates.len();
+                for c in &mut out.candidates {
+                    let marks = c.marks(as_new);
+                    (c.label, c.locked) = (marks.label, marks.locked);
+                }
+                out.candidates.retain(|c| filter.shows(c, as_new));
+                let mut r = json!({
+                    "scanned": scanned,
                     "duplicates": dups,
                     "candidates": out.candidates,
                     "scanLimited": out.truncated,
                     "skipped": skipped,
-                }))
+                });
+                if !filter.is_empty() {
+                    r["filteredOut"] = json!(scanned - out.candidates.len());
+                }
+                Ok(r)
             }
         ),
         cmd!(
@@ -2120,7 +2137,7 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         cmd!("library.clearPreviews", "Discard Preview Cache", ["File"], None, "{}", always, |s, _| {
             s.media.rendered.clear();
-            s.media.clear_sources();
+            s.media.clear_pixels();
             s.forget_preview_sizes();
             ok()
         }),

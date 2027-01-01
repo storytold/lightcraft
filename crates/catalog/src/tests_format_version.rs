@@ -1057,7 +1057,7 @@ fn op_variants_are_versioned() {
             Op::SetAlbumPhotoOrder { .. } => 26,
             Op::SetCountryCode { .. } => 32,
             Op::SetHistoryExports { .. } => 40,
-            Op::SetCopy { .. } => 42,
+            Op::SetCopy { .. } => 43,
         }
     }
     // each op a later format added is named in the row of its format, and no other format says it adds one
@@ -1172,6 +1172,7 @@ fn fixture(version: u32) -> Option<(&'static str, &'static str)> {
         40 => Some((include_str!("fixtures/v40-catalog.snap.json"), include_str!("fixtures/v40-catalog.log.jsonl"))),
         41 => Some((include_str!("fixtures/v41-catalog.snap.json"), include_str!("fixtures/v41-catalog.log.jsonl"))),
         42 => Some((include_str!("fixtures/v42-catalog.snap.json"), include_str!("fixtures/v42-catalog.log.jsonl"))),
+        43 => Some((include_str!("fixtures/v43-catalog.snap.json"), include_str!("fixtures/v43-catalog.log.jsonl"))),
         _ => None,
     }
 }
@@ -1450,6 +1451,40 @@ fn mask_effect_settings() -> [Arc<DevelopSettings>; 3] {
         Arc::new(DevelopSettings { masks: vec![mask], ..DevelopSettings::default() })
     };
     [with(|m| m.adjust.grain = 20.0), with(|m| m.set_section_enabled("tone", false)), with(|m| m.point_colors = vec![PointColor::default()])]
+}
+
+#[test]
+fn mask_grading_waits_for_a_durable_upgrade() {
+    let (base, log, _) = legacy_parts();
+    let id = base.photos().next().unwrap().id;
+    let files = MemStore::new();
+    let previous = crate::journal::MASK_GRADING_FORMAT_VERSION - 1;
+    files.set(SNAPSHOT, snap_at(previous, &base, ""));
+    files.set(LOG, log.into_bytes());
+    let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, _, report) = Journal::open(Box::new(blocked)).unwrap();
+    assert_eq!(report.upgraded_from, None);
+    let before = files.get(LOG);
+    let with = |mask| Arc::new(DevelopSettings { masks: vec![mask], ..Default::default() });
+    let op = |settings| Op::SetDevelop { id, settings, label: "Mask Color Grading".into(), edited: None };
+    let mut mask = Mask::default();
+    assert!(!journal.needs_snapshot_for(&[op(with(mask.clone()))]));
+    mask.set_section_enabled("grading", false);
+    assert!(journal.needs_snapshot_for(&[op(with(mask.clone()))]), "a disabled eye is kept on its own");
+    mask.set_section_enabled("grading", true);
+    mask.grading.shadows.hue = 220.0;
+    let edited = op(with(mask));
+    assert!(journal.needs_snapshot_for(std::slice::from_ref(&edited)), "hue with no saturation is still saved");
+    assert!(journal.append(std::slice::from_ref(&edited)).is_err());
+    assert_eq!(files.get(LOG), before);
+    drop(journal);
+
+    let (mut journal, _, report) = Journal::open(Box::new(files.clone())).unwrap();
+    assert_eq!(report.upgraded_from, Some(previous));
+    journal.append(&[edited]).unwrap();
+    drop(journal);
+    let (_, reopened, _) = Journal::open(Box::new(files)).unwrap();
+    assert_eq!(reopened.photo(id).unwrap().develop.masks[0].grading.shadows.hue, 220.0);
 }
 
 #[test]
@@ -2627,6 +2662,101 @@ fn a_copy_repair_that_landed_despite_an_error_blocks_appends_until_retry() {
     let (_, reopened, report) = Journal::open(Box::new(files)).unwrap();
     assert!(report.repaired.is_empty());
     assert_eq!(reopened.photo(id), live.photo(id));
+}
+
+/// Given a library left in its old format whose upgrade in the background lands but reports a failure, on a drive that then
+/// takes long to read, when the window polls it, then the poll does not wait for that read, which is the snapshot's own
+/// thread's to make; once it is done the failure is returned, and the files kept are told (review of #6905).
+#[test]
+fn polling_a_failed_background_upgrade_never_reads_the_drive() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use std::sync::{Arc, Mutex};
+    use std::thread::ThreadId;
+    use std::time::{Duration, Instant};
+
+    const LIMIT: Duration = Duration::from_secs(20);
+
+    #[derive(Clone)]
+    struct SlowToRead {
+        files: MemStore,
+        caller: ThreadId,
+        /// The snapshot is written, and says it was not.
+        lands: Arc<AtomicBool>,
+        failed: Arc<AtomicBool>,
+        /// The threads that read the snapshot after that. All but the caller's wait for `released`.
+        readers: Arc<Mutex<Vec<ThreadId>>>,
+        released: Arc<AtomicBool>,
+    }
+    impl Store for SlowToRead {
+        fn read(&mut self, name: &str) -> std::io::Result<Option<Vec<u8>>> {
+            if name == SNAPSHOT && self.failed.load(SeqCst) {
+                let reader = std::thread::current().id();
+                self.readers.lock().unwrap().push(reader);
+                let t0 = Instant::now();
+                while reader != self.caller && !self.released.load(SeqCst) && t0.elapsed() < LIMIT {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            self.files.read(name)
+        }
+        fn write_atomic(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+            if name != SNAPSHOT {
+                return self.files.write_atomic(name, data);
+            }
+            if self.lands.load(SeqCst) {
+                self.files.write_atomic(name, data)?;
+                self.failed.store(true, SeqCst);
+            }
+            Err(std::io::Error::other("the share went away"))
+        }
+        fn append(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+            self.files.append(name, data)
+        }
+        fn truncate(&mut self, name: &str, len: u64) -> std::io::Result<()> {
+            self.files.truncate(name, len)
+        }
+        fn remove(&mut self, name: &str) -> std::io::Result<()> {
+            self.files.remove(name)
+        }
+        fn describe(&self) -> String {
+            "slow to read".into()
+        }
+        fn background_writer(&self) -> Option<Box<dyn Store>> {
+            Some(Box::new(self.clone()))
+        }
+    }
+
+    // A deferred copy repair is synchronous. Use a library with no orphans to exercise the worker.
+    let (base, log, _) = legacy_parts();
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(6, &base, ""));
+    files.set(LOG, log.into_bytes());
+    let caller = std::thread::current().id();
+    let store =
+        SlowToRead { files: files.clone(), caller, lands: Arc::default(), failed: Arc::default(), readers: Arc::default(), released: Arc::default() };
+    let (mut j, c, r) = Journal::open(Box::new(store.clone())).unwrap();
+    assert_eq!(r.upgraded_from, None, "left in its old format");
+    store.lands.store(true, SeqCst);
+    j.snapshot_in_background(&c).unwrap();
+    let t0 = Instant::now();
+    while store.readers.lock().unwrap().is_empty() && !j.snapshot_written() {
+        assert!(t0.elapsed() < LIMIT, "the snapshot never failed");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(!j.snapshot_written(), "the snapshot's own thread looks what is on the drive, and is held");
+    assert!(!j.poll().unwrap(), "nothing to finish yet, and nothing waited for");
+    assert!(j.upgrade_running() && j.take_kept().is_empty());
+    store.released.store(true, SeqCst);
+    let t0 = Instant::now();
+    while !j.snapshot_written() {
+        assert!(t0.elapsed() < LIMIT, "the snapshot's thread never ended");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let failed = j.poll().unwrap_err();
+    assert!(failed.to_string().contains("the share went away"), "{failed}");
+    assert!(!store.readers.lock().unwrap().contains(&caller), "polling reads nothing");
+    assert_eq!(snapshot_version(&files), u64::from(VERSION), "it did land");
+    assert_eq!(j.take_kept(), ["catalog.snap.v6-3", "catalog.log.v6-3"]);
 }
 
 /// Given a library left in its old format whose snapshot failed after its files were kept, when

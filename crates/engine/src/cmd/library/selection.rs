@@ -78,6 +78,7 @@ fn retain_visible(selection: &mut Selection, visible: &HashSet<PhotoId>) {
 /// Its callers end an open edit (a slider drag) before their own change, as moving to the next
 /// photo does, so it is its own undo step and comes first.
 pub(crate) fn select_after_deletion(s: &mut Session, before: &[PhotoId]) {
+    let active = s.selection.active;
     let at = before.iter().position(|id| Some(*id) == s.selection.active);
     let visible = s.visible_shared().1;
     let remaining: HashSet<_> = visible.iter().copied().collect();
@@ -89,6 +90,11 @@ pub(crate) fn select_after_deletion(s: &mut Session, before: &[PhotoId]) {
         let neighbour = before.iter().skip(at.saturating_add(1)).chain(before.iter().take(at).rev()).find(|id| remaining.contains(id));
         // A collapsed stack may reveal a member absent from the old order.
         s.selection = neighbour.or_else(|| visible.first()).copied().map(Selection::single).unwrap_or_default();
+    }
+    // (they were chosen on the photo that left)
+    if s.selection.active != active {
+        s.active_mask = None;
+        s.active_spot = None;
     }
 }
 
@@ -253,7 +259,7 @@ pub(super) fn step(s: &mut Session, d: isize) -> Result<Value> {
     };
     let id = vis[next];
     // The next lookup already has the destination, even when a row step goes far.
-    s.visible_position = Some((generation, id, next));
+    s.visible_position = Some((generation, id, Some(next)));
     s.selection = Selection::single(id);
     s.active_mask = None;
     s.active_spot = None;

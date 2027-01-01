@@ -278,7 +278,7 @@ impl<P> AlphaCache<P> {
 /// Whether the alpha of mask `m` reads the image (`.0`) and the global exposure (`.1`), beyond
 /// its own definition and the frame. Errs towards yes: a mask said to read something it doesn't
 /// is only evaluated more often than it needs to be.
-fn reads(m: &Mask) -> (bool, bool) {
+pub(crate) fn reads(m: &Mask) -> (bool, bool) {
     let (mut image, mut exposure) = (m.refine > 0.0, false);
     for c in &m.components {
         let (i, e) = match &c.shape {
@@ -438,7 +438,20 @@ pub fn alpha_key(m: &Mask, keys: AlphaKeys, ev: f32) -> u64 {
     use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher, Hash, Hasher};
     // (a field added to `Mask` or `MaskComponent` fails to compile here until it is decided
     // whether the alpha reads it)
-    let Mask { id: _, name: _, visible: _, invert, components, adjust, refine, on_photo, disabled_sections: _, point_colors: _, curve: _ } = m;
+    let Mask {
+        id: _,
+        name: _,
+        visible: _,
+        invert,
+        components,
+        adjust,
+        refine,
+        on_photo,
+        disabled_sections: _,
+        point_colors: _,
+        curve: _,
+        grading: _,
+    } = m;
     let (image, exposure) = reads(m);
     let mut h = BuildHasherDefault::<DefaultHasher>::default().build_hasher();
     keys.geo.hash(&mut h);

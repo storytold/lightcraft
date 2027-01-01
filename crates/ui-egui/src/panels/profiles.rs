@@ -140,15 +140,10 @@ fn show_with_thumbnail(
     if let Some(first) = looks.first() {
         sections.push((&first.group, "", false, looks.iter().map(|l| (l.id.clone(), l.name.clone(), l.group.clone())).collect()));
     }
-    // imported profile groups: LUT folders, then camera profiles (those made for another camera than this photo's left
-    // out)
+    // imported profile groups: named folders first, then the fallback Camera Profiles group last
+    // (those made for another camera than this photo's left out)
     let imported = app.session.offered_profiles();
-    let mut lut_groups: Vec<String> = Vec::new();
-    for (_, _, g) in &imported {
-        if !lut_groups.contains(g) {
-            lut_groups.push(g.clone());
-        }
-    }
+    let lut_groups = imported_group_order(&imported);
     for g in &lut_groups {
         let profiles = imported.iter().filter(|p| &p.2 == g).cloned().collect();
         sections.push((g.as_str(), "", true, profiles));
@@ -306,8 +301,24 @@ pub(crate) fn shows_profile_amount(app: &LightcraftApp, id: &str) -> bool {
     id != "lc.color" && !app.session.profile_is_missing(id)
 }
 
+/// Imported profile group names in first-seen order, with the fallback `Camera Profiles` group last (matching
+/// `Session::profile_menu`).
+pub(crate) fn imported_group_order(imported: &[(String, String, String)]) -> Vec<String> {
+    let mut groups: Vec<String> = Vec::new();
+    for (_, _, g) in imported {
+        if !groups.contains(g) {
+            groups.push(g.clone());
+        }
+    }
+    if let Some(i) = groups.iter().position(|g| g == lightcraft_engine::cmd::dcp_profiles::DCP_GROUP) {
+        let fallback = groups.remove(i);
+        groups.push(fallback);
+    }
+    groups
+}
+
 /// Right-click menu of an imported profile group's header: rename it, or delete it with its profiles.
-/// Nothing for the camera profiles' group (not a folder of LUTs) or while only measuring.
+/// Nothing for the fallback camera profiles group or while only measuring.
 pub(crate) fn profile_group_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, header: &egui::Response, title: &str) {
     use craft::ui::contract::{Props as _, Show as _, ShowContainer as _};
     use craft::ui::menu::{Menu, MenuItem};
@@ -327,7 +338,14 @@ pub(crate) fn profile_group_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, hea
             );
         }
         if MenuItem::new(crate::i18n::tr("Delete Group…")).show(ui).ran {
-            let ids = app.session.lut_profiles.iter().filter(|x| x.group == title).map(|x| x.id.clone()).collect();
+            let ids = app
+                .session
+                .lut_profiles
+                .iter()
+                .filter(|x| x.group == title)
+                .map(|x| x.id.clone())
+                .chain(app.session.dcp_profiles.iter().filter(|x| x.group == title).map(|x| x.id.clone()))
+                .collect();
             app.ui.dialog =
                 Some(crate::state::Dialog::DeleteProfileGroup { group: title.to_string(), ids, library: app.session.library_generation() });
         }
@@ -586,12 +604,17 @@ pub(crate) fn profile_context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, t
         }
         // only imported LUT profiles change group (camera profiles keep theirs)
         if lightcraft_engine::cmd::lut_profiles::is_lut_id(p_id) {
-            // the groups of imported LUT profiles other than the profile's own
-            let own = app.session.profile_info(p_id).map(|(_, g)| g.to_string()).unwrap_or_default();
+            // named imported groups other than the profile's own
+            let own = app.session.profile_info(p_id).map(|(_, g)| g).unwrap_or_default();
             let mut other_groups: Vec<String> = Vec::new();
-            for x in &app.session.lut_profiles {
-                if x.group != own && !other_groups.contains(&x.group) {
-                    other_groups.push(x.group.clone());
+            let groups = app.session.lut_profiles.iter().map(|x| &x.group).chain(app.session.dcp_profiles.iter().map(|x| &x.group));
+            for group in groups {
+                if group != own
+                    && !group.trim().is_empty()
+                    && !group.trim().eq_ignore_ascii_case(lightcraft_engine::cmd::dcp_profiles::DCP_GROUP)
+                    && !other_groups.contains(group)
+                {
+                    other_groups.push(group.clone());
                 }
             }
             Menu::submenu_row(ui, crate::i18n::tr("Move to Group"), |ui, _| {

@@ -6,7 +6,7 @@ use lightcraft_develop::{
     RedEye, Spot, SpotMode,
 };
 use lightcraft_geom::Point;
-use lightcraft_pipeline::Covered;
+use lightcraft_pipeline::{ColorRangePicker, Covered};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, bad, bool_or, cmd, f64_or, f64_req, has_active, index_req, ok, point, str_param};
@@ -602,24 +602,17 @@ pub fn specs() -> Vec<CommandSpec> {
                 let src = s.source_now(id, crate::media::SourceLevel::Thumb).map_err(|e| bad(c, e))?;
                 let info = s.source_info(id);
                 let req = lightcraft_pipeline::RenderRequest::fit(384, 384);
+                let picker = ColorRangePicker::new(&src, &info, &d, &req, Some(mid));
                 // (what an area left out: `specks` too small to keep, `capped` for want of room)
                 let (new, specks, capped) = match corner {
                     None => {
-                        let one = lightcraft_pipeline::color_range_sample(&src, &info, &d, &req, at)
-                            .ok_or_else(|| bad(c, "the point is outside the photo"))?;
+                        let one = picker.point(at).ok_or_else(|| bad(c, "the point is outside the photo"))?;
                         (vec![one], false, false)
                     }
                     Some(to) => {
-                        let area = lightcraft_pipeline::color_range_sample_area(
-                            &src,
-                            &info,
-                            &d,
-                            &req,
-                            [at, to],
-                            Covered { colors: near, refine: *refine },
-                            MAX_AREA_SAMPLES.min(room),
-                        )
-                        .ok_or_else(|| bad(c, "the area is outside the photo"))?;
+                        let area = picker
+                            .area([at, to], Covered { colors: near, refine: *refine }, MAX_AREA_SAMPLES.min(room))
+                            .ok_or_else(|| bad(c, "the area is outside the photo"))?;
                         (area.colors, area.specks, area.capped)
                     }
                 };
@@ -864,7 +857,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Show/Hide Mask Section",
             [],
             None,
-            "{id?, section: tone|curve|color|pointColor|effects|detail, enabled?: bool (default: toggle)} — the section's eye: off, its adjustments in this mask are kept but not applied",
+            "{id?, section: tone|curve|color|pointColor|grading|effects|detail, enabled?: bool (default: toggle)} — the section's eye: off, its adjustments in this mask are kept but not applied",
             has_active,
             |s, p| {
                 let section = str_param(p, "section").ok_or_else(|| bad("mask.sectionEnabled", "missing section"))?.to_string();
@@ -881,6 +874,34 @@ pub fn specs() -> Vec<CommandSpec> {
                     let i = find(masks, mid, "mask.sectionEnabled")?;
                     let on = wanted.unwrap_or_else(|| !masks[i].section_enabled(&section));
                     masks[i].set_section_enabled(&section, on);
+                    Ok(())
+                })
+            }
+        ),
+        cmd!(
+            "mask.grading.set",
+            "Set Mask Color Grading",
+            [],
+            None,
+            "{id?, values: {control: number, ...}} — sets this mask's grading.* controls using the same IDs and ranges as develop.set",
+            has_active,
+            |s, p| {
+                use lightcraft_develop::{DevelopSettings, Section, controls};
+
+                const C: &str = "mask.grading.set";
+                let values = p.get("values").and_then(Value::as_object).ok_or_else(|| bad(C, "values must be an object"))?;
+                let mid = mask_id(p, s.active_mask, C)?;
+                masks_edit(s, C, "Mask Color Grading", |masks, _| {
+                    let i = find(masks, mid, C)?;
+                    let mut local = DevelopSettings { grading: masks[i].grading, ..Default::default() };
+                    for (key, value) in values {
+                        if !controls::find(key).is_some_and(|spec| spec.section == Section::Grading) {
+                            return Err(bad(C, format!("unknown grading control {key:?}")));
+                        }
+                        let value = value.as_f64().ok_or_else(|| bad(C, format!("{key} must be a number")))?;
+                        controls::set(&mut local, key, value);
+                    }
+                    masks[i].grading = local.grading;
                     Ok(())
                 })
             }
