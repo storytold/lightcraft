@@ -249,7 +249,7 @@ fn theme_preview(ui: &mut egui::Ui, kind: crate::theme::ThemeKind, width: f32) {
     let film = Rect::from_min_max(pos2(rect.left(), bottom.top() - 18.0), pos2(panel.left(), bottom.top()));
     let stage = Rect::from_min_max(pos2(rect.left(), top.bottom()), pos2(panel.left(), film.top()));
     let photo = Rect::from_center_size(stage.center(), vec2(stage.width() * 0.62, stage.height() - 8.0));
-    painter.rect_filled(photo, 0.0, Color32::from_rgb(0x6f, 0x8f, 0xb4));
+    painter.rect_filled(photo, 0.0, crate::theme::CARD_PHOTO_SKY);
     let horizon = photo.top() + photo.height() * 0.62;
     painter.add(egui::Shape::convex_polygon(
         vec![
@@ -257,7 +257,7 @@ fn theme_preview(ui: &mut egui::Ui, kind: crate::theme::ThemeKind, width: f32) {
             pos2(photo.left() + photo.width() * 0.3, photo.top() + photo.height() * 0.3),
             pos2(photo.left() + photo.width() * 0.55, horizon),
         ],
-        Color32::from_rgb(0x4a, 0x55, 0x66),
+        crate::theme::CARD_PHOTO_FAR_HILL,
         Stroke::NONE,
     ));
     painter.add(egui::Shape::convex_polygon(
@@ -266,10 +266,10 @@ fn theme_preview(ui: &mut egui::Ui, kind: crate::theme::ThemeKind, width: f32) {
             pos2(photo.left() + photo.width() * 0.68, photo.top() + photo.height() * 0.2),
             pos2(photo.right(), horizon),
         ],
-        Color32::from_rgb(0x5a, 0x63, 0x72),
+        crate::theme::CARD_PHOTO_NEAR_HILL,
         Stroke::NONE,
     ));
-    painter.rect_filled(Rect::from_min_max(pos2(photo.left(), horizon), photo.max), 0.0, Color32::from_rgb(0x3d, 0x5a, 0x3a));
+    painter.rect_filled(Rect::from_min_max(pos2(photo.left(), horizon), photo.max), 0.0, crate::theme::CARD_PHOTO_GROUND);
     painter.line_segment([film.left_top(), film.right_top()], Stroke::new(1.0, p.divider));
     for i in 0..5 {
         let cell = Rect::from_min_size(pos2(film.left() + 4.0 + i as f32 * 17.0, film.top() + 3.0), vec2(15.0, 12.0));
@@ -279,7 +279,9 @@ fn theme_preview(ui: &mut egui::Ui, kind: crate::theme::ThemeKind, width: f32) {
         let selected = i == 1;
         painter.rect_filled(cell, 0.0, if selected { p.cell_selected } else { p.cell });
         let thumb = cell.shrink(2.5);
-        painter.rect_filled(thumb, 0.0, Color32::from_rgb(0x6f + 8 * i as u8, 0x80, 0x8f));
+        // a photo's own colours, as above
+        let [r, g, b] = crate::theme::CARD_THUMB_BASE;
+        painter.rect_filled(thumb, 0.0, Color32::from_rgb(r + 8 * i as u8, g, b));
         if selected {
             crate::panels::grid::selection_ring(&painter, &p, thumb, lightcraft_engine::SelectionState::Active);
         }

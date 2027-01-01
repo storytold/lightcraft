@@ -591,9 +591,11 @@ pub(crate) fn offers_below(ui: &egui::Ui, below: egui::Rect, offers: &Offers, at
     let (under, above) = (fits(room_under), fits(room_above));
     // where no side fits a row, one row goes on the side with more room
     let (over, rows) = if above == 0 && under == 0 { (room_above > room_under, 1) } else { (above > under, above.max(under)) };
-    // the keywords shown: those up to the highlighted one when not all fit
-    let count = rows - create;
     let lit = at.and_then(|k| offers.keywords.iter().position(|x| x == k));
+    // one row alone is what Return gives: the highlighted keyword, else the one it creates
+    let new = offers.create.as_ref().filter(|_| rows > 1 || lit.is_none());
+    // the keywords shown: those up to the highlighted one when not all fit
+    let count = rows - usize::from(new.is_some());
     let first = lit.map_or(0, |a| a.saturating_add(1).saturating_sub(count)).min(offers.keywords.len().saturating_sub(count));
     let listed = offers.keywords.iter().skip(first).take(count);
     let area = egui::Area::new(egui::Id::unique("keyword-offers"))
@@ -640,7 +642,7 @@ pub(crate) fn offers_below(ui: &egui::Ui, below: egui::Rect, offers: &Offers, at
                     }
                 }
             }
-            if let Some(new) = &offers.create {
+            if let Some(new) = new {
                 if count > 0 {
                     ui.add_space(divider_gap);
                     let (divider, _) = ui.allocate_exact_size(vec2(width, divider_height), Sense::hover());
@@ -1351,6 +1353,34 @@ mod tests {
         }
         assert!(popup.is_positive() && window.contains_rect(popup), "{popup:?}");
         assert!(popup.bottom() <= field.top(), "{popup:?} overlaps or is below {field:?}");
+    }
+
+    /// Return gives the highlighted keyword, so it is on screen however little room there is: a single row shows it
+    /// and not the keyword Return would create without a highlight (issue #6456).
+    #[test]
+    fn the_highlighted_offer_shows_at_every_height() {
+        let offers = Offers { keywords: vec!["Harbour lights".to_owned(), "Old harbour".to_owned()], create: Some("Harbour".to_owned()) };
+        let field = egui::Rect::from_min_size(egui::pos2(24.0, 0.0), egui::vec2(160.0, 12.0));
+        // whether the highlighted keyword and the new one are drawn in a window this high
+        let drawn = |height: f32, at: Option<&str>| {
+            let ctx = egui::Context::default();
+            let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, height));
+            for _ in 0..2 {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(window), ..Default::default() }, |ui| {
+                    offers_below(ui, field, &offers, at);
+                });
+                out.textures_delta.clear();
+            }
+            let shown = |id| ctx.read_response(id).is_some();
+            (shown(egui::Id::unique(("keyword-offer", "old harbour"))), shown(egui::Id::unique("keyword-offer-create")))
+        };
+        let heights = || (30..=200).step_by(5).map(|h| h as f32);
+        for h in heights() {
+            assert!(drawn(h, Some("Old harbour")).0, "the highlighted keyword is hidden in a window {h} high");
+        }
+        assert!(heights().any(|h| !drawn(h, Some("Old harbour")).1), "no height had room for one row only");
+        assert_eq!(drawn(200.0, Some("Old harbour")), (true, true), "both where there is room");
+        assert!(heights().all(|h| drawn(h, None).1), "without a highlight Return creates the new one: it shows");
     }
 
     /// A keyword two photos spell differently is offered once.

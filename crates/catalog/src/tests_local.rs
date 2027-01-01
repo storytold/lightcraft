@@ -104,7 +104,7 @@ fn any_user_change_keeps_a_record() {
         (
             "history only",
             Box::new(|c, id| {
-                let step = HistoryStep { label: "Reset".into(), settings: Arc::new(DevelopSettings::default()), start: false };
+                let step = HistoryStep { label: "Reset".into(), settings: Arc::new(DevelopSettings::default()), start: false, control: None };
                 drop(c.apply(Op::PushHistory { id, step }).unwrap())
             }),
         ),
@@ -119,7 +119,7 @@ fn any_user_change_keeps_a_record() {
         ("capture time", op(|id| Op::SetCaptured { id, captured: Some("2020-01-01T00:00:00".into()) })),
         ("rename", set(|p| p.file_name = "renamed.JPG".into())),
         ("culling", op(|id| Op::SetAnalysis { id, analysis: Some(Analysis::default()) })),
-        ("deleted", op(|id| Op::SetDeleted { id, deleted: true })),
+        ("deleted", op(|id| Op::SetDeleted { id, deleted: true, deleted_at: None })),
         ("pick", op(|id| Op::SetFlag { id, flag: Flag::Pick })),
         (
             "album",
@@ -342,7 +342,7 @@ fn local_records_of_files_tell_what_can_give_way_from_what_holds_something() {
 fn local_records_of_files_leave_out_library_photos_and_recently_deleted_ones() {
     let mut c = Catalog::new();
     let gone = local(&mut c, "trip", 1);
-    c.apply(Op::SetDeleted { id: gone, deleted: true }).unwrap();
+    c.apply(Op::SetDeleted { id: gone, deleted: true, deleted_at: None }).unwrap();
     let id = c.alloc_photo_id();
     let p = Photo::new(id, Source::File { path: "/pics/trip/IMG_2.JPG".into() }, "IMG_2.JPG", "JPEG", 60, 40, OLD);
     c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();

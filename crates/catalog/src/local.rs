@@ -152,6 +152,7 @@ impl Photo {
             && m.city.is_empty()
             && m.state.is_empty()
             && m.country.is_empty()
+            && m.country_code.is_empty()
             && m.gps.is_none()
     }
 }
@@ -332,6 +333,13 @@ fn untouched_of(photos: &[&Photo]) -> HashSet<PhotoId> {
 }
 
 impl Op {
+    /// The op that gives `photo` the metadata `meta`: [`Op::SetCountryCode`] when nothing but the code would change.
+    pub fn set_meta(photo: &crate::Photo, meta: crate::Meta) -> Self {
+        let mut coded = photo.meta.clone();
+        coded.country_code.clone_from(&meta.country_code);
+        if coded == meta { Op::SetCountryCode { id: photo.id, code: meta.country_code } } else { Op::SetMeta { id: photo.id, meta: Box::new(meta) } }
+    }
+
     /// Every photo the op refers to.
     pub fn photo_ids(&self, out: &mut impl FnMut(PhotoId)) {
         match self {
@@ -342,12 +350,14 @@ impl Op {
             | Op::SetLabel { id, .. }
             | Op::SetDevelop { id, .. }
             | Op::SetMeta { id, .. }
+            | Op::SetCountryCode { id, .. }
             | Op::SetDeleted { id, .. }
             | Op::SetLocal { id, .. }
             | Op::SetVersions { id, .. }
             | Op::SetHistory { id, .. }
             | Op::PushHistory { id, .. }
             | Op::SetHistoryCursor { id, .. }
+            | Op::SetHistoryExports { id, .. }
             | Op::SetCaptured { id, .. }
             | Op::SetAnalysis { id, .. }
             | Op::SetFile { id, .. }
@@ -357,6 +367,7 @@ impl Op {
             | Op::SetDngOrigin { id, .. }
             | Op::SetLensChecked { id, .. }
             | Op::SetSidecarReadProfile { id, .. }
+            | Op::SetImportedHotPixels { id, .. }
             | Op::SetAsShotWb { id, .. }
             | Op::SetSourceWb { id, .. } => out(*id),
             Op::AddAlbum { album } => {

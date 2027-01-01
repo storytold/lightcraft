@@ -193,23 +193,23 @@ thread_local! {
     static DEFAULT_LANGUAGE: std::cell::Cell<Option<Locale>> = const { std::cell::Cell::new(None) };
 }
 
-/// Install the language the "Auto" setting resolves to when nothing is stored. The browser host
-/// calls this once at startup with the browser's own languages ([`locale_from_tags`]); the
-/// desktop host doesn't: there Auto keeps following the environment. Must run before the UI state
-/// is first constructed.
+/// Install the language the "Auto" setting resolves to when nothing is stored. Each host calls
+/// this once at startup through [`locale_from_tags`]: the browser host with the browser's own
+/// languages, the desktop host with the operating system's preferred languages. Must run before
+/// the UI state is first constructed.
 pub fn set_default_language(language: Locale) {
     DEFAULT_LANGUAGE.with(|slot| slot.set(Some(language)));
 }
 
-/// The first of `tags` (BCP-47, most preferred first, as `navigator.languages` lists them) that
-/// names a shipped language; None when none does.
+/// The first of `tags` (BCP-47, most preferred first, as `navigator.languages` and the system's
+/// language list give them) that names a shipped language; None when none does.
 pub fn locale_from_tags(tags: &[String]) -> Option<Locale> {
     tags.iter().find_map(|tag| Locale::parse_tag(tag))
 }
 
 /// The UI language "Auto" resolves to: the environment's (`LIGHTCRAFT_LANGUAGE=zh-hans`, for
-/// headless runs), or the host-installed default ([`set_default_language`], the browser's languages
-/// on the web), else English.
+/// headless runs), or the host-installed default ([`set_default_language`]: the system's languages
+/// on the desktop, the browser's on the web), else English.
 pub fn default_language() -> Locale {
     std::env::var("LIGHTCRAFT_LANGUAGE")
         .ok()
@@ -414,6 +414,11 @@ pub fn dropped_file_unreadable(name: &str, error: &str) -> String {
     tr_format!("Could not read {name}: {e}", name = name, e = error)
 }
 
+/// The web build's notice and host error when browser storage refuses an original.
+pub fn original_storage_refused(name: &str, error: &str) -> String {
+    tr_format!("{name} was not added: browser storage refused it ({e}). Free up space or back up and clear old photos.", name = name, e = error)
+}
+
 /// The web build's notice for dropped files the library refused.
 pub fn dropped_import_failed(error: &str) -> String {
     tr_format!("Import failed: {e}", e = error)
@@ -494,10 +499,37 @@ pub fn builtin_label(source: &str, builtin: bool) -> &str {
     if builtin { tr(source) } else { source }
 }
 
+/// Whether profile `id` ships with the app (a measured camera look does too), so its texts can be translated.
+pub fn is_builtin_profile(id: &str) -> bool {
+    lightcraft_engine::presets::profile(id).is_some() || lightcraft_engine::camera_looks::find(id).is_some()
+}
+
 /// A profile's name for display: a built-in profile's is translated, an imported LUT's is shown as
 /// its file named it (it may happen to match a message, like "Vivid").
 pub fn profile_label<'a>(id: &str, name: &'a str) -> &'a str {
-    builtin_label(name, lightcraft_engine::presets::profile(id).is_some())
+    builtin_label(name, is_builtin_profile(id))
+}
+
+/// [`profile_label`] where a profile stands apart from its group (the applied profile, favourites, recent ones): a
+/// measured camera look says its camera there, since a built-in profile can have the same plain name ("Vivid").
+pub fn profile_label_alone<'a>(id: &str, name: &'a str) -> std::borrow::Cow<'a, str> {
+    match lightcraft_engine::camera_looks::find(id) {
+        Some(look) => format!("{} ({})", tr(&look.name), look.model).into(),
+        None => profile_label(id, name).into(),
+    }
+}
+
+/// Why a photo shows its starting look instead of the measured look its settings name, in the UI language.
+pub fn missing_look_text(missing: &lightcraft_engine::camera_looks::MissingLook) -> String {
+    let name = tr(&missing.look.name);
+    if missing.smart_preview {
+        tr_format!(
+            "The profile “{name}” needs the original file, which is offline: its smart preview was made by an older version and can't render it. Reconnect the original or choose another profile.",
+            name = name
+        )
+    } else {
+        tr_format!("The profile “{name}” can't be rendered from this file. Choose another profile.", name = name)
+    }
 }
 
 /// An Activity (history) step for display. The step's stored label stays English; generated steps

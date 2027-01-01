@@ -80,8 +80,10 @@ pub(crate) fn begin(app: &mut LightcraftApp, start: lensfun_download::Start, mir
             app.ui.dialog = Some(crate::state::Dialog::LensDatabase { dir: dir.to_string_lossy().into_owned(), mirrors });
         }
         lensfun_download::Start::Fetch(dir) => {
-            if let Err(e) = download(app, &dir, mirrors) {
-                log::warn!("lens database: {e}");
+            match download(app, &dir, mirrors) {
+                // nothing was clicked this run: the row does not keep the Mac awake
+                Ok(()) => app.session.lensfun.set_automatic(),
+                Err(e) => log::warn!("lens database: {e}"),
             }
         }
     }

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::{Hash as _, Hasher as _};
 use std::sync::{Arc, LazyLock};
@@ -6,7 +7,7 @@ use craft::behavior::{ColumnKey, ColumnWidth, DisplayOrder, IconId, ItemSource, 
 use craft::ui::contract::overlay::Anchor;
 use craft::ui::contract::{
     ActivateOn, Bind, CollectionEvent, CollectionResponse, ColumnAlign, ColumnSpec, ListDrag, Pad, Props as _, SelectMode, Show as _,
-    ShowCollection as _, ShowContainer as _,
+    ShowCollection as _, ShowContainer as _, TooltipSpec,
 };
 use craft::ui::display::Divider;
 use craft::ui::layout_components::Stack;
@@ -81,6 +82,11 @@ fn newest(a: Option<Said>, b: Option<Said>) -> Option<Said> {
 /// Where what is said of the rows inside the tree row `key` is kept.
 fn inside_key(key: egui::Id) -> egui::Id {
     key.with("inside")
+}
+
+/// Changes whenever a branch or a whole subtree is opened or closed.
+pub(super) fn tree_generation(ctx: &egui::Context) -> u64 {
+    ctx.data(|d| d.get_temp(egui::Id::unique("tree-said"))).unwrap_or_default()
 }
 
 /// Say `open` of the tree row `key` (and of the rows inside it, when `with_inside`) from now on.
@@ -803,6 +809,14 @@ impl SideOut {
 /// one and the request for a row's menu come from the list; the control-channel names of the rows
 /// and what they hold are listed from where the list put them.
 pub(super) fn side_list(ui: &mut egui::Ui, spec: SideSpec<'_>, rows: Vec<SideRow>) -> SideOut {
+    draw_list(ui, spec, Cow::Owned(rows))
+}
+
+pub(super) fn cached_list(ui: &mut egui::Ui, spec: SideSpec<'_>, rows: &[SideRow]) -> SideOut {
+    draw_list(ui, spec, Cow::Borrowed(rows))
+}
+
+fn draw_list(ui: &mut egui::Ui, spec: SideSpec<'_>, rows: Cow<'_, [SideRow]>) -> SideOut {
     if craft::ui::runtime::measure::active(ui.ctx()) && !ui.is_sizing_pass() {
         // A context-only measure supplies a supported non-publishing sizing UI,
         // rather than registering live collection input in the measured pass.
@@ -860,7 +874,7 @@ pub(super) fn rows_in_view(ui: &egui::Ui, total: usize, height: f32, reveal: Opt
 /// The rows a list builds: all of them, or (for a long list) the ones in view with a filler as tall
 /// as the rest standing in for the others. The rows left out keep their `source:` names for the
 /// control channel, at where they would be.
-fn built_rows(ui: &egui::Ui, rows: Vec<SideRow>, salt: &str, want: Option<&String>) -> (Vec<SideRow>, f32, f32) {
+fn built_rows(ui: &egui::Ui, rows: &[SideRow], salt: &str, want: Option<&String>) -> (Vec<SideRow>, f32, f32) {
     let total = rows.len();
     let height = row_height(ui, salt);
     let top = ui.cursor().top();
@@ -917,7 +931,7 @@ fn list_row(item: &SideRow, pinned: &Pinned, tree: bool, show_counts: bool) -> L
 
 /// The list, on the framework's tree rows, indenting a level by this frame's step (`TreeIndent`); a
 /// flat list has no levels and no scope of its own.
-fn side_list_in(ui: &mut egui::Ui, spec: SideSpec<'_>, rows: Vec<SideRow>) -> SideOut {
+fn side_list_in(ui: &mut egui::Ui, spec: SideSpec<'_>, rows: Cow<'_, [SideRow]>) -> SideOut {
     if spec.tree {
         let step = indent_step(ui.ctx());
         with_env(
@@ -932,7 +946,7 @@ fn side_list_in(ui: &mut egui::Ui, spec: SideSpec<'_>, rows: Vec<SideRow>) -> Si
     }
 }
 
-fn side_list_rows(ui: &mut egui::Ui, spec: SideSpec<'_>, rows: Vec<SideRow>) -> SideOut {
+fn side_list_rows(ui: &mut egui::Ui, spec: SideSpec<'_>, rows: Cow<'_, [SideRow]>) -> SideOut {
     if rows.is_empty() {
         return SideOut::default();
     }
@@ -940,7 +954,7 @@ fn side_list_rows(ui: &mut egui::Ui, spec: SideSpec<'_>, rows: Vec<SideRow>) -> 
     let want = scroll_target(ui);
     let windowed = !build_all && rows.len() > WINDOW_FROM;
     let all_keys = windowed.then(|| rows.iter().map(|row| row.key.clone()).collect());
-    let (mut rows, above, below) = if windowed { built_rows(ui, rows, salt, want.as_ref()) } else { (rows, 0.0, 0.0) };
+    let (mut rows, above, below) = if windowed { built_rows(ui, &rows, salt, want.as_ref()) } else { (rows.into_owned(), 0.0, 0.0) };
     // Distinguish the selected source without a new paint or hit owner. Change its text
     // role before constructing SideRows so both the count pin and the real row agree.
     if let Some(selected) = spec.selected
@@ -1300,11 +1314,12 @@ pub(super) struct Entry<'a> {
     enabled: bool,
     widget: Option<String>,
     tip: Option<&'a str>,
+    disabled_tip: Option<&'a str>,
     checked: Option<bool>,
 }
 
 pub(super) fn entry<'a>(salt: &'a str, label: &'a str) -> Entry<'a> {
-    Entry { salt, label, enabled: true, widget: None, tip: None, checked: None }
+    Entry { salt, label, enabled: true, widget: None, tip: None, disabled_tip: None, checked: None }
 }
 
 impl<'a> Entry<'a> {
@@ -1324,6 +1339,12 @@ impl<'a> Entry<'a> {
         self
     }
 
+    /// Why the row can't run: its tooltip while it is disabled.
+    pub(super) fn disabled_tip(mut self, reason: &'a str) -> Self {
+        self.disabled_tip = Some(reason);
+        self
+    }
+
     /// The row carries a check mark while `on`.
     pub(super) fn checked(mut self, on: bool) -> Self {
         self.checked = Some(on);
@@ -1336,7 +1357,10 @@ impl<'a> Entry<'a> {
         if let Some(on) = self.checked {
             item = item.check(on);
         }
-        if let Some(tip) = self.tip {
+        if let Some(reason) = self.disabled_tip.filter(|_| !self.enabled) {
+            let spec = TooltipSpec::new(self.tip.unwrap_or(reason).to_owned()).disabled_text(reason.to_owned());
+            item = item.description(reason.to_owned()).tooltip(spec);
+        } else if let Some(tip) = self.tip {
             item = item.tooltip(tip.to_owned());
         }
         let shown = item.show(ui);

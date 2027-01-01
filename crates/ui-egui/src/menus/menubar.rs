@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use crate::LightcraftApp;
 use crate::menus::MenuEntry;
+use crate::panels::trash_files;
 use crate::state::{Dialog, RightPanel, ViewMode};
 
 mod album_destinations;
@@ -172,6 +173,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "file.addPhotos",
             "file.addFolder",
             "@Import from Device",
+            "file.importImmich",
             "file.importLightroom",
             "---",
             "app.newLibrary",
@@ -251,6 +253,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "view.filterBar",
             "library.toggleFilters",
             "library.clearFilter",
+            "library.showHidden",
             "---",
             "view.zoomIn",
             "view.zoomOut",
@@ -283,7 +286,6 @@ const LAYOUT: &[(&str, &[&str])] = &[
         "Photo",
         &[
             "@Edit In",
-            "---",
             "@Add to Album",
             "photo.addToLibrary",
             "---",
@@ -316,20 +318,20 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "dialog.createPreset",
             "---",
             "@Metadata",
-            "---",
             "app.showInFinder",
             "app.showInFolders",
             "photo.showInMap",
             "dialog.rename",
-            "photo.removeGps",
             "photo.reload",
             "tool.enablePainting",
             "---",
+            "photo.hide",
             "album.removePhotos",
             "photo.delete",
             "photo.restore",
             "photo.deletePermanently",
             "library.emptyRecentlyDeleted",
+            "dialog.trashFiles",
         ],
     ),
     (
@@ -398,6 +400,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
 /// items [`expanded`] builds. A submenu without a row here lists those first, then its entries.
 const SUBMENUS: &[(&str, &str, &[&str])] = &[
     ("View", "Sort", &["*", "---", "library.refresh", "library.holdView"]),
+    ("View", "Appearance", &["*", "---", "@Loupe Background"]),
     ("View", "Loupe Overlay", &["view.infoOverlay", "view.viewOptions", "view.focusPoint", "view.zoomToFocus", "view.faceBoxes", "---", "*"]),
     (
         "View",
@@ -433,6 +436,7 @@ const SUBMENUS: &[(&str, &str, &[&str])] = &[
             "photo.tagFromTracklog",
             "map.copyCoordinates",
             "map.pasteCoordinates",
+            "photo.removeGps",
             "metadata.reverseGeocode",
             "metadata.fillLocations",
             "metadata.downloadPlaceNames",
@@ -499,11 +503,13 @@ fn host_supports(app: &LightcraftApp, id: &str) -> bool {
         "file.backupLibrary" => app.services.backup_library.is_some(),
         "file.restoreLibrary" => app.services.restore_library.is_some(),
         "photo.restore" | "photo.deletePermanently" => selection_deleted(app),
-        "photo.delete" => !selection_deleted(app),
+        "photo.delete" => trash_files::local_delete(app) || !selection_deleted(app),
         // only in an album that holds its photos (not a smart one)
         "album.removePhotos" => in_normal_album(app) && !selection_deleted(app),
         // only where the trash is on screen
         "library.emptyRecentlyDeleted" => app.session.source == lightcraft_engine::LibrarySource::RecentlyDeleted,
+        // (not where there is no Trash to move files to: Windows and the browser)
+        "dialog.trashFiles" => trash_files::available() && !trash_files::in_local_folder(app),
         _ => true,
     }
 }
@@ -606,7 +612,7 @@ pub fn checked(app: &LightcraftApp, id: &str) -> Option<bool> {
         "view.histogram" => Some(u.histogram),
         "view.pixelValues" => Some(u.pixel_values),
         c if crate::panels::scopes::command_checked(u, c).is_some() => crate::panels::scopes::command_checked(u, c),
-        "view.clipping" => Some(u.show_clipping),
+        "view.clipping" => Some(u.show_clipping.any()),
         "view.compositionGrid" => Some(u.composition_grid),
         "view.visualizeHdr" => Some(u.hdr_visualize),
         "view.softProof" => Some(u.soft_proof),
@@ -617,6 +623,8 @@ pub fn checked(app: &LightcraftApp, id: &str) -> Option<bool> {
         "view.showOriginal" => Some(u.before_after == crate::state::BeforeAfter::Original),
         "view.beforeAfter" => Some(u.before_after == crate::state::BeforeAfter::SideBySide),
         "view.beforeAfterSplit" => Some(u.before_after == crate::state::BeforeAfter::Split),
+        "view.beforeAfterTopBottom" => Some(u.before_after == crate::state::BeforeAfter::TopBottom),
+        "view.beforeAfterSplitTopBottom" => Some(u.before_after == crate::state::BeforeAfter::SplitTopBottom),
         "view.autoAdvance" => Some(u.auto_advance),
         "view.filterBar" => Some(u.filter_bar),
         "view.timeline" => Some(u.filter_bar && u.timeline.is_some()),
@@ -656,13 +664,21 @@ pub(crate) const EXIT_FULL_SCREEN: &str = "Exit Full Screen";
 fn live_label(app: &LightcraftApp, id: &str, label: &str) -> String {
     let n = app.session.selection.ids.len();
     match id {
-        "edit.undo" => {
-            app.session.undo.last().map(|e| crate::i18n::tr_format!("Undo {}", crate::i18n::tr(&e.label))).unwrap_or_else(|| "Undo".into())
-        }
-        "edit.redo" => {
-            app.session.redo.last().map(|e| crate::i18n::tr_format!("Redo {}", crate::i18n::tr(&e.label))).unwrap_or_else(|| "Redo".into())
-        }
+        "edit.undo" => app
+            .session
+            .undo
+            .last()
+            .map(|e| crate::i18n::tr_format!("Undo {}", crate::i18n::tr(crate::undo_label_text(&e.label))))
+            .unwrap_or_else(|| "Undo".into()),
+        "edit.redo" => app
+            .session
+            .redo
+            .last()
+            .map(|e| crate::i18n::tr_format!("Redo {}", crate::i18n::tr(crate::undo_label_text(&e.label))))
+            .unwrap_or_else(|| "Redo".into()),
+        "photo.delete" if trash_files::local_delete(app) => trash_files::MENU_LABEL.into(),
         "photo.delete" if n > 1 => crate::i18n::tr_format!("Delete {n} Photos", n = n),
+        "photo.hide" if n > 1 => crate::i18n::tr_format!("Hide {n} Photos Until Restart", n = n),
         "photo.virtualCopy" if n > 1 => crate::i18n::tr_format!("Create {n} Virtual Copies", n = n),
         "dialog.rename" if n > 1 => crate::i18n::tr_format!("Rename {n} Photos…", n = n),
         "app.showInFinder" => crate::i18n::tr(crate::menus::reveal_label()).to_string(),
@@ -834,6 +850,7 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
             }
             v
         }
+        "Loupe Background" => loupe_background_items(app.ui.settings.loupe_background),
         "Loupe Overlay" => {
             // Lightroom Classic's View ▸ Loupe Overlay ▸ Layout Image: choose the graphic, show it,
             // and how opaque it is and how dark the photo is outside it
@@ -883,7 +900,8 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
             ));
             v.push(MenuNode::Separator);
             let colors = crate::panels::masking::OVERLAY_COLORS.into_iter().zip(crate::panels::masking::OVERLAY_COLOR_NAMES);
-            v.extend(colors.map(|(c, name)| {
+            let custom = app.ui.overlay_custom_color().map(|c| (c, "Custom"));
+            v.extend(colors.chain(custom).map(|(c, name)| {
                 let hex = format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]);
                 item("view.maskOverlayColor", json!({"color": hex}), name, None, true, Some(app.ui.mask_overlay_color == c))
             }));
@@ -916,23 +934,27 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
             .collect(),
         "Sort" => {
             use lightcraft_catalog::SortKey::*;
-            let cur = app.session.sort;
+            let cur = app.session.view_sort();
             // Custom Order outside a regular album sorts by capture date (`SortKey::Custom`): that row shows as on
             let in_album = crate::panels::grid::custom_order_album(app).is_some();
-            let shown_key = app.session.view_sort().key;
-            let mut v: Vec<MenuNode> = [
-                ("Capture Date", CaptureDate, "captureDate"),
-                ("Import Date", ImportDate, "importDate"),
-                ("Modified Date", EditDate, "editDate"),
-                ("File Name", FileName, "fileName"),
-                ("Rating", Rating, "rating"),
-                ("Flag", Flag, "flag"),
-                ("File Size", FileSize, "fileSize"),
-                ("Random", Random, "random"),
-            ]
-            .into_iter()
-            .map(|(label, key, k)| item("library.sort", json!({"key": k}), label, None, true, Some(shown_key == key)))
-            .collect();
+            let shown_key = cur.key;
+            // only Recently Deleted has deletion dates to sort by
+            let by_deletion =
+                (app.session.source == lightcraft_engine::LibrarySource::RecentlyDeleted).then_some(("Date Deleted", DeleteDate, "deleteDate"));
+            let mut v: Vec<MenuNode> = by_deletion
+                .into_iter()
+                .chain([
+                    ("Capture Date", CaptureDate, "captureDate"),
+                    ("Import Date", ImportDate, "importDate"),
+                    ("Modified Date", EditDate, "editDate"),
+                    ("File Name", FileName, "fileName"),
+                    ("Rating", Rating, "rating"),
+                    ("Flag", Flag, "flag"),
+                    ("File Size", FileSize, "fileSize"),
+                    ("Random", Random, "random"),
+                ])
+                .map(|(label, key, k)| item("library.sort", json!({"key": k}), label, None, true, Some(shown_key == key)))
+                .collect();
             v.push(item("library.sort", json!({"key": "custom"}), "Custom Order", None, in_album, Some(shown_key == Custom)));
             // the drag's keyboard alternative: the selection one place earlier or later in the album's order
             // as the commands' own check (`in_custom_album`): an album shown and photos selected
@@ -1008,7 +1030,10 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
             if devices.is_empty() {
                 vec![item("file.addFromDevice", Value::Null, "No Camera or Card Found", None, false, None)]
             } else {
-                devices.into_iter().map(|d| item("file.addFromDevice", json!({"path": d.path}), format!("{}…", d.name), None, true, None)).collect()
+                devices
+                    .into_iter()
+                    .map(|d| item("file.addFromDevice", crate::camera_import::device_params(&d), format!("{}…", d.name), None, true, None))
+                    .collect()
             }
         }
         "Metadata Preset" => {
@@ -1113,7 +1138,8 @@ fn node(app: &LightcraftApp, e: &MenuEntry) -> MenuNode {
         _ if shortcut.is_some_and(|sc| crate::shortcuts::map_view_takes(app, &e.id, sc)) => None,
         _ => shortcut,
     };
-    item(&e.id, Value::Null, live_label(app, &e.id, &e.label), shortcut, e.enabled, checked(app, &e.id))
+    let enabled = if e.id == "photo.delete" && trash_files::local_delete(app) { trash_files::local_delete_enabled(app) } else { e.enabled };
+    item(&e.id, Value::Null, live_label(app, &e.id, &e.label), shortcut, enabled, checked(app, &e.id))
 }
 
 /// Drop leading, trailing and doubled separators (also inside submenus) and empty submenus.
@@ -1255,8 +1281,13 @@ pub fn run_item(app: &mut LightcraftApp, id: &str, params: Value) -> Result<Valu
     if culling_cmd {
         crate::panels::compare::target_active(app, &mut params);
     }
-    if id == "photo.delete" && crate::menus::confirm_delete(app) {
-        return Ok(Value::Null);
+    if id == "photo.delete" {
+        if trash_files::local_delete(app) {
+            return trash_files::open_local(app, &params);
+        }
+        if crate::menus::confirm_delete(app) {
+            return Ok(Value::Null);
+        }
     }
     // Open Recent Library: the window says which library is opening before it does (#2718)
     if let Some(r) = crate::library_open::later(app, id, &params) {
@@ -1322,9 +1353,20 @@ pub fn native_command_policy(app: &LightcraftApp, id: &str) -> NativeCommand {
 }
 
 /// Menu commands that can refuse after the click (no folder to export to, unsaved changes before a
-/// restore, a photo that can't be copied): their refusal is shown instead of doing nothing.
-fn says_why_it_refused(id: &str) -> bool {
-    matches!(id, "app.export" | "app.exportPrevious" | "app.copyPhoto" | "file.backupLibrary" | "file.restoreLibrary")
+/// restore, a photo that can't be copied, a Locate Missing File… while another photo's file dialog is open): their
+/// refusal is shown instead of doing nothing.
+fn says_why_it_refused(app: &LightcraftApp, id: &str) -> bool {
+    matches!(
+        id,
+        "app.export"
+            | "app.exportPrevious"
+            | "app.copyPhoto"
+            | "photo.locate"
+            | "file.backupLibrary"
+            | "file.restoreLibrary"
+            | "dialog.trashFiles"
+            | "photo.restore"
+    ) || id == "photo.delete" && trash_files::local_delete(app)
 }
 
 /// Run one command resolved from a native menu event under [`native_command_policy`].
@@ -1337,7 +1379,7 @@ pub fn run_native_command(app: &mut LightcraftApp, id: &str, params: Value) -> N
     match policy {
         NativeCommand::Run => {
             if let Err(e) = run_item(app, id, params)
-                && says_why_it_refused(id)
+                && says_why_it_refused(app, id)
             {
                 app.toast_error_now(e);
             }
@@ -1483,12 +1525,30 @@ pub fn show_in_window(app: &mut LightcraftApp, ui: &mut egui::Ui, max_width: f32
         // an export that can't start (e.g. no folder), or a backup / restore the host refuses
         // (changes still unsaved, nothing stored in this browser), says why instead of doing nothing
         if let Err(e) = r
-            && says_why_it_refused(&id)
+            && says_why_it_refused(app, &id)
         {
             app.toast(ui.ctx(), e);
         }
     }
     used
+}
+
+/// View ▸ Appearance ▸ Loupe Background (also the right-click menu around the photo): one checkable item per colour.
+fn loupe_background_items(current: crate::state::LoupeBackground) -> Vec<MenuNode> {
+    use crate::state::LoupeBackground;
+    let mut v = vec![item(
+        "view.loupeBackground",
+        json!({"color": LoupeBackground::Theme.id()}),
+        LoupeBackground::Theme.label(),
+        None,
+        true,
+        Some(current == LoupeBackground::Theme),
+    )];
+    v.push(MenuNode::Separator);
+    for b in LoupeBackground::ALL.into_iter().skip(1) {
+        v.push(item("view.loupeBackground", json!({"color": b.id()}), b.label(), None, true, Some(current == b)));
+    }
+    v
 }
 
 /// One level of a menu: its rows, separators and submenu rows. `depth` is 1 for a top-level

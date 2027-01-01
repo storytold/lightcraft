@@ -26,8 +26,6 @@ use lightcraft_geom::LatLon;
 pub const TEXTURE_CAP: usize = 256;
 /// How many zooms up a missing tile looks for a loaded ancestor to draw instead.
 pub const PARENT_LEVELS: u8 = 4;
-/// The map's colour where no tile is drawn.
-pub const MAP_GREY: Color32 = Color32::from_rgb(214, 218, 222);
 
 type TexKey = (String, TileKey);
 
@@ -130,7 +128,8 @@ fn viewport(rect: Rect, center: LatLon, zoom: f64) -> Viewport {
 pub fn draw(session: &mut Session, painter: &Painter, rect: Rect, center: LatLon, zoom: f64, ring: u32) -> Drawn {
     let ctx = painter.ctx().clone();
     let pass = ctx.cumulative_pass_nr();
-    painter.rect_filled(rect, 0.0, MAP_GREY);
+    let t = crate::theme::Tokens::get(&ctx);
+    painter.rect_filled(rect, 0.0, t.map_blank);
     let source = session.map.effective_source();
     if source.is_offline() {
         let at = if rect.height() < 240.0 { egui::pos2(rect.center().x, rect.top() + 14.0) } else { rect.center() };
@@ -139,7 +138,7 @@ pub fn draw(session: &mut Session, painter: &Painter, rect: Rect, center: LatLon
             Align2::CENTER_CENTER,
             crate::i18n::tr("Map tiles are off (Settings › Map)"),
             crate::theme::Tokens::role_ctx(&ctx, TypeRole::Label),
-            Color32::from_rgb(90, 96, 104),
+            t.map_blank_text,
         );
         return Drawn { offline: true, ..Drawn::default() };
     }
@@ -154,7 +153,7 @@ pub fn draw(session: &mut Session, painter: &Painter, rect: Rect, center: LatLon
             Align2::CENTER_CENTER,
             crate::i18n::tr("Map tiles can't load in this build"),
             crate::theme::Tokens::role_ctx(&ctx, TypeRole::Label),
-            Color32::from_rgb(90, 96, 104),
+            t.map_blank_text,
         );
         return Drawn { offline: true, ..Drawn::default() };
     }
@@ -211,7 +210,7 @@ pub fn draw(session: &mut Session, painter: &Painter, rect: Rect, center: LatLon
                 drawn.from_parent += 1;
             }
             None => {
-                painter.rect_stroke(r, 0.0, Stroke::new(1.0, Color32::from_black_alpha(18)), StrokeKind::Inside);
+                painter.rect_stroke(r, 0.0, Stroke::new(1.0, t.shade(18)), StrokeKind::Inside);
                 drawn.missing += 1;
             }
         }
