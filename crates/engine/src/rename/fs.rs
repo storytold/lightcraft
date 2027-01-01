@@ -107,6 +107,21 @@ pub(crate) trait MoveFs {
     /// volume). Decided by file identity, never by comparing names: on a case-sensitive volume
     /// they are two different photos. When in doubt: `false`.
     fn same_file(&self, a: &Path, b: &Path) -> bool;
+    /// `a` and `b` are one directory entry (possibly under two case spellings on a case-insensitive
+    /// volume), not two distinct directory entries (such as hard links to the same inode).
+    fn same_entry(&self, a: &Path, b: &Path) -> bool {
+        if a == b {
+            return true;
+        }
+        if !is_respelling(self, a, b) {
+            return false;
+        }
+        match (self.listed_seen(a), self.listed_seen(b)) {
+            (Some(true), Some(true)) => false,
+            (Some(false), _) | (_, Some(false)) => true,
+            _ => false,
+        }
+    }
     /// Rename `a` to `b`, failing (never replacing) when `b` exists.
     fn rename_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()>;
     /// Rename a single directory entry in place, changing only its case (`b` is `a` itself under
@@ -215,6 +230,16 @@ impl MoveFs for RealFs {
 
     fn respell(&self, a: &Path, b: &Path) -> std::io::Result<()> {
         respell_checked(self, a, b).map(|_| ())
+    }
+
+    fn same_entry(&self, a: &Path, b: &Path) -> bool {
+        if a == b {
+            return true;
+        }
+        if !is_respelling(self, a, b) {
+            return false;
+        }
+        one_entry(a, b) || !both_listed(self, a, b)
     }
 
     fn listed_seen(&self, p: &Path) -> Option<bool> {
@@ -620,6 +645,21 @@ impl MoveFs for ListedSources<'_> {
     fn same_file(&self, a: &Path, b: &Path) -> bool {
         self.inner.same_file(a, b)
     }
+    fn same_entry(&self, a: &Path, b: &Path) -> bool {
+        if a == b {
+            return true;
+        }
+        if !is_respelling(self, a, b) {
+            return false;
+        }
+        if let (Some((dir_a, name_a)), Some((dir_b, name_b))) = (self.listed_name(a), self.listed_name(b)) {
+            let spelled = self.spelled.borrow();
+            let listed_a = spelled.get(&dir_a).is_some_and(|names| names.contains(name_a));
+            let listed_b = spelled.get(&dir_b).is_some_and(|names| names.contains(name_b));
+            return !(listed_a && listed_b);
+        }
+        self.inner.same_entry(a, b)
+    }
     fn rename_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
         let moved = self.inner.rename_no_replace(a, b);
         if moved.is_ok() {
@@ -747,7 +787,7 @@ pub(super) use crate::import_move::same_bytes as same_contents;
 
 /// `from` → `to` differs only in letter case and `to` is that very file (a case-insensitive
 /// volume): the host can change the spelling in one rename.
-pub(super) fn is_respelling(fs: &dyn MoveFs, from: &Path, to: &Path) -> bool {
+pub(super) fn is_respelling<F: MoveFs + ?Sized>(fs: &F, from: &Path, to: &Path) -> bool {
     from != to && folded_path(&from.to_string_lossy()) == folded_path(&to.to_string_lossy()) && fs.exists(to) && fs.same_file(from, to)
 }
 
