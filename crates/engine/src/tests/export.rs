@@ -1310,9 +1310,9 @@ fn hdr_jpeg_export_writes_a_gain_map_and_sdr_edits_stay_plain() {
     assert!(!gainmap::is_gain_map_jpeg(&export_photo(&mut s, id, &o, 1).unwrap().bytes));
 }
 
-/// The headroom of the gain map a HEIC links to its picture: a `tmap` item made (`dimg`) from the primary item and a
-/// second picture, with its ISO 21496-1 metadata. None when there is none, whatever brands `ftyp` names.
-fn heic_gain_map_headroom(file: &[u8]) -> Option<f32> {
+/// The gain map a HEIC links to its picture: a `tmap` item made (`dimg`) from the primary item and another picture, with
+/// its ISO 21496-1 metadata and that picture's samples. None when there is none, whatever brands `ftyp` names.
+fn heic_gain_map(file: &[u8]) -> Option<(lightcraft_codecs::gainmap::GainMapMeta, lightcraft_codecs::gainmap::GainImage)> {
     let int = |b: &[u8], at: usize, len: usize| b.get(at..at + len).map(|v| v.iter().fold(0usize, |n, &x| n << 8 | usize::from(x)));
     fn boxes(mut b: &[u8]) -> Vec<(&[u8], &[u8])> {
         let mut out = Vec::new();
@@ -1335,7 +1335,7 @@ fn heic_gain_map_headroom(file: &[u8]) -> Option<f32> {
     let iref = find(&meta, b"iref")?;
     let (_, link) = boxes(iref.get(4..)?).into_iter().find(|(kind, b)| *kind == b"dimg" && int(b, 0, 2) == Some(tone_map))?;
     let (base, gain) = (int(link, 4, 2)?, int(link, 6, 2)?);
-    if base != primary || !items.iter().any(|i| i.0 == gain) {
+    if base != primary || gain == primary || !items.iter().any(|i| i.0 == gain) {
         return None;
     }
     // `iloc`: 4-byte offsets and lengths, one extent an item
@@ -1344,7 +1344,23 @@ fn heic_gain_map_headroom(file: &[u8]) -> Option<f32> {
     let (at, len) = (int(entry, 6, 4)?, int(entry, 10, 4)?);
     // the item: a version byte, then the metadata
     let data = file.get(at..at + len)?.get(1..)?;
-    Some(lightcraft_codecs::gainmap::GainMapMeta::from_iso(data)?.alternate_headroom)
+    let meta = lightcraft_codecs::gainmap::GainMapMeta::from_iso(data)?;
+    // the same file with the gain map as its primary item, for the decoder to read its samples
+    let mut named = file.to_vec();
+    let at = file.windows(4).position(|b| b == b"pitm")? + 8;
+    named.get_mut(at..at + 2)?.copy_from_slice(&(gain as u16).to_be_bytes());
+    let map = lightcraft_codecs::decode(&named, Default::default()).ok()?;
+    let code = |v: &[f32; 3]| (lightcraft_color::transfer::linear_to_srgb(v[1]).clamp(0.0, 1.0) * 255.0).round() as u8;
+    let data = map.image.data.iter().map(code).collect();
+    Some((meta, lightcraft_codecs::gainmap::GainImage { width: map.width as usize, height: map.height as usize, channels: 1, data }))
+}
+
+/// The brightest highlight of a HEIC once its gain map is applied, and its headroom. A plain picture stays at 1.
+fn heic_highlight(file: &[u8]) -> Option<(f32, f32)> {
+    let (meta, gain) = heic_gain_map(file)?;
+    let mut base = lightcraft_codecs::decode(file, Default::default()).ok()?;
+    lightcraft_codecs::gainmap::apply(&mut base.image.data, base.width as usize, base.height as usize, &gain, &meta, 1.0).ok()?;
+    Some((base.image.data.iter().map(|p| p[1]).fold(0.0, f32::max), meta.alternate_headroom))
 }
 
 /// HEIC has the same HDR choice as JPEG: the SDR picture, as the SDR export writes it, plus a tone map item over it.
@@ -1361,16 +1377,17 @@ fn hdr_heic_export_writes_a_gain_map_over_the_sdr_picture() {
         assert!(o.hdr_output());
         s.execute("develop.hdr", &json!({"enabled": false})).unwrap();
         let sdr = export_photo(&mut s, id, &o, 1).unwrap();
-        assert_eq!(heic_gain_map_headroom(&sdr.bytes), None, "no HDR edit, no gain map");
+        assert!(heic_gain_map(&sdr.bytes).is_none(), "no HDR edit, no gain map");
         s.execute("develop.hdr", &json!({"enabled": true, "maxEv": 3})).unwrap();
         let hdr = export_photo(&mut s, id, &o, 1).unwrap();
-        let headroom = heic_gain_map_headroom(&hdr.bytes);
-        assert!(headroom.is_some_and(|h| h > 0.5 && h <= 3.05), "{depth}-bit: headroom {headroom:?}");
+        let lit = heic_highlight(&hdr.bytes);
+        assert!(lit.is_some_and(|(light, headroom)| light > 1.2 && headroom > 0.5 && headroom <= 3.05), "{depth}-bit: {lit:?}");
         // under a size limit the whole file fits, the map still in it
         let kb = (hdr.bytes.len() * 3 / 4 / 1024) as u32;
         let limited = export_photo(&mut s, id, &ExportOptions { limit_kb: Some(kb), ..o.clone() }, 1).unwrap();
         assert!(limited.bytes.len() <= kb as usize * 1024, "{depth}-bit: {} over {kb} KB", limited.bytes.len());
-        assert!(heic_gain_map_headroom(&limited.bytes).is_some_and(|h| h > 0.5), "{depth}-bit, limited");
+        let lit = heic_highlight(&limited.bytes);
+        assert!(lit.is_some_and(|(light, headroom)| light > 1.2 && headroom > 0.5), "{depth}-bit, limited: {lit:?}");
         // the base is the SDR rendition (the edit changes nothing below white in this comparison's tolerance)
         let a = lightcraft_codecs::decode(&hdr.bytes, Default::default()).unwrap();
         let b = lightcraft_codecs::decode(&sdr.bytes, Default::default()).unwrap();
