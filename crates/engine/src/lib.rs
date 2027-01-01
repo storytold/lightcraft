@@ -3448,9 +3448,13 @@ impl Session {
         // Lens Blur is compared as stored, defaults left out, as on main: to_json_for_merge states them for copying only (issue #5190)
         old_json["lens_blur"] = serde_json::json!(old.lens_blur);
         new_json["lens_blur"] = serde_json::json!(new.lens_blur);
-        // except a Circle bokeh, which stored JSON leaves out: going back to it is a change Auto Sync carries
-        old_json["lens_blur"]["bokeh"] = serde_json::json!(old.lens_blur.bokeh);
-        new_json["lens_blur"]["bokeh"] = serde_json::json!(new.lens_blur.bokeh);
+        // except a Circle bokeh and the default Boost and Transition, which stored JSON leaves out: going back to one is a
+        // change Auto Sync carries
+        for (json, blur) in [(&mut old_json, &old.lens_blur), (&mut new_json, &new.lens_blur)] {
+            json["lens_blur"]["bokeh"] = serde_json::json!(blur.bokeh);
+            json["lens_blur"]["boost"] = serde_json::json!(blur.boost);
+            json["lens_blur"]["transition"] = serde_json::json!(blur.transition);
+        }
         let mut delta = json_delta(&old_json, &new_json)?;
         if let Some(o) = delta.as_object_mut() {
             // A selection can mix converted and ordinary cameras, even of the same model.

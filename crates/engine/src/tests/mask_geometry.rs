@@ -502,6 +502,27 @@ fn auto_sync_turns_lens_blur_geometry_when_the_edit_names_another_lens_blur_fiel
     }
 }
 
+/// Boost and Transition set back to their default go to the other photos as any other value does, and an edit of one
+/// leaves the other alone.
+#[test]
+fn auto_sync_carries_boost_and_transition_back_to_their_default() {
+    let (mut s, a, b) = two_photos_with_lens_blur();
+    let blur = |s: &Session, id| s.develop_of(id).unwrap().lens_blur.clone();
+    s.auto_sync = true;
+    let default = lightcraft_develop::LensBlur::default();
+    for (boost, transition) in [(40.0, 80.0), (default.boost, 80.0), (default.boost, default.transition)] {
+        s.execute("develop.merge", &json!({"settings": {"lens_blur": {"boost": boost, "transition": transition}}})).unwrap();
+        for id in [a, b] {
+            assert_eq!((blur(&s, id).boost, blur(&s, id).transition), (boost, transition));
+        }
+    }
+    s.auto_sync = false;
+    s.execute("develop.merge", &json!({"settings": {"lens_blur": {"transition": 80.0}}})).unwrap();
+    s.auto_sync = true;
+    s.execute("develop.merge", &json!({"settings": {"lens_blur": {"boost": 40.0}}})).unwrap();
+    assert_eq!((blur(&s, b).boost, blur(&s, b).transition), (40.0, default.transition));
+}
+
 /// A preset that names the orientation and only some Lens Blur fields turns the photo's own area
 /// and strokes with it.
 #[test]

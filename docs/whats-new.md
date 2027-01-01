@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Lens Blur with Auto Sync and presets
+- With Auto Sync on, setting Lens Blur's Boost or Transition back to its default now reaches the other selected photos.
+- A preset with a moved Lens Blur focus area can be applied below 50%. Before, none of its settings applied then to a
+  photo that came in without such an area.
+
 ### A converted negative keeps its highlights for the Edit panel
 - Tones that Convert Negative puts above white are no longer lost: lowering Exposure or Highlights in Edit brings them
   back. They roll off softly into white, and an HDR edit shows them as highlights.
