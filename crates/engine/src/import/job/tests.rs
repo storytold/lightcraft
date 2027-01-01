@@ -80,6 +80,68 @@ fn cancel_during_local_verification_keeps_only_the_completed_conversion() {
     assert_eq!(result.duplicates[0].existing, Some(result.imported[0]));
 }
 
+#[test]
+fn queued_in_place_originals_reserve_their_names_and_are_rechecked_at_commit() {
+    use super::super::commit::{How, Plan, Slot, Transfer};
+    use super::{ImportJob, ImportMode, ImportOptions, PreparedItem, commit_prepared};
+    use std::sync::atomic::AtomicBool;
+
+    for replace in [false, true] {
+        let dir = crate::tests::TestDir::new("queued-in-place");
+        let original = dir.join("a.dng");
+        let incoming = dir.join("inbox/a.dng");
+        let mut bytes = crate::tests_xmp::synthetic_dng_with(None, Default::default());
+        std::fs::write(&original, &bytes).unwrap();
+        bytes.push(0);
+        std::fs::create_dir_all(dir.join("inbox")).unwrap();
+        std::fs::write(&incoming, &bytes).unwrap();
+        let mut s = Session::new().with_fs();
+        let opts = ImportOptions {
+            mode: ImportMode::Copy,
+            destination: Some(dir.to_string_lossy().into()),
+            organize: crate::import::Organize::Flat,
+            ..Default::default()
+        };
+        let cancel = AtomicBool::new(false);
+        let mut job = ImportJob::new(&mut s, opts.clone()).unwrap();
+        let mut prepared = job.prepare_files(vec![original.to_string_lossy().into()], &cancel);
+        let item = prepared.items.pop().unwrap();
+        assert!(matches!(&item, PreparedItem::Ready(r) if r.path == r.stored));
+
+        // Replay the queued slot before the job records any completed transfers.
+        job.stored_paths = Default::default();
+        let path = incoming.to_string_lossy().into_owned();
+        let info = s.media.file_probe.as_ref().unwrap()(&path).unwrap();
+        let mut plan = Plan {
+            slots: vec![Slot::Item(item), Slot::Transfer],
+            transfers: vec![Transfer {
+                path,
+                info,
+                sidecar: None,
+                root: (*dir).to_path_buf(),
+                dir: (*dir).to_path_buf(),
+                how: How::Copy { name: None },
+                dng: false,
+                backup: None,
+            }],
+            ..Default::default()
+        };
+        let size = std::fs::metadata(&original).unwrap().len() as usize;
+        std::fs::remove_file(&original).unwrap();
+        job.run_plan(&mut plan, &mut prepared, &cancel);
+        assert!(!original.exists(), "the queued path stayed reserved");
+        assert_eq!(std::fs::read(dir.join("a-1.dng")).unwrap(), bytes);
+        if replace {
+            // A replacement of the same length cannot pass revalidation on file size alone.
+            std::fs::write(&original, vec![0; size]).unwrap();
+        }
+        let report = commit_prepared(&mut s, &opts, job.now(), prepared).unwrap();
+        assert_eq!(report.imported.len(), 1, "{report:?}");
+        assert_eq!(report.failed.len(), 1, "{report:?}");
+        assert_eq!(report.failed[0].0, original.to_string_lossy());
+    }
+}
+
 /// Synthetic raw, bounded decoder and camera JPEG, with reads counted independently of pixels.
 fn fixture(preview_edge: Option<usize>, renderable: bool, preview_only: bool) -> (Session, ImportCandidate, Arc<AtomicUsize>) {
     let mut session = Session::new();

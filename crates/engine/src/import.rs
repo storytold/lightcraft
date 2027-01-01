@@ -9,8 +9,9 @@
 //!    A duplicate (by path or content) of a photo in Recently Deleted is restored instead, with
 //!    its edits, unless the import says otherwise ([`OnDeleted`]).
 //! 5. *Add* in place, or *Copy* or *Move* into the chosen layout, including sources in nested
-//!    folders under the destination or library. Transfers keep files already at their target and
-//!    choose names that are free on disk and in the catalog. Move also keeps originals used by
+//!    folders under the destination or library. Photos promoted from Local keep their existing
+//!    folder and name. Transfers keep files already at their target after verifying their content
+//!    and choose names that are free on disk and in the catalog. Move also keeps originals used by
 //!    other catalog photos. A moved original and its XMP sidecars are removed only after the
 //!    new record is committed and saved (see [`crate::import_move`] for the safety rules).
 //! 6. Apply each photo's XMP sidecar (or a raw/DNG file's embedded XMP): the sidecar wins for

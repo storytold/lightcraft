@@ -265,10 +265,12 @@ pub(crate) fn is_at(path: &Path, dir: &Path, name: impl AsRef<Path>) -> bool {
     if source_entry == target_entry {
         return true;
     }
-    cfg!(windows) && folded_path(source_entry) == folded_path(target_entry) && case_aliases(path, &target)
+    cfg!(windows)
+        && (source_entry.parent() == target_entry.parent() || folded_path(source_entry) == folded_path(target_entry))
+        && case_aliases(path, &target)
 }
 
-/// The spelling can differ on Windows. Compare the entries themselves, including for symlinks.
+/// Windows paths can use different case or 8.3 spellings. Open the entries themselves, including symlinks.
 #[cfg(windows)]
 fn case_aliases(a: &Path, b: &Path) -> bool {
     use std::os::windows::fs::OpenOptionsExt;

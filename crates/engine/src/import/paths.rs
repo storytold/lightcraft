@@ -6,7 +6,6 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::time::SystemTime;
 
 use crate::import_move::{canonical_key, compare_key, entry_key, same_file};
 
@@ -18,6 +17,20 @@ impl CatalogPaths {
         let path = Path::new(path);
         if let Some(name) = Self::name(path) {
             self.0.entry(name).or_default().push(path.to_owned());
+        }
+    }
+
+    /// Keep the physical spelling of a Windows entry owned by this job too, even if it is
+    /// later removed before another transfer chooses its destination.
+    pub(super) fn add_stored(&mut self, path: &str) {
+        self.add(path);
+        let entry = Path::new(path);
+        if cfg!(windows)
+            && entry.symlink_metadata().is_ok_and(|meta| meta.is_file())
+            && let Ok(real) = entry.canonicalize()
+            && Self::name(&real) != Self::name(entry)
+        {
+            self.add(&real.to_string_lossy());
         }
     }
 
@@ -40,7 +53,12 @@ impl CatalogPaths {
     }
 
     pub(super) fn names_source(&self, path: &Path, fresh: bool) -> bool {
-        self.named(path).iter().any(|other| !(fresh && other == path) && same_file(other, path))
+        let matches = |candidate: &PathBuf| !(fresh && candidate == path) && same_file(candidate, path);
+        if self.named(path).iter().any(matches) {
+            return true;
+        }
+        // A Windows path supplied as an 8.3 name can resolve to a different basename.
+        cfg!(windows) && path.canonicalize().is_ok_and(|real| self.named(&real).iter().any(matches))
     }
 
     pub(super) fn paths(&self) -> impl Iterator<Item = &Path> {
@@ -49,32 +67,47 @@ impl CatalogPaths {
 }
 
 #[derive(Clone, Debug, Default)]
-pub(super) struct LinkFolders(HashMap<PathBuf, Arc<LinkFolder>>);
+pub(super) struct LinkFolders(Arc<HashMap<PathBuf, Vec<PathBuf>>>);
 
-#[derive(Debug, Default)]
-struct LinkFolder {
-    paths: Arc<[PathBuf]>,
-    stamp: Option<(PathBuf, SystemTime)>,
-    links: Vec<PathBuf>,
+impl LinkFolders {
+    pub(super) fn new(paths: &CatalogPaths, cancel: &AtomicBool) -> Option<Self> {
+        let mut folders: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+        for path in paths.paths() {
+            if cancel.load(Relaxed) {
+                return None;
+            }
+            let parent = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            folders.entry(parent.to_owned()).or_default().push(path.to_owned());
+        }
+        Some(Self(Arc::new(folders)))
+    }
+
+    /// Survey catalog entry types and resolve aliases afresh. Directory times can be restored
+    /// after an entry is replaced, so a previous listing cannot authorize source removal.
+    pub(super) fn survey(&self, cancel: &AtomicBool) -> Option<LinkTargets> {
+        let mut targets = LinkTargets::default();
+        for (dir, paths) in self.0.iter() {
+            targets.survey_folder(dir, paths, cancel)?;
+        }
+        (!cancel.load(Relaxed)).then_some(targets)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct LinkTargets {
+    targets: HashMap<PathBuf, Vec<PathBuf>>,
     unreadable: bool,
 }
 
-impl LinkFolder {
-    fn stamp(dir: &Path) -> Option<(PathBuf, SystemTime)> {
-        let resolved = dir.canonicalize().ok()?;
-        let modified = resolved.metadata().ok()?.modified().ok()?;
-        Some((resolved, modified))
-    }
-
-    fn scan(dir: &Path, paths: Arc<[PathBuf]>, stamp: Option<(PathBuf, SystemTime)>, cancel: &AtomicBool) -> Option<Self> {
+impl LinkTargets {
+    fn survey_folder(&mut self, dir: &Path, paths: &[PathBuf], cancel: &AtomicBool) -> Option<()> {
         let mut unchecked = HashMap::new();
-        for path in paths.iter() {
+        for path in paths {
             if cancel.load(Relaxed) {
                 return None;
             }
             unchecked.insert(path.file_name()?, path);
         }
-        let mut links = Vec::new();
         if cancel.load(Relaxed) {
             return None;
         }
@@ -87,79 +120,25 @@ impl LinkFolder {
             let Ok(kind) = entry.file_type() else { continue };
             unchecked.remove(name.as_os_str());
             if kind.is_symlink() {
-                links.push(path.clone());
+                self.add(path);
             }
         }
-        // An unreadable listing, entry or file type doesn't tell us about a known name.
-        // A differently cased name on a case-insensitive volume also needs a direct lookup.
-        let mut unreadable = false;
+        // Check known paths missed by the listing directly. On Windows a catalogued 8.3 name
+        // may open a regular file whose directory entry is listed under its long name.
         for path in unchecked.into_values() {
             if cancel.load(Relaxed) {
                 return None;
             }
             match path.symlink_metadata() {
-                Ok(meta) if meta.is_symlink() => links.push(path.clone()),
+                Ok(meta) if cfg!(windows) || meta.is_symlink() => self.add(path),
                 Ok(_) => {}
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(_) => unreadable = true,
+                Err(_) => self.unreadable = true,
             }
         }
-        Some(Self { paths, stamp: stamp.filter(|_| !unreadable), links, unreadable })
-    }
-}
-
-impl LinkFolders {
-    pub(super) fn new(paths: &CatalogPaths, cancel: &AtomicBool) -> Option<Self> {
-        let mut folders: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
-        for path in paths.paths() {
-            if cancel.load(Relaxed) {
-                return None;
-            }
-            let parent = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
-            folders.entry(parent.to_owned()).or_default().push(path.to_owned());
-        }
-        Some(Self(folders.into_iter().map(|(dir, paths)| (dir, Arc::new(LinkFolder { paths: paths.into(), ..Default::default() }))).collect()))
+        Some(())
     }
 
-    /// Reuse listings of unchanged directories. Always resolve the links themselves again, since
-    /// another directory could contain a link in the chain. Publish nothing on cancellation.
-    pub(super) fn refresh(&mut self, cancel: &AtomicBool) -> Option<LinkTargets> {
-        let mut folders = HashMap::with_capacity(self.0.len());
-        let mut targets = LinkTargets::default();
-        for (dir, previous) in &self.0 {
-            if cancel.load(Relaxed) {
-                return None;
-            }
-            let stamp = LinkFolder::stamp(dir);
-            let folder = if stamp.is_some() && stamp == previous.stamp {
-                previous.clone()
-            } else {
-                Arc::new(LinkFolder::scan(dir, previous.paths.clone(), stamp, cancel)?)
-            };
-            targets.unreadable |= folder.unreadable;
-            for link in &folder.links {
-                if cancel.load(Relaxed) {
-                    return None;
-                }
-                targets.add(link);
-            }
-            folders.insert(dir.clone(), folder);
-        }
-        if cancel.load(Relaxed) {
-            return None;
-        }
-        self.0 = folders;
-        Some(targets)
-    }
-}
-
-#[derive(Default)]
-pub(super) struct LinkTargets {
-    targets: HashMap<PathBuf, Vec<PathBuf>>,
-    unreadable: bool,
-}
-
-impl LinkTargets {
     /// `path` can be a symlink or a newly catalogued original to recheck at commit.
     pub(super) fn add(&mut self, path: &Path) {
         match path.canonicalize() {

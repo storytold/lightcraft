@@ -957,15 +957,23 @@ fn check_transfer_destinations(s: &Session, prepared: &mut Prepared) -> crate::R
         return Err(crate::EngineError::Other("the library changed during import".into()));
     }
     let changed = changed_originals(s, snapshot.revision);
+    let mut failed_in_place = std::collections::HashSet::new();
     for item in &mut prepared.items {
-        if let PreparedItem::Ready(r) = item
-            && r.path != r.stored
-            && (snapshot.paths.reserves(Path::new(&r.stored)) || changed.reserves(Path::new(&r.stored)))
-        {
-            let reason = format!("a library photo now uses {}: the original and the placed file were kept", r.stored);
-            *item = PreparedItem::TransferFailed(r.path.clone(), reason);
-        }
+        let PreparedItem::Ready(r) = item else { continue };
+        let reason = if r.path == r.stored {
+            if has_verified_content(&r.path, r.info.content_hash.as_deref(), None) {
+                continue;
+            }
+            failed_in_place.insert(r.path.clone());
+            "the original could not be verified before import; recheck it and try again".to_owned()
+        } else if snapshot.paths.reserves(Path::new(&r.stored)) || changed.reserves(Path::new(&r.stored)) {
+            format!("a library photo now uses {}: the original and the placed file were kept", r.stored)
+        } else {
+            continue;
+        };
+        *item = PreparedItem::TransferFailed(r.path.clone(), reason);
     }
+    prepared.items.retain(|item| !matches!(item, PreparedItem::Kept(k) if failed_in_place.contains(&k.path)));
     Ok(())
 }
 
@@ -1345,7 +1353,7 @@ fn finish_moves(
     let mut targets = LinkTargets::default();
     let mut changes = LinkTargets::default();
     if let Some(snapshot) = snapshot {
-        targets = snapshot.links.clone().and_then(|mut folders| folders.refresh(&std::sync::atomic::AtomicBool::new(false))).unwrap_or_default();
+        targets = snapshot.links.as_ref().and_then(|folders| folders.survey(&std::sync::atomic::AtomicBool::new(false))).unwrap_or_default();
         for path in changed_originals(s, snapshot.revision).paths() {
             changes.add(path);
         }

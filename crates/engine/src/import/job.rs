@@ -1200,11 +1200,11 @@ impl ImportJob {
 
     /// Search catalog links even for an entirely external batch. An alias can name a file anywhere.
     fn index_links(&mut self, cancel: &std::sync::atomic::AtomicBool) -> Option<LinkTargets> {
-        let mut folders = match &self.links {
+        let folders = match &self.links {
             Some(folders) => folders.clone(),
             None => LinkFolders::new(&self.catalog_paths, cancel)?,
         };
-        let targets = folders.refresh(cancel)?;
+        let targets = folders.survey(cancel)?;
         self.links = Some(folders);
         Some(targets)
     }
@@ -1314,7 +1314,10 @@ impl ImportJob {
         // as long as they are still there, as they were: a file gone or changed since is probed again
         let cached = reusable_probes(&todo, &mut self.cache, cancel, |seen, info| {
             // (the web's files are not std::fs files: kept as probed)
-            cfg!(target_arch = "wasm32") || matches!(seen, Seen::At { is_file: true, len } if len == info.file_size)
+            cfg!(target_arch = "wasm32")
+                || (matches!(seen, Seen::At { is_file: true, len } if len == info.file_size)
+                    && (!matches!(mode, ImportMode::Copy | ImportMode::Move)
+                        || info.content_hash.as_deref().and_then(lightcraft_preview::Hash128::parse).is_some()))
         });
         let missing: Vec<String> = todo.iter().zip(&cached).filter(|(_, c)| c.is_none()).map(|(f, _)| f.clone()).collect();
         // Reading the files is the slow part of adding them where they are: it is counted on its
@@ -1737,9 +1740,18 @@ impl ImportJob {
     fn run_plan(&mut self, plan: &mut Plan, out: &mut Prepared, cancel: &std::sync::atomic::AtomicBool) {
         plan.pending_hashes.clear();
         plan.pending_families.clear();
+        // Queued in-place entries own their names even if a writer removes one before placement.
+        if self.transfer_catalog.is_some() {
+            for slot in &plan.slots {
+                if let Slot::Item(PreparedItem::Ready(r)) = slot {
+                    self.stored_paths.add_stored(&r.stored);
+                }
+            }
+        }
         let reserved = |path: &Path| self.catalog_paths.reserves(path) || self.stored_paths.reserves(path);
         let mut done = run_transfers(std::mem::take(&mut plan.transfers), self.file_bytes.as_ref(), cancel, &self.done, &reserved).into_iter();
         for slot in std::mem::take(&mut plan.slots) {
+            let transferred = matches!(slot, Slot::Transfer);
             let item = match slot {
                 Slot::Item(it) => it,
                 Slot::Transfer => match done.next().flatten() {
@@ -1754,8 +1766,8 @@ impl ImportJob {
                 for h in r.info.content_hash.iter().chain(&r.input_hash) {
                     self.by_hash.entry(h.clone()).or_insert(None);
                 }
-                if self.transfer_catalog.is_some() {
-                    self.stored_paths.add(&r.stored);
+                if self.transfer_catalog.is_some() && transferred {
+                    self.stored_paths.add_stored(&r.stored);
                 }
             }
             out.items.push(item);

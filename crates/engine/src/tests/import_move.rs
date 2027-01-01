@@ -331,6 +331,41 @@ fn copies_without_file_ids_check_the_path_and_clean_up_only_the_writer() {
     assert_eq!(fs::read(&dst).unwrap(), b"other");
     assert!(!moved.exists());
     fs::remove_dir_all(dir).unwrap();
+
+    check_windows_short_name_aliases();
+
+    fn check_windows_short_name_aliases() {
+        let base = temp_dir("short-alias-move");
+        let dest = base.join("out");
+        let inbox = dest.join("inbox");
+        let long_name = "Long photograph filename for catalog.png";
+        let long = inbox.join(long_name);
+        write_png(&long, 1);
+        let listing = std::process::Command::new("cmd.exe").args(["/D", "/C", "dir", "/X", "/A:-D"]).current_dir(&inbox).output().unwrap();
+        assert!(listing.status.success(), "{}", String::from_utf8_lossy(&listing.stderr));
+        let listing = String::from_utf8_lossy(&listing.stdout);
+        let short = listing
+            .lines()
+            .filter_map(|line| line.trim_end().strip_suffix(long_name))
+            .filter_map(|prefix| prefix.split_whitespace().last())
+            .map(|name| inbox.join(name))
+            .find(|path| path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("png")) && path.is_file());
+        // Volumes with 8.3 names exercise the short-name lookup in both directions.
+        // The alternate parent spelling also works on volumes with 8.3 names disabled.
+        let alternate = short.unwrap_or_else(|| inbox.join("..").join("inbox").join(long_name));
+        for (catalogued, arrival) in [(&long, &alternate), (&alternate, &long)] {
+            let mut s = session();
+            s.execute("library.import", &json!({"paths":[catalogued]})).unwrap();
+            write_png(&long, 5);
+            let bytes = fs::read(&long).unwrap();
+            let report = import_move(&mut s, &[arrival], &dest, json!({"organize":"flat"}));
+            assert_eq!(len(&report, "moved"), 0, "{report}");
+            assert!(report["kept"][0]["reason"].as_str().unwrap().contains("library photo"), "{report}");
+            assert_eq!(fs::read(&long).unwrap(), bytes);
+            write_png(&long, 1);
+        }
+        let _ = fs::remove_dir_all(base);
+    }
 }
 
 /// A file replaced after Review Import probed it is not imported on the strength of the old probe:
@@ -548,6 +583,7 @@ fn a_move_leaves_the_target_of_a_library_photos_link() {
 
     a_move_checks_known_links_in_a_searchable_unlistable_folder();
     a_move_keeps_a_source_whose_catalog_link_was_retargeted_during_placement();
+    a_move_checks_a_new_link_even_if_its_directory_time_was_restored();
     a_move_refuses_a_destination_link_to_its_full_name_sidecar();
     a_destination_link_to_the_arrival_is_a_collision();
 
@@ -601,6 +637,40 @@ fn a_move_leaves_the_target_of_a_library_photos_link() {
         assert!(dest.join("a.png").is_file());
         std::fs::remove_file(&intermediate).unwrap();
         std::os::unix::fs::symlink(&source, &intermediate).unwrap();
+        let report = commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
+        assert_eq!(report.imported.len(), 1, "{report:?}");
+        assert!(report.moved.is_empty(), "{report:?}");
+        assert!(report.kept.iter().any(|kept| kept.reason.contains("library photo")), "{report:?}");
+        assert!(alias.is_file());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    fn a_move_checks_a_new_link_even_if_its_directory_time_was_restored() {
+        use crate::import::{ImportJob, ImportMode, ImportOptions, Organize, commit_prepared};
+        let base = temp_dir("catalog-link-restored-time");
+        let dest = base.join("out");
+        let source = dest.join("inbox/real.png");
+        let folder = base.join("catalog");
+        let alias = folder.join("alias.png");
+        write_png(&source, 1);
+        write_png(&alias, 2);
+        let mut s = session();
+        s.execute("library.import", &json!({"paths":[alias]})).unwrap();
+        let opts = ImportOptions {
+            mode: ImportMode::Move,
+            destination: Some(dest.to_string_lossy().into()),
+            organize: Organize::Flat,
+            ..Default::default()
+        };
+        let mut job = ImportJob::new(&mut s, opts).unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let prepared = job.prepare(&[source.to_string_lossy().into()], &cancel);
+        assert!(dest.join("real.png").is_file());
+        let time = folder.metadata().unwrap().modified().unwrap();
+        std::fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&source, &alias).unwrap();
+        std::fs::File::open(&folder).unwrap().set_modified(time).unwrap();
+        assert_eq!(folder.metadata().unwrap().modified().unwrap(), time);
         let report = commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
         assert_eq!(report.imported.len(), 1, "{report:?}");
         assert!(report.moved.is_empty(), "{report:?}");
