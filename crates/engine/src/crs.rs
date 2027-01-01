@@ -163,7 +163,7 @@ pub(crate) fn has_preview_adjustments(props: &Props, values: &crate::crs_masks::
 }
 
 /// Whether the packet's `crs:` settings are an edit: one of tone or colour ([`has_preview_adjustments`]), or a crop, a
-/// spot, a mask, a geometry correction or grain. An app that only saves a rating writes its neutral settings too, with
+/// spot, a mask, a geometry correction, grain or HDR. An app that only saves a rating writes its neutral settings too, with
 /// its own sharpening, noise reduction and lens profile defaults: those are no edit.
 pub(crate) fn has_edits(props: &Props, values: &crate::crs_masks::Values) -> bool {
     imported_alone(props, values).is_some_and(|s| {
@@ -174,6 +174,7 @@ pub(crate) fn has_edits(props: &Props, values: &crate::crs_masks::Values) -> boo
             || !s.geometry.is_identity()
             || s.optics.distortion != 0.0
             || s.grain.amount != 0.0
+            || s.hdr.enabled
     })
 }
 

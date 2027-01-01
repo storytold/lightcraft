@@ -401,6 +401,9 @@ pub struct SidecarData {
     /// `xmp:CreateDate` (first found). Used only when the file itself has no capture time.
     pub captured: Option<String>,
     pub develop: Option<DevelopPatch>,
+    /// The packet also has older settings of ours, which `develop` takes the place of ([`parse_packet_with`]): a photo
+    /// already in the library starts over from its unedited settings, so none of its older edits stay beside the new ones.
+    pub replaces_ours: bool,
     /// Actionable diagnostics for foreign develop settings that were not fully carried over.
     /// These are surfaced in the photo import report and never persisted in the catalog.
     pub warnings: Vec<crate::import::ImportWarning>,
@@ -577,7 +580,8 @@ pub(crate) fn parse_packet_with(
         out.label = Some(ColorLabel::parse(l.trim()));
         out.label_text = Some(l.trim().to_string());
     }
-    let ours = d.lc_settings.as_deref().filter(|_| !(embedded && crate::crs::has_edits(&d.properties, &d.values)));
+    out.replaces_ours = embedded && d.lc_settings.is_some() && crate::crs::has_edits(&d.properties, &d.values);
+    let ours = d.lc_settings.as_deref().filter(|_| !out.replaces_ours);
     let full = ours.and_then(|j| serde_json::from_str::<Value>(j).ok()).and_then(|v| DevelopSettings::from_untrusted_json(&v).ok());
     out.develop = match full {
         Some(mut s) => {
@@ -1138,6 +1142,7 @@ impl SidecarData {
         }
         if other.develop.is_some() {
             self.develop = other.develop;
+            self.replaces_ours = other.replaces_ours;
             // (the profile reference goes with the settings it stands beside)
             self.look = other.look;
             self.upright = other.upright;
@@ -3159,6 +3164,10 @@ impl Session {
     fn sidecar_op_on(&self, id: PhotoId, p: &lightcraft_catalog::Photo, sc: SidecarData) -> Op {
         let sc = sc.resolve_label(&self.catalog);
         let mut q = p.clone();
+        if sc.replaces_ours {
+            let fresh = crate::cmd::develop::fresh_settings(self, id);
+            q.develop = Arc::new(DevelopSettings { orientation: p.develop.orientation, ..fresh });
+        }
         let merged = merge_into(&mut q, &sc, &self.lut_profiles, &(self.clock)());
         if merged.kept_own_profile {
             self.note_kept_own_profile(id);
@@ -3175,9 +3184,9 @@ impl Session {
         if q.sidecar_read_profile != p.sidecar_read_profile {
             ops.push(Op::SetSidecarReadProfile { id, profile: q.sidecar_read_profile.clone() });
         }
-        if merged.develop {
+        if merged.develop || q.develop != p.develop {
             let supplied = match &sc.develop {
-                Some(DevelopPatch::Partial(v)) => crate::Supplied::of_partial(v),
+                Some(DevelopPatch::Partial(v)) if !sc.replaces_ours => crate::Supplied::of_partial(v),
                 _ => crate::Supplied::ALL,
             };
             ops.extend(self.develop_op_reloaded(id, p, (*q.develop).clone(), "Read Metadata from File", supplied));

@@ -22,6 +22,27 @@ fn size_param(p: &Value, c: &str) -> Result<usize> {
 /// Strokes one Lens Blur refinement brush keeps (a document can't grow without bound).
 const MAX_LENS_BLUR_STROKES: usize = 2000;
 
+/// The settings photo `id` has without any edit: its import defaults when a default preset gave it its look, else its
+/// built-in ones (raws: capture sharpening and colour noise reduction, embedded lens corrections), as at import, with the
+/// white balance of its current as-shot reference. A fresh start renders with the current process (a section or slider
+/// reset doesn't change it).
+pub(crate) fn fresh_settings(s: &Session, id: PhotoId) -> DevelopSettings {
+    let photo = s.catalog.photo(id);
+    let fresh = match photo.and_then(|p| p.import_look.clone()) {
+        Some(look) => (*look).clone(),
+        None => {
+            let info = s.source_info(id);
+            let defaults = photo.map(|p| p.camera_defaults()).unwrap_or_default();
+            let wb =
+                lightcraft_develop::WhiteBalance { mode: WbMode::AsShot, temp: info.as_shot_temp, tint: info.as_shot_tint, ..Default::default() };
+            let mut fresh = DevelopSettings { wb, ..defaults };
+            lightcraft_pipeline::local::normalize_wb(&mut fresh, &info);
+            fresh
+        }
+    };
+    DevelopSettings { process: ProcessVersion::LATEST, ..fresh }
+}
+
 fn active(s: &Session, c: &str) -> Result<PhotoId> {
     s.active().ok_or_else(|| bad(c, "no active photo"))
 }
@@ -765,33 +786,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let ops = ids
                 .iter()
                 .filter_map(|id| s.develop_of(*id).map(|d| (*id, d)))
-                .filter_map(|(id, _d)| {
-                    // back to the photo's import defaults when a default preset gave it its look
-                    let look = s.catalog.photo(id).and_then(|p| p.import_look.clone());
-                    let fresh = match look {
-                        Some(l) => (*l).clone(),
-                        None => {
-                            // the photo's built-in defaults (raws: capture sharpening and colour noise
-                            // reduction, embedded lens corrections), as at import, with the white balance
-                            // of its current as-shot reference
-                            let info = s.source_info(id);
-                            let defaults = s.catalog.photo(id).map(|p| p.camera_defaults()).unwrap_or_default();
-                            let mut fresh = DevelopSettings {
-                                wb: lightcraft_develop::WhiteBalance {
-                                    mode: WbMode::AsShot,
-                                    temp: info.as_shot_temp,
-                                    tint: info.as_shot_tint,
-                                    ..Default::default()
-                                },
-                                ..defaults
-                            };
-                            lightcraft_pipeline::local::normalize_wb(&mut fresh, &info);
-                            fresh
-                        }
-                    };
-                    // a fresh start renders with the current process (a section or slider reset doesn't change it)
-                    s.develop_op_supplied(id, DevelopSettings { process: ProcessVersion::LATEST, ..fresh }, "Reset", crate::Supplied::ALL)
-                })
+                .filter_map(|(id, _d)| s.develop_op_supplied(id, fresh_settings(s, id), "Reset", crate::Supplied::ALL))
                 .collect();
             // (an import look brings its own white balance, Auto numbers worked out on this photo: they are kept as they are)
             s.commit_keeping_wb("Reset", Op::Batch { ops })?;

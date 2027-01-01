@@ -1589,11 +1589,15 @@ fn dng_embedded_crs_settings_are_read_on_import() {
 fn another_apps_later_edits_in_a_dng_we_made_are_read() {
     let scene = lightcraft_catalog::Source::Demo { scene: 0 };
     let mut made = lightcraft_catalog::Photo::new(lightcraft_catalog::PhotoId(1), scene, "a.nef", "nef", 32, 24, "2027-01-01T00:00:00");
-    std::sync::Arc::make_mut(&mut made.develop).light.exposure = 0.7;
+    let develop = std::sync::Arc::make_mut(&mut made.develop);
+    develop.light.exposure = 0.7;
+    develop.spots.push(lightcraft_develop::Spot { points: vec![lightcraft_geom::Point::new(0.5, 0.5)], ..Default::default() });
     let ours = crate::sidecar::sidecar_packet(&made, &lightcraft_catalog::Catalog::new());
     let neutral = r#"crs:ProcessVersion="6.7" crs:WhiteBalance="As Shot" crs:Temperature="5000" crs:Tint="+6" crs:Exposure2012="0.00"
         crs:Shadows2012="0" crs:Sharpness="25" crs:ColorNoiseReduction="25" crs:LensProfileEnable="1" crs:ToneCurveName2012="Linear"
-        crs:CropTop="0" crs:CropLeft="0" crs:CropBottom="1" crs:CropRight="1" crs:CropAngle="0" crs:HasSettings="True" crs:HasCrop="False""#;
+        crs:CropTop="0" crs:CropLeft="0" crs:CropBottom="1" crs:CropRight="1" crs:CropAngle="0" crs:HDREditMode="0" crs:HasSettings="True"
+        crs:HasCrop="False""#;
+    let hdr = neutral.replace(r#"HDREditMode="0""#, r#"HDREditMode="1""#);
     let toned = neutral.replace(r#"Shadows2012="0""#, r#"Shadows2012="+40""#);
     let cropped = neutral.replace(r#"CropTop="0""#, r#"CropTop="0.25""#).replace(r#"HasCrop="False""#, r#"HasCrop="True""#);
     let saved = |crs: &str| {
@@ -1603,14 +1607,15 @@ fn another_apps_later_edits_in_a_dng_we_made_are_read() {
     let look = crate::sidecar::with_look(ours.clone(), Some(&json!({"name": "Vivid", "amount": 100.0})));
     let develop = |s: &Session| {
         let d = s.catalog.photos().next().unwrap().develop.clone();
-        (d.light.exposure, d.light.shadows, d.crop.geometry != Default::default())
+        (d.light.exposure, d.light.shadows, d.crop.geometry != Default::default(), d.spots.len())
     };
     for (case, dng, want) in [
-        ("ours alone", synthetic_dng(&ours), (0.7, 0.0, false)),
-        ("our profile reference", synthetic_dng(&look), (0.7, 0.0, false)),
-        ("neutral", saved(neutral), (0.7, 0.0, false)),
-        ("toned", saved(&toned), (0.0, 40.0, false)),
-        ("cropped", saved(&cropped), (0.0, 0.0, true)),
+        ("ours alone", synthetic_dng(&ours), (0.7, 0.0, false, 1)),
+        ("our profile reference", synthetic_dng(&look), (0.7, 0.0, false, 1)),
+        ("neutral", saved(neutral), (0.7, 0.0, false, 1)),
+        ("toned", saved(&toned), (0.0, 40.0, false, 0)),
+        ("cropped", saved(&cropped), (0.0, 0.0, true, 0)),
+        ("HDR only", saved(&hdr), (0.0, 0.0, false, 0)),
     ] {
         let src = temp_dir("dng-edited-later");
         let file = src.join("a.dng");
@@ -1629,8 +1634,7 @@ fn another_apps_later_edits_in_a_dng_we_made_are_read() {
         let id = s.catalog.photos().next().unwrap().id;
         let read = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
         assert_eq!(read["failed"], json!([]), "{case}");
-        let (exposure, shadows, crop) = develop(&s);
-        assert_eq!((exposure, shadows, crop), want, "{case}: read from file");
+        assert_eq!(develop(&s), want, "{case}: read from file");
         let _ = std::fs::remove_dir_all(&src);
     }
 }

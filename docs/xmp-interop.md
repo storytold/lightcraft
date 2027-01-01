@@ -79,7 +79,7 @@ remains available in the raw property map, and does not prevent the next valid c
 LightCraft wrote before another app rejected the photo. Develop settings come from
 `lc:settings` when present (exact); otherwise from the `crs:` fields below (approximate). The packet embedded in a DNG is
 the exception: LightCraft writes `lc:settings` there only when it makes the file and never saves into it again, so another
-application's `crs:` edits beside them are later and are read instead. Neutral `crs:` settings, which that application
+application's `crs:` edits beside them are later and are read instead, in place of all of LightCraft's. Neutral `crs:` settings, which that application
 also writes when it saves only a rating, are no edit, and neither are its sharpening, noise reduction and lens profile
 defaults (issue #7702). In a sidecar nothing tells which edit came last, so `lc:settings` is read.
 
