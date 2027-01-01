@@ -42,6 +42,10 @@
   tries to learn it from what little contrast there is. A photo whose camera JPEG doesn't clearly match the raw still
   opens as before, and so do photos that already got their look from the JPEG (issue #7557).
 
+### Every color label has its own name
+- Two color labels can no longer get the same name. A file stores only the label's name, so a photo with one of them
+  could come back from its file with the other color. Edit Label Names now says so and stays open (#7716).
+
 ### Your own fonts in the browser version
 - A site that hosts LightCraft can add fonts for album names, keywords and other interface text, for example Vazirmatn
   for Persian, without rebuilding it: put them in the fonts folder next to the page and list them in
