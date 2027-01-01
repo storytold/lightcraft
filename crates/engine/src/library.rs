@@ -46,7 +46,7 @@ use crate::{EngineError, Interaction, LibrarySource, Result, Selection, Session}
 pub const DEFAULT_NAME: &str = "LightCraft Library";
 
 /// Whether `name` is one of a library folder's own files (`catalog.snap`, `catalog.log`, `catalog.lock`,
-/// `presets.json`, `view.json`, `prefs.json`), in any letter case.
+/// `presets.json`, `view.json`, `prefs.json`, `import-templates.json`), in any letter case.
 pub fn is_own_file(name: &str) -> bool {
     [
         lightcraft_catalog::journal::SNAPSHOT,
@@ -55,6 +55,7 @@ pub fn is_own_file(name: &str) -> bool {
         "presets.json",
         "view.json",
         "prefs.json",
+        crate::import::templates::FILE,
     ]
     .iter()
     .any(|own| name.eq_ignore_ascii_case(own))
@@ -292,7 +293,7 @@ pub struct Library {
     pub on_disk: bool,
     journal: Journal,
     /// presets.json, view.json, prefs.json.
-    files: Box<dyn Store>,
+    pub(crate) files: Box<dyn Store>,
     /// What happened when the catalog was loaded.
     pub report: LoadReport,
     /// Last persistence error (shown by the UI; ops stay pending and are retried).

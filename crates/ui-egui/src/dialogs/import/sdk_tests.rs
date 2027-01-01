@@ -300,6 +300,128 @@ fn import_missing_date_folder_matches_the_preview_and_keeps_the_file_date() {
     assert!(r.h.app.session.catalog.photos().any(|p| p.file_name == "source-0.png" && p.captured.is_some()));
 }
 
+/// A saved template brings every choice but the event back in the next review, also after the library is
+/// reopened.
+#[test]
+fn a_saved_template_fills_the_next_review() {
+    let mut r = Review::new([1600.0, 1500.0]);
+    let library = r.dir.join("Library");
+    r.h.app.session.open_library(&library, false).unwrap();
+    let dest = r.dir.join("Archive");
+    let choice = dest.to_string_lossy().to_string();
+    r.h.app.services.pick_folder = Some(Box::new(move || Some(choice.clone())));
+    r.h.settle(T);
+    click(&mut r.h, "button:importMove");
+    click(&mut r.h, "button:importDest");
+    click(&mut r.h, "combo:importOrganize");
+    click(&mut r.h, "button:importOrganize-custom");
+    edit(&mut r.h, "field:importFolderTemplate", "Events/{event}");
+    edit(&mut r.h, "field:importEvent", "Evening");
+    edit(&mut r.h, "field:importTemplateName", "Events");
+    click(&mut r.h, "button:importTemplateSave");
+    let example = super::example_destination(&r.h.app, draft(&r.h)).unwrap();
+    let chosen = draft(&r.h).clone();
+
+    // the library is closed and opened again, and a new review starts
+    r.h.app.session.close_library().unwrap();
+    r.h.app.session.open_library(&library, false).unwrap();
+    let mut next = ImportDialog::new(chosen.candidates.to_vec());
+    next.load_templates(&mut r.h.app.session).unwrap();
+    assert!(next.move_files && next.event.is_empty() && next.keywords.is_empty());
+    assert_eq!(next.as_template("Events"), chosen.as_template("Events"));
+    r.h.app.ui.dialog = Some(Dialog::Import { opts: Box::new(next) });
+    r.h.settle(T);
+    edit(&mut r.h, "field:importEvent", "Evening");
+    assert_eq!(super::example_destination(&r.h.app, draft(&r.h)).unwrap(), example);
+    click(&mut r.h, "button:dialogOk");
+    assert!(r.h.step_until(T, |h| h.app.import.is_none()));
+    assert_eq!(std::fs::read(&example).unwrap(), r.originals[0], "{example}");
+
+    // None puts a new review's choices back; Delete takes the template away
+    let mut again = ImportDialog::new(chosen.candidates.to_vec());
+    again.load_templates(&mut r.h.app.session).unwrap();
+    r.h.app.ui.dialog = Some(Dialog::Import { opts: Box::new(again) });
+    r.h.settle(T);
+    click(&mut r.h, "combo:importTemplate");
+    ask(&mut r.h, "ui.clickWidget", json!({"id": "button:importTemplate-"}));
+    assert!(!draft(&r.h).copy && draft(&r.h).folder_template.is_empty());
+    click(&mut r.h, "combo:importTemplate");
+    ask(&mut r.h, "ui.clickWidget", json!({"id": "button:importTemplate-Events"}));
+    assert!(draft(&r.h).move_files);
+    click(&mut r.h, "button:importTemplateDelete");
+    assert!(r.h.app.session.import_templates().unwrap().templates.is_empty());
+    r.h.app.session.close_library().unwrap();
+}
+
+/// Picking a template fills every choice it holds, as the library has it at that moment; None clears them; a
+/// template that can't be read leaves the review as it is.
+#[test]
+fn picking_a_template_takes_its_choices_from_the_library() {
+    let mut r = Review::new([1600.0, 1500.0]);
+    let library = r.dir.join("Library");
+    r.h.app.session.open_library(&library, false).unwrap();
+    r.h.settle(T);
+    let candidates = draft(&r.h).candidates.to_vec();
+    let recipe = json!({"light.exposure": 0.5});
+    let events = json!({
+        "name": "Events", "copy": true, "moveFiles": true, "destination": "/archive", "backup": "/backup", "organize": "{date:%Y}/{event}",
+        "missingDate": "unknown", "rename": "{event}-{seq}", "dng": true, "keywords": "Fair, Spring", "recipe": recipe
+    });
+    let run = |r: &mut Review, params: Value| r.h.app.session.execute("library.importTemplates", &params).unwrap();
+    run(&mut r, json!({"save": events}));
+    run(&mut r, json!({"save": {"name": "Cards", "copy": true, "destination": "/old"}}));
+    let mut review = ImportDialog::new(candidates);
+    review.load_templates(&mut r.h.app.session).unwrap();
+    r.h.app.ui.dialog = Some(Dialog::Import { opts: Box::new(review) });
+    r.h.settle(T);
+    let pick = |r: &mut Review, name: &str| {
+        click(&mut r.h, "combo:importTemplate");
+        ask(&mut r.h, "ui.clickWidget", json!({"id": format!("button:importTemplate-{name}")}));
+    };
+
+    pick(&mut r, "Events");
+    let d = draft(&r.h);
+    assert!(d.copy && d.move_files && d.dng);
+    assert_eq!((d.destination.as_str(), d.backup.as_str()), ("/archive", "/backup"));
+    assert_eq!((d.organize.as_str(), d.folder_template.as_str()), ("custom", "{date:%Y}/{event}"));
+    assert_eq!((d.rename.as_str(), d.keywords.as_str()), ("{event}-{seq}", "Fair, Spring"));
+    assert_eq!(d.missing_date, lightcraft_engine::import::MissingDate::Unknown);
+    assert_eq!(json!(d.recipe), recipe);
+
+    // saved again elsewhere while the review is open
+    run(&mut r, json!({"save": {"name": "Cards", "copy": true, "destination": "/new"}}));
+    pick(&mut r, "Cards");
+    assert_eq!((draft(&r.h).destination.as_str(), draft(&r.h).keywords.as_str()), ("/new", ""), "nothing of Events is left");
+    pick(&mut r, "Events");
+    pick(&mut r, "");
+    let d = draft(&r.h);
+    assert!(!d.copy && d.keywords.is_empty() && d.folder_template.is_empty() && d.recipe.is_empty());
+
+    pick(&mut r, "Cards");
+    std::fs::write(library.join(lightcraft_engine::import::templates::FILE), b"{damaged").unwrap();
+    pick(&mut r, "Events");
+    assert_eq!((draft(&r.h).destination.as_str(), draft(&r.h).templates.current.as_str()), ("/new", "Cards"));
+    r.h.app.session.close_library().unwrap();
+}
+
+/// The review of a camera's staged photos has the templates too, but still moves the photos out of staging.
+#[test]
+fn a_camera_review_starts_with_the_current_template() {
+    let mut r = Review::new([1600.0, 1500.0]);
+    r.h.app.session.open_library(r.dir.join("Library"), false).unwrap();
+    let params = json!({"save": {"name": "Events", "destination": "/archive", "organize": "Events/{event}"}});
+    r.h.app.session.execute("library.importTemplates", &params).unwrap();
+    let photo = draft(&r.h).candidates[0].path.clone();
+    r.h.app.ui.dialog = None;
+    r.h.settle(T);
+    super::scan::open_staged(&mut r.h.app, vec![photo], r.dir.to_string_lossy().into(), None).unwrap();
+    assert!(r.h.step_until(T, |h| matches!(h.app.ui.dialog, Some(Dialog::Import { .. }))));
+    let d = draft(&r.h);
+    assert_eq!((d.templates.current.as_str(), d.destination.as_str(), d.folder_template.as_str()), ("Events", "/archive", "Events/{event}"));
+    assert!(d.copy && d.move_files);
+    r.h.app.session.close_library().unwrap();
+}
+
 #[test]
 fn import_event_field_follows_active_templates_and_the_example_matches_the_copy() {
     let mut r = Review::new([1600.0, 1500.0]);

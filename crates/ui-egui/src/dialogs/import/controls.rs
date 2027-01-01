@@ -94,6 +94,18 @@ pub(super) fn text(ui: &mut egui::Ui, id: &str, label: &str, value: &mut String,
 
 /// A value menu preserves stable option IDs, unlike position-indexed picker entries.
 pub(super) fn select(ui: &mut egui::Ui, id: &str, label: &str, value: &str, options: &[(&str, &str)], localize: bool) -> Option<String> {
+    select_face(ui, id, label, value, options, localize).0
+}
+
+/// [`select`], with the response of its face, for a caller that gives it the focus.
+pub(super) fn select_face(
+    ui: &mut egui::Ui,
+    id: &str,
+    label: &str,
+    value: &str,
+    options: &[(&str, &str)],
+    localize: bool,
+) -> (Option<String>, egui::Response) {
     let shown = options.iter().find(|o| o.0 == value).map_or(options[0].1, |o| o.1);
     let translated = |label: &str| if localize { crate::i18n::tr(label).to_owned() } else { label.to_owned() };
     let face = Button::new(crate::i18n::tr(label).to_owned()).painted(translated(shown)).id_salt(id).show(ui);
@@ -108,7 +120,7 @@ pub(super) fn select(ui: &mut egui::Ui, id: &str, label: &str, value: &str, opti
             }
         }
     });
-    picked
+    (picked, face.response)
 }
 
 /// Slider and exact-value keyboard field retain existing IDs and double-click reset, without adding buttons.

@@ -1812,6 +1812,32 @@ pub fn specs() -> Vec<CommandSpec> {
             ok()
         }),
         cmd!(
+            "library.importTemplates",
+            "Import Templates",
+            [],
+            None,
+            "{save?: {name, copy?, moveFiles?, destination?, backup?, organize?, folderTemplate?, missingDate?, rename?, dng?, preset?, metadataPreset?, keywords?, recipe?} (replaces the template of that name and makes it the current one), delete?: name, current?: name (\"\" = none)}, one at a time — the import review's choices saved by name, kept with the library; a review starts with the current template's → {templates, current}",
+            always,
+            |s, p| {
+                let name = |key: &str| -> Result<Option<&str>> {
+                    match p.get(key) {
+                        None => Ok(None),
+                        Some(v) => v.as_str().map(Some).ok_or_else(|| bad("library.importTemplates", format!("{key} must be a template's name"))),
+                    }
+                };
+                let all = match (p.get("save"), name("delete")?, name("current")?) {
+                    (None, None, None) => s.import_templates(),
+                    (Some(t), None, None) => {
+                        s.save_import_template(crate::import::templates::ImportTemplate::parse(t).map_err(|e| bad("library.importTemplates", e))?)
+                    }
+                    (None, Some(n), None) => s.delete_import_template(n),
+                    (None, None, Some(n)) => s.choose_import_template(n),
+                    _ => return Err(bad("library.importTemplates", "give one of save, delete and current")),
+                };
+                Ok(serde_json::to_value(all.map_err(|e| bad("library.importTemplates", e))?).unwrap_or_default())
+            }
+        ),
+        cmd!(
             "library.autoImport",
             "Auto Import Settings",
             [],
