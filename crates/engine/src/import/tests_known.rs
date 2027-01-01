@@ -302,7 +302,8 @@ fn a_raw_replaced_after_its_review_is_not_copied() {
             std::fs::rename(&new, card.dir.join("a.cr2")).unwrap();
         };
         write(reviewed, 60);
-        let opts = ImportOptions { mode: ImportMode::Copy, destination: Some(dest.to_string_lossy().to_string()), ..Default::default() };
+        let destination = Some(dest.to_string_lossy().to_string());
+        let opts = ImportOptions { mode: ImportMode::Copy, destination, reviewed: true, ..Default::default() };
         let files = |found: Vec<ImportCandidate>| -> Vec<String> { found.into_iter().filter(|c| c.duplicate.is_none()).map(|c| c.path).collect() };
         let paths = files(scan(&mut card.s, &[card.dir.to_string_lossy().to_string()]));
         assert_eq!((paths.len(), card.read()), (2, Vec::new()), "{tag}");
@@ -338,20 +339,29 @@ fn a_raw_replaced_after_its_review_is_not_copied() {
 }
 
 /// Given a raw that was reviewed by its headers and not imported, when it is written again and then browsed in Local, or
-/// imported without that review (dropped on the window, or handed out by an Auto Import that adds in place), then it
-/// is read again and taken as it is now.
+/// imported without confirming that review (by `library.import` on its folder, by a job with the default options as for
+/// files dropped on the window, or as an Auto Import that adds in place hands it out), then it is read again and taken
+/// as it is now. An import that does confirm the review refuses it.
 #[test]
 fn a_raw_changed_after_a_review_left_aside_is_read_again() {
     let now = "2026-01-01T10:00:09\nother";
-    for how in ["local", "dropped", "auto-add"] {
+    for how in ["local", "command", "dropped", "auto-add", "confirmed"] {
         let local = how == "local";
         let mut card = Card::new(&format!("left-{how}"), &[("a.cr2", "2026-01-01T10:00:00\nfirst")]);
         let path = card.dir.join("a.cr2");
         card.review();
         assert_eq!(card.read(), Vec::<String>::new());
         std::fs::write(&path, now).unwrap();
-        if how == "auto-add" {
-            let params = serde_json::json!({"paths": [path.to_string_lossy()], "mode": "add", "onDeleted": "skip", "unreviewed": true});
+        if how == "command" || how == "confirmed" {
+            let params = serde_json::json!({"paths": [card.dir.to_string_lossy()], "reviewed": how == "confirmed"});
+            let report = card.s.execute("library.import", &params).unwrap();
+            let count = |key: &str| report[key].as_array().map_or(0, Vec::len);
+            let refused = usize::from(how == "confirmed");
+            assert_eq!((count("imported"), count("failed"), count("changedSinceReview")), (1 - refused, refused, refused), "{report}");
+            let hashes: Vec<_> = card.s.catalog.photos().map(|p| p.content_hash.clone()).collect();
+            assert_eq!(hashes, if how == "confirmed" { Vec::new() } else { vec![Some(hash_of(now))] });
+        } else if how == "auto-add" {
+            let params = serde_json::json!({"paths": [path.to_string_lossy()], "mode": "add", "onDeleted": "skip"});
             let req = crate::cmd::library::import_params(&card.s, &params).unwrap();
             let mut job = ImportJob::new(&mut card.s, req.opts).unwrap();
             let out = job.prepare_files(vec![path.to_string_lossy().to_string()], &std::sync::atomic::AtomicBool::new(false));
@@ -362,7 +372,7 @@ fn a_raw_changed_after_a_review_left_aside_is_read_again() {
             let hashes: Vec<_> = card.s.catalog.photos().map(|p| p.content_hash.clone()).collect();
             assert_eq!(hashes, [Some(hash_of(now))]);
         } else {
-            let mut job = ImportJob::new(&mut card.s, ImportOptions { mode: ImportMode::Add, ..Default::default() }).unwrap().without_review();
+            let mut job = ImportJob::new(&mut card.s, ImportOptions { mode: ImportMode::Add, ..Default::default() }).unwrap();
             let out = job.prepare_files(vec![path.to_string_lossy().to_string()], &std::sync::atomic::AtomicBool::new(false));
             assert!(matches!(out.items.as_slice(), [PreparedItem::Ready(_)]), "{out:?}");
         }

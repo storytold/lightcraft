@@ -260,7 +260,10 @@ fn recipe_review_change_reset_and_confirm_preserve_the_exact_queued_recipe() {
     assert_eq!(r.document(), before);
     assert_eq!(r.presets(), presets);
     assert_eq!(r.app.session.journal, journal, "draft edits never execute develop or import commands");
-    assert_eq!(r.confirm_payload(), json!({"mode":"add","keywords":[],"onDeleted":"restore","recipe":[{"id":"light.contrast","value":17.0}]}));
+    assert_eq!(
+        r.confirm_payload(),
+        json!({"mode":"add","keywords":[],"reviewed":true,"onDeleted":"restore","recipe":[{"id":"light.contrast","value":17.0}]})
+    );
     assert_eq!(r.document(), before);
     assert_eq!(r.presets(), presets);
     assert_eq!(r.app.session.journal, journal);
@@ -275,7 +278,7 @@ fn recipe_review_return_to_default_omits_recipe_from_confirmed_import_payload() 
     assert_eq!(r.draft().recipe.get("light.exposure"), Some(&0.75));
     r.edit("sliderValue:light.exposure", "0");
     assert!(r.draft().recipe.is_empty(), "default removes the entry, it must not become an explicit zero edit");
-    assert_eq!(r.confirm_payload(), json!({"mode":"add","keywords":[],"onDeleted":"restore"}));
+    assert_eq!(r.confirm_payload(), json!({"mode":"add","keywords":[],"reviewed":true,"onDeleted":"restore"}));
     assert_eq!(r.document(), before);
     assert!(r.app.session.journal.is_empty());
 }

@@ -265,6 +265,24 @@ fn a_dropped_file_changed_since_a_review_that_was_left_is_imported() {
     assert!(h.step_until(SETTLE, |h| photos(h) == 1 && h.app.import.is_none()), "the file arrives");
 }
 
+/// Confirming the review is the one import that holds a raw to what the review showed.
+#[test]
+fn confirming_a_review_does_not_import_a_file_changed_since_it() {
+    let dir = Scratch::new("confirmed-review");
+    let mut h = app(&dir);
+    drop_files(&mut h, &[dir.path("trip")], false);
+    assert!(h.step_until(SETTLE, |h| matches!(h.app.ui.dialog, Some(Dialog::Import { .. }))), "the review opens");
+    // what a review that read the headers only would have kept, of the file as it was before it changed
+    let shown = h.app.session.import_probes.get_mut(&dir.path("trip/a.png")).expect("the review kept its probe");
+    (shown.sparse_header, shown.content_hash, shown.file_modified_stamp) = (true, None, Some(Duration::from_secs(1)));
+    let reply = h.request("ui.dialog.confirm", json!({}), T);
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert!(h.step_until(SETTLE, |h| h.app.import.is_none()), "the import ends");
+    assert_eq!(photos(&h), 1, "only the unchanged file arrives");
+    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    assert!(toast.contains("changed since the review"), "{toast}");
+}
+
 #[test]
 fn a_drop_while_a_dialog_is_open_leaves_the_dialog_and_imports_nothing() {
     let dir = Scratch::new("dialog");

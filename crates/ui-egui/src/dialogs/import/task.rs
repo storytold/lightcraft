@@ -49,8 +49,6 @@ pub struct ImportTask {
     pub(super) params: Value,
     /// What the review that started this import listed, for its job.
     listed: Option<lightcraft_engine::import::ListedFolders>,
-    /// Started on files no review listed ([`start_paths`]).
-    unreviewed: bool,
     pub imported: usize,
     /// Brought back from Recently Deleted (`onDeleted: restore`).
     pub restored: usize,
@@ -398,7 +396,8 @@ pub fn start(app: &mut LightcraftApp, d: &ImportDialog) -> Result<Value, String>
         (true, false) => "copy",
         (true, true) => "move",
     };
-    let mut params = json!({"mode": mode, "keywords": d.keywords()});
+    // (`reviewed`: a raw that changed since the dialog listed it is not imported)
+    let mut params = json!({"mode": mode, "keywords": d.keywords(), "reviewed": true});
     if !d.recipe.is_empty() {
         params["recipe"] = recipe_items(&d.recipe);
     }
@@ -471,8 +470,7 @@ pub fn start_paths(app: &mut LightcraftApp, paths: Vec<String>) -> Result<Value,
     }
     let undo0 = app.session.undo.len();
     let total = paths.len();
-    let mut task = ImportTask::new(paths, json!({"mode": "add"}), undo0, false);
-    task.unreviewed = true;
+    let task = ImportTask::new(paths, json!({"mode": "add"}), undo0, false);
     app.import = Some(task);
     Ok(json!({"importing": total}))
 }
@@ -497,7 +495,6 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
         let started = lightcraft_engine::cmd::library::import_params(&app.session, &p)
             .and_then(|req| Ok((lightcraft_engine::import::ImportJob::new(&mut app.session, req.opts)?, req.album, req.album_name)))
             .map(|(job, album, name)| {
-                let job = if task.unreviewed { job.without_review() } else { job };
                 (
                     match task.listed.take() {
                         Some(l) => job.with_listed(l),
@@ -1441,7 +1438,8 @@ mod kept_profile_tests {
         };
         app.session.import_probes.insert(changed.clone(), shown);
         let album = app.session.execute("album.create", &json!({"name": "Destination"})).unwrap()["id"].as_u64().unwrap();
-        let job = lightcraft_engine::import::ImportJob::new(&mut app.session, Default::default()).unwrap();
+        let opts = lightcraft_engine::import::ImportOptions { reviewed: true, ..Default::default() };
+        let job = lightcraft_engine::import::ImportJob::new(&mut app.session, opts).unwrap();
         let mut run = ImportRun::start(job, vec![changed, other], Some(album), None, &egui::Context::default()).unwrap();
         let mut batches = Vec::new();
         while let Some(ready) = run.next_batches() {
