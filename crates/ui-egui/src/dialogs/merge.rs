@@ -260,13 +260,13 @@ pub(crate) fn library_switched(app: &mut LightcraftApp) {
     }
 }
 
-/// The selected photos, one per file, and the selection as it is ([`MergeState::named`]). Fewer than two files are
-/// refused, and the refusal is toasted where it is made: the menu items stay enabled for a photo and its virtual copy
-/// (two photos selected), and no menu, shortcut or context menu shows the error of a merge command by itself.
+/// The selected photos, one per shot, and the selection as it is ([`MergeState::named`]). Fewer than two shots are
+/// refused, and the refusal is toasted where it is made: the menu items stay enabled for a photo and its virtual copy or
+/// a raw and its JPEG (two photos selected), and no menu, shortcut or context menu shows the error of a merge command by itself.
 fn selected_files(app: &mut LightcraftApp) -> Result<(Vec<PhotoId>, Vec<PhotoId>), String> {
-    // a photo and its virtual copy are one file: counted, shown and merged as one photo
+    // a photo and its virtual copy are one file, a raw and its JPEG one shot: counted, shown and merged as one photo
     let selected = app.session.selected();
-    let ids = app.session.catalog.one_per_file(&selected);
+    let ids = app.session.catalog.one_per_shot(&selected);
     if ids.len() < 2 {
         let e = "select at least 2 photos to merge";
         app.toast_error_now(e);

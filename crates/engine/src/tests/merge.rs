@@ -566,6 +566,33 @@ fn a_virtual_copy_is_merged_as_its_photo() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A raw and the JPEG (here a PNG) beside it are one shot: the raw is merged, and the two alone are too few.
+#[test]
+fn a_raw_and_its_jpeg_are_merged_as_the_raw() {
+    let dir = temp_dir("raw-jpeg");
+    let raws = lightcraft_merge::synth::bracket_dngs(96, 64, &[-1.0, 1.0]).unwrap();
+    let views = lightcraft_merge::synth::pano_views(48, 32, 100.0, &[-20.0, 20.0]).unwrap();
+    let mut paths = Vec::new();
+    for (i, (raw, view)) in raws.into_iter().zip(views).enumerate() {
+        let img = view.to_srgb8();
+        let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+        for (ext, bytes) in [("dng", raw), ("png", png)] {
+            let p = dir.join(format!("IMG_{i}.{ext}"));
+            std::fs::write(&p, bytes).unwrap();
+            paths.push(p.to_string_lossy().to_string());
+        }
+    }
+    let mut s = Session::new().with_fs();
+    let ids = import(&mut s, paths);
+    let (kind, finish) = crate::merge::parse("merge.hdr", &json!({})).unwrap();
+    let given: Vec<_> = ids.iter().map(|id| lightcraft_catalog::PhotoId(*id)).collect();
+    let job = s.plan_merge(kind, finish, &given, true).unwrap();
+    assert_eq!(job.sources.iter().map(|(id, _)| id.0).collect::<Vec<_>>(), [ids[0], ids[2]]);
+    let e = s.execute("merge.panorama", &json!({"ids": ids[..2], "preview": true})).unwrap_err();
+    assert!(e.to_string().contains("at least 2"), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A cancelled merge stops reading photos: a preview dropped by a slider drag must not decode every photo first.
 #[test]
 fn a_cancelled_merge_reads_no_photos() {

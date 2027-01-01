@@ -10,7 +10,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::query::cmp_name;
-use crate::{Catalog, CatalogError, Op, PhotoId, Result, Source, Stack, StackId};
+use crate::{Catalog, CatalogError, MediaKind, Op, PhotoId, Result, Source, Stack, StackId};
 
 impl Catalog {
     pub fn stack(&self, id: StackId) -> Option<&Stack> {
@@ -275,6 +275,15 @@ impl Catalog {
         ids.iter().copied().filter(|id| kept(id) && seen.insert(*id)).collect()
     }
 
+    /// `ids` with one photo per shot, in order: [`Catalog::one_per_file`], and of a raw and the JPEG (or other image)
+    /// beside it, the raw. An image whose raw isn't among `ids` is a shot of its own.
+    pub fn one_per_shot(&self, ids: &[PhotoId]) -> Vec<PhotoId> {
+        let mut frames = self.one_per_file(ids);
+        let raws = self.raw_shots(&frames);
+        frames.retain(|id| !self.is_beside_raw(*id, &raws));
+        frames
+    }
+
     /// The photos of `asked` that a merge of `frames` (one photo per file, as [`Catalog::bracket_sets`] gives them) was
     /// asked for in another form: those not in `frames` that are of the same file as one of them, such as a virtual
     /// copy asked for where its photo is the frame. `frames` is left out of the result; `asked` keeps its order.
@@ -288,7 +297,7 @@ impl Catalog {
     /// results), then the unstacked ones in capture order, a set running while each starts within about a second of the
     /// previous one's end (its shutter time; capture times are whole seconds). A run is a set when its exposures span at
     /// least ½ EV: a burst at one exposure is no bracket. Photos without a capture time or shutter speed are left out.
-    /// A virtual copy is no frame of its own ([`Catalog::one_per_file`]).
+    /// A virtual copy is no frame of its own, and neither is the JPEG beside a raw ([`Catalog::one_per_shot`]).
     pub fn bracket_sets(&self, ids: &[PhotoId]) -> Vec<Vec<PhotoId>> {
         let merged = |p: &crate::Photo| crate::query::merged_kind(&p.file_name).is_some();
         let mut sets: Vec<Vec<PhotoId>> = Vec::new();
@@ -299,11 +308,11 @@ impl Catalog {
             match self.stack_of(*id) {
                 Some(s) if stacks.insert(s.id) => {
                     let frames: Vec<PhotoId> = s.photos.iter().copied().filter(|p| self.photos.get(p).is_some_and(|p| !merged(p))).collect();
-                    let set = self.one_per_file(&frames);
+                    let set = self.one_per_shot(&frames);
                     if set.len() >= 2 {
                         sets.push(set);
                     } else if frames.len() >= 2 {
-                        // a photo stacked only with its virtual copies is as good as unstacked: those asked for count
+                        // a photo stacked only with its virtual copies or its JPEG is as good as unstacked: those asked for count
                         loose.extend(frames.iter().filter(|p| asked.contains(p)));
                     }
                 }
@@ -328,6 +337,9 @@ impl Catalog {
         // a copy of a photo in a stacked bracket is no frame of another one
         let stacked = self.files_of(&sets);
         timed.retain(|x| !self.is_copy(x.2) || self.file_of(x.2).is_none_or(|path| !stacked.contains(path)));
+        // nor is the JPEG beside a raw that is a frame already or may become one
+        let raws = self.raw_shots(sets.iter().flatten().chain(timed.iter().map(|x| &x.2)));
+        timed.retain(|x| !self.is_beside_raw(x.2, &raws));
         sets.extend(self.loose_sets(timed));
         sets
     }
@@ -456,6 +468,18 @@ impl Catalog {
         self.photos.get(&id).is_some_and(|p| p.copy_of.is_some())
     }
 
+    /// The shots ([`shot_of`]) the raws among `ids` are of. A raw in Recently Deleted leaves its shot to the image beside it.
+    fn raw_shots<'a>(&self, ids: impl IntoIterator<Item = &'a PhotoId>) -> HashSet<(String, String)> {
+        let raw = |id: &&PhotoId| self.photos.get(id).is_some_and(|p| p.kind == MediaKind::Raw && !p.deleted);
+        ids.into_iter().filter(raw).filter_map(|id| shot_of(self.file_of(*id)?)).collect()
+    }
+
+    /// Whether photo `id` is an image of one of the shots `raws`.
+    fn is_beside_raw(&self, id: PhotoId, raws: &HashSet<(String, String)>) -> bool {
+        self.photos.get(&id).is_some_and(|p| p.kind == MediaKind::Image)
+            && self.file_of(id).and_then(shot_of).is_some_and(|shot| raws.contains(&shot))
+    }
+
     /// The files the photos of `sets` are of.
     fn files_of(&self, sets: &[Vec<PhotoId>]) -> HashSet<&str> {
         sets.iter().flatten().filter_map(|id| self.file_of(*id)).collect()
@@ -468,6 +492,14 @@ impl Catalog {
             _ => None,
         }
     }
+}
+
+/// What a raw and the JPEG beside it have in common: their folder (on Windows a path may have either slash) and their
+/// file name without its extension, in lower case.
+fn shot_of(path: &str) -> Option<(String, String)> {
+    let (folder, name) = path.split_at(path.rfind(['/', '\\']).map_or(0, |i| i + 1));
+    let (stem, _) = name.rsplit_once('.')?;
+    Some((folder.replace('\\', "/"), stem.to_lowercase()))
 }
 
 /// A photo in a capture run: capture second, file name, id, shutter seconds, EV.
@@ -804,7 +836,8 @@ mod tests {
         assert_eq!(c.bracket_sets(&[ids[0]]), vec![ids]);
     }
 
-    /// A photo of `file` taken at `time`, at a sensitivity of `iso` and otherwise always the same exposure.
+    /// A photo of `file` (a raw when it is a NEF) taken at `time`, at a sensitivity of `iso` and otherwise always the same
+    /// exposure.
     fn frame(c: &mut Catalog, file: &str, time: &str, iso: u32, copy_of: Option<PhotoId>) -> PhotoId {
         let id = c.alloc_photo_id();
         let mut p = Photo::new(id, Source::File { path: format!("/p/{file}") }, file, "ARW", 60, 40, "2026-01-01T00:00:00");
@@ -813,6 +846,9 @@ mod tests {
         p.meta.iso = Some(iso);
         p.meta.aperture = Some(5.6);
         p.copy_of = copy_of;
+        if file.ends_with(".NEF") {
+            p.kind = MediaKind::Raw;
+        }
         c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
         id
     }
@@ -876,6 +912,28 @@ mod tests {
         let [first, middle, last] = [250, 160, 250].map(|iso| frame(&mut c, "B", "10:00:00", iso, Some(b)));
         let a = [200, 250, 200].map(|iso| frame(&mut c, "A", "10:00:00", iso, Some(a)));
         assert_eq!(c.bracket_sets(&[a[0], a[1], a[2], first, middle, last]), vec![vec![a[1], middle]]);
+    }
+
+    /// A raw and the JPEG beside it are one frame, the raw, whether they are unstacked, stacked with each other or only the
+    /// raws are in a stack. JPEGs alone are frames.
+    #[test]
+    fn the_jpeg_beside_a_raw_is_no_bracket_frame() {
+        let mut c = Catalog::new();
+        let isos = [640, 200, 2000];
+        let raws: Vec<_> = (0..3).map(|i| frame(&mut c, &format!("DSC_{i}.NEF"), "10:00:00", isos[i], None)).collect();
+        let jpegs: Vec<_> = (0..3).map(|i| frame(&mut c, &format!("dsc_{i}.jpg"), "10:00:00", isos[i], None)).collect();
+        let all = [jpegs.clone(), raws.clone()].concat();
+        assert_eq!(c.bracket_sets(&all), vec![raws.clone()]);
+        assert_eq!(c.bracket_sets(&jpegs), vec![jpegs.clone()]);
+        assert_eq!(c.one_per_shot(&[raws[0], jpegs[0], jpegs[1]]), vec![raws[0], jpegs[1]], "the second raw isn't there");
+        let pair = c.alloc_stack_id();
+        c.apply(Op::AddStack { stack: Stack { id: pair, photos: vec![jpegs[0], raws[0]], collapsed: false } }).unwrap();
+        assert_eq!(c.bracket_sets(&[raws[0], jpegs[0]]), Vec::<Vec<PhotoId>>::new());
+        assert_eq!(c.bracket_sets(&all), vec![raws.clone()]);
+        c.apply(Op::RemoveStack { id: pair }).unwrap();
+        let id = c.alloc_stack_id();
+        c.apply(Op::AddStack { stack: Stack { id, photos: raws.clone(), collapsed: false } }).unwrap();
+        assert_eq!(c.bracket_sets(&all), vec![raws]);
     }
 
     #[test]
