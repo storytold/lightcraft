@@ -522,8 +522,8 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "not a model id"));
     }
     let home = dir.join(id);
-    // only a folder that is a model (it has a manifest) is ever deleted
-    if !home.join("face-model.json").is_file() {
+    // only a folder that is a model (it has a manifest) is ever deleted, and what is left of one
+    if !home.join("face-model.json").is_file() && !super::model_removal_pending(&home) {
         return Err(bad(C, "that model is not installed"));
     }
     // the settings go first: when they can't be written, the model is still there and in use, and this can be tried again

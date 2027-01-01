@@ -250,21 +250,39 @@ fn a_model_removal_that_fails_can_be_tried_again() {
     let models = x.dir.join("denoise-models");
     let home = models.join("stand-in");
     let remove = |s: &mut Session| s.execute("denoise.models.remove", &json!({"id": "stand-in"}));
+    // (asked of the session itself: listing the models chooses the one in use anew)
+    let active = |s: &Session| s.denoise.active.as_ref().map(|a| a.id.clone());
+    x.s.execute("denoise.models.list", &json!({})).unwrap();
+    assert_eq!(active(&x.s).as_deref(), Some("stand-in"));
     // the settings can't be written: the model is still there, and still the one in use
     let Some(held) = Held::new(&models.join("settings.json")) else { return };
     assert!(remove(&mut x.s).is_err());
+    assert_eq!(active(&x.s).as_deref(), Some("stand-in"));
     drop(held);
     assert!(home.join("model.onnx").exists() && home.join("denoise-model.json").exists());
     assert_eq!(x.s.execute("denoise.models.list", &json!({})).unwrap()["model"], "stand-in");
     // its weights can't go: it is still installed, and no longer in use
     let held = Held::new(&home.join("model.onnx"));
     assert!(remove(&mut x.s).is_err());
+    assert_eq!(active(&x.s).as_deref(), Some("builtin"));
     drop(held);
     assert!(home.join("model.onnx").exists() && home.join("denoise-model.json").exists());
     assert_eq!(x.s.execute("denoise.models.list", &json!({})).unwrap()["model"], Value::Null);
-    assert_eq!(x.s.denoise.active.as_ref().map(|a| a.id.as_str()), Some("builtin"));
+    // the record beside its weights can't go: the weights stay too, so the model is still listed
+    let held = Held::new(&home.join("installed.json"));
+    assert!(remove(&mut x.s).is_err());
+    drop(held);
+    assert!(home.join("model.onnx").exists() && home.join("denoise-model.json").exists());
     remove(&mut x.s).unwrap();
     assert!(!home.exists());
+    // what a removal that stopped halfway left of the model goes with the next try
+    let left = models.join(".removing-stand-in");
+    assert!(!left.exists());
+    std::fs::create_dir(&left).unwrap();
+    std::fs::write(left.join("installed.json"), b"{}").unwrap();
+    remove(&mut x.s).unwrap();
+    assert!(!left.exists());
+    assert!(remove(&mut x.s).is_err(), "nothing is left to remove");
     drop(x.s);
     let _ = std::fs::remove_dir_all(x.dir);
 }

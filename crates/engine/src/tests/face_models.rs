@@ -441,6 +441,11 @@ fn a_model_removal_that_fails_can_be_tried_again() {
     drop(held);
     assert!(home.join("model.onnx").exists() && home.join("face-model.json").exists());
     assert_eq!(s.execute("faces.models.list", &json!({})).unwrap()["embedder"], Value::Null);
+    // the record beside its weights can't go: the weights stay too, so the model is still listed
+    let held = Held::new(&home.join("installed.json"));
+    assert!(remove(&mut s).is_err());
+    drop(held);
+    assert!(home.join("model.onnx").exists() && home.join("face-model.json").exists());
     remove(&mut s).unwrap();
     assert!(!home.exists());
     let _ = std::fs::remove_dir_all(&d);
