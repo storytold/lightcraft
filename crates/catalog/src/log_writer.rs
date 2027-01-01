@@ -80,6 +80,23 @@ fn not_written(why: &str) -> io::Error {
     io::Error::other(format!("the catalog log could not be written: {why}"))
 }
 
+/// An append [`LogWriter::append`] refused: none of its bytes were taken.
+#[derive(Debug)]
+struct Refused(io::Error);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// Whether an append's error is that refusal.
+pub(crate) fn refused(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|inner| inner.is::<Refused>())
+}
+
 fn receive<T>(rx: Receiver<io::Result<T>>) -> io::Result<T> {
     rx.recv_timeout(WAIT).map_err(|e| match e {
         RecvTimeoutError::Timeout => io::Error::new(io::ErrorKind::TimedOut, "the drive took over a minute to write the catalog log"),
@@ -114,11 +131,12 @@ impl LogWriter {
     }
 
     /// Hand `data` over (never waits for the drive). Refused while bytes handed over before can't
-    /// be written: the caller keeps `data` and appends it again later.
+    /// be written: the caller keeps `data` and appends it again later. Nothing of it was taken
+    /// ([`refused`]), so there is nothing to cut back.
     pub(crate) fn append(&self, data: &[u8]) -> io::Result<()> {
         let sh = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(why) = sh.failed.as_deref().filter(|_| !sh.foreign) {
-            return Err(not_written(why));
+            return Err(io::Error::other(Refused(not_written(why))));
         }
         drop(sh);
         self.send(Msg::Append(data.to_vec()))

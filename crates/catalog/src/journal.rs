@@ -19,7 +19,9 @@
 //!   error (or, if that fails too, before the next append), so the retry — the same ops with the
 //!   same `seq`s — starts on a clean line. Logs written by builds without that cut-back hold the
 //!   fragment glued to the first retried record on one line; the loader recognises the whole,
-//!   CRC-valid record at the end of such a line and skips only the fragment;
+//!   CRC-valid record at the end of such a line and skips only the fragment. (An append the log's
+//!   thread refuses after an earlier failure took none of its bytes: nothing is cut, and the
+//!   caller doesn't wait for the drive.)
 //! - records already covered by the snapshot (crash between writing the snapshot and resetting
 //!   the log) are skipped;
 //! - a bad record **followed by good ones** is real damage: replay stops there, the log is kept
@@ -1895,8 +1897,11 @@ impl Journal {
             self.snapshot_due = true;
             // Part of the batch may be in the file. Cut it back to the last whole record, so the
             // retry (same seqs) starts on a clean line instead of after a fragment that would
-            // read back as damage.
-            if let Err(t) = self.cut_log_back() {
+            // read back as damage. An append refused whole left nothing to cut, and the log's thread,
+            // which a stalled drive may be holding, is not asked.
+            if crate::store::may_have_written(&e)
+                && let Err(t) = self.cut_log_back()
+            {
                 log::error!("catalog: can't cut the log back after a failed append: {t}");
                 self.tail_dirty = true;
                 if let Some(reset) = self.reset.as_mut() {

@@ -234,6 +234,97 @@ fn asking_whether_the_catalog_saves_makes_no_first_append() {
     }
 }
 
+/// A store whose news of a failed write reaches no one before the next append: as when the log's thread publishes it
+/// just after [`Session::check_catalog_saves`] looked.
+struct LateNews(lightcraft_catalog::FsStore);
+
+impl Store for LateNews {
+    fn read(&mut self, name: &str) -> std::io::Result<Option<Vec<u8>>> {
+        self.0.read(name)
+    }
+    fn write_atomic(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+        self.0.write_atomic(name, data)
+    }
+    fn append(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+        self.0.append(name, data)
+    }
+    fn truncate(&mut self, name: &str, len: u64) -> std::io::Result<()> {
+        self.0.truncate(name, len)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+    fn describe(&self) -> String {
+        self.0.describe()
+    }
+}
+
+/// An append that the log's thread refuses, because a write failed just after the question whether the catalog can be
+/// saved looked, is not followed by a cut of the log: nothing was taken, and the thread, held by the drive, would keep
+/// the caller waiting. The change stays queued and is saved later (review of #6905).
+#[test]
+fn an_append_refused_by_the_log_thread_waits_for_nothing() {
+    use lightcraft_catalog::{Album, AlbumId, Op, fault};
+    use std::sync::atomic::AtomicUsize;
+    use std::time::{Duration, Instant};
+
+    let limit = Duration::from_secs(20);
+    let dir = super::TestDir::new("refused-append");
+    let mut s = Session::new();
+    let catalog = Box::new(LateNews(lightcraft_catalog::FsStore::open(&*dir).unwrap()));
+    s.open_library_in(LibraryStores { dir: "late".into(), catalog, files: Box::new(MemStore::new()), on_disk: false }, false).unwrap();
+    let add = |s: &mut Session, id: u64| s.commit("New Album", Op::AddAlbum { album: Album::new(AlbumId(id), format!("Album {id}")) }).unwrap();
+    // (the first append starts the log's thread)
+    add(&mut s, 1);
+    s.persist().unwrap();
+    s.flush_log().unwrap();
+    // the next write fails, and its retry is held by the drive
+    let (held, tries) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicUsize::new(0)));
+    let (h, t) = (held.clone(), tries.clone());
+    fault::install(
+        &dir,
+        Arc::new(move |_| {
+            if t.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(std::io::Error::other("the drive is gone (test)"));
+            }
+            let t0 = Instant::now();
+            while h.load(Ordering::SeqCst) && t0.elapsed() < limit {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(())
+        }),
+    );
+    add(&mut s, 2);
+    s.persist().unwrap();
+    let t0 = Instant::now();
+    while tries.load(Ordering::SeqCst) < 2 {
+        assert!(t0.elapsed() < limit, "the failed write is retried");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    add(&mut s, 3);
+    let t0 = Instant::now();
+    let Err(EngineError::NotSaved(why)) = s.check_catalog_saves() else { panic!("the append is refused") };
+    assert!(why.contains("the drive is gone"), "{why}");
+    // (the next save is refused the same way)
+    assert!(matches!(s.persist(), Err(EngineError::NotSaved(_))));
+    assert!(t0.elapsed() < limit / 2, "the drive was waited for: {:?}", t0.elapsed());
+    assert!(!s.pending_log.is_empty(), "the change still waits");
+    held.store(false, Ordering::SeqCst);
+    let t0 = Instant::now();
+    while s.persist().is_err() {
+        assert!(t0.elapsed() < limit, "saved once the drive answers");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    s.flush_log().unwrap();
+    fault::remove(&dir);
+    drop(s);
+    let mut again = Session::new();
+    again.open_library(&*dir, false).unwrap();
+    let mut albums: Vec<u64> = again.catalog.albums().map(|a| a.id.0).collect();
+    albums.sort_unstable();
+    assert_eq!(albums, [1, 2, 3]);
+}
+
 /// A boundary that is only held in memory is not reported as saved by a second export of the same look.
 #[test]
 fn a_re_export_does_not_report_an_unsaved_history_boundary_as_saved() {

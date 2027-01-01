@@ -67,7 +67,8 @@ pub struct ImportTask {
     /// The first reason of a refused batch that had no photo to add or restore (it only confirmed duplicates, say), so
     /// that nothing counts it.
     refusal_alone: Option<String>,
-    /// The first error after a batch was already in the library (its changes not on disk yet, say).
+    /// The first error after the library had taken a batch (its changes not on disk yet, say). The batch need not have
+    /// added a photo: it may only have confirmed duplicates.
     after_adding: Option<String>,
     /// Automatic copies the destination could not take (files still unfinished after their commit).
     /// A non-photo in the watched folder fails its probe but is skipped on purpose, so it is not counted.
@@ -1147,7 +1148,7 @@ fn import_notes(task: &ImportTask) -> String {
         if task.browse {
             crate::i18n::tr_format!("What was read from the folder could not be saved: {why}", why = why)
         } else {
-            crate::i18n::tr_format!("The photos were added, but a step after that failed: {why}", why = why)
+            crate::i18n::tr_format!("A library change made during the import could not be saved: {why}", why = why)
         }
     });
     let warnings = (!task.warnings.is_empty()).then(|| xmp_warnings_text(&task.warnings));
@@ -1563,7 +1564,9 @@ mod kept_profile_tests {
         saved.existing = vec![1];
         finish(&mut app, &ctx, saved);
         let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
-        assert!(toast.contains("a step after that failed: no space"), "{toast}");
+        // (nothing was added, and the note doesn't say otherwise)
+        assert!(toast.contains("Imported 0 photos") && toast.contains("could not be saved: no space"), "{toast}");
+        assert!(!toast.contains("were added"), "{toast}");
     }
 
     /// Browsing a folder whose sidecars name a profile made for another camera says how many photos kept their own,

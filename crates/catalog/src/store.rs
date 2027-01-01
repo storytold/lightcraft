@@ -180,7 +180,8 @@ pub trait Store: Send {
     /// thread right after ([`FsStore`]: a write that fails is returned by a later append, and a
     /// read through the store sees every byte handed over). On an error, part of `data` may have
     /// been written (a full disk, a dropped network share): the journal cuts the file back to its
-    /// previous length with [`Store::truncate`] before appending again.
+    /// previous length with [`Store::truncate`] before appending again. (Not when [`FsStore`]'s
+    /// log thread refuses the append: it took none of `data`.)
     fn append(&mut self, name: &str, data: &[u8]) -> io::Result<()>;
     /// Cut a file to `len` bytes (drop a torn tail before appending again). A missing file is
     /// left missing.
@@ -268,6 +269,18 @@ pub trait Store: Send {
     fn has_folder(&mut self, name: &str) -> io::Result<bool> {
         let _ = name;
         Ok(false)
+    }
+}
+
+/// Whether a failed [`Store::append`] may have left part of its data behind: all but the log thread's refusal, which
+/// takes none of it.
+pub(crate) fn may_have_written(e: &io::Error) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    return !crate::log_writer::refused(e);
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = e;
+        true
     }
 }
 
