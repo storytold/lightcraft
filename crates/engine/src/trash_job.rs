@@ -19,6 +19,7 @@
 //! session. An abandoned job tries to restore its files, but its retry queue is in memory.
 //! The synchronous commands run these steps on the session's thread.
 
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::ffi::OsString;
@@ -91,18 +92,21 @@ struct Kept {
 }
 
 impl Kept {
-    fn add_under(&mut self, key: &str, path: &Path) {
-        if let Some(name) = path.file_name() {
-            self.names.insert((key.to_string(), name.to_string_lossy().to_lowercase()));
-        }
-        if let Some(stem) = path.file_stem() {
-            self.stems.insert((key.to_string(), stem.to_string_lossy().to_lowercase()));
+    /// Sidecar lookup uses the recorded name. The spelling the OS opens can also own a sidecar.
+    fn add_under(&mut self, key: &str, recorded: &Path, owner: &Path) {
+        for path in std::iter::once(recorded).chain((recorded != owner).then_some(owner)) {
+            if let Some(name) = path.file_name() {
+                self.names.insert((key.to_string(), name.to_string_lossy().to_lowercase()));
+            }
+            if let Some(stem) = path.file_stem() {
+                self.stems.insert((key.to_string(), stem.to_string_lossy().to_lowercase()));
+            }
         }
     }
 
-    fn add(&mut self, path: &str) {
-        if let Some(key) = photo_folder_index_key(path) {
-            self.add_under(&key, Path::new(path));
+    fn add(&mut self, recorded: &Path, owner: &Path, real: Option<&str>) {
+        for key in owner_folder_keys(recorded, owner, real) {
+            self.add_under(&key, recorded, owner);
         }
     }
 
@@ -163,8 +167,8 @@ impl FileMarks {
     }
 
     /// Whether the file at `path` is the one marked for photo `id`.
-    fn still(&self, id: PhotoId, path: &Path) -> bool {
-        self.0.get(&id).is_some_and(|was| was.is_some() && *was == FileMark::of(path))
+    fn still(&self, id: PhotoId, current: Option<&FileMark>) -> bool {
+        current.is_some() && self.0.get(&id).and_then(Option::as_ref) == current
     }
 }
 
@@ -491,6 +495,7 @@ impl TrashPlan {
             .filter_map(|p| {
                 let folder = folders.get(&p.folder)?;
                 let disk = folder.disk.as_ref().filter(|_| folder.trash == TrashHere::No)?;
+                check_trash_path(&p.file).ok()?;
                 // a file that is gone, or that a photo that stays has at this very path, is not
                 // erased: nothing to ask about (a read error says nothing: it may be there)
                 let meta = p.file.symlink_metadata();
@@ -517,12 +522,18 @@ impl TrashPlan {
             }
         }
         let mut owners = Ownership::default();
+        let mut owner_folders = HashMap::new();
         for (_, path) in paths.filter(|(id, _)| !self.going.contains(id)) {
-            let Some(keys) = photo_folder_index_key(path).and_then(|key| folders.get(&key)) else { continue };
-            let name = file_name_index_key(path).unwrap_or_default();
-            for &key in keys {
-                owners.near.entry((key.to_owned(), name.clone())).or_default().push(PathBuf::from(path));
-                owners.beside.add_under(key, Path::new(path));
+            let recorded = Path::new(path);
+            let owner = trash_owner_path(recorded);
+            let real = if matches!(&owner, Cow::Owned(_)) { real_owner_folder_key(&owner, &mut owner_folders) } else { None };
+            for folder in owner_folder_keys(recorded, &owner, real) {
+                let Some(keys) = folders.get(&folder) else { continue };
+                let name = file_name_index_key(&owner.to_string_lossy()).unwrap_or_default();
+                for &key in keys {
+                    owners.near.entry((key.to_owned(), name.clone())).or_default().push(owner.to_path_buf());
+                    owners.beside.add_under(key, recorded, &owner);
+                }
             }
         }
         owners
@@ -584,7 +595,7 @@ impl TrashPlan {
     ) -> TrashWork {
         let mut real_folders = HashMap::new();
         for p in &self.named {
-            real_folders.entry(p.folder.clone()).or_insert_with(|| std::fs::canonicalize(&p.folder).ok());
+            real_folders.entry(p.folder.clone()).or_insert_with(|| canonical_trash_folder(&p.folder));
         }
         let Ownership { near, mut beside } = self.ownership(paths(), &real_folders);
         let TrashPlan { named, no_file, browsed, include_local, bin, library, going, revision, lease, marks, .. } = self;
@@ -594,6 +605,9 @@ impl TrashPlan {
         let mut by_place: HashMap<(String, String), Vec<&Planned>> = HashMap::new();
         let mut entries = HashSet::new();
         for p in &named {
+            if check_trash_path(&p.file).is_err() {
+                continue;
+            }
             by_place.entry((place_key(&real_folders, p), p.name.clone())).or_default().push(p);
             let Some(name) = p.file.file_name().map(|n| n.to_string_lossy().to_lowercase()) else { continue };
             if let Some(folder) = real_folders.get(&p.folder).and_then(Option::as_ref) {
@@ -638,10 +652,16 @@ impl TrashPlan {
             changed_link_identities: HashMap::new(),
             retry_candidates: HashMap::new(),
             failed: Vec::new(),
+            first_lost: None,
+            lost: Vec::new(),
             stopped: 0,
         };
-        // Mark stale records before processing any photo that might share their file.
+        // Reject ambiguous paths and mark stale records before processing photos that might share their files.
         for p in &named {
+            if let Err(e) = check_trash_path(&p.file) {
+                w.fail(p, format!("{}: {e}", p.path));
+                continue;
+            }
             if w.requires_reported_original(p.id) {
                 let disk = disk_of(&p.folder).map(Arc::new);
                 w.check_reported_original(p, disk.as_ref(), EraseIdentity::read(&p.file));
@@ -675,20 +695,28 @@ impl TrashPlan {
         }
         // the sidecars of the files that went to the Trash follow them there: those that are
         // theirs alone. One that can't go stays behind (and is counted); nothing is lost by that.
+        let mut owner_folders = HashMap::new();
         for path in &w.stayed {
-            beside.add(path);
+            let recorded = Path::new(path);
+            let owner = trash_owner_path(recorded);
+            let real = if matches!(&owner, Cow::Owned(_)) { real_owner_folder_key(&owner, &mut owner_folders) } else { None };
+            beside.add(recorded, &owner, real);
         }
         let mut sidecars = Sidecars {
             fs,
             bin: bin.as_ref(),
             should_stop: &stopped,
             beside: &beside,
+            real_folders: &real_folders,
             listings: HashMap::new(),
             taken: HashSet::new(),
             per_folder: HashMap::new(),
             left: HashMap::new(),
             broke_off: 0,
         };
+        for path in &w.lost {
+            moved.lease.availability.invalidate(path);
+        }
         for g in &w.gone {
             *sidecars.per_folder.entry(g.folder.clone()).or_default() += 1;
         }
@@ -717,6 +745,7 @@ impl TrashPlan {
             retry_order: named.iter().map(|p| p.id).filter(|id| w.retry_candidates.contains_key(id)).collect(),
             retry_candidates: w.retry_candidates,
             failed: w.failed,
+            first_lost: w.first_lost,
             stopped: w.stopped,
             browsed,
             include_local,
@@ -726,6 +755,49 @@ impl TrashPlan {
             moved,
         }
     }
+}
+
+fn check_trash_path(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    return lightcraft_recycle::check_path_spelling(path);
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+/// An owner protects the entry Windows opens for its recorded path. Use the ordinary Win32
+/// spelling even when that path is unsafe to move. Resolve it as a whole before taking its
+/// parent, so that a space which is significant in a folder name stays significant.
+fn trash_owner_path(path: &Path) -> Cow<'_, Path> {
+    #[cfg(windows)]
+    if check_trash_path(path).is_err()
+        && let Ok(absolute) = lightcraft_recycle::owner_path(path)
+    {
+        return Cow::Owned(absolute);
+    }
+    Cow::Borrowed(path)
+}
+
+/// Resolve only the parent so that an offline or already moved original can still have sidecars.
+fn real_owner_folder_key<'a>(owner: &Path, folders: &'a mut HashMap<PathBuf, Option<String>>) -> Option<&'a str> {
+    let parent = owner.parent()?;
+    folders.entry(parent.to_path_buf()).or_insert_with(|| parent.canonicalize().ok().map(|p| folder_index_key(&p.to_string_lossy()))).as_deref()
+}
+
+fn owner_folder_keys(recorded: &Path, owner: &Path, real: Option<&str>) -> impl Iterator<Item = String> {
+    let recorded_key = photo_folder_index_key(&recorded.to_string_lossy());
+    let owner_key =
+        (recorded != owner).then(|| photo_folder_index_key(&owner.to_string_lossy())).flatten().filter(|key| Some(key) != recorded_key.as_ref());
+    let real = real.filter(|key| Some(*key) != recorded_key.as_deref() && Some(*key) != owner_key.as_deref()).map(str::to_owned);
+    [recorded_key, owner_key, real].into_iter().flatten()
+}
+
+/// Resolve a folder for a move or erase only if its spelling identifies it unambiguously.
+fn canonical_trash_folder(folder: &Path) -> Option<PathBuf> {
+    check_trash_path(folder).ok()?;
+    folder.canonicalize().ok()
 }
 
 /// The key of the folder a named photo's file is in, for finding the other photos of one file:
@@ -743,30 +815,68 @@ fn real_entry(folders: &HashMap<PathBuf, Option<PathBuf>>, path: &Path) -> Optio
 struct LibraryKept {
     indexed: HashSet<String>,
     kept: Kept,
+    #[cfg(windows)]
+    aliases: Option<Vec<(PathBuf, PathBuf)>>,
+    #[cfg(windows)]
+    folders: HashMap<PathBuf, Option<String>>,
 }
 
 impl LibraryKept {
     /// Index the folder `sidecar` is in, unless it is already.
     fn index(&mut self, s: &Session, sidecar: &Path) {
         let Some(key) = sidecar.to_str().and_then(photo_folder_index_key) else { return };
-        if self.indexed.insert(key.clone()) {
-            for id in s.catalog.photos_in_folder_any_case(&key) {
-                if let Some(path) = file_of(s, id) {
-                    self.kept.add_under(&key, Path::new(path));
-                }
+        if !self.indexed.insert(key.clone()) {
+            return;
+        }
+        #[cfg(windows)]
+        self.aliases.get_or_insert_with(|| {
+            // An ambiguous owner can be cataloged in another folder, such as a junction.
+            // Keep the path snapshot here and resolve its folders with the file work.
+            catalog_paths(&s.catalog)
+                .filter_map(|(_, path)| {
+                    let recorded = Path::new(path);
+                    match trash_owner_path(recorded) {
+                        Cow::Owned(owner) => Some((recorded.to_path_buf(), owner)),
+                        Cow::Borrowed(_) => None,
+                    }
+                })
+                .collect()
+        });
+        for id in s.catalog.photos_in_folder_any_case(&key) {
+            if let Some(path) = file_of(s, id) {
+                let path = Path::new(path);
+                self.kept.add_under(&key, path, path);
             }
         }
     }
 
     /// Whether a photo may use `sidecar`: also when it can't be told (its folder is not indexed).
-    fn holds(&self, sidecar: &Path) -> bool {
+    fn holds(&mut self, sidecar: &Path) -> bool {
         let (Some(text), Some(stem)) = (sidecar.to_str(), sidecar.file_stem()) else { return true };
         let Some(key) = photo_folder_index_key(text) else { return true };
-        !self.indexed.contains(&key) || self.kept.holds(&key, &stem.to_string_lossy().to_lowercase())
+        let stem = stem.to_string_lossy().to_lowercase();
+        #[cfg(windows)]
+        {
+            let held = !self.indexed.contains(&key) || self.kept.holds(&key, &stem);
+            held || {
+                if let Some(aliases) = &mut self.aliases {
+                    for (recorded, owner) in aliases.drain(..) {
+                        self.kept.add(&recorded, &owner, real_owner_folder_key(&owner, &mut self.folders));
+                    }
+                }
+                self.kept.holds(&key, &stem)
+                    || (!self.folders.is_empty()
+                        && real_owner_folder_key(&trash_owner_path(sidecar), &mut self.folders).is_some_and(|real| self.kept.holds(real, &stem)))
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            !self.indexed.contains(&key) || self.kept.holds(&key, &stem)
+        }
     }
 }
 
-/// Recheck the catalog after redo, indexing each sidecar folder only once for this step.
+/// Recheck the catalog after redo, indexing each sidecar folder and Windows aliases once for this step.
 pub(crate) fn library_holds(s: &Session) -> impl FnMut(&Path) -> bool + '_ {
     let mut library = LibraryKept::default();
     move |sidecar| {
@@ -818,7 +928,7 @@ impl HistoryFiles {
     /// Do the file work. It never touches the catalog, and a panic is reported by
     /// [`HistoryDone::finish`].
     pub fn run(self) -> HistoryDone {
-        let Self { step, on_undo, label, bin, library_kept, library, lease } = self;
+        let Self { step, on_undo, label, bin, mut library_kept, library, lease } = self;
         let ran = crate::guard::catch(WHAT, || {
             let ran = step.run(bin.as_ref(), |sidecar| library_kept.holds(sidecar));
             for path in ran.back.iter().filter(|p| p.is_file()).filter_map(|p| p.to_str()) {
@@ -897,7 +1007,7 @@ struct Disk {
 #[cfg(unix)]
 fn disk_of(folder: &Path) -> Option<Disk> {
     use std::os::unix::fs::MetadataExt;
-    let canonical = std::fs::canonicalize(folder).ok()?;
+    let canonical = canonical_trash_folder(folder)?;
     let device = std::fs::metadata(&canonical).ok()?.dev();
     Some(Disk { canonical, device })
 }
@@ -905,7 +1015,7 @@ fn disk_of(folder: &Path) -> Option<Disk> {
 #[cfg(windows)]
 fn disk_of(folder: &Path) -> Option<Disk> {
     use std::os::windows::fs::OpenOptionsExt;
-    let canonical = std::fs::canonicalize(folder).ok()?;
+    let canonical = canonical_trash_folder(folder)?;
     // FILE_FLAG_BACKUP_SEMANTICS allows a handle to a directory.
     let handle = std::fs::OpenOptions::new().access_mode(0).custom_flags(0x0200_0000).open(&canonical).ok()?;
     let device = winapi_util::file::information(&handle).ok()?.volume_serial_number();
@@ -959,6 +1069,10 @@ struct Worker<'a> {
     changed_link_identities: HashMap<EraseIdentity, EraseIdentity>,
     retry_candidates: HashMap<PhotoId, EraseCandidate>,
     failed: Vec<Value>,
+    /// Where `failed` first tells of a file that is gone without it being known where it is.
+    first_lost: Option<usize>,
+    /// The paths of such files, as the photos have them.
+    lost: Vec<&'a str>,
     stopped: usize,
 }
 
@@ -984,6 +1098,19 @@ impl<'a> Worker<'a> {
     fn fail(&mut self, p: &Planned, why: String) {
         self.failed.push(json!({"id": p.id.0, "path": p.path, "why": why}));
         self.stay(p);
+    }
+
+    /// `p`'s file is gone, and it is not known where it is. Its photo stays, shown as missing, for the person to locate,
+    /// and so do the photos of `others` that are the same file.
+    fn lose(&mut self, p: &'a Planned, others: &[&'a Planned], why: &str) {
+        // (the job may be dropped before anyone hears its answer)
+        log::warn!("{} is gone from its folder: {why}", p.path);
+        self.first_lost.get_or_insert(self.failed.len());
+        let same = others.iter().copied().filter(|q| went_with(q, p));
+        for q in std::iter::once(p).chain(same) {
+            self.lost.push(&q.path);
+            self.fail(q, why.to_string());
+        }
     }
 
     fn no_trash(&mut self, p: &Planned, disk: Option<Arc<Disk>>, identity: Option<EraseIdentity>) {
@@ -1037,10 +1164,7 @@ impl<'a> Worker<'a> {
         // Keep each recorded spelling for the availability cache. A hard link or other entry
         // that is still there goes by itself.
         for q in others {
-            if q.path != p.path
-                && spellings.insert(q.path.as_str())
-                && (q.file == p.file || std::fs::symlink_metadata(&q.file).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound))
-            {
+            if q.path != p.path && spellings.insert(q.path.as_str()) && went_with(q, p) {
                 self.done.entry(q.file.clone()).or_insert(p.id);
                 aliases.push(q.file.clone());
             }
@@ -1063,13 +1187,14 @@ impl<'a> Worker<'a> {
     }
 
     /// Whether folder `folder` is on the disk a real attempt said has no Trash.
+    #[cfg(not(windows))]
     fn same_disk(&self, folder: &Path) -> bool {
         let was = self.confirmed.get(folder).and_then(|c| c.1.as_deref());
         was.is_some_and(|was| disk_of(folder).as_ref() == Some(was))
     }
 
     /// One photo's file.
-    fn one(&mut self, p: &Planned) {
+    fn one(&mut self, p: &'a Planned) {
         if self.kept.contains(&p.id) {
             return;
         }
@@ -1088,7 +1213,17 @@ impl<'a> Worker<'a> {
             self.leave(p.id);
             return;
         }
-        let symlink = match std::fs::symlink_metadata(&p.file) {
+        #[cfg(windows)]
+        let (metadata, checked_mark) = match lightcraft_recycle::file_entry(&p.file) {
+            Ok(entry) => {
+                let mark = FileMark::from_entry(&entry);
+                (Ok(entry.metadata), Some(mark))
+            }
+            Err(e) => (Err(e), None),
+        };
+        #[cfg(not(windows))]
+        let metadata = std::fs::symlink_metadata(&p.file);
+        let symlink = match metadata {
             Ok(meta) => {
                 let t = meta.file_type();
                 if !(t.is_file() || (t.is_symlink() && std::fs::metadata(&p.file).is_ok_and(|m| m.is_file()))) {
@@ -1117,7 +1252,9 @@ impl<'a> Worker<'a> {
                 return;
             }
         };
-        if self.marks.is_some_and(|marks| !marks.still(p.id, &p.file)) {
+        #[cfg(not(windows))]
+        let checked_mark = self.marks.and_then(|_| FileMark::of(&p.file));
+        if self.marks.is_some_and(|marks| !marks.still(p.id, checked_mark.as_ref())) {
             self.fail(p, format!("{}: the original file changed since you were asked, so it was not moved", p.path));
             return;
         }
@@ -1138,7 +1275,9 @@ impl<'a> Worker<'a> {
             return;
         }
         // a disk known to have no Trash this run: erased (it is in `erase`, see above), as long
-        // as the folder is on the disk that said so
+        // as the folder is on the disk that said so. Windows checks each file because the bin
+        // can be turned on again on the same disk, or the next drive lookup can fail.
+        #[cfg(not(windows))]
         if trash == TrashHere::No && self.confirmed.contains_key(&p.folder) {
             if self.same_disk(&p.folder) {
                 self.erase_one(p, &others);
@@ -1147,10 +1286,10 @@ impl<'a> Worker<'a> {
             // (a link now leads to another disk: what was learned of the old one says nothing)
             self.confirmed.remove(&p.folder);
         }
-        self.trash_one(p, &others, erasing, symlink);
+        self.trash_one(p, &others, erasing, symlink, checked_mark.as_ref());
     }
 
-    fn trash_one(&mut self, p: &Planned, others: &[&Planned], erasing: bool, symlink: bool) {
+    fn trash_one(&mut self, p: &'a Planned, others: &[&'a Planned], erasing: bool, symlink: bool, checked_mark: Option<&FileMark>) {
         let entry = real_entry(self.real_folders, &p.file);
         if self.stopped_at(p) {
             return;
@@ -1182,7 +1321,7 @@ impl<'a> Worker<'a> {
         if self.stopped_at(p) {
             return;
         }
-        match Trashed::take(&p.file, self.bin) {
+        match Trashed::take(&p.file, self.bin, checked_mark) {
             Ok(original) => {
                 #[cfg(unix)]
                 if let (Some((before, handle)), Whereabouts::At { path, .. }) = (link, &original.now) {
@@ -1204,7 +1343,8 @@ impl<'a> Worker<'a> {
                     self.no_trash(p, attempted_disk, attempted_identity);
                 }
             }
-            Err(BinError::Failed(why)) => self.fail(p, why),
+            Err(BinError::Failed(why) | BinError::Unverified(why)) => self.fail(p, why),
+            Err(BinError::Lost(why)) => self.lose(p, others, &why),
         }
     }
 
@@ -1374,10 +1514,10 @@ impl EntryOwners {
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
-            let mut at = PathBuf::from(path);
+            let mut at = trash_owner_path(Path::new(path)).into_owned();
             let mut followed = HashSet::new();
             while let (Some(parent), Some(name)) = (at.parent(), at.file_name()) {
-                let resolved = folders.entry(parent.to_path_buf()).or_insert_with(|| std::fs::canonicalize(parent).ok());
+                let resolved = folders.entry(parent.to_path_buf()).or_insert_with(|| parent.canonicalize().ok());
                 let Some(folder) = resolved else { break };
                 let entry = folder.join(name);
                 if followed.contains(&entry) || cancel.load(Ordering::Relaxed) {
@@ -1409,6 +1549,9 @@ impl EntryOwners {
                 let Some(to) = to else { break };
                 followed.insert(entry);
                 at = folder.join(to);
+                if let Cow::Owned(normalized) = trash_owner_path(&at) {
+                    at = normalized;
+                }
             }
         }
         owners
@@ -1532,6 +1675,7 @@ struct Sidecars<'a> {
     bin: &'a dyn Bin,
     should_stop: &'a dyn Fn() -> bool,
     beside: &'a Kept,
+    real_folders: &'a HashMap<PathBuf, Option<PathBuf>>,
     /// One listing per folder, taken on first need after the originals moved.
     listings: HashMap<PathBuf, Option<SidecarListing>>,
     /// Sidecars moved to the Trash: each goes once (a raw and a JPEG may share one).
@@ -1592,15 +1736,26 @@ impl Sidecars<'_> {
             // The names are still reported as left behind when ownership cannot be checked.
             None => candidates,
         };
+        let real_key = if cfg!(windows) {
+            self.real_folders.get(&g.folder).and_then(Option::as_ref).map(|folder| folder_index_key(&folder.to_string_lossy()))
+        } else {
+            None
+        };
         for sidecar in found {
             if self.taken.contains(&sidecar) {
                 continue;
             }
-            if g.erased || (self.should_stop)() || !self.is_free(g, &sidecar) || (self.should_stop)() {
+            if g.erased || (self.should_stop)() || !self.is_free(g, real_key.as_deref(), &sidecar) || (self.should_stop)() {
                 self.leave_behind(sidecar);
                 continue;
             }
-            match Trashed::take(&sidecar, self.bin) {
+            let mark = FileMark::of(&sidecar);
+            let went = match Trashed::take(&sidecar, self.bin, mark.as_ref()) {
+                // (it isn't left: undo tells of it)
+                Err(BinError::Lost(why)) => Ok(Trashed::lost(&sidecar, why, mark)),
+                other => other,
+            };
+            match went {
                 Ok(trashed) => {
                     if let Some(entries) = self.listings.get_mut(&g.folder).and_then(Option::as_mut) {
                         entries.remove(&sidecar);
@@ -1617,14 +1772,19 @@ impl Sidecars<'_> {
     /// Whether `sidecar` (`S.xmp`) is nobody's but the original's (gone from the folder by now):
     /// no file in the folder may use it, and no photo that stays in the
     /// library is such a file there. When in doubt (a folder that can't be listed): not free.
-    fn is_free(&mut self, g: &Gone, sidecar: &Path) -> bool {
+    fn is_free(&mut self, g: &Gone, real_key: Option<&str>, sidecar: &Path) -> bool {
         let Some(of) = sidecar.file_stem().map(|s| s.to_string_lossy().to_lowercase()) else { return false };
-        if self.beside.holds(&g.key, &of) {
+        if self.beside.holds(&g.key, &of) || real_key.is_some_and(|key| key != g.key && self.beside.holds(key, &of)) {
             return false;
         }
         let Some(entries) = self.listing(&g.folder) else { return false };
         !entries.owners.contains(&of)
     }
+}
+
+/// Whether the file of `q`, which was `p`'s too, went with it: it has the same path, or nothing is at its own now.
+fn went_with(q: &Planned, p: &Planned) -> bool {
+    q.file == p.file || std::fs::symlink_metadata(&q.file).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Moves that still need a catalog commit or compensation.
@@ -1694,6 +1854,8 @@ pub struct TrashWork {
     /// The ids in `retry_candidates`, in plan order.
     retry_order: Vec<PhotoId>,
     failed: Vec<Value>,
+    /// Where `failed` first tells of a file that is gone without it being known where it is.
+    first_lost: Option<usize>,
     stopped: usize,
     browsed: usize,
     include_local: bool,
@@ -1739,14 +1901,9 @@ impl<'a> NewOwners<'a> {
         let mut beside = Kept::default();
         let mut folders = HashMap::new();
         for (_, path) in paths {
-            beside.add(path);
-            let path = Path::new(path);
-            if let Some(parent) = path.parent() {
-                let key = folders.entry(parent).or_insert_with(|| parent.canonicalize().ok().map(|p| folder_index_key(&p.to_string_lossy())));
-                if let Some(key) = key {
-                    beside.add_under(key, path);
-                }
-            }
+            let recorded = Path::new(path);
+            let owner = trash_owner_path(recorded);
+            beside.add(recorded, &owner, real_owner_folder_key(&owner, &mut folders));
         }
         Some(Self { originals, beside, real_folders })
     }
@@ -1835,6 +1992,7 @@ impl<'a> NewOwners<'a> {
 #[must_use]
 pub struct TrashFinish {
     pub result: Result<Value>,
+    pub(crate) lost_original: bool,
     pub recovery: TrashRecovery,
     /// Evidence for asking permission to erase photos reported in `noTrash`.
     pub retry_survey: Survey,
@@ -1967,12 +2125,13 @@ impl TrashRecovery {
         let mut deferred_sidecars = 0;
         for group in &mut groups {
             undone.put_for_history(&mut group.original, self.bin.as_ref(), &group.aliases, &mut back);
-            if matches!(group.original.now, Whereabouts::InPlace { .. }) {
-                for sidecar in &mut group.sidecars {
+            let original_back = matches!(group.original.now, Whereabouts::InPlace { .. });
+            for sidecar in &mut group.sidecars {
+                if original_back || sidecar.is_lost() {
                     undone.put_for_history(sidecar, self.bin.as_ref(), &[], &mut back);
+                } else {
+                    deferred_sidecars += 1;
                 }
-            } else {
-                deferred_sidecars += group.sidecars.len();
             }
         }
         s.files_found(&back);
@@ -2015,12 +2174,13 @@ impl TrashRecovery {
                     group.original = restored;
                 }
             }
-            // an original with no known place in the Trash, or erased, can never be verified at
+            // an original with no known place, in the Trash or at all, or erased, can never be verified at
             // its destination: no retry could release its sidecars
-            let original_lost = matches!(&group.original, Place::Out(Trashed { now: Whereabouts::InTrash | Whereabouts::Erased, .. }));
+            let original_lost =
+                matches!(&group.original, Place::Out(Trashed { now: Whereabouts::InTrash | Whereabouts::Lost { .. } | Whereabouts::Erased, .. }));
             let original_back = put_now || group.original.verified_at_destination();
             group.sidecars.retain(|sidecar| {
-                if mode != RestoreMode::DetachedSidecar && !original_back {
+                if mode != RestoreMode::DetachedSidecar && !original_back && !sidecar.is_lost() {
                     if original_lost {
                         left_in_trash += 1;
                         return false;
@@ -2068,9 +2228,16 @@ impl TrashWork {
         self.stopped
     }
 
-    /// Put the moved files back, keeping unresolved restores available in the original session.
+    /// Put the moved files back, keeping unresolved restores available in the original session. What did not come back
+    /// is said, and so is why a file whose place isn't known can't.
     pub fn put_back(mut self, s: &mut Session) -> Option<String> {
-        self.moved.put_back(Some(s))
+        let notes: Vec<String> = [self.moved.put_back(Some(s)), self.why_lost()].into_iter().flatten().collect();
+        (!notes.is_empty()).then(|| notes.join("; "))
+    }
+
+    /// Why the first original that is gone without a known place is.
+    fn why_lost(&self) -> Option<String> {
+        self.failed.get(self.first_lost?)?["why"].as_str().map(str::to_string)
     }
 
     /// Take the photos whose files went out of the library as one undo step. Keep the
@@ -2084,8 +2251,9 @@ impl TrashWork {
         let candidates = std::mem::take(&mut self.retry_candidates);
         let order = std::mem::take(&mut self.retry_order);
         let retry_survey = Survey { library: Arc::clone(&self.moved.library), folders: HashMap::new(), candidates, order };
+        let lost_original = self.first_lost.is_some();
         let result = self.finish_with_recovery(s, c, &mut recovery, commit);
-        TrashFinish { result, recovery, retry_survey }
+        TrashFinish { result, lost_original, recovery, retry_survey }
     }
 
     fn finish_with_recovery(
@@ -2095,6 +2263,7 @@ impl TrashWork {
         recovery: &mut TrashRecovery,
         commit: impl FnOnce(&mut Session, &str, Op) -> Result<()>,
     ) -> Result<Value> {
+        let why_lost = self.why_lost();
         let TrashWork {
             mut removed,
             planned,
@@ -2105,6 +2274,7 @@ impl TrashWork {
             no_trash,
             changed_originals,
             mut failed,
+            first_lost,
             stopped,
             browsed,
             include_local,
@@ -2116,8 +2286,8 @@ impl TrashWork {
         } = self;
         if !Arc::ptr_eq(&moved.library, &s.library_identity) {
             let why = "the library changed before the Trash operation could finish";
-            let note = moved.restore_all(None, recovery);
-            return Err(bad(c, note.map_or_else(|| why.to_string(), |note| format!("{why}; {note}"))));
+            let notes = [Some(why.to_string()), moved.restore_all(None, recovery), why_lost];
+            return Err(bad(c, notes.into_iter().flatten().collect::<Vec<_>>().join("; ")));
         }
         let groups = std::mem::take(&mut moved.groups);
         // Invalidate only paths that went. A successful put-back repopulates the cache.
@@ -2138,7 +2308,7 @@ impl TrashWork {
             .collect();
         // (erased files can't come back: they are counted all the same)
         let mut lost = 0usize;
-        let mut first_unresolved = None;
+        let mut first_unresolved = first_lost;
         let changed_ids: HashSet<PhotoId> = changed.iter().copied().collect();
         removed.retain(|id| !changed_ids.contains(id));
         // the photos that leave with a file another photo took, by that photo
@@ -2181,17 +2351,21 @@ impl TrashWork {
             let restored: HashSet<_> = restored.iter().map(|id| *owner.get(id).unwrap_or(id)).collect();
             shared.extend(removed.iter().copied().filter(|id| restored.contains(owner.get(id).unwrap_or(id))));
         }
+        first_unresolved = told_first(&mut failed, first_unresolved);
         let taken: Vec<_> = removed.iter().filter_map(|id| groups.remove(id).map(|taken| (*id, taken))).collect();
         let files = || taken.iter().flat_map(|(_, group)| group.files());
         let erased_now = files().filter(|t| t.now == Whereabouts::Erased).count();
-        let trashed = files().count() - erased_now;
+        let sidecars_lost: Vec<_> = files()
+            .filter_map(|t| if let Whereabouts::Lost { why, .. } = &t.now { Some(json!({"path": t.from, "why": why})) } else { None })
+            .collect();
+        let trashed = files().count() - erased_now - sidecars_lost.len();
         let erased = erased_now + lost;
         if removed.is_empty() {
             // Report stops, files awaiting erase consent and completed erases in the result.
             // When only failures remain, report them as an error and keep any pending recovery.
             if failed.is_empty() || !no_trash.is_empty() || stopped > 0 || lost > 0 {
                 return Ok(json!({
-                    "removed": 0, "trashed": 0, "erased": lost, "missing": 0, "shared": 0, "sidecarsLeft": sidecars_left,
+                    "removed": 0, "trashed": 0, "erased": lost, "missing": 0, "shared": 0, "sidecarsLeft": sidecars_left, "sidecarsLost": [],
                     "noTrash": no_trash, "changedOriginals": changed_originals, "failed": failed, "skipped": browsed, "stopped": stopped,
                     "pendingRestores": recovery.pending(),
                 }));
@@ -2275,6 +2449,7 @@ impl TrashWork {
             "missing": missing.len(),
             "shared": shared.len(),
             "sidecarsLeft": sidecars_left,
+            "sidecarsLost": sidecars_lost,
             "noTrash": no_trash,
             "changedOriginals": changed_originals,
             "failed": failed,
@@ -2288,4 +2463,11 @@ impl TrashWork {
         }
         Ok(result)
     }
+}
+
+/// Move the failure that left a file out of its folder (`at`) to the front of `failed`, and say where it is now: only the
+/// first reason is shown, and a file that merely stayed can wait.
+fn told_first(failed: &mut [Value], at: Option<usize>) -> Option<usize> {
+    failed.get_mut(..=at?)?.rotate_right(1);
+    Some(0)
 }

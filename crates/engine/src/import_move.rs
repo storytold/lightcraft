@@ -897,7 +897,8 @@ fn copy_verified_paired(src: &Path, dst: &Path, expect: Option<lightcraft_previe
         if injected(Fault::Corrupt) {
             out.write_all(b"!")?;
         }
-        out.sync_all()?;
+        // (an SMB share mounted by macOS refuses the full flush, issue #7641)
+        lightcraft_catalog::safe_file::sync_file(&out)?;
         if let Ok(m) = fs::metadata(src).and_then(|m| m.modified()) {
             let _ = out.set_modified(m);
         }

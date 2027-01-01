@@ -38,7 +38,7 @@ pub use server::{PROTOCOL_VERSION, Server};
 pub use tools::{COMMAND_TOOL_PREFIX, ToolResult, call_tool, command_tool_name, helper_tools, tool_definitions};
 
 /// Whether a command's result carries `notSaved` (the library couldn't be saved) beside what it did: Edit In's copies,
-/// an export's files or contact sheet, the report of files erased for good, or the rows of an import. The command answers with that instead of an error, so
+/// an export's files or contact sheet, a Trash report, or the rows of an import. The command answers with that instead of an error, so
 /// a runner of several commands counts the step as failed, and an MCP tool that runs one marks its result as an error,
 /// as for a failed save of any other command.
 fn result_not_saved(result: &serde_json::Value) -> bool {
@@ -46,7 +46,10 @@ fn result_not_saved(result: &serde_json::Value) -> bool {
         || result["files"].is_array()
         || result["pages"].is_u64()
         || result["imported"].is_array()
-        || result["erased"].as_u64().is_some_and(|n| n > 0);
+        || result["erased"].as_u64().is_some_and(|n| n > 0)
+        || result["sidecarsLost"].is_array()
+        || result["undone"].is_string()
+        || result["redone"].is_string();
     did && result["notSaved"].is_string()
 }
 

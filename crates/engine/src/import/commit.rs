@@ -1056,11 +1056,20 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
             report.failed.extend(left);
             Ok(report)
         }
-        Err(e) => {
+        Err(refused) => {
             left.iter().for_each(|(path, why)| log::warn!("import: kept {path}: {why}"));
-            Err(e)
+            Err(refused.error)
         }
     }
+}
+
+/// A batch the library refused as a whole: nothing of it was added.
+#[derive(Debug)]
+pub struct RefusedBatch {
+    pub error: crate::EngineError,
+    /// What the commit would have reported. `imported` and `restored` are the photos it would have added and brought back;
+    /// files that failed, or that the library has already, are listed as after any import.
+    pub report: Box<ImportReport>,
 }
 
 /// Like [`commit_prepared`], leaving duplicate verification and removal, and taking back what a Move placed for photos
@@ -1071,7 +1080,7 @@ pub fn commit_batch(
     now: &str,
     mut prepared: Prepared,
     cleanup: &mut ImportCleanup,
-) -> crate::Result<ImportReport> {
+) -> Result<ImportReport, RefusedBatch> {
     check_promotions(s, &mut prepared);
     let now = now.to_string();
     let mut report = ImportReport { scanned: prepared.scanned, skipped: prepared.skipped, ..Default::default() };
@@ -1194,6 +1203,7 @@ pub fn commit_batch(
                 p.dng_origin = input_hash.zip(info.content_hash.clone()).map(Box::new);
                 p.content_hash = info.content_hash;
                 p.embedded_lens = info.embedded_lens.map(Box::new);
+                p.lens_checked = crate::cmd::lens_refresh::import_check(info.panorama);
                 p.proraw_local_tone = info.proraw_local_tone;
                 p.set_preview_only(info.preview_only.clone());
                 // (the photo kept its own profile: a preset's or its sidecar's is made for another camera)
@@ -1313,7 +1323,10 @@ pub fn commit_batch(
         // nothing was catalogued: the cleanup takes the moves back (their sources were never touched)
         cleanup.placed.extend(batch.cleanup.placed);
         cleanup.placed.extend(placed.into_iter().map(|(p, _)| p));
-        return Err(e);
+        // (a DNG whose raw would have restored its photo is that photo)
+        unverified_dng_paths.retain(|(id, ..)| !batch.restored.contains(id));
+        report_unverified_dng_paths(s, &mut report, unverified_dng_paths);
+        return Err(RefusedBatch { error: e, report: Box::new(report) });
     }
     cleanup.placed.extend(batch.cleanup.placed);
     // A failed Restore must leave any verified duplicate available. Remove unused copies only
