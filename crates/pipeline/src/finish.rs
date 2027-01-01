@@ -302,6 +302,21 @@ fn apply_masks_points(d: [f32; 3], masks: &[crate::masks::Evaluated], points: &[
     d
 }
 
+/// Apply each mask's grade in mask order, blending in OkLab with the evaluated mask's alpha.
+#[inline]
+fn apply_mask_grades(mut d: [f32; 3], grades: &[(&crate::masks::Evaluated, &crate::grading_stage::GradingStage)], i: usize) -> [f32; 3] {
+    use lightcraft_color::perceptual::{oklab_from_2020, oklab_to_2020};
+    for (mask, grade) in grades {
+        let alpha = mask.alpha.data[i];
+        if alpha > 0.0 {
+            let lab = oklab_from_2020(d);
+            let to = grade.apply(lab);
+            d = oklab_to_2020(std::array::from_fn(|c| lab[c] + alpha * (to[c] - lab[c])));
+        }
+    }
+    d
+}
+
 /// Vignette (post-crop) parameters.
 #[derive(Clone, Copy, Debug)]
 pub struct Vig {
@@ -722,6 +737,8 @@ pub struct FinishParams {
     /// for a photo without any (and for a black & white one, which has no Point Color), which then renders exactly
     /// as before.
     pub mask_points: Vec<(u32, Vec<PointK>)>,
+    /// Color grades in evaluated mask order.
+    mask_grades: Vec<Option<crate::grading_stage::GradingStage>>,
     pub vig: Option<Vig>,
     /// Linear Rec.2020 → linear output RGB, the output's luminance weights (gamut mapping) and its
     /// encoding curve (see [`crate::output`]).
@@ -905,6 +922,15 @@ impl FinishParams {
                     .filter(|(_, k)| !k.is_empty())
                     .collect()
             },
+            mask_grades: crate::masks::evaluated(&s.masks, frame, w, h)
+                .map(|m| {
+                    if m.adjust.amount > 0.0 && m.section_enabled("grading") {
+                        crate::grading_stage::GradingStage::for_grade(&m.grading)
+                    } else {
+                        None
+                    }
+                })
+                .collect(),
             vig,
             to_out,
             out_luma: space.luma(),
@@ -945,6 +971,11 @@ impl FinishParams {
             vig_size,
             view: frame.view.map_or([0.0, 0.0, w as f32, h as f32], |v| [v.x as f32, v.y as f32, v.full_w as f32, v.full_h as f32]),
         }
+    }
+
+    /// Grade at the given position in the evaluated masks.
+    pub fn mask_grade(&self, index: usize) -> Option<&crate::grading_stage::GradingStage> {
+        self.mask_grades.get(index).and_then(Option::as_ref)
     }
 
     /// Render into a display's primaries (sRGB curve) instead of the output space, soft proof
@@ -1442,6 +1473,7 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
     if mask_points.iter().all(|k| k.is_empty()) {
         mask_points.clear();
     }
+    let mask_grades: Vec<_> = p.masks.iter().enumerate().filter_map(|(i, m)| fp.mask_grade(i).map(|g| (m, g))).collect();
     // Dithering uses the output origin, even when the vignette follows the crop.
     let [vx, vy, _, _] = fp.view;
     let haze = p.haze.as_deref().and_then(|map| crate::haze::Render::new(map, fp.gain, fp.expo_knee));
@@ -1543,6 +1575,7 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
                 *px = store(vx_u + x, vy_u + y, d);
                 continue;
             }
+            d = apply_mask_grades(d, &mask_grades, i);
 
             // --- vignette (display linear, post-crop)
             if let (Some(v), Some(f)) = (vig, &vig_fall) {
