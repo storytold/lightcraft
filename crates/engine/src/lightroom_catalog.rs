@@ -1962,8 +1962,25 @@ fn content_duplicate(
     p
 }
 
-fn stage_existing(ops: &mut Vec<Op>, before: &Photo, p: &Photo, promoted: bool) {
-    if before.kind != p.kind || before.import_look != p.import_look {
+/// Whether `p` has the size the catalog stores for its file although the photo is shown a quarter turn from it.
+fn has_stored_size(p: &Photo, src: &CatalogPhoto) -> bool {
+    crop_frame(src).is_some_and(|f| f.orientation.swaps_axes())
+        && (i64::from(p.width), i64::from(p.height)) == (number(&src.image, "fileWidth"), number(&src.image, "fileHeight"))
+}
+
+fn turn_sizes(ops: &mut [Op], turned: &HashSet<PhotoId>) {
+    for op in ops {
+        if let Op::AddPhoto { photo } = op
+            && turned.contains(&photo.id)
+        {
+            std::mem::swap(&mut photo.width, &mut photo.height);
+        }
+    }
+}
+
+fn stage_existing(ops: &mut Vec<Op>, before: &Photo, p: &Photo, promoted: bool, turned: bool) {
+    // `turned`: the record still has the stored size (#7647); the caller turns the re-added one
+    if turned || before.kind != p.kind || before.import_look != p.import_look {
         // Repair older imports with existing reversible operations. Removing just the
         // record leaves album/stack membership intact; the enclosing batch is atomic.
         let mut repaired = before.clone();
@@ -2094,6 +2111,8 @@ impl LightroomApply {
         let mut by_path = HashMap::new();
         let mut ids = HashMap::new();
         let mut indexed_photos = BTreeMap::new();
+        // new records still holding the catalog's stored size of a quarter-turned file
+        let mut turned = HashSet::new();
         let mut ops = Vec::new();
         let now = (s.clock)();
         let mut missing = Vec::new();
@@ -2295,6 +2314,9 @@ impl LightroomApply {
             }
             profile_after_catalog_read(&mut p, read_xmp && !keep_develop);
             kept_own_profile.insert(p.id, kept);
+            if has_stored_size(&p, src) {
+                turned.insert(p.id);
+            }
             s.pin_import_denoisers(&mut p, &mut default_denoiser);
             // Missing files bypass normal-file preparation, including its Local promotion.
             // Import still joins the library, and a virtual copy must inherit that membership.
@@ -2329,7 +2351,7 @@ impl LightroomApply {
                 let before = earlier.map_or(stored, Arc::new);
                 let promoted = was_local && promoted.insert(p.id);
                 imported += usize::from(promoted);
-                stage_existing(&mut ops, &before, &p, promoted);
+                stage_existing(&mut ops, &before, &p, promoted, turned.contains(&p.id));
             } else {
                 // (a record an earlier row of this import added is replaced, not counted again)
                 imported += usize::from(added.add(&mut ops, p, repeated.then_some(start).flatten(), offline));
@@ -2338,6 +2360,8 @@ impl LightroomApply {
                 by_path.entry(path).or_insert(photo_id);
             }
         }
+        // A photo's size is the upright one (#7647). The rows above work with the stored size, so it turns only now.
+        turn_sizes(&mut ops, &turned);
         if !ops.is_empty() {
             s.prepare_additions(&ops)?;
             s.commit_keeping_wb("Import Lightroom Catalog", Op::Batch { ops })?;

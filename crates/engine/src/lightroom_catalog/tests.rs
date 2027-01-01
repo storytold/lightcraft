@@ -5480,3 +5480,36 @@ fn unknown_catalog_frame_keeps_crop_and_main_mask_mapping() {
     let radii = [&radial["rx"], &radial["ry"]].map(|v| (v.as_f64().unwrap() * 1e9).round() / 1e9);
     assert_eq!(radii, [0.075, 0.1], "the catalog's stored aspect still determines mask radii: {radial}");
 }
+
+/// A portrait photo whose file is missing at import is recorded upright, with its virtual copy, and a record an
+/// earlier version left in the stored size is turned by importing the catalog again (issue #7647).
+#[test]
+fn a_missing_quarter_turned_photo_and_its_copy_are_recorded_upright() {
+    let data = |orientation: &str| {
+        let mut data = sample();
+        for photo in &mut data.photos {
+            photo.image.insert("orientation".into(), json!(orientation));
+            photo.image.insert("fileWidth".into(), json!(20));
+            photo.image.insert("fileHeight".into(), json!(10));
+        }
+        data
+    };
+    let sizes = |s: &crate::Session| s.catalog.photos().map(|p| (p.width, p.height)).collect::<Vec<_>>();
+    let mut s = crate::Session::new();
+    apply(&mut s, data("DA"), true).unwrap();
+    assert_eq!(sizes(&s), [(10, 20), (10, 20)]);
+
+    // the record as the old import left it (the stored size), imported again
+    let master = |orientation: &str| {
+        let mut data = data(orientation);
+        data.photos.retain(|p| !p.image.contains_key("masterImage") && p.uuid == "test-master");
+        data.collections.clear();
+        data.members.clear();
+        data
+    };
+    let mut s = crate::Session::new();
+    apply(&mut s, master("AB"), true).unwrap();
+    assert_eq!(sizes(&s), [(20, 10)]);
+    apply(&mut s, master("DA"), true).unwrap();
+    assert_eq!(sizes(&s), [(10, 20)]);
+}
