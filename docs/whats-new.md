@@ -783,6 +783,11 @@ The bottom bar shows which photo of the grid and filmstrip is active, such as 61
   or green. Such a colour is now refused, and the photo starts from its camera's measured colour where LightCraft has
   one, or else from the average colour of the cameras it knows (issue #7421).
 
+### The choice of an AI Denoise or face model is saved while another program looks at the file
+- On Windows, choosing or removing an AI Denoise or face model, or turning face recognition on or off, no longer fails at
+  once when a virus scanner or the search indexer has the settings file open for a moment. It is tried again for a short
+  while, as other settings files are (issue #7456).
+
 ## 0.24.0 (2026-12-24)
 
 ### Faces stay on the GPU after it once runs out of memory
