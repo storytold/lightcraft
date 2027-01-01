@@ -715,6 +715,9 @@ impl SourceRef {
 /// What an import learns from a file header (set by the app from `lightcraft-codecs`/`-raw`).
 #[derive(Clone, Debug, Default)]
 pub struct ProbeInfo {
+    /// Session revision when an import scan read this file. Publishing or
+    /// withdrawing a slide can replace it without changing its size.
+    pub slideshow_revision: u64,
     pub width: u32,
     pub height: u32,
     pub format: String,

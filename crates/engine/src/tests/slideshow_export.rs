@@ -174,6 +174,130 @@ fn jpeg_sequence_is_numbered_in_a_folder() {
     assert_eq!(r["files"][0].as_str().unwrap(), Path::new(&out).join("Slide-001.jpg").to_string_lossy());
 }
 
+#[cfg(unix)]
+#[test]
+fn jpeg_commit_protects_an_original_retargeted_during_rendering() {
+    check_retargeted_slide(1);
+    check_retargeted_slide(3);
+}
+
+#[test]
+fn jpeg_commit_protects_an_original_imported_after_preparation() {
+    let dir = Scratch::new("jpeg-import");
+    let (mut s, ids) = session(1);
+    let target = dir.0.join("Trip-001.jpg");
+    super::xmp::write_jpeg(&target, None);
+    let original = std::fs::read(&target).unwrap();
+    let request = json!({"format": "jpeg", "path": dir.0, "name": "Trip", "size": 64, "ids": ids});
+    let prepared = crate::slideshow_export::prepare(&mut s, &request).unwrap();
+    s.execute("library.import", &json!({"paths": [target], "mode": "add"})).unwrap();
+    let error = prepared.run(&|_, _, _| {}, &AtomicBool::new(false)).unwrap_err();
+    assert!(error.contains("original of Trip-001.jpg"), "{error}");
+    assert_eq!(std::fs::read(target).unwrap(), original);
+    assert_eq!(dir.files(""), ["Trip-001.jpg"]);
+}
+
+#[cfg(unix)]
+fn check_retargeted_slide(slide: u64) {
+    use std::os::unix::fs::symlink;
+
+    let dir = Scratch::new("jpeg-retarget");
+    let (mut s, ids) = session(4);
+    let link = dir.path("photo.jpg");
+    let target = dir.path(&format!("Trip/Trip-{slide:03}.jpg"));
+    std::fs::create_dir(dir.path("Trip")).unwrap();
+    let first = dir.path("Trip/Trip-001.jpg");
+    std::fs::write(&first, b"previous").unwrap();
+    std::fs::write(&target, b"keep").unwrap();
+    std::fs::write(dir.path("old.jpg"), b"old").unwrap();
+    symlink(dir.path("old.jpg"), &link).unwrap();
+    let id = s.catalog.alloc_photo_id();
+    let photo = Photo::new(id, Source::File { path: link.clone() }, "photo.jpg", "JPEG", 60, 40, "2026-01-01T10:00:00");
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+
+    let request = json!({"format": "jpeg", "path": dir.path("Trip"), "size": 64, "ids": ids});
+    let prepared = crate::slideshow_export::prepare(&mut s, &request).unwrap();
+    let result = prepared.run(
+        &|done, _, _| {
+            if done == slide {
+                // This slide has passed its check and is waiting for the sequence to finish.
+                assert!(dir.files("Trip").iter().any(|d| dir.0.join("Trip").join(d).join(format!("Trip-{slide:03}.jpg.part")).is_file()));
+                std::fs::remove_file(&link).unwrap();
+                symlink(&target, &link).unwrap();
+            }
+        },
+        &AtomicBool::new(false),
+    );
+    assert!(std::fs::read(&link).unwrap() == b"keep", "the catalogued file was replaced: {result:?}");
+    assert!(result.unwrap_err().contains("original of photo.jpg"));
+    if slide == 1 {
+        assert_eq!(dir.files("Trip"), ["Trip-001.jpg"]);
+    } else {
+        assert!(std::fs::read(first).unwrap() == b"previous", "the previous first slide was replaced");
+        assert_eq!(dir.files("Trip"), ["Trip-001.jpg", "Trip-003.jpg"]);
+    }
+}
+
+#[test]
+fn jpeg_late_failure_never_leaves_a_slide_at_a_missing_originals_path() {
+    let dir = Scratch::new("jpeg-missing-original");
+    let (mut s, ids) = session(2);
+    let missing = dir.path("Trip/Trip-001.jpg");
+    let id = s.catalog.alloc_photo_id();
+    let photo = Photo::new(id, Source::File { path: missing.clone() }, "Trip-001.jpg", "JPEG", 60, 40, "2026-01-01T10:00:00");
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    // Without preflight the first slide occupies the missing original's path,
+    // then this directory blocks the second slide and triggers rollback.
+    std::fs::create_dir_all(dir.path("Trip/Trip-002.jpg")).unwrap();
+    let request = json!({"format": "jpeg", "path": dir.path("Trip"), "size": 64, "ids": ids, "wait": true});
+    let error = s.execute("slideshow.export", &request).unwrap_err();
+    assert!(!Path::new(&missing).exists(), "{error}");
+    assert!(error.to_string().contains("original of Trip-001.jpg"), "{error}");
+    assert_eq!(dir.files("Trip"), ["Trip-002.jpg"]);
+
+    // The same name in a different folder is still available.
+    export(&mut s, json!({"format": "jpeg", "path": dir.path("Other"), "name": "Trip", "size": 64, "ids": ids}));
+    assert_eq!(dir.files("Other"), ["Trip-001.jpg", "Trip-002.jpg"]);
+}
+
+#[test]
+fn jpeg_publication_undoes_overwrites_and_new_files_on_a_late_error() {
+    let dir = Scratch::new("jpeg-rollback");
+    let (mut s, ids) = session(3);
+    let first = dir.path("Trip/Trip-001.jpg");
+    // A folder at the third name lets staging succeed but cannot be replaced by a file.
+    std::fs::create_dir_all(dir.path("Trip/Trip-003.jpg")).unwrap();
+    std::fs::write(&first, b"previous").unwrap();
+    let request = json!({"format": "jpeg", "path": dir.path("Trip"), "size": 64, "ids": ids, "wait": true});
+    let error = s.execute("slideshow.export", &request).unwrap_err();
+    assert!(error.to_string().contains("Trip-003.jpg"), "{error}");
+    let status = s.execute("slideshow.exportStatus", &json!({})).unwrap();
+    assert!(status["error"].as_str().unwrap().contains("Trip-003.jpg"));
+    assert!(std::fs::read(&first).unwrap() == b"previous", "the previous first slide was replaced");
+    assert_eq!(dir.files("Trip"), ["Trip-001.jpg", "Trip-003.jpg"]);
+    assert!(Path::new(&dir.path("Trip/Trip-003.jpg")).is_dir());
+}
+
+#[test]
+fn jpeg_overwrite_leaves_only_the_sequence_and_never_takes_an_existing_backup() {
+    let dir = Scratch::new("jpeg-overwrite");
+    let (mut s, ids) = session(2);
+    std::fs::create_dir(dir.path("Trip")).unwrap();
+    let first = dir.path("Trip/Trip-001.jpg");
+    let saved = dir.path("Trip/Trip-001.jpg.prev");
+    std::fs::write(&first, b"previous").unwrap();
+    std::fs::write(&saved, b"unrelated").unwrap();
+    let request = json!({"format": "jpeg", "path": dir.path("Trip"), "size": 64, "ids": ids, "wait": true});
+    export(&mut s, request.clone());
+    assert_eq!(std::fs::read(&saved).unwrap(), b"unrelated");
+    assert!(std::fs::read(&first).unwrap().starts_with(&[0xff, 0xd8]));
+
+    std::fs::remove_file(saved).unwrap();
+    export(&mut s, request);
+    assert!(std::fs::read(&first).unwrap().starts_with(&[0xff, 0xd8]));
+    assert_eq!(dir.files("Trip"), ["Trip-001.jpg", "Trip-002.jpg"]);
+}
+
 /// MP4 boxes of a byte range: (type, body range).
 fn boxes(d: &[u8], r: std::ops::Range<usize>) -> Vec<([u8; 4], std::ops::Range<usize>)> {
     let mut out = Vec::new();
@@ -290,6 +414,71 @@ fn background_export_has_an_activity_row_and_reports_its_result() {
 }
 
 #[test]
+fn the_previous_exports_recovery_paths_remain_available_by_task_id() {
+    let dir = Scratch::new("recovery-status");
+    let (mut s, ids) = session(1);
+    let error = "Could not undo slide.jpg, previous file: .lc-slides-1-0/001.prev";
+    s.slideshow_export = Some(std::sync::Arc::new(crate::slideshow_export::ExportRun {
+        task_id: 999,
+        format: "jpeg".into(),
+        finished: true.into(),
+        result: std::sync::Mutex::new(Some(Err(error.into()))),
+        ..Default::default()
+    }));
+    let next = s.execute("slideshow.export", &json!({"format": "pdf", "path": dir.path("next.pdf"), "size": 96, "ids": ids})).unwrap();
+    wait_for(&s);
+    assert_eq!(s.execute("slideshow.exportStatus", &json!({})).unwrap()["taskId"], next["taskId"]);
+    let old = s.execute("slideshow.exportStatus", &json!({"taskId": 999})).unwrap();
+    assert_eq!(old["error"], error);
+    assert!(s.execute("slideshow.exportStatus", &json!({"taskId": 998})).is_err());
+    assert!(s.execute("slideshow.exportStatus", &json!({"taskId": "999"})).is_err());
+}
+
+#[test]
+fn desktop_export_waits_for_notice_space_before_evicting_unread_recovery_paths() {
+    use std::sync::{Arc, Mutex};
+
+    use crate::slideshow_export::{ExportNotice, ExportRun};
+
+    let dir = Scratch::new("notice-space");
+    let (mut s, ids) = session(1);
+    let recovery = |task_id| format!("Could not undo slide.jpg, previous file: .lc-slides-{task_id}-0/001.prev");
+    let unread = |task_id| {
+        Arc::new(ExportRun {
+            task_id,
+            format: "jpeg".into(),
+            finished: true.into(),
+            result: Mutex::new(Some(Err(recovery(task_id)))),
+            ..Default::default()
+        })
+    };
+    // Simulate a desktop session one eviction away from filling its notice queue.
+    s.pending_slideshow_notices = Some((100..107).map(|id| ExportNotice::Failed(recovery(id))).collect());
+    s.recent_slideshow_exports = (107..114).rev().map(unread).collect();
+    s.slideshow_export = Some(unread(114));
+
+    export(&mut s, json!({"format": "pdf", "path": dir.path("first.pdf"), "size": 64, "ids": ids}));
+    let path = dir.path("next.pdf");
+    for wait in [true, false] {
+        let err = s.execute("slideshow.export", &json!({"format": "pdf", "path": path, "size": 64, "ids": ids, "wait": wait})).unwrap_err();
+        assert!(err.to_string().contains("pending slideshow export notifications"), "{err}");
+    }
+    assert!(!Path::new(&path).exists());
+    assert!(s.activity.list().is_empty());
+    assert_eq!(s.execute("slideshow.exportStatus", &json!({"taskId": 108})).unwrap()["error"], recovery(108));
+
+    let first = s.pending_slideshow_notices.as_mut().unwrap().pop_front();
+    assert!(matches!(first, Some(ExportNotice::Failed(error)) if error == recovery(100)));
+    export(&mut s, json!({"format": "pdf", "path": path, "size": 64, "ids": ids}));
+    assert!(Path::new(&path).is_file());
+    let remaining = s.pending_slideshow_notices.take().unwrap();
+    assert_eq!(remaining.len(), 8);
+    for (id, notice) in (101..=108).zip(remaining) {
+        assert!(matches!(notice, ExportNotice::Failed(error) if error == recovery(id)));
+    }
+}
+
+#[test]
 fn cancel_leaves_no_file_behind() {
     let dir = Scratch::new("cancel");
     for (format, name, extra) in [("pdf", "c.pdf", json!({})), ("jpeg", "seq", json!({})), ("video", "c.mp4", json!({"size": 64}))] {
@@ -377,6 +566,10 @@ fn a_photo_that_cannot_render_is_skipped_with_a_warning() {
     let e = s.execute("slideshow.export", &json!({"format": "pdf", "path": dir.path("none.pdf"), "ids": [id.0], "wait": true})).unwrap_err();
     assert!(e.to_string().contains("no slide"), "{e}");
     assert!(dir.files("").iter().all(|f| f != "none.pdf" && !f.ends_with(".part")));
+    let folder = dir.path("no-slides");
+    let e = s.execute("slideshow.export", &json!({"format": "jpeg", "path": folder, "ids": [id.0], "wait": true})).unwrap_err();
+    assert!(e.to_string().contains("no slide"), "{e}");
+    assert!(!Path::new(&folder).exists(), "an entirely skipped export created a folder");
 }
 
 #[test]

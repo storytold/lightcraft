@@ -238,7 +238,7 @@ impl ImportTask {
 /// slow drives) inline, one batch per frame.
 enum Runner {
     #[cfg(not(target_arch = "wasm32"))]
-    Thread(std::sync::mpsc::Receiver<lightcraft_engine::import::Prepared>),
+    Thread(lightcraft_engine::import::ImportQueue<lightcraft_engine::import::Prepared>),
     #[cfg(target_arch = "wasm32")]
     Inline { job: Box<lightcraft_engine::import::ImportJob>, queue: Vec<String>, files: Option<std::collections::VecDeque<Vec<String>>> },
 }
@@ -311,7 +311,11 @@ impl ImportRun {
             }
             ctx.request_repaint();
         };
-        std::thread::Builder::new().name("lc-import".into()).spawn(work).map(|_| Runner::Thread(rx)).map_err(|e| format!("could not start: {e}"))
+        std::thread::Builder::new()
+            .name("lc-import".into())
+            .spawn(work)
+            .map(|_| Runner::Thread(lightcraft_engine::import::ImportQueue::new(rx, |batch| Some(batch))))
+            .map_err(|e| format!("could not start: {e}"))
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -325,13 +329,13 @@ impl ImportRun {
     }
 
     /// Readied batches (at most a few per frame). `None` once the worker is done.
-    fn next_batches(&mut self) -> Option<Vec<lightcraft_engine::import::Prepared>> {
+    fn next_batches(&mut self, session: &lightcraft_engine::Session) -> Option<Vec<lightcraft_engine::import::Prepared>> {
         match &mut self.runner {
             #[cfg(not(target_arch = "wasm32"))]
             Runner::Thread(rx) => {
                 let mut out = Vec::new();
                 while out.len() < 4 {
-                    match rx.try_recv() {
+                    match rx.try_recv(session, &self.cancel) {
                         Ok(p) => out.push(p),
                         Err(std::sync::mpsc::TryRecvError::Empty) => return Some(out),
                         Err(std::sync::mpsc::TryRecvError::Disconnected) => return if out.is_empty() { None } else { Some(out) },
@@ -341,6 +345,7 @@ impl ImportRun {
             }
             #[cfg(target_arch = "wasm32")]
             Runner::Inline { job, queue, files } => {
+                let _ = session;
                 if self.cancel.load(Ordering::Relaxed) {
                     return None;
                 }
@@ -530,7 +535,7 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
     let Some(run) = task.run.as_mut() else { return };
     // While Move Files to Trash is at work, the readied batches wait here and go in afterwards: a
     // batch may restore a photo whose file is leaving.
-    let batches = if app.trash_run.is_some() { Some(Vec::new()) } else { run.next_batches() };
+    let batches = if app.trash_run.is_some() { Some(Vec::new()) } else { run.next_batches(&app.session) };
     let finished = batches.is_none();
     // (here the frames do the work, so the next one follows at once)
     #[cfg(target_arch = "wasm32")]

@@ -548,8 +548,6 @@ pub struct LightcraftApp {
     pub(crate) lens_lookup: Option<lens_db::Lookup>,
     /// The files of the last finished background export (`ui.inspect` → `export.last`).
     pub last_export_result: Option<Value>,
-    /// The last slideshow export's end has been told (a toast).
-    pub slideshow_export_reported: bool,
     /// The look the loupe shows while the pointer rests on a preset or profile (set by the
     /// panels each frame; nothing is committed, no history entry).
     pub hover_preview: Option<HoverPreview>,

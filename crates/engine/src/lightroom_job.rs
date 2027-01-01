@@ -177,6 +177,11 @@ pub struct LightroomBatch {
 }
 
 impl LightroomBatch {
+    /// The in-place additions for the import queue to check before commit.
+    pub fn additions(&mut self) -> &mut Prepared {
+        &mut self.normal
+    }
+
     pub fn len(&self) -> usize {
         self.photos.len()
     }
@@ -555,6 +560,8 @@ impl LightroomJob {
         // Each original is looked for once. A missing one is not read: its catalog record is
         // enough for a placeholder, and probing it would only add failed I/O and errors.
         let (mut paths, mut missing_sources, mut cloud_only, mut masters) = (Vec::new(), HashSet::new(), 0, 0usize);
+        let revision = self.import.slideshow_revision.try_read().ok().map(|n| *n);
+        let mut local_missing = Vec::new();
         for p in photos.iter().filter(|p| is_master(p)) {
             if cancel.load(Ordering::Relaxed) {
                 return Some(Err(cancelled()));
@@ -566,6 +573,10 @@ impl LightroomJob {
                 continue;
             }
             if !p.original_is_file() {
+                // A publisher can briefly leave the public name empty while replacing a JPEG.
+                if p.original == lightroom_catalog::Original::Local {
+                    local_missing.push(p.path.clone());
+                }
                 missing_sources.insert(k);
             } else if (self.placeholder)(Path::new(&p.path)) {
                 cloud_only += 1;
@@ -573,7 +584,9 @@ impl LightroomJob {
                 paths.push(p.path.clone());
             }
         }
-        let normal = if paths.is_empty() { Prepared::default() } else { self.import.prepare_files(paths, cancel) };
+        let mut normal = if paths.is_empty() { Prepared::default() } else { self.import.prepare_files(paths, cancel) };
+        normal.lightroom_revision = Some(revision.unwrap_or(0));
+        normal.lightroom_missing = local_missing;
         if cancel.load(Ordering::Relaxed) {
             normal.rollback();
             return Some(Err(cancelled()));
@@ -677,6 +690,8 @@ impl LightroomImport {
         if s.depth > 0 {
             s.skip_auto_write = true;
         }
+        batch.normal.lightroom_revision.get_or_insert(0);
+        batch.normal.verify_add(s);
         if batch.normal.readied().next().is_some() {
             batch.normal.revalidate_add(s);
         }
@@ -685,6 +700,15 @@ impl LightroomImport {
         let Self { steps, apply, now, .. } = self;
         let commits = s.commits();
         let before = steps.run(s, |s| {
+            // A duplicate-only batch can add its first record in apply.batch.
+            // Cover both commits, but never wait for the publisher or hold a
+            // read lock while verifying files.
+            let revision = s.slideshow_revision.clone();
+            let _claim = if batch.normal.scanned == 0 && batch.normal.lightroom_missing.is_empty() {
+                None
+            } else {
+                Some(revision.try_read().map_err(|_| error("Slideshow export changed files during import. Try importing again."))?)
+            };
             let before = s.before_steps(2);
             let files = match crate::import::commit_prepared(s, &options(), now, batch.normal) {
                 Ok(files) => files,
@@ -1478,6 +1502,223 @@ mod tests {
         session.library_identity = Arc::new(());
         session.sync_frames = Default::default();
         assert!(!token.matches(&session));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_withdrawn_slide_is_not_added_as_an_offline_lightroom_original() {
+        let dir = crate::tests::TestDir::new("lightroom-pending-add");
+        let file = dir.join("slide.jpg");
+        let path = file.to_string_lossy().into_owned();
+        for withdrawn in [true, false] {
+            let mut s = crate::Session::new().with_fs();
+            crate::tests_xmp::write_jpeg(&file, None);
+            let mut job = crate::import::ImportJob::new(&mut s, ImportOptions::default()).unwrap();
+            let mut prepared = batch(&s, vec![photo(1, &path, &[])]);
+            prepared.missing_sources.clear();
+            prepared.normal = job.prepare(std::slice::from_ref(&path), &AtomicBool::new(false));
+            *s.slideshow_revision.write().unwrap() += 1;
+            if withdrawn {
+                std::fs::remove_file(&file).unwrap();
+            }
+            let prepared = TestPrepared { start: start(&s, 1), batches: vec![prepared] };
+            let result = commit_prepared(&mut s, prepared);
+            if withdrawn {
+                assert!(s.catalog.photos().next().is_none());
+                assert!(result.is_err());
+                assert!(s.undo.is_empty());
+            } else {
+                result.unwrap();
+                assert!(s.catalog.photos().next().unwrap().content_hash.is_some());
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    mod slideshow_sources {
+        use super::*;
+        use crate::lightroom_catalog::tests::{native_catalog, photo_tables};
+        use crate::lightroom_sqlite::Value as Sql;
+        use std::{fs, sync::mpsc};
+
+        fn job(s: &mut crate::Session, root: &Path) -> LightroomJob {
+            let source = root.join("test.lrcat");
+            let mut tables = photo_tables((root.to_str().unwrap(), ""));
+            tables[2].2[2] = Sql::Text("slide.jpg".into());
+            tables[3].2[3] = Sql::Text("JPG".into());
+            fs::write(&source, native_catalog(&tables)).unwrap();
+            LightroomJob::new(s, source, false).unwrap()
+        }
+
+        fn through_queue(s: &crate::Session, batch: LightroomBatch, cancel: &Arc<AtomicBool>) -> LightroomBatch {
+            let (tx, rx) = mpsc::channel();
+            assert!(tx.send(batch).is_ok());
+            let mut queue = crate::import::ImportQueue::new(rx, |batch| Some(batch.additions()));
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                match queue.try_recv(s, cancel) {
+                    Ok(batch) => return batch,
+                    Err(mpsc::TryRecvError::Empty) if std::time::Instant::now() < until => std::thread::yield_now(),
+                    _ => panic!("missing Lightroom batch"),
+                }
+            }
+        }
+
+        #[test]
+        fn a_duplicate_must_still_match_when_lightroom_adds_its_own_record() {
+            for (late_match, queued) in [(false, true), (true, true), (false, false)] {
+                for (before_queue, replace) in [(true, true), (false, true), (true, false)] {
+                    let dir = crate::tests::TestDir::new("lightroom-duplicate");
+                    let root = dir.join("lr");
+                    fs::create_dir_all(root.join("Photos")).unwrap();
+                    let slide = root.join("Photos").join("slide.jpg");
+                    let other = root.join("other.jpg");
+                    crate::tests_xmp::write_jpeg(&other, None);
+                    let bytes = fs::read(&other).unwrap();
+                    fs::write(&slide, &bytes).unwrap();
+                    let hash = lightcraft_preview::hash_bytes(&bytes).to_string();
+                    let mut s = crate::Session::new().with_fs();
+                    let mut original = Photo::new(
+                        s.catalog.alloc_photo_id(),
+                        Source::File { path: other.to_string_lossy().into() },
+                        "other.jpg",
+                        "JPEG",
+                        32,
+                        24,
+                        "now",
+                    );
+                    original.file_size = bytes.len() as u64;
+                    original.content_hash = Some(hash.clone());
+                    let add = |s: &mut crate::Session| s.commit("existing", Op::AddPhoto { photo: Box::new(original.clone()) }).unwrap();
+                    if !late_match {
+                        add(&mut s);
+                    }
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    let mut job = job(&mut s, &root);
+                    let mut import = LightroomImport::begin(&s, job.start(&cancel).unwrap()).unwrap();
+                    let batch = job.next_batch(&cancel).unwrap().unwrap();
+                    assert_eq!(batch.normal.readied().count(), usize::from(late_match));
+                    let change = || {
+                        if replace {
+                            crate::tests_xmp::write_jpeg(&slide, Some("2025-01-03T13:14:15"));
+                            assert_ne!(fs::read(&slide).unwrap(), bytes);
+                        }
+                    };
+                    if before_queue {
+                        *s.slideshow_revision.write().unwrap() += 1;
+                        change();
+                    }
+                    let batch = if queued { through_queue(&s, batch, &cancel) } else { batch };
+                    if late_match {
+                        add(&mut s);
+                    }
+                    if !before_queue {
+                        *s.slideshow_revision.write().unwrap() += 1;
+                        change();
+                    }
+                    let before = s.catalog.to_snapshot();
+                    let undo = s.undo.len();
+                    let result = import.commit(&mut s, batch);
+                    if replace {
+                        assert!(result.is_err_and(|e| e.to_string().contains("Try importing")));
+                        import.finish(&mut s, false).unwrap();
+                        assert_eq!(s.catalog.to_snapshot(), before);
+                        assert_eq!(s.undo.len(), undo);
+                    } else {
+                        result.unwrap();
+                        import.finish(&mut s, true).unwrap();
+                        let copy = s.catalog.photos().find(|p| p.id != original.id).unwrap();
+                        assert_eq!(copy.content_hash.as_ref(), Some(&hash));
+                        assert_eq!(copy.library_file(), slide.to_str());
+                    }
+                    assert_eq!(fs::read(&other).unwrap(), bytes);
+                }
+            }
+        }
+
+        #[test]
+        fn a_missing_local_original_is_rechecked_when_a_slide_is_published() {
+            for (published, before_queue) in [(true, true), (true, false), (false, true)] {
+                let dir = crate::tests::TestDir::new("lightroom-missing");
+                let root = dir.join("lr");
+                fs::create_dir_all(root.join("Photos")).unwrap();
+                let slide = root.join("Photos").join("slide.jpg");
+                let cancel = Arc::new(AtomicBool::new(false));
+                let mut s = crate::Session::new().with_fs();
+                let mut job = job(&mut s, &root);
+                let mut import = LightroomImport::begin(&s, job.start(&cancel).unwrap()).unwrap();
+                let batch = job.next_batch(&cancel).unwrap().unwrap();
+                let revision = s.slideshow_revision.clone();
+                let publish = || {
+                    let mut writer = revision.write().unwrap();
+                    *writer += 1;
+                    if published {
+                        crate::tests_xmp::write_jpeg(&slide, None);
+                    }
+                };
+                if before_queue {
+                    publish();
+                }
+                let batch = through_queue(&s, batch, &cancel);
+                if !before_queue {
+                    publish();
+                }
+                let result = import.commit(&mut s, batch);
+                if published {
+                    assert!(result.is_err_and(|e| e.to_string().contains("Try importing")));
+                    assert!(s.catalog.photos().next().is_none());
+                    assert!(s.undo.is_empty());
+                } else {
+                    result.unwrap();
+                    assert_eq!(import.finish(&mut s, true).unwrap().report["missing"].as_array().unwrap().len(), 1);
+                }
+            }
+        }
+
+        #[test]
+        fn a_gap_during_jpeg_replacement_is_not_a_missing_lightroom_original() {
+            for at_probe in [false, true] {
+                let dir = crate::tests::TestDir::new("lightroom-gap");
+                let root = dir.join("lr");
+                fs::create_dir_all(root.join("Photos")).unwrap();
+                let slide = root.join("Photos").join("slide.jpg");
+                crate::tests_xmp::write_jpeg(&slide, None);
+                let mut s = crate::Session::new().with_fs();
+                let cancel = Arc::new(AtomicBool::new(false));
+                let mut job = job(&mut s, &root);
+                let mut import = LightroomImport::begin(&s, job.start(&cancel).unwrap()).unwrap();
+                let revision = s.slideshow_revision.clone();
+                let mut publishing = revision.write().unwrap();
+                *publishing += 1;
+                if at_probe {
+                    // The initial lookup succeeded. Move the file before the worker opens it.
+                    job = job.with_placeholder_check(|p| {
+                        fs::rename(p, p.with_extension("saved")).unwrap();
+                        false
+                    });
+                } else {
+                    fs::rename(&slide, slide.with_extension("saved")).unwrap();
+                }
+                let batch = job.next_batch(&cancel).unwrap();
+                fs::rename(slide.with_extension("saved"), &slide).unwrap();
+                drop(publishing);
+                let result = batch.map(|batch| through_queue(&s, batch, &cancel)).and_then(|batch| import.commit(&mut s, batch));
+                assert!(result.is_err_and(|e| e.to_string().contains("Try importing")));
+                import.finish(&mut s, false).unwrap();
+                assert!(s.catalog.photos().next().is_none());
+                assert!(s.undo.is_empty());
+
+                // Retrying reads the restored JPEG. A genuinely absent original
+                // still gets its ordinary offline entry.
+                if !at_probe {
+                    fs::remove_file(&slide).unwrap();
+                }
+                let mut retry = self::job(&mut s, &root);
+                let report = run_sync(&mut s, &mut retry).unwrap();
+                assert_eq!(report["missing"].as_array().unwrap().len(), usize::from(!at_probe));
+                assert_eq!(s.catalog.photos().next().unwrap().content_hash.is_some(), at_probe);
+            }
+        }
     }
 
     #[test]

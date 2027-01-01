@@ -30,6 +30,7 @@ pub fn import_with(s: &mut Session, paths: &[String], opts: &ImportOptions) -> c
 /// duplicates are found across batches); each batch is then [`commit_prepared`] on the session.
 pub struct ImportJob {
     pub opts: ImportOptions,
+    pub(crate) slideshow_revision: std::sync::Arc<std::sync::RwLock<u64>>,
     /// The mode in effect (Copy / Move become Add in a library without its own folder).
     mode: ImportMode,
     lib_dir: Option<PathBuf>,
@@ -108,6 +109,12 @@ pub struct Prepared {
     /// A Cancel left files of the batch undone (they have no item): the batch is not the whole of
     /// what was asked. A Cancel that came after the last file was prepared leaves this `false`.
     pub cut_short: bool,
+    /// Once the queue has handled verification, never retry file reads on the owner thread.
+    pub(super) checked_add: bool,
+    /// Lightroom can create a record even from a failed probe. Remember when it started looking for originals.
+    pub(crate) lightroom_revision: Option<u64>,
+    /// Only local paths are eligible for a second lookup. Keep the original spelling.
+    pub(crate) lightroom_missing: Vec<String>,
     /// What [`ImportJob::prepare`]'s folder walk left out.
     pub skipped: super::types::Skipped,
     pub(super) items: Vec<PreparedItem>,
@@ -544,6 +551,8 @@ pub(super) enum PreparedItem {
     },
     Duplicate {
         path: String,
+        /// A Lightroom content match is itself an in-place addition.
+        slideshow_revision: u64,
         existing: Option<PhotoId>,
         reason: &'static str,
         hash: Option<String>,
@@ -825,6 +834,7 @@ impl Prepared {
                 }
                 items.push(PreparedItem::Duplicate {
                     path,
+                    slideshow_revision: info.slideshow_revision,
                     existing: Some(existing),
                     reason: if existing_path.is_some() { "path" } else { "content" },
                     hash: info.content_hash,
@@ -1198,6 +1208,7 @@ impl ImportJob {
         let scan_reader = super::negative_read::ScanReader::new(s, &opts);
         let header_probe = if opts.headers_only && mode == ImportMode::Add { s.media.header_probe.clone() } else { None };
         Ok(ImportJob {
+            slideshow_revision: s.slideshow_revision.clone(),
             seq: Some(opts.rename_start.max(1)),
             opts,
             mode,
@@ -1428,6 +1439,7 @@ impl ImportJob {
                 Some((id, _, _)) => {
                     out.items.push(PreparedItem::Duplicate {
                         path: f,
+                        slideshow_revision: 0,
                         existing: Some(id),
                         reason: "path",
                         hash: None,
@@ -1452,6 +1464,7 @@ impl ImportJob {
                 let format = self.local_files.get(&f).map(|(_, format)| format.clone());
                 return PreparedItem::Duplicate {
                     path: f,
+                    slideshow_revision: 0,
                     existing: *existing,
                     reason: "content",
                     hash,
@@ -1582,11 +1595,15 @@ impl ImportJob {
         let mut originals = HashMap::new();
         let (todo, mut changed) = self.sort_by_library(files, cancel, &mut out);
 
+        // A busy publisher advances the revision before releasing its lock.
+        // Zero then forces verification at commit, even for a cached probe.
+        let slideshow_revision = self.slideshow_revision.try_read().map_or(0, |revision| *revision);
         // files a preceding scan already probed are not read again (a network share is slow to read),
         // as long as they are still there, as they were: a file gone or changed since is probed again
         let cached = reusable_probes(&todo, &mut self.cache, cancel, |seen, info| {
             // (the web's files are not std::fs files: kept as probed)
-            cfg!(target_arch = "wasm32") || matches!(seen, Seen::At { is_file: true, len } if len == info.file_size)
+            cfg!(target_arch = "wasm32")
+                || (info.slideshow_revision == slideshow_revision && matches!(seen, Seen::At { is_file: true, len } if len == info.file_size))
         });
         let missing: Vec<String> = todo.iter().zip(&cached).filter(|(_, c)| c.is_none()).map(|(f, _)| f.clone()).collect();
         // Reading the files is the slow part of adding them where they are: it is counted on its
@@ -1619,6 +1636,7 @@ impl ImportJob {
                     continue;
                 }
             };
+            info.slideshow_revision = slideshow_revision;
             // (this file's place in the lookups above: files that failed to probe have none)
             let found_sidecar = found.next().flatten();
             if let Some(item) = self.changed_deleted_path(&path, &info) {
@@ -1679,6 +1697,7 @@ impl ImportJob {
                 self.done.fetch_add(1, Relaxed);
                 plan.slots.push(Slot::Item(PreparedItem::Duplicate {
                     path,
+                    slideshow_revision: info.slideshow_revision,
                     existing,
                     reason: "content",
                     hash: Some(hash),
@@ -1851,6 +1870,7 @@ impl ImportJob {
                 Ok(check) if check.stamp.is_some() && check.content_matches == Some(true) => {
                     *item = PreparedItem::Duplicate {
                         path: std::mem::take(path),
+                        slideshow_revision: 0,
                         existing: Some(id),
                         reason: "content",
                         hash: Some(hash),

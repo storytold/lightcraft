@@ -64,7 +64,7 @@ pub struct LightroomTask {
     path: PathBuf,
     cancel: Arc<AtomicBool>,
     progress: LightroomProgress,
-    rx: mpsc::Receiver<Message>,
+    rx: lightcraft_engine::import::ImportQueue<Message>,
     phase: Phase,
     cancelled: bool,
     guard: TaskGuard,
@@ -75,6 +75,13 @@ pub struct LightroomTask {
     pending: Option<Value>,
     /// Photos added by batches accepted by the catalog.
     added: usize,
+}
+
+fn message_queue(rx: mpsc::Receiver<Message>) -> lightcraft_engine::import::ImportQueue<Message> {
+    lightcraft_engine::import::ImportQueue::new(rx, |message| match message {
+        Message::Batch(Ok(prepared)) => Some(prepared.additions()),
+        _ => None,
+    })
 }
 
 impl LightroomTask {
@@ -104,7 +111,7 @@ impl LightroomTask {
             path,
             cancel,
             progress,
-            rx,
+            rx: message_queue(rx),
             phase: Phase::Reading,
             cancelled: false,
             guard,
@@ -882,9 +889,10 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
         return;
     }
     for _ in 0..BATCHES_PER_FRAME {
-        let message = match task.rx.try_recv() {
+        let message = match task.rx.try_recv(&app.session, &task.cancel) {
             Ok(message) => message,
             Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
                 task.refresh();
                 app.lightroom = Some(task);
                 return;
@@ -1051,7 +1059,7 @@ fn finish(app: &mut LightcraftApp, ctx: &egui::Context, mut task: LightroomTask,
         task.cancel.store(true, Ordering::Relaxed);
     }
     let (tx, rx) = mpsc::channel();
-    task.rx = rx;
+    task.rx = message_queue(rx);
     task.enter(Phase::Committing);
     let mut finalization = None;
     let finished = app.session.execute_fn("library.importLightroom", |s| {

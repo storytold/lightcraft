@@ -983,12 +983,25 @@ impl Session {
         }
     }
 
+    /// A JPEG export watches changes to this catalog, not a replacement catalog's existing originals.
+    pub fn jpeg_export_active(&self) -> bool {
+        Arc::strong_count(&self.jpeg_exports) > 1
+    }
+
+    fn check_jpeg_export(&self) -> Result<()> {
+        if self.jpeg_export_active() {
+            return Err(EngineError::Other("Try switching libraries again after the JPEG slideshow export finishes".into()));
+        }
+        Ok(())
+    }
+
     /// Check, without closing the library open now, that [`Session::open_library`] can be expected
     /// to open `dir`: not a Lightroom catalog, not some other file, a readable folder (or one not
     /// made yet), not locked by another program. Returns the library folder ([`resolve_dir`]).
     /// Nothing is created; a library folder that exists gets its lock taken and released again.
     /// Opening can still fail afterwards (a damaged catalog, a disk going away).
     pub fn check_library(&self, dir: impl AsRef<Path>) -> Result<PathBuf> {
+        self.check_jpeg_export()?;
         let input = dir.as_ref().to_path_buf();
         if let Some(place) = crate::lightroom_folder::lightroom_catalog_at(&input) {
             return Err(EngineError::LightroomCatalog { path: input.clone(), catalog: place.catalog });
@@ -1040,6 +1053,7 @@ impl Session {
     }
 
     fn open_library_at(&mut self, dir: &Path, seed_demo: bool, save_view: bool) -> Result<&LoadReport> {
+        self.check_jpeg_export()?;
         #[cfg(not(target_arch = "wasm32"))]
         let whites = self.smart_whites.clone();
         #[cfg(not(target_arch = "wasm32"))]
@@ -1105,6 +1119,7 @@ impl Session {
     /// this session's catalog. Not locked: the host guards against a second opener (see
     /// [`Session::open_library`] for directories).
     pub fn open_library_in(&mut self, stores: LibraryStores, seed_demo: bool) -> Result<&LoadReport> {
+        self.check_jpeg_export()?;
         #[cfg(not(target_arch = "wasm32"))]
         let whites = self.smart_whites.clone();
         self.open_stores(

@@ -69,12 +69,21 @@ pub fn open_file_change_time(file: &std::fs::File) -> Option<i64> {
     win32::open_file_change_time(file)
 }
 
+/// Move the entry opened with DELETE access on the same volume only if the destination is free.
+#[cfg(windows)]
+pub use win32::rename_exclusive;
+
 /// Discard a newly created output by its open handle, never by a possibly reused name.
 /// The file is deleted when the last open handle closes.
 #[cfg(windows)]
 pub fn discard_open_output(file: &std::fs::File) -> std::io::Result<()> {
     win32::discard_open_output(file)
 }
+
+/// Mark a file opened with DELETE access for removal when the last handle closes.
+/// The disposition applies to the entry this handle opened, including a link opened without following it.
+#[cfg(windows)]
+pub use win32::discard_delete_handle;
 
 /// Reopen an open file for reading only by its handle, never by path.
 ///
@@ -146,6 +155,52 @@ mod win32 {
     /// The longest profile name read, in bytes (names are file names in the colour directory).
     const MAX_NAME_BYTES: u32 = 64 << 10;
 
+    // Make ordinary paths absolute before adding a verbatim prefix. The destination
+    // need not exist.
+    pub(super) fn wide_path(path: &std::path::Path) -> std::io::Result<Vec<u16>> {
+        use std::os::windows::ffi::OsStrExt;
+        use std::path::{Component, Prefix};
+
+        let path = std::path::absolute(path)?;
+        let Some(Component::Prefix(prefix)) = path.components().next() else {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        };
+        let (start, skip) = match prefix.kind() {
+            Prefix::Disk(_) => (r"\\?\", 0),
+            Prefix::UNC(..) => (r"\\?\UNC\", 2),
+            _ => ("", 0), // Already verbatim or in a device namespace.
+        };
+        let mut name: Vec<_> = start.encode_utf16().chain(path.as_os_str().encode_wide().skip(skip)).collect();
+        if name.contains(&0) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        name.push(0);
+        Ok(name)
+    }
+
+    pub fn rename_exclusive(file: &std::fs::File, to: &std::path::Path) -> std::io::Result<()> {
+        use windows_sys::Win32::Storage::FileSystem::{FILE_RENAME_INFO, FileRenameInfo, SetFileInformationByHandle};
+
+        let name = wide_path(to)?;
+        let bytes = size_of_val(name.as_slice());
+        let size = u32::try_from(size_of::<FILE_RENAME_INFO>() + bytes).map_err(|_| std::io::ErrorKind::InvalidInput)?;
+        // Zero flags refuse replacement. RootDirectory is null for our absolute path.
+        let mut buffer = vec![0usize; (size as usize).div_ceil(size_of::<usize>())];
+        let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+        // SAFETY: usize aligns the header (including HANDLE). The allocation includes
+        // the entire UTF-16 tail and NUL, which FileNameLength excludes. Both the
+        // buffer and the verified source handle live through the synchronous call.
+        let ok = unsafe {
+            (*info).FileNameLength = (bytes - size_of::<u16>()) as u32;
+            std::ptr::copy_nonoverlapping(name.as_ptr(), (&raw mut (*info).FileName).cast::<u16>(), name.len());
+            SetFileInformationByHandle(file.as_raw_handle(), FileRenameInfo, info.cast(), size)
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     pub fn open_file_id(file: &std::fs::File) -> Option<(u64, [u8; 16])> {
         let mut info = FILE_ID_INFO::default();
         // SAFETY: the open File owns the handle for the call, and the writable buffer has exactly
@@ -187,6 +242,22 @@ mod win32 {
         // SAFETY: a successful ReOpenFile returns a new owned handle to close exactly once.
         drop(unsafe { OwnedHandle::from_raw_handle(handle) });
         Ok(())
+    }
+
+    pub fn discard_delete_handle(file: &std::fs::File) -> std::io::Result<()> {
+        use windows_sys::Win32::Storage::FileSystem::{FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle};
+
+        let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+        // SAFETY: File keeps the handle alive and info is the input buffer for FileDispositionInfo.
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FileDispositionInfo,
+                std::ptr::from_ref(&info).cast(),
+                size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        };
+        if ok == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
     }
 
     pub fn reopen_read_only(file: &std::fs::File) -> std::io::Result<std::fs::File> {
@@ -402,6 +473,22 @@ mod win32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn exclusive_rename_preserves_long_and_verbatim_names() {
+        use std::path::Path;
+        for (path, expected) in [
+            (r"C:\slides\a.jpg", r"\\?\C:\slides\a.jpg"),
+            (r"\\server\share\a.jpg", r"\\?\UNC\server\share\a.jpg"),
+            (r"\\?\UNC\server\share\a.jpg", r"\\?\UNC\server\share\a.jpg"),
+            (r"\\?\C:\slides\a.jpg", r"\\?\C:\slides\a.jpg"),
+        ] {
+            let wide = win32::wide_path(Path::new(path)).unwrap();
+            assert_eq!(String::from_utf16(&wide).unwrap(), format!("{expected}\0"));
+        }
+        assert!(win32::wide_path(Path::new("bad\0name")).is_err());
+    }
 
     #[test]
     fn no_window_is_unknown() {

@@ -1,3 +1,5 @@
+use std::sync::atomic::AtomicBool;
+
 use super::defaults::{LookDefaults, apply_import_defaults_with};
 use super::files::copy_into;
 use super::job::{
@@ -334,11 +336,15 @@ fn back_up(
 }
 
 fn has_verified_content(path: &str, hash: Option<&str>, check: Option<&RestoreCheck>) -> bool {
+    verify_content(path, hash, check, &AtomicBool::new(false))
+}
+
+fn verify_content(path: &str, hash: Option<&str>, check: Option<&RestoreCheck>, cancel: &AtomicBool) -> bool {
     let (Some(hash), Some(stamp)) = (hash, restore_stamp(path)) else { return false };
     if let Some(matches) = check.and_then(|check| check.content_matches(path, hash, stamp)) {
         return matches;
     }
-    crate::cmd::missing::file_hash(path).as_deref() == Some(hash) && restore_stamp(path) == Some(stamp)
+    crate::cmd::missing::file_hash_cancellable(path, cancel).as_deref() == Some(hash) && restore_stamp(path) == Some(stamp)
 }
 
 /// Restore follows the matching content when the old name is missing or has been reused.
@@ -625,6 +631,7 @@ fn ready_duplicate(
     };
     PreparedItem::Duplicate {
         path: if relocate { ready.stored } else { ready.path },
+        slideshow_revision: ready.info.slideshow_revision,
         existing: Some(id),
         reason: "content",
         hash: ready.info.content_hash,
@@ -913,7 +920,15 @@ fn restore_by_origin(s: &Session, ready: ReadyFile, id: PhotoId, cleanup: &mut V
         owner: id,
         owner_hash: s.catalog.photo(id).and_then(|photo| crate::cmd::missing::stored_hash(photo)).map(str::to_owned),
     });
-    PreparedItem::Duplicate { path: ready.path, existing: Some(id), reason: "content", hash: Some(raw), restore: RestoreTarget::Keep, file: None }
+    PreparedItem::Duplicate {
+        path: ready.path,
+        slideshow_revision: ready.info.slideshow_revision,
+        existing: Some(id),
+        reason: "content",
+        hash: Some(raw),
+        restore: RestoreTarget::Keep,
+        file: None,
+    }
 }
 
 fn existing_hashes(s: &Session) -> HashMap<String, PhotoId> {
@@ -1042,10 +1057,181 @@ pub(super) fn reassign_twins(prepared: &mut Prepared, skipped: &std::collections
     prepared.items = items;
 }
 
+// A slide can be withdrawn or replaced after probing, even through a link.
+// Only a matching hash renews an in-place probe. Never hold the revision
+// lock across a read or give the worker ownership of any placed files.
+struct AddCheck {
+    revision: u64,
+    sources: Vec<(usize, String, String)>,
+    missing: Vec<String>,
+}
+
+impl PreparedItem {
+    fn add_source(&self, lightroom: Option<u64>) -> Option<(&str, Option<&str>, u64)> {
+        match self {
+            Self::Ready(file) if file.path == file.stored => Some((&file.path, file.info.content_hash.as_deref(), file.info.slideshow_revision)),
+            Self::Duplicate { path, reason: "content", hash, slideshow_revision, .. } if lightroom.is_some() => {
+                Some((path, hash.as_deref(), *slideshow_revision))
+            }
+            // A failed probe has no hash to recheck. Lightroom can otherwise
+            // turn that failure into an offline record after a rollback.
+            Self::Failed(path, _) => Some((path, None, lightroom?)),
+            _ => None,
+        }
+    }
+}
+
+impl AddCheck {
+    fn new(s: &Session, prepared: &Prepared) -> Option<Self> {
+        let revision = *s.slideshow_revision.try_read().ok()?;
+        let sources: Vec<_> = prepared
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, item)| {
+                let (path, hash, before) = item.add_source(prepared.lightroom_revision)?;
+                if before == revision {
+                    return None;
+                }
+                Some((i, path.to_owned(), hash?.to_owned()))
+            })
+            .collect();
+        let missing = if prepared.lightroom_revision != Some(revision) { prepared.lightroom_missing.clone() } else { Vec::new() };
+        (!sources.is_empty() || !missing.is_empty()).then_some(Self { revision, sources, missing })
+    }
+
+    fn verify(mut self, cancel: &AtomicBool) -> Self {
+        self.sources.retain(|(_, path, hash)| !cancel.load(std::sync::atomic::Ordering::Relaxed) && verify_content(path, Some(hash), None, cancel));
+        self.missing.retain(|path| !cancel.load(std::sync::atomic::Ordering::Relaxed) && matches!(Path::new(path).try_exists(), Ok(false)));
+        self
+    }
+
+    fn apply(self, prepared: &mut Prepared) {
+        // Renew a missing-file decision only when every local name is still
+        // absent. A failed read of a previously present file needs a retry.
+        if !self.missing.is_empty()
+            && self.missing == prepared.lightroom_missing
+            && !prepared.items.iter().any(|item| matches!(item, PreparedItem::Failed(..)))
+        {
+            prepared.lightroom_revision = Some(self.revision);
+        }
+        for (i, path, hash) in self.sources {
+            let Some(item) = prepared.items.get_mut(i) else { continue };
+            if let Some((source, Some(expected), _)) = item.add_source(prepared.lightroom_revision)
+                && source == path
+                && expected == hash
+            {
+                match item {
+                    PreparedItem::Ready(file) => file.info.slideshow_revision = self.revision,
+                    PreparedItem::Duplicate { slideshow_revision, .. } => *slideshow_revision = self.revision,
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+/// The import, Synchronize Folder and Lightroom all commit batches between
+/// frames. Keep subsequent messages queued while a stale batch is rechecked.
+pub struct ImportQueue<T> {
+    rx: std::sync::mpsc::Receiver<T>,
+    batch: fn(&mut T) -> Option<&mut Prepared>,
+    pending: Option<Box<(T, std::sync::mpsc::Receiver<AddCheck>)>>,
+    cancelled_check: bool,
+}
+
+impl<T> ImportQueue<T> {
+    pub fn new(rx: std::sync::mpsc::Receiver<T>, batch: fn(&mut T) -> Option<&mut Prepared>) -> Self {
+        Self { rx, batch, pending: None, cancelled_check: false }
+    }
+
+    /// The original worker may have counted its last file before this check started.
+    pub fn cancelled_check(&self) -> bool {
+        self.cancelled_check
+    }
+
+    /// Never wait for a drive. Cancellation or a failed worker leaves stale
+    /// entries unverified, so commit rejects them without retrying the read.
+    pub fn try_recv(&mut self, s: &Session, cancel: &std::sync::Arc<AtomicBool>) -> Result<T, std::sync::mpsc::TryRecvError> {
+        use std::sync::atomic::Ordering::Relaxed;
+        use std::sync::mpsc::TryRecvError;
+        if let Some(mut pending) = self.pending.take() {
+            match pending.1.try_recv() {
+                Ok(check) if !cancel.load(Relaxed) => {
+                    if let Some(batch) = (self.batch)(&mut pending.0) {
+                        check.apply(batch);
+                    }
+                }
+                Err(TryRecvError::Empty) if !cancel.load(Relaxed) => {
+                    self.pending = Some(pending);
+                    return Err(TryRecvError::Empty);
+                }
+                _ => self.cancelled_check |= cancel.load(Relaxed),
+            }
+            return Ok(pending.0);
+        }
+        let mut next = self.rx.try_recv()?;
+        let Some(batch) = (self.batch)(&mut next) else { return Ok(next) };
+        batch.checked_add = true;
+        if let Some(check) = AddCheck::new(s, batch) {
+            if cancel.load(Relaxed) {
+                self.cancelled_check = true;
+                return Ok(next);
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            let cancel = cancel.clone();
+            if let Err(e) = std::thread::Builder::new().name("lc-import-check".into()).spawn(move || {
+                let _ = tx.send(check.verify(&cancel));
+            }) {
+                log::warn!("import: could not start file verification: {e}");
+                return Ok(next);
+            }
+            self.pending = Some(Box::new((next, rx)));
+            return Err(TryRecvError::Empty);
+        }
+        Ok(next)
+    }
+}
+
+fn check_add_sources(s: &Session, prepared: &mut Prepared) -> crate::Result<Option<u64>> {
+    let revision = s.slideshow_revision.try_read().ok().map(|n| *n);
+    if !prepared.lightroom_missing.is_empty() && prepared.lightroom_revision != revision {
+        return Err(crate::EngineError::Other("Slideshow export changed files during import. Try importing again.".into()));
+    }
+    let mut checked = None;
+    for item in &mut prepared.items {
+        let Some((path, _, before)) = item.add_source(prepared.lightroom_revision) else { continue };
+        if revision == Some(before) {
+            checked = revision;
+        } else {
+            let reason = "Could not verify the file during slideshow export. Try importing it again.";
+            if prepared.lightroom_revision.is_some() {
+                return Err(crate::EngineError::Other(format!("{path}: {reason}")));
+            }
+            *item = PreparedItem::Failed(path.to_owned(), reason.into());
+        }
+    }
+    Ok(checked)
+}
+
+impl Prepared {
+    // Direct synchronous callers do both halves here. A queued batch never
+    // falls back to a file read, even if another slide changed meanwhile.
+    pub(crate) fn verify_add(&mut self, s: &Session) {
+        if !self.checked_add {
+            if let Some(check) = AddCheck::new(s, self) {
+                check.verify(&AtomicBool::new(false)).apply(self);
+            }
+            self.checked_add = true;
+        }
+    }
+}
+
 /// The catalog half of an import: add the photos [`ImportJob::prepare`] readied (one undoable op;
 /// a Move's sources are removed once it is saved). On a failed commit a Move's placed files are
 /// taken back.
-pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepared: Prepared) -> crate::Result<ImportReport> {
+pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, mut prepared: Prepared) -> crate::Result<ImportReport> {
+    prepared.verify_add(s);
     let mut cleanup = ImportCleanup::default();
     let committed = commit_batch(s, opts, now, prepared, &mut cleanup);
     // (also after a failed commit: a Move's placed files are taken back)
@@ -1071,6 +1257,7 @@ pub fn commit_batch(
     mut prepared: Prepared,
     cleanup: &mut ImportCleanup,
 ) -> crate::Result<ImportReport> {
+    let checked = check_add_sources(s, &mut prepared)?;
     check_promotions(s, &mut prepared);
     let now = now.to_string();
     let mut report = ImportReport { scanned: prepared.scanned, skipped: prepared.skipped, ..Default::default() };
@@ -1117,7 +1304,7 @@ pub fn commit_batch(
                 report.promoted.insert(id.0);
             }
             PreparedItem::UnverifiedDngPath { id, path, hash } => unverified_dng_paths.push((id, path, hash)),
-            PreparedItem::Duplicate { path, existing, reason, hash, restore, file } => {
+            PreparedItem::Duplicate { path, existing, reason, hash, restore, file, .. } => {
                 if let Some(id) = existing
                     && prepared.hashes.get(&id).is_some_and(|read| hash.as_deref() == Some(read.hash.as_str()))
                     && !confirmed_hashes.contains(&id)
@@ -1307,7 +1494,19 @@ pub fn commit_batch(
         ("Add", report.imported.len().max(1))
     };
     if !ops.is_empty()
-        && let Err(e) = upgraded.and_then(|()| s.commit(&format!("{verb} {n} Photo{}", if n == 1 { "" } else { "s" }), Op::Batch { ops }))
+        && let Err(e) = upgraded.and_then(|()| {
+            let revision = s.slideshow_revision.clone();
+            let _claim = checked
+                .map(|before| {
+                    revision
+                        .try_read()
+                        .ok()
+                        .filter(|now| **now == before)
+                        .ok_or_else(|| crate::EngineError::Other("Slideshow export changed files during import. Try importing again.".into()))
+                })
+                .transpose()?;
+            s.commit(&format!("{verb} {n} Photo{}", if n == 1 { "" } else { "s" }), Op::Batch { ops })
+        })
     {
         // nothing was catalogued: the cleanup takes the moves back (their sources were never touched)
         cleanup.placed.extend(batch.cleanup.placed);
@@ -1814,6 +2013,93 @@ mod clock_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn catalog_commit_never_rechecks_a_stale_add_itself() {
+        let dir = crate::tests::TestDir::new("stale-add");
+        let file = dir.join("photo.jpg");
+        crate::tests_xmp::write_jpeg(&file, None);
+        let mut s = Session::new().with_fs();
+        let opts = ImportOptions { mode: crate::import::ImportMode::Add, ..Default::default() };
+        let mut job = crate::import::ImportJob::new(&mut s, opts.clone()).unwrap();
+        let batch = job.prepare(&[file.to_string_lossy().into_owned()], &std::sync::atomic::AtomicBool::new(false));
+        *s.slideshow_revision.write().unwrap() += 1;
+        let report = commit_batch(&mut s, &opts, job.now(), batch, &mut ImportCleanup::default()).unwrap();
+        assert!(report.imported.is_empty(), "only a worker can renew the stale probe");
+        assert_eq!(report.failed.len(), 1);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn overlapping_add_waits_in_order_and_only_renews_unchanged_files() {
+        use std::sync::{Arc, mpsc};
+        let dir = crate::tests::TestDir::new("queued-add");
+        let (slide, other) = (dir.join("slide.jpg"), dir.join("other.jpg"));
+        let paths = [slide.to_string_lossy().into_owned(), other.to_string_lossy().into_owned()];
+        let cancel = Arc::new(AtomicBool::new(false));
+        for change_again in [false, true] {
+            crate::tests_xmp::write_jpeg(&slide, Some("2025-01-01T10:00:00"));
+            crate::tests_xmp::write_jpeg(&other, None);
+            let mut s = Session::new().with_fs();
+            let opts = ImportOptions::default();
+            let mut job = crate::import::ImportJob::new(&mut s, opts.clone()).unwrap();
+            let batch = job.prepare(&paths, &cancel);
+            *s.slideshow_revision.write().unwrap() += 1;
+            crate::tests_xmp::write_jpeg(&slide, Some("2024-01-01T10:00:00"));
+            let (tx, rx) = mpsc::channel();
+            tx.send(batch).unwrap();
+            tx.send(Prepared::default()).unwrap();
+            drop(tx);
+            let mut queue = ImportQueue::new(rx, |batch| Some(batch));
+            assert!(matches!(queue.try_recv(&s, &cancel), Err(mpsc::TryRecvError::Empty)));
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let checked = loop {
+                match queue.try_recv(&s, &cancel) {
+                    Ok(batch) => break batch,
+                    Err(mpsc::TryRecvError::Empty) if std::time::Instant::now() < until => std::thread::yield_now(),
+                    other => panic!("missing batch: {other:?}"),
+                }
+            };
+            assert!(queue.try_recv(&s, &cancel).unwrap().is_empty());
+            assert!(!queue.cancelled_check());
+            assert!(matches!(queue.try_recv(&s, &cancel), Err(mpsc::TryRecvError::Disconnected)));
+            if change_again {
+                *s.slideshow_revision.write().unwrap() += 1;
+            }
+            let report = commit_prepared(&mut s, &opts, job.now(), checked).unwrap();
+            assert_eq!(report.failed[0].0, paths[0]);
+            assert_eq!(report.imported.len(), usize::from(!change_again));
+            assert_eq!(s.catalog.photos().next().and_then(|photo| photo.library_file()), (!change_again).then_some(paths[1].as_str()));
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn cancelling_a_stalled_add_releases_the_queue_and_discards_late_verification() {
+        use std::sync::{Arc, mpsc};
+        let dir = crate::tests::TestDir::new("cancel-add-check");
+        let file = dir.join("photo.jpg");
+        crate::tests_xmp::write_jpeg(&file, None);
+        let mut s = Session::new().with_fs();
+        let opts = ImportOptions::default();
+        let mut job = crate::import::ImportJob::new(&mut s, opts.clone()).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let batch = job.prepare(&[file.to_string_lossy().into_owned()], &cancel);
+        *s.slideshow_revision.write().unwrap() += 1;
+        let check = AddCheck::new(&s, &batch).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut queue = ImportQueue::new(mpsc::channel().1, |batch| Some(batch));
+        queue.pending = Some(Box::new((batch, rx)));
+        assert!(matches!(queue.try_recv(&s, &cancel), Err(mpsc::TryRecvError::Empty)));
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        let batch = queue.try_recv(&s, &cancel).unwrap();
+        assert!(queue.cancelled_check());
+        assert!(tx.send(check).is_err());
+        let report = commit_batch(&mut s, &opts, job.now(), batch, &mut ImportCleanup::default()).unwrap();
+        assert!(report.imported.is_empty());
+        assert_eq!(report.failed.len(), 1);
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]

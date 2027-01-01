@@ -1231,6 +1231,10 @@ pub struct Session {
     /// Serialize duplicate claims with ownership changes. Workers resolve any new paths off the UI thread.
     cleanup_identity: Arc<std::sync::Mutex<()>>,
     cleanup_changes: Vec<std::sync::mpsc::Sender<(PhotoId, Option<String>)>>,
+    /// File changes a JPEG sequence can make between probing an Add and committing it.
+    slideshow_revision: Arc<std::sync::RwLock<u64>>,
+    /// Each prepared JPEG sequence holds the current library until it can no longer touch files.
+    jpeg_exports: Arc<()>,
     /// The last Synchronize Folder scan, which `folder.synchronize` acts on while it is current
     /// (see [`Session::take_folder_changes`]).
     pub folder_changes: Option<sync::FolderChanges>,
@@ -1246,6 +1250,10 @@ pub struct Session {
     pub activity: activity::Activity,
     /// The last (or running) slideshow export (`slideshow.export`).
     pub slideshow_export: Option<std::sync::Arc<slideshow_export::ExportRun>>,
+    /// Completed exports remain addressable by task ID after another export starts.
+    pub recent_slideshow_exports: std::collections::VecDeque<std::sync::Arc<slideshow_export::ExportRun>>,
+    /// UI sessions keep unread notices when the corresponding task IDs expire.
+    pub pending_slideshow_notices: Option<std::collections::VecDeque<slideshow_export::ExportNotice>>,
     /// The last (or running) Build Previews.
     pub preview_build: Option<std::sync::Arc<cmd::previews::PreviewBuild>>,
     /// Configured Immich servers (persisted per user in the config folder, never in the library).
@@ -1497,6 +1505,8 @@ impl Session {
             import_claims: Default::default(),
             cleanup_identity: Arc::default(),
             cleanup_changes: Vec::new(),
+            slideshow_revision: Arc::default(),
+            jpeg_exports: Arc::default(),
             folder_changes: None,
             sync_frames: Default::default(),
             folder_scans: Default::default(),
@@ -1521,6 +1531,8 @@ impl Session {
             #[cfg(not(target_arch = "wasm32"))]
             queued_follow_ups: Vec::new(),
             slideshow_export: None,
+            recent_slideshow_exports: Default::default(),
+            pending_slideshow_notices: None,
             import_defaults: import::ImportDefaults::default(),
             cache_mb: 0,
             disk_alert: Default::default(),
@@ -1971,7 +1983,7 @@ impl Session {
         self.apply_through(op, Catalog::apply, true, None)
     }
 
-    /// Track paths that can gain or lose an owner during duplicate cleanup.
+    /// Track paths that can gain or lose an owner while a worker manages files.
     fn track_cleanup_ownership(&self, op: &Op, ownership: &mut Vec<PhotoId>) {
         if !self.cleanup_changes.is_empty() {
             match op {
@@ -2150,7 +2162,7 @@ impl Session {
             Some(
                 self.cleanup_identity
                     .try_lock()
-                    .map_err(|_| EngineError::Other("Duplicate cleanup is in progress. Try again when it finishes.".into()))?,
+                    .map_err(|_| EngineError::Other("File cleanup or slideshow publication is in progress. Try again when it finishes.".into()))?,
             )
         };
         let applied = {

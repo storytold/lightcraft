@@ -970,6 +970,9 @@ pub struct UiState {
     /// stays beside it.
     #[serde(skip)]
     pub metadata_failed_toast: Option<(String, f64)>,
+    /// A slideshow export warning or failure, with its own expiry so later toasts leave recovery paths readable.
+    #[serde(skip)]
+    pub slideshow_recovery_toast: Option<(String, f64)>,
     /// The result of the last Find Missing Photos (it searches in the background).
     #[serde(skip)]
     pub last_find_missing: Option<serde_json::Value>,
@@ -1380,6 +1383,7 @@ impl Default for UiState {
             legacy_subject_noticed: false,
             kept_wb_toast: None,
             metadata_failed_toast: None,
+            slideshow_recovery_toast: None,
             last_find_missing: None,
             last_find_missing_result: None,
             #[cfg(test)]

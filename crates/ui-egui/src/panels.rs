@@ -126,15 +126,18 @@ fn toast_id() -> egui::Id {
     egui::Id::unique("toast")
 }
 
-/// What the HUD toast shows at `now` (seconds of app time) and when it ends: the toast, then the warning that a
-/// command's photo could not be read, then the photos whose metadata couldn't be read from or saved to file, on separate
-/// lines, each only while it has not expired. They are set apart so a toast set while a warning shows neither replaces
-/// it nor cuts it short.
+/// What the HUD toast shows at `now` (seconds of app time) and when it ends. Warnings use separate lines and
+/// expiries so a new toast cannot replace them or cut them short.
 pub(crate) fn shown_toast(ui: &crate::state::UiState, now: f64) -> Option<(String, f64)> {
     fn line(t: &Option<(String, f64)>) -> Option<(&str, f64)> {
         t.as_ref().map(|(text, until)| (text.as_str(), *until))
     }
-    let lines = [ui.toast.as_ref().map(|(text, until, _)| (text.as_str(), *until)), line(&ui.kept_wb_toast), line(&ui.metadata_failed_toast)];
+    let lines = [
+        ui.toast.as_ref().map(|(text, until, _)| (text.as_str(), *until)),
+        line(&ui.kept_wb_toast),
+        line(&ui.metadata_failed_toast),
+        line(&ui.slideshow_recovery_toast),
+    ];
     let lines: Vec<(&str, f64)> = lines.into_iter().flatten().filter(|(_, until)| now <= *until).collect();
     // (the fade belongs to what stays longest)
     let until = lines.iter().map(|(_, until)| *until).reduce(f64::max)?;
@@ -161,9 +164,17 @@ pub fn toast(app: &mut LightcraftApp, ctx: &egui::Context) {
     if app.ui.metadata_failed_toast.as_ref().is_some_and(|(_, until)| now > *until) {
         app.ui.metadata_failed_toast = None;
     }
+    if app.ui.slideshow_recovery_toast.as_ref().is_some_and(|(_, until)| now > *until) {
+        app.ui.slideshow_recovery_toast = None;
+    }
     let Some((text, until)) = shown_toast(&app.ui, now) else { return };
-    let ends = [app.ui.toast.as_ref().map(|t| t.1), app.ui.kept_wb_toast.as_ref().map(|t| t.1), app.ui.metadata_failed_toast.as_ref().map(|t| t.1)]
-        .map(|e| e.map_or(0, f64::to_bits));
+    let ends = [
+        app.ui.toast.as_ref().map(|t| t.1),
+        app.ui.kept_wb_toast.as_ref().map(|t| t.1),
+        app.ui.metadata_failed_toast.as_ref().map(|t| t.1),
+        app.ui.slideshow_recovery_toast.as_ref().map(|t| t.1),
+    ]
+    .map(|e| e.map_or(0, f64::to_bits));
     let label = app.ui.toast.as_ref().and_then(|(_, _, label)| *label);
     let Some(canvas) = app.canvas_rect else { return };
     // a slideshow's playback controls sit at the bottom: the toast goes to the top there, clear of them
@@ -189,6 +200,7 @@ pub fn toast(app: &mut LightcraftApp, ctx: &egui::Context) {
         app.ui.toast = None;
         app.ui.kept_wb_toast = None;
         app.ui.metadata_failed_toast = None;
+        app.ui.slideshow_recovery_toast = None;
         return;
     }
     ctx.request_repaint_after(std::time::Duration::from_millis(TOAST_REPAINT_MS));
@@ -226,7 +238,7 @@ pub(crate) fn toast_close_id() -> egui::Id {
 
 /// A new toast or warning has a new expiry, but its live node stays the same during the fade.
 /// Unlike a focusable widget, the paint's accessible label does not intercept any input.
-fn toast_live_region(ctx: &egui::Context, ends: [u64; 3], text: String, rect: Rect) {
+fn toast_live_region(ctx: &egui::Context, ends: [u64; 4], text: String, rect: Rect) {
     ctx.accesskit_node_builder(egui::Id::unique(("lc-toast", ends)), |node| {
         node.set_role(egui::accesskit::Role::Label);
         node.set_value(text);

@@ -15,10 +15,11 @@
 //!
 //! [`prepare`] reads the session (cheap: render jobs, no pixels) and [`Prepared::run`] does the
 //! work on any thread, with progress and a cancel flag. Files are written as `<file>.part` and
-//! renamed when everything is written, so a cancelled or failed export leaves nothing behind. A
-//! slide whose photo can't be rendered (file gone, unreadable) is skipped with a warning.
+//! published when everything is written. JPEG sequences roll back on error and report any
+//! files that could not be restored. A slide whose photo can't be rendered (file gone,
+//! unreadable) is skipped with a warning.
 
-use std::io::{BufWriter, Write};
+use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,6 +36,8 @@ use crate::originals::OriginalGuard;
 use crate::slide_title::TitleCompose;
 use crate::slideshow::{SLIDE_MAX, SLIDE_MIN, Title};
 use crate::{Session, export::ExportFormat, export::ExportOptions};
+
+mod jpeg;
 
 /// The longest video exported (seconds): 2 hours.
 pub const MAX_SECONDS: f64 = 2.0 * 3600.0;
@@ -267,6 +270,7 @@ pub struct Prepared {
     pub height: usize,
     fade_color: Option<[u8; 3]>,
     guard: OriginalGuard,
+    owners: Option<jpeg::Owners>,
     /// Problems found while preparing (photos not in the library, or that can't be exported).
     pub warnings: Vec<String>,
     /// Photos left out while preparing; the result's `skipped` starts from it.
@@ -363,7 +367,8 @@ pub fn prepare(s: &mut Session, p: &Value) -> Result<Prepared, String> {
         }
     }
     s.check_write_target(&request.path)?;
-    Ok(Prepared { request, slides, width, height, fade_color: play.fade_color, guard: s.original_guard(), warnings, skipped })
+    let owners = (settings.format == Format::Jpeg).then(|| jpeg::Owners::watch(s));
+    Ok(Prepared { request, slides, width, height, fade_color: play.fade_color, guard: s.original_guard(), owners, warnings, skipped })
 }
 
 /// What an export wrote.
@@ -401,8 +406,8 @@ impl PartFile {
         Ok((PartFile { part, target: target.to_path_buf(), done: false }, f))
     }
 
-    fn commit(mut self, guard: &OriginalGuard) -> Result<(), String> {
-        guard.check(&self.target)?;
+    fn commit(mut self, guard: &mut OriginalGuard) -> Result<(), String> {
+        guard.recheck_slideshow_target(&self.target, &self.part)?;
         std::fs::rename(&self.part, &self.target).map_err(|e| format!("{}: {e}", self.target.display()))?;
         self.done = true;
         Ok(())
@@ -523,7 +528,7 @@ impl Prepared {
             file.sync_all().map_err(|e| format!("PDF: {e}"))?;
             file.metadata().map_err(|e| format!("PDF: {e}"))?.len()
         };
-        part.commit(&self.guard)?;
+        part.commit(&mut self.guard)?;
         progress(total, total, "");
         let mut out = self.summary(Format::Pdf, pages, skipped, warnings);
         out["pages"] = json!(pages);
@@ -545,7 +550,7 @@ impl Prepared {
         let total = self.slides.len() as u64;
         let mut warnings = std::mem::take(&mut self.warnings);
         let mut skipped = self.skipped;
-        let mut parts = Vec::new();
+        let mut parts = None;
         let mut bytes = 0usize;
         let slides = std::mem::take(&mut self.slides);
         for (i, slide) in slides.into_iter().enumerate() {
@@ -563,25 +568,22 @@ impl Prepared {
                 }
             };
             let jpg = self.jpeg(&img)?;
+            // Leave no destination folder when cancelled or every slide was skipped.
+            let parts = match &mut parts {
+                Some(parts) => parts,
+                None => parts.insert(jpeg::Sequence::new(&dir)?),
+            };
             let target = dir.join(format!("{prefix}-{:0digits$}.jpg", parts.len() + 1));
             self.guard.check(&target)?;
-            let (part, mut f) = PartFile::new(&target)?;
-            f.write_all(&jpg).map_err(|e| format!("{}: {e}", part.part.display()))?;
-            f.sync_all().map_err(|e| format!("{}: {e}", part.part.display()))?;
+            parts.stage(target, &jpg)?;
             bytes = bytes.saturating_add(jpg.len());
-            parts.push(part);
         }
         if cancel.load(Ordering::Relaxed) {
             return Err(CANCELLED.into());
         }
-        if parts.is_empty() {
-            return Err("no slide could be rendered".into());
-        }
-        let files: Vec<String> = parts.iter().map(|p| p.target.to_string_lossy().to_string()).collect();
-        // all written: now they take their names (a failure here removes the rest)
-        for part in parts {
-            part.commit(&self.guard)?;
-        }
+        let mut parts = parts.ok_or("no slide could be rendered")?;
+        parts.owners = self.owners.take();
+        let files = parts.publish(&mut self.guard, || cancel.load(Ordering::Relaxed), &mut warnings)?;
         progress(total, total, "");
         let mut out = self.summary(Format::Jpeg, files.len(), skipped, warnings);
         out["files"] = json!(files);
@@ -694,7 +696,7 @@ impl Prepared {
         if cancel.load(Ordering::Relaxed) {
             return Err(CANCELLED.into());
         }
-        part.commit(&self.guard)?;
+        part.commit(&mut self.guard)?;
         progress(total, total, "");
         let mut out = self.summary(Format::Video, slides_done, skipped, warnings);
         out["container"] = json!(container.id());
@@ -721,9 +723,17 @@ pub struct ExportRun {
     pub done: std::sync::atomic::AtomicU64,
     pub cancel: Arc<AtomicBool>,
     pub finished: AtomicBool,
-    /// The front end has told the user how it ended.
+    /// The caller received the result or the front end took its notice.
     pub reported: AtomicBool,
     pub result: std::sync::Mutex<Option<Result<Value, String>>>,
+}
+
+/// Keep recovery paths without retaining the list of all exported files.
+#[derive(Debug)]
+pub enum ExportNotice {
+    Exported { format: Format, count: u64, skipped: u64, warning: Option<(usize, String)> },
+    Failed(String),
+    Stopped,
 }
 
 impl ExportRun {
@@ -733,6 +743,32 @@ impl ExportRun {
 
     pub fn result(&self) -> Option<Result<Value, String>> {
         self.result.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    pub fn take_notice(&self) -> Option<ExportNotice> {
+        if self.running() || self.reported.swap(true, Ordering::Relaxed) {
+            return None;
+        }
+        let result = self.result.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(match result.as_ref() {
+            Some(Ok(r)) => {
+                let (format, count) = match r["format"].as_str() {
+                    Some("pdf") => (Format::Pdf, r["pages"].as_u64().unwrap_or(0)),
+                    Some("jpeg") => (Format::Jpeg, r["slides"].as_u64().unwrap_or(0)),
+                    _ => (Format::Video, r["seconds"].as_f64().unwrap_or(0.0).round() as u64),
+                };
+                let skipped = r["skipped"].as_u64().unwrap_or(0);
+                let warning = r["warnings"].as_array().filter(|w| !w.is_empty()).map(|w| {
+                    // JPEG cleanup prepends each backup path. The remaining warnings
+                    // are one per skipped slide, already counted in the notice.
+                    let show = w.len().saturating_sub(skipped as usize).max(1);
+                    (w.len(), w.iter().take(show).filter_map(Value::as_str).collect::<Vec<_>>().join("\n"))
+                });
+                ExportNotice::Exported { format, count, skipped, warning }
+            }
+            Some(Err(e)) => ExportNotice::Failed(e.clone()),
+            None => ExportNotice::Stopped,
+        })
     }
 
     pub fn json(&self) -> Value {
@@ -755,8 +791,11 @@ impl ExportRun {
 }
 
 /// Run `prepared` to the end, recording progress and the outcome in `run` (and the row).
-pub fn run_to_end(prepared: Prepared, run: &ExportRun, task: &crate::activity::TaskGuard) {
+pub fn run_to_end(mut prepared: Prepared, run: &ExportRun, task: &crate::activity::TaskGuard) {
     let handle = task.handle();
+    if let Some(owners) = &mut prepared.owners {
+        owners.task = Some(handle.clone());
+    }
     let progress = |done: u64, total: u64, detail: &str| {
         run.done.store(done, Ordering::Relaxed);
         run.total.store(total, Ordering::Relaxed);
@@ -769,4 +808,50 @@ pub fn run_to_end(prepared: Prepared, run: &ExportRun, task: &crate::activity::T
         .map(|o| o.json);
     *run.result.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(r);
     run.finished.store(true, Ordering::Relaxed);
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn part_commit_rechecks_links_after_rendering_and_keeps_unrelated_outputs_writable() {
+    use std::fs;
+    use std::io::Write;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    for (name, existing, mode, linked) in [
+        ("show.pdf", true, 0o000, true),
+        ("show.mp4", true, 0o200, true),
+        ("show.webm", false, 0o000, true),
+        ("show.pdf", false, 0o755, true),
+        ("show.mp4", true, 0o111, false),
+        ("show.pdf", false, 0o755, false),
+    ] {
+        let root = crate::trash::Scratch::claim("part-commit");
+        let lib = root.0.join("lib");
+        fs::create_dir(&lib).unwrap();
+        let photo = lib.join("photo.jpg");
+        fs::write(&photo, b"photo").unwrap();
+        let target = root.0.join(name);
+        if existing {
+            fs::write(&target, b"before").unwrap();
+        }
+        let mut guard = OriginalGuard::default();
+        guard.add(&photo, "photo.jpg");
+        guard.add(&root.0.join("offline").join(name), name);
+        guard.check(&target).unwrap();
+        let (part, mut file) = PartFile::new(&target).unwrap();
+        let staged = part.part.clone();
+        file.write_all(b"rendered").unwrap();
+        drop(file);
+        if linked {
+            fs::remove_file(&photo).unwrap();
+            symlink(&target, &photo).unwrap();
+        }
+        fs::set_permissions(&lib, fs::Permissions::from_mode(mode)).unwrap();
+        let result = part.commit(&mut guard);
+        fs::set_permissions(&lib, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!staged.exists());
+        assert_eq!(result.is_err(), linked, "{name}: {result:?}");
+        let expected = if linked { existing.then_some("before") } else { Some("rendered") };
+        assert_eq!(fs::read_to_string(&target).ok().as_deref(), expected, "{name}");
+        assert_eq!(fs::read_to_string(&photo).ok().as_deref(), if linked { expected } else { Some("photo") });
+    }
 }

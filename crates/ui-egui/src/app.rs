@@ -167,6 +167,7 @@ impl LightcraftApp {
     pub fn new(mut session: Session, services: Services) -> Self {
         // AI mask requests run on the model's worker; frames apply their results (never wait)
         session.segmenter.background = true;
+        session.pending_slideshow_notices.get_or_insert_default();
         Self {
             session,
             ui: UiState::default(),
@@ -336,7 +337,6 @@ impl LightcraftApp {
             recipes: Default::default(),
             lens_lookup: None,
             last_export_result: None,
-            slideshow_export_reported: true,
             hover_preview: None,
             window_is_fullscreen: false,
             gpu_applied: None,

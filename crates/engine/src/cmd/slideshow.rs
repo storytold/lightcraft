@@ -12,6 +12,8 @@
 //! AV1 video, in the background ([`crate::slideshow_export`]); `slideshow.exportStatus` reads how
 //! it is going.
 
+use std::sync::atomic::Ordering;
+
 use lightcraft_catalog::PhotoId;
 use serde_json::{Value, json};
 
@@ -296,6 +298,9 @@ fn tpl_export(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"id": t.id, "name": t.name, "path": path}))
 }
 
+const MAX_RECENT_EXPORTS: usize = 7;
+const MAX_PENDING_EXPORT_NOTICES: usize = 8;
+
 /// `slideshow.export`: prepare on this thread, run on a worker (or here with `wait`).
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "slideshow.export";
@@ -304,6 +309,15 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if s.slideshow_export.as_ref().is_some_and(|r| r.running()) {
         return Err(bad(C, "a slideshow export is already running (activity.cancel stops it)"));
+    }
+    // Both synchronous and background exports can displace an unread desktop result.
+    // Preserve its recovery paths by waiting for space instead of discarding the notice.
+    if s.slideshow_export.is_some()
+        && s.recent_slideshow_exports.len() >= MAX_RECENT_EXPORTS
+        && s.pending_slideshow_notices.as_ref().is_some_and(|q| q.len() >= MAX_PENDING_EXPORT_NOTICES)
+        && s.recent_slideshow_exports.back().is_some_and(|r| !r.reported.load(Ordering::Relaxed))
+    {
+        return Err(bad(C, "wait for pending slideshow export notifications to clear before starting another export"));
     }
     let prepared = crate::slideshow_export::prepare(s, p).map_err(|e| bad(C, e))?;
     let wait = p.get("wait").and_then(Value::as_bool).unwrap_or(false);
@@ -319,9 +333,20 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         path: prepared.request.path.clone(),
         total: total.into(),
         cancel,
+        reported: wait.into(),
         ..Default::default()
     });
-    s.slideshow_export = Some(run.clone());
+    if let Some(previous) = s.slideshow_export.replace(run.clone()) {
+        // Bound memory even when a result lists thousands of JPEG paths.
+        s.recent_slideshow_exports.push_front(previous);
+        if s.recent_slideshow_exports.len() > MAX_RECENT_EXPORTS
+            && let Some(expired) = s.recent_slideshow_exports.pop_back()
+            && let Some(notices) = &mut s.pending_slideshow_notices
+            && let Some(notice) = expired.take_notice()
+        {
+            notices.push_back(notice);
+        }
+    }
     let started = json!({
         "taskId": task.id(),
         "background": !wait,
@@ -355,7 +380,18 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(started)
 }
 
-fn export_status(s: &mut Session, _: &Value) -> Result<Value> {
+fn export_status(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "slideshow.exportStatus";
+    if let Some(id) = p.get("taskId") {
+        let id = id.as_u64().ok_or_else(|| bad(C, "taskId must be an unsigned integer"))?;
+        return s
+            .slideshow_export
+            .iter()
+            .chain(&s.recent_slideshow_exports)
+            .find(|r| r.task_id == id)
+            .map(|r| r.json())
+            .ok_or_else(|| bad(C, format!("no recent slideshow export with taskId {id}")));
+    }
     Ok(s.slideshow_export.as_ref().map_or_else(|| json!({"running": false}), |r| r.json()))
 }
 
@@ -483,7 +519,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Export Slideshow",
             [],
             None,
-            "{format: \"pdf\"|\"jpeg\"|\"video\", path: the .pdf / .mp4 / .webm file, or for jpeg the folder (created if missing), size?: pdf/jpeg the long side in pixels (64–8192, default 1920), video the frame height (64–2160 or \"720p\"/\"1080p\", default 720), quality?: 1–100 (JPEG quality, default 90; video default 75), fps?: 24|25|30|60 (video, default 30), container?: \"mp4\"|\"webm\" (video, default mp4), fullScreen?: bool (pdf: open in the viewer's full screen mode, default true), speed?: 1–10 (video encoder speed, default 10 = fastest), name?: jpeg file name prefix (default the folder's name: <name>-001.jpg…), ids?: photo ids (default the photos in view, in view order), wait?: bool (run here and reply with the result)} — the photos' slides with the slideshow layout, overlays and the intro/ending screens that are on; video is AV1 (no audio), each slide held for its duration and fades rendered as frames, at most 2 hours. Runs in the background with a row in the activity stack (activity.cancel {id: taskId} stops it; nothing is left behind: files are written as .part and renamed when complete); a photo that can't be rendered is skipped with a warning → {taskId, background, format, path, slides, seconds, total, width, height, warnings}; with wait: the result (slideshow.exportStatus)",
+            "{format: \"pdf\"|\"jpeg\"|\"video\", path: the .pdf / .mp4 / .webm file, or for jpeg the folder (created if missing), size?: pdf/jpeg the long side in pixels (64–8192, default 1920), video the frame height (64–2160 or \"720p\"/\"1080p\", default 720), quality?: 1–100 (JPEG quality, default 90; video default 75), fps?: 24|25|30|60 (video, default 30), container?: \"mp4\"|\"webm\" (video, default mp4), fullScreen?: bool (pdf: open in the viewer's full screen mode, default true), speed?: 1–10 (video encoder speed, default 10 = fastest), name?: jpeg file name prefix (default the folder's name: <name>-001.jpg…), ids?: photo ids (default the photos in view, in view order), wait?: bool (run here and reply with the result)} — the photos' slides with the slideshow layout, overlays and the intro/ending screens that are on; video is AV1 (no audio), each slide held for its duration and fades rendered as frames, at most 2 hours. Runs in the background with a row in the activity stack (activity.cancel {id: taskId} stops it). On failure or cancellation, LightCraft tries to restore previous JPEGs and remove new ones (see slideshow.exportStatus for any files that need manual recovery); a photo that can't be rendered is skipped with a warning → {taskId, background, format, path, slides, seconds, total, width, height, warnings}; with wait: the result (slideshow.exportStatus)",
             always,
             export
         ),
@@ -492,7 +528,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Slideshow Export Status",
             [],
             None,
-            "{} → the last slideshow export: {taskId, format, path, running, done, total (slides, or frames for video), cancelled, result?: {format, path, width, height, slides, skipped, warnings, pages? | files? | frames, samples, keyFrames, seconds, fps, container, codec: \"av1\", audio: false; bytes}, error?} | {running: false} when there was none",
+            "{taskId?: one of the last eight exports in this session} → the requested export (default: latest): {taskId, format, path, running, done, total (slides, or frames for video), cancelled, result?: {format, path, width, height, slides, skipped, warnings, pages? | files? | frames, samples, keyFrames, seconds, fps, container, codec: \"av1\", audio: false; bytes}, error?} | {running: false} when there was none",
             always,
             export_status
         ),

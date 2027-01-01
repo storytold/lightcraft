@@ -376,7 +376,7 @@ fn start_run(app: &mut LightcraftApp, name: &str, changes: FolderChanges, choice
         name: name.to_string(),
         progress,
         crashed,
-        rx,
+        rx: step_queue(rx),
         commit: Some(commit),
         stopping: false,
         not_saved: Vec::new(),
@@ -545,7 +545,7 @@ pub struct SyncRun {
     progress: Arc<SyncProgress>,
     /// The work ended in a panic (logged).
     crashed: Arc<std::sync::atomic::AtomicBool>,
-    rx: std::sync::mpsc::Receiver<SyncStep>,
+    rx: lightcraft_engine::import::ImportQueue<SyncStep>,
     /// Steps that went into the catalog but could not be saved (a full disk…), and why. A later save makes up for them.
     not_saved: Vec<String>,
     /// Steps that ended in an error of their own (a caught panic), which no later save puts right.
@@ -559,6 +559,13 @@ pub struct SyncRun {
     guard: TaskGuard,
     /// The control channel's request it answers at the end, in place of the toast that says it went well.
     asked: Option<Asked>,
+}
+
+fn step_queue(rx: std::sync::mpsc::Receiver<SyncStep>) -> lightcraft_engine::import::ImportQueue<SyncStep> {
+    lightcraft_engine::import::ImportQueue::new(rx, |step| match step {
+        SyncStep::Import(batch) => Some(batch),
+        _ => None,
+    })
 }
 
 impl SyncRun {
@@ -598,7 +605,7 @@ pub(crate) fn stall_run(app: &mut LightcraftApp, name: &str) -> Box<dyn std::any
         name: name.to_string(),
         progress,
         crashed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        rx,
+        rx: step_queue(rx),
         commit: None,
         stopping: false,
         not_saved: Vec::new(),
@@ -627,7 +634,7 @@ pub(crate) fn ending_run(app: &mut LightcraftApp, name: &str, (done, total): (us
         name: name.to_string(),
         progress,
         crashed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        rx,
+        rx: step_queue(rx),
         commit: Some(commit),
         stopping: false,
         not_saved: Vec::new(),
@@ -692,7 +699,7 @@ pub fn poll_run(app: &mut LightcraftApp, ctx: &egui::Context) {
     }
     let mut steps = Vec::new();
     let finished = loop {
-        match run.rx.try_recv() {
+        match run.rx.try_recv(&app.session, &run.progress.files.cancel) {
             Ok(step) => steps.push(step),
             Err(std::sync::mpsc::TryRecvError::Empty) => break false,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => break true,
@@ -725,7 +732,7 @@ pub fn poll_run(app: &mut LightcraftApp, ctx: &egui::Context) {
     // The worker is over, so its counts are final. A Cancel that came after the last piece was
     // handed over left nothing undone: that run finished.
     let counts = run.counts();
-    let undone = counts.0 < counts.1;
+    let undone = counts.0 < counts.1 || run.rx.cancelled_check();
     let (name, stopped, crashed) = (run.name.clone(), run.stopping && undone, run.crashed.load(Ordering::Relaxed));
     let (mut failed, mut not_saved) = (std::mem::take(&mut run.failed), std::mem::take(&mut run.not_saved));
     let asked = run.asked.take();

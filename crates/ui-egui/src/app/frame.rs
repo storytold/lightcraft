@@ -811,6 +811,7 @@ impl LightcraftApp {
                 panels::notices::hide_background_pointer(&ctx);
             }
             crate::library_open::show(self, &ctx);
+            slideshow_export::poll(self, &ctx);
             panels::toast(self, &ctx);
             drop_overlay::show(self, &ctx);
             if notice_blocks {
@@ -847,7 +848,6 @@ impl LightcraftApp {
             panels::notices::hide_background_pointer(&ctx);
         }
         export_task::poll(self, &ctx);
-        slideshow_export::poll(self, &ctx);
         panels::activity::show(self, &ctx);
         export_task::poll_photos(self, &ctx);
         pick::poll(self, &ctx);
@@ -859,6 +859,7 @@ impl LightcraftApp {
             panels::keyword_list::drag_feedback(self, &ctx);
         }
         crate::library_open::show(self, &ctx);
+        slideshow_export::poll(self, &ctx);
         panels::toast(self, &ctx);
         drop_overlay::show(self, &ctx);
         // AppKit moves the window on a drag anywhere in the title-bar band unless the window isn't

@@ -302,9 +302,56 @@ impl FileMark {
 
         // FILE_FLAG_OPEN_REPARSE_POINT identifies a link itself.
         let handle = std::fs::OpenOptions::new().access_mode(0).custom_flags(0x0020_0000).open(path).ok()?;
-        let info = winapi_util::file::information(&handle).ok()?;
+        Self::handle_id(&handle)
+    }
+
+    #[cfg(windows)]
+    fn handle_id(handle: &std::fs::File) -> Option<(u64, u64)> {
+        let info = winapi_util::file::information(handle).ok()?;
         let inode = info.file_index();
         (inode != 0).then_some((info.volume_serial_number(), inode))
+    }
+
+    /// Open the marked entry itself. Omit FILE_SHARE_DELETE so the name cannot
+    /// be swapped between verification and the operation on this handle.
+    #[cfg(windows)]
+    fn verified_entry(&self, path: &Path) -> std::io::Result<std::fs::File> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        const DELETE: u32 = 0x0001_0000;
+        const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        let file = std::fs::OpenOptions::new()
+            .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .share_mode(3)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if !(meta.is_file() || meta.is_symlink())
+            || self.entry_id.is_none()
+            || self.modified.is_none()
+            || self.entry_id != Self::handle_id(&file)
+            || self.len != meta.len()
+            || self.modified != meta.modified().ok()
+        {
+            return Err(std::io::Error::other("file changed during export"));
+        }
+        Ok(file)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn discard_verified(&self, path: &Path) -> std::io::Result<()> {
+        lightcraft_catalog::safe_file::discard_delete_handle(&self.verified_entry(path)?)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn rename_verified(&self, from: &Path, to: &Path) -> std::io::Result<Self> {
+        let file = self.verified_entry(from)?;
+        lightcraft_catalog::safe_file::rename_exclusive(&file, to)?;
+        // FAT derives the ID from the directory entry. After a successful move
+        // trust only this handle for the new ID, never a fresh lookup of the name.
+        // An unavailable ID leaves an unverifiable mark, not an unrecorded move.
+        Ok(Self { entry_id: Self::handle_id(&file), ..self.clone() })
     }
 
     /// Whether the file at `path` is known to be another one than the one `was` marked: both
@@ -313,8 +360,8 @@ impl FileMark {
         matches!((was, Self::of(path)), (Some(was), Some(now)) if *was != now)
     }
 
-    /// A sidecar retry requires a positive match against a mark captured before the retry.
-    fn verifies(&self, path: &Path) -> bool {
+    /// A retry or rollback requires a positive match against the original entry.
+    pub(crate) fn verifies(&self, path: &Path) -> bool {
         #[cfg(unix)]
         let has_id = self.inode != 0;
         #[cfg(windows)]
@@ -1323,6 +1370,71 @@ impl Scratch {
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::{FileMark, Scratch};
+    use std::fs;
+
+    #[test]
+    fn verified_rename_pins_the_source_and_never_replaces_the_destination() {
+        let dir = Scratch::claim("verified-rename");
+        let staged = dir.0.join("staged");
+        fs::create_dir(&staged).unwrap();
+        let source = staged.join("slide.part");
+        let target = dir.0.join("slide.jpg");
+        fs::write(&source, b"slide").unwrap();
+        fs::write(&target, b"theirs").unwrap();
+        let mark = FileMark::of(&source).unwrap();
+        let file = mark.verified_entry(&source).unwrap();
+        assert!(fs::rename(&source, staged.join("moved")).is_err());
+        assert!(lightcraft_catalog::safe_file::rename_exclusive(&file, &target).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"theirs");
+        drop(file);
+        fs::remove_file(&target).unwrap();
+        let moved = mark.rename_verified(&source, &target).unwrap();
+        assert!(moved.verifies(&target));
+        assert_eq!(fs::read(&target).unwrap(), b"slide");
+        assert!(!source.exists());
+    }
+
+    #[test]
+    fn discard_verified_refuses_a_replacement_and_removes_the_marked_file() {
+        let dir = Scratch::claim("discard-file");
+        let slot = dir.0.join("slide.discard");
+        let old = dir.0.join("old.jpg");
+        fs::write(&slot, b"slide").unwrap();
+        let mark = FileMark::of(&slot).unwrap();
+        fs::rename(&slot, &old).unwrap();
+        fs::write(&slot, b"other").unwrap();
+        assert!(mark.discard_verified(&slot).is_err());
+        assert_eq!(fs::read(&slot).unwrap(), b"other");
+        mark.discard_verified(&old).unwrap();
+        assert_eq!(fs::symlink_metadata(&old).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn discard_verified_removes_the_symlink_without_touching_its_target() {
+        use std::os::windows::fs::{OpenOptionsExt, symlink_file};
+
+        let dir = Scratch::claim("discard-link");
+        let target = dir.0.join("target.jpg");
+        let link = dir.0.join("slide.discard");
+        fs::write(&target, b"target").unwrap();
+        if let Err(e) = symlink_file(&target, &link) {
+            lightcraft_testkit::skip!(System, "can't create a symlink here ({e}); Windows needs Developer Mode or an admin shell");
+            return;
+        }
+        let target_mark = FileMark::of(&target).unwrap();
+        let link_mark = FileMark::of(&link).unwrap();
+        assert!(target_mark.discard_verified(&link).is_err());
+        let target_lock = fs::OpenOptions::new().read(true).share_mode(0).open(&target).unwrap();
+        link_mark.discard_verified(&link).unwrap();
+        assert_eq!(fs::symlink_metadata(&link).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        drop(target_lock);
+        assert_eq!(fs::read(&target).unwrap(), b"target");
     }
 }
 
