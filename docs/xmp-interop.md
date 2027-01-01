@@ -256,13 +256,18 @@ A packet's text is base 85: groups of five characters, each a 32-bit little-endi
 written least significant first, with Z85's alphabet except that `&`, `<` and `>` (which XML would escape) are `` ` ``,
 `'` and `|`. The bytes behind either — what that text decodes to, and what a DNG's table holds as it stands — are a
 16-byte header (four little-endian 32-bit values, `2, 1, 0, 0` in every table seen) and a TIFF: one 8-bit grey image,
-255 fully selected, in a packet tiled and compressed with JPEG XL (52546, as in DNG 1.7; lossy, linear), in a DNG in
+255 fully selected, in a packet tiled and compressed with JPEG XL (52546, as in DNG 1.7; lossy, linear — a tile
+tagged JPEG XL must be one, coded no larger than the tile itself), in a DNG in
 Deflate strips (compression 8, a zlib stream, with horizontal differencing, predictor 2) of 128 rows. The file's own
-tables come along only with a packet read out of that file; where a packet holds a table for the same digest it wins.
+tables come along only with a packet read out of that file. Where a packet has a table property for the same digest,
+that one is used, even if it can't be read. Every digest in the file's directory counts as named — a directory of
+more than 4096 digests names nothing at all; a named table is read only when the three lists agree, for the first 16
+tables and up to 32 MiB in all. A table that is named but not read is reported like an unreadable one.
 It covers the selection's bounding box, placed by `Origin` (`x,y`) inside `WholeImageArea`
 (`top,left,bottom,right`, rationals) of a `FullMaskSize` (`width,height`) mask over the photo as stored, before its
-orientation. LightCraft keeps it as a selection's grid (logits, at most 1024², over that box; along an axis longer than the grid
-each cell averages what it covers), turned into the photo's frame with the component's other positions: a Subject or
+orientation, and nothing outside the box is selected. LightCraft keeps it as a selection's grid (logits, at most 1024²,
+over that box; along an axis longer than the grid each cell averages what it covers), turned into the photo's frame by
+the file's orientation, on import, Read Metadata from File and Lightroom catalog import: a Subject or
 Sky (`MaskSubType` 1, 2) as a selection by description named “subject” or “sky”, any other kind as an Object
 selection. Refine Edges and the photo-guided edge apply as to selections made here. The decoder hands back linear
 light, which for Lightroom's tiles (linear transfer) is the stored selection; a Deflate stream is unpacked only as far

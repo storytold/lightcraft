@@ -44,8 +44,11 @@ const MAX_EDGE: u64 = 1 << 15;
 /// Most tiles a selection image may claim. Strips are counted the same way (as tiles the image's
 /// width wide), so this bounds them too.
 const MAX_TILES: u64 = 4096;
-/// Most tables one DNG's IFD0 may name (one per stored selection; the files seen so far name one).
+/// Most tables one DNG's IFD0 may show (one per stored selection; the files seen so far name one).
+/// A table past it is named but not read.
 const MAX_TABLES: usize = 16;
+/// Most whole 16-byte digests one DNG's IFD0 may name; past that the file names nothing at all.
+const MAX_NAMES: usize = 4096;
 /// IFD0 tags of a DNG's own selections: the digests (16 bytes each), then each table's byte offset
 /// and byte count in the file, the three lists in step.
 const DIGESTS: u16 = 52540;
@@ -91,8 +94,10 @@ pub fn decode_text(s: &str) -> Option<Vec<u8>> {
 /// hex). Lightroom writes them in the file rather than in the packet: IFD0 lists the digests, the
 /// byte offset of each table and its byte count, in step (tags 52540, 52541, 52542). A table that
 /// is there is held as the file holds it, the same 16-byte header and TIFF a packet table's text
-/// encodes; one the file names but can't show (out of bounds, over the cap) is held as `None`, so a
-/// component naming it is reported rather than quietly guessed.
+/// encodes. Every whole digest the file lists is named, whether or not its table can be shown: one
+/// the file names but can't show (lists that don't agree, out of bounds, over the per-table or the
+/// file's budget of table bytes) is held as `None`, so a component naming it is reported rather
+/// than quietly guessed.
 #[derive(Clone, Debug, Default)]
 pub struct Dng {
     tables: BTreeMap<String, Option<Vec<u8>>>,
@@ -103,28 +108,50 @@ impl Dng {
     pub const EMPTY: Dng = Dng { tables: BTreeMap::new() };
 
     /// The selections `file` (a whole file's bytes) stores in its IFD0. Nothing is decoded here; a
-    /// file that isn't a TIFF, or names nothing, costs the one IFD the tags live in.
+    /// file that isn't a TIFF, or names nothing, costs the one IFD the tags live in. Every whole
+    /// digest is named; a table's bytes are read only where the three lists agree and the file's
+    /// budget of table bytes reaches, so a directory that can't be trusted names its digests and
+    /// shows none of them.
     pub fn of(file: &[u8]) -> Dng {
         // IFD0 only: the selections are never in a sub-IFD, and a DNG's other IFDs are previews
         let opts = lightcraft_tiff::ParseOptions { max_ifds: 1, follow_children: false, ..Default::default() };
         let Ok(tiff) = lightcraft_tiff::Tiff::parse_with(file, &opts) else { return Dng::EMPTY };
         let Some(ifd0) = tiff.ifds.first() else { return Dng::EMPTY };
-        let (Some(digests), Some(offsets), Some(counts)) = (ifd0.bytes(DIGESTS), ifd0.get(OFFSETS), ifd0.get(COUNTS)) else {
-            return Dng::EMPTY;
-        };
-        // the three lists are about the same tables, in the same order: a file that can't say the
-        // same count three times says nothing we can trust
-        let n = offsets.count();
-        if n > MAX_TABLES || counts.count() != n || digests.len() != 16 * n {
+        let Some(digests) = ifd0.bytes(DIGESTS) else { return Dng::EMPTY };
+        // every whole digest is named, readable or not: a file that can't show a table still says
+        // its selection is in the file. Past MAX_NAMES the directory is taken as hostile.
+        let named = digests.len() / 16;
+        if named > MAX_NAMES {
             return Dng::EMPTY;
         }
         let mut tables = BTreeMap::new();
-        for i in 0..n {
+        for i in 0..named {
+            if let Some(d) = digests.get(i * 16..i * 16 + 16) {
+                let key: String = d.iter().map(|b| format!("{b:02x}")).collect();
+                tables.insert(key, None);
+            }
+        }
+        // a table's bytes are read only where the three lists say the same tables in the same
+        // order: a file that can't say the same count three times shows none of them
+        let (Some(offsets), Some(counts)) = (ifd0.get(OFFSETS), ifd0.get(COUNTS)) else { return Dng { tables } };
+        let n = offsets.count();
+        // compared without multiplying: 16 * n would overflow a 32-bit usize on a count from the
+        // file (named is at most MAX_NAMES, so the comparison itself cannot)
+        if counts.count() != n || !digests.len().is_multiple_of(16) || named != n {
+            return Dng { tables };
+        }
+        // one budget of table bytes for the whole file, every copy counted: the tables an import
+        // holds at once cannot exceed it however the file overlaps them
+        let mut spent = 0usize;
+        // only the first MAX_TABLES are read; the later ones stay named but not read
+        for i in 0..n.min(MAX_TABLES) {
             let (Some(d), Some(at), Some(len)) = (digests.get(i * 16..i * 16 + 16), offsets.value.get_u64(i), counts.value.get_u64(i)) else {
                 continue;
             };
-            let key: String = d.iter().map(|b| format!("{b:02x}")).collect();
-            tables.insert(key, table_bytes(file, at, len));
+            if let Some(bytes) = table_bytes(file, at, len, &mut spent) {
+                let key: String = d.iter().map(|b| format!("{b:02x}")).collect();
+                tables.insert(key, Some(bytes));
+            }
         }
         Dng { tables }
     }
@@ -140,14 +167,18 @@ impl Dng {
     }
 }
 
-/// The file's bytes `at .. at + len`, when they are there and small enough to read: `None` for a
-/// table the file names but can't show.
-fn table_bytes(file: &[u8], at: u64, len: u64) -> Option<Vec<u8>> {
+/// The file's bytes `at .. at + len`, when they are there, small enough to read and within what is
+/// left of the file's budget of table bytes `spent`: `None` for a table the file names but can't
+/// show. Overlapping ranges each count their whole copy against the budget.
+fn table_bytes(file: &[u8], at: u64, len: u64, spent: &mut usize) -> Option<Vec<u8>> {
     let (at, len) = (usize::try_from(at).ok()?, usize::try_from(len).ok()?);
-    if len > MAX_TEXT {
+    if len > MAX_TEXT || *spent > MAX_TEXT - len {
         return None;
     }
-    file.get(at..at.checked_add(len)?).map(<[u8]>::to_vec)
+    file.get(at..at.checked_add(len)?).map(|b| {
+        *spent += len;
+        b.to_vec()
+    })
 }
 
 /// The grey selection image in a table's bytes: `(width, height, values 0..1)`.
@@ -192,6 +223,10 @@ pub fn decode_image(bytes: &[u8]) -> Option<(usize, usize, Vec<f32>)> {
     if n > MAX_TILES || tw.checked_mul(th)? > MAX_PIXELS {
         return None;
     }
+    // the caps together: 4096 tiles of 16 Mpx pass each cap on its own but not the pixel budget
+    if n.checked_mul(tw)?.checked_mul(th)? > MAX_PIXELS {
+        return None;
+    }
     let (w, h, tw, th) = (w as usize, h as usize, tw as usize, th as usize);
     let mut out = vec![0.0f32; w * h];
     for t in 0..n as usize {
@@ -232,11 +267,21 @@ fn place(out: &mut [f32], size: (usize, usize), at: (usize, usize), need: (usize
 /// bytes hold.
 fn decode_tile(data: &[u8], compression: u64, tw: usize, th: usize, differenced: bool) -> Option<(usize, usize, Vec<f32>)> {
     if compression == JPEG_XL {
-        let d = lightcraft_codecs::decode(data, lightcraft_codecs::DecodeOptions { max_size: None, max_pixels: MAX_PIXELS }).ok()?;
+        // the tag says JPEG XL, so the payload must be one (the decoder would sniff and accept
+        // anything it knows), coded at no more than the tile's own declared size
+        if lightcraft_codecs::sniff(data) != Some(lightcraft_codecs::Format::Jxl) {
+            return None;
+        }
+        let tile = tw.checked_mul(th)?;
+        let d = lightcraft_codecs::decode(data, lightcraft_codecs::DecodeOptions { max_size: None, max_pixels: u64::try_from(tile).ok()? }).ok()?;
         // the decoder hands back linear light: Lightroom's tiles declare a linear transfer, so that is the stored
         // selection (a tile declaring another transfer would come back linearised)
         let v = d.image.data.iter().map(|p| p[0].clamp(0.0, 1.0)).collect();
-        return (d.image.width > 0 && d.image.height > 0).then_some((d.image.width, d.image.height, v));
+        return (d.image.width > 0 && d.image.height > 0 && d.image.width <= tw && d.image.height <= th).then_some((
+            d.image.width,
+            d.image.height,
+            v,
+        ));
     }
     // a row is its `tw` samples, differenced or not: differencing keeps no extra byte per row
     let row = tw;
@@ -296,10 +341,10 @@ fn area(m: &XmpValue) -> Option<[f64; 4]> {
 /// `values`, the packet, or in `dng`, the file itself; `None`: no readable selection for it).
 pub fn image_mask(values: &Values, dng: &Dng, m: &XmpValue) -> Option<Value> {
     let digest = m.field("crs:MaskDigest").and_then(XmpValue::text).filter(|d| d.bytes().all(|b| b.is_ascii_hexdigit()))?;
-    // the packet's own table wins where a DNG carries a copy too; a packet table that can't be read
-    // is not replaced by that copy
-    let bytes: Cow<[u8]> = match values.get(&format!("crs:Table_{digest}")).and_then(XmpValue::text) {
-        Some(text) => decode_text(text)?.into(),
+    // the packet's own table wins where a DNG carries a copy too; a packet table that is there but
+    // holds no text (an empty rdf:Seq, say) is not replaced by that copy: its presence decides
+    let bytes: Cow<[u8]> = match values.get(&format!("crs:Table_{digest}")) {
+        Some(v) => decode_text(v.text()?)?.into(),
         None => dng.get(digest)?.into(),
     };
     let (w, h, px) = decode_image(&bytes)?;
@@ -311,7 +356,39 @@ pub fn image_mask(values: &Values, dng: &Dng, m: &XmpValue) -> Option<Value> {
         return None;
     }
     let side = w.max(h).clamp(16, lightcraft_develop::segmask::MAX_SIDE);
-    let logits = grid(w, h, &px, side);
+    // Nothing outside the box is selected: a grid sample past the rectangle is clamped to its edge
+    // cells (SegGrid::logit), so where the box is strictly inside the mask, pad the image with
+    // unselected pixels and push that side of the rectangle out by the same pixels, leaving the
+    // grid's outermost cells there unselected. A side on (or past) the mask's edge keeps the
+    // selection full up to the photo's border. k covers what a cell reaches when the grid averages
+    // down, and more than the one-pixel interpolation when it does not.
+    let k = w.max(h).div_ceil(side) + 1;
+    let mut pad = [0usize; 4]; // left, top, right, bottom
+    for (p, inside) in pad.iter_mut().zip([ox - l > 0.0, oy - t > 0.0, r - (ox + w as f64) > 0.0, b - (oy + h as f64) > 0.0]) {
+        if inside {
+            *p = k;
+        }
+    }
+    let (pw, ph) = (w + pad[0] + pad[2], h + pad[1] + pad[3]);
+    let px = if pad.iter().any(|&p| p > 0) {
+        let mut padded = vec![0.0f32; pw * ph];
+        for y in 0..h {
+            let src = &px[y * w..y * w + w];
+            let dst = &mut padded[(y + pad[1]) * pw + pad[0]..];
+            dst[..w].copy_from_slice(src);
+        }
+        padded
+    } else {
+        px
+    };
+    // the rectangle moves out by the same pixels, so the selected pixels stay where they are
+    let rect = [
+        (ox - l - pad[0] as f64) / (r - l),
+        (oy - t - pad[1] as f64) / (b - t),
+        (ox + w as f64 - l + pad[2] as f64) / (r - l),
+        (oy + h as f64 - t + pad[3] as f64) / (b - t),
+    ];
+    let logits = grid(pw, ph, &px, side);
     let seg = serde_json::to_value(SegMask::from_logits_in(side, &logits, rect)).ok()?;
     // Subject and Sky keep their name (a selection by description, its segmentation the stored one); other kinds
     // are a selection of their own
@@ -518,10 +595,51 @@ mod tests {
         let shape = image_mask(&values, &Dng::EMPTY, &m).expect("decoded");
         assert_eq!((shape["kind"].as_str(), shape["text"].as_str()), (Some("prompt"), Some("subject")), "a Subject keeps its name");
         let seg: SegMask = serde_json::from_value(shape["seg"].clone()).unwrap();
-        assert_eq!(seg.bounds(), Some([0.25, 0.25, 0.75, 0.75]));
+        // the box is strictly inside the mask, so the grid reaches past it on every side with
+        // unselected padding: the bounds contain the box
+        let b = seg.bounds().unwrap();
+        let box_ = [0.25, 0.25, 0.75, 0.75];
+        assert!(b[0] <= box_[0] && b[1] <= box_[1] && b[2] >= box_[2] && b[3] >= box_[3], "{b:?} contains the box");
+        // inside the box: the left half selected, the right half not (through the grid's own reader)
+        let grid = lightcraft_pipeline::masks::SegGrid::new(&seg).unwrap();
+        assert!(grid.logit(lightcraft_geom::Point::new(0.35, 0.5)) > 0.0, "the box's left half is selected");
+        assert!(grid.logit(lightcraft_geom::Point::new(0.65, 0.5)) < 0.0, "its right half is not");
+    }
+
+    #[test]
+    fn nothing_outside_the_box_is_selected() {
+        // an all-selected table strictly inside the mask: every outermost grid cell is unselected
+        // padding, the centre selected
+        let text = encode(&tiff(4, 2, &[255; 8]));
+        let (values, m) = component(&format!("crs:Table_ABCD=\"{text}\""));
+        let seg: SegMask = serde_json::from_value(image_mask(&values, &Dng::EMPTY, &m).expect("decoded")["seg"].clone()).unwrap();
         let (side, l) = (seg.side as usize, seg.logits().unwrap());
-        let row = side / 2;
-        assert!(l[row * side + side / 8] > 5.0 && l[row * side + side - 1 - side / 8] < -5.0, "selected left, not right");
+        for i in 0..side {
+            assert!(l[i] < -5.0, "top cell {i}");
+            assert!(l[(side - 1) * side + i] < -5.0, "bottom cell {i}");
+            assert!(l[i * side] < -5.0, "left cell {i}");
+            assert!(l[i * side + side - 1] < -5.0, "right cell {i}");
+        }
+        assert!(l[side / 2 * side + side / 2] > 5.0, "the centre is selected");
+        // through the pipeline's own reader: a point outside the box is unselected, one just
+        // inside the all-selected table's box is selected
+        let grid = lightcraft_pipeline::masks::SegGrid::new(&seg).unwrap();
+        assert!(grid.logit(lightcraft_geom::Point::new(0.1, 0.5)) < 0.0, "outside the box");
+        assert!(grid.logit(lightcraft_geom::Point::new(0.3, 0.45)) > 0.0, "just inside the box");
+    }
+
+    #[test]
+    fn a_selection_at_the_mask_edge_keeps_the_selection_to_the_border() {
+        // the same all-selected table at (0, 1): its left edge is the mask's left edge, so that
+        // side is not padded and the leftmost column stays selected; the right side is inside the
+        // mask and stays unselected past the box
+        let text = encode(&tiff(4, 2, &[255; 8]));
+        let attrs = SUBJECT_AT_2_1.replace(r#"crs:Origin="2,1""#, r#"crs:Origin="0,1""#);
+        let (values, m) = component_with(&attrs, &format!("crs:Table_ABCD=\"{text}\""));
+        let seg: SegMask = serde_json::from_value(image_mask(&values, &Dng::EMPTY, &m).expect("decoded")["seg"].clone()).unwrap();
+        let (side, l) = (seg.side as usize, seg.logits().unwrap());
+        assert!(l[side / 2 * side] > 5.0, "the leftmost column is selected");
+        assert!(l[side / 2 * side + side - 1] < -5.0, "the right side stays unselected past the box");
     }
 
     #[test]
@@ -662,6 +780,61 @@ mod tests {
                 assert!((px[y * w + x] - want).abs() < 1e-3, "({x}, {y}): {} for {want}", px[y * w + x]);
             }
         }
+    }
+
+    /// One JPEG XL tile of `w × h`, every sample `v` (the encoder the test above uses).
+    fn jxl_tile(w: usize, h: usize, v: u8) -> Vec<u8> {
+        use zune_core::{bit_depth::BitDepth, colorspace::ColorSpace, options::EncoderOptions};
+        let mut out = Vec::new();
+        zune_jpegxl::JxlSimpleEncoder::new(&vec![v; w * h], EncoderOptions::new(w, h, ColorSpace::Luma, BitDepth::Eight)).encode(&mut out).unwrap();
+        out
+    }
+
+    /// A `w × h` image in `tw × th` JPEG XL tiles, `blobs` the payloads in row-major order.
+    fn tiled_table(w: usize, h: usize, tw: usize, th: usize, blobs: &[Vec<u8>]) -> Vec<u8> {
+        let counts = blobs.iter().map(|b| b.len() as u32).collect();
+        let tags = [
+            (0x100, 4, vec![w as u32]),
+            (0x101, 4, vec![h as u32]),
+            (0x102, 3, vec![8]),
+            (0x103, 3, vec![JPEG_XL as u32]),
+            (0x115, 3, vec![1]),
+            (0x142, 4, vec![tw as u32]),
+            (0x143, 4, vec![th as u32]),
+            (0x144, 4, vec![]),
+            (0x145, 4, counts),
+        ];
+        tiff_ifd(&tags, 0x144, blobs)
+    }
+
+    #[test]
+    fn a_jpeg_xl_tile_must_be_jpeg_xl_and_no_larger_than_its_tile() {
+        // a PNG payload in a tile tagged JPEG XL: the tag decides, not the decoder's sniffer
+        let png = lightcraft_codecs::encode_png(
+            &lightcraft_codecs::EncodeImage::new(2, 2, 1, lightcraft_codecs::Samples::U8(&[255; 4])),
+            &Default::default(),
+        )
+        .expect("a PNG");
+        assert_eq!(lightcraft_codecs::sniff(&png), Some(lightcraft_codecs::Format::Png));
+        assert_eq!(decode_image(&tiled_table(2, 2, 2, 2, &[png])), None, "a PNG is not a JPEG XL tile");
+        // a tile coded wider than declared (its area still within the tile's): refused
+        assert_eq!(decode_image(&tiled_table(8, 3, 8, 8, &[jxl_tile(16, 3, 255)])), None, "wider than the tile");
+        // an edge tile coded at only its in-image size still decodes: 6 × 4 in 4 × 2 tiles, the
+        // right-hand ones 2 × 2 (the encoder needs at least 2 × 2)
+        let tiles = [jxl_tile(4, 2, 255), jxl_tile(2, 2, 255), jxl_tile(4, 2, 255), jxl_tile(2, 2, 255)];
+        let (w, h, px) = decode_image(&tiled_table(6, 4, 4, 2, &tiles)).expect("the in-image sizes decode");
+        assert_eq!((w, h), (6, 4));
+        assert!(px.iter().all(|&v| v > 0.9), "all selected");
+    }
+
+    #[test]
+    fn tiles_together_past_the_pixel_budget_are_refused() {
+        // a 8192 × 1 image claiming 4096 tiles of 2 × 16777216: the count cap and the per-tile cap
+        // each pass, but together they are far past the pixel budget, so it is refused before any
+        // tile is decoded. The payloads are valid JPEG XL (2 × 2, the encoder's smallest), so
+        // nothing else would refuse them.
+        let blobs = vec![jxl_tile(2, 2, 255); 4096];
+        assert_eq!(decode_image(&tiled_table(8192, 1, 2, 16777216, &blobs)), None);
     }
 
     /// A `w` × `h` selection in strips of `band` rows (the last one holding the rows the full ones
@@ -884,7 +1057,10 @@ mod tests {
         let all = encode(&tiff(4, 2, &[255; 8]));
         let (values, m) = component_with(&subject_naming(DIGEST_HEX), &format!("crs:Table_{DIGEST_HEX}=\"{all}\""));
         let seg: SegMask = serde_json::from_value(image_mask(&values, &dng, &m).expect("decoded")["seg"].clone()).unwrap();
-        assert!(seg.logits().unwrap().iter().all(|&v| v > 5.0), "the packet's table, not the file's copy");
+        let (side, l) = (seg.side as usize, seg.logits().unwrap());
+        // the packet's table, not the file's copy (selected only on its left half): a cell over
+        // the box's right half is selected
+        assert!(l[7 * side + 10] > 5.0, "the packet's table, not the file's copy");
     }
 
     #[test]
@@ -898,6 +1074,24 @@ mod tests {
         assert_eq!(image_mask(&values, &dng, &m), None);
         let (masks, skipped) = crate::crs_masks::masks(&values, &dng, crate::crs_masks::DEFAULT_ASPECT);
         assert_eq!(masks[0]["components"][0]["shape"]["kind"], "subject", "our Subject stands in");
+        assert_eq!(skipped, vec!["AI mask (stored selection unreadable)".to_string()], "and the import says so");
+    }
+
+    #[test]
+    fn a_packet_table_with_no_text_is_not_replaced_by_the_file_copy() {
+        // crs:Table_<digest> as an empty rdf:Seq: the property is there, so the DNG's readable
+        // table for the same digest is not used, and the import reports it
+        let dng = Dng::of(&dng_table(&[(DIGEST_BYTES, tiff(4, 2, &[255; 8]))], |_, _| {}));
+        let p = packet(&subject_naming(DIGEST_HEX), "").replace(
+            "</rdf:Description></rdf:RDF>",
+            &format!("<crs:Table_{DIGEST_HEX}><rdf:Seq/></crs:Table_{DIGEST_HEX}></rdf:Description></rdf:RDF>"),
+        );
+        let d = lightcraft_meta::parse_xmp(&p).expect("a packet holding one mask");
+        let c = d.values.get("crs:MaskGroupBasedCorrections").expect("the correction").items()[0].clone();
+        let m = c.field("crs:CorrectionMasks").expect("the mask").items()[0].clone();
+        assert!(d.values.contains_key(&format!("crs:Table_{DIGEST_HEX}")), "the property is there");
+        assert_eq!(image_mask(&d.values, &dng, &m), None, "an empty rdf:Seq is not the file's table");
+        let (_, skipped) = crate::crs_masks::masks(&d.values, &dng, crate::crs_masks::DEFAULT_ASPECT);
         assert_eq!(skipped, vec!["AI mask (stored selection unreadable)".to_string()], "and the import says so");
     }
 
@@ -917,18 +1111,95 @@ mod tests {
             assert!(dng.names(DIGEST_HEX), "{what}: the digest is still named");
             assert_eq!(dng.get(DIGEST_HEX), None, "{what}");
         }
-        // lists that don't say the same count agree on nothing, so nothing is named
+        // lists that don't say the same count agree on nothing: the digest is still named, its
+        // table not read, and the import says so
         for (what, spoil) in [
             ("an offset list too long", (|o: &mut Vec<u32>, _| o.push(0)) as fn(&mut _, &mut _)),
             ("a count list too short", |_: &mut Vec<u32>, c: &mut Vec<u32>| c.clear()),
         ] {
             let dng = Dng::of(&dng_table(&[(DIGEST_BYTES, tiff(4, 2, &[255; 8]))], spoil));
-            assert!(!dng.names(DIGEST_HEX), "{what}");
-            assert!(!dng.names(OTHER_HEX), "{what}");
+            assert!(dng.names(DIGEST_HEX), "{what}: the digest is still named");
+            assert_eq!(dng.get(DIGEST_HEX), None, "{what}");
+            let (values, _) = component_with(&subject_naming(DIGEST_HEX), "");
+            let (_, skipped) = crate::crs_masks::masks(&values, &dng, crate::crs_masks::DEFAULT_ASPECT);
+            assert_eq!(skipped, vec!["AI mask (stored selection unreadable)".to_string()], "{what}");
         }
         // a DNG that names no selection, and a file that isn't a TIFF, name nothing
         assert!(!Dng::of(&dng_table(&[], |_, _| {})).names(DIGEST_HEX), "no tables");
         assert!(!Dng::of(&[0u8; 64]).names(DIGEST_HEX), "not a TIFF");
+    }
+
+    /// A DNG whose IFD0 names `digests` but carries no offset or count list.
+    fn dng_digests_only(digests: &[u8]) -> Vec<u8> {
+        let mut out = b"II*\x00\x08\x00\x00\x00".to_vec();
+        out.extend_from_slice(&1u16.to_le_bytes());
+        ifd_entry(&mut out, 52540, 1, digests.len() as u32, 26);
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(digests);
+        out
+    }
+
+    #[test]
+    fn a_directory_without_lists_names_its_digests_but_reads_nothing() {
+        let mut digests = Vec::new();
+        digests.extend_from_slice(&DIGEST_BYTES);
+        digests.extend_from_slice(&[0u8; 4]); // a trailing fragment is not a whole digest
+        let dng = Dng::of(&dng_digests_only(&digests));
+        assert!(dng.names(DIGEST_HEX), "the whole digest is named");
+        assert_eq!(dng.get(DIGEST_HEX), None, "and there is no list to read it by");
+        let (values, _) = component_with(&subject_naming(DIGEST_HEX), "");
+        let (_, skipped) = crate::crs_masks::masks(&values, &dng, crate::crs_masks::DEFAULT_ASPECT);
+        assert_eq!(skipped, vec!["AI mask (stored selection unreadable)".to_string()], "the import says so");
+        assert!(!Dng::of(&dng_digests_only(&[0u8; 15])).names(DIGEST_HEX), "a fragment alone names nothing");
+        // past MAX_NAMES the directory is taken as hostile and names nothing at all; at MAX_NAMES
+        // every whole digest is still named. The digests are distinct so the count of named ones
+        // is the count of the map's entries.
+        let mut many = Vec::with_capacity(16 * (MAX_NAMES + 1));
+        many.extend_from_slice(&DIGEST_BYTES);
+        for i in 1..=MAX_NAMES {
+            many.extend_from_slice(&(i as u32).to_le_bytes());
+            many.extend_from_slice(&[0u8; 12]);
+        }
+        assert!(!Dng::of(&dng_digests_only(&many)).names(DIGEST_HEX), "too many digests");
+        many.truncate(16 * MAX_NAMES);
+        let at_cap = Dng::of(&dng_digests_only(&many));
+        assert!(at_cap.names(DIGEST_HEX), "exactly MAX_NAMES digests are named");
+        assert_eq!(at_cap.tables.len(), MAX_NAMES, "and every one of them is named");
+    }
+
+    #[test]
+    fn more_tables_than_the_cap_read_the_first_and_name_the_rest() {
+        // MAX_TABLES + 1 agreeing entries: the first MAX_TABLES are read, the later ones are
+        // named but not read
+        let digest = |i: u8| {
+            let mut d = DIGEST_BYTES;
+            d[15] = i;
+            d
+        };
+        // the first entry is DIGEST_BYTES itself; the rest differ in their last byte (never 0x89)
+        let mut tables: Vec<([u8; 16], Vec<u8>)> = vec![(DIGEST_BYTES, tiff(4, 2, &[255; 8]))];
+        tables.extend((1..=MAX_TABLES as u8).map(|i| (digest(i), tiff(4, 2, &[255; 8]))));
+        let last = digest(MAX_TABLES as u8);
+        let last_hex: String = last.iter().map(|b| format!("{b:02x}")).collect();
+        let dng = Dng::of(&dng_table(&tables, |_, _| {}));
+        assert_eq!(dng.tables.len(), MAX_TABLES + 1, "every digest is named");
+        assert!(dng.get(DIGEST_HEX).is_some(), "the first is read");
+        assert!(dng.names(&last_hex), "the last is named");
+        assert_eq!(dng.get(&last_hex), None, "and not read");
+    }
+
+    #[test]
+    fn overlapping_tables_share_the_file_byte_budget() {
+        // two tables over the same bytes, each just over half the budget: the first is read, the
+        // second is named but not read — every copy counts against the file's budget, overlaps
+        // included
+        let len = MAX_TEXT / 2 + 1;
+        let t = vec![7u8; len];
+        let file = dng_table(&[(DIGEST_BYTES, t.clone()), ([0x11u8; 16], t)], |o, _| o[1] = o[0]);
+        let dng = Dng::of(&file);
+        assert!(dng.names(DIGEST_HEX) && dng.names(OTHER_HEX), "both named");
+        assert!(dng.get(DIGEST_HEX).is_some(), "the first is within the budget");
+        assert_eq!(dng.get(OTHER_HEX), None, "the second is past it");
     }
 
     #[test]
