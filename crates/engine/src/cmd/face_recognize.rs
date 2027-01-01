@@ -833,6 +833,7 @@ mod imp {
     /// more like them than like anyone else already named (by [`DEFAULT_MARGIN`]) is left out. Only faces already embedded can be
     /// found, and only named faces already embedded count as someone else: while the scan runs, a face can be offered until
     /// the faces of the person it looks more like are embedded and checked. Both kinds of comparisons share the slice.
+    /// Rival checks can run a small batch past the deadline while primary scoring is still in progress.
     /// `ready` says whether recognition is running at all.
     pub fn similar(s: &mut Session, key: &str, limit: usize, budget: Option<Duration>) -> Similar {
         let none = Similar { items: Vec::new(), ready: false, pending: 0, complete: true, matching: (0, 0) };
@@ -1533,7 +1534,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Faces of a Person",
             [],
             None,
-            "{name, more?: 120, budgetMs?: 1..20, moreOnly?: false} → {name, total, confirmed: [{photo, index, rect, view}], more: [{photo, index, rect, view, score}], ready, pendingPhotos, complete, matching: {done, total}} — the faces named `name` across the library, and the unnamed faces that look most like them (best first, already embedded ones only, once recognition is on). With budgetMs, poll until complete; suggestions appear as they are scored and checked against other named people, both within the same budget. Matching counts cover both stages. New scan arrivals wait for the active pass to finish; earlier suggestions stay visible until rechecked. moreOnly omits name, total and confirmed for lightweight continuation queries. Without budgetMs, waits for all matches. Confirm with `faces.setName` or `faces.nameFaces`",
+            "{name, more?: 120, budgetMs?: 1..20, moreOnly?: false} → {name, total, confirmed: [{photo, index, rect, view}], more: [{photo, index, rect, view, score}], ready, pendingPhotos, complete, matching: {done, total}} — the faces named `name` across the library, and the unnamed faces that look most like them (best first, already embedded ones only, once recognition is on). With budgetMs, poll until complete. Suggestions appear as they are scored and checked against other named people. Rival checks can run one small batch past the shared deadline while primary scoring is still in progress. Matching counts cover both stages. New scan arrivals wait for the active pass to finish; earlier suggestions stay visible until rechecked. moreOnly omits name, total and confirmed for lightweight continuation queries. Without budgetMs, waits for all matches. Confirm with `faces.setName` or `faces.nameFaces`",
             super::always,
             person
         ),

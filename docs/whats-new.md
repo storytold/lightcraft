@@ -759,7 +759,8 @@
   (tiny, blurred, from behind), which look a little like everybody, filled the pages of people with many photos.
   A face is now offered only when it looks clearly more like this person than like anyone else already named, by the
   same margin as name suggestions. The check covers up to 2,000 of the faces most like the person and shares the
-  page's time budget with scoring. The next pass picks up new embeddings from the scan, and suggestions already shown
+  page's time budget with scoring. Rival checks can run a small batch past the deadline so checked suggestions can
+  appear while scoring continues. The next pass picks up new embeddings from the scan, and suggestions already shown
   stay visible until they are checked again.
 - Settings ▸ Faces ▸ Matching ▸ Ignore a person's odd faces (from behind, misnamed), off by default: a person's faces
   far from their average face (a head from behind, a dark profile, someone else named by mistake) no longer count

@@ -214,8 +214,11 @@ impl Suggestions {
         margin: f32,
         limit: usize,
         deadline: Option<Instant>,
-        mut worked: bool,
+        primary_worked: bool,
     ) -> (Vec<(&Face, f32)>, (usize, usize)) {
+        // While primary matching is still running, allow one rival tick even when scoring has used the deadline.
+        // Checked suggestions can then appear before the primary pass finishes.
+        let mut allow_overrun = !primary_worked || !self.complete();
         let ranked: Vec<(usize, f32)> = self
             .published
             .iter()
@@ -250,7 +253,7 @@ impl Suggestions {
                 }
                 if let Some(deadline) = deadline
                     && self.rival(index).is_none_or(|(_, current)| !current)
-                    && !self.check_rival(index, deadline, &mut worked)
+                    && !self.check_rival(index, deadline, &mut allow_overrun)
                 {
                     complete = false;
                     break 'groups;
@@ -278,17 +281,16 @@ impl Suggestions {
         (faces, (checked, if complete { checked } else { ranked.len() }))
     }
 
-    fn check_rival(&mut self, index: usize, deadline: Instant, worked: &mut bool) -> bool {
+    fn check_rival(&mut self, index: usize, deadline: Instant, allow_overrun: &mut bool) -> bool {
         let Some(face) = self.candidates.get(index).map(|c| &c.face) else { return true };
         let mut check = self
             .rival_check
             .take()
             .filter(|check| check.key == face.key && Arc::ptr_eq(&check.embedding, &face.embedding))
             .unwrap_or_else(|| RivalCheck::new(face, self.top));
-        // If primary matching used the slice, leave this check for the next call. Otherwise allow one small batch so a
-        // call still makes progress when preparing the ranked list used up the time.
-        while !*worked || Instant::now() < deadline {
-            *worked = true;
+        // Allow the first batch granted by screened even at the deadline, then check the clock between batches.
+        while *allow_overrun || Instant::now() < deadline {
+            *allow_overrun = false;
             for _ in 0..COMPARISONS_PER_TICK {
                 if check.step(&self.others, self.top) {
                     let (key, answer) = check.answer(self.others_generation);
@@ -616,6 +618,30 @@ mod tests {
         assert!((1..256).contains(&first));
         job.screened(0.5, 0.02, 1, Some(Instant::now()), false);
         assert!(job.rival_check.as_ref().unwrap().face > first, "the next slice resumes the comparison");
+    }
+
+    #[test]
+    fn more_shows_checked_faces_before_primary_matching_finishes() {
+        let own: Arc<[f32]> = Arc::from([1.0, 0.0]);
+        let rival: Arc<[f32]> = Arc::from([0.0, 1.0]);
+        let mut job = Suggestions::new("person".into(), "model".into());
+        job.set_others(vec![vec![rival; 96]]);
+        let gallery = (0..32).map(|id| face(id, own.clone())).collect();
+        let candidates = (100..164).map(|id| face(id, own.clone())).collect();
+        job.refresh(gallery, candidates, (1, 1));
+
+        let shown = (0..64).any(|_| {
+            // Simulate primary comparisons exhausting the deadline, then publish their scores as step does.
+            for _ in 0..COMPARISONS_PER_TICK {
+                job.compare_next();
+            }
+            let deadline = Some(Instant::now());
+            job.step(deadline);
+            let scoring = !job.complete();
+            let (listed, _) = job.screened(0.5, 0.02, 1000, deadline, true);
+            scoring && !listed.is_empty()
+        });
+        assert!(shown, "a checked face should appear while there are still candidates to score");
     }
 
     /// A page made a slice at a time is the one made at once, also after faces are named in between.
