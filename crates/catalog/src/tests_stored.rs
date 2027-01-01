@@ -364,7 +364,7 @@ fn a_library_states_what_missing_settings_read_as() {
     let (mut j, _, _) = Journal::open(Box::new(m.clone())).unwrap();
     let pinned: Value = serde_json::from_str(include_str!("develop_defaults.json")).unwrap();
     assert_eq!(stated_defaults(&m), pinned, "a new library");
-    j.snapshot(&mut catalog_of([plain(1)])).unwrap();
+    j.snapshot(&catalog_of([plain(1)])).unwrap();
     assert_eq!(stated_defaults(&m), pinned, "a saved one");
     // and they are what a record with nothing stated reads as
     assert_eq!(serde_json::from_value::<DevelopSettings>(pinned).unwrap(), base());
@@ -493,7 +493,7 @@ fn a_library_whose_defaults_cannot_be_restated_writes_whole_records_until_it_can
     j.append(&[op]).unwrap();
     let log = String::from_utf8(m.get(LOG).unwrap()).unwrap();
     assert!(log.contains("lens_blur"), "whole while the header can't give its default: {log}");
-    assert!(j.snapshot(&mut c).is_err(), "still full");
+    assert!(j.snapshot(&c).is_err(), "still full");
     // closing wants the snapshot that ends the whole records, but only for that: a close whose
     // snapshot fails loses nothing, since the log holds every record (the snapshot is large
     // enough that closing wouldn't rewrite it for any other reason)
@@ -506,7 +506,7 @@ fn a_library_whose_defaults_cannot_be_restated_writes_whole_records_until_it_can
     assert!(String::from_utf8(m.get(LOG).unwrap()).unwrap().lines().last().unwrap().contains("lens_blur"));
 
     DISK_FULL.store(false, std::sync::atomic::Ordering::SeqCst);
-    j.snapshot(&mut c).unwrap();
+    j.snapshot(&c).unwrap();
     assert!(!j.wants_snapshot_on_close() && !j.snapshot_on_close_only_restates_header(), "the header is whole again");
     assert_eq!(stated_defaults(&m), stored::base().1, "now states every setting");
     let op = edit(&c, 0.7);
@@ -1019,7 +1019,7 @@ fn write_this_formats_fixture() {
     let mut library = fixture_snapshot();
     let photos: Vec<Op> = library.photos().map(|p| Op::AddPhoto { photo: Box::new((**p).clone()) }).collect();
     j.append(&photos).unwrap();
-    j.snapshot(&mut library).unwrap();
+    j.snapshot(&library).unwrap();
     for op in fixture_ops(VERSION) {
         library.apply(op.clone()).unwrap();
         j.append(&[op]).unwrap();

@@ -711,7 +711,7 @@ fn deferred_recipe_upgrade_keeps_imports_and_edits_writable() {
     // An edit in the tail of the upgrading snapshot must not erase its recipe on replay.
     store.set_failing(false);
     let journal = s.library.as_mut().unwrap().journal_mut();
-    journal.snapshot_in_background(&mut s.catalog).unwrap();
+    journal.snapshot_in_background(&s.catalog).unwrap();
     assert!(journal.snapshot_running());
     let mut edited = s.catalog.photo(id).unwrap().meta.clone();
     edited.title = "During upgrade".into();
@@ -1702,6 +1702,64 @@ fn background_compaction_installs_deferred_copy_repair_before_the_next_command()
         assert_eq!((promoted.copy_of, promoted.copy_name.as_deref()), (None, None));
         let named = session.catalog.photo(named).unwrap();
         assert_eq!((named.copy_of, named.copy_name.as_deref()), (Some(orphan), Some("After compaction")));
+    }
+}
+
+#[test]
+fn undo_and_redo_restore_named_copies_after_deferred_repair() {
+    use lightcraft_catalog::{Catalog, Op, Photo, PhotoId, Source, journal::VERSION};
+
+    for background in [false, true] {
+        let mut store = Flaky { snapshots_only: true, ..Default::default() };
+        store.files.background = background;
+        let mut initial = Catalog::new();
+        let missing = initial.alloc_photo_id();
+        let older = initial.alloc_photo_id();
+        let younger = initial.alloc_photo_id();
+        for (id, name) in [(older, "Older copy"), (younger, "Younger copy")] {
+            let mut photo = Photo::new(id, Source::File { path: "orphan.jpg".into() }, "orphan.jpg", "JPEG", 4, 3, "");
+            photo.copy_of = Some(missing);
+            photo.copy_name = Some(name.into());
+            initial.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        }
+        let version = VERSION - 1;
+        let snapshot = format!("{{\"format\":\"lightcraft-catalog\",\"version\":{version},\"seq\":0,\"catalog\":{}}}\n", initial.to_snapshot());
+        store.files.set("catalog.snap", snapshot.into_bytes());
+        store.set_failing(true);
+        let mut s = open(&store, false);
+        assert_eq!(s.catalog.photo(younger).unwrap().copy_of, Some(missing));
+        s.execute("photo.deletePermanently", &json!({"ids": [younger]})).unwrap();
+        let add = s.execute("photo.virtualCopy", &json!({"ids": [older], "name": "Redo copy"})).unwrap();
+        let redone = PhotoId(add["ids"][0].as_u64().unwrap());
+        assert_eq!(s.catalog.photo(redone).unwrap().copy_of, Some(missing));
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.catalog.photo(younger).is_none() && s.catalog.photo(redone).is_none());
+        assert_eq!(s.catalog.photo(older).unwrap().copy_of, Some(missing));
+
+        store.set_failing(false);
+        if background {
+            s.compact_soon();
+        } else {
+            s.compact_library().unwrap();
+        }
+
+        let assert_family = |s: &Session, id, name| {
+            let original = s.catalog.photo(older).unwrap();
+            assert_eq!((original.copy_of, original.copy_name.as_deref()), (None, None));
+            let copy = s.catalog.photo(id).unwrap();
+            assert_eq!((copy.copy_of, copy.copy_name.as_deref()), (Some(older), Some(name)));
+            assert!(s.catalog.photo(missing).is_none());
+        };
+        s.execute("edit.redo", &json!({})).unwrap();
+        s.flush_log().unwrap();
+        assert_family(&s, redone, "Redo copy");
+        assert_family(&open(&store.crash_copy(), false), redone, "Redo copy");
+
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.flush_log().unwrap();
+        assert_family(&s, younger, "Younger copy");
+        assert_family(&open(&store.crash_copy(), false), younger, "Younger copy");
     }
 }
 

@@ -35,7 +35,7 @@ fn library(n: u64) -> (MemStore, Journal, Catalog) {
     let (mut j, mut c, _) = Journal::open(Box::new(m.clone())).unwrap();
     let ops: Vec<Op> = (0..n).map(|_| add(&mut c)).collect();
     j.append(&ops).unwrap();
-    j.snapshot(&mut c).unwrap();
+    j.snapshot(&c).unwrap();
     (m, j, c)
 }
 
@@ -69,7 +69,7 @@ fn a_large_library_compacts_when_the_log_is_a_quarter_of_the_snapshot() {
     }
     assert!(j.log_records() > 4000, "{}", j.log_records());
     assert!(j.wants_snapshot());
-    j.snapshot(&mut c).unwrap();
+    j.snapshot(&c).unwrap();
     assert!(!j.wants_snapshot());
 }
 
@@ -156,12 +156,12 @@ fn an_import_rewrites_the_snapshot_a_bounded_number_of_times() {
         let ops: Vec<Op> = (0..500).map(|_| add(&mut c)).collect();
         j.append(&ops).unwrap();
         if j.wants_snapshot() {
-            j.snapshot(&mut c).unwrap();
+            j.snapshot(&c).unwrap();
             compactions += 1;
             written += j.snapshot_bytes();
         }
     }
-    j.snapshot(&mut c).unwrap();
+    j.snapshot(&c).unwrap();
     let last = j.snapshot_bytes();
     // 40,000 photos: every 2000 records would be 20 compactions writing ~10x the final snapshot
     assert!(compactions <= 12, "{compactions} compactions");
@@ -239,13 +239,13 @@ fn an_upgrade_that_could_not_be_written_is_written_on_close() {
     let older = format!("{{\"format\":\"lightcraft-catalog\",\"version\":8,\"seq\":0,\"catalog\":{}}}\n", Catalog::new().to_snapshot());
     m.set(SNAPSHOT, older.into_bytes());
     let full = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let (mut j, mut c, _) = Journal::open(Box::new(Fillable { files: m.clone(), only: None, full: full.clone() })).unwrap();
+    let (mut j, c, _) = Journal::open(Box::new(Fillable { files: m.clone(), only: None, full: full.clone() })).unwrap();
     assert_eq!(head_version(&m), 8, "the upgrade could not be written");
     // large, with nothing in the log: closing would write nothing but for the upgrade
     j.policy.close_bytes = 0;
     assert!(j.wants_snapshot_on_close());
     full.store(false, std::sync::atomic::Ordering::SeqCst);
-    j.snapshot(&mut c).unwrap();
+    j.snapshot(&c).unwrap();
     assert!(!j.wants_snapshot_on_close(), "written: nothing left to do");
     assert_eq!(head_version(&m), crate::journal::VERSION);
 }
@@ -269,7 +269,7 @@ fn a_log_that_cannot_be_emptied_is_not_tried_again_at_once() {
     }
 
     full.store(true, std::sync::atomic::Ordering::SeqCst);
-    j.snapshot_in_background(&mut c).expect_err("the log can't be emptied");
+    j.snapshot_in_background(&c).expect_err("the log can't be emptied");
     assert_eq!(j.snapshot_seq(), j.seq(), "the snapshot itself is written");
     assert!(!j.wants_snapshot(), "not again on the next frame");
 
@@ -277,7 +277,7 @@ fn a_log_that_cannot_be_emptied_is_not_tried_again_at_once() {
     while !j.wants_snapshot() {
         edit(&mut j, &mut c);
     }
-    j.snapshot_in_background(&mut c).unwrap();
+    j.snapshot_in_background(&c).unwrap();
     assert!(m.get(LOG).unwrap().is_empty());
 }
 

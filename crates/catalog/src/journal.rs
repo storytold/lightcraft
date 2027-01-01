@@ -162,8 +162,10 @@
 //!   a new, empty snapshot would otherwise be written beside it. A store that can't tell whether
 //!   the folder is there fails the open with that error instead of guessing.
 
+use std::collections::BTreeMap;
+
 use crate::store::Store;
-use crate::{Catalog, CatalogError, Op, Result, SENSOR_PROMOTION_STAMP};
+use crate::{Catalog, CatalogError, Op, PhotoId, Result, SENSOR_PROMOTION_STAMP};
 
 pub const SNAPSHOT: &str = "catalog.snap";
 pub const LOG: &str = "catalog.log";
@@ -557,6 +559,7 @@ pub struct Journal {
     /// ([`crate::stored::writing_full`]) until a snapshot, which states them all, is written.
     header_incomplete: bool,
     copy_repair: CopyRepair,
+    repaired_copy_owners: BTreeMap<PhotoId, PhotoId>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1252,6 +1255,7 @@ impl Journal {
             snapshot_due: !report.repaired.is_empty(),
             header_incomplete: false,
             copy_repair: CopyRepair::None,
+            repaired_copy_owners: BTreeMap::new(),
         };
         let log = log.unwrap_or_default();
         let predates_infrared = snapshot_version.unwrap_or(0) < INFRARED_FORMAT_VERSION;
@@ -1369,10 +1373,10 @@ impl Journal {
             match older {
                 // (its log goes either way: the snapshot it was is kept like any other upgrade's)
                 Some(from) => {
-                    report.kept = j.upgrade(&mut catalog, from, snap.as_deref(), &[], Upgrade::Repair { damaged_log: &name })?.unwrap_or_default();
+                    report.kept = j.upgrade(&catalog, from, snap.as_deref(), &[], Upgrade::Repair { damaged_log: &name })?.unwrap_or_default();
                     report.upgraded_from = Some(from);
                 }
-                None => j.snapshot(&mut catalog).map_err(|e| if report.other_defaults { unwritten(e) } else { e })?,
+                None => j.snapshot(&catalog).map_err(|e| if report.other_defaults { unwritten(e) } else { e })?,
             }
             report.damaged = Some(name);
             rewritten = true;
@@ -1396,12 +1400,14 @@ impl Journal {
             // The same format, other defaults: the library must state this build's before
             // anything is appended. Nothing is kept for that: any build reads a library over
             // the defaults it states.
-            j.snapshot(&mut catalog).map_err(unwritten)?;
+            j.snapshot(&catalog).map_err(unwritten)?;
         } else if !rewritten && older.is_none() && catalog.has_orphaned_copies() {
             j.repair_current_catalog(&mut catalog, &mut report)?;
         } else if report.defaults_added && !rewritten {
             j.restate_defaults(&mut catalog);
         }
+        // History for this open starts after all repairs installed here.
+        j.repaired_copy_owners.clear();
         catalog.revision = 0;
         Ok((j, catalog, report))
     }
@@ -1417,7 +1423,7 @@ impl Journal {
         self.copy_repair = CopyRepair::Deferred;
         self.header_incomplete = report.defaults_added;
         let mut repairs = Vec::new();
-        let saved = self.snapshot_adjusted(catalog, 0, |_| Ok(()), &mut repairs);
+        let saved = self.snapshot_adjusted(catalog.clone(), Some(catalog), 0, |_| Ok(()), &mut repairs);
         Self::record_copy_repairs(repairs, report);
         match saved {
             Err(e) if self.copy_repair == CopyRepair::Unverified => Err(e),
@@ -1438,12 +1444,12 @@ impl Journal {
         how: Upgrade<'_>,
         report: &mut LoadReport,
     ) -> Result<bool> {
-        let mut staged = (how == Upgrade::May && catalog.has_orphaned_copies()).then(|| {
+        let staged = (how == Upgrade::May && catalog.has_orphaned_copies()).then(|| {
             let mut next = catalog.clone();
             let copy_repairs = next.repair_orphaned_copies();
             (next, copy_repairs)
         });
-        let target = staged.as_mut().map_or(&mut *catalog, |(next, _)| next);
+        let target = staged.as_ref().map_or(&*catalog, |(next, _)| next);
         let Some(kept) = self.upgrade(target, from, snap, log, how)? else {
             self.behind = Some(from);
             self.behind_at = (self.seq, self.log_bytes);
@@ -1483,7 +1489,7 @@ impl Journal {
     /// any compact record was written.
     fn restate_defaults(&mut self, catalog: &mut Catalog) {
         self.header_incomplete = true;
-        match self.snapshot(catalog) {
+        match self.snapshot_mut(catalog) {
             Ok(()) => {}
             Err(e) if self.header_incomplete => log::warn!("catalog: can't restate the library's defaults ({e}); writing whole records until it can"),
             Err(e) => log::warn!("catalog: the library's defaults were restated, but its log could not be reset: {e}"),
@@ -1512,7 +1518,7 @@ impl Journal {
     /// also when the snapshot was committed and something after it failed (emptying the log),
     /// and when what is on disk can't be read to say. A repair also retains the files named
     /// by its pairing record if the old format is still on disk.
-    fn upgrade(&mut self, catalog: &mut Catalog, from: u32, snap: Option<&[u8]>, log: &[u8], how: Upgrade<'_>) -> Result<Option<Vec<String>>> {
+    fn upgrade(&mut self, catalog: &Catalog, from: u32, snap: Option<&[u8]>, log: &[u8], how: Upgrade<'_>) -> Result<Option<Vec<String>>> {
         let refused = |what: &str, e: String| CatalogError::Io(format!("the library is in an older format (v{from}) and {what}: {e}"));
         let kept = match self.keep_replaced(from, snap, log) {
             Ok(kept) => kept,
@@ -1933,8 +1939,9 @@ impl Journal {
     }
 
     /// Write a snapshot of `catalog` (which must reflect every appended op) and reset the log.
-    /// Any deferred copy repair is installed in `catalog` once the snapshot is written.
-    pub fn snapshot(&mut self, catalog: &mut Catalog) -> Result<()> {
+    /// Returns an error before writing if copy repair is pending. Use [`Journal::snapshot_mut`]
+    /// to install it in the live catalog.
+    pub fn snapshot(&mut self, catalog: &Catalog) -> Result<()> {
         self.snapshot_with_unlogged(catalog, 0)
     }
 
@@ -1942,12 +1949,26 @@ impl Journal {
     /// last appended one but never written to the log (their append failed). The snapshot counts
     /// them (it holds the state after op `seq + unlogged`), so they are saved and must not be
     /// appended afterwards. Once the snapshot is durable [`Journal::seq`] includes them, even if
-    /// resetting the log then fails (the error is still returned).
-    pub fn snapshot_with_unlogged(&mut self, catalog: &mut Catalog, unlogged: u64) -> Result<()> {
+    /// resetting the log then fails (the error is still returned). Use
+    /// [`Journal::snapshot_with_unlogged_mut`] if copy repair is pending.
+    pub fn snapshot_with_unlogged(&mut self, catalog: &Catalog, unlogged: u64) -> Result<()> {
+        self.require_no_copy_repair()?;
+        self.snapshot_adjusted(catalog.clone(), None, unlogged, |_| Ok(()), &mut Vec::new())
+    }
+
+    /// Like [`Journal::snapshot`], installing any deferred copy repair in `catalog` once the
+    /// snapshot is written, even if resetting the log fails.
+    pub fn snapshot_mut(&mut self, catalog: &mut Catalog) -> Result<()> {
+        self.snapshot_with_unlogged_mut(catalog, 0)
+    }
+
+    /// Like [`Journal::snapshot_with_unlogged`], installing any deferred copy repair in `catalog`
+    /// once the snapshot is written, even if resetting the log fails.
+    pub fn snapshot_with_unlogged_mut(&mut self, catalog: &mut Catalog, unlogged: u64) -> Result<()> {
         self.snapshot_with_unlogged_adjusted(catalog, unlogged, |_| Ok(()))
     }
 
-    /// Like [`Journal::snapshot_with_unlogged`], with an adjustment to the snapshot's develop
+    /// Like [`Journal::snapshot_with_unlogged_mut`], with an adjustment to the snapshot's develop
     /// settings to exclude a live preview. The adjustment may only change develop state.
     pub fn snapshot_with_unlogged_adjusted(
         &mut self,
@@ -1955,12 +1976,26 @@ impl Journal {
         unlogged: u64,
         adjust: impl FnOnce(&mut Catalog) -> Result<()>,
     ) -> Result<()> {
-        self.snapshot_adjusted(catalog, unlogged, adjust, &mut Vec::new())
+        self.snapshot_adjusted(catalog.clone(), Some(catalog), unlogged, adjust, &mut Vec::new())
+    }
+
+    /// Map from missing originals to their promoted copies for repairs installed by snapshots
+    /// after opening. Use it to update copy relationships in retained history before replaying it.
+    pub fn repaired_copy_owners(&self) -> &BTreeMap<PhotoId, PhotoId> {
+        &self.repaired_copy_owners
+    }
+
+    fn require_no_copy_repair(&self) -> Result<()> {
+        if self.copy_repair != CopyRepair::None {
+            return Err(CatalogError::Invalid("deferred copy repair requires a mutable catalog snapshot".into()));
+        }
+        Ok(())
     }
 
     fn snapshot_adjusted(
         &mut self,
-        catalog: &mut Catalog,
+        mut target: Catalog,
+        live: Option<&mut Catalog>,
         unlogged: u64,
         adjust: impl FnOnce(&mut Catalog) -> Result<()>,
         repairs: &mut Vec<String>,
@@ -1977,12 +2012,13 @@ impl Journal {
             self.retry_at_records = self.log_records + self.policy.max_records;
             return Err(e);
         }
-        let mut target = catalog.clone();
         adjust(&mut target)?;
         let repair = self.copy_repair != CopyRepair::None && !target.repair_orphaned_copies().is_empty();
         let mut timing = self.write_compaction_snapshot(seq, target, repair)?;
-        if repair {
-            repairs.extend(catalog.repair_orphaned_copies());
+        if let Some(live) = live.filter(|_| repair) {
+            repairs.extend(live.repair_orphaned_copies_recording(|missing, owner| {
+                self.repaired_copy_owners.insert(missing, owner);
+            }));
         }
         self.copy_repair = CopyRepair::None;
         // the snapshot is durable: it holds every op up to `seq`
@@ -2039,15 +2075,12 @@ impl Journal {
     /// Compact like [`Journal::snapshot`], but write the snapshot on a worker thread from a copy
     /// of `catalog` (cheap: photos are shared) when the store supports it (else synchronously).
     /// `catalog` must reflect every appended op. Appends go on meanwhile; [`Journal::poll`]
-    /// finishes the compaction. No-op while a snapshot is already in flight. A deferred copy
-    /// repair runs synchronously so the live catalog adopts the saved ownership before the next
-    /// edit can be built against it.
-    pub fn snapshot_in_background(&mut self, catalog: &mut Catalog) -> Result<()> {
+    /// finishes the compaction. No-op while a snapshot is already in flight. If copy repair is
+    /// pending, use [`Journal::snapshot_in_background_mut`].
+    pub fn snapshot_in_background(&mut self, catalog: &Catalog) -> Result<()> {
+        self.require_no_copy_repair()?;
         if self.pending.is_some() {
             return Ok(());
-        }
-        if self.copy_repair != CopyRepair::None {
-            return self.snapshot(catalog);
         }
         let t0 = web_time::Instant::now();
         if let Err(e) = self.keep_before_upgrade() {
@@ -2069,6 +2102,15 @@ impl Journal {
         self.pending =
             Some(Pending { seq, tail: Vec::new(), tail_records: 0, records: self.log_records, started: t0, start_ms: ms_since(t0), worker });
         Ok(())
+    }
+
+    /// Like [`Journal::snapshot_in_background`]. A deferred copy repair runs synchronously so
+    /// the live catalog adopts the saved ownership before the next edit can be built against it.
+    pub fn snapshot_in_background_mut(&mut self, catalog: &mut Catalog) -> Result<()> {
+        if self.copy_repair != CopyRepair::None {
+            return self.snapshot_mut(catalog);
+        }
+        self.snapshot_in_background(catalog)
     }
 
     /// Finish a background snapshot if its worker is done (cheap otherwise). Returns whether one

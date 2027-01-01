@@ -43,7 +43,7 @@ fn sound() -> (Catalog, Vec<PhotoId>) {
 fn load_edited(c: &Catalog, edit: impl FnOnce(&mut serde_json::Value)) -> (Catalog, LoadReport) {
     let m = MemStore::new();
     let (mut j, _, _) = Journal::open(Box::new(m.clone())).unwrap();
-    j.snapshot(&mut c.clone()).unwrap();
+    j.snapshot(c).unwrap();
     let mut v: serde_json::Value = serde_json::from_slice(&m.get(SNAPSHOT).unwrap()).unwrap();
     edit(&mut v["catalog"]);
     m.set(SNAPSHOT, serde_json::to_vec(&v).unwrap());
@@ -331,7 +331,7 @@ fn journal_open_repairs_orphaned_copies_after_replay() {
 
         let m = MemStore::new();
         let (mut j, _, _) = Journal::open(Box::new(m.clone())).unwrap();
-        j.snapshot(&mut c).unwrap();
+        j.snapshot(&c).unwrap();
         drop(j);
         let remove = Op::RemovePhoto { id: orig };
         let (plain, replayed) = Catalog::from_snapshot_and_log(&c.to_snapshot(), &Catalog::op_to_log_line(&remove)).unwrap();
@@ -366,7 +366,7 @@ fn journal_open_repairs_orphaned_copies_after_replay() {
 
         let m = MemStore::new();
         let (mut j, _, _) = Journal::open(Box::new(m.clone())).unwrap();
-        j.snapshot(&mut c).unwrap();
+        j.snapshot(&c).unwrap();
         drop(j);
         let restore = Op::AddPhoto { photo: Box::new(orig_photo) };
         let snapshot = c.to_snapshot();
@@ -412,7 +412,7 @@ fn undoing_original_delete_keeps_promoted_copys_export_marker() {
 
     let m = MemStore::new();
     let (mut j, _, _) = Journal::open(Box::new(m.clone())).unwrap();
-    j.snapshot(&mut c).unwrap();
+    j.snapshot(&c).unwrap();
 
     let delete = c.delete_permanently_ops(orig);
     let inv = c.apply(delete.clone()).unwrap();
@@ -462,7 +462,7 @@ fn deferred_optional_upgrade_retries_copy_repair_on_save() {
 
     let m = MemStore::new();
     let (mut old_j, _, _) = Journal::open(Box::new(m.clone())).unwrap();
-    old_j.snapshot(&mut c).unwrap();
+    old_j.snapshot(&c).unwrap();
     drop(old_j);
     let snap = String::from_utf8(m.get(SNAPSHOT).unwrap()).unwrap();
     for (version, fail_log_reset) in [(VERSION - 1, false), (VERSION, false), (VERSION - 1, true)] {
@@ -487,12 +487,22 @@ fn deferred_optional_upgrade_retries_copy_repair_on_save() {
         let rate = Op::SetRating { id: c1, rating: 4 };
         loaded.apply(rate.clone()).unwrap();
         j.append(&[rate]).unwrap();
-        assert!(j.snapshot(&mut loaded).is_err());
+        assert!(j.snapshot_mut(&mut loaded).is_err());
         assert_eq!(loaded.photo(c1).unwrap().copy_of, Some(missing));
 
         REFUSE_SNAPSHOT.store(false, Ordering::SeqCst);
         REFUSE_LOG_RESET.store(fail_log_reset, Ordering::SeqCst);
-        assert_eq!(j.snapshot(&mut loaded).is_err(), fail_log_reset);
+        let before = files.files.lock().unwrap().clone();
+        let seq = j.seq();
+        assert!(j.snapshot(&loaded).is_err());
+        assert!(j.snapshot_with_unlogged(&loaded, 0).is_err());
+        assert!(j.snapshot_in_background(&loaded).is_err());
+        assert_eq!(*files.files.lock().unwrap(), before);
+        assert_eq!(j.seq(), seq);
+        assert!(!j.snapshot_running());
+        assert!(j.repaired_copy_owners().is_empty());
+        assert_eq!(j.snapshot_mut(&mut loaded).is_err(), fail_log_reset);
+        assert_eq!(j.repaired_copy_owners().get(&missing), Some(&c1));
         assert_eq!(j.snapshot_seq(), j.seq());
         let promoted = loaded.photo(c1).unwrap();
         assert_eq!((promoted.copy_of, promoted.copy_name.as_deref(), promoted.rating), (None, None, 4));

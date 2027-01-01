@@ -36,11 +36,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use lightcraft_catalog::{Catalog, FsStore, Journal, LibraryLock, LoadReport, Op, OpenedFolder, Store};
+use lightcraft_catalog::{Catalog, FsStore, Journal, LibraryLock, LoadReport, Op, OpenedFolder, PhotoId, Store};
 use lightcraft_develop::Preset;
 use serde::{Deserialize, Serialize};
 
-use crate::{EngineError, Interaction, LibrarySource, Result, Selection, Session};
+use crate::{EngineError, Interaction, LibrarySource, Result, Selection, Session, UndoEntry};
 
 /// Library directory name inside the user's Pictures folder.
 pub const DEFAULT_NAME: &str = "LightCraft Library";
@@ -622,7 +622,7 @@ fn snapshot_for_upgrade(
     interaction: Option<&Interaction>,
 ) -> lightcraft_catalog::Result<()> {
     let Some(interaction) = interaction.filter(|i| catalog.photo(i.photo).is_some()) else {
-        return journal.snapshot_with_unlogged(catalog, unlogged);
+        return journal.snapshot_with_unlogged_mut(catalog, unlogged);
     };
     // The upgrade must save queued changes even during a drag. Use the committed settings
     // on disk and keep the live catalog's preview in memory.
@@ -637,6 +637,27 @@ fn snapshot_for_upgrade(
         })?;
         Ok(())
     })
+}
+
+/// Update a historical copy relationship while keeping its name, unless it was the promoted copy.
+fn repoint_copy_history(op: &mut Op, promoted_owner: &impl Fn(PhotoId) -> Option<PhotoId>) {
+    let (id, copy_of, copy_name) = match op {
+        Op::Batch { ops } => {
+            for op in ops {
+                repoint_copy_history(op, promoted_owner);
+            }
+            return;
+        }
+        Op::AddPhoto { photo } => (photo.id, &mut photo.copy_of, &mut photo.copy_name),
+        Op::SetCopy { id, copy_of, copy_name } => (*id, copy_of, copy_name),
+        _ => return,
+    };
+    if let Some(owner) = copy_of.and_then(promoted_owner) {
+        *copy_of = (id != owner).then_some(owner);
+        if copy_of.is_none() {
+            *copy_name = None;
+        }
+    }
 }
 
 /// Finish a background compaction that is done (cheap otherwise). A failed one lost nothing (the
@@ -1292,7 +1313,7 @@ impl Session {
         self.before.clear();
         if report.created && seed_demo {
             crate::demo::load(self);
-            journal.snapshot(&mut self.catalog)?;
+            journal.snapshot(&self.catalog)?;
         }
         let mut settings = SettingsLoad::default();
         // preferences
@@ -1633,7 +1654,7 @@ impl Session {
         // reported (`library.info` → `lastError`), not returned.
         if lib.journal.wants_snapshot()
             && self.interaction.is_none()
-            && let Err(e) = lib.journal.snapshot_in_background(&mut self.catalog)
+            && let Err(e) = lib.journal.snapshot_in_background_mut(&mut self.catalog)
         {
             log::error!("library: compaction: {e}");
             lib.last_error = Some(format!("compaction: {e}"));
@@ -1880,7 +1901,7 @@ impl Session {
             // a failure to write the snapshot is let go: one that landed (the header is whole) and
             // then couldn't empty the log is still an error.
             let optional = saved && flushed && lib.journal.snapshot_on_close_only_restates_header();
-            match lib.journal.snapshot_with_unlogged(&mut self.catalog, unlogged) {
+            match lib.journal.snapshot_with_unlogged_mut(&mut self.catalog, unlogged) {
                 Err(e) if optional && lib.journal.snapshot_on_close_only_restates_header() => {
                     log::warn!("library: the library's defaults weren't restated at close ({e}); everything is saved in the log");
                     Ok(())
@@ -2472,7 +2493,7 @@ impl Session {
             return;
         }
         let Some(lib) = self.library.as_mut() else { return };
-        if let Err(e) = lib.journal.snapshot_in_background(&mut self.catalog) {
+        if let Err(e) = lib.journal.snapshot_in_background_mut(&mut self.catalog) {
             log::error!("library: compaction: {e}");
             lib.last_error = Some(format!("compaction: {e}"));
         }
@@ -2525,6 +2546,20 @@ impl Session {
         Ok(())
     }
 
+    /// A snapshot can repair a family while an Undo or Redo entry is held outside its stack.
+    /// Reconcile the entry when replaying it, before applying it to the catalog or logging it.
+    pub(crate) fn reconcile_copy_history(&self, entry: &mut UndoEntry) {
+        let Some(lib) = self.library.as_ref() else { return };
+        let owners = lib.journal.repaired_copy_owners();
+        if owners.is_empty() {
+            return;
+        }
+        let promoted_owner = |missing| owners.get(&missing).copied().filter(|_| self.catalog.photo(missing).is_none());
+        for op in std::iter::once(&mut entry.op).chain(&mut entry.retry_inverse) {
+            repoint_copy_history(op, &promoted_owner);
+        }
+    }
+
     /// Compact the log into a snapshot now.
     pub fn compact_library(&mut self) -> Result<()> {
         self.persist()?;
@@ -2532,7 +2567,7 @@ impl Session {
             return Err(EngineError::Other("can't compact during an interaction".into()));
         }
         if let Some(lib) = self.library.as_mut() {
-            let snapshot = lib.journal.snapshot(&mut self.catalog);
+            let snapshot = lib.journal.snapshot_mut(&mut self.catalog);
             note_upgrade_kept(lib);
             snapshot?;
         }

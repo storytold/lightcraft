@@ -122,7 +122,7 @@ fn background_snapshot_keeps_edits_made_while_it_runs() {
         edit(&mut j, &mut live, k);
     }
     let n = j.seq();
-    j.snapshot_in_background(&mut live).unwrap();
+    j.snapshot_in_background(&live).unwrap();
     assert!(j.snapshot_running() && !j.wants_snapshot() && j.stats().snapshot_running);
 
     // edits while the snapshot is being written are appended (durably) as usual
@@ -175,7 +175,7 @@ fn failed_background_snapshot_loses_nothing_and_retries_later() {
     assert!(j.wants_snapshot());
     g.fail.store(true, Ordering::SeqCst);
     g.set_gate(true);
-    j.snapshot_in_background(&mut live).unwrap();
+    j.snapshot_in_background(&live).unwrap();
     edit(&mut j, &mut live, 12);
     wait_written(&j);
     assert!(j.poll().is_err());
@@ -190,7 +190,7 @@ fn failed_background_snapshot_loses_nothing_and_retries_later() {
         let k = j.seq();
         edit(&mut j, &mut live, k);
     }
-    j.snapshot_in_background(&mut live).unwrap();
+    j.snapshot_in_background(&live).unwrap();
     j.wait().unwrap();
     assert_eq!((j.snapshot_seq(), j.log_records()), (j.seq(), 0));
     let r = assert_recovers(&g, &live);
@@ -206,7 +206,7 @@ fn sync_snapshot_waits_for_the_background_one() {
     for k in 0..10 {
         edit(&mut j, &mut live, k);
     }
-    j.snapshot_in_background(&mut live).unwrap();
+    j.snapshot_in_background(&live).unwrap();
     for k in 10..20 {
         edit(&mut j, &mut live, k);
     }
@@ -217,7 +217,7 @@ fn sync_snapshot_waits_for_the_background_one() {
             g.set_gate(true);
         })
     };
-    j.snapshot(&mut live).unwrap();
+    j.snapshot(&live).unwrap();
     opener.join().unwrap();
     assert!(!j.snapshot_running());
     assert_eq!(g.snapshot_seq_on_disk(), Some(j.seq()));
@@ -237,7 +237,7 @@ fn dropping_the_journal_waits_for_its_snapshot() {
         edit(&mut j, &mut live, k);
     }
     let n = j.seq();
-    j.snapshot_in_background(&mut live).unwrap();
+    j.snapshot_in_background(&live).unwrap();
     for k in 10..15 {
         edit(&mut j, &mut live, k);
     }
@@ -274,7 +274,7 @@ fn fs_store_background_snapshot() {
     let (mut j2, c2, r) = Journal::open(Box::new(FsStore::open(&dir).unwrap())).unwrap();
     assert_eq!((c2.to_snapshot(), r.snapshot_seq), (live.to_snapshot(), 0));
     let n = j2.seq();
-    j2.snapshot_in_background(&mut live).unwrap();
+    j2.snapshot_in_background(&live).unwrap();
     for k in 200..260 {
         edit(&mut j2, &mut live, k);
     }
@@ -301,7 +301,7 @@ proptest! {
         for (ctl, k) in actions {
             match ctl {
                 0..=2 => edit(&mut j, &mut live, k),
-                3 => j.snapshot_in_background(&mut live).unwrap(),
+                3 => j.snapshot_in_background(&live).unwrap(),
                 4 | 5 => {
                     // the worker writes its snapshot; finish it now or later
                     if j.snapshot_running() {
@@ -315,7 +315,7 @@ proptest! {
                 }
                 6 => {
                     g.set_gate(true);
-                    j.snapshot(&mut live).unwrap();
+                    j.snapshot(&live).unwrap();
                     g.set_gate(false);
                     prop_assert_eq!(g.snapshot_seq_on_disk(), Some(j.seq()));
                 }

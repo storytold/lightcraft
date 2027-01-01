@@ -209,7 +209,7 @@ fn snapshot_with_unlogged_ops_saves_them() {
     let queued = apply(&mut c, vec![Op::SetRating { id, rating: 2 }, Op::SetFlag { id, flag: Flag::Reject }]);
     t.tear_next_append(10);
     assert!(j.append(&queued).is_err());
-    j.snapshot_with_unlogged(&mut c, queued.len() as u64).unwrap();
+    j.snapshot_with_unlogged(&c, queued.len() as u64).unwrap();
     assert_eq!(j.seq(), 3);
     let after = apply(&mut c, vec![Op::SetRating { id, rating: 5 }]);
     j.append(&after).unwrap();

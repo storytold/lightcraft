@@ -148,7 +148,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             j.append(&ops)?;
             log_written += j.log_bytes() - before;
             if j.wants_snapshot() {
-                j.snapshot(&mut cat)?;
+                j.snapshot(&cat)?;
                 compactions += 1;
                 written += j.stats().last_snapshot.bytes;
             }
@@ -156,7 +156,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let log_left = j.log_bytes();
         // (a last batch that reached a threshold was snapshotted already: not again)
         if log_left > 0 {
-            j.snapshot(&mut cat)?;
+            j.snapshot(&cat)?;
             written += j.stats().last_snapshot.bytes;
         }
         let import_ms = ms(t);
@@ -205,7 +205,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let mut totals = Vec::new();
         for _ in 0..3 {
             fill_until_due(&mut j, &mut cat, &ids)?;
-            j.snapshot(&mut cat)?;
+            j.snapshot(&cat)?;
             let s = j.stats().last_snapshot;
             println!(
                 "  compaction ({} records): serialize {:.1} ms, write+sync {:.1} ms, log reset {:.1} ms, total {:.1} ms",
@@ -220,7 +220,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         for _ in 0..3 {
             fill_until_due(&mut j, &mut cat, &ids)?;
             let t = Instant::now();
-            j.snapshot_in_background(&mut cat)?;
+            j.snapshot_in_background(&cat)?;
             let start_ms = ms(t);
             let mut during = Vec::new();
             while !j.snapshot_written() {
@@ -260,7 +260,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             cat.apply(op.clone())?;
         }
         j.append(&ops)?;
-        j.snapshot(&mut cat)?;
+        j.snapshot(&cat)?;
         let before = j.stats().last_snapshot.bytes;
         let t = Instant::now();
         let plan = cat.forget_local_plan("2026-10-05T00:00:00", DEFAULT_FORGET_DAYS, &|_| false);
@@ -272,7 +272,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         }
         j.append(&ops)?;
         let apply_ms = ms(t);
-        j.snapshot(&mut cat)?;
+        j.snapshot(&cat)?;
         let after = j.stats().last_snapshot.bytes;
         println!(
             "  forget Local: {} of {} local records forgotten (kept: {} recent, {} touched, {} in use); plan {plan_ms:.1} ms, apply+append {apply_ms:.1} ms; snapshot {:.1} MB -> {:.1} MB",

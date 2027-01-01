@@ -1394,7 +1394,7 @@ fn a_replacement_lookup_resumes_failed_and_unstarted_files_after_reopen() {
         copy.source = original.source.clone();
         catalog.apply(Op::AddPhoto { photo: Box::new(copy) }).unwrap();
     }
-    journal.snapshot(&mut catalog).unwrap();
+    journal.snapshot(&catalog).unwrap();
     let open = || {
         let mut session = Session::new();
         let stores = LibraryStores { dir: "lens-lookup".into(), catalog: Box::new(store.clone()), files: Box::new(MemStore::new()), on_disk: false };

@@ -2896,6 +2896,7 @@ impl Session {
     /// library follows them (a logged change outside the undo history), so none goes missing; the
     /// folder is only moved back when no file was left behind at its new path.
     fn apply_with_files(&mut self, entry: &mut UndoEntry, fs: &dyn rename::MoveFs) -> Result<Op> {
+        self.reconcile_copy_history(entry);
         let copied = (entry.label != cmd::missing::RELINK_LABEL).then(|| self.copied_file_moved_by(&entry.op)).flatten();
         let result = self.apply_step_with_files(entry, fs);
         // (also after a failure: the library follows the files that could not be moved back)

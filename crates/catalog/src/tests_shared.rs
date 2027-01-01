@@ -63,7 +63,7 @@ fn reloaded(c: &Catalog) -> Vec<(&'static str, Catalog)> {
     let mut out = vec![("snapshot", Catalog::from_snapshot(&c.to_snapshot()).unwrap())];
     let m = MemStore::new();
     let (mut j, _, _) = Journal::open(Box::new(m.clone())).unwrap();
-    j.snapshot(&mut c.clone()).unwrap();
+    j.snapshot(c).unwrap();
     drop(j);
     out.push(("library", Journal::open(Box::new(m)).unwrap().1));
     let m = MemStore::new();

@@ -90,12 +90,12 @@ fn masked_catalog(steps: usize) -> (Catalog, Vec<Op>, PhotoId, String) {
 /// N history steps over one mask store the grid exactly once and load back identical.
 #[test]
 fn snapshot_deduplicates_shared_grid() {
-    let (mut live, ops, id, blob) = masked_catalog(20);
+    let (live, ops, id, blob) = masked_catalog(20);
     let m = MemStore::new();
     let (mut j, _, report) = open(&m);
     assert!(report.created);
     j.append(&ops).unwrap();
-    j.snapshot(&mut live).unwrap();
+    j.snapshot(&live).unwrap();
     drop(j);
 
     let snap_bytes = m.get(SNAPSHOT).unwrap();
@@ -122,11 +122,11 @@ fn snapshot_deduplicates_shared_grid() {
 /// and for the step equal to them.
 #[test]
 fn a_snapshot_shares_the_grid_of_settings_a_record_just_stated() {
-    let (mut live, ops, _, blob) = masked_catalog(1);
+    let (live, ops, _, blob) = masked_catalog(1);
     let m = MemStore::new();
     let (mut j, _, _) = open(&m);
     j.append(&ops).unwrap();
-    j.snapshot(&mut live).unwrap();
+    j.snapshot(&live).unwrap();
     drop(j);
 
     let snap_bytes = m.get(SNAPSHOT).unwrap();
@@ -180,10 +180,10 @@ fn log_records_keep_their_grids_inline() {
 /// copy per reference.
 #[test]
 fn different_settings_referring_to_one_grid_share_its_bytes() {
-    let (mut live, _, id, _) = masked_catalog(3);
+    let (live, _, id, _) = masked_catalog(3);
     let m = MemStore::new();
     let mut journal = open(&m).0;
-    journal.snapshot(&mut live).unwrap();
+    journal.snapshot(&live).unwrap();
     // the original is gone first: a loaded value equal to one still held would be that one
     drop(live);
     let (_, loaded, _) = open(&m);
@@ -248,12 +248,12 @@ fn shared_grid_references_resolve_or_are_repaired() {
 /// The background snapshot path shares the grids too (the interner is per thread).
 #[test]
 fn background_snapshot_deduplicates_shared_grid() {
-    let (mut live, ops, _, blob) = masked_catalog(5);
+    let (live, ops, _, blob) = masked_catalog(5);
     let mut m = MemStore::new();
     m.background = true;
     let (mut j, _, _) = open(&m);
     j.append(&ops).unwrap();
-    j.snapshot_in_background(&mut live).unwrap();
+    j.snapshot_in_background(&live).unwrap();
     j.wait().unwrap();
     drop(j);
     let snap_bytes = m.get(SNAPSHOT).unwrap();
@@ -282,7 +282,7 @@ fn versions_share_the_grid_too() {
     let m = MemStore::new();
     let (mut j, _, _) = open(&m);
     j.append(&[add, versions, history]).unwrap();
-    j.snapshot(&mut live).unwrap();
+    j.snapshot(&live).unwrap();
     drop(j);
     let snap_bytes = m.get(SNAPSHOT).unwrap();
     let body = std::str::from_utf8(&snap_bytes).unwrap();
@@ -319,7 +319,7 @@ fn import_look_masks_share_the_table_and_resolve_on_load() {
     let m = MemStore::new();
     let (mut j, _, _) = open(&m);
     j.append(&[add]).unwrap();
-    j.snapshot(&mut live).unwrap();
+    j.snapshot(&live).unwrap();
     drop(j);
     let snap_bytes = m.get(SNAPSHOT).unwrap();
     let body = std::str::from_utf8(&snap_bytes).unwrap();
@@ -369,7 +369,7 @@ fn stray_grid_from_a_document_is_not_written_as_a_reference() {
     let m = MemStore::new();
     let (mut j, _, _) = open(&m);
     j.append(&ops).unwrap();
-    j.snapshot(&mut live).unwrap();
+    j.snapshot(&live).unwrap();
     drop(j);
     let (_, loaded, report) = open(&m);
     assert_eq!(report.repaired, Vec::<String>::new(), "{:?}", report.repaired);
@@ -468,7 +468,7 @@ fn resolved_grid_references_share_equal_settings() {
     let m = MemStore::new();
     let (mut j, _, _) = open(&m);
     j.append(&ops).unwrap();
-    j.snapshot(&mut live).unwrap();
+    j.snapshot(&live).unwrap();
     drop(j);
     let snap_bytes = m.get(SNAPSHOT).unwrap();
     let v: serde_json::Value = serde_json::from_slice(&snap_bytes).unwrap();
@@ -508,7 +508,7 @@ fn a_masked_photos_settings_share_with_its_last_step_after_a_long_history() {
     let m = MemStore::new();
     let (mut j, _, _) = open(&m);
     j.append(&ops).unwrap();
-    j.snapshot(&mut live).unwrap();
+    j.snapshot(&live).unwrap();
     drop(j);
     let (_, loaded, report) = open(&m);
     assert_eq!(report.repaired, Vec::<String>::new(), "{:?}", report.repaired);

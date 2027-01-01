@@ -38,7 +38,12 @@ When replay leaves virtual copies whose original is missing, LightCraft promotes
 repoints the others after the complete log. It publishes the repair to the session when the snapshot is written.
 If an optional format upgrade or copy repair cannot be written and the previous snapshot is still in place,
 compatible edits can still be appended while the repair waits for a later snapshot. A compaction that retries the
-repair waits for the snapshot so subsequent edits use the saved copy relationships.
+repair waits for the snapshot so subsequent edits use the saved copy relationships. Undo and Redo that restore
+copies from before the repair use the promoted original and preserve the restored copies' names.
+
+`Journal::snapshot`, `snapshot_with_unlogged`, and `snapshot_in_background` accept a shared catalog reference
+and decline pending repairs before writing. Use `snapshot_mut`, `snapshot_with_unlogged_mut`, or
+`snapshot_in_background_mut` to install a pending repair in the live catalog once the snapshot is written.
 
 ## Measurements
 

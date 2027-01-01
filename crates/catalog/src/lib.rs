@@ -2009,6 +2009,10 @@ impl Catalog {
     /// Called after journal replay in [`Journal::open`] so replayed `AddPhoto` / legacy
     /// `RemovePhoto` records see the true surviving family (#6868).
     pub(crate) fn repair_orphaned_copies(&mut self) -> Vec<String> {
+        self.repair_orphaned_copies_recording(|_, _| {})
+    }
+
+    fn repair_orphaned_copies_recording(&mut self, mut promoted: impl FnMut(PhotoId, PhotoId)) -> Vec<String> {
         let mut changed = Vec::new();
         let orphaned = orphaned_copies(&self.photos, |id| !self.photos.contains_key(&id));
         if !orphaned.is_empty() {
@@ -2018,6 +2022,7 @@ impl Catalog {
         }
         for (orig, copies) in orphaned {
             let Some(&first) = copies.first() else { continue };
+            promoted(orig, first);
             if let Some(p) = self.photos.get_mut(&first) {
                 let photo = Arc::make_mut(p);
                 photo.copy_of = None;
