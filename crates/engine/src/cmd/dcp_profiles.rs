@@ -107,12 +107,18 @@ pub(super) fn library_copy(dir: &Path, file: &str) -> Option<PathBuf> {
 /// `.dcp` files under `paths` (folders searched), each once, as first given, with the nearest non-generic folder name
 /// within the import (`Some("")` for only generic folders, `None` for a file named on its own).
 pub fn dcp_files(paths: &[String]) -> Vec<(PathBuf, Option<String>)> {
+    dcp_files_excluding(paths, None)
+}
+
+/// Like [`dcp_files`], skipping the managed data folders of the open on-disk `library` so importing a folder that
+/// contains the library never reads back its own `Profiles/` copies.
+fn dcp_files_excluding(paths: &[String], library: Option<&Path>) -> Vec<(PathBuf, Option<String>)> {
     let is_dcp = |f: &Path| f.extension().is_some_and(|x| x.eq_ignore_ascii_case("dcp"));
     let mut out = Vec::new();
     for p in paths {
         let path = Path::new(p);
         if path.is_dir() {
-            for f in crate::walk::files_in(path, None, crate::walk::Limits::default(), is_dcp).files {
+            for f in crate::walk::files_in(path, library, crate::walk::Limits::default(), is_dcp).files {
                 let group =
                     f.ancestors().skip(1).take_while(|d| d.starts_with(path)).map(group_of_folder).find(|g| !g.is_empty()).unwrap_or_default();
                 out.push((f, Some(group)));
@@ -152,7 +158,8 @@ pub fn import_files(s: &mut Session, paths: &[String]) -> Result<(Vec<Value>, Ve
     let (mut imported, mut failed) = (Vec::new(), Vec::new());
     let mut taken: std::collections::HashSet<String> = s.dcp_profiles.iter().map(|x| x.id.clone()).collect();
     let mut next = std::collections::HashMap::new();
-    for (f, group) in dcp_files(paths) {
+    let library = s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone());
+    for (f, group) in dcp_files_excluding(paths, library.as_deref()) {
         let shown = f.display().to_string();
         let bytes = match lightcraft_raw::dcp::read_dcp(&f) {
             Ok(b) => b,

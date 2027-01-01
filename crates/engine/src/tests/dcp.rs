@@ -888,6 +888,39 @@ fn camera_profile_group_keeps_a_literal_backslash_in_the_folder_name() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Importing a parent folder that contains the open on-disk library skips the library's own `Profiles/` copies so
+/// reimporting never overwrites saved groups with the library's folder name.
+#[test]
+fn importing_a_folder_containing_the_open_library_keeps_saved_groups() {
+    let dir = temp_dir("library-inside-import");
+    let packs = dir.join("Packs");
+    let lib = packs.join("ZLibrary");
+    let looks = packs.join("Film Looks");
+    let outside = dir.join("Outside Pack");
+    std::fs::create_dir_all(&looks).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(looks.join("Swap.dcp"), write_dcp(&swapping_profile("Swap")).unwrap()).unwrap();
+    std::fs::write(outside.join("External.dcp"), write_dcp(&swapping_profile("External")).unwrap()).unwrap();
+
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let ext_r = s.execute("profile.import", &json!({"paths": [outside.to_string_lossy()]})).unwrap();
+    let ext_id = ext_r["imported"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(s.profile_info(&ext_id).map(|(_, g)| g), Some("Outside Pack"));
+
+    let first = s.execute("profile.import", &json!({"paths": [packs.to_string_lossy()]})).unwrap();
+    let swap_id = first["imported"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(s.profile_info(&swap_id).map(|(_, g)| g), Some("Film Looks"));
+
+    let second = s.execute("profile.import", &json!({"paths": [packs.to_string_lossy()]})).unwrap();
+    assert_eq!(second["imported"].as_array().unwrap().len(), 1, "library copy skipped: {second}");
+    assert_eq!(s.profile_info(&swap_id).map(|(_, g)| g), Some("Film Looks"), "source group preserved");
+    assert_eq!(s.profile_info(&ext_id).map(|(_, g)| g), Some("Outside Pack"), "unrelated profile group preserved");
+
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Renaming and deleting an imported profile group also moves and deletes folder-grouped camera profiles (both
 /// DCP-only groups and mixed LUT + DCP groups), leaving ungrouped profiles in Camera Profiles alone.
 #[test]
