@@ -1157,6 +1157,8 @@ impl crate::Session {
     pub(crate) fn recheck_as_shot_wb(&mut self, ids: &[PhotoId]) -> bool {
         let mut recorded = false;
         let Some(probe) = self.media.file_probe.clone() else { return recorded };
+        // (a photo and its virtual copies share a file: one read is for all of them)
+        let mut read = std::collections::HashMap::new();
         for &id in ids {
             let Some(p) = self.catalog.photo(id) else { continue };
             let impossible = p.as_shot_wb.is_some_and(|wb| !super::source::possible_as_shot(wb));
@@ -1177,7 +1179,8 @@ impl crate::Session {
                 continue;
             }
             // (someone waits for the edit: the read doesn't queue behind background decodes)
-            let Ok(info) = crate::memory::urgently(|| probe(path)) else {
+            let info = read.entry(path.clone()).or_insert_with(|| crate::memory::urgently(|| probe(path)).ok());
+            let Some(info) = info.as_ref() else {
                 self.media.as_shot_unread.insert(id);
                 continue;
             };
@@ -1193,7 +1196,7 @@ impl crate::Session {
             }
             // (only the value: a file now read on another scale, which gives none here, is for Reload from Disk)
             let Some(Op::SetAsShotWb { wb: Some(wb), .. } | Op::SetSourceWb { wb: Some(wb), .. }) =
-                crate::cmd::convert::reload_wb_op(p, &info, &p.meta.camera, true)
+                crate::cmd::convert::reload_wb_op(p, info, &p.meta.camera, true)
             else {
                 continue;
             };

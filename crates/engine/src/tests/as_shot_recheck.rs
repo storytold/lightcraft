@@ -99,6 +99,19 @@ fn an_edit_of_one_white_balance_number_starts_from_the_white_the_file_has_now() 
     }
 }
 
+/// A photo and its virtual copies get the right white from one read of their file.
+#[test]
+fn virtual_copies_share_the_read_of_their_file() {
+    let (_dir, mut s, ids, reads) = imported("copies", WRONG);
+    s.execute("photo.virtualCopy", &json!({"ids": [ids[0].0]})).unwrap();
+    let copy = s.catalog.photos().find(|p| p.copy_of == Some(ids[0])).unwrap().id;
+    s.execute("develop.set", &json!({"ids": [ids[0].0, copy.0], "control": "wb.temp", "value": 5500})).unwrap();
+    for id in [ids[0], copy] {
+        assert_eq!((s.catalog.photo(id).unwrap().as_shot_wb, wb(&s, id)), (Some(RIGHT), (5500.0, RIGHT.1)));
+    }
+    assert_eq!(reads.load(Ordering::Relaxed), 1);
+}
+
 /// A scale once recorded for the file, which its camera has by itself now, doesn't stop the value from being read.
 #[test]
 fn a_recorded_scale_that_is_no_longer_needed_keeps_the_new_white() {
