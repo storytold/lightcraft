@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fast strokes with the Remove tool have no gaps
+- A quick stroke with Remove, Heal, Clone or Content-Aware Fill now follows the pointer from press to release,
+  including quick turns with a small brush. Before, it could start late and leave parts of the path unretouched.
+  Strokes you already made keep their look.
+
 ### Crop to Frame finds the frame on more camera scans
 - Crop to Frame in the Convert Negative panel now reads the holder and the bare film around the picture before it looks
   at the film's size. That helps most with 120 film in a holder that covers the film's edges, 35 mm film that fills the
