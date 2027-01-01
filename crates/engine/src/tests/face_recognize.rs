@@ -856,6 +856,39 @@ fn many_faces_are_named_in_one_undo_step() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Ignored faces are excluded from both sides of Person's More matching.
+#[test]
+fn person_more_excludes_ignored_candidates_and_exemplars() {
+    let d = temp("ignored-from-more");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (a, b) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann"))]);
+    set_regions(&mut s, b, vec![region(0.1, None), region(0.5, None)]);
+    for (id, x) in [(a, 0.1), (b, 0.1), (b, 0.5)] {
+        s.faces.index.insert(id.0, &region(x, None).rect, unit64(&[(0, 1.0)]));
+    }
+    let params = json!({"name": "Ann", "moreOnly": true});
+    let suggested = |reply: &Value| {
+        reply["more"].as_array().unwrap().iter().map(|row| (row["photo"].as_u64().unwrap(), row["index"].as_u64().unwrap())).collect::<Vec<_>>()
+    };
+    let mut both = suggested(&s.execute("faces.person", &params).unwrap());
+    both.sort_unstable();
+    assert_eq!(both, vec![(b.0, 0), (b.0, 1)]);
+    let candidate = review_face(&mut s, b, 1);
+    s.execute("faces.ignore", &json!({"faces": [candidate]})).unwrap();
+    let reply = s.execute("faces.person", &params).unwrap();
+    assert_eq!(suggested(&reply), vec![(b.0, 0)]);
+    assert_eq!(reply["matching"]["total"], 1, "the ignored candidate must not enter matching");
+
+    let exemplar = review_face(&mut s, a, 0);
+    s.execute("faces.ignore", &json!({"faces": [exemplar]})).unwrap();
+    assert!(suggested(&s.execute("faces.person", &params).unwrap()).is_empty(), "an ignored exemplar must not generate suggestions");
+    s.execute("faces.ignore", &json!({"faces": [exemplar], "ignored": false})).unwrap();
+    assert_eq!(suggested(&s.execute("faces.person", &params).unwrap()), vec![(b.0, 0)]);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Ignoring is atomic, persists on reopen and can be restored without a recognition model.
 #[test]
 fn ignored_faces_survive_reopening_and_can_be_restored() {
@@ -889,8 +922,16 @@ fn ignored_faces_survive_reopening_and_can_be_restored() {
     assert_eq!(std::fs::read(lib.join("catalog.log")).unwrap(), log, "no-op retries append no journal records");
     assert_eq!(s.undo.len(), before + 1);
     assert_eq!(s.execute("faces.unnamed", &json!({})).unwrap()["total"], 0);
-    assert_eq!(s.execute("faces.person", &json!({"name":"Person"})).unwrap()["total"], 0);
+    let person = s.execute("faces.person", &json!({"name": " PERSON "})).unwrap();
+    assert_eq!(person["name"], "Person");
+    assert_eq!(person["total"], 0);
+    assert_eq!(person["ignoredTotal"], 1, "the unnamed ignored face does not count");
+    assert_eq!(s.execute("faces.person", &json!({"name": "Nobody"})).unwrap()["ignoredTotal"], 0);
+    assert!(s.execute("faces.person", &json!({"name": "Person", "moreOnly": true})).unwrap().get("ignoredTotal").is_none());
     s.execute("edit.undo", &json!({})).unwrap();
+    let person = s.execute("faces.person", &json!({"name": "Person"})).unwrap();
+    assert_eq!(person["total"], 1);
+    assert_eq!(person["ignoredTotal"], 0);
     assert_eq!(s.catalog.photo(a).unwrap().meta.regions[0].kind, RegionKind::Face);
     s.execute("faces.ignore", &json!({"faces":faces})).unwrap();
     s.close_library().unwrap();

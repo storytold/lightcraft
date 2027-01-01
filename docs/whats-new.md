@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Keep unwanted faces out of People
+- Select one or several faces in Unnamed faces and choose **Ignore selected faces**. A person's page also offers
+  selection controls and a face's right-click **Ignore face (blurry / not a face)** action. Ignored faces stay out of
+  recognition suggestions across launches. Their photos, face boxes and names are retained. Open **Ignored faces…**
+  from People or from a person's page when all their faces are ignored. You can review and restore them without a
+  recognition model. A batch that changes faces is one Undo step and does not write XMP.
+  Existing libraries upgrade to catalog format 42, retaining the appearance of photos with saved develop defaults,
+  folders created in LightCraft, History Compression export boundaries, per-mask Tone Curves, file identities from header-only imports,
+  Recently Deleted timestamps, Lens Blur bokeh shapes, mask effects,
+  ISO country codes, sensor promotion history for
+  Smart Previews, infrared settings, JPEG-only filters,
+  Fujifilm recipes, DNG origins, album Custom Order, film notes and rules,
+  film toning, profiles recorded when reading sidecars, History Import markers, smart albums, measured lens shading,
+  negative measurement borders, source facts, chosen lens profiles, lens lookup stamps, per-photo denoiser settings
+  and manually arranged culling bursts.
+  Older builds cannot open an upgraded library.
+
 ### A converted negative keeps its highlights for the Edit panel
 - Tones that Convert Negative puts above white are no longer lost: lowering Exposure or Highlights in Edit brings them
   back. They roll off softly into white, and an HDR edit shows them as highlights.
@@ -1438,22 +1455,6 @@
 - A photo's first edit in History now also lists an **Import** step at the bottom: the photo's settings before that
   edit. Click it to go back to them; the later steps stay listed until the next edit, as with any History step. Photos
   that already have History keep their list as it is (issue #4203).
-
-### Keep unwanted faces out of People
-- Select one or several faces in Unnamed faces and choose **Ignore selected faces**. A person's page also offers
-  selection controls and a face's right-click **Ignore face** action. Ignored faces stay out of recognition suggestions
-  across launches; their photos, face boxes and names are retained. **Ignored faces…** in People lets you review and
-  restore them, without a recognition model. Each ignore or restore batch is one Undo step and does not write XMP.
-  Existing libraries upgrade to catalog format 42, retaining the appearance of photos with saved develop defaults,
-  folders created in LightCraft, History Compression export boundaries, per-mask Tone Curves, file identities from header-only imports,
-  Recently Deleted timestamps, Lens Blur bokeh shapes, mask effects,
-  ISO country codes, sensor promotion history for
-  Smart Previews, infrared settings, JPEG-only filters,
-  Fujifilm recipes, DNG origins, album Custom Order, film notes and rules,
-  film toning, profiles recorded when reading sidecars, History Import markers, smart albums, measured lens shading,
-  negative measurement borders, source facts, chosen lens profiles, lens lookup stamps, per-photo denoiser settings
-  and manually arranged culling bursts.
-  Older builds cannot open an upgraded library.
 
 ### Preset groups of your own
 - ⋯ → New Group… makes a group without moving a preset: it stays listed while empty, and is saved with the library.

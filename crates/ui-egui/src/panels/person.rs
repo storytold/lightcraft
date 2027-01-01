@@ -91,6 +91,7 @@ impl Face {
 pub struct PersonPage {
     pub name: String,
     pub total: usize,
+    pub ignored_total: usize,
     pub confirmed: Arc<[Face]>,
     pub more: Vec<Face>,
     /// Recognition is on, so an empty "More" means "none yet" and not "not looking".
@@ -118,6 +119,7 @@ pub fn parse(v: &Value) -> PersonPage {
     PersonPage {
         name: v["name"].as_str().unwrap_or("").to_string(),
         total: v["total"].as_u64().map_or(0, |n| usize::try_from(n).unwrap_or(0)),
+        ignored_total: v["ignoredTotal"].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or_default(),
         confirmed: faces("confirmed").into(),
         more: faces("more"),
         ready: v["ready"] == true,
@@ -152,6 +154,7 @@ fn page_for(app: &mut LightcraftApp, name: &str, now: f64) -> Arc<PersonPage> {
     let confirmed_indexed = if let Some((i, previous)) = retained {
         page.name = previous.name.clone();
         page.total = previous.total;
+        page.ignored_total = previous.ignored_total;
         page.confirmed = previous.confirmed.clone();
         i
     } else {
@@ -351,12 +354,26 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
     }
     ui.add_space(gap.stack);
     if page.total == 0 {
-        super::empty_message(
-            ui,
-            ui.available_rect_before_wrap(),
-            "No faces by that name",
-            "They may have been renamed or removed. Go back to People",
-        );
+        if page.ignored_total > 0 {
+            ui.vertical_centered(|ui| {
+                ui.label(crate::i18n::tr("This person's faces are ignored."));
+                let id = "person:ignoredFaces";
+                let button = Button::new(crate::i18n::tr("Ignored faces…")).id_salt(id).show(ui);
+                if super::detail::host::live(ui) {
+                    register_response(id, button.response.rect, &button.response);
+                    if button.clicked() {
+                        let _ = app.run("view.ignoredFaces", json!({}));
+                    }
+                }
+            });
+        } else {
+            super::empty_message(
+                ui,
+                ui.available_rect_before_wrap(),
+                "No faces by that name",
+                "They may have been renamed or removed. Go back to People",
+            );
+        }
         return;
     }
     let dismissed = &app.ui.dismissed_faces;
@@ -643,6 +660,42 @@ mod tests {
             face_of(&json!({"photo": 1, "index": 0, "view": view, "reviewToken": "reviewed"})).is_none(),
             "a display box cannot identify a catalog region"
         );
+    }
+
+    #[test]
+    fn ignoring_all_confirmed_faces_offers_the_ignored_faces_review() {
+        use lightcraft_catalog::Op;
+        use lightcraft_meta::{Region, RegionKind};
+
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Default::default());
+        let id = app.session.catalog.photos().next().unwrap().id;
+        let mut meta = app.session.catalog.photo(id).unwrap().meta.clone();
+        meta.regions = vec![Region {
+            rect: lightcraft_geom::Rect { x0: 0.1, y0: 0.1, x1: 0.3, y1: 0.4 },
+            kind: RegionKind::Face,
+            name: Some("Person".into()),
+            description: None,
+        }];
+        app.session.commit("setup", Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+        let mut h = crate::headless::Headless::new(app, [1400.0, 900.0], 1.0);
+        let timeout = std::time::Duration::from_secs(15);
+        h.app.run("view.person", json!({"name": "Nobody"})).unwrap();
+        h.settle(timeout);
+        assert!(h.painted_text().iter().any(|text| text == crate::i18n::tr("No faces by that name")));
+        assert!(!h.app.widgets.iter().any(|(id, _)| id == "person:ignoredFaces"));
+
+        h.app.run("view.person", json!({"name": "Person"})).unwrap();
+        h.settle(timeout);
+        for widget in ["person:selectFaces", "person:selectAll", "person:ignoreSelected"] {
+            assert_eq!(h.request("ui.clickWidget", json!({"id": widget}), timeout)["ok"], true, "{widget}");
+            h.step();
+        }
+        h.settle(timeout);
+        assert!(h.painted_text().iter().any(|text| text == crate::i18n::tr("This person's faces are ignored.")));
+        assert!(!h.painted_text().iter().any(|text| text == crate::i18n::tr("No faces by that name")));
+        assert_eq!(h.request("ui.clickWidget", json!({"id": "person:ignoredFaces"}), timeout)["ok"], true);
+        h.step();
+        assert!(h.app.ui.ignored_faces.is_some());
     }
 
     /// Even a stale page handed to the UI must not let either ignore action target an index's

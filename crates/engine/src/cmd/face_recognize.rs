@@ -382,9 +382,10 @@ struct Similar {
 /// Most confirmed faces `faces.person` lists.
 const MAX_CONFIRMED: usize = 5000;
 
-/// `faces.person {name, more?}`: the faces named `name` (case-insensitively) across the library, and, when recognition is
-/// running, the unnamed faces that look most like them, to be confirmed one by one.
+/// `faces.person {name, more?}`: active faces named `name` (case-insensitively) across the library, a count of ignored faces
+/// with that name, and, when recognition is running, the unnamed faces that look most like the active faces.
 fn person(s: &mut Session, p: &Value) -> Result<Value> {
+    use lightcraft_meta::RegionKind;
     const C: &str = "faces.person";
     let name = p.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| bad(C, "missing `name`"))?;
     let key = name.to_lowercase();
@@ -398,14 +399,23 @@ fn person(s: &mut Session, p: &Value) -> Result<Value> {
             json!({"more": similar.items, "ready": similar.ready, "pendingPhotos": similar.pending, "complete": similar.complete, "matching": {"done": similar.matching.0, "total": similar.matching.1}}),
         );
     }
-    let (mut shown, mut total, mut confirmed) = (name.to_string(), 0usize, Vec::new());
+    let (mut shown, mut total, mut ignored_total, mut confirmed) = (name.to_string(), 0usize, 0usize, Vec::new());
     for ph in s.catalog.photos().filter(|ph| ph.in_library()) {
         for (index, r) in ph.meta.regions.iter().enumerate() {
-            let Some(n) = r.name.as_deref().filter(|n| r.kind == lightcraft_meta::RegionKind::Face && n.trim().to_lowercase() == key) else {
-                continue;
-            };
+            let Some(n) = r.name.as_deref().map(str::trim).filter(|n| n.to_lowercase() == key) else { continue };
+            match r.kind {
+                RegionKind::Face => {}
+                RegionKind::IgnoredFace => {
+                    if total == 0 && ignored_total == 0 {
+                        shown = n.to_string();
+                    }
+                    ignored_total += 1;
+                    continue;
+                }
+                _ => continue,
+            }
             if total == 0 {
-                shown = n.trim().to_string();
+                shown = n.to_string();
             }
             total += 1;
             if confirmed.len() < MAX_CONFIRMED {
@@ -419,7 +429,7 @@ fn person(s: &mut Session, p: &Value) -> Result<Value> {
         Similar { items: Vec::new(), ready: false, pending: 0, complete: true, matching: (0, 0) }
     };
     Ok(
-        json!({"name": shown, "total": total, "confirmed": confirmed, "more": similar.items, "ready": similar.ready, "pendingPhotos": similar.pending, "complete": similar.complete, "matching": {"done": similar.matching.0, "total": similar.matching.1}}),
+        json!({"name": shown, "total": total, "ignoredTotal": ignored_total, "confirmed": confirmed, "more": similar.items, "ready": similar.ready, "pendingPhotos": similar.pending, "complete": similar.complete, "matching": {"done": similar.matching.0, "total": similar.matching.1}}),
     )
 }
 
@@ -1591,7 +1601,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Faces of a Person",
             [],
             None,
-            "{name, more?: 120, budgetMs?: 1..20, moreOnly?: false} → {name, total, confirmed: [{photo, index, rect, reviewToken, view}], more: [{photo, index, rect, reviewToken, view, score}], ready, pendingPhotos, complete, matching: {done, total}} — the faces named `name` across the library, and the unnamed faces that look most like them (best first, already embedded ones only, once recognition is on). With budgetMs, poll until complete; fully scored suggestions appear during matching, with checked-face progress. New scan arrivals wait for the active pass to finish. moreOnly omits name, total and confirmed for lightweight continuation queries. Without budgetMs, waits for all matches. Confirm with `faces.setName` or `faces.nameFaces`",
+            "{name, more?: 120, budgetMs?: 1..20, moreOnly?: false} → {name, total, ignoredTotal, confirmed: [{photo, index, rect, reviewToken, view}], more: [{photo, index, rect, reviewToken, view, score}], ready, pendingPhotos, complete, matching: {done, total}} — the active faces named `name` across the library, the count of ignored faces with that name, and the unnamed faces that look most like the active faces (best first, already embedded ones only, once recognition is on). With budgetMs, poll until complete; fully scored suggestions appear during matching, with checked-face progress. New scan arrivals wait for the active pass to finish. moreOnly omits name, total, ignoredTotal and confirmed for lightweight continuation queries. Without budgetMs, waits for all matches. Confirm with `faces.setName` or `faces.nameFaces`",
             super::always,
             person
         ),

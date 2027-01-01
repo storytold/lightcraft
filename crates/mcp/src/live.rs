@@ -142,6 +142,8 @@ pub struct Live {
     lister: Option<Headless>,
     /// Progress for the next headless batch export ([`Backend::set_progress`]).
     progress: Option<ProgressHook>,
+    /// Details from the route that handled the last call.
+    error_details: Option<Value>,
 }
 
 impl Live {
@@ -170,7 +172,16 @@ impl Live {
         shared.launch = launch;
         shared.launch_timeout = launch_timeout;
         shared.default_folder = default_folder.clone();
-        Live { shared: agents::Live::new(shared), config_dir, default_folder, allowed, when_closed, lister: None, progress: None }
+        Live {
+            shared: agents::Live::new(shared),
+            config_dir,
+            default_folder,
+            allowed,
+            when_closed,
+            lister: None,
+            progress: None,
+            error_details: None,
+        }
     }
 
     /// The folders the `agent_folders` tool names for this session.
@@ -203,7 +214,12 @@ impl Live {
 }
 
 impl Backend for Live {
+    fn take_error_details(&mut self) -> Option<Value> {
+        self.error_details.take()
+    }
+
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.error_details = None;
         // An MCP client lists the tools as it connects and again when told the list changed: that
         // alone must not start LightCraft (the closed-app choice is for the agent's work). Unless
         // the session already works without a window, the listing comes from the open window if
@@ -220,7 +236,11 @@ impl Backend for Live {
             Route::Window(window) => {
                 // the app reports its own export progress
                 self.progress = None;
-                window.call(method, params)
+                window.with_client(|client| {
+                    let result = client.call(method, params);
+                    self.error_details = client.take_error_details();
+                    result
+                })
             }
             Route::Headless(session) => {
                 if crate::headless::needs_window(method) {
@@ -243,12 +263,15 @@ impl Backend for Live {
                 if let Some(hook) = self.progress.take() {
                     session.set_progress(Some(hook));
                 }
-                session.call(method, params)
+                let result = session.call(method, params);
+                self.error_details = session.take_error_details();
+                result
             }
         }
     }
 
     fn import_requiring(&mut self, option: &str, params: Value) -> Result<Value, String> {
+        self.error_details = None;
         // Resolve once, without the side-effect-free listing fallback used
         // for tool discovery. The executing window must answer both requests.
         match self.shared.resolve()? {
@@ -331,6 +354,10 @@ mod tests {
     /// handshake with `token`, then every request answered `{"window": true}`. Returns the port and
     /// every line it read.
     fn agent_server(token: &'static str) -> (u16, Arc<Mutex<Vec<Value>>>) {
+        agent_server_with_reply(token, |req| json!({"id": req["id"], "ok": true, "result": {"window": true}}))
+    }
+
+    fn agent_server_with_reply(token: &'static str, respond: fn(&Value) -> Value) -> (u16, Arc<Mutex<Vec<Value>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -348,7 +375,7 @@ mod tests {
                         let req: Value = serde_json::from_str(&line).unwrap();
                         log.lock().unwrap().push(req.clone());
                         let reply = if signed_in {
-                            json!({"id": req["id"], "ok": true, "result": {"window": true}})
+                            respond(&req)
                         } else {
                             let (reply, step) = handshake.reply(&line, token);
                             signed_in = step == AuthStep::Authenticated;
@@ -403,6 +430,52 @@ mod tests {
         assert!(seen.iter().any(|req| req["method"] == "ui.inspect"), "{seen:?}");
         assert!(!serde_json::to_string(&*seen).unwrap().contains(TOKEN), "the token crossed the wire: {seen:?}");
         drop(seen);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn live_headless_keeps_face_error_details() {
+        let dir = temp("headless-face-errors");
+        let mut live = live(&dir, || false, None);
+        let tool = crate::call_tool(&mut live, "cmd_faces_ignore", &json!({"faces": [{}]}));
+        assert!(tool.is_error);
+        assert_eq!(tool.structured.unwrap()["errorDetails"], json!({"code": "invalidInput", "field": "photo", "target": 0}));
+        let request = json!({"command": "faces.ignore", "params": {"faces": [{}]}});
+        assert!(live.call("engine.execute", request).is_err());
+        assert!(live.call("ui.inspect", json!({})).is_err());
+        assert!(live.take_error_details().is_none(), "a rejected window-only call cannot inherit headless details");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn live_window_keeps_face_error_details_for_tools_and_batches() {
+        let _serial = crate::serial_sockets_and_children();
+        let dir = temp("window-face-errors");
+        let (port, _) = agent_server_with_reply(TOKEN, |req| {
+            let mut reply = json!({"id": req["id"], "ok": false, "error": "reload faces"});
+            match req["params"]["command"].as_str() {
+                Some("faces.ignore") => reply["errorDetails"] = json!({"code": "staleSelection", "field": "rect", "target": 0}),
+                Some("faces.ignored") => reply["errorDetails"] = json!({"code": "invalidInput", "field": "limit"}),
+                _ => {}
+            }
+            reply
+        });
+        publish(&dir, port, TOKEN);
+        let mut live = live(&dir, || true, None);
+        let ignore = json!({"faces": [{"photo": 1, "index": 0, "rect": {"x0": 0.1, "y0": 0.2, "x1": 0.3, "y1": 0.4}, "reviewToken": "reviewed"}]});
+        let tool = crate::call_tool(&mut live, "cmd_faces_ignore", &ignore);
+        assert!(tool.is_error);
+        assert_eq!(tool.structured.unwrap()["errorDetails"], json!({"code": "staleSelection", "field": "rect", "target": 0}));
+        let batch = crate::call_tool(
+            &mut live,
+            "command_batch",
+            &json!({"stop_on_error": false, "steps": [{"id": "faces.ignored", "params": {"limit": 0}}, {"id": "no.such"}]}),
+        );
+        assert!(batch.is_error);
+        let batch = batch.structured.unwrap();
+        assert_eq!(batch["results"][0]["errorDetails"], json!({"code": "invalidInput", "field": "limit"}));
+        assert!(batch["results"][1].get("errorDetails").is_none());
+        assert!(live.take_error_details().is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 

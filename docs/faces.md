@@ -398,8 +398,8 @@ and one undo step per batch. Ignored crops disappear from People, recognition wo
 and the confirmed examples used for matching. Their boxes remain in the catalog to suppress an
 overlapping detection on future scans. Nothing is deleted from the original photo.
 
-Open **Ignored faces…** from People, select faces, then **Restore selected
-faces** to include them again. Restoration preserves the original box, name and description; a
+Open **Ignored faces…** from People, or from a person's page when all their faces are ignored.
+Select faces, then **Restore selected faces** to include them again. Restoration preserves the original box, name and description; a
 restored crop returns to the appropriate People view. This review works without
 a recognition model installed. Controls and review counts follow the selected interface language. When there are more than 1,000 ignored faces, use **Previous page** and **Next page** to review all of them; selection is cleared when changing pages. The tiles use the same indexed detector crops as People. Open directly with `view.ignoredFaces`.
 
@@ -417,6 +417,9 @@ a recognition model installed. Controls and review counts follow the selected in
   a wholly no-op retry does not change the revision or Undo/Redo stacks.
   If Unnamed faces cannot find every selected key in its reviewed cache, it refuses the entire
   action, keeps the selection and asks you to clear/reselect; it never silently ignores a subset.
+- `faces.person` returns `ignoredTotal`, the count of ignored faces with the requested name across
+  the library. `total` and `confirmed` cover active faces. `moreOnly` omits both counts and the
+  confirmed list.
 - `faces.ignored {offset?: 0, limit?: 1000}` accepts `limit` 1–5,000 and returns
   `{total, offset, limit, hasNext, revision, faces: [{photo, index, rect, reviewToken, view, name, description}]}`.
   Names/descriptions are retained values or `null`. Order is photo id, then region index.
@@ -433,7 +436,8 @@ a recognition model installed. Controls and review counts follow the selected in
   `ErrorKind::FaceRequest`; control replies preserve the existing string `error` and add
   `errorDetails: {code, field, target?}`. `target` is the zero-based entry in `faces` and `field`
   is its field (or a top-level parameter when `target` is absent). MCP tools preserve these
-  details in `structuredContent`, including per-step failures in `command_batch`.
+  details in `structuredContent`, including per-step failures in `command_batch`. This applies
+  when the default MCP backend routes calls to the open window or runs them headlessly.
 
 These commands require a build supporting catalog format 42 (discover them through
 `engine.commands` / MCP `command_list`); they are not available in older builds.
@@ -514,7 +518,7 @@ reuses the pictures of its step instead of rendering every face again.
 
 All of this is reachable from the control channel, the CLI and MCP: `faces.models.list`, `faces.models.inspect {path}`,
 `faces.models.install {path, acknowledged: true, activate?}`, `faces.models.download {id, acknowledged: true}` (then `faces.models.downloads`, which also installs what has arrived, and `faces.models.downloadCancel {id}`), `faces.models.remove {id}`, `faces.models.select {id}`,
-`faces.enable {enabled?}`, `faces.detect {ids?, apply?}`, `faces.index {budgetMs?, ids?}`, `faces.pump` (what the app calls every frame), `faces.suggest {ids?, threshold?, margin?}`, `faces.person {name, more?, budgetMs?, moreOnly?}` (a person's faces and the unnamed faces that look like them. Pass a matching budget of 1–20 ms to receive suggestions as candidates finish. Poll until `complete` is true. The `matching` counts show progress through the current set of candidates. Set `moreOnly` when the caller already holds the confirmed list), `faces.unnamed {limit?, scope?, wait?}` (every unnamed face, look-alikes together, with suggested names; `scope: "view"` keeps to the photos the view shows, as the People view does; `wait: false` answers at once with the last finished order and says in `ordering` whether a newer one is on its way), `faces.setName {id?, index, name}`, `faces.nameFaces {faces: [{photo, index}], name}` (name many at once, one undo step), `faces.renamePerson {from, to, merge?}` (rename every in-library face of one person, or merge two when `merge` is true, one undo step) and `faces.evaluate`. `acknowledged` must be `true`: the caller has shown the user the terms and the user agreed. Installing makes the model the one in use and switches recognition on unless `activate` is `false`.
+`faces.enable {enabled?}`, `faces.detect {ids?, apply?}`, `faces.index {budgetMs?, ids?}`, `faces.pump` (what the app calls every frame), `faces.suggest {ids?, threshold?, margin?}`, `faces.person {name, more?, budgetMs?, moreOnly?}` (a person's faces and the unnamed faces that look like them. Pass a matching budget of 1–20 ms to receive suggestions as candidates finish. Poll until `complete` is true. The `matching` counts show progress through the current set of candidates. Set `moreOnly` when the caller already holds the confirmed list and counts), `faces.unnamed {limit?, scope?, wait?}` (every unnamed face, look-alikes together, with suggested names; `scope: "view"` keeps to the photos the view shows, as the People view does; `wait: false` answers at once with the last finished order and says in `ordering` whether a newer one is on its way), `faces.setName {id?, index, name}`, `faces.nameFaces {faces: [{photo, index}], name}` (name many at once, one undo step), `faces.renamePerson {from, to, merge?}` (rename every in-library face of one person, or merge two when `merge` is true, one undo step) and `faces.evaluate`. `acknowledged` must be `true`: the caller has shown the user the terms and the user agreed. Installing makes the model the one in use and switches recognition on unless `activate` is `false`.
 
 ## Find Blemishes
 
