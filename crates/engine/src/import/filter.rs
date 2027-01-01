@@ -118,9 +118,12 @@ fn packet_label(xmp: &str) -> Option<String> {
 /// or by content) goes by that photo's label and doesn't count as locked; for a deleted photo it keeps its own too
 /// ([`ImportCandidate::as_new`]). Any other file goes by its own ([`own_marks`]).
 pub(super) fn read_marks(out: &mut ScanOutput, library: &Catalog, naming: crate::sidecar::SidecarNaming, cancel: &std::sync::atomic::AtomicBool) {
-    // (the web has no files to look at)
-    let own = if cfg!(target_arch = "wasm32") { Vec::new() } else { own_marks(out, library, naming, cancel) };
-    let own = own.into_iter().chain(std::iter::repeat(None));
+    read_marks_on(out, library, naming, cancel, cfg!(target_arch = "wasm32"));
+}
+
+/// [`read_marks`]; `web`: the files are in memory, with no folders, sidecars or file attributes to ask about.
+fn read_marks_on(out: &mut ScanOutput, library: &Catalog, naming: crate::sidecar::SidecarNaming, cancel: &std::sync::atomic::AtomicBool, web: bool) {
+    let own = own_marks(out, library, naming, cancel, web).into_iter().chain(std::iter::repeat(None));
     for (c, own) in out.candidates.iter_mut().zip(own) {
         match library_photo(library, c) {
             Some(photo) => {
@@ -151,10 +154,13 @@ fn own_marks(
     library: &Catalog,
     naming: crate::sidecar::SidecarNaming,
     cancel: &std::sync::atomic::AtomicBool,
+    web: bool,
 ) -> Vec<Option<FileMarks>> {
+    // (on the web a file goes by the label of its embedded XMP and the lock, from its probe; no folder, sidecar or
+    // file is asked)
     // the folders of files picked one by one were not listed by the walk: one listing each says which have sidecars
     let probed: Vec<String> = out.candidates.iter().filter(|c| out.probes.contains_key(&c.path)).map(|c| c.path.clone()).collect();
-    let picked_from = out.listed.unlisted(&probed);
+    let picked_from = if web { Vec::new() } else { out.listed.unlisted(&probed) };
     let mut picked = ListedFolders::default();
     picked.list(&picked_from, &Default::default(), cancel);
     let picked_from: std::collections::HashSet<&Path> = picked_from.iter().map(std::path::PathBuf::as_path).collect();
@@ -166,7 +172,7 @@ fn own_marks(
             return FileMarks::default();
         }
         let Some(info) = out.probes.get(&c.path) else {
-            let locked = c.local && std::fs::metadata(&c.path).is_ok_and(|m| is_locked(&m));
+            let locked = !web && c.local && std::fs::metadata(&c.path).is_ok_and(|m| is_locked(&m));
             return FileMarks { label: c.label, locked };
         };
         if c.local {
@@ -174,7 +180,7 @@ fn own_marks(
         }
         let by_hand = Path::new(&c.path).parent().is_some_and(|dir| picked_from.contains(dir));
         let listed = if by_hand { &picked } else { &out.listed };
-        let sidecar = listed.find_for_import(&stems, naming, &c.path).and_then(|f| crate::sidecar::read_import_sidecar(&f));
+        let sidecar = if web { None } else { listed.find_for_import(&stems, naming, &c.path).and_then(|f| crate::sidecar::read_import_sidecar(&f)) };
         let name = sidecar.as_deref().and_then(packet_label).or_else(|| info.xmp.as_deref().and_then(packet_label));
         FileMarks { label: name.and_then(|name| library.label_from_name(&name)), locked: info.locked }
     })
@@ -211,5 +217,51 @@ mod tests {
         for bad in [json!([]), json!({"type": ["NEF"]}), json!({"types": "NEF"}), json!({"labels": ["teal"]}), json!({"locked": "yes"})] {
             assert!(ReviewFilter::parse(&bad).is_err(), "{bad}");
         }
+    }
+
+    /// On the web no folder or file is asked about, yet a file goes by the label of its embedded XMP, as an import of it
+    /// does: for a deleted photo imported as new, as for a file the library doesn't have.
+    #[test]
+    fn on_the_web_a_file_goes_by_its_embedded_label() {
+        use crate::media::ProbeInfo;
+        use lightcraft_catalog::{Op, Photo, Source};
+        let xmp = |name: &str| {
+            format!(
+                "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description \
+                 xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmp:Label=\"{name}\"/></rdf:RDF></x:xmpmeta>"
+            )
+        };
+        let mut library = Catalog::default();
+        let id = library.alloc_photo_id();
+        let mut photo = Photo::new(id, Source::File { path: "/gone/deleted.jpg".into() }, "deleted.jpg", "JPEG", 1, 1, "");
+        photo.label = Some(ColorLabel::Green);
+        photo.deleted = true;
+        library.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        let file = |path: &str| ImportCandidate { path: path.into(), ..Default::default() };
+        let deleted = ImportCandidate { duplicate: Some("path".into()), existing: Some(id.0), ..file("deleted.jpg") };
+        let probe = |name: Option<&str>| ProbeInfo { xmp: name.map(&xmp), ..Default::default() };
+        let mut out = ScanOutput {
+            candidates: vec![deleted, file("red.jpg"), file("none.jpg")],
+            probes: [("deleted.jpg", probe(Some("Red"))), ("red.jpg", probe(Some("Red"))), ("none.jpg", probe(None))]
+                .into_iter()
+                .map(|(path, info)| (path.to_owned(), info))
+                .collect(),
+            truncated: false,
+            unreadable: 0,
+            inaccessible: 0,
+            unsupported: 0,
+            listed: ListedFolders::default(),
+        };
+        read_marks_on(&mut out, &library, Default::default(), &std::sync::atomic::AtomicBool::new(false), true);
+        let shown = |filter: Value, as_new: bool| -> Vec<&str> {
+            let filter = ReviewFilter::parse(&filter).unwrap();
+            out.candidates.iter().filter(|c| filter.shows(c, as_new)).map(|c| c.path.as_str()).collect()
+        };
+        // imported as new: the Red in the file, which the import reads; restored: the Green of the photo
+        assert_eq!(shown(json!({"labels": ["red"]}), true), ["deleted.jpg", "red.jpg"]);
+        assert_eq!(shown(json!({"labels": ["none"]}), true), ["none.jpg"]);
+        assert_eq!(shown(json!({"labels": ["red"]}), false), ["red.jpg"]);
+        assert_eq!(shown(json!({"labels": ["green"]}), false), ["deleted.jpg"]);
+        assert_eq!(shown(json!({"labels": ["none"]}), false), ["none.jpg"]);
     }
 }
