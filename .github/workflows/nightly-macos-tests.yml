@@ -40,6 +40,6 @@ jobs:
       dev-strip: true
       dev-debug: "0"
       # A cold build took 67 minutes on macos-latest on 31 Dec 2026, and a 90-minute leg stopped during
-      # the ui-egui tests. The gate stops before the leg does, so a hung test still gets its log.
+      # the ui-egui tests. gate-timeout-minutes needs GNU timeout, which macos-latest doesn't have: the
+      # log of a run stopped here ends with the tests that "have been running for over 60 seconds".
       timeout-minutes: 150
-      gate-timeout-minutes: 140
