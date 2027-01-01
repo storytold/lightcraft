@@ -742,7 +742,8 @@ fn a_synchronize_says_what_the_sidecars_held_that_was_left_out() {
         ImportWarning { path: path.clone(), code: ImportWarningCode::UnmappedXmp, profile: None, mode: None, fields: vec!["CropAngle".into()] };
     let read = lightcraft_engine::sidecar::SidecarData { rating: Some(3), warnings: vec![left_out], ..Default::default() };
     let worker = crate::sync::ending_run(&mut h.app, "trip", (1, 1));
-    worker.send(lightcraft_engine::sync::SyncStep::Sidecars(vec![(photo.id, path, None, Ok(read))])).unwrap();
+    let stamp = lightcraft_engine::sync::FileStamp::read(&path);
+    worker.send(lightcraft_engine::sync::SyncStep::Sidecars(vec![(photo.id, path, stamp, Ok(read))])).unwrap();
     drop(worker);
     assert!(h.step_until(T, |h| h.app.sync_run.is_none()), "it ends");
     let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
@@ -1013,7 +1014,9 @@ fn an_agents_synchronize_says_how_many_photos_kept_their_own_profile() {
     let mut named = (*photo.develop).clone();
     named.profile.id = r["imported"][0]["id"].as_str().unwrap().to_string();
     let read = SidecarData { rating: Some(3), develop: Some(DevelopPatch::Full(Box::new(named))), ..Default::default() };
-    let step = lightcraft_engine::sync::SyncStep::Sidecars(vec![(photo.id, photo.library_file().unwrap().to_string(), None, Ok(read))]);
+    let path = photo.library_file().unwrap().to_string();
+    let stamp = lightcraft_engine::sync::FileStamp::read(&path);
+    let step = lightcraft_engine::sync::SyncStep::Sidecars(vec![(photo.id, path, stamp, Ok(read))]);
     let r = answer_to_run(&mut h, |_| (), step);
     assert_eq!((&r["result"]["read"], &r["result"]["keptOwnProfile"]), (&json!(1), &json!(1)), "{r}");
 }
@@ -1051,7 +1054,9 @@ fn an_agents_synchronize_that_takes_a_mask_away_forgets_its_hidden_overlay() {
     let with = h.app.session.catalog.photo(photo).unwrap().clone();
     h.app.ui.mask_overlay_hidden.push((photo, with.develop.masks[0].id));
     let read = SidecarData { develop: Some(DevelopPatch::Full(Default::default())), ..Default::default() };
-    let step = lightcraft_engine::sync::SyncStep::Sidecars(vec![(photo, with.library_file().unwrap().to_string(), None, Ok(read))]);
+    let path = with.library_file().unwrap().to_string();
+    let stamp = lightcraft_engine::sync::FileStamp::read(&path);
+    let step = lightcraft_engine::sync::SyncStep::Sidecars(vec![(photo, path, stamp, Ok(read))]);
     let r = answer_to_run(&mut h, |_| (), step);
     assert_eq!(r["result"]["read"], 1, "{r}");
     assert!(h.app.ui.mask_overlay_hidden.is_empty(), "the next new mask takes the id: it must not start hidden");
