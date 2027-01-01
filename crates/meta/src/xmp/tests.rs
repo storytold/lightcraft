@@ -34,7 +34,6 @@ fn full() -> Metadata {
         copyright_marked: Some(true),
         usage_terms: Some("Editorial use only; no <resale>".into()),
         copyright_url: Some("https://example.com/licence?a=1&b=2".into()),
-        credit: Some("Example Agency".into()),
         title: Some("Tïtle".into()),
         caption: Some("Line one\nline two".into()),
         alt_text: Some("A tree by the sea".into()),
@@ -47,7 +46,6 @@ fn full() -> Metadata {
         hierarchical_keywords: vec!["Places|France|Paris".into()],
         rating: Some(-1),
         label: Some("Green".into()),
-        ..Default::default()
     }
 }
 

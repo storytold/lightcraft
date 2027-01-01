@@ -539,6 +539,13 @@ pub(crate) fn parse_number(s: &str) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn publication_credit_survives_shared_xmp_roundtrip() {
+        let meta = Metadata { credit: Some("Example agency".into()), ..Default::default() };
+        let packet = write_xmp(&meta, None);
+        assert_eq!(parse_xmp(&packet).unwrap().metadata.credit, meta.credit);
+    }
+
     use super::*;
 
     #[test]
