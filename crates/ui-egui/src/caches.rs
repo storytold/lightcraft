@@ -75,14 +75,11 @@ fn camera_names<'a>(photos: impl Iterator<Item = &'a lightcraft_catalog::Meta>) 
     photos.for_each(|meta| {
         cameras.entry(&meta.camera).or_insert(meta);
     });
-    let names: Vec<(&str, String)> = cameras.into_iter().filter_map(|(camera, meta)| Some((camera, meta.camera_name()?))).collect();
+    let names: BTreeMap<&str, String> = cameras.iter().filter_map(|(camera, meta)| Some((*camera, meta.camera_name()?))).collect();
     let mut uses: HashMap<&str, usize> = HashMap::new();
+    names.values().for_each(|name| *uses.entry(name).or_default() += 1);
     // (a row without an entry shows its value)
-    names
-        .iter()
-        .flat_map(|(camera, name)| [Some(name.as_str()), (name != camera).then_some(*camera)])
-        .flatten()
-        .for_each(|text| *uses.entry(text).or_default() += 1);
+    cameras.keys().filter(|camera| names.get(**camera).is_none_or(|name| name != **camera)).for_each(|camera| *uses.entry(camera).or_default() += 1);
     names.iter().filter(|(_, name)| uses.get(name.as_str()) == Some(&1)).map(|(camera, name)| ((*camera).to_owned(), name.clone())).collect()
 }
 
