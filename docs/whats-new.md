@@ -729,6 +729,14 @@
   export. The profile now gives the same colours everywhere, highlights of an HDR photo included. sRGB exports are
   unchanged (issue #7331).
 
+### Filter the import review
+- The import review can show only some of the files it found: by file type, by colour label and by whether they are
+  **locked** (read-only, the mark a camera's protect button leaves on the card). **Check All**, **Uncheck All** and
+  Shift-click then keep to the files shown; the review says how many checked files are hidden, and **Uncheck Hidden**
+  leaves them out of the import. A file the library already has goes by its photo's label and doesn't count as locked;
+  with **Import as new**, a deleted photo's file goes by its own. `library.importPreview` takes the same `filter`, and
+  `onDeleted` (#7337).
+
 ### A background result is not applied after its edit has ended
 
 - **When you or an agent end an edit, background work asked for as part of it no longer lands afterwards.** Read
