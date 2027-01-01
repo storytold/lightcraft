@@ -141,7 +141,13 @@ impl Session {
             Some(a) => shown.contains(&a) && (d.withheld || !before.contains(&a)),
             None => false,
         });
-        if self.interaction.is_some() && (returning || !self.selection.active.is_some_and(|a| listed.contains(&a))) {
+        // (a photo only the narrowing hides stays, unless it was only standing in: nobody chose that one, so a command
+        // must not act on it unseen)
+        let standing_in = self.displaced.as_ref().is_some_and(|d| d.original.active != self.selection.active);
+        let stays = |active: Option<PhotoId>, listed: &HashSet<PhotoId>, shown: &HashSet<PhotoId>| {
+            active.is_some_and(|a| if standing_in { shown.contains(&a) } else { listed.contains(&a) })
+        };
+        if self.interaction.is_some() && (returning || !stays(self.selection.active, &listed, &shown)) {
             self.end_open_edit();
             listed = self.visible_base_shared().1.iter().copied().collect();
             shown = self.visible_shared().1.iter().copied().collect();
@@ -177,9 +183,7 @@ impl Session {
                 self.displaced = None;
             }
         }
-        // (a photo only the narrowing hides stays, unless it was only standing in: nobody chose that one)
-        let kept = if self.displaced.as_ref().is_some_and(|d| d.withheld) { &shown } else { &listed };
-        if self.selection.active.is_some_and(|a| kept.contains(&a)) {
+        if stays(self.selection.active, &listed, &shown) {
             return;
         }
         let visible = self.visible_shared().1;

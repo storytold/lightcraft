@@ -50,6 +50,16 @@ fn fix_active(s: &mut Session) {
     }
 }
 
+/// Commit a change that can bring photos out of a collapsed stack: one the stack stood in for is active again.
+fn commit_revealing(s: &mut Session, label: &str, ops: Vec<Op>) -> Result<usize> {
+    let before = s.view_listing();
+    let n = commit_ops(s, label, ops)?;
+    if n > 0 {
+        s.keep_active_in_view(&before);
+    }
+    Ok(n)
+}
+
 fn set_collapsed(s: &mut Session, stacks: Vec<StackId>, collapsed: bool, label: &str) -> Result<Value> {
     let ops = s.catalog.set_collapsed_ops(&stacks, collapsed);
     let before = (!collapsed).then(|| s.view_listing());
@@ -229,11 +239,11 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!("stack.ungroup", "Ungroup Stack", ["Photo", "Stack"], Some("Cmd+Shift+G"), "{ids?}", in_stack, |s, p| {
             let ops = s.catalog.ungroup_ops(&s.targets(p)?);
-            Ok(json!({"ungrouped": commit_ops(s, "Ungroup Stack", ops)?}))
+            Ok(json!({"ungrouped": commit_revealing(s, "Ungroup Stack", ops)?}))
         }),
         cmd!("stack.remove", "Remove from Stack", ["Photo", "Stack"], None, "{ids?}", in_stack, |s, p| {
             let ops = s.catalog.remove_from_stacks_ops(&s.targets(p)?);
-            Ok(json!({"changed": commit_ops(s, "Remove from Stack", ops)?}))
+            Ok(json!({"changed": commit_revealing(s, "Remove from Stack", ops)?}))
         }),
         cmd!("stack.setTop", "Set as Top of Stack", ["Photo", "Stack"], Some("Shift+S"), "{id?} (default: the active photo)", in_stack, |s, p| {
             let id = super::photo_id(p, "stack.setTop")?.or(s.active()).ok_or_else(|| bad("stack.setTop", "no photo"))?;
@@ -260,7 +270,7 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| {
                 let id = super::photo_id(p, "stack.split")?.or(s.active()).ok_or_else(|| bad("stack.split", "no photo"))?;
                 let op = s.catalog.split_stack_ops(id).ok_or_else(|| bad("stack.split", "pick a photo below the top of a stack"))?;
-                Ok(json!({"changed": commit_ops(s, "Split Stack", vec![op])?}))
+                Ok(json!({"changed": commit_revealing(s, "Split Stack", vec![op])?}))
             }
         ),
         // `ids` names the stacks' photos without selecting them (a click on a stack badge)

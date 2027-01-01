@@ -481,10 +481,34 @@ fn a_photo_the_views_narrowing_hides_is_not_made_active_by_a_change_of_view() {
     assert_eq!(deleted, [5]);
 }
 
-/// Opening the stack that stood in for the photo shows it again.
+/// The photo that stood in gives way too when the map hides it and the photo it stood in for isn't listed at all.
+#[test]
+fn delete_spares_a_stand_in_the_views_narrowing_hides_while_the_original_is_not_listed() {
+    let mut s = six();
+    let other = album(&mut s, &[4]);
+    run(&mut s, "photo.rate", json!({"ids": [5], "rating": 5}));
+    run(&mut s, "photo.pick", json!({"ids": [4, 5]}));
+    select(&mut s, 1);
+    run(&mut s, "library.source", json!({"kind": "album", "id": other}));
+    assert_eq!(active(&s), Some(4), "the album's photo stands in");
+    s.narrow = serde_json::from_value(json!({"rules": [{"field": "rating", "op": "is", "value": 5}]})).ok();
+    run(&mut s, "library.source", json!({"kind": "picks"}));
+    assert_eq!(s.visible(), [PhotoId(5)]);
+    run(&mut s, "photo.delete", json!({}));
+    let deleted: Vec<u64> = s.catalog.photos().filter(|p| p.deleted).map(|p| p.id.0).collect();
+    assert_eq!(deleted, [5], "the one photo shown");
+}
+
+/// Opening the stack that stood in for the photo, or taking it apart, shows the photo again.
 #[test]
 fn opening_the_stack_that_stood_in_gives_its_photo_back() {
-    for command in ["stack.toggle", "stack.expandAll"] {
+    for (command, params) in [
+        ("stack.toggle", json!({})),
+        ("stack.expandAll", json!({})),
+        ("stack.ungroup", json!({})),
+        ("stack.remove", json!({"ids": [5]})),
+        ("stack.split", json!({"id": 5})),
+    ] {
         let mut s = six();
         let a = album(&mut s, &[5]);
         run(&mut s, "library.select", json!({"ids": [2, 5]}));
@@ -493,7 +517,7 @@ fn opening_the_stack_that_stood_in_gives_its_photo_back() {
         select(&mut s, 5);
         run(&mut s, "library.source", json!({"kind": "all"}));
         assert_eq!(active(&s), Some(2), "{command}: the stack");
-        run(&mut s, command, json!({}));
+        run(&mut s, command, params);
         assert_eq!(s.selection, Selection::single(PhotoId(5)), "{command}");
     }
 }
