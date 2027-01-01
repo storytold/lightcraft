@@ -149,17 +149,26 @@ pub(crate) fn take_resolved(settings: &mut Value) -> Option<KeptFiles> {
     kept
 }
 
-/// Presets that apply the imported profile `id` keep the fingerprint `new` of its file instead of the one it had when they
+/// Presets that apply the imported profile `id` keep the fingerprint of its file instead of the one it had when they
 /// found it ([`applied_file`]), and resolve against the new version (its Amount rule may have changed): the profile,
 /// already in `s`'s list, was replaced by a new version of its file and kept its id. One whose UUID rules the new version
 /// out keeps the file it used. (Resolving them alone would not do: the name still finds
 /// the profile, but a name never replaces a kept fingerprint, and after a rename neither would find it.)
-pub(crate) fn follow_new_version(s: &mut Session, id: &str, new: u128) {
+///
+/// `old` is the fingerprint the list of profiles had for `id` before. Where a preset knows another file, `id` may have
+/// gone to another profile since (one imported under the name of a deleted one gets its id). If the preset finds the
+/// profile by name, resolving it is enough: the profile fills in, and the file the preset knows is still found when it is
+/// back.
+pub(crate) fn follow_new_version(s: &mut Session, id: &str, old: Option<u128>) {
     let Some(profile) = s.lut_profiles.iter().find(|p| p.id == id) else { return };
+    let Some(new) = profile.digest else { return };
     // what a preset that applies `id` keeps instead of the file it had: a fingerprint, or those that filled in
     let with_new = |p: &lightcraft_develop::Preset| {
         let (_, had) = applied_file(&p.settings).filter(|(applied, had)| *applied == id && *had != Some(new))?;
         let look = p.settings.pointer("/profile/look").filter(|look| !uuid_rules_out(look, &s.lut_profiles, profile))?;
+        if had.is_some() && had != old && names(look, profile) {
+            return None;
+        }
         if look.get(FILLS_IN).is_none() {
             return Some((FINGERPRINT, json!(Hash128(new).to_string())));
         }
@@ -606,7 +615,7 @@ mod tests {
         refresh(&mut s);
         assert_eq!(applied(&s, "id"), Some(json!("lut:b")), "no UUID");
         s.lut_profiles = vec![LutProfile { digest: Some(99), ..look_profile("lut:b", "Portra", "Pack A", "bbbb") }];
-        follow_new_version(&mut s, "lut:b", 99);
+        follow_new_version(&mut s, "lut:b", Some(20));
         refresh(&mut s);
         assert_eq!((applied(&s, "id"), applied(&s, "look/fingerprint")), (None, Some(json!(Hash128(20).to_string()))));
     }

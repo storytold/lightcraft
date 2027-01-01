@@ -1197,23 +1197,21 @@ impl Session {
         }))
     }
 
-    /// Bring the presets' profile references up to date with the imported profiles just loaded (not `known`: their list
-    /// couldn't be read, so nothing can be resolved).
-    fn refresh_profile_refs(&mut self, known: bool) {
-        if !known {
-            return;
-        }
+    /// Bring the presets' profile references up to date with the imported profiles just loaded. `saved` holds the digests
+    /// they were saved with, in the order of `lut_profiles`.
+    fn refresh_profile_refs(&mut self, saved: &[Option<u128>]) {
         // a library copy changed outside LightCraft is a new version of its profile: presets follow it. (Each one followed
         // looks through all presets, so only those of which a preset knows another file)
-        let digests: std::collections::HashMap<&str, u128> = self.lut_profiles.iter().filter_map(|p| Some((p.id.as_str(), p.digest?))).collect();
-        let changed: std::collections::BTreeMap<String, u128> = self
+        let digests: std::collections::HashMap<&str, (Option<u128>, u128)> =
+            self.lut_profiles.iter().zip(saved).filter_map(|(p, old)| Some((p.id.as_str(), (*old, p.digest?)))).collect();
+        let changed: std::collections::BTreeMap<String, Option<u128>> = self
             .presets
             .iter()
             .filter_map(|p| crate::profile_refs::applied_file(&p.settings))
-            .filter_map(|(id, had)| digests.get(id).filter(|now| had != Some(**now)).map(|now| (id.to_owned(), *now)))
+            .filter_map(|(id, had)| digests.get(id).filter(|(_, now)| had != Some(*now)).map(|(old, _)| (id.to_owned(), *old)))
             .collect();
-        for (id, new) in &changed {
-            crate::profile_refs::follow_new_version(self, id, *new);
+        for (id, old) in &changed {
+            crate::profile_refs::follow_new_version(self, id, *old);
         }
         // presets resolved before references kept their profile's fingerprint get it now, while the names they keep
         // still find the profile
@@ -1370,7 +1368,7 @@ impl Session {
         let saved_digests: Vec<Option<u128>> = self.lut_profiles.iter().map(|p| p.digest).collect();
         settings.warnings.extend(crate::cmd::lut_profiles::register_all(self, profiles.as_deref()));
         // (one without a saved digest too: until the digest of its copy is saved, a later change of the copy goes unnoticed)
-        let copies_changed = self.lut_profiles.iter().zip(saved_digests).any(|(p, old)| p.digest.is_some() && p.digest != old);
+        let digests_changed = self.lut_profiles.iter().zip(&saved_digests).any(|(p, old)| p.digest.is_some() && p.digest != *old);
         self.dcp_profiles = prefs.dcp_profiles;
         crate::cmd::dcp_profiles::register_all(self, profiles.as_deref());
         self.keyword_sets = prefs.keyword_sets;
@@ -1475,7 +1473,10 @@ impl Session {
         // presets.json is as read: saved again only after the list changes (hash 0 = unknown bytes)
         let presets_saved = PresetsSaved::state_of(self);
         // (after `presets_saved`, so presets changed here count as unsaved)
-        self.refresh_profile_refs(profiles_known);
+        // (without the list of profiles nothing can be resolved)
+        if profiles_known {
+            self.refresh_profile_refs(&saved_digests);
+        }
         let presets_opened = (self.presets.generation(), self.lut_profiles.clone());
         // photo ids are per library: drop decoded sources of the previous one
         self.media.clear_sources();
@@ -1521,9 +1522,9 @@ impl Session {
             folder,
             lock: lock.take(),
         });
-        // what a copy changed outside LightCraft gave its profile is kept for when the copy is damaged or missing (a library
-        // that can't be written is no reason for a warning: the next open reads the copy again)
-        if copies_changed && let Err(e) = self.save_prefs_or_undo(|_| ()) {
+        // a digest read for the first time, and what a copy changed outside LightCraft gave its profile, for when the copy is
+        // damaged or missing (a library that can't be written is no reason for a warning: the next open reads the copy again)
+        if digests_changed && let Err(e) = self.save_prefs_or_undo(|_| ()) {
             log::warn!("library: the changed profiles: {e}");
         }
         // forget untouched Local records of folders not browsed for a while (journaled at once)
@@ -1767,6 +1768,7 @@ impl Session {
 
     /// [`Self::save_presets_if_due`] without prefs.json, which the caller writes next.
     fn write_presets_if_due(&mut self) -> std::result::Result<(), String> {
+        // (not written, but not on disk either: prefs.json goes on keeping the names its presets may need)
         if self.presets_readable().is_err() {
             return Ok(());
         }

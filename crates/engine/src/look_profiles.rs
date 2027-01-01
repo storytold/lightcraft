@@ -713,7 +713,7 @@ pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> crate::Result<Ad
         p.publish(&mut s.media.imported_profiles, None, l.table);
         out.rows.push(row(&p, existing, described || renders_otherwise, &l.unmapped));
         changed = true;
-        let new_version = before.as_ref().zip(p.digest).filter(|(b, new)| b.digest != Some(*new)).map(|(_, new)| (p.id.clone(), new));
+        let new_version = before.as_ref().zip(p.digest).filter(|(b, new)| b.digest != Some(*new)).map(|(b, _)| (p.id.clone(), b.digest));
         if let Some(b) = before.filter(|b| (&b.name, &b.group, b.digest) != (&p.name, &p.group, p.digest)) {
             s.profile_replaced(b);
         }
@@ -722,8 +722,8 @@ pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> crate::Result<Ad
             None => s.lut_profiles.push(p),
         }
         // presets that applied the profile replaced follow its new file
-        if let Some((id, new)) = new_version {
-            crate::profile_refs::follow_new_version(s, &id, new);
+        if let Some((id, old)) = new_version {
+            crate::profile_refs::follow_new_version(s, &id, old);
         }
     }
     // a file replaced by one that then failed (its copy couldn't be written, the Profiles folder couldn't be made) was

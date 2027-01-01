@@ -1671,6 +1671,11 @@ fn a_second_change_is_followed_while_only_one_file_has_the_first() {
     }
 }
 
+/// The saturation an imported profile sets.
+fn saturation(p: &crate::cmd::lut_profiles::LutProfile) -> Option<Value> {
+    p.look.as_ref().and_then(|l| l.settings.pointer("/color/saturation").cloned())
+}
+
 /// A profile saved before profiles had digests gets its copy's when the library opens, and that is saved at once: a copy
 /// changed after that is a new version, not the one it was saved with.
 #[test]
@@ -1703,8 +1708,7 @@ fn a_copy_changed_after_an_older_library_was_opened_is_read() {
             s.open_library(&*lib, false).unwrap();
             s.save_prefs().unwrap();
             let s = reopen(s, &lib);
-            let saturation = s.lut_profiles[0].look.as_ref().and_then(|l| l.settings.pointer("/color/saturation").cloned());
-            assert_eq!(saturation, Some(json!(10.0)), "{what}");
+            assert_eq!(saturation(&s.lut_profiles[0]), Some(json!(10.0)), "{what}");
         }
     }
 }
@@ -1720,16 +1724,15 @@ fn profiles_keep_their_names_while_presets_json_cannot_be_read() {
     let import = |folder: &str, text: &str| ("profile.import", json!({"paths": [write(&src, folder, "portra.xmp", text)]}));
     let first = import("v1", &look("Portra", "Pack B", "-40"));
     let id = json!("lut:pack-b-portra");
-    for (command, params) in [
-        ("profile.renameImported", json!({"id": id, "name": "Warm"})),
-        ("profile.moveImported", json!({"id": id, "group": "Mine"})),
-        ("profile.renameGroup", json!({"group": "Pack B", "name": "Mine"})),
-        import("renamed", &look("Portra 2", "Pack B", "+10")),
-        import("moved", &look("Portra", "Pack C", "+10")),
-        import("changed", &look("Portra", "Pack B", "+10")),
+    for ((command, params), keeps_name) in [
+        (("profile.renameImported", json!({"id": id, "name": "Warm"})), false),
+        (("profile.moveImported", json!({"id": id, "group": "Mine"})), false),
+        (("profile.renameGroup", json!({"group": "Pack B", "name": "Mine"})), false),
+        (import("renamed", &look("Portra 2", "Pack B", "+10")), false),
+        (import("moved", &look("Portra", "Pack C", "+10")), false),
+        (import("changed", &look("Portra", "Pack B", "+10")), true),
     ] {
         let what = format!("{command} {params}");
-        let keeps_name = params.to_string().contains("changed");
         let lib = TestDir::new("refs-unread-lib");
         let mut s = Session::new().with_fs();
         s.open_library(&*lib, true).unwrap();
@@ -1755,8 +1758,8 @@ fn profiles_keep_their_names_while_presets_json_cannot_be_read() {
         assert_eq!(refused, !keeps_name, "{what}");
         assert_eq!(s.lut_profiles == before, refused, "what is refused changes nothing ({what})");
         // another profile can still be imported
-        let (other, paths) = ("profile.import", json!({"paths": [folder(&write(&src, "Pack N", "New.cube", &cube(0.3)))]}));
-        s.execute(other, &paths).unwrap();
+        let other = folder(&write(&src, "Pack N", "New.cube", &cube(0.3)));
+        s.execute("profile.import", &json!({"paths": [other]})).unwrap();
         s.close_library().unwrap();
         std::fs::remove_dir(&file).unwrap();
         std::fs::rename(&aside, &file).unwrap();
@@ -1764,9 +1767,63 @@ fn profiles_keep_their_names_while_presets_json_cannot_be_read() {
         assert_eq!(applied(&s), Some(id.clone()), "{what}");
         let p = s.lut_profiles.iter().find(|p| json!(p.id) == id).unwrap();
         assert_eq!((p.name.as_str(), p.group.as_str()), ("Portra", "Pack B"), "{what}");
-        let saturation = p.look.as_ref().and_then(|l| l.settings.pointer("/color/saturation").cloned());
-        assert_eq!(saturation, Some(json!(if keeps_name { 10.0 } else { -40.0 })), "{what}");
+        assert_eq!(saturation(p), Some(json!(if keeps_name { 10.0 } else { -40.0 })), "{what}");
         assert!(s.lut_profiles.iter().any(|p| p.group == "Pack N"), "{what}");
         s.close_library().unwrap();
+    }
+}
+
+/// A profile imported under the name of a deleted one gets its id. A presets.json from before that knows the deleted one's
+/// file: the new profile only fills in, whatever becomes of it, and the preset has its own again once that file is back.
+#[test]
+fn a_profile_with_a_deleted_ones_id_does_not_replace_the_file_a_preset_knows() {
+    for unreadable in [false, true] {
+        for elsewhere in [false, true] {
+            let what = format!("presets.json unreadable: {unreadable}, its file imported before: {elsewhere}");
+            let src = TestDir::new("refs-reused-src");
+            let lib = TestDir::new("refs-reused-lib");
+            let mut s = Session::new().with_fs();
+            s.open_library(&*lib, true).unwrap();
+            let import = |s: &mut Session, from: &str, pack: &str, name: &str, red: f32| {
+                let pack_dir = folder(&write(&src.join(from), pack, &format!("{name}.cube"), &cube(red)));
+                s.execute("profile.import", &json!({"paths": [pack_dir]})).unwrap();
+                id_of(s, name, pack)
+            };
+            let id = import(&mut s, "first", "Pack B", "Portra", 0.9);
+            s.execute("preset.import", &json!({"paths": [write(&src, "Presets", "portra.xmp", PRESET)]})).unwrap();
+            s.persist().unwrap();
+            s.close_library().unwrap();
+            let (file, aside) = (lib.join("presets.json"), lib.join("aside.json"));
+            std::fs::copy(&file, &aside).unwrap();
+            if unreadable {
+                // (a folder in its place can't be read)
+                std::fs::remove_file(&file).unwrap();
+                std::fs::create_dir(&file).unwrap();
+            }
+            s.open_library(&*lib, false).unwrap();
+            s.execute("profile.deleteImported", &json!({"id": id})).unwrap();
+            assert_eq!(import(&mut s, "second", "Pack B", "Portra", 0.2), id, "the id is used again ({what})");
+            let own = |s: &mut Session| import(s, "first", "Film", "Original", 0.9);
+            let before = elsewhere.then(|| own(&mut s));
+            s.close_library().unwrap();
+            if unreadable {
+                std::fs::remove_dir(&file).unwrap();
+            }
+            std::fs::rename(&aside, &file).unwrap();
+            s.open_library(&*lib, false).unwrap();
+            assert_eq!(applied(&s), Some(json!(before.as_ref().unwrap_or(&id))), "{what}");
+            if before.is_none() {
+                // the one that fills in is followed past a rename and a change of its copy
+                s.execute("profile.renameImported", &json!({"id": id, "name": "Warm"})).unwrap();
+                let copy = s.lut_profiles.iter().find(|p| p.id == id).map(|p| p.file.clone()).unwrap();
+                s.close_library().unwrap();
+                std::fs::write(&copy, cube(0.3)).unwrap();
+                s.open_library(&*lib, false).unwrap();
+                assert_eq!(applied(&s), Some(json!(id)), "fills in ({what})");
+                let back = own(&mut s);
+                assert_eq!(applied(&s), Some(json!(back)), "its own is back ({what})");
+            }
+            s.close_library().unwrap();
+        }
     }
 }
