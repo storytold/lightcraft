@@ -1305,6 +1305,13 @@ fn general_route(right: RightPanel, tool: &str) -> bool {
 /// Route the pointer to the right panel's tool on the photo, or to the general interactions.
 fn tool_interaction(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, tv: &ToolView, v: &Views) {
     let (map, d) = (tv.map, tv.d);
+    // An undo or a script may have ended a drag's undo step: then the drag is over, though the button is still down
+    // (issue #7153).
+    if matches!(app.gesture, Some(Gesture::MaskHandle { .. } | Gesture::LensBlurArea { .. } | Gesture::Targeted { .. }))
+        && app.session.interaction_serial().is_none()
+    {
+        app.gesture = None;
+    }
     if app.ui.cancel_stale_grading_pick(&app.session) {
         point_pick::forget_focus(ui);
         return;

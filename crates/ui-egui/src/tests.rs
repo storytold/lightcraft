@@ -165,6 +165,7 @@ mod smart_count;
 mod solo_sections;
 mod space_hand;
 mod spot_stroke;
+mod undo_drag;
 mod sweep_yield;
 mod switch_library;
 mod sync;
