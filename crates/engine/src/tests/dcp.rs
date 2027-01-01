@@ -821,13 +821,19 @@ fn camera_profiles_from_a_folder_are_grouped_by_its_name() {
         assert_eq!(r["imported"][0]["id"], id.as_str(), "the same profile, not a second copy: {r}");
         assert_eq!(group_of(&s, &id).as_deref(), Some("Film Looks"));
         assert_eq!(s.profile_info(&id).map(|(_, g)| g), Some("Film Looks"));
-        // a folder named only for what it holds adds no group of its own (including one-word CameraRaw/CameraProfiles)
-        for (folder, name) in [(dir.join("Lightroom Camera Profiles"), "Other"), (dir.join("CameraRaw").join("CameraProfiles"), "RawStd")] {
+        // a folder named only for what it holds adds no group of its own
+        let camera_raw = dir.join("CameraRaw");
+        for (folder, name) in [(dir.join("Lightroom Camera Profiles"), "Other"), (camera_raw.join("CameraProfiles"), "RawStd")] {
             std::fs::create_dir_all(&folder).unwrap();
             std::fs::write(folder.join(format!("{name}.dcp")), write_dcp(&swapping_profile(name)).unwrap()).unwrap();
             let r = s.execute("profile.import", &json!({"paths": [folder.to_string_lossy()]})).unwrap();
             let other_id = r["imported"][0]["id"].as_str().unwrap().to_string();
             assert_eq!(group_of(&s, &other_id).as_deref(), Some(crate::cmd::dcp_profiles::DCP_GROUP), "{folder:?}: {r}");
+            if folder.starts_with(&camera_raw) {
+                let r = s.execute("profile.import", &json!({"paths": [camera_raw.to_string_lossy()]})).unwrap();
+                assert_eq!(r["imported"][0]["id"], other_id.as_str(), "the same profile from its parent folder: {r}");
+                assert_eq!(group_of(&s, &other_id).as_deref(), Some(crate::cmd::dcp_profiles::DCP_GROUP), "{camera_raw:?}: {r}");
+            }
             s.execute("profile.deleteImported", &json!({"id": other_id})).unwrap();
         }
         // listing a file before its containing folder in one request still takes the folder's group

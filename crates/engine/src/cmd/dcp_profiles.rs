@@ -7,9 +7,9 @@
 //! A library on disk keeps a copy of each file in its `Profiles/` folder; the list lives in the
 //! library's prefs and the profiles are parsed again when the library opens.
 //!
-//! Profiles imported from a folder are listed in a profile browser group named after the folder that holds them
-//! (like LUT profiles); a single file, or a folder with a generic name (`Profiles`, `DCP`…), goes to
-//! [`DCP_GROUP`].
+//! Profiles imported from a folder take the nearest non-generic folder name within the import. Generic names
+//! include `Profiles`, `DCP`, `CameraProfiles` and `CameraRaw`. Single files start in [`DCP_GROUP`], which is also
+//! the fallback for profiles with only generic folders.
 
 use std::path::{Path, PathBuf};
 
@@ -49,8 +49,8 @@ impl DcpEntry {
     }
 }
 
-/// The group of a profile found in folder `dir` while importing a folder: the folder's name, unless it says no more
-/// than that it holds profiles (`Profiles`, `DCP`, `Camera Profiles`, `Lightroom`…) — then empty, for [`DCP_GROUP`].
+/// The group name from one folder in the import. Generic folders such as `Profiles`, `DCP`, `CameraProfiles`
+/// and `CameraRaw` give an empty name so the search can continue up to the selected folder.
 fn group_of_folder(dir: &Path) -> String {
     const PROFILE_WORDS: &[&str] = &["profile", "profiles", "dcp", "dcps", "camera", "imported", "cameraprofiles", "cameraraw"];
     // `file_name` is already one path component, including any literal backslashes on Unix.
@@ -104,8 +104,8 @@ pub(super) fn library_copy(dir: &Path, file: &str) -> Option<PathBuf> {
     (here != saved && here.is_file()).then_some(here)
 }
 
-/// `.dcp` files under `paths` (folders searched), each once, as first given, with the group of the folder it was
-/// found in (`None`: a file named on its own).
+/// `.dcp` files under `paths` (folders searched), each once, as first given, with the nearest non-generic folder name
+/// within the import (`Some("")` for only generic folders, `None` for a file named on its own).
 pub fn dcp_files(paths: &[String]) -> Vec<(PathBuf, Option<String>)> {
     let is_dcp = |f: &Path| f.extension().is_some_and(|x| x.eq_ignore_ascii_case("dcp"));
     let mut out = Vec::new();
