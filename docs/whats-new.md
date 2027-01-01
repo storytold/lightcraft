@@ -6,6 +6,8 @@
 - The loupe's toolbar lists the people in the photo from left to right, then how many faces have no name, without
   turning on the face boxes. The line shortens when there is little room, with all of it in its tooltip. A click on it
   shows or hides the face boxes. The Face boxes button moved beside it, from the right end of the toolbar to the left.
+  To make room for it, the loupe's view buttons and Sort fold into the View menu sooner: when the toolbar's left
+  part is narrower than 360 px (270 px in the other views).
 
 ### Library files are never read or locked through a link
 - Opening or checking a library no longer reads or locks a file through a symbolic link at a catalog file's name

@@ -6486,6 +6486,21 @@ fn the_loupe_toolbar_says_who_is_in_the_photo() {
     h.step();
     assert!(h.app.ui.face_boxes, "Return on the focused line shows the boxes");
     assert_eq!(h.app.ui.face_summary, "1 unnamed person");
+    // Tab goes as the controls stand: the face-boxes button, the line, then the rating pill
+    let focus_is = |h: &Headless, name: &str| {
+        let rec = craft::ui::runtime::focus::focused_rec(&h.view.ctx).expect("a focused control");
+        h.app.widget_hits.iter().any(|(id, hit)| id == name && hit.id == rec.stop.id)
+    };
+    assert!(focus_is(&h, "faceSummary"), "the line has the focus");
+    h.request("ui.key", json!({"key": "Tab"}), t);
+    h.step();
+    assert!(focus_is(&h, "star:bottom:1"), "Tab goes from the line to the rating pill");
+    h.request("ui.key", json!({"key": "Tab", "shift": true}), t);
+    h.step();
+    assert!(focus_is(&h, "faceSummary"), "Shift+Tab comes back to the line");
+    h.request("ui.key", json!({"key": "Tab", "shift": true}), t);
+    h.step();
+    assert!(focus_is(&h, "icon:faceBoxes"), "and then to the face-boxes button");
     // another photo, with no faces: nothing
     h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [other.0]}}), t);
     h.step();

@@ -99,13 +99,16 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 .response
                 .rect
                 .right();
-            // the centre group keeps its place whatever the line says; the line gets what is left before it
-            let centre_start = centre(app, ui, full, left_end + 12.0, right_start - 12.0);
+            // the centre group keeps its place whatever the line says; the line gets what is left before it. The line
+            // is made first, so that Tab reaches it after the face-boxes button and before the rating pill, as they
+            // stand on screen.
+            let plan = centre_plan(ui, full, left_end + 12.0, right_start - 12.0, app.session.clipboard.is_some());
             if app.ui.view == ViewMode::Detail {
-                face_summary(app, ui, full, left_end + 6.0, centre_start);
+                face_summary(app, ui, full, left_end + 6.0, plan.start());
             } else {
                 app.ui.face_summary.clear();
             }
+            centre(app, ui, full, &plan);
         });
 }
 
@@ -113,22 +116,47 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 /// and 10-point padding at both ends.
 const PILL_W: f32 = 208.0;
 
-/// The rating/flag pill and copy/paste settings, between `from` and `to` (the side groups): the
-/// copy buttons go first when there is no room (they are in the Edit menu too), then the pill.
-fn centre(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, from: f32, to: f32) -> f32 {
+/// Where the rating/flag pill and copy/paste settings go, worked out before anything is drawn.
+struct CentrePlan {
+    /// The copy button's text.
+    label: &'static str,
+    copy_width: f32,
+    /// The side groups' edges the centre group sits between.
+    to: f32,
+    /// The pill's left edge and whether the copy buttons fit too; `None` when not even the pill fits.
+    placed: Option<(f32, bool)>,
+}
+
+impl CentrePlan {
+    /// The centre group's left edge, with its gap (`to` when nothing is drawn).
+    fn start(&self) -> f32 {
+        self.placed.map_or(self.to, |(left, _)| left - 12.0)
+    }
+}
+
+/// Work out the centre group's place between `from` and `to` (the side groups).
+fn centre_plan(ui: &egui::Ui, full: Rect, from: f32, to: f32, has_clip: bool) -> CentrePlan {
     let t = Tokens::get(ui.ctx());
-    let has_clip = app.session.clipboard.is_some();
     let label = crate::i18n::tr(if has_clip { "Paste Edit Settings" } else { "Copy Edit Settings" });
     let copy_width = (ui.painter().layout_no_wrap(label.to_string(), t.font(13.0), t.text_label).size().x + 24.0).max(136.0);
     let centre_width = PILL_W + 10.0 + copy_width + 4.0 + 30.0;
     let room = to - from;
     if room < PILL_W {
-        return to;
+        return CentrePlan { label, copy_width, to, placed: None };
     }
     let with_copy = room >= centre_width;
     let w = if with_copy { centre_width } else { PILL_W };
     // where it sits with room to spare (slightly left of centre), kept between the side groups
     let left = (full.center().x - 60.0 - PILL_W / 2.0).clamp(from, to - w);
+    CentrePlan { label, copy_width, to, placed: Some((left, with_copy)) }
+}
+
+/// The rating/flag pill and copy/paste settings where `plan` puts them, between the side groups: the
+/// copy buttons go first when there is no room (they are in the Edit menu too), then the pill.
+fn centre(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, plan: &CentrePlan) {
+    let t = Tokens::get(ui.ctx());
+    let CentrePlan { label, copy_width, placed, .. } = *plan;
+    let Some((left, with_copy)) = placed else { return };
     let active = app.session.active().and_then(|id| app.session.catalog.photo(id).cloned());
     let pill = Rect::from_min_size(pos2(left, full.center().y - 15.0), vec2(PILL_W, 30.0));
     ui.painter().rect_filled(pill, 15.0, t.canvas);
@@ -200,12 +228,11 @@ fn centre(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, from: f32, to:
     }
     // copy / paste settings
     if !with_copy {
-        return left - 12.0;
+        return;
     }
     let copy_r = Rect::from_min_size(pos2(pill.right() + 10.0, pill.top()), vec2(copy_width, 30.0));
     let gear_r = Rect::from_min_size(pos2(copy_r.right() + 4.0, pill.top()), vec2(30.0, 30.0));
     settings_transfer_sdk(app, ui, &t, copy_r, gear_r, label, active.is_some());
-    left - 12.0
 }
 
 // A held transfer belongs to its library, active source, ordered selection, view context,
@@ -300,6 +327,8 @@ fn face_summary(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, from: f3
     let colour = if resp.hovered() { t.text } else { t.text_label };
     let resp = if galley.elided { resp.on_hover_text(text) } else { resp };
     ui.painter().galley_with_override_text_color(pos2(rect.left(), rect.center().y - galley.size().y / 2.0), galley, colour);
+    // the text fills the rectangle the focus ring is drawn in: the ring goes over it
+    resp.face_under_ring();
     if resp.clicked() {
         let _ = app.run("view.faceBoxes", json!({}));
     }
@@ -779,7 +808,8 @@ mod tests {
                     let raw = HeadlessView::raw_input(vec2(700.0, 40.0), scale, frame as f64 / 60.0, vec![]);
                     view.run(raw, |ui| {
                         let full = ui.max_rect();
-                        centre(&mut app, ui, full, 20.0, 20.0 + room);
+                        let plan = centre_plan(ui, full, 20.0, 20.0 + room, app.session.clipboard.is_some());
+                        centre(&mut app, ui, full, &plan);
                     });
                     let widgets = crate::widgets::take_registry(&view.ctx);
                     let star = widgets.iter().find(|(id, _)| id == "star:bottom:1").unwrap().1;
