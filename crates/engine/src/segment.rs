@@ -322,10 +322,14 @@ impl Segmenter {
         false
     }
 
-    /// Whether requests are queued or running, or Object clicks are still waiting to be applied.
+    /// Whether requests are queued or running, or selection results are waiting to be applied.
     pub fn busy(&self) -> bool {
         #[cfg(feature = "sam")]
-        return self.worker.pending() > 0 || !self.pending.is_empty() || self.paste.is_some() || !self.paste_queue.is_empty();
+        return self.worker.pending() > 0
+            || !self.pending.is_empty()
+            || self.paste.is_some()
+            || !self.paste_queue.is_empty()
+            || self.deferred.iter().any(|(_, outcome)| matches!(outcome.tag, Tag::Clicks { .. } | Tag::NewPrompt { .. } | Tag::Subject { .. }));
         #[cfg(not(feature = "sam"))]
         false
     }
@@ -1213,11 +1217,20 @@ mod tests {
         s.apply_outcome(worker::Outcome { tag: tag(None, "add", false), result: Ok(None), superseded: false, notice: None }, &mut polled);
         assert!(s.develop_of(photo).unwrap().masks.is_empty());
         assert!(polled.messages.iter().any(|m| m.contains("Nothing matching")));
-        s.apply_outcome(
-            worker::Outcome { tag: tag(None, "add", false), result: Ok(Some(seg.clone())), superseded: false, notice: None },
-            &mut polled,
-        );
+        s.begin_interaction("Exposure").unwrap();
+        s.segmenter
+            .results
+            .0
+            .send(worker::Outcome { tag: tag(None, "add", false), result: Ok(Some(seg.clone())), superseded: false, notice: None })
+            .unwrap();
+        assert!(!s.segment_poll().changed);
+        assert!(s.develop_of(photo).unwrap().masks.is_empty());
+        assert!(s.segmenter.busy(), "Describe is still waiting to apply its selection");
+        assert!(!s.segmenter.detail_busy());
+        s.cancel_interaction().unwrap();
+        let mut polled = s.segment_poll();
         assert!(polled.changed);
+        assert!(!s.segmenter.busy());
         let d = s.develop_of(photo).unwrap();
         assert_eq!(d.masks[0].name, "Sky");
         assert!(matches!(&d.masks[0].components[0].shape, MaskShape::Prompt { text, seg: Some(stored), .. } if text == "sky" && stored == &seg));
@@ -1421,13 +1434,14 @@ mod tests {
             mixer.orange.sat = 40.0;
             s.execute("mask.setColorSection", &json!({"id": 1, "section": "mixer", "value": mixer, "interaction": s.interaction_serial()})).unwrap();
 
-            for (tag, seg) in [
-                (Tag::Subject { photo, mask: 1, comp: 0, point, request: 1 }, selection.clone()),
-                (Tag::Detail { photo, mask: 1, comp: 1, shape: detail_shape }, patch.clone()),
+            for (tag, seg, selection_pending) in [
+                (Tag::Detail { photo, mask: 1, comp: 1, shape: detail_shape }, patch.clone(), false),
+                (Tag::Subject { photo, mask: 1, comp: 0, point, request: 1 }, selection.clone(), true),
             ] {
                 s.segmenter.results.0.send(worker::Outcome { tag, result: Ok(Some(seg)), superseded: false, notice: None }).unwrap();
+                assert!(!s.segment_poll().changed);
+                assert_eq!(s.segmenter.busy(), selection_pending);
             }
-            assert!(!s.segment_poll().changed);
             assert!(s.segmenter.detail_busy(), "a completed detail pass is still waiting to be applied");
             assert_eq!(s.undo.len(), undo);
             assert_eq!(s.develop_of(photo).unwrap().masks[0].mixer, mixer);
@@ -1439,6 +1453,7 @@ mod tests {
             }
             assert_eq!(s.undo.len(), undo + usize::from(commit));
             assert!(s.segment_poll().changed);
+            assert!(!s.segmenter.busy() && !s.segmenter.detail_busy());
             let d = s.develop_of(photo).unwrap();
             assert!(matches!(&d.masks[0].components[0].shape, MaskShape::Prompt { seg: Some(seg), .. } if seg == &selection));
             assert!(matches!(&d.masks[0].components[1].shape, MaskShape::Object { detail, .. } if detail == &[patch]));
