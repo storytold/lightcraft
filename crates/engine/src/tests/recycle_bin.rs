@@ -3,11 +3,14 @@
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
+use lightcraft_catalog::{Op, Photo, Source};
 use lightcraft_recycle::Error;
+use serde_json::json;
 
+use crate::Session;
 use crate::trash::{Bin, BinError, SystemBin};
 
 /// A folder of the test's own, removed at the end, and what the test put into the Recycle Bin with it.
@@ -113,24 +116,55 @@ fn a_file_put_in_the_place_of_the_one_meant_is_not_recycled() {
     assert_eq!(std::fs::read_to_string(&aside).unwrap(), "photo");
 }
 
-/// The same with a folder, which would go with all that is in it.
+/// The real Recycle Bin, but a folder with a file in it takes the photo's place between LightCraft's look at the photo's
+/// file and the shell's. It keeps what the move answered.
+#[derive(Default)]
+struct FolderTakesThePlace(Mutex<Option<Result<PathBuf, Error>>>);
+
+impl Bin for FolderTakesThePlace {
+    fn trash(&self, path: &Path) -> Result<Option<PathBuf>, BinError> {
+        let said = lightcraft_recycle::recycle_through(path, |name, before| {
+            std::fs::rename(path, path.with_file_name("aside.nef")).unwrap();
+            std::fs::create_dir(path).unwrap();
+            std::fs::write(path.join("keep.txt"), "keep").unwrap();
+            lightcraft_recycle::on_its_thread(name, before)
+        });
+        *self.0.lock().unwrap() = Some(said.clone());
+        said.map(Some).map_err(|e| match e {
+            Error::NoBin => BinError::NoTrash,
+            Error::Failed(why) | Error::Replaced(why) => BinError::Failed(why),
+            Error::Lost(why) => BinError::Lost(why),
+        })
+    }
+}
+
+/// The same with a folder, which would go with all that is in it. The photo stays in the library.
 #[test]
 fn a_folder_put_in_the_place_of_the_file_meant_is_not_recycled() {
     let folder = Folder::new("replaced-by-folder");
-    let (photo, inside) = (folder.file("1.nef", "photo"), folder.0.join("1.nef").join("keep.txt"));
-    let said = lightcraft_recycle::recycle_through(&photo, |name, before| {
-        std::fs::rename(&photo, folder.0.join("aside.nef")).unwrap();
-        std::fs::create_dir(&photo).unwrap();
-        std::fs::write(&inside, "keep").unwrap();
-        lightcraft_recycle::on_its_thread(name, before)
-    });
+    let photo = folder.file("1.nef", "photo");
+    let bin = Arc::new(FolderTakesThePlace::default());
+    let mut s = Session::new();
+    s.trash = bin.clone();
+    let id = s.catalog.alloc_photo_id();
+    let source = Source::File { path: photo.to_string_lossy().into_owned() };
+    let added = Photo::new(id, source, "1.nef", "NEF", 60, 40, "2026-01-01T10:00:00");
+    s.commit("Add Photo", Op::AddPhoto { photo: Box::new(added) }).unwrap();
+    s.selection.ids = vec![id];
+    s.selection.active = Some(id);
+    let answer = s.execute("photo.trashFiles", &json!({"ids": [id.0]}));
+    let said = bin.0.lock().unwrap().take().expect("the photo's file was offered to the Recycle Bin");
     if said == Err(Error::NoBin) {
         lightcraft_testkit::skip!(System, "the temporary folder's disk has no Recycle Bin");
         return;
     }
     folder.1.borrow_mut().extend(said.clone().ok());
     assert!(matches!(said, Err(Error::Replaced(_))), "{said:?}");
-    assert_eq!(std::fs::read_to_string(&inside).unwrap(), "keep");
+    assert!(photo.is_dir(), "the folder is still there");
+    assert_eq!(std::fs::read_to_string(photo.join("keep.txt")).unwrap(), "keep");
+    assert!(s.catalog.photo(id).is_some(), "the photo stays in the library");
+    let why = answer.expect_err("nothing was moved").to_string();
+    assert!(why.contains("nothing was moved"), "{why}");
 }
 
 /// What the shell says is held against the file that was at the path when it was asked. (The shell's part is played here,
