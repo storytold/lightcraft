@@ -60,48 +60,74 @@ pub fn work_image(img: &Rgb32f, gain: f32, max_edge: usize) -> (Plane, f64) {
     (p, scale)
 }
 
-/// A robust brightness estimate for frames without EXIF. Ignore black when the sampled image
-/// has at least 5% positive or clipped subject pixels, and treat clipped values as right-censored.
-pub fn median_luma(img: &Rgb32f, clip: f32) -> f32 {
+#[derive(Clone, Copy)]
+struct LumaSample {
+    value: f32,
+    usable: bool,
+}
+
+/// Sample observed weighted luminance, including clipped RGB values. A clipped channel need not
+/// be a bright pixel; the channel clipping threshold is used only to flag unreliable ranks.
+fn luminance_samples(img: &Rgb32f, clip: f32) -> Vec<LumaSample> {
     let step = (img.data.len() / 100_000).max(1);
     let limit = clip * 0.98;
-    let mut clipped = 0;
-    let mut v: Vec<f32> = img
+    let mut samples: Vec<_> = img
         .data
         .iter()
         .step_by(step)
-        .filter_map(|p| {
-            let max = p[0].max(p[1]).max(p[2]);
-            if max < limit {
-                Some(luma(*p))
-            } else {
-                if max >= limit {
-                    clipped += 1;
-                }
-                None
-            }
+        .map(|&p| {
+            let y = luma(p);
+            let value = if y.is_finite() { y.max(0.0) } else { 0.0 };
+            LumaSample { value, usable: value > 0.0 && p[0].max(p[1]).max(p[2]) < limit }
         })
         .collect();
-    if v.is_empty() {
-        return clip;
+    samples.sort_unstable_by(|a, b| a.value.total_cmp(&b.value).then_with(|| b.usable.cmp(&a.usable)));
+    samples
+}
+
+/// All frames must use the same ordinal rank: if each pixel is no darker in a brighter exposure,
+/// every fixed rank is no darker either. Independent positive-only medians lose that property
+/// when a formerly black background becomes slightly positive or clipping changes the support.
+fn common_luma_rank(samples: &[Vec<LumaSample>]) -> Option<usize> {
+    let len = samples.first()?.len();
+    if len == 0 || samples.iter().any(|frame| frame.len() != len) {
+        return None;
     }
-    let positive = v.iter().filter(|&&y| y > 0.0).count();
-    let mid = if positive + clipped >= (v.len() + clipped).div_ceil(20) {
-        v.retain(|&y| y > 0.0);
-        // Clipping removes the brightest subject samples from the measured luminance list. Keep
-        // their rank above the unsaturated values instead of promoting a small surviving dim patch.
-        let mid = (v.len() + clipped) / 2;
-        if mid >= v.len() {
-            return clip;
-        }
-        mid
-    } else {
-        // A sparse highlight (even if clipped) does not make an otherwise black frame bright.
-        // Fall back to the unfiltered unsaturated median.
-        v.len() / 2
-    };
-    v.sort_by(|a, b| a.total_cmp(b));
-    v[mid].max(1e-6)
+    let first_positive = samples.iter().map(|frame| frame.partition_point(|p| p.value <= 0.0)).max()?;
+    let foreground = len - first_positive;
+    if foreground < len.div_ceil(20) {
+        // If any frame has less than 5% positive support, isolated highlights (clipped or not)
+        // should not outrank a dim image with real background signal.
+        return Some(len / 2);
+    }
+    // Prefer a rank with measured, unsaturated luminance in every exposure. This compares the
+    // same part of the sorted distributions even when alignment is not yet available. Avoid
+    // choosing an isolated surviving rank: require 1% of the common foreground as support.
+    let mut usable = (first_positive..len).filter(|&i| samples.iter().all(|frame| frame[i].usable));
+    let count = usable.clone().count();
+    if count >= foreground.div_ceil(100) {
+        return usable.nth(count / 2);
+    }
+    // No reliable common unsaturated rank: still compare the same measured foreground rank.
+    // In particular, a fully clipped neutral subject remains bright while a clipped red pixel
+    // retains its observed weighted luminance instead of being assigned the channel clip value.
+    Some(first_positive + foreground / 2)
+}
+
+/// Median-like brightness estimate for a single image, ignoring black when there is enough
+/// foreground support. For HDR exposures use `bracket_luma` to select a comparable rank.
+pub fn median_luma(img: &Rgb32f, clip: f32) -> f32 {
+    let samples = luminance_samples(img, clip);
+    common_luma_rank(std::slice::from_ref(&samples)).map_or(clip, |i| samples[i].value.max(1e-6))
+}
+
+/// Comparable brightness estimates for a bracket of equal-sized frames, before alignment.
+pub(crate) fn bracket_luma(frames: &[crate::Frame]) -> Vec<f32> {
+    use rayon::prelude::*;
+
+    let samples: Vec<_> = frames.par_iter().map(|f| luminance_samples(&f.image, f.clip)).collect();
+    let rank = common_luma_rank(&samples);
+    samples.iter().zip(frames).map(|(frame, f)| rank.map_or(f.clip, |i| frame[i].value.max(1e-6))).collect()
 }
 
 #[derive(Clone, Debug)]
@@ -192,6 +218,48 @@ mod tests {
         let dim = Rgb32f::from_fn(100, 100, |x, y| if x == 0 && y == 0 { [1.0; 3] } else { [0.1; 3] });
         assert_eq!(median_luma(&clipped, 1.0), 1e-6);
         assert!(median_luma(&clipped, 1.0) < median_luma(&dim, 1.0));
+    }
+
+    #[test]
+    fn fully_clipped_color_subject_keeps_observed_luminance() {
+        for (color, expected) in [([1.0, 0.0, 0.0], 0.25), ([0.0, 1.0, 0.0], 0.6), ([0.0, 0.0, 1.0], 0.15)] {
+            let subject = Rgb32f::from_fn(10, 4, |x, _| if (3..7).contains(&x) { color } else { [0.0; 3] });
+            assert!((median_luma(&subject, 1.0) - expected).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn bracket_luminance_is_monotone_when_background_lifts_and_highlights_clip() {
+        let len = 1000;
+        for border in [0, 60, 90, 94, 95, 96, 99] {
+            for highlight_share in [0, 25, 50, 80, 100] {
+                for color in [[0.5; 3], [0.5, 0.0, 0.0], [0.0, 0.5, 0.0], [0.0, 0.0, 0.5], [0.1, 0.45, 0.25]] {
+                    let black = len * border / 100;
+                    let highlights = (len - black) * highlight_share / 100;
+                    let mut frames: Vec<_> = [1.0f32, 2.0, 4.0]
+                        .into_iter()
+                        .map(|gain| {
+                            let image = Rgb32f::from_fn(100, 10, |x, y| {
+                                let i = y * 100 + x;
+                                if i < black {
+                                    [0.000004 * (gain - 1.0); 3]
+                                } else {
+                                    let level = if i < black + highlights { 2.0 } else { 0.4 };
+                                    color.map(|v| (v * gain * level).min(1.0))
+                                }
+                            });
+                            let mut frame = crate::Frame::from_linear_rec2020(image, None);
+                            frame.clip = 1.0;
+                            frame
+                        })
+                        .collect();
+                    let medians = bracket_luma(&frames);
+                    assert!(medians.windows(2).all(|p| p[0] <= p[1]), "border {border}, highlights {highlight_share}, RGB {color:?}: {medians:?}");
+                    frames.reverse();
+                    assert_eq!(bracket_luma(&frames), medians.into_iter().rev().collect::<Vec<_>>());
+                }
+            }
+        }
     }
 
     #[test]
