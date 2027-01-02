@@ -117,21 +117,15 @@ impl MoveFs for RealFs {
         {
             // no stable file id in std here: `a` and `b` are one file under two spellings when
             // they look alike and the folder doesn't list both (on a case-sensitive folder
-            // holding both `IMG.JPG` and `img.jpg`, both entries are listed). Either may be the
-            // listed one: the answer must not depend on the argument order.
+            // holding both `IMG.JPG` and `img.jpg`, both entries are listed; [`two_entries`] also
+            // answers where the folder can't be listed). Either may be the listed one: the answer
+            // must not depend on the argument order.
             let (Some(dir), Some(name_a), Some(name_b)) = (b.parent(), a.file_name(), b.file_name()) else { return false };
             let respelled = name_a.to_string_lossy().to_lowercase() == name_b.to_string_lossy().to_lowercase();
             if !respelled || a.parent() != Some(dir) || ma.len() != mb.len() || ma.modified().ok() != mb.modified().ok() {
                 return false;
             }
-            let Ok(entries) = std::fs::read_dir(dir) else { return false };
-            let (mut listed_a, mut listed_b) = (false, false);
-            for e in entries.flatten() {
-                let name = e.file_name();
-                listed_a |= name == name_a;
-                listed_b |= name == name_b;
-            }
-            !(listed_a && listed_b)
+            !two_entries(std::fs::read_dir(dir), a, b)
         }
     }
 
@@ -211,7 +205,7 @@ impl MoveFs for RealFs {
         let copied = crate::import_move::copy_in_chunks(&mut from, &mut f)
             // after the bytes, so a read-only original can't stop the writes
             .and_then(|_| keep_permissions(&f, &checked))
-            .and_then(|()| f.sync_all());
+            .and_then(|()| lightcraft_catalog::safe_file::sync_file(&f));
         drop(f);
         let placed = copied.and_then(|()| self.rename_no_replace(&partial, b));
         if placed.is_err() {
@@ -393,6 +387,25 @@ impl<'a> ListedSources<'a> {
             photos: std::cell::RefCell::new(photos),
             respells_in_place: std::cell::RefCell::new(HashMap::new()),
         }
+    }
+
+    /// A shared packet is safe to leave only if another photo stays beside it.
+    pub(super) fn staying_photo(&self, path: &Path, leaving: &HashSet<&Path>) -> bool {
+        let (Some(dir), Some(stem)) = (path.parent(), path.file_stem()) else { return false };
+        let stays = |name: &Path| {
+            let photo = dir.join(name);
+            photo != path && !leaving.contains(photo.as_path()) && self.inner.is_file(&photo)
+        };
+        if let Some(photos) = self.photos.borrow().get(dir) {
+            return photos.get(stem.to_string_lossy().as_ref()).is_some_and(|names| names.iter().any(|n| stays(Path::new(n))));
+        }
+        let folder = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+        self.inner.list_dir(folder, crate::walk::MAX_ENTRIES).is_some_and(|names| {
+            names.iter().any(|n| {
+                let name = Path::new(n);
+                name.file_stem() == Some(stem) && crate::import::is_supported(name) && stays(name)
+            })
+        })
     }
 
     /// The stem and name of a photo (by extension), as [`crate::import_move::sibling_photo`] reads them.
@@ -611,12 +624,17 @@ impl MoveFs for ListedSources<'_> {
 /// Move `a` to `b` on another volume: copy (never replacing), compare the copy with the original
 /// byte for byte, and only then remove the original. A copy that doesn't match is removed.
 fn move_across_volumes(fs: &RealFs, a: &Path, b: &Path) -> std::io::Result<()> {
+    move_across_volumes_with(fs, a, b, sync_parent)
+}
+
+/// [`move_across_volumes`] with the flush of the copy's name handed in, so a test can make it fail.
+fn move_across_volumes_with(fs: &RealFs, a: &Path, b: &Path, sync_name: impl FnOnce(&Path) -> std::io::Result<()>) -> std::io::Result<()> {
     fs.copy_no_replace(a, b)?;
     if !same_contents(a, b).unwrap_or(false) {
         let _ = std::fs::remove_file(b);
         return Err(std::io::Error::other(format!("the copy at {} did not match the original; the original was kept", b.display())));
     }
-    if let Err(e) = sync_parent(b) {
+    if let Err(e) = sync_name(b) {
         let _ = std::fs::remove_file(b);
         return Err(e);
     }
@@ -634,7 +652,7 @@ fn sync_parent(b: &Path) -> std::io::Result<()> {
     use rustix::io::Errno;
     let dir = b.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let cannot = [Errno::INVAL, Errno::NOTSUP, Errno::OPNOTSUPP, Errno::NOTTY, Errno::NOSYS, Errno::ACCESS];
-    match std::fs::File::open(dir).and_then(|d| d.sync_all()) {
+    match std::fs::File::open(dir).and_then(|d| lightcraft_catalog::safe_file::sync_file(&d)) {
         Err(e) if !cannot.iter().any(|n| e.raw_os_error() == Some(n.raw_os_error())) => Err(e),
         _ => Ok(()),
     }
@@ -674,15 +692,43 @@ fn one_entry(_a: &Path, _b: &Path) -> bool {
     false
 }
 
+/// `a` and `b` are one plain file on disk that has no other hard link, so they can only be one directory entry. Asked
+/// where the folder can't be listed: it needs only the file itself.
+fn one_unlinked_file(a: &Path, b: &Path) -> bool {
+    let plain = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file());
+    plain(a) && plain(b) && same_id(a, b) && !lightcraft_catalog::safe_file::has_multiple_links(a)
+}
+
+/// `a` and `b` have one file id. Only the full 128-bit id counts: on ReFS two files can share the shorter one, and a
+/// rename would then replace another photo. Where the drive gives no full id, they are two files.
+#[cfg(windows)]
+fn same_id(a: &Path, b: &Path) -> bool {
+    use lightcraft_catalog::safe_file::open_full_file_id;
+    let (Ok(a), Ok(b)) = (std::fs::File::open(a), std::fs::File::open(b)) else { return false };
+    open_full_file_id(&a).is_some_and(|id| open_full_file_id(&b) == Some(id))
+}
+
+#[cfg(not(windows))]
+fn same_id(a: &Path, b: &Path) -> bool {
+    lightcraft_catalog::safe_file::same_file_identity(a, b) == Some(true)
+}
+
 /// The folder lists entries spelled exactly like `a` and like `b`: two entries, not one respelled.
-/// The folder is read once. When it can't be listed: `true`, so nothing is respelled blindly.
+/// The folder is read once. When it can't be listed: `true`, so nothing is respelled blindly, unless the file itself
+/// shows that it is one entry ([`one_unlinked_file`]).
 fn both_listed(fs: &dyn MoveFs, a: &Path, b: &Path) -> bool {
-    let (Some(dir), Some(name_a), Some(name_b)) = (a.parent(), a.file_name(), b.file_name()) else { return true };
+    let (Some(dir), Some(_), Some(_)) = (a.parent(), a.file_name(), b.file_name()) else { return true };
     if b.parent() != Some(dir) {
         return fs.listed(a) && fs.listed(b);
     }
     let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
-    let Ok(entries) = std::fs::read_dir(dir) else { return true };
+    two_entries(std::fs::read_dir(dir), a, b)
+}
+
+/// [`both_listed`] with what listing the folder of `a` and `b` gave.
+pub(super) fn two_entries(listing: std::io::Result<std::fs::ReadDir>, a: &Path, b: &Path) -> bool {
+    let Ok(entries) = listing else { return !one_unlinked_file(a, b) };
+    let (name_a, name_b) = (a.file_name().unwrap_or_default(), b.file_name().unwrap_or_default());
     let (mut listed_a, mut listed_b) = (false, false);
     for e in entries.flatten() {
         let name = e.file_name();
@@ -695,11 +741,40 @@ fn both_listed(fs: &dyn MoveFs, a: &Path, b: &Path) -> bool {
     false
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread opened a folder to check exact spellings.
+    pub(crate) static LISTINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn read_spelling_dir(p: &Path) -> Option<std::fs::ReadDir> {
+    #[cfg(test)]
+    LISTINGS.set(LISTINGS.get() + 1);
+    let dir = p.parent()?;
+    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    std::fs::read_dir(dir).ok()
+}
+
 /// Whether `p`'s folder lists an entry spelled exactly like it; `None` when the folder can't be read.
 fn read_listed(p: &Path) -> Option<bool> {
-    let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else { return None };
-    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
-    Some(std::fs::read_dir(dir).ok()?.flatten().any(|e| e.file_name() == name))
+    let name = p.file_name()?;
+    Some(read_spelling_dir(p)?.flatten().any(|e| e.file_name() == name))
+}
+
+/// Whether each of `names` is spelled exactly that way in `p`'s folder, with one pass and space for only those names.
+/// If the listing fails, it cannot establish that any name is absent.
+pub(crate) fn listed_names(p: &Path, mut names: HashSet<std::ffi::OsString>) -> Option<HashMap<std::ffi::OsString, bool>> {
+    let mut listed = HashMap::new();
+    for entry in read_spelling_dir(p)? {
+        if let Some(name) = names.take(&entry.ok()?.file_name()) {
+            listed.insert(name, true);
+            if names.is_empty() {
+                break;
+            }
+        }
+    }
+    listed.extend(names.into_iter().map(|name| (name, false)));
+    Some(listed)
 }
 
 /// Respell `a` as `b` with [`MoveFs::respell_unchecked`], then check that the folder lists `b`: some hosts (Linux on
@@ -760,9 +835,37 @@ pub(super) fn move_one(fs: &dyn MoveFs, a: &Path, b: &Path) -> std::io::Result<(
     if is_respelling(fs, a, b) { fs.respell(a, b) } else { fs.rename_no_replace(a, b) }
 }
 
+#[cfg(test)]
+mod move_across_volumes_tests {
+    use super::{RealFs, move_across_volumes_with};
+
+    /// The original is still there while the copy's name is flushed, so a disk that fails at that moment leaves the
+    /// photo where it was, and only there.
+    #[test]
+    fn a_failed_flush_of_the_new_name_keeps_the_original() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("lc-move-failed-flush-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir)?;
+        let (a, b) = (dir.join("a.raw"), dir.join("b.raw"));
+        std::fs::write(&a, b"photo")?;
+        let mut at_the_flush = None;
+        let moved = move_across_volumes_with(&RealFs, &a, &b, |name| {
+            at_the_flush = Some((a.exists(), name == b && b.exists()));
+            Err(std::io::Error::other("the disk failed"))
+        });
+        let (original, copy_stays) = (std::fs::read(&a), b.exists());
+        std::fs::remove_dir_all(&dir)?;
+        assert_eq!(at_the_flush, Some((true, true)), "the original and the copy are both there at the flush");
+        assert_eq!(moved.map_err(|e| e.to_string()), Err("the disk failed".to_string()));
+        assert_eq!(original?, b"photo");
+        assert!(!copy_stays, "the copy is dropped, so the photo isn't in two places");
+        Ok(())
+    }
+}
+
 #[cfg(all(test, unix))]
 mod open_regular_tests {
-    use super::{MoveFs, RealFs, open_regular, respell_through_temp, same_contents};
+    use super::{MoveFs, RealFs, move_across_volumes, open_regular, respell_through_temp, same_contents};
     use std::path::{Path, PathBuf};
 
     #[test]
@@ -832,6 +935,26 @@ mod open_regular_tests {
         let mode = |p: &std::path::Path| std::fs::metadata(p).map(|m| m.permissions().mode() & 0o777);
         let (from, to) = (mode(&a)?, mode(&b)?);
         assert_eq!(to, from, "the copy is no more open than the original");
+        Ok(())
+    }
+
+    /// The original goes only once the copy and its name are flushed, both in the way a share takes.
+    #[test]
+    fn a_move_to_another_disk_flushes_the_copy_and_its_folder() -> std::io::Result<()> {
+        use lightcraft_catalog::safe_file::syncs_on_this_thread;
+        let dir = std::env::temp_dir().join(format!("lc-move-flush-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir)?;
+        let (a, b, c) = (dir.join("a.raw"), dir.join("b.raw"), dir.join("c.raw"));
+        std::fs::write(&a, b"photo")?;
+        let start = syncs_on_this_thread();
+        RealFs.copy_no_replace(&a, &b)?;
+        let copied = syncs_on_this_thread();
+        move_across_volumes(&RealFs, &a, &c)?;
+        let moved = syncs_on_this_thread();
+        assert!(!a.exists() && c.exists());
+        std::fs::remove_dir_all(&dir)?;
+        assert!(moved - copied > copied - start, "the folder is flushed too");
         Ok(())
     }
 

@@ -150,6 +150,7 @@ impl Asked {
 /// ([`Asked::is_out_of_date`]). The question never waits for the faces to be put in order: the last finished order is shown
 /// until the next one comes in.
 pub fn faces(app: &mut LightcraftApp, now: f64) -> Arc<Unnamed> {
+    app.check_face_matching();
     let mut asked = Asked::now(&mut *app, now);
     if let Some((then, list)) = &app.caches.unnamed
         && !then.is_out_of_date(list, &asked)

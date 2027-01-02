@@ -321,11 +321,11 @@ const GPU_STARTING: &str = "starting…";
 
 /// What the GPU row says once the device has been tried: the adapter, or why there is none. Never creates the device.
 fn gpu_text() -> String {
-    let gpu = (lightcraft_engine::gpu::ready() && lightcraft_engine::gpu::available()).then(lightcraft_engine::gpu::adapter_name).flatten();
-    gpu.unwrap_or_else(|| match lightcraft_engine::gpu::unavailable_reason() {
+    let adapter = (lightcraft_engine::gpu::ready() && lightcraft_engine::gpu::in_use()).then(lightcraft_engine::gpu::adapter_name).flatten();
+    match lightcraft_engine::gpu::unavailable_reason() {
         Some(why) => crate::i18n::tr_format!("none (CPU rendering): {why}", why = why),
-        None => "none (CPU rendering)".into(),
-    })
+        None => adapter.unwrap_or_else(|| "none (CPU rendering)".into()),
+    }
 }
 
 /// Whether `rows` (taken when System Info or Report a Bug opened) still say that the GPU is starting.
@@ -337,7 +337,8 @@ fn says_starting(rows: &[(String, String)]) -> bool {
 /// `rows` as they are now: a GPU row that said the device was starting shows how it ended once it has (the dialogs
 /// and the report read their rows through this). Nothing else is read again, and nothing here waits for the device.
 pub fn rows_now(rows: &[(String, String)]) -> std::borrow::Cow<'_, [(String, String)]> {
-    if !lightcraft_engine::gpu::ready() || !says_starting(rows) {
+    // (a device turned away because another one's creation is stuck is not starting: its reason is shown)
+    if (!lightcraft_engine::gpu::ready() && lightcraft_engine::gpu::creation_refused().is_none()) || !says_starting(rows) {
         return std::borrow::Cow::Borrowed(rows);
     }
     let now = gpu_text();
@@ -356,7 +357,7 @@ pub fn watch_gpu(ctx: &egui::Context, rows: &[(String, String)]) {
 /// The System Info rows (Help ▸ System Info…), also the system part of a bug report.
 pub fn system_rows(app: &mut LightcraftApp) -> Vec<(String, String)> {
     let info = app.session.execute("library.info", &json!({})).unwrap_or_default();
-    let gpu = if lightcraft_engine::gpu::enabled() && !lightcraft_engine::gpu::ready() {
+    let gpu = if lightcraft_engine::gpu::enabled() && !lightcraft_engine::gpu::ready() && lightcraft_engine::gpu::creation_refused().is_none() {
         // an empty window starts no device: start it, as the Performance page does
         lightcraft_engine::gpu::warm_up();
         crate::i18n::tr(GPU_STARTING).to_string()

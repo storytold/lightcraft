@@ -1,5 +1,5 @@
 use super::geometry::focus_box;
-use super::{Color32, LightcraftApp, PhotoId, Pos2, Rect, Stroke, Tokens, json, pos2, register, register_geometry, vec2};
+use super::{Color32, LightcraftApp, PhotoId, Pos2, Rect, Stroke, Tokens, pos2, register, register_geometry, vec2};
 use craft::theme::TypeRole;
 
 /// Draw the camera's focus box over a photo drawn in `img` (View ▸ Loupe Overlay ▸ Focus Point): green corner
@@ -178,16 +178,16 @@ pub(super) const FILTER_PILL_INSET: f32 = 3.0;
 
 pub(super) const FILTER_PILL_HEIGHT: f32 = 20.0;
 
-/// Whether [`filter_pill`] has something to show (a filter is active).
+/// Whether [`filter_pill`] has something to show (a filter is active, or photos are hidden).
 pub(super) fn filter_pill_shown(app: &LightcraftApp) -> bool {
-    !lightcraft_engine::filter_chips(&app.session.filter, &app.session.catalog).is_empty()
+    !app.session.view_chips().is_empty()
 }
 
-/// A small pill at the loupe's top left naming the active filters: the filmstrip and Next / Previous
-/// follow them, so a filter must never be invisible here. A click clears them all. It sits in the
+/// A small pill at the loupe's top left naming the active filters and how many photos are hidden: the filmstrip and
+/// Next / Previous follow them, so a filter must never be invisible here. A click clears them all. It sits in the
 /// canvas margin, so the photo does not move.
 pub(super) fn filter_pill(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect) {
-    let chips = lightcraft_engine::filter_chips(&app.session.filter, &app.session.catalog);
+    let chips = app.session.view_chips();
     if chips.is_empty() {
         return;
     }
@@ -195,16 +195,21 @@ pub(super) fn filter_pill(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Re
     let t = Tokens::get(ui.ctx());
     let label =
         chips.iter().map(|c| crate::panels::chips::display_label(c, &app.session.filter, &app.session.catalog)).collect::<Vec<_>>().join("  ·  ");
-    let g = p.layout_no_wrap(crate::i18n::tr_format!("Filtered: {label}", label = label), Tokens::role(ui, TypeRole::Label), t.photo_text);
+    let only_hidden = chips.iter().all(|c| c.hidden().is_some());
+    let some_hidden = chips.iter().any(|c| c.hidden().is_some());
+    let (label, tip) = if only_hidden {
+        (label, crate::i18n::tr("Show Hidden Photos"))
+    } else {
+        let tip = if some_hidden { "Click to clear these filters and show the hidden photos" } else { "Click to clear these filters" };
+        (crate::i18n::tr_format!("Filtered: {label}", label = label), crate::i18n::tr(tip))
+    };
+    // named as it reads (the tooltip, its description, says what a click does)
+    let name = label.clone();
+    let g = p.layout_no_wrap(label, Tokens::role(ui, TypeRole::Label), t.photo_text);
     let inset = FILTER_PILL_INSET;
     let w = (g.size().x + 40.0).min((canvas.width() - 2.0 * inset).max(60.0));
     let r = Rect::from_min_size(canvas.min + vec2(inset, inset), vec2(w, FILTER_PILL_HEIGHT));
-    let resp = super::host::target(
-        ui,
-        "loupe-filter-pill",
-        r,
-        super::host::Target::new(crate::i18n::tr("Filters")).tooltip(crate::i18n::tr("Click to clear these filters")),
-    );
+    let resp = super::host::target(ui, "loupe-filter-pill", r, super::host::Target::new(name).tooltip(tip));
     if super::host::live(ui) {
         crate::widgets::register_response("loupe:filters", r, &resp);
     }
@@ -216,7 +221,7 @@ pub(super) fn filter_pill(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Re
     p.line_segment([c - vec2(m, m), c + vec2(m, m)], cross);
     p.line_segment([c - vec2(m, -m), c + vec2(m, -m)], cross);
     if resp.clicked() {
-        let _ = app.run("library.clearFilter", json!({}));
+        crate::panels::chips::clear_all(app, &chips);
     }
 }
 
@@ -263,6 +268,8 @@ pub(super) fn preview_only_pill(ui: &mut egui::Ui, canvas: Rect, reason: &str) {
 fn info_line(field: crate::state::LoupeInfoField, photo: &lightcraft_catalog::Photo) -> Option<String> {
     use crate::state::LoupeInfoField as F;
     let m = &photo.meta;
+    // (as the Info panel names it, without the maker's company words or the maker said twice)
+    let camera = || m.camera_name().unwrap_or_default();
     let text = match field {
         F::None => return None,
         F::FileName => photo.file_name.clone(),
@@ -284,9 +291,9 @@ fn info_line(field: crate::state::LoupeInfoField, photo: &lightcraft_catalog::Ph
             }
             if exp.is_empty() { "No exposure information".into() } else { exp.join("  ") }
         }
-        F::Camera => m.camera.clone(),
+        F::Camera => camera(),
         F::Lens => m.lens.clone(),
-        F::CameraAndLens => [m.camera.as_str(), m.lens.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" · "),
+        F::CameraAndLens => [camera(), m.lens.clone()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · "),
     };
     (!text.is_empty()).then_some(text)
 }
@@ -534,6 +541,23 @@ mod info_overlay_tests {
         app.ui.settings.loupe_info.info1 = [F::None; 3];
         app.ui.info_overlay = InfoOverlay::Basic;
         assert_eq!(painted_lines(&app, &photo), Vec::<String>::new(), "nothing chosen, nothing shown");
+    }
+
+    /// A file whose make and model both name the maker ("NIKON CORPORATION", "NIKON Z 8") shows the camera as the Info
+    /// panel names it.
+    #[test]
+    fn the_info_overlay_names_the_camera_as_the_info_panel_does() {
+        use crate::state::LoupeInfoField as F;
+        let (mut app, mut photo) = demo_app();
+        photo.meta.make = "NIKON CORPORATION".into();
+        photo.meta.camera = "NIKON CORPORATION NIKON Z 8".into();
+        photo.meta.lens = "NIKKOR Z 24-120mm f/4 S".into();
+        app.ui.settings.loupe_info.info1 = [F::Camera, F::CameraAndLens, F::None];
+        assert_eq!(painted_lines(&app, &photo), vec!["Nikon Z 8", "Nikon Z 8 · NIKKOR Z 24-120mm f/4 S"]);
+        // a photo that names no camera shows its lens alone
+        photo.meta.make.clear();
+        photo.meta.camera.clear();
+        assert_eq!(painted_lines(&app, &photo), vec!["NIKKOR Z 24-120mm f/4 S"]);
     }
 
     fn demo_app() -> (LightcraftApp, lightcraft_catalog::Photo) {

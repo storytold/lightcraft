@@ -238,6 +238,29 @@ fn export_pdf_prints_the_current_settings() {
     fails(&mut s, "print.exportPdf", json!({"path": path, "ids": ids}));
 }
 
+/// Print… and the contact sheet lay a selection out as the grid shows it, whatever order it was clicked in; photos a
+/// call names stay in its order.
+#[test]
+fn a_selection_prints_in_the_grids_order() {
+    use lightcraft_catalog::PhotoId;
+    let mut s = Session::with_demo();
+    let dir = Scratch::new("order");
+    let grid: Vec<u64> = s.visible_cloned().iter().take(3).map(|p| p.0).collect();
+    let clicked = vec![grid[2], grid[0], grid[1]];
+    run(&mut s, "print.set", json!({"layout": {"style": "contactSheet", "grid": {"columns": 1, "rows": 3}}, "job": {"ppi": 72.0}}));
+    s.selection = crate::Selection { ids: clicked.iter().map(|id| PhotoId(*id)).collect(), active: Some(PhotoId(clicked[0])) };
+    for command in ["print.exportPdf", "export.contactSheet"] {
+        let path = dir.0.join("sheet.pdf").to_string_lossy().to_string();
+        let mut pdf = |p: Value| {
+            run(&mut s, command, p);
+            std::fs::read(&path).unwrap()
+        };
+        let named = pdf(json!({"path": path, "ids": grid}));
+        assert!(named != pdf(json!({"path": path, "ids": clicked})), "{command}: named photos stay in the order given");
+        assert!(named == pdf(json!({"path": path})), "{command}: the selection comes in the grid's order");
+    }
+}
+
 /// The Japanese photo and postcard papers reach the PDF page at their metric sizes: はがき is
 /// 100 × 148 mm (283.46 × 419.53 pt) and L is 89 × 127 mm (252.28 × 359.99 pt). 254 ppi is exactly
 /// ten pixels per millimetre, so the page pixels are whole millimetres and the MediaBox is exact.

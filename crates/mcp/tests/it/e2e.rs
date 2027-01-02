@@ -132,6 +132,10 @@ fn import_render_export_real_file() {
             call(2, "set_develop", json!({"values": {"light.exposure": 0.5}})),
             call(3, "render_photo", json!({"format": "jpeg", "size": 64})),
             call(4, "export", json!({"path": out.to_string_lossy(), "longEdge": 48})),
+            call(5, "set_develop", json!({"values": {"light.exposure": 1.0}})),
+            call(6, "set_develop", json!({"values": {"light.exposure": 1.5}})),
+            call(7, "command_run", json!({"id": "history.compress"})),
+            call(8, "command_run", json!({"id": "history.list"})),
         ],
     );
     for r in &replies {
@@ -139,6 +143,8 @@ fn import_render_export_real_file() {
     }
     assert_eq!(replies[0]["result"]["structuredContent"]["imported"].as_array().unwrap().len(), 1);
     assert_eq!(replies[2]["result"]["content"][0]["mimeType"], "image/jpeg");
+    assert_eq!(replies[6]["result"]["structuredContent"]["removed"], 1);
+    assert_eq!(replies[7]["result"]["structuredContent"]["history"], json!(["Import", "Exposure", "Exposure"]));
     let jpg = std::fs::read(&out).unwrap();
     assert_eq!(&jpg[..2], &[0xff, 0xd8]);
     let d = lightcraft_codecs::decode(&jpg, Default::default()).unwrap();
@@ -383,6 +389,28 @@ fn export_progress_and_cancel() {
     assert_query_photos(photos);
     let ids: Vec<_> = photos.iter().map(|p| p["id"].clone()).collect();
     run_complete_export(&mut send, &rx, &hold, &ids, &dir);
+    let mut update = call(6, "export", json!({"ids":ids,"dir":dir.join("complete"),"longEdge":1200,"format":"png","conflict":"update"}));
+    update["params"]["_meta"] = json!({"progressToken":"update","io.modelcontextprotocol/protocolVersion":"2026-07-28"});
+    writeln!(send, "{update}").unwrap();
+    let mut finished = false;
+    loop {
+        let value = next_msg(&rx);
+        if value["method"] == "notifications/progress" {
+            assert_eq!(value["params"]["progressToken"], "update");
+            if value["params"]["progress"] == ids.len() {
+                assert_eq!(value["params"]["message"], format!("Processed {} photo(s)", ids.len()));
+                finished = true;
+            }
+        } else {
+            assert_eq!(value["id"], 6, "{value}");
+            assert_eq!(value["result"]["isError"], false, "{value}");
+            let counts = &value["result"]["structuredContent"]["counts"];
+            assert_eq!(counts["written"], 0, "{value}");
+            assert_eq!(counts["upToDate"], ids.len(), "{value}");
+            break;
+        }
+    }
+    assert!(finished);
     let out = dir.join("cancelled");
     std::fs::create_dir_all(&out).unwrap();
     let decoy = out.join("photo999.png");

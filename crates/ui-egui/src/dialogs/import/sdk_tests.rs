@@ -379,3 +379,53 @@ fn sdk_import_rename_focus_and_caret_survive_measurement_without_disabling_calle
     assert!(r.h.app.import.is_none());
     r.unchanged_files();
 }
+
+fn rect(h: &Headless, id: &str) -> Option<egui::Rect> {
+    h.app.widgets.iter().find(|(key, _)| key == id).map(|(_, rect)| *rect)
+}
+
+/// Issue #7337: the filter menus narrow the grid, the review says how many checked files they hide, and Uncheck Hidden
+/// leaves only the shown ones for the import. Without a label or a locked file there is no menu for either.
+#[test]
+fn the_filter_hides_files_and_says_which_checked_ones_it_hides() {
+    let mut r = Review::new([1300.0, 900.0]);
+    r.h.view.ctx.enable_accesskit();
+    assert!(rect(&r.h, "combo:importFilterLocked").is_none() && rect(&r.h, "combo:importFilterLabel").is_none());
+    {
+        let Some(Dialog::Import { opts }) = &mut r.h.app.ui.dialog else { panic!("review closed") };
+        let files = std::sync::Arc::make_mut(&mut opts.candidates);
+        files[1].locked = true;
+        files[1].label = Some(lightcraft_catalog::ColorLabel::Green);
+    }
+    r.h.settle(T);
+    assert!(rect(&r.h, "combo:importFilterType").is_none(), "all the files are of one type");
+    let first = rect(&r.h, "import:0").unwrap();
+    click(&mut r.h, "combo:importFilterLocked");
+    click(&mut r.h, "button:importFilterLocked-locked");
+    r.h.settle(T);
+    assert_eq!(draft(&r.h).shown(), [1]);
+    assert!(rect(&r.h, "import:0").is_none(), "a hidden file has no cell");
+    assert_eq!(rect(&r.h, "import:1").unwrap().left(), first.left(), "the shown one takes the first place");
+    assert!(rect(&r.h, "label:importHiddenSelected").is_some());
+    let tree = r.h.view.accesskit.as_ref().expect("AccessKit is on");
+    let polite: Vec<&str> =
+        tree.nodes.iter().filter(|(_, node)| node.live() == Some(egui::accesskit::Live::Polite)).filter_map(|(_, node)| node.value()).collect();
+    assert!(polite.iter().any(|text| text.contains("still imported")), "what the filter hides is announced: {polite:?}");
+    click(&mut r.h, "combo:importFilterLabel");
+    click(&mut r.h, "button:importFilterLabel-none");
+    r.h.settle(T);
+    assert_eq!(draft(&r.h).shown(), [0usize; 0], "both filters apply");
+    click(&mut r.h, "combo:importFilterLabel");
+    click(&mut r.h, "button:importFilterLabel-green");
+    click(&mut r.h, "button:importUncheckHidden");
+    r.h.settle(T);
+    assert_eq!(draft(&r.h).checked, [false, true, false, false]);
+    assert!(rect(&r.h, "label:importHiddenSelected").is_none());
+    click(&mut r.h, "combo:importFilterLocked");
+    click(&mut r.h, "button:importFilterLocked-");
+    click(&mut r.h, "combo:importFilterLabel");
+    click(&mut r.h, "button:importFilterLabel-");
+    r.h.settle(T);
+    assert!(draft(&r.h).filter.is_empty() && rect(&r.h, "import:0").is_some());
+    r.unchanged_files();
+}

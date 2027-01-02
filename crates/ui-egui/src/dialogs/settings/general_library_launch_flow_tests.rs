@@ -85,7 +85,7 @@ struct Fixture {
     document: Value,
     settings: Value,
     requests: Arc<Mutex<Vec<crate::pick::PickRequest>>>,
-    answers: Arc<Mutex<Vec<Sender<Vec<String>>>>>,
+    answers: Arc<Mutex<Vec<Sender<crate::pick::Answer>>>>,
     synchronous: Arc<AtomicUsize>,
     rects: Vec<(String, Rect)>,
     labels: Vec<String>,
@@ -313,7 +313,7 @@ impl Fixture {
             assert!(std::path::Path::new(path).starts_with(&self.scratch.0), "never answer with a foreign path");
         }
         assert_eq!(self.answers.lock().unwrap().len(), 1);
-        self.answers.lock().unwrap().remove(0).send(paths).unwrap();
+        self.answers.lock().unwrap().remove(0).send(Ok(paths)).unwrap();
         self.idle();
         assert!(self.app.pending_picks.is_empty());
     }
@@ -346,6 +346,7 @@ fn unavailable(native: bool) {
     f.app.services.picker = None;
     f.idle();
     assert!(!f.rects.iter().any(|(id, _)| id == LAST || id == ASK));
+    assert!(f.labels.iter().any(|label| label == crate::i18n::tr("not available here")));
     f.click(OPEN);
     f.click(NEW);
     assert_eq!(f.request_count(), 0);
@@ -439,11 +440,14 @@ fn new_focused_enter_refusal(native: bool) {
 fn waiting_refusal(native: bool) {
     let mut f = Fixture::new(native);
     f.app.waiting_import.files = vec![f.scratch.0.join("waiting.jpg").to_string_lossy().into_owned()];
-    assert!(super::super::can_switch_library(&f.app).is_err());
+    let reason = super::super::can_switch_library(&f.app).unwrap_err();
+    f.idle();
+    assert!(f.labels.iter().any(|label| label == crate::i18n::tr(&reason)));
     for id in [OPEN, NEW] {
+        assert!(f.observations.iter().any(|o| o["alias"] == id && o["enabled"] == false));
         f.click(id);
     }
-    assert_eq!(f.activations, vec![OPEN, NEW]);
+    assert!(f.activations.is_empty());
     assert_eq!(f.request_count(), 0);
     assert!(f.app.ui.dialog.is_none());
 }

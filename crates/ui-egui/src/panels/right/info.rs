@@ -91,9 +91,7 @@ pub(super) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         recipe_card(app, ui, &p, &body);
         ui.add_space(space.gap.item);
         if let Some(why) = &p.preview_only {
-            if crate::widgets::preview_only_notice(ui, "info", why) {
-                crate::panels::edit::reload_preview_only(app, ui.ctx(), id);
-            }
+            crate::panels::edit::preview_only_panel_notice(app, ui, "info", id, why);
             ui.add_space(space.gap.stack);
         }
         if let Some(name) = &p.copy_name {
@@ -402,11 +400,21 @@ fn camera_card(ui: &mut egui::Ui, p: &lightcraft_catalog::Photo, body: &egui::Fo
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = gap.row;
         ui.spacing_mut().interact_size.y = ui.ctx().fonts_mut(|f| f.row_height(body));
+        // for a photo in Recently Deleted; first, to be seen without scrolling before emptying
+        let deleted =
+            p.deleted.then(|| p.deleted_at.as_deref().map_or_else(|| crate::i18n::tr("Not recorded").to_string(), crate::i18n::display_time));
+        // (a photo relinked to a file that can't be read has no known size, nor has one imported while its file was away:
+        // its format then has a row of its own)
+        let format = p.format.to_uppercase();
+        let size = (p.file_size > 0).then(|| format!("{} · {format}", human_size(p.file_size)));
+        let format = (size.is_none() && !format.is_empty()).then_some(format);
         let rows = [
+            ("Date Deleted", deleted),
             ("Camera", m.camera_name()),
             ("Lens", (!m.lens.is_empty()).then(|| m.lens.clone())),
             ("Dimensions", Some(format!("{} × {}", p.width, p.height))),
-            ("File size", Some(format!("{} · {}", human_size(p.file_size), p.format.to_uppercase()))),
+            ("File size", size),
+            ("Format", format),
             ("Focal length", m.focal_mm.map(|f| format!("{f:.1} mm").replace(".0 mm", " mm"))),
             ("Shutter speed", (!m.shutter.is_empty()).then(|| crate::i18n::tr_format!("{} sec", m.shutter))),
             ("Aperture", m.aperture.map(|f| format!("f / {f:.1}").replace(".0", ""))),
@@ -441,8 +449,10 @@ pub(crate) fn focus_text(f: Option<&lightcraft_meta::FocusPoint>) -> Option<Stri
     Some(if words.is_empty() { crate::i18n::tr("Focus point").to_string() } else { words.join(" · ") })
 }
 
-fn human_size(bytes: u64) -> String {
+pub(crate) fn human_size(bytes: u64) -> String {
     match bytes {
+        // (from where the MB figure would round to 1024.0)
+        b if b >= (1 << 30) - (1 << 20) / 20 => format!("{:.1} GB", b as f64 / (1u64 << 30) as f64),
         b if b >= 1 << 20 => format!("{:.1} MB", b as f64 / (1u64 << 20) as f64),
         b if b >= 1 << 10 => format!("{} KB", b >> 10),
         b => format!("{b} B"),

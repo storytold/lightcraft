@@ -50,6 +50,10 @@ pub struct ImportOptions {
     /// A file that is in Recently Deleted: restore (default), skip, or import afresh.
     pub on_deleted: OnDeleted,
     pub mode: ImportMode,
+    /// Copy: the files are temporary downloads the caller removes after the commit. No catalog record may point at
+    /// one, so a deleted photo whose own file is gone is restored onto a copy in the destination, and each copy is
+    /// matched against the library again when it is committed.
+    pub temporary_sources: bool,
     /// Applied to every imported photo (one History entry).
     pub preset: Option<lightcraft_develop::Preset>,
     /// Added to every imported photo.
@@ -73,6 +77,9 @@ pub struct ImportOptions {
     pub metadata_preset: Option<String>,
     /// Copy: raws are copied as DNG (Copy as DNG).
     pub convert_dng: bool,
+    /// Add: describe supported raws from their headers ([`crate::media::MediaCache::header_probe`]).
+    /// A file probed this way has no content hash until a later import reads it on demand.
+    pub headers_only: bool,
     /// Copy or Move: a backup folder. Each file the import copies or moves into the destination is
     /// copied here too, with the same folders and name as in the destination (a mirror of it, not a
     /// folder of its own), and verified as the main copy is. A file the import adds where it is
@@ -171,7 +178,7 @@ impl Organize {
 }
 
 /// A file found by [`scan`], for the import review.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ImportCandidate {
     pub path: String,
@@ -213,6 +220,29 @@ pub struct ImportCandidate {
     /// A raw variant that can't be decoded yet (why): it imports as preview only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preview_only: Option<String>,
+    /// The colour label the review goes by: the photo's for a file the library has (a `duplicate` of one of its
+    /// photos, a deleted one included), the record's for a browsed file, else what the file's XMP says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<lightcraft_catalog::ColorLabel>,
+    /// The file is locked (read-only), as a camera's protect button marks it. Not so for a file the library has (a
+    /// `duplicate` of one of its photos, a deleted one included); looked at for any other, a browsed one and one whose
+    /// restore is refused among them.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub locked: bool,
+    /// On a file of a deleted photo: its own label and lock, which the review goes by instead when such files are
+    /// imported as new ([`ImportCandidate::marks`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub as_new: Option<FileMarks>,
+}
+
+/// A file's colour label and lock, as an import review shows and filters them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FileMarks {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<lightcraft_catalog::ColorLabel>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub locked: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -289,6 +319,9 @@ pub struct ImportReport {
     /// photo's original at the source ([`ImportReport::kept`]).
     #[serde(rename = "backupFailed", skip_serializing_if = "Vec::is_empty")]
     pub backup_failed: Vec<Kept>,
+    /// [`ImportOptions::convert_dng`]: raws copied as they are, not as a DNG, and why.
+    #[serde(rename = "notConverted", skip_serializing_if = "Vec::is_empty")]
+    pub not_converted: Vec<Kept>,
     /// Files found after expanding folders.
     pub scanned: usize,
     /// Photos whose metadata/develop settings were read from an XMP sidecar (or embedded XMP).

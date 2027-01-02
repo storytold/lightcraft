@@ -106,6 +106,11 @@ Overrides (read once at launch):
 - `LIGHTCRAFT_GPU_ALLOW_SOFTWARE=1`: accept a software adapter (llvmpipe / lavapipe, WARP), which is
   otherwise refused because the CPU pipeline is faster. For running the GPU tests on a machine
   without a GPU (below); the app never sets it.
+- `LIGHTCRAFT_GPU_INIT_TIMEOUT=<seconds>` (whole seconds, 1–3600; default 120): how long creating a
+  compute device (rendering, AI Denoise, faces, SAM 3 for AI masks) may take, including kernels
+  compiled during initialization. AI Denoise creates its device inside the card setup's own 30 s
+  limit, so a value above 30 gives it no extra time; only a shorter one makes it give up sooner. See
+  *Device creation time limit* below.
 
 **DX12 shader compiler (issue #471).** Every instance (window and compute) compiles DX12 shaders with
 FXC (`d3dcompiler_47.dll`, part of Windows; `lightcraft_gpu::backend::backend_options`). wgpu's
@@ -139,6 +144,41 @@ it; an empty window starts none. It is never created while GPU rendering is off:
 Settings ▸ Performance ▸ *Use the GPU for rendering* unchecked (applied before the window opens),
 `LIGHTCRAFT_GPU=0` or `LIGHTCRAFT_GPU_BACKEND=off`, no GPU driver is loaded for rendering at all.
 
+**Device creation time limit (issue #3068).** Creating the wgpu instance, adapter and device calls
+into the driver, which on Linux may first talk to the display server; with one that accepts the
+connection and never answers (a crash-looping WSLg compositor, a stale `WAYLAND_DISPLAY` socket) those
+calls never returned, and every render waiting for the device, and every test that creates one, hung
+for good. wgpu's native calls are synchronous, so each compute device (rendering, denoise, faces, SAM 3) is
+now created on a thread of its own (`lc-gpu-device`, `crates/gpu/src/init.rs`), and the caller waits
+at most `LIGHTCRAFT_GPU_INIT_TIMEOUT` seconds (default 120: normally well under a second, a few
+seconds on a first run that compiles every kernel with FXC, and a slow driver compiler can take much
+longer). The desktop app waits off the UI thread. The limit also covers kernels compiled during
+initialization for rendering, faces and SAM 3, including the rendering kernels built on the window's
+device during `adopt_window_device`. AI Denoise is different: it creates its device and compiles its
+model's kernels inside the card setup's separate 30 s limit (`set_up_card`,
+`crates/engine/src/denoise/gpu.rs`), because the setup's first step is `nn::runner`, which creates the
+device. The setup gives up after 30 s whatever `LIGHTCRAFT_GPU_INIT_TIMEOUT` says, so a longer value does
+not extend denoise, and only a shorter one makes it give up sooner.
+The desktop window creates its own device outside the compute time limit (#410). DX12 adapter
+selection has its own 30 s deadline and marker scope (see *The window's renderer and its fallback* below).
+
+Past the limit that device is unavailable for the process. That includes the kernel build on the
+window's device in `adopt_window_device`: a time-out there is kept as the outcome and no device of its
+own is tried, while any other failure of the adoption still falls back to a device of its own. The reason
+`GPU device creation did not finish in 120 s (LIGHTCRAFT_GPU_INIT_TIMEOUT): …` appears in Settings ▸
+Performance, Help ▸ System Info, `perf.gpuReason` and the log. The no-GPU notice does not show it: that
+notice is only for a machine where no graphics adapter was found. The worker keeps its share of
+the GPU work in flight and the crash sentinel while it is still inside the driver. Requests to create
+another kind of device fail immediately with the same reason until all admitted creation workers
+have left the driver. That refusal is temporary and is not remembered: the device it turned away
+is created on a later request, once the workers have left (the warm-up thread stops when its try
+is refused, and the next render creates the device). While the render device is turned away like
+this, the status displays (Settings ▸ Performance, Help ▸ System Info, `app.gpu`, `perf.gpuReason`) show
+the stuck creation's reason (`gpu::creation_refused`, `gpu::unavailable_reason`) instead of "starting…";
+`gpu::ready` stays `false`. Only the device whose own creation
+passed the limit stays unavailable for the process. If a worker returns after its caller times
+out, it releases its marker scope and leaks any late device to avoid calling back into the driver.
+
 **Quitting.** The devices are never dropped, and renders run on worker threads: a render still inside
 the driver while the process exits crashes there (a SIGSEGV in the NVIDIA Vulkan driver on Linux,
 issue #620), which no panic hook catches. So every entry into a device counts as work in flight
@@ -147,10 +187,14 @@ after settings and library are saved): `gpu::begin_shutdown()` — from then on 
 `None`, no device is created, denoise tiles fail over and a render job gives up instead of rendering
 on the CPU — then the render pool stops (queued jobs dropped, running ones waited for) and
 `gpu::wait_idle` waits for GPU work on other threads (export, denoise, the device warm-up). One
-deadline of 2 s covers it all; past it the app quits anyway — except for a device warm-up still
-loading the driver, which can't be given up on: `shutdown` waits for it (`gpu::wait_warm_up`) up to
-30 s more, since a process that ends meanwhile hangs in or crashes inside the Vulkan loader. A job
-pool that is dropped (headless hosts, tests) waits for its running jobs the same way (`JobPool::shutdown`, `crates/preview/src/pool.rs`),
+deadline of 2 s covers those steps. The app also waits up to 30 s for the warm-up thread
+(`gpu::wait_warm_up`) because exiting while it loads the driver can hang or crash in the Vulkan
+loader. The creation deadline stays the same during shutdown. If creation returns during the
+quit wait, its worker releases its marker scope. A warm-up that times out can finish while its
+creation worker is still in the driver. If marked work is still active when the process exits,
+the marker stays for the next launch.
+
+A job pool that is dropped (headless hosts, tests) waits for its running jobs the same way (`JobPool::shutdown`, `crates/preview/src/pool.rs`),
 and a dropped `LightcraftApp` waits, bounded, for a device warm-up still loading the driver
 (`gpu::wait_warm_up`; the warm-up counts from the moment `gpu::warm_up` is called) unless `shutdown`
 already ran. Without that, a test process ending a few milliseconds after its first frame crashed or
@@ -166,13 +210,14 @@ GPU renders (#5951): from the start of each render until the first one in the pr
 afterwards only for a render that has run longer than 5 s (a watcher thread writes it then, and
 removes it when that render ends; renders that finish sooner touch no file). A kernel the driver refuses without crashing is caught by wgpu error scopes: the log says why
 (`gpu: rendering on the CPU: …`) and renders stay on the CPU. `LIGHTCRAFT_GPU=0` (or Settings ▸
-uncheck *Use the GPU for rendering*) forces the CPU path from the start. If the marker is still there at the next launch, the process died inside
-the driver: LightCraft starts with GPU rendering off (the preference is saved unchecked), removes the
-marker and says so in a notice. Checking *Use the GPU for rendering* again tries the GPU once more
-(and re-arms the sentinel). The marker is per settings folder, so starting a second LightCraft while the
-first is in a marked render can read that marker, report a crash and turn the GPU off. Not with `LIGHTCRAFT_NO_PREFS` (tests, scripts), and not in a `--memory` session,
-which writes nothing: it neither arms the sentinel nor removes a marker it finds (it still starts with GPU
-rendering off when one is there, and the next ordinary launch reports and clears it). Killing the app during
+uncheck *Use the GPU for rendering*) forces the CPU path from the start. If a process crashes or
+quits while marked driver work is still active, the marker can remain. At the next launch LightCraft
+starts with GPU rendering off (the preference is saved unchecked), removes the marker and shows a
+notice. Checking *Use the GPU for rendering* again retries the GPU and re-arms the sentinel. The
+marker is shared by processes using the same settings folder, so a second LightCraft can see a
+marker from the first one's active work, report a crash and turn the GPU off. Tests and scripts can
+bypass the sentinel with `LIGHTCRAFT_NO_PREFS`. A `--memory` session leaves the file alone and starts
+with GPU rendering off if a marker exists. The next ordinary launch reports and clears it. Killing the app during
 the ~0.3 s of device creation, or two instances starting at the same moment, can trip it falsely —
 harmless: rendering is then on the CPU until the box is checked again. The sentinel covers the compute
 device and every kernel build; a crash while the window's renderer starts is avoided by the backend defaults above
@@ -196,7 +241,7 @@ pipeline inside wgpu error scopes, so a driver that cannot compile egui's shader
 incorrect. (0x80070057)" in `egui_pipeline`) is logged and skipped instead of killing the app; no pop-up
 unless that renderer was forced (#1624). The renderer
 that worked is remembered in the settings folder (`window-renderer`); a start that dies before the window is up
-leaves the renderer's name in `window-init.marker` (emptied once the window is up), and the next start
+leaves the renderer choice in `window-init.marker` (emptied once the window is up, written again while its first frame is painted), and the next start
 (relaunched automatically, at most 4 times) tries that renderer last. Where the file system supports locks, the
 starting copy holds an
 operating-system lock on the marker until its window is up, so a second copy started on the same settings folder
@@ -237,6 +282,51 @@ photos render on the CPU, and the restarted window says why. A second loss withi
 restart, or launch files still waiting for the library chooser, end in the "LightCraft stopped"
 dialog instead, and the next start renders on the CPU; a `--memory` session also stops, but records
 nothing. Turn the GPU back on in Settings ▸ Performance after a driver update.
+
+**The window stays blank after "Out of Memory" in the log (Windows DX12, a card with little free memory; issue #6901).**
+wgpu counts an out-of-memory error while it records a frame (`GraphicsCommandList::close failed`) as a
+lost device. egui-wgpu does not panic then: it logs "Dropped frame with error: Validation" for every frame.
+LightCraft now watches the window's own device (`window_gpu::WindowWatch`; the app owns the device's lost
+callback and passes the loss on to egui-wgpu and the photo renderer) and closes the window when it is lost.
+After installing the callback, the watch checks egui-wgpu's flag and polls once if the flag is clear.
+The poll can detect an already lost, idle device. LightCraft tries to save text being typed, then saves
+the library by the close's own rule (`notices::save_for_close`: the log, then a snapshot, retried) and
+the settings as on any quit. If a text edit is refused, automatic recovery stops and the stop message
+names the edit and says why it could not be saved. A text edit applied in memory is retried with the
+library save. A loss before the first frame was presented counts as a failed start. A renderer retry
+tries that renderer last. The watch records the painter handoff state before logging. Until the first
+frame's last pass is built and handed to the painter, a loss on any thread is a failed start. After that,
+one heard on another thread is a loss while running, including while the painter draws the first frame.
+A renderer panic that reports loss before the callback uses the UI thread's presentation state.
+On Linux, a failed start with the default wgpu backend set selects Glow for the retry when no
+renderer is forced. Lost later, it is the GPU loss above.
+One rule decides what follows, on every platform (`window_gpu::after_loss`). A quit still in effect ends
+quietly if there are no unsaved changes to report (`quit_intent::QuitIntent`: Quit in either menu,
+`app.quit` on the control channel, Finder, the Dock or a close button; read or not, waiting for an answer in the quit prompt or for
+Trash work, or closing; Cancel takes it back). The closing window runs nothing more, but what it would
+have read is still heard. The closing passes read the Quit key as bound, including keys routed by the
+framework, the menu bar's queue, Finder, and the close button in the pass that finds the loss. Before
+potentially blocking saves or file work, the host switches the control channel and the agent link to
+closing replies. They acknowledge and record `app.quit` and reject other requests without running them.
+This also covers queued requests when a device-loss panic unwinds before the next window pass.
+Unless the person forced the quit, exit stops Move Files to Trash after the file in hand and waits up to
+60 seconds for Trash moves, Undo or Redo. It applies only Trash task results during that wait. A move
+still running at the deadline is detached for the worker to roll back when it can. Unfinished Trash work
+stops automatic recovery and is named in the stop message. If a renderer panic skips the exit hook,
+unwinding settles active Trash moves and Trash Undo or Redo before the library save and passes the
+result to the recovery decision.
+Changes left unwritten after Trash settlement and the library's final save (`notices::unsaved_after_close`)
+block automatic recovery. The stop message names them. A panic during the initial loss save or the
+final save counts as unsaved.
+A loss within two minutes of a GPU-loss restart blocks automatic recovery and shows the stop message.
+The interval ends when the callback or panic hook hears the loss, before logging or cleanup. Launch files,
+held for the library chooser or imported straight away, keep the restart from starting until their import
+has finished, and so do Finder opens once handed to the app. Finder opens not
+handed to the app yet (waiting in Finder's queue, taken by the window, being checked, waiting behind a
+notice, or set aside by a quit that can still be cancelled) are kept in one record the window and `main` share (`finder::FinderRecord`), so every way out gives
+them to the retry once, also after a renderer panic took the window with it. On Windows, the
+renderer chosen after such a failed start is remembered even when the memory was short
+only for a moment: `LIGHTCRAFT_GPU_BACKEND=dx12` (or `vulkan`, `gl`) picks one by hand.
 
 **The whole Mac freezes or restarts while photos render (macOS, older AMD cards; issues #5813, #5951).**
 On Radeon cards driven by `AMDRadeonX4000` (a MacBook Pro with a Radeon Pro 4xx/5xx or R9 M-series,
@@ -287,8 +377,15 @@ walks the drive.
   soft proof keeps the whole-photo lanes, so its CPU renders still run side by side.
   If the GPU stops in the middle of a staged batch, the remaining photos no longer wait for the
   render slot: they render on the CPU side by side, still within the memory gate and the encoders.
+  A batch that starts while the GPU is still finishing a render that timed out (#1948) takes this
+  path too: each photo asks again when it develops, so one that finds the GPU still busy renders on
+  the CPU, and the GPU never has more than one render of the batch at a time once it is back.
 - Visualize HDR (it draws the float render over the 8-bit one) and soft proofs to an output device's
   profile (a printer or paper profile) render on the CPU.
+- Renders whose masks (those the render applies, so not those past the photo's mask limit) carry more than 128 Point
+  Color samples of their own between them run on the CPU (`try_render` finds out from the render's plan, before any device
+  work, and returns `NotTried`; `lightcraft_gpu::draws` answers the same for a photo, so a slider drag drafts at the CPU's
+  smaller size).
 - Anything the GPU path cannot do returns `None` and the CPU renders instead: no adapter (CI
   machines, software-only adapters), `LIGHTCRAFT_GPU=0` or `LIGHTCRAFT_GPU_BACKEND=off` (whole
   process; see [Backends](#backends-environment-variables-and-troubleshooting-issue-136)), the `app.gpu {enabled}`
@@ -305,7 +402,8 @@ walks the drive.
 - Shared parameters, so the two implementations cannot drift apart: `pipeline::plan` (effective
   settings, frame, output size, stage-cache keys), `Frame::sample_plan`, `local::{wb_matrix_for,
   nr_params, plane_sigmas, guided_fast_step, airlight_of}`, `finish::{FinishParams, mask_terms}`,
-  `masks::brush_dabs`; exact tables (tone LUT, sRGB LUT, curve LUTs, resample taps) and the OkLab
+  `masks::brush_dabs`; exact tables (tone LUT, sRGB LUT, curve LUTs, the masks' local Curves from
+  `finish::local_curve_luts`, resample taps) and the OkLab
   matrices are uploaded / generated into the WGSL prelude from the CPU values. On Apple ProRAW
   from process V17 the tone map's Lightroom stages (`proraw::ToneStages`: base operator, Whites,
   Blacks, profile curve, Contrast) are more tone tables in `aux`, and Highlights / Shadows
@@ -336,9 +434,10 @@ walks the drive.
 - Soft proofing against an output space (`RenderRequest::proof`, with its destination and display gamut
   warnings) runs in `finish`; a proof against an output-device profile (its 3D table) renders on the CPU.
 - Per-stage hybrid: the camera's local tone mapping (ProRAW gain tables, a per-photo option) runs the
-  scene-linear stage on the CPU and uploads; heuristic mask shapes (Sky, Subject, Background, …) and brushes of more
-  than 4096 dabs are evaluated on the CPU and uploaded; sources over the buffer limit are resampled
-  on the CPU.
+  scene-linear stage on the CPU and uploads; heuristic mask shapes (Sky, Subject, Background, …) are evaluated on the
+  CPU and uploaded, as are Auto Mask brushes of more than 4096 dabs and other brushes past 262,144 dabs, or past
+  4096 dabs and 2^35 pixel tests (they go to the device in dispatches of at most 4096 dabs, a longer stroke in
+  parts); sources over the buffer limit are resampled on the CPU.
 - Stage cache: `GpuStages` mirrors `StageCache` (same keys: source identity + `geo`, `lin_key`,
   per-plane radii) and lives in it as an extension, so the UI needs no change. The uploaded source is
   kept per view. A tone / colour / exposure drag re-runs one dispatch of `finish` plus the readback.
@@ -349,6 +448,10 @@ walks the drive.
   Changing a mask’s exposure reuses its alpha. Changing Amount recomputes it. A new zoom
   window changes geometry and needs its own planes. Both caches count retained alpha planes
   in their memory budgets.
+  While a mask is being edited, the GPU cache also keeps what each brush without Auto Mask has
+  painted (all its strokes, and all but the last), so a growing stroke is the only one
+  rasterized again. Each output size keeps at most two such planes a brush component and
+  256 MB in all, counted in the stage bytes.
 - From V30, Dehaze reads the same whole-frame haze map as the CPU. The finish shader samples its
   guided-filter coefficients at the pixel's position in the full frame, including in zoom windows and export bands.
 - One command encoder per render. The only mid-render readback is the airlight samples for earlier
@@ -384,7 +487,9 @@ cannot vouch for:
   (thread-local in wgpu): errors fail that render instead of disappearing into the uncaptured
   handler. The device-lost callback and the uncaptured handler (other threads) stop GPU use.
 - **Readback.** The wait has a timeout (60 s); a failed wait, map error or missing map callback
-  fails the render (before, a lost device left the readback waiting forever).
+  fails the render (before, a lost device left the readback waiting forever). After a timeout,
+  renders stay on the CPU until the device has finished the late work (#1948): the queue is ordered,
+  so they would only wait behind it.
 - **Limits.** The device is created with the adapter's limits; every buffer is checked against
   `min(max_storage_buffer_binding_size, max_buffer_size)` when it is created. If RGB f32 or the packed mask
   and chroma planes exceed that limit (24 MP RGB needs 275 MiB on a 128 MiB adapter), ordinary
@@ -416,7 +521,8 @@ cannot vouch for:
 | buffer over the device limit | CPU | GPU |
 | out of device memory | CPU (buffer pool emptied) | GPU |
 | entirely black 8-bit or HDR preview | CPU | GPU |
-| validation / internal error, device lost, readback failure or timeout, incomplete image, panic | CPU | CPU (whole process) |
+| not done within 60 s | CPU | CPU until the GPU has caught up, then GPU |
+| validation / internal error, device lost, readback failure, incomplete image, panic | CPU | CPU (whole process) |
 
 **Diagnosing.** `ui.inspect` → `perf.gpu` (adapter in use), `perf.gpuReason` (why renders don't use
 the GPU, e.g. `"disabled by LIGHTCRAFT_GPU=0"`, `"software adapter (llvmpipe (LLVM 21.1.8, 256 bits))
@@ -476,7 +582,7 @@ machine without a hardware GPU (a VM, a container) every GPU test skips.
 ```sh
 log="$(mktemp -d)/gpu-skips.jsonl"   # a new private directory; an absolute path, as tests run in crates/gpu
 LIGHTCRAFT_GPU_ALLOW_SOFTWARE=1 LIGHTCRAFT_SKIP_LOG="$log" cargo test -p lightcraft-gpu --tests
-grep '"need":"gpu"' "$log" | grep -v -e 'lost on purpose' -e 'memory never ran out'   # no output: only the two below skipped
+grep '"need":"gpu"' "$log" | grep -v -e 'not a Metal device' -e 'memory never ran out'   # no output: only the two below skipped
 ```
 
 - **Linux:** Mesa's lavapipe (Vulkan; `mesa-vulkan-drivers` on Debian and Ubuntu). Its storage
@@ -488,9 +594,8 @@ grep '"need":"gpu"' "$log" | grep -v -e 'lost on purpose' -e 'memory never ran o
 
 A machine with a hardware GPU picks it over the software adapter, variable or not. Each test that
 skips prints `skipped (gpu): …` and appends a line to the `LIGHTCRAFT_SKIP_LOG` file; with a software
-adapter the only ones left should be the device-loss test (`no GPU device, or one that can't be lost on
-purpose here`) and the device-memory test (`no GPU device, or its memory never ran out`: on lavapipe its
-allocations never fail, seen 2026-10-31). Measured 2026-10-11 on lavapipe and WARP, and again 2026-10-30 on lavapipe (Mesa's
+adapter the only ones left should be the device-loss test (`not a Metal device`: the real loss needs Metal) and the device-memory test
+(`its memory never ran out`: on lavapipe its allocations never fail, seen 2026-10-31). Measured 2026-10-11 on lavapipe and WARP, and again 2026-10-30 on lavapipe (Mesa's
 llvmpipe on LLVM 20, 143 compared renders), every compared render stayed within **max 1 LSB, mean ≤
 0.0003 LSB**, as on the M4 Pro. The equivalence binary takes about 20 s on lavapipe and several
 minutes on WARP.
@@ -551,12 +656,14 @@ opens its own; a refused kernel still means no GPU. The `gpu:` info log line giv
 and build time.
 
 ## Drawing renders straight from the GPU
-The desktop app creates the window's wgpu device with the adapter's limits and hands it to the GPU
-renderer (the app offers it at window creation with `lightcraft_gpu::offer_window_device`; the
-`gpu::warm_up` thread takes it up with `lightcraft_gpu::adopt_window_device` when photos, launch files,
-a render or an explicit GPU request first need the GPU: the kernels build there; the crash sentinel
-covers it), so rendering and drawing share one device. A slider
-drag's drafts of the views (Detail, Before, the zoomed window, hover, Compare, the second window)
+The desktop app creates the window's wgpu device with the adapter's limits and offers it to the GPU
+renderer with `lightcraft_gpu::offer_window_device`. When photos, launch files, a render or an explicit
+GPU request first need the GPU, the `gpu::warm_up` thread takes the offer and calls
+`lightcraft_gpu::adopt_window_device`. Rendering and drawing share the device after the kernels
+build under the crash sentinel and the device creation time limit. The lost callback records loss
+against the offered device. Adoption checks that record before making the device available for
+renders. A separate photo device remains usable if the offer is declined. A slider drag's drafts of the
+views (Detail, Before, the zoomed window, hover, Compare, the second window)
 are then marked `RenderJob::on_screen`: the render ends in an `Rgba8Unorm` texture
 (`lightcraft_gpu::render_display` → `Output::Display`) that egui-wgpu draws as a native texture
 (`ScreenTextures` in `ui-egui`, implemented by the app) - no image readback, no conversion to egui's
@@ -639,7 +746,11 @@ A view's stages keep an uploaded source only up to 96 MB (a Preview-level source
   GPU buffer pool (reuse by best fit within 25 %; freed after 3 s idle). "RAM" honours container
   and cgroup limits: on Linux it is the smaller of `MemTotal` and the process's cgroup memory limit
   (`memory.max`, walking the process's cgroup and up to 64 ancestor levels towards the mount point;
-  v1 `memory.limit_in_bytes`), as is merge's 75 %.
+  v1 `memory.limit_in_bytes`); on Windows the smaller of the physical RAM and the memory limit of
+  the job object the process runs in (per process or per job, when set; in a nested job, only the
+  innermost job's limit can be read). So is merge's 75 %, and export's "too big for memory" check;
+  those two go by what the build can address, so a 32-bit build counts at most 4 GiB (with 4 GiB
+  or more, export refuses nothing on memory).
 - On desktop, after 60 s without rendering, the renderer clears per-view CPU and GPU stage
   caches and frees any buffers they return to the pool. The displayed textures stay on screen.
   The next edit rebuilds the stages. Pending work or a zoom window (including Before and
