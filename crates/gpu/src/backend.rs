@@ -785,14 +785,14 @@ pub fn read_init_marker(path: &std::path::Path) -> Option<String> {
 /// (glow) as the last resort when no wgpu backend can build the window's pipeline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowRenderer {
-    /// egui-wgpu on exactly one backend.
+    /// egui-wgpu with one or more backend choices.
     Wgpu(Backends),
     /// eframe's glow (OpenGL) renderer.
     Glow,
 }
 
 impl WindowRenderer {
-    /// The name used in `LIGHTCRAFT_GPU_BACKEND`, the remembered-renderer file and the logs.
+    /// The renderer's display name, used in logs and the single-renderer preference.
     pub fn name(self) -> &'static str {
         match self {
             WindowRenderer::Glow => "glow",

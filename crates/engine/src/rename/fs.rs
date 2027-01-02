@@ -736,11 +736,40 @@ pub(super) fn two_entries(listing: std::io::Result<std::fs::ReadDir>, a: &Path, 
     false
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread opened a folder to check exact spellings.
+    pub(crate) static LISTINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn read_spelling_dir(p: &Path) -> Option<std::fs::ReadDir> {
+    #[cfg(test)]
+    LISTINGS.set(LISTINGS.get() + 1);
+    let dir = p.parent()?;
+    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    std::fs::read_dir(dir).ok()
+}
+
 /// Whether `p`'s folder lists an entry spelled exactly like it; `None` when the folder can't be read.
 fn read_listed(p: &Path) -> Option<bool> {
-    let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else { return None };
-    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
-    Some(std::fs::read_dir(dir).ok()?.flatten().any(|e| e.file_name() == name))
+    let name = p.file_name()?;
+    Some(read_spelling_dir(p)?.flatten().any(|e| e.file_name() == name))
+}
+
+/// Whether each of `names` is spelled exactly that way in `p`'s folder, with one pass and space for only those names.
+/// If the listing fails, it cannot establish that any name is absent.
+pub(crate) fn listed_names(p: &Path, mut names: HashSet<std::ffi::OsString>) -> Option<HashMap<std::ffi::OsString, bool>> {
+    let mut listed = HashMap::new();
+    for entry in read_spelling_dir(p)? {
+        if let Some(name) = names.take(&entry.ok()?.file_name()) {
+            listed.insert(name, true);
+            if names.is_empty() {
+                break;
+            }
+        }
+    }
+    listed.extend(names.into_iter().map(|name| (name, false)));
+    Some(listed)
 }
 
 /// Respell `a` as `b` with [`MoveFs::respell_unchecked`], then check that the folder lists `b`: some hosts (Linux on

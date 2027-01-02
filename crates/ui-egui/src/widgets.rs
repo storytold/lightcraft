@@ -404,6 +404,52 @@ pub fn preview_only_explanation(reason: &str) -> String {
     }
 }
 
+/// A panel's notice about its photo: an amber info icon beside `title`, `text` under it, then what `more` adds.
+fn notice_card(ui: &mut Ui, title: &str, text: &str, more: impl FnOnce(&mut Ui)) -> Response {
+    let t = Tokens::get(ui.ctx());
+    let title_font = Tokens::role(ui, TypeRole::BodyStrong);
+    let note_font = Tokens::role(ui, TypeRole::Caption);
+    let space = craft::ui::runtime::env::Env::of(ui).tokens.space;
+    egui::Frame::NONE
+        .fill(t.canvas)
+        .stroke(Stroke::new(1.0, t.caution.gamma_multiply(0.45)))
+        .corner_radius(6.0)
+        .inner_margin(egui::Margin::same(space.pad.regular as i8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (_, ir) = ui.allocate_space(vec2(16.0, 16.0));
+                paint(ui.painter(), ir, Icon::Info, t.caution);
+                ui.label(egui::RichText::new(title).font(title_font).color(t.text));
+            });
+            ui.add_space(space.gap.tight);
+            ui.label(egui::RichText::new(text).font(note_font).color(t.text_label));
+            more(ui);
+        })
+        .response
+}
+
+/// The Crop panel's notice for a photo whose stored size has another shape than its file
+/// ([`lightcraft_engine::Session::stored_shape_is_wrong`]), as `notice:wrongSize`: returns whether its Reload from Disk
+/// (`button:reloadWrongSize`) was clicked.
+pub(crate) fn wrong_size_notice(ui: &mut Ui) -> bool {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    let title = crate::i18n::tr("Wrong photo size");
+    let text = crate::i18n::tr(
+        "The size stored for this photo doesn't match its file, so crops come out in the wrong shape. Reload it from disk, then reset the crop.",
+    );
+    let mut reload = false;
+    let r = notice_card(ui, title, text, |ui| {
+        ui.add_space(gap.stack);
+        reload = text_button_outlined(ui, "reloadWrongSize", "Reload from Disk", false).clicked();
+    });
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, format!("{title}: {text}")));
+    // it appears once the photo is decoded, away from the focus
+    announce_live(&r);
+    register(ui, "notice:wrongSize", r.rect);
+    reload
+}
+
 /// A panel notice for a raw shown from its embedded preview (Edit, Info): an amber info icon,
 /// "Preview only", the explanation and a Reload from Disk button (`button:reloadPreviewOnly:{key}`:
 /// for a file a newer version can decode that was offline when its library opened). Registered as
@@ -412,36 +458,20 @@ pub fn preview_only_explanation(reason: &str) -> String {
 pub fn preview_only_notice(ui: &mut Ui, key: &str, reason: &str, sample: bool) -> PreviewOnlyClicks {
     let mut clicks = PreviewOnlyClicks::default();
     let t = Tokens::get(ui.ctx());
-    let title_font = Tokens::role(ui, TypeRole::BodyStrong);
     let note_font = Tokens::role(ui, TypeRole::Caption);
-    let space = craft::ui::runtime::env::Env::of(ui).tokens.space;
-    let (gap, pad) = (space.gap, space.pad);
-    let r = egui::Frame::NONE
-        .fill(t.canvas)
-        .stroke(Stroke::new(1.0, t.caution.gamma_multiply(0.45)))
-        .corner_radius(6.0)
-        .inner_margin(egui::Margin::same(pad.regular as i8))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                let (_, ir) = ui.allocate_space(vec2(16.0, 16.0));
-                paint(ui.painter(), ir, Icon::Info, t.caution);
-                ui.label(egui::RichText::new(crate::i18n::tr("Preview only")).font(title_font).color(t.text));
-            });
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    let r = notice_card(ui, crate::i18n::tr("Preview only"), &preview_only_explanation(reason), |ui| {
+        if sample {
             ui.add_space(gap.tight);
-            ui.label(egui::RichText::new(preview_only_explanation(reason)).font(note_font.clone()).color(t.text_label));
-            if sample {
-                ui.add_space(gap.tight);
-                let guidance = crate::i18n::tr(lightcraft_engine::files::RAW_SAMPLE_GUIDANCE);
-                ui.label(egui::RichText::new(guidance).font(note_font.clone()).color(t.text_label));
-                let link = ui.link(egui::RichText::new(crate::i18n::tr("Submit a sample at raw.pixls.us")).font(note_font));
-                register(ui, format!("link:rawSample:{key}"), link.rect);
-                clicks.sample = link.clicked();
-            }
-            ui.add_space(gap.stack);
-            clicks.reload = text_button_outlined(ui, &format!("reloadPreviewOnly:{key}"), "Reload from Disk", false).clicked();
-        })
-        .response;
+            let guidance = crate::i18n::tr(lightcraft_engine::files::RAW_SAMPLE_GUIDANCE);
+            ui.label(egui::RichText::new(guidance).font(note_font.clone()).color(t.text_label));
+            let link = ui.link(egui::RichText::new(crate::i18n::tr("Submit a sample at raw.pixls.us")).font(note_font));
+            register(ui, format!("link:rawSample:{key}"), link.rect);
+            clicks.sample = link.clicked();
+        }
+        ui.add_space(gap.stack);
+        clicks.reload = text_button_outlined(ui, &format!("reloadPreviewOnly:{key}"), "Reload from Disk", false).clicked();
+    });
     let r = r.on_hover_text(crate::i18n::tr_format!("Decoder: {reason}", reason = reason));
     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, crate::i18n::tr("Preview only: editing the camera's embedded JPEG")));
     register(ui, format!("notice:previewOnly:{key}"), r.rect);
@@ -551,6 +581,37 @@ pub(crate) const EDITED_DOT_RADIUS: f32 = 3.0;
 /// (issue #5674) that is also the header's accessible description ("Changed") and the automation widget
 /// `sectionEdited:<id>`.
 pub fn section_header(ui: &mut Ui, id: &str, title: &str, open: bool, enabled: Option<bool>, edited: bool) -> (HitAreaOutput, Option<bool>) {
+    section_header_with_eye_label(ui, id, title, open, enabled, edited, None)
+}
+
+/// A section whose eye is always visible and reachable from the keyboard.
+pub(crate) fn section_header_with_eye(ui: &mut Ui, id: &str, title: &str, open: bool, enabled: bool) -> (HitAreaOutput, Option<bool>) {
+    let label = crate::i18n::tr_format!("{title} — Show / hide", title = crate::i18n::tr(title));
+    section_header_impl(ui, id, title, open, Some(enabled), false, Some((label, 3.0)))
+}
+
+/// Like [`section_header`], with an eye that stays visible and reachable by Tab when given a label.
+pub(crate) fn section_header_with_eye_label(
+    ui: &mut Ui,
+    id: &str,
+    title: &str,
+    open: bool,
+    enabled: Option<bool>,
+    edited: bool,
+    eye_label: Option<String>,
+) -> (HitAreaOutput, Option<bool>) {
+    section_header_impl(ui, id, title, open, enabled, edited, eye_label.map(|label| (label, 0.0)))
+}
+
+fn section_header_impl(
+    ui: &mut Ui,
+    id: &str,
+    title: &str,
+    open: bool,
+    enabled: Option<bool>,
+    edited: bool,
+    labelled_eye: Option<(String, f32)>,
+) -> (HitAreaOutput, Option<bool>) {
     let title = crate::i18n::tr(title);
     let t = Tokens::get(ui.ctx());
     let font = Tokens::role(ui, TypeRole::Title);
@@ -581,17 +642,15 @@ pub fn section_header(ui: &mut Ui, id: &str, title: &str, open: bool, enabled: O
         }
     }
     let mut toggled = None;
-    // shown while the pointer is anywhere on the header: `resp.hovered()` turns false as soon as the
-    // pointer is over the eye itself (the eye is on top), which hid the eye before it could be
-    // clicked (issue #316)
+    // Hover-only eyes respond to the entire header: `resp.hovered()` turns false as soon as the
+    // pointer is over the eye itself, which hid the eye before it could be clicked (issue #316).
     if let Some(on) = enabled
-        && (ui.rect_contains_pointer(r) || !on)
+        && (labelled_eye.is_some() || ui.rect_contains_pointer(r) || !on)
     {
         let eye = Rect::from_center_size(pos2(r.right() - 34.0, r.center().y), vec2(18.0, 18.0));
-        let er = HitArea::new(crate::i18n::tr("Show / hide").to_string(), ui.scope_id().with(("eye", id)))
-            .widget(format!("sectionEye:{id}"))
-            .selected(on)
-            .show_at(ui, eye);
+        let (label, padding) = labelled_eye.unwrap_or_else(|| (crate::i18n::tr("Show / hide").to_owned(), 0.0));
+        let er =
+            HitArea::new(label, ui.scope_id().with(("eye", id))).widget(format!("sectionEye:{id}")).selected(on).show_at(ui, eye.expand(padding));
         paint(ui.painter(), eye, Icon::Eye, if on { t.icon } else { t.text_disabled });
         if !on {
             ui.painter().line_segment([eye.left_bottom(), eye.right_top()], Stroke::new(1.5, t.text_disabled));

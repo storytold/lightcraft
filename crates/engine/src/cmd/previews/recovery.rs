@@ -274,3 +274,40 @@ fn a_failed_batch_leaves_a_recovery_file_the_next_one_can_use() {
     reopened.smart_whites.0.recovery.as_ref().unwrap().remember(&[update(3)]).unwrap();
     assert!(pending.exists());
 }
+
+/// Asking whether the catalog can be saved leaves a reading that has just been finished where it waits, also when the
+/// answer is no: it is saved once it can be (review of #6905).
+#[test]
+fn a_reading_survives_the_question_whether_the_catalog_saves() {
+    use lightcraft_catalog::{PhotoId, fault};
+    use std::time::Duration;
+
+    let dir = crate::tests::TestDir::new("smart-white-check");
+    let (mut s, result) = build_one_with_pending(&dir, |_| {});
+    assert_eq!(result["built"], 1, "{result}");
+    fault::install(&dir, Arc::new(|_| Err(io::Error::other("the drive is gone (test)"))));
+    // (the log's thread finds that out from an edit before the reading)
+    let readings = std::mem::take(&mut *s.smart_whites.0.updates.lock().unwrap());
+    s.execute("photo.rate", &serde_json::json!({"ids": [1], "rating": 4})).unwrap();
+    let t0 = std::time::Instant::now();
+    while s.unsaved().is_none() {
+        assert!(t0.elapsed() < Duration::from_secs(20), "the edit can't be saved");
+        std::thread::sleep(Duration::from_millis(5));
+        s.refresh_unsaved();
+    }
+    *s.smart_whites.0.updates.lock().unwrap() = readings;
+    assert!(s.check_catalog_saves().is_err());
+    fault::remove(&dir);
+    s.flush_log().unwrap();
+    assert!(s.check_catalog_saves().unwrap().is_some());
+    s.persist().unwrap();
+    assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().as_shot_wb, Some((5100.0, 3.0)));
+    s.flush_log().unwrap();
+    // (the log alone says so: the recovery file has nothing left to add)
+    let _ = std::fs::remove_file(dir.join(NAME));
+    drop(s);
+    let mut reopened = Session::new();
+    reopened.open_library(&*dir, false).unwrap();
+    let photo = reopened.catalog.photo(PhotoId(1)).unwrap();
+    assert_eq!((photo.as_shot_wb, photo.rating), (Some((5100.0, 3.0)), 4));
+}

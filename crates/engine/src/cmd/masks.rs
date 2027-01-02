@@ -2,11 +2,11 @@
 
 use lightcraft_catalog::PhotoId;
 use lightcraft_develop::{
-    BrushStroke, LocalAdjustments, MAX_COLOR_RANGE_SAMPLES, MAX_POINT_COLORS, MAX_RED_EYES, Mask, MaskComponent, MaskOp, MaskShape, PointColor,
-    RedEye, Spot, SpotMode,
+    BrushStroke, DevelopSettings, LocalAdjustments, MAX_COLOR_RANGE_SAMPLES, MAX_POINT_COLORS, MAX_RED_EYES, MIXER_BANDS, Mask, MaskComponent,
+    MaskOp, MaskShape, PointColor, RedEye, Spot, SpotMode, controls,
 };
 use lightcraft_geom::Point;
-use lightcraft_pipeline::Covered;
+use lightcraft_pipeline::{ColorRangePicker, Covered};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, bad, bool_or, cmd, f64_or, f64_req, has_active, index_req, ok, point, str_param};
@@ -25,6 +25,7 @@ fn cap_color_range_samples(shape: &mut MaskShape) {
 
 fn shape_from(kind: &str, p: &Value, c: &str) -> Result<MaskShape> {
     Ok(match kind {
+        "wholePhoto" => MaskShape::WholePhoto,
         "brush" => MaskShape::Brush { strokes: vec![] },
         "linear" => {
             MaskShape::Linear { start: point(p, "start").unwrap_or(Point::new(0.5, 0.25)), end: point(p, "end").unwrap_or(Point::new(0.5, 0.6)) }
@@ -68,7 +69,9 @@ fn shape_from(kind: &str, p: &Value, c: &str) -> Result<MaskShape> {
         other => {
             return Err(bad(
                 c,
-                format!("unknown mask kind `{other}` (brush|linear|radial|sky|subject|background|luminanceRange|colorRange|object|prompt)"),
+                format!(
+                    "unknown mask kind `{other}` (brush|linear|radial|sky|subject|background|luminanceRange|colorRange|object|prompt|wholePhoto)"
+                ),
             ));
         }
     })
@@ -134,9 +137,10 @@ fn add_sam_subject(s: &mut Session, kind: &str, p: &Value, into: Option<(u32, Ma
         None => {
             let next = s.develop_of(id).map(|d| d.next_mask_id()).unwrap_or(1);
             let name = str_param(p, "name").map_or_else(|| format!("Mask {next}"), str::to_string);
-            let adjust = super::mask_effects::new_mask_adjust(s, kind);
+            let mut mask = Mask { id: next, name, components: vec![waiting], ..Default::default() };
+            super::mask_effects::apply_remembered_effect(s, kind, &mut mask);
             let out = masks_edit(s, c, "Add Mask", |masks, active| {
-                masks.push(Mask { id: next, name, components: vec![waiting], adjust, ..Default::default() });
+                masks.push(mask);
                 *active = Some(next);
                 Ok(())
             })?;
@@ -373,6 +377,41 @@ fn find(masks: &mut [Mask], id: u32, c: &str) -> Result<usize> {
     masks.iter().position(|m| m.id == id).ok_or_else(|| bad(c, format!("no mask {id}")))
 }
 
+fn set_color_section(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "mask.setColorSection";
+    let id = parse_mask_id(p.get("id").ok_or_else(|| bad(C, "missing `id`"))?, C)?;
+    let section = str_param(p, "section").ok_or_else(|| bad(C, "`section` must be a string"))?;
+    if section != "mixer" {
+        return Err(bad(C, format!("unknown color section {section:?} (valid: mixer)")));
+    }
+    let bands = p
+        .get("value")
+        .and_then(Value::as_object)
+        .filter(|v| v.len() == MIXER_BANDS.len())
+        .ok_or_else(|| bad(C, "`value` must contain exactly the eight mixer bands"))?;
+    // The global control table defines both the channel IDs and the slider limits.
+    let mut settings = DevelopSettings::default();
+    for band in MIXER_BANDS {
+        let channels = bands
+            .get(band)
+            .and_then(Value::as_object)
+            .filter(|v| v.len() == 3)
+            .ok_or_else(|| bad(C, format!("`value.{band}` must contain hue, sat and lum")))?;
+        for (channel, value) in channels {
+            let control = format!("mixer.{band}.{channel}");
+            let number = value.as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(C, format!("`{control}` must be a finite number")))?;
+            if !controls::set(&mut settings, &control, number) {
+                return Err(bad(C, format!("unknown mixer control `{control}`")));
+            }
+        }
+    }
+    masks_edit(s, C, "Mask Color Mixer", |masks, _| {
+        let i = find(masks, id, C)?;
+        masks[i].mixer = settings.mixer;
+        Ok(())
+    })
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
@@ -380,7 +419,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create New Mask",
             [],
             None,
-            "{kind: brush|linear|radial|sky|subject|background|luminanceRange|colorRange|object|prompt, ...shape params (start/end, center/rx/ry/angle/feather, lo/hi…; object: points/exclude [[x,y],…]; prompt: text; sky/object/prompt: seg? a stored segmentation, no model needed), name?, interaction?: number} — sky uses SAM 3 when installed or configured remotely, otherwise legacy sky detection and the result has legacySky: true; subject / background (the same selection, inverted) find the photo's subject with SAM 3 as lensBlur.findSubject does (→ {pending, subject: camera|photo}), otherwise the legacy estimate and legacySubject: true; object/prompt need the model; in the app a text selection returns {pending} and the mask appears when found. → {activeMask, appliedMasks: [id], maxMasks}, as every mask edit that replies with activeMask: a photo's renders apply the adjustments of only its first maxMasks visible masks with components (fewer the larger the photo); appliedMasks lists those, also one whose selection is not made yet; while maxMasks is null (the photo's size is unknown) it lists every visible mask with components and says nothing about the limit; the limit is the export's, so the preview of a built-in demo photo, drawn afresh at its size, can apply a mask that is not listed",
+            "{kind: brush|linear|radial|sky|subject|background|luminanceRange|colorRange|object|prompt|wholePhoto, ...shape params (start/end, center/rx/ry/angle/feather, lo/hi…; object: points/exclude [[x,y],…]; prompt: text; sky/object/prompt: seg? a stored segmentation, no model needed), name?, interaction?: number} — sky uses SAM 3 when installed or configured remotely, otherwise legacy sky detection and the result has legacySky: true; subject / background (the same selection, inverted) find the photo's subject with SAM 3 as lensBlur.findSubject does (→ {pending, subject: camera|photo}), otherwise the legacy estimate and legacySubject: true; object/prompt need the model; in the app a text selection returns {pending} and the mask appears when found. → {activeMask, appliedMasks: [id], maxMasks}, as every mask edit that replies with activeMask: a photo's renders apply the adjustments of only its first maxMasks visible masks with components (fewer the larger the photo); appliedMasks lists those, also one whose selection is not made yet; while maxMasks is null (the photo's size is unknown) it lists every visible mask with components and says nothing about the limit; the limit is the export's, so the preview of a built-in demo photo, drawn afresh at its size, can apply a mask that is not listed",
             has_active,
             |s, p| {
                 let kind = str_param(p, "kind").unwrap_or("radial").to_string();
@@ -402,15 +441,15 @@ pub fn specs() -> Vec<CommandSpec> {
                     MaskShape::Prompt { text, .. } if text == "sky" => "sky",
                     _ => &kind,
                 };
-                let adjust = super::mask_effects::new_mask_adjust(s, tool);
+                let mut mask = Mask {
+                    id: next,
+                    name: name.unwrap_or_else(|| format!("Mask {next}")),
+                    components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }],
+                    ..Default::default()
+                };
+                super::mask_effects::apply_remembered_effect(s, tool, &mut mask);
                 let out = masks_edit(s, "mask.add", "Add Mask", |masks, active| {
-                    masks.push(Mask {
-                        id: next,
-                        name: name.unwrap_or_else(|| format!("Mask {next}")),
-                        components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }],
-                        adjust,
-                        ..Default::default()
-                    });
+                    masks.push(mask);
                     *active = Some(next);
                     Ok(())
                 })?;
@@ -487,12 +526,13 @@ pub fn specs() -> Vec<CommandSpec> {
                 let mut connected = false;
                 let next = s.active().and_then(|id| s.develop_of(id)).map(|d| d.next_mask_id()).unwrap_or(1);
                 let want = optional_mask_id(p, "mask.brushStroke")?.or(s.active_mask);
-                let adjust = super::mask_effects::new_mask_adjust(s, "brush");
+                let mut mask = Mask { id: next, name: format!("Mask {next}"), ..Default::default() };
+                super::mask_effects::apply_remembered_effect(s, "brush", &mut mask);
                 let mut out = masks_edit(s, "mask.brushStroke", "Brush", |masks, active| {
                     let i = match want.and_then(|m| masks.iter().position(|x| x.id == m)) {
                         Some(i) => i,
                         None => {
-                            masks.push(Mask { id: next, name: format!("Mask {next}"), adjust, ..Default::default() });
+                            masks.push(mask);
                             *active = Some(next);
                             masks.len() - 1
                         }
@@ -602,24 +642,17 @@ pub fn specs() -> Vec<CommandSpec> {
                 let src = s.source_now(id, crate::media::SourceLevel::Thumb).map_err(|e| bad(c, e))?;
                 let info = s.source_info(id);
                 let req = lightcraft_pipeline::RenderRequest::fit(384, 384);
+                let picker = ColorRangePicker::new(&src, &info, &d, &req, Some(mid));
                 // (what an area left out: `specks` too small to keep, `capped` for want of room)
                 let (new, specks, capped) = match corner {
                     None => {
-                        let one = lightcraft_pipeline::color_range_sample(&src, &info, &d, &req, at)
-                            .ok_or_else(|| bad(c, "the point is outside the photo"))?;
+                        let one = picker.point(at).ok_or_else(|| bad(c, "the point is outside the photo"))?;
                         (vec![one], false, false)
                     }
                     Some(to) => {
-                        let area = lightcraft_pipeline::color_range_sample_area(
-                            &src,
-                            &info,
-                            &d,
-                            &req,
-                            [at, to],
-                            Covered { colors: near, refine: *refine },
-                            MAX_AREA_SAMPLES.min(room),
-                        )
-                        .ok_or_else(|| bad(c, "the area is outside the photo"))?;
+                        let area = picker
+                            .area([at, to], Covered { colors: near, refine: *refine }, MAX_AREA_SAMPLES.min(room))
+                            .ok_or_else(|| bad(c, "the area is outside the photo"))?;
                         (area.colors, area.specks, area.capped)
                     }
                 };
@@ -732,7 +765,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Refine AI Mask Detail",
             [],
             None,
-            "{id?: maskId, component?} — a zoomed-in SAM 3 pass over an Object/Describe selection (default: the mask's last one): the photo around it is analyzed again at a higher resolution, in the background; the mask updates when it's done → {started}",
+            "{id?: maskId, component?} — a zoomed-in SAM 3 pass over an Object/Describe selection (default: the mask's last one): the photo around it is analyzed again at a higher resolution, in the background; the mask updates when it's done. Returns {started: false} while new Object clicks for this component await application → {started}",
             has_active,
             |s, p| {
                 let c = "mask.refineDetail";
@@ -748,6 +781,9 @@ pub fn specs() -> Vec<CommandSpec> {
                         .rposition(|x| matches!(x.shape, MaskShape::Object { .. } | MaskShape::Prompt { .. }))
                         .ok_or_else(|| bad(c, "the mask has no Object or Describe selection"))?,
                 };
+                if s.segmenter.pending_clicks_at(id, mid, k).is_some() {
+                    return Ok(json!({"started": false}));
+                }
                 let started = segment(s, |s| s.segment_detail(id, mid, k))?;
                 Ok(json!({"started": started}))
             }
@@ -771,7 +807,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "AI Mask Model Status",
             [],
             None,
-            "{} — whether this build has AI masks, whether the SAM 3 model is installed (and where), loaded, busy, where it runs and how long the last photo took, and the download's progress → {available, installed, dir, loaded, busy, analyzing, runOn (auto | cpu: segment.settings), backend: {device (what runs the backbone: a GPU's name, Metal GPU or CPU; null until loaded), runtime (wgpu|candle), heads (CPU|Metal GPU, and which of the parts after the backbone the GPU accelerator runs, e.g. `CPU; the necks on the GPU`), fallback (why the backbone is not on the GPU), encodeMs (last backbone run), analyzeMs (last photo's analysis before the first click)}, sizeBytes, license, licenseUrl, mirrors, download: {running, done, total, file, error, finished}}",
+            "{} — whether this build has AI masks, whether the SAM 3 model is installed (and where), loaded, busy (including selections waiting for a develop interaction to end), where it runs and how long the last photo took, and the download's progress → {available, installed, dir, loaded, busy, analyzing, runOn (auto | cpu: segment.settings), backend: {device (what runs the backbone: a GPU's name, Metal GPU or CPU; null until loaded), runtime (wgpu|candle), heads (CPU|Metal GPU, and which of the parts after the backbone the GPU accelerator runs, e.g. `CPU; the necks on the GPU`), fallback (why the backbone is not on the GPU), encodeMs (last backbone run), analyzeMs (last photo's analysis before the first click)}, sizeBytes, license, licenseUrl, mirrors, download: {running, done, total, file, error, finished}}",
             super::always,
             |s, _| {
                 let g = &s.segmenter;
@@ -864,7 +900,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Show/Hide Mask Section",
             [],
             None,
-            "{id?, section: tone|curve|color|pointColor|effects|detail, enabled?: bool (default: toggle)} — the section's eye: off, its adjustments in this mask are kept but not applied",
+            "{id?, section: tone|curve|color|mixer|pointColor|grading|effects|detail, enabled?: bool (default: toggle)} — the section's eye: off, its adjustments in this mask are kept but not applied",
             has_active,
             |s, p| {
                 let section = str_param(p, "section").ok_or_else(|| bad("mask.sectionEnabled", "missing section"))?.to_string();
@@ -881,6 +917,43 @@ pub fn specs() -> Vec<CommandSpec> {
                     let i = find(masks, mid, "mask.sectionEnabled")?;
                     let on = wanted.unwrap_or_else(|| !masks[i].section_enabled(&section));
                     masks[i].set_section_enabled(&section, on);
+                    Ok(())
+                })
+            }
+        ),
+        cmd!(
+            "mask.setColorSection",
+            "Set Mask Color Section",
+            [],
+            None,
+            "{id: id (mask), section: string (mixer), value: {red, orange, yellow, green, aqua, blue, purple, magenta}, interaction?: number} — replaces the mask's complete Color Mixer block. Each band is an object with numeric hue, sat and lum values, clamped to −100..100.",
+            has_active,
+            set_color_section
+        ),
+        cmd!(
+            "mask.grading.set",
+            "Set Mask Color Grading",
+            [],
+            None,
+            "{id?, values: {control: number, ...}} — sets this mask's grading.* controls using the same IDs and ranges as develop.set",
+            has_active,
+            |s, p| {
+                use lightcraft_develop::{DevelopSettings, Section, controls};
+
+                const C: &str = "mask.grading.set";
+                let values = p.get("values").and_then(Value::as_object).ok_or_else(|| bad(C, "values must be an object"))?;
+                let mid = mask_id(p, s.active_mask, C)?;
+                masks_edit(s, C, "Mask Color Grading", |masks, _| {
+                    let i = find(masks, mid, C)?;
+                    let mut local = DevelopSettings { grading: masks[i].grading, ..Default::default() };
+                    for (key, value) in values {
+                        if !controls::find(key).is_some_and(|spec| spec.section == Section::Grading) {
+                            return Err(bad(C, format!("unknown grading control {key:?}")));
+                        }
+                        let value = value.as_f64().ok_or_else(|| bad(C, format!("{key} must be a number")))?;
+                        controls::set(&mut local, key, value);
+                    }
+                    masks[i].grading = local.grading;
                     Ok(())
                 })
             }
@@ -1002,7 +1075,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Mask Adjustments",
             [],
             None,
-            "{id?, values: {exposure, contrast, highlights, shadows, whites, blacks, temp, tint, texture, clarity, dehaze, hue, saturation, sharpness, noise, moire, defringe, lens_blur, lens_blur_off, lens_blur_outside, lens_blur_boost, lens_blur_transition, color_hue, color_sat, grain, amount}, interaction?: number}",
+            "{id?, values: {exposure, contrast, highlights, shadows, whites, blacks, temp, tint, texture, clarity, dehaze, hue, saturation, sharpness, noise, moire, defringe, lens_blur, lens_blur_off, lens_blur_outside, lens_blur_boost, lens_blur_transition, color_hue, color_sat, grain, amount}, resetMixer?: bool, interaction?: number}",
             has_active,
             |s, p| {
                 let vals = p.get("values").cloned().ok_or_else(|| bad("mask.adjust", "missing values"))?;
@@ -1013,6 +1086,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     lightcraft_develop::presets::deep_merge(&mut v, &vals);
                     let a: LocalAdjustments = serde_json::from_value(v).map_err(|e| bad("mask.adjust", e.to_string()))?;
                     masks[i].adjust = clamp_local(a);
+                    if bool_or(p, "resetMixer", false) {
+                        masks[i].mixer = Default::default();
+                    }
                     Ok(())
                 })
             }
@@ -1115,7 +1191,14 @@ pub fn specs() -> Vec<CommandSpec> {
                     "op" => "Change Component Mode",
                     a => return Err(bad(c, format!("unknown action {a:?} (invert|duplicate|delete|rename|op)"))),
                 };
-                masks_edit(s, c, label, |masks, active| {
+                // (an interaction follows the component that comes or goes by its place: see `Session::component_edit`)
+                s.component_edit = match action.as_str() {
+                    // (`k` is not checked yet: the edit below refuses one that names no component)
+                    "duplicate" => Some((mid, k.saturating_add(1))),
+                    "delete" => Some((mid, k)),
+                    _ => None,
+                };
+                let out = masks_edit(s, c, label, |masks, active| {
                     let i = find(masks, mid, c)?;
                     let comps = &mut masks[i].components;
                     let comp = comps.get_mut(k).ok_or_else(|| bad(c, "no such component"))?;
@@ -1140,7 +1223,9 @@ pub fn specs() -> Vec<CommandSpec> {
                         }
                     }
                     Ok(())
-                })
+                });
+                s.component_edit = None;
+                out
             }
         ),
         cmd!("mask.move", "Move Mask", [], None, "{id?, to?: index (0 = top), delta?: ±n} — reorder the masks list", has_active, |s, p| {

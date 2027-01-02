@@ -95,6 +95,7 @@ pub(super) fn probe_file(path: &str) -> Result<ProbeInfo, String> {
     let mut info = probe_bytes(path, &bytes)?;
     info.file_modified_stamp = meta.as_ref().and_then(modified_stamp);
     info.file_modified = info.file_modified_stamp.and_then(modified_iso);
+    info.locked = meta.as_ref().is_some_and(crate::import::is_locked);
     Ok(info)
 }
 
@@ -155,7 +156,8 @@ pub(super) fn probe_partial(path: &str) -> std::io::Result<Option<ProbeInfo>> {
     }
     let info = describe(path, &buf, Some(raw), None).ok();
     let stamp = modified_stamp(&meta);
-    Ok(info.map(|info| ProbeInfo { file_modified: stamp.and_then(modified_iso), file_modified_stamp: stamp, sparse_header: true, ..info }))
+    let locked = crate::import::is_locked(&meta);
+    Ok(info.map(|info| ProbeInfo { file_modified: stamp.and_then(modified_iso), file_modified_stamp: stamp, locked, sparse_header: true, ..info }))
 }
 
 /// What reading a file in part came to ([`read_planned`]).
@@ -232,7 +234,7 @@ fn fs_load<T>(path: &str, max_edge: usize, load: impl FnOnce(Vec<u8>) -> Result<
     r
 }
 
-fn modified_stamp(meta: &std::fs::Metadata) -> Option<std::time::Duration> {
+pub(crate) fn modified_stamp(meta: &std::fs::Metadata) -> Option<std::time::Duration> {
     meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()
 }
 

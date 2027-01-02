@@ -236,7 +236,7 @@ pub fn estimate_noise_with(mosaic: &[f32], width: usize, height: usize, probe: &
 
 /// Fit `variance = a · signal + b` through the `(mean, variance)` of blocks: at each brightness (about 300 blocks of
 /// each) the `quantile` of the variances, divided by `correction`, is the noise.
-fn fit_quiet_blocks(mut blocks: Vec<(f32, f32)>, quantile: f32, correction: f32) -> (f32, f32) {
+pub(crate) fn fit_quiet_blocks(mut blocks: Vec<(f32, f32)>, quantile: f32, correction: f32) -> (f32, f32) {
     if blocks.is_empty() {
         return (0.0, MIN_VARIANCE);
     }
