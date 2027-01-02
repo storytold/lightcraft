@@ -143,3 +143,29 @@ fn a_browse_whose_worker_cannot_start_leaves_the_view_as_it_was() {
     assert_eq!(h.app.session.visible_cloned().len(), 2);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The same while another Local folder is still being read: that scan goes on, and its photos arrive (#7789).
+#[test]
+fn a_browse_whose_worker_cannot_start_leaves_the_running_browse_reading() {
+    let mut h = demo();
+    h.settle(SETTLE);
+    let (reading, refused) = (folder("browse-reading", 2), folder("browse-reading-refused", 1));
+    let given = reading.to_string_lossy().into_owned();
+    crate::import::HELD_RESOLVES.lock().unwrap().push(given.clone());
+    crate::import::browse(&mut h.app, &given, None).unwrap();
+    let before = (h.app.session.source, h.app.session.browse.clone());
+    crate::tasks::refused::next(1);
+    let r = crate::import::browse(&mut h.app, &refused.to_string_lossy(), None);
+    assert!(r.as_ref().is_err_and(|e| e.contains("could not start")), "{r:?}");
+    h.step();
+    assert!(h.app.scan.is_some(), "the first folder is still being read");
+    assert_eq!((h.app.session.source, h.app.session.browse.clone()), before);
+    crate::import::HELD_RESOLVES.lock().unwrap().retain(|p| *p != given);
+    h.settle(SETTLE);
+    assert!(h.app.scan.is_none());
+    let shown: Vec<_> = h.app.session.visible_cloned().into_iter().map(|id| h.app.session.catalog.photo(id).unwrap().file_name.clone()).collect();
+    assert_eq!(shown.len(), 2, "its photos arrived: {shown:?}");
+    for dir in [reading, refused] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
