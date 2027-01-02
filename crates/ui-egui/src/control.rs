@@ -523,7 +523,8 @@ fn dialog_stays_open<T>(app: &LightcraftApp, d: &crate::state::Dialog, r: &Resul
                     | crate::state::Dialog::TextPrompt { .. }
                     | crate::state::Dialog::PasteSettings { .. }
             )
-            || keeps_photo_server_open(d)))
+            || keeps_photo_server_open(d)
+            || crate::dialogs::shared_label_name(app, d).is_some()))
         || (r.is_ok() && crate::panels::dialogs::keeps_open(app, d))
         || (r.is_err() && crate::lightroom_destination::keeps_open_on_error(app, d))
 }
@@ -709,6 +710,7 @@ fn confirm_dialog(app: &mut LightcraftApp, ctx: &egui::Context) -> Outcome {
             // in another library (it closes); a folder made says where
             match (&r, &d) {
                 (Err(e), crate::state::Dialog::TextPrompt { .. }) => app.toast_error(ctx, e.clone()),
+                (Err(e), _) if crate::dialogs::shared_label_name(app, &d).is_some() => app.toast_error(ctx, e.clone()),
                 (Err(e), _) if crate::dialogs::asked_in_another_library(app, &d) => app.toast_error(ctx, e.clone()),
                 (Ok(made), crate::state::Dialog::TextPrompt { .. }) => crate::dialogs::toast_created_folder(app, ctx, &d, made),
                 _ => {}
