@@ -13,13 +13,14 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Weak};
 
-use lightcraft_engine::catalog::Source;
+use lightcraft_engine::catalog::{PhotoId, Source};
 use lightcraft_engine::develop::{DevelopSettings, EmbeddedLens};
 use lightcraft_engine::media::{DecodedShape, DecodedSource, MediaCache, RenderJob, SourceLevel, SourceRef};
 use lightcraft_engine::pipeline::imported::{ImportedProfile, ImportedProfiles, ProfileContent};
 use lightcraft_engine::pipeline::upright::Solved;
 use lightcraft_engine::pipeline::{OutputSpace, Quality, RenderRequest, Rendered, SourceInfo, StageCache};
 use lightcraft_preview::{Hash128, Lru, PreviewCache};
+use lightcraft_raster::Rgba8;
 use serde::{Deserialize, Serialize};
 
 use crate::store::hash_of_path;
@@ -62,6 +63,10 @@ pub struct WireJob {
     /// Thumbnail cache key (hex): read the cached file first if `thumb_cached`, store the result.
     pub thumb: Option<String>,
     pub thumb_cached: bool,
+    /// The job wants its render kept as the photo's view preview, and a worker can make it
+    /// ([`WorkerCore::keeps_view`] has the last word).
+    #[serde(default)]
+    pub view: bool,
     /// Reuse the worker's intermediate results for this view (the loupe), like the desktop's
     /// per-slot stage cache: slider drags then only redo what changed.
     pub stages: Option<String>,
@@ -195,6 +200,8 @@ impl WireJob {
             apply_crop: job.request.apply_crop,
             thumb: job.cache.as_ref().map(|(_, k)| k.to_string()),
             thumb_cached,
+            // (a worker has neither the denoised picture nor AI Defringe's correction)
+            view: job.view_cache.is_some() && job.request.quality == Quality::Full && !job.reads_denoised() && job.ai_defringe.is_none(),
             stages: job.stages.is_some().then(|| view.to_string()),
             overlay: job.request.overlay.to_parts(),
             window: job.request.window.map(|w| [w.x, w.y, w.w, w.h]),
@@ -291,6 +298,53 @@ pub fn thumb_storage_key(hex: &str) -> String {
 /// Decoded sources per worker.
 const WORKER_SOURCE_BYTES: usize = 192 << 20;
 
+/// Keep a worker's render as the photo's view preview, unless the one kept is at least that big already (the key
+/// doesn't hold the size) or the cache was cleared since the job was made.
+pub fn keep_view(cache: &PreviewCache, generation: u64, key: Hash128, image: &Rgba8) {
+    if cache.dims(key).is_none_or(|(w, h)| w < image.width || h < image.height) {
+        cache.put_at(generation, key, Arc::new(image.clone()));
+    }
+}
+
+/// What a render worker can take now.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WorkerState {
+    Free,
+    /// Running a job, or still starting.
+    Busy,
+    Dead,
+}
+
+/// (photo, level) → the worker its jobs go back to: the one that decodes it now, or did last.
+#[derive(Default)]
+pub struct Affinity(HashMap<(PhotoId, SourceLevel), usize>);
+
+impl Affinity {
+    /// The worker for a job, or `None` while it should wait. `stages`: the job uses the loupe's stage cache.
+    pub fn pick(&mut self, photo: PhotoId, level: SourceLevel, stages: bool, workers: &[WorkerState]) -> Option<usize> {
+        let last = self.0.get(&(photo, level)).and_then(|&i| Some((i, *workers.get(i)?)));
+        let i = match last {
+            Some((i, WorkerState::Free)) => i,
+            // a decoded preview-level source, or the loupe's stage cache, is worth waiting for; a
+            // thumbnail isn't
+            Some((_, WorkerState::Busy)) if level == SourceLevel::Preview || stages => return None,
+            _ => workers.iter().position(|w| *w == WorkerState::Free)?,
+        };
+        // decided here, so the next job for this photo follows even before this one finishes
+        self.0.insert((photo, level), i);
+        Some(i)
+    }
+
+    /// Worker `i` finished a job. One that failed may not have the source, so the photo isn't tied to it.
+    pub fn finished(&mut self, photo: PhotoId, level: SourceLevel, i: usize, ok: bool) {
+        if ok {
+            self.0.insert((photo, level), i);
+        } else if self.0.get(&(photo, level)) == Some(&i) {
+            self.0.remove(&(photo, level));
+        }
+    }
+}
+
 /// The synchronous part of a worker: decoded-source cache + rendering.
 pub struct WorkerCore {
     sources: Lru<String, DecodedSource>,
@@ -343,6 +397,16 @@ impl WorkerCore {
             Source::File { path } => hash_of_path(path).map(str::to_string),
             Source::Demo { .. } => None,
         }
+    }
+
+    /// Whether the render just made for `job` may be kept as the photo's view preview: not one
+    /// without the built-in look its settings name (as in [`RenderJob::run`]).
+    pub fn keeps_view(&self, job: &WireJob) -> bool {
+        job.view
+            && self
+                .sources
+                .peek(&job.source_key())
+                .is_some_and(|src| lightcraft_engine::camera_looks::missing(&job.settings, &src.info_or(job.info()), src.from_proxy).is_none())
     }
 
     /// [`Self::render_decoded`] without the shape.
@@ -761,6 +825,62 @@ mod tests {
         assert_eq!(a.histogram, b.histogram);
     }
 
+    /// Review of #7428: a neighbour prepared on a worker is kept as its view preview, unless the worker's picture is
+    /// not the one its key stands for.
+    #[test]
+    fn a_worker_says_whether_its_render_can_be_kept_as_the_view() {
+        let mut s = Session::with_demo();
+        let id = s.visible_cloned()[0];
+        let keeps = |job: &RenderJob| {
+            let wire = WireJob::from_job(job, false, "Prefetch(0)");
+            let wire: WireJob = serde_json::from_str(&serde_json::to_string(&wire).unwrap()).unwrap();
+            let mut core = WorkerCore::default();
+            core.render(&wire, None).unwrap();
+            core.keeps_view(&wire)
+        };
+        let browsing = s.neighbour_job(id, 128, 128, true, false).unwrap();
+        assert!(keeps(&browsing));
+        assert!(!keeps(&s.neighbour_job(id, 128, 128, true, true).unwrap()), "prepared for editing: its view isn't wanted");
+        let mut draft = browsing.clone();
+        draft.request.quality = Quality::Draft;
+        assert!(!keeps(&draft));
+        let mut lookless = browsing.clone();
+        Arc::make_mut(&mut lookless.settings).profile.id = lightcraft_engine::camera_looks::all()[0].id.clone();
+        assert!(!keeps(&lookless), "a demo scene can't have a camera's look");
+    }
+
+    /// Review of #7428: a neighbour prepared at a smaller size doesn't replace a larger view preview.
+    #[test]
+    fn a_smaller_render_does_not_replace_a_larger_view() {
+        let cache = PreviewCache::memory(1 << 20);
+        let (generation, key) = (cache.generation(), Hash128(1));
+        let keep = |w, h| {
+            keep_view(&cache, generation, key, &Rgba8::new(w, h));
+            cache.dims(key)
+        };
+        assert_eq!(keep(64, 48), Some((64, 48)));
+        assert_eq!(keep(32, 24), Some((64, 48)));
+        assert_eq!(keep(128, 96), Some((128, 96)));
+        cache.clear();
+        assert_eq!(keep(128, 96), None, "a job from before the clear keeps nothing");
+    }
+
+    /// Review of #7428: a prefetch that failed on one worker doesn't send the photo's next render there.
+    #[test]
+    fn a_failed_job_does_not_tie_the_photo_to_its_worker() {
+        use WorkerState::{Busy, Free};
+        let (photo, level) = (PhotoId(1), SourceLevel::Preview);
+        let mut a = Affinity::default();
+        assert_eq!(a.pick(photo, level, false, &[Busy, Free]), Some(1));
+        assert_eq!(a.pick(photo, level, true, &[Free, Busy]), None, "worth waiting for while it decodes");
+        a.finished(photo, level, 1, false);
+        assert_eq!(a.pick(photo, level, true, &[Free, Free]), Some(0));
+        a.finished(photo, level, 1, false);
+        assert_eq!(a.pick(photo, level, true, &[Busy, Free]), None, "a late failure elsewhere changes nothing");
+        a.finished(photo, level, 0, true);
+        assert_eq!(a.pick(photo, level, true, &[Free, Free]), Some(0));
+    }
+
     /// Issue #7049: the worker keeps the pixels it decodes, so the shape of the file comes back with the render. It
     /// warns of a wrong stored size, unless the photo was reloaded while the worker was busy.
     #[test]
@@ -856,6 +976,7 @@ mod tests {
             apply_crop: true,
             thumb: None,
             thumb_cached: false,
+            view: false,
             stages: Some("Main".into()),
             overlay: (0, 0.0),
             window: None,

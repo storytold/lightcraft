@@ -82,10 +82,7 @@ pub fn open(app: &mut LightcraftApp, path: &str, name: &str, disk: bool) -> Resu
     let job = move || {
         let _ = tx.send(scan_with_mode(input, &p, mode));
     };
-    #[cfg(not(target_arch = "wasm32"))]
-    std::thread::spawn(job);
-    #[cfg(target_arch = "wasm32")]
-    job();
+    crate::tasks::worker("lc-sync-scan", job)?;
     let guard = app.session.activity.start("sync", LOOKING, Cancel::Flag(progress.files.cancel.clone()));
     guard.detail(name);
     let library = app.session.library_generation();
@@ -365,10 +362,7 @@ fn start_run(app: &mut LightcraftApp, name: &str, changes: FolderChanges, choice
             c.store(true, Ordering::Relaxed);
         }
     };
-    #[cfg(not(target_arch = "wasm32"))]
-    std::thread::spawn(job);
-    #[cfg(target_arch = "wasm32")]
-    job();
+    crate::tasks::worker("lc-sync", job)?;
     let guard = app.session.activity.start("sync", "Synchronizing folder", Cancel::Flag(progress.files.cancel.clone()));
     guard.detail(name);
     app.sync_run = Some(SyncRun {

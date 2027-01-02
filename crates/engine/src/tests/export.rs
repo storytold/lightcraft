@@ -770,8 +770,9 @@ fn export_never_overwrites_an_original() {
     std::fs::create_dir_all(dir.join("sub")).unwrap();
     for exact in [src.to_string_lossy().to_string(), dir.join("sub/../IMG_1.jpg").to_string_lossy().to_string()] {
         let to = Destination { dir: String::new(), exact: Some(exact) };
-        for conflict in [Conflict::Unique, Conflict::Skip, Conflict::Overwrite] {
+        for conflict in [Conflict::Unique, Conflict::Skip, Conflict::Update, Conflict::Overwrite] {
             assert!(disk_batch(&mut s, id, &ExportOptions { conflict, ..o.clone() }, &to).unwrap_err().contains("never writes over an original"));
+            assert_eq!(std::fs::read(&src).unwrap(), original, "{conflict:?}");
         }
     }
     // the "Original" format re-writing the file onto itself (and its sidecar)
@@ -986,7 +987,7 @@ fn explicit_export_paths_preserve_windows_and_relative_basename_groups() {
             subfolder: "ignored".into(),
             ..Default::default()
         };
-        for conflict in [Conflict::Skip, Conflict::Unique, Conflict::Overwrite] {
+        for conflict in [Conflict::Skip, Conflict::Update, Conflict::Unique, Conflict::Overwrite] {
             let mut written = Vec::new();
             let mut write = |p: &str, _: &[u8]| {
                 written.push(p.to_string());
@@ -1002,7 +1003,7 @@ fn explicit_export_paths_preserve_windows_and_relative_basename_groups() {
             )
             .unwrap();
             match conflict {
-                Conflict::Skip => {
+                Conflict::Skip | Conflict::Update => {
                     assert_eq!(files[0]["skipped"], target);
                     assert!(written.is_empty());
                 }
@@ -1050,7 +1051,7 @@ fn explicit_export_path_to_a_folder_is_refused_under_every_policy() {
         format!("{}\\", dir.join("new").display()),
     ];
     for exact in spellings {
-        for conflict in [Conflict::Unique, Conflict::Skip, Conflict::Overwrite] {
+        for conflict in [Conflict::Unique, Conflict::Skip, Conflict::Update, Conflict::Overwrite] {
             let to = Destination { dir: String::new(), exact: Some(exact.clone()) };
             let err = disk_batch(&mut s, id, &ExportOptions { conflict, ..Default::default() }, &to).unwrap_err();
             assert!(err.contains("is a folder"), "{exact} {conflict:?}: {err}");

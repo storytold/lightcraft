@@ -322,17 +322,20 @@ pub struct Headless {
     /// create a prompt after the host input was already filtered for the previous frame.
     #[cfg(test)]
     after_raw_input_hook: Option<Box<dyn FnMut(&mut LightcraftApp)>>,
+    /// Test-only: the simulated window's focus state. Focus transitions are fed as events.
+    #[cfg(test)]
+    pub(crate) window_focused: bool,
     /// Test-only: the next frame carries the window's close request ([`Self::request_close`]).
     #[cfg(test)]
     close_next: bool,
 }
 
-/// How much longer this crate's own tests wait for [`Headless::settle`] and
-/// [`Headless::step_until`] in a coverage run. Instrumentation makes the demo library's
-/// procedural pixels and the render pipeline several times slower, and CI runs four such tests
-/// per 4-CPU runner: settles that take seconds natively come near two minutes there. Native runs
-/// keep their timeouts exactly. Test builds only, so the timeout a caller passes to a real host
-/// (`ui.settle {timeoutMs}` in `lightcraft-cli snapshot`) is never stretched.
+/// How much longer this crate's own tests wait for [`Headless::settle`],
+/// [`Headless::step_until`] and [`Headless::request`] in a coverage run. Instrumentation makes the
+/// demo library's procedural pixels and the render pipeline several times slower, and CI runs four
+/// such tests per 4-CPU runner: settles that take seconds natively come near two minutes there.
+/// Native runs keep their timeouts exactly. Test builds only, so the timeout a caller passes to a
+/// real host (`ui.settle {timeoutMs}` in `lightcraft-cli snapshot`) is never stretched.
 #[cfg(test)]
 pub(crate) const COVERAGE_SLOWDOWN: u32 = 5;
 
@@ -343,8 +346,9 @@ pub(crate) fn coverage_timeout(timeout: Duration, coverage: bool) -> Duration {
 }
 
 /// `timeout` for a wait a test runs itself (a loop on `Instant::elapsed` around work the app does:
-/// renders, an import, a model), with the [`COVERAGE_SLOWDOWN`] allowance [`Headless::settle`] and
-/// [`Headless::step_until`] get. Not for a bound a test asserts on purpose ("answered at once").
+/// renders, an import, a model), with the [`COVERAGE_SLOWDOWN`] allowance [`Headless::settle`],
+/// [`Headless::step_until`] and [`Headless::request`] get. Not for a bound a test asserts on
+/// purpose ("answered at once").
 #[cfg(test)]
 pub(crate) fn test_wait(timeout: Duration) -> Duration {
     coverage_timeout(timeout, coverage_run())
@@ -408,6 +412,8 @@ impl Headless {
             #[cfg(test)]
             after_raw_input_hook: None,
             #[cfg(test)]
+            window_focused: true,
+            #[cfg(test)]
             close_next: false,
         }
     }
@@ -460,7 +466,13 @@ impl Headless {
         let mut raw = HeadlessView::raw_input(self.size, self.pixels_per_point, self.time, std::mem::take(&mut self.events));
         // what the pretend host owes the UI (a paste's text) arrives as a host's input does, before the app's hook
         raw.events.splice(0..0, std::mem::take(&mut self.view.owed));
-        raw.viewports.entry(ViewportId::ROOT).or_default().maximized = Some(self.window_maximized);
+        let viewport = raw.viewports.entry(ViewportId::ROOT).or_default();
+        viewport.maximized = Some(self.window_maximized);
+        #[cfg(test)]
+        {
+            raw.focused = self.window_focused;
+            viewport.focused = Some(self.window_focused);
+        }
         raw.max_texture_side = (self.reported_texture_side != Some(self.max_texture_side)).then_some(self.max_texture_side);
         self.reported_texture_side = Some(self.max_texture_side);
         // A headless run's timers follow its simulated clock, not the host's wall clock.
@@ -675,6 +687,8 @@ impl Headless {
     /// Send a control-protocol request (see [`crate::control`]) and run frames until it is
     /// answered, then until its input has been consumed. Returns `{"ok": …, "result"|"error": …}`.
     pub fn request(&mut self, method: &str, params: Value, timeout: Duration) -> Value {
+        #[cfg(test)]
+        let timeout = coverage_timeout(timeout, coverage_run());
         let rx = match self.send(method, params) {
             Ok(rx) => rx,
             Err(e) => return e,

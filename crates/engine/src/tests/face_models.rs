@@ -648,7 +648,7 @@ fn the_faces_a_match_is_based_on_are_kept_and_bad_values_are_refused() {
     let mut s = session(&d);
     let v = s.execute("faces.matching", &json!({})).unwrap();
     assert_eq!((v["topFaces"].clone(), v["topFacesDefault"].clone(), v["topFacesMax"].clone()), (json!(2), json!(2), json!(8)), "{v}");
-    assert_eq!(s.execute("faces.matching", &json!({"topFaces": 4})).unwrap()["topFaces"], 4);
+    assert_eq!(s.execute("faces.matching", &json!({"topFaces": 4.0})).unwrap()["topFaces"], 4);
     // kept with the models, beside the other face settings, which it leaves alone
     assert_eq!(s.execute("faces.gpu", &json!({"cpuOnly": true})).unwrap()["cpuOnly"], true);
     let mut again = session(&d);
@@ -659,14 +659,39 @@ fn the_faces_a_match_is_based_on_are_kept_and_bad_values_are_refused() {
     }
     assert_eq!(again.execute("faces.matching", &json!({})).unwrap()["topFaces"], 4, "a refused value changes nothing");
     assert_eq!(again.execute("faces.matching", &json!({"topFaces": null})).unwrap()["topFaces"], 2, "null is the default again");
+    // a person's odd faces: off by default, kept, beside the count it leaves alone
+    assert_eq!(again.execute("faces.matching", &json!({})).unwrap()["skipOdd"], false);
+    assert_eq!(again.execute("faces.matching", &json!({"skipOdd": true})).unwrap()["skipOdd"], true);
+    assert!(again.execute("faces.matching", &json!({"skipOdd": "yes"})).is_err());
+    assert!(again.execute("faces.matching", &json!({"topFaces": 3, "skipOdd": 1})).is_err());
+    let l = session(&d).execute("faces.models.list", &json!({})).unwrap();
+    assert_eq!((l["skipOdd"].clone(), l["topFaces"].clone()), (json!(true), json!(2)), "a refused call changes nothing: {l}");
     // a hand-edited file out of range is read within range, not trusted
     std::fs::write(d.join("models").join("settings.json"), br#"{"topFaces":1000}"#).unwrap();
     assert_eq!(session(&d).execute("faces.matching", &json!({})).unwrap()["topFaces"], 8);
     // and a count that is no whole number is no choice, without losing the other face settings
-    for bad in [&br#"{"enabled":true,"embedder":"m","topFaces":-1}"#[..], br#"{"enabled":true,"embedder":"m","topFaces":"3"}"#] {
+    for bad in [
+        &br#"{"enabled":true,"embedder":"m","topFaces":-1}"#[..],
+        br#"{"enabled":true,"embedder":"m","topFaces":"3"}"#,
+        br#"{"enabled":true,"embedder":"m","skipOdd":"yes"}"#,
+    ] {
         std::fs::write(d.join("models").join("settings.json"), bad).unwrap();
         let l = session(&d).execute("faces.models.list", &json!({})).unwrap();
         assert_eq!((l["enabled"].clone(), l["embedder"].clone(), l["topFaces"].clone()), (json!(true), json!("m"), json!(2)), "{l}");
     }
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn matching_basis_follows_updates_from_another_session() {
+    let d = temp("matching-writers");
+    let mut writer = session(&d);
+    let mut reader = session(&d);
+    writer.execute("faces.matching", &json!({"topFaces": 8})).unwrap();
+    assert_eq!(reader.face_matching_basis(), (8, false));
+    writer.execute("faces.matching", &json!({"topFaces": null, "skipOdd": true})).unwrap();
+    assert_eq!(reader.face_matching_basis(), (2, true));
+    std::fs::remove_file(d.join("models/settings.json")).unwrap();
+    assert_eq!(reader.face_matching_basis(), (2, false));
     let _ = std::fs::remove_dir_all(d);
 }

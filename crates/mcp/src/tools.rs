@@ -128,7 +128,7 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
         tool(
             "command_batch",
             "Run commands",
-            "Run several commands in order: {steps: [{id, params?}], stop_on_error?: true}. Returns {completed, failed, results: [{ok, result | error}]}. An Edit In, export (photo files or a contact sheet), erased-files, preset import or mask effect import result with `notSaved` (the library couldn't be saved), an export that lists a photo with an `error` in `files`, and an Edit In or Open Original with a text in `failed` (the editor didn't open a file) or photos in `notMade` (they got no copy), keep `ok` and count as failed. A headless export is always synchronous, `background: true` or not; the desktop app's reply to `background: true` has no `files`, so it is not counted.",
+            "Run several commands in order: {steps: [{id, params?}], stop_on_error?: true}. Returns {completed, failed, results: [{ok, result | error}]}. An Edit In, export (photo files or a contact sheet), Trash report, preset import or mask effect import result with `notSaved` (the library couldn't be saved), an export that lists a photo with an `error` in `files`, and an Edit In or Open Original with a text in `failed` (the editor didn't open a file) or photos in `notMade` (they got no copy), keep `ok` and count as failed. A headless export is always synchronous, `background: true` or not; the desktop app's reply to `background: true` has no `files`, so it is not counted.",
             json!({
                 "steps": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "string"}, "params": {"type": "object", "additionalProperties": true}}, "required": ["id"], "additionalProperties": false}},
                 "stop_on_error": {"type": "boolean", "description": "Stop at the first failing step (default true)"}
@@ -258,7 +258,7 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
                     "resize": {"type": "object", "description": "Full Resize options; alternatively use the size helpers below"},
                     "destinationMode": {"type": "string", "enum": ["specificFolder", "sameAsOriginal"], "description": "specificFolder (default) = everything into `dir`; sameAsOriginal = each photo into the folder of its original (+ `subfolder`); a photo with no folder on disk (demo, browser) or whose folder is gone gets an error"},
                     "subfolder": {"type": "string", "description": "Created inside the destination folder"},
-                    "conflict": {"type": "string", "enum": ["unique", "overwrite", "skip"], "description": "unique (default) chooses a free basename, adding -2, -3 and so on as needed. skip skips the photo if any of its output names is taken. overwrite replaces ordinary output files. Catalogued originals and their sidecars are protected, including sidecars that are absent."},
+                    "conflict": {"type": "string", "enum": ["unique", "overwrite", "skip", "update"], "description": "unique (default) chooses a free basename, adding -2, -3 and so on as needed. skip skips the photo if any of its output names is taken. overwrite replaces ordinary output files. update replaces only files this library exported from the same photo, that nothing has changed since and that are out of date; a name with this library's export of another photo gets a number, as with unique; any other existing file is kept (`skipped` with a `reason`). Catalogued originals and their sidecars are protected, including sidecars that are absent."},
                     "format": {"type": "string", "enum": ["jpeg", "png", "tiff", "psd", "webp", "avif", "heic", "jxl", "original", "dng", "rendereddng"], "description": "heic = 4:2:0, no transparency, only in builds with HEIC support; psd = a flat PSD (no layers); rendereddng = Render to DNG, a linear 16-bit float DNG of the rendered photo with the edit baked in; original = the file as is + an XMP sidecar with the edits; dng = raw photos as DNG with the edits embedded"},
                     "longEdge": {"type": "integer", "description": "Output long edge in px. When no size param is given: 3000; 0 = full size (cropped, native resolution)"},
                     "shortEdge": {"type": "integer", "description": "Output short edge in px"},
@@ -745,6 +745,11 @@ fn image_result(file: &std::path::Path, max: Option<u32>, format: &str, save_to:
     let (w, h) = (meta["width"].as_u64().unwrap_or(0) as u32, meta["height"].as_u64().unwrap_or(0) as u32);
     let too_big = max.is_some_and(|m| w.max(h) > m);
     let (bytes, w, h) = if jpeg || too_big {
+        // decoded and encoded here even when a running app rendered it: on rayon's global pool,
+        // which such a session has not started yet
+        if let Err(e) = lightcraft_engine::threads::start_global_pool() {
+            return ToolResult::error(format!("cannot convert the rendered image: {e}"));
+        }
         let opts = match max {
             Some(m) => lightcraft_codecs::DecodeOptions::fit(m, m),
             None => lightcraft_codecs::DecodeOptions::default(),
