@@ -1545,6 +1545,7 @@ fn app_messages() -> std::collections::BTreeSet<String> {
     ]);
     // the activity rows of background jobs reach `tr` through the row's label
     labels.extend([crate::negative_task::CONVERT_LABEL, crate::negative_task::ROLL_LABEL]);
+    labels.extend([crate::folder_copy::COPYING, crate::folder_copy::REMOVING]);
     gaps::source_messages().into_iter().chain(labels.into_iter().map(str::to_string)).collect()
 }
 

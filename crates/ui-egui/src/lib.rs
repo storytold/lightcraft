@@ -115,6 +115,7 @@ mod auto_settings;
 mod caches;
 mod clock;
 mod film_defects;
+mod folder_copy;
 mod negative_task;
 mod services;
 

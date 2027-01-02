@@ -22,6 +22,18 @@
   at the film's size. That helps most with 120 film in a holder that covers the film's edges, 35 mm film that fills the
   scan, and slides. Check the crop: some scans still get a wrong one or none (#6104).
 
+### Move Folder To… works to another drive or a network share
+- Moving a folder to another drive (a NAS share, an external disk) failed with "Cross-device link (os error 18)" or, on
+  Windows, os error 17. The folder is now copied and every file compared with its original; the photos then point
+  at the copy, and only after that are the originals removed. The copy runs in the background, with its progress and a ✕
+  in the activity stack; stopping it leaves the folder where it was. Dates and Finder tags go along where the drive can
+  keep them (on Windows, the files' dates but not the folders'). If a file changes after it was copied, or one is added,
+  before the copy is complete, nothing is moved and a message says what changed. Each original is compared with its copy
+  again right before it is removed: one that changed, or whose copy is missing or changed, stays, and a message says so.
+  Undo moves the folder back the same way, but holds the window until it is done.
+  A share can store `ä` or `é` in another way than your disk: the library then uses the share's spelling, so photos
+  with such names, or in such folders, are found there.
+
 ### Import from a camera over USB says what it left behind
 - Files that LightCraft can't import, such as video clips, stay on the camera. The import review and the messages now
   say how many there were, as they do for a memory card, so you don't erase the card too soon (issue #7666).

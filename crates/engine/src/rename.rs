@@ -37,11 +37,11 @@ mod plan;
 pub(super) mod sidecar;
 mod tokens;
 
+pub(crate) use fs::{COPY_STOPPED, Copied, CopyWatch, KeptCopies, MoveFs, RealFs, Spelling, listed_names, move_folder_across_volumes};
 #[cfg(test)]
-pub(crate) use fs::LISTINGS;
+pub(crate) use fs::{DECOMPOSES, LISTINGS};
 #[cfg(test)]
 use fs::{LIST_FOLDER_AT, ListedSources, folded_path, same_contents};
-pub(crate) use fs::{MoveFs, RealFs, listed_names};
 pub(crate) use moves::{
     CompletedMove, OccupiedPackets, StemShare, StemShares, chain_share, completed_destinations, move_all_guarded, overlay_shares,
     repair_inverse_names, rest_after_move_back, share_of,
@@ -49,7 +49,7 @@ pub(crate) use moves::{
 pub use moves::{MoveError, move_file};
 #[cfg(test)]
 pub(crate) use moves::{move_all, move_all_shared, move_file_shared, move_file_with, share_key};
-pub(crate) use plan::{file_sources, sidecar_records};
+pub(crate) use plan::{file_sources, relinked_files, sidecar_records};
 pub use plan::{plan_rename_photos, rename_photos};
 #[cfg(test)]
 use sidecar::RetainedPacket;

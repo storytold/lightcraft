@@ -265,6 +265,12 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
             continue;
         }
         let params = with_answer(&p.params, p.key, p.kind, &paths);
+        if p.command == "folder.move"
+            && let (Some(path), Some(into)) = (params["path"].as_str(), params["into"].as_str())
+        {
+            crate::panels::left::move_folder_to(app, ctx, path, into);
+            continue;
+        }
         // a library chosen in Open Library opens once the window says so (#2718)
         let r = match crate::library_open::later(app, &p.command, &params) {
             Some(r) => r,
