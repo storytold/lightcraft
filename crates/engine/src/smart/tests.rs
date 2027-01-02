@@ -1757,8 +1757,10 @@ fn our_previews_cut_short_inside_the_magic_are_ours() {
 }
 
 /// Leave keeps an old folder outside the read root and reports no failure; Move still refuses it.
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn leave_with_an_unreadable_old_folder_reports_nothing() {
+    use crate::file_access::{AutomationRoots, confine};
     let base = temp("leave-outside");
     let (root, outside) = (base.join("root"), base.join("outside"));
     let (old, new) = (outside.join("old"), root.join("new"));
