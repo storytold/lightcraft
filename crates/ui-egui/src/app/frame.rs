@@ -9,6 +9,30 @@ use crate::startup;
 /// one-second repaint a holding job asks for, and not on every frame of a busy window.
 const AWAKE_RETRY: f64 = 0.5;
 
+pub(crate) struct RefusedTextSaves {
+    pass: u64,
+    saves: Vec<crate::text_field::Save>,
+    errors: Vec<TextSaveError>,
+}
+
+struct TextSaveError {
+    command: Option<&'static str>,
+    message: String,
+}
+
+impl TextSaveError {
+    fn description(self) -> String {
+        match self.command {
+            Some(command) => {
+                let label = lightcraft_engine::cmd::find_command(command).map_or(command, |spec| spec.label);
+                let label = crate::i18n::command_label(command, label);
+                format!("{label} — {}", self.message)
+            }
+            None => self.message,
+        }
+    }
+}
+
 impl LightcraftApp {
     fn install_ui_fonts(&self, ctx: &egui::Context) {
         if self.headless_host {
@@ -17,13 +41,14 @@ impl LightcraftApp {
             #[cfg(not(target_arch = "wasm32"))]
             theme::install_fonts_with_os_fallback(ctx, self.chinese_font.as_ref(), self.os_font_candidates.clone());
             #[cfg(target_arch = "wasm32")]
-            if let Some(fetcher) = self.font_fetcher.clone() {
+            if let Some(fetcher) = &self.font_fetcher {
                 theme::install_fonts_with_served(
                     ctx,
                     self.chinese_font.as_ref(),
                     lightcraft_engine::CRAFT_FONTS,
+                    &fetcher.faces(),
                     lightcraft_engine::SERVED_FONTS,
-                    Some(fetcher),
+                    Some(fetcher.clone()),
                 );
             } else {
                 theme::install_fonts_with_chinese(ctx, self.chinese_font.as_ref());
@@ -33,6 +58,11 @@ impl LightcraftApp {
 
     /// Install/refresh fonts once and watch the device and availability caches. Setup, not input.
     pub(super) fn ensure_fonts(&mut self, ctx: &egui::Context) {
+        // which characters a font of the web host has is known once its file is here
+        #[cfg(target_arch = "wasm32")]
+        let host_font_read = self.font_fetcher.as_ref().is_some_and(|fonts| fonts.take_changed());
+        #[cfg(not(target_arch = "wasm32"))]
+        let host_font_read = false;
         if !self.styled {
             self.install_ui_fonts(ctx);
             theme::apply(ctx);
@@ -55,7 +85,7 @@ impl LightcraftApp {
             self.session.media.smart_availability.run_in_background(std::sync::Arc::new(move || repaint.request_repaint()));
             self.styled = true;
             self.font_language = self.ui.language;
-        } else if self.font_language != self.ui.language {
+        } else if self.font_language != self.ui.language || host_font_read {
             // Shared Han characters take the active language's forms (Japanese faces for 日本語,
             // the Simplified Chinese face for 简体中文): rebuild the fallback order.
             self.install_ui_fonts(ctx);
@@ -164,6 +194,9 @@ impl LightcraftApp {
         self.renderer.measure_scopes = panels::scopes::drawn(self);
         self.renderer.measure_lab = self.ui.histogram && self.ui.histogram_mode == crate::state::HistogramMode::Lab;
         self.renderer.scope_region = self.ui.scope_region;
+        // Alt may have changed since the last frame: the renders collected now are judged against what it wants now
+        let alt = ctx.input(|i| i.modifiers.alt);
+        self.renderer.want_preview_states(panels::detail::active_previews_saturated_grading(self, alt));
         self.renderer.poll(ctx, &mut self.session);
         self.expire_full_sources(ctx);
         merge::poll(self, ctx);
@@ -180,6 +213,8 @@ impl LightcraftApp {
             import::tick(self, ctx);
         }
         panels::library_problem::import_waiting(self, ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::immich::tick(self, ctx);
         lightroom_import::tick(self, ctx);
         recheck::tick(self);
         tasks::poll(self, ctx);
@@ -191,6 +226,7 @@ impl LightcraftApp {
         self.ai_mask_detail(ctx, now);
         self.place_names_outcome(ctx);
         panels::detail::settle_wheel_edit(self, ctx);
+        crate::dialogs::export::size_estimate::forget_when_closed(self);
         self.slideshow_tick(ctx, now);
         panels::denoise::pump_background(self, ctx, now);
         self.prep_index_wake(ctx, now);
@@ -213,6 +249,8 @@ impl LightcraftApp {
                 && self.sync_run.is_none()
                 && !sync::scanning_for_request(self)
                 && self.lightroom.is_none()
+                // the other import path commits through the engine: do not overlap undo windows
+                && self.session.immich_import.as_ref().is_none_or(|j| j.finished.is_some())
                 && !self.tasks.is_running(LABEL)
             {
                 self.ui.auto_import_at = now;
@@ -244,11 +282,12 @@ impl LightcraftApp {
                         }
                     };
                     // an import, a scan (a finished Local browse replaces `app.import`), a Synchronize Folder (its scan,
-                    // the dialog's or a control request's, or its run) or a Lightroom migration that started while the
-                    // folder was listed: scanning now would mark the new files as tried without importing them; the next
-                    // listing picks them up
+                    // the dialog's or a control request's, or its run), a Lightroom migration or an Immich import that
+                    // started while the folder was listed: scanning now would mark the new files as tried without
+                    // importing them; the next listing picks them up
                     let synchronizing = app.sync.is_some() || app.sync_run.is_some() || sync::scanning_for_request(app);
-                    if import::running(app) || synchronizing || app.lightroom.is_some() {
+                    let downloading = app.session.immich_import.as_ref().is_some_and(|j| j.finished.is_none());
+                    if import::running(app) || synchronizing || app.lightroom.is_some() || downloading {
                         return;
                     }
                     app.auto_import_retries.filter(&mut listing, &app.session, app.tick_now());
@@ -451,12 +490,17 @@ impl LightcraftApp {
         // Recent-library checks and launch-list keys read focus/time/keys: they belong to the UI
         // phase, not the hidden-capable `logic` tick (plan §4.5 / migration input contract).
         panels::library_problem::logic(self, ctx);
+        // (a view set without a command, as `ui.set` does) before the keys and the panels, which act on the selection
+        // (a failed save is told once, by `save_status`)
+        let _ = panels::compare::deselect_hidden(self);
         if self.fonts_ready && !updates_ui::blocks_input(self) {
             shortcuts::handle(self, ctx);
         }
         // the side buttons' presses are for this pass's shortcuts only: a second pass in the frame must not step again
         self.side_button_presses.clear();
         panels::edit::color_frame_begin(self, ctx);
+        panels::edit::curve_frame_begin(self);
+        panels::masking::mixer::frame_begin(self, ctx);
     }
 
     /// Lights Out: veil everything but the photo (the loupe's image, or the grid / Compare /
@@ -506,7 +550,7 @@ impl LightcraftApp {
         // an edit still recorded names photos of the library that was left (their ids are local to
         // it): it is dropped, never run against this one
         drop(crate::text_field::take_all(ctx));
-        self.edit_saves_refused.1.clear();
+        self.edit_saves_refused = None;
         if let Some(l) = self.session.library.as_ref().filter(|l| l.on_disk) {
             let path = l.dir.to_string_lossy().into_owned();
             panels::settings::remember_library(&mut self.ui.settings.recent_libraries, &path);
@@ -581,12 +625,14 @@ impl LightcraftApp {
         self.image_rect = body.image;
         let left = crate::text_field::take_left_behind(ctx, body.viewport, body.text_pass);
         if !self.text_save_library_changed()
-            && let Err(e) = self.run_saves(ctx, left)
+            && let Some(error) = self.run_saves(ctx, left).into_iter().next()
         {
-            self.toast_error(ctx, e);
+            self.toast_error(ctx, error.message);
         }
-        if self.edit_saves_refused.0 < body.text_pass && !crate::text_field::any_unfinished(ctx, body.viewport) {
-            self.edit_saves_refused.1.clear();
+        if self.edit_saves_refused.as_ref().is_some_and(|refused| refused.pass < body.text_pass)
+            && !crate::text_field::any_unfinished(ctx, body.viewport)
+        {
+            self.edit_saves_refused = None;
         }
         // a frame without the loupe (grid, Compare, Survey, slideshow…) ends the loupe's step timing
         self.loupe_timing.end_frame(body.ui_time);
@@ -619,17 +665,36 @@ impl LightcraftApp {
     /// was shown, that text is given up (`Ok`): the person asked to leave twice.
     pub fn save_unfinished_edits(&mut self, ctx: &egui::Context) -> Result<(), String> {
         let saves = crate::text_field::take_all(ctx);
-        // (the same text offered again, after the error was shown: the person asked to leave twice;
-        // text put right or typed since is a new edit and is saved)
-        let refused = std::mem::take(&mut self.edit_saves_refused).1;
-        if self.text_save_library_changed() || (!saves.is_empty() && refused == saves) {
+        // The same text offered again after the error was shown means the person asked twice.
+        let refused = self.edit_saves_refused.take();
+        if self.text_save_library_changed() || refused.is_some_and(|refused| !saves.is_empty() && refused.saves == saves) {
             return Ok(());
         }
-        let saved = self.run_saves(ctx, saves.clone());
-        if saved.is_err() {
-            self.edit_saves_refused = (ctx.cumulative_pass_nr(), saves);
+        let errors = self.run_saves(ctx, saves.clone());
+        if let Some(error) = errors.first() {
+            let message = error.message.clone();
+            self.edit_saves_refused = Some(RefusedTextSaves { pass: ctx.cumulative_pass_nr(), saves, errors });
+            return Err(message);
         }
-        saved
+        Ok(())
+    }
+
+    /// Try to save edits before a lost window is forced closed. Report each refused edit for
+    /// the host's stop notice, including a previous refusal the person did not choose to discard.
+    pub fn save_unfinished_edits_on_loss(&mut self, ctx: &egui::Context) -> Result<(), String> {
+        let saves = crate::text_field::take_all(ctx);
+        let refused = self.edit_saves_refused.take();
+        if self.text_save_library_changed() && (!saves.is_empty() || refused.is_some()) {
+            return Err(crate::i18n::tr("The library changed while text was being typed. The text was not saved.").to_string());
+        }
+        let errors = match refused {
+            Some(refused) if saves.is_empty() || refused.saves == saves => refused.errors,
+            _ => self.run_saves(ctx, saves),
+        };
+        if errors.is_empty() {
+            return Ok(());
+        }
+        Err(errors.into_iter().map(TextSaveError::description).collect::<Vec<_>>().join("\n"))
     }
 
     fn text_save_library_changed(&self) -> bool {
@@ -644,10 +709,29 @@ impl LightcraftApp {
         match self.save_unfinished_edits(ctx) {
             Ok(()) => panels::notices::may_close(self),
             Err(e) => {
+                panels::notices::quit_refused(self);
                 self.toast_error(ctx, e);
                 false
             }
         }
+    }
+
+    /// The app is carrying out a quit the person asked for and did not take back (issue #6901):
+    /// asked and waiting for their answer in the quit prompt, waiting for Trash work, told to
+    /// close, or allowed to. Cancel in the prompt, or a close refused without a prompt (text that
+    /// could not be saved), ends it. The host reads it to decide what follows a window lost while
+    /// it quits: the person asked for the window to go, so nothing starts again.
+    pub fn quitting(&self) -> bool {
+        self.ui.quit || self.quit_closing || self.quit_prompt.is_some() || self.quit_waiting_for_trash.is_some()
+    }
+
+    /// Close the window to carry out a quit (Quit LightCraft from the window, its key, or `app.quit`
+    /// over the control channel): from here on the app is quitting until the close is answered
+    /// ([`panels::notices::may_close`]), so a host that loses the window before the next pass
+    /// still knows it ([`Self::quitting`], issue #6901).
+    pub(crate) fn close_to_quit(&mut self, ctx: &egui::Context) {
+        self.quit_closing = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
     /// [`Self::save_unfinished_edits`] where no frame is at hand: before a library closes (Open
@@ -659,26 +743,28 @@ impl LightcraftApp {
         }
     }
 
-    /// Run the saves fields declared ([`crate::text_field::Save`]), all of them; the first
-    /// refusal's message is the `Err`. A text overlay's save whose list changed while it was
-    /// typed in is not run (it would bring back a removed overlay or overwrite another one); that
-    /// is an `Err` too, so the person is told the text was not saved.
-    fn run_saves(&mut self, ctx: &egui::Context, saves: Vec<crate::text_field::Save>) -> Result<(), String> {
+    /// Run the saves fields declared ([`crate::text_field::Save`]) and collect refusals. An overlay
+    /// save whose list changed could overwrite another overlay or bring back a removed one.
+    fn run_saves(&mut self, ctx: &egui::Context, saves: Vec<crate::text_field::Save>) -> Vec<TextSaveError> {
         if saves.is_empty() {
-            return Ok(());
+            return Vec::new();
         }
-        let mut refused = Ok(());
+        let mut refused = Vec::new();
         let total = saves.len();
         let saves: Vec<_> =
             saves.into_iter().filter(|save| save.overlay_texts.as_ref().is_none_or(|texts| *texts == self.session.slide_overlays.texts)).collect();
         let dropped = total - saves.len();
         for save in saves {
-            if let Err(e) = self.run(save.command, save.params) {
-                refused = refused.and(Err(e));
+            // NotSaved leaves the edit applied and queued. The library save owns its verdict.
+            if let Err(error) = self.run_typed(save.command, save.params)
+                && error.kind != lightcraft_engine::ErrorKind::NotSaved
+            {
+                refused.push(TextSaveError { command: Some(save.command), message: error.message });
             }
         }
         if dropped > 0 {
-            refused = refused.and(Err(crate::i18n::tr("The text overlay changed while it was being typed in; the text was not saved").to_string()));
+            let message = crate::i18n::tr("The text overlay changed while it was being typed in; the text was not saved").to_string();
+            refused.push(TextSaveError { command: None, message });
         }
         ctx.request_repaint();
         refused
@@ -757,7 +843,7 @@ impl LightcraftApp {
         // what the panels below read to refuse a right-click's menu while photos are carried
         widgets::set_carrying(&ctx, self.ui.dragging_photos.is_some() && ctx.input(|i| i.pointer.primary_down()));
         if std::mem::take(&mut self.ui.quit) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            self.close_to_quit(&ctx);
         }
         self.library_changed(&ctx);
         // (a tool panel opened some other way still remembers the panel it took the place of)
@@ -772,9 +858,11 @@ impl LightcraftApp {
             // Capture pointer, scroll/wheel, pinch and touch activity before panels::detail::show
             // can consume and zero `smooth_scroll_delta` during gesture navigation (#5532).
             let pointer_active = Self::fullscreen_pointer_active(&ctx);
-            // full-screen preview: the photo alone on black
+            // full-screen preview: the photo alone on the theme's photo shade, or on the chosen loupe
+            // background (a slideshow composes its own slides on the photo shade)
+            let fixed = if self.ui.slideshow.is_some() { None } else { self.ui.settings.loupe_background.color() };
             egui::CentralPanel::default()
-                .frame(egui::Frame::NONE.fill(crate::theme::Tokens::get(&ctx).photo_shade))
+                .frame(egui::Frame::NONE.fill(fixed.unwrap_or_else(|| crate::theme::Tokens::get(&ctx).photo_shade)))
                 .show(background, |ui| if self.ui.slideshow.is_some() { panels::slideshow::show(self, ui) } else { panels::detail::show(self, ui) });
             panels::second::show(self, &ctx);
             updates_ui::show(self, &ctx);
@@ -799,7 +887,9 @@ impl LightcraftApp {
             self.repaint_on_mask_hover_change(&ctx);
             self.update_fullscreen_cursor(&ctx, notice_blocks, pointer_active);
             (self.next_widgets, self.next_widget_hits) = widgets::take_registries(&ctx);
-            // the docking pass, which says so otherwise, doesn't run: no map is drawn, stop fetching its tiles
+            // the docking pass, which says so otherwise, doesn't run: no map is drawn, clear its
+            // state and stop fetching its tiles
+            self.mini_map = None;
             panels::map::tiles::end_frame(&self.session, &ctx);
             self.end_frame(&ctx, t0);
             return;

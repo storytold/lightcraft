@@ -22,9 +22,6 @@
 //!   quitting waits for the file in hand and keeps what moved.
 //! - Undo and Redo of such a step move their files in the background too.
 
-// (a Unix feature: Move Files to Trash… is not available on Windows or in the browser yet)
-#![cfg(unix)]
-
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -126,7 +123,8 @@ fn under(path: &Path, part: &str) -> bool {
 /// A Trash that is a folder. Paths through a `nas` folder are on a disk without a Trash (which
 /// the disk says before anything moves), through a `far` folder on one that says so only when a
 /// file is tried (as on Linux); paths through a `stuck` folder or naming a `stuck` file can't be
-/// moved; paths through a `slow` folder wait at its [`Gate`].
+/// moved; paths through a `slow` folder wait at its [`Gate`], and so do files put back into a
+/// `held` folder.
 struct FolderBin {
     dir: PathBuf,
     next: Mutex<u32>,
@@ -149,6 +147,13 @@ impl Bin for FolderBin {
         let to = self.dir.join(format!("{}-{}", *n, path.file_name().unwrap().to_string_lossy()));
         std::fs::rename(path, &to).map_err(|e| BinError::Failed(e.to_string()))?;
         Ok(Some(to))
+    }
+
+    fn put_back(&self, at: &Path, to: &Path) -> std::io::Result<()> {
+        if under(to, "held") {
+            self.gate.pass();
+        }
+        std::fs::rename(at, to)
     }
 
     fn trash_here(&self, folder: &Path) -> TrashHere {
@@ -225,6 +230,179 @@ fn wait_for_erase(h: &mut Headless) {
 
 fn toast(h: &Headless) -> String {
     h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default()
+}
+
+fn browse_pngs(h: &mut Headless, folder: &Path, n: u8) -> Vec<PhotoId> {
+    std::fs::create_dir_all(folder).unwrap();
+    let options = lightcraft_engine::export::ExportOptions { format: lightcraft_engine::export::ExportFormat::Png, ..Default::default() };
+    for i in 0..n {
+        let img = lightcraft_raster::Rgba8::from_fn(24, 16, |x, y| [(x * 9) as u8, (y * 12) as u8, 40 * i, 255]);
+        std::fs::write(folder.join(format!("p{i}.png")), lightcraft_engine::export::encode_image(&img, &options).unwrap()).unwrap();
+    }
+    run(h, "library.browse", json!({"path": folder, "subfolders": false}));
+    let ids = h.app.session.visible_cloned();
+    assert_eq!(ids.len(), usize::from(n));
+    assert!(ids.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().local));
+    ids
+}
+
+#[test]
+fn local_delete_confirms_the_folder_selection_and_trashed_files_stay_gone_on_rebrowse() {
+    let dir = Scratch::new("local-delete");
+    let (mut h, outside, paths) = app(&dir, &["outside.jpg"]);
+    let folder = dir.0.join("photos/local");
+    let ids = browse_pngs(&mut h, &folder, 3);
+    let names: Vec<_> = ids.iter().map(|id| h.app.session.catalog.photo(*id).unwrap().file_name.clone()).collect();
+    let originals = names.iter().map(|name| folder.join(name)).collect::<Vec<_>>();
+    // Local shows photos in the folder whether or not they were added to My Photos.
+    run(&mut h, "photo.addToLibrary", json!({"ids": [ids[1].0]}));
+    h.app.ui.settings.confirm_delete = false;
+    h.view.ctx.enable_accesskit();
+    run(&mut h, "library.select", json!({"ids": [ids[0].0, ids[1].0, outside[0]]}));
+    ask(&mut h, "ui.key", json!({"key": "Delete"}));
+    assert!(matches!(&h.app.ui.dialog, Some(Dialog::TrashFiles(TrashAsk::Trash { ids: asked, .. })) if *asked == [ids[0].0, ids[1].0]));
+    assert!(h.step_until(T, |h| h.view.accesskit.as_ref().is_some_and(|tree| {
+        tree.nodes
+            .iter()
+            .any(|(_, node)| node.role() == egui::accesskit::Role::Button && node.label() == Some("Move to Trash") && !node.is_disabled())
+    })));
+    assert!(
+        h.view.accesskit.as_ref().is_some_and(|tree| tree.nodes.iter().any(|(_, node)| node.value().is_some_and(|v| v.contains("My Photos")))),
+        "the question says that the added photo leaves My Photos too"
+    );
+    ask(&mut h, "ui.key", json!({"key": "Tab"}));
+    assert!(h.step_until(T, |h| {
+        let Some(cancel) = crate::control::widget_hit(&h.app, "button:dialogCancel") else { return false };
+        h.view.accesskit.as_ref().is_some_and(|tree| tree.focus == cancel.id.accesskit_id())
+    }));
+    ask(&mut h, "ui.key", json!({"key": "Escape"}));
+    assert!(h.app.ui.dialog.is_none() && h.app.trash_run.is_none());
+    assert!(originals.iter().all(|path| path.exists()));
+    assert!(ids.iter().all(|id| h.app.session.catalog.photo(*id).is_some_and(|p| !p.deleted)));
+
+    run(&mut h, "library.select", json!({"ids": [ids[0].0, ids[1].0]}));
+    ask(&mut h, "ui.clickWidget", json!({"id": format!("thumb:{}", ids[0].0), "button": "right"}));
+    click(&mut h, "button:contextTrashFiles");
+    click(&mut h, "button:dialogOk");
+    assert!(toast(&h).contains("removed from My Photos: 1"), "only the added photo was in it: {}", toast(&h));
+    assert!(originals[..2].iter().all(|path| !path.exists()));
+    assert!(originals[2].exists() && exists(&paths[0]));
+    assert_eq!(h.app.session.selected(), vec![ids[2]], "selection follows the remaining photo");
+    assert!(ids[..2].iter().all(|id| h.app.session.catalog.photo(*id).is_none()), "no records remain to show in Recently Deleted");
+    run(&mut h, "library.browse", json!({"path": folder, "subfolders": false}));
+    assert_eq!(h.app.session.visible_cloned(), [ids[2]], "the moved originals stay out of the folder");
+    run(&mut h, "edit.undo", json!({}));
+    assert!(originals.iter().all(|path| path.exists()), "Undo restores the originals from Trash");
+    assert!(h.app.session.catalog.photo(ids[0]).is_some_and(|p| p.local && !p.deleted));
+    assert!(h.app.session.catalog.photo(ids[1]).is_some_and(|p| !p.local && !p.deleted));
+}
+
+#[test]
+fn local_photo_menu_requires_separate_erase_consent_on_a_disk_without_trash() {
+    let dir = Scratch::new("local-no-trash");
+    let (mut h, _, _) = app(&dir, &["outside.jpg"]);
+    let folder = dir.0.join("photos/nas");
+    let id = browse_pngs(&mut h, &folder, 1)[0];
+    let path = folder.join("p0.png");
+    // The explicit commands retain their catalog meanings even with Local on screen.
+    let r = h.request("engine.execute", json!({"command": "photo.trashFiles", "params": {"ids": [id.0]}}), T);
+    assert_eq!(r["ok"], false, "{r}");
+    run(&mut h, "photo.delete", json!({"ids": [id.0]}));
+    assert!(h.app.session.catalog.photo(id).unwrap().deleted && path.exists());
+    run(&mut h, "photo.restore", json!({"ids": [id.0]}));
+    run(&mut h, "library.select", json!({"ids": [], "active": id.0}));
+
+    crate::menubar::run_native_command(&mut h.app, "photo.delete", json!({}));
+    h.settle(SETTLE);
+    click(&mut h, "button:dialogOk");
+    wait_for_erase(&mut h);
+    assert!(path.exists() && in_library(&h, id.0), "the first confirmation leaves the file and record in place");
+    click(&mut h, "button:dialogOk");
+    assert!(!path.exists() && !in_library(&h, id.0));
+}
+
+#[test]
+fn local_erase_confirmation_keeps_a_photo_relinked_outside_the_folder() {
+    let dir = Scratch::new("local-relink-before-erase");
+    let (mut h, _, _) = app(&dir, &["outside.jpg"]);
+    let folder = dir.0.join("photos/nas");
+    let ids = browse_pngs(&mut h, &folder, 2);
+    let originals: Vec<_> = ids.iter().map(|id| folder.join(&h.app.session.catalog.photo(*id).unwrap().file_name)).collect();
+    run(&mut h, "library.select", json!({"ids": [ids[0].0, ids[1].0]}));
+    ask(&mut h, "ui.key", json!({"key": "Delete"}));
+    click(&mut h, "button:dialogOk");
+    wait_for_erase(&mut h);
+    assert!(matches!(
+        &h.app.ui.dialog,
+        Some(Dialog::TrashFiles(TrashAsk::Erase { ids: asked, local_folder: true, .. }))
+            if asked.len() == ids.len() && ids.iter().all(|id| asked.contains(&id.0))
+    ));
+
+    let replacement = dir.file("other/replacement.png");
+    let sidecars = [dir.file("other/replacement.xmp"), dir.file("other/replacement.png.xmp")];
+    let source = Source::File { path: replacement.clone() };
+    h.app
+        .session
+        .catalog
+        .apply(Op::Relink { id: ids[0], file_name: "replacement.png".into(), source: source.clone(), format: None, kind: None })
+        .unwrap();
+    click(&mut h, "button:dialogOk");
+
+    assert!(originals[0].exists(), "the reported original stayed in place");
+    assert!(exists(&replacement) && sidecars.iter().all(|path| exists(path)), "the replacement and its sidecars stayed in place");
+    assert!(h.app.session.catalog.photo(ids[0]).is_some_and(|p| p.source == source && p.local && !p.deleted));
+    assert!(!originals[1].exists() && !in_library(&h, ids[1].0), "the unchanged photo still follows the approval");
+    assert!(toast(&h).contains("not erased"), "{}", toast(&h));
+    assert!(h.app.ui.dialog.is_none());
+}
+
+#[test]
+fn local_erase_requires_a_new_trash_question_for_an_unconfirmed_replacement() {
+    for relink in [false, true] {
+        let dir = Scratch::new("local-review-changed-file");
+        let (mut h, _, _) = app(&dir, &["outside.jpg"]);
+        let folder = dir.0.join("photos").join(if relink { "nas" } else { "far" });
+        let id = browse_pngs(&mut h, &folder, 1)[0];
+        let original = folder.join("p0.png");
+        run(&mut h, "library.select", json!({"ids": [id.0]}));
+        ask(&mut h, "ui.key", json!({"key": "Delete"}));
+        click(&mut h, "button:dialogOk");
+        wait_for_erase(&mut h);
+
+        let (current, saved) = if relink {
+            let current = folder.join("relinked.png");
+            std::fs::copy(&original, &current).unwrap();
+            h.app
+                .session
+                .catalog
+                .apply(Op::Relink {
+                    id,
+                    file_name: "relinked.png".into(),
+                    source: Source::File { path: current.to_string_lossy().into_owned() },
+                    format: None,
+                    kind: None,
+                })
+                .unwrap();
+            (current, original)
+        } else {
+            let saved = folder.join("saved.original");
+            std::fs::rename(&original, &saved).unwrap();
+            std::fs::copy(&saved, &original).unwrap();
+            (original, saved)
+        };
+        click(&mut h, "button:dialogOk");
+        assert!(current.exists() && saved.exists() && in_library(&h, id.0));
+        assert!(h.app.ui.dialog.is_none(), "a changed file needs its own Trash decision");
+        assert!(toast(&h).contains("use Delete again"), "{}", toast(&h));
+
+        run(&mut h, "library.select", json!({"ids": [id.0]}));
+        ask(&mut h, "ui.key", json!({"key": "Delete"}));
+        click(&mut h, "button:dialogOk");
+        wait_for_erase(&mut h);
+        assert!(current.exists() && saved.exists());
+        click(&mut h, "button:dialogOk");
+        assert!(!current.exists() && saved.exists() && !in_library(&h, id.0));
+    }
 }
 
 #[test]
@@ -744,6 +922,8 @@ fn a_stalled_trash_quit_has_a_safe_keyboard_default_and_an_explicit_force_choice
     assert_eq!(h.request("ui.clickWidget", json!({"id": "button:quitAnyway"}), T)["ok"], true);
     assert!(h.step_until(T, |h| h.app.quit_waiting_for_trash.is_some()));
     assert!(!h.quit_requested() && !has(&h, "button:quitForce"));
+    // #6901: still quitting while it waits, with no question shown
+    assert!(h.app.quitting());
 
     for force in [false, true] {
         h.time += 60.0;
@@ -763,6 +943,7 @@ fn a_stalled_trash_quit_has_a_safe_keyboard_default_and_an_explicit_force_choice
         assert!(h.step_until(T, |h| h.app.quit_prompt.is_none()));
         if !force {
             assert!(h.app.quit_waiting_for_trash.is_none() && !h.quit_requested());
+            assert!(!h.app.quitting(), "Cancel Quit took it back");
             h.app.run("app.quit", json!({})).unwrap();
             assert!(h.step_until(T, |h| h.app.quit_waiting_for_trash.is_some()));
         }
@@ -790,6 +971,7 @@ fn forced_exit_puts_the_file_in_hand_back() {
     }
     assert_eq!(h.app.session.library_generation(), generation);
     assert!(!other.exists());
+    h.app.quit_force_trash = true;
     h.app.finish_background_file_work_at_exit();
     assert!(h.app.trash_run.is_none());
     gate.open();
@@ -797,6 +979,198 @@ fn forced_exit_puts_the_file_in_hand_back() {
     assert!(h.step_until(T, |h| Arc::strong_count(&h.app.session.trash) == 1));
     assert!(paths.iter().all(|p| exists(p)) && ids.iter().all(|id| in_library(&h, *id)));
     assert_eq!(std::fs::read_dir(dir.0.join("bin")).unwrap().count(), 0);
+}
+
+/// The exit after a lost window device ([`LightcraftApp::finish_background_file_work_at_exit`],
+/// then the library closes) with Move Files to Trash at work, a file held at the gate until a
+/// moment after the exit began; `stopped`: the person had already stopped it with the row's ✕.
+/// The exit stops the run after the file in hand and waits for it: the file that moved is
+/// recorded as trashed, the one not reached stays, and the Trash lease is free before the library
+/// closes.
+fn exit_waits_for_a_run(stopped: bool) {
+    let dir = Scratch::new(if stopped { "exit-run-stopped" } else { "exit-run" });
+    let (mut h, ids, paths, gate) = app_gated(&dir, &["slow/a.jpg", "slow/b.jpg"]);
+    run(&mut h, "library.select", json!({"ids": ids}));
+    run(&mut h, "dialog.trashFiles", json!({}));
+    confirm_and_go(&mut h);
+    assert!(wait_arrived(&mut h, &gate, 1), "the first file is on its way");
+    if stopped {
+        let r = h.request("engine.execute", json!({"command": "activity.cancel", "params": {"all": true}}), T);
+        assert_eq!(r["ok"], true, "{r}");
+    }
+    // the window is gone: nothing runs frames from here
+    let opener = std::thread::spawn({
+        let gate = Arc::clone(&gate.0);
+        move || {
+            std::thread::sleep(Duration::from_millis(300));
+            gate.open();
+        }
+    });
+    assert_eq!(h.app.finish_background_file_work_at_exit(), None, "the run ended within the limit");
+    assert!(h.app.trash_run.is_none() && !h.app.session.trash_busy(), "the lease is free before the library closes");
+    assert!(!in_library(&h, ids[0]) && !exists(&paths[0]), "the file in hand went and is recorded as trashed");
+    assert!(in_library(&h, ids[1]) && exists(&paths[1]), "the photo not reached stays with its file");
+    assert_eq!(std::fs::read_dir(dir.0.join("bin")).unwrap().count(), 1);
+    h.app.session.close_library().unwrap();
+    opener.join().unwrap();
+}
+
+#[test]
+fn the_exit_after_a_lost_window_waits_for_a_move_to_trash_run() {
+    exit_waits_for_a_run(false);
+}
+
+#[test]
+fn the_exit_after_a_lost_window_waits_for_a_run_already_stopped() {
+    exit_waits_for_a_run(true);
+}
+
+/// Work that does not end (a share that stopped answering) holds the exit only until its limit:
+/// then the exit says what to look for, and the library still closes.
+#[test]
+fn the_exit_after_a_lost_window_gives_up_on_trash_work_at_its_limit() {
+    let dir = Scratch::new("exit-limit");
+    let (mut h, ids, paths, gate) = app_gated(&dir, &["slow/a.jpg"]);
+    run(&mut h, "library.select", json!({"ids": ids}));
+    run(&mut h, "dialog.trashFiles", json!({}));
+    confirm_and_go(&mut h);
+    assert!(wait_arrived(&mut h, &gate, 1));
+    h.app.exit_file_work_wait = Duration::from_millis(200);
+    let t0 = std::time::Instant::now();
+    let told = h.app.finish_background_file_work_at_exit().expect("the person is told");
+    assert!(t0.elapsed() >= Duration::from_millis(200) && t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
+    assert!(told.contains("Trash") && told.contains("missing"), "{told}");
+    assert!(h.app.session.trash_busy() && exists(&paths[0]), "the work is still held");
+    h.app.session.close_library().unwrap();
+    assert!(h.app.trash_run.is_none(), "Drop must not rejoin the detached run");
+    assert_eq!(h.app.finish_background_file_work_at_exit().as_deref(), Some(told.as_str()), "a second call keeps the timeout verdict");
+    let bin = Arc::clone(&h.app.session.trash);
+    drop(h);
+    assert!(exists(&paths[0]), "the mover was still blocked through Drop");
+    gate.open();
+    let start = std::time::Instant::now();
+    while Arc::strong_count(&bin) > 1 && start.elapsed() < T {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(Arc::strong_count(&bin), 1, "the detached worker finished");
+    assert!(exists(&paths[0]), "the detached worker put the original back");
+    assert_eq!(std::fs::read_dir(dir.0.join("bin")).unwrap().count(), 0);
+}
+
+fn ready_unrelated_edit(app: &mut LightcraftApp, id: u64) {
+    const LABEL: &str = "Rating from a ready background task";
+    crate::tasks::spawn(
+        app,
+        LABEL,
+        None,
+        || (),
+        move |app, _, ()| {
+            app.run("photo.rate", json!({"rating": 3, "ids": [id]})).unwrap();
+        },
+    )
+    .unwrap();
+    crate::tasks::wait_until_ready(app, LABEL);
+}
+
+#[test]
+fn exit_without_trash_work_does_not_apply_a_ready_edit() {
+    let dir = Scratch::new("exit-no-trash");
+    let (mut h, ids, _, _) = app_gated(&dir, &["a.jpg"]);
+    ready_unrelated_edit(&mut h.app, ids[0]);
+    assert_eq!(h.app.finish_background_file_work_at_exit(), None);
+    assert_eq!(h.app.session.catalog.photo(PhotoId(ids[0])).unwrap().rating, 0);
+    assert!(!h.app.tasks.is_empty(), "exit left the unrelated completion in its queue");
+}
+
+/// The exit after a lost window device ([`LightcraftApp::finish_background_file_work_at_exit`],
+/// then the library closes), with the file work of an Undo (`undo`) or Redo held at the gate
+/// until a moment after the exit began: the exit waits for it, so the files are where the
+/// catalog says, the Trash lease is free and the history entry's Trash step is recorded before
+/// the library closes.
+fn exit_waits_for_history_file_work(undo: bool) {
+    let dir = Scratch::new(if undo { "exit-undo" } else { "exit-redo" });
+    let folder = if undo { "held" } else { "slow" };
+    let (mut h, ids, paths, gate) = app_gated(&dir, &[&format!("{folder}/a.jpg"), &format!("{folder}/b.jpg")]);
+    run(&mut h, "library.select", json!({"ids": ids}));
+    run(&mut h, "dialog.trashFiles", json!({}));
+    confirm_and_go(&mut h);
+    gate.open();
+    assert!(h.step_until(SETTLE, |h| h.app.trash_run.is_none() && !h.app.session.trash_busy()));
+    if !undo {
+        run(&mut h, "edit.undo", json!({}));
+        assert!(h.step_until(SETTLE, |h| !h.app.session.trash_busy() && h.app.tasks.is_empty()));
+    }
+    assert_eq!(paths.iter().all(|p| exists(p)), !undo);
+    gate.close();
+    let before = gate.arrived();
+    let r = h.app.run(if undo { "edit.undo" } else { "edit.redo" }, json!({})).unwrap();
+    assert_eq!(r["pending"], true, "{r}");
+    assert!(h.step_until(T, |_| gate.arrived() > before), "a worker is at the first file");
+    assert!(h.app.session.trash_busy());
+    if undo {
+        ready_unrelated_edit(&mut h.app, ids[0]);
+    }
+    // the window is gone: nothing runs frames from here
+    let opener = std::thread::spawn({
+        let gate = Arc::clone(&gate.0);
+        move || {
+            std::thread::sleep(Duration::from_millis(300));
+            gate.open();
+        }
+    });
+    assert_eq!(h.app.finish_background_file_work_at_exit(), None, "the work finished within the limit");
+    assert!(!h.app.session.trash_busy(), "the lease is free before the library closes");
+    if undo {
+        assert_eq!(h.app.session.catalog.photo(PhotoId(ids[0])).unwrap().rating, 0, "exit did not apply the ready edit");
+        assert_eq!(h.app.tasks.labels(), ["Rating from a ready background task"]);
+    } else {
+        assert!(h.app.tasks.is_empty(), "the Redo completion was taken");
+    }
+    assert!(paths.iter().all(|p| exists(p) == undo), "the files are where the catalog says");
+    assert!(ids.iter().all(|id| in_library(&h, *id) == undo));
+    // the step that reverses it was recorded: undoing (redoing) it moves the files again at once
+    let (again, files) = h.app.session.execute_trash_history_apart(if undo { "edit.redo" } else { "edit.undo" }, &json!({}));
+    again.unwrap();
+    let files = files.expect("the reversing step has file work, not a pending step");
+    gate.open();
+    files.run().finish(&mut h.app.session);
+    assert!(paths.iter().all(|p| exists(p) != undo), "the recorded step moved the files");
+    h.app.session.close_library().unwrap();
+    opener.join().unwrap();
+}
+
+#[test]
+fn the_exit_after_a_lost_window_waits_for_the_file_work_of_an_undo() {
+    exit_waits_for_history_file_work(true);
+}
+
+#[test]
+fn the_exit_after_a_lost_window_waits_for_the_file_work_of_a_redo() {
+    exit_waits_for_history_file_work(false);
+}
+
+/// A quit the person forced past the wait for Trash work does not wait at the exit either.
+#[test]
+fn a_forced_quit_does_not_wait_for_the_file_work_of_an_undo() {
+    let dir = Scratch::new("exit-forced-undo");
+    let (mut h, ids, paths, gate) = app_gated(&dir, &["held/a.jpg"]);
+    run(&mut h, "library.select", json!({"ids": ids}));
+    run(&mut h, "dialog.trashFiles", json!({}));
+    confirm_and_go(&mut h);
+    gate.open();
+    assert!(h.step_until(SETTLE, |h| h.app.trash_run.is_none() && !h.app.session.trash_busy()));
+    gate.close();
+    let before = gate.arrived();
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(h.step_until(T, |_| gate.arrived() > before));
+    h.app.quit_force_trash = true;
+    let t0 = std::time::Instant::now();
+    assert_eq!(h.app.finish_background_file_work_at_exit(), None);
+    assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+    assert!(h.app.session.trash_busy() && !exists(&paths[0]), "the work is still held");
+    gate.open();
+    assert!(h.step_until(SETTLE, |h| !h.app.session.trash_busy() && h.app.tasks.is_empty()));
+    assert!(exists(&paths[0]));
 }
 
 #[test]
@@ -835,9 +1209,9 @@ fn the_summary_counts_what_happened_and_names_no_zero() {
     let dir = Scratch::new("summary");
     let (mut h, _, _) = app(&dir, &["a.jpg"]);
     let library = h.app.session.library_generation();
-    crate::panels::trash_files::report(&mut h.app, &json!({"trashed": 1, "erased": 0, "removed": 1}), library);
+    crate::panels::trash_files::report(&mut h.app, &json!({"trashed": 1, "erased": 0, "removed": 1}), library, false);
     assert!(toast(&h).contains("Files moved to the Trash: 1"), "{}", toast(&h));
-    crate::panels::trash_files::report(&mut h.app, &json!({"trashed": 0, "erased": 0, "removed": 1, "missing": 1}), library);
+    crate::panels::trash_files::report(&mut h.app, &json!({"trashed": 0, "erased": 0, "removed": 1, "missing": 1}), library, false);
     assert!(!toast(&h).contains("Trash: 0") && toast(&h).contains("already gone"), "{}", toast(&h));
 }
 

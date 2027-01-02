@@ -351,6 +351,64 @@ fn a_new_colour_table_alone_is_reported_as_updated_in_a_dry_run_too() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// The AI models look at the photo with its profile: a new version of the profile under the same id is another picture
+/// to them (#6851), the same file imported again is not.
+#[test]
+fn the_ai_models_look_again_after_a_new_version_of_the_photos_profile() {
+    let src = temp_dir("modelinput");
+    let mut s = Session::with_demo();
+    let photo = s.active().unwrap();
+    let swap = lightcraft_pipeline::color_table::decode::encode::table(17, |c| [c[1], c[0], c[2]], (0, 1, 0, 0.0, 2.0));
+    let v1 = write(&src, "v1.xmp", &look_xmp("Tabled", Some("Model Input Pack"), "0DD7", SETTINGS, Some(&bw_table())));
+    let v2 = write(&src, "v2.xmp", &look_xmp("Tabled", Some("Model Input Pack"), "0DD7", SETTINGS, Some(&swap)));
+    s.execute("profile.import", &json!({"paths": [v1]})).unwrap();
+    let mut d = (*s.develop_of(photo).unwrap()).clone();
+    d.profile.id = s.lut_profiles.iter().find(|p| p.name == "Tabled").map(|p| p.id.clone()).unwrap();
+    s.set_develop(photo, d, "Profile").unwrap();
+    let (key, settings) = s.segment_key(photo).unwrap();
+    s.execute("profile.import", &json!({"paths": [v1]})).unwrap();
+    assert_eq!(s.segment_key(photo).unwrap().0, key, "the same profile again: the encoding stays usable");
+    s.execute("profile.import", &json!({"paths": [v2]})).unwrap();
+    let (now, same) = s.segment_key(photo).unwrap();
+    assert_eq!(same, settings, "the photo's settings don't change with the profile");
+    assert_ne!(now, key, "another colour table: the photo is encoded again");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// Keep the downloadable example in sync with the recipe in docs/xmp-interop.md.
+#[test]
+fn balanced_color_example_scales_without_a_table_or_changing_the_photos_sliders() {
+    let path = lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../docs/examples/balanced-color.xmp");
+    let mut s = Session::with_demo();
+    let result = s.execute("profile.import", &json!({"paths": [path]})).unwrap();
+    assert_eq!(result["failed"], json!([]), "{result}");
+    let row = &result["imported"][0];
+    assert_eq!((row["name"].as_str(), row["group"].as_str()), (Some("Balanced Color"), Some("Creative")));
+    assert!(row.get("unmapped").is_none(), "{row}");
+    let p = the_profile(&s);
+    let look = p.look.as_ref().unwrap();
+    assert!(look.supports_amount);
+    assert_eq!(look.color_table, crate::cmd::lut_profiles::ColorTable::None);
+
+    let photo = s.active().unwrap();
+    s.execute("develop.set", &json!({"control": "light.contrast", "value": 10})).unwrap();
+    let before = s.develop_of(photo).unwrap();
+    let original = s.render_now(photo, 48, 32).unwrap().image.data;
+    for amount in [50, 100, 200, 0] {
+        s.execute("develop.profile", &json!({"id": p.id, "amount": amount})).unwrap();
+        let d = s.develop_of(photo).unwrap();
+        let mut stored = (*d).clone();
+        stored.profile = before.profile.clone();
+        assert_eq!(stored, *before);
+        let k = f64::from(amount) / 100.0;
+        let e = lightcraft_pipeline::profiles::effective(&d, &info(&s)).into_owned();
+        assert_eq!((e.color.saturation, e.color.vibrance), (-10.0 * k, 8.0 * k));
+        assert_eq!((e.light.highlights, e.light.shadows, e.light.contrast), (-8.0 * k, 6.0 * k, 10.0 + 4.0 * k));
+        assert_eq!(e.wb, before.wb);
+        assert_eq!(s.render_now(photo, 48, 32).unwrap().image.data == original, amount == 0);
+    }
+}
+
 /// The profile's own settings are part of its look: they apply on top of the photo's sliders, in
 /// proportion to the Amount (0 % = none of them), and the sliders themselves don't move.
 #[test]
@@ -1298,7 +1356,8 @@ fn the_profile_at_a_sidecar_read_survives_a_restart() {
         let mut s = Session::new().with_fs();
         s.open_library(&lib, false).unwrap();
         let ours = s.develop_of(photo).unwrap().profile.id.clone();
-        assert_eq!(s.catalog.photo(photo).unwrap().sidecar_read_profile.as_deref(), Some(ours.as_str()), "kept in the library");
+        let read = crate::sidecar::SidecarEnding::of(std::path::Path::new("a.xmp"), "a.dng");
+        assert_eq!(crate::sidecar::sidecar_read(s.catalog.photo(photo).unwrap()), Some((ours.as_str(), read)), "kept in the library");
         s.execute("library.select", &json!({"ids": [photo.0]})).unwrap();
         if change {
             s.execute("develop.profile", &json!({"id": imported_with, "amount": 100})).unwrap();
@@ -1312,7 +1371,8 @@ fn the_profile_at_a_sidecar_read_survives_a_restart() {
         } else {
             assert_eq!(look.as_ref().and_then(|l| l["name"].as_str()), Some("Their Profile"), "kept: {look:?}");
         }
-        assert_eq!(s.catalog.photo(photo).unwrap().sidecar_read_profile, None, "the save wrote our settings beside it");
+        let read = crate::sidecar::sidecar_read(s.catalog.photo(photo).unwrap());
+        assert_eq!(read, Some((crate::sidecar::NONE_READ, None)), "the save wrote our settings beside it");
         let _ = std::fs::remove_dir_all(&src);
         let _ = std::fs::remove_dir_all(&lib);
     }
@@ -3194,7 +3254,7 @@ fn a_paced_folder_read_counts_kept_profiles_when_it_commits() {
     s.execute("photo.rate", &json!({"ids": ids, "rating": 1})).unwrap();
     let path = folder.to_string_lossy().into_owned();
     s.execute("folder.readMetadata", &json!({"path": path, "background": true})).unwrap();
-    // the first photo is read in this pump; nothing is committed, so it says nothing of kept profiles
+    // the first photo is read by this pump's worker; nothing is committed, so it says nothing of kept profiles
     let r = s.execute("folder.metadataPump", &json!({"budgetMs": 0})).unwrap();
     assert_eq!(r["running"], true, "{r}");
     assert!(r.get("keptOwnProfile").is_none(), "{r}");
@@ -3211,7 +3271,10 @@ fn a_paced_folder_read_counts_kept_profiles_when_it_commits() {
     let ids: Vec<u64> = s.catalog.photos().map(|p| p.id.0).collect();
     s.execute("photo.rate", &json!({"ids": ids, "rating": 1})).unwrap();
     s.execute("folder.readMetadata", &json!({"path": path, "background": true})).unwrap();
-    s.execute("folder.metadataPump", &json!({"budgetMs": 0})).unwrap();
+    // (a photo's files are read by a worker, so it takes a few pumps until the first is read)
+    while s.execute("folder.metadataPump", &json!({"budgetMs": 0})).unwrap()["done"] == 0 {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     s.execute("photo.rate", &json!({"ids": [first], "rating": 5})).unwrap();
     let r = loop {
         let r = s.execute("folder.metadataPump", &json!({"budgetMs": 0})).unwrap();
@@ -3264,7 +3327,7 @@ fn a_failed_sync_sidecar_commit_does_not_count_kept_profiles() {
     let r = s
         .execute_fn("folder.synchronize", |s| {
             let mut commit = crate::sync::SyncJob::start(s, crate::sync::FolderChanges::default(), crate::sync::SyncChoice::default())?.1;
-            commit.apply(s, crate::sync::SyncStep::Sidecars(vec![(photo.id, file.clone(), Ok(bad_sc.clone()))]));
+            commit.apply(s, crate::sync::SyncStep::Sidecars(vec![(photo.id, file.clone(), None, Ok(bad_sc.clone()))]));
             let report = commit.finish(s);
             Ok(json!({
                 "read": report.read,
@@ -3283,7 +3346,7 @@ fn a_failed_sync_sidecar_commit_does_not_count_kept_profiles() {
         .execute_fn("folder.synchronize", |s| {
             s.note_kept_own_profile(other);
             let mut commit = crate::sync::SyncJob::start(s, crate::sync::FolderChanges::default(), crate::sync::SyncChoice::default())?.1;
-            commit.apply(s, crate::sync::SyncStep::Sidecars(vec![(photo.id, file.clone(), Ok(bad_sc))]));
+            commit.apply(s, crate::sync::SyncStep::Sidecars(vec![(photo.id, file.clone(), None, Ok(bad_sc))]));
             let report = commit.finish(s);
             Ok(json!({
                 "read": report.read,

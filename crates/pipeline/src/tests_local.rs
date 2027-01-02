@@ -47,6 +47,53 @@ fn chroma(p: [u8; 4]) -> f32 {
 }
 
 #[test]
+fn a_mask_grade_follows_its_alpha_amount_and_eye() {
+    let src = Rgb32f::filled(W, H, [0.18; 3]);
+    let mut s = left_mask(LocalAdjustments::default());
+    let base = shot(&src, &s);
+    let mask = &mut s.masks[0];
+    mask.grading.global.hue = 35.0;
+    mask.grading.global.sat = 65.0;
+    mask.grading.global.lum = 15.0;
+    let full = shot(&src, &s);
+    let inside = |img: &Rgba8| img.get(W / 4, H / 2);
+    assert_ne!(inside(&base), inside(&full));
+    assert_eq!(full.get(3 * W / 4, H / 2), base.get(3 * W / 4, H / 2));
+
+    let photo_grade = DevelopSettings { grading: s.masks[0].grading, ..Default::default() };
+    let photo = shot(&src, &photo_grade);
+    assert!(inside(&photo).into_iter().zip(inside(&full)).all(|(a, b)| a.abs_diff(b) <= 1));
+
+    s.masks[0].adjust.amount = 50.0;
+    let half = shot(&src, &s);
+    let tint = |img: &Rgba8| chroma(inside(img));
+    assert!(tint(&base) < tint(&half) && tint(&half) < tint(&full));
+
+    s.masks[0].adjust.amount = 0.0;
+    assert_eq!(shot(&src, &s).data, base.data);
+    s.masks[0].adjust.amount = 100.0;
+    s.masks[0].set_section_enabled("grading", false);
+    assert_eq!(shot(&src, &s).data, base.data);
+    s.masks[0].set_section_enabled("grading", true);
+    assert_eq!(shot(&src, &s).data, full.data);
+    s.masks[0].visible = false;
+    assert_eq!(shot(&src, &s).data, base.data);
+}
+
+#[test]
+fn masks_with_the_same_id_keep_separate_grades() {
+    let src = Rgb32f::filled(W, H, [0.18; 3]);
+    let mut s = left_mask(LocalAdjustments::default());
+    s.masks[0].grading.global.lum = 45.0;
+    let expected = shot(&src, &s);
+    let mut other = s.masks[0].clone();
+    other.grading = Default::default();
+    other.components[0].invert = true;
+    s.masks.push(other);
+    assert_eq!(shot(&src, &s).data, expected.data, "the ungraded mask must not take the grade of the first mask");
+}
+
+#[test]
 fn local_clarity_changes_only_the_visible_mask() {
     // Two identical midtone edges, well inside and well outside the mask.
     let src = Rgb32f::from_fn(W, H, |x, _| [if x % (W / 2) < W / 4 { 0.10 } else { 0.28 }; 3]);
@@ -251,6 +298,68 @@ fn two_colours() -> Rgb32f {
 }
 
 #[test]
+fn masked_hsl_changes_its_band_inside_the_mask_and_obeys_the_eye() {
+    use lightcraft_develop::Process;
+
+    let src = two_colours();
+    for process in [Process::V17, Process::LATEST] {
+        let mut settings = left_mask(LocalAdjustments::default());
+        settings.process = process.version();
+        let plain = shot(&src, &settings);
+        settings.masks[0].mixer.orange.sat = -100.0;
+        let mixed = shot(&src, &settings);
+        let (orange, blue) = (30 * W + 20, 90 * W + 20);
+        let difference = |i: usize| (0..3).map(|c| mixed.data[i][c].abs_diff(plain.data[i][c]) as u32).sum::<u32>();
+        let orange_change = difference(orange);
+        assert!(orange_change > 10 && orange_change > 3 * difference(blue), "{process:?}: {orange_change}");
+        assert_eq!(max_diff(&plain, &mixed, 150, 230), 0);
+        settings.masks[0].set_section_enabled("mixer", false);
+        assert_eq!(shot(&src, &settings).data, plain.data);
+        settings.masks[0].set_section_enabled("mixer", true);
+        assert_eq!(shot(&src, &settings).data, mixed.data);
+        settings.masks[0].visible = false;
+        assert_eq!(shot(&src, &settings).data, plain.data);
+    }
+}
+
+#[test]
+fn masked_hsl_blends_with_amount_and_composes_overlaps_in_order() {
+    let src = two_colours();
+    let (x, y) = (20, 30);
+    let sample = |s: &DevelopSettings| shot(&src, s).get(x, y);
+    let distance = |a: [u8; 4], b: [u8; 4]| (0..3).map(|c| a[c].abs_diff(b[c]) as u32).sum::<u32>();
+    let mut s = left_mask(LocalAdjustments::default());
+    let plain = sample(&s);
+    s.masks[0].mixer.orange.sat = -100.0;
+    let full = sample(&s);
+    s.masks[0].adjust.amount = 50.0;
+    let half = distance(plain, sample(&s));
+    assert!(half > 0 && half < distance(plain, full), "{plain:?} {full:?} {half}");
+    s.masks[0].adjust.amount = 0.0;
+    assert_eq!(sample(&s), plain);
+    s.masks[0].adjust.amount = 100.0;
+
+    let mut feathered = s.clone();
+    feathered.masks[0].components[0].shape = MaskShape::Linear { start: Point::new(0.02, 0.5), end: Point::new(0.15, 0.5) };
+    let feather = distance(plain, sample(&feathered));
+    assert!(feather > 0 && feather < distance(plain, full), "a feathered edge partially applies the mixer");
+
+    s.masks[0].mixer.orange.hue = 100.0;
+    let first_only = sample(&s);
+    let mut second = Mask { id: 2, mixer: Default::default(), ..s.masks[0].clone() };
+    second.mixer.orange.lum = 85.0;
+    s.masks.push(second);
+    let combined = sample(&s);
+    assert_ne!(combined, first_only, "the second mixer also affects the overlap");
+    s.masks.swap(0, 1);
+    assert_ne!(sample(&s), combined, "the overlap composes the two mixers in order");
+    s.masks[1].visible = false;
+    let second_only = sample(&s);
+    assert_ne!(second_only, combined, "hiding the first mask leaves the second one active");
+    assert_ne!(second_only, plain);
+}
+
+#[test]
 fn a_mask_point_color_moves_only_the_matching_colour_inside_the_mask() {
     let src = two_colours();
     let plain = shot(&src, &DevelopSettings::default());
@@ -295,4 +404,160 @@ fn a_mask_point_color_follows_the_mask_amount_and_its_eye() {
     assert_eq!(shot(&src, &s).data, plain.data);
     s.masks[0].set_section_enabled("pointColor", true);
     assert_eq!(shot(&src, &s).data, on.data);
+}
+
+/// A full-frame mask with `adjust` on process `p`.
+fn whole_frame(p: lightcraft_develop::Process, adjust: LocalAdjustments) -> DevelopSettings {
+    let mut s = left_mask(adjust);
+    s.process = p.version();
+    s.masks[0].components[0].shape = MaskShape::Linear { start: Point::new(1.5, 0.5), end: Point::new(1.6, 0.5) };
+    s
+}
+
+/// The samples of the scene-linear float render at `w × h`.
+fn linear_render(src: &Rgb32f, s: &DevelopSettings, (w, h): (usize, usize)) -> Vec<f32> {
+    let info = SourceInfo { raw: true, ..Default::default() };
+    let req = RenderRequest { depth: crate::OutputDepth::F32Linear, ..RenderRequest::fit(w, h) };
+    let Some(crate::DeepSamples::F32(v)) = render(src, &info, s, &req).deep.map(|d| d.samples) else { panic!("no float render") };
+    v
+}
+
+/// The mean colour over columns `x0..x1` of a `w × h` [`linear_render`]'s samples.
+fn column_mean(v: &[f32], (w, h): (usize, usize), x0: usize, x1: usize) -> [f64; 3] {
+    let mut sum = [0.0f64; 3];
+    for y in 0..h {
+        for x in x0..x1 {
+            for (c, s) in sum.iter_mut().enumerate() {
+                *s += f64::from(v[(y * w + x) * 3 + c]);
+            }
+        }
+    }
+    sum.map(|s| s / ((x1 - x0) * h) as f64)
+}
+
+/// The scene-linear float render's mean colour over columns `x0..x1`.
+fn linear_mean(src: &Rgb32f, s: &DevelopSettings, size: (usize, usize), x0: usize, x1: usize) -> [f64; 3] {
+    column_mean(&linear_render(src, s, size), size, x0, x1)
+}
+
+/// How far the colour of `m` is from that of `base` (red and blue over green).
+fn tint(m: [f64; 3], base: [f64; 3]) -> f64 {
+    (m[0] / m[1] - base[0] / base[1]).abs() + (m[2] / m[1] - base[2] / base[1]).abs()
+}
+
+/// #2866: from process V37 local Moiré and positive local Noise keep the colour of noisy shadows. V31 averaged every
+/// pixel's `rgb / Y` alike, and the darkest pixels, mostly noise over almost nothing, tinted the mask's shadows.
+#[test]
+fn local_moire_and_noise_keep_the_colour_of_noisy_shadows() {
+    use lightcraft_develop::Process;
+    // (wide enough for the weighting: below about 1 160 px uncropped its luminance blur is under a pixel, `local::chroma_plane`)
+    let (w, h) = (1280, 160);
+    // flat dark patches with shot and read noise, signed below black as a raw gives them
+    for colour in [[1.0f32, 1.0, 1.0], [0.5, 0.9, 1.7]] {
+        let src = Rgb32f::from_fn(w, h, |x, y| {
+            std::array::from_fn(|c| {
+                let v = 0.0025 * colour[c];
+                v + (2e-4 * v + 4e-6f32).sqrt() * 1.7 * noise(x, y, 10 + c as u32)
+            })
+        });
+        let plain = linear_mean(&src, &whole_frame(Process::V37, LocalAdjustments::default()), (w, h), 0, w);
+        for adjust in [LocalAdjustments { moire: 100.0, ..Default::default() }, LocalAdjustments { noise: 100.0, ..Default::default() }] {
+            let old = tint(linear_mean(&src, &whole_frame(Process::V31, adjust), (w, h), 0, w), plain);
+            let new = tint(linear_mean(&src, &whole_frame(Process::V37, adjust), (w, h), 0, w), plain);
+            assert!(new < 0.4 * old, "{colour:?}: V37 shifts the colour by {new}, V31 by {old}");
+        }
+    }
+}
+
+/// #2866: the weighting reaches no further across an edge than V31's blur: the dark side of a dark-to-bright edge
+/// takes about as much of the bright side's colour (about a fifth more at worst, as measured), and so does the darker
+/// side of an edge between saturated colours.
+#[test]
+fn local_moire_takes_no_more_colour_across_an_edge() {
+    use lightcraft_develop::Process;
+    let (w, h) = (1536, 64);
+    for (dark, bright) in [([0.005; 3], [0.5, 0.05, 0.04]), ([0.03, 0.03, 0.5], [0.5, 0.5, 0.03])] {
+        let src = Rgb32f::from_fn(w, h, |x, _| if x < w / 2 { dark } else { bright });
+        let worst = |p: Process| {
+            let plain = whole_frame(p, LocalAdjustments::default());
+            let on = whole_frame(p, LocalAdjustments { moire: 100.0, ..Default::default() });
+            let (plain, on) = (linear_render(&src, &plain, (w, h)), linear_render(&src, &on, (w, h)));
+            (w / 2 - w / 30..w / 2).map(|x| tint(column_mean(&on, (w, h), x, x + 1), column_mean(&plain, (w, h), x, x + 1))).fold(0.0, f64::max)
+        };
+        let (old, new) = (worst(Process::V31), worst(Process::V37));
+        assert!(old > 0.0 && new <= 1.3 * old, "{dark:?} | {bright:?}: V37 {new}, V31 {old}");
+    }
+}
+
+/// #2866: process V37 changes only the colour local Moiré and Noise blur: a photo without them renders as on V31.
+#[test]
+fn a_photo_without_local_moire_or_noise_renders_as_on_v31() {
+    use lightcraft_develop::Process;
+    let src = Rgb32f::from_fn(W, H, |x, y| [0.02 + 0.3 * x as f32 / W as f32, 0.1 * (1.0 + 0.2 * noise(x, y, 3)), 0.05]);
+    for adjust in
+        [LocalAdjustments { exposure: 0.7, saturation: -30.0, ..Default::default() }, LocalAdjustments { noise: -50.0, ..Default::default() }]
+    {
+        let at = |p: Process| shot(&src, &whole_frame(p, adjust)).data;
+        assert!(at(Process::V31) == at(Process::V37), "{adjust:?}");
+    }
+}
+
+/// #2866: a fit-size render (the preview) and the full size (the export) of a noisy dark patch under local Moiré get the
+/// same mean colour from process V37. On V31 the full size took the tint of its noisiest pixels and the fit size, whose
+/// resampling had averaged them, did not.
+#[test]
+fn a_fit_render_and_the_full_size_of_noisy_shadows_get_the_same_colour() {
+    use lightcraft_develop::Process;
+    let (w, h) = (2400, 240);
+    let colour = [0.5f32, 0.9, 1.7];
+    let src = Rgb32f::from_fn(w, h, |x, y| {
+        std::array::from_fn(|c| {
+            let v = 0.0025 * colour[c];
+            v + (2e-4 * v + 4e-6f32).sqrt() * 1.7 * noise(x, y, 20 + c as u32)
+        })
+    });
+    let apart = |p: Process| {
+        let s = whole_frame(p, LocalAdjustments { moire: 100.0, ..Default::default() });
+        let (fit, full) = (linear_mean(&src, &s, (w / 3, h / 3), 0, w / 3), linear_mean(&src, &s, (w, h), 0, w));
+        tint(fit, full)
+    };
+    let (old, new) = (apart(Process::V31), apart(Process::V37));
+    assert!(new < 0.25 * old, "fit vs full size: V37 {new}, V31 {old}");
+}
+
+/// #2866: the largest long edge whose local Moiré luminance blur blurs nothing (`local::chroma_weighted`), found
+/// from the planes the render asks for.
+fn widest_unweighted_moire(h: usize) -> usize {
+    use lightcraft_develop::Process;
+    let s = whole_frame(Process::V37, LocalAdjustments { moire: 100.0, ..Default::default() });
+    let weighted = |w: usize| {
+        let sg = crate::local::plane_sigmas(&s, w as f64, w as f64, crate::Quality::Full, false).chroma.expect("a chroma plane");
+        crate::local::chroma_weighted(&s, sg, w, h)
+    };
+    let w = (2..4000).find(|&w| weighted(w)).expect("weighted at some size") - 1;
+    assert!((w + 1..w + 200).all(weighted), "weighted from {} on", w + 1);
+
+    w
+}
+
+/// #2866: where process V37's luminance blur blurs nothing (an uncropped render under about 1 160 px), local Moiré renders as on
+/// V31, black pixels included: with each pixel's weight 1 but a black pixel's 0, the grey between black columns took
+/// the full colour of grey where V31 averaged it with black's none. Just above, the weighting is on.
+#[test]
+fn local_moire_renders_as_v31_where_its_luminance_blur_blurs_nothing() {
+    use lightcraft_develop::Process;
+    let h = 32;
+    let edge = widest_unweighted_moire(h);
+    let render_at = |p: Process, w: usize| {
+        let src = Rgb32f::from_fn(w, h, |x, _| if x % 2 == 0 { [0.0; 3] } else { [0.1; 3] });
+        let s = whole_frame(p, LocalAdjustments { moire: 100.0, ..Default::default() });
+        let info = SourceInfo { raw: true, ..Default::default() };
+        let req = RenderRequest { depth: crate::OutputDepth::F32Linear, ..RenderRequest::fit(w, h) };
+        match render(&src, &info, &s, &req).deep.map(|d| d.samples) {
+            Some(crate::DeepSamples::F32(v)) => v,
+            _ => panic!("no float render"),
+        }
+    };
+    assert!(render_at(Process::V31, edge) == render_at(Process::V37, edge), "{edge} px: V37 differs from V31");
+    assert!(render_at(Process::V31, edge + 1) != render_at(Process::V37, edge + 1), "{} px: V37 renders as V31", edge + 1);
 }

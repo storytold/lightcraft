@@ -47,29 +47,30 @@ pub(crate) struct PlacedSidecar {
     pub stem: bool,
 }
 
-/// Which file a path held when [`place`] made it: its inode on Unix, else its size and modification time. A file another
-/// process put at the same path afterwards has another one.
+/// Which file a path held when an import made it: its size and modification time, and on Unix its inode too. It tells most
+/// other files apart without a read, not all: a program can write as many bytes into the same file and set the time back.
+/// So nothing is removed on it alone: the content is compared too ([`rollback`], [`remove_written`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FileId {
     #[cfg(unix)]
     inode: (u64, u64),
-    #[cfg(not(unix))]
-    made: (u64, Option<std::time::SystemTime>),
+    size: u64,
+    modified: Option<std::time::SystemTime>,
 }
 
 impl FileId {
     /// The identity of the file at `path`, as it is now (`None`: it can't be read).
     pub(crate) fn of(path: &Path) -> Option<FileId> {
         let m = fs::symlink_metadata(path).ok()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            Some(FileId { inode: (m.dev(), m.ino()) })
-        }
-        #[cfg(not(unix))]
-        {
-            Some(FileId { made: (m.len(), m.modified().ok()) })
-        }
+        Some(FileId {
+            #[cfg(unix)]
+            inode: {
+                use std::os::unix::fs::MetadataExt;
+                (m.dev(), m.ino())
+            },
+            size: m.len(),
+            modified: m.modified().ok(),
+        })
     }
 }
 
@@ -185,6 +186,8 @@ pub(crate) fn inside(path: &Path, dir: &Path) -> bool {
 /// (`C:\…`, `\\server\share\…`), never the `\\?\` form canonicalizing gives, so a path whose first
 /// folder exists and one whose first folder doesn't compare alike.
 pub(crate) fn resolved(path: &Path) -> PathBuf {
+    #[cfg(test)]
+    RESOLVED.with(|n| n.set(n.get() + 1));
     let abs =
         if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().map(|d| d.join(path)).unwrap_or_else(|_| path.to_path_buf()) };
     let abs = plain_prefix(abs);
@@ -213,6 +216,90 @@ pub(crate) fn resolved(path: &Path) -> PathBuf {
 pub(crate) fn compare_key(path: &Path) -> PathBuf {
     let r = resolved(path);
     if cfg!(windows) { PathBuf::from(r.to_string_lossy().to_lowercase()) } else { r }
+}
+
+/// [`compare_key`] for many files: each folder is resolved once, in `parents`, and a file's key is that folder's
+/// with the file's own name resolved on it, which is what [`resolved`] ends with. Asking a network share about
+/// every folder level of every file made thousands of files wait minutes. A folder that doesn't exist yet is
+/// not kept: it may be made, or be made a link, before the next file asks.
+pub(crate) fn compare_key_in(path: &Path, parents: &mut std::collections::HashMap<PathBuf, PathBuf>) -> PathBuf {
+    #[cfg(test)]
+    RESOLVED.with(|n| n.set(n.get() + 1));
+    let abs =
+        if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().map(|d| d.join(path)).unwrap_or_else(|_| path.to_path_buf()) };
+    let (Some(parent), Some(name)) = (abs.parent(), abs.file_name()) else { return compare_key(path) };
+    let folder = match parents.get(parent) {
+        Some(folder) => folder.clone(),
+        None => {
+            let folder = resolved(parent);
+            if parent.exists() {
+                parents.insert(parent.to_path_buf(), folder.clone());
+            }
+            folder
+        }
+    };
+    let mut out = folder;
+    out.push(name);
+    if let Ok(real) = fs::canonicalize(&out) {
+        out = plain_prefix(real);
+    }
+    if cfg!(windows) { PathBuf::from(out.to_string_lossy().to_lowercase()) } else { out }
+}
+
+/// Does `a` equal `b`, sit inside `b`, or contain `b` (once symlinks and `..` are resolved),
+/// including when the two reach the same directory through equal-root mount aliases (same device
+/// and inode on Unix, or full 128-bit file ID / legacy volume+index on Windows)?
+/// Bind mounts of a destination subtree (e.g. `/mnt/alias` mounted from `/photos/2024`) are not
+/// detected here because that would require OS mount-table inspection or a probe file.
+pub(crate) fn folders_overlap(a: &Path, b: &Path) -> bool {
+    folders_overlap_with(a, b, lightcraft_catalog::safe_file::same_file_identity)
+}
+
+pub(crate) fn folders_overlap_with(a: &Path, b: &Path, same_id: impl Fn(&Path, &Path) -> Option<bool>) -> bool {
+    let (a_key, b_key) = (compare_key(a), compare_key(b));
+    if a_key.starts_with(&b_key) || b_key.starts_with(&a_key) {
+        return true;
+    }
+    let (a_res, b_res) = (resolved(a), resolved(b));
+    inside_by_id(&a_res, &b_res, &same_id) || inside_by_id(&b_res, &a_res, &same_id)
+}
+
+fn inside_by_id(a: &Path, b: &Path, same_id: impl Fn(&Path, &Path) -> Option<bool>) -> bool {
+    let Some((b_base, b_tail)) = existing_base_and_tail(b) else { return false };
+    a.ancestors().any(|cand| strip_tail(cand, &b_tail).is_some_and(|a_base| same_id(a_base, b_base) == Some(true)))
+}
+
+fn existing_base_and_tail(path: &Path) -> Option<(&Path, Vec<std::path::Component<'_>>)> {
+    let mut tail = Vec::new();
+    let mut cur = path;
+    loop {
+        if fs::metadata(cur).is_ok() {
+            tail.reverse();
+            return Some((cur, tail));
+        }
+        let last = cur.components().next_back()?;
+        if !matches!(last, std::path::Component::Normal(_)) {
+            return None;
+        }
+        tail.push(last);
+        cur = cur.parent()?;
+    }
+}
+
+fn strip_tail<'a>(mut path: &'a Path, tail: &[std::path::Component<'_>]) -> Option<&'a Path> {
+    for &expected in tail.iter().rev() {
+        let actual = path.components().next_back()?;
+        if !component_eq(actual, expected) {
+            return None;
+        }
+        path = path.parent()?;
+    }
+    Some(path)
+}
+
+fn component_eq(a: std::path::Component<'_>, b: std::path::Component<'_>) -> bool {
+    let (std::path::Component::Normal(x), std::path::Component::Normal(y)) = (a, b) else { return false };
+    if cfg!(windows) { x.to_string_lossy().to_lowercase() == y.to_string_lossy().to_lowercase() } else { x == y }
 }
 
 /// A Windows `\\?\C:\…` or `\\?\UNC\server\…` path in its plain form (`C:\…`, `\\server\…`); any
@@ -351,8 +438,10 @@ pub(crate) fn copy_new(src: &Path, dir: &Path, name: &str, expect: Option<lightc
 /// put at a place inside `root`, to the same place inside `backup` — the same folders and the same
 /// name, so the backup mirrors the destination. It gets the checks of [`copy_new`] (a new file,
 /// synced to disk, verified against `expect` or byte for byte against `file`; a bad copy is
-/// removed), but never another name: a file already there with the same bytes counts as the
-/// backup, and one with other bytes is left alone and reported. Returns the backup's path, and whether this call made
+/// removed), but never another name: a separate file already there with the same bytes counts as
+/// the backup, and one with other bytes is left alone and reported. A file there that is the same
+/// file on disk as `file` (same identity: a hard link, or the file reached through a second mount)
+/// is refused, whatever its bytes. Returns the backup's path, and whether this call made
 /// it (`false`: an identical file was already there).
 pub(crate) fn backup_copy(file: &Path, root: &Path, backup: &Path, expect: Option<lightcraft_preview::Hash128>) -> Result<(PathBuf, bool), String> {
     let rel = file.strip_prefix(root).map_err(|_| format!("{} is not inside {}: no backup copy was made", file.display(), root.display()))?;
@@ -374,11 +463,16 @@ pub(crate) fn backup_copy(file: &Path, root: &Path, backup: &Path, expect: Optio
     }
     match r {
         Ok(_) => Ok((dst, true)),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => match same_bytes(file, &dst) {
-            Ok(true) => Ok((dst, false)),
-            Ok(false) => Err(format!("a different file is already at {}: it was left as it is, and no backup copy was made", dst.display())),
-            Err(e) => Err(format!("backup copy: {}: {e}", dst.display())),
-        },
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            if lightcraft_catalog::safe_file::same_file_identity(file, &dst) == Some(true) {
+                return Err(format!("the backup's place {} is the file being imported or its copy: no backup copy was made", dst.display()));
+            }
+            match same_bytes(file, &dst) {
+                Ok(true) => Ok((dst, false)),
+                Ok(false) => Err(format!("a different file is already at {}: it was left as it is, and no backup copy was made", dst.display())),
+                Err(e) => Err(format!("backup copy: {}: {e}", dst.display())),
+            }
+        }
         Err(e) => Err(format!("backup copy to {}: {e}", dst.display())),
     }
 }
@@ -399,6 +493,9 @@ fn sidecar_backup_intact(sc: &PlacedSidecar, backup: &Path) -> Result<(), String
 }
 
 fn same_backup(placed: &Path, copy: &Path) -> Result<(), String> {
+    if lightcraft_catalog::safe_file::same_file_identity(placed, copy) == Some(true) {
+        return Err(format!("the backup copy {} is the placed file itself", copy.display()));
+    }
     match same_bytes(placed, copy) {
         Ok(true) => Ok(()),
         Ok(false) => Err(format!("the backup copy {} changed", copy.display())),
@@ -406,55 +503,214 @@ fn same_backup(placed: &Path, copy: &Path) -> Result<(), String> {
     }
 }
 
-/// Undo a [`place`]: remove what it created at the destination (the sources were never touched). A file that is
-/// not the one placed (another process replaced it since) is left where it is.
-pub(crate) fn rollback(p: &Placed) {
-    let remove = |path: &Path, made: &Option<FileId>| {
-        if made.is_some() && FileId::of(path) == *made {
-            let _ = fs::remove_file(path);
-        } else {
-            log::warn!("import: {} is not the file placed there any more: left in place", path.display());
-        }
-    };
-    for sc in p.sidecars.iter().filter(|s| s.created) {
-        remove(&sc.dst, &sc.made);
-    }
-    remove(&p.dst, &p.made);
+/// Undo a [`place`]: remove what it created at the destination (the sources were never touched). A file is removed only
+/// while its source still holds the same bytes, so nothing is lost with it: one that another process changed or replaced
+/// since, or whose source is gone, stays where it is. Returns the files that stay.
+pub(crate) fn rollback(p: &Placed) -> Vec<PathBuf> {
+    rollback_claimed(p, &mut |remove| remove())
 }
 
-/// A file an import wrote at `path` (a Copy's photo, a backup copy), with its identity as written.
+/// [`rollback`] whose last checks and removal of each file run inside `claim`, which may refuse them (`false`: the file
+/// stays). The files are read before that.
+pub(crate) fn rollback_claimed(p: &Placed, claim: &mut dyn FnMut(&mut dyn FnMut() -> bool) -> bool) -> Vec<PathBuf> {
+    let sidecars = p.sidecars.iter().filter(|s| s.created).map(|s| (&s.src, &s.dst, &s.made));
+    let mut left = Vec::new();
+    for (src, dst, made) in sidecars.chain([(&p.src, &p.dst, &p.made)]) {
+        let same = |original: &mut File| {
+            // (a hard link [`place`] made: one file, nothing to compare)
+            lightcraft_catalog::safe_file::names_handle(dst, original)
+                || open_input(dst).is_ok_and(|(mut copy, _)| same_open_bytes(original, &mut copy, None).unwrap_or(false))
+        };
+        let spare = find_ours(dst, made.as_ref(), src, same);
+        if !spare.map_or_else(|| is_gone(dst), |spare| claim(&mut || spare.remove())) {
+            left.push(dst.clone());
+        }
+    }
+    left
+}
+
+/// The file another one was made from, held open while the two are compared. A program can remove or replace it meanwhile:
+/// the open file still gives the old bytes, so [`HeldOriginal::still_there`] looks at its path again.
+#[derive(Debug)]
+struct HeldOriginal {
+    path: PathBuf,
+    /// Where `path` leads (it may be a link).
+    real: PathBuf,
+    file: File,
+    stamp: crate::import::RestoreStamp,
+}
+
+impl HeldOriginal {
+    /// `None`: it can't be read, or it is by now a link to `copy` and so no second copy of its bytes.
+    fn open(path: &Path, copy: &Path) -> Option<Self> {
+        let real = fs::canonicalize(path).ok()?;
+        if fs::canonicalize(copy).ok()? == real {
+            return None;
+        }
+        let (file, _) = open_input(&real).ok()?;
+        let stamp = crate::import::RestoreStamp::from_metadata(file.metadata().ok()?)?;
+        Some(HeldOriginal { path: path.to_path_buf(), real, file, stamp })
+    }
+
+    /// Whether the path still leads to the file that was opened, and nothing wrote to it since.
+    fn still_there(&self) -> bool {
+        fs::canonicalize(&self.path).is_ok_and(|p| p == self.real)
+            && lightcraft_catalog::safe_file::names_handle(&self.real, &self.file)
+            && self.file.metadata().ok().and_then(crate::import::RestoreStamp::from_metadata) == Some(self.stamp)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Called with the original's path once a file and its original were compared, before the file is removed; with the
+    /// file's own path when its original is gone (tests only).
+    pub(crate) static COMPARED: std::cell::RefCell<Option<Box<dyn FnMut(&Path)>>> = const { std::cell::RefCell::new(None) };
+    /// How many paths this thread asked the disk to resolve (tests only).
+    pub(crate) static RESOLVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A file found to be a spare copy an import made. Its contents were compared, which takes long enough for either file to
+/// be replaced, so [`Spare::remove`] looks at both again.
+#[derive(Debug)]
+pub(crate) struct Spare {
+    path: PathBuf,
+    made: FileId,
+    /// `None`: a temporary original that is gone, so no one misses the copy.
+    original: Option<HeldOriginal>,
+}
+
+impl Spare {
+    /// `false`: the file stays (and the log says so).
+    pub(crate) fn remove(&self) -> bool {
+        let removed = FileId::of(&self.path).as_ref() == Some(&self.made)
+            && self.original.as_ref().is_none_or(HeldOriginal::still_there)
+            && fs::remove_file(&self.path).inspect_err(|e| log::warn!("import: {} could not be removed: {e}", self.path.display())).is_ok();
+        if !removed {
+            log_left(&self.path);
+        }
+        removed
+    }
+}
+
+fn log_left(path: &Path) {
+    log::warn!("import: {} is not known to be a spare copy the import made: left in place", path.display());
+}
+
+fn is_gone(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+}
+
+/// The file at `path` when it is still `made`, and `same_content` finds in `original` (open, at its start) what makes it
+/// safe to remove. `None`: it stays (and the log says so, unless it is gone already).
+fn find_ours(path: &Path, made: Option<&FileId>, original: &Path, same_content: impl FnOnce(&mut File) -> bool) -> Option<Spare> {
+    if is_gone(path) {
+        return None;
+    }
+    let made = made.filter(|made| FileId::of(path).as_ref() == Some(made));
+    let held = made.and_then(|_| HeldOriginal::open(original, path));
+    let held = held.and_then(|mut held| same_content(&mut held.file).then_some(held));
+    #[cfg(test)]
+    COMPARED.with_borrow_mut(|f| f.iter_mut().for_each(|f| f(original)));
+    let spare = made.zip(held).map(|(made, held)| Spare { path: path.to_path_buf(), made: made.clone(), original: Some(held) });
+    if spare.is_none() {
+        log_left(path);
+    }
+    spare
+}
+
+/// The file an import made another one from, with its content as the import read it.
+#[derive(Clone, Debug)]
+pub(crate) struct Original {
+    pub path: PathBuf,
+    /// `None`: not known, so nothing made from it is removed.
+    pub content: Option<lightcraft_preview::Hash128>,
+    /// A temporary download the import removes itself (`ImportOptions::temporary_sources`): its absence says nothing
+    /// about the copy, which is no one's last copy of the photo.
+    pub temporary: bool,
+}
+
+/// A file an import wrote at `path` (a Copy's photo, a backup copy), with its identity and content as written, and what it
+/// was made from.
 #[derive(Clone, Debug)]
 pub(crate) struct Written {
     pub path: PathBuf,
     pub made: FileId,
+    pub content: lightcraft_preview::Hash128,
+    pub original: Original,
 }
 
 impl Written {
-    /// The file at `path`, as it is now, just written by the caller (`None`: it can't be read).
-    pub(crate) fn of(path: &Path) -> Option<Written> {
-        Some(Written { path: path.to_path_buf(), made: FileId::of(path)? })
+    /// The file at `path`, just written by the caller with the bytes of `original`, of the hash `content`; without one the
+    /// file is read (`None`: it can't be).
+    pub(crate) fn copy_of(original: &Path, path: &Path, content: Option<lightcraft_preview::Hash128>) -> Option<Written> {
+        let content = content.or_else(|| hash_file(path).ok());
+        Written::made_from(&Original { path: original.to_path_buf(), content, temporary: false }, path, content)
+    }
+
+    /// [`Written::copy_of`] for a file that may have other bytes than its original (a DNG made from a raw).
+    pub(crate) fn made_from(original: &Original, path: &Path, content: Option<lightcraft_preview::Hash128>) -> Option<Written> {
+        let made = FileId::of(path)?;
+        let content = content.or_else(|| hash_file(path).ok())?;
+        Some(Written { path: path.to_path_buf(), made, content, original: original.clone() })
     }
 }
 
-/// Undo what an import wrote with [`Written`]: remove each file that is still the one written. A file another process
-/// put there since is left where it is.
-pub(crate) fn remove_written(files: &[Written]) {
-    for w in files {
-        if FileId::of(&w.path).as_ref() == Some(&w.made) {
-            if let Err(e) = fs::remove_file(&w.path) {
-                log::warn!("import: {} could not be removed after the cancel: {e}", w.path.display());
-            }
-        } else {
-            log::warn!("import: {} is not the file written there any more: left in place", w.path.display());
-        }
+impl Written {
+    /// This file, made from a temporary download when `temporary` ([`Original::temporary`]).
+    pub(crate) fn with_temporary_original(mut self, temporary: bool) -> Written {
+        self.original.temporary |= temporary;
+        self
+    }
+
+    /// The file `dst` that [`place`] made (identified by `made`) from `src`, for a cleanup that removes it only while both
+    /// still hold the same bytes. `None`: either can't be read now, or they differ, so nothing is removed on its account.
+    pub(crate) fn placed(src: &Path, dst: &Path, made: FileId) -> Option<Written> {
+        let content = hash_file(dst).ok()?;
+        (hash_file(src).ok()? == content).then(|| Written {
+            path: dst.to_path_buf(),
+            made,
+            content,
+            original: Original { path: src.to_path_buf(), content: Some(content), temporary: false },
+        })
     }
 }
 
-/// Remove a placed photo's source (its catalog record is committed and saved): only when the
-/// destination is still there with the same bytes. `Err` = the source was kept (why). Its sidecars
-/// go afterwards ([`finish_sidecars`]).
-pub(crate) fn finish(p: &Placed) -> Result<(), String> {
-    // compare the bytes now: either file may have changed since the copy was verified
+/// Undo what an import wrote with [`Written`]: remove each file that is still the one written, content included, while its
+/// original still holds what the import read. A file another process changed or put there since is left where it is, and so
+/// is one whose original is gone or was replaced: it may be the last copy. Returns the files that stay.
+pub(crate) fn remove_written(files: &[Written]) -> Vec<PathBuf> {
+    let stays = |w: &&Written| !find_spare(w).map_or_else(|| is_gone(&w.path), |spare| spare.remove());
+    files.iter().filter(stays).map(|w| w.path.clone()).collect()
+}
+
+/// The reading half of [`remove_written`], for one file. `None`: it stays, or it is gone already.
+pub(crate) fn find_spare(w: &Written) -> Option<Spare> {
+    if w.original.temporary && is_gone(&w.original.path) {
+        return find_orphan(w);
+    }
+    let same = |original: &mut File| {
+        hash_file(&w.path).is_ok_and(|h| h == w.content) && w.original.content.is_some_and(|c| hash_open_file(original).is_ok_and(|h| h == c))
+    };
+    find_ours(&w.path, Some(&w.made), &w.original.path, same)
+}
+
+/// `w`, whose temporary original is gone, when it is still the file written (identity and content): a copy no catalog
+/// record joined has no other use.
+fn find_orphan(w: &Written) -> Option<Spare> {
+    if is_gone(&w.path) {
+        return None;
+    }
+    let same = FileId::of(&w.path).as_ref() == Some(&w.made) && hash_file(&w.path).is_ok_and(|h| h == w.content);
+    #[cfg(test)]
+    COMPARED.with_borrow_mut(|f| f.iter_mut().for_each(|f| f(&w.path)));
+    if !same {
+        log_left(&w.path);
+    }
+    same.then(|| Spare { path: w.path.clone(), made: w.made.clone(), original: None })
+}
+
+/// Verify that a placed photo's destination is still a regular file matching its source bytes.
+pub(crate) fn destination_intact(p: &Placed) -> Result<(), String> {
     let same = match (fs::metadata(&p.src), fs::metadata(&p.dst)) {
         (Ok(s), Ok(d)) => s.is_file() && d.is_file() && same_bytes(&p.src, &p.dst).unwrap_or(false),
         _ => false,
@@ -462,6 +718,15 @@ pub(crate) fn finish(p: &Placed) -> Result<(), String> {
     if !same {
         return Err(format!("{} is missing or changed: the original is kept", p.dst.display()));
     }
+    Ok(())
+}
+
+/// Remove a placed photo's source (its catalog record is committed and saved): only when the
+/// destination is still there with the same bytes. `Err` = the source was kept (why). Its sidecars
+/// go afterwards ([`finish_sidecars`]).
+pub(crate) fn finish(p: &Placed) -> Result<(), String> {
+    // compare the bytes now: either file may have changed since the copy was verified
+    destination_intact(p)?;
     if injected(Fault::FailRemove) {
         return Err("could not remove the original (injected): it stays where it was".into());
     }
@@ -553,7 +818,8 @@ pub(crate) fn copy_verified(src: &Path, dst: &Path, expect: Option<lightcraft_pr
         if injected(Fault::Corrupt) {
             out.write_all(b"!")?;
         }
-        out.sync_all()?;
+        // (an SMB share mounted by macOS refuses the full flush, issue #7641)
+        lightcraft_catalog::safe_file::sync_file(&out)?;
         if let Ok(m) = fs::metadata(src).and_then(|m| m.modified()) {
             let _ = out.set_modified(m);
         }
@@ -632,7 +898,11 @@ pub(crate) fn hash_file(path: &Path) -> io::Result<lightcraft_preview::Hash128> 
     hash_open_file(&mut f)
 }
 
-fn hash_open_file(f: &mut File) -> io::Result<lightcraft_preview::Hash128> {
+pub(crate) fn hash_open_file(f: &mut File) -> io::Result<lightcraft_preview::Hash128> {
+    hash_open_file_with(f, || Ok(()))
+}
+
+pub(crate) fn hash_open_file_with(f: &mut File, mut after_chunk: impl FnMut() -> io::Result<()>) -> io::Result<lightcraft_preview::Hash128> {
     let mut h = lightcraft_preview::Hasher128::new();
     let mut buf = vec![0u8; 1 << 20];
     loop {
@@ -641,6 +911,7 @@ fn hash_open_file(f: &mut File) -> io::Result<lightcraft_preview::Hash128> {
             return Ok(h.finish());
         }
         h.update(buf.get(..n).unwrap_or(&[]));
+        after_chunk()?;
     }
 }
 

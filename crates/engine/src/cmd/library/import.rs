@@ -7,10 +7,20 @@ pub fn list_auto_import_folder(folder: &str) -> std::result::Result<Vec<(String,
     let rd = std::fs::read_dir(folder).map_err(|e| format!("{folder}: {e}"))?;
     Ok(rd
         .flatten()
+        // (a dot name is hidden without reading anything)
         .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
         .filter_map(|e| {
-            let m = std::fs::metadata(e.path()).ok()?;
-            m.is_file().then(|| (e.path().to_string_lossy().to_string(), m.len()))
+            let path = e.path();
+            // through a link: its target's type and size
+            let m = std::fs::metadata(&path).ok().filter(|m| m.is_file())?;
+            // but a link's own hidden attribute, not its target's, as in a folder walk; any other
+            // file's is in the metadata just read (an entry of unknown type may be a link)
+            let hidden = if e.file_type().map_or(true, |t| t.is_symlink()) {
+                crate::walk::is_hidden_entry(&e)
+            } else {
+                crate::walk::is_hidden_with(&path, &m)
+            };
+            (!hidden).then(|| (path.to_string_lossy().to_string(), m.len()))
         })
         .collect())
 }
@@ -125,6 +135,7 @@ pub fn import_params(s: &Session, p: &Value) -> Result<ImportRequest> {
         watch,
         on_deleted,
         mode,
+        temporary_sources: false,
         preset,
         keywords,
         destination: str_param(p, "destination").map(str::to_string),
@@ -137,11 +148,12 @@ pub fn import_params(s: &Session, p: &Value) -> Result<ImportRequest> {
         convert_dng: bool_or(p, "dng", false),
         backup,
         local,
+        headers_only: false,
         // (only the Lightroom import makes records of duplicates)
         read_duplicates: false,
         recipe: crate::cmd::recipe_param(p, "library.import")?,
     };
-    // (here, not only when the import starts: the dialog creates a new album after this check)
+    // (here, not only when the import starts: the dialog stays open when this check refuses it)
     if let Some(e) = crate::import::backup_refusal(s, &opts) {
         return Err(bad("library.import", e));
     }
@@ -171,6 +183,24 @@ pub fn import_batch_done(s: &mut Session, report: crate::import::ImportReport, m
         s.selection = Selection::single(PhotoId(imported[0]));
         s.execute("album.addPhotos", &json!({"id": a, "ids": imported}))?;
         report["album"] = json!(a);
+    }
+    Ok(report)
+}
+
+/// What every finished `library.import` does: the whole import is one undo step ("Add N Photos"),
+/// and the first photo it brought in becomes the selection. The app's import task and the
+/// background Immich import commit their batches through this too.
+pub fn import_finished(s: &mut Session, commit0: u64, report: Value) -> Result<Value> {
+    // one undo step for the whole import. The undo list is capped, so its length can't show how
+    // many steps the import just made; the session's monotonic commit counter can.
+    let ids_of = |k: &str| -> Vec<u64> { report[k].as_array().map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default() };
+    let (imported, restored) = (ids_of("imported"), ids_of("restored"));
+    let n = usize::try_from(s.commits().wrapping_sub(commit0)).unwrap_or(usize::MAX);
+    let (verb, count) = if imported.is_empty() && !restored.is_empty() { ("Restore", restored.len()) } else { ("Add", imported.len()) };
+    s.merge_undo(n, &format!("{verb} {count} Photo{}", if count == 1 { "" } else { "s" }));
+    let imported = if imported.is_empty() { restored } else { imported };
+    if let Some(f) = imported.first() {
+        s.selection = Selection::single(PhotoId(*f));
     }
     Ok(report)
 }

@@ -110,6 +110,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("map.style5", "Map Style 5", None, ""),
     ("map.style6", "Map Style 6", None, ""),
     ("view.person", "Show Person", None, ""),
+    // the Sort menu in the People view's header
+    ("people.sort", "Sort People", None, ""),
     ("view.faceBoxes", "Face Boxes", None, "View>Loupe Overlay"),
     ("view.focusPoint", "Focus Point", Some("Alt+F"), "View>Loupe Overlay"),
     ("view.zoomToFocus", "Zoom to Focus Point", None, "View>Loupe Overlay"),
@@ -156,6 +158,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.histogram", "Histogram", Some("Cmd+Shift+H"), "Window"),
     ("view.setHistogram", "Set Histogram Mode and Channels", None, ""),
     ("view.pixelValues", "Pixel Values", None, "Window"),
+    // {add?: [x, y], move?: {point, at}, remove?: point, clear?: true}: the points pinned on the active photo
+    ("view.pixelPins", "Pinned Pixel Values", None, ""),
     ("view.vectorscope", "Vectorscope", None, "Window"),
     ("view.waveform", "Waveform", None, "Window"),
     // {scope: vectorscope | waveform}: the scope in front of the tabs under the histogram (one that is on)
@@ -194,6 +198,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.infoSelectedPhotos", "Show Metadata for Selected Photos", None, ""),
     ("view.fullScreenPreview", "Full Screen Preview", Some("F"), "View"),
     ("view.lightsOut", "Lights Out", Some("Shift+L"), "View"),
+    // {color?: theme|black|darkGray|mediumGray|lightGray|white}; {} reads it (issue #4102)
+    ("view.loupeBackground", "Loupe Background", None, ""),
     // macOS: the system's own key for window full screen (⌃⌘F, 🌐F on newer keyboards)
     ("view.enterFullScreen", "Enter Full Screen", Some(if cfg!(target_os = "macos") { "Ctrl+Cmd+F" } else { "Cmd+Shift+F" }), "View"),
     ("view.infoOverlay", "Cycle Info Overlay", Some("Cmd+I"), "View>Loupe Overlay"),
@@ -204,7 +210,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.layoutImageMatte", "Layout Image Matte", None, ""),
     ("view.navigator", "Navigator", None, "Window"),
     ("panel.edit", "Edit Panel", Some("E"), "Window"),
-    ("panel.profiles", "Profile Browser", None, "Window"),
+    ("panel.profiles", "Profile Browser", Some("Alt+Shift+P"), "Window"),
     ("panel.crop", "Crop & Geometry", Some("C"), "Window"),
     ("panel.remove", "Remove", Some("H"), "Window"),
     ("panel.masking", "Masking", Some("M"), "Window"),
@@ -306,6 +312,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     // {path?, into?: open | new, name?, location?, fileTypes?}: asks where the catalog goes unless `into` (or
     // Settings) says (#2672, `lightroom_destination`)
     ("file.importLightroom", "Import Lightroom Catalog…", None, "File"),
+    ("file.importImmich", "Import from Photo Server…", None, "File"),
     ("file.addFromDevice", "Import from Device", None, ""),
     ("file.findMissing", "Find Missing Photos…", None, "File"),
     ("file.findMissingOnOtherDrives", "Find Missing Photos on Other Drives", None, "File"),

@@ -52,7 +52,14 @@ fn processes_before_v7_keep_the_value_noise() {
             | Process::V28
             | Process::V30
             | Process::V31
-            | Process::V38 => {
+            | Process::V37
+            | Process::V41
+            | Process::V48
+            | Process::V49
+            | Process::V50
+            | Process::V52
+            | Process::V53
+            | Process::V58 => {
                 assert!(matches!(model, Some(GrainModel::Crystal(_))), "{p:?}")
             }
         }

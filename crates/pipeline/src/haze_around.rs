@@ -1,4 +1,4 @@
-//! Process V38 Dehaze judges the haze at a pixel by the light around it (issue #2369).
+//! Process V58 Dehaze judges the haze at a pixel by the light around it (issue #2369).
 //!
 //! The haze follows three levels: the pixel's own, the darkest light close by, and the average light of the wider area.
 //! Haze adds light everywhere, so where a dark spot is close by there is little of it, however bright the pixel itself
@@ -13,7 +13,7 @@
 //! those of He, Sun and Tang, "Single Image Haze Removal Using Dark Channel Prior" (CVPR 2009), and the filter is their
 //! "Guided Image Filtering" (ECCV 2010), sampled small as in the "Fast Guided Filter" (2015). The combination of the
 //! three levels and the constants are LightCraft's own low-parameter model, tuned against single-slider measurements of
-//! Lightroom Classic recorded in a behaviour specification; none of the measurements are in this repository.
+//! Lightroom 10.1 (not Classic) recorded in a behaviour specification; none of the measurements are in this repository.
 //!
 //! The levels come from the same whole-frame proxy as V30's ([`crate::haze`]), so a preview, a zoomed window and an
 //! export share them, on the CPU and the GPU. Everything is relative to the photo's own levels: scaling the light

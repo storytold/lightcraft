@@ -65,11 +65,22 @@ When a library opens, LightCraft also checks automatic profiles that have only a
 database has calibration data for both. It keeps the existing correction unless the file yields both. An offline
 original is tried again when available. If a full read cannot complete the profile, LightCraft remembers that
 result until the database or lookup rules change. This check leaves file corrections and hand-picked profiles alone.
+
+The same sweep checks once whether a DNG with a database profile is a merged panorama (see
+[What is applied](#what-is-applied)), even if that profile is complete. A merged one loses the database profile, or
+takes the file's own correction if it has one; its develop settings stay. A single frame keeps its profile. A
+successful result is remembered, whatever the database version, so later opens don't read the file for it again.
+A check that cannot read the original whole keeps the profile and is tried again at a later open. When this check,
+the lookup of a missing or partial profile, or a database replacement finds that the DNG is no longer the file the
+catalog records, LightCraft remembers that and leaves the merge check to **Reload from Disk** or relinking; the check
+itself keeps the profile.
+
 Strong shading that these library-wide checks find is not saved while the library's format upgrade is deferred; it is
 tried again after the upgrade.
 
 For automation, `library.refreshLensProfiles` requires `all: true` to replace or remove an existing database
-correction, even when the desktop app has an unfinished replacement for that photo. A successful replacement
+correction, even when the desktop app has an unfinished replacement for that photo; the exception is a merged
+panorama that the merge check of a call without `ids` finds. A successful replacement
 supersedes the older queued lookup, including when the command uses a different database.
 Use `lens.downloadDatabase` to download and select the database and `lens.databaseStatus` to check its status.
 
@@ -79,8 +90,10 @@ and thumbnail cache keys, so a changed profile never shows an old cached render.
 the file as before.
 
 The Optics panel says which profile is loaded: "Profile: from the file", "Profile: <lens> (lens database)", or
-"No lens profile found for <lens>". A profile is never copied between photos: presets, Copy / Paste, Sync and Auto
-Sync carry Enable Lens Corrections and its amounts, and each photo keeps the profile of its own lens
+"No lens profile found for <lens>". For a merged panorama without a profile it says "Merged panorama. Skipping the
+lens profile to avoid correcting the frames twice.", even with **Enable Lens Corrections** off. A profile is never
+copied between photos: presets, Copy / Paste, Sync and Auto Sync carry Enable Lens Corrections and its amounts, and
+each photo keeps the profile of its own lens
 (`crates/engine/src/tests/lens_refresh.rs`).
 
 Files are read once per folder and again after a download. Invalid files are skipped with a warning in the log.
@@ -94,6 +107,14 @@ The lens is identified from EXIF: camera make / model (for the mount and crop fa
 length is used when the camera isn't listed or its crop factor is unknown) and the lens model string. Lens names match on their words; every
 number (focal lengths, apertures) in the database name must appear in the EXIF name, and the lens maker must agree
 when the file names one.
+
+A panorama merged in Lightroom (`aux:IsMergedPanorama` is true in the XMP embedded in the file; a sidecar's flag
+does not count here) gets no database profile: its source frames were corrected before they were stitched (#7059).
+A correction in the file itself and a profile chosen by hand still apply. A DNG panorama that got a database profile
+earlier loses it when the desktop app opens the library with a lens database installed and can read the unchanged
+original (the one-time merge check above); `library.refreshLensProfiles` without `ids` runs the same check. A
+successful Reload from Disk, `library.refreshLensProfiles` with `all: true` and the lookup after a database download
+remove it too. A render that reads the file again removes nothing: it keeps using the profile the catalog holds.
 
 Some cameras record no lens model at all, only the lens specification: Nikon DSLRs write the lens's focal range and
 maximum apertures in their maker note (tag `0x0084`) and no Exif `LensModel`, whatever lens is mounted. For such a
@@ -141,6 +162,15 @@ none of it). With an accepted CR3 lens warp, the fit follows the JPEG framing an
 position for each gain. It keeps the whole correction when the share cannot be measured, for example when too few
 usable pixels remain or the warp's source positions are unavailable. The render still applies the profile at the Vignetting amount.
 
+A distortion that stretches the frame past its edges (pincushion, or a wave that turns outward toward the corners)
+is zoomed in until the corrected photo fills the frame again, as the cameras' own corrections are, instead of
+leaving an empty border for the crop to cut off (#3547). The zoom is the frame-filling zoom of the Sony in-file
+correction, zoom in only (`lightcraft_geom::fill_zoom_in`), the largest one any of the three planes needs, so a red or
+blue plane with TCA stays inside the photo too: red and blue keep their TCA scale to green, and vignetting is unchanged. A distortion whose frame already reads inside the photo (barrel) is not zoomed, and the
+Distortion amount scales the zoom with the rest of the warp. A photo keeps the profile stored when it was looked up:
+one looked up before this change keeps its border until Reload from Disk (or `library.refreshLensProfiles` with
+`all: true`) looks it up again.
+
 Normalisation follows lensfun's documentation: distortion and TCA radii are 1 at half the shorter side of the
 calibration frame (its `cropfactor` and `aspect-ratio`), vignetting radii 1 at its corner; the optical centre is
 the image centre (lensfun's `<center>` offsets are not read). Missing or invalid crop factors remain unknown;
@@ -158,8 +188,10 @@ profile yourself: with **Enable Lens Corrections** ticked, Optics ▸ **Lens Pro
 camera's mount and for the mounts the database lists as fitting it (EF lenses on an EF-S body, adapted M42 lenses;
 every lens when the database doesn't know the camera); type part of a name to narrow the list, and click the lens or
 reach it with the arrow keys and press Enter (issue #1049). Esc closes the list without a choice. The arrow keys and the
-wheel on the closed field don't step through the lenses: each step would change the photo. `lens.profiles` lists the same names and
-`photo.chooseLensProfile {ids?, lens}` applies one to the selected raws.
+wheel on the closed field don't step through the lenses: each step would change the photo. The list is in name order;
+Settings ▸ General ▸ Lens profiles ▸ **Lens list order** can sort it by lens maker, then shortest focal length, then
+name, which lists a maker's older and newer names for one family close together. `lens.profiles {id?, order?}` lists the same
+names (`order` is `name` or `maker`) and `photo.chooseLensProfile {ids?, lens}` applies one to the selected raws.
 
 The profile is read for each photo's own focal length and aperture (a photo that records no focal length can take a
 prime, not a zoom), and the photo's **Lens** field takes the profile's name, so the Optics panel ("Profile: … (chosen)"),

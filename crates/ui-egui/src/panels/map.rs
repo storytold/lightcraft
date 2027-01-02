@@ -3,11 +3,12 @@
 //! default, under its tile usage policy) and are drawn by [`tiles`].
 //!
 //! - **Pins**: the photos of the current list (source, filter and sort, as the grid) with a valid
-//!   position, projected once per change of the list ([`Points`]), grouped every frame into
-//!   world-anchored cells of about 60 px ([`lightcraft_engine::map::cluster`]): panning never
-//!   regroups them and zooming in only splits them. A click selects a pin's photos (⌘ adds), a
-//!   double-click opens a single photo in Detail or zooms in on a cluster, hovering shows the first
-//!   photo's thumbnail; "N photos without GPS" counts the rest.
+//!   position, projected once per change of the list ([`Points`]), grouped into world-anchored
+//!   cells of about 60 px ([`lightcraft_engine::map::cluster`]) when the view, the points or the pin
+//!   visibility change (a still map reuses the last grouping): panning never regroups them and
+//!   zooming in only splits them. A click selects a pin's photos (⌘ adds), a double-click opens a
+//!   single photo in Detail or zooms in on a cluster, hovering shows the first photo's thumbnail;
+//!   "N photos without GPS" counts the rest.
 //! - **Location filter** (the bar over the map, as Lightroom Classic's): Visible on Map, Tagged,
 //!   Untagged or None, each with its count (`map.locationFilter`). It narrows the photos in view
 //!   through [`lightcraft_engine::Session::narrow`] (the Has GPS / GPS Area rules `library.filter`
@@ -32,6 +33,7 @@ pub mod tracks;
 
 use craft::theme::TypeRole;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use egui::{Align2, Color32, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use lightcraft_catalog::PhotoId;
@@ -99,6 +101,33 @@ pub struct Points {
     /// The photos each location folder holds (every location inside it, at any depth, each photo
     /// once), found with [`Points::inside`] for the same key: its count and checkbox.
     folder_inside: std::collections::HashMap<u64, Vec<u64>>,
+    /// The last grouping of these points into pins and clusters ([`Points::clusters`]) and what it was found
+    /// for: drawn and hit-tested again on every frame whose view and pin visibility are the same, not grouped
+    /// again (grouping walks every point). Points that change make a new [`Points`], which starts without it.
+    clusters: std::cell::Cell<Option<(ClusterKey, Arc<[Cluster]>)>>,
+}
+
+/// What a grouping of [`Points::points`] depends on besides the points: whether the pins are shown (Hide
+/// Pins, the Untagged filter) and the view, bit for bit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ClusterKey {
+    shown: bool,
+    view: [u64; 5],
+}
+
+impl Points {
+    /// The pins and clusters of the points in `view` (none unless `shown`, as [`pins_shown`] says): the last
+    /// grouping when it was found for the same, else grouped now and kept.
+    fn clusters(&self, shown: bool, view: &Viewport) -> Arc<[Cluster]> {
+        let (c, z) = (view.center, view.zoom);
+        let key = ClusterKey { shown, view: [c.lat, c.lon, z, view.width, view.height].map(f64::to_bits) };
+        let clusters = match self.clusters.take() {
+            Some((k, clusters)) if k == key => clusters,
+            _ => clusters_in(if shown { &self.points } else { &[] }, view).into(),
+        };
+        self.clusters.set(Some((key, Arc::clone(&clusters))));
+        clusters
+    }
 }
 
 /// The current list's points (recomputed only when the list changed).
@@ -120,7 +149,9 @@ fn refresh_points(app: &mut LightcraftApp) {
     let same = points == app.map_points.points;
     let inside = if same { app.map_points.inside.take() } else { None };
     let folder_inside = if same { std::mem::take(&mut app.map_points.folder_inside) } else { Default::default() };
-    app.map_points = Points { generation: Some(generation), points, without, inside, folder_inside };
+    // …and neither is how they group
+    let clusters = std::cell::Cell::new(if same { app.map_points.clusters.take() } else { None });
+    app.map_points = Points { generation: Some(generation), points, without, inside, folder_inside, clusters };
 }
 
 /// The area the map shows now (`None` before it was first drawn): the whole world's width when the
@@ -198,10 +229,16 @@ fn choose_location(m: &mut crate::state::MapUi, mode: LocationFilter) {
 }
 
 /// The pins on the map: none with the Untagged filter (the filmstrip holds the photos without a
-/// position) or with Hide Pins. Drawing and the drag that moves a pin both use this, so a pin that
-/// isn't drawn can't be clicked, hovered or dragged.
+/// position) or with Hide Pins. A pin being dragged is checked against these; drawing and hit testing
+/// share the rule, [`pins_shown`], through [`Points::clusters`], so a pin that isn't drawn can't be
+/// clicked, hovered or dragged.
 fn shown_points<'a>(points: &'a [MapPoint], map_ui: &crate::state::MapUi) -> &'a [MapPoint] {
-    if map_ui.filter == LocationFilter::Untagged || !map_ui.show_pins { &[] } else { points }
+    if pins_shown(map_ui) { points } else { &[] }
+}
+
+/// Whether the map draws its pins (not with Hide Pins or the Untagged filter).
+fn pins_shown(map_ui: &crate::state::MapUi) -> bool {
+    map_ui.filter != LocationFilter::Untagged && map_ui.show_pins
 }
 
 /// The location filter's choices as the menus list them: (mode, label).
@@ -303,7 +340,7 @@ pub struct MapDrawn {
     /// Photos with and without a position in the current list.
     pub with_gps: usize,
     pub without_gps: usize,
-    /// Time the clustering took this frame (ms).
+    /// Time the clustering took this frame (ms; near 0 when the last grouping was reused).
     pub cluster_ms: f64,
     /// The saved locations drawn (circles in view).
     pub locations: Vec<locations::DrawnLocation>,
@@ -797,10 +834,10 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let drop = drop_photos(app, ui, zone, |p| vp.to_lat_lon(local(p)));
     refresh_points(app);
 
-    // 2. Cluster the pins of the view (world-anchored cells: panning never regroups them)
+    // 2. Cluster the pins of the view (world-anchored cells: panning never regroups them; a still view
+    // reuses the last grouping)
     let started = web_time::Instant::now();
-    let shown = shown_points(&app.map_points.points, &map_ui);
-    let clusters = clusters_in(shown, &vp);
+    let clusters = app.map_points.clusters(pins_shown(&map_ui), &vp);
     app.map_drawn.cluster_ms = started.elapsed().as_secs_f64() * 1e3;
     app.map_drawn.with_gps = app.map_points.points.len();
     app.map_drawn.without_gps = app.map_points.without;
@@ -1034,10 +1071,11 @@ fn navigate(
     if map_ui.pin_drag.is_some_and(|d| !pins.iter().any(|p| p.id == d.id)) {
         map_ui.pin_drag = None;
     }
-    // the pins as they were before this frame's navigation, grouped only for an event that hit-tests them
-    // (grouping walks every point, and drawing does it once a frame anyway)
+    // the pins as they were before this frame's navigation, looked up only for an event that hit-tests them
+    // (the last frame's grouping when the view is unchanged; drawing keeps the one it finds)
     let start = vp;
-    let before = || clusters_in(pins, &start);
+    let (points, shown) = (&app.map_points, pins_shown(map_ui));
+    let before = || points.clusters(shown, &start);
     if canvas_response.drag_started() {
         map_ui.pin_drag = None;
         map_ui.zoom_box = None;

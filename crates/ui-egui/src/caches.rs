@@ -330,8 +330,9 @@ impl LiveCount {
         now: &str,
         ctx: &egui::Context,
     ) -> Option<usize> {
-        // (the copy shares the photos but still visits each one: about a tenth of a second per million photos, made
-        // once per count, and counts of a catalog that keeps changing rest between them)
+        // (the copy shares the photos up to a thousand at a time, and an edit while it is held copies those it touches:
+        // cheap for ids added in runs, a step per photo where deletions left one per thousand ids; counts of a catalog
+        // that keeps changing rest between them)
         let (copy, worker_ctx, worker_now) = (cat.clone(), ctx.clone(), now.to_string());
         #[cfg(test)]
         let (slow, fails, hold) = (self.slow, self.fails, self.hold.clone());
@@ -689,18 +690,27 @@ impl Caches {
         format!("{base}|{}", now.get(..16).unwrap_or(&now))
     }
     /// The people named on faces among the photos the view shows (its source and filter bar, the
-    /// filter's own `person` aside: [`lightcraft_engine::Session::people_filter`]), with photo counts.
+    /// filter's own `person` aside: [`lightcraft_engine::Session::people_filter`]), with the most photos first.
     pub fn people(&mut self, s: &lightcraft_engine::Session) -> std::sync::Arc<Vec<lightcraft_catalog::Person>> {
+        self.people_sorted(s, crate::state::PeopleSort::Photos)
+    }
+
+    /// The same people and photo counts as [`Self::people`], in the requested order.
+    pub(crate) fn people_sorted(
+        &mut self,
+        s: &lightcraft_engine::Session,
+        sort: crate::state::PeopleSort,
+    ) -> std::sync::Arc<Vec<lightcraft_catalog::Person>> {
         let key = self.people_scope(s);
         let reads = self.people_scope_reads.as_ref().map_or(lightcraft_catalog::Aspects::ALL, |(_, _, _, reads)| *reads);
         match &mut self.people {
-            Some((r, k, t)) if *k == key && still_right(&s.catalog, *r, reads) => {
+            Some((r, k, o, t)) if *k == key && *o == sort && still_right(&s.catalog, *r, reads) => {
                 *r = s.catalog.revision;
                 t.clone()
             }
             _ => {
-                let t = std::sync::Arc::new(s.people_in_view());
-                self.people = Some((s.catalog.revision, key, t.clone()));
+                let t = std::sync::Arc::new(s.people_in_view_sorted(sort == crate::state::PeopleSort::Name));
+                self.people = Some((s.catalog.revision, key, sort, t.clone()));
                 t
             }
         }
@@ -1093,7 +1103,7 @@ impl Caches {
         self.album_count_scans += 1;
         #[cfg(not(target_arch = "wasm32"))]
         {
-            // (cheap: the copy shares the photos)
+            // (the copy shares the photos up to a thousand at a time: cheap unless deletions left one per thousand ids)
             let (copy, ctx, now) = (cat.clone(), ctx.clone(), relative.then(|| now.to_string()));
             let (tx, done) = std::sync::mpsc::channel();
             let spawned = std::thread::Builder::new().name("lc-album-counts".into()).spawn(move || {
@@ -1245,7 +1255,7 @@ mod cache_tests {
             let mut s = (*cat.photo(PhotoId(id)).unwrap().develop).clone();
             f(&mut s);
             let settings = std::sync::Arc::new(s);
-            let step = lightcraft_catalog::HistoryStep { label: "Edit".into(), settings: settings.clone(), start: false };
+            let step = lightcraft_catalog::HistoryStep { label: "Edit".into(), settings: settings.clone(), start: false, control: None };
             let set = Op::SetDevelop { id: PhotoId(id), settings, label: "Edit".into(), edited: Some(now.into()) };
             cat.apply(Op::Batch { ops: vec![set, Op::PushHistory { id: PhotoId(id), step }] }).unwrap();
         };

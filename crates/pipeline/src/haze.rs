@@ -58,7 +58,7 @@ pub const VEIL_LIMIT: f32 = 0.9;
 pub enum FrameHaze {
     /// V30's veil.
     Veil(HazeMap),
-    /// The light around every place, from V38 ([`crate::haze_around`]).
+    /// The light around every place, from V58 ([`crate::haze_around`]).
     Around(AroundMap),
 }
 
@@ -418,7 +418,7 @@ pub(crate) fn for_frame(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, fr
     let (w, h) = proxy_size(&frame);
     let local_tone = info.local_tone.as_ref().filter(|_| crate::local_tone::enabled(info, s));
     let wb = crate::local::wb_matrix_for(info, s).map(|m| m.map(|r| r.map(f32::to_bits)));
-    let negative = crate::negative::enabled(s).then(|| format!("{:?}", s.negative));
+    let negative = crate::negative::cache_key(s);
     let key =
         crate::hash_of((src.data.as_ptr() as usize, crate::optics::fingerprint(src), format!("{frame:?}"), w, h, wb, negative, s.process.process()));
     let find =
@@ -433,7 +433,7 @@ pub(crate) fn for_frame(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, fr
         }
     }
 
-    let around = s.process.process() >= Process::V38;
+    let around = s.process.process() >= Process::V58;
     let build = |img: &Rgb32f| match around {
         true => FrameHaze::Around(AroundMap::measure(img, frame.px_per_long(w))),
         false => FrameHaze::Veil(HazeMap::build(img)),

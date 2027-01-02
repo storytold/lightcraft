@@ -1,4 +1,4 @@
-//! Process V38's Dehaze (issue #2369, `crate::haze_around`).
+//! Process V58's Dehaze (issue #2369, `crate::haze_around`).
 
 use lightcraft_develop::{DevelopSettings, Process, ProcessVersion};
 use lightcraft_raster::Rgb32f;
@@ -44,17 +44,17 @@ fn sky_over_ground() -> Rgb32f {
     })
 }
 
-/// Photos saved on a process before V38 keep their Dehaze, also those saved with a number reserved by a pull request
+/// Photos saved on a process before V58 keep their Dehaze, also those saved with a number reserved by a pull request
 /// that has not landed.
 #[test]
-fn photos_saved_before_v38_keep_their_dehaze() {
+fn photos_saved_before_v58_keep_their_dehaze() {
     let (src, info) = (sky_over_ground(), SourceInfo::default());
-    let at = |process: ProcessVersion| linear(&src, &info, &DevelopSettings { process, ..dehaze(Process::V31, 60.0) }, None);
-    let v31 = at(Process::V31.version());
-    for reserved in 32..38 {
-        assert_eq!(at(ProcessVersion(reserved)), v31, "a saved {reserved} renders as V31");
+    let at = |process: ProcessVersion| linear(&src, &info, &DevelopSettings { process, ..dehaze(Process::V53, 60.0) }, None);
+    let v53 = at(Process::V53.version());
+    for reserved in 54..58 {
+        assert_eq!(at(ProcessVersion(reserved)), v53, "a saved {reserved} renders as V53");
     }
-    assert_ne!(at(Process::V38.version()), v31);
+    assert_ne!(at(Process::V58.version()), v53);
 }
 
 /// Raising Dehaze brings back the detail haze has flattened: dark detail in it darkens more than the light detail
@@ -68,7 +68,7 @@ fn raising_dehaze_brings_back_detail_in_haze() {
         (false, false) => halfway([0.03, 0.028, 0.022]),
     });
     let contrast = |amount: f64| {
-        let out = linear(&src, &SourceInfo::default(), &dehaze(Process::V38, amount), None);
+        let out = linear(&src, &SourceInfo::default(), &dehaze(Process::V58, amount), None);
         let of = |want: bool| mean(&out, |x, y| (90..140).contains(&y) && light_tile(x, y) == want);
         (of(true) / of(false)).ln()
     };
@@ -80,7 +80,7 @@ fn raising_dehaze_brings_back_detail_in_haze() {
 #[test]
 fn raising_dehaze_leaves_no_black_edge_under_a_bright_sky() {
     let src = Rgb32f::from_fn(W, H, |_, y| if y < 60 { SKY } else { [0.02, 0.03, 0.012] });
-    let out = linear(&src, &SourceInfo::default(), &dehaze(Process::V38, 100.0), None);
+    let out = linear(&src, &SourceInfo::default(), &dehaze(Process::V58, 100.0), None);
     let row = |y: usize| mean(&out, |_, v| v == y);
     let far = row(H - 5);
     assert!(far > 0.0);
@@ -98,7 +98,7 @@ fn dehaze_leaves_no_rim_in_the_sky_beside_a_dark_edge() {
         _ => [0.005; 3],
     });
     for amount in [-100.0, 100.0] {
-        let out = linear(&src, &SourceInfo::default(), &dehaze(Process::V38, amount), None);
+        let out = linear(&src, &SourceInfo::default(), &dehaze(Process::V58, amount), None);
         let row = |y: usize| mean(&out, |_, v| v == y);
         // (the wider area's light still changes slowly towards the edge)
         let (beside, near) = (row(98), row(94));
@@ -113,7 +113,7 @@ fn lowering_dehaze_keeps_black_black_and_the_tones_in_order() {
     let step = |x: usize| (x / 24) as f32 / 9.0;
     let src = Rgb32f::from_fn(W, H, |x, _| [step(x).powf(2.2); 3]);
     let bars = |amount: f64| {
-        let out = linear(&src, &SourceInfo::default(), &dehaze(Process::V38, amount), None);
+        let out = linear(&src, &SourceInfo::default(), &dehaze(Process::V58, amount), None);
         (0..10).map(|b| mean(&out, |x, _| (24 * b + 9..24 * b + 15).contains(&x))).collect::<Vec<f32>>()
     };
     let (plain, hazy) = (bars(0.0), bars(-100.0));
@@ -130,7 +130,7 @@ fn dehaze_follows_exposure() {
     let dark = bright.map(|c| c.map(|v| v * 0.5));
     let info = SourceInfo { raw: true, ..Default::default() };
     for amount in [-70.0, 70.0] {
-        let s = dehaze(Process::V38, amount);
+        let s = dehaze(Process::V58, amount);
         let mut lifted = s.clone();
         lifted.light.exposure = 1.0;
         let (a, b) = (linear(&bright, &info, &s, None), linear(&dark, &info, &lifted, None));
@@ -145,7 +145,7 @@ fn a_window_dehazes_like_the_whole_render() {
     let (src, info) = (sky_over_ground(), SourceInfo::default());
     let win = PixelWindow { x: 70, y: 40, w: 90, h: 70 };
     for amount in [-100.0, 100.0] {
-        let s = dehaze(Process::V38, amount);
+        let s = dehaze(Process::V58, amount);
         let (whole, part) = (linear(&src, &info, &s, None), linear(&src, &info, &s, Some(win)));
         assert_eq!(part.len(), win.w * win.h);
         for (i, p) in part.iter().enumerate() {
@@ -166,7 +166,7 @@ fn hostile_pixels_do_not_spread() {
         _ => [0.3, 0.32, 0.36],
     });
     for amount in [-100.0, 100.0] {
-        let out = linear(&src, &SourceInfo::default(), &dehaze(Process::V38, amount), None);
+        let out = linear(&src, &SourceInfo::default(), &dehaze(Process::V58, amount), None);
         for (i, (p, s)) in out.iter().zip(&src.data).enumerate() {
             assert!(s.iter().any(|v| !v.is_finite()) || p.iter().all(|v| v.is_finite()), "Dehaze {amount}, pixel {i}: {p:?}");
         }

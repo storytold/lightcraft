@@ -322,6 +322,9 @@ pub struct Headless {
     /// create a prompt after the host input was already filtered for the previous frame.
     #[cfg(test)]
     after_raw_input_hook: Option<Box<dyn FnMut(&mut LightcraftApp)>>,
+    /// Test-only: the simulated window's focus state. Focus transitions are fed as events.
+    #[cfg(test)]
+    pub(crate) window_focused: bool,
     /// Test-only: the next frame carries the window's close request ([`Self::request_close`]).
     #[cfg(test)]
     close_next: bool,
@@ -354,6 +357,14 @@ pub(crate) fn test_wait(timeout: Duration) -> Duration {
 #[cfg(test)]
 pub(crate) fn coverage_run() -> bool {
     std::env::var_os("LLVM_PROFILE_FILE").is_some()
+}
+
+/// `text`, a number with a decimal point, as a user types it on this machine. The number fields read the
+/// decimal mark of the system's region, so a test that types `12.5` as it stands is refused in Prague or Berlin.
+#[cfg(test)]
+pub(crate) fn typed_decimal(text: &str) -> String {
+    let format = craft::i18n::Format::new(&craft::i18n::Region::system(), craft::i18n::Digits::Locale);
+    text.replace('.', &format.separators().0.to_string())
 }
 
 /// A headless run (`lightcraft-cli snapshot`, tests) is a one-shot process: however it ends, it
@@ -400,6 +411,8 @@ impl Headless {
             #[cfg(test)]
             after_raw_input_hook: None,
             #[cfg(test)]
+            window_focused: true,
+            #[cfg(test)]
             close_next: false,
         }
     }
@@ -421,6 +434,12 @@ impl Headless {
 
     pub fn frames(&self) -> u64 {
         self.frames
+    }
+
+    /// The app's control channel, for a transport that queues requests on it as the desktop control server does
+    /// (its tests): each is run by the next [`Self::step`], as a window's frame runs it.
+    pub fn control_sender(&self) -> Sender<ControlRequest> {
+        self.control.clone()
     }
 
     /// The simulated clock (seconds) the next frame runs at.
@@ -446,7 +465,13 @@ impl Headless {
         let mut raw = HeadlessView::raw_input(self.size, self.pixels_per_point, self.time, std::mem::take(&mut self.events));
         // what the pretend host owes the UI (a paste's text) arrives as a host's input does, before the app's hook
         raw.events.splice(0..0, std::mem::take(&mut self.view.owed));
-        raw.viewports.entry(ViewportId::ROOT).or_default().maximized = Some(self.window_maximized);
+        let viewport = raw.viewports.entry(ViewportId::ROOT).or_default();
+        viewport.maximized = Some(self.window_maximized);
+        #[cfg(test)]
+        {
+            raw.focused = self.window_focused;
+            viewport.focused = Some(self.window_focused);
+        }
         raw.max_texture_side = (self.reported_texture_side != Some(self.max_texture_side)).then_some(self.max_texture_side);
         self.reported_texture_side = Some(self.max_texture_side);
         // A headless run's timers follow its simulated clock, not the host's wall clock.
@@ -492,6 +517,7 @@ impl Headless {
                 // recorded, not carried out: the simulated pointer moves only when a test moves it
                 ViewportCommand::CancelClose
                 | ViewportCommand::Minimized(_)
+                | ViewportCommand::Fullscreen(_)
                 | ViewportCommand::StartDrag
                 | ViewportCommand::CursorPosition(_)
                 | ViewportCommand::CursorGrab(_) => self.window_commands.push(c),
@@ -535,6 +561,7 @@ impl Headless {
             || self.app.trash_run.is_some()
             || crate::panels::trash_files::checking(&self.app)
             || self.app.import.is_some()
+            || self.app.lightroom.is_some()
             || self.exporting()
             || self.app.session.denoise_busy()
             // a watermark preview's render, on its own thread: not a render the renderer counts

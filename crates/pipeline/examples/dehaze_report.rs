@@ -1,4 +1,4 @@
-//! Measure Dehaze before and after the V30 and V38 changes (issues #1237, #2369).
+//! Measure Dehaze before and after the V30 and V58 changes (issues #1237, #2369).
 //! Adapted from Matthew James Sivak's LightCraft PR #1286 (7988b8bd04).
 //!
 //! `cargo run --release -p lightcraft-pipeline --example dehaze_report -- [--size 1200] [--out DIR] [sRGB-image…]`
@@ -23,7 +23,8 @@ use lightcraft_raster::{Rgb32f, Rgba8, resample};
 use lightcraft_scenes::haze::{black_pct, grey_lch, halo_widths, hue_diff, lay_haze, luminance_percentiles, mean_distance};
 use lightcraft_scenes::{Kind, clear_valley, demo_library, hazy_valley};
 
-const PROCESSES: [Process; 3] = [Process::V28, Process::V30, Process::V38];
+/// V53 has V30's Dehaze, and otherwise renders as V58 does.
+const PROCESSES: [Process; 3] = [Process::V28, Process::V53, Process::V58];
 const AMOUNTS: [f64; 6] = [-100.0, -50.0, 0.0, 25.0, 50.0, 100.0];
 
 fn main() -> Result<(), Box<dyn Error>> {

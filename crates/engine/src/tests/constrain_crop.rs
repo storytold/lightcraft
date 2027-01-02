@@ -172,3 +172,189 @@ fn the_constrain_crop_command_toggles_and_tightens_the_crop() {
     assert!(s.execute("geometry.constrainCrop", &json!({"enabled": null})).is_err(), "only omission toggles");
     assert!(constrained(&s), "a refused value changes nothing");
 }
+
+/// Issue #7399: Geometry settings that arrive from another photo fit each photo's own crop as an edit of it would, also
+/// where Constrain Crop was on already and only the warp is new. A crop that is pasted too, or settings that warp
+/// nothing new, leave the crop as it was drawn.
+#[test]
+fn pasted_and_synced_geometry_fits_each_photos_crop() {
+    let whole = Rect::new(0.0, 0.0, 1.0, 1.0);
+    for command in ["develop.paste", "develop.sync", "develop.pastePrevious"] {
+        for already_on in [false, true] {
+            let mut s = Session::with_demo();
+            let ids: Vec<_> = s.catalog.photos().take(2).map(|p| p.id).collect();
+            let (a, b) = (ids[0], ids[1]);
+            let select = |s: &mut Session, id: lightcraft_catalog::PhotoId| s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+            select(&mut s, b);
+            constrain(&mut s, already_on);
+            select(&mut s, a);
+            constrain(&mut s, true);
+            vertical(&mut s, -60.0);
+            let carry = |s: &mut Session, groups: serde_json::Value| {
+                s.selection = crate::Selection::single(a);
+                s.execute("develop.copy", &groups).unwrap();
+                match command {
+                    "develop.sync" => s.selection = crate::Selection { ids: vec![a, b], active: Some(a) },
+                    _ => drop(select(s, b)),
+                }
+                s.execute(command, &groups).unwrap();
+                s.selection = crate::Selection::single(b);
+            };
+            carry(&mut s, json!({"groups": ["geometry"]}));
+            assert!(smaller(crop(&s).rect, whole) && fits(&s), "{command}, on before: {already_on}: {:?}", crop(&s).rect);
+            // drawn by hand since: the same settings again warp nothing new
+            s.execute("crop.set", &json!({"rect": [0.0, 0.0, 1.0, 1.0]})).unwrap();
+            carry(&mut s, json!({"groups": ["geometry"]}));
+            assert_eq!(crop(&s).rect, whole, "{command}: a crop drawn by hand stays");
+            // a crop copied with a new warp is the one asked for, also where the photo has the same one already
+            vertical(&mut s, 0.0);
+            s.selection = crate::Selection::single(a);
+            s.execute("crop.set", &json!({"rect": [0.0, 0.0, 1.0, 1.0]})).unwrap();
+            carry(&mut s, json!({"groups": ["crop", "geometry"]}));
+            assert_eq!(s.develop_of(b).unwrap().geometry.vertical, -60.0, "{command}");
+            assert_eq!(crop(&s).rect, whole, "{command}: a copied crop stays as copied");
+        }
+    }
+}
+
+/// A lens setting that moves no pixels leaves a crop drawn by hand over the blank corners; one that does fits it again.
+#[test]
+fn only_lens_settings_that_warp_fit_the_crop() {
+    let whole = Rect::new(0.0, 0.0, 1.0, 1.0);
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap().0;
+    constrain(&mut s, true);
+    vertical(&mut s, -60.0);
+    s.execute("crop.set", &json!({"rect": [0.0, 0.0, 1.0, 1.0]})).unwrap();
+    for control in ["optics.vignetting", "optics.defringePurple"] {
+        for params in [json!({"control": control, "value": 10.0}), json!({"ids": [id], "control": control, "value": 12.0})] {
+            s.execute("develop.set", &params).unwrap();
+            assert_eq!(crop(&s).rect, whole, "{params}");
+        }
+    }
+    // controls that have no effect now: the profile's amount while the profile is off, distortion while Optics is
+    let set = |s: &mut Session, control: &str, value: f64| {
+        s.execute("develop.set", &json!({"ids": [id], "control": control, "value": value})).unwrap();
+    };
+    s.execute("develop.merge", &json!({"settings": {"optics": {"lens_profile": false}}})).unwrap();
+    set(&mut s, "optics.profileDistortion", 50.0);
+    assert_eq!(crop(&s).rect, whole, "the profile is off");
+    s.execute("develop.sectionEnabled", &json!({"section": "optics", "enabled": false})).unwrap();
+    set(&mut s, "optics.distortion", 10.0);
+    assert_eq!(crop(&s).rect, whole, "the section is off");
+    s.execute("develop.sectionEnabled", &json!({"section": "optics", "enabled": true})).unwrap();
+    assert!(smaller(crop(&s).rect, whole) && fits(&s), "its eye brings the distortion in: {:?}", crop(&s).rect);
+    s.execute("crop.set", &json!({"rect": [0.0, 0.0, 1.0, 1.0]})).unwrap();
+    s.execute("develop.set", &json!({"control": "optics.distortion", "value": 20.0})).unwrap();
+    assert!(smaller(crop(&s).rect, whole) && fits(&s), "{:?}", crop(&s).rect);
+}
+
+/// A fraction of a slider's step moves the pixels very little, but is an edit of the warp all the same: a crop drawn by
+/// hand over the blank is fitted again.
+#[test]
+fn a_fractional_warp_change_fits_a_hand_drawn_crop() {
+    let whole = Rect::new(0.0, 0.0, 1.0, 1.0);
+    for (control, value) in [("geometry.offsetY", 25.0), ("optics.distortion", -25.0)] {
+        let mut s = Session::with_demo();
+        constrain(&mut s, true);
+        s.execute("develop.set", &json!({"control": control, "value": value})).unwrap();
+        s.execute("crop.set", &json!({"rect": [0.0, 0.0, 1.0, 1.0]})).unwrap();
+        s.execute("develop.set", &json!({"control": control, "value": value + 0.0003})).unwrap();
+        assert!(smaller(crop(&s).rect, whole) && fits(&s), "{control}: {:?}", crop(&s).rect);
+    }
+}
+
+/// An offset that takes the crop's centre off the photo leaves no centred crop: the stored one moves onto the photo,
+/// where the render keeps it, and where no part of it is on the photo it stays as it was asked for.
+#[test]
+fn an_offset_past_the_crops_centre_moves_the_crop_onto_the_photo() {
+    let whole = Rect::new(0.0, 0.0, 1.0, 1.0);
+    let mut s = Session::with_demo();
+    let ids: Vec<_> = s.catalog.photos().filter(|p| p.width > p.height).take(2).map(|p| p.id).collect();
+    let (a, b) = (ids[0], ids[1]);
+    s.selection = crate::Selection::single(b);
+    constrain(&mut s, true);
+    s.selection = crate::Selection::single(a);
+    constrain(&mut s, true);
+    // half the size and a quarter of the long edge up or down: the photo ends short of the frame's middle
+    for (control, value) in [("geometry.scale", 50.0), ("geometry.offsetY", 100.0)] {
+        s.execute("develop.set", &json!({"control": control, "value": value})).unwrap();
+    }
+    s.execute("develop.copy", &json!({"groups": ["geometry"]})).unwrap();
+    s.selection = crate::Selection::single(b);
+    s.execute("develop.paste", &json!({"groups": ["geometry"]})).unwrap();
+    for id in [a, b] {
+        s.selection = crate::Selection::single(id);
+        let r = crop(&s).rect;
+        // (far more than the render's smallest shrink, 2% of a crop)
+        assert!(r.width() > 0.1 && r.height() > 0.1 && fits(&s), "{}: {r:?}", id.0);
+    }
+    // a crop in a corner the warped photo doesn't reach is not shrunk to a sliver there
+    let corner = Rect::new(0.0, 0.0, 0.1, 0.1);
+    let at_the_other = Rect::new(0.0, 0.9, 0.1, 1.0);
+    for rect in [corner, at_the_other] {
+        constrain(&mut s, false);
+        s.execute("crop.set", &json!({"rect": [rect.x0, rect.y0, rect.x1, rect.y1]})).unwrap();
+        constrain(&mut s, true);
+        assert_eq!(crop(&s).rect, rect, "no part of it is on the photo");
+    }
+    assert!(smaller(corner, whole));
+}
+
+/// A DNG's lens warp can keep every point where it is, on its own or by one stage undoing another: its strength is no
+/// change of the warp, and a crop drawn by hand stays.
+#[test]
+fn an_identity_lens_warp_leaves_a_hand_drawn_crop() {
+    use lightcraft_develop::{EmbeddedLens, EmbeddedWarp, EmbeddedWarpStage, WARP_STAGES};
+    let whole = Rect::new(0.0, 0.0, 1.0, 1.0);
+    let centre = lightcraft_geom::Point::new(0.5, 0.5);
+    let warp = EmbeddedWarp { planes: [[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]; 3], center: centre, radius: 0.6 };
+    let plain = EmbeddedLens { warp: Some(warp), ..EmbeddedLens::default() };
+    let mut k = [0.0; 19];
+    (k[0], k[18]) = (1.0, 1e6);
+    let mut stages = [None; WARP_STAGES];
+    stages[0] = Some(EmbeddedWarpStage { planes: [k; 3], center: centre, radius: 0.6, reciprocal: true });
+    let chain = EmbeddedLens { stages, ..EmbeddedLens::default() };
+    // one stage doubles every point's distance from the centre, the other halves it
+    k[0] = 2.0;
+    for (stage, reciprocal) in stages.iter_mut().zip([false, true]) {
+        *stage = Some(EmbeddedWarpStage { planes: [k; 3], center: centre, radius: 0.6, reciprocal });
+    }
+    let cancelling = EmbeddedLens { stages, ..EmbeddedLens::default() };
+    for lens in [plain, chain, cancelling] {
+        let mut s = Session::with_demo();
+        let id = s.active().unwrap();
+        s.catalog.apply(lightcraft_catalog::Op::SetEmbeddedLens { id, lens: Some(Box::new(lens)) }).unwrap();
+        s.execute("develop.merge", &json!({"settings": {"optics": {"lens_profile": true}}})).unwrap();
+        constrain(&mut s, true);
+        vertical(&mut s, -60.0);
+        s.execute("crop.set", &json!({"rect": [0.0, 0.0, 1.0, 1.0]})).unwrap();
+        s.execute("develop.set", &json!({"ids": [id.0], "control": "optics.profileDistortion", "value": 50.0})).unwrap();
+        assert_eq!(crop(&s).rect, whole, "{lens:?}");
+        s.execute("develop.merge", &json!({"settings": {"optics": {"lens_profile": false}}})).unwrap();
+        assert_eq!(crop(&s).rect, whole, "{lens:?}: nor is turning the profile off");
+    }
+}
+
+/// The same for commands that edit several photos by id or each from its own value.
+#[test]
+fn geometry_edits_of_several_photos_fit_each_crop() {
+    let mut s = Session::with_demo();
+    let ids: Vec<_> = s.catalog.photos().take(2).map(|p| p.id).collect();
+    for id in &ids {
+        s.selection = crate::Selection::single(*id);
+        constrain(&mut s, true);
+    }
+    let both: Vec<_> = ids.iter().map(|id| id.0).collect();
+    for (command, params) in [
+        ("develop.set", json!({"ids": both, "control": "geometry.vertical", "value": -40.0})),
+        ("develop.quickAdjust", json!({"ids": both, "control": "geometry.vertical", "delta": -20.0})),
+    ] {
+        let before: Vec<_> = ids.iter().map(|id| s.develop_of(*id).unwrap().crop.geometry.rect).collect();
+        s.execute(command, &params).unwrap();
+        for (id, before) in ids.iter().zip(before) {
+            s.selection = crate::Selection::single(*id);
+            assert!(smaller(crop(&s).rect, before) && fits(&s), "{command} on {}: {:?}", id.0, crop(&s).rect);
+        }
+    }
+}
