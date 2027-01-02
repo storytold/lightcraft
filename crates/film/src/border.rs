@@ -206,10 +206,9 @@ fn window_angle(mask: &[bool], w: usize, h: usize, win: Window, holder: [bool; 4
 // ---- film base ---------------------------------------------------------------------------------
 
 /// The film base: the brightest flat band, running along a side just inside the window, that more
-/// than a line or two agree on. Bare light beside the film, along one side only, is passed over: a
-/// colourless one when a darker band shows across sides or a much darker one anywhere, a tinted one
-/// when a band across sides has the colour of an orange mask against it (a dense part of the picture
-/// has about the colour of the rebate).
+/// than a line or two agree on. A bright band on one side can be bare light, but a darker band
+/// on just one side can be a flat sky. Only prefer the darker band when it spans at least two
+/// sides. For tinted light, also look for the colour of an orange mask relative to the light.
 fn film_base(img: &Img, win: Window) -> Option<[f32; 3]> {
     let light = quantile(&img.luma.iter().copied().filter(|l| l.is_finite()).collect::<Vec<_>>(), 0.999);
     let mut rows: Vec<(f32, [f32; 3], usize)> = Vec::new();
@@ -244,10 +243,7 @@ fn film_base(img: &Img, win: Window) -> Option<[f32; 3]> {
     let neutral = red.max(green).max(blue) < NEUTRAL * red.min(green).min(blue);
     let warmth = |[red, _, blue]: [f32; 3]| red / blue.max(1e-12);
     let film_beside = |r: &&(f32, [f32; 3], usize)| {
-        r.0 > 0.2 * light
-            && r.0 < 0.92 * best.0
-            && supported(r.0)
-            && if neutral { sides(r.0) >= 2 || r.0 < 0.5 * light } else { sides(r.0) >= 2 && warmth(r.1) > MASKED * warmth(best.1) }
+        r.0 > 0.2 * light && r.0 < 0.92 * best.0 && sides(r.0) >= 2 && (neutral || warmth(r.1) > MASKED * warmth(best.1))
     };
     if best.0 > 0.9 * light
         && sides(best.0) < 2
@@ -1457,6 +1453,9 @@ mod tests {
             }
         });
         assert_finds(&scan, frame);
+        // The same scan on black-and-white film: the bare strip below the picture is neutral too.
+        let mono: Vec<_> = scan.iter().map(|p| [p[1]; 3]).collect();
+        assert_finds(&mono, frame);
     }
 
     /// The rebate shows along one side only, the picture flat and dense along the other three.
