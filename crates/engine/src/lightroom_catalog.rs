@@ -70,20 +70,19 @@ fn number(r: &Row, k: &str) -> i64 {
     r.get(k).and_then(Value::as_f64).filter(|n| n.is_finite()).unwrap_or(0.0) as i64
 }
 
-pub(crate) fn number_for_job(r: &Row, k: &str) -> i64 {
-    number(r, k)
+/// Read SQLite image IDs exactly and keep the numeric fallback for non-integer values.
+fn image_id(r: &Row, k: &str) -> i64 {
+    r.get(k).and_then(Value::as_i64).unwrap_or_else(|| number(r, k))
 }
 /// The photo a side-table row (captions, develop settings, XMP, keywords, history, snapshots, collection members) belongs to:
 /// its `image` as a whole number, or `None` when that is missing, NULL, text, a fraction or outside the 64-bit integer range. [`number`] would read
 /// those as 0, giving the row to a photo whose `id_local` is 0, and 2.5 as 2, giving it to photo 2.
 fn image_of(r: &Row) -> Option<i64> {
     let n = r.get("image")?.as_number()?;
-    let f = n.as_f64()?;
-    // An integer goes through f64 as [`number`] takes a photo's `id_local`, so a row and its photo get the same key
-    // past 2^53 too (read exactly, the row would miss its rounded photo and be lost without a warning).
-    if n.is_i64() {
-        return Some(f as i64);
+    if let Some(id) = n.as_i64() {
+        return Some(id);
     }
+    let f = n.as_f64()?;
     // (2^63 is the first value past i64::MAX; a cast would saturate onto a real id)
     (f.fract() == 0.0 && f >= i64::MIN as f64 && f < 9_223_372_036_854_775_808.0).then_some(f as i64)
 }
@@ -163,8 +162,7 @@ impl Reader {
             let mut settings = None;
             for (column, value) in columns.iter().zip(r.values) {
                 let value = match value {
-                    // a NULL (also what a record shorter than the schema is padded with) is the same as no entry
-                    // for every reader here, and costs nothing, however many columns the table has
+                    // NULLs are left out just like absent trailing columns.
                     SqlValue::Null => continue,
                     SqlValue::Integer(n) => json!(n),
                     SqlValue::Real(n) => json!(n),
@@ -265,7 +263,7 @@ impl Reader {
             let mut errors = Vec::new();
             for (column, value) in columns.iter().zip(row.values) {
                 let value = match value {
-                    // as in `table_within`: a NULL (or padding) is no entry
+                    // As in `table_within`, NULLs are left out.
                     SqlValue::Null => None,
                     SqlValue::Integer(n) => Some(json!(n)),
                     SqlValue::Real(n) => Some(json!(n)),
@@ -368,6 +366,10 @@ pub enum Original {
 }
 
 impl CatalogPhoto {
+    pub(crate) fn master_id(&self) -> i64 {
+        image_id(&self.image, "masterImage")
+    }
+
     /// Whether the original is a file here; only a [`Original::Local`] path is looked at.
     pub fn original_is_file(&self) -> bool {
         self.original == Original::Local && Path::new(&self.path).is_file()
@@ -469,12 +471,36 @@ pub(crate) fn load_index(path: Option<&Path>) -> crate::Result<ImportIndex> {
     }
 }
 
-fn identity(data: &CatalogImport, photo: &CatalogPhoto) -> String {
-    if photo.uuid.is_empty() {
-        format!("{}:{}", key(data.catalog_path.as_deref().unwrap_or(&data.source)), photo.source_id)
-    } else {
-        photo.uuid.clone()
+fn photo_path_key(data: &CatalogImport, id: i64) -> String {
+    format!("{}:{id}", key(data.catalog_path.as_deref().unwrap_or(&data.source)))
+}
+
+/// Older imports rounded image ids through f64. Only UUID-less copies need the old key:
+/// masters can also match by file path. Check the whole queue before splitting it into batches.
+fn legacy_copy_keys(data: &CatalogImport, photos: &[CatalogPhoto], index: &ImportIndex) -> HashMap<i64, String> {
+    if index.photos.is_empty() {
+        return HashMap::new();
     }
+    let mut candidates = HashMap::new();
+    for p in photos.iter().filter(|p| p.uuid.is_empty()) {
+        let rounded = p.source_id as f64 as i64;
+        if rounded != p.source_id && p.master_id() != 0 {
+            let old = photo_path_key(data, rounded);
+            if index.photos.contains_key(&old) {
+                candidates.insert(rounded, (p.source_id, old));
+            }
+        }
+    }
+    if !candidates.is_empty() {
+        // Even a skipped image could have owned this key on an earlier import.
+        for id in photos.iter().map(|p| p.source_id).chain(data.skipped.iter().map(|s| s.image)) {
+            let rounded = id as f64 as i64;
+            if candidates.get(&rounded).is_some_and(|(owner, _)| *owner != id) {
+                candidates.remove(&rounded);
+            }
+        }
+    }
+    candidates.into_values().collect()
 }
 
 fn validate(data: &CatalogImport) -> Result<(), String> {
@@ -483,12 +509,8 @@ fn validate(data: &CatalogImport) -> Result<(), String> {
         return Err("duplicate source photo ids".into());
     }
     for photo in &data.photos {
-        let master = number(&photo.image, "masterImage");
-        if master != 0
-            && (master == photo.source_id
-                || !photos.contains_key(&master)
-                || photos.get(&master).is_some_and(|p| number(&p.image, "masterImage") != 0))
-        {
+        let master = photo.master_id();
+        if master != 0 && (master == photo.source_id || !photos.contains_key(&master) || photos.get(&master).is_some_and(|p| p.master_id() != 0)) {
             return Err(format!("invalid virtual copy master for {}", photo.source_id));
         }
     }
@@ -531,9 +553,9 @@ fn bytes(path: &Path) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn xmp(v: Option<&Value>) -> Result<String, String> {
+fn xmp(v: Option<Value>) -> Result<String, String> {
     match v {
-        Some(Value::String(s)) => Ok(s.clone()),
+        Some(Value::String(s)) => Ok(s),
         Some(Value::Array(a)) if !a.is_empty() => {
             let b: Vec<u8> = a.iter().filter_map(|n| n.as_u64().and_then(|n| u8::try_from(n).ok())).collect();
             let size = b.get(..4).and_then(|s| <[u8; 4]>::try_from(s).ok()).map(u32::from_be_bytes).ok_or("truncated XMP header")?;
@@ -724,7 +746,7 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
         })
         .collect();
     let develop_rows = optional_table("Adobe_imageDevelopSettings", &mut warnings)?;
-    let develops: HashMap<_, _> = by_image("Adobe_imageDevelopSettings", develop_rows, &mut warnings)
+    let mut develops: HashMap<_, _> = by_image("Adobe_imageDevelopSettings", develop_rows, &mut warnings)
         .into_iter()
         .map(|(image, r)| (image, (text(&r, "text").to_string(), number(&r, "hasDevelopAdjustmentsEx") == -1)))
         .collect();
@@ -739,7 +761,7 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
     };
     warnings.extend(metadata_warnings);
     done.fetch_add(1, Ordering::Relaxed);
-    let metadata: HashMap<_, _> = by_image("Adobe_AdditionalMetadata", metadata_rows, &mut warnings).into_iter().collect();
+    let mut metadata: HashMap<_, _> = by_image("Adobe_AdditionalMetadata", metadata_rows, &mut warnings).into_iter().collect();
     let keyword_rows = table_if_read("AgLibraryKeyword", &["id_local", "name"], &mut warnings)?;
     let names_read = keyword_rows.is_some();
     let keyword_rows: HashMap<_, _> = keyword_rows.unwrap_or_default().into_iter().map(|r| (number(&r, "id_local"), r)).collect();
@@ -838,9 +860,13 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
     // these behind and ignores them); they and their virtual copies are skipped and reported
     // instead of failing the import
     let mut orphans = HashSet::new();
+    let mut image_ids = HashSet::new();
     for image in table("Adobe_images", true, &mut out.warnings)? {
         ensure_read_active(cancel)?;
-        let id = number(&image, "id_local");
+        let id = image_id(&image, "id_local");
+        if !image_ids.insert(id) {
+            return Err(format!("Adobe_images: duplicate source photo id {id}"));
+        }
         // read strictly: a NULL, text or fractional reference names no record, not record 0 (or 1 for 1.5), whose
         // path would merge this image into another photo
         let record = id_of(&image, "rootFile").and_then(|f| files.get(&f)).ok_or(SkipReason::MissingFile).and_then(|file| {
@@ -871,20 +897,21 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
         {
             out.warnings.push(format!("image {id}: {photo_path} is not opened: {why}; listed as missing and not added"));
         }
-        let packet = match xmp(metadata.get(&id).and_then(|r| r.get("xmp"))) {
+        let packet = match xmp(metadata.remove(&id).and_then(|mut row| row.remove("xmp"))) {
             Ok(s) => s,
             Err(e) => {
                 out.warnings.push(format!("image {id}: {e}"));
                 String::new()
             }
         };
+        let (settings, untouched) = develops.remove(&id).unwrap_or_default();
         out.photos.push(CatalogPhoto {
             source_id: id,
             uuid: text(&image, "id_global").into(),
             path: photo_path,
             image,
-            settings: develops.get(&id).map(|d| d.0.clone()).unwrap_or_default(),
-            untouched: develops.get(&id).is_some_and(|d| d.1),
+            settings,
+            untouched,
             xmp: packet,
             keywords: keywords.remove(&id).unwrap_or_default(),
             history: history.remove(&id).unwrap_or_default(),
@@ -912,7 +939,7 @@ fn drop_copies_of(data: &mut CatalogImport, masters: &HashSet<i64>) {
     }
     let mut skipped = Vec::new();
     data.photos.retain(|p| {
-        let master = number(&p.image, "masterImage");
+        let master = p.master_id();
         // 0 marks a master, never a copy
         if master == 0 || !masters.contains(&master) {
             return true;
@@ -947,7 +974,7 @@ pub(crate) fn refuse_non_media(data: &mut CatalogImport) {
     let refused: HashSet<i64> = data
         .photos
         .iter()
-        .filter(|p| number(&p.image, "masterImage") == 0 && !crate::open_path::is_media(Path::new(&p.path)) && !is_catalog_video(p))
+        .filter(|p| p.master_id() == 0 && !crate::open_path::is_media(Path::new(&p.path)) && !is_catalog_video(p))
         .map(|p| p.source_id)
         .collect();
     if refused.is_empty() {
@@ -955,7 +982,7 @@ pub(crate) fn refuse_non_media(data: &mut CatalogImport) {
     }
     let mut warnings = Vec::new();
     data.photos.retain(|p| {
-        let master = number(&p.image, "masterImage");
+        let master = p.master_id();
         // `masterImage` is 0 for a master, so a refused id of 0 (a malformed catalog) must not
         // take every master of the catalog with it
         if master != 0 {
@@ -2218,12 +2245,38 @@ impl PriorRow {
     }
 }
 
+/// Masters can match by path within a batch. Index changes wait until the batch commits.
+#[derive(Default)]
+struct BatchPhotoIndex {
+    by_path: HashMap<String, PhotoId>,
+    photos: BTreeMap<String, u64>,
+    migrated_keys: Vec<String>,
+}
+
+impl BatchPhotoIndex {
+    fn record(&mut self, identity: String, path: String, master_id: Option<PhotoId>, id: PhotoId) {
+        self.photos.insert(identity, id.0);
+        if master_id.is_none() {
+            self.by_path.entry(path).or_insert(id);
+        }
+    }
+
+    fn publish(self, index: &mut ImportIndex) {
+        // A retired alias's number may later be a different copy's exact id.
+        for old in self.migrated_keys {
+            index.photos.remove(&old);
+        }
+        index.photos.extend(self.photos);
+    }
+}
+
 pub(crate) struct LightroomApply {
     /// The source identity, collection rows and report data. The worker owns the photo queue.
     data: CatalogImport,
     pub(crate) index: ImportIndex,
     update_existing: bool,
     copy_masters: HashSet<i64>,
+    legacy_copy_keys: HashMap<i64, String>,
     repeated_paths: HashSet<String>,
     refused: HashSet<i64>,
     rows: RowResults,
@@ -2231,12 +2284,13 @@ pub(crate) struct LightroomApply {
 
 impl LightroomApply {
     pub(crate) fn new(mut data: CatalogImport, photos: &[CatalogPhoto], update_existing: bool, index: ImportIndex) -> Self {
-        let copy_masters = photos.iter().map(|p| number(&p.image, "masterImage")).filter(|id| *id != 0).collect();
+        let copy_masters = photos.iter().map(CatalogPhoto::master_id).filter(|id| *id != 0).collect();
+        let legacy_copy_keys = legacy_copy_keys(&data, photos, &index);
         let refused = photos.iter().filter(|p| matches!(p.original, Original::Refused(_))).map(|p| p.source_id).collect();
         let mut seen = HashSet::new();
         let repeated_paths = photos.iter().map(|p| key(&p.path)).filter(|k| !seen.insert(k.clone())).collect();
         data.collection_content.clear();
-        Self { data, index, update_existing, copy_masters, repeated_paths, refused, rows: RowResults::default() }
+        Self { data, index, update_existing, copy_masters, legacy_copy_keys, repeated_paths, refused, rows: RowResults::default() }
     }
 
     pub(crate) fn source(&self) -> &str {
@@ -2266,6 +2320,52 @@ impl LightroomApply {
         Ok(())
     }
 
+    fn resolve_master(
+        &self,
+        catalog: &lightcraft_catalog::Catalog,
+        source_id: i64,
+        master: i64,
+        ids: &HashMap<i64, PhotoId>,
+        planned: &HashMap<PhotoId, Photo>,
+    ) -> crate::Result<Option<PhotoId>> {
+        if master == 0 {
+            return Ok(None);
+        }
+        let id = ids
+            .get(&master)
+            .or_else(|| self.rows.ids.get(&master))
+            .copied()
+            .filter(|id| planned.contains_key(id) || catalog.photo(*id).is_some())
+            .ok_or_else(|| error(format!("virtual copy {source_id}: missing master")))?;
+        Ok(Some(id))
+    }
+
+    fn match_photo(
+        &self,
+        catalog: &lightcraft_catalog::Catalog,
+        batch: &mut BatchPhotoIndex,
+        src: &CatalogPhoto,
+        path: &str,
+        master_id: Option<PhotoId>,
+    ) -> (String, Option<PhotoId>) {
+        let identity = if src.uuid.is_empty() { photo_path_key(&self.data, src.source_id) } else { src.uuid.clone() };
+        let lookup = |identity: &str| {
+            let id = PhotoId(*self.index.photos.get(identity)?);
+            let p = catalog.photo(id)?;
+            (p.copy_of == master_id && key(source_path(p)?) == path).then_some(id)
+        };
+        let existing = lookup(&identity).or_else(|| {
+            if master_id.is_none() {
+                return batch.by_path.get(path).copied().or_else(|| photo_at_path(catalog, &src.path));
+            }
+            let old = self.legacy_copy_keys.get(&src.source_id)?;
+            let id = lookup(old)?;
+            batch.migrated_keys.push(old.clone());
+            Some(id)
+        });
+        (identity, existing)
+    }
+
     pub(crate) fn batch(
         &mut self,
         s: &mut crate::Session,
@@ -2277,9 +2377,8 @@ impl LightroomApply {
         let mut warnings = Vec::new();
         let duplicates: HashMap<_, _> =
             files.duplicates.iter().filter_map(|d| d.existing.map(|id| (key(&d.path), (PhotoId(id), d.file.as_deref())))).collect();
-        let mut by_path = HashMap::new();
+        let mut batch_index = BatchPhotoIndex::default();
         let mut ids = HashMap::new();
-        let mut indexed_photos = BTreeMap::new();
         let mut ops = Vec::new();
         let now = (s.clock)();
         let mut missing = Vec::new();
@@ -2304,7 +2403,7 @@ impl LightroomApply {
         let mut added = AddedRecords::default();
         for mut mapped in photos {
             let src = &mapped.src;
-            let master = number(&src.image, "masterImage");
+            let master = src.master_id();
             let path = key(&src.path);
             if master == 0 && missing_sources.contains(&path) && !self.rows.missing_listed.contains(&path) && missing_listed.insert(path.clone()) {
                 missing.push(src.path.clone());
@@ -2315,16 +2414,8 @@ impl LightroomApply {
             if self.refused.contains(&src.source_id) || (master != 0 && self.refused.contains(&master)) {
                 continue;
             }
-            let identity = identity(&self.data, src);
-            let indexed = self
-                .index
-                .photos
-                .get(&identity)
-                .copied()
-                .map(PhotoId)
-                .filter(|id| s.catalog.photo(*id).is_some_and(|p| source_path(p).is_some_and(|source| key(source) == path)));
-            let existing_id =
-                indexed.or_else(|| if master == 0 { by_path.get(&path).copied().or_else(|| photo_at_path(&s.catalog, &src.path)) } else { None });
+            let master_id = self.resolve_master(&s.catalog, src.source_id, master, &ids, &planned)?;
+            let (identity, existing_id) = self.match_photo(&s.catalog, &mut batch_index, src, &path, master_id);
             // (set when the record is made from the catalog's own row alone: its size is the file's, as stored)
             let mut offline = false;
             // (the photo kept its own profile over one made for another camera: the import's `keptOwnProfile`. A photo this
@@ -2377,13 +2468,7 @@ impl LightroomApply {
                     }
                 }
                 p
-            } else if master != 0 {
-                let master_id = ids
-                    .get(&master)
-                    .or_else(|| self.rows.ids.get(&master))
-                    .copied()
-                    .filter(|id| planned.contains_key(id) || s.catalog.photo(*id).is_some())
-                    .ok_or_else(|| error(format!("virtual copy {}: missing master", src.source_id)))?;
+            } else if let Some(master_id) = master_id {
                 // (the master's own row: two master rows of one new file share a record, and `planned` holds the last row's)
                 let mut p = copy_master_states
                     .get(&master)
@@ -2456,7 +2541,7 @@ impl LightroomApply {
             // (a record made from the catalog's row alone starts with nothing kept: what its import look keeps is this import's)
             kept |= offline_import_defaults(s, &mut p, offline && src.untouched);
             ids.insert(src.source_id, p.id);
-            indexed_photos.insert(identity, p.id.0);
+            batch_index.record(identity, path, master_id, p.id);
             let keep_develop = existing_id.is_some() && stored_edited && !self.update_existing;
             // (with the settings, the record of the profile they had when another app's sidecar was read: it describes
             // the settings the photo has, so it stays as it was when the library's own are kept)
@@ -2553,16 +2638,13 @@ impl LightroomApply {
                 // (a record an earlier row of this import added is replaced, not counted again)
                 imported += usize::from(added.add(&mut ops, p, repeated.then_some(start).flatten(), offline));
             }
-            if master == 0 {
-                by_path.entry(path).or_insert(photo_id);
-            }
         }
         stage_history(&mut ops, &s.catalog, s.interaction.as_ref(), updated);
         if !ops.is_empty() {
             s.prepare_additions(&ops)?;
             s.commit_keeping_wb_in_a_drag("Import Lightroom Catalog", Op::Batch { ops })?;
         }
-        self.index.photos.extend(indexed_photos);
+        batch_index.publish(&mut self.index);
         self.data.warnings.extend(warnings);
         self.rows.ids.extend(ids);
         let copy_ids: HashSet<_> = copy_master_states.values().map(|p| p.id).collect();
@@ -2826,7 +2908,7 @@ fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, context: Appl
     refuse_non_media(&mut data);
     validate(&data).map_err(error)?;
     let mut photos = std::mem::take(&mut data.photos);
-    photos.sort_by_key(|p| number(&p.image, "masterImage") != 0);
+    photos.sort_by_key(|p| p.master_id() != 0);
     let mut apply = LightroomApply::new(data, &photos, update_existing, index.clone());
     apply.preflight(&s.catalog)?;
     let photos = photos

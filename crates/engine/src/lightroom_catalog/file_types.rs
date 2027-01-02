@@ -1,5 +1,5 @@
 //! Filter the catalog's own rows before looking up any original on disk.
-use super::{CatalogImport, CatalogPhoto, number};
+use super::{CatalogImport, CatalogPhoto, image_of};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
@@ -46,7 +46,7 @@ impl CatalogImport {
         let mut counts = BTreeMap::<String, usize>::new();
         let mut seen = HashSet::new();
         for photo in &self.photos {
-            if number(&photo.image, "masterImage") == 0 && seen.insert(super::key(&photo.path)) {
+            if photo.master_id() == 0 && seen.insert(super::key(&photo.path)) {
                 *counts.entry(extension(photo)).or_default() += 1;
             }
         }
@@ -65,8 +65,7 @@ impl CatalogImport {
 
     /// Decide which files may be probed without discarding any recovery data.
     pub(crate) fn selected_masters(&self, types: &FileTypes) -> Result<HashSet<i64>, String> {
-        let keep: HashSet<_> =
-            self.photos.iter().filter(|p| number(&p.image, "masterImage") == 0 && types.contains(&extension(p))).map(|p| p.source_id).collect();
+        let keep: HashSet<_> = self.photos.iter().filter(|p| p.master_id() == 0 && types.contains(&extension(p))).map(|p| p.source_id).collect();
         if keep.is_empty() {
             return Err("no originals in the catalog match the selected file types".into());
         }
@@ -77,13 +76,13 @@ impl CatalogImport {
     pub(crate) fn keep_masters(&mut self, mut keep: HashSet<i64>) -> usize {
         let before = self.photos.len();
         self.photos.retain(|p| {
-            let master = number(&p.image, "masterImage");
+            let master = p.master_id();
             if master != 0 && keep.contains(&master) {
                 keep.insert(p.source_id);
             }
             keep.contains(&p.source_id)
         });
-        self.members.retain(|m| keep.contains(&number(m, "image")));
+        self.members.retain(|m| image_of(m).is_some_and(|id| keep.contains(&id)));
         before - self.photos.len()
     }
 }

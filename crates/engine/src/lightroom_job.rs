@@ -477,14 +477,14 @@ impl LightroomJob {
     ) -> crate::Result<LightroomStart> {
         let mut photos = std::mem::take(&mut data.photos);
         self.plan_stem_sidecars(&photos, cancel)?;
-        photos.sort_by_key(|p| lightroom_catalog::number_for_job(&p.image, "masterImage") != 0);
+        photos.sort_by_key(|p| p.master_id() != 0);
         // history and snapshots were for the archive only
         for p in &mut photos {
             p.history = Vec::new();
             p.snapshots = Vec::new();
         }
         let n = photos.len();
-        let masters = photos.iter().filter(|p| lightroom_catalog::number_for_job(&p.image, "masterImage") == 0).count();
+        let masters = photos.iter().filter(|p| p.master_id() == 0).count();
         // the catalog step's last unit (validation, archive, index), then the photos
         self.progress.read_total.store(masters, Ordering::Relaxed);
         self.progress.add_total.store(n, Ordering::Relaxed);
@@ -494,7 +494,7 @@ impl LightroomJob {
         self.shapes = photos
             .iter()
             .filter_map(|p| {
-                let master = lightroom_catalog::number_for_job(&p.image, "masterImage");
+                let master = p.master_id();
                 (master != 0).then_some((master, None))
             })
             .collect();
@@ -617,7 +617,7 @@ impl LightroomJob {
             .collect();
         let mut mapped = Vec::with_capacity(photos.len());
         for src in photos {
-            let master = lightroom_catalog::number_for_job(&src.image, "masterImage");
+            let master = src.master_id();
             let from_catalog = || Shape::of(&catalog_photo(&src, PhotoId(0), ""));
             let shape = if master == 0 {
                 let k = key(&src.path);
@@ -705,7 +705,7 @@ impl LightroomImport {
             batch.normal.revalidate_add(s);
         }
         let n = batch.photos.len();
-        let copies = batch.photos.iter().any(|m| lightroom_catalog::number_for_job(&m.src.image, "masterImage") != 0);
+        let copies = batch.photos.iter().any(|m| m.src.master_id() != 0);
         let Self { steps, apply, now, .. } = self;
         let commits = s.commits();
         let before = steps.run(s, |s| {
@@ -777,7 +777,7 @@ impl LightroomImport {
 }
 
 fn is_master(photo: &CatalogPhoto) -> bool {
-    lightroom_catalog::number_for_job(&photo.image, "masterImage") == 0
+    photo.master_id() == 0
 }
 
 /// Rank from the original's extension before probing it. Sidecar ranking only distinguishes
