@@ -522,8 +522,9 @@ fn face_in_exif_frame(f: Face, orientation: Orientation) -> Face {
 }
 
 /// A detected face that lies on a region the photo already has (from XMP, drawn or named) is that region, not a new face.
+/// Where the camera focused isn't a face box (the loupe doesn't draw it either), so a face there is still new.
 fn overlaps_existing(f: &Face, regions: &[Region]) -> bool {
-    regions.iter().any(|r| {
+    regions.iter().filter(|r| r.kind != RegionKind::Focus).any(|r| {
         let (w, h) = (
             (r.rect.x1.min(f64::from(f.x1)) - r.rect.x0.max(f64::from(f.x0))).max(0.0),
             (r.rect.y1.min(f64::from(f.y1)) - r.rect.y0.max(f64::from(f.y0))).max(0.0),
@@ -876,5 +877,15 @@ mod tests {
         assert!(!overlaps_existing(&face(0.59, 0.49, 0.80, 0.80), &existing));
         assert!(!overlaps_existing(&face(0.0, 0.0, 0.0, 0.0), &existing), "an empty box overlaps nothing");
         assert!(!overlaps_existing(&face(0.4, 0.2, 0.6, 0.5), &[]));
+    }
+
+    /// An iPhone writes where it focused over the face it focused on, and that isn't a face box: with the face's own box
+    /// moved or removed, the face is found again.
+    #[test]
+    fn a_detection_on_the_focus_area_is_a_new_face() {
+        let focus = Region { kind: RegionKind::Focus, name: None, ..region(0.40, 0.20, 0.60, 0.50) };
+        let found = face(0.42, 0.22, 0.58, 0.48);
+        assert!(!overlaps_existing(&found, std::slice::from_ref(&focus)));
+        assert!(overlaps_existing(&found, &[focus, region(0.40, 0.20, 0.60, 0.50)]), "the face's own box still counts");
     }
 }

@@ -310,17 +310,17 @@ pub(crate) fn watermark_logo(path: &str) -> Option<std::sync::Arc<Rgba8>> {
 pub(super) fn watermark_logo_checked(path: &str) -> Result<std::sync::Arc<Rgba8>, String> {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
-    static CACHE: Mutex<Option<HashMap<String, (std::time::SystemTime, Arc<Rgba8>)>>> = Mutex::new(None);
-    let modified = std::fs::metadata(path).and_then(|m| m.modified()).map_err(|e| format!("can't read {path}: {e}"))?;
+    static CACHE: Mutex<Option<HashMap<String, (crate::sync::FileStamp, Arc<Rgba8>)>>> = Mutex::new(None);
     let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let stamp = std::fs::metadata(path).and_then(|m| crate::sync::FileStamp::of(&m)).map_err(|e| format!("can't read {path}: {e}"))?;
     let map = c.get_or_insert_with(HashMap::new);
-    if let Some((m, img)) = map.get(path)
-        && *m == modified
+    if let Some((cached, img)) = map.get(path)
+        && *cached == stamp
     {
         return Ok(img.clone());
     }
     let img = Arc::new(read_graphic(path)?);
-    map.insert(path.to_string(), (modified, img.clone()));
+    map.insert(path.to_string(), (stamp, img.clone()));
     Ok(img)
 }
 

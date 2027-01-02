@@ -75,9 +75,9 @@ pub fn parse(v: &Value) -> PersonPage {
     }
 }
 
-/// The page for `name`, asked for again only when the catalog changed, or (while the scan runs) at most once a second
-/// as it learns more faces.
+/// The page for `name`, polled as matching progresses and refreshed after catalog, index or matching settings changes.
 fn page_for(app: &mut LightcraftApp, name: &str, now: f64) -> Arc<PersonPage> {
+    app.check_face_matching();
     let (rev, indexed) = (app.session.catalog.revision, app.session.face_index_generation());
     if let Some((n, r, i, at, page)) = &app.caches.person_page
         && n == name

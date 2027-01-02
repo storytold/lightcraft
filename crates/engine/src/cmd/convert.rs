@@ -430,7 +430,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                     continue;
                 };
                 let output = crate::import::CopyOutput::new(file, Some(&output_hash), &out);
-                relink_converted_source(group, &out, &file_name, &info, &mut ops);
+                relink_converted_source(s, group, &out, &file_name, &info, &mut ops);
                 // A physical Duplicate deliberately does not claim another import of the original.
                 if input_hash != output_hash && !ph.content_hash.as_deref().is_some_and(|h| h.contains(":dup")) {
                     ops.push(Op::SetDngOrigin { id, origin: Some(Box::new((input_hash.clone(), output_hash.clone()))) });
@@ -579,12 +579,14 @@ fn converted_source_group<'a>(photo: &'a Photo, copies: &'a [Arc<Photo>]) -> imp
 }
 
 fn relink_converted_source<'a>(
+    s: &Session,
     group: impl Iterator<Item = &'a Photo> + Clone,
     path: &str,
     file_name: &str,
     info: &crate::media::ProbeInfo,
     ops: &mut Vec<Op>,
 ) {
+    let mut folders = crate::sidecar::SameFolders::default();
     for copy in group.clone() {
         ops.push(Op::Relink {
             id: copy.id,
@@ -593,6 +595,7 @@ fn relink_converted_source<'a>(
             format: Some(info.format.clone()),
             kind: Some(info.kind),
         });
+        ops.extend(s.sidecar_unread_at(copy, path, &mut folders));
         ops.extend(content_facts_op(copy.id, copy, &info.format, info));
         ops.extend(reload_wb_op(copy, info, &info.meta.camera, false));
         ops.extend(fuji_recipe_op(copy, &info.meta));
@@ -602,7 +605,7 @@ fn relink_converted_source<'a>(
         }
     }
     // A lens lookup may obtain different facts from the converted file.
-    ops.extend(group.filter_map(clear_lens_miss));
+    ops.extend(group.filter_map(|p| clear_lens_miss(p, false)));
 }
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -1252,7 +1255,7 @@ pub(crate) fn superseded_read_ops(
     let device = &without_film_gear(info, family.iter().map(|c| &c.meta).chain(root.map(|root| &root.meta)));
     let same_bytes: Vec<_> = family.into_iter().filter(|c| info.content_hash.is_some() && hash_after(c, info) == c.content_hash.as_deref()).collect();
     let shared = shared_names(root, same_bytes.iter().filter(|c| chosen(c.id)).map(|c| &c.meta).collect());
-    let mut lookup = Vec::new();
+    let mut lookup_changed = false;
     for c in &same_bytes {
         let metadata = if chosen(c.id) {
             fill_missing_meta_for(c.id, c, device, false, take_names.then_some(NameRule::File), false)
@@ -1261,15 +1264,16 @@ pub(crate) fn superseded_read_ops(
             let names = take_names && take_source_names(&mut meta, &device.meta, lens_chosen(c), NameRule::Shared(&shared));
             names.then(|| Op::SetMeta { id: c.id, meta: Box::new(meta) }).into_iter().collect()
         };
-        if lookup_meta_changed(c, &metadata) {
-            lookup.push(c.id);
-        }
+        lookup_changed |= lookup_meta_changed(c, &metadata);
         if !metadata.is_empty() {
             changed.push(c.id);
             ops.extend(metadata);
         }
     }
-    ops.extend(clear_lens_stamps(cat, lookup));
+    if lookup_changed {
+        // The winning reload already established the merge flag for these bytes.
+        ops.extend(file_family(cat, ph.id).into_iter().filter_map(|id| clear_lens_miss(cat.photo(id)?, true)));
+    }
     take_names && !shared.is_empty() && !same_bytes.is_empty()
 }
 
@@ -1309,7 +1313,7 @@ pub(super) fn reload_ops_for_targets(
 ) -> bool {
     let Some(ph) = cat.photo(id) else { return false };
     let mut lookup_changed = false;
-    let mut clear_misses = Vec::new();
+    let mut probed = Vec::new();
     // Only current same-file family members share a probe.
     let targets: Vec<_> =
         targets.into_iter().filter_map(|target| Some((cat.photo(target.id)?, target))).filter(|(c, _)| shares_reload_source(c, ph)).collect();
@@ -1350,7 +1354,7 @@ pub(super) fn reload_ops_for_targets(
         let wb = reload_wb_op(c, info, camera, true);
         let lens = lens_ops(c.id, c, info);
         lookup_changed |= file_changed(c, info) || !lens.is_empty() || lookup_meta_changed(c, &metadata);
-        clear_misses.extend(clear_lens_miss(c));
+        probed.push(c);
         let before = ops.len();
         let content = content_op(c.id, c, info).map(|op| super::missing::keep_stamp(op, c, held)).filter(|op| !(held && restates(c, op)));
         ops.extend(content.into_iter().chain(metadata).chain(lens).chain(wb));
@@ -1360,8 +1364,11 @@ pub(super) fn reload_ops_for_targets(
     }
     // A changed lookup input makes every remembered miss for this read's file stale.
     // Clearing the stamp alone does not count as reloading a photo.
-    if lookup_changed {
-        ops.extend(clear_misses);
+    for p in probed {
+        let checked = super::lens_refresh::reloaded_check(&p.lens_checked, info.panorama, lookup_changed);
+        if checked != p.lens_checked {
+            ops.push(Op::SetLensChecked { id: p.id, checked });
+        }
     }
     !shared.is_empty()
 }
@@ -1437,11 +1444,11 @@ pub(crate) fn clear_lens_stamps(cat: &lightcraft_catalog::Catalog, ids: impl Int
 /// Drop remembered misses for these exact photos, keeping pending database replacements.
 pub(crate) fn clear_lens_misses(cat: &lightcraft_catalog::Catalog, ids: impl IntoIterator<Item = lightcraft_catalog::PhotoId>) -> Vec<Op> {
     let mut seen = std::collections::HashSet::new();
-    ids.into_iter().filter(|id| seen.insert(*id)).filter_map(|id| clear_lens_miss(cat.photo(id)?)).collect()
+    ids.into_iter().filter(|id| seen.insert(*id)).filter_map(|id| clear_lens_miss(cat.photo(id)?, false)).collect()
 }
 
-fn clear_lens_miss(p: &lightcraft_catalog::Photo) -> Option<Op> {
-    let checked = super::lens_refresh::without_lens_miss(&p.lens_checked)?;
+fn clear_lens_miss(p: &lightcraft_catalog::Photo, same_bytes: bool) -> Option<Op> {
+    let checked = super::lens_refresh::without_lens_miss(&p.lens_checked, same_bytes)?;
     Some(Op::SetLensChecked { id: p.id, checked })
 }
 
@@ -1497,6 +1504,8 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
         q.content_hash = q.content_hash.map(|h| format!("{h}:dup{}", new.0));
         q.copy_of = None;
         q.copy_name = None;
+        // (no sidecar is copied: one that is beside the new file was never read)
+        q.sidecar_read_profile = Some(crate::sidecar::sidecar_read(&ph).map_or(crate::sidecar::NONE_READ, |(profile, _)| profile).to_string());
         // a duplicate of a photo in Recently Deleted is there too, from the moment it is made
         q.deleted_at = q.deleted.then(|| (s.clock)());
         q.history.clear();

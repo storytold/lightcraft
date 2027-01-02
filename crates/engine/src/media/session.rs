@@ -609,6 +609,12 @@ impl crate::Session {
         k.finish()
     }
 
+    /// Names the finished picture of `p` as it is now, for as long as the library lasts: [`Self::original_view_key`] with
+    /// AI Defringe's correction wherever it is.
+    pub(crate) fn kept_view_key(&self, p: &Photo) -> Hash128 {
+        self.original_view_key(p, true, p.develop.hash64() ^ crate::files::hot_pixel_key(&p.develop), self.aidefringe_identity(p))
+    }
+
     /// The loupe's render job: like [`Self::render_job`], and a full-quality result is kept as the
     /// photo's view preview (memory, and disk with a library) for [`Self::quick_view_job`].
     pub fn loupe_job(&mut self, id: PhotoId, max_w: usize, max_h: usize, apply_crop: bool) -> Option<RenderJob> {

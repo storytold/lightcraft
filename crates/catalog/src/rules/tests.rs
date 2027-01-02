@@ -1179,3 +1179,35 @@ fn rule_text_leaves_empty_film_fields_out() {
     assert!(m("portra"), "a film stock is found");
     assert!(rule_text(&p).contains("portra 400"));
 }
+
+#[test]
+fn same_content_follows_promotion_undo_redo_and_rollback() {
+    use crate::Op;
+
+    let mut cat = Catalog::new();
+    let (original, copy, peer) = (PhotoId(1), PhotoId(2), PhotoId(3));
+    for id in [original, copy, peer] {
+        let mut p = photo(id.0);
+        p.content_hash = Some("same".into());
+        p.copy_of = (id == copy).then_some(original);
+        cat.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    let rule = rs(json!({"rules": [{"field": "sameContent", "op": "is", "value": true}]}));
+    let ids = |cat: &Catalog| cat.photos().filter(|p| rule.matches(p, cat)).map(|p| p.id).collect::<Vec<_>>();
+    assert_eq!(ids(&cat), [original, peer]);
+    let delete = cat.delete_permanently_ops(original);
+    let undo = cat.apply(delete).unwrap();
+    assert_eq!(ids(&cat), [copy, peer]);
+    let redo = cat.apply(undo.clone()).unwrap();
+    assert_eq!(ids(&cat), [original, peer]);
+    // An index warmed while promoted must also remove the copy on undo. If a later delete
+    // fails, rolling back the promotion must restore that index again.
+    cat.apply(redo.clone()).unwrap();
+    let mut warm = cat.clone();
+    assert_eq!(ids(&warm), [copy, peer]);
+    warm.apply(undo.clone()).unwrap();
+    warm.apply(Op::RemovePhoto { id: original }).unwrap();
+    assert!(ids(&warm).is_empty());
+    assert!(cat.apply(Op::Batch { ops: vec![undo, Op::RemovePhoto { id: PhotoId(99) }] }).is_err());
+    assert_eq!(ids(&cat), [copy, peer]);
+}

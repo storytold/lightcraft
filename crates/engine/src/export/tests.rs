@@ -1,6 +1,11 @@
 use super::*;
 use serde_json::json;
 
+/// A photo's files, as [`Placer::place`] takes them.
+fn made(files: Exported) -> super::place::Made {
+    super::place::Made::Files(files, super::record::MadeFrom { hash: lightcraft_preview::Hash128(0), proxy: false })
+}
+
 fn test_image() -> Rgba8 {
     let mut img = Rgba8::new(96, 64);
     for (i, p) in img.data.iter_mut().enumerate() {
@@ -2092,6 +2097,36 @@ fn side_by_side_batches_report_failures_in_order() {
     assert_eq!(written.len(), 1, "only the photo before the failure");
 }
 
+/// Issue #7462: a photo that has gone from the library (an undone import, say) fails on its own, and the rest of the
+/// batch is exported under the names and numbers it would have had.
+#[test]
+fn a_photo_gone_from_the_library_does_not_stop_the_batch() {
+    use lightcraft_catalog::PhotoId;
+    let mut s = crate::Session::with_demo();
+    let mut ids: Vec<_> = s.visible().iter().copied().take(3).collect();
+    let gone = PhotoId(987_654);
+    assert!(s.catalog.photo(gone).is_none());
+    ids.insert(1, gone);
+    let o = ExportOptions::from_json(&json!({"format": "jpeg", "width": 40, "naming": "{seq}"}));
+    for lanes in [1, 3] {
+        let (files, written, _) = lanes_batch(&mut s, &ids, &o, lanes, false, usize::MAX);
+        let files = files.unwrap();
+        assert_eq!((files.len(), files[1]["photo"].as_u64()), (4, Some(gone.0)), "{lanes} lanes: {files:?}");
+        assert!(files[1]["error"].as_str().is_some_and(|e| e.contains("no longer in the library")), "{lanes} lanes: {files:?}");
+        assert!([0, 2, 3].iter().all(|&i| files[i]["path"].is_string()), "{lanes} lanes: {files:?}");
+        let names: Vec<_> = written.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(names, ["out/001.jpg", "out/003.jpg", "out/004.jpg"], "{lanes} lanes");
+    }
+
+    // exported next to the originals, it still says that the photo has gone, not that it has no folder
+    let beside = ExportOptions { destination_mode: DestinationMode::SameAsOriginal, ..o.clone() };
+    let files = lanes_batch(&mut s, &ids, &beside, 1, false, usize::MAX).0.unwrap();
+    assert!(files[1]["error"].as_str().is_some_and(|e| e.contains("no longer in the library")), "{files:?}");
+
+    // with none of them left there is nothing to export
+    assert!(prepare_batch(&mut s, &[gone], &o).is_err());
+}
+
 /// Issue #2976: a file that can carry transparency, exported to a format that keeps it, has its
 /// alpha planes counted; any other export weighs what it did.
 #[test]
@@ -2415,6 +2450,7 @@ fn photos_of_one_batch_with_the_same_name_never_replace_or_skip_each_other() {
         gpu_fallback: None,
         location_removed: None,
         limit_quality: None,
+        from_proxy: false,
         transparency_warning: None,
         exposure_warning: None,
     };
@@ -2428,7 +2464,7 @@ fn photos_of_one_batch_with_the_same_name_never_replace_or_skip_each_other() {
         };
         let mut placer = Placer::new(&o, &to, &mut write, Disk::with_exists(&|_| false), false);
         for (i, bytes) in [b"raw", b"jpg"].into_iter().enumerate() {
-            placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), "IMG_0001.jpg".into(), None, None, &guard, Ok(exported(bytes))).unwrap();
+            placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), "IMG_0001.jpg".into(), None, None, &guard, Ok(made(exported(bytes)))).unwrap();
         }
         let out = std::mem::take(&mut placer.out);
         drop(placer);
@@ -2437,6 +2473,38 @@ fn photos_of_one_batch_with_the_same_name_never_replace_or_skip_each_other() {
         assert_eq!(paths.len(), written.len(), "{conflict:?}: a file of the batch was written over: {written:?}");
         assert_eq!(written.len(), 4, "{conflict:?}: both photos and both sidecars: {written:?}");
     }
+}
+
+#[test]
+fn a_name_the_disk_cannot_inspect_is_a_write_error_under_unique_and_skip() {
+    let dir = crate::tests::TestDir::new("export-long-name");
+    let to = Destination { dir: dir.to_string_lossy().into_owned(), exact: None };
+    let name = format!("{}.jpg", "a".repeat(4096));
+    let target = dir.join(&name);
+    let guard = crate::originals::OriginalGuard::default();
+    for conflict in [Conflict::Skip, Conflict::Unique] {
+        let options = ExportOptions { conflict, ..Default::default() };
+        let mut write = write_file;
+        let mut placer = Placer::new(&options, &to, &mut write, Disk::native(), false);
+        let file = Exported {
+            file_name: name.clone(),
+            bytes: b"image".to_vec(),
+            width: 1,
+            height: 1,
+            sidecars: Vec::new(),
+            gpu_fallback: None,
+            location_removed: None,
+            limit_quality: None,
+            from_proxy: false,
+            transparency_warning: None,
+            exposure_warning: None,
+        };
+        placer.place(lightcraft_catalog::PhotoId(1), name.clone(), None, None, &guard, Ok(made(file))).unwrap();
+        let result = &placer.out[0];
+        assert!(result["error"].is_string(), "{conflict:?} must report the filesystem error");
+        assert_eq!(result["file"].as_str().map(std::path::Path::new), Some(target.as_path()), "{conflict:?} must try the requested file");
+    }
+    assert_eq!(std::fs::read_dir(&*dir).unwrap().count(), 0);
 }
 
 /// A photo whose sidecar fails after its image was written keeps its names: the batch goes on, and a later photo of
@@ -2460,7 +2528,7 @@ fn a_photo_whose_sidecar_fails_is_not_replaced_by_a_later_one() {
         let mut placer = Placer::new(&o, &to, &mut write, Disk::with_exists(&|_| false), false);
         for i in [1, 2] {
             let e = image_with_sidecars(vec![("xmp", b"edits".to_vec())]);
-            placer.place(lightcraft_catalog::PhotoId(i), "image.jpg".into(), None, None, &guard, Ok(e)).unwrap();
+            placer.place(lightcraft_catalog::PhotoId(i), "image.jpg".into(), None, None, &guard, Ok(made(e))).unwrap();
         }
         let out = std::mem::take(&mut placer.out);
         drop(placer);
@@ -2483,6 +2551,7 @@ fn the_conflict_policy_still_applies_to_files_already_on_disk() {
         gpu_fallback: None,
         location_removed: None,
         limit_quality: None,
+        from_proxy: false,
         transparency_warning: None,
         exposure_warning: None,
     };
@@ -2496,7 +2565,7 @@ fn the_conflict_policy_still_applies_to_files_already_on_disk() {
         };
         let exists = |p: &str| p == "out/a.jpg";
         let mut placer = Placer::new(&o, &to, &mut write, Disk::with_exists(&exists), false);
-        placer.place(lightcraft_catalog::PhotoId(1), "a.jpg".into(), None, None, &guard, Ok(exported())).unwrap();
+        placer.place(lightcraft_catalog::PhotoId(1), "a.jpg".into(), None, None, &guard, Ok(made(exported()))).unwrap();
         drop(placer);
         assert_eq!(written.first().map(String::as_str), want, "{conflict:?}");
     }
@@ -2532,10 +2601,11 @@ fn export_on_disk(blind: bool, before: &[(&str, &[u8])], batch: &[(&str, &[u8])]
             gpu_fallback: None,
             location_removed: None,
             limit_quality: None,
+            from_proxy: false,
             transparency_warning: None,
             exposure_warning: None,
         };
-        placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), name.to_string(), None, None, &guard, Ok(e)).unwrap();
+        placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), name.to_string(), None, None, &guard, Ok(made(e))).unwrap();
     }
     let missed = placer.out.iter().any(|f| f.get("skipped").is_some() || f.get("error").is_some());
     drop(placer);
@@ -2668,10 +2738,11 @@ fn names_keep_both_photos_on_the_real_disk(tag: &str, first: &str, second: &str)
                 gpu_fallback: None,
                 location_removed: None,
                 limit_quality: None,
+                from_proxy: false,
                 transparency_warning: None,
                 exposure_warning: None,
             };
-            placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), name.into(), None, None, &guard, Ok(e)).unwrap();
+            placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), name.into(), None, None, &guard, Ok(made(e))).unwrap();
         }
         assert!(placer.out.iter().all(|f| f.get("path").is_some()), "round {round}: {:?}", placer.out);
         drop(placer);
@@ -2801,10 +2872,11 @@ fn late_export_collisions_preserve_the_winner_and_keep_the_group_together() {
                 gpu_fallback: None,
                 location_removed: None,
                 limit_quality: None,
+                from_proxy: false,
                 transparency_warning: None,
                 exposure_warning: None,
             };
-            placer.place(lightcraft_catalog::PhotoId(1), "image.jpg".into(), None, None, &guard, Ok(e)).unwrap();
+            placer.place(lightcraft_catalog::PhotoId(1), "image.jpg".into(), None, None, &guard, Ok(made(e))).unwrap();
             assert_eq!(std::fs::read(&winner).unwrap(), b"winner");
             assert!(!main.with_extension(if ext == "jpg" { "xmp" } else { "jpg" }).exists());
             if conflict == Conflict::Skip {
@@ -2829,6 +2901,7 @@ fn image_with_sidecars(sidecars: Vec<(&'static str, Vec<u8>)>) -> Exported {
         gpu_fallback: None,
         location_removed: None,
         limit_quality: None,
+        from_proxy: false,
         transparency_warning: None,
         exposure_warning: None,
     }
@@ -2869,7 +2942,7 @@ fn an_incomplete_rollback_is_reported_with_the_file_left_behind() {
         {
             let _stuck = fail_rollback_removals();
             let e = image_with_sidecars(vec![("xmp", b"edits".to_vec())]);
-            placer.place(lightcraft_catalog::PhotoId(1), "image.jpg".into(), None, None, &guard, Ok(e)).unwrap();
+            placer.place(lightcraft_catalog::PhotoId(1), "image.jpg".into(), None, None, &guard, Ok(made(e))).unwrap();
         }
         assert_eq!(placer.out.len(), 1, "{conflict:?}: {:?}", placer.out);
         let entry = &placer.out[0];
@@ -2906,7 +2979,9 @@ fn a_single_export_without_file_ids_publishes_without_replacing_anything() {
                 let disk = Disk { exists: &|_| false, ..Disk::native() };
                 let mut write = crate::export::write_file;
                 let mut placer = Placer::new(&o, &to, &mut write, disk, true);
-                placer.place(lightcraft_catalog::PhotoId(1), "image.jpg".into(), None, None, &guard, Ok(image_with_sidecars(Vec::new()))).unwrap();
+                placer
+                    .place(lightcraft_catalog::PhotoId(1), "image.jpg".into(), None, None, &guard, Ok(made(image_with_sidecars(Vec::new()))))
+                    .unwrap();
                 let entry = &placer.out[0];
                 if target == &free {
                     assert_eq!(entry["path"], free.to_string_lossy().as_ref(), "{fallback} {conflict:?}: {entry}");
