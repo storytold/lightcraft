@@ -4,8 +4,9 @@
 use lightcraft_develop::VignetteStyle;
 use lightcraft_pipeline::OutputDepth;
 use lightcraft_pipeline::colorops::{POINT_WORDS, PointK};
-use lightcraft_pipeline::finish::{CURVE_LUT_N, FinishParams, GrainModel, LocalCurve, MASK_TERMS, srgb_lut};
+use lightcraft_pipeline::finish::{CURVE_LUT_N, FinishParams, GrainModel, LocalCurve, MASK_TERMS, ROLLOFF_KNEE, srgb_lut};
 use lightcraft_pipeline::haze::{self, HazeMap};
+use lightcraft_pipeline::mixer_stage::{MaskMixer, MixerStage};
 
 use crate::MAX_MASK_POINTS;
 use crate::ctx::{FailKind, fail};
@@ -23,6 +24,8 @@ const FIELDS: &[(&str, usize)] = &[
     ("H", 1),
     ("NMASK", 1),
     ("MASK_OFF", 1),
+    ("MASK_MIX_COUNT", 1),
+    ("MASK_MIX_OFF", 1),
     // the masks' own Point Color table in `aux` (counts per mask, then the samples), 0 = none
     ("HAS_MPC", 1),
     ("MPC_OFF", 1),
@@ -39,7 +42,9 @@ const FIELDS: &[(&str, usize)] = &[
     ("MSTAGE_OFF", 1),
     ("MGRADE", 1),
     ("MGRADE_OFF", 1),
+    ("MASK_GRADE_OFF", 1),
     ("RGB_TONE", 1),
+    ("ROLLOFF", 1),
     // process V41's Vibrance before the tone map (0 = off)
     ("VSTAGE", 1),
     ("VSTAGE_GAIN", 1),
@@ -52,6 +57,7 @@ const FIELDS: &[(&str, usize)] = &[
     ("GAIN", 1),
     ("EXPO_KNEE", 1),
     ("BLEND_MASK_COLOURS", 1),
+    ("KEEP_SAT", 1),
     ("EV", 1),
     ("AIR", 1),
     ("AIR_PRE", 1),
@@ -165,8 +171,9 @@ const FIELDS: &[(&str, usize)] = &[
     ("GRID_GROUPS", 1),
     ("GRID_DONE", 1),
     // process V4's calibrated Contrast, Blacks (`FinishParams::light`): the number of active
-    // operators (0 = none), each one's mode (`light_v3::Mode::code`) and mix weight, and the offset
-    // of their tables in `aux` (LIGHT_N entries each, in order)
+    // operators (0 = none), each one's mode (`light_v3::Mode::code`, or 3: hue preserving,
+    // `LightOps::hue_preserving`) and mix weight, and the offset of their tables in `aux` (LIGHT_N
+    // entries each, in order)
     ("LIGHT_OPS", 1),
     ("LIGHT_MODE", 2),
     ("LIGHT_W", 2),
@@ -355,13 +362,81 @@ fn mask_point_table(aux: &mut Vec<f32>, masks: usize, mask_points: &[&[PointK]])
     Some(total > 0)
 }
 
-/// The masks of a render as [`finish_block`] packs them, each list in the order the masks are evaluated: their local
-/// adjustments' terms, their Point Color samples and their local Curves
-/// ([`lightcraft_pipeline::finish::local_curve_luts`]).
+fn append_measured_mixer(aux: &mut Vec<f32>, mixer: &MixerStage) {
+    aux.extend(mixer.chroma.iter().flatten());
+    aux.extend_from_slice(&mixer.light);
+    aux.extend_from_slice(&mixer.table[..]);
+}
+
+/// One record per active mixer (mask index, coefficient offset, measured flag), then coefficients.
+fn append_mask_mixers(aux: &mut Vec<f32>, mixers: &[(usize, MaskMixer)]) -> Option<()> {
+    let head = aux.len();
+    aux.resize(head + 3 * mixers.len(), 0.0);
+    for (slot, (index, mixer)) in mixers.iter().enumerate() {
+        let record = head + 3 * slot;
+        let offset = aux.len();
+        if (*index as f32) as usize != *index || (offset as f32) as usize != offset {
+            fail(FailKind::Limit, "mask HSL mixer table exceeds its index range".into());
+            return None;
+        }
+        aux[record..record + 3].copy_from_slice(&[*index as f32, offset as f32, matches!(mixer, MaskMixer::Measured(_)) as u8 as f32]);
+        match mixer {
+            MaskMixer::Legacy(ops) => {
+                aux.extend_from_slice(&ops.hue);
+                aux.extend_from_slice(&ops.sat);
+                aux.extend_from_slice(&ops.lum);
+            }
+            MaskMixer::Measured(stage) => append_measured_mixer(aux, stage),
+        }
+    }
+    Some(())
+}
+
+/// Append the local color tables in shader order, returning Point Color availability and the mixer offset.
+fn append_mask_colors(aux: &mut Vec<f32>, masks: usize, points: &[&[PointK]], mixers: &[(usize, MaskMixer)]) -> Option<(bool, usize)> {
+    let has_points = mask_point_table(aux, masks, points)?;
+    let mixer_offset = aux.len();
+    append_mask_mixers(aux, mixers)?;
+    Some((has_points, mixer_offset))
+}
+
+fn append_grade(aux: &mut Vec<f32>, g: &lightcraft_pipeline::grading_stage::GradingStage) {
+    aux.extend_from_slice(&g.lum);
+    for w in &g.wheels {
+        aux.extend_from_slice(&w.tint);
+        aux.extend(w.damping.iter().flatten());
+        aux.extend_from_slice(&w.profile);
+    }
+}
+
+/// One offset per evaluated mask, then each active grade's wheel count and shared grading tables.
+fn mask_grade_table(aux: &mut Vec<f32>, fp: &FinishParams, mask_count: usize) -> Option<u32> {
+    let mut head = None;
+    for i in 0..mask_count {
+        let Some(g) = fp.mask_grade(i) else { continue };
+        let start = *head.get_or_insert_with(|| {
+            let start = aux.len();
+            aux.resize(start + mask_count, 0.0);
+            start
+        });
+        let off = aux.len();
+        if off > 1 << f32::MANTISSA_DIGITS {
+            fail(FailKind::Fatal, "mask grading tables exceed the GPU offset range".into());
+            return None;
+        }
+        aux[start + i] = off as f32;
+        aux.push(g.wheels.len() as f32);
+        append_grade(aux, g);
+    }
+    Some(head.map_or(0, |off| off as u32))
+}
+
+/// The masks of a render in evaluation order: their local adjustments' terms, IDs for Point Color lookup,
+/// and local Curves ([`lightcraft_pipeline::finish::local_curve_luts`]).
 #[derive(Clone, Copy)]
 pub struct MaskTables<'a> {
     pub terms: &'a [[f32; MASK_TERMS]],
-    pub points: &'a [&'a [PointK]],
+    pub ids: &'a [u32],
     pub curves: &'a [Option<LocalCurve>],
 }
 
@@ -434,8 +509,8 @@ fn lut_fields(p: &mut Block, fp: &FinishParams, lut_off: usize) {
 }
 
 /// The `finish` kernel's parameter block and auxiliary table (tone LUT | chroma curve | sRGB LUT | curve LUTs |
-/// mask terms | mask Point Color | mask local-Curve slots and tables | light operator tables | ProRAW tone tables |
-/// LUT profile | haze compensation) for `fp` with `masks`. The crystal
+/// mask terms | mask Point Color | mask HSL mixers | mask grade table | mask local-Curve slots and tables |
+/// light operator tables | ProRAW tone tables | LUT profile | haze compensation) for `fp` with `masks`. The crystal
 /// grain's tables go after `aux` in the kernel's buffer ([`crate::render`] copies them there).
 ///
 /// A curve or local-Curve table whose length is not [`CURVE_N`] fails the render ([`FailKind::Fatal`]) and returns an
@@ -448,7 +523,7 @@ pub fn finish_block(
     grid_groups: u32,
     haze: Option<&HazeMap>,
 ) -> (Vec<u32>, Vec<f32>) {
-    let MaskTables { terms: masks, points: mask_points, curves: local_curves } = *masks;
+    let MaskTables { terms: masks, ids: mask_ids, curves: local_curves } = *masks;
     let (tone, chroma): (&[f32], &[f32]) = match &fp.proraw {
         Some(map) => (map.lut(), &[1.0; lightcraft_pipeline::tone::CHROMA_N]),
         None => (fp.tone.lut(), fp.tone.chroma_lut()),
@@ -476,23 +551,16 @@ pub fn finish_block(
         }
         aux.extend_from_slice(&l.v);
     }
-    // process V18's mixer stage: its 9 chroma and 3 lightness keys, then its table
+    // process V22's mixer stage: its 9 chroma and 3 lightness keys, then its table
     let mstage_off = aux.len();
     if let Some(cs) = &fp.mixer_stage {
-        aux.extend(cs.chroma.iter().flatten());
-        aux.extend_from_slice(&cs.light);
-        aux.extend_from_slice(&cs.table[..]);
+        append_measured_mixer(&mut aux, cs);
     }
-    // process V18's Colour Grading: the Luminance curve, then per wheel its tint, damping and profile
+    // process V22's Colour Grading: the Luminance curve, then per wheel its tint, damping and profile
     let mgrade_off = aux.len();
     let mgrade = fp.ops.measured_grading.as_ref();
     if let Some(g) = mgrade {
-        aux.extend_from_slice(&g.lum);
-        for w in &g.wheels {
-            aux.extend_from_slice(&w.tint);
-            aux.extend(w.damping.iter().flatten());
-            aux.extend_from_slice(&w.profile);
-        }
+        append_grade(&mut aux, g);
     }
     let mask_off = aux.len();
     for m in masks {
@@ -500,7 +568,12 @@ pub fn finish_block(
     }
     // the masks' own Point Color: one sample count per mask, then every mask's samples in mask order
     let mpc_off = aux.len();
-    let Some(has_mpc) = mask_point_table(&mut aux, masks.len(), mask_points) else {
+    let mask_points: Vec<_> =
+        mask_ids.iter().map(|id| fp.mask_points.iter().find(|(mask, _)| mask == id).map_or(&[][..], |(_, k)| k.as_slice())).collect();
+    let Some((has_mpc, mask_mix_off)) = append_mask_colors(&mut aux, masks.len(), &mask_points, &fp.mask_mixers) else {
+        return (Vec::new(), aux);
+    };
+    let Some(mask_grade_off) = mask_grade_table(&mut aux, fp, mask_ids.len()) else {
         return (Vec::new(), aux);
     };
     // the masks' local Curves: three slots per mask (red, green, blue), then the tables they name
@@ -535,9 +608,10 @@ pub fn finish_block(
     p.u("LIGHT_OPS", light.len() as u32);
     p.u("LIGHT_OFF", light_off as u32);
     if let Some(i) = index("LIGHT_MODE") {
+        let hue_preserving = fp.light.as_ref().is_some_and(|l| l.hue_preserving);
         for (k, op) in light.iter().enumerate() {
             if let Some(slot) = p.0.get_mut(i + k) {
-                *slot = op.mode.code();
+                *slot = if hue_preserving { 3 } else { op.mode.code() };
             }
         }
     }
@@ -561,6 +635,8 @@ pub fn finish_block(
     p.u("H", fp.h as u32);
     p.u("NMASK", masks.len() as u32);
     p.u("MASK_OFF", mask_off as u32);
+    p.u("MASK_MIX_COUNT", fp.mask_mixers.len() as u32);
+    p.u("MASK_MIX_OFF", mask_mix_off as u32);
     p.b("HAS_MPC", has_mpc);
     p.u("MPC_OFF", mpc_off as u32);
     p.u("SRGB_OFF", srgb_off as u32);
@@ -576,7 +652,9 @@ pub fn finish_block(
     // 0: off, else 1 + the number of wheels with a tint
     p.u("MGRADE", mgrade.map_or(0, |g| 1 + g.wheels.len() as u32));
     p.u("MGRADE_OFF", mgrade_off as u32);
+    p.u("MASK_GRADE_OFF", mask_grade_off);
     p.b("RGB_TONE", fp.rgb_tone);
+    p.f("ROLLOFF", if fp.rolloff { ROLLOFF_KNEE } else { 0.0 });
     if let Some(v) = &fp.vibrance {
         p.f("VSTAGE", v.amount);
         p.f("VSTAGE_GAIN", v.gain);
@@ -591,6 +669,7 @@ pub fn finish_block(
     p.f("GAIN", fp.gain);
     p.f("EXPO_KNEE", fp.expo_knee);
     p.b("BLEND_MASK_COLOURS", fp.blend_mask_colours);
+    p.b("KEEP_SAT", fp.keep_saturation);
     p.f("EV", fp.ev);
     p.f("AIR", fp.air);
     p.f("AIR_PRE", fp.air_pre);

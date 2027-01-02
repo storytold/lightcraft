@@ -135,7 +135,8 @@ pub fn job_memory_room(job: JobLimits, used: Option<u64>) -> Option<u64> {
 }
 
 /// The room left under the memory limits of the job object this process runs in ([`job_limit`]'s job, with the same
-/// bounds; Windows, nothing elsewhere), for a new process in it: [`job_memory_room`].
+/// bounds; Windows, nothing elsewhere), for a new process in it: [`job_memory_room`]. In a job with a notification limit
+/// the use counts as unknown, because asking for it would take a launcher's notification.
 pub fn job_headroom() -> Option<u64> {
     #[cfg(windows)]
     {

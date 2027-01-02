@@ -112,9 +112,12 @@ thread_local! {
     static NO_FULL_FLUSH: Cell<bool> = const { Cell::new(false) };
     #[cfg(test)]
     static REFUSE_REOPEN: Cell<bool> = const { Cell::new(false) };
-    /// Plain `fsync` fallbacks on regular files (not folders: `sync_dir` uses `sync_file` too).
+    /// Plain `fsync` fallbacks on regular files.
     #[cfg(all(test, unix))]
     static FILE_PLAIN_FSYNCS: Cell<u64> = const { Cell::new(0) };
+    /// Plain `fsync` fallbacks on directories.
+    #[cfg(all(test, unix))]
+    static DIR_PLAIN_FSYNCS: Cell<u64> = const { Cell::new(0) };
 }
 
 /// How many file and folder syncs this module made **on the calling thread** (for tests: a
@@ -129,8 +132,17 @@ pub fn syncs_on_this_thread() -> u64 {
 /// although a plain `fsync` works there (issue #6390): such a volume gets that `fsync`, the
 /// strongest flush it offers. Any other error, or a failing `fsync`, fails the sync.
 pub fn sync_file(f: &File) -> io::Result<()> {
+    sync_file_mode(f, false)
+}
+
+/// Like [`sync_file`], with `sync_data` instead of `sync_all` for log appends and their rollbacks.
+pub(crate) fn sync_data_file(f: &File) -> io::Result<()> {
+    sync_file_mode(f, true)
+}
+
+fn sync_file_mode(f: &File, data_only: bool) -> io::Result<()> {
     SYNCS.with(|c| c.set(c.get() + 1));
-    let r = full_flush(f);
+    let r = full_flush(f, data_only);
     #[cfg(unix)]
     if let Err(e) = &r
         && full_flush_unsupported(e)
@@ -140,12 +152,43 @@ pub fn sync_file(f: &File) -> io::Result<()> {
     r
 }
 
-fn full_flush(f: &File) -> io::Result<()> {
+fn full_flush(f: &File, data_only: bool) -> io::Result<()> {
     #[cfg(all(test, unix))]
     if NO_FULL_FLUSH.with(Cell::get) {
         return Err(io::Error::from_raw_os_error(rustix::io::Errno::NOTSUP.raw_os_error()));
     }
-    f.sync_all()
+    if data_only { f.sync_data() } else { f.sync_all() }
+}
+
+/// Tests: how many plain `fsync` fallbacks on regular files happened on the calling thread.
+#[cfg(all(test, unix))]
+pub(crate) fn plain_fsyncs() -> u64 {
+    FILE_PLAIN_FSYNCS.with(Cell::get)
+}
+
+/// Tests: how many plain `fsync` fallbacks on directories happened on the calling thread.
+#[cfg(all(test, unix))]
+pub(crate) fn dir_plain_fsyncs() -> u64 {
+    DIR_PLAIN_FSYNCS.with(Cell::get)
+}
+
+/// Tests: while the guard lives, every full flush on the calling thread returns `ENOTSUP`,
+/// as `F_FULLFSYNC` does on an SMB share mounted by macOS.
+#[cfg(all(test, unix))]
+pub(crate) fn full_sync_unsupported() -> NoFullSync {
+    NO_FULL_FLUSH.with(|c| c.set(true));
+    NoFullSync(())
+}
+
+/// Ends a [`full_sync_unsupported`] when dropped.
+#[cfg(all(test, unix))]
+pub(crate) struct NoFullSync(());
+
+#[cfg(all(test, unix))]
+impl Drop for NoFullSync {
+    fn drop(&mut self) {
+        NO_FULL_FLUSH.with(|c| c.set(false));
+    }
 }
 
 /// The volume has no full flush: ENOTSUP (smbfs) or EOPNOTSUPP.
@@ -159,8 +202,12 @@ fn full_flush_unsupported(e: &io::Error) -> bool {
 #[cfg(unix)]
 fn plain_fsync(f: &File) -> io::Result<()> {
     #[cfg(test)]
-    if f.metadata().is_ok_and(|m| m.is_file()) {
-        FILE_PLAIN_FSYNCS.with(|c| c.set(c.get() + 1));
+    if let Ok(metadata) = f.metadata() {
+        if metadata.is_file() {
+            FILE_PLAIN_FSYNCS.with(|c| c.set(c.get() + 1));
+        } else if metadata.is_dir() {
+            DIR_PLAIN_FSYNCS.with(|c| c.set(c.get() + 1));
+        }
     }
     loop {
         match rustix::fs::fsync(f) {
@@ -337,8 +384,8 @@ fn parent_of(path: &Path) -> &Path {
     path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."))
 }
 
-/// Make a rename or a new name in `dir` durable (POSIX). Opening a directory fails on Windows,
-/// where NTFS journals the rename itself, so errors are ignored.
+/// Best-effort directory flush after a rename or creation, using the [`sync_file`] fallback on
+/// Unix. Opening a directory fails on Windows, where NTFS journals the rename itself.
 pub fn sync_dir(dir: &Path) {
     if let Ok(d) = File::open(dir) {
         let _ = sync_file(&d);
@@ -593,7 +640,14 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
 /// untouched, and the caller reads the file again before it decides anew. (A check and the rename after it can't be
 /// one step: a save in those few instants is not seen.) Elsewhere nothing is retried and `unchanged` is not asked.
 pub fn write_atomic_if_unchanged(path: &Path, data: &[u8], unchanged: &mut dyn FnMut() -> bool) -> io::Result<()> {
-    replace_waiting_while(path, true, false, &mut |w| w.write_all(data), &mut wait_before_retry, unchanged).map(|_| ())
+    replace_waiting_while(path, true, false, &mut |w| w.write_all(data), &mut wait_before_retry, unchanged, &mut || Ok(())).map(|_| ())
+}
+
+/// [`write_atomic`] over a file that may be another one by the time the new one is on the disk, as the sync can take a
+/// moment: `check` is asked after it, right before each try of the rename. Its error ends the save, and what is there
+/// stays. (A check and the rename after it can't be one step: a save in those few instants is not seen.)
+pub fn write_atomic_checked(path: &Path, data: &[u8], check: &mut dyn FnMut() -> io::Result<()>) -> io::Result<()> {
+    replace_waiting_while(path, true, false, &mut |w| w.write_all(data), &mut wait_before_retry, &mut || true, check).map(|_| ())
 }
 
 /// [`write_atomic`] with streamed content: `fill` writes it (an error aborts and leaves the old
@@ -616,6 +670,20 @@ pub fn write_atomic_nosync(path: &Path, data: &[u8]) -> io::Result<()> {
     write_atomic_nosync_with(path, &mut |w| w.write_all(data)).map(|_| ())
 }
 
+/// [`write_atomic_nosync`] over a file that must still be what the caller took it for: `unchanged` is asked each time
+/// right before the rename, the complete new file beside the old one by then. When it is false, the save stops with an
+/// error and the old file stays. (A check and the rename after it can't be one step: a save in between is not seen.)
+pub fn write_atomic_nosync_if_unchanged(path: &Path, data: &[u8], unchanged: &mut dyn FnMut() -> bool) -> io::Result<()> {
+    let unchanged = std::cell::RefCell::new(unchanged);
+    let ask = || (unchanged.borrow_mut())();
+    let mut fill = |w: &mut dyn Write| {
+        w.write_all(data)?;
+        w.flush()?;
+        if ask() { Ok(()) } else { Err(io::Error::other("changed by another program")) }
+    };
+    replace_waiting_while(path, false, false, &mut fill, &mut wait_before_retry, &mut || ask(), &mut || Ok(())).map(|_| ())
+}
+
 /// [`write_atomic_nosync`] with streamed content: `fill` writes it (an error aborts and leaves the
 /// old file). Returns the length written.
 pub fn write_atomic_nosync_with(path: &Path, fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>) -> io::Result<u64> {
@@ -636,11 +704,12 @@ fn replace_waiting(
     fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>,
     wait: &mut dyn FnMut(std::time::Duration),
 ) -> io::Result<u64> {
-    replace_waiting_while(path, sync, private, fill, wait, &mut || true)
+    replace_waiting_while(path, sync, private, fill, wait, &mut || true, &mut || Ok(()))
 }
 
 /// [`replace_waiting`], where a refused Windows rename is also tried again only while `unchanged` says that what the
 /// caller made `data` from is still what `path` holds. It is asked after each wait, right before the next try.
+/// `before_publish` is asked before the first try too, once the temp file is complete (and synced).
 fn replace_waiting_while(
     path: &Path,
     sync: bool,
@@ -648,16 +717,18 @@ fn replace_waiting_while(
     fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>,
     wait: &mut dyn FnMut(std::time::Duration),
     unchanged: &mut dyn FnMut() -> bool,
+    before_publish: &mut dyn FnMut() -> io::Result<()>,
 ) -> io::Result<u64> {
     let (tmp, n, file) = write_temp(path, sync, private, fill)?;
     // (a panic from `wait`, a test hook, must not leave the staged copy behind either)
     let mut cleanup = DiscardOnUnwind { tmp: &tmp, file: &file, armed: true };
     #[cfg(windows)]
-    let renamed = rename_retrying(&tmp, path, Some(&file), false, wait, unchanged);
+    let renamed =
+        before_publish().and_then(|()| rename_retrying(&tmp, path, Some(&file), false, wait, &mut || unchanged() && before_publish().is_ok()));
     #[cfg(not(windows))]
     let renamed = {
         let _ = (wait, unchanged);
-        fs::rename(&tmp, path)
+        before_publish().and_then(|()| fs::rename(&tmp, path))
     };
     cleanup.armed = false;
     drop(cleanup);
@@ -1179,7 +1250,7 @@ pub fn open_file_id(file: &File) -> Option<(u64, [u8; 16])> {
 }
 
 #[cfg(windows)]
-pub use lightcraft_wincolor::discard_open_output;
+pub use lightcraft_wincolor::{discard_open_output, open_file_change_time};
 
 /// The full 128-bit ID only, without [`open_file_id`]'s fallback to the shorter index, which two files on ReFS can
 /// share: for a check where taking two files for one would lose one of them.
@@ -1604,6 +1675,81 @@ mod tests {
         };
         write_atomic_if_unchanged(&path, b"new", &mut unchanged).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"new");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The last look at the old file comes when the new one is complete, so nothing but the rename is left after it.
+    #[test]
+    fn a_file_is_asked_for_changes_once_the_new_one_is_complete() {
+        let dir = temp("nosync-if-unchanged");
+        let path = dir.join("shot.jpg");
+        fs::write(&path, b"old").unwrap();
+        let staged = || {
+            let others = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).filter(|p| *p != path);
+            others.map(|p| fs::read(p).unwrap()).collect::<Vec<_>>()
+        };
+        let mut seen = Vec::new();
+        let mut changed = || {
+            seen = staged();
+            false
+        };
+        assert!(write_atomic_nosync_if_unchanged(&path, b"new", &mut changed).is_err());
+        assert_eq!(seen, [b"new"]);
+        assert!(staged().is_empty(), "nothing is left behind");
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        write_atomic_nosync_if_unchanged(&path, b"new", &mut || true).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+
+        // a program that has the file open for a moment may save it then: it is asked again before the next try
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            let held = OpenOptions::new().read(true).share_mode(3).open(&path).unwrap();
+            let mut asked = 0;
+            let mut once = || {
+                asked += 1;
+                asked == 1
+            };
+            assert!(write_atomic_nosync_if_unchanged(&path, b"newer", &mut once).is_err());
+            assert_eq!(asked, 2);
+            drop(held);
+            assert_eq!(fs::read(&path).unwrap(), b"new");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The file is looked at after the sync, and again before each new try: another one that came there meanwhile stays.
+    #[test]
+    fn a_checked_file_is_looked_at_once_the_new_one_is_synced() {
+        let dir = temp("atomic-checked");
+        let path = dir.join("record");
+        fs::write(&path, b"old").unwrap();
+        let before = syncs_on_this_thread();
+        let mut synced = false;
+        let mut replaced = || {
+            synced = syncs_on_this_thread() > before;
+            fs::write(&path, b"theirs")?;
+            Err(io::Error::other("another file"))
+        };
+        assert!(write_atomic_checked(&path, b"new", &mut replaced).is_err());
+        assert!(synced);
+        assert_eq!(fs::read(&path).unwrap(), b"theirs");
+        assert_eq!(names(&dir), ["record"], "nothing is left behind");
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            let held = OpenOptions::new().read(true).share_mode(3).open(&path).unwrap();
+            let mut asked = 0;
+            let mut once = || {
+                asked += 1;
+                if asked == 1 { Ok(()) } else { Err(io::Error::other("another file")) }
+            };
+            assert!(write_atomic_checked(&path, b"new", &mut once).is_err());
+            assert_eq!(asked, 2);
+            drop(held);
+            assert_eq!(fs::read(&path).unwrap(), b"theirs");
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 

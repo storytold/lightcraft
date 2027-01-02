@@ -115,7 +115,7 @@ fn finish_captured_drag(app: &mut LightcraftApp, drag: &SliderInteraction, comma
 
 /// An SDK gesture must still own the original photo and engine interaction when later events arrive.
 #[derive(Clone)]
-pub(super) struct SdkSliderDrag {
+pub(in crate::panels) struct SdkSliderDrag {
     gesture: GestureId,
     photo: PhotoId,
     drag: SliderInteraction,
@@ -126,16 +126,16 @@ impl SdkSliderDrag {
         if app.session.active() == Some(self.photo) { captured_serial(app, &self.drag) } else { None }
     }
 
-    pub(super) fn is_live(&self, app: &LightcraftApp) -> bool {
+    pub(in crate::panels) fn is_live(&self, app: &LightcraftApp) -> bool {
         self.serial(app).is_some()
     }
 
-    pub(super) fn cancel(&self, app: &mut LightcraftApp) -> Result<(), String> {
+    pub(in crate::panels) fn cancel(&self, app: &mut LightcraftApp) -> Result<(), String> {
         finish_captured_drag(app, &self.drag, "develop.cancelInteraction")
     }
 }
 
-pub(super) fn apply_sdk_slider_event(
+pub(in crate::panels) fn apply_sdk_slider_event(
     app: &mut LightcraftApp,
     ctx: &egui::Context,
     key: egui::Id,
@@ -327,15 +327,10 @@ pub(super) fn profile_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &Devel
             crate::widgets::register_response(format!("profileMenu:lookGroupMenu:{g}"), row.inner.response.rect, &row.inner.response);
         }
     }
-    // imported profile groups: LUT folders, then camera profiles
+    // imported profile groups: named folders first, then the fallback Camera Profiles group last
     // (those made for another camera than this photo's are left out)
     let imported = app.session.offered_profiles();
-    let mut lut_groups: Vec<String> = Vec::new();
-    for (_, _, g) in &imported {
-        if !lut_groups.contains(g) {
-            lut_groups.push(g.clone());
-        }
-    }
+    let lut_groups = super::super::profiles::imported_group_order(&imported);
     for g in &lut_groups {
         // a folder's name as it is, and its own widget id even when it matches a built-in group
         let row = ui.push_id(("profile-lut-group", g.as_str()), |ui| {

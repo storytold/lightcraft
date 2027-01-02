@@ -12,7 +12,8 @@
 
 use egui::{Color32, Rect, Sense, Stroke, StrokeKind, Vec2, pos2, vec2};
 use lightcraft_engine::import::{
-    ImportCandidate, ImportUprightMode, ImportWarning, ImportWarningCode, MissingDate, ScanInput, ScanOutput, ScanProgress, scan_with,
+    FileMarks, ImportCandidate, ImportUprightMode, ImportWarning, ImportWarningCode, MissingDate, ReviewFilter, ScanInput, ScanOutput, ScanProgress,
+    scan_with,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -29,6 +30,7 @@ mod scan;
 mod sdk_tests;
 mod tags;
 mod task;
+pub(crate) use task::not_measured_text;
 
 #[cfg(test)]
 pub(crate) use body::grid_height;
@@ -99,6 +101,8 @@ pub struct ImportDialog {
     /// review can list tens of thousands of files.
     pub candidates: std::sync::Arc<Vec<ImportCandidate>>,
     pub checked: Vec<bool>,
+    /// Which of the files the grid shows. A checked file it hides is still imported, and the review says how many are.
+    pub filter: ReviewFilter,
     /// Copy into the library (else add in place).
     pub copy: bool,
     /// With `copy`: move instead — the originals are removed from the source once each copy is
@@ -163,31 +167,6 @@ pub struct ImportDialog {
     /// The source is a camera's staging folder: copy or move only.
     #[serde(skip)]
     pub staged: bool,
-}
-
-/// A candidate's file type, as the review groups them: its format, or its extension when the
-/// probe named none (`JPEG` and `JPG` are one type). The name is borrowed when it is already upper-case ASCII; any
-/// other name (such as the lower-case extension of a file the scan could not read, or a non-ASCII format) is
-/// upper-cased into a new string, so the review, which asks for every candidate's type each frame, still builds one
-/// string per file for those.
-fn file_type(c: &ImportCandidate) -> std::borrow::Cow<'_, str> {
-    use std::borrow::Cow;
-    let f = if c.format.trim().is_empty() {
-        std::path::Path::new(&c.path).extension().and_then(|e| e.to_str()).unwrap_or_default()
-    } else {
-        c.format.as_str()
-    };
-    let f = f.trim();
-    if f.is_empty() {
-        return Cow::Borrowed("?");
-    }
-    let upper: Cow<'_, str> =
-        if f.is_ascii() && !f.bytes().any(|b| b.is_ascii_lowercase()) { Cow::Borrowed(f) } else { Cow::Owned(f.to_uppercase()) };
-    match upper.as_ref() {
-        "JPEG" => Cow::Borrowed("JPG"),
-        "TIFF" => Cow::Borrowed("TIF"),
-        _ => upper,
-    }
 }
 
 impl ImportDialog {
@@ -271,11 +250,50 @@ impl ImportDialog {
     pub fn checked_by_default(&self, i: usize) -> bool {
         self.importable(i) && !(self.is_trashed(i) && self.on_deleted.is_empty())
     }
-    /// The file types among the candidates (`ARW`, `JPG`…, upper case, sorted) and how many of each.
-    pub fn file_types(&self) -> Vec<(String, usize)> {
+    /// Candidate `i` is the file of a deleted photo, and "Import as new" is chosen for those.
+    fn imports_as_new(&self, i: usize) -> bool {
+        self.is_trashed(i) && self.on_deleted == "fresh"
+    }
+    /// The label and lock candidate `i` is shown and filtered by: its photo's for a file the library has, its own
+    /// once it is imported as new.
+    pub fn marks(&self, i: usize) -> FileMarks {
+        self.candidates.get(i).map(|c| c.marks(self.imports_as_new(i))).unwrap_or_default()
+    }
+    /// Whether the filter shows candidate `i`.
+    pub fn is_shown(&self, i: usize) -> bool {
+        self.candidates.get(i).is_some_and(|c| self.filter.shows(c, self.imports_as_new(i)))
+    }
+    /// The candidates the filter shows, in their order.
+    pub fn shown(&self) -> Vec<usize> {
+        (0..self.candidates.len()).filter(|i| self.is_shown(*i)).collect()
+    }
+    /// How many of the files the import would take are hidden by the filter.
+    pub fn hidden_selected_count(&self) -> usize {
+        if self.filter.is_empty() {
+            return 0;
+        }
+        (0..self.candidates.len()).filter(|i| self.checked.get(*i) == Some(&true) && self.importable(*i) && !self.is_shown(*i)).count()
+    }
+    /// Uncheck the files the filter hides, so that only shown ones are imported.
+    pub fn uncheck_hidden(&mut self) {
+        for i in 0..self.checked.len() {
+            self.checked[i] &= self.is_shown(i);
+        }
+    }
+    /// Check (the ones [`ImportDialog::checked_by_default`] allows) or uncheck every file the filter shows.
+    pub fn check_shown(&mut self, on: bool) {
+        if self.checked.len() < self.candidates.len() {
+            self.checked.resize(self.candidates.len(), false);
+        }
+        for i in self.shown() {
+            self.checked[i] = on && self.checked_by_default(i);
+        }
+    }
+    /// The file types among the candidates `counted` names (`ARW`, `JPG`…, upper case, sorted) and how many of each.
+    fn types_of(&self, counted: impl Fn(usize) -> bool) -> Vec<(String, usize)> {
         let mut types: std::collections::BTreeMap<String, usize> = Default::default();
-        for c in self.candidates.iter() {
-            let ty = file_type(c);
+        for (_, c) in self.candidates.iter().enumerate().filter(|(i, _)| counted(*i)) {
+            let ty = c.file_type();
             match types.get_mut(ty.as_ref()) {
                 Some(n) => *n += 1,
                 None => {
@@ -285,15 +303,23 @@ impl ImportDialog {
         }
         types.into_iter().collect()
     }
-    /// Any file of type `ty` is checked.
-    pub fn type_checked(&self, ty: &str) -> bool {
-        self.candidates.iter().zip(&self.checked).enumerate().any(|(i, (c, on))| *on && self.importable(i) && file_type(c) == ty)
+    /// The file types of the files shown, and how many of each.
+    pub fn file_types(&self) -> Vec<(String, usize)> {
+        self.types_of(|i| self.is_shown(i))
     }
-    /// Check (the importable ones) or uncheck every file of type `ty`: the raws only, say, and not
+    /// The file types of all the files found: what the filter can choose from.
+    pub fn found_types(&self) -> Vec<(String, usize)> {
+        self.types_of(|_| true)
+    }
+    /// Any file shown of type `ty` is checked.
+    pub fn type_checked(&self, ty: &str) -> bool {
+        self.candidates.iter().zip(&self.checked).enumerate().any(|(i, (c, on))| *on && self.importable(i) && c.file_type() == ty && self.is_shown(i))
+    }
+    /// Check (the importable ones) or uncheck every file shown of type `ty`: the raws only, say, and not
     /// the JPEGs kept beside them (issue #344).
     pub fn check_type(&mut self, ty: &str, on: bool) {
         for i in 0..self.candidates.len() {
-            let same = self.candidates.get(i).is_some_and(|c| file_type(c) == ty);
+            let same = self.is_shown(i) && self.candidates.get(i).is_some_and(|c| c.file_type() == ty);
             let importable = self.checked_by_default(i);
             if same && let Some(c) = self.checked.get_mut(i) {
                 *c = on && importable;
@@ -327,7 +353,7 @@ impl ImportDialog {
             }
         }
     }
-    /// A click on candidate `i` toggles its checkbox. With `shift`, every importable candidate
+    /// A click on candidate `i` toggles its checkbox. With `shift`, every importable candidate shown
     /// from the last clicked one to `i` takes `i`'s new state, as in a file manager: click the
     /// first, Shift-click the last, and the whole range is checked (or unchecked).
     pub fn click(&mut self, i: usize, shift: bool) {
@@ -338,6 +364,7 @@ impl ImportDialog {
         let from = if shift { self.last_clicked.filter(|a| *a < self.checked.len()).unwrap_or(i) } else { i };
         for k in from.min(i)..=from.max(i) {
             if self.importable(k)
+                && self.is_shown(k)
                 && let Some(c) = self.checked.get_mut(k)
             {
                 *c = on;
@@ -736,6 +763,59 @@ mod tests {
         // backwards from the new anchor (4) re-checks 2..=4
         d.click(2, true);
         assert_eq!(d.checked, [true, false, true, false, true, true]);
+    }
+
+    /// Issue #7337: what the review does to many files at once keeps to the ones the filter shows, and the checked
+    /// ones it hides are counted, still imported, and unchecked only on request.
+    #[test]
+    fn a_filtered_review_checks_only_the_files_shown() {
+        let mut d = dialog();
+        for i in [1, 3, 4] {
+            std::sync::Arc::make_mut(&mut d.candidates)[i].locked = true;
+        }
+        assert_eq!(d.hidden_selected_count(), 0);
+        d.filter.locked = Some(true);
+        assert_eq!(d.shown(), [1, 3, 4]);
+        assert_eq!(d.hidden_selected_count(), 3, "0, 2 and 5 are checked and not shown");
+        assert_eq!(d.selected_count(), 5, "a hidden file is still imported");
+        d.check_shown(false);
+        assert_eq!(d.checked, [true, false, true, false, false, true], "the hidden ones stay checked");
+        d.check_shown(true);
+        assert_eq!(d.checked, [true, true, true, false, true, true], "the duplicate is left alone");
+        d.check_type("JPG", false);
+        assert_eq!(d.checked, [true, false, true, false, false, true]);
+        d.click(1, false);
+        d.click(4, true);
+        assert_eq!(d.checked, [true, true, true, false, true, true]);
+        d.click(4, false);
+        d.click(1, true);
+        assert_eq!(d.checked, [true, false, true, false, false, true], "a range passes over the hidden file 2");
+        d.click(1, false);
+        d.uncheck_hidden();
+        assert_eq!(d.selected_paths(), ["img1.jpg"]);
+        assert_eq!(d.hidden_selected_count(), 0);
+    }
+
+    /// Issue #7337: a deleted photo's file is filtered by the marks of what the choice for it imports: the photo that
+    /// comes back, or the file as a new one.
+    #[test]
+    fn the_filter_goes_by_the_choice_for_deleted_photos() {
+        let mut d = dialog();
+        let file = &mut std::sync::Arc::make_mut(&mut d.candidates)[3];
+        file.existing = Some(1);
+        file.label = Some(lightcraft_catalog::ColorLabel::Green);
+        file.as_new = Some(FileMarks { label: Some(lightcraft_catalog::ColorLabel::Red), locked: true });
+        d.set_trashed(vec![false, false, false, true, false, false]);
+        for (choice, green, red, locked) in [("restore", true, false, false), ("fresh", false, true, true), ("", true, false, false)] {
+            d.set_on_deleted(choice);
+            let mut shown = |filter: ReviewFilter| {
+                d.filter = filter;
+                d.shown() == [3]
+            };
+            assert_eq!(shown(ReviewFilter { labels: vec![Some(lightcraft_catalog::ColorLabel::Green)], ..Default::default() }), green, "{choice}");
+            assert_eq!(shown(ReviewFilter { labels: vec![Some(lightcraft_catalog::ColorLabel::Red)], ..Default::default() }), red, "{choice}");
+            assert_eq!(shown(ReviewFilter { locked: Some(true), ..Default::default() }), locked, "{choice}");
+        }
     }
 
     #[test]

@@ -60,8 +60,8 @@ pub fn quiet_drive_errors<R>(f: impl FnOnce() -> R) -> R {
 #[allow(unsafe_code)]
 mod win32 {
     use windows_sys::Win32::System::JobObjects::{
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOBOBJECT_LIMIT_VIOLATION_INFORMATION, JobObjectExtendedLimitInformation,
-        JobObjectLimitViolationInformation, QueryInformationJobObject,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOBOBJECT_LIMIT_VIOLATION_INFORMATION, JOBOBJECT_NOTIFICATION_LIMIT_INFORMATION_2,
+        JobObjectExtendedLimitInformation, JobObjectLimitViolationInformation, JobObjectNotificationLimitInformation2, QueryInformationJobObject,
     };
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
@@ -149,10 +149,33 @@ mod win32 {
         })
     }
 
-    /// The memory (bytes) all processes in this process's job have committed now (`None` if it is in none or the call
-    /// fails). Microsoft documents `JobMemory` only for a job over a notification limit; Windows fills it for any job,
+    /// Whether the job this process runs in has any notification limit: whoever started it may be waiting on a
+    /// completion port to hear that the job went over. `None` if it is in no job or the call fails. Reading this
+    /// changes nothing. `JobObjectNotificationLimitInformation`, the older class, leaves out the limits only this
+    /// one can set (a low-memory limit, for example).
+    fn job_has_notification_limits() -> Option<bool> {
+        let mut info = JOBOBJECT_NOTIFICATION_LIMIT_INFORMATION_2::default();
+        let len = u32::try_from(size_of::<JOBOBJECT_NOTIFICATION_LIMIT_INFORMATION_2>()).ok()?;
+        // SAFETY: as in `job_limits`: a null job handle names the calling process's job, and with
+        // `JobObjectNotificationLimitInformation2` (Windows 10 and later) the call writes at most `len` bytes, the size
+        // of the live, properly aligned `JOBOBJECT_NOTIFICATION_LIMIT_INFORMATION_2` local the pointer points to. The
+        // returned-length pointer is optional and passed as null. It keeps no pointer after returning; on failure it
+        // returns 0 and we don't read the fields.
+        let ok = unsafe {
+            QueryInformationJobObject(std::ptr::null_mut(), JobObjectNotificationLimitInformation2, (&raw mut info).cast(), len, std::ptr::null_mut())
+        };
+        (ok != 0).then_some(info.LimitFlags != 0)
+    }
+
+    /// The memory (bytes) all processes in this process's job have committed now. `None` if it is in none, a call
+    /// fails, or the job has a notification limit: this query is also how a launcher learns which limit was exceeded,
+    /// and the answer is given only once, so asking here would take it from the launcher. Microsoft documents
+    /// `JobMemory` only for a job over a notification limit; Windows fills it for any job, with the current use,
     /// which `job_headroom_leaves_out_what_the_job_uses` checks. Were it 0, a limit would count whole.
     pub fn job_memory_used() -> Option<u64> {
+        if job_has_notification_limits()? {
+            return None;
+        }
         let mut info = JOBOBJECT_LIMIT_VIOLATION_INFORMATION::default();
         let len = u32::try_from(size_of::<JOBOBJECT_LIMIT_VIOLATION_INFORMATION>()).ok()?;
         // SAFETY: as in `job_limits`: a null job handle names the calling process's job, and with
@@ -280,44 +303,61 @@ mod tests {
         assert_eq!(effective_total(), Some(below), "the total is held to a job limit below the RAM");
     }
 
-    /// Memory the job's processes hold is not in its headroom, and is back once they free it. A child copy of this
-    /// test joins a job limited to half the RAM, so nothing else runs in that job.
-    #[test]
+    /// Whether this is the child copy of `test`, which may put itself in jobs; otherwise run that child, which must pass.
+    #[cfg(all(windows, target_pointer_width = "64"))]
+    fn in_child(test: &str) -> bool {
+        const CHILD: &str = "LIGHTCRAFT_SYSMEM_HEADROOM_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && text.contains("1 passed"), "the child failed or didn't run the test:\n{text}");
+        false
+    }
+
+    /// Put this (child) process in a new job limited to half the RAM, where nothing else runs. Returns the job's
+    /// handle, open until the child exits, and its limit.
     #[cfg(all(windows, target_pointer_width = "64"))] // the limit may not fit a 32-bit `usize`
     #[allow(unsafe_code)]
-    fn job_headroom_leaves_out_what_the_job_uses() {
+    fn join_job_limited_to_half_the_ram() -> (windows_sys::Win32::Foundation::HANDLE, u64) {
         use windows_sys::Win32::System::JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
             SetInformationJobObject,
         };
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-        use crate::limits::{JOB_OBJECT_LIMIT_JOB_MEMORY, job_headroom};
+        let limit = (crate::win32::total_physical().unwrap() / 2) >> 20 << 20; // whole MiB
+        // SAFETY: as in `a_job_with_known_limits_is_read_back_exactly`: an unnamed job, limits read from a live local
+        // of the type and size passed, and this process put in it.
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            assert!(!job.is_null());
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = crate::limits::JOB_OBJECT_LIMIT_JOB_MEMORY;
+            info.JobMemoryLimit = usize::try_from(limit).unwrap();
+            let len = u32::try_from(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()).unwrap();
+            assert!(SetInformationJobObject(job, JobObjectExtendedLimitInformation, (&raw const info).cast(), len) != 0);
+            assert!(AssignProcessToJobObject(job, GetCurrentProcess()) != 0);
+            (job, limit)
+        }
+    }
 
-        const CHILD: &str = "LIGHTCRAFT_SYSMEM_HEADROOM_TEST_CHILD";
+    /// Memory the job's processes hold is not in its headroom, and is back once they free it.
+    #[test]
+    #[cfg(all(windows, target_pointer_width = "64"))]
+    fn job_headroom_leaves_out_what_the_job_uses() {
+        use crate::limits::job_headroom;
+
         const HELD: usize = 256 << 20;
-        if std::env::var_os(CHILD).is_none() {
-            let out = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "tests::job_headroom_leaves_out_what_the_job_uses", "--nocapture", "--test-threads=1"])
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
-            let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-            assert!(out.status.success() && text.contains("1 passed"), "the child failed or didn't run the test:\n{text}");
+        if !in_child("tests::job_headroom_leaves_out_what_the_job_uses") {
             return;
         }
-        // SAFETY: as in `a_job_with_known_limits_is_read_back_exactly`: an unnamed job, limits read from a live local
-        // of the type and size passed, and this (child) process put in it; the handle stays open until the child exits.
-        unsafe {
-            let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-            assert!(!handle.is_null());
-            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_JOB_MEMORY;
-            info.JobMemoryLimit = usize::try_from(crate::win32::total_physical().unwrap() / 2).unwrap();
-            let len = u32::try_from(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()).unwrap();
-            assert!(SetInformationJobObject(handle, JobObjectExtendedLimitInformation, (&raw const info).cast(), len) != 0);
-            assert!(AssignProcessToJobObject(handle, GetCurrentProcess()) != 0);
-        }
+        join_job_limited_to_half_the_ram();
         let held = vec![1u8; HELD];
         let while_held = job_headroom().unwrap();
         assert_eq!(std::hint::black_box(&held).len(), HELD);
@@ -325,6 +365,95 @@ mod tests {
         let after = job_headroom().unwrap();
         // half of it leaves room for what the test harness itself allocates meanwhile
         assert!(after >= while_held + (HELD as u64) / 2, "{while_held} bytes of room with {HELD} held, {after} after");
+    }
+
+    /// A launcher told that its job crossed a notification limit can still ask which one after `job_headroom` ran in
+    /// the job: Windows answers that once. Checked for a low-memory limit, which the older query for notification
+    /// limits doesn't report, and for a high one; the job's memory limit then counts whole.
+    #[test]
+    #[cfg(all(windows, target_pointer_width = "64"))]
+    #[allow(unsafe_code)]
+    fn job_headroom_leaves_a_launchers_notification_alone() {
+        use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::IO::{CreateIoCompletionPort, GetQueuedCompletionStatus};
+        use windows_sys::Win32::System::JobObjects::{
+            JOB_OBJECT_LIMIT_JOB_MEMORY_HIGH, JOB_OBJECT_LIMIT_JOB_MEMORY_LOW, JOBOBJECT_ASSOCIATE_COMPLETION_PORT,
+            JOBOBJECT_LIMIT_VIOLATION_INFORMATION_2, JOBOBJECT_NOTIFICATION_LIMIT_INFORMATION_2, JOBOBJECT_NOTIFICATION_LIMIT_INFORMATION_2_0,
+            JobObjectAssociateCompletionPortInformation, JobObjectLimitViolationInformation2, JobObjectNotificationLimitInformation2,
+            QueryInformationJobObject, SetInformationJobObject,
+        };
+
+        use crate::limits::job_headroom;
+
+        const MARK: u64 = 128 << 20;
+        /// `JOB_OBJECT_MSG_NOTIFICATION_LIMIT` (winnt.h)
+        const LIMIT_CROSSED: u32 = 11;
+
+        /// A completion port that hears from `job` when its memory use crosses `MARK` in the direction `flag` names.
+        fn watch(job: HANDLE, flag: u32) -> HANDLE {
+            let limits = JOBOBJECT_NOTIFICATION_LIMIT_INFORMATION_2 {
+                LimitFlags: flag,
+                Anonymous1: JOBOBJECT_NOTIFICATION_LIMIT_INFORMATION_2_0 { JobHighMemoryLimit: MARK },
+                JobLowMemoryLimit: MARK,
+                ..Default::default()
+            };
+            // SAFETY: `job` is an open job handle, and the new port stays open until this child exits. Each
+            // `SetInformationJobObject` reads the size passed from a live local of the type its class takes. Nothing
+            // keeps a pointer.
+            unsafe {
+                let port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, std::ptr::null_mut(), 0, 1);
+                assert!(!port.is_null());
+                let listen = JOBOBJECT_ASSOCIATE_COMPLETION_PORT { CompletionKey: std::ptr::null_mut(), CompletionPort: port };
+                let len = u32::try_from(size_of_val(&listen)).unwrap();
+                assert!(SetInformationJobObject(job, JobObjectAssociateCompletionPortInformation, (&raw const listen).cast(), len) != 0);
+                let len = u32::try_from(size_of_val(&limits)).unwrap();
+                assert!(SetInformationJobObject(job, JobObjectNotificationLimitInformation2, (&raw const limits).cast(), len) != 0);
+                port
+            }
+        }
+        fn wait_until_notified(port: HANDLE) {
+            let (mut message, mut key, mut process) = (0, 0, std::ptr::null_mut());
+            while message != LIMIT_CROSSED {
+                // SAFETY: `port` is an open completion port and the three pointers are to live locals of the types the
+                // call fills. `process` receives a process id, not a pointer, and is not used.
+                let ok = unsafe { GetQueuedCompletionStatus(port, &raw mut message, &raw mut key, &raw mut process, 60_000) };
+                assert!(ok != 0, "no notification from the job");
+            }
+        }
+        /// What a launcher asks once notified: which limits were crossed.
+        fn crossed(job: HANDLE) -> u32 {
+            let mut info = JOBOBJECT_LIMIT_VIOLATION_INFORMATION_2::default();
+            let len = u32::try_from(size_of_val(&info)).unwrap();
+            // SAFETY: `job` is an open job handle; the call writes at most `len` bytes, the size of the live local of
+            // the type this class fills, and keeps no pointer; the returned-length pointer may be null.
+            let ok =
+                unsafe { QueryInformationJobObject(job, JobObjectLimitViolationInformation2, (&raw mut info).cast(), len, std::ptr::null_mut()) };
+            assert!(ok != 0);
+            info.ViolationLimitFlags
+        }
+
+        if !in_child("tests::job_headroom_leaves_a_launchers_notification_alone") {
+            return;
+        }
+        let over_the_mark = || std::hint::black_box(vec![1u8; 256 << 20]);
+
+        let (job, limit) = join_job_limited_to_half_the_ram();
+        let held = over_the_mark();
+        let port = watch(job, JOB_OBJECT_LIMIT_JOB_MEMORY_LOW);
+        drop(held);
+        wait_until_notified(port);
+        let room = job_headroom();
+        assert_eq!(crossed(job), JOB_OBJECT_LIMIT_JOB_MEMORY_LOW, "the launcher still learns that the job fell below its mark");
+        assert_eq!(room, Some(limit));
+
+        let (job, limit) = join_job_limited_to_half_the_ram();
+        let port = watch(job, JOB_OBJECT_LIMIT_JOB_MEMORY_HIGH);
+        let held = over_the_mark();
+        wait_until_notified(port);
+        let room = job_headroom();
+        assert_eq!(crossed(job), JOB_OBJECT_LIMIT_JOB_MEMORY_HIGH, "the launcher still learns that the job went over its mark");
+        assert_eq!(room, Some(limit));
+        drop(held);
     }
 
     #[test]
