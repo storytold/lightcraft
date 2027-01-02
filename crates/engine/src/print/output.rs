@@ -390,7 +390,7 @@ mod tests {
         };
         let err = commit_all(staged(), &guard, &FileOps { rename: &rename, give: &rename, remove: &remove, ..FileOps::REAL }).unwrap_err();
         assert!(err.contains("Proofs-002.jpg from this export could not be removed: busy"), "{err}");
-        assert!(err.contains("what it replaced is at") && err.contains("Proofs-002.jpg.prev"), "{err}");
+        assert!(err.contains("what this export replaced is at") && err.contains("Proofs-002.jpg.prev"), "{err}");
         assert_eq!(std::fs::read(dir.join(&names[1])).unwrap(), b"new");
         assert_eq!(std::fs::read(dir.join("Proofs-002.jpg.prev")).unwrap(), b"old 2");
         assert_eq!(std::fs::read(dir.join(&names[0])).unwrap(), b"old 1");
