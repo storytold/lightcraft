@@ -699,12 +699,12 @@ mod tests {
         unregister("look:test/vibrance");
     }
 
-    /// From V56 a look's finished colour takes V41's Vibrance rule, at any Amount: Vibrance at 0 renders as on V41, a photo
-    /// saved on V41 or a number up to V55 keeps the earlier Vibrance, and Amount 0 is the photo without the look.
+    /// From V56 a look's finished colour takes V41's Vibrance rule, at any Amount: Vibrance at 0 renders as on V53, a photo
+    /// saved on V53 or a number up to V55 keeps the earlier Vibrance, and Amount 0 is the photo without the look.
     #[test]
     fn a_look_takes_the_vibrance_rule_from_v56() {
         use lightcraft_develop::{
-            Process::{V41, V56},
+            Process::{V53, V56},
             ProcessVersion,
         };
         register(look_of("look:test/vibrance-v56", |lab| [0.3 + lab[1] * 0.004, 0.5, 0.42 - lab[2] * 0.004]));
@@ -716,9 +716,9 @@ mod tests {
         };
         let look = "look:test/vibrance-v56";
         for amount in [50.0, 100.0] {
-            assert_eq!(at(V56.version(), look, amount, 0.0), at(V41.version(), look, amount, 0.0), "amount {amount}");
+            assert_eq!(at(V56.version(), look, amount, 0.0), at(V53.version(), look, amount, 0.0), "amount {amount}");
             for v in [-70.0, 70.0] {
-                let before = at(V41.version(), look, amount, v);
+                let before = at(V53.version(), look, amount, v);
                 assert_ne!(at(V56.version(), look, amount, v), before, "{v} at amount {amount}");
                 assert_eq!(at(ProcessVersion(55), look, amount, v), before, "{v} at amount {amount}, saved on 55");
             }

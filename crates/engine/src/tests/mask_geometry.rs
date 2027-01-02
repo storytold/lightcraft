@@ -330,6 +330,33 @@ fn masks_turn_with_an_orientation_a_sync_brings() {
     assert!((c.x - p.x).abs() < 1e-9 && (c.y - p.y).abs() < 1e-9 && a == 20.0, "{c:?} {a}");
 }
 
+/// One command makes a mask of the whole photo, and a sync and a preset bring it to other photos as it is.
+#[test]
+fn a_whole_photo_mask_goes_with_a_sync_and_a_preset() {
+    use lightcraft_develop::MaskShape;
+    let mut s = Session::with_demo();
+    let ids: Vec<_> = s.catalog.photos().map(|p| p.id).take(3).collect();
+    s.execute("library.select", &json!({"ids": [ids[0].0], "active": ids[0].0})).unwrap();
+    s.execute("mask.deleteAll", &json!({})).unwrap();
+    s.execute("mask.add", &json!({"kind": "wholePhoto"})).unwrap();
+    s.execute("mask.adjust", &json!({"values": {"exposure": 0.5}})).unwrap();
+    s.execute("mask.addComponent", &json!({"kind": "radial", "op": "subtract"})).unwrap();
+    let made = active_dev(&s).masks[0].clone();
+    assert_eq!(made.components[0].shape, MaskShape::WholePhoto);
+
+    let preset = s.execute("preset.create", &json!({"name": "Around the middle", "groups": ["masks"]})).unwrap()["id"].clone();
+    s.execute("library.select", &json!({"ids": [ids[0].0, ids[1].0], "active": ids[0].0})).unwrap();
+    s.execute("develop.sync", &json!({"groups": ["masks"]})).unwrap();
+    s.execute("library.select", &json!({"ids": [ids[2].0], "active": ids[2].0})).unwrap();
+    s.execute("preset.apply", &json!({"id": preset})).unwrap();
+    for id in &ids[1..] {
+        let masks = &s.develop_of(*id).unwrap().masks;
+        let brought = masks.iter().find(|m| m.components.first().is_some_and(|c| c.shape == MaskShape::WholePhoto));
+        let brought = brought.unwrap_or_else(|| panic!("{id:?}: {masks:?}"));
+        assert_eq!((&brought.components, brought.adjust.exposure), (&made.components, 0.5), "{id:?}");
+    }
+}
+
 /// The change between two orientations is the turn Rotate makes, and none between equal ones.
 #[test]
 fn the_change_between_orientations_is_the_turn_made() {

@@ -453,11 +453,12 @@ fn create_native_partials(root: &Path, png: &[u8], s: &mut Session) -> Vec<Nativ
         } else {
             // Register the genuine second partial move without draining the first repair.
             let moves = vec![(original.to_string_lossy().into_owned(), moved.to_string_lossy().into_owned())];
+            let reads = s.sidecar_reads_for_moves(&fs, &moves);
             let err = crate::rename::move_all(&fs, &moves).unwrap_err();
             assert_eq!(err.stuck, moves);
             assert_eq!(err.pending_sidecars.len(), 1);
             let op = Op::SetFile { id, source: Source::File { path: moved.to_string_lossy().into_owned() }, file_name: "Trip.png".into() };
-            s.follow_stuck(&op, err, true);
+            s.follow_stuck(&op, err, true, reads);
         }
         assert_eq!(s.undo.len(), i + 1);
         assert_eq!(queued(s).len(), i + 1);

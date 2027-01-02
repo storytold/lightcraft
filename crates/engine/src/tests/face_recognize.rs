@@ -294,6 +294,21 @@ fn suggestions_come_from_the_named_faces_and_are_never_applied() {
     for p in [json!({"threshold": "x"}), json!({"margin": null}), json!({"budgetMs": 0}), json!({"ids": []}), json!({"ids": [999999]})] {
         assert!(s.execute("faces.suggest", &p).is_ok(), "{p}");
     }
+    // how many faces a match is based on: the count asked for, else the one chosen in Settings (also for null)
+    for (asked, used) in [(json!(1), 1), (json!(8), 8), (json!(null), 2)] {
+        let r = s.execute("faces.suggest", &json!({"ids": [b.0], "topFaces": asked, "budgetMs": 0})).unwrap();
+        assert_eq!(r["topFaces"], used, "{asked}: {r}");
+    }
+    assert_eq!(s.execute("faces.evaluate", &json!({"topFaces": 4})).unwrap()["topFaces"], 4);
+    s.execute("faces.matching", &json!({"topFaces": 3})).unwrap();
+    assert_eq!(s.execute("faces.suggest", &json!({"ids": [b.0], "budgetMs": 0})).unwrap()["topFaces"], 3);
+    assert_eq!(s.execute("faces.evaluate", &json!({"topFaces": null})).unwrap()["topFaces"], 3);
+    // and refused, as `faces.matching` refuses it, when it is no count from 1 to 8
+    for bad in [json!(0), json!(9), json!(-1), json!(2.5), json!("3")] {
+        for cmd in ["faces.suggest", "faces.evaluate"] {
+            assert!(s.execute(cmd, &json!({"ids": [b.0], "topFaces": bad})).is_err(), "{cmd} {bad}");
+        }
+    }
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -1239,6 +1254,93 @@ fn rename_person_rewrites_every_spelling_and_undoes() {
     assert_eq!(face_names(&s, b)[0], Some("ann".into()));
 }
 
+/// `faces.people` lists the People view's cards with the most photos first, or A to Z whatever the capitals.
+#[test]
+fn faces_people_lists_the_cards_by_photos_or_by_name() {
+    let mut s = Session::with_demo();
+    let (a, b) = two_photos(&s);
+    // zoe is in both photos, so she leads by photos; her small z checks that capitals are ignored by name
+    set_regions(&mut s, a, vec![region(0.1, Some("zoe")), region(0.5, Some("Ann"))]);
+    set_regions(&mut s, b, vec![region(0.1, Some("zoe")), region(0.5, Some("Bob"))]);
+    let names = |r: &Value| r["people"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let by_photos = s.execute("faces.people", &json!({})).unwrap();
+    assert_eq!(names(&by_photos).first().map(String::as_str), Some("zoe"), "{by_photos}");
+    assert_eq!(by_photos["people"][0]["photos"], 2);
+    let by_name = s.execute("faces.people", &json!({"sort": "name"})).unwrap();
+    assert_eq!(names(&by_name), ["Ann", "Bob", "zoe"], "{by_name}");
+    assert!(s.execute("faces.people", &json!({"sort": "age"})).is_err(), "an unknown sort is refused, not ignored");
+}
+
+#[test]
+fn faces_people_pages_can_be_retried_and_reject_a_changed_list() {
+    let mut s = Session::with_demo();
+    assert_eq!(s.execute("faces.people", &json!({})).unwrap(), json!({"people": [], "total": 0, "nextCursor": null}));
+    let (a, b) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, Some("zoe")), region(0.5, Some("Ann"))]);
+    set_regions(&mut s, b, vec![region(0.1, Some("zoe")), region(0.5, Some("Bob"))]);
+    for sort in ["photos", "name"] {
+        let all = s.execute("faces.people", &json!({"sort": sort})).unwrap();
+        let first = s.execute("faces.people", &json!({"sort": sort, "limit": 1})).unwrap();
+        let params = json!({"sort": sort, "cursor": first["nextCursor"], "limit": 2});
+        let last = s.execute("faces.people", &params).unwrap();
+        assert_eq!(s.execute("faces.people", &params).unwrap(), last, "a retry returns the same page");
+        assert!(last["nextCursor"].is_null(), "exactly two cards remained");
+        assert_eq!(first["total"], last["total"]);
+        let cards: Vec<_> = first["people"].as_array().unwrap().iter().chain(last["people"].as_array().unwrap()).cloned().collect();
+        assert_eq!(json!(cards), all["people"]);
+    }
+    let first = s.execute("faces.people", &json!({"limit": 1})).unwrap();
+    let next = json!({"cursor": first["nextCursor"]});
+    assert!(s.execute("faces.people", &json!({"sort": "name", "cursor": first["nextCursor"]})).is_err());
+    for limit in [json!(0), json!(-1), json!(1.5), json!("1")] {
+        assert!(s.execute("faces.people", &json!({"limit": limit})).is_err());
+    }
+    assert!(s.execute("faces.people", &json!({"cursor": ""})).is_err());
+    let mut other = Session::with_demo();
+    let (other_a, other_b) = two_photos(&other);
+    set_regions(&mut other, other_a, vec![region(0.1, Some("zoe")), region(0.5, Some("Ann"))]);
+    set_regions(&mut other, other_b, vec![region(0.1, Some("zoe")), region(0.5, Some("Bob"))]);
+    assert!(other.execute("faces.people", &next).is_err(), "a cursor from another in-memory library is refused");
+    set_regions(&mut s, b, vec![region(0.1, Some("Ada")), region(0.5, Some("Bob"))]);
+    assert!(s.execute("faces.people", &next).is_err(), "a changed list must start over");
+}
+
+#[test]
+fn faces_people_can_continue_after_a_name_that_exceeds_the_page_budget() {
+    let mut s = Session::with_demo();
+    let (a, _) = two_photos(&s);
+    // The first chunk's byte limit falls inside `é`. The controls expand to six bytes each on the wire.
+    let name = format!("{}é{}A", "A".repeat((1 << 20) - 1), "\u{0001}".repeat(1 << 20));
+    set_regions(&mut s, a, vec![region(0.1, Some(&name)), region(0.5, Some("Zoe"))]);
+    let first = s.execute("faces.people", &json!({"sort": "name", "limit": 1})).unwrap();
+    let cards = first["people"].as_array().unwrap();
+    assert_eq!(cards.len(), 1);
+    assert!(cards[0]["name"].is_null());
+    let name_cursor = cards[0]["nameCursor"].as_str().unwrap();
+    let fetch = |cursor: &Value| json!({"sort": "name", "cursor": cursor});
+    let last = s.execute("faces.people", &fetch(&first["nextCursor"])).unwrap();
+    assert_eq!(last["people"][0]["name"], "Zoe");
+    assert!(last["nextCursor"].is_null());
+
+    let (prefix, _) = name_cursor.rsplit_once(':').unwrap();
+    for invalid in [format!("{prefix}:{}", 1 << 20), format!("{prefix}:{}", name.len())] {
+        assert!(s.execute("faces.people", &fetch(&json!(invalid))).is_err());
+    }
+    let mut cursor = json!(name_cursor);
+    let mut fetched = String::new();
+    while !cursor.is_null() {
+        let part = s.execute("faces.people", &fetch(&cursor)).unwrap();
+        let text = part["namePart"].as_str().unwrap();
+        assert!(!text.is_empty());
+        fetched.push_str(text);
+        assert!(name.starts_with(&fetched), "name chunks must advance in order");
+        cursor = part["nextCursor"].clone();
+    }
+    assert!(fetched == name, "the name must survive paging in full");
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann")), region(0.5, Some("Zoe"))]);
+    assert!(s.execute("faces.people", &fetch(&json!(name_cursor))).is_err());
+}
+
 /// Renaming onto someone else is refused until merge is asked for; then one undo step restores both people.
 #[test]
 fn rename_person_refuses_a_merge_until_it_is_asked_for() {
@@ -1352,4 +1454,102 @@ fn converting_to_dng_keeps_the_faces() {
         }
         let _ = std::fs::remove_dir_all(&d);
     }
+}
+
+/// A face that looks like a person but even more like someone else already named (two people who look alike) is not offered
+/// on that person's page: it is offered on the other one's. A face about as much like both is offered to neither.
+#[test]
+fn a_face_that_looks_more_like_someone_else_is_offered_to_them_only() {
+    let d = temp("elsewhere");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (a, b) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, Some("Paul")), region(0.5, Some("Paul Jr"))]);
+    set_regions(&mut s, b, vec![region(0.1, None), region(0.5, None)]);
+    let unit = |parts: &[(usize, f32)]| {
+        let mut v = vec![0.0f32; 64];
+        for (i, x) in parts {
+            v[*i] = *x;
+        }
+        let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        v.iter().map(|x| x / n).collect::<Vec<f32>>()
+    };
+    // Paul and Paul Jr look alike; the first unnamed face is Paul Jr's, the second Paul's
+    let (paul, junior) = (unit(&[(0, 1.0), (1, 0.6)]), unit(&[(0, 0.6), (1, 1.0)]));
+    let (like_junior, like_paul) = (unit(&[(0, 0.55), (1, 1.0)]), unit(&[(0, 1.0), (1, 0.55)]));
+    for (id, x, v) in [(a, 0.1, paul), (a, 0.5, junior), (b, 0.1, like_junior), (b, 0.5, like_paul)] {
+        s.faces.index.insert(id.0, &region(x, None).rect, v);
+    }
+    let more = |s: &mut Session, name: &str| -> Vec<u64> {
+        let r = s.execute("faces.person", &json!({"name": name})).unwrap();
+        r["more"].as_array().unwrap().iter().map(|f| f["index"].as_u64().unwrap()).collect()
+    };
+    assert_eq!(more(&mut s, "Paul"), vec![1], "Paul Jr's face, alike enough to pass the bar, is not offered to Paul");
+    assert_eq!(more(&mut s, "Paul Jr"), vec![0]);
+    // a poor face, about as much like both, is offered to neither (it would fill both pages)
+    set_regions(&mut s, b, vec![region(0.1, None), region(0.5, None), region(0.7, None)]);
+    s.faces.index.insert(b.0, &region(0.7, None).rect, unit(&[(0, 1.0), (1, 0.97)]));
+    assert_eq!(more(&mut s, "Paul"), vec![1]);
+    assert_eq!(more(&mut s, "Paul Jr"), vec![0]);
+    // someone else is judged like anyone, by the mean of their closest faces: Zed has one face even more like this one
+    // than Paul's and one nothing like it, so the face is still Paul's (judged by Zed's best face alone, it would be Zed's)
+    let near = unit(&[(0, 1.0), (1, 0.6), (2, 0.3)]);
+    let (zed_close, zed_far) = (unit(&[(0, 1.0), (1, 0.6), (2, 0.35)]), unit(&[(3, 1.0)]));
+    set_regions(&mut s, a, vec![region(0.1, Some("Paul")), region(0.5, Some("Paul Jr")), region(0.7, Some("Zed")), region(0.75, Some("Zed"))]);
+    set_regions(&mut s, b, vec![region(0.1, None), region(0.5, None), region(0.7, None), region(0.3, None)]);
+    for (id, x, v) in [(a, 0.7, zed_close), (a, 0.75, zed_far), (b, 0.3, near)] {
+        s.faces.index.insert(id.0, &region(x, None).rect, v);
+    }
+    assert_eq!(more(&mut s, "Paul"), vec![1, 3], "Zed's mean is far below Paul's score");
+    // with one face per match, Zed is judged by that close face alone, and both faces like Paul's look more like Zed's
+    s.execute("faces.matching", &json!({"topFaces": 1})).unwrap();
+    assert_eq!(more(&mut s, "Paul"), Vec::<u64>::new(), "the count chosen in Settings judges someone else too");
+    s.execute("faces.matching", &json!({"topFaces": null})).unwrap();
+    assert_eq!(more(&mut s, "Paul"), vec![1, 3]);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// With Ignore a person's odd faces on, a face of a person far from their average face (from behind, someone else named
+/// by mistake) does not bring its look-alikes onto their page: every back of a head looks like every other.
+#[test]
+fn a_persons_odd_face_brings_no_look_alikes() {
+    let d = temp("odd");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (a, b) = two_photos(&s);
+    let named = |x: f64| region(x, Some("Ann"));
+    set_regions(&mut s, a, vec![named(0.0), named(0.2), named(0.4), named(0.6), named(0.7)]);
+    set_regions(&mut s, b, vec![region(0.1, None), region(0.5, None)]);
+    let unit = |parts: &[(usize, f32)]| {
+        let mut v = vec![0.0f32; 64];
+        for (i, x) in parts {
+            v[*i] = *x;
+        }
+        let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        v.iter().map(|x| x / n).collect::<Vec<f32>>()
+    };
+    // four faces of Ann, one from behind; and two unnamed faces: another one of her, and another back of a head
+    for (id, x, v) in [
+        (a, 0.0, unit(&[(0, 1.0)])),
+        (a, 0.2, unit(&[(0, 1.0), (1, 0.1)])),
+        (a, 0.4, unit(&[(0, 1.0), (2, 0.1)])),
+        (a, 0.6, unit(&[(5, 1.0)])),
+        (a, 0.7, unit(&[(0, 1.0), (4, 0.1)])),
+        (b, 0.1, unit(&[(0, 1.0), (3, 0.2)])),
+        (b, 0.5, unit(&[(5, 1.0), (6, 0.1)])),
+    ] {
+        s.faces.index.insert(id.0, &region(x, None).rect, v);
+    }
+    let more = |s: &mut Session| -> Vec<u64> {
+        let r = s.execute("faces.person", &json!({"name": "Ann"})).unwrap();
+        r["more"].as_array().unwrap().iter().map(|f| f["index"].as_u64().unwrap()).collect()
+    };
+    // off by default: every face of hers counts, the back of a head too
+    assert_eq!(more(&mut s), vec![0, 1]);
+    // Settings ▸ Faces ▸ Ignore a person's odd faces
+    assert_eq!(s.execute("faces.matching", &json!({"skipOdd": true})).unwrap()["skipOdd"], true);
+    assert_eq!(more(&mut s), vec![0], "her face, not the other back of a head");
+    assert_eq!(s.execute("faces.matching", &json!({"skipOdd": false})).unwrap()["skipOdd"], false);
+    assert_eq!(more(&mut s), vec![0, 1]);
+    let _ = std::fs::remove_dir_all(&d);
 }

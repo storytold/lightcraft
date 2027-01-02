@@ -57,7 +57,7 @@ not protected in this direction.
 ## With a measured camera look (process V56)
 
 A measured camera look is the whole rendering from scene to display, so it has no tone curve for the stage to come
-before. V41 to V49 keep the earlier Vibrance on such a photo. From V56 the same rule acts on the colour the look
+before. V41 to V53 keep the earlier Vibrance on such a photo. From V56 the same rule acts on the colour the look
 finishes with, read as if the default base curve had rendered it:
 
 1. Take the look's colour in linear ProPhoto RGB, with channels below 0 counted as 0. `M` and `m` are its largest and
@@ -73,7 +73,7 @@ the result is the one Vibrance gives without a look.
 
 The change is stronger than the earlier Vibrance's at both ends of the slider, and it reaches brightness, which the earlier
 one leaves nearly alone. At +100 blue skies get darker, and at −100 most colours do. On the X-T4's PROVIA, Velvia and
-ETERNA a photo at −100 therefore usually moves more from V49 to V56 than one at +50.
+ETERNA a photo at −100 therefore usually moves more from V53 to V56 than one at +50.
 
 This comes before the look's Amount and before Contrast, Whites and Blacks. The starting side of the Amount takes V41's
 stage before its own tone curve, so an Amount of 0 is the photo without the look. Looks render on the CPU, so the GPU
@@ -87,7 +87,7 @@ kernel doesn't have this step.
 | Raw on its camera curve, on an imported profile's own curve, or on the generic curve | this stage, on the light before that curve; compared on two photos with a camera curve only |
 | Apple ProRAW on its tone chain ([process V17](process-versions.md)) | as in V37 |
 | Black & white | as in V37: it changes how strongly the mix acts |
-| Raw with a measured camera look selected that fits its camera, at any Amount | from V56 the same rule [on the look's finished colour](#with-a-measured-camera-look-process-v56); V41 to V49 as in V37 |
+| Raw with a measured camera look selected that fits its camera, at any Amount | from V56 the same rule [on the look's finished colour](#with-a-measured-camera-look-process-v56); V41 to V53 as in V37 |
 | JPEG, PNG, TIFF and other rendered images | as in V37 |
 
 HDR renders of a raw take the stage too. Its input is the light before the curve, so an HDR render and its SDR
