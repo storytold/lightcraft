@@ -701,12 +701,13 @@ fn select(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => None,
         Some(v) => Some(v.as_str().ok_or_else(|| bad(C, "`id` must be a model id or null"))?.to_string()),
     };
-    if let Some(id) = &id
-        && !installed_models(&dir).iter().any(|i| &i.manifest.id == id && i.manifest.role == Role::Embedder)
-    {
-        return Err(bad(C, "that recognition model is not installed"));
-    }
     let (st, changed) = update_settings(&dir, |st| {
+        // checked under the lock: the model may be removed while this waits for it
+        if let Some(id) = &id
+            && !installed_models(&dir).iter().any(|i| &i.manifest.id == id && i.manifest.role == Role::Embedder)
+        {
+            return Err(bad(C, "that recognition model is not installed"));
+        }
         if st.embedder == id {
             return Ok(false);
         }
