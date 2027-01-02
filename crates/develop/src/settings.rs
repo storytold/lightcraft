@@ -1850,6 +1850,8 @@ fn de_color_range_samples<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum MaskShape {
+    /// All of the photo.
+    WholePhoto,
     Brush {
         strokes: Vec<BrushStroke>,
     },

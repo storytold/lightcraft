@@ -17,7 +17,9 @@
 //! fsync, rename).
 //!
 //! **Older versions** read `lc:settings` without the fields they don't know and replace it on their next save. A
-//! mask's local Curve and Color Mixer are also written where older versions keep them and read back from there.
+//! mask's local Curve and Color Mixer are also written where older versions keep them and read back from there. A mask
+//! shape they don't know would make them read none of `lc:settings`, so Whole Photo (catalog format 46) is written as
+//! a shape they do know ([`whole_photo`]).
 //!
 //! **Shared names** (Stem naming): `IMG_0001.CR3` and `IMG_0001.JPG` would share `IMG_0001.xmp`.
 //! When two catalogued files map to one stem sidecar, it belongs to one of them (a raw first, then
@@ -52,6 +54,7 @@ use crate::{EngineError, Result, Session};
 
 mod mask_curves;
 mod mask_mixers;
+mod whole_photo;
 
 /// Sidecar file naming.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -585,6 +588,8 @@ pub(crate) fn parse_packet_with(
     let full = ours.and_then(|j| serde_json::from_str::<Value>(j).ok()).and_then(|v| DevelopSettings::from_untrusted_json(&v).ok());
     out.develop = match full {
         Some(mut s) => {
+            // (first: the curves' copy knows its masks by the shapes they have here)
+            whole_photo::restore(&mut s);
             out.warnings.extend(mask_curves::restore(&mut s, &d.properties));
             out.warnings.extend(mask_mixers::restore(&mut s, &d.properties));
             Some(DevelopPatch::Full(Box::new(s)))
@@ -1508,7 +1513,7 @@ pub fn sidecar_packet_with(
     if remove_location {
         (meta.sublocation, meta.city, meta.state, meta.country, meta.gps) = (None, None, None, None, None);
     }
-    let settings = serde_json::to_string(&*p.develop).unwrap_or_default();
+    let settings = whole_photo::settings_json(&p.develop);
     let flag = match p.flag {
         Flag::None => "none",
         Flag::Pick => "pick",

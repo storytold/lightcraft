@@ -25,6 +25,7 @@ fn cap_color_range_samples(shape: &mut MaskShape) {
 
 fn shape_from(kind: &str, p: &Value, c: &str) -> Result<MaskShape> {
     Ok(match kind {
+        "wholePhoto" => MaskShape::WholePhoto,
         "brush" => MaskShape::Brush { strokes: vec![] },
         "linear" => {
             MaskShape::Linear { start: point(p, "start").unwrap_or(Point::new(0.5, 0.25)), end: point(p, "end").unwrap_or(Point::new(0.5, 0.6)) }
@@ -68,7 +69,9 @@ fn shape_from(kind: &str, p: &Value, c: &str) -> Result<MaskShape> {
         other => {
             return Err(bad(
                 c,
-                format!("unknown mask kind `{other}` (brush|linear|radial|sky|subject|background|luminanceRange|colorRange|object|prompt)"),
+                format!(
+                    "unknown mask kind `{other}` (brush|linear|radial|sky|subject|background|luminanceRange|colorRange|object|prompt|wholePhoto)"
+                ),
             ));
         }
     })
@@ -416,7 +419,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create New Mask",
             [],
             None,
-            "{kind: brush|linear|radial|sky|subject|background|luminanceRange|colorRange|object|prompt, ...shape params (start/end, center/rx/ry/angle/feather, lo/hi…; object: points/exclude [[x,y],…]; prompt: text; sky/object/prompt: seg? a stored segmentation, no model needed), name?, interaction?: number} — sky uses SAM 3 when installed or configured remotely, otherwise legacy sky detection and the result has legacySky: true; subject / background (the same selection, inverted) find the photo's subject with SAM 3 as lensBlur.findSubject does (→ {pending, subject: camera|photo}), otherwise the legacy estimate and legacySubject: true; object/prompt need the model; in the app a text selection returns {pending} and the mask appears when found. → {activeMask, appliedMasks: [id], maxMasks}, as every mask edit that replies with activeMask: a photo's renders apply the adjustments of only its first maxMasks visible masks with components (fewer the larger the photo); appliedMasks lists those, also one whose selection is not made yet; while maxMasks is null (the photo's size is unknown) it lists every visible mask with components and says nothing about the limit; the limit is the export's, so the preview of a built-in demo photo, drawn afresh at its size, can apply a mask that is not listed",
+            "{kind: brush|linear|radial|sky|subject|background|luminanceRange|colorRange|object|prompt|wholePhoto, ...shape params (start/end, center/rx/ry/angle/feather, lo/hi…; object: points/exclude [[x,y],…]; prompt: text; sky/object/prompt: seg? a stored segmentation, no model needed), name?, interaction?: number} — sky uses SAM 3 when installed or configured remotely, otherwise legacy sky detection and the result has legacySky: true; subject / background (the same selection, inverted) find the photo's subject with SAM 3 as lensBlur.findSubject does (→ {pending, subject: camera|photo}), otherwise the legacy estimate and legacySubject: true; object/prompt need the model; in the app a text selection returns {pending} and the mask appears when found. → {activeMask, appliedMasks: [id], maxMasks}, as every mask edit that replies with activeMask: a photo's renders apply the adjustments of only its first maxMasks visible masks with components (fewer the larger the photo); appliedMasks lists those, also one whose selection is not made yet; while maxMasks is null (the photo's size is unknown) it lists every visible mask with components and says nothing about the limit; the limit is the export's, so the preview of a built-in demo photo, drawn afresh at its size, can apply a mask that is not listed",
             has_active,
             |s, p| {
                 let kind = str_param(p, "kind").unwrap_or("radial").to_string();

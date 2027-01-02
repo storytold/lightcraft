@@ -190,11 +190,17 @@ fn imported_alone(props: &Props, values: &crate::crs_masks::Values) -> Option<li
 }
 
 /// Whether an imported mask changes anything at all: a non-zero Amount and at least one local setting
-/// (sharpness and noise included, which [`mask_adjusts`] leaves out).
+/// (sharpness and noise included, which [`mask_adjusts`] leaves out). A colour overlay hue without
+/// saturation changes nothing ([`lightcraft_pipeline::finish::mask_terms`]).
 fn mask_edits(mask: &lightcraft_develop::Mask) -> bool {
     use lightcraft_develop::LocalAdjustments;
     let neutral = LocalAdjustments::default();
-    mask.adjust.amount > 0.0 && LocalAdjustments { amount: neutral.amount, ..mask.adjust } != neutral
+    let mut local = LocalAdjustments { amount: neutral.amount, ..mask.adjust };
+    if local.color_sat <= 0.0 {
+        local.color_hue = neutral.color_hue;
+        local.color_sat = neutral.color_sat;
+    }
+    mask.adjust.amount > 0.0 && local != neutral
 }
 
 fn changes_tone_or_colour(s: &lightcraft_develop::DevelopSettings) -> bool {

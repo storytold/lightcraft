@@ -129,6 +129,7 @@ mod panel_restore;
 pub(super) mod panels;
 mod paste_feedback;
 mod people_scope;
+mod people_sort;
 mod pixel_pins;
 mod point_color;
 mod point_pick_keys;

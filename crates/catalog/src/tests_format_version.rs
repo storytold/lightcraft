@@ -2,8 +2,8 @@
 //! refused with a clear error and left untouched (never read in part, truncated or set aside).
 
 use crate::journal::{
-    COMPACT_RECORDS_FORMAT_VERSION, FORMATS, LOG, MASK_CURVE_FORMAT_VERSION, MASK_MIXER_FORMAT_VERSION, SNAPSHOT, VERSION, encode_record,
-    has_history_provenance,
+    COMPACT_RECORDS_FORMAT_VERSION, FORMATS, LOG, MASK_CURVE_FORMAT_VERSION, MASK_MIXER_FORMAT_VERSION, SNAPSHOT, VERSION,
+    WHOLE_PHOTO_MASK_FORMAT_VERSION, encode_record, has_history_provenance,
 };
 use crate::*;
 use lightcraft_develop::{Mask, PointColor};
@@ -1176,6 +1176,7 @@ fn fixture(version: u32) -> Option<(&'static str, &'static str)> {
         43 => Some((include_str!("fixtures/v43-catalog.snap.json"), include_str!("fixtures/v43-catalog.log.jsonl"))),
         44 => Some((include_str!("fixtures/v44-catalog.snap.json"), include_str!("fixtures/v44-catalog.log.jsonl"))),
         45 => Some((include_str!("fixtures/v45-catalog.snap.json"), include_str!("fixtures/v45-catalog.log.jsonl"))),
+        46 => Some((include_str!("fixtures/v46-catalog.snap.json"), include_str!("fixtures/v46-catalog.log.jsonl"))),
         _ => None,
     }
 }
@@ -1653,6 +1654,37 @@ fn older_catalogs_already_carrying_a_mask_curve_require_an_upgrade() {
         let (_, reopened, _) = Journal::open(Box::new(files)).unwrap();
         assert_eq!(reopened.photo(id).unwrap().history.last().unwrap().settings.masks[0].curve, mask_curve());
     }
+}
+
+/// An older build can't read a record with a mask of the whole photo, so none is written to a library in its format,
+/// and one that is there already isn't left in it.
+#[test]
+fn whole_photo_masks_wait_for_the_format_upgrade() {
+    let (base, _, _) = legacy_parts();
+    let id = base.photos().next().unwrap().id;
+    let previous = WHOLE_PHOTO_MASK_FORMAT_VERSION - 1;
+    let shape = lightcraft_develop::MaskShape::WholePhoto;
+    let part = lightcraft_develop::MaskComponent { name: None, op: Default::default(), invert: false, shape };
+    let mask = Mask { id: 1, components: vec![part], ..Default::default() };
+    let settings = Arc::new(DevelopSettings { masks: vec![mask], ..Default::default() });
+    let change = Op::Batch { ops: vec![Op::SetDevelop { id, settings: settings.clone(), label: "Mask".into(), edited: None }] };
+
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(previous, &base, ""));
+    let blocked = || Box::new(Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT });
+    let (mut journal, _, report) = Journal::open(blocked()).unwrap();
+    assert_eq!(report.upgraded_from, None);
+    assert!(journal.needs_snapshot_for(std::slice::from_ref(&change)));
+    assert!(journal.append(std::slice::from_ref(&change)).is_err());
+    drop(journal);
+
+    files.set(LOG, format!("{}\n", encode_record(3, &change)).into_bytes());
+    assert!(Journal::open(blocked()).is_err(), "it is not opened without the upgrade");
+    let (_, catalog, report) = Journal::open(Box::new(files.clone())).unwrap();
+    assert_eq!(report.upgraded_from, Some(previous));
+    assert_eq!(catalog.photo(id).unwrap().develop, settings);
+    let (_, reopened, _) = Journal::open(Box::new(files)).unwrap();
+    assert_eq!(reopened.photo(id).unwrap().develop, settings);
 }
 
 #[test]

@@ -196,6 +196,67 @@ fn mask_curves_outlive_a_save_by_a_version_without_them() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// A LightCraft version without Whole Photo masks couldn't read an `lc:settings` that names one, and would replace all
+/// of it on its next save: the sidecar holds a shape it knows, over the whole photo, which is read back as Whole Photo.
+#[test]
+fn whole_photo_masks_outlive_a_save_by_a_version_without_them() {
+    use lightcraft_develop::MaskShape;
+    let src = temp_dir("whole-photo-older");
+    let xmp = src.join("dune.xmp");
+    write_png(&src.join("dune.png"), 1);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.join("dune.png").to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.7})).unwrap();
+    s.execute("mask.add", &json!({"kind": "wholePhoto"})).unwrap();
+    s.execute("mask.adjust", &json!({"values": {"exposure": 0.5}})).unwrap();
+    s.execute("mask.addComponent", &json!({"kind": "radial", "op": "subtract"})).unwrap();
+    s.execute("mask.addComponent", &json!({"kind": "wholePhoto", "op": "intersect"})).unwrap();
+    let mask = s.develop_of(id).unwrap().masks[0].id;
+    s.execute("develop.curve", &json!({"channel": "blue", "points": [[0.0, 0.1], [1.0, 1.0]], "mask": mask})).unwrap();
+    // a gradient someone made as large as the one written for Whole Photo, which has to stay a gradient
+    s.execute("mask.addComponent", &json!({"kind": "radial", "op": "add", "rx": 200_000.0, "ry": 300_000.0, "angle": 17.0})).unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({})).unwrap();
+    let edited = s.develop_of(id).unwrap();
+    let large = &edited.masks[0].components.last().unwrap().shape;
+    assert!(matches!(large, MaskShape::Radial { rx, ry, angle, .. } if (*rx, *ry, *angle) == (200_000.0, 300_000.0, 17.0)), "{large:?}");
+    let ours = std::fs::read_to_string(&xmp).unwrap();
+
+    // only shapes that version has, and what was written for Whole Photo covers wide and tall photos
+    let written = lightcraft_meta::parse_xmp(&ours).unwrap().lc_settings.unwrap();
+    assert!(!written.contains("wholePhoto"), "{written}");
+    let older: lightcraft_develop::DevelopSettings = serde_json::from_str(&written).unwrap();
+    for (w, h) in [(600, 100), (100, 600)] {
+        let frame = lightcraft_pipeline::geometry::Frame::new(w, h, &older, true);
+        let shape = &older.masks[0].components[0].shape;
+        let alpha = lightcraft_pipeline::masks::shape_alpha_without_guide(shape, &frame, w, h, 0.0, None).unwrap();
+        assert!(alpha.data.iter().all(|a| *a == 1.0), "{shape:?} on {w}×{h}");
+    }
+
+    // its save of a rating, read here: by this library and by one that imports the folder anew
+    std::fs::write(&xmp, saved_by_a_version_without_mask_curves(&ours, 3, |_| {})).unwrap();
+    let read = s.execute("photo.readMetadataFromFile", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().rating, 3, "{read}");
+    assert_eq!(s.develop_of(id).unwrap(), edited, "{read}");
+    let mut fresh = Session::new().with_fs();
+    fresh.execute("library.import", &json!({"paths": [src.join("dune.png").to_string_lossy()]})).unwrap();
+    assert_eq!(fresh.develop_of(only(&fresh)).unwrap(), edited);
+
+    // the gradient moved there still covers the photo; resized, inverted or with another feather it is a gradient
+    let first = |name: &str, value: serde_json::Value| {
+        let text = saved_by_a_version_without_mask_curves(&ours, 3, |v| v["masks"][0]["components"][0]["shape"][name] = value.clone());
+        let sc = crate::sidecar::parse_sidecar(&text, crate::crs::Target::Rendered).unwrap();
+        let Some(crate::sidecar::DevelopPatch::Full(d)) = sc.develop else { panic!("no lc:settings") };
+        d.masks[0].components[0].shape.clone()
+    };
+    assert_eq!(first("center", json!({"x": 0.9, "y": 0.1})), MaskShape::WholePhoto);
+    assert!(matches!(first("rx", json!(0.3)), MaskShape::Radial { .. }));
+    assert!(matches!(first("invert", json!(true)), MaskShape::Radial { .. }));
+    assert!(matches!(first("feather", json!(0.0)), MaskShape::Radial { .. }));
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 #[test]
 fn mask_mixer_survives_an_older_sidecar_save_and_clears_on_reset() {
     use lightcraft_develop::Mixer;
@@ -1600,22 +1661,41 @@ fn another_apps_later_edits_in_a_dng_we_made_are_read() {
     let hdr = neutral.replace(r#"HDREditMode="0""#, r#"HDREditMode="1""#);
     let toned = neutral.replace(r#"Shadows2012="0""#, r#"Shadows2012="+40""#);
     let cropped = neutral.replace(r#"CropTop="0""#, r#"CropTop="0.25""#).replace(r#"HasCrop="False""#, r#"HasCrop="True""#);
-    let saved = |crs: &str| {
+    let saved = |crs: &str, body: &str| {
         let ns = r#"xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/""#;
-        synthetic_dng(&ours.replacen("<rdf:Description", &format!("<rdf:Description {ns} {crs}"), 1))
+        let xmp = ours
+            .replacen("<rdf:Description", &format!("<rdf:Description {ns} {crs}"), 1)
+            .replacen("</rdf:Description>", &format!("{body}</rdf:Description>"), 1);
+        synthetic_dng(&xmp)
     };
+    let masked = |fields: &str| {
+        let body = format!(
+            r#"<crs:MaskGroupBasedCorrections><rdf:Seq><rdf:li><rdf:Description crs:What="Correction" {fields}>
+            <crs:CorrectionMasks><rdf:Seq><rdf:li crs:What="Mask/Gradient"/></rdf:Seq></crs:CorrectionMasks>
+            </rdf:Description></rdf:li></rdf:Seq></crs:MaskGroupBasedCorrections>"#
+        );
+        saved(neutral, &body)
+    };
+    let zero_mask = masked(r#"crs:CorrectionAmount="0" crs:LocalExposure2012="0.25""#);
+    let neutral_hue_mask = masked(r#"crs:CorrectionAmount="1" crs:LocalToningHue="40" crs:LocalToningSaturation="0""#);
+    let colour_mask = masked(r#"crs:CorrectionAmount="1" crs:LocalToningHue="40" crs:LocalToningSaturation="0.5""#);
+    let sharp_mask = masked(r#"crs:CorrectionAmount="1" crs:LocalToningHue="40" crs:LocalToningSaturation="0" crs:LocalSharpness="0.4""#);
     let look = crate::sidecar::with_look(ours.clone(), Some(&json!({"name": "Vivid", "amount": 100.0})));
     let develop = |s: &Session| {
         let d = s.catalog.photos().next().unwrap().develop.clone();
-        (d.light.exposure, d.light.shadows, d.crop.geometry != Default::default(), d.spots.len())
+        (d.light.exposure, d.light.shadows, d.crop.geometry != Default::default(), d.spots.len(), d.masks.len())
     };
     for (case, dng, want) in [
-        ("ours alone", synthetic_dng(&ours), (0.7, 0.0, false, 1)),
-        ("our profile reference", synthetic_dng(&look), (0.7, 0.0, false, 1)),
-        ("neutral", saved(neutral), (0.7, 0.0, false, 1)),
-        ("toned", saved(&toned), (0.0, 40.0, false, 0)),
-        ("cropped", saved(&cropped), (0.0, 0.0, true, 0)),
-        ("HDR only", saved(&hdr), (0.0, 0.0, false, 0)),
+        ("ours alone", synthetic_dng(&ours), (0.7, 0.0, false, 1, 0)),
+        ("our profile reference", synthetic_dng(&look), (0.7, 0.0, false, 1, 0)),
+        ("neutral", saved(neutral, ""), (0.7, 0.0, false, 1, 0)),
+        ("zero-amount mask", zero_mask, (0.7, 0.0, false, 1, 0)),
+        ("neutral hue mask", neutral_hue_mask, (0.7, 0.0, false, 1, 0)),
+        ("local colour overlay", colour_mask, (0.0, 0.0, false, 0, 1)),
+        ("local sharpness", sharp_mask, (0.0, 0.0, false, 0, 1)),
+        ("toned", saved(&toned, ""), (0.0, 40.0, false, 0, 0)),
+        ("cropped", saved(&cropped, ""), (0.0, 0.0, true, 0, 0)),
+        ("HDR only", saved(&hdr, ""), (0.0, 0.0, false, 0, 0)),
     ] {
         let src = temp_dir("dng-edited-later");
         let file = src.join("a.dng");

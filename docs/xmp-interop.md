@@ -130,6 +130,14 @@ of the shapes (its only gradient was moved there, or it is a new mask), it gets 
 the curve. The Color Mixer (catalog format 43) uses the same matching rules with `lcKeep:maskMixers`.
 A restored mixer keeps its section visibility. An older version renders the edits its catalog format supports.
 
+A mask shape a version doesn't know would be worse than a field it doesn't know: that version couldn't read any of the
+`lc:settings` around it. So `lc:settings` holds a Whole Photo mask (catalog format 46) as a radial gradient with radii
+of a million times the photo's long edge, a feather of 0.7372 (which renders like none) and not inverted. Older versions
+read it, show it as a Radial Gradient that covers the whole photo, and write it again when they save the sidecar. This
+version reads such a gradient back as Whole Photo. The feather tells it from a gradient of that size that someone made,
+which stays as it is. One resized or inverted in an older version no longer covers the photo, and stays a gradient, as
+does one given another feather there.
+
 ## Saving into an existing sidecar
 
 A sidecar may already hold another application's data — e.g. its `crs:` develop settings and `xmpMM:History` — often

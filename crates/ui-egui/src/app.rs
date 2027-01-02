@@ -815,9 +815,12 @@ impl LightcraftApp {
                 }
                 return;
             }
-            let r = result
-                .map_err(CommandError::from)
-                .and_then(|checked| checked.and_then(|verified| verified.finish(&mut app.session)).map_err(CommandError::from));
+            let finish = |verified: lightcraft_engine::CheckedDngRedo| {
+                // the interaction the call named may have ended while the DNG was read (issue #7634)
+                app.session.check_interaction_param("edit.redo", &params)?;
+                verified.finish(&mut app.session)
+            };
+            let r = result.map_err(CommandError::from).and_then(|checked| checked.and_then(finish).map_err(CommandError::from));
             app.after_command("edit.redo", &params, &r);
             match r {
                 Ok(v) => {
@@ -913,6 +916,16 @@ impl LightcraftApp {
             if kind != self.ui.tool {
                 self.ui.tool.clear();
             }
+        }
+        let whole_photo = (id == "mask.add" || id == "mask.addComponent") && params.get("kind").and_then(Value::as_str) == Some("wholePhoto");
+        if applied
+            && whole_photo
+            && (matches!(self.ui.tool.as_str(), "colorRange" | "brush" | "object") || crate::panels::detail::gradient_tool(&self.ui.tool).is_some())
+        {
+            // nothing in it is drawn or picked: a tool that paints, picks or draws into a mask would act on the next
+            // press on the photo. A tool with nothing to do with masks (a picker, Straighten, Spot Removal, the Lens
+            // Blur brush) stays armed, as with any other component.
+            self.ui.tool.clear();
         }
         self.legacy_mask_notice(id, r);
         // (a mask's sliders don't switch the overlay off, and creating or picking a mask doesn't
@@ -1884,11 +1897,13 @@ pub(crate) fn sam_download_ended(download: &lightcraft_engine::segment::Download
 }
 
 /// Commands that end a Brush stroke being painted before they run ([`LightcraftApp::run_typed`]): the ones that pick
-/// another mask or photo, and Undo / Redo, which change the strokes under it.
+/// another mask or photo or make a mask or a part of one, and Undo / Redo, which change the strokes under it.
 pub(crate) fn brush_stroke_ends_before(id: &str) -> bool {
     matches!(
         id,
         "mask.select"
+            | "mask.add"
+            | "mask.addComponent"
             | "library.select"
             | "library.next"
             | "library.previous"

@@ -59,6 +59,9 @@ The CLI signs in with a challenge handshake: the app first proves it holds the t
 never crosses the wire, so a program that took the port of an app that quit learns nothing. The window's
 requests run through the same control methods as `--control` ([control-protocol.md](control-protocol.md));
 replies are capped at 8 MiB on this channel, so ask for screenshots and renders with a `path` or a `maxSize`.
+For Named People, call `faces.people` through `command_run` or `cmd_faces_people`. Pass each returned `nextCursor`
+as `cursor` with the same `sort` until `nextCursor` is `null`. A card with `name: null` has a separate `nameCursor`
+for reading its [full name in chunks](faces.md#the-people-view).
 
 While agents may use LightCraft but it is closed, Settings › AI Agents › *When LightCraft is closed* decides
 (`--when-closed` overrides it for one session): open LightCraft and wait for it, work without a window, or an
@@ -322,7 +325,8 @@ The `conflict` policy applies to both `path` and `dir`, including when a preset 
 Earlier versions silently replaced an existing file at an explicit `path`. Scripts that depend on
 replacement now need `"conflict": "overwrite"`. By default, `unique` keeps the existing file and
 tries `name-2.ext`, `name-3.ext` and so on. Read `files[].path` for the actual destination.
-With `skip`, a collision returns a `{"skipped": path}` entry.
+With `skip`, a collision returns a `{"skipped": path}` entry. The folder is checked before the
+photos are made, so one whose file is already there is not rendered.
 
 `update` exports a set again without touching what needn't be. The library keeps a record of the files its exports wrote
 (`exports.jsonl`: the path, a hash of the content, and a hash of what it was made from: the edit, options, metadata,

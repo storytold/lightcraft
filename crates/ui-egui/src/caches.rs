@@ -1,3 +1,5 @@
+use std::collections::{BTreeMap, HashMap};
+
 use super::{Caches, album_picker, i18n, panels};
 
 /// The left panel's counts.
@@ -58,11 +60,27 @@ pub(crate) struct AlbumRecount {
 #[derive(Clone, Debug, Default)]
 pub struct FilterValues {
     pub cameras: Vec<String>,
+    /// What the picker shows for a value of [`Self::cameras`] ([`lightcraft_catalog::Meta::camera_name`]). One whose
+    /// name is another's name or value too has no entry: two rows that read the same could not be told apart.
+    pub camera_names: BTreeMap<String, String>,
     pub lenses: Vec<String>,
     pub keywords: Vec<String>,
     pub film_stocks: Vec<String>,
     pub film_cameras: Vec<String>,
     pub film_lenses: Vec<String>,
+}
+
+fn camera_names<'a>(photos: impl Iterator<Item = &'a lightcraft_catalog::Meta>) -> BTreeMap<String, String> {
+    let mut cameras: BTreeMap<&str, &lightcraft_catalog::Meta> = BTreeMap::new();
+    photos.for_each(|meta| {
+        cameras.entry(&meta.camera).or_insert(meta);
+    });
+    let names: BTreeMap<&str, String> = cameras.iter().filter_map(|(camera, meta)| Some((*camera, meta.camera_name()?))).collect();
+    let mut uses: HashMap<&str, usize> = HashMap::new();
+    names.values().for_each(|name| *uses.entry(name).or_default() += 1);
+    // (a row without an entry shows its value)
+    cameras.keys().filter(|camera| names.get(**camera).is_none_or(|name| name != **camera)).for_each(|camera| *uses.entry(camera).or_default() += 1);
+    names.iter().filter(|(_, name)| uses.get(name.as_str()) == Some(&1)).map(|(camera, name)| ((*camera).to_owned(), name.clone())).collect()
 }
 
 /// What the smart-album rule dialog shows besides the rules themselves: their problems (each row
@@ -690,18 +708,27 @@ impl Caches {
         format!("{base}|{}", now.get(..16).unwrap_or(&now))
     }
     /// The people named on faces among the photos the view shows (its source and filter bar, the
-    /// filter's own `person` aside: [`lightcraft_engine::Session::people_filter`]), with photo counts.
+    /// filter's own `person` aside: [`lightcraft_engine::Session::people_filter`]), with the most photos first.
     pub fn people(&mut self, s: &lightcraft_engine::Session) -> std::sync::Arc<Vec<lightcraft_catalog::Person>> {
+        self.people_sorted(s, crate::state::PeopleSort::Photos)
+    }
+
+    /// The same people and photo counts as [`Self::people`], in the requested order.
+    pub(crate) fn people_sorted(
+        &mut self,
+        s: &lightcraft_engine::Session,
+        sort: crate::state::PeopleSort,
+    ) -> std::sync::Arc<Vec<lightcraft_catalog::Person>> {
         let key = self.people_scope(s);
         let reads = self.people_scope_reads.as_ref().map_or(lightcraft_catalog::Aspects::ALL, |(_, _, _, reads)| *reads);
         match &mut self.people {
-            Some((r, k, t)) if *k == key && still_right(&s.catalog, *r, reads) => {
+            Some((r, k, o, t)) if *k == key && *o == sort && still_right(&s.catalog, *r, reads) => {
                 *r = s.catalog.revision;
                 t.clone()
             }
             _ => {
-                let t = std::sync::Arc::new(s.people_in_view());
-                self.people = Some((s.catalog.revision, key, t.clone()));
+                let t = std::sync::Arc::new(s.people_in_view_sorted(sort == crate::state::PeopleSort::Name));
+                self.people = Some((s.catalog.revision, key, sort, t.clone()));
                 t
             }
         }
@@ -868,6 +895,7 @@ impl Caches {
                 let lib = || cat.photos().filter(|p| p.in_library());
                 let v = std::sync::Arc::new(FilterValues {
                     cameras: distinct(lib().map(|p| p.meta.camera.clone()).collect()),
+                    camera_names: camera_names(lib().map(|p| &p.meta)),
                     lenses: distinct(lib().map(|p| p.meta.lens.clone()).collect()),
                     keywords: cat.keywords().into_iter().map(|(k, _)| k).collect(),
                     film_stocks: distinct(lib().map(|p| p.meta.film_stock.clone()).collect()),
