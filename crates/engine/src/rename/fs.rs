@@ -2,13 +2,97 @@ use super::sidecar::PacketVersion;
 use super::{HashMap, HashSet, Path, PathBuf, SidecarNaming};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Every sidecar that may belong to `path` (both naming conventions, `.xmp` and `.XMP`).
-pub(super) fn sidecars(path: &str) -> Vec<(PathBuf, SidecarNaming, bool)> {
+/// How a [`SidecarNaming::Full`] sidecar's photo extension is cased relative to the photo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum PhotoExtCase {
+    /// Same spelling as the photo's own extension (unused for [`SidecarNaming::Stem`]).
+    Exact,
+    /// Lowercased photo extension (e.g. `a.cr3.xmp` beside `a.CR3`).
+    Lower,
+    /// Uppercased photo extension (e.g. `a.JPG.xmp` beside `a.jpg`).
+    Upper,
+}
+
+/// The three `.xmp` extension spellings [`crate::sidecar::sidecar_candidates`] reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum XmpExt {
+    Lower,
+    Upper,
+    Title,
+}
+
+impl XmpExt {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Lower => "xmp",
+            Self::Upper => "XMP",
+            Self::Title => "Xmp",
+        }
+    }
+}
+
+/// The letter-case spelling of a sidecar path relative to its photo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct SidecarSpelling {
+    pub(super) photo_ext: PhotoExtCase,
+    pub(super) xmp: XmpExt,
+}
+
+impl SidecarSpelling {
+    /// True when the path differs in letter case from the photo's default `.xmp` spelling, so on a
+    /// case-insensitive volume it counts as present only when the folder lists that exact spelling.
+    pub(super) fn is_case_variant(self) -> bool {
+        self.photo_ext != PhotoExtCase::Exact || self.xmp != XmpExt::Lower
+    }
+}
+
+/// Build the sidecar path for `path` with `naming` and `spelling`.
+pub(super) fn sidecar_path_with_spelling(path: &str, naming: SidecarNaming, spelling: SidecarSpelling) -> PathBuf {
+    let base = match (naming, spelling.photo_ext) {
+        (SidecarNaming::Full, PhotoExtCase::Lower | PhotoExtCase::Upper) => {
+            let p = Path::new(path);
+            if let Some(ext) = p.extension().map(|e| e.to_string_lossy()) {
+                let recased = if spelling.photo_ext == PhotoExtCase::Lower { ext.to_lowercase() } else { ext.to_uppercase() };
+                let stem = p.with_extension("");
+                crate::sidecar::sidecar_path(&format!("{}.{recased}", stem.to_string_lossy()), SidecarNaming::Full)
+            } else {
+                crate::sidecar::sidecar_path(path, SidecarNaming::Full)
+            }
+        }
+        _ => crate::sidecar::sidecar_path(path, naming),
+    };
+    match spelling.xmp {
+        XmpExt::Lower => base,
+        ext => base.with_extension(ext.as_str()),
+    }
+}
+
+/// Every sidecar that may belong to `path`, matching [`crate::sidecar::sidecar_candidates`]:
+/// both naming conventions (and for full naming, the photo extension lower- and upper-cased
+/// when different), each as `.XMP`, `.Xmp`, and `.xmp` (case variants before the default
+/// spelling so a case-insensitive volume keeps the listed spelling).
+pub(super) fn sidecars(path: &str) -> Vec<(PathBuf, SidecarNaming, SidecarSpelling)> {
     let mut v = Vec::new();
+    let ext = Path::new(path).extension().map(|e| e.to_string_lossy().into_owned());
     for naming in [SidecarNaming::Stem, SidecarNaming::Full] {
-        let p = crate::sidecar::sidecar_path(path, naming);
-        v.push((p.with_extension("XMP"), naming, true));
-        v.push((p, naming, false));
+        let mut ext_cases = Vec::new();
+        if naming == SidecarNaming::Full
+            && let Some(ext) = ext.as_deref()
+        {
+            if ext.to_lowercase() != ext {
+                ext_cases.push(PhotoExtCase::Lower);
+            }
+            if ext.to_uppercase() != ext {
+                ext_cases.push(PhotoExtCase::Upper);
+            }
+        }
+        ext_cases.push(PhotoExtCase::Exact);
+        for photo_ext in ext_cases {
+            for xmp in [XmpExt::Upper, XmpExt::Title, XmpExt::Lower] {
+                let spelling = SidecarSpelling { photo_ext, xmp };
+                v.push((sidecar_path_with_spelling(path, naming, spelling), naming, spelling));
+            }
+        }
     }
     v
 }
@@ -23,6 +107,21 @@ pub(crate) trait MoveFs {
     /// volume). Decided by file identity, never by comparing names: on a case-sensitive volume
     /// they are two different photos. When in doubt: `false`.
     fn same_file(&self, a: &Path, b: &Path) -> bool;
+    /// `a` and `b` are one directory entry (possibly under two case spellings on a case-insensitive
+    /// volume), not two distinct directory entries (such as hard links to the same inode).
+    fn same_entry(&self, a: &Path, b: &Path) -> bool {
+        if a == b {
+            return true;
+        }
+        if !is_respelling(self, a, b) {
+            return false;
+        }
+        match (self.listed_seen(a), self.listed_seen(b)) {
+            (Some(true), Some(true)) => false,
+            (Some(false), _) | (_, Some(false)) => true,
+            _ => false,
+        }
+    }
     /// Rename `a` to `b`, failing (never replacing) when `b` exists.
     fn rename_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()>;
     /// Rename a single directory entry in place, changing only its case (`b` is `a` itself under
@@ -131,6 +230,16 @@ impl MoveFs for RealFs {
 
     fn respell(&self, a: &Path, b: &Path) -> std::io::Result<()> {
         respell_checked(self, a, b).map(|_| ())
+    }
+
+    fn same_entry(&self, a: &Path, b: &Path) -> bool {
+        if a == b {
+            return true;
+        }
+        if !is_respelling(self, a, b) {
+            return false;
+        }
+        one_entry(a, b) || !both_listed(self, a, b)
     }
 
     fn listed_seen(&self, p: &Path) -> Option<bool> {
@@ -413,6 +522,41 @@ impl<'a> ListedSources<'a> {
         })
     }
 
+    /// Another staying photo in `to`'s directory that recognizes an exact-name full sidecar of
+    /// `to` (such as `a.JPG.xmp` for `to = a.JPG`) through a recased photo extension (such as
+    /// `a.jpg` or `a.Jpg`), ignoring `from` itself and case aliases of `from`.
+    pub(super) fn staying_recased_photo(&self, from: &Path, to: &Path, to_ext: &str) -> Option<PathBuf> {
+        let (Some(dir), Some(stem)) = (to.parent(), to.file_stem()) else { return None };
+        let is_owner = |other: &Path| other != from && self.is_file(other) && !self.same_entry(other, from);
+        let base = to.with_extension("");
+        for alt_ext in [to_ext.to_lowercase(), to_ext.to_uppercase()] {
+            if alt_ext != to_ext {
+                let other = PathBuf::from(format!("{}.{alt_ext}", base.to_string_lossy()));
+                if is_owner(&other) {
+                    return Some(other);
+                }
+            }
+        }
+        let matches_recased = |name: &Path| {
+            name.file_stem() == Some(stem)
+                && name.extension().is_some_and(|e| {
+                    let ext = e.to_string_lossy();
+                    ext != to_ext && (ext.to_lowercase() == to_ext || ext.to_uppercase() == to_ext)
+                })
+        };
+        if let Some(photos) = self.photos.borrow().get(dir)
+            && crate::import::is_supported(to)
+        {
+            return photos
+                .get(stem.to_string_lossy().as_ref())
+                .and_then(|names| names.iter().filter(|n| matches_recased(Path::new(n))).map(|n| dir.join(n)).find(|other| is_owner(other)));
+        }
+        let folder = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+        self.inner
+            .list_dir(folder, crate::walk::MAX_ENTRIES)
+            .and_then(|names| names.into_iter().filter(|n| matches_recased(Path::new(n))).map(|n| dir.join(n)).find(|other| is_owner(other)))
+    }
+
     /// The stem and name of a photo (by extension), as [`crate::import_move::sibling_photo`] reads them.
     fn photo_name(name: &str) -> Option<(String, String)> {
         let path = Path::new(name);
@@ -540,6 +684,21 @@ impl MoveFs for ListedSources<'_> {
     }
     fn same_file(&self, a: &Path, b: &Path) -> bool {
         self.inner.same_file(a, b)
+    }
+    fn same_entry(&self, a: &Path, b: &Path) -> bool {
+        if a == b {
+            return true;
+        }
+        if !is_respelling(self, a, b) {
+            return false;
+        }
+        if let (Some((dir_a, name_a)), Some((dir_b, name_b))) = (self.listed_name(a), self.listed_name(b)) {
+            let spelled = self.spelled.borrow();
+            let listed_a = spelled.get(&dir_a).is_some_and(|names| names.contains(name_a));
+            let listed_b = spelled.get(&dir_b).is_some_and(|names| names.contains(name_b));
+            return !(listed_a && listed_b);
+        }
+        self.inner.same_entry(a, b)
     }
     fn rename_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
         let moved = self.inner.rename_no_replace(a, b);
@@ -673,7 +832,7 @@ pub(super) use crate::import_move::same_bytes as same_contents;
 
 /// `from` → `to` differs only in letter case and `to` is that very file (a case-insensitive
 /// volume): the host can change the spelling in one rename.
-pub(super) fn is_respelling(fs: &dyn MoveFs, from: &Path, to: &Path) -> bool {
+pub(super) fn is_respelling<F: MoveFs + ?Sized>(fs: &F, from: &Path, to: &Path) -> bool {
     from != to && folded_path(&from.to_string_lossy()) == folded_path(&to.to_string_lossy()) && fs.exists(to) && fs.same_file(from, to)
 }
 

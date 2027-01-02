@@ -358,8 +358,8 @@ fn case_insensitive_renames_keep_each_sidecars_spelling() {
             ("/p/c.jpg".into(), "A".into()),
             ("/p/c.jpg.XMP".into(), "full".into()),
             ("/p/c.xmp".into(), "stem".into()),
+            ("/p/d.Xmp".into(), "mixed".into()),
             ("/p/d.jpg".into(), "B".into()),
-            ("/p/d.xmp".into(), "mixed".into())
         ]
     );
     // the move of the sidecar's real spelling is the one attempted (and here fails): the photo
@@ -2221,4 +2221,1325 @@ fn catalog_rejection_refuses_copy_removal_if_either_packet_changed_or_disappeare
         assert_eq!(fs.listing(), before);
         assert_eq!(s.catalog.photo(id).unwrap().source, source);
     }
+}
+
+/// Issue #7550: on a case-sensitive volume, Rename Photos and Move to Folder must carry every
+/// sidecar spelling that `sidecar_candidates` reads (`.Xmp` and recased photo extensions like
+/// `a.cr3.xmp` beside `a.CR3`), keeping each spelling across Undo and Redo.
+#[test]
+fn rename_and_move_carry_titlecase_and_recased_extension_sidecars() {
+    use lightcraft_catalog::MediaKind::{Image, Raw};
+    for command in ["photo.rename", "photo.moveToFolder"] {
+        let tag = if command == "photo.rename" { "7550-rename" } else { "7550-move" };
+        let (root, mut s) = generated_library(
+            tag,
+            &[
+                ("a.jpg", "jpeg", Some(Image)),
+                ("a.Xmp", "titlecase stem", None),
+                ("raw.CR3", "raw", Some(Raw)),
+                ("raw.cr3.xmp", "lower ext full", None),
+                ("raw2.CR3", "raw2", Some(Raw)),
+                ("raw2.cr3.Xmp", "lower ext titlecase", None),
+                ("shot.jpg", "jpeg2", Some(Image)),
+                ("shot.JPG.Xmp", "upper ext titlecase", None),
+            ],
+        );
+        let dst = root.join("dst");
+        std::fs::create_dir_all(&dst).unwrap();
+        let before = files_under(&root);
+        let (params, expected_dir, expected_names) = if command == "photo.rename" {
+            (
+                serde_json::json!({"ids": [1, 2, 3, 4], "template": "Trip_{seq}"}),
+                root.clone(),
+                [
+                    ("Trip_1.jpg", "jpeg"),
+                    ("Trip_1.Xmp", "titlecase stem"),
+                    ("Trip_2.CR3", "raw"),
+                    ("Trip_2.cr3.xmp", "lower ext full"),
+                    ("Trip_3.CR3", "raw2"),
+                    ("Trip_3.cr3.Xmp", "lower ext titlecase"),
+                    ("Trip_4.jpg", "jpeg2"),
+                    ("Trip_4.JPG.Xmp", "upper ext titlecase"),
+                ],
+            )
+        } else {
+            (
+                serde_json::json!({"ids": [1, 2, 3, 4], "folder": dst}),
+                dst.clone(),
+                [
+                    ("a.jpg", "jpeg"),
+                    ("a.Xmp", "titlecase stem"),
+                    ("raw.CR3", "raw"),
+                    ("raw.cr3.xmp", "lower ext full"),
+                    ("raw2.CR3", "raw2"),
+                    ("raw2.cr3.Xmp", "lower ext titlecase"),
+                    ("shot.jpg", "jpeg2"),
+                    ("shot.JPG.Xmp", "upper ext titlecase"),
+                ],
+            )
+        };
+        s.execute("library.select", &serde_json::json!({"ids": [1, 2, 3, 4], "active": 1})).unwrap();
+        s.execute(command, &params).unwrap();
+        let mut expected: Vec<(String, String)> = expected_names.iter().map(|(n, c)| ((*n).to_string(), (*c).to_string())).collect();
+        expected.sort();
+        assert_eq!(files_under(&expected_dir), expected, "{command} must carry all sidecar spellings");
+        if command == "photo.moveToFolder" {
+            assert!(files_under(&root).iter().all(|(p, _)| p.starts_with("dst/")), "no sidecar left behind in source: {:?}", files_under(&root));
+        }
+        // Consumers (`find_sidecar`) locate the carried sidecars at the destination.
+        // Use `same_file` so case-insensitive hosts (where `find_sidecar` returns the default
+        // candidate spelling) still verify it resolves to the exact moved file; `files_under`
+        // above already pins the exact on-disk casing.
+        for (photo_idx, sidecar_idx, naming) in [(0, 1, SidecarNaming::Stem), (2, 3, SidecarNaming::Full), (4, 5, SidecarNaming::Full)] {
+            let photo = expected_dir.join(expected_names[photo_idx].0);
+            let expected_sc = expected_dir.join(expected_names[sidecar_idx].0);
+            let found = crate::sidecar::find_sidecar(&photo.to_string_lossy(), naming).expect("carried sidecar found");
+            assert!(RealFs.same_file(&found, &expected_sc), "found {found:?}, expected {expected_sc:?}");
+        }
+        // Undo restores the exact original files and spellings; Redo re-applies cleanly.
+        s.execute("edit.undo", &serde_json::json!({})).unwrap();
+        assert_eq!(files_under(&root), before, "{command} undo");
+        if command == "photo.moveToFolder" {
+            assert!(files_under(&dst).is_empty(), "{command} undo empties dst");
+        }
+        s.execute("edit.redo", &serde_json::json!({})).unwrap();
+        assert_eq!(files_under(&expected_dir), expected, "{command} redo");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    // Coexisting case-variant full sidecars beside one photo on a case-sensitive volume both move
+    // and return cleanly without colliding.
+    let fs = FakeFs::new(false, &[("/p/raw.CR3", "raw"), ("/p/raw.cr3.xmp", "lower"), ("/p/raw.cr3.Xmp", "title")]);
+    move_file_with(&fs, "/p/raw.CR3", "/p/Trip.CR3").unwrap();
+    assert_eq!(
+        fs.listing(),
+        vec![("/p/Trip.CR3".into(), "raw".into()), ("/p/Trip.cr3.Xmp".into(), "title".into()), ("/p/Trip.cr3.xmp".into(), "lower".into())]
+    );
+}
+
+/// Issue #7550: PacketGuard, stem displacement, and demotion/undo copy cleanup must also cover
+/// `.Xmp` and recased full-name sidecars on case-sensitive volumes.
+#[test]
+fn case_variant_sidecar_conflicts_and_demotion_are_guarded() {
+    use lightcraft_catalog::MediaKind::{Image, Raw};
+    // 1. Direct collision on `.Xmp` and shadowing by higher-priority `.xmp` / `b.CR3.xmp`
+    //    verified both on an exact case-sensitive model volume and on the host filesystem.
+    for (naming, photo, own, stray) in [
+        (SidecarNaming::Stem, "a.jpg", "a.Xmp", "b.Xmp"),
+        (SidecarNaming::Stem, "a.jpg", "a.Xmp", "b.xmp"),
+        (SidecarNaming::Full, "a.CR3", "a.cr3.xmp", "b.CR3.xmp"),
+        (SidecarNaming::Full, "a.CR3", "a.cr3.xmp", "b.cr3.xmp"),
+    ] {
+        let ext = Path::new(photo).extension().unwrap().to_str().unwrap();
+        let fs = FakeFs::new(false, &[(&format!("/p/{photo}"), "img"), (&format!("/p/{own}"), "own edits"), (&format!("/p/{stray}"), "other edits")]);
+        let before_model = fs.listing();
+        let moves = [(format!("/p/{photo}"), format!("/p/b.{ext}"))];
+        let error =
+            move_all_guarded(&fs, &moves, &StemShares::new(), &HashMap::new(), &HashSet::new(), OccupiedPackets::Refuse(naming)).unwrap_err().message;
+        assert!(error.contains(stray), "case-sensitive model expected {stray} in error: {error}");
+        assert_eq!(fs.listing(), before_model, "nothing moves on conflict");
+
+        let kind = if photo.ends_with(".CR3") { Raw } else { Image };
+        let (root, mut s) = generated_library("7550-guard", &[(photo, "img", Some(kind)), (own, "own edits", None), (stray, "other edits", None)]);
+        s.xmp.naming = naming;
+        let before = files_under(&root);
+        s.execute("library.select", &serde_json::json!({"ids": [1], "active": 1})).unwrap();
+        let error = s.execute("photo.rename", &serde_json::json!({"ids": [1], "template": "b"})).unwrap_err().to_string();
+        let other_case = if stray == stray.to_lowercase() { stray.to_uppercase() } else { stray.to_lowercase() };
+        let case_sensitive = !RealFs.same_file(&root.join(stray), &root.join(other_case));
+        if case_sensitive {
+            assert!(error.contains(stray), "expected {stray} in error: {error}");
+        } else {
+            assert!(error.to_lowercase().contains(&stray.to_lowercase()), "expected {stray} (case-folded) in error: {error}");
+        }
+        assert_eq!(files_under(&root), before, "nothing moves on conflict");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    // 2. Arriving RAW cannot steal a JPEG's existing `.Xmp` stem sidecar.
+    let (root, mut s) =
+        generated_library("7550-displace", &[("a.dng", "raw", Some(Raw)), ("b.jpg", "jpeg", Some(Image)), ("b.Xmp", "jpeg edits", None)]);
+    let before = files_under(&root);
+    s.execute("library.select", &serde_json::json!({"ids": [1], "active": 1})).unwrap();
+    let error = s.execute("photo.rename", &serde_json::json!({"ids": [1], "template": "b"})).unwrap_err().to_string();
+    assert!(error.contains("another photo's XMP sidecar") && error.contains("b.Xmp"), "{error}");
+    assert_eq!(files_under(&root), before);
+    std::fs::remove_dir_all(&root).unwrap();
+
+    // 3. Lone photo with `.Xmp` demoted beside a RAW keeps its `.Xmp` spelling as `<file>.Xmp`,
+    //    and when an uncatalogued sibling shares `a.Xmp`, Undo removes the unchanged copy.
+    let (root, mut s) = generated_library(
+        "7550-demote-copy",
+        &[("a.jpg", "jpeg", Some(Image)), ("a.tif", "uncatalogued", None), ("a.Xmp", "shared edits", None), ("c.dng", "raw", Some(Raw))],
+    );
+    let before = files_under(&root);
+    s.execute("library.select", &serde_json::json!({"ids": [1], "active": 1})).unwrap();
+    s.execute("photo.rename", &serde_json::json!({"ids": [1], "template": "c"})).unwrap();
+    let after = files_under(&root);
+    assert!(after.contains(&("c.jpg.Xmp".into(), "shared edits".into())), "{after:?}");
+    assert!(after.contains(&("a.Xmp".into(), "shared edits".into())), "shared stem stays with sibling: {after:?}");
+    s.execute("edit.undo", &serde_json::json!({})).unwrap();
+    assert_eq!(files_under(&root), before, "undo removes the unchanged c.jpg.Xmp copy");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Issue #7550: on a case-insensitive volume, recognized variants (`.Xmp`, recased photo extension)
+/// keep their listed spelling while a default spelling is never rewritten into a recased one, and
+/// undoing a copied demotion (`UncopiedAlone`) deduplicates aliases rather than removing twice.
+#[test]
+fn case_insensitive_volume_preserves_xmp_titlecase_and_recased_extension() {
+    let fs = FakeFs::new(
+        true,
+        &[
+            ("/p/a.jpg", "A"),
+            ("/p/a.Xmp", "title"),
+            ("/p/r.CR3", "R"),
+            ("/p/r.cr3.xmp", "lower-ext"),
+            ("/p/t.CR3", "T"),
+            ("/p/t.CR3.xmp", "exact-ext"),
+            ("/p/m.jpg", "M"),
+            ("/p/m.xMp", "unlisted-mixed"),
+        ],
+    );
+    move_file_with(&fs, "/p/a.jpg", "/p/b.jpg").unwrap();
+    move_file_with(&fs, "/p/r.CR3", "/p/s.CR3").unwrap();
+    move_file_with(&fs, "/p/t.CR3", "/p/u.CR3").unwrap();
+    move_file_with(&fs, "/p/m.jpg", "/p/n.jpg").unwrap();
+    assert_eq!(
+        fs.listing(),
+        vec![
+            ("/p/b.Xmp".into(), "title".into()),
+            ("/p/b.jpg".into(), "A".into()),
+            ("/p/n.jpg".into(), "M".into()),
+            ("/p/n.xmp".into(), "unlisted-mixed".into()),
+            ("/p/s.CR3".into(), "R".into()),
+            ("/p/s.cr3.xmp".into(), "lower-ext".into()),
+            ("/p/u.CR3".into(), "T".into()),
+            ("/p/u.CR3.xmp".into(), "exact-ext".into()),
+        ]
+    );
+
+    // DemotedAlone -> UncopiedAlone round-trip on a case-insensitive volume with `.Xmp` and `.XMP`.
+    for xmp_ext in ["Xmp", "XMP"] {
+        let stem = format!("/p/a.{xmp_ext}");
+        let copied = format!("/p/c.jpg.{xmp_ext}");
+        let fs = FakeFs::new(true, &[("/p/a.jpg", "J"), ("/p/a.tif", "S"), (&stem, "shared"), ("/p/c.dng", "R")]);
+        let before = fs.listing();
+        move_file_shared(&fs, "/p/a.jpg", "/p/c.jpg", StemShare::DemotedAlone).unwrap();
+        assert!(fs.listing().contains(&(copied, "shared".into())), "{:?}", fs.listing());
+        assert!(fs.listing().contains(&(stem, "shared".into())), "{:?}", fs.listing());
+        move_file_shared(&fs, "/p/c.jpg", "/p/a.jpg", StemShare::UncopiedAlone).unwrap();
+        assert_eq!(fs.listing(), before, "undo removes the copied .{xmp_ext} once without alias error");
+    }
+}
+
+/// Issue #7550 follow-up: on a case-sensitive volume, `a.jpg` and `a.JPG` can be two distinct
+/// photos; moving `a.jpg` must not take `a.JPG`'s exact-name sidecar (`a.JPG.xmp` / `.Xmp` /
+/// `.XMP`). On a case-insensitive volume, `a.JPG` resolves to `a.jpg` itself (`same_file`), so
+/// `a.JPG.xmp` still moves with `a.jpg`.
+#[test]
+fn case_sensitive_move_does_not_take_another_photos_exact_sidecar() {
+    // 1. Distinct `a.jpg` and `a.JPG` in one folder: moving `a.jpg` moves only `a.jpg.xmp` and
+    //    leaves `a.JPG`'s sidecars (`.xmp`, `.Xmp`, `.XMP`) untouched beside `a.JPG`.
+    let fs = FakeFs::new(
+        false,
+        &[
+            ("/p/a.jpg", "lower-photo"),
+            ("/p/a.JPG", "upper-photo"),
+            ("/p/a.jpg.xmp", "lower-edits"),
+            ("/p/a.JPG.xmp", "upper-edits"),
+            ("/p/a.JPG.Xmp", "upper-title"),
+            ("/p/a.JPG.XMP", "upper-upper"),
+        ],
+    );
+    move_all_guarded(
+        &fs,
+        &[("/p/a.jpg".into(), "/p/b.jpg".into())],
+        &StemShares::new(),
+        &HashMap::new(),
+        &HashSet::new(),
+        OccupiedPackets::Refuse(SidecarNaming::Full),
+    )
+    .unwrap();
+    assert_eq!(
+        fs.listing(),
+        vec![
+            ("/p/a.JPG".into(), "upper-photo".into()),
+            ("/p/a.JPG.XMP".into(), "upper-upper".into()),
+            ("/p/a.JPG.Xmp".into(), "upper-title".into()),
+            ("/p/a.JPG.xmp".into(), "upper-edits".into()),
+            ("/p/b.jpg".into(), "lower-photo".into()),
+            ("/p/b.jpg.xmp".into(), "lower-edits".into()),
+        ]
+    );
+
+    // 2. When `a.jpg` has no sidecar of its own, moving it still leaves `a.JPG.xmp` with `a.JPG`.
+    let fs = FakeFs::new(false, &[("/p/a.jpg", "lower-photo"), ("/p/a.JPG", "upper-photo"), ("/p/a.JPG.xmp", "upper-edits")]);
+    move_file_with(&fs, "/p/a.jpg", "/p/b.jpg").unwrap();
+    assert_eq!(
+        fs.listing(),
+        vec![("/p/a.JPG".into(), "upper-photo".into()), ("/p/a.JPG.xmp".into(), "upper-edits".into()), ("/p/b.jpg".into(), "lower-photo".into()),]
+    );
+
+    // 3. Mixed-case `a.Jpg` beside both `a.jpg` and `a.JPG` moves only `a.Jpg.xmp`.
+    let fs = FakeFs::new(
+        false,
+        &[
+            ("/p/a.Jpg", "mixed-photo"),
+            ("/p/a.jpg", "lower-photo"),
+            ("/p/a.JPG", "upper-photo"),
+            ("/p/a.Jpg.xmp", "mixed-edits"),
+            ("/p/a.jpg.xmp", "lower-edits"),
+            ("/p/a.JPG.xmp", "upper-edits"),
+        ],
+    );
+    move_file_with(&fs, "/p/a.Jpg", "/p/b.Jpg").unwrap();
+    assert_eq!(
+        fs.listing(),
+        vec![
+            ("/p/a.JPG".into(), "upper-photo".into()),
+            ("/p/a.JPG.xmp".into(), "upper-edits".into()),
+            ("/p/a.jpg".into(), "lower-photo".into()),
+            ("/p/a.jpg.xmp".into(), "lower-edits".into()),
+            ("/p/b.Jpg".into(), "mixed-photo".into()),
+            ("/p/b.Jpg.xmp".into(), "mixed-edits".into()),
+        ]
+    );
+
+    // 4. Moving both `a.jpg` and `a.JPG` in one batch keeps each photo paired with its own sidecar
+    //    even when `a.jpg` runs first and has no sidecar of its own.
+    let fs = FakeFs::new(false, &[("/src/a.jpg", "lower-photo"), ("/src/a.JPG", "upper-photo"), ("/src/a.JPG.xmp", "upper-edits")]);
+    move_all_guarded(
+        &fs,
+        &[("/src/a.jpg".into(), "/dst/a.jpg".into()), ("/src/a.JPG".into(), "/dst/a.JPG".into())],
+        &StemShares::new(),
+        &HashMap::new(),
+        &HashSet::new(),
+        OccupiedPackets::Refuse(SidecarNaming::Full),
+    )
+    .unwrap();
+    assert_eq!(
+        fs.listing(),
+        vec![
+            ("/dst/a.JPG".into(), "upper-photo".into()),
+            ("/dst/a.JPG.xmp".into(), "upper-edits".into()),
+            ("/dst/a.jpg".into(), "lower-photo".into()),
+        ]
+    );
+
+    // 5. Full Session rename consumer (both photos catalogued) + `chain_share` full-packet check:
+    //    renaming `a.jpg` leaves `a.JPG.xmp` with `a.JPG`, and `chain_share` does not treat
+    //    `end.JPG.xmp` as a full sidecar belonging to `end.jpg`.
+    let fs = FakeFs::new(
+        false,
+        &[("/p/a.jpg", "lower-photo"), ("/p/a.JPG", "upper-photo"), ("/p/a.jpg.xmp", "lower-edits"), ("/p/a.JPG.xmp", "upper-edits")],
+    );
+    let mut s = Session::new();
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(1, "/p/a.jpg")) }).unwrap();
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(2, "/p/a.JPG")) }).unwrap();
+    let plans = s.plan_rename_with(&fs, &[PhotoId(1)], "renamed", 1);
+    assert_eq!(s.apply_rename_with(&fs, &plans).unwrap(), 1);
+    assert_eq!(
+        fs.listing(),
+        vec![
+            ("/p/a.JPG".into(), "upper-photo".into()),
+            ("/p/a.JPG.xmp".into(), "upper-edits".into()),
+            ("/p/renamed.jpg".into(), "lower-photo".into()),
+            ("/p/renamed.jpg.xmp".into(), "lower-edits".into()),
+        ]
+    );
+    let chain_fs = FakeFs::new(false, &[("/p/end.jpg", "lower-photo"), ("/p/end.JPG", "upper-photo"), ("/p/end.JPG.xmp", "upper-edits")]);
+    assert_eq!(
+        chain_share(&chain_fs, "/p/start.jpg", &[("/p/mid.jpg".into(), StemShare::Promoted), ("/p/end.jpg".into(), StemShare::Owner)]),
+        Some(Some(StemShare::Promoted)),
+        "chain_share must not treat another photo's exact sidecar as a picked-up full packet"
+    );
+
+    // 6. Case-insensitive volume: `a.JPG` is the same file as `a.jpg`, so `a.JPG.xmp` still moves.
+    let fs = FakeFs::new(true, &[("/p/a.jpg", "photo"), ("/p/a.JPG.xmp", "recased-edits")]);
+    move_file_with(&fs, "/p/a.jpg", "/p/b.jpg").unwrap();
+    assert_eq!(fs.listing(), vec![("/p/b.JPG.xmp".into(), "recased-edits".into()), ("/p/b.jpg".into(), "photo".into())]);
+}
+
+/// Issue #7550 follow-up v2: moving a photo with a recased full-name sidecar (such as
+/// `/src/a.JPG.xmp` beside `/src/a.jpg`) must refuse before changing any files when another photo
+/// at the destination owns that exact name (`/dst/a.JPG`), while still allowing case-insensitive
+/// aliases of the moving photo itself and moves where the destination owner departs in the same
+/// batch.
+#[test]
+fn recased_sidecar_move_refuses_destination_owned_by_other_photo() {
+    // 1. Single move to a destination containing `/dst/a.JPG`: refused under Full and Stem naming
+    //    and direct `move_file_with`, leaving every file untouched.
+    for naming in [SidecarNaming::Full, SidecarNaming::Stem] {
+        let fs = FakeFs::new(false, &[("/src/a.jpg", "src-photo"), ("/src/a.JPG.xmp", "src-edits"), ("/dst/a.JPG", "dst-photo")]);
+        let before = fs.listing();
+        let err = move_all_guarded(
+            &fs,
+            &[("/src/a.jpg".into(), "/dst/a.jpg".into())],
+            &StemShares::new(),
+            &HashMap::new(),
+            &HashSet::new(),
+            OccupiedPackets::Refuse(naming),
+        )
+        .unwrap_err();
+        assert!(err.stuck.is_empty() && err.pending_sidecars.is_empty(), "{naming:?}: {err:?}");
+        assert_eq!(fs.listing(), before, "{naming:?}: conflicting move must not alter files");
+    }
+    let fs = FakeFs::new(false, &[("/src/a.jpg", "src-photo"), ("/src/a.JPG.Xmp", "src-edits"), ("/dst/a.JPG", "dst-photo")]);
+    let before = fs.listing();
+    assert!(move_file_with(&fs, "/src/a.jpg", "/dst/a.jpg").is_err());
+    assert_eq!(fs.listing(), before);
+
+    // Also applies to lowercased recased sidecars (`raw.cr3.xmp` beside `raw.CR3` moving next to `raw.cr3`).
+    let fs = FakeFs::new(false, &[("/src/raw.CR3", "raw-photo"), ("/src/raw.cr3.xmp", "raw-edits"), ("/dst/raw.cr3", "lower-photo")]);
+    let before = fs.listing();
+    assert!(
+        move_all_guarded(
+            &fs,
+            &[("/src/raw.CR3".into(), "/dst/raw.CR3".into())],
+            &StemShares::new(),
+            &HashMap::new(),
+            &HashSet::new(),
+            OccupiedPackets::Refuse(SidecarNaming::Full),
+        )
+        .is_err()
+    );
+    assert_eq!(fs.listing(), before);
+
+    // 2. Undo (`RefuseUnlessCopied`) also refuses if `/src/a.JPG` arrived before undoing back to `/src/a.jpg`.
+    let fs = FakeFs::new(false, &[("/dst/a.jpg", "moved-photo"), ("/dst/a.JPG.xmp", "moved-edits"), ("/src/a.JPG", "new-photo")]);
+    let before = fs.listing();
+    assert!(
+        move_all_guarded(
+            &fs,
+            &[("/dst/a.jpg".into(), "/src/a.jpg".into())],
+            &StemShares::new(),
+            &HashMap::new(),
+            &HashSet::new(),
+            OccupiedPackets::RefuseUnlessCopied(SidecarNaming::Full),
+        )
+        .is_err()
+    );
+    assert_eq!(fs.listing(), before);
+
+    // 3. Batch where another photo moves to `/dst/a.JPG` in either order: refused before leaving anything moved.
+    for moves in [
+        vec![("/src/a.jpg".into(), "/dst/a.jpg".into()), ("/src/b.JPG".into(), "/dst/a.JPG".into())],
+        vec![("/src/b.JPG".into(), "/dst/a.JPG".into()), ("/src/a.jpg".into(), "/dst/a.jpg".into())],
+    ] {
+        let fs = FakeFs::new(false, &[("/src/a.jpg", "a-photo"), ("/src/a.JPG.xmp", "a-edits"), ("/src/b.JPG", "b-photo")]);
+        let before = fs.listing();
+        let err = move_all_guarded(&fs, &moves, &StemShares::new(), &HashMap::new(), &HashSet::new(), OccupiedPackets::Refuse(SidecarNaming::Full))
+            .unwrap_err();
+        assert!(err.stuck.is_empty(), "{moves:?}: {err:?}");
+        assert_eq!(fs.listing(), before, "{moves:?}: batch must roll back cleanly");
+    }
+
+    // 4. Batch where `/dst/a.JPG` departs to `/archive/a.JPG`: the move waits for it and succeeds.
+    let fs = FakeFs::new(false, &[("/src/a.jpg", "a-photo"), ("/src/a.JPG.xmp", "a-edits"), ("/dst/a.JPG", "leaving-photo")]);
+    move_all_guarded(
+        &fs,
+        &[("/src/a.jpg".into(), "/dst/a.jpg".into()), ("/dst/a.JPG".into(), "/archive/a.JPG".into())],
+        &StemShares::new(),
+        &HashMap::new(),
+        &HashSet::new(),
+        OccupiedPackets::Refuse(SidecarNaming::Full),
+    )
+    .unwrap();
+    assert_eq!(
+        fs.listing(),
+        vec![("/archive/a.JPG".into(), "leaving-photo".into()), ("/dst/a.JPG.xmp".into(), "a-edits".into()), ("/dst/a.jpg".into(), "a-photo".into()),]
+    );
+
+    // Batch where `/p/b.JPG` moves to `/p/a.JPG` while `/p/a.jpg` (+ `/p/a.JPG.xmp`) leaves for
+    // `/p/c.jpg`: `/p/b.JPG` waits for `/p/a.JPG.xmp` to depart so it does not steal it.
+    let fs = FakeFs::new(false, &[("/p/a.jpg", "a-photo"), ("/p/a.JPG.xmp", "a-edits"), ("/p/b.JPG", "b-photo")]);
+    move_all_guarded(
+        &fs,
+        &[("/p/b.JPG".into(), "/p/a.JPG".into()), ("/p/a.jpg".into(), "/p/c.jpg".into())],
+        &StemShares::new(),
+        &HashMap::new(),
+        &HashSet::new(),
+        OccupiedPackets::Refuse(SidecarNaming::Full),
+    )
+    .unwrap();
+    assert_eq!(
+        fs.listing(),
+        vec![("/p/a.JPG".into(), "b-photo".into()), ("/p/c.JPG.xmp".into(), "a-edits".into()), ("/p/c.jpg".into(), "a-photo".into())]
+    );
+
+    // Same-folded-path departure (`a.jpg -> A.jpg`) while `b.JPG -> a.JPG`: `b.JPG` still waits
+    // for `a.JPG.xmp` to move to `A.JPG.xmp` rather than stealing it.
+    for moves in [
+        vec![("/p/b.JPG".into(), "/p/a.JPG".into()), ("/p/a.jpg".into(), "/p/A.jpg".into())],
+        vec![("/p/a.jpg".into(), "/p/A.jpg".into()), ("/p/b.JPG".into(), "/p/a.JPG".into())],
+    ] {
+        let fs = FakeFs::new(false, &[("/p/a.jpg", "a-photo"), ("/p/a.JPG.xmp", "a-edits"), ("/p/b.JPG", "b-photo")]);
+        move_all_guarded(&fs, &moves, &StemShares::new(), &HashMap::new(), &HashSet::new(), OccupiedPackets::Refuse(SidecarNaming::Full)).unwrap();
+        assert_eq!(
+            fs.listing(),
+            vec![("/p/A.JPG.xmp".into(), "a-edits".into()), ("/p/A.jpg".into(), "a-photo".into()), ("/p/a.JPG".into(), "b-photo".into())],
+            "{moves:?}"
+        );
+    }
+
+    // Same-folded-path collision (`a.jpg -> a.Jpg` keeps `a.JPG.xmp` while `b.JPG -> a.JPG`):
+    // refused cleanly in both batch orders with zero sidecar theft.
+    for moves in [
+        vec![("/p/b.JPG".into(), "/p/a.JPG".into()), ("/p/a.jpg".into(), "/p/a.Jpg".into())],
+        vec![("/p/a.jpg".into(), "/p/a.Jpg".into()), ("/p/b.JPG".into(), "/p/a.JPG".into())],
+    ] {
+        let fs = FakeFs::new(false, &[("/p/a.jpg", "a-photo"), ("/p/a.JPG.xmp", "a-edits"), ("/p/b.JPG", "b-photo")]);
+        let before = fs.listing();
+        let err = move_all_guarded(&fs, &moves, &StemShares::new(), &HashMap::new(), &HashSet::new(), OccupiedPackets::Refuse(SidecarNaming::Full))
+            .unwrap_err();
+        assert!(err.stuck.is_empty(), "{moves:?}: {err:?}");
+        assert_eq!(fs.listing(), before, "{moves:?}");
+    }
+
+    // Cycle `[a.jpg -> b.jpg, b.JPG -> a.JPG]` in either order where `a.jpg` carries `a.JPG.xmp`: refused cleanly.
+    for moves in [
+        vec![("/p/a.jpg".into(), "/p/b.jpg".into()), ("/p/b.JPG".into(), "/p/a.JPG".into())],
+        vec![("/p/b.JPG".into(), "/p/a.JPG".into()), ("/p/a.jpg".into(), "/p/b.jpg".into())],
+    ] {
+        let fs = FakeFs::new(false, &[("/p/a.jpg", "a-photo"), ("/p/a.JPG.xmp", "a-edits"), ("/p/b.JPG", "b-photo")]);
+        let before = fs.listing();
+        let err = move_all_guarded(&fs, &moves, &StemShares::new(), &HashMap::new(), &HashSet::new(), OccupiedPackets::Refuse(SidecarNaming::Full))
+            .unwrap_err();
+        assert!(err.stuck.is_empty(), "{moves:?}: {err:?}");
+        assert_eq!(fs.listing(), before, "{moves:?}");
+    }
+
+    // 5. Nearby allowed cases: case-insensitive same-folder respell and renaming the photo itself to `.JPG`.
+    let fs = FakeFs::new(true, &[("/p/a.jpg", "photo"), ("/p/a.JPG.xmp", "recased-edits")]);
+    move_all_guarded(
+        &fs,
+        &[("/p/a.jpg".into(), "/p/A.jpg".into())],
+        &StemShares::new(),
+        &HashMap::new(),
+        &HashSet::new(),
+        OccupiedPackets::Refuse(SidecarNaming::Full),
+    )
+    .unwrap();
+    assert_eq!(fs.listing(), vec![("/p/A.JPG.xmp".into(), "recased-edits".into()), ("/p/A.jpg".into(), "photo".into())]);
+
+    let fs = FakeFs::new(false, &[("/src/a.jpg", "photo"), ("/src/a.JPG.xmp", "recased-edits")]);
+    move_all_guarded(
+        &fs,
+        &[("/src/a.jpg".into(), "/dst/a.JPG".into())],
+        &StemShares::new(),
+        &HashMap::new(),
+        &HashSet::new(),
+        OccupiedPackets::Refuse(SidecarNaming::Full),
+    )
+    .unwrap();
+    assert_eq!(fs.listing(), vec![("/dst/a.JPG".into(), "photo".into()), ("/dst/a.JPG.xmp".into(), "recased-edits".into())]);
+}
+
+/// Issue #7550 follow-up v2: `Session` consumers (`apply_file_plans` on a deterministic
+/// case-sensitive model volume, plus real-disk `photo.moveToFolder`) refuse placing a recased
+/// full-name sidecar under another photo's exact name without altering files or catalog paths.
+#[test]
+fn recased_sidecar_move_to_folder_refuses_destination_owned_by_other_photo() {
+    let fs = FakeFs::new(false, &[("/src/a.jpg", "src-photo"), ("/src/a.JPG.xmp", "src-edits"), ("/dst/a.JPG", "dst-photo")]);
+    let before = fs.listing();
+    let mut s = Session::new();
+    s.xmp.naming = SidecarNaming::Full;
+    let src_model = "/src/a.jpg".replace('/', std::path::MAIN_SEPARATOR_STR);
+    let dst_model = "/dst/a.jpg".replace('/', std::path::MAIN_SEPARATOR_STR);
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(1, "/src/a.jpg")) }).unwrap();
+    let plan = RenamePlan { id: 1, from: "a.jpg".into(), to: "a.jpg".into(), from_path: Some(src_model.clone()), to_path: Some(dst_model) };
+    let err = s.apply_file_plans(&fs, &[plan], &|_| "Move 1 Photo".into()).unwrap_err().to_string();
+    assert!(err.contains("another photo's name"), "expected destination-owner refusal, got: {err}");
+    assert_eq!(fs.listing(), before);
+    assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().source, Source::File { path: src_model });
+
+    let root = crate::tests::TestDir::new("7550-dst-owner");
+    let (src, dst) = (root.join("src"), root.join("dst"));
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(&dst).unwrap();
+    let (src_photo, src_xmp, dst_other) = (src.join("a.jpg"), src.join("a.JPG.xmp"), dst.join("a.JPG"));
+    std::fs::write(&src_photo, b"src-photo").unwrap();
+    std::fs::write(&src_xmp, b"src-edits").unwrap();
+    std::fs::write(&dst_other, b"dst-photo").unwrap();
+    let before = files_under(&root);
+    let case_sensitive = !dst.join("a.jpg").exists();
+    let mut s = Session::new();
+    s.xmp.naming = SidecarNaming::Full;
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(1, &src_photo.to_string_lossy())) }).unwrap();
+    let err = s.execute("photo.moveToFolder", &serde_json::json!({"ids": [1], "folder": dst})).unwrap_err().to_string();
+    if case_sensitive {
+        assert!(err.contains("another photo's name"), "expected destination-owner refusal on case-sensitive disk, got: {err}");
+    }
+    assert_eq!(files_under(&root), before, "moveToFolder refusal must leave all files intact");
+}
+
+/// Deterministic model of a case-sensitive volume where a set of distinct directory entries share
+/// one inode (`same_file == true`, while `same_entry == false` because both names are listed).
+struct HardLinkModel {
+    fs: FakeFs,
+    linked: Vec<String>,
+}
+
+impl MoveFs for HardLinkModel {
+    fn exists(&self, p: &Path) -> bool {
+        self.fs.exists(p)
+    }
+    fn is_file(&self, p: &Path) -> bool {
+        self.fs.is_file(p)
+    }
+    fn same_file(&self, a: &Path, b: &Path) -> bool {
+        if self.fs.same_file(a, b) {
+            return true;
+        }
+        let (na, nb) = (FakeFs::norm(a), FakeFs::norm(b));
+        self.fs.exists(a) && self.fs.exists(b) && self.linked.contains(&na) && self.linked.contains(&nb)
+    }
+    fn rename_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        self.fs.rename_no_replace(a, b)
+    }
+    fn respell(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        self.fs.respell(a, b)
+    }
+    fn copy_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        self.fs.copy_no_replace(a, b)
+    }
+    fn remove_file(&self, p: &Path) -> std::io::Result<()> {
+        self.fs.remove_file(p)
+    }
+    fn stem_sibling(&self, sidecar: &Path) -> Option<String> {
+        self.fs.stem_sibling(sidecar)
+    }
+    fn listed(&self, p: &Path) -> bool {
+        self.fs.listed(p)
+    }
+    fn list_dir(&self, dir: &Path, budget: usize) -> Option<Vec<std::ffi::OsString>> {
+        let prefix = format!("{}/", FakeFs::norm(dir));
+        let names: Vec<_> =
+            self.fs.listing().into_iter().filter_map(|(p, _)| p.strip_prefix(&prefix).filter(|n| !n.contains('/')).map(Into::into)).collect();
+        (names.len() <= budget).then_some(names)
+    }
+    fn packet_version(&self, path: &Path) -> std::io::Result<PacketVersion> {
+        self.fs.packet_version(path)
+    }
+}
+
+/// Issue #7550 follow-up v2: deterministic cross-platform coverage that `StemShare::UncopiedAlone`
+/// removes every hard-linked sidecar copy (same inode, distinct directory entries) both directly
+/// and through `ListedSources`.
+#[test]
+fn uncopied_alone_removes_hard_linked_sidecar_copies_in_model_volume() {
+    let model = HardLinkModel {
+        fs: FakeFs::new(
+            false,
+            &[
+                ("/p/a.raw", "R"),
+                ("/p/a.XMP", "shared"),
+                ("/p/a.xmp", "shared"),
+                ("/p/c.jpg", "J"),
+                ("/p/c.jpg.XMP", "shared"),
+                ("/p/c.jpg.xmp", "shared"),
+                ("/p/c.JPG.xmp", "shared"),
+            ],
+        ),
+        linked: vec!["/p/c.jpg.XMP".into(), "/p/c.jpg.xmp".into(), "/p/c.JPG.xmp".into()],
+    };
+    assert!(model.same_file(Path::new("/p/c.jpg.XMP"), Path::new("/p/c.jpg.xmp")));
+    assert!(!model.same_entry(Path::new("/p/c.jpg.XMP"), Path::new("/p/c.jpg.xmp")));
+    assert!(model.same_file(Path::new("/p/c.jpg.XMP"), Path::new("/p/c.JPG.xmp")));
+    assert!(!model.same_entry(Path::new("/p/c.jpg.XMP"), Path::new("/p/c.JPG.xmp")));
+
+    move_file_shared(&model, "/p/c.jpg", "/p/a.jpg", StemShare::UncopiedAlone).unwrap();
+    assert_eq!(
+        model.fs.listing(),
+        vec![
+            ("/p/a.XMP".into(), "shared".into()),
+            ("/p/a.jpg".into(), "J".into()),
+            ("/p/a.raw".into(), "R".into()),
+            ("/p/a.xmp".into(), "shared".into())
+        ],
+        "all hard-linked sidecar copies must be removed"
+    );
+
+    let mut files: Vec<(String, String)> = vec![
+        ("/p/a.raw".into(), "R".into()),
+        ("/p/a.XMP".into(), "shared".into()),
+        ("/p/a.xmp".into(), "shared".into()),
+        ("/p/c.jpg".into(), "J".into()),
+        ("/p/c.jpg.XMP".into(), "shared".into()),
+        ("/p/c.jpg.xmp".into(), "shared".into()),
+    ];
+    let mut moves = vec![("/p/c.jpg".to_string(), "/p/a.jpg".to_string())];
+    for i in 0..super::fs::LIST_FOLDER_AT {
+        let src = format!("/p/extra_{i:02}.jpg");
+        let dst = format!("/p/moved_{i:02}.jpg");
+        files.push((src.clone(), "P".into()));
+        moves.push((src, dst));
+    }
+    let refs: Vec<(&str, &str)> = files.iter().map(|(p, c)| (p.as_str(), c.as_str())).collect();
+    let model = HardLinkModel { fs: FakeFs::new(false, &refs), linked: vec!["/p/c.jpg.XMP".into(), "/p/c.jpg.xmp".into()] };
+    let listed_check = ListedSources::new(&model, &moves);
+    assert!(!listed_check.same_entry(Path::new("/p/c.jpg.XMP"), Path::new("/p/c.jpg.xmp")));
+    let mut shares = StemShares::new();
+    shares.insert(share_key(&moves[0].0, &moves[0].1), StemShare::UncopiedAlone);
+    move_all_guarded(&model, &moves, &shares, &HashMap::new(), &HashSet::new(), OccupiedPackets::RefuseUnlessCopied(SidecarNaming::Stem)).unwrap();
+    assert!(!model.exists(Path::new("/p/c.jpg.XMP")) && !model.exists(Path::new("/p/c.jpg.xmp")));
+    assert!(model.is_file(Path::new("/p/a.jpg")) && model.is_file(Path::new("/p/a.XMP")) && model.is_file(Path::new("/p/a.xmp")));
+}
+
+/// Issue #7550 follow-up v2: on a case-sensitive Unix volume, two hard-linked directory entries
+/// (`c.jpg.XMP` and `c.jpg.xmp`) share one inode (`same_file == true`) but are distinct entries.
+/// Undoing a `DemotedAlone` copy (`StemShare::UncopiedAlone`) must remove both copies rather than
+/// dropping the second entry as an alias and leaving it behind.
+#[cfg(unix)]
+#[test]
+fn uncopied_alone_removes_hard_linked_sidecar_copies_on_case_sensitive_volume() {
+    let base = crate::tests::TestDir::new("7550-hardlink-uncopy");
+    let probe = base.join("case-probe.XMP");
+    std::fs::write(&probe, b"p").unwrap();
+    let case_sensitive = !base.join("case-probe.xmp").exists();
+    std::fs::remove_file(&probe).unwrap();
+    if !case_sensitive {
+        lightcraft_testkit::skip!(System, "the temporary folder folds letter case");
+        return;
+    }
+
+    let direct = base.join("direct");
+    std::fs::create_dir_all(&direct).unwrap();
+    let p = |name: &str| direct.join(name);
+    std::fs::write(p("a.raw"), b"R").unwrap();
+    std::fs::write(p("a.XMP"), b"shared").unwrap();
+    std::fs::write(p("a.xmp"), b"shared").unwrap();
+    std::fs::write(p("c.jpg"), b"J").unwrap();
+    std::fs::write(p("c.jpg.XMP"), b"shared").unwrap();
+    std::fs::hard_link(p("c.jpg.XMP"), p("c.jpg.xmp")).unwrap();
+    std::fs::hard_link(p("c.jpg.XMP"), p("c.JPG.xmp")).unwrap();
+    assert!(RealFs.same_file(&p("c.jpg.XMP"), &p("c.jpg.xmp")));
+    assert!(RealFs.same_file(&p("c.jpg.XMP"), &p("c.JPG.xmp")));
+
+    let c_jpg = p("c.jpg").to_string_lossy().into_owned();
+    let a_jpg = p("a.jpg").to_string_lossy().into_owned();
+    move_file_shared(&RealFs, &c_jpg, &a_jpg, StemShare::UncopiedAlone).unwrap();
+
+    let mut names: Vec<String> = std::fs::read_dir(&direct).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    assert_eq!(names, vec!["a.XMP", "a.jpg", "a.raw", "a.xmp"], "all hard-linked sidecar copies must be removed");
+
+    // Also through `ListedSources` (batch with >= `LIST_FOLDER_AT` photos leaving the folder).
+    let listed = base.join("listed");
+    std::fs::create_dir_all(&listed).unwrap();
+    let p = |name: &str| listed.join(name);
+    std::fs::write(p("a.raw"), b"R").unwrap();
+    std::fs::write(p("a.XMP"), b"shared").unwrap();
+    std::fs::write(p("a.xmp"), b"shared").unwrap();
+    std::fs::write(p("c.jpg"), b"J").unwrap();
+    std::fs::write(p("c.jpg.XMP"), b"shared").unwrap();
+    std::fs::hard_link(p("c.jpg.XMP"), p("c.jpg.xmp")).unwrap();
+    let mut moves = vec![(p("c.jpg").to_string_lossy().into_owned(), p("a.jpg").to_string_lossy().into_owned())];
+    for i in 0..super::fs::LIST_FOLDER_AT {
+        let src = p(&format!("extra_{i:02}.jpg"));
+        let dst = p(&format!("moved_{i:02}.jpg"));
+        std::fs::write(&src, b"P").unwrap();
+        moves.push((src.to_string_lossy().into_owned(), dst.to_string_lossy().into_owned()));
+    }
+    let mut shares = StemShares::new();
+    shares.insert(share_key(&moves[0].0, &moves[0].1), StemShare::UncopiedAlone);
+    move_all_guarded(&RealFs, &moves, &shares, &HashMap::new(), &HashSet::new(), OccupiedPackets::RefuseUnlessCopied(SidecarNaming::Stem)).unwrap();
+    assert!(!p("c.jpg.XMP").exists() && !p("c.jpg.xmp").exists(), "ListedSources must remove both hard-linked copies");
+    assert!(p("a.jpg").is_file() && p("a.XMP").is_file() && p("a.xmp").is_file());
+}
+
+/// Deterministic wrapper around [`FakeFs`] that also implements [`MoveFs::list_dir`] and counts
+/// listings, so tests can exercise [`ListedSources`] deterministically across all platforms.
+struct ListedModel {
+    fs: FakeFs,
+    listings: std::cell::Cell<usize>,
+}
+
+impl ListedModel {
+    fn new(ci: bool, files: &[(&str, &str)]) -> Self {
+        Self { fs: FakeFs::new(ci, files), listings: std::cell::Cell::new(0) }
+    }
+}
+
+impl MoveFs for ListedModel {
+    fn exists(&self, p: &Path) -> bool {
+        self.fs.exists(p)
+    }
+    fn is_file(&self, p: &Path) -> bool {
+        self.fs.is_file(p)
+    }
+    fn same_file(&self, a: &Path, b: &Path) -> bool {
+        self.fs.same_file(a, b)
+    }
+    fn rename_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        self.fs.rename_no_replace(a, b)
+    }
+    fn respell(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        self.fs.respell(a, b)
+    }
+    fn copy_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        self.fs.copy_no_replace(a, b)
+    }
+    fn remove_file(&self, p: &Path) -> std::io::Result<()> {
+        self.fs.remove_file(p)
+    }
+    fn stem_sibling(&self, sidecar: &Path) -> Option<String> {
+        self.fs.stem_sibling(sidecar)
+    }
+    fn listed(&self, p: &Path) -> bool {
+        self.fs.listed(p)
+    }
+    fn list_dir(&self, dir: &Path, budget: usize) -> Option<Vec<std::ffi::OsString>> {
+        self.listings.set(self.listings.get() + 1);
+        let prefix = format!("{}/", FakeFs::norm(dir));
+        let names: Vec<_> =
+            self.fs.listing().into_iter().filter_map(|(p, _)| p.strip_prefix(&prefix).filter(|n| !n.contains('/')).map(Into::into)).collect();
+        (names.len() <= budget).then_some(names)
+    }
+    fn packet_version(&self, path: &Path) -> std::io::Result<PacketVersion> {
+        self.fs.packet_version(path)
+    }
+}
+
+/// Issue #7550 follow-up v5: moving `a.jpg` and `a.JPG.xmp` into an empty folder on a
+/// case-sensitive volume and then adding a distinct `a.JPG` outside the app must refuse Undo
+/// before moving any files (both via the catalog path and through `ListedSources` directory
+/// listings) instead of silently reassigning `a.JPG.xmp` to the newcomer.
+#[test]
+fn undo_refuses_when_newcomer_claims_carried_recased_sidecar() {
+    let sep = |p: &str| p.replace('/', std::path::MAIN_SEPARATOR_STR);
+
+    // 1. Catalog path on deterministic case-sensitive FakeFs (single photo, Full and Stem naming).
+    for naming in [SidecarNaming::Full, SidecarNaming::Stem] {
+        let fs = FakeFs::new(false, &[("/src/a.jpg", "orig-photo"), ("/src/a.JPG.xmp", "orig-edits")]);
+        let mut s = Session::new();
+        s.xmp.naming = naming;
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(1, "/src/a.jpg")) }).unwrap();
+        let plan =
+            RenamePlan { id: 1, from: "a.jpg".into(), to: "a.jpg".into(), from_path: Some(sep("/src/a.jpg")), to_path: Some(sep("/dst/a.jpg")) };
+        assert_eq!(s.apply_file_plans(&fs, &[plan], &|_| "Move 1 Photo".into()).unwrap(), 1);
+        assert_eq!(fs.listing(), vec![("/dst/a.JPG.xmp".into(), "orig-edits".into()), ("/dst/a.jpg".into(), "orig-photo".into())]);
+
+        // Add a distinct `a.JPG` in `/dst` outside the app.
+        fs.files.borrow_mut().push(("/dst/a.JPG".into(), b"newcomer".to_vec()));
+        let before_undo = fs.listing();
+        let renames_before = fs.renames.get();
+        let err = s.undo_step_with(&fs).unwrap_err().to_string();
+        assert!(err.contains("another photo"), "{naming:?}: expected ownership conflict error, got: {err}");
+        assert_eq!(fs.renames.get(), renames_before, "{naming:?}: Undo must refuse before moving anything");
+        assert_eq!(fs.listing(), before_undo, "{naming:?}: files must stay untouched");
+        assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().source, Source::File { path: sep("/dst/a.jpg") });
+        assert_eq!((s.undo.len(), s.redo.len()), (1, 0), "{naming:?}: Undo step must remain queued");
+
+        // Removing the newcomer unblocks Undo and returns both photo and sidecar.
+        fs.remove_file(Path::new("/dst/a.JPG")).unwrap();
+        s.undo_step_with(&fs).unwrap();
+        assert_eq!(fs.listing(), vec![("/src/a.JPG.xmp".into(), "orig-edits".into()), ("/src/a.jpg".into(), "orig-photo".into())]);
+        assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().source, Source::File { path: sep("/src/a.jpg") });
+
+        // Adding a newcomer at `/src/a.JPG` similarly refuses Redo before moving anything.
+        fs.files.borrow_mut().push(("/src/a.JPG".into(), b"src-newcomer".to_vec()));
+        let before_redo = fs.listing();
+        let renames_before_redo = fs.renames.get();
+        let err = s.redo_step_with(&fs).unwrap_err().to_string();
+        assert!(err.contains("another photo"), "{naming:?}: expected Redo ownership conflict, got: {err}");
+        assert_eq!(fs.renames.get(), renames_before_redo, "{naming:?}: Redo must refuse before moving anything");
+        assert_eq!(fs.listing(), before_redo);
+        assert_eq!((s.undo.len(), s.redo.len()), (0, 1));
+
+        // Removing `/src/a.JPG` lets Redo succeed cleanly.
+        fs.remove_file(Path::new("/src/a.JPG")).unwrap();
+        s.redo_step_with(&fs).unwrap();
+        assert_eq!(fs.listing(), vec![("/dst/a.JPG.xmp".into(), "orig-edits".into()), ("/dst/a.jpg".into(), "orig-photo".into())]);
+    }
+
+    // 2. Lowercased recased sidecar (`raw.cr3.xmp` beside `raw.CR3`) also refuses Undo when `raw.cr3` arrives.
+    let fs = FakeFs::new(false, &[("/src/raw.CR3", "raw-photo"), ("/src/raw.cr3.xmp", "raw-edits")]);
+    let mut s = Session::new();
+    s.xmp.naming = SidecarNaming::Full;
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(1, "/src/raw.CR3")) }).unwrap();
+    let plan =
+        RenamePlan { id: 1, from: "raw.CR3".into(), to: "raw.CR3".into(), from_path: Some(sep("/src/raw.CR3")), to_path: Some(sep("/dst/raw.CR3")) };
+    s.apply_file_plans(&fs, &[plan], &|_| "Move 1 Photo".into()).unwrap();
+    fs.files.borrow_mut().push(("/dst/raw.cr3".into(), b"newcomer-raw".to_vec()));
+    let renames_before = fs.renames.get();
+    assert!(s.undo_step_with(&fs).is_err());
+    assert_eq!(fs.renames.get(), renames_before);
+
+    // 3. Negative control: when the forward move carried NO `a.JPG.xmp`, adding `a.JPG` + `a.JPG.xmp`
+    //    outside the app later must NOT block Undo (the sidecar belongs to the newcomer).
+    let fs = FakeFs::new(false, &[("/src/a.jpg", "orig-photo")]);
+    let mut s = Session::new();
+    s.xmp.naming = SidecarNaming::Full;
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(1, "/src/a.jpg")) }).unwrap();
+    let plan = RenamePlan { id: 1, from: "a.jpg".into(), to: "a.jpg".into(), from_path: Some(sep("/src/a.jpg")), to_path: Some(sep("/dst/a.jpg")) };
+    s.apply_file_plans(&fs, &[plan], &|_| "Move 1 Photo".into()).unwrap();
+    fs.files.borrow_mut().push(("/dst/a.JPG".into(), b"newcomer".to_vec()));
+    fs.files.borrow_mut().push(("/dst/a.JPG.xmp".into(), b"newcomer-edits".to_vec()));
+    s.undo_step_with(&fs).unwrap();
+    assert_eq!(
+        fs.listing(),
+        vec![
+            ("/dst/a.JPG".into(), "newcomer".into()),
+            ("/dst/a.JPG.xmp".into(), "newcomer-edits".into()),
+            ("/src/a.jpg".into(), "orig-photo".into()),
+        ]
+    );
+
+    // 4. Case-insensitive volume: moving `a.jpg` + `a.JPG.xmp` -> `/dst/` and undoing/redoing
+    //    must not falsely flag `a.JPG` as a distinct newcomer (`same_entry == true`).
+    let fs = FakeFs::new(true, &[("/src/a.jpg", "ci-photo"), ("/src/a.JPG.xmp", "ci-edits")]);
+    let mut s = Session::new();
+    s.xmp.naming = SidecarNaming::Full;
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(1, "/src/a.jpg")) }).unwrap();
+    let plan = RenamePlan { id: 1, from: "a.jpg".into(), to: "a.jpg".into(), from_path: Some(sep("/src/a.jpg")), to_path: Some(sep("/dst/a.jpg")) };
+    s.apply_file_plans(&fs, &[plan], &|_| "Move 1 Photo".into()).unwrap();
+    s.undo_step_with(&fs).unwrap();
+    assert_eq!(fs.listing(), vec![("/src/a.JPG.xmp".into(), "ci-edits".into()), ("/src/a.jpg".into(), "ci-photo".into())]);
+    s.redo_step_with(&fs).unwrap();
+    assert_eq!(fs.listing(), vec![("/dst/a.JPG.xmp".into(), "ci-edits".into()), ("/dst/a.jpg".into(), "ci-photo".into())]);
+}
+
+/// Issue #7550 follow-up v5: exercise the same newcomer ownership conflict through `ListedSources`
+/// directory listings and through the real-disk `photo.moveToFolder` / `edit.undo` / `edit.redo`
+/// catalog path (single and `LIST_FOLDER_AT` batch).
+#[test]
+fn undo_refuses_when_newcomer_claims_carried_recased_sidecar_in_listed_and_catalog_moves() {
+    let sep = |p: &str| p.replace('/', std::path::MAIN_SEPARATOR_STR);
+
+    // 1. Directory listings path (`ListedSources` with >= `LIST_FOLDER_AT` photos) through `Session`:
+    //    when a newcomer `a.JPG` arrives in `dst`, Undo must list `dst` and refuse BEFORE moving
+    //    ANY photo in the batch. Use real empty directories so `unaliased_folders` identifies both
+    //    folders on every OS while keeping the file contents deterministic in `ListedModel`.
+    let listed_root = crate::tests::TestDir::new("7550-undo-listed-model");
+    let (src_dir, dst_dir) = (listed_root.join("src"), listed_root.join("dst"));
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::create_dir_all(&dst_dir).unwrap();
+    let src_p = |name: &str| src_dir.join(name).to_string_lossy().replace('\\', "/");
+    let dst_p = |name: &str| dst_dir.join(name).to_string_lossy().replace('\\', "/");
+    let mut init_files: Vec<(String, String)> = vec![(src_p("a.jpg"), "orig-photo".into()), (src_p("a.JPG.xmp"), "orig-edits".into())];
+    let mut plans = vec![RenamePlan {
+        id: 1,
+        from: "a.jpg".into(),
+        to: "a.jpg".into(),
+        from_path: Some(sep(&src_p("a.jpg"))),
+        to_path: Some(sep(&dst_p("a.jpg"))),
+    }];
+    let mut s = Session::new();
+    s.xmp.naming = SidecarNaming::Full;
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(1, &src_p("a.jpg"))) }).unwrap();
+    for i in 0..super::fs::LIST_FOLDER_AT {
+        let id = (i + 2) as u64;
+        let name = format!("p{i:02}.jpg");
+        let src = src_p(&name);
+        let dst = dst_p(&name);
+        init_files.push((src.clone(), format!("photo-{i}")));
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(id, &src)) }).unwrap();
+        plans.push(RenamePlan { id, from: name.clone(), to: name, from_path: Some(sep(&src)), to_path: Some(sep(&dst)) });
+    }
+    let refs: Vec<(&str, &str)> = init_files.iter().map(|(p, c)| (p.as_str(), c.as_str())).collect();
+    let model = ListedModel::new(false, &refs);
+    assert_eq!(s.apply_file_plans(&model, &plans, &|n| format!("Move {n} Photos")).unwrap(), plans.len());
+    assert!(model.listings.get() >= 1, "forward batch must use ListedSources");
+    model.fs.files.borrow_mut().push((dst_p("a.JPG"), b"newcomer".to_vec()));
+    let before_undo = model.fs.listing();
+    let listings_before = model.listings.get();
+    let renames_before = model.fs.renames.get();
+    let err = s.undo_step_with(&model).unwrap_err().to_string();
+    assert!(err.contains("another photo"), "ListedSources Undo conflict error: {err}");
+    assert!(model.listings.get() > listings_before, "Undo batch must exercise ListedSources directory listing");
+    assert_eq!(model.fs.renames.get(), renames_before, "ListedSources Undo must refuse before moving any photo in the batch");
+    assert_eq!(model.fs.listing(), before_undo);
+    for pl in &plans {
+        assert_eq!(s.catalog.photo(PhotoId(pl.id)).unwrap().source, Source::File { path: pl.to_path.clone().unwrap() });
+    }
+    model.fs.remove_file(Path::new(&dst_p("a.JPG"))).unwrap();
+    s.undo_step_with(&model).unwrap();
+    assert!(model.fs.is_file(Path::new(&src_p("a.jpg"))) && model.fs.is_file(Path::new(&src_p("a.JPG.xmp"))));
+    assert!(!model.fs.exists(Path::new(&dst_p("a.jpg"))) && !model.fs.exists(Path::new(&dst_p("a.JPG.xmp"))));
+
+    // 2. Real-disk `photo.moveToFolder` + `edit.undo` + `edit.redo` (single and ListedSources batch)
+    //    on case-sensitive volumes.
+    let root = crate::tests::TestDir::new("7550-undo-newcomer");
+    let probe = root.join("case-probe.JPG");
+    std::fs::write(&probe, b"p").unwrap();
+    let case_sensitive = !root.join("case-probe.jpg").exists();
+    std::fs::remove_file(&probe).unwrap();
+    if case_sensitive {
+        for batch_extra in [0usize, super::fs::LIST_FOLDER_AT] {
+            let sub = root.join(format!("batch-{batch_extra}"));
+            let (src, dst) = (sub.join("src"), sub.join("dst"));
+            std::fs::create_dir_all(&src).unwrap();
+            std::fs::create_dir_all(&dst).unwrap();
+            std::fs::write(src.join("a.jpg"), b"orig-photo").unwrap();
+            std::fs::write(src.join("a.JPG.xmp"), b"orig-edits").unwrap();
+            let mut s = Session::new();
+            s.xmp.naming = SidecarNaming::Full;
+            s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(1, &src.join("a.jpg").to_string_lossy())) }).unwrap();
+            let mut ids = vec![1u64];
+            for i in 0..batch_extra {
+                let id = (i + 2) as u64;
+                let p = src.join(format!("p{i:02}.jpg"));
+                std::fs::write(&p, format!("p-{i}")).unwrap();
+                s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(id, &p.to_string_lossy())) }).unwrap();
+                ids.push(id);
+            }
+            s.execute("photo.moveToFolder", &serde_json::json!({"ids": ids, "folder": dst})).unwrap();
+            std::fs::write(dst.join("a.JPG"), b"newcomer").unwrap();
+            let before_undo = files_under(&sub);
+            let err = s.execute("edit.undo", &serde_json::json!({})).unwrap_err().to_string();
+            assert!(err.contains("another photo"), "real-disk batch_extra={batch_extra}: {err}");
+            assert_eq!(files_under(&sub), before_undo, "real-disk Undo refusal must leave all files untouched");
+            assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().source, Source::File { path: dst.join("a.jpg").to_string_lossy().into_owned() });
+
+            std::fs::remove_file(dst.join("a.JPG")).unwrap();
+            s.execute("edit.undo", &serde_json::json!({})).unwrap();
+            assert!(src.join("a.jpg").is_file() && src.join("a.JPG.xmp").is_file());
+            assert!(!dst.join("a.jpg").exists() && !dst.join("a.JPG.xmp").exists());
+            s.execute("edit.redo", &serde_json::json!({})).unwrap();
+            assert!(dst.join("a.jpg").is_file() && dst.join("a.JPG.xmp").is_file());
+        }
+    }
+}
+
+/// Issue #7550 follow-up v5: on a case-insensitive volume, a case-only rename (`a.jpg` -> `A.jpg`)
+/// deduplicates aliases of the same directory entry so `a.JPG.xmp` keeps its listed extension
+/// spelling (`A.JPG.xmp`) through Rename, Undo, and Redo (both directly and through
+/// `ListedSources`), while distinct hard links on a case-sensitive volume are both retained.
+#[test]
+fn case_insensitive_case_only_rename_preserves_listed_recased_spelling_and_hard_links() {
+    let sep = |p: &str| p.replace('/', std::path::MAIN_SEPARATOR_STR);
+
+    // 1. Case-insensitive Session rename + Undo + Redo keeps `A.JPG.xmp` spelling.
+    let fs = FakeFs::new(true, &[("/p/a.jpg", "photo"), ("/p/a.JPG.xmp", "recased-edits")]);
+    let mut s = Session::new();
+    s.xmp.naming = SidecarNaming::Full;
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(1, "/p/a.jpg")) }).unwrap();
+    let plan = RenamePlan { id: 1, from: "a.jpg".into(), to: "A.jpg".into(), from_path: Some(sep("/p/a.jpg")), to_path: Some(sep("/p/A.jpg")) };
+    s.apply_rename_with(&fs, &[plan]).unwrap();
+    assert_eq!(fs.listing(), vec![("/p/A.JPG.xmp".into(), "recased-edits".into()), ("/p/A.jpg".into(), "photo".into())]);
+    s.undo_step_with(&fs).unwrap();
+    assert_eq!(fs.listing(), vec![("/p/a.JPG.xmp".into(), "recased-edits".into()), ("/p/a.jpg".into(), "photo".into())]);
+    s.redo_step_with(&fs).unwrap();
+    assert_eq!(fs.listing(), vec![("/p/A.JPG.xmp".into(), "recased-edits".into()), ("/p/A.jpg".into(), "photo".into())]);
+
+    // Also preserve `.Xmp` and lowercased `r.cr3.xmp` across case-only rename + Undo + Redo.
+    let fs = FakeFs::new(true, &[("/p/a.jpg", "A"), ("/p/a.Xmp", "title"), ("/p/r.CR3", "R"), ("/p/r.cr3.xmp", "lower-ext")]);
+    let mut s = Session::new();
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(1, "/p/a.jpg")) }).unwrap();
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(2, "/p/r.CR3")) }).unwrap();
+    let plans = vec![
+        RenamePlan { id: 1, from: "a.jpg".into(), to: "A.jpg".into(), from_path: Some(sep("/p/a.jpg")), to_path: Some(sep("/p/A.jpg")) },
+        RenamePlan { id: 2, from: "r.CR3".into(), to: "R.CR3".into(), from_path: Some(sep("/p/r.CR3")), to_path: Some(sep("/p/R.CR3")) },
+    ];
+    s.apply_rename_with(&fs, &plans).unwrap();
+    assert_eq!(
+        fs.listing(),
+        vec![
+            ("/p/A.Xmp".into(), "title".into()),
+            ("/p/A.jpg".into(), "A".into()),
+            ("/p/R.CR3".into(), "R".into()),
+            ("/p/R.cr3.xmp".into(), "lower-ext".into())
+        ]
+    );
+    s.undo_step_with(&fs).unwrap();
+    assert_eq!(
+        fs.listing(),
+        vec![
+            ("/p/a.Xmp".into(), "title".into()),
+            ("/p/a.jpg".into(), "A".into()),
+            ("/p/r.CR3".into(), "R".into()),
+            ("/p/r.cr3.xmp".into(), "lower-ext".into())
+        ]
+    );
+    s.redo_step_with(&fs).unwrap();
+    assert_eq!(
+        fs.listing(),
+        vec![
+            ("/p/A.Xmp".into(), "title".into()),
+            ("/p/A.jpg".into(), "A".into()),
+            ("/p/R.CR3".into(), "R".into()),
+            ("/p/R.cr3.xmp".into(), "lower-ext".into())
+        ]
+    );
+
+    // 2. Case-insensitive ListedSources batch (>= LIST_FOLDER_AT) preserves `A.JPG.xmp` through Undo/Redo.
+    let mut files = vec![("/p/a.jpg".to_string(), "photo".to_string()), ("/p/a.JPG.xmp".to_string(), "recased-edits".to_string())];
+    let mut plans =
+        vec![RenamePlan { id: 1, from: "a.jpg".into(), to: "A.jpg".into(), from_path: Some(sep("/p/a.jpg")), to_path: Some(sep("/p/A.jpg")) }];
+    let mut s = Session::new();
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(1, "/p/a.jpg")) }).unwrap();
+    for i in 0..super::fs::LIST_FOLDER_AT {
+        let id = (i + 2) as u64;
+        let from = format!("/p/e{i:02}.jpg");
+        let to = format!("/p/E{i:02}.jpg");
+        files.push((from.clone(), format!("p-{i}")));
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(id, &from)) }).unwrap();
+        plans.push(RenamePlan { id, from: format!("e{i:02}.jpg"), to: format!("E{i:02}.jpg"), from_path: Some(sep(&from)), to_path: Some(sep(&to)) });
+    }
+    let refs: Vec<(&str, &str)> = files.iter().map(|(p, c)| (p.as_str(), c.as_str())).collect();
+    let model = ListedModel::new(true, &refs);
+    s.apply_rename_with(&model, &plans).unwrap();
+    assert!(model.listings.get() >= 1);
+    assert!(model.listed(Path::new("/p/A.JPG.xmp")) && !model.listed(Path::new("/p/A.jpg.xmp")), "{:?}", model.fs.listing());
+    s.undo_step_with(&model).unwrap();
+    assert!(model.listed(Path::new("/p/a.JPG.xmp")) && !model.listed(Path::new("/p/a.jpg.xmp")), "{:?}", model.fs.listing());
+    s.redo_step_with(&model).unwrap();
+    assert!(model.listed(Path::new("/p/A.JPG.xmp")) && !model.listed(Path::new("/p/A.jpg.xmp")), "{:?}", model.fs.listing());
+
+    // 3. Distinct hard links (`a.JPG.xmp` and `a.jpg.xmp` sharing one inode on a case-sensitive volume)
+    //    are BOTH retained and moved across Rename, Undo, and Redo (direct and ListedSources).
+    let model = HardLinkModel {
+        fs: FakeFs::new(false, &[("/p/a.jpg", "photo"), ("/p/a.JPG.xmp", "shared"), ("/p/a.jpg.xmp", "shared")]),
+        linked: vec!["/p/a.JPG.xmp".into(), "/p/a.jpg.xmp".into(), "/p/A.JPG.xmp".into(), "/p/A.jpg.xmp".into()],
+    };
+    let mut s = Session::new();
+    s.xmp.naming = SidecarNaming::Full;
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(1, "/p/a.jpg")) }).unwrap();
+    let plan = RenamePlan { id: 1, from: "a.jpg".into(), to: "A.jpg".into(), from_path: Some(sep("/p/a.jpg")), to_path: Some(sep("/p/A.jpg")) };
+    s.apply_rename_with(&model, &[plan]).unwrap();
+    assert_eq!(
+        model.fs.listing(),
+        vec![("/p/A.JPG.xmp".into(), "shared".into()), ("/p/A.jpg".into(), "photo".into()), ("/p/A.jpg.xmp".into(), "shared".into())]
+    );
+    s.undo_step_with(&model).unwrap();
+    assert_eq!(
+        model.fs.listing(),
+        vec![("/p/a.JPG.xmp".into(), "shared".into()), ("/p/a.jpg".into(), "photo".into()), ("/p/a.jpg.xmp".into(), "shared".into())]
+    );
+    s.redo_step_with(&model).unwrap();
+    assert_eq!(
+        model.fs.listing(),
+        vec![("/p/A.JPG.xmp".into(), "shared".into()), ("/p/A.jpg".into(), "photo".into()), ("/p/A.jpg.xmp".into(), "shared".into())]
+    );
+
+    // Also through `ListedSources` (>= `LIST_FOLDER_AT` photos in one folder) with distinct hard links.
+    let mut files = vec![
+        ("/p/a.jpg".to_string(), "photo".to_string()),
+        ("/p/a.JPG.xmp".to_string(), "shared".to_string()),
+        ("/p/a.jpg.xmp".to_string(), "shared".to_string()),
+    ];
+    let mut plans =
+        vec![RenamePlan { id: 1, from: "a.jpg".into(), to: "A.jpg".into(), from_path: Some(sep("/p/a.jpg")), to_path: Some(sep("/p/A.jpg")) }];
+    let mut s = Session::new();
+    s.xmp.naming = SidecarNaming::Full;
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(1, "/p/a.jpg")) }).unwrap();
+    for i in 0..super::fs::LIST_FOLDER_AT {
+        let id = (i + 2) as u64;
+        let from = format!("/p/e{i:02}.jpg");
+        let to = format!("/p/E{i:02}.jpg");
+        files.push((from.clone(), format!("p-{i}")));
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(id, &from)) }).unwrap();
+        plans.push(RenamePlan { id, from: format!("e{i:02}.jpg"), to: format!("E{i:02}.jpg"), from_path: Some(sep(&from)), to_path: Some(sep(&to)) });
+    }
+    let refs: Vec<(&str, &str)> = files.iter().map(|(p, c)| (p.as_str(), c.as_str())).collect();
+    let model = HardLinkModel {
+        fs: FakeFs::new(false, &refs),
+        linked: vec!["/p/a.JPG.xmp".into(), "/p/a.jpg.xmp".into(), "/p/A.JPG.xmp".into(), "/p/A.jpg.xmp".into()],
+    };
+    s.apply_rename_with(&model, &plans).unwrap();
+    assert!(model.is_file(Path::new("/p/A.JPG.xmp")) && model.is_file(Path::new("/p/A.jpg.xmp")));
+    s.undo_step_with(&model).unwrap();
+    assert!(model.is_file(Path::new("/p/a.JPG.xmp")) && model.is_file(Path::new("/p/a.jpg.xmp")));
+    s.redo_step_with(&model).unwrap();
+    assert!(model.is_file(Path::new("/p/A.JPG.xmp")) && model.is_file(Path::new("/p/A.jpg.xmp")));
+}
+
+/// Issue #7550 staying-photo protection: a single move (or batch move) arriving at `/p/a.JPG`
+/// must refuse when a staying photo (`/p/a.jpg` or `/p/a.Jpg`) recognizes an existing exact-name
+/// full sidecar (`/p/a.JPG.xmp`, `.Xmp`, or `.XMP`) through a recased extension, while continuing
+/// to allow the moving photo itself to change case, owners that leave earlier in the batch, and
+/// orphan sidecars. Also verifies clean rollback and failed-rollback stranding for earlier batch
+/// moves when a later move is refused by a staying owner.
+#[test]
+fn single_move_refuses_taking_staying_photos_recased_sidecar() {
+    let sep = |p: &str| p.replace('/', std::path::MAIN_SEPARATOR_STR);
+
+    // 1. Single rename `/p/x.JPG -> /p/a.JPG` while `/p/a.jpg` and `/p/a.JPG.xmp` stay in place:
+    //    refused before moving anything under Refuse(Full), Refuse(Stem), RefuseUnlessCopied(Full),
+    //    and Session::apply_rename_with.
+    for occupied in [
+        OccupiedPackets::Refuse(SidecarNaming::Full),
+        OccupiedPackets::Refuse(SidecarNaming::Stem),
+        OccupiedPackets::RefuseUnlessCopied(SidecarNaming::Full),
+    ] {
+        let fs = FakeFs::new(false, &[("/p/a.jpg", "stay-photo"), ("/p/a.JPG.xmp", "stay-edits"), ("/p/x.JPG", "moving-photo")]);
+        let before = fs.listing();
+        let renames_before = fs.renames.get();
+        let err = move_all_guarded(&fs, &[("/p/x.JPG".into(), "/p/a.JPG".into())], &StemShares::new(), &HashMap::new(), &HashSet::new(), occupied)
+            .unwrap_err();
+        assert!(err.stuck.is_empty() && err.pending_sidecars.is_empty(), "{occupied:?}: {err:?}");
+        assert_eq!(fs.renames.get(), renames_before, "{occupied:?}: must refuse before moving anything");
+        assert_eq!(fs.listing(), before, "{occupied:?}: no files may change");
+    }
+
+    // Through Session::apply_rename_with (real user command path).
+    let fs = FakeFs::new(false, &[("/p/a.jpg", "stay-photo"), ("/p/a.JPG.xmp", "stay-edits"), ("/p/x.JPG", "moving-photo")]);
+    let mut s = Session::new();
+    s.xmp.naming = SidecarNaming::Full;
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(1, "/p/a.jpg")) }).unwrap();
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(2, "/p/x.JPG")) }).unwrap();
+    let before = fs.listing();
+    let plan = RenamePlan { id: 2, from: "x.JPG".into(), to: "a.JPG".into(), from_path: Some(sep("/p/x.JPG")), to_path: Some(sep("/p/a.JPG")) };
+    assert!(s.apply_rename_with(&fs, &[plan]).is_err());
+    assert_eq!(fs.listing(), before);
+    assert_eq!(s.catalog.photo(PhotoId(2)).unwrap().source, Source::File { path: sep("/p/x.JPG") });
+
+    // 2. Title-case `.Xmp`, uppercase `.XMP`, and lowercased photo extension (`raw.cr3.xmp` beside `raw.CR3`).
+    for (stay_photo, stay_sc, from, to) in [
+        ("/p/a.jpg", "/p/a.JPG.Xmp", "/p/x.JPG", "/p/a.JPG"),
+        ("/p/a.jpg", "/p/a.JPG.XMP", "/p/x.JPG", "/p/a.JPG"),
+        ("/p/raw.CR3", "/p/raw.cr3.xmp", "/p/x.cr3", "/p/raw.cr3"),
+    ] {
+        let fs = FakeFs::new(false, &[(stay_photo, "stay"), (stay_sc, "edits"), (from, "moving")]);
+        let before = fs.listing();
+        let err = move_all_guarded(
+            &fs,
+            &[(from.into(), to.into())],
+            &StemShares::new(),
+            &HashMap::new(),
+            &HashSet::new(),
+            OccupiedPackets::Refuse(SidecarNaming::Full),
+        )
+        .unwrap_err();
+        assert!(err.stuck.is_empty(), "{stay_sc}: {err:?}");
+        assert_eq!(fs.listing(), before, "{stay_sc}: no files may change");
+    }
+
+    // 3. Mixed-case staying photo (`/p/a.Jpg` with `/p/a.JPG.xmp`) caught via directory listing.
+    let model = ListedModel::new(false, &[("/p/a.Jpg", "stay-mixed"), ("/p/a.JPG.xmp", "mixed-edits"), ("/p/x.JPG", "moving")]);
+    let before = model.fs.listing();
+    let err = move_all_guarded(
+        &model,
+        &[("/p/x.JPG".into(), "/p/a.JPG".into())],
+        &StemShares::new(),
+        &HashMap::new(),
+        &HashSet::new(),
+        OccupiedPackets::Refuse(SidecarNaming::Full),
+    )
+    .unwrap_err();
+    assert!(err.stuck.is_empty(), "mixed-case staying photo: {err:?}");
+    assert_eq!(model.fs.listing(), before);
+
+    // 4. Nearby allowed cases:
+    //    (a) Moving photo itself changes extension case (`/p/a.jpg -> /p/a.JPG`) while `/p/a.JPG.xmp` stays its own.
+    let fs = FakeFs::new(false, &[("/p/a.jpg", "self-photo"), ("/p/a.JPG.xmp", "self-edits")]);
+    move_all_guarded(
+        &fs,
+        &[("/p/a.jpg".into(), "/p/a.JPG".into())],
+        &StemShares::new(),
+        &HashMap::new(),
+        &HashSet::new(),
+        OccupiedPackets::Refuse(SidecarNaming::Full),
+    )
+    .unwrap();
+    assert_eq!(fs.listing(), vec![("/p/a.JPG".into(), "self-photo".into()), ("/p/a.JPG.xmp".into(), "self-edits".into())]);
+
+    //    (b) Multi-move batch where `/p/a.jpg` departs to `/p/b.jpg` taking `/p/a.JPG.xmp`: `/p/x.JPG -> /p/a.JPG` succeeds.
+    let fs = FakeFs::new(false, &[("/p/a.jpg", "a-photo"), ("/p/a.JPG.xmp", "a-edits"), ("/p/x.JPG", "x-photo")]);
+    move_all_guarded(
+        &fs,
+        &[("/p/x.JPG".into(), "/p/a.JPG".into()), ("/p/a.jpg".into(), "/p/b.jpg".into())],
+        &StemShares::new(),
+        &HashMap::new(),
+        &HashSet::new(),
+        OccupiedPackets::Refuse(SidecarNaming::Full),
+    )
+    .unwrap();
+    assert_eq!(
+        fs.listing(),
+        vec![("/p/a.JPG".into(), "x-photo".into()), ("/p/b.JPG.xmp".into(), "a-edits".into()), ("/p/b.jpg".into(), "a-photo".into())]
+    );
+
+    //    (c) Orphan `/p/a.JPG.xmp` with no staying photo does not falsely block `/p/x.JPG -> /p/a.JPG`.
+    let fs = FakeFs::new(false, &[("/p/a.JPG.xmp", "orphan"), ("/p/x.JPG", "x-photo")]);
+    move_all_guarded(
+        &fs,
+        &[("/p/x.JPG".into(), "/p/a.JPG".into())],
+        &StemShares::new(),
+        &HashMap::new(),
+        &HashSet::new(),
+        OccupiedPackets::Refuse(SidecarNaming::Full),
+    )
+    .unwrap();
+    assert_eq!(fs.listing(), vec![("/p/a.JPG".into(), "x-photo".into()), ("/p/a.JPG.xmp".into(), "orphan".into())]);
+
+    //    (d) Case-insensitive volume: self case-only rename succeeds; distinct photo collision refuses cleanly.
+    let ci_self = FakeFs::new(true, &[("/p/a.jpg", "self-photo"), ("/p/a.JPG.xmp", "self-edits")]);
+    move_all_guarded(
+        &ci_self,
+        &[("/p/a.jpg".into(), "/p/a.JPG".into())],
+        &StemShares::new(),
+        &HashMap::new(),
+        &HashSet::new(),
+        OccupiedPackets::Refuse(SidecarNaming::Full),
+    )
+    .unwrap();
+    assert_eq!(ci_self.listing(), vec![("/p/a.JPG".into(), "self-photo".into()), ("/p/a.JPG.xmp".into(), "self-edits".into())]);
+
+    let ci_other = FakeFs::new(true, &[("/p/a.jpg", "stay-photo"), ("/p/a.JPG.xmp", "stay-edits"), ("/p/x.JPG", "moving-photo")]);
+    let before = ci_other.listing();
+    assert!(
+        move_all_guarded(
+            &ci_other,
+            &[("/p/x.JPG".into(), "/p/a.JPG".into())],
+            &StemShares::new(),
+            &HashMap::new(),
+            &HashSet::new(),
+            OccupiedPackets::Refuse(SidecarNaming::Full),
+        )
+        .is_err()
+    );
+    assert_eq!(ci_other.listing(), before);
+
+    // 5. Batch rollback when an earlier move succeeds and a later move is refused by a staying photo:
+    //    (a) Clean rollback restores the earlier move and its sidecar and leaves the staying photo untouched.
+    let fs = FakeFs::new(
+        false,
+        &[("/p/b.jpg", "b-photo"), ("/p/b.xmp", "b-edits"), ("/p/a.jpg", "stay-photo"), ("/p/a.JPG.xmp", "stay-edits"), ("/p/x.JPG", "moving-photo")],
+    );
+    let before = fs.listing();
+    let err = move_all_guarded(
+        &fs,
+        &[("/p/b.jpg".into(), "/p/c.jpg".into()), ("/p/x.JPG".into(), "/p/a.JPG".into())],
+        &StemShares::new(),
+        &HashMap::new(),
+        &HashSet::new(),
+        OccupiedPackets::Refuse(SidecarNaming::Full),
+    )
+    .unwrap_err();
+    assert!(err.stuck.is_empty() && err.pending_sidecars.is_empty(), "clean rollback: {err:?}");
+    assert_eq!(fs.listing(), before);
+
+    //    (b) Failed rollback of the earlier move strands only the earlier photo+sidecar while the
+    //        refused move never touches disk or the staying photo's sidecar.
+    let fs = FakeFs::new(
+        false,
+        &[("/p/b.jpg", "b-photo"), ("/p/b.xmp", "b-edits"), ("/p/a.jpg", "stay-photo"), ("/p/a.JPG.xmp", "stay-edits"), ("/p/x.JPG", "moving-photo")],
+    );
+    fs.fail.borrow_mut().push("/p/c.jpg".into());
+    let mut s = Session::new();
+    s.xmp.naming = SidecarNaming::Full;
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(1, "/p/b.jpg")) }).unwrap();
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(2, "/p/a.jpg")) }).unwrap();
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(3, "/p/x.JPG")) }).unwrap();
+    let plans = vec![
+        RenamePlan { id: 1, from: "b.jpg".into(), to: "c.jpg".into(), from_path: Some(sep("/p/b.jpg")), to_path: Some(sep("/p/c.jpg")) },
+        RenamePlan { id: 3, from: "x.JPG".into(), to: "a.JPG".into(), from_path: Some(sep("/p/x.JPG")), to_path: Some(sep("/p/a.JPG")) },
+    ];
+    assert!(s.apply_rename_with(&fs, &plans).is_err());
+    assert_eq!(
+        fs.listing(),
+        vec![
+            ("/p/a.JPG.xmp".into(), "stay-edits".into()),
+            ("/p/a.jpg".into(), "stay-photo".into()),
+            ("/p/c.jpg".into(), "b-photo".into()),
+            ("/p/c.xmp".into(), "b-edits".into()),
+            ("/p/x.JPG".into(), "moving-photo".into()),
+        ]
+    );
+    assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().source, Source::File { path: sep("/p/c.jpg") });
+    assert_eq!(s.catalog.photo(PhotoId(2)).unwrap().source, Source::File { path: sep("/p/a.jpg") });
+    assert_eq!(s.catalog.photo(PhotoId(3)).unwrap().source, Source::File { path: sep("/p/x.JPG") });
 }

@@ -405,3 +405,34 @@ fn uppercase_sidecars_moving_under_their_alias_keep_the_folder_reads_bounded() {
     assert!(listing.iter().all(|(p, _)| p.starts_with("/m/img_")), "every photo and sidecar took the new spelling: {listing:?}");
     assert!(fs.reads.get() < moves.len() / 4, "{} folder reads for {} photos", fs.reads.get(), moves.len());
 }
+
+/// Issue #7550: in a listed folder (>= `LIST_FOLDER_AT` photos), `.Xmp` and recased full-name
+/// sidecars move with their photos and return on undo while photos without sidecars still skip
+/// per-file disk probes.
+#[test]
+fn listed_folder_carries_titlecase_and_recased_extension_sidecars() {
+    let (from, to) = scratch("7550-listed");
+    let all = moves(&from, &to, 12);
+    for (src, _) in &all {
+        std::fs::write(src, b"x").unwrap();
+    }
+    for sc in ["p00.Xmp", "p01.JPG.xmp", "p02.JPG.Xmp"] {
+        std::fs::write(from.join(sc), b"<x/>").unwrap();
+    }
+    let before = names_lower(&from);
+    let fs = Counting::new(true);
+    move_all(&fs, &all).unwrap();
+    assert!(names_lower(&from).is_empty(), "left behind: {:?}", names_lower(&from));
+    assert_eq!(names_lower(&to), before);
+    for sc in ["p00.Xmp", "p01.JPG.xmp", "p02.JPG.Xmp"] {
+        assert!(RealFs.listed(&to.join(sc)), "expected exact spelling {sc} in {to:?}");
+    }
+    assert_eq!(fs.listings.get(), 1);
+    let back: Vec<(String, String)> = all.iter().map(|(a, b)| (b.clone(), a.clone())).collect();
+    move_all(&fs, &back).unwrap();
+    assert!(names_lower(&to).is_empty());
+    for sc in ["p00.Xmp", "p01.JPG.xmp", "p02.JPG.Xmp"] {
+        assert!(RealFs.listed(&from.join(sc)), "undo restores exact spelling {sc}");
+    }
+    let _ = std::fs::remove_dir_all(from.parent().unwrap());
+}

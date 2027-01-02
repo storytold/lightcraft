@@ -356,6 +356,10 @@ pub struct UndoEntry {
     /// How the step's file moves treated each stem sidecar ([`rename::StemShares`]), reused by
     /// its undo and redo (issue #4713).
     pub(crate) stem_shares: rename::StemShares,
+    /// Recased full-name sidecars actually transferred by the step's file moves
+    /// ([`rename::SidecarTransfers`]), so undo and redo refuse rather than reassigning a carried
+    /// packet to a newcomer photo (issue #7550).
+    pub(crate) sidecar_transfers: rename::SidecarTransfers,
     /// Session-only selection displaced by removing photos from the displayed album.
     album_selection: Option<Box<(lightcraft_catalog::AlbumId, Selection)>>,
     /// Files to put back from the Trash (undo), or to move there again (redo), once `op` is
@@ -2006,6 +2010,7 @@ impl Session {
             retry_sidecars: Vec::new(),
             trash: None,
             stem_shares: rename::StemShares::new(),
+            sidecar_transfers: rename::SidecarTransfers::new(),
             album_selection,
             sort: None,
             preserve_faces,
@@ -2452,7 +2457,12 @@ impl Session {
         let Some(entries) = self.undo.get(self.undo.len() - n..) else { return };
         // Trash steps, folder moves, partially applied file steps and lossless conversions stay on their own.
         if entries.iter().any(|e| {
-            e.folder.is_some() || !e.retry_inverse.is_empty() || !e.retry_sidecars.is_empty() || e.trash.is_some() || e.preserve_faces.is_some()
+            e.folder.is_some()
+                || !e.retry_inverse.is_empty()
+                || !e.retry_sidecars.is_empty()
+                || !e.sidecar_transfers.is_empty()
+                || e.trash.is_some()
+                || e.preserve_faces.is_some()
         }) {
             return;
         }
@@ -2505,6 +2515,7 @@ impl Session {
             retry_sidecars: Vec::new(),
             trash: None,
             stem_shares,
+            sidecar_transfers: rename::SidecarTransfers::new(),
             album_selection: None,
             sort: None,
             preserve_faces: None,
@@ -2811,6 +2822,7 @@ impl Session {
             retry_sidecars: Vec::new(),
             trash,
             stem_shares: std::mem::take(&mut e.stem_shares),
+            sidecar_transfers: std::mem::take(&mut e.sidecar_transfers),
             album_selection,
             sort,
             preserve_faces: e.preserve_faces.clone(),
@@ -2845,6 +2857,7 @@ impl Session {
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
             stem_shares: e.stem_shares.clone(),
+            sidecar_transfers: e.sidecar_transfers.clone(),
             album_selection: None,
             // The catalog reversal leaves the Trash files where they are.
             trash: None,
@@ -2958,6 +2971,7 @@ impl Session {
             retry_sidecars: Vec::new(),
             trash,
             stem_shares: std::mem::take(&mut e.stem_shares),
+            sidecar_transfers: std::mem::take(&mut e.sidecar_transfers),
             album_selection,
             sort,
             preserve_faces: e.preserve_faces.clone(),
@@ -3092,6 +3106,10 @@ impl Session {
             }
         };
         let moves = self.file_moves(op);
+        if let Some(message) = rename::preflight_transferred_owners(fs, &moves, &entry.sidecar_transfers) {
+            undo_folder();
+            return Err(EngineError::Other(format!("can't move the files back: {message}")));
+        }
         // The step's own decisions first; a move it has none for (an older step, or one merged
         // from several renames of a photo) is decided by the library as it is now.
         let (mut shares, displaces, arrives_owning) = self.stem_shares(fs, &moves);
@@ -3147,6 +3165,12 @@ impl Session {
                 if !completed.is_empty() {
                     rename::repair_inverse_names(&mut inv);
                 }
+                let transfers = rename::completed_sidecar_transfers(&completed);
+                if entry.retry_inverse.is_empty() {
+                    entry.sidecar_transfers = transfers;
+                } else {
+                    entry.sidecar_transfers.extend(transfers);
+                }
                 match folder {
                     Some(f) if f.on_disk => cmd::browse::follow_folder(self, &f.from, &f.to),
                     Some(f) => relocate::follow_located(self, &f.from, &f.to),
@@ -3164,6 +3188,7 @@ impl Session {
                 }
             }
             Err(e) => {
+                let transfers = rename::completed_sidecar_transfers(&completed);
                 if let EngineError::Catalog(CatalogError::PartlyApplied { remaining, .. }) = &e {
                     // the step changed the catalog in part: the journal has to say so
                     self.remember_committed_develop(remaining, true);
@@ -3174,16 +3199,32 @@ impl Session {
                 // (what is left of a rollback that failed part-way must follow the files as far as they went back,
                 // not move them again)
                 let e = match e {
-                    EngineError::Catalog(CatalogError::PartlyApplied { cause, remaining }) => EngineError::Catalog(CatalogError::PartlyApplied {
-                        cause,
-                        remaining: Box::new(rename::rest_after_move_back(*remaining, &moved_back, corrections)),
-                    }),
+                    EngineError::Catalog(CatalogError::PartlyApplied { cause, remaining }) => {
+                        let remaining_transfers = rename::remaining_transfers_after_rejection(transfers, &moved_back);
+                        if entry.retry_inverse.is_empty() {
+                            entry.sidecar_transfers = remaining_transfers;
+                        } else {
+                            entry.sidecar_transfers.extend(remaining_transfers);
+                        }
+                        EngineError::Catalog(CatalogError::PartlyApplied {
+                            cause,
+                            remaining: Box::new(rename::rest_after_move_back(*remaining, &moved_back, corrections)),
+                        })
+                    }
                     // A rejected history op cannot be retried to undo its
                     // own corrections. Give those changes to the opposite stack.
-                    EngineError::Catalog(cause) if !corrections.is_empty() => EngineError::Catalog(CatalogError::PartlyApplied {
-                        cause: Box::new(cause),
-                        remaining: Box::new(Op::Batch { ops: corrections }),
-                    }),
+                    EngineError::Catalog(cause) if !corrections.is_empty() => {
+                        let remaining_transfers = rename::remaining_transfers_after_rejection(transfers, &moved_back);
+                        if entry.retry_inverse.is_empty() {
+                            entry.sidecar_transfers = remaining_transfers;
+                        } else {
+                            entry.sidecar_transfers.extend(remaining_transfers);
+                        }
+                        EngineError::Catalog(CatalogError::PartlyApplied {
+                            cause: Box::new(cause),
+                            remaining: Box::new(Op::Batch { ops: corrections }),
+                        })
+                    }
                     e => {
                         corrections.append(&mut entry.retry_inverse);
                         entry.retry_inverse = corrections;

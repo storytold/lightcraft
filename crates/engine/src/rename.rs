@@ -73,6 +73,8 @@ pub struct RenamePlan {
     pub to_path: Option<String>,
 }
 
+pub(crate) use moves::{SidecarTransfers, completed_sidecar_transfers, preflight_transferred_owners, remaining_transfers_after_rejection};
+
 #[cfg(test)]
 #[path = "rename/tests_listed_sources.rs"]
 mod tests_listed_sources;
