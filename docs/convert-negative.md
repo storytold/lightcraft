@@ -127,10 +127,22 @@ interface thread reads none. The commit stores the measurement when the photo's 
 inputs. Settings that state their own `measured` (a sidecar, or a preset with the Negative Measurement group) keep
 it. An Auto white balance in the same import is worked out afterwards, on the measured positive.
 
+In a Lightroom catalog import, the worker also prepares measurements for conversions supplied by catalog XMP.
+A catalog packet can reuse a matching file measurement or take one prepared for its own conversion. The catalog
+crop is applied after measuring, and a packet that states a measurement keeps it. When only a virtual copy
+converts a negative, the original keeps the Auto white balance already computed for it.
+
+An untouched virtual copy takes its photo's import look under the photo's own orientation and flips. If they
+differ from the look's, the worker measures the copy's crop at that orientation and works out its Auto white
+balance on the resulting positive in the copy's rendering process. A measurement a preset states stays. The
+file of a photo already in the library is not read. If Update Existing or a new virtual copy of it takes the look
+to another part, the look's measurement stays, and Measure Again measures the new part.
+
 A frame with no tonal range to measure, a scan that can't be read, and a photo whose settings changed while the
 import ran (a default preset was edited) import converted without a measurement, from the film preset's levels. The
 import result lists them as `notMeasured: [{id, reason}]`, and the app shows a toast: the reason for one photo, a
-count for several.
+count for several. An untouched virtual copy reports its import look's measurement failure even when a later
+row updates the master's settings in another batch.
 
 A linear scan has to carry its encoding. A TIFF or PNG with an embedded matrix and curve ICC profile whose curve is a
 gamma of 1.0 reaches the conversion with its channels as scanned (16-bit values go through the profile's

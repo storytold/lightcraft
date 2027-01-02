@@ -43,7 +43,7 @@ fn display_renders_match_readback_renders() {
         lightcraft_testkit::skip!(Gpu, "software adapter");
         return;
     }
-    lightcraft_gpu::adopt_window_device(device.clone(), queue.clone(), info).expect("adopted");
+    lightcraft_gpu::adopt_window_device(device.clone(), queue.clone(), info, Default::default()).expect("adopted");
     assert!(lightcraft_gpu::on_window_device());
     let raw = SourceInfo { raw: true, ..Default::default() };
     let mut s = DevelopSettings::default();

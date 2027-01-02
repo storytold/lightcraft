@@ -1,13 +1,53 @@
-use super::fs::{MoveFs, RealFs, folded_path};
+use super::fs::{ListedSources, MoveFs, RealFs, folded_path};
 use super::moves::{
-    BatchMoveError, OccupiedPackets, StemShare, StemShares, has_stem_packet, move_all_guarded, other_file_of_stem, rest_after_move_back,
-    reverse_completed, set_file_ops_to, share_key,
+    BatchMoveError, OccupiedPackets, SidecarDestinations, StemShare, StemShares, completed_destinations, has_stem_packet, move_all_guarded,
+    other_file_of_stem, rest_after_move_back, reverse_completed, set_file_ops_to, share_key,
 };
-use super::sidecar::{PacketVersion, retry_sidecars, retry_sidecars_for_paths};
+use super::sidecar::{PacketRead, PacketVersion, SidecarMove, retry_sidecars, retry_sidecars_for_paths};
 use super::tokens::{expand, split_ext};
 use super::{
     CatalogError, CompletedMove, EngineError, HashMap, HashSet, Op, Path, PathBuf, Photo, PhotoId, RenamePlan, Result, Session, SidecarNaming, Source,
 };
+
+pub(crate) struct MovingSidecarRead<'a> {
+    photo: std::sync::Arc<Photo>,
+    known: KnownBy,
+    ending: crate::sidecar::SidecarEnding,
+    source: PathBuf,
+    destination: &'a str,
+}
+
+/// Which of a photo's sidecars one is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KnownBy {
+    /// The one that the photo's record names as last read.
+    Read,
+    /// The other one that the record names, as read before that.
+    Before,
+    /// One that a search saw ([`crate::sidecar::FoundSidecar`]). The catalog can record a read or save of the
+    /// photo's other sidecar while this observation is pending.
+    Found,
+    /// The other one that the record names, as saved.
+    Saved,
+}
+
+/// The read record ([`Photo::sidecar_read_profile`]) that an op gives each photo it gives one.
+pub(crate) type SidecarRecords = HashMap<PhotoId, Option<String>>;
+
+pub(crate) fn sidecar_records(op: &Op) -> SidecarRecords {
+    let mut records = HashMap::new();
+    let mut pending = vec![op];
+    while let Some(op) = pending.pop() {
+        match op {
+            Op::Batch { ops } => pending.extend(ops.iter().rev()),
+            Op::SetSidecarReadProfile { id, profile } => {
+                records.insert(*id, profile.clone());
+            }
+            _ => {}
+        }
+    }
+    records
+}
 
 /// The photos among `ids` a rename handles, in order: photos sharing one file (virtual copies)
 /// rename once. No file-system calls.
@@ -134,20 +174,62 @@ impl Session {
         for repair in self.pending_sidecar_repairs.iter().chain(self.undo.iter().chain(&self.redo).flat_map(|e| &e.retry_sidecars)) {
             repair.validate_repair(fs).map_err(EngineError::Other)?;
         }
-        retry_sidecars(fs, &mut self.pending_sidecar_repairs).map_err(EngineError::Other)?;
-        for entry in self.undo.iter_mut().chain(self.redo.iter_mut()) {
-            retry_sidecars(fs, &mut entry.retry_sidecars).map_err(EngineError::Other)?;
+        self.retry_queued_sidecars(|pending, landed| retry_sidecars(fs, pending, landed))
+    }
+
+    /// Run `retry` on each queue of repairs until one fails, and record the packets it brought back to their photos.
+    fn retry_queued_sidecars(
+        &mut self,
+        mut retry: impl FnMut(&mut Vec<SidecarMove>, &mut Vec<SidecarMove>) -> std::result::Result<(), String>,
+    ) -> Result<()> {
+        let mut landed = Vec::new();
+        let history = self.undo.iter_mut().chain(self.redo.iter_mut()).map(|entry| &mut entry.retry_sidecars);
+        let result = std::iter::once(&mut self.pending_sidecar_repairs).chain(history).try_for_each(|pending| retry(pending, &mut landed));
+        self.restore_packet_reads(&landed);
+        result.map_err(EngineError::Other)
+    }
+
+    /// Restore provenance for the packets in the completed repairs `landed` when the photo still matches the library
+    /// and path in [`PacketRead`]. A search observation follows the repaired packet in the session. A catalog entry is
+    /// restored if the record has room for it ([`crate::sidecar::sidecar_returned`]).
+    pub(crate) fn restore_packet_reads(&mut self, landed: &[SidecarMove]) {
+        for (repair, read) in landed.iter().flat_map(|repair| repair.reads.iter().map(move |read| (repair, read))) {
+            let photo = self.catalog.photo(read.photo).filter(|_| read.library == self.library_generation());
+            if read.known == KnownBy::Found {
+                let at_path = photo.is_some_and(|p| p.library_file() == Some(read.path.as_str()));
+                if let Some(now) = crate::sidecar::SidecarEnding::of(&repair.to, &read.path).filter(|_| at_path) {
+                    self.found_sidecar_moved(read.photo, &read.ending, &now);
+                }
+                continue;
+            }
+            let Some(op) = photo.and_then(|p| crate::sidecar::sidecar_returned(p, &read.path, &repair.to, read.known == KnownBy::Saved)) else {
+                continue;
+            };
+            if let Err(e) = self.apply_system(op) {
+                log::warn!("{}: the sidecar counts as unread: {e}", repair.to.display());
+            }
         }
-        Ok(())
+    }
+
+    /// Keep each packet's catalog provenance or session observation with its queued repair when a stuck move leaves
+    /// that packet behind ([`Self::follow_stuck`]).
+    pub(crate) fn keep_packet_reads(&self, reads: &[MovingSidecarRead<'_>], e: &mut BatchMoveError) {
+        for read in reads.iter().filter(|read| e.stuck.iter().any(|(_, to)| to == read.destination)) {
+            for repair in e.pending_sidecars.iter_mut().filter(|repair| repair.from == read.source) {
+                repair.reads.push(PacketRead {
+                    library: self.library_generation(),
+                    photo: read.photo.id,
+                    path: read.destination.to_owned(),
+                    known: read.known,
+                    ending: read.ending.clone(),
+                });
+            }
+        }
     }
 
     pub(crate) fn repair_sidecars_for_paths(&mut self, paths: &[PathBuf], fs: &dyn MoveFs) -> Result<()> {
         self.validate_sidecar_packets_for_paths(paths, fs)?;
-        retry_sidecars_for_paths(fs, &mut self.pending_sidecar_repairs, paths).map_err(EngineError::Other)?;
-        for entry in self.undo.iter_mut().chain(self.redo.iter_mut()) {
-            retry_sidecars_for_paths(fs, &mut entry.retry_sidecars, paths).map_err(EngineError::Other)?;
-        }
-        Ok(())
+        self.retry_queued_sidecars(|pending, landed| retry_sidecars_for_paths(fs, pending, paths, landed))
     }
 
     /// A healthy shared packet may be saved while another photo's repair is unavailable.
@@ -227,7 +309,6 @@ impl Session {
             }
         }
         let n = ops.len();
-        let op = Op::Batch { ops };
         let moves: Vec<(String, String)> = plans
             .iter()
             .filter_map(|pl| match (&pl.from_path, &pl.to_path) {
@@ -236,20 +317,25 @@ impl Session {
             })
             .collect();
         let (shares, displaces, arrives_owning) = self.stem_shares(fs, &moves);
+        let reads = self.sidecar_reads_for_moves(fs, &moves);
         let steps = self.commits();
         let completed = match move_all_guarded(fs, &moves, &shares, &displaces, &arrives_owning, OccupiedPackets::Refuse(self.xmp.naming)) {
             Ok(completed) => completed,
-            Err(e) => {
-                let message = self.follow_stuck(&op, e, true).0;
+            Err(mut e) => {
+                self.keep_packet_reads(&reads, &mut e);
+                let message = self.follow_stuck(&Op::Batch { ops }, e, true, reads).0;
                 self.keep_stem_shares(steps, shares);
                 return Err(EngineError::Other(message));
             }
         };
+        ops.extend(self.moved_sidecar_records(reads, &completed_destinations(&completed), None));
+        let op = Op::Batch { ops };
+        let records = sidecar_records(&op);
         if n > 0
             && let Err(err) = self.commit(&label(n), op)
         {
             let partial = matches!(err, EngineError::Catalog(CatalogError::PartlyApplied { .. }));
-            let (moved_back, corrections) = self.move_back_after_rejection(fs, completed, targets, !partial);
+            let (moved_back, corrections) = self.move_back_after_rejection(fs, completed, targets, &records, !partial);
             // (a step left by a partly applied batch finishes its rollback on undo: the moves it makes follow these
             // decisions; a step that was not committed is not there to take them)
             if partial && let Some(rest) = self.undo.last().map(|step| step.op.clone()) {
@@ -277,6 +363,75 @@ impl Session {
         Ok(n)
     }
 
+    /// Resolve the source spelling before moving, when case aliases can still be checked.
+    pub(crate) fn sidecar_reads_for_moves<'a>(&self, fs: &dyn MoveFs, moves: &'a [(String, String)]) -> Vec<MovingSidecarRead<'a>> {
+        if moves.is_empty() {
+            return Vec::new();
+        }
+        let to: HashMap<&str, &str> = moves.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        // (a folder that many of them leave is listed once, not for each)
+        let listed = std::cell::LazyCell::new(|| ListedSources::new(fs, moves));
+        let found = self.found_sidecars.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut reads = Vec::new();
+        for photo in self.catalog.photos() {
+            let Source::File { path: from } = &photo.source else { continue };
+            let Some(&destination) = to.get(from.as_str()) else { continue };
+            let read = crate::sidecar::sidecar_read(photo).and_then(|(_, ending)| ending);
+            let mut packets: Vec<_> = read.into_iter().map(|ending| (KnownBy::Read, ending)).collect();
+            packets.extend(crate::sidecar::sidecar_read_before(photo).map(|ending| (KnownBy::Before, ending)));
+            packets.extend(crate::sidecar::sidecar_saved(photo).map(|ending| (KnownBy::Saved, ending)));
+            // A search can still know the other packet after a read or save records this one.
+            let observed = found.get(&photo.id).into_iter().flatten().flat_map(|found| &found.endings);
+            packets.extend(observed.map(|ending| (KnownBy::Found, ending.clone())));
+            for (known, ending) in packets {
+                let Some(beside) = ending.beside(from) else { continue };
+                let source = super::moves::sidecar_move_source(&*listed, from, beside);
+                reads.push(MovingSidecarRead { photo: photo.clone(), known, ending, source, destination });
+            }
+        }
+        reads
+    }
+
+    /// Follow the packet the move actually delivered, including copies and renamed packets.
+    /// What a search saw of it goes along, as it was seen then.
+    pub(crate) fn moved_sidecar_records(&self, reads: Vec<MovingSidecarRead<'_>>, sidecars: &SidecarDestinations, history: Option<&Op>) -> Vec<Op> {
+        if reads.is_empty() {
+            return Vec::new();
+        }
+        let planned = history.map(sidecar_records).unwrap_or_default();
+        // (each photo with where the sidecar it had last read, the one before that, and the other one it had saved, are now)
+        let mut moved: Vec<(std::sync::Arc<Photo>, [Option<crate::sidecar::SidecarEnding>; 3])> = Vec::new();
+        for read in reads {
+            let there = match sidecars.get(&read.source) {
+                Some(there) if there.parent() == Path::new(read.destination).parent() => Some(there),
+                None if read.ending.beside(read.destination).as_ref() == Some(&read.source) => Some(&read.source),
+                _ => None,
+            };
+            let ending = there.and_then(|there| crate::sidecar::SidecarEnding::of(there, read.destination));
+            if read.known == KnownBy::Found {
+                if let Some(ending) = &ending {
+                    self.found_sidecar_moved(read.photo.id, &read.ending, ending);
+                }
+                continue;
+            }
+            // (a photo's sidecars follow one another)
+            let same = moved.pop_if(|(photo, _)| photo.id == read.photo.id);
+            let (photo, [was_read, before, was_saved]) = same.unwrap_or((read.photo, [None, None, None]));
+            let endings = match read.known {
+                KnownBy::Read | KnownBy::Found => [ending, before, was_saved],
+                KnownBy::Before => [was_read, ending, was_saved],
+                KnownBy::Saved => [was_read, before, ending],
+            };
+            moved.push((photo, endings));
+        }
+        moved
+            .iter()
+            .filter_map(|(photo, [read, before, saved])| {
+                crate::sidecar::sidecar_moved(photo, planned.get(&photo.id), read.as_ref(), before.as_ref(), saved.as_ref())
+            })
+            .collect()
+    }
+
     /// Keep `shares` with the undo step committed since `steps` commits, if one was, so its undo
     /// and redo move each stem sidecar as these moves did: the library at the destination can
     /// rank the stem differently (another file there ranks first), and must not decide it again.
@@ -295,17 +450,20 @@ impl Session {
     /// never attempted. Compare both outcomes with the actual catalog paths.
     /// A new command with no partial step needs its own undo entry. Otherwise
     /// the existing recovery step takes the inverses of the logged corrections.
+    /// `records` are the rejected op's read records: a file that stays at its
+    /// destination has its sidecar there too.
     pub(crate) fn move_back_after_rejection(
         &mut self,
         fs: &dyn MoveFs,
         completed: Vec<CompletedMove<'_>>,
         targets: Vec<(PhotoId, impl AsRef<str>, impl AsRef<str>)>,
+        records: &SidecarRecords,
         undoable: bool,
     ) -> (std::result::Result<(), BatchMoveError>, Vec<Op>) {
         let origins: HashMap<_, _> = completed.iter().map(|m| (m.to, m.from)).collect();
         let mut result = reverse_completed(fs, completed);
         let returned = result.as_ref().err().map(|e| e.stuck.iter().map(|(to, _)| to.as_str()).collect::<HashSet<_>>());
-        let mut fixes = Vec::new();
+        let (mut fixes, mut read) = (Vec::new(), Vec::new());
         for (id, to, planned_name) in targets {
             let to = to.as_ref();
             let Some(&from) = origins.get(to) else { continue };
@@ -313,6 +471,9 @@ impl Session {
             let Source::File { path } = &photo.source else { continue };
             let back = returned.as_ref().is_none_or(|paths| paths.contains(to));
             let actual = if back { from } else { to };
+            if !back && let Some(profile) = records.get(&id).filter(|profile| **profile != photo.sidecar_read_profile) {
+                read.push(Op::SetSidecarReadProfile { id, profile: profile.clone() });
+            }
             if path == actual {
                 continue;
             }
@@ -330,16 +491,19 @@ impl Session {
             let source = Source::File { path: actual.to_owned() };
             fixes.push(if back { Op::Relink { id, file_name, source, format: None, kind: None } } else { Op::SetFile { id, file_name, source } });
         }
-        if fixes.is_empty() {
+        if fixes.is_empty() && read.is_empty() {
             return (result, Vec::new());
         }
-        let label = format!("Rename {} Photo{} (partly)", fixes.len(), if fixes.len() == 1 { "" } else { "s" });
+        let n = fixes.len().max(1);
+        let label = format!("Rename {n} Photo{} (partly)", if n == 1 { "" } else { "s" });
+        fixes.append(&mut read);
         let corrections = match self.record_file_correction(Op::Batch { ops: fixes }, undoable.then_some(&label)) {
             Ok(mut ops) => {
                 // A returned file already has its catalog-only restoration
                 // in the remaining rollback. Never point it back at a path
-                // it has left. Only stranded files need extra physical moves.
-                ops.retain(|op| matches!(op, Op::SetFile { .. }));
+                // it has left. Only stranded files need extra physical moves,
+                // and the read records of their sidecars go back with them.
+                ops.retain(|op| matches!(op, Op::SetFile { .. } | Op::SetSidecarReadProfile { .. }));
                 ops
             }
             Err(err) => {
@@ -348,7 +512,13 @@ impl Session {
                     Err(failure) => failure.message.push_str(&format!("; {reason}")),
                     Ok(()) => {
                         let stuck = origins.into_iter().map(|(to, from)| (to.to_owned(), from.to_owned())).collect();
-                        result = Err(BatchMoveError { message: reason, stuck, pending_sidecars: Vec::new(), files_back: true });
+                        result = Err(BatchMoveError {
+                            message: reason,
+                            stuck,
+                            pending_sidecars: Vec::new(),
+                            files_back: true,
+                            sidecar_destinations: Vec::new(),
+                        });
                     }
                 }
                 Vec::new()
@@ -387,7 +557,7 @@ impl Session {
     /// their new paths (an undoable "partly" rename when `undoable`, otherwise a plain logged
     /// change), so the library matches the disk. Returns the message and, for a history retry,
     /// the correction's inverse file ops (so a retry doesn't lose the original paths).
-    pub(crate) fn follow_stuck(&mut self, op: &Op, e: BatchMoveError, undoable: bool) -> (String, Vec<Op>) {
+    pub(crate) fn follow_stuck(&mut self, op: &Op, e: BatchMoveError, undoable: bool, mut reads: Vec<MovingSidecarRead<'_>>) -> (String, Vec<Op>) {
         let mut msg = e.message;
         let pending_sidecars = e.pending_sidecars;
         if e.stuck.is_empty() && (!undoable || pending_sidecars.is_empty()) {
@@ -396,6 +566,9 @@ impl Session {
         let to: HashSet<&str> = e.stuck.iter().map(|m| m.1.as_str()).collect();
         let mut keep = Vec::new();
         set_file_ops_to(op, &to, &mut keep);
+        reads.retain(|read| to.contains(read.destination));
+        let sidecars = e.sidecar_destinations.into_iter().collect();
+        keep.extend(self.moved_sidecar_records(reads, &sidecars, None));
         for op in &mut keep {
             super::moves::repair_inverse_names(op);
         }

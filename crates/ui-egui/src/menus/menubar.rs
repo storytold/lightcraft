@@ -508,7 +508,7 @@ fn host_supports(app: &LightcraftApp, id: &str) -> bool {
         "album.removePhotos" => in_normal_album(app) && !selection_deleted(app),
         // only where the trash is on screen
         "library.emptyRecentlyDeleted" => app.session.source == lightcraft_engine::LibrarySource::RecentlyDeleted,
-        // (not where there is no Trash to move files to: Windows and the browser)
+        // (not where there is no Trash to move files to: the browser)
         "dialog.trashFiles" => trash_files::available() && !trash_files::in_local_folder(app),
         _ => true,
     }
