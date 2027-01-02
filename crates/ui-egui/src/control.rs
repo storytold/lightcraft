@@ -888,6 +888,9 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                         return err(e);
                     }
                     u.toast = app.ui.toast.clone();
+                    u.sam_notice = app.ui.sam_notice.clone();
+                    // (the download the open SAM 3 dialog shows: confirming it agrees to that one. A closed one's is over)
+                    u.sam_offered = app.ui.sam_offered.filter(|_| matches!(app.ui.dialog, Some(crate::state::Dialog::SamModel { .. })));
                     u.toast_over_dialogs = app.ui.toast_over_dialogs.clone();
                     // a failing save and the toast that tells of it with something else carry on across a ui.set
                     u.unsaved_seen = app.ui.unsaved_seen;
@@ -916,6 +919,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     // (session state: "said once per session" must survive a ui.set)
                     u.legacy_sky_noticed = app.ui.legacy_sky_noticed;
                     u.legacy_subject_noticed = app.ui.legacy_subject_noticed;
+                    u.nobody_subject_noticed = app.ui.nobody_subject_noticed;
                     // Lens lookups and the startup download check live only in the running session.
                     u.lens_download_checked = app.ui.lens_download_checked;
                     u.lens_refreshed = app.ui.lens_refreshed;

@@ -69,7 +69,8 @@ In the Masking panel (M):
 - **Detail:** about a second after the last click (or right after a description), the photo
   around the selection is analyzed again, zoomed in, from a sharper source (~5 s on an M4 Pro,
   in the background); the result is kept as a high-resolution patch (at most 4 per selection),
-  so small objects get 5–10× finer edges than one pass over the whole photo gives.
+  so small objects get 5–10× finer edges than one pass over the whole photo gives. The patch is
+  the one of the model's answers closest to the selection; when none is close, the selection stays.
 
 The first Sky, Object or Describe on a photo analyzes it (the image encoder runs once per photo and
 look: ~3 s on an Apple M4 Pro, plus a one-time ~6 s for compiling GPU kernels and loading the
@@ -186,7 +187,7 @@ the work ends with its error, and nothing starts on the CPU). Neither is an erro
 (`SAM 3 backbone accelerator unavailable (…)`, `SAM 3 backbone failed on … (…)`), and so do
 Settings and `segment.model.status`.
 
-**Forcing the CPU.** Choose **Settings ▸ Performance ▸ AI masks ▸ Run on: CPU**
+**Forcing the CPU.** Choose **Settings ▸ AI Masks ▸ Run on: CPU**
 (`segment.settings {"runOn": "cpu"}`; back with `"auto"`, the default). It puts all of SAM 3 on the
 CPU on every platform, macOS included (candle's CPU device instead of Metal), for a GPU that can't
 run the model, and leaves GPU rendering alone. The choice is kept in
@@ -199,7 +200,7 @@ wgpu kernels (outside macOS, and on a Mac candle's Metal backend can't use), whi
 candle keeps Metal. When a switch changes where it runs, a model
 already loaded moves at its next request (it loads again).
 
-**Seeing where it runs.** Settings ▸ Performance ▸ AI masks shows what the image encoder runs on
+**Seeing where it runs.** Settings ▸ AI Masks shows what the image encoder runs on
 (the GPU's name, "Metal GPU" or "CPU", with the reason when it is not on the GPU) and how long the
 last photo took. `segment.model.status` → `backend` says the same for agents and scripts:
 
@@ -232,6 +233,9 @@ cargo build --release --locked -p lightcraft-segment --bin lightcraft-sam3-worke
 target/release/lightcraft-sam3-worker "$HOME/Library/Application Support/LightCraft/models/sam3" 127.0.0.1:8793
 ```
 
+The worker's folder needs the whole model for Object masks. With the text detector alone the
+worker makes Describe, Sky and people and animal selections, and refuses a click.
+
 On the editing computer, start an SSH tunnel in one terminal and LightCraft in another:
 
 ```sh
@@ -242,7 +246,7 @@ LIGHTCRAFT_SAM3_REMOTE=127.0.0.1:8793 lightcraft
 Object clicks, Describe prompts, detail refinement and Lens Blur's Find Subject (people and animals,
 from the camera's focus point when the file records it) use the remote worker; a worker older than the
 app rejects a request it doesn't know with an error, so update both together. **Run on** (Settings
-▸ Performance ▸ AI masks, `segment.settings`) only places local inference: the remote worker
+▸ AI Masks, `segment.settings`) only places local inference: the remote worker
 always runs on the Mac's Metal device, whatever is chosen here. Only the
 rendered model input (long edge at most 1008 pixels) and prompts cross the tunnel. The
 worker caches the current photo; detail crops do not replace that cache. Returned masks
@@ -267,43 +271,58 @@ not RAW development, denoising, or upscaling. The model licence below still appl
 
 ### In the app (recommended)
 
-The first time you pick Object, Describe or Lens Blur's Find Subject without the model, LightCraft asks:
+Open **Settings ▸ AI Masks** and choose **Download…**, or press **Install…** in the notice that a Subject,
+Background or Sky mask used basic detection. Describe and Lens Blur's Find Subject offer the same download when they
+need it. The dialog names the size, the folder and the licence (the SAM License: Meta's terms, not LightCraft's;
+downloading the model means accepting them), and nothing is downloaded until you choose **Download**.
 
-> **Download the SAM 3 model?** Object, Describe and Lens Blur's Find Subject use SAM 3, Meta's segmentation model.
-> It isn't part of LightCraft, and everything else works without it. Download it once (about
-> 3.4 GB) · *folder*. Licence: SAM License (Meta) — Meta's terms, not LightCraft's. Downloading
-> it means accepting them. [Read the SAM License] — **Not Now** / **Download**
+The app downloads SAM 3.1 from public repositories, without an account. LightCraft also reads SAM 3, which Meta gives
+to each person ([By hand](#by-hand)):
 
-Nothing is downloaded until you choose **Download**. The download runs in the background (close
-the dialog and keep working; the Masking panel shows its progress), can be cancelled, resumes
-where it stopped if interrupted (also after quitting), and tries the next download location when
-one fails or stalls. Each file is written as `<name>.part` and moved into the model folder only
-when complete and verified — `model.safetensors` must have the exact size and SHA-256 of Meta's
-official checkpoint; a file that doesn't match is deleted, never used. If no location works, the
-dialog says why and LightCraft carries on without the model.
+| | SAM 3.1 (the in-app download) | SAM 3 |
+|---|---|---|
+| From | [`Comfy-Org/sam3.1`](https://huggingface.co/Comfy-Org/sam3.1), Meta's checkpoint stored as F16; the tokenizer files from [`unsloth/sam3.1`](https://huggingface.co/unsloth/sam3.1) | [`facebook/sam3`](https://huggingface.co/facebook/sam3) |
+| Account | none | Hugging Face, with Meta's approval |
+| Size | 1.7 GB | 3.4 GB |
+
+Both make every kind of mask. The text detector alone (as in `unsloth/sam3.1`), put in the folder by hand, makes
+Describe and Sky masks, and Subject for people and animals. Object then offers the download, which replaces it.
+
+The download runs in the background (close the dialog and keep working; the Masking panel shows its progress), can be
+cancelled, and resumes where it stopped if interrupted (also after quitting). Each file is written as `<name>.part` (the public download's as
+`<name>.public.part`, so it never resumes what a mirror of yours left, or the other way around) and
+moved into the model folder only when complete and verified against its pinned size and SHA-256; a file that doesn't
+match is deleted, never used. If the download fails, the dialog says why and LightCraft carries on without the model.
+
+**Remove** in Settings ▸ AI Masks deletes the model and names the room it gives back. Masks already made stay.
+If a file is empty, or the weights are cut off, damaged or stored in a type LightCraft doesn't read (it reads F32, BF16 and F16), the tab says the model can't be read and offers to download
+it again or remove it. If only `vocab.json` or `merges.txt` is missing, empty or damaged, the download fetches those
+two files (1.4 MB) and leaves the weights in place.
 
 Agents and scripts use the same commands (control channel, `lightcraft-cli mcp --connect`):
-`segment.model.status`, `segment.model.download {"acknowledged": true}` (refused without the
-explicit `acknowledged`: pass it only after the user agreed to the download and the licence),
-`segment.model.cancel`.
+`segment.model.status`, `segment.model.download {"acknowledged": true, "sizeBytes": …}` (refused without the
+explicit `acknowledged`: pass it only after the user agreed to the download and the licence; `sizeBytes` is the size
+they were shown, from the status, and refuses the download when another model would come),
+`segment.model.cancel`, `segment.model.remove {"id": "sam3"}` (deletes the model's files and partial downloads
+from the model folder, nothing else (a link is removed, not what it points to); a model that is loaded but idle is
+unloaded first, so LightCraft's worker no longer holds its files open, and if it does not unload within a few seconds
+nothing is deleted. Another program that has a file open can still keep its space; Settings ▸ AI Masks has it as a button that
+names the size).
 
 ### Download locations
 
-The model is fetched from an ordered list of mirrors: base URLs where `<base>/model.safetensors`,
-`<base>/vocab.json` and `<base>/merges.txt` live. The list is, in order:
+SAM 3 can be downloaded in the app from mirrors of your own: base URLs where `<base>/model.safetensors`,
+`<base>/vocab.json` and `<base>/merges.txt` live. They are tried in order:
 
 1. `LIGHTCRAFT_SAM3_MIRRORS` (environment variable; URLs separated by commas or spaces);
 2. the file `models/sam3-mirrors.txt` in LightCraft's settings folder (one URL per line, `#`
    comments) — `~/Library/Application Support/LightCraft/` (macOS), `%APPDATA%\LightCraft\`
    (Windows), `~/.config/lightcraft/` (Linux);
-3. the built-in list, `DEFAULT_MIRRORS` in `crates/segment/src/fetch.rs`.
+3. the built-in list, `DEFAULT_MIRRORS` in `crates/segment/src/fetch.rs`, which is empty.
 
-> **Maintainers:** the built-in list is **empty** until LightCraft's own CDN locations exist
-> (see the `TODO(maintainer)` there): add them in order of preference, host the three files
-> unchanged, and pin `vocab.json` / `merges.txt` (size + SHA-256) in `SAM3_FILES` at the same
-> time. Until then the in-app download needs a user-configured mirror, and the dialog says so:
-> it names the three files to put in the model folder by hand, with a button that shows that folder
-> (created if needed) and a link to this guide.
+With a mirror set, the app downloads SAM 3 from it. Without one, it downloads SAM 3.1 from `PUBLIC_PATHS` in the same
+file, each pinned to one revision of its public repository. `LIGHTCRAFT_SAM3_TOKEN`
+is never sent there.
 
 Hugging Face's `facebook/sam3` can't be a default: it is **gated** (each person must accept the
 licence there, wait for approval and download with their own token). Someone with access can
@@ -325,8 +344,11 @@ the Mozilla root certificates; no OpenSSL, `ring` or `aws-lc`, nothing compiled 
 
 Put `model.safetensors`, `vocab.json` and `merges.txt` from `facebook/sam3` in the model folder:
 `models/sam3/` in the settings folder above, or the folder `LIGHTCRAFT_SAM3_DIR` names. It must be
-the Hugging Face format (3,439,938,512 bytes): `sam3.safetensors` from community mirrors, renamed, is
-Meta's original checkpoint, and LightCraft says so instead of loading it. Developers
+the Hugging Face format (3,439,938,512 bytes for SAM 3; the text detector alone, as in
+`unsloth/sam3.1`, is read too): `sam3.safetensors` from community mirrors, renamed, is
+Meta's original checkpoint, and LightCraft says so instead of loading it. SAM 3.1 is the exception:
+its original checkpoint (`sam3.1_multiplex`) saved as safetensors, also in F16, is read under Meta's names and
+has both Describe and Object. Developers
 can use the installer scripts, which download from Hugging Face with your token and verify the
 weights:
 
@@ -374,10 +396,11 @@ Therefore:
 | `mask.objectPoint` | `{x, y, exclude?: bool, id?}` | one click on the selected mask's Object selection (≤ 64 clicks) |
 | `mask.refineDetail` | `{id?, component?}` | the zoomed-in detail pass → `{started}`. Returns `started: false` while new Object clicks for that component await application. |
 | `segment.prepare` | `{}` | load the model and analyze the active photo → `{busy}` |
-| `segment.model.status` | `{}` | `{available, installed, remote, dir, loaded, busy, analyzing, runOn, backend, sizeBytes, license, licenseUrl, mirrors, download}`. `busy` includes selection results waiting for an open develop interaction to end. |
+| `segment.model.status` | `{}` | `{available, installed, remote, dir, loaded, busy, detailBusy, analyzing, objects, unreadable, runOn, backend, sizeBytes, diskBytes, license, licenseUrl, mirrors, download}`. `busy` includes selection results waiting for an open develop interaction to end. |
 | `segment.settings` | `{runOn?: "auto" \| "cpu"}` | where SAM 3 runs ([Where it runs](#where-it-runs)) → `{runOn}` |
-| `segment.model.download` | `{acknowledged: true}` | start the download in the background → `{started}` |
+| `segment.model.download` | `{acknowledged: true, sizeBytes?}` | start the download in the background; `sizeBytes`, a whole number (the size the user was shown), refuses it when another model would come → `{started, installed, downloading}` |
 | `segment.model.cancel` | `{}` | stop it (it resumes next time) → `{cancelled}` |
+| `segment.model.remove` | `{id: "sam3"}` | delete the model's files and partial downloads from the model folder, nothing else; refused while it downloads or computes a mask (a zoomed-in detail pass counts); a loaded but idle model is unloaded first, and if that cannot be confirmed within a few seconds nothing is deleted → `{removed, bytes}`. Removal is not atomic: a file that cannot be deleted (e.g. another program holds it open) makes the command fail with an error naming it, after the other files are already deleted, and no `{removed, bytes}` is returned; check `segment.model.status` (`installed`, `diskBytes`) for what is left |
 
 `remote` reports the configured endpoint, not its health. `installed` describes local weights only.
 `backend` is where the model runs and how long the last photo took ([Where it runs](#where-it-runs)); `null` in a
@@ -406,7 +429,9 @@ wait and return the result (when built with the `sam` feature; the default CLI h
   with 2-D RoPE and windowed attention, the feature pyramids, the SAM 2-style prompt encoder and
   two-way mask decoder for clicks, and the CLIP text encoder, DETR encoder/decoder (box
   relative-position bias, presence token), pixel decoder and semantic head for text. The CLIP tokenizer is a
-  small BPE in `tokenizer.rs`. The downloader (original code) is the `lightcraft-fetch` crate, shared by any model that is downloaded; `fetch/` here says what SAM 3 needs.
+  small BPE in `tokenizer.rs`. `meta_names.rs` maps the names of Meta's SAM 3.1 checkpoint to the Hugging Face ones.
+  SAM 3.1 has three feature pyramids and two mask decoders: clicks use `interactive_convs` and
+  `interactive_sam_mask_decoder`, and the video tracker's parts are not read. The downloader (original code) is the `lightcraft-fetch` crate, shared by any model that is downloaded; `fetch/` here says what SAM 3 needs.
 - candle is pinned at 0.11.1. Releases 0.10.0 to 0.11.0 make `candle-core` depend on `tokenizers`
   with the Oniguruma C library; 0.11.1 builds it with the pure-Rust `fancy-regex` backend, and the
   product is pure Rust. Weights are read with positional reads (no

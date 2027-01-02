@@ -150,6 +150,7 @@ mod rename_person;
 mod report_bug;
 mod rules_editor;
 mod rules_reorder;
+mod sam_settings;
 mod sam_setup;
 mod scan_probes;
 mod scope_places;

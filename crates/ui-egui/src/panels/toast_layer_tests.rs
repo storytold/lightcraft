@@ -140,7 +140,7 @@ fn an_answer_is_drawn_over_its_own_dialog_only() {
     open_and_refuse(&mut h);
     h.step();
     assert!(on_top(&h), "over the dialog that asked");
-    h.app.ui.dialog = Some(crate::state::Dialog::SamModel { then: None, error: None });
+    h.app.ui.dialog = Some(crate::state::Dialog::SamModel { then: None, error: None, objects: false });
     for _ in 0..6 {
         h.step();
     }

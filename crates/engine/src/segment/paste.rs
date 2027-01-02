@@ -80,7 +80,13 @@ impl Session {
             paste.failed.remember(self);
             return Ok(crate::cmd::pasted(changed, &paste.failed.listed));
         }
-        self.segmenter.require_model()?;
+        // (an Object selection is computed at a point: refused here, where the error keeps its kind, not after a photo's
+        // analysis. Asked first, so that without any model the error names the one that can do all of the paste)
+        if paste.settings.iter().flat_map(|(_, d)| &d.masks).flat_map(|m| &m.components).any(|c| matches!(c.shape, MaskShape::Object { .. })) {
+            self.segmenter.require_objects()?;
+        } else {
+            self.segmenter.require_model()?;
+        }
         #[cfg(feature = "sam")]
         {
             let listed = paste.failed.listed.clone();
@@ -193,9 +199,9 @@ enum Request {
     Text(String),
 }
 
-/// A photo's model input ([`Session::segment_key_for`]: photo, file and look) and the request.
+/// A photo's model input ([`Session::segment_key_for`]: photo, file and look), the model's files and the request.
 #[cfg(feature = "sam")]
-type MemoKey = (u64, Request);
+type MemoKey = (u64, worker::Stamp, Request);
 
 /// How many pasted selections are remembered (each holds a compressed 288² grid, ~10–30 KB).
 #[cfg(feature = "sam")]
@@ -364,7 +370,8 @@ impl Pending {
             let model = s.segment_key_for(id, &target.settings);
             target.settings.masks = masks;
             let (key, settings) = model.ok_or("no such photo")?;
-            let memo = (key, request);
+            // (the answer of the model there now: another may select something else)
+            let memo = (key, worker::stamp(&s.segmenter.model_dir()?), request);
             if let Some(seg) = s.segmenter.memo.get(&memo) {
                 self.store(selection, seg)?;
                 continue;
@@ -387,8 +394,11 @@ impl Pending {
 
     /// Fill in a worker's answer and remember it for identical selections.
     fn answer(&mut self, s: &mut Session, flight: Flight, outcome: worker::Outcome) -> std::result::Result<(), String> {
+        // (the model files that answered, not those there when it was asked: they can have been replaced in between)
+        let weights = outcome.weights;
         let seg = self.accept(flight.selection, outcome)?;
-        if let Some(key) = flight.memo {
+        if let Some((photo, _, request)) = flight.memo {
+            let key = (photo, weights, request);
             s.segmenter.memo.insert(key, seg);
         }
         Ok(())

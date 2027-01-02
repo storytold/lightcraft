@@ -1,5 +1,5 @@
-//! The Settings dialog (⌘,): General, Import, Performance (incl. where AI masks run), Display,
-//! Interface, Integrations, Slideshow, Map, Faces, AI Denoise, AI Defringe, AI Agents.
+//! The Settings dialog (⌘,): General, Import, Performance, Display,
+//! Interface, Integrations, Slideshow, Map, Faces, AI Masks, AI Denoise, AI Defringe, AI Agents.
 //!
 //! Changes apply immediately (no OK/Cancel). Where they are stored:
 //! - **app settings** ([`crate::state::AppSettings`]: startup view, delete confirmation, GPU,
@@ -31,6 +31,7 @@ pub(crate) use general::{program_field_focused, program_field_targeted};
 mod import;
 mod libraries;
 mod map;
+mod masks;
 mod performance;
 mod slideshow;
 mod widgets;
@@ -46,6 +47,7 @@ pub use libraries::{
     forget_library, library_name, new_library, open_library, open_library_name, recent_libraries, recent_library_labels, remember_library,
 };
 use map::map_tab;
+use masks::masks_tab;
 use performance::performance_tab;
 use slideshow::slideshow_tab;
 pub(crate) use widgets::{check, choices, heading, hint, row};
@@ -66,6 +68,7 @@ pub const TABS: &[(&str, &str)] = &[
     ("slideshow", "Slideshow"),
     ("map", "Map"),
     ("faces", "Faces"),
+    ("masks", "AI Masks"),
     ("denoise", "AI Denoise"),
     ("aidefringe", "AI Defringe"),
     ("agents", "AI Agents"),
@@ -94,6 +97,7 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &str) {
         "slideshow" => slideshow_tab(app, ui, &t, true),
         "map" => map_tab(app, ui, &t),
         "faces" => crate::panels::faces::settings_tab(app, ui, &t),
+        "masks" => masks_tab(app, ui, &t),
         "denoise" => crate::panels::denoise::settings_tab(app, ui, &t),
         "aidefringe" => crate::panels::aidefringe::settings_tab(app, ui, &t),
         "agents" => agents_tab(app, ui, &t),

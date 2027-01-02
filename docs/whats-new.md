@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### AI masks: a download that needs no account
+- **Settings ▸ AI Masks** is a new tab with the SAM 3 model behind Subject, Sky, Describe and Object masks: download it,
+  see what it can do, remove it with its size on the button, and choose where it runs (moved from Performance).
+- The download needs no Hugging Face account now (1.7 GB, SAM 3.1) and makes all of these masks, Object included
+  (#7202).
+- The notice that Subject or Sky used basic detection has an **Install…** button.
+- Refining an Object or Describe selection no longer replaces it with everything around the object.
+
 ### Sort people by name
 - The People view's header has a **Sort** menu: the Named People cards **Most photos first**, as before, or **By name**,
   A to Z (#2496). The choice is kept. `people.sort` changes it through the control channel, and the new `faces.people` lists pages of cards in either order from the command line and MCP.
@@ -372,7 +380,7 @@
 - On an Intel Mac or a macOS before 15, AI masks now skip the model library's Metal path, which before macOS 15 fails.
   Recent builds fell back to the processor when it failed; LightCraft 0.9.1 could instead close on macOS before 15.
   They use the graphics card as on Linux and Windows, or the processor; Settings ▸
-  Performance ▸ AI masks shows which. Apple silicon Macs with macOS 15 or later are unchanged (#2251).
+  AI Masks shows which. Apple silicon Macs with macOS 15 or later are unchanged (#2251).
 
 ### Move Files to Trash in the app
 - On macOS, Windows, Linux and other Unix systems, choose **Photo ▸ Move Files to Trash…** or use a photo's grid menu.

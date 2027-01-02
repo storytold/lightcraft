@@ -90,11 +90,23 @@ pub struct Options {
     /// The environment variable holding a bearer token, sent to each configured mirror's own host (only over https,
     /// never to a host a redirect leads to), so list only mirrors that may see it. `None`: nothing is ever sent, so one model's token cannot leak to another's server.
     pub token_env: Option<&'static str>,
+    /// File `f` arrives as `f.<part>`. Downloads of different files under one name need their own, so that neither
+    /// resumes what the other left.
+    pub part: &'static str,
+    /// Where a file is under a mirror, by name, when that is not `<mirror>/<name>`.
+    pub paths: &'static [(&'static str, &'static str)],
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { connect_timeout: Duration::from_secs(15), stall_timeout: Duration::from_secs(30), attempts: 3, token_env: None }
+        Options {
+            connect_timeout: Duration::from_secs(15),
+            stall_timeout: Duration::from_secs(30),
+            attempts: 3,
+            token_env: None,
+            part: "part",
+            paths: &[],
+        }
     }
 }
 
@@ -188,8 +200,11 @@ fn download_source(
     std::fs::create_dir_all(dir).map_err(|e| DownloadError::Disk(format!("can't create {}: {e}", dir.display())))?;
     // what's left to fetch
     let mut todo = Vec::new();
+    // (this check replaces nothing, so it runs to the end: a caller cancelled meanwhile learns that the file is
+    // there, and discards its own staged copy)
+    let never = AtomicBool::new(false);
     for f in files {
-        if !verified(f, &dir.join(f.name))? {
+        if !verified(f, &dir.join(f.name), &never)? {
             todo.push(f);
         }
     }
@@ -200,11 +215,14 @@ fn download_source(
         return Err(DownloadError::NoMirrors);
     }
     let mut before: u64 = files.iter().filter(|f| !todo.contains(f)).filter_map(|f| f.size).sum();
-    for f in todo {
+    // what is there now, to replace: a file put in its place while the download runs is somebody's newer one
+    let there: Vec<Stamp> = todo.iter().map(|f| stamp(&dir.join(f.name))).collect();
+    for (f, there) in todo.into_iter().zip(there) {
+        let path = opts.paths.iter().find(|(name, _)| *name == f.name).map_or(f.name, |(_, path)| *path);
         let mut errors = Vec::new();
         let mut ok = false;
         'mirrors: for m in mirrors {
-            let url = if exact_urls { m.clone() } else { file_url_in(m, f.name) };
+            let url = if exact_urls { m.clone() } else { file_url_in(m, path) };
             for _ in 0..opts.attempts.clamp(1, 16) {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(DownloadError::Cancelled);
@@ -218,7 +236,7 @@ fn download_source(
                         mirror,
                     })
                 };
-                match fetch_file(f, &url, dir, opts, cancel, &mut report) {
+                match fetch_file(f, there, &url, dir, opts, cancel, &mut report) {
                     Ok(()) => {
                         ok = true;
                         break 'mirrors;
@@ -304,7 +322,7 @@ fn short(m: &str) -> String {
 }
 
 /// Whether `path` is already the right file (exact size and hash when pinned).
-fn verified(f: &FileSpec<'_>, path: &Path) -> Result<bool, DownloadError> {
+fn verified(f: &FileSpec<'_>, path: &Path, cancel: &AtomicBool) -> Result<bool, DownloadError> {
     let Ok(meta) = std::fs::metadata(path) else { return Ok(false) };
     if !meta.is_file() || meta.len() == 0 {
         return Ok(false);
@@ -313,23 +331,27 @@ fn verified(f: &FileSpec<'_>, path: &Path) -> Result<bool, DownloadError> {
         return Ok(false);
     }
     match f.sha256 {
-        Some(want) => Ok(sha256_file(path).map_err(DownloadError::Disk)? == want),
+        Some(want) => Ok(sha256_file(path, cancel).map_err(DownloadError::Disk)?.ok_or(DownloadError::Cancelled)? == want),
         None => Ok(true),
     }
 }
 
-fn sha256_file(path: &Path) -> Result<String, String> {
+/// The file's SHA-256; `None` when the download was cancelled meanwhile (a large file takes a while).
+fn sha256_file(path: &Path, cancel: &AtomicBool) -> Result<Option<String>, String> {
     let mut file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
         let n = file.read(&mut buf).map_err(|e| format!("{}: {e}", path.display()))?;
         if n == 0 {
             break;
         }
         h.update(buf.get(..n).unwrap_or_default());
     }
-    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    Ok(Some(h.finalize().iter().map(|b| format!("{b:02x}")).collect()))
 }
 
 /// A new, empty partial download at `part`, created exclusively after removing whatever was there (a link itself,
@@ -351,14 +373,29 @@ fn open_append(part: &Path) -> std::io::Result<File> {
     options.open(part)
 }
 
-fn part_path(dir: &Path, name: &str) -> PathBuf {
-    dir.join(format!("{name}.part"))
+fn part_path(dir: &Path, name: &str, part: &str) -> PathBuf {
+    dir.join(format!("{name}.{part}"))
+}
+
+/// A file's size and time, to tell whether it is still the same one; `None` when there is none.
+type Stamp = Option<(u64, Option<std::time::SystemTime>)>;
+
+fn stamp(path: &Path) -> Stamp {
+    std::fs::symlink_metadata(path).ok().map(|m| (m.len(), m.modified().ok()))
 }
 
 /// Fetch one file from one mirror into `<name>.part` (resuming it when its size is pinned),
-/// check it and move it into place.
-fn fetch_file(f: &FileSpec<'_>, url: &str, dir: &Path, opts: &Options, cancel: &AtomicBool, report: &mut dyn FnMut(u64, u64)) -> Result<(), Fail> {
-    let part = part_path(dir, f.name);
+/// check it and move it into place, unless the file there is no longer `there`.
+fn fetch_file(
+    f: &FileSpec<'_>,
+    there: Stamp,
+    url: &str,
+    dir: &Path,
+    opts: &Options,
+    cancel: &AtomicBool,
+    report: &mut dyn FnMut(u64, u64),
+) -> Result<(), Fail> {
+    let part = part_path(dir, f.name, opts.part);
     let limit = f.size.unwrap_or(f.max);
     let disk = |e: std::io::Error| Fail::Disk(format!("{}: {e}", part.display()));
     // resume only a pinned file (an unpinned one can't be checked after resuming), and only a plain file: anything
@@ -373,6 +410,8 @@ fn fetch_file(f: &FileSpec<'_>, url: &str, dir: &Path, opts: &Options, cancel: &
     };
     let local = local_path(url);
     let fetched = local.is_some() || f.size != Some(have) || have == 0;
+    // the server added to what an earlier run left
+    let mut resumed = false;
     if let Some(src) = local {
         copy_local(&src, &part, limit, f.size, cancel, report)?;
     } else if fetched {
@@ -427,6 +466,7 @@ fn fetch_file(f: &FileSpec<'_>, url: &str, dir: &Path, opts: &Options, cancel: &
                 if !std::fs::symlink_metadata(&part).is_ok_and(|m| m.is_file()) {
                     return Err(Fail::Retry("the partial download changed; starting over".into()));
                 }
+                resumed = true;
                 open_append(&part).map_err(disk)?
             }
             416 => {
@@ -478,15 +518,31 @@ fn fetch_file(f: &FileSpec<'_>, url: &str, dir: &Path, opts: &Options, cancel: &
         return Err(Fail::NextMirror("the server sent an empty file".into()));
     }
     if let Some(want) = f.sha256 {
-        let got = sha256_file(&part).map_err(Fail::Disk)?;
+        // (all bytes are here: said before the check, so a cancel asked for from now on is seen by it)
+        report(len, f.size.unwrap_or(len));
+        let got = sha256_file(&part, cancel).map_err(Fail::Disk)?.ok_or(Fail::Cancelled)?;
         if got != want {
             std::fs::remove_file(&part).map_err(disk)?;
             let why = format!("the file is damaged or not the official one (SHA-256 {got})");
-            // a damaged partial file from an earlier run isn't this mirror's fault
-            return Err(if fetched { Fail::NextMirror(why) } else { Fail::Retry(why) });
+            // a partial file from an earlier run that was damaged, or another file's, isn't this mirror's fault
+            return Err(if fetched && !resumed { Fail::NextMirror(why) } else { Fail::Retry(why) });
         }
     }
-    std::fs::rename(&part, dir.join(f.name)).map_err(disk)?;
+    let place = dir.join(f.name);
+    // once cancelled nothing is put in place; the complete partial file stays for the next run
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Fail::Cancelled);
+    }
+    if stamp(&place) != there {
+        std::fs::remove_file(&part).map_err(disk)?;
+        // (another download may have brought this very file)
+        return match verified(f, &place, cancel) {
+            Ok(true) => Ok(()),
+            Err(DownloadError::Cancelled) => Err(Fail::Cancelled),
+            _ => Err(Fail::Disk(format!("{}: another file was put here during the download, and was kept", place.display()))),
+        };
+    }
+    std::fs::rename(&part, place).map_err(disk)?;
     Ok(())
 }
 

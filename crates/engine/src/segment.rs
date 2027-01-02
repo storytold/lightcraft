@@ -31,13 +31,31 @@ use crate::Session;
 
 /// Long edge of the image the model sees.
 pub const INPUT_EDGE: usize = 1008;
-/// Download size of the model (`model.safetensors`; the tokenizer files add ~2 MB).
+/// Download size of SAM 3, from the user's mirrors (`model.safetensors`; the tokenizer files add ~2 MB).
 pub const MODEL_BYTES: u64 = 3_439_938_512;
+/// Download size of SAM 3.1, the public download (`lightcraft_segment::fetch::PUBLIC_FILES`).
+pub const PUBLIC_BYTES: u64 = 1_745_546_848;
+/// Download size of the tokenizer files alone (`lightcraft_segment::fetch::TOKENIZER_FILES`).
+const TOKENIZER_BYTES: u64 = 1_386_947;
 /// The model's licence (not LightCraft's): shown before downloading.
 pub const LICENSE_NAME: &str = "SAM License (Meta)";
 pub const LICENSE_URL: &str = "https://github.com/facebookresearch/sam3/blob/main/LICENSE";
+/// The files a download puts in the model folder (`facebook/sam3`). Named here so builds without `sam` can still report
+/// and remove a downloaded model.
+pub const MODEL_FILES: [&str; 3] = ["model.safetensors", "vocab.json", "merges.txt"];
+/// What a download in progress is called, `<name>.<suffix>`: the mirrors', and the public download's own, so that
+/// neither resumes the other's weights.
+const MIRROR_PART: &str = "part";
+const PUBLIC_PART: &str = "public.part";
+
+/// The names a download in progress of `name` can have.
+fn partials(name: &str) -> [String; 2] {
+    [MIRROR_PART, PUBLIC_PART].map(|part| format!("{name}.{part}"))
+}
 /// How errors about a missing model start (frontends decide on [`crate::ErrorKind::ModelMissing`], not on this text).
 pub const NOT_INSTALLED: &str = "The SAM 3 model is not installed";
+/// Why the text detector alone is not enough for an Object selection, and what to do.
+pub const NEEDS_WHOLE_MODEL: &str = "Object masks need the whole model: get it in Settings → AI Masks, or by hand (docs/ai-masks.md)";
 /// The text of a Describe selection Find Subject (and the Subject / Background masks) made: the
 /// concepts it looks for (`lightcraft_segment::SUBJECT_CONCEPTS`), so a frontend can name it.
 pub const SUBJECT_PROMPT: &str = "person, animal";
@@ -124,6 +142,9 @@ pub struct Polled {
     pub changed: bool,
     /// Errors and notices from background work, for the user.
     pub messages: Vec<String>,
+    /// A Subject selection fell back to the estimate: nobody in the photo, and the installed model only selects from
+    /// descriptions ([`Segmenter::only_descriptions`]).
+    pub estimated_subject: bool,
     /// A mask that got a new selection (worth a detail pass).
     pub refine: Option<u32>,
     /// A Describe selection that was found put one more mask past the photo's limit ([`Session::masks_past_limit`]).
@@ -149,7 +170,7 @@ pub struct DownloadStatus {
     pub finished: bool,
 }
 
-/// Where SAM 3 runs (Settings ▸ Performance ▸ AI masks; `segment.settings {runOn}`, kept in
+/// Where SAM 3 runs (Settings ▸ AI Masks; `segment.settings {runOn}`, kept in
 /// [`Segmenter::settings_file`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RunOn {
@@ -196,6 +217,9 @@ pub struct Segmenter {
     pub dir: Option<PathBuf>,
     /// The user's list of download mirrors (one base URL per line), if any.
     pub mirrors_file: Option<PathBuf>,
+    /// Without a mirror of the user's, SAM 3.1 may be downloaded from its public repository. Off until a host
+    /// turns it on ([`Session::with_default_sam3_model`]), so tests never reach the network.
+    pub public_download: bool,
     /// Where [`Segmenter::run_on`] is kept (`<config>/models/sam3-settings.json` in the app; `None`:
     /// only for this session).
     pub settings_file: Option<PathBuf>,
@@ -220,6 +244,12 @@ pub struct Segmenter {
     /// Selections pastes computed, reused by identical ones.
     #[cfg(feature = "sam")]
     memo: paste::Memo,
+    /// Whether the tokenizer files load, and which files that was found for.
+    #[cfg(feature = "sam")]
+    tokenizer: std::sync::Mutex<Option<([worker::FileStamp; 2], bool)>>,
+    /// Whether the weights file at a stamp has the click decoder (`None`: it can't be read): read from the file once.
+    #[cfg(feature = "sam")]
+    click_decoder: std::sync::Mutex<Option<(worker::FileStamp, Option<bool>)>>,
     #[cfg(feature = "sam")]
     worker: worker::Worker,
     #[cfg(feature = "sam")]
@@ -238,6 +268,7 @@ impl Default for Segmenter {
         Segmenter {
             dir: None,
             mirrors_file: None,
+            public_download: false,
             settings_file: None,
             run_on: RunOn::Auto,
             background: false,
@@ -253,6 +284,10 @@ impl Default for Segmenter {
             paste_queue: std::collections::VecDeque::new(),
             #[cfg(feature = "sam")]
             memo: paste::Memo::default(),
+            #[cfg(feature = "sam")]
+            tokenizer: std::sync::Mutex::new(None),
+            #[cfg(feature = "sam")]
+            click_decoder: std::sync::Mutex::new(None),
             #[cfg(feature = "sam")]
             worker: worker::Worker::default(),
             #[cfg(feature = "sam")]
@@ -320,6 +355,144 @@ impl Segmenter {
             return lightcraft_segment::is_model_dir(dir);
         }
         false
+    }
+
+    /// The installed model is the text detector alone: Describe, Sky and Subject (people and animals) work, selecting
+    /// the object at a point does not. Told by what the weights hold, whatever file they came from. What a remote
+    /// worker has is not known here.
+    pub fn only_descriptions(&self) -> bool {
+        self.installed() && self.objects() == Some(false)
+    }
+
+    /// Whether the model selects the object at a point (`false` without a model). `None` when that is not known: a remote
+    /// worker's model, or weights that can't be read.
+    pub fn objects(&self) -> Option<bool> {
+        if self.remote_endpoint().is_some() {
+            return None;
+        }
+        if self.installed() {
+            return self.weights_select_objects();
+        }
+        Some(false)
+    }
+
+    /// What the weights file in the model folder holds, whether or not the other files are there: `None` when there is
+    /// none that can be read.
+    fn weights_select_objects(&self) -> Option<bool> {
+        #[cfg(feature = "sam")]
+        if let Some(dir) = &self.dir {
+            let stamp = worker::file_stamp(&dir.join(lightcraft_segment::WEIGHTS_FILE));
+            let mut known = self.click_decoder.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            return match *known {
+                Some((of, has)) if of == stamp => has,
+                _ => known.insert((stamp, lightcraft_segment::has_click_decoder(dir))).1,
+            };
+        }
+        None
+    }
+
+    /// Whether `vocab.json` and `merges.txt` load, by the loader's own rules.
+    fn tokenizer_loads(&self) -> bool {
+        #[cfg(feature = "sam")]
+        if let Some(dir) = &self.dir {
+            let stamps = ["vocab.json", "merges.txt"].map(|n| worker::file_stamp(&dir.join(n)));
+            let mut known = self.tokenizer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            return match *known {
+                Some((of, loads)) if of == stamps => loads,
+                _ => known.insert((stamps, lightcraft_segment::tokenizer::Tokenizer::load(dir).is_ok())).1,
+            };
+        }
+        false
+    }
+
+    /// What a download brings; `mirror`: the user has one. Weights that can be read and select at a point are never
+    /// fetched again, whatever state the tokenizer files are in: another session can repair those at any moment.
+    fn download_kind(&self, mirror: bool) -> DownloadKind {
+        if self.weights_select_objects() == Some(true) {
+            DownloadKind::Tokenizer
+        } else if self.public_download && !mirror {
+            DownloadKind::Public
+        } else {
+            DownloadKind::Mirror
+        }
+    }
+
+    /// The model's files are there but can't be used: one is empty, the tokenizer files don't load, or the weights are
+    /// cut off, damaged or not SAM 3's.
+    pub fn unreadable(&self) -> bool {
+        let empty = |dir: &PathBuf| MODEL_FILES.iter().any(|n| std::fs::metadata(dir.join(n)).is_ok_and(|m| m.len() == 0));
+        self.remote_endpoint().is_none()
+            && self.installed()
+            && (self.objects().is_none() || self.dir.as_ref().is_some_and(empty) || !self.tokenizer_loads())
+    }
+
+    /// The model can do what is asked: it is there, can be read, and selects at a point when `objects` is wanted.
+    pub fn ready(&self, objects: bool) -> bool {
+        self.installed() && !self.unreadable() && !(objects && self.only_descriptions())
+    }
+
+    /// Bytes the model's files and partial downloads take in the model folder (0 when there is no folder or nothing in it).
+    pub fn disk_bytes(&self) -> u64 {
+        let Some(dir) = &self.dir else { return 0 };
+        MODEL_FILES
+            .iter()
+            .flat_map(|n| std::iter::once(dir.join(n)).chain(partials(n).map(|p| dir.join(p))))
+            .filter_map(|p| std::fs::symlink_metadata(p).ok())
+            // (the scope of remove_files: a file or a link, counted by its own size and never followed; a folder is left alone)
+            .filter(|m| !m.is_dir())
+            .fold(0u64, |sum, m| sum.saturating_add(m.len()))
+    }
+
+    /// Whether the model's files are needed now, so they can't be removed: it downloads, computes a mask or a detail
+    /// pass, or a Find Subject is unfinished (after its first answer it may still ask for the object at a point).
+    pub fn in_use(&self) -> bool {
+        #[cfg(feature = "sam")]
+        let unfinished = !self.subjects.is_empty();
+        #[cfg(not(feature = "sam"))]
+        let unfinished = false;
+        self.busy() || self.detail_busy() || unfinished || self.download_status().running
+    }
+
+    /// Delete the model's files and partial downloads from the model folder, nothing else (`segment.model.remove`):
+    /// `(paths removed, bytes removed)`. Refused while the model downloads or computes a mask. A file that cannot be
+    /// deleted (another program holds it open) is an error that names it; the others are gone by then. An idle worker
+    /// still holds the loaded model's files open, so it is unloaded first (LightCraft's worker no longer holds them);
+    /// when that cannot be confirmed in a few seconds nothing is deleted. This removes the folder's entries only: a
+    /// link's target stays, and another program that has a file open can keep its space.
+    /// While a stop that timed out is still running, new requests are refused (see `Worker::submit`).
+    pub fn remove_files(&mut self) -> Result<(Vec<String>, u64), String> {
+        if self.in_use() {
+            return Err(
+                "the SAM 3 model is in use (a download or an AI mask is running); wait for it to finish (or stop the download), then remove it"
+                    .into(),
+            );
+        }
+        #[cfg(feature = "sam")]
+        self.worker.unload(std::time::Duration::from_secs(5))?;
+        let dir = self.dir.as_ref().ok_or("no folder is set for the SAM 3 model")?;
+        let (mut removed, mut bytes, mut failed) = (Vec::new(), 0u64, Vec::new());
+        for name in MODEL_FILES.iter().flat_map(|n| std::iter::once(n.to_string()).chain(partials(n))) {
+            let path = dir.join(&name);
+            // (a link is removed itself, never what it points to; a folder of that name is left alone)
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_dir() => continue,
+                Ok(meta) => meta,
+                // (not there: nothing to remove; any other error means we cannot tell, so it is reported)
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    failed.push(format!("{}: {e}", path.display()));
+                    continue;
+                }
+            };
+            match std::fs::remove_file(&path) {
+                Ok(()) => {
+                    removed.push(path.display().to_string());
+                    bytes = bytes.saturating_add(meta.len());
+                }
+                Err(e) => failed.push(format!("{}: {e}", path.display())),
+            }
+        }
+        if failed.is_empty() { Ok((removed, bytes)) } else { Err(format!("could not remove {}", failed.join("; "))) }
     }
 
     /// Whether requests are queued or running, or selection results are waiting to be applied.
@@ -409,8 +582,53 @@ impl Segmenter {
         DownloadStatus::default()
     }
 
-    /// Where the model is downloaded from, in order (the user's mirrors first).
+    /// Where the model is downloaded from, in order: the user's mirrors, or without any the public host (when
+    /// [`Segmenter::public_download`] is on).
     pub fn mirrors(&self) -> Vec<String> {
+        #[cfg(feature = "sam")]
+        {
+            let own = self.own_mirrors();
+            if own.is_empty() && self.public_download {
+                return lightcraft_segment::fetch::PUBLIC_MIRRORS.iter().map(|m| (*m).to_string()).collect();
+            }
+            own
+        }
+        #[cfg(not(feature = "sam"))]
+        Vec::new()
+    }
+
+    /// Whether there is a place to download the model from.
+    pub fn downloadable(&self) -> bool {
+        self.public_download || !self.own_mirrors().is_empty()
+    }
+
+    /// Size of what [`Segmenter::start_download`] fetches: the weights, or the tokenizer files when the weights there
+    /// can stay.
+    pub fn download_bytes(&self) -> u64 {
+        self.download_kind(!self.own_mirrors().is_empty()).bytes()
+    }
+
+    /// What a download fetches, from where and how. The place, the files and the token are chosen together, from one look
+    /// at the user's mirrors: their token is for their own mirror, never for the public repositories.
+    #[cfg(feature = "sam")]
+    pub(crate) fn download_plan(&self) -> Result<DownloadPlan, String> {
+        use lightcraft_segment::fetch;
+        let own = self.own_mirrors();
+        // (one decision for the size and the files: the folder can change between two looks at it)
+        let kind = self.download_kind(!own.is_empty());
+        let (mirrors, options) = if !own.is_empty() {
+            (own, fetch::Options { part: MIRROR_PART, ..fetch::options() })
+        } else if self.public_download {
+            let public = fetch::PUBLIC_MIRRORS.iter().map(|m| (*m).to_string()).collect();
+            (public, fetch::Options { part: PUBLIC_PART, paths: fetch::PUBLIC_PATHS, ..Default::default() })
+        } else {
+            return Err(fetch::no_mirrors_message());
+        };
+        Ok(DownloadPlan { mirrors, files: kind.files(), options, bytes: kind.bytes() })
+    }
+
+    /// The user's mirrors.
+    fn own_mirrors(&self) -> Vec<String> {
         #[cfg(feature = "sam")]
         {
             let env = std::env::var(lightcraft_segment::fetch::MIRRORS_ENV).ok();
@@ -446,35 +664,52 @@ impl Segmenter {
             format!("{NOT_INSTALLED} yet: it is downloading ({pct} %).")
         } else {
             format!(
-                "{NOT_INSTALLED}. Download it (about {:.1} GB, {LICENSE_NAME}) when LightCraft offers it, with `segment.model.download {{\"acknowledged\": true}}`, or put model.safetensors, vocab.json and merges.txt in {}.",
-                MODEL_BYTES as f64 / 1e9,
+                "{NOT_INSTALLED}. Download it (about {}, {LICENSE_NAME}) when LightCraft offers it, with `segment.model.download {{\"acknowledged\": true}}`, or put model.safetensors, vocab.json and merges.txt in {}.",
+                size_text(self.download_bytes()),
                 dir.display()
             )
         };
         Err(crate::EngineError::ModelMissing { model: crate::AiModel::Sam3, msg })
     }
 
+    /// [`Segmenter::require_model`] for selecting the object at a point: the text detector alone is not enough, and the
+    /// error says so ([`crate::AiModel::Sam3Objects`]) whether or not that one is there.
+    pub fn require_objects(&self) -> crate::Result<()> {
+        let missing = |msg: String| crate::EngineError::ModelMissing { model: crate::AiModel::Sam3Objects, msg };
+        match self.require_model() {
+            Err(crate::EngineError::ModelMissing { msg, .. }) => Err(missing(msg)),
+            Err(e) => Err(e),
+            Ok(_) if self.only_descriptions() => {
+                Err(missing(format!("The installed SAM 3 model selects from descriptions only. {NEEDS_WHOLE_MODEL}")))
+            }
+            Ok(_) => Ok(()),
+        }
+    }
+
     /// Start downloading the model (on a background thread; see `segment.model.download`).
-    /// `Ok(false)` when it is installed or downloading already.
-    pub fn start_download(&self, activity: &crate::activity::Activity) -> Result<bool, String> {
+    /// `Ok(false)` when it is installed or downloading already. The text detector alone is replaced. `agreed`: the
+    /// size the user was shown; when the mirrors changed since and another model would come, nothing starts.
+    pub fn start_download(&self, activity: &crate::activity::Activity, agreed: Option<u64>) -> Result<bool, String> {
         if !Self::AVAILABLE {
             return Err("AI masks are not available in this build".into());
         }
         let dir = self.dir.clone().ok_or("no folder is set for the SAM 3 model")?;
-        if self.installed() {
+        if self.ready(self.downloadable()) {
             return Ok(false);
         }
         #[cfg(feature = "sam")]
         {
-            let mirrors = self.mirrors();
-            if mirrors.is_empty() {
-                return Err(lightcraft_segment::fetch::no_mirrors_message());
+            let DownloadPlan { mirrors, files, options, bytes } = self.download_plan()?;
+            if agreed.is_some_and(|size| size != bytes) {
+                return Err(
+                    "the download locations changed: another SAM 3 model would be downloaded than the one offered. Look at the offer again.".into()
+                );
             }
-            self.download.start(lightcraft_segment::fetch::SAM3_FILES, mirrors, dir, lightcraft_segment::fetch::options(), activity, "SAM 3")
+            self.download.start(files, mirrors, dir, options, activity, "SAM 3")
         }
         #[cfg(not(feature = "sam"))]
         {
-            let _ = (dir, activity);
+            let _ = (dir, activity, agreed);
             Ok(false)
         }
     }
@@ -487,6 +722,60 @@ impl Segmenter {
         false
     }
 }
+
+/// Which files a download brings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DownloadKind {
+    Mirror,
+    Public,
+    Tokenizer,
+}
+
+impl DownloadKind {
+    fn bytes(self) -> u64 {
+        match self {
+            DownloadKind::Mirror => MODEL_BYTES,
+            DownloadKind::Public => PUBLIC_BYTES,
+            DownloadKind::Tokenizer => TOKENIZER_BYTES,
+        }
+    }
+
+    #[cfg(feature = "sam")]
+    fn files(self) -> &'static [lightcraft_segment::fetch::FileSpec<'static>] {
+        use lightcraft_segment::fetch;
+        match self {
+            DownloadKind::Mirror => fetch::SAM3_FILES,
+            DownloadKind::Public => fetch::PUBLIC_FILES,
+            DownloadKind::Tokenizer => fetch::TOKENIZER_FILES,
+        }
+    }
+}
+
+/// What [`Segmenter::start_download`] fetches.
+#[cfg(feature = "sam")]
+pub(crate) struct DownloadPlan {
+    pub mirrors: Vec<String>,
+    pub files: &'static [lightcraft_segment::fetch::FileSpec<'static>],
+    pub options: lightcraft_segment::fetch::Options,
+    /// What the user agrees to ([`Segmenter::download_bytes`]).
+    pub bytes: u64,
+}
+
+/// A download's size for messages: `1.7 GB`, or `1.4 MB` for the tokenizer files alone.
+pub fn size_text(bytes: u64) -> String {
+    if bytes < 100_000_000 { format!("{:.1} MB", bytes as f64 / 1e6) } else { format!("{:.1} GB", bytes as f64 / 1e9) }
+}
+
+/// Weights that hold the name of one tensor of the text detector and no click decoder (tests here and in the UI).
+#[doc(hidden)]
+pub fn detector_stand_in() -> Vec<u8> {
+    let header = br#"{"vision_encoder.backbone.embeddings.patch_embeddings.projection.weight":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
+    [&(header.len() as u64).to_le_bytes()[..], header, &[0; 4]].concat()
+}
+
+/// The smallest tokenizer files that load, by name (tests here and in the UI).
+#[doc(hidden)]
+pub const TOKENIZER_STAND_IN: [(&str, &str); 2] = [("vocab.json", r#"{"ab</w>":1}"#), ("merges.txt", "#version: 0.2\na b</w>\n")];
 
 /// Mix `v` into a 64-bit hash.
 #[cfg_attr(not(feature = "sam"), allow(dead_code))]
@@ -535,6 +824,43 @@ pub fn detail_region(seg: &SegMask, aspect: f64) -> Option<[f64; 4]> {
     let out = [x / a, y, (x + w) / a, y + h];
     // a region nearly the whole photo isn't worth a second pass
     ((out[2] - out[0]) * (out[3] - out[1]) < 0.8).then_some(out)
+}
+
+/// How far a zoomed pass has to agree with the selection it refines ([`agreement`]) to replace it. Below this the refined
+/// ones tried spread over what is around the object; above it they had its edges.
+#[cfg_attr(not(feature = "sam"), allow(dead_code))]
+const DETAIL_AGREES: f32 = 0.6;
+
+/// The coverage (0..1) of a mask's logit.
+#[cfg_attr(not(feature = "sam"), allow(dead_code))]
+fn coverage(logit: f32) -> f32 {
+    1.0 / (1.0 + (-logit).exp())
+}
+
+/// `seg`'s coverage of the part `region` of the photo, on a `side × side` grid over that part. `None` when damaged.
+#[cfg_attr(not(feature = "sam"), allow(dead_code))]
+fn coverage_in(seg: &SegMask, region: [f64; 4], side: usize) -> Option<Vec<f32>> {
+    let (logits, [x0, y0, x1, y1], n) = (seg.logits()?, seg.bounds()?, seg.side as usize);
+    let cells = |from: f64, to: f64, lo: f64, hi: f64| -> Vec<usize> {
+        let at = |i: usize| (from + (i as f64 + 0.5) / side as f64 * (to - from) - lo) / (hi - lo);
+        (0..side).map(|i| ((at(i) * n as f64).max(0.0) as usize).min(n - 1)).collect()
+    };
+    let (columns, rows) = (cells(region[0], region[2], x0, x1), cells(region[1], region[3], y0, y1));
+    let row = |y: &usize| columns.iter().map(|x| logits.get(y * n + x).map_or(0.0, |l| coverage(*l))).collect::<Vec<_>>();
+    Some(rows.iter().flat_map(row).collect())
+}
+
+/// How far the mask of `logits` is the one of coverage `before`, 0..1: what both cover over what either does. Coverage
+/// rather than outlines, or a mask the model is unsure of everywhere would do as well as a clear one.
+#[cfg_attr(not(feature = "sam"), allow(dead_code))]
+fn agreement(before: &[f32], logits: &[f32]) -> f32 {
+    let (mut both, mut either) = (0.0f32, 0.0f32);
+    for (b, l) in before.iter().zip(logits) {
+        let c = coverage(*l);
+        both += b.min(c);
+        either += b.max(c);
+    }
+    if either > 0.0 { both / either } else { 0.0 }
 }
 
 /// `shape` without its detail patches (what a detail pass was computed from)
@@ -683,7 +1009,7 @@ impl Session {
 
     /// Segment the object `clicks` pick on photo `id`, waiting for the model.
     pub fn segment_clicks(&mut self, id: PhotoId, clicks: &[Click]) -> Result<SegMask, String> {
-        self.segmenter.model_dir()?;
+        self.segmenter.require_objects().map_err(|e| e.to_string())?;
         if !clicks.iter().any(|c| c.include) {
             return Err("click the object to include it first".into());
         }
@@ -723,7 +1049,7 @@ impl Session {
     /// Background mode: queue Object clicks for component `comp` of mask `mask`; the result
     /// (clicks and segmentation, one undo step) is applied by [`Session::segment_poll`].
     pub(crate) fn segment_clicks_later(&mut self, id: PhotoId, mask: u32, comp: usize, hint: Vec<Point>, exclude: Vec<Point>) -> Result<(), String> {
-        self.segmenter.model_dir()?;
+        self.segmenter.require_objects().map_err(|e| e.to_string())?;
         if hint.is_empty() {
             return Err("click the object to include it first".into());
         }
@@ -776,7 +1102,7 @@ impl Session {
     /// the photo's main people / animals ([`worker::Kind::Subject`]), those the camera's `focus`
     /// falls on when the file records it; when the subject is neither, the object at `point`. In
     /// background mode [`Session::segment_poll`] applies the result; otherwise it is applied
-    /// before this returns.
+    /// before this returns, which says whether it is the estimate ([`Polled::estimated_subject`]).
     pub(crate) fn segment_subject_later(
         &mut self,
         id: PhotoId,
@@ -785,7 +1111,7 @@ impl Session {
         point: Point,
         focus: Option<Point>,
         invert: Option<bool>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         self.segmenter.model_dir()?;
         #[cfg(feature = "sam")]
         {
@@ -795,14 +1121,14 @@ impl Session {
             self.segmenter.subjects.insert((id, mask, comp), SubjectFill { request, invert, at: None });
             let tag = Tag::Subject { photo: id, mask, comp, point, request };
             if self.segmenter.background {
-                return self.segment_queue(id, kind, tag, None);
+                return self.segment_queue(id, kind, tag, None).map(|()| false);
             }
             let seg = self.segment_wait(id, kind, None)?;
             let mut polled = Polled::default();
-            self.apply_outcome(worker::Outcome { tag, result: Ok(seg), superseded: false, notice: None }, &mut polled);
+            self.apply_outcome(worker::Outcome { tag, result: Ok(seg), superseded: false, notice: None, weights: None }, &mut polled);
             match polled.messages.into_iter().next() {
                 Some(e) => Err(e),
-                None => Ok(()),
+                None => Ok(polled.estimated_subject),
             }
         }
         #[cfg(not(feature = "sam"))]
@@ -838,7 +1164,7 @@ impl Session {
         let Some(region) = detail_region(&seg, aspect) else { return Ok(false) };
         #[cfg(feature = "sam")]
         {
-            let kind = worker::Kind::Detail { prompt, region };
+            let kind = worker::Kind::Detail { prompt, region, seg };
             let tag = Tag::Detail { photo: id, mask, comp, shape: strip_detail(shape) };
             if self.segmenter.background {
                 if self.segmenter.detail_busy() {
@@ -847,7 +1173,7 @@ impl Session {
                 self.segment_queue(id, kind, tag, Some(region))?;
             } else {
                 let patch = self.segment_wait(id, kind, Some(region))?;
-                let outcome = worker::Outcome { tag, result: Ok(patch), superseded: false, notice: None };
+                let outcome = worker::Outcome { tag, result: Ok(patch), superseded: false, notice: None, weights: None };
                 let mut polled = Polled::default();
                 self.apply_outcome(outcome, &mut polled);
             }
@@ -855,7 +1181,7 @@ impl Session {
         }
         #[cfg(not(feature = "sam"))]
         {
-            let _ = (prompt, region, mask);
+            let _ = (prompt, region, seg, mask);
             Ok(false)
         }
     }
@@ -879,6 +1205,26 @@ impl Session {
             for k in stale {
                 self.segmenter.subjects.remove(&k);
             }
+        }
+    }
+
+    /// Fill the component waiting at `slot` with the estimate Subject makes without a model: nobody is in the photo, and the
+    /// model can't select at a point.
+    #[cfg(feature = "sam")]
+    fn estimate_subject(&mut self, (photo, mask, comp): (PhotoId, u32, usize), fill: SubjectFill, polled: &mut Polled) {
+        let Some(d) = self.develop_of(photo) else { return };
+        let mut d = (*d).clone();
+        let Some(c) = d.masks.iter_mut().find(|m| m.id == mask).and_then(|m| m.components.get_mut(comp)) else { return };
+        // (stored as the model-free tiles store it, so an inverted selection is listed as Background; Lens Blur's keeps
+        // its component's `invert`)
+        (c.shape, c.invert) = match fill.invert {
+            Some(true) => (MaskShape::Background, false),
+            Some(false) => (MaskShape::Subject, false),
+            None => (MaskShape::Subject, c.invert),
+        };
+        match self.set_develop(photo, d, "Find Subject") {
+            Ok(()) => (polled.changed, polled.estimated_subject) = (true, true),
+            Err(e) => polled.messages.push(e.to_string()),
         }
     }
 
@@ -953,7 +1299,7 @@ impl Session {
         #[cfg(feature = "sam")]
         {
             // (before draining: a worker that is idle now has sent everything)
-            let idle = self.segmenter.worker.pending() == 0;
+            let idle = self.segmenter.worker.settled();
             let generation = self.library_generation();
             let mut done = std::mem::take(&mut self.segmenter.deferred);
             done.extend(self.segmenter.results.1.try_iter().map(|outcome| (generation, outcome)));
@@ -976,7 +1322,14 @@ impl Session {
             // clicks a result just queued, the fallback of a Subject: the worker is busy again)
             // (a paste waiting on its own reply is not one of these clicks' replies)
             if idle && self.segmenter.worker.pending() == 0 && self.segmenter.deferred.is_empty() {
-                self.segmenter.pending.clear();
+                // (one at a time: dropping a component moves the clicks still in the list with theirs)
+                while let Some(lost) = self.segmenter.pending.pop() {
+                    // (one that was a Subject's fallback ends the Subject with it)
+                    let slot = (lost.photo, lost.mask, lost.comp);
+                    if let Some(fill) = self.segmenter.subjects.remove(&slot) {
+                        self.drop_waiting(slot, fill, &mut polled);
+                    }
+                }
             }
             self.poll_mask_paste(&mut polled);
             // (only now: a later outcome of this poll can have removed the mask again)
@@ -1020,6 +1373,10 @@ impl Session {
                         });
                     }
                     Err(e) => {
+                        // (a remote worker's model may have no click decoder, which only its answer tells)
+                        if let Some(f) = fill.filter(|_| e.contains(lightcraft_segment::NO_CLICK_DECODER)) {
+                            return self.estimate_subject((photo, mask, comp), f, polled);
+                        }
                         fill.into_iter().for_each(|f| self.drop_waiting((photo, mask, comp), f, polled));
                         return polled.messages.push(e);
                     }
@@ -1126,6 +1483,12 @@ impl Session {
                 let edge = *edge;
                 let seg = match found {
                     Some(seg) => seg,
+                    // neither a person nor an animal, and the installed model can't select at a point: the estimate
+                    // Subject makes without a model
+                    None if self.segmenter.only_descriptions() => {
+                        self.segmenter.subjects.remove(&slot);
+                        return self.estimate_subject(slot, fill, polled);
+                    }
                     // neither a person nor an animal: the object at the point (the fill stays
                     // for the clicks' result, which inverts Background)
                     None if self.segmenter.background => {
@@ -1154,6 +1517,7 @@ impl Session {
                                 };
                                 c.invert = fill.invert.unwrap_or(c.invert);
                             }
+                            Err(e) if e.contains(lightcraft_segment::NO_CLICK_DECODER) => return self.estimate_subject(slot, fill, polled),
                             Err(e) => {
                                 self.drop_waiting(slot, fill, polled);
                                 return polled.messages.push(e);
@@ -1214,14 +1578,17 @@ mod tests {
         let seg = seg_box(4, 0, 0, 4, 2);
         let tag = |mask, op: &str, invert| Tag::NewPrompt { photo, mask, op: op.into(), name: Some("Sky".into()), text: "sky".into(), invert };
         let mut polled = Polled::default();
-        s.apply_outcome(worker::Outcome { tag: tag(None, "add", false), result: Ok(None), superseded: false, notice: None }, &mut polled);
+        s.apply_outcome(
+            worker::Outcome { tag: tag(None, "add", false), result: Ok(None), superseded: false, notice: None, weights: None },
+            &mut polled,
+        );
         assert!(s.develop_of(photo).unwrap().masks.is_empty());
         assert!(polled.messages.iter().any(|m| m.contains("Nothing matching")));
         s.begin_interaction("Exposure").unwrap();
         s.segmenter
             .results
             .0
-            .send(worker::Outcome { tag: tag(None, "add", false), result: Ok(Some(seg.clone())), superseded: false, notice: None })
+            .send(worker::Outcome { tag: tag(None, "add", false), result: Ok(Some(seg.clone())), superseded: false, notice: None, weights: None })
             .unwrap();
         assert!(!s.segment_poll().changed);
         assert!(s.develop_of(photo).unwrap().masks.is_empty());
@@ -1236,7 +1603,7 @@ mod tests {
         assert!(matches!(&d.masks[0].components[0].shape, MaskShape::Prompt { text, seg: Some(stored), .. } if text == "sky" && stored == &seg));
         for op in ["add", "subtract", "intersect"] {
             s.apply_outcome(
-                worker::Outcome { tag: tag(Some(1), op, true), result: Ok(Some(seg.clone())), superseded: false, notice: None },
+                worker::Outcome { tag: tag(Some(1), op, true), result: Ok(Some(seg.clone())), superseded: false, notice: None, weights: None },
                 &mut polled,
             );
             let d = s.develop_of(photo).unwrap();
@@ -1253,7 +1620,7 @@ mod tests {
         // the job after which the model runs on the CPU (the GPU failed) says so
         let mut s = Session::with_demo();
         let notice = Some(worker::GPU_FAILED.to_string());
-        s.segmenter.results.0.send(worker::Outcome { tag: Tag::Prepare, result: Ok(None), superseded: false, notice }).unwrap();
+        s.segmenter.results.0.send(worker::Outcome { tag: Tag::Prepare, result: Ok(None), superseded: false, notice, weights: None }).unwrap();
         let polled = s.segment_poll();
         assert_eq!(polled.messages, vec![worker::GPU_FAILED.to_string()]);
         assert!(s.segment_poll().messages.is_empty(), "once");
@@ -1265,8 +1632,7 @@ mod tests {
         let d = std::env::temp_dir().join(format!("lc-sam3-subject-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join("model.safetensors"), b"\x10\x00\x00\x00\x00\x00\x00\x00{not json at all}").unwrap();
-        std::fs::write(d.join("vocab.json"), b"{}").unwrap();
-        std::fs::write(d.join("merges.txt"), b"#version: 0.2\n").unwrap();
+        TOKENIZER_STAND_IN.iter().for_each(|(name, text)| std::fs::write(d.join(name), text).unwrap());
         d
     }
 
@@ -1299,7 +1665,11 @@ mod tests {
             s.segmenter.subjects.insert((id, mask, 0), SubjectFill { request: 999, invert: Some(invert), at: None });
             let tag = Tag::Subject { photo: id, mask, comp: 0, point, request: 999 };
             let found = seg_box(20, 5, 5, 15, 15);
-            s.segmenter.results.0.send(worker::Outcome { tag, result: Ok(Some(found.clone())), superseded: false, notice: None }).unwrap();
+            s.segmenter
+                .results
+                .0
+                .send(worker::Outcome { tag, result: Ok(Some(found.clone())), superseded: false, notice: None, weights: None })
+                .unwrap();
             let start = std::time::Instant::now();
             loop {
                 let _ = s.segment_poll();
@@ -1340,7 +1710,7 @@ mod tests {
         }
         for (comp, request) in [(0, 998), (1, 999)] {
             let tag = Tag::Subject { photo: id, mask, comp, point, request };
-            s.segmenter.results.0.send(worker::Outcome { tag, result: Ok(None), superseded: false, notice: None }).unwrap();
+            s.segmenter.results.0.send(worker::Outcome { tag, result: Ok(None), superseded: false, notice: None, weights: None }).unwrap();
         }
         let _ = s.segment_poll();
         for comp in [0, 1] {
@@ -1390,7 +1760,11 @@ mod tests {
             s.begin_interaction("Exposure").unwrap();
             s.segmenter.pending.push(PendingClicks { photo, mask, comp: 0, hint: hint.clone(), exclude: vec![], sent_as: 0 });
             let tag = Tag::Clicks { photo, mask, comp: 0, hint: hint.clone(), exclude: vec![] };
-            s.segmenter.results.0.send(worker::Outcome { tag, result: Ok(Some(new_seg.clone())), superseded: false, notice: None }).unwrap();
+            s.segmenter
+                .results
+                .0
+                .send(worker::Outcome { tag, result: Ok(Some(new_seg.clone())), superseded: false, notice: None, weights: None })
+                .unwrap();
 
             let polled = s.segment_poll();
             assert!(!polled.changed && polled.refine.is_none());
@@ -1438,7 +1812,7 @@ mod tests {
                 (Tag::Detail { photo, mask: 1, comp: 1, shape: detail_shape }, patch.clone(), false),
                 (Tag::Subject { photo, mask: 1, comp: 0, point, request: 1 }, selection.clone(), true),
             ] {
-                s.segmenter.results.0.send(worker::Outcome { tag, result: Ok(Some(seg)), superseded: false, notice: None }).unwrap();
+                s.segmenter.results.0.send(worker::Outcome { tag, result: Ok(Some(seg)), superseded: false, notice: None, weights: None }).unwrap();
                 assert!(!s.segment_poll().changed);
                 assert_eq!(s.segmenter.busy(), selection_pending);
             }
@@ -1484,7 +1858,7 @@ mod tests {
         let point = Point::new(0.5, 0.5);
         let send = |s: &mut Session, request, result| {
             let tag = Tag::Subject { photo: id, mask: 5, comp: 0, point, request };
-            s.segmenter.results.0.send(worker::Outcome { tag, result, superseded: false, notice: None }).unwrap();
+            s.segmenter.results.0.send(worker::Outcome { tag, result, superseded: false, notice: None, weights: None }).unwrap();
             s.segment_poll()
         };
         // the latest request is 2: request 1's result is stale
@@ -1533,7 +1907,7 @@ mod tests {
         let point = Point::new(0.5, 0.5);
         let send = |s: &mut Session, comp, request, result| {
             let tag = Tag::Subject { photo: id, mask: 4, comp, point, request };
-            s.segmenter.results.0.send(worker::Outcome { tag, result, superseded: false, notice: None }).unwrap();
+            s.segmenter.results.0.send(worker::Outcome { tag, result, superseded: false, notice: None, weights: None }).unwrap();
             s.segment_poll()
         };
         send(&mut s, 1, 10, Err("boom".into()));
@@ -1619,7 +1993,11 @@ mod tests {
         // a plain Object mask at the same id and component, waiting for its first click
         with_mask(&mut s);
         let tag = Tag::Subject { photo: id, mask: 8, comp: 0, point: Point::new(0.5, 0.5), request: 20 };
-        s.segmenter.results.0.send(worker::Outcome { tag, result: Ok(Some(seg_box(20, 5, 5, 15, 15))), superseded: false, notice: None }).unwrap();
+        s.segmenter
+            .results
+            .0
+            .send(worker::Outcome { tag, result: Ok(Some(seg_box(20, 5, 5, 15, 15))), superseded: false, notice: None, weights: None })
+            .unwrap();
         assert!(!s.segment_poll().changed);
         let c = s.develop_of(id).unwrap().masks.last().unwrap().components[0].clone();
         assert_eq!((c.shape, c.invert), (waiting(), false), "the Object mask is untouched");
@@ -1692,7 +2070,7 @@ mod tests {
         let send = |s: &mut Session, result| {
             s.segmenter.subjects.insert((id, 3, 0), SubjectFill { request: 7, invert: None, at: None });
             let tag = Tag::Subject { photo: id, mask: 3, comp: 0, point, request: 7 };
-            s.segmenter.results.0.send(worker::Outcome { tag, result, superseded: false, notice: None }).unwrap();
+            s.segmenter.results.0.send(worker::Outcome { tag, result, superseded: false, notice: None, weights: None }).unwrap();
             s.segment_poll()
         };
         let shape = |s: &Session| s.develop_of(id).unwrap().masks[0].components[0].shape.clone();
@@ -1710,6 +2088,173 @@ mod tests {
         assert_eq!(shape(&s), before);
         // an error reaches the user
         assert_eq!(send(&mut s, Err("boom".into())).messages, vec!["boom".to_string()]);
+    }
+
+    /// A remote worker without the click decoder tells so only when it is asked for the object at a point: Subject still
+    /// becomes the estimate, instead of going away. While that is open, the model stays.
+    #[cfg(feature = "sam")]
+    #[test]
+    fn a_refused_click_for_a_subject_falls_back_to_the_estimate() {
+        let dir = looks_installed("refused-click");
+        let mut s = Session::with_demo();
+        s.segmenter.background = true;
+        s.segmenter.dir = Some(dir.clone());
+        let id = s.active().unwrap();
+        s.execute("mask.add", &serde_json::json!({"kind": "background"})).unwrap();
+        let mask = s.develop_of(id).unwrap().masks[0].id;
+        let at = Point::new(0.5, 0.5);
+        s.segmenter.subjects.insert((id, mask, 0), SubjectFill { request: 999, invert: Some(true), at: Some(at) });
+        assert!(s.segmenter.in_use());
+        assert!(s.segmenter.remove_files().is_err() && dir.join("vocab.json").exists());
+        s.segmenter.pending.push(PendingClicks { photo: id, mask, comp: 0, hint: vec![at], exclude: vec![], sent_as: 0 });
+        let tag = Tag::Clicks { photo: id, mask, comp: 0, hint: vec![at], exclude: vec![] };
+        let refused = Err(format!("Remote SAM 3 failed: SAM 3 model: {}; and so on", lightcraft_segment::NO_CLICK_DECODER));
+        let mut polled = Polled::default();
+        s.apply_outcome(worker::Outcome { tag, result: refused, superseded: false, notice: None, weights: None }, &mut polled);
+        let c = s.develop_of(id).unwrap().masks[0].components[0].clone();
+        assert_eq!((c.shape, c.invert), (MaskShape::Background, false));
+        assert!(polled.estimated_subject && polled.messages.is_empty(), "{:?}", polled.messages);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A Subject's click whose answer never comes ends the Subject: nothing waits for it any more, so the model can go.
+    #[cfg(feature = "sam")]
+    #[test]
+    fn a_lost_click_for_a_subject_does_not_keep_the_model() {
+        let dir = looks_installed("lost-click");
+        let mut s = Session::with_demo();
+        s.segmenter.background = true;
+        s.segmenter.dir = Some(dir.clone());
+        let id = s.active().unwrap();
+        s.execute("mask.add", &serde_json::json!({"kind": "background"})).unwrap();
+        let mask = s.develop_of(id).unwrap().masks[0].id;
+        let at = Point::new(0.5, 0.5);
+        // (the request `mask.add` queued has to end first)
+        while !s.segmenter.worker.settled() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let _ = s.segmenter.results.1.try_iter().count();
+        s.segmenter.subjects.insert((id, mask, 0), SubjectFill { request: 999, invert: Some(true), at: Some(at) });
+        s.segmenter.pending.push(PendingClicks { photo: id, mask, comp: 0, hint: vec![at], exclude: vec![], sent_as: 0 });
+        s.segment_poll();
+        assert!(s.segmenter.subjects.is_empty() && s.segmenter.pending.is_empty());
+        assert!(s.develop_of(id).unwrap().masks.is_empty(), "the half-made mask went with it");
+        assert!(s.segmenter.remove_files().is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Two lost clicks of one mask both end their Subject, in whichever order they are waiting: the first component to go
+    /// moves the other one.
+    #[cfg(feature = "sam")]
+    #[test]
+    fn lost_clicks_for_two_subjects_of_a_mask_end_both() {
+        use lightcraft_develop::{Mask, MaskComponent, MaskOp};
+        for order in [[0, 1], [1, 0]] {
+            let mut s = Session::with_demo();
+            s.segmenter.background = true;
+            let id = s.active().unwrap();
+            let waiting = MaskShape::Object { hint: vec![], exclude: vec![], seg: None, detail: vec![], edge: 0.0 };
+            let brush = MaskShape::Brush { strokes: vec![] };
+            let comp = |shape: &MaskShape| MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: shape.clone() };
+            let mut d = (*s.develop_of(id).unwrap()).clone();
+            d.masks.push(Mask { id: 4, components: vec![comp(&waiting), comp(&waiting), comp(&brush)], ..Default::default() });
+            s.set_develop(id, d, "test").unwrap();
+            let at = Point::new(0.5, 0.5);
+            for comp in order {
+                s.segmenter.subjects.insert((id, 4, comp), SubjectFill { request: 10 + comp as u64, invert: Some(true), at: Some(at) });
+                s.segmenter.pending.push(PendingClicks { photo: id, mask: 4, comp, hint: vec![at], exclude: vec![], sent_as: comp });
+            }
+            s.segment_poll();
+            assert!(s.segmenter.subjects.is_empty() && s.segmenter.pending.is_empty(), "{order:?}");
+            let left: Vec<_> = s.develop_of(id).unwrap().masks[0].components.iter().map(|c| c.shape.clone()).collect();
+            assert_eq!(left, [brush], "{order:?}: only the waiting components go");
+        }
+    }
+
+    /// Nobody in the photo and no click decoder: Subject and Background become the estimates made without a model, under
+    /// their own names, and the poll says so.
+    #[cfg(feature = "sam")]
+    #[test]
+    fn a_subject_that_is_nobody_falls_back_to_the_estimate_without_the_click_decoder() {
+        let dir = looks_installed("estimate");
+        std::fs::write(dir.join("model.safetensors"), detector_stand_in()).unwrap();
+        for (kind, invert, shape) in [("subject", false, MaskShape::Subject), ("background", true, MaskShape::Background)] {
+            let mut s = Session::with_demo();
+            s.segmenter.background = true;
+            s.segmenter.dir = Some(dir.clone());
+            let id = s.active().unwrap();
+            s.execute("mask.add", &serde_json::json!({"kind": kind})).unwrap();
+            let mask = s.develop_of(id).unwrap().masks[0].id;
+            // (a newer request: the worker's own, failing on this stand-in, is stale)
+            s.segmenter.subjects.insert((id, mask, 0), SubjectFill { request: 999, invert: Some(invert), at: None });
+            let tag = Tag::Subject { photo: id, mask, comp: 0, point: Point::new(0.5, 0.5), request: 999 };
+            let mut polled = Polled::default();
+            s.apply_outcome(worker::Outcome { tag, result: Ok(None), superseded: false, notice: None, weights: None }, &mut polled);
+            let c = s.develop_of(id).unwrap().masks[0].components[0].clone();
+            assert_eq!((c.shape, c.invert), (shape, false), "{kind}");
+            assert!(polled.estimated_subject && polled.messages.is_empty(), "{kind}: {:?}", polled.messages);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A zoomed-in detail pass reads the model's files like any other request: removing them while one is queued or
+    /// running is refused, and `segment.model.status` says so (the Settings button follows it).
+    #[cfg(feature = "sam")]
+    #[test]
+    fn a_running_detail_pass_keeps_the_model_files() {
+        use std::sync::atomic::Ordering;
+        let dir = std::env::temp_dir().join(format!("lc-sam3-detail-busy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("vocab.json"), b"{}").unwrap();
+        let mut s = Session::with_demo();
+        s.segmenter.dir = Some(dir.clone());
+        // (a detail pass is counted apart from other requests: only `detail` is raised)
+        s.segmenter.worker.shared.detail.store(1, Ordering::SeqCst);
+        assert!(s.segmenter.detail_busy() && !s.segmenter.busy());
+        let st = s.execute("segment.model.status", &serde_json::json!({})).unwrap();
+        assert_eq!(st["detailBusy"], true, "{st}");
+        let e = s.execute("segment.model.remove", &serde_json::json!({"id": "sam3"})).unwrap_err().to_string();
+        assert!(e.contains("in use"), "{e}");
+        assert!(dir.join("vocab.json").is_file(), "a refused call removes nothing");
+        s.segmenter.worker.shared.detail.store(0, Ordering::SeqCst);
+        let r = s.execute("segment.model.remove", &serde_json::json!({"id": "sam3"})).unwrap();
+        assert_eq!(r["removed"].as_array().map(Vec::len), Some(1), "{r}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A worker that is idle still holds the model it loaded (it unloads after ten minutes): Remove ends the worker
+    /// first, so the worker no longer holds the files when they are deleted.
+    #[cfg(feature = "sam")]
+    #[test]
+    fn remove_unloads_an_idle_worker_before_deleting_the_weights() {
+        let dir = std::env::temp_dir().join(format!("lc-sam3-remove-idle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("vocab.json"), b"{}").unwrap();
+        let mut s = Session::with_demo();
+        s.segmenter.dir = Some(dir.clone());
+        // (the token stands for the model: the worker keeps it until it unloads)
+        let token = std::sync::Arc::new(());
+        let job = worker::Job {
+            dir: dir.clone(),
+            cpu: false,
+            key: 1,
+            render: None,
+            missing: None,
+            kind: worker::Kind::Hold(token.clone()),
+            tag: Tag::Prepare,
+            reply: s.segmenter.results.0.clone(),
+        };
+        s.segmenter.worker.submit(job).unwrap();
+        s.segmenter.results.1.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+        assert!(!s.segmenter.busy() && !s.segmenter.detail_busy());
+        assert_eq!(std::sync::Arc::strong_count(&token), 2, "the idle worker still holds it");
+        let r = s.execute("segment.model.remove", &serde_json::json!({"id": "sam3"})).unwrap();
+        assert_eq!(std::sync::Arc::strong_count(&token), 1, "the worker let go before the files were deleted: {r}");
+        assert_eq!(r["bytes"], 2, "{r}");
+        assert!(!dir.join("vocab.json").exists());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn seg_box(side: usize, x0: usize, y0: usize, x1: usize, y1: usize) -> SegMask {
@@ -1734,6 +2279,21 @@ mod tests {
         assert!(w / h <= 2.0 + 1e-9, "{w} × {h}");
         // a hostile aspect ratio stays sane
         assert!(detail_region(&seg_box(100, 40, 45, 50, 55), f64::NAN).is_some_and(|r| r.iter().all(|v| v.is_finite())));
+    }
+
+    /// A zoomed pass replaces the selection with the same object at a finer edge, not with all that is in view, nor with
+    /// a mask it is unsure of (a sun in haze became its whole surroundings).
+    #[test]
+    fn a_detail_pass_has_to_find_the_selected_object() {
+        let region = [0.3, 0.35, 0.7, 0.65];
+        let before = coverage_in(&seg_box(100, 40, 45, 60, 55), region, 60).unwrap();
+        let mask = |inside: f32, outside: f32, grow: usize| -> Vec<f32> {
+            let object = |i: usize| (15 - grow..45 + grow).contains(&(i % 60)) && (20 - grow..40 + grow).contains(&(i / 60));
+            (0..60 * 60).map(|i| if object(i) { inside } else { outside }).collect()
+        };
+        assert!(agreement(&before, &mask(8.0, -8.0, 1)) > DETAIL_AGREES);
+        assert!(agreement(&before, &mask(8.0, 8.0, 0)) < DETAIL_AGREES, "all in view");
+        assert!(agreement(&before, &mask(0.5, -1.0, 0)) < DETAIL_AGREES, "unsure");
     }
 
     #[test]

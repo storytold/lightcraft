@@ -40,12 +40,20 @@ fn bytes_to_unicode() -> [char; 256] {
 }
 
 impl Tokenizer {
-    /// From `vocab.json` and `merges.txt` in `dir`.
+    /// From `vocab.json` and `merges.txt` in `dir`. An error when either holds no entries: every word would then become
+    /// the end token, or single letters.
     pub fn load(dir: &Path) -> Result<Self> {
         let read = |name: &str| std::fs::read_to_string(dir.join(name)).map_err(|e| Error::Model(format!("{name}: {e}")));
         let vocab: HashMap<String, u32> = serde_json::from_str(&read("vocab.json")?).map_err(|e| Error::Model(format!("vocab.json: {e}")))?;
         let merges = read("merges.txt")?;
-        Ok(Self::new(vocab, &merges))
+        let t = Self::new(vocab, &merges);
+        if t.vocab.is_empty() {
+            return Err(Error::Model("vocab.json: the vocabulary is empty".into()));
+        }
+        if t.ranks.is_empty() {
+            return Err(Error::Model("merges.txt: the merge table is empty".into()));
+        }
+        Ok(t)
     }
 
     pub fn new(vocab: HashMap<String, u32>, merges: &str) -> Self {

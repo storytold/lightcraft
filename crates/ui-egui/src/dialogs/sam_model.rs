@@ -31,7 +31,11 @@ fn sam_button(ui: &mut egui::Ui, id: &str, label: &str) -> bool {
 /// Render a download snapshot without starting work. Cancellation stays with the caller.
 fn sam_download(ui: &mut egui::Ui, d: &lightcraft_engine::segment::DownloadStatus) -> bool {
     let gb = |b: u64| b as f64 / 1e9;
-    let text = format!("{:.2} / {:.2} GB · {}", gb(d.done), gb(d.total), d.file);
+    let size = lightcraft_engine::segment::size_text;
+    // the tokenizer files alone would read "0.00 / 0.00 GB"
+    let amount =
+        if d.total < 100_000_000 { format!("{} / {}", size(d.done), size(d.total)) } else { format!("{:.2} / {:.2} GB", gb(d.done), gb(d.total)) };
+    let text = format!("{amount} · {}", d.file);
     // Keep the shared app progress renderer and its established automation/accessibility contract.
     let mut progress = crate::progress::Progress::new(crate::progress::fraction_of(d.done, d.total)).label(text);
     if !measuring(ui) {
@@ -49,11 +53,30 @@ fn sam_download(ui: &mut egui::Ui, d: &lightcraft_engine::segment::DownloadStatu
     cancel
 }
 
-/// No SAM 3 model, no download running and nowhere to download it from: installing it by hand is
-/// all the dialog can offer.
-pub(super) fn sam_by_hand(sam: &lightcraft_engine::segment::Segmenter) -> bool {
-    !sam.installed() && !sam.download_status().running && sam.mirrors().is_empty()
+/// The kind of mask a SAM 3 dialog is for: the one it starts afterwards, or `object` for anything else that selects the
+/// object at a point.
+pub(super) fn needed_for(then: Option<&(String, String)>, objects: bool) -> Option<&str> {
+    if objects { Some("object") } else { then.map(|(kind, _)| kind.as_str()) }
 }
+
+/// Whether the dialog, opened for the mask kind `then` (`None`: for the model itself), is about the whole model, which
+/// selects at a point as the text detector alone does not: an Object mask needs it, and with that detector installed and
+/// a place to download from, it is what is left to get.
+pub(super) fn wants_objects(sam: &lightcraft_engine::segment::Segmenter, then: Option<&str>) -> bool {
+    match then {
+        Some(kind) => kind == "object",
+        None => sam.only_descriptions() && sam.downloadable(),
+    }
+}
+
+/// The model asked for isn't there, no download runs and none can bring it: installing it by hand is all the dialog can
+/// offer.
+pub(super) fn sam_by_hand(sam: &lightcraft_engine::segment::Segmenter, objects: bool) -> bool {
+    !sam.ready(objects) && !sam.download_status().running && !sam.downloadable()
+}
+
+/// Where Meta gives access to the whole model.
+const SAM_PAGE: &str = "https://huggingface.co/facebook/sam3";
 
 /// The model installation guide.
 const SAM_HELP: &str = "https://github.com/storytold/lightcraft/blob/main/docs/ai-masks.md#getting-the-model";
@@ -86,64 +109,109 @@ pub(crate) fn show_model_folder(app: &mut LightcraftApp) -> Result<serde_json::V
     Ok(json!({"path": path}))
 }
 
-/// The SAM 3 dialog: what the model is, its size and licence, and the download's progress.
-pub(super) fn sam_model_body(app: &mut LightcraftApp, ui: &mut egui::Ui, error: Option<&str>) {
-    use lightcraft_engine::segment::{LICENSE_NAME, LICENSE_URL, MODEL_BYTES};
-    let t = Tokens::get(ui.ctx());
-    let seg = &app.session.segmenter;
-    let d = seg.download_status();
-    if seg.installed() {
-        ui.label(crate::i18n::tr("The SAM 3 model is installed: Object and Describe masks are ready."));
-        return;
-    }
-    let gb = |b: u64| b as f64 / 1e9;
-    ui.label(crate::i18n::tr(
-        "Object and Describe masks use SAM 3, Meta's segmentation model. It isn't part of LightCraft, and everything else works without it.",
-    ));
-    let dir = seg.dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default();
-    ui.label(format!("{} {:.1} GB, {} {dir}", crate::i18n::tr("A one-time download of about"), gb(MODEL_BYTES), crate::i18n::tr("saved in")));
+/// The licence and what taking the model means.
+fn sam_license(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    use lightcraft_engine::segment::{LICENSE_NAME, LICENSE_URL};
     ui.label(
         egui::RichText::new(format!(
             "{} {LICENSE_NAME} — {}",
             crate::i18n::tr("Licence:"),
             crate::i18n::tr("Meta's terms, not LightCraft's. Downloading it means accepting them.")
         ))
-        .color(t.text_label),
+        .color(Tokens::get(ui.ctx()).text_label),
     );
     if sam_link(ui, "link:samLicense", "Read the SAM License", LICENSE_URL) {
         let _ = crate::links::open(app, LICENSE_URL);
     }
+}
+
+/// What a download of `bytes` takes, and where it goes.
+fn sam_size(app: &LightcraftApp, ui: &mut egui::Ui, bytes: u64) {
+    let dir = app.session.segmenter.dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default();
+    let size = lightcraft_engine::segment::size_text(bytes);
+    ui.label(format!("{} {size}, {} {dir}", crate::i18n::tr("A one-time download of about"), crate::i18n::tr("saved in")));
+}
+
+/// Getting the whole model from Meta, step by step, with the page, the folder and the guide a click away.
+fn sam_steps(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    ui.label(crate::i18n::tr("1. On Meta's model page, sign in to Hugging Face (a free account) and accept the licence."));
+    if sam_link(ui, "link:samPage", "Open Meta's Model Page", SAM_PAGE) {
+        open_link(app, ui, SAM_PAGE);
+    }
+    ui.label(crate::i18n::tr("2. Wait for Meta to approve the request. The page says when you have access."));
+    ui.label(crate::i18n::tr("3. From the page's Files tab, download model.safetensors, vocab.json and merges.txt."));
+    ui.label(crate::i18n::tr("4. Put the three files in the model folder. They work as soon as they are there."));
+    sam_folder(app, ui);
+}
+
+fn open_link(app: &mut LightcraftApp, ui: &egui::Ui, url: &str) {
+    if let Err(e) = crate::links::open(app, url) {
+        app.toast(ui.ctx(), e);
+    }
+}
+
+/// The model folder and the installation guide: the way by hand, there also when a download is offered (it can fail for
+/// good, where Hugging Face is blocked, say).
+fn sam_folder(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    ui.horizontal_wrapped(|ui| {
+        if app.session.segmenter.dir.is_some()
+            && crate::menus::ui_enabled(app, "app.openSamModelFolder")
+            && sam_button(ui, "button:samFolder", crate::menus::reveal_label())
+            && let Err(e) = app.run("app.openSamModelFolder", json!({}))
+        {
+            app.toast_error(ui.ctx(), e);
+        }
+        if sam_link(ui, "link:samHelp", "How to install the model", SAM_HELP) {
+            open_link(app, ui, SAM_HELP);
+        }
+    });
+}
+
+/// The SAM 3 dialog: what the model is, its size and licence, and the download's progress, or how to get it by hand.
+/// `then`: the kind of mask it was opened for ([`needed_for`]), `None` for the model itself.
+pub(super) fn sam_model_body(app: &mut LightcraftApp, ui: &mut egui::Ui, then: Option<&str>, error: Option<&str>) {
+    use lightcraft_engine::segment::MODEL_BYTES;
+    let t = Tokens::get(ui.ctx());
     let seg = &app.session.segmenter;
+    let objects = wants_objects(seg, then);
+    let d = seg.download_status();
+    let only_descriptions = seg.only_descriptions();
     if d.running {
+        ui.label(crate::i18n::tr("LightCraft is downloading SAM 3, Meta's segmentation model."));
         ui.add_space(craft::ui::runtime::env::Env::of(ui).tokens.space.gap.row);
         if sam_download(ui, &d) {
             app.session.segmenter.cancel_download();
         }
         return;
     }
-    if seg.mirrors().is_empty() {
-        // nothing to download from: say how to install it by hand, with the folder and the guide a click away
-        let dir = seg.dir.clone();
-        ui.label(
-            egui::RichText::new(crate::i18n::tr(
-                "This build can't download the model yet. To install it by hand, put model.safetensors, vocab.json and merges.txt from Meta's facebook/sam3 in the folder above: Object and Describe work as soon as they are there.",
-            ))
-            .color(t.text_dim),
-        );
-        ui.horizontal_wrapped(|ui| {
-            if dir.is_some()
-                && crate::menus::ui_enabled(app, "app.openSamModelFolder")
-                && sam_button(ui, "button:samFolder", crate::menus::reveal_label())
-                && let Err(e) = app.run("app.openSamModelFolder", json!({}))
-            {
-                app.toast_error(ui.ctx(), e);
-            }
-            if sam_link(ui, "link:samHelp", "How to install the model", SAM_HELP)
-                && let Err(e) = crate::links::open(app, SAM_HELP)
-            {
-                app.toast(ui.ctx(), e);
-            }
-        });
+    if seg.ready(objects) {
+        ui.label(crate::i18n::tr(crate::app::sam_installed_text(only_descriptions)));
+        // opened for the model itself: what is left to get
+        if only_descriptions && then.is_none() {
+            ui.label(crate::i18n::tr(
+                "Object masks, and Subject on photos without people or animals, need the whole model. It replaces the installed one.",
+            ));
+            sam_size(app, ui, MODEL_BYTES);
+            sam_license(app, ui);
+            sam_steps(app, ui);
+        }
+        return;
+    }
+    if seg.downloadable() {
+        // (kept from the first look until it is agreed to or refused, and shown as kept: a press agrees to what was on
+        // screen, and the engine refuses it when the download is another one by then)
+        let offer = *app.ui.sam_offered.get_or_insert(seg.download_bytes());
+        ui.label(crate::i18n::tr(
+            "Object and Describe masks use SAM 3, Meta's segmentation model. It isn't part of LightCraft, and everything else works without it.",
+        ));
+        sam_size(app, ui, offer);
+        sam_license(app, ui);
+        sam_folder(app, ui);
+    } else {
+        ui.label(crate::i18n::tr("Object masks need the whole SAM 3 model, Meta's segmentation model. LightCraft can't download it for you: Meta gives access to each person."));
+        sam_size(app, ui, MODEL_BYTES);
+        sam_license(app, ui);
+        sam_steps(app, ui);
     }
     if let Some(e) = error.map(str::to_string).or(d.error) {
         ui.label(egui::RichText::new(format!("{} {e}", crate::i18n::tr("The download didn't work:"))).color(t.error));

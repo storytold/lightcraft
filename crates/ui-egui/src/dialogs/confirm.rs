@@ -164,15 +164,24 @@ fn confirm_here(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_json::Val
             }
             Ok(serde_json::Value::Null)
         }
-        Dialog::SamModel { then, .. } => {
-            if app.session.segmenter.installed() {
+        Dialog::SamModel { then, objects, .. } => {
+            let sam = &app.session.segmenter;
+            let objects = super::wants_objects(sam, super::needed_for(then.as_ref(), *objects));
+            if sam.ready(objects) {
                 // installed: start what the user was doing
                 if let Some((kind, op)) = then {
                     crate::panels::masking::begin_ai(app, kind, op)?;
                 }
                 return Ok(serde_json::Value::Null);
             }
-            let r = app.run("segment.model.download", json!({"acknowledged": true}));
+            // (what the dialog showed: should the mirrors have changed since, the engine refuses. Refused or started, that
+            // offer is over: nothing can be agreed to until the dialog has shown the next one)
+            let bytes = app.ui.sam_offered.take();
+            if bytes.is_none() && app.session.segmenter.downloadable() {
+                return Err("the size of the download has not been shown yet: look at the offer first".into());
+            }
+            // (no offer and nowhere to download from: the engine says what to set)
+            let r = app.run("segment.model.download", json!({"acknowledged": true, "sizeBytes": bytes.unwrap_or(0)}));
             if r.is_ok() {
                 app.ui.sam_downloading = true;
             }

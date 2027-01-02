@@ -13,7 +13,7 @@
 //! `lightcraft-gpu`'s wgpu kernels, unless the GPU is switched off (`LIGHTCRAFT_GPU=0`,
 //! `LIGHTCRAFT_GPU_BACKEND=off`, or Settings ▸ Performance ▸ Use the GPU for rendering, as for AI
 //! Denoise and faces); a GPU that can't be used or fails on a photo leaves the backbone to the CPU.
-//! Settings ▸ Performance ▸ AI masks ▸ CPU ([`Job::cpu`]) puts all of it on the CPU, on every
+//! Settings ▸ AI Masks ▸ CPU ([`Job::cpu`]) puts all of it on the CPU, on every
 //! platform, and so do `LIGHTCRAFT_GPU=0` and `LIGHTCRAFT_GPU_BACKEND=off` (Metal included, as
 //! for AI Denoise and the face models).
 //!
@@ -38,7 +38,7 @@ use lightcraft_segment::{
     remote::{self, Operation, Request, text_logits},
 };
 
-use super::{Input, Prompt, Tag};
+use super::{DETAIL_AGREES, Input, Prompt, Tag, agreement, coverage_in};
 use crate::media::RenderJob;
 
 /// Unload the model after this long without a request.
@@ -57,10 +57,12 @@ pub enum Kind {
     Subject {
         focus: Option<(f32, f32)>,
     },
-    /// A zoomed-in pass over `region` (normalized) of the photo, rendered by the job's `render`.
+    /// A zoomed-in pass over `region` (normalized) of the photo, rendered by the job's `render`, that refines the
+    /// selection `seg`. No result: it found something else there.
     Detail {
         prompt: Prompt,
         region: [f64; 4],
+        seg: SegMask,
     },
     /// Panics (tests of the worker's recovery).
     #[cfg(test)]
@@ -71,13 +73,19 @@ pub enum Kind {
     FailOnGpu {
         panic: bool,
     },
+    /// Keeps the token in the worker's state, like the model it holds open (tests of [`Worker::unload`]).
+    #[cfg(test)]
+    Hold(Arc<()>),
+    /// Keeps the worker busy until the sender of the channel sends or is dropped (tests of a stop in progress).
+    #[cfg(test)]
+    Gate(Arc<std::sync::Mutex<mpsc::Receiver<()>>>),
 }
 
 /// One request.
 pub struct Job {
     /// The model folder.
     pub dir: PathBuf,
-    /// The user chose the CPU for SAM 3 (Settings ▸ Performance ▸ AI masks).
+    /// The user chose the CPU for SAM 3 (Settings ▸ AI Masks).
     pub cpu: bool,
     /// Which photo and look the request is about (the encode cache's key).
     pub key: u64,
@@ -98,6 +106,8 @@ pub struct Outcome {
     pub superseded: bool,
     /// Something the user should know besides the result ([`GPU_FAILED`]).
     pub notice: Option<String>,
+    /// Which model files answered (for a remote worker, the local ones when it did).
+    pub weights: Stamp,
 }
 
 /// The notice of the job after which the model runs on the CPU.
@@ -142,6 +152,8 @@ impl From<lightcraft_segment::Error> for Failure {
 /// Counters the session reads without locking.
 #[derive(Default)]
 pub struct Shared {
+    /// A finished job is no longer pending and its reply is not out yet.
+    sending: AtomicBool,
     /// Requests other than detail passes, queued or running.
     pub pending: AtomicUsize,
     /// Detail passes queued or running.
@@ -155,7 +167,7 @@ pub struct Shared {
 }
 
 /// Where the model runs, and how long the last photo took (`segment.model.status` → `backend`,
-/// Settings ▸ Performance ▸ AI masks).
+/// Settings ▸ AI Masks).
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Backend {
@@ -336,6 +348,12 @@ impl Worker {
         if self.dead() { 0 } else { self.shared.pending.load(Ordering::SeqCst) }
     }
 
+    /// No request is queued or running, and every reply is out.
+    pub fn settled(&self) -> bool {
+        // (in this order: a job raises `sending` before it stops being pending)
+        self.pending() == 0 && !self.shared.sending.load(Ordering::SeqCst)
+    }
+
     pub fn detail(&self) -> usize {
         if self.dead() { 0 } else { self.shared.detail.load(Ordering::SeqCst) }
     }
@@ -353,13 +371,41 @@ impl Worker {
         self.shared.backend.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
+    /// Stop the (idle) worker thread and wait, up to `wait`, until it has ended: it drops the model
+    /// when it does, so the model's files are no longer held open (the system keeps a deleted
+    /// file's space while a program has it open). The next request starts a new thread.
+    pub fn unload(&mut self, wait: Duration) -> Result<(), String> {
+        // (the thread sees the channel close, finishes what it has queued and returns)
+        self.tx = None;
+        let Some(thread) = self.thread.take() else { return Ok(()) };
+        let t = web_time::Instant::now();
+        while !thread.is_finished() {
+            if t.elapsed() >= wait {
+                self.thread = Some(thread);
+                return Err("the SAM 3 model is still in use (it did not unload in time); try again in a moment".into());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // (a worker that panicked has dropped its model all the same)
+        let _ = thread.join();
+        self.shared.loaded.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
     /// Queue `job`; returns at once.
     pub fn submit(&mut self, job: Job) -> Result<(), String> {
         if self.dead() {
             // a thread that ended took its counters' meaning with it
             self.tx = None;
-            self.thread = None;
+            if let Some(t) = self.thread.take() {
+                let _ = t.join();
+            }
             self.shared = Arc::new(Shared::default());
+        }
+        if self.tx.is_none() && self.thread.is_some() {
+            // a stop that timed out: that thread is still running and may hold the model's files open, so a
+            // second one must not start beside it (a later unload would only wait for the new one)
+            return Err("the SAM 3 model is still unloading; try again in a moment".into());
         }
         self.counter(&job).fetch_add(1, Ordering::SeqCst);
         let job = match &self.tx {
@@ -393,10 +439,54 @@ impl Worker {
 #[derive(Default)]
 struct State {
     model: Option<(PathBuf, Sam3)>,
+    /// The model's files when it was loaded: with another one put in place of any of them it is loaded again.
+    stamp: Stamp,
     /// Where the model was loaded to run, and whether candle's best device was the CPU then.
     placement: Option<(Placement, bool)>,
     cache: Option<(u64, Encoded)>,
     remote: Option<remote::Client>,
+    #[cfg(test)]
+    held: Option<Arc<()>>,
+}
+
+/// A file's size and time and which file it is. A copy can keep the size and the time, but it is another file, or one
+/// that changed since.
+type FileId = (u64, std::time::SystemTime, (u64, i64, i64));
+
+/// Which file is at a path, `None` without one.
+pub(super) type FileStamp = Option<FileId>;
+
+/// Which model is in a folder: the weights and both tokenizer files, since a description's selection depends on all
+/// three. `None` unless all are there.
+pub(super) type Stamp = Option<[FileId; 3]>;
+
+/// Which file `m` is and when it last changed in any way.
+#[cfg(unix)]
+fn identity(m: &std::fs::Metadata) -> (u64, i64, i64) {
+    use std::os::unix::fs::MetadataExt as _;
+    (m.ino(), m.ctime(), m.ctime_nsec())
+}
+
+/// When the file was created: a copy keeps the time it was modified, not this one.
+#[cfg(windows)]
+fn identity(m: &std::fs::Metadata) -> (u64, i64, i64) {
+    use std::os::windows::fs::MetadataExt as _;
+    (m.creation_time(), 0, 0)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn identity(_: &std::fs::Metadata) -> (u64, i64, i64) {
+    (0, 0, 0)
+}
+
+pub(super) fn stamp(dir: &Path) -> Stamp {
+    let [weights, vocab, merges] = super::MODEL_FILES.map(|name| file_stamp(&dir.join(name)));
+    Some([weights?, vocab?, merges?])
+}
+
+pub(super) fn file_stamp(path: &Path) -> FileStamp {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.len(), m.modified().ok()?, identity(&m)))
 }
 
 /// Whether `later` makes `job` pointless (it asks for the same selection again).
@@ -441,7 +531,7 @@ fn run(rx: &mpsc::Receiver<Job>, shared: &Shared, idle: Duration, metal: bool) {
         let done = Done(if is_detail { &shared.detail } else { &shared.pending });
         if queue.iter().any(|later| supersedes(later, &job)) {
             drop(done);
-            let _ = job.reply.send(Outcome { tag: job.tag, result: Ok(None), superseded: true, notice: None });
+            let _ = job.reply.send(Outcome { tag: job.tag, result: Ok(None), superseded: true, notice: None, weights: None });
             continue;
         }
         // on candle's GPU: what a retry on the CPU needs (running the job takes them)
@@ -479,8 +569,12 @@ fn run(rx: &mpsc::Receiver<Job>, shared: &Shared, idle: Duration, metal: bool) {
             state.cache = None;
         }
         shared.loaded.store(state.model.is_some() || state.remote.is_some(), Ordering::SeqCst);
+        let weights = if remote::configured().is_some() { stamp(&job.dir) } else { state.stamp };
+        // (between the two, the worker is neither busy nor done)
+        shared.sending.store(true, Ordering::SeqCst);
         drop(done);
-        let _ = job.reply.send(Outcome { tag: job.tag, result, superseded: false, notice });
+        let _ = job.reply.send(Outcome { tag: job.tag, result, superseded: false, notice, weights });
+        shared.sending.store(false, Ordering::SeqCst);
     }
 }
 
@@ -514,7 +608,8 @@ fn model<'a>(state: &'a mut State, shared: &Shared, dir: &Path, cpu: bool, faile
             *p = now;
         }
     }
-    if stale || state.model.as_ref().is_none_or(|(d, _)| d != dir) {
+    let on_disk = stamp(dir);
+    if stale || state.model.as_ref().is_none_or(|(d, _)| d != dir) || on_disk != state.stamp {
         state.model = None;
         state.placement = None;
         state.cache = None;
@@ -531,6 +626,7 @@ fn model<'a>(state: &'a mut State, shared: &Shared, dir: &Path, cpu: bool, faile
         log::info!("SAM 3 loaded in {:?}: the backbone on the {}, the rest on the {}", t.elapsed(), m.backbone_device(), m.heads_device());
         note_loaded(shared, &m, &placement);
         state.model = Some((dir.to_path_buf(), m));
+        state.stamp = on_disk;
         state.placement = Some((placement, best_is_cpu));
         shared.loaded.store(true, Ordering::SeqCst);
     }
@@ -598,14 +694,14 @@ fn remote_job(state: &mut State, shared: &Shared, job: &mut Job, endpoint: &str)
         state.remote = Some(remote::Client::connect(endpoint)?);
     }
     let client = state.remote.as_mut().ok_or("remote SAM unavailable")?;
-    let mut region = None;
+    let (mut region, mut before) = (None, None);
     let operation = match std::mem::replace(&mut job.kind, Kind::Prepare) {
         Kind::Prepare => Operation::Prepare,
         Kind::Text(text) => Operation::Text(text),
         Kind::Subject { focus } => Operation::Subject(focus.map(|(x, y)| [x, y])),
         Kind::Clicks(clicks) => Operation::Clicks(clicks.iter().map(|c| [c.x, c.y, if c.positive { 1.0 } else { 0.0 }]).collect()),
-        Kind::Detail { prompt, region: r } => {
-            region = Some(r);
+        Kind::Detail { prompt, region: r, seg } => {
+            (region, before) = (Some(r), coverage_in(&seg, r, lightcraft_segment::MASK_SIDE));
             let (rw, rh) = (r[2] - r[0], r[3] - r[1]);
             if !(rw > 0.0 && rh > 0.0) {
                 return Ok(None);
@@ -626,7 +722,7 @@ fn remote_job(state: &mut State, shared: &Shared, job: &mut Job, endpoint: &str)
             }
         }
         #[cfg(test)]
-        Kind::Panic | Kind::FailOnGpu { .. } => return Err("test panic request".into()),
+        Kind::Panic | Kind::FailOnGpu { .. } | Kind::Hold(_) | Kind::Gate(_) => return Err("test panic request".into()),
     };
     let input = if region.is_some() || client.key != Some(job.key) { render(job)? } else { Input { rgb: Vec::new(), w: 0, h: 0 } };
     let request = Request { width: input.w, height: input.h, temporary: region.is_some(), operation };
@@ -634,6 +730,7 @@ fn remote_job(state: &mut State, shared: &Shared, job: &mut Job, endpoint: &str)
     if region.is_none() {
         client.key = Some(job.key);
     }
+    let logits = logits.filter(|l| before.is_none_or(|b| agreement(&b, l) >= DETAIL_AGREES));
     Ok(logits.map(|l| match region {
         Some(r) => SegMask::from_logits_in(lightcraft_segment::MASK_SIDE, &l, r),
         None => SegMask::from_logits(lightcraft_segment::MASK_SIDE, &l),
@@ -684,7 +781,18 @@ fn run_job(state: &mut State, shared: &Shared, job: &mut Job, failed: Option<&st
             false => Err(Failure::Model("a test error on the GPU".into())),
             true => Ok(None),
         },
-        Kind::Detail { prompt, region } => {
+        #[cfg(test)]
+        Kind::Hold(token) => {
+            state.held = Some(token);
+            Ok(None)
+        }
+        #[cfg(test)]
+        Kind::Gate(gate) => {
+            let _ = gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner).recv_timeout(Duration::from_secs(60));
+            Ok(None)
+        }
+        Kind::Detail { prompt, region, seg } => {
+            let Some(before) = coverage_in(&seg, region, side) else { return Ok(None) };
             let input = render(job)?;
             let m = model(state, shared, &job.dir, job.cpu, failed)?;
             let t = web_time::Instant::now();
@@ -695,7 +803,9 @@ fn run_job(state: &mut State, shared: &Shared, job: &mut Job, failed: Option<&st
             if !(rw > 0.0 && rh > 0.0) {
                 return Ok(None);
             }
-            let logits = match prompt {
+            // around the object alone, a click can as well mean all that is in view: what counts is the selection it made
+            // in the whole photo
+            let found = match prompt {
                 Prompt::Clicks(clicks) => {
                     let inside: Vec<lightcraft_segment::Click> = clicks
                         .iter()
@@ -706,12 +816,14 @@ fn run_job(state: &mut State, shared: &Shared, job: &mut Job, failed: Option<&st
                     if !inside.iter().any(|c| c.positive) {
                         return Ok(None);
                     }
-                    Some(m.segment_clicks(&mut enc, &inside)?.logits)
+                    m.click_alternatives(&mut enc, &inside)?.into_iter().map(|p| p.logits).collect()
                 }
-                Prompt::Text(text) => text_logits(m, &mut enc, &text)?,
+                Prompt::Text(text) => text_logits(m, &mut enc, &text)?.into_iter().collect::<Vec<_>>(),
             };
-            log::info!("SAM 3 detail pass ({}×{}) in {:?}", input.w, input.h, t.elapsed());
-            Ok(logits.map(|l| SegMask::from_logits_in(side, &l, region)))
+            let best = found.into_iter().map(|l| (agreement(&before, &l), l)).max_by(|a, b| a.0.total_cmp(&b.0));
+            let agrees = best.as_ref().map_or(0.0, |(a, _)| *a);
+            log::info!("SAM 3 detail pass ({}×{}) in {:?}, {:.0} % as before", input.w, input.h, t.elapsed(), agrees * 100.0);
+            Ok(best.filter(|(a, _)| *a >= DETAIL_AGREES).map(|(_, l)| SegMask::from_logits_in(side, &l, region)))
         }
     }
 }
@@ -743,6 +855,28 @@ mod tests {
         }
         assert_eq!(w.pending(), 0);
         assert!(!w.encoding() && !w.loaded());
+    }
+
+    #[test]
+    fn a_submit_while_a_timed_out_unload_still_runs_is_refused_and_starts_no_second_worker() {
+        let mut w = Worker::default();
+        let (tx, rx) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let mut j = job(Tag::Wait, &tx);
+        j.kind = Kind::Gate(Arc::new(std::sync::Mutex::new(gate)));
+        w.submit(j).unwrap();
+        // the worker is stuck on the job: the stop times out
+        assert!(w.unload(Duration::from_millis(20)).is_err());
+        assert_eq!(w.pending(), 1);
+        let e = w.submit(job(Tag::Wait, &tx)).unwrap_err();
+        assert!(e.contains("still unloading"), "{e}");
+        assert_eq!(w.pending(), 1, "the refused job was not counted");
+        // let the old worker go: the stop completes and the worker starts again on the next request
+        release.send(()).unwrap();
+        assert!(rx.recv_timeout(Duration::from_secs(30)).unwrap().result.is_ok());
+        w.unload(Duration::from_secs(30)).unwrap();
+        w.submit(job(Tag::Wait, &tx)).unwrap();
+        assert!(rx.recv_timeout(Duration::from_secs(30)).unwrap().result.unwrap_err().contains("not found"));
     }
 
     #[test]
@@ -1055,6 +1189,28 @@ mod tests {
         let _ = model(&mut state, &shared, &dir, false, Some(why));
         assert_eq!(backend(&shared).fallback.as_deref(), Some(why));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A model in memory answers only while its files are the ones it was loaded from, the tokenizer's included: a
+    /// description would else keep the broken tokenizer after its repair.
+    #[test]
+    fn a_repaired_tokenizer_replaces_the_loaded_model() {
+        for name in ["vocab.json", "merges.txt"] {
+            let dir = empty_model(&format!("repaired-{name}"));
+            let shared = Shared::default();
+            let mut state = State {
+                model: Some((dir.clone(), load(&dir, Device::Cpu, &Placement::GpuBackbone, fake_gpu).unwrap())),
+                stamp: stamp(&dir),
+                placement: Some((Placement::Cpu(super::super::CPU_CHOSEN.into()), true)),
+                ..Default::default()
+            };
+            assert!(model(&mut state, &shared, &dir, true, None).is_ok(), "the same files: the model stays");
+            std::fs::write(dir.join(name), "repaired").unwrap();
+            // (loading it again fails here, on the empty checkpoint: the old one must not answer all the same)
+            assert!(model(&mut state, &shared, &dir, true, None).is_err(), "{name}");
+            assert!(state.model.is_none(), "{name}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]

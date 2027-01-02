@@ -3335,7 +3335,7 @@ fn ai_masks_without_the_model_offer_the_download() {
         assert_eq!(h.app.ui.dialog, None);
         return;
     }
-    assert_eq!(h.app.ui.dialog, Some(Dialog::SamModel { then: Some(("object".into(), "new".into())), error: None }));
+    assert_eq!(h.app.ui.dialog, Some(Dialog::SamModel { then: Some(("object".into(), "new".into())), objects: true, error: None }));
     assert!(!h.app.session.segmenter.download_status().running, "nothing downloads without a yes");
     if h.app.session.segmenter.mirrors().is_empty() {
         // no location configured in this build: no Download button (only Close), and an agent
@@ -3376,7 +3376,7 @@ fn ai_masks_without_the_model_offer_the_download() {
     // Describe asks too
     let r = h.request("ui.clickWidget", json!({"id": "maskNew:prompt"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    assert_eq!(h.app.ui.dialog, Some(Dialog::SamModel { then: Some(("prompt".into(), "new".into())), error: None }));
+    assert_eq!(h.app.ui.dialog, Some(Dialog::SamModel { then: Some(("prompt".into(), "new".into())), objects: false, error: None }));
     assert_eq!(h.app.ui.describe, None);
     // a click command from an agent gets the not-installed error at once, and the app offers the model
     let e = h.app.run("mask.add", json!({"kind": "prompt", "text": "sky"})).unwrap_err();

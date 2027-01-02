@@ -106,6 +106,53 @@ fn paste_ai_masks_requires_a_model_without_changing_any_destination() {
     }
 }
 
+/// With the text detector alone, pasting an Object selection is refused before any photo is analyzed, as the other
+/// Object commands refuse it, so the app can offer the whole model.
+#[cfg(feature = "sam")]
+#[test]
+fn paste_of_an_object_selection_asks_for_the_whole_model() {
+    let dir = std::env::temp_dir().join(format!("lc-sam3-paste-detector-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("model.safetensors"), crate::segment::detector_stand_in()).unwrap();
+    std::fs::write(dir.join("vocab.json"), b"{}").unwrap();
+    std::fs::write(dir.join("merges.txt"), b"#version: 0.2\n").unwrap();
+    let (mut s, _, target) = copied();
+    s.segmenter.background = true;
+    s.segmenter.dir = Some(dir.clone());
+    if s.segmenter.remote_endpoint().is_some() {
+        lightcraft_testkit::skip!(System, "LIGHTCRAFT_SAM3_REMOTE is set");
+        return;
+    }
+    let before = s.develop_of(target).unwrap();
+    let e = s.execute("develop.paste", &json!({"ids": [target.0], "groups": ["masks"]})).unwrap_err();
+    assert!(matches!(e, crate::EngineError::ModelMissing { model: crate::AiModel::Sam3Objects, .. }), "{e}");
+    assert_eq!(s.develop_of(target).unwrap(), before);
+    assert!(s.activity.list().is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// With no model at all, a paste asks for one that can do all of it: the whole model when an Object selection is among the
+/// masks, beside a description or not, and any for descriptions alone.
+#[cfg(feature = "sam")]
+#[test]
+fn a_first_install_paste_asks_for_the_model_its_masks_need() {
+    let (mut s, source, target) = copied();
+    s.segmenter.dir = Some(std::env::temp_dir().join(format!("lc-sam3-paste-none-{}", std::process::id())));
+    if s.segmenter.remote_endpoint().is_some() {
+        lightcraft_testkit::skip!(System, "LIGHTCRAFT_SAM3_REMOTE is set");
+        return;
+    }
+    let paste = |s: &mut Session| s.execute("develop.paste", &json!({"ids": [target.0], "groups": ["masks"]})).unwrap_err();
+    let e = paste(&mut s);
+    assert_eq!(e.kind(), crate::ErrorKind::ModelMissing(crate::AiModel::Sam3Objects), "{e}");
+    let mut described = settings();
+    described.masks[0].components.retain(|c| !matches!(c.shape, MaskShape::Object { .. }));
+    s.set_develop(source, described, "Described").unwrap();
+    s.execute("develop.copy", &json!({"groups": ["masks"]})).unwrap();
+    let e = paste(&mut s);
+    assert_eq!(e.kind(), crate::ErrorKind::ModelMissing(crate::AiModel::Sam3), "{e}");
+}
+
 #[test]
 fn paste_without_masking_preserves_the_destinations_masks_without_needing_a_model() {
     let (mut s, _, target) = copied();
@@ -170,7 +217,7 @@ fn paste_expands_only_mask_structure_and_prompts() {
 
 #[cfg(feature = "sam")]
 fn outcome(result: std::result::Result<Option<SegMask>, String>) -> worker::Outcome {
-    worker::Outcome { tag: Tag::Wait, result, superseded: false, notice: None }
+    worker::Outcome { tag: Tag::Wait, result, superseded: false, notice: None, weights: None }
 }
 
 #[cfg(feature = "sam")]
@@ -893,7 +940,8 @@ fn identical_selections_on_the_same_look_ask_the_model_once() {
             pending.submit_next(s).unwrap();
             let Some(flight) = pending.flight.take() else { break };
             asked += 1;
-            pending.answer(s, flight, outcome(Ok(Some(SegMask::from_logits(1, &[asked as f32]))))).unwrap();
+            let answer = outcome(Ok(Some(SegMask::from_logits(1, &[asked as f32]))));
+            pending.answer(s, flight, worker::Outcome { weights: worker::stamp(&model.0), ..answer }).unwrap();
         }
         assert!(pending.queue.is_empty());
         assert_eq!(pending.done, pending.total);
@@ -924,6 +972,13 @@ fn identical_selections_on_the_same_look_ask_the_model_once() {
     d.light.exposure += 1.0;
     let (relit, _) = run(&mut s, &d);
     assert!(relit > 0, "a different look reused selections computed for another model input");
+
+    // (a repair of the tokenizer leaves the weights as they are)
+    for (name, text) in crate::segment::TOKENIZER_STAND_IN {
+        assert_eq!(run(&mut s, &d).0, 0);
+        std::fs::write(model.0.join(name), text).unwrap();
+        assert!(run(&mut s, &d).0 > 0, "{name}: selections of the broken tokenizer were reused");
+    }
 }
 
 /// A new version of the photo's profile, imported while a paste runs, is another picture to the model: what it finds
@@ -953,7 +1008,8 @@ fn a_profile_imported_between_two_selections_gets_its_own_answers() {
             pending.submit_next(s).unwrap();
             let Some(flight) = pending.flight.take() else { break asked };
             asked += 1;
-            pending.answer(s, flight, outcome(Ok(Some(SegMask::from_logits(1, &[asked as f32]))))).unwrap();
+            let answer = outcome(Ok(Some(SegMask::from_logits(1, &[asked as f32]))));
+            pending.answer(s, flight, worker::Outcome { weights: worker::stamp(&model.0), ..answer }).unwrap();
             if let Some(path) = between {
                 import(s, path);
             }

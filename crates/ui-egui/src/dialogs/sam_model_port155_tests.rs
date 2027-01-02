@@ -103,18 +103,18 @@ fn sam_port155_license_primary_release_dispatches_host_once_without_accepting_or
         log.borrow_mut().push(url.to_owned());
         Ok(())
     }));
-    app.ui.dialog = Some(Dialog::SamModel { then: Some(("object".into(), "new".into())), error: None });
+    app.ui.dialog = Some(Dialog::SamModel { then: Some(("object".into(), "new".into())), objects: true, error: None });
     let dialog = app.ui.dialog.clone();
     let status = app.session.segmenter.download_status();
-    f.settle(|ui| sam_model_body(&mut app, ui, None));
-    f.click("link:samLicense", PointerButton::Secondary, 0.0, |ui| sam_model_body(&mut app, ui, None));
+    f.settle(|ui| sam_model_body(&mut app, ui, None, None));
+    f.click("link:samLicense", PointerButton::Secondary, 0.0, |ui| sam_model_body(&mut app, ui, None, None));
     assert!(opened.borrow().is_empty());
     let at = f.rect("link:samLicense").center();
-    f.frame(vec![Event::PointerMoved(at)], |ui| sam_model_body(&mut app, ui, None));
-    f.frame(vec![pointer(at, PointerButton::Primary, true)], |ui| sam_model_body(&mut app, ui, None));
+    f.frame(vec![Event::PointerMoved(at)], |ui| sam_model_body(&mut app, ui, None, None));
+    f.frame(vec![pointer(at, PointerButton::Primary, true)], |ui| sam_model_body(&mut app, ui, None, None));
     assert!(opened.borrow().is_empty(), "press does not accept the licence or open a browser");
     f.time += 1.0;
-    f.frame(vec![pointer(at, PointerButton::Primary, false)], |ui| sam_model_body(&mut app, ui, None));
+    f.frame(vec![pointer(at, PointerButton::Primary, false)], |ui| sam_model_body(&mut app, ui, None, None));
     assert_eq!(*opened.borrow(), [LICENSE_URL]);
     assert_eq!(f.url_commands, 0, "host owns the sole URL dispatch");
     assert_eq!(app.ui.dialog, dialog);
@@ -131,11 +131,11 @@ fn sam_port155_license_keyboard_enter_and_space_use_the_same_host_action() {
         log.borrow_mut().push(url.to_owned());
         Ok(())
     }));
-    f.settle(|ui| sam_model_body(&mut app, ui, None));
+    f.settle(|ui| sam_model_body(&mut app, ui, None, None));
     for k in [Key::Enter, Key::Space] {
         f.focus("link:samLicense");
-        f.frame(vec![], |ui| sam_model_body(&mut app, ui, None));
-        f.frame(key(k), |ui| sam_model_body(&mut app, ui, None));
+        f.frame(vec![], |ui| sam_model_body(&mut app, ui, None, None));
+        f.frame(key(k), |ui| sam_model_body(&mut app, ui, None, None));
     }
     assert_eq!(*opened.borrow(), [LICENSE_URL, LICENSE_URL]);
     assert_eq!(f.url_commands, 0);
@@ -147,7 +147,8 @@ fn sam_port155_manual_help_failure_keeps_pending_action_and_reports_the_host_err
     let mut f = Frames::new();
     let mut app = app();
     assert!(app.session.segmenter.mirrors().is_empty(), "fixture requires no configured SAM mirror");
-    app.ui.dialog = Some(Dialog::SamModel { then: Some(("describe".into(), "new".into())), error: Some("original download error".into()) });
+    app.ui.dialog =
+        Some(Dialog::SamModel { then: Some(("describe".into(), "new".into())), objects: false, error: Some("original download error".into()) });
     let dialog = app.ui.dialog.clone();
     let urls = Rc::new(RefCell::new(vec![]));
     let log = urls.clone();
@@ -155,10 +156,10 @@ fn sam_port155_manual_help_failure_keeps_pending_action_and_reports_the_host_err
         log.borrow_mut().push(url.to_owned());
         Err("test browser unavailable".into())
     }));
-    f.settle(|ui| sam_model_body(&mut app, ui, Some("original download error")));
+    f.settle(|ui| sam_model_body(&mut app, ui, None, Some("original download error")));
     assert!(f.texts.iter().any(|s| s.contains("original download error")), "download error remains visible");
     assert!(!f.rects.iter().any(|(id, _)| id == "button:samFolder"), "no configured folder/opener");
-    f.click("link:samHelp", PointerButton::Primary, 0.0, |ui| sam_model_body(&mut app, ui, Some("original download error")));
+    f.click("link:samHelp", PointerButton::Primary, 0.0, |ui| sam_model_body(&mut app, ui, None, Some("original download error")));
     assert_eq!(*urls.borrow(), [SAM_HELP]);
     assert_eq!(app.ui.toast.as_ref().map(|t| t.0.as_str()), Some("test browser unavailable"));
     assert_eq!(app.ui.dialog, dialog);
@@ -217,7 +218,7 @@ fn sam_port155_sdk_controls_publish_real_hit_owners_and_roles() {
     let mut roles = vec![];
     f.settle(|ui| {
         let (_, records) = craft::ui::runtime::inspect::record(ui, egui::Id::unique("sam-port155-inspect"), |ui| {
-            sam_model_body(&mut app, ui, None);
+            sam_model_body(&mut app, ui, None, None);
             let _ = sam_download(ui, &running(1_000_000_000));
         });
         roles = records.iter().flat_map(|r| r.elements.iter()).filter_map(|e| e.facts.as_ref().map(|facts| facts.role.clone())).collect();
@@ -241,12 +242,12 @@ fn sam_port155_native_and_sdk_measurement_publish_no_actions_or_automation() {
     f.frame(vec![], |ui| {
         let ctx = ui.ctx().clone();
         let mut sizing = ui.new_child(egui::UiBuilder::new().sizing_pass().invisible());
-        sam_model_body(&mut app, &mut sizing, Some("retained error"));
+        sam_model_body(&mut app, &mut sizing, None, Some("retained error"));
         assert!(!sam_download(&mut sizing, &running(0)));
         let (rects, hits) = take_registries(&ctx);
         assert!(rects.is_empty() && hits.is_empty(), "native sizing leaked registration");
         craft::ui::runtime::measure::run(&ctx, || {
-            sam_model_body(&mut app, ui, Some("retained error"));
+            sam_model_body(&mut app, ui, None, Some("retained error"));
             assert!(!sam_download(ui, &running(1_000_000_000)));
         });
         let (rects, hits) = take_registries(&ctx);
@@ -271,7 +272,7 @@ fn sam_port155_manual_folder_button_requires_a_host_and_opens_the_configured_fol
     let mut app = app();
     assert!(app.session.segmenter.mirrors().is_empty(), "fixture requires no configured SAM mirror");
     app.session.segmenter.dir = Some(dir.clone());
-    f.settle(|ui| sam_model_body(&mut app, ui, None));
+    f.settle(|ui| sam_model_body(&mut app, ui, None, None));
     assert!(!f.rects.iter().any(|(id, _)| id == "button:samFolder"));
     assert!(!dir.exists(), "drawing without a host must not create directories");
     let calls = Rc::new(RefCell::new(vec![]));
@@ -285,11 +286,11 @@ fn sam_port155_manual_folder_button_requires_a_host_and_opens_the_configured_fol
     {
         app.services.open_model_folder = None;
     }
-    app.ui.dialog = Some(Dialog::SamModel { then: Some(("object".into(), "new".into())), error: None });
+    app.ui.dialog = Some(Dialog::SamModel { then: Some(("object".into(), "new".into())), objects: true, error: None });
     let dialog = app.ui.dialog.clone();
-    f.settle(|ui| sam_model_body(&mut app, ui, None));
+    f.settle(|ui| sam_model_body(&mut app, ui, None, None));
     assert!(!dir.exists(), "the folder is created only on activation");
-    f.click("button:samFolder", PointerButton::Primary, 0.0, |ui| sam_model_body(&mut app, ui, None));
+    f.click("button:samFolder", PointerButton::Primary, 0.0, |ui| sam_model_body(&mut app, ui, None, None));
     assert_eq!(*calls.borrow(), [(dir.to_str().unwrap().to_owned(), String::new())]);
     assert!(dir.is_dir());
     assert_eq!(app.ui.dialog, dialog);

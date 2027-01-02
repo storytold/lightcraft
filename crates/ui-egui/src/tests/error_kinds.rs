@@ -23,7 +23,7 @@ fn ai_mask_errors_offer_the_model_by_kind() {
     let missing = CommandError { message: "Das SAM-3-Modell ist nicht installiert".into(), kind: ErrorKind::ModelMissing(AiModel::Sam3) };
     h.app.ai_error(&ctx, missing, Some(("object", "new")));
     if Segmenter::AVAILABLE {
-        assert_eq!(h.app.ui.dialog, Some(Dialog::SamModel { then: Some(("object".into(), "new".into())), error: None }));
+        assert_eq!(h.app.ui.dialog, Some(Dialog::SamModel { then: Some(("object".into(), "new".into())), objects: false, error: None }));
     } else {
         assert_eq!(h.app.ui.dialog, None, "a build without AI masks has nothing to offer");
     }
@@ -60,11 +60,11 @@ fn run_typed_keeps_the_kind_and_run_the_message() {
 #[test]
 fn a_cancelled_sam_download_is_told_by_its_flag() {
     let ended = |error: &str, cancelled: bool| {
-        crate::sam_download_ended(&DownloadStatus { error: Some(error.into()), cancelled, ..DownloadStatus::default() }).unwrap()
+        crate::sam_download_ended(&DownloadStatus { error: Some(error.into()), cancelled, ..DownloadStatus::default() }, false).unwrap()
     };
     let (text, error) = ended("Download abgebrochen", true);
     assert!(!error && text.starts_with("SAM 3 download stopped"), "{text}");
     let (text, error) = ended("could not download model.safetensors: the mirror cancelled the transfer", false);
     assert!(error && text.starts_with("The SAM 3 download failed: "), "{text}");
-    assert_eq!(crate::sam_download_ended(&DownloadStatus::default()), None);
+    assert_eq!(crate::sam_download_ended(&DownloadStatus::default(), false), None);
 }

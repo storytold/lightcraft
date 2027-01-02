@@ -84,7 +84,7 @@ Overrides (read once at launch):
   (`gpu::allow_older_amd`): the first start on such a Mac saves *Use the GPU for rendering* unchecked
   (`olderAmdChecked` in `ui.json`) with a notice, and after that the checkbox rules, live. The AI mask
   model (SAM 3 on Metal) follows the same switch, except that with `LIGHTCRAFT_GPU=1` set it can use Metal
-  even while the box is unchecked; choose CPU under Settings ▸ Performance ▸ AI masks ▸ Run on to keep it
+  even while the box is unchecked; choose CPU under Settings ▸ AI Masks ▸ Run on to keep it
   off the GPU.
 - Both `LIGHTCRAFT_GPU=0` and `LIGHTCRAFT_GPU_BACKEND=off` also keep AI Denoise, the face models
   and the AI mask model (SAM 3 on Metal) on the CPU.
@@ -808,7 +808,7 @@ stop-after-a-device-error handling; any failure is an `Err` and the candle backb
   An adapter short of a limit gets no device (`short_limits`, e.g. "max_storage_buffer_binding_size 67108864 <
   98205696"), nor does one whose device creation fails or panics (the crash sentinel keeps a driver crash from
   repeating on the next start); SAM 3 then runs in candle on the CPU, and `segment.model.status` → `backend.fallback`
-  and Settings ▸ Performance ▸ AI masks say why.
+  and Settings ▸ AI Masks say why.
 - Measured (RTX 5070, Vulkan, `examples/sam3_backbone_bench.rs`): device + kernel compile 0.16–0.3 s (≈1 s with a
   cold driver shader cache), weight upload 1.1 s, first forward 0.43–0.47 s, warm forward 0.43–0.44 s; candle on
   the CPU 36–40 s. Matrix products ~13.5 TFLOP/s (~80 % of the time), attention ~12 TFLOP/s. f16 weights: 0.47 s
@@ -945,7 +945,7 @@ With every part on the GPU (after a photo's analysis and a first Describe): the 
 decoder 6 MB and 282 MB: ~2.7 GB of device memory, ~1.8 GB when the backbone falls back to f16 weights. The parts
 after the backbone load on first use, each on its own; one that runs out of memory (or fails otherwise) stays in
 candle on the CPU from then on (`Sam3::detr_fallback`, `Sam3::mask_fallback`, the necks per kind) and the others stay
-on the GPU. Settings ▸ Performance ▸ AI masks ▸ Run on: CPU keeps all of it off the GPU.
+on the GPU. Settings ▸ AI Masks ▸ Run on: CPU keeps all of it off the GPU.
 
 ## Open items
 - WebGPU in the browser build (async init, single device per canvas).

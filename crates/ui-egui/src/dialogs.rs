@@ -31,7 +31,7 @@ use frame::{
 };
 use rename::{person_rename_plan, rename_body, rename_keyword_body, rename_person_body};
 pub(crate) use sam_model::show_model_folder;
-use sam_model::{sam_by_hand, sam_model_body};
+use sam_model::{needed_for, sam_by_hand, sam_model_body, wants_objects};
 use slideshow_export::slideshow_export_body;
 
 pub mod credits;
@@ -442,7 +442,7 @@ impl Footer {
     /// something), Move Files to Trash… (only in the Delete question) and the confirm (none when it has no label).
     fn of(app: &LightcraftApp, dlg: &Dialog) -> Footer {
         let informational = is_informational(dlg);
-        let sam = SamState::of(app);
+        let sam = SamState::of(app, dlg);
         let primary = !informational && confirm_style(dlg) == ConfirmStyle::Primary;
         let mut footer = Footer { buttons: Vec::new(), copy: None, trash: None, ok: None, informational, primary };
         if !cfg!(target_arch = "wasm32")
@@ -978,7 +978,8 @@ fn dialog_title(app: &LightcraftApp, dlg: &Dialog) -> String {
         Dialog::RemoveFolder { .. } => "Remove Folder from Library",
         Dialog::SynchronizeFolder { .. } => "Synchronize Folder",
         // (nothing to download from in this build: the dialog explains the manual install)
-        Dialog::SamModel { .. } if sam_by_hand(&app.session.segmenter) => "Install the SAM 3 Model",
+        d @ Dialog::SamModel { .. } if sam_by_hand(&app.session.segmenter, sam_objects(app, d)) => "Install the SAM 3 Model",
+        d @ Dialog::SamModel { .. } if app.session.segmenter.ready(sam_objects(app, d)) => "SAM 3 Model",
         Dialog::SamModel { .. } => "Download the SAM 3 Model?",
         Dialog::About => "About LightCraft",
         Dialog::Shortcuts => "Keyboard Shortcuts",
@@ -994,7 +995,12 @@ fn is_informational(dlg: &Dialog) -> bool {
     unusable_model || matches!(dlg, Dialog::LightroomResult { first: None, .. }) || only_shows(dlg)
 }
 
-/// What the SAM 3 download looks like: installed, running, failed, and whether there is nowhere to download from.
+/// Whether `dlg` is the SAM 3 dialog about the whole model ([`wants_objects`]).
+fn sam_objects(app: &LightcraftApp, dlg: &Dialog) -> bool {
+    matches!(dlg, Dialog::SamModel { then, objects, .. } if wants_objects(&app.session.segmenter, needed_for(then.as_ref(), *objects)))
+}
+
+/// What the SAM 3 download looks like: installed (with what the dialog is for), running, failed, and whether there is nowhere to download from.
 struct SamState {
     installed: bool,
     running: bool,
@@ -1004,13 +1010,14 @@ struct SamState {
 }
 
 impl SamState {
-    fn of(app: &LightcraftApp) -> Self {
+    fn of(app: &LightcraftApp, dlg: &Dialog) -> Self {
         let sam = &app.session.segmenter;
+        let objects = sam_objects(app, dlg);
         SamState {
-            installed: sam.installed(),
+            installed: sam.ready(objects),
             running: sam.download_status().running,
             failed: sam.download_status().error.is_some(),
-            by_hand: sam_by_hand(sam),
+            by_hand: sam_by_hand(sam, objects),
         }
     }
 }
@@ -1320,7 +1327,7 @@ fn prompt_verb(command: &str) -> &'static str {
 /// Whether a dialog stays open after its action succeeded (the SAM 3 dialog while the model
 /// downloads; the Immich dialog, which becomes a progress window).
 pub fn keeps_open(app: &LightcraftApp, dlg: &Dialog) -> bool {
-    let keep = matches!(dlg, Dialog::SamModel { .. }) && !app.session.segmenter.installed();
+    let keep = matches!(dlg, Dialog::SamModel { .. }) && !app.session.segmenter.ready(sam_objects(app, dlg));
     #[cfg(not(target_arch = "wasm32"))]
     let keep = keep || matches!(dlg, Dialog::Immich { .. });
     keep
@@ -2696,7 +2703,7 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
         // (Settings is never taller than `body_max`, so the scroll area round it never
         // scrolls: its tab bar stays put and its pages scroll by themselves)
         Dialog::Settings { tab } => crate::panels::settings::window(app, ui, tab, body_max),
-        Dialog::SamModel { error, .. } => sam_model_body(app, ui, error.as_deref()),
+        Dialog::SamModel { then, objects, error } => sam_model_body(app, ui, needed_for(then.as_ref(), *objects), error.as_deref()),
         Dialog::KeywordTag { .. } => keyword_tag_body(app, ui, t, confirm, dlg),
         // Edit Keyword Set owns its framework dialog above, not this legacy body dispatcher.
         Dialog::KeywordSet { .. } => {}

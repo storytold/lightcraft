@@ -1324,7 +1324,7 @@ impl LightcraftApp {
 
     /// Says once per session when a mask selection fell back to legacy detection.
     fn legacy_mask_notice(&mut self, id: &str, r: &Result<Value, CommandError>) {
-        if !matches!(id, "mask.add" | "mask.addComponent") {
+        if !matches!(id, "mask.add" | "mask.addComponent" | "lensBlur.findSubject") {
             return;
         }
         let legacy = |key: &str| r.as_ref().is_ok_and(|v| v.get(key) == Some(&Value::Bool(true)));
@@ -1344,20 +1344,43 @@ impl LightcraftApp {
             return;
         }
         self.ui.legacy_sky_noticed = true;
-        // long enough to read: a sentence with something to do, unlike a one-word confirmation
-        let until = self.tick_now() + LEGACY_SKY_NOTICE_SECONDS;
-        self.ui.toast = Some((i18n::tr("Sky used basic detection. Install the SAM 3 model for better results.").to_string(), until, None));
+        self.sam_notice("Sky used basic detection. Install the SAM 3 model for better results.");
     }
 
-    /// As [`Self::legacy_sky_notice`], for Subject and Background (once per session).
+    /// Show `text` with a button that opens the SAM 3 model's setup ([`Self::open_sam_setup`]).
+    fn sam_notice(&mut self, text: &str) {
+        let text = i18n::tr(text).to_string();
+        // long enough to read: a sentence with something to do, unlike a one-word confirmation
+        let until = self.tick_now() + LEGACY_SKY_NOTICE_SECONDS;
+        self.ui.sam_notice = Some(text.clone());
+        self.ui.toast = Some((text, until, None));
+    }
+
+    /// As [`Self::legacy_sky_notice`], for Subject and Background: once per session without a model, and once for nobody
+    /// found by a model that can't select at a point.
     fn legacy_subject_notice(&mut self) {
         use lightcraft_engine::segment::Segmenter;
-        if self.ui.legacy_subject_noticed || !Segmenter::AVAILABLE || self.session.segmenter.download_status().running {
+        let remote = self.session.segmenter.remote_endpoint().is_some();
+        let nobody = remote || self.session.segmenter.installed();
+        let noticed = if nobody { &mut self.ui.nobody_subject_noticed } else { &mut self.ui.legacy_subject_noticed };
+        if *noticed || !Segmenter::AVAILABLE || self.session.segmenter.download_status().running {
             return;
         }
-        self.ui.legacy_subject_noticed = true;
-        let until = self.tick_now() + LEGACY_SKY_NOTICE_SECONDS;
-        self.ui.toast = Some((i18n::tr("Subject used basic detection. Install the SAM 3 model for better results.").to_string(), until, None));
+        *noticed = true;
+        if remote {
+            // (nothing to install here: the masks are made there)
+            let until = self.tick_now() + LEGACY_SKY_NOTICE_SECONDS;
+            let text = i18n::tr(
+                "Nobody was found, so Subject used basic detection. The remote worker needs the whole SAM 3 model to select other subjects.",
+            );
+            self.ui.toast = Some((text.to_string(), until, None));
+            return;
+        }
+        self.sam_notice(if nobody {
+            "Nobody was found, so Subject used basic detection. The whole SAM 3 model can select other subjects."
+        } else {
+            "Subject used basic detection. Install the SAM 3 model for better results."
+        });
     }
 
     /// Auto straighten (the crop panel's Auto, a double-click with the Straighten tool), saying so
@@ -1491,6 +1514,9 @@ impl LightcraftApp {
             self.ui.detail_due = Some((now + 0.3, mask));
         }
         let toast_before = self.ui.toast.clone();
+        if polled.estimated_subject {
+            self.legacy_subject_notice();
+        }
         if let Some(e) = polled.messages.into_iter().last() {
             self.ai_error(ctx, e, None);
         }
@@ -1517,7 +1543,7 @@ impl LightcraftApp {
         if self.ui.sam_downloading && !download.running {
             self.ui.sam_downloading = false;
             let open = matches!(self.ui.dialog, Some(state::Dialog::SamModel { .. }));
-            match sam_download_ended(&download) {
+            match sam_download_ended(&download, self.session.segmenter.only_descriptions()) {
                 _ if open => {}
                 Some((text, true)) => self.toast_error(ctx, text),
                 Some((text, false)) => self.toast(ctx, text),
@@ -1544,18 +1570,29 @@ impl LightcraftApp {
     /// ([`ErrorKind::ModelMissing`]), not its words.
     pub fn ai_error(&mut self, ctx: &egui::Context, e: impl Into<CommandError>, then: Option<(&str, &str)>) {
         let e = e.into();
-        if lightcraft_engine::segment::Segmenter::AVAILABLE && e.kind == ErrorKind::ModelMissing(AiModel::Sam3) {
-            self.offer_sam_download(then);
+        if lightcraft_engine::segment::Segmenter::AVAILABLE
+            && let ErrorKind::ModelMissing(model @ (AiModel::Sam3 | AiModel::Sam3Objects)) = e.kind
+        {
+            self.offer_sam_download(then, model == AiModel::Sam3Objects);
         } else {
             self.toast_error(ctx, e.message);
         }
     }
 
-    /// Open the dialog offering the SAM 3 download (never downloads by itself).
-    pub fn offer_sam_download(&mut self, then: Option<(&str, &str)>) {
+    /// Open the dialog offering the SAM 3 download (never downloads by itself). `objects`: for something that selects the
+    /// object at a point.
+    pub fn offer_sam_download(&mut self, then: Option<(&str, &str)>, objects: bool) {
         if self.ui.dialog.is_none() || matches!(self.ui.dialog, Some(state::Dialog::SamModel { .. })) {
-            self.ui.dialog = Some(state::Dialog::SamModel { then: then.map(|(k, o)| (k.to_string(), o.to_string())), error: None });
+            self.ui.sam_offered = None;
+            self.ui.dialog = Some(state::Dialog::SamModel { then: then.map(|(k, o)| (k.to_string(), o.to_string())), objects, error: None });
         }
+    }
+
+    /// Open the SAM 3 model's setup for its own sake, not for a mask to start afterwards. It takes the place of
+    /// Settings, where it is opened from.
+    pub fn open_sam_setup(&mut self) {
+        self.ui.sam_offered = None;
+        self.ui.dialog = Some(state::Dialog::SamModel { then: None, objects: false, error: None });
     }
 
     /// A toast for an error the user has to read and act on (stays [`ERROR_TOAST_SECONDS`]).
@@ -1885,15 +1922,25 @@ pub(crate) fn metadata_file_failures(id: &str, v: &Value) -> Option<String> {
     })
 }
 
+/// What the installed SAM 3 model can do, in a sentence.
+pub(crate) fn sam_installed_text(only_descriptions: bool) -> &'static str {
+    if only_descriptions {
+        "The SAM 3 model is installed: Subject, Sky and Describe masks are ready."
+    } else {
+        "The SAM 3 model is installed: Object and Describe masks are ready."
+    }
+}
+
 /// What to say when a SAM 3 download ended while its dialog was closed: the text, and whether it is
 /// shown as an error toast. A cancel is told by `cancelled`, not by the error's words.
-pub(crate) fn sam_download_ended(download: &lightcraft_engine::segment::DownloadStatus) -> Option<(String, bool)> {
+/// `only_descriptions`: what came is the text detector alone.
+pub(crate) fn sam_download_ended(download: &lightcraft_engine::segment::DownloadStatus, only_descriptions: bool) -> Option<(String, bool)> {
     match &download.error {
         Some(_) if download.cancelled => {
             Some((crate::i18n::tr("SAM 3 download stopped: it resumes where it left off next time.").to_string(), false))
         }
         Some(e) => Some((crate::i18n::tr_format!("The SAM 3 download failed: {e}", e = e), true)),
-        None if download.finished => Some((crate::i18n::tr("The SAM 3 model is installed: Object and Describe masks are ready.").to_string(), true)),
+        None if download.finished => Some((crate::i18n::tr(sam_installed_text(only_descriptions)).to_string(), true)),
         None => None,
     }
 }

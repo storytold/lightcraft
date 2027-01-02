@@ -786,6 +786,10 @@ pub struct UiState {
     /// A SAM 3 download was started from the app (to report its end once).
     #[serde(skip)]
     pub sam_downloading: bool,
+    /// The size of the SAM 3 download the dialog shows, in bytes: what the user agrees to, which the engine checks against
+    /// what it would download. `None` until the dialog has shown one.
+    #[serde(skip)]
+    pub sam_offered: Option<u64>,
     /// When to start the zoomed-in detail pass of an AI mask (app time) and which mask: set by
     /// each click or description, so the pass runs once the clicking stops (monotonic app time).
     #[serde(skip)]
@@ -985,6 +989,9 @@ pub struct UiState {
     /// Transient toast text, expiry (seconds of app time), and optional colour-label styling.
     #[serde(skip)]
     pub toast: Option<(String, f64, Option<lightcraft_catalog::ColorLabel>)>,
+    /// The notice in the toast that offers the SAM 3 model: the toast has an Install button while it shows it.
+    #[serde(skip)]
+    pub sam_notice: Option<String>,
     /// The expiry and text of a picker refusal, and its owning layer (`crate::pick::toast_owner`). A menu in a
     /// dialog shares the dialog's ownership, so closing the menu keeps the refusal above that dialog. The mark is
     /// dropped when no overlay is open or the owner changes. Its expiry is one step past the error toasts'
@@ -1000,6 +1007,9 @@ pub struct UiState {
     /// Subject / Background said once this session that they ran without SAM 3.
     #[serde(skip)]
     pub legacy_subject_noticed: bool,
+    /// As `legacy_subject_noticed`, for a Subject the installed model found nobody for.
+    #[serde(skip)]
+    pub nobody_subject_noticed: bool,
     /// The "Auto white balance kept" warning a command left, with its expiry. It is drawn (and announced) under the
     /// toast, each while it has not expired: a toast set meanwhile does not replace it or shorten it.
     #[serde(skip)]
@@ -1369,6 +1379,7 @@ impl Default for UiState {
             describe: None,
             detail_due: None,
             sam_downloading: false,
+            sam_offered: None,
             renaming_component: None,
             quit: false,
             dragging_photos: None,
@@ -1450,6 +1461,8 @@ impl Default for UiState {
             toast_dismissed: false,
             legacy_sky_noticed: false,
             legacy_subject_noticed: false,
+            nobody_subject_noticed: false,
+            sam_notice: None,
             kept_wb_toast: None,
             metadata_failed_toast: None,
             last_find_missing: None,

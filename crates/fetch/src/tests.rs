@@ -163,7 +163,13 @@ fn tmp(name: &str) -> PathBuf {
 const STALL_HOLD: Duration = Duration::from_secs(5);
 
 fn quick() -> Options {
-    Options { connect_timeout: Duration::from_secs(2), stall_timeout: Duration::from_millis(600), attempts: 2, token_env: None }
+    Options {
+        connect_timeout: Duration::from_secs(2),
+        stall_timeout: Duration::from_millis(600),
+        attempts: 2,
+        token_env: None,
+        ..crate::Options::default()
+    }
 }
 
 fn run(files: &[FileSpec<'_>], mirrors: &[String], dir: &Path, cancel: &AtomicBool) -> (Result<(), DownloadError>, Vec<Progress>) {
@@ -211,7 +217,7 @@ fn falls_back_to_the_next_mirror_and_verifies() {
     let (r, seen) = run(&[pinned()], &mirrors, &dir, &AtomicBool::new(false));
     r.unwrap();
     assert_eq!(std::fs::read(dir.join("model.bin")).unwrap(), payload());
-    assert!(!part_path(&dir, "model.bin").exists());
+    assert!(!part_path(&dir, "model.bin", "part").exists());
     let last = seen.last().unwrap();
     assert_eq!((last.done, last.total), (300_000, 300_000));
     // an error page never ends up in the file: nothing left over from the failed mirrors
@@ -230,7 +236,7 @@ fn a_hash_mismatch_is_deleted_and_the_next_mirror_used() {
     let (r, _) = run(&[pinned()], &[format!("{}/wrong", srv.base)], &dir, &AtomicBool::new(false));
     let e = r.unwrap_err().to_string();
     assert!(e.contains("SHA-256"), "{e}");
-    assert!(!dir.join("model.bin").exists() && !part_path(&dir, "model.bin").exists(), "a damaged file is never kept");
+    assert!(!dir.join("model.bin").exists() && !part_path(&dir, "model.bin", "part").exists(), "a damaged file is never kept");
     run(&[pinned()], &[format!("{}/wrong", srv.base), format!("{}/good", srv.base)], &dir, &AtomicBool::new(false)).0.unwrap();
     assert_eq!(std::fs::read(dir.join("model.bin")).unwrap(), payload());
     let _ = std::fs::remove_dir_all(&dir);
@@ -242,23 +248,48 @@ fn resumes_partial_files_and_restarts_bad_ones() {
     let dir = tmp("resume");
     std::fs::create_dir_all(&dir).unwrap();
     // a third already there
-    std::fs::write(part_path(&dir, "model.bin"), &payload()[..100_000]).unwrap();
+    std::fs::write(part_path(&dir, "model.bin", "part"), &payload()[..100_000]).unwrap();
     run(&[pinned()], &[format!("{}/good", srv.base)], &dir, &AtomicBool::new(false)).0.unwrap();
     assert_eq!(std::fs::read(dir.join("model.bin")).unwrap(), payload());
     // a partial file with the wrong bytes: the hash fails, it's deleted, the next try starts over
     std::fs::remove_file(dir.join("model.bin")).unwrap();
-    std::fs::write(part_path(&dir, "model.bin"), vec![0u8; 100_000]).unwrap();
+    std::fs::write(part_path(&dir, "model.bin", "part"), vec![0u8; 100_000]).unwrap();
     run(&[pinned()], &[format!("{}/good", srv.base), format!("{}/good", srv.base)], &dir, &AtomicBool::new(false)).0.unwrap();
+    assert_eq!(std::fs::read(dir.join("model.bin")).unwrap(), payload());
+    // the same with one mirror, which is not to blame for what an earlier run left (another file under the same name)
+    std::fs::remove_file(dir.join("model.bin")).unwrap();
+    std::fs::write(part_path(&dir, "model.bin", "part"), vec![0u8; 100_000]).unwrap();
+    run(&[pinned()], &[format!("{}/good", srv.base)], &dir, &AtomicBool::new(false)).0.unwrap();
     assert_eq!(std::fs::read(dir.join("model.bin")).unwrap(), payload());
     // a server ignoring Range: the whole file again, not appended
     std::fs::remove_file(dir.join("model.bin")).unwrap();
-    std::fs::write(part_path(&dir, "model.bin"), &payload()[..5]).unwrap();
+    std::fs::write(part_path(&dir, "model.bin", "part"), &payload()[..5]).unwrap();
     run(&[pinned()], &[format!("{}/norange", srv.base)], &dir, &AtomicBool::new(false)).0.unwrap();
     assert_eq!(std::fs::read(dir.join("model.bin")).unwrap(), payload());
     // a connection breaking off is resumed on the same mirror
     std::fs::remove_file(dir.join("model.bin")).unwrap();
     run(&[pinned()], &[format!("{}/flaky", srv.base)], &dir, &AtomicBool::new(false)).0.unwrap();
     assert_eq!(std::fs::read(dir.join("model.bin")).unwrap(), payload());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A file put in the destination while the download runs is kept: it is newer than the choice to download.
+#[test]
+fn a_file_put_there_during_the_download_is_kept() {
+    let srv = server();
+    let dir = tmp("meanwhile");
+    std::fs::create_dir_all(&dir).unwrap();
+    let place = dir.join("model.bin");
+    std::fs::write(&place, b"an older one").unwrap();
+    let mine = b"put here by hand, and longer than before";
+    let mut once = false;
+    let r = download(&[pinned()], &[format!("{}/good", srv.base)], &dir, &Options::default(), &AtomicBool::new(false), &mut |_| {
+        if !std::mem::replace(&mut once, true) {
+            std::fs::write(&place, mine).unwrap();
+        }
+    });
+    assert!(matches!(&r, Err(DownloadError::Disk(e)) if e.contains("was kept")), "{r:?}");
+    assert_eq!(std::fs::read(&place).unwrap(), mine);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -275,8 +306,8 @@ fn a_link_at_the_partial_name_is_never_written_through() {
         std::fs::write(&victim, vec![b'k'; target_len.max(1)]).unwrap();
         let before = std::fs::read(&victim).unwrap();
         let _ = std::fs::remove_file(dir.join("model.bin"));
-        let _ = std::fs::remove_file(part_path(&dir, "model.bin"));
-        std::os::unix::fs::symlink(&victim, part_path(&dir, "model.bin")).unwrap();
+        let _ = std::fs::remove_file(part_path(&dir, "model.bin", "part"));
+        std::os::unix::fs::symlink(&victim, part_path(&dir, "model.bin", "part")).unwrap();
         run(&[pinned()], &[format!("{}/good", srv.base)], &dir, &AtomicBool::new(false)).0.unwrap();
         assert_eq!(std::fs::read(&victim).unwrap(), before, "the linked file is untouched");
         assert_eq!(std::fs::read(dir.join("model.bin")).unwrap(), payload());
@@ -292,7 +323,7 @@ fn the_append_open_refuses_a_link() {
     std::fs::create_dir_all(&dir).unwrap();
     let victim = dir.join("victim.txt");
     std::fs::write(&victim, b"keep").unwrap();
-    let part = part_path(&dir, "model.bin");
+    let part = part_path(&dir, "model.bin", "part");
     std::os::unix::fs::symlink(&victim, &part).unwrap();
     assert!(open_append(&part).is_err(), "a link was followed");
     std::fs::remove_file(&part).unwrap();
@@ -309,12 +340,12 @@ fn a_416_or_a_bad_complete_part_starts_over() {
     let dir = tmp("416");
     std::fs::create_dir_all(&dir).unwrap();
     // the server refuses the range: the part is dropped and the file fetched whole (no loop)
-    std::fs::write(part_path(&dir, "model.bin"), &payload()[..100]).unwrap();
+    std::fs::write(part_path(&dir, "model.bin", "part"), &payload()[..100]).unwrap();
     run(&[pinned()], &[format!("{}/range416", srv.base)], &dir, &AtomicBool::new(false)).0.unwrap();
     assert_eq!(std::fs::read(dir.join("model.bin")).unwrap(), payload());
     // as long as the file but wrong: hash fails → deleted → downloaded again from the same mirror
     std::fs::remove_file(dir.join("model.bin")).unwrap();
-    std::fs::write(part_path(&dir, "model.bin"), vec![1u8; 300_000]).unwrap();
+    std::fs::write(part_path(&dir, "model.bin", "part"), vec![1u8; 300_000]).unwrap();
     run(&[pinned()], &[format!("{}/good", srv.base)], &dir, &AtomicBool::new(false)).0.unwrap();
     assert_eq!(std::fs::read(dir.join("model.bin")).unwrap(), payload());
     let _ = std::fs::remove_dir_all(&dir);
@@ -342,7 +373,7 @@ fn chunked_bodies_and_unpinned_files() {
     let dir2 = tmp("cap");
     let e = run(&[small], &[format!("{}/good", srv.base)], &dir2, &AtomicBool::new(false)).0.unwrap_err().to_string();
     assert!(e.contains("wrong size") || e.contains("more than"), "{e}");
-    assert!(!dir2.join("vocab.json").exists() && !part_path(&dir2, "vocab.json").exists());
+    assert!(!dir2.join("vocab.json").exists() && !part_path(&dir2, "vocab.json", "part").exists());
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&dir2);
 }
@@ -392,7 +423,7 @@ fn a_server_sending_too_much_is_cut_off() {
     let dir = tmp("toolong");
     let e = run(&[pinned()], &[format!("{}/toolong", srv.base)], &dir, &AtomicBool::new(false)).0.unwrap_err().to_string();
     assert!(e.contains("more than"), "{e}");
-    assert!(!dir.join("model.bin").exists() && !part_path(&dir, "model.bin").exists());
+    assert!(!dir.join("model.bin").exists() && !part_path(&dir, "model.bin", "part").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -433,7 +464,7 @@ fn a_close_delimited_body_over_the_limit_is_cut_off_before_eof() {
     let (r, _) = run(&[f], &[base], &dir, &AtomicBool::new(false));
     let e = r.unwrap_err().to_string();
     assert!(e.contains("more than"), "{e}");
-    assert!(!dir.join("vocab.json").exists() && !part_path(&dir, "vocab.json").exists());
+    assert!(!dir.join("vocab.json").exists() && !part_path(&dir, "vocab.json", "part").exists());
     release.send(()).unwrap();
     server.join().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
@@ -452,7 +483,7 @@ fn a_chunked_body_over_the_limit_is_cut_off() {
         let dir = tmp(&format!("chunked-limit-{i}"));
         let e = run(std::slice::from_ref(f), &[format!("{}/chunked", srv.base)], &dir, &AtomicBool::new(false)).0.unwrap_err().to_string();
         assert!(e.contains("more than"), "{e}");
-        assert!(!dir.join(f.name).exists() && !part_path(&dir, f.name).exists(), "{} left behind", f.name);
+        assert!(!dir.join(f.name).exists() && !part_path(&dir, f.name, "part").exists(), "{} left behind", f.name);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -492,7 +523,7 @@ fn cancel_stops_quickly_and_keeps_the_part_for_later() {
     });
     assert_eq!(r, Err(DownloadError::Cancelled));
     assert!(!dir.join("model.bin").exists());
-    let kept = std::fs::metadata(part_path(&dir, "model.bin")).map(|m| m.len()).unwrap_or(0);
+    let kept = std::fs::metadata(part_path(&dir, "model.bin", "part")).map(|m| m.len()).unwrap_or(0);
     assert!(kept > 0 && kept < 300_000, "{kept}");
     // and the next run resumes it
     download(&[pinned()], &[format!("{}/good", srv.base)], &dir, &patient, &AtomicBool::new(false), &mut |_| ()).unwrap();
@@ -765,4 +796,49 @@ fn a_callers_user_agent_replaces_the_default() {
     }
     assert_eq!(user_agents(&[]), vec![format!("LightCraft/{}", env!("CARGO_PKG_VERSION"))]);
     assert_eq!(user_agents(&[("User-Agent", "LightCraft/1 (+https://example.org)".into())]), vec!["LightCraft/1 (+https://example.org)"]);
+}
+
+/// A download with its own partial name neither resumes nor touches what another download of the same file name left.
+#[test]
+fn a_partial_name_of_its_own_leaves_the_others_alone() {
+    let srv = server();
+    let dir = tmp("own-part");
+    std::fs::create_dir_all(&dir).unwrap();
+    let other = part_path(&dir, "model.bin", "part");
+    std::fs::write(&other, vec![0u8; 100_000]).unwrap();
+    let opts = Options { part: "other.part", ..quick() };
+    download(&[pinned()], &[format!("{}/good", srv.base)], &dir, &opts, &AtomicBool::new(false), &mut |_| {}).unwrap();
+    assert_eq!(std::fs::read(dir.join("model.bin")).unwrap(), payload());
+    assert_eq!(std::fs::read(&other).unwrap(), vec![0u8; 100_000]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A file can be elsewhere under a mirror, and under another name; it arrives under its own.
+#[test]
+fn a_file_is_fetched_from_its_path_under_the_mirror() {
+    let srv = server();
+    let dir = tmp("paths");
+    let opts = Options { paths: &[("weights.bin", "good/model.bin")], ..quick() };
+    let file = FileSpec { name: "weights.bin", ..pinned() };
+    download(&[file], std::slice::from_ref(&srv.base), &dir, &opts, &AtomicBool::new(false), &mut |_| {}).unwrap();
+    assert_eq!(std::fs::read(dir.join("weights.bin")).unwrap(), payload());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A cancel while the finished file is checked leaves the file in place as it was, and keeps the partial one.
+#[test]
+fn a_cancel_during_the_check_keeps_the_installed_file() {
+    let dir = tmp("cancel-check");
+    std::fs::create_dir_all(&dir).unwrap();
+    let place = dir.join("model.bin");
+    std::fs::write(&place, b"the installed one").unwrap();
+    // (a complete partial file: nothing is fetched, only checked)
+    let part = part_path(&dir, "model.bin", "part");
+    std::fs::write(&part, payload()).unwrap();
+    let cancel = AtomicBool::new(false);
+    let r = download(&[pinned()], &["https://mirror.invalid".to_string()], &dir, &quick(), &cancel, &mut |_| cancel.store(true, Ordering::SeqCst));
+    assert_eq!(r, Err(DownloadError::Cancelled));
+    assert_eq!(std::fs::read(&place).unwrap(), b"the installed one");
+    assert_eq!(std::fs::read(&part).unwrap(), payload());
+    let _ = std::fs::remove_dir_all(&dir);
 }
