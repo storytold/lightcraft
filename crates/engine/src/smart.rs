@@ -756,15 +756,20 @@ fn decode_proxy(bytes: &[u8], compatibility: Compatibility) -> Result<(Rgb32f, O
         camera_rgb: f.camera_rgb.filter(|c| !c.deferred && c.is_usable()).map(Arc::new),
         camera_tone_rgb: f.camera_tone_rgb,
         default_tone: f.default_tone,
+        // (without an imported profile there is no other reason for a default tone)
+        fit_discarded: f.default_tone.is_some(),
         default_tone_later: f.default_tone_later,
         mattes: (!mattes.is_empty()).then(|| Arc::new(mattes)),
         local_tone: f.local_tone.map(Arc::new),
         proraw: f.proraw.map(Arc::new),
         native_long: None,
         native_size: None,
+        decoded_size: None,
         profiles: Default::default(),
         // (a smart preview keeps no transparency: an offline original exports onto white)
         alpha: None,
+        // (which kind of pixels a raw's smart preview holds is part of its identity: `Compatibility`)
+        embedded_preview: false,
     });
     Ok((img, tone, info))
 }
@@ -1423,6 +1428,7 @@ fn load_proxy(path: &Path, compatibility: Compatibility) -> Result<crate::media:
         from_proxy: true,
         reduced: false,
         profiles: 0,
+        read_from: None,
     })
 }
 
