@@ -69,6 +69,36 @@ fn set_names_ops(s: &crate::Session, names: &[String; 5]) -> Vec<Op> {
         .collect()
 }
 
+/// The name two labels would share if the labels got `names` (red, yellow, green, blue, purple; empty = the colour's
+/// own name), any case. Only the name is written to a file, so such a label could come back as the other colour.
+/// A pair the library already has is no reason to refuse other names: one of the two must be a new name.
+pub fn shared_label_name(s: &crate::Session, names: &[String; 5]) -> Option<String> {
+    let labels = ColorLabel::ALL.iter().zip(names).map(|(l, n)| {
+        let name = if n.trim().is_empty() { format!("{l:?}") } else { n.trim().to_string() };
+        let key = name.to_lowercase();
+        let is_new = s.catalog.label_name(*l).trim().to_lowercase() != key;
+        (name, key, is_new)
+    });
+    let labels: Vec<_> = labels.collect();
+    let shared = labels.iter().enumerate().find(|(i, (_, key, is_new))| {
+        labels.iter().enumerate().any(|(j, (_, other, other_is_new))| *i != j && key == other && (*is_new || *other_is_new))
+    });
+    shared.map(|(_, (name, ..))| name.clone())
+}
+
+/// Give the labels `names`, as one undo step called `step`. Nothing changes when two would share a name.
+fn set_label_names(s: &mut crate::Session, cmd: &str, step: &str, names: &[String; 5]) -> Result<Value> {
+    if let Some(name) = shared_label_name(s, names) {
+        return Err(bad(cmd, format!("two labels can't both be named `{name}`")));
+    }
+    let ops = set_names_ops(s, names);
+    let n = ops.len();
+    if n > 0 {
+        s.commit(step, Op::Batch { ops })?;
+    }
+    Ok(json!({"changed": n}))
+}
+
 /// Geotag photos from a GPX track log by capture time (Lightroom Classic's Map ▸ Tracklog ▸
 /// Auto-Tag Photos). GPX times are UTC; capture times are the camera's local clock, so a photo's
 /// recorded zone (Exif `OffsetTimeOriginal`) or the `offset` parameter converts them.
@@ -174,6 +204,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "{template: e.g. `{date}_{name}`, `Trip-{seq:3}` (tokens: {name} {num} {seq} {seq:N} {date} {date:%Y%m%d} {folder} {camera} {lens} {iso} {rating} {title} {creator} {ext}; photo.renameTokens explains each), start?: first sequence number (1), ids?} — renames the files on disk (sidecars too, never overwriting: collisions get -1, -2…); undoable",
             has_selection,
             |s, p| {
+                s.refuse_while_trashing("photo.rename")?;
                 let (ids, template, start) = rename_args(s, p, "photo.rename")?;
                 let plans = s.plan_rename(&ids, &template, start);
                 let n = s.apply_rename(&plans)?;
@@ -292,40 +323,37 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Color Label Names",
             [],
             None,
-            "{names: {red?: name|null, yellow?, green?, blue?, purple?}} — null or empty restores the colour's name",
+            "{names: {red?: name|null, yellow?, green?, blue?, purple?}} — null or empty restores the colour's name; refused when two labels would share a name",
             always,
             |s, p| {
                 let names = p.get("names").and_then(Value::as_object).ok_or_else(|| bad("label.setNames", "missing `names`"))?;
-                let mut ops = Vec::new();
+                let mut all = ColorLabel::ALL.map(|l| s.catalog.custom_label_name(l).unwrap_or("").to_string());
                 for (k, v) in names {
                     let label = ColorLabel::parse(k).ok_or_else(|| bad("label.setNames", format!("unknown label `{k}`")))?;
-                    let name =
-                        v.as_str().map(str::trim).filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case(&format!("{label:?}"))).map(str::to_string);
-                    if s.catalog.custom_label_name(label) != name.as_deref() {
-                        ops.push(Op::SetLabelName { label, name });
+                    for (_, name) in ColorLabel::ALL.iter().zip(&mut all).filter(|(l, _)| **l == label) {
+                        *name = v.as_str().unwrap_or("").to_string();
                     }
                 }
-                let n = ops.len();
-                if n > 0 {
-                    s.commit("Edit Label Names", Op::Batch { ops })?;
-                }
-                Ok(json!({"changed": n}))
+                set_label_names(s, "label.setNames", "Edit Label Names", &all)
             }
         ),
         cmd!(read "label.sets", "Color Label Sets", [], None, "{} → {sets: [{name, names: [red, yellow, green, blue, purple], builtin}], current: name|null}", always, |s, _| Ok(label_sets_json(s))),
-        cmd!("label.applySet", "Apply Color Label Set", [], None, "{name} — use a set's label names (undoable)", always, |s, p| {
-            let name = str_param(p, "name").ok_or_else(|| bad("label.applySet", "missing `name`"))?;
-            let set = all_label_sets(s)
-                .into_iter()
-                .find(|x| x.name.eq_ignore_ascii_case(name))
-                .ok_or_else(|| bad("label.applySet", format!("no label set `{name}`")))?;
-            let ops = set_names_ops(s, &set.names);
-            let n = ops.len();
-            if n > 0 {
-                s.commit(&format!("Label Set: {}", set.name), Op::Batch { ops })?;
+        cmd!(
+            "label.applySet",
+            "Apply Color Label Set",
+            [],
+            None,
+            "{name} — use a set's label names (undoable); refused when two labels would share a name",
+            always,
+            |s, p| {
+                let name = str_param(p, "name").ok_or_else(|| bad("label.applySet", "missing `name`"))?;
+                let set = all_label_sets(s)
+                    .into_iter()
+                    .find(|x| x.name.eq_ignore_ascii_case(name))
+                    .ok_or_else(|| bad("label.applySet", format!("no label set `{name}`")))?;
+                set_label_names(s, "label.applySet", &format!("Label Set: {}", set.name), &set.names)
             }
-            Ok(json!({"changed": n}))
-        }),
+        ),
         cmd!(
             "label.saveSet",
             "Save Color Label Set",

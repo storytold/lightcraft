@@ -129,6 +129,8 @@ struct Kernels {
 }
 
 static DEV: OnceLock<Result<Dev, String>> = OnceLock::new();
+/// Makes the callers of [`DEV`] take turns creating it.
+static DEV_TURN: Mutex<()> = Mutex::new(());
 static BROKEN: AtomicBool = AtomicBool::new(false);
 static BROKEN_WHY: Mutex<Option<String>> = Mutex::new(None);
 
@@ -157,14 +159,16 @@ fn dev() -> Result<&'static Dev, String> {
         Some(_) => None,
         None => Some(crate::exit::enter().ok_or("LightCraft is closing")?),
     };
-    DEV.get_or_init(create_device).as_ref().map_err(|e| e.clone())
+    // (a creation refused because another one given up on is still in the driver is returned as it
+    // is and not remembered: `init::once`)
+    crate::init::once(&DEV, &DEV_TURN, create_device)?.as_ref().map_err(|e| e.clone())
 }
 
-fn create_device() -> Result<Dev, String> {
-    let Some(backends) = crate::backend::compute_backends() else { return Err("disabled by LIGHTCRAFT_GPU_BACKEND=off".into()) };
-    crate::backend::with_init_marker(backends, || {
-        std::panic::catch_unwind(|| make_device(backends)).unwrap_or_else(|_| Err("device creation panicked".into()))
-    })
+/// The device, or why a creation was refused (not tried: nothing to remember).
+fn create_device() -> Result<Result<Dev, String>, String> {
+    let Some(backends) = crate::backend::compute_backends() else { return Ok(Err("disabled by LIGHTCRAFT_GPU_BACKEND=off".into())) };
+    // on a thread of its own, under the crash sentinel, with a time limit (#3068, `init.rs`)
+    crate::init::try_create(backends, move || make_device(backends))
 }
 
 fn entry(binding: u32, ty: wgpu::BufferBindingType) -> wgpu::BindGroupLayoutEntry {
@@ -200,25 +204,17 @@ fn short_limits(have: &wgpu::Limits) -> Vec<String> {
 }
 
 fn make_device(backends: wgpu::Backends) -> Result<Dev, String> {
-    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-    desc.backends = backends;
-    desc.backend_options = crate::backend::backend_options();
-    desc.flags = crate::backend::instance_flags_from_env(desc.flags);
-    let instance = wgpu::Instance::new(desc);
-    let wanted = std::env::var("LIGHTCRAFT_GPU_ADAPTER").ok().map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
-    let adapter = match &wanted {
-        Some(w) => pollster::block_on(instance.enumerate_adapters(backends))
+    let desc = crate::backend::compute_instance_descriptor(backends);
+    let (_instance, adapter) = crate::backend::compute_instance_and_adapter(desc, move |instance| match crate::backend::wanted_adapter() {
+        Some(wanted) => pollster::block_on(instance.enumerate_adapters(backends))
             .into_iter()
             .find(|a| {
                 let i = a.get_info();
-                i.device_type != wgpu::DeviceType::Cpu && i.name.to_lowercase().contains(w.as_str())
+                i.device_type != wgpu::DeviceType::Cpu && i.name.to_lowercase().contains(wanted.as_str())
             })
-            .ok_or_else(|| format!("no GPU adapter named like `{w}`"))?,
-        None => pollster::block_on(
-            instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() }),
-        )
-        .map_err(|e| format!("no GPU adapter among {backends:?} ({e})"))?,
-    };
+            .ok_or_else(|| format!("no GPU adapter named like `{wanted}`")),
+        None => crate::backend::pick_adapter_named(instance, backends, None),
+    })?;
     let info = adapter.get_info();
     if info.device_type == wgpu::DeviceType::Cpu {
         return Err(format!("software adapter ({}) skipped: the CPU is faster", info.name));

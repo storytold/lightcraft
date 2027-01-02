@@ -8,6 +8,7 @@ use craft::ui::display::{Shade, Text};
 use craft::ui::pickers::Select;
 use craft::ui::text::{NumberField, TextField};
 use craft::ui::value_drag::Slider;
+use lightcraft_catalog::PhotoId;
 use lightcraft_engine::export::{ExportOptions, Resize};
 use serde_json::json;
 
@@ -24,9 +25,13 @@ fn register(id: impl Into<String>, response: &egui::Response) {
 }
 
 pub(super) fn field<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    const LABEL_H: f32 = 24.0;
     ui.horizontal(|ui| {
-        ui.allocate_ui_with_layout(egui::vec2(super::LABEL_W, 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.allocate_ui_with_layout(egui::vec2(super::LABEL_W, LABEL_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
             ui.set_min_width(super::LABEL_W);
+            // The cell otherwise keeps only its text's height, so a row with a shorter control measured less than
+            // it draws and the dialog's scroll ended before its last row (#6664).
+            ui.set_min_height(LABEL_H);
             Text::new(crate::i18n::tr(label).to_owned()).shade(Shade::Muted).show(ui);
         });
         add(ui)
@@ -36,6 +41,17 @@ pub(super) fn field<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egu
 
 /// Each radio option remains independently addressable, with one roving keyboard group.
 pub(super) fn choices<V: PartialEq + Copy + Send + Sync + 'static>(ui: &mut egui::Ui, label: &str, id: &str, options: &[(V, &str)], value: &mut V) {
+    choices_with_disabled(ui, label, id, options, value, None);
+}
+
+fn choices_with_disabled<V: PartialEq + Copy + Send + Sync + 'static>(
+    ui: &mut egui::Ui,
+    label: &str,
+    id: &str,
+    options: &[(V, &str)],
+    value: &mut V,
+    disabled: Option<(V, &str)>,
+) {
     let body = |ui: &mut egui::Ui, _: &mut craft::ui::contract::BodyCx<'_>| {
         let columns = if id == "exportWmAnchor" { 3 } else { options.len().max(1) };
         ui.vertical(|ui| {
@@ -43,7 +59,11 @@ pub(super) fn choices<V: PartialEq + Copy + Send + Sync + 'static>(ui: &mut egui
                 ui.horizontal_wrapped(|ui| {
                     for (col, (value, label)) in options.iter().enumerate() {
                         let i = row * columns + col;
-                        let response = Radio::new(*value).id_salt((id, i)).label(crate::i18n::tr(label).to_owned()).show(ui);
+                        let mut radio = Radio::new(*value).id_salt((id, i)).label(crate::i18n::tr(label).to_owned());
+                        if let Some((_, reason)) = disabled.filter(|(option, _)| option == value) {
+                            radio = radio.enabled(false).tooltip(reason.to_owned()).description(reason);
+                        }
+                        let response = radio.show(ui);
                         register(format!("button:{id}-{i}"), &response);
                     }
                 });
@@ -179,16 +199,20 @@ pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: 
         ui.disable();
     }
     let Dialog::Export { opts, full_size, resize, preset_name, limit_kb, dir, photos } = dlg else { return };
+    let held = photos.as_ref().map(|(_, ids)| ids.as_slice());
     let n = photos.as_ref().map_or_else(|| app.session.selection.ids.len().max(1), |(_, ids)| ids.len());
-    ui.label(egui::RichText::new(crate::i18n::tr_format!("{n} photo{}", if n == 1 { "" } else { "s" }, n = n)).color(t.text_dim));
+    let count = crate::i18n::tr_format!("{n} photo{}", if n == 1 { "" } else { "s" }, n = n);
+    // (photos of a library that is no longer open: their ids name others now, or none)
+    let here = app.session.library_generation();
+    let sized: Option<&[PhotoId]> = photos.as_ref().map(|(library, ids)| if *library == here { ids.as_slice() } else { &[] });
+    super::size_estimate::show(app, ui, t, count, &export_dialog_params(opts, *full_size, resize, *limit_kb), sized);
     export_preset_row(app, ui, opts, full_size, resize, limit_kb);
     ui.add_space(gap.row);
-    export_format_rows(ui, t, opts);
+    export_format_rows(app, ui, t, opts, held);
     export_color_rows(ui, t, opts);
     export_quality_rows(ui, t, opts, limit_kb);
     if opts.format.is_rendered() {
         export_size(ui, full_size, resize, &mut opts.ppi);
-        let held = photos.as_ref().map(|(_, ids)| ids.as_slice());
         if opts.format == lightcraft_engine::export::ExportFormat::Jpeg && *limit_kb > 0 && size_limit_tight(app, held, *full_size, resize, *limit_kb)
         {
             export_limit_warning(ui, t);
@@ -254,7 +278,7 @@ fn export_preset_row(
 }
 
 /// Export dialog: the format, its variants and the bit depth.
-fn export_format_rows(ui: &mut egui::Ui, t: &Tokens, opts: &mut ExportOptions) {
+fn export_format_rows(app: &LightcraftApp, ui: &mut egui::Ui, t: &Tokens, opts: &mut ExportOptions, held: Option<&[PhotoId]>) {
     use lightcraft_engine::export::ExportFormat as F;
     let before = opts.format;
     // "Rendered DNG" is a DNG option (below), not a format of its own in this list
@@ -280,7 +304,25 @@ fn export_format_rows(ui: &mut egui::Ui, t: &Tokens, opts: &mut ExportOptions) {
         opts.format = shown;
     }
     if matches!(opts.format, F::Dng | F::RenderedDng) {
-        choices(ui, "DNG of", "exportDngKind", &[(F::Dng, "Raw data"), (F::RenderedDng, "Rendered photo")], &mut opts.format);
+        let selection = &app.session.selection;
+        let ids = held.unwrap_or(if selection.ids.is_empty() { selection.active.as_slice() } else { &selection.ids });
+        let mut targets = ids.iter().filter_map(|id| app.session.catalog.photo(*id)).peekable();
+        let reason = if targets.peek().is_none() {
+            Some(crate::i18n::tr("Rendered photo is selected. There are no export photos in the catalog."))
+        } else if targets.all(|photo| photo.develops_raw()) {
+            None
+        } else {
+            Some(crate::i18n::tr("Rendered photo is selected. Raw data requires readable RAW sensor data for every photo in the batch."))
+        };
+        let disabled = reason.map(|reason| (F::Dng, reason));
+        if disabled.is_some() {
+            opts.format = F::RenderedDng;
+        }
+        choices_with_disabled(ui, "DNG of", "exportDngKind", &[(F::Dng, "Raw data"), (F::RenderedDng, "Rendered photo")], &mut opts.format, disabled);
+        if let Some((_, reason)) = disabled {
+            let note = ui.label(egui::RichText::new(reason).color(t.text_dim));
+            crate::widgets::announce_live(&note);
+        }
     }
     if !opts.format.is_rendered() {
         let note = if opts.format == F::Dng {
@@ -447,7 +489,6 @@ fn export_output_rows(
 /// A batch follows grid order. Avoid rebuilding the ordered selection on every
 /// paint and layout pass of the dialog, especially for a large library.
 fn first_export_photo(app: &mut LightcraftApp, ui: &egui::Ui) -> Option<lightcraft_catalog::PhotoId> {
-    use lightcraft_catalog::PhotoId;
     use std::sync::Arc;
     match app.session.selection.ids.as_slice() {
         [] => return app.session.active(),
@@ -740,7 +781,14 @@ fn export_destination_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Token
     });
     export_subfolder_warning_row(app, ui, t, opts);
     use lightcraft_engine::export::Conflict as K;
-    choices(ui, "If file exists", "exportConflict", &[(K::Unique, "Add number"), (K::Overwrite, "Overwrite"), (K::Skip, "Skip")], &mut opts.conflict);
+    let conflicts = [(K::Unique, "Add number"), (K::Overwrite, "Overwrite"), (K::Skip, "Skip"), (K::Update, "Update")];
+    choices(ui, "If file exists", "exportConflict", &conflicts, &mut opts.conflict);
+    if opts.conflict == K::Update {
+        let note = "Replaces only files this library exported that are out of date. A file changed by another program is kept.";
+        let shown = ui.label(egui::RichText::new(crate::i18n::tr(note)).color(t.text_dim));
+        crate::widgets::announce_live(&shown);
+        register("note:exportConflict", &shown);
+    }
     export_apple_photos_rows(ui, t, opts);
 }
 
@@ -1118,6 +1166,10 @@ mod sdk_export_tests {
         let revision = h.app.session.catalog.revision;
         choose_format(&mut h, "png");
         edit(&mut h, "field:exportSubfolder", "Proofs");
+        let explained = |h: &Headless| h.app.widgets.iter().any(|(id, _)| id == "note:exportConflict");
+        assert!(!explained(&h));
+        click(&mut h, "button:exportConflict-3");
+        assert!(explained(&h), "Update says which files it replaces");
         click(&mut h, "button:dialogOk");
         assert!(h.app.ui.dialog.is_none(), "Start accepted the draft");
         assert!(h.app.export.is_some() || h.app.last_export_result.is_some());
@@ -1132,7 +1184,8 @@ mod sdk_export_tests {
         assert_eq!(h.app.session.undo.len(), undo);
         assert_eq!(h.app.session.catalog.revision, revision);
         assert_eq!(h.app.session.selected().iter().map(|id| id.0).collect::<Vec<_>>(), ids);
-        assert_eq!(h.app.session.last_export.as_ref().unwrap()["format"], "png");
+        let last = h.app.session.last_export.as_ref().unwrap();
+        assert_eq!((&last["format"], &last["conflict"]), (&json!("png"), &json!("update")));
         drop(written);
         h.settle(T);
     }

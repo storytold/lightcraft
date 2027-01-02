@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! lightcraft-cli run [--demo | --library DIR | --connect [ADDR]] [--import PATH]… CMD [key=value…]…
-//! lightcraft-cli mcp [--headless] [--when-closed launch|headless|error] [--connect [ADDR]] [--demo] [--library DIR] [--command-tools] [FILES/FOLDERS…]
+//! lightcraft-cli mcp [--headless] [--when-closed launch|headless|error] [--connect [ADDR]] [--demo] [--library DIR] [--command-tools] [--allow-trash-files] [FILES/FOLDERS…]
 //! lightcraft-cli render <in> -o <out> [--set control=value]… [--settings FILE.json|FILE.lcpreset] [--preset ID] [--size N] [--quality Q]
 //! lightcraft-cli snapshot [--library DIR | --demo] [--script FILE.jsonl] [-o OUT.png] [--size WxH] [--scale S] [FILES…]
 //! lightcraft-cli merge hdr|panorama|hdr-panorama|hdr-batch [OPTIONS] FILES…
@@ -19,7 +19,7 @@
 mod alloc_release;
 mod bench_cull;
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -60,6 +60,7 @@ USAGE:
                           127.0.0.1:7980)
         --demo            headless: start with the procedurally generated demo library
         --library DIR     headless: open (or create) a persistent LightCraft library; edits are saved
+        --allow-trash-files   permit MCP Trash commands, including explicit erasure on disks without Trash
         --command-tools   also list one cmd_* tool per command (several hundred; by default commands run through command_run)
         --compact         accepted for old configs; it is now the default
   lightcraft-cli render <IN> -o <OUT> [OPTIONS]
@@ -71,7 +72,8 @@ USAGE:
         --preset ID          apply a preset (see `commands`/presets.list)
         --size N             long edge in pixels (default: full size, cropped)
         --quality Q          JPEG/AVIF/JPEG XL quality 1..100 (default 92)
-        --opt KEY=VALUE      any export option of `app.export`, repeatable (VALUE is JSON or a
+        --opt KEY=VALUE      any export option of `app.export` but a preset and those for the
+                             file's name and place, repeatable (VALUE is JSON or a
                              string), e.g. --opt colorSpace=displayP3 --opt bitDepth=16
                              --opt percent=50 --opt shortEdge=1080 --opt ppi=300
                              --opt format=original (copy + XMP sidecar) --opt metadata=none
@@ -85,7 +87,8 @@ USAGE:
         --script FILE|-   JSON-lines control-protocol requests (docs/control-protocol.md), one
                           per line: {\"method\": \"ui.set\", \"params\": {\"view\": \"detail\"}}.
                           Replies go to stdout. `ui.screenshot` without a path writes -o (then
-                          OUT-2.png, OUT-3.png…); `ui.settle {timeoutMs?}` waits for renders.
+                          OUT-2.png, OUT-3.png…); `ui.settle {timeoutMs?}` waits for renders and
+                          the background checks of the library's files.
                           A failed request (\"ok\": false) does not stop the script, but the exit
                           status is non-zero when any request failed.
         -o, --output OUT  PNG path (a final screenshot is written here if the script took none)
@@ -118,10 +121,11 @@ USAGE:
   lightcraft-cli controls [--json]   list every develop control id with its range
   lightcraft-cli calibrate [--max N] [--out DIR] FOLDERS/FILES…
       Fit a colour profile per camera model from raw files and their embedded camera JPEGs
-      (Sony ARW, Nikon NEF, Fujifilm RAF, Canon CRW): up to N files spread over the folders (default 300; 0 = all), pooled per
-      model, written as <model>.json to DIR (default: the profiles folder LightCraft reads,
-      <config>/camera-profiles, or $LIGHTCRAFT_CAMERA_PROFILES). Raws of a profiled model then
-      take their colour from the profile and only their tone from their own JPEG.
+      (Sony ARW and SR2, Nikon NEF and NRW, Fujifilm RAF, Canon CRW, CR2 and CR3, Panasonic and Leica RW2, RWL
+      and RAW, Olympus ORF, Pentax PEF, Samsung SRW, Epson ERF, Minolta MRW): up to N files spread over the
+      folders (default 300; 0 = all), pooled per model, written as <model>.json to DIR (default: the
+      profiles folder LightCraft reads, <config>/camera-profiles, or $LIGHTCRAFT_CAMERA_PROFILES). Raws of
+      a profiled model then take their colour from the profile and only their tone from their own JPEG.
   lightcraft-cli bench-cull FOLDER [--files K] [--n N] [--copy M] [--work DIR] [--json FILE]
       Time what culling a shoot costs on its own files: reading the folder (browse), the first
       screen of grid thumbnails, camera previews at loupe sizes and full size, a loupe render,
@@ -224,6 +228,14 @@ fn main() -> ExitCode {
         }
         Some(other) => Err(format!("unknown subcommand `{other}`\n\n{USAGE}")),
     };
+    // No GPU work starts from here on, and what is still inside the driver (on Windows, a DX12
+    // adapter lookup that outlived its deadline and went on on the CPU) gets a short, bounded
+    // time to leave before the process ends (#620, #6489). It can't be given up on, so past the
+    // wait the process ends anyway, as the desktop app does.
+    lightcraft_engine::gpu::begin_shutdown();
+    if !lightcraft_engine::gpu::wait_idle(GPU_EXIT_WAIT) {
+        eprintln!("lightcraft-cli: GPU work is still inside the driver after {}s; exiting anyway", GPU_EXIT_WAIT.as_secs());
+    }
     match r {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -233,18 +245,39 @@ fn main() -> ExitCode {
     }
 }
 
-/// Raw files below `path` (or `path` itself), skipping hidden and NAS metadata folders.
+/// Start rayon's global pool, so its threads show as `lc-rayon-N` in a thread dump (#3071). Each
+/// subcommand that works on photos calls this once its arguments are read and before anything uses
+/// rayon. Work a running app does (`--connect`), `commands` and `controls` need no pool here, so they
+/// go on where the pool's threads can't start.
+fn start_pool() -> Result<(), String> {
+    lightcraft_engine::threads::start_global_pool().map_err(|e| format!("could not start: {e}"))
+}
+
+/// How long the CLI waits for GPU work still in the driver before it ends (the desktop app's
+/// quit waits the same).
+const GPU_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Whether `calibrate` can learn from the file by its name: a raw whose colour is fitted to its own camera JPEG
+/// ([`lightcraft_catalog::relative_wb_format`]). Other makers use `.raw` too, so such a file has to start as Panasonic's do.
+fn calibrates(path: &Path) -> bool {
+    let starts_as_rw2 = || {
+        let mut head = [0; 4];
+        path.is_file() && std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut head)).is_ok() && head == *b"IIU\0"
+    };
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| lightcraft_catalog::relative_wb_format(e) && (!e.eq_ignore_ascii_case("raw") || starts_as_rw2()))
+}
+
+/// Raw files below `path` (or `path` itself) that `calibrate` can learn from, skipping hidden and NAS metadata folders.
 ///
 /// Folders go through the engine's bounded walk ([`lightcraft_engine::walk::files_in`]): it enters
 /// a folder reached through a link once at most and stops at a depth and an entry budget. A
 /// folder of links pointing back at their parents made the old recursive walk re-read the same
 /// folders exponentially often before its depth limit cut it off (CWE-400).
 fn raw_files(path: &Path, out: &mut Vec<std::path::PathBuf>) {
-    let is_raw = |p: &Path| {
-        p.extension().and_then(|e| e.to_str()).is_some_and(|e| ["arw", "nef", "nrw", "raf", "crw"].iter().any(|x| e.eq_ignore_ascii_case(x)))
-    };
     if path.is_file() {
-        if is_raw(path) {
+        if calibrates(path) {
             out.push(path.to_path_buf());
         }
         return;
@@ -256,7 +289,7 @@ fn raw_files(path: &Path, out: &mut Vec<std::path::PathBuf>) {
         path,
         None,
         lightcraft_engine::walk::Limits::default(),
-        |p| is_raw(p) && !nas_metadata(p) && p.is_file(),
+        |p| calibrates(p) && !nas_metadata(p) && p.is_file(),
         |p| !nas_metadata(p),
     );
     if walked.truncated {
@@ -282,6 +315,7 @@ fn calibrate(args: &[String]) -> Result<(), String> {
     if inputs.is_empty() {
         return Err("calibrate needs folders or raw files".into());
     }
+    start_pool()?;
     let mut files = Vec::new();
     for input in &inputs {
         raw_files(Path::new(input), &mut files);
@@ -376,6 +410,7 @@ fn mcp(args: &[String]) -> Result<(), String> {
     let mut demo = false;
     let mut library: Option<String> = None;
     let mut command_tools = false;
+    let mut allow_trash = false;
     let mut files = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -395,6 +430,7 @@ fn mcp(args: &[String]) -> Result<(), String> {
             }
             "--demo" => demo = true,
             "--command-tools" => command_tools = true,
+            "--allow-trash-files" => allow_trash = true,
             "--compact" => command_tools = false,
             "--library" => library = Some(take_value(args, &mut i, "--library")?.to_string()),
             a if a.starts_with("--") => return Err(format!("unknown option `{a}`")),
@@ -434,13 +470,20 @@ fn mcp(args: &[String]) -> Result<(), String> {
         }
         (None, Some(dir)) => {
             use lightcraft_mcp::live;
-            let mut config = live::LiveConfig::new(dir, Box::new(|| Ok(Headless::default())));
+            let mut config = live::LiveConfig::new(
+                dir,
+                Box::new(|| {
+                    start_pool()?;
+                    Ok(Headless::default())
+                }),
+            );
             config.when_closed = when_closed;
             config.launch = std::env::current_exe().ok().and_then(|exe| live::launcher(&exe));
             Box::new(live::Live::new(config))
         }
         (None, None) => {
             let (paths, warnings) = expand_startup_paths(&files).inspect_err(|message| Server::reject_stdio(message))?;
+            start_pool().inspect_err(|message| Server::reject_stdio(message))?;
             let mut h = match &library {
                 Some(dir) => {
                     let mut h = Headless::default();
@@ -475,7 +518,7 @@ fn mcp(args: &[String]) -> Result<(), String> {
         }
     };
     eprintln!("lightcraft-cli mcp: serving MCP on stdio ({})", backend.describe());
-    let mut server = Server::new(backend).with_command_tools(command_tools).with_startup_warnings(startup_warnings);
+    let mut server = Server::new(backend).with_command_tools(command_tools).with_trash_files(allow_trash).with_startup_warnings(startup_warnings);
     server.serve_stdio(std::io::stdout()).map_err(|e| e.to_string())
 }
 
@@ -529,9 +572,17 @@ fn merge(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
+    start_pool()?;
     let mut s = file_session();
     let paths = expand_paths(&files);
     let r = s.execute("library.import", &json!({"paths": paths})).map_err(|e| e.to_string())?;
+    // A merge of the frames that did import would be a different picture. A batch is left to go
+    // on with the files it could read.
+    if cmd != "merge.hdrBatch"
+        && let Some(failed) = r["failed"].as_array().filter(|failed| !failed.is_empty())
+    {
+        return Err(format!("merge: could not read {} file(s): {}; nothing was merged", failed.len(), json!(failed)));
+    }
     let mut ids: Vec<u64> = r["imported"].as_array().map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
     // keep the command line's order
     ids.sort_by_key(|id| {
@@ -561,6 +612,7 @@ fn synth_merge(args: &[String]) -> Result<(), String> {
         i += 1;
     }
     let dir = dir.ok_or("synth-merge needs -o DIR")?;
+    start_pool()?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let mut written = Vec::new();
     match kind {
@@ -705,6 +757,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 })?)
             }
             None => {
+                start_pool()?;
                 let mut h = match &library {
                     Some(dir) => {
                         let mut h = Headless::default();
@@ -726,7 +779,13 @@ fn run(args: &[String]) -> Result<(), String> {
     for s in &steps {
         let t = std::time::Instant::now();
         let line = match run_step(backend.as_mut(), s) {
-            Ok(r) => json!({"command": s.id, "ok": true, "result": r, "ms": (t.elapsed().as_secs_f64() * 1e4).round() / 10.0}),
+            Ok(r) => {
+                // the result is told, and the run still fails: see `result_failed` for what counts
+                if lightcraft_mcp::result_failed(&r) {
+                    failed += 1;
+                }
+                json!({"command": s.id, "ok": true, "result": r, "ms": (t.elapsed().as_secs_f64() * 1e4).round() / 10.0})
+            }
             Err(e) => {
                 failed += 1;
                 json!({"command": s.id, "ok": false, "error": e})
@@ -813,8 +872,13 @@ fn read_settings(p: &str) -> Result<SettingsFile, String> {
 /// The session `render` and `merge` develop files in: with the lens database the desktop app downloaded, when it is
 /// there (never fetched from here: scripts and tests stay offline).
 fn file_session() -> Session {
-    Session::new().with_fs().with_default_denoise_models().with_system_clock().with_default_lens_database()
+    let mut s = Session::new().with_fs().with_default_denoise_models().with_system_clock().with_default_lens_database();
+    s.load_immich();
+    s
 }
+
+/// The export options that say where files go and what they are called: `render` has its `-o` for that.
+const NAMING_PARAMS: &[&str] = &["naming", "startNumber", "destinationMode", "subfolder", "conflict"];
 
 fn render(args: &[String]) -> Result<(), String> {
     let started = std::time::Instant::now();
@@ -845,7 +909,14 @@ fn render(args: &[String]) -> Result<(), String> {
             "--opt" => {
                 let kv = take_value(args, &mut i, "--opt")?;
                 let (k, v) = kv.split_once('=').ok_or_else(|| format!("--opt expects key=value, got `{kv}`"))?;
-                opts.insert(k.trim().to_string(), serde_json::from_str(v).unwrap_or_else(|_| json!(v)));
+                let k = k.trim();
+                if lightcraft_engine::export::TARGET_PARAMS.contains(&k) || NAMING_PARAMS.contains(&k) {
+                    let command = if k == "background" { "run --connect" } else { "run" };
+                    return Err(format!(
+                        "--opt {k}: render writes one file, the one -o names, and can't use `{k}` (use `{command}` with app.export)"
+                    ));
+                }
+                opts.insert(k.to_string(), serde_json::from_str(v).unwrap_or_else(|_| json!(v)));
             }
             a if a.starts_with('-') => return Err(format!("unknown option `{a}`")),
             f if input.is_none() => input = Some(f.to_string()),
@@ -858,6 +929,7 @@ fn render(args: &[String]) -> Result<(), String> {
     if Path::new(&input).is_dir() {
         return Err(format!("render: `{input}` is a folder; render takes one photo file (to export several, use `run` with app.export)"));
     }
+    start_pool()?;
     let mut s = file_session();
     let abs = expand_paths(std::slice::from_ref(&input));
     let r = s.execute("library.import", &json!({"paths": abs})).map_err(|e| e.to_string())?;
@@ -959,6 +1031,7 @@ fn snapshot(args: &[String]) -> Result<(), String> {
     }
     lightcraft_ui_egui::headless::viewport_pixels(size, scale).map_err(|e| format!("snapshot: bad --size/--scale: {e}"))?;
     let t0 = Instant::now();
+    start_pool()?;
     let mut session = if library.is_none() && files.is_empty() { Session::with_demo() } else { Session::new() }
         .with_fs()
         .with_default_denoise_models()
@@ -969,6 +1042,7 @@ fn snapshot(args: &[String]) -> Result<(), String> {
     if let Some(dir) = &library {
         session.open_library(dir, false).map_err(|e| library_error(dir, e))?;
     }
+    session.load_immich();
     // Apply compute policy before imports or the first scripted query can discover an adapter.
     session.execute("app.gpu", &json!({"enabled": false})).map_err(|e| e.to_string())?;
     if !files.is_empty() {
@@ -978,6 +1052,7 @@ fn snapshot(args: &[String]) -> Result<(), String> {
         eprintln!("lightcraft-cli snapshot: imported {n} files in {:.0} ms", ti.elapsed().as_secs_f64() * 1e3);
     }
     let services = lightcraft_ui_egui::Services {
+        publish_new: lightcraft_engine::export::Disk::native().publish_new,
         write_shared: Some(std::sync::Arc::new(lightcraft_engine::export::write_file)),
         write: Some(Box::new(lightcraft_engine::export::write_file)),
         write_new: Some(Box::new(lightcraft_engine::export::write_file_new)),
@@ -1026,7 +1101,7 @@ fn snapshot(args: &[String]) -> Result<(), String> {
                 }
                 Some("ui.settle") => {
                     let ms = params.get("timeoutMs").and_then(Value::as_u64).unwrap_or(20_000);
-                    json!({"ok": true, "result": {"settled": h.settle(Duration::from_millis(ms))}})
+                    json!({"ok": true, "result": {"settled": h.settle_with_file_checks(Duration::from_millis(ms))}})
                 }
                 Some(method @ "ui.screenshot") => {
                     if params.get("path").and_then(Value::as_str).is_none() {
@@ -1052,7 +1127,7 @@ fn snapshot(args: &[String]) -> Result<(), String> {
                 }
                 Some(method) => h.request(method, params, timeout),
             };
-            if reply["ok"] != true {
+            if reply["ok"] != true || lightcraft_mcp::result_failed(&reply["result"]) {
                 failed += 1;
             }
             if let Some(o) = reply.as_object_mut() {
@@ -1091,6 +1166,8 @@ fn snapshot(args: &[String]) -> Result<(), String> {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
+    // A Smart Preview worker can finish after the last scripted command or frame.
+    h.app.session.finish_headless_previews().map_err(|e| e.to_string())?;
     eprintln!("lightcraft-cli snapshot: done in {:.2} s ({} frames)", t0.elapsed().as_secs_f64(), h.frames());
     if failed > 0 { Err(format!("{failed} scripted request(s) failed")) } else { Ok(()) }
 }
@@ -1175,6 +1252,7 @@ fn denoise_serve(args: &[String]) -> Result<(), String> {
         i += 1;
     }
     let token = std::env::var(&token_env).map_err(|_| format!("denoise-serve: set the shared token in ${token_env}"))?;
+    start_pool()?;
     let s = lightcraft_engine::denoise::serving(dir.as_deref().map(Path::new), model.as_deref(), run_on)?;
     let listener = std::net::TcpListener::bind(&listen).map_err(|e| format!("denoise-serve: {listen}: {e}"))?;
     eprintln!("lightcraft-cli denoise-serve: {} {} ({}) on {listen} via {}", s.model.id, s.model.version, s.model.sha256, s.device);

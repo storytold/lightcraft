@@ -1,9 +1,37 @@
 use super::completion::Snapshot;
 use super::{
     LightcraftApp, drop_overlay, export_task, focus_scan, import, lightroom_import, merge, monotonic_ms, panels, pick, recheck, shortcuts,
-    slideshow_export, state, sync, tasks, theme, updates_ui, widgets,
+    slideshow_export, state, sync, tasks, theme, trash_run, updates_ui, widgets,
 };
 use crate::startup;
+
+/// How long after the host could not take a hold before it is asked again for the same reason, in seconds: under the
+/// one-second repaint a holding job asks for, and not on every frame of a busy window.
+const AWAKE_RETRY: f64 = 0.5;
+
+pub(crate) struct RefusedTextSaves {
+    pass: u64,
+    saves: Vec<crate::text_field::Save>,
+    errors: Vec<TextSaveError>,
+}
+
+struct TextSaveError {
+    command: Option<&'static str>,
+    message: String,
+}
+
+impl TextSaveError {
+    fn description(self) -> String {
+        match self.command {
+            Some(command) => {
+                let label = lightcraft_engine::cmd::find_command(command).map_or(command, |spec| spec.label);
+                let label = crate::i18n::command_label(command, label);
+                format!("{label} — {}", self.message)
+            }
+            None => self.message,
+        }
+    }
+}
 
 impl LightcraftApp {
     fn install_ui_fonts(&self, ctx: &egui::Context) {
@@ -13,12 +41,28 @@ impl LightcraftApp {
             #[cfg(not(target_arch = "wasm32"))]
             theme::install_fonts_with_os_fallback(ctx, self.chinese_font.as_ref(), self.os_font_candidates.clone());
             #[cfg(target_arch = "wasm32")]
-            theme::install_fonts_with_chinese(ctx, self.chinese_font.as_ref());
+            if let Some(fetcher) = &self.font_fetcher {
+                theme::install_fonts_with_served(
+                    ctx,
+                    self.chinese_font.as_ref(),
+                    lightcraft_engine::CRAFT_FONTS,
+                    &fetcher.faces(),
+                    lightcraft_engine::SERVED_FONTS,
+                    Some(fetcher.clone()),
+                );
+            } else {
+                theme::install_fonts_with_chinese(ctx, self.chinese_font.as_ref());
+            }
         }
     }
 
     /// Install/refresh fonts once and watch the device and availability caches. Setup, not input.
     pub(super) fn ensure_fonts(&mut self, ctx: &egui::Context) {
+        // which characters a font of the web host has is known once its file is here
+        #[cfg(target_arch = "wasm32")]
+        let host_font_read = self.font_fetcher.as_ref().is_some_and(|fonts| fonts.take_changed());
+        #[cfg(not(target_arch = "wasm32"))]
+        let host_font_read = false;
         if !self.styled {
             self.install_ui_fonts(ctx);
             theme::apply(ctx);
@@ -33,11 +77,15 @@ impl LightcraftApp {
             // worker fills: a sleeping NAS or a dropped share never stalls a frame
             let repaint = ctx.clone();
             self.session.media.availability.run_in_background(std::sync::Arc::new(move || repaint.request_repaint()));
+            // …which gives way to the file work of an import, a scan, a Synchronize Folder and the Local view's
+            // listings: one share, one stream of reads. The task guards decide, so a task that ends, fails or
+            // panics lets go; a listing hung on a dead mount holds the sweep back until it returns.
+            self.session.media.availability.sweep_yields_to(crate::clock::sweep_gives_way(self.session.activity.clone(), ctx));
             let repaint = ctx.clone();
             self.session.media.smart_availability.run_in_background(std::sync::Arc::new(move || repaint.request_repaint()));
             self.styled = true;
             self.font_language = self.ui.language;
-        } else if self.font_language != self.ui.language {
+        } else if self.font_language != self.ui.language || host_font_read {
             // Shared Han characters take the active language's forms (Japanese faces for 日本語,
             // the Simplified Chinese face for 简体中文): rebuild the fallback order.
             self.install_ui_fonts(ctx);
@@ -76,11 +124,54 @@ impl LightcraftApp {
         }
     }
 
+    /// Tell the host what should keep the machine awake (`services.keep_awake`), when that changes. While a job
+    /// holds, a repaint is asked for every second so its end is noticed (and the hold released) even when nothing
+    /// else is drawn. A reason the host could not take is not counted as told: it is asked again on a later pass, no
+    /// sooner than [`AWAKE_RETRY`] after the failure (a new reason is asked for at once). Once the app is shutting
+    /// down the hold is gone for good ([`LightcraftApp::release_keep_awake`]).
+    pub(super) fn sync_keep_awake(&mut self, ctx: &egui::Context) {
+        if lightcraft_engine::gpu::shutting_down() {
+            return;
+        }
+        let now = self.tick_now();
+        let Some(keep_awake) = self.services.keep_awake.as_mut() else { return };
+        let reason = self.session.activity.wake_reason();
+        if reason.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        }
+        if reason == self.awake_told {
+            self.awake_failed = None;
+            return;
+        }
+        if let Some((at, failed)) = &self.awake_failed
+            && reason.as_ref() == Some(failed)
+            && (0.0..AWAKE_RETRY).contains(&(now - at))
+        {
+            return;
+        }
+        if keep_awake(reason.as_deref()) {
+            self.awake_told = reason;
+            self.awake_failed = None;
+        } else {
+            self.awake_failed = reason.map(|r| (now, r));
+        }
+    }
+
+    /// Let go of the hold the host was told about, if any (quitting).
+    pub(super) fn release_keep_awake(&mut self) {
+        if let Some(keep_awake) = self.services.keep_awake.as_mut()
+            && self.awake_told.take().is_some()
+        {
+            keep_awake(None);
+        }
+    }
+
     /// Queues and timers. Each consumed queue is drained once per call; time-gated work uses the
     /// monotonic app clock, so a hidden `run_logic` keeps it advancing and a second layout pass is
     /// a no-op rather than a duplicate.
     pub(super) fn logic_background(&mut self, ctx: &egui::Context) {
         self.background_prep(ctx);
+        self.sync_keep_awake(ctx);
         panels::notices::logic(self, ctx);
         // closing the window (or Quit) with changes only in memory: retry, else ask first
         if ctx.input(|i| i.viewport().close_requested()) && !self.may_close_after_saving_edits(ctx) {
@@ -97,17 +188,24 @@ impl LightcraftApp {
             ctx.request_repaint();
         }
         self.ui.scope_region = self.ui.scope_region.for_session(&self.session);
-        if self.ui.right != crate::state::RightPanel::Edit || self.ui.fullscreen || self.ui.scopes.is_empty() {
+        if self.ui.fullscreen || !panels::scopes::area_available(self) {
             self.ui.scope_region.selecting = false;
         }
-        self.renderer.measure_scope = self.ui.scopes.front();
+        self.renderer.measure_scopes = panels::scopes::drawn(self);
         self.renderer.measure_lab = self.ui.histogram && self.ui.histogram_mode == crate::state::HistogramMode::Lab;
         self.renderer.scope_region = self.ui.scope_region;
+        // Alt may have changed since the last frame: the renders collected now are judged against what it wants now
+        let alt = ctx.input(|i| i.modifiers.alt);
+        self.renderer.want_preview_states(panels::detail::active_previews_saturated_grading(self, alt));
         self.renderer.poll(ctx, &mut self.session);
+        self.expire_full_sources(ctx);
         merge::poll(self, ctx);
+        crate::camera_import::poll(self, ctx);
         import::poll_scan(self, ctx);
         sync::poll(self, ctx);
         sync::poll_run(self, ctx);
+        trash_run::poll(self, ctx);
+        panels::notices::poll_trash_quit(self);
         // Import commits batches and must not run twice in one host frame. The first layout pass
         // and a hidden logic tick both report pass index 0; a second pass reports 1. A wall-clock
         // gate cannot express that (a slow discarded first pass would re-run it).
@@ -115,6 +213,8 @@ impl LightcraftApp {
             import::tick(self, ctx);
         }
         panels::library_problem::import_waiting(self, ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::immich::tick(self, ctx);
         lightroom_import::tick(self, ctx);
         recheck::tick(self);
         tasks::poll(self, ctx);
@@ -126,6 +226,7 @@ impl LightcraftApp {
         self.ai_mask_detail(ctx, now);
         self.place_names_outcome(ctx);
         panels::detail::settle_wheel_edit(self, ctx);
+        crate::dialogs::export::size_estimate::forget_when_closed(self);
         self.slideshow_tick(ctx, now);
         panels::denoise::pump_background(self, ctx, now);
         self.prep_index_wake(ctx, now);
@@ -146,7 +247,10 @@ impl LightcraftApp {
                 && !import::running(self)
                 && self.sync.is_none()
                 && self.sync_run.is_none()
+                && !sync::scanning_for_request(self)
                 && self.lightroom.is_none()
+                // the other import path commits through the engine: do not overlap undo windows
+                && self.session.immich_import.as_ref().is_none_or(|j| j.finished.is_some())
                 && !self.tasks.is_running(LABEL)
             {
                 self.ui.auto_import_at = now;
@@ -177,10 +281,13 @@ impl LightcraftApp {
                             return;
                         }
                     };
-                    // an import, a scan (a finished Local browse replaces `app.import`), a Synchronize Folder (its scan
-                    // or its run) or a Lightroom migration that started while the folder was listed: scanning now would
-                    // mark the new files as tried without importing them; the next listing picks them up
-                    if import::running(app) || app.sync.is_some() || app.sync_run.is_some() || app.lightroom.is_some() {
+                    // an import, a scan (a finished Local browse replaces `app.import`), a Synchronize Folder (its scan,
+                    // the dialog's or a control request's, or its run), a Lightroom migration or an Immich import that
+                    // started while the folder was listed: scanning now would mark the new files as tried without
+                    // importing them; the next listing picks them up
+                    let synchronizing = app.sync.is_some() || app.sync_run.is_some() || sync::scanning_for_request(app);
+                    let downloading = app.session.immich_import.as_ref().is_some_and(|j| j.finished.is_none());
+                    if import::running(app) || synchronizing || app.lightroom.is_some() || downloading {
                         return;
                     }
                     app.auto_import_retries.filter(&mut listing, &app.session, app.tick_now());
@@ -240,11 +347,63 @@ impl LightcraftApp {
         } else {
             self.ui.known_cards = None;
         }
+        // the sidebar starts the checks of the library's files; another library opened drops them, sidebar or not
+        self.caches.drop_other_library_check(self.session.library_generation(), &self.session.media.availability);
+        // (a check that has started gathers its files to the end, sidebar or not)
+        if self.caches.step_file_list(&self.session.catalog, &self.session.media.availability) {
+            ctx.request_repaint();
+        }
         self.session.persist_if_dirty();
         self.expire_gestures();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.reclaim_cold_caches_when_hidden(ctx);
         self.collect_screenshots(ctx);
         self.issue_screenshots(ctx);
         self.request_paint_while_hidden(ctx);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn reclaim_cold_caches_when_hidden(&mut self, ctx: &egui::Context) {
+        use lightcraft_catalog::PhotoId;
+
+        if self.headless_host {
+            return;
+        }
+        match ctx.input(|i| i.viewport().visible()) {
+            Some(false) if !self.reclaimed_while_hidden => self.reclaimed_while_hidden = true,
+            Some(true) => {
+                self.reclaimed_while_hidden = false;
+                return;
+            }
+            Some(false) => return,
+            // A restored window. Windows never reports occlusion, so it reads
+            // `minimized: Some(false)` with `occluded: None`, which `visible()` calls unknown.
+            // Headless input (`minimized: None`) stays unknown and does not rearm.
+            None => {
+                if ctx.input(|i| i.viewport().minimized) == Some(false) {
+                    self.reclaimed_while_hidden = false;
+                }
+                return;
+            }
+        }
+
+        let mut keep: std::collections::HashSet<_> = self.renderer.thumbnail_photos_in_use().collect();
+        keep.extend(self.session.active());
+        keep.extend(self.session.interaction.as_ref().map(|edit| edit.photo));
+        match self.ui.view {
+            state::ViewMode::Compare => {
+                if let Some((a, b)) = self.ui.compare {
+                    keep.extend([PhotoId(a), PhotoId(b)]);
+                }
+            }
+            state::ViewMode::Reference => keep.extend(self.ui.reference.map(PhotoId)),
+            state::ViewMode::Survey => keep.extend(crate::panels::compare::survey_photos(self)),
+            _ => {}
+        }
+        keep.extend(crate::panels::second::photos_in_use(self));
+        self.session.media.release_cold_sources(|id| keep.contains(&id));
+        self.renderer.release_unused_thumbnail_textures(|id| keep.contains(id));
+        lightcraft_engine::memory::release();
     }
 
     /// While hidden, queued captures and an injected gesture step need a real UI pass; a pending
@@ -263,15 +422,18 @@ impl LightcraftApp {
     }
 
     /// A hidden window needs a real UI pass for queued/settling captures, for control gestures
-    /// that still have to resolve or deliver, and for an injected synthetic step. An already
-    /// issued screenshot has its own compositor-driven paint and must not request another
-    /// `RequestPaintWhileHidden`; its fallback and timeout keep running from `logic`.
+    /// that still have to resolve or deliver, and for an injected synthetic step. So does a
+    /// command run since the last pass while originals are in demand: only a pass can drop that
+    /// demand and let them expire. An already issued screenshot has its own compositor-driven
+    /// paint and must not request another `RequestPaintWhileHidden`; its fallback and timeout
+    /// keep running from `logic`.
     pub(crate) fn needs_ui_pass_while_hidden(&self) -> bool {
         !self.pending_gestures.is_empty()
             || self.pointer_cleanup
             || self.pending_screenshots.iter().any(|shot| shot.sent_at_ms.is_none())
             || !self.synthetic.is_empty()
             || self.synthetic_in_flight
+            || (self.full_demand_stale && self.session.media.has_full_demand())
     }
 
     /// Queued synthetic input, including a queued pointer cancellation that is not part of
@@ -328,12 +490,17 @@ impl LightcraftApp {
         // Recent-library checks and launch-list keys read focus/time/keys: they belong to the UI
         // phase, not the hidden-capable `logic` tick (plan §4.5 / migration input contract).
         panels::library_problem::logic(self, ctx);
+        // (a view set without a command, as `ui.set` does) before the keys and the panels, which act on the selection
+        // (a failed save is told once, by `save_status`)
+        let _ = panels::compare::deselect_hidden(self);
         if self.fonts_ready && !updates_ui::blocks_input(self) {
             shortcuts::handle(self, ctx);
         }
         // the side buttons' presses are for this pass's shortcuts only: a second pass in the frame must not step again
         self.side_button_presses.clear();
         panels::edit::color_frame_begin(self, ctx);
+        panels::edit::curve_frame_begin(self);
+        panels::masking::mixer::frame_begin(self, ctx);
     }
 
     /// Lights Out: veil everything but the photo (the loupe's image, or the grid / Compare /
@@ -345,7 +512,7 @@ impl LightcraftApp {
         }
         let screen = ctx.content_rect();
         let keep = if self.ui.view == state::ViewMode::Detail { self.image_rect.or(self.canvas_rect) } else { self.canvas_rect };
-        let veil = egui::Color32::from_black_alpha((a.clamp(0.0, 1.0) * 255.0).round() as u8);
+        let veil = crate::theme::Tokens::get(ctx).shade((a.clamp(0.0, 1.0) * 255.0).round() as u8);
         let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::unique("lights-out")));
         let k = keep.unwrap_or(egui::Rect::NOTHING).intersect(screen);
         if !k.is_positive() {
@@ -379,11 +546,13 @@ impl LightcraftApp {
             self.ui.second_compare = None;
             self.cancel_stale_second_photo(generation);
         }
+        self.ui.crop_reset_photos.retain(|&(library, _)| library == generation);
+        self.pending_crop_reset = self.live_crop_reset();
         self.shown_library = Some(generation);
         // an edit still recorded names photos of the library that was left (their ids are local to
         // it): it is dropped, never run against this one
         drop(crate::text_field::take_all(ctx));
-        self.edit_saves_refused.1.clear();
+        self.edit_saves_refused = None;
         if let Some(l) = self.session.library.as_ref().filter(|l| l.on_disk) {
             let path = l.dir.to_string_lossy().into_owned();
             panels::settings::remember_library(&mut self.ui.settings.recent_libraries, &path);
@@ -458,12 +627,14 @@ impl LightcraftApp {
         self.image_rect = body.image;
         let left = crate::text_field::take_left_behind(ctx, body.viewport, body.text_pass);
         if !self.text_save_library_changed()
-            && let Err(e) = self.run_saves(ctx, left)
+            && let Some(error) = self.run_saves(ctx, left).into_iter().next()
         {
-            self.toast_error(ctx, e);
+            self.toast_error(ctx, error.message);
         }
-        if self.edit_saves_refused.0 < body.text_pass && !crate::text_field::any_unfinished(ctx, body.viewport) {
-            self.edit_saves_refused.1.clear();
+        if self.edit_saves_refused.as_ref().is_some_and(|refused| refused.pass < body.text_pass)
+            && !crate::text_field::any_unfinished(ctx, body.viewport)
+        {
+            self.edit_saves_refused = None;
         }
         // a frame without the loupe (grid, Compare, Survey, slideshow…) ends the loupe's step timing
         self.loupe_timing.end_frame(body.ui_time);
@@ -496,17 +667,36 @@ impl LightcraftApp {
     /// was shown, that text is given up (`Ok`): the person asked to leave twice.
     pub fn save_unfinished_edits(&mut self, ctx: &egui::Context) -> Result<(), String> {
         let saves = crate::text_field::take_all(ctx);
-        // (the same text offered again, after the error was shown: the person asked to leave twice;
-        // text put right or typed since is a new edit and is saved)
-        let refused = std::mem::take(&mut self.edit_saves_refused).1;
-        if self.text_save_library_changed() || (!saves.is_empty() && refused == saves) {
+        // The same text offered again after the error was shown means the person asked twice.
+        let refused = self.edit_saves_refused.take();
+        if self.text_save_library_changed() || refused.is_some_and(|refused| !saves.is_empty() && refused.saves == saves) {
             return Ok(());
         }
-        let saved = self.run_saves(ctx, saves.clone());
-        if saved.is_err() {
-            self.edit_saves_refused = (ctx.cumulative_pass_nr(), saves);
+        let errors = self.run_saves(ctx, saves.clone());
+        if let Some(error) = errors.first() {
+            let message = error.message.clone();
+            self.edit_saves_refused = Some(RefusedTextSaves { pass: ctx.cumulative_pass_nr(), saves, errors });
+            return Err(message);
         }
-        saved
+        Ok(())
+    }
+
+    /// Try to save edits before a lost window is forced closed. Report each refused edit for
+    /// the host's stop notice, including a previous refusal the person did not choose to discard.
+    pub fn save_unfinished_edits_on_loss(&mut self, ctx: &egui::Context) -> Result<(), String> {
+        let saves = crate::text_field::take_all(ctx);
+        let refused = self.edit_saves_refused.take();
+        if self.text_save_library_changed() && (!saves.is_empty() || refused.is_some()) {
+            return Err(crate::i18n::tr("The library changed while text was being typed. The text was not saved.").to_string());
+        }
+        let errors = match refused {
+            Some(refused) if saves.is_empty() || refused.saves == saves => refused.errors,
+            _ => self.run_saves(ctx, saves),
+        };
+        if errors.is_empty() {
+            return Ok(());
+        }
+        Err(errors.into_iter().map(TextSaveError::description).collect::<Vec<_>>().join("\n"))
     }
 
     fn text_save_library_changed(&self) -> bool {
@@ -521,10 +711,29 @@ impl LightcraftApp {
         match self.save_unfinished_edits(ctx) {
             Ok(()) => panels::notices::may_close(self),
             Err(e) => {
+                panels::notices::quit_refused(self);
                 self.toast_error(ctx, e);
                 false
             }
         }
+    }
+
+    /// The app is carrying out a quit the person asked for and did not take back (issue #6901):
+    /// asked and waiting for their answer in the quit prompt, waiting for Trash work, told to
+    /// close, or allowed to. Cancel in the prompt, or a close refused without a prompt (text that
+    /// could not be saved), ends it. The host reads it to decide what follows a window lost while
+    /// it quits: the person asked for the window to go, so nothing starts again.
+    pub fn quitting(&self) -> bool {
+        self.ui.quit || self.quit_closing || self.quit_prompt.is_some() || self.quit_waiting_for_trash.is_some()
+    }
+
+    /// Close the window to carry out a quit (Quit LightCraft from the window, its key, or `app.quit`
+    /// over the control channel): from here on the app is quitting until the close is answered
+    /// ([`panels::notices::may_close`]), so a host that loses the window before the next pass
+    /// still knows it ([`Self::quitting`], issue #6901).
+    pub(crate) fn close_to_quit(&mut self, ctx: &egui::Context) {
+        self.quit_closing = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
     /// [`Self::save_unfinished_edits`] where no frame is at hand: before a library closes (Open
@@ -536,29 +745,51 @@ impl LightcraftApp {
         }
     }
 
-    /// Run the saves fields declared ([`crate::text_field::Save`]), all of them; the first
-    /// refusal's message is the `Err`. A text overlay's save whose list changed while it was
-    /// typed in is not run (it would bring back a removed overlay or overwrite another one); that
-    /// is an `Err` too, so the person is told the text was not saved.
-    fn run_saves(&mut self, ctx: &egui::Context, saves: Vec<crate::text_field::Save>) -> Result<(), String> {
+    /// Run the saves fields declared ([`crate::text_field::Save`]) and collect refusals. An overlay
+    /// save whose list changed could overwrite another overlay or bring back a removed one.
+    fn run_saves(&mut self, ctx: &egui::Context, saves: Vec<crate::text_field::Save>) -> Vec<TextSaveError> {
         if saves.is_empty() {
-            return Ok(());
+            return Vec::new();
         }
-        let mut refused = Ok(());
+        let mut refused = Vec::new();
         let total = saves.len();
         let saves: Vec<_> =
             saves.into_iter().filter(|save| save.overlay_texts.as_ref().is_none_or(|texts| *texts == self.session.slide_overlays.texts)).collect();
         let dropped = total - saves.len();
         for save in saves {
-            if let Err(e) = self.run(save.command, save.params) {
-                refused = refused.and(Err(e));
+            // NotSaved leaves the edit applied and queued. The library save owns its verdict.
+            if let Err(error) = self.run_typed(save.command, save.params)
+                && error.kind != lightcraft_engine::ErrorKind::NotSaved
+            {
+                refused.push(TextSaveError { command: Some(save.command), message: error.message });
             }
         }
         if dropped > 0 {
-            refused = refused.and(Err(crate::i18n::tr("The text overlay changed while it was being typed in; the text was not saved").to_string()));
+            let message = crate::i18n::tr("The text overlay changed while it was being typed in; the text was not saved").to_string();
+            refused.push(TextSaveError { command: None, message });
         }
         ctx.request_repaint();
         refused
+    }
+
+    pub(crate) fn request_view_render(&mut self, slot: crate::render::Slot, job: lightcraft_engine::media::RenderJob, priority: u32) {
+        if job.needs_full_source() {
+            self.need_full_source(job.photo);
+        }
+        self.renderer.request(slot, job, priority);
+    }
+
+    pub(crate) fn need_full_source(&mut self, photo: lightcraft_catalog::PhotoId) {
+        if !self.drawing_offscreen {
+            self.session.media.need_full_source(photo);
+        }
+    }
+
+    pub(super) fn expire_full_sources(&mut self, ctx: &egui::Context) {
+        let now = std::time::Duration::try_from_secs_f64(self.tick_now()).unwrap_or(std::time::Duration::MAX);
+        if let Some(delay) = self.session.media.expire_full_sources(now) {
+            ctx.request_repaint_after(delay);
+        }
     }
 
     /// Presentation only: the window's panels, dialogs and overlays.
@@ -614,7 +845,7 @@ impl LightcraftApp {
         // what the panels below read to refuse a right-click's menu while photos are carried
         widgets::set_carrying(&ctx, self.ui.dragging_photos.is_some() && ctx.input(|i| i.pointer.primary_down()));
         if std::mem::take(&mut self.ui.quit) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            self.close_to_quit(&ctx);
         }
         self.library_changed(&ctx);
         // (a tool panel opened some other way still remembers the panel it took the place of)
@@ -629,9 +860,11 @@ impl LightcraftApp {
             // Capture pointer, scroll/wheel, pinch and touch activity before panels::detail::show
             // can consume and zero `smooth_scroll_delta` during gesture navigation (#5532).
             let pointer_active = Self::fullscreen_pointer_active(&ctx);
-            // full-screen preview: the photo alone on black
+            // full-screen preview: the photo alone on the theme's photo shade, or on the chosen loupe
+            // background (a slideshow composes its own slides on the photo shade)
+            let fixed = if self.ui.slideshow.is_some() { None } else { self.ui.settings.loupe_background.color() };
             egui::CentralPanel::default()
-                .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
+                .frame(egui::Frame::NONE.fill(fixed.unwrap_or_else(|| crate::theme::Tokens::get(&ctx).photo_shade)))
                 .show(background, |ui| if self.ui.slideshow.is_some() { panels::slideshow::show(self, ui) } else { panels::detail::show(self, ui) });
             panels::second::show(self, &ctx);
             updates_ui::show(self, &ctx);
@@ -646,6 +879,7 @@ impl LightcraftApp {
                 panels::notices::hide_background_pointer(&ctx);
             }
             crate::library_open::show(self, &ctx);
+            pick::say_refused(self, &ctx, "");
             panels::toast(self, &ctx);
             drop_overlay::show(self, &ctx);
             if notice_blocks {
@@ -656,6 +890,10 @@ impl LightcraftApp {
             self.repaint_on_mask_hover_change(&ctx);
             self.update_fullscreen_cursor(&ctx, notice_blocks, pointer_active);
             (self.next_widgets, self.next_widget_hits) = widgets::take_registries(&ctx);
+            // the docking pass, which says so otherwise, doesn't run: no map is drawn, clear its
+            // state and stop fetching its tiles
+            self.mini_map = None;
+            panels::map::tiles::end_frame(&self.session, &ctx);
             self.end_frame(&ctx, t0);
             return;
         }
@@ -690,6 +928,7 @@ impl LightcraftApp {
             panels::keyword_list::drag_feedback(self, &ctx);
         }
         crate::library_open::show(self, &ctx);
+        pick::say_refused(self, &ctx, "");
         panels::toast(self, &ctx);
         drop_overlay::show(self, &ctx);
         // AppKit moves the window on a drag anywhere in the title-bar band unless the window isn't
@@ -810,4 +1049,41 @@ impl FullscreenCursor {
 /// wall-clock gate cannot express that (a slow first pass could re-run it within one frame).
 pub(crate) fn import_tick_allowed(ctx: &egui::Context) -> bool {
     ctx.current_pass_index() == 0
+}
+
+#[cfg(test)]
+mod keep_awake_tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use crate::Services;
+    use lightcraft_engine::activity::Cancel;
+
+    use super::*;
+
+    /// A context that records every delay it is asked to repaint after.
+    fn recording_context() -> (egui::Context, Arc<Mutex<Vec<Duration>>>) {
+        let ctx = egui::Context::default();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let sink = asked.clone();
+        ctx.set_request_repaint_callback(move |info| sink.lock().unwrap().push(info.delay));
+        (ctx, asked)
+    }
+
+    fn app_with_keep_awake() -> LightcraftApp {
+        let keep_awake: crate::KeepAwakeFn = Box::new(|_| true);
+        LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, keep_awake: Some(keep_awake), ..Default::default() })
+    }
+
+    #[test]
+    fn a_holding_job_asks_for_a_repaint_within_a_second_and_an_idle_app_asks_for_none() {
+        let (ctx, asked) = recording_context();
+        let mut app = app_with_keep_awake();
+        app.sync_keep_awake(&ctx);
+        assert!(asked.lock().unwrap().is_empty(), "nothing runs: no repaint is asked for");
+
+        let _job = app.session.activity.start("export", "Exporting", Cancel::Yes);
+        app.sync_keep_awake(&ctx);
+        assert_eq!(*asked.lock().unwrap(), [Duration::from_secs(1)], "the end of the job is looked for every second");
+    }
 }

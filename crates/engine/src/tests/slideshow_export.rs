@@ -174,6 +174,19 @@ fn jpeg_sequence_is_numbered_in_a_folder() {
     assert_eq!(r["files"][0].as_str().unwrap(), Path::new(&out).join("Slide-001.jpg").to_string_lossy());
 }
 
+/// A share that refuses macOS's full flush takes a plain one: the flush that falls back to it, not the file's own.
+#[test]
+fn every_format_is_flushed_in_the_way_a_network_share_takes() {
+    use lightcraft_catalog::safe_file::syncs_on_this_thread;
+    let dir = Scratch::new("flush");
+    let (mut s, ids) = session(1);
+    for (format, path) in [("pdf", "show.pdf"), ("jpeg", "Show"), ("video", "show.mp4")] {
+        let before = syncs_on_this_thread();
+        export(&mut s, json!({"format": format, "path": dir.path(path), "size": 64, "ids": ids}));
+        assert!(syncs_on_this_thread() > before, "{format}");
+    }
+}
+
 /// MP4 boxes of a byte range: (type, body range).
 fn boxes(d: &[u8], r: std::ops::Range<usize>) -> Vec<([u8; 4], std::ops::Range<usize>)> {
     let mut out = Vec::new();
@@ -339,6 +352,22 @@ fn late_video_cancellation_preserves_the_destination() {
         assert!(result.is_err_and(|error| error.contains("cancelled")), "{container}: expected cancellation");
         assert_eq!(dir.files(""), vec![name], "{container}: staged export was left behind");
     }
+}
+
+#[test]
+fn a_photo_left_out_before_rendering_counts_as_skipped() {
+    let dir = Scratch::new("prep");
+    let (mut s, mut ids) = session(1);
+    ids.push(999_999);
+    for (format, path) in [("pdf", "s.pdf"), ("jpeg", "seq"), ("video", "s.mp4")] {
+        let r = export(&mut s, json!({"format": format, "path": dir.path(path), "size": 64, "fps": 24, "ids": ids}));
+        assert_eq!((r["slides"].as_u64(), r["skipped"].as_u64()), (Some(1), Some(1)), "{format}: {r}");
+        assert!(r["warnings"][0].as_str().unwrap().contains("999999"), "{format}: {r}");
+    }
+    // only the unknown photo: still an error, and nothing written
+    let e = s.execute("slideshow.export", &json!({"format": "pdf", "path": dir.path("none.pdf"), "ids": [999_999], "wait": true})).unwrap_err();
+    assert!(e.to_string().contains("none of the photos"), "{e}");
+    assert!(dir.files("").iter().all(|f| f != "none.pdf" && !f.ends_with(".part")));
 }
 
 #[test]

@@ -141,6 +141,22 @@ fn the_switch_needs_a_model_and_the_correction_is_made_in_the_background() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn grading_picks_use_the_ready_defringe_correction() {
+    let mut x = setup("adf-grading-pick");
+    let id = photo(&x.s);
+    install(&mut x);
+    let args = json!({"wheel": "global", "x": 98.0 / 320.0, "y": 0.5});
+    let plain = x.s.execute("grading.pickWheelColor", &args).unwrap();
+    x.s.execute("aiDefringe.toggle", &json!({"enabled": true})).unwrap();
+    assert!(x.s.aidefringe_make_now(id).unwrap() > 0);
+    let corrected = x.s.execute("grading.pickWheelColor", &args).unwrap();
+    assert_ne!(corrected, plain);
+    x.s.execute("aiDefringe.toggle", &json!({"enabled": false})).unwrap();
+    assert_eq!(x.s.execute("grading.pickWheelColor", &args).unwrap(), plain);
+    let _ = std::fs::remove_dir_all(&x.dir);
+}
+
 /// The corrected picture is made per render and only weakly memoised: the view's stage cache has to keep it, or every
 /// render re-corrects into a new picture and misses the stages.
 #[test]
@@ -267,6 +283,29 @@ fn an_export_makes_the_correction_when_it_is_missing_and_never_comes_out_without
     // without a model it fails rather than export without the correction
     x.s.execute("aiDefringe.models.remove", &json!({})).unwrap();
     assert!(export_photo(&mut x.s, id, &o, 1).is_err());
+    let _ = std::fs::remove_dir_all(&x.dir);
+}
+
+/// The size in the Export dialog is worked out without being asked for: it runs no model and keeps nothing.
+#[test]
+fn a_size_estimate_makes_no_correction() {
+    let mut x = setup("adf-size");
+    let id = photo(&x.s);
+    let o = ExportOptions::default();
+    install(&mut x);
+    x.s.execute("aiDefringe.toggle", &json!({"enabled": true})).unwrap();
+    let kept = |x: &Setup| std::fs::read_dir(x.dir.join("library").join("ai-defringe")).map_or(0, |files| files.flatten().count());
+    let mut job = crate::export::prepare_size_estimate(&mut x.s, &[id], &o).unwrap();
+    assert_eq!((job.run(&Default::default(), |_| ()), kept(&x)), (Err(crate::export::NOT_DEFRINGED.to_string()), 0));
+    let file = export_photo(&mut x.s, id, &o, 1).unwrap();
+    let size = crate::export::prepare_size_estimate(&mut x.s, &[id], &o).unwrap().run(&Default::default(), |_| ()).unwrap().unwrap();
+    assert_eq!((size.bytes, kept(&x)), (file.bytes.len() as u64, 1), "made by the export, the correction is used");
+    // the correction on disk is read by the worker, not while the estimate is set up
+    let mut job = crate::export::prepare_size_estimate(&mut x.s, &[id], &o).unwrap();
+    for file in std::fs::read_dir(x.dir.join("library").join("ai-defringe")).unwrap().flatten() {
+        std::fs::remove_file(file.path()).unwrap();
+    }
+    assert_eq!(job.run(&Default::default(), |_| ()), Err(crate::export::NOT_DEFRINGED.to_string()));
     let _ = std::fs::remove_dir_all(&x.dir);
 }
 

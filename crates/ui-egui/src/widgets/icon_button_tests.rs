@@ -446,3 +446,127 @@ fn focused_leaf_does_not_consume_letter_shortcuts_or_add_duplicate_tab_stops() {
     assert!(saw_letter);
     assert!(!clicked, "the tooltip's E hint is not a new activation binding");
 }
+
+fn path_shapes(shape: &egui::Shape, out: &mut Vec<egui::epaint::PathShape>) {
+    match shape {
+        egui::Shape::Path(path) => out.push(path.clone()),
+        egui::Shape::Vec(shapes) => {
+            for shape in shapes {
+                path_shapes(shape, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn slideshow_control_bar_icons_and_focus_read_in_every_theme() {
+    use crate::button::contrast;
+    use egui::Color32;
+    use egui::epaint::ColorMode;
+
+    for kind in crate::theme::ThemeKind::ALL {
+        let mut frames = Frames::new();
+        crate::theme::apply_kind(&frames.ctx, kind);
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
+        app.run("view.slideshow", serde_json::json!({})).unwrap();
+        let until = app.tick_now() + 10.0;
+        if let Some(run) = app.ui.slideshow.as_mut() {
+            run.controls_until = until;
+        }
+        let mut draw = |ui: &mut Ui| {
+            crate::panels::slideshow::show(&mut app, ui);
+        };
+        frames.settle(&mut draw);
+
+        let prev_hit = frames.hit("icon:slideshowPrevious");
+        let prev_rect = frames.rect("icon:slideshowPrevious");
+        let end_rect = frames.rect("icon:slideshowEnd");
+        let next_rect = frames.rect("icon:slideshowNext");
+        let play_pause_rect = frames.rect("icon:slideshowPlayPause");
+
+        let glyph_stroke_in = |shapes: &[egui::epaint::ClippedShape], bounds: Rect, what: &str| -> Color32 {
+            let mut paths = vec![];
+            for clipped in shapes {
+                path_shapes(&clipped.shape, &mut paths);
+            }
+            paths
+                .iter()
+                .filter_map(|p| {
+                    if p.points.is_empty() || !p.points.iter().all(|pt| bounds.contains(*pt)) {
+                        return None;
+                    }
+                    match p.stroke.color {
+                        ColorMode::Solid(c) if c != Color32::TRANSPARENT => Some(c),
+                        _ => None,
+                    }
+                })
+                .next()
+                .unwrap_or_else(|| panic!("{kind:?}: missing {what} glyph path"))
+        };
+
+        // Pass 1: keyboard focus ring via Tab (no pointer move to suppress focus visibility).
+        frames.ctx.memory_mut(|m| m.request_focus(prev_hit.id));
+        frames.frame(vec![], &mut draw);
+        frames.frame(key(Key::Tab, false), &mut draw);
+
+        let mut focus_rects = vec![];
+        for clipped in &frames.shapes {
+            rect_shapes(&clipped.shape, &mut focus_rects);
+        }
+        let t = Tokens::get(&frames.ctx);
+        let bar_fill = t.shade(200);
+        let bar_rect = focus_rects
+            .iter()
+            .find(|r| r.fill == bar_fill && r.rect.contains(prev_rect.center()))
+            .unwrap_or_else(|| panic!("{kind:?}: missing bar"))
+            .rect;
+        let focus_color = focus_rects
+            .iter()
+            .find(|r| r.stroke.width == 2.0 && r.stroke.color != Color32::TRANSPARENT && play_pause_rect.expand(4.0).contains(r.rect.center()))
+            .unwrap_or_else(|| panic!("{kind:?}: missing focus ring on slideshowPlayPause"))
+            .stroke
+            .color;
+        let prev_glyph = glyph_stroke_in(&frames.shapes, prev_rect, "slideshowPrevious");
+        let end_glyph = glyph_stroke_in(&frames.shapes, end_rect, "slideshowEnd");
+
+        // Pass 2: pointer hover on slideshowNext.
+        // Each frame advances the clock by 0.02 s and the SDK animates hover over 80 ms, so six
+        // frames (120 ms) let the plate settle before it is read.
+        for _ in 0..6 {
+            frames.frame(vec![Event::PointerMoved(next_rect.center())], &mut draw);
+        }
+        let mut hover_rects = vec![];
+        for clipped in &frames.shapes {
+            rect_shapes(&clipped.shape, &mut hover_rects);
+        }
+        let plate_rect = Rect::from_center_size(next_rect.center(), vec2(32.0, 32.0));
+        let hover_plate = hover_rects
+            .iter()
+            .find(|r| r.rect == plate_rect && r.fill != Color32::TRANSPARENT)
+            .unwrap_or_else(|| panic!("{kind:?}: missing hover plate on slideshowNext"))
+            .fill;
+        let next_glyph = glyph_stroke_in(&frames.shapes, next_rect, "slideshowNext");
+        drop(draw);
+
+        for (bg_name, bg) in [("black", Color32::BLACK), ("white", Color32::WHITE)] {
+            let bar_bg = bg.blend(bar_fill);
+            let hover_bg = bar_bg.blend(hover_plate);
+            assert_ne!(hover_bg, bar_bg, "{kind:?} over {bg_name}: hover plate must visibly change the bar");
+            for (name, ink) in [("previous", prev_glyph), ("end", end_glyph), ("focus ring", focus_color)] {
+                let ratio = contrast(ink, bar_bg);
+                assert!(ratio >= 3.0, "{kind:?} over {bg_name}: {name} on bar ({ratio:.2}:1) below 3:1");
+            }
+            let hover_ratio = contrast(next_glyph, hover_bg);
+            assert!(hover_ratio >= 3.0, "{kind:?} over {bg_name}: hovered next glyph on hover plate ({hover_ratio:.2}:1) below 3:1");
+            let focus_hover_ratio = contrast(focus_color, hover_bg);
+            assert!(focus_hover_ratio >= 3.0, "{kind:?} over {bg_name}: focus ring on hover plate ({focus_hover_ratio:.2}:1) below 3:1");
+            assert!(bar_rect.contains(next_rect.center()), "{kind:?}: hovered button is inside bar");
+        }
+
+        for label in ["Previous slide", "Next slide", "End slideshow"] {
+            assert!(frames.nodes.contains_key(label), "{kind:?}: missing AccessKit node {label}");
+        }
+        assert!(frames.nodes.contains_key("Pause") || frames.nodes.contains_key("Play"), "{kind:?}: missing AccessKit node Play/Pause");
+    }
+}

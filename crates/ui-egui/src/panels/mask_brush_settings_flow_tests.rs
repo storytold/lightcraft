@@ -148,7 +148,8 @@ impl Fixture {
     fn tab_to(&mut self, key: &str) {
         let owner = self.hits.get(key).unwrap().id;
         self.frame(vec![Event::PointerGone]);
-        for _ in 0..96 {
+        // (a full round of the panel is about a hundred stops)
+        for _ in 0..128 {
             if craft::ui::runtime::focus::focused_rec(&self.ctx).is_some_and(|rec| rec.stop.id == owner) {
                 return;
             }
@@ -215,7 +216,7 @@ impl Fixture {
     }
     fn displayed(&self, name: &str) -> f32 {
         match name {
-            "Size" => self.app.ui.brush_size * 400.0,
+            "Size" => crate::state::brush_size_position(self.app.ui.brush_size) as f32,
             "Feather" => self.app.ui.brush_feather,
             _ => self.app.ui.brush_flow,
         }
@@ -264,13 +265,18 @@ fn brush_parent_size_live_pointer_and_keyboard_retain_long_edge_fraction_units()
     let mut f = Fixture::new();
     let domain = f.domain();
     let before = f.ui();
+    let size_before = f.app.ui.brush_size;
     let at = f.drag("Size", 15.0 / 99.0, 0.72);
-    assert!(f.app.ui.brush_size > 0.13 && f.app.ui.brush_size < 0.23, "held Size is a long-edge fraction, not 1..100: {}", f.app.ui.brush_size);
+    // dragged to about position 72 of 1..100; the bounds are the old test's 0.13 and 0.23 (positions 52 and 92) on the log scale
+    let (lo, hi) = (crate::state::brush_size_at(52.0), crate::state::brush_size_at(92.0));
+    assert!(f.app.ui.brush_size > lo && f.app.ui.brush_size < hi, "held Size is a long-edge fraction, not 1..100: {}", f.app.ui.brush_size);
+    // (the default size lies within those bounds too: the drag must have changed it)
+    assert!(f.app.ui.brush_size != size_before, "the held Size drag left the size at {size_before}");
     f.only(&before, &["brushSize"], &domain);
     f.release(at);
     f.tab_to(&control("slider", "Size"));
     f.key(Key::Home);
-    assert!((f.app.ui.brush_size - 1.0 / 400.0).abs() < 1e-6);
+    assert!((f.app.ui.brush_size - crate::state::BRUSH_SIZE.0).abs() < 1e-6);
     f.key(Key::End);
     assert!((f.app.ui.brush_size - 0.25).abs() < 1e-6);
     f.only(&before, &["brushSize"], &domain);

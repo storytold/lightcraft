@@ -248,19 +248,20 @@ fn same_content_as_another_photo() {
     // the twin goes to Recently Deleted: the other is alone, and counts as touched (album counts and views
     // follow an edit through the photos it touched); restored, both again
     let before = cat.revision;
-    cat.apply(Op::SetDeleted { id: PhotoId(2), deleted: true }).unwrap();
+    cat.apply(Op::SetDeleted { id: PhotoId(2), deleted: true, deleted_at: None }).unwrap();
     assert_eq!(same(&cat), Vec::<u64>::new());
     assert_eq!(cat.touched_since(before), Some(vec![PhotoId(1), PhotoId(2)]));
-    cat.apply(Op::SetDeleted { id: PhotoId(2), deleted: false }).unwrap();
+    cat.apply(Op::SetDeleted { id: PhotoId(2), deleted: false, deleted_at: None }).unwrap();
     assert_eq!(same(&cat), vec![1, 2]);
     // a batch that fails midway is undone as a whole: nothing changed
-    let bad = Op::Batch { ops: vec![Op::SetDeleted { id: PhotoId(2), deleted: true }, Op::SetRating { id: PhotoId(2), rating: 9 }] };
+    let bad =
+        Op::Batch { ops: vec![Op::SetDeleted { id: PhotoId(2), deleted: true, deleted_at: None }, Op::SetRating { id: PhotoId(2), rating: 9 }] };
     assert!(cat.apply(bad).is_err());
     assert_eq!(same(&cat), vec![1, 2]);
     // a copy of the catalog (made to count in the background) knows nothing yet, and while no smart album asks
     // its edits follow no contents; once one asks, they touch the twins, so counts made before them can follow
     let mut copy = cat.clone();
-    copy.apply(Op::SetDeleted { id: PhotoId(3), deleted: true }).unwrap();
+    copy.apply(Op::SetDeleted { id: PhotoId(3), deleted: true, deleted_at: None }).unwrap();
     let mut album = crate::Album::new(crate::AlbumId(1), "Twins");
     album.smart = Some(Box::new(crate::Filter {
         rule_set: Some(rs(json!({"rules": [{"field": "sameContent", "op": "is", "value": true}]}))),
@@ -268,7 +269,7 @@ fn same_content_as_another_photo() {
     }));
     copy.apply(Op::AddAlbum { album }).unwrap();
     let before = copy.revision;
-    copy.apply(Op::SetDeleted { id: PhotoId(2), deleted: true }).unwrap();
+    copy.apply(Op::SetDeleted { id: PhotoId(2), deleted: true, deleted_at: None }).unwrap();
     assert_eq!(copy.touched_since(before), Some(vec![PhotoId(1), PhotoId(2)]));
     // the Local photo is imported for real
     cat.apply(Op::SetLocal { id: PhotoId(7), local: false }).unwrap();
@@ -1177,4 +1178,36 @@ fn rule_text_leaves_empty_film_fields_out() {
     let m = |value: &str| rs(json!({"rules": [{"field": "text", "op": "contains", "value": value}]})).matches(&p, &cat);
     assert!(m("portra"), "a film stock is found");
     assert!(rule_text(&p).contains("portra 400"));
+}
+
+#[test]
+fn same_content_follows_promotion_undo_redo_and_rollback() {
+    use crate::Op;
+
+    let mut cat = Catalog::new();
+    let (original, copy, peer) = (PhotoId(1), PhotoId(2), PhotoId(3));
+    for id in [original, copy, peer] {
+        let mut p = photo(id.0);
+        p.content_hash = Some("same".into());
+        p.copy_of = (id == copy).then_some(original);
+        cat.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    let rule = rs(json!({"rules": [{"field": "sameContent", "op": "is", "value": true}]}));
+    let ids = |cat: &Catalog| cat.photos().filter(|p| rule.matches(p, cat)).map(|p| p.id).collect::<Vec<_>>();
+    assert_eq!(ids(&cat), [original, peer]);
+    let delete = cat.delete_permanently_ops(original);
+    let undo = cat.apply(delete).unwrap();
+    assert_eq!(ids(&cat), [copy, peer]);
+    let redo = cat.apply(undo.clone()).unwrap();
+    assert_eq!(ids(&cat), [original, peer]);
+    // An index warmed while promoted must also remove the copy on undo. If a later delete
+    // fails, rolling back the promotion must restore that index again.
+    cat.apply(redo.clone()).unwrap();
+    let mut warm = cat.clone();
+    assert_eq!(ids(&warm), [copy, peer]);
+    warm.apply(undo.clone()).unwrap();
+    warm.apply(Op::RemovePhoto { id: original }).unwrap();
+    assert!(ids(&warm).is_empty());
+    assert!(cat.apply(Op::Batch { ops: vec![undo, Op::RemovePhoto { id: PhotoId(99) }] }).is_err());
+    assert_eq!(ids(&cat), [copy, peer]);
 }

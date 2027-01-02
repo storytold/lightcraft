@@ -89,9 +89,35 @@ pub fn can_pick_profiles(app: &LightcraftApp) -> bool {
 /// What Import Point Curve Presets… opens.
 pub const CURVE_PRESET_EXTENSIONS: &[&str] = &["lccurve", "json"];
 
+/// What a dialog came to: the chosen paths (none = cancelled), or why what was chosen can't be used.
+pub type Answer = Result<Vec<String>, Unusable>;
+
+/// Why what was chosen in a dialog can't be used.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unusable {
+    /// It has no path: files on a camera or phone that Windows lists without a drive letter (issue #4155).
+    NoPath,
+    /// The system couldn't say what it is: its message.
+    Failed(String),
+}
+
+impl Unusable {
+    /// What the user of `command` is told.
+    fn message(&self, command: &str) -> String {
+        match self {
+            Self::NoPath if matches!(command, "file.addPhotos" | "file.addFolder" | "library.browse") => {
+                crate::i18n::tr("What you chose has no path on this computer. To import from a camera or phone, use File → Import from Device.")
+                    .to_string()
+            }
+            Self::NoPath => crate::i18n::tr("What you chose has no path on this computer. Choose something on one of its drives.").to_string(),
+            Self::Failed(e) => crate::i18n::tr_format!("What you chose couldn't be read: {e}", e = e),
+        }
+    }
+}
+
 /// The host's dialog starter: shows the request without blocking and answers through the
-/// channel with the chosen paths (none = cancelled). `Err` when no dialog could be started.
-pub type Picker = Box<dyn FnMut(PickRequest) -> Result<Receiver<Vec<String>>, String>>;
+/// channel. `Err` when no dialog could be started.
+pub type Picker = Box<dyn FnMut(PickRequest) -> Result<Receiver<Answer>, String>>;
 
 /// A dialog that is up for a command. When it closes, the command runs again with the answer
 /// under `key`.
@@ -100,7 +126,7 @@ pub struct Pending {
     params: Value,
     key: &'static str,
     kind: PickKind,
-    rx: Receiver<Vec<String>>,
+    rx: Receiver<Answer>,
     /// The library open when the dialog was asked for ([`lightcraft_engine::Session::library_generation`]): photo
     /// ids in `params` are numbered per library, so in another one they name other photos.
     library: u64,
@@ -156,6 +182,13 @@ pub fn ask(
     }
 }
 
+/// Is a dialog for `command` up that was asked for another photo than `id`, or in another library than the open one?
+/// ([`ask`] opens only one dialog per command, so a request for that other photo would be lost.)
+pub fn pending_for_another_photo(app: &LightcraftApp, command: &str, id: u64) -> bool {
+    let library = app.session.library_generation();
+    app.pending_picks.iter().any(|p| p.command == command && (p.params.get("id").and_then(Value::as_u64) != Some(id) || p.library != library))
+}
+
 /// `params` with the dialog's answer under `key`: the whole list for a `paths` key, the first
 /// path otherwise.
 pub fn with_answer(params: &Value, key: &str, kind: PickKind, paths: &[String]) -> Value {
@@ -168,6 +201,41 @@ pub fn with_answer(params: &Value, key: &str, kind: PickKind, paths: &[String]) 
     Value::Object(p)
 }
 
+/// Tell the user why what was just chosen for `command` in a synchronous picker can't be used, if that is why it gave
+/// nothing ([`Services::pick_refused`]). Each frame does so for the buttons that don't themselves.
+pub fn say_refused(app: &mut LightcraftApp, ctx: &egui::Context, command: &str) {
+    if let Some(why) = app.services.pick_refused.as_ref().and_then(|refused| refused.try_iter().last()) {
+        tell(app, ctx, command, &why);
+    }
+}
+
+/// The dialog that owns the top layer, even when a menu inside it takes the keys. Outside a dialog, use the top
+/// layer itself.
+pub(crate) fn toast_owner(ctx: &egui::Context) -> Option<egui::Id> {
+    use craft::ui::runtime::overlay;
+    let top = overlay::top(ctx);
+    let mut layer = top;
+    while let Some(entry) = layer.and_then(|id| overlay::entry(ctx, id)).filter(|entry| !entry.exiting) {
+        if entry.rank.is_modal() {
+            return Some(entry.id);
+        }
+        layer = entry.parent;
+    }
+    top
+}
+
+/// Show `why`, over the dialog whose control asked for `command`'s file or folder if one is open.
+fn tell(app: &mut LightcraftApp, ctx: &egui::Context, command: &str, why: &Unusable) {
+    app.toast_error(ctx, why.message(command));
+    // one step past what an ordinary toast set at this instant ends at: the expiry tells this toast from one that
+    // replaces it with the same words
+    if let Some((_, until, _)) = app.ui.toast.as_mut() {
+        *until = until.next_up();
+    }
+    let owner = toast_owner(ctx);
+    app.ui.toast_over_dialogs = app.ui.toast.as_ref().map(|(text, until, _)| (*until, text.clone(), owner));
+}
+
 /// Each frame: run the commands whose dialogs have closed with something chosen; forget the
 /// cancelled ones and those whose dialog went away without an answer.
 pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
@@ -178,8 +246,9 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
     let mut waiting = Vec::new();
     for p in std::mem::take(&mut app.pending_picks) {
         match p.rx.try_recv() {
-            Ok(paths) if paths.is_empty() => {}
-            Ok(paths) => answered.push((p, paths)),
+            Ok(Ok(paths)) if paths.is_empty() => {}
+            Ok(Ok(paths)) => answered.push((p, paths)),
+            Ok(Err(why)) => tell(app, ctx, &p.command, &why),
             Err(TryRecvError::Empty) => waiting.push(p),
             Err(TryRecvError::Disconnected) => log::warn!("{}: the file dialog ended without an answer", p.command),
         }
@@ -191,7 +260,7 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
     app.pending_picks = waiting;
     for (p, paths) in answered {
         // photos named by id when the dialog opened: in a library opened since, those numbers are other photos
-        if p.params.get("ids").is_some() && p.library != app.session.library_generation() {
+        if (p.params.get("ids").is_some() || p.command == "photo.locate") && p.library != app.session.library_generation() {
             app.toast_error(ctx, crate::i18n::tr("Another library was opened while the dialog was up: nothing was done").to_string());
             continue;
         }
@@ -244,7 +313,7 @@ mod tests {
 
     const SETTLE: Duration = Duration::from_secs(20);
 
-    type Asked = Arc<Mutex<Vec<(PickRequest, Sender<Vec<String>>)>>>;
+    type Asked = Arc<Mutex<Vec<(PickRequest, Sender<Answer>)>>>;
 
     /// A windowless app whose host shows dialogs "elsewhere": each request is recorded with the
     /// sender that answers it. Frames run through the headless harness, so [`poll`] and the import
@@ -264,8 +333,13 @@ mod tests {
     }
 
     fn photo_in(dir: &std::path::Path) -> String {
+        picture_in(dir, 50)
+    }
+
+    /// As [`photo_in`], with `blue` making each file another picture (never a duplicate to an import).
+    fn picture_in(dir: &std::path::Path, blue: u8) -> String {
         std::fs::create_dir_all(dir).unwrap();
-        let img = lightcraft_raster::Rgba8::from_fn(16, 12, |x, y| [(x * 9) as u8, (y * 11) as u8, 50, 255]);
+        let img = lightcraft_raster::Rgba8::from_fn(16, 12, |x, y| [(x * 9) as u8, (y * 11) as u8, blue, 255]);
         let o = lightcraft_engine::export::ExportOptions { format: lightcraft_engine::export::ExportFormat::Png, ..Default::default() };
         let path = dir.join("one.png");
         std::fs::write(&path, lightcraft_engine::export::encode_image(&img, &o).unwrap()).unwrap();
@@ -303,7 +377,7 @@ mod tests {
         assert_eq!(asked.lock().unwrap().len(), 1);
         assert_eq!(h.app.pending_picks.len(), 1, "still waiting");
         // the user chooses a photo: the command runs again with it and opens the import review
-        asked.lock().unwrap()[0].1.send(vec![photo.clone()]).unwrap();
+        asked.lock().unwrap()[0].1.send(Ok(vec![photo.clone()])).unwrap();
         assert_eq!(import_sources(&mut h), Some(vec![photo]));
         assert!(h.app.pending_picks.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
@@ -313,9 +387,23 @@ mod tests {
     fn a_cancelled_or_vanished_dialog_runs_nothing() {
         let (mut h, asked) = app_with_picker();
         h.app.run("file.addPhotos", json!({})).unwrap();
-        asked.lock().unwrap()[0].1.send(vec![]).unwrap();
+        asked.lock().unwrap()[0].1.send(Ok(vec![])).unwrap();
         assert!(import_sources(&mut h).is_none(), "cancelled: no import review");
         assert!(h.app.pending_picks.is_empty());
+        // what was chosen can't be used: the user is told why, and sent to Import from Device only where that helps
+        let unusable = [
+            ("file.addPhotos", Unusable::NoPath, "no path", true),
+            ("app.openLibrary", Unusable::NoPath, "no path", false),
+            ("file.addPhotos", Unusable::Failed("gone".into()), "gone", false),
+        ];
+        for (command, why, said, device) in unusable {
+            h.app.run(command, json!({})).unwrap();
+            asked.lock().unwrap().last().unwrap().1.send(Err(why)).unwrap();
+            assert!(import_sources(&mut h).is_none() && h.app.pending_picks.is_empty(), "{command}");
+            let text = h.painted_text().into_iter().rfind(|t| t.starts_with("What you chose")).unwrap_or_else(|| panic!("{command} says why"));
+            assert!(text.contains(said) && text.contains("Import from Device") == device, "{command}: {text}");
+            h.app.ui.toast = None;
+        }
         // the dialog thread ends without answering (the host dropped the sender)
         h.app.run("file.addFolder", json!({})).unwrap();
         assert_eq!(h.app.pending_picks.len(), 1);
@@ -331,7 +419,7 @@ mod tests {
         let (mut h, asked) = app_with_picker();
         h.app.run("file.addFolder", json!({})).unwrap();
         assert_eq!(asked.lock().unwrap()[0].0.kind, PickKind::Folder);
-        asked.lock().unwrap()[0].1.send(vec![dir.to_string_lossy().to_string()]).unwrap();
+        asked.lock().unwrap()[0].1.send(Ok(vec![dir.to_string_lossy().to_string()])).unwrap();
         assert_eq!(import_sources(&mut h), Some(vec![dir.to_string_lossy().to_string()]));
         // a save dialog carries the suggested name; the command's other parameters survive
         h.app.run("file.exportPresets", json!({"group": "Mine"})).unwrap();
@@ -393,10 +481,102 @@ mod tests {
         let second = photo_in(&dir.join("b"));
         h.app.session.execute("library.import", &json!({"paths": [second]})).unwrap();
         assert_eq!(h.app.session.active().map(|p| p.0), Some(id), "the same number names another photo now");
-        asked.lock().unwrap()[0].1.send(vec![into.to_string_lossy().to_string()]).unwrap();
+        asked.lock().unwrap()[0].1.send(Ok(vec![into.to_string_lossy().to_string()])).unwrap();
         h.settle(SETTLE);
         assert!(h.app.pending_picks.is_empty());
         assert!(std::path::Path::new(&first).is_file() && std::path::Path::new(&second).is_file(), "nothing moved");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The file photo `id` points at.
+    fn source(app: &LightcraftApp, id: u64) -> String {
+        match app.session.catalog.photo(lightcraft_catalog::PhotoId(id)).map(|p| p.source.clone()) {
+            Some(lightcraft_catalog::Source::File { path }) => path,
+            _ => String::new(),
+        }
+    }
+
+    /// Locate Missing File… relinks the photo it was asked for: the one named by `id` (the photo menu's, which
+    /// may not be the active one), and with a dialog the one that was active when it opened, not when it closed.
+    #[test]
+    fn locate_relinks_the_photo_it_was_asked_for_not_the_active_one() {
+        let dir = std::env::temp_dir().join(format!("lc-pick-locate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut session = lightcraft_engine::Session::new().with_fs();
+        session.execute("library.import", &json!({"paths": [picture_in(&dir.join("a"), 10)]})).unwrap();
+        let a = session.catalog.photos().next().unwrap().id.0;
+        session.execute("library.import", &json!({"paths": [picture_in(&dir.join("b"), 20)]})).unwrap();
+        let b = session.catalog.photos().map(|p| p.id.0).find(|id| *id != a).unwrap();
+        let mut app = LightcraftApp::new(session, Default::default());
+        let asked: Asked = Default::default();
+        let recorded = asked.clone();
+        app.services.picker = Some(Box::new(move |req| {
+            let (tx, rx) = channel();
+            recorded.lock().unwrap().push((req, tx));
+            Ok(rx)
+        }));
+        let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+        h.settle(SETTLE);
+        let (was_a, was_b) = (source(&h.app, a), source(&h.app, b));
+        // the photo menu on B, a selected photo that is not the active one
+        h.app.session.execute("library.select", &json!({"ids": [a, b], "active": a})).unwrap();
+        h.app.run("photo.locate", json!({"id": b, "path": picture_in(&dir.join("c"), 30)})).unwrap();
+        let moved_b = source(&h.app, b);
+        assert_ne!(moved_b, was_b, "the named photo is relinked");
+        assert_eq!(source(&h.app, a), was_a, "the active photo keeps its file");
+        // the dialog opens for the active photo B; A is clicked while it is up
+        h.app.session.execute("library.select", &json!({"ids": [b]})).unwrap();
+        assert_eq!(h.app.run("photo.locate", json!({})).unwrap(), Value::Null);
+        // the same photo again is the same dialog; another photo is refused while it is up, and opens no second one
+        assert_eq!(h.app.run("photo.locate", json!({"id": b})).unwrap(), Value::Null);
+        h.app.session.execute("library.select", &json!({"ids": [a]})).unwrap();
+        assert!(h.app.run("photo.locate", json!({"id": a})).is_err(), "A is refused while B's dialog is open");
+        assert!(h.app.run("photo.locate", json!({})).is_err(), "so is the active photo, A by now");
+        assert_eq!(asked.lock().unwrap().len(), 1, "no second dialog");
+        asked.lock().unwrap()[0].1.send(Ok(vec![picture_in(&dir.join("d"), 40)])).unwrap();
+        h.settle(SETTLE);
+        assert!(h.app.pending_picks.is_empty());
+        assert_ne!(source(&h.app, b), moved_b, "the photo the dialog was opened for is relinked");
+        assert_eq!(source(&h.app, a), was_a, "the photo active when the dialog closed keeps its file");
+        // an id that names no photo is refused before any dialog opens
+        assert!(h.app.run("photo.locate", json!({"id": a.max(b) + 1})).is_err());
+        assert_eq!(asked.lock().unwrap().len(), 1, "no dialog for a photo that isn't there");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// As a move: a Locate Missing File… answered after another library was opened would relink the photo with
+    /// that number there. It relinks nothing.
+    #[test]
+    fn a_locate_answered_after_another_library_opened_relinks_nothing() {
+        let dir = std::env::temp_dir().join(format!("lc-pick-locate-lib-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut session = lightcraft_engine::Session::new().with_fs();
+        session.open_library(dir.join("lib-a"), false).unwrap();
+        session.execute("library.import", &json!({"paths": [picture_in(&dir.join("a"), 10)]})).unwrap();
+        let id = session.active().unwrap().0;
+        let mut app = LightcraftApp::new(session, Default::default());
+        let asked: Asked = Default::default();
+        let recorded = asked.clone();
+        app.services.picker = Some(Box::new(move |req| {
+            let (tx, rx) = channel();
+            recorded.lock().unwrap().push((req, tx));
+            Ok(rx)
+        }));
+        let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+        h.settle(SETTLE);
+        assert_eq!(h.app.run("photo.locate", json!({})).unwrap(), Value::Null);
+        assert_eq!(h.app.pending_picks.len(), 1, "the dialog is up");
+        // while it is up, another library opens, with a photo of the same id
+        h.app.session.open_library(dir.join("lib-b"), false).unwrap();
+        h.app.session.execute("library.import", &json!({"paths": [picture_in(&dir.join("b"), 20)]})).unwrap();
+        assert_eq!(h.app.session.active().map(|p| p.0), Some(id), "the same number names another photo now");
+        let was = source(&h.app, id);
+        assert!(h.app.run("photo.locate", json!({})).is_err(), "a Locate in the new library is refused while the old one's dialog is up");
+        assert_eq!(asked.lock().unwrap().len(), 1, "no second dialog");
+        asked.lock().unwrap()[0].1.send(Ok(vec![picture_in(&dir.join("c"), 30)])).unwrap();
+        h.settle(SETTLE);
+        assert!(h.app.pending_picks.is_empty());
+        assert_eq!(source(&h.app, id), was, "the other library's photo keeps its file");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -415,6 +595,58 @@ mod tests {
         let mut bare = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Default::default());
         assert_eq!(bare.run("file.addPhotos", json!({})).unwrap(), Value::Null);
         assert!(bare.run("file.importPresets", json!({})).is_err(), "no dialog on this platform");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #7604: a button that asks at once and gets a phone's folder says why nothing came of it, as a command does.
+    #[test]
+    fn a_button_says_why_a_choice_cannot_be_used() {
+        let dir = std::env::temp_dir().join(format!("lc-pick-refused-{}", std::process::id()));
+        let photo = photo_in(&dir);
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo().with_fs(), Default::default());
+        let (refused, pick_refused) = channel();
+        app.services.pick_refused = Some(pick_refused);
+        let refuse = refused.clone();
+        app.services.pick_folder = Some(Box::new(move || {
+            refuse.send(Unusable::NoPath).unwrap();
+            None
+        }));
+        app.services.pick_display_profile = Some(Box::new(move || {
+            refused.send(Unusable::NoPath).unwrap();
+            Vec::new()
+        }));
+        app.ui.left_panel = true;
+        let mut h = Headless::new(app, [1400.0, 1400.0], 1.0);
+        h.settle(SETTLE);
+        let click = |h: &mut Headless, id: &str| {
+            let r = h.request("ui.clickWidget", json!({"id": id}), SETTLE);
+            assert_eq!(r["ok"], true, "{id}: {r}");
+            h.step();
+            h.step();
+        };
+        let said = |h: &mut Headless, button: &str| {
+            let text = h.painted_text().into_iter().rfind(|t| t.starts_with("What you chose")).unwrap_or_else(|| panic!("{button} says why"));
+            h.app.ui.toast = None;
+            text
+        };
+        // Local's Browse Folder… is for photos: they can be imported from the phone
+        click(&mut h, "source:local:browse");
+        assert!(said(&mut h, "Browse Folder…").contains("Import from Device"));
+        // the import review's Copy to, like every other button, needs another folder
+        h.app.run("file.addPhotos", json!({"paths": [photo]})).unwrap();
+        assert!(import_sources(&mut h).is_some());
+        click(&mut h, "button:importCopy");
+        click(&mut h, "button:importDest");
+        assert!(!said(&mut h, "Copy to").contains("Import from Device"));
+        h.settle(SETTLE);
+        assert!(!h.painted_text().iter().any(|t| t.starts_with("What you chose")), "said once");
+        // the full-screen preview, which draws its frames by itself, shows dialogs too
+        h.app.ui.dialog = None;
+        h.app.ui.fullscreen = true;
+        h.app.run("app.settings", json!({"tab": "display"})).unwrap();
+        h.settle(SETTLE);
+        click(&mut h, "button:settingsDisplayProfile");
+        assert!(h.app.ui.fullscreen && !said(&mut h, "Choose Profile…").contains("Import from Device"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

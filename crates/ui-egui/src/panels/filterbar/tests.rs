@@ -62,6 +62,60 @@ fn pick_from(h: &mut Headless, dropdown: &str, text: &str) {
     ask(h, "ui.click", json!({"x": pos.x, "y": pos.y}));
 }
 
+/// The camera picker shows the names of the Info panel, and filters by what the files say. Cameras that would read the
+/// same (here a raw and its DNG) keep what the files say, so the rows can be told apart.
+#[test]
+fn the_camera_picker_shows_plain_names() {
+    let mut h = fixture(1400.0);
+    let set = |h: &mut Headless, id: u64, make: &str, camera: &str| {
+        let mut meta = h.app.session.catalog.photo(PhotoId(id)).unwrap().meta.clone();
+        (meta.make, meta.camera) = (make.into(), camera.into());
+        h.app.session.commit("fixture", Op::SetMeta { id: PhotoId(id), meta: Box::new(meta) }).unwrap();
+        h.step();
+    };
+    set(&mut h, 101, "NIKON CORPORATION", "NIKON CORPORATION NIKON D7100");
+    set(&mut h, 102, "NIKON CORPORATION", "NIKON CORPORATION NIKON D750");
+    pick_from(&mut h, "dropdown:filter-camera", "Nikon D750");
+    assert_eq!(visible(&mut h), vec![102]);
+    let on_button = |h: &Headless, text: &str| {
+        let button = h.app.widgets.iter().find(|(id, _)| id == "dropdown:filter-camera").unwrap().1;
+        h.view
+            .painted_shapes()
+            .iter()
+            .any(|s| matches!(s, egui::Shape::Text(t) if t.galley.job.text == text && button.contains(t.pos + t.galley.rect.center().to_vec2())))
+    };
+    assert!(on_button(&h, "Nikon D750"));
+    set(&mut h, 103, "NIKON", "NIKON D7100");
+    pick_from(&mut h, "dropdown:filter-camera", "NIKON D7100");
+    assert_eq!(visible(&mut h), vec![103]);
+    // the maker alone corrected: it says which words of the name are the model's
+    set(&mut h, 102, "", "ACME COMPUTER Computer 1000");
+    set(&mut h, 102, "ACME COMPUTER", "ACME COMPUTER Computer 1000");
+    pick_from(&mut h, "dropdown:filter-camera", "Acme Computer 1000");
+    assert_eq!(visible(&mut h), vec![102]);
+}
+
+/// A name that is also what another camera's row says is not shown in place of the camera's own text, whether that other
+/// camera's name is shared too or it has no name.
+#[test]
+fn no_two_cameras_of_the_picker_read_the_same() {
+    let mut h = fixture(1400.0);
+    let shared = [(101, "Canon", "Canon Canon EOS R5"), (102, "CANON", "CANON Canon EOS R5"), (103, "Canon", "Canon Canon Canon EOS R5")];
+    let nameless = [(101, "CAMERA", "CAMERA"), (102, "IMAGING", "IMAGING CAMERA")];
+    for cameras in [&shared[..], &nameless[..]] {
+        for (id, make, camera) in cameras {
+            let mut meta = h.app.session.catalog.photo(PhotoId(*id)).unwrap().meta.clone();
+            (meta.make, meta.camera) = ((*make).into(), (*camera).into());
+            h.app.session.commit("fixture", Op::SetMeta { id: PhotoId(*id), meta: Box::new(meta) }).unwrap();
+        }
+        let values = h.app.caches.filter_values(&h.app.session.catalog);
+        assert!(cameras.iter().all(|(_, _, camera)| values.cameras.iter().any(|c| c == camera)));
+        let rows: Vec<&String> = values.cameras.iter().map(|c| values.camera_names.get(c).unwrap_or(c)).collect();
+        let distinct: std::collections::HashSet<_> = rows.iter().collect();
+        assert_eq!(distinct.len(), rows.len(), "{rows:?}");
+    }
+}
+
 #[test]
 fn missing_metadata_picker_combines_with_the_rating_and_clears_just_itself() {
     let mut h = fixture(1400.0);
@@ -131,6 +185,46 @@ fn filter_kind_real_input_apply_cancel_no_match_and_clear_exact_identities() {
         assert_eq!(h.app.ui.search, "");
         assert_eq!(visible(&mut h), all, "clear restores the exact prior order and identities");
     }
+}
+
+#[test]
+fn a_kind_command_replaces_the_jpeg_choice_in_both_directions() {
+    let mut h = fixture(1400.0);
+    ask(&mut h, "engine.execute", json!({"command":"library.filter","params":{"rating":3,"jpegOnly":true}}));
+    assert_eq!(visible(&mut h), vec![101]);
+    ask(&mut h, "engine.execute", json!({"command":"library.filter","params":{"kind":"raw"}}));
+    assert_eq!(visible(&mut h), vec![102]);
+    assert!(!h.app.session.filter.jpeg_only);
+    ask(&mut h, "engine.execute", json!({"command":"library.filter","params":{"jpegOnly":true}}));
+    assert_eq!(visible(&mut h), vec![101]);
+    ask(&mut h, "engine.execute", json!({"command":"library.filter","params":{"kind":"video"}}));
+    assert_eq!(h.app.session.filter.kind, Some(MediaKind::Video));
+    assert!(!h.app.session.filter.jpeg_only);
+    let before = h.app.session.filter.clone();
+    assert!(h.app.session.execute("library.filter", &json!({"kind":"raw","jpegOnly":true})).is_err());
+    assert_eq!(h.app.session.filter, before);
+    ask(&mut h, "engine.execute", json!({"command":"library.filter","params":{"jpegOnly":true}}));
+    ask(&mut h, "engine.execute", json!({"command":"library.filter","params":{"kind":null}}));
+    let mut photos = visible(&mut h);
+    photos.sort_unstable();
+    assert_eq!(photos, vec![101, 102], "clearing the kind kept the rating");
+}
+
+#[test]
+fn jpeg_picker_replaces_raw_and_clears_without_dropping_the_rating() {
+    let mut h = fixture(1400.0);
+    ask(&mut h, "engine.execute", json!({"command":"library.filter","params":{"rating":3,"kind":"raw"}}));
+    assert_eq!(visible(&mut h), vec![102]);
+    pick(&mut h, "JPEG");
+    assert_eq!(visible(&mut h), vec![101]);
+    let album = h.app.session.execute("album.createSmart", &json!({"name":"JPEG selects"})).unwrap();
+    pick(&mut h, "All types");
+    let mut both = visible(&mut h);
+    both.sort_unstable();
+    assert_eq!(both, vec![101, 102]);
+    ask(&mut h, "engine.execute", json!({"command":"library.clearFilter"}));
+    ask(&mut h, "engine.execute", json!({"command":"library.source","params":{"kind":"album","id":album["id"]}}));
+    assert_eq!(visible(&mut h), vec![101]);
 }
 
 #[test]

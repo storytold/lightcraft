@@ -2,7 +2,7 @@ use super::layers::cmd_layers;
 use super::raw_samples::RAW_SAMPLES;
 use super::wasm::{cmd_wasm, cmd_wasm_for};
 use super::{
-    Command, PathBuf, USAGE, assets, cargo, ci_affected, ci_lock, ci_prebuilt, ci_quick, ci_report, metadata, parity, root, roots, run, shard, test,
+    Command, USAGE, assets, cargo, ci_affected, ci_lock, ci_prebuilt, ci_quick, ci_report, metadata, parity, root, roots, run, shard, test,
     use_ci_caps,
 };
 
@@ -120,7 +120,7 @@ const TRANSLATION_GAPS_TEST: &str = "i18n::tests::translation_gaps_report";
 /// Print the translation gaps report into the log: [`TRANSLATION_GAPS_TEST`] of lightcraft-ui-egui,
 /// run from the test binary the test step built (found with `--no-run` and the step's own
 /// arguments, so nothing rebuilds). A report that can't run is a note, never a failed step.
-fn translation_gaps() {
+fn translation_gaps(root: &std::path::Path) {
     eprintln!("\n=== ci: translation gaps ===");
     let mut c = cargo();
     c.args(["test", "--no-run", "--message-format=json"]).args(with_test_targets(&["--workspace"]));
@@ -134,14 +134,17 @@ fn translation_gaps() {
                     && m["profile"]["test"] == true
                     && m["target"]["kind"].as_array().is_some_and(|kinds| kinds.iter().any(|kind| kind == "lib"))
             })
-            .and_then(|m| m["executable"].as_str().map(PathBuf::from))
+            .and_then(|m| {
+                Some(test::Binary {
+                    key: "lightcraft-ui-egui/lib/lightcraft_ui_egui".to_owned(),
+                    package: "lightcraft-ui-egui".to_owned(),
+                    manifest: m["manifest_path"].as_str()?.to_owned(),
+                    exe: m["executable"].as_str()?.to_owned(),
+                })
+            })
             .ok_or_else(|| format!("no lightcraft-ui-egui test binary in the build (cargo exited with {})", out.status))
     });
-    let ran = binary.and_then(|binary| {
-        let mut c = Command::new(&binary);
-        c.args(["--exact", TRANSLATION_GAPS_TEST, "--nocapture", "--quiet"]);
-        run(c, &format!("{} --exact {TRANSLATION_GAPS_TEST} --nocapture --quiet", binary.display()))
-    });
+    let ran = binary.and_then(|binary| test::run_binary(root, &binary, &["--exact", TRANSLATION_GAPS_TEST, "--nocapture", "--quiet"], None));
     if let Err(e) = ran {
         eprintln!("note: the translation gaps report did not run: {e}");
     }
@@ -165,6 +168,21 @@ fn step_status(result: &Result<(), String>, listed_tests: Option<usize>, runs_do
         (Err(_), _) => "fail",
         (Ok(()), Some(0)) if !runs_doctests => "nothing to run",
         (Ok(()), _) => "ok",
+    }
+}
+
+/// Whether this `ci` runs the `gpu-software` step. Never on the gate's lint leg (`--lint`: no test
+/// build to reuse, and it is not a lint). Of the test shards, only shard 1 of the whole workspace
+/// (`workspace_extras`: it already runs the GPU probe the step needs), and with `--affected` only
+/// when `lightcraft-gpu` is affected (it or a crate it depends on changed). Otherwise `wanted`: every
+/// full `ci`, and `--quick` when [`ci_quick::Plan::gpu`] says so.
+fn runs_gpu_software(lint: bool, sharded: bool, workspace_extras: bool, affected: Option<&std::collections::BTreeSet<String>>, wanted: bool) -> bool {
+    if lint {
+        false
+    } else if sharded {
+        workspace_extras && affected.is_none_or(|a| a.contains(ci_quick::GPU_PACKAGE))
+    } else {
+        wanted
     }
 }
 
@@ -237,7 +255,9 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
         return Err("ci: --lint and --shard go alone (not with each other, --quick or --hardware)".into());
     }
     if !packages.is_empty() && shard.is_some_and(|s| s.k == 1) {
-        eprintln!("note: -p limits the shard to the named packages, so shard 1's doctests, GPU probe and translation gaps report are skipped");
+        eprintln!(
+            "note: -p limits the shard to the named packages, so shard 1's doctests, GPU probe, gpu-software and translation gaps report are skipped"
+        );
     }
     if shard.is_some() && nextest_requested() {
         eprintln!(
@@ -269,12 +289,14 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
     let started_unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     // test runs append the skips their tests record (`lightcraft_testkit::skip!`) to
     // target/ci/skips-<step>.jsonl: a file, so it works the same under nextest and cargo test
-    let test = |(mut c, what): (Command, String), step: &str| {
-        c.env(ci_report::SKIP_LOG_ENV, ci_report::skip_log(&root, step));
+    let test = |(mut c, what): (Command, String), log: &std::path::Path| {
+        c.env(ci_report::SKIP_LOG_ENV, log);
         run(c, &what)
     };
     let gpu = std::cell::RefCell::new(serde_json::Value::Null);
     let hardware_runs = std::cell::RefCell::new(Vec::new());
+    let software_run = std::cell::RefCell::new(serde_json::Value::Null);
+    let first_pass_gpu_skips = std::cell::RefCell::new(None);
     // What this machine offers the GPU tests, once, after the workspace tests (whose build the
     // probe reuses). Never fails the run: the report says what went wrong.
     let probe = || {
@@ -294,6 +316,7 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
             "clippy" | "test" | "wasm" => p.rust(),
             "heif" => p.heif,
             "parity" => p.parity,
+            "gpu-software" => p.gpu(),
             _ => true,
         },
     };
@@ -325,33 +348,57 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
                 let mut c = cargo();
                 c.args(["clippy", "-p", "lightcraft-codecs", "--features", "heif", "--all-targets", "--", "-D", "warnings"]);
                 run(c, "cargo clippy -p lightcraft-codecs --features heif --all-targets -- -D warnings")?;
-                test(tests(&with_test_targets(&["-p", "lightcraft-codecs", "--features", "lightcraft-codecs/heif"])), "heif")?;
+                test(
+                    tests(&with_test_targets(&["-p", "lightcraft-codecs", "--features", "lightcraft-codecs/heif"])),
+                    &ci_report::skip_log(&root, "heif"),
+                )?;
                 // the engine's HEIC import test, with the decoder (the workspace run checks the error)
-                test(tests(&["-p", "lightcraft-engine", "--lib", "--features", "lightcraft-codecs/heif", "heic"]), "heif")
+                test(
+                    tests(&["-p", "lightcraft-engine", "--lib", "--features", "lightcraft-codecs/heif", "heic"]),
+                    &ci_report::skip_log(&root, "heif"),
+                )
             }),
         ),
         (
             "test",
-            Box::new(|| match &plan {
-                Some(p) if !p.workspace_wide => test::selected(&root, &p.packages, &ci_report::skip_log(&root, "test")),
-                // shard 1 also runs the doctests, as the probe and the translation gaps below; -p
-                // limits the shard to the named packages, so the workspace-wide extras don't run
-                _ => match shard {
-                    Some(_) if none_affected => {
-                        listed_tests.set(Some(0));
-                        Ok(())
+            Box::new(|| {
+                // a log of this invocation's own, added to the step's shared one afterwards: the count of
+                // what `gpu-software` then ran must not take in another run's skips. Without one the
+                // tests use the shared log and there is no count
+                let own = ci_report::run_skip_log(&root, "test").inspect_err(|e| eprintln!("ci: {e}"));
+                let log = own.clone().unwrap_or_else(|_| ci_report::skip_log(&root, "test"));
+                let run_tests = || match &plan {
+                    Some(p) if !p.workspace_wide => test::selected(&root, &p.packages, &log),
+                    // shard 1 also runs the doctests, as the probe and the translation gaps below; -p
+                    // limits the shard to the named packages, so the workspace-wide extras don't run
+                    _ => match shard {
+                        Some(_) if none_affected => {
+                            listed_tests.set(Some(0));
+                            Ok(())
+                        }
+                        Some(s) => {
+                            let count = shard::run_shard(&root, s, &packages, scope.as_ref(), prebuilt.as_deref(), &log)?;
+                            listed_tests.set(Some(count));
+                            if workspace_extras { test(doctests(), &log) } else { Ok(()) }
+                        }
+                        None => test(tests(&with_test_targets(&["--workspace"])), &log).and_then(|()| test(doctests(), &log)),
+                    },
+                };
+                let result = run_tests();
+                if let Ok(own) = own {
+                    match ci_report::finish_run_skip_log(&root, "test", &own) {
+                        Ok(text) => *first_pass_gpu_skips.borrow_mut() = Some(ci_report::first_pass_gpu_skips(&text)),
+                        Err(e) => eprintln!("ci: {e}"),
                     }
-                    Some(s) => {
-                        let count = shard::run_shard(&root, s, &packages, scope.as_ref(), prebuilt.as_deref(), &ci_report::skip_log(&root, "test"))?;
-                        listed_tests.set(Some(count));
-                        if workspace_extras { test(doctests(), "test") } else { Ok(()) }
-                    }
-                    None => test(tests(&with_test_targets(&["--workspace"])), "test").and_then(|()| test(doctests(), "test")),
-                },
+                }
+                result
             }),
         ),
     ];
     steps.retain(|(name, _)| wants(name));
+    if runs_gpu_software(lint, shard.is_some(), workspace_extras, scope.as_ref(), wants("gpu-software")) {
+        steps.push(("gpu-software", Box::new(|| gpu_software(&root, &probe, &gpu, &software_run))));
+    }
     if hardware {
         steps.push((
             "gpu-backends",
@@ -366,15 +413,20 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
                 for (backend, adapter) in backends {
                     let step = format!("gpu-{backend}");
                     let (mut c, what) = tests(&with_test_targets(&["-p", "lightcraft-gpu", "--features", "denoise,sam"]));
-                    c.env("LIGHTCRAFT_GPU_BACKEND", &backend).env(ci_report::SKIP_LOG_ENV, ci_report::skip_log(&root, &step));
+                    // a new log of this invocation's own: no earlier or concurrent run's skips decide this one
+                    let log = ci_report::run_skip_log(&root, &step);
+                    c.env("LIGHTCRAFT_GPU_BACKEND", &backend);
+                    match &log {
+                        Ok(log) => c.env(ci_report::SKIP_LOG_ENV, log),
+                        Err(_) => c.env_remove(ci_report::SKIP_LOG_ENV),
+                    };
                     let t = std::time::Instant::now();
                     let ok = run(c, &format!("LIGHTCRAFT_GPU_BACKEND={backend} {what}")).is_ok();
-                    hardware_runs.borrow_mut().push(serde_json::json!({
-                        "backend": backend,
-                        "adapter": adapter,
-                        "status": if ok { "ok" } else { "fail" },
-                        "seconds": t.elapsed().as_secs_f64(),
-                    }));
+                    // tests that didn't get the device skip and pass: the run's own skips decide `ok` (#4451)
+                    let skips = log.and_then(|log| ci_report::finish_run_skip_log(&root, &step, &log));
+                    let entry =
+                        ci_report::hardware_entry(&backend, &adapter, ok, skips.as_deref().map_err(String::as_str), &root, t.elapsed().as_secs_f64());
+                    hardware_runs.borrow_mut().push(entry);
                     if !ok {
                         failed.push(backend);
                     }
@@ -399,7 +451,7 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
     if lint {
         steps.retain(|(name, _)| *name != "test");
     } else if shard.is_some() {
-        steps.retain(|(name, _)| *name == "test");
+        steps.retain(|(name, _)| matches!(*name, "test" | "gpu-software"));
     }
 
     let mut results = Vec::new();
@@ -418,7 +470,7 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
         if *name == "test" && workspace_extras {
             // right after the workspace tests, before parity and wasm build other feature sets
             probe();
-            translation_gaps();
+            translation_gaps(&root);
         }
         if let Err(e) = r {
             failure = Some((*name, e));
@@ -441,6 +493,11 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
     }
 
     let skips = ci_report::read_skips(&report_dir, &root);
+    let mut software = software_run.take();
+    // without the test step's own skips (it didn't run) the report can't say which tests gpu-software ran
+    if let (Some(entry), Some(first_pass)) = (software.as_object_mut(), first_pass_gpu_skips.take()) {
+        entry.insert("first_pass".to_owned(), serde_json::json!(first_pass));
+    }
     let ram_mb = available_ram_mb();
     let report = serde_json::json!({
         "schema": ci_report::SCHEMA,
@@ -456,6 +513,7 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
         "capabilities": {"gpu": gpu.take(), "data": ci_report::data(&root, &RAW_SAMPLES.iter().map(|s| s.0).collect::<Vec<_>>())},
         "steps": results,
         "hardware": hardware_runs.take(),
+        "software": software,
         "skips": ci_report::skips_json(&skips),
     });
     print!("{}", ci_report::summary_text(&report));
@@ -475,6 +533,119 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
         Some((name, _)) => Err(format!("ci failed at `{name}`")),
         None => Ok(()),
     }
+}
+
+/// The `gpu-software` step: when the probe finds only a software adapter (lavapipe, WARP), run
+/// `lightcraft-gpu`'s tests on it with [`ci_report::ALLOW_SOFTWARE_ENV`], so the CPU ↔ GPU
+/// equivalence tests run on a machine without a GPU (the CI gate) instead of skipping. The opt-in
+/// is set on these processes only: the other steps' tests check the CPU fallback without it. The
+/// test binaries are the workspace build's ([`test::build`], which the test step and the probe
+/// already made, so nothing recompiles), so `lightcraft-gpu` has the features the workspace turns
+/// on (`denoise`, `sam`): the model runners' tests are there and skip, as their devices refuse a
+/// software adapter whatever the opt-in ([`ci_report::SOFTWARE_ADAPTER_SKIP_MODULES`]). Fails if
+/// any other GPU test records a skip (but [`ci_report::SOFTWARE_ADAPTER_SKIPS`]), so a test that
+/// stops getting the adapter can't pass silently (one that returns early without `skip!` is not
+/// seen). The skip log is this run's own ([`ci_report::run_skip_log`]), so another CI run can't
+/// empty it, and must still be there afterwards. The tests run with
+/// [`ci_report::SKIP_LOG_REQUIRED_ENV`], so a skip that can't be logged fails its test, and a line
+/// of the log that isn't a skip record fails the step. Nothing to run (a hardware adapter, none, a
+/// failed probe, even of one backend) is not a failure, but the report and summary say why, and on
+/// GitHub Actions it is a warning unless the pipeline had a GPU, on which the test step ran the GPU
+/// tests: otherwise they may have run nowhere (a failed probe leaves that unknown).
+fn gpu_software(
+    root: &std::path::Path,
+    probe: &dyn Fn(),
+    gpu: &std::cell::RefCell<serde_json::Value>,
+    run_record: &std::cell::RefCell<serde_json::Value>,
+) -> Result<(), String> {
+    if gpu_switched_off() {
+        let why = "the GPU is switched off (LIGHTCRAFT_GPU=0 or LIGHTCRAFT_GPU_BACKEND=off)";
+        eprintln!("nothing to run: {why}");
+        *run_record.borrow_mut() = serde_json::json!({"status": "not run", "reason": why});
+        return Ok(());
+    }
+    probe();
+    let found = ci_report::software_only(&gpu.borrow());
+    let Some((backend, adapter)) = found else {
+        let (why, unchecked) = ci_report::software_not_run(&gpu.borrow());
+        eprintln!("nothing to run: {why}");
+        if unchecked && std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true") {
+            // a runner image without its software adapter would otherwise pass with no GPU test run
+            eprintln!(
+                "::warning::gpu-software did not run: {why}, and the pipeline did not report a GPU, so the CPU ↔ GPU equivalence tests may not have run anywhere"
+            );
+        }
+        *run_record.borrow_mut() = serde_json::json!({"status": "not run", "reason": why});
+        return Ok(());
+    };
+    eprintln!("only a software adapter: {adapter} ({backend})");
+    // what the report says when a `?` below ends the step early
+    *run_record.borrow_mut() =
+        serde_json::json!({"backend": backend, "adapter": adapter, "status": "fail", "reason": "stopped before the tests ran"});
+    let opt_in = ci_report::ALLOW_SOFTWARE_ENV;
+    let packages = test::packages(&metadata()?, &std::collections::BTreeSet::from([ci_quick::GPU_PACKAGE.to_owned()]))?;
+    let binaries =
+        test::build(&packages, Some(&format!("{opt_in}=1 LIGHTCRAFT_GPU_BACKEND={backend}: the test binaries of {}", ci_quick::GPU_PACKAGE)))?;
+    if binaries.is_empty() {
+        return Err(format!("no test binaries of {} in the workspace build", ci_quick::GPU_PACKAGE));
+    }
+    let log = ci_report::run_skip_log(root, "gpu-software")?;
+    let t = std::time::Instant::now();
+    let outcome = test::run_all(&binaries, true, |binary| {
+        let mut c = test::binary_command(root, binary, Some(&log));
+        c.env(opt_in, "1").env("LIGHTCRAFT_GPU_BACKEND", &backend);
+        // with a card named, the SAM 3 runner says no such card is there, not that it refuses this one
+        c.env_remove("LIGHTCRAFT_GPU_ADAPTER");
+        // a skip that can't be logged fails its test: the check below needs all of them
+        c.env(ci_report::SKIP_LOG_REQUIRED_ENV, "1");
+        eprintln!("$ {}", binary.label());
+        let status = c.status().map_err(|e| format!("failed to start: {e}"))?;
+        if status.success() { Ok(()) } else { Err(test::describe(status)) }
+    });
+    let seconds = t.elapsed().as_secs_f64();
+    let ran = if outcome.failed.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("tests failed in {}", outcome.failed.iter().map(|(label, how)| format!("{label} ({how})")).collect::<Vec<_>>().join(", ")))
+    };
+    let log = ci_report::finish_run_skip_log(root, "gpu-software", &log);
+    let skipped = log.as_deref().ok().map(ci_report::skipped_tests);
+    let skips = log.map(|text| ci_report::unexpected_gpu_skips(&text, root));
+    let result = match (ran, &skips) {
+        (Err(e), _) => Err(e),
+        (Ok(()), Err(e)) => Err(e.clone()),
+        (Ok(()), Ok(left)) if !left.is_empty() => Err(format!("{} unexpected GPU skip(s) on {adapter}: {}", left.len(), left.join("; "))),
+        (Ok(()), Ok(_)) => Ok(()),
+    };
+    match &skips {
+        Ok(left) if left.is_empty() => {
+            eprintln!("skip log: no unexpected GPU skip (only tests that can't run on a software adapter skipped)")
+        }
+        Ok(left) => eprintln!("skip log: {} unexpected GPU skip(s):\n  {}", left.len(), left.join("\n  ")),
+        Err(e) => eprintln!("{e}"),
+    }
+    *run_record.borrow_mut() = serde_json::json!({
+        "backend": backend,
+        "adapter": adapter,
+        "status": if result.is_ok() { "ok" } else { "fail" },
+        "seconds": seconds,
+        // why the skips are unknown, when the log couldn't be read
+        "reason": skips.as_ref().err().map(|e| ci_report::sanitize(e, root)),
+        "unexpected_skips": skips.unwrap_or_default(),
+        // from this run's own log: the skip list may lack them
+        "skipped": skipped,
+    });
+    result
+}
+
+/// Whether the environment switches `lightcraft-gpu` off (`LIGHTCRAFT_GPU=0`,
+/// `LIGHTCRAFT_GPU_BACKEND=off`, with the values it reads as off): then every GPU test skips on
+/// purpose, and `gpu-software` must not report those skips as failures nor turn the GPU back on.
+fn gpu_switched_off() -> bool {
+    let gpu = std::env::var("LIGHTCRAFT_GPU").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"));
+    let backend = std::env::var("LIGHTCRAFT_GPU_BACKEND")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "none" | "cpu" | "0" | "false" | "no"));
+    gpu || backend
 }
 
 /// Run the ignored `gpu_probe` test of lightcraft-gpu: the pipeline's device (`None`) or one
@@ -501,7 +672,21 @@ fn probe_gpu(backend: Option<&str>) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ci_jobs, step_status};
+    use super::{ci_jobs, runs_gpu_software, step_status};
+
+    #[test]
+    fn the_gpu_software_step_runs_on_one_test_leg_only() {
+        let gpu = std::collections::BTreeSet::from(["lightcraft-gpu".to_owned(), "lightcraft-engine".to_owned()]);
+        let other = std::collections::BTreeSet::from(["lightcraft-catalog".to_owned()]);
+        // (lint, sharded, workspace_extras, affected, wanted)
+        assert!(!runs_gpu_software(true, false, false, None, true), "not on the lint leg");
+        assert!(runs_gpu_software(false, true, true, None, false), "shard 1 of a full gate");
+        assert!(runs_gpu_software(false, true, true, Some(&gpu), false), "shard 1, lightcraft-gpu affected");
+        assert!(!runs_gpu_software(false, true, true, Some(&other), true), "shard 1, lightcraft-gpu not affected");
+        assert!(!runs_gpu_software(false, true, false, None, true), "the other shards, and shards limited by -p");
+        assert!(runs_gpu_software(false, false, true, None, true), "a full ci");
+        assert!(!runs_gpu_software(false, false, false, None, false), "--quick without a lightcraft-gpu change");
+    }
 
     #[test]
     fn affected_packages_can_list_no_tests_for_this_shard() {

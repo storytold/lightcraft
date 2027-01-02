@@ -336,7 +336,7 @@ impl ExportOptions {
                 "sharpen" => parses(k, v, |s| SharpenFor::parse(s).is_some(), &["none", "screen", "matte", "glossy"])?,
                 "sharpenAmount" => parses(k, v, |s| SharpenAmount::parse(s).is_some(), &["low", "standard", "high"])?,
                 "hdrTransfer" => one_of(k, v, &["pq", "hlg"])?,
-                "conflict" => parses(k, v, |s| Conflict::parse(s).is_some(), &["unique", "overwrite", "skip"])?,
+                "conflict" => parses(k, v, |s| Conflict::parse(s).is_some(), &["unique", "overwrite", "skip", "update"])?,
                 "destinationMode" => one_of(k, v, &["specificFolder", "sameAsOriginal"])?,
                 "tiffCompression" => one_of(k, v, &["none", "lzw", "zip", "deflate"])?,
                 "pngCompression" => one_of(k, v, &["none", "fast", "default", "best"])?,
@@ -633,9 +633,13 @@ impl ExportOptions {
         (!used.is_empty()).then(|| Box::new(used))
     }
 
+    /// The params that each name an output size ([`ExportOptions::from_json`] reads the first given, in
+    /// this order; `width` and `height` together).
+    pub(crate) const SIZE_PARAMS: &[&str] = &["resize", "width", "height", "longEdge", "shortEdge", "megapixels", "percent"];
+
     /// Whether `p` names an output size (any of the size params, even 0 = full size).
     pub fn has_size_param(p: &serde_json::Value) -> bool {
-        ["resize", "longEdge", "shortEdge", "width", "height", "megapixels", "percent"].iter().any(|k| p.get(k).is_some())
+        Self::SIZE_PARAMS.iter().any(|k| p.get(k).is_some())
     }
 
     /// The size params of [`ExportOptions::from_json`] for `resize` (`{}` = full size).

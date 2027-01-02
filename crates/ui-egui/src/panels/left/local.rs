@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
-use super::folders::{find_missing_here_item, library_node_for, move_folder_item, reveal_item, synchronize_item};
+use super::folders::{FolderRow, disk_folder_menu};
 use super::rows::{
     MAX_DEPTH, MenuAt, Said, SideEvent, SideOut, SideRow, SideSpec, entry, host_menu, rule, set_tree_open, set_tree_open_at, set_tree_open_with,
     side_list, tree_open,
@@ -116,7 +116,6 @@ fn builtin_place_in(injected: Option<&[(String, String)]>, home: &str, path: &st
 /// What a Local row stands for, by the row's key.
 struct Meta {
     path: String,
-    name: String,
     depth: usize,
     transient: bool,
     /// The place the row's tree hangs from (the same folder can be listed in more than one tree).
@@ -579,7 +578,7 @@ fn flatten(
     let key = format!("local:{place}\u{1f}{path}");
     let id = format!("local:{path}");
     rows.push(SideRow::new(id, "folder", name).key(key.clone()).depth(depth).group(open, format!("folderToggle:{path}")).tip(path));
-    meta.insert(key, Meta { path: path.to_string(), name: name.to_string(), depth, transient, place: place.to_string() });
+    meta.insert(key, Meta { path: path.to_string(), depth, transient, place: place.to_string() });
     if open {
         // An expansion owns the listing at its origin as well as the rows it opened.
         // Rows opened independently by navigation still use the ordinary filesystem lane.
@@ -648,7 +647,10 @@ pub(super) fn local_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, now: &Local
                 .tip(crate::i18n::tr("Put the locations you removed from Local back (no files change)")),
         );
     }
-    let selected = meta.iter().find(|(_, m)| current.is_some_and(|c| same_folder(c, &m.path))).map(|(key, _)| key.clone());
+    // the browsed folder can have two rows (kept in Local and inside Downloads' open tree): the first listed is the
+    // one selected, in every frame (`meta` has no order, and its pick flickered between them)
+    let selected =
+        rows.iter().find(|row| meta.get(&row.key).is_some_and(|m| current.is_some_and(|c| same_folder(c, &m.path)))).map(|row| row.key.clone());
     let spec = SideSpec::new("local", crate::i18n::tr("Local"), app.ui.show_counts).selected(selected.as_deref());
     let out = side_list(ui, spec, rows);
     if let Some(key) = out.focused_key.as_deref() {
@@ -696,6 +698,7 @@ fn apply_row_events(
             }
             SideEvent::Activate(key) if key == BROWSE => {
                 let picked = app.services.pick_folder.as_mut().and_then(|f| f());
+                crate::pick::say_refused(app, ui.ctx(), "library.browse");
                 if let Some(path) = picked {
                     match app.run("library.browse", json!({"path": path})) {
                         // the picked folder stays in Local (and comes back if it was hidden)
@@ -733,44 +736,8 @@ fn apply_row_events(
 
 /// The context menu of a Local folder row.
 fn folder_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &Meta) {
-    let (path, name, top) = (m.path.as_str(), m.name.as_str(), m.depth == 0);
-    // the library actions of the Folders tree, when this folder (or one inside it) holds library photos
-    let library = app.caches.folder_tree(&app.session.catalog);
-    let held = library_node_for(&library, path);
-    if (m.transient || !top)
-        && entry("local", crate::i18n::tr(if m.transient { "Keep in Local" } else { "Add to Local" }))
-            .tip(crate::i18n::tr("List this folder in Local from now on"))
-            .show(ui)
-    {
-        let _ = app.run("local.addRoot", json!({"path": path}));
-    }
-    if top
-        && entry("local", crate::i18n::tr("Remove from Local"))
-            .tip(crate::i18n::tr("Hides this shortcut only; the folder and its photos stay as they are"))
-            .show(ui)
-    {
-        let _ = app.run("local.hide", json!({"path": path}));
-    }
-    // a built-in place is one of the computer's own folders under a translated label (Home is
-    // the user's whole home): Local offers no Rename or Move for it (the other items stay)
-    if !(top && is_builtin_place(app, path)) {
-        if entry("local", crate::i18n::tr("Rename Folder…")).show(ui) {
-            app.ui.dialog = Some(crate::state::Dialog::TextPrompt {
-                title: crate::i18n::tr_format!("Rename “{name}”", name = name),
-                hint: "Folder name (renamed on disk; its photos follow)".into(),
-                value: name.to_string(),
-                command: "folder.rename".into(),
-                params: json!({"path": path}),
-                key: "name".into(),
-            });
-        }
-        move_folder_item(app, ui, path);
-    }
-    reveal_item(app, ui, path);
-    find_missing_here_item(app, ui, path, false);
-    if let Some(held) = &held {
-        synchronize_item(app, ui, &held.0, &held.1);
-    }
+    let row = FolderRow::Local { top: m.depth == 0, transient: m.transient };
+    disk_folder_menu(app, ui, row, &m.path, None);
 }
 
 /// The list behind "Show N hidden locations": each place by name (its path on hover), then
@@ -1021,7 +988,7 @@ pub(crate) fn local_listing_pending(ctx: &egui::Context) -> bool {
 }
 
 /// Filesystem checks that headless waits for regardless of the visible Local tree:
-/// direct checks and the Missing Photos count. Inherited recursive work uses separate slots;
+/// direct checks. Inherited recursive work uses separate slots;
 /// only its first listings for currently visible rows affect settling.
 pub(crate) fn fs_cached_running(ctx: &egui::Context) -> usize {
     fs_running_counter(ctx).load(std::sync::atomic::Ordering::Acquire)
@@ -1029,7 +996,7 @@ pub(crate) fn fs_cached_running(ctx: &egui::Context) -> usize {
 
 /// The counter behind [`fs_cached_running`]: a worker adds one before it starts and takes it off
 /// after its answer is stored.
-pub(super) fn fs_running_counter(ctx: &egui::Context) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+pub(crate) fn fs_running_counter(ctx: &egui::Context) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
     ctx.data_mut(|d| d.get_temp_mut_or_default::<std::sync::Arc<std::sync::atomic::AtomicUsize>>(egui::Id::unique("fs-cached-running")).clone())
 }
 
@@ -1068,6 +1035,11 @@ impl RecursiveLane {
         };
         (ctx.data_mut(|d| d.get_temp_mut_or_default::<Arc<std::sync::atomic::AtomicUsize>>(egui::Id::unique(id)).clone()), limit)
     }
+}
+
+pub(crate) fn fs_lane_counters(ctx: &egui::Context) -> [Arc<std::sync::atomic::AtomicUsize>; 6] {
+    use RecursiveLane::*;
+    [FirstListing, Refresh, FocusPrefetch, Command, Interactive, PlaceValidation].map(|lane| lane.slot(ctx).0)
 }
 
 #[derive(Clone, Copy)]
@@ -1485,6 +1457,50 @@ mod tests {
                 assert_eq!(rows, 500, "offscreen rows remain available for scrolling");
                 assert!((1..=10).contains(&toggles), "only visible rows build interactive widgets: {toggles}");
             }
+        }
+    }
+
+    /// A folder kept in Local that another place's open tree also lists has two rows: the selection
+    /// stays on one of them, where it used to be picked anew each frame and flicker between the two.
+    #[test]
+    fn a_browsed_folder_listed_twice_keeps_its_selection_on_one_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let inner = dir.path().join("Inner");
+        std::fs::create_dir(&inner).unwrap();
+        let (outer, inner) = (dir.path().to_string_lossy().into_owned(), inner.to_string_lossy().into_owned());
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
+        let mut view = crate::headless::HeadlessView::new();
+        view.ctx.enable_accesskit();
+        super::super::rows::set_tree_open_at(&view.ctx, super::open_key(&outer, &outer), true, false);
+        let now = super::LocalNow {
+            places: super::local_places(vec![("Outer".into(), outer)], std::slice::from_ref(&inner), Some(&inner), None, &[]),
+            current: Some(inner.clone()),
+            visit: 0,
+            hidden: Vec::new(),
+        };
+        let mut time = 0.0;
+        let mut frame = || {
+            time += 1.0 / 60.0;
+            let raw = crate::headless::HeadlessView::raw_input(egui::vec2(300.0, 400.0), 1.0, time, vec![]);
+            view.run(raw, |ui| super::local_rows(&mut app, ui, &now));
+            let id = format!("source:local:{inner}");
+            let rows = crate::widgets::take_registry(&view.ctx).iter().filter(|(w, _)| *w == id).count();
+            let tree = view.accesskit.as_ref().expect("accessibility tree");
+            // (a row can have more than one node: told apart by where the row is drawn)
+            let selected: std::collections::BTreeSet<i64> =
+                tree.nodes.iter().filter(|(_, n)| n.is_selected() == Some(true)).filter_map(|(_, n)| n.bounds()).map(|b| b.y0 as i64).collect();
+            (rows, selected)
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while frame().0 < 2 {
+            assert!(std::time::Instant::now() < deadline, "the outer folder's listing should arrive");
+            std::thread::yield_now();
+        }
+        let (_, first) = frame();
+        assert_eq!(first.len(), 1, "one row is selected: {first:?}");
+        // (enough frames that a random pick can't repeat by luck)
+        for _ in 0..32 {
+            assert_eq!(frame().1, first, "the selection moved to the folder's other row");
         }
     }
 

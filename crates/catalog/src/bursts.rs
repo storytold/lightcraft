@@ -28,7 +28,7 @@ fn sharpness_key(sharpness: f32) -> i64 {
 /// fraction of a second), or `None` when it isn't one. Its digits stand in fixed places, so as
 /// text it sorts in time order. A zone suffix is left out, as culling's burst gap does: a burst's
 /// shots are seconds apart from one camera and share their zone.
-fn wall_clock(iso: &str) -> Option<&str> {
+pub(crate) fn wall_clock(iso: &str) -> Option<&str> {
     let b = iso.as_bytes();
     let digits = |from: usize, to: usize| b.get(from..to).is_some_and(|d| d.iter().all(u8::is_ascii_digit));
     let at = |i: usize, c: u8| b.get(i) == Some(&c);
@@ -134,7 +134,7 @@ mod tests {
         assert_eq!(c.bursts_among(&[b, other], Some(&scope)), vec![(3, vec![d, b]), (7, vec![other])]);
         assert_eq!(c.next_burst_id(), 8);
         // deleted photos are no member
-        c.apply(Op::SetDeleted { id: d, deleted: true }).unwrap();
+        c.apply(Op::SetDeleted { id: d, deleted: true, deleted_at: None }).unwrap();
         assert_eq!(c.burst(3), vec![a, b]);
         assert_eq!(c.next_burst_id(), 8);
     }

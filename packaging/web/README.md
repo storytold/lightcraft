@@ -17,6 +17,7 @@ static site in `lightcraft-web-<version>/`:
 | `worker.js` | Starts the render workers (each runs the same module) |
 | `lightcraft_zh_hans.otf` | Simplified Chinese UI font, included when built with `CRAFT_FONTS_DIR` |
 | `OFL-noto-sans-cjk-sc.txt` | The bundled Chinese font's SIL Open Font License |
+| `fonts/ui/` | Fonts for more scripts, fetched when text needs them; included when built with `CRAFT_FONTS_DIR` |
 | `*.gz`, `*.br` | Precompressed copies of the files above (optional to serve) |
 | `_headers`, `.htaccess` | Sample header rules for Netlify/Cloudflare Pages and Apache |
 
@@ -61,6 +62,50 @@ location /lightcraft/ {
 ```
 
 Local test: `python3 -m http.server 8765` inside the folder, then open http://localhost:8765/.
+
+## Adding fonts
+
+You can add fonts for the text LightCraft shows (album and file names, keywords) without rebuilding it. Put the font
+files in `fonts/` next to `index.html` and list them in `fonts/manifest.txt`, one font per line, eight fields
+separated by ` | ` (a space on each side; `#` starts a comment line). For Persian and Arabic text in Vazirmatn:
+
+```
+# family | style | file (relative to index.html) | scripts | licence | licence file | sha256 | source
+Vazirmatn | Regular | fonts/vazirmatn/Vazirmatn-Regular.ttf | Arab | OFL-1.1 | fonts/vazirmatn/OFL.txt | <64 hex digits from sha256sum> | https://github.com/rastikerdar/vazirmatn
+Vazirmatn | Bold | fonts/vazirmatn/Vazirmatn-Bold.ttf | Arab | OFL-1.1 | fonts/vazirmatn/OFL.txt | <64 hex digits from sha256sum> | https://github.com/rastikerdar/vazirmatn
+```
+
+This is the format of [craft-fonts](https://github.com/storytold/craft-fonts)' `fonts/manifest.txt`.
+
+- **Scripts** are ISO 15924 codes, separated by commas: `Arab`, `Hebr`, `Deva`, `Laoo`… A font is downloaded the
+  first time text needs one of its scripts, in place of LightCraft's own font for it. The first font listed for a
+  script is used, then the next, then LightCraft's own for the characters they lack. Latin, Greek and Cyrillic (`Latn`, `Grek`, `Cyrl`)
+  are drawn in Inter, and a font listed only for those is ignored. The Georgian interface is the exception: its rows take
+  their height from the Georgian fonts, so LightCraft's own one and then one listed for `Geor` come before Inter there,
+  and draw the Latin letters, digits and punctuation they have.
+- **Supported codes:** `Arab`, `Armn`, `Beng`, `Deva`, `Ethi`, `Geor`, `Gujr`, `Guru`, `Hebr`, `Khmr`, `Knda`, `Laoo`,
+  `Mlym`, `Mong`, `Mymr`, `Orya`, `Sinh`, `Syrc`, `Taml`, `Telu`, `Thaa`, `Thai` and `Tibt`; for Chinese, Japanese and
+  Korean `Hans`, `Hant`, `Hant-HK`, `Jpan` and `Kore`, or their parts `Hani`, `Hira`, `Kana`, `Hang` and `Bopo`; `Zsym`
+  (symbols), `Zmth` (mathematics) and `Zsye` (emoji). LightCraft loads no fonts for other scripts, such as Cherokee
+  (`Cher`): their codes are skipped, and the console names them.
+- **Styles** are `Regular`, `SemiBold` and `Bold`. A family listed only as `Regular` is used for bold text too.
+- **Files** are `.ttf`, `.otf` or `.ttc` (`fonts/x.ttc#1` is the second font of a collection), not WOFF. The path stays
+  inside the site: no `..`, no leading `/`, no other site, and no spaces or `%`.
+- **sha256** is checked by the browser, which refuses a file that differs. Without a valid one the font is loaded
+  unchecked, and the console says so.
+- A line that can't be used is skipped, and the browser's console names it and the reason. At most 64 fonts are
+  used, and a file larger than 256 KiB is not read. The page asks for the file once per start and doesn't wait longer than 1.5 seconds for it; without
+  it nothing changes. Send `Cache-Control: no-cache` on it as well, so that a change shows at the next start.
+- The scripts of the fonts built into LightCraft keep using those: Chinese (Simplified and Traditional), Japanese and
+  Korean, which one font draws, and Thai, Hebrew and Georgian. A font listed for one of them is not downloaded until text
+  has a character they lack, so most Korean or Traditional Chinese text never uses it; the console names the fonts
+  listed only for Chinese, Japanese or Korean. Once it is there, a font listed for Korean or Traditional Chinese also
+  draws the characters that the built-in one has. The built-in fonts have no bold style, so a listed font can draw their
+  bold text once it is there, and is downloaded for the bold text of the Georgian interface.
+- Letters join and read right to left within a word, but the words of a longer Persian, Arabic or Hebrew name are still
+  placed from left to right. LightCraft's menus aren't translated into these languages.
+- These fonts are for LightCraft's own interface. Text drawn into a photo or a slideshow (watermarks, titles) uses only
+  the fonts built into LightCraft, without the joined letters of Arabic and Persian, and LightCraft has no font menus.
 
 ## Where users' data lives
 

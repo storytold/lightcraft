@@ -6,19 +6,35 @@ use super::{LightcraftApp, Value, json};
 /// remaining batches would be committed into the new library (issue #1509). So is a switch while
 /// Move Folder To… waits for its destination: the move runs when the dialog closes, and in another
 /// library it would move the folder on disk with nothing to relink, leaving this library's photos
-/// missing (issue #3140).
+/// missing (issue #3140). A final merge or HDR batch must finish in the library it started in.
 pub(crate) fn can_switch_library(app: &LightcraftApp) -> Result<(), String> {
+    if app.trash_run.is_some() || app.session.trash_busy() {
+        return Err(crate::i18n::tr("Wait for Move Files to Trash to finish before switching libraries").to_string());
+    }
     if crate::lightroom_import::is_running(app) {
         return Err("wait for Lightroom catalog import to finish before switching libraries".into());
     }
     if app.import.is_some() || app.scan.is_some() {
         return Err("wait for the import to finish before switching libraries".into());
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.session.immich_import.as_ref().is_some_and(|job| job.finished.is_none()) {
+        return Err("wait for the Immich import to finish before switching libraries".into());
+    }
+    // the fetch skips what this library has and opens its review here (issue #1005)
+    if crate::camera_import::reading(app) {
+        return Err("wait for the camera to be read before switching libraries".into());
+    }
+    if app.merge.final_task.is_some() {
+        return Err(crate::i18n::tr("wait for the photo merge to finish before switching libraries").into());
+    }
     if app.pending_picks.iter().any(|p| p.command == "folder.move") {
         return Err("wait for Move Folder To… to finish before switching libraries".into());
     }
-    // they were meant for the library open now (issue #2779)
-    if !app.waiting_import.files.is_empty() {
+    // they were meant for the library open now (issue #2779), those the host still holds too; with
+    // no library open the chooser takes the host's
+    let host_held = app.host_import == crate::panels::notices::HostImport::Pending && !crate::panels::library_problem::holds_drops(app);
+    if !app.waiting_import.files.is_empty() || host_held || crate::panels::notices::GivenUp::needs_library(app) {
         return Err("wait for the photos waiting to be imported before switching libraries".into());
     }
     Ok(())
@@ -77,6 +93,8 @@ fn switch_library(app: &mut LightcraftApp, path: &str) -> Result<Value, String> 
     // an edit under way in a box (the Info panel's, Settings') is for this library's photos: saved first
     app.save_edits_before_library_closes()?;
     app.session.switch_library(&dir).map_err(|e| format!("{path}: {e}"))?;
+    crate::panels::library_problem::library_opened(app);
+    crate::merge::library_switched(app);
     app.lightroom_last = None;
     app.lightroom_results.clear();
     if matches!(app.ui.dialog.as_ref(), Some(crate::state::Dialog::LightroomResult { .. })) {
@@ -99,8 +117,16 @@ fn switch_library(app: &mut LightcraftApp, path: &str) -> Result<Value, String> 
     app.ui.external_failed.clear();
     // a keyword picked in the Keyword List belongs to the library being left
     app.ui.keyword_list_selected = None;
-    // a pin's Create Album… draft holds photo IDs of the library being left
-    if matches!(app.ui.dialog.as_ref(), Some(crate::state::Dialog::NewAlbum { ids: Some(_), .. })) {
+    // a pin's Create Album… draft holds photo IDs of the library being left, and one opened in a folder that folder's number
+    if matches!(
+        app.ui.dialog.as_ref(),
+        Some(
+            crate::state::Dialog::NewAlbum { ids: Some(_), .. }
+                | crate::state::Dialog::NewAlbum { parent: Some(_), .. }
+                | crate::state::Dialog::NewSmartAlbum { parent: Some(_), .. }
+                | crate::state::Dialog::SmartRules { id: None, parent: Some(_), .. }
+        )
+    ) {
         app.ui.dialog = None;
     }
     // the Map view's saved-location and pin state, and Show Map approvals, are for the library being
@@ -424,6 +450,54 @@ mod tests {
         assert!(err.contains("import to finish"), "{err}");
         assert!(app.import.is_some());
         assert_eq!(app.ui.reference, pin, "a refused New Library keeps the reference pin");
+    }
+
+    #[test]
+    fn open_library_is_refused_while_the_host_holds_opens() {
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
+        app.host_import = crate::panels::notices::HostImport::Pending;
+        let err = open_library(&mut app, &json!({"path": "other"})).unwrap_err();
+        assert!(err.contains("waiting to be imported"), "{err}");
+        app.library_problem = Some(crate::panels::library_problem::LibraryProblem::choose_later(&app.ui.settings));
+        assert!(can_switch_library(&app).is_ok(), "with no library open the chooser takes them");
+    }
+
+    /// Files a quit gave up come back when it is cancelled, so their library stays open until then (review of #6964).
+    #[test]
+    fn open_library_is_refused_while_a_quit_holds_files_of_this_library() {
+        use crate::panels::notices::{GivenUp, HostImport};
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
+        app.waiting_import.files = vec!["a.jpg".into()];
+        GivenUp::take(&mut app);
+        assert!(app.waiting_import.files.is_empty() && can_switch_library(&app).is_err());
+        GivenUp::restore(&mut app);
+        assert_eq!(std::mem::take(&mut app.waiting_import.files), ["a.jpg"]);
+        assert!(can_switch_library(&app).is_ok());
+        // an import that has its files but has not started, with the choices made for it (issue #7455)
+        app.import = Some(crate::import::ImportTask::new(vec!["a.jpg".into()], json!({"mode": "copy"}), 0, false));
+        GivenUp::take(&mut app);
+        assert!(app.import.is_none() && can_switch_library(&app).is_err());
+        assert!(crate::import::start_paths(&mut app, vec!["b.jpg".into()]).is_err(), "no other import takes its place");
+        let folder = std::env::temp_dir();
+        assert!(crate::import::browse(&mut app, &folder.to_string_lossy(), None).is_err() && app.scan.is_none(), "nor one of a Local folder");
+        // (a camera's fetch cleans away staged files that the import may name)
+        let read = crate::camera_import::start(&mut app, "x", "X100T", None);
+        assert!(read.is_err() && app.camera.is_none(), "{read:?}");
+        app.ui.known_cards = Some(Vec::new());
+        let card = lightcraft_engine::devices::Device { name: "X100T".into(), path: String::new(), root: String::new(), camera: Some("x".into()) };
+        crate::import::cards_seen(&mut app, vec![card]);
+        assert_eq!(app.ui.known_cards.take(), Some(Vec::new()), "a camera connected now is asked about later");
+        GivenUp::restore(&mut app);
+        let import = format!("{:?}", app.import.take());
+        assert!(import.contains("a.jpg") && import.contains("copy"), "{import}");
+        assert!(can_switch_library(&app).is_ok());
+        // the host's own opens
+        app.host_import = HostImport::Pending;
+        GivenUp::take(&mut app);
+        app.host_import = HostImport::Idle;
+        assert!(can_switch_library(&app).is_err());
+        GivenUp::restore(&mut app);
+        assert!(app.host_import == HostImport::Restore && can_switch_library(&app).is_err());
     }
 
     /// The menu items that switch libraries are greyed out meanwhile, like during a Lightroom import.

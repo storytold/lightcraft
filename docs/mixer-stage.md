@@ -1,6 +1,9 @@
-# The colour mixer, measured (process V18)
+# The colour mixer, measured (process V22)
 
 > **Changes:** [revision history](#revision-history)
+
+> **Starts at process V22** (#7576). This was made as part of V18, but 0.23.0 had shipped V18 and V19 before it was
+> merged, so photos on those two keep the rendering of 0.23.0. "V18" below is the name it was measured and written under.
 
 Process V18 renders the colour mixer (Hue, Saturation and Luminance of the eight bands) the way Lightroom does, with
 LightCraft's own model fitted to measurements of Camera Raw's output. V1 to V17 are unchanged
@@ -42,7 +45,8 @@ After the tone map and V4's calibrated Contrast and Blacks, before the curve sta
 V17's mixer in `ColorOps` is off under V18 (`ColorOps::mixer`), so the mixer applies once. With the mixer neutral the
 stage does not run, nor on a B&W photo (B&W treatment or a monochrome profile): it converts through its B&W mix, and
 its colour mixer sliders are not shown. Saturation, Vibrance, Point Color and B&W keep their V17 operators, now after
-the curve stage (V1 to V17 run them before the output curves). Calibration stays scene linear, before the tone map.
+the curve stage (V1 to V17 run them before the output curves). From V41 Vibrance on most raws is a stage before the
+tone curve instead ([vibrance-stage.md](vibrance-stage.md)). Calibration stays scene linear, before the tone map.
 Colour Grading also runs after the curves, through its own measured V18 stage ([grading-stage.md](grading-stage.md)).
 
 ## The model
@@ -118,3 +122,4 @@ error (OkLab × 100), all edit groups weighted equally. Lower is better.
 | 2026-11-11 | patch | Colour Grading under V18 has its own measured stage, not the earlier operator |
 | 2026-12-03 | patch | Renumbered from V17 to V18, on top of V17: main took 17 for Apple ProRAW (#4196) |
 | 2026-12-04 | patch | The targeted Hue / Saturation / Luminance tool shares a drag out by V18's band shapes (`mixer_stage::band_weights`) under V18 (review on #4081) |
+| 2026-12-31 | patch | Starts at V22 instead of V18, which 0.23.0 had shipped without it (#7576) |

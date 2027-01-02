@@ -10,7 +10,7 @@ mod settings;
 mod view;
 
 pub(crate) use dialog::RegionTarget;
-pub use dialog::{Dialog, NameEdit, SyncCounts, default_preset_groups};
+pub use dialog::{ClearedAlbumFilters, Dialog, NameEdit, SyncCounts, default_preset_groups};
 pub use map::{MapUi, RECENT_TRACKS};
 pub use settings::{
     AppSettings, AppearanceMode, DarkTheme, EditFile, EditFormat, EditSpace, GridBadges, HOT_PIXEL_LIMIT_DEFAULT, HOT_PIXEL_LIMITS, KeywordChips,
@@ -18,9 +18,10 @@ pub use settings::{
     STANDARD_PREVIEW_EDGE, StartupView, WINDOW_FRAME_CEILING,
 };
 pub use view::{
-    BRIEF_INFO_SECS, BeforeAfter, BriefInfo, CLICK_ZOOMS, CropOverlay, FILM_HEIGHT_MAX, FILM_HEIGHT_MIN, FILM_HEIGHT_STEP, FOCUS_KEYWORDS_PASSES,
-    InfoOverlay, KeywordingView, LEFT_WIDTH, LayoutImage, LightsOut, LoupeInfo, LoupeInfoField, MAX_ZOOM, MIN_PHOTO_WIDTH, PanelWidth, RIGHT_WIDTH,
-    RightPanel, SecondView, THUMB_SIZE_MAX, THUMB_SIZE_MIN, THUMB_SIZE_STEP, ToolOverlay, ViewMode, Zoom, film_height,
+    BRIEF_INFO_SECS, BeforeAfter, BriefInfo, CLICK_ZOOMS, ClickZoom, CropOverlay, FILM_HEIGHT_MAX, FILM_HEIGHT_MIN, FILM_HEIGHT_STEP,
+    FOCUS_KEYWORDS_PASSES, InfoOverlay, KeywordingView, LEFT_WIDTH, LayoutImage, LightsOut, LoupeBackground, LoupeInfo, LoupeInfoField, MAX_ZOOM,
+    MIN_PHOTO_WIDTH, PanelWidth, RIGHT_WIDTH, RightPanel, SecondView, THUMB_SIZE_MAX, THUMB_SIZE_MIN, THUMB_SIZE_STEP, ToolOverlay, ViewMode, Zoom,
+    film_height,
 };
 
 /// Distribution shown in the Edit panel's histogram.
@@ -53,10 +54,13 @@ pub enum Scope {
     Waveform,
 }
 
-/// Which scopes are on under the histogram, in the order they were turned on, and which of them is in front
-/// (drawn under the tab strip, and the only one measured). This is where scopes live, apart from how they
-/// draw ([`VectorscopeSettings`], [`WaveformSettings`]), so a later placement (a floating or docked scope)
-/// can be added here without a new save format. Never holds a scope twice, and `front` is always one of `on`
+impl Scope {
+    pub const ALL: [Self; 2] = [Self::Vectorscope, Self::Waveform];
+}
+
+/// Which scopes are on, in the order they were turned on, and which of them is in front of the tabs under the
+/// histogram. Where each scope is drawn, under the histogram or in a dock panel, is the dock workspace's to say
+/// ([`crate::docking`]), apart from how they draw ([`VectorscopeSettings`], [`WaveformSettings`]). Never holds a scope twice, and `front` is always one of `on`
 /// (also after a hand-edited settings file is read).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "RawScopeStack", rename_all = "camelCase")]
@@ -112,6 +116,14 @@ impl ScopeStack {
             self.on.push(scope);
         }
         self.front = Some(scope);
+    }
+
+    /// Turn `scope` on without changing which one is in front (a scope with a dock panel of its own).
+    pub fn turn_on(&mut self, scope: Scope) {
+        if !self.is_on(scope) {
+            self.on.push(scope);
+        }
+        self.front = self.front.or(Some(scope));
     }
 
     /// Turn `scope` off. When it was in front, the next one in order comes forward, else the previous one.
@@ -248,6 +260,79 @@ impl Default for VectorscopeSettings {
             color: true,
             extents: false,
             brightness: TraceBrightness::Normal,
+        }
+    }
+}
+
+/// How the Named People cards are sorted (`people.sort`, the Sort menu in the People view's header).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PeopleSort {
+    /// The most photos first, then by name.
+    #[default]
+    Photos,
+    /// A to Z, ignoring capitals.
+    Name,
+}
+
+impl PeopleSort {
+    /// The `by` of `people.sort`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PeopleSort::Photos => "photos",
+            PeopleSort::Name => "name",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "photos" => Some(PeopleSort::Photos),
+            "name" => Some(PeopleSort::Name),
+            _ => None,
+        }
+    }
+}
+
+/// One end of the histogram, for its clipping warning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ClippingEnd {
+    Shadows,
+    Highlights,
+}
+
+/// Which clipping warnings are shown ([`UiState::show_clipping`]): both or neither (`true`, `false`), or those of one
+/// end alone (`"shadows"`, `"highlights"`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ClippingWarnings {
+    Both(bool),
+    One(ClippingEnd),
+}
+
+impl ClippingWarnings {
+    pub fn shows(self, end: ClippingEnd) -> bool {
+        match self {
+            Self::Both(on) => on,
+            Self::One(shown) => shown == end,
+        }
+    }
+
+    pub fn any(self) -> bool {
+        self != Self::Both(false)
+    }
+
+    /// With the warnings of `end` switched on or off, the other end's left as they are.
+    pub fn toggled(self, end: ClippingEnd) -> Self {
+        let other = match end {
+            ClippingEnd::Shadows => ClippingEnd::Highlights,
+            ClippingEnd::Highlights => ClippingEnd::Shadows,
+        };
+        match (self.shows(end), self.shows(other)) {
+            (true, true) => Self::One(other),
+            (true, false) => Self::Both(false),
+            (false, true) => Self::Both(true),
+            (false, false) => Self::One(end),
         }
     }
 }
@@ -389,6 +474,10 @@ pub struct UiState {
     /// a later save succeeds).
     #[serde(skip)]
     pub unsaved_seen: bool,
+    /// A toast that tells of more than a failing save, and what of it still holds once the library is saved: that
+    /// replaces it then, in place of "Library saved". A save that starts failing while it is up is added to it.
+    #[serde(skip)]
+    pub toast_once_saved: Option<(String, String)>,
     /// Help ▸ Debug ▸ Frame Rate (`view.frameRate`): the frame-rate display
     /// (`crate::frame_rate`). A debugging aid, never saved; `LIGHTCRAFT_FPS=1` starts with it on.
     #[serde(skip)]
@@ -460,9 +549,10 @@ pub struct UiState {
     pub zoom: Zoom,
     /// Pan offset of the loupe when zoomed (image-normalized centre).
     pub pan: (f32, f32),
-    /// Zoom applied by a click on the image (and Z / Space), in percent (100 = 1:1, 200 = 2:1);
-    /// one of [`CLICK_ZOOMS`].
+    /// Keep the fixed percentage numeric so older hosts can still read the entire settings file.
     pub click_zoom: u32,
+    /// Use the session's last manual zoom instead of the fixed percentage.
+    pub click_zoom_last_used: bool,
     /// Animate the loupe rect toward its target (set by a click-zoom).
     #[serde(skip)]
     pub zoom_anim: bool,
@@ -480,7 +570,7 @@ pub struct UiState {
     /// photo. For this session only: [`UiState::sanitized`] turns them off when settings load, as
     /// a settings file from before #3638 kept them on when they only drew a frame, and every photo
     /// opened painted after the update (#3888). The control channel still reads and sets them.
-    pub show_clipping: bool,
+    pub show_clipping: ClippingWarnings,
     /// Session-only thirds over the loupe and Survey photos, independent of Crop's guides.
     pub composition_grid: bool,
     pub histogram: bool,
@@ -505,6 +595,9 @@ pub struct UiState {
     /// Pixel Values), and how it writes them.
     pub pixel_values: bool,
     pub pixel_format: PixelFormat,
+    /// The points pinned on photos, whose values stand under the strip.
+    #[serde(skip)]
+    pub pixel_pins: crate::pixel_pins::PixelPins,
     /// Soft proofing (S in the loupe): render as `proof` would hold the photo.
     pub soft_proof: bool,
     pub proof: lightcraft_engine::pipeline::Proof,
@@ -537,6 +630,8 @@ pub struct UiState {
     pub mask_overlay_hidden: Vec<(lightcraft_engine::catalog::PhotoId, u32)>,
     pub mask_overlay_mode: String,
     pub mask_overlay_color: [u8; 3],
+    /// The user's own overlay colour, offered beside the preset swatches; kept while a preset is in use.
+    pub mask_overlay_custom_color: Option<[u8; 3]>,
     pub mask_overlay_opacity: f32,
     pub mask_pins: bool,
     /// When the Remove tool's spot pins and the mask pins show (Shift+H cycles). Mask pins also
@@ -554,6 +649,10 @@ pub struct UiState {
     /// Last explicitly chosen aspect, retained across photos and app launches; `None` (nothing
     /// chosen yet) crops locked to the photo's own shape, as Lightroom starts (#991).
     pub crop_default_aspect: Option<serde_json::Value>,
+    /// Photos reset since the last aspect choice, keyed by library generation and photo id.
+    /// A remembered ratio may only offer a full-frame crop on them.
+    #[serde(skip)]
+    pub crop_reset_photos: HashSet<(u64, lightcraft_catalog::PhotoId)>,
     /// The saved or built-in aspect ratio picked in the aspect menu, for each photo it was picked on: a saved ratio and
     /// another saved one or a built-in can be the same shape (or the photo's own), and the menu shows the one picked
     /// while that photo's crop is locked to its shape (review of #3762). Another photo's crop of the same shape is not
@@ -566,7 +665,7 @@ pub struct UiState {
     pub crop_aspect_picked_last: Option<PickedAspect>,
     pub show_filenames: bool,
     /// What the square grid's caption shows: `filename`, `exposure` (shutter · aperture · ISO ·
-    /// focal length) or `date`.
+    /// focal length) or `date`; any other value is drawn as `filename`. Captions off is `show_filenames`.
     pub grid_info: String,
     /// Photo counts next to sources and albums in the left panel.
     pub show_counts: bool,
@@ -597,6 +696,10 @@ pub struct UiState {
     /// The last person page left: the People view offers a way back to it next to its title.
     #[serde(skip)]
     pub last_person: Option<String>,
+    /// How the Named People cards are sorted (`people.sort`). Saved. Read leniently: an order this build doesn't know is
+    /// the default, never the other settings lost.
+    #[serde(deserialize_with = "settings::lenient")]
+    pub people_sort: PeopleSort,
     /// Assisted Culling's burst settings last confirmed (gap in seconds, similarity), for this
     /// session; `None` until the dialog is first confirmed (then 10 s, 0.93).
     #[serde(skip)]
@@ -644,19 +747,23 @@ pub struct UiState {
     /// library's empty queue says nothing about whether those writes succeeded.
     #[serde(skip)]
     pub sidecars_waiting_in: Option<u64>,
-    /// The cards and cameras already seen (volume roots) while Settings → Import → "Show the
+    /// The cards and cameras already seen (volume roots, camera ids) while Settings → Import → "Show the
     /// import review when a camera or card is connected" is on; `None` = not looked yet.
     #[serde(skip)]
     pub known_cards: Option<Vec<String>>,
     /// The develop control whose slider is being dragged (geometry sliders show a grid).
     #[serde(skip)]
     pub dragging_control: Option<String>,
-    /// The engine interaction the dragged control's slider began (`panels::edit::apply_slider_out`), so its
-    /// cancel reaches that interaction and not one another client began in its place.
+    /// The shared slider's control and engine interaction. Other controls can show a drag without owning this.
     #[serde(skip)]
-    pub dragging_interaction: Option<InteractionOwner>,
-    /// Alt (Option on macOS) is held this frame: a dragged Edit slider shows its temporary
-    /// preview ([`lightcraft_pipeline::Overlay::for_control`]).
+    pub dragging_interaction: Option<SliderInteraction>,
+    /// The global sample and live slider that can preview its range. Mask sliders share the same control ids.
+    #[serde(skip)]
+    pub point_color_drag: Option<(usize, SliderInteraction)>,
+    /// The point being dragged in a mask's Curve, and whose it is.
+    #[serde(skip)]
+    pub mask_curve_drag: Option<crate::panels::edit::MaskCurveDrag>,
+    /// Alt (Option on macOS) is held this frame: a dragged Edit slider can show a temporary preview.
     #[serde(skip)]
     pub alt_held: bool,
     /// The crop as it stood when a Straighten slider or Angle field drag began, so every step of
@@ -687,7 +794,8 @@ pub struct UiState {
     /// each click or description, so the pass runs once the clicking stops (monotonic app time).
     #[serde(skip)]
     pub detail_due: Option<(f64, u32)>,
-    /// A mask component being renamed inline: (mask id, component index, name).
+    /// A mask component being renamed inline: (mask id, component index, name). Not saved; `ui.set` keeps it.
+    #[serde(skip)]
     pub renaming_component: Option<(u32, usize, String)>,
     /// Close the window on the next frame (File → Quit).
     #[serde(skip)]
@@ -701,8 +809,8 @@ pub struct UiState {
     /// A keyword just made from the sidebar: Keywords opens down to it, once.
     #[serde(skip)]
     pub reveal_keyword: Option<String>,
-    /// A folder Photo ▸ Show in Folders went to (its Folders row's path): the sidebar's Folders
-    /// section opens down to it and scrolls to it, once.
+    /// A folder Photo ▸ Show in Folders went to, or one just made with New Folder on Disk… (its
+    /// Folders row's path): the sidebar's Folders section opens down to it and scrolls to it, once.
     #[serde(skip)]
     pub reveal_folder: Option<String>,
     /// An album or folder row being dragged in the sidebar (dropped on a folder to move it there).
@@ -713,6 +821,8 @@ pub struct UiState {
     pub dragging_section: Option<crate::sidebar::SidebarSection>,
     /// Selected curve channel in the Curve flyout.
     pub curve_channel: String,
+    /// Selected channel of a mask's Curve (no parametric one): "master" | "red" | "green" | "blue".
+    pub mask_curve_channel: String,
     /// The colour band shown in the Color Mixer's Color mode (one of `MIXER_BANDS`).
     pub mixer_mode: String,
     /// The Color Mixer's tab: "mixer" | "point" (Point Color). Remembered.
@@ -722,17 +832,24 @@ pub struct UiState {
     pub mixer_adjust: String,
     /// The HSL group shown: "hue" | "sat" | "lum" | "all". Remembered.
     pub mixer_group: String,
-    /// Selected colour grading tab: "3way" | "shadows" | "midtones" | "highlights".
+    /// Selected colour grading tab: "3way" | "shadows" | "midtones" | "highlights" | "global".
     pub grading_mode: String,
-    /// Colour grading wheels (shadows, midtones, highlights) hidden for viewing by their eye, and
+    /// Colour grading wheels (shadows, midtones, highlights, global) hidden for viewing by their eye, and
     /// the photo that applies to: not an edit, and forgotten on moving to another photo or quitting.
     #[serde(skip)]
-    pub grading_hidden: Option<(lightcraft_catalog::PhotoId, [bool; 3])>,
-    /// Active on-canvas tool: "", "brush", "linear", "radial", "wbPicker", "mixerPicker", "negBase", "negGray", "straighten", "remove",
+    pub grading_hidden: Option<(lightcraft_catalog::PhotoId, [bool; 4])>,
+    /// The library, photo and wheel for the armed Color Grading eyedropper.
+    #[serde(skip)]
+    pub grading_pick_target: Option<(u64, lightcraft_catalog::PhotoId, &'static str)>,
+    /// Active on-canvas tool: "", "brush", "linear", "radial", "wbPicker", "mixerPicker", "gradingPicker", "negBase", "negGray", "straighten", "remove",
     /// "lensBlurFocus" / "lensBlurBlur" (Lens Blur Brush Refinement, in the Edit panel).
     /// "draw:linear" / "draw:radial": picked, the next drag on the photo draws one ("draw:linear:subtract",
     /// …: as a component of the selected mask).
     pub tool: String,
+    /// The Color Range component the "colorRange" tool was armed for, when it was not simply the mask's first: read
+    /// through [`crate::panels::masking::color_range_component`].
+    #[serde(skip)]
+    pub color_range_target: Option<crate::panels::masking::ColorRangeTarget>,
     /// Guided Upright: the selected guide (photo id + index) while the tool is open. A Delete /
     /// Backspace on it removes that guide alone; a click away or leaving the tool clears it.
     #[serde(skip)]
@@ -756,6 +873,8 @@ pub struct UiState {
     pub remove_opacity: f32,
     /// Selected Point Color sample.
     pub point_color: usize,
+    /// Selected Point Color sample of the Masking panel's selected mask.
+    pub mask_point_color: usize,
     /// Point Color "Visualize range": the selected sample's range in colour, the rest grey.
     pub point_color_visualize: bool,
     /// Light panel "Visualize HDR": grey below SDR white, colour bands above (HDR edits).
@@ -766,6 +885,14 @@ pub struct UiState {
     /// Remove tool: Visualize Spots (high-pass black/white view) and its threshold 0..100.
     pub visualize_spots: bool,
     pub spots_threshold: f32,
+    /// Remove tool: Find Film Defects, its sensitivity 0..100 and whether it searches only the crop. `None`: the user has
+    /// not moved the slider, so it shows (and the command uses) the default for what is searched.
+    pub film_defect_sensitivity: Option<f32>,
+    pub film_defect_crop: bool,
+    /// The button that started the search had the keyboard focus: it takes it back when the search ends, while the panel
+    /// stays on this photo. With the last frame that drew the button. Not saved: it means something only in this session.
+    #[serde(skip)]
+    pub film_defects_refocus: Option<(lightcraft_catalog::PhotoId, u64)>,
     /// The library filter bar above the grid.
     pub filter_bar: bool,
     /// The optional capture-date chart. Auto drills down as the date filter narrows.
@@ -819,7 +946,8 @@ pub struct UiState {
     #[serde(skip)]
     pub mask_create_open: Option<lightcraft_catalog::PhotoId>,
     /// The groups of a mask's sliders that are open in the Masking panel (`maskLight`, `maskColor`,
-    /// `maskEffectsGroup`, `maskDetail`); the others are folded. Only Light is open at first.
+    /// `maskEffectsGroup`, `maskDetail`), its Curve (`maskCurve`) and its Point Color (`maskPointColor`); the others are
+    /// folded. Only Light is open at first.
     #[serde(deserialize_with = "lenient_ids")]
     pub mask_open_groups: Vec<String>,
     /// The Keyword List's open levels (lower-case paths).
@@ -861,6 +989,15 @@ pub struct UiState {
     /// Transient toast text, expiry (seconds of app time), and optional colour-label styling.
     #[serde(skip)]
     pub toast: Option<(String, f64, Option<lightcraft_catalog::ColorLabel>)>,
+    /// The expiry and text of a picker refusal, and its owning layer (`crate::pick::toast_owner`). A menu in a
+    /// dialog shares the dialog's ownership, so closing the menu keeps the refusal above that dialog. The mark is
+    /// dropped when no overlay is open or the owner changes. Its expiry is one step past the error toasts'
+    /// (`crate::pick::tell`), so no ordinary toast set in the same instant shares it.
+    #[serde(skip)]
+    pub toast_over_dialogs: Option<(f64, String, Option<egui::Id>)>,
+    /// The toast renderer received an explicit dismissal for the host to consume.
+    #[serde(skip)]
+    pub toast_dismissed: bool,
     /// This session already said that Sky ran without SAM 3.
     #[serde(skip)]
     pub legacy_sky_noticed: bool,
@@ -930,7 +1067,49 @@ pub struct UiState {
 /// How many panel toggles [`UiState::toggle_return`] remembers (pressing I and K in turn would grow it without end).
 pub const TOGGLE_HISTORY: usize = 16;
 
+/// The masking and Lens Blur brushes' smallest and largest radius, as fractions of the photo's long
+/// edge (the engine's, which effect presets share).
+pub const BRUSH_SIZE: (f32, f32) =
+    (lightcraft_engine::cmd::mask_effects::BRUSH_SIZE.0 as f32, lightcraft_engine::cmd::mask_effects::BRUSH_SIZE.1 as f32);
+
+/// The brush radius the Size slider's `position` (1 to 100) stands for: [`BRUSH_SIZE`]'s smallest at
+/// 1 and largest at 100, growing by the same factor at every step, so small brushes get as many
+/// steps as large ones.
+pub fn brush_size_at(position: f64) -> f32 {
+    let (lo, hi) = (f64::from(BRUSH_SIZE.0), f64::from(BRUSH_SIZE.1));
+    let t = ((position - 1.0) / 99.0).clamp(0.0, 1.0);
+    (lo * (hi / lo).powf(t)) as f32
+}
+
+/// The Size slider position (1 to 100) of a brush radius: the inverse of [`brush_size_at`].
+pub fn brush_size_position(size: f32) -> f64 {
+    let (lo, hi) = (f64::from(BRUSH_SIZE.0), f64::from(BRUSH_SIZE.1));
+    let s = f64::from(size).clamp(lo, hi);
+    1.0 + 99.0 * (s / lo).ln() / (hi / lo).ln()
+}
+
 impl UiState {
+    /// The caption a Square Grid cell shows, as View ▸ Grid Info names it: `none` when captions are off,
+    /// else `exposure` or `date`, and `filename` for that and any other value (as the grid paints it).
+    pub(crate) fn grid_caption(&self) -> &str {
+        match self.grid_info.as_str() {
+            _ if !self.show_filenames => "none",
+            i @ ("exposure" | "date") => i,
+            _ => "filename",
+        }
+    }
+
+    /// Older clients select a fixed ratio by sending `ui.set` only the numeric percentage.
+    pub(crate) fn settle_click_zoom(&mut self, asked_for: &serde_json::Value) {
+        if asked_for.get("clickZoom").is_some() && asked_for.get("clickZoomLastUsed").is_none() {
+            self.click_zoom_last_used = false;
+        }
+    }
+
+    pub(crate) fn click_zoom_mode(&self) -> ClickZoom {
+        if self.click_zoom_last_used { ClickZoom::LastUsed } else { ClickZoom::Fixed(self.click_zoom) }
+    }
+
     pub(crate) fn lens_lookup_queue(&mut self, library: u64) -> &mut Vec<lightcraft_catalog::PhotoId> {
         if self.lens_lookup_library != Some(library) {
             self.lens_lookup_ids.clear();
@@ -1083,6 +1262,7 @@ impl Default for UiState {
             language: crate::i18n::default_language(),
             follow_system_language: true,
             unsaved_seen: false,
+            toast_once_saved: None,
             frame_rate: std::env::var("LIGHTCRAFT_FPS").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes")),
             crop_pan: egui::Vec2::ZERO,
             crop_pan_norm: [0.0; 2],
@@ -1108,6 +1288,7 @@ impl Default for UiState {
             zoom: Zoom::Fit,
             pan: (0.5, 0.5),
             click_zoom: 100,
+            click_zoom_last_used: false,
             zoom_anim: false,
             before_after: BeforeAfter::Off,
             thumb_size: 220.0,
@@ -1115,7 +1296,7 @@ impl Default for UiState {
             open_sections: vec!["light".into()],
             open_flyouts: vec![],
             single_panel: false,
-            show_clipping: false,
+            show_clipping: ClippingWarnings::Both(false),
             composition_grid: false,
             histogram: true,
             histogram_mode: HistogramMode::Rgb,
@@ -1128,6 +1309,7 @@ impl Default for UiState {
             scope_region: ScopeRegion::default(),
             pixel_values: true,
             pixel_format: PixelFormat::default(),
+            pixel_pins: Default::default(),
             soft_proof: false,
             proof: lightcraft_engine::pipeline::Proof { dest_warning: false, ..Default::default() },
             proof_profile: None,
@@ -1140,12 +1322,14 @@ impl Default for UiState {
             mask_overlay_hidden: Vec::new(),
             mask_overlay_mode: "color".into(),
             mask_overlay_color: [230, 30, 40],
+            mask_overlay_custom_color: None,
             mask_overlay_opacity: 50.0,
             mask_pins: true,
             tool_overlay: ToolOverlay::Auto,
             mask_overlay_all: false,
             crop_overlay: CropOverlay::Thirds,
             crop_default_aspect: None,
+            crop_reset_photos: Default::default(),
             crop_aspect_picked: Default::default(),
             crop_aspect_picked_last: None,
             crop_overlay_orient: 0,
@@ -1160,6 +1344,7 @@ impl Default for UiState {
             person_page: None,
             person_from: None,
             last_person: None,
+            people_sort: PeopleSort::Photos,
             cull_burst: None,
             cull_stack: false,
             dismissed_faces: Default::default(),
@@ -1170,6 +1355,8 @@ impl Default for UiState {
             hidden_locations: Vec::new(),
             dragging_control: None,
             dragging_interaction: None,
+            point_color_drag: None,
+            mask_curve_drag: None,
             alt_held: false,
             crop_angle_from: None,
             external_edits: Vec::new(),
@@ -1196,13 +1383,16 @@ impl Default for UiState {
             dragging_album: None,
             dragging_section: None,
             curve_channel: "parametric".into(),
+            mask_curve_channel: "master".into(),
             mixer_mode: "red".into(),
             mixer_tab: "mixer".into(),
             mixer_adjust: "hsl".into(),
             mixer_group: "hue".into(),
             grading_mode: "3way".into(),
             grading_hidden: None,
+            grading_pick_target: None,
             tool: String::new(),
+            color_range_target: None,
             selected_guide: None,
             brush_size: 0.04,
             brush_feather: 50.0,
@@ -1216,12 +1406,16 @@ impl Default for UiState {
             remove_feather: 50.0,
             remove_opacity: 100.0,
             point_color: 0,
+            mask_point_color: 0,
             point_color_visualize: false,
             hdr_visualize: false,
             eye: 0,
             eye_pet: false,
             visualize_spots: false,
             spots_threshold: 50.0,
+            film_defect_sensitivity: None,
+            film_defect_crop: false,
+            film_defects_refocus: None,
             auto_advance: false,
             fullscreen: false,
             lights_out: LightsOut::On,
@@ -1257,6 +1451,8 @@ impl Default for UiState {
             compare_top_bottom: false,
             reference: None,
             toast: None,
+            toast_over_dialogs: None,
+            toast_dismissed: false,
             legacy_sky_noticed: false,
             legacy_subject_noticed: false,
             kept_wb_toast: None,
@@ -1288,12 +1484,57 @@ pub struct HiddenPanels {
     pub right: RightPanel,
     pub presets: bool,
     pub filmstrip: bool,
+    /// The scopes that were showing in dock panels.
+    pub vectorscope: bool,
+    pub waveform: bool,
 }
 
 impl UiState {
+    /// The custom overlay colour: the one in use when it is not a preset (settings saved before the custom
+    /// colour was kept), else the stored one. A stored colour that is one of the presets (a hand-edited
+    /// `ui.json`, `ui.set`) is ignored, so the presets and the custom entry stay distinct.
+    pub(crate) fn overlay_custom_color(&self) -> Option<[u8; 3]> {
+        if crate::panels::masking::OVERLAY_COLORS.contains(&self.mask_overlay_color) {
+            self.mask_overlay_custom_color.filter(|c| !crate::panels::masking::OVERLAY_COLORS.contains(c))
+        } else {
+            Some(self.mask_overlay_color)
+        }
+    }
+
+    /// Use `rgb` for the mask overlay, keeping the custom colour when `rgb` is a preset.
+    pub(crate) fn set_overlay_color(&mut self, rgb: [u8; 3]) {
+        self.mask_overlay_custom_color = self.overlay_custom_color();
+        if !crate::panels::masking::OVERLAY_COLORS.contains(&rgb) {
+            self.mask_overlay_custom_color = Some(rgb);
+        }
+        self.mask_overlay_color = rgb;
+    }
+
+    /// Settle the custom overlay colour of `self`, the state a `ui.set` merged over `before`, as
+    /// [`Self::set_overlay_color`] would have: the custom colour in use before is kept unless the request
+    /// gave one (`asked_custom`), and a colour in use that is not a preset is the custom colour.
+    pub(crate) fn settle_overlay_custom_color(&mut self, before: &UiState, asked_custom: bool) {
+        if !asked_custom {
+            self.mask_overlay_custom_color = before.overlay_custom_color();
+        }
+        if !crate::panels::masking::OVERLAY_COLORS.contains(&self.mask_overlay_color) {
+            self.mask_overlay_custom_color = Some(self.mask_overlay_color);
+        }
+    }
+
     /// The side panels, the Presets column and the filmstrip are all hidden.
+    /// Detached scopes also count as panels.
     pub fn no_panel_shown(&self) -> bool {
-        !self.left_panel && self.right == RightPanel::None && !self.presets && !self.filmstrip
+        !self.left_panel
+            && self.right == RightPanel::None
+            && !self.presets
+            && !self.filmstrip
+            && !Scope::ALL.iter().any(|&scope| self.docked_scope_shown(scope))
+    }
+
+    /// Whether `scope` has a dock panel in the layout.
+    pub fn docked_scope_shown(&self, scope: Scope) -> bool {
+        self.docking.as_ref().is_some_and(|workspace| workspace.layout().contains(&crate::docking::Panel::of_scope(scope)))
     }
 
     /// Hide All Panels is in effect: its snapshot is kept and nothing has been shown since. (Showing
@@ -1324,15 +1565,41 @@ impl UiState {
         self.dragging_photos.is_some() || self.dragging_album.is_some() || self.dragging_section.is_some() || self.dragging_keyword.is_some()
     }
 
-    /// Which colour grading wheels (shadows, midtones, highlights) are hidden for viewing `photo`.
-    pub fn grading_hidden_for(&self, photo: lightcraft_catalog::PhotoId) -> [bool; 3] {
+    pub(crate) fn grading_pick_wheel(&self, session: &lightcraft_engine::Session) -> Option<&'static str> {
+        let (library, photo, wheel) = self.grading_pick_target?;
+        (self.tool == "gradingPicker"
+            && self.view == ViewMode::Detail
+            && !self.fullscreen
+            && self.right == RightPanel::Edit
+            && self.section_open("color")
+            && self.flyout_open("grading")
+            && self.grading_mode == wheel
+            && session.library_generation() == library
+            && session.active() == Some(photo))
+        .then_some(wheel)
+    }
+
+    pub(crate) fn cancel_stale_grading_pick(&mut self, session: &lightcraft_engine::Session) -> bool {
+        if self.grading_pick_wheel(session).is_some() {
+            return false;
+        }
+        self.grading_pick_target = None;
+        if self.tool == "gradingPicker" {
+            self.tool.clear();
+            return true;
+        }
+        false
+    }
+
+    /// Which colour grading wheels (shadows, midtones, highlights, global) are hidden for viewing `photo`.
+    pub fn grading_hidden_for(&self, photo: lightcraft_catalog::PhotoId) -> [bool; 4] {
         match self.grading_hidden {
             Some((p, h)) if p == photo => h,
-            _ => [false; 3],
+            _ => [false; 4],
         }
     }
 
-    /// Show or hide colour grading wheel `i` (0 shadows, 1 midtones, 2 highlights) on `photo`.
+    /// Show or hide colour grading wheel `i` (0 shadows, 1 midtones, 2 highlights, 3 global) on `photo`.
     pub fn set_grading_hidden(&mut self, photo: lightcraft_catalog::PhotoId, i: usize, hidden: bool) {
         let mut h = self.grading_hidden_for(photo);
         if let Some(slot) = h.get_mut(i) {
@@ -1410,14 +1677,21 @@ impl UiState {
             self.language = crate::i18n::default_language();
         }
     }
-    /// Carry over from `now`, the state a `ui.set` replaces, the saved or built-in ratio picked by name in the aspect
-    /// menu (runtime only): two ratios of one shape are told apart only by it. The one picked with the remembered
-    /// ratio goes with that ratio, so it stays only while the call leaves the remembered ratio as it is.
-    pub(crate) fn keep_picked_aspect(&mut self, now: &Self) {
+    /// Carry the runtime crop aspect state across `ui.set`. The last picked name goes with the remembered ratio.
+    /// A ratio sent as `[3, 2]` is the one stored as `[3.0, 2.0]`. Says whether the remembered ratio was left as it is.
+    pub(crate) fn keep_crop_aspect_state(&mut self, now: &Self) -> bool {
         self.crop_aspect_picked = now.crop_aspect_picked.clone();
-        if self.crop_default_aspect == now.crop_default_aspect {
+        let same_ratio = match (&self.crop_default_aspect, &now.crop_default_aspect) {
+            (Some(serde_json::Value::Array(a)), Some(serde_json::Value::Array(b))) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x == y || x.as_f64().is_some_and(|x| y.as_f64() == Some(x)))
+            }
+            (a, b) => a == b,
+        };
+        if same_ratio {
+            self.crop_reset_photos.clone_from(&now.crop_reset_photos);
             self.crop_aspect_picked_last = now.crop_aspect_picked_last.clone();
         }
+        same_ratio
     }
 
     /// `ui.set`'s older `scope` key (what scripts from before several scopes send), given in the params `p`: the scope it
@@ -1448,7 +1722,7 @@ impl UiState {
         self.import_thumb_size = crate::import::thumb_size(self.import_thumb_size);
         self.left_width = LEFT_WIDTH.clamp(self.left_width);
         self.right_width = RIGHT_WIDTH.clamp(self.right_width);
-        self.brush_size = self.brush_size.clamp(0.002, 0.5);
+        self.brush_size = self.brush_size.clamp(BRUSH_SIZE.0, BRUSH_SIZE.1);
         // (a settings file from before Density has none: the default fills it in)
         self.brush_density = if self.brush_density.is_finite() { self.brush_density.clamp(1.0, 100.0) } else { 100.0 };
         // (a hand-edited settings file may name a group the Masking panel doesn't have, or one twice)
@@ -1464,7 +1738,7 @@ impl UiState {
         self.sidebar_order_version = self.sidebar_order_version.max(crate::sidebar::ORDER_VERSION);
         self.dialog = None;
         self.fullscreen = false;
-        self.show_clipping = false;
+        self.show_clipping = ClippingWarnings::Both(false);
         self.composition_grid = false;
         // (a hand-edited settings file may name a space the scopes don't offer)
         if !SCOPE_SPACES.contains(&self.scope_space) {
@@ -1522,6 +1796,16 @@ fn lenient_ids<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D:
     Ok(value.as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect())
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PendingCropReset {
+    pub(crate) library: u64,
+    pub(crate) interaction: u64,
+    pub(crate) photo: lightcraft_catalog::PhotoId,
+    /// The interaction's cancel comes back to a cropped photo: a cancel that finds it uncropped was restored from a
+    /// commit made after the Reset.
+    pub(crate) restores_crop: bool,
+}
+
 /// The engine interaction a UI gesture began, so the gesture cancels only that one. An automation client can
 /// begin its own interaction in the middle of a drag (`develop.beginInteraction` ends the drag's); cancelling by
 /// the control's id alone would then restore the client's settings instead of the drag's, and close its edit.
@@ -1547,6 +1831,21 @@ impl InteractionOwner {
     /// gesture that began it has nothing left to cancel.
     pub fn is_live(&self, session: &lightcraft_engine::Session) -> bool {
         session.interaction.as_ref().is_some_and(|interaction| self.owns(interaction))
+    }
+}
+
+/// A shared slider owns both its control and the specific engine interaction it began.
+#[derive(Clone, Debug)]
+pub struct SliderInteraction {
+    pub(crate) control: &'static str,
+    pub(crate) owner: InteractionOwner,
+}
+
+impl SliderInteraction {
+    pub(crate) fn same_drag(&self, other: &Self) -> bool {
+        self.control == other.control
+            && self.owner.serial == other.owner.serial
+            && std::sync::Arc::ptr_eq(&self.owner.original, &other.owner.original)
     }
 }
 
@@ -1597,7 +1896,7 @@ mod tests {
 
     use serde_json::json;
 
-    use super::UiState;
+    use super::{ClippingEnd, ClippingWarnings, UiState};
 
     /// Issue #3888: a settings file saved with the clipping warnings on (as one from before #3638,
     /// when J only drew a frame) opens with them off; the other saved view settings still load.
@@ -1607,9 +1906,29 @@ mod tests {
         for histogram in [true, false] {
             let saved = json!({"showClipping": true, "histogram": histogram});
             let ui = serde_json::from_value::<UiState>(saved).expect("deserialize").sanitized();
-            assert!(!ui.show_clipping, "a saved showClipping must not turn the warnings on");
+            assert!(!ui.show_clipping.any(), "a saved showClipping must not turn the warnings on");
             assert_eq!(ui.histogram, histogram, "the other saved view settings still load");
         }
+    }
+
+    /// Builds from before the warnings could be shown for one end read `showClipping` as a bool, and set the whole
+    /// settings file aside for anything else.
+    #[test]
+    fn settings_saved_with_one_clipping_warning_on_still_load_in_older_builds() {
+        for end in [ClippingEnd::Shadows, ClippingEnd::Highlights] {
+            let ui = UiState { show_clipping: ClippingWarnings::One(end), thumb_size: 210.0, ..Default::default() };
+            let saved: serde_json::Value = serde_json::from_slice(&crate::docking::encode_prefs(&ui).unwrap()).unwrap();
+            assert!(saved["showClipping"].is_boolean(), "{end:?}: {}", saved["showClipping"]);
+            assert_eq!(saved["thumbSize"], json!(210.0), "the other settings are saved as they are");
+        }
+    }
+
+    /// A rename left open when the app closes doesn't come back on the next launch.
+    #[test]
+    fn an_open_mask_component_rename_is_not_saved() {
+        let ui = UiState { renaming_component: Some((1, 0, "Sky".into())), ..Default::default() };
+        let saved = serde_json::to_value(&ui).unwrap();
+        assert_eq!(serde_json::from_value::<UiState>(saved).unwrap().renaming_component, None);
     }
 
     /// The control channel goes through the same serde as the settings file: `ui.inspect` shows
@@ -1623,12 +1942,16 @@ mod tests {
         assert_eq!(shown(&mut h), json!(false));
         let r = h.request("ui.set", json!({"showClipping": true}), t);
         assert_eq!(r["result"]["showClipping"], json!(true), "{r}");
-        assert!(h.app.ui.show_clipping);
+        assert!(h.app.ui.show_clipping.any());
         assert_eq!(shown(&mut h), json!(true));
         h.request("ui.set", json!({"histogram": true}), t);
-        assert!(h.app.ui.show_clipping, "a ui.set of another field keeps the warnings on");
+        assert!(h.app.ui.show_clipping.any(), "a ui.set of another field keeps the warnings on");
         h.request("ui.set", json!({"showClipping": false}), t);
-        assert!(!h.app.ui.show_clipping);
+        assert!(!h.app.ui.show_clipping.any());
+        // one end alone
+        h.request("ui.set", json!({"showClipping": "highlights"}), t);
+        assert_eq!(shown(&mut h), json!("highlights"));
+        assert_eq!([ClippingEnd::Shadows, ClippingEnd::Highlights].map(|end| h.app.ui.show_clipping.shows(end)), [false, true]);
     }
 }
 
