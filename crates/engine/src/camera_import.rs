@@ -16,6 +16,11 @@
 //!   reading it. Cameras date a file when it is written, which can be a couple of seconds after
 //!   the EXIF capture time (an X100T: 09:17:10 for a shot captured at 09:17:08). Files the camera
 //!   doesn't date are fetched, and the review's content check marks any duplicate among them.
+//!   A photo has another name or size in the library when the import renamed it or converted it to
+//!   DNG, or when it was renamed since. The staging folder's record ([`MANIFEST`]) also holds a hash
+//!   of each file's content, so a file it lists (this camera, path, size and date) is skipped too
+//!   while the library has a photo of that content. The path is the one the camera gives: two of its names can be one
+//!   name in the staging folder.
 //! - **Already staged** (an earlier fetch that was cancelled, or a review that was closed): reused
 //!   when the staging folder's record ([`MANIFEST`]) says it came from this camera, at this path,
 //!   with the size and date the camera reports for it now, so a second try doesn't read the card
@@ -66,12 +71,16 @@ pub const ADD_REFUSED: &str =
 const STAGED_DEPTH: usize = lightcraft_cameras::MAX_DEPTH + 1;
 
 /// In each staging folder: one JSON line per staged file, written once the file is complete
-/// (`{"camera", "path", "size", "created"}`), so a later fetch reuses only what it can tell is the
-/// same file from the same camera.
+/// (`{"camera", "path", "card", "size", "created", "hash"}`), so a later fetch reuses only what it can tell is the
+/// same file from the same camera. The line stays after the staged file is gone, whichever library is open, and tells
+/// whether a library has the camera's file ([`Known::imported`]).
 pub const MANIFEST: &str = ".lightcraft-staged";
 
 /// A record larger than this is not read (it would take a card of millions of files).
 const MANIFEST_MAX: u64 = 64 << 20;
+
+/// How much of it the lines of files that are gone may take: the rest is for the staged ones.
+const HISTORY_MAX: usize = (MANIFEST_MAX / 2) as usize;
 
 /// What the record says about one staged file.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, Serialize)]
@@ -79,8 +88,60 @@ struct StagedFile {
     camera: String,
     /// The file's path in the staging folder, `/`-joined.
     path: String,
+    /// Its folder and name as the camera gives them; `path` has them made safe and cut, maybe below a numbered folder
+    /// (older records have none, and their files are read again).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    card: Option<(String, String)>,
     size: u64,
     created: String,
+    /// The hash of its content, as the library keeps one for each photo (older records have none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hash: Option<String>,
+    /// True once the staged file is no longer verified on disk (kept only so the library's content
+    /// hash still recognises renamed or DNG-converted camera files without claiming the staged path).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    history: bool,
+}
+
+/// A camera file as the record tells it from others: its folder and name on the card, size and date.
+type CardFile = ((String, String), u64, String);
+
+/// `f` as the record tells it from others, when the camera dates it.
+fn card_file(f: &CameraFile) -> Option<CardFile> {
+    Some(((f.folder.clone(), f.name.clone()), f.size?, f.created.clone()?))
+}
+
+impl StagedFile {
+    /// Both are the same file of the same camera at the same staged path, whether its content is known or not.
+    fn is(&self, other: &StagedFile) -> bool {
+        self.camera == other.camera && self.path == other.path && self.card.is_some() && self.card_file() == other.card_file()
+    }
+
+    /// The camera file it was read from (`None` in an older record).
+    fn card_file(&self) -> Option<CardFile> {
+        Some((self.card.clone()?, self.size, self.created.clone()))
+    }
+}
+
+/// The lines of `record` that no longer stand for a staged file (those of `on_disk` do), for [`Known::imported`]: each
+/// camera file and content once, in the order written, and the newest ones when all would take more than `max` bytes.
+/// They are kept whether the open library has the photos or not: another one may, or this one again after a restore.
+fn history(record: &[StagedFile], on_disk: &[&StagedFile], max: usize) -> Vec<StagedFile> {
+    let content = |e: &StagedFile| Some((e.camera.clone(), e.card_file()?, e.hash.clone()?));
+    let mut seen: HashSet<_> = on_disk.iter().filter_map(|e| content(e)).collect();
+    let mut size = 0;
+    let mut kept: Vec<StagedFile> = record
+        .iter()
+        .rev()
+        .filter(|e| content(e).is_some_and(|c| seen.insert(c)))
+        .map(|e| StagedFile { history: true, ..e.clone() })
+        .take_while(|e| {
+            size += serde_json::to_string(e).map_or(0, |line| line.len() + 1);
+            size <= max
+        })
+        .collect();
+    kept.reverse();
+    kept
 }
 
 /// `path` relative to `dir`, `/`-joined (`None` outside it).
@@ -90,15 +151,15 @@ fn rel(dir: &Path, path: &Path) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("/"))
 }
 
-/// The staging folder's record, by path (unreadable or damaged lines are skipped: those files are
-/// read again).
-fn read_manifest(dir: &Path) -> HashMap<String, StagedFile> {
+/// The staging folder's record, in the order written: of two lines for one path, the later one is about the file that is
+/// there (unreadable or damaged lines are skipped: those files are read again).
+fn read_manifest(dir: &Path) -> Vec<StagedFile> {
     let path = dir.join(MANIFEST);
     if std::fs::metadata(&path).map_or(true, |m| !m.is_file() || m.len() > MANIFEST_MAX) {
         return Default::default();
     }
     let Ok(text) = std::fs::read_to_string(&path) else { return Default::default() };
-    text.lines().filter_map(|l| serde_json::from_str::<StagedFile>(l).ok()).map(|e| (e.path.clone(), e)).collect()
+    text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
 }
 
 /// Rewrite the record with just `entries` (written next to it, then renamed over it). Nothing is written when the
@@ -134,7 +195,8 @@ fn record(dir: &Path, e: &StagedFile) {
 /// The record for `f` staged at `path` from `camera`, when the camera dates the file (without a
 /// date a different shot of the same name and size can't be told apart).
 fn identity(camera: &str, dir: &Path, f: &CameraFile, path: &Path) -> Option<StagedFile> {
-    Some(StagedFile { camera: camera.to_string(), path: rel(dir, path)?, size: f.size?, created: f.created.clone()? })
+    let (card, size, created) = card_file(f)?;
+    Some(StagedFile { camera: camera.to_string(), path: rel(dir, path)?, card: Some(card), size, created, hash: None, history: false })
 }
 
 /// What a camera can do for an import: [`lightcraft_cameras::Session`], or a fake in tests.
@@ -159,6 +221,8 @@ impl Source for lightcraft_cameras::Session {
 pub struct Known {
     photos: HashSet<(String, u64)>,
     times: std::collections::HashMap<(String, u64), Vec<i64>>,
+    /// The content hashes of those photos, and of the raws that the DNGs among them were made from.
+    contents: HashSet<String>,
     /// Staging-folder files that library photos use as their originals: never cleaned away. As
     /// stored and, when they exist, with links resolved (macOS's temp folder is under `/var`, a
     /// link to `/private/var`), each as a [`path_key`].
@@ -242,6 +306,7 @@ impl Known {
         for p in catalog.photos() {
             if !p.deleted && !p.local {
                 k.add(&p.file_name, p.file_size, p.captured.as_deref());
+                k.contents.extend(p.content_hash.as_deref().into_iter().chain(p.imported_raw_hash()).map(str::to_string));
             }
             // every photo that has its file in a staging folder, also in Recently Deleted (restoring
             // it needs the file) and browsed ones
@@ -310,6 +375,11 @@ impl Known {
         };
         let key = (f.name.to_lowercase(), size);
         self.photos.contains(&key) && self.times.get(&key).is_some_and(|ts| ts.iter().any(|t| t.abs_diff(when) <= SAME_SHOT as u64))
+    }
+
+    /// The library has a photo with the content of the recorded file `e`, under whatever name.
+    fn imported(&self, e: &StagedFile) -> bool {
+        e.hash.as_ref().is_some_and(|hash| self.contents.contains(hash))
     }
 }
 
@@ -480,11 +550,11 @@ fn free_place(dir: &Path, f: &CameraFile, taken: &HashSet<String>, known: &Known
 /// Where each of camera `files` is staged under `dir` (see the module docs), and how many of them
 /// are backup copies. `used` are the records of the staged files library photos use.
 fn place(dir: &Path, camera: &str, files: Vec<CameraFile>, known: &Known, used: &[&StagedFile], cancel: &AtomicBool) -> (Vec<Wanted>, usize) {
-    // this camera's used files, by the card's path (without a numbered folder), size and date. Only one a photo stores
+    // this camera's used files, by the card's path, size and date. Only one a photo stores
     // under this very path, not one it reaches through a link (also one above the staging folder): the import knows a
     // staged file for a photo's own by its stored path, and would move this one away from it. That shot is read again,
     // into a place of its own.
-    let mut originals: HashMap<(String, u64, String), PathBuf> = HashMap::new();
+    let mut originals: HashMap<CardFile, PathBuf> = HashMap::new();
     for e in used.iter().filter(|e| e.camera == camera) {
         // (the caller asks too, and drops what there is)
         if cancel.load(Ordering::Relaxed) {
@@ -495,10 +565,7 @@ fn place(dir: &Path, camera: &str, files: Vec<CameraFile>, known: &Known, used: 
         if !known.stored_as(&joined(dir, &e.path)) {
             continue;
         }
-        let below = e.path.split_once('/').filter(|(n, _)| n.parse::<u32>().is_ok()).map(|(_, below)| below);
-        for path in [Some(e.path.as_str()), below].into_iter().flatten() {
-            originals.insert((path.to_string(), e.size, e.created.clone()), joined(dir, &e.path));
-        }
+        originals.extend(e.card_file().map(|file| (file, joined(dir, &e.path))));
     }
     let mut wanted: Vec<Wanted> = Vec::new();
     let mut copies = 0;
@@ -510,8 +577,7 @@ fn place(dir: &Path, camera: &str, files: Vec<CameraFile>, known: &Known, used: 
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        let base = staged_path(dir, &f);
-        let shot = f.size.zip(f.created.clone()).map(|(size, created)| (path_key(&base), f.name.to_lowercase(), size, created));
+        let shot = f.size.zip(f.created.clone()).map(|(size, created)| (f.folder.to_lowercase(), f.name.to_lowercase(), size, created));
         if let Some(shot) = shot {
             match shots.entry(shot) {
                 Entry::Occupied(first) => {
@@ -526,9 +592,7 @@ fn place(dir: &Path, camera: &str, files: Vec<CameraFile>, known: &Known, used: 
                 }
             }
         }
-        let original = identity(camera, dir, &f, &base)
-            .and_then(|id| originals.get(&(id.path, id.size, id.created)))
-            .filter(|p| !taken.contains(&path_key(p)) && already_staged(&f, p));
+        let original = card_file(&f).and_then(|file| originals.get(&file)).filter(|p| !taken.contains(&path_key(p)) && already_staged(&f, p));
         let path = match original {
             Some(p) => p.clone(),
             None => free_place(dir, &f, &taken, known, &mut next, cancel),
@@ -549,18 +613,22 @@ pub fn fetch(source: &dyn Source, camera: &str, known: &Known, dir: &Path, progr
     // a ✕ that came as the listing ended: nothing is cleaned away
     go_on()?;
     let mut out = Fetched { folder: dir.to_string_lossy().to_string(), ..Default::default() };
+    let record_lines = read_manifest(dir);
+    let manifest: HashMap<&str, &StagedFile> = record_lines.iter().filter(|e| !e.history).map(|e| (e.path.as_str(), e)).collect();
+    let in_library: HashSet<CardFile> =
+        record_lines.iter().filter(|e| e.camera == camera && known.imported(e)).filter_map(StagedFile::card_file).collect();
     let mut new = Vec::new();
     for f in files {
         if !crate::import::is_supported(Path::new(&f.name)) {
             out.unsupported += 1;
-        } else if known.has(&f) {
+        } else if known.has(&f) || card_file(&f).is_some_and(|file| in_library.contains(&file)) {
             out.known += 1;
         } else {
             new.push(f);
         }
     }
-    let manifest = read_manifest(dir);
-    let used: Vec<&StagedFile> = manifest.values().take_while(|_| go_on().is_ok()).filter(|e| known.in_use(&joined(dir, &e.path), &cancel)).collect();
+    let used: Vec<&StagedFile> =
+        manifest.values().copied().take_while(|_| go_on().is_ok()).filter(|e| known.in_use(&joined(dir, &e.path), &cancel)).collect();
     go_on()?;
     let (mut wanted, copies) = place(dir, camera, new, known, &used, &cancel);
     out.copies = copies;
@@ -573,7 +641,7 @@ pub fn fetch(source: &dyn Source, camera: &str, known: &Known, dir: &Path, progr
         .iter()
         .map(|w| {
             go_on()?;
-            Ok(identity(camera, dir, &w.file, &w.path).is_some_and(|id| manifest.get(&id.path) == Some(&id))
+            Ok(identity(camera, dir, &w.file, &w.path).is_some_and(|id| manifest.get(id.path.as_str()).is_some_and(|e| e.is(&id)))
                 && already_staged(&w.file, &w.path)
                 && (known.stored_as(&w.path) || !known.in_use(&w.path, &cancel)))
         })
@@ -591,17 +659,21 @@ pub fn fetch(source: &dyn Source, camera: &str, known: &Known, dir: &Path, progr
     if dir.is_dir() {
         // keep the record to what is still staged and reusable, and to the files library photos use
         // (wanted now or not: once such a photo is deleted, a fetch finds its file again)
-        let mut keep: Vec<&StagedFile> =
-            wanted.iter().zip(&reusable).filter(|(_, r)| **r).filter_map(|(w, _)| rel(dir, &w.path).and_then(|r| manifest.get(&r))).collect();
-        let listed: HashSet<&str> = keep.iter().map(|e| e.path.as_str()).collect();
+        let staged: Vec<&StagedFile> =
+            wanted.iter().zip(&reusable).filter(|(_, r)| **r).filter_map(|(w, _)| manifest.get(rel(dir, &w.path)?.as_str()).copied()).collect();
+        let listed: HashSet<&str> = staged.iter().map(|e| e.path.as_str()).collect();
         // (asked again: a photo reached through a link may have turned up since the places were chosen)
         let others: Vec<&StagedFile> = manifest
             .values()
+            .copied()
             .take_while(|_| go_on().is_ok())
             .filter(|e| !listed.contains(e.path.as_str()) && known.in_use(&joined(dir, &e.path), &cancel))
             .collect();
         go_on()?;
-        keep.extend(others);
+        // and, before those (another file may be staged at the same path by now), what was read earlier
+        let on_disk: Vec<&StagedFile> = staged.into_iter().chain(others).collect();
+        let history = history(&record_lines, &on_disk, HISTORY_MAX);
+        let keep: Vec<&StagedFile> = history.iter().chain(on_disk).collect();
         write_manifest(dir, &keep);
     }
     let to_fetch: Vec<&Wanted> = wanted.iter().zip(&reusable).filter(|(_, r)| !**r).map(|(w, _)| w).collect();
@@ -617,9 +689,9 @@ pub fn fetch(source: &dyn Source, camera: &str, known: &Known, dir: &Path, progr
         }
         let before = progress.bytes_done.load(Ordering::Relaxed);
         match fetch_shot(source, w, dir, &cancel, &mut |n| progress.bytes_done.store(before.saturating_add(n), Ordering::Relaxed)) {
-            Ok(n) => {
+            Ok((n, hash)) => {
                 if let Some(id) = identity(camera, dir, f, path) {
-                    record(dir, &id);
+                    record(dir, &StagedFile { hash: Some(hash), ..id });
                 }
                 out.fetched += 1;
                 out.bytes = out.bytes.saturating_add(n);
@@ -636,7 +708,7 @@ pub fn fetch(source: &dyn Source, camera: &str, known: &Known, dir: &Path, progr
 
 /// [`fetch_one`] of the wanted file, or, when the camera fails to give it, of its backup copies in
 /// turn; the first failure when none can be read.
-fn fetch_shot(source: &dyn Source, w: &Wanted, dir: &Path, cancel: &AtomicBool, progress: &mut dyn FnMut(u64)) -> Result<u64, Error> {
+fn fetch_shot(source: &dyn Source, w: &Wanted, dir: &Path, cancel: &AtomicBool, progress: &mut dyn FnMut(u64)) -> Result<(u64, String), Error> {
     let mut first = None;
     for f in std::iter::once(&w.file).chain(&w.backups) {
         match fetch_one(source, f, dir, &w.path, cancel, progress) {
@@ -722,9 +794,34 @@ fn no_links_below(dir: &Path, folder: &Path) -> bool {
     true
 }
 
+/// Hashes what is written to `out`.
+struct Hashed<W> {
+    out: W,
+    hash: lightcraft_preview::Hasher128,
+}
+
+impl<W: Write> Write for Hashed<W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let n = self.out.write(bytes)?;
+        self.hash.update(bytes.get(..n).unwrap_or(bytes));
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.out.flush()
+    }
+}
+
 /// Copy one file to `path` in staging folder `dir`: into `<path>.part`, synced, size-checked, then
-/// renamed into place.
-fn fetch_one(source: &dyn Source, f: &CameraFile, dir: &Path, path: &Path, cancel: &AtomicBool, progress: &mut dyn FnMut(u64)) -> Result<u64, Error> {
+/// renamed into place. Returns its size and the hash of its content.
+fn fetch_one(
+    source: &dyn Source,
+    f: &CameraFile,
+    dir: &Path,
+    path: &Path,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(u64),
+) -> Result<(u64, String), Error> {
     let write = |e: std::io::Error| Error::Write(e.to_string());
     if let Some(parent) = path.parent() {
         if !no_links_below(dir, parent) {
@@ -739,11 +836,12 @@ fn fetch_one(source: &dyn Source, f: &CameraFile, dir: &Path, path: &Path, cance
         // a leftover is removed, and the new one made afresh: never written through a link
         let _ = std::fs::remove_file(&part);
         let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&part).map_err(write)?;
-        let n = {
-            let mut buf = std::io::BufWriter::with_capacity(1 << 20, &mut file);
+        let (n, hash) = {
+            let buf = std::io::BufWriter::with_capacity(1 << 20, &mut file);
+            let mut buf = Hashed { out: buf, hash: Default::default() };
             let n = source.copy_to(f, &mut buf, cancel, progress)?;
             buf.flush().map_err(write)?;
-            n
+            (n, buf.hash.finish().to_string())
         };
         file.sync_all().map_err(write)?;
         if let Some(size) = f.size
@@ -753,7 +851,7 @@ fn fetch_one(source: &dyn Source, f: &CameraFile, dir: &Path, path: &Path, cance
         }
         drop(file);
         std::fs::rename(&part, path).map_err(write)?;
-        Ok(n)
+        Ok((n, hash))
     })();
     if r.is_err() {
         let _ = std::fs::remove_file(&part);
@@ -1205,7 +1303,7 @@ mod tests {
         let r = fetch(&cam, "cam-1", &back(), &dir, &Progress::default()).unwrap();
         assert_eq!(std::fs::read(&a).unwrap(), before, "the library's original is unchanged");
         assert_staged(&cam, &r);
-        assert!(read_manifest(&dir).contains_key(&rel(&dir, &a).unwrap()), "and still on record as the shot it is");
+        assert!(read_manifest(&dir).iter().any(|e| !e.history && Some(&e.path) == rel(&dir, &a).as_ref()), "and still on record as the shot it is");
         // the very same shot is not handed out from there: a Move would take it away from the photo
         for known in [Known::of(&c), back()] {
             let r = fetch(&first, "cam-1", &known, &dir, &Progress::default()).unwrap();
@@ -1353,6 +1451,200 @@ mod tests {
         let r = fetch(&cam, "cam-1", &known, &dir, &Progress::default()).unwrap();
         assert_eq!((r.fetched, r.known), (1, 1), "{r:?}");
         assert_eq!(*cam.reads.lock().unwrap(), ["DSCF3346.RAF"]);
+    }
+
+    /// Issue #7731: Move takes the staged file away, and the library has the photo under the name the import gave it, or as
+    /// a DNG of another size. The camera's file is known by what was read from it, until the photo is deleted.
+    #[test]
+    fn photos_with_a_new_name_in_the_library_are_not_read_again() {
+        let dir = temp("renamed");
+        let when = Some("2026-10-11T09:17:10");
+        let mut cam = fake(vec![file("DCIM/100NIKON", "DSC_0001.NEF", 500, when), file("DCIM/100NIKON", "DSC_0002.NEF", 600, when)]);
+        let fetch = |cam: &Fake, known: &Known| {
+            cam.reads.lock().unwrap().clear();
+            let r = fetch(cam, "cam-1", known, &dir, &Progress::default()).unwrap();
+            (r.known, r.reused, cam.reads.lock().unwrap().clone())
+        };
+        let none = Vec::<String>::new();
+        assert_eq!(fetch(&cam, &Known::default()), (0, 0, vec!["DSC_0001.NEF".into(), "DSC_0002.NEF".into()]));
+
+        let mut s = crate::Session::new();
+        for (i, (f, data)) in cam.files.iter().enumerate() {
+            let hash = lightcraft_preview::hash_bytes(data).to_string();
+            let (id, source) = (lightcraft_catalog::PhotoId(i as u64 + 1), lightcraft_catalog::Source::File { path: format!("lib/trip-{i}.dng") });
+            let mut p = lightcraft_catalog::Photo::new(id, source, &format!("trip-{i}.dng"), "dng", 32, 24, "2026-10-11T09:17:08");
+            p.content_hash = Some(if i == 0 { hash.clone() } else { "dng".into() });
+            p.dng_origin = (i == 1).then(|| Box::new((hash, "dng".to_string())));
+            s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(p) }).unwrap();
+            std::fs::remove_file(staged_path(&dir, f)).unwrap();
+        }
+        // another shot of the same size and time
+        let mut new = file("DCIM/100NIKON", "DSC_0003.NEF", 500, when);
+        new.1.reverse();
+        cam.files.push(new);
+        assert_eq!(fetch(&cam, &Known::of(&s.catalog)), (2, 0, vec!["DSC_0003.NEF".into()]));
+        assert_eq!(fetch(&cam, &Known::of(&s.catalog)), (2, 1, none), "the record is kept");
+        // a deleted photo comes back by importing it again
+        assert_eq!(fetch(&cam, &Known::default()), (0, 1, vec!["DSC_0001.NEF".into(), "DSC_0002.NEF".into()]));
+    }
+
+    /// A library with one photo of this content, under a name of its own.
+    fn library_with(data: &[u8]) -> crate::Session {
+        let mut s = crate::Session::new();
+        let source = lightcraft_catalog::Source::File { path: "lib/trip.nef".into() };
+        let mut p = lightcraft_catalog::Photo::new(lightcraft_catalog::PhotoId(1), source, "trip.nef", "nef", 32, 24, "2026-10-11T09:17:08");
+        p.content_hash = Some(lightcraft_preview::hash_bytes(data).to_string());
+        s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        s
+    }
+
+    /// Two camera files that get one path in the staging folder, or whose paths differ by a folder that looks like one of
+    /// its numbered ones, are two photos, also with the same size and time.
+    #[test]
+    fn a_photo_whose_staged_path_was_another_photos_is_read() {
+        let when = Some("2026-10-11T09:17:10");
+        let card = "DCIM/100NIKON";
+        for (first, second) in [
+            ((card, "DSC?0001.NEF"), (card, "DSC*0001.NEF")),
+            (("DCIM/100?", "DSC_0001.NEF"), ("DCIM/100*", "DSC_0001.NEF")),
+            (("2/DCIM/100NIKON", "DSC_0001.NEF"), (card, "DSC_0001.NEF")),
+        ] {
+            let dir = temp("same-staged-path");
+            let mut cam = fake(vec![file(first.0, first.1, 500, when)]);
+            fetch(&cam, "cam-1", &Known::default(), &dir, &Progress::default()).unwrap();
+            let s = library_with(&cam.files[0].1);
+            std::fs::remove_file(staged_path(&dir, &cam.files[0].0)).unwrap();
+
+            let mut new = file(second.0, second.1, 500, when);
+            new.1.reverse();
+            let data = new.1.clone();
+            cam.files.push(new);
+            let r = fetch(&cam, "cam-1", &Known::of(&s.catalog), &dir, &Progress::default()).unwrap();
+            assert_eq!((r.known, r.fetched, r.staged.len()), (1, 1, 1), "{second:?}: {r:?}");
+            assert_eq!(std::fs::read(&r.staged[0]).unwrap(), data, "{second:?}");
+            // one listing with both, and a library with neither: neither is the other's backup copy or staged file
+            let r = fetch(&cam, "cam-1", &Known::default(), &dir, &Progress::default()).unwrap();
+            assert_eq!((r.known, r.copies, r.staged.len()), (0, 0, 2), "{first:?}: {r:?}");
+            for (path, (_, data)) in r.staged.iter().zip(&cam.files) {
+                assert_eq!(&std::fs::read(path).unwrap(), data, "{path}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_fetch_into_another_library_keeps_what_the_first_one_has() {
+        let dir = temp("two-libraries");
+        let when = Some("2026-10-11T09:17:10");
+        let cam = fake(vec![file("DCIM/100NIKON", "DSC_0001.NEF", 500, when)]);
+        fetch(&cam, "cam-1", &Known::default(), &dir, &Progress::default()).unwrap();
+        let a = library_with(&cam.files[0].1);
+        std::fs::remove_file(staged_path(&dir, &cam.files[0].0)).unwrap();
+
+        let other_card = fake(vec![file("DCIM/100NIKON", "DSC_0002.NEF", 600, when)]);
+        for _ in 0..2 {
+            fetch(&other_card, "cam-1", &Known::default(), &dir, &Progress::default()).unwrap();
+        }
+        cam.reads.lock().unwrap().clear();
+        let r = fetch(&cam, "cam-1", &Known::of(&a.catalog), &dir, &Progress::default()).unwrap();
+        assert_eq!((r.known, r.fetched), (1, 0), "{r:?}");
+        assert!(cam.reads.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_long_history_loses_its_oldest_lines() {
+        let line = |n: usize| StagedFile {
+            camera: "cam-1".into(),
+            path: format!("DSC_{n}.NEF"),
+            card: Some((String::new(), format!("DSC_{n}.NEF"))),
+            size: 500,
+            created: "2026-10-11T09:17:10".into(),
+            hash: Some(n.to_string()),
+            history: false,
+        };
+        let names = |lines: &[StagedFile]| lines.iter().map(|e| e.path.clone()).collect::<Vec<_>>();
+        // 1 was read again after 2, and 4 is still staged
+        let record = [line(1), line(2), line(1), line(3), line(4)];
+        let staged = line(4);
+        let all = history(&record, &[&staged], usize::MAX);
+        assert_eq!(names(&all), ["DSC_2.NEF", "DSC_1.NEF", "DSC_3.NEF"]);
+        let bytes: usize = all.iter().map(|e| serde_json::to_string(e).unwrap().len() + 1).sum();
+        assert_eq!(names(&history(&record, &[&staged], bytes - 1)), ["DSC_1.NEF", "DSC_3.NEF"]);
+    }
+
+    #[test]
+    fn history_manifest_lines_never_falsely_reuse_overwritten_staged_files() {
+        let dir = temp("renamed-overwritten");
+        let (shot1, data1) = file("DCIM/100NIKON", "DSC_0001.NEF", 500, Some("2026-10-11T09:17:10"));
+        let mut shot2_pair = file("DCIM/100NIKON", "DSC_0001.NEF", 500, Some("2026-10-12T09:17:10"));
+        shot2_pair.1.reverse();
+        let (shot2, data2) = shot2_pair;
+        let card1 = fake(vec![(shot1.clone(), data1.clone())]);
+        let card2 = fake(vec![(shot2.clone(), data2.clone())]);
+
+        let mut s = crate::Session::new();
+        fetch(&card1, "cam-1", &Known::default(), &dir, &Progress::default()).unwrap();
+        let mut p1 = lightcraft_catalog::Photo::new(
+            lightcraft_catalog::PhotoId(1),
+            lightcraft_catalog::Source::File { path: "lib/shot-1.nef".into() },
+            "shot-1.nef",
+            "nef",
+            32,
+            24,
+            "2026-10-11T09:17:10",
+        );
+        p1.content_hash = Some(lightcraft_preview::hash_bytes(&data1).to_string());
+        s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(p1) }).unwrap();
+        std::fs::remove_file(staged_path(&dir, &shot1)).unwrap();
+
+        // Shot 2 overwrites the same staged path and is imported by Copy (its staged bytes remain on disk).
+        fetch(&card2, "cam-1", &Known::of(&s.catalog), &dir, &Progress::default()).unwrap();
+        let mut p2 = lightcraft_catalog::Photo::new(
+            lightcraft_catalog::PhotoId(2),
+            lightcraft_catalog::Source::File { path: "lib/shot-2.nef".into() },
+            "shot-2.nef",
+            "nef",
+            32,
+            24,
+            "2026-10-12T09:17:10",
+        );
+        p2.content_hash = Some(lightcraft_preview::hash_bytes(&data2).to_string());
+        s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(p2) }).unwrap();
+
+        // Deleting shot 1 and inserting card 1 must fetch shot 1 from the camera, not reuse shot 2's staged file.
+        s.execute("photo.delete", &serde_json::json!({"ids": [1]})).unwrap();
+        card1.reads.lock().unwrap().clear();
+        let r = fetch(&card1, "cam-1", &Known::of(&s.catalog), &dir, &Progress::default()).unwrap();
+        assert_eq!((r.known, r.reused, r.fetched), (0, 0, 1), "{r:?}");
+        assert_eq!(*card1.reads.lock().unwrap(), ["DSC_0001.NEF"]);
+        assert_eq!(std::fs::read(staged_path(&dir, &shot1)).unwrap(), data1);
+
+        // Undated shot overwriting the same staged path after an earlier imported shot left a history line.
+        let dir_u = temp("renamed-undated");
+        let (mut u_file, u_data) = file("DCIM/100NIKON", "DSC_0001.NEF", 500, None);
+        u_file.created = None;
+        let card_u = fake(vec![(u_file, u_data)]);
+        let mut su = crate::Session::new();
+        fetch(&card1, "cam-1", &Known::default(), &dir_u, &Progress::default()).unwrap();
+        let mut pu = lightcraft_catalog::Photo::new(
+            lightcraft_catalog::PhotoId(1),
+            lightcraft_catalog::Source::File { path: "lib/u-1.nef".into() },
+            "u-1.nef",
+            "nef",
+            32,
+            24,
+            "2026-10-11T09:17:10",
+        );
+        pu.content_hash = Some(lightcraft_preview::hash_bytes(&data1).to_string());
+        su.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(pu) }).unwrap();
+        std::fs::remove_file(staged_path(&dir_u, &shot1)).unwrap();
+
+        fetch(&card_u, "cam-1", &Known::of(&su.catalog), &dir_u, &Progress::default()).unwrap();
+        su.execute("photo.delete", &serde_json::json!({"ids": [1]})).unwrap();
+        card1.reads.lock().unwrap().clear();
+        let ru = fetch(&card1, "cam-1", &Known::of(&su.catalog), &dir_u, &Progress::default()).unwrap();
+        assert_eq!((ru.known, ru.reused, ru.fetched), (0, 0, 1), "{ru:?}");
+        assert_eq!(*card1.reads.lock().unwrap(), ["DSC_0001.NEF"]);
+        assert_eq!(std::fs::read(staged_path(&dir_u, &shot1)).unwrap(), data1);
     }
 
     #[test]
