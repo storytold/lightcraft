@@ -46,6 +46,11 @@
   tries to learn it from what little contrast there is. A photo whose camera JPEG doesn't clearly match the raw still
   opens as before, and so do photos that already got their look from the JPEG (issue #7557).
 
+### Exporting again with Skip is quick
+- With "If file exists" set to Skip, a photo whose file is already in the folder is now skipped at once. Before,
+  LightCraft developed the whole photo first and then threw the result away, so adding a few missing photos to an
+  export took as long as making all of it (issue #7724).
+
 ### Your own fonts in the browser version
 - A site that hosts LightCraft can add fonts for album names, keywords and other interface text, for example Vazirmatn
   for Persian, without rebuilding it: put them in the fonts folder next to the page and list them in
