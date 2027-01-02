@@ -4,8 +4,8 @@
 //! to the file's own correction. The photo's Lens field takes the profile's name, so the Optics panel, the Lens column
 //! and the Lens filter say which lens it is. One undo step.
 
-use lightcraft_catalog::{Op, PhotoId, Source};
-use lightcraft_develop::LensSource;
+use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+use lightcraft_develop::{EmbeddedLens, LensSource};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, bad, cmd, has_active, has_selection};
@@ -37,16 +37,22 @@ fn profiles(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"profiles": crate::lens_profiles::choices(&db, &ph.meta.make, &ph.meta.camera, order), "chosen": chosen, "database": true}))
 }
 
-/// The ops that give photo `id` (and its virtual copies) the profile `name` from `db`, for its file as `info` (a fresh
-/// probe, which also gives the 35 mm equivalent focal length) reads it: the chosen correction, the Lens field naming
-/// it, and Enable Lens Corrections on. `Err` says why the photo can't have it.
-pub(crate) fn ops_for(
+/// Photo `id` and its live virtual copies that share its file (a copy relinked to a file of its own doesn't).
+fn family_of(s: &Session, id: PhotoId) -> impl Iterator<Item = &Photo> {
+    s.catalog.photo(id).into_iter().flat_map(move |ph| {
+        let copies = s.catalog.photos().filter(move |c| c.copy_of == Some(id) && c.source == ph.source && !c.deleted).map(|c| &**c);
+        std::iter::once(&**ph).chain(copies)
+    })
+}
+
+/// The chosen correction `name` from `db` for photo `id` as `info` reads its file; `Err` says why it can't have it.
+pub(crate) fn lens_for(
     s: &Session,
     id: PhotoId,
     db: &lightcraft_lensdb::LensDb,
     name: &str,
     info: &crate::media::ProbeInfo,
-) -> std::result::Result<Vec<Op>, String> {
+) -> std::result::Result<EmbeddedLens, String> {
     let ph = s.catalog.photo(id).ok_or("no such photo")?;
     if !ph.develops_raw() {
         return Err("not a raw".into());
@@ -64,10 +70,13 @@ pub(crate) fn ops_for(
         size: (f64::from(w.max(1)), f64::from(h.max(1))),
         orientation: o,
     };
-    let lens = crate::lens_profiles::chosen(db, name, &shot)?;
+    crate::lens_profiles::chosen(db, name, &shot)
+}
+
+/// The ops that give photo `id` and its live virtual copies `lens` under `name`, with Enable Lens Corrections on.
+pub(crate) fn ops_with_lens(s: &Session, id: PhotoId, name: &str, lens: EmbeddedLens) -> Vec<Op> {
     let mut ops = Vec::new();
-    // the photo and its virtual copies share the file and the lens (a copy relinked to a file of its own doesn't)
-    for f in std::iter::once(&**ph).chain(s.catalog.photos().filter(|c| c.copy_of == Some(id) && c.source == ph.source && !c.deleted).map(|c| &**c)) {
+    for f in family_of(s, id) {
         ops.push(Op::SetEmbeddedLens { id: f.id, lens: Some(Box::new(lens)) });
         if f.meta.lens != name {
             let mut meta = f.meta.clone();
@@ -80,7 +89,7 @@ pub(crate) fn ops_for(
             ops.push(Op::SetDevelop { id: f.id, settings: std::sync::Arc::new(d), label: "Lens Corrections".into(), edited: Some((s.clock)()) });
         }
     }
-    Ok(ops)
+    ops
 }
 
 /// `photo.chooseLensProfile`: every target raw gets the profile named `lens`, read for its own size, orientation and
@@ -106,7 +115,6 @@ fn choose(s: &mut Session, p: &Value) -> Result<Value> {
 pub(crate) fn choose_from(s: &mut Session, db: &lightcraft_lensdb::LensDb, name: &str, targets: &[PhotoId]) -> Result<Value> {
     const C: &str = "photo.chooseLensProfile";
     let probe = s.media.file_probe.clone().ok_or_else(|| bad(C, "this session can't read files"))?;
-    s.end_interaction()?;
     // a virtual copy is chosen for through its original, which shares its file: the original and all its copies get
     // the profile, each once (a copy relinked to a file of its own stands alone); a photo that can't have it is
     // reported by the id the call named. A deleted copy gets nothing and stands for nobody.
@@ -126,8 +134,7 @@ pub(crate) fn choose_from(s: &mut Session, db: &lightcraft_lensdb::LensDb, name:
             originals.push((original, id));
         }
     }
-    let mut ops = Vec::new();
-    let mut chosen = Vec::new();
+    let mut ready: Vec<(PhotoId, EmbeddedLens)> = Vec::new();
     for (id, named) in originals {
         // a Local photo (browsed, not in the library) is edited in place too, so its file counts; a deleted one doesn't
         let path = match s.catalog.photo(id).map(|p| match &p.source {
@@ -142,20 +149,30 @@ pub(crate) fn choose_from(s: &mut Session, db: &lightcraft_lensdb::LensDb, name:
             None => continue,
         };
         let got = match crate::import::probe_with(&probe, std::slice::from_ref(&path)).pop() {
-            Some(Ok(info)) => ops_for(s, id, db, name, &info),
+            Some(Ok(info)) => lens_for(s, id, db, name, &info),
             Some(Err(e)) => Err(e),
             None => continue,
         };
         match got {
-            Ok(mine) => {
-                chosen.extend(mine.iter().filter_map(|op| match op {
-                    Op::SetEmbeddedLens { id, .. } => Some(id.0),
-                    _ => None,
-                }));
-                ops.extend(mine);
-            }
+            Ok(lens) => ready.push((id, lens)),
             Err(why) => skipped.push(json!({"id": named.0, "why": why})),
         }
+    }
+    // settle an open drag only when this choice is about to edit that photo (or a virtual copy sharing its file)
+    if let Some(dragged) = s.interaction.as_ref().map(|i| i.photo)
+        && ready.iter().any(|(id, _)| family_of(s, *id).any(|f| f.id == dragged))
+    {
+        s.end_interaction_on(dragged)?;
+    }
+    let mut ops = Vec::new();
+    let mut chosen = Vec::new();
+    for (id, lens) in ready {
+        let mine = ops_with_lens(s, id, name, lens);
+        chosen.extend(mine.iter().filter_map(|op| match op {
+            Op::SetEmbeddedLens { id, .. } => Some(id.0),
+            _ => None,
+        }));
+        ops.extend(mine);
     }
     if !ops.is_empty() {
         s.commit("Choose Lens Profile", Op::Batch { ops })?;

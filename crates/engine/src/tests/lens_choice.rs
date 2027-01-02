@@ -229,7 +229,9 @@ fn choosing_gives_the_photo_and_its_copies_the_profile_in_one_undo_step() {
     for p in [raw(1, ""), copy] {
         s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
     }
-    let ops = crate::cmd::lens_choice::ops_for(&s, PhotoId(1), &db(), "Testcam 18-55mm f/3.5-5.6", &file(Some(18.0))).unwrap();
+    let name = "Testcam 18-55mm f/3.5-5.6";
+    let lens = crate::cmd::lens_choice::lens_for(&s, PhotoId(1), &db(), name, &file(Some(18.0))).unwrap();
+    let ops = crate::cmd::lens_choice::ops_with_lens(&s, PhotoId(1), name, lens);
     s.commit("Choose Lens Profile", Op::Batch { ops }).unwrap();
     for id in [1, 2] {
         let p = s.catalog.photo(PhotoId(id)).unwrap();
@@ -244,7 +246,7 @@ fn choosing_gives_the_photo_and_its_copies_the_profile_in_one_undo_step() {
     let mut jpeg = raw(3, "");
     jpeg.kind = MediaKind::Image;
     s.catalog.apply(Op::AddPhoto { photo: Box::new(jpeg) }).unwrap();
-    assert!(crate::cmd::lens_choice::ops_for(&s, PhotoId(3), &db(), "Testcam 50mm f/1.8", &file(None)).is_err());
+    assert!(crate::cmd::lens_choice::lens_for(&s, PhotoId(3), &db(), "Testcam 50mm f/1.8", &file(None)).is_err());
 }
 
 fn chosen_lens() -> EmbeddedLens {
@@ -565,4 +567,113 @@ fn a_skipped_virtual_copy_is_reported_by_the_id_named() {
     assert_eq!(r["chosen"], serde_json::json!([]), "{r}");
     assert_eq!(r["skipped"][0]["id"], 3, "{r}");
     assert!(r["skipped"][0]["why"].as_str().unwrap().contains("no focal length"), "{r}");
+}
+
+/// Choosing a lens profile for another photo leaves an open Color Mixer drag alive; only a target whose file family
+/// includes the dragged photo settles its drag first, and a skipped target leaves it open too (issue #7744).
+#[test]
+fn choosing_for_another_photo_keeps_an_open_mixer_drag_alive() {
+    use serde_json::json;
+    let db = db();
+
+    // Open Color Mixer drag on photo 1: choosing for unrelated photo 2 keeps the drag open, and cancelling restores photo 1.
+    let mut s = session_with_files(Some(18.0));
+    s.execute("library.select", &json!({"ids": [1, 2, 3], "active": 1})).unwrap();
+    let serial = s.execute("develop.beginInteraction", &json!({"label": "Color Mixer"})).unwrap()["interaction"].as_u64().expect("serial");
+    s.execute("develop.set", &json!({"control": "mixer.red.sat", "value": 40.0, "interaction": serial})).unwrap();
+    let undo_before = s.undo.len();
+
+    let r = crate::cmd::lens_choice::choose_from(&mut s, &db, "Testcam 18-55mm f/3.5-5.6", &[PhotoId(2)]).unwrap();
+    assert_eq!(r["chosen"], json!([2]), "{r}");
+    assert_eq!(s.interaction_serial(), Some(serial), "photo 1's drag stays open");
+    assert_eq!(s.undo.len(), undo_before + 1, "only Choose Lens Profile committed");
+    assert_eq!(s.develop_of(PhotoId(1)).unwrap().mixer.red.sat, 40.0);
+    assert!(is_chosen(&s, 2) && !is_chosen(&s, 1));
+
+    // A skipped target on the dragged photo itself (unknown profile) also leaves the drag open.
+    let skipped = crate::cmd::lens_choice::choose_from(&mut s, &db, "No Such Lens", &[PhotoId(1)]).unwrap();
+    assert_eq!(skipped["chosen"], json!([]), "{skipped}");
+    assert_eq!(skipped["skipped"][0]["id"], 1, "{skipped}");
+    assert_eq!(s.interaction_serial(), Some(serial), "a bad profile skips without ending the drag");
+    assert_eq!(s.undo.len(), undo_before + 1);
+
+    s.execute("develop.cancelInteraction", &json!({"interaction": serial})).unwrap();
+    assert_eq!(s.interaction_serial(), None);
+    assert_eq!(s.develop_of(PhotoId(1)).unwrap().mixer.red.sat, 0.0);
+    assert!(is_chosen(&s, 2) && s.develop_of(PhotoId(2)).unwrap().optics.lens_profile);
+
+    // A skipped target due to missing focal length on the dragged photo also leaves the drag open.
+    let mut s = session_with_files(None);
+    let mut meta = s.catalog.photo(PhotoId(1)).unwrap().meta.clone();
+    meta.focal_mm = None;
+    s.catalog.apply(Op::SetMeta { id: PhotoId(1), meta: Box::new(meta) }).unwrap();
+    s.execute("library.select", &json!({"ids": [1, 2, 3], "active": 1})).unwrap();
+    let serial = s.execute("develop.beginInteraction", &json!({"label": "Color Mixer"})).unwrap()["interaction"].as_u64().expect("serial");
+    s.execute("develop.set", &json!({"control": "mixer.red.sat", "value": 25.0, "interaction": serial})).unwrap();
+    let r = crate::cmd::lens_choice::choose_from(&mut s, &db, "Testcam 18-55mm f/3.5-5.6", &[PhotoId(1)]).unwrap();
+    assert_eq!(r["chosen"], json!([]), "{r}");
+    assert!(r["skipped"][0]["why"].as_str().unwrap().contains("no focal length"), "{r}");
+    assert_eq!(s.interaction_serial(), Some(serial), "missing focal length skips without ending the drag");
+
+    // Choosing for same-file virtual copy photo 3 settles photo 1's drag first, and undoing Choose Lens Profile keeps the drag.
+    let mut s = session_with_files(Some(18.0));
+    s.execute("library.select", &json!({"ids": [1, 2, 3], "active": 1})).unwrap();
+    let serial = s.execute("develop.beginInteraction", &json!({"label": "Color Mixer"})).unwrap()["interaction"].as_u64().expect("serial");
+    s.execute("develop.set", &json!({"control": "mixer.red.sat", "value": 35.0, "interaction": serial})).unwrap();
+    let undo_before = s.undo.len();
+
+    let r = crate::cmd::lens_choice::choose_from(&mut s, &db, "Testcam 18-55mm f/3.5-5.6", &[PhotoId(3)]).unwrap();
+    assert_eq!(r["chosen"], json!([1, 3]), "{r}");
+    assert_eq!(s.interaction_serial(), None, "writing to photo 1's copy family settled the drag");
+    assert_eq!(s.undo.len(), undo_before + 2, "settled drag + Choose Lens Profile");
+    assert_eq!(s.develop_of(PhotoId(1)).unwrap().mixer.red.sat, 35.0, "SetDevelop preserved the settled drag");
+    assert!(is_chosen(&s, 1) && is_chosen(&s, 3) && s.develop_of(PhotoId(1)).unwrap().optics.lens_profile);
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(!is_chosen(&s, 1) && !is_chosen(&s, 3) && !s.develop_of(PhotoId(1)).unwrap().optics.lens_profile, "undid Choose Lens Profile");
+    assert_eq!(s.develop_of(PhotoId(1)).unwrap().mixer.red.sat, 35.0, "the settled Color Mixer drag stays");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.develop_of(PhotoId(1)).unwrap().mixer.red.sat, 0.0, "a second undo takes back the Color Mixer drag");
+
+    // Open Color Mixer drag on same-file virtual copy photo 3: choosing for original photo 1 settles photo 3's drag too.
+    let mut s = session_with_files(Some(18.0));
+    s.execute("library.select", &json!({"ids": [1, 2, 3], "active": 3})).unwrap();
+    let serial = s.execute("develop.beginInteraction", &json!({"label": "Color Mixer"})).unwrap()["interaction"].as_u64().expect("serial");
+    s.execute("develop.set", &json!({"control": "mixer.red.sat", "value": 40.0, "interaction": serial})).unwrap();
+    let undo_before = s.undo.len();
+
+    let r = crate::cmd::lens_choice::choose_from(&mut s, &db, "Testcam 18-55mm f/3.5-5.6", &[PhotoId(1)]).unwrap();
+    assert_eq!(r["chosen"], json!([1, 3]), "{r}");
+    assert_eq!(s.interaction_serial(), None, "writing to photo 1's copy family settled photo 3's drag");
+    assert_eq!(s.undo.len(), undo_before + 2, "settled drag + Choose Lens Profile");
+    assert_eq!(s.develop_of(PhotoId(3)).unwrap().mixer.red.sat, 40.0, "SetDevelop preserved photo 3's settled drag");
+    assert!(is_chosen(&s, 1) && is_chosen(&s, 3) && s.develop_of(PhotoId(3)).unwrap().optics.lens_profile);
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(!is_chosen(&s, 1) && !is_chosen(&s, 3) && !s.develop_of(PhotoId(3)).unwrap().optics.lens_profile, "undid Choose Lens Profile");
+    assert_eq!(s.develop_of(PhotoId(3)).unwrap().mixer.red.sat, 40.0, "photo 3's settled Color Mixer drag stays");
+
+    // Open Color Mixer drag on relinked virtual copy photo 3 (its own file): choosing for photo 1 keeps photo 3's drag open.
+    let mut s = session_with_files(Some(18.0));
+    s.catalog
+        .apply(Op::Relink {
+            id: PhotoId(3),
+            file_name: "3.cr3".into(),
+            source: Source::File { path: "/photos/3.cr3".into() },
+            format: None,
+            kind: None,
+        })
+        .unwrap();
+    s.execute("library.select", &json!({"ids": [1, 2, 3], "active": 3})).unwrap();
+    let serial = s.execute("develop.beginInteraction", &json!({"label": "Color Mixer"})).unwrap()["interaction"].as_u64().expect("serial");
+    s.execute("develop.set", &json!({"control": "mixer.red.sat", "value": -20.0, "interaction": serial})).unwrap();
+
+    let r = crate::cmd::lens_choice::choose_from(&mut s, &db, "Testcam 18-55mm f/3.5-5.6", &[PhotoId(1)]).unwrap();
+    assert_eq!(r["chosen"], json!([1]), "{r}");
+    assert_eq!(s.interaction_serial(), Some(serial), "relinked copy stands alone, so its drag stays open");
+    assert!(is_chosen(&s, 1) && !is_chosen(&s, 3));
+    assert_eq!(s.develop_of(PhotoId(3)).unwrap().mixer.red.sat, -20.0);
+    s.execute("develop.cancelInteraction", &json!({"interaction": serial})).unwrap();
+    assert_eq!(s.develop_of(PhotoId(3)).unwrap().mixer.red.sat, 0.0);
+    assert!(is_chosen(&s, 1));
 }
