@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Vibrance with a film simulation follows the same rule as without one (process 56)
+- On a raw with a measured camera look, such as the X-T4's film simulations, Vibrance now follows the rule it follows on
+  other raws. The change is stronger at both ends of the slider. Raising it darkens blue skies as well as colouring them,
+  and lowering it darkens most colours.
+- This is rendering process 56: photos you already edited keep their look until you choose Photo ▸ Update to Current
+  Process. See [Vibrance](vibrance-stage.md).
+
 ### Sort people by name
 - The People view's header has a **Sort** menu: the Named People cards **Most photos first**, as before, or **By name**,
   A to Z (#2496). The choice is kept. `people.sort` changes it through the control channel, and the new `faces.people` lists pages of cards in either order from the command line and MCP.

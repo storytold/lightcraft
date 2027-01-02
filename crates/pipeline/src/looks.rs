@@ -434,11 +434,12 @@ impl<'a> LookRun<'a> {
     }
 
     /// The display colour (linear Rec.2020) of scene colour `c`; `base` renders the photo's starting look for the same
-    /// pixel, for an amount other than 100 %.
+    /// pixel, for an amount other than 100 %. `finished` is the look's Vibrance ([`crate::vibrance_stage::LookVibrance`]).
     #[inline]
-    pub fn apply(&self, c: [f32; 3], base: impl FnOnce() -> [f32; 3]) -> [f32; 3] {
+    pub fn apply(&self, c: [f32; 3], finished: impl Fn([f32; 3]) -> [f32; 3], base: impl FnOnce() -> [f32; 3]) -> [f32; 3] {
         let p = self.params;
-        let mut m = p.look.apply(self.camera_rgb(c));
+        // Vibrance reads the look's own colour, so it comes before Contrast, Whites and Blacks (docs/vibrance-stage.md)
+        let mut m = finished(p.look.apply(self.camera_rgb(c)));
         if let Some(t) = &p.tone {
             let y = luminance_2020(m);
             let o = t.apply(y);
@@ -696,6 +697,63 @@ mod tests {
             assert_ne!(at(V41, amount, 70.0), at(V41, amount, 0.0), "Vibrance acts at amount {amount}");
         }
         unregister("look:test/vibrance");
+    }
+
+    /// From V56 a look's finished colour takes V41's Vibrance rule, at any Amount: Vibrance at 0 renders as on V53, a photo
+    /// saved on V53 or a number up to V55 keeps the earlier Vibrance, and Amount 0 is the photo without the look.
+    #[test]
+    fn a_look_takes_the_vibrance_rule_from_v56() {
+        use lightcraft_develop::{
+            Process::{V53, V56},
+            ProcessVersion,
+        };
+        register(look_of("look:test/vibrance-v56", |lab| [0.3 + lab[1] * 0.004, 0.5, 0.42 - lab[2] * 0.004]));
+        let (src, info) = (picture(), raw_info(Some(camera("X-T4"))));
+        let at = |process: ProcessVersion, id: &str, amount: f64, vibrance: f64| {
+            let mut s = DevelopSettings { process, ..settings(id, amount) };
+            s.color.vibrance = vibrance;
+            rgba(&src, &info, &s)
+        };
+        let look = "look:test/vibrance-v56";
+        for amount in [50.0, 100.0] {
+            assert_eq!(at(V56.version(), look, amount, 0.0), at(V53.version(), look, amount, 0.0), "amount {amount}");
+            for v in [-70.0, 70.0] {
+                let before = at(V53.version(), look, amount, v);
+                assert_ne!(at(V56.version(), look, amount, v), before, "{v} at amount {amount}");
+                assert_eq!(at(ProcessVersion(55), look, amount, v), before, "{v} at amount {amount}, saved on 55");
+            }
+        }
+        assert_eq!(at(V56.version(), look, 0.0, 70.0), at(V56.version(), "look:test/none", 0.0, 70.0));
+        unregister(look);
+    }
+
+    /// Vibrance reads the colour the look gives, whatever Contrast is: on a raw with neither a camera curve nor the
+    /// default one, a look applies Contrast itself, and that comes after.
+    #[test]
+    fn a_looks_vibrance_comes_before_its_contrast() {
+        let id = "look:test/vibrance-contrast";
+        register(look_of(id, |_| [0.3, 0.25, 0.2]));
+        let run = |contrast: f64| {
+            let mut s = settings(id, 100.0);
+            s.light.contrast = contrast;
+            let params = LookParams::new(&s, &raw_info(Some(camera("X-T4")))).unwrap();
+            assert_eq!(params.tone.is_some(), contrast != 0.0);
+            let read = std::cell::Cell::new([0.0; 3]);
+            let out = LookRun::new(&params, 1.0, None).unwrap().apply(
+                [0.18; 3],
+                |d| {
+                    read.set(d);
+                    d
+                },
+                || [0.0; 3],
+            );
+            (read.get(), out)
+        };
+        let ((plain, flat), (read, contrasted)) = (run(0.0), run(60.0));
+        assert_eq!(plain, flat);
+        assert_eq!(read, plain, "the look's own colour");
+        assert_ne!(contrasted, flat, "Contrast still applies, after it");
+        unregister(id);
     }
 
     /// A look renders its own colour, only on raws of its camera whose decoder recorded their camera colour; at amount

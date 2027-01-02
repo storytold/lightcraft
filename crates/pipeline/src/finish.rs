@@ -536,6 +536,7 @@ impl GrainModel {
             | Process::V50
             | Process::V52
             | Process::V53
+            | Process::V56
                 if draft =>
             {
                 crate::crystal::CrystalGrain::draft(g, px_per_long).map(GrainModel::Crystal)
@@ -563,7 +564,8 @@ impl GrainModel {
             | Process::V49
             | Process::V50
             | Process::V52
-            | Process::V53 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
+            | Process::V53
+            | Process::V56 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
         }
     }
 }
@@ -1273,7 +1275,8 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
         | Process::V49
         | Process::V50
         | Process::V52
-        | Process::V53 => match crate::default_tone::for_source(s, info).or(info.camera_tone.filter(|_| info.raw)) {
+        | Process::V53
+        | Process::V56 => match crate::default_tone::for_source(s, info).or(info.camera_tone.filter(|_| info.raw)) {
             Some(curve) => ToneMap::camera_rolloff_hdr(&curve, 0.0, 0.0, 0.0, peak),
             None if crate::light_v3::even_blacks(s, info) => ToneMap::rolloff_hdr(l.contrast, 0.0, 0.0, peak),
             None if info.raw => ToneMap::rolloff_hdr(l.contrast, 0.0, l.blacks, peak),
@@ -1513,6 +1516,8 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
     let hdr = peak > 1.0;
     let to_pro = crate::light_v3::prophoto_matrices().0;
     let look = fp.look.as_ref().and_then(|l| crate::looks::LookRun::new(l, fp.gain, fp.rebalance));
+    let look_vibrance = look.as_ref().and(fp.vibrance).and_then(crate::vibrance_stage::LookVibrance::new);
+    let finished = |d: [f32; 3]| look_vibrance.as_ref().map_or(d, |v| v.apply(d));
     // a source decoded for a look: the starting colour is completed before any edit, where it is what renders (no look,
     // one whose camera colour can't be inverted, or the starting side of a look's amount)
     let starting = fp.deferred.as_deref().and_then(|c| crate::looks::Starting::new(c, fp.rebalance));
@@ -1547,10 +1552,10 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
 
             // A measured look replaces the tone map; its starting side uses the current process.
             let mut d = match (&look, &starting) {
-                (Some(run), Some(start)) => run.apply(scene(raw, true).0, || base_render(scene(start.apply(raw), false))),
+                (Some(run), Some(start)) => run.apply(scene(raw, true).0, finished, || base_render(scene(start.apply(raw), false))),
                 (Some(run), None) => {
                     let c = scene(raw, false);
-                    run.apply(c.0, || base_render(c))
+                    run.apply(c.0, finished, || base_render(c))
                 }
                 (None, Some(start)) => base_render(scene(start.apply(raw), false)),
                 (None, None) => base_render(scene(raw, false)),

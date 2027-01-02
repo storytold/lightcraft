@@ -158,3 +158,66 @@ fn vibrance_acts_once_and_before_the_tone_curve() {
         assert!(slider.iter().flatten().zip(by_hand.iter().flatten()).all(|(a, b)| a.abs_diff(*b) <= 1), "{v}");
     }
 }
+
+fn on_look(v: f64) -> LookVibrance {
+    LookVibrance::new(VibranceStage::at(v, 0.0).unwrap()).unwrap()
+}
+
+/// On a look that renders exactly as the default curve does, V56's Vibrance gives what V41's gives without a look.
+#[test]
+fn a_look_takes_the_rule_as_the_default_curve_does() {
+    let curve = crate::default_tone::curve(0.0).unwrap();
+    let rendered = |light: [f32; 3]| crate::default_tone::rgb_tone(light, |v| curve.apply_rolloff(v));
+    for v in [-100.0, -40.0, 30.0, 100.0] {
+        let (stage, look) = (VibranceStage::at(v, 0.0).unwrap(), on_look(v));
+        for light in [[0.18, 0.27, 0.42], [0.36, 0.24, 0.17], [0.02, 0.05, 0.03], [0.7, 0.62, 0.5], [0.01, 0.012, 0.02], [0.3, 0.3, 0.1]] {
+            let (want, got) = (rendered(stage.apply(light)), look.apply(rendered(light)));
+            assert!(want.iter().zip(got).all(|(w, g)| (w - g).abs() < 2e-3), "{light:?} at {v}: {got:?}, not {want:?}");
+        }
+    }
+}
+
+/// On a look, leaving 0 has no jump and no step along the slider does, whatever the look hands over: a clipped channel,
+/// one below 0, black and white. Greys stay as they are.
+#[test]
+fn a_looks_vibrance_leaves_zero_without_a_jump() {
+    let far = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+    for d in [[0.2, 0.3, 0.5], [1.0, 0.4, 0.1], [0.5, 0.02, -0.03], [1.0, 1.0, 0.0], [0.004, 0.001, 0.002], [0.9999, 0.98, 0.97]] {
+        assert!(far(on_look(0.1).apply(d), d) < 3e-3 && far(on_look(-0.1).apply(d), d) < 3e-3, "{d:?}");
+        let steps: Vec<_> = (-100..=100).filter(|v| *v != 0).map(|v| on_look(f64::from(v)).apply(d)).collect();
+        assert!(steps.windows(2).all(|w| far(w[0], w[1]) < 0.03), "{d:?}: {steps:?}");
+        assert!(steps.iter().flatten().all(|v| v.is_finite()));
+    }
+    for grey in [0.0, 0.18, 1.0] {
+        for v in [-100.0, 100.0] {
+            assert!(far(on_look(v).apply([grey; 3]), [grey; 3]) < 1e-4, "{grey} at {v}");
+        }
+    }
+}
+
+/// The curve only approaches display white above its last knot, so what a look renders up there could be any amount of
+/// light. Two colours that differ by less than can be seen there still come out alike.
+#[test]
+fn a_look_near_white_gives_no_sudden_change_of_colour() {
+    for (mid, low) in [(0.98, 0.97), (0.8, 0.6), (0.4, 0.1)] {
+        for v in [-100.0, -50.0, 50.0, 100.0] {
+            let [a, b] = [0.9996, 0.99999].map(|hi| on_look(v).apply([hi, mid, low]));
+            assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < 2e-3), "{mid}, {low} at {v}: {a:?} and {b:?}");
+        }
+    }
+}
+
+/// V56 builds on V53. Blacks is below 0, which V50 changed on a JPEG, so a photo that fell back to V49 would show.
+#[test]
+fn v56_renders_a_jpeg_as_v53_does() {
+    let src = Rgb32f::from_fn(48, 32, |x, y| [0.01 + 0.012 * x as f32, 0.15, 0.02 + 0.015 * y as f32]);
+    let img = |p: Process, v: f64| {
+        let mut s = on(p, v);
+        s.light.blacks = -60.0;
+        render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(48, 32)).image.data
+    };
+    assert!(img(Process::V49, 0.0) != img(Process::V53, 0.0));
+    for v in [0.0, 70.0] {
+        assert!(img(Process::V53, v) == img(Process::V56, v), "{v}");
+    }
+}

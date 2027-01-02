@@ -334,8 +334,10 @@ Dehaze, local adjustments and Calibration (which act on the scene colour, as the
 pixel is taken back to camera RGB and looked up. Contrast, Whites and Blacks then adjust the look's display colour as
 they adjust a rendered photo (`ToneMap::display`, not applied at 0); from process V4, Contrast and Blacks are the
 calibrated operators that follow it instead, as they follow the starting look (`light_v3`). Saturation, Vibrance, the
-Colour Mixer, Colour Grading, the vignette, curves and grain follow as usual. Amount blends from the photo's starting
-look (0 %) to the measured look (100 %). Looks render on the CPU, as LUT profiles do.
+Colour Mixer, Colour Grading, the vignette, curves and grain follow as usual. From process V56 Vibrance comes first
+instead, right on the looked-up colour ([vibrance-stage.md](vibrance-stage.md#with-a-measured-camera-look-process-v56)).
+Amount blends from the photo's starting look (0 %) to the measured look (100 %). Looks render on the CPU, as LUT profiles
+do.
 
 - **Camera colour.** A look needs the starting colour the decode applied undone exactly. An X-T4 raw starts from the
   bundled profile's matrix and hue/saturation table, and the table can map two camera colours to one: on a grid of
