@@ -47,7 +47,40 @@ stronger Light sliders, issue #196) without changing a single photo someone has 
 | **V50** | V49, with global Blacks below 0 on rendered (non-raw) photos (JPEG, TIFF, PNG and the like) moving the black point (#7268). Blacks leaves the display tone map for V4's fitted Blacks operator, applied after it to the largest and smallest ProPhoto channel; the middle one keeps its place between them, so hues hold where a channel reaches black (per channel, dark orange turned red) ([light-v3.md](light-v3.md#rendered-photos-from-v50)). Blacks above 0, Contrast, local Blacks and every raw render as under V49. |
 | **V51** *(none)* | A photo saved with this number renders as V50. |
 | **V52** | V50 plus saturated highlights that keep their colour (#5368). A colour whose brightest channel passes the display peak (SDR white, or the HDR peak) was desaturated towards its luminance, so bright reds and oranges went salmon. Now a saturated one keeps more of its saturation by giving up some luminance: at first it is simply scaled down to the peak, then the loss levels off. In the tone step (the camera look's chroma included) it keeps its OkLab hue (blues keep V48's hue, as a constant OkLab hue turns violet-blue light azure) and gives up at most 30% of its luminance, less as its tone-mapped luminance goes from 0.7 of the peak to the peak, so very bright lights still go to white. The output and soft-proof maps give up at most 30% and have no fade by luminance, so a bright yellow inside the gamut is not whitened. All of this applies fully from a saturation `(max − min) / max` of 0.9 and not at all up to 0.5 (a camera look's chroma path reads the scene colour's saturation), so pale skies roll off to white as before. `.cube` LUTs follow the output map. Negative channels come in towards luminance as before, and the gamut warnings mark the same colours. Apple ProRAW's tone chain keeps V48's maps. CPU (`finish::fit_peak`, `finish::fit_peak_hue`) and GPU (the same names in `finish.wgsl`) match. |
-| **V53** (the latest) | V52 plus a [converted negative](convert-negative.md) that keeps its range for the Edit panel. (1) Tones above the positive's white leave the conversion as linear values above 1, up to 4 stops, instead of white (`lightcraft_film::Converter::with_headroom`): the tone curve goes on at the slope it has at white, one slope for the three channels, steepening toward half a stop per stop where it ends flatter. Nothing below black is kept. (2) Dynamic Range is worked out from the measurement until one is set (`Analysis::automatic_range`), where it was 3 stops; a density range past what film has (`FILM_DENSITY`) keeps 3. (3) The Standard preset's tone profile is Film, `0.18·(v/0.18)^1.15`, where it was Lab Standard; the film stocks and Monochrome keep theirs. (4) In SDR the tone map no longer clips the photo at white: past 0.88 of white the largest channel rolls off toward it and the other two keep their ratio (`finish::ROLLOFF_KNEE`). An HDR render keeps the tones up to its peak and has no roll-off, and a raw keeps the roll-off of its own tone curve. CPU and GPU share the parameters. Photos without a conversion render like V52. |
+| **V53** | V52 plus a [converted negative](convert-negative.md) that keeps its range for the Edit panel. (1) Tones above the positive's white leave the conversion as linear values above 1, up to 4 stops, instead of white (`lightcraft_film::Converter::with_headroom`): the tone curve goes on at the slope it has at white, one slope for the three channels, steepening toward half a stop per stop where it ends flatter. Nothing below black is kept. (2) Dynamic Range is worked out from the measurement until one is set (`Analysis::automatic_range`), where it was 3 stops; a density range past what film has (`FILM_DENSITY`) keeps 3. (3) The Standard preset's tone profile is Film, `0.18·(v/0.18)^1.15`, where it was Lab Standard; the film stocks and Monochrome keep theirs. (4) In SDR the tone map no longer clips the photo at white: past 0.88 of white the largest channel rolls off toward it and the other two keep their ratio (`finish::ROLLOFF_KNEE`). An HDR render keeps the tones up to its peak and has no roll-off, and a raw keeps the roll-off of its own tone curve. CPU and GPU share the parameters. Photos without a conversion render like V52. |
+| **V54** to **V57** *(none)* | Claimed by open pull requests. A photo saved with one renders as V53. |
+| **V58** (the latest) | V53 plus: Dehaze, on the photo and in masks, judges the haze at a pixel by the light around it (#2369). Details below. |
+
+### V58 — Dehaze from the light around a pixel
+
+V30 measures the darkest channel of each small patch against one light colour for the whole frame, and eases the slider in, so the
+first half of its travel removes little haze.
+
+V58 (`crates/pipeline/src/haze_around.rs`) compares three levels in linear light: the pixel's own, the darkest light close by, and
+the average light of the wider area. A dark spot close by means there is little haze there, however light the pixel is.
+
+- **Raising** subtracts the haze, mostly from every channel alike, and stretches what is left. A pixel never loses more than 1.1
+  times its darkest channel, so dark things beside a bright sky keep their detail.
+- **Lowering** adds the same haze, in proportion to the pixel's own light: black stays black and the tones stay in order.
+- **Edges** end the light close by (a morphological opening, then a guided filter), so a bright sky shows no rim beside a dark branch.
+- The light comes from the same whole-frame proxy as V30's map, so a thumbnail, a zoomed window and an export of one photo share it, on
+  the CPU and the GPU.
+- Everything is relative to the photo's own light, so Dehaze looks the same after a change of Exposure on a raw.
+- The stretch goes by the frame's white, or by a pixel's own light where that is brighter, so a small bright area in a dark frame keeps its
+  detail. The frame's white is taken from its lit pixels only.
+
+The model of haze, and the darkest light close by as its measure, are those of He, Sun and Tang (CVPR 2009). How the three levels
+combine and the constants are LightCraft's own, tuned against single-slider measurements of Lightroom 10.1 (not Classic) recorded
+in a behaviour specification. The measurements are not in this repository.
+
+Limits:
+
+- A bright, even area without haze looks like haze, so raising Dehaze darkens skies and plain surfaces more than V30 does: a frame of
+  one flat grey loses 0.19 EV at +50, where V30 leaves it alone.
+- The constants were tuned on one camera's raws.
+
+Photos saved through V53 keep their Dehaze until you choose **Update to Current Process** or reset the photo. With Dehaze at zero
+globally and in every mask, V58 renders like V53.
 
 ### V30 — Dehaze
 
@@ -220,6 +253,7 @@ extra field and retain their existing cached renders. No cache-version bump is n
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-27 | minor | V58: Dehaze judges the haze at a pixel by the light around it (#2369). V1 to V53 keep theirs; 54 to 57 name no process and render as V53. |
 | 2026-12-31 | minor | V18 and V19 render as in 0.23.0, which shipped them, again: the measured colour mixer and Colour Grading, Highlights by the frame's range, linear Shadows and the default base curve start at V22 (#7576). |
 | 2026-12-30 | minor | V52: a saturated colour past the display peak keeps its hue and more of its saturation, giving up at most 30% of its luminance in each of the tone step and the output map, so bright reds and oranges no longer go salmon (#5368). V1 to V50 and Apple ProRAW keep desaturating towards luminance. Process 51 renders as V50. |
 | 2026-12-30 | minor | V50: Blacks below 0 on rendered photos moves the black point (#7268). V1 to V49 keep their Blacks. |

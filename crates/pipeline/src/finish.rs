@@ -536,6 +536,7 @@ impl GrainModel {
             | Process::V50
             | Process::V52
             | Process::V53
+            | Process::V58
                 if draft =>
             {
                 crate::crystal::CrystalGrain::draft(g, px_per_long).map(GrainModel::Crystal)
@@ -563,7 +564,8 @@ impl GrainModel {
             | Process::V49
             | Process::V50
             | Process::V52
-            | Process::V53 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
+            | Process::V53
+            | Process::V58 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
         }
     }
 }
@@ -1273,7 +1275,8 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
         | Process::V49
         | Process::V50
         | Process::V52
-        | Process::V53 => match crate::default_tone::for_source(s, info).or(info.camera_tone.filter(|_| info.raw)) {
+        | Process::V53
+        | Process::V58 => match crate::default_tone::for_source(s, info).or(info.camera_tone.filter(|_| info.raw)) {
             Some(curve) => ToneMap::camera_rolloff_hdr(&curve, 0.0, 0.0, 0.0, peak),
             None if crate::light_v3::even_blacks(s, info) => ToneMap::rolloff_hdr(l.contrast, 0.0, 0.0, peak),
             None if info.raw => ToneMap::rolloff_hdr(l.contrast, 0.0, l.blacks, peak),
@@ -2380,7 +2383,7 @@ fn out_of_gamut(r: [f32; 3], t: f32) -> bool {
 }
 
 #[inline]
-fn mul3(m: &[[f32; 3]; 3], d: [f32; 3]) -> [f32; 3] {
+pub(crate) fn mul3(m: &[[f32; 3]; 3], d: [f32; 3]) -> [f32; 3] {
     [
         m[0][0] * d[0] + m[0][1] * d[1] + m[0][2] * d[2],
         m[1][0] * d[0] + m[1][1] * d[1] + m[1][2] * d[2],
@@ -2599,20 +2602,22 @@ mod tests {
     #[test]
     fn raising_exposure_with_dehaze_never_darkens_a_pixel() {
         let src = lightcraft_raster::Rgb32f::from_fn(256, 4, |x, _| [(0.2 + 0.8 * x as f32 / 255.0).powf(2.2); 3]);
-        let mut s = DevelopSettings { process: Process::V22.version(), ..Default::default() };
-        s.effects.dehaze = 100.0;
         let row = |s: &mut DevelopSettings, ev: f64| {
             s.light.exposure = ev;
             let r = crate::render(&src, &SourceInfo::default(), s, &crate::RenderRequest::fit(256, 4));
             (0..256).map(|x| r.image.get(x, 2)).collect::<Vec<_>>()
         };
-        let mut last = row(&mut s, 0.0);
-        for ev in [0.25, 0.5, 1.0, 2.0] {
-            let next = row(&mut s, ev);
-            for (x, (a, b)) in last.iter().zip(&next).enumerate() {
-                assert!((0..3).all(|c| u16::from(b[c]) + 2 >= u16::from(a[c])), "x {x} at +{ev} EV: {b:?} after {a:?}");
+        for process in [Process::V22, Process::V58] {
+            let mut s = DevelopSettings { process: process.version(), ..Default::default() };
+            s.effects.dehaze = 100.0;
+            let mut last = row(&mut s, 0.0);
+            for ev in [0.25, 0.5, 1.0, 2.0] {
+                let next = row(&mut s, ev);
+                for (x, (a, b)) in last.iter().zip(&next).enumerate() {
+                    assert!((0..3).all(|c| u16::from(b[c]) + 2 >= u16::from(a[c])), "{process:?}, x {x} at +{ev} EV: {b:?} after {a:?}");
+                }
+                last = next;
             }
-            last = next;
         }
     }
 
@@ -2636,7 +2641,7 @@ mod tests {
             }
             sum / n
         };
-        for process in [Process::V19, Process::V22] {
+        for process in [Process::V19, Process::V22, Process::V58] {
             let mut s = DevelopSettings { process: process.version(), ..Default::default() };
             s.light.exposure = 1.0;
             s.effects.dehaze = -100.0;

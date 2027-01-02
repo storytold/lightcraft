@@ -840,7 +840,11 @@ mod tests {
                 s.detail.nr_color = 50.0;
             }),
             ("luminance noise reduction", |s| s.detail.nr_luminance = 50.0),
-            ("dehaze", |s| s.effects.dehaze = 60.0),
+            // (from V58 an even area holds haze, so there Dehaze changes a flat picture: the next test)
+            ("dehaze, process V53", |s| {
+                s.process = Process::V53.version();
+                s.effects.dehaze = 60.0;
+            }),
             ("moiré", |s| s.masks.push(masked(LocalAdjustments { moire: 80.0, ..Default::default() }))),
             ("a healed spot", |s| {
                 let (points, source_offset) = (vec![lightcraft_geom::Point::new(0.5, 0.5)], Some(lightcraft_geom::Point::new(-0.3, 0.0)));
@@ -862,6 +866,29 @@ mod tests {
             assert!(worst(&got, &want) <= 1, "{what}: {} levels apart", worst(&got, &want));
         }
         unregister("look:test/kept");
+    }
+
+    /// From V58 Dehaze changes a flat picture a little, but still hands a colour outside Rec.2020 to the look: the picture
+    /// stays nearer to the one without Dehaze than clipping its colour would leave it, both ways.
+    #[test]
+    fn dehaze_from_v58_keeps_colours_outside_the_working_space_for_a_look() {
+        register(telling_look("look:test/hazy"));
+        let flat = lightcraft_raster::Rgb32f::from_fn(48, 32, |_, _| [0.10, 0.35, 0.08]);
+        let (decoded, facts) = decoded_for_a_look(&flat, None);
+        let info = raw_info(Some(facts));
+        let clipped = decoded.map(|c| c.map(|v| v.max(0.0)));
+        let on = |img: &lightcraft_raster::Rgb32f, amount: f64| {
+            let mut s = bare("look:test/hazy", 100.0);
+            (s.process, s.effects.dehaze) = (lightcraft_develop::Process::V58.version(), amount);
+            rgba(img, &info, &s)
+        };
+        let plain = on(&decoded, 0.0);
+        let lost = worst(&on(&clipped, 0.0), &plain);
+        for amount in [-10.0, 60.0] {
+            let moved = worst(&on(&decoded, amount), &plain);
+            assert!(moved < lost, "Dehaze {amount} moves the picture by {moved} levels, clipping by {lost}");
+        }
+        unregister("look:test/hazy");
     }
 
     /// The starting look of a photo decoded for a look, at amount 0 or with no look, is what the plain decode renders,

@@ -206,7 +206,10 @@ fn dehaze_masks_add_to_the_slider_and_leave_unselected_pixels_alone() {
 fn airlight_of(src: &Rgb32f) -> [f32; 3] {
     let s = settings(Process::V30, 50.0);
     let frame = crate::geometry::Frame::new(src.width, src.height, &s, false);
-    crate::haze::for_frame(src, &SourceInfo::default(), &s, &frame).air
+    match &*crate::haze::for_frame(src, &SourceInfo::default(), &s, &frame) {
+        crate::haze::FrameHaze::Veil(map) => map.air,
+        crate::haze::FrameHaze::Around(_) => panic!("V30 measures a veil"),
+    }
 }
 
 // A clipped area wider than the skipped share must not set the airlight, also when it is uneven or

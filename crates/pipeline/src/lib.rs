@@ -49,6 +49,7 @@ pub mod grading_stage;
 #[rustfmt::skip]
 mod grading_stage_model;
 pub mod haze;
+pub mod haze_around;
 pub mod hs_range;
 pub mod hue_sat;
 pub mod imported;
@@ -436,8 +437,8 @@ pub struct Prepared {
     /// Log luminance blurred at the sharpen radius (the pixel-scale band sharpening boosts).
     pub sharpen_blur: Option<Arc<Plane>>,
     pub dark: Option<Arc<Plane>>,
-    /// The whole-frame haze map for V30 Dehaze ([`Plan::haze`]).
-    pub haze: Option<Arc<haze::HazeMap>>,
+    /// The whole-frame haze measurement for Dehaze from V30 ([`Plan::haze`]).
+    pub haze: Option<Arc<haze::FrameHaze>>,
     /// Blurred chromaticity (`rgb / Y`) for local Moiré / Noise.
     pub chroma_blur: Option<Arc<Rgb32f>>,
     /// Airlight of `dark` (before exposure).
@@ -665,8 +666,8 @@ pub struct Plan<'a> {
     pub eyes: Vec<redeye::EyeK>,
     /// The whole frame's dehaze airlight, for a windowed render (which can't see the whole frame).
     pub fixed_air: Option<f32>,
-    /// V30 Dehaze's proxy of the whole output frame, shared across sizes and windows.
-    pub haze: Option<Arc<haze::HazeMap>>,
+    /// Dehaze's measurement of the whole output frame from V30, shared across sizes and windows.
+    pub haze: Option<Arc<haze::FrameHaze>>,
     /// Process V22 with Highlights: the whole frame's tonal range ([`hs_range`]), from a small render of it so that
     /// every render of the photo (a window, a preview, an export) shares it.
     /// The ProRAW tone chain needs this range only for Highlights in a mask.
@@ -2100,6 +2101,8 @@ mod tests_dehaze_v30;
 mod tests_geometry;
 #[cfg(test)]
 mod tests_grain;
+#[cfg(test)]
+mod tests_haze_around;
 #[cfg(test)]
 mod tests_hdr;
 #[cfg(test)]

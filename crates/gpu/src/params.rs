@@ -5,7 +5,7 @@ use lightcraft_develop::VignetteStyle;
 use lightcraft_pipeline::OutputDepth;
 use lightcraft_pipeline::colorops::{POINT_WORDS, PointK};
 use lightcraft_pipeline::finish::{CURVE_LUT_N, FinishParams, GrainModel, LocalCurve, MASK_TERMS, ROLLOFF_KNEE, srgb_lut};
-use lightcraft_pipeline::haze::{self, HazeMap};
+use lightcraft_pipeline::haze::{self, FrameHaze};
 use lightcraft_pipeline::mixer_stage::{MaskMixer, MixerStage};
 
 use crate::MAX_MASK_POINTS;
@@ -76,9 +76,12 @@ const FIELDS: &[(&str, usize)] = &[
     ("HAS_CLAR", 1),
     ("HAS_TEX", 1),
     ("HAS_DARK", 1),
-    // Nonzero width selects V30 Dehaze: the dark binding holds the interleaved proxy coefficients.
+    // Nonzero width selects Dehaze from V30: the dark binding holds the interleaved proxy coefficients.
     ("HAZE_W", 1),
     ("HAZE_H", 1),
+    // V58: the coefficients are the light around each place, relative to the frame's white.
+    ("HAZE_AROUND", 1),
+    ("HAZE_WHITE", 1),
     ("HAZE_AIR", 3),
     // Encoded exposed and compressed veil RGB, then its pre-exposure linear luminance.
     ("HAZE_VEIL", 4),
@@ -467,17 +470,25 @@ fn local_curve_tables(aux: &mut Vec<f32>, masks: usize, curves: &[Option<LocalCu
     Some(true)
 }
 
-fn haze_fields(p: &mut Block, aux: &mut Vec<f32>, fp: &FinishParams, haze: Option<&HazeMap>) {
-    if let Some(map) = haze {
-        let (w, h) = map.size();
-        p.u("HAZE_W", w as u32);
-        p.u("HAZE_H", h as u32);
-        p.fs("HAZE_AIR", &map.air);
-        let ([r, g, b], luminance) = haze::veil_target(map, fp.gain, fp.expo_knee);
-        p.fs("HAZE_VEIL", &[r, g, b, luminance]);
-        p.u("HAZE_COMP_OFF", aux.len() as u32);
-        aux.extend_from_slice(&map.comp);
-    }
+fn haze_fields(p: &mut Block, aux: &mut Vec<f32>, fp: &FinishParams, haze: Option<&FrameHaze>) {
+    let (w, h) = match haze {
+        None => return,
+        Some(FrameHaze::Veil(map)) => {
+            p.fs("HAZE_AIR", &map.air);
+            let ([r, g, b], luminance) = haze::veil_target(map, fp.gain, fp.expo_knee);
+            p.fs("HAZE_VEIL", &[r, g, b, luminance]);
+            p.u("HAZE_COMP_OFF", aux.len() as u32);
+            aux.extend_from_slice(&map.comp);
+            map.size()
+        }
+        Some(FrameHaze::Around(map)) => {
+            p.b("HAZE_AROUND", true);
+            p.f("HAZE_WHITE", map.white);
+            (map.width, map.height)
+        }
+    };
+    p.u("HAZE_W", w as u32);
+    p.u("HAZE_H", h as u32);
 }
 
 /// The LUT profile's fields of the `finish` parameter block (none without a table), its data at `lut_off` in `aux`.
@@ -521,7 +532,7 @@ pub fn finish_block(
     present: &Present,
     depth: OutputDepth,
     grid_groups: u32,
-    haze: Option<&HazeMap>,
+    haze: Option<&FrameHaze>,
 ) -> (Vec<u32>, Vec<f32>) {
     let MaskTables { terms: masks, ids: mask_ids, curves: local_curves } = *masks;
     let (tone, chroma): (&[f32], &[f32]) = match &fp.proraw {

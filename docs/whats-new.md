@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Dehaze acts along the whole slider (process 58)
+- Raising Dehaze now clears more haze from the first half of the slider, where process 30 removed little (#2369). Lowering it adds more
+  haze, and black stays black. Skies and plain bright surfaces darken more than in process 30.
+- This is rendering process 58: photos you already edited keep their look until you choose Photo ▸ Update to Current Process.
+
 ### Sort people by name
 - The People view's header has a **Sort** menu: the Named People cards **Most photos first**, as before, or **By name**,
   A to Z (#2496). The choice is kept. `people.sort` changes it through the control channel, and the new `faces.people` lists pages of cards in either order from the command line and MCP.

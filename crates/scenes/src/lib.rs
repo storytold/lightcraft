@@ -14,7 +14,7 @@ mod paint;
 use lightcraft_raster::Rgb32f;
 use serde::Serialize;
 
-pub use haze::hazy_valley;
+pub use haze::{clear_valley, hazy_valley};
 pub use paint::render_srgb_linear;
 
 /// Kinds of scene the generator knows.
