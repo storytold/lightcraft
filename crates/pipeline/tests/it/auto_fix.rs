@@ -49,3 +49,32 @@ fn a_second_auto_fix_changes_nothing() {
         assert_eq!(once, twice, "cast {cast:?}");
     }
 }
+
+/// Mean of the rendered result's channels (display-referred, so a darker photo gives a lower number).
+fn mean_level(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> f64 {
+    let out = render(src, info, s, &RenderRequest::fit(96, 64)).image;
+    let sum: f64 = out.data.iter().map(|p| p[0] as f64 + p[1] as f64 + p[2] as f64).sum();
+    sum / (3 * out.data.len().max(1)) as f64
+}
+
+/// A rendered photo (a JPEG) is already toned: Auto must not leave one of middling lightness
+/// clearly darker than it came in, which the rule fitted on raw files did.
+#[test]
+fn auto_does_not_darken_a_rendered_photo_of_middling_lightness() {
+    let src = Rgb32f::from_fn(96, 64, |x, y| [0.03 + 0.55 * (x as f32 / 95.0) * (0.5 + 0.5 * y as f32 / 63.0); 3]);
+    let rendered = SourceInfo::default();
+    let before = DevelopSettings::default();
+    let mut after = before.clone();
+    let tone = auto::auto_tone(&src, &rendered, &before);
+    after.light.exposure = tone.exposure;
+    after.light.contrast = tone.contrast;
+    after.light.highlights = tone.highlights;
+    after.light.shadows = tone.shadows;
+    let (b, a) = (mean_level(&src, &rendered, &before), mean_level(&src, &rendered, &after));
+    assert!(a > b * 0.93, "Auto darkened a rendered photo ({b} -> {a})");
+    // the same pixels as a raw file get the raw rule, which is lower
+    let raw = SourceInfo { raw: true, ..SourceInfo::default() };
+    assert!(tone.exposure > auto::auto_tone(&src, &raw, &before).exposure);
+    // nothing to measure: Exposure stays 0
+    assert_eq!(auto::auto_tone(&Rgb32f::new(0, 0), &rendered, &before).exposure, 0.0);
+}
