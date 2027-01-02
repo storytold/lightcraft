@@ -2,10 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use lightcraft_develop::{DevelopSettings, Mixer};
+use lightcraft_develop::{DevelopSettings, Mask, Mixer};
 use serde::{Deserialize, Serialize};
 
-use super::mask_curves::marks;
+use super::mask_curves::{MaskSection, SavedSection, marks, restore_sections, told_apart};
 use crate::import::{ImportWarning, ImportWarningCode};
 
 pub(super) const PROPERTY: &str = "lcKeep:maskMixers";
@@ -15,9 +15,29 @@ const SECTION: &str = "mixer";
 struct Saved {
     id: u32,
     shapes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    invert: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    components: Option<Vec<String>>,
     mixer: Mixer,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     off: bool,
+}
+
+struct MixerSection;
+
+impl MaskSection for MixerSection {
+    type Value = Mixer;
+    const SECTION: &'static str = SECTION;
+    fn is_empty(value: &Mixer) -> bool {
+        value.is_neutral()
+    }
+    fn get(mask: &Mask) -> &Mixer {
+        &mask.mixer
+    }
+    fn set(mask: &mut Mask, value: Mixer) {
+        mask.mixer = value;
+    }
 }
 
 pub(super) fn with_copy(packet: String, develop: &DevelopSettings) -> String {
@@ -25,7 +45,14 @@ pub(super) fn with_copy(packet: String, develop: &DevelopSettings) -> String {
         .masks
         .iter()
         .filter(|m| !m.mixer.is_neutral())
-        .map(|m| Saved { id: m.id, shapes: marks(m), mixer: m.mixer, off: !m.section_enabled(SECTION) })
+        .map(|m| Saved {
+            id: m.id,
+            shapes: marks(m),
+            invert: told_apart(m, &develop.masks).0,
+            components: told_apart(m, &develop.masks).1,
+            mixer: m.mixer,
+            off: !m.section_enabled(SECTION),
+        })
         .collect();
     if saved.is_empty() {
         return packet;
@@ -46,17 +73,9 @@ pub(super) fn restore(settings: &mut DevelopSettings, properties: &BTreeMap<Stri
     let Ok(saved) = serde_json::from_str::<Vec<Saved>>(json) else {
         return settings.masks.iter().all(|m| m.mixer.is_neutral()).then(left_out);
     };
-    let mut saved: BTreeMap<_, _> = saved.into_iter().map(|s| (s.id, s)).collect();
-    let mut missing = false;
-    for mask in settings.masks.iter_mut().filter(|m| m.mixer.is_neutral()) {
-        let Some(s) = saved.remove(&mask.id) else { continue };
-        let now = marks(mask);
-        if now == s.shapes || now.iter().any(|m| s.shapes.contains(m)) {
-            mask.mixer = s.mixer.clamped();
-            mask.set_section_enabled(SECTION, !s.off);
-        } else {
-            missing = true;
-        }
-    }
-    missing.then(left_out)
+    let sections = saved
+        .into_iter()
+        .map(|s| SavedSection { id: s.id, shapes: s.shapes, invert: s.invert, components: s.components, value: s.mixer.clamped(), off: s.off })
+        .collect();
+    restore_sections::<MixerSection>(&mut settings.masks, sections).then(left_out)
 }

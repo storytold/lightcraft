@@ -123,7 +123,8 @@ version reads the sidecar again, each curve goes back to the mask with the same 
 was made for. A mask deleted in the older version stays deleted, and so does its curve. When a mask has the id but none
 of the shapes (its only gradient was moved there, or it is a new mask), it gets no curve and the import or read reports
 "Mask Curve" as not imported. A mask replaced there by one with the same id and the same shape (Sky for Sky) does get
-the curve. The Color Mixer (catalog format 43) uses the same matching rules with `lcKeep:maskMixers`.
+the curve. When several masks or copies have the same id, the curve goes only to the one with the same inversion and the
+same combination of shapes, and is left out with that report when that doesn't tell. The Color Mixer (catalog format 43) uses the same matching rules with `lcKeep:maskMixers`.
 A restored mixer keeps its section visibility. An older version renders the edits its catalog format supports.
 
 A mask shape a version doesn't know would be worse than a field it doesn't know: that version couldn't read any of the

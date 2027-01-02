@@ -287,6 +287,198 @@ fn mask_mixer_survives_an_older_sidecar_save_and_clears_on_reset() {
     assert!(!lightcraft_meta::parse_xmp(&reset).unwrap().properties.contains_key("lcKeep:maskMixers"));
 }
 
+fn radial_mask(id: u32, invert: bool, op: lightcraft_develop::MaskOp) -> lightcraft_develop::Mask {
+    use lightcraft_develop::{Mask, MaskComponent, MaskShape};
+    use lightcraft_geom::Point;
+    let shape = MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 0.22, ry: 0.16, angle: 0.0, feather: 50.0, invert: false };
+    Mask { id, name: format!("Mask {id}"), invert, components: vec![MaskComponent { name: None, op, invert: false, shape }], ..Default::default() }
+}
+
+fn packet_for_masks(masks: Vec<lightcraft_develop::Mask>) -> String {
+    let mut photo = lightcraft_catalog::Photo::new(
+        PhotoId(1),
+        lightcraft_catalog::Source::File { path: "/x/IMG_1.jpg".into() },
+        "IMG_1.jpg",
+        "JPEG",
+        40,
+        30,
+        "2026-01-01T00:00:00",
+    );
+    photo.develop = std::sync::Arc::new(lightcraft_develop::DevelopSettings { masks, ..Default::default() });
+    crate::sidecar::sidecar_packet(&photo, &lightcraft_catalog::Catalog::new())
+}
+
+fn parse_full_sidecar(xmp: &str) -> (lightcraft_develop::DevelopSettings, Vec<String>) {
+    let sc = crate::sidecar::parse_sidecar(xmp, crate::crs::Target::Rendered).unwrap();
+    let Some(crate::sidecar::DevelopPatch::Full(d)) = sc.develop else { panic!("no lc:settings") };
+    let fields = sc.warnings.into_iter().flat_map(|w| w.fields).collect();
+    (*d, fields)
+}
+
+fn strip_mask_sections(text: &str) -> String {
+    saved_by_a_version_without_mask_curves(text, 3, |v| {
+        for mask in v["masks"].as_array_mut().unwrap() {
+            mask.as_object_mut().unwrap().remove("mixer");
+        }
+    })
+}
+
+fn strip_lckeep_identity(xmp: &str, property: &str) -> String {
+    let open = format!("<{property}>");
+    let close = format!("</{property}>");
+    let start = xmp.find(&open).unwrap() + open.len();
+    let end = xmp[start..].find(&close).unwrap() + start;
+    let mut entries: Vec<serde_json::Value> = serde_json::from_str(&xmp[start..end]).unwrap();
+    for entry in &mut entries {
+        let obj = entry.as_object_mut().unwrap();
+        obj.remove("invert");
+        obj.remove("components");
+    }
+    format!("{}{}{}", &xmp[..start], serde_json::to_string(&entries).unwrap(), &xmp[end..])
+}
+
+fn sample_mixer(orange_sat: f64, blue_hue: f64) -> lightcraft_develop::Mixer {
+    let mut m = lightcraft_develop::Mixer::default();
+    m.orange.sat = orange_sat;
+    m.blue.hue = blue_hue;
+    m
+}
+
+fn sample_curve(mid_y: f64) -> lightcraft_develop::PointCurves {
+    use lightcraft_geom::Point;
+    lightcraft_develop::PointCurves { blue: vec![Point::new(0.0, 0.0), Point::new(0.5, mid_y), Point::new(1.0, 1.0)], ..Default::default() }
+}
+
+/// Issue #7738: a current-version sidecar whose masks share an `id` never copies one mask's mixer or curve onto a
+/// neutral/empty sibling, in either order, and renumbers the duplicate id on read.
+#[test]
+fn duplicate_id_masks_roundtrip_keeps_neutral_sibling_clean_and_makes_ids_unique() {
+    use lightcraft_develop::MaskOp;
+
+    let mixer = sample_mixer(42.0, 0.0);
+    let curve = sample_curve(0.7);
+    let mut populated = radial_mask(1, false, MaskOp::Add);
+    populated.mixer = mixer;
+    populated.curve = curve.clone();
+    populated.set_section_enabled("mixer", false);
+    populated.set_section_enabled("curve", false);
+    let neutral = radial_mask(1, true, MaskOp::Add);
+
+    for (order, pop_idx, neu_idx) in [(vec![populated.clone(), neutral.clone()], 0, 1), (vec![neutral, populated], 1, 0)] {
+        let (edited, warnings) = parse_full_sidecar(&packet_for_masks(order));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(edited.masks.iter().map(|m| m.id).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(edited.masks[pop_idx].mixer, mixer);
+        assert_eq!(edited.masks[pop_idx].curve, curve);
+        assert!(!edited.masks[pop_idx].section_enabled("mixer") && !edited.masks[pop_idx].section_enabled("curve"));
+        assert!(edited.masks[neu_idx].mixer.is_neutral());
+        assert!(edited.masks[neu_idx].curve.is_empty());
+        assert!(edited.masks[neu_idx].section_enabled("mixer") && edited.masks[neu_idx].section_enabled("curve"));
+    }
+}
+
+/// Issue #7738: after an older version strips `mixer` and `curve` from `lc:settings`, recovery restores them onto the
+/// matching mask(s) even when two masks share an `id` (distinguished by `invert` or component `op`), without
+/// overwriting either backup or copying onto a neutral sibling.
+#[test]
+fn older_sidecar_save_restores_duplicate_id_masks_by_invert_and_components() {
+    use lightcraft_develop::MaskOp;
+
+    let (m1, m2) = (sample_mixer(42.0, 0.0), sample_mixer(0.0, -35.0));
+    let (c1, c2) = (sample_curve(0.7), sample_curve(0.3));
+
+    // Only one of two duplicate-id masks has edits (distinguished by `invert`), in both orders.
+    let mut one_edited = radial_mask(1, false, MaskOp::Add);
+    one_edited.mixer = m1;
+    one_edited.curve = c1.clone();
+    one_edited.set_section_enabled("mixer", false);
+    let plain = radial_mask(1, true, MaskOp::Add);
+    for (masks, pop_idx, neu_idx) in [(vec![one_edited.clone(), plain.clone()], 0, 1), (vec![plain, one_edited], 1, 0)] {
+        let old = strip_mask_sections(&packet_for_masks(masks));
+        let (edited, warnings) = parse_full_sidecar(&old);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(edited.masks.iter().map(|m| m.id).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!((edited.masks[pop_idx].mixer, &edited.masks[pop_idx].curve), (m1, &c1));
+        assert!(!edited.masks[pop_idx].section_enabled("mixer") && edited.masks[pop_idx].section_enabled("curve"));
+        assert!(edited.masks[neu_idx].mixer.is_neutral() && edited.masks[neu_idx].curve.is_empty());
+    }
+
+    // Both duplicate-id masks have different mixers and curves: separated by `invert`, and by component `op`.
+    for second_mask in [radial_mask(1, true, MaskOp::Add), radial_mask(1, false, MaskOp::Subtract)] {
+        let mut first = radial_mask(1, false, MaskOp::Add);
+        first.mixer = m1;
+        first.curve = c1.clone();
+        first.set_section_enabled("mixer", false);
+        let mut second = second_mask;
+        second.mixer = m2;
+        second.curve = c2.clone();
+        second.set_section_enabled("curve", false);
+
+        let old = strip_mask_sections(&packet_for_masks(vec![first, second]));
+        let (edited, warnings) = parse_full_sidecar(&old);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(edited.masks.iter().map(|m| m.id).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!((edited.masks[0].mixer, &edited.masks[0].curve), (m1, &c1));
+        assert!(!edited.masks[0].section_enabled("mixer") && edited.masks[0].section_enabled("curve"));
+        assert_eq!((edited.masks[1].mixer, &edited.masks[1].curve), (m2, &c2));
+        assert!(edited.masks[1].section_enabled("mixer") && !edited.masks[1].section_enabled("curve"));
+    }
+}
+
+/// A mask that is the only one with its id gets its mixer and curve back, also when it was inverted in the older version.
+#[test]
+fn a_lone_mask_inverted_in_an_older_version_gets_its_settings_back() {
+    use lightcraft_develop::MaskOp;
+    let (mixer, curve) = (sample_mixer(42.0, 0.0), sample_curve(0.7));
+    let mut mask = radial_mask(1, false, MaskOp::Add);
+    (mask.mixer, mask.curve) = (mixer, curve.clone());
+    let packet = saved_by_a_version_without_mask_curves(&packet_for_masks(vec![mask]), 3, |v| {
+        let mask = v["masks"][0].as_object_mut().unwrap();
+        mask.remove("mixer");
+        mask.insert("invert".into(), json!(true));
+    });
+    let (edited, warnings) = parse_full_sidecar(&packet);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(edited.masks[0].invert, "the older version's own edit is read");
+    assert_eq!((edited.masks[0].mixer, &edited.masks[0].curve), (mixer, &curve));
+}
+
+/// Issue #7738: a legacy `lcKeep` packet (written before `invert`/`components` were recorded) never copies a populated
+/// mask's backup onto a neutral sibling, and warns instead of guessing when two neutral/empty masks match one backup.
+#[test]
+fn legacy_lckeep_packet_preserves_populated_masks_and_warns_when_ambiguous() {
+    use lightcraft_develop::MaskOp;
+
+    let mixer = sample_mixer(42.0, 0.0);
+    let curve = sample_curve(0.7);
+    let mut populated = radial_mask(1, false, MaskOp::Add);
+    populated.mixer = mixer;
+    populated.curve = curve.clone();
+    let neutral = radial_mask(1, true, MaskOp::Add);
+
+    let legacy_packet = |masks: Vec<lightcraft_develop::Mask>| {
+        let packet = packet_for_masks(masks);
+        let packet = strip_lckeep_identity(&packet, "lcKeep:maskCurves");
+        strip_lckeep_identity(&packet, "lcKeep:maskMixers")
+    };
+
+    // Current-version `lc:settings` beside legacy `lcKeep`: populated mask claims its backup in either order.
+    for (masks, pop_idx, neu_idx) in [(vec![populated.clone(), neutral.clone()], 0, 1), (vec![neutral.clone(), populated.clone()], 1, 0)] {
+        let (edited, warnings) = parse_full_sidecar(&legacy_packet(masks));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(edited.masks.iter().map(|m| m.id).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!((edited.masks[pop_idx].mixer, &edited.masks[pop_idx].curve), (mixer, &curve));
+        assert!(edited.masks[neu_idx].mixer.is_neutral() && edited.masks[neu_idx].curve.is_empty());
+    }
+
+    // Stripped `lc:settings` beside 1 legacy backup and 2 matching empty masks: ambiguous -> warns, never guesses.
+    let ambiguous = strip_mask_sections(&legacy_packet(vec![populated, neutral]));
+    let (edited, warnings) = parse_full_sidecar(&ambiguous);
+    assert_eq!(edited.masks.iter().map(|m| m.id).collect::<Vec<_>>(), [1, 2]);
+    assert!(edited.masks.iter().all(|m| m.mixer.is_neutral() && m.curve.is_empty()));
+    assert_eq!(warnings, ["Mask Curve", "Mask Color Mixer"]);
+}
+
 #[test]
 fn auto_write_and_naming_preference() {
     let src = temp_dir("auto");
