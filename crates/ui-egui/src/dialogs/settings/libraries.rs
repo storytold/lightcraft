@@ -137,6 +137,12 @@ fn switch_library(app: &mut LightcraftApp, path: &str) -> Result<Value, String> 
     if app.ui.view == crate::state::ViewMode::Reference {
         app.ui.view = app.ui.grid();
     }
+    // (opened again, a remembered default library is still that; one another computer remembered is a choice once the
+    // user switches to it)
+    let elsewhere = app.ui.settings.default_library_computer != lightcraft_engine::config::computer_name();
+    if app.ui.settings.library_path != path || (elsewhere && previous.as_deref() != Some(path.as_str())) {
+        app.ui.settings.default_library_computer.clear();
+    }
     app.ui.settings.library_path = path.clone();
     if let Some(prev) = previous.filter(|p| p != &path && !app.ui.settings.recent_libraries.contains(p)) {
         remember_library(&mut app.ui.settings.recent_libraries, &prev);

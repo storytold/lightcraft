@@ -845,6 +845,10 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
             match serde_json::from_value::<crate::UiState>(v) {
                 Ok(mut u) => {
                     u.settle_click_zoom(p);
+                    // a library path set here is a choice, not the default location of the computer named before
+                    if u.settings.library_path != app.ui.settings.library_path && p.pointer("/settings/defaultLibraryComputer").is_none() {
+                        u.settings.default_library_computer.clear();
+                    }
                     u.resolve_language();
                     if let Some(refused) = ui_set_refusal(app, &u, p) {
                         return err(refused);

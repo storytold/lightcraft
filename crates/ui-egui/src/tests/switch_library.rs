@@ -55,6 +55,22 @@ fn app_in(dir: &std::path::Path) -> LightcraftApp {
     LightcraftApp::new(session, Services::default())
 }
 
+/// The saved library is another computer's default one and this computer opened its own: switching to the saved one is
+/// a choice, so a newer choice in the settings file doesn't win over it.
+#[test]
+fn switching_to_another_computers_default_library_is_a_choice() {
+    let dir = temp("switch-saved");
+    let mut app = app_in(&dir);
+    app.run("app.newLibrary", json!({"path": dir.to_string_lossy(), "name": "Studio"})).unwrap();
+    let saved = app.ui.settings.library_path.clone();
+    app.run("app.openLibrary", json!({"path": dir.join("first").to_string_lossy()})).unwrap();
+    app.ui.settings.library_path = saved.clone();
+    app.ui.settings.default_library_computer = "not this computer".into();
+    app.run("app.openLibrary", json!({"path": saved})).unwrap();
+    assert_eq!((app.ui.settings.library_path.as_str(), app.ui.settings.default_library_computer.as_str()), (saved.as_str(), ""));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_damaged_catalog_does_not_discard_preview_work_in_the_open_library() {
     let dir = temp("switch-damaged");
@@ -162,6 +178,7 @@ fn new_library_creates_opens_and_is_remembered_and_named() {
     let mut app = app_in(&dir);
     app.library_changed(&egui::Context::default());
     assert_eq!(app.window_title(), "LightCraft — first");
+    app.ui.settings.default_library_computer = "studio".into();
 
     let r = app.run("app.newLibrary", json!({"path": dir.to_string_lossy(), "name": "Client A"})).unwrap();
     assert_eq!(r["name"], "Client A");
@@ -170,6 +187,7 @@ fn new_library_creates_opens_and_is_remembered_and_named() {
     assert!(lightcraft_engine::library::is_library(&a), "the catalog is written");
     assert_eq!(app.window_title(), "LightCraft — Client A");
     assert_eq!(app.ui.settings.library_path, a.to_string_lossy());
+    assert!(app.ui.settings.default_library_computer.is_empty(), "a library the user chose");
 
     // a second New Library at the same place is refused and the current one stays open
     let e = app.run("app.newLibrary", json!({"path": dir.to_string_lossy(), "name": "Client A"})).unwrap_err();
