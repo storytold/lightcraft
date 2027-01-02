@@ -139,6 +139,12 @@ pub fn decode(bytes: &[u8]) -> Result<RawImage> {
     decode_with(bytes, Mode::Full)
 }
 
+/// Like [`decode`], but keeps the samples stored in the file without raising early-clipping DNG or
+/// Hasselblad plateaus to the stated white level ([`RawImage::lift_clipped_samples`]).
+pub fn decode_stored(bytes: &[u8]) -> Result<RawImage> {
+    decode_with(bytes, Mode::Stored)
+}
+
 /// [`decode`] at a smaller size, for a picture whose default crop needs a long edge of only `min_long` px: a DNG
 /// that keeps reduced-resolution copies of its LinearRaw image (Lightroom's HDR and panorama merges keep 256 to 2048
 /// px ones) decodes the smallest that covers it. The image has the full one's levels, colour and metadata; its
@@ -168,6 +174,8 @@ pub fn probe_info(bytes: &[u8]) -> Result<RawInfo> {
 pub(crate) enum Mode {
     /// Headers and samples.
     Full,
+    /// Headers and samples as stored, without [`RawImage::lift_clipped_samples`].
+    Stored,
     /// Headers only: the returned image has no samples, and black/white levels measured from
     /// the samples are placeholders. Only [`RawImage::into_info`] may look at it.
     Header,

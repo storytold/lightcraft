@@ -68,6 +68,11 @@
   LightCraft developed the whole photo first and then threw the result away, so adding a few missing photos to an
   export took as long as making all of it (issue #7724).
 
+### Convert to DNG accepts camera raws that clip below nominal white
+- Convert to DNG and Copy as DNG could refuse valid camera raw files whose sensor saturates below its stated white
+  level, reporting that the written DNG did not hold the same raw data. Verification now checks the stored samples
+  before LightCraft lifts clipped highlights to the white level (#7774).
+
 ### Your own fonts in the browser version
 - A site that hosts LightCraft can add fonts for album names, keywords and other interface text, for example Vazirmatn
   for Persian, without rebuilding it: put them in the fonts folder next to the page and list them in

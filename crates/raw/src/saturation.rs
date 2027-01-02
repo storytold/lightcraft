@@ -339,6 +339,20 @@ mod tests {
         assert_eq!(d.iter().filter(|&&v| v == 4095).count(), orig.iter().filter(|&&v| v == 3567).count());
     }
 
+    /// [`decode_stored`] keeps the samples written to the DNG, and lifting afterwards matches [`decode`].
+    #[test]
+    fn decode_stored_keeps_plateau_samples_until_lifted() {
+        let r = raw_with(Some(3567), 4095.0);
+        let opts = DngWriteOptions { compression: DngCompression::Uncompressed, ..Default::default() };
+        let bytes = write_dng(&r, &opts).unwrap();
+        let mut stored = decode_stored(&bytes).unwrap();
+        let decoded = decode(&bytes).unwrap();
+        assert_eq!(stored.data, r.data);
+        assert_ne!(stored.data, decoded.data);
+        assert!(stored.lift_clipped_samples() > 100);
+        assert_eq!(stored, decoded);
+    }
+
     /// The reported bug end to end: a white wall that clips at 3567 under a stated 4095, with the camera's
     /// white balance (red x2.46, blue x1.59), must come out neutral after highlight reconstruction.
     #[test]
