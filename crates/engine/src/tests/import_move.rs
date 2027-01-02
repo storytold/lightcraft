@@ -947,11 +947,11 @@ fn a_moves_copy_is_held_until_its_original_is_removed() {
 }
 
 /// On a disk that gives no file IDs, a program can put other bytes with the same size and times in the original's place
-/// unseen. The copy a refused Move takes back may then be the last good one, so it stays. A Move itself still removes its
-/// original there, unless the copy looks changed.
+/// unseen. The copy a refused Move takes back may then be the last good one, so it stays. So does the original of a Move
+/// that can't tell its copy from such a file: the Move is finished without removing it (it is listed as kept).
 #[test]
 fn without_file_ids_a_refused_move_keeps_its_copy_and_a_move_still_finishes() {
-    use crate::import_move::{COMPARED, NO_FILE_IDS, finish, place};
+    use crate::import_move::{COMPARED, NO_FILE_IDS, finish, finish_sidecars, place};
     let swap = |original: &Path| {
         if original.extension().is_some_and(|x| x == "jpg") {
             let tmp = original.with_extension("tmp");
@@ -981,24 +981,47 @@ fn without_file_ids_a_refused_move_keeps_its_copy_and_a_move_still_finishes() {
         let _ = std::fs::remove_dir_all(base);
     }
 
-    let write = write_while_held;
-    let changes: [(&str, Option<fn(&Path)>); 2] = [("untouched", None), ("written", Some(write))];
-    for (what, change) in changes {
-        let base = temp_dir(&format!("no-ids-finish-{what}"));
-        let original = base.join("card").join("x.jpg");
-        std::fs::create_dir_all(base.join("card")).unwrap();
-        std::fs::write(&original, b"photo bytes").unwrap();
-        inject(Fault::NoLink);
-        let placed = place(&original, &base.join("dest"), "x.jpg", true).unwrap();
-        inject(Fault::None);
-        COMPARED.set(change.map(|change| Box::new(change) as Box<dyn FnMut(&Path)>));
-        NO_FILE_IDS.set(true);
-        let finished = finish(&placed);
-        NO_FILE_IDS.set(false);
-        COMPARED.set(None);
-        let changed = change.is_some() && !cfg!(windows);
-        assert_eq!((finished.is_ok(), original.exists()), (!changed, changed), "{what}: {finished:?}");
-        let _ = std::fs::remove_dir_all(base);
+    // A Move can't tell the copy from a file of the same size and times put in its place, so its original stays, for a
+    // photo and a sidecar, whether the copy is left alone or swapped while they are compared.
+    let swap = |copy: &Path| {
+        let modified = std::fs::metadata(copy).unwrap().modified().unwrap();
+        let len = std::fs::metadata(copy).unwrap().len();
+        let tmp = copy.with_extension("tmp");
+        std::fs::write(&tmp, vec![b'x'; usize::try_from(len).unwrap()]).unwrap();
+        std::fs::File::options().write(true).open(&tmp).unwrap().set_modified(modified).unwrap();
+        std::fs::rename(&tmp, copy).unwrap();
+    };
+    let changes: [(&str, Option<fn(&Path)>); 2] = [("untouched", None), ("swapped", Some(swap))];
+    for sidecar in [false, true] {
+        for (what, change) in changes {
+            let case = format!("sidecar: {sidecar}, {what}");
+            let base = temp_dir(&format!("no-ids-finish-{sidecar}-{what}"));
+            let card = base.join("card");
+            std::fs::create_dir_all(&card).unwrap();
+            std::fs::write(card.join("x.jpg"), b"photo bytes").unwrap();
+            std::fs::write(card.join("x.xmp"), xmp(2)).unwrap();
+            inject(Fault::NoLink);
+            let placed = place(&card.join("x.jpg"), &base.join("dest"), "x.jpg", true).unwrap();
+            inject(Fault::None);
+            // (the photo goes first, undisturbed: a sidecar stays beside a photo that is still there anyway)
+            if sidecar {
+                finish(&placed).unwrap();
+            }
+            let original = card.join(if sidecar { "x.xmp" } else { "x.jpg" });
+            let before = std::fs::read(&original).unwrap();
+            COMPARED.set(change.map(|change| Box::new(change) as Box<dyn FnMut(&Path)>));
+            NO_FILE_IDS.set(true);
+            let kept: Vec<String> = if sidecar {
+                finish_sidecars(&placed, None).into_iter().map(|(_, why)| why).collect()
+            } else {
+                finish(&placed).err().into_iter().collect()
+            };
+            NO_FILE_IDS.set(false);
+            COMPARED.set(None);
+            assert!(kept.len() == 1 && kept[0].contains("no file ID"), "{case}: {kept:?}");
+            assert!(std::fs::read(&original).is_ok_and(|b| b == before), "{case}: the original stays");
+            let _ = std::fs::remove_dir_all(base);
+        }
     }
 }
 

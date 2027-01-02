@@ -559,14 +559,10 @@ impl HeldFile {
         self.led_to() == Some(true) && self.unchanged(self.file.metadata())
     }
 
-    /// [`HeldFile::still_there`], but where the disk doesn't say which file is at the path, its size and times there have
-    /// to do. Only for a Move's own copy: a Move onto such a share would never remove an original otherwise.
-    fn still_there_or_alike(&self) -> bool {
-        let there = match self.led_to() {
-            Some(there) => there,
-            None => fs::canonicalize(&self.path).is_ok_and(|p| p == self.real) && self.unchanged(fs::metadata(&self.real)),
-        };
-        there && self.unchanged(self.file.metadata())
+    /// Whether the disk can't say which file is at the path (it gives no file ID). A file of the same size and times put
+    /// there can't then be told from this one, so what depends on it (an original a Move removes) stays.
+    fn unidentified(&self) -> bool {
+        self.led_to().is_none()
     }
 
     /// Whether the path leads to the open file. `None`: the file has no ID (some Windows shares), so there is no telling.
@@ -598,8 +594,8 @@ fn open_to_hold(path: &Path) -> io::Result<File> {
     crate::read_file::open_for_read(path)
 }
 
-/// `copy`, held open, when it has the bytes `original` has now. Look at it again ([`HeldFile::still_there_or_alike`])
-/// right before `original` is removed, and keep it until then: on Windows it can be written to as soon as it is dropped.
+/// `copy`, held open, when it has the bytes `original` has now. Look at it again ([`HeldFile::still_there`], after
+/// [`HeldFile::unidentified`]) right before `original` is removed, and keep it until then: on Windows it can be written to as soon as it is dropped.
 fn held_copy(original: &Path, copy: &Path) -> Option<HeldFile> {
     let mut held = HeldFile::open(copy, original)?;
     let (mut file, len) = open_input(original).ok()?;
@@ -772,7 +768,13 @@ pub(crate) fn finish(p: &Placed) -> Result<(), String> {
         return Err("could not remove the original (injected): it stays where it was".into());
     }
     // (looked at again after the comparison: a large file leaves time to remove or replace the copy)
-    if !copy.as_ref().is_some_and(HeldFile::still_there_or_alike) {
+    let Some(copy) = copy.as_ref() else {
+        return Err(format!("{} is missing or changed: the original is kept", p.dst.display()));
+    };
+    if copy.unidentified() {
+        return Err(format!("{} can't be told from a replacement (the disk gives no file ID): the original is kept", p.dst.display()));
+    }
+    if !copy.still_there() {
         return Err(format!("{} is missing or changed: the original is kept", p.dst.display()));
     }
     remove_original(&p.src).map_err(|e| format!("could not remove the original ({e}): it stays where it was"))?;
@@ -811,7 +813,12 @@ pub(crate) fn finish_sidecars(p: &Placed, backup: Option<&Path>) -> Vec<(String,
             kept.push((path, format!("also the sidecar of {other}: kept beside it")));
             continue;
         }
-        if !copy.still_there_or_alike() {
+        if copy.unidentified() {
+            let why = format!("{} can't be told from a replacement (the disk gives no file ID): the sidecar is kept", sc.dst.display());
+            kept.push((path, why));
+            continue;
+        }
+        if !copy.still_there() {
             kept.push((path, changed()));
             continue;
         }
