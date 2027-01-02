@@ -590,8 +590,10 @@ impl<'a> Placer<'a> {
         Placer { o, to, taken, known, recorded: 0, out: Vec::new(), placed: 0, published: Vec::new(), write, disk, stop_on_error }
     }
 
-    pub(super) fn disk(&self) -> Disk<'a> {
-        self.disk
+    /// Whether photo `left` stays unmade when its turn comes: [`LeftAlone::holds`], and under Skip the file in its place
+    /// is none this batch wrote, since the one found there went, for another photo of the same name.
+    pub(super) fn leaves(&self, left: &LeftAlone) -> bool {
+        left.holds(self.disk) && (left.why != Left::Exists || !left.requested.iter().any(|f| self.taken.has(self.disk, f)))
     }
 
     /// Under [`Conflict::Update`] and [`Conflict::Skip`], look what is in each photo's place before any is made: one whose
