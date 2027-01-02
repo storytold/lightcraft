@@ -245,7 +245,7 @@ pub fn inspect(app: &LightcraftApp, ctx: &egui::Context) -> Value {
         "libraryProblem": app.library_problem.as_ref().map(crate::panels::library_problem::LibraryProblem::to_json),
         "scan": app.scan.as_ref().map(crate::import::ScanTask::status),
         "camera": app.camera.as_ref().map(crate::camera_import::CameraTask::inspect),
-        "export": {"running": app.export.as_ref().map(crate::export_task::ExportTask::status), "queued": crate::export_task::waiting(app), "last": app.last_export_result},
+        "export": {"running": app.export.as_ref().map(crate::export_task::ExportTask::status), "queued": crate::export_task::waiting(app), "held": crate::export_task::held(app), "last": app.last_export_result},
         "import": app.import.as_ref().map(crate::import::ImportTask::status),
         "immich": immich_status(app),
         "immichImport": immich_import_status(app),

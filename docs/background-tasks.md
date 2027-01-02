@@ -83,6 +83,28 @@ an ordinary row (`kind: "export"`, label "Waiting to export", `waiting: false`) 
 ✕; `export.queued` in `ui.inspect` counts them. At most `MAX_WAITING` exports wait; one more is refused. Print to PDF
 and contact sheets are refused while an export runs or waits.
 
+Waiting exports are kept in the library (`export-queue.json`, `crates/engine/src/export/queue.rs`, issue #7310): for
+each batch the options, the destination, and every photo's develop settings and file name as they were when it was
+queued. A record goes when its export starts, when its ✕ is pressed or when it could not start. Quitting, also with
+Quit Anyway, and a crash leave it there. The export that runs is not kept: quitting stops it for good. When the library
+opens again its batches are **held**: a toast counts them and nothing starts by itself. A batch that is **waiting** has
+an export of this session behind it, which starts in its turn.
+
+- File → Start Waiting Exports (`app.exportWaiting {id?, anyway?}`) starts the held batches, oldest first. Behind
+  another export a batch waits again, under the id it had. A missing photo, original or destination folder is reported
+  and the batch stays held; `anyway: true` starts it all the same, and the photos that can't be exported fail one by one.
+- File → Discard Waiting Exports (`export.queue.clear {id?}`) removes waiting and held batches.
+- `export.queue` lists both with what stands in their way, and `export.held` in `ui.inspect` counts the held ones.
+
+A batch is exported with the develop settings it was queued with, whatever was edited since; title, keywords and other
+metadata are the catalog's when it starts. Once started it is an export like any other: it takes the export lock, and
+the library's record of exports (`exports.jsonl`, see `docs/mcp.md`) notes its files as made from the look that was
+queued, so a later `conflict: "update"` replaces them if the photo looks different by then.
+
+At most 100 batches are kept, of at most 10,000 photos each, in a file of at
+most 32 MiB. Past a cap, and without a library on disk, an export still waits but is not kept: the reply of `app.export`
+says so (`kept: false`, `notKept`), and with a library on disk a toast does too.
+
 ## Examples in the code
 
 | Job | Where | Shows how to |

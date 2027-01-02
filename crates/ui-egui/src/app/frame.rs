@@ -562,6 +562,7 @@ impl LightcraftApp {
             settings.recent_opened.retain(|p, _| settings.recent_libraries.contains(p));
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(self.window_title()));
+        export_task::library_opened(self, ctx);
     }
 
     /// "LightCraft — <library name>" (just the channel's name for a library that isn't saved).

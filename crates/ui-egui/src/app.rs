@@ -954,6 +954,7 @@ impl LightcraftApp {
                 }),
                 "library.compact" => Some(format!("✓ {}", i18n::tr("Optimize Library"))),
                 "library.clearPreviews" => Some(format!("✓ {}", i18n::tr("Discard Preview Cache"))),
+                "export.queue.clear" => r.as_ref().ok().and_then(discarded_exports_text),
                 "develop.autoSync" => Some(format!("{}: {}", i18n::tr("Auto Sync"), i18n::tr(if self.session.auto_sync { "On" } else { "Off" }))),
                 _ => None,
             };
@@ -1843,6 +1844,20 @@ pub(crate) fn detect_summary(v: &Value) -> String {
         (f, 1) => format!("Found {}", plural(f, "face")),
         (f, _) => format!("Found {} in {}", plural(f, "face"), plural(with, "photo")),
     }
+}
+
+/// What Discard Waiting Exports says (`r`: the reply of `export.queue.clear`).
+fn discarded_exports_text(r: &Value) -> Option<String> {
+    let mut text = match r["cleared"].as_u64()? {
+        0 => return None,
+        1 => i18n::tr("1 waiting export discarded").to_string(),
+        n => i18n::tr_format!("{n} waiting exports discarded", n = n),
+    };
+    if let Some(why) = r["notSaved"].as_str() {
+        text += " · ";
+        text += &i18n::tr_format!("not saved yet: {why}", why = why);
+    }
+    Some(text)
 }
 
 /// What the window says about raws that stay on their embedded preview: their names and why, each with its own reason

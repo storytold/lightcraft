@@ -243,6 +243,12 @@ fn queue(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(reply)
 }
 
+/// An export is kept: one that waits, or one held from an earlier session.
+fn has_kept_export(s: &Session) -> std::result::Result<(), String> {
+    let queue = s.export_queue();
+    if queue.batches().next().is_some() { Ok(()) } else { Err(queue.not_read().unwrap_or("no exports are waiting").to_string()) }
+}
+
 /// `export.queue.clear {id?}`.
 fn clear_queue(s: &mut Session, p: &Value) -> Result<Value> {
     const ID: &str = "export.queue.clear";
@@ -257,9 +263,6 @@ fn clear_queue(s: &mut Session, p: &Value) -> Result<Value> {
     let cleared = s.clear_exports(id);
     if let Some(id) = id.filter(|_| cleared == 0) {
         return Err(bad(ID, format!("no waiting export {id} (see export.queue)")));
-    }
-    if let Some(why) = s.export_queue().not_read().filter(|_| cleared == 0) {
-        return Err(bad(ID, why));
     }
     let mut reply = json!({"cleared": cleared});
     if let Some(why) = s.export_queue_unsaved() {
@@ -336,10 +339,10 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(
             query "export.queue.clear",
             "Discard Waiting Exports",
-            [],
+            ["File"],
             None,
             "{id?: batch (default all)} → {cleared, notSaved?}: removes waiting and held exports; one that waits behind an export of this session no longer starts. `notSaved` is the error when the library's export-queue.json couldn't be written (tried again with the next change)",
-            always,
+            has_kept_export,
             clear_queue
         ),
     ];
