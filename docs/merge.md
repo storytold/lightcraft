@@ -228,11 +228,11 @@ RGB space.
   size too: memory is measured again when it starts, and when that holds the panorama too far below the size shown,
   the merge is refused, naming the size that would fit now and asking to open the merge again. Too far is more than
   10% for a size the forecast said memory makes smaller (it may so come out under 40 MP), or memory for less than the
-  1 MP floor. For any other, which nobody was asked to accept smaller, it is more than 2% under its full size, or
-  memory for less than the 40 MP floor. Either floor is the panorama's own size when that is less: its canvas scaled
-  back by its photos' pixels, which for photos of several sizes can be less than `nativeMegapixels`; when the dialog
-  showed it at full size, up to 2% under that still counts. A panorama
-  smaller because its photos overlap more than the preview's did is not refused. A command does the same when it is
+  1 MP floor. For any other, which nobody was asked to accept smaller, it is more than 2% under its full size (the
+  merge's own, which is larger than the preview's when its photos overlap less), or memory for less than the 40 MP
+  floor. Either floor is the panorama's own size when that is less: its canvas scaled back by its photos' pixels,
+  which for photos of several sizes can be less than `nativeMegapixels`; when the dialog showed it at full size, up
+  to 2% under that still counts. A panorama smaller because its photos overlap more than the preview's did is not refused. A command does the same when it is
   passed the preview's `forecast`; without one it is held only to its floor.
 - Before any photo is decoded (only the header of a photo the catalog has no size for is read first) a merge is
   refused only when its decode and merges don't fit; the stitch, which knows the canvas, checks the panorama's floor.

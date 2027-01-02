@@ -909,8 +909,10 @@ pub(crate) const AGREED_SLACK: f64 = 0.1;
 /// [`check_decoded`]'s floor. Its canvas (`laid`) comes from photos decoded at most `edge`, and `fit`
 /// megapixels of it fit in `memory`. Only memory counts: photos overlapping more than in the preview
 /// make a smaller canvas whatever the memory, so the size agreed to is held to the one this canvas has
-/// with the photos decoded as the forecast had them. How far under that it may come out is
-/// [`Agreed::least_canvas`], and what memory must hold [`Agreed::least`]. The refusal names the size that fits now.
+/// with the photos decoded as the forecast had them. A preview that showed its full size agreed to no loss, so there
+/// this canvas's own full size counts, also where photos overlapping less make it larger than the preview's. How far
+/// under that it may come out is [`Agreed::least_canvas`], and what memory must hold [`Agreed::least`]. The refusal
+/// names the size that fits now.
 pub(crate) fn check_agreed(
     kind: &MergeKind,
     agreed: Agreed,
@@ -920,9 +922,12 @@ pub(crate) fn check_agreed(
     laid: &Laid,
     memory: Memory,
 ) -> std::result::Result<(), String> {
-    // shown at full size, its photos' own resolution counts, though the forecast had them decoded a little smaller
-    let shown_edge = agreed.photo_edge.filter(|_| agreed.full().is_none());
-    let expected = plan::asked(kind).min(agreed.size()).min((laid.size)(shown_edge));
+    let full = agreed.full();
+    let expected = plan::asked(kind).min(match full {
+        // its photos' own resolution counts, though the forecast had them decoded a little smaller
+        Some(_) => (laid.size)(None),
+        None => agreed.size().min((laid.size)(agreed.photo_edge)),
+    });
     // photos decoded as the forecast had them make the canvas they make: that isn't memory that has dropped
     let least = agreed.least_canvas(expected).min((laid.size)(agreed.photo_edge));
     // its own size as the forecast and a merge without one estimate it ([`check_decoded`])
@@ -933,14 +938,21 @@ pub(crate) fn check_agreed(
     let stitch = photos.stitched(agreed.photo_edge).iter().sum();
     let need = plan::need(kind, photos.headers, agreed.photo_edge).0.max(stitch_bytes(stitch, expected));
     let (now, remedy) = match forecast(kind, photos, laid, memory) {
-        Ok(Some(f)) => (format!("it would be about {} MP now", round_megapixels(f.megapixels)), "accept that size"),
-        _ => ("it can't be made at any size now".to_owned(), "merge fewer or smaller photos"),
+        Ok(Some(f)) => {
+            // a preview that would show its full size again asks for no smaller one: there is nothing to accept there
+            let asks = full.is_none_or(|full| f.megapixels < agreed.least(kind, full, full));
+            let remedy = if asks { "accept that size".to_owned() } else { pano_remedy(expected, f.megapixels) };
+            (format!("it would be about {} MP now", round_megapixels(f.megapixels)), remedy)
+        }
+        _ => ("it can't be made at any size now".to_owned(), "merge fewer or smaller photos".to_owned()),
     };
-    Err(format!(
-        "not enough memory for this panorama at about {} MP, the size its preview showed: {now}, as {}, and open the merge again",
-        round_megapixels(agreed.megapixels),
-        memory.refusal(need, remedy)
-    ))
+    let (size, shown) = (round_megapixels(expected), round_megapixels(agreed.megapixels));
+    let at = if full.is_some_and(|full| size > round_megapixels(full)) {
+        format!("{size} MP, its full size, more than the {shown} MP its preview showed")
+    } else {
+        format!("{shown} MP, the size its preview showed")
+    };
+    Err(format!("not enough memory for this panorama at about {at}: {now}, as {}, and open the merge again", memory.refusal(need, &remedy)))
 }
 
 /// The smallest a panorama is made to fit its memory (megapixels): [`MIN_PANORAMA_MEGAPIXELS`],

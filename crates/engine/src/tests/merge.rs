@@ -1832,8 +1832,9 @@ fn a_panorama_smaller_only_by_its_overlap_is_not_refused() {
 }
 
 /// Photos that overlap less at full size than in a preview shown at full size make a panorama larger than the
-/// one shown. It keeps its own floor: one memory holds under 40 MP was never agreed to. The 2% that still count as
-/// full size are no reason to refuse it: its preview, opened again, would show the same size.
+/// one shown. It is held to its own full size, as nobody agreed to less: one memory holds under 40 MP, or more than 2%
+/// under it, is refused. The 2% that still count as full size are no reason to. Its preview, opened again, would show
+/// full size again, so the refusal offers no smaller size to accept there.
 #[test]
 fn a_panorama_larger_than_its_full_size_preview_keeps_the_40_mp_floor() {
     let photos = photos_24mp(3);
@@ -1844,6 +1845,19 @@ fn a_panorama_larger_than_its_full_size_preview_keeps_the_40_mp_floor() {
     assert_eq!(agreed_stitch(&photos, f, 39.8, room), Ok(()), "39.5 of its 39.8 MP");
     assert!(agreed_stitch(&photos, f, 42.0, room).is_err(), "39.5 of its 42 MP");
     assert_eq!(agreed_stitch(&photos, f, 42.0, 1e12), Ok(()), "with memory for it");
+
+    let holds = |mp: f64| mp * 68e6; // the memory of a stitch of `mp`
+    let f = forecast_of(&panorama(), &photos, 1, 45.0, holds(45.0)).unwrap().unwrap();
+    assert_eq!((f.megapixels, f.limit), (45.0, None), "{f:?}");
+    assert_eq!(agreed_stitch(&photos, f, 45.0, holds(45.0)), Ok(()), "the canvas its preview had");
+    let e = agreed_stitch(&photos, f, 48.0, holds(45.0)).unwrap_err();
+    assert!(e.contains("at about 48 MP, its full size, more than the 45 MP its preview showed: it would be about 45 MP now"), "{e}");
+    assert!(e.contains("maxMegapixels to 45 or less") && !e.contains("accept that size"), "{e}");
+    assert_eq!(agreed_stitch(&photos, f, 48.0, holds(48.0)), Ok(()), "with memory for all 48 MP");
+    // a size asked for is all there is to hold it to, whatever its canvas
+    let kind = crate::merge::MergeKind::Panorama { pano: lightcraft_merge::PanoOptions { max_megapixels: 45.0, ..Default::default() } };
+    let f = forecast_of(&kind, &photos, 1, 46.0, holds(45.0)).unwrap().unwrap();
+    assert_eq!(agreed_stitch_of(&kind, &photos, 1, f, 48.0, holds(45.0)), Ok(()), "45 MP asked for: {f:?}");
 }
 
 /// Five ~1.9 MP panorama photos as PNG files, imported: their ids.
