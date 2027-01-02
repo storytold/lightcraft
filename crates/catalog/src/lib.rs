@@ -1427,11 +1427,18 @@ impl Catalog {
             Op::SetHashes { id, content_hash, sha256 } => {
                 check_sha256(sha256.as_deref())?;
                 let p = self.photo_mut(id)?;
-                Op::SetHashes {
+                // (what its file is known by is nothing the user changed: a Local record nothing was changed on
+                // stays one)
+                let at_baseline = p.local_baseline.is_some_and(|b| b == p.fingerprint());
+                let old = Op::SetHashes {
                     id,
                     content_hash: std::mem::replace(&mut p.content_hash, content_hash),
                     sha256: std::mem::replace(&mut p.sha256, sha256),
+                };
+                if at_baseline {
+                    p.set_local_baseline();
                 }
+                old
             }
             Op::SetEmbeddedLens { id, lens } => {
                 let p = self.photo_mut(id)?;

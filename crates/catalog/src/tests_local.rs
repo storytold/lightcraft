@@ -349,3 +349,17 @@ fn local_records_of_files_leave_out_library_photos_and_recently_deleted_ones() {
     assert_eq!(c.local_records_of(&paths("trip", &[1, 2])), LocalRecords::default());
     assert_eq!(c.local_records_of(&HashSet::new()), LocalRecords::default());
 }
+
+/// Issue #5232: a Local record whose file gets its SHA-256 put on record is still one nothing was changed on, and
+/// one the user changed is still kept.
+#[test]
+fn putting_a_files_sha256_on_record_changes_nothing_the_user_did() {
+    let mut c = Catalog::new();
+    let (untouched, rated) = (local(&mut c, "old", 0), local(&mut c, "old", 1));
+    c.apply(Op::SetRating { id: rated, rating: 3 }).unwrap();
+    for id in [untouched, rated] {
+        c.apply(Op::SetHashes { id, content_hash: Some("aa".into()), sha256: Some("a".repeat(64)) }).unwrap();
+    }
+    assert!(c.photo(untouched).unwrap().untouched_local());
+    assert!(!c.photo(rated).unwrap().untouched_local());
+}
