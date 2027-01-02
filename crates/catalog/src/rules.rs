@@ -874,6 +874,7 @@ pub fn ops_for(kind: Kind) -> &'static [(&'static str, &'static str)] {
             ("contains", "contains"),
             ("notContains", "doesn't contain"),
             ("is", "is"),
+            ("isUnder", "is or is under"),
             ("startsWith", "starts with"),
             ("isEmpty", "are empty"),
             ("isNotEmpty", "aren't empty"),
@@ -1000,13 +1001,15 @@ fn text_op_lowered(op: &str, have: &str, want: &str) -> bool {
 }
 
 /// A [`Kind::Keywords`] op over a list of names: any name matches (none for `notContains`); `is`
-/// also matches one level of a hierarchical keyword (`italy` in `travel|italy|rome`).
+/// also matches one level of a hierarchical keyword (`italy` in `travel|italy|rome`), `isUnder` only the keyword with
+/// that whole path and those below it, as the library filter's keyword does.
 fn names_op<S: AsRef<str>>(op: &str, names: &[S], want: &str) -> bool {
     let names = names.iter().map(AsRef::as_ref);
     match op {
         "isEmpty" => names.clone().all(|n| n.trim().is_empty()),
         "isNotEmpty" => names.clone().any(|n| !n.trim().is_empty()),
         "notContains" => !names.clone().any(|n| text_op("contains", n, want)),
+        "isUnder" => names.clone().any(|n| crate::keywords::is_under(n, want)),
         _ => names.clone().any(|n| text_op(op, n, want) || (op == "is" && n.to_lowercase().split('|').any(|part| part.trim() == want))),
     }
 }

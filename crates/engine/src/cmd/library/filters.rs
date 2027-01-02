@@ -54,8 +54,8 @@ pub(crate) fn covers_other_disks(s: &Session, path: &str, ids: &[PhotoId]) -> bo
 }
 
 /// The current view (source + filter) as smart-album rules. Viewing a smart album starts from
-/// its rules with the filter bar's settings on top.
-pub(super) fn view_rules(s: &Session) -> lightcraft_catalog::Filter {
+/// its rules with the filter bar's settings on top; refused when one search can't ask for both searches.
+pub(super) fn view_rules(s: &Session, c: &str) -> Result<lightcraft_catalog::Filter> {
     use lightcraft_catalog::Filter;
     let smart = match s.source {
         LibrarySource::Album(a) => s.catalog.album(a).and_then(|a| a.smart.as_deref().cloned()),
@@ -91,14 +91,15 @@ pub(super) fn view_rules(s: &Session) -> lightcraft_catalog::Filter {
             // nothing there, and mustn't cost the filter bar's settings
             let album_missing = base.missing.clone();
             let album_kind = base.kind;
-            // The view shows what matches the album's own search and keyword as well as the bar's:
-            // all of them go on in the search text.
-            let mut search = vec![base.text.clone()];
-            // (a search has no way to write a name with a quote in it)
-            if let Some(own) = base.keyword.as_ref().filter(|own| s.filter.keyword.as_ref().is_some_and(|bar| bar != *own) && !own.contains('"')) {
-                search.push(format!("keyword:\"{own}\""));
-            }
-            search.push(s.filter.text.clone());
+            let album_keyword = base.keyword.clone();
+            // The view shows what matches the album's own search as well as the bar's.
+            let Some(search) = lightcraft_catalog::query::join_searches(&[base.text.clone(), s.filter.text.clone()]) else {
+                let (own, bar) = (&base.text, &s.filter.text);
+                return Err(bad(
+                    c,
+                    format!("the album's search ({own}) and the filter bar's ({bar}) each have an unclosed quote, so one search can't hold both"),
+                ));
+            };
             // Both filters are stored state. Either can contain a missing field
             // that a new command in this version wouldn't accept.
             let value = crate::cmd::filters::merged_filter_value(&base, &Value::Object(patch));
@@ -106,7 +107,7 @@ pub(super) fn view_rules(s: &Session) -> lightcraft_catalog::Filter {
             if let Some(rules) = saved.rule_set.as_mut() {
                 rules.upgrade();
             }
-            saved.text = lightcraft_catalog::query::join_searches(&search);
+            saved.text = search;
             saved.only_none |= no_match;
             // These fields each hold one value. If the bar chose another, the album's own
             // condition must still match alongside the whole rule group, as it does in the view.
@@ -122,6 +123,12 @@ pub(super) fn view_rules(s: &Session) -> lightcraft_catalog::Filter {
                 && saved.kind.is_some_and(|other| other != kind)
             {
                 required.push(Rule::Field { field: "kind".into(), op: "is".into(), value: serde_json::json!(kind) });
+            }
+            // (not as a `keyword:` search, which also finds synonyms)
+            if let Some(own) = album_keyword
+                && saved.keyword.as_ref().is_some_and(|other| *other != own)
+            {
+                required.push(Rule::Field { field: "keywords".into(), op: "isUnder".into(), value: Value::String(own) });
             }
             if !required.is_empty() {
                 if let Some(existing) = saved.rule_set.take() {
@@ -150,12 +157,12 @@ pub(super) fn view_rules(s: &Session) -> lightcraft_catalog::Filter {
     if rules.album.is_some_and(|a| s.catalog.album(a).is_none()) {
         rules.album = None;
     }
-    rules
+    Ok(rules)
 }
 
 impl Session {
-    /// The current view (source + filter) as smart-album rules (see `album.createSmart`).
-    pub fn view_rules(&self) -> lightcraft_catalog::Filter {
-        view_rules(self)
+    /// The current view (source + filter) as smart-album rules, or why it can't be saved as them (see `album.createSmart`).
+    pub fn view_rules(&self) -> Result<lightcraft_catalog::Filter> {
+        view_rules(self, "album.createSmart")
     }
 }
