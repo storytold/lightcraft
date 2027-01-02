@@ -1325,6 +1325,11 @@ The bottom bar shows which photo of the grid and filmstrip is active, such as 61
   look (the camera's values with the default preset over them). Off by default; photos already in the library don't
   change. Agents: `library.preferences {"import": {"cameraDetail": true}}` (issue #6397).
 
+### Camera and printer profiles are read only from regular files
+- A camera profile or a printer profile that is a folder, a pipe or a device is refused. On Unix systems without
+  nonblocking open support in LightCraft, opening a pipe can still wait for a writer before the check runs.
+  Regular files are read as before, with the same size limit.
+
 ### Language: Sync with System
 - Settings ▸ General ▸ Language has a new first choice, Sync with System. Choosing it switches to the system's
   preferred language right away (the browser's in the web build) and keeps following it each time LightCraft starts.
