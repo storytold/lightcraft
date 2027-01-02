@@ -11,6 +11,8 @@ pub enum ExportFormat {
     Psd,
     Webp,
     Avif,
+    /// HEIC, 8/10-bit: in builds that open HEIC ([`lightcraft_codecs::HEIC_AVAILABLE`]).
+    Heic,
     /// JPEG XL: lossy (VarDCT) or lossless, 8/16-bit, HDR as Rec. 2020 PQ.
     Jxl,
     /// The original file, unchanged, with an XMP sidecar holding the edits.
@@ -30,6 +32,7 @@ impl ExportFormat {
             "psd" => Self::Psd,
             "webp" => Self::Webp,
             "avif" => Self::Avif,
+            "heic" | "heif" => Self::Heic,
             "jxl" | "jpegxl" | "jpeg-xl" | "jpeg_xl" => Self::Jxl,
             "original" => Self::Original,
             "dng" => Self::Dng,
@@ -45,6 +48,7 @@ impl ExportFormat {
             Self::Psd => "psd",
             Self::Webp => "webp",
             Self::Avif => "avif",
+            Self::Heic => "heic",
             Self::Jxl => "jxl",
             // the original keeps its own extension (see `ExportOptions::file_name_for`)
             Self::Original => "",
@@ -55,6 +59,11 @@ impl ExportFormat {
     /// Whether the format embeds an XMP packet. AVIF carries Exif only, so anything kept in `lc:` properties is not in the file.
     pub fn carries_xmp(self) -> bool {
         self != Self::Avif
+    }
+
+    /// Whether this build can write the format.
+    pub fn available(self) -> bool {
+        self != Self::Heic || lightcraft_codecs::HEIC_AVAILABLE
     }
 
     /// Formats that render pixels (everything but `Original` and `Dng`).

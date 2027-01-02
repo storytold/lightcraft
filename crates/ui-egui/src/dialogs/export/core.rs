@@ -212,7 +212,7 @@ pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: 
     export_color_rows(ui, t, opts);
     export_quality_rows(ui, t, opts, limit_kb);
     if opts.format.is_rendered() {
-        export_size(ui, full_size, resize, &mut opts.ppi);
+        export_size(ui, full_size, resize, &mut opts.ppi, opts.format != lightcraft_engine::export::ExportFormat::Heic);
         if opts.format == lightcraft_engine::export::ExportFormat::Jpeg && *limit_kb > 0 && size_limit_tight(app, held, *full_size, resize, *limit_kb)
         {
             export_limit_warning(ui, t);
@@ -283,23 +283,21 @@ fn export_format_rows(app: &LightcraftApp, ui: &mut egui::Ui, t: &Tokens, opts: 
     let before = opts.format;
     // "Rendered DNG" is a DNG option (below), not a format of its own in this list
     let mut shown = if opts.format == F::RenderedDng { F::Dng } else { opts.format };
-    choice_menu(
-        ui,
-        "Format",
-        "exportFormat",
-        &[
-            (F::Jpeg, "JPEG", "jpeg"),
-            (F::Png, "PNG", "png"),
-            (F::Tiff, "TIFF", "tiff"),
-            (F::Psd, "PSD", "psd"),
-            (F::Webp, "WebP", "webp"),
-            (F::Avif, "AVIF", "avif"),
-            (F::Jxl, "JPEG XL", "jxl"),
-            (F::Dng, "DNG", "dng"),
-            (F::Original, "Original files", "original"),
-        ],
-        &mut shown,
-    );
+    let mut formats = vec![
+        (F::Jpeg, "JPEG", "jpeg"),
+        (F::Png, "PNG", "png"),
+        (F::Tiff, "TIFF", "tiff"),
+        (F::Psd, "PSD", "psd"),
+        (F::Webp, "WebP", "webp"),
+        (F::Avif, "AVIF", "avif"),
+        (F::Heic, "HEIC", "heic"),
+        (F::Jxl, "JPEG XL", "jxl"),
+        (F::Dng, "DNG", "dng"),
+        (F::Original, "Original files", "original"),
+    ];
+    // (a preset from another build can name one this build can't write: it stays listed, and the export says why it fails)
+    formats.retain(|(f, _, _)| f.available() || *f == shown);
+    choice_menu(ui, "Format", "exportFormat", &formats, &mut shown);
     if shown != opts.format && !(shown == F::Dng && opts.format == F::RenderedDng) {
         opts.format = shown;
     }
@@ -336,6 +334,11 @@ fn export_format_rows(app: &LightcraftApp, ui: &mut egui::Ui, t: &Tokens, opts: 
         // each format starts at its own default depth (TIFF 16-bit, others 8-bit)
         opts.bit_depth = None;
     }
+    if opts.format == F::Heic {
+        let note =
+            "HEIC stores color at half resolution and has no transparency: transparent areas are written white. The resolution (ppi) is not written.";
+        ui.label(egui::RichText::new(crate::i18n::tr(note)).color(t.text_dim));
+    }
     let rendered = opts.format.is_rendered();
     let depths = lightcraft_engine::export::ExportOptions::bit_depths(opts.format);
     if rendered && depths.len() > 1 {
@@ -349,9 +352,9 @@ fn export_format_rows(app: &LightcraftApp, ui: &mut egui::Ui, t: &Tokens, opts: 
 fn export_color_rows(ui: &mut egui::Ui, t: &Tokens, opts: &mut ExportOptions) {
     use lightcraft_engine::export::ExportFormat as F;
     let rendered = opts.format.is_rendered();
-    if matches!(opts.format, F::Jpeg | F::Tiff | F::Avif | F::Png | F::Jxl) {
+    if matches!(opts.format, F::Jpeg | F::Heic | F::Tiff | F::Avif | F::Png | F::Jxl) {
         let tip = crate::i18n::tr(
-            "Photos edited in HDR: JPEG with an HDR gain map (looks right everywhere, brighter highlights on HDR displays), AVIF as 10-bit, PNG and JPEG XL as 16-bit Rec. 2020 PQ; TIFF needs 32-bit float",
+            "Photos edited in HDR: JPEG or HEIC with an HDR gain map (looks right everywhere, brighter highlights on HDR displays), AVIF as 10-bit, PNG and JPEG XL as 16-bit Rec. 2020 PQ; TIFF needs 32-bit float",
         );
         check(ui, "check:exportHdr", "HDR output", &mut opts.hdr).on_hover_text(tip);
         if opts.hdr && !opts.hdr_output() {
@@ -406,7 +409,7 @@ fn export_quality_rows(ui: &mut egui::Ui, t: &Tokens, opts: &mut ExportOptions, 
         let tip = "Mathematically lossless: every pixel is kept exactly (larger files)";
         check(ui, "check:exportJxlLossless", "Lossless", &mut opts.jxl_lossless).on_hover_text(crate::i18n::tr(tip));
     }
-    if matches!(opts.format, F::Jpeg | F::Avif) || (opts.format == F::Jxl && !opts.jxl_lossless) {
+    if matches!(opts.format, F::Jpeg | F::Avif | F::Heic) || (opts.format == F::Jxl && !opts.jxl_lossless) {
         let mut q = opts.quality as f64;
         if num(ui, &QUALITY, &mut q) {
             opts.quality = q as u8;
@@ -418,7 +421,7 @@ fn export_quality_rows(ui: &mut egui::Ui, t: &Tokens, opts: &mut ExportOptions, 
         let tip = "Shows a coarse version first and refines it as the file loads";
         check(ui, "check:exportJxlProgressive", "Progressive", &mut opts.jxl_progressive).on_hover_text(crate::i18n::tr(tip));
     }
-    if opts.format == F::Jpeg {
+    if matches!(opts.format, F::Jpeg | F::Heic) {
         let mut k = *limit_kb as f64;
         if num(ui, &LIMIT_KB, &mut k) {
             *limit_kb = k as u32;

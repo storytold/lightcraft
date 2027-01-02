@@ -1620,3 +1620,16 @@ fn denoise_serve_runs_tiles_for_another_computer() {
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&models);
 }
+
+/// A build without HEIC refuses a `.heic` or `.heif` output before it loads the photo: here there is none to load.
+#[test]
+fn render_refuses_heic_before_loading_the_photo() {
+    if lightcraft_engine::export::ExportFormat::Heic.available() {
+        return;
+    }
+    for out in ["out.heic", "out.heif"] {
+        let o = Command::new(binary()).args(["render", "no-such-photo.jpg", "-o", out]).output().unwrap();
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(!o.status.success() && err.contains("not available"), "{out}: {err}");
+    }
+}

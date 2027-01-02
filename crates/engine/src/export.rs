@@ -1,7 +1,7 @@
 //! Export: encode a rendered image to JPEG / PNG / TIFF / WebP / AVIF / JPEG XL (or copy the original / write a
-//! DNG, each with the edits in XMP) in sRGB, Display P3, Adobe RGB
+//! DNG, each with the edits in XMP; HEIC in builds with the `heif` feature) in sRGB, Display P3, Adobe RGB
 //! (1998) compatible, ProPhoto RGB or Rec. 2020 with an embedded ICC profile we generate from the
-//! published primaries and curves, optional output sharpening and a JPEG file-size limit. Pure (bytes in, bytes out) so the desktop
+//! published primaries and curves, optional output sharpening and a JPEG / HEIC file-size limit. Pure (bytes in, bytes out) so the desktop
 //! app, CLI, MCP and the web build share it; writing the file is the caller's job.
 
 use lightcraft_codecs::{ChromaSubsampling, EncodeImage, EncodeMeta, JxlColour, JxlOptions, NamedSpace, Samples, encode, icc};
@@ -181,13 +181,13 @@ impl crate::Session {
 #[serde(default, rename_all = "camelCase")]
 pub struct ExportOptions {
     pub format: ExportFormat,
-    /// 1–100 (JPEG, AVIF, lossy JPEG XL).
+    /// 1–100 (JPEG, AVIF, HEIC, lossy JPEG XL).
     pub quality: u8,
     /// Output size (`None` = full size).
     pub resize: Option<Resize>,
     /// Print resolution written into the file (pixels per inch).
     pub ppi: u16,
-    /// JPEG only: largest quality whose file fits in this many KB.
+    /// JPEG and HEIC: largest quality whose file fits in this many KB.
     pub limit_kb: Option<u32>,
     pub sharpen: SharpenFor,
     pub sharpen_amount: SharpenAmount,
@@ -238,7 +238,8 @@ pub struct ExportOptions {
     pub bit_depth: Option<u8>,
     /// HDR output for photos edited in HDR: JPEG as an ISO 21496-1 gain map JPEG (the SDR
     /// rendition plus a gain map, so the file looks right everywhere; `limit_kb` includes both
-    /// images and their metadata), AVIF as 10-bit Rec. 2020 PQ, PNG as 16-bit Rec. 2020 PQ (`cICP`; viewers
+    /// images and their metadata), HEIC as a picture with an ISO 21496-1 gain map (the same map; its base is 10-bit
+    /// when `bit_depth` asks), AVIF as 10-bit Rec. 2020 PQ, PNG as 16-bit Rec. 2020 PQ (`cICP`; viewers
     /// without cICP support show it as sRGB, washed out), JPEG XL as 16-bit Rec. 2020 PQ, 32-bit float
     /// TIFF with the highlights above SDR white kept. Other formats, and photos without an HDR
     /// edit, are SDR.

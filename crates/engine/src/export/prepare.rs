@@ -173,7 +173,7 @@ impl RenderWork {
                     from_proxy |= result.loaded.as_ref().is_some_and(|s| s.from_proxy);
                     let hr = result.rendered?;
                     let hdr = hr.deep.ok_or("the HDR render has no float samples")?;
-                    encode_gain_map_with_quality(&r.image, &hdr, &opts, meta.as_ref())?
+                    encode_gain_map_with_quality(&r.image, r.deep.as_ref(), &hdr, &opts, meta.as_ref())?
                 }
                 None => encode_rendered_with_quality(&r, &opts, meta.as_ref())?,
             };
@@ -459,7 +459,7 @@ fn prepare_guarded(
         if let Some(wm) = &mut opts.watermark {
             wm.expand_text(p, opts.rights.as_deref());
         }
-        let gain_map = o.hdr_output() && o.format == ExportFormat::Jpeg;
+        let gain_map = o.hdr_output() && matches!(o.format, ExportFormat::Jpeg | ExportFormat::Heic);
         // (HDR files are written without alpha: their transparent areas stay on white)
         let alpha = o.format.keeps_alpha() && !o.hdr_output();
         let alpha_file = can_carry_alpha(&p.format);

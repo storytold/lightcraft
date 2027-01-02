@@ -284,7 +284,7 @@ impl ExportOptions {
             match k.as_str() {
                 "format" => {
                     if ExportFormat::parse(string(cmd, k, v)?).is_none() {
-                        return Err(bad(format!("`{k}` must be one of jpeg|png|tiff|webp|avif|jxl|dng|original")));
+                        return Err(bad(format!("`{k}` must be one of jpeg|png|tiff|webp|avif|heic|jxl|dng|original")));
                     }
                 }
                 "quality" => {
@@ -364,6 +364,11 @@ impl ExportOptions {
                 }
                 _ => return Err(bad(unknown_key("parameter", k, &known))),
             }
+        }
+        // the format written, however it was named (`format` or the extension of `path`): refused before anything is
+        // loaded or rendered
+        if format.is_some_and(|f| !f.available()) {
+            return Err(bad("HEIC export is not available in this build".into()));
         }
         // A rendered file with metadata off can still show a creator or copyright in
         // its watermark. Original and DNG exports always write an XMP packet.
@@ -668,6 +673,8 @@ impl ExportOptions {
             (ExportFormat::Avif, _) if self.hdr => OutputDepth::F32Hdr,
             (ExportFormat::Avif, Some(10 | 16 | 32)) => OutputDepth::U16,
             (ExportFormat::Avif, _) => OutputDepth::U8,
+            (ExportFormat::Heic, Some(10 | 16 | 32)) => OutputDepth::U16,
+            (ExportFormat::Heic, _) => OutputDepth::U8,
             (ExportFormat::Jxl, _) if self.hdr => OutputDepth::F32Hdr,
             (ExportFormat::Jxl, Some(10 | 16 | 32)) => OutputDepth::U16,
             (ExportFormat::Jxl, _) => OutputDepth::U8,
@@ -682,18 +689,19 @@ impl ExportOptions {
             ExportFormat::Tiff => &[(16, "16-bit"), (8, "8-bit"), (32, "32-bit float")],
             ExportFormat::Psd => &[(16, "16-bit"), (8, "8-bit")],
             ExportFormat::RenderedDng => &[(16, "16-bit float")],
-            ExportFormat::Avif => &[(8, "8-bit"), (10, "10-bit")],
+            ExportFormat::Avif | ExportFormat::Heic => &[(8, "8-bit"), (10, "10-bit")],
             ExportFormat::Jxl => &[(8, "8-bit"), (16, "16-bit")],
         }
     }
 
-    /// Whether these options write HDR files (for photos edited in HDR): JPEG (gain map), AVIF,
+    /// Whether these options write HDR files (for photos edited in HDR): JPEG or HEIC (gain map), AVIF,
     /// PNG or JPEG XL (PQ) or 32-bit float TIFF with [`ExportOptions::hdr`].
     pub fn hdr_output(&self) -> bool {
         self.hdr
             && matches!(
                 (self.format, self.bit_depth),
-                (ExportFormat::Jpeg | ExportFormat::Avif | ExportFormat::Png | ExportFormat::Jxl, _) | (ExportFormat::Tiff, Some(32))
+                (ExportFormat::Jpeg | ExportFormat::Heic | ExportFormat::Avif | ExportFormat::Png | ExportFormat::Jxl, _)
+                    | (ExportFormat::Tiff, Some(32))
             )
     }
 
