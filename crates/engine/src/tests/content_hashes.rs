@@ -539,3 +539,41 @@ fn a_crash_right_after_the_old_names_are_removed_finds_every_smart_preview() {
     s.close_library().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Given a raw on the older hash whose Smart Preview is kept under the name made from its content alone (as an
+/// older release named it), sharded or flat, when the library is upgraded, then the preview is still among the
+/// files the photo's record asks for, and is the only one.
+#[test]
+fn an_upgrade_renames_a_raws_smart_preview_kept_under_its_older_name() {
+    for flat in [false, true] {
+        let dir = temp_dir(&format!("content-only-{flat}"));
+        let file = dir.join("sensor.dng");
+        std::fs::write(&file, crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+        let mut s = Session::new().with_fs();
+        s.open_library(dir.join("library"), false).unwrap();
+        s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+        s.execute_fn("test.older", |s| {
+            make_older(s);
+            Ok(Value::Null)
+        })
+        .unwrap();
+        let id = at(&s, &file);
+        let smart = s.media.smart_dir.clone().unwrap();
+        let name =
+            format!("{:032x}.lcsp", lightcraft_preview::Hasher128::new().str(&crate::media::content_key(s.catalog.photo(id).unwrap())).finish().0);
+        let kept = if flat { smart.join(&name) } else { smart.join(&name[..2]).join(&name) };
+        std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        std::fs::write(&kept, b"the Smart Preview an older release made").unwrap();
+        let found = |s: &Session| {
+            let asked = crate::smart::PreviewPath::new(&smart, s.catalog.photo(id).unwrap()).candidates();
+            asked.into_iter().find_map(|path| std::fs::read(path).ok())
+        };
+        assert!(found(&s).is_some(), "flat: {flat}");
+
+        assert_eq!(counts(&run(&mut s)).0, Some(1));
+        assert_eq!(found(&s).as_deref(), Some(&b"the Smart Preview an older release made"[..]), "flat: {flat}");
+        assert_eq!(smart_previews_on_disk(&s), 1, "flat: {flat}");
+        s.close_library().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

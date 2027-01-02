@@ -228,18 +228,31 @@ pub fn existing_file_path(dir: &Path, sharded: PathBuf) -> PathBuf {
 }
 
 /// Give `old`'s proxy the name `new` has for it too (the same photo, its content known by another name), in the
-/// layout it is in: a second name for the same file where the disk has those, else a copy. Returns the proxy's path
-/// under the old name (`None`: it has none, or the two names are one), to remove once the catalog says `new`.
-pub(crate) fn also_named(dir: &Path, old: &Photo, new: &Photo) -> std::io::Result<Option<PathBuf>> {
-    let (from, to) = (sharded_file_path(dir, old), sharded_file_path(dir, new));
+/// layout it is in: a second name for the same file where the disk has those, else a copy. A raw's proxy kept under
+/// the name made from its content alone ([`PreviewPath`]'s older one) gets the new name of that kind, so it is read,
+/// or left unread, exactly as before. Returns the proxy's paths under the old names (none: it has no proxy, or the
+/// names are the same), to remove once the catalog says `new`.
+pub(crate) fn also_named(dir: &Path, old: &Photo, new: &Photo) -> std::io::Result<Vec<PathBuf>> {
+    let (was, now) = (PreviewPath::new(dir, old), PreviewPath::new(dir, new));
+    let mut old_names = Vec::new();
+    old_names.extend(also_at(dir, &was.current, &now.current)?);
+    if let (Some(from), Some(to)) = (&was.previous, &now.previous) {
+        old_names.extend(also_at(dir, from, to)?);
+    }
+    Ok(old_names)
+}
+
+/// [`also_named`] for one name of a proxy (`from` and `to` as sharded paths).
+fn also_at(dir: &Path, from: &Path, to: &Path) -> std::io::Result<Option<PathBuf>> {
     if from == to {
         return Ok(None);
     }
+    let (Some(from_name), Some(to_name)) = (from.file_name(), to.file_name()) else { return Ok(None) };
     // (a proxy made by an older release lies flat in the folder, and stays so)
-    let flat = (dir.join(file_name(old)), dir.join(file_name(new)));
+    let flat = (dir.join(from_name), dir.join(to_name));
     // (a link planted in the folder is not a proxy: nothing is read or written through one)
     let is_real_file = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file());
-    let (from, to) = if is_real_file(&from) { (from, to) } else { flat };
+    let (from, to) = if is_real_file(from) { (from.to_path_buf(), to.to_path_buf()) } else { flat };
     if !is_real_file(&from) {
         return Ok(None);
     }
