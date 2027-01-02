@@ -301,7 +301,7 @@ pub fn apply(s: &mut Session, items: Vec<Item>, results: Vec<std::result::Result
             }
         };
         if item.read_ops(s, id, &info, &mut ops, &mut out.reloaded) {
-            crate::cmd::convert::digest_ops(&s.catalog, item.family, &info, &mut digests);
+            crate::cmd::convert::digest_ops_of(&s.catalog, item.source_targets.iter().copied(), &info, &mut digests);
             out.checked.extend(item.source_targets.iter().copied());
         } else {
             out.checked.extend(item.metadata_targets.iter().copied());

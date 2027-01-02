@@ -145,7 +145,7 @@ pub fn apply(s: &mut Session, results: Vec<(Stale, std::result::Result<ProbeInfo
         let first = out.updated.len();
         if item.read_ops(s, id, &info, &mut ops, &mut out.updated) {
             // (not among `updated`: a photo that only gets its file's SHA-256 put on record did not change)
-            crate::cmd::convert::digest_ops(&s.catalog, item.family, &info, &mut ops);
+            crate::cmd::convert::digest_ops_of(&s.catalog, item.source_targets.iter().copied(), &info, &mut ops);
         }
         if info.preview_only.is_none() {
             out.cleared.extend(out.updated[first..].iter().copied().filter(|id| s.catalog.photo(*id).is_some_and(|p| p.preview_only.is_some())));

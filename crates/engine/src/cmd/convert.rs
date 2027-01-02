@@ -737,11 +737,23 @@ pub(crate) fn content_facts_op(
 /// `library.upgradeContentHashes`, which then takes it away. A file that changed is [`content_op`]'s. Bookkeeping
 /// for [`Session::apply_digests`], not part of an edit: a photo that only gets its digest was not reloaded.
 pub(crate) fn digest_ops(cat: &lightcraft_catalog::Catalog, id: lightcraft_catalog::PhotoId, info: &crate::media::ProbeInfo, fills: &mut Vec<Op>) {
+    let family = std::iter::once(id).chain(cat.photos().filter(|c| c.copy_of == Some(id)).map(|c| c.id));
+    digest_ops_of(cat, family, info, fills);
+}
+
+/// [`digest_ops`] for the photos `ids` that have the file read as `info`, for a caller that knows them already (a
+/// Reload or recheck of many photos: the catalog is not gone through once per file).
+pub(crate) fn digest_ops_of(
+    cat: &lightcraft_catalog::Catalog,
+    ids: impl IntoIterator<Item = lightcraft_catalog::PhotoId>,
+    info: &crate::media::ProbeInfo,
+    fills: &mut Vec<Op>,
+) {
     let (Some(sha256), Some(hash)) = (&info.sha256, &info.content_hash) else { return };
     let unread = |p: &lightcraft_catalog::Photo| {
         p.sha256.is_none() && p.content_hash.as_deref().map(crate::content::base_hash) == Some(hash.as_str()) && p.file_size == info.file_size
     };
-    for p in cat.photo(id).into_iter().chain(cat.photos().filter(|c| c.copy_of == Some(id))).filter(|p| unread(p)) {
+    for p in ids.into_iter().filter_map(|id| cat.photo(id)).filter(|p| unread(p)) {
         fills.push(Op::SetHashes { id: p.id, content_hash: p.content_hash.clone(), sha256: Some(sha256.clone()) });
     }
 }
