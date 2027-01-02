@@ -289,8 +289,8 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
     let started_unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     // test runs append the skips their tests record (`lightcraft_testkit::skip!`) to
     // target/ci/skips-<step>.jsonl: a file, so it works the same under nextest and cargo test
-    let test = |(mut c, what): (Command, String), step: &str| {
-        c.env(ci_report::SKIP_LOG_ENV, ci_report::skip_log(&root, step));
+    let test = |(mut c, what): (Command, String), log: &std::path::Path| {
+        c.env(ci_report::SKIP_LOG_ENV, log);
         run(c, &what)
     };
     let gpu = std::cell::RefCell::new(serde_json::Value::Null);
@@ -348,29 +348,50 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
                 let mut c = cargo();
                 c.args(["clippy", "-p", "lightcraft-codecs", "--features", "heif", "--all-targets", "--", "-D", "warnings"]);
                 run(c, "cargo clippy -p lightcraft-codecs --features heif --all-targets -- -D warnings")?;
-                test(tests(&with_test_targets(&["-p", "lightcraft-codecs", "--features", "lightcraft-codecs/heif"])), "heif")?;
+                test(
+                    tests(&with_test_targets(&["-p", "lightcraft-codecs", "--features", "lightcraft-codecs/heif"])),
+                    &ci_report::skip_log(&root, "heif"),
+                )?;
                 // the engine's HEIC import test, with the decoder (the workspace run checks the error)
-                test(tests(&["-p", "lightcraft-engine", "--lib", "--features", "lightcraft-codecs/heif", "heic"]), "heif")
+                test(
+                    tests(&["-p", "lightcraft-engine", "--lib", "--features", "lightcraft-codecs/heif", "heic"]),
+                    &ci_report::skip_log(&root, "heif"),
+                )
             }),
         ),
         (
             "test",
-            Box::new(|| match &plan {
-                Some(p) if !p.workspace_wide => test::selected(&root, &p.packages, &ci_report::skip_log(&root, "test")),
-                // shard 1 also runs the doctests, as the probe and the translation gaps below; -p
-                // limits the shard to the named packages, so the workspace-wide extras don't run
-                _ => match shard {
-                    Some(_) if none_affected => {
-                        listed_tests.set(Some(0));
-                        Ok(())
+            Box::new(|| {
+                // a log of this invocation's own, added to the step's shared one afterwards: the count of
+                // what `gpu-software` then ran must not take in another run's skips. Without one the
+                // tests use the shared log and there is no count
+                let own = ci_report::run_skip_log(&root, "test").inspect_err(|e| eprintln!("ci: {e}"));
+                let log = own.clone().unwrap_or_else(|_| ci_report::skip_log(&root, "test"));
+                let run_tests = || match &plan {
+                    Some(p) if !p.workspace_wide => test::selected(&root, &p.packages, &log),
+                    // shard 1 also runs the doctests, as the probe and the translation gaps below; -p
+                    // limits the shard to the named packages, so the workspace-wide extras don't run
+                    _ => match shard {
+                        Some(_) if none_affected => {
+                            listed_tests.set(Some(0));
+                            Ok(())
+                        }
+                        Some(s) => {
+                            let count = shard::run_shard(&root, s, &packages, scope.as_ref(), prebuilt.as_deref(), &log)?;
+                            listed_tests.set(Some(count));
+                            if workspace_extras { test(doctests(), &log) } else { Ok(()) }
+                        }
+                        None => test(tests(&with_test_targets(&["--workspace"])), &log).and_then(|()| test(doctests(), &log)),
+                    },
+                };
+                let result = run_tests();
+                if let Ok(own) = own {
+                    match ci_report::finish_run_skip_log(&root, "test", &own) {
+                        Ok(text) => *first_pass_gpu_skips.borrow_mut() = Some(ci_report::first_pass_gpu_skips(&text)),
+                        Err(e) => eprintln!("ci: {e}"),
                     }
-                    Some(s) => {
-                        let count = shard::run_shard(&root, s, &packages, scope.as_ref(), prebuilt.as_deref(), &ci_report::skip_log(&root, "test"))?;
-                        listed_tests.set(Some(count));
-                        if workspace_extras { test(doctests(), "test") } else { Ok(()) }
-                    }
-                    None => test(tests(&with_test_targets(&["--workspace"])), "test").and_then(|()| test(doctests(), "test")),
-                },
+                }
+                result
             }),
         ),
     ];
@@ -446,11 +467,6 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
             eprintln!("{}", ci_affected::nothing_to_run(s.k, s.n));
         }
         results.push(serde_json::json!({"name": name, "status": status, "seconds": t.elapsed().as_secs_f64()}));
-        if *name == "test" {
-            // the GPU tests this run's test step skipped, kept privately for the `gpu-software`
-            // count: another invocation in this checkout may replace the shared skip log later
-            *first_pass_gpu_skips.borrow_mut() = Some(ci_report::first_pass_gpu_skips(&ci_report::read_skips(&report_dir, &root)));
-        }
         if *name == "test" && workspace_extras {
             // right after the workspace tests, before parity and wasm build other feature sets
             probe();
