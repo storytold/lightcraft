@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Render a photo with AI Denoise from the command line
+- `lightcraft-cli render` now develops a raw whose settings use AI Denoise. It stopped with "Denoise needs a library on
+  disk" before, as it had no place for the cleaned picture; it now uses a temporary folder and removes it afterwards.
+
 ### Sort people by name
 - The People view's header has a **Sort** menu: the Named People cards **Most photos first**, as before, or **By name**,
   A to Z (#2496). The choice is kept. `people.sort` changes it through the control channel, and the new `faces.people` lists pages of cards in either order from the command line and MCP.

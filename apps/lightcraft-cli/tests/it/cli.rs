@@ -1620,3 +1620,112 @@ fn denoise_serve_runs_tiles_for_another_computer() {
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&models);
 }
+
+/// A small raw with noise in it.
+#[cfg(feature = "denoise")]
+fn noisy_dng(path: &std::path::Path, cfa: lightcraft_raw::Cfa) {
+    use lightcraft_raw::*;
+    let (w, h) = (192usize, 160usize);
+    let mut seed = 1u32;
+    let data = (0..w * h)
+        .map(|_| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            4000 + (seed >> 21) as u16
+        })
+        .collect();
+    let raw = RawImage {
+        format: RawFormat::Dng,
+        width: w,
+        height: h,
+        cpp: 1,
+        data: RawData::U16(data),
+        cfa: Some(cfa),
+        bits: 14,
+        black: BlackLevel::uniform(256.0),
+        white: vec![16000.0],
+        active_area: Rect::new(0, 0, w, h),
+        crop: Rect::new(0, 0, w, h),
+        orientation: Default::default(),
+        color: ColorData { as_shot_neutral: Some([0.5, 1.0, 0.7]), ..Default::default() },
+        wb_multipliers: None,
+        linearized: false,
+        pixel_aspect: 1.0,
+        opcodes: OpcodeLists::default(),
+        metadata: Default::default(),
+        lens_metadata: Default::default(),
+    };
+    std::fs::write(path, write_dng(&raw, &DngWriteOptions::default()).unwrap()).unwrap();
+}
+
+/// `render` has no library to keep AI Denoise's picture in: it uses a temporary folder, and leaves nothing there, also
+/// when the output can't be written.
+#[cfg(feature = "denoise")]
+#[test]
+fn render_applies_ai_denoise_and_leaves_no_temporary_files() {
+    let (input, temp, config) = (tmp("denoise-render.dng"), tmp("denoise-render-temp"), tmp("denoise-render-config"));
+    noisy_dng(&input, lightcraft_raw::Cfa::bayer("RGGB").unwrap());
+    std::fs::create_dir_all(&temp).unwrap();
+    let render_in = |temp: &std::path::Path, input: &std::path::Path, out: &std::path::Path, amount: &str| {
+        Command::new(binary())
+            .args(["render", input.to_str().unwrap(), "-o", out.to_str().unwrap(), "--set", &format!("enhance.denoise={amount}")])
+            .envs([("TMPDIR", temp), ("TMP", temp), ("TEMP", temp), ("LIGHTCRAFT_CONFIG_DIR", config.as_path())])
+            .output()
+            .unwrap()
+    };
+    let render = |input: &std::path::Path, out: &std::path::Path, amount: &str| render_in(&temp, input, out, amount);
+    let left = || std::fs::read_dir(&temp).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_dir()).collect::<Vec<_>>();
+    let xtrans = tmp("denoise-render-xtrans.dng");
+    noisy_dng(&xtrans, lightcraft_raw::Cfa::xtrans());
+    for input in [&input, &xtrans] {
+        let (plain, clean) = (tmp("denoise-render-plain.png"), tmp("denoise-render-clean.png"));
+        for (out, amount) in [(&plain, "0"), (&clean, "100")] {
+            let o = render(input, out, amount);
+            let err = String::from_utf8_lossy(&o.stderr);
+            assert!(o.status.success() && !err.contains("not applied"), "{err}");
+        }
+        assert_ne!(std::fs::read(&plain).unwrap(), std::fs::read(&clean).unwrap(), "the noise is reduced");
+        assert_eq!(left(), Vec::<std::path::PathBuf>::new());
+    }
+    // a DNG keeps the raw data undeveloped, so there is nothing to denoise or to say
+    let o = render(&input, &tmp("denoise-render-copy.dng"), "100");
+    assert!(o.status.success() && !String::from_utf8_lossy(&o.stderr).contains("AI Denoise"), "{o:?}");
+    // a file the denoiser can't take is written without it, and that is said
+    let png = tmp("denoise-render-input.png");
+    gradient_png(&png);
+    let o = render(&png, &tmp("denoise-render-png.png"), "100");
+    assert!(o.status.success() && String::from_utf8_lossy(&o.stderr).contains("AI Denoise was not applied"), "{o:?}");
+    assert_eq!(left(), Vec::<std::path::PathBuf>::new());
+    // and one that isn't a raw needs no temporary folder at all
+    let o = render_in(&temp.join("missing"), &png, &tmp("denoise-render-no-temp.png"), "100");
+    assert!(o.status.success() && String::from_utf8_lossy(&o.stderr).contains("AI Denoise was not applied"), "{o:?}");
+    // a folder is in the way of the output file
+    let taken = tmp("denoise-render-taken.png");
+    std::fs::create_dir_all(taken.join("x")).unwrap();
+    let o = render(&input, &taken, "100");
+    assert!(!o.status.success());
+    assert!(!String::from_utf8_lossy(&o.stderr).contains("library"), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(left(), Vec::<std::path::PathBuf>::new());
+}
+
+/// The folder AI Denoise uses is removed before the output is written, so an output that is to go into that very folder
+/// is still there when `render` says it wrote it.
+#[cfg(all(unix, feature = "denoise"))]
+#[test]
+fn render_keeps_an_output_named_inside_its_temporary_folder() {
+    let (input, temp, config) = (tmp("denoise-inside.dng"), tmp("denoise-inside-temp"), tmp("denoise-inside-config"));
+    noisy_dng(&input, lightcraft_raw::Cfa::bayer("RGGB").unwrap());
+    std::fs::create_dir_all(&temp).unwrap();
+    // the shell becomes the program, so its process id names the folder
+    let o = Command::new("sh")
+        .args(["-c", r#"exec "$0" render "$1" -o "$TMPDIR/lightcraft-render-$$-0/out.png" --set enhance.denoise=100"#])
+        .args([std::path::Path::new(&binary()), input.as_path()])
+        .envs([("TMPDIR", temp.as_path()), ("LIGHTCRAFT_CONFIG_DIR", config.as_path())])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let written: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let path = std::path::Path::new(written["path"].as_str().unwrap());
+    assert!(path.starts_with(&temp) && path.is_file(), "{written}");
+    let only: Vec<_> = std::fs::read_dir(path.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(only, ["out.png"]);
+}
