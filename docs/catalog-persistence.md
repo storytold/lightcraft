@@ -171,4 +171,6 @@ cannot drop `sha256` or see a photo without `content_hash`. Going back to the ol
 `catalog.snap.v<old format>-*` file back, as described above, opens the catalog as it was before the upgrade: its photos have
 their `content_hash` again, but what was renamed for the photos upgraded since is not found under the old names, so
 the older version makes their thumbnails, Smart Previews and AI results again as it needs them (the originals and
-edits are untouched).
+edits are untouched). A Smart Preview is made from the original, so a photo upgraded since whose original is not
+connected has none in the older version until it is: it can't be edited offline meanwhile. Its Smart Preview file
+is still in the folder, under the name made from the SHA-256, which the older version does not look for.

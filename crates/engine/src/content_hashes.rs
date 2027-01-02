@@ -390,10 +390,11 @@ fn start(s: &mut Session, list: Vec<File>, halfway: Vec<PhotoId>, pace: Pace, th
     let (list, next) = (Arc::new(list), Arc::new(AtomicUsize::new(0)));
     let threads = threads.clamp(1, list.len().max(1));
     for me in 0..threads {
-        let (cancel, pace, tx, list, next) = (cancel.clone(), pace.clone(), tx.clone(), list.clone(), next.clone());
+        let (stop, pace, tx, list, next) = (cancel.clone(), pace.clone(), tx.clone(), list.clone(), next.clone());
         std::thread::Builder::new()
             .name(format!("content-hashes-{me}"))
             .spawn(move || {
+                let cancel = stop;
                 let go_on = || may_go_on(&cancel, &pace, me, threads);
                 let mut disks = HashMap::new();
                 loop {
@@ -411,7 +412,11 @@ fn start(s: &mut Session, list: Vec<File>, halfway: Vec<PhotoId>, pace: Pace, th
                     }
                 }
             })
-            .map_err(|e| format!("could not start upgrading content hashes: {e}"))?;
+            .map_err(|e| {
+                // (the workers already started wait on their pace, which nothing would set again)
+                cancel.store(true, Ordering::Relaxed);
+                format!("could not start upgrading content hashes: {e}")
+            })?;
     }
     let guard = s.activity.start("contentHashes", "Upgrading content hashes", Cancel::Flag(cancel.clone()));
     guard.progress(0, total);

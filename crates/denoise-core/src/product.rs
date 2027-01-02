@@ -565,7 +565,7 @@ mod tests {
     #[test]
     fn a_rekeyed_product_reads_under_its_new_key_only() {
         let img = picture(40, 300);
-        let (from, to) = (temp("rekey-from"), temp("rekey-to"));
+        let (from, to) = (temp("rekeyed-from"), temp("rekeyed-to"));
         write(&from, &img, "old").unwrap();
         assert!(matches!(rekey(&from, &to, "other", "new"), Err(ProductError::Stale)));
         assert!(!to.exists());
@@ -594,7 +594,7 @@ mod tests {
     #[test]
     fn a_product_copied_for_another_key_is_the_same_picture() {
         let img = picture(40, 300);
-        let (from, to, other) = (temp("rekey-from"), temp("rekey-to"), temp("rekey-other"));
+        let (from, to, other) = (temp("copied-from"), temp("copied-to"), temp("copied-other"));
         write(&from, &img, "the key it was made from").unwrap();
         assert!(copy_rekeyed(&from, &to, "the key it was made from", "k2").unwrap());
         assert!(is_current(&to, "k2") && !is_current(&to, "the key it was made from"));

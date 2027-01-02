@@ -335,10 +335,10 @@ fn an_upgrade_renames_what_a_photo_has_and_makes_nothing_again() {
     let changed = at(&s, &dir.join("pics").join("007.png"));
     let written = |s: &Session| s.library.as_ref().unwrap().journal().seq();
     let (before, files) = (written(&s), smart_previews_on_disk(&s));
+    let disk_writes = s.media.rendered.disk().map(|d| d.writes.load(std::sync::atomic::Ordering::Relaxed));
     let r = run(&mut s);
     assert_eq!(counts(&r), (Some(19), Some(0), 1, Some(1)), "{r}");
     assert!(written(&s) > before && written(&s) - before < 19, "{} journal writes for 19 photos", written(&s) - before);
-    let disk_writes = s.media.rendered.disk().map(|d| d.writes.load(std::sync::atomic::Ordering::Relaxed));
     for (id, holds) in &made {
         assert_eq!(smart_preview(&s, *id).as_ref(), Some(holds), "the Smart Preview it had");
     }
