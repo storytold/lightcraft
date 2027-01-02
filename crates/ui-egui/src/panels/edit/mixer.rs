@@ -48,7 +48,7 @@ pub(crate) fn drop_hidden_mixer_tool(app: &mut LightcraftApp) {
 }
 
 /// One UI-only band choice; the engine and the current frame's scalar snapshot remain unchanged.
-fn mixer_band_picker(ui: &mut egui::Ui, selected: usize, bw: bool) -> Option<usize> {
+pub(in crate::panels) fn mixer_band_picker(ui: &mut egui::Ui, selected: usize, bw: bool, locator: &str) -> Option<usize> {
     use craft::behavior::{NavShape, Proposal};
     use craft::ui::choice::RadioGroup;
     use craft::ui::contract::ShowContainer as _;
@@ -73,6 +73,9 @@ fn mixer_band_picker(ui: &mut egui::Ui, selected: usize, bw: bool) -> Option<usi
                 .collect();
             let side = sizes.iter().map(|size| size.x.max(size.y)).fold(1.0_f32, f32::max);
             let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap.inline;
+            // a narrow panel tightens the gap first, so all the faces keep one row
+            let fit = ((width - bands.len() as f32 * side) / (bands.len() - 1) as f32).floor();
+            let gap = if fit >= 1.0 { gap.min(fit) } else { gap };
             let mut columns = bands.len();
             while columns > 1 && columns as f32 * side + (columns - 1) as f32 * gap > width {
                 columns /= 2;
@@ -90,7 +93,7 @@ fn mixer_band_picker(ui: &mut egui::Ui, selected: usize, bw: bool) -> Option<usi
                                 .id_salt(("mixer-band", band))
                                 .show(ui);
                             if real && !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
-                                crate::widgets::register_response(format!("mixerBand:{band}"), shown.response.interact_rect, &shown.response);
+                                crate::widgets::register_response(format!("{locator}:{band}"), shown.response.interact_rect, &shown.response);
                                 if interactive && shown.response.enabled() && shown.clicked {
                                     activated = Some(index);
                                 }
@@ -161,7 +164,7 @@ pub(super) fn mixer(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSetti
     }
     // HSL: Hue | Saturation | Luminance | All
     egui::Frame::NONE.inner_margin(crate::widgets::panel_row(ui)).show(ui, |ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             // the tabs are bare words, so they need more than a bar's gap to read apart
             ui.spacing_mut().item_spacing.x = gap.section;
             for (label, key) in MIXER_GROUPS {
@@ -252,7 +255,7 @@ fn mixer_by_color(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSetting
     let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let bands = lightcraft_develop::MIXER_BANDS;
     let sel = bands.iter().position(|b| *b == app.ui.mixer_mode).unwrap_or(0);
-    if let Some(index) = mixer_band_picker(ui, sel, crate::is_bw(d))
+    if let Some(index) = mixer_band_picker(ui, sel, crate::is_bw(d), "mixerBand")
         && let Some(band) = bands.get(index)
     {
         app.ui.mixer_mode = (*band).to_owned();
@@ -262,17 +265,23 @@ fn mixer_by_color(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSetting
     egui::Frame::NONE.inner_margin(crate::widgets::panel_margin(0.0, gap.row)).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap.inline;
-            let (r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
-            paint(ui.painter(), r, Icon::Target, t.icon);
-            let items: &[(&str, &str)] =
-                if crate::is_bw(d) { &[("lum", "B&W Mix")] } else { &[("hue", "Hue"), ("sat", "Saturation"), ("lum", "Luminance")] };
-            for (k, label) in items {
+            // as tall as the buttons, so the target sits level with them
+            let (r, _) = ui.allocate_exact_size(vec2(20.0, 28.0), Sense::hover());
+            paint(ui.painter(), egui::Rect::from_center_size(r.center(), vec2(20.0, 20.0)), Icon::Target, t.icon);
+            let items: &[(&str, &str, Icon)] = if crate::is_bw(d) {
+                &[("lum", "B&W Mix", Icon::Sun)]
+            } else {
+                &[("hue", "Hue", Icon::Hue), ("sat", "Saturation", Icon::Saturation), ("lum", "Luminance", Icon::Sun)]
+            };
+            for &(k, label, icon) in items {
                 let tool = format!("tat:{k}");
                 let active = app.ui.tool == tool;
-                if text_button(ui, &format!("tatMixer-{k}"), crate::i18n::tr(label), active)
-                    .on_hover_text(crate::i18n::tr("Targeted adjustment: drag up/down on the photo to adjust the colours there"))
-                    .clicked()
-                {
+                let name = crate::i18n::tr(label);
+                let hint = crate::i18n::tr("Targeted adjustment: drag up/down on the photo to adjust the colours there");
+                let tip = format!("{name}\n{hint}");
+                let button = crate::widgets::icon_button_filled(ui, &format!("tatMixer-{k}"), icon, vec2(36.0, 28.0), active, true, &tip);
+                crate::widgets::screen_reader_name(ui.ctx(), button.id, name);
+                if button.clicked() {
                     set_tat(app, ui.ctx(), &tool, active);
                 }
             }

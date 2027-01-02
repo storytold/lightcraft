@@ -17,7 +17,8 @@ pub fn name_input(p: &Photo) -> NameInput {
         Source::Demo { .. } => String::new(),
     };
     input.date = p.date().to_string();
-    input.camera = p.meta.camera.clone();
+    // (as Info shows it: a file's own maker and model say the maker twice, "NIKON CORPORATION NIKON Z 8")
+    input.camera = p.meta.camera_name().unwrap_or_default();
     input.lens = p.meta.lens.clone();
     input.iso = p.meta.iso;
     input.rating = p.rating;

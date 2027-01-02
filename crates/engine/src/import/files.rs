@@ -407,13 +407,16 @@ pub(crate) enum Seen {
     At {
         is_file: bool,
         len: u64,
+        locked: bool,
+        /// When it was modified, since the Unix epoch ([`ProbeInfo::file_modified_stamp`]).
+        modified: Option<std::time::Duration>,
     },
 }
 
 /// [`Seen`] of `path` from the file system.
 fn stat_file(path: &str) -> Seen {
     match std::fs::metadata(path) {
-        Ok(m) => Seen::At { is_file: m.is_file(), len: m.len() },
+        Ok(m) => Seen::At { is_file: m.is_file(), len: m.len(), locked: super::is_locked(&m), modified: crate::files::modified_stamp(&m) },
         Err(_) => Seen::Gone,
     }
 }
@@ -533,7 +536,7 @@ pub(super) fn browsed_files_changed(files: &[(&str, u64)], cancel: &std::sync::a
                 return BrowsedFile::Unchanged;
             }
             match seen.next() {
-                Some(Seen::At { is_file: true, len }) if len != *recorded => BrowsedFile::Changed,
+                Some(Seen::At { is_file: true, len, .. }) if len != *recorded => BrowsedFile::Changed,
                 Some(Seen::Unchecked) | None => BrowsedFile::Unchecked,
                 Some(_) => BrowsedFile::Unchanged,
             }
@@ -1021,10 +1024,10 @@ mod prepared_tests {
             }
             together.fetch_max(active.load(Relaxed), Relaxed);
             active.fetch_sub(1, Relaxed);
-            Seen::At { is_file: true, len: p.trim_start_matches("file-").parse().unwrap_or(u64::MAX) }
+            Seen::At { is_file: true, len: p.trim_start_matches("file-").parse().unwrap_or(u64::MAX), locked: false, modified: None }
         });
         assert!(together.load(Relaxed) >= 2, "the files were asked about one at a time");
-        let lens: Vec<Seen> = (0..6).map(|len| Seen::At { is_file: true, len }).collect();
+        let lens: Vec<Seen> = (0..6).map(|len| Seen::At { is_file: true, len, locked: false, modified: None }).collect();
         assert_eq!(seen, lens, "the answers keep the order of the files");
     }
 

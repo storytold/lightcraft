@@ -127,6 +127,30 @@ fn shadows_keep_the_local_contrast_of_dark_areas() {
     assert!((bs - b0).abs() < 1.5, "bright half {bs} vs {b0}");
 }
 
+/// On a backlit raw, darken the sky and lift the ground together. Use the same
+/// contrast floor and ±1 EV references as the single-slider tests above.
+#[test]
+fn highlights_and_shadows_together_keep_fine_detail_on_raw() {
+    let src = scene();
+    let info = SourceInfo { raw: true, ..SourceInfo::default() };
+    let develop = |s: &DevelopSettings| render(&src, &info, s, &RenderRequest::fit(W, H)).image;
+    let plain = develop(&on(Process::LATEST));
+    let mut both = with_on(Process::LATEST, "light.highlights", -100.0);
+    controls::set(&mut both, "light.shadows", 100.0);
+    let recovered = develop(&both);
+    for (region, x0, x1, ev) in [("sky", 40, 540, -1.0), ("ground", 640, 1160, 1.0)] {
+        let reference = develop(&with_on(Process::LATEST, "light.exposure", ev));
+        let (before, _) = stats(&plain, x0, x1);
+        let (after, contrast) = stats(&recovered, x0, x1);
+        let (_, expected) = stats(&reference, x0, x1);
+        let lines = line_contrast(&recovered, x0, x1);
+        let target = line_contrast(&reference, x0, x1);
+        assert!(f64::from(after - before) * ev > 0.0, "{region}: mean {before} → {after}");
+        assert!(lines > 0.9 * target, "{region}: line contrast {lines} vs exposure {ev:+} EV {target}");
+        assert!(contrast > 0.9 * expected, "{region}: local contrast {contrast} vs exposure {ev:+} EV {expected}");
+    }
+}
+
 #[test]
 fn highlights_add_no_halo_at_a_strong_edge() {
     // a flat bright field against a flat dark one: the bright pixels next to the edge come down

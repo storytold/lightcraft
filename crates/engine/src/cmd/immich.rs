@@ -290,9 +290,6 @@ pub enum CommitMsg {
 pub(crate) struct RetiredImmich {
     pub(crate) rx: std::sync::mpsc::Receiver<CommitMsg>,
     pub(crate) staging: std::path::PathBuf,
-    /// The library the worker prepared in. Its catalog is the only one that can prove a copy is
-    /// unreferenced; after a switch, the session leaves the old library's files alone.
-    pub(crate) library: u64,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -341,7 +338,7 @@ impl ImmichImportJob {
         // staging here would race its reads.
         let CommitPhase { rx, cancel, .. } = phase;
         cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-        s.retired_immich.push(RetiredImmich { rx, staging: self.staging.clone(), library: self.library });
+        s.retired_immich.push(RetiredImmich { rx, staging: self.staging.clone() });
     }
 
     /// The app is closing with this run unfinished: stop it and leave no download behind. The
@@ -1948,6 +1945,7 @@ mod tests {
 
         session.execute("album.delete", &json!({"id": album})).unwrap();
         session.poll_immich_import();
+        session.finish_import_cleanup();
         let finished = session.immich_import.as_ref().and_then(|j| j.finished.clone()).unwrap_or_default();
         assert!(finished["error"].as_str().is_some_and(|e| e.contains("album")), "{finished}");
         assert!(finished.get("report").is_none(), "no import success is claimed: {finished}");
@@ -2144,7 +2142,8 @@ mod tests {
         tx.send(CommitMsg::Prepared { batch: Box::new(batch), cache }).unwrap();
         drop(tx);
         session.poll_immich_import();
-        assert!(!staging.exists(), "the session poll removed staging");
+        session.finish_import_cleanup();
+        assert!(!staging.exists(), "the clean-up removed staging");
         assert!(copied.iter().all(|p| !p.exists()), "the abandoned batch's copies are gone: {copied:?}");
         let _ = std::fs::remove_dir_all(&lib);
     }
@@ -2289,7 +2288,8 @@ mod tests {
         assert!(cancel.load(std::sync::atomic::Ordering::Relaxed), "the commit worker is told to stop");
         assert!(staging.exists(), "staging is removed when the session drains the queued batch");
         session.poll_immich_import();
-        assert!(!staging.exists(), "the session poll removes staging");
+        session.finish_import_cleanup();
+        assert!(!staging.exists(), "the clean-up removes staging");
         assert!(copied.iter().all(|p| !p.exists()), "the queued batch's copies are removed: {copied:?}");
         let _ = std::fs::remove_dir_all(&lib);
     }
@@ -2334,6 +2334,7 @@ mod tests {
 
         session.open_library(&lib_b, false).unwrap();
         session.poll_immich_import();
+        session.finish_import_cleanup();
         assert!(!staging.exists(), "the abandoned run's staging folder is removed");
         assert!(copied[0].is_file(), "a new library's catalog cannot prove an old library's copy is unreferenced");
         session.open_library(&lib_a, false).unwrap();
@@ -2385,10 +2386,12 @@ mod tests {
 
         session.open_library(&lib_b, false).unwrap();
         session.poll_immich_import();
+        session.finish_import_cleanup();
         assert!(copied[0].is_file(), "library B cannot prove an unreferenced copy in A is safe to remove");
 
         session.open_library(&lib_a, false).unwrap();
         session.poll_immich_import();
+        session.finish_import_cleanup();
         assert!(!staging.exists(), "the abandoned run's staging folder is removed");
         assert!(!copied[0].exists(), "reopening A retries the deferred cleanup of its unreferenced copy");
         let _ = std::fs::remove_dir_all(&lib_a);
@@ -2433,6 +2436,7 @@ mod tests {
         tx.send(CommitMsg::Prepared { batch: Box::new(batch), cache }).unwrap();
         drop(tx);
         session.poll_immich_import();
+        session.finish_import_cleanup();
         assert!(!staging.exists(), "the abandoned run's staging folder is removed");
         assert!(copied[0].is_file(), "abandonment must not delete a file the catalog now points at");
         assert!(
@@ -2486,6 +2490,7 @@ mod tests {
         tx.send(CommitMsg::Prepared { batch: Box::new(batch), cache }).unwrap();
         drop(tx);
         session.poll_immich_import();
+        session.finish_import_cleanup();
 
         assert!(!staging.exists(), "the abandoned run's staging folder is removed");
         assert!(copied[0].is_file(), "retired cleanup must not delete a file a prepared Add batch will reference");
@@ -2548,10 +2553,12 @@ mod tests {
         tx.send(CommitMsg::Prepared { batch: Box::new(batch), cache }).unwrap();
         drop(tx);
         session.poll_immich_import();
+        session.finish_import_cleanup();
         assert!(copied[0].is_file(), "the live Add claim keeps the copy during cleanup");
 
         drop(add_batch);
         session.poll_immich_import();
+        session.finish_import_cleanup();
 
         assert!(!staging.exists(), "the abandoned run's staging folder is removed");
         assert!(!copied[0].exists(), "the last competing claim ended without cataloging the copy, so cleanup retries");
@@ -2607,7 +2614,10 @@ mod tests {
             add_finished_in_cleanup.store(finished, std::sync::atomic::Ordering::SeqCst);
         };
         let hooks = &crate::import::claims::hooks::CLEANUP_PAUSE;
-        crate::import::claims::hooks::with(hooks, claim_during_cleanup, || batch.discard_uncommitted(&session));
+        crate::import::claims::hooks::with(hooks, claim_during_cleanup, || {
+            batch.discard_uncommitted(&mut session);
+            session.finish_import_cleanup();
+        });
         let add_batch = add_thread.join().unwrap();
 
         assert!(gate_ran.load(std::sync::atomic::Ordering::SeqCst), "cleanup reached the interleaving point");

@@ -204,23 +204,30 @@ fn water(p: &P, x: f32, v: f32, wl: f32, calm: f32, above: &dyn Fn(f32, f32) -> 
 }
 
 pub fn render(kind: Kind, seed: u32, w: usize, h: usize) -> Rgb32f {
-    render_rows(kind, seed, w, h, true)
+    render_rows(kind, seed, w, h, true, samples(w, h))
 }
 
-/// [`render`] on the calling thread alone, without rayon: the same pixels, for a caller that must
-/// not run other queued work while it waits for rows (see `lightcraft_engine::demo`).
-pub fn render_serial(kind: Kind, seed: u32, w: usize, h: usize) -> Rgb32f {
-    render_rows(kind, seed, w, h, false)
+/// [`render`] for the photos the app opens. Without `parallel`, on the calling thread alone,
+/// without rayon: the same pixels, for a caller that must not run other queued work while it waits
+/// for rows (see `lightcraft_engine::demo`). A coverage build, where a sample takes several times
+/// as long, takes one sample a pixel.
+pub fn render_fitted(kind: Kind, seed: u32, w: usize, h: usize, parallel: bool) -> Rgb32f {
+    let ss = if cfg!(coverage) { 1 } else { samples(w, h) };
+    render_rows(kind, seed, w, h, parallel, ss)
 }
 
-fn render_rows(kind: Kind, seed: u32, w: usize, h: usize, parallel: bool) -> Rgb32f {
+/// Samples per pixel side: four samples a pixel smooth a small picture's edges.
+fn samples(w: usize, h: usize) -> usize {
+    if w * h <= 300_000 { 2 } else { 1 }
+}
+
+fn render_rows(kind: Kind, seed: u32, w: usize, h: usize, parallel: bool, ss: usize) -> Rgb32f {
     let mut img = Rgb32f::new(w, h);
     if w == 0 || h == 0 {
         return img;
     }
     let aspect = w as f32 / h as f32;
     let p = P { seed, aspect };
-    let ss = if w * h <= 300_000 { 2 } else { 1 };
     let to2020 = SRGB.to_space(&REC2020).to_f32();
     let paint = |(y, row): (usize, &mut [[f32; 3]])| {
         for (xi, px) in row.iter_mut().enumerate() {
@@ -241,7 +248,11 @@ fn render_rows(kind: Kind, seed: u32, w: usize, h: usize, parallel: bool) -> Rgb
             ];
         }
     };
-    if parallel {
+    // In a coverage build every thread counts into the same counters, for each noise sample of each pixel, and threads that
+    // paint at once slow each other down to less than one alone: one photo at a time, on one thread.
+    static PAINTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _painting = cfg!(coverage).then(|| PAINTING.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    if parallel && !cfg!(coverage) {
         img.data.par_chunks_mut(w).enumerate().for_each(paint);
     } else {
         img.data.chunks_mut(w).enumerate().for_each(paint);

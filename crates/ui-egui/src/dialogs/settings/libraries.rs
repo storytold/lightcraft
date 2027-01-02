@@ -473,6 +473,24 @@ mod tests {
         GivenUp::restore(&mut app);
         assert_eq!(std::mem::take(&mut app.waiting_import.files), ["a.jpg"]);
         assert!(can_switch_library(&app).is_ok());
+        // an import that has its files but has not started, with the choices made for it (issue #7455)
+        app.import = Some(crate::import::ImportTask::new(vec!["a.jpg".into()], json!({"mode": "copy"}), 0, false));
+        GivenUp::take(&mut app);
+        assert!(app.import.is_none() && can_switch_library(&app).is_err());
+        assert!(crate::import::start_paths(&mut app, vec!["b.jpg".into()]).is_err(), "no other import takes its place");
+        let folder = std::env::temp_dir();
+        assert!(crate::import::browse(&mut app, &folder.to_string_lossy(), None).is_err() && app.scan.is_none(), "nor one of a Local folder");
+        // (a camera's fetch cleans away staged files that the import may name)
+        let read = crate::camera_import::start(&mut app, "x", "X100T", None);
+        assert!(read.is_err() && app.camera.is_none(), "{read:?}");
+        app.ui.known_cards = Some(Vec::new());
+        let card = lightcraft_engine::devices::Device { name: "X100T".into(), path: String::new(), root: String::new(), camera: Some("x".into()) };
+        crate::import::cards_seen(&mut app, vec![card]);
+        assert_eq!(app.ui.known_cards.take(), Some(Vec::new()), "a camera connected now is asked about later");
+        GivenUp::restore(&mut app);
+        let import = format!("{:?}", app.import.take());
+        assert!(import.contains("a.jpg") && import.contains("copy"), "{import}");
+        assert!(can_switch_library(&app).is_ok());
         // the host's own opens
         app.host_import = HostImport::Pending;
         GivenUp::take(&mut app);
