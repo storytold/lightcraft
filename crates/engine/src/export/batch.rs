@@ -185,7 +185,7 @@ fn run_scheduled(
             }
             let (photo, name, guard, source_dir, subfolder) =
                 (item.photo, item.file_name.clone(), item.guard.clone(), item.source_dir.clone(), item.subfolder.clone());
-            let e = still_left(run_gated(item, None), placer.disk(), None);
+            let e = still_left(run_gated(item, None), placer, None);
             placer.place(photo, name, source_dir.as_deref(), Some(&subfolder), &guard, e)?;
         }
         return Ok(std::mem::take(&mut placer.out));
@@ -226,7 +226,7 @@ fn run_scheduled(
                 if !progress(BatchStep::Photo { done: i, name: &name }) {
                     break;
                 }
-                let e = still_left(queue.result(i), placer.disk(), queue.stages.as_ref());
+                let e = still_left(queue.result(i), placer, queue.stages.as_ref());
                 placer.place(photo, name, source_dir.as_deref(), Some(&subfolder), &guard, e)?;
             }
             Ok::<_, String>(())
@@ -271,9 +271,9 @@ fn run_gated(mut item: PreparedExport, stages: Option<&Stages>) -> Result<Made, 
 }
 
 /// Photo `made` when its turn comes: one that wasn't made for the files in its place is, if they have gone since.
-fn still_left(made: Result<Made, String>, disk: Disk<'_>, stages: Option<&Stages>) -> Result<Made, String> {
+fn still_left(made: Result<Made, String>, placer: &Placer<'_>, stages: Option<&Stages>) -> Result<Made, String> {
     match made {
-        Ok(Made::Left(left)) if !left.holds(disk) => run_gated(left.item, stages),
+        Ok(Made::Left(left)) if !placer.leaves(&left) => run_gated(left.item, stages),
         made => made,
     }
 }
@@ -496,11 +496,12 @@ mod tests {
         let check = |s: &mut crate::Session, change: &dyn Fn() -> std::io::Result<()>| {
             let mut items = prepare_batch(s, &ids, &options).unwrap();
             let mut write = crate::export::write_file;
-            Placer::new(&options, &to, &mut write, Disk::native(), false).look(&mut items, &mut || false);
-            let made = still_left(run_gated(items.remove(0), None), Disk::native(), None);
+            let mut placer = Placer::new(&options, &to, &mut write, Disk::native(), false);
+            placer.look(&mut items, &mut || false);
+            let made = still_left(run_gated(items.remove(0), None), &placer, None);
             assert!(matches!(made, Ok(Made::Left(_))));
             change().unwrap();
-            assert!(matches!(still_left(made, Disk::native(), None), Ok(Made::Files(..))));
+            assert!(matches!(still_left(made, &placer, None), Ok(Made::Files(..))));
         };
         check(&mut s, &equal_stamp);
         std::fs::write(&file, &ours).unwrap();
@@ -529,6 +530,60 @@ mod tests {
                 link(&moved, &at)
             });
         }
+    }
+
+    /// Skip leaves a photo unmade for the file in its place, whoever wrote it, and makes it after all when that file goes
+    /// before the photo's turn. Photos of one name are still told apart when the first is written, also in place of a file
+    /// that went.
+    #[test]
+    fn skip_makes_no_photo_whose_file_is_there() {
+        let dir = crate::tests::TestDir::new("export-skip-unmade");
+        let mut s = crate::Session::with_demo();
+        let ids: Vec<_> = s.visible().iter().copied().take(2).collect();
+        let options = |naming| ExportOptions::from_json(&json!({"format": "jpeg", "longEdge": 48, "conflict": "skip", "naming": naming}));
+        let to = Destination { dir: dir.to_string_lossy().into_owned(), exact: None };
+        let export = |s: &mut crate::Session, options: &ExportOptions, before_first: &dyn Fn()| {
+            let items = prepare_batch(s, &ids, options).unwrap();
+            let mut progress = |done: usize, _: &str| {
+                if done == 0 {
+                    before_first();
+                }
+                true
+            };
+            let mut write = crate::export::write_file;
+            let mut placer = Placer::new(options, &to, &mut write, Disk::native(), false);
+            super::run_batch_with(items, &mut placer, &mut progress, 1).unwrap()
+        };
+        let looked = |s: &mut crate::Session, options: &ExportOptions| {
+            let mut items = prepare_batch(s, &ids, options).unwrap();
+            let mut write = crate::export::write_file;
+            let mut placer = Placer::new(options, &to, &mut write, Disk::native(), false);
+            placer.look(&mut items, &mut || false);
+            items.into_iter().map(|item| still_left(run_gated(item, None), &placer, None)).collect::<Vec<_>>()
+        };
+
+        let each = options("{seq}");
+        let there = dir.join(&prepare_batch(&mut s, &ids, &each).unwrap()[0].file_name);
+        std::fs::write(&there, b"another program's").unwrap();
+        let made = looked(&mut s, &each);
+        assert!(matches!(made[..], [Ok(Made::Left(_)), Ok(Made::Files(..))]));
+        let files = export(&mut s, &each, &|| ());
+        let (skipped, written) = (files[0]["skipped"].as_str().unwrap(), files[1]["path"].as_str().unwrap());
+        assert_eq!((std::path::Path::new(skipped), files[0].get("reason")), (there.as_path(), None));
+        assert!(std::path::Path::new(written).is_file());
+        assert_eq!(std::fs::read(&there).unwrap(), b"another program's");
+
+        let first = made.into_iter().next().unwrap();
+        std::fs::remove_file(&there).unwrap();
+        let mut write = crate::export::write_file;
+        assert!(matches!(still_left(first, &Placer::new(&each, &to, &mut write, Disk::native(), false), None), Ok(Made::Files(..))));
+
+        let same = options("same");
+        let there = dir.join(&prepare_batch(&mut s, &ids, &same).unwrap()[0].file_name);
+        std::fs::write(&there, b"another program's").unwrap();
+        let files = export(&mut s, &same, &|| std::fs::remove_file(&there).unwrap());
+        assert!(files.iter().all(|f| f["path"].is_string()) && files[0]["path"] != files[1]["path"], "{files:?}");
+        assert!(looked(&mut s, &same).iter().all(|made| matches!(made, Ok(Made::Left(_)))));
     }
 
     #[test]

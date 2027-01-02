@@ -418,7 +418,8 @@ The `conflict` policy applies to both `path` and `dir`, including when a preset 
 Earlier versions silently replaced an existing file at an explicit `path`. Scripts that depend on
 replacement now need `"conflict": "overwrite"`. By default, `unique` keeps the existing file and
 tries `name-2.ext`, `name-3.ext` and so on. Read `files[].path` for the actual destination.
-With `skip`, a collision returns a `{"skipped": path}` entry.
+With `skip`, a collision returns a `{"skipped": path}` entry. The folder is checked before the
+photos are made, so one whose file is already there is not rendered.
 
 `update` exports a set again without touching what needn't be. The library keeps a record of the files its exports wrote
 (`exports.jsonl`: the path, a hash of the content, and a hash of what it was made from: the edit, options, metadata,

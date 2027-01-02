@@ -30,6 +30,11 @@
 - Backlit photos start darker than before. Exposure in Edit lifts them.
 - This is process V53. Photos converted before keep their look until you choose Update to Current Process.
 
+### Mac: slideshow exports and moves to a network share
+- On a Mac, exporting a slideshow to a folder on a network share (SMB) could fail at the very end with "Operation not
+  supported", after the whole video was rendered. So could moving photos there from another disk. Such a share refuses
+  the strictest way to write a file through to its disk, and LightCraft now uses the next best there (issue #7646).
+
 ### Convert Negative keeps the scene's color by default
 - A new conversion makes only the film's black and white points neutral (Measure: Scene Color in Advanced). Before, it
   also made each picture average gray, which gave night, flash and one-color scenes a cast. Neutral is still there
@@ -45,6 +50,11 @@
   than the shots around it, because there was too little contrast to learn the camera's look from. LightCraft now
   tries to learn it from what little contrast there is. A photo whose camera JPEG doesn't clearly match the raw still
   opens as before, and so do photos that already got their look from the JPEG (issue #7557).
+
+### Exporting again with Skip is quick
+- With "If file exists" set to Skip, a photo whose file is already in the folder is now skipped at once. Before,
+  LightCraft developed the whole photo first and then threw the result away, so adding a few missing photos to an
+  export took as long as making all of it (issue #7724).
 
 ### Your own fonts in the browser version
 - A site that hosts LightCraft can add fonts for album names, keywords and other interface text, for example Vazirmatn
@@ -101,6 +111,7 @@
 - `{camera}` in a file name, a subfolder or a slideshow caption now gives the name the Info panel shows: "Nikon Z 8"
   instead of "NIKON CORPORATION NIKON Z 8", "Canon EOS R5" instead of "Canon Canon EOS R5". Existing files keep their
   names. If your import folders contain `{camera}`, new imports go into a folder with the new name.
+- The filter bar's Camera list shows the plain names too, so its button no longer reads "NIKON CORPORATION NIK…".
 
 ### Set as Before uses the version you picked
 - With two versions of the same name, for example made from two "Exposure" steps, Set as Before on the newer one showed
@@ -155,6 +166,10 @@
   saving work on a full disk. Some libraries must be upgraded before they open: newer settings their old format can't
   protect, a damaged log, or different stated defaults.
 
+### Auto-Stack keeps a burst in order when the file numbers start over
+- A burst that ran from DSC_9999 on to DSC_0001 within one second was stacked with DSC_0001 first. When the camera
+  recorded the fraction of the second for every shot, they are now stacked in the order they were taken.
+
 ### Square Grid without captions
 - View ▸ Grid Info has None, which hides the text above each photo in Square Grid and gives the photo that room.
   The menu's check mark also shows None when captions are off in Settings.
@@ -178,6 +193,11 @@
   long end) now zooms the corrected photo in to fill the frame, as the cameras' own corrections do. It used to leave
   a curved empty border along the edges (issue #3547). Barrel corrections are unchanged. A photo whose profile was
   looked up earlier gets the new correction after Photo ▸ Reload from Disk.
+
+### Lens corrections for more Sigma lenses
+- A file that names its lens with Sigma's year code, such as 35mm F1.4 DG HSM | Art 012, now gets the profile the lens
+  database lists as Sigma 35mm f/1.4 DG HSM | A. Before, you had to pick it by hand (issue #5151).
+  Photos already in the library get it the next time the library opens.
 
 ### Fujifilm X-T5 film simulation looks
 - Open the profile browser on an X-T5 raw and choose from eleven colour film simulations under **X-T5 looks, fitted**,
@@ -828,6 +848,9 @@ when it ends, so use a library for command-line exports you want to update later
   Metadata from File, Reload from Disk, Auto Settings, Auto Fix, converting several negatives, measuring a roll and Find
   Similar Photos still applied their result when the `interaction` the call named ended while the files were being
   read. Nothing is applied now, and a message says why (issue #7246).
+- **The same now holds for Find Missing Photos and for redoing a Convert to DNG.** An agent's search in a folder or on
+  the other drives relinks nothing, and the redo stays available, when the `interaction` the call named ended meanwhile
+  (issues #7633 and #7634).
 
 ### Reading a folder's metadata keeps edits made meanwhile to virtual copies
 - While `folder.readMetadata` reads a folder in the background, an edit of a virtual copy whose photo's file has changed

@@ -179,7 +179,7 @@ fn exact_target_refusal(requested: &str, guard: &crate::originals::OriginalGuard
     guard.check(path)
 }
 
-/// Why [`Conflict::Update`] leaves a file as it is.
+/// Why [`Conflict::Update`] or [`Conflict::Skip`] leaves a file as it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Left {
     /// The photo would come out the same.
@@ -188,14 +188,18 @@ pub(super) enum Left {
     Changed,
     /// No export of this library is known to have written it.
     Unknown,
+    /// It is there, which is all that Skip asks.
+    Exists,
 }
 
 impl Left {
-    fn reason(self) -> &'static str {
+    /// What the result says; Skip has just one reason, which it doesn't name.
+    fn reason(self) -> Option<&'static str> {
         match self {
-            Self::UpToDate => "upToDate",
-            Self::Changed => "changed",
-            Self::Unknown => "unknown",
+            Self::UpToDate => Some("upToDate"),
+            Self::Changed => Some("changed"),
+            Self::Unknown => Some("unknown"),
+            Self::Exists => None,
         }
     }
 }
@@ -228,13 +232,16 @@ impl LeftAlone {
     /// changed elsewhere unchanged again and the others still of no known export, and none with a name that another photo's
     /// export took since, also with the same content: photos before it may take long.
     pub(super) fn holds(&self, disk: Disk<'_>) -> bool {
+        if self.why == Left::Exists {
+            return self.requested.iter().any(|f| (disk.exists)(f));
+        }
         let known = &self.item.known;
         let _folder = self.files.first().and_then(|image| hold_folder(image));
         known.refresh();
         let busy = self.requested.iter().any(|f| (disk.exists)(f));
         let Ok(written) = known.target(&self.requested, disk, self.item.photo, busy) else { return false };
         match self.why {
-            Left::Unknown => written.is_none() && self.files.iter().any(|f| (disk.exists)(f)),
+            Left::Unknown | Left::Exists => written.is_none() && self.files.iter().any(|f| (disk.exists)(f)),
             Left::UpToDate | Left::Changed => {
                 let Some(written) = written else { return false };
                 let files = written.protected_files(&self.requested);
@@ -251,10 +258,12 @@ fn stamps(files: &[String]) -> Vec<Option<FileStamp>> {
     files.iter().map(|f| FileStamp::read(f)).collect()
 }
 
-/// What [`Conflict::Update`] finds in a photo's place before the photo is made.
+/// What [`Conflict::Update`] or [`Conflict::Skip`] finds in a photo's place before the photo is made.
 pub(super) struct Found {
     /// The names of the image and its sidecars.
     files: Vec<String>,
+    /// Whether they stay whatever they are ([`Conflict::Skip`]).
+    skip: bool,
 }
 
 /// Why the files are left alone without making the photo.
@@ -266,9 +275,13 @@ fn verdict(written: &Written, files: &[String], required: usize, made_from: Made
 }
 
 impl PreparedExport {
-    /// What Update found in the photo's place, when that is left alone without making the photo from `made_from`.
+    /// What Update or Skip found in the photo's place, when that is left alone without making the photo from `made_from`.
     pub(super) fn left_alone(mut self, made_from: MadeFrom, disk: Disk<'_>) -> Result<Made, Box<Self>> {
-        let Some(Found { files: requested }) = self.found.take() else { return Err(Box::new(self)) };
+        let Some(Found { files: requested, skip }) = self.found.take() else { return Err(Box::new(self)) };
+        if skip {
+            let left = LeftAlone { files: requested.clone(), requested, made_from, stamps: Vec::new(), why: Left::Exists, item: self };
+            return if left.holds(disk) { Ok(Made::Left(Box::new(left))) } else { Err(Box::new(left.item)) };
+        }
         let _folder = requested.first().and_then(|image| hold_folder(image));
         // Another export of the library may have written the files since the look.
         self.known.refresh();
@@ -587,21 +600,26 @@ impl<'a> Placer<'a> {
         Placer { o, to, taken, known, recorded: 0, out: Vec::new(), placed: 0, published: Vec::new(), write, disk, stop_on_error }
     }
 
-    pub(super) fn disk(&self) -> Disk<'a> {
-        self.disk
+    /// Whether photo `left` stays unmade when its turn comes: [`LeftAlone::holds`], and under Skip the file in its place
+    /// is none this batch wrote, since the one found there went, for another photo of the same name.
+    pub(super) fn leaves(&self, left: &LeftAlone) -> bool {
+        left.holds(self.disk) && (left.why != Left::Exists || !left.requested.iter().any(|f| self.taken.has(self.disk, f)))
     }
 
-    /// Under [`Conflict::Update`], look what is in each photo's place before any is made: one whose file is up to date
-    /// needn't be, nor one whose file stays anyway. [`Placer::place`] decides again on what it finds then.
+    /// Under [`Conflict::Update`] and [`Conflict::Skip`], look what is in each photo's place before any is made: one whose
+    /// file is up to date needn't be, nor one whose file stays anyway. [`Placer::place`] decides again on what it finds then.
     pub(super) fn look(&mut self, items: &mut [PreparedExport], cancelled: &mut dyn FnMut() -> bool) -> bool {
         self.known = items.first().map(|item| item.known.clone()).unwrap_or_default();
-        if self.o.conflict != Conflict::Update {
+        let skip = self.o.conflict == Conflict::Skip;
+        if !skip && self.o.conflict != Conflict::Update {
             return true;
         }
         if cancelled() {
             return false;
         }
-        self.known.refresh();
+        if !skip {
+            self.known.refresh();
+        }
         let is_separator = path_separator(self.disk);
         let mut taken = Names::default();
         for item in items {
@@ -618,6 +636,20 @@ impl<'a> Placer<'a> {
                     Err(_) => continue,
                 },
             };
+            if skip {
+                // (a photo whose name another of the batch takes is numbered when that one is written, if it is)
+                let files = group(&requested, item.sidecars().iter().copied(), is_separator);
+                // (an image that would be its own sidecar is refused, whether it is there or not)
+                if files[1..].iter().any(|f| f.eq_ignore_ascii_case(&requested)) || files.iter().any(|f| taken.has(self.disk, f)) {
+                    continue;
+                }
+                if files.iter().any(|f| (self.disk.exists)(f)) {
+                    item.found = Some(Found { files, skip });
+                } else {
+                    files.iter().for_each(|f| taken.add(f));
+                }
+                continue;
+            }
             for (suffix, file) in numbered(&requested, is_separator, taken.start(&requested)) {
                 if cancelled() {
                     return false;
@@ -637,7 +669,7 @@ impl<'a> Placer<'a> {
                     None => files.iter().for_each(|f| taken.add(f)),
                 }
                 if busy || written.is_some() {
-                    item.found = Some(Found { files });
+                    item.found = Some(Found { files, skip });
                 }
                 break;
             }
@@ -702,8 +734,12 @@ impl<'a> Placer<'a> {
                 // (a photo that wasn't made never gets to the check before writing)
                 match exact.map_or(Ok(()), |path| exact_target_refusal(path, guard, is_separator)) {
                     Ok(()) => {
-                        self.taken.add_left(&left.files, left.why);
-                        self.out.push(json!({"skipped": left.files.first(), "reason": left.why.reason()}));
+                        let mut entry = json!({"skipped": left.files.first()});
+                        if let Some(reason) = left.why.reason() {
+                            self.taken.add_left(&left.files, left.why);
+                            entry["reason"] = json!(reason);
+                        }
+                        self.out.push(entry);
                     }
                     Err(err) if self.stop_on_error => return Err(err),
                     Err(err) => self.out.push(json!({"photo": photo.0, "file": exact, "error": err})),
