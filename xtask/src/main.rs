@@ -48,7 +48,8 @@ commands:
                   pack square PNGs (<= 256 px) into a Windows .ico (see packaging/icons.sh)
   layers          enforce the crate dependency layering (plan/architecture.md §3)
   roots           every production crate root carries #![forbid(unsafe_code)] and the six-lint
-                  deny list (AGENTS.md; crates/sysmem, wincolor and cameras are exempt from the forbid only)
+                  deny list (AGENTS.md; crates/sysmem, wincolor, cameras and recycle are exempt
+                  from the forbid only)
   widgets [--list | --write]
                   hold the desktop's design-system findings (literal sizes, named colour constants, style
                   changes, stock tooltips) at the counts in design-lint.baseline.toml, which may fall and

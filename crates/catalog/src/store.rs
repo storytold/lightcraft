@@ -10,6 +10,7 @@ use std::io;
 #[cfg(windows)]
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 
 use crate::opened_folder::OpenedFolder;
@@ -21,6 +22,103 @@ const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 #[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
+/// What the name of the file [`Store::check_writes`] writes and removes starts with. It only takes a name that is free:
+/// a file that is there already isn't its own.
+const CHECK: &str = "catalog.check";
+/// How much of it a folder must have room for.
+#[cfg(not(target_arch = "wasm32"))]
+const CHECK_BYTES: usize = 64 << 10;
+
+/// An answer that is there already.
+fn answered(r: io::Result<()>) -> Receiver<io::Result<()>> {
+    let (tx, answer) = channel();
+    let _ = tx.send(r);
+    answer
+}
+
+/// The answer to [`Store::check_writes`], which can take as long as the drive does.
+#[derive(Debug)]
+pub struct WriteCheck {
+    answer: Receiver<io::Result<()>>,
+    /// When it was asked. Dropped with the check, which tells a thread still at it that no one waits for the answer.
+    asked: Arc<web_time::Instant>,
+}
+
+impl WriteCheck {
+    /// How long an answer may take: a drive that needs longer isn't one to start on.
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// A check, and where its answer goes.
+    pub fn new() -> (Sender<io::Result<()>>, WriteCheck) {
+        let (tx, answer) = channel();
+        (tx, WriteCheck { answer, asked: Arc::new(web_time::Instant::now()) })
+    }
+
+    /// A check that is answered already.
+    fn answered(r: io::Result<()>) -> WriteCheck {
+        WriteCheck { answer: answered(r), asked: Arc::new(web_time::Instant::now()) }
+    }
+
+    /// The answer, once there is one (never waits; ask no more once it came).
+    pub fn poll(&self) -> Option<io::Result<()>> {
+        match self.answer.try_recv() {
+            Ok(r) => Some(r),
+            Err(TryRecvError::Disconnected) => Some(Err(io::Error::other("the check of the library's folder stopped"))),
+            Err(TryRecvError::Empty) if self.asked.elapsed() > Self::WAIT => {
+                Some(Err(io::Error::new(io::ErrorKind::TimedOut, "the drive took over a minute to write to the library's folder")))
+            }
+            Err(TryRecvError::Empty) => None,
+        }
+    }
+}
+
+/// Whether the catalog can be saved in the folder now, on the caller's thread: its `log` opens for writing (a missing one
+/// is made by the first append), and a new file can be written, synced and removed. The drive can take any time to get
+/// there: once `asked` is gone (the check was dropped, the library may be closed), no file is made.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn try_write(folder: &OpenedFolder, log: &Path, asked: &std::sync::Weak<web_time::Instant>) -> io::Result<()> {
+    use std::io::Write;
+    folder.check()?;
+    crate::fault::check(folder.path(), crate::fault::Step::Write)?;
+    // (as an append opens it; nothing is written. Looked at twice: the log's thread may be replacing the file just now)
+    let open_log = || crate::safe_file::open_regular(log, std::fs::OpenOptions::new().write(true));
+    open_log().or_else(|_| open_log())?;
+    if asked.strong_count() == 0 {
+        return Err(io::Error::other("the check of the library's folder was dropped"));
+    }
+    let (tmp, mut file) = create_check_file(folder.path())?;
+    let written = file
+        .write_all(&vec![0; CHECK_BYTES])
+        .and_then(|()| crate::fault::check(folder.path(), crate::fault::Step::Sync))
+        .and_then(|()| crate::safe_file::sync_file(&file));
+    let removed = discard_staging(folder, &tmp, &file);
+    written?;
+    removed?;
+    // (on Windows it goes as the handle closes; one that a virus scanner still has open can't be looked at)
+    drop(file);
+    if std::fs::symlink_metadata(&tmp).is_ok() {
+        return Err(io::Error::other(format!("{} can't be removed again", tmp.display())));
+    }
+    Ok(())
+}
+
+/// A new file in `dir` under a name of its own: one that exists, whoever made it, is never opened or removed.
+#[cfg(not(target_arch = "wasm32"))]
+fn create_check_file(dir: &Path) -> io::Result<(PathBuf, std::fs::File)> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut taken = None;
+    for _ in 0..100 {
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = dir.join(format!("{CHECK}-{}-{n}.tmp", std::process::id()));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => return Ok((tmp, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => taken = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(taken.unwrap_or_else(|| io::ErrorKind::AlreadyExists.into()))
+}
+
 /// Waits for a requested catalog log flush. It can be moved to a worker.
 pub type FlushLog = Box<dyn FnOnce() -> io::Result<()> + Send>;
 
@@ -29,7 +127,7 @@ pub trait Store: Send {
     /// The whole file, or `None` if it doesn't exist.
     fn read(&mut self, name: &str) -> io::Result<Option<Vec<u8>>>;
     /// Replace a file atomically: after a crash either the old or the new content is visible,
-    /// never a mix (native: write temp + fsync + rename + fsync directory).
+    /// never a mix (native: write temp + fsync + rename + best-effort directory flush).
     fn write_atomic(&mut self, name: &str, data: &[u8]) -> io::Result<()>;
     /// The length of a file, or `None` if it doesn't exist. The default reads it whole; a store
     /// that can say it without reading ([`FsStore`], [`MemStore`]) overrides it.
@@ -72,11 +170,18 @@ pub trait Store: Send {
         self.write_atomic(name, &buf)?;
         Ok(buf.len() as u64)
     }
+    /// [`Store::write_atomic`] without waiting for the drive: the answer comes once it is done. What is appended to the
+    /// file before then comes after `data`, or after what was there if the write fails. ([`FsStore`] does the log's on
+    /// the log's own thread; the default writes before it returns.)
+    fn write_atomic_later(&mut self, name: &str, data: &[u8]) -> Receiver<io::Result<()>> {
+        answered(self.write_atomic(name, data))
+    }
     /// Append and make durable (fsync): before returning, or, natively, by the store's own log
     /// thread right after ([`FsStore`]: a write that fails is returned by a later append, and a
     /// read through the store sees every byte handed over). On an error, part of `data` may have
     /// been written (a full disk, a dropped network share): the journal cuts the file back to its
-    /// previous length with [`Store::truncate`] before appending again.
+    /// previous length with [`Store::truncate`] before appending again. (Not when [`FsStore`]'s
+    /// log thread refuses the append: it took none of `data`.)
     fn append(&mut self, name: &str, data: &[u8]) -> io::Result<()>;
     /// Cut a file to `len` bytes (drop a torn tail before appending again). A missing file is
     /// left missing.
@@ -118,6 +223,28 @@ pub trait Store: Send {
     fn unwritten(&self) -> Option<(usize, String)> {
         None
     }
+    /// Whether the next [`Store::append`] could keep its caller waiting for the drive: [`FsStore`] opens the log on the
+    /// caller's thread before its own thread takes over. Never waits.
+    fn append_waits(&self) -> bool {
+        false
+    }
+    /// Ask whether the store takes writes now, after everything handed over before. No file of the catalog is touched.
+    /// [`FsStore`] answers from another thread; the default writes a file and removes it before it returns.
+    fn check_writes(&mut self) -> WriteCheck {
+        let mut write = || {
+            self.flush()?;
+            let mut name = CHECK.to_string();
+            let mut n = 0u32;
+            while self.len(&name)?.is_some() {
+                n += 1;
+                name = format!("{CHECK}-{n}");
+            }
+            self.write_atomic(&name, &[])?;
+            let _ = self.remove(&name);
+            Ok(())
+        };
+        WriteCheck::answered(write())
+    }
     /// Whether an append writes only the new bytes (a file, a network share). A store whose append rewrites the
     /// whole file (the browser's: IndexedDB keeps a file as one value, OPFS copies the file it extends) says
     /// `false`: a long log costs it the log's length on every save, so the journal compacts by length alone
@@ -142,6 +269,18 @@ pub trait Store: Send {
     fn has_folder(&mut self, name: &str) -> io::Result<bool> {
         let _ = name;
         Ok(false)
+    }
+}
+
+/// Whether a failed [`Store::append`] may have left part of its data behind: all but the log thread's refusal, which
+/// takes none of it.
+pub(crate) fn may_have_written(e: &io::Error) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    return !crate::log_writer::refused(e);
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = e;
+        true
     }
 }
 
@@ -180,7 +319,7 @@ pub(crate) fn rollback_torn(file: &mut Option<std::fs::File>, good: u64) -> io::
             return Err(io::Error::other("the failed log was shortened: a snapshot must replace it"));
         }
         f.set_len(good)?;
-        f.sync_data()?;
+        crate::safe_file::sync_data_file(f)?;
         *file = None;
     }
     Ok(())
@@ -314,11 +453,7 @@ impl FsStore {
     }
 
     fn sync_dir(&self) {
-        // Makes the rename durable on POSIX; opening a directory fails on Windows (where
-        // `rename` is already journaled by NTFS), so errors are ignored.
-        if let Ok(d) = std::fs::File::open(&self.dir) {
-            let _ = d.sync_all();
-        }
+        crate::safe_file::sync_dir(&self.dir);
     }
 }
 
@@ -352,21 +487,20 @@ pub(crate) fn check_staging(folder: &OpenedFolder, path: &Path, file: &std::fs::
 /// Remove the staging file of a save that failed, unless the folder or the name came to belong to another save. Where
 /// Windows gives no file IDs, any plain file at the name counts as ours, as in [`check_staging`]. On Windows it goes by
 /// its handle, when the caller's handle closes, so a file that takes the name between the check and the removal is
-/// safe; only where that is refused and the volume gives no file ID is it removed by name.
-pub(crate) fn discard_staging(folder: &OpenedFolder, path: &Path, file: &std::fs::File) {
-    let ours = check_staging(folder, path, file).is_ok();
+/// safe; only where that is refused and the volume gives no file ID is it removed by name. An error says that the file may
+/// still be there.
+pub(crate) fn discard_staging(folder: &OpenedFolder, path: &Path, file: &std::fs::File) -> io::Result<()> {
+    check_staging(folder, path, file)?;
     #[cfg(windows)]
-    let ours =
-        ours && (crate::safe_file::open_file_id(file).is_none() || check_held_file(path, file, "the snapshot staging file was replaced").is_ok());
-    if !ours {
-        return;
-    }
-    #[cfg(windows)]
-    if crate::safe_file::discard_open_output(file).is_err() && crate::safe_file::open_file_id(file).is_none() {
-        let _ = std::fs::remove_file(path);
+    {
+        let has_id = crate::safe_file::open_file_id(file).is_some();
+        if has_id {
+            check_held_file(path, file, "the snapshot staging file was replaced")?;
+        }
+        crate::safe_file::discard_open_output(file).or_else(|e| if has_id { Err(e) } else { std::fs::remove_file(path) })
     }
     #[cfg(not(windows))]
-    let _ = std::fs::remove_file(path);
+    std::fs::remove_file(path)
 }
 
 /// Check that `path` still names the regular file held open by the caller.
@@ -441,28 +575,38 @@ impl Store for FsStore {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(w) = self.log_for(name) {
             // (after the appends handed over before)
-            w.replace(data)?;
-            self.sync_dir();
-            return Ok(());
+            return w.replace(data);
         }
         self.folder.check()?;
         let tmp = self.path(&format!("{name}.tmp"));
         let mut f = create_staging(&tmp)?;
         let staged = (|| {
             f.write_all(data)?;
-            f.sync_all()?;
+            crate::safe_file::sync_file(&f)?;
             check_staging(&self.folder, &tmp, &f)?;
             crate::safe_file::rename_over(&tmp, &self.path(name), Some(&f))
         })();
         if let Err(e) = staged {
             // no staging file is left beside the library (a kept copy is all or nothing), unless it is no longer ours: a
             // folder or a name that came to belong to another save keeps its file
-            discard_staging(&self.folder, &tmp, &f);
+            let _ = discard_staging(&self.folder, &tmp, &f);
             return Err(e);
         }
         self.sync_dir();
         self.reset_sync_log(name, data.len() as u64);
         Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn write_atomic_later(&mut self, name: &str, data: &[u8]) -> Receiver<io::Result<()>> {
+        // (a log nothing was appended to yet gets its thread here)
+        if name == crate::journal::LOG && self.log.is_none() && self.sync_log.is_none() && !crate::fault::on_caller(&self.dir) {
+            self.log = crate::log_writer::LogWriter::start(self.folder.clone(), name, self.known_log_len);
+        }
+        match self.log_for(name) {
+            Some(w) => w.replace_later(data).unwrap_or_else(|e| answered(Err(e))),
+            None => answered(self.write_atomic(name, data)),
+        }
     }
 
     fn len(&mut self, name: &str) -> io::Result<Option<u64>> {
@@ -489,7 +633,7 @@ impl Store for FsStore {
         self.folder.check()?;
         // A retry may find a complete copy whose directory entry was never synced.
         #[cfg(unix)]
-        std::fs::File::open(&self.dir)?.sync_all()?;
+        crate::safe_file::sync_file(&std::fs::File::open(&self.dir)?)?;
         Ok(())
     }
 
@@ -501,7 +645,6 @@ impl Store for FsStore {
             let mut buf = Vec::new();
             fill(&mut buf)?;
             w.replace(&buf)?;
-            self.sync_dir();
             return Ok(buf.len() as u64);
         }
         self.folder.check()?;
@@ -513,20 +656,20 @@ impl Store for FsStore {
             w.flush()?;
             let n = w.n;
             drop(w);
-            file.sync_all()?;
+            crate::safe_file::sync_file(&file)?;
             Ok(n)
         })();
         let n = match written {
             Ok(n) => n,
             Err(e) => {
-                discard_staging(&self.folder, &tmp, &file);
+                let _ = discard_staging(&self.folder, &tmp, &file);
                 return Err(e);
             }
         };
         check_staging(&self.folder, &tmp, &file)?;
         if let Err(e) = crate::safe_file::rename_over(&tmp, &self.path(name), Some(&file)) {
             // (as in `write_atomic`: the staging file goes unless it came to belong to another save)
-            discard_staging(&self.folder, &tmp, &file);
+            let _ = discard_staging(&self.folder, &tmp, &file);
             return Err(e);
         }
         self.sync_dir();
@@ -583,9 +726,9 @@ impl Store for FsStore {
         let written = crate::fault::check(&self.dir, crate::fault::Step::Write)
             .and_then(|()| f.write_all(data))
             .and_then(|()| crate::fault::check(&self.dir, crate::fault::Step::Sync))
-            .and_then(|()| f.sync_data());
+            .and_then(|()| crate::safe_file::sync_data_file(&f));
         #[cfg(target_arch = "wasm32")]
-        let written = f.write_all(data).and_then(|()| f.sync_data());
+        let written = f.write_all(data).and_then(|()| crate::safe_file::sync_data_file(&f));
         if name == crate::journal::LOG
             && let Some(log) = self.sync_log.as_mut()
         {
@@ -623,7 +766,7 @@ impl Store for FsStore {
             check_log_len(f.metadata()?.len(), good)?;
         }
         f.set_len(len)?;
-        f.sync_all()?;
+        crate::safe_file::sync_file(&f)?;
         self.reset_sync_log(name, len);
         Ok(())
     }
@@ -674,8 +817,33 @@ impl Store for FsStore {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    fn check_writes(&mut self) -> WriteCheck {
+        // (the log's thread only says when what it was handed is written. A drive that stalls would keep it from its next
+        // flush, and quitting or closing the library from ending, so the folder is tried on a thread nothing waits for)
+        let flushed = match self.flush_later() {
+            Ok(flushed) => flushed,
+            Err(e) => return WriteCheck::answered(Err(e)),
+        };
+        let (tx, check) = WriteCheck::new();
+        let (folder, log, asked) = (self.folder.clone(), self.path(crate::journal::LOG), Arc::downgrade(&check.asked));
+        let started = std::thread::Builder::new().name("catalog-check".into()).spawn(move || {
+            let _ = tx.send(flushed().and_then(|()| try_write(&folder, &log, &asked)));
+        });
+        match started {
+            Ok(_) => check,
+            Err(e) => WriteCheck::answered(Err(e)),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn unwritten(&self) -> Option<(usize, String)> {
         self.log.as_ref().and_then(|w| w.unwritten())
+    }
+
+    /// (also where no thread could start: every append is then the caller's)
+    #[cfg(not(target_arch = "wasm32"))]
+    fn append_waits(&self) -> bool {
+        self.log.is_none()
     }
 
     fn has_folder(&mut self, name: &str) -> io::Result<bool> {

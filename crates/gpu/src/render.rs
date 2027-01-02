@@ -339,21 +339,20 @@ impl<'a> Cx<'a> {
     /// [`FLUSH_INVOCATIONS`]: long submissions are what GPU watchdogs reset (Windows TDR, the
     /// i915 hang check; issue #78's iGPU spent seconds on an export recorded as one submission),
     /// and buffers dropped by earlier work become reusable by later work (lower peak memory).
+    ///
+    /// What a failed render recorded is dropped unfinished: it may copy from a placeholder smaller than the
+    /// copy, which wgpu reports on `finish` as an error of its own, and that would stop the GPU.
     pub fn flush(&mut self) {
         self.pending = 0;
         if let Some(enc) = self.enc.take() {
-            self.gpu.submit([enc.finish()]);
+            self.gpu.submit((!crate::ctx::failed()).then(|| enc.finish()));
         }
         self.held.clear();
     }
 
     /// Submit what is recorded and wait for it (profiling only: stage timings).
     pub fn sync(&mut self) {
-        self.pending = 0;
-        if let Some(enc) = self.enc.take() {
-            self.gpu.submit([enc.finish()]);
-        }
-        self.held.clear();
+        self.flush();
         let _ = self.gpu.poll(wgpu::PollType::wait_indefinitely());
     }
 
@@ -1377,12 +1376,11 @@ impl Finish {
         if let Some(d) = req.display.as_ref().filter(|_| !deep) {
             fp.for_display(d, req.proof);
         }
-        // each evaluated mask's own Point Color samples and local Curve, in the order of `terms`
+        // IDs and local Curves in the order of `terms`; the packer looks up Point Color by ID.
         let evaluated = || lightcraft_pipeline::masks::evaluated(&plan.settings.masks, &plan.frame, plan.w, plan.h);
-        let mask_points: Vec<&[lightcraft_pipeline::colorops::PointK]> =
-            evaluated().map(|m| fp.mask_points.iter().find(|(id, _)| *id == m.id).map_or(&[][..], |(_, k)| k.as_slice())).collect();
+        let mask_ids: Vec<u32> = evaluated().map(|m| m.id).collect();
         let curves: Vec<_> = evaluated().map(|m| local_curve_luts(&m.curve)).collect();
-        let masks = MaskTables { terms, points: &mask_points, curves: &curves };
+        let masks = MaskTables { terms, ids: &mask_ids, curves: &curves };
         let (p, aux) = finish_block(&fp, &masks, present, req.depth, cx.grid_groups, plan.haze.as_deref());
         if crate::ctx::failed() {
             return None; // a malformed parameter block failed the render: the CPU fallback redoes it

@@ -1417,6 +1417,50 @@ fn a_persons_page_shows_their_faces_and_back_returns_to_everyone() {
     assert_eq!(h.request("engine.execute", json!({"command": "view.person", "params": {"name": "  "}}), t)["ok"], false);
 }
 
+#[test]
+fn automation_refreshes_a_completed_person_page_after_changing_odd_face_matching() {
+    let mut h = demo([1400.0, 900.0]);
+    let t = Duration::from_secs(10);
+    let dir = std::env::temp_dir().join(format!("lc-ui-face-matching-command-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    h.app.session.face_models_dir = Some(dir.clone());
+    let id = h.app.session.active().unwrap();
+    let mut meta = h.app.session.catalog.photo(id).unwrap().meta.clone();
+    meta.regions = vec![lightcraft_meta::Region {
+        rect: lightcraft_geom::Rect { x0: 0.25, y0: 0.2, x1: 0.55, y1: 0.6 },
+        kind: lightcraft_meta::RegionKind::Face,
+        name: Some("Jane Doe".into()),
+        description: None,
+    }];
+    h.app.session.commit("setup", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    assert_eq!(h.request("engine.execute", json!({"command": "view.person", "params": {"name": "Jane Doe"}}), t)["ok"], true);
+    h.step();
+    let page = |h: &Headless| h.app.caches.person_page.as_ref().unwrap().4.clone();
+    let before = page(&h);
+    assert!(!before.updating && before.pending == 0 && before.total == 1);
+    let stamp = (h.app.session.catalog.revision, h.app.session.face_index_generation());
+    let epoch = h.app.caches.faces_epoch;
+    let matching = |h: &mut Headless, params| h.request("engine.execute", json!({"command": "faces.matching", "params": params}), t);
+    assert_eq!(matching(&mut h, json!({}))["result"]["skipOdd"], false);
+    assert_eq!(matching(&mut h, json!({"skipOdd": "yes"}))["ok"], false);
+    assert!(Arc::ptr_eq(&before, &page(&h)), "reads and refusals keep the displayed page");
+    assert_eq!(h.app.caches.faces_epoch, epoch);
+    assert_eq!(matching(&mut h, json!({"skipOdd": true}))["result"]["skipOdd"], true);
+    h.step();
+    assert_eq!((h.app.session.catalog.revision, h.app.session.face_index_generation()), stamp);
+    let refreshed = page(&h);
+    assert!(!Arc::ptr_eq(&before, &refreshed), "the displayed page is requested again");
+    assert_ne!(h.app.caches.faces_epoch, epoch, "the settings list is invalidated too");
+
+    let mut other = lightcraft_engine::Session::new();
+    other.face_models_dir = Some(dir.clone());
+    other.execute("faces.matching", &json!({"skipOdd": false})).unwrap();
+    h.time += 1.0;
+    h.step();
+    assert!(!Arc::ptr_eq(&refreshed, &page(&h)), "the next settings poll also sees another session's change");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A person's More grid confirms a score-bounded batch through either ↑ or the focused tile's A key. Both
 /// routes use one undo step and leave hidden, lower-score and already named faces alone.
 #[test]

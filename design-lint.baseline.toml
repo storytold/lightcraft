@@ -177,7 +177,7 @@ style-mutation = 1
 "literal-size/vec2" = 2
 
 ["crates/ui-egui/src/icons.rs"]
-"literal-size/corner-radius" = 20
+"literal-size/corner-radius" = 21
 
 ["crates/ui-egui/src/immich.rs"]
 "literal-size/add-space" = 1
@@ -212,6 +212,7 @@ style-mutation = 1
 "literal-size/add-space" = 1
 "literal-size/corner-radius" = 1
 "literal-size/vec2" = 20
+"raw-colour/const" = 1
 style-mutation = 3
 
 ["crates/ui-egui/src/panels/bottombar/sort_popup_external_20261119.rs"]
@@ -320,8 +321,8 @@ style-mutation = 2
 
 ["crates/ui-egui/src/panels/edit/grading.rs"]
 "literal-size/corner-radius" = 2
-"literal-size/stroke" = 8
-"literal-size/vec2" = 7
+"literal-size/stroke" = 9
+"literal-size/vec2" = 8
 style-mutation = 1
 
 ["crates/ui-egui/src/panels/edit/hdr_flow.rs"]
@@ -494,9 +495,9 @@ style-mutation = 1
 ["crates/ui-egui/src/panels/people.rs"]
 "literal-size/corner-radius" = 3
 "literal-size/stroke" = 2
-"literal-size/vec2" = 4
+"literal-size/vec2" = 5
 "raw-colour/const" = 3
-"tooltip/stock" = 1
+"tooltip/stock" = 2
 
 ["crates/ui-egui/src/panels/person.rs"]
 "literal-size/add-space" = 2

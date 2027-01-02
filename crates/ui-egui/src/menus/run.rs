@@ -725,16 +725,22 @@ fn ui_commands_1(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             Ok(Value::Null)
         }
         "view.gridInfo" => {
-            // {info?: filename | exposure | date} (cycles when omitted)
+            // {info?: filename | exposure | date | none} (cycles when omitted)
             let next = match p.get("info").and_then(Value::as_str) {
-                Some(i @ ("filename" | "exposure" | "date")) => i.to_string(),
-                Some(other) => return Some(Err(format!("view.gridInfo: unknown `{other}` (filename|exposure|date)"))),
-                None => match app.ui.grid_info.as_str() {
+                Some(i @ ("filename" | "exposure" | "date" | "none")) => i.to_string(),
+                Some(other) => return Some(Err(format!("view.gridInfo: unknown `{other}` (filename|exposure|date|none)"))),
+                None => match app.ui.grid_caption() {
+                    "none" => "filename".into(),
                     "filename" => "exposure".into(),
                     "exposure" => "date".into(),
-                    _ => "filename".into(),
+                    _ => "none".into(),
                 },
             };
+            // None is the captions' own switch (Settings ▸ Display); Photo Grid already shows none
+            if next == "none" {
+                app.ui.show_filenames = false;
+                return Some(Ok(json!({"info": next})));
+            }
             app.ui.grid_info = next;
             app.ui.show_filenames = true;
             // the caption is drawn on Square Grid cells only: from Photo Grid, show it there
@@ -789,6 +795,22 @@ fn ui_commands_1(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             }
         }
         "view.secondWindow" => bool_param(id, p, "show").and_then(|show| crate::panels::second::configure(app, p, show)),
+        // {by?: "photos" | "name"}: how the Named People cards are sorted; without `by` it switches between the two
+        "people.sort" => {
+            let by = match p.get("by") {
+                None | Some(Value::Null) => Ok(match app.ui.people_sort {
+                    crate::state::PeopleSort::Photos => crate::state::PeopleSort::Name,
+                    crate::state::PeopleSort::Name => crate::state::PeopleSort::Photos,
+                }),
+                Some(v) => {
+                    v.as_str().and_then(crate::state::PeopleSort::parse).ok_or_else(|| format!("{id}: `by` must be \"photos\" or \"name\", not {v}"))
+                }
+            };
+            by.map(|by| {
+                app.ui.people_sort = by;
+                json!({"by": by.as_str()})
+            })
+        }
         "view.photoCounts" => {
             app.ui.show_counts = p.get("show").and_then(Value::as_bool).unwrap_or(!app.ui.show_counts);
             Ok(json!({"show": app.ui.show_counts}))
@@ -913,7 +935,7 @@ fn ui_commands_2(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             app.ui.person_from = None;
             app.ui.view = ViewMode::People;
             // and the source they come from (null: the whole library)
-            let people = app.caches.people(&app.session).len();
+            let people = app.caches.people_sorted(&app.session, app.ui.people_sort).len();
             let source = app.session.people_follow_source().then(|| crate::i18n::source_title(&app.session));
             Ok(json!({"people": people, "source": source}))
         }

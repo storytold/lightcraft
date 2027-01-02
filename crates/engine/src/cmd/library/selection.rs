@@ -259,7 +259,7 @@ pub(super) fn step(s: &mut Session, d: isize) -> Result<Value> {
     };
     let id = vis[next];
     // The next lookup already has the destination, even when a row step goes far.
-    s.visible_position = Some((generation, id, next));
+    s.visible_position = Some((generation, id, Some(next)));
     s.selection = Selection::single(id);
     s.active_mask = None;
     s.active_spot = None;
