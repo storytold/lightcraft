@@ -4066,7 +4066,7 @@ fn black_and_white_jpegs_are_recognised() {
     toned.map_in_place(|p| [p[0] * 1.08, p[1], p[2] * 0.85]);
     assert!(!monochrome(&toned));
     assert!(!monochrome(&Rgb32f::new(8, 8)), "too small to tell");
-    // the check reads pixels, not the picture style: a colour JPEG whose pixels are all grey within 0.002 counts
+    // the check reads pixels, not the picture style: a colour JPEG whose pixels are all grey within two display codes counts
     let (_, mut faint) = black_and_white_scene();
     faint.map_in_place(|p| [p[0] + 0.001, p[1], p[2] - 0.0005]);
     assert!(monochrome(&faint));
@@ -4209,6 +4209,125 @@ fn monochrome_look_reads_the_files_black_and_white_jpeg() {
     assert!((mid - (1.0 - (-0.75f32).exp())).abs() < 0.05, "the camera's curve at 0.25: {mid}");
     let (_, tinted) = grey_raw_with_jpeg((w, h), level, level, [1.0, 0.9, 0.8]);
     assert!(monochrome_look(&raw, &tinted, &t, None, None).is_none(), "a tinted JPEG is not black and white");
+}
+
+/// Issue #4978: in bright midtones and highlights an 8-bit JPEG's ±1-code RGB or ±1-count YCbCr chroma rounding
+/// spans 0.003–0.015 in linear Rec.2020 (exceeding the old linear 0.002 threshold), yet stays within two display
+/// codes. Subtle warm/sepia toning and non-finite pixels are still rejected, while tiny negative ringing is safe.
+#[test]
+fn monochrome_accepts_eight_bit_jpeg_rounding_in_highlights() {
+    let to_2020 = REC2020.from_xyz().mul(&SRGB.to_xyz());
+    let linear = |u: u8| {
+        let v = f64::from(u) / 255.0;
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    let pixel = |r: u8, g: u8, b: u8| to_2020.apply([linear(r), linear(g), linear(b)]).map(|v| v as f32);
+    let build = |make: fn(u8) -> [u8; 3]| {
+        let mut img = Rgb32f::new(96, 64);
+        for (i, p) in img.data.iter_mut().enumerate() {
+            let c = 128 + (i % 123) as u8;
+            let [r, g, b] = make(c);
+            *p = pixel(r, g, b);
+        }
+        img
+    };
+
+    let one_code = build(|c| [c + 1, c, c]);
+    assert!(one_code.data.iter().all(|p| p[0].max(p[1]).max(p[2]) - p[0].min(p[1]).min(p[2]) > 0.002));
+    assert!(monochrome(&one_code), "±1-code RGB rounding in highlights counts as monochrome");
+
+    let ycbcr_one_count = build(|c| [c, c, c + 2]);
+    assert!(ycbcr_one_count.data.iter().all(|p| p[0].max(p[1]).max(p[2]) - p[0].min(p[1]).min(p[2]) > 0.005));
+    assert!(monochrome(&ycbcr_one_count), "±1-count YCbCr chroma rounding in highlights counts as monochrome");
+
+    let near_black = build(|c| [c % 8, c % 8, c % 8 + 2]);
+    assert!(monochrome(&near_black), "the same rounding near black counts as monochrome");
+
+    let warm_tinted = build(|c| [c + 3, c, c - 3]);
+    assert!(!monochrome(&warm_tinted), "subtle warm/sepia toning is still rejected");
+
+    let mut ringed = one_code.clone();
+    ringed.data.iter_mut().take(128).for_each(|p| *p = [-0.001, 0.0, 0.0]);
+    assert!(monochrome(&ringed), "small negative resampling ringing does not produce NaN");
+
+    let mut non_finite = one_code;
+    non_finite.data.iter_mut().take(64).for_each(|p| *p = [f32::INFINITY, 0.5, 0.5]);
+    assert!(!monochrome(&non_finite), "non-finite pixels are rejected");
+}
+
+/// Issue #4978: a Nikon Z 5 NEF (no bundled camera profile, no spectral table) shot with a monochrome JPEG carrying
+/// realistic 1-count YCbCr rounding across bright midtones (> 0.005 linear spread) must be recognised as monochrome,
+/// skip `fit_look_with` so `fit_partial`/`fit_chroma` cannot hijack it, and get the camera's tone curve with neutral
+/// chroma through `monochrome_look`.
+#[test]
+fn nikon_z5_monochrome_nef_with_jpeg_rounding_gets_tone_curve_and_neutral_chroma() {
+    use lightcraft_raw::{BlackLevel, ColorData, OpcodeLists, Orientation, RawData, Rect};
+    assert!(lightcraft_raw::spectral::find(Some("NIKON CORPORATION"), "NIKON Z 5").is_none());
+
+    let (w, h) = (192usize, 128usize);
+    let level = |x: usize, y: usize| 0.01 + 0.55 * (x as f32 / w as f32) * (0.3 + 0.7 * y as f32 / h as f32);
+    let sensor_rgb = |x: usize, y: usize| {
+        let cell = x / 2 + (y / 2) * 7;
+        let base = [0.65 + (cell % 11) as f32 * 0.07, 1.0, 0.65 + (cell % 13) as f32 * 0.06];
+        let base_y = 0.2126 * base[0] + 0.7152 * base[1] + 0.0722 * base[2];
+        let luma = level(x, y);
+        base.map(|c| c * luma / base_y)
+    };
+    let mut raw = RawImage {
+        format: RawFormat::Nef,
+        width: w,
+        height: h,
+        cpp: 3,
+        data: RawData::F32((0..w * h).flat_map(|i| sensor_rgb(i % w, i / w)).collect()),
+        cfa: None,
+        bits: 16,
+        black: BlackLevel::uniform(0.0),
+        white: vec![1.0],
+        active_area: Rect::new(0, 0, w, h),
+        crop: Rect::new(0, 0, w, h),
+        orientation: Orientation::from_exif(1),
+        color: ColorData::default(),
+        wb_multipliers: Some([1.0; 3]),
+        linearized: true,
+        pixel_aspect: 1.0,
+        opcodes: OpcodeLists::default(),
+        metadata: lightcraft_meta::Metadata { make: Some("NIKON CORPORATION".into()), model: Some("NIKON Z 5".into()), ..Default::default() },
+        lens_metadata: Default::default(),
+    };
+    let srgb = |v: f32| if v <= 0.003_130_8 { 12.92 * v } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+    let pixels: Vec<u8> = (0..w * h)
+        .flat_map(|i| {
+            let v = 1.0 - (-3.0 * level(i % w, i / w)).exp();
+            let c = (srgb(v).clamp(0.0, 1.0) * 255.0).round() as u8;
+            // Yields Cb ≈ 128, Cr ≈ 129 (+1 YCbCr count) after JPEG encode/decode.
+            [c.saturating_add(1), c.saturating_sub(1), c]
+        })
+        .collect();
+    let bytes = tiff_with_jpeg((w, h), &pixels);
+
+    let t = camera_transform(&raw, as_shot_white_xy(&raw));
+    let (_, reference, _, _) = proxies(&raw, &bytes, &t, PROXY, 0.0, None, None).expect("proxies");
+    let over_partial_floor = reference.data.iter().filter(|p| p[0].max(p[1]).max(p[2]) - p[0].min(p[1]).min(p[2]) > 0.005).count();
+    assert!(over_partial_floor * 20 >= reference.data.len(), "expected > 5% bright midtones above 0.005 linear spread");
+    assert!(monochrome(&reference), "decoded monochrome JPEG with 1-count YCbCr rounding is recognised");
+
+    let (fitted, black_and_white) = fit_preview_with(&raw, &bytes, &t, None, None, None, FitPolicy::StandardPhoto);
+    assert!(fitted.is_none() && black_and_white, "recognised monochrome JPEG skips colour/partial fitting");
+
+    let (_, t_out, look) = starting_colour_with(
+        &mut raw,
+        |raw, t| fit_preview_with(raw, &bytes, t, None, None, None, FitPolicy::StandardPhoto),
+        |raw, t| monochrome_look(raw, &bytes, t, None, None),
+        |_, _| None,
+    );
+    let look = look.expect("Nikon Z 5 monochrome NEF gets a tone curve via monochrome_look");
+    assert_eq!(t_out.matrix, t.matrix, "fallback colour transform is kept");
+    assert!(look.matrix == Mat3::IDENTITY && look.hue_sat.is_none(), "no fitted colour matrix or hue/sat table");
+    assert!(look.tone.chroma().iter().all(|&k| k == 1.0), "chroma stays neutral: {:?}", look.tone.chroma());
+    let mid = ToneMap::camera(&look.tone, 0.0, 0.0, 0.0).apply(0.25);
+    let target = 1.0 - (-0.75f32).exp();
+    assert!((mid - target).abs() < 0.05, "camera tone curve at 0.25: {mid} vs {target}");
+    assert!(mid > ToneMap::new(0.0, 0.0, 0.0).apply(0.25), "brighter than the flat default curve");
 }
 
 /// The look is fitted on the sensor as the render shows it, with the file's embedded vignetting correction: the

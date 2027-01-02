@@ -9,19 +9,28 @@ use super::tone::{FitContext, ToneFit, fit_tone, highlights, highlights_hold, ke
 use super::{CameraLook, CameraTransform, HsvTable, Mat3, RawImage, Rgb32f, ToneMap, luminance_2020};
 use lightcraft_pipeline::hue_sat::HueSat;
 
-/// A camera JPEG pixel's channels may differ by this much (linear) and still count as grey.
-const GREY_SPREAD: f32 = 0.002;
+/// A camera JPEG pixel's gamma-2.2 display-encoded channels may differ by this much (two 8-bit codes) and still
+/// count as grey. An 8-bit JPEG's ±1-code RGB or ±1-count YCbCr chroma rounding spans up to ~0.015 in linear
+/// highlights while staying within two display codes there; sepia and tinted monochromes exceed it.
+const GREY_SPREAD_ENCODED: f32 = 2.0 / 255.0;
+/// The same for shadows, in linear values: near black one 8-bit code of sRGB is several gamma-2.2 ones.
+const GREY_SPREAD_LINEAR: f32 = 0.002;
 
 /// Whether the camera JPEG is black and white: a monochrome picture style (Canon Monochrome, Sony B/W, Nikon
 /// Monochrome), shot from a full-colour raw. All but one proxy pixel in a thousand are grey within
-/// [`GREY_SPREAD`]. A toned monochrome (sepia) has colour, so it isn't one.
+/// [`GREY_SPREAD_ENCODED`] in gamma-2.2 display values or [`GREY_SPREAD_LINEAR`] in linear ones. A toned monochrome (sepia) has colour, so it isn't one.
 pub(super) fn monochrome(reference: &Rgb32f) -> bool {
+    let encoded = |v: f32| v.max(0.0).powf(1.0 / 2.2);
     let coloured = reference
         .data
         .iter()
         .filter(|p| {
-            let (min, max) = p.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
-            !p.iter().all(|v| v.is_finite()) || max - min > GREY_SPREAD
+            if !p.iter().all(|v| v.is_finite()) {
+                return true;
+            }
+            let [r, g, b] = p.map(encoded);
+            let linear = p[0].max(p[1]).max(p[2]) - p[0].min(p[1]).min(p[2]);
+            linear > GREY_SPREAD_LINEAR && r.max(g).max(b) - r.min(g).min(b) > GREY_SPREAD_ENCODED
         })
         .count();
     reference.data.len() >= 256 && coloured.saturating_mul(1000) <= reference.data.len()

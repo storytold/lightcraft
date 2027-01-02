@@ -45,7 +45,7 @@ pub(super) fn fit_preview_with(
     // Without a profile, a model with measured spectral matrices gives its partial look their colour (`fit_partial`).
     let measured = if profile.is_none() { measured_colour(raw, transform) } else { None };
     let context = FitContext::new(&sensor, &reference, &clipped, jpeg_space, dro, policy);
-    let fitted = fit_look_with(&sensor, &reference, &clipped, colour.clone(), &context, measured);
+    let fitted = if black_and_white { None } else { fit_look_with(&sensor, &reference, &clipped, colour.clone(), &context, measured) };
     let tone_only = |colour| {
         let unclipped = without_clipped(&sensor, &clipped);
         let bright = FitContext { grey: true, ..context };
