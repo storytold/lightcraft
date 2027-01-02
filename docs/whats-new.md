@@ -106,6 +106,7 @@
 - `{camera}` in a file name, a subfolder or a slideshow caption now gives the name the Info panel shows: "Nikon Z 8"
   instead of "NIKON CORPORATION NIKON Z 8", "Canon EOS R5" instead of "Canon Canon EOS R5". Existing files keep their
   names. If your import folders contain `{camera}`, new imports go into a folder with the new name.
+- The filter bar's Camera list shows the plain names too, so its button no longer reads "NIKON CORPORATION NIK…".
 
 ### Set as Before uses the version you picked
 - With two versions of the same name, for example made from two "Exposure" steps, Set as Before on the newer one showed
