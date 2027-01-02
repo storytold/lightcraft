@@ -1,7 +1,7 @@
 //! Recovery and autosave of the browser's per-library UI preferences.
 
 use lightcraft_ui_egui::UiState;
-use lightcraft_ui_egui::docking::{decode_prefs, decode_prefs_migrating, encode_prefs};
+use lightcraft_ui_egui::docking::{decode_prefs, decode_prefs_migrating, encode_prefs, is_newer_layout, newer_layout_notice, newer_settings_notice};
 use lightcraft_ui_egui::i18n::Locale;
 use lightcraft_ui_egui::panels::notices::{Notice, SETTINGS_FILE_PROBLEM};
 use std::cell::Cell;
@@ -34,6 +34,10 @@ pub(crate) struct LoadedPrefs {
 
 pub(crate) enum Warning {
     Docking,
+    /// A newer version saved something this one can't use; the rest loaded and is saved as usual.
+    Newer,
+    /// A newer version saved the panel layout in a form this one can't read.
+    NewerLayout,
     BackedUp(String),
     BackupFailed,
 }
@@ -44,6 +48,8 @@ impl Warning {
             Self::Docking => language
                 .tr("Your panel layout couldn’t be restored. Your other settings loaded, but changes to UI settings won’t be saved this session.")
                 .to_owned(),
+            Self::Newer => newer_settings_notice(language, FILE),
+            Self::NewerLayout => newer_layout_notice(language, FILE),
             Self::BackedUp(name) => {
                 language.tr("Your UI settings couldn’t be loaded. A copy was saved as {file}. Default settings are in use.").replace("{file}", &name)
             }
@@ -150,8 +156,14 @@ pub(crate) fn load(files: &Files, opened: bool, recovery_allowed: bool, time: u6
         return LoadedPrefs { ui: None, writer: writable(Vec::new()), warning: None };
     };
     let (ui, writer, warning) = match decode_prefs(&bytes) {
-        Ok((ui, false)) => (Some(ui), writable(bytes), None),
-        Ok((ui, true)) => (Some(ui), PrefsWriter::Blocked, Some(Warning::Docking)),
+        Ok((ui, false)) => {
+            let warning = ui.newer.leaves_out().then_some(Warning::Newer);
+            (Some(ui), writable(bytes), warning)
+        }
+        Ok((ui, true)) => {
+            let warning = if is_newer_layout(&ui) { Warning::NewerLayout } else { Warning::Docking };
+            (Some(ui), PrefsWriter::Blocked, Some(warning))
+        }
         Err(e) => {
             log::warn!("couldn't decode {FILE}: {e}");
             if opened && recovery_allowed {
@@ -484,6 +496,28 @@ mod tests {
             writer.save(&files, &ui);
             assert_eq!(files.get(FILE).as_deref(), Some(saved));
             assert!(!files.is_dirty());
+        }
+    }
+
+    /// Issue #7709: the browser keeps a newer version's settings as the desktop does, and goes on saving.
+    #[test]
+    fn settings_of_a_newer_version_survive_a_session() {
+        let mut saved: serde_json::Value = serde_json::from_slice(&encode_prefs(&UiState::default()).unwrap()).unwrap();
+        saved["docking"] = json!(lightcraft_ui_egui::docking::default_workspace());
+        saved["docking"] = serde_json::from_str(&saved["docking"].to_string().replace("\"presets\"", "\"panelFromTheFuture\"")).unwrap();
+        saved["settingFromTheFuture"] = json!(true);
+        saved["view"] = json!("viewFromTheFuture");
+        let files = Files::default();
+        files.preload(FILE, saved.to_string().into_bytes());
+        let LoadedPrefs { ui, mut writer, warning } = load(&files, true, true, 1, None);
+        assert!(matches!(warning, Some(Warning::Newer)));
+        let mut ui = ui.unwrap().sanitized();
+        ui.thumb_size = 180.0;
+        writer.save(&files, &ui);
+        saved["thumbSize"] = json!(180.0);
+        let now: serde_json::Value = serde_json::from_slice(&files.get(FILE).unwrap()).unwrap();
+        for key in ["docking", "settingFromTheFuture", "view", "thumbSize"] {
+            assert_eq!(now[key], saved[key], "{key}");
         }
     }
 

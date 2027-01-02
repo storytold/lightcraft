@@ -15,12 +15,16 @@ use craft::ui::docking::{
 };
 use craft::ui::patterns::dock::DockArea;
 use craft::ui::runtime::drag;
+use lightcraft_catalog::newer_settings::as_saved;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::sync::Arc;
 
 use crate::state::Scope;
+
+mod newer;
+pub use newer::{NewerSettings, is_newer_layout, newer_layout_notice, newer_settings_notice};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -101,6 +105,7 @@ const AREA: &str = "Panels";
 pub const DOCKING_VERSION: u32 = 1;
 
 /// Decodes disk preferences. The second value is true when a damaged arrangement was dropped.
+/// What a newer version saved and this one can't use is kept in [`crate::UiState::newer`].
 /// Obsolete arrangements reset silently. Runtime commands use the strict UiState decoder.
 pub fn decode_prefs(bytes: &[u8]) -> Result<(crate::UiState, bool), String> {
     decode_prefs_migrating(bytes).map(|(ui, recovered, _)| (ui, recovered))
@@ -112,28 +117,43 @@ pub fn decode_prefs_migrating(bytes: &[u8]) -> Result<(crate::UiState, bool, Opt
     let mut saved: Value = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
     let fields = saved.as_object_mut().ok_or("settings must be an object")?;
     let migration = crate::startup::migrate_click_zoom(fields);
+    let original = newer::layout_settings(fields);
     drop_outdated(fields);
-    let recovered = fields.get("docking").is_some_and(|value| match serde_json::from_value::<Option<Workspace>>(value.clone()) {
-        Ok(Some(workspace)) => validate(&workspace).is_err(),
-        Ok(None) => false,
-        Err(_) => true,
-    });
-    if recovered {
-        fields.remove("docking");
+    let (mut recovered, mut left_out) = (false, None);
+    if let Some(layout) = fields.remove("docking").filter(|layout| !layout.is_null()) {
+        let whole = serde_json::from_value::<Workspace>(layout.clone()).ok().filter(|workspace| validate(workspace).is_ok());
+        match whole.map(|workspace| (workspace, None)).or_else(|| newer::read(&layout, original).map(|(workspace, newer)| (workspace, Some(newer)))) {
+            Some((workspace, newer)) => {
+                fields.insert("docking".into(), as_saved(&workspace).map_err(|error| error.to_string())?);
+                left_out = newer;
+            }
+            None => recovered = true,
+        }
     }
     crate::startup::migrate_legacy_seen_version(fields);
-    let ui = serde_json::from_value(saved).map_err(|error| error.to_string())?;
+    let ui = NewerSettings::read(saved, left_out).map_err(|error| error.to_string())?;
     Ok((ui, recovered, migration))
 }
 
 /// Encodes disk preferences with a readable fallback for builds that predate scope panels.
 /// Those builds ignore `scopedDocking` and may discard it when they save preferences.
+/// What the file held for a newer version goes back into it ([`NewerSettings`]).
 pub fn encode_prefs(ui: &crate::UiState) -> serde_json::Result<Vec<u8>> {
     // Older builds read `showClipping` as true or false and refuse the whole file for anything else. The warnings are
     // off whenever settings load, so those of one end alone are saved as off.
     if matches!(ui.show_clipping, crate::state::ClippingWarnings::One(_)) {
         return encode_prefs(&crate::UiState { show_clipping: crate::state::ClippingWarnings::Both(false), ..ui.clone() });
     }
+    let saved = encode_own(ui)?;
+    if ui.newer.is_empty() {
+        return Ok(saved);
+    }
+    let mut saved: Value = serde_json::from_slice(&saved)?;
+    ui.newer.restore(ui, &mut saved);
+    serde_json::to_vec_pretty(&saved)
+}
+
+fn encode_own(ui: &crate::UiState) -> serde_json::Result<Vec<u8>> {
     let Some(workspace) = &ui.docking else { return serde_json::to_vec_pretty(ui) };
     let scoped = serde_json::to_value(workspace)?;
     if !contains_scope_id(&scoped) {

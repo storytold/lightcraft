@@ -161,6 +161,9 @@ are the same in every version, so serve them with `Cache-Control: no-cache` (not
     library isn't opened and nothing is saved, so the stored copy stays as it was; the window says
     which file failed (issue #1507). A thumbnail index that can't be read keeps the stored
     thumbnails instead of deleting them as unindexed.
+  - `ui.json` from a newer version (a hosted app that was rolled back) is used as far as this version understands it, and
+    what it doesn't is saved again with it for the newer one, as on the desktop. The app warns when a setting is at its
+    default or a panel is left out because of it.
   - If only the panel layout in `ui.json` is damaged, the app restores the other UI settings
     and uses the default layout. If the whole file is unusable, it uses default UI settings
     and tries to preserve the original bytes in `ui.json.corrupt-<time>` once the app is running

@@ -1052,6 +1052,10 @@ pub struct UiState {
     /// The Map module's state (viewport center, zoom, provider, locked, filters).
     #[serde(default)]
     pub map: MapUi,
+    /// What the settings file holds for a newer version and this one can't use, saved again with these settings. Nothing
+    /// else reads it.
+    #[serde(skip)]
+    pub newer: std::sync::Arc<crate::docking::NewerSettings>,
 }
 
 /// How many panel toggles [`UiState::toggle_return`] remembers (pressing I and K in turn would grow it without end).
@@ -1440,6 +1444,7 @@ impl Default for UiState {
             dialog: None,
             print: Default::default(),
             map: MapUi::default(),
+            newer: std::sync::Arc::default(),
         }
     }
 }

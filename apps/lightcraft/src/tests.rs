@@ -1,5 +1,6 @@
 use super::*;
 
+mod newer_settings;
 mod settings_keyboard_contract;
 
 /// #2643: a GPU-resident view is registered with the sampler the renderer chose: nearest
