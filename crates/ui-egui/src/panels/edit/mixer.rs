@@ -48,7 +48,7 @@ pub(crate) fn drop_hidden_mixer_tool(app: &mut LightcraftApp) {
 }
 
 /// One UI-only band choice; the engine and the current frame's scalar snapshot remain unchanged.
-fn mixer_band_picker(ui: &mut egui::Ui, selected: usize, bw: bool) -> Option<usize> {
+pub(in crate::panels) fn mixer_band_picker(ui: &mut egui::Ui, selected: usize, bw: bool, locator: &str) -> Option<usize> {
     use craft::behavior::{NavShape, Proposal};
     use craft::ui::choice::RadioGroup;
     use craft::ui::contract::ShowContainer as _;
@@ -93,7 +93,7 @@ fn mixer_band_picker(ui: &mut egui::Ui, selected: usize, bw: bool) -> Option<usi
                                 .id_salt(("mixer-band", band))
                                 .show(ui);
                             if real && !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
-                                crate::widgets::register_response(format!("mixerBand:{band}"), shown.response.interact_rect, &shown.response);
+                                crate::widgets::register_response(format!("{locator}:{band}"), shown.response.interact_rect, &shown.response);
                                 if interactive && shown.response.enabled() && shown.clicked {
                                     activated = Some(index);
                                 }
@@ -255,7 +255,7 @@ fn mixer_by_color(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSetting
     let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let bands = lightcraft_develop::MIXER_BANDS;
     let sel = bands.iter().position(|b| *b == app.ui.mixer_mode).unwrap_or(0);
-    if let Some(index) = mixer_band_picker(ui, sel, crate::is_bw(d))
+    if let Some(index) = mixer_band_picker(ui, sel, crate::is_bw(d), "mixerBand")
         && let Some(band) = bands.get(index)
     {
         app.ui.mixer_mode = (*band).to_owned();

@@ -6,6 +6,7 @@ use lightcraft_pipeline::OutputDepth;
 use lightcraft_pipeline::colorops::{POINT_WORDS, PointK};
 use lightcraft_pipeline::finish::{CURVE_LUT_N, FinishParams, GrainModel, LocalCurve, MASK_TERMS, ROLLOFF_KNEE, srgb_lut};
 use lightcraft_pipeline::haze::{self, HazeMap};
+use lightcraft_pipeline::mixer_stage::{MaskMixer, MixerStage};
 
 use crate::MAX_MASK_POINTS;
 use crate::ctx::{FailKind, fail};
@@ -23,6 +24,8 @@ const FIELDS: &[(&str, usize)] = &[
     ("H", 1),
     ("NMASK", 1),
     ("MASK_OFF", 1),
+    ("MASK_MIX_COUNT", 1),
+    ("MASK_MIX_OFF", 1),
     // the masks' own Point Color table in `aux` (counts per mask, then the samples), 0 = none
     ("HAS_MPC", 1),
     ("MPC_OFF", 1),
@@ -359,6 +362,44 @@ fn mask_point_table(aux: &mut Vec<f32>, masks: usize, mask_points: &[&[PointK]])
     Some(total > 0)
 }
 
+fn append_measured_mixer(aux: &mut Vec<f32>, mixer: &MixerStage) {
+    aux.extend(mixer.chroma.iter().flatten());
+    aux.extend_from_slice(&mixer.light);
+    aux.extend_from_slice(&mixer.table[..]);
+}
+
+/// One record per active mixer (mask index, coefficient offset, measured flag), then coefficients.
+fn append_mask_mixers(aux: &mut Vec<f32>, mixers: &[(usize, MaskMixer)]) -> Option<()> {
+    let head = aux.len();
+    aux.resize(head + 3 * mixers.len(), 0.0);
+    for (slot, (index, mixer)) in mixers.iter().enumerate() {
+        let record = head + 3 * slot;
+        let offset = aux.len();
+        if (*index as f32) as usize != *index || (offset as f32) as usize != offset {
+            fail(FailKind::Limit, "mask HSL mixer table exceeds its index range".into());
+            return None;
+        }
+        aux[record..record + 3].copy_from_slice(&[*index as f32, offset as f32, matches!(mixer, MaskMixer::Measured(_)) as u8 as f32]);
+        match mixer {
+            MaskMixer::Legacy(ops) => {
+                aux.extend_from_slice(&ops.hue);
+                aux.extend_from_slice(&ops.sat);
+                aux.extend_from_slice(&ops.lum);
+            }
+            MaskMixer::Measured(stage) => append_measured_mixer(aux, stage),
+        }
+    }
+    Some(())
+}
+
+/// Append the local color tables in shader order, returning Point Color availability and the mixer offset.
+fn append_mask_colors(aux: &mut Vec<f32>, masks: usize, points: &[&[PointK]], mixers: &[(usize, MaskMixer)]) -> Option<(bool, usize)> {
+    let has_points = mask_point_table(aux, masks, points)?;
+    let mixer_offset = aux.len();
+    append_mask_mixers(aux, mixers)?;
+    Some((has_points, mixer_offset))
+}
+
 fn append_grade(aux: &mut Vec<f32>, g: &lightcraft_pipeline::grading_stage::GradingStage) {
     aux.extend_from_slice(&g.lum);
     for w in &g.wheels {
@@ -468,9 +509,9 @@ fn lut_fields(p: &mut Block, fp: &FinishParams, lut_off: usize) {
 }
 
 /// The `finish` kernel's parameter block and auxiliary table (tone LUT | chroma curve | sRGB LUT | curve LUTs |
-/// mask terms | mask Point Color | mask grade table | mask local-Curve slots and tables | light operator tables |
-/// ProRAW tone tables | LUT profile | haze compensation) for `fp` with `masks`. The crystal grain's tables go
-/// after `aux` in the kernel's buffer ([`crate::render`] copies them there).
+/// mask terms | mask Point Color | mask HSL mixers | mask grade table | mask local-Curve slots and tables |
+/// light operator tables | ProRAW tone tables | LUT profile | haze compensation) for `fp` with `masks`. The crystal
+/// grain's tables go after `aux` in the kernel's buffer ([`crate::render`] copies them there).
 ///
 /// A curve or local-Curve table whose length is not [`CURVE_N`] fails the render ([`FailKind::Fatal`]) and returns an
 /// empty parameter block with a truncated aux table, which the caller discards (CPU fallback).
@@ -513,9 +554,7 @@ pub fn finish_block(
     // process V22's mixer stage: its 9 chroma and 3 lightness keys, then its table
     let mstage_off = aux.len();
     if let Some(cs) = &fp.mixer_stage {
-        aux.extend(cs.chroma.iter().flatten());
-        aux.extend_from_slice(&cs.light);
-        aux.extend_from_slice(&cs.table[..]);
+        append_measured_mixer(&mut aux, cs);
     }
     // process V22's Colour Grading: the Luminance curve, then per wheel its tint, damping and profile
     let mgrade_off = aux.len();
@@ -531,7 +570,7 @@ pub fn finish_block(
     let mpc_off = aux.len();
     let mask_points: Vec<_> =
         mask_ids.iter().map(|id| fp.mask_points.iter().find(|(mask, _)| mask == id).map_or(&[][..], |(_, k)| k.as_slice())).collect();
-    let Some(has_mpc) = mask_point_table(&mut aux, masks.len(), &mask_points) else {
+    let Some((has_mpc, mask_mix_off)) = append_mask_colors(&mut aux, masks.len(), &mask_points, &fp.mask_mixers) else {
         return (Vec::new(), aux);
     };
     let Some(mask_grade_off) = mask_grade_table(&mut aux, fp, mask_ids.len()) else {
@@ -596,6 +635,8 @@ pub fn finish_block(
     p.u("H", fp.h as u32);
     p.u("NMASK", masks.len() as u32);
     p.u("MASK_OFF", mask_off as u32);
+    p.u("MASK_MIX_COUNT", fp.mask_mixers.len() as u32);
+    p.u("MASK_MIX_OFF", mask_mix_off as u32);
     p.b("HAS_MPC", has_mpc);
     p.u("MPC_OFF", mpc_off as u32);
     p.u("SRGB_OFF", srgb_off as u32);

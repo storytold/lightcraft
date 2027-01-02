@@ -1195,7 +1195,7 @@ fn not_converted_text(reasons: &[String]) -> Option<String> {
 }
 
 /// The toast for the photos an import converted without a measurement: the reason for one, the count for several.
-fn not_measured_text(reasons: &[String]) -> Option<String> {
+pub(crate) fn not_measured_text(reasons: &[String]) -> Option<String> {
     match reasons {
         [] => None,
         [why] => Some(crate::i18n::tr_format!("The scan could not be measured, so the film preset's levels are used: {why}", why = why)),

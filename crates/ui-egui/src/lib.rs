@@ -232,8 +232,20 @@ pub struct LightcraftApp {
     pub quit_tasks_confirmed: bool,
     /// When a quit request started waiting for the cancelled Trash run.
     pub(crate) quit_waiting_for_trash: Option<f64>,
+    /// The window was told to close for a quit, and the close was not refused (or not answered
+    /// yet): [`Self::quitting`]. [`panels::notices::may_close`] sets it to its answer.
+    pub(crate) quit_closing: bool,
     /// Force Quit was chosen: the host may use its bounded Trash settlement at exit.
     pub(crate) quit_force_trash: bool,
+    /// How long an exit that nobody can see (frames have stopped: the window's GPU device was
+    /// lost) waits for Trash file work before it closes the library anyway and says so
+    /// ([`Self::finish_background_file_work_at_exit`]). Long enough for a large batch or a Trash on
+    /// another disk, but not for ever on a share that stopped answering.
+    pub exit_file_work_wait: std::time::Duration,
+    /// Once an exit starts settling file work, it owns the wait budget.
+    exit_file_work_started: bool,
+    /// Keep the timeout warning for a repeated exit call.
+    exit_file_work_unfinished: Option<String>,
     /// The host held opens when [`Self::quit_prompt`] was raised, so the prompt covers them.
     pub(crate) quit_warned_of_opens: bool,
     /// The window's egui context, as of the last frame: for work that runs outside a frame's draw
@@ -256,7 +268,7 @@ pub struct LightcraftApp {
     /// leaving (close, Quit, another library): the same text offered again is given up.
     /// With the pass the refusal was in: a box drawn earlier in that same pass records its save
     /// again only in the next one.
-    edit_saves_refused: (u64, Vec<crate::text_field::Save>),
+    edit_saves_refused: Option<app::RefusedTextSaves>,
     /// Escape received before the framework routes it away from egui's input.
     text_save_escape: bool,
     control_rx: Option<Receiver<ControlRequest>>,
@@ -831,8 +843,8 @@ pub struct Caches {
     /// The Keyword List's rows, by its keywords in order, the filter and the open levels.
     keyword_rows: Option<(std::sync::Arc<panels::keyword_list::Flat>, u64, std::sync::Arc<Vec<panels::keyword_list::Shown>>)>,
     folder_tree: Option<(u64, std::sync::Arc<Vec<lightcraft_catalog::FolderNode>>)>,
-    /// The People view's cards and dependencies, by catalog revision and what the view shows ([`Caches::people_scope`]).
-    people: Option<(u64, String, std::sync::Arc<Vec<lightcraft_catalog::Person>>)>,
+    /// The People view's cards and dependencies, by catalog revision, what the view shows and the sort ([`Caches::people_scope`]).
+    people: Option<(u64, String, state::PeopleSort, std::sync::Arc<Vec<lightcraft_catalog::Person>>)>,
     people_scope_reads: Option<(u64, String, bool, lightcraft_catalog::Aspects)>,
     /// (catalog revision, what was asked, the suggestions).
     suggestions: Option<(u64, u64, std::sync::Arc<Vec<String>>)>,

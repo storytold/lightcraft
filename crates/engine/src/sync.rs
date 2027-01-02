@@ -88,8 +88,11 @@ impl FileStamp {
     /// Read a file's size and modification time when permitted by the active read roots.
     pub(crate) fn read(path: &str) -> Option<Self> {
         crate::file_access::check_read(path).ok()?;
-        let meta = std::fs::metadata(path).ok()?;
-        Some(Self { len: meta.len(), modified: meta.modified().ok()? })
+        Self::of(&std::fs::metadata(path).ok()?).ok()
+    }
+
+    pub(crate) fn of(meta: &std::fs::Metadata) -> std::io::Result<Self> {
+        Ok(Self { len: meta.len(), modified: meta.modified()? })
     }
 }
 
@@ -998,7 +1001,8 @@ pub struct SyncJob;
 pub struct SyncWork {
     /// The import of the new files, and the files.
     import: Option<(crate::import::ImportJob, Vec<String>)>,
-    moved: Vec<FolderMoved>,
+    /// (moved photo, the sidecars beside its file that it had read or saved)
+    moved: Vec<(FolderMoved, Vec<crate::sidecar::FoundSidecar>)>,
     missing: Vec<FolderPhoto>,
     /// (photo as it was asked about, its file, sidecar naming, white balance target)
     sidecars: Vec<(Arc<Photo>, String, SidecarLookup, crate::crs::Target)>,
@@ -1031,8 +1035,8 @@ impl SidecarReload {
     }
 }
 
-/// Packet `text` parsed again, with the file orientation `like` (an earlier read of it) took and in stored frame
-/// `frame`. (A frame is prepared once on a parsed packet: preparing can take the crop out of it.)
+/// Packet `text` parsed again, with the file it is from and the file orientation as `like` (an earlier read of it) has
+/// them and in stored frame `frame`. (A frame is prepared once on a parsed packet: preparing can take the crop out of it.)
 fn reparsed(
     text: &str,
     target: crate::crs::Target,
@@ -1042,6 +1046,8 @@ fn reparsed(
 ) -> std::result::Result<crate::sidecar::SidecarData, String> {
     let mut sc = crate::sidecar::parse_sidecar_with(text, target, region_frame)?;
     sc.orientation = like.orientation;
+    sc.beside_file.clone_from(&like.beside_file);
+    sc.other_beside.clone_from(&like.other_beside);
     if sc.needs_frame() {
         sc.prepare_frame(frame);
     }
@@ -1096,8 +1102,9 @@ pub struct SyncCommit {
 pub enum SyncStep {
     /// A batch of new files, readied for the catalog.
     Import(Box<crate::import::Prepared>),
-    /// Moved photos whose file is still at its new place.
-    Relink(Vec<FolderMoved>),
+    /// Moved photos whose file is still at its new place, each with the sidecars it had read or saved that are beside the
+    /// file there too (one file at both places), as they were seen.
+    Relink(Vec<(FolderMoved, Vec<crate::sidecar::FoundSidecar>)>),
     /// Missing photos whose file is still gone.
     Remove(Vec<FolderPhoto>),
     /// The files of sidecars to come whose content changed, sent before them.
@@ -1148,9 +1155,13 @@ impl SyncJob {
         } else {
             Vec::new()
         };
+        let with_sidecars = |m: FolderMoved| {
+            let known = s.catalog.photo(PhotoId(m.id)).map(|p| crate::sidecar::known_sidecars(p.sidecar_read_profile.as_deref(), &m.from));
+            (m, known.unwrap_or_default())
+        };
         let work = SyncWork {
             import,
-            moved: if choice.relink_moved { moved } else { Vec::new() },
+            moved: if choice.relink_moved { moved.into_iter().map(with_sidecars).collect() } else { Vec::new() },
             missing: if choice.remove_missing { missing } else { Vec::new() },
             sidecars,
             scope: crate::file_access::handoff(),
@@ -1215,12 +1226,16 @@ impl SyncWork {
         }
         // still where the scan found it, and still gone from where the photo says
         // (a name the roots refuse is not asked about: it counts as neither found nor gone)
-        let relink = looked_at(moved, cancel, step, |m| {
+        let mut relink = looked_at(moved, cancel, step, |(m, _)| {
             crate::file_access::may_probe(&m.to)
                 && crate::file_access::may_probe(&m.from)
                 && Path::new(&m.to).is_file()
                 && !Path::new(&m.from).exists()
         });
+        let mut folders = crate::sidecar::SameFolders::default();
+        for (m, sidecars) in &mut relink {
+            *sidecars = folders.seen_beside(std::mem::take(sidecars), &m.from, &m.to);
+        }
         if !relink.is_empty() && !send(SyncStep::Relink(relink)) {
             return;
         }
@@ -1273,6 +1288,7 @@ fn read_sidecars(
             if let Some(reload) = changed_file(&photo, &path, &mut sc, text, (target, naming.region_frame), full_probe) {
                 reloads.push((photo.id, reload));
             }
+            sc.note_other(&photo, &path, naming);
             sc
         });
         read.push((photo.id, path, stamp, sc));
@@ -1313,7 +1329,7 @@ fn read_sidecar(
     }
     let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
     let mut sc = crate::sidecar::parse_sidecar_with(&text, target, naming.region_frame)
-        .map(|sc| sc.with_file_orientation(path))
+        .map(|sc| crate::sidecar::SidecarData { beside_file: crate::sidecar::SidecarEnding::of(&file, path), ..sc.with_file_orientation(path) })
         .map_err(|e| format!("{}: {e}", file.display()))?;
     framed(&mut sc, path, probe);
     Ok((sc, text))
@@ -1387,14 +1403,21 @@ impl SyncCommit {
                 Err(e) => report.failed.push((String::new(), e.to_string())),
             },
             SyncStep::Relink(moved) => {
-                let ops: Vec<Op> = moved
-                    .iter()
-                    .filter(|m| still_of(s, PhotoId(m.id), &m.from, &mut report.failed))
-                    .map(|m| crate::cmd::missing::relink_op(PhotoId(m.id), &m.to))
-                    .collect();
+                let (mut ops, mut relinks) = (Vec::new(), Vec::new());
+                for (m, sidecars) in moved {
+                    if still_of(s, PhotoId(m.id), &m.from, &mut report.failed) {
+                        ops.push(crate::cmd::missing::relink_op(PhotoId(m.id), &m.to));
+                        relinks.push((PhotoId(m.id), sidecars));
+                    }
+                }
                 let n = ops.len();
                 if n > 0 {
-                    match s.commit("Relink Moved Photos", Op::Batch { ops }) {
+                    // (on the app's drawing thread: the work looked at the sidecars)
+                    let committed = s.note_found_sidecars(relinks).and_then(|unread| {
+                        ops.extend(unread);
+                        s.commit("Relink Moved Photos", Op::Batch { ops })
+                    });
+                    match committed {
                         Ok(()) => report.relinked += n,
                         Err(e) => report.failed.push((String::new(), e.to_string())),
                     }
@@ -1426,6 +1449,7 @@ impl SyncCommit {
         // Only count kept profiles if the commit goes through, matching a failed nested command.
         let before = s.take_kept_own_profile();
         let mut ops = Vec::new();
+        let mut sources = Vec::new();
         let mut held = Vec::new();
         // an entry's warnings and held crop count only once its metadata is in the library
         let mut warnings = Vec::new();
@@ -1434,6 +1458,7 @@ impl SyncCommit {
             if !still_of(s, id, &path, &mut report.failed) || edited_since(s, id, &path, &self.asked_with, &mut report.failed) {
                 continue;
             }
+            let from = sc.as_ref().ok().and_then(|sc| sc.beside_file.as_ref()?.beside(&path));
             let built = sc.map_err(EngineError::Other).and_then(|sc| {
                 // as Read Metadata from File: changed content is reloaded first, for pixels and geometry
                 s.sidecar_op_reloading(id, reload.as_ref().map(|r| &r.info), |base, _| match &reload {
@@ -1444,6 +1469,7 @@ impl SyncCommit {
             match built {
                 Ok((op, mut found, crop)) => {
                     ops.push(op);
+                    sources.extend(from.map(|from| (id, from)));
                     if let Some(crop) = crop {
                         held.push((id, path.clone(), stamp, crop));
                     }
@@ -1461,7 +1487,7 @@ impl SyncCommit {
         }
         let n = ops.len();
         if n > 0 {
-            match s.commit_keeping_wb("Read Metadata from File", Op::Batch { ops }) {
+            match s.commit_sidecar_reads("Read Metadata from File", ops, &sources) {
                 Ok(()) => {
                     report.kept_own_profile += noted.len();
                     for id in noted {

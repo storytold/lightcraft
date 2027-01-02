@@ -121,6 +121,21 @@ impl ControlRequest {
     }
 }
 
+/// Answer an unread request while the host is closing on device loss. Record Quit before
+/// acknowledging it, so a reply cannot race the host's recovery decision.
+pub fn answer_while_closing(req: ControlRequest, on_quit: impl FnOnce()) {
+    if !req.take() {
+        return;
+    }
+    let reply = if asks_to_quit(&req) {
+        on_quit();
+        success(Value::Null)
+    } else {
+        failure(format!("{}: not run: the window's GPU device was lost and LightCraft's window is closing", req.method))
+    };
+    let _ = req.reply.send(reply);
+}
+
 pub enum Outcome {
     Done(Value),
     /// Answered later, by whoever holds the request's `reply` (a task that is still running).
@@ -737,6 +752,26 @@ fn cancel_dialog(app: &mut LightcraftApp, ctx: &egui::Context) -> Outcome {
     ok(Value::Null)
 }
 
+/// The methods that run a command named in their params ([`execute`]).
+fn runs_a_command(method: &str) -> bool {
+    matches!(
+        method,
+        "engine.execute"
+            | "ui.menu.invoke"
+            | "command"
+            | "engine.executeWithFileTypes"
+            | "engine.executeWithTrash"
+            | "engine.executeWithColorArea"
+            | "engine.executeWithClippingEnd"
+    )
+}
+
+/// Whether `req` asks LightCraft to quit, as [`handle`] would run it: the `app.quit` method, or the Quit
+/// LightCraft command (`app.quit`) run like any other command.
+pub(crate) fn asks_to_quit(req: &ControlRequest) -> bool {
+    req.method == "app.quit" || (runs_a_command(&req.method) && command_request(req).is_ok_and(|(id, _)| id == "app.quit"))
+}
+
 /// Dispatch one control request: run engine commands, list menus/widgets, inspect state, queue
 /// file drops and synthetic input, capture screenshots, or return an error for an unknown or
 /// invalid request. Requests that need fresh widget geometry are queued as `Outcome` values.
@@ -745,13 +780,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
     let s = |k: &str| p.get(k).and_then(Value::as_str);
     let f = |k: &str| p.get(k).and_then(Value::as_f64);
     match req.method.as_str() {
-        "engine.execute"
-        | "ui.menu.invoke"
-        | "command"
-        | "engine.executeWithFileTypes"
-        | "engine.executeWithTrash"
-        | "engine.executeWithColorArea"
-        | "engine.executeWithClippingEnd" => execute(app, ctx, req),
+        method if runs_a_command(method) => execute(app, ctx, req),
         "engine.commands" => ok(all_commands(app)),
         "ui.menu.list" => ok(serde_json::to_value(crate::menus::menu_entries(app)).unwrap_or_default()),
         "ui.menu.tree" => {
@@ -1000,7 +1029,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
             }
         }
         "app.quit" => {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            app.close_to_quit(ctx);
             ok(Value::Null)
         }
         other => err(format!("unknown method `{other}`")),
@@ -1045,7 +1074,7 @@ fn export_here(
     let disk = Disk { publish_new: app.services.publish_new, ..Disk::native() };
     let items = prepare_batch(&mut app.session, ids, opts)?;
     let single = items.len() == 1;
-    let PublishedBatch { files, history } =
+    let PublishedBatch { files, history, .. } =
         run_batch_with_history(items, opts, to, &mut |path, bytes| write(path, bytes), disk, single, &mut |_, _| true);
     let not_saved = app.session.record_history_exports(history).err().map(|e| e.to_string());
     if let Some(error) = &not_saved {
@@ -1119,7 +1148,7 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
             None => app.session.after_export(&opts)?,
         };
         let (files, not_saved) = export_here(app, &ids, &opts, &to)?;
-        let mut out = json!({"files": files});
+        let mut out = json!({"files": files, "counts": lightcraft_engine::export::counts(&files)});
         if let Some(error) = not_saved {
             out["notSaved"] = json!(error);
         }
