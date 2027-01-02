@@ -66,6 +66,8 @@ the average light of the wider area. A dark spot close by means there is little 
 - The light comes from the same whole-frame proxy as V30's map, so a thumbnail, a zoomed window and an export of one photo share it, on
   the CPU and the GPU.
 - Everything is relative to the photo's own light, so Dehaze looks the same after a change of Exposure on a raw.
+- The stretch goes by the frame's white, or by a pixel's own light where that is brighter, so a small bright area in a dark frame keeps its
+  detail. The frame's white is taken from its lit pixels only.
 
 The model of haze, and the darkest light close by as its measure, are those of He, Sun and Tang (CVPR 2009). How the three levels
 combine and the constants are LightCraft's own, tuned against single-slider measurements of Lightroom 10.1 (not Classic) recorded

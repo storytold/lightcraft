@@ -37,7 +37,7 @@ const EDGE_SIGMA: f64 = 0.012;
 const EDGE_EPS: f32 = 0.05;
 /// Blur (σ) of the wider area's light, as a share of the source's long edge.
 const BROAD_SIGMA: f64 = 0.0446;
-/// The frame's white: this percentile of its light.
+/// The frame's white: this percentile of the light in its lit pixels.
 const WHITE_PERCENTILE: f32 = 0.99;
 
 /// Light below this is black: it holds no haze.
@@ -51,13 +51,11 @@ pub const REMOVE_MAX: f32 = 1.1;
 pub const ADD_MAX: f32 = 1.6;
 /// What removing haze leaves of a pixel, at least.
 pub const KEEP_MIN: f32 = 0.03;
-/// Smallest divisor of the stretch after removing haze.
-pub const STRETCH_MIN: f32 = 0.1;
 
 /// How the haze follows its surroundings, for one direction of the slider.
 #[derive(Clone, Copy, Debug)]
 pub struct Shape {
-    /// The haze's own light, relative to the frame's white.
+    /// The haze's own light, relative to the frame's white or to the pixel's own light where that is brighter.
     pub light: f32,
     /// Powers of the darkest light close by and of the wider area's light (the pixel's own light has the rest of 1).
     pub close: f32,
@@ -105,12 +103,13 @@ impl AroundMap {
         }
         let light = img.map(|c| level_and_low(to_prophoto(c)).map(positive));
         let level = light.map(|c| c[0]);
-        let mut sorted = level.data.clone();
-        let at = ((WHITE_PERCENTILE * (sorted.len() - 1) as f32) as usize).min(sorted.len() - 1);
-        let white = *sorted.select_nth_unstable_by(at, f32::total_cmp).1;
-        if white <= BLACK {
+        // (black pixels hold no haze, and a small lit area on a black background is still lit)
+        let mut sorted: Vec<f32> = level.data.iter().copied().filter(|&v| v > BLACK).collect();
+        if sorted.is_empty() {
             return none;
         }
+        let at = ((WHITE_PERCENTILE * (sorted.len() - 1) as f32) as usize).min(sorted.len() - 1);
+        let white = *sorted.select_nth_unstable_by(at, f32::total_cmp).1;
         let px = |share: f64| (share * px_per_long).max(0.5) as f32;
         let r = px(CLOSE_RADIUS).round() as usize;
         let close = gaussian(&max_filter(&min_filter(&light.map(|c| c[1]), r), r), px(CLOSE_SIGMA));
@@ -194,7 +193,9 @@ fn dehaze(c: [f32; 3], around: Around, amount: f32) -> [f32; 3] {
     let haze = haze.min(if amount > 0.0 { (REMOVE_MAX * low / level).max(0.0) } else { ADD_MAX });
     let scaled = (1.0 - omega * haze).max(KEEP_MIN);
     let taken = omega * haze * level;
-    let stretch = (1.0 - taken / (shape.light * around.white)).max(STRETCH_MIN);
+    // A pixel brighter than the frame's white is its own white: a small bright area keeps its detail instead of being
+    // stretched flat. At full strength this leaves the divisor above 0.34 (`REMOVE_MAX`, `REMOVE_RATE` and `REMOVE.light`).
+    let stretch = 1.0 - taken / (shape.light * around.white.max(level));
     let out = p.map(|v| ((1.0 - shape.even) * v * scaled + shape.even * (v - taken)).max(KEEP_MIN * v) / stretch);
     from_prophoto(out).map(|v| v.max(0.0))
 }

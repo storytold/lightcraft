@@ -1557,7 +1557,7 @@ fn ha_dehaze(color: vec3<f32>, x: u32, y: u32, w: u32, gain: f32, shoulder: f32,
     let haze = min(pow(max(around.x, HA_BLACK) / level, shape.y) * pow(max(around.y, HA_BLACK) / level, shape.z), most);
     let scaled = max(1.0 - omega * haze, HA_KEEP_MIN);
     let removed = omega * haze * level;
-    let stretch = max(1.0 - removed / (shape.x * around.z), HA_STRETCH_MIN);
+    let stretch = 1.0 - removed / (shape.x * max(around.z, level));
     let o = max((1.0 - shape.w) * p * scaled + shape.w * (p - removed), HA_KEEP_MIN * p) / stretch;
     let out = max(mul3(PRO_TO_2020, o), vec3<f32>(0.0));
     if (hz_finite_rgb(out)) {

@@ -539,7 +539,6 @@ fn constants() -> String {
             ("REMOVE_MAX", around::REMOVE_MAX),
             ("ADD_MAX", around::ADD_MAX),
             ("KEEP_MIN", around::KEEP_MIN),
-            ("STRETCH_MIN", around::STRETCH_MIN),
         ] {
             s += &format!("const HA_{name}: f32 = {value:?};\n");
         }

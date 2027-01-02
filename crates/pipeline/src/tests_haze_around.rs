@@ -122,6 +122,46 @@ fn lowering_dehaze_keeps_black_black_and_the_tones_in_order() {
     assert!(hazy.windows(2).all(|w| w[1] > w[0]), "lighter tones stay lighter: {hazy:?}");
 }
 
+/// A small lit area that gets lighter column by column, in a frame of `around`.
+fn small_lit_area(around: f32) -> Rgb32f {
+    Rgb32f::from_fn(100, 100, |x, y| match (45..55).contains(&x) && (45..55).contains(&y) {
+        true => [0.45 + 0.4 * (x - 45) as f32 / 9.0; 3],
+        false => [around; 3],
+    })
+}
+
+/// A small area much brighter than the rest of the frame keeps its detail in both directions, on screen and in a deep
+/// export: the frame's white says nothing about it, so it is not stretched flat against it.
+#[test]
+fn dehaze_keeps_the_detail_of_a_small_bright_area() {
+    for around in [0.05, 0.0] {
+        let (src, info) = (small_lit_area(around), SourceInfo::default());
+        for amount in [-100.0, -25.0, 25.0, 100.0] {
+            let s = dehaze(Process::V58, amount);
+            let deep: Vec<f32> = linear(&src, &info, &s, None)[50 * 100 + 45..50 * 100 + 55].iter().map(|c| c[1]).collect();
+            assert!(deep.windows(2).all(|w| w[1] > w[0] + 0.005), "Dehaze {amount} in {around}: {deep:?}");
+            let screen = render(&src, &info, &s, &RenderRequest::fit(100, 100)).image;
+            let screen: Vec<u8> = (45..55).map(|x| screen.get(x, 50)[1]).collect();
+            assert!(screen.windows(2).all(|w| w[1] > w[0]), "Dehaze {amount} in {around}, on screen: {screen:?}");
+        }
+    }
+}
+
+/// A frame that is black but for a small lit area still has haze to change, both ways; a frame without light stays black.
+#[test]
+fn dehaze_reaches_a_small_lit_area_on_black() {
+    let info = SourceInfo::default();
+    let lit = |amount: f64| linear(&small_lit_area(0.0), &info, &dehaze(Process::V58, amount), None)[50 * 100 + 47][1];
+    let plain = lit(0.0);
+    assert!(lit(50.0) < plain - 0.01, "+50 leaves {plain} at {}", lit(50.0));
+    assert!(lit(-50.0) > plain + 0.01, "-50 leaves {plain} at {}", lit(-50.0));
+    let black = Rgb32f::from_fn(60, 40, |_, _| [0.0; 3]);
+    for amount in [-100.0, 100.0] {
+        let out = linear(&black, &info, &dehaze(Process::V58, amount), None);
+        assert!(out.iter().flatten().all(|&v| v == 0.0), "Dehaze {amount} lights a black frame");
+    }
+}
+
 /// The haze is relative to the photo's own light: a raw exposed a stop darker and lifted by a stop of Exposure dehazes
 /// the same.
 #[test]

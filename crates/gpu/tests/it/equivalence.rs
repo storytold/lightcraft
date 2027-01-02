@@ -1609,6 +1609,19 @@ fn whole_frame_dehaze_matches_cpu() {
         s.masks.clear();
         assert!(veiled != render(&src, &info, &s, &whole).image, "{process:?}: the negative-only mask should change the render");
     }
+
+    // a small area far brighter than the frame's white, and the same on black
+    for around in [0.05, 0.0] {
+        let lit = Arc::new(Rgb32f::from_fn(200, 200, |x, y| match (90..110).contains(&x) && (90..110).contains(&y) {
+            true => [0.45 + 0.4 * (x - 90) as f32 / 19.0; 3],
+            false => [around; 3],
+        }));
+        for amount in [-100.0, 25.0, 100.0] {
+            let mut s = DevelopSettings { process: Process::V58.version(), ..Default::default() };
+            s.effects.dehaze = amount;
+            check(&format!("V58 Dehaze {amount} of a small lit area in {around}"), &lit, &info, &s, &RenderRequest::fit(200, 200));
+        }
+    }
 }
 
 #[test]
