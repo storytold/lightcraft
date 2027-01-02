@@ -189,6 +189,11 @@
   a curved empty border along the edges (issue #3547). Barrel corrections are unchanged. A photo whose profile was
   looked up earlier gets the new correction after Photo ▸ Reload from Disk.
 
+### Lens corrections for more Sigma lenses
+- A file that names its lens with Sigma's year code, such as 35mm F1.4 DG HSM | Art 012, now gets the profile the lens
+  database lists as Sigma 35mm f/1.4 DG HSM | A. Before, you had to pick it by hand (issue #5151).
+  Photos already in the library get it the next time the library opens.
+
 ### Fujifilm X-T5 film simulation looks
 - Open the profile browser on an X-T5 raw and choose from eleven colour film simulations under **X-T5 looks, fitted**,
   including REALA ACE and Nostalgic Neg. On 18 photos held out of the fit, the median difference from the camera's
