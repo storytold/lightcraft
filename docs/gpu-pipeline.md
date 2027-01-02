@@ -135,7 +135,10 @@ and then `X3511 unable to unroll loop` (the shader module fails, so the pipeline
 function through a pointer (`ptr<function, array<…>>`) that the function then indexes with a loop variable, and a vector
 indexed with a loop variable on the left of an assignment (`acc[ch] = …` with `acc: vec4<f32>`). The block-matching
 kernels (`wgsl/bm3d_*.wgsl`) keep their working arrays at module scope (`var<private>`, one copy of the transforms
-generated per array, `bm3d_transform.wgsl`) and accumulate in `array<f32, 4>` instead. A GPU test that only records a
+generated per array, `bm3d_transform.wgsl`) and accumulate in `array<f32, 4>` instead. A vector's indexed write still
+compiles when every loop around it, callers' included, has a small fixed count (64 passes of a small body did,
+1000 did not); `ctx::tests::no_kernel_makes_fxc_unroll_a_loop_with_no_fixed_count`
+refuses the others in the render kernels without a GPU. A GPU test that only records a
 skip when the device cannot build the kernels hides this, so read the skip note (`cargo test … -- --nocapture`).
 
 **Off the startup path.** The compute device is created on a background thread (`gpu::warm_up`),
