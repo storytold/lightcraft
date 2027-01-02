@@ -775,6 +775,8 @@ impl Session {
         if on_disk {
             self.media.attach_disk_cache(&dir.join("thumbs"), self.cache_bytes(), disk_gate(folder.as_ref()));
             self.tidy_thumbnail_cache();
+        } else {
+            self.media.detach_disk_cache();
         }
         let view_written = self.view_json();
         // (a damaged log is only part of "what the library was" when opening upgraded it, and the store keeps what an upgrade replaces: a library in this format that lost its log's tail was not upgraded, and the browser's store keeps no snapshot for the log to go with)

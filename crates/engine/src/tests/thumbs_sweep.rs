@@ -217,6 +217,34 @@ fn a_removal_of_many_pictures_runs_all_its_turns() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A library in memory opened after one on disk has nothing to do with that one's cache: a photo both have, removed
+/// from the one in memory, keeps its pictures in the other.
+#[test]
+fn a_library_in_memory_leaves_the_pictures_of_the_one_on_disk_before_it() {
+    use lightcraft_catalog::MemStore;
+    let (mut s, root, ids) = library("then-memory", 2);
+    build(&mut s, &ids);
+    let thumbs = s.library.as_ref().unwrap().thumbs_dir();
+    let mut before = pictures(&thumbs);
+    before.sort();
+    assert!(!before.is_empty());
+
+    let stores =
+        crate::library::LibraryStores { dir: "memory".into(), catalog: Box::new(MemStore::new()), files: Box::new(MemStore::new()), on_disk: false };
+    s.open_library_in(stores, false).unwrap();
+    let shared = root.join("shoot").join("p00.png").to_string_lossy().to_string();
+    s.execute("library.import", &json!({"paths": [shared]})).unwrap();
+    let id = s.catalog.photos().next().expect("imported").id;
+    s.execute("photo.deletePermanently", &json!({"ids": [id.0]})).unwrap();
+    assert!(s.catalog.photo(id).is_none(), "gone from the library in memory");
+    assert!(removals_done(&s));
+    let mut after = pictures(&thumbs);
+    after.sort();
+    assert_eq!(after, before, "the library on disk has all its pictures still");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// The sweep leaves what was used lately, whatever it shows, and once that has not been used for a while removes
 /// the earlier looks of an edited photo, never a picture of what a photo looks like now.
 #[test]

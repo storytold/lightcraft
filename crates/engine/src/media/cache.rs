@@ -106,6 +106,16 @@ impl MediaCache {
         self.rendered = Arc::new(cache);
     }
 
+    /// Keep rendered thumbnails in memory only, for a library that isn't on disk: the disk cache of the library
+    /// before is retired (its files stay), or removing a photo here would remove that library's pictures of it
+    /// (issue #4690). A cache in memory stays as it is: its pictures are named after what they show.
+    pub fn detach_disk_cache(&mut self) {
+        if self.rendered.disk().is_some() {
+            self.rendered.retire();
+            self.rendered = Arc::new(PreviewCache::memory(rendered_budget(self.budget)));
+        }
+    }
+
     /// Change the disk budget of the cache in `dir`: in place when that cache is attached (its
     /// thumbnails are keyed by content, so they and the textures shown from them stay valid,
     /// and the same cache object keeps its generation), else attach it (with `gate`).

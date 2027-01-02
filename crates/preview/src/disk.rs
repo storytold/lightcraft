@@ -404,8 +404,9 @@ impl DiskCache {
     }
 
     /// [`Self::put`], unless `refused` says no, asked under the lock a removal ([`Self::remove`]) takes for each
-    /// file: what it refuses after something is marked is not written, and what it let through before is on disk
-    /// before a removal that comes after the mark looks (issue #4690: a render of a photo that left the library).
+    /// file (issue #4690: a render of a photo that left the library). Asked again once the data is written, before
+    /// the file has its name: what is refused by then never gets it, and what is let through was written, so is
+    /// dated, before something was marked. A removal decided after the mark waits for the lock, and takes it.
     pub(crate) fn put_unless(&self, key: Hash128, img: &Rgba8, refused: &dyn Fn() -> bool) -> bool {
         self.know_size();
         match self.write(key, img, refused) {
@@ -481,7 +482,7 @@ impl DiskCache {
             std::io::Write::write_all(&mut f, &bytes)?;
             after.map_or(Ok(()), |at| f.set_modified(at))
         });
-        if written.is_err() || std::fs::rename(&tmp, &p).is_err() {
+        if written.is_err() || refused() || std::fs::rename(&tmp, &p).is_err() {
             let _ = std::fs::remove_file(&tmp);
             return None;
         }
