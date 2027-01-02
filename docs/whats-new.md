@@ -56,6 +56,11 @@
   LightCraft developed the whole photo first and then threw the result away, so adding a few missing photos to an
   export took as long as making all of it (issue #7724).
 
+### Importing from a camera again skips photos that got a new name
+- When you import from a camera over USB, photos that were renamed or converted to DNG by an earlier import, or renamed
+  since, are no longer read from the camera again. LightCraft now recognizes them by their content, so only the new
+  photos are read. Photos you imported before this version are read one more time (issue #7731).
+
 ### Your own fonts in the browser version
 - A site that hosts LightCraft can add fonts for album names, keywords and other interface text, for example Vazirmatn
   for Persian, without rebuilding it: put them in the fonts folder next to the page and list them in
