@@ -15,16 +15,17 @@
 //!
 //! [`prepare`] reads the session (cheap: render jobs, no pixels) and [`Prepared::run`] does the
 //! work on any thread, with progress and a cancel flag. Files are written as `<file>.part` and
-//! renamed when everything is written, so a cancelled or failed export leaves nothing behind. A
+//! renamed when everything is written, so a cancelled or failed export leaves nothing behind,
+//! unless putting the folder back fails as well ([`commit_all`] says what the error names then). A
 //! slide whose photo can't be rendered (file gone, unreadable) is skipped with a warning.
 
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use lightcraft_catalog::PhotoId;
-use lightcraft_catalog::safe_file::sync_file;
+use lightcraft_catalog::safe_file::{self, sync_file};
 use lightcraft_codecs::video::{Av1Encoder, Container, VideoConfig, VideoWriter};
 use lightcraft_pipeline::{OutputDepth, OutputSpace};
 use lightcraft_raster::Rgba8;
@@ -180,16 +181,7 @@ impl Request {
         }
         let name = match o.get("name") {
             None | Some(Value::Null) => None,
-            Some(Value::String(n)) => {
-                let n = n.trim();
-                if n.is_empty()
-                    || n.chars().count() > 120
-                    || n.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
-                {
-                    return Err(format!("`name` must be 1–120 characters without path separators or reserved characters, not {n:?}"));
-                }
-                Some(n.to_string())
-            }
+            Some(Value::String(n)) => Some(file_name_prefix(n)?),
             Some(v) => return Err(format!("`name` must be text, not {v}")),
         };
         if name.is_some() && format != Format::Jpeg {
@@ -379,35 +371,160 @@ pub type Progress<'a> = &'a dyn Fn(u64, u64, &str);
 
 const CANCELLED: &str = "Slideshow export cancelled";
 
-/// A file written as `<path>.part` and renamed over `path` when complete; dropped before that,
-/// the part file is removed.
-struct PartFile {
-    part: PathBuf,
-    target: PathBuf,
+/// Whether every system's file names can hold `n`: it isn't empty and has no path separators, a
+/// drive's colon or other reserved characters. Its length is another question ([`sequence_fits`]).
+fn names_a_file(n: &str) -> bool {
+    !n.is_empty() && !n.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+}
+
+/// `name` as the start of a sequence's file names (`<name>-001.jpg`): 1–120 characters that
+/// [`names_a_file`].
+fn file_name_prefix(name: &str) -> Result<String, String> {
+    let n = name.trim();
+    if n.chars().count() > 120 || !names_a_file(n) {
+        return Err(format!("`name` must be 1–120 characters without path separators or reserved characters, not {n:?}"));
+    }
+    Ok(n.to_string())
+}
+
+/// The digits of a sequence of `count` files: `001`, more when there are more than 999.
+pub(crate) fn sequence_digits(count: usize) -> usize {
+    count.to_string().len().max(3)
+}
+
+/// Whether the names of a sequence of `count` files fit in `folder`, the longest being the staging
+/// name `<prefix>-001.jpg.part` (`.prev` is as long; `.2.part`, for when that one is taken, isn't counted). File systems count differently (ext4 bytes,
+/// APFS and NTFS UTF-16 units), so this one is asked: looking a too long name up fails as such.
+/// Nothing is made; for a folder that isn't there yet the nearest one above it is asked.
+pub(crate) fn sequence_fits(folder: &Path, prefix: &str, count: usize) -> bool {
+    let there = folder.ancestors().find(|p| p.is_dir()).unwrap_or(Path::new("."));
+    let longest = there.join(format!("{prefix}-{count:0digits$}.jpg.part", digits = sequence_digits(count)));
+    !std::fs::symlink_metadata(longest).is_err_and(|e| e.kind() == std::io::ErrorKind::InvalidFilename)
+}
+
+/// What the names of a sequence of up to `count` files in `folder` start with: `name`, or without
+/// one the folder's name when it can name them, however long it is (the 120 characters are for a
+/// `name` that is given), else `fallback`. Print's JPEG files are named the same way.
+pub(crate) fn sequence_prefix(name: Option<&str>, folder: &Path, count: usize, fallback: &str) -> Result<String, String> {
+    let Some(name) = name else {
+        let own = folder.file_name().map(|n| n.to_string_lossy().trim().to_string());
+        return Ok(own.filter(|n| names_a_file(n) && sequence_fits(folder, n, count)).unwrap_or_else(|| fallback.into()));
+    };
+    let prefix = file_name_prefix(name)?;
+    if !sequence_fits(folder, &prefix, count) {
+        return Err(format!("`name` is too long for a file name in {}: {prefix:?}", folder.display()));
+    }
+    Ok(prefix)
+}
+
+/// A file written under a staging name (`<path>.part`) and renamed over `path` when complete;
+/// dropped before that, the staged file is removed. Print's JPEG files are written the same way.
+pub(crate) struct PartFile {
+    pub(crate) part: PathBuf,
+    pub(crate) target: PathBuf,
     done: bool,
 }
 
+/// The staging names [`PartFile::new`] tries for one file.
+const STAGING_NAMES: u32 = 1000;
+
 impl PartFile {
-    fn new(target: &Path) -> Result<(PartFile, std::fs::File), String> {
+    /// Makes the staging file, always a new one. Whatever is already at `<path>.part` (a file
+    /// another program is writing, what an interrupted export left, a photo, a link) is never
+    /// opened or removed: the first free name of `<path>.2.part`, `<path>.3.part`… is used then.
+    pub(crate) fn new(target: &Path) -> Result<(PartFile, std::fs::File), String> {
         if let Some(dir) = target.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
-        let mut name = target.file_name().ok_or_else(|| format!("{}: not a file name", target.display()))?.to_os_string();
-        name.push(".part");
-        let part = target.with_file_name(name);
-        // an entry already under the staging name (a leftover, or a link planted to point the
-        // encoder's bytes at another file) is removed, never opened and written through
-        let _ = std::fs::remove_file(&part);
-        let f = std::fs::OpenOptions::new().write(true).create_new(true).open(&part).map_err(|e| format!("{}: {e}", part.display()))?;
-        Ok((PartFile { part, target: target.to_path_buf(), done: false }, f))
+        let file_name = target.file_name().ok_or_else(|| format!("{}: not a file name", target.display()))?;
+        for n in 1..=STAGING_NAMES {
+            let mut name = file_name.to_os_string();
+            name.push(if n == 1 { ".part".to_owned() } else { format!(".{n}.part") });
+            let part = target.with_file_name(name);
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&part) {
+                Ok(f) => return Ok((PartFile { part, target: target.to_path_buf(), done: false }, f)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(format!("{}: {e}", part.display())),
+            }
+        }
+        Err(format!("{}: too many unfinished exports (`.part` files) are beside it; move or delete them", target.display()))
     }
 
-    fn commit(mut self, guard: &OriginalGuard) -> Result<(), String> {
+    pub(crate) fn commit(mut self, guard: &OriginalGuard) -> Result<(), String> {
         guard.check(&self.target)?;
-        std::fs::rename(&self.part, &self.target).map_err(|e| format!("{}: {e}", self.target.display()))?;
+        fs_rename(&self.part, &self.target).map_err(|e| format!("{}: {e}", self.target.display()))?;
         self.done = true;
         Ok(())
     }
+
+    /// Gives the file its name through `give`, unless something has that name by now, and returns
+    /// what tells the file apart from one that takes the name later.
+    fn publish(mut self, guard: &OriginalGuard, give: &dyn Fn(&Path, &Path) -> std::io::Result<()>) -> Result<FileStamp, String> {
+        guard.check(&self.target)?;
+        let failed = |e: std::io::Error| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => format!("{}: another program saved a file there meanwhile", self.target.display()),
+            _ => format!("{}: {e}", self.target.display()),
+        };
+        // held open meanwhile, so it's this file that is looked at, whatever the name holds by then
+        let file = std::fs::File::open(&self.part).map_err(failed)?;
+        // as written, before another program can write into it under its name
+        let written = FileStamp::of(&file);
+        give(&self.part, &self.target).map_err(failed)?;
+        self.done = true;
+        // some volumes number a file anew when it is renamed
+        Ok(FileStamp { id: FileStamp::of(&file).id, ..written })
+    }
+}
+
+/// What tells a file this export wrote apart from one saved at its name later, or over it.
+#[derive(PartialEq)]
+struct FileStamp {
+    /// Its volume and its number there; `None` where a volume gives none.
+    id: Option<(u64, [u8; 16])>,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl FileStamp {
+    fn of(file: &std::fs::File) -> FileStamp {
+        #[cfg(unix)]
+        let id = {
+            use std::os::unix::fs::MetadataExt;
+            file.metadata().ok().filter(|m| m.ino() != 0).map(|m| (m.dev(), u128::from(m.ino()).to_le_bytes()))
+        };
+        #[cfg(windows)]
+        let id = safe_file::open_file_id(file);
+        #[cfg(not(any(unix, windows)))]
+        let id = None;
+        let meta = file.metadata().ok();
+        FileStamp { id, len: meta.as_ref().map_or(0, std::fs::Metadata::len), modified: meta.and_then(|m| m.modified().ok()) }
+    }
+
+    /// What is at `path` now. On a volume without file numbers the length and the time tell.
+    fn look(&self, path: &Path) -> Found {
+        let unknown = |e: std::io::Error| if e.kind() == std::io::ErrorKind::NotFound { Found::Nothing } else { Found::Unknown(e) };
+        match std::fs::symlink_metadata(path) {
+            Ok(m) if !m.is_file() => return Found::Other,
+            Ok(_) => {}
+            Err(e) => return unknown(e),
+        }
+        match std::fs::File::open(path) {
+            Ok(f) if (self.id.is_some() || self.modified.is_some()) && FileStamp::of(&f) == *self => Found::Same,
+            Ok(_) => Found::Other,
+            Err(e) => unknown(e),
+        }
+    }
+}
+
+/// What [`FileStamp::look`] finds at a name.
+enum Found {
+    /// The file this export wrote, unchanged.
+    Same,
+    /// Another file, or this one changed.
+    Other,
+    Nothing,
+    /// It couldn't be looked at.
+    Unknown(std::io::Error),
 }
 
 impl Drop for PartFile {
@@ -416,6 +533,311 @@ impl Drop for PartFile {
             let _ = std::fs::remove_file(&self.part);
         }
     }
+}
+
+/// Folders a JPEG export (print's or a slideshow's) is writing into, in this process.
+static WRITING: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// The file that says an export is writing into its folder, by its lock. It is removed when the export
+/// ends; one that a crash left is not locked and doesn't count.
+const EXPORT_LOCK: &str = ".lightcraft-export.lock";
+/// What the lock file holds: a file with anything else in it is somebody else's and stays as it is.
+/// (One an export has just made, or that a crash left at that moment, is empty.)
+const EXPORT_LOCK_MARK: &[u8] = b"LightCraft is exporting into this folder\n";
+/// How often [`FolderLock::take`] tries again when the file is removed while it is being locked.
+const LOCK_TRIES: u32 = 20;
+
+/// How [`FolderLock::take`] locks the file: the system's lock, or one a test makes fail.
+pub(crate) type LockFile<'a> = &'a dyn Fn(&std::fs::File) -> Result<(), std::fs::TryLockError>;
+
+/// An OS lock on [`EXPORT_LOCK`] in a folder, which also keeps the exports of other processes out
+/// (the app and `lightcraft-cli`, #4676 review). The system lets go of it when the process ends.
+///
+/// On a file system without locks (some network shares) the file itself is the lock: only one
+/// export can make it. One that a crash left there has to be deleted by hand.
+pub(crate) struct FolderLock {
+    path: PathBuf,
+    file: std::fs::File,
+    /// Held by having made the file, not by an OS lock.
+    by_name: bool,
+}
+
+impl FolderLock {
+    /// An error when the folder can't be held, so nothing is written without protection.
+    pub(crate) fn take(folder: &Path, lock: LockFile) -> Result<FolderLock, String> {
+        let path = folder.join(EXPORT_LOCK);
+        for attempt in 1..=LOCK_TRIES {
+            let (file, made) = match FolderLock::open(&path) {
+                Ok(opened) => opened,
+                Err(e) if attempt == LOCK_TRIES || e.kind() == std::io::ErrorKind::InvalidInput => {
+                    let left = if std::fs::symlink_metadata(&path).is_ok() { "; if no export is running, delete it" } else { "" };
+                    return Err(format!("{}: {e}{left}", path.display()));
+                }
+                // another export is removing it at this moment
+                Err(_) => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                }
+            };
+            let by_name = match lock(&file) {
+                // The export that had it may have removed it after it was opened here, and a third may
+                // hold a new one by now: only the file at the name counts.
+                // (a share that gives files no identity can't tell; the lock is good there all the same)
+                Ok(())
+                    if safe_file::names_handle(&path, &file) || (attempt == LOCK_TRIES && safe_file::same_file_identity(&path, &path).is_none()) =>
+                {
+                    false
+                }
+                Ok(()) => {
+                    let _ = file.unlock();
+                    continue;
+                }
+                Err(std::fs::TryLockError::WouldBlock) => return Err(folder_in_use(folder)),
+                Err(std::fs::TryLockError::Error(e)) if made && no_locks(&e) => true,
+                Err(std::fs::TryLockError::Error(e)) => {
+                    if made {
+                        let _ = std::fs::remove_file(&path);
+                    } else if no_locks(&e) && FolderLock::is_ours(&file).unwrap_or(false) {
+                        return Err(format!("{}; if no export is running, delete {}", folder_in_use(folder), path.display()));
+                    }
+                    return Err(format!("{}: can't lock it, so nothing was exported: {e}", path.display()));
+                }
+            };
+            let ours = if made { (&file).write_all(EXPORT_LOCK_MARK).map(|()| true) } else { FolderLock::is_ours(&file) };
+            // (dropped, it would remove the file)
+            if let Ok(true) = ours {
+                return Ok(FolderLock { path, file, by_name });
+            }
+            if made {
+                let _ = std::fs::remove_file(&path);
+            }
+            let _ = file.unlock();
+            return Err(match ours {
+                Err(e) => format!("{}: {e}", path.display()),
+                Ok(_) => format!("{}: this file isn't LightCraft's, and an export needs the name; move it or choose another folder", path.display()),
+            });
+        }
+        // removed by one export after another each time it was locked here
+        Err(folder_in_use(folder))
+    }
+
+    /// The lock file at `path`, and whether this made it; never through a link. One that another
+    /// user's export left in a shared folder may only be readable, which is enough to lock it.
+    fn open(path: &Path) -> std::io::Result<(std::fs::File, bool)> {
+        match safe_file::open_or_create_regular(path, std::fs::OpenOptions::new().read(true).write(true)) {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                safe_file::open_regular(path, std::fs::OpenOptions::new().read(true))?.map(|f| (f, false)).ok_or(e)
+            }
+            opened => opened,
+        }
+    }
+
+    /// Whether a file that was already there is an export's: it holds [`EXPORT_LOCK_MARK`] or nothing.
+    fn is_ours(file: &std::fs::File) -> std::io::Result<bool> {
+        let mut held = Vec::new();
+        file.take(EXPORT_LOCK_MARK.len() as u64 + 1).read_to_end(&mut held)?;
+        Ok(held.is_empty() || held == EXPORT_LOCK_MARK)
+    }
+}
+
+/// Whether a lock failed because the file system has none. Any other error says nothing about
+/// another export, so it stops this one.
+fn no_locks(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::Unsupported
+}
+
+impl Drop for FolderLock {
+    fn drop(&mut self) {
+        // removed while it is still locked: whoever opened it before sees that it is gone
+        if self.by_name || safe_file::names_handle(&self.path, &self.file) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+        // not left to closing it: a process being spawned can hold a copy of the handle (#680)
+        let _ = self.file.unlock();
+    }
+}
+
+fn folder_in_use(folder: &Path) -> String {
+    format!("{}: another export is writing JPEG files into this folder; try again when it has finished", folder.display())
+}
+
+/// A folder one export holds ([`claim_folder`]) until it is dropped.
+pub(crate) struct FolderClaim {
+    key: PathBuf,
+    lock: Option<FolderLock>,
+}
+
+/// Holds `folder` (made if it isn't there) for one export, before its first file is staged. Two
+/// exports writing one folder at once would take each other's `.prev` files (#4676 review), so
+/// another one is refused meanwhile, in this process or another. Hold the claim until the files have
+/// their names or the export has failed: declared before the staged files, it is dropped after them.
+pub(crate) fn claim_folder(folder: &Path) -> Result<FolderClaim, String> {
+    claim_folder_by(folder, FileOps::REAL.lock)
+}
+
+/// [`claim_folder`] with `lock`, which a test can make fail.
+pub(crate) fn claim_folder_by(folder: &Path, lock: LockFile) -> Result<FolderClaim, String> {
+    std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    // one folder however it is spelt (`a/./b`, a link to it)
+    let key = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+    {
+        let mut held = WRITING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if held.contains(&key) {
+            return Err(folder_in_use(folder));
+        }
+        held.push(key.clone());
+    }
+    // (from here on a failure lets the folder go again)
+    let mut claim = FolderClaim { key, lock: None };
+    claim.lock = Some(FolderLock::take(folder, lock)?);
+    Ok(claim)
+}
+
+impl Drop for FolderClaim {
+    fn drop(&mut self) {
+        // first, or this process's next export could still find it locked
+        self.lock = None;
+        WRITING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|p| p != &self.key);
+    }
+}
+
+/// `<file>.prev`: where a file that [`commit_all`] replaces waits until every file has its name.
+fn prev_name(target: &Path) -> PathBuf {
+    let mut name = target.file_name().unwrap_or_default().to_os_string();
+    name.push(".prev");
+    target.with_file_name(name)
+}
+
+/// The file operations [`commit_all`] and [`claim_folder_by`] use: the real ones, or ones a test makes fail.
+pub(crate) struct FileOps<'a> {
+    /// Moves a file, over whatever has the new name.
+    pub(crate) rename: &'a dyn Fn(&Path, &Path) -> std::io::Result<()>,
+    /// Moves a file to a name that nothing has (`AlreadyExists` if something does).
+    pub(crate) give: &'a dyn Fn(&Path, &Path) -> std::io::Result<()>,
+    pub(crate) remove: &'a dyn Fn(&Path) -> std::io::Result<()>,
+    pub(crate) lock: LockFile<'a>,
+}
+
+fn fs_rename(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::rename(from, to)
+}
+
+/// Moves `from` to `to` unless something has that name.
+pub(crate) fn fs_give(from: &Path, to: &Path) -> std::io::Result<()> {
+    safe_file::publish_new(from, to)?;
+    // a hard link gave the name: the old one goes (after a rename it's gone already; one that can't
+    // go is only a second name of the file)
+    let _ = std::fs::remove_file(from);
+    Ok(())
+}
+
+fn fs_remove(path: &Path) -> std::io::Result<()> {
+    std::fs::remove_file(path)
+}
+
+impl FileOps<'static> {
+    pub(crate) const REAL: FileOps<'static> = FileOps { rename: &fs_rename, give: &fs_give, remove: &fs_remove, lock: &std::fs::File::try_lock };
+}
+
+/// Gives every staged file its name, or none of them (a numbered set: print's or a slideshow's
+/// JPEG files, #4676 review).
+///
+/// Every target is checked before the first rename: an original, a folder by that name, or a
+/// `<file>.prev` already there (an earlier export that couldn't finish may have left it, whether
+/// or not `<file>` is there) refuses the export with nothing changed. A file already at a target is moved to `<file>.prev`
+/// before its new file takes the name. A step that fails part way removes the files already
+/// named and moves each replaced file back.
+///
+/// Other programs, and this one's other exports, can save to these names meanwhile: the folder's
+/// claim only holds off another numbered set. So a file takes its name, or goes back to it, only
+/// while nothing has that name, and a named file is removed only while it is still the one written
+/// here ([`FileStamp`]). Anything else found there stays, and the `.prev` beside it too.
+///
+/// The error names each name it couldn't put back as it was, and the `.prev` holding what was there
+/// before, if anything was: the name then holds this export's file (it couldn't be removed), another
+/// program's, or nothing (the old file couldn't be moved back). Nothing else is promised.
+/// Once all have their names the `.prev` files are removed; one that can't be is returned as a
+/// warning (the export did finish, and the next one will refuse until it's moved or deleted).
+pub(crate) fn commit_all(parts: Vec<PartFile>, guard: &OriginalGuard, ops: &FileOps) -> Result<Vec<String>, String> {
+    for part in &parts {
+        guard.check(&part.target)?;
+        if std::fs::symlink_metadata(&part.target).is_ok_and(|m| m.is_dir()) {
+            return Err(format!("{}: a folder has this name", part.target.display()));
+        }
+        let prev = prev_name(&part.target);
+        if std::fs::symlink_metadata(&prev).is_ok() {
+            return Err(format!(
+                "{} is in the way (it may hold what an earlier export that couldn't finish replaced at {}); move it back or out of the way",
+                prev.display(),
+                part.target.display()
+            ));
+        }
+    }
+    // each file named so far, what tells it apart, and whether a file it replaced waits at its `.prev` name
+    let mut named: Vec<(PathBuf, FileStamp, bool)> = Vec::with_capacity(parts.len());
+    let put_back = |prev: &Path, target: &Path| {
+        (ops.give)(prev, target).map_err(|e| format!("; and {} could not be put back from {}: {e}", target.display(), prev.display()))
+    };
+    let mut failure = None;
+    for part in parts {
+        let target = part.target.clone();
+        let prev = prev_name(&target);
+        let kept = std::fs::symlink_metadata(&target).is_ok();
+        if kept && let Err(e) = (ops.rename)(&target, &prev) {
+            failure = Some(format!("{}: {e}", target.display()));
+            break;
+        }
+        match part.publish(guard, ops.give) {
+            Ok(stamp) => named.push((target, stamp, kept)),
+            Err(mut e) => {
+                // the new file never took the name: only the moved one goes back
+                if kept && let Err(back) = put_back(&prev, &target) {
+                    e.push_str(&back);
+                }
+                failure = Some(e);
+                break;
+            }
+        }
+    }
+    let Some(mut error) = failure else {
+        let mut warnings = Vec::new();
+        for (target, _, kept) in named {
+            let prev = prev_name(&target);
+            // one someone else already removed is as good as removed
+            if kept && let Err(e) = (ops.remove)(&prev).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }) {
+                warnings.push(format!(
+                    "{}: what {} replaced is kept here, since it couldn't be removed ({e}); delete it before exporting there again",
+                    prev.display(),
+                    target.display()
+                ));
+            }
+        }
+        return Ok(warnings);
+    };
+    for (target, stamp, kept) in named.into_iter().rev() {
+        let prev = prev_name(&target);
+        // a file someone else already removed counts as removed, one someone else saved there stays
+        let left = match stamp.look(&target) {
+            Found::Same => match (ops.remove)(&target) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    Some(format!("{} from this export could not be removed: {e}", target.display()))
+                }
+                _ => None,
+            },
+            Found::Nothing => None,
+            Found::Other => Some(format!("{} was changed or replaced meanwhile, so it was left as it is", target.display())),
+            Found::Unknown(e) => Some(format!("{} could not be checked, so it was left as it is: {e}", target.display())),
+        };
+        if let Some(left) = left {
+            error.push_str(&format!("; and {left}"));
+            if kept {
+                error.push_str(&format!(" (what this export replaced is at {})", prev.display()));
+            }
+        } else if kept && let Err(back) = put_back(&prev, &target) {
+            error.push_str(&back);
+        }
+    }
+    Err(error)
 }
 
 /// Blend `a` → `b` at `k` (0 = a, 1 = b), or through `colour` (out to it, then in from it).
@@ -535,17 +957,14 @@ impl Prepared {
 
     fn run_jpeg(mut self, progress: Progress, cancel: &AtomicBool) -> Result<Outcome, String> {
         let dir = PathBuf::from(&self.request.path);
-        let prefix = self
-            .request
-            .name
-            .clone()
-            .or_else(|| dir.file_name().map(|n| n.to_string_lossy().trim().to_string()).filter(|n| !n.is_empty()))
-            .unwrap_or_else(|| "Slideshow".into());
-        let digits = self.slides.len().to_string().len().max(3);
+        let prefix = sequence_prefix(self.request.name.as_deref(), &dir, self.slides.len(), "Slideshow")?;
+        let digits = sequence_digits(self.slides.len());
         let (w, h) = (self.width, self.height);
         let total = self.slides.len() as u64;
         let mut warnings = std::mem::take(&mut self.warnings);
         let mut skipped = self.skipped;
+        // the folder is this export's until its files have their names (dropped after `parts`)
+        let _claim = claim_folder(&dir)?;
         let mut parts = Vec::new();
         let mut bytes = 0usize;
         let slides = std::mem::take(&mut self.slides);
@@ -579,10 +998,8 @@ impl Prepared {
             return Err("no slide could be rendered".into());
         }
         let files: Vec<String> = parts.iter().map(|p| p.target.to_string_lossy().to_string()).collect();
-        // all written: now they take their names (a failure here removes the rest)
-        for part in parts {
-            part.commit(&self.guard)?;
-        }
+        // all written: now they take their names together, or none does
+        warnings.extend(commit_all(parts, &self.guard, &FileOps::REAL)?);
         progress(total, total, "");
         let mut out = self.summary(Format::Jpeg, files.len(), skipped, warnings);
         out["files"] = json!(files);

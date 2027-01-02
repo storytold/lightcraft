@@ -70,6 +70,7 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
             if let Some(n) = r["skipped"].as_u64().filter(|n| *n > 0) {
                 m += &crate::i18n::tr_format!(" · {n} skipped (could not be rendered)", n = n);
             }
+            m += &crate::export_task::warnings_note(&r["warnings"]);
             m
         }
         Some(Err(e)) => e,

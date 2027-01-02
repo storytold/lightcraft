@@ -49,11 +49,16 @@ are on; random order, repeat, manual slideshow and pan and zoom are playback cho
 
 The export runs on a worker thread with a row in the activity stack ("Exporting slideshow": slides done, or frames for
 video, and the slide being rendered; ✕ or `activity.cancel {id: taskId}` stops it). Every output is written as
-`<file>.part` and renamed when complete, so a cancelled, failed or interrupted export leaves nothing behind (for a JPEG
-sequence, all files are renamed at the end). A photo that can't be rendered (its file gone or unreadable, a model
-it needs not installed, an id not in the library) is counted in the result's `skipped` and named in its `warnings`; a
-full disk or an unwritable folder is an error. An original in the library is never overwritten (`check_write_target`
-before and after).
+`<file>.part` and renamed when complete, so a cancelled or failed export leaves nothing behind (for a JPEG sequence,
+all files are renamed at the end). A `<file>.part` already there is left alone, and `<file>.2.part` and so on is used
+instead; one that LightCraft left when it was closed during an export can be deleted. While a JPEG sequence is
+written, another JPEG export into the same folder is refused, also from another LightCraft program; the lock file
+`.lightcraft-export.lock` that is there meanwhile is removed at the end. A file by that name that isn't LightCraft's is
+left alone and the export refused, as it is when the file can't be locked. On a network folder without file locks the
+lock file itself keeps other exports out, so one that a crash left there has to be deleted by hand. A photo that can't
+be rendered (its file gone or unreadable, a model it needs not installed, an id not in the library) is counted in the
+result's `skipped` and named in its `warnings`; a full disk or an unwritable folder is an error. An original in the
+library is never overwritten (`check_write_target` before and after).
 
 Encoding speed (rav1e speed 10, measured 2026-10-11 on a 32-thread Linux machine shared with other work): one minute of
 slideshow (15 slides of 4 s with 1 s fades, 30 fps: 435 encoded frames) took 35 s at 720p and 74 s at 1080p, slide
