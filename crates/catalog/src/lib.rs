@@ -27,6 +27,7 @@ pub mod lock;
 #[cfg(not(target_arch = "wasm32"))]
 mod log_writer;
 pub mod model;
+pub mod newer_settings;
 pub mod opened_folder;
 mod photo_map;
 pub mod query;
