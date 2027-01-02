@@ -351,5 +351,13 @@
   "Files other photos still use, kept: {n}": "ほかの写真が使っているため残したファイル: {n}個",
   "Another library was opened while files were moving to the Trash: {note}": "ファイルをゴミ箱に移動中に別のライブラリが開かれました: {note}",
   "Files changed since the question, not erased: {n}": "質問後に変更されたため消去しなかったファイル: {n}",
-  "Photos out of the library: {photos}": "ライブラリから外れた写真: {photos}"
+  "Photos out of the library: {photos}": "ライブラリから外れた写真: {photos}",
+  "Can't read this folder: {}": "このフォルダーを読めません：{}",
+  "Creates {} stacks from {} of {scope}": "{scope} のうち {1} 枚からスタック {0} 件を作成します",
+  "LightCraft can correct distortion and vignetting for many lenses using the open lens database (lensfun, about {size} MB).": "LightCraft は、オープンなレンズデータベース（lensfun、約 {size} MB）を使って多くのレンズの歪みと周辺光量を補正できます。",
+  "The drive with this library's previews is almost full: {free} free of {total}. The preview cache takes {cache} and grows as the library does. To keep it smaller, set a size limit in Settings → Performance.": "このライブラリのプレビューがあるドライブはほぼ満杯です：{total} 中 {free} 空き。プレビューキャッシュは {cache} を占め、ライブラリと一緒に大きくなります。小さく保つには、「設定 → パフォーマンス」でサイズ上限を設定してください。",
+  "The lens database is not installed (about {size} MB).": "レンズデータベースはインストールされていません（約 {size} MB）。",
+  "{n} photos in view · {slides} slides · {time}": "表示中の写真 {n} 枚 · スライド {slides} 枚 · {time}",
+  "{n} selected photos · {pages} pages": "選択した写真 {n} 枚 · {pages} ページ",
+  "{title}: {line}": "{title}：{line}"
 }
