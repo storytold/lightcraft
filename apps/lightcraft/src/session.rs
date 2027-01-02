@@ -287,7 +287,9 @@ pub(crate) fn open_session_with_servers(
     immich_store: Option<std::path::PathBuf>,
 ) -> (Session, Option<LibraryProblem>) {
     let (mut s, problem) = match launch {
-        Launch::Ask => (Session::new().with_fs().with_default_denoise_models().with_default_map_cache().with_system_clock(), None),
+        Launch::Ask => {
+            (Session::new().with_fs().with_default_denoise_models().with_default_map_cache().with_system_clock().with_default_flickr(), None)
+        }
         Launch::Open { dir, remembered, .. } => open_library_session(in_memory, dir.clone(), *remembered, seed_demo),
     };
     // lens profiles from the app's own lensfun copy, offered on the first launch (not for a throwaway session)
@@ -325,7 +327,7 @@ fn open_library_session(in_memory: bool, dir: Option<std::path::PathBuf>, rememb
             None,
         );
     }
-    let unopened = || Session::new().with_fs().with_default_denoise_models().with_default_map_cache().with_system_clock();
+    let unopened = || Session::new().with_fs().with_default_denoise_models().with_default_map_cache().with_system_clock().with_default_flickr();
     let Some(dir) = dir else {
         log::warn!("no library location (set --library or LIGHTCRAFT_LIBRARY)");
         return (unopened(), Some(LibraryProblem::new("", "There is no home folder to keep the library in. Choose a folder for it.")));
@@ -336,7 +338,7 @@ fn open_library_session(in_memory: bool, dir: Option<std::path::PathBuf>, rememb
         return (unopened(), Some(LibraryProblem { existing_only: true, ..LibraryProblem::new(dir.to_string_lossy(), why) }));
     }
     let t0 = std::time::Instant::now();
-    let mut s = Session::new().with_fs().with_default_denoise_models().with_default_map_cache().with_system_clock();
+    let mut s = Session::new().with_fs().with_default_denoise_models().with_default_map_cache().with_system_clock().with_default_flickr();
     match s.open_library(&dir, seed_demo && !remembered) {
         Ok(r) => {
             let (replayed, torn) = (r.replayed, r.torn_bytes);

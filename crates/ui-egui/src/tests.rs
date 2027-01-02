@@ -53,6 +53,7 @@ mod filmstrip;
 mod filmstrip_drag;
 mod filmstrip_height;
 mod find_similar;
+mod flickr;
 mod focus_point;
 mod folder_drop;
 mod folder_move_message;

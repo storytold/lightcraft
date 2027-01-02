@@ -42,6 +42,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("wincolor", Class::Layer(0)),
     ("recycle", Class::Layer(0)),
     ("fetch", Class::Layer(0)),
+    ("flickr", Class::Layer(1)),
     ("denoise-core", Class::Layer(1)),
     ("denoise", Class::Layer(1)),
     ("immich", Class::Layer(0)),

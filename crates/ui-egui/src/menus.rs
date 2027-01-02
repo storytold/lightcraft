@@ -46,6 +46,7 @@ pub fn ui_enabled(app: &LightcraftApp, id: &str) -> bool {
         // the selection, or the active photo when nothing is selected (what the command falls back to)
         "map.pasteCoordinates" => app.ui.map.copied_gps.is_some() && (!app.session.selection.ids.is_empty() || app.session.active().is_some()),
         "panel.map" | "map.navigator" | "map.filterBar" | "map.legend" | "map.lock" | "tool.wbOptions" => true,
+        "dialog.flickrUpload" => !cfg!(target_arch = "wasm32") && app.session.active().is_some() && !app.flickr.uploading(),
         s if s.starts_with("panel.") || s.starts_with("tool.") || s.starts_with("section.") => app.session.active().is_some() || s == "panel.close",
         "app.export" | "dialog.export" | "dialog.createPreset" | "dialog.rename" | "dialog.captureTime" | "dialog.copySettings" => {
             app.session.active().is_some()

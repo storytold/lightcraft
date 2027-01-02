@@ -10,6 +10,8 @@ struct Rig {
     view: HeadlessView,
     text: String,
     select_on_focus: bool,
+    /// A secret: shown as dots.
+    password: bool,
     /// The field is on screen (a dialog that holds it may close).
     shown: bool,
     /// The app's window has the system's focus (the user may switch to another app).
@@ -36,6 +38,7 @@ impl Rig {
             view: HeadlessView::new(),
             text: text.to_string(),
             select_on_focus: false,
+            password: false,
             shown: true,
             window_focused: true,
             editing: false,
@@ -62,13 +65,14 @@ impl Rig {
         self.time += 1.0 / 60.0;
         let mut raw = HeadlessView::raw_input(egui::vec2(400.0, 300.0), 1.0, self.time, events);
         raw.focused = self.window_focused;
-        let (text, select, shown, endings, editing) = (&mut self.text, self.select_on_focus, self.shown, &mut self.endings, &mut self.editing);
+        let (text, select, password, shown, endings, editing) =
+            (&mut self.text, self.select_on_focus, self.password, self.shown, &mut self.endings, &mut self.editing);
         let (declares, start, saved, swept, sweep) = (self.declares, &self.start, &mut self.saved, &mut self.swept, self.sweep);
         self.view.run(raw, |ui| {
             ui.add_space(20.0);
             if shown {
                 let start = start.as_str();
-                let field = TextField::singleline(FIELD, text).width(200.0).select_on_focus(select);
+                let field = TextField::singleline(FIELD, text).width(200.0).select_on_focus(select).password(password);
                 let field = if declares { field.saves_with(|typed| (typed != start).then(|| city(typed))) } else { field };
                 let r = field.show(ui);
                 endings.extend(r.ending);
@@ -170,6 +174,30 @@ fn cut_in_the_menu_moves_the_selection_to_the_clipboard() {
     rig.menu("cut");
     assert_eq!(rig.view.clipboard, "Lisbon");
     assert_eq!(rig.text, "");
+}
+
+/// A password field is the framework's masked field: the secret never reaches the clipboard, from the
+/// menu or the keyboard, and a Cut, which can't copy it, doesn't delete it either.
+#[test]
+fn a_password_never_reaches_the_clipboard() {
+    let mut rig = Rig::new("s3cret");
+    rig.password = true;
+    rig.frame(vec![]);
+    rig.select_all_by_keys();
+    rig.menu("copy");
+    assert_eq!(rig.view.clipboard, "", "nothing copied from the menu");
+    rig.select_all_by_keys();
+    rig.frame(vec![Event::Copy]);
+    rig.settle();
+    assert_eq!(rig.view.clipboard, "", "nor by the keyboard");
+    rig.select_all_by_keys();
+    rig.menu("cut");
+    assert_eq!(rig.view.clipboard, "", "nor by Cut");
+    assert_eq!(rig.text, "s3cret", "a Cut that can't copy leaves the secret");
+    rig.select_all_by_keys();
+    rig.frame(vec![Event::Cut]);
+    rig.settle();
+    assert_eq!((rig.view.clipboard.as_str(), rig.text.as_str()), ("", "s3cret"), "nor the keyboard's Cut");
 }
 
 /// Paste in the menu puts the clipboard's text in place of the selection.

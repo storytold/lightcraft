@@ -1,15 +1,15 @@
-//! A small HTTP/1.1 client for model downloads and plain-JSON APIs (e.g. a photo server's
-//! `x-api-key` endpoints), in pure Rust: `std::net` sockets and, for
+//! A small HTTP/1.1 client for model downloads, uploads and plain-JSON APIs (e.g. a photo
+//! server's `x-api-key` endpoints), in pure Rust: `std::net` sockets and, for
 //! `https://`, rustls with the RustCrypto provider (`rustls-rustcrypto`; no `ring` or
 //! `aws-lc-rs`, so nothing is compiled from C or assembly) and the Mozilla root certificates
 //! (`webpki-roots`).
 //!
 //! Only what such clients need: one request per connection (`Connection: close`), `Range`
 //! requests for resuming, a fixed-length request body announced with `Content-Length`
-//! (`POST`/`PUT`), redirects (followed by the caller), `Content-Length`, chunked and
-//! read-to-close bodies. Every read waits at most `stall` for data and checks the
-//! cancel flag at least twice a second, so a dead server or a cancelled download never hangs
-//! the calling thread. No proxies (see docs/ai-masks.md).
+//! (`POST`/`PUT`, e.g. a form upload), redirects (followed by the caller), `Content-Length`,
+//! chunked and read-to-close bodies. Every read and write waits at most `stall` for progress and
+//! checks the cancel flag at least twice a second, so a dead server or a cancelled transfer never
+//! hangs the calling thread. No proxies (see docs/ai-masks.md).
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -328,7 +328,8 @@ impl Stream {
                 // buffered by rustls, then sent as TLS records. rustls holds back what its own
                 // buffer can't fit, so a body larger than that must be sent in parts, draining the
                 // TLS output between writes (a plain `writer().write_all` would stall on a full
-                // buffer).
+                // buffer). That also means a large upload is never held twice in memory, and the
+                // cancel flag is checked as it goes.
                 let mut rest = data;
                 while !rest.is_empty() {
                     let n = conn.writer().write(rest).map_err(|e| HttpError::Tls(e.to_string()))?;
@@ -379,8 +380,15 @@ impl Stream {
                         Ok(0) => return Err(HttpError::Protocol(TRUNCATED.into())),
                         Ok(_) => {
                             conn.process_new_packets().map_err(tls_error)?;
+                            // send what TLS has to send (an answer to a key update…) while the socket takes it, but
+                            // never wait on it or fail on it here: after a refused upload (413, 401…) the rest of
+                            // the abandoned body is still queued and the server reads no more (or has closed its
+                            // side), and either would hide its answer behind the broken send. What is left is tried
+                            // again with the next read; the reading itself says when the connection is gone.
                             while conn.wants_write() {
-                                Self::retry(limits, || conn.write_tls(sock))?;
+                                if !matches!(conn.write_tls(sock), Ok(n) if n > 0) {
+                                    break;
+                                }
                             }
                         }
                         Err(e) if is_timeout(&e) => {
@@ -493,6 +501,22 @@ impl Response {
         }
     }
 
+    /// The whole body, refused when it grows past `max` bytes (an API answer, not a download).
+    pub fn read_to_end(&mut self, max: usize, limits: &Limits) -> Result<Vec<u8>, HttpError> {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            let n = self.read(&mut buf, limits)?;
+            if n == 0 {
+                return Ok(out);
+            }
+            if out.len().saturating_add(n) > max {
+                return Err(HttpError::Protocol(format!("response larger than {max} bytes")));
+            }
+            out.extend_from_slice(buf.get(..n).unwrap_or_default());
+        }
+    }
+
     /// Read body bytes into `out` (0 at the end of the body).
     pub fn read(&mut self, out: &mut [u8], limits: &Limits) -> Result<usize, HttpError> {
         match &mut self.body {
@@ -592,66 +616,15 @@ fn read_head(conn: &mut Conn, limits: &Limits) -> Result<(u16, Vec<(String, Stri
 /// `Content-Length`, so what the caller caps is what a server gets. A `User-Agent` among
 /// `headers` replaces the default `LightCraft/<version>` (it is sent once either way: the OSM tile
 /// policy asks for one distinct User-Agent). `Content-Length` and `Transfer-Encoding` are the
-/// request builder's alone: a caller supplying either is refused.
+/// request builder's alone: a caller supplying either is refused. A server that answers before
+/// the whole body went (413, 401…) and stops reading gets its answer returned, not the broken
+/// send.
 pub fn request(method: &str, url: &Url, headers: &[(&str, String)], body: Option<&[u8]>, limits: &Limits) -> Result<Response, HttpError> {
-    if method.is_empty()
-        || !method.bytes().all(|b| {
-            b.is_ascii_alphanumeric()
-                || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~')
-        })
-    {
-        return Err(HttpError::BadUrl(format!("unusable method `{method}`")));
-    }
-    // `path` and `host` are public fields: nothing that could end the request line or a header may reach the wire
-    let plain = |s: &str| !s.bytes().any(|b| b <= 0x20 || b == 0x7f);
-    if !url.path.starts_with('/') || !plain(&url.path) || !plain(&url.host) {
-        return Err(HttpError::BadUrl("the path must start with '/', and the host and path must have no space or control character".into()));
-    }
-    // framing is the builder's: a caller's own length or transfer coding would make the request
-    // two messages to a server that reads them differently
-    if let Some(name) =
-        headers.iter().map(|(k, _)| k.trim()).find(|k| k.eq_ignore_ascii_case("content-length") || k.eq_ignore_ascii_case("transfer-encoding"))
-    {
-        return Err(HttpError::BadUrl(format!("the `{name}` header is set by the request itself")));
-    }
-    let mut req = format!("{method} {} HTTP/1.1\r\nHost: {}\r\n", url.path, url.host_header());
-    if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("user-agent")) {
-        req.push_str(&format!("User-Agent: LightCraft/{}\r\n", env!("CARGO_PKG_VERSION")));
-    }
-    req.push_str("Accept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n");
-    for (k, v) in headers {
-        if v.chars().any(|c| c == '\r' || c == '\n') || k.chars().any(|c| c == '\r' || c == '\n' || c == ':') {
-            return Err(HttpError::BadUrl("header with a line break".into()));
-        }
-        req.push_str(&format!("{k}: {v}\r\n"));
-    }
-    if let Some(b) = body {
-        let len = u64::try_from(b.len()).map_err(|_| HttpError::BadUrl("request body is too large to send".into()))?;
-        req.push_str(&format!("Content-Length: {len}\r\n"));
-    }
-    req.push_str("\r\n");
-    let mut stream = Stream::connect(url, limits)?;
-    stream.write_all(req.as_bytes(), limits)?;
-    if let Some(b) = body {
-        stream.write_all(b, limits)?;
-    }
-    let mut conn = Conn { stream, buf: Vec::new(), pos: 0 };
-    // A server may send interim 1xx responses (100 Continue, 103 Early Hints, …) before the final
-    // one. Skip a bounded number and byte total; 101 switches protocols and is itself the final
-    // answer.
-    let mut interim = 0;
-    let mut interim_bytes = 0usize;
-    let (status, headers) = loop {
-        let (status, headers, head_bytes) = read_head(&mut conn, limits)?;
-        if status == 101 || !(100..200).contains(&status) {
-            break (status, headers);
-        }
-        interim += 1;
-        interim_bytes = interim_bytes.saturating_add(head_bytes);
-        if interim > MAX_INTERIM || interim_bytes > MAX_INTERIM_BYTES {
-            return Err(HttpError::Protocol(format!("more than {MAX_INTERIM} interim (1xx) responses")));
-        }
-    };
+    request_checked(method, url, headers, body, limits).map_err(|e| e.error)
+}
+
+fn request_checked(method: &str, url: &Url, headers: &[(&str, String)], body: Option<&[u8]>, limits: &Limits) -> Result<Response, PostError> {
+    let (status, headers, conn, sent) = send_and_read_head(method, url, headers, body, limits).map_err(|(error, sent)| PostError { error, sent })?;
     let find = |name: &str| headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str());
     let body = if status == 204 || status == 304 || status == 101 || method == "HEAD" {
         // HEAD answers carry no body, whatever a Content-Length says (RFC 9110 §9.3.2); 101 has
@@ -663,16 +636,106 @@ pub fn request(method: &str, url: &Url, headers: &[(&str, String)], body: Option
         // RFC 9110: `1*DIGIT`; `u64::from_str` alone would also take a leading '+'
         let v = n.trim();
         let len = if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) { v.parse::<u64>().ok() } else { None };
-        BodyMode::Length(len.ok_or_else(|| HttpError::Protocol(format!("bad Content-Length `{n}`")))?)
+        BodyMode::Length(len.ok_or_else(|| PostError { error: HttpError::Protocol(format!("bad Content-Length `{n}`")), sent })?)
     } else {
         BodyMode::Close
     };
     Ok(Response { status, headers, conn, body })
 }
 
+/// Connect, send the request and read the final status and headers, with whether the whole request
+/// had been written. An error comes with whether the whole request had been written before it.
+#[allow(clippy::type_complexity)]
+fn send_and_read_head(
+    method: &str,
+    url: &Url,
+    headers: &[(&str, String)],
+    body: Option<&[u8]>,
+    limits: &Limits,
+) -> Result<(u16, Vec<(String, String)>, Conn, bool), (HttpError, bool)> {
+    let unsent = |e| (e, false);
+    if method.is_empty()
+        || !method.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~')
+        })
+    {
+        return Err(unsent(HttpError::BadUrl(format!("unusable method `{method}`"))));
+    }
+    // `path` and `host` are public fields: nothing that could end the request line or a header may reach the wire
+    let plain = |s: &str| !s.bytes().any(|b| b <= 0x20 || b == 0x7f);
+    if !url.path.starts_with('/') || !plain(&url.path) || !plain(&url.host) {
+        return Err(unsent(HttpError::BadUrl("the path must start with '/', and the host and path must have no space or control character".into())));
+    }
+    // framing is the builder's: a caller's own length or transfer coding would make the request
+    // two messages to a server that reads them differently
+    if let Some(name) =
+        headers.iter().map(|(k, _)| k.trim()).find(|k| k.eq_ignore_ascii_case("content-length") || k.eq_ignore_ascii_case("transfer-encoding"))
+    {
+        return Err(unsent(HttpError::BadUrl(format!("the `{name}` header is set by the request itself"))));
+    }
+    let mut req = format!("{method} {} HTTP/1.1\r\nHost: {}\r\n", url.path, url.host_header());
+    if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("user-agent")) {
+        req.push_str(&format!("User-Agent: LightCraft/{}\r\n", env!("CARGO_PKG_VERSION")));
+    }
+    req.push_str("Accept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n");
+    for (k, v) in headers {
+        if v.chars().any(|c| c == '\r' || c == '\n') || k.chars().any(|c| c == '\r' || c == '\n' || c == ':') {
+            return Err(unsent(HttpError::BadUrl("header with a line break".into())));
+        }
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if let Some(b) = body {
+        let len = u64::try_from(b.len()).map_err(|_| unsent(HttpError::BadUrl("request body is too large to send".into())))?;
+        req.push_str(&format!("Content-Length: {len}\r\n"));
+    }
+    req.push_str("\r\n");
+    let mut stream = Stream::connect(url, limits).map_err(unsent)?;
+    stream.write_all(req.as_bytes(), limits).map_err(unsent)?;
+    let sent = body.map_or(Ok(()), |body| stream.write_all(body, limits));
+    let mut conn = Conn { stream, buf: Vec::new(), pos: 0 };
+    let fully_sent = sent.is_ok();
+    let (status, headers) = match sent {
+        // the whole request is out: whatever goes wrong reading the answer (a TLS failure, a reset,
+        // a stall), the server may have acted on it
+        Ok(()) => read_final_head(&mut conn, limits).map_err(|e| (e, true))?,
+        // the server may have answered (413 Payload Too Large…) and stopped reading before the
+        // whole body went: its answer says more than the broken send. When none can be read (a
+        // reset can drop it), the send's own error stands. A cancel is never read past.
+        Err(HttpError::Cancelled) => return Err(unsent(HttpError::Cancelled)),
+        Err(e) => match read_final_head(&mut conn, limits) {
+            Ok(head) => head,
+            // cancelled while waiting for that answer: a cancel, not a failed send
+            Err(HttpError::Cancelled) => return Err(unsent(HttpError::Cancelled)),
+            Err(_) => return Err(unsent(e)),
+        },
+    };
+    Ok((status, headers, conn, fully_sent))
+}
+
 /// `GET` with extra headers and no request body.
 pub fn get(url: &Url, headers: &[(&str, String)], limits: &Limits) -> Result<Response, HttpError> {
     request("GET", url, headers, None, limits)
+}
+
+/// Send `POST url` with extra `headers` (the caller names the `Content-Type`) and `body`, then
+/// read the status line and headers. The body is sent with its `Content-Length`.
+pub fn post(url: &Url, headers: &[(&str, String)], body: &[u8], limits: &Limits) -> Result<Response, HttpError> {
+    post_checked(url, headers, body, limits).map_err(|e| e.error)
+}
+
+/// A failed [`post_checked`]: why, and whether the whole request, body included, had gone out
+/// before it failed. Once it had, the server may have acted on it whatever the error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostError {
+    pub error: HttpError,
+    pub sent: bool,
+}
+
+/// [`post`], also saying whether the request had been sent in full when it failed: an upload
+/// that can't be repeated safely tells "never arrived" from "arrived, answer lost" with it.
+pub fn post_checked(url: &Url, headers: &[(&str, String)], body: &[u8], limits: &Limits) -> Result<Response, PostError> {
+    request_checked("POST", url, headers, Some(body), limits)
 }
 
 /// Read a whole body that is expected to be small (JSON), refusing it if it exceeds `max` bytes —
@@ -692,6 +755,25 @@ pub fn read_all(resp: &mut Response, max: u64, limits: &Limits) -> Result<Vec<u8
             return Err(HttpError::Protocol("the response is larger than the limit".into()));
         }
         out.extend_from_slice(buf.get(..n).unwrap_or_default());
+    }
+}
+
+/// The final status and its headers. A server may send interim 1xx responses (100 Continue, 103
+/// Early Hints, …) before the final one: they are skipped, up to a bounded number and byte total.
+/// `101 Switching Protocols` is final (nothing here upgrades).
+fn read_final_head(conn: &mut Conn, limits: &Limits) -> Result<(u16, Vec<(String, String)>), HttpError> {
+    let mut interim = 0;
+    let mut interim_bytes = 0usize;
+    loop {
+        let (status, headers, head_bytes) = read_head(conn, limits)?;
+        if status == 101 || !(100..200).contains(&status) {
+            return Ok((status, headers));
+        }
+        interim += 1;
+        interim_bytes = interim_bytes.saturating_add(head_bytes);
+        if interim > MAX_INTERIM || interim_bytes > MAX_INTERIM_BYTES {
+            return Err(HttpError::Protocol(format!("more than {MAX_INTERIM} interim (1xx) responses")));
+        }
     }
 }
 
@@ -1592,5 +1674,170 @@ mod tests {
         assert_eq!(resp.read(&mut buf, &limits), Err(HttpError::Cancelled));
         canceller.join().unwrap();
         server.join().unwrap();
+    }
+
+    /// One request read whole by a local server (head up to the blank line, then
+    /// `Content-Length` bytes of body), answered with `reply`.
+    fn serve_once(reply: &'static str) -> (String, std::thread::JoinHandle<(String, Vec<u8>)>) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = format!("http://{}", l.local_addr().unwrap());
+        let h = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut got = Vec::new();
+            let mut buf = [0u8; 4096];
+            let head_end = loop {
+                let n = s.read(&mut buf).unwrap();
+                got.extend_from_slice(&buf[..n]);
+                if let Some(i) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break i + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&got[..head_end]).to_string();
+            let len: usize = head.lines().find_map(|l| l.strip_prefix("Content-Length: ")).map(|v| v.trim().parse().unwrap()).unwrap_or(0);
+            while got.len() < head_end + len {
+                let n = s.read(&mut buf).unwrap();
+                got.extend_from_slice(&buf[..n]);
+            }
+            s.write_all(reply.as_bytes()).unwrap();
+            (head, got[head_end..].to_vec())
+        });
+        (addr, h)
+    }
+
+    #[test]
+    fn posts_a_body_with_its_length_and_reads_the_answer() {
+        let (addr, server) = serve_once("HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nhello world");
+        let cancel = AtomicBool::new(false);
+        let limits = Limits { connect: Duration::from_secs(5), stall: Duration::from_secs(5), cancel: &cancel, deadline: None };
+        let body = vec![7u8; 200_000];
+        let url = Url::parse(&format!("{addr}/upload")).unwrap();
+        let mut r = post(&url, &[("Content-Type", "application/octet-stream".into())], &body, &limits).unwrap();
+        assert_eq!(r.status, 200);
+        assert_eq!(r.read_to_end(1024, &limits).unwrap(), b"hello world");
+        let (head, got) = server.join().unwrap();
+        assert!(head.starts_with("POST /upload HTTP/1.1\r\n"), "{head}");
+        assert!(head.contains("Content-Length: 200000\r\n") && head.contains("Content-Type: application/octet-stream\r\n"), "{head}");
+        assert_eq!(got, body);
+    }
+
+    #[test]
+    fn interim_answers_are_skipped_up_to_a_limit() {
+        let (addr, server) =
+            serve_once("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        let cancel = AtomicBool::new(false);
+        let limits = Limits { connect: Duration::from_secs(5), stall: Duration::from_secs(5), cancel: &cancel, deadline: None };
+        let url = Url::parse(&format!("{addr}/upload")).unwrap();
+        let mut r = post(&url, &[], b"x", &limits).unwrap();
+        assert_eq!(r.status, 200, "the final status, not the interim ones");
+        assert_eq!(r.read_to_end(16, &limits).unwrap(), b"ok");
+        server.join().unwrap();
+
+        let endless = "HTTP/1.1 100 Continue\r\n\r\n".repeat(MAX_INTERIM + 1);
+        let (addr, server) = serve_once(Box::leak(endless.into_boxed_str()));
+        let url = Url::parse(&format!("{addr}/upload")).unwrap();
+        assert!(matches!(post(&url, &[], b"x", &limits), Err(HttpError::Protocol(_))), "a server that never answers is refused");
+        server.join().unwrap();
+    }
+
+    /// A server that answers `reply` as soon as it has the head, then reads no further (holding
+    /// the connection until the client has its answer); the client's answer to a large POST.
+    fn refused_while_sending(reply: &'static [u8]) -> Result<Response, HttpError> {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = format!("http://{}", l.local_addr().unwrap());
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut got = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = s.read(&mut buf).unwrap();
+                got.extend_from_slice(&buf[..n]);
+            }
+            s.write_all(reply).unwrap();
+            let _ = done_rx.recv_timeout(Duration::from_secs(30));
+        });
+        let cancel = AtomicBool::new(false);
+        let limits = Limits { connect: Duration::from_secs(5), stall: Duration::from_millis(500), cancel: &cancel, deadline: None };
+        // far more than the socket buffers hold: the send stalls once the server stops reading
+        let body = vec![0u8; 64 * 1024 * 1024];
+        let url = Url::parse(&format!("{addr}/upload")).unwrap();
+        let r = post(&url, &[], &body, &limits).map(|mut r| {
+            let _ = r.read_to_end(64, &limits);
+            r
+        });
+        let _ = done_tx.send(());
+        server.join().unwrap();
+        r
+    }
+
+    #[test]
+    fn a_refusal_sent_while_the_body_was_going_is_the_answer() {
+        let r = refused_while_sending(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 8\r\n\r\ntoo big!");
+        assert_eq!(r.expect("the server's answer, not the stalled send").status, 413);
+        // any final status is the answer: a refused sign-in reaches the caller as one
+        let r = refused_while_sending(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
+        assert_eq!(r.expect("the server's answer").status, 401);
+    }
+
+    #[test]
+    fn read_to_end_refuses_an_answer_over_its_cap() {
+        let (addr, server) = serve_once("HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nhello world");
+        let cancel = AtomicBool::new(false);
+        let limits = Limits { connect: Duration::from_secs(5), stall: Duration::from_secs(5), cancel: &cancel, deadline: None };
+        let mut r = get(&Url::parse(&addr).unwrap(), &[], &limits).unwrap();
+        assert!(matches!(r.read_to_end(4, &limits), Err(HttpError::Protocol(_))));
+        server.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests_post_checked {
+    use std::net::TcpListener;
+
+    use super::*;
+
+    fn limits(cancel: &AtomicBool) -> Limits<'_> {
+        Limits { connect: Duration::from_secs(2), stall: Duration::from_secs(2), cancel, deadline: None }
+    }
+
+    /// The whole request went out, then the connection broke before any answer: the server may
+    /// have acted on it, and the error says the request was sent.
+    #[test]
+    fn a_break_after_the_whole_request_says_it_was_sent() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body = vec![b'x'; 4096];
+        let n = body.len();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            // read the head and the whole body, then hang up without a word
+            let mut got = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !got.windows(4).position(|w| w == b"\r\n\r\n").is_some_and(|i| got.len() >= i + 4 + n) {
+                let k = s.read(&mut buf).unwrap();
+                if k == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..k]);
+            }
+        });
+        let cancel = AtomicBool::new(false);
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/up")).unwrap();
+        let e = post_checked(&url, &[("Content-Type", "application/octet-stream".into())], &body, &limits(&cancel)).err().unwrap();
+        server.join().unwrap();
+        assert!(e.sent, "the request was out before the answer failed: {e:?}");
+    }
+
+    /// Nothing listening: the request never went, and the error says so.
+    #[test]
+    fn a_refused_connection_was_never_sent() {
+        let port = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let cancel = AtomicBool::new(false);
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/up")).unwrap();
+        let e = post_checked(&url, &[("Content-Type", "application/octet-stream".into())], b"x", &limits(&cancel)).err().unwrap();
+        assert!(!e.sent && matches!(e.error, HttpError::Connect(_)), "{e:?}");
     }
 }

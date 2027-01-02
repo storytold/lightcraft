@@ -246,6 +246,7 @@ pub fn inspect(app: &LightcraftApp, ctx: &egui::Context) -> Value {
         "scan": app.scan.as_ref().map(crate::import::ScanTask::status),
         "camera": app.camera.as_ref().map(crate::camera_import::CameraTask::inspect),
         "export": {"running": app.export.as_ref().map(crate::export_task::ExportTask::status), "queued": crate::export_task::waiting(app), "last": app.last_export_result},
+        "flickr": app.flickr.status(),
         "import": app.import.as_ref().map(crate::import::ImportTask::status),
         "immich": immich_status(app),
         "immichImport": immich_import_status(app),
@@ -522,6 +523,7 @@ fn dialog_stays_open<T>(app: &LightcraftApp, d: &crate::state::Dialog, r: &Resul
                     | crate::state::Dialog::ReportBug { .. }
                     | crate::state::Dialog::TextPrompt { .. }
                     | crate::state::Dialog::PasteSettings { .. }
+                    | crate::state::Dialog::FlickrUpload { .. }
             )
             || keeps_photo_server_open(d)))
         || (r.is_ok() && crate::panels::dialogs::keeps_open(app, d))
