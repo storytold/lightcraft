@@ -124,7 +124,8 @@ pub(super) fn dup_counts(d: &ImportDialog) -> (usize, usize, usize) {
 }
 
 /// The one line that says what the scan left out, for the review's header: a folder walk that
-/// stopped at its limit, folders it couldn't read, files that are not a supported photo type.
+/// stopped at its limit, folders it couldn't read, files that are not a supported photo type (for a
+/// camera, those left on the camera too).
 /// `None` when it left nothing out (the review then shows no line at all).
 pub(crate) fn scan_note(d: &ImportDialog) -> Option<String> {
     scan_summary(d.scan_limited, d.unreadable, d.inaccessible, d.unsupported)

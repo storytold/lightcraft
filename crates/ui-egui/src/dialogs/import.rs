@@ -153,8 +153,9 @@ pub struct ImportDialog {
     pub unreadable: usize,
     /// Links whose targets the scan could not inspect.
     pub inaccessible: usize,
-    /// Files in the scanned folders that are not a supported photo type, XMP sidecars not counted
-    /// ([`ScanOutput::unsupported`]).
+    /// Files that are not a supported photo type: those in the scanned folders, XMP sidecars not
+    /// counted ([`ScanOutput::unsupported`]), plus, for a camera, those left on the camera
+    /// (`ScanTask::unsupported`, from `Fetched::unsupported`; sidecars included).
     pub unsupported: usize,
     /// The candidate clicked last: where a Shift-click range starts ([`ImportDialog::click`]).
     #[serde(skip)]
