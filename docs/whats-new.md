@@ -643,6 +643,11 @@
   went to the next photo, as they do on a slider. Now only a focused slider passes them on, also when Tab and Right
   arrive together: a Right that follows the Tab is judged by the control the Tab moved to (issue #7023).
 
+### Photo Merge takes a RAW+JPEG shot once
+- A raw and the JPEG beside it count as one photo in HDR, panorama and HDR panorama merges, and the raw is the one
+  merged. Before, **HDR for Each Bracket Set** merged both, or failed because the two had different sizes, and took a raw
+  stacked only with its JPEG for a bracket. JPEGs whose raws you didn't select are merged as before.
+
 ### Cancelling HDR for Each Bracket Set always stops it
 - When you cancelled **HDR for Each Bracket Set** at the moment one of its merges finished, the next set was merged
   anyway. The merge that finished is still added, and nothing is merged after it.

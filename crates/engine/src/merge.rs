@@ -925,7 +925,8 @@ pub fn parse(id: &str, p: &Value) -> Result<(MergeKind, MergeFinish)> {
 impl Session {
     /// Plan a merge of `ids` (catalog order of the given ids is kept). A photo named more than once is merged once
     /// (issue #1947): it adds nothing to the merge, and each copy would be decoded and held in memory. So is a photo
-    /// named along with its virtual copies, which are the same file ([`lightcraft_catalog::Catalog::one_per_file`]).
+    /// named along with its virtual copies, which are the same file, and a raw named along with the JPEG beside it, which
+    /// is the same shot ([`lightcraft_catalog::Catalog::one_per_shot`]).
     pub fn plan_merge(&self, kind: MergeKind, finish: MergeFinish, ids: &[PhotoId], preview: bool) -> Result<MergeJob> {
         self.plan_merge_asked(kind, finish, ids, &[], preview)
     }
@@ -949,7 +950,7 @@ impl Session {
                 )));
             }
         }
-        for id in &self.catalog.one_per_file(ids) {
+        for id in &self.catalog.one_per_shot(ids) {
             let p = self.catalog.photo(*id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(*id))?;
             match &p.source {
                 Source::File { path } => {
