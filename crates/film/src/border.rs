@@ -208,7 +208,7 @@ fn window_angle(mask: &[bool], w: usize, h: usize, win: Window, holder: [bool; 4
 /// The film base: the brightest flat band, running along a side just inside the window, that more
 /// than a line or two agree on. A bright band on one side can be bare light. Prefer a darker
 /// band across sides, looking for an orange mask relative to tinted light. For neutral light,
-/// accept a lone dark strip only if the picture is darker still.
+/// check a lone dark strip against the picture before mistaking a flat sky for the base.
 fn film_base(img: &Img, win: Window) -> Option<[f32; 3]> {
     let light = quantile(&img.luma.iter().copied().filter(|l| l.is_finite()).collect::<Vec<_>>(), 0.999);
     let mut rows: Vec<(f32, [f32; 3], usize)> = Vec::new();
@@ -242,41 +242,63 @@ fn film_base(img: &Img, win: Window) -> Option<[f32; 3]> {
     let [red, green, blue] = best.1;
     let neutral = red.max(green).max(blue) < NEUTRAL * red.min(green).min(blue);
     let warmth = |[red, _, blue]: [f32; 3]| red / blue.max(1e-12);
-    let film_beside = |r: &&(f32, [f32; 3], usize)| {
-        r.0 > 0.2 * light && r.0 < 0.92 * best.0 && sides(r.0) >= 2 && (neutral || warmth(r.1) > MASKED * warmth(best.1))
-    };
     if best.0 > 0.9 * light && sides(best.0) < 2 {
-        if let Some(film) = rows.iter().find(film_beside) {
-            return Some(film.1);
-        }
-        // A lone dark strip can be the rebate opposite bare light. If even the brightest
-        // such strip is too dim for the picture inside it, the others are too.
-        if neutral
-            && let Some(film) = rows.iter().find(|r| r.0 > 0.2 * light && r.0 < 0.5 * light && supported(r.0))
-            && picture_below(img, win, film.0)
-        {
-            return Some(film.1);
+        // Try bands in brightness order: even a flat picture can reach two sides.
+        let mut checked_lone = false;
+        for &(v, rgb, side) in &rows {
+            if v <= 0.2 * light || v >= 0.92 * best.0 || !supported(v) {
+                continue;
+            }
+            if sides(v) >= 2 {
+                if neutral || warmth(rgb) > MASKED * warmth(best.1) {
+                    return Some(rgb);
+                }
+            } else if neutral && v < 0.5 * light && !checked_lone {
+                // A dimmer lone strip cannot explain a picture too bright for this one.
+                checked_lone = true;
+                let stray = light >= 1.0 || side == best.2 || warmth(rgb) > MASKED * warmth(best.1);
+                if picture_below(img, win, side, v, stray) {
+                    return Some(rgb);
+                }
+            }
         }
     }
     Some(best.1)
 }
 
-/// Away from the 12% rim searched for bands, nearly all of the picture should be denser
-/// than a proposed rebate. A flat sky can be dimmer than much of the picture.
-fn picture_below(img: &Img, win: Window, base: f32) -> bool {
-    let limit = base * (-CLEAR).exp();
-    let (mut total, mut dense) = (0usize, 0usize);
-    for y in win.lines(LEFT, 0.12) {
-        for x in win.lines(TOP, 0.12) {
-            if let Some(&l) = img.luma.get(y * img.w + x)
+/// Skip the rebate up to its picture-side edge, even when it is wider than the
+/// band search. A shadow can be nearly clear. A substantial patch brighter than
+/// the proposed base (beyond the band tolerance) means the band can be sky.
+fn picture_below(img: &Img, win: Window, side: usize, base: f32, stray: bool) -> bool {
+    let depth = win.depth(side);
+    let rim = depth * 12 / 100;
+    let (mut total, mut brighter) = (0usize, 0usize);
+    for t in 0..depth - rim {
+        let (mut n, mut clear, mut bright) = (0usize, 0usize, 0usize);
+        for i in win.lines(side, 0.12) {
+            if let Some(&l) = img.luma.get(win.at(side, i, t, img.w))
                 && l.is_finite()
             {
-                total += 1;
-                dense += usize::from(l < limit);
+                n += 1;
+                clear += usize::from(l >= 0.92 * base);
+                bright += usize::from(l > 1.08 * base);
             }
         }
+        if n == 0 {
+            continue;
+        }
+        if total == 0 && clear as f32 >= BARE * n as f32 {
+            // An uninterrupted band reaching into the picture can itself be sky. Trust
+            // it only with clipping, a strip beside the light, or a colour mask.
+            if !stray && t >= rim {
+                return false;
+            }
+            continue;
+        }
+        total += n;
+        brighter += bright;
     }
-    total > 0 && dense * 20 >= total * 19
+    total > 0 && brighter * 20 <= total
 }
 
 fn brightest(img: &Img, win: Window) -> [f32; 3] {
@@ -1481,6 +1503,19 @@ mod tests {
         // The same scan on black-and-white film: the bare strip below the picture is neutral too.
         let mono: Vec<_> = scan.iter().map(|p| [p[1]; 3]).collect();
         assert_finds(&mono, frame);
+        // Even a darker foreground does not turn the whole band of sky into a rebate.
+        let dense = render(|_, u, v| {
+            if inside(frame, u, v) && v >= 0.2 {
+                [picture(u, v)[1] * 0.35; 3]
+            } else if inside(frame, u, v) {
+                [BASE[1] * 0.35; 3]
+            } else if inside(WINDOW, u, v) {
+                [BASE[1]; 3]
+            } else {
+                [0.002; 3]
+            }
+        });
+        assert_finds(&dense, frame);
     }
 
     /// The rebate shows along one side only, the picture flat and dense along the other three.
@@ -1501,19 +1536,29 @@ mod tests {
 
     #[test]
     fn bare_light_opposite_a_single_strip_of_black_and_white_film() {
-        let frame = [0.08, 0.15, 0.92, 0.85];
-        let scan = render(|_, u, v| {
-            if !inside(WINDOW, u, v) {
-                [0.002; 3]
-            } else if v < frame[1] {
-                [1.0; 3]
-            } else if inside(frame, u, v) {
-                [picture(u, v)[1] * 0.4 / BASE[1]; 3]
-            } else {
-                [0.4; 3]
-            }
-        });
-        assert_finds(&scan, frame);
+        let check = |bottom, image: fn(f32, f32) -> f32| {
+            let frame = [0.08, 0.15, 0.92, bottom];
+            let scan = render(|_, u, v| {
+                if !inside(WINDOW, u, v) {
+                    [0.002; 3]
+                } else if v < frame[1] {
+                    [1.0; 3]
+                } else if inside(frame, u, v) {
+                    [image(u, v); 3]
+                } else {
+                    [0.4; 3]
+                }
+            });
+            assert_finds(&scan, frame);
+        };
+        let textured = |u, v| picture(u, v)[1] * 0.4 / BASE[1];
+        check(0.85, textured);
+        // The strip can extend past the rim searched for flat bands.
+        check(0.78, textured);
+        // A flat picture reaches both sides. The brighter strip is still the film base.
+        check(0.85, |_, _| 0.3);
+        // A deep shadow is nearly clear on the negative.
+        check(0.85, |u, v| if inside([0.30, 0.45, 0.70, 0.60], u, v) { 0.37 } else { picture(u, v)[1] * 0.4 / BASE[1] });
     }
 
     #[test]
