@@ -1755,3 +1755,25 @@ fn our_previews_cut_short_inside_the_magic_are_ours() {
         let _ = std::fs::remove_dir_all(&base);
     }
 }
+
+/// Leave keeps an old folder outside the read root and reports no failure; Move still refuses it.
+#[test]
+fn leave_with_an_unreadable_old_folder_reports_nothing() {
+    let base = temp("leave-outside");
+    let (root, outside) = (base.join("root"), base.join("outside"));
+    let (old, new) = (outside.join("old"), root.join("new"));
+    std::fs::create_dir_all(old.join("ab")).unwrap();
+    std::fs::create_dir_all(&new).unwrap();
+    let name = format!("ab{}.lcsp", "0".repeat(30));
+    std::fs::write(old.join("ab").join(&name), ours(b"kept")).unwrap();
+    let roots = AutomationRoots::new(Some(&root), Some(&root)).unwrap().unwrap();
+
+    let (moved, failed) = confine(Some(&roots), || migrate(&old, &new, Existing::Leave));
+    assert_eq!((moved, failed.len()), (0, 0), "{failed:?}");
+    assert_eq!(std::fs::read(old.join("ab").join(&name)).unwrap(), ours(b"kept"), "the preview is unchanged");
+
+    let (moved, failed) = confine(Some(&roots), || migrate(&old, &new, Existing::Move));
+    assert_eq!(moved, 0);
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    let _ = std::fs::remove_dir_all(&base);
+}

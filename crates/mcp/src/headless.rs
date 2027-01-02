@@ -110,10 +110,12 @@ impl Headless {
             run_batch_with_history_cancellable,
         };
         let p = &self.session.export_params_or(p, ExportFormat::Png)?;
-        // (`dir` is not used when each file goes beside its original, so it is not judged then)
+        // (`dir` is not used when each file goes beside its original, or when an exact `path` is given,
+        // which takes precedence over `dir`; so it is not judged then)
         let beside = p.get("destinationMode").and_then(Value::as_str).and_then(DestinationMode::parse) == Some(DestinationMode::SameAsOriginal);
+        let exact_path = p.get("path").and_then(Value::as_str).is_some();
         let mut judged = p.clone();
-        if beside && let Some(o) = judged.as_object_mut() {
+        if (beside || exact_path) && let Some(o) = judged.as_object_mut() {
             o.remove("dir");
         }
         lightcraft_engine::file_access::check_command("app.export", &judged)?;

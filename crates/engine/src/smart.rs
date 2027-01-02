@@ -257,24 +257,31 @@ impl PreviewPath {
 
     /// Give the file this identity's usable proxy holds to `to`, for a photo whose raw data are unchanged under
     /// another identity (a lossless conversion): the same interpretation only, and nothing that `to` already has.
-    /// The proxy is linked, or copied where links are not possible; the old name stays for Undo.
+    /// The proxy is copied to `to` (never linked under the automation roots: a hard link is a second name the
+    /// single-name rule refuses). `owned` says the cache is the app's own default folder, which is read even when
+    /// it lies outside the roots; a cache the operator chose is read under the roots. The old name stays for Undo.
+    /// The target is checked for writing before anything is created.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn carry_to(&self, to: &PreviewPath) -> std::io::Result<bool> {
+    pub(crate) fn carry_to(&self, to: &PreviewPath, owned: bool) -> std::io::Result<bool> {
         if self.raw != to.raw || self.infrared != to.infrared || to.load().is_ok() {
             return Ok(false);
         }
-        let Ok((from, source)) = self.load_with_path() else { return Ok(false) };
+        let loaded = if owned { crate::file_access::unconfined(|| self.load_with_path()) } else { self.load_with_path() };
+        let Ok((from, source)) = loaded else { return Ok(false) };
         // A pre-facts sensor proxy is usable only at its content-only identity.
         if self.raw.is_some() && source.info.is_none() {
             return Ok(false);
         }
         let target = to.write_path();
+        crate::file_access::check_write(target).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
         if let Some(dir) = target.parent()
             && !dir.is_dir()
         {
             std::fs::create_dir(dir)?;
         }
-        if std::fs::hard_link(&from, target).is_err() {
+        if crate::file_access::current().is_some() {
+            copy_proxy(&from, target)?;
+        } else if std::fs::hard_link(&from, target).is_err() {
             copy_proxy(&from, target)?;
         }
         Ok(true)
@@ -1052,6 +1059,11 @@ impl Existing {
 pub fn migrate(from: &Path, to: &Path, what: Existing) -> (usize, Vec<String>) {
     let (mut done, mut failed) = (0, Vec::new());
     if let Err(err) = crate::file_access::check_read(from) {
+        // Leave keeps the old folder and nothing moves out of it, so an unreadable old folder is not a
+        // failure there: its previews are simply not recovered (they stay where they are).
+        if what == Existing::Leave {
+            return (0, Vec::new());
+        }
         return (0, vec![format!("{}: {err}", from.display())]);
     }
     let (mut previews, aside) = scan(from);

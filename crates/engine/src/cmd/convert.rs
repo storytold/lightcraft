@@ -552,7 +552,7 @@ fn carry_conversion_caches(s: &mut Session, before: &[std::sync::Arc<lightcraft_
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(dir) = s.media.smart_dir.as_deref() {
             let target = crate::smart::PreviewPath::new(dir, &new);
-            match crate::smart::PreviewPath::new(dir, old).carry_to(&target) {
+            match crate::smart::PreviewPath::new(dir, old).carry_to(&target, s.smart_previews_dir.is_none()) {
                 Ok(true) => s.media.smart_availability.invalidate(&target.candidates()),
                 Ok(false) => {}
                 Err(e) => warnings.push(json!([
@@ -687,6 +687,12 @@ fn edit_external(s: &mut Session, p: &Value) -> Result<Value> {
         ..Default::default()
     };
     check_beside_originals(s, &ids, C)?;
+    // `dir` is only written for demo photos (a file photo is copied beside its original, checked above). The
+    // command's path table does not list it, so the demo folder is checked here, and only when it is used.
+    let demo_dir = super::str_param(p, "dir").unwrap_or("");
+    if !demo_dir.is_empty() && ids.iter().any(|id| matches!(s.catalog.photo(*id).map(|ph| &ph.source), Some(Source::Demo { .. }))) {
+        crate::file_access::check_write_container(std::path::Path::new(demo_dir)).map_err(|e| bad(C, e))?;
+    }
     // An edit in progress on any of the photos is committed before the first copy is rendered: Auto Sync carries it to
     // other photos of the selection, and a copy made before would hold the look they no longer have.
     s.prepare_settled(&ids, |_| Ok(())).map_err(|e| bad(C, e))?;

@@ -219,8 +219,10 @@ impl SidecarLookup {
     }
 
     /// [`find_sidecar`], except that a photo that does not own its stem sidecar never reads it.
+    /// A name the automation roots refuse is passed over, so an authorized alternate name is still used
+    /// (a refused preferred name must not hide a readable sidecar beside the photo).
     pub fn find(self, original: &str) -> Option<PathBuf> {
-        self.candidates(original).find(|p| p.is_file())
+        self.candidates(original).find(|p| crate::file_access::check_read(p).is_ok() && p.is_file())
     }
 }
 

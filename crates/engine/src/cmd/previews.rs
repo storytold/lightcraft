@@ -2658,6 +2658,16 @@ fn smart_location(s: &mut Session, p: &Value) -> Result<Value> {
     // Writers hold the gate for each proxy and check that the folder is unchanged under it, so none can write into
     // the folder retired here after the files have been moved or removed.
     let (moved, failed) = crate::smart::migrate(&current, &new_dir, existing);
+    // A Move that failed for some previews keeps the old folder as the active location: the previews still there
+    // stay available, and a repeated call (same path, existing = move) tries the rest again. Switching now would
+    // retire the old folder and leave those previews unreachable.
+    if matches!(existing, crate::smart::Existing::Move) && !failed.is_empty() {
+        drop(gate);
+        let mut r = location_json(s);
+        r["handled"] = json!(moved);
+        r["failed"] = json!(failed);
+        return Ok(r);
+    }
     retire_smart_folder(s, &gate);
     s.smart_previews_dir = custom;
     s.media.smart_dir = Some(new_dir);

@@ -1457,7 +1457,7 @@ fn keep_on_demand_hashes(s: &Session, hashes: &HashMap<PhotoId, OnDemandHash>, o
                 let after = crate::smart::PreviewPath::new(dir, &updated);
                 // Keep the old key if publishing a usable copy failed. Deduplication still uses
                 // the verified hash, so an offline original can keep its existing preview.
-                match before.carry_to(&after) {
+                match before.carry_to(&after, s.smart_previews_dir.is_none()) {
                     Ok(true) => {}
                     Ok(false) if after.load().is_ok() || before.load().is_err() => {}
                     Ok(false) => continue,

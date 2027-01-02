@@ -70,7 +70,6 @@ const PATHS: &[(&str, &[(&str, Access)])] = &[
     ("metadata.placeNamesStatus", &[("dataset", Read)]),
     ("metadata.reverseGeocode", &[("dataset", Read)]),
     ("photo.autoTagTracklog", &[("path", Read)]),
-    ("photo.editExternal", &[("dir", Write)]),
     ("photo.moveToFolder", &[("folder", Write)]),
     ("photo.relink", &[("path", Read)]),
     ("preset.export", &[("path", Write)]),
@@ -409,6 +408,7 @@ const NO_PATHS: &[&str] = &[
     "metadata.savePreset",
     "photo.addToLibrary",
     "photo.allMetadata",
+    "photo.editExternal",
     "photo.analyze",
     "photo.chooseLensProfile",
     "photo.clearGps",
@@ -613,7 +613,6 @@ pub const CONTAINERS: &[(&str, &str)] = &[
     ("folder.create", "parent"),
     ("folder.move", "into"),
     ("photo.moveToFolder", "folder"),
-    ("photo.editExternal", "dir"),
 ];
 
 /// Check the first cell of each row of `rows`, a list of `[path, …]`: the cells after it (a size) are
