@@ -68,6 +68,12 @@
   LightCraft developed the whole photo first and then threw the result away, so adding a few missing photos to an
   export took as long as making all of it (issue #7724).
 
+### Paired JPEGs no longer take their raw's sidecar during import
+- When importing a folder containing RAW+JPEG pairs with a shared `<name>.xmp` sidecar, a JPEG that landed at the end
+  of a background import batch could claim the sidecar before its raw was read in the next batch, taking the raw's
+  rating, metadata and edits. Background imports now keep files that share a name in the same batch so the raw always
+  keeps the shared sidecar (#7748).
+
 ### Your own fonts in the browser version
 - A site that hosts LightCraft can add fonts for album names, keywords and other interface text, for example Vazirmatn
   for Persian, without rebuilding it: put them in the fonts folder next to the page and list them in

@@ -13,22 +13,52 @@ const BATCH: usize = 8;
 /// Identifies one Auto Import while it tags its own undo steps (see [`ImportTask::undo_group`]).
 static NEXT_UNDO_GROUP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// Key of the stem a file maps to (the path without its extension, case-insensitive, folding `\` to `/` on
+/// Windows-style paths to match [`lightcraft_engine::sidecar`]'s stem grouping).
+fn stem_key(path: &str) -> String {
+    let sep = |c: u8| c == b'\\' || c == b'/';
+    let bytes = path.as_bytes();
+    let windows = matches!(bytes, &[d, b':', s, ..] if d.is_ascii_alphabetic() && sep(s)) || matches!(bytes, &[a, b, ..] if sep(a) && sep(b));
+    let folded: std::borrow::Cow<'_, str> = if windows && path.contains('\\') { path.replace('\\', "/").into() } else { path.into() };
+    std::path::Path::new(folded.as_ref()).with_extension("").to_string_lossy().to_lowercase()
+}
+
 /// `files` in groups that share a stem (the path without its extension, case-insensitive), in the order each group first
-/// appears. A group is prepared in one call, so a TIFF listed before its raw does not take the raw's stem sidecar: a
-/// later call can't take it back ([`lightcraft_engine::import::ImportJob::prepare_files`]).
-#[cfg(any(target_arch = "wasm32", test))]
+/// appears. A group is prepared in one call, so a JPEG or TIFF listed before its raw does not take the raw's stem
+/// sidecar: a later call can't take it back ([`lightcraft_engine::import::ImportJob::prepare_files`]).
 pub(super) fn stem_groups(files: Vec<String>) -> std::collections::VecDeque<Vec<String>> {
     let mut groups: Vec<Vec<String>> = Vec::new();
     let mut at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for f in files {
-        let key = std::path::Path::new(&f).with_extension("").to_string_lossy().to_lowercase();
-        let g = *at.entry(key).or_insert_with(|| {
+        let g = *at.entry(stem_key(&f)).or_insert_with(|| {
             groups.push(Vec::new());
             groups.len() - 1
         });
         groups[g].push(f);
     }
     groups.into()
+}
+
+/// Pack whole [`stem_groups`] into batches of up to `batch_size` files (at least 1) without splitting any group across
+/// two batches. A single group larger than `batch_size` stays intact as its own batch.
+#[cfg(any(not(target_arch = "wasm32"), test))]
+pub(super) fn stem_batches(files: Vec<String>, batch_size: usize) -> Vec<Vec<String>> {
+    let target = batch_size.max(1);
+    let mut batches = Vec::new();
+    let mut batch = Vec::new();
+    for group in stem_groups(files) {
+        if !batch.is_empty() && batch.len().saturating_add(group.len()) > target {
+            batches.push(std::mem::take(&mut batch));
+        }
+        batch.extend(group);
+        if batch.len() >= target {
+            batches.push(std::mem::take(&mut batch));
+        }
+    }
+    if !batch.is_empty() {
+        batches.push(batch);
+    }
+    batches
 }
 
 /// Time a frame may spend preparing files in the browser: under a 16.7 ms frame at 60 Hz, leaving room for drawing.
@@ -344,11 +374,11 @@ impl ImportRun {
         let ctx = ctx.clone();
         let work = move || {
             let files = job.expand(&queue);
-            for chunk in files.chunks(lightcraft_engine::import::batch_size()) {
+            for batch in stem_batches(files, lightcraft_engine::import::batch_size()) {
                 if cancel.load(Ordering::Relaxed) {
                     break;
                 }
-                let prepared = match lightcraft_engine::guard::catch("import", || job.prepare_files(chunk.to_vec(), &cancel)) {
+                let prepared = match lightcraft_engine::guard::catch("import", || job.prepare_files(batch, &cancel)) {
                     Ok(p) => p,
                     Err(_) => break, // logged; the files readied so far are added
                 };
@@ -1741,5 +1771,79 @@ mod kept_profile_tests {
         let order =
             [at("2 photos not readable"), at("kept its own profile"), at("Import warnings"), at("no infrared in a DNG"), at("could not be measured")];
         assert!(order.is_sorted(), "the count, then the kept profile, the warnings, the DNG note and the scan note: {toast}");
+    }
+
+    /// A paired JPEG and raw whose shared stem lands on a batch boundary stay in the same batch: the raw keeps the
+    /// shared `<stem>.xmp` sidecar and the JPEG does not take it first (#7748).
+    #[test]
+    fn stem_batches_keeps_a_stem_group_together_across_a_batch_boundary() {
+        let batch_size = 4;
+        let mut files: Vec<String> = (0..batch_size - 1).map(|n| format!("/p/a{n:02}.jpg")).collect();
+        files.push("/p/z_pair.JPG".into());
+        files.push("/p/z_pair.NEF".into());
+        let batches = stem_batches(files, batch_size);
+        assert_eq!(batches, [vec!["/p/a00.jpg", "/p/a01.jpg", "/p/a02.jpg"], vec!["/p/z_pair.JPG", "/p/z_pair.NEF"]]);
+        // A single stem group larger than the batch size stays intact as one batch without looping.
+        let wide = ["/p/big.DNG", "/p/big.JPG", "/p/big.NEF", "/p/big.TIF", "/p/next.JPG"].map(String::from).to_vec();
+        assert_eq!(stem_batches(wide, 2), [vec!["/p/big.DNG", "/p/big.JPG", "/p/big.NEF", "/p/big.TIF"], vec!["/p/next.JPG"]]);
+        // Mixed Windows separators on the same stem stay in one group.
+        let mixed = [r"C:\p\a0.jpg", r"C:\p\z_pair.JPG", "C:/p/z_pair.NEF"].map(String::from).to_vec();
+        assert_eq!(stem_batches(mixed, 2), [vec![r"C:\p\a0.jpg"], vec![r"C:\p\z_pair.JPG", "C:/p/z_pair.NEF"]]);
+        // A zero target is clamped to 1 and never loops.
+        assert_eq!(stem_batches(vec!["/p/a.JPG".into(), "/p/a.NEF".into()], 0), [vec!["/p/a.JPG", "/p/a.NEF"]]);
+    }
+
+    /// Background import batches whole stem groups so a paired JPEG listed right before a batch boundary never claims
+    /// its raw's shared `<stem>.xmp` sidecar before the raw is prepared in the next batch (#7748).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn background_import_keeps_paired_jpeg_from_taking_raws_stem_sidecar_across_batch_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let batch_size = lightcraft_engine::import::batch_size();
+        let write_jpeg = |name: &str, width: usize, shade: u8| {
+            let data = (0..width * 12).map(|i| [(i % width * 8) as u8, shade, 255 - shade, 255]).collect();
+            let img = lightcraft_raster::Rgba8 { width, height: 12, data };
+            let sub = lightcraft_codecs::ChromaSubsampling::S444;
+            let jpg = lightcraft_codecs::encode_jpeg(&lightcraft_codecs::EncodeImage::rgba8(&img), 95, sub, &Default::default()).unwrap();
+            std::fs::write(dir.path().join(name), jpg).unwrap();
+        };
+        for n in 0..batch_size - 1 {
+            write_jpeg(&format!("a{n:02}.jpg"), 16 + n, (n * 15) as u8);
+        }
+        write_jpeg("z_pair.JPG", 16 + batch_size, 250);
+        let meta = lightcraft_meta::Metadata::default();
+        let raw = lightcraft_raw::write_rendered_dng(8, 8, &[0.5; 8 * 8 * 3], &lightcraft_color::SRGB, &meta, None).unwrap();
+        std::fs::write(dir.path().join("z_pair.NEF"), raw).unwrap();
+        let xmp = lightcraft_meta::write_xmp(&lightcraft_meta::Metadata { rating: Some(5), ..Default::default() }, None);
+        std::fs::write(dir.path().join("z_pair.xmp"), xmp).unwrap();
+
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::new().with_fs(), crate::Services { png: None, ..Default::default() });
+        let ctx = egui::Context::default();
+        let params = json!({"mode": "add", "paths": [dir.path().to_string_lossy()]});
+        let request = lightcraft_engine::cmd::library::import_params(&app.session, &params).unwrap();
+        let job = lightcraft_engine::import::ImportJob::new(&mut app.session, request.opts).unwrap();
+        let mut run = ImportRun::start(job, request.paths, request.album, request.album_name, &ctx).unwrap();
+        let mut batches = Vec::new();
+        let started = std::time::Instant::now();
+        while let Some(ready) = run.next_batches() {
+            batches.extend(ready);
+            assert!(started.elapsed() < std::time::Duration::from_secs(60), "the files are readied");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(batches.len(), 2, "the import spans two batches with the pair kept together");
+        let mut task = ImportTask::new(Vec::new(), json!({"mode": "add"}), 0, false);
+        task.run = Some(run);
+        for batch in batches {
+            commit_batch(&mut app, &mut task, batch);
+        }
+        finish(&mut app, &ctx, task);
+
+        assert_eq!(app.session.catalog.len(), batch_size + 1);
+        let raw_photo = app.session.catalog.photos().find(|p| p.file_name.eq_ignore_ascii_case("z_pair.NEF")).unwrap();
+        let jpg_photo = app.session.catalog.photos().find(|p| p.file_name.eq_ignore_ascii_case("z_pair.JPG")).unwrap();
+        assert_eq!(raw_photo.kind, lightcraft_catalog::MediaKind::Raw);
+        assert_eq!(jpg_photo.kind, lightcraft_catalog::MediaKind::Image);
+        assert_eq!(raw_photo.rating, 5, "the raw keeps the shared stem sidecar rating");
+        assert_eq!(jpg_photo.rating, 0, "the paired JPEG does not take the raw's stem sidecar");
     }
 }
