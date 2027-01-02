@@ -200,7 +200,7 @@ pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: 
     }
     let Dialog::Export { opts, full_size, resize, preset_name, limit_kb, dir, photos } = dlg else { return };
     let held = photos.as_ref().map(|(_, ids)| ids.as_slice());
-    let n = photos.as_ref().map_or_else(|| app.session.selected().len().max(1), |(_, ids)| ids.len());
+    let n = photos.as_ref().map_or_else(|| crate::dialogs::export_photo_count(app), |(_, ids)| ids.len());
     let count = crate::i18n::tr_format!("{n} photo{}", if n == 1 { "" } else { "s" }, n = n);
     // (photos of a library that is no longer open: their ids name others now, or none)
     let here = app.session.library_generation();

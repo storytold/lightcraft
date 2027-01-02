@@ -1032,15 +1032,21 @@ fn cancel_label(app: &LightcraftApp, dlg: &Dialog, sam: &SamState) -> &'static s
 fn ok_label(app: &LightcraftApp, dlg: &Dialog, informational: bool, sam: &SamState) -> String {
     match dlg {
         Dialog::Import { opts } => import_ok_label(opts),
-        Dialog::Export { photos, .. } => {
-            photos_ok_label("Export", photos.as_ref().map_or_else(|| app.session.selected().len().max(1), |(_, ids)| ids.len()))
-        }
+        Dialog::Export { photos, .. } => photos_ok_label("Export", photos.as_ref().map_or_else(|| export_photo_count(app), |(_, ids)| ids.len())),
         Dialog::SamModel { .. } => sam_ok_label(dlg, sam).to_string(),
         // the Immich dialog carries its own Import button (its grid selection is its input)
         #[cfg(not(target_arch = "wasm32"))]
         Dialog::Immich { .. } => String::new(),
         _ => fixed_ok_label(app, dlg, informational).to_string(),
     }
+}
+
+/// How many photos an Export dialog with no photo list of its own exports: the selected ones that are still in the
+/// library (not the copies undo took away), or the active one when none is selected. One when there is neither.
+/// Cheap, as the dialog asks on every frame.
+pub(crate) fn export_photo_count(app: &LightcraftApp) -> usize {
+    let n = app.session.selected().len();
+    if app.session.selection.ids.is_empty() { n.max(1) } else { n }
 }
 
 /// "Import 3 Photos", "Export 1 Photo": a verb and how many photos it acts on.
