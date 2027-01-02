@@ -241,6 +241,23 @@ fn disk_cache_gives_a_picture_another_key() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A picture cached under the name thumbnails had before (`.jpg`), which the tidying has not come to yet, is given
+/// another key like any other.
+#[test]
+fn disk_cache_gives_a_picture_under_its_older_name_another_key() {
+    let dir = temp_dir("rename-old");
+    let cache = DiskCache::new(&dir, 1 << 20);
+    let [a, b] = [b"rename-old-a", b"rename-old-b"].map(|k| hash_bytes(k));
+    cache.put(a, &gradient(80, 60, 4));
+    let hex = a.to_string();
+    let now = dir.join(&hex[..2]).join(format!("{hex}.lcthumb"));
+    std::fs::rename(&now, now.with_extension("jpg")).unwrap();
+    assert!(cache.rename(a, b, false));
+    assert_eq!(cache.dims(b), Some((80, 60)));
+    cache.clear();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn preview_cache_memory_then_disk() {
     let dir = temp_dir("pc");

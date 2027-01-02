@@ -286,9 +286,13 @@ impl DiskCache {
     /// another way than when it was rendered, and is still that picture. Nothing is decoded. Returns whether `to`
     /// has it now (`false`: there was none under `from`, or the folder can't be written).
     pub fn rename(&self, from: Hash128, to: Hash128, keep: bool) -> bool {
-        let (old, new) = (self.path(from), self.path(to));
+        let (mut old, new) = (self.path(from), self.path(to));
         // (a link planted in the cache is not a picture of the cache's: nothing is read or moved through it)
         let is_real_file = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file());
+        // (a picture still under the name it had before, which the tidying has not come to: the same bytes)
+        if !is_real_file(&old) {
+            old = self.named(from, OLD_EXT);
+        }
         if from == to || !self.writable() || !old.parent().is_some_and(is_real_dir) || !is_real_file(&old) {
             return false;
         }
