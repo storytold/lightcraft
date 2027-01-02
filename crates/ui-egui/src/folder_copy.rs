@@ -89,23 +89,26 @@ fn keep(app: &mut LightcraftApp, ctx: &egui::Context, why: &str, originals: Orig
     app.toast_error(ctx, format!("{why} {}", crate::i18n::tr("The original folder was kept beside the copy.")));
 }
 
-/// Removes the originals once the library on disk names the copy; while it can't be written, they stay.
-fn remove(app: &mut LightcraftApp, ctx: &egui::Context, mut answer: Value, originals: Originals) {
+/// Removes the originals once the library on disk names the copy; while it can't be written, they stay. Undo needs to
+/// know of any that stayed.
+fn remove(app: &mut LightcraftApp, ctx: &egui::Context, mut answer: Value, mut originals: Originals) {
     let saved = app.session.flush_log_later().map_err(|e| e.to_string());
     let started = crate::tasks::spawn(
         app,
         REMOVING,
         Some("folderMove"),
         move || match saved.and_then(|wait| wait().map_err(|e| e.to_string())) {
-            Ok(()) => (originals.remove(), None),
-            Err(e) => (Some(e), Some(originals)),
+            Ok(()) => (Ok(originals.remove()), originals),
+            Err(e) => (Err(e), originals),
         },
-        move |app, ctx, (kept, unsaved)| {
-            if let Some(originals) = unsaved {
-                return keep(app, ctx, &kept.unwrap_or_default(), originals);
-            }
-            if let Some(kept) = kept {
-                answer["originalKept"] = json!(kept);
+        move |app, ctx, (removed, originals)| {
+            match removed {
+                Err(unsaved) => return keep(app, ctx, &unsaved, originals),
+                Ok(Some(kept)) => {
+                    originals.keep(&mut app.session);
+                    answer["originalKept"] = json!(kept);
+                }
+                Ok(None) => {}
             }
             crate::panels::left::toast_folder_moved(app, ctx, &answer);
         },

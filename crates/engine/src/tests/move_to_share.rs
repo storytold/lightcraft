@@ -370,6 +370,52 @@ fn a_folder_moved_to_another_device_is_named_as_that_device_names_it() {
     assert_eq!(back, (before.clone(), before, made_before, chosen_before, 0));
 }
 
+/// Undo gives back the old spelling of everything in the folder, not only of the photos: of sidecars of both kinds, which
+/// are looked for under the photo's name, and of an empty folder the library keeps a record of.
+#[test]
+fn sidecars_and_empty_folders_get_their_spelling_back_from_another_device() {
+    fn all(dir: &std::path::Path) -> Vec<String> {
+        let inside = names(dir).into_iter().flat_map(|n| {
+            let p = dir.join(&n);
+            let below = if p.is_dir() { all(&p) } else { Vec::new() };
+            std::iter::once(n.clone()).chain(below.into_iter().map(move |b| format!("{n}/{b}")))
+        });
+        let mut v: Vec<String> = inside.collect();
+        v.sort();
+        v
+    }
+    let dir = Scratch::new("folder-sidecar-spelling");
+    let Some(other) = other_device(&dir.0) else { return };
+    let share = other.join(format!("lc-share-sidecar-spelling-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&share);
+    std::fs::create_dir_all(&share).unwrap();
+    let mut s = Session::new();
+    let trip = dir.0.join("local/trip");
+    let empty = trip.join("\u{fc}brig");
+    std::fs::create_dir_all(&empty).unwrap();
+    let photo = trip.join("\u{e4}.jpg").to_string_lossy().to_string();
+    let id = add_file(&mut s, &photo, "photo");
+    for sidecar in ["\u{e4}.xmp", "\u{e4}.jpg.xmp"] {
+        std::fs::write(trip.join(sidecar), sidecar).unwrap();
+    }
+    let empty_path = empty.to_string_lossy().to_string();
+    s.commit("Made", s.catalog.folder_made_op(&empty_path)).unwrap();
+    let before = all(&trip);
+    crate::rename::DECOMPOSES.set(true);
+    let moved = s.execute("folder.move", &json!({"path": trip.to_string_lossy(), "into": share.to_string_lossy()}));
+    crate::rename::DECOMPOSES.set(false);
+    let there = all(&share.join("trip"));
+    let undone = s.execute("edit.undo", &json!({}));
+    let back = all(&trip);
+    let _ = std::fs::remove_dir_all(&share);
+    moved.unwrap();
+    undone.unwrap();
+    assert!(there.len() == before.len() && there.iter().all(|n| !before.contains(n)), "the share has its own spelling: {there:?}");
+    assert_eq!(back, before);
+    assert_eq!(file_of(&s, id), photo);
+    assert!(s.catalog.folder_record(&empty_path).is_some());
+}
+
 /// What `dir` holds, as (path relative to `dir`, contents) for its files, sorted; hidden names too.
 fn tree(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
     fn walk(root: &std::path::Path, at: &std::path::Path, out: &mut Vec<(String, Vec<u8>)>) {
@@ -480,8 +526,9 @@ fn a_link_to_a_folder_is_not_moved_across_devices_through_it() {
 }
 
 /// The move in steps, as the app does it: an edit saved to the folder while it is copied refuses the move, which leaves
-/// the edit where it is and no copy. The photos point at the originals until `apply`, and an original whose copy went
-/// missing before it was removed stays: it is the last one.
+/// the edit where it is and no copy, and so does a copied file that is gone before `apply`. The photos point at the originals
+/// until then, and an original whose copy went missing before it was removed stays: it is the last one. Undo brings the
+/// others back beside it, and the photos to all of them.
 #[test]
 fn a_folder_copied_in_steps_keeps_what_changed_and_what_lost_its_copy() {
     use std::sync::atomic::AtomicBool;
@@ -493,27 +540,46 @@ fn a_folder_copied_in_steps_keeps_what_changed_and_what_lost_its_copy() {
     let mut s = Session::new();
     std::fs::create_dir_all(dir.0.join("local/trip")).unwrap();
     let a = add_file(&mut s, &dir.path("local/trip/a.jpg"), "A");
-    add_file(&mut s, &dir.path("local/trip/b.jpg"), "B");
+    let b = add_file(&mut s, &dir.path("local/trip/b.jpg"), "B");
     let p = json!({"path": dir.path("local/trip"), "into": share.to_string_lossy()});
     let never = AtomicBool::new(false);
     let edit = dir.0.join("local/trip/a.xmp");
     let plan = |s: &mut Session| crate::cmd::FolderCopy::plan(s, &p).unwrap().expect("another drive");
     let refused = plan(&mut s).run(&never, &|_, _, _| std::fs::write(&edit, b"edit").unwrap()).map(|_| ());
     let (no_copy, edited) = (names(&share).is_empty(), edit.exists());
+    let linked_to = |s: &Session| [a, b].map(|id| file_of(s, id));
+    let local = ["a.jpg", "b.jpg"].map(|n| dir.path(&format!("local/trip/{n}")));
+    let before = tree(&dir.0.join("local/trip"));
+    let mut torn = plan(&mut s).run(&never, &|_, _, _| {}).unwrap();
+    std::fs::remove_file(share.join("trip/b.jpg")).unwrap();
+    let not_taken = torn.apply(&mut s).map(|_| ()).map_err(|e| e.to_string());
+    drop(torn);
+    let untouched = (linked_to(&s), tree(&dir.0.join("local/trip")), names(&share).len());
     let mut copied = plan(&mut s).run(&never, &|_, _, _| {}).unwrap();
-    let before = file_of(&s, a);
-    let (_, originals) = copied.apply(&mut s).unwrap();
-    let linked = file_of(&s, a);
+    let linked_before = linked_to(&s);
+    let (_, mut originals) = copied.apply(&mut s).unwrap();
+    let linked = linked_to(&s);
     std::fs::remove_file(share.join("trip/b.jpg")).unwrap();
     let kept = originals.remove();
+    originals.keep(&mut s);
     let left = tree(&dir.0.join("local/trip"));
+    let undone = s.execute("edit.undo", &json!({}));
+    let back = (linked_to(&s), tree(&dir.0.join("local/trip")), names(&share).len());
+    let again = s.execute("edit.redo", &json!({}));
+    let moved_again = (linked_to(&s), tree(&share.join("trip")), dir.0.join("local/trip").exists());
     let _ = std::fs::remove_dir_all(&share);
     assert!(refused.is_err_and(|e| e.contains("a.xmp")));
     assert!(no_copy && edited, "the stale copy is gone, the edit is kept");
-    assert_eq!(before, dir.path("local/trip/a.jpg"));
-    assert_eq!(linked, share.join("trip/a.jpg").to_string_lossy());
+    assert!(not_taken.is_err_and(|e| e.contains("b.jpg")));
+    assert_eq!(untouched, (local.clone(), before.clone(), 0), "refused, with every photo and file where it was");
+    let there = ["a.jpg", "b.jpg"].map(|n| share.join("trip").join(n).to_string_lossy().to_string());
+    assert_eq!((linked_before, &linked), (local.clone(), &there));
     assert!(kept.is_some_and(|why| why.contains("b.jpg")), "says what was kept");
     assert_eq!(left, [("b.jpg".to_string(), b"B".to_vec())], "only the original without a copy is left");
+    undone.unwrap();
+    assert_eq!(back, (local, before.clone(), 0), "every photo has its file again, and the copy is gone");
+    again.unwrap();
+    assert_eq!(moved_again, (there, before, false));
 }
 
 /// Undo that can't remove what it copied back says so: here the folder on the other device takes no changes.
@@ -573,7 +639,7 @@ fn a_partly_applied_folder_move_across_devices_can_be_undone() {
     let (from, to) = (dir.path("local/trip"), share.join("trip").to_string_lossy().to_string());
     let before = (s.catalog.to_snapshot(), tree(&dir.0.join("local/trip")));
     let change = crate::cmd::browse::rename_folder_on_disk(&from, &to, &[]).unwrap();
-    let folder = crate::FolderMove { from: to.clone(), to: from.clone(), on_disk: true };
+    let folder = crate::FolderMove { from: to.clone(), to: from.clone(), on_disk: true, spelled: Vec::new() };
     let e = s.commit_with_folder("Move Folder", torn, folder).unwrap_err();
     crate::cmd::browse::keep_both(&mut s, change);
     let both = std::path::Path::new(&from).is_dir() && std::path::Path::new(&to).is_dir();
@@ -600,7 +666,7 @@ fn a_partly_applied_undo_across_devices_keeps_the_copy_until_taken_back() {
     let (mut s, torn) = torn_folder_session(&dir);
     let (from, to) = (dir.path("local/trip"), share.join("trip").to_string_lossy().to_string());
     let before = (s.catalog.to_snapshot(), tree(&dir.0.join("local/trip")));
-    let folder = Some(crate::FolderMove { from: from.clone(), to: to.clone(), on_disk: true });
+    let folder = Some(crate::FolderMove { from: from.clone(), to: to.clone(), on_disk: true, spelled: Vec::new() });
     s.undo.push(crate::UndoEntry {
         label: "Move Folder".into(),
         op: torn,

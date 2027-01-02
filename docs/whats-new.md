@@ -28,8 +28,9 @@
   at the copy, and only after that are the originals removed. The copy runs in the background, with its progress and a ✕
   in the activity stack; stopping it leaves the folder where it was. Dates and Finder tags go along where the drive can
   keep them (on Windows, the files' dates but not the folders'). If a file changes after it was copied, or one is added,
-  before the copy is complete, nothing is moved and a message says what changed. An original that changes later, or whose
-  copy is missing, is not removed. Undo moves the folder back the same way, but holds the window until it is done.
+  before the copy is complete, nothing is moved and a message says what changed. Each original is compared with its copy
+  again right before it is removed: one that changed, or whose copy is missing or changed, stays, and a message says so.
+  Undo moves the folder back the same way, but holds the window until it is done.
   A share can store `ä` or `é` in another way than your disk: the library then uses the share's spelling, so photos
   with such names, or in such folders, are found there.
 

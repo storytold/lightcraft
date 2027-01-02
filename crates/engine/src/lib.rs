@@ -618,11 +618,15 @@ pub struct FolderMove {
     /// The step renames the folder on disk. `false` for a folder located where it already is
     /// (`folder.updateLocation`): only the photos and the view follow, no file is touched.
     pub on_disk: bool,
+    /// The files and folders at `to` whose names are more than ASCII, as they were spelled there: a drive in between can
+    /// have spelled them its own way.
+    pub(crate) spelled: Vec<String>,
 }
 
 impl FolderMove {
-    fn reversed(&self) -> Self {
-        Self { from: self.to.clone(), to: self.from.clone(), on_disk: self.on_disk }
+    /// The step back, with the names as they are `spelled` where it goes.
+    fn reversed(&self, spelled: Vec<String>) -> Self {
+        Self { from: self.to.clone(), to: self.from.clone(), on_disk: self.on_disk, spelled }
     }
 }
 
@@ -2819,12 +2823,13 @@ impl Session {
         // (consumed when the command ends: a call outside one must not hold back a later command's write)
         self.skip_auto_write |= e.leave_sidecars && self.depth > 0;
         self.pending_log.push(e.op);
+        let left = self.folder_step_left_names();
         let (copies, kept) = self.settle_folder_step();
         forget_mask_marks(&mut self.redo, displaced);
         self.redo.push(UndoEntry {
             label: e.label.clone(),
             op: redo,
-            folder: e.folder.as_ref().map(FolderMove::reversed),
+            folder: e.folder.as_ref().map(|f| f.reversed(left)),
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
             copies,
@@ -2970,12 +2975,13 @@ impl Session {
         // (consumed when the command ends: a call outside one must not hold back a later command's write)
         self.skip_auto_write |= e.leave_sidecars && self.depth > 0;
         self.pending_log.push(e.op);
+        let left = self.folder_step_left_names();
         let (copies, kept) = self.settle_folder_step();
         forget_mask_marks(&mut self.undo, displaced);
         self.undo.push(UndoEntry {
             label: e.label.clone(),
             op: undo,
-            folder: e.folder.as_ref().map(FolderMove::reversed),
+            folder: e.folder.as_ref().map(|f| f.reversed(left)),
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
             copies,
@@ -3075,6 +3081,15 @@ impl Session {
         Ok(Some(unchanged))
     }
 
+    /// How the applied folder step's files were spelled where it took them from, for the step back.
+    fn folder_step_left_names(&self) -> Vec<String> {
+        match &self.folder_step {
+            (Some(change), _) => change.left_names(),
+            (None, Some(copies)) => copies.left_names(),
+            (None, None) => Vec::new(),
+        }
+    }
+
     /// Remove what an applied undo or redo step left over of a folder on two drives → the copies the opposite step has to
     /// carry, and a note on what was kept. Called once the step is queued for the library's log: until the library on disk
     /// names the files that stay, both folders do.
@@ -3082,15 +3097,29 @@ impl Session {
         let (change, copies) = std::mem::take(&mut self.folder_step);
         let unsaved = |e: EngineError| Some(format!("both folders were kept, as the library could not be saved: {e}"));
         match (change.filter(cmd::browse::FolderChange::is_copy), copies) {
-            (Some(change), _) => match self.persist_and_flush() {
-                Ok(()) => (None, change.finish().map(|why| format!("some of the original folder was kept: {why}"))),
+            (Some(mut change), _) => match self.persist_and_flush() {
+                Ok(()) => match change.finish() {
+                    None => (None, None),
+                    Some(why) => (change.into_copies(), Some(format!("some of the original folder was kept: {why}"))),
+                },
                 Err(e) => (change.into_copies(), unsaved(e)),
             },
             (None, Some(copies)) if copies.unused(&self.catalog) => match self.persist_and_flush() {
-                Ok(()) => (None, copies.remove().err().map(|why| format!("some of the copied folder was kept: {why}"))),
+                Ok(()) => match copies.remove() {
+                    Ok(()) => (None, None),
+                    Err((why, left)) => (Some(left), Some(format!("some of the copied folder was kept: {why}"))),
+                },
                 Err(e) => (Some(copies.turned()), unsaved(e)),
             },
-            (None, copies) => (copies.map(rename::KeptCopies::turned), None),
+            (None, Some(copies)) => {
+                let kept = if copies.leaves_originals() {
+                    "the original folder was kept beside the copy"
+                } else {
+                    "the copied folder was kept: photos still use it"
+                };
+                (Some(copies.turned()), Some(kept.into()))
+            }
+            (None, None) => (None, None),
         }
     }
 
@@ -3114,11 +3143,12 @@ impl Session {
         rename::validate_sidecars(fs, &entry.retry_sidecars).map_err(|e| EngineError::Other(format!("can't move the files back: {e}")))?;
         // Repair discarded file steps before another path change can stale their exact paths.
         // Unrelated metadata history must remain usable while a sidecar is still unwritable.
-        // the folder to rename on disk, if the step has one (one whose copies are already beside the originals moves nothing)
-        let own_copies = entry.copies.clone();
-        if let Some(c) = &own_copies {
-            c.can_step().map_err(|e| EngineError::Other(format!("can't move the folder back: {e}")))?;
+        // the folder to rename on disk, if the step has one (one whose copies are already beside the originals only brings
+        // back what a cleanup removed)
+        if let Some(c) = &mut entry.copies {
+            c.make_ready().map_err(|e| EngineError::Other(format!("can't move the folder back: {e}")))?;
         }
+        let own_copies = entry.copies.clone();
         let on_disk = entry.folder.as_ref().filter(|f| f.on_disk && own_copies.is_none());
         if on_disk.is_some() || !entry.retry_sidecars.is_empty() || !self.file_moves(&entry.op).is_empty() {
             self.repair_sidecars_with(fs).map_err(|e| EngineError::Other(format!("can't move the files back: {e}")))?;
@@ -3132,7 +3162,8 @@ impl Session {
         // (a move to another drive keeps its originals until the step is settled: dropped unsettled, both stay)
         let mut change = match on_disk {
             Some(f) => {
-                let expected = rename::relinked_files(op);
+                let mut expected = rename::relinked_files(op);
+                expected.extend(f.spelled.iter().cloned());
                 Some(
                     cmd::browse::folder_on_disk(&f.from, &f.to, &expected)
                         .map_err(|e| EngineError::Other(format!("can't move the folder back: {e}")))?,
@@ -3196,7 +3227,11 @@ impl Session {
             Ok(mut inv) => {
                 self.remember_committed_develop(op, true);
                 let change = change.take();
-                let spelling = change.as_ref().map(cmd::browse::FolderChange::spelling).unwrap_or_default();
+                let spelling = match (&change, &own_copies) {
+                    (Some(c), _) => c.spelling(),
+                    (None, Some(c)) => c.spelling(),
+                    (None, None) => Default::default(),
+                };
                 self.folder_step = (change, own_copies);
                 if let Some(adjusted) = adjusted {
                     entry.op = adjusted;

@@ -790,7 +790,13 @@ fn create_private_dir(p: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new().mode(0o700).create(p)
+        std::fs::DirBuilder::new().mode(0o700).create(p)?;
+        // (so what is made inside inherits none either; one that stays is dealt with in `drop_inherited`)
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        for list in [ACCESS_LIST, DEFAULT_LIST] {
+            let _ = rustix::fs::removexattr(p, list);
+        }
+        Ok(())
     }
     #[cfg(not(unix))]
     std::fs::create_dir(p)
@@ -829,8 +835,10 @@ struct DriveNames<'a> {
     /// The folder being copied, and where the copy goes.
     from: &'a Path,
     to: &'a Path,
-    /// The names of [`CopyWatch::expected`], by the [`decomposed`] path inside the folder.
-    expected: HashMap<String, std::ffi::OsString>,
+    /// The paths of [`CopyWatch::expected`] inside the folder, and of the folders that lead to them.
+    expected: HashSet<PathBuf>,
+    /// Their names, by [`decomposed`] path; `None` where two of them differ only in how an accent is stored.
+    alike: HashMap<String, Option<std::ffi::OsString>>,
     /// The empty folder; `None` on a drive that keeps names as they are.
     asking: std::cell::OnceCell<Option<PathBuf>>,
 }
@@ -838,8 +846,16 @@ struct DriveNames<'a> {
 impl<'a> DriveNames<'a> {
     fn new(from: &'a Path, to: &'a Path, expected: &[String]) -> Self {
         let inside = expected.iter().filter(|p| !p.is_ascii()).filter_map(|p| Path::new(p).strip_prefix(to).ok());
-        let names = inside.flat_map(Path::ancestors).filter_map(|p| Some((decomposed(p), p.file_name()?.to_os_string())));
-        DriveNames { from, to, expected: names.collect(), asking: std::cell::OnceCell::new() }
+        let expected: HashSet<PathBuf> = inside.flat_map(Path::ancestors).map(Path::to_path_buf).collect();
+        let mut alike = HashMap::new();
+        for p in &expected {
+            let Some(name) = p.file_name() else { continue };
+            let one = alike.entry(decomposed(p)).or_insert_with(|| Some(name.to_os_string()));
+            if one.as_deref() != Some(name) {
+                *one = None;
+            }
+        }
+        DriveNames { from, to, expected, alike, asking: std::cell::OnceCell::new() }
     }
 
     /// The name for the copy of `original`, an entry somewhere in the folder.
@@ -848,8 +864,8 @@ impl<'a> DriveNames<'a> {
         if name.is_ascii() {
             return Ok(name.to_os_string());
         }
-        let inside = original.strip_prefix(self.from).ok().filter(|_| !self.expected.is_empty());
-        self.kept(inside.and_then(|p| self.expected.get(&decomposed(p))).map_or(name, |n| n))
+        let inside = original.strip_prefix(self.from).ok().filter(|p| !self.alike.is_empty() && !self.expected.contains(*p));
+        self.kept(inside.and_then(|p| self.alike.get(&decomposed(p))?.as_deref()).unwrap_or(name))
     }
 
     /// `name` as the drive lists it.
@@ -988,7 +1004,7 @@ fn keep_file_attributes(a: &Path, b: &Path) {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(b, std::fs::Permissions::from_mode(of.permissions().mode() & 0o777))?;
         }
-        stay_private_without(ACCESS_LIST, a, b, &of).and(kept)
+        drop_inherited(ACCESS_LIST, a, b, &of).and(stay_private_without(ACCESS_LIST, a, b, &of)).and(kept)
     });
     if let Err(e) = kept {
         log::warn!("{}: not all dates and attributes of the original could be kept: {e}", b.display());
@@ -1001,7 +1017,8 @@ fn keep_folder_attributes(a: &Path, b: &Path) {
     let kept = std::fs::metadata(a).and_then(|of| {
         let f = std::fs::File::open(b)?;
         let kept = copy_xattrs(a, &f).and(f.set_times(times_of(&of))).and(keep_permissions(&f, &of));
-        stay_private_without(ACCESS_LIST, a, b, &of).and(kept)
+        let [default, access] = [DEFAULT_LIST, ACCESS_LIST].map(|list| drop_inherited(list, a, b, &of));
+        default.and(access).and(stay_private_without(ACCESS_LIST, a, b, &of)).and(kept)
     });
     if let Err(e) = kept {
         log::warn!("{}: not all dates and attributes of the original could be kept: {e}", b.display());
@@ -1078,6 +1095,22 @@ fn whole_xattr(read: &dyn Fn(&mut [u8]) -> Result<usize, rustix::io::Errno>) -> 
 /// Linux's list of who else may open a file, beyond its mode.
 const ACCESS_LIST: &str = "system.posix_acl_access";
 
+/// Linux's list a folder gives to what is made in it.
+#[cfg(unix)]
+const DEFAULT_LIST: &str = "system.posix_acl_default";
+
+/// Takes the access list `list` off the copy `b` when its original `a` has none: `b` got it from the folder it was made in,
+/// and with the original's mode it could let in people the original kept out. Only the owner may open `b` where it stays.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn drop_inherited(list: &str, a: &Path, b: &Path, of: &std::fs::Metadata) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let on = |p: &Path| whole_xattr(&|buf| rustix::fs::getxattr(p, list, buf)).is_ok();
+    if on(a) || !on(b) {
+        return Ok(());
+    }
+    rustix::fs::removexattr(b, list).or_else(|_| std::fs::set_permissions(b, std::fs::Permissions::from_mode(of.permissions().mode() & 0o700)))
+}
+
 /// Where the drive of the copy `b` did not take the access list `list` of `a`, only the owner may open `b`: with a list, the
 /// group's part of the mode is the most anyone on it may do, so without it the group could read what the list kept from it.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1090,6 +1123,11 @@ fn stay_private_without(list: &str, a: &Path, b: &Path, of: &std::fs::Metadata) 
         }
         _ => Ok(()),
     }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn drop_inherited(_list: &str, _a: &Path, _b: &Path, _of: &std::fs::Metadata) -> std::io::Result<()> {
+    Ok(())
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -1175,7 +1213,7 @@ fn still_holds(f: &Checked) -> bool {
 }
 
 /// A path [`copy_tree`] checked; files carry their [`Stamp`] at the check, folders none.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Checked {
     path: PathBuf,
     stamp: Option<Stamp>,
@@ -1183,7 +1221,7 @@ pub(crate) struct Checked {
 
 /// What [`move_folder_across_volumes`] copied and checked, as (original, copy): the files, and the
 /// folders, each after the folders inside it (the moved folder itself last).
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub(crate) struct Copied {
     files: Vec<(Checked, Checked)>,
     dirs: Vec<(Checked, Checked)>,
@@ -1197,8 +1235,30 @@ impl Copied {
         self.dirs.last().map(|(_, copy)| copy.path.as_path())
     }
 
+    /// How the names of the copies are spelled.
     pub(crate) fn spelling(&self) -> Spelling {
-        let copies = || self.files.iter().chain(&self.dirs).map(|(_, copy)| &copy.path);
+        self.spelling_of(false)
+    }
+
+    /// The path of every file and folder on one side: of the originals, or of the copies.
+    fn paths(&self, originals: bool) -> impl Iterator<Item = &PathBuf> {
+        self.files.iter().chain(&self.dirs).map(move |(o, c)| if originals { &o.path } else { &c.path })
+    }
+
+    /// The paths of the originals whose names inside the folder are more than ASCII: a copy back has to spell them so
+    /// ([`CopyWatch::expected`]), the sidecars and empty folders too, which no photo names.
+    pub(crate) fn original_names(&self) -> Vec<String> {
+        self.special_names(true)
+    }
+
+    fn special_names(&self, originals: bool) -> Vec<String> {
+        let Some(top) = self.paths(originals).last() else { return Vec::new() };
+        let special = self.paths(originals).filter(|p| p.strip_prefix(top).is_ok_and(|inside| !inside.to_string_lossy().is_ascii()));
+        special.filter_map(|p| p.to_str().map(str::to_string)).collect()
+    }
+
+    fn spelling_of(&self, originals: bool) -> Spelling {
+        let copies = || self.paths(originals);
         let special = copies().filter(|p| p.file_name().is_some_and(|n| !n.is_ascii()));
         let alike: HashMap<_, _> = special.map(|p| (decomposed(p), p.clone())).collect();
         if alike.is_empty() { Spelling::default() } else { Spelling { copies: copies().cloned().collect(), alike } }
@@ -1235,8 +1295,29 @@ impl Copied {
         Ok(())
     }
 
+    /// Whether every copy is still there, before the photos point at it. The folders are listed, which asks a share far
+    /// less than each file would; that each copy still holds what was copied is checked before its original goes.
+    pub(crate) fn all_there(&self) -> std::io::Result<()> {
+        let mut listed = HashSet::new();
+        for (_, dir) in &self.dirs {
+            if !is_real_folder(&dir.path) {
+                return Err(not_there(&dir.path));
+            }
+            for entry in std::fs::read_dir(&dir.path)? {
+                let entry = entry?;
+                if entry.file_type()?.is_file() {
+                    listed.insert(entry.path());
+                }
+            }
+        }
+        match self.files.iter().find(|(_, c)| !listed.contains(&c.path) && !is_there(c)) {
+            Some((_, c)) => Err(not_there(&c.path)),
+            None => Ok(()),
+        }
+    }
+
     /// The move is final: remove the originals, each only while it is still the file that was
-    /// checked (one changed or replaced since stays) and its copy is there, then their folders, each only when empty (a
+    /// checked (one changed or replaced since stays) and its copy still holds the same bytes, then their folders, each only when empty (a
     /// file that arrived after its folder was copied keeps its folder). The first error, after
     /// trying everything.
     pub(crate) fn remove_originals(&self) -> std::io::Result<()> {
@@ -1246,8 +1327,8 @@ impl Copied {
     }
 
     /// The move is taken back while the originals are all still in place: remove the copies the
-    /// same way (one changed since stays, with its folder, and so does one whose original is gone; an original edited
-    /// since is the newer of the two).
+    /// same way (one changed since stays, with its folder, and so does one whose original is gone or holds something else
+    /// by now).
     pub(crate) fn remove_copies(&self) -> std::io::Result<()> {
         let (originals, copies) = self.folders();
         // (a read-only folder was copied as one)
@@ -1278,23 +1359,51 @@ fn is_real_file(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file())
 }
 
+fn not_there(p: &Path) -> std::io::Error {
+    std::io::Error::other(format!("{} is not there any more", p.display()))
+}
+
+/// Nothing has the name `p`; `false` where that can't be told.
+fn is_gone(p: &Path) -> bool {
+    matches!(std::fs::symlink_metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
 fn is_there(f: &Checked) -> bool {
     is_real_file(&f.path) && crate::import_move::open_input(&f.path).is_ok()
 }
 
-/// Copies and originals that are both on disk after a step the catalog took only in part, carried by the undo or redo
-/// step that can settle them. Only a step that ends with every photo back at the originals removes the copies; one
-/// that goes the other way hands them on to its opposite.
+/// Copies and originals that are both on disk, carried by the undo or redo step that can settle them: after a step the
+/// catalog took only in part, one the library could not save, or a cleanup that had to keep some files. Only a step that
+/// ends with every photo back at the originals removes the copies; one that goes the other way hands them on to its
+/// opposite.
 #[derive(Clone, Debug)]
 pub(crate) struct KeptCopies {
     copied: std::sync::Arc<Copied>,
     /// The step carrying this ends with every photo at the originals.
     to_originals: bool,
+    /// The files (of [`Copied::files`]) a cleanup removed on the side this step goes to: the step copies them back from
+    /// the other side first.
+    removed: std::collections::BTreeSet<usize>,
 }
 
 impl KeptCopies {
     pub(crate) fn new(copied: Copied) -> KeptCopies {
-        KeptCopies { copied: std::sync::Arc::new(copied), to_originals: true }
+        KeptCopies { copied: std::sync::Arc::new(copied), to_originals: true, removed: Default::default() }
+    }
+
+    /// After [`Copied::remove_originals`] had to keep some of them: the step back needs the others again.
+    pub(crate) fn after_cleanup(copied: Copied) -> KeptCopies {
+        KeptCopies::new(copied).with_removed()
+    }
+
+    fn with_removed(mut self) -> KeptCopies {
+        self.removed = self.copied.files.iter().enumerate().filter(|(_, pair)| is_gone(&self.ends(pair).0.path)).map(|(i, _)| i).collect();
+        self
+    }
+
+    /// The file of a pair this step goes to, and the other one.
+    fn ends<'a>(&self, (original, copy): &'a (Checked, Checked)) -> (&'a Checked, &'a Checked) {
+        if self.to_originals { (original, copy) } else { (copy, original) }
     }
 
     /// What the opposite step carries.
@@ -1302,27 +1411,126 @@ impl KeptCopies {
         KeptCopies { to_originals: !self.to_originals, ..self }
     }
 
-    /// Refuses the step when a file it points the photos at is gone: they stay where they are.
+    /// Whether this step leaves the originals beside the copies it points the photos at.
+    pub(crate) fn leaves_originals(&self) -> bool {
+        !self.to_originals
+    }
+
+    /// How the names on the side this step goes to are spelled.
+    pub(crate) fn spelling(&self) -> Spelling {
+        self.copied.spelling_of(self.to_originals)
+    }
+
+    /// [`Copied::original_names`] for the step after this one, which goes back to the other side.
+    pub(crate) fn left_names(&self) -> Vec<String> {
+        self.copied.special_names(!self.to_originals)
+    }
+
+    /// Refuses the step when a file it points the photos at is gone, and a cleanup didn't remove it or its other half is
+    /// gone too: they stay where they are.
     pub(crate) fn can_step(&self) -> std::io::Result<()> {
-        match self.copied.files.iter().map(|(o, c)| if self.to_originals { o } else { c }).find(|f| !is_there(f)) {
-            Some(f) => Err(std::io::Error::other(format!("{} is not there any more", f.path.display()))),
-            None => Ok(()),
+        let (originals, copies) = self.copied.folders();
+        let others = if self.to_originals { copies } else { originals };
+        for (i, pair) in self.copied.files.iter().enumerate() {
+            let (file, other) = self.ends(pair);
+            let can_return = || self.removed.contains(&i) && is_gone(&file.path) && in_real_folders(&other.path, &others) && is_there(other);
+            if !is_there(file) && !can_return() {
+                return Err(not_there(&file.path));
+            }
         }
+        Ok(())
+    }
+
+    /// [`Self::can_step`], and brings back what a cleanup removed on the side the step goes to. Stopped by an error, what
+    /// is back stays, and the step can be tried again.
+    pub(crate) fn make_ready(&mut self) -> std::io::Result<()> {
+        self.can_step()?;
+        if self.removed.is_empty() {
+            return Ok(());
+        }
+        let to_originals = self.to_originals;
+        let copied = std::sync::Arc::make_mut(&mut self.copied);
+        let mut made = Vec::new();
+        let back = (|| {
+            // (each folder comes after the ones inside it)
+            for (original, copy) in copied.dirs.iter().rev() {
+                let (dir, other) = if to_originals { (original, copy) } else { (copy, original) };
+                if is_gone(&dir.path) {
+                    create_private_dir(&dir.path)?;
+                    made.push((&other.path, &dir.path));
+                } else if !is_real_folder(&dir.path) {
+                    return Err(not_there(&dir.path));
+                }
+            }
+            while let Some(i) = self.removed.first().copied() {
+                if let Some((original, copy)) = copied.files.get_mut(i) {
+                    let (file, other) = if to_originals { (original, copy) } else { (copy, original) };
+                    if !is_there(file) {
+                        (*other, *file) = copy_checked(&other.path, &file.path, &|_| Ok(()))?;
+                    }
+                }
+                self.removed.remove(&i);
+            }
+            Ok(())
+        })();
+        for (other, dir) in made.iter().rev() {
+            keep_folder_attributes(other, dir);
+        }
+        back?;
+        for dir in copied.dirs.iter().map(|(o, c)| if to_originals { &o.path } else { &c.path }) {
+            sync_names(dir)?;
+            sync_parent(dir)?;
+        }
+        Ok(())
     }
 
     /// The catalog took the step: whether the copies can go, as no photo points at them any more; else the opposite step
     /// carries them on. A step taken only in part before can end with photos on both sides, whichever way it went, so
-    /// the catalog itself is asked.
+    /// the catalog itself is asked. A photo can name a copy by another path, through a linked folder: one with the name of
+    /// a copy is looked up on disk.
     pub(crate) fn unused(&self, catalog: &lightcraft_catalog::Catalog) -> bool {
-        let copies: HashSet<&Path> = self.copied.files.iter().map(|(_, c)| c.path.as_path()).collect();
-        let in_use = |s: &lightcraft_catalog::Source| matches!(s, lightcraft_catalog::Source::File { path } if copies.contains(Path::new(path)));
-        self.to_originals && !catalog.photos().any(|p| in_use(&p.source))
+        if !self.to_originals {
+            return false;
+        }
+        let side = |originals| self.copied.files.iter().map(move |(o, c)| if originals { o.path.as_path() } else { c.path.as_path() });
+        let (originals, copies): (HashSet<&Path>, HashSet<&Path>) = (side(true).collect(), side(false).collect());
+        let name = |p: &Path| p.file_name().map(|n| decomposed(Path::new(n)).to_lowercase());
+        let names: HashSet<_> = copies.iter().map(|p| name(p)).collect();
+        let files: HashSet<_> = copies.iter().filter_map(|p| crate::relocate::file_id(p, None)).collect();
+        let is_copy = |p: &Path| {
+            copies.contains(p)
+                || (!originals.contains(p) && names.contains(&name(p)) && crate::relocate::file_id(p, None).is_some_and(|id| files.contains(&id)))
+        };
+        !catalog.photos().any(|p| matches!(&p.source, lightcraft_catalog::Source::File { path } if is_copy(Path::new(path))))
     }
 
-    /// Remove the copies, once they are [`Self::unused`] and the library on disk says so too. The error names what was kept.
-    pub(crate) fn remove(self) -> std::io::Result<()> {
-        self.copied.remove_copies().inspect_err(|e| log::warn!("some of a folder's copy on another drive was kept: {e}"))
+    /// Remove the copies, once they are [`Self::unused`] and the library on disk says so too. The error names what was
+    /// kept, and comes with what the opposite step has to carry.
+    pub(crate) fn remove(self) -> Result<(), (std::io::Error, KeptCopies)> {
+        self.copied.remove_copies().map_err(|e| {
+            log::warn!("some of a folder's copy on another drive was kept: {e}");
+            (e, self.turned().with_removed())
+        })
     }
+}
+
+/// Copies the file `from` to `to`, compares the two byte for byte and gives the copy the original's attributes → both as
+/// they were checked. `on_read` hears the bytes of each read and can stop it.
+fn copy_checked(from: &Path, to: &Path, on_read: &dyn Fn(u64) -> std::io::Result<()>) -> std::io::Result<(Checked, Checked)> {
+    // taken before the copy: a change while it is copied or compared shows as another stamp
+    let original = Stamp::of(from)?;
+    RealFs.copy_new(from, to, Some(on_read))?;
+    let same = crate::import_move::same_bytes_while(from, to, &|| on_read(0)).and_then(|same| {
+        let differs = || std::io::Error::other(format!("the copy at {} did not match the original; the original was kept", to.display()));
+        if same { Ok(()) } else { Err(differs()) }
+    });
+    if let Err(e) = same {
+        let _ = std::fs::remove_file(to);
+        return Err(e);
+    }
+    keep_file_attributes(from, to);
+    let copy = Stamp::of(to)?;
+    Ok((Checked { path: from.to_path_buf(), stamp: Some(original) }, Checked { path: to.to_path_buf(), stamp: Some(copy) }))
 }
 
 /// Copy what the folder `a` holds into the existing, empty folder `b`, each file checked byte for
@@ -1351,24 +1559,15 @@ fn copy_tree(a: &Path, b: &Path, copied: &mut Copied, at: &Copying<'_>) -> std::
                 continue;
             }
             let name = entry.file_name().to_string_lossy().to_string();
-            // taken before the copy: a change while it is copied or compared shows as another stamp
-            let original = Stamp::of(&from)?;
-            RealFs.copy_new(
-                &from,
-                &to,
-                Some(&|n| {
-                    at.watch.check()?;
+            copied.files.push(copy_checked(&from, &to, &|n| {
+                at.watch.check()?;
+                // (the comparison reads nothing new)
+                if n > 0 {
                     at.done.set(at.done.get().saturating_add(n));
                     (at.watch.progress)(at.done.get(), at.total, &name);
-                    Ok(())
-                }),
-            )?;
-            if !crate::import_move::same_bytes_while(&from, &to, &|| at.watch.check())? {
-                return Err(std::io::Error::other(format!("the copy at {} did not match the original; the original was kept", to.display())));
-            }
-            keep_file_attributes(&from, &to);
-            let copy = Stamp::of(&to)?;
-            copied.files.push((Checked { path: from, stamp: Some(original) }, Checked { path: to, stamp: Some(copy) }));
+                }
+                Ok(())
+            })?);
         } else {
             return Err(refuse_special(&from));
         }
@@ -1387,7 +1586,7 @@ fn remove_checked<'a>(files: impl Iterator<Item = (&'a Checked, bool, &'a Checke
         let removed = if !in_real_folders(&f.path, dirs) {
             Err(std::io::Error::other(format!("{} is not in the folder that was copied any more, so it was kept", f.path.display())))
         } else if other_there {
-            remove_if_unchanged(f)
+            remove_if_unchanged(f, &other.path)
         } else {
             Err(std::io::Error::other(format!("{} is missing or has changed, so {} was kept", other.path.display(), f.path.display())))
         };
@@ -1405,7 +1604,9 @@ fn remove_checked<'a>(files: impl Iterator<Item = (&'a Checked, bool, &'a Checke
     first
 }
 
-fn remove_if_unchanged(f: &Checked) -> std::io::Result<()> {
+/// Removes `f` while it is the file that was checked and `other`, which stays, holds the same bytes: size and date alone
+/// don't tell, as a program that syncs files can put another one there and give it the old date.
+fn remove_if_unchanged(f: &Checked, other: &Path) -> std::io::Result<()> {
     let is_checked = Stamp::of(&f.path).map(|now| Some(now) == f.stamp);
     if matches!(&is_checked, Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
         return Ok(());
@@ -1418,7 +1619,9 @@ fn remove_if_unchanged(f: &Checked) -> std::io::Result<()> {
     // (some shares make a file's identity up from its name, so the renamed file is compared without it: it was the
     // checked one, identity included, just before)
     let same = |now: Stamp| f.stamp.is_some_and(|s| (s.len, s.modified, s.attributes) == (now.len, now.modified, now.attributes));
-    if is_checked.unwrap_or(false) && Stamp::of(&aside).is_ok_and(same) {
+    let unchanged = is_checked.unwrap_or(false) && Stamp::of(&aside).is_ok_and(same);
+    // (read under the hidden name, where nobody saves into it)
+    if unchanged && same_contents(&aside, other).unwrap_or(false) {
         // (a share that drops now leaves the file under the hidden name: it gets its own name back)
         return std::fs::remove_file(&aside).map_err(|e| match RealFs.rename_no_replace(&aside, &f.path) {
             Ok(()) => std::io::Error::new(e.kind(), format!("{}: {e}", f.path.display())),
@@ -1429,7 +1632,11 @@ fn remove_if_unchanged(f: &Checked) -> std::io::Result<()> {
             )),
         });
     }
-    let kept = format!("{} changed after it was copied and checked, so it was kept", f.path.display());
+    let kept = if unchanged {
+        format!("{} no longer holds the same as {}, so both were kept", other.display(), f.path.display())
+    } else {
+        format!("{} changed after it was copied and checked, so it was kept", f.path.display())
+    };
     Err(match RealFs.rename_no_replace(&aside, &f.path) {
         Ok(()) => std::io::Error::other(kept),
         Err(e) => std::io::Error::other(format!("{kept} as {} ({e})", aside.display())),
@@ -1819,6 +2026,102 @@ mod folder_move_tests {
         assert_eq!(copies, ["a.jpg"]);
     }
 
+    /// Puts `bytes` in the place of what the file holds, and gives it its old date back, as a program that syncs files does.
+    fn swapped(p: &std::path::Path, bytes: &[u8]) {
+        let date = std::fs::metadata(p).unwrap().modified().unwrap();
+        std::fs::write(p, bytes).unwrap();
+        std::fs::File::options().write(true).open(p).unwrap().set_modified(date).unwrap();
+    }
+
+    /// Size and date don't show that the file that stays is another one by now: both are kept, whichever side is cleaned up.
+    #[test]
+    fn a_file_swapped_for_one_of_the_same_size_and_date_does_not_stand_in() {
+        let dir = scratch("same-size");
+        let seen = [false, true].map(|back| {
+            let (a, b) = (dir.join("trip"), dir.join("copy"));
+            std::fs::create_dir_all(&a).unwrap();
+            std::fs::write(a.join("a.jpg"), b"photo").unwrap();
+            std::fs::write(a.join("b.jpg"), b"photo").unwrap();
+            let copied = unwatched(|w| move_folder_across_volumes(&a, &b, w)).unwrap();
+            let (stays, cleaned) = if back { (&a, &b) } else { (&b, &a) };
+            swapped(&stays.join("a.jpg"), b"other");
+            let refused = if back { copied.remove_copies() } else { copied.remove_originals() }.is_err();
+            let left = (names(cleaned), std::fs::read(cleaned.join("a.jpg")).ok());
+            std::fs::remove_dir_all(&dir).unwrap();
+            (refused, left)
+        });
+        let kept = (true, (vec!["a.jpg".to_string()], Some(b"photo".to_vec())));
+        assert_eq!(seen, [kept.clone(), kept]);
+    }
+
+    /// A cleanup that had to keep a file took others: the step back brings those back from the copies, folders and all, and
+    /// the copies can go then. A copy that is gone as well refuses the step.
+    #[test]
+    fn a_step_back_after_a_partial_cleanup_restores_what_was_removed() {
+        let dir = scratch("partial-cleanup");
+        let (a, b) = (dir.join("trip"), dir.join("copy"));
+        std::fs::create_dir_all(a.join("day/empty")).unwrap();
+        for (n, bytes) in [("a.jpg", b"A"), ("day/b.jpg", b"B"), ("day/c.jpg", b"C")] {
+            std::fs::write(a.join(n), bytes).unwrap();
+        }
+        let copied = unwatched(|w| move_folder_across_volumes(&a, &b, w)).unwrap();
+        std::fs::remove_file(b.join("a.jpg")).unwrap();
+        let cleaned = copied.remove_originals().is_err() && names(&a) == ["a.jpg"];
+        let mut kept = super::KeptCopies::after_cleanup(copied);
+        let mut lost = kept.clone();
+        std::fs::rename(b.join("day/c.jpg"), dir.join("aside")).unwrap();
+        let refused = lost.make_ready().is_err() && names(&a) == ["a.jpg"];
+        std::fs::rename(dir.join("aside"), b.join("day/c.jpg")).unwrap();
+        let ready = kept.make_ready();
+        let back = ["a.jpg", "day/b.jpg", "day/c.jpg"].map(|n| std::fs::read(a.join(n)).unwrap_or_default());
+        let empty = a.join("day/empty").is_dir();
+        let removed = kept.remove().is_ok();
+        let copy_left = b.exists();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(cleaned && refused);
+        ready.unwrap();
+        assert_eq!(back, [b"A", b"B", b"C"]);
+        assert!(empty && removed && !copy_left);
+    }
+
+    /// A photo of the copy opened through a linked folder has another path: the copy stays all the same.
+    #[cfg(unix)]
+    #[test]
+    fn copies_used_under_another_path_stay() {
+        use lightcraft_catalog::{Catalog, Op, Photo, Source};
+        let dir = scratch("alias");
+        let (a, b) = (dir.join("trip"), dir.join("copy"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::write(a.join("a.jpg"), b"A").unwrap();
+        let kept = super::KeptCopies::new(unwatched(|w| move_folder_across_volumes(&a, &b, w)).unwrap());
+        std::os::unix::fs::symlink(&b, dir.join("link")).unwrap();
+        let unused = ["trip", "link"].map(|through| {
+            let mut catalog = Catalog::default();
+            let id = catalog.alloc_photo_id();
+            let source = Source::File { path: dir.join(through).join("a.jpg").to_string_lossy().into() };
+            catalog.apply(Op::AddPhoto { photo: Box::new(Photo::new(id, source, "a.jpg", "JPEG", 60, 40, "")) }).unwrap();
+            kept.unused(&catalog)
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(unused, [true, false]);
+    }
+
+    /// Coming back from a drive that changed the spelling, a file gets its old one; where two files differ only in that,
+    /// each keeps its own.
+    #[test]
+    fn old_spellings_come_back_only_where_they_are_certain() {
+        let dir = scratch("old-names");
+        let (from, to) = (dir.join("share"), dir.join("trip"));
+        let (one, two) = ("\u{e4}.jpg", "a\u{308}.jpg");
+        let of = |before: &[&str], now: &str| {
+            let expected: Vec<String> = before.iter().map(|n| to.join(n).to_string_lossy().to_string()).collect();
+            DriveNames::new(&from, &to, &expected).of(&from.join(now)).unwrap().to_string_lossy().to_string()
+        };
+        let seen = [of(&[one], two), of(&[one, two], one), of(&[one, two], two)];
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(seen, [one, one, two]);
+    }
+
     /// The step back to the originals leaves the copies while a photo still points at one (a step taken in part before
     /// can end that way), and is refused once an original is gone.
     #[test]
@@ -2117,6 +2420,40 @@ mod folder_move_tests {
             assert_eq!((arrived.unwrap(), with), (list, 0o640));
             assert_eq!(without, [0o600, 0o640], "only the one that had a list is closed");
         }
+    }
+
+    /// A list the destination gives to everything made in it names people the original kept out: the copy has none of it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_copy_inherits_no_access_list() {
+        use rustix::fs::{XattrFlags, getxattr, setxattr};
+        let dir = scratch("inherited-list");
+        let (a, share) = (dir.join("trip"), dir.join("share"));
+        std::fs::create_dir_all(a.join("day")).unwrap();
+        std::fs::create_dir_all(&share).unwrap();
+        std::fs::write(a.join("day/a.jpg"), b"A").unwrap();
+        // everybody may read what is made here, user 12345 by name: (tag, rights, id) for each, and the mask
+        let mut list = 2u32.to_le_bytes().to_vec();
+        for (tag, rights, id) in [(1u16, 7u16, u32::MAX), (2, 5, 12345), (4, 5, u32::MAX), (0x10, 5, u32::MAX), (0x20, 5, u32::MAX)] {
+            list.extend([tag.to_le_bytes(), rights.to_le_bytes()].concat());
+            list.extend(id.to_le_bytes());
+        }
+        let listed = setxattr(&share, super::DEFAULT_LIST, &list, XattrFlags::empty()).is_ok();
+        let has = |p: &std::path::Path, list: &str| getxattr(p, list, &mut [0u8; 256]).is_ok();
+        std::fs::write(share.join("probe"), b"").unwrap();
+        let inherits = has(&share.join("probe"), super::ACCESS_LIST);
+        let copied = unwatched(|w| move_folder_across_volumes(&a, &share.join("trip"), w));
+        // (and a file put into a folder that has such a list already, as a step back does)
+        let single = super::copy_checked(&a.join("day/a.jpg"), &share.join("b.jpg"), &|_| Ok(()));
+        let left: Vec<_> = ["trip", "trip/day", "trip/day/a.jpg", "b.jpg"]
+            .into_iter()
+            .filter(|p| [super::ACCESS_LIST, super::DEFAULT_LIST].iter().any(|list| has(&share.join(p), list)))
+            .collect();
+        std::fs::remove_dir_all(&dir).unwrap();
+        copied.unwrap();
+        single.unwrap();
+        assert_eq!(listed, inherits);
+        assert!(left.is_empty(), "{left:?}");
     }
 
     /// Before the originals can go, every folder of the copy and the one it is in are on disk, so a power cut can't take

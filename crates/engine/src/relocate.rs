@@ -579,7 +579,7 @@ impl Located {
         ops.extend(s.note_found_sidecars(relinks)?);
         let name = lightcraft_catalog::folders::folder_label(&to);
         // (the undo direction: the new place → the old one; nothing is renamed on disk)
-        let back = FolderMove { from: to.clone(), to: from.clone(), on_disk: false };
+        let back = FolderMove { from: to.clone(), to: from.clone(), on_disk: false, spelled: Vec::new() };
         s.commit_with_folder(&format!("Locate Folder “{name}”"), Op::Batch { ops }, back)?;
         follow_located(s, &from, &to);
         if !replaced.is_empty() {
