@@ -4,6 +4,7 @@ use super::prepare::{Destination, Exported, PreparedExport};
 use super::record::{KnownExports, MadeFrom, Written};
 use crate::sync::FileStamp;
 use lightcraft_catalog::PhotoId;
+use lightcraft_catalog::safe_file::IncompleteRollback;
 
 /// Write an exported or rendered file on disk: its folder is created if needed, and the file is
 /// replaced atomically ([`lightcraft_catalog::safe_file::write_atomic_nosync`]: a temp file
@@ -746,6 +747,8 @@ impl<'a> Placer<'a> {
         let group = |main: &str| group(main, e.sidecars.iter().map(|(ext, _)| *ext), is_separator);
         let requested = exact.map_or_else(|| join_path(dir, &e.file_name), str::to_owned);
         let mut file = requested.clone();
+        // What is on disk already when a later file of the photo fails.
+        let mut left: Vec<String> = Vec::new();
         let mut skipped_files = Vec::new();
         let written = (|| {
             if exact.is_some() {
@@ -818,7 +821,11 @@ impl<'a> Placer<'a> {
                                 return Ok(Ok(files));
                             }
                             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-                            Err(err) => return Err(format!("{file}: {err}")),
+                            Err(err) => {
+                                let rollback = err.get_ref().and_then(|e| e.downcast_ref::<IncompleteRollback>());
+                                left.extend(rollback.iter().flat_map(|r| &r.remaining).map(|(p, _)| p.to_string_lossy().into_owned()));
+                                return Err(format!("{file}: {err}"));
+                            }
                         }
                     } else {
                         match put_group(self.write, &new, known, &protected, self.disk) {
@@ -836,6 +843,8 @@ impl<'a> Placer<'a> {
                             // file, copied as it is, so the sidecar that failed held the look. No boundary.
                             // What was written is recorded, so that a later Update can finish it.
                             Put::Stopped(done, err) => {
+                                // Update leaves a file that comes out the same as it is, and that one can go missing.
+                                left.extend(files[..done].iter().filter(|f| known.is_none() || (self.disk.exists)(f)).cloned());
                                 files.iter().for_each(|f| self.taken.add(f));
                                 if let Some(written) = Written::unfinished(photo, &new[..done], before, self.disk) {
                                     self.known.save(written);
@@ -890,7 +899,13 @@ impl<'a> Placer<'a> {
                 self.published.push(position);
             }
             Err(err) if self.stop_on_error => return Err(err),
-            Err(err) => self.out.push(json!({"photo": photo.0, "file": file, "error": err})),
+            Err(err) => {
+                let mut entry = json!({"photo": photo.0, "file": file, "error": err});
+                if !left.is_empty() {
+                    entry["written"] = json!(left);
+                }
+                self.out.push(entry);
+            }
         }
         Ok(())
     }

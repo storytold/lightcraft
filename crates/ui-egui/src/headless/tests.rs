@@ -3067,6 +3067,76 @@ fn an_export_in_the_foreground_goes_on_after_a_photo_that_fails() {
     }
 }
 
+/// Issue #6821: the answer to an export that takes longer than a control request waits is lost, and nothing else said
+/// which files it had written. `export.last` has them now, or the error of one that failed, never an earlier export's.
+#[test]
+fn an_export_in_the_foreground_leaves_its_result_for_a_client_that_stopped_waiting() {
+    let mut h = demo([1200.0, 900.0]);
+    let t = Duration::from_secs(20);
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(2).map(|p| p.0).collect();
+    let export = json!({"command": "app.export", "params": {"ids": ids, "dir": "/lc-test-out", "longEdge": 32}});
+    h.app.services.write = Some(Box::new(|_: &str, _: &[u8]| Ok(())));
+    let r = h.request("engine.execute", export.clone(), t);
+    assert_eq!(r["ok"], true, "{r}");
+    let last = h.request("ui.inspect", json!({}), t)["result"]["export"]["last"].clone();
+    assert_eq!(last["files"].as_array().map(Vec::len), Some(ids.len()), "{last}");
+    assert_eq!((&last["files"], &last["cancelled"]), (&r["result"]["files"], &json!(false)), "{last}");
+    h.app.services.write = Some(Box::new(|_: &str, _: &[u8]| Err("the disk said no".into())));
+    let r = h.request("engine.execute", export, t);
+    assert_eq!(r["ok"], false, "{r}");
+    let last = h.request("ui.inspect", json!({}), t)["result"]["export"]["last"].clone();
+    assert!(last["error"].as_str().is_some_and(|e| e.contains("the disk said no")), "{last}");
+    assert_eq!(last["total"], json!(ids.len()), "{last}");
+    assert!(last["files"].as_array().unwrap().iter().all(|f| f["error"].is_string() && f["written"].is_null()), "{last}");
+}
+
+/// Review of #6829: with Overwrite the image is written before its sidecar. When the sidecar fails, `export.last` says
+/// which files are there all the same, for one photo and for a batch where every photo fails that way.
+#[test]
+fn an_export_whose_sidecar_fails_says_which_images_it_wrote() {
+    let services = crate::Services { png: None, ..Default::default() };
+    let mut h = Headless::new(LightcraftApp::new(lightcraft_engine::Session::with_demo().with_fs(), services), [1200.0, 900.0], 1.0);
+    let t = Duration::from_secs(20);
+    let dir = std::env::temp_dir().join(format!("lc-sidecar-fails-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // (an original goes out with its edits in a sidecar; a demo photo has no original)
+    let paths = ["a.png", "b.png"].map(|n| dir.join(n).to_string_lossy().into_owned());
+    for (path, v) in paths.iter().zip([40u8, 200]) {
+        let img = lightcraft_raster::Rgba8 { width: 24, height: 16, data: vec![[v, v, v, 255]; 24 * 16] };
+        let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+        std::fs::write(path, png).unwrap();
+    }
+    let r = h.request("engine.execute", json!({"command": "library.import", "params": {"paths": paths}}), t);
+    let ids: Vec<u64> = h.app.session.catalog.photos().filter(|p| ["a.png", "b.png"].contains(&p.file_name.as_str())).map(|p| p.id.0).collect();
+    assert_eq!(ids.len(), 2, "{r}");
+    for ids in [&ids[..1], &ids[..]] {
+        let images = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let seen = images.clone();
+        h.app.services.write = Some(Box::new(move |p: &str, _: &[u8]| {
+            if p.ends_with(".xmp") {
+                return Err(format!("{p}: the disk said no"));
+            }
+            seen.borrow_mut().push(p.to_string());
+            Ok(())
+        }));
+        let p = json!({"ids": ids, "dir": "/lc-test-out", "format": "original", "conflict": "overwrite"});
+        let r = h.request("engine.execute", json!({"command": "app.export", "params": p}), t);
+        assert_eq!(r["ok"], false, "{r}");
+        assert!(r["error"].as_str().is_some_and(|e| e.contains("the disk said no")), "{r}");
+        let last = h.request("ui.inspect", json!({}), t)["result"]["export"]["last"].clone();
+        assert_eq!(last["error"], r["error"], "{last}");
+        let files = last["files"].as_array().unwrap();
+        assert_eq!(files.len(), ids.len(), "{last}");
+        let images = images.take();
+        assert_eq!(images.len(), ids.len(), "{last}");
+        for (f, image) in files.iter().zip(&images) {
+            assert_eq!((&f["file"], &f["written"]), (&json!(image), &json!([image])), "{last}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Review of #1966: a `path` whose extension names no format exports JPEG here, so its
 /// `bitDepth` is checked against JPEG's, not let through to an 8-bit file.
 #[test]

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Exports by agents and scripts
+- An agent or script whose `app.export` took longer than the 60 seconds a request waits never learned which files were
+  written. `ui.inspect` → `export.last` now has them, or the error (issue #6821).
+
 ### Sort people by name
 - The People view's header has a **Sort** menu: the Named People cards **Most photos first**, as before, or **By name**,
   A to Z (#2496). The choice is kept. `people.sort` changes it through the control channel, and the new `faces.people` lists pages of cards in either order from the command line and MCP.

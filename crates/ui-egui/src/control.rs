@@ -1070,20 +1070,27 @@ fn export_here(
     ids: &[lightcraft_catalog::PhotoId],
     opts: &lightcraft_engine::export::ExportOptions,
     to: &lightcraft_engine::export::Destination,
-) -> Result<(Vec<Value>, Option<String>), String> {
+) -> Result<(Vec<Value>, Option<String>), (String, Vec<Value>)> {
     use lightcraft_engine::export::{Disk, PublishedBatch, all_failed, prepare_batch, run_batch_with_history};
-    let write = app.services.write.as_mut().ok_or("no writer")?;
+    let nothing = |e: String| (e, Vec::new());
+    let write = app.services.write.as_mut().ok_or_else(|| nothing("no writer".into()))?;
     let disk = Disk { publish_new: app.services.publish_new, ..Disk::native() };
-    let items = prepare_batch(&mut app.session, ids, opts)?;
-    let single = items.len() == 1;
+    let items = prepare_batch(&mut app.session, ids, opts).map_err(nothing)?;
     let PublishedBatch { files, history, .. } =
-        run_batch_with_history(items, opts, to, &mut |path, bytes| write(path, bytes), disk, single, &mut |_, _| true);
+        run_batch_with_history(items, opts, to, &mut |path, bytes| write(path, bytes), disk, false, &mut |_, _| true);
     let not_saved = app.session.record_history_exports(history).err().map(|e| e.to_string());
     if let Some(error) = &not_saved {
         log::warn!("export: the History boundaries of the written files were not saved: {error}");
     }
-    let files = files?;
-    all_failed(&files).map_or(Ok((files, not_saved)), Err)
+    let files = files.map_err(nothing)?;
+    let failed = match files.as_slice() {
+        [only] => only["error"].as_str().map(str::to_string),
+        _ => all_failed(&files),
+    };
+    match failed {
+        Some(e) => Err((e, files)),
+        None => Ok((files, not_saved)),
+    }
 }
 
 /// Export the selected photos (UI command `app.export`). Params: see
@@ -1149,7 +1156,13 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
             Some(after) => after,
             None => app.session.after_export(&opts)?,
         };
-        let (files, not_saved) = export_here(app, &ids, &opts, &to)?;
+        let (files, not_saved) = match export_here(app, &ids, &opts, &to) {
+            Ok(done) => done,
+            Err((e, files)) => {
+                app.last_export_result = Some(json!({"files": files, "total": ids.len(), "cancelled": false, "error": e}));
+                return Err(e);
+            }
+        };
         let mut out = json!({"files": files, "counts": lightcraft_engine::export::counts(&files)});
         if let Some(error) = not_saved {
             out["notSaved"] = json!(error);
@@ -1164,6 +1177,12 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
     };
     if let Some(w) = warning {
         out["warning"] = json!(w);
+    }
+    if !background {
+        // a control client may have stopped waiting for this reply (`timeout`): it finds the files here (issue #6821)
+        let mut last = out.clone();
+        last["cancelled"] = json!(false);
+        app.last_export_result = Some(last);
     }
     // remember for Export with Previous (and to prefill the dialog)
     let mut last = p.clone();
