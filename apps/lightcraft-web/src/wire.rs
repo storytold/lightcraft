@@ -409,16 +409,16 @@ impl WorkerCore {
                 .is_some_and(|src| lightcraft_engine::camera_looks::missing(&job.settings, &src.info_or(job.info()), src.from_proxy).is_none())
     }
 
-    /// [`Self::render_decoded`] without the shape.
-    #[cfg(test)]
+    /// Render `job` on the CPU; `original` holds the file's bytes when [`WorkerCore::needs_original`] asked. Also returns
+    /// the perspective correction the render worked out ([`Prepared::solved`]).
     pub fn render(&mut self, job: &WireJob, original: Option<&[u8]>) -> Result<(Rendered, Option<Solved>), String> {
-        self.render_decoded(job, original).map(|(rendered, solved, _)| (rendered, solved))
+        let prepared = self.prepare(job, original)?;
+        let rendered = prepared.render(job)?;
+        Ok((rendered, prepared.solved(job)))
     }
 
-    /// Render `job`; `original` holds the file's bytes when [`WorkerCore::needs_original`] asked. Also returns the
-    /// perspective correction the render worked out ([`lightcraft_engine::media::RenderResult::solved_upright`]) and the
-    /// shape of the original it was made from, which the main thread can't learn otherwise: the pixels stay here.
-    pub fn render_decoded(&mut self, job: &WireJob, original: Option<&[u8]>) -> Result<(Rendered, Option<Solved>, Option<DecodedShape>), String> {
+    /// Decode what `job` renders (or find it decoded), with the view's kept stages.
+    pub fn prepare(&mut self, job: &WireJob, original: Option<&[u8]>) -> Result<Prepared, String> {
         let key = job.source_key();
         let src = match self.sources.get(&key).cloned() {
             Some(s) => s,
@@ -449,27 +449,76 @@ impl WorkerCore {
         };
         let shape = src.shape();
         let info = src.info_or(SourceInfo { profiles: self.job_profiles(job)?, ..job.info() });
-        if let Some(input) = job.curve_input {
-            let stages = job.stages.as_ref().map(|view| self.stages.entry(view.clone()).or_default().clone());
-            // (checks the brush budget at the diagnostic's own size, so an over-budget mask fails as below)
-            let rendered =
-                lightcraft_engine::pipeline::curve_input::render(&src.image, &info, &job.settings, &job.request(), stages.as_deref(), input);
-            return rendered.map(|rendered| (rendered, None, shape));
-        }
+        let stages = job.stages.as_ref().map(|view| self.stages.entry(view.clone()).or_default().clone());
         // an over-budget brush mask is an error for the caller, not a preview missing its later strokes
-        lightcraft_engine::pipeline::check_brush_budget(&src.image, &info, &job.settings, &job.request())?;
-        let mut rendered = match &job.stages {
-            Some(view) => {
-                let st = self.stages.entry(view.clone()).or_default().clone();
-                lightcraft_engine::pipeline::render_cached(&src.image, &info, &job.settings, &job.request(), &st)
-            }
-            None => lightcraft_engine::pipeline::render(&src.image, &info, &job.settings, &job.request()),
+        // (the curve's input checks at the diagnostic's own size)
+        if job.curve_input.is_none() {
+            check_brushes(&src.image, &info, job)?;
+        }
+        Ok(Prepared { image: src.image, info, stages, shape })
+    }
+}
+
+fn check_brushes(image: &lightcraft_raster::Rgb32f, info: &SourceInfo, job: &WireJob) -> Result<(), String> {
+    #[cfg(test)]
+    BRUSH_CHECKS.with(|n| n.set(n.get() + 1));
+    lightcraft_engine::pipeline::check_brush_budget(image, info, &job.settings, &job.request())
+}
+
+#[cfg(test)]
+thread_local! {
+    static BRUSH_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A job's decoded source and what rendering it needs besides. Its brush masks are within their budget
+/// (but a curve input's, which its render checks), whichever renderer draws it.
+pub struct Prepared {
+    pub image: Arc<lightcraft_raster::Rgb32f>,
+    pub info: SourceInfo,
+    pub stages: Option<Arc<StageCache>>,
+    /// The shape of the original it was made from, which the main thread can't learn otherwise: the pixels stay here.
+    pub shape: Option<DecodedShape>,
+}
+
+impl Prepared {
+    /// Render `job` on the CPU.
+    pub fn render(&self, job: &WireJob) -> Result<Rendered, String> {
+        let (src, info, stages) = (&self.image, &self.info, self.stages.as_deref());
+        if let Some(input) = job.curve_input {
+            return lightcraft_engine::pipeline::curve_input::render(src, info, &job.settings, &job.request(), stages, input);
+        }
+        let rendered = match stages {
+            Some(st) => lightcraft_engine::pipeline::render_cached(src, info, &job.settings, &job.request(), st),
+            None => lightcraft_engine::pipeline::render(src, info, &job.settings, &job.request()),
         };
-        // an HDR edit's histogram shows its HDR range (as on native)
-        if let Some(h) = lightcraft_engine::pipeline::hdr_histogram(&src.image, &info, &job.settings, &job.request()) {
+        Ok(self.with_hdr_histogram(job, rendered))
+    }
+
+    /// Render `job` on the worker's GPU device by the time `limit` is done, or why the CPU must.
+    #[cfg(target_arch = "wasm32")]
+    pub async fn render_gpu(&self, job: &WireJob, limit: impl Future<Output = ()>) -> Result<Rendered, lightcraft_gpu::Fallback> {
+        if job.curve_input.is_some() {
+            return Err(lightcraft_gpu::Fallback::NotTried);
+        }
+        let r = lightcraft_gpu::web::try_render(&self.image, &self.info, &job.settings, &job.request(), self.stages.as_deref(), limit).await?;
+        Ok(self.with_hdr_histogram(job, r))
+    }
+
+    /// The perspective correction `job` was rendered with, when its settings only name it
+    /// ([`lightcraft_engine::media::RenderResult::solved_upright`]).
+    pub fn solved(&self, job: &WireJob) -> Option<Solved> {
+        if job.curve_input.is_some() {
+            return None;
+        }
+        Solved::of(&self.image, &self.info, &job.settings)
+    }
+
+    /// An HDR edit's histogram shows its HDR range (as on native).
+    fn with_hdr_histogram(&self, job: &WireJob, mut rendered: Rendered) -> Rendered {
+        if let Some(h) = lightcraft_engine::pipeline::hdr_histogram(&self.image, &self.info, &job.settings, &job.request()) {
             rendered.histogram = h;
         }
-        Ok((rendered, Solved::of(&src.image, &info, &job.settings), shape))
+        rendered
     }
 }
 
@@ -740,6 +789,26 @@ mod tests {
         Arc::make_mut(&mut wire.settings).masks.push(Mask { visible: true, components: vec![component], ..Default::default() });
     }
 
+    /// Review of #7465: the check materializes the strokes, so an edit makes it once, before a renderer is chosen.
+    #[test]
+    fn a_brush_mask_is_checked_once_before_the_renderer_is_chosen() {
+        use lightcraft_engine::develop::MaskShape;
+        let mut s = Session::with_demo();
+        let id = s.visible_cloned()[0];
+        let mut wire = WireJob::from_job(&s.thumb_job(id, 128).unwrap(), false, "Thumb");
+        add_over_budget_brush(&mut wire);
+        let mut core = WorkerCore::default();
+        assert!(core.prepare(&wire, None).err().is_some_and(|e| e.contains("dabs")), "no renderer sees an over-budget mask");
+        for c in Arc::make_mut(&mut wire.settings).masks.iter_mut().flat_map(|m| &mut m.components) {
+            if let MaskShape::Brush { strokes } = &mut c.shape {
+                strokes.truncate(1);
+            }
+        }
+        BRUSH_CHECKS.with(|n| n.set(0));
+        core.prepare(&wire, None).unwrap().render(&wire).unwrap();
+        assert_eq!(BRUSH_CHECKS.with(std::cell::Cell::get), 1);
+    }
+
     // an over-budget brush mask is an error for the caller, as on native
     #[test]
     fn an_over_budget_brush_mask_fails_the_render() {
@@ -897,7 +966,8 @@ mod tests {
         let worker = |s: &mut Session, core: &mut WorkerCore, original: &[u8]| {
             let job = s.thumb_job(id, 64).unwrap();
             let wire = WireJob::from_job(&job, false, "Thumb");
-            let (rendered, _, shape) = core.render_decoded(&wire, Some(original)).unwrap();
+            let prepared = core.prepare(&wire, Some(original)).unwrap();
+            let (rendered, shape) = (prepared.render(&wire).unwrap(), prepared.shape);
             lightcraft_engine::media::RenderResult {
                 request_id: job.request_id,
                 source_key: job.source_key,

@@ -1,7 +1,9 @@
 //! The wgpu device, the compiled kernels, buffers, dispatch and readback.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// A kernel module: WGSL source, its storage bindings (name, writable, element type) after the
 /// parameter block `P` (binding 0), and its entry points.
@@ -148,14 +150,16 @@ struct Prepared {
     nbuf: usize,
 }
 
-/// Validation and internal error scopes. They belong to the thread that pushed them.
+/// Validation and internal error scopes, innermost first (see [`ErrorScopes`]). They belong to the thread that pushed
+/// them.
 fn push_scopes(device: &wgpu::Device) -> [wgpu::ErrorScopeGuard; 2] {
-    [device.push_error_scope(wgpu::ErrorFilter::Validation), device.push_error_scope(wgpu::ErrorFilter::Internal)]
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    [device.push_error_scope(wgpu::ErrorFilter::Internal), validation]
 }
 
 /// The error the scopes caught, if any (popped innermost first). In a browser the answers come later.
 async fn pop_scopes(scopes: [wgpu::ErrorScopeGuard; 2]) -> Option<String> {
-    let [validation, internal] = scopes;
+    let [internal, validation] = scopes;
     // (both popped before the first is waited for)
     let (internal, validation) = (internal.pop(), validation.pop());
     let (internal, validation) = (internal.await, validation.await);
@@ -170,6 +174,7 @@ async fn pop_scopes(scopes: [wgpu::ErrorScopeGuard; 2]) -> Option<String> {
 /// compiles each one, single-threaded, inside `create_compute_pipeline`. The
 /// device takes pipeline creation from any thread, so the entry points are shared out to worker
 /// threads. This thread works too: every kernel is built even when no thread can be started.
+#[cfg(not(target_arch = "wasm32"))]
 fn build_kernels(device: &wgpu::Device) -> Result<HashMap<&'static str, Kernel>, String> {
     let scopes = push_scopes(device);
     let prepared = prepare_modules(device);
@@ -197,6 +202,27 @@ fn build_kernels(device: &wgpu::Device) -> Result<HashMap<&'static str, Kernel>,
         return Err(e);
     }
     Ok(built.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner))
+}
+
+/// [`build_kernels`] in a browser: no threads there, and the page's GPU process compiles the pipelines.
+#[cfg(target_arch = "wasm32")]
+async fn build_kernels(device: &wgpu::Device) -> Result<HashMap<&'static str, Kernel>, String> {
+    let scopes = push_scopes(device);
+    let prepared = prepare_modules(device);
+    if let Some(e) = pop_scopes(scopes).await {
+        return Err(e);
+    }
+    let mut built = HashMap::new();
+    for (m, p) in MODULES.iter().zip(&prepared) {
+        let scopes = push_scopes(device);
+        for &entry in m.entries {
+            built.insert(entry, build_kernel(device, p, entry));
+        }
+        if let Some(e) = pop_scopes(scopes).await {
+            return Err(e);
+        }
+    }
+    Ok(built)
 }
 
 /// Every module's shader and layouts.
@@ -237,6 +263,7 @@ fn build_kernel(device: &wgpu::Device, p: &Prepared, entry: &'static str) -> Ker
 }
 
 /// One worker of [`build_kernels`]: build kernels until none is left; the first error its scopes caught.
+#[cfg(not(target_arch = "wasm32"))]
 fn build_jobs(
     device: &wgpu::Device,
     jobs: &[(&Prepared, &'static str)],
@@ -385,6 +412,8 @@ pub(crate) fn stops_renderer(window: bool, error: &str) -> bool {
 thread_local! {
     /// Polls on this thread panic as wgpu's do once a Vulkan or DX12 device is lost (#1858).
     static SIMULATED_LOST_POLL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Readbacks on this thread never get an answer, as from a browser's stuck GPU process.
+    static SIMULATED_STUCK_READBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Waits on this thread time out as wgpu's do while the GPU is still busy.
     static SIMULATED_SLOW_GPU: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -410,6 +439,7 @@ static RETIRED_BYTES: AtomicU64 = AtomicU64::new(0);
 /// Other failures that retire the GPU leave the device usable for releasing its buffers.
 static DEVICE_LOST: AtomicBool = AtomicBool::new(false);
 /// Whether wgpu reported the render device lost.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn device_lost() -> bool {
     DEVICE_LOST.load(Ordering::Acquire)
 }
@@ -571,6 +601,7 @@ fn module_source(m: &Module, consts: &str) -> String {
 impl Gpu {
     /// Create a device on the best available adapter (no software adapter unless
     /// `LIGHTCRAFT_GPU_ALLOW_SOFTWARE`), or why there is none.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn new(backends: wgpu::Backends) -> Result<Gpu, String> {
         // the card LIGHTCRAFT_GPU_ADAPTER names, else the high-performance one
         let (_instance, adapter) = crate::backend::compute_adapter(backends)?;
@@ -594,13 +625,37 @@ impl Gpu {
         Gpu::with_device(device, queue, info, limits, false)
     }
 
+    /// A device of its own in a browser (in a page or a Web Worker), or why there is none.
+    #[cfg(target_arch = "wasm32")]
+    pub async fn request() -> Result<Gpu, String> {
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = wgpu::Backends::BROWSER_WEBGPU;
+        let request = craft_gpu_device::Request { label: Some("lightcraft"), ..Default::default() };
+        let opened = craft_gpu_device::open_async(&wgpu::Instance::new(desc), None, &craft_gpu_device::Preference::Auto, &request)
+            .await
+            .map_err(|e| format!("no WebGPU device: {e}"))?;
+        let (device, queue) = (opened.device, opened.queue);
+        let mut info = opened.adapter.get_info();
+        if info.name.is_empty() {
+            // (a browser may keep the adapter's name to itself)
+            info.name = "WebGPU".into();
+        }
+        let limits = capped(device.limits(), None);
+        enough_bindings(&info, &limits)?;
+        let started = web_time::Instant::now();
+        let kernels = build_kernels(&device).await.map_err(|e| format!("{}: kernels failed to build ({e})", info.name))?;
+        Ok(Gpu::assemble(device, queue, info, limits, false, kernels, started.elapsed().as_millis()))
+    }
+
     /// The renderer on the window's device ([`crate::adopt_window_device`]), within its limits
     /// lowered by `LIGHTCRAFT_GPU_LIMITS` as a device of its own would be.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn adopt(device: wgpu::Device, queue: wgpu::Queue, info: wgpu::AdapterInfo) -> Result<Gpu, String> {
         Gpu::adopt_capped(device, queue, info, limits_override())
     }
 
     /// [`Gpu::adopt`] with the limits override given (`LIGHTCRAFT_GPU_LIMITS`, parsed).
+    #[cfg(not(target_arch = "wasm32"))]
     fn adopt_capped(device: wgpu::Device, queue: wgpu::Queue, info: wgpu::AdapterInfo, cap: Option<(u64, u64)>) -> Result<Gpu, String> {
         let limits = capped(device.limits(), cap);
         Gpu::with_device(device, queue, info, limits, true)
@@ -608,9 +663,10 @@ impl Gpu {
 
     /// The renderer on an existing device: the window's (`window`, see [`crate::adopt_window_device`])
     /// or one [`Gpu::new`] created with `limits`. Builds the kernels (~0.4–2 s: not on the UI thread).
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn with_device(device: wgpu::Device, queue: wgpu::Queue, info: wgpu::AdapterInfo, limits: wgpu::Limits, window: bool) -> Result<Gpu, String> {
         enough_bindings(&info, &limits)?;
-        let started = std::time::Instant::now();
+        let started = web_time::Instant::now();
         let kernels = match build_kernels(&device) {
             Ok(kernels) => kernels,
             Err(e) => {
@@ -777,6 +833,7 @@ impl Gpu {
     /// Whether the GPU is still working on a render that timed out ([`FailKind::Timeout`]): the queue
     /// is ordered, so another render would only wait behind it. Never blocks. Once the process is ending
     /// the device is not asked again ([`crate::exit`]), and stays behind.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn behind(&self) -> bool {
         let mut late = self.late.lock().unwrap_or_else(|e| e.into_inner());
         if late.is_empty() {
@@ -1009,6 +1066,17 @@ impl Gpu {
             return zeros();
         };
         let slice = staging.0.slice(..size);
+        #[cfg(test)]
+        if SIMULATED_STUCK_READBACK.with(std::cell::Cell::get) {
+            std::future::pending::<()>().await;
+        }
+        #[cfg(target_arch = "wasm32")]
+        if let Err(e) = map_later(&slice).await {
+            let _ = index;
+            fail(FailKind::Fatal, format!("readback failed: {e}"));
+            return zeros();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         if let Err(f) = self.map_now(&slice, index) {
             fail(f.kind, f.reason);
             return zeros();
@@ -1041,6 +1109,7 @@ impl Gpu {
     }
 
     /// Map `slice` and wait for it: the copy into it was submission `index`.
+    #[cfg(not(target_arch = "wasm32"))]
     fn map_now(&self, slice: &wgpu::BufferSlice<'_>, index: wgpu::SubmissionIndex) -> Result<(), Failure> {
         let failed = |why: String| Failure { kind: FailKind::Fatal, reason: format!("readback failed: {why}") };
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1061,6 +1130,36 @@ impl Gpu {
             Err(e) => Err(failed(format!("map callback: {e}"))),
         }
     }
+}
+
+/// Map `slice` from a browser's event loop: ready once the map callback has run.
+#[cfg(target_arch = "wasm32")]
+fn map_later(slice: &wgpu::BufferSlice<'_>) -> impl Future<Output = Result<(), String>> + use<> {
+    use std::task::{Poll, Waker};
+    #[derive(Default)]
+    struct Mapped {
+        result: Option<Result<(), String>>,
+        waker: Option<Waker>,
+    }
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(Mapped::default()));
+    let theirs = shared.clone();
+    slice.map_async(wgpu::MapMode::Read, move |r| {
+        let mut m = theirs.lock().unwrap_or_else(|e| e.into_inner());
+        m.result = Some(r.map_err(|e| e.to_string()));
+        if let Some(w) = m.waker.take() {
+            w.wake();
+        }
+    });
+    std::future::poll_fn(move |cx| {
+        let mut m = shared.lock().unwrap_or_else(|e| e.into_inner());
+        match m.result.take() {
+            Some(r) => Poll::Ready(r),
+            None => {
+                m.waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    })
 }
 
 /// The finish kernel binds ten storage buffers (WebGPU promises eight).
@@ -1091,10 +1190,12 @@ fn copy_chunks_per_task(bytes: usize) -> usize {
 
 /// Longest wait for a render's GPU work: beyond it the render fails over to the CPU (drivers
 /// normally reset a hung GPU much sooner).
+#[cfg(not(target_arch = "wasm32"))]
 const READBACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Whether to turn down an adapter of `device_type`: a software rasterizer (llvmpipe / lavapipe,
 /// WARP) is slower than the CPU pipeline, so it is refused unless `allow_software`.
+#[cfg(not(target_arch = "wasm32"))]
 fn refuse_adapter(device_type: wgpu::DeviceType, allow_software: bool) -> bool {
     device_type == wgpu::DeviceType::Cpu && !allow_software
 }
@@ -1102,6 +1203,7 @@ fn refuse_adapter(device_type: wgpu::DeviceType, allow_software: bool) -> bool {
 /// `LIGHTCRAFT_GPU_ALLOW_SOFTWARE=1`: accept a software adapter. For tests on machines without a
 /// GPU (Mesa lavapipe on Linux, WARP on Windows), so the CPU ↔ GPU equivalence tests run there
 /// instead of skipping; the app never sets it (software rendering is slower than the CPU pipeline).
+#[cfg(not(target_arch = "wasm32"))]
 fn software_allowed() -> bool {
     std::env::var("LIGHTCRAFT_GPU_ALLOW_SOFTWARE").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
 }
@@ -1109,6 +1211,7 @@ fn software_allowed() -> bool {
 /// `LIGHTCRAFT_GPU_LIMITS`: lower the device limits, e.g. to reproduce a smaller adapter.
 /// `webgpu` / `downlevel` = 128 MiB storage bindings and 256 MiB buffers (the WebGPU defaults),
 /// `<n>` = n MiB storage bindings and 2n MiB buffers. Returns (binding bytes, buffer bytes).
+#[cfg(not(target_arch = "wasm32"))]
 fn limits_override() -> Option<(u64, u64)> {
     parse_limits(&std::env::var("LIGHTCRAFT_GPU_LIMITS").ok()?)
 }
@@ -1155,6 +1258,7 @@ fn poll_device(device: &wgpu::Device, t: wgpu::PollType) -> Result<Result<wgpu::
 }
 
 /// See [`crate::read_texture`].
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -1223,6 +1327,7 @@ pub(crate) fn read_texture(
     Ok(lightcraft_raster::Rgba8 { width, height, data })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn parse_limits(v: &str) -> Option<(u64, u64)> {
     let v = v.trim().to_ascii_lowercase();
     match v.as_str() {
@@ -1311,23 +1416,21 @@ pub(crate) fn take_failure() -> Option<Failure> {
 
 /// wgpu error scopes around a render: out-of-memory, validation and internal errors raised by
 /// this thread's calls are captured (instead of reaching the uncaptured-error handler) and fail
-/// the render.
+/// the render. Innermost first: a render given up drops them in this order, and wgpu panics on any other.
 pub(crate) struct ErrorScopes([wgpu::ErrorScopeGuard; 3]);
 
 impl ErrorScopes {
     pub fn push(g: &Gpu) -> ErrorScopes {
-        ErrorScopes([
-            g.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory),
-            g.device.push_error_scope(wgpu::ErrorFilter::Validation),
-            g.device.push_error_scope(wgpu::ErrorFilter::Internal),
-        ])
+        let oom = g.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let validation = g.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let internal = g.device.push_error_scope(wgpu::ErrorFilter::Internal);
+        ErrorScopes([internal, validation, oom])
     }
 
     /// Pop the scopes: the most telling error captured (out of memory first — an allocation
     /// failure makes later commands invalid too — then internal, then validation).
     pub async fn pop(self) -> Option<Failure> {
-        let [oom, validation, internal] = self.0;
-        // scopes pop in reverse order of their creation
+        let [internal, validation, oom] = self.0;
         let (internal, validation, oom) = (internal.pop(), validation.pop(), oom.pop());
         let (internal, validation, oom) = (internal.await, validation.await, oom.await);
         if let Some(e) = oom {
@@ -2032,6 +2135,49 @@ mod tests {
             println!("CHILD: skip: the renders found room anyway");
             return;
         }
+        println!("CHILD: survived");
+    }
+
+    /// Review of #7465: in a browser, a render can be given up while it waits for a readback, and one that is never
+    /// answered ends at its limit.
+    #[test]
+    fn a_render_waiting_for_a_readback_can_be_given_up() {
+        if let Err(why) = run_child("stuck_readback_child") {
+            lightcraft_testkit::skip!(Gpu, "{why}");
+        }
+    }
+
+    #[test]
+    #[ignore = "run in its own process by a_render_waiting_for_a_readback_can_be_given_up"]
+    fn stuck_readback_child() {
+        use std::future::{pending, ready};
+        if crate::device().is_none() {
+            println!("CHILD: no GPU");
+            return;
+        }
+        let src = std::sync::Arc::new(lightcraft_scenes::demo_library()[0].render(320, 200));
+        let (info, req) = (lightcraft_pipeline::SourceInfo::default(), lightcraft_pipeline::RenderRequest::fit(320, 200));
+        let settings = lightcraft_develop::DevelopSettings::default();
+        let stuck = |on| super::SIMULATED_STUCK_READBACK.with(|c| c.set(on));
+        let render = || {
+            let r = crate::web::try_render(&src, &info, &settings, &req, None, pending());
+            pollster::block_on(r).map(|_| ())
+        };
+        stuck(true);
+        {
+            let mut waiting = std::pin::pin!(crate::web::try_render(&src, &info, &settings, &req, None, pending()));
+            assert!(waiting.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_pending());
+            stuck(false);
+            for _ in 0..2 {
+                assert_eq!(render(), Err(crate::Fallback::NotTried), "one render at a time");
+            }
+        }
+        assert_eq!(render(), Ok(()));
+        stuck(true);
+        let late = pollster::block_on(crate::web::try_render(&src, &info, &settings, &req, None, ready(())));
+        assert!(matches!(late, Err(crate::Fallback::Failed(_))));
+        stuck(false);
+        assert_eq!(render(), Err(crate::Fallback::NotTried), "the next one doesn't wait for a stuck GPU");
         println!("CHILD: survived");
     }
 

@@ -123,6 +123,7 @@ mod move_folder;
 mod negative;
 mod offline;
 mod offline_mark;
+mod offload_gpu;
 mod open_lightroom;
 mod panel_keys;
 mod panel_restore;

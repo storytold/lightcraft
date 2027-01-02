@@ -11,7 +11,7 @@
 //! thumbnail memory cache checked before dispatch, and the thumbnail storage index
 //! ([`ThumbIndex`]) kept and pruned here. If no worker comes up, jobs run inline.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -22,7 +22,7 @@ use lightcraft_engine::pipeline::Rendered;
 use lightcraft_engine::pipeline::upright::Solved;
 use lightcraft_preview::{Hash128, PreviewCache};
 use lightcraft_raster::{Histogram, Rgba8};
-use lightcraft_ui_egui::render::{RenderOffload, Slot};
+use lightcraft_ui_egui::render::{OffloadGpu, RenderOffload, Slot};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 
@@ -74,6 +74,10 @@ pub fn worker_main(store: String) {
         let s = scope.clone();
         let onmessage = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |e: web_sys::MessageEvent| {
             let (s, b) = (s.clone(), backend.clone());
+            if let Some(on) = get(&e.data(), "useGpu").as_bool() {
+                use_gpu(s, on);
+                return;
+            }
             wasm_bindgen_futures::spawn_local(async move { handle(&s, b, e.data()).await });
         });
         scope.set_onmessage(Some(onmessage.as_ref().unchecked_ref()));
@@ -82,6 +86,54 @@ pub fn worker_main(store: String) {
         set(&ready, "ready", &true.into());
         let _ = scope.post_message(&ready);
     });
+}
+
+/// Draw on the GPU from the next job on, or no longer. The first time, the device is opened: until it is up, the CPU draws.
+fn use_gpu(scope: web_sys::DedicatedWorkerGlobalScope, on: bool) {
+    thread_local!(static STARTED: Cell<bool> = const { Cell::new(false) });
+    lightcraft_gpu::set_enabled(on);
+    if !on || STARTED.replace(true) {
+        return;
+    }
+    wasm_bindgen_futures::spawn_local(async move {
+        let started = lightcraft_gpu::web::start().await;
+        match &started {
+            Ok(name) => log::info!("render worker: renders on the GPU ({name})"),
+            Err(e) => log::info!("render worker: renders on the CPU: {e}"),
+        }
+        report_gpu(&scope, started);
+    });
+}
+
+/// Tell the page what its Settings show: the adapter, or why the CPU draws.
+fn report_gpu(scope: &web_sys::DedicatedWorkerGlobalScope, state: Result<String, String>) {
+    let msg = Object::new();
+    match state {
+        Ok(name) => set(&msg, "gpuName", &name.into()),
+        Err(why) => set(&msg, "gpuError", &why.into()),
+    }
+    let _ = scope.post_message(&msg);
+}
+
+/// Longest wait for a render on the GPU (they take a fraction of a second): then the CPU draws it, and what comes after.
+const GPU_LIMIT_MS: i32 = 20_000;
+
+/// Wait `ms`, from the first poll on. Dropped earlier, it leaves no timer behind, and nothing else: a `JsFuture`
+/// (its callbacks and the waker) is only freed once its promise settles, so that is done here too.
+async fn sleep(scope: &web_sys::DedicatedWorkerGlobalScope, ms: i32) {
+    struct Timer<'a>(&'a web_sys::DedicatedWorkerGlobalScope, i32, js_sys::Function);
+    impl Drop for Timer<'_> {
+        fn drop(&mut self) {
+            self.0.clear_timeout_with_handle(self.1);
+            let _ = self.2.call0(&JsValue::NULL);
+        }
+    }
+    let mut timer = None;
+    let done = js_sys::Promise::new(&mut |resolve, _| {
+        timer = scope.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms).ok().map(|id| Timer(scope, id, resolve));
+    });
+    let _ = wasm_bindgen_futures::JsFuture::from(done).await;
+    drop(timer);
 }
 
 /// Run one job message and post the result.
@@ -126,7 +178,22 @@ async fn handle(scope: &web_sys::DedicatedWorkerGlobalScope, backend: Option<Bac
             },
             None => None,
         };
-        let (rendered, solved, shape) = CORE.with(|c| c.borrow_mut().render_decoded(&job, original.as_deref()))?;
+        let prepared = CORE.with(|c| c.borrow_mut().prepare(&job, original.as_deref()))?;
+        let rendered = match prepared.render_gpu(&job, sleep(scope, GPU_LIMIT_MS)).await {
+            Ok(r) => {
+                set(&out, "gpu", &true.into());
+                r
+            }
+            Err(_) => {
+                // (also when it was not tried: the device may have been lost between two jobs)
+                if let Some(why) = lightcraft_gpu::web::stopped() {
+                    report_gpu(scope, Err(why));
+                }
+                prepared.render(&job)?
+            }
+        };
+        let solved = prepared.solved(&job);
+        let shape = prepared.shape;
         set(&out, "keepView", &CORE.with(|c| c.borrow().keeps_view(&job)).into());
         let mut stored = 0;
         if let (Some(b), Some(key)) = (&backend, job.thumb_key())
@@ -199,6 +266,18 @@ struct W {
     busy: Option<Busy>,
     /// The imported profiles the worker holds, as it holds them (see [`ProfileSlots`]).
     profiles: ProfileSlots<()>,
+    /// The adapter its GPU device runs on, or why it has none; `None` until it said.
+    gpu: Option<Result<String, String>>,
+}
+
+impl W {
+    fn tell_gpu(&self, on: bool) {
+        let msg = Object::new();
+        set(&msg, "useGpu", &on.into());
+        if let Err(e) = self.worker.post_message(&msg) {
+            log::warn!("render worker: {e:?}");
+        }
+    }
 }
 
 impl W {
@@ -228,6 +307,10 @@ struct Inner {
     remote_done: u64,
     inline_done: u64,
     inline_this_frame: bool,
+    /// Of `remote_done`, those drawn on the GPU.
+    gpu_done: u64,
+    /// Whether the workers may draw on the GPU (Settings ▸ Performance).
+    gpu: bool,
 }
 
 impl Inner {
@@ -284,6 +367,8 @@ impl Workers {
             remote_done: 0,
             inline_done: 0,
             inline_this_frame: false,
+            gpu_done: 0,
+            gpu: false,
         })));
         let module = get(&js_sys::global(), "lightcraftModule");
         if module.is_undefined() {
@@ -330,7 +415,7 @@ impl Workers {
                 failed += 1;
                 continue;
             }
-            w.0.borrow_mut().workers.push(W { worker, ready: false, dead: false, busy: None, profiles: ProfileSlots::default() });
+            w.0.borrow_mut().workers.push(W { worker, ready: false, dead: false, busy: None, profiles: ProfileSlots::default(), gpu: None });
             slots.commit();
             failed = 0;
         }
@@ -375,6 +460,17 @@ impl Workers {
         let Some(w) = g.workers.get_mut(i) else { return };
         if get(&data, "ready").is_truthy() {
             w.ready = true;
+            if g.gpu {
+                w.tell_gpu(true);
+            }
+            return;
+        }
+        if let Some(name) = get(&data, "gpuName").as_string() {
+            w.gpu = Some(Ok(name));
+            return;
+        }
+        if let Some(why) = get(&data, "gpuError").as_string() {
+            w.gpu = Some(Err(why));
             return;
         }
         let id = get(&data, "id").as_f64().unwrap_or(-1.0) as u32;
@@ -438,6 +534,7 @@ impl Workers {
             });
         }
         g.remote_done += 1;
+        g.gpu_done += u64::from(get(&data, "gpu").is_truthy());
         let mut slide_photo = None;
         let rendered = match (rendered, &b.slide) {
             (Ok(mut r), Some(slide)) => {
@@ -480,6 +577,11 @@ impl Workers {
         Some(g.index.to_json())
     }
 
+    /// Jobs the workers drew on the GPU.
+    pub fn gpu_jobs(&self) -> u64 {
+        self.0.borrow().gpu_done
+    }
+
     /// (workers alive, workers ready, jobs done remotely, jobs done inline).
     pub fn stats(&self) -> (usize, usize, u64, u64) {
         let g = self.0.borrow();
@@ -496,6 +598,35 @@ impl Workers {
 }
 
 impl RenderOffload for Workers {
+    fn set_gpu(&mut self, on: bool) {
+        let mut g = self.0.borrow_mut();
+        if std::mem::replace(&mut g.gpu, on) != on {
+            // (one that is not ready yet is told when it is)
+            g.workers.iter().filter(|w| w.ready && !w.dead).for_each(|w| w.tell_gpu(on));
+        }
+    }
+
+    fn gpu(&self) -> Option<OffloadGpu> {
+        let g = self.0.borrow();
+        if !g.gpu {
+            return Some(OffloadGpu::Off);
+        }
+        let mut failed = None;
+        let mut starting = false;
+        for w in g.workers.iter().filter(|w| !w.dead) {
+            match &w.gpu {
+                Some(Ok(name)) => return Some(OffloadGpu::On(name.clone())),
+                Some(Err(why)) => failed = Some(why.clone()),
+                None => starting = true,
+            }
+        }
+        Some(match failed {
+            _ if starting => OffloadGpu::Starting,
+            Some(why) => OffloadGpu::Failed(why),
+            None => OffloadGpu::Failed("no render worker is running".into()),
+        })
+    }
+
     fn try_start(&mut self, slot: Slot, job: RenderJob) -> Option<RenderJob> {
         let mut g = self.0.borrow_mut();
         let g = &mut *g;

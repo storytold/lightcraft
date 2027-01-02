@@ -789,10 +789,12 @@ pub(crate) fn release_shared_source() {
 }
 
 /// Device bytes of the shared big source, 0 when there is none.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn shared_source_bytes() -> usize {
     SHARED_SOURCE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |(_, b)| b.len * 4)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn source_uploads() -> u64 {
     SOURCE_UPLOADS.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -938,6 +940,7 @@ pub struct DisplayCorrection<'a> {
     pub curves: Option<&'a [[u8; 256]; 3]>,
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) enum Presentation<'a> {
     Pixels,
     Unprofiled,

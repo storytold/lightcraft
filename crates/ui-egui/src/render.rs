@@ -366,6 +366,23 @@ pub trait RenderOffload {
     fn try_start(&mut self, slot: Slot, job: RenderJob) -> Option<RenderJob>;
     /// Finished jobs since the last call: (slot, result, run time in ms).
     fn finished(&mut self) -> Vec<(Slot, RenderResult, f64)>;
+    /// Allow or forbid the GPU for the jobs started from now on (called every frame).
+    fn set_gpu(&mut self, _on: bool) {}
+    /// Whether the jobs are drawn on the GPU; `None` for an offload that has no say in it.
+    fn gpu(&self) -> Option<OffloadGpu> {
+        None
+    }
+}
+
+/// See [`RenderOffload::gpu`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OffloadGpu {
+    Off,
+    Starting,
+    /// The adapter's name.
+    On(String),
+    /// Why the CPU draws instead.
+    Failed(String),
 }
 
 /// A job's result as the pool hands it back: the render and its texture pixels, converted on the
@@ -1360,6 +1377,16 @@ impl Renderer {
     /// Run jobs through `offload` from now on (instead of the job pool / inline).
     pub fn set_offload(&mut self, offload: Box<dyn RenderOffload>) {
         self.offload = Some(offload);
+    }
+
+    pub(crate) fn set_offload_gpu(&mut self, on: bool) {
+        if let Some(off) = self.offload.as_mut() {
+            off.set_gpu(on);
+        }
+    }
+
+    pub(crate) fn offload_gpu(&self) -> Option<OffloadGpu> {
+        self.offload.as_ref()?.gpu()
     }
 
     fn is_queued(&self, slot: Slot) -> bool {

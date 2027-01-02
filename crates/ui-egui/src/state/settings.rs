@@ -150,6 +150,9 @@ pub struct AppSettings {
     pub wb_close_after_pick: bool,
     /// GPU rendering allowed (`app.gpu`).
     pub gpu: bool,
+    /// The same choice in a browser, where the render workers draw. Not `gpu`: browsers have that saved as on
+    /// from when it did nothing there.
+    pub web_gpu: bool,
     /// The first start on an older AMD graphics card on macOS has turned GPU rendering off once
     /// (it has frozen such Macs, #5813, #5951); from then on the `gpu` choice is the user's.
     pub older_amd_checked: bool,
@@ -304,6 +307,7 @@ impl Default for AppSettings {
             wb_sample_size: lightcraft_engine::wb_sample::SIZE_DEFAULT,
             wb_close_after_pick: true,
             gpu: true,
+            web_gpu: false,
             older_amd_checked: false,
             compose_window: false,
             preview_limit: 0,

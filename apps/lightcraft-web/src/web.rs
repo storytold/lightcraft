@@ -941,7 +941,7 @@ impl WebApp {
             "dirty": self.pending_writes(),
             "flushing": self.flushing.get(),
             "saveError": self.files.error(),
-            "workers": {"alive": alive, "ready": ready, "remoteJobs": remote, "inlineJobs": inline},
+            "workers": {"alive": alive, "ready": ready, "remoteJobs": remote, "inlineJobs": inline, "gpuJobs": self.workers.as_ref().map_or(0, Workers::gpu_jobs)},
             "originalsInMemory": orig_n,
             "originalBytesInMemory": orig_bytes,
             "renderQueue": self.app.renderer.queued(),

@@ -197,6 +197,12 @@ are the same in every version, so serve them with `Cache-Control: no-cache` (not
   storage itself, keeps decoded sources and the loupe's stage cache, renders, and transfers the
   RGBA bytes back. Jobs for a photo go back to the worker that decoded it. This needs no wasm
   threads or `SharedArrayBuffer`. If no worker starts, rendering falls back to the main thread.
+- **Rendering on the GPU.** Off until *Settings ▸ Performance ▸ Use the GPU for rendering* is ticked (saved as
+  `webGpu`, apart from the desktop's choice). Each render worker then opens a WebGPU device and tries the GPU
+  first ([gpu-pipeline.md](gpu-pipeline.md)). Without WebGPU, before the device is ready, or when a render can't
+  run there, the CPU draws as usual. A worker whose GPU leaves a render unanswered for 20 s draws on the CPU
+  from then on. `web.stats` → `workers.gpuJobs` counts what the GPU drew. `app.gpu` reads and sets this same
+  choice, and never waits for the device: while it starts, `available` is null.
 - **Every develop control** (sliders, curves, mixer, grading, masking, crop…) works as it does
   on the desktop, since it's the same crate.
 - **Export downloads the file.** *Export…* (<kbd>⇧⌘E</kbd>) runs the same `app.export` path as
