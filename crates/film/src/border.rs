@@ -206,9 +206,9 @@ fn window_angle(mask: &[bool], w: usize, h: usize, win: Window, holder: [bool; 4
 // ---- film base ---------------------------------------------------------------------------------
 
 /// The film base: the brightest flat band, running along a side just inside the window, that more
-/// than a line or two agree on. A bright band on one side can be bare light, but a darker band
-/// on just one side can be a flat sky. Only prefer the darker band when it spans at least two
-/// sides. For tinted light, also look for the colour of an orange mask relative to the light.
+/// than a line or two agree on. A bright band on one side can be bare light. Prefer a darker
+/// band across sides, looking for an orange mask relative to tinted light. For neutral light,
+/// accept a lone dark strip only if the picture is darker still.
 fn film_base(img: &Img, win: Window) -> Option<[f32; 3]> {
     let light = quantile(&img.luma.iter().copied().filter(|l| l.is_finite()).collect::<Vec<_>>(), 0.999);
     let mut rows: Vec<(f32, [f32; 3], usize)> = Vec::new();
@@ -245,13 +245,38 @@ fn film_base(img: &Img, win: Window) -> Option<[f32; 3]> {
     let film_beside = |r: &&(f32, [f32; 3], usize)| {
         r.0 > 0.2 * light && r.0 < 0.92 * best.0 && sides(r.0) >= 2 && (neutral || warmth(r.1) > MASKED * warmth(best.1))
     };
-    if best.0 > 0.9 * light
-        && sides(best.0) < 2
-        && let Some(film) = rows.iter().find(film_beside)
-    {
-        return Some(film.1);
+    if best.0 > 0.9 * light && sides(best.0) < 2 {
+        if let Some(film) = rows.iter().find(film_beside) {
+            return Some(film.1);
+        }
+        // A lone dark strip can be the rebate opposite bare light. If even the brightest
+        // such strip is too dim for the picture inside it, the others are too.
+        if neutral
+            && let Some(film) = rows.iter().find(|r| r.0 > 0.2 * light && r.0 < 0.5 * light && supported(r.0))
+            && picture_below(img, win, film.0)
+        {
+            return Some(film.1);
+        }
     }
     Some(best.1)
+}
+
+/// Away from the 12% rim searched for bands, nearly all of the picture should be denser
+/// than a proposed rebate. A flat sky can be dimmer than much of the picture.
+fn picture_below(img: &Img, win: Window, base: f32) -> bool {
+    let limit = base * (-CLEAR).exp();
+    let (mut total, mut dense) = (0usize, 0usize);
+    for y in win.lines(LEFT, 0.12) {
+        for x in win.lines(TOP, 0.12) {
+            if let Some(&l) = img.luma.get(y * img.w + x)
+                && l.is_finite()
+            {
+                total += 1;
+                dense += usize::from(l < limit);
+            }
+        }
+    }
+    total > 0 && dense * 20 >= total * 19
 }
 
 fn brightest(img: &Img, win: Window) -> [f32; 3] {
@@ -1469,6 +1494,23 @@ mod tests {
                 BASE
             } else {
                 [0.002; 3]
+            }
+        });
+        assert_finds(&scan, frame);
+    }
+
+    #[test]
+    fn bare_light_opposite_a_single_strip_of_black_and_white_film() {
+        let frame = [0.08, 0.15, 0.92, 0.85];
+        let scan = render(|_, u, v| {
+            if !inside(WINDOW, u, v) {
+                [0.002; 3]
+            } else if v < frame[1] {
+                [1.0; 3]
+            } else if inside(frame, u, v) {
+                [picture(u, v)[1] * 0.4 / BASE[1]; 3]
+            } else {
+                [0.4; 3]
             }
         });
         assert_finds(&scan, frame);
