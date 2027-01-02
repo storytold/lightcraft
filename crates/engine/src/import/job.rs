@@ -2170,7 +2170,12 @@ impl ImportJob {
     fn next_sidecar(&self, queue: &mut SidecarQueue, cancel: &std::sync::atomic::AtomicBool) -> Option<(PathBuf, String)> {
         if queue.ready.is_empty() {
             let end = (queue.at + SIDECAR_WINDOW).min(queue.paths.len());
-            let window = &queue.paths[queue.at..end];
+            let ahead = &queue.paths[queue.at..end];
+            // (sized first, several at once: the window ends where its bytes reach the budget)
+            let named: Vec<&Path> = ahead.iter().flatten().map(PathBuf::as_path).collect();
+            let mut sizes = super::files::at_once(&named, cancel, |f| std::fs::metadata(f).map_or(0, |m| m.len())).into_iter();
+            let lens: Vec<u64> = ahead.iter().map(|f| f.as_ref().and_then(|_| sizes.next().flatten()).unwrap_or(0)).collect();
+            let window = &ahead[..window_len(&lens, SIDECAR_WINDOW_BYTES)];
             let wanted: Vec<(usize, &Path)> = window.iter().enumerate().filter_map(|(i, f)| Some((i, f.as_deref()?))).collect();
             let read_one = |(_, f): &(usize, &Path)| {
                 #[cfg(test)]
@@ -2182,7 +2187,7 @@ impl ImportJob {
                 read[*i] = text.flatten().map(|text| (f.to_path_buf(), text));
             }
             queue.ready.extend(read);
-            queue.at = end;
+            queue.at += window.len();
         }
         queue.ready.pop_front().flatten()
     }
@@ -2235,6 +2240,23 @@ impl ImportJob {
 /// Sidecars read ahead of the planning of their files: a few times the files asked at once, so
 /// the reads of a window still overlap.
 pub(super) const SIDECAR_WINDOW: usize = 64;
+
+/// The most bytes of sidecars read ahead of the planning of their files; a sidecar over it is read
+/// on its own.
+pub(super) const SIDECAR_WINDOW_BYTES: u64 = 64 << 20;
+
+/// How many of the sidecars of sizes `lens` make a window: as many as fit in `budget` bytes, and
+/// at least one, so that a sidecar over the budget is still read, on its own.
+pub(super) fn window_len(lens: &[u64], budget: u64) -> usize {
+    let mut total = 0u64;
+    for (i, len) in lens.iter().enumerate() {
+        if total > 0 && total.saturating_add(*len) > budget {
+            return i;
+        }
+        total = total.saturating_add(*len);
+    }
+    lens.len()
+}
 
 /// The sidecars found for a batch, in the order of the files that were probed, whose text is read
 /// a window at a time by [`ImportJob::next_sidecar`].

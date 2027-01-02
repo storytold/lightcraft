@@ -395,6 +395,18 @@ fn a_batchs_sidecars_are_read_off_the_thread_that_plans_it() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Given sidecars of various sizes, when a window of reads is cut, then it ends where its bytes reach
+/// the budget, and a sidecar over the budget is a window of its own, not skipped.
+#[test]
+fn a_window_of_sidecar_reads_is_cut_by_bytes_and_an_oversized_one_stands_alone() {
+    use super::job::window_len;
+    assert_eq!(window_len(&[10, 10, 10], 100), 3, "small ones share a window");
+    assert_eq!(window_len(&[60, 60, 10], 100), 1, "the window ends before the one that would pass the budget");
+    assert_eq!(window_len(&[500, 1, 1], 100), 1, "an oversized one is read on its own");
+    assert_eq!(window_len(&[0, 0, 500, 1], 100), 3, "absent or empty ones cost nothing, and the oversized one still comes alone after them");
+    assert_eq!(window_len(&[], 100), 0);
+}
+
 /// Given more photos than one window of sidecar reads, with sidecars on either side of each window's
 /// edge, when the batch is handled, then each photo still gets its own sidecar.
 #[cfg(not(target_arch = "wasm32"))]
