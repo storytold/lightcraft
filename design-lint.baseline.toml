@@ -587,9 +587,6 @@ style-mutation = 1
 "literal-size/stroke" = 1
 style-mutation = 3
 
-["crates/ui-egui/src/panels/tests_named_person_actions.rs"]
-"literal-size/vec2" = 1
-
 ["crates/ui-egui/src/panels/topbar.rs"]
 "literal-size/vec2" = 9
 style-mutation = 1
@@ -603,27 +600,6 @@ style-mutation = 1
 
 ["crates/ui-egui/src/render.rs"]
 "raw-colour/const" = 2
-
-["crates/ui-egui/src/shortcuts/tests_clear_label.rs"]
-"literal-size/vec2" = 1
-
-["crates/ui-egui/src/shortcuts/tests_cull_feedback.rs"]
-"literal-size/vec2" = 1
-
-["crates/ui-egui/src/shortcuts/tests_culling_keys.rs"]
-"literal-size/vec2" = 1
-
-["crates/ui-egui/src/shortcuts/tests_enable_filters.rs"]
-"literal-size/vec2" = 1
-
-["crates/ui-egui/src/shortcuts/tests_filter_bar_key.rs"]
-"literal-size/vec2" = 1
-
-["crates/ui-egui/src/shortcuts/tests_flag_cycle.rs"]
-"literal-size/vec2" = 1
-
-["crates/ui-egui/src/shortcuts/tests_relative_ratings.rs"]
-"literal-size/vec2" = 1
 
 ["crates/ui-egui/src/softpaint.rs"]
 "raw-colour/const" = 1
@@ -678,21 +654,6 @@ style-mutation = 1
 
 ["crates/ui-egui/src/widgets/progress.rs"]
 "literal-size/stroke" = 1
-
-["crates/ui-egui/src/widgets/tests_hit_area.rs"]
-"literal-size/vec2" = 1
-
-["crates/ui-egui/src/widgets/tests_numeric_entry.rs"]
-"literal-size/vec2" = 1
-
-["crates/ui-egui/src/widgets/tests_slider_name.rs"]
-"literal-size/vec2" = 1
-
-["crates/ui-egui/src/widgets/tests_slider_reset.rs"]
-"literal-size/vec2" = 1
-
-["crates/ui-egui/src/widgets/tests_text_button.rs"]
-"literal-size/vec2" = 1
 
 ["crates/ui-egui/src/widgets/text_button.rs"]
 "literal-size/corner-radius" = 1

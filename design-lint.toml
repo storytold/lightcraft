@@ -5,3 +5,59 @@
 paths = ["crates/ui-egui/src", "apps/lightcraft/src", "apps/lightcraft-web/src"]
 include-tests = false
 deny-unused = true
+
+# Test modules: each is declared under `#[cfg(test)]` in its parent, which the checker at the pinned craft-libs rev
+# does not see (it knows `tests.rs`, `*_test.rs`, `*_tests.rs`, `tests/` and `benches/`). Remove these once it skips
+# `tests_*.rs` itself (storytold/craft-libs#13380).
+
+[[exempt]]
+path = "crates/ui-egui/src/panels/tests_named_person_actions.rs"
+reason = "test module, behind #[cfg(test)]"
+
+[[exempt]]
+path = "crates/ui-egui/src/shortcuts/tests_clear_label.rs"
+reason = "test module, behind #[cfg(test)]"
+
+[[exempt]]
+path = "crates/ui-egui/src/shortcuts/tests_cull_feedback.rs"
+reason = "test module, behind #[cfg(test)]"
+
+[[exempt]]
+path = "crates/ui-egui/src/shortcuts/tests_culling_keys.rs"
+reason = "test module, behind #[cfg(test)]"
+
+[[exempt]]
+path = "crates/ui-egui/src/shortcuts/tests_enable_filters.rs"
+reason = "test module, behind #[cfg(test)]"
+
+[[exempt]]
+path = "crates/ui-egui/src/shortcuts/tests_filter_bar_key.rs"
+reason = "test module, behind #[cfg(test)]"
+
+[[exempt]]
+path = "crates/ui-egui/src/shortcuts/tests_flag_cycle.rs"
+reason = "test module, behind #[cfg(test)]"
+
+[[exempt]]
+path = "crates/ui-egui/src/shortcuts/tests_relative_ratings.rs"
+reason = "test module, behind #[cfg(test)]"
+
+[[exempt]]
+path = "crates/ui-egui/src/widgets/tests_hit_area.rs"
+reason = "test module, behind #[cfg(test)]"
+
+[[exempt]]
+path = "crates/ui-egui/src/widgets/tests_numeric_entry.rs"
+reason = "test module, behind #[cfg(test)]"
+
+[[exempt]]
+path = "crates/ui-egui/src/widgets/tests_slider_name.rs"
+reason = "test module, behind #[cfg(test)]"
+
+[[exempt]]
+path = "crates/ui-egui/src/widgets/tests_slider_reset.rs"
+reason = "test module, behind #[cfg(test)]"
+
+[[exempt]]
+path = "crates/ui-egui/src/widgets/tests_text_button.rs"
+reason = "test module, behind #[cfg(test)]"
