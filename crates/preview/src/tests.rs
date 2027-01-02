@@ -1171,6 +1171,48 @@ fn a_removal_leaves_a_picture_written_after_it_was_decided() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A write let through just before its photo left, and made only after the photo's removal was decided, leaves no
+/// file behind: dated after the decision, it would look like somebody's again.
+#[test]
+fn a_write_under_way_as_its_photo_leaves_leaves_no_file() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::channel;
+    use std::time::{Duration, SystemTime};
+    let dir = temp_dir("write-during-leave");
+    let cache = Arc::new(PreviewCache::with_disk(1 << 20, &dir, 1 << 20));
+    let (photo, key) = (7, hash_bytes(b"its picture"));
+    let (admitted, was_admitted) = channel();
+    let (go, may_go) = channel::<()>();
+    let writer = cache.clone();
+    let write = std::thread::spawn(move || {
+        // (stops between being let through and writing, holding the lock a write holds)
+        let stopped = AtomicBool::new(false);
+        writer.disk().unwrap().put_unless(key, &gradient(160, 100, 1), &|| {
+            let left = writer.photo_left(photo);
+            if !stopped.swap(true, Ordering::SeqCst) {
+                admitted.send(left).unwrap();
+                let _ = may_go.recv_timeout(Duration::from_secs(30));
+            }
+            left
+        })
+    });
+    assert!(!was_admitted.recv_timeout(Duration::from_secs(30)).unwrap(), "let through: the photo is there");
+    // (as the engine does when a photo leaves)
+    cache.leave([photo]);
+    let before = SystemTime::now();
+    cache.after_writes(Box::new(move |d| {
+        d.remove(&[key], before);
+    }));
+    // (a file system's clock may be some milliseconds behind: the write is dated after `before` for sure)
+    std::thread::sleep(Duration::from_millis(100));
+    go.send(()).unwrap();
+    let kept = write.join().unwrap();
+    assert!(cache.flush(Duration::from_secs(30)), "the removal has run");
+    assert!(cache.disk().unwrap().dims(key).is_none(), "no file of the photo that left");
+    assert!(!kept, "and the write says so");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A clear (or a retire, as another library opens) does not wait for work on the writer thread to finish: removing a
 /// folder's pictures on a network drive takes a while, and the clear comes from the interface thread.
 #[test]

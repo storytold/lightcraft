@@ -218,8 +218,8 @@ impl PreviewCache {
 
     /// Note that the photos `owners` left the library: writes of the jobs made for them are refused from now on
     /// ([`Self::put_for`], [`Self::put_deferred_for`]), until one comes back ([`Self::come_back`]) or the cache is
-    /// cleared. Their files are removed after this ([`Self::after_writes`]): a write let through before is on disk by
-    /// then, and goes too.
+    /// cleared. Their files are removed after this ([`Self::after_writes`]): a write under way now is refused before its
+    /// file has its name, or is on disk by then and goes too.
     pub fn leave(&self, owners: impl IntoIterator<Item = u64>) {
         self.left.lock().unwrap_or_else(|e| e.into_inner()).extend(owners);
     }
