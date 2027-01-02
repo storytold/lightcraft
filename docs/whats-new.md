@@ -22,6 +22,10 @@
   at the film's size. That helps most with 120 film in a holder that covers the film's edges, 35 mm film that fills the
   scan, and slides. Check the crop: some scans still get a wrong one or none (#6104).
 
+### Import from a camera over USB says what it left behind
+- Files that LightCraft can't import, such as video clips, stay on the camera. The import review and the messages now
+  say how many there were, as they do for a memory card, so you don't erase the card too soon (issue #7666).
+
 ### A converted negative keeps its highlights for the Edit panel
 - Tones that Convert Negative puts above white are no longer lost: lowering Exposure or Highlights in Edit brings them
   back. They roll off softly into white, and an HDR edit shows them as highlights.
