@@ -1680,6 +1680,9 @@ pub(crate) struct PendingCropReset {
     pub(crate) library: u64,
     pub(crate) interaction: u64,
     pub(crate) photo: lightcraft_catalog::PhotoId,
+    /// The interaction's cancel comes back to a cropped photo: a cancel that finds it uncropped was restored from a
+    /// commit made after the Reset.
+    pub(crate) restores_crop: bool,
 }
 
 /// The engine interaction a UI gesture began, so the gesture cancels only that one. An automation client can

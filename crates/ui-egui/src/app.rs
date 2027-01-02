@@ -669,12 +669,19 @@ impl LightcraftApp {
         };
         let redo_relink = id == "edit.redo" && self.session.redo_is_relink();
         let reset_photo = if id == "crop.reset" { self.session.active() } else { None };
-        let reset_preview = self.session.interaction.as_ref().filter(|i| Some(i.photo) == reset_photo).map(|i| PendingCropReset {
-            library: self.session.library_generation(),
-            interaction: i.serial,
-            photo: i.photo,
-        });
         let pending_reset = self.live_crop_reset();
+        let reset_preview = self.session.interaction.as_ref().filter(|i| Some(i.photo) == reset_photo).map(|i| {
+            // Cancelling comes back to the edit a command committed in the interaction, else to the settings it began with.
+            let restore = i.superseded.as_ref().map_or(&i.original, |(settings, _)| settings);
+            PendingCropReset {
+                library: self.session.library_generation(),
+                interaction: i.serial,
+                photo: i.photo,
+                // a Reset already made in this interaction keeps counting when a commit (Rotate) has since made it the restore point
+                restores_crop: restore.crop != lightcraft_develop::Crop::default()
+                    || pending_reset.is_some_and(|reset| reset.photo == i.photo && reset.restores_crop),
+            }
+        });
         // Auto Sync uses the selection at commit, which can also happen inside another command such as library.select.
         let reset_peers = reset_photo
             .filter(|_| reset_preview.is_none())
@@ -692,10 +699,10 @@ impl LightcraftApp {
         let library = self.session.library_generation();
         if self.live_crop_reset().is_none() {
             self.pending_crop_reset = None;
-            // The interaction is gone and was not cancelled: the command committed it, even if it then failed
-            // (`library.select` commits before it refuses a mode), so the reset stands.
-            if id != "develop.cancelInteraction"
-                && let Some(reset) = pending_reset.filter(|reset| reset.library == library)
+            // The interaction is gone: the command committed it, even if it then failed (`library.select` commits
+            // before it refuses a mode), so the reset stands. A cancel keeps it only when it comes back to a state that
+            // a commit made after the reset (Rotate), which still has the full frame of a photo that was cropped.
+            if let Some(reset) = pending_reset.filter(|reset| reset.library == library && (id != "develop.cancelInteraction" || reset.restores_crop))
                 && self.has_default_crop(reset.photo)
             {
                 self.record_crop_reset(reset.photo, &reset_peers);

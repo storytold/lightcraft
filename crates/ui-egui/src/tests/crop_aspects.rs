@@ -797,3 +797,18 @@ fn a_remembered_ratio_sent_in_another_number_form_keeps_the_reset_photos_full_fr
     assert_eq!(r["ok"], true, "{r}");
     assert!(h.app.crop_tool_preview().is_none(), "the same ratio in integers keeps the reset photo's full frame");
 }
+
+#[test]
+fn cancelling_after_a_commit_made_in_a_crop_reset_interaction_keeps_the_full_frame() {
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default());
+    let first = app.session.visible_cloned()[0];
+    app.run("library.select", json!({"ids": [first]})).unwrap();
+    app.run("crop.aspect", json!({"aspect": "1x1"})).unwrap();
+
+    app.run("develop.beginInteraction", json!({"label": "Crop"})).unwrap();
+    app.run("crop.reset", json!({})).unwrap();
+    app.run("photo.rotateRight", json!({})).unwrap();
+    app.run("develop.cancelInteraction", json!({})).unwrap();
+    assert_eq!(app.session.develop_of(first).unwrap().crop, lightcraft_develop::Crop::default(), "cancel comes back to the committed rotation");
+    assert!(app.crop_tool_preview().is_none(), "the reset the rotation committed keeps the full frame");
+}
