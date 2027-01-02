@@ -1065,6 +1065,23 @@ fn apply_container_move(workspace: &mut Workspace, action: Action<Panel>) -> Res
     Ok(())
 }
 
+fn move_closed_scope(workspace: &mut Workspace, panel: Panel, operation: DockOperation) -> Result<(), String> {
+    if matches!(&operation, DockOperation::Move { target, .. } if !workspace.layout().contains(target)) {
+        return Err(error(DockError::MissingTarget));
+    }
+    let mut next = workspace.clone();
+    set_visible(&mut next, panel, true)?;
+    let (reopened, original_places): (Vec<_>, Vec<_>) =
+        workspace.hidden().iter().filter(|(other, _)| *other != panel).cloned().partition(|(other, _)| next.layout().contains(other));
+    next.replace_hidden(original_places);
+    let action = operation.action(next.layout())?;
+    apply_dock_action(&mut next, action)?;
+    // A closed group can reopen together. Only the requested scope is being moved.
+    apply_all(&mut next, reopened.into_iter().map(|(other, _)| Action::close(other)).collect())?;
+    *workspace = next;
+    Ok(())
+}
+
 /// Applies one `ui.dock` command, returning the panel it selected for the window to show.
 fn run(workspace: &mut Workspace, params: &Value) -> Result<Option<Panel>, String> {
     validate(workspace)?;
@@ -1096,17 +1113,7 @@ fn run(workspace: &mut Workspace, params: &Value) -> Result<Option<Panel>, Strin
             }
             .filter(|panel| panel.scope().is_some() && !workspace.layout().contains(panel));
             if let Some(panel) = closed {
-                let mut next = workspace.clone();
-                let hidden_fellow = workspace.hidden().iter().find(|(hidden, _)| *hidden != panel && hidden.scope().is_some());
-                set_visible(&mut next, panel, true)?;
-                // A closed group can reopen together. Only the requested scope is being moved.
-                if let Some(&(fellow, _)) = hidden_fellow {
-                    set_visible(&mut next, fellow, false)?;
-                }
-                let action = operation.action(next.layout())?;
-                apply_dock_action(&mut next, action)?;
-                *workspace = next;
-                return Ok(None);
+                return move_closed_scope(workspace, panel, operation).map(|()| None);
             }
             operation.action(workspace.layout())?
         }
