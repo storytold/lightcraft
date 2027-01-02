@@ -1421,3 +1421,89 @@ fn a_photo_that_joins_the_folder_while_it_is_synchronized_keeps_its_edits() {
     assert_eq!(s.catalog.photo(c).unwrap().rating, 2, "{r:?}");
     assert_eq!((r.read, r.failed.len()), (0, 1), "and the report says so: {r:?}");
 }
+
+/// If a photo is relinked to a newly discovered file while a synchronize is running, the import
+/// commit checks the current catalog for its path and does not add a second photo record (#6826).
+#[test]
+fn relinking_to_a_new_file_during_synchronize_does_not_add_it_twice() {
+    let dir = Scratch::new("relink-new-mid");
+    let mut s = library(&dir);
+    let c_path = dir.path("trip/c.png");
+    let d_path = dir.path("trip/d.png");
+    write_png(&c_path, 3);
+    write_png(&d_path, 4);
+    let b = s.catalog.photos().find(|p| p.file_name == "b.png").unwrap().id;
+    let choice = crate::sync::SyncChoice { import_new: true, relink_moved: false, remove_missing: false, read_metadata: false };
+    let (steps, mut commit) = readied(&mut s, &dir, choice);
+    // Use `relink_op` so `b`'s stored hash remains `b.png`'s, proving the path check catches it.
+    s.execute_fn("test.relink", |s| s.commit("Relink", crate::cmd::missing::relink_op(b, &c_path)).map(|()| Value::Null)).unwrap();
+    for step in steps {
+        commit.apply(&mut s, step);
+    }
+    let r = commit.finish(&mut s);
+    let at_c: Vec<_> = s.catalog.photos().filter(|p| p.library_file() == Some(c_path.as_str())).map(|p| p.id).collect();
+    let at_d: Vec<_> = s.catalog.photos().filter(|p| p.library_file() == Some(d_path.as_str())).map(|p| p.id).collect();
+    assert_eq!(at_c, [b], "only the relinked photo references c.png: {r:?}");
+    assert_eq!(at_d.len(), 1, "the unrelated new file is still imported: {r:?}");
+    assert_eq!((r.imported, r.failed.len()), (1, 0), "{r:?}");
+}
+
+/// If a newly discovered file is browsed in Local after `SyncWork::run` and before `SyncCommit::apply`,
+/// the commit promotes that same Local record into My Photos instead of skipping it as a duplicate (#6830).
+#[test]
+fn browsing_a_new_file_during_synchronize_promotes_it() {
+    let dir = Scratch::new("browse-new-mid");
+    let mut s = library(&dir);
+    let c_path = dir.path("trip/c.png");
+    write_png(&c_path, 3);
+    let choice = crate::sync::SyncChoice { import_new: true, relink_moved: false, remove_missing: false, read_metadata: false };
+    let (steps, mut commit) = readied(&mut s, &dir, choice);
+    s.execute("library.browse", &json!({"path": dir.path("trip")})).unwrap();
+    let browsed = s.catalog.photos().find(|p| matches!(&p.source, lightcraft_catalog::Source::File { path } if path == &c_path)).unwrap();
+    assert!(browsed.local, "browse created a Local record before commit");
+    let browsed_id = browsed.id;
+    for step in steps {
+        commit.apply(&mut s, step);
+    }
+    let r = commit.finish(&mut s);
+    let at_c: Vec<_> = s.catalog.photos().filter(|p| p.library_file() == Some(c_path.as_str())).collect();
+    assert_eq!(at_c.len(), 1, "no duplicate record created: {r:?}");
+    assert_eq!(at_c[0].id, browsed_id, "same browsed record promoted: {r:?}");
+    assert!(at_c[0].in_library() && !at_c[0].local, "promoted into My Photos: {r:?}");
+    assert_eq!((r.imported, r.failed.len()), (1, 0), "{r:?}");
+}
+
+/// If a newly discovered file is replaced with different bytes after `SyncWork::run` and before
+/// `library.browse` creates a Local record, the stale prepared metadata must not overwrite the
+/// newer Local record's dimensions or hash (#6830).
+#[test]
+fn replacing_a_prepared_png_before_browsing_does_not_overwrite_newer_local_facts() {
+    let dir = Scratch::new("replace-before-browse");
+    let mut s = library(&dir);
+    let c_path = dir.path("trip/c.png");
+    write_png(&c_path, 3);
+    let choice = crate::sync::SyncChoice { import_new: true, relink_moved: false, remove_missing: false, read_metadata: false };
+    let (steps, mut commit) = readied(&mut s, &dir, choice);
+    // Replace c.png with a different-sized PNG before browsing it into Local.
+    let (w, h) = (40usize, 30usize);
+    let data: Vec<[u8; 4]> = (0..w * h).map(|i| [(i % w * 5) as u8, (i / w * 7) as u8, 9, 255]).collect();
+    let img = lightcraft_raster::Rgba8 { width: w, height: h, data };
+    let bytes = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+    std::fs::write(&c_path, bytes).unwrap();
+    s.execute("library.browse", &json!({"path": dir.path("trip")})).unwrap();
+    let browsed = s.catalog.photos().find(|p| matches!(&p.source, lightcraft_catalog::Source::File { path } if path == &c_path)).unwrap();
+    assert!(browsed.local, "browse created a Local record before commit");
+    let browsed_id = browsed.id;
+    let newer_dims = (browsed.width, browsed.height);
+    let newer_hash = browsed.content_hash.clone();
+    assert_eq!(newer_dims, (40, 30));
+    for step in steps {
+        commit.apply(&mut s, step);
+    }
+    let r = commit.finish(&mut s);
+    let p = s.catalog.photo(browsed_id).unwrap();
+    assert_eq!((r.imported, r.failed.len()), (0, 1), "{r:?}");
+    assert!(p.local, "stale prepared metadata must not promote replaced file: {r:?}");
+    assert_eq!((p.width, p.height), newer_dims, "newer dimensions must stay intact");
+    assert_eq!(p.content_hash, newer_hash, "newer hash must stay intact");
+}
