@@ -1396,12 +1396,59 @@ mod tests {
         }
     }
 
+    /// A directory this test made, only its user's. Dropped, also when the test fails, it is removed with
+    /// what is in it, which ends the processes that wait for that.
     #[cfg(unix)]
-    pub(super) fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("xtask-deadline-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    pub(super) struct Scratch(PathBuf);
+
+    #[cfg(unix)]
+    impl Scratch {
+        pub(super) fn new(name: &str) -> Self {
+            let base = std::env::temp_dir().join(format!("xtask-deadline-{name}-{}", std::process::id()));
+            Self::first_free((0..).map(|n: u32| base.with_added_extension(n.to_string())))
+        }
+
+        /// The first of `candidates` that nobody has made yet: one that exists, a link included, is left alone.
+        fn first_free(mut candidates: impl Iterator<Item = PathBuf>) -> Self {
+            use std::os::unix::fs::DirBuilderExt;
+            let made = candidates.find(|dir| match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+                Ok(()) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+                Err(e) => panic!("{}: {e}", dir.display()),
+            });
+            Self(made.unwrap())
+        }
+    }
+
+    #[cfg(unix)]
+    impl std::ops::Deref for Scratch {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// One left by an earlier process with this one's id, say, is neither used nor removed.
+    #[cfg(unix)]
+    #[test]
+    fn a_scratch_directory_is_never_one_that_exists() {
+        let parent = Scratch::new("scratch");
+        let (taken, free) = (parent.join("taken"), parent.join("free"));
+        std::fs::create_dir(&taken).unwrap();
+        std::fs::write(taken.join("sentinel"), b"sentinel").unwrap();
+        let made = Scratch::first_free([taken.clone(), free.clone()].into_iter());
+        assert_eq!(*made, *free);
+        drop(made);
+        assert!(!free.exists(), "the one made here is removed");
+        assert_eq!(std::fs::read(taken.join("sentinel")).unwrap(), b"sentinel");
     }
 
     #[cfg(unix)]
@@ -1414,7 +1461,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_hung_binary_is_killed_with_the_processes_it_started_and_named() {
-        let dir = scratch("hung");
+        let dir = Scratch::new("hung");
         let pipe = dir.join("grandchild");
         let grandchild = Lifeline::new(&pipe);
         // a "test binary" that reports one test, warns about another, starts a grandchild and hangs;
@@ -1435,13 +1482,12 @@ mod tests {
         assert!(shown.starts_with(&format!("timed out after 2 s: fake (sh)\n  killed it and {killed}")), "{shown}");
         assert!(shown.contains("no result from 1 other test(s) of 3") && shown.ends_with("(0 for none)"), "c, from --list: {shown}");
         assert!(grandchild.ends(), "the sleep it started was killed too");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
     #[test]
     fn a_process_that_outlived_its_parent_is_killed_too() {
-        let dir = scratch("orphan");
+        let dir = Scratch::new("orphan");
         let pipe = dir.join("orphan");
         let orphan = Lifeline::new(&pipe);
         // the subshell starts a sleep and exits: the sleep is reparented, no longer a descendant
@@ -1453,7 +1499,6 @@ mod tests {
         let killed = shown.get(1).cloned().unwrap_or_default();
         assert!(needs_guard() || (killed.contains("2 process(es)") && killed.contains("reparented ones too")), "{killed}");
         assert!(!killed.contains("still alive"), "{killed}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(target_os = "linux")]
@@ -1475,7 +1520,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_list_run_that_hangs_is_bounded_and_killed() {
-        let dir = scratch("list");
+        let dir = Scratch::new("list");
         let pipe = dir.join("list");
         let started = Lifeline::new(&pipe);
         // closes its stdout, so the output is done, but never exits
@@ -1484,7 +1529,6 @@ mod tests {
         assert!(list_tests(sh(&script), Duration::from_secs(1), LIST_MAX_BYTES).is_none());
         assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
         assert!(started.ends(), "what it started was killed");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A `--list` run that exits but leaves a process holding its output: past the deadline that
@@ -1492,7 +1536,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn what_an_exited_list_run_left_behind_is_killed() {
-        let dir = scratch("list-left");
+        let dir = Scratch::new("list-left");
         let (hung, cut) = (dir.join("hung"), dir.join("cut"));
         let (hung_sleep, cut_sleep) = (Lifeline::new(&hung), Lifeline::new(&cut));
         // (the script opens the pipe before it goes on: a sleep killed before it opened its own end never started)
@@ -1505,7 +1549,6 @@ mod tests {
         let script = format!("exec 3>'{}'; sleep 300 & i=0; while [ $i -lt 1000 ]; do echo \"t$i: test\"; i=$((i+1)); done; exit 0", cut.display());
         assert!(list_tests(sh(&script), MIN, 1000).is_some_and(|l| l.cut));
         assert!(cut_sleep.ends(), "the sleep of a cut list was killed");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
@@ -1562,7 +1605,7 @@ mod tests {
             echo '     Running tests/it/main.rs (target/debug/deps/it-2)' >&2; echo 'running 0 tests'";
         assert_eq!(run_cargo_tests(sh(script), Some(Duration::from_millis(500))), Ok(()));
 
-        let dir = scratch("cargo");
+        let dir = Scratch::new("cargo");
         let pipe = dir.join("binary");
         let binary = Lifeline::new(&pipe);
         let script = format!(
@@ -1575,7 +1618,6 @@ mod tests {
         assert!(shown.first().is_some_and(|l| l.starts_with("timed out after 2 s: tests/it/main.rs")), "{shown:?}");
         assert_eq!(err, "timed out after 2 s (still running: slow): tests/it/main.rs (target/debug/deps/it-2)");
         assert!(binary.ends(), "the test binary cargo started was killed too");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
@@ -1612,7 +1654,7 @@ mod tests {
     #[test]
     fn only_a_test_binary_cargo_built_is_started_for_the_report() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = scratch("decoy");
+        let dir = Scratch::new("decoy");
         let (helper, helper_ran, app_ran) = (dir.join("helper"), dir.join("helper.ran"), dir.join("app.ran"));
         std::fs::write(&helper, format!("#!/bin/sh\necho > '{}'\n", helper_ran.display())).unwrap();
         std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1646,7 +1688,7 @@ mod tests {
         std::fs::write(dir.join("tests/it.rs"), tests).unwrap();
         let cargo = |args: &[&str]| {
             let mut c = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
-            c.args(["test", "--test", "it"]).args(args).current_dir(&dir);
+            c.args(["test", "--test", "it"]).args(args).current_dir(&*dir);
             for var in ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"] {
                 c.env_remove(var);
             }
@@ -1669,19 +1711,17 @@ mod tests {
         });
         assert!(!helper_ran.exists(), "the script was started");
         assert!(!app_ran.exists(), "the app was started");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
     #[test]
     fn a_nextest_run_is_not_timed_from_the_first_header_it_shows() {
-        let dir = scratch("nextest");
+        let dir = Scratch::new("nextest");
         // `sh nextest run`: a "cargo" that shows one test's libtest header, then runs past the limit
         std::fs::write(dir.join("nextest"), "echo 'running 1 test'; sleep 2").unwrap();
         let mut c = Command::new("sh");
-        c.args(["nextest", "run"]).current_dir(&dir);
+        c.args(["nextest", "run"]).current_dir(&*dir);
         assert_eq!(run_cargo_tests(c, Some(Duration::from_millis(300))), Ok(()));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A sink that keeps what it gets, and blocks a stdout write while `gate` is shut.
@@ -1751,9 +1791,7 @@ mod tests {
     fn output_after_the_run_ended_is_not_forwarded() {
         let gate = Arc::new((Mutex::new(true), std::sync::Condvar::new()));
         let (sink, got) = sink(gate);
-        let dir = std::env::temp_dir().join(format!("xtask-deadline-late-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = Scratch::new("late");
         let done = dir.join("done");
         let go = dir.join("go");
         // the leftover writes only once the test says so (after watch returned), waiting 20 s at most
@@ -1776,7 +1814,6 @@ mod tests {
         let got = got.lock().unwrap();
         assert_eq!((got.0.as_slice(), got.1.as_slice()), (&b"early\n"[..], &b"early\n"[..]), "what came during the drain only");
         assert!(held_open_note().contains("shows no more of it"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

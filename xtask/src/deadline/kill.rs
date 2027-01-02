@@ -736,6 +736,8 @@ pub(super) fn marked(entry: &str) -> Vec<u32> {
 
 #[cfg(test)]
 pub(super) mod tests {
+    #[cfg(target_os = "linux")]
+    use super::super::tests::Scratch;
     use super::*;
 
     #[test]
@@ -821,7 +823,7 @@ pub(super) mod tests {
     struct Cleanup {
         children: Vec<Child>,
         others: Vec<Held>,
-        dir: Option<std::path::PathBuf>,
+        dir: Option<Scratch>,
         pidfds: bool,
     }
 
@@ -860,9 +862,6 @@ pub(super) mod tests {
                 let _ = c.kill();
                 let _ = wait_for(c, Duration::from_secs(5));
             }
-            if let Some(dir) = &self.dir {
-                let _ = std::fs::remove_dir_all(dir);
-            }
         }
     }
 
@@ -870,11 +869,7 @@ pub(super) mod tests {
     /// held so the cleanup can kill it).
     #[cfg(target_os = "linux")]
     fn marked_sh(script: &str, name: &str, cleanup: &mut Cleanup) -> (u32, Marker, u32) {
-        let dir = std::env::temp_dir().join(format!("xtask-kill-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        cleanup.dir = Some(dir.clone());
-        let pidfile = dir.join("pid");
+        let pidfile = cleanup.dir.insert(Scratch::new(name)).join("pid");
         let mut c = std::process::Command::new("/bin/sh");
         c.args(["-c", &script.replace("PIDFILE", &pidfile.display().to_string())]).stdin(std::process::Stdio::null());
         let (child, marker) = super::super::spawn_marked(&mut c).unwrap();

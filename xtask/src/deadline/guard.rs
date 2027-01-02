@@ -123,7 +123,7 @@ impl Drop for Guard {
 
 #[cfg(test)]
 mod tests {
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use std::time::Duration;
 
     use super::super::kill::kill_run;
@@ -132,28 +132,9 @@ mod tests {
         Os, kill_run_with,
         tests::{NoPidfds, OuterProc},
     };
-    use super::super::tests::{Lifeline, MIN, scratch, sh};
+    use super::super::tests::{Lifeline, MIN, Scratch, sh};
     use super::super::{Clock, Contained, Ended, LIST_MAX_BYTES, Output, list_run, spawn_contained, watch_into};
     use super::*;
-
-    /// A test's scratch directory, removed also when the test fails: that ends what it started.
-    struct Scratch(PathBuf);
-
-    impl Scratch {
-        fn new(name: &str) -> Self {
-            Self(scratch(name))
-        }
-
-        fn join(&self, name: &str) -> PathBuf {
-            self.0.join(name)
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
 
     /// A background process for a script, which holds the [`Lifeline`] at `pipe` open. It creates
     /// `<pipe>.up` and runs until the pipe is removed, a minute at most.
@@ -265,7 +246,7 @@ mod tests {
             assert!(note.starts_with("killed it and all that was in its process group"), "{name}: {note}");
             assert!(left.ends(), "{name}: {note}");
 
-            let (left, start) = background(&dir.join(&format!("{name}-unguarded")));
+            let (left, start) = background(&dir.join(format!("{name}-unguarded")));
             let (mut child, mut run) = spawn_contained(&mut sh(&format!("{start} wait")), false).unwrap();
             run.unguarded = Some("refused by the test".to_owned());
             assert!(left.runs());
