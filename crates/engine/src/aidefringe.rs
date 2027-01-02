@@ -633,6 +633,8 @@ pub enum ForRender {
     Ready(Arc<Correction>, f32),
     /// Make the correction first (an export whose photo has none yet).
     Make(Box<Recipe>, f32),
+    /// Read the correction saved on disk under this key, and fail rather than make it (a render nobody asked for).
+    Stored(Option<PathBuf>, u64, f32),
 }
 
 impl ForRender {
@@ -641,6 +643,10 @@ impl ForRender {
         match self {
             ForRender::Ready(c, a) => Ok(c.apply(src, *a)),
             ForRender::Make(r, a) => Ok(r.make(&|_, _| {}, &AtomicBool::new(false))?.apply(src, *a)),
+            ForRender::Stored(path, key, a) => {
+                let stored = path.as_deref().and_then(|path| Correction::read(path, *key));
+                Ok(stored.ok_or(crate::export::NOT_DEFRINGED)?.apply(src, *a))
+            }
         }
     }
 
@@ -648,6 +654,7 @@ impl ForRender {
         match self {
             ForRender::Ready(c, _) => c.key,
             ForRender::Make(r, _) => r.key,
+            ForRender::Stored(_, key, _) => *key,
         }
     }
 }
@@ -683,6 +690,8 @@ pub struct State {
     epoch: Arc<Mutex<u64>>,
     /// Corrections in memory, most recently used last.
     ready: Vec<(PhotoId, Arc<Correction>)>,
+    /// Set while a render nobody asked for is set up: corrections on disk are left for its worker to read.
+    held_only: bool,
     /// Bumped whenever a correction arrives (renders made before it are stale).
     pub generation: u64,
     /// The models folder in place of [`models_dir`] (tests, hosts with their own).
@@ -726,6 +735,24 @@ impl Session {
         self.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.join(DIR))
     }
 
+    fn aidefringe_path(&self, key: u64) -> Option<PathBuf> {
+        self.aidefringe_dir().map(|d| d.join(format!("{key:016x}.lcadf")))
+    }
+
+    /// Run `f`, which sets up a render nobody asked for, without reading a correction from disk or loading the model on
+    /// this thread.
+    pub(crate) fn aidefringe_held_only<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.aidefringe.held_only = true;
+        let r = f(self);
+        self.aidefringe.held_only = false;
+        r
+    }
+
+    /// Whether photo `id`'s correction is in memory. Reads nothing, so a frame can ask.
+    pub fn aidefringe_held(&self, id: PhotoId) -> bool {
+        self.catalog.photo(id).is_some_and(|p| self.aidefringe_salt(p) != 0)
+    }
+
     /// Read which model is installed (at most every couple of seconds unless `force`).
     pub fn aidefringe_refresh(&mut self, force: bool) {
         let st = &mut self.aidefringe;
@@ -760,7 +787,7 @@ impl Session {
         let (sha, model) = self.aidefringe_loaded()?;
         let p = self.catalog.photo(id).ok_or("no such photo")?.clone();
         let key = key(&p, &sha);
-        let path = self.aidefringe_dir().map(|d| d.join(format!("{key:016x}.lcadf")));
+        let path = self.aidefringe_path(key);
         let source = self.media.source_ref_uncached(&p, SourceLevel::Full);
         let publish = Publish { epoch: self.aidefringe.epoch.clone(), at: self.aidefringe_epoch() };
         Ok(Recipe { photo: id, key, source, info: self.source_info(id), model, path, publish })
@@ -785,8 +812,10 @@ impl Session {
             st.ready.push(e);
             return Some(c);
         }
-        let path = self.aidefringe_dir()?.join(format!("{key:016x}.lcadf"));
-        let c = Arc::new(Correction::read(&path, key)?);
+        if self.aidefringe.held_only {
+            return None;
+        }
+        let c = Arc::new(Correction::read(&self.aidefringe_path(key)?, key)?);
         self.aidefringe_keep(id, c.clone());
         Some(c)
     }
@@ -837,6 +866,9 @@ impl Session {
         }
         if !make {
             return Ok(None);
+        }
+        if self.aidefringe.held_only {
+            return Ok(Some(ForRender::Stored(self.aidefringe_path(key), key, amount)));
         }
         let r = self.aidefringe_recipe(p.id).map_err(|e| format!("{}: {e}", p.file_name))?;
         Ok(Some(ForRender::Make(Box::new(r), amount)))

@@ -40,6 +40,17 @@ pub(crate) fn prompted_in_another_library(app: &LightcraftApp, dlg: &Dialog) -> 
     records_library(command) && params.get("library").is_some_and(|l| l.as_u64() != Some(app.session.library_generation()))
 }
 
+/// The name two labels would share if the label names dialog were saved as it is: it says so and stays open.
+pub(crate) fn shared_label_name(app: &LightcraftApp, dlg: &Dialog) -> Option<String> {
+    let Dialog::LabelNames { names, .. } = dlg else { return None };
+    shared_name(app, names)
+}
+
+fn shared_name(app: &LightcraftApp, names: &[String]) -> Option<String> {
+    let names = std::array::from_fn(|i| names.get(i).cloned().unwrap_or_default());
+    lightcraft_engine::cmd::manage::shared_label_name(&app.session, &names)
+}
+
 /// Confirms a one-line prompt: the command it asks for, with the typed value in `key`.
 fn confirm_text_prompt(
     app: &mut LightcraftApp,
@@ -195,6 +206,9 @@ fn confirm_here(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_json::Val
             },
         ),
         Dialog::LabelNames { names, save_as } => {
+            if let Some(name) = shared_name(app, names) {
+                return Err(crate::i18n::tr_format!("Two labels can't both be named “{name}”.", name = name));
+            }
             let mut m = serde_json::Map::new();
             for (l, n) in lightcraft_catalog::ColorLabel::ALL.iter().zip(names) {
                 m.insert(format!("{l:?}").to_lowercase(), if n.trim().is_empty() { serde_json::Value::Null } else { json!(n.trim()) });
@@ -444,7 +458,14 @@ fn confirm_here(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_json::Val
                 return Err(crate::i18n::tr("Another library was opened since you were asked: nothing was deleted").to_string());
             }
             // profiles moved in or out of the group meanwhile (an agent): the question was about others
-            let mut now: Vec<&str> = app.session.lut_profiles.iter().filter(|x| x.group == *group).map(|x| x.id.as_str()).collect();
+            let mut now: Vec<&str> = app
+                .session
+                .lut_profiles
+                .iter()
+                .filter(|x| x.group == *group)
+                .map(|x| x.id.as_str())
+                .chain(app.session.dcp_profiles.iter().filter(|x| x.group == *group).map(|x| x.id.as_str()))
+                .collect();
             let mut asked: Vec<&str> = ids.iter().map(String::as_str).collect();
             now.sort_unstable();
             asked.sort_unstable();

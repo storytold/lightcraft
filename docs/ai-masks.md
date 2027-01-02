@@ -394,9 +394,9 @@ Therefore:
 | `mask.add` | `{kind: "prompt", text, seg?}` | a Describe mask |
 | `mask.addComponent` | `{op: add\|subtract\|intersect, kind: "sky"\|"object"\|"prompt", …}` | the same as a component |
 | `mask.objectPoint` | `{x, y, exclude?: bool, id?}` | one click on the selected mask's Object selection (≤ 64 clicks) |
-| `mask.refineDetail` | `{id?, component?}` | the zoomed-in detail pass → `{started}` |
+| `mask.refineDetail` | `{id?, component?}` | the zoomed-in detail pass → `{started}`. Returns `started: false` while new Object clicks for that component await application. |
 | `segment.prepare` | `{}` | load the model and analyze the active photo → `{busy}` |
-| `segment.model.status` | `{}` | `{available, installed, remote, dir, loaded, busy, detailBusy, analyzing, objects, unreadable, runOn, backend, sizeBytes, diskBytes, license, licenseUrl, mirrors, download}` |
+| `segment.model.status` | `{}` | `{available, installed, remote, dir, loaded, busy, detailBusy, analyzing, objects, unreadable, runOn, backend, sizeBytes, diskBytes, license, licenseUrl, mirrors, download}`. `busy` includes selection results waiting for an open develop interaction to end. |
 | `segment.settings` | `{runOn?: "auto" \| "cpu"}` | where SAM 3 runs ([Where it runs](#where-it-runs)) → `{runOn}` |
 | `segment.model.download` | `{acknowledged: true, sizeBytes?}` | start the download in the background; `sizeBytes`, a whole number (the size the user was shown), refuses it when another model would come → `{started, installed, downloading}` |
 | `segment.model.cancel` | `{}` | stop it (it resumes next time) → `{cancelled}` |

@@ -18,7 +18,7 @@ mod sam_model;
 mod save_effect;
 
 pub use confirm::confirm_dialog;
-pub(crate) use confirm::{album_entries, asked_in_another_library, prompted_in_another_library};
+pub(crate) use confirm::{album_entries, asked_in_another_library, prompted_in_another_library, shared_label_name};
 pub use cull::{MAX_BURST_GAP, clamp_cull_burst, cull_params, fmt_gap, parse_gap};
 use export::group_checklist;
 pub(crate) use export::preset_lzw_note;
@@ -1244,6 +1244,8 @@ fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> 
         }
         // a one-line prompt that is refused stays open with its text, so the name can be fixed
         Err(e) if matches!(dlg, Dialog::TextPrompt { .. }) => app.toast_error(ctx, e),
+        // and so do label names when two labels would share one
+        Err(e) if shared_label_name(app, dlg).is_some() => app.toast_error(ctx, e),
         // (nor is a refusal to empty Recently Deleted, or to delete a preset group, dropped in silence: another
         // library opened, the group changed)
         Err(e) if matches!(dlg, Dialog::MovePhotos { .. } | Dialog::EmptyRecentlyDeleted { .. } | Dialog::DeletePresetGroup { .. }) => {

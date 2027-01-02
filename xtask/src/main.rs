@@ -47,7 +47,8 @@ commands:
                   pack square PNGs (<= 256 px) into a Windows .ico (see packaging/icons.sh)
   layers          enforce the crate dependency layering (plan/architecture.md §3)
   roots           every production crate root carries #![forbid(unsafe_code)] and the six-lint
-                  deny list (AGENTS.md; crates/sysmem, wincolor and cameras are exempt from the forbid only)
+                  deny list (AGENTS.md; crates/sysmem, wincolor, cameras and recycle are exempt
+                  from the forbid only)
   parity [--write]
                   check docs/parity-checklist.md (every cmd:/ctl: id and path it cites exists) and print the
                   Lightroom parity summary; --write refreshes the summary table in the document
@@ -56,23 +57,29 @@ commands:
                   build the browser app (apps/lightcraft-web) into <target>/web-site/;
                   --serve serves it on http://127.0.0.1:<port> (default 8080)
   ci [--hardware] [--summary-md] [--quick [--base REF]]
-                  fmt --check, clippy -D warnings, heif, test, GPU probe, parity refs, layers, assets, roots, wasm
+                  fmt --check, clippy -D warnings, heif, test, GPU probe, gpu-software, parity refs, layers, assets, roots, wasm
                   (stops at first failure). Tests run under cargo test (cargo nextest with
                   LIGHTCRAFT_NEXTEST=1), without examples, then doctests with cargo test --doc; after
                   them it prints the translation gaps report (never a failure). Writes
                   target/ci/report.json (machine, GPU adapters, data,
-                  steps, skipped tests) and target/ci/summary.md; --hardware also runs the GPU tests on
-                  every backend with a hardware adapter; --summary-md prints the Markdown summary.
+                  steps, skipped tests) and target/ci/summary.md. gpu-software: when the only adapter
+                  is a software one (lavapipe, WARP), reruns lightcraft-gpu's test binaries from the
+                  workspace build on it with LIGHTCRAFT_GPU_ALLOW_SOFTWARE=1 and fails if a GPU test
+                  still skips (but those that can't run there: ci_report::SOFTWARE_ADAPTER_SKIPS and,
+                  for the model runners, SOFTWARE_ADAPTER_SKIP_MODULES). --hardware also runs the GPU
+                  tests on every backend with a hardware adapter; --summary-md prints the Markdown summary.
                   --quick: only what the changes since the merge base with origin/main (or REF) can
-                  break: clippy, the changed packages' tests, and heif / parity / wasm when they apply.
+                  break: clippy, the changed packages' tests, and heif / parity / wasm / gpu-software
+                  when they apply.
                   One ci runs at a time per machine; others wait (LIGHTCRAFT_CI_SLOTS=N for N at once,
                   LIGHTCRAFT_CI_LOCK=off to skip the lock)
-  ci --lint       the gate's lint leg: skips the workspace tests and doctests but keeps the feature-enabled
-                  HEIF tests (fmt, clippy, heif, parity, layers, assets, roots, wasm)
+  ci --lint       the gate's lint leg: skips the workspace tests, doctests and gpu-software but keeps the
+                  feature-enabled HEIF tests (fmt, clippy, heif, parity, layers, assets, roots, wasm)
   ci --shard K/N [-p PKG]...
                   the gate's test shard K of N: the test modules xtask/shard-map.json gives shard K (shard N
                   runs every module it doesn't list); shard 1 also runs the doctests, the GPU probe and the
-                  translation gaps report. Prints how many tests each binary lists (includes ignored tests).
+                  translation gaps report, and gpu-software (with --affected, when lightcraft-gpu is
+                  affected). Prints how many tests each binary lists (includes ignored tests).
                   -p limits the shard to the named packages (shard 1's workspace-wide extras are then skipped)
   ci --build-tests DIR --target TRIPLE -p PKG...
                   build test targets for TRIPLE in a CI slot. Collects test and package executables in

@@ -6,7 +6,8 @@
 //! - macOS: the Finder's Trash (`NSFileManager`), which says where the file went, so undo can
 //!   put it back.
 //! - Linux and the other Unixes: the freedesktop.org Trash ([`xdg`]), likewise.
-//! - Windows and the web: not yet. Asking is refused, and no file is touched.
+//! - Windows: the Recycle Bin (`lightcraft_recycle`), likewise.
+//! - The web: there is none. Asking is refused, and no file is touched.
 //!
 //! A disk without a Trash (many network shares) answers [`BinError::NoTrash`]: the file stays,
 //! and only an explicit second question may erase it ([`Bin::erase`]).
@@ -15,9 +16,9 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-/// Whether this build has a Trash to move files to (not on Windows or in the browser yet).
+/// Whether this build has a Trash to move files to (not in the browser).
 pub fn available() -> bool {
-    cfg!(all(unix, not(target_arch = "wasm32")))
+    cfg!(any(unix, windows))
 }
 
 /// How many photos one `photo.trashFiles` call may name.
@@ -36,25 +37,39 @@ pub enum BinError {
     NoTrash,
     /// Anything else, as a sentence for the person (the file is where it was).
     Failed(String),
+    /// The move was stopped and the original could not be verified at its path.
+    Unverified(String),
+    /// The original is gone from its place or the system reported a move without a verified destination.
+    /// The message describes what happened and gives any available recovery guidance.
+    Lost(String),
 }
 
 /// Whether a folder's disk has a Trash, as far as the system says before anything is moved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrashHere {
     Yes,
-    /// No Trash: its files can only be erased. A hint, confirmed by one real attempt per folder
-    /// before anything there is erased.
+    /// A hint that files can only be erased. A real attempt confirms it before any file is erased.
     No,
     /// Not known: each file is tried.
     Unknown,
 }
 
 /// A Trash. Implementations move, never copy-and-forget: after `trash` returned `Ok` the file is
-/// in the Trash and not at `path`; after an error it is at `path`.
+/// in the Trash and not at `path`; after an error it is at `path`, unless the error is [`BinError::Lost`] or [`BinError::Unverified`].
 pub trait Bin: Send + Sync {
     /// Move the file at `path` to the Trash. `Ok(Some(at))`: where it is now, when the Trash
     /// tells (then [`Bin::put_back`] can undo it); `Ok(None)`: in the Trash, somewhere.
     fn trash(&self, path: &Path) -> Result<Option<PathBuf>, BinError>;
+
+    /// Move the inspected entry and return the mark of the file at the reported destination.
+    fn trash_checked(&self, path: &Path, _expected: Option<&FileMark>) -> Result<Option<(PathBuf, Option<FileMark>)>, BinError> {
+        self.trash(path).map(|at| {
+            at.map(|at| {
+                let mark = FileMark::of(&at);
+                (at, mark)
+            })
+        })
+    }
 
     /// Move a trashed file from `at` back to `to`, never replacing what is at `to` now.
     fn put_back(&self, at: &Path, to: &Path) -> std::io::Result<()> {
@@ -67,15 +82,15 @@ pub trait Bin: Send + Sync {
         std::fs::remove_file(path)
     }
 
-    /// Whether this Trash can take files at all here (the system's can't on Windows or in the
-    /// browser yet: asking is then refused before any photo leaves the library).
+    /// Whether this Trash can take files at all here (the system's can't in the
+    /// browser: asking is then refused before any photo leaves the library).
     fn works_here(&self) -> bool {
         true
     }
 
     /// Whether the disk folder `folder` is on has a Trash, asked before any file there moves (so
-    /// the person can be asked about erasing first). [`TrashHere::No`] is a hint: before
-    /// anything in that folder is erased, one file is still offered to [`Bin::trash`].
+    /// the person can be asked about erasing first). [`TrashHere::No`] is a hint that a real
+    /// Trash attempt must confirm before erasing.
     /// [`TrashHere::Unknown`]: try each file.
     fn trash_here(&self, _folder: &Path) -> TrashHere {
         TrashHere::Unknown
@@ -90,6 +105,16 @@ impl Bin for SystemBin {
         system_trash(path)
     }
 
+    #[cfg(windows)]
+    fn trash_checked(&self, path: &Path, expected: Option<&FileMark>) -> Result<Option<(PathBuf, Option<FileMark>)>, BinError> {
+        let Some(expected) = expected else {
+            return Err(BinError::Unverified(format!("{}: the source file could not be verified, so nothing was moved", path.display())));
+        };
+        lightcraft_recycle::recycle_checked(path, expected.entry_id)
+            .map(|(at, entry)| Some((at, Some(FileMark::from_entry(&entry)))))
+            .map_err(recycle_error)
+    }
+
     fn works_here(&self) -> bool {
         available()
     }
@@ -97,11 +122,21 @@ impl Bin for SystemBin {
     fn trash_here(&self, folder: &Path) -> TrashHere {
         system_trash_here(folder)
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
     fn put_back(&self, at: &Path, to: &Path) -> std::io::Result<()> {
         move_back(at, to)?;
+        // (the file is back either way, readable for the person who put it there)
+        #[cfg(windows)]
+        if let Err(e) = lightcraft_recycle::inherit_rights(to) {
+            log::warn!("{}: put back without the access rights of its folder: {e}", to.display());
+        }
         // the Trash's note about it goes with it (the file is back either way: a note that
         // can't be removed is written to the log, not reported as a file that stayed out)
+        #[cfg(windows)]
+        if let Err(e) = lightcraft_recycle::remove_note(at) {
+            log::warn!("{}: the Recycle Bin's note about a file put back can't be removed: {e}", at.display());
+        }
+        #[cfg(unix)]
         if let Some(info) = xdg::info_of(at)
             && let Err(e) = std::fs::remove_file(&info)
         {
@@ -115,6 +150,11 @@ impl Bin for SystemBin {
 /// missing on the way (removed since, when they were left empty) are made, and taken away again,
 /// while still empty, when the file can't be moved.
 fn move_back(at: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        lightcraft_recycle::check_path_spelling(at)?;
+        lightcraft_recycle::check_path_spelling(to)?;
+    }
     // (deepest first)
     let missing: Vec<&Path> = to.ancestors().skip(1).take_while(|d| !d.as_os_str().is_empty() && std::fs::symlink_metadata(d).is_err()).collect();
     // made one at a time from the top, so what was made is known when one can't be
@@ -151,9 +191,13 @@ fn rename_no_replace(a: &Path, b: &Path) -> std::io::Result<()> {
             Err(e) => return Err(e.into()),
         }
     }
+    #[cfg(windows)]
+    return lightcraft_recycle::rename_no_replace(a, b);
+    #[cfg(not(windows))]
     link_no_replace(a, b)
 }
 
+#[cfg(not(windows))]
 fn link_no_replace(a: &Path, b: &Path) -> std::io::Result<()> {
     std::fs::hard_link(a, b)?;
     std::fs::remove_file(a).inspect_err(|_| {
@@ -163,8 +207,7 @@ fn link_no_replace(a: &Path, b: &Path) -> std::io::Result<()> {
 
 /// A folder is not moved to the Trash, only a file (a link goes as the link): a folder found
 /// where a photo's file was, such as at a redo after the file was replaced, is refused before the
-/// move and stays where it is. One put there during the move itself goes to the Trash whole, and
-/// can be put back: neither system can be asked to move only a file.
+/// move and stays where it is.
 #[cfg(unix)]
 fn refuse_folder(path: &Path) -> Result<(), BinError> {
     match std::fs::symlink_metadata(path) {
@@ -183,16 +226,22 @@ pub struct Trashed {
 
 impl Trashed {
     /// Remember the parent before moving the entry, including when this is a redo.
-    pub(crate) fn take(from: &Path, bin: &dyn Bin) -> Result<Self, BinError> {
+    pub(crate) fn take(from: &Path, bin: &dyn Bin, expected: Option<&FileMark>) -> Result<Self, BinError> {
         let parent = RestoreParent::of(from).map_err(|e| BinError::Failed(format!("{}: its folder could not be identified: {e}", from.display())))?;
-        let now = match bin.trash(from)? {
+        let now = match bin.trash_checked(from, expected)? {
             None => Whereabouts::InTrash,
-            Some(path) => {
-                let mark = FileMark::of(&path);
-                Whereabouts::At { path, mark, parent }
-            }
+            Some((path, mark)) => Whereabouts::At { path, mark, parent },
         };
         Ok(Self { from: from.to_path_buf(), now })
+    }
+
+    /// `from` is gone from its place, and it is not known where it is. `mark` is what it looked like there.
+    pub(crate) fn lost(from: &Path, why: String, mark: Option<FileMark>) -> Self {
+        Self { from: from.to_path_buf(), now: Whereabouts::Lost { why, mark } }
+    }
+
+    pub(crate) fn is_lost(&self) -> bool {
+        matches!(self.now, Whereabouts::Lost { .. })
     }
 
     pub(crate) fn has_known_location(&self) -> bool {
@@ -209,6 +258,9 @@ pub enum Whereabouts {
     At { path: PathBuf, mark: Option<FileMark>, parent: RestoreParent },
     /// In the Trash, the system did not say where: the person puts it back from there.
     InTrash,
+    /// Gone from its place, and it is not known where it is ([`BinError::Lost`], with what it said): the person looks
+    /// for it. `mark` is what it looked like before it went (`None`: it could not be read).
+    Lost { why: String, mark: Option<FileMark> },
     /// Erased (a disk without a Trash): it is not coming back.
     Erased,
     /// At its place after compensation or a failed redo. The next redo tries again unless
@@ -227,6 +279,8 @@ pub struct RestoreParent {
 
 impl RestoreParent {
     fn of(file: &Path) -> std::io::Result<Self> {
+        #[cfg(windows)]
+        lightcraft_recycle::check_path_spelling(file)?;
         let folder = file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
         let meta = std::fs::metadata(folder)?;
         if !meta.is_dir() {
@@ -277,11 +331,12 @@ pub struct FileMark {
     #[cfg(unix)]
     inode: u64,
     #[cfg(windows)]
-    entry_id: Option<(u64, u64)>,
+    entry_id: Option<lightcraft_recycle::FileNumber>,
 }
 
 impl FileMark {
     /// The mark of the file at `path`, if it can be read.
+    #[cfg(not(windows))]
     pub(crate) fn of(path: &Path) -> Option<FileMark> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
@@ -291,26 +346,29 @@ impl FileMark {
             modified: m.modified().ok(),
             #[cfg(unix)]
             inode: m.ino(),
-            #[cfg(windows)]
-            entry_id: Self::entry_id(path),
         })
     }
 
     #[cfg(windows)]
-    fn entry_id(path: &Path) -> Option<(u64, u64)> {
-        use std::os::windows::fs::OpenOptionsExt;
-
-        // FILE_FLAG_OPEN_REPARSE_POINT identifies a link itself.
-        let handle = std::fs::OpenOptions::new().access_mode(0).custom_flags(0x0020_0000).open(path).ok()?;
-        let info = winapi_util::file::information(&handle).ok()?;
-        let inode = info.file_index();
-        (inode != 0).then_some((info.volume_serial_number(), inode))
+    pub(crate) fn of(path: &Path) -> Option<FileMark> {
+        let entry = lightcraft_recycle::file_entry(path).ok()?;
+        (!entry.metadata.is_dir()).then(|| Self::from_entry(&entry))
     }
 
-    /// Whether the file at `path` is known to be another one than the one `was` marked: both
-    /// can be read, and they differ.
-    fn swapped(was: &Option<FileMark>, path: &Path) -> bool {
-        matches!((was, Self::of(path)), (Some(was), Some(now)) if *was != now)
+    #[cfg(windows)]
+    pub(crate) fn from_entry(entry: &lightcraft_recycle::FileEntry) -> Self {
+        Self { len: entry.metadata.len(), modified: entry.metadata.modified().ok(), entry_id: entry.number }
+    }
+
+    /// Whether Undo should refuse the recorded location, and why.
+    fn trash_location_error(was: &Option<FileMark>, path: &Path) -> Option<&'static str> {
+        let was = was.as_ref()?;
+        match Self::of(path) {
+            Some(now) if *was != now => Some("another file has its name in the Trash now"),
+            #[cfg(windows)]
+            None => Some("the file at its Trash location could not be verified"),
+            _ => None,
+        }
     }
 
     /// A sidecar retry requires a positive match against a mark captured before the retry.
@@ -395,6 +453,13 @@ pub(crate) struct Returned {
     pub aliases: Vec<PathBuf>,
 }
 
+impl Returned {
+    /// The original, then its sidecars, as [`Taken::files`].
+    fn files(&self) -> impl Iterator<Item = &Place> {
+        std::iter::once(&self.original).chain(&self.sidecars)
+    }
+}
+
 /// The file work of an undo or redo step of `photo.trashFiles`, done with its catalog op.
 #[derive(Clone, Debug)]
 pub(crate) enum TrashStep {
@@ -415,6 +480,8 @@ pub(crate) struct Ran {
     pub next: TrashStep,
     /// A sentence saying what was not done, when not everything was.
     pub note: Option<String>,
+    /// The note reports a file without a known recovery location.
+    pub reported_loss: bool,
     /// The files it really put back where they were (not those that never left).
     pub back: Vec<PathBuf>,
     /// The files a redo really took to the Trash, and the selected paths that led to an original
@@ -427,11 +494,44 @@ pub(crate) fn files(n: usize) -> String {
     if n == 1 { "1 file".into() } else { format!("{n} files") }
 }
 
+/// Files that are gone from their places without it being known where they are.
+#[derive(Default)]
+struct Lost {
+    files: usize,
+    why: Option<String>,
+}
+
+impl Lost {
+    fn add(&mut self, why: &str) {
+        self.files += 1;
+        self.why.get_or_insert_with(|| why.to_string());
+    }
+
+    fn note(&self) -> Option<String> {
+        let why = self.why.as_ref()?;
+        let (are, their) = if self.files == 1 { ("is", "its folder") } else { ("are", "their folders") };
+        Some(format!("{} {are} gone from {their} ({why})", files(self.files)))
+    }
+
+    /// The same of files whose places hold a file again, which can't be told to be the lost one.
+    fn doubt(&self) -> Option<String> {
+        let why = self.why.as_ref()?;
+        let doubt = if self.files == 1 {
+            "was lost, and the file under its name now may be another one"
+        } else {
+            "were lost, and the files under their names now may be others"
+        };
+        Some(format!("{} {doubt} ({why})", files(self.files)))
+    }
+}
+
 /// What an undo could not put back.
 #[derive(Default)]
 pub(crate) struct Undone {
     failed: usize,
     elsewhere: usize,
+    lost: Lost,
+    doubtful: Lost,
     erased: usize,
     why: Option<String>,
 }
@@ -442,8 +542,8 @@ impl Undone {
         match &t.now {
             Whereabouts::At { path, mark, parent } => {
                 // (another file under that name: not put back, the Trash is not asked)
-                let put = if FileMark::swapped(mark, path) {
-                    Err("another file has its name in the Trash now".to_string())
+                let put = if let Some(why) = FileMark::trash_location_error(mark, path) {
+                    Err(why.to_string())
                 } else if !RestoreParent::of(&t.from).is_ok_and(|now| parent.is_same(&now)) {
                     Err(format!("{}: the original folder changed or cannot be reached", t.from.display()))
                 } else {
@@ -462,6 +562,10 @@ impl Undone {
                 }
             }
             Whereabouts::InTrash => self.elsewhere += 1,
+            // (someone who found it and put it back needs no word)
+            Whereabouts::Lost { mark: Some(mark), .. } if mark.verifies(&t.from) => {}
+            Whereabouts::Lost { why, .. } if std::fs::symlink_metadata(&t.from).is_ok() => self.doubtful.add(why),
+            Whereabouts::Lost { why, .. } => self.lost.add(why),
             Whereabouts::Erased => self.erased += 1,
             // it never left: nothing to put back, and the next redo takes it again (it keeps its
             // mark: the file may have been swapped while it was in place)
@@ -492,6 +596,8 @@ impl Undone {
             let (are, them) = if self.elsewhere == 1 { ("1 file is".to_string(), "it") } else { (format!("{} files are", self.elsewhere), "them") };
             notes.push(format!("{are} still in the Trash: put {them} back from there"));
         }
+        notes.extend(self.lost.note());
+        notes.extend(self.doubtful.doubt());
         if self.erased > 0 {
             let (were, are) = if self.erased == 1 { ("1 file was".to_string(), "is") } else { (format!("{} files were", self.erased), "are") };
             notes.push(format!("{were} erased and {are} not coming back"));
@@ -508,6 +614,8 @@ enum Original {
     Out,
     /// It could not go, and is where it was.
     Stayed,
+    /// The move was stopped, and the original may no longer be there.
+    Unverified,
 }
 
 /// `r` stays where it is (a redo could not move it to the Trash).
@@ -515,16 +623,22 @@ fn in_place(r: &Restored) -> Trashed {
     Trashed { from: r.from.clone(), now: Whereabouts::InPlace { mark: r.mark.clone() } }
 }
 
-/// Move `r` to the Trash again: where it is now, and whether it went. (Never erased without being
-/// asked: a file that can't go stays where it is, and is not lost sight of.)
-fn take_again(r: &Restored, bin: &dyn Bin) -> (Trashed, bool) {
-    // (another file took the place: it is not the photo's, the Trash is not asked)
-    if FileMark::swapped(&r.mark, &r.from) {
-        return (in_place(r), false);
+/// Move `r` to the Trash again and record what is known about its location.
+fn take_again(r: &Restored, bin: &dyn Bin) -> (Trashed, Original) {
+    let mark = FileMark::of(&r.from);
+    // A sidecar can have been rewritten since Undo. Take the current one if its owner still allows it.
+    if matches!((&r.mark, &mark), (Some(was), Some(now)) if was != now) {
+        return (in_place(r), Original::Stayed);
     }
-    match Trashed::take(&r.from, bin) {
-        Ok(t) => (t, true),
-        Err(_) => (in_place(r), false),
+    let expected = r.mark.as_ref().or(mark.as_ref());
+    match Trashed::take(&r.from, bin, expected) {
+        Ok(t) => (t, Original::Went),
+        Err(BinError::Lost(why)) => (Trashed::lost(&r.from, why, r.mark.clone().or(mark)), Original::Went),
+        Err(BinError::Unverified(_)) => {
+            let t = Trashed { from: r.from.clone(), now: Whereabouts::InPlace { mark: r.mark.clone().or(mark) } };
+            (t, Original::Unverified)
+        }
+        Err(BinError::NoTrash | BinError::Failed(_)) => (in_place(r), Original::Stayed),
     }
 }
 
@@ -563,7 +677,7 @@ impl TrashStep {
     /// missing.
     pub(crate) fn run(&self, bin: &dyn Bin, mut library_uses: impl FnMut(&Path) -> bool) -> Ran {
         match self {
-            TrashStep::Pending => Ran { next: TrashStep::Pending, note: None, back: Vec::new(), left: Vec::new() },
+            TrashStep::Pending => Ran { next: TrashStep::Pending, note: None, reported_loss: false, back: Vec::new(), left: Vec::new() },
             TrashStep::PutBack(list) => {
                 let (mut undone, mut back, mut returned) = (Undone::default(), Vec::new(), Vec::with_capacity(list.len()));
                 for taken in list {
@@ -574,10 +688,16 @@ impl TrashStep {
                     }
                     returned.push(Returned { original, sidecars, aliases: taken.aliases.clone() });
                 }
-                Ran { next: TrashStep::Again(returned), note: undone.note(), back, left: Vec::new() }
+                Ran {
+                    next: TrashStep::Again(returned),
+                    note: undone.note(),
+                    reported_loss: undone.lost.files > 0 || undone.doubtful.files > 0,
+                    back,
+                    left: Vec::new(),
+                }
             }
             TrashStep::Again(groups) => {
-                let (mut failed, mut stays) = (0usize, 0usize);
+                let (mut failed, mut stays, mut unverified) = (0usize, 0usize, 0usize);
                 let mut left = Vec::new();
                 // every original first, then the sidecars: one may be shared by an original of
                 // another group, and what is beside it is known only when they have moved
@@ -586,15 +706,16 @@ impl TrashStep {
                     let (original, state) = match &g.original {
                         Place::Out(t) => (t.clone(), Original::Out),
                         Place::Back(r) => {
-                            let (t, went) = take_again(r, bin);
-                            if went {
-                                left.push(r.from.clone());
-                                left.extend(g.aliases.iter().cloned());
-                                (t, Original::Went)
-                            } else {
-                                failed += 1;
-                                (t, Original::Stayed)
+                            let (t, state) = take_again(r, bin);
+                            match state {
+                                Original::Went => {
+                                    left.push(r.from.clone());
+                                    left.extend(g.aliases.iter().cloned());
+                                }
+                                Original::Unverified => unverified += 1,
+                                _ => failed += 1,
                             }
+                            (t, state)
                         }
                     };
                     states.push(state);
@@ -606,7 +727,7 @@ impl TrashStep {
                         let t = match place {
                             Place::Out(t) => t.clone(),
                             // (its original stayed: so does it)
-                            Place::Back(r) if *state == Original::Stayed => {
+                            Place::Back(r) if matches!(state, Original::Stayed | Original::Unverified) => {
                                 failed += 1;
                                 in_place(r)
                             }
@@ -616,11 +737,11 @@ impl TrashStep {
                                 in_place(r)
                             }
                             Place::Back(r) => {
-                                let (t, went) = take_again(r, bin);
-                                if went {
-                                    left.push(r.from.clone());
-                                } else {
-                                    failed += 1;
+                                let (t, state) = take_again(r, bin);
+                                match state {
+                                    Original::Went => left.push(r.from.clone()),
+                                    Original::Unverified => unverified += 1,
+                                    _ => failed += 1,
                                 }
                                 t
                             }
@@ -629,16 +750,35 @@ impl TrashStep {
                     }
                 }
                 let mut notes = Vec::new();
+                let mut lost = Lost::default();
+                for (g, taken) in groups.iter().zip(&next) {
+                    // (one lost before, which this redo had nothing to do with, was told then)
+                    for (_, now) in g.files().zip(taken.files()).filter(|(was, _)| matches!(was, Place::Back(_))) {
+                        if let Whereabouts::Lost { why, .. } = &now.now {
+                            lost.add(why);
+                        }
+                    }
+                }
+                notes.extend(lost.note());
                 if failed > 0 {
                     let (stay, it) = if failed == 1 { ("stays", "it was") } else { ("stay", "they were") };
                     notes.push(format!("{} could not be moved to the Trash and {stay} where {it}", files(failed)));
+                }
+                if unverified > 0 {
+                    notes.push(format!("{} could not be moved to the Trash and may no longer be in the original location", files(unverified)));
                 }
                 if stays > 0 {
                     let (n, stay, them) =
                         if stays == 1 { ("1 sidecar".to_string(), "stays", "it") } else { (format!("{stays} sidecars"), "stay", "them") };
                     notes.push(format!("{n} {stay}: another file may use {them}"));
                 }
-                Ran { next: TrashStep::PutBack(next), note: (!notes.is_empty()).then(|| notes.join("; ")), back: Vec::new(), left }
+                Ran {
+                    next: TrashStep::PutBack(next),
+                    note: (!notes.is_empty()).then(|| notes.join("; ")),
+                    reported_loss: lost.files > 0,
+                    back: Vec::new(),
+                    left,
+                }
             }
         }
     }
@@ -742,17 +882,37 @@ fn system_trash_here(folder: &Path) -> TrashHere {
     }
 }
 
-#[cfg(any(not(unix), target_arch = "wasm32"))]
+#[cfg(windows)]
+fn system_trash(path: &Path) -> Result<Option<PathBuf>, BinError> {
+    lightcraft_recycle::recycle(path).map(Some).map_err(recycle_error)
+}
+
+#[cfg(windows)]
+pub(crate) fn recycle_error(error: lightcraft_recycle::Error) -> BinError {
+    match error {
+        lightcraft_recycle::Error::NoBin => BinError::NoTrash,
+        lightcraft_recycle::Error::Failed(why) => BinError::Failed(why),
+        lightcraft_recycle::Error::Replaced(why) => BinError::Unverified(why),
+        lightcraft_recycle::Error::Lost(why) => BinError::Lost(why),
+    }
+}
+
+#[cfg(windows)]
+fn system_trash_here(folder: &Path) -> TrashHere {
+    trash_here_for_drive(lightcraft_recycle::can_have_bin(folder))
+}
+
+#[cfg(windows)]
+pub(crate) fn trash_here_for_drive(fixed: Option<bool>) -> TrashHere {
+    if fixed == Some(false) { TrashHere::No } else { TrashHere::Unknown }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn system_trash_here(_folder: &Path) -> TrashHere {
     TrashHere::Unknown
 }
 
-#[cfg(not(any(unix, target_arch = "wasm32")))]
-fn system_trash(_path: &Path) -> Result<Option<PathBuf>, BinError> {
-    Err(BinError::Failed("moving files to the Recycle Bin is not available on Windows yet: nothing was changed".into()))
-}
-
-#[cfg(target_arch = "wasm32")]
+#[cfg(not(any(unix, windows)))]
 fn system_trash(_path: &Path) -> Result<Option<PathBuf>, BinError> {
     Err(BinError::Failed("there is no Trash in the browser: nothing was changed".into()))
 }
@@ -2225,6 +2385,26 @@ mod tests {
         let one = FakeBin { refuse: vec![c.clone()], ..Default::default() };
         let ran = TrashStep::Again(vec![Returned { original: Place::Back(restored(&c)), sidecars: vec![], aliases: vec![] }]).run(&one, |_| false);
         assert_eq!(ran.note.as_deref(), Some("1 file could not be moved to the Trash and stays where it was"));
+    }
+
+    #[test]
+    fn redo_keeps_the_mark_when_the_stopped_move_cannot_verify_the_source() {
+        struct UnverifiedBin;
+        impl Bin for UnverifiedBin {
+            fn trash(&self, _: &Path) -> Result<Option<PathBuf>, BinError> {
+                Err(BinError::Unverified("the source could not be verified".into()))
+            }
+        }
+        let (_dir, d) = folder("unverified-redo");
+        let path = PathBuf::from(d).join("a.jpg");
+        std::fs::write(&path, "photo").unwrap();
+        let file = Restored::at(&path);
+        let step = TrashStep::Again(vec![Returned { original: Place::Back(file.clone()), sidecars: vec![], aliases: vec![] }]);
+        let ran = step.run(&UnverifiedBin, |_| false);
+        assert!(ran.left.is_empty());
+        assert_eq!(ran.note.as_deref(), Some("1 file could not be moved to the Trash and may no longer be in the original location"));
+        let TrashStep::PutBack(next) = ran.next else { panic!("expected an Undo step") };
+        assert_eq!(next, [taken(in_place(&file), vec![])]);
     }
 
     /// A sidecar is nobody's owner, in any letter case, so a folder holding only sidecars (the one

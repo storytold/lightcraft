@@ -30,7 +30,7 @@ struct Saved {
 
 /// What tells a mask's shapes from another mask's: a deleted mask's id can be given to a new one. Painting more strokes,
 /// or clicking or computing a selection again, leaves the mark as it is.
-fn marks(mask: &Mask) -> Vec<String> {
+pub(super) fn marks(mask: &Mask) -> Vec<String> {
     let mark = |shape: &MaskShape| {
         let json = match shape {
             MaskShape::Brush { strokes } => serde_json::to_string(&("brush", strokes.first())),

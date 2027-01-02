@@ -25,6 +25,115 @@ const GRADING_TABS: [(&str, &str, Icon); 5] = [
 /// The wheels, in the order of `UiState::grading_hidden`.
 const GRADING_WHEELS: [(&str, &str); 4] = [("shadows", "Shadows"), ("midtones", "Midtones"), ("highlights", "Highlights"), ("global", "Global")];
 
+const MASK_WHEEL_CONTROL: &str = "mask.grading.wheel";
+
+/// One wheel at a time in the Masking panel, with the same numeric ranges as the photo's grade.
+pub(crate) fn mask_grading(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: PhotoId, mask: &lightcraft_develop::Mask) {
+    use lightcraft_develop::controls;
+
+    let mode_id = egui::Id::unique("mask-grading-mode");
+    let mode = ui.data(|m| m.get_temp::<&'static str>(mode_id)).unwrap_or("midtones");
+    egui::Frame::NONE.inner_margin(crate::widgets::panel_row(ui)).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for (key, label, icon) in GRADING_TABS.into_iter().skip(1) {
+                let shown = crate::widgets::icon_button(
+                    ui,
+                    &format!("mask-grading-{key}"),
+                    icon,
+                    vec2(28.0, 28.0),
+                    key == mode,
+                    true,
+                    crate::i18n::tr(label),
+                );
+                if shown.clicked() && !eye_measuring(ui) {
+                    ui.data_mut(|m| m.insert_temp(mode_id, key));
+                }
+            }
+        });
+    });
+
+    let local = DevelopSettings { grading: mask.grading, ..Default::default() };
+    let label = GRADING_WHEELS.iter().find(|(key, _)| *key == mode).map_or("Midtones", |(_, label)| *label);
+    let hue = format!("grading.{mode}.hue");
+    let sat = format!("grading.{mode}.sat");
+    let lum = format!("grading.{mode}.lum");
+    let (Some(hue_spec), Some(h), Some(s)) = (controls::find(&hue), controls::get(&local, &hue), controls::get(&local, &sat)) else { return };
+    let width = ui.available_width();
+    let radius = (width * 0.27).clamp(12.0, 76.0);
+    let (area, _) = ui.allocate_exact_size(vec2(width, radius * 2.0 + 16.0), Sense::hover());
+    let center = area.center();
+    paint_wheel(ui.painter(), center, radius);
+    let t = Tokens::get(ui.ctx());
+    let a = (h as f32).to_radians();
+    let puck = center + vec2(a.cos(), -a.sin()) * radius * (s as f32 / 100.0);
+    ui.painter().circle_filled(center, 2.0, t.photo_mark);
+    ui.painter().circle_filled(puck, 5.0, t.photo_mark);
+    ui.painter().circle_stroke(puck, 5.0, Stroke::new(1.0, t.photo_shade));
+
+    if !eye_measuring(ui) && app.session.active() == Some(photo) && app.session.active_mask == Some(mask.id) {
+        use crate::panels::detail::host::{Target, target};
+        let label = format!("{} {}", crate::i18n::tr("Color wheel"), crate::i18n::tr(label));
+        let owner = (app.session.library_generation(), photo, mask.id, mode);
+        let hit = Rect::from_center_size(center, egui::Vec2::splat(2.0 * radius));
+        let shown = target(
+            ui,
+            ("mask-grading-wheel", owner),
+            hit,
+            Target::new(label).tooltip(crate::i18n::tr("Drag to set hue and saturation. Use the arrow keys to adjust.")).drag().arrows(),
+        );
+        crate::widgets::register_response("maskGradingWheel", hit, &shown.response);
+        let dragged = shown.dragged();
+        let (mut next_hue, mut next_sat) = wheel_key_steps((h, s), shown.arrows());
+        if shown.double_clicked() {
+            (next_hue, next_sat) = (Some(0.0), Some(0.0));
+        } else if (dragged || shown.clicked())
+            && let Some(pos) = shown.interact_pointer_pos()
+        {
+            let (a, b) = wheel_pick(pos - center, radius, None);
+            (next_hue, next_sat) = (Some(f64::from(a.round()).rem_euclid(360.0)), Some(f64::from(b.round())));
+        }
+        let mut values = serde_json::Map::new();
+        for (key, before, after) in [(&hue, h, next_hue), (&sat, s, next_sat)] {
+            if let Some(value) = after.filter(|&value| value != before) {
+                values.insert(key.clone(), json!(value));
+            }
+        }
+        let step = !dragged && !values.is_empty() && !shown.drag_ended() && app.session.interaction.is_none();
+        let out = crate::widgets::SliderOut {
+            value: ((dragged || step) && !values.is_empty()).then_some(0.0),
+            drag_started: shown.drag_started() || step,
+            drag_stopped: shown.drag_ended() || shown.drag_stopped() || step,
+            cancelled: shown.cancelled,
+        };
+        let spec = lightcraft_develop::ControlSpec { id: MASK_WHEEL_CONTROL, label: "Color Grading", ..*hue_spec };
+        super::sliders::apply_slider_out(app, &spec, out, |app, _| app.run("mask.grading.set", json!({"id": mask.id, "values": values})));
+        if dragged {
+            let pass = ui.ctx().cumulative_pass_nr();
+            ui.data_mut(|m| m.insert_temp(egui::Id::unique(MASK_WHEEL_CONTROL), pass));
+        }
+        let (h, s) = app
+            .session
+            .develop_of(photo)
+            .and_then(|d| d.masks.iter().find(|m| m.id == mask.id).map(|m| m.grading))
+            .and_then(|grading| {
+                let d = DevelopSettings { grading, ..Default::default() };
+                Some((controls::get(&d, &hue)?, controls::get(&d, &sat)?))
+            })
+            .unwrap_or((h, s));
+        let value = crate::i18n::tr_format!("Hue {hue}°, Saturation {sat}", hue = h.round() as i64, sat = s.round() as i64);
+        ui.ctx().accesskit_node_builder(shown.id, |node| node.set_value(value));
+    }
+
+    for id in [hue.as_str(), sat.as_str(), lum.as_str(), "grading.blending", "grading.balance"] {
+        if mode == "global" && matches!(id, "grading.blending" | "grading.balance") {
+            continue;
+        }
+        if let (Some(spec), Some(value)) = (controls::find(id), controls::get(&local, id)) {
+            super::super::masking::mask_local_scalar(app, ui, (photo, mask.id), spec, value);
+        }
+    }
+}
+
 const COLOR_PRESETS: [(&str, &str, f64, f64); 6] = [
     ("neutral", "Neutral", 0.0, 0.0),
     ("red", "Red", 0.0, 60.0),
@@ -599,12 +708,8 @@ fn grading_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings
     wheel_eye(app, ui, photo, i, key, eye, hovering);
 }
 
-/// The arrow keys on the focused wheel `key`: Left/Right turn the hue a degree (wrapping), Up/Down move the
-/// saturation one step (0 to 100), Shift five. One pass's presses add up to one undo step, labelled as a drag's;
-/// only an axis that changed is written. A refused step shows its error as a toast and leaves the wheel as it was; a
-/// failed save shows its toast too, and the step stays.
-/// Returns the hue and saturation the wheel then has.
-fn nudge_wheel(app: &mut LightcraftApp, ctx: &egui::Context, key: &str, label: &str, (hue, sat): (f64, f64), keys: &[(NavMove, bool)]) -> (f64, f64) {
+/// Fold the arrow keys into the changed axes, wrapping hue and clamping saturation.
+fn wheel_key_steps((hue, sat): (f64, f64), keys: &[(NavMove, bool)]) -> (Option<f64>, Option<f64>) {
     let finite = |v: f64| if v.is_finite() { v } else { 0.0 };
     let (mut new_hue, mut new_sat) = (None, None);
     for &(mv, shift) in keys {
@@ -619,8 +724,16 @@ fn nudge_wheel(app: &mut LightcraftApp, ctx: &egui::Context, key: &str, label: &
             _ => {}
         }
     }
-    let new_hue = new_hue.filter(|v| *v != hue);
-    let new_sat = new_sat.filter(|v| *v != sat);
+    (new_hue.filter(|v| *v != hue), new_sat.filter(|v| *v != sat))
+}
+
+/// The arrow keys on the focused wheel `key`: Left/Right turn the hue a degree (wrapping), Up/Down move the
+/// saturation one step (0 to 100), Shift five. One pass's presses add up to one undo step, labelled as a drag's;
+/// only an axis that changed is written. A refused step shows its error as a toast and leaves the wheel as it was; a
+/// failed save shows its toast too, and the step stays.
+/// Returns the hue and saturation the wheel then has.
+fn nudge_wheel(app: &mut LightcraftApp, ctx: &egui::Context, key: &str, label: &str, (hue, sat): (f64, f64), keys: &[(NavMove, bool)]) -> (f64, f64) {
+    let (new_hue, new_sat) = wheel_key_steps((hue, sat), keys);
     let mut values = serde_json::Map::new();
     for (part, value) in [("hue", new_hue), ("sat", new_sat)] {
         if let Some(value) = value {
@@ -844,6 +957,10 @@ fn give_pointer_back(ctx: &egui::Context, origin: Pos2) {
 /// and is given back if no wheel drew this pass (the flyout closed or the view changed under the
 /// drag), so it is never left locked or hidden.
 pub(crate) fn wheel_pointer_frame_end(app: &mut LightcraftApp, ctx: &egui::Context) {
+    let mask_wheel_pass = ctx.data(|m| m.get_temp::<u64>(egui::Id::unique(MASK_WHEEL_CONTROL)));
+    if mask_wheel_pass != Some(ctx.cumulative_pass_nr()) {
+        super::sliders::end_hidden_drag(app, MASK_WHEEL_CONTROL);
+    }
     let id = egui::Id::unique(WHEEL_CAPTURE);
     let Some(cap) = ctx.data(|m| m.get_temp::<WheelCapture>(id)) else { return };
     if cap.pass != ctx.cumulative_pass_nr() {
