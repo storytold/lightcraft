@@ -197,6 +197,36 @@ fn mask_curves_outlive_a_save_by_a_version_without_them() {
 }
 
 #[test]
+fn mask_mixer_survives_an_older_sidecar_save_and_clears_on_reset() {
+    use lightcraft_develop::Mixer;
+
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    let mask = s.execute("mask.add", &json!({"kind": "radial"})).unwrap()["activeMask"].clone();
+    let mut mixer = Mixer::default();
+    mixer.orange.sat = 42.0;
+    s.execute("mask.setColorSection", &json!({"id": mask, "section": "mixer", "value": mixer})).unwrap();
+    s.execute("mask.sectionEnabled", &json!({"id": mask, "section": "mixer", "enabled": false})).unwrap();
+    let packet = |s: &Session| crate::sidecar::sidecar_packet(s.catalog.photo(id).unwrap(), &s.catalog);
+    let ours = packet(&s);
+    let old = saved_by_a_version_without_mask_curves(&ours, 3, |v| {
+        v["masks"][0].as_object_mut().unwrap().remove("mixer");
+    });
+    let read = crate::sidecar::parse_sidecar(&old, crate::crs::Target::Rendered).unwrap();
+    let Some(crate::sidecar::DevelopPatch::Full(edited)) = read.develop else { panic!("no lc:settings") };
+    assert_eq!(read.rating, Some(3));
+    assert_eq!(edited.masks[0].mixer, mixer);
+    assert!(!edited.masks[0].section_enabled("mixer"));
+
+    s.execute("mask.adjust", &json!({"id": mask, "values": {}, "resetMixer": true})).unwrap();
+    let fresh = packet(&s);
+    let owned = crate::sidecar::owned_properties(&fresh, false, false);
+    let rules = lightcraft_meta::MergeRules { owned: &owned, owned_if_present: crate::sidecar::OWNED_IF_STATED };
+    let reset = lightcraft_meta::merge_xmp(&old, &fresh, rules).unwrap();
+    assert!(!lightcraft_meta::parse_xmp(&reset).unwrap().properties.contains_key("lcKeep:maskMixers"));
+}
+
+#[test]
 fn auto_write_and_naming_preference() {
     let src = temp_dir("auto");
     let lib = temp_dir("auto-lib");
@@ -1792,7 +1822,7 @@ fn jpeg_xmp_packet(rating: i8, title: &str) -> String {
     lightcraft_meta::write_xmp(&lightcraft_meta::Metadata { rating: Some(rating), title: Some(title.into()), ..Default::default() }, None)
 }
 
-fn write_jpeg_xmp(path: &Path, packet: &str) -> Vec<u8> {
+pub(crate) fn write_jpeg_xmp(path: &Path, packet: &str) -> Vec<u8> {
     let img = lightcraft_raster::Rgba8::from_fn(32, 24, |x, y| [(x * 7) as u8, (y * 9) as u8, 90, 255]);
     let meta = lightcraft_codecs::EncodeMeta { xmp: Some(packet), ..Default::default() };
     let bytes = lightcraft_codecs::encode_jpeg(&lightcraft_codecs::EncodeImage::rgba8(&img), 90, Default::default(), &meta).unwrap();
@@ -4332,4 +4362,86 @@ fn reading_metadata_refuses_a_virtual_copy_and_still_reads_its_master() {
     assert_eq!(r["failed"][0]["error"], saved["failed"][0]["error"], "{r} / {saved}");
     assert!(r["failed"][0]["error"].as_str().is_some_and(|e| e.contains("virtual copy")), "{r}");
     let _ = std::fs::remove_dir_all(&src);
+}
+
+#[test]
+fn undoing_promotion_invalidates_a_completed_metadata_read() {
+    use crate::cmd::xmp::{read_apply, read_files, read_plan, read_probe};
+
+    let src = temp_dir("read-undone-promotion");
+    write_png(&src.join("lone.png"), 7);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let master = only(&s);
+    s.execute("photo.rate", &json!({"ids": [master], "rating": 3})).unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [master]})).unwrap();
+    let copy = PhotoId(s.execute("photo.virtualCopy", &json!({"ids": [master], "name": "Independent"})).unwrap()["ids"][0].as_u64().unwrap());
+    s.execute("photo.rate", &json!({"ids": [copy], "rating": 5})).unwrap();
+    s.execute("photo.deletePermanently", &json!({"ids": [master]})).unwrap();
+    assert_eq!(s.catalog.photo(copy).unwrap().copy_of, None);
+
+    let plan = read_plan(&s, &json!({"ids": [copy]})).unwrap();
+    let files = read_files(read_probe(&s).as_ref(), &plan, &std::sync::atomic::AtomicBool::new(false), &|_| {});
+    s.execute("edit.undo", &json!({})).unwrap();
+    let result = s.execute_fn("photo.readMetadataFromFile", |s| read_apply(s, files)).unwrap();
+    assert_eq!(result["read"], json!([]));
+    assert_eq!(result["failed"][0]["id"], copy.0);
+    assert!(result["failed"][0]["error"].as_str().unwrap().contains("changed while"));
+    let copy = s.catalog.photo(copy).unwrap();
+    assert_eq!((copy.copy_of, copy.copy_name.as_deref(), copy.rating), (Some(master), Some("Independent"), 5));
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+#[test]
+fn undo_and_redo_reconcile_only_unchanged_copy_family_packets() {
+    for packet_state in ["unchanged", "external", "missing"] {
+        let src = temp_dir(&format!("copy-handoff-{packet_state}"));
+        write_png(&src.join("lone.png"), 7);
+        let sidecar = src.join("lone.xmp");
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+        let original = only(&s);
+        s.execute("photo.rate", &json!({"ids": [original], "rating": 3})).unwrap();
+        s.execute("develop.set", &json!({"ids": [original], "control": "light.exposure", "value": 0.5})).unwrap();
+        let copy = PhotoId(s.execute("photo.virtualCopy", &json!({"ids": [original]})).unwrap()["ids"][0].as_u64().unwrap());
+        s.execute("photo.rate", &json!({"ids": [copy], "rating": 5})).unwrap();
+        s.execute("develop.set", &json!({"ids": [copy], "control": "light.exposure", "value": 1.5})).unwrap();
+        s.xmp.auto_write = true;
+        s.execute("photo.deletePermanently", &json!({"ids": [original]})).unwrap();
+        s.execute("develop.set", &json!({"ids": [copy], "control": "light.exposure", "value": 2.0})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        let packet_settings = || {
+            let sc = crate::sidecar::parse_sidecar(&std::fs::read_to_string(&sidecar).unwrap(), crate::crs::Target::Rendered).unwrap();
+            let Some(crate::sidecar::DevelopPatch::Full(d)) = sc.develop else { panic!("no LightCraft settings in the packet") };
+            (sc.rating, d.light.exposure)
+        };
+        assert_eq!(packet_settings(), (Some(5), 1.5));
+        match packet_state {
+            "external" => {
+                let packet = lightcraft_meta::write_xmp(&lightcraft_meta::Metadata { rating: Some(2), ..Default::default() }, None);
+                std::fs::write(&sidecar, &packet).unwrap();
+                s.execute("edit.undo", &json!({})).unwrap();
+                assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), packet);
+            }
+            "missing" => {
+                std::fs::remove_file(&sidecar).unwrap();
+                s.execute("edit.undo", &json!({})).unwrap();
+                assert!(!sidecar.exists());
+            }
+            _ => {
+                s.execute("edit.undo", &json!({})).unwrap();
+                assert_eq!(packet_settings(), (Some(3), 0.5));
+                s.execute("edit.redo", &json!({})).unwrap();
+                assert_eq!(packet_settings(), (Some(5), 1.5));
+                s.execute("edit.undo", &json!({})).unwrap();
+                let read = s.execute("photo.readMetadataFromFile", &json!({"ids": [original]})).unwrap();
+                assert_eq!(read["read"][0]["id"], original.0);
+                assert_eq!(s.catalog.photo(original).unwrap().rating, 3);
+                assert_eq!(s.develop_of(original).unwrap().light.exposure, 0.5);
+            }
+        }
+        assert_eq!(s.catalog.photo(copy).unwrap().rating, 5);
+        assert_eq!(s.develop_of(copy).unwrap().light.exposure, 1.5);
+        let _ = std::fs::remove_dir_all(src);
+    }
 }

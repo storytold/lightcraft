@@ -265,6 +265,8 @@ impl GivenUp {
 /// The app stays open without a question (a text edit the engine refuses): the quit is over, as after Cancel. Not while
 /// it still waits for an answer or for Trash work, which go on with it.
 pub(crate) fn quit_refused(app: &mut LightcraftApp) {
+    // the window stays and works on, so it is not closing (a prompt or a Trash wait still is a quit)
+    app.quit_closing = false;
     if app.quit_prompt.is_some() || app.quit_waiting_for_trash.is_some() {
         return;
     }
@@ -277,7 +279,8 @@ pub(crate) fn quit_refused(app: &mut LightcraftApp) {
 /// The window may close now (`true`), or the quit prompt is shown (`false`). Running tasks that
 /// can be cancelled (an import, an export…) are asked about first; then any cancelled Trash work
 /// settles on later frames; then changes that couldn't be written are retried — the log, then a
-/// snapshot of everything in memory.
+/// snapshot of everything in memory. The answer is the app's own record of a close under way
+/// ([`LightcraftApp::quitting`]).
 pub fn may_close(app: &mut LightcraftApp) -> bool {
     // Once Quit Anyway accepted the task warning it stays accepted until the prompt is cancelled:
     // the host keeps reporting the close request for a few frames while the window goes away.
@@ -290,7 +293,16 @@ fn may_close_after_tasks(app: &mut LightcraftApp) -> bool {
     may_close_with(app, false)
 }
 
+/// Every answer to "may the app close now?" goes through here, and is recorded as the app's own
+/// record of a close under way ([`LightcraftApp::quitting`]).
 fn may_close_with(app: &mut LightcraftApp, check_tasks: bool) -> bool {
+    let allowed = close_answer(app, check_tasks);
+    app.quit_closing = allowed;
+    allowed
+}
+
+/// [`may_close_with`]'s answer.
+fn close_answer(app: &mut LightcraftApp, check_tasks: bool) -> bool {
     // (already waiting for the files: the request that started the wait goes on from `poll_trash_quit`)
     if app.quit_waiting_for_trash.is_some() {
         return false;
@@ -332,11 +344,43 @@ fn may_close_with(app: &mut LightcraftApp, check_tasks: bool) -> bool {
     if crate::trash_run::defer_quit(app) {
         return false;
     }
+    match save_for_close(app) {
+        Ok(()) => true,
+        Err(unsaved) => {
+            app.quit_prompt = Some(QuitPrompt::Unsaved(unsaved_message(unsaved.count, &unsaved.error)));
+            false
+        }
+    }
+}
+
+/// Changes applied in memory that the app could not write to disk as it closed
+/// ([`save_for_close`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unsaved {
+    /// How many changes ([`lightcraft_engine::Session::unsaved`]'s count).
+    pub count: usize,
+    /// Why they could not be written.
+    pub error: String,
+}
+
+impl Unsaved {
+    /// The changes and why, for a message that cannot ask what to do.
+    pub fn message(&self) -> String {
+        let s = crate::i18n::plural_s(self.count);
+        crate::i18n::tr_format!("{n} change{} couldn't be written to disk: {e}", s, n = self.count, e = self.error)
+    }
+}
+
+/// The close's save, the one rule for every way the app closes (the close button, Quit, and a
+/// window closed because its GPU device was lost, issue #6901): what the catalog log's thread was
+/// handed is written, and what it could not take is retried, the log first, then a snapshot of
+/// everything in memory. `Err`: changes that are still only in memory.
+pub fn save_for_close(app: &mut LightcraftApp) -> Result<(), Unsaved> {
     // what the catalog log's thread was handed is written first, and what it holds read now: a
     // change it accepted but hasn't written yet must not pass for saved (review of #3557)
     let flushed = app.session.flush_log();
     if flushed.is_ok() && app.session.unsaved().is_none() {
-        return true;
+        return Ok(());
     }
     let _ = app.session.persist();
     // a snapshot of everything in memory saves what the log couldn't take
@@ -348,19 +392,31 @@ fn may_close_with(app: &mut LightcraftApp, check_tasks: bool) -> bool {
             log::error!("quit: library not saved: {e}");
         }
     }
+    left_unsaved(app, flushed, closed)
+}
+
+/// What the library's close left unsaved, read after it (`closed`, [`Session::close_library`]'s
+/// result): what the catalog log's thread was handed is written first, as [`save_for_close`]
+/// does. For the last close as the app exits, after which nothing changes the catalog: a window
+/// closed on a lost GPU device decides from this whether LightCraft may start again over the
+/// library on disk (issue #6901).
+///
+/// [`Session::close_library`]: lightcraft_engine::Session::close_library
+pub fn unsaved_after_close(app: &mut LightcraftApp, closed: lightcraft_engine::Result<()>) -> Result<(), Unsaved> {
+    let flushed = app.session.flush_log();
+    left_unsaved(app, flushed, closed)
+}
+
+/// The one rule for "is anything still only in memory?" once the library was saved: `flushed`, the
+/// catalog log's flush, and `closed`, the snapshot of everything (`Ok` when none was needed).
+fn left_unsaved(app: &LightcraftApp, flushed: lightcraft_engine::Result<()>, closed: lightcraft_engine::Result<()>) -> Result<(), Unsaved> {
     match (app.session.unsaved(), flushed, closed) {
-        (None, Ok(()), _) | (None, _, Ok(())) => true,
-        (Some((n, e)), _, _) => {
-            app.quit_prompt = Some(QuitPrompt::Unsaved(unsaved_message(n, e)));
-            false
-        }
+        (None, Ok(()), _) | (None, _, Ok(())) => Ok(()),
+        (Some((n, e)), _, _) => Err(Unsaved { count: n, error: e.to_string() }),
         // the snapshot landed; only the log's reset after it failed
-        (None, Err(_), Err(_)) if app.session.snapshot_holds_everything() => true,
+        (None, Err(_), Err(_)) if app.session.snapshot_holds_everything() => Ok(()),
         // the log's thread didn't finish and the snapshot failed: changes may be lost
-        (None, Err(_), Err(e)) => {
-            app.quit_prompt = Some(QuitPrompt::Unsaved(unsaved_message(1, &e.to_string())));
-            false
-        }
+        (None, Err(_), Err(e)) => Err(Unsaved { count: 1, error: e.to_string() }),
     }
 }
 
@@ -368,7 +424,7 @@ fn may_close_with(app: &mut LightcraftApp, check_tasks: bool) -> bool {
 pub(crate) fn poll_trash_quit(app: &mut LightcraftApp) {
     const STALL_SECONDS: f64 = 5.0;
     let Some(since) = app.quit_waiting_for_trash else { return };
-    if app.trash_run.is_none() && !app.session.trash_busy() {
+    if !crate::trash_run::file_work_running(app) {
         app.quit_waiting_for_trash = None;
         if matches!(app.quit_prompt, Some(QuitPrompt::TrashStalled(_))) {
             app.quit_prompt = None;

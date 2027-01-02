@@ -389,6 +389,28 @@ fn export_progress_and_cancel() {
     assert_query_photos(photos);
     let ids: Vec<_> = photos.iter().map(|p| p["id"].clone()).collect();
     run_complete_export(&mut send, &rx, &hold, &ids, &dir);
+    let mut update = call(6, "export", json!({"ids":ids,"dir":dir.join("complete"),"longEdge":1200,"format":"png","conflict":"update"}));
+    update["params"]["_meta"] = json!({"progressToken":"update","io.modelcontextprotocol/protocolVersion":"2026-07-28"});
+    writeln!(send, "{update}").unwrap();
+    let mut finished = false;
+    loop {
+        let value = next_msg(&rx);
+        if value["method"] == "notifications/progress" {
+            assert_eq!(value["params"]["progressToken"], "update");
+            if value["params"]["progress"] == ids.len() {
+                assert_eq!(value["params"]["message"], format!("Processed {} photo(s)", ids.len()));
+                finished = true;
+            }
+        } else {
+            assert_eq!(value["id"], 6, "{value}");
+            assert_eq!(value["result"]["isError"], false, "{value}");
+            let counts = &value["result"]["structuredContent"]["counts"];
+            assert_eq!(counts["written"], 0, "{value}");
+            assert_eq!(counts["upToDate"], ids.len(), "{value}");
+            break;
+        }
+    }
+    assert!(finished);
     let out = dir.join("cancelled");
     std::fs::create_dir_all(&out).unwrap();
     let decoy = out.join("photo999.png");

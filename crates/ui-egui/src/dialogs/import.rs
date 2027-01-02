@@ -30,6 +30,7 @@ mod scan;
 mod sdk_tests;
 mod tags;
 mod task;
+pub(crate) use task::not_measured_text;
 
 #[cfg(test)]
 pub(crate) use body::grid_height;

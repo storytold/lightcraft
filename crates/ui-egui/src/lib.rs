@@ -232,8 +232,20 @@ pub struct LightcraftApp {
     pub quit_tasks_confirmed: bool,
     /// When a quit request started waiting for the cancelled Trash run.
     pub(crate) quit_waiting_for_trash: Option<f64>,
+    /// The window was told to close for a quit, and the close was not refused (or not answered
+    /// yet): [`Self::quitting`]. [`panels::notices::may_close`] sets it to its answer.
+    pub(crate) quit_closing: bool,
     /// Force Quit was chosen: the host may use its bounded Trash settlement at exit.
     pub(crate) quit_force_trash: bool,
+    /// How long an exit that nobody can see (frames have stopped: the window's GPU device was
+    /// lost) waits for Trash file work before it closes the library anyway and says so
+    /// ([`Self::finish_background_file_work_at_exit`]). Long enough for a large batch or a Trash on
+    /// another disk, but not for ever on a share that stopped answering.
+    pub exit_file_work_wait: std::time::Duration,
+    /// Once an exit starts settling file work, it owns the wait budget.
+    exit_file_work_started: bool,
+    /// Keep the timeout warning for a repeated exit call.
+    exit_file_work_unfinished: Option<String>,
     /// The host held opens when [`Self::quit_prompt`] was raised, so the prompt covers them.
     pub(crate) quit_warned_of_opens: bool,
     /// The window's egui context, as of the last frame: for work that runs outside a frame's draw
@@ -256,7 +268,7 @@ pub struct LightcraftApp {
     /// leaving (close, Quit, another library): the same text offered again is given up.
     /// With the pass the refusal was in: a box drawn earlier in that same pass records its save
     /// again only in the next one.
-    edit_saves_refused: (u64, Vec<crate::text_field::Save>),
+    edit_saves_refused: Option<app::RefusedTextSaves>,
     /// Escape received before the framework routes it away from egui's input.
     text_save_escape: bool,
     control_rx: Option<Receiver<ControlRequest>>,
@@ -886,8 +898,10 @@ pub struct Caches {
     pub denoise: panels::denoise::Ui,
     /// AI Defringe: what the pump last saw and a model file waiting to be accepted.
     pub aidefringe: panels::aidefringe::Ui,
-    /// Bumped when a face model is installed, removed or chosen, so Settings re-reads the list at once.
+    /// Bumped when a face model or matching setting changes, so Settings re-reads the list at once.
     pub faces_epoch: u64,
+    /// The time and matching settings last checked for the cached face views.
+    face_matching_seen: Option<(f64, (usize, bool))>,
     /// Face model downloads the user started, followed until installed (see `panels::faces::pump`).
     pub faces_dl_watch: Vec<String>,
     /// Whether the background face indexer is running, how many faces it has embedded, how many photos are left, and
