@@ -296,6 +296,7 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
     let gpu = std::cell::RefCell::new(serde_json::Value::Null);
     let hardware_runs = std::cell::RefCell::new(Vec::new());
     let software_run = std::cell::RefCell::new(serde_json::Value::Null);
+    let first_pass_gpu_skips = std::cell::RefCell::new(None);
     // What this machine offers the GPU tests, once, after the workspace tests (whose build the
     // probe reuses). Never fails the run: the report says what went wrong.
     let probe = || {
@@ -445,6 +446,11 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
             eprintln!("{}", ci_affected::nothing_to_run(s.k, s.n));
         }
         results.push(serde_json::json!({"name": name, "status": status, "seconds": t.elapsed().as_secs_f64()}));
+        if *name == "test" {
+            // the GPU tests this run's test step skipped, kept privately for the `gpu-software`
+            // count: another invocation in this checkout may replace the shared skip log later
+            *first_pass_gpu_skips.borrow_mut() = Some(ci_report::first_pass_gpu_skips(&ci_report::read_skips(&report_dir, &root)));
+        }
         if *name == "test" && workspace_extras {
             // right after the workspace tests, before parity and wasm build other feature sets
             probe();
@@ -471,6 +477,11 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
     }
 
     let skips = ci_report::read_skips(&report_dir, &root);
+    let mut software = software_run.take();
+    // without the test step's own skips (it didn't run) the report can't say which tests gpu-software ran
+    if let (Some(entry), Some(first_pass)) = (software.as_object_mut(), first_pass_gpu_skips.take()) {
+        entry.insert("first_pass".to_owned(), serde_json::json!(first_pass));
+    }
     let ram_mb = available_ram_mb();
     let report = serde_json::json!({
         "schema": ci_report::SCHEMA,
@@ -486,7 +497,7 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
         "capabilities": {"gpu": gpu.take(), "data": ci_report::data(&root, &RAW_SAMPLES.iter().map(|s| s.0).collect::<Vec<_>>())},
         "steps": results,
         "hardware": hardware_runs.take(),
-        "software": software_run.take(),
+        "software": software,
         "skips": ci_report::skips_json(&skips),
     });
     print!("{}", ci_report::summary_text(&report));
@@ -523,7 +534,8 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
 /// [`ci_report::SKIP_LOG_REQUIRED_ENV`], so a skip that can't be logged fails its test, and a line
 /// of the log that isn't a skip record fails the step. Nothing to run (a hardware adapter, none, a
 /// failed probe, even of one backend) is not a failure, but the report and summary say why, and on
-/// GitHub Actions it is a warning unless the pipeline had a GPU: the GPU tests then ran nowhere.
+/// GitHub Actions it is a warning unless the pipeline had a GPU, on which the test step ran the GPU
+/// tests: otherwise they may have run nowhere (a failed probe leaves that unknown).
 fn gpu_software(
     root: &std::path::Path,
     probe: &dyn Fn(),

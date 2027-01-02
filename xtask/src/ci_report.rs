@@ -532,19 +532,27 @@ pub fn counts_by_need(skips: &[Skip]) -> Vec<(String, usize)> {
     v
 }
 
+/// The `lightcraft-gpu` tests that skipped for a GPU in the test step, as `[binary, test]`: what
+/// the report's `software` entry holds as `first_pass`. Taken from the shared skip list right after
+/// the test step, so that [`ran_on_software`] doesn't depend on `target/ci/skips-test.jsonl` as it
+/// is at the end of the run, which another invocation in the same checkout may have replaced.
+pub fn first_pass_gpu_skips(skips: &[Skip]) -> BTreeSet<[String; 2]> {
+    let ours = |s: &&Skip| s.need == "gpu" && s.location.replace('\\', "/").starts_with("crates/gpu/") && s.steps.iter().any(|x| x == "test");
+    skips.iter().filter(ours).map(|s| [s.binary.clone(), s.test.clone()]).collect()
+}
+
 /// When the `gpu-software` step passed: how many `lightcraft-gpu` tests that skipped for a GPU in the
-/// test step it then ran, so the skip list doesn't read as if nothing had checked them. A test that
-/// skipped there too (the entry's `skipped`, from [`skipped_tests`]) is not one of them.
-fn ran_on_software(report: &Value, skips: &[Skip]) -> Option<String> {
+/// test step it then ran, so the skip list doesn't read as if nothing had checked them. Both sets
+/// are the run's own, kept in the `software` entry: the test step's skips (`first_pass`, from
+/// [`first_pass_gpu_skips`]) less those that skipped there too (`skipped`, from [`skipped_tests`]).
+/// Without either, which tests ran is unknown and none is said to have.
+fn ran_on_software(report: &Value) -> Option<String> {
     if report["software"]["status"].as_str() != Some("ok") {
         return None;
     }
-    let of = |s: &Skip| [s.binary.clone(), s.test.clone()];
-    let in_step = |s: &&Skip, step: &str| s.steps.iter().any(|x| x == step);
-    // no list: which tests ran is unknown, so none is said to have
     let still: BTreeSet<[String; 2]> = serde_json::from_value(report["software"]["skipped"].clone()).ok()?;
-    let ours = |s: &&Skip| s.need == "gpu" && s.location.replace('\\', "/").starts_with("crates/gpu/");
-    let ran = skips.iter().filter(|s| ours(s) && in_step(s, "test")).map(of).filter(|t| !still.contains(t)).collect::<BTreeSet<_>>().len();
+    let first: BTreeSet<[String; 2]> = serde_json::from_value(report["software"]["first_pass"].clone()).ok()?;
+    let ran = first.difference(&still).count();
     (ran > 0).then(|| format!("{ran} lightcraft-gpu tests that skipped for a GPU in the test step then ran in gpu-software, on the software adapter"))
 }
 
@@ -717,7 +725,7 @@ pub fn summary_text(report: &Value) -> String {
     } else {
         let counts: Vec<String> = counts_by_need(&skips).iter().map(|(k, n)| format!("{k} {n}")).collect();
         let _ = writeln!(s, "Skipped tests: {} passed without running their checks ({}):", skips.len(), counts.join(", "));
-        if let Some(ran) = ran_on_software(report, &skips) {
+        if let Some(ran) = ran_on_software(report) {
             let _ = writeln!(s, "  {ran}");
         }
         for (need, n) in counts_by_need(&skips) {
@@ -783,7 +791,7 @@ pub fn summary_md(report: &Value) -> String {
         let _ = writeln!(s, "\nSkipped tests: {}.", no_skips(report));
     } else {
         let counts: Vec<String> = counts_by_need(&skips).iter().map(|(k, n)| format!("{k} {n}")).collect();
-        if let Some(ran) = ran_on_software(report, &skips) {
+        if let Some(ran) = ran_on_software(report) {
             let _ = writeln!(s, "\n{ran}.");
         }
         let _ = writeln!(s, "\n<details><summary>{} tests skipped ({})</summary>\n", skips.len(), counts.join(", "));
@@ -1104,6 +1112,7 @@ mod tests {
                 skip("raws", "corpus", "crates/gpu/src/render.rs:1", "test"),
             ],
         });
+        report["software"]["first_pass"] = json!(first_pass_gpu_skips(&skips_from(&report)));
         let said = "2 lightcraft-gpu tests that skipped for a GPU in the test step then ran in gpu-software";
         assert!(summary_text(&report).contains(said), "{}", summary_text(&report));
         assert!(summary_md(&report).contains(said), "{}", summary_md(&report));
@@ -1120,15 +1129,46 @@ mod tests {
             |test: &str| json!({"need": "gpu", "reason": "software adapter", "test": test, "binary": "it", "location": "crates/gpu/src/ctx.rs:1"});
         prepare(&root).unwrap();
         std::fs::write(skip_log(&root, "test"), format!("{}\n{}\n", skip("twice"), skip("once"))).unwrap();
+        let first_pass = first_pass_gpu_skips(&read_skips(&dir(&root), &root));
         let log = run_skip_log(&root, "gpu-software").unwrap();
         std::fs::write(&log, format!("{}\n", skip("twice"))).unwrap();
         // the shared log can't be opened for appending: a folder stands in its place
         std::fs::create_dir_all(skip_log(&root, "gpu-software")).unwrap();
         let text = finish_run_skip_log(&root, "gpu-software", &log).unwrap();
         let skips = read_skips(&dir(&root), &root);
-        let report = json!({"software": {"status": "ok", "skipped": skipped_tests(&text)}, "skips": skips_json(&skips)});
+        let report = json!({
+            "software": {"status": "ok", "skipped": skipped_tests(&text), "first_pass": first_pass},
+            "skips": skips_json(&skips),
+        });
         for out in [summary_text(&report), summary_md(&report)] {
             assert!(out.contains("1 lightcraft-gpu tests that skipped for a GPU in the test step then ran"), "{out}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The count comes from the test step's skips as they were when that step ended: another
+    /// invocation in the same checkout replacing the shared `skips-test.jsonl` later changes nothing,
+    /// and without those skips no count is said.
+    #[test]
+    fn the_count_of_tests_that_ran_does_not_follow_a_replaced_shared_skip_log() {
+        let root = tmp("software-skips-replaced");
+        let skip =
+            |test: &str| json!({"need": "gpu", "reason": "no GPU adapter", "test": test, "binary": "it", "location": "crates/gpu/src/ctx.rs:1"});
+        prepare(&root).unwrap();
+        std::fs::write(skip_log(&root, "test"), format!("{}\n{}\n", skip("a"), skip("b"))).unwrap();
+        let first_pass = first_pass_gpu_skips(&read_skips(&dir(&root), &root));
+        // another run's `prepare` and test step: its skips are not this run's
+        prepare(&root).unwrap();
+        std::fs::write(skip_log(&root, "test"), format!("{}\n{}\n{}\n{}\n", skip("x"), skip("y"), skip("z"), skip("w"))).unwrap();
+        let skips = skips_json(&read_skips(&dir(&root), &root));
+        let said = "2 lightcraft-gpu tests that skipped for a GPU in the test step then ran";
+        let report = json!({"software": {"status": "ok", "skipped": [], "first_pass": first_pass}, "skips": skips});
+        for out in [summary_text(&report), summary_md(&report)] {
+            assert!(out.contains(said), "{out}");
+        }
+        let unknown = json!({"software": {"status": "ok", "skipped": []}, "skips": skips});
+        for out in [summary_text(&unknown), summary_md(&unknown)] {
+            assert!(!out.contains("then ran in gpu-software"), "{out}");
         }
         std::fs::remove_dir_all(&root).unwrap();
     }
