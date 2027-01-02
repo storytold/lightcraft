@@ -159,7 +159,7 @@ fn write_jpegs_by(
         guard.check(&target)?;
         let (part, mut f) = PartFile::new(&target)?;
         f.write_all(&jpg).map_err(|e| format!("{}: {e}", part.part.display()))?;
-        f.sync_all().map_err(|e| format!("{}: {e}", part.part.display()))?;
+        lightcraft_catalog::safe_file::sync_file(&f).map_err(|e| format!("{}: {e}", part.part.display()))?;
         bytes = bytes.saturating_add(jpg.len());
         parts.push(part);
     }

@@ -24,7 +24,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use lightcraft_catalog::{PhotoId, safe_file};
+use lightcraft_catalog::PhotoId;
+use lightcraft_catalog::safe_file::{self, sync_file};
 use lightcraft_codecs::video::{Av1Encoder, Container, VideoConfig, VideoWriter};
 use lightcraft_pipeline::{OutputDepth, OutputSpace};
 use lightcraft_raster::Rgba8;
@@ -942,7 +943,7 @@ impl Prepared {
         // close the file before the rename below; renaming an open file can fail on Windows
         let bytes = {
             let file = pdf.finish(catalog)?.into_inner().map_err(|e| format!("PDF: {}", e.error()))?;
-            file.sync_all().map_err(|e| format!("PDF: {e}"))?;
+            sync_file(&file).map_err(|e| format!("PDF: {e}"))?;
             file.metadata().map_err(|e| format!("PDF: {e}"))?.len()
         };
         part.commit(&self.guard)?;
@@ -986,7 +987,7 @@ impl Prepared {
             self.guard.check(&target)?;
             let (part, mut f) = PartFile::new(&target)?;
             f.write_all(&jpg).map_err(|e| format!("{}: {e}", part.part.display()))?;
-            f.sync_all().map_err(|e| format!("{}: {e}", part.part.display()))?;
+            sync_file(&f).map_err(|e| format!("{}: {e}", part.part.display()))?;
             bytes = bytes.saturating_add(jpg.len());
             parts.push(part);
         }
@@ -1105,7 +1106,7 @@ impl Prepared {
         let periods = mux.periods();
         let file = mux.finish().map_err(|e| e.to_string())?;
         let file = file.into_inner().map_err(|e| format!("video: {}", e.error()))?;
-        file.sync_all().map_err(|e| format!("video: {e}"))?;
+        sync_file(&file).map_err(|e| format!("video: {e}"))?;
         let bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
         drop(file);
         if cancel.load(Ordering::Relaxed) {

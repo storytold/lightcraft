@@ -235,6 +235,19 @@ fn a_jpeg_sequence_waits_for_a_print_into_the_same_folder() {
     assert_eq!(dir.files("Trip"), vec!["Trip-001.jpg"]);
 }
 
+/// A share that refuses macOS's full flush takes a plain one: the flush that falls back to it, not the file's own.
+#[test]
+fn every_format_is_flushed_in_the_way_a_network_share_takes() {
+    use lightcraft_catalog::safe_file::syncs_on_this_thread;
+    let dir = Scratch::new("flush");
+    let (mut s, ids) = session(1);
+    for (format, path) in [("pdf", "show.pdf"), ("jpeg", "Show"), ("video", "show.mp4")] {
+        let before = syncs_on_this_thread();
+        export(&mut s, json!({"format": format, "path": dir.path(path), "size": 64, "ids": ids}));
+        assert!(syncs_on_this_thread() > before, "{format}");
+    }
+}
+
 /// MP4 boxes of a byte range: (type, body range).
 fn boxes(d: &[u8], r: std::ops::Range<usize>) -> Vec<([u8; 4], std::ops::Range<usize>)> {
     let mut out = Vec::new();
