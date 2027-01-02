@@ -206,6 +206,65 @@ fn capture_readiness_excludes_prefetch_but_keeps_photo_and_thumbnail_work() {
     assert_eq!(renderer.in_flight_without_prefetch(), 0);
     assert_eq!(renderer.in_flight(), 0);
 }
+/// With an offload (the browser's render workers), a prefetch waits for one of them instead of running on the UI thread.
+#[test]
+fn a_prefetch_goes_to_the_offload() {
+    let p = photo();
+    let mut session = Session::new();
+    session.catalog.apply(Op::AddPhoto { photo: Box::new((*p).clone()) }).unwrap();
+    let mut renderer = Renderer { pool: JobPool::new(0), offload: Some(Box::new(Blocked)), ..Default::default() };
+    let slot = Slot::Prefetch(0);
+    renderer.prefetch(slot, session.thumb_job(p.id, 384).unwrap(), 1);
+    assert_eq!(renderer.pool.run_inline(1), 0, "nothing for the UI thread");
+    assert_eq!(renderer.queue.iter().map(|q| q.slot).collect::<Vec<_>>(), [slot]);
+    assert!(renderer.retain_prefetches(&[]), "a queued one can still be dropped");
+    assert_eq!((renderer.queue.len(), renderer.in_flight()), (0, 0));
+}
+/// Review of #7428: after the view shrinks, a neighbour whose larger view is kept isn't rendered again by the offload.
+#[test]
+fn a_prefetch_with_a_larger_view_kept_starts_no_job() {
+    let mut session = Session::with_demo();
+    let id = session.visible_cloned()[0];
+    session.neighbour_job(id, 256, 256, true, false).unwrap().run().rendered.unwrap();
+    let mut renderer = Renderer { pool: JobPool::new(0), offload: Some(Box::new(Blocked)), ..Default::default() };
+    let mut jobs = |edge, develop| {
+        renderer.prefetch(Slot::Prefetch(0), session.neighbour_job(id, edge, edge, true, develop).unwrap(), 1);
+        let jobs = (renderer.queue.len(), renderer.in_flight());
+        renderer.drop_queued(Slot::Prefetch(0));
+        jobs
+    };
+    assert_eq!(jobs(128, false), (0, 0));
+    assert_eq!(jobs(512, false), (1, 1), "the kept view is too small");
+    assert_eq!(jobs(128, true), (1, 1), "editing needs the decoded source");
+}
+/// Review of #7428: a prefetch that waited for a worker while its view got kept (by the photo's twin) isn't sent to one.
+#[test]
+fn a_queued_prefetch_whose_view_got_kept_is_not_started() {
+    struct Counting(std::rc::Rc<std::cell::Cell<usize>>);
+    impl RenderOffload for Counting {
+        fn try_start(&mut self, _: Slot, _: RenderJob) -> Option<RenderJob> {
+            self.0.set(self.0.get() + 1);
+            None
+        }
+        fn finished(&mut self) -> Vec<(Slot, RenderResult, f64)> {
+            vec![]
+        }
+    }
+    let mut session = Session::with_demo();
+    let id = session.visible_cloned()[0];
+    let mut renderer = Renderer { pool: JobPool::new(0), offload: Some(Box::new(Blocked)), ..Default::default() };
+    let slot = Slot::Prefetch(0);
+    renderer.prefetch(slot, session.neighbour_job(id, 256, 256, true, false).unwrap(), 1);
+    assert_eq!((renderer.queue.len(), renderer.in_flight()), (1, 1), "waits for a worker");
+    // the twin's render fills the cache while it waits
+    session.neighbour_job(id, 256, 256, true, false).unwrap().run().rendered.unwrap();
+    let started = std::rc::Rc::new(std::cell::Cell::new(0));
+    renderer.offload = Some(Box::new(Counting(started.clone())));
+    renderer.dispatch();
+    assert_eq!(started.get(), 0, "no worker job");
+    assert_eq!((renderer.queue.len(), renderer.in_flight(), renderer.ahead_cost.len()), (0, 0, 0), "nothing stays pending");
+    assert!(!renderer.requests.contains_key(&slot));
+}
 #[test]
 fn snapshot_tracks_cow_edits_undo_reload_and_replacement() {
     let mut catalog = Catalog::default();
@@ -1509,6 +1568,104 @@ fn a_drag_gets_its_live_hdr_histogram_beside_the_drafts() {
 }
 
 #[test]
+fn a_draft_asked_with_the_other_blending_preview_answer_is_not_kept() {
+    let (mut app, work, ctx) = fixture();
+    let mut jobs = Vec::new();
+    for exposure in [1.0, 2.0, 3.0] {
+        let mut edit = lightcraft_develop::DevelopSettings::default();
+        edit.hdr.enabled = true;
+        edit.light.exposure = exposure;
+        app.session.catalog.apply(Op::SetDevelop { id: PhotoId(1), settings: Arc::new(edit), label: "drag".into(), edited: None }).unwrap();
+        let job = app.session.render_job(PhotoId(1), 32, 32, false, true).unwrap();
+        // the first two are asked with Alt held, the last after it was released
+        app.renderer.want_preview_state(Slot::HdrHistogram, Some(job.key), exposure < 3.0);
+        app.renderer.request(Slot::HdrHistogram, job, 95);
+        jobs.push(take_job(&work).1);
+    }
+    let mut jobs = jobs.into_iter();
+    let (first, _second, last) = (jobs.next().unwrap(), jobs.next().unwrap(), jobs.next().unwrap());
+    // more keys asked for later, short of the limit: the ones still running keep their answer
+    for key in 0..100u64 {
+        app.renderer.want_preview_state(Slot::HdrHistogram, Some(key), false);
+    }
+    app.renderer.want_preview_state(Slot::HdrHistogram, Some(last.key), false);
+    // a saturated draft that finishes after Alt was released is dropped (the same photo, the same drag)
+    finish(&mut app, &work, &ctx, Slot::HdrHistogram, first.run());
+    assert!(app.renderer.live_hdr_histogram.is_none(), "a saturated draft is not shown after Alt was released");
+    let last_key = last.key;
+    finish(&mut app, &work, &ctx, Slot::HdrHistogram, last.run());
+    assert_eq!(app.renderer.live_hdr_histogram.as_ref().map(|l| l.1), Some(last_key));
+    assert!(!app.renderer.live_hdr_histogram_saturated());
+    // a stored histogram of the other answer is dropped when the wanted one changes
+    app.renderer.want_preview_state(Slot::HdrHistogram, Some(1_000), true);
+    assert!(app.renderer.live_hdr_histogram.is_none());
+}
+
+#[test]
+fn a_job_still_running_keeps_its_blending_preview_answer_however_many_keys_follow() {
+    let (mut app, _work, _ctx) = fixture();
+    app.renderer.want_preview_state(Slot::Main, Some(1), true);
+    app.renderer.want_preview_state(Slot::Main, Some(2), true);
+    app.renderer.preview_ask_done(Slot::Main, 2);
+    for key in 10..10 + 400u64 {
+        app.renderer.want_preview_state(Slot::Main, Some(key), false);
+        // (every later job but the first has come back)
+        app.renderer.preview_ask_done(Slot::Main, key);
+    }
+    assert!(app.renderer.preview_superseded(Slot::Main, 1), "its job has not come back: the answer is kept");
+    assert!(!app.renderer.preview_superseded(Slot::Main, 2), "a job that came back is forgotten when room is needed");
+    let kept = app.renderer.preview_asks[&Slot::Main].keys.len();
+    assert!(kept <= PREVIEW_ASKS_KEPT, "{kept} answers kept");
+}
+
+#[test]
+fn jobs_replaced_while_they_wait_do_not_crowd_out_the_answers_that_matter() {
+    let (mut app, _work, _ctx) = fixture();
+    // a job that runs for the whole drag, asked with Alt held
+    app.renderer.want_preview_state(Slot::Region, Some(1), true);
+    // then far more asks than the limit, each replaced by the next before it ran
+    for key in 10..10 + 3 * PREVIEW_ASKS_LIMIT as u64 {
+        app.renderer.want_preview_state(Slot::Region, Some(key), false);
+        app.renderer.preview_ask_never_runs(Slot::Region, Some(key));
+    }
+    assert!(app.renderer.preview_superseded(Slot::Region, 1), "the running job keeps its answer");
+    let kept = app.renderer.preview_asks[&Slot::Region].keys.len();
+    assert!(kept <= PREVIEW_ASKS_KEPT, "{kept} answers kept");
+    // the newest ask is remembered, not thrown out by the next one
+    let newest = 9 + 3 * PREVIEW_ASKS_LIMIT as u64;
+    app.renderer.want_preview_state(Slot::Region, Some(newest + 1), false);
+    assert!(app.renderer.preview_asks[&Slot::Region].keys.iter().any(|ask| ask.key == newest));
+}
+
+#[test]
+fn the_newest_request_asked_with_the_other_blending_preview_answer_is_not_shown_and_is_asked_again() {
+    let (mut app, work, ctx) = fixture();
+    let job = app.session.render_job(PhotoId(1), 32, 32, false, true).unwrap();
+    app.renderer.want_preview_state(Slot::Main, Some(job.key), true);
+    app.renderer.request(Slot::Main, job.clone(), 100);
+    let (slot, queued) = take_job(&work);
+    // Alt was released before the frame that collects the result
+    app.renderer.want_preview_states(false);
+    finish(&mut app, &work, &ctx, slot, queued.run());
+    assert!(!app.renderer.textures.contains_key(&Slot::Main), "the saturated render is not shown");
+    assert!(!app.renderer.is_pending(Slot::Main), "its request is over");
+    app.renderer.want_preview_state(Slot::Main, Some(job.key), false);
+    app.renderer.request(Slot::Main, job, 100);
+    assert!(app.renderer.is_pending(Slot::Main), "the view can ask again");
+}
+
+#[test]
+fn a_zoomed_tile_asked_with_the_other_blending_preview_answer_is_superseded() {
+    let (mut app, _work, _ctx) = fixture();
+    app.renderer.want_preview_state(Slot::Region, Some(7), true);
+    assert!(!app.renderer.preview_superseded(Slot::Region, 7), "asked with what is wanted");
+    app.renderer.want_preview_state(Slot::Region, Some(8), false);
+    assert!(app.renderer.preview_superseded(Slot::Region, 7), "Alt released: the saturated tile is out of date");
+    assert!(!app.renderer.preview_superseded(Slot::Region, 8));
+    assert!(!app.renderer.preview_superseded(Slot::Region, 9), "a key never asked for is not judged");
+}
+
+#[test]
 fn library_reset_rejects_old_job_even_when_photo_id_and_key_are_reused() {
     let (mut app, work, ctx) = fixture();
     request(&mut app);
@@ -2393,6 +2550,7 @@ fn look_ahead_backs_off_and_recovers_around_the_same_photo() {
 #[test]
 fn shrinking_look_ahead_drops_only_neighbour_owned_requests() {
     let (mut app, _) = raw_loupe(3);
+    app.renderer.offload = None; // the real job pool
     let current = PhotoId(1);
     let neighbour = PhotoId(2);
     let job = app.session.loupe_job(current, 64, 64, true).unwrap();
@@ -2695,6 +2853,7 @@ fn obsolete_running_work_is_counted_before_replacements_are_asked_for() {
     use crate::panels::detail::{Prepare, update_look_ahead};
     use std::sync::atomic::Ordering;
     let Gated { mut app, ctx, gate, sources, .. } = gated_loupe();
+    app.renderer.offload = None; // the real job pool
     let held = gate.lock().unwrap();
     let job = app.session.neighbour_job(PhotoId(3), 64, 64, true, true).unwrap();
     app.renderer.prefetch(Slot::Prefetch(0), job, 4);
@@ -2851,6 +3010,7 @@ fn dropped_running_decodes_and_thumbnails_keep_counting_until_they_finish() {
             app.renderer.poll(&ctx, &mut app.session);
         }
     };
+    app.renderer.offload = None; // the real job pool
     let held = gate.lock().unwrap();
     let job = app.session.neighbour_job(PhotoId(2), 64, 64, true, true).unwrap();
     app.renderer.prefetch(Slot::Prefetch(0), job, 4);

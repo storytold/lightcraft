@@ -169,8 +169,12 @@ fn status_and_model_commands_without_the_model() {
     if Segmenter::AVAILABLE {
         let b = &st["backend"];
         assert!(b["device"].is_null() && b["encodeMs"].is_null() && b["analyzeMs"].is_null(), "{b}");
-        // the GPU switches show before the model loads (macOS: Metal, which only the environment switches govern)
-        let off = if cfg!(target_os = "macos") { lightcraft_gpu::env_off_reason().map(str::to_string) } else { lightcraft_gpu::switched_off() };
+        // the GPU switches show before the model loads (candle on Metal: only the environment switches govern it)
+        #[cfg(feature = "sam")]
+        let metal = lightcraft_segment::metal_usable().is_ok();
+        #[cfg(not(feature = "sam"))]
+        let metal = false;
+        let off = if metal { lightcraft_gpu::env_off_reason().map(str::to_string) } else { lightcraft_gpu::switched_off() };
         assert_eq!(b["fallback"].as_str(), off.as_deref(), "{b}");
     } else {
         assert!(st["backend"].is_null());
@@ -520,5 +524,62 @@ fn the_choice_of_where_ai_masks_run_is_kept() {
     // without a settings file the choice holds for the session
     let mut memory = Session::with_demo();
     assert_eq!(memory.execute("segment.settings", &json!({"runOn": "cpu"})).unwrap()["runOn"], "cpu");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Lens Blur's Find Subject creates a focus-only Object mask, so a remembered Object effect
+/// (sliders or Color Mixer) must not leak onto it or its intermediate "Add Mask" undo step (#7743).
+#[cfg(feature = "sam")]
+#[test]
+fn lens_blur_find_subject_leaves_remembered_effect_off_its_focus_mask() {
+    use lightcraft_develop::{LocalAdjustments, Mixer, SegMask};
+    if let Some(remote) = Session::with_demo().segmenter.remote_endpoint() {
+        lightcraft_testkit::skip!(Model, "LIGHTCRAFT_SAM3_REMOTE is set ({remote}), so Find Subject uses the remote SAM 3 worker");
+        return;
+    }
+    let mut s = Session::with_demo();
+    s.segmenter.background = true;
+    let dir = damaged_model("find-subject-no-effect");
+    s.segmenter.dir = Some(dir.clone());
+    let id = s.active().unwrap();
+
+    // Save an effect carrying both local sliders and a non-neutral Color Mixer, and remember it for Object masks.
+    let seed = s.execute("mask.add", &json!({"kind": "radial"})).unwrap()["activeMask"].as_u64().unwrap();
+    s.execute("mask.adjust", &json!({"id": seed, "values": {"exposure": 1.25}})).unwrap();
+    let mut mixer = Mixer::default();
+    mixer.red.sat = 45.0;
+    mixer.blue.hue = -30.0;
+    s.execute("mask.setColorSection", &json!({"id": seed, "section": "mixer", "value": mixer})).unwrap();
+    s.execute("mask.saveEffect", &json!({"id": seed, "name": "Warm Object"})).unwrap();
+    s.execute("mask.delete", &json!({"id": seed})).unwrap();
+    s.execute("mask.toolEffect", &json!({"tool": "object", "name": "Warm Object"})).unwrap();
+
+    // An ordinary Object mask still inherits the remembered sliders and Color Mixer.
+    let seg = SegMask::from_logits(4, &[8.0; 16]);
+    let r = s.execute("mask.add", &json!({"kind": "object", "points": [[0.5, 0.5]], "seg": seg})).unwrap();
+    let ordinary = u32::try_from(r["activeMask"].as_u64().unwrap()).unwrap();
+    let d = s.develop_of(id).unwrap();
+    let ordinary_mask = d.masks.iter().find(|m| m.id == ordinary).unwrap();
+    assert_eq!(ordinary_mask.adjust.exposure, 1.25);
+    assert_eq!(ordinary_mask.mixer, mixer);
+
+    // Find Subject creates a focus-only mask with neither sliders nor Color Mixer.
+    let r = s.execute("lensBlur.findSubject", &json!({})).unwrap();
+    assert_eq!(r["pending"], true);
+    let subject = u32::try_from(r["mask"].as_u64().unwrap()).unwrap();
+    let d = s.develop_of(id).unwrap();
+    assert_eq!(d.lens_blur.focus_mask, Some(subject));
+    let focus_mask = d.masks.iter().find(|m| m.id == subject).unwrap();
+    assert_eq!(focus_mask.adjust, LocalAdjustments::default());
+    assert_eq!(focus_mask.mixer, Mixer::default());
+
+    // Undoing "Lens Blur Subject" back to the intermediate "Add Mask" step leaves the mask clean too.
+    s.execute("edit.undo", &json!({})).unwrap();
+    let d = s.develop_of(id).unwrap();
+    let intermediate = d.masks.iter().find(|m| m.id == subject).unwrap();
+    assert_eq!(intermediate.adjust, LocalAdjustments::default());
+    assert_eq!(intermediate.mixer, Mixer::default());
+
+    let _ = settle(&mut s, Duration::from_secs(60));
     let _ = std::fs::remove_dir_all(dir);
 }

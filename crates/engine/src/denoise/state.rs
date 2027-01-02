@@ -118,6 +118,8 @@ pub(crate) struct State {
     /// for a denoised texture after its product is made again.
     pub(super) eviction_epoch: u64,
     pub(super) active_seen: Option<web_time::Instant>,
+    /// Set while a render nobody asked for is set up: the pictures on disk are left for its worker to look at.
+    pub(super) held_only: bool,
     /// `settings.json` as last read (with the model choice).
     pub(crate) settings: Settings,
     /// The index must be made again (the library, the model or the cache changed).
@@ -152,6 +154,7 @@ impl Default for State {
             products: Default::default(),
             eviction_epoch: 0,
             active_seen: None,
+            held_only: false,
             settings: Settings::default(),
             dirty: true,
             reindexed: None,

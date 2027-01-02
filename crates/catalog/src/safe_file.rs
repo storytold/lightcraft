@@ -36,10 +36,11 @@
 //!   or cut it), never through a link planted at its name, nor a FIFO or a device (issue #2552).
 //!   The replacing writes above are safe already: a rename replaces a link, it doesn't follow it.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, Write};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Open the regular file at `path` when it is no larger than `max` bytes, returning it and its length.
@@ -97,6 +98,8 @@ fn open_to_read(path: &Path) -> io::Result<(File, fs::Metadata)> {
 thread_local! {
     static FAIL_AFTER: Cell<Option<u64>> = const { Cell::new(None) };
     static SYNCS: Cell<u64> = const { Cell::new(0) };
+    /// The [`on_rename_wait`] hooks whose guards live, the newest last.
+    static RENAME_WAIT_HOOKS: RefCell<Vec<RenameWaitHook>> = const { RefCell::new(Vec::new()) };
     #[cfg(feature = "fault-injection")]
     static NO_HARD_LINKS: Cell<bool> = const { Cell::new(false) };
     #[cfg(feature = "fault-injection")]
@@ -109,9 +112,12 @@ thread_local! {
     static NO_FULL_FLUSH: Cell<bool> = const { Cell::new(false) };
     #[cfg(test)]
     static REFUSE_REOPEN: Cell<bool> = const { Cell::new(false) };
-    /// Plain `fsync` fallbacks on regular files (not folders: `sync_dir` uses `sync_file` too).
+    /// Plain `fsync` fallbacks on regular files.
     #[cfg(all(test, unix))]
     static FILE_PLAIN_FSYNCS: Cell<u64> = const { Cell::new(0) };
+    /// Plain `fsync` fallbacks on directories.
+    #[cfg(all(test, unix))]
+    static DIR_PLAIN_FSYNCS: Cell<u64> = const { Cell::new(0) };
 }
 
 /// How many file and folder syncs this module made **on the calling thread** (for tests: a
@@ -126,8 +132,17 @@ pub fn syncs_on_this_thread() -> u64 {
 /// although a plain `fsync` works there (issue #6390): such a volume gets that `fsync`, the
 /// strongest flush it offers. Any other error, or a failing `fsync`, fails the sync.
 pub fn sync_file(f: &File) -> io::Result<()> {
+    sync_file_mode(f, false)
+}
+
+/// Like [`sync_file`], with `sync_data` instead of `sync_all` for log appends and their rollbacks.
+pub(crate) fn sync_data_file(f: &File) -> io::Result<()> {
+    sync_file_mode(f, true)
+}
+
+fn sync_file_mode(f: &File, data_only: bool) -> io::Result<()> {
     SYNCS.with(|c| c.set(c.get() + 1));
-    let r = full_flush(f);
+    let r = full_flush(f, data_only);
     #[cfg(unix)]
     if let Err(e) = &r
         && full_flush_unsupported(e)
@@ -137,12 +152,43 @@ pub fn sync_file(f: &File) -> io::Result<()> {
     r
 }
 
-fn full_flush(f: &File) -> io::Result<()> {
+fn full_flush(f: &File, data_only: bool) -> io::Result<()> {
     #[cfg(all(test, unix))]
     if NO_FULL_FLUSH.with(Cell::get) {
         return Err(io::Error::from_raw_os_error(rustix::io::Errno::NOTSUP.raw_os_error()));
     }
-    f.sync_all()
+    if data_only { f.sync_data() } else { f.sync_all() }
+}
+
+/// Tests: how many plain `fsync` fallbacks on regular files happened on the calling thread.
+#[cfg(all(test, unix))]
+pub(crate) fn plain_fsyncs() -> u64 {
+    FILE_PLAIN_FSYNCS.with(Cell::get)
+}
+
+/// Tests: how many plain `fsync` fallbacks on directories happened on the calling thread.
+#[cfg(all(test, unix))]
+pub(crate) fn dir_plain_fsyncs() -> u64 {
+    DIR_PLAIN_FSYNCS.with(Cell::get)
+}
+
+/// Tests: while the guard lives, every full flush on the calling thread returns `ENOTSUP`,
+/// as `F_FULLFSYNC` does on an SMB share mounted by macOS.
+#[cfg(all(test, unix))]
+pub(crate) fn full_sync_unsupported() -> NoFullSync {
+    NO_FULL_FLUSH.with(|c| c.set(true));
+    NoFullSync(())
+}
+
+/// Ends a [`full_sync_unsupported`] when dropped.
+#[cfg(all(test, unix))]
+pub(crate) struct NoFullSync(());
+
+#[cfg(all(test, unix))]
+impl Drop for NoFullSync {
+    fn drop(&mut self) {
+        NO_FULL_FLUSH.with(|c| c.set(false));
+    }
 }
 
 /// The volume has no full flush: ENOTSUP (smbfs) or EOPNOTSUPP.
@@ -156,8 +202,12 @@ fn full_flush_unsupported(e: &io::Error) -> bool {
 #[cfg(unix)]
 fn plain_fsync(f: &File) -> io::Result<()> {
     #[cfg(test)]
-    if f.metadata().is_ok_and(|m| m.is_file()) {
-        FILE_PLAIN_FSYNCS.with(|c| c.set(c.get() + 1));
+    if let Ok(metadata) = f.metadata() {
+        if metadata.is_file() {
+            FILE_PLAIN_FSYNCS.with(|c| c.set(c.get() + 1));
+        } else if metadata.is_dir() {
+            DIR_PLAIN_FSYNCS.with(|c| c.set(c.get() + 1));
+        }
     }
     loop {
         match rustix::fs::fsync(f) {
@@ -184,6 +234,45 @@ impl Drop for FaultGuard {
     fn drop(&mut self) {
         FAIL_AFTER.with(|c| c.set(None));
     }
+}
+
+/// Test hook (in any crate): while the returned guard lives, `hook` is called **on the calling
+/// thread** each time a Windows rename that another program's open file refused is about to be
+/// waited out and tried again (see [`rename_over`]). A test can thereby end that hold exactly when
+/// a retry was seen, not after a guessed time. Nothing calls it where renames are not retried.
+/// Of several hooks only the newest whose guard lives is called. A hook that is running is not called again by a
+/// retried rename it starts itself (that wait only sleeps). A save whose hook panics removes its temp file.
+#[doc(hidden)]
+pub fn on_rename_wait(hook: impl FnMut() + 'static) -> RenameWaitGuard {
+    let hook: RenameWaitHook = Rc::new(RefCell::new(hook));
+    RENAME_WAIT_HOOKS.with(|c| c.borrow_mut().push(Rc::clone(&hook)));
+    RenameWaitGuard(hook)
+}
+
+type RenameWaitHook = Rc<RefCell<dyn FnMut()>>;
+
+/// Ends its own [`on_rename_wait`] when dropped, and no other, in whatever order guards are
+/// dropped. It stays on the thread whose hook it set (not `Send`).
+#[doc(hidden)]
+pub struct RenameWaitGuard(RenameWaitHook);
+
+impl Drop for RenameWaitGuard {
+    fn drop(&mut self) {
+        RENAME_WAIT_HOOKS.with(|c| c.borrow_mut().retain(|hook| !Rc::ptr_eq(hook, &self.0)));
+    }
+}
+
+/// What a retried rename waits with: the [`on_rename_wait`] hook of this thread, if any, then the sleep.
+fn wait_before_retry(duration: std::time::Duration) {
+    // (the list is not borrowed while the hook runs: it may set or end a hook, or panic; a running hook is
+    // borrowed, so a retried rename that it starts finds it busy and only sleeps)
+    let newest = RENAME_WAIT_HOOKS.with(|c| c.borrow().last().cloned());
+    if let Some(newest) = newest
+        && let Ok(mut hook) = newest.try_borrow_mut()
+    {
+        hook();
+    }
+    std::thread::sleep(duration);
 }
 
 /// Fault injection for tests (in any crate): while the returned guard lives, [`publish_new`]
@@ -295,8 +384,8 @@ fn parent_of(path: &Path) -> &Path {
     path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."))
 }
 
-/// Make a rename or a new name in `dir` durable (POSIX). Opening a directory fails on Windows,
-/// where NTFS journals the rename itself, so errors are ignored.
+/// Best-effort directory flush after a rename or creation, using the [`sync_file`] fallback on
+/// Unix. Opening a directory fails on Windows, where NTFS journals the rename itself.
 pub fn sync_dir(dir: &Path) {
     if let Ok(d) = File::open(dir) {
         let _ = sync_file(&d);
@@ -545,6 +634,22 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
     write_atomic_with(path, &mut |w| w.write_all(data)).map(|_| ())
 }
 
+/// [`write_atomic`] for `data` made from what `path` held when the caller read it. On Windows a rename that another
+/// program's open file refused is tried again (see [`rename_over`]); here only while `unchanged()` is true, which is
+/// asked after each wait, right before the next try. When it is false, the save stops with the refusal, the old file
+/// untouched, and the caller reads the file again before it decides anew. (A check and the rename after it can't be
+/// one step: a save in those few instants is not seen.) Elsewhere nothing is retried and `unchanged` is not asked.
+pub fn write_atomic_if_unchanged(path: &Path, data: &[u8], unchanged: &mut dyn FnMut() -> bool) -> io::Result<()> {
+    replace_waiting_while(path, true, false, &mut |w| w.write_all(data), &mut wait_before_retry, unchanged, &mut || Ok(())).map(|_| ())
+}
+
+/// [`write_atomic`] over a file that may be another one by the time the new one is on the disk, as the sync can take a
+/// moment: `check` is asked after it, right before each try of the rename. Its error ends the save, and what is there
+/// stays. (A check and the rename after it can't be one step: a save in those few instants is not seen.)
+pub fn write_atomic_checked(path: &Path, data: &[u8], check: &mut dyn FnMut() -> io::Result<()>) -> io::Result<()> {
+    replace_waiting_while(path, true, false, &mut |w| w.write_all(data), &mut wait_before_retry, &mut || true, check).map(|_| ())
+}
+
 /// [`write_atomic`] with streamed content: `fill` writes it (an error aborts and leaves the old
 /// file). Returns the length written.
 pub fn write_atomic_with(path: &Path, fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>) -> io::Result<u64> {
@@ -565,6 +670,20 @@ pub fn write_atomic_nosync(path: &Path, data: &[u8]) -> io::Result<()> {
     write_atomic_nosync_with(path, &mut |w| w.write_all(data)).map(|_| ())
 }
 
+/// [`write_atomic_nosync`] over a file that must still be what the caller took it for: `unchanged` is asked each time
+/// right before the rename, the complete new file beside the old one by then. When it is false, the save stops with an
+/// error and the old file stays. (A check and the rename after it can't be one step: a save in between is not seen.)
+pub fn write_atomic_nosync_if_unchanged(path: &Path, data: &[u8], unchanged: &mut dyn FnMut() -> bool) -> io::Result<()> {
+    let unchanged = std::cell::RefCell::new(unchanged);
+    let ask = || (unchanged.borrow_mut())();
+    let mut fill = |w: &mut dyn Write| {
+        w.write_all(data)?;
+        w.flush()?;
+        if ask() { Ok(()) } else { Err(io::Error::other("changed by another program")) }
+    };
+    replace_waiting_while(path, false, false, &mut fill, &mut wait_before_retry, &mut || ask(), &mut || Ok(())).map(|_| ())
+}
+
 /// [`write_atomic_nosync`] with streamed content: `fill` writes it (an error aborts and leaves the
 /// old file). Returns the length written.
 pub fn write_atomic_nosync_with(path: &Path, fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>) -> io::Result<u64> {
@@ -573,7 +692,7 @@ pub fn write_atomic_nosync_with(path: &Path, fill: &mut dyn FnMut(&mut dyn Write
 
 /// Temp file (synced when `sync`) renamed over `path`, then the folder synced when `sync`.
 fn replace_with(path: &Path, sync: bool, private: bool, fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>) -> io::Result<u64> {
-    replace_waiting(path, sync, private, fill, &mut std::thread::sleep)
+    replace_waiting(path, sync, private, fill, &mut wait_before_retry)
 }
 
 /// [`replace_with`], with `wait` called before each new try of a Windows rename. The temp file's handle is kept until the
@@ -585,14 +704,34 @@ fn replace_waiting(
     fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>,
     wait: &mut dyn FnMut(std::time::Duration),
 ) -> io::Result<u64> {
+    replace_waiting_while(path, sync, private, fill, wait, &mut || true, &mut || Ok(()))
+}
+
+/// [`replace_waiting`], where a refused Windows rename is also tried again only while `unchanged` says that what the
+/// caller made `data` from is still what `path` holds. It is asked after each wait, right before the next try.
+/// `before_publish` is asked before the first try too, once the temp file is complete (and synced).
+fn replace_waiting_while(
+    path: &Path,
+    sync: bool,
+    private: bool,
+    fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>,
+    wait: &mut dyn FnMut(std::time::Duration),
+    unchanged: &mut dyn FnMut() -> bool,
+    before_publish: &mut dyn FnMut() -> io::Result<()>,
+) -> io::Result<u64> {
     let (tmp, n, file) = write_temp(path, sync, private, fill)?;
+    // (a panic from `wait`, a test hook, must not leave the staged copy behind either)
+    let mut cleanup = DiscardOnUnwind { tmp: &tmp, file: &file, armed: true };
     #[cfg(windows)]
-    let renamed = rename_retrying(&tmp, path, Some(&file), false, wait);
+    let renamed =
+        before_publish().and_then(|()| rename_retrying(&tmp, path, Some(&file), false, wait, &mut || unchanged() && before_publish().is_ok()));
     #[cfg(not(windows))]
     let renamed = {
-        let _ = wait;
-        fs::rename(&tmp, path)
+        let _ = (wait, unchanged);
+        before_publish().and_then(|()| fs::rename(&tmp, path))
     };
+    cleanup.armed = false;
+    drop(cleanup);
     if let Err(e) = renamed {
         discard_temp(&tmp, &file);
         return Err(e);
@@ -602,6 +741,21 @@ fn replace_waiting(
         sync_dir(parent_of(path));
     }
     Ok(n)
+}
+
+/// Removes the temp file ([`discard_temp`]) when dropped while still `armed`: a save that unwound before it was renamed.
+struct DiscardOnUnwind<'a> {
+    tmp: &'a Path,
+    file: &'a File,
+    armed: bool,
+}
+
+impl Drop for DiscardOnUnwind<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            discard_temp(self.tmp, self.file);
+        }
+    }
 }
 
 /// Remove the temp file of a save that failed, never a file that came to the temp name since. On Windows by its handle
@@ -626,7 +780,7 @@ fn discard_temp(tmp: &Path, file: &File) {
 /// `tmp` can't be shown to be that file still (the folder or the name may belong to something else by then).
 pub(crate) fn rename_over(tmp: &Path, path: &Path, staged: Option<&File>) -> io::Result<()> {
     #[cfg(windows)]
-    return rename_when_free(tmp, path, staged, &mut std::thread::sleep);
+    return rename_when_free(tmp, path, staged, &mut wait_before_retry);
     #[cfg(not(windows))]
     {
         let _ = staged;
@@ -637,14 +791,21 @@ pub(crate) fn rename_over(tmp: &Path, path: &Path, staged: Option<&File>) -> io:
 /// [`rename_over`], with `wait` called before each new try.
 #[cfg(windows)]
 fn rename_when_free(tmp: &Path, path: &Path, staged: Option<&File>, wait: &mut dyn FnMut(std::time::Duration)) -> io::Result<()> {
-    rename_retrying(tmp, path, staged, true, wait)
+    rename_retrying(tmp, path, staged, true, wait, &mut || true)
 }
 
 /// The retrying rename. With `staged`, it stops when `tmp` is shown to be another file than that handle. When `strict`,
 /// a name that can't be shown to be the handle's file (the volume gives no file ID) counts as another file; otherwise
 /// the retry goes on there, so that files on such volumes are still saved.
 #[cfg(windows)]
-fn rename_retrying(tmp: &Path, path: &Path, staged: Option<&File>, strict: bool, wait: &mut dyn FnMut(std::time::Duration)) -> io::Result<()> {
+fn rename_retrying(
+    tmp: &Path,
+    path: &Path,
+    staged: Option<&File>,
+    strict: bool,
+    wait: &mut dyn FnMut(std::time::Duration),
+    unchanged: &mut dyn FnMut() -> bool,
+) -> io::Result<()> {
     const ERROR_ACCESS_DENIED: i32 = 5;
     const ERROR_SHARING_VIOLATION: i32 = 32;
     let version = || fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()));
@@ -669,7 +830,8 @@ fn rename_retrying(tmp: &Path, path: &Path, staged: Option<&File>, strict: bool,
         let replaced = staged.is_some_and(|file| {
             (strict || open_file_id(file).is_some()) && crate::store::check_held_file(tmp, file, "the staging file was replaced").is_err()
         });
-        if replaced || version() != before {
+        // (the caller's own check last, right before the next try: it may read the file)
+        if replaced || version() != before || !unchanged() {
             return Err(e);
         }
     }
@@ -996,6 +1158,33 @@ pub fn publish_new(tmp: &Path, path: &Path) -> io::Result<()> {
     }
 }
 
+/// [`publish_new`] for a caller that recognises its own reservation: when the hard link fails, the
+/// name is claimed by an exclusive create that holds `reservation`, and the complete temp file is
+/// then renamed over it. A crash or a failed rename leaves that reservation under the name and it is
+/// never removed here (by then the name may hold someone else's file): the caller recognises it by
+/// its content and may replace it. A reservation this call could not finish writing is removed at
+/// once: it holds no data, so nothing is lost (a caller that recognises a part of `reservation`
+/// would take it for its own as well).
+pub fn publish_new_reserved(tmp: &Path, path: &Path, reservation: &[u8]) -> io::Result<()> {
+    match hard_link(tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
+        Err(_) => {
+            let mut claim = OpenOptions::new().write(true).create_new(true).open(path)?;
+            if let Err(e) = claim.write_all(reservation) {
+                drop(claim);
+                let _ = fs::remove_file(path);
+                return Err(e);
+            }
+            drop(claim);
+            fs::rename(tmp, path)?;
+            #[cfg(feature = "fault-injection")]
+            FALLBACK_PUBLISHES.with(|c| c.set(c.get() + 1));
+            Ok(())
+        }
+    }
+}
+
 /// `fs::hard_link`, failing as on a volume without hard links under `without_hard_links` (in a
 /// build with the `fault-injection` feature).
 fn hard_link(tmp: &Path, path: &Path) -> io::Result<()> {
@@ -1061,7 +1250,12 @@ pub fn open_file_id(file: &File) -> Option<(u64, [u8; 16])> {
 }
 
 #[cfg(windows)]
-pub use lightcraft_wincolor::discard_open_output;
+pub use lightcraft_wincolor::{discard_open_output, open_file_change_time};
+
+/// The full 128-bit ID only, without [`open_file_id`]'s fallback to the shorter index, which two files on ReFS can
+/// share: for a check where taking two files for one would lose one of them.
+#[cfg(windows)]
+pub use lightcraft_wincolor::open_file_id as open_full_file_id;
 
 /// A new DNG needs a stable identity for verified publication and cleanup. If the
 /// volume provides neither kind of file ID, discard just the file we made by handle.
@@ -1209,10 +1403,11 @@ pub fn open_regular(path: &Path, opts: &OpenOptions) -> io::Result<Option<File>>
     Ok(Some(f))
 }
 
-/// `opts` with the system's own no-follow open: `O_NOFOLLOW` on Unix (an open of a link fails with `ELOOP`), with
-/// `O_NONBLOCK` so that a FIFO put there since the look never makes the open wait (a regular file ignores it; a FIFO
-/// opened to write with no reader fails with `ENXIO`), and on Windows `FILE_FLAG_OPEN_REPARSE_POINT` (the link
-/// itself is opened, not what it points to; its handle is no regular file). `opts` itself is left as it is.
+/// `opts` with the system's own no-follow open: `O_NOFOLLOW` on Unix (an open of a link fails with `ELOOP`, or
+/// `EMLINK` on FreeBSD), with `O_NONBLOCK` so that a FIFO put there since the look never makes the open wait (a
+/// regular file ignores it; a FIFO opened to write with no reader fails with `ENXIO`), and on Windows
+/// `FILE_FLAG_OPEN_REPARSE_POINT` (the link itself is opened, not what it points to; its handle is no regular file).
+/// `opts` itself is left as it is.
 fn no_follow(opts: &OpenOptions) -> OpenOptions {
     let o = opts.clone();
     #[cfg(unix)]
@@ -1234,11 +1429,11 @@ fn no_follow(opts: &OpenOptions) -> OpenOptions {
     o
 }
 
-/// The open failed because a link is at the name (`O_NOFOLLOW`'s `ELOOP` on Unix) or a FIFO no one reads
-/// (`O_NONBLOCK`'s `ENXIO`).
-fn refused_by_the_open(e: &io::Error) -> bool {
+/// The open failed because a link is at the name (`O_NOFOLLOW`'s `ELOOP` on Unix, or `EMLINK` on FreeBSD) or a FIFO
+/// no one reads (`O_NONBLOCK`'s `ENXIO`).
+pub(crate) fn refused_by_the_open(e: &io::Error) -> bool {
     #[cfg(unix)]
-    return matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENXIO));
+    return matches!(e.raw_os_error(), Some(libc::ELOOP | libc::EMLINK | libc::ENXIO));
     #[cfg(not(unix))]
     {
         let _ = e;
@@ -1462,7 +1657,157 @@ mod tests {
         let mut held = open();
         replace_waiting(&path, false, false, &mut |w| w.write_all(b"new"), &mut |_| held = None).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"new");
+
+        // a save made from what the file held stops waiting once that is no longer so, and goes on while it is
+        fs::write(&path, b"old").unwrap();
+        let mut held = open();
+        let mut asked = 0;
+        let mut changed = || {
+            asked += 1;
+            false
+        };
+        assert!(write_atomic_if_unchanged(&path, b"new", &mut changed).is_err());
+        assert_eq!(asked, 1);
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        let mut unchanged = || {
+            held = None;
+            true
+        };
+        write_atomic_if_unchanged(&path, b"new", &mut unchanged).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The last look at the old file comes when the new one is complete, so nothing but the rename is left after it.
+    #[test]
+    fn a_file_is_asked_for_changes_once_the_new_one_is_complete() {
+        let dir = temp("nosync-if-unchanged");
+        let path = dir.join("shot.jpg");
+        fs::write(&path, b"old").unwrap();
+        let staged = || {
+            let others = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).filter(|p| *p != path);
+            others.map(|p| fs::read(p).unwrap()).collect::<Vec<_>>()
+        };
+        let mut seen = Vec::new();
+        let mut changed = || {
+            seen = staged();
+            false
+        };
+        assert!(write_atomic_nosync_if_unchanged(&path, b"new", &mut changed).is_err());
+        assert_eq!(seen, [b"new"]);
+        assert!(staged().is_empty(), "nothing is left behind");
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        write_atomic_nosync_if_unchanged(&path, b"new", &mut || true).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+
+        // a program that has the file open for a moment may save it then: it is asked again before the next try
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            let held = OpenOptions::new().read(true).share_mode(3).open(&path).unwrap();
+            let mut asked = 0;
+            let mut once = || {
+                asked += 1;
+                asked == 1
+            };
+            assert!(write_atomic_nosync_if_unchanged(&path, b"newer", &mut once).is_err());
+            assert_eq!(asked, 2);
+            drop(held);
+            assert_eq!(fs::read(&path).unwrap(), b"new");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The file is looked at after the sync, and again before each new try: another one that came there meanwhile stays.
+    #[test]
+    fn a_checked_file_is_looked_at_once_the_new_one_is_synced() {
+        let dir = temp("atomic-checked");
+        let path = dir.join("record");
+        fs::write(&path, b"old").unwrap();
+        let before = syncs_on_this_thread();
+        let mut synced = false;
+        let mut replaced = || {
+            synced = syncs_on_this_thread() > before;
+            fs::write(&path, b"theirs")?;
+            Err(io::Error::other("another file"))
+        };
+        assert!(write_atomic_checked(&path, b"new", &mut replaced).is_err());
+        assert!(synced);
+        assert_eq!(fs::read(&path).unwrap(), b"theirs");
+        assert_eq!(names(&dir), ["record"], "nothing is left behind");
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            let held = OpenOptions::new().read(true).share_mode(3).open(&path).unwrap();
+            let mut asked = 0;
+            let mut once = || {
+                asked += 1;
+                if asked == 1 { Ok(()) } else { Err(io::Error::other("another file")) }
+            };
+            assert!(write_atomic_checked(&path, b"new", &mut once).is_err());
+            assert_eq!(asked, 2);
+            drop(held);
+            assert_eq!(fs::read(&path).unwrap(), b"theirs");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A save made from a read replaces a file nobody has open, without asking whether it changed.
+    #[test]
+    fn a_save_made_from_a_read_replaces_a_free_file() {
+        let dir = temp("write-if-unchanged");
+        let path = dir.join("ui.json");
+        fs::write(&path, b"old").unwrap();
+        write_atomic_if_unchanged(&path, b"new", &mut || panic!("asked without a refused rename")).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A rename-wait hook is called exactly while its guard lives: after it panicked too, and no
+    /// longer once the guard was dropped, by the hook itself or before a newer hook's guard.
+    #[test]
+    fn a_rename_wait_hook_lives_as_long_as_its_guard() {
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let note = |name| {
+            let calls = calls.clone();
+            move || calls.borrow_mut().push(name)
+        };
+        let wait = || wait_before_retry(std::time::Duration::ZERO);
+        let ran = || calls.take();
+
+        let older = on_rename_wait(note("older"));
+        let newer = on_rename_wait(note("newer"));
+        drop(older);
+        wait();
+        assert_eq!(ran(), ["newer"]);
+        drop(newer);
+        wait();
+        assert!(ran().is_empty());
+
+        let own = Rc::new(RefCell::new(None));
+        let ending = note("ending");
+        let guard = on_rename_wait({
+            let own = own.clone();
+            move || {
+                ending();
+                drop(own.borrow_mut().take());
+            }
+        });
+        *own.borrow_mut() = Some(guard);
+        wait();
+        wait();
+        assert_eq!(ran(), ["ending"]);
+
+        let panicking = note("panicking");
+        let _guard = on_rename_wait(move || {
+            panicking();
+            panic!("the hook failed");
+        });
+        for _ in 0..2 {
+            assert!(std::panic::catch_unwind(wait).is_err());
+        }
+        assert_eq!(ran(), ["panicking", "panicking"]);
     }
 
     #[cfg(any(unix, windows))]
@@ -1650,6 +1995,25 @@ mod tests {
             drop(f);
             fs::remove_file(tmp).unwrap();
         }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_reserved_publish_never_replaces_a_name_and_leaves_its_reservation_on_failure() {
+        let d = temp("reserved");
+        let (tmp, dest) = (d.join(".tmp-new"), d.join("a.bin"));
+        fs::write(&dest, b"theirs").unwrap();
+        fs::write(&tmp, b"new").unwrap();
+        assert_eq!(publish_new_reserved(&tmp, &dest, b"MINE").unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&dest).unwrap(), b"theirs");
+        fs::remove_file(&dest).unwrap();
+        publish_new_reserved(&tmp, &dest, b"MINE").unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"new");
+        // no temp file: the hard link fails, the name is claimed, the rename fails; the reservation
+        // stays under the name for the caller to recognise
+        let (gone, other) = (d.join(".tmp-gone"), d.join("b.bin"));
+        assert!(publish_new_reserved(&gone, &other, b"MINE").is_err());
+        assert_eq!(fs::read(&other).unwrap(), b"MINE");
         let _ = fs::remove_dir_all(&d);
     }
 

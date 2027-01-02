@@ -71,8 +71,10 @@ impl Catalog {
     /// two photos would be in the stack.
     pub fn group_ops(&mut self, top: PhotoId, members: &[PhotoId], collapsed: bool) -> Option<Op> {
         let mut order: Vec<PhotoId> = Vec::new();
-        let push = |order: &mut Vec<PhotoId>, p: PhotoId| {
-            if !order.contains(&p) && self.photos.contains_key(&p) {
+        // sets, not a search of the lists: a selection can be the whole library (CWE-407)
+        let mut seen = crate::DedupSet::new();
+        let mut push = |order: &mut Vec<PhotoId>, p: PhotoId| {
+            if self.photos.contains_key(&p) && seen.insert(p) {
                 order.push(p);
             }
         };
@@ -81,9 +83,10 @@ impl Catalog {
             push(&mut order, *m);
         }
         let mut touched: Vec<StackId> = Vec::new();
-        for p in order.clone() {
-            if let Some(s) = self.stack_of(p)
-                && !touched.contains(&s.id)
+        let mut seen_stacks = crate::DedupSet::new();
+        for p in &order {
+            if let Some(s) = self.stack_of(*p)
+                && seen_stacks.insert(s.id)
             {
                 touched.push(s.id);
             }
@@ -234,10 +237,20 @@ impl Catalog {
             .filter(|p| !p.deleted && !index.contains_key(&p.id))
             .filter_map(|p| Some((iso_seconds(p.captured.as_deref()?)?, p.file_name.as_str(), p.id)))
             .collect();
-        // a burst within one second stays in file name order (the first file is the stack's cover)
+        // a burst within one second goes in file name order (the first file is the stack's cover) ...
         timed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| cmp_name(a.1, b.1)).then(a.2.cmp(&b.2)));
         // equal ids are the same photo, so same time and name: adjacent after the sort
         timed.dedup_by_key(|(_, _, id)| *id);
+        // ... unless the camera told the fraction of the second for each: the names start over after DSC_9999
+        let fraction = |id: PhotoId| -> Option<&str> {
+            let digits = crate::bursts::wall_clock(self.photos.get(&id)?.captured.as_deref()?)?.get(20..).filter(|f| !f.is_empty())?;
+            Some(digits.trim_end_matches('0')) // (.1 and .100 are one time)
+        };
+        for second in timed.chunk_by_mut(|a, b| a.0 == b.0) {
+            if second.iter().all(|x| fraction(x.2).is_some()) {
+                second.sort_by_key(|x| fraction(x.2));
+            }
+        }
         let mut groups: Vec<Vec<PhotoId>> = Vec::new();
         let mut last: Option<i64> = None;
         for (t, _, id) in timed {
@@ -562,6 +575,31 @@ mod tests {
         assert_eq!(groups[0][0], by_name[0], "the first file is the stack's cover");
     }
 
+    /// A camera's file names start over after 9999, also in the middle of a burst.
+    #[test]
+    fn auto_stack_follows_the_fractions_of_a_second_when_every_photo_has_one() {
+        let stacked = |fractions: [&str; 4]| {
+            let mut c = Catalog::new();
+            let mut ids = Vec::new();
+            for (name, fraction) in ["DSC_9998.NEF", "DSC_9999.NEF", "DSC_0001.NEF", "DSC_0002.NEF"].into_iter().zip(fractions) {
+                let id = c.alloc_photo_id();
+                let mut p = Photo::new(id, Source::Demo { scene: 1 }, name, "NEF", 60, 40, "2026-01-01T00:00:00");
+                p.captured = Some(format!("2026-04-01T10:00:00{fraction}"));
+                c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+                ids.push(id);
+            }
+            (c.auto_stack_groups(&ids, 1.0), ids)
+        };
+        let (groups, ids) = stacked([".10", ".21", ".32", ".43"]);
+        assert_eq!(groups, vec![ids], "in capture order, the first shot on top");
+        // one time written in two ways is a tie, for the names to decide
+        let (groups, ids) = stacked([".0", ".3", ".10", ".1"]);
+        assert_eq!(groups, vec![vec![ids[0], ids[2], ids[3], ids[1]]]);
+        // one without a fraction can't be placed among the others: the names decide, as before
+        let (groups, ids) = stacked([".10", ".21", "", ".43"]);
+        assert_eq!(groups, vec![vec![ids[2], ids[3], ids[0], ids[1]]]);
+    }
+
     #[test]
     fn iso_seconds_parses() {
         assert_eq!(iso_seconds("1970-01-01T00:00:00"), Some(0));
@@ -570,6 +608,37 @@ mod tests {
         assert_eq!(iso_seconds("2024-03-01").unwrap() - iso_seconds("2024-02-28").unwrap(), 2 * 86_400, "leap year");
         assert_eq!(iso_seconds("2000-01-01T00:00:00"), Some(946_684_800));
         assert_eq!(iso_seconds("garbage"), None);
+    }
+
+    /// A large selection keeps photo and stack deduplication linear in the candidates visited.
+    #[test]
+    fn a_large_group_is_gathered_once_each_in_order() {
+        const N: usize = 200_000;
+        let mut c = Catalog::new();
+        let add = |i: usize| Op::AddPhoto {
+            photo: Box::new(Photo::new(PhotoId(i as u64 + 1), Source::Demo { scene: 1 }, "a.jpg", "JPEG", 60, 40, "2026-01-01T00:00:00")),
+        };
+        c.apply(Op::Batch { ops: (0..N).map(add).collect() }).unwrap();
+        let ids: Vec<PhotoId> = (1..=N as u64).map(PhotoId).collect();
+        // every pair is a stack, and only each pair's first photo is picked (twice)
+        let pairs = ids
+            .chunks(2)
+            .enumerate()
+            .map(|(i, pair)| Op::AddStack { stack: Stack { id: StackId(i as u64 + 1), photos: pair.to_vec(), collapsed: true } });
+        c.apply(Op::Batch { ops: pairs.collect() }).unwrap();
+        let picked: Vec<PhotoId> = ids.iter().copied().step_by(2).collect();
+        let members = [picked.clone(), picked.clone()].concat();
+        let photo_work = crate::tests::dedup::key_work::<PhotoId>();
+        let stack_work = crate::tests::dedup::key_work::<StackId>();
+        let op = c.group_ops(picked[0], &members, false).unwrap();
+        crate::tests::dedup::assert_work::<PhotoId>(photo_work, 1 + members.len() + ids.len());
+        crate::tests::dedup::assert_work::<StackId>(stack_work, picked.len());
+        c.apply(op).unwrap();
+        assert_eq!(c.stacks().count(), 1);
+        let photos = &c.stack_of(picked[0]).unwrap().photos;
+        assert_eq!(photos.len(), N);
+        assert_eq!(photos[..picked.len()], picked[..], "the picked photos first, in order");
+        assert!(photos[picked.len()..].iter().eq(ids.iter().skip(1).step_by(2)), "then the rest of their stacks, in order");
     }
 
     #[test]
@@ -699,10 +768,10 @@ mod tests {
         assert_eq!(c.one_per_file(&[ids[0], copy, ids[2], ids[1]]), vec![ids[0], ids[2], ids[1]]);
         assert_eq!(c.one_per_file(&[copy, ids[2]]), vec![copy, ids[2]], "a copy alone stands for its file");
         // a photo in Recently Deleted gives way to its copy, which then stands in for it in the bracket
-        c.apply(Op::SetDeleted { id: ids[1], deleted: true }).unwrap();
+        c.apply(Op::SetDeleted { id: ids[1], deleted: true, deleted_at: None }).unwrap();
         assert_eq!(c.one_per_file(&[ids[1], copy]), vec![copy]);
         assert_eq!(c.bracket_sets(&[ids[0], ids[1], copy, ids[2]]), vec![vec![ids[0], copy, ids[2]]]);
-        c.apply(Op::SetDeleted { id: ids[1], deleted: false }).unwrap();
+        c.apply(Op::SetDeleted { id: ids[1], deleted: false, deleted_at: None }).unwrap();
         // so does one whose capture time was changed, taking it out of the bracket its copy is still in
         let undo = c.apply(Op::SetCaptured { id: ids[1], captured: Some("2026-08-01T12:00:00".into()) }).unwrap();
         assert_eq!(c.bracket_sets(&[ids[0], ids[1], copy, ids[2]]), vec![vec![ids[0], copy, ids[2]]]);

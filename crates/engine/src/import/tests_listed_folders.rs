@@ -99,6 +99,26 @@ fn a_listed_folder_without_sidecars_is_not_asked_about_them() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// An explicit catalog path can reuse a complete listing, including after a sidecar is added.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn catalog_paths_use_listings_and_notice_new_sidecars_between_batches() {
+    let root = scratch("catalog-paths");
+    for name in ["a.jpg", "b.jpg"] {
+        std::fs::write(root.join(name), b"x").unwrap();
+    }
+    settle(&root);
+    let mut job = job(SidecarNaming::Stem);
+    job.opts.headers_only = true;
+    let paths = |name: &str| vec![root.join(name).to_string_lossy().to_string()];
+    let cancel = AtomicBool::new(false);
+    assert_eq!(ratings(job.prepare_files(paths("a.jpg"), &cancel)), [("a.jpg".to_string(), None)]);
+    assert_eq!(job.listed.asked.load(Relaxed), 0);
+    std::fs::write(root.join("b.XMP"), xmp(4)).unwrap();
+    assert_eq!(ratings(job.prepare_files(paths("b.jpg"), &cancel)), [("b.jpg".to_string(), Some(4))]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Given files named one by one by a catalog (`list_folders`), when they are imported, then their folders are listed
 /// first: a file without a sidecar is not asked about, also one whose stem sidecar belongs to the file beside it, and the
 /// sidecars that are there are read.
@@ -228,10 +248,12 @@ fn an_import_after_a_review_trusts_the_folders_the_review_listed() {
     // (what the app does with the scan's output)
     s.import_probes = out.probes;
     let listed = out.listed;
+    let by_the_review = listed.asked.load(Relaxed);
+    assert_eq!(by_the_review, 1, "the review asks only about the photo with a sidecar in the listing, for its label");
 
     let mut job = ImportJob::new(&mut s, ImportOptions { mode: ImportMode::Add, ..ImportOptions::default() }).unwrap().with_listed(listed);
     let p = job.prepare(&selected, &AtomicBool::new(false));
-    assert_eq!(job.listed.asked.load(Relaxed), 1, "only the photo with a sidecar in the listing is asked about");
+    assert_eq!(job.listed.asked.load(Relaxed) - by_the_review, 1, "only the photo with a sidecar in the listing is asked about");
     let found = ratings(p);
     assert_eq!(found.len(), 200);
     assert_eq!(found.iter().filter(|(_, r)| r.is_some()).collect::<Vec<_>>(), [&("IMG_0003.jpg".to_string(), Some(4))]);

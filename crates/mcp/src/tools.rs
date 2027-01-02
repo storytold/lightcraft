@@ -51,6 +51,12 @@ impl ToolResult {
         }
     }
 
+    /// A command's result: one that couldn't be saved is an error that keeps what the command did.
+    fn of_command(r: Result<Value, String>) -> Self {
+        let is_error = r.as_ref().map_or(true, crate::result_not_saved);
+        Self { is_error, ..Self::from(r) }
+    }
+
     pub fn to_value(&self) -> Value {
         let mut v = json!({"content": self.content, "isError": self.is_error});
         if let Some(s) = &self.structured {
@@ -122,7 +128,7 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
         tool(
             "command_batch",
             "Run commands",
-            "Run several commands in order: {steps: [{id, params?}], stop_on_error?: true}. Returns {completed, failed, results: [{ok, result | error}]}. An Edit In or erased-files result with `notSaved` (the library couldn't be saved), and an export that lists a photo with an `error` in `files`, keep `ok` and count as failed. A headless export is always synchronous, `background: true` or not; the desktop app's reply to `background: true` has no `files`, so it is not counted.",
+            "Run several commands in order: {steps: [{id, params?}], stop_on_error?: true}. Returns {completed, failed, results: [{ok, result | error}]}. An Edit In, export (photo files or a contact sheet), Trash report, preset import or mask effect import result with `notSaved` (the library couldn't be saved), an export that lists a photo with an `error` in `files`, and an Edit In or Open Original with a text in `failed` (the editor didn't open a file) or photos in `notMade` (they got no copy), keep `ok` and count as failed. A headless export is always synchronous, `background: true` or not; the desktop app's reply to `background: true` has no `files`, so it is not counted.",
             json!({
                 "steps": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "string"}, "params": {"type": "object", "additionalProperties": true}}, "required": ["id"], "additionalProperties": false}},
                 "stop_on_error": {"type": "boolean", "description": "Stop at the first failing step (default true)"}
@@ -201,7 +207,7 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
         tool(
             "set_develop",
             "Set develop settings",
-            "Edit a photo (one undo step each for values and settings). `values` sets sliders by control id (see list_controls), e.g. {\"light.exposure\": 0.7, \"light.contrast\": 20}. `settings` deep-merges a partial develop-settings JSON (as returned by get_develop).",
+            "Edit a photo (one undo step each for values and settings). `values` sets sliders by control id (see list_controls), e.g. {\"light.exposure\": 0.7, \"light.contrast\": 20}. `settings` deep-merges a partial develop-settings JSON (as returned by get_develop). A change of `orientation` turns the photo's Upright correction with it, also when the settings are sent back whole, even from a copy read before a turn. Send `geometry.upright_transform` back unrounded: with fewer than 6 decimals it can count as a different correction, and a different one is taken as given, not turned. A change of `geometry.upright` drops the photo's own correction; unless the same settings give another one, auto, level, vertical and full then solve a new one. To copy edits to other photos, run `develop.copy` and `develop.paste`, or `develop.sync`, with command_run: each photo keeps its own correction unless the Geometry group is among those copied. Then a photo of another file still keeps its own while its Upright mode stays the same, and otherwise drops it as above; an entry of the same file (a virtual copy) takes the source's, unless the settings were copied in a library opened before the current one. Settings JSON taken from one photo carries that photo's correction.",
             json!({
                 "id": photo_id,
                 "values": {"type": "object", "additionalProperties": {"type": "number"}, "description": "controlId → value"},
@@ -252,7 +258,7 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
                     "resize": {"type": "object", "description": "Full Resize options; alternatively use the size helpers below"},
                     "destinationMode": {"type": "string", "enum": ["specificFolder", "sameAsOriginal"], "description": "specificFolder (default) = everything into `dir`; sameAsOriginal = each photo into the folder of its original (+ `subfolder`); a photo with no folder on disk (demo, browser) or whose folder is gone gets an error"},
                     "subfolder": {"type": "string", "description": "Created inside the destination folder"},
-                    "conflict": {"type": "string", "enum": ["unique", "overwrite", "skip"], "description": "unique (default) chooses a free basename, adding -2, -3 and so on as needed. skip skips the photo if any of its output names is taken. overwrite replaces ordinary output files. Catalogued originals and their sidecars are protected, including sidecars that are absent."},
+                    "conflict": {"type": "string", "enum": ["unique", "overwrite", "skip", "update"], "description": "unique (default) chooses a free basename, adding -2, -3 and so on as needed. skip skips the photo if any of its output names is taken. overwrite replaces ordinary output files. update replaces only files this library exported from the same photo, that nothing has changed since and that are out of date; a name with this library's export of another photo gets a number, as with unique; any other existing file is kept (`skipped` with a `reason`). Catalogued originals and their sidecars are protected, including sidecars that are absent."},
                     "format": {"type": "string", "enum": ["jpeg", "png", "tiff", "psd", "webp", "avif", "jxl", "original", "dng", "rendereddng"], "description": "psd = a flat PSD (no layers); rendereddng = Render to DNG, a linear 16-bit float DNG of the rendered photo with the edit baked in; original = the file as is + an XMP sidecar with the edits; dng = raw photos as DNG with the edits embedded"},
                     "longEdge": {"type": "integer", "description": "Output long edge in px. When no size param is given: 3000; 0 = full size (cropped, native resolution)"},
                     "shortEdge": {"type": "integer", "description": "Output short edge in px"},
@@ -669,6 +675,20 @@ fn activate(b: &mut dyn Backend, args: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// [`activate`] for a tool that can still be refused: a photo that is already the only one selected is not selected
+/// again, as selecting commits an edit in progress and a refused export leaves it open. A state that can't be read
+/// is selected as before.
+fn activate_unless_selected(b: &mut dyn Backend, args: &Value) -> Result<(), String> {
+    if let Some(id) = args.get("id").and_then(Value::as_u64)
+        && let Ok(state) = exec(b, "library.state", json!({}))
+        && state["selection"]["active"].as_u64() == Some(id)
+        && state["selection"]["ids"].as_array().is_some_and(|ids| ids.len() == 1 && ids[0].as_u64() == Some(id))
+    {
+        return Ok(());
+    }
+    activate(b, args)
+}
+
 /// Where the backend writes a render or screenshot for us to read back: `<tag>.png` in a new
 /// `lightcraft-mcp-<pid>-<random>` folder in the temp dir, private to this user on Unix (0700).
 /// Straight in a shared /tmp, other users could read the PNG, and a name they took first made the
@@ -725,6 +745,11 @@ fn image_result(file: &std::path::Path, max: Option<u32>, format: &str, save_to:
     let (w, h) = (meta["width"].as_u64().unwrap_or(0) as u32, meta["height"].as_u64().unwrap_or(0) as u32);
     let too_big = max.is_some_and(|m| w.max(h) > m);
     let (bytes, w, h) = if jpeg || too_big {
+        // decoded and encoded here even when a running app rendered it: on rayon's global pool,
+        // which such a session has not started yet
+        if let Err(e) = lightcraft_engine::threads::start_global_pool() {
+            return ToolResult::error(format!("cannot convert the rendered image: {e}"));
+        }
         let opts = match max {
             Some(m) => lightcraft_codecs::DecodeOptions::fit(m, m),
             None => lightcraft_codecs::DecodeOptions::default(),
@@ -906,7 +931,7 @@ pub(crate) fn call_tool_with_access(b: &mut dyn Backend, name: &str, args: &Valu
             crate::command_params::doc_of(name)
         });
         let args = crate::command_params::repair_args(args, &doc.unwrap_or_default());
-        return ToolResult::from(run_command(b, &rest.replace('_', "."), args));
+        return ToolResult::of_command(run_command(b, &rest.replace('_', "."), args));
     }
     match name {
         #[cfg(not(target_arch = "wasm32"))]
@@ -931,7 +956,7 @@ pub(crate) fn call_tool_with_access(b: &mut dyn Backend, name: &str, args: &Valu
             }))
         }
         "command_run" => match s("id") {
-            Some(c) => ToolResult::from(run_command(b, c, args.get("params").cloned().filter(|p| !p.is_null()).unwrap_or(json!({})))),
+            Some(c) => ToolResult::of_command(run_command(b, c, args.get("params").cloned().filter(|p| !p.is_null()).unwrap_or(json!({})))),
             None => ToolResult::error("missing `id`"),
         },
         "command_batch" => {
@@ -1065,7 +1090,7 @@ pub(crate) fn call_tool_with_access(b: &mut dyn Backend, name: &str, args: &Valu
             }
         })),
         "render_photo" => render_photo(b, args),
-        "export" => ToolResult::from(activate(b, args).and_then(|_| {
+        "export" => ToolResult::of_command(activate_unless_selected(b, args).and_then(|_| {
             exec(
                 b,
                 "app.export",

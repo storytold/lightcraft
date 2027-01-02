@@ -10,10 +10,11 @@ use std::ops::Deref;
 
 use craft::behavior::{Granularity, Metrics, NavMove, PressPhase, Sense};
 use craft::ui::contract::ShowContainer as _;
+use craft::ui::contract::overlay::opened_from;
 use craft::ui::contract::{Common, Component, Cx, Focus as _, NoValue, Outcome, PaintUi, Pointer as _, Props as _, Role, Show as _, Trigger};
 use craft::ui::menu::Menu;
 use craft::ui::runtime::access::Access;
-use craft::ui::runtime::focus::{KeepKeys, KeyUse, NudgeMods};
+use craft::ui::runtime::focus::{KeepKeys, KeyUse, NudgeMods, focus_in_scope, is_focused};
 use craft::ui::style::{ComponentStyle, FocusLook, StyleCx};
 use egui::{Color32, Rect, Response, Ui};
 
@@ -44,6 +45,8 @@ struct HostTarget {
     drag: bool,
     /// Announced as a selectable list item (a photo's thumbnail), not a button.
     list_item: bool,
+    /// The tooltip repeats part of the name, so it is not the description too ([`Target::tooltip_in_name`]).
+    tooltip_in_name: bool,
     /// Keeps the four arrows while focused and reports them ([`Target::arrows`]).
     arrows: bool,
     /// The arrows taken this pass.
@@ -77,6 +80,9 @@ impl Component for HostTarget {
     }
 
     fn access(&self, access: &mut Access, _: &Cx<'_, Self>) {
+        if self.tooltip_in_name {
+            access.untipped();
+        }
         match self.mode {
             // a list item carries AccessKit's selected state, which macOS reads as "selected"; a button's selected
             // state is published as toggled, which macOS reads as a check box
@@ -125,8 +131,9 @@ impl Component for HostTarget {
         let by_key = cx.activation().is_some_and(|activation| activation.by_key);
         // egui's drag_stopped is only set while the press is still down, so the pass of the release is read from the
         // press itself (as mask_controls' HitOutput does)
-        let drag_ended = matches!(cx.press().phase, PressPhase::Release { click: false, .. } | PressPhase::Cancel { .. });
-        HostOutput { response: cx.response.clone(), clicks, by_key, drag_ended, arrows: self.taken }
+        let cancelled = matches!(cx.press().phase, PressPhase::Cancel { .. });
+        let drag_ended = cancelled || matches!(cx.press().phase, PressPhase::Release { click: false, .. });
+        HostOutput { response: cx.response.clone(), clicks, by_key, drag_ended, cancelled, arrows: self.taken }
     }
 }
 
@@ -137,6 +144,7 @@ pub(crate) struct HostOutput {
     clicks: u32,
     by_key: bool,
     drag_ended: bool,
+    pub cancelled: bool,
     arrows: Vec<(NavMove, bool)>,
 }
 
@@ -185,6 +193,8 @@ pub(crate) struct Target<'a> {
     pub label: String,
     /// A hover tooltip; empty for none.
     pub tooltip: String,
+    /// Whether the name already says what the tooltip does ([`Target::tooltip_in_name`]).
+    pub tooltip_in_name: bool,
     /// Whether a press may become a drag (the host reads `drag_started` from the response).
     pub drag: bool,
     /// Whether the target reads as the selected one.
@@ -203,6 +213,7 @@ impl<'a> Target<'a> {
         Target {
             label: label.into(),
             tooltip: String::new(),
+            tooltip_in_name: false,
             drag: false,
             selected: false,
             list_item: false,
@@ -215,6 +226,12 @@ impl<'a> Target<'a> {
     pub fn tooltip(mut self, tooltip: impl Into<String>) -> Self {
         self.tooltip = tooltip.into();
         self
+    }
+
+    /// A tooltip that shows what the name already says: it is not read a second time as the description.
+    pub fn tooltip_in_name(mut self, tooltip: impl Into<String>) -> Self {
+        self.tooltip_in_name = true;
+        self.tooltip(tooltip)
     }
 
     pub fn drag(mut self) -> Self {
@@ -255,12 +272,19 @@ impl<'a> Target<'a> {
 /// Show a host-painted target over `rect`, named `key` for egui. The caller registers its automation name with
 /// `register_response` when the pass is a live one.
 pub(crate) fn target(ui: &mut Ui, key: impl Hash + std::fmt::Debug, rect: Rect, spec: Target<'_>) -> HostOutput {
-    let mut control =
-        HostTarget { common: Common::new(), drag: spec.drag, list_item: spec.list_item, arrows: spec.arrows, taken: Vec::new(), mode: spec.mode }
-            .id(egui::Id::unique(key))
-            .label(spec.label)
-            .selected(spec.selected)
-            .enabled(ui.is_enabled());
+    let mut control = HostTarget {
+        common: Common::new(),
+        drag: spec.drag,
+        list_item: spec.list_item,
+        tooltip_in_name: spec.tooltip_in_name,
+        arrows: spec.arrows,
+        taken: Vec::new(),
+        mode: spec.mode,
+    }
+    .id(egui::Id::unique(key))
+    .label(spec.label)
+    .selected(spec.selected)
+    .enabled(ui.is_enabled());
     if !spec.tooltip.is_empty() {
         control = control.tooltip(spec.tooltip);
     }
@@ -300,7 +324,48 @@ pub(super) fn context_menu_with_badge(ui: &mut Ui, response: &Response, badge: O
     }
     let menu = Menu::context(label.to_owned(), response).id_salt(("lc-context-menu", response.id));
     let menu = if let Some(badge) = badge { menu.opened_by(badge, Trigger::Context) } else { menu };
-    menu.show(ui, |ui, _| body(ui));
+    // A closing menu gives the keyboard focus to its opener, also when the opener did not have it. The photo or control
+    // then kept the arrows from Previous / Next Photo. So the opener keeps the focus only when it had it as the menu
+    // opened: from the keyboard and for a screen reader it does, for a right-click only when it was focused before.
+    let ctx = ui.ctx().clone();
+    let focused = || [Some(response), badge].into_iter().flatten().any(|opener| is_focused(&ctx, opener.id));
+    let had_focus = focused();
+    let shown = menu.show(ui, |ui, _| body(ui));
+    // (the menu closes in this pass with the focus still on one of its rows)
+    let closing_inside = shown.closed.is_some() && focus_in_scope(&ctx, shown.response.id) == Some(true);
+    let open = opened_from(&ctx, response.id);
+    // (wherever the button came up: the menu opens under the pointer, which may have moved on to this photo since)
+    let right_click = ctx.input(|input| input.pointer.secondary_released());
+    // the last menu shown here: the frame it closed in (this one while it is open), whether it is open, and whether the
+    // opener keeps the focus, which comes back up to two frames after that (and one frame more, for a caller that leaves
+    // the menu out of a frame, as the Color Grading wheels do)
+    let key = response.id.with("lc-context-menu-focus");
+    let frame = ctx.cumulative_frame_nr();
+    let last = ctx.data(|data| data.get_temp::<(u64, bool, bool)>(key)).filter(|(at, ..)| at.saturating_add(3) >= frame);
+    let (at, keeps) = match last {
+        // (a right-click in the place of a menu that just closed: the focus may be on its way back from that one. While
+        // the menu stays open, a right-click's menu holds the focus itself, so an opener that has it was given it by a
+        // request, as a screen reader's, which it keeps)
+        Some((at, was_open, keeps)) if was_open || !open || right_click => {
+            (if was_open || open { frame } else { at }, keeps || (was_open && open && had_focus))
+        }
+        _ if open => (frame, had_focus),
+        _ => return,
+    };
+    ctx.data_mut(|data| data.insert_temp(key, (at, open, keeps)));
+    if !keeps {
+        // (from the widget that holds it: the opener, or for a control in a docked panel the dock. In the pass the menu
+        // closes it is still in the menu: dropped there, the framework has nothing to give back, and the arrows of the
+        // next frames reach the photos)
+        if (focused() || closing_inside)
+            && let Some(holder) = ctx.memory(|memory| memory.focused())
+        {
+            ctx.memory_mut(|memory| memory.surrender_focus(holder));
+        }
+        if !open {
+            ctx.request_repaint();
+        }
+    }
 }
 
 /// LightCraft's own vector icon as the glyph of a framework button (a leading or trailing icon, 16 points).

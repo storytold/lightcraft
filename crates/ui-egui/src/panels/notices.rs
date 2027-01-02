@@ -190,14 +190,97 @@ pub enum HostImport {
     Idle,
     /// The host is holding or classifying opens.
     Pending,
-    /// Quit Anyway gave up these opens. The host discards them and resets this state.
+    /// Quit Anyway gave up these opens. The host puts them aside and resets this state.
     Discard,
+    /// The quit was cancelled after all: the host takes back what it put aside and resets this state.
+    Restore,
+}
+
+/// Files that Quit Anyway gave up while they waited to be imported. The app may still ask about unsaved changes, and a
+/// Cancel there brings them back (issue #6948).
+#[derive(Default)]
+pub(crate) struct GivenUp {
+    /// Files that waited for the running import, for the library open now.
+    waiting: Vec<String>,
+    /// Files that waited for a library to open.
+    pending: Vec<String>,
+    /// An import that had its files but had not started (issue #7455).
+    import: Option<crate::import::ImportTask>,
+    /// The host put opens of its own aside.
+    host: bool,
+}
+
+impl GivenUp {
+    /// Take the files not imported yet out of `app`, so that [`may_close`] does not ask about them again.
+    pub(crate) fn take(app: &mut LightcraftApp) {
+        app.quit_given_up.waiting.append(&mut app.waiting_import.files);
+        app.waiting_import = Default::default();
+        if let Some(problem) = &mut app.library_problem {
+            app.quit_given_up.pending.append(&mut problem.pending_import);
+        }
+        if app.import.as_ref().is_some_and(|t| !t.listed()) {
+            app.quit_given_up.import = app.import.take();
+        }
+        Self::take_from_host(app);
+    }
+
+    fn take_from_host(app: &mut LightcraftApp) {
+        app.quit_given_up.host |= matches!(app.host_import, HostImport::Pending | HostImport::Restore);
+        app.host_import = HostImport::Discard;
+    }
+
+    /// The quit was cancelled: give everything back.
+    pub(crate) fn restore(app: &mut LightcraftApp) {
+        let GivenUp { waiting, pending, import, host } = std::mem::take(&mut app.quit_given_up);
+        // (none began meanwhile: [`crate::import::running`])
+        if app.import.is_none() {
+            app.import = import;
+        }
+        app.waiting_import.files.extend(waiting);
+        match &mut app.library_problem {
+            Some(problem) => problem.pending_import.extend(pending),
+            None => app.waiting_import.files.extend(pending),
+        }
+        if host {
+            app.host_import = HostImport::Restore;
+        }
+    }
+
+    /// Whether an import that had not started waits for the quit to be decided.
+    pub(crate) fn holds_import(&self) -> bool {
+        self.import.is_some()
+    }
+
+    /// Whether some of the files are meant for the library open now: it must stay open until the quit is decided.
+    pub(crate) fn needs_library(app: &LightcraftApp) -> bool {
+        let given = &app.quit_given_up;
+        let host = given.host || app.host_import == HostImport::Restore;
+        !given.waiting.is_empty()
+            || given.holds_import()
+            || (!given.pending.is_empty() && app.library_problem.is_none())
+            || (host && !crate::panels::library_problem::holds_drops(app))
+    }
+}
+
+/// The app stays open without a question (a text edit the engine refuses): the quit is over, as after Cancel. Not while
+/// it still waits for an answer or for Trash work, which go on with it.
+pub(crate) fn quit_refused(app: &mut LightcraftApp) {
+    // the window stays and works on, so it is not closing (a prompt or a Trash wait still is a quit)
+    app.quit_closing = false;
+    if app.quit_prompt.is_some() || app.quit_waiting_for_trash.is_some() {
+        return;
+    }
+    app.quit_confirmed = false;
+    app.quit_tasks_confirmed = false;
+    app.quit_force_trash = false;
+    GivenUp::restore(app);
 }
 
 /// The window may close now (`true`), or the quit prompt is shown (`false`). Running tasks that
 /// can be cancelled (an import, an export…) are asked about first; then any cancelled Trash work
 /// settles on later frames; then changes that couldn't be written are retried — the log, then a
-/// snapshot of everything in memory.
+/// snapshot of everything in memory. The answer is the app's own record of a close under way
+/// ([`LightcraftApp::quitting`]).
 pub fn may_close(app: &mut LightcraftApp) -> bool {
     // Once Quit Anyway accepted the task warning it stays accepted until the prompt is cancelled:
     // the host keeps reporting the close request for a few frames while the window goes away.
@@ -210,7 +293,16 @@ fn may_close_after_tasks(app: &mut LightcraftApp) -> bool {
     may_close_with(app, false)
 }
 
+/// Every answer to "may the app close now?" goes through here, and is recorded as the app's own
+/// record of a close under way ([`LightcraftApp::quitting`]).
 fn may_close_with(app: &mut LightcraftApp, check_tasks: bool) -> bool {
+    let allowed = close_answer(app, check_tasks);
+    app.quit_closing = allowed;
+    allowed
+}
+
+/// [`may_close_with`]'s answer.
+fn close_answer(app: &mut LightcraftApp, check_tasks: bool) -> bool {
     // (already waiting for the files: the request that started the wait goes on from `poll_trash_quit`)
     if app.quit_waiting_for_trash.is_some() {
         return false;
@@ -252,34 +344,81 @@ fn may_close_with(app: &mut LightcraftApp, check_tasks: bool) -> bool {
     if crate::trash_run::defer_quit(app) {
         return false;
     }
+    match save_for_close(app) {
+        Ok(()) => true,
+        Err(unsaved) => {
+            app.quit_prompt = Some(QuitPrompt::Unsaved(unsaved_message(unsaved.count, &unsaved.error)));
+            false
+        }
+    }
+}
+
+/// Changes applied in memory that the app could not write to disk as it closed
+/// ([`save_for_close`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unsaved {
+    /// How many changes ([`lightcraft_engine::Session::unsaved`]'s count).
+    pub count: usize,
+    /// Why they could not be written.
+    pub error: String,
+}
+
+impl Unsaved {
+    /// The changes and why, for a message that cannot ask what to do.
+    pub fn message(&self) -> String {
+        let s = crate::i18n::plural_s(self.count);
+        crate::i18n::tr_format!("{n} change{} couldn't be written to disk: {e}", s, n = self.count, e = self.error)
+    }
+}
+
+/// The close's save, the one rule for every way the app closes (the close button, Quit, and a
+/// window closed because its GPU device was lost, issue #6901): what the catalog log's thread was
+/// handed is written, and what it could not take is retried, the log first, then a snapshot of
+/// everything in memory. `Err`: changes that are still only in memory.
+pub fn save_for_close(app: &mut LightcraftApp) -> Result<(), Unsaved> {
     // what the catalog log's thread was handed is written first, and what it holds read now: a
     // change it accepted but hasn't written yet must not pass for saved (review of #3557)
     let flushed = app.session.flush_log();
     if flushed.is_ok() && app.session.unsaved().is_none() {
-        return true;
+        return Ok(());
     }
     let _ = app.session.persist();
+    // The retry can hand more changes to the log thread. Wait for those too before deciding to close.
+    let flushed = app.session.flush_log();
     // a snapshot of everything in memory saves what the log couldn't take
     let mut closed = Ok(());
     if flushed.is_err() || app.session.unsaved().is_some() {
+        crate::lightroom_import::drain_index_before_close(app);
         closed = app.session.close_library();
         if let Err(e) = &closed {
             log::error!("quit: library not saved: {e}");
         }
     }
+    left_unsaved(app, flushed, closed)
+}
+
+/// What the library's close left unsaved, read after it (`closed`, [`Session::close_library`]'s
+/// result): what the catalog log's thread was handed is written first, as [`save_for_close`]
+/// does. For the last close as the app exits, after which nothing changes the catalog: a window
+/// closed on a lost GPU device decides from this whether LightCraft may start again over the
+/// library on disk (issue #6901).
+///
+/// [`Session::close_library`]: lightcraft_engine::Session::close_library
+pub fn unsaved_after_close(app: &mut LightcraftApp, closed: lightcraft_engine::Result<()>) -> Result<(), Unsaved> {
+    let flushed = app.session.flush_log();
+    left_unsaved(app, flushed, closed)
+}
+
+/// The one rule for "is anything still only in memory?" once the library was saved: `flushed`, the
+/// catalog log's flush, and `closed`, the snapshot of everything (`Ok` when none was needed).
+fn left_unsaved(app: &LightcraftApp, flushed: lightcraft_engine::Result<()>, closed: lightcraft_engine::Result<()>) -> Result<(), Unsaved> {
     match (app.session.unsaved(), flushed, closed) {
-        (None, Ok(()), _) | (None, _, Ok(())) => true,
-        (Some((n, e)), _, _) => {
-            app.quit_prompt = Some(QuitPrompt::Unsaved(unsaved_message(n, e)));
-            false
-        }
+        (None, Ok(()), _) | (None, _, Ok(())) => Ok(()),
+        (Some((n, e)), _, _) => Err(Unsaved { count: n, error: e.to_string() }),
         // the snapshot landed; only the log's reset after it failed
-        (None, Err(_), Err(_)) if app.session.snapshot_holds_everything() => true,
+        (None, Err(_), Err(_)) if app.session.snapshot_holds_everything() => Ok(()),
         // the log's thread didn't finish and the snapshot failed: changes may be lost
-        (None, Err(_), Err(e)) => {
-            app.quit_prompt = Some(QuitPrompt::Unsaved(unsaved_message(1, &e.to_string())));
-            false
-        }
+        (None, Err(_), Err(e)) => Err(Unsaved { count: 1, error: e.to_string() }),
     }
 }
 
@@ -287,7 +426,7 @@ fn may_close_with(app: &mut LightcraftApp, check_tasks: bool) -> bool {
 pub(crate) fn poll_trash_quit(app: &mut LightcraftApp) {
     const STALL_SECONDS: f64 = 5.0;
     let Some(since) = app.quit_waiting_for_trash else { return };
-    if app.trash_run.is_none() && !app.session.trash_busy() {
+    if !crate::trash_run::file_work_running(app) {
         app.quit_waiting_for_trash = None;
         if matches!(app.quit_prompt, Some(QuitPrompt::TrashStalled(_))) {
             app.quit_prompt = None;
@@ -781,6 +920,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
             app.quit_confirmed = false;
             app.quit_tasks_confirmed = false;
             app.quit_force_trash = false;
+            GivenUp::restore(app);
         }
         return;
     }
@@ -795,14 +935,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
             app.session.cancel_tasks_for_quit();
             // files waiting for an import, and one handed its files but not started, are given up
             // too, or `may_close` would ask about them again
-            app.waiting_import = Default::default();
-            if let Some(problem) = &mut app.library_problem {
-                problem.pending_import.clear();
-            }
-            app.host_import = HostImport::Discard;
-            if app.import.as_ref().is_some_and(|t| !t.listed()) {
-                app.import = None;
-            }
+            GivenUp::take(app);
             // unsaved changes still get their own question; the task warning was just accepted
             if may_close_after_tasks(app) {
                 app.ui.quit = true;
@@ -810,6 +943,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
         } else {
             app.quit_tasks_confirmed = false;
             app.quit_force_trash = false;
+            GivenUp::restore(app);
         }
         return;
     }
@@ -840,13 +974,14 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
             Some(Choice::QuitAnyway) => {
                 app.quit_prompt = None;
                 app.quit_confirmed = true;
-                app.host_import = HostImport::Discard;
+                GivenUp::take_from_host(app);
                 app.ui.quit = true;
             }
             Some(Choice::Cancel | Choice::Ok | Choice::Settings) | None => {
                 app.quit_tasks_confirmed = false;
                 app.quit_prompt = None;
                 app.quit_force_trash = false;
+                GivenUp::restore(app);
             }
         }
         return;

@@ -12,7 +12,10 @@ fn pos(x: u32, y: u32) -> vec2<f32> {
 //   0 linear: a.xy, d.xy, |d|²         1 radial: centre.xy, cos, sin, rx, ry, feather, invert
 //   2 luminance range: lo, hi, lo feather, hi feather, ev
 //   3 colour range: tol, gain, sample count (OkLab triples in aux)
-//   4 brush: stroke count (stroke records + dabs in aux)
+//   4 brush: stroke count (stroke records + dabs in aux), go on from what `c` holds (P[11]), and
+//     for a stroke split over several dispatches (alone in aux) P[12]: bit 0 = not its first part
+//     (go on from its build-up and edge, two words a pixel in `alpha`), bit 1 = not its last (leave
+//     them there and `c` as it is). Every caller pushes all three words.
 // `masks::chromaticity` of pixel i.
 fn chroma_at(i: u32) -> vec3<f32> {
     let c = vec3<f32>(img[3u * i], img[3u * i + 1u], img[3u * i + 2u]);
@@ -93,6 +96,9 @@ fn shape_impl(g: vec3<u32>, varying_pressure: bool) {
         let py = f32(g.y) + 0.5;
         let lp = log_l[i];
         let chp = chroma_at(i);
+        if (pu(11u) != 0u) {
+            v = c[i];
+        }
         let stride = select(3u, 5u, varying_pressure);
         for (var k = 0u; k < pu(10u); k++) {
             let o = 12u * k;
@@ -107,6 +113,10 @@ fn shape_impl(g: vec3<u32>, varying_pressure: bool) {
             let stroke_hard = aux[o + 3u];
             var keep = 1.0;
             var edge = 0.0;
+            if ((pu(12u) & 1u) != 0u) {
+                keep = alpha[2u * i];
+                edge = alpha[2u * i + 1u];
+            }
             for (var dab = 0u; dab < cnt; dab++) {
                 // dab record: centre x, y, flow, and (with varying pressure) radius and hard core
                 let j = off + stride * dab;
@@ -146,6 +156,11 @@ fn shape_impl(g: vec3<u32>, varying_pressure: bool) {
                 } else {
                     keep *= 1.0 - a * sim * flow;
                 }
+            }
+            if ((pu(12u) & 2u) != 0u) {
+                alpha[2u * i] = keep;
+                alpha[2u * i + 1u] = edge;
+                continue;
             }
             var sa = min(1.0 - keep, aux[o + 4u]);
             if (by_stroke) {

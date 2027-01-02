@@ -31,7 +31,7 @@ fn fixture(width: f32, mode: Mode, busy: bool) -> Harness<'static, Fixture> {
         picker: Some(Box::new(move |request| {
             observed.lock().unwrap().push(request);
             let (tx, rx) = std::sync::mpsc::channel();
-            tx.send(Vec::new()).unwrap();
+            tx.send(Ok(Vec::new())).unwrap();
             Ok(rx)
         })),
         pick_files: Some(Box::new(Vec::new)),

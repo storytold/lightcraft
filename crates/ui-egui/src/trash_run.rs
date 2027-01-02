@@ -26,6 +26,7 @@ use crate::panels::trash_files::TrashAsk;
 use crate::state::Dialog;
 
 const COMMAND: &str = "photo.trashFiles";
+const HISTORY_KIND: &str = "trashHistory";
 /// What a panic on a worker thread is reported as.
 const WHAT: &str = "move files to the Trash";
 const OTHER_LIBRARY: &str = "Another library was opened since the question came up: nothing was moved to the Trash or erased";
@@ -38,6 +39,7 @@ pub struct TrashRun {
     guard: TaskGuard,
     /// The library it was started in (`Session::library_generation`).
     library: u64,
+    local_folder: bool,
     /// Number of photos asked for.
     planned: usize,
     /// The files as they were while the question was up: one changed since stays with its photo.
@@ -62,6 +64,7 @@ pub(crate) struct EraseAsk {
     pub report: String,
     /// The library they are photos of (`Session::library_generation`).
     pub library: u64,
+    pub local_folder: bool,
 }
 
 /// The original entries read while the first question is open. The worker stops between
@@ -123,12 +126,13 @@ pub(crate) fn say(app: &mut LightcraftApp, text: impl Into<String>, secs: f64) {
 
 /// Survey the folders of the approved files, then move them. Refused when there is nothing to
 /// move or another run is at work.
-pub(crate) fn start(app: &mut LightcraftApp, ids: &[u64], marks: FileMarks) -> Result<(), String> {
+pub(crate) fn start(app: &mut LightcraftApp, ids: &[u64], marks: FileMarks, local_folder: bool) -> Result<(), String> {
     if app.trash_run.is_some() {
         return Err(tr("Files are already being moved to the Trash").to_string());
     }
     let photos: Vec<PhotoId> = ids.iter().map(|i| PhotoId(*i)).collect();
-    let plan = TrashPlan::new(&app.session, &photos, COMMAND).map_err(|e| e.to_string())?;
+    let plan = if local_folder { TrashPlan::including_local(&app.session, &photos, COMMAND) } else { TrashPlan::new(&app.session, &photos, COMMAND) }
+        .map_err(|e| e.to_string())?;
     let cancel = Arc::new(AtomicBool::new(false));
     let guard = app.session.activity.start("trash", "Moving files to the Trash", Cancel::Flag(cancel.clone()));
     guard.detail(tr("Checking disks"));
@@ -149,7 +153,7 @@ pub(crate) fn start(app: &mut LightcraftApp, ids: &[u64], marks: FileMarks) -> R
         return Err(tr("Could not start moving files to the Trash").to_string());
     }
     let library = app.session.library_generation();
-    app.trash_run = Some(TrashRun { rx, cancel, guard, library, planned: ids.len(), marks, stopping: false });
+    app.trash_run = Some(TrashRun { rx, cancel, guard, library, local_folder, planned: ids.len(), marks, stopping: false });
     Ok(())
 }
 
@@ -182,13 +186,13 @@ pub(crate) fn ask_erase_later(app: &mut LightcraftApp) {
     if app.ui.dialog.is_some() || app.trash_run.is_some() || app.session.trash_busy() || app.quit_waiting_for_trash.is_some() {
         return;
     }
-    while let Some(EraseAsk { mut ids, report, library }) = app.trash_erase_later.pop_front() {
+    while let Some(EraseAsk { mut ids, report, library, local_folder }) = app.trash_erase_later.pop_front() {
         ids.retain(|id| app.session.catalog.photo(PhotoId(*id)).is_some());
         if library != app.session.library_generation() || ids.is_empty() {
             continue;
         }
         let since = app.tick_now();
-        app.ui.dialog = Some(Dialog::TrashFiles(TrashAsk::Erase { ids, since, library, report }));
+        app.ui.dialog = Some(Dialog::TrashFiles(TrashAsk::Erase { ids, since, library, local_folder, report }));
         return;
     }
 }
@@ -237,9 +241,14 @@ fn received(app: &mut LightcraftApp, msg: Msg) {
             }
             // the row's ✕ before anything moved
             if run.cancel.load(Ordering::Relaxed) {
-                let n = run.planned;
+                let (n, local_folder) = (run.planned, run.local_folder);
                 app.trash_run = None;
-                say(app, tr_format!("Stopped: photos not reached stay in the library: {n}", n = n), 12.0);
+                let text = if local_folder {
+                    tr_format!("Stopped: files left in the folder: {n}", n = n)
+                } else {
+                    tr_format!("Stopped: photos not reached stay in the library: {n}", n = n)
+                };
+                say(app, text, 12.0);
                 return;
             }
             let (plan, survey) = *surveyed;
@@ -263,13 +272,7 @@ fn received(app: &mut LightcraftApp, msg: Msg) {
                 return;
             }
             match app.session.finish_trash(*work, COMMAND) {
-                Ok(r) => {
-                    // the report below already announces a save failure
-                    if r.get("notSaved").is_some_and(|v| !v.is_null()) {
-                        app.ui.unsaved_seen = app.session.unsaved().is_some();
-                    }
-                    crate::panels::trash_files::report(app, &r, run.library);
-                }
+                Ok(r) => crate::panels::trash_files::report(app, &r, run.library, run.local_folder),
                 Err(e) => say(app, e.to_string(), 12.0),
             }
         }
@@ -303,7 +306,7 @@ pub(crate) fn start_history(app: &mut LightcraftApp, files: HistoryFiles, undo: 
     let slot = Arc::new(Mutex::new(Some(files)));
     let worker = slot.clone();
     let work = move || worker.lock().ok().and_then(|mut files| files.take()).map(run_history);
-    let spawned = crate::tasks::spawn(app, label, Some("trashHistory"), work, move |app, _, done| {
+    let spawned = crate::tasks::spawn(app, label, Some(HISTORY_KIND), work, move |app, _, done| {
         if let Some(done) = done {
             finish_history(app, done, later);
         }
@@ -346,25 +349,86 @@ fn finish_history(app: &mut LightcraftApp, done: Result<HistoryDone, String>, to
     }
 }
 
+/// Whether file work holds a quit back: a Move Files to Trash run, or the file work of an Undo or
+/// Redo of one (the Trash lease). The one question every way out asks ([`defer_quit`],
+/// [`settle_at_exit`], `notices::poll_trash_quit`).
+pub(crate) fn file_work_running(app: &LightcraftApp) -> bool {
+    app.trash_run.is_some() || app.session.trash_busy()
+}
+
 /// Delay a normal quit until frame polling can settle the cancelled run (or the file work of an
 /// Undo or Redo, which is short and does not stop).
 pub(crate) fn defer_quit(app: &mut LightcraftApp) -> bool {
-    if app.quit_force_trash {
+    if app.quit_force_trash || !file_work_running(app) {
         return false;
     }
-    match &app.trash_run {
-        Some(run) => run.cancel.store(true, Ordering::Relaxed),
-        None if !app.session.trash_busy() => return false,
-        None => {}
+    if let Some(run) = &app.trash_run {
+        run.cancel.store(true, Ordering::Relaxed);
     }
     app.quit_waiting_for_trash = Some(app.tick_now());
     true
 }
 
-/// When frames have already stopped, give cancelled file work a short chance to report back.
-/// A worker detached at this point puts back what it can of the files it moved.
-pub(crate) fn settle_at_exit(app: &mut LightcraftApp) {
-    let Some(run) = app.trash_run.take() else { return };
+/// When frames have already stopped, settle file work by the rule of an ordinary close
+/// ([`defer_quit`], `notices::poll_trash_quit`) before the library closes: unless the person
+/// forced the quit, a Move Files to Trash run is stopped after the file in hand, and the exit
+/// takes only the results of the run and of an Undo's or Redo's file work, until nobody holds the
+/// Trash lease ([`file_work_running`]). At the deadline, a Move Files to Trash worker is detached
+/// so it can put back the files it moved. `Some`: work was still under way when
+/// [`LightcraftApp::exit_file_work_wait`] ran out; what to tell the person.
+pub(crate) fn settle_at_exit(app: &mut LightcraftApp) -> Option<String> {
+    if app.quit_force_trash {
+        // (the person chose not to wait: a run gets a short chance to report back)
+        if let Some(run) = app.trash_run.take() {
+            detach_run_at_exit(app, run);
+        }
+        return None;
+    }
+    if !file_work_running(app) {
+        return None;
+    }
+    if let Some(run) = &app.trash_run {
+        run.cancel.store(true, Ordering::Relaxed);
+    }
+    let limit = app.exit_file_work_wait;
+    let ctx = app.tasks.repaint.clone().unwrap_or_default();
+    #[cfg(not(target_arch = "wasm32"))]
+    let started = std::time::Instant::now();
+    loop {
+        // a run's result is recorded (or, for another library, put back) by `received`; an Undo's
+        // or Redo's by `finish_history`, which lets the lease go. The results come through
+        // channels, not through a frame, so this works with the window gone
+        follow(app, &ctx);
+        crate::tasks::poll_kind(app, &ctx, HISTORY_KIND);
+        if !file_work_running(app) {
+            return None;
+        }
+        // (in the browser the work ran at once, so its result was there to take)
+        #[cfg(not(target_arch = "wasm32"))]
+        let over = started.elapsed() >= limit;
+        #[cfg(target_arch = "wasm32")]
+        let over = {
+            let _ = limit;
+            true
+        };
+        if over {
+            // Disconnect the run's receiver. Any uncollected move result goes back to the
+            // worker for rollback, and Drop cannot start a second wait or commit it late.
+            app.trash_run = None;
+            log::error!("quit: Trash file work did not finish in {limit:?}");
+            return Some(
+                tr("LightCraft closed while files were still being put back from the Trash or moved to it. Some photos may show as missing: look for their files in the Trash or in their folders.")
+                    .to_string(),
+            );
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A forced quit: the cancelled run gets 100 ms to report back; a worker detached here puts back
+/// what it can of the files it moved.
+fn detach_run_at_exit(app: &mut LightcraftApp, run: TrashRun) {
     run.cancel.store(true, Ordering::Relaxed);
     if run.stopping || run.library != app.session.library_generation() {
         // The disconnected worker puts the files back on its own thread.

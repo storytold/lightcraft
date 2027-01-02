@@ -302,6 +302,14 @@ impl Preset {
         [self.gamma[0] * SCAN_SPREAD[0], self.gamma[1] * SCAN_SPREAD[1], self.gamma[2] * SCAN_SPREAD[2]]
     }
 
+    /// The tone profile for a conversion that keeps the tones above white ([`crate::Converter::with_headroom`]) over
+    /// the film's own range ([`crate::Analysis::automatic_range`]): the neutral recipe then leaves the film's contrast as
+    /// it is, where a lab's S curve is made for the few stops of [`crate::DISPLAY_STOPS`]. A film stock's recipe keeps
+    /// its profile, which is part of its character.
+    pub fn open_tone(&self) -> Tone {
+        if self.name == PRESETS[0].name { Tone::Film } else { self.tone }
+    }
+
     /// The conversion parameters for this preset with `s` on top.
     pub fn params(&self, s: &Sliders) -> Params {
         let d = Params::default();

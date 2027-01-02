@@ -131,11 +131,18 @@ fn toast_id() -> egui::Id {
 /// lines, each only while it has not expired. They are set apart so a toast set while a warning shows neither replaces
 /// it nor cuts it short.
 pub(crate) fn shown_toast(ui: &crate::state::UiState, now: f64) -> Option<(String, f64)> {
-    fn line(t: &Option<(String, f64)>) -> Option<(&str, f64)> {
-        t.as_ref().map(|(text, until)| (text.as_str(), *until))
-    }
-    let lines = [ui.toast.as_ref().map(|(text, until, _)| (text.as_str(), *until)), line(&ui.kept_wb_toast), line(&ui.metadata_failed_toast)];
-    let lines: Vec<(&str, f64)> = lines.into_iter().flatten().filter(|(_, until)| now <= *until).collect();
+    let toast = ui.toast.as_ref().map(|(text, until, _)| (text.as_str(), *until));
+    toast_of(toast.into_iter().chain(toast_warnings(ui)), now)
+}
+
+/// The warnings of [`shown_toast`], without the toast.
+fn toast_warnings(ui: &crate::state::UiState) -> impl Iterator<Item = (&str, f64)> {
+    [&ui.kept_wb_toast, &ui.metadata_failed_toast].into_iter().flatten().map(|(text, until)| (text.as_str(), *until))
+}
+
+/// One toast of those `lines` that have not expired at `now`, and when it ends.
+fn toast_of<'a>(lines: impl Iterator<Item = (&'a str, f64)>, now: f64) -> Option<(String, f64)> {
+    let lines: Vec<(&str, f64)> = lines.filter(|(_, until)| now <= *until).collect();
     // (the fade belongs to what stays longest)
     let until = lines.iter().map(|(_, until)| *until).reduce(f64::max)?;
     Some((lines.iter().map(|(text, _)| *text).collect::<Vec<_>>().join("\n"), until))
@@ -150,6 +157,11 @@ pub(crate) fn shown_toast(ui: &crate::state::UiState, now: f64) -> Option<(Strin
 /// dialog's folder row). While one is open the toast is a non-interactive middle-order area kept topmost there:
 /// above the dialog's dim backdrop and the activity stack, below every dialog and popup. (With Lights Out on, a
 /// toast over a dialog is veiled by it, as the backdrop veils it.)
+///
+/// The toast that answers a control in a dialog ([`crate::state::UiState::toast_over_dialogs`]) is drawn over it at
+/// the top of the window, clear of the dialog's buttons. It takes no input and stays above its dialog when a menu
+/// in that dialog closes. Warnings that show meanwhile stay below. A toast drawn with no dialog open, or whose
+/// dialog is replaced, stays below a dialog opened afterwards.
 pub fn toast(app: &mut LightcraftApp, ctx: &egui::Context) {
     let now = app.tick_now();
     if app.ui.toast.as_ref().is_some_and(|(_, until, _)| now > *until) {
@@ -161,17 +173,54 @@ pub fn toast(app: &mut LightcraftApp, ctx: &egui::Context) {
     if app.ui.metadata_failed_toast.as_ref().is_some_and(|(_, until)| now > *until) {
         app.ui.metadata_failed_toast = None;
     }
-    let Some((text, until)) = shown_toast(&app.ui, now) else { return };
+    use craft::ui::runtime::overlay::{OpenFilter, any_open};
+    let open = any_open(ctx, OpenFilter::Any) || egui::Popup::is_any_open(ctx);
+    // Release the mark when its dialog closes or another takes its place.
+    if !open || app.ui.toast_over_dialogs.as_ref().is_some_and(|(_, _, owner)| *owner != crate::pick::toast_owner(ctx)) {
+        app.ui.toast_over_dialogs = None;
+    }
+    let Some(shown) = shown_toast(&app.ui, now) else { return };
     let ends = [app.ui.toast.as_ref().map(|t| t.1), app.ui.kept_wb_toast.as_ref().map(|t| t.1), app.ui.metadata_failed_toast.as_ref().map(|t| t.1)]
         .map(|e| e.map_or(0, f64::to_bits));
     let label = app.ui.toast.as_ref().and_then(|(_, _, label)| *label);
     let Some(canvas) = app.canvas_rect else { return };
+    let answer = app.ui.toast.as_ref().filter(|(text, until, _)| {
+        open && app.ui.toast_over_dialogs.as_ref().is_some_and(|(marked_until, marked_text, _)| marked_until == until && marked_text == text)
+    });
     // a slideshow's playback controls sit at the bottom: the toast goes to the top there, clear of them
     let y = if app.ui.slideshow.is_some() { canvas.top() + TOAST_EDGE_OFFSET } else { canvas.bottom() - TOAST_EDGE_OFFSET };
-    let fade = ((until - now) / TOAST_FADE_SECONDS).clamp(0.0, 1.0) as f32;
-    let (galley, rect, background, foreground) = toast_layout(ctx, text.clone(), label, fade, canvas, y);
-    use craft::ui::runtime::overlay::{OpenFilter, any_open};
-    let under = any_open(ctx, OpenFilter::Any) || egui::Popup::is_any_open(ctx);
+    let rect = if let Some((answer, until, _)) = answer {
+        if let Some((warnings, until)) = toast_of(toast_warnings(&app.ui), now) {
+            toast_at(ctx, (&warnings, until - now), None, canvas, y, true);
+        }
+        let window = ctx.content_rect();
+        toast_at(ctx, (answer, until - now), label, window, window.top() + TOAST_MIN_HEIGHT, false)
+    } else {
+        toast_at(ctx, (&shown.0, shown.1 - now), label, canvas, y, open)
+    };
+    toast_live_region(ctx, ends, shown.0, rect);
+    if !open && toast_dismissed(ctx, rect) {
+        app.ui.toast_dismissed = true;
+        app.ui.toast = None;
+        app.ui.kept_wb_toast = None;
+        app.ui.metadata_failed_toast = None;
+        return;
+    }
+    ctx.request_repaint_after(std::time::Duration::from_millis(TOAST_REPAINT_MS));
+}
+
+/// Paint the toast `text`, which ends in `left` seconds, centred at `y` on `canvas`: `under` the open dialogs, or over
+/// everything. The rectangle it fills.
+fn toast_at(
+    ctx: &egui::Context,
+    (text, left): (&str, f64),
+    label: Option<lightcraft_catalog::ColorLabel>,
+    canvas: Rect,
+    y: f32,
+    under: bool,
+) -> Rect {
+    let fade = (left / TOAST_FADE_SECONDS).clamp(0.0, 1.0) as f32;
+    let (galley, rect, background, foreground) = toast_layout(ctx, text.to_owned(), label, fade, canvas, y);
     if under {
         let area = egui::Area::new(toast_id())
             .order(egui::Order::Middle)
@@ -183,14 +232,7 @@ pub fn toast(app: &mut LightcraftApp, ctx: &egui::Context) {
     } else {
         toast_paint(&ctx.layer_painter(toast_layer()), &galley, rect, background, foreground);
     }
-    toast_live_region(ctx, ends, text, rect);
-    if !under && toast_dismissed(ctx, rect) {
-        app.ui.toast = None;
-        app.ui.kept_wb_toast = None;
-        app.ui.metadata_failed_toast = None;
-        return;
-    }
-    ctx.request_repaint_after(std::time::Duration::from_millis(TOAST_REPAINT_MS));
+    rect
 }
 
 fn toast_layer() -> egui::LayerId {
@@ -326,7 +368,12 @@ fn toast_paint(
 /// Paint a centred, dimmed message (empty states). Each line wraps to the area, so a long one (a
 /// translation, an album named in it) is not cut off at its edges.
 pub fn empty_message(ui: &egui::Ui, rect: Rect, title: &str, body: &str) {
-    let t = Tokens::get(ui.ctx());
+    empty_message_in(ui, &Tokens::get(ui.ctx()), rect, title, body);
+}
+
+/// `empty_message` in the text colours of `t`, for a canvas whose colour is not the theme's (the
+/// Detail view's Loupe Background).
+pub fn empty_message_in(ui: &egui::Ui, t: &Tokens, rect: Rect, title: &str, body: &str) {
     let p = ui.painter();
     let wrap = (rect.width() - 32.0).max(120.0);
     let lay = |text: &str, font: egui::FontId, color: egui::Color32| {
@@ -355,6 +402,19 @@ pub struct EmptyAction {
 /// centred in `rect` as one. Returns the command of the button clicked this frame.
 pub fn empty_state(ui: &mut egui::Ui, rect: Rect, title: &str, body: &str, actions: &[EmptyAction], hint: Option<&str>) -> Option<&'static str> {
     let t = Tokens::get(ui.ctx());
+    empty_state_in(ui, &t, rect, [title, body], actions, hint)
+}
+
+/// `empty_state` with its text in the colours of `t`, for a canvas whose colour is not the theme's
+/// (the Detail view's Loupe Background). The buttons keep their own fills.
+pub fn empty_state_in(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    rect: Rect,
+    [title, body]: [&str; 2],
+    actions: &[EmptyAction],
+    hint: Option<&str>,
+) -> Option<&'static str> {
     let wrap = (rect.width() - 48.0).max(80.0);
     let centred = |ui: &egui::Ui, text: &str, font: egui::FontId, color: egui::Color32| {
         let mut job = egui::text::LayoutJob::simple(text.to_string(), font, color, wrap);
