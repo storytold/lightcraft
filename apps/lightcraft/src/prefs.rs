@@ -60,11 +60,19 @@ type LoadedPrefs = (Option<UiState>, Option<String>, bool, bool);
 /// `ui.json.corrupt-<unix time>` first, so the next save can't lose the library location in it;
 /// one that can't be read at all is not written this session (`keep_file`).
 ///
-/// A `--memory` session reads the settings (so it looks like the user's app) but writes nothing
-/// (issue #164), so a damaged file is left as it is there, not set aside.
-pub(crate) fn load_prefs(in_memory: bool) -> LoadedPrefs {
+/// A `--memory` session or a startup error dialog reads the settings but leaves a damaged file as
+/// it is (issue #164). Sets the UI language from the saved choice, with the system language for Auto.
+pub(crate) fn load_prefs(read_only: bool) -> LoadedPrefs {
+    use lightcraft_ui_egui::i18n;
+    if let Some(language) = i18n::locale_from_tags(&sys_locale::get_locales().collect::<Vec<_>>()) {
+        i18n::set_default_language(language);
+    }
     let Some(path) = prefs_path() else { return (None, None, false, false) };
-    load_prefs_at(&path, !in_memory)
+    let loaded = load_prefs_at(&path, !read_only);
+    if let Some(ui) = &loaded.0 {
+        i18n::set_language(ui.language);
+    }
+    loaded
 }
 
 pub(crate) fn load_prefs_at(path: &std::path::Path, set_aside_damaged: bool) -> LoadedPrefs {

@@ -27,9 +27,10 @@ pub struct PoolStartFailed(#[source] rayon::ThreadPoolBuildError);
 
 /// Build rayon's global pool with its threads named [`rayon_thread_name`], at rayon's default
 /// size. Called once, before anything uses rayon, and no rayon work runs after an error (see
-/// [`PoolStartFailed`]): the desktop app calls it at start-up; code that may run more than once
-/// calls [`start_global_pool`]. Test binaries keep rayon's lazy, unnamed pool. A pool that already
-/// exists is left as it is ([`GlobalPool::AlreadyBuilt`], logged at debug level).
+/// [`PoolStartFailed`]): the desktop app calls it after handling help, version and usage errors.
+/// Code that may run more than once calls [`start_global_pool`]. Test binaries keep rayon's lazy,
+/// unnamed pool. A pool that already exists is left as it is ([`GlobalPool::AlreadyBuilt`], logged
+/// at debug level).
 pub fn name_global_pool() -> Result<GlobalPool, PoolStartFailed> {
     pool_outcome(rayon::ThreadPoolBuilder::new().thread_name(rayon_thread_name).build_global())
 }
