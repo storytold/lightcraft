@@ -85,7 +85,7 @@ struct Fixture {
     document: Value,
     settings: Value,
     requests: Arc<Mutex<Vec<crate::pick::PickRequest>>>,
-    answers: Arc<Mutex<Vec<Sender<Vec<String>>>>>,
+    answers: Arc<Mutex<Vec<Sender<crate::pick::Answer>>>>,
     synchronous: Arc<AtomicUsize>,
     rects: Vec<(String, Rect)>,
     labels: Vec<String>,
@@ -313,7 +313,7 @@ impl Fixture {
             assert!(std::path::Path::new(path).starts_with(&self.scratch.0), "never answer with a foreign path");
         }
         assert_eq!(self.answers.lock().unwrap().len(), 1);
-        self.answers.lock().unwrap().remove(0).send(paths).unwrap();
+        self.answers.lock().unwrap().remove(0).send(Ok(paths)).unwrap();
         self.idle();
         assert!(self.app.pending_picks.is_empty());
     }

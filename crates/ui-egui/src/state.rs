@@ -264,6 +264,35 @@ impl Default for VectorscopeSettings {
     }
 }
 
+/// How the Named People cards are sorted (`people.sort`, the Sort menu in the People view's header).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PeopleSort {
+    /// The most photos first, then by name.
+    #[default]
+    Photos,
+    /// A to Z, ignoring capitals.
+    Name,
+}
+
+impl PeopleSort {
+    /// The `by` of `people.sort`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PeopleSort::Photos => "photos",
+            PeopleSort::Name => "name",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "photos" => Some(PeopleSort::Photos),
+            "name" => Some(PeopleSort::Name),
+            _ => None,
+        }
+    }
+}
+
 /// One end of the histogram, for its clipping warning.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -566,6 +595,9 @@ pub struct UiState {
     /// Pixel Values), and how it writes them.
     pub pixel_values: bool,
     pub pixel_format: PixelFormat,
+    /// The points pinned on photos, whose values stand under the strip.
+    #[serde(skip)]
+    pub pixel_pins: crate::pixel_pins::PixelPins,
     /// Soft proofing (S in the loupe): render as `proof` would hold the photo.
     pub soft_proof: bool,
     pub proof: lightcraft_engine::pipeline::Proof,
@@ -629,7 +661,7 @@ pub struct UiState {
     pub crop_aspect_picked_last: Option<PickedAspect>,
     pub show_filenames: bool,
     /// What the square grid's caption shows: `filename`, `exposure` (shutter · aperture · ISO ·
-    /// focal length) or `date`.
+    /// focal length) or `date`; any other value is drawn as `filename`. Captions off is `show_filenames`.
     pub grid_info: String,
     /// Photo counts next to sources and albums in the left panel.
     pub show_counts: bool,
@@ -660,6 +692,10 @@ pub struct UiState {
     /// The last person page left: the People view offers a way back to it next to its title.
     #[serde(skip)]
     pub last_person: Option<String>,
+    /// How the Named People cards are sorted (`people.sort`). Saved. Read leniently: an order this build doesn't know is
+    /// the default, never the other settings lost.
+    #[serde(deserialize_with = "settings::lenient")]
+    pub people_sort: PeopleSort,
     /// Assisted Culling's burst settings last confirmed (gap in seconds, similarity), for this
     /// session; `None` until the dialog is first confirmed (then 10 s, 0.93).
     #[serde(skip)]
@@ -717,6 +753,9 @@ pub struct UiState {
     /// The shared slider's control and engine interaction. Other controls can show a drag without owning this.
     #[serde(skip)]
     pub dragging_interaction: Option<SliderInteraction>,
+    /// The global sample and live slider that can preview its range. Mask sliders share the same control ids.
+    #[serde(skip)]
+    pub point_color_drag: Option<(usize, SliderInteraction)>,
     /// The point being dragged in a mask's Curve, and whose it is.
     #[serde(skip)]
     pub mask_curve_drag: Option<crate::panels::edit::MaskCurveDrag>,
@@ -766,8 +805,8 @@ pub struct UiState {
     /// A keyword just made from the sidebar: Keywords opens down to it, once.
     #[serde(skip)]
     pub reveal_keyword: Option<String>,
-    /// A folder Photo ▸ Show in Folders went to (its Folders row's path): the sidebar's Folders
-    /// section opens down to it and scrolls to it, once.
+    /// A folder Photo ▸ Show in Folders went to, or one just made with New Folder on Disk… (its
+    /// Folders row's path): the sidebar's Folders section opens down to it and scrolls to it, once.
     #[serde(skip)]
     pub reveal_folder: Option<String>,
     /// An album or folder row being dragged in the sidebar (dropped on a folder to move it there).
@@ -795,7 +834,10 @@ pub struct UiState {
     /// the photo that applies to: not an edit, and forgotten on moving to another photo or quitting.
     #[serde(skip)]
     pub grading_hidden: Option<(lightcraft_catalog::PhotoId, [bool; 4])>,
-    /// Active on-canvas tool: "", "brush", "linear", "radial", "wbPicker", "mixerPicker", "negBase", "negGray", "straighten", "remove",
+    /// The library, photo and wheel for the armed Color Grading eyedropper.
+    #[serde(skip)]
+    pub grading_pick_target: Option<(u64, lightcraft_catalog::PhotoId, &'static str)>,
+    /// Active on-canvas tool: "", "brush", "linear", "radial", "wbPicker", "mixerPicker", "gradingPicker", "negBase", "negGray", "straighten", "remove",
     /// "lensBlurFocus" / "lensBlurBlur" (Lens Blur Brush Refinement, in the Edit panel).
     /// "draw:linear" / "draw:radial": picked, the next drag on the photo draws one ("draw:linear:subtract",
     /// …: as a component of the selected mask).
@@ -943,6 +985,9 @@ pub struct UiState {
     /// Transient toast text, expiry (seconds of app time), and optional colour-label styling.
     #[serde(skip)]
     pub toast: Option<(String, f64, Option<lightcraft_catalog::ColorLabel>)>,
+    /// The toast renderer received an explicit dismissal for the host to consume.
+    #[serde(skip)]
+    pub toast_dismissed: bool,
     /// This session already said that Sky ran without SAM 3.
     #[serde(skip)]
     pub legacy_sky_noticed: bool,
@@ -1013,6 +1058,16 @@ pub struct UiState {
 pub const TOGGLE_HISTORY: usize = 16;
 
 impl UiState {
+    /// The caption a Square Grid cell shows, as View ▸ Grid Info names it: `none` when captions are off,
+    /// else `exposure` or `date`, and `filename` for that and any other value (as the grid paints it).
+    pub(crate) fn grid_caption(&self) -> &str {
+        match self.grid_info.as_str() {
+            _ if !self.show_filenames => "none",
+            i @ ("exposure" | "date") => i,
+            _ => "filename",
+        }
+    }
+
     /// Older clients select a fixed ratio by sending `ui.set` only the numeric percentage.
     pub(crate) fn settle_click_zoom(&mut self, asked_for: &serde_json::Value) {
         if asked_for.get("clickZoom").is_some() && asked_for.get("clickZoomLastUsed").is_none() {
@@ -1223,6 +1278,7 @@ impl Default for UiState {
             scope_region: ScopeRegion::default(),
             pixel_values: true,
             pixel_format: PixelFormat::default(),
+            pixel_pins: Default::default(),
             soft_proof: false,
             proof: lightcraft_engine::pipeline::Proof { dest_warning: false, ..Default::default() },
             proof_profile: None,
@@ -1256,6 +1312,7 @@ impl Default for UiState {
             person_page: None,
             person_from: None,
             last_person: None,
+            people_sort: PeopleSort::Photos,
             cull_burst: None,
             cull_stack: false,
             dismissed_faces: Default::default(),
@@ -1266,6 +1323,7 @@ impl Default for UiState {
             hidden_locations: Vec::new(),
             dragging_control: None,
             dragging_interaction: None,
+            point_color_drag: None,
             mask_curve_drag: None,
             alt_held: false,
             crop_angle_from: None,
@@ -1300,6 +1358,7 @@ impl Default for UiState {
             mixer_group: "hue".into(),
             grading_mode: "3way".into(),
             grading_hidden: None,
+            grading_pick_target: None,
             tool: String::new(),
             color_range_target: None,
             selected_guide: None,
@@ -1360,6 +1419,7 @@ impl Default for UiState {
             compare_top_bottom: false,
             reference: None,
             toast: None,
+            toast_dismissed: false,
             legacy_sky_noticed: false,
             legacy_subject_noticed: false,
             kept_wb_toast: None,
@@ -1470,6 +1530,32 @@ impl UiState {
     /// Whether photos, an album, a sidebar section or a keyword are being dragged.
     pub fn drag_active(&self) -> bool {
         self.dragging_photos.is_some() || self.dragging_album.is_some() || self.dragging_section.is_some() || self.dragging_keyword.is_some()
+    }
+
+    pub(crate) fn grading_pick_wheel(&self, session: &lightcraft_engine::Session) -> Option<&'static str> {
+        let (library, photo, wheel) = self.grading_pick_target?;
+        (self.tool == "gradingPicker"
+            && self.view == ViewMode::Detail
+            && !self.fullscreen
+            && self.right == RightPanel::Edit
+            && self.section_open("color")
+            && self.flyout_open("grading")
+            && self.grading_mode == wheel
+            && session.library_generation() == library
+            && session.active() == Some(photo))
+        .then_some(wheel)
+    }
+
+    pub(crate) fn cancel_stale_grading_pick(&mut self, session: &lightcraft_engine::Session) -> bool {
+        if self.grading_pick_wheel(session).is_some() {
+            return false;
+        }
+        self.grading_pick_target = None;
+        if self.tool == "gradingPicker" {
+            self.tool.clear();
+            return true;
+        }
+        false
     }
 
     /// Which colour grading wheels (shadows, midtones, highlights, global) are hidden for viewing `photo`.

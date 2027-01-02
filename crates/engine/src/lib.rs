@@ -55,6 +55,7 @@ pub mod files;
 mod focus_scan;
 pub mod fonts;
 pub mod guard;
+pub mod host_fonts;
 pub mod import;
 mod import_move;
 pub mod lens_profiles;
@@ -250,6 +251,8 @@ pub(crate) struct ConversionProof {
     after: import::RestoreStamp,
     image: Arc<cmd::convert::DngImage>,
     hash: String,
+    /// The raw's camera has an exposure offset that the DNG doesn't get ([`cmd::convert::camera_has_offset`]).
+    has_offset: bool,
 }
 
 type ConversionHashes = HashMap<PhotoId, ConversionProof>;
@@ -458,6 +461,7 @@ fn changed_photos(op: &Op) -> HashSet<PhotoId> {
             | Op::PushHistory { id, .. }
             | Op::SetHistoryCursor { id, .. }
             | Op::SetHistoryExports { id, .. }
+            | Op::SetCopy { id, .. }
             | Op::SetCaptured { id, .. }
             | Op::SetAnalysis { id, .. }
             | Op::SetFile { id, .. }
@@ -528,6 +532,7 @@ fn changed_albums(op: &Op) -> HashSet<lightcraft_catalog::AlbumId> {
             | Op::PushHistory { .. }
             | Op::SetHistoryCursor { .. }
             | Op::SetHistoryExports { .. }
+            | Op::SetCopy { .. }
             | Op::AddStack { .. }
             | Op::RemoveStack { .. }
             | Op::SetStack { .. }
@@ -752,6 +757,12 @@ fn track_component_slots<T: PartialEq>(before: &[T], after: &[T], slots: &[Optio
 }
 
 impl Interaction {
+    /// The photo's settings without the drag's preview, and their timestamp: those from before the drag, or what an
+    /// edit committed during it left.
+    pub(crate) fn committed(&self) -> (&Arc<DevelopSettings>, &Option<String>) {
+        self.superseded.as_ref().map_or((&self.original, &self.original_edited), |(settings, edited)| (settings, edited))
+    }
+
     /// What the interaction's step goes back to: the settings it started from, or the edit committed over it since.
     fn base(&self) -> &Arc<DevelopSettings> {
         self.superseded.as_ref().map_or(&self.original, |(settings, _)| settings)
@@ -892,6 +903,22 @@ fn write_refreshed(op: &mut Op, at: &mut usize, changed: &HashMap<usize, Arc<Dev
     }
 }
 
+/// The lock of a running Discard Smart Previews, taken by a caller that makes several edits which each need it (none
+/// where it needs none, and on the web, which has no discard).
+#[cfg(not(target_arch = "wasm32"))]
+type Held<'a> = Option<std::sync::MutexGuard<'a, cmd::previews::DiscardRetention>>;
+#[cfg(target_arch = "wasm32")]
+type Held<'a> = Option<&'a ()>;
+
+/// What [`Session::commit_op`] takes besides the edit: what only some commits bring.
+#[derive(Default)]
+struct CommitExtras<'a, 'b> {
+    /// The faces a verified conversion keeps.
+    preserve_faces: Option<Arc<ConversionHashes>>,
+    /// The discard lock the caller holds ([`Session::apply_through_held`]).
+    held: Option<&'a mut Held<'b>>,
+}
+
 /// What an edit does with an Auto white balance when it converts a negative differently.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AutoWb {
@@ -908,6 +935,7 @@ pub struct Session {
     library_generation: u64,
     history_serial: u64,
     pending_history_exports: Vec<std::sync::Weak<export::PreparedHistoryExport>>,
+    export_record: export::ExportRecord,
     /// Opaque crop choices can outlive the process, whose library counter restarts.
     crop_session: u64,
     /// Auto Sync: edits to the active photo also change the other selected photos (the settings
@@ -933,6 +961,12 @@ pub struct Session {
     pub filter: Filter,
     /// The filter `library.toggleFilters` put aside (Library > Enable Filters off); not persisted.
     pub(crate) shelved_filter: Option<Filter>,
+    /// The photos `photo.hide` keeps out of every view; not persisted.
+    pub(crate) hidden: std::collections::HashSet<PhotoId>,
+    /// Those of them the source and filter would show.
+    pub(crate) hidden_here: Vec<PhotoId>,
+    /// How many of those [`Session::narrow`] would show too.
+    pub(crate) hidden_narrowed: usize,
     pub sort: Sort,
     /// Recently Deleted's own sort, so that looking there leaves the library's order as it was (its
     /// date grouping is not used). See [`Session::chosen_sort`].
@@ -967,7 +1001,7 @@ pub struct Session {
     /// is recomputed, so frontends can key their per-view caches on it instead of hashing the ids.
     visible_gen: u64,
     /// The last photo located in a visible list: (generation, photo, position).
-    visible_position: Option<(u64, PhotoId, usize)>,
+    visible_position: Option<(u64, PhotoId, Option<usize>)>,
     #[cfg(test)]
     visible_position_scans: usize,
     /// A view's own narrowing over the library's filter (the Map view's location filter: Tagged,
@@ -992,6 +1026,11 @@ pub struct Session {
     pub(crate) pending_sidecar_repairs: Vec<rename::SidecarMove>,
     /// File restores that no longer have a matching undo or redo step.
     pending_trash_restores: Arc<std::sync::Mutex<Vec<trash_job::TrashRecovery>>>,
+    /// What the last search for missing photos saw of their sidecars, for the relink of what it found.
+    compared_sidecars: Arc<std::sync::Mutex<cmd::missing::ComparedSidecars>>,
+    /// The sidecars that photos were relinked to by a search (Find Missing Photos, Locate Folder, Synchronize Folder) and that
+    /// were not saved or read again since ([`Session::note_found_sidecars`]).
+    found_sidecars: std::sync::Mutex<std::collections::HashMap<PhotoId, Vec<sidecar::FoundSidecar>>>,
     /// Irreversible outcomes of the most recent rejected Trash commit in this session.
     last_failed_trash_commit: Vec<Value>,
     /// Reports and original-file evidence for files awaiting erase consent in this library.
@@ -1008,7 +1047,10 @@ pub struct Session {
     /// Set by a command whose change must not rewrite the photo's XMP sidecar even with auto-write on
     /// (a catalog-only edit of data the sidecar writer does not emit); consumed when the command ends.
     pub(crate) skip_auto_write: bool,
-    /// Set by a command that has made or erased files a caller must learn of even when the catalog can't be saved: the
+    /// Set by a command that takes the active photo out of the view and must not write to the library: the edits of that
+    /// photo get no automatic version then ([`Session::auto_version`]); consumed when the command ends.
+    pub(crate) skip_auto_version: bool,
+    /// Set by a command with file results a caller must learn of even when the catalog can't be saved: the
     /// save's error is then `notSaved` in its result, in place of [`EngineError::NotSaved`]; consumed when the command ends.
     pub(crate) not_saved_in_result: bool,
     /// The running command published files whose History boundaries are still queued, perhaps from an earlier export:
@@ -1044,6 +1086,7 @@ pub struct Session {
     /// Photos whose automatic XMP sidecar write failed (their folder offline, read-only or full), written again by
     /// [`Session::retry_unsaved_sidecars`] once their file is reachable.
     pub(crate) unsaved_sidecars: std::collections::BTreeSet<PhotoId>,
+    copy_sidecars: sidecar::CopySidecars,
     /// AI denoise: the model in use, the photos that have their picture and the work in progress.
     pub(crate) denoise: denoise::State,
     /// AI Defringe: the installed model, the corrections in memory and the one being made.
@@ -1070,7 +1113,8 @@ pub struct Session {
     /// Copied develop settings (partial JSON) for Paste.
     pub clipboard: Option<Value>,
     /// The photo the clipboard was copied from (an Upright correction moves only between entries of
-    /// the same file: [`crate::upright_transfer`]).
+    /// the same file: [`crate::upright_transfer`]). It follows that file when a step moves, renames
+    /// or converts it ([`Session::follow_copied_file`]).
     pub clipboard_source: Option<crate::upright_transfer::UprightSource>,
     /// The folder on disk the [`LibrarySource::Folder`] view browses.
     pub browse: Option<Browse>,
@@ -1248,6 +1292,10 @@ pub struct Session {
     /// where cleanup can check the live catalog before removing a prepared copy.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) retired_immich: Vec<cmd::immich::RetiredImmich>,
+    /// What dropped imports wrote, until it is removed. A worker reads the files; the removals happen on the session's
+    /// thread, against the live catalog.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) import_leftovers: import::leftovers::ImportLeftovers,
     #[cfg(not(target_arch = "wasm32"))]
     smart_whites: cmd::previews::SmartWhites,
     /// Preparing photos in the background: settings (app-wide and this library's) and the build
@@ -1343,6 +1391,7 @@ impl Session {
             library_generation: LIBRARY_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             history_serial: 0,
             pending_history_exports: Vec::new(),
+            export_record: Default::default(),
             crop_session: RandomState::new().hash_one(web_time::SystemTime::now()),
             auto_sync: false,
             kept_own_profile: Default::default(),
@@ -1353,6 +1402,9 @@ impl Session {
             source: LibrarySource::All,
             filter: Filter::default(),
             shelved_filter: None,
+            hidden: Default::default(),
+            hidden_here: Vec::new(),
+            hidden_narrowed: 0,
             sort: Sort::default(),
             deleted_sort: view::recently_deleted_sort(),
             selection: Selection::default(),
@@ -1381,6 +1433,8 @@ impl Session {
             redo: Vec::new(),
             pending_sidecar_repairs: Vec::new(),
             pending_trash_restores: Arc::default(),
+            compared_sidecars: Arc::default(),
+            found_sidecars: Default::default(),
             last_failed_trash_commit: Vec::new(),
             trash_retry_survey: None,
             interaction: None,
@@ -1389,6 +1443,7 @@ impl Session {
             last_cancel_component_slots: Vec::new(),
             last_cancel_photo: None,
             skip_auto_write: false,
+            skip_auto_version: false,
             not_saved_in_result: false,
             boundary_to_save: false,
             boundary_unsaved: false,
@@ -1401,6 +1456,7 @@ impl Session {
             auto_wb_memo_denoise: 0,
             reload_tickets: Default::default(),
             unsaved_sidecars: Default::default(),
+            copy_sidecars: Default::default(),
             denoise: Default::default(),
             aidefringe: Default::default(),
             face_models_dir: None,
@@ -1489,6 +1545,8 @@ impl Session {
             #[cfg(not(target_arch = "wasm32"))]
             retired_immich: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
+            import_leftovers: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
             smart_whites: Default::default(),
             prep: Default::default(),
             loupe_edge: 0,
@@ -1529,6 +1587,8 @@ impl Session {
 
     /// Run a command by id. THE entry point for every frontend.
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value> {
+        // (what a build found since the last command)
+        self.learn_built_shapes();
         let r = self.dispatch(id, params, true);
         // a task this command freed the lane of starts now, not at the next frame
         self.start_waiting();
@@ -1618,6 +1678,7 @@ impl Session {
     /// command; the app also calls it every frame, and the MCP server while [`Session::has_waiting`], for a lane that
     /// frees while nothing is asked.
     pub fn start_waiting(&mut self) {
+        self.learn_built_shapes();
         if self.depth > 0 || self.starting_waiting {
             return;
         }
@@ -1733,9 +1794,10 @@ impl Session {
                 other => other,
             });
         }
+        let skip_auto_version = self.depth == 0 && std::mem::take(&mut self.skip_auto_version);
         if self.depth == 0 && was_active.is_some() && self.active() != was_active {
             self.previous_active = was_active;
-            if let Some(left) = was_active {
+            if let Some(left) = was_active.filter(|_| !skip_auto_version) {
                 self.auto_version(left);
             }
         }
@@ -1791,6 +1853,9 @@ impl Session {
                 }
             }
         }
+        if self.depth == 0 && self.library.is_none() {
+            self.finish_copy_sidecars();
+        }
         r
     }
 
@@ -1814,19 +1879,59 @@ impl Session {
     /// [`Session::commit`] for an op that brings its own white balance (a History step or version
     /// restore, a read of a sidecar): an Auto one is kept as it comes, not worked out again.
     pub(crate) fn commit_keeping_wb(&mut self, label: &str, op: Op) -> Result<()> {
-        self.commit_op(label, op, true, AutoWb::Keep, &[], None)
+        self.commit_op(label, op, true, AutoWb::Keep, &[], CommitExtras::default())
     }
 
     /// [`Session::commit`] for a batch in which the photos `kept` bring white balance numbers on an Auto photo that
     /// are stored as they are (a preset that names numbers and no mode): the other photos of the batch get their own
     /// Auto as with `commit`.
     pub(crate) fn commit_keeping_wb_of(&mut self, label: &str, op: Op, kept: &[PhotoId]) -> Result<()> {
-        self.commit_op(label, op, true, AutoWb::Refresh, kept, None)
+        self.commit_op(label, op, true, AutoWb::Refresh, kept, CommitExtras::default())
+    }
+
+    /// [`Session::commit_keeping_wb`] for a batch that can land while a slider is dragged on one of its photos. Undo goes
+    /// back to what the catalog held, so that photo first gets back the settings from before the drag: its preview was
+    /// never committed. A batch that fails leaves the drag as it was. When the preview decodes the photo differently
+    /// from the committed settings, the swap and the putting back need the lock of a running Discard Smart Previews: it
+    /// is taken once, before the catalog is touched, and held through them and the batch, so a discard that holds it
+    /// refuses the batch with the catalog and the preview as they were, and cannot take it between the swap and the
+    /// putting back. Else neither needs it, and the batch takes it only if its own edits do, as outside a drag.
+    pub(crate) fn commit_keeping_wb_in_a_drag(&mut self, label: &str, op: Op) -> Result<()> {
+        let dragged = self.interaction.as_ref().filter(|i| sets_develop(&op, i.photo) && self.catalog.photo(i.photo).is_some());
+        let committed = dragged.map(|i| {
+            let (settings, edited) = i.committed();
+            Op::SetDevelop { id: i.photo, settings: settings.clone(), label: i.label.clone(), edited: edited.clone() }
+        });
+        let Some(committed) = committed else { return self.commit_keeping_wb(label, op) };
+        #[cfg(not(target_arch = "wasm32"))]
+        let retention = {
+            // (the putting back changes what the photo decodes from exactly when the swap does)
+            let mut invalidated = Vec::new();
+            if let Op::SetDevelop { id, settings, .. } = &committed
+                && let Some(p) = self.catalog.photo(*id)
+            {
+                self.track_decode_change(p, settings, &mut invalidated, &mut Vec::new());
+            }
+            self.preview_build.as_ref().filter(|b| b.running() && !invalidated.is_empty()).and_then(|b| b.discard_retention.clone())
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut held: Held<'_> = retention.as_deref().map(cmd::previews::DiscardRetention::for_edit).transpose()?;
+        #[cfg(target_arch = "wasm32")]
+        let mut held: Held<'_> = None;
+        let preview = self.apply_through_held(committed, Catalog::apply, true, None, &mut held)?;
+        let result = self.commit_op(label, op, true, AutoWb::Keep, &[], CommitExtras { held: Some(&mut held), ..Default::default() });
+        if let Err(e) = &result
+            && !matches!(e, EngineError::Catalog(CatalogError::PartlyApplied { .. }))
+            && let Err(e) = self.apply_through_held(preview, Catalog::apply, true, None, &mut held)
+        {
+            log::warn!("{label}: the preview of the drag was not put back: {e}");
+        }
+        result
     }
 
     /// A completed source read must leave newer pending reads usable.
     pub(crate) fn commit_with_read_invalidation(&mut self, label: &str, op: Op, invalidate_reads: bool) -> Result<()> {
-        self.commit_op(label, op, invalidate_reads, AutoWb::Refresh, &[], None)
+        self.commit_op(label, op, invalidate_reads, AutoWb::Refresh, &[], CommitExtras::default())
     }
 
     /// A committed edit (or a redone one) of the photo a drag is previewing comes after the drag's snapshot: what
@@ -1848,7 +1953,7 @@ impl Session {
 
     /// Convert verified equivalent sensor samples without discarding face results or the scan record.
     pub(crate) fn commit_lossless_conversion(&mut self, label: &str, op: Op, verified: ConversionHashes) -> Result<()> {
-        self.commit_op(label, op, true, AutoWb::Refresh, &[], Some(Arc::new(verified)))
+        self.commit_op(label, op, true, AutoWb::Refresh, &[], CommitExtras { preserve_faces: Some(Arc::new(verified)), ..Default::default() })
     }
 
     fn commit_op(
@@ -1858,8 +1963,11 @@ impl Session {
         invalidate_reads: bool,
         auto_wb: AutoWb,
         kept_wb: &[PhotoId],
-        preserve_faces: Option<Arc<ConversionHashes>>,
+        extras: CommitExtras<'_, '_>,
     ) -> Result<()> {
+        let CommitExtras { preserve_faces, held } = extras;
+        let mut not_held: Held<'_> = None;
+        let held = held.unwrap_or(&mut not_held);
         // a running Fill view sees each place field typed while it runs (cmd::geocode)
         self.place_names.note_edit(&op);
         // an edit that converts a negative differently takes its Auto white balance along, in its own undo step
@@ -1873,7 +1981,9 @@ impl Session {
             self.end_interaction()?;
         }
         let fwd = op.clone();
-        let (inv, failure) = match self.apply_through(op, Catalog::apply_new, invalidate_reads, preserve_faces.as_deref()) {
+        // (a relink can point at another picture: what was copied stays the old file's)
+        let copied = (label != cmd::missing::RELINK_LABEL).then(|| self.copied_file_moved_by(&op)).flatten();
+        let (inv, failure) = match self.apply_through_held(op, Catalog::apply_new, invalidate_reads, preserve_faces.as_deref(), held) {
             Ok(inv) => (inv, None),
             Err(EngineError::Catalog(CatalogError::PartlyApplied { cause, remaining })) => {
                 let remaining = *remaining;
@@ -1881,6 +1991,7 @@ impl Session {
             }
             Err(e) => return Err(e),
         };
+        self.follow_copied_file(copied);
         let adopted = self.displaced_masks(if failure.is_some() { &inv } else { &fwd });
         self.follow_edit_in_interaction(if failure.is_some() { &inv } else { &fwd });
         let album_selection = if failure.is_none() { self.follow_album_change(album_order, None) } else { None };
@@ -1917,6 +2028,22 @@ impl Session {
             && let Some(photo) = self.catalog.photo(interaction.photo)
         {
             interaction.rebase(photo.develop.clone(), photo.edited.clone(), from_history);
+        }
+    }
+
+    /// The photo `op` moves with the file the copied settings came from
+    /// ([`upright_transfer::UprightSource::moved_by`]). Ask before applying `op`.
+    pub(crate) fn copied_file_moved_by(&self, op: &Op) -> Option<PhotoId> {
+        self.clipboard_source.as_ref().filter(|from| from.taken_in(&self.library_identity))?.moved_by(&self.catalog, op)
+    }
+
+    /// Keep the copied settings' source at its file, once the step that moves `photo`
+    /// ([`Session::copied_file_moved_by`]) was applied, whole, in part or not at all.
+    pub(crate) fn follow_copied_file(&mut self, photo: Option<PhotoId>) {
+        if let Some(p) = photo.and_then(|id| self.catalog.photo(id))
+            && let Some(from) = self.clipboard_source.as_mut()
+        {
+            from.follow(p);
         }
     }
 
@@ -1974,10 +2101,27 @@ impl Session {
         invalidate_reads: bool,
         preserve_faces: Option<&ConversionHashes>,
     ) -> Result<Op> {
+        self.apply_through_held(op, apply, invalidate_reads, preserve_faces, &mut None)
+    }
+
+    /// [`Session::apply_through`] for a caller that already holds the lock of a running Discard Smart Previews
+    /// (`held`): the edit uses it, where it would else take the lock without waiting and be refused while a discard
+    /// holds it.
+    fn apply_through_held(
+        &mut self,
+        op: Op,
+        apply: fn(&mut Catalog, Op) -> std::result::Result<Op, CatalogError>,
+        invalidate_reads: bool,
+        preserve_faces: Option<&ConversionHashes>,
+        held: &mut Held<'_>,
+    ) -> Result<Op> {
         // Retain only the affected IDs while the catalog consumes the operation. Cloning an
         // import batch here would clone every photo, although commit already keeps the journal copy.
         let mut invalidated = Vec::new();
+        // those among them whose file may be another now: what its decodes told of it goes too
+        let mut refiled = Vec::new();
         let mut ownership = Vec::new();
+        let mut copy_handoffs = Vec::new();
         if !self.cleanup_changes.is_empty() && Arc::weak_count(&self.cleanup_identity) == 0 {
             self.cleanup_changes.clear();
         }
@@ -1985,6 +2129,14 @@ impl Session {
         // photos whose Convert Negative goes on or off (the eye, Undo, a paste)
         let mut forget_measurements = Vec::new();
         let mut reads_only = Vec::new();
+        // photos pointed at a file (also at the same one, by a new edit or an undo: it is looked at again), with the one they had
+        let mut relinked = Vec::new();
+        let relinks = |id: PhotoId, source: &lightcraft_catalog::Source| {
+            let p = self.catalog.photo(id).filter(|p| invalidate_reads || p.source != *source)?;
+            Some((id, cmd::reload::file_of(p)?))
+        };
+        // photos that get another size or content, or are pointed at a file: a queued job was made for what they had
+        let mut new_facts = Vec::new();
         // photos whose file was replaced: the faces made from the old pixels go too (issue #1524)
         let mut replaced = Vec::new();
         #[cfg(not(target_arch = "wasm32"))]
@@ -2005,8 +2157,18 @@ impl Session {
                 requeue_faces |= self.faces.in_flight.contains(id);
             }
             match op {
-                Op::SetContent { id, content_hash, .. } => {
+                Op::SetContent { id, width, height, file_size, content_hash, preview_only, .. } => {
                     invalidated.push((*id, true));
+                    // (a recheck that only notes which version looked, or words the reason for the preview anew, changes none of
+                    // them: what is known of the file stays shared with the jobs that go on, `MediaCache::forget_read`)
+                    let changes = |p: &&Arc<Photo>| {
+                        (p.width, p.height, p.file_size) != (*width, *height, *file_size)
+                            || p.content_hash != *content_hash
+                            || p.preview_only.is_some() != preview_only.is_some()
+                    };
+                    let changed = self.catalog.photo(*id).filter(changes).map(|p| p.id);
+                    refiled.extend(changed);
+                    new_facts.extend(changed);
                     // A change to file facts alone leaves the faces from the same bytes usable.
                     if self.catalog.photo(*id).is_none_or(|p| p.content_hash != *content_hash) {
                         replaced.push(*id);
@@ -2028,19 +2190,29 @@ impl Session {
                         self.track_decode_change(p, settings, &mut invalidated, &mut forget_measurements);
                     }
                 }
-                Op::Relink { id, kind, .. } => {
+                Op::Relink { id, source, kind, .. } => {
                     invalidated.push((*id, true));
+                    refiled.push(*id);
+                    new_facts.push(*id);
+                    relinked.extend(relinks(*id, source));
                     if let Some(kind) = kind
                         && self.catalog.photo(*id).is_some_and(|p| p.kind != *kind)
                     {
                         replaced.push(*id);
                     }
                 }
-                Op::SetFile { id, .. } | Op::SetEmbeddedLens { id, .. } => invalidated.push((*id, true)),
+                Op::SetFile { id, source, .. } => {
+                    invalidated.push((*id, true));
+                    refiled.push(*id);
+                    new_facts.push(*id);
+                    relinked.extend(relinks(*id, source));
+                }
+                Op::SetEmbeddedLens { id, .. } => invalidated.push((*id, true)),
                 // Removing or restoring a photo does not change its file. Pending reads re-check
                 // membership at completion, so a restored same-file copy can use the result.
                 Op::RemovePhoto { id } => invalidated.push((*id, false)),
                 Op::AddPhoto { photo } => invalidated.push((photo.id, false)),
+                Op::SetCopy { id, copy_of, .. } => copy_handoffs.extend(self.copy_sidecar_change(*id, *copy_of)),
                 // Original decodes supply their own WB. User edits and Undo still supersede pending probes.
                 Op::SetAsShotWb { id, .. } | Op::SetSourceWb { id, .. } if invalidate_reads => reads_only.push(*id),
                 Op::SetMeta { id, meta } => {
@@ -2081,16 +2253,25 @@ impl Session {
         let applied = {
             // Hold the discard lock through the catalog change and its retention updates.
             #[cfg(not(target_arch = "wasm32"))]
-            let retention = self.preview_build.as_ref().filter(|b| b.running()).and_then(|b| b.discard_retention.as_ref());
+            let mut taken;
             #[cfg(not(target_arch = "wasm32"))]
-            let discard = retention.filter(|_| !invalidated.is_empty()).map(|r| cmd::previews::DiscardRetention::for_edit(r)).transpose()?;
+            let discard = match held.as_deref_mut() {
+                Some(retention) => Some(retention),
+                None => {
+                    let retention = self.preview_build.as_ref().filter(|b| b.running()).and_then(|b| b.discard_retention.as_ref());
+                    taken = retention.filter(|_| !invalidated.is_empty()).map(|r| cmd::previews::DiscardRetention::for_edit(r)).transpose()?;
+                    taken.as_deref_mut()
+                }
+            };
+            #[cfg(target_arch = "wasm32")]
+            let _ = &held;
             let applied = apply(&mut self.catalog, op);
             // A partially applied batch changed the catalog, so refresh its retention and caches too.
             if applied.is_err() && !matches!(applied, Err(CatalogError::PartlyApplied { .. })) {
                 return applied.map_err(Into::into);
             }
             #[cfg(not(target_arch = "wasm32"))]
-            if let Some(mut retention) = discard {
+            if let Some(retention) = discard {
                 retention.refresh(&self.catalog, invalidated.iter().map(|&(id, _)| id));
             }
             applied
@@ -2103,6 +2284,7 @@ impl Session {
             self.cleanup_changes.retain(|tx| tx.send((id, path.clone())).is_ok());
         }
         drop(claim);
+        self.queue_copy_sidecar_handoffs(copy_handoffs);
 
         #[cfg(not(target_arch = "wasm32"))]
         if requeue_faces {
@@ -2117,6 +2299,8 @@ impl Session {
         for id in forget_measurements {
             self.media.forget_unmeasurable(id);
         }
+        self.reload_tickets.new_facts(new_facts);
+        cmd::reload::relinked(self, relinked);
         for id in reads_only {
             self.reload_tickets.invalidate(id);
         }
@@ -2124,8 +2308,9 @@ impl Session {
             if source_changed && invalidate_reads {
                 self.reload_tickets.invalidate(id);
             }
-            self.media.forget(id);
+            self.media.forget_pixels(id);
         }
+        refiled.into_iter().for_each(|id| self.media.forget(id));
         #[cfg(not(target_arch = "wasm32"))]
         for id in replaced {
             if preserve_faces.and_then(|verified| verified.get(&id)?.before).is_none() {
@@ -2560,6 +2745,7 @@ impl Session {
         for path in ran.left.iter().filter_map(|p| p.to_str()) {
             self.media.availability.invalidate(path);
         }
+        self.not_saved_in_result |= self.depth > 0 && ran.reported_loss;
         (Some(ran.next), ran.note)
     }
 
@@ -2777,6 +2963,14 @@ impl Session {
             leave_sidecars: e.leave_sidecars,
             masks_in_place,
         });
+        // a folder made again (redo of New Folder): its record is written before this returns, as for
+        // the command, so a stop right after leaves no folder without its row. A failure stays queued
+        // for the next save, which reports it.
+        if let Some(f) = e.folder.as_ref().filter(|f| f.on_disk && f.from.is_empty())
+            && let Err(err) = self.persist_and_flush()
+        {
+            log::warn!("library: the folder {} was made again, but its record is not on disk yet: {err}", f.to);
+        }
         Ok(noted(undo_label_text(&e.label).to_string(), note))
     }
 
@@ -2831,10 +3025,20 @@ impl Session {
         let mut unchanged = HashMap::new();
         for step in ops {
             let Op::Relink { id, source: lightcraft_catalog::Source::File { path }, .. } = step else { continue };
-            let Some(proof @ ConversionProof { raw, before, after, .. }) = verified.get(id) else { continue };
+            let Some(proof @ ConversionProof { raw, before, after, has_offset, .. }) = verified.get(id) else { continue };
             let Some(current) = self.catalog.photo(*id) else { continue };
             let lightcraft_catalog::Source::File { path: from } = &current.source else { continue };
             let undo = path == raw;
+            // (a camera profile imported again since can have given the photo the offset the conversion found unused)
+            if !undo
+                && *has_offset
+                && let Some(look) = cmd::convert::offset_look(self, current)
+            {
+                return Err(EngineError::Other(format!(
+                    "{} stays on its original: its {look} now gets an exposure offset that a DNG cannot preserve.",
+                    current.file_name
+                )));
+            }
             let (original, output) = if undo { (path, from) } else { (from, path) };
             let stamp = import::copy_path_stamp(output);
             if !undo && stamp != Some(*after) && std::fs::symlink_metadata(output).is_ok() {
@@ -2852,6 +3056,15 @@ impl Session {
     /// library follows them (a logged change outside the undo history), so none goes missing; the
     /// folder is only moved back when no file was left behind at its new path.
     fn apply_with_files(&mut self, entry: &mut UndoEntry, fs: &dyn rename::MoveFs) -> Result<Op> {
+        self.reconcile_copy_history(entry);
+        let copied = (entry.label != cmd::missing::RELINK_LABEL).then(|| self.copied_file_moved_by(&entry.op)).flatten();
+        let result = self.apply_step_with_files(entry, fs);
+        // (also after a failure: the library follows the files that could not be moved back)
+        self.follow_copied_file(copied);
+        result
+    }
+
+    fn apply_step_with_files(&mut self, entry: &mut UndoEntry, fs: &dyn rename::MoveFs) -> Result<Op> {
         let verified = self.conversion_history(entry)?;
         // The entry is detached from self.undo/self.redo: include it before any global
         // repair can retire, then retry revalidates it before moving its own packets.
@@ -2863,7 +3076,10 @@ impl Session {
         if on_disk.is_some() || !entry.retry_sidecars.is_empty() || !self.file_moves(&entry.op).is_empty() {
             self.repair_sidecars_with(fs).map_err(|e| EngineError::Other(format!("can't move the files back: {e}")))?;
         }
-        rename::retry_sidecars(fs, &mut entry.retry_sidecars).map_err(|e| EngineError::Other(format!("can't move the files back: {e}")))?;
+        let mut landed = Vec::new();
+        let retried = rename::retry_sidecars(fs, &mut entry.retry_sidecars, &mut landed);
+        self.restore_packet_reads(&landed);
+        retried.map_err(|e| EngineError::Other(format!("can't move the files back: {e}")))?;
         let op = &entry.op;
         let folder = entry.folder.as_ref();
         if let Some(f) = on_disk {
@@ -2887,6 +3103,7 @@ impl Session {
             .map(|(k, s)| (k.clone(), *s))
             .collect();
         rename::overlay_shares(&mut shares, &decided);
+        let reads = self.sidecar_reads_for_moves(fs, &moves);
         let completed = match rename::move_all_guarded(
             fs,
             &moves,
@@ -2897,11 +3114,12 @@ impl Session {
         ) {
             Ok(completed) => completed,
             Err(mut e) => {
+                self.keep_packet_reads(&reads, &mut e);
                 entry.retry_sidecars.append(&mut e.pending_sidecars);
                 if e.stuck.is_empty() {
                     undo_folder();
                 }
-                let (message, mut inverses) = self.follow_stuck(op, e, false);
+                let (message, mut inverses) = self.follow_stuck(op, e, false, reads);
                 // A later successful retry observes the corrected paths. Retain their old paths
                 // now, so the opposite history direction still restores the entire original step.
                 inverses.append(&mut entry.retry_inverse);
@@ -2909,9 +3127,22 @@ impl Session {
                 return Err(EngineError::Other(format!("can't move the files back: {message}")));
             }
         };
+        let records = self.moved_sidecar_records(reads, &rename::completed_destinations(&completed), Some(op));
+        let adjusted = (!records.is_empty()).then(|| {
+            let mut ops = match op.clone() {
+                Op::Batch { ops } => ops,
+                op => vec![op],
+            };
+            ops.extend(records);
+            Op::Batch { ops }
+        });
+        let op = adjusted.as_ref().unwrap_or(op);
         match self.apply_through(op.clone(), Catalog::apply, true, verified.as_ref()) {
             Ok(mut inv) => {
                 self.remember_committed_develop(op, true);
+                if let Some(adjusted) = adjusted {
+                    entry.op = adjusted;
+                }
                 if !completed.is_empty() {
                     rename::repair_inverse_names(&mut inv);
                 }
@@ -2935,9 +3166,10 @@ impl Session {
                 if let EngineError::Catalog(CatalogError::PartlyApplied { remaining, .. }) = &e {
                     // the step changed the catalog in part: the journal has to say so
                     self.remember_committed_develop(remaining, true);
-                    self.pending_log.push(entry.op.clone());
+                    self.pending_log.push(op.clone());
                 }
-                let (moved_back, mut corrections) = self.move_back_after_rejection(fs, completed, rename::file_sources(op), false);
+                let (moved_back, mut corrections) =
+                    self.move_back_after_rejection(fs, completed, rename::file_sources(op), &rename::sidecar_records(op), false);
                 // (what is left of a rollback that failed part-way must follow the files as far as they went back,
                 // not move them again)
                 let e = match e {
@@ -3295,33 +3527,40 @@ impl Session {
     }
 
     /// "Constrain Crop" keeps the stored crop inside the warped photo, as Lightroom does (issue
-    /// #1927): turning it on, or an edit that changes the warp (Geometry, Upright, lens corrections,
-    /// their sections' eyes) while it is on, shrinks the crop about its centre until no blank corner
-    /// is left, so the Crop tool shows what the render keeps. An edit of the crop itself is left as
-    /// drawn (the render still constrains it).
-    fn fit_constrained_crop(&self, id: PhotoId, mut d: DevelopSettings) -> DevelopSettings {
+    /// #1927): turning it on, or an edit that changes where the warp puts the photo's pixels (Geometry, Upright, lens
+    /// corrections that move them, their sections' eyes) while it is on, shrinks the crop about its centre until no
+    /// blank corner is left, so the Crop tool shows what the render keeps. Where no such shrink does (the warp takes the
+    /// crop's centre off the photo), the crop moves to a part of itself that is on it, and stays as asked where none is
+    /// found ([`lightcraft_pipeline::geometry::Frame::stored_crop`]). An edit of the crop itself is left as drawn (the
+    /// render still constrains it).
+    pub(crate) fn fit_constrained_crop(&self, id: PhotoId, d: DevelopSettings) -> DevelopSettings {
+        self.fit_carried_crop(id, d, &Value::Null)
+    }
+
+    /// [`Session::fit_constrained_crop`] for settings `partial` brought from another photo: a crop among them is an
+    /// edit of the crop, also where it is the one the photo has.
+    pub(crate) fn fit_carried_crop(&self, id: PhotoId, mut d: DevelopSettings, partial: &Value) -> DevelopSettings {
         if !d.geometry.constrain_crop {
             return d;
         }
         let Some(photo) = self.catalog.photo(id) else { return d };
         let before = &photo.develop;
         let turned_on = !before.geometry.constrain_crop;
-        let warp_changed = before.geometry != d.geometry
-            || before.optics != d.optics
-            || before.orientation != d.orientation
-            || ["geometry", "optics"].iter().any(|s| before.section_enabled(s) != d.section_enabled(s));
-        let crop_edited = before.crop.geometry != d.crop.geometry;
-        if !(turned_on || (warp_changed && !crop_edited)) {
+        let crop_edited = before.crop.geometry != d.crop.geometry || partial.pointer("/crop/geometry").is_some();
+        if crop_edited && !turned_on {
             return d;
         }
-        let frame = lightcraft_pipeline::geometry::Frame::with_lens(
-            photo.width.max(1) as usize,
-            photo.height.max(1) as usize,
-            &d,
-            true,
-            photo.embedded_lens.as_deref(),
-        );
-        d.crop.geometry.rect = frame.crop.rect;
+        let (w, h) = (photo.width.max(1) as usize, photo.height.max(1) as usize);
+        // uncropped frames: comparing where they put the pixels needs no crop fit, and most edits need none either
+        let frame_of = |s: &DevelopSettings| lightcraft_pipeline::geometry::Frame::with_lens(w, h, s, false, photo.embedded_lens.as_deref());
+        let frame = frame_of(&d);
+        if !turned_on && frame.same_mapping(&frame_of(before)) {
+            return d;
+        }
+        // where no part of the crop is found to show only the photo, it stays as asked (the render constrains it)
+        if let Some(rect) = frame.stored_crop(&d.crop.geometry) {
+            d.crop.geometry.rect = rect;
+        }
         d
     }
 
@@ -3458,7 +3697,7 @@ impl Session {
                 if wb_changed {
                     sync_same::synced_wb(&ainfo, &old, new, &self.source_info(x), &d, own_auto.get(&x).copied(), &mut synced);
                 }
-                let synced = self.fit_constrained_crop(x, synced);
+                let synced = self.fit_carried_crop(x, synced, &delta);
                 // (the delta's masks are the active photo's before they turned with it: here too, the ones the photo
                 // already has turn, unless the edit supplied them all and none turned)
                 let named = Supplied::of_partial(&delta);
@@ -3578,74 +3817,8 @@ impl Session {
             Some(i) if i.photo == id => Some(i.original.clone()),
             _ => self.develop_of(id),
         };
-        let turn = before.as_ref().and_then(|b| orientation_change(b.orientation, settings.orientation));
-        if settings.masks.iter().any(|m| !m.on_photo) || turn.is_some() {
-            let kept_frame = before.as_ref().and_then(|b| self.mask_frame(id, b));
-            let new_frame = Some(mask_frame_of(target, &settings));
-            for m in &mut settings.masks {
-                let kept = !supplied.masks && before.as_ref().is_some_and(|b| b.masks.contains(m));
-                if let Some(f) = if kept { kept_frame.as_ref() } else { new_frame.as_ref() } {
-                    lightcraft_pipeline::mask_space::attach(m, f);
-                }
-                if let (true, Some(t)) = (kept, turn) {
-                    lightcraft_pipeline::mask_space::turn(m, t);
-                }
-            }
-        }
-        // Spots, red eyes and the Lens Blur area and strokes turn from the photo's current
-        // settings, not `before`: an open interaction's original is stale once an edit is
-        // committed mid-drag (Rotate Right then Left would then be Normal to Normal), and
-        // `rotate()` reads `develop_of` too.
-        if let Some(now) = self.develop_of(id)
-            && let Some(t) = orientation_change(now.orientation, settings.orientation)
-        {
-            let kept_spot = |s: &lightcraft_develop::Spot| !supplied.spots && now.spots.contains(s);
-            let kept_eye = |e: &lightcraft_develop::RedEye| !supplied.red_eye && now.red_eye.contains(e);
-            // a kept Wide or Tall shape that was never moved has no area to swap: its preset oval
-            // turns with the photo by becoming the other one
-            if !supplied.shape
-                && settings.lens_blur.shape == now.lens_blur.shape
-                && settings.lens_blur.area.is_none()
-                && now.lens_blur.area.is_none()
-                && !t.to_parts().1.is_multiple_of(2)
-            {
-                settings.lens_blur.shape = match settings.lens_blur.shape {
-                    lightcraft_develop::FocusShape::Wide => lightcraft_develop::FocusShape::Tall,
-                    lightcraft_develop::FocusShape::Tall => lightcraft_develop::FocusShape::Wide,
-                    other => other,
-                };
-            }
-            let turn_area = !supplied.area && settings.lens_blur.area == now.lens_blur.area && settings.lens_blur.area.is_some();
-            let turn_focus = !supplied.focus_strokes && settings.lens_blur.focus_strokes.iter().any(|s| now.lens_blur.focus_strokes.contains(s));
-            let turn_blur = !supplied.blur_strokes && settings.lens_blur.blur_strokes.iter().any(|s| now.lens_blur.blur_strokes.contains(s));
-            if (turn_area || turn_focus || turn_blur || settings.spots.iter().any(kept_spot) || settings.red_eye.iter().any(kept_eye))
-                && let (Some(old), new) = (self.mask_frame(id, &now), mask_frame_of(target, &settings))
-            {
-                if turn_area && let Some(area) = &mut settings.lens_blur.area {
-                    lightcraft_pipeline::mask_space::turn_focus_area(area, t, &old, &new);
-                }
-                if turn_focus {
-                    for stroke in &mut settings.lens_blur.focus_strokes {
-                        if now.lens_blur.focus_strokes.contains(stroke) {
-                            lightcraft_pipeline::mask_space::turn_lens_blur_stroke(stroke, t, &old, &new);
-                        }
-                    }
-                }
-                if turn_blur {
-                    for stroke in &mut settings.lens_blur.blur_strokes {
-                        if now.lens_blur.blur_strokes.contains(stroke) {
-                            lightcraft_pipeline::mask_space::turn_lens_blur_stroke(stroke, t, &old, &new);
-                        }
-                    }
-                }
-                for spot in settings.spots.iter_mut().filter(|s| kept_spot(s)) {
-                    lightcraft_pipeline::mask_space::turn_spot(spot, t, &old, &new);
-                }
-                for eye in settings.red_eye.iter_mut().filter(|e| kept_eye(e)) {
-                    lightcraft_pipeline::mask_space::turn_red_eye(eye, t, &old, &new);
-                }
-            }
-        }
+        let now = self.develop_of(id);
+        self.turn_kept_geometry(id, target, now.as_deref(), supplied, &mut settings);
         // (only the camera rule makes a carry a no-op, and only when it kept this photo's profile in this carry: a carry of
         // the photo's own settings without it is recorded)
         if carried.is_some_and(|kept| kept || fit_kept) && self.catalog.photo(id).is_some_and(|p| *p.develop == settings) {
@@ -3663,6 +3836,84 @@ impl Session {
         }
         ops.push(Op::PushHistory { id, step });
         Some(Op::Batch { ops })
+    }
+
+    /// Attach unplaced masks onto the photo and turn kept masks, heal spots, red-eye corrections,
+    /// and Lens Blur geometry from `now` (the photo's current mask-owning settings) when an edit
+    /// changes orientation.
+    ///
+    /// Shared between committing an edit (`develop_op_with`, which keeps the interaction's
+    /// original separately for `IMPORT_STEP`) and composing preset previews (`preset_composed`),
+    /// so previews match what `preset.apply` commits (#7489).
+    pub(crate) fn turn_kept_geometry(
+        &self,
+        id: PhotoId,
+        target: &Photo,
+        now: Option<&DevelopSettings>,
+        supplied: Supplied,
+        settings: &mut DevelopSettings,
+    ) {
+        let turn = now.and_then(|b| orientation_change(b.orientation, settings.orientation));
+        if settings.masks.iter().any(|m| !m.on_photo) || turn.is_some() {
+            let kept_frame = now.and_then(|b| self.mask_frame(id, b));
+            let new_frame = Some(mask_frame_of(target, settings));
+            for m in &mut settings.masks {
+                let kept = !supplied.masks && now.is_some_and(|b| b.masks.contains(m));
+                if let Some(f) = if kept { kept_frame.as_ref() } else { new_frame.as_ref() } {
+                    lightcraft_pipeline::mask_space::attach(m, f);
+                }
+                if let (true, Some(t)) = (kept, turn) {
+                    lightcraft_pipeline::mask_space::turn(m, t);
+                }
+            }
+        }
+        if let Some(now) = now {
+            self.turn_kept_overlays(id, target, now, supplied, settings);
+        }
+    }
+
+    /// Turn kept heal spots, red-eye corrections, and Lens Blur geometry when `settings` changes
+    /// orientation relative to `now`.
+    fn turn_kept_overlays(&self, id: PhotoId, target: &Photo, now: &DevelopSettings, supplied: Supplied, settings: &mut DevelopSettings) {
+        let Some(t) = orientation_change(now.orientation, settings.orientation) else { return };
+        let kept_spot = |s: &lightcraft_develop::Spot| !supplied.spots && now.spots.contains(s);
+        let kept_eye = |e: &lightcraft_develop::RedEye| !supplied.red_eye && now.red_eye.contains(e);
+        // a kept Wide or Tall shape that was never moved has no area to swap: its preset oval
+        // turns with the photo by becoming the other one
+        if !supplied.shape
+            && settings.lens_blur.shape == now.lens_blur.shape
+            && settings.lens_blur.area.is_none()
+            && now.lens_blur.area.is_none()
+            && !t.to_parts().1.is_multiple_of(2)
+        {
+            settings.lens_blur.shape = match settings.lens_blur.shape {
+                lightcraft_develop::FocusShape::Wide => lightcraft_develop::FocusShape::Tall,
+                lightcraft_develop::FocusShape::Tall => lightcraft_develop::FocusShape::Wide,
+                other => other,
+            };
+        }
+        let turn_area = !supplied.area && settings.lens_blur.area == now.lens_blur.area && settings.lens_blur.area.is_some();
+        let turn_focus = !supplied.focus_strokes && settings.lens_blur.focus_strokes.iter().any(|s| now.lens_blur.focus_strokes.contains(s));
+        let turn_blur = !supplied.blur_strokes && settings.lens_blur.blur_strokes.iter().any(|s| now.lens_blur.blur_strokes.contains(s));
+        if (turn_area || turn_focus || turn_blur || settings.spots.iter().any(kept_spot) || settings.red_eye.iter().any(kept_eye))
+            && let (Some(old), new) = (self.mask_frame(id, now), mask_frame_of(target, settings))
+        {
+            if turn_area && let Some(area) = &mut settings.lens_blur.area {
+                lightcraft_pipeline::mask_space::turn_focus_area(area, t, &old, &new);
+            }
+            for stroke in settings.lens_blur.focus_strokes.iter_mut().filter(|s| turn_focus && now.lens_blur.focus_strokes.contains(s)) {
+                lightcraft_pipeline::mask_space::turn_lens_blur_stroke(stroke, t, &old, &new);
+            }
+            for stroke in settings.lens_blur.blur_strokes.iter_mut().filter(|s| turn_blur && now.lens_blur.blur_strokes.contains(s)) {
+                lightcraft_pipeline::mask_space::turn_lens_blur_stroke(stroke, t, &old, &new);
+            }
+            for spot in settings.spots.iter_mut().filter(|s| kept_spot(s)) {
+                lightcraft_pipeline::mask_space::turn_spot(spot, t, &old, &new);
+            }
+            for eye in settings.red_eye.iter_mut().filter(|e| kept_eye(e)) {
+                lightcraft_pipeline::mask_space::turn_red_eye(eye, t, &old, &new);
+            }
+        }
     }
 
     /// Put the old masks of `d` (on the corrected frame, `Mask::on_photo` false) on photo `id`
@@ -3728,6 +3979,14 @@ impl Session {
     /// gone) no longer holds it.
     pub fn interaction_serial(&self) -> Option<u64> {
         self.interaction.as_ref().map(|i| i.serial)
+    }
+
+    /// Settle a preview before writing to its photo. Writes to other photos leave it open.
+    fn end_interaction_on(&mut self, photo: PhotoId) -> Result<()> {
+        if self.interaction.as_ref().is_some_and(|i| i.photo == photo) {
+            self.end_interaction()?;
+        }
+        Ok(())
     }
 
     /// Commit the interaction as one undo step (no-op if nothing changed).
@@ -3875,7 +4134,13 @@ impl Session {
     /// command that numbers or orders the selection goes by, and what its preview shows.
     pub fn in_shown_order(&mut self, mut ids: Vec<PhotoId>) -> Vec<PhotoId> {
         if ids.len() > 1 {
-            let rank: std::collections::HashMap<PhotoId, usize> = self.visible().iter().enumerate().map(|(i, id)| (*id, i)).collect();
+            // (only the named photos are ranked: the Print dialog asks every frame, in a library of any size)
+            let mut rank: std::collections::HashMap<PhotoId, usize> = ids.iter().map(|id| (*id, usize::MAX)).collect();
+            for (i, id) in self.visible().iter().enumerate() {
+                if let Some(r) = rank.get_mut(id) {
+                    *r = i;
+                }
+            }
             ids.sort_by_key(|id| rank.get(id).copied().unwrap_or(usize::MAX));
         }
         ids
@@ -3925,8 +4190,9 @@ impl Session {
         let key = (self.visible_gen, revision, now.as_deref().map(clock_minute).map(str::to_owned), format!("{rules:?}"));
         if self.narrow_key.as_ref() != Some(&key) {
             lightcraft_catalog::rules::set_now(Some(now.unwrap_or_else(|| (self.clock)())));
-            self.narrowed =
-                self.visible.iter().copied().filter(|id| cat.photo(*id).is_some_and(|p| rules.matches(p, cat))).collect::<Vec<_>>().into();
+            let matches = |id: &PhotoId| cat.photo(*id).is_some_and(|p| rules.matches(p, cat));
+            self.narrowed = self.visible.iter().copied().filter(matches).collect::<Vec<_>>().into();
+            self.hidden_narrowed = self.hidden_here.iter().filter(|id| matches(id)).count();
             self.narrowed_gen = VISIBLE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.narrow_key = Some(key);
         }
@@ -4014,7 +4280,7 @@ impl Session {
             // what the view shows now is what the next edit is followed from, and what it holds until it is
             // refreshed (taken before stacks are arranged, so a photo folded into a stack is held with it)
             self.base = (!whole || holds).then(|| (view, self.catalog.revision, visible.clone()));
-            if visible.is_empty() && self.source == LibrarySource::LibraryFolder && !self.folder_holds_photos() {
+            if visible.is_empty() && self.source == LibrarySource::LibraryFolder && !self.folder_is_listed() {
                 // the shown folder lost its last photo (deleted, moved, removed): everything, not
                 // an empty grid under the name of a folder that is gone from the sidebar
                 self.source = LibrarySource::All;
@@ -4050,6 +4316,7 @@ impl Session {
                 let (cat, avail) = (&self.catalog, &self.media.availability);
                 visible.retain(|id| cmd::missing::is_missing(cat, avail, *id));
             }
+            self.leave_out_hidden(&mut visible);
             if self.source != LibrarySource::RecentlyDeleted {
                 visible = self.catalog.arrange_stacks(&visible);
             }
@@ -4102,10 +4369,12 @@ impl Session {
         f
     }
 
-    /// Whether photo `id` matches what the view asks (its source, folder, filter bar and [`Session::narrow`]),
-    /// stacks aside: a member of a collapsed stack that matches is shown once the stack opens. Nothing is changed.
+    /// Whether photo `id` matches what the view asks (its source, folder, filter bar and [`Session::narrow`]) and isn't
+    /// hidden, stacks aside: a member of a collapsed stack that matches is shown once the stack opens. Nothing is changed.
     pub fn view_matches(&self, id: PhotoId) -> bool {
-        self.filter_matches(id) && self.catalog.photo(id).is_some_and(|p| self.narrow.as_ref().is_none_or(|rules| rules.matches(p, &self.catalog)))
+        !self.is_hidden(id)
+            && self.filter_matches(id)
+            && self.catalog.photo(id).is_some_and(|p| self.narrow.as_ref().is_none_or(|rules| rules.matches(p, &self.catalog)))
     }
 
     /// [`Session::view_matches`] without the view's narrowing: the source, folder and filter bar alone. Relative
@@ -4137,6 +4406,16 @@ impl Session {
     pub fn people_in_view(&self) -> Vec<lightcraft_catalog::Person> {
         lightcraft_catalog::rules::set_now(Some((self.clock)()));
         self.catalog.people_in(&self.people_filter())
+    }
+
+    /// [`Session::people_in_view`] in the People view's order: the most photos first, or with `by_name` A to Z, ignoring
+    /// capitals; names that differ only in capitals keep a fixed order.
+    pub fn people_in_view_sorted(&self, by_name: bool) -> Vec<lightcraft_catalog::Person> {
+        let mut people = self.people_in_view();
+        if by_name {
+            people.sort_by_cached_key(|p| (p.name.to_lowercase(), p.name.clone()));
+        }
+        people
     }
 
     /// Whether the People view lists only the people of the source shown (an album, a folder, Picks…). All Photos,
@@ -4185,11 +4464,13 @@ impl Session {
         whole
     }
 
-    /// Whether the library still holds a photo imported from the folder a `LibraryFolder` source
-    /// shows.
-    fn folder_holds_photos(&self) -> bool {
-        let f = Filter { library_folder: self.library_folder.clone(), ..Default::default() };
-        self.library_folder.is_some() && !self.catalog.query(&f, &Sort::default()).is_empty()
+    /// Whether the folder a `LibraryFolder` source shows is still in the folder list: the library
+    /// holds a photo imported from it, or it was made through LightCraft (and so stays listed
+    /// empty).
+    fn folder_is_listed(&self) -> bool {
+        let Some(folder) = self.library_folder.as_deref() else { return false };
+        let f = Filter { library_folder: Some(folder.to_string()), ..Default::default() };
+        self.catalog.holds_made_folder(folder) || !self.catalog.query(&f, &Sort::default()).is_empty()
     }
 
     /// Photos in the current source (folder, album, …) before the filter bar and search narrow
@@ -4293,11 +4574,14 @@ impl Session {
     /// Find `id` in the `ids` and `generation` returned together by [`Self::visible_shared`].
     /// Engine steps remember their destination. Shift+Left/Right select through a separate
     /// command, so check the neighbours before falling back to a search of the whole view.
+    /// That the view doesn't show `id` is remembered too: a filter can hide the active photo for long.
     pub fn visible_position(&mut self, generation: u64, ids: &[PhotoId], id: PhotoId) -> Option<usize> {
-        let near = self.visible_position.and_then(|(last_gen, last_id, at)| {
-            if last_gen != generation {
-                return None;
-            }
+        let last = self.visible_position.filter(|(last_gen, ..)| *last_gen == generation);
+        if matches!(last, Some((_, last_id, None)) if last_id == id) {
+            return None;
+        }
+        let near = last.and_then(|(_, last_id, at)| {
+            let at = at?;
             if last_id == id && ids.get(at) == Some(&id) {
                 return Some(at);
             }
@@ -4309,9 +4593,9 @@ impl Session {
                 self.visible_position_scans += 1;
             }
             ids.iter().position(|&p| p == id)
-        })?;
+        });
         self.visible_position = Some((generation, id, at));
-        Some(at)
+        at
     }
 
     /// Targets of photo commands: the explicit `ids` (photo ids) or `id` (a photo id) param, else [`Self::selected`].
@@ -4328,6 +4612,15 @@ impl Session {
             None | Some(Value::Null) => Ok(self.selected()),
             Some(v) => v.as_u64().map(|id| vec![PhotoId(id)]).ok_or_else(|| invalid("id")),
         }
+    }
+
+    /// [`Self::targets`] for a command that lays the photos out one after another (a print, a contact sheet): the
+    /// selection comes in the order the grid shows it ([`Self::in_shown_order`]), not the order it was clicked in.
+    /// Photos the call names keep the order it gives them.
+    pub fn targets_in_shown_order(&mut self, p: &Value) -> Result<Vec<PhotoId>> {
+        let ids = self.targets(p)?;
+        let named = ["ids", "id"].iter().any(|k| p.get(k).is_some_and(|v| !v.is_null()));
+        Ok(if named { ids } else { self.in_shown_order(ids) })
     }
 
     /// The photos commands act on when a call names none: the selection, else the active photo.

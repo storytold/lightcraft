@@ -1,4 +1,4 @@
-//! Process V18's Colour Grading ([`lightcraft_develop::Process::V18`]), from a fitted model (`grading_stage_model`,
+//! Process V22's Colour Grading ([`lightcraft_develop::Process::V22`]), from a fitted model (`grading_stage_model`,
 //! written by `tools/lr_grading_charts.py fit`). `docs/grading-stage.md` records how it was measured and fitted. Per
 //! wheel (shadows, midtones, highlights, global):
 //! - an OkLab tint (a, b) by wheel hue and saturation: one smooth shape around the hue circle shared by the wheels,
@@ -9,7 +9,7 @@
 //!   direction), by their chroma and the angle between their hue and the tint's;
 //! - the wheel's Luminance as a lightness change by lightness.
 //!
-//! The wheels act on the same input colour and their changes add. The stage replaces the grading of V17 and earlier at the end of
+//! The wheels act on the same input colour and their changes add. The stage replaces the grading of V19 and earlier at the end of
 //! [`crate::colorops::ColorOps`], in the same place.
 
 use lightcraft_develop::{ColorGrading, DevelopSettings, Process, Wheel};
@@ -145,23 +145,30 @@ fn damping(w: usize) -> [[f32; 6]; 3] {
 }
 
 impl GradingStage {
-    /// The stage for `s`: `None` before V18 or when Colour Grading is neutral.
+    /// The stage for `s`: `None` before V22 or when Colour Grading is neutral.
     pub fn new(s: &DevelopSettings) -> Option<GradingStage> {
-        if s.process.process() < Process::V18 || s.grading.is_neutral() {
+        if s.process.process() < Process::V22 {
             return None;
         }
-        let g: &ColorGrading = &s.grading;
+        Self::for_grade(&s.grading)
+    }
+
+    /// Resolve a grade for the shared stage. Mask grading uses this model on every process.
+    pub fn for_grade(g: &ColorGrading) -> Option<Self> {
+        if g.is_neutral() {
+            return None;
+        }
         let wheels: [&Wheel; 4] = [&g.shadows, &g.midtones, &g.highlights, &g.global];
-        let (blending, balance) = (g.blending as f32, g.balance as f32);
+        let blending = if g.blending.is_finite() { g.blending.clamp(0., 100.) as f32 } else { 50. };
+        let balance = if g.balance.is_finite() { g.balance.clamp(-100., 100.) as f32 } else { 0. };
         let mut lum = [0.0f32; GRID];
         let mut out = Vec::new();
         for (w, wheel) in wheels.iter().enumerate() {
             if wheel.sat > 0.0 && wheel.sat.is_finite() && wheel.hue.is_finite() {
-                out.push(WheelStage {
-                    tint: tint(w, wheel.hue as f32, wheel.sat as f32),
-                    profile: profile(w, blending, balance),
-                    damping: damping(w),
-                });
+                let tint = tint(w, wheel.hue.rem_euclid(360.0) as f32, wheel.sat as f32);
+                if tint != [0.0; 2] {
+                    out.push(WheelStage { tint, profile: profile(w, blending, balance), damping: damping(w) });
+                }
             }
             if wheel.lum != 0.0 && wheel.lum.is_finite() {
                 let l = luminance(w, wheel.lum as f32);
@@ -216,22 +223,22 @@ mod tests {
         assert!((white - below).abs() < 0.25 * below.abs(), "no step at white: {below} then {white}");
     }
 
-    /// Default settings on process V18.
-    fn v18() -> DevelopSettings {
-        DevelopSettings { process: Process::V18.version(), ..Default::default() }
+    /// Default settings on process V22.
+    fn v22() -> DevelopSettings {
+        DevelopSettings { process: Process::V22.version(), ..Default::default() }
     }
 
-    /// The stage for V18 settings with Colour Grading set by `f`.
+    /// The stage for V22 settings with Colour Grading set by `f`.
     fn stage(f: impl Fn(&mut ColorGrading)) -> GradingStage {
-        let mut s = v18();
+        let mut s = v22();
         f(&mut s.grading);
         GradingStage::new(&s).expect("stage")
     }
 
     #[test]
-    fn only_v18_with_grading_gets_the_stage() {
-        assert!(GradingStage::new(&v18()).is_none());
-        let mut s = v18();
+    fn only_v22_with_grading_gets_the_stage() {
+        assert!(GradingStage::new(&v22()).is_none());
+        let mut s = v22();
         s.grading.shadows.hue = 200.0;
         assert!(GradingStage::new(&s).is_none(), "a hue without saturation is neutral");
         s.grading.shadows.sat = 30.0;

@@ -454,6 +454,43 @@ fn the_selector_source_key_follows_a_chosen_lens_profile() {
     assert!(s.wb_source_key(PhotoId(1)).unwrap() != before, "a chosen lens starts a new load");
 }
 
+/// A photo switched to a measured look is decoded for it, so the selector neither shows nor picks from the plain
+/// decode still in memory, at preview size or full size, and a load made before the switch is not the one it waits for.
+#[test]
+fn the_selector_reads_the_decode_a_look_needs() {
+    let id = PhotoId(1);
+    let info = |deferred| SourceInfo {
+        raw: true,
+        camera_rgb: Some(Arc::new(lightcraft_pipeline::looks::CameraRgb {
+            model: "X-T4".into(),
+            matrix: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            hue_sat: None,
+            deferred,
+            exposure: 1.0,
+        })),
+        ..Default::default()
+    };
+    let mut s = session();
+    let made = Arc::new(Rgb32f::new(8, 8));
+    let (pixels, look_info) = ((*made).clone(), info(true));
+    s.media.look_loader = Some(Arc::new(move |_, _, _| Ok((pixels.clone(), look_info.clone()))));
+    for level in [SourceLevel::Preview, SourceLevel::Full] {
+        s.media.insert_source(id, level, source::DecodedSource::new(made.clone(), Some(info(false))));
+    }
+    let before = s.wb_source_key(id).unwrap();
+    assert!(s.wb_source_cached(id).is_some(), "the plain decode serves a photo without a look");
+    let mut d = (*s.catalog.photo(id).unwrap().develop).clone();
+    d.profile.id = "look:x-t4/velvia".into();
+    s.catalog.apply(Op::SetDevelop { id, settings: Arc::new(d), label: "edit".into(), edited: None }).unwrap();
+    assert!(s.wb_source_cached(id).is_none(), "the loupe waits for the look's decode");
+    assert!(s.wb_source_key(id).unwrap() != before, "which is a new load");
+    let deferred = |info: SourceInfo| info.camera_rgb.is_some_and(|c| c.deferred);
+    let (_, picked) = s.wb_source_now(id, true).unwrap();
+    assert!(deferred(picked), "the pick reads the look's decode");
+    let (_, shown) = s.wb_source_cached(id).unwrap();
+    assert!(deferred(shown), "and so does the loupe");
+}
+
 /// A selector load without the denoised picture the photo has on record is not a source renders stand on, but the
 /// loupe still reads its pixels (it did load); another photo's or a forgotten source is not read.
 #[test]
@@ -648,6 +685,7 @@ fn a_render_that_panics_fails_instead_of_never_answering() {
         small: None,
         cache_only: None,
         tone_reference: None,
+        shapes: Default::default(),
     };
     let r = quick.run();
     assert_eq!((r.request_id, r.key), (7, 9));
@@ -752,6 +790,7 @@ fn a_camera_jpeg_decoded_across_a_cache_clear_is_not_kept() {
             small: None,
             cache_only: None,
             tone_reference: None,
+            shapes: Default::default(),
         };
         // the user discards the cache while the job is on its way
         cache.clear();
@@ -770,6 +809,7 @@ fn a_camera_jpeg_decoded_across_a_cache_clear_is_not_kept() {
             small: None,
             cache_only: None,
             tone_reference: None,
+            shapes: Default::default(),
         };
         assert!(quick.run().rendered.is_ok());
         assert!(cache.get_memory(key).is_some(), "on disk {on_disk}: kept when made after the clear");

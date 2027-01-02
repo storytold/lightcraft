@@ -16,7 +16,13 @@ other tools), and let LightCraft pick up edits made elsewhere.
 During a slider drag, automatic writes and retries for that photo wait until the preview ends.
 If you cancel or return the slider to its starting value, a rating or other edit committed during
 the drag still reaches XMP with the restored settings. Edits and retries for other photos
-continue during the drag, even when one command changes several photos.
+continue during the drag, even when one command changes several photos. Permanent deletion keeps a surviving copy's
+slider drag active, even if that copy becomes the original.
+
+With auto-write on, an ownership handoff in a virtual-copy family updates the shared XMP after the catalog change
+is on disk. LightCraft merges the new owner's settings into packets it wrote after an ownership handoff for that family
+in this session, provided the packet is still present and its contents match what LightCraft wrote.
+A metadata read for the new owner reports a pending handoff so it can be retried after saving.
 
 When switching libraries, LightCraft retries waiting writes against the previous library.
 If any still fail, it reports them and stops retrying. Reopen that library and use
@@ -36,8 +42,10 @@ What we write (standard namespaces, so other tools can read the metadata):
 | Pick / reject flag | `lc:flag` (`pick`, `reject`, `none`) |
 | Location | `Iptc4xmpCore:Location`, and `lc:location` (read only when the IPTC property is absent or blank) |
 | Film stock / film camera / film lens | `lc:filmStock` / `lc:filmCamera` / `lc:filmLens` (free text, written only when set) |
+| Values left unread | `lc:unread` (see [Saving into an existing sidecar](#saving-into-an-existing-sidecar)) |
 | Develop settings | `lc:settings` — our complete `DevelopSettings` as JSON (exact round trip, incl. masks, spots, crop and the rendering process; settings without `process` are V1, see [process-versions.md](process-versions.md)) |
 | Masks' local Curves, a second copy | `lcKeep:maskCurves` (JSON, written only when a mask has a Curve; see *Older LightCraft versions* below) |
+| Masks’ Color Mixers, a second copy | `lcKeep:maskMixers` (JSON, written for masks with mixer adjustments) |
 
 `lc:` is `http://ns.lightcraft.app/lc/1.0/`, `lcKeep:` is `http://ns.lightcraft.app/lc-keep/1.0/`.
 
@@ -115,7 +123,16 @@ version reads the sidecar again, each curve goes back to the mask with the same 
 was made for. A mask deleted in the older version stays deleted, and so does its curve. When a mask has the id but none
 of the shapes (its only gradient was moved there, or it is a new mask), it gets no curve and the import or read reports
 "Mask Curve" as not imported. A mask replaced there by one with the same id and the same shape (Sky for Sky) does get
-the curve. The older version itself still shows and exports the photo without the curves.
+the curve. The Color Mixer (catalog format 43) uses the same matching rules with `lcKeep:maskMixers`.
+A restored mixer keeps its section visibility. An older version renders the edits its catalog format supports.
+
+A mask shape a version doesn't know would be worse than a field it doesn't know: that version couldn't read any of the
+`lc:settings` around it. So `lc:settings` holds a Whole Photo mask (catalog format 46) as a radial gradient with radii
+of a million times the photo's long edge, a feather of 0.7372 (which renders like none) and not inverted. Older versions
+read it, show it as a Radial Gradient that covers the whole photo, and write it again when they save the sidecar. This
+version reads such a gradient back as Whole Photo. The feather tells it from a gradient of that size that someone made,
+which stays as it is. One resized or inverted in an older version no longer covers the photo, and stays a gradient, as
+does one given another feather there.
 
 ## Saving into an existing sidecar
 
@@ -125,9 +142,25 @@ the only copy of those edits outside that application's catalog. Saving never dr
 - LightCraft **owns** the properties in the table above: `xmp:Rating`, `xmp:Label`, `dc:title`, `dc:description`,
   `dc:rights`, `dc:creator`, `dc:subject`, `lr:hierarchicalSubject`, `Iptc4xmpCore:Location`, `Iptc4xmpCore:AltTextAccessibility`,
   `Iptc4xmpCore:ExtDescrAccessibility`, `photoshop:City`/`State`/`Country`, `xmpRights:Marked`/`UsageTerms`/
-  `WebStatement`, everything in `lc:` and `lcKeep:maskCurves`. They are replaced on every save, and removed when
+  `WebStatement`, everything in `lc:`, `lcKeep:maskCurves` and `lcKeep:maskMixers`. They are replaced on every save, and removed when
   LightCraft has no value (clearing a title in LightCraft clears it in the file). All of them are read back on import,
   so the library starts from what the sidecar said.
+- A sidecar LightCraft **never read** (a Lightroom catalog imported while the photo's drive was away, a sidecar
+  put beside a photo after its import, also when the photo's file has an XMP packet of its own, the sidecar of
+  another file the photo was relinked to, or an `IMG_1.xmp` where `IMG_1.CR3.xmp` was read) keeps the owned properties LightCraft has no value
+  for, except the rating, `lc:` and `lcKeep:maskCurves`: an empty title in the library then doesn't mean that the user cleared it. The save
+  lists them in `lc:unread` (property names separated by spaces), so later saves keep them too. A property leaves the
+  list once LightCraft has a value for it, and the list goes once the sidecar has been read; from then on, clearing
+  the field clears it in the file (issue #6544). `lc:settings` in the file is no proof of a read, as another library can
+  have written it: the library records which of a photo's two sidecars it read, also when it read both, and which one it
+  saved, so that one put beside the photo later counts as unread. This also applies after Read Metadata from File
+  or a folder read takes LightCraft's own settings from inside a raw or DNG. Catalog format 45 stores this record.
+  Only a photo without a record (it was added by an earlier version and not saved since while it had one sidecar, or the
+  library saved both of its sidecars) still takes it for one, until the photo is relinked to a file in another folder or with another name.
+  After Find Missing Photos, Locate Folder or Synchronize Folder pointed the photo at another path that has the sidecars it
+  had read or saved beside it, those count as read or saved only while what they hold is unchanged since the search and the library
+  stays open. A rename, move, or repair carries that check to the packet's new name, even if the photo's other sidecar
+  was read or saved after the search.
 - The **capture time** (`exif:DateTimeOriginal`, `photoshop:DateCreated`) and **GPS** (`exif:GPSLatitude`,
   `exif:GPSLongitude`) are replaced only when LightCraft has a value; otherwise the file's stay.
 - **Everything else is kept byte for byte**: other namespaces (`crs:`, `xmpMM:`, the rest of `lr:`, unknown
@@ -545,13 +578,29 @@ with a blend mode other than Normal or with a mask are reported, not applied. Bi
 
 ## Profiles: 3D LUTs (`.cube`)
 
-`profile.import {paths}` (File ▸ Import Profiles & Presets…, drag & drop) reads `.cube` 3D LUTs — single files, folders
-or `.zip` bundles — as creative profiles: they appear in the profile browser under their folder's (or zip's) name and
-take the Amount slider (0–200 %) like the built-in looks. The LUT is applied to the finished, display-encoded colour
-(trilinear; `DOMAIN_MIN` / `DOMAIN_MAX` honoured; 1D LUTs are not supported); photos with a LUT profile render on the
-CPU. A library on disk keeps a copy of each file in its `Profiles/` folder.
+`profile.import {paths}` (File ▸ Import Profiles & Presets…, drag & drop) reads `.cube` 3D LUTs — single files,
+folders or `.zip` bundles — as creative profiles: they appear in the profile browser under their folder's (or zip's)
+name and take the Amount slider (0–200 %) like the built-in looks. The LUT is applied to the finished, display-encoded
+colour (trilinear; `DOMAIN_MIN` / `DOMAIN_MAX` honoured; 1D LUTs are not supported). A `.cube` file doesn't say which
+colour space it is for, so every one is read as sRGB: for another output space, or a display with a colour profile, it
+is resampled as a colour table is (below), and the photo keeps its look. The resampling grid has 64 cells across 0–1,
+so a LUT is looked up in sRGB for each pixel instead when the grid can't hold it: a point of the LUT inside 0–1 falls
+between the grid's (33, 17 and 65 points over 0–1 fit; 32 points, or a `DOMAIN_MIN` / `DOMAIN_MAX` bound off the grid,
+don't), its cells are narrower than the grid's, a value lies outside 0–1, or a value changes more than four times as
+fast as its input. So is any LUT at an Amount above 100 % or below a millionth. A colour outside sRGB gets what its sRGB
+render does, plus the part outside as far as the LUT keeps that colour. A library on disk keeps a copy of each file in
+its `Profiles/` folder.
 
 ## Profiles written as XMP (`PresetType="Look"`)
+
+Try [Balanced Color](examples/balanced-color.xmp) to see how a profile works without a colour table.
+Save the XMP file, choose **File → Import Profiles & Presets…**, then open the profile browser in **Edit**
+and select **Creative → Balanced Color**. Try a photo with bright colours and deep shadows.
+
+At **Amount 100%**, the profile lowers Saturation by 10 and Highlights by 8, raises Vibrance by 8 and
+Shadows by 6, and adds 4 to Contrast. It leaves white balance and your slider positions alone. Set Amount
+to 50% to halve the adjustments or 200% to double them, up to each slider's limits. At 0% you get the
+same rendering as **Color** with your edits intact. To return to a different previous profile, select it again.
 
 A third-party creative profile is an XMP file with `crs:PresetType="Look"`. Both `profile.import` and `preset.import`
 (single files, folders and `.zip` packs, which mix presets and profiles) make it an imported profile, never a preset:
@@ -718,8 +767,14 @@ again, and a save keeps the reference.
 ## Profiles: camera profiles (`.dcp`)
 
 The same command (and File ▸ Import Profiles & Presets…, drag & drop) reads DNG Camera Profiles — the user's own `.dcp`
-files, e.g. made with a colour-checker tool — as camera profiles (`dcp:<camera>-<file>` ids, group *Camera Profiles*,
-listed by `profiles.camera`). Read per DNG specification chapter 6 (`crates/raw/src/dcp.rs`): `ProfileName`,
+files, e.g. made with a colour-checker tool — as camera profiles (`dcp:<camera>-<file>` ids, listed by `profiles.camera`).
+The nearest non-generic folder in the import names the group. Generic folders such as `CameraProfiles` and `CameraRaw`
+are skipped. Single files start in *Camera Profiles*, which is also the fallback for profiles with only generic folders.
+For grouping, a folder path ending in `.` or `..` uses the name of the folder it resolves to. Folder scans skip the
+open library's managed data folders, including its `Profiles/` copies. When `profile.import` encounters identical
+camera profiles in one batch, it reports one row per profile ID with the final group. The row has `existing: true`
+when the profile was already imported before the batch.
+Read per DNG specification chapter 6 (`crates/raw/src/dcp.rs`): `ProfileName`,
 `UniqueCameraModel`, `CalibrationIlluminant1/2`, `ColorMatrix1/2`, `ForwardMatrix1/2`, `ProfileHueSatMap*`,
 `ProfileLookTable*`, `ProfileToneCurve` and `BaselineExposureOffset`. Choosing one (`develop.profile {id}`) replaces a raw
 file's colour model when it is decoded — the file's own white balance, analog balance and baseline exposure stay, and a
@@ -729,3 +784,6 @@ photo's source is decoded again when its profile changes; rendered (non-raw) pho
 web build's render worker keep the file's own colour. A library on disk keeps a copy of each file in `Profiles/`;
 `profile.deleteCamera` (or `profile.deleteImported`) removes one. No profile ships with LightCraft, and the repository
 holds none: tests build theirs in memory (`lightcraft_raw::dcp::write_dcp`).
+
+On Unix, a backslash in a folder name is preserved in the camera profile group. An imported LUT can join a named
+camera profile group through **Move to Group** in the profile browser.

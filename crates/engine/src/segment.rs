@@ -226,6 +226,9 @@ pub struct Segmenter {
     download: download::Downloader,
     #[cfg(feature = "sam")]
     results: (std::sync::mpsc::Sender<worker::Outcome>, std::sync::mpsc::Receiver<worker::Outcome>),
+    /// Finished mask requests for a photo whose develop preview has yet to end.
+    #[cfg(feature = "sam")]
+    deferred: Vec<(u64, worker::Outcome)>,
 }
 
 // (derivable only without the `sam` feature: the results channel has no Default)
@@ -256,6 +259,8 @@ impl Default for Segmenter {
             download: download::Downloader::default(),
             #[cfg(feature = "sam")]
             results: std::sync::mpsc::channel(),
+            #[cfg(feature = "sam")]
+            deferred: Vec::new(),
         }
     }
 }
@@ -317,10 +322,14 @@ impl Segmenter {
         false
     }
 
-    /// Whether requests are queued or running (loading, analyzing the photo, a click…).
+    /// Whether requests are queued or running, or selection results are waiting to be applied.
     pub fn busy(&self) -> bool {
         #[cfg(feature = "sam")]
-        return self.worker.pending() > 0 || self.paste.is_some() || !self.paste_queue.is_empty();
+        return self.worker.pending() > 0
+            || !self.pending.is_empty()
+            || self.paste.is_some()
+            || !self.paste_queue.is_empty()
+            || self.deferred.iter().any(|(_, outcome)| matches!(outcome.tag, Tag::Clicks { .. } | Tag::NewPrompt { .. } | Tag::Subject { .. }));
         #[cfg(not(feature = "sam"))]
         false
     }
@@ -355,10 +364,10 @@ impl Segmenter {
         serde_json::Value::Null
     }
 
-    /// Whether a zoomed-in detail pass is queued or running.
+    /// Whether a zoomed-in detail pass is queued, running, or waiting to be applied.
     pub fn detail_busy(&self) -> bool {
         #[cfg(feature = "sam")]
-        return self.worker.detail() > 0;
+        return self.worker.detail() > 0 || self.deferred.iter().any(|(_, outcome)| matches!(outcome.tag, Tag::Detail { .. }));
         #[cfg(not(feature = "sam"))]
         false
     }
@@ -807,8 +816,11 @@ impl Session {
     /// Describe selection): the photo around the selection is rendered at a higher resolution
     /// and segmented again. In background mode [`Session::segment_poll`] applies the result;
     /// otherwise it is applied before this returns. `Ok(false)` when there is nothing to
-    /// refine (no selection yet, or it is most of the photo) or a pass is running already.
+    /// refine, a pass is pending, or new Object clicks still need to be applied to this component.
     pub fn segment_detail(&mut self, id: PhotoId, mask: u32, comp: usize) -> Result<bool, String> {
+        if self.segmenter.pending_clicks_at(id, mask, comp).is_some() {
+            return Ok(false);
+        }
         self.segmenter.model_dir()?;
         let d = self.develop_of(id).ok_or("no such photo")?;
         let shape = d.masks.iter().find(|m| m.id == mask).and_then(|m| m.components.get(comp)).map(|c| c.shape.clone()).ok_or("no such mask")?;
@@ -942,14 +954,28 @@ impl Session {
         {
             // (before draining: a worker that is idle now has sent everything)
             let idle = self.segmenter.worker.pending() == 0;
-            let done: Vec<worker::Outcome> = self.segmenter.results.1.try_iter().collect();
-            for o in done {
-                self.apply_outcome(o, &mut polled);
+            let generation = self.library_generation();
+            let mut done = std::mem::take(&mut self.segmenter.deferred);
+            done.extend(self.segmenter.results.1.try_iter().map(|outcome| (generation, outcome)));
+            for (library, outcome) in done {
+                if library != generation || outcome.superseded {
+                    continue;
+                }
+                let photo = match &outcome.tag {
+                    Tag::Clicks { photo, .. } | Tag::NewPrompt { photo, .. } | Tag::Subject { photo, .. } | Tag::Detail { photo, .. } => Some(*photo),
+                    Tag::Wait | Tag::Prepare => None,
+                };
+                if self.interaction.as_ref().is_some_and(|interaction| Some(interaction.photo) == photo) {
+                    // Apply against the settings after release or Escape, with the regular stale-request checks.
+                    self.segmenter.deferred.push((library, outcome));
+                } else {
+                    self.apply_outcome(outcome, &mut polled);
+                }
             }
             // clicks whose request was lost (the worker restarted) aren't pending forever (but not
             // clicks a result just queued, the fallback of a Subject: the worker is busy again)
             // (a paste waiting on its own reply is not one of these clicks' replies)
-            if idle && self.segmenter.worker.pending() == 0 {
+            if idle && self.segmenter.worker.pending() == 0 && self.segmenter.deferred.is_empty() {
                 self.segmenter.pending.clear();
             }
             self.poll_mask_paste(&mut polled);
@@ -1191,11 +1217,20 @@ mod tests {
         s.apply_outcome(worker::Outcome { tag: tag(None, "add", false), result: Ok(None), superseded: false, notice: None }, &mut polled);
         assert!(s.develop_of(photo).unwrap().masks.is_empty());
         assert!(polled.messages.iter().any(|m| m.contains("Nothing matching")));
-        s.apply_outcome(
-            worker::Outcome { tag: tag(None, "add", false), result: Ok(Some(seg.clone())), superseded: false, notice: None },
-            &mut polled,
-        );
+        s.begin_interaction("Exposure").unwrap();
+        s.segmenter
+            .results
+            .0
+            .send(worker::Outcome { tag: tag(None, "add", false), result: Ok(Some(seg.clone())), superseded: false, notice: None })
+            .unwrap();
+        assert!(!s.segment_poll().changed);
+        assert!(s.develop_of(photo).unwrap().masks.is_empty());
+        assert!(s.segmenter.busy(), "Describe is still waiting to apply its selection");
+        assert!(!s.segmenter.detail_busy());
+        s.cancel_interaction().unwrap();
+        let mut polled = s.segment_poll();
         assert!(polled.changed);
+        assert!(!s.segmenter.busy());
         let d = s.develop_of(photo).unwrap();
         assert_eq!(d.masks[0].name, "Sky");
         assert!(matches!(&d.masks[0].components[0].shape, MaskShape::Prompt { text, seg: Some(stored), .. } if text == "sky" && stored == &seg));
@@ -1335,6 +1370,96 @@ mod tests {
         s.execute("develop.reset", &serde_json::json!({})).unwrap();
         assert!(s.develop_of(id).unwrap().masks.is_empty(), "the reset removed the mask");
         assert!(s.segmenter.subjects.is_empty(), "its request is forgotten");
+    }
+
+    #[cfg(feature = "sam")]
+    #[test]
+    fn subject_and_detail_results_survive_releasing_or_cancelling_a_mask_mixer_preview() {
+        use lightcraft_develop::{Mask, MaskComponent, MaskOp, Mixer};
+        use serde_json::json;
+
+        fn a_deferred_object_click_keeps_detail_refinement_waiting_for_the_new_selection() {
+            let mut s = Session::with_demo();
+            let photo = s.active().unwrap();
+            let first = Point::new(0.5, 0.5);
+            let old_seg = seg_box(20, 5, 5, 15, 15);
+            s.execute("mask.add", &json!({"kind": "object", "points": [[first.x, first.y]], "seg": old_seg})).unwrap();
+            let mask = s.active_mask.unwrap();
+            let hint = vec![first, Point::new(0.6, 0.6)];
+            let new_seg = seg_box(20, 5, 5, 18, 18);
+            s.begin_interaction("Exposure").unwrap();
+            s.segmenter.pending.push(PendingClicks { photo, mask, comp: 0, hint: hint.clone(), exclude: vec![], sent_as: 0 });
+            let tag = Tag::Clicks { photo, mask, comp: 0, hint: hint.clone(), exclude: vec![] };
+            s.segmenter.results.0.send(worker::Outcome { tag, result: Ok(Some(new_seg.clone())), superseded: false, notice: None }).unwrap();
+
+            let polled = s.segment_poll();
+            assert!(!polled.changed && polled.refine.is_none());
+            assert_eq!(s.segmenter.worker.pending(), 0);
+            assert!(s.segmenter.busy(), "the app's refinement timer must still wait even after the worker finished");
+            assert!(!s.segment_detail(photo, mask, 0).unwrap());
+            assert_eq!(s.execute("mask.refineDetail", &json!({"id": mask, "component": 0})).unwrap()["started"], false);
+            let before = s.develop_of(photo).unwrap();
+            assert!(matches!(&before.masks[0].components[0].shape, MaskShape::Object { seg: Some(seg), .. } if seg == &old_seg));
+
+            s.end_interaction().unwrap();
+            let applied = s.segment_poll();
+            assert!(applied.changed);
+            assert_eq!(applied.refine, Some(mask));
+            assert!(!s.segmenter.busy());
+            let after = s.develop_of(photo).unwrap();
+            assert!(matches!(&after.masks[0].components[0].shape, MaskShape::Object { hint: applied, seg: Some(seg), .. }
+                if applied == &hint && seg == &new_seg));
+        }
+
+        for commit in [true, false] {
+            let mut s = Session::with_demo();
+            let photo = s.active().unwrap();
+            let point = Point::new(0.5, 0.5);
+            let selection = seg_box(20, 5, 5, 15, 15);
+            let object = |hint, seg| MaskShape::Object { hint, exclude: vec![], seg, detail: vec![], edge: 0.0 };
+            let detail_shape = object(vec![point], Some(selection.clone()));
+            let component = |shape| MaskComponent { name: None, op: MaskOp::Add, invert: false, shape };
+            let mut settings = (*s.develop_of(photo).unwrap()).clone();
+            settings.masks.push(Mask {
+                id: 1,
+                components: vec![component(object(vec![], None)), component(detail_shape.clone())],
+                ..Default::default()
+            });
+            s.set_develop(photo, settings, "Add mask").unwrap();
+            s.segmenter.subjects.insert((photo, 1, 0), SubjectFill { request: 1, invert: Some(false), at: None });
+            let patch = seg_box(20, 6, 6, 14, 14);
+            let undo = s.undo.len();
+            s.begin_interaction("Color Mixer").unwrap();
+            let mut mixer = Mixer::default();
+            mixer.orange.sat = 40.0;
+            s.execute("mask.setColorSection", &json!({"id": 1, "section": "mixer", "value": mixer, "interaction": s.interaction_serial()})).unwrap();
+
+            for (tag, seg, selection_pending) in [
+                (Tag::Detail { photo, mask: 1, comp: 1, shape: detail_shape }, patch.clone(), false),
+                (Tag::Subject { photo, mask: 1, comp: 0, point, request: 1 }, selection.clone(), true),
+            ] {
+                s.segmenter.results.0.send(worker::Outcome { tag, result: Ok(Some(seg)), superseded: false, notice: None }).unwrap();
+                assert!(!s.segment_poll().changed);
+                assert_eq!(s.segmenter.busy(), selection_pending);
+            }
+            assert!(s.segmenter.detail_busy(), "a completed detail pass is still waiting to be applied");
+            assert_eq!(s.undo.len(), undo);
+            assert_eq!(s.develop_of(photo).unwrap().masks[0].mixer, mixer);
+
+            if commit {
+                s.end_interaction().unwrap();
+            } else {
+                s.cancel_interaction().unwrap();
+            }
+            assert_eq!(s.undo.len(), undo + usize::from(commit));
+            assert!(s.segment_poll().changed);
+            assert!(!s.segmenter.busy() && !s.segmenter.detail_busy());
+            let d = s.develop_of(photo).unwrap();
+            assert!(matches!(&d.masks[0].components[0].shape, MaskShape::Prompt { seg: Some(seg), .. } if seg == &selection));
+            assert!(matches!(&d.masks[0].components[1].shape, MaskShape::Object { detail, .. } if detail == &[patch]));
+            assert_eq!(d.masks[0].mixer, if commit { mixer } else { Mixer::default() });
+        }
+        a_deferred_object_click_keeps_detail_refinement_waiting_for_the_new_selection();
     }
 
     /// A Subject result for a request that isn't the component's latest (its mask undone and a new

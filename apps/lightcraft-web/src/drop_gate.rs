@@ -65,7 +65,7 @@ mod tests {
         }
     }
 
-    type Asked = std::sync::Arc<std::sync::Mutex<Vec<std::sync::mpsc::Sender<Vec<String>>>>>;
+    type Asked = std::sync::Arc<std::sync::Mutex<Vec<std::sync::mpsc::Sender<lightcraft_ui_egui::pick::Answer>>>>;
 
     fn app_with_library(tag: &str) -> Result<(Scratch, LightcraftApp), String> {
         let dir = std::env::temp_dir().join(format!("lc-web-drop-gate-{tag}-{}", std::process::id()));
