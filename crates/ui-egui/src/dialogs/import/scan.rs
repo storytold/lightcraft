@@ -13,6 +13,9 @@ pub struct ScanTask {
     pub move_files: bool,
     /// Open the review with this album chosen (an album's context menu ▸ Import…).
     pub album: Option<u64>,
+    /// Files on the camera that were not fetched because they are not a supported photo type: the review counts them
+    /// with what the scan left out.
+    unsupported: usize,
     /// Browsing a folder (Local): the photos are read in place instead of opening the review.
     pub(super) browse: bool,
     /// What is being scanned (the review's source).
@@ -192,19 +195,22 @@ pub fn open(app: &mut LightcraftApp, paths: Vec<String>) -> Result<Value, String
     #[cfg(target_arch = "wasm32")]
     job();
     let guard = scan_guard(app, &progress, false);
-    app.scan = Some(ScanTask { progress, rx, copy: false, move_files: false, album: None, browse: false, sources, guard, resolved: None });
+    app.scan =
+        Some(ScanTask { progress, rx, copy: false, move_files: false, album: None, unsupported: 0, browse: false, sources, guard, resolved: None });
     Ok(json!({"scanning": true}))
 }
 
 /// Review a camera's staged photos (`camera_import`): scanned like any files, then the review opens
-/// with Copy and Move checked (and `album` chosen), its source shown as the staging folder `source`.
-pub fn open_staged(app: &mut LightcraftApp, files: Vec<String>, source: String, album: Option<u64>) -> Result<Value, String> {
+/// with Copy and Move checked (and `album` chosen), its source shown as the staging folder `source`. `unsupported`: how
+/// many files stayed on the camera because they are not a supported photo type.
+pub fn open_staged(app: &mut LightcraftApp, files: Vec<String>, source: String, album: Option<u64>, unsupported: usize) -> Result<Value, String> {
     let r = open(app, files)?;
     if let Some(t) = &mut app.scan {
         t.copy = true;
         t.move_files = true;
         t.sources = vec![source];
         t.album = album;
+        t.unsupported = unsupported;
     }
     Ok(r)
 }
@@ -319,6 +325,7 @@ pub fn browse(app: &mut LightcraftApp, path: &str, subfolders: Option<bool>) -> 
         copy: false,
         move_files: false,
         album: None,
+        unsupported: 0,
         browse: true,
         sources: Vec::new(),
         guard,
@@ -442,7 +449,7 @@ pub fn poll_scan(app: &mut LightcraftApp, ctx: &egui::Context) {
     d.scan_limited = out.truncated;
     d.unreadable = out.unreadable;
     d.inaccessible = out.inaccessible;
-    d.unsupported = out.unsupported;
+    d.unsupported = out.unsupported.saturating_add(task.unsupported);
     if d.candidates.is_empty() {
         let text = match super::scan_note(&d) {
             Some(note) => format!("{} · {note}", crate::i18n::tr("No photos found")),
@@ -513,7 +520,18 @@ pub(crate) fn scan_by_hand(app: &mut LightcraftApp, browse: bool) -> std::sync::
     let progress = std::sync::Arc::new(ScanProgress::default());
     let (tx, rx) = std::sync::mpsc::channel::<ScanEnd>();
     let guard = scan_guard(app, &progress, false);
-    app.scan = Some(ScanTask { progress, rx, copy: false, move_files: false, album: None, browse, sources: Vec::new(), guard, resolved: None });
+    app.scan = Some(ScanTask {
+        progress,
+        rx,
+        copy: false,
+        move_files: false,
+        album: None,
+        unsupported: 0,
+        browse,
+        sources: Vec::new(),
+        guard,
+        resolved: None,
+    });
     tx
 }
 

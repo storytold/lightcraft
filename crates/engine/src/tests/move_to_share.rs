@@ -267,6 +267,21 @@ fn a_link_is_not_copied_as_its_target() {
     assert!(!dir.0.join("share/photo.xmp").exists());
 }
 
+/// Dates a day apart, because a disk may store them only to the second or two.
+#[test]
+fn the_copy_across_volumes_keeps_the_date_of_the_file() {
+    use crate::rename::MoveFs;
+    let dir = Scratch::new("copy-date");
+    let (from, to) = (dir.0.join("local/scan.jpg"), dir.0.join("share/scan.jpg"));
+    std::fs::write(&from, b"no capture time").unwrap();
+    let day = std::time::Duration::from_secs(86_400);
+    let old = std::time::SystemTime::now() - day * 365;
+    std::fs::File::options().write(true).open(&from).unwrap().set_modified(old).unwrap();
+    crate::rename::RealFs.copy_no_replace(&from, &to).unwrap();
+    let date = std::fs::metadata(&to).unwrap().modified().unwrap();
+    assert!(date > old - day && date < old + day, "{date:?} instead of {old:?}");
+}
+
 #[test]
 fn the_copy_across_volumes_is_whole_or_absent_and_never_replaces() {
     use crate::rename::MoveFs;
