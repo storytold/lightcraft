@@ -1926,7 +1926,13 @@ fn new_smart_album_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, 
     if dialog_field(ui, "field:smartAlbumName", name, "Name") {
         *confirm = true;
     }
-    let rules = app.session.view_rules();
+    let rules = match app.session.view_rules() {
+        Ok(rules) => rules,
+        Err(why) => {
+            ui.label(egui::RichText::new(why.to_string()).color(t.text_label));
+            return;
+        }
+    };
     // counted on a worker, for these rules and (for "in the last…" rules) this minute; not for every change the
     // library makes meanwhile
     let now = (app.session.clock)();

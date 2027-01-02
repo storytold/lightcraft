@@ -229,6 +229,32 @@ fn search_tokens(text: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+/// One search text that finds what every one of `searches` finds: their tokens, each once. A phrase that lacks its closing
+/// quote gets it, or it would take in the tokens after it. Another token with an unclosed quote (`5"`) has no closed form
+/// and goes last; `None` when two different ones would have to.
+pub fn join_searches(searches: &[String]) -> Option<String> {
+    let (mut tokens, mut unclosed) = (Vec::new(), None::<String>);
+    for token in searches.iter().flat_map(|text| search_tokens(text)) {
+        let mut token = token.to_owned();
+        if token.matches('"').count() % 2 == 1 {
+            let value = if token.starts_with('"') { &token } else { token.split_once(':').map_or("", |(_, value)| value) };
+            if !value.starts_with('"') || value.matches('"').count() > 1 {
+                if unclosed.as_ref().is_some_and(|other| *other != token) {
+                    return None;
+                }
+                unclosed = Some(token);
+                continue;
+            }
+            token.push('"');
+        }
+        if !tokens.contains(&token) {
+            tokens.push(token);
+        }
+    }
+    tokens.extend(unclosed);
+    Some(tokens.join(" "))
+}
+
 /// Whether a search text has a film token (`film:`, `filmstock:`, `filmcamera:` or `filmlens:`), which this build reads as a
 /// film constraint. A quoted phrase is literal text, as in [`token_matches`].
 pub(crate) fn has_film_token(text: &str) -> bool {

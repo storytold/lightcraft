@@ -361,6 +361,106 @@ fn saving_a_filtered_missing_metadata_album_view_keeps_both_conditions() {
     }
 }
 
+/// A smart album's own search and keyword narrow its view together with the filter bar's, so an album saved from
+/// that view asks for both, and saving the same view again changes nothing.
+#[test]
+fn saving_a_searched_smart_album_view_keeps_the_albums_own_search() {
+    use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+    for (rules, bar) in [
+        (json!({"text": "beach"}), json!({"text": "sunset"})),
+        // (an unclosed quote runs to the end of the text)
+        (json!({"text": "\"on the beach"}), json!({"text": "sunset"})),
+        (json!({"text": "\"on the beach"}), json!({"text": "\"at sunset"})),
+        (json!({"keyword": "Places|North Sea"}), json!({"keyword": "Evening"})),
+        (json!({"text": "beach", "keyword": "Places|North Sea"}), json!({"text": "sunset", "keyword": "Evening"})),
+    ] {
+        let mut s = Session::new();
+        let (beach, sunset) = (("on the beach", "Places|North Sea"), ("at sunset", "Evening"));
+        for (id, of) in [(1, vec![beach]), (2, vec![sunset]), (3, vec![beach, sunset])] {
+            let mut photo = Photo::new(PhotoId(id), Source::Demo { scene: 0 }, "one.jpg", "JPEG", 64, 64, "2026-01-01T00:00:00");
+            photo.meta.caption = of.iter().map(|o| o.0).collect::<Vec<_>>().join(" ");
+            photo.meta.keywords = of.iter().map(|o| o.1.to_owned()).collect();
+            s.commit("Add", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        }
+        let album = s.execute("album.createSmart", &json!({"name": "Beach", "rules": rules})).unwrap()["id"].clone();
+        s.execute("library.source", &json!({"kind": "album", "id": album})).unwrap();
+        s.execute("library.filter", &bar).unwrap();
+        assert_eq!(s.visible_cloned(), [PhotoId(3)], "{rules}: the view has the one photo that matches both");
+        let saved = s.view_rules().unwrap();
+        assert_eq!(s.catalog.query(&saved, &Default::default()), [PhotoId(3)], "{rules}: and so does the album saved from it");
+        s.execute("album.setRules", &json!({"id": album, "fromView": true})).unwrap();
+        assert_eq!(s.view_rules().unwrap(), saved, "{rules}");
+    }
+}
+
+/// Two searches that each have an unclosed quote have no common form, so neither command saves only one of them.
+#[test]
+fn saving_a_view_with_two_unclosed_quotes_is_refused() {
+    let mut s = Session::new();
+    let album = s.execute("album.createSmart", &json!({"name": "Prints", "rules": {"text": "24\""}})).unwrap()["id"].clone();
+    s.execute("library.source", &json!({"kind": "album", "id": album})).unwrap();
+    s.execute("library.filter", &json!({"text": "70\""})).unwrap();
+    let before = s.catalog.albums().count();
+    for (command, params) in [("album.createSmart", json!({"name": "Both"})), ("album.setRules", json!({"id": album, "fromView": true}))] {
+        let why = s.execute(command, &params).unwrap_err().to_string();
+        assert!(why.contains("24\"") && why.contains("70\""), "{command}: {why}");
+    }
+    assert_eq!(s.catalog.albums().count(), before);
+    s.execute("library.filter", &json!({"text": ""})).unwrap();
+    assert_eq!(s.view_rules().unwrap().text, "24\"", "the album keeps its own search");
+}
+
+/// The view tests the album's keyword by its path alone: the saved album takes in neither a photo that only has it as a
+/// synonym or as a lower level of another path, nor loses it over a quote in the name.
+#[test]
+fn saving_a_view_keeps_the_albums_keyword_as_a_path() {
+    use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+    for own in ["Beach", "24\" Prints", " Beach "] {
+        let mut s = Session::new();
+        let (below, level) = (format!("{own}|Dunes"), format!("Trips|{own}"));
+        for (id, keyword) in [(1, own), (2, below.as_str()), (3, "Shore"), (4, level.as_str()), (5, "Other")] {
+            let mut photo = Photo::new(PhotoId(id), Source::Demo { scene: 0 }, "one.jpg", "JPEG", 64, 64, "2026-01-01T00:00:00");
+            photo.meta.keywords = vec!["Evening".into(), keyword.into()];
+            s.commit("Add", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        }
+        s.execute("keyword.edit", &json!({"keyword": "Shore", "synonyms": [own]})).unwrap();
+        let album = s.execute("album.createSmart", &json!({"name": "Own", "rules": {"keyword": own}})).unwrap()["id"].clone();
+        s.execute("library.source", &json!({"kind": "album", "id": album})).unwrap();
+        s.execute("library.filter", &json!({"keyword": "Evening"})).unwrap();
+        let shown = s.visible_cloned();
+        assert_eq!(shown.len(), 2, "{own}: the keyword and the one below it");
+        let saved = s.view_rules().unwrap();
+        assert_eq!(s.catalog.query(&saved, &Default::default()), shown, "{own}");
+        assert!(saved.rule_set.as_ref().unwrap().check_for(&s.catalog, None).is_empty(), "{own}: a rule the editor accepts");
+    }
+}
+
+#[test]
+fn saving_a_view_again_keeps_the_albums_rules_beside_the_bars() {
+    use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+    let caption = |word: &str| json!({"rules": [{"field": "caption", "op": "contains", "value": word}]});
+    for own in [json!({"keyword": "Beach"}), json!({"keyword": "Beach", "ruleSet": caption("calm")})] {
+        let mut s = Session::new();
+        for (id, keyword, text) in [(1, "Beach", "calm sunset"), (2, "Beach", "sunset"), (3, "Beach", "calm"), (4, "Other", "calm sunset")] {
+            let mut photo = Photo::new(PhotoId(id), Source::Demo { scene: 0 }, "one.jpg", "JPEG", 64, 64, "2026-01-01T00:00:00");
+            photo.meta.keywords = vec!["Evening".into(), keyword.into()];
+            photo.meta.caption = text.into();
+            s.commit("Add", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        }
+        let album = s.execute("album.createSmart", &json!({"name": "Own", "rules": own})).unwrap()["id"].clone();
+        s.execute("library.source", &json!({"kind": "album", "id": album})).unwrap();
+        s.execute("library.filter", &json!({"keyword": "Evening", "ruleSet": caption("sunset")})).unwrap();
+        let shown = s.visible_cloned();
+        assert!(!shown.is_empty() && !shown.contains(&PhotoId(3)) && !shown.contains(&PhotoId(4)), "{own}");
+        s.execute("album.setRules", &json!({"id": album, "fromView": true})).unwrap();
+        let first = s.view_rules().unwrap();
+        assert_eq!(s.catalog.query(&first, &Default::default()), shown, "{own}");
+        s.execute("album.setRules", &json!({"id": album, "fromView": true})).unwrap();
+        assert_eq!(s.view_rules().unwrap(), first, "{own}: nothing changes the second time");
+        assert_eq!(s.visible_cloned(), shown, "{own}");
+    }
+}
+
 #[test]
 fn catalog_query_upgrades_old_album_rules_before_testing_missing_metadata() {
     let mut s = Session::with_demo();
@@ -380,7 +480,7 @@ fn smart_album_from_smart_album_view_keeps_its_rules() {
     let id = s.execute("album.createSmart", &json!({"name": "Picks", "rules": {"flag": "pick"}})).unwrap()["id"].as_u64().unwrap();
     s.execute("library.source", &json!({"kind": "album", "id": id})).unwrap();
     s.execute("library.filter", &json!({"rating": 3})).unwrap();
-    let r = s.view_rules();
+    let r = s.view_rules().unwrap();
     assert_eq!((r.flag, r.rating, r.album), (Some(Flag::Pick), 3, None));
     assert_eq!(s.source, LibrarySource::Album(lightcraft_catalog::AlbumId(id)));
 }
@@ -396,7 +496,7 @@ fn smart_album_view_keeps_the_filter_bar_over_a_stale_rule() {
     s.execute("album.delete", &json!({"id": gone})).unwrap();
     s.execute("library.source", &json!({"kind": "album", "id": id})).unwrap();
     s.execute("library.filter", &json!({"rating": 3})).unwrap();
-    let r = s.view_rules();
+    let r = s.view_rules().unwrap();
     assert_eq!(r.rating, 3, "the filter bar's rating survives");
     assert!(r.rule_set.is_some(), "and so do the album's own rules");
 }

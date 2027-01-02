@@ -1357,7 +1357,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 let rules = match p.get("rules") {
                     Some(r) => merge_rules(&lightcraft_catalog::Filter::default(), r, "album.createSmart", &s.catalog, None)?,
-                    None => view_rules(s),
+                    None => view_rules(s, "album.createSmart")?,
                 };
                 s.prepare_filter_save(&rules)?;
                 let parent = p.get("parent").and_then(Value::as_u64).map(AlbumId);
@@ -1409,7 +1409,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let rules = if bool_or(p, "fromView", false) {
                     // the view is saved as it is, but never as a loop (showing A, which tests this
                     // album, and saving that view here would make it test itself)
-                    let view = view_rules(s);
+                    let view = view_rules(s, "album.setRules")?;
                     let loops: Vec<String> = view
                         .rule_set
                         .as_ref()
