@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Export to HEIC
+- Export has a **HEIC** format, in the builds that open HEIC: 8- or 10-bit, in any of the export color spaces, with the
+  photo's metadata and a small thumbnail for file browsers. **Limit file size** works for it as for JPEG (issue #1723).
+- HEIC stores color at half resolution (4:2:0) and has no transparency here: transparent areas are white. The
+  **Resolution (ppi)** value is not written into HEIC files. HDR photos are written as SDR.
+
 ### Sort people by name
 - The People view's header has a **Sort** menu: the Named People cards **Most photos first**, as before, or **By name**,
   A to Z (#2496). The choice is kept. `people.sort` changes it through the control channel, and the new `faces.people` lists pages of cards in either order from the command line and MCP.
