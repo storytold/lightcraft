@@ -73,6 +73,10 @@
   LightCraft developed the whole photo first and then threw the result away, so adding a few missing photos to an
   export took as long as making all of it (issue #7724).
 
+### The import's example shows the name a raw gets with Copy as DNG
+- With **Copy as DNG** ticked, the Example and Backup lines of the import review showed the raw's own name, such as
+  `DSC_0001.NEF`. They now show `DSC_0001.dng`, the file the import writes (issue #7783).
+
 ### Your own fonts in the browser version
 - A site that hosts LightCraft can add fonts for album names, keywords and other interface text, for example Vazirmatn
   for Persian, without rebuilding it: put them in the fonts folder next to the page and list them in
