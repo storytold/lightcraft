@@ -256,8 +256,11 @@ fn film_base(img: &Img, win: Window) -> Option<[f32; 3]> {
             } else if neutral && v < 0.5 * light && !checked_lone {
                 // A dimmer lone strip cannot explain a picture too bright for this one.
                 checked_lone = true;
-                let stray = light >= 1.0 || side == best.2 || warmth(rgb) > MASKED * warmth(best.1);
-                if picture_below(img, win, side, v, stray) {
+                // On opposite sides two neutral bands are ambiguous. Only extend the
+                // search beyond the rim for a plausible clear base (at most one unit
+                // of log density below the light), a colour mask or light on this side.
+                let stray = v >= best.0 / std::f32::consts::E || side == best.2 || warmth(rgb) > MASKED * warmth(best.1);
+                if picture_below(img, win, side, v, stray.then_some(best.0)) {
                     return Some(rgb);
                 }
             }
@@ -269,11 +272,27 @@ fn film_base(img: &Img, win: Window) -> Option<[f32; 3]> {
 /// Skip the rebate up to its picture-side edge, even when it is wider than the
 /// band search. A shadow can be nearly clear. A substantial patch brighter than
 /// the proposed base (beyond the band tolerance) means the band can be sky.
-fn picture_below(img: &Img, win: Window, side: usize, base: f32, stray: bool) -> bool {
+fn picture_below(img: &Img, win: Window, side: usize, base: f32, light: Option<f32>) -> bool {
     let depth = win.depth(side);
     let rim = depth * 12 / 100;
+    // Follow bare light inward only from the far edge. Bright patches inside
+    // the picture still count against the proposed base.
+    let far = light.map_or(0, |level| {
+        let lines = win.lines(side, 0.12);
+        // As in the band search, leave out the outermost line. Turning the
+        // scan blends it with the holder.
+        (0..depth)
+            .rev()
+            .skip(1)
+            .take_while(|&t| {
+                let lit =
+                    lines.clone().filter_map(|i| img.luma.get(win.at(side, i, t, img.w))).filter(|&&l| (l - level).abs() <= 0.08 * level).count();
+                lit as f32 >= BARE * lines.len() as f32
+            })
+            .count()
+    });
     let (mut total, mut brighter) = (0usize, 0usize);
-    for t in 0..depth - rim {
+    for t in 1..depth - rim.max(far + 1) {
         let (mut n, mut clear, mut bright) = (0usize, 0usize, 0usize);
         for i in win.lines(side, 0.12) {
             if let Some(&l) = img.luma.get(win.at(side, i, t, img.w))
@@ -288,9 +307,8 @@ fn picture_below(img: &Img, win: Window, side: usize, base: f32, stray: bool) ->
             continue;
         }
         if total == 0 && clear as f32 >= BARE * n as f32 {
-            // An uninterrupted band reaching into the picture can itself be sky. Trust
-            // it only with clipping, a strip beside the light, or a colour mask.
-            if !stray && t >= rim {
+            // An uninterrupted band reaching into the picture can itself be sky.
+            if light.is_none() && t >= rim {
                 return false;
             }
             continue;
@@ -1504,18 +1522,24 @@ mod tests {
         let mono: Vec<_> = scan.iter().map(|p| [p[1]; 3]).collect();
         assert_finds(&mono, frame);
         // Even a darker foreground does not turn the whole band of sky into a rebate.
-        let dense = render(|_, u, v| {
-            if inside(frame, u, v) && v >= 0.2 {
-                [picture(u, v)[1] * 0.35; 3]
-            } else if inside(frame, u, v) {
-                [BASE[1] * 0.35; 3]
-            } else if inside(WINDOW, u, v) {
-                [BASE[1]; 3]
-            } else {
-                [0.002; 3]
-            }
-        });
-        assert_finds(&dense, frame);
+        for bottom in [0.85, 0.75] {
+            let frame = [0.08, 0.05, 0.92, bottom];
+            let dense = render(|_, u, v| {
+                if inside(frame, u, v) && v >= 0.2 {
+                    [picture(u, v)[1] * 0.35; 3]
+                } else if inside(frame, u, v) {
+                    [BASE[1] * 0.35; 3]
+                } else if inside(WINDOW, u, v) {
+                    [BASE[1]; 3]
+                } else {
+                    [0.002; 3]
+                }
+            });
+            assert_finds(&dense, frame);
+            // The sample scale does not say whether the brightest band is bare light.
+            let scaled: Vec<_> = dense.iter().map(|p| p.map(|v| v * 3.0)).collect();
+            assert_finds(&scaled, frame);
+        }
     }
 
     /// The rebate shows along one side only, the picture flat and dense along the other three.
@@ -1536,13 +1560,13 @@ mod tests {
 
     #[test]
     fn bare_light_opposite_a_single_strip_of_black_and_white_film() {
-        let check = |bottom, image: fn(f32, f32) -> f32| {
-            let frame = [0.08, 0.15, 0.92, bottom];
+        let check = |top, bottom, light, image: fn(f32, f32) -> f32| {
+            let frame = [0.08, top, 0.92, bottom];
             let scan = render(|_, u, v| {
                 if !inside(WINDOW, u, v) {
                     [0.002; 3]
                 } else if v < frame[1] {
-                    [1.0; 3]
+                    [light; 3]
                 } else if inside(frame, u, v) {
                     [image(u, v); 3]
                 } else {
@@ -1552,13 +1576,16 @@ mod tests {
             assert_finds(&scan, frame);
         };
         let textured = |u, v| picture(u, v)[1] * 0.4 / BASE[1];
-        check(0.85, textured);
-        // The strip can extend past the rim searched for flat bands.
-        check(0.78, textured);
+        check(0.15, 0.85, 1.0, textured);
+        // Either strip can extend past the rim searched for flat bands.
+        check(0.15, 0.78, 1.0, textured);
+        check(0.15, 0.78, 0.9, textured);
+        check(0.25, 0.85, 1.0, textured);
+        check(0.25, 0.78, 0.9, textured);
         // A flat picture reaches both sides. The brighter strip is still the film base.
-        check(0.85, |_, _| 0.3);
+        check(0.15, 0.85, 1.0, |_, _| 0.3);
         // A deep shadow is nearly clear on the negative.
-        check(0.85, |u, v| if inside([0.30, 0.45, 0.70, 0.60], u, v) { 0.37 } else { picture(u, v)[1] * 0.4 / BASE[1] });
+        check(0.15, 0.85, 1.0, |u, v| if inside([0.30, 0.45, 0.70, 0.60], u, v) { 0.37 } else { picture(u, v)[1] * 0.4 / BASE[1] });
     }
 
     #[test]
