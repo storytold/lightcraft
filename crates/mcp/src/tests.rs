@@ -585,6 +585,10 @@ fn command_tool_schemas_list_documented_keys() {
         assert!(export["properties"][k].is_object(), "app.export lists `{k}`: {export}");
     }
     assert_eq!(export["properties"]["photosAlbum"]["type"], "string");
+    let preset = schema("cmd_preset_create");
+    assert!(preset["properties"]["fields"].is_object(), "preset.create lists selected Light fields: {preset}");
+    assert!(preset["properties"]["groups"].is_object());
+    assert_eq!(preset["additionalProperties"], true);
 }
 
 /// A running app with one command, `test.lazyDoc` (named for this test only, so no other test has

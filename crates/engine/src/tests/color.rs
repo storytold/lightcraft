@@ -883,3 +883,63 @@ fn point_color_preserves_out_of_srgb_curve_output() {
     assert!((p.lum - l as f64).abs() < 1e-4);
     assert!((p.hue - h.to_degrees() as f64).abs() < 0.01);
 }
+
+#[test]
+fn preset_create_fields_only_applies_the_selected_light_controls() {
+    let mut s = demo();
+    let id = s.active().unwrap();
+    let before = s.presets.len();
+    for fields in [json!([]), json!(["wb.temp"]), json!(["light.noSuchField"]), json!([1]), json!("light.shadows")] {
+        assert!(s.execute("preset.create", &json!({"name":"Invalid", "fields":fields})).is_err());
+    }
+    assert!(s.execute("preset.create", &json!({"name":"Both", "groups":["light"], "fields":["light.shadows"]})).is_err());
+    assert_eq!(s.presets.len(), before);
+    s.execute("develop.merge", &json!({"settings":{"light":{"exposure":1.0,"shadows":25.0}}})).unwrap();
+    let preset = s.execute("preset.create", &json!({"name":"Shadows only","fields":["light.shadows"]})).unwrap();
+    s.execute("develop.merge", &json!({"settings":{"light":{"exposure":-0.5,"shadows":0.0}}})).unwrap();
+    s.execute("preset.apply", &json!({"id":preset["id"]})).unwrap();
+    let applied = s.develop_of(id).unwrap();
+    assert_eq!(applied.light.shadows, 25.0);
+    assert_eq!(applied.light.exposure, -0.5);
+}
+
+#[test]
+fn preset_update_keeps_selected_light_fields_on_another_photo() {
+    let mut s = demo();
+    let source = s.active().unwrap();
+    let target = s.visible().iter().copied().find(|id| *id != source).unwrap();
+    s.execute("develop.merge", &json!({"settings":{"light":{"exposure":1.0,"shadows":25.0}}})).unwrap();
+    let preset = s.execute("preset.create", &json!({"name":"Shadows only","fields":["light.shadows"]})).unwrap();
+    s.execute("develop.merge", &json!({"settings":{"light":{"exposure":2.0,"shadows":-30.0}}})).unwrap();
+    s.execute("preset.update", &json!({"id":preset["id"]})).unwrap();
+    s.execute("library.select", &json!({"ids":[target.0]})).unwrap();
+    s.execute("develop.merge", &json!({"settings":{"light":{"exposure":-0.5,"shadows":0.0,"blacks":15.0}}})).unwrap();
+    let before = active_dev(&s).light;
+    s.execute("preset.apply", &json!({"id":preset["id"]})).unwrap();
+    let after = active_dev(&s).light;
+    assert_eq!(after.shadows, -30.0);
+    assert_eq!(after.exposure, before.exposure);
+    assert_eq!(after.blacks, before.blacks);
+
+    // Explicit group selection still intentionally replaces the whole Light group.
+    s.execute("library.select", &json!({"ids":[source.0]})).unwrap();
+    s.execute("preset.update", &json!({"id":preset["id"],"groups":["light"]})).unwrap();
+    s.execute("library.select", &json!({"ids":[target.0]})).unwrap();
+    s.execute("preset.apply", &json!({"id":preset["id"]})).unwrap();
+    assert_eq!(active_dev(&s).light.exposure, 2.0);
+}
+
+#[test]
+fn preset_create_null_options_are_absent() {
+    let mut s = demo();
+    let create = |s: &mut Session, params: serde_json::Value| {
+        let id = s.execute("preset.create", &params).unwrap()["id"].clone();
+        s.presets.iter().find(|p| id.as_str() == Some(p.id.as_str())).unwrap().settings.clone()
+    };
+    let default = create(&mut s, json!({"name":"Default"}));
+    assert_eq!(create(&mut s, json!({"name":"Nulls","fields":null,"groups":null})), default);
+    let groups = create(&mut s, json!({"name":"Light group","groups":["light"]}));
+    assert_eq!(create(&mut s, json!({"name":"Null fields","fields":null,"groups":["light"]})), groups);
+    let fields = create(&mut s, json!({"name":"Shadows","fields":["light.shadows"]}));
+    assert_eq!(create(&mut s, json!({"name":"Null groups","fields":["light.shadows"],"groups":null})), fields);
+}

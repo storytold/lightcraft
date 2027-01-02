@@ -2106,23 +2106,43 @@ pub fn specs() -> Vec<CommandSpec> {
                 ok()
             }
         ),
-        cmd!("preset.create", "Create Preset", ["Photo"], None, "{name, group?, groups?: [settingsGroup]}", has_active, |s, p| {
-            let c = "preset.create";
-            let id = active(s, c)?;
-            let name = str_param(p, "name").ok_or_else(|| bad(c, "missing name"))?;
-            let group = str_param(p, "group").unwrap_or("User Presets");
-            let groups = groups_param(p, c)?.unwrap_or_else(SettingsGroup::default_copy);
-            let d = s.develop_of(id).unwrap_or_default();
-            // the list's length repeats once a preset is deleted, so the id is checked against the presets there
-            // (#4903): two presets with one id act as one, and the second is lost when the library is opened again
-            let base = format!("user.{}.{}", s.presets.len(), name.to_lowercase().replace(' ', "-"));
-            let pid = crate::presets::free_id(&base, |id| s.presets.iter().any(|q| q.id == id));
-            let mut preset = Preset::from_settings(&pid, name, group, &d, &groups);
-            // an Upright correction is this photo's own analysis: a preset keeps the mode
-            preset.settings = crate::upright_transfer::without_correction(preset.settings);
-            s.presets.push(preset);
-            Ok(json!({"id": pid}))
-        }),
+        cmd!(
+            "preset.create",
+            "Create Preset",
+            ["Photo"],
+            None,
+            "{name, group?, groups?: [settingsGroup], fields?: [numeric light.* path, ...]} — choose either groups or fields",
+            has_active,
+            |s, p| {
+                let c = "preset.create";
+                let id = active(s, c)?;
+                let name = str_param(p, "name").ok_or_else(|| bad(c, "missing name"))?;
+                let group = str_param(p, "group").unwrap_or("User Presets");
+                let groups = groups_param(p, c)?.unwrap_or_else(SettingsGroup::default_copy);
+                let d = s.develop_of(id).unwrap_or_default();
+                // the list's length repeats once a preset is deleted, so the id is checked against the presets there
+                // (#4903): two presets with one id act as one, and the second is lost when the library is opened again
+                let base = format!("user.{}.{}", s.presets.len(), name.to_lowercase().replace(' ', "-"));
+                let pid = crate::presets::free_id(&base, |id| s.presets.iter().any(|q| q.id == id));
+                let mut preset = if let Some(fields) = p.get("fields").filter(|v| !v.is_null()) {
+                    if p.get("groups").is_some_and(|v| !v.is_null()) {
+                        return Err(bad(c, "choose fields or groups, not both"));
+                    }
+                    let fields = fields
+                        .as_array()
+                        .and_then(|a| a.iter().map(Value::as_str).collect::<Option<Vec<_>>>())
+                        .ok_or_else(|| bad(c, "fields must be an array of paths"))?;
+                    Preset::from_light_fields(&pid, name, group, &d, &fields)
+                        .ok_or_else(|| bad(c, "fields must name one or more numeric light.* settings"))?
+                } else {
+                    Preset::from_settings(&pid, name, group, &d, &groups)
+                };
+                // an Upright correction is this photo's own analysis: a preset keeps the mode
+                preset.settings = crate::upright_transfer::without_correction(preset.settings);
+                s.presets.push(preset);
+                Ok(json!({"id": pid}))
+            }
+        ),
         cmd!(
             "preset.saveRecipe",
             "Save Import Recipe as Preset",
@@ -2196,7 +2216,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Update Preset with Current Settings",
             [],
             None,
-            "{id, groups?: [settingsGroup] (default: the groups the preset already sets)} — from the active photo; a Convert Negative group the photo has nothing to state (conversion off, no measurement) keeps the preset's own values",
+            "{id, groups?: [settingsGroup] (default: the groups and Light fields the preset already sets)} — from the active photo; a Convert Negative group the photo has nothing to state (conversion off, no measurement) keeps the preset's own values",
             has_active,
             |s, p| {
                 let c = "preset.update";
@@ -2234,6 +2254,12 @@ pub fn specs() -> Vec<CommandSpec> {
                             n.retain(|k, _| if is_measurement(k) { measurement } else { conversion });
                         }
                         keep_own_negative(&mut current, &pr.settings, conversion, measurement);
+                        // Preserve the individual Light fields named by a partial preset.
+                        if let (Some(had), Some(light)) =
+                            (pr.settings.get("light").and_then(Value::as_object), current.get_mut("light").and_then(Value::as_object_mut))
+                        {
+                            light.retain(|key, _| had.contains_key(key));
+                        }
                         Value::Object(keys.into_iter().filter_map(|k| current.get(&k).cloned().map(|v| (k, v))).collect())
                     }
                 });
