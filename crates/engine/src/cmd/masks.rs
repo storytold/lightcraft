@@ -120,7 +120,7 @@ fn sam_available(s: &Session) -> bool {
 /// people / animals at the camera's focus point or the likeliest subject, else the object there).
 /// Background is the same selection inverted, so its edge is the subject's. The selection is
 /// stored with the mask, so renders and exports never need the model.
-fn add_sam_subject(s: &mut Session, kind: &str, p: &Value, into: Option<(u32, MaskOp)>, c: &str) -> Result<Value> {
+fn add_sam_subject(s: &mut Session, kind: &str, p: &Value, into: Option<(u32, MaskOp)>, apply_effect: bool, c: &str) -> Result<Value> {
     let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
     let (point, from) = super::develop::subject_point(s, id, c)?;
     // (`invert` is a component's: mask.add ignores it for every kind, as it does without SAM 3)
@@ -138,7 +138,9 @@ fn add_sam_subject(s: &mut Session, kind: &str, p: &Value, into: Option<(u32, Ma
             let next = s.develop_of(id).map(|d| d.next_mask_id()).unwrap_or(1);
             let name = str_param(p, "name").map_or_else(|| format!("Mask {next}"), str::to_string);
             let mut mask = Mask { id: next, name, components: vec![waiting], ..Default::default() };
-            super::mask_effects::apply_remembered_effect(s, kind, &mut mask);
+            if apply_effect {
+                super::mask_effects::apply_remembered_effect(s, kind, &mut mask);
+            }
             let out = masks_edit(s, c, "Add Mask", |masks, active| {
                 masks.push(mask);
                 *active = Some(next);
@@ -412,6 +414,44 @@ fn set_color_section(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
+/// Create a new mask (`mask.add`); `apply_effect` applies the tool's remembered effect.
+pub(super) fn add_mask(s: &mut Session, p: &Value, apply_effect: bool) -> Result<Value> {
+    let kind = str_param(p, "kind").unwrap_or("radial").to_string();
+    if is_subject(&kind) && sam_available(s) {
+        return add_sam_subject(s, &kind, p, None, apply_effect, "mask.add");
+    }
+    let mut shape = new_shape(s, &kind, p, "mask.add")?;
+    let legacy = legacy_key(&shape);
+    let later = resolve_ai(s, &mut shape, "mask.add")?;
+    let name = str_param(p, "name").map(str::to_string);
+    if let Later::Text(text) = &later {
+        let id = s.active().ok_or_else(|| bad("mask.add", "no active photo"))?;
+        segment(s, |s| s.segment_text_later(id, None, "add", name, text, false))?;
+        return Ok(json!({"pending": true}));
+    }
+    let next = s.active().and_then(|id| s.develop_of(id)).map(|d| d.next_mask_id()).unwrap_or(1);
+    // the effect last applied to a mask of this kind
+    let tool = match &shape {
+        MaskShape::Prompt { text, .. } if text == "sky" => "sky",
+        _ => &kind,
+    };
+    let mut mask = Mask {
+        id: next,
+        name: name.unwrap_or_else(|| format!("Mask {next}")),
+        components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }],
+        ..Default::default()
+    };
+    if apply_effect {
+        super::mask_effects::apply_remembered_effect(s, tool, &mut mask);
+    }
+    let out = masks_edit(s, "mask.add", "Add Mask", |masks, active| {
+        masks.push(mask);
+        *active = Some(next);
+        Ok(())
+    })?;
+    queue_later(s, later, next, 0, out).map(|out| with_legacy(out, legacy))
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
@@ -421,40 +461,7 @@ pub fn specs() -> Vec<CommandSpec> {
             None,
             "{kind: brush|linear|radial|sky|subject|background|luminanceRange|colorRange|object|prompt|wholePhoto, ...shape params (start/end, center/rx/ry/angle/feather, lo/hi…; object: points/exclude [[x,y],…]; prompt: text; sky/object/prompt: seg? a stored segmentation, no model needed), name?, interaction?: number} — sky uses SAM 3 when installed or configured remotely, otherwise legacy sky detection and the result has legacySky: true; subject / background (the same selection, inverted) find the photo's subject with SAM 3 as lensBlur.findSubject does (→ {pending, subject: camera|photo}), otherwise the legacy estimate and legacySubject: true; object/prompt need the model; in the app a text selection returns {pending} and the mask appears when found. → {activeMask, appliedMasks: [id], maxMasks}, as every mask edit that replies with activeMask: a photo's renders apply the adjustments of only its first maxMasks visible masks with components (fewer the larger the photo); appliedMasks lists those, also one whose selection is not made yet; while maxMasks is null (the photo's size is unknown) it lists every visible mask with components and says nothing about the limit; the limit is the export's, so the preview of a built-in demo photo, drawn afresh at its size, can apply a mask that is not listed",
             has_active,
-            |s, p| {
-                let kind = str_param(p, "kind").unwrap_or("radial").to_string();
-                if is_subject(&kind) && sam_available(s) {
-                    return add_sam_subject(s, &kind, p, None, "mask.add");
-                }
-                let mut shape = new_shape(s, &kind, p, "mask.add")?;
-                let legacy = legacy_key(&shape);
-                let later = resolve_ai(s, &mut shape, "mask.add")?;
-                let name = str_param(p, "name").map(str::to_string);
-                if let Later::Text(text) = &later {
-                    let id = s.active().ok_or_else(|| bad("mask.add", "no active photo"))?;
-                    segment(s, |s| s.segment_text_later(id, None, "add", name, text, false))?;
-                    return Ok(json!({"pending": true}));
-                }
-                let next = s.active().and_then(|id| s.develop_of(id)).map(|d| d.next_mask_id()).unwrap_or(1);
-                // the effect last applied to a mask of this kind
-                let tool = match &shape {
-                    MaskShape::Prompt { text, .. } if text == "sky" => "sky",
-                    _ => &kind,
-                };
-                let mut mask = Mask {
-                    id: next,
-                    name: name.unwrap_or_else(|| format!("Mask {next}")),
-                    components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }],
-                    ..Default::default()
-                };
-                super::mask_effects::apply_remembered_effect(s, tool, &mut mask);
-                let out = masks_edit(s, "mask.add", "Add Mask", |masks, active| {
-                    masks.push(mask);
-                    *active = Some(next);
-                    Ok(())
-                })?;
-                queue_later(s, later, next, 0, out).map(|out| with_legacy(out, legacy))
-            }
+            |s, p| add_mask(s, p, true)
         ),
         cmd!(
             "mask.addComponent",
@@ -474,7 +481,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     return Err(bad("mask.addComponent", format!("no mask {mid}")));
                 }
                 if is_subject(&kind) && sam_available(s) {
-                    return add_sam_subject(s, &kind, p, Some((mid, op)), "mask.addComponent");
+                    return add_sam_subject(s, &kind, p, Some((mid, op)), false, "mask.addComponent");
                 }
                 let mut shape = new_shape(s, &kind, p, "mask.addComponent")?;
                 let legacy = legacy_key(&shape);
