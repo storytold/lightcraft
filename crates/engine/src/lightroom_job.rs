@@ -582,7 +582,9 @@ impl LightroomJob {
                 missing_sources.insert(k);
             } else if (self.placeholder)(Path::new(&p.path)) {
                 cloud_only += 1;
-            } else {
+            } else if !lightroom_catalog::is_catalog_video(p) {
+                // Catalog videos are references. The image probe reads the entire
+                // file before rejecting it, even though its catalog entry is added.
                 paths.push(p.path.clone());
             }
         }
