@@ -373,3 +373,41 @@ fn find_missing_on_other_drives_is_searched_off_the_ui_thread_and_answered_when_
     assert_eq!(reply["ok"], true, "{reply}");
     assert!(reply["result"]["missing"].as_u64().is_some(), "{reply}");
 }
+
+/// A search asked for as part of an edit that ends while it runs relinks nothing and says why, in a folder and on the
+/// other drives (issue #7633).
+#[test]
+fn a_search_for_missing_photos_whose_interaction_ends_meanwhile_relinks_nothing() {
+    let (mut h, _share) = app_on_a_slow_share(Duration::ZERO);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("IMG_0003.jpg"), b"jpg").unwrap();
+    h.app.run("library.select", json!({"ids": [20]})).unwrap();
+    h.app.ui.find_missing_test_delay = Some(Duration::from_millis(50));
+    let source = |h: &Headless| h.app.session.catalog.photo(PhotoId(4)).unwrap().source.clone();
+    let before = source(&h);
+    let in_folder = json!({"folder": dir.path().to_string_lossy()});
+    for (command, params) in [("library.findMissing", in_folder), ("library.findMissingOnOtherDrives", json!({"hash": false}))] {
+        for meanwhile in [Some("develop.cancelInteraction"), Some("develop.endInteraction"), Some("develop.beginInteraction"), None] {
+            let mut params = params.clone();
+            params["interaction"] = h.app.run("develop.beginInteraction", json!({"label": "Exposure"})).unwrap()["interaction"].clone();
+            let (request, reply) = crate::control::ControlRequest::new("engine.execute", json!({"command": command, "params": params}));
+            let ctx = egui::Context::default();
+            assert!(matches!(crate::control::handle(&mut h.app, &ctx, &request), crate::control::Outcome::Later));
+            // (the search's result is applied only by `tasks::wait`)
+            if let Some(command) = meanwhile {
+                h.app.run(command, json!({})).unwrap();
+            }
+            assert!(crate::tasks::wait(&mut h.app, &ctx, T));
+            let reply = reply.try_recv().unwrap();
+            let refused = meanwhile.is_some();
+            assert_eq!(reply["ok"], !refused, "{command}, {meanwhile:?}: {reply}");
+            assert_eq!(reply["error"].as_str().is_some_and(|e| e.contains("interaction")), refused, "{command}, {meanwhile:?}: {reply}");
+            // (no other drive has the photo)
+            let relinked = !refused && command == "library.findMissing";
+            assert_eq!(source(&h) != before, relinked, "{command}, {meanwhile:?}: {reply}");
+            if relinked {
+                h.app.run("edit.undo", json!({})).unwrap();
+            }
+        }
+    }
+}
