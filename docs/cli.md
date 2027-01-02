@@ -38,6 +38,9 @@ These are usage errors (exit 2), checked before anything is imported, opened or 
   files);
 - `mcp --when-closed` where no LightCraft window is looked for (with `--headless`, files, `--demo`,
   `--library` or `--connect`), since that option decides only what happens while the window is closed;
+- `render` with an `--opt` for where files go or what they are called (`conflict`, `naming`,
+  `startNumber`, `destinationMode`, `subfolder`, and the export target options such as `background`):
+  `render` writes one file, so these are refused before the photo is opened or anything is written;
 - a value that is another option: write a value that starts with `-` as `--option=-value`;
   `--` ends the options.
 
@@ -45,7 +48,9 @@ These are usage errors (exit 2), checked before anything is imported, opened or 
 127.0.0.1) are understood, and a word that is neither (a command id such as `ui.inspect`, or a path
 with a `/` or `\`) is not taken for the address. An address whose port is not 1 to 65535, or whose
 host is neither a name nor an IP address in brackets, is a usage error (exit 2); the host is not resolved
-before the command starts.
+before the command starts. A bracketed IPv6 host may carry a zone, `[fe80::1%eth0]:7980` or `[fe80::1%2]:7980`
+(the zone is passed on unchanged and not checked against the interfaces here); an empty zone, or one
+with a second `%`, is a usage error.
 
 ## `mcp`: which LightCraft it talks to
 

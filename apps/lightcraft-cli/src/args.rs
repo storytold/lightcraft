@@ -71,10 +71,8 @@ fn address(text: &str) -> Result<String, String> {
     }
     let (host, port_text) = text.rsplit_once(':').ok_or(EXPECTED)?;
     let host_ok = match host.strip_prefix('[') {
-        // a bracketed IPv6 address
-        Some(inner) => {
-            inner.strip_suffix(']').is_some_and(|v6| !v6.is_empty() && v6.bytes().all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.'))
-        }
+        // a bracketed IPv6 address, possibly scoped to a zone
+        Some(inner) => inner.strip_suffix(']').is_some_and(ipv6_host_ok),
         None => !host.is_empty() && !host.starts_with('-') && host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.'),
     };
     if !host_ok {
@@ -82,6 +80,18 @@ fn address(text: &str) -> Result<String, String> {
     }
     port(port_text)?;
     Ok(text.to_string())
+}
+
+/// The inside of a bracketed IPv6 host: the address, then an optional `%zone` naming its interface
+/// (`%eth0`, `%2`, or the escaped `%25eth0`). The zone is not resolved and may not contain `%`.
+fn ipv6_host_ok(v6: &str) -> bool {
+    let (addr, zone) = match v6.split_once('%') {
+        Some((addr, zone)) => (addr, Some(zone)),
+        None => (v6, None),
+    };
+    let addr_ok = !addr.is_empty() && addr.bytes().all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.');
+    let zone_ok = zone.is_none_or(|z| !z.is_empty() && z.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~')));
+    addr_ok && zone_ok
 }
 
 /// A TCP port from 1 to 65535.
@@ -431,4 +441,24 @@ pub struct BenchCullArgs {
     /// Write the result to this file as JSON.
     #[arg(long, value_name = "FILE")]
     pub json: Option<PathBuf>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::address;
+
+    #[test]
+    fn a_scoped_bracketed_ipv6_address_is_forwarded_unchanged() {
+        // the zone forms the CLI forwarded before `--connect` checked addresses: `%25eth0` (escaped) and `%2` (decimal)
+        for text in ["[fe80::1%25eth0]:7980", "[fe80::1%2]:7980", "[fe80::1%eth0]:7980", "[::1]:7980"] {
+            assert_eq!(address(text).as_deref(), Ok(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn an_empty_or_doubled_zone_and_an_unbracketed_scoped_address_are_refused() {
+        for text in ["[fe80::1%]:7980", "[fe80::1%25%eth0]:7980", "[fe80::1%eth 0]:7980", "fe80::1%eth0:7980", "[%eth0]:7980"] {
+            assert!(address(text).is_err(), "{text}");
+        }
+    }
 }

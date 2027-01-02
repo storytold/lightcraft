@@ -726,9 +726,9 @@ fn render(io: &mut Io, args: RenderArgs) -> Result<(), CliError> {
     for ExportOption { key, value } in export_opts {
         if lightcraft_engine::export::TARGET_PARAMS.contains(&key.as_str()) || NAMING_PARAMS.contains(&key.as_str()) {
             let command = if key == "background" { "run --connect" } else { "run" };
-            return Err(
-                format!("--opt {key}: render writes one file, the one -o names, and can't use `{key}` (use `{command}` with app.export)").into()
-            );
+            return Err(CliError::Usage(format!(
+                "--opt {key}: render writes one file, the one -o names, and can't use `{key}` (use `{command}` with app.export)"
+            )));
         }
         opts.insert(key, value);
     }

@@ -228,6 +228,21 @@ fn render_develops_a_file_and_refuses_what_it_cannot_do() {
 }
 
 #[test]
+fn a_forbidden_render_opt_is_a_usage_error_and_writes_nothing() {
+    let dir = work("render-forbidden-opt");
+    let (input, out) = (dir.join("in.png"), dir.join("out.png"));
+    gradient(&input);
+    let (i, o) = (input.to_str().unwrap_or(""), out.to_str().unwrap_or(""));
+    for opt in ["conflict=skip", "conflict=", "naming=x", "destinationMode=folder"] {
+        let (code, stdout, err) = go(&["render", i, "-o", o, "--opt", opt]);
+        assert_eq!(code, 2, "{opt}: {err}");
+        assert!(stdout.is_empty() && !out.exists(), "{opt}: {stdout}{err}");
+        assert!(err.contains("--opt"), "{opt}: {err}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn synth_merge_writes_inputs_and_merge_reads_them() {
     let dir = work("synth");
     let (code, out, err) = go(&["synth-merge", "pano", "-o", dir.to_str().unwrap_or("")]);
