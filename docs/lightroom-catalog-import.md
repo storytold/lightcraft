@@ -100,7 +100,8 @@ catalog has no time for the photo), a new virtual copy doesn't inherit it, and u
 
 A catalog that can't be read at all still fails the import, before any photo is imported, with an error that
 names the file and says what is wrong, not "invalid parameters": "the Lightroom catalog … can't be read: …" (it
-is missing, not allowed, too large, too short to be a database, or changed while it was read), "the Lightroom catalog … is damaged: …" (the
+is missing, not allowed, too large, too short to be a database, or changed while it was read, or a table
+it needs is past an import limit), "the Lightroom catalog … is damaged: …" (the
 database or its write-ahead log is broken, or a table every catalog has — `AgLibraryRootFolder`,
 `AgLibraryFolder`, `AgLibraryFile`, `Adobe_images` — can't be read), or "… is not a Lightroom Classic catalog
 (or is damaged): it has no … table". A library import index (`Interop/lightroom-index.json`) that can't be read

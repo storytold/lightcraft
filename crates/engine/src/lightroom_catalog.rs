@@ -9,7 +9,7 @@ use std::sync::{
 };
 
 use crate::import::{CatalogScans, ScanRead, TurnedLook, Unmeasured};
-use crate::lightroom_sqlite::{Database, FileSource, LiveTable, Value as SqlValue};
+use crate::lightroom_sqlite::{Database, FileSource, LiveTable, TableError, Value as SqlValue};
 use lightcraft_catalog::{Album, Flag, Op, Photo, PhotoId, Source};
 use lightcraft_geom::Orientation;
 use serde::{Deserialize, Serialize};
@@ -34,10 +34,10 @@ const MAX_ROW_BYTES: usize = 2 << 30;
 const ROW_ENTRY_OVERHEAD: usize = 64;
 
 /// Charges one entry named `column` to `used`, which may not go past `limit`; `table` names the culprit.
-fn charge_entry(used: &mut usize, column: &str, limit: usize, table: &str) -> Result<(), String> {
+fn charge_entry(used: &mut usize, column: &str, limit: usize, table: &str) -> Result<(), TableError> {
     *used = used.saturating_add(column.len()).saturating_add(ROW_ENTRY_OVERHEAD);
     if *used > limit {
-        return Err(format!("{table}: the rows are too large to import (columns or column names too big)"));
+        return Err(TableError::TooLarge(format!("{table}: the rows are too large to import (columns or column names too big)")));
     }
     Ok(())
 }
@@ -143,7 +143,7 @@ impl Reader {
 
     /// The rows of table `name` (none when it is not in the catalog); an error says what is wrong
     /// with the table, the caller names it.
-    fn table(&self, name: &str, warnings: &mut Vec<String>) -> Result<Vec<Row>, String> {
+    fn table(&self, name: &str, warnings: &mut Vec<String>) -> Result<Vec<Row>, TableError> {
         self.table_within(name, MAX_DECODED_SETTINGS, warnings)
     }
 
@@ -152,12 +152,12 @@ impl Reader {
     /// length before it is inflated, even one that then fails to decode. A value that can't be decoded is left out of
     /// its row with a warning naming the image (or the table, when the row names no photo), and those past the budget
     /// with one warning for all. Other BLOB columns are always left out.
-    fn table_within(&self, name: &str, budget: usize, warnings: &mut Vec<String>) -> Result<Vec<Row>, String> {
+    fn table_within(&self, name: &str, budget: usize, warnings: &mut Vec<String>) -> Result<Vec<Row>, TableError> {
         let Some(t) = self.tables.iter().find(|t| t.name == name) else { return Ok(Vec::new()) };
         let columns = t.column_names.as_ref().ok_or("cannot read its columns")?;
         let rows = self.db.read_table(t.rootpage, columns.len())?;
         if rows.len() > 1_000_000 {
-            return Err("more than one million records".into());
+            return Err(TableError::TooLarge("more than one million records".into()));
         }
         let compressed = compressed_settings(name);
         let mut left = budget;
@@ -245,7 +245,7 @@ impl Reader {
         self.table(name, warnings).inspect_err(|error| warnings.push(format!("skipping optional Lightroom table {name}: {error}"))).ok()
     }
 
-    fn xmp_table(&self, cancel: &AtomicBool) -> Result<(Vec<Row>, Vec<String>), String> {
+    fn xmp_table(&self, cancel: &AtomicBool) -> Result<(Vec<Row>, Vec<String>), TableError> {
         self.xmp_table_within(MAX_XMP_PACKET, MAX_XMP_TOTAL, cancel)
     }
 
@@ -253,12 +253,12 @@ impl Reader {
     /// its row and named in the warnings. Decoded XMP across the whole table is bounded by
     /// `max_total` bytes: each packet is charged before it is inflated, and packets past the
     /// budget are left out without being inflated and reported in one summary warning.
-    fn xmp_table_within(&self, max_packet: usize, max_total: usize, cancel: &AtomicBool) -> Result<(Vec<Row>, Vec<String>), String> {
+    fn xmp_table_within(&self, max_packet: usize, max_total: usize, cancel: &AtomicBool) -> Result<(Vec<Row>, Vec<String>), TableError> {
         let Some(t) = self.tables.iter().find(|t| t.name == "Adobe_AdditionalMetadata") else { return Ok((Vec::new(), Vec::new())) };
         let columns = t.column_names.as_ref().ok_or("cannot read its columns")?;
         let rows = self.db.read_table(t.rootpage, columns.len())?;
         if rows.len() > 1_000_000 {
-            return Err("more than one million records".into());
+            return Err(TableError::TooLarge("more than one million records".into()));
         }
         let mut warnings = Vec::new();
         let mut left = max_total;
@@ -818,7 +818,10 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
                 source.display()
             )));
         }
-        let rows = reader.table(name, warnings).map_err(|e| damaged(source, format!("table {name} can't be read: {e}")))?;
+        let rows = reader.table(name, warnings).map_err(|e| match e {
+            TableError::TooLarge(why) => unreadable(source, format!("table {name} is too large to import: {why}")),
+            TableError::Damaged(why) => damaged(source, format!("table {name} can't be read: {why}")),
+        })?;
         done.fetch_add(1, Ordering::Relaxed);
         Ok(rows)
     };
@@ -979,7 +982,10 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
     let images = table("Adobe_images", &mut out.warnings)?;
     // of the images with one id, all but one are skipped before anything is keyed by the id, so they
     // can't take that one's records or its virtual copies with them (#1588)
-    let owners = id_owners(&images, |image| original_of(image).ok().map(|(_, _, _, name)| name));
+    let owners = id_owners(&images, |image| {
+        let (_, root, folder, name) = original_of(image).ok()?;
+        (!matches!(original_path(root, folder, name, document).1, Original::Refused(_))).then_some(name)
+    });
     for (row, image) in images.into_iter().enumerate() {
         ensure_read_active(cancel)?;
         // read strictly, as the rows that name an image read theirs: 1.5 is not image 1, whose records it would take
@@ -1050,7 +1056,8 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
 /// The row in `images` that keeps each image id. That is the id's only row, unless a damaged catalog
 /// repeats it. Then it is the first original that can be imported, else the first virtual copy of
 /// such an original, else the first row: a row that would be left out anyway takes nothing from one
-/// that wouldn't. `file_name` gives the file name of an image's original, when the catalog has its records.
+/// that wouldn't. `file_name` gives the file name of an image's original, when the catalog has its
+/// records and its path is one that may be opened.
 fn id_owners<'a>(images: &[Row], file_name: impl Fn(&Row) -> Option<&'a str>) -> HashMap<i64, usize> {
     let mut owners = HashMap::new();
     let mut repeated: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
@@ -1095,11 +1102,12 @@ fn keyword_path(tag: i64, keywords: &HashMap<i64, Row>, parents: &HashMap<i64, i
     let mut levels = 0;
     let mut too_deep = false;
     while at != 0 {
+        // (a parent that isn't in the catalog is no level: a path that ends at one is whole)
+        let Some(k) = keywords.get(&at) else { break };
         if levels >= MAX_DEPTH {
             too_deep = true;
             break;
         }
-        let Some(k) = keywords.get(&at) else { break };
         let name = text(k, "name");
         if !name.is_empty() {
             parts.push(name.to_string());

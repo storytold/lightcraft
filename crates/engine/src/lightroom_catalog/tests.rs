@@ -1726,6 +1726,21 @@ fn a_repeated_image_id_goes_to_the_image_that_can_be_imported() {
     }
 }
 
+/// A repeated image id goes past an original on another computer, which is never added, to one that is.
+#[test]
+fn a_repeated_image_id_goes_past_an_original_that_is_not_opened() {
+    use SqlValue::{Integer as I, Null as N, Text as T};
+    let mut tables = one_row(photo_tables(("/catalog/", "")));
+    tables[0].2.push(vec![N, T("//192.0.2.1/share/".into()), T("Far".into()), T(String::new())]);
+    tables[1].2.push(vec![N, I(2), T("Photos/".into())]);
+    tables[2].2.push(vec![N, I(2), T("far.ARW".into())]);
+    let image = |uuid: &str, file| vec![I(1), T(uuid.into()), I(file), T("ARW".into()), I(20), I(10)];
+    tables[3] = ("Adobe_images", "id_local, id_global, rootFile, fileFormat, fileWidth, fileHeight", vec![image("far", 2), image("local", 1)]);
+    let catalog = read_tables(&tables, "repeated-id-refused");
+    assert_eq!(catalog.photos.iter().map(|p| p.uuid.as_str()).collect::<Vec<_>>(), ["local"]);
+    assert_eq!(catalog.skipped, [SkippedImage { image: Some(1), reason: SkipReason::DuplicateId }]);
+}
+
 /// An impossible date (2026-02-30) is not a capture time either: stored, it would roll over to
 /// another day in date grouping.
 #[test]
@@ -3811,6 +3826,56 @@ fn a_keyword_nested_too_deep_is_cut_to_64_levels() {
     assert_eq!(catalog.warnings, [format!("keyword “K65”: its parent keywords are nested more than 64 deep; its path is cut to “{}”", path(2..=65))]);
 }
 
+/// A whole path of 64 keywords whose top one names a parent that isn't in the catalog was not cut, so nothing warns.
+#[test]
+fn a_keyword_path_of_64_levels_below_a_missing_parent_is_whole() {
+    use SqlValue::{Integer as I, Null as N, Text as T};
+    let mut tables = one_row(photo_tables(("/catalog/", "")));
+    let chain = (1..=64).map(|id| vec![N, T(format!("K{id}")), I(if id == 1 { 999 } else { id - 1 })]).collect();
+    tables.push(("AgLibraryKeyword", "id_local INTEGER PRIMARY KEY, name, parent", chain));
+    tables.push(("AgLibraryKeywordImage", "id_local INTEGER PRIMARY KEY, image, tag", vec![vec![N, I(1), I(64)]]));
+    let catalog = read_tables(&tables, "keyword-64-dangling");
+    assert_eq!(catalog.photos[0].keywords, [(1..=64).map(|id| format!("K{id}")).collect::<Vec<_>>().join("|")]);
+    assert!(catalog.warnings.is_empty(), "{:?}", catalog.warnings);
+}
+
+/// A table with a record past an import limit is not called damaged, unless the record's pages aren't all there: then
+/// it is its length that is broken.
+#[test]
+fn a_required_table_over_a_limit_is_too_large_not_damaged() {
+    const PAGE: usize = 2048;
+    let path = std::env::temp_dir().join(format!("lightcraft-lrcat-too-large-{}.lrcat", std::process::id()));
+    let mut bytes = native_catalog(&photo_tables(("/catalog/", "")));
+    // the one Adobe_images record, on the last page, gets a payload of 65 MiB: 232 bytes in its cell, the rest on
+    // the pages added after it
+    let (images, overflow) = (bytes.len() - PAGE, 33_400);
+    let first = bytes.len() / PAGE + 1;
+    let mut cell = varint((232 + overflow * (PAGE - 4)) as u64);
+    cell.push(1); // the rowid
+    cell.resize(cell.len() + 232, 0);
+    cell.extend((first as u32).to_be_bytes());
+    let at = PAGE - cell.len();
+    bytes[images + at..].copy_from_slice(&cell);
+    bytes[images + 8..images + 10].copy_from_slice(&(at as u16).to_be_bytes());
+    for page in first..first + overflow {
+        let next = if page + 1 < first + overflow { page as u32 + 1 } else { 0 };
+        bytes.extend(next.to_be_bytes());
+        bytes.resize(page * PAGE, 0);
+    }
+    let error = |bytes: &[u8]| {
+        std::fs::write(&path, bytes).unwrap();
+        read(&path).unwrap_err().to_string()
+    };
+    let whole = error(&bytes);
+    assert!(whole.contains("can't be read: table Adobe_images is too large to import: ") && !whole.contains("damaged"), "{whole}");
+    // its chain of pages ends half way
+    let middle = (first + overflow / 2) * PAGE;
+    bytes[middle..middle + 4].fill(0);
+    let broken = error(&bytes);
+    std::fs::remove_file(&path).unwrap();
+    assert!(broken.contains("is damaged: table Adobe_images can't be read: "), "{broken}");
+}
+
 /// A catalog that can't be read at all is still an error, but it names the file and says what is
 /// wrong (not "invalid parameters"), and nothing is changed.
 #[test]
@@ -4071,7 +4136,7 @@ fn row_entries_are_charged_against_a_per_table_budget() {
     assert!(charge_entry(&mut used, &name, 3 * each, "T").is_ok());
     assert!(charge_entry(&mut used, &name, 3 * each, "T").is_ok());
     let err = charge_entry(&mut used, &name, 3 * each, "T").unwrap_err();
-    assert!(err.starts_with("T: "), "{err}");
+    assert!(matches!(&err, TableError::TooLarge(why) if why.starts_with("T: ")), "{err}");
 
     use SqlValue::{Integer as I, Null as N};
     let columns = (0..200).map(|i| format!("c{i}")).collect::<Vec<_>>().join(", ");
@@ -4139,7 +4204,7 @@ fn xmp_packets_past_the_total_budget_are_left_out_with_one_warning_and_respect_c
     assert!(warnings[0].starts_with(&left_out.to_string()), "the warning leads with the number of packets left out: {warnings:?}");
     assert!(warnings[0].contains("Adobe_AdditionalMetadata"), "the warning names the table: {warnings:?}");
     assert!(warnings[0].contains("more than 1 MiB"), "the warning names the budget that was exceeded: {warnings:?}");
-    assert_eq!(reader.xmp_table_within(MAX_XMP_PACKET, 1 << 20, &AtomicBool::new(true)).unwrap_err(), "Lightroom import cancelled");
+    assert_eq!(reader.xmp_table_within(MAX_XMP_PACKET, 1 << 20, &AtomicBool::new(true)).unwrap_err().to_string(), "Lightroom import cancelled");
 }
 
 /// A catalog whose settings decode to more than the budget keeps every row, archives the settings that fit, and
