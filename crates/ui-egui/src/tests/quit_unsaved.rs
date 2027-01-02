@@ -21,6 +21,9 @@ pub(super) struct Unplugged {
     fail: Arc<AtomicBool>,
     /// As with a log written by a thread of its own: what it took already is held, and it says why.
     held: Arc<AtomicBool>,
+    /// Accept the next append, but report its failure only when the log is flushed.
+    delay_failure: Arc<AtomicBool>,
+    in_flight: bool,
 }
 
 impl Unplugged {
@@ -55,7 +58,19 @@ impl Store for Unplugged {
     }
     fn append(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
         self.check()?;
+        if self.delay_failure.swap(false, Ordering::SeqCst) {
+            self.in_flight = true;
+            self.unplug();
+            return Ok(());
+        }
         self.files.append(name, data)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        if std::mem::take(&mut self.in_flight) {
+            self.unplug_with_records_held();
+            return self.check();
+        }
+        Ok(())
     }
     fn truncate(&mut self, name: &str, len: u64) -> std::io::Result<()> {
         self.files.truncate(name, len)
@@ -170,6 +185,25 @@ fn the_smart_album_editor_can_retry_its_own_unsaved_edit_but_not_overwrite_a_lat
     let replacement = album(&h.app.session);
     assert_eq!(h.request("ui.dialog.confirm", json!({}), T)["ok"], false);
     assert_eq!(album(&h.app.session), replacement);
+}
+
+/// On GPU loss the renderer can stop before the exit hook gets another chance to save (#7193).
+#[test]
+fn closing_waits_for_a_retried_append_before_reporting_success() {
+    let store = Unplugged::default();
+    let mut s = lightcraft_engine::Session::new();
+    let stores = LibraryStores { dir: "retry".into(), catalog: Box::new(store.clone()), files: Box::new(MemStore::new()), on_disk: false };
+    s.open_library_in(stores, false).unwrap();
+    let mut app = LightcraftApp::new(s, Services::default());
+    store.unplug();
+    let _ = app.session.execute("album.create", &json!({"name": "Kept"}));
+    assert!(app.session.unsaved().is_some());
+
+    store.plug();
+    store.delay_failure.store(true, Ordering::SeqCst);
+    let unsaved = crate::panels::notices::save_for_close(&mut app).unwrap_err();
+    assert!(store.held.load(Ordering::SeqCst), "the retry reached the log but failed on flush");
+    assert!(unsaved.error.contains("drive unplugged"), "{unsaved:?}");
 }
 
 #[test]
