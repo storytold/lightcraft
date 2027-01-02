@@ -2,6 +2,7 @@
 name = "lightcraft-sysmem"
 version.workspace = true
 edition.workspace = true
+repository.workspace = true
 license.workspace = true
 description = "LightCraft sysmem (L0): returns freed allocator memory to the OS, reads the memory the process may use (cgroup limits, Windows job limits) and keeps Windows from asking about drives without a medium. One of the crates allowed `unsafe` (FFI calls)."
 

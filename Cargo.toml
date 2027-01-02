@@ -315,7 +315,7 @@ jpeg-encoder = { opt-level = 3 }
 png = { opt-level = 3 }
 miniz_oxide = { opt-level = 3 }
 
-# Keep the complete egui family and native event bridge on reviewed fork commits.
+# Keep the egui crates used by the workspace and native event bridge on reviewed fork commits.
 [patch.crates-io]
 ecolor = { git = "https://github.com/storytold/egui.git", rev = "f911a070a7083bfb9b470d4aa9fd3497fc48a0ca" }
 emath = { git = "https://github.com/storytold/egui.git", rev = "f911a070a7083bfb9b470d4aa9fd3497fc48a0ca" }
@@ -327,8 +327,5 @@ egui-wgpu = { git = "https://github.com/storytold/egui.git", rev = "f911a070a708
 egui_glow = { git = "https://github.com/storytold/egui.git", rev = "f911a070a7083bfb9b470d4aa9fd3497fc48a0ca" }
 egui_extras = { git = "https://github.com/storytold/egui.git", rev = "f911a070a7083bfb9b470d4aa9fd3497fc48a0ca" }
 egui_kittest = { git = "https://github.com/storytold/egui.git", rev = "f911a070a7083bfb9b470d4aa9fd3497fc48a0ca" }
-egui_system_font_provider = { git = "https://github.com/storytold/egui.git", rev = "f911a070a7083bfb9b470d4aa9fd3497fc48a0ca" }
 eframe = { git = "https://github.com/storytold/egui.git", rev = "f911a070a7083bfb9b470d4aa9fd3497fc48a0ca" }
-egui_demo_lib = { git = "https://github.com/storytold/egui.git", rev = "f911a070a7083bfb9b470d4aa9fd3497fc48a0ca" }
-egui_inspection = { git = "https://github.com/storytold/egui.git", rev = "f911a070a7083bfb9b470d4aa9fd3497fc48a0ca" }
 winit = { git = "https://github.com/storytold/winit.git", rev = "60d49bec0ab21a0f085dd0f89587771d42fdeda4" }
