@@ -105,7 +105,7 @@ impl Unusable {
     /// What the user of `command` is told.
     fn message(&self, command: &str) -> String {
         match self {
-            Self::NoPath if matches!(command, "file.addPhotos" | "file.addFolder") => {
+            Self::NoPath if matches!(command, "file.addPhotos" | "file.addFolder" | "library.browse") => {
                 crate::i18n::tr("What you chose has no path on this computer. To import from a camera or phone, use File → Import from Device.")
                     .to_string()
             }
@@ -201,6 +201,41 @@ pub fn with_answer(params: &Value, key: &str, kind: PickKind, paths: &[String]) 
     Value::Object(p)
 }
 
+/// Tell the user why what was just chosen for `command` in a synchronous picker can't be used, if that is why it gave
+/// nothing ([`Services::pick_refused`]). Each frame does so for the buttons that don't themselves.
+pub fn say_refused(app: &mut LightcraftApp, ctx: &egui::Context, command: &str) {
+    if let Some(why) = app.services.pick_refused.as_ref().and_then(|refused| refused.try_iter().last()) {
+        tell(app, ctx, command, &why);
+    }
+}
+
+/// The dialog that owns the top layer, even when a menu inside it takes the keys. Outside a dialog, use the top
+/// layer itself.
+pub(crate) fn toast_owner(ctx: &egui::Context) -> Option<egui::Id> {
+    use craft::ui::runtime::overlay;
+    let top = overlay::top(ctx);
+    let mut layer = top;
+    while let Some(entry) = layer.and_then(|id| overlay::entry(ctx, id)).filter(|entry| !entry.exiting) {
+        if entry.rank.is_modal() {
+            return Some(entry.id);
+        }
+        layer = entry.parent;
+    }
+    top
+}
+
+/// Show `why`, over the dialog whose control asked for `command`'s file or folder if one is open.
+fn tell(app: &mut LightcraftApp, ctx: &egui::Context, command: &str, why: &Unusable) {
+    app.toast_error(ctx, why.message(command));
+    // one step past what an ordinary toast set at this instant ends at: the expiry tells this toast from one that
+    // replaces it with the same words
+    if let Some((_, until, _)) = app.ui.toast.as_mut() {
+        *until = until.next_up();
+    }
+    let owner = toast_owner(ctx);
+    app.ui.toast_over_dialogs = app.ui.toast.as_ref().map(|(text, until, _)| (*until, text.clone(), owner));
+}
+
 /// Each frame: run the commands whose dialogs have closed with something chosen; forget the
 /// cancelled ones and those whose dialog went away without an answer.
 pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
@@ -213,7 +248,7 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
         match p.rx.try_recv() {
             Ok(Ok(paths)) if paths.is_empty() => {}
             Ok(Ok(paths)) => answered.push((p, paths)),
-            Ok(Err(why)) => app.toast_error(ctx, why.message(&p.command)),
+            Ok(Err(why)) => tell(app, ctx, &p.command, &why),
             Err(TryRecvError::Empty) => waiting.push(p),
             Err(TryRecvError::Disconnected) => log::warn!("{}: the file dialog ended without an answer", p.command),
         }
@@ -560,6 +595,58 @@ mod tests {
         let mut bare = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Default::default());
         assert_eq!(bare.run("file.addPhotos", json!({})).unwrap(), Value::Null);
         assert!(bare.run("file.importPresets", json!({})).is_err(), "no dialog on this platform");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #7604: a button that asks at once and gets a phone's folder says why nothing came of it, as a command does.
+    #[test]
+    fn a_button_says_why_a_choice_cannot_be_used() {
+        let dir = std::env::temp_dir().join(format!("lc-pick-refused-{}", std::process::id()));
+        let photo = photo_in(&dir);
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo().with_fs(), Default::default());
+        let (refused, pick_refused) = channel();
+        app.services.pick_refused = Some(pick_refused);
+        let refuse = refused.clone();
+        app.services.pick_folder = Some(Box::new(move || {
+            refuse.send(Unusable::NoPath).unwrap();
+            None
+        }));
+        app.services.pick_display_profile = Some(Box::new(move || {
+            refused.send(Unusable::NoPath).unwrap();
+            Vec::new()
+        }));
+        app.ui.left_panel = true;
+        let mut h = Headless::new(app, [1400.0, 1400.0], 1.0);
+        h.settle(SETTLE);
+        let click = |h: &mut Headless, id: &str| {
+            let r = h.request("ui.clickWidget", json!({"id": id}), SETTLE);
+            assert_eq!(r["ok"], true, "{id}: {r}");
+            h.step();
+            h.step();
+        };
+        let said = |h: &mut Headless, button: &str| {
+            let text = h.painted_text().into_iter().rfind(|t| t.starts_with("What you chose")).unwrap_or_else(|| panic!("{button} says why"));
+            h.app.ui.toast = None;
+            text
+        };
+        // Local's Browse Folder… is for photos: they can be imported from the phone
+        click(&mut h, "source:local:browse");
+        assert!(said(&mut h, "Browse Folder…").contains("Import from Device"));
+        // the import review's Copy to, like every other button, needs another folder
+        h.app.run("file.addPhotos", json!({"paths": [photo]})).unwrap();
+        assert!(import_sources(&mut h).is_some());
+        click(&mut h, "button:importCopy");
+        click(&mut h, "button:importDest");
+        assert!(!said(&mut h, "Copy to").contains("Import from Device"));
+        h.settle(SETTLE);
+        assert!(!h.painted_text().iter().any(|t| t.starts_with("What you chose")), "said once");
+        // the full-screen preview, which draws its frames by itself, shows dialogs too
+        h.app.ui.dialog = None;
+        h.app.ui.fullscreen = true;
+        h.app.run("app.settings", json!({"tab": "display"})).unwrap();
+        h.settle(SETTLE);
+        click(&mut h, "button:settingsDisplayProfile");
+        assert!(h.app.ui.fullscreen && !said(&mut h, "Choose Profile…").contains("Import from Device"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

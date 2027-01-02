@@ -383,6 +383,8 @@ pub fn save_for_close(app: &mut LightcraftApp) -> Result<(), Unsaved> {
         return Ok(());
     }
     let _ = app.session.persist();
+    // The retry can hand more changes to the log thread. Wait for those too before deciding to close.
+    let flushed = app.session.flush_log();
     // a snapshot of everything in memory saves what the log couldn't take
     let mut closed = Ok(());
     if flushed.is_err() || app.session.unsaved().is_some() {

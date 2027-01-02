@@ -96,6 +96,9 @@ pub struct Services {
     /// (`pick`; #191). With it, the synchronous pickers below serve only the buttons inside
     /// dialogs; without it (the web, tests) they answer the commands too.
     pub picker: Option<pick::Picker>,
+    /// Why a choice in one of the synchronous pickers below can't be used: they answer then as when cancelled, and the
+    /// reason comes here for the user to be told ([`pick::say_refused`]).
+    pub pick_refused: Option<std::sync::mpsc::Receiver<pick::Unusable>>,
     /// Show an open dialog for photos; returns paths.
     pub pick_files: Option<PickFiles>,
     /// Open a local model. The caller allows a legacy archive only for AI Denoise.
