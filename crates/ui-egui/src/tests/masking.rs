@@ -1614,6 +1614,51 @@ fn a_mask_drag_ends_when_its_row_stops_being_drawn() {
     }
 }
 
+/// Headless screenshots taken while a mask slider is held draw a copy of the window: they neither commit nor roll back its
+/// drag, which goes on and ends on screen as one undo step.
+#[test]
+fn a_screenshot_leaves_a_held_mask_drag_alone() {
+    for row in ["lumRange:0", "slider:smoothness", "slider:maskLocal:amount"] {
+        let mut h = detail("panel.masking");
+        exec(&mut h, "mask.add", json!({"kind": "luminanceRange", "lo": 0.2, "hi": 0.8}));
+        assert!(h.settle(SETTLE), "{row}");
+        let undo = h.app.session.undo.len();
+        let rect = h.app.widgets.iter().find(|(id, _)| id == row).unwrap_or_else(|| panic!("no {row}")).1;
+        let at = |x: f32| egui::pos2(egui::lerp(rect.x_range(), x), rect.center().y);
+        let press =
+            |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        h.events.extend([egui::Event::PointerMoved(at(0.3)), press(at(0.3), true)]);
+        h.step();
+        for x in [0.35, 0.4] {
+            h.events.push(egui::Event::PointerMoved(at(x)));
+            h.step();
+        }
+        let (serial, preview) = (h.app.session.interaction_serial(), develop(&h));
+        assert!(serial.is_some() && h.app.ui.dragging_interaction.is_some(), "{row}: the slider is held");
+
+        // (several: the offscreen frames count their own passes, far from the window's and next to them)
+        let ctx = h.view.ctx.clone();
+        for shot in 0..4 {
+            h.app.headless_screenshot(&ctx, false);
+            assert_eq!(h.app.session.interaction_serial(), serial, "{row} shot {shot}: the same interaction stays open");
+            assert!(h.app.ui.dragging_interaction.is_some(), "{row} shot {shot}: and the slider held");
+            assert_eq!(develop(&h).masks, preview.masks, "{row} shot {shot}: with the value it showed");
+        }
+
+        h.events.push(egui::Event::PointerMoved(at(0.6)));
+        h.step();
+        assert_eq!(h.app.session.interaction_serial(), serial, "{row}: the drag goes on");
+        let last = develop(&h);
+        assert_ne!(last.masks, preview.masks, "{row}: and moves the value");
+        h.events.push(press(at(0.6), false));
+        h.step();
+        h.step();
+        assert!(h.app.session.interaction.is_none() && h.app.ui.dragging_interaction.is_none(), "{row}: the release ends it");
+        assert_eq!(develop(&h).masks, last.masks, "{row}: with the last value");
+        assert_eq!(h.app.session.undo.len(), undo + 1, "{row}: as one undo step");
+    }
+}
+
 /// A mask slider held without changing its value, whose row goes away and comes back: the drag is over, so a value typed
 /// into the row next is set, as one undo step.
 #[test]

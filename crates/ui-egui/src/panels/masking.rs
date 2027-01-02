@@ -864,6 +864,11 @@ pub(super) fn mask_local_scalar(app: &mut LightcraftApp, ui: &mut egui::Ui, targ
     let key = ui.scope_id().with(("mask-local-visit", spec.id));
     let revision = app.session.catalog.revision;
     let mut visit = ui.data(|data| data.get_temp::<Visit>(key)).unwrap_or(Visit { owner, revision, epoch: 0, pass, enabled, drag: None });
+    // (a screenshot's offscreen frame draws a copy of the window's memory, without a pointer: the window's drag is not its
+    // to end or to move)
+    if app.drawing_offscreen {
+        visit.drag = None;
+    }
     let foreign = visit.owner != owner || visit.revision != revision;
     let retired = visit.pass != pass && visit.pass.checked_add(1) != Some(pass);
     if foreign || retired || visit.enabled != enabled {
@@ -932,7 +937,7 @@ pub(super) fn mask_local_scalar(app: &mut LightcraftApp, ui: &mut egui::Ui, targ
     crate::widgets::register_geometry(ui.ctx(), format!("sliderRow:maskLocal:{}", spec.id), out.response.rect);
     // The composite's typing proposal is local until Commit. Pointer scrubs and wheel runs remain live.
     let live = ui.input(|input| input.pointer.primary_down() || input.events.iter().any(|event| matches!(event, egui::Event::MouseWheel { .. })));
-    if enabled {
+    if enabled && !app.drawing_offscreen {
         let mut pending: Option<f64> = None;
         for event in &out.events {
             match event {
@@ -1424,6 +1429,10 @@ fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: usize, shape
         let revision = app.session.catalog.revision;
         let pass = ui.ctx().cumulative_pass_nr();
         let mut visit = ui.data(|d| d.get_temp::<Visit>(key)).unwrap_or(Visit { owner, revision, epoch: 0, pass, drag: None });
+        // (the window's drag is not a screenshot's offscreen frame's to end or to move)
+        if app.drawing_offscreen {
+            visit.drag = None;
+        }
         // (a row that was not drawn for a while: its drag was ended then, and what is typed next is no release of it)
         let retired = visit.pass != pass && visit.pass.checked_add(1) != Some(pass);
         if visit.owner != owner || visit.revision != revision || retired {
@@ -1529,7 +1538,7 @@ fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: usize, shape
                 _ => {}
             }
         }
-        if enabled {
+        if enabled && !app.drawing_offscreen {
             for event in &track.events {
                 apply(app, spec, event, &mut visit.drag, true, |value| Some(*value), &mut set);
             }
