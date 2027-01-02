@@ -129,6 +129,44 @@ fn hdr_merge_keeps_the_reference_frames_lens_corrections() {
     }
 }
 
+/// Issue #7786: the merged photo has the capture time the library has for the reference photo, corrected or not, down to
+/// its fraction and time zone. Finished outside a command, as the app does, its sidecar says the corrected time too.
+#[test]
+fn an_hdr_merge_keeps_the_reference_photos_capture_time() {
+    for corrected in [false, true] {
+        let dir = temp_dir(&format!("hdr-captured-{corrected}"));
+        let mut paths = Vec::new();
+        // the middle exposure, the reference, comes last
+        for (i, b) in lightcraft_merge::synth::bracket_dngs(240, 160, &[-2.0, 2.0, 0.0]).unwrap().into_iter().enumerate() {
+            let mut raw = lightcraft_raw::decode(&b).unwrap();
+            raw.metadata.capture_time = lightcraft_meta::DateTime::parse_iso(&format!("2026-09-20T05:40:0{i}.250+02:00"));
+            let p = dir.join(format!("IMG_{i}.dng"));
+            std::fs::write(&p, lightcraft_raw::write_dng(&raw, &Default::default()).unwrap()).unwrap();
+            paths.push(p.to_string_lossy().to_string());
+        }
+        let mut s = Session::new().with_fs();
+        let ids = import(&mut s, paths);
+        if corrected {
+            s.execute("photo.setCaptureTime", &json!({"ids": ids, "hours": -1})).unwrap();
+        }
+        s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+        let (kind, finish) = crate::merge::parse("merge.hdr", &json!({"autoSettings": false})).unwrap();
+        let sources: Vec<_> = ids.iter().copied().map(lightcraft_catalog::PhotoId).collect();
+        let undo = s.undo.len();
+        let r = s.merge_now(kind, finish, &sources).unwrap();
+        assert_eq!(s.undo.len(), undo + 1, "one Undo takes the merged photo back out");
+        assert_eq!(r["reference"].as_u64(), Some(ids[2]), "{r}");
+        let merged = s.catalog.photo(lightcraft_catalog::PhotoId(r["id"].as_u64().unwrap())).unwrap();
+        let expect = if corrected { "2026-09-20T04:40:02.250+02:00" } else { "2026-09-20T05:40:02.250+02:00" };
+        assert_eq!(merged.captured.as_deref(), Some(expect));
+        if corrected {
+            let xmp = std::fs::read_to_string(dir.join("IMG_0-HDR.xmp")).expect("the sidecar is written");
+            assert!(xmp.contains("2026-09-20T04:40:02"), "{xmp}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// Raws without colour matrices of their own (CR2, NEF, ARW…) merge into a DNG with the colour they open with,
 /// not with no colour at all (issue #965: an HDR merge of CR2s rendered green and dark).
 #[test]
@@ -239,6 +277,8 @@ fn panorama_command_with_auto_crop() {
 
 /// Issue #1765: keep source IDs and order, including every exposure of an HDR position.
 /// The first position has no features. The other two overlap. Check preview and final output.
+/// Issue #7786: the result takes the corrected capture time of the photo its metadata comes from, which is in the first
+/// position used (of an HDR position the brighter of its two exposures, its reference).
 #[test]
 fn panorama_reports_omitted_source_photos() {
     for bracket in [1, 2] {
@@ -264,6 +304,9 @@ fn panorama_reports_omitted_source_photos() {
         }
         let mut s = Session::new().with_fs();
         let ids = import(&mut s, paths.clone());
+        for (i, id) in ids.iter().enumerate() {
+            s.execute("photo.setCaptureTime", &json!({"ids": [id], "time": format!("2020-01-02T03:04:0{i}")})).unwrap();
+        }
         let cmd = if bracket == 1 { "merge.panorama" } else { "merge.hdrPanorama" };
         for preview in [true, false] {
             let r = s.execute(cmd, &json!({"ids": ids, "bracket": bracket, "align": false, "autoSettings": false, "preview": preview})).unwrap();
@@ -282,6 +325,10 @@ fn panorama_reports_omitted_source_photos() {
             assert_eq!(pairs[0]["b"], json!(ids[bracket..2 * bracket]));
             assert_eq!(pairs[0]["status"], "insufficientMatches");
             assert_eq!(pairs[2]["status"], "accepted");
+            if !preview {
+                let captured = |id: u64| s.catalog.photo(lightcraft_catalog::PhotoId(id)).unwrap().captured.clone();
+                assert_eq!(captured(r["id"].as_u64().unwrap()), captured(ids[2 * bracket - 1]), "{r}");
+            }
         }
         if bracket == 2 {
             // a virtual copy named before its photo moves no exposure to another position

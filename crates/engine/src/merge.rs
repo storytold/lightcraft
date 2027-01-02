@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 
-use lightcraft_catalog::{PhotoId, Source};
+use lightcraft_catalog::{Op, PhotoId, Source};
 use lightcraft_develop::DevelopSettings;
 use lightcraft_merge::pano::{MAX_MEGAPIXELS, MIN_MEGAPIXELS};
 use lightcraft_merge::{Deghost, Frame, HdrOptions, PanoOptions, Projection};
@@ -165,6 +165,8 @@ pub struct MergeOutput {
     pub crop: Option<[f64; 4]>,
     /// Statistics for the caller (exposures, alignment, projection, …).
     pub info: Value,
+    /// Which of the job's sources the DNG's metadata, capture time included, comes from.
+    pub metadata_from: usize,
 }
 
 pub type ProgressFn<'a> = dyn Fn(f32, &str) -> bool + Sync + 'a;
@@ -344,12 +346,15 @@ impl MergeJob {
         };
         // the reference frame's lens corrections (HDR); panoramas carry none
         let mut lens = Vec::new();
+        // the source whose metadata the DNG carries (its index)
+        let metadata_from;
         let (image, color, orientation, metadata, baseline, samples, crop, mut info, ghost) = match &self.kind {
             MergeKind::Hdr { hdr } => {
                 let frames = self.load(load, &check, progress, (0.0, 0.3))?;
                 let p = sub(0.3, 0.9);
                 let mut r = lightcraft_merge::merge_hdr(frames, hdr, &p).map_err(err)?;
                 lens = std::mem::take(&mut r.lens);
+                metadata_from = r.reference;
                 let info = json!({
                     "reference": self.sources[r.reference].0.0,
                     "ev": r.ev, "evExif": r.ev_exif,
@@ -369,6 +374,7 @@ impl MergeJob {
                 let check = |mp, used: &[usize]| check_decoded(pano, frame_px, mp, used, &scale, memory, self.preview.is_some());
                 let r = lightcraft_merge::pano::stitch_with_registered(frames, &fit, &p, &check).map_err(err)?;
                 let info = pano_info(&r, &self.sources, 1, pano, &fit, &scale, memory);
+                metadata_from = r.used.first().copied().unwrap_or(0);
                 (
                     r.image,
                     r.color,
@@ -396,6 +402,7 @@ impl MergeJob {
                 // every bracket had the same curve, or none
                 let response_curve = results.iter().any(|r| r.response.is_some());
                 let linear_reason = results.iter().find_map(|r| r.linear).map(lightcraft_merge::response::Linear::code);
+                let references: Vec<usize> = results.iter().map(|r| r.reference).collect();
                 let mut merged = Vec::new();
                 for r in results {
                     let mut f = Frame {
@@ -424,6 +431,9 @@ impl MergeJob {
                 info["bracket"] = json!(b);
                 info["responseCurve"] = json!(response_curve);
                 info["linearReason"] = json!(linear_reason);
+                // the reference frame of the first bracket in the panorama
+                let first = r.used.first().copied().unwrap_or(0);
+                metadata_from = first * b + references.get(first).copied().unwrap_or(0);
                 (
                     r.image,
                     r.color,
@@ -455,7 +465,7 @@ impl MergeJob {
             None => None,
         };
         progress(1.0, "Done");
-        Ok(MergeOutput { dng, preview, crop, info })
+        Ok(MergeOutput { dng, preview, crop, info, metadata_from })
     }
 }
 
@@ -1013,6 +1023,7 @@ impl Session {
                 .map_err(|e| EngineError::Other(format!("could not write the merged DNG next to {first}: {e}")))?
                 .to_string_lossy()
                 .to_string();
+            let commit0 = self.commits();
             let report = match crate::import::import(self, std::slice::from_ref(&path), crate::import::ImportMode::Add) {
                 Ok(report) => report,
                 Err(e) => {
@@ -1021,6 +1032,10 @@ impl Session {
                 }
             };
             if let Some(id) = report.imported.first().copied().map(PhotoId) {
+                self.take_capture_time(id, job, out.metadata_from)?;
+                // one undo step with the import, so that Undo doesn't leave the photo with the file's time
+                let steps = usize::try_from(self.commits().wrapping_sub(commit0)).unwrap_or(usize::MAX);
+                self.merge_undo(steps, "Add 1 Photo");
                 (id, path, false)
             } else {
                 let _ = std::fs::remove_file(&path);
@@ -1051,6 +1066,26 @@ impl Session {
         info["bytes"] = json!(out.dng.len());
         info["reused"] = json!(reused);
         Ok(info)
+    }
+
+    /// Give the new merge result `id` the capture time the library has for the job's source `from`, whose metadata it has:
+    /// one corrected with Edit Capture Time, or read from a sidecar, is not in the file the merge read (issue #7786).
+    /// Nothing changes when that source has left the library or has no time there that reads as a date.
+    fn take_capture_time(&mut self, id: PhotoId, job: &MergeJob, from: usize) -> Result<()> {
+        let Some(source) = job.sources.get(from).map(|(id, _)| *id) else { return Ok(()) };
+        let time_of = |id| self.catalog.photo(id).and_then(|p| p.captured.clone());
+        let Some(captured) = time_of(source).filter(|c| lightcraft_catalog::dates::iso_seconds(c).is_some()) else { return Ok(()) };
+        if time_of(id).as_ref() == Some(&captured) {
+            return Ok(());
+        }
+        let op = Op::SetCaptured { id, captured: Some(captured) };
+        self.commit("Edit Capture Time", op.clone())?;
+        self.own_captured([id]);
+        // the app finishes a merge outside any command, which would write the sidecar
+        if self.depth == 0 && self.xmp.auto_write {
+            self.auto_write_sidecars(&[op]);
+        }
+        Ok(())
     }
 
     /// Plan, run and finish a merge synchronously (CLI, MCP, control channel).

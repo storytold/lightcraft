@@ -1093,7 +1093,13 @@ mod tests {
 
         assert!(
             finish_preview
-                .send(Ok(MergeOutput { dng: Vec::new(), preview: Some(lightcraft_raster::Rgba8::new(1, 1)), crop: None, info: Value::Null }))
+                .send(Ok(MergeOutput {
+                    dng: Vec::new(),
+                    preview: Some(lightcraft_raster::Rgba8::new(1, 1)),
+                    crop: None,
+                    info: Value::Null,
+                    metadata_from: 0,
+                }))
                 .is_ok()
         );
         poll(&mut app, &ctx);
