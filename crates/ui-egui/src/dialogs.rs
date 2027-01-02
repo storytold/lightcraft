@@ -663,7 +663,9 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
         dialog = dialog
             .first_place(egui::pos2(screen.center().x, screen.top() + top), egui::Align2::CENTER_TOP)
             .resizable(true)
-            .overlay(|overlay| overlay.size(size));
+            // A size the user dragged to is kept, but fitted to the room the window has while it is smaller
+            // than that, and restored when the room returns: controls never sit outside a shrunk window.
+            .overlay(|overlay| overlay.size(size).fit_saved_layer_size_to_room(true));
     }
     // A covered dialog takes no keys: its focused field must not read the Escape or the typing meant for what covers it.
     let withheld: Vec<egui::Event> = if raw_blocked {

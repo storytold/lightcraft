@@ -84,5 +84,46 @@ fn typing_in_the_filter_does_not_resize_the_dialog() {
     h.key_press(egui::Key::Escape);
     h.run_steps(8);
     assert!(!h.state().widgets.iter().any(|(id, _)| id.starts_with("settingsFound:")), "Escape empties the filter, so nothing is listed");
+    // (the page is registered only where a tab's own content is drawn, not where what the filter found is)
+    assert!(h.state().widgets.iter().any(|(id, _)| id == "settings:page"), "Escape restores the tab's page");
     assert_controls_inside(&h, "the filter cleared");
+}
+
+/// A size the user dragged to is kept, and fitted to the window while it is smaller than that: the controls
+/// stay inside a shrunk app window, and the dragged size comes back when the room does.
+#[test]
+fn a_dragged_size_is_fitted_to_a_smaller_window_and_restored() {
+    let mut h = harness();
+    h.state_mut().run("app.settings", serde_json::json!({ "tab": "general" })).expect("Settings opens");
+    h.run_steps(8);
+    let opened = dialog_window(&h);
+    // Drag the bottom right corner outwards, as the user does.
+    let grip = opened.max - vec2(2.0, 2.0);
+    let to = grip + vec2(120.0, 60.0);
+    h.event(egui::Event::PointerMoved(grip));
+    h.run_steps(2);
+    h.event(egui::Event::PointerButton { pos: grip, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    h.run_steps(2);
+    h.event(egui::Event::PointerMoved(to));
+    h.run_steps(2);
+    h.event(egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.run_steps(8);
+    let dragged = dialog_window(&h);
+    assert!(
+        dragged.width() > opened.width() + 50.0 && dragged.height() > opened.height() + 20.0,
+        "the drag resized Settings from {opened:?} to {dragged:?}"
+    );
+    // The same session: the app window shrinks below the dragged size.
+    let small = vec2(dragged.width() - 150.0, dragged.height() - 100.0);
+    h.set_size(small);
+    h.run_steps(10);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, small);
+    let fitted = dialog_window(&h);
+    assert!(screen.contains_rect(fitted), "Settings {fitted:?} runs off the shrunk window {screen:?}");
+    assert_controls_inside(&h, "the window shrunk");
+    // And when the room returns, so does the size the user dragged to.
+    h.set_size(vec2(1500.0, 950.0));
+    h.run_steps(10);
+    assert_same_size(dragged, dialog_window(&h), "the room returning");
+    assert_controls_inside(&h, "the room returned");
 }
