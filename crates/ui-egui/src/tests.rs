@@ -57,6 +57,7 @@ mod focus_point;
 mod folder_drop;
 mod folder_move_message;
 mod fullscreen_cursor;
+mod gesture_photo;
 mod gpu_warm_up;
 mod grading;
 mod grid;

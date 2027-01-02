@@ -289,6 +289,8 @@ impl LightcraftApp {
             next_widget_hits: vec![],
             gesture: None,
             crop_owner: None,
+            press: None,
+            frame_photo: None,
             wb_loupe: Default::default(),
             space_hand: None,
             brush_live: None,
@@ -438,14 +440,24 @@ impl LightcraftApp {
 
     /// End a Brush stroke being painted, if one is: what already went to the photo stays (its undo step is
     /// closed), what didn't is dropped. The pointer still held paints nothing more until it is let go.
-    /// Other gestures are left alone.
+    /// Other gestures are left alone, and so is an interaction another client began since.
     pub(crate) fn cancel_brush_gesture(&mut self) {
-        let Some(crate::panels::detail::Gesture::Brush { live, .. }) = &self.gesture else { return };
-        let went_live = live.is_some();
+        let Some(crate::panels::detail::Gesture::Brush { step, .. }) = &self.gesture else { return };
+        let still_open = step.is_some() && *step == self.session.interaction_serial();
         self.gesture = None;
         self.brush_live = None;
-        if went_live {
+        if still_open {
             self.end_drag();
+        }
+    }
+
+    /// End the stroke being drawn, if one is: a Brush one as [`LightcraftApp::cancel_brush_gesture`] does, a Remove or
+    /// Red Eye one adds nothing.
+    pub(crate) fn drop_stroke(&mut self) {
+        use crate::panels::detail::Gesture;
+        self.cancel_brush_gesture();
+        if matches!(self.gesture, Some(Gesture::Spot { .. } | Gesture::Eye { .. })) {
+            self.gesture = None;
         }
     }
 

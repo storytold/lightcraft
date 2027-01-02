@@ -110,10 +110,12 @@ pub(super) fn lens_blur_brush_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui
                 record_pressure(pressure, points.len(), force);
                 points.push(n);
             }
+            // a stroke starts with a press, not part-way through a drag begun on another photo
+            _ if !(resp.drag_started() || resp.clicked()) => {}
             _ => {
                 let mut pressure = Vec::new();
                 record_pressure(&mut pressure, 0, force);
-                app.gesture = Some(Gesture::Brush { points: vec![n], pressure, live: None });
+                app.gesture = Some(Gesture::Brush { points: vec![n], pressure, live: None, step: None });
             }
         }
     }

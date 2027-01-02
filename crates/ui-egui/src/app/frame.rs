@@ -493,6 +493,7 @@ impl LightcraftApp {
         // (a view set without a command, as `ui.set` does) before the keys and the panels, which act on the selection
         // (a failed save is told once, by `save_status`)
         let _ = panels::compare::deselect_hidden(self);
+        self.frame_photo = self.session.active().map(|id| (self.session.library_generation(), id.0));
         if self.fonts_ready && !updates_ui::blocks_input(self) {
             shortcuts::handle(self, ctx);
         }

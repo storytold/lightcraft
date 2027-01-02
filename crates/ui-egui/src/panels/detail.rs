@@ -91,6 +91,8 @@ pub enum Gesture {
         /// A stroke whose effect shows while painting: when (app time) it last went to the photo and
         /// how many points it had then; `None` until it first does (its undo step is open meanwhile).
         live: Option<(f64, usize)>,
+        /// The interaction (its serial) a live stroke's undo step is.
+        step: Option<u64>,
     },
     /// A primary press with a Remove brush, with its library, photo and brush mode.
     Spot {
@@ -241,8 +243,10 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // another crop): a texture's whole-pixel size is a little off the exact aspect, and the crop
     // tool's overlays need the frame's own geometry.
     let display_aspect = visible_texture_aspect.filter(|a| !crop_tool && (a / aspect - 1.0).abs() > 0.02).unwrap_or(aspect);
-    let resp = ui.interact(canvas, egui::Id::unique("loupe"), Sense::click_and_drag());
+    let mut resp = ui.interact(canvas, egui::Id::unique("loupe"), Sense::click_and_drag());
     announce_photo(app, &resp, &photo);
+    leave_press_behind(app, ui, &mut resp, id);
+    let open_before = app.session.interaction_serial();
     let mut target_rect = fit_rect(main_area, display_aspect, app.ui.zoom, native, ppp, app.ui.pan);
     let mut img_rect = animated_rect(ui.ctx(), &mut app.ui.zoom_anim, target_rect);
     let in_pane = |pane: Rect, image: Rect| image.translate(pane.center() - main_area.center());
@@ -494,6 +498,110 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         photo.preview_only.as_deref().inspect(|why| preview_only_pill(ui, canvas, why));
     }
     loupe_context_menu(app, ui, &resp, id, &painted_at);
+    note_press_step(app, open_before);
+}
+
+/// An edit opened in this pass (before it, `open_before` was) is the press's own: the loupe's tools opened it, as other
+/// clients' commands run between passes.
+fn note_press_step(app: &mut LightcraftApp, open_before: Option<u64>) {
+    let open = app.session.interaction_serial();
+    if !app.drawing_offscreen
+        && open.is_some()
+        && open != open_before
+        && let Some(press) = &mut app.press
+    {
+        press.step = open;
+    }
+}
+
+/// A mouse press the loupe follows ([`leave_press_behind`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Press {
+    /// The photo (library generation and id) it was made on.
+    photo: (u64, u64),
+    button: egui::PointerButton,
+    /// The button was let go in an earlier pass: only the gesture it began can be left.
+    over: bool,
+    /// The interaction (its serial) its gesture opened last.
+    step: Option<u64>,
+}
+
+/// A press belongs to the photo it went down on. Once another photo is active, the gesture it began is dropped
+/// (what a drag already did to its own photo stays, as one undo step) and it starts no other: neither its click
+/// nor its drag or release reaches the new photo. Crop and histogram drags know their own photo, and the hand
+/// goes on panning.
+fn leave_press_behind(app: &mut LightcraftApp, ui: &egui::Ui, resp: &mut egui::Response, id: PhotoId) {
+    // a headless screenshot's frame has no pointer: it would take the held button for a release
+    if app.drawing_offscreen {
+        return;
+    }
+    let here = (app.session.library_generation(), id.0);
+    let last = app.press;
+    let (pressed, released, down, holding) = ui.input(|i| {
+        use egui::PointerButton::{Middle, Primary, Secondary};
+        let p = &i.pointer;
+        let pressed = [Primary, Secondary, Middle].into_iter().find(|b| p.button_pressed(*b));
+        let holding = last.is_some_and(|l| !l.over && p.button_down(l.button) && !p.button_pressed(l.button));
+        (pressed, p.any_released(), p.any_down(), holding)
+    });
+    let held = down || released;
+    // another button pressed while the first is held belongs to the first one's press. (the photo as the frame began: a
+    // keyboard step in this same frame has run since the button went down)
+    let fresh = pressed.filter(|_| !holding).map(|button| Press { photo: app.frame_photo.unwrap_or(here), button, over: false, step: None });
+    // a stroke whose tool was put away before the release never saw it: once its press has ended, or another begins,
+    // it is over. (a brush stroke that shows on the photo stays there: its undo step is closed)
+    let ended = last.is_some_and(|l| l.over || !held);
+    if ended || (fresh.is_some() && !released) {
+        app.drop_stroke();
+    }
+    // so is a live brush stroke whose undo step was ended, or replaced by another client's edit
+    if matches!(app.gesture, Some(Gesture::Brush { live: Some(_), step, .. }) if step != app.session.interaction_serial()) {
+        app.cancel_brush_gesture();
+    }
+    // a release in the same frame as a new press ends the older one, which is judged first
+    let judged_first = released && last.is_some_and(|l| !l.over);
+    if fresh.is_some() && !judged_first {
+        app.press = fresh;
+    }
+    if let Some(left) = app.press.filter(|p| p.photo != here) {
+        use egui::response::Flags;
+        resp.flags.remove(Flags::CLICKED | Flags::DRAG_STARTED | Flags::DRAG_STOPPED);
+        // a picked gradient draws nothing with this press either
+        ui.data_mut(|d| {
+            d.remove::<Pos2>(gradient_press());
+            if held {
+                d.insert_temp(gradient_wait_release(), true);
+            }
+        });
+        let drop = !matches!(
+            app.gesture,
+            None | Some(
+                Gesture::CropHandle { .. }
+                    | Gesture::CropPan { .. }
+                    | Gesture::CropNewBox { .. }
+                    | Gesture::CropRotate { .. }
+                    | Gesture::HistogramDrag { .. }
+            )
+        );
+        if drop {
+            app.gesture = None;
+            app.brush_live = None;
+            // (picking a photo ends the drag itself; any other way of getting here must not leave it open. An edit
+            // another client opened is that client's to end)
+            if left.step.is_some() && left.step == app.session.interaction_serial() {
+                app.end_drag();
+            }
+        }
+    }
+    if fresh.is_some() && judged_first {
+        app.press = fresh;
+    }
+    if !held {
+        app.press = None;
+    } else if !down && let Some(press) = &mut app.press {
+        // (its tool sees the release later in this pass)
+        press.over = true;
+    }
 }
 
 /// Names the loupe for screen readers as the grid names the same photo (file, rating, flag, label), not

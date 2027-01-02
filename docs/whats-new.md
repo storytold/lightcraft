@@ -631,6 +631,12 @@
   question and **Cancel** at the second dropped the photos that still waited to be imported, for example ones opened from
   Finder, without a word. They are imported now (issue #6948).
 
+### A stroke stays on the photo it began on
+- If the active photo changes while the mouse button is still down, for example with an arrow key, what you were
+  drawing or dragging on the photo is dropped instead of landing on the next one: a Remove or Red Eye stroke, a
+  spot, mask handle, guide or straighten line. What a drag had already changed on its own photo stays, as one undo
+  step (#7085).
+
 ### Opening a library after an update leaves online-only originals in the cloud
 - An update that changes how raws are decoded or how camera looks are fitted renews the Smart Previews made before it
   when the library opens. That downloaded originals a cloud folder keeps online only. Now their older Smart Previews
