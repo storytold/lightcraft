@@ -567,14 +567,18 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
         out.label = Some(ColorLabel::parse(l.trim()));
         out.label_text = Some(l.trim().to_string());
     }
-    let full =
-        d.lc_settings.as_deref().and_then(|j| serde_json::from_str::<Value>(j).ok()).and_then(|v| DevelopSettings::from_untrusted_json(&v).ok());
+    let full = d
+        .lc_settings
+        .as_deref()
+        .and_then(|j| serde_json::from_str::<Value>(j).ok())
+        .and_then(|v| DevelopSettings::from_untrusted_json_raw_mask_ids(&v).ok());
     out.develop = match full {
         Some(mut s) => {
-            // (first: the curves' copy knows its masks by the shapes they have here)
+            // (first: the curves' and mixers' copies know their masks by the shapes and ids they have here)
             whole_photo::restore(&mut s);
             out.warnings.extend(mask_curves::restore(&mut s, &d.properties));
             out.warnings.extend(mask_mixers::restore(&mut s, &d.properties));
+            s.ensure_unique_mask_ids();
             Some(DevelopPatch::Full(Box::new(s)))
         }
         None if crate::crs::has_adjustments(&d.properties) => {

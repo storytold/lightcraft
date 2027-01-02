@@ -130,8 +130,16 @@ impl DevelopSettings {
     }
 
     /// [`Self::from_json`] for settings from outside the app, such as a sidecar's `lc:settings`
-    /// (issue #2555): kept in range as [`Self::merged`] keeps them.
+    /// (issue #2555): kept in range as [`Self::merged`] keeps them, with duplicate mask ids renumbered.
     pub fn from_untrusted_json(v: &Value) -> Result<DevelopSettings, serde_json::Error> {
+        let mut s = Self::from_untrusted_json_raw_mask_ids(v)?;
+        s.ensure_unique_mask_ids();
+        Ok(s)
+    }
+
+    /// [`Self::from_untrusted_json`] before duplicate mask ids are renumbered, so sidecar recovery
+    /// can match `lcKeep` backups by their original mask ids before calling [`Self::ensure_unique_mask_ids`].
+    pub fn from_untrusted_json_raw_mask_ids(v: &Value) -> Result<DevelopSettings, serde_json::Error> {
         let mut s = DevelopSettings::from_json(v)?;
         s.keep_in_range(&DevelopSettings::default());
         Ok(s)
@@ -170,7 +178,35 @@ impl DevelopSettings {
             out.wb.scale = WbScale::Legacy;
         }
         out.keep_in_range(self);
+        out.ensure_unique_mask_ids();
         Ok(out)
+    }
+
+    /// Give any mask whose `id` duplicates an earlier mask's a fresh unused id (`>= 1`),
+    /// preserving the first mask with each id.
+    pub fn ensure_unique_mask_ids(&mut self) {
+        if self.masks.len() < 2 {
+            return;
+        }
+        let mut seen = std::collections::HashSet::with_capacity(self.masks.len());
+        if self.masks.iter().all(|m| seen.insert(m.id)) {
+            return;
+        }
+        let mut used: std::collections::HashSet<u32> = self.masks.iter().map(|m| m.id).collect();
+        let mut next = used.iter().copied().max().and_then(|m| m.checked_add(1)).unwrap_or(1);
+        used.extend(self.lens_blur.focus_mask);
+        seen.clear();
+        for mask in &mut self.masks {
+            if !seen.insert(mask.id) {
+                while next == 0 || used.contains(&next) {
+                    next = next.checked_add(1).unwrap_or(1);
+                }
+                mask.id = next;
+                used.insert(next);
+                seen.insert(next);
+                next = next.checked_add(1).unwrap_or(1);
+            }
+        }
     }
 
     /// What crs XMP import does to the values it reads, for settings that arrive as JSON (presets, `develop.merge`,
@@ -188,12 +224,12 @@ impl DevelopSettings {
         self.negative = self.negative.sanitized();
         for mask in &mut self.masks {
             mask.mixer = mask.mixer.clamped();
+            mask.curve = std::mem::take(&mut mask.curve).clamped();
         }
         let c = &mut self.curve;
-        let masks = self.masks.iter_mut().map(|m| &mut m.curve);
-        let local = masks.flat_map(|c| [&mut c.master, &mut c.red, &mut c.green, &mut c.blue]);
-        for p in [&mut c.master, &mut c.red, &mut c.green, &mut c.blue].into_iter().chain(local).flatten() {
-            *p = lightcraft_geom::Point::new(p.x.clamp(0.0, 1.0), p.y.clamp(0.0, 1.0));
+        let clamp = |v: f64| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        for p in [&mut c.master, &mut c.red, &mut c.green, &mut c.blue].into_iter().flatten() {
+            *p = lightcraft_geom::Point::new(clamp(p.x), clamp(p.y));
         }
         let g = &mut self.crop.geometry;
         g.angle = if g.angle.is_finite() { g.angle.clamp(-45.0, 45.0) } else { 0.0 };
@@ -1004,6 +1040,37 @@ mod tests {
         let next = s.next_mask_id();
         assert!(!s.masks.iter().any(|m| m.id == next), "{next}");
         assert_eq!(next, 2);
+    }
+
+    #[test]
+    fn ensure_unique_mask_ids_renumbers_duplicates_without_overflow() {
+        let with_ids =
+            |ids: &[u32]| DevelopSettings { masks: ids.iter().map(|&id| Mask { id, ..Default::default() }).collect(), ..Default::default() };
+        let ids_of = |s: &DevelopSettings| s.masks.iter().map(|m| m.id).collect::<Vec<_>>();
+
+        for (before, after) in [
+            (&[1, 1][..], &[1, 2][..]),
+            (&[2, 2, 3][..], &[2, 4, 3][..]),
+            (&[u32::MAX, u32::MAX, 1][..], &[u32::MAX, 2, 1][..]),
+            (&[0, 0][..], &[0, 1][..]),
+            (&[3, 1, 2][..], &[3, 1, 2][..]),
+        ] {
+            let mut s = with_ids(before);
+            s.ensure_unique_mask_ids();
+            assert_eq!(ids_of(&s), after, "input {before:?}");
+        }
+
+        let dup = with_ids(&[5, 5]).to_json();
+        assert_eq!(ids_of(&DevelopSettings::from_untrusted_json_raw_mask_ids(&dup).unwrap()), [5, 5]);
+        assert_eq!(ids_of(&DevelopSettings::from_untrusted_json(&dup).unwrap()), [5, 6]);
+        assert_eq!(ids_of(&DevelopSettings::default().merged(&json!({"masks": dup["masks"]})).unwrap()), [5, 6]);
+
+        let clamped = PointCurves {
+            master: vec![lightcraft_geom::Point::new(-0.5, 1.5), lightcraft_geom::Point::new(f64::NAN, f64::INFINITY)],
+            ..Default::default()
+        }
+        .clamped();
+        assert_eq!(clamped.master, [lightcraft_geom::Point::new(0.0, 1.0), lightcraft_geom::Point::new(0.0, 0.0)]);
     }
 
     /// The Edit panel marks a section that holds a change from the photo's starting settings (issue #5674), and only

@@ -953,6 +953,15 @@ impl PointCurves {
             _ => None,
         }
     }
+
+    /// Keep every control point inside 0..1 (non-finite coordinates become 0).
+    pub fn clamped(mut self) -> Self {
+        let clamp = |v: f64| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        for p in [&mut self.master, &mut self.red, &mut self.green, &mut self.blue].into_iter().flatten() {
+            *p = Point::new(clamp(p.x), clamp(p.y));
+        }
+        self
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
