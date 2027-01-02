@@ -542,11 +542,13 @@ impl Catalog {
 }
 
 /// What a raw and the JPEG beside it have in common: their folder ([`crate::query::folder_key`]) and their file name (it
-/// may hold a backslash, except on Windows) without its extension, in lower case.
+/// may hold a backslash, except on Windows; so may a folder's) without its extension, in lower case.
 fn shot_of(path: &str) -> Option<(String, String)> {
     let (folder, name) = path.split_at(path.rfind(std::path::is_separator).map_or(0, |i| i + 1));
     let (stem, _) = name.rsplit_once('.')?;
-    Some((crate::query::folder_key(folder), stem.to_lowercase()))
+    // `folder_key` reads a backslash as a separator; off Windows it is a letter of a name (a path has no NUL to mix up)
+    let folder = if cfg!(windows) { folder.to_string() } else { folder.replace('\\', "\0") };
+    Some((crate::query::folder_key(&folder), stem.to_lowercase()))
 }
 
 /// A photo in a capture run: capture second, file name, id, shutter seconds, EV.
@@ -1012,6 +1014,11 @@ mod tests {
         assert_eq!(shot_of("/p/trip/A.NEF"), shot_of("/p/trip/a.jpg"));
         assert_eq!(shot_of("/p/trip/A.NEF") == shot_of("/p/trip\\a.jpg"), cfg!(windows));
         assert_eq!(shot_of("/p/trip/A.NEF") == shot_of("/p/Trip/A.jpg"), cfg!(windows), "only Windows ignores a folder's case");
+        assert_eq!(
+            shot_of("/p/trip/day/A.NEF") == shot_of("/p/trip\\day/A.jpg"),
+            cfg!(windows),
+            "only Windows reads a backslash in a folder as a separator"
+        );
     }
 
     #[test]
