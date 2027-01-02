@@ -91,14 +91,12 @@ pub(super) fn view_rules(s: &Session) -> lightcraft_catalog::Filter {
             // nothing there, and mustn't cost the filter bar's settings
             let album_missing = base.missing.clone();
             let album_kind = base.kind;
-            // The view shows what matches the album's own search as well as the bar's, and its
-            // keyword and person as well as the bar's: all of them go on in the search text.
+            // The view shows what matches the album's own search and keyword as well as the bar's:
+            // all of them go on in the search text.
             let mut search = vec![base.text.clone()];
-            for (field, own, bar) in [("keyword", &base.keyword, &s.filter.keyword), ("person", &base.person, &s.filter.person)] {
-                // (a search has no way to write a name with a quote in it)
-                if let Some(own) = own.as_ref().filter(|own| bar.as_ref().is_some_and(|bar| bar != *own) && !own.contains('"')) {
-                    search.push(format!("{field}:\"{own}\""));
-                }
+            // (a search has no way to write a name with a quote in it)
+            if let Some(own) = base.keyword.as_ref().filter(|own| s.filter.keyword.as_ref().is_some_and(|bar| bar != *own) && !own.contains('"')) {
+                search.push(format!("keyword:\"{own}\""));
             }
             search.push(s.filter.text.clone());
             // Both filters are stored state. Either can contain a missing field
