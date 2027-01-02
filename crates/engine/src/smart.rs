@@ -332,7 +332,7 @@ const FACTS_MAX: usize = 512 * 1024 * 1024;
 const FILE_MAX: usize = 1024 * 1024 * 1024;
 
 /// Check framing and declared facts without decoding JPEG pixels or copying matte planes.
-fn compatible_header(path: &Path, compatibility: Compatibility) -> bool {
+pub(super) fn compatible_header(path: &Path, compatibility: Compatibility) -> bool {
     compatible_facts(path, compatibility).unwrap_or(false)
 }
 
@@ -1405,7 +1405,9 @@ pub fn load(path: &Path) -> Result<crate::media::DecodedSource, String> {
 fn load_proxy(path: &Path, compatibility: Compatibility) -> Result<crate::media::DecodedSource, String> {
     use std::io::Read;
     let file = crate::read_file::open_regular(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let len = file.metadata().map_err(|e| e.to_string())?.len();
+    let metadata = file.metadata().map_err(|e| e.to_string())?;
+    let len = metadata.len();
+    let proxy_identity = metadata.modified().ok().map(|modified| (len, modified));
     if len > FILE_MAX as u64 {
         return Err("smart preview exceeds the file-size budget".into());
     }
@@ -1426,6 +1428,7 @@ fn load_proxy(path: &Path, compatibility: Compatibility) -> Result<crate::media:
         infrared: false,
         lens: None,
         from_proxy: true,
+        proxy_identity,
         reduced: false,
         profiles: 0,
         read_from: None,
