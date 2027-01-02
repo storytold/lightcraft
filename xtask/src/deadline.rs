@@ -1055,14 +1055,22 @@ fn cargo_test_binary(metadata: Command, exe: &Path) -> Option<PathBuf> {
 }
 
 /// Whether cargo built `exe` as a test binary rather than an app, which it puts in the same directory
-/// under the same kind of name: `<profile>/.fingerprint/<package>-<hash>/`, with the hash of the
-/// executable's own name, holds a `test-…` file.
+/// under the same kind of name, `<crate>-<hash>`: `<profile>/.fingerprint/<package>-<hash>/` holds a
+/// `test-<kind>-<target>` file for that crate. The whole file name counts, so another file with a test's hash isn't one.
 fn is_test_build(exe: &Path) -> Option<bool> {
-    let hash = |name: &std::ffi::OsStr| name.to_str().and_then(|n| n.rsplit_once('-')).map(|(_, hash)| hash.to_owned());
-    let own = hash(exe.file_stem()?)?;
+    let (krate, hash) = exe.file_name()?.to_str()?.strip_suffix(std::env::consts::EXE_SUFFIX)?.rsplit_once('-')?;
+    let of_crate = |file: &str| {
+        let target = file.strip_prefix("test-")?;
+        let name = ["lib-", "bin-", "integration-test-", "example-", "bench-"].iter().find_map(|kind| target.strip_prefix(kind))?;
+        Some(name.replace('-', "_") == krate)
+    };
     let builds = exe.parent()?.parent()?.join(".fingerprint").read_dir().ok()?.flatten();
-    let mut files = builds.filter(|b| hash(&b.file_name()).as_ref() == Some(&own)).filter_map(|b| b.path().read_dir().ok()).flatten().flatten();
-    Some(files.any(|f| f.file_name().to_string_lossy().starts_with("test-")))
+    let mut files = builds
+        .filter(|b| b.file_name().to_str().and_then(|n| n.rsplit_once('-')).is_some_and(|(_, h)| h == hash))
+        .filter_map(|b| b.path().read_dir().ok())
+        .flatten()
+        .flatten();
+    Some(files.any(|f| f.file_name().to_str().and_then(of_crate) == Some(true)))
 }
 
 /// Whether `cmd` is a `cargo nextest` command.
@@ -1487,13 +1495,14 @@ mod tests {
         let dir = scratch("list-left");
         let (hung, cut) = (dir.join("hung"), dir.join("cut"));
         let (hung_sleep, cut_sleep) = (Lifeline::new(&hung), Lifeline::new(&cut));
-        let script = format!("sleep 300 3>'{}' & exit 0", hung.display());
+        // (the script opens the pipe before it goes on: a sleep killed before it opened its own end never started)
+        let script = format!("exec 3>'{}'; sleep 300 & exit 0", hung.display());
         let t = Instant::now();
         assert!(list_tests(sh(&script), Duration::from_secs(1), LIST_MAX_BYTES).is_none(), "its output never ended");
         assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
         assert!(hung_sleep.ends(), "the sleep holding its output was killed");
         // the same when the output is cut short
-        let script = format!("sleep 300 3>'{}' & i=0; while [ $i -lt 1000 ]; do echo \"t$i: test\"; i=$((i+1)); done; exit 0", cut.display());
+        let script = format!("exec 3>'{}'; sleep 300 & i=0; while [ $i -lt 1000 ]; do echo \"t$i: test\"; i=$((i+1)); done; exit 0", cut.display());
         assert!(list_tests(sh(&script), MIN, 1000).is_some_and(|l| l.cut));
         assert!(cut_sleep.ends(), "the sleep of a cut list was killed");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1598,7 +1607,7 @@ mod tests {
     }
 
     /// A test can print a line like cargo's too. Whatever program it names, the timeout report's `--list`
-    /// starts only the test binaries cargo built: not a script, nor the app built beside them.
+    /// starts only the test binaries cargo built: not a script, the app built beside them, nor a file named with a test's hash.
     #[cfg(unix)]
     #[test]
     fn only_a_test_binary_cargo_built_is_started_for_the_report() {
@@ -1623,7 +1632,16 @@ mod tests {
             }}
             #[test] fn hangs() {{ hang() }}
             #[test] fn names_a_helper() {{ print(Path::new({helper:?})); hang() }}
-            #[test] fn names_the_app() {{ print(&app()); hang() }}"
+            fn beside(name: impl Fn(&str, &str) -> String) -> PathBuf {{
+                let own = std::env::current_exe().unwrap();
+                let (krate, hash) = own.file_name().unwrap().to_str().unwrap().rsplit_once('-').unwrap();
+                let copy = own.with_file_name(name(krate, hash));
+                std::fs::copy({helper:?}, &copy).unwrap();
+                copy
+            }}
+            #[test] fn names_the_app() {{ print(&app()); hang() }}
+            #[test] fn names_a_copy() {{ print(&beside(|_, hash| format!(\"helper-{{hash}}\"))); hang() }}
+            #[test] fn names_a_backup() {{ print(&beside(|krate, hash| format!(\"{{krate}}-{{hash}}.old\"))); hang() }}"
         );
         std::fs::write(dir.join("tests/it.rs"), tests).unwrap();
         let cargo = |args: &[&str]| {
@@ -1641,11 +1659,13 @@ mod tests {
             (err, shown.join("\n"))
         };
         std::thread::scope(|s| {
-            let runs = ["hangs", "names_a_helper", "names_the_app"].map(|test| s.spawn(move || timed_out(test)));
-            let [own, helped, app] = runs.map(|run| run.join().unwrap());
+            let runs = ["hangs", "names_a_helper", "names_the_app", "names_a_copy", "names_a_backup"].map(|test| s.spawn(move || timed_out(test)));
+            let [own, helped, app, copy, backup] = runs.map(|run| run.join().unwrap());
             assert!(own.1.contains("no result from 1 other test(s) of 1") && own.1.contains(": hangs"), "cargo's own line: {own:?}");
             assert!(helped.0.ends_with(&format!("decoy ({})", helper.display())), "the test's line was read: {helped:?}");
             assert!(app.0.contains("decoy (") && app.0.contains("/app-"), "the test's line was read: {app:?}");
+            assert!(copy.0.contains("/helper-"), "the test's line was read: {copy:?}");
+            assert!(backup.0.ends_with(".old)"), "the test's line was read: {backup:?}");
         });
         assert!(!helper_ran.exists(), "the script was started");
         assert!(!app_ran.exists(), "the app was started");
