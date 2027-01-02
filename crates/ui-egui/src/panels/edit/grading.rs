@@ -480,7 +480,7 @@ fn wheel_swatch(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: PhotoId, (key
                 }
             }
         }
-        ui.separator();
+        crate::widgets::menu_divider(ui);
         let eyedropper = crate::panels::detail::host::IconGlyph(Icon::Picker);
         let pick = MenuItem::new(crate::i18n::tr("Pick Color from Photo")).icon(IconSpec::glyph(&eyedropper)).id_salt("photo").show(ui);
         if !eye_measuring(ui) {

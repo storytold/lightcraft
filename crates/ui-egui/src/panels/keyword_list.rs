@@ -704,7 +704,7 @@ fn menu(app: &mut LightcraftApp, ui: &mut egui::Ui, path: &str, selection: &[Pho
     if item(ui, "useAsShortcut", crate::i18n::tr("Use This as Keyword Shortcut"), true) {
         let _ = app.run("keyword.setShortcut", json!({"keywords": [path]}));
     }
-    ui.separator();
+    crate::widgets::menu_divider(ui);
     let some = !selection.is_empty();
     if item(ui, "add", crate::i18n::tr("Add to Selected Photos"), some) {
         let _ = app.run("photo.setMeta", json!({"addKeywords": [path]}));
@@ -716,7 +716,7 @@ fn menu(app: &mut LightcraftApp, ui: &mut egui::Ui, path: &str, selection: &[Pho
         super::left::browse_all_photos(app, true);
         let _ = app.run("library.filter", json!({"keyword": path}));
     }
-    ui.separator();
+    crate::widgets::menu_divider(ui);
     if item(ui, "purge", crate::i18n::tr("Purge Unused Keywords"), true) {
         let _ = app.run("keyword.purgeUnused", json!({}));
     }

@@ -795,7 +795,7 @@ fn curve_footer(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings,
                         for p in &presets {
                             if !p.builtin && !user_seen {
                                 user_seen = true;
-                                ui.separator();
+                                crate::widgets::menu_divider(ui);
                             }
                             let id = target.widget(&format!("Preset:{}", p.name));
                             let (r, ran) = preset_item(
@@ -826,7 +826,7 @@ fn curve_footer(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings,
                                 });
                             }
                         }
-                        ui.separator();
+                        crate::widgets::menu_divider(ui);
                         let shaped = current.as_deref() != Some("Linear");
                         if preset_item(ui, &target.widget("PresetMenu:save"), crate::i18n::tr("Save Point Curve…"), None, active, shaped).1 {
                             crate::panels::dialogs::prompt(
