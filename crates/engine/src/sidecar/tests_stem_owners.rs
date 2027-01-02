@@ -125,13 +125,15 @@ fn owners_among_some_photos_hold_nothing_of_the_rest() {
 #[test]
 fn an_arriving_file_owns_the_stem_sidecar_exactly_when_it_would_once_catalogued() {
     let (c, _) = library();
-    // the arrivals: the same names under an upper-case folder, so each shares its stem with the
-    // library's files (the key lower-cases the path) without being one of them
+    // the arrivals: the same names in the other letter case, so each shares its stem with the
+    // library's files without being one of them (a name without letters goes in an upper-case folder)
     let incoming: Vec<(String, MediaKind)> = PATHS
         .iter()
         .map(|p| {
             let (dir, name) = p.rsplit_once('/').unwrap_or(("", p));
-            (format!("{}/{name}", dir.to_uppercase()), kind_of(p))
+            let other: String = name.chars().map(|c| if c.is_ascii_lowercase() { c.to_ascii_uppercase() } else { c.to_ascii_lowercase() }).collect();
+            let dir = if other == name { dir.to_uppercase() } else { dir.to_string() };
+            (format!("{dir}/{other}"), kind_of(p))
         })
         .collect();
     // the library with these arrivals in it, the ids drawn in the order they arrive
@@ -182,6 +184,35 @@ fn an_arriving_file_owns_the_stem_sidecar_exactly_when_it_would_once_catalogued(
     for k in &all {
         assert_eq!(alone.owns(&incoming[*k].0), owns_once_catalogued(&only_arrivals, *k), "{} without a library", incoming[*k].0);
     }
+}
+
+/// Given a raw in `dcim` and a JPEG of the same name in `DCIM`, when those can be two folders, then each has its own
+/// stem sidecar. Names in one folder share it in any letter case.
+#[test]
+fn folders_that_differ_in_letter_case_have_their_own_stems_where_they_can_be_two() {
+    let folded = |path: &str, folders: bool| {
+        let mut key = path.to_string();
+        fold_key_case(&mut key, folders);
+        key
+    };
+    for (upper, lower, same_folder) in
+        [("/card/DCIM/IMG.xmp", "/card/dcim/IMG.xmp", "/card/DCIM/img.xmp"), ("/card/ÉTÉ/É.xmp", "/card/été/É.xmp", "/card/ÉTÉ/é.xmp")]
+    {
+        assert_ne!(folded(upper, false), folded(lower, false), "two folders");
+        assert_eq!(folded(upper, false), folded(same_folder, false), "two names in one folder");
+        assert_eq!(folded(upper, true), folded(lower, true), "one folder in any case");
+    }
+
+    // arriving together, and the raw in an earlier batch
+    let (raw, jpeg) = ("/card/dcim/IMG.NEF", "/card/DCIM/IMG.JPG");
+    let together = ImportStems::for_import(None, [(raw, MediaKind::Raw), (jpeg, MediaKind::Image)].into_iter());
+    assert!(together.owns(raw));
+    assert_eq!(together.owns(jpeg), !ONE_FOLDER_IN_ANY_CASE);
+    let mut earlier = StemRivals::default();
+    earlier.add([(raw, MediaKind::Raw)].into_iter());
+    assert_eq!(ImportStems::against(&earlier, [(jpeg, MediaKind::Image)].into_iter()).owns(jpeg), !ONE_FOLDER_IN_ANY_CASE);
+    // (a Windows path names one folder in any case, wherever the library is opened)
+    assert!(same_stem("C:\\DCIM\\IMG.NEF", "C:/dcim/IMG.JPG"));
 }
 
 /// The key written into a buffer (no allocation for a plain path) is the key: for every path

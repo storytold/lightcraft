@@ -16,7 +16,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
-use lightcraft_catalog::{MediaKind, Photo, PhotoId, Source};
+use lightcraft_catalog::{Photo, PhotoId, Source};
 use serde_json::Value;
 
 use crate::import::{ImportJob, ImportMode, ImportOptions, Prepared};
@@ -547,7 +547,7 @@ impl LightroomJob {
                 return Err(cancelled());
             }
             if p.original_is_file() && !(self.placeholder)(Path::new(&p.path)) {
-                self.import.stem_rivals.plan(&p.path, predicted_kind(p));
+                self.import.stem_rivals.plan(&p.path);
             }
         }
         Ok(())
@@ -574,7 +574,7 @@ impl LightroomJob {
             }
             masters += 1;
             let k = key(&p.path);
-            self.import.stem_rivals.consume(&p.path, || predicted_kind(p));
+            self.import.stem_rivals.consume(&p.path);
             if !self.seen.insert(k.clone()) {
                 continue;
             }
@@ -780,17 +780,6 @@ fn is_master(photo: &CatalogPhoto) -> bool {
     lightroom_catalog::number_for_job(&photo.image, "masterImage") == 0
 }
 
-/// Rank from the original's extension before probing it. Sidecar ranking only distinguishes
-/// raws from other media, including raws whose file probe can read only the embedded preview.
-fn predicted_kind(photo: &CatalogPhoto) -> MediaKind {
-    let ext = Path::new(&photo.path).extension().and_then(|ext| ext.to_str()).unwrap_or("");
-    let raw = [
-        "dng", "cr2", "cr3", "nef", "nrw", "arw", "sr2", "srf", "raf", "orf", "ori", "rw2", "rwl", "raw", "pef", "srw", "iiq", "crw", "mrw", "x3f",
-        "kdc", "mos", "erf", "3fr", "fff", "mef",
-    ];
-    if raw.iter().any(|candidate| ext.eq_ignore_ascii_case(candidate)) { MediaKind::Raw } else { MediaKind::Image }
-}
-
 fn options() -> ImportOptions {
     ImportOptions {
         mode: ImportMode::Add,
@@ -896,7 +885,7 @@ pub(crate) fn commit_prepared(s: &mut crate::Session, prepared: TestPrepared) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lightcraft_catalog::Op;
+    use lightcraft_catalog::{MediaKind, Op};
     use std::collections::BTreeMap;
 
     fn image(id: i64, extra: &[(&str, Value)]) -> BTreeMap<String, Value> {

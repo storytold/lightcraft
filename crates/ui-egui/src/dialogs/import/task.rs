@@ -4,35 +4,16 @@ use crate::{auto_import_undo_tag, strip_auto_import_undo_tag};
 
 /// Most files prepared in one frame in the browser build, the size of [`lightcraft_engine::import::batch_size`] there.
 /// The build has no worker, so [`lightcraft_engine::import::ImportJob::prepare_files`] runs on the UI thread, and a
-/// file may end with a thumbnail decode for Auto white balance. A frame prepares files one at a time (files that share
-/// a stem together, [`stem_groups`]) until [`FRAME_BUDGET`] is spent or this many are done, and the files of one frame
-/// join the catalog together.
+/// file may end with a thumbnail decode for Auto white balance. A frame prepares files one at a time until
+/// [`FRAME_BUDGET`] is spent or this many are done, and the files of one frame join the catalog together.
 #[cfg(target_arch = "wasm32")]
 const BATCH: usize = 8;
 
 /// Identifies one Auto Import while it tags its own undo steps (see [`ImportTask::undo_group`]).
 static NEXT_UNDO_GROUP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// `files` in groups that share a stem (the path without its extension, case-insensitive), in the order each group first
-/// appears. A group is prepared in one call, so a TIFF listed before its raw does not take the raw's stem sidecar: a
-/// later call can't take it back ([`lightcraft_engine::import::ImportJob::prepare_files`]).
-#[cfg(any(target_arch = "wasm32", test))]
-pub(super) fn stem_groups(files: Vec<String>) -> std::collections::VecDeque<Vec<String>> {
-    let mut groups: Vec<Vec<String>> = Vec::new();
-    let mut at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for f in files {
-        let key = std::path::Path::new(&f).with_extension("").to_string_lossy().to_lowercase();
-        let g = *at.entry(key).or_insert_with(|| {
-            groups.push(Vec::new());
-            groups.len() - 1
-        });
-        groups[g].push(f);
-    }
-    groups.into()
-}
-
 /// Time a frame may spend preparing files in the browser: under a 16.7 ms frame at 60 Hz, leaving room for drawing.
-/// A frame overruns it by at most one group of files; files that decode nothing take 8 per frame.
+/// A frame overruns it by at most one file; files that decode nothing take 8 per frame.
 #[cfg(target_arch = "wasm32")]
 const FRAME_BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
 
@@ -290,7 +271,7 @@ enum Runner {
     #[cfg(not(target_arch = "wasm32"))]
     Thread(std::sync::mpsc::Receiver<lightcraft_engine::import::Prepared>),
     #[cfg(target_arch = "wasm32")]
-    Inline { job: Box<lightcraft_engine::import::ImportJob>, queue: Vec<String>, files: Option<std::collections::VecDeque<Vec<String>>> },
+    Inline { job: Box<lightcraft_engine::import::ImportJob>, queue: Vec<String>, files: Option<std::collections::VecDeque<String>> },
 }
 
 struct ImportRun {
@@ -344,6 +325,7 @@ impl ImportRun {
         let ctx = ctx.clone();
         let work = move || {
             let files = job.expand(&queue);
+            job.plan_stems(&files);
             for chunk in files.chunks(lightcraft_engine::import::batch_size()) {
                 if cancel.load(Ordering::Relaxed) {
                     break;
@@ -395,7 +377,9 @@ impl ImportRun {
                     return None;
                 }
                 if files.is_none() {
-                    *files = Some(stem_groups(job.expand(queue)));
+                    let found = job.expand(queue);
+                    job.plan_stems(&found);
+                    *files = Some(found.into());
                     return Some(Vec::new());
                 }
                 let Some(files) = files.as_mut() else { return None };
@@ -407,10 +391,9 @@ impl ImportRun {
                 let mut out = lightcraft_engine::import::Prepared::default();
                 let mut n = 0;
                 while n < BATCH && (n == 0 || start.elapsed() < FRAME_BUDGET) {
-                    let Some(group) = files.pop_front() else { break };
-                    n += group.len();
-                    // (files that share a stem go in one call, so a raw keeps its stem sidecar from a TIFF listed before it)
-                    out.absorb(job.prepare_files(group, &self.cancel));
+                    let Some(file) = files.pop_front() else { break };
+                    n += 1;
+                    out.absorb(job.prepare_files(vec![file], &self.cancel));
                 }
                 Some(vec![out])
             }
@@ -1741,5 +1724,145 @@ mod kept_profile_tests {
         let order =
             [at("2 photos not readable"), at("kept its own profile"), at("Import warnings"), at("no infrared in a DNG"), at("could not be measured")];
         assert!(order.is_sorted(), "the count, then the kept profile, the warnings, the DNG note and the scan note: {toast}");
+    }
+}
+
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod batch_tests {
+    use super::*;
+    use std::path::Path;
+
+    /// A JPEG; those of one width have the same content.
+    fn write_jpeg(path: &Path, width: usize) {
+        let img = lightcraft_raster::Rgba8 { width, height: 12, data: vec![[90, 120, 60, 255]; width * 12] };
+        let sub = lightcraft_codecs::ChromaSubsampling::S444;
+        let jpg = lightcraft_codecs::encode_jpeg(&lightcraft_codecs::EncodeImage::rgba8(&img), 95, sub, &Default::default()).unwrap();
+        std::fs::write(path, jpg).unwrap();
+    }
+
+    /// A raw; those of one width have the same content.
+    fn write_raw(path: &Path, width: usize) {
+        let meta = lightcraft_meta::Metadata::default();
+        let raw = lightcraft_raw::write_rendered_dng(width, 8, &vec![0.5; width * 8 * 3], &lightcraft_color::SRGB, &meta, None).unwrap();
+        std::fs::write(path, raw).unwrap();
+    }
+
+    fn write_rating(path: &Path, rating: i8) {
+        let meta = lightcraft_meta::Metadata { rating: Some(rating), ..Default::default() };
+        std::fs::write(path, lightcraft_meta::write_xmp(&meta, None)).unwrap();
+    }
+
+    /// Import `paths` in Add mode, in batches readied on the worker. Returns the number of batches too.
+    fn import_paths(paths: &[&Path]) -> (LightcraftApp, usize) {
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::new().with_fs(), crate::Services { png: None, ..Default::default() });
+        let ctx = egui::Context::default();
+        let params = json!({"mode": "add", "paths": paths.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>()});
+        let request = lightcraft_engine::cmd::library::import_params(&app.session, &params).unwrap();
+        let job = lightcraft_engine::import::ImportJob::new(&mut app.session, request.opts).unwrap();
+        let run = ImportRun::start(job, request.paths, request.album, request.album_name, &ctx).unwrap();
+        let Runner::Thread(ready) = &run.runner;
+        // (ends when the worker does)
+        let batches: Vec<_> = ready.iter().collect();
+        let count = batches.len();
+        let mut task = ImportTask::new(Vec::new(), json!({"mode": "add"}), 0, false);
+        task.run = Some(run);
+        for batch in batches {
+            commit_batch(&mut app, &mut task, batch);
+        }
+        finish(&mut app, &ctx, task);
+        (app, count)
+    }
+
+    /// The rating of the photo whose file is `name`; `None` when it was not added.
+    fn rating_of(app: &LightcraftApp, name: &str) -> Option<u8> {
+        app.session.catalog.photos().find(|p| p.file_name == name).map(|p| p.rating)
+    }
+
+    /// Given a JPEG where a batch would end and its raw right after it, when they are imported in the background, then
+    /// the raw has the rating of their shared `<stem>.xmp` and the JPEG does not (#7748).
+    #[test]
+    fn background_import_keeps_paired_jpeg_from_taking_raws_stem_sidecar_across_batch_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let before = lightcraft_engine::import::batch_size() - 1;
+        for n in 0..before {
+            write_jpeg(&dir.path().join(format!("a{n:02}.jpg")), 16 + n);
+        }
+        write_jpeg(&dir.path().join("z_pair.JPG"), 16 + before);
+        write_raw(&dir.path().join("z_pair.NEF"), 8);
+        write_rating(&dir.path().join("z_pair.xmp"), 5);
+
+        let (app, _) = import_paths(&[dir.path()]);
+        assert_eq!(app.session.catalog.len(), before + 2);
+        assert_eq!(rating_of(&app, "z_pair.NEF"), Some(5), "the raw keeps the shared stem sidecar");
+        assert_eq!(rating_of(&app, "z_pair.JPG"), Some(0), "the paired JPEG does not take it");
+    }
+
+    /// Given a drop sorted by type, all JPEGs before their raws and each pair with a shared `<stem>.xmp`, when it is
+    /// imported, then it goes in several batches, and each raw has the rating and its JPEG does not.
+    #[test]
+    fn background_import_of_all_jpegs_before_their_raws_keeps_its_batches_and_the_raws_ratings() {
+        let dir = tempfile::tempdir().unwrap();
+        let pairs = lightcraft_engine::import::batch_size() + 1;
+        let (mut jpegs, mut raws) = (Vec::new(), Vec::new());
+        for n in 0..pairs {
+            let jpeg = dir.path().join(format!("{n:02}.JPG"));
+            let raw = jpeg.with_extension("NEF");
+            write_jpeg(&jpeg, 16 + n);
+            write_raw(&raw, 8 + n);
+            write_rating(&jpeg.with_extension("xmp"), 4);
+            jpegs.push(jpeg);
+            raws.push(raw);
+        }
+
+        let paths: Vec<&Path> = jpegs.iter().chain(&raws).map(|p| p.as_path()).collect();
+        let (app, batches) = import_paths(&paths);
+        assert!(batches > 1, "the pairs are not held back for one batch");
+        assert_eq!(app.session.catalog.len(), paths.len());
+        for n in 0..pairs {
+            assert_eq!(rating_of(&app, &format!("{n:02}.NEF")), Some(4), "raw {n} keeps the shared stem sidecar");
+            assert_eq!(rating_of(&app, &format!("{n:02}.JPG")), Some(0), "JPEG {n} does not take it");
+        }
+    }
+
+    /// Given two JPEGs of the same content, the first rated and listed between a raw and the second, the raw's JPEG, when
+    /// the folder is imported, then the first is the one kept, with its rating.
+    #[test]
+    fn background_import_keeps_the_first_of_two_equal_files_and_its_rating() {
+        let dir = tempfile::tempdir().unwrap();
+        write_raw(&dir.path().join("IMG.DNG"), 8);
+        write_jpeg(&dir.path().join("IMG.EDIT.JPG"), 16);
+        write_jpeg(&dir.path().join("IMG.JPG"), 16);
+        write_rating(&dir.path().join("IMG.EDIT.xmp"), 4);
+
+        let (app, _) = import_paths(&[dir.path()]);
+        assert_eq!(rating_of(&app, "IMG.EDIT.JPG"), Some(4));
+        assert_eq!(rating_of(&app, "IMG.JPG"), None, "the second is a duplicate");
+        assert_eq!(rating_of(&app, "IMG.DNG"), Some(0));
+    }
+
+    /// Given `DCIM/IMG.JPG` and `dcim/IMG.NEF` in two folders, each with its own `IMG.xmp`, when a batch would end between
+    /// them, then each photo has its own rating.
+    #[test]
+    fn background_import_reads_both_sidecars_of_folders_that_differ_in_letter_case() {
+        let dir = tempfile::tempdir().unwrap();
+        let (upper, lower) = (dir.path().join("DCIM"), dir.path().join("dcim"));
+        std::fs::create_dir(&upper).unwrap();
+        if cfg!(any(windows, target_os = "macos")) || lower.exists() {
+            lightcraft_testkit::skip!(System, "DCIM and dcim count as one folder here");
+            return;
+        }
+        std::fs::create_dir(&lower).unwrap();
+        for n in 0..lightcraft_engine::import::batch_size() - 1 {
+            write_jpeg(&upper.join(format!("A{n:02}.JPG")), 17 + n);
+        }
+        write_jpeg(&upper.join("IMG.JPG"), 16);
+        write_rating(&upper.join("IMG.xmp"), 3);
+        write_raw(&lower.join("IMG.NEF"), 8);
+        write_rating(&lower.join("IMG.xmp"), 5);
+
+        let (app, _) = import_paths(&[dir.path()]);
+        assert_eq!(rating_of(&app, "IMG.JPG"), Some(3));
+        assert_eq!(rating_of(&app, "IMG.NEF"), Some(5));
     }
 }
