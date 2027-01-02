@@ -1868,7 +1868,7 @@ fn a_window_device_lost_on_the_first_frame_closes_the_window_as_a_failed_start()
         let mut app = App(
             LightcraftApp::new(Session::new(), Services::default()),
             PrefsWriter::default(),
-            Some(HostWindow { ctx: ctx.clone(), textures: None, start: Some(start) }),
+            Some(HostWindow { ctx: ctx.clone(), textures: None, tablet: None, start: Some(start) }),
             NightlyExit::none(),
         );
         // one painted frame, as eframe runs it; `true`: it asked to close the window. The first
@@ -1965,7 +1965,7 @@ fn a_window_closed_on_a_lost_device_saves_the_text_being_typed() {
     let start =
         WindowStart { watch: watch.clone(), files, renderer: lightcraft_engine::gpu::backend::WindowRenderer::Glow, quit: Default::default() };
     let inner = std::mem::replace(&mut h.app, LightcraftApp::new(Session::new(), Services::default()));
-    let mut app = App(inner, PrefsWriter::default(), Some(HostWindow { ctx: ctx.clone(), textures: None, start: Some(start) }), NightlyExit::none());
+    let mut app = App(inner, PrefsWriter::default(), Some(HostWindow { ctx: ctx.clone(), textures: None, tablet: None, start: Some(start) }), NightlyExit::none());
     watch.record_loss(eframe::wgpu::DeviceLostReason::Unknown, "out of memory");
     assert!(!app.watch_window(&ctx), "closing on the loss");
     assert_eq!(copyright(&mut app.0), json!("Example Name"), "the typed text was dropped as the window closed");
@@ -1991,7 +1991,7 @@ fn a_window_device_lost_before_the_first_pass_closes_the_window_as_a_failed_star
     let mut app = App(
         LightcraftApp::new(Session::new(), Services::default()),
         PrefsWriter::default(),
-        Some(HostWindow { ctx: ctx.clone(), textures: None, start: Some(start) }),
+        Some(HostWindow { ctx: ctx.clone(), textures: None, tablet: None, start: Some(start) }),
         NightlyExit::none(),
     );
     assert!(!app.watch_window(&ctx), "closing on the loss");
@@ -2070,7 +2070,7 @@ fn a_window_closed_on_a_lost_device_does_not_start_again_over_unsaved_changes() 
         let mut app = App(
             LightcraftApp::new(session, Services::default()),
             PrefsWriter::default(),
-            Some(HostWindow { ctx: ctx.clone(), textures: None, start: Some(start) }),
+            Some(HostWindow { ctx: ctx.clone(), textures: None, tablet: None, start: Some(start) }),
             NightlyExit::none(),
         );
         store.fail.store(true, Ordering::SeqCst);
@@ -2223,7 +2223,7 @@ fn window_with_held_trash(dir: &std::path::Path, store: impl lightcraft_catalog:
     let start =
         WindowStart { watch: watch.clone(), files, renderer: lightcraft_engine::gpu::backend::WindowRenderer::Glow, quit: Default::default() };
     let inner = std::mem::replace(&mut h.app, LightcraftApp::new(Session::new(), Services::default()));
-    let app = App(inner, PrefsWriter::default(), Some(HostWindow { ctx, textures: None, start: Some(start) }), NightlyExit::none());
+    let app = App(inner, PrefsWriter::default(), Some(HostWindow { ctx, textures: None, tablet: None, start: Some(start) }), NightlyExit::none());
     assert!(app.0.trash_run.is_some(), "the Trash work is still under way");
     HeldTrash { app, watch, photo, id, go, moved, arrived }
 }
@@ -2367,7 +2367,7 @@ fn trash_work_the_exit_gives_up_on_keeps_a_lost_window_from_starting_again() {
         WindowStart { watch: watch.clone(), files, renderer: lightcraft_engine::gpu::backend::WindowRenderer::Glow, quit: Default::default() };
     let mut inner = std::mem::replace(&mut h.app, LightcraftApp::new(Session::new(), Services::default()));
     inner.exit_file_work_wait = std::time::Duration::from_millis(200);
-    let mut app = App(inner, PrefsWriter::default(), Some(HostWindow { ctx: ctx.clone(), textures: None, start: Some(start) }), NightlyExit::none());
+    let mut app = App(inner, PrefsWriter::default(), Some(HostWindow { ctx: ctx.clone(), textures: None, tablet: None, start: Some(start) }), NightlyExit::none());
     watch.record_loss(eframe::wgpu::DeviceLostReason::Unknown, "out of memory");
     assert!(!app.watch_window(&ctx), "closing on the loss");
     assert_eq!(watch.unsaved(), None);
@@ -2418,7 +2418,7 @@ fn a_change_the_exit_writes_after_a_failed_first_save_lets_a_lost_window_start_a
     let mut app = App(
         LightcraftApp::new(session, Services::default()),
         PrefsWriter::default(),
-        Some(HostWindow { ctx: ctx.clone(), textures: None, start: Some(start) }),
+        Some(HostWindow { ctx: ctx.clone(), textures: None, tablet: None, start: Some(start) }),
         NightlyExit::none(),
     );
     store.fail.store(true, Ordering::SeqCst);
@@ -2454,7 +2454,7 @@ fn app_over(store: &Unplugged, watch: Option<&window_gpu::WindowWatch>) -> App {
     App(
         LightcraftApp::new(session, Services::default()),
         PrefsWriter::default(),
-        Some(HostWindow { ctx: egui::Context::default(), textures: None, start }),
+        Some(HostWindow { ctx: egui::Context::default(), textures: None, tablet: None, start }),
         NightlyExit::none(),
     )
 }
@@ -2647,7 +2647,7 @@ fn every_quit_asked_while_the_window_closes_on_a_loss_is_obeyed() {
         let start =
             WindowStart { watch: watch.clone(), files, renderer: lightcraft_engine::gpu::backend::WindowRenderer::Glow, quit: intent.clone() };
         let mut app =
-            App(inner, PrefsWriter::default(), Some(HostWindow { ctx: ctx.clone(), textures: None, start: Some(start) }), NightlyExit::none());
+            App(inner, PrefsWriter::default(), Some(HostWindow { ctx: ctx.clone(), textures: None, tablet: None, start: Some(start) }), NightlyExit::none());
         let view = app.0.ui.view;
         // what the pass brings: the source's input when it is the pass's, and a request that is no quit
         let input = |at: When| {
@@ -2747,7 +2747,7 @@ fn a_window_lost_while_it_quits_does_not_start_again() {
         let start = WindowStart { watch: watch.clone(), files, renderer: lightcraft_engine::gpu::backend::WindowRenderer::Glow, quit: quit.clone() };
         let inner = std::mem::replace(&mut h.app, LightcraftApp::new(Session::new(), Services::default()));
         let mut app =
-            App(inner, PrefsWriter::default(), Some(HostWindow { ctx: ctx.clone(), textures: None, start: Some(start) }), NightlyExit::none());
+            App(inner, PrefsWriter::default(), Some(HostWindow { ctx: ctx.clone(), textures: None, tablet: None, start: Some(start) }), NightlyExit::none());
         // what both ways out decide once the window is gone
         let after = || window_gpu::after_loss(window_gpu::Loss { quit: quit.asked(), unsaved: watch.unsaved().is_some(), ..Default::default() });
         app.note_quitting();

@@ -2343,6 +2343,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-tablet"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=ef61dfcc77558e2c2caea9664c19b35c31a54456#ef61dfcc77558e2c2caea9664c19b35c31a54456"
+dependencies = [
+ "craft-appkit",
+ "craft-wayland",
+ "craft-win32",
+ "egui",
+ "log",
+ "raw-window-handle",
+ "wasm-bindgen",
+ "web-sys",
+ "x11rb 0.13.2",
+]
+
+[[package]]
 name = "craft-text"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=ef61dfcc77558e2c2caea9664c19b35c31a54456#ef61dfcc77558e2c2caea9664c19b35c31a54456"
@@ -2656,6 +2672,18 @@ dependencies = [
  "rav1e",
  "rayon",
  "thiserror 2.0.27",
+]
+
+[[package]]
+name = "craft-wayland"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=ef61dfcc77558e2c2caea9664c19b35c31a54456#ef61dfcc77558e2c2caea9664c19b35c31a54456"
+dependencies = [
+ "raw-window-handle",
+ "rustix 1.1.7",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
 ]
 
 [[package]]
@@ -5755,6 +5783,7 @@ dependencies = [
  "chrono",
  "craft",
  "craft-nightly",
+ "craft-tablet",
  "craft-update",
  "eframe",
  "egui",
@@ -6289,6 +6318,7 @@ version = "0.24.0"
 dependencies = [
  "craft",
  "craft-fonts-build",
+ "craft-tablet",
  "craft-update",
  "egui",
  "egui_extras",

@@ -34,6 +34,8 @@ craft-develop-model = { git = "https://github.com/storytold/craft-libs", rev = "
 craft-geom = { package = "craft-crop-geom", git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc77558e2c2caea9664c19b35c31a54456" }
 craft-mime = { git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc77558e2c2caea9664c19b35c31a54456", version = "0.1.0" }
 craft-nightly = { git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc77558e2c2caea9664c19b35c31a54456" }
+# Pen pressure on every desktop (`craft_tablet::egui::Tablet`).
+craft-tablet = { git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc77558e2c2caea9664c19b35c31a54456", features = ["egui", "wayland"] }
 craft-gif = { git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc77558e2c2caea9664c19b35c31a54456", features = ["frames"] }
 craft-jxl = { git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc77558e2c2caea9664c19b35c31a54456", default-features = false, features = ["decode", "encode"] }
 jixel = "=0.6.1"
