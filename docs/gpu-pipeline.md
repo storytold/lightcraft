@@ -582,8 +582,21 @@ machine without a hardware GPU (a VM, a container) every GPU test skips.
 ```sh
 log="$(mktemp -d)/gpu-skips.jsonl"   # a new private directory; an absolute path, as tests run in crates/gpu
 LIGHTCRAFT_GPU_ALLOW_SOFTWARE=1 LIGHTCRAFT_SKIP_LOG="$log" cargo test -p lightcraft-gpu --tests
-grep '"need":"gpu"' "$log" | grep -v -e 'not a Metal device' -e 'memory never ran out'   # no output: only the two below skipped
+grep '"need":"gpu"' "$log"   # only the tests that can't run on a software adapter, below
 ```
+
+`cargo xtask ci` does this by itself when the probe finds only a software adapter (step
+`gpu-software`, #3516), so the CI gate runs the equivalence tests on lavapipe. It runs in test shard
+1 (`ci --shard 1/N`, with `--affected` only when `lightcraft-gpu` is affected), in a full `ci`, and
+under `--quick` when `lightcraft-gpu` changed; never on the lint leg, and not when a backend's probe
+failed, as that backend may have the hardware adapter. It reruns the workspace build's
+`lightcraft-gpu` test binaries, so the model runners (`denoise`, `sam`) are in them. It fails if a
+GPU test records a skip (`lightcraft_testkit::skip!`) other than those that can't run on a software
+adapter, listed in `xtask/src/ci_report.rs`: `SOFTWARE_ADAPTER_SKIPS` by name and reason (a device
+lost on purpose, running out of device memory, the window's device), and
+`SOFTWARE_ADAPTER_SKIP_MODULES`, the model runners' modules (`nn`, `bm3d`, `faces`, `sam3`), whose own
+devices refuse a software adapter whatever the opt-in: a skip there passes only with that refusal as
+its reason.
 
 - **Linux:** Mesa's lavapipe (Vulkan; `mesa-vulkan-drivers` on Debian and Ubuntu). Its storage
   bindings stop at 128 MiB (the WebGPU default), so the two big-source tests use a 117 MiB source:
@@ -594,11 +607,12 @@ grep '"need":"gpu"' "$log" | grep -v -e 'not a Metal device' -e 'memory never ra
 
 A machine with a hardware GPU picks it over the software adapter, variable or not. Each test that
 skips prints `skipped (gpu): …` and appends a line to the `LIGHTCRAFT_SKIP_LOG` file; with a software
-adapter the only ones left should be the device-loss test (`not a Metal device`: the real loss needs Metal) and the device-memory test
-(`its memory never ran out`: on lavapipe its allocations never fail, seen 2026-10-31). Measured 2026-10-11 on lavapipe and WARP, and again 2026-10-30 on lavapipe (Mesa's
-llvmpipe on LLVM 20, 143 compared renders), every compared render stayed within **max 1 LSB, mean ≤
-0.0003 LSB**, as on the M4 Pro. The equivalence binary takes about 20 s on lavapipe and several
-minutes on WARP.
+adapter the only ones left should be those `gpu-software` expects, above: among them the device-loss
+test (`not a Metal device`: the real loss needs Metal) and the device-memory test (`its memory never
+ran out`: on lavapipe its allocations never fail, seen 2026-10-31).
+Measured 2026-10-11 on lavapipe and WARP, and again 2026-10-30 on lavapipe (Mesa's llvmpipe on LLVM
+20, 143 compared renders), every compared render stayed within **max 1 LSB, mean ≤ 0.0003 LSB**, as on
+the M4 Pro. The equivalence binary takes about 20 s on lavapipe and several minutes on WARP.
 
 Remaining differences come from f32 vs f64 coordinate math, fast-math transcendental functions on
 Metal and summation order in the box filters — all far below one 8-bit step.
