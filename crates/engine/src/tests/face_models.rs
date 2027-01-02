@@ -509,7 +509,7 @@ fn removing_a_face_model_refuses_an_unrecognized_removing_folder() {
     assert_eq!(settings_of(&d), json!({"enabled": true, "embedder": id}));
 
     // A marker naming another model id is still unrecognized.
-    std::fs::write(collision.join(".lightcraft-removing-model"), b"lightcraft-removing-model\nother-model\n").unwrap();
+    std::fs::write(collision.join(".lightcraft-removing-model-other-model"), b"").unwrap();
     assert!(s.execute("faces.models.remove", &json!({"id": id})).is_err());
     assert_eq!(std::fs::read(&sentinel).unwrap(), b"do not delete");
     assert_eq!(s.execute("faces.models.list", &json!({})).unwrap()["pendingRemovals"], json!([]));

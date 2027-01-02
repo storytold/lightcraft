@@ -297,12 +297,10 @@ pub(crate) fn bad(cmd: &str, msg: impl Into<String>) -> EngineError {
 }
 /// Prefix of the sibling folder where a model waits while it is removed (starts with `.`, so no valid model id).
 const MODEL_REMOVAL_PREFIX: &str = ".removing-";
-/// Marker file placed inside a staged `.removing-<id>` folder to record LightCraft ownership.
-const MODEL_REMOVAL_MARKER: &str = ".lightcraft-removing-model";
-const MODEL_REMOVAL_MAGIC: &str = "lightcraft-removing-model";
-
-fn removal_marker_bytes(id: &str) -> Vec<u8> {
-    format!("{MODEL_REMOVAL_MAGIC}\n{id}\n").into_bytes()
+/// The marker inside a staged `.removing-<id>` folder that records LightCraft's ownership. It is an empty file with the id
+/// in its name: on a full disk there may be no room for its content, and the removal is what frees some.
+fn removal_marker(id: &str) -> String {
+    format!(".lightcraft-removing-model-{id}")
 }
 
 /// Where the folder of the model at `home` waits while it is removed: beside it, under a name that is no model's id.
@@ -317,7 +315,6 @@ enum LeavingFolder {
 }
 
 fn inspect_leaving_folder(leaving: &std::path::Path, id: &str) -> std::io::Result<LeavingFolder> {
-    use std::io::Read;
     let meta = match std::fs::symlink_metadata(leaving) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(LeavingFolder::Missing),
@@ -326,7 +323,7 @@ fn inspect_leaving_folder(leaving: &std::path::Path, id: &str) -> std::io::Resul
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Ok(LeavingFolder::Unrecognized);
     }
-    let marker = leaving.join(MODEL_REMOVAL_MARKER);
+    let marker = leaving.join(removal_marker(id));
     let marker_meta = match std::fs::symlink_metadata(&marker) {
         Ok(m) => m,
         // (an empty folder is what a removal leaves that stopped between deleting the marker and the folder)
@@ -336,20 +333,12 @@ fn inspect_leaving_folder(leaving: &std::path::Path, id: &str) -> std::io::Resul
         }
         Err(e) => return Err(e),
     };
-    if marker_meta.file_type().is_symlink() || !marker_meta.is_file() {
-        return Ok(LeavingFolder::Unrecognized);
-    }
-    let expected = removal_marker_bytes(id);
-    if marker_meta.len() != expected.len() as u64 {
-        return Ok(LeavingFolder::Unrecognized);
-    }
-    let mut bytes = Vec::with_capacity(expected.len());
-    std::fs::File::open(&marker)?.take(expected.len() as u64 + 1).read_to_end(&mut bytes)?;
-    if bytes == expected { Ok(LeavingFolder::Owned) } else { Ok(LeavingFolder::Unrecognized) }
+    let ours = marker_meta.is_file() && marker_meta.len() == 0;
+    Ok(if ours { LeavingFolder::Owned } else { LeavingFolder::Unrecognized })
 }
 
 fn write_removal_marker(dir: &std::path::Path, id: &str) -> std::io::Result<()> {
-    let marker = dir.join(MODEL_REMOVAL_MARKER);
+    let marker = dir.join(removal_marker(id));
     if let Ok(meta) = std::fs::symlink_metadata(&marker)
         && (meta.file_type().is_symlink() || !meta.is_file())
     {
@@ -358,7 +347,7 @@ fn write_removal_marker(dir: &std::path::Path, id: &str) -> std::io::Result<()> 
             format!("refusing to overwrite non-regular removal marker at {}", marker.display()),
         ));
     }
-    std::fs::write(&marker, removal_marker_bytes(id))
+    std::fs::File::create(&marker).map(drop)
 }
 
 fn ignore_not_found(r: std::io::Result<()>) -> std::io::Result<()> {
@@ -379,7 +368,12 @@ fn remove_symlink(path: &std::path::Path, _: &std::fs::Metadata) -> std::io::Res
 
 /// Remove every entry inside a LightCraft-owned `.removing-<id>` folder except its ownership marker first,
 /// then remove the marker and the folder itself so an interrupted cleanup stays recognized for retry.
-fn remove_owned_leaving_folder(leaving: &std::path::Path, id: &str) -> std::io::Result<()> {
+/// Without the marker only an empty folder was LightCraft's: what is in it by now is someone else's, and stays.
+pub(crate) fn remove_owned_leaving_folder(leaving: &std::path::Path, id: &str) -> std::io::Result<()> {
+    let marker = removal_marker(id);
+    if !leaving.join(&marker).exists() {
+        return ignore_not_found(std::fs::remove_dir(leaving));
+    }
     let entries = match std::fs::read_dir(leaving) {
         Ok(e) => e,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -389,7 +383,7 @@ fn remove_owned_leaving_folder(leaving: &std::path::Path, id: &str) -> std::io::
     let mut others = Vec::new();
     for entry in entries {
         let entry = entry?;
-        if entry.file_name() == MODEL_REMOVAL_MARKER {
+        if entry.file_name() == marker.as_str() {
             continue;
         }
         let path = entry.path();
@@ -415,13 +409,9 @@ fn remove_owned_leaving_folder(leaving: &std::path::Path, id: &str) -> std::io::
             ignore_not_found(std::fs::remove_file(&path))?;
         }
     }
-    ignore_not_found(std::fs::remove_file(leaving.join(MODEL_REMOVAL_MARKER)))?;
-    if let Err(e) = ignore_not_found(std::fs::remove_dir(leaving)) {
-        // Restore the marker on a best-effort basis if removing the empty folder itself failed.
-        let _ = write_removal_marker(leaving, id);
-        return Err(e);
-    }
-    Ok(())
+    ignore_not_found(std::fs::remove_file(leaving.join(&marker)))?;
+    // (when this fails, the folder is still known as ours while it is empty)
+    ignore_not_found(std::fs::remove_dir(leaving))
 }
 
 fn unrecognized_leaving_error(leaving: &std::path::Path) -> std::io::Error {
@@ -503,12 +493,12 @@ pub(crate) fn remove_model_folder(home: &std::path::Path, manifest: &str) -> std
     }
     write_removal_marker(home, id)?;
     if let Err(e) = std::fs::rename(home, &leaving) {
-        let _ = std::fs::remove_file(home.join(MODEL_REMOVAL_MARKER));
+        let _ = std::fs::remove_file(home.join(removal_marker(id)));
         return Err(e);
     }
     if let Err(e) = ignore_not_found(std::fs::remove_file(leaving.join("model.onnx"))) {
         if std::fs::rename(&leaving, home).is_ok() {
-            let _ = std::fs::remove_file(home.join(MODEL_REMOVAL_MARKER));
+            let _ = std::fs::remove_file(home.join(removal_marker(id)));
         }
         return Err(e);
     }

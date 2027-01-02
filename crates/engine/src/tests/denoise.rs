@@ -314,6 +314,21 @@ fn finishing_a_removal_leaves_another_folder_of_that_name() {
     let _ = std::fs::remove_dir_all(x.dir);
 }
 
+/// Another program can put a file into the empty folder after it was looked at.
+#[test]
+fn a_file_added_to_an_empty_removing_folder_stays() {
+    let x = setup("remove-race", true);
+    let leaving = x.dir.join("denoise-models/.removing-stand-in");
+    std::fs::create_dir(&leaving).unwrap();
+    std::fs::write(leaving.join("keep.txt"), b"do not delete").unwrap();
+    assert!(crate::cmd::remove_owned_leaving_folder(&leaving, "stand-in").is_err());
+    assert_eq!(std::fs::read_dir(&leaving).unwrap().count(), 1, "nor is it marked as LightCraft's");
+    assert_eq!(std::fs::read(leaving.join("keep.txt")).unwrap(), b"do not delete");
+
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
 #[test]
 fn removing_a_model_refuses_an_unrecognized_removing_folder() {
     let mut x = setup("remove-collision", true);
@@ -334,7 +349,7 @@ fn removing_a_model_refuses_an_unrecognized_removing_folder() {
     assert_eq!(x.s.execute("denoise.models.list", &json!({})).unwrap()["model"], "stand-in");
 
     // A marker naming a different model id is still unrecognized.
-    std::fs::write(collision.join(".lightcraft-removing-model"), b"lightcraft-removing-model\nother-model\n").unwrap();
+    std::fs::write(collision.join(".lightcraft-removing-model-other-model"), b"").unwrap();
     assert!(x.s.execute("denoise.models.remove", &json!({"id": "stand-in"})).is_err());
     assert_eq!(std::fs::read(&sentinel).unwrap(), b"do not delete");
     assert_eq!(x.s.execute("denoise.models.list", &json!({})).unwrap()["pendingRemovals"], json!([]));
@@ -367,6 +382,8 @@ fn a_failed_cleanup_after_rename_is_exposed_and_can_be_retried() {
     assert!(x.s.execute("denoise.models.remove", &json!({"id": "stand-in"})).is_err());
     assert!(!home.exists(), "rename succeeded before cleanup failed");
     assert!(leaving.is_dir() && !leaving.join("model.onnx").exists(), "weights were deleted before cleanup failed");
+    let marker = std::fs::metadata(leaving.join(".lightcraft-removing-model-stand-in")).unwrap();
+    assert_eq!(marker.len(), 0, "the marker needs no room on a full disk");
 
     let listed = x.s.execute("denoise.models.list", &json!({})).unwrap();
     assert!(listed["models"].as_array().unwrap().iter().all(|m| m["id"] != "stand-in"), "{listed}");
