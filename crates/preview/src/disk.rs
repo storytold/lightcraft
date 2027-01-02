@@ -119,6 +119,9 @@ pub struct DiskCache {
     /// `"counted"`, between [`Self::count`]'s listing and its keeping the size.
     #[cfg(test)]
     pub(crate) hook: Mutex<Option<(&'static str, TestHook)>>,
+    /// Tests: the folder that can't be listed (a network drive that dropped out a moment).
+    #[cfg(test)]
+    pub(crate) unlistable: Mutex<Option<PathBuf>>,
     /// The latest date this cache gave a file itself (a write while a clear's files are deleted, a read that brings
     /// a date forward): a clear begun after it has its line no earlier ([`Self::begin_clear`]).
     dated: Mutex<Option<std::time::SystemTime>>,
@@ -144,6 +147,8 @@ impl DiskCache {
             clears: AtomicU64::new(0),
             #[cfg(test)]
             hook: Mutex::new(None),
+            #[cfg(test)]
+            unlistable: Mutex::new(None),
             dated: Mutex::new(None),
             opened: std::time::SystemTime::now(),
         }
@@ -186,6 +191,15 @@ impl DiskCache {
         }
         #[cfg(not(test))]
         let _ = point;
+    }
+
+    /// The entries of `dir`, for [`Self::scan_noting`].
+    fn list(&self, dir: &Path) -> std::io::Result<std::fs::ReadDir> {
+        #[cfg(test)]
+        if self.unlistable.lock().unwrap_or_else(|e| e.into_inner()).as_deref() == Some(dir) {
+            return Err(std::io::Error::other("can't be listed (test)"));
+        }
+        std::fs::read_dir(dir)
     }
 
     /// Note that this cache gave a file the date `at` itself.
@@ -407,12 +421,14 @@ impl DiskCache {
 
     /// Count the cache's size when it isn't known yet, for [`Self::write`] (which doesn't list the folder). Kept only
     /// when nothing gave the cache a size meanwhile (a clear's 0). This lists the whole folder: it is done before a
-    /// write, outside the lock a clear from the interface waits for ([`crate::PreviewCache`]'s generation).
+    /// write, outside the lock a clear from the interface waits for ([`crate::PreviewCache`]'s generation). What could
+    /// not be read is left out, rather than list the folder again at every write: a size to start from, until a whole
+    /// count ([`Self::count`]).
     pub(crate) fn know_size(&self) {
         if self.known_size().is_some() {
             return;
         }
-        let live = self.live_bytes();
+        let (live, _) = self.live_bytes();
         let mut total = self.total.lock().unwrap_or_else(|e| e.into_inner());
         if total.is_none() {
             *total = Some(live);
@@ -479,32 +495,39 @@ impl DiskCache {
     }
 
     /// All cache files (only names of the cache's own shape, see [`is_cache_file`]):
-    /// (path, size, modified).
-    fn scan(&self) -> Vec<(PathBuf, u64, std::time::SystemTime)> {
+    /// (path, size, modified), and how many folders and entries could not be read (their files are left out).
+    fn scan(&self) -> (Vec<(PathBuf, u64, std::time::SystemTime)>, usize) {
         self.test_point("scan");
-        self.scan_until(&|| false).unwrap_or_default()
+        let mut unread = 0;
+        let files = self.scan_noting(&|| false, &mut unread).unwrap_or_default();
+        (files, unread)
     }
 
-    /// Bytes of the cache files that are there: listed in full, without those a clear left to delete.
-    fn live_bytes(&self) -> u64 {
-        self.scan().iter().filter(|f| !self.gone(Some(f.2))).map(|f| f.1).sum()
+    /// Bytes of the cache files that are there: listed in full, without those a clear left to delete. And how many
+    /// folders and entries could not be read: when not 0, the cache holds at least that.
+    fn live_bytes(&self) -> (u64, usize) {
+        let (files, unread) = self.scan();
+        (files.iter().filter(|f| !self.gone(Some(f.2))).map(|f| f.1).sum(), unread)
     }
 
     /// Count the cache's files and their bytes (without those a clear left to delete), and keep the bytes as the
-    /// cache's size. `stop` is asked for each shard folder; `None`: given up.
+    /// cache's size, unless part of the cache could not be read ([`Counted::unread`]): the size stays what it was then.
+    /// `stop` is asked for each shard folder; `None`: given up.
     ///
     /// This lists the whole folder (a big cache is hundreds of thousands of files, longer on a network drive): it is
     /// for a background thread, never for the interface.
     pub fn count(&self, stop: &dyn Fn() -> bool) -> Option<Counted> {
         let before = self.known_size();
-        let listed = self.scan_until(stop)?;
+        let mut unread = 0;
+        let listed = self.scan_noting(stop, &mut unread)?;
         let live = listed.iter().filter(|f| !self.gone(Some(f.2)));
-        let counted = live.fold(Counted::default(), |c, f| Counted { files: c.files + 1, bytes: c.bytes.saturating_add(f.1) });
+        let counted =
+            live.fold(Counted { unread, ..Counted::default() }, |c, f| Counted { files: c.files + 1, bytes: c.bytes.saturating_add(f.1), ..c });
         self.test_point("counted");
         // (kept as the size only when nothing changed it while the folder was listed: a clear or a write since then
         // made it newer than this count)
         let mut total = self.total.lock().unwrap_or_else(|e| e.into_inner());
-        if *total == before {
+        if unread == 0 && *total == before {
             *total = Some(counted.bytes);
         }
         Some(counted)
@@ -621,7 +644,7 @@ impl DiskCache {
     fn scan_noting(&self, stop: &dyn Fn() -> bool, unread: &mut usize) -> Option<Vec<(PathBuf, u64, std::time::SystemTime)>> {
         let mut out = Vec::new();
         let mut note = |e: std::io::Error| *unread += usize::from(e.kind() != std::io::ErrorKind::NotFound);
-        let rd = match std::fs::read_dir(&self.dir) {
+        let rd = match self.list(&self.dir) {
             Ok(rd) => rd,
             Err(e) => {
                 note(e);
@@ -653,7 +676,7 @@ impl DiskCache {
                     continue;
                 }
             }
-            let files = match std::fs::read_dir(sub.path()) {
+            let files = match self.list(&sub.path()) {
                 Ok(files) => files,
                 Err(e) => {
                     note(e);
@@ -828,8 +851,13 @@ impl DiskCache {
         }
         let before = self.known_size();
         // (a clear's files are left to its deleting: they are not counted, and they don't make room)
-        let mut files: Vec<_> = self.scan().into_iter().filter(|f| !self.gone(Some(f.2))).collect();
+        let (files, unread) = self.scan();
+        let mut files: Vec<_> = files.into_iter().filter(|f| !self.gone(Some(f.2))).collect();
         let mut total: u64 = files.iter().map(|f| f.1).sum();
+        // (part of the cache could not be read: what it holds still takes room, so the size known before stands)
+        if unread > 0 {
+            total = total.max(before.unwrap_or(0));
+        }
         let target = self.budget() / 5 * 4;
         let read = self.read.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let in_use = |p: &Path| key_of(p).is_some_and(|k| read.contains(&k));
@@ -1105,10 +1133,16 @@ impl DiskCache {
         Some(swept)
     }
 
-    /// Bytes on disk (scans if not yet known).
+    /// Bytes on disk (scans if not yet known, without holding up a clear or a write meanwhile: the size one of those
+    /// gives the cache is newer, and is the one returned). When part of the cache can't be read, what the rest holds,
+    /// which is not kept as the size.
     pub fn size(&self) -> u64 {
-        let mut t = self.total.lock().unwrap_or_else(|e| e.into_inner());
-        *t.get_or_insert_with(|| self.live_bytes())
+        if let Some(known) = self.known_size() {
+            return known;
+        }
+        let (live, unread) = self.live_bytes();
+        let mut total = self.total.lock().unwrap_or_else(|e| e.into_inner());
+        if unread > 0 { total.unwrap_or(live) } else { *total.get_or_insert(live) }
     }
 
     /// Bytes on disk when already known, without reading the folder (`None` until [`Self::size`],
@@ -1188,6 +1222,8 @@ struct Seen {
 pub struct Counted {
     pub files: u64,
     pub bytes: u64,
+    /// Folders and entries that could not be read: when not 0, the cache holds more than was counted, or may.
+    pub unread: usize,
 }
 
 /// What a [`DiskCache::sweep`] or a clear removed.

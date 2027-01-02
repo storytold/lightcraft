@@ -119,10 +119,18 @@ pub(super) fn performance_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &To
 fn preview_cache_use(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     let info = app.session.preview_cache_info(false);
     let disk = info["disk"].as_bool() == Some(true);
+    // (the last count could not read all of the cache: the size shown is that of the last whole count)
+    let uncounted = info["uncounted"].as_u64();
     let text = match (info["files"].as_u64(), info["bytes"].as_u64()) {
         _ if !disk => crate::i18n::tr("memory only").to_string(),
+        (Some(files), Some(bytes)) if uncounted.is_some() => {
+            crate::i18n::tr_format!("{size} in {files} files when last counted in full", size = size_text(bytes), files = files)
+        }
         (Some(files), Some(bytes)) => crate::i18n::tr_format!("{size} in {files} files", size = size_text(bytes), files = files),
-        _ => crate::i18n::tr("Counting…").to_string(),
+        _ => match uncounted {
+            Some(count) => crate::i18n::tr_format!("Not counted: {count} folders or files could not be read", count = count),
+            None => crate::i18n::tr("Counting…").to_string(),
+        },
     };
     if info["counting"].as_bool() == Some(true) || info["running"].is_string() {
         // (the count, or the job, ends on another thread: look again soon)

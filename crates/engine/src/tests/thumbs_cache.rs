@@ -182,7 +182,7 @@ fn a_waiting_look_at_the_cache_waits_for_a_count_running_elsewhere() {
     let revision = crate::thumbs_cache::count_begun(&state);
     let other = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(300));
-        crate::thumbs_cache::count_ended(&state, revision, Some(lightcraft_preview::Counted { files: 3, bytes: 300 }));
+        crate::thumbs_cache::count_ended(&state, revision, Some(lightcraft_preview::Counted { files: 3, bytes: 300, unread: 0 }));
     });
     let info = s.preview_cache_info(true);
     other.join().unwrap();
@@ -303,6 +303,39 @@ fn a_clear_that_leaves_a_file_itself_says_so() {
         let r = s.execute("library.clearPreviews", &json!({"wait": wait})).unwrap();
         assert_eq!(r["cleared"], true, "wait {wait}: {r}");
         assert!(s.execute("library.previewCacheInfo", &json!({})).unwrap()["left"].is_null(), "wait {wait}: forgotten");
+    }
+    drop(s);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Issue #4689 (review of #4919): Clear and Rebuild leaves Build and Discard Smart Previews running (they are not in
+/// this cache), and its own build waits behind: every smart preview is built, or discarded, and then the rebuild runs.
+#[test]
+fn a_rebuild_waits_behind_smart_previews_and_does_not_stop_them() {
+    use std::sync::atomic::Ordering;
+    let (mut s, root, ids) = library("rebuild-smart", 3);
+    build(&mut s, &ids);
+    let all: Vec<u64> = ids.iter().map(|i| i.0).collect();
+    let dir = s.media.smart_dir.clone().unwrap();
+    for discard in [false, true] {
+        // (its worker waits before its first file)
+        let hold = crate::cmd::previews::hold_smart_previews();
+        s.execute("library.smartPreviews", &json!({"ids": all, "background": true, "discard": discard})).unwrap();
+        let smart = s.preview_build.clone().unwrap();
+        let r = s.execute("library.clearPreviews", &json!({"rebuild": true})).unwrap();
+        assert!(r["cleared"] == true && r["rebuild"]["queued"].is_u64(), "discard {discard}: it waits in line: {r}");
+        assert!(smart.running() && !smart.cancel.load(Ordering::Relaxed), "discard {discard}: not stopped");
+        drop(hold);
+        let until = std::time::Instant::now() + Duration::from_secs(60);
+        // (any command lets a waiting build start once the one before it is done)
+        while !s.execute("activity.list", &json!({})).unwrap()["tasks"].as_array().unwrap().is_empty() {
+            assert!(std::time::Instant::now() < until, "discard {discard}: the builds did not end");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(smart.done.load(Ordering::Relaxed), ids.len(), "discard {discard}: every photo");
+        assert_eq!(crate::smart::stats(&dir).0, if discard { 0 } else { ids.len() }, "discard {discard}");
+        let now = s.execute("library.previewProgress", &json!({})).unwrap();
+        assert_eq!((now["what"].as_str(), now["done"].as_u64()), (Some("previews"), Some(ids.len() as u64)), "discard {discard}: {now}");
     }
     drop(s);
     let _ = std::fs::remove_dir_all(&root);

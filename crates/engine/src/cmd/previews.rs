@@ -710,6 +710,12 @@ impl Ages {
 #[cfg(not(target_arch = "wasm32"))]
 static SMART_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Tests: hold Build / Discard Smart Previews before its next file, until the returned value is dropped.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn hold_smart_previews() -> std::sync::MutexGuard<'static, ()> {
+    SMART_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// What Build / Discard Smart Previews did.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]

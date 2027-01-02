@@ -1510,18 +1510,19 @@ fn a_clear_begun_as_the_one_before_removes_its_mark_keeps_its_own() {
 
 /// Issue #4689 (review of #4919): a clear (from the interface thread) does not wait for the folder scans a disk
 /// write may need: counting the cache's size at the first write, pruning it when a write takes it over its budget.
-/// Both for a write made at once and one left to the writer thread.
+/// Both for a write made at once and one left to the writer thread. Nor for the count the low-disk alert makes
+/// ([`DiskCache::size`]), which then gives the cleared cache's size.
 #[test]
 fn a_clear_does_not_wait_for_a_writes_scan_of_the_cache() {
     use std::sync::mpsc::channel;
     use std::time::Duration;
-    for (n, (why, deferred)) in [("count", false), ("count", true), ("prune", false), ("prune", true)].into_iter().enumerate() {
+    for (n, (why, deferred)) in [("count", false), ("count", true), ("prune", false), ("prune", true), ("size", false)].into_iter().enumerate() {
         let dir = temp_dir(&format!("clear-during-scan-{n}"));
         // (a file there already, of a size the cache doesn't know yet; a budget a second write is over, for the prune)
         std::fs::create_dir_all(&dir).unwrap();
         let before = DiskCache::new(&dir, 1 << 30);
         assert!(before.put(hash_bytes(b"of before"), &gradient(64, 64, 1)));
-        let budget = if why == "count" { 1 << 30 } else { before.size() + 1 };
+        let budget = if why == "prune" { before.size() + 1 } else { 1 << 30 };
         let cache = Arc::new(PreviewCache::with_disk(1 << 20, &dir, budget));
         let d = cache.disk().unwrap();
         if why == "prune" {
@@ -1544,7 +1545,9 @@ fn a_clear_does_not_wait_for_a_writes_scan_of_the_cache() {
             }),
         ));
         let (key, img) = (hash_bytes(b"made now"), Arc::new(gradient(64, 64, 2)));
-        if deferred {
+        if why == "size" {
+            assert_eq!(d.size(), 0, "the clear came while it counted");
+        } else if deferred {
             cache.put_deferred(key, img);
             assert!(cache.flush(Duration::from_secs(10)));
         } else {
@@ -1852,5 +1855,39 @@ fn a_clear_that_leaves_files_keeps_the_one_before_in_force() {
     drop(held);
     assert!(d.clear().unwrap().complete());
     assert!(!d.clearing() && !dir.join(".lightcraft-clearing").exists(), "over once every file is gone");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #4689 (review of #4919): a scan that could not read part of the cache (here a shard folder) gives it no
+/// smaller size: a count says so and leaves the size as it was, a prune keeps the room the rest takes, and a first
+/// look keeps nothing. A cache that isn't there is empty, not unread.
+#[test]
+fn a_scan_that_misses_part_of_the_cache_leaves_its_size() {
+    let dir = temp_dir("count-unread");
+    let d = DiskCache::new(&dir, 1 << 30);
+    let none = d.count(&|| false).unwrap();
+    assert_eq!((none, d.known_size()), (Counted::default(), Some(0)), "no folder: empty");
+
+    let (a, b) = (hash_bytes(b"a"), hash_bytes(b"b"));
+    assert!(d.put(a, &gradient(64, 64, 1)) && d.put(b, &gradient(64, 64, 2)));
+    let size = d.known_size().unwrap();
+    let whole = d.count(&|| false).unwrap();
+    assert_eq!((whole.files, whole.bytes, whole.unread), (2, size, 0));
+    let shard = cache_file(&dir, a).parent().unwrap().to_path_buf();
+    assert_ne!(Some(shard.as_path()), cache_file(&dir, b).parent(), "the two are in different folders");
+
+    for unlistable in [&shard, &dir] {
+        *d.unlistable.lock().unwrap() = Some(unlistable.clone());
+        let part = d.count(&|| false).unwrap();
+        assert!(part.unread == 1 && part.files < 2, "{part:?}");
+        assert_eq!(d.known_size(), Some(size), "after a count");
+        d.prune();
+        assert_eq!(d.known_size(), Some(size), "after a prune");
+        let fresh = DiskCache::new(&dir, 1 << 30);
+        *fresh.unlistable.lock().unwrap() = Some(unlistable.clone());
+        assert!(fresh.size() < size && fresh.known_size().is_none(), "a first look");
+        *fresh.unlistable.lock().unwrap() = None;
+        assert_eq!(fresh.size(), size, "counted whole at the next");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

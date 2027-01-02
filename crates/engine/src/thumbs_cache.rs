@@ -43,6 +43,9 @@ pub(crate) const KEPT_MARGIN: Duration = Duration::from_secs(3600);
 pub(crate) struct CacheState {
     /// The last count, and when it was made.
     counted: Option<(Counted, web_time::Instant)>,
+    /// The last count could not read all of the cache: how many folders or entries, and when. What it counted is not
+    /// kept: [`Self::counted`] is still that of the last whole count, if there was one.
+    uncounted: Option<(usize, web_time::Instant)>,
     /// A count runs.
     counting: bool,
     /// Moves on whenever the files change by hand (a removal ended, a clear): a count begun before is not kept.
@@ -92,17 +95,23 @@ fn recount(state: &SharedCacheState) {
 /// [`recount`], with the state already locked: a count running now is not kept either.
 fn forget_count(s: &mut CacheState) {
     s.counted = None;
+    s.uncounted = None;
     s.revision = s.revision.wrapping_add(1);
 }
 
 /// Keep `counted`, made by a count begun at `revision`: not when the files changed by hand since (a count that
-/// listed the folder before a clear would be taken for one made after it).
+/// listed the folder before a clear would be taken for one made after it), nor when it could not read all of the cache
+/// (it would look smaller than it is, or empty): that is noted, and the whole count before it stays.
 fn keep_count(s: &mut CacheState, revision: u64, counted: Option<Counted>) {
     s.counting = false;
     if let Some(c) = counted
         && s.revision == revision
     {
-        s.counted = Some((c, web_time::Instant::now()));
+        let now = web_time::Instant::now();
+        s.uncounted = (c.unread > 0).then_some((c.unread, now));
+        if c.unread == 0 {
+            s.counted = Some((c, now));
+        }
     }
 }
 
@@ -110,7 +119,8 @@ impl Session {
     /// What `library.previewCacheInfo` reports: the cache's files and bytes as last counted (`null` until counted),
     /// whether a count, a removal or a clear runs, and where the cache is. A count older than [`COUNT_KEPT`], or none,
     /// is started on a thread of its own (or made here with `wait`, after waiting for one running on another thread).
-    /// Without a cache on disk: `{disk: false}`.
+    /// `uncounted`: how many folders or files the last count could not read, when it could not read all (the files and
+    /// bytes are those of the last whole count then, or `null`). Without a cache on disk: `{disk: false}`.
     pub fn preview_cache_info(&self, wait: bool) -> Value {
         let cache = self.media.rendered.clone();
         let Some(disk) = cache.disk() else { return json!({"disk": false}) };
@@ -123,7 +133,9 @@ impl Session {
                 while wait && s.counting {
                     s = state.count_ended.wait(s).unwrap_or_else(std::sync::PoisonError::into_inner);
                 }
-                let due = !s.counting && s.counted.is_none_or(|(_, at)| at.elapsed() >= COUNT_KEPT);
+                // (one that could not read everything is not tried again before that either)
+                let old = |at: web_time::Instant| at.elapsed() >= COUNT_KEPT;
+                let due = !s.counting && s.counted.is_none_or(|(_, at)| old(at)) && s.uncounted.is_none_or(|(_, at)| old(at));
                 s.counting |= due;
                 due.then_some(s.revision)
             };
@@ -149,6 +161,7 @@ impl Session {
             "dir": disk.dir().display().to_string(),
             "files": s.counted.map(|(c, _)| c.files),
             "bytes": s.counted.map(|(c, _)| c.bytes),
+            "uncounted": s.uncounted.map(|(unread, _)| unread),
             "counting": s.counting,
             "clearing": disk.clearing(),
             "running": s.job.as_ref().map(|(what, _)| *what),
@@ -224,7 +237,8 @@ impl Session {
     /// `library.clearPreviews`: every cached picture goes at once, memory and disk. The disk files are deleted on a
     /// thread of its own with a row in the activity stack (with `wait`, here, as before), while new ones are written
     /// as usual ([`lightcraft_preview::PreviewCache::begin_clear`]). `rebuild`: a preview build starts again in the
-    /// background for the photos in view (a build running now could keep nothing it renders, and is stopped); one that
+    /// background for the photos in view (a build running now could keep nothing it renders, and is stopped; Build or
+    /// Discard Smart Previews runs on, and the rebuild waits behind it); one that
     /// can't start is reported in `rebuild.error`, the clear having happened all the same. When files are left that can
     /// still be read, `cleared` is `false` and `left` says how many could not be read or deleted (`null`: the folder
     /// can't be changed now, so it was left as it is or the deleting stopped on the way).
@@ -257,7 +271,8 @@ impl Session {
             out["left"] = swept.map_or(Value::Null, |s| json!({"unread": s.unread, "failed": s.failed}));
         }
         if rebuild {
-            if let Some(b) = self.preview_build.as_ref().filter(|b| b.running()) {
+            // (smart previews are not in this cache: stopping their build or discarding would leave it half done)
+            if let Some(b) = self.preview_build.as_ref().filter(|b| b.running() && b.what.is_empty()) {
                 b.cancel.store(true, Ordering::Relaxed);
             }
             out["rebuild"] =
@@ -424,13 +439,27 @@ mod tests {
         };
         // (the clear, while the count lists the folder)
         recount(&state);
-        keep_count(&mut lock(&state), revision, Some(Counted { files: 7, bytes: 700 }));
+        keep_count(&mut lock(&state), revision, Some(Counted { files: 7, bytes: 700, unread: 0 }));
         let s = lock(&state);
         assert!(!s.counting && s.counted.is_none(), "the count of before was kept");
         drop(s);
 
         let revision = lock(&state).revision;
-        keep_count(&mut lock(&state), revision, Some(Counted { files: 0, bytes: 0 }));
+        keep_count(&mut lock(&state), revision, Some(Counted::default()));
         assert!(lock(&state).counted.is_some(), "a count of now is kept");
+    }
+
+    /// Issue #4689 (review of #4919): a count that could not read all of the cache doesn't replace the whole one before
+    /// it, and says so until the next whole count.
+    #[test]
+    fn a_count_that_missed_part_of_the_cache_keeps_the_one_before() {
+        let state = SharedCacheState::default();
+        let whole = Counted { files: 7, bytes: 700, unread: 0 };
+        for (count, uncounted) in [(whole, None), (Counted { files: 1, bytes: 100, unread: 2 }, Some(2)), (whole, None)] {
+            let revision = count_begun(&state);
+            count_ended(&state, revision, Some(count));
+            let s = lock(&state);
+            assert_eq!((s.counted.map(|c| c.0), s.uncounted.map(|u| u.0)), (Some(whole), uncounted));
+        }
     }
 }
