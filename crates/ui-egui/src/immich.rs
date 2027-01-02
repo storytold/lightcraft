@@ -1258,8 +1258,10 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImmichDialog) {
     });
     // paging and the status lines
     ui.horizontal(|ui| {
-        let prev = crate::button::Button::new("‹").small().widget("button:immichPrev").enabled(d.page > 1 && !searching).show(ui);
-        let next = crate::button::Button::new("›").small().widget("button:immichNext").enabled(d.maybe_more && !searching).show(ui);
+        // (one glyph is narrower than the button is high: each is at least a square, the 24 pt target of 2.5.8)
+        let square = crate::button::Size::Small.height();
+        let prev = crate::button::Button::new("‹").small().min_width(square).widget("button:immichPrev").enabled(d.page > 1 && !searching).show(ui);
+        let next = crate::button::Button::new("›").small().min_width(square).widget("button:immichNext").enabled(d.maybe_more && !searching).show(ui);
         ui.label(egui::RichText::new(crate::i18n::tr_format!("Page {}", d.page)).color(t.text_dim));
         let status = if searching {
             Some(crate::i18n::tr("Searching…").to_string())
