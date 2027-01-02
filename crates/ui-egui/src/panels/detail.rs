@@ -28,6 +28,8 @@ mod look_ahead;
 mod masks;
 mod pins;
 mod point_pick;
+#[cfg(test)]
+pub(crate) use masks::confirm_id;
 pub(crate) use masks::{forget_color_area_press, gradient_press, gradient_tool, gradient_wait_release};
 mod retouch;
 mod wb_loupe;
@@ -743,7 +745,9 @@ fn face_boxes(
         },
         Some(RegionEdit::Name(index, name)) => {
             app.ui.name_edit = None;
-            let _ = app.run("faces.setName", json!({"id": id.0, "index": index, "name": name}));
+            if let Err(e) = app.run("faces.setName", json!({"id": id.0, "index": index, "name": name})) {
+                app.toast_error(ui.ctx(), e);
+            }
             if let Some(current) = app.session.catalog.photo(id) {
                 masks::remember_face(ui.ctx(), current, index);
             }

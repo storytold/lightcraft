@@ -433,6 +433,16 @@ struct Label {
     invitation: bool,
     rect: Rect,
     caret: Option<(f32, f32)>,
+    /// A guess ("Ann?"): the name a ✓ at the label's end gives the face in one click.
+    confirm: Option<String>,
+}
+
+/// The width a guess's ✓ adds to its label.
+const CONFIRM_WIDTH: f32 = 22.0;
+
+/// Where a guess's ✓ sits: at the right end of its label.
+fn confirm_button(label: Rect, pad: egui::Vec2) -> Rect {
+    Rect::from_center_size(pos2(label.right() - pad.x - CONFIRM_WIDTH / 2.0 + 6.0, label.center().y), vec2(18.0, 18.0))
 }
 
 /// The box whose controls show: the one being dragged, else the one the pointer is in (the smallest, when boxes
@@ -548,17 +558,32 @@ fn layout_labels(
                 (None, None) if is_face && !dragging => (crate::i18n::tr("Add name").to_string(), t.photo_text_dim, 190, true),
                 _ => return None,
             };
-            let galley = p.layout_no_wrap(text.clone(), Tokens::role_ctx(p.ctx(), TypeRole::Body), color);
+            // (no ✓ for a face wholly out of view: its label is kept in view, where
+            // the ✓ would name a face the user cannot see)
+            let seen = boxes[index].1.intersects(clip);
+            let confirm = match (&r.name, hint.and_then(|h| h.suggestion.as_ref())) {
+                (None, Some((n, _))) if is_face && !dragging && seen => Some(n.clone()),
+                _ => None,
+            };
+            // a guess wider than the view is cut short with …, so its label and ✓ stay in view; the ✓ still gives the
+            // whole name (a name or an invitation is laid out as it was)
+            let extra = vec2(if confirm.is_some() { CONFIRM_WIDTH } else { 0.0 }, 0.0);
+            let font = Tokens::role_ctx(p.ctx(), TypeRole::Body);
+            let galley = if confirm.is_some() {
+                crate::widgets::one_line(p, &text, font, color, clip.width() - pad.x * 2.0 - extra.x)
+            } else {
+                p.layout_no_wrap(text.clone(), font, color)
+            };
             // an invitation comes and goes with the pointer: it is placed after the names, clear of them all, and
             // never moves one
             if invitation {
-                return Some(Label { text, galley, color, fill_alpha, invitation, rect: Rect::NOTHING, caret: None });
+                return Some(Label { text, galley, color, fill_alpha, invitation, rect: Rect::NOTHING, caret: None, confirm });
             }
-            let (rect, caret) = place_label(boxes[index].1, galley.size() + pad * 2.0, clip, &placed, caret);
-            if avoid_collisions && boxes[index].1.intersects(clip) {
+            let (rect, caret) = place_label(boxes[index].1, galley.size() + pad * 2.0 + extra, clip, &placed, caret);
+            if avoid_collisions && seen {
                 placed.push(rect);
             }
-            Some(Label { text, galley, color, fill_alpha, invitation, rect, caret })
+            Some(Label { text, galley, color, fill_alpha, invitation, rect, caret, confirm })
         })
         .collect();
     // An invitation shows only on hover, so a hidden one takes no room: each is clear of the names, and of the
@@ -582,6 +607,7 @@ fn register_face_keys(
     boxes: &[(lightcraft_geom::Rect, Rect)],
     labels: &[Option<Label>],
 ) -> Option<(usize, FaceKeys)> {
+    keep_confirm_focus(ui, regions, boxes, labels, p.clip_rect());
     let all = &regions.photo.meta.regions;
     let mut focused = None;
     for (index, r) in all.iter().enumerate() {
@@ -628,6 +654,85 @@ fn check_face_focus(
         leave_face_name(ui, editor, movable, false);
         *editing = None;
     }
+}
+
+/// The ✓ that gives this face the name `who`. It is another button once the photo, the region or the guess is another,
+/// so a press or the keyboard focus on it never confirms a name or a face that came in its place.
+pub(crate) fn confirm_id(photo: &lightcraft_catalog::Photo, index: usize, who: &str) -> Option<egui::Id> {
+    let r = photo.meta.regions.get(index)?.rect;
+    let at = [r.x0, r.y0, r.x1, r.y1].map(f64::to_bits);
+    Some(egui::Id::unique("region-confirm").with((photo.id.0, index, at, who)))
+}
+
+/// The ✓ that had the keyboard focus in the last pass, and the face it is for.
+#[derive(Clone)]
+struct ConfirmFocus {
+    id: egui::Id,
+    face: (u64, usize, lightcraft_geom::Rect),
+}
+
+impl ConfirmFocus {
+    fn key() -> egui::Id {
+        egui::Id::unique("region-confirm-focus")
+    }
+}
+
+/// A ✓ can go while it has the keyboard focus: its guess changed, or its face was replaced or left the view. The focus
+/// then moves to the face's box, where Return opens the name box instead of giving a name the user hasn't read.
+fn keep_confirm_focus(ui: &egui::Ui, regions: &RegionContext, boxes: &[(lightcraft_geom::Rect, Rect)], labels: &[Option<Label>], clip: Rect) {
+    let Some(ConfirmFocus { id, face: (photo, index, face) }) = ui.data_mut(|d| d.remove_temp::<Option<ConfirmFocus>>(ConfirmFocus::key()).flatten())
+    else {
+        return;
+    };
+    let now = regions.photo;
+    let offered = labels.get(index).and_then(|l| l.as_ref()?.confirm.as_deref()).and_then(|who| confirm_id(now, index, who));
+    if !regions.movable || photo != now.id.0 || offered == Some(id) || !ui.memory(|m| m.has_focus(id)) {
+        return;
+    }
+    let same = now.meta.regions.get(index).is_some_and(|r| r.rect == face);
+    if same && boxes.get(index).is_some_and(|(_, b)| b.intersects(clip)) {
+        crate::canvas_keys::focus_box(ui.ctx(), crate::canvas_keys::id(&face_key(photo, index)));
+    } else {
+        crate::canvas_keys::focus_box_overlay(ui.ctx(), face_overlay_id(photo));
+    }
+}
+
+/// The ✓ (its place, and the guessed name it gives the face), if the label has one; the edit a click on it makes.
+/// `label` is the face's label, which takes the keyboard focus from it.
+fn confirm_check(
+    ui: &mut egui::Ui,
+    p: &egui::Painter,
+    (photo, index): (&lightcraft_catalog::Photo, usize),
+    check: Option<(Rect, String)>,
+    color: Color32,
+    label: Option<egui::Id>,
+) -> Option<RegionEdit> {
+    let (r, who) = check?;
+    let says = crate::i18n::tr_format!("Name this face {name}", name = who);
+    let resp = Hit::new(&format!("regionConfirm:{index}"), says.clone()).id(confirm_id(photo, index, &who)?).show_at(ui, r);
+    let (hot, had_focus) = (resp.hovered(), resp.has_focus());
+    let t = Tokens::get(ui.ctx());
+    // on the label's dark plate (over the photo, the same in every theme), in
+    // the label's colour; lit with the theme's accent under the pointer
+    p.rect_filled(r, 3.0, if hot { t.accent } else { t.mark(28) });
+    let mark = Stroke::new(1.8, if hot { t.on_accent } else { color });
+    let (m, k) = (r.center(), 4.0);
+    p.line_segment([m + vec2(-k, 0.0), m + vec2(-k * 0.3, k * 0.7)], mark);
+    p.line_segment([m + vec2(-k * 0.3, k * 0.7), m + vec2(k, -k * 0.8)], mark);
+    if had_focus {
+        // over the plate, which covers the framework's ring, and not in the focus colour: in the light themes that is
+        // the accent, which the plate has under the pointer
+        p.rect_stroke(r, 3.0, Stroke::new(1.5, t.photo_mark), StrokeKind::Inside);
+        let face = (photo.id.0, index, photo.meta.regions.get(index)?.rect);
+        ui.data_mut(|d| d.insert_temp(ConfirmFocus::key(), Some(ConfirmFocus { id: resp.id, face })));
+    }
+    let clicked = resp.on_hover_text(says).clicked();
+    // the ✓ goes with the guess it confirms: a keyboard user's focus moves to the
+    // face's label, which now carries the name, instead of being lost
+    if let (true, true, Some(stop)) = (clicked, had_focus, label) {
+        craft::ui::runtime::focus::request(ui.ctx(), craft::ui::runtime::focus::FocusTarget::Id(stop));
+    }
+    clicked.then_some(RegionEdit::Name(index, who))
 }
 
 /// Whether a region is drawn as a box: not where the camera focused, which an iPhone writes over the face it focused
@@ -760,7 +865,7 @@ pub(super) fn region_overlay(
                 edit = Some(RegionEdit::Remove(index));
             }
         }
-        let Some(Label { galley, color, fill_alpha, invitation, rect: label, caret: tip, .. }) = labels[index].clone() else { continue };
+        let Some(Label { galley, color, fill_alpha, invitation, rect: label, caret: tip, confirm, .. }) = labels[index].clone() else { continue };
         let is_face = r.kind == lightcraft_meta::RegionKind::Face;
         let hint = hints.and_then(|h| h.by_index.get(&index));
         let editing_this = editing.as_ref().is_some_and(|e| e.photo == photo.id.0 && e.index == index);
@@ -779,10 +884,16 @@ pub(super) fn region_overlay(
             let cx = rect.center().x.clamp(label.left() + caret + 4.0, label.right() - caret - 4.0);
             p.add(egui::Shape::convex_polygon(vec![pos2(cx - caret, base), pos2(cx + caret, base), pos2(cx, tip)], fill, Stroke::NONE));
         }
+        // (a screen reader hears what the label shows, the name or the guess, then what a click does)
+        let spoken = crate::i18n::tr_format!("{label}, click to name this face", label = galley.text());
         p.galley(label.min + pad, galley, color);
+        let check = confirm.map(|who| (confirm_button(label, pad), who));
+        let mut label_stop = None;
         if is_face && live.is_none() && !editing_this {
-            // a click on the label opens the name box, filled with the name or the guess
-            let resp = Hit::new(&format!("regionLabel:{index}"), crate::i18n::tr("Click to name this face")).show_at(ui, label);
+            // a click on the label opens the name box, filled with the name or the guess (the ✓ is its own button)
+            let text_part = check.as_ref().map_or(label, |(c, _)| Rect::from_min_max(label.min, pos2(c.left() - 2.0, label.bottom())));
+            let resp = Hit::new(&format!("regionLabel:{index}"), spoken).show_at(ui, text_part);
+            label_stop = Some(resp.id);
             if activate || resp.on_hover_text(crate::i18n::tr("Click to name this face")).clicked() {
                 let start = r.name.clone().or_else(|| hint.and_then(|h| h.suggestion.as_ref().map(|(n, _)| n.clone()))).unwrap_or_default();
                 *editing = Some(crate::state::NameEdit {
@@ -795,6 +906,8 @@ pub(super) fn region_overlay(
                 });
             }
         }
+        // a guess is confirmed in one click on its ✓
+        edit = confirm_check(ui, p, (photo, index), check, color, label_stop).or(edit);
         if editing_this && let Some(e) = editing.as_mut() {
             let same_face = e.check_target(Some(photo));
             let candidates = hint.filter(|_| same_face).map(|h| h.candidates.as_slice()).unwrap_or(&[]);
@@ -2586,6 +2699,60 @@ mod region_drag_tests {
             assert!(!label.intersects(canvas), "the name of the face at {b:?} is out of view, at {label:?}");
         }
         assert_eq!(labels[off.len()], alone, "the names out of view take no room from the one in view");
+    }
+
+    /// With the pointer on one ✓ and the keyboard focus on another, it shows which one Return presses: the focused one
+    /// has an outline over its plate, and the other has none.
+    #[test]
+    fn a_focused_confirm_button_is_told_from_a_hovered_one() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        crate::theme::apply(&ctx);
+        let mut photo = lightcraft_catalog::Photo::new(
+            lightcraft_catalog::PhotoId(1),
+            lightcraft_catalog::Source::Demo { scene: 0 },
+            "a.jpg",
+            "JPEG",
+            100,
+            100,
+            "2026-10-01T00:00:00",
+        );
+        let face = |x0: f64| lightcraft_meta::Region {
+            rect: lightcraft_geom::Rect { x0, y0: 0.1, x1: x0 + 0.1, y1: 0.2 },
+            kind: lightcraft_meta::RegionKind::Face,
+            name: None,
+            description: None,
+        };
+        photo.meta.regions = vec![face(0.1), face(0.5)];
+        let canvas = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 400.0));
+        let checks = [pos2(100.0, 100.0), pos2(200.0, 100.0)].map(|c| Rect::from_center_size(c, vec2(18.0, 18.0)));
+        let frame = |events: Vec<egui::Event>| {
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(canvas), events, ..Default::default() }, |ui| {
+                for (index, r) in checks.into_iter().enumerate() {
+                    confirm_check(ui, &ui.painter_at(canvas), (&photo, index), Some((r, "Ann".into())), Color32::WHITE, None);
+                }
+            });
+            output.textures_delta.clear();
+            output.shapes
+        };
+        frame(Vec::new());
+        ctx.memory_mut(|m| m.request_focus(confirm_id(&photo, 1, "Ann").unwrap()));
+        frame(vec![egui::Event::PointerMoved(checks[0].center())]);
+        let shapes = frame(Vec::new());
+        // whether an outline is painted on this ✓ after (so over) its last plate
+        let outlined = |r: Rect| {
+            let on: Vec<&egui::epaint::RectShape> = shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Rect(s) if r.expand(1.0).contains_rect(s.rect) => Some(s),
+                    _ => None,
+                })
+                .collect();
+            let plate = on.iter().rposition(|s| s.fill != Color32::TRANSPARENT).expect("the plate is painted");
+            on[plate + 1..].iter().any(|s| !s.stroke.is_empty())
+        };
+        assert!(!outlined(checks[0]), "the hovered ✓ has no outline");
+        assert!(outlined(checks[1]), "the focused ✓ has one");
     }
 
     /// A drag left over from another photo doesn't move a box of the one shown now, whether or not that photo has a
