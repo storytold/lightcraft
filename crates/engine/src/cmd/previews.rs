@@ -1382,8 +1382,9 @@ pub(crate) struct SmartWhites(Arc<SmartWhiteQueue>);
 #[derive(Default)]
 struct SmartWhiteQueue {
     recovery: Option<Arc<recovery::Recovery>>,
-    /// Held by a worker (after [`SMART_WRITE`]) for each write, unlink or marker in the Smart Previews folder, and
-    /// by the session thread, alone, while it retires that folder: see [`SMART_WRITE`] for the order.
+    /// Held by a worker (after the folder's write lock from [`smart_write_lock`]) for each write, unlink or marker in
+    /// the Smart Previews folder, and by the session thread, alone, while it retires that folder: see [`SMART_WRITES`]
+    /// for the order.
     gate: Mutex<()>,
     updates: Mutex<Vec<SmartWhite>>,
 }
@@ -1628,13 +1629,170 @@ impl Ages {
     }
 }
 
-/// Serializes proxy writes across workers. Pixel decoding and encoding run outside the lock.
-///
-/// Lock order: a worker takes this, then its library's gate ([`SmartWhiteQueue`]), and holds both for every write,
-/// unlink or marker in the folder ([`FolderEpoch::lock`]). To retire a folder, the session thread takes only the
-/// gate, and never takes this one while it holds the gate, so the two cannot deadlock.
+/// Identity of a directory (or existing ancestor) on disk so mount aliases share one lock.
 #[cfg(not(target_arch = "wasm32"))]
-static SMART_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DirIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(windows)]
+    volume: u64,
+    #[cfg(windows)]
+    index: u64,
+}
+
+#[cfg(unix)]
+fn dir_identity(path: &Path) -> Option<DirIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    Some(DirIdentity { dev: meta.dev(), ino: meta.ino() })
+}
+
+#[cfg(windows)]
+fn dir_identity(path: &Path) -> Option<DirIdentity> {
+    use winapi_util::Handle;
+    let handle = Handle::from_path_any(path).ok()?;
+    let info = winapi_util::file::information(&handle).ok()?;
+    let index = info.file_index();
+    (index != 0).then_some(DirIdentity { volume: info.volume_serial_number(), index })
+}
+
+#[cfg(all(not(target_arch = "wasm32"), not(any(unix, windows))))]
+fn dir_identity(_path: &Path) -> Option<DirIdentity> {
+    None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type SmartFolderAnchor = (DirIdentity, Vec<std::ffi::OsString>);
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug)]
+struct SmartFolderKey {
+    paths: Vec<PathBuf>,
+    anchors: Vec<SmartFolderAnchor>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SmartFolderKey {
+    fn shares_folder(&self, other: &Self) -> bool {
+        self.anchors.iter().any(|anchor| other.anchors.contains(anchor)) || self.paths.iter().any(|path| other.paths.contains(path))
+    }
+
+    fn merge(&mut self, other: Self) {
+        for path in other.paths {
+            if !self.paths.contains(&path) {
+                self.paths.push(path);
+            }
+        }
+        for anchor in other.anchors {
+            if !self.anchors.contains(&anchor) {
+                self.anchors.push(anchor);
+            }
+        }
+    }
+}
+
+/// Serializes proxy writes per folder across workers. Pixel decoding and encoding run outside the lock.
+///
+/// Lock order: a worker takes the folder's write lock, then its library's gate ([`SmartWhiteQueue`]), and holds both
+/// for every write, unlink or marker in the folder ([`FolderEpoch::lock`]). To retire a folder, the session thread
+/// takes only the gate, and never blocks on a folder write lock while it holds the gate (location changes only
+/// `try_lock` them), so the two cannot deadlock.
+#[cfg(not(target_arch = "wasm32"))]
+struct SmartWriteEntry {
+    key: SmartFolderKey,
+    lock: std::sync::Weak<Mutex<()>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+static SMART_WRITES: std::sync::LazyLock<Mutex<Vec<SmartWriteEntry>>> = std::sync::LazyLock::new(Default::default);
+
+/// Canonicalize the longest existing ancestor and attach OS directory identities so symlinks,
+/// bind-mount aliases, and creating the leaf share one lock.
+#[cfg(not(target_arch = "wasm32"))]
+fn smart_folder_key(dir: &Path) -> SmartFolderKey {
+    let mut ancestor = dir;
+    let mut missing = Vec::new();
+    loop {
+        if let Ok(canonical) = std::fs::canonicalize(ancestor) {
+            let tail: Vec<std::ffi::OsString> = missing.into_iter().rev().collect();
+            let mut path = canonical.clone();
+            for part in &tail {
+                path.push(part);
+            }
+            let mut anchors = Vec::new();
+            if let Some(id) = dir_identity(&canonical) {
+                anchors.push((id, tail.clone()));
+            }
+            if tail.is_empty()
+                && let (Some(parent), Some(name)) = (canonical.parent(), canonical.file_name())
+                && let Some(parent_id) = dir_identity(parent)
+            {
+                anchors.push((parent_id, vec![name.to_os_string()]));
+            }
+            return SmartFolderKey { paths: vec![path], anchors };
+        }
+        let (Some(name), Some(parent)) = (ancestor.file_name(), ancestor.parent()) else {
+            return SmartFolderKey { paths: vec![dir.to_path_buf()], anchors: Vec::new() };
+        };
+        missing.push(name.to_os_string());
+        ancestor = parent;
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn smart_write_locks_for_key(key: SmartFolderKey) -> Vec<Arc<Mutex<()>>> {
+    let mut locks = SMART_WRITES.lock().unwrap_or_else(PoisonError::into_inner);
+    locks.retain(|entry| entry.lock.strong_count() > 0);
+    let mut matched_indices = Vec::new();
+    let mut matched = Vec::new();
+    for (idx, entry) in locks.iter().enumerate() {
+        if entry.key.shares_folder(&key)
+            && let Some(lock) = entry.lock.upgrade()
+        {
+            matched_indices.push(idx);
+            if !matched.iter().any(|existing: &Arc<Mutex<()>>| Arc::ptr_eq(existing, &lock)) {
+                matched.push(lock);
+            }
+        }
+    }
+    if matched.is_empty() {
+        let lock = Arc::new(Mutex::new(()));
+        locks.push(SmartWriteEntry { key, lock: Arc::downgrade(&lock) });
+        matched.push(lock);
+        return matched;
+    }
+    // Only merge into a single unambiguous match; never conflate two distinct directory locks (#6816).
+    if matched.len() == 1
+        && let Some(idx) = matched_indices.first().copied()
+    {
+        locks[idx].key.merge(key);
+    }
+    matched
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn smart_write_lock_for_key(key: SmartFolderKey) -> Arc<Mutex<()>> {
+    smart_write_locks_for_key(key).into_iter().next().unwrap_or_else(|| Arc::new(Mutex::new(())))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn smart_write_locks_for_pair(first: &Path, second: &Path) -> Vec<Arc<Mutex<()>>> {
+    let mut locks = smart_write_locks_for_key(smart_folder_key(first));
+    for lock in smart_write_locks_for_key(smart_folder_key(second)) {
+        if !locks.iter().any(|existing| Arc::ptr_eq(existing, &lock)) {
+            locks.push(lock);
+        }
+    }
+    locks
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn smart_write_lock(dir: &Path) -> Arc<Mutex<()>> {
+    smart_write_lock_for_key(smart_folder_key(dir))
+}
 
 /// Captured with a job's folder. Location changes, library switches and closing advance it under the library's gate.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1654,10 +1812,11 @@ impl FolderEpoch {
         Self { shared, seen, whites: s.smart_whites.clone() }
     }
 
-    /// The locks every write, unlink or marker in the folder holds: [`SMART_WRITE`], then the library's gate.
-    /// [`FolderEpoch::check`] after taking them stays true until they are released.
-    fn lock(&self) -> (MutexGuard<'static, ()>, MutexGuard<'_, ()>) {
-        let one = SMART_WRITE.lock().unwrap_or_else(PoisonError::into_inner);
+    /// The locks every write, unlink or marker in the folder holds: the folder's write lock (from
+    /// [`smart_write_lock`]), then the library's gate. [`FolderEpoch::check`] after taking them stays true until they
+    /// are released.
+    fn lock<'a>(&'a self, lock: &'a Mutex<()>) -> (MutexGuard<'a, ()>, MutexGuard<'a, ()>) {
+        let one = lock.lock().unwrap_or_else(PoisonError::into_inner);
         (one, self.whites.publication())
     }
 
@@ -1674,7 +1833,7 @@ pub(crate) fn retire_smart_folder(s: &Session, _gate: &MutexGuard<'_, ()>) {
     s.media.smart_folder_epoch.fetch_add(1, Ordering::SeqCst);
 }
 
-/// Detect removal or replacement while a worker was outside SMART_WRITE validating or decoding.
+/// Detect removal or replacement while a worker was outside the folder's write lock validating or decoding.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(PartialEq, Eq)]
 struct ProxyIdentity {
@@ -1870,7 +2029,8 @@ fn smart_run(
     folder: &FolderEpoch,
 ) -> std::result::Result<SmartCounts, String> {
     if discard.is_none() {
-        let _locks = folder.lock();
+        let lock = smart_write_lock(dir);
+        let _locks = folder.lock(&lock);
         folder.check()?;
         // a chosen folder on another drive must be there: never recreate it on this one
         if custom {
@@ -1970,7 +2130,8 @@ pub(super) fn promotion_upgrade(
         } else {
             None
         };
-        let _locks = folder.lock();
+        let lock = smart_write_lock(&dir);
+        let _locks = folder.lock(&lock);
         check_proxy_write(&folder, &candidates, &before)?;
         if let Some(bytes) = bytes {
             if crate::lens_profiles::generation() != generation {
@@ -2026,7 +2187,7 @@ fn smart_jobs(
         }
         let id = job.id;
         let result = if let Some(retention) = discard {
-            discard_smart(job, retention, folder, state, &mut n)
+            discard_smart(dir, job, retention, folder, state, &mut n)
         } else {
             build_smart(dir, job, folder, state, &mut n)
         };
@@ -2043,12 +2204,14 @@ fn smart_jobs(
 
 #[cfg(not(target_arch = "wasm32"))]
 fn discard_smart(
+    dir: &Path,
     job: SmartJob,
     retention: &Mutex<DiscardRetention>,
     folder: &FolderEpoch,
     state: Option<(&PreviewBuild, &TaskGuard)>,
     n: &mut SmartCounts,
 ) -> std::result::Result<(), String> {
+    let lock = smart_write_lock(dir);
     let mut errors = Vec::new();
     for path in job.path.candidates() {
         if state.is_some_and(|(st, _)| st.cancel.load(Ordering::Relaxed)) {
@@ -2068,7 +2231,7 @@ fn discard_smart(
                 continue;
             }
         };
-        let _locks = folder.lock();
+        let _locks = folder.lock(&lock);
         if let Err(e) = check_proxy_write(folder, paths, &before) {
             errors.push(e);
             continue;
@@ -2094,7 +2257,7 @@ fn discard_smart(
 }
 
 /// How often a build looks at a photo again after another worker changed its proxy files while this one was
-/// outside SMART_WRITE. Each look reads fresh file identities and so finds a proxy the other worker finished.
+/// outside the folder's write lock. Each look reads fresh file identities and so finds a proxy the other worker finished.
 #[cfg(not(target_arch = "wasm32"))]
 const SMART_ATTEMPTS: usize = 3;
 
@@ -2176,7 +2339,8 @@ fn build_smart_once(
         })
     });
 
-    let _locks = folder.lock();
+    let lock = smart_write_lock(dir);
+    let _locks = folder.lock(&lock);
     if state.is_some_and(|(st, _)| st.cancel.load(Ordering::Relaxed)) {
         return Ok(SmartLook::Done);
     }
@@ -2345,7 +2509,8 @@ fn pending_discard_retains_the_proxy_an_unselected_photo_regains_on_undo() {
         },
     )
     .unwrap();
-    let gate = SMART_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let lock = smart_write_lock(&dir);
+    let gate = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     smart(&mut s, &json!({"id": 1, "background": true, "discard": true})).unwrap();
     s.execute("edit.undo", &json!({})).unwrap();
     drop(gate);
@@ -2405,7 +2570,8 @@ pub(crate) fn refresh_stale_smart_previews(s: &mut Session) -> Option<std::threa
 fn refresh_stale(dir: &Path, jobs: Vec<SmartJob>, folder: &FolderEpoch) {
     // Capture the LensDB identity that this scan must still match before marking it checked.
     let (generation, lens_key) = {
-        let _one = SMART_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let lock = smart_write_lock(dir);
+        let _one = lock.lock().unwrap_or_else(PoisonError::into_inner);
         (crate::lens_profiles::generation(), crate::lens_profiles::cache_key())
     };
     let stale: Vec<SmartJob> =
@@ -2429,7 +2595,8 @@ fn refresh_stale(dir: &Path, jobs: Vec<SmartJob>, folder: &FolderEpoch) {
             }
         }
     }
-    let _locks = folder.lock();
+    let lock = smart_write_lock(dir);
+    let _locks = folder.lock(&lock);
     if folder.check().is_err() || crate::lens_profiles::generation() != generation {
         return;
     }
@@ -2485,35 +2652,53 @@ fn smart_location(s: &mut Session, p: &Value) -> Result<Value> {
         .transpose()?;
     let whites = s.smart_whites.clone();
     let gate = whites.try_publication()?;
-    // The folder in use by another name that the system recognises (a link, letter case, `..`):
-    // nothing to move, only the name is saved. Other names (a share under another host name) go
-    // through migrate, which never removes a preview that is its own destination (issue #6896). Only
-    // an identity that is known to be the same counts: a folder whose identity can't be read, or
-    // that only a lower-case path comparison would equate, goes through migrate too.
-    if lightcraft_catalog::safe_file::same_file_identity(&new_dir, &current) == Some(true) {
+    // Writers take the folder's write lock (then the library's gate) for each proxy and check that the folder is
+    // unchanged under them, so none can write into the folder retired here after the files have been moved or
+    // removed. While holding `gate`, only `try_lock` all matching folder write locks so this cannot deadlock with a
+    // worker waiting on `gate`, overlap a writer through a replaced directory alias, or create a missing destination
+    // before refusing a busy source (#6816).
+    let (moved, failed) = {
+        let locks = smart_write_locks_for_pair(&current, &new_dir);
+        let busy = || bad(C, "Smart previews are being updated. Try again when that finishes.");
+        let mut guards = Vec::with_capacity(locks.len());
+        for lock in &locks {
+            guards.push(match lock.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return Err(busy()),
+            });
+        }
+        // The folder in use by another name that the system recognises (a link, letter case, `..`):
+        // nothing to move, only the name is saved. Other names (a share under another host name) go
+        // through migrate, which never removes a preview that is its own destination (issue #6896). Only
+        // an identity that is known to be the same counts: a folder whose identity can't be read, or
+        // that only a lower-case path comparison would equate, goes through migrate too.
+        if lightcraft_catalog::safe_file::same_file_identity(&new_dir, &current) == Some(true) {
+            crate::smart::check_writable(&new_dir).map_err(|e| bad(C, e))?;
+            retire_smart_folder(s, &gate);
+            drop(guards);
+            s.smart_previews_dir = custom;
+            s.media.smart_dir = Some(new_dir);
+            drop(gate);
+            s.save_prefs()?;
+            let mut r = location_json(s);
+            r["handled"] = json!(0);
+            r["failed"] = json!([]);
+            return Ok(r);
+        }
+        // the new place must work before anything moves; there is no fallback to another drive
         crate::smart::check_writable(&new_dir).map_err(|e| bad(C, e))?;
+        let (held, _) = crate::smart::stats(&current);
+        let existing = existing.or((held == 0).then_some(crate::smart::Existing::Leave));
+        let Some(existing) = existing else {
+            return Err(bad(C, format!("{held} smart preview(s) are in {}: pass existing = move, leave or discard", current.display())));
+        };
+        s.apply_smart_whites();
+        let handled = crate::smart::migrate(&current, &new_dir, existing);
         retire_smart_folder(s, &gate);
-        s.smart_previews_dir = custom;
-        s.media.smart_dir = Some(new_dir);
-        drop(gate);
-        s.save_prefs()?;
-        let mut r = location_json(s);
-        r["handled"] = json!(0);
-        r["failed"] = json!([]);
-        return Ok(r);
-    }
-    // the new place must work before anything moves; there is no fallback to another drive
-    crate::smart::check_writable(&new_dir).map_err(|e| bad(C, e))?;
-    let (held, _) = crate::smart::stats(&current);
-    let existing = existing.or((held == 0).then_some(crate::smart::Existing::Leave));
-    let Some(existing) = existing else {
-        return Err(bad(C, format!("{held} smart preview(s) are in {}: pass existing = move, leave or discard", current.display())));
+        drop(guards);
+        handled
     };
-    s.apply_smart_whites();
-    // Writers hold the gate for each proxy and check that the folder is unchanged under it, so none can write into
-    // the folder retired here after the files have been moved or removed.
-    let (moved, failed) = crate::smart::migrate(&current, &new_dir, existing);
-    retire_smart_folder(s, &gate);
     s.smart_previews_dir = custom;
     s.media.smart_dir = Some(new_dir);
     drop(gate);
@@ -2522,6 +2707,138 @@ fn smart_location(s: &mut Session, p: &Value) -> Result<Value> {
     r["handled"] = json!(moved);
     r["failed"] = json!(failed);
     Ok(r)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn smart_location_refuses_immediately_while_write_lock_is_held() {
+    let lib = crate::tests::TestDir::new("smart-loc-lock-lib");
+    let target = crate::tests::TestDir::new("smart-loc-lock-target");
+    let other = crate::tests::TestDir::new("smart-loc-lock-other");
+    let mut s = Session::new().with_fs();
+    s.open_library(&*lib, false).unwrap();
+    let original_dir = s.media.smart_dir.clone().unwrap();
+    let epoch_before = s.media.smart_folder_epoch.load(Ordering::SeqCst);
+    let params = json!({"path": target.to_string_lossy(), "existing": "leave"});
+
+    let src_lock = smart_write_lock(&original_dir);
+    let gate = src_lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let missing_dst = other.join("not-created-while-busy");
+    let missing_params = json!({"path": missing_dst.to_string_lossy(), "existing": "leave"});
+    let err = smart_location(&mut s, &missing_params).unwrap_err().to_string();
+    drop(gate);
+    assert!(err.contains("Try again"), "{err}");
+    assert!(!missing_dst.exists(), "a busy source must not create a missing destination directory");
+    assert_eq!(s.smart_previews_dir, None);
+    assert_eq!(s.media.smart_dir.as_ref(), Some(&original_dir));
+    assert_eq!(s.media.smart_folder_epoch.load(Ordering::SeqCst), epoch_before);
+
+    let dst_lock = smart_write_lock(&target);
+    let gate = dst_lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let err = smart_location(&mut s, &params).unwrap_err().to_string();
+    drop(gate);
+    assert!(err.contains("Try again"), "{err}");
+    assert_eq!(s.smart_previews_dir, None);
+    assert_eq!(s.media.smart_dir.as_ref(), Some(&original_dir));
+    assert_eq!(s.media.smart_folder_epoch.load(Ordering::SeqCst), epoch_before);
+
+    let other_lock = smart_write_lock(&other);
+    let _other_gate = other_lock.lock().unwrap_or_else(PoisonError::into_inner);
+    smart_location(&mut s, &params).unwrap();
+    assert_eq!(s.smart_previews_dir.as_deref(), Some(&*target));
+    assert_eq!(s.media.smart_dir.as_deref(), Some(&*target));
+    assert_eq!(s.media.smart_folder_epoch.load(Ordering::SeqCst), epoch_before + 1);
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn smart_location_refuses_replaced_directory_locked_through_alias() {
+    let lib = crate::tests::TestDir::new("smart-loc-replace-lib");
+    let dir_a = crate::tests::TestDir::new("smart-loc-replace-a");
+    let dir_b = crate::tests::TestDir::new("smart-loc-replace-b");
+    let moved_a = crate::tests::TestDir::new("smart-loc-replace-moved-a");
+    let mut s = Session::new().with_fs();
+    s.open_library(&*lib, false).unwrap();
+    let original_dir = s.media.smart_dir.clone().unwrap();
+
+    let path_a = dir_a.join("slot");
+    let path_b = dir_b.join("slot");
+    let path_moved_a = moved_a.join("slot");
+    std::fs::create_dir_all(&path_a).unwrap();
+    std::fs::create_dir_all(&path_b).unwrap();
+
+    // Live lock A at path_a, live lock B via an alias carrying B's identity.
+    let lock_a = smart_write_lock(&path_a);
+    let id_b = dir_identity(&path_b).expect("directory identity is available on this platform");
+    let alias_b = SmartFolderKey { paths: vec![PathBuf::from("/smart-previews-mount-alias/b")], anchors: vec![(id_b, Vec::new())] };
+    let lock_b = smart_write_lock_for_key(alias_b);
+    assert!(!Arc::ptr_eq(&lock_a, &lock_b));
+
+    // Move A away and place B at A's old path while a second library writes through B's alias.
+    std::fs::rename(&path_a, &path_moved_a).unwrap();
+    std::fs::rename(&path_b, &path_a).unwrap();
+    let _writer_b = lock_b.lock().unwrap_or_else(PoisonError::into_inner);
+    let params = json!({"path": path_a.to_string_lossy(), "existing": "leave"});
+    let err = smart_location(&mut s, &params).unwrap_err().to_string();
+    assert!(err.contains("Try again"), "{err}");
+    assert_eq!(s.media.smart_dir.as_ref(), Some(&original_dir));
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn smart_write_lock_shares_equivalent_directory_identities_and_blocks_migration() {
+    let lib = crate::tests::TestDir::new("smart-loc-alias-lib");
+    let target = crate::tests::TestDir::new("smart-loc-alias-target");
+    let mut s = Session::new().with_fs();
+    s.open_library(&*lib, false).unwrap();
+    let original_dir = s.media.smart_dir.clone().unwrap();
+    std::fs::create_dir_all(&original_dir).unwrap();
+    let epoch_before = s.media.smart_folder_epoch.load(Ordering::SeqCst);
+    let params = json!({"path": target.to_string_lossy(), "existing": "leave"});
+
+    // Simulate a bind-mount alias: a different canonical path addressing the same directory identity.
+    let original_id = dir_identity(&original_dir).expect("directory identity is available on this platform");
+    let alias_path = PathBuf::from("/smart-previews-mount-alias/src");
+    assert_ne!(smart_folder_key(&original_dir).paths[0], alias_path);
+    let alias_key = SmartFolderKey { paths: vec![alias_path], anchors: vec![(original_id, Vec::new())] };
+    let alias_lock = smart_write_lock_for_key(alias_key);
+    assert!(Arc::ptr_eq(&alias_lock, &smart_write_lock(&original_dir)));
+
+    let gate = alias_lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let err = smart_location(&mut s, &params).unwrap_err().to_string();
+    drop(gate);
+    assert!(err.contains("Try again"), "{err}");
+    assert_eq!(s.smart_previews_dir, None);
+    assert_eq!(s.media.smart_dir.as_ref(), Some(&original_dir));
+    assert_eq!(s.media.smart_folder_epoch.load(Ordering::SeqCst), epoch_before);
+    drop(alias_lock);
+
+    // A missing leaf locked through a parent mount alias still shares the lock once created.
+    let parent = crate::tests::TestDir::new("smart-loc-alias-parent");
+    let parent_id = dir_identity(&parent).expect("parent directory identity is available on this platform");
+    let leaf_name = std::ffi::OsString::from("Smart Previews");
+    let missing_alias = SmartFolderKey {
+        paths: vec![PathBuf::from("/smart-previews-mount-alias/missing/Smart Previews")],
+        anchors: vec![(parent_id, vec![leaf_name.clone()])],
+    };
+    let pre_lock = smart_write_lock_for_key(missing_alias);
+    let real_leaf = parent.join(&leaf_name);
+    std::fs::create_dir_all(&real_leaf).unwrap();
+    let post_lock = smart_write_lock(&real_leaf);
+    assert!(Arc::ptr_eq(&pre_lock, &post_lock));
+
+    // A distinct directory identity gets its own lock even with a different alias path.
+    let target_lock = smart_write_lock(&target);
+    assert!(!Arc::ptr_eq(&post_lock, &target_lock));
+    let target_id = dir_identity(&target).expect("target directory identity is available on this platform");
+    let target_alias = SmartFolderKey { paths: vec![PathBuf::from("/smart-previews-mount-alias/dst")], anchors: vec![(target_id, Vec::new())] };
+    let target_alias_lock = smart_write_lock_for_key(target_alias);
+    assert!(Arc::ptr_eq(&target_alias_lock, &target_lock));
+    let gate = target_alias_lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let err = smart_location(&mut s, &params).unwrap_err().to_string();
+    drop(gate);
+    assert!(err.contains("Try again"), "{err}");
+    assert_eq!(s.media.smart_dir.as_ref(), Some(&original_dir));
 }
 
 /// Snapshot a status query without filesystem work. The returned job checks both the original
@@ -2911,7 +3228,8 @@ mod smart_provenance_tests {
         let target = super::SmartWhiteTarget::new(&session.media, &photo).unwrap();
         session.commit("Add", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
         {
-            let _locks = old.lock();
+            let lock = super::smart_write_lock(&dir);
+            let _locks = old.lock(&lock);
             super::write_smart_preview(&dir, &path, &bytes, crate::lens_profiles::cache_key(), read, &[target], &old).unwrap();
         }
 
