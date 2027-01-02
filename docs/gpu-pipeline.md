@@ -167,21 +167,20 @@ window's device in `adopt_window_device`: a time-out there is kept as the outcom
 own is tried, while any other failure of the adoption still falls back to a device of its own. The reason
 `GPU device creation did not finish in 120 s (LIGHTCRAFT_GPU_INIT_TIMEOUT): …` appears in Settings ▸
 Performance, Help ▸ System Info, `perf.gpuReason` and the log. The no-GPU notice does not show it: that
-notice is only for a machine where no graphics adapter was found. The worker keeps its share of
-the GPU work in flight and the crash sentinel while it is still inside the driver. Requests to create
-another kind of device fail immediately with the same reason until all admitted creation workers
-have left the driver. That refusal is temporary and is not remembered: the device it turned away
-is created on a later request, once the workers have left (the warm-up thread stops when its try
-is refused, and the next render creates the device). While the render device is turned away like
-this, the status displays (Settings ▸ Performance, Help ▸ System Info, `app.gpu`, `perf.gpuReason`) show
+notice is only for a machine where no graphics adapter was found. The worker drops any late result
+on its own thread, keeping the GPU work in flight and the crash sentinel active through cleanup.
+Requests to create another kind of device fail immediately with the same reason until all admitted
+creation workers have left the driver. That refusal is temporary and is not remembered: the device
+it turned away is created on a later request, once the workers have left (the warm-up thread stops
+when its try is refused, and the next render creates the device). While the render device is turned
+away like this, the status displays (Settings ▸ Performance, Help ▸ System Info, `app.gpu`, `perf.gpuReason`) show
 the stuck creation's reason (`gpu::creation_refused`, `gpu::unavailable_reason`) instead of "starting…";
-`gpu::ready` stays `false`. Only the device whose own creation
-passed the limit stays unavailable for the process. If a worker returns after its caller times
-out, it releases its marker scope and leaks any late device to avoid calling back into the driver.
+`gpu::ready` stays `false`. Only the device whose own creation passed the limit stays unavailable
+for the process.
 
-**Quitting.** The devices are never dropped, and renders run on worker threads: a render still inside
-the driver while the process exits crashes there (a SIGSEGV in the NVIDIA Vulkan driver on Linux,
-issue #620), which no panic hook catches. So every entry into a device counts as work in flight
+**Quitting.** The devices kept for the process are never dropped, and renders run on worker threads:
+a render still inside the driver while the process exits crashes there (a SIGSEGV in the NVIDIA
+Vulkan driver on Linux, issue #620), which no panic hook catches. So every entry into a device counts as work in flight
 (`crates/gpu/src/exit.rs`), and the desktop app ends with `LightcraftApp::shutdown` (from `on_exit`,
 after settings and library are saved): `gpu::begin_shutdown()` — from then on `gpu::render` returns
 `None`, no device is created, denoise tiles fail over and a render job gives up instead of rendering
@@ -189,10 +188,10 @@ on the CPU — then the render pool stops (queued jobs dropped, running ones wai
 `gpu::wait_idle` waits for GPU work on other threads (export, denoise, the device warm-up). One
 deadline of 2 s covers those steps. The app also waits up to 30 s for the warm-up thread
 (`gpu::wait_warm_up`) because exiting while it loads the driver can hang or crash in the Vulkan
-loader. The creation deadline stays the same during shutdown. If creation returns during the
-quit wait, its worker releases its marker scope. A warm-up that times out can finish while its
-creation worker is still in the driver. If marked work is still active when the process exits,
-the marker stays for the next launch.
+loader. The creation deadline stays the same during shutdown. A warm-up that times out can finish
+while its creation worker is still in the driver. The worker releases its marker scope after driver
+work, including any late cleanup. If marked work is still active when the process exits, the marker
+stays for the next launch.
 
 A job pool that is dropped (headless hosts, tests) waits for its running jobs the same way (`JobPool::shutdown`, `crates/preview/src/pool.rs`),
 and a dropped `LightcraftApp` waits, bounded, for a device warm-up still loading the driver
@@ -203,8 +202,8 @@ hung inside the Vulkan loader as it opened the driver.
 **Crash sentinel.** The desktop app writes `gpu-init.marker` into its settings folder (next to
 `ui.json`: `%APPDATA%\LightCraft`, `~/Library/Application Support/LightCraft`,
 `~/.config/lightcraft`) just before the compute device is created and its kernels are compiled (and, on the first
-AI denoise, before that network's kernels are) and removes it as soon as that returns, successfully or
-not (issue #250: Apple's Metal compiler, `MTLCompilerService`, aborting on a kernel on an older Intel
+AI denoise, before that network's kernels are) and removes it when the work ends, including any late
+cleanup (issue #250: Apple's Metal compiler, `MTLCompilerService`, aborting on a kernel on an older Intel
 Mac). The file is flushed to disk when it is written, as a machine reset can follow. It also covers
 GPU renders (#5951): from the start of each render until the first one in the process has finished on the GPU, and
 afterwards only for a render that has run longer than 5 s (a watcher thread writes it then, and
