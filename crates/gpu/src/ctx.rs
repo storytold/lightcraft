@@ -1386,24 +1386,71 @@ mod tests {
         }
     }
 
+    /// Every change `b` makes to local `v` of `f`: the value a store gives it, `None` where a call gets a pointer to it.
+    fn changes(
+        f: &wgpu::naga::Function,
+        b: &wgpu::naga::Block,
+        v: wgpu::naga::Handle<wgpu::naga::LocalVariable>,
+        out: &mut Vec<Option<wgpu::naga::Handle<wgpu::naga::Expression>>>,
+    ) {
+        use wgpu::naga::{Expression, Handle, Statement};
+        let is_v = |h: Handle<Expression>| matches!(f.expressions[h], Expression::LocalVariable(l) if l == v);
+        for st in b.iter() {
+            match st {
+                Statement::Store { pointer, value } if is_v(*pointer) => out.push(Some(*value)),
+                Statement::Call { arguments, .. } if arguments.iter().any(|a| is_v(*a)) => out.push(None),
+                Statement::Block(inner) => changes(f, inner, v, out),
+                Statement::If { accept, reject, .. } => [accept, reject].into_iter().for_each(|b| changes(f, b, v, out)),
+                Statement::Switch { cases, .. } => cases.iter().for_each(|c| changes(f, &c.body, v, out)),
+                Statement::Loop { body, continuing, .. } => [body, continuing].into_iter().for_each(|b| changes(f, b, v, out)),
+                _ => {}
+            }
+        }
+    }
+
+    /// Whether a loop of `f` is `for (var i = A; i < N; i += S)` (or `<=`) with `A`, `N` and a whole `S` above 0 known
+    /// when the shader compiles, and nothing else changes `i`. Any other loop counts as open.
+    fn has_fixed_count(f: &wgpu::naga::Function, body: &wgpu::naga::Block, continuing: &wgpu::naga::Block) -> bool {
+        use wgpu::naga::{BinaryOperator as Op, Expression as E, Handle, Literal, Statement};
+        let known = |h: Handle<E>| matches!(f.expressions[h], E::Literal(_) | E::Constant(_));
+        let local = |h: Handle<E>| match f.expressions[h] {
+            E::Load { pointer } => match f.expressions[pointer] {
+                E::LocalVariable(v) => Some(v),
+                _ => None,
+            },
+            _ => None,
+        };
+        // the body starts with `if (i < N) {} else { break; }`
+        let first = body.iter().find(|s| !matches!(s, Statement::Emit(_)));
+        let Some(Statement::If { condition, reject, .. }) = first else { return false };
+        let E::Binary { op: Op::Less | Op::LessEqual, left, right } = f.expressions[*condition] else { return false };
+        let Some(i) = local(left) else { return false };
+        if !matches!(reject.first(), Some(Statement::Break)) || !known(right) {
+            return false;
+        }
+        let (mut in_body, mut steps, mut all) = (Vec::new(), Vec::new(), Vec::new());
+        changes(f, body, i, &mut in_body);
+        changes(f, continuing, i, &mut steps);
+        changes(f, &f.body, i, &mut all);
+        let [Some(step)] = steps[..] else { return false };
+        let E::Binary { op: Op::Add, left, right } = f.expressions[step] else { return false };
+        let steps_up = local(left) == Some(i) && matches!(f.expressions[right], E::Literal(Literal::U32(1..) | Literal::I32(1..)));
+        // (every other change is a start value: the declaration's, or a store outside the loop)
+        let starts_known = f.local_variables[i].init.is_none_or(known) && all.iter().all(|c| c.is_some_and(|h| h == step || known(h)));
+        in_body.is_empty() && steps_up && starts_known
+    }
+
     /// Functions of `module` that write a vector's component by a run-time index (`v[i] = …`) while a loop with no
     /// fixed count runs, in the function itself or around a call of it. FXC (DX12 on Windows) can't address such a
     /// component, so it unrolls every loop around the write, and a loop it can't unroll fails the whole module (X3511).
     fn indexed_vector_writes_in_open_loops(module: &wgpu::naga::Module) -> std::collections::BTreeSet<String> {
         use wgpu::naga::valid::{Capabilities, FunctionInfo, ModuleInfo, ValidationFlags, Validator};
-        use wgpu::naga::{AddressSpace, BinaryOperator as Op, Block, Expression as E, Function, Handle, Module, Statement, TypeInner};
+        use wgpu::naga::{AddressSpace, Block, Expression as E, Function, Handle, Module, Statement, TypeInner};
         struct Walk<'a> {
             module: &'a Module,
             info: &'a ModuleInfo,
             seen: std::collections::HashSet<(Handle<Function>, bool)>,
             found: std::collections::BTreeSet<String>,
-        }
-        // `for (…; i < N; …)` with `N` a constant: the body starts with `if (i < N) {} else { break; }`
-        fn fixed_count(f: &Function, body: &Block) -> bool {
-            let first = body.iter().find(|s| !matches!(s, Statement::Emit(_)));
-            let Some(Statement::If { condition, reject, .. }) = first else { return false };
-            let E::Binary { op: Op::Less | Op::LessEqual, right, .. } = f.expressions[*condition] else { return false };
-            matches!(reject.first(), Some(Statement::Break)) && matches!(f.expressions[right], E::Literal(_) | E::Constant(_))
         }
         impl Walk<'_> {
             fn function(&mut self, h: Handle<Function>, open: bool) {
@@ -1430,7 +1477,7 @@ mod tests {
                         }
                         Statement::Switch { cases, .. } => cases.iter().for_each(|c| self.block(f, info, &c.body, open)),
                         Statement::Loop { body, continuing, .. } => {
-                            let open = open || !fixed_count(f, body);
+                            let open = open || !has_fixed_count(f, body, continuing);
                             self.block(f, info, body, open);
                             self.block(f, info, continuing, open);
                         }
@@ -1452,17 +1499,32 @@ mod tests {
     #[test]
     fn no_kernel_makes_fxc_unroll_a_loop_with_no_fixed_count() {
         let parse = |src: &str| wgpu::naga::front::wgsl::parse_str(src).unwrap();
-        let shader = |count: &str, write: &str| {
-            parse(&format!(
+        // (`outer` opens the loop around the call of `look`, `write` is the body of the loop in it)
+        let found = |outer: &str, write: &str| {
+            let module = parse(&format!(
                 "@group(0) @binding(0) var<storage, read_write> a: array<f32>;
+                fn bump(p: ptr<function, u32>) {{ *p = u32(a[1]); }}
                 fn look() -> f32 {{ var v = vec3<f32>(0.0); for (var o = 0u; o < 3u; o++) {{ {write} }} return v.x; }}
-                @compute @workgroup_size(1) fn main() {{ for (var k = 0u; k < {count}; k++) {{ a[k] = look(); }} }}"
-            ))
+                @compute @workgroup_size(1) fn main() {{ {outer} a[0] = look(); }} }}"
+            ));
+            indexed_vector_writes_in_open_loops(&module).into_iter().collect::<Vec<_>>()
         };
-        let found = |count, write| indexed_vector_writes_in_open_loops(&shader(count, write)).into_iter().collect::<Vec<_>>();
-        assert_eq!(found("u32(a[0])", "v[o] = 1.0;"), ["look"]);
-        assert!(found("4u", "v[o] = 1.0;").is_empty(), "FXC unrolls a loop with a fixed count");
-        assert!(found("u32(a[0])", "v.y = f32(o);").is_empty(), "a named component has an address");
+        for fixed in ["for (var k = 0u; k < 4u; k++) {", "for (var k = 1; k <= 7; k += 2) {"] {
+            assert!(found(fixed, "v[o] = 1.0;").is_empty(), "FXC unrolls a loop with a fixed count: {fixed}");
+        }
+        for open in [
+            "for (var k = 0u; k < u32(a[0]); k++) {",
+            "for (var k = u32(a[0]); k < 4u; k++) {",
+            "for (var k = 0u; k < 4u; k += u32(a[0])) {",
+            "for (var k = 0u; k < 4u; k++) { k = u32(a[0]);",
+            "for (var k = 0u; k < 4u; k++) { bump(&k);",
+            "var k = 0u; while (k < 4u) { k += u32(a[0]);",
+            "while (a[0] < 4.0) {",
+            "loop { if (a[0] > 4.0) { break; }",
+        ] {
+            assert_eq!(found(open, "v[o] = 1.0;"), ["look"], "{open}");
+            assert!(found(open, "v.y = f32(o);").is_empty(), "a named component has an address: {open}");
+        }
 
         let consts = super::constants();
         for m in super::MODULES {
