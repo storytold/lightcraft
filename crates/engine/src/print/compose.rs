@@ -416,6 +416,16 @@ impl CellStyle {
     }
 }
 
+/// Zoom to Fill scales a photo until it covers its cell and then crops the overflow, so a photo much narrower than its
+/// cell would be made far larger than the cell (a 2000 x 2 strip over a 600 x 600 cell is 600 000 x 600). The scaled
+/// size is held to what a whole page may be.
+fn fill_size_in_bounds(w: usize, h: usize) -> Result<(), String> {
+    if (w as u64).saturating_mul(h as u64) > MAX_PAGE_PIXELS {
+        return Err(format!("a photo this narrow can't fill its cell ({w} x {h} pixels before cropping): turn Zoom to Fill off or crop the photo"));
+    }
+    Ok(())
+}
+
 /// Draws `photo` into `cell` of `page`: border frame, the photo fitted or filled (and turned when
 /// asked), then the inner stroke on top of it. Returns where the photo landed.
 pub fn draw_cell(page: &mut Image16, photo: &Image16, cell: PxRect, style: &CellStyle) -> Result<PxRect, String> {
@@ -425,6 +435,7 @@ pub fn draw_cell(page: &mut Image16, photo: &Image16, cell: PxRect, style: &Cell
     let (aw, ah) = (cell.w - 2 * border, cell.h - 2 * border);
     let p = place(photo.w as f64, photo.h as f64, aw, ah, style.fill, style.rotate).ok_or("a photo has no size")?;
     let (uw, uh) = p.unturned();
+    fill_size_in_bounds(uw, uh)?;
     let mut img = photo.resized(uw, uh)?;
     if p.rotated {
         img = img.rotated_cw()?;
@@ -666,6 +677,7 @@ pub fn prepare(session: &mut Session, settings: &PrintSettings, photos: &[PhotoI
             let (aw, ah) = (cell.w - 2 * border, cell.h - 2 * border);
             let p = place(nw as f64, nh as f64, aw, ah, style.fill, style.rotate).ok_or("a photo has no size")?;
             let (rw, rh) = p.unturned();
+            fill_size_in_bounds(rw, rh).map_err(|e| format!("{name}: {e}"))?;
             let job = session.export_job(*id, rw, rh, OutputSpace::Rec2020, OutputDepth::U16)?;
             items.push(Item { page, name, cell, key: (id.0, rw, rh), job });
         }

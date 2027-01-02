@@ -431,3 +431,16 @@ fn caps_and_hostile_settings_are_refused() {
     big.job.ppi = 720.0;
     assert!(prepare(&mut s, &big, &vec![ids[0]; 60]).is_err());
 }
+
+/// A strip much narrower than its cell, filled: the scaled size (before cropping) is refused, not allocated.
+#[test]
+fn a_photo_too_narrow_to_fill_its_cell_is_refused_before_it_is_scaled() {
+    let strip = Image16::filled(2000, 2, RED).unwrap();
+    let mut page = Image16::filled(600, 600, WHITE).unwrap();
+    let fill = CellStyle { fill: true, ..style() };
+    let cell = PxRect { x: 0, y: 0, w: 600, h: 600 };
+    let err = draw_cell(&mut page, &strip, cell, &fill).unwrap_err();
+    assert!(err.contains("can't fill its cell"), "{err}");
+    // fitted, the same strip is fine
+    assert!(draw_cell(&mut page, &strip, cell, &style()).is_ok());
+}
