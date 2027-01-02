@@ -1,9 +1,11 @@
+use rayon::prelude::*;
+
 use super::builtin::{BuiltinModel, builtin_marker};
 use super::model::{Loader, Model, ModelSlot, RunOn, STACK};
 use super::settings::EXT;
 use super::{
-    Arc, AtomicBool, AtomicUsize, ByteReader, Condvar, Control, DenoiserManifest, DevelopSettings, HashSet, Hasher128, Layout, Mutex, OnceLock,
-    Ordering, Params, Path, PathBuf, Photo, PoisonError, RunError, Source, SystemTime, denoise_bayer, product,
+    Arc, AtomicBool, AtomicUsize, ByteReader, Condvar, Control, DenoiserManifest, DevelopSettings, Domain, HashSet, Hasher128, Layout, LinearSpace,
+    Mutex, OnceLock, Ordering, Params, Path, PathBuf, Photo, PoisonError, RunError, Source, SystemTime, denoise_bayer, denoise_linear_rgb, product,
 };
 
 /// Most bytes of a raw file read for a denoise product.
@@ -25,6 +27,11 @@ pub(crate) struct Active {
 impl Active {
     pub(super) fn pin(&self) -> super::DenoiseModelPin {
         super::DenoiseModelPin { id: self.id.clone(), version: self.manifest.version.clone(), sha256: self.manifest.sha256.clone() }
+    }
+
+    /// Whether the model denoises the picture after its demosaic.
+    pub(super) fn demosaiced(&self) -> bool {
+        self.manifest.domain == Domain::LinearRgb
     }
 }
 
@@ -145,7 +152,7 @@ impl From<RunError> for MakeError {
 pub(crate) struct Progress {
     pub(super) done: AtomicUsize,
     pub(super) total: AtomicUsize,
-    /// The decoded layout, once the job knows whether it uses the processor-only X-Trans path.
+    /// Whether the job uses the built-in denoiser's processor-only X-Trans path, once the file's headers told.
     pub(super) is_xtrans: OnceLock<bool>,
     cancel: AtomicBool,
 }
@@ -182,6 +189,46 @@ fn layout_of(cfa: &lightcraft_raw::Cfa) -> Option<Layout> {
     Layout::from_cell([cfa.color_at(0, 0), cfa.color_at(1, 0), cfa.color_at(0, 1), cfa.color_at(1, 1)])
 }
 
+struct LinearRec2020Transform {
+    inv_matrix: lightcraft_color::Mat3,
+    wb: [f32; 3],
+}
+
+enum DenoiseInput {
+    Bayer {
+        mosaic: lightcraft_raw::Normalized,
+        layout: Layout,
+    },
+    LinearRgb {
+        camera_rgb: lightcraft_raster::Rgb32f,
+        color_transform: Option<LinearRec2020Transform>,
+        /// `max(R, G, B)` per pixel in the camera's own domain, taken before the colour transform: which pixels the
+        /// sensor clipped is not readable from the converted values the model sees.
+        clip_from: Option<Vec<f32>>,
+    },
+}
+
+/// Bytes the memory gate holds while a raw picture becomes a product, from the file's header, before anything is
+/// allocated: the model's scratch, and the picture's own allocations at their peak.
+///
+/// For a Bayer model that is the mosaic and the tiles. For a linear-RGB model the demosaic's own needs (the samples the
+/// decode stored, the normalised mosaic and the 12 B/px RGB it makes) and the tiles' (the model's input and the result
+/// accumulator at 12 B/px each, its weights at 4 B/px and, for a converted input, the camera-domain clip map at 4 B/px) do
+/// not overlap in time, but the RGB lives through both, so the larger of the two is reserved.
+fn reservation(domain: Domain, space: LinearSpace, pixels: usize, cpp: usize, scratch: usize, parallel: usize) -> usize {
+    let (tile_bytes, demosaic_bytes) = match domain {
+        Domain::BayerToRgb => (20, 0),
+        // while the demosaic runs, the samples the decode stored (up to 4 B each) sit beside the normalised mosaic (another
+        // 4 B each) and the 12 B/px RGB it makes, plus the model's own scratch
+        Domain::LinearRgb => (if space.is_default() { 28 } else { 32 }, 12 + cpp.saturating_mul(8)),
+    };
+    let tiles = pixels.saturating_mul(tile_bytes).saturating_add(scratch.saturating_mul(parallel));
+    if demosaic_bytes == 0 {
+        return tiles;
+    }
+    tiles.max(pixels.saturating_mul(demosaic_bytes).saturating_add(16 * 1024 * 1024))
+}
+
 /// Whether a colour filter is X-Trans, which the built-in denoiser cleans on the mosaic itself.
 pub(crate) fn is_xtrans(cfa: &lightcraft_raw::Cfa) -> bool {
     let xtrans = lightcraft_raw::Cfa::xtrans();
@@ -201,19 +248,13 @@ fn job_pool(threads: usize) -> Result<rayon::ThreadPool, MakeError> {
 }
 
 /// An X-Trans mosaic with what the built-in denoiser needs to know about it.
-pub(super) struct XTransMosaic {
+struct XTransMosaic {
     mosaic: lightcraft_raw::Normalized,
     cfa: lightcraft_raw::Cfa,
     pattern: lightcraft_denoise::xtrans::Pattern,
     noise: (f32, f32),
     /// The white balance the plain development demosaics with, as red and blue gains.
     gains: [f32; 3],
-}
-
-/// What a product is made from.
-pub(super) enum SensorMosaic {
-    Bayer(lightcraft_raw::Normalized, Layout),
-    XTrans(Box<XTransMosaic>),
 }
 
 /// The X-Trans mosaic of `raw` and its noise.
@@ -254,8 +295,9 @@ fn denoise_xtrans(x: XTransMosaic, threads: usize, ctl: &Control) -> Result<ligh
     })
 }
 
-/// The mosaic a product of `spec` is made from. [`MakeError::Unsupported`] for a file Denoise does not apply to.
-pub(super) fn sensor_mosaic(spec: &JobSpec, progress: Option<&Progress>) -> Result<SensorMosaic, MakeError> {
+/// The bytes of the file of `spec` and what its headers say. [`MakeError::Unsupported`] for a file the model does not
+/// apply to: the headers tell, so nothing is decoded and no model is loaded for it.
+fn read_raw(spec: &JobSpec) -> Result<(Vec<u8>, lightcraft_raw::RawInfo), MakeError> {
     let bytes = match &spec.read {
         Some(r) => r(&spec.path).map_err(MakeError::Failed)?,
         None => {
@@ -266,49 +308,103 @@ pub(super) fn sensor_mosaic(spec: &JobSpec, progress: Option<&Progress>) -> Resu
             lightcraft_catalog::safe_file::read_regular(&spec.path, MAX_RAW_BYTES).map_err(|e| MakeError::Failed(format!("{}: {e}", spec.path)))?
         }
     };
-    // the decode and the normalised mosaic wait their turn at the process-wide memory gate, as every decode does
-    {
-        let _held = crate::memory::work_gate().acquire(bytes.len().saturating_mul(4));
-        if lightcraft_raw::probe(&bytes).is_none() {
-            return Err(MakeError::Unsupported("not a raw file".into()));
-        }
-        let mut raw = match lightcraft_raw::decode(&bytes) {
-            Ok(r) => r,
-            Err(lightcraft_raw::RawError::Unsupported(why)) => return Err(MakeError::Unsupported(why)),
-            Err(e) => return Err(MakeError::Failed(e.to_string())),
-        };
-        drop(bytes);
-        // the photosites the plain development replaces (`files::load`) are replaced here too, or the model keeps them
-        if let Some(share) = spec.hot_pixels {
-            raw.suppress_hot_pixels_with(share);
-        }
-        if raw.cpp == 1 && raw.cfa.as_ref().is_some_and(is_xtrans) {
-            if spec.manifest.id != lightcraft_denoise::builtin::ID {
+    if lightcraft_raw::probe(&bytes).is_none() {
+        return Err(MakeError::Unsupported("not a raw file".into()));
+    }
+    // headers only: how big the picture is decides what making it reserves, before it is allocated. (The headers of a few
+    // formats are only complete once their samples are decoded, so the probe waits its turn at the memory gate too)
+    let probed = {
+        let _probing = crate::memory::work_gate().acquire(bytes.len().saturating_mul(4));
+        lightcraft_raw::probe_info(&bytes)
+    };
+    let info = match probed {
+        Ok(info) => info,
+        Err(lightcraft_raw::RawError::Unsupported(why)) => return Err(MakeError::Unsupported(why)),
+        Err(e) => return Err(MakeError::Failed(e.to_string())),
+    };
+    // what the file is decides whether a model takes it at all: the headers say so, and a model need not be loaded for a
+    // file it cannot run on
+    match spec.manifest.domain {
+        Domain::BayerToRgb => {
+            let builtin = spec.manifest.id == lightcraft_denoise::builtin::ID;
+            if info.cpp == 1 && info.cfa.as_ref().is_some_and(is_xtrans) {
+                if !builtin {
+                    return Err(MakeError::Unsupported(
+                        "this denoise model is for Bayer sensors and this photo is from an X-Trans one: choose the Built-in denoiser or a linear-RGB model for it"
+                            .into(),
+                    ));
+                }
+            } else if info.cpp != 1 || !info.cfa.as_ref().is_some_and(lightcraft_raw::Cfa::is_bayer) {
                 return Err(MakeError::Unsupported(
-                    "this denoise model is for Bayer sensors and this photo is from an X-Trans one: choose the Built-in denoiser for it".into(),
+                    if builtin {
+                        "the Built-in denoiser takes only Bayer and X-Trans raw files (this one has another sensor layout or is already demosaiced)"
+                    } else {
+                        "only Bayer raw files can be denoised with a Bayer model (this one has another sensor layout or is already demosaiced)"
+                    }
+                    .into(),
                 ));
             }
-            if raw.width.saturating_mul(raw.height) > lightcraft_denoise::run::MAX_PIXELS {
-                return Err(MakeError::Failed("the picture is too large for denoise".into()));
+        }
+        Domain::LinearRgb => {
+            if info.cpp != 1 && info.cpp != 3 {
+                return Err(MakeError::Unsupported("only raw files with 1 or 3 samples per pixel can be denoised".into()));
             }
-            if let Some(progress) = progress {
-                let _ = progress.is_xtrans.set(true);
-            }
-            return Ok(SensorMosaic::XTrans(Box::new(xtrans_mosaic(raw, spec.parallel)?)));
         }
-        if raw.cpp != 1 || !raw.cfa.as_ref().is_some_and(lightcraft_raw::Cfa::is_bayer) {
-            return Err(MakeError::Unsupported(
-                "only Bayer and X-Trans raw files can be denoised (this one has another sensor layout or is already demosaiced)".into(),
-            ));
-        }
-        if let Some(progress) = progress {
-            let _ = progress.is_xtrans.set(false);
-        }
-        let n = raw.normalized().map_err(|e| MakeError::Failed(e.to_string()))?;
-        drop(raw);
-        let layout =
-            n.cfa.as_ref().and_then(layout_of).ok_or_else(|| MakeError::Unsupported("the colour filter layout is not a Bayer pattern".into()))?;
-        Ok(SensorMosaic::Bayer(n, layout))
+    }
+    // every way of denoising has this limit: a larger picture is refused before its samples and its RGB are allocated
+    if info.active_area.width.saturating_mul(info.active_area.height) > lightcraft_denoise::run::MAX_PIXELS {
+        return Err(MakeError::Failed("the picture is too large for denoise".into()));
+    }
+    Ok((bytes, info))
+}
+
+/// The decoded raw of `spec`, without the photosites the plain development replaces (`files::load`), or the model keeps
+/// them. That is before any demosaic, which would spread one over its neighbours.
+fn decode_raw(spec: &JobSpec, bytes: Vec<u8>) -> Result<lightcraft_raw::RawImage, MakeError> {
+    let mut raw = match lightcraft_raw::decode(&bytes) {
+        Ok(r) => r,
+        Err(lightcraft_raw::RawError::Unsupported(why)) => return Err(MakeError::Unsupported(why)),
+        Err(e) => return Err(MakeError::Failed(e.to_string())),
+    };
+    if let Some(share) = spec.hot_pixels {
+        raw.suppress_hot_pixels_with(share);
+    }
+    Ok(raw)
+}
+
+/// The normalised mosaic of a Bayer `raw`, and its layout.
+fn bayer_mosaic(raw: lightcraft_raw::RawImage) -> Result<(lightcraft_raw::Normalized, Layout), MakeError> {
+    let n = raw.normalized().map_err(|e| MakeError::Failed(e.to_string()))?;
+    let layout =
+        n.cfa.as_ref().and_then(layout_of).ok_or_else(|| MakeError::Unsupported("the colour filter layout is not a Bayer pattern".into()))?;
+    Ok((n, layout))
+}
+
+/// The camera RGB of the whole active area of `raw`. Demosaiced white balanced and divided back, as the plain development
+/// is: on the sensor's own scale the interpolation gives neutral edges coloured outlines, which no later white balance
+/// takes out. What the plain development does after its demosaic (`OpcodeList3`, the crop, the pixels' shape) is left
+/// for the load of the product to do.
+fn balanced_demosaic(mut raw: lightcraft_raw::RawImage, wb: [f32; 3]) -> Result<lightcraft_raster::Rgb32f, MakeError> {
+    raw.opcodes.list3 = Default::default();
+    raw.crop = lightcraft_raw::Rect::new(0, 0, raw.active_area.width, raw.active_area.height);
+    raw.pixel_aspect = 1.0;
+    let (rgb, _) = raw
+        .take_develop_balanced_masked(lightcraft_raw::Method::Ahd, wb, crate::files::HIGHLIGHT_CLIP)
+        .map_err(|e| MakeError::Failed(e.to_string()))?;
+    Ok(rgb)
+}
+
+/// Whether a product of `spec` could be made from its file, without loading the model or demosaicing.
+/// [`MakeError::Unsupported`] for a file Denoise does not apply to.
+pub(super) fn check_file(spec: &JobSpec) -> Result<(), MakeError> {
+    let (bytes, _) = read_raw(spec)?;
+    let _held = crate::memory::work_gate().acquire(bytes.len().saturating_mul(4));
+    let raw = decode_raw(spec, bytes)?;
+    match spec.manifest.domain {
+        // (a photo with no noise to measure is exported without denoise, so the noise is measured here too)
+        Domain::BayerToRgb if raw.cfa.as_ref().is_some_and(is_xtrans) => xtrans_mosaic(raw, spec.parallel).map(|_| ()),
+        Domain::BayerToRgb => bayer_mosaic(raw).map(|_| ()),
+        Domain::LinearRgb => raw.normalized().map(|_| ()).map_err(|e| MakeError::Failed(e.to_string())),
     }
 }
 
@@ -324,9 +420,11 @@ pub(crate) fn make_product(spec: &JobSpec, progress: Option<&Progress>) -> Resul
     if cancelled() {
         return Err(MakeError::Cancelled);
     }
-    let sensor = sensor_mosaic(spec, progress)?;
-    if cancelled() {
-        return Err(MakeError::Cancelled);
+    let (bytes, info) = read_raw(spec)?;
+    // the built-in denoiser cleans an X-Trans mosaic itself, on the processor; a linear-RGB model takes it demosaiced
+    let on_mosaic = spec.manifest.domain == Domain::BayerToRgb && info.cfa.as_ref().is_some_and(is_xtrans);
+    if let Some(p) = progress {
+        let _ = p.is_xtrans.set(on_mosaic);
     }
     let report = |done: usize, total: usize| {
         if let Some(p) = progress {
@@ -335,28 +433,88 @@ pub(crate) fn make_product(spec: &JobSpec, progress: Option<&Progress>) -> Resul
         }
     };
     let ctl = Control { cancel: progress.map(|p| &p.cancel), progress: Some(&report) };
-    let (mosaic, layout) = match sensor {
-        SensorMosaic::Bayer(mosaic, layout) => (mosaic, layout),
-        SensorMosaic::XTrans(x) => {
-            // the mosaic, its working copies and the RGB picture
-            let _held = crate::memory::work_gate().acquire(x.mosaic.data.len().saturating_mul(40));
-            let rgb = denoise_xtrans(*x, spec.parallel, &ctl)?;
-            if cancelled() {
-                return Err(MakeError::Cancelled);
-            }
-            product::write(&spec.product, &rgb, &spec.key).map_err(|e| MakeError::Failed(format!("could not save the denoised picture: {e}")))?;
-            return Ok(true);
+    let pixels = info.active_area.width.saturating_mul(info.active_area.height);
+    if on_mosaic {
+        // the mosaic, its working copies and the RGB picture
+        let _held = crate::memory::work_gate().acquire(pixels.saturating_mul(40).max(bytes.len().saturating_mul(4)));
+        if cancelled() {
+            return Err(MakeError::Cancelled);
         }
-    };
-    let decoded = began.elapsed();
+        let mosaic = xtrans_mosaic(decode_raw(spec, bytes)?, spec.parallel)?;
+        if cancelled() {
+            return Err(MakeError::Cancelled);
+        }
+        let rgb = denoise_xtrans(mosaic, spec.parallel, &ctl)?;
+        if cancelled() {
+            return Err(MakeError::Cancelled);
+        }
+        product::write(&spec.product, &rgb, &spec.key).map_err(|e| MakeError::Failed(format!("could not save the denoised picture: {e}")))?;
+        return Ok(true);
+    }
     let model = loaded(spec)?;
     // Packed input, returned RGB and the preceding group's RGB overlap while tiles run.
     let scratch =
         model.bytes_per_tile().saturating_add(128usize.saturating_mul(spec.manifest.tile as usize).saturating_mul(spec.manifest.tile as usize));
     let (_, budget) = crate::memory::work_gate().usage();
     let parallel = spec.parallel.clamp(1, 4).min((budget / scratch.max(1)).max(1));
-    let _held = crate::memory::work_gate().acquire(mosaic.data.len().saturating_mul(20).saturating_add(scratch.saturating_mul(parallel)));
-    model.prepare(&mosaic.data, mosaic.width, mosaic.height);
+    // one reservation for the whole making, taken before the first allocation: the samples the decode leaves and the RGB
+    // the demosaic makes are charged from the moment they exist, never held uncharged while the model loads or the tiles
+    // wait for their turn
+    let reserved = reservation(spec.manifest.domain, spec.manifest.space, pixels, info.cpp, scratch, parallel);
+    let _held = crate::memory::work_gate().acquire(reserved.max(bytes.len().saturating_mul(4)));
+    // the wait for room can be long, and a job the user has given up on does not decode a picture for nothing
+    if cancelled() {
+        return Err(MakeError::Cancelled);
+    }
+    let read = began.elapsed();
+    let demosaic_started = web_time::Instant::now();
+    let input = {
+        let raw = decode_raw(spec, bytes)?;
+        match spec.manifest.domain {
+            Domain::BayerToRgb => {
+                let (mosaic, layout) = bayer_mosaic(raw)?;
+                DenoiseInput::Bayer { mosaic, layout }
+            }
+            Domain::LinearRgb => {
+                let (matrix, wb) = lightcraft_raw::color::camera_to_rec2020(&raw, lightcraft_raw::color::as_shot_white_xy(&raw));
+                let color_transform_info = match spec.manifest.space {
+                    LinearSpace::CameraRgb => None,
+                    LinearSpace::LinRec2020 => {
+                        if wb.iter().any(|&w| !w.is_finite() || w <= 0.0) {
+                            return Err(MakeError::Failed("invalid camera white balance multipliers".into()));
+                        }
+                        let inv_matrix = matrix.inverse().ok_or_else(|| MakeError::Failed("camera color matrix is not invertible".into()))?;
+                        Some((matrix, inv_matrix, wb))
+                    }
+                };
+                let mut camera_rgb = balanced_demosaic(raw, wb)?;
+                let (color_transform, clip_from) = match color_transform_info {
+                    None => (None, None),
+                    Some((matrix, inv_matrix, wb)) => {
+                        // Clipping is a property of the sensor, so measure it before the white balance and the colour
+                        // matrix move the values into Rec.2020, where "at white" no longer means the camera clipped.
+                        let clip_from: Vec<f32> = camera_rgb.data.iter().map(|px| px[0].max(px[1]).max(px[2])).collect();
+                        let m = matrix.to_f32();
+                        camera_rgb.data.par_iter_mut().for_each(|px| {
+                            let balanced = [px[0] * wb[0], px[1] * wb[1], px[2] * wb[2]];
+                            let r = m[0][0] * balanced[0] + m[0][1] * balanced[1] + m[0][2] * balanced[2];
+                            let g = m[1][0] * balanced[0] + m[1][1] * balanced[1] + m[1][2] * balanced[2];
+                            let b = m[2][0] * balanced[0] + m[2][1] * balanced[1] + m[2][2] * balanced[2];
+                            *px = [r, g, b];
+                        });
+                        (Some(LinearRec2020Transform { inv_matrix, wb }), Some(clip_from))
+                    }
+                };
+                DenoiseInput::LinearRgb { camera_rgb, color_transform, clip_from }
+            }
+        }
+    };
+    let decoded = demosaic_started.elapsed();
+    let tiled = web_time::Instant::now();
+    // the built-in denoiser measures the whole photo's noise once, from its mosaic; a linear-RGB model has no mosaic to measure
+    if let DenoiseInput::Bayer { mosaic, .. } = &input {
+        model.prepare(&mosaic.data, mosaic.width, mosaic.height);
+    }
     if cancelled() {
         return Err(MakeError::Cancelled);
     }
@@ -370,21 +528,49 @@ pub(crate) fn make_product(spec: &JobSpec, progress: Option<&Progress>) -> Resul
         protect_saturated: spec.manifest.id != lightcraft_denoise::builtin::ID,
         parallel: parallel.max(1),
     };
+    // the tiles run on threads of their own, so a busy window's renders keep theirs
     let pool = job_pool(params.parallel)?;
-    let rgb = pool.install(|| denoise_bayer(&mosaic.data, mosaic.width, mosaic.height, layout, runner, &params, &ctl))?;
-    drop(mosaic);
+    let (mut rgb, color_transform) = match input {
+        DenoiseInput::Bayer { mosaic, layout } => {
+            (pool.install(|| denoise_bayer(&mosaic.data, mosaic.width, mosaic.height, layout, runner, &params, &ctl))?, None)
+        }
+        DenoiseInput::LinearRgb { camera_rgb, color_transform, clip_from } => {
+            (pool.install(|| denoise_linear_rgb(&camera_rgb, clip_from.as_deref(), runner, &params, &ctl))?, color_transform)
+        }
+    };
+    if let Some(transform) = color_transform {
+        let inv_m = transform.inv_matrix.to_f32();
+        let wb = transform.wb;
+        rgb.data.par_iter_mut().for_each(|px| {
+            let r = inv_m[0][0] * px[0] + inv_m[0][1] * px[1] + inv_m[0][2] * px[2];
+            let g = inv_m[1][0] * px[0] + inv_m[1][1] * px[1] + inv_m[1][2] * px[2];
+            let b = inv_m[2][0] * px[0] + inv_m[2][1] * px[1] + inv_m[2][2] * px[2];
+            // Negatives are kept, as the CameraRgb and Bayer paths keep them: the inverse matrix puts colours outside the
+            // camera's gamut below zero and noise does the same in the dark, and clipping them here would move hue; only a
+            // sample that is not a number is replaced. The display transform clips, not this step.
+            let cr = r / wb[0];
+            let cg = g / wb[1];
+            let cb = b / wb[2];
+            *px = [if cr.is_finite() { cr } else { 0.0 }, if cg.is_finite() { cg } else { 0.0 }, if cb.is_finite() { cb } else { 0.0 }];
+        });
+    }
     if cancelled() {
         return Err(MakeError::Cancelled);
     }
+    let modelled = tiled.elapsed();
     let ran = began.elapsed();
     product::write(&spec.product, &rgb, &spec.key).map_err(|e| MakeError::Failed(format!("could not save the denoised picture: {e}")))?;
     if std::env::var_os("LIGHTCRAFT_PROFILE").is_some() {
         eprintln!(
-            "[denoise] read + decode {:.0} ms, model (set-up, tiles, blend) {:.0} ms, write {:.0} ms",
+            "[denoise] load + read (with the memory wait) {:.0} ms, decode + demosaic {:.0} ms, model (set-up, tiles, blend) {:.0} ms, write {:.0} ms",
+            read.as_secs_f64() * 1e3,
             decoded.as_secs_f64() * 1e3,
-            (ran - decoded).as_secs_f64() * 1e3,
+            modelled.as_secs_f64() * 1e3,
             (began.elapsed() - ran).as_secs_f64() * 1e3
         );
     }
     Ok(true)
 }
+
+#[cfg(test)]
+mod tests;

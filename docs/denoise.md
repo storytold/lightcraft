@@ -92,9 +92,10 @@ The steps are the variance-stabilising transform, each colour's local mean broug
 and a Wiener pass, then the colour that stands out beyond chance in what was removed is put back. Single photosites far
 outside every near one of their colour are brought back to them first, and clipped photosites are left alone. The cleaned
 mosaic is then demosaiced like the plain picture, and the result is cached and mixed in by the Amount as for Bayer. The
-default Amount on first use for a Fujifilm X-Trans body is 70 instead of 50. X-Trans denoising always uses the processor.
-Settings and `denoise.status` report processor use for the running X-Trans job. An installed Bayer model is not used on
-these files: the panel says to choose the built-in denoiser.
+default Amount on first use for a Fujifilm X-Trans body is 70 instead of 50. The built-in denoiser always
+uses the processor for these files, and Settings and `denoise.status` report that while it works on one. An installed Bayer
+model is not used on them: the panel says to choose the built-in denoiser or a linear-RGB model, which can use the graphics
+card.
 
 To measure a change: `cargo run --release -p lightcraft-engine --example xtrans_denoise_bench -- FILES` adds known noise to
 clean low-ISO raws and scores the result. The `search` radius is limited separately on each axis to shifts that can fit a
@@ -173,7 +174,7 @@ ISO 6400 up.
 ## Installing your own model
 
 **No model weights are bundled.** Models live in the per-user `denoise-models` folder
-(override with `LIGHTCRAFT_DENOISE_MODELS`).
+(override with `LIGHTCRAFT_DENOISE_MODELS`). Each model's folder also keeps its graphics-card set-up state: `gpu-setup.marker` while the card is being set up for it, or after a set-up a crash cut short (the card is then not tried again until `denoise.settings {runOn}` clears it), and `gpu-setup.lock`, a small file that serialises set-ups and resets across LightCraft processes and stays in place once made.
 
 1. If your model already comes with a LightCraft `denoise-model.json`, put it in the same folder as the ONNX.
    If you only have the ONNX and know its input and output contract, use the example below to create the manifest.
@@ -182,8 +183,9 @@ ISO 6400 up.
 4. Choose the installed model under Edit ▸ Detail ▸ **Denoise Method** for the active photo,
    or choose **Set as Default** next to the model in Settings to use it for new denoise edits.
 
-The desktop app and the CLI also offer the pinned RawNIND model as a download (their default
-`rawnind-model` feature); a build with `--no-default-features --features denoise` offers
+The desktop app and the CLI also offer the pinned RawNIND models as downloads (their default
+`rawnind-model` feature): one for Bayer raws and `rawnind-linear` for X-Trans and other
+non-Bayer raws; a build with `--no-default-features --features denoise` offers
 user-supplied models only.
 Terms must be acknowledged before installation or
 download. Downloads use the shared pure-Rust `lightcraft-fetch` client, with resume,
@@ -226,9 +228,10 @@ extraction, hashing, parsing and CPU/GPU self-tests on one background installati
 Command clients can request the same asynchronous path with `background: true`.
 The synchronous command remains available for scripts that require the result immediately.
 
-The current contract is `bayerToRgb`: normalized, black-subtracted, non-white-balanced
-RGGB planes `[1, 4, tile, tile]` produce camera RGB `[1, 3, 2*tile, 2*tile]`.
-RawNIND uses a 512-cell tile, 64-cell overlap and a mean-matched nominal gain of 1e6.
+The supported model contracts are `bayerToRgb` and `linearRgb`:
+- `bayerToRgb`: normalized, black-subtracted, non-white-balanced RGGB planes `[1, 4, tile, tile]` produce camera RGB `[1, 3, 2*tile, 2*tile]`. RawNIND uses a 512-cell tile, 64-cell overlap and a mean-matched nominal gain of 1e6.
+- `linearRgb`: demosaiced linear camera RGB planes `[1, 3, tile, tile]` produce denoised planes `[1, 3, tile, tile]` in the same selected colour space: camera RGB, or Linear Rec. 2020 for a model whose `space` is `"linRec2020"` (the engine converts the answer back to camera RGB). Supports Fujifilm X-Trans (aperiodic $6 \times 6$ sensor mosaic, directional demosaicing) as well as Bayer and monochrome/linear RAW files. Models can specify optional `space`: `"cameraRgb"` (default, native sensor camera RGB) or `"linRec2020"` (standardized Linear Rec. 2020; mapped from as-shot balanced Camera RGB before inference and inverted back after denoising). Each colour plane's output scale is matched to its input on its own, within the model's deviation limit, which takes out a colour cast that covers the whole tile (one that differs between a tile's shadows and highlights can remain); see [Gain matching](#gain-matching).
+See `DenoiserManifest` for the validated JSON schema.
 
 ### Denoise manifest example
 
@@ -254,12 +257,12 @@ All fields shown above are required.
 | --- | --- |
 | `id` | A unique identifier of 1–64 lowercase ASCII letters, digits, dots, underscores or hyphens, starting with a letter or digit. `builtin` is reserved. |
 | `name`, `version` | The display name (1–80 characters) and model version (1–40 characters). Both are strings. |
-| `domain` | `bayerToRgb`, for the packed Bayer input and camera RGB output described above. |
-| `tile` | The input side in packed Bayer cells, a multiple of 16 from 64 to 2048. |
-| `overlap` | Shared packed cells between adjacent tiles. Use an even number at least 16 and less than half of `tile`. |
-| `gain` | Use `{"kind":"none"}` for output on the input's scale. A gain with `"kind":"matchMean"` requires numeric `nominal` (1e-6 to 1e12) and `max_deviation` (0 to 0.5), as specified by the model author. |
+| `domain` | `bayerToRgb`, for the packed Bayer input and camera RGB output described above, or `linearRgb`, for demosaiced RGB in and out. |
+| `tile` | The input side in packed Bayer cells (`bayerToRgb`) or pixels (`linearRgb`), a multiple of 16 from 64 to 2048. |
+| `overlap` | Shared cells or pixels between adjacent tiles. Use an even number at least 16 and less than half of `tile`. |
+| `gain` | Use `{"kind":"none"}` for output on the input's scale. A gain with `"kind":"matchMean"` requires numeric `nominal` (1e-6 to 1e12; a `linearRgb` model may also use the negative of these) and `max_deviation` (0 to 0.5), as specified by the model author. |
 
-Optional fields are `licence` (an object with `name`, `commercial` as `"yes"`, `"no"` or
+Optional fields are `space` (for `linearRgb` only: `cameraRgb`, the default, or `linRec2020`), `licence` (an object with `name`, `commercial` as `"yes"`, `"no"` or
 `"unknown"`, `url`, and `notice`), `source` (an HTTPS URL), `provenance` (training-data
 description), `sha256` (64 lowercase hexadecimal digits) and `sizeBytes` (the ONNX file
 size in bytes, up to 2 GiB). The manifest itself is limited to 64 KiB. See the
@@ -272,6 +275,35 @@ before using the model commercially.
 If installation fails, use the error shown in Settings to check the field or model
 requirement it names. A valid JSON file cannot change an ONNX model's input, output or
 operators. AI Defringe uses a [different, optional manifest](ai-defringe.md#the-model-contract).
+
+## Gain matching
+
+A model's output is not on its input's scale, and that scale drifts across the picture, so
+each tile's output is multiplied back onto its input: the mean of the tile's interior (away
+from the edges that blend into a neighbour) is measured per colour plane and the gain is
+clamped to the model's nominal value ± its deviation limit. Each plane is matched on its
+own. One gain for the whole tile turns a difference between the channels' scales into a
+colour cast: on X-Trans night shots the 1600 px render came out with red 7–9 levels down and
+green 3 up (8-bit sRGB), and on two ISO 3200/6400 X-T1 files a render at Amount 100 now
+moves each plane by at most 0.2 of a level against the plain render, where one gain moved
+red by 1.7–1.9. Where a model scales the planes equally, the three gains are equal and the
+result is the same as before.
+
+## Demosaicing for a linear-RGB model
+
+The mosaic is white balanced (as shot) before the demosaic and the result divided back to
+camera RGB, exactly as the plain development does it. Interpolated on the sensor's own scale,
+sharp neutral edges get coloured outlines, which the white balance a model's `space` applies
+later cannot take out. When the denoised picture is developed, its clipped channels are told by
+the sensor's clip mask, again as for the plain one.
+
+## Highlight clipping
+
+Where the sensor clipped, a tile's output is replaced by its input, so highlight recovery
+sees the camera's clipped values. Clipping is decided in the camera's own domain, before
+the white balance and colour matrix a model's `space` applies: a converted channel at white
+does not mean the sensor clipped, and a camera channel at white can convert to less than
+white. The values blended back are always the model's own input.
 
 ## Photos, previews and exports
 
@@ -316,7 +348,9 @@ One idle CPU workspace is retained, and cache costs reserve room for the blended
 
 The GPU executor uses our WGSL kernels through wgpu. It checks a real model's output
 against the CPU and falls back on errors, unsupported networks or a slower device.
-Setup has a time limit and a crash marker. Automatic selection estimates throughput
+Setup has a time limit and a crash marker that holds an operating-system lock while a set-up runs,
+so a second LightCraft process waits for that set-up instead of taking its marker for a crash.
+Automatic selection estimates throughput
 from a check tile; this estimate can choose imperfectly on unmeasured hardware.
 Settings offers Automatic, Graphics card and Processor. GPU tests cover supported
 synthetic networks against the scalar executor; a real-model test compares CPU/GPU.
@@ -327,6 +361,12 @@ of the same shared vector from different invocations is not safe under WGSL
 ([component references](https://www.w3.org/TR/WGSL/#vector-component-reference));
 this caused incorrect Metal results (issue #479). Synthetic equivalence tests include
 repeated partial tiles and concurrent calls, and reject non-finite outputs.
+
+A full-size X-Trans denoise on a 4 GB laptop card (RTX 3050 Ti, DX12) held about 1.7 GB of
+graphics memory at Amount 50 and 2.5 GB at Amount 100, and two full-size exports started at
+once stalled with the graphics card on while they did not with it off. The cause is not
+established (the reported memory was not in the processes' own counters); on cards that
+small, run one full-size export at a time.
 
 ### Historical performance, measured 2026-10-07
 
@@ -378,7 +418,8 @@ locally otherwise. If it is slower, nothing is sent, so a photo never waits for 
 `denoise.status` → `device.remote.state` is `slower`, with both times (`remoteMs`, `localMs`). Measured with
 RawNIND: an Apple M3 laptop does a tile in 116 ms, an RTX 3060 Ti reached over Tailscale 345 ms there and back,
 so that laptop keeps its tiles; one without a fast card hands them over. A tile the server fails runs locally; after
-three failures the server is no longer used for that model. Both ends must
+three failures the server is no longer used for that model. Only Bayer
+models (`bayerToRgb`) can use a server: the protocol has no `linearRgb` tiles, so those run on this computer. Both ends must
 run the same model file: the client compares the manifest's SHA-256 (or the file's) when it first greets the server,
 and the server checks it again for every tile. `denoise.status` → `device.remote` reports the server's address, its
 device and whether it is used, or why not.
@@ -405,13 +446,18 @@ UI, CLI, control channel and MCP dispatch `denoise.toggle`, `denoise.photo.info`
 `denoise.photo.model`, `denoise.settings`,
 `denoise.queue`, `.cancel`, `.status`, `.pump`, `.clear`, and `denoise.models.*`
 (`list`, `install`, `download`, `downloads`, `downloadCancel`, `test`, `remove`,
-`select`). The develop control is `enhance.denoise`.
+`select`). The develop control is `enhance.denoise`. `denoise.settings` answers with
+`auto`, `cacheGb`, `threads` and `runOn`, and adds `warning` when the graphics card's
+set-up marker could not be cleared: the choice is applied either way, and the card stays
+off until the marker goes.
 
 Native apps enable inference through their `denoise` feature. A build without it and
 the web build report inference unavailable. Manifest/cache primitives still compile
 for WASM. Settings and models remain opt-in; nothing is downloaded on launch.
 
-Models support **Bayer RAW only**; the built-in denoiser supports Bayer and X-Trans. Foveon, demosaiced DNG and
-non-RAW images remain unsupported by this model contract. No measured quality parity
-with Lightroom is claimed. Apple/Metal and wider hardware verification, model policy,
-a linear-RGB contract and a side-by-side fidelity suite remain future work.
+The built-in denoiser supports **Bayer and X-Trans raws**; Bayer models support Bayer raws, and models with the `linearRgb`
+domain contract also support X-Trans, monochrome and linear raws. Foveon and non-RAW images remain unsupported by this
+model contract. No measured quality parity with Lightroom is claimed. The graphics-card path for models is verified on
+Metal (Apple M3 Max and M4 Pro), on DX12 (RTX 4090 Laptop and RTX 3050 Ti Laptop), and on Vulkan (Intel UHD Graphics, Mesa,
+on Linux, where both conformance tests match the CPU and the CPU and card exports of one photo are byte-identical; that card
+is slower than the CPU, so the engine picks the CPU there). Model policy and a side-by-side fidelity suite remain future work.

@@ -508,11 +508,20 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         let dl = downloads.iter().find(|d| d["id"] == m["id"]);
         model_row(app, ui, t, m, dl, runtime);
     }
-    hint(
-        ui,
-        t,
-        "Works on raw files from cameras with a standard (Bayer) sensor. The built-in denoiser also works on Fujifilm X-Trans raw files. Other files keep their normal noise reduction.",
-    );
+    // the denoiser is chosen per photo, so an installed linear-RGB model counts whether or not it is the default
+    if all.iter().any(|m| m["installed"] == true && m["domain"] == "linearRgb") {
+        hint(
+            ui,
+            t,
+            "Works on raw files from cameras with standard (Bayer) or Fujifilm X-Trans sensors, and on monochrome and linear raw files. Other files keep their normal noise reduction.",
+        );
+    } else {
+        hint(
+            ui,
+            t,
+            "Works on raw files from cameras with a standard (Bayer) sensor. The built-in denoiser also works on Fujifilm X-Trans raw files. Other files keep their normal noise reduction.",
+        );
+    }
     work_section(app, ui, t, &list);
 }
 
@@ -540,9 +549,9 @@ fn manifest_help(ui: &mut egui::Ui, t: &Tokens) {
     let help = egui::CollapsingHeader::new(tr("Model manifest help")).id_salt("denoiseManifestHelp").show(ui, |ui| {
         hint(ui, t, "Save denoise-model.json beside the ONNX file. This example describes the format; tile, overlap and gain must match your model. A manifest cannot make an incompatible ONNX model compatible.");
         hint(ui, t, "Required: id, name, version, domain, tile, overlap and gain. Use a unique id of 1–64 lowercase letters, digits, dots, underscores or hyphens, starting with a letter or digit. Do not use builtin. name allows 1–80 characters; version allows 1–40.");
-        hint(ui, t, "domain must be bayerToRgb: packed Bayer input, RGB output. tile is the model's input size in packed cells: a multiple of 16 from 64 to 2048. overlap must be even, at least 16 and less than half of tile.");
-        hint(ui, t, "gain uses kind: none when output and input have the same scale. For matchMean, supply nominal (0.000001–1000000000000) and max_deviation (0–0.5). These values describe the model, not the desired denoising strength.");
-        hint(ui, t, "Optional: licence, source, sha256, sizeBytes and provenance. source must be an HTTPS address; sha256 is 64 lowercase hexadecimal digits; sizeBytes is the ONNX file size, up to 2 GiB. The JSON file may be at most 64 KiB.");
+        hint(ui, t, "domain is bayerToRgb (packed Bayer input, RGB output) or linearRgb (demosaiced RGB in and out, for X-Trans and other sensors too). tile is the model's input size, in packed cells for bayerToRgb and in pixels for linearRgb: a multiple of 16 from 64 to 2048. overlap must be even, at least 16 and less than half of tile.");
+        hint(ui, t, "gain uses kind: none when output and input have the same scale. For matchMean, supply nominal (0.000001–1000000000000; a linearRgb model may also use a negative one) and max_deviation (0–0.5). These values describe the model, not the desired denoising strength.");
+        hint(ui, t, "Optional: space, licence, source, sha256, sizeBytes and provenance. space is for linearRgb only: cameraRgb (when left out) or linRec2020. source must be an HTTPS address; sha256 is 64 lowercase hexadecimal digits; sizeBytes is the ONNX file size, up to 2 GiB. The JSON file may be at most 64 KiB.");
         ui.label(RichText::new(MANIFEST_EXAMPLE).monospace());
         if crate::button::Button::new("Copy JSON example").widget("denoise:copyManifestExample").show(ui).clicked() {
             ui.ctx().copy_text(MANIFEST_EXAMPLE.to_owned());
@@ -567,15 +576,28 @@ fn speed_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, list: &
     heading(ui, t, "Speed");
     let current = list["runOn"].as_str().unwrap_or("auto").to_string();
     let mut run_on = current.as_str();
+    // a choice that could not clear the card's set-up marker (a set-up is running, or the models folder takes no change) is
+    // applied all the same, and its warning is shown: the card stays off until the marker goes
+    let ctx = ui.ctx().clone();
+    let choose = |app: &mut LightcraftApp, run_on: &str| {
+        match app.run("denoise.settings", json!({"runOn": run_on})) {
+            Err(e) => app.toast(&ctx, e),
+            Ok(r) => {
+                if let Some(why) = r["warning"].as_str() {
+                    app.toast(&ctx, why.to_string());
+                }
+            }
+        }
+        app.caches.denoise.epoch += 1;
+    };
     let options = [("auto", "Automatic"), ("gpu", "Graphics card"), ("cpu", "Processor")];
     if ui.horizontal(|ui| choices(ui, "denoiseRunOn", &options, &mut run_on)).inner {
-        let _ = app.run("denoise.settings", json!({"runOn": run_on}));
-        app.caches.denoise.epoch += 1;
+        choose(app, run_on);
     }
     hint(
         ui,
         t,
-        "For photos that can use the graphics card, Automatic times the graphics card and processor at setup and uses whichever is faster. X-Trans denoising always uses the processor.",
+        "For photos that can use the graphics card, Automatic times the graphics card and processor at setup and uses whichever is faster. The built-in denoiser always uses the processor for X-Trans photos.",
     );
     hint(ui, t, &device_line(&status["device"], run_on));
     if run_on != "cpu" && status["device"]["retry"] == true {
@@ -600,8 +622,7 @@ fn speed_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, list: &
         };
         if clicked {
             // choosing where it runs, even the same again, forgets the failed set-up
-            let _ = app.run("denoise.settings", json!({"runOn": run_on}));
-            app.caches.denoise.epoch += 1;
+            choose(app, run_on);
         }
     }
 }

@@ -52,6 +52,7 @@ fn row(m: &DenoiserManifest, installed: bool, selected: bool, accepted: &Value) 
         "sizeBytes": m.size_bytes,
         "sha256": m.sha256,
         "tile": m.tile,
+        "domain": m.domain,
         "known": model.is_some(),
         "downloadHost": download.map(|d| known::host(&d.url)),
         "downloadSizeBytes": download.map(|d| d.size_bytes),
@@ -127,7 +128,7 @@ fn bind_local_manifest(local: &mut DenoiserManifest, catalog: Option<&DenoiserMa
         return Ok(Some(DenoiseModelPin { id: known.id.clone(), version: known.version.clone(), sha256: known.sha256.clone() }));
     }
     // The catalog ID, version and verified weight hash resolve saved edits. Keep their rendering contract.
-    if (local.domain, local.tile, local.overlap, local.gain) != (known.domain, known.tile, known.overlap, known.gain) {
+    if (local.domain, local.space, local.tile, local.overlap, local.gain) != (known.domain, known.space, known.tile, known.overlap, known.gain) {
         return Err(bad(c, "denoise-model.json cannot change the rendering parameters of the same catalog model ID and version"));
     }
     Ok(None)
@@ -626,17 +627,24 @@ fn settings(s: &mut Session, p: &Value) -> Result<Value> {
         st.gpu = None;
     }
     write_settings(&dir, &st).map_err(EngineError::Other)?;
+    // a change that has been written is applied whatever happens to the card's marker: a marker that cannot be cleared
+    // only means the card stays off until it is, and the answer says so rather than failing a change that took effect
+    let mut warning = None;
     if run_on.is_some() {
         // a choice of where denoise runs is also a go-ahead to try the card again: a set-up that crashed or gave up
         // before is forgotten, and the loaded model sets the card up afresh for the next photo
-        forget_gpu_set_ups(&dir);
+        warning = forget_gpu_set_ups(&dir).err();
         s.denoise_forget_loaded_models();
     }
     s.denoise.touch();
     s.denoise_refresh_active(true);
     // a smaller limit takes effect now
     s.denoise_evict(None);
-    Ok(json!({"auto": st.auto(), "cacheGb": st.cache_bytes() >> 30, "threads": st.threads, "runOn": st.run_on().name()}))
+    let mut out = json!({"auto": st.auto(), "cacheGb": st.cache_bytes() >> 30, "threads": st.threads, "runOn": st.run_on().name()});
+    if let Some(why) = warning {
+        out["warning"] = Value::String(why);
+    }
+    Ok(out)
 }
 
 fn status_json(s: &Session, photo: Option<PhotoId>) -> Value {
@@ -836,7 +844,7 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             photo_model
         ),
-        cmd!(query "denoise.models.list", "Denoise Models", [], None, "{} → {dir, productsDir, model, runtime, auto, cacheGb, threads, runOn, models: [{id, name, version, licence{name, commercial, url, notice}, provenance, source, sizeBytes, sha256, tile, known, downloadHost, downloadSizeBytes, installed, selected, accepted}]} — `sizeBytes` is the ONNX model size. `downloadSizeBytes` is the transfer size, or null when there is no pinned download", always, list),
+        cmd!(query "denoise.models.list", "Denoise Models", [], None, "{} → {dir, productsDir, model, runtime, auto, cacheGb, threads, runOn, models: [{id, name, version, licence{name, commercial, url, notice}, provenance, source, sizeBytes, sha256, tile, domain, known, downloadHost, downloadSizeBytes, installed, selected, accepted}]} — `sizeBytes` is the ONNX model size. `downloadSizeBytes` is the transfer size, or null when there is no pinned download", always, list),
         cmd!(query "denoise.models.inspect", "Inspect Denoise Model", [], None, "{path} → model terms from the catalog or an adjacent manifest; never executes the file", always, inspect),
         cmd!(query "denoise.models.install", "Install Denoise Model", [], None, "{path, acknowledged: true, activate?: true, background?: false, inspectedModel?: manifest} → {installed, model} or {started} — install a denoise model from a file: an .onnx with a denoise-model.json beside it, or an archive LightCraft knows (the darktable `.dtmodel`). `acknowledged` must be true: the user has been shown the model's licence and accepted it. Pass the manifest from inspect as `inspectedModel` to reject a changed description. Unless `activate` is false it becomes the default for new denoise edits", always, install),
         cmd!(query "denoise.models.download", "Download Denoise Model", [], None, "{id, acknowledged: true} → {started, from} — fetch a model LightCraft has a pinned address for (see `downloadHost` in the list) in the background over HTTPS with lightcraft-fetch. `acknowledged` must be true: the user has been shown the model's terms and accepted them. It is checked against its size and SHA-256, installed and chosen if no default model is set; `denoise.models.downloads` shows how far it is", always, download),
@@ -845,7 +853,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(query "denoise.models.test", "Test Denoise Model", [], None, "{id} → {ok, result} — load an installed model and check it gives sensible pictures; needs the denoise runtime", always, test),
         cmd!(query "denoise.models.remove", "Remove Denoise Model", [], None, "{id} → {removed, model} — delete an installed model (its cached pictures stay until they are evicted)", always, remove),
         cmd!(query "denoise.models.select", "Choose Denoise Model", [], None, "{id: installed model | null} → {model} — choose the default for new denoise edits; null uses the built-in denoiser", always, select),
-        cmd!(query "denoise.settings", "Denoise Settings", [], None, "{auto?: bool, cacheGb?: 1..10000, threads?: 1..64 | null, runOn?: auto | gpu | cpu} → the settings — `auto`: make the picture of the photos being looked at that have a Denoise amount; `cacheGb`: how much the cached pictures may take; `threads`: most tiles run at once; `runOn`: where the model runs — `auto` (the default) the graphics card where it is faster than the processor (both timed on this computer when the card is set up), `gpu` the card whenever it can run the model, `cpu` the processor. X-Trans photos always use the processor. Setting `runOn` also lets the card be tried again after a set-up that failed or closed LightCraft", always, settings),
+        cmd!(query "denoise.settings", "Denoise Settings", [], None, "{auto?: bool, cacheGb?: 1..10000, threads?: 1..64 | null, runOn?: auto | gpu | cpu} → the settings — `auto`: make the picture of the photos being looked at that have a Denoise amount; `cacheGb`: how much the cached pictures may take; `threads`: most tiles run at once; `runOn`: where the model runs — `auto` (the default) the graphics card where it is faster than the processor (both timed on this computer when the card is set up), `gpu` the card whenever it can run the model, `cpu` the processor. The built-in denoiser always uses the processor for X-Trans photos. Setting `runOn` also lets the card be tried again after a set-up that failed or closed LightCraft", always, settings),
         cmd!(
             "denoise.toggle",
             "AI Denoise",
@@ -857,7 +865,7 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!(query "denoise.queue", "Denoise Photos", [], None, "{ids?: [photoId], scope?: selected | visible | withAmount, retry?: false} → {added, …status} — make the denoised pictures of raw photos that have none, in the background. `retry` tries photos that failed before", always, queue),
         cmd!(query "denoise.cancel", "Cancel Denoise", [], None, "{id?, all?} → {cancelled} — stop the photo being made and/or forget the ones waiting (all of them when `id` is omitted)", always, cancel),
-        cmd!(query "denoise.status", "Denoise Status", [], None, "{id?} → {enabled, model, runtime, productsDir, queued, running: {photo, done, total, seconds} | null, ready, made, auto, runOn, device: {kind: gpu | cpu | pending | none, adapter?, reason?, cardMs?, cpuMs?, fellBack?, remote?: {address, state: pending | unavailable | used | idle | slower | given up, device?, remoteMs?, localMs?, reason?, failures?, lastError?}}, cache: {files, bytes, limitBytes}, generation, photo?: {state: notApplicable | ready | queued | running | failed | idle, …}} — `device` reports the processor during an X-Trans job, independent of the `runOn` preference", always, status),
+        cmd!(query "denoise.status", "Denoise Status", [], None, "{id?} → {enabled, model, runtime, productsDir, queued, running: {photo, done, total, seconds} | null, ready, made, auto, runOn, device: {kind: gpu | cpu | pending | none, adapter?, reason?, cardMs?, cpuMs?, fellBack?, remote?: {address, state: pending | unavailable | used | idle | slower | given up, device?, remoteMs?, localMs?, reason?, failures?, lastError?}}, cache: {files, bytes, limitBytes}, generation, photo?: {state: notApplicable | ready | queued | running | failed | idle, …}} — `device` reports the processor while the built-in denoiser works on an X-Trans photo, independent of the `runOn` preference", always, status),
         cmd!(query "denoise.pump", "Denoise Pump", [], None, "{pace?: pause | light | normal | full} → {active, running, queued, ready, generation, downloading} — called every frame by the app: takes in finished work and keeps one photo going", always, pump),
         cmd!(query "denoise.clear", "Clear Denoise Cache", [], None, "{} → {deleted, bytes} — delete every cached denoised picture of this library (they are made again when wanted)", always, clear),
     ]

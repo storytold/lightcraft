@@ -268,6 +268,8 @@ pub fn window(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &mut String, max_
             .show(ui, |ui| {
                 ui.add_space(gap.tight);
                 page(ui);
+                // (Tab goes on below the page's edge: the page follows it)
+                crate::panels::scroll_focus::reveal_focus(ui, egui::Id::unique(("settings-page-focus", salt)));
             });
         register(ui, "settings:pageRoom", area.inner_rect);
     }

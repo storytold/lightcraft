@@ -8,7 +8,7 @@ use crate::licence::{Commercial, Licence};
 
 use crate::manifest::DenoiserManifest;
 #[cfg(any(feature = "rawnind-model", test))]
-use crate::manifest::{Domain, Gain};
+use crate::manifest::{Domain, Gain, LinearSpace};
 
 /// A known model, and how to get it.
 pub struct Known {
@@ -20,7 +20,7 @@ pub struct Known {
 }
 
 // Keep the darktable export's identity for existing installations and local imports.
-#[cfg(feature = "rawnind-model")]
+#[cfg(any(feature = "rawnind-model", test))]
 const DARKTABLE_ARCHIVE_SHA256: &str = "d71b5f1e727c85a359e6f74dca9e2016c9d8fc3e2f7ac3e9b347d80ceca969af";
 
 #[cfg(any(feature = "rawnind-model", test))]
@@ -52,6 +52,7 @@ fn rawnind_bayer() -> Known {
                      A Recommended Paradigm for Learning-Based Image Workflows (EUVIP 2026), and arXiv 2501.08924."
             .into(),
         domain: Domain::BayerToRgb,
+        space: LinearSpace::CameraRgb,
         tile: 512,
         overlap: 64,
         gain: Gain::MatchMean { nominal: 1.0e6, max_deviation: 0.05 },
@@ -86,6 +87,7 @@ fn rawnind_bayer_rawmakase() -> Known {
                      research by Benoit Brummer and Christophe De Vleeschouwer (EUVIP 2026, https://arxiv.org/abs/2501.08924)."
             .into(),
         domain: Domain::BayerToRgb,
+        space: LinearSpace::CameraRgb,
         tile: 512,
         overlap: 64,
         gain: Gain::MatchMean { nominal: 1.0e6, max_deviation: 0.05 },
@@ -118,11 +120,51 @@ pub fn by_archive_sha256(sha256: &str) -> Option<Known> {
     }
 }
 
+/// RawNIND's UtNet2 for linear RGB / Fujifilm X-Trans sensors, as published for darktable (`rawdenoise-nind.dtmodel`).
+/// Its weights are GPL-3.0; the training pictures are CC BY 4.0 and CC0.
+#[cfg(any(feature = "rawnind-model", test))]
+fn rawnind_linear() -> Known {
+    let manifest = DenoiserManifest {
+        id: "rawnind-linear".into(),
+        name: "RawNIND UtNet2 (Linear)".into(),
+        version: "1.0".into(),
+        licence: Licence {
+            name: "GPL-3.0".into(),
+            commercial: Commercial::Yes,
+            url: Some("https://www.gnu.org/licenses/gpl-3.0.html".into()),
+            notice: "The weights are published under the GNU General Public License v3. LightCraft does not include them: they \
+                     are downloaded to your computer at your request and used by it only. If you pass the model file on, the \
+                     GPL applies to that copy. Commercial use is subject to the GPL terms, including applicable source, licence and notice obligations on redistribution."
+                .into(),
+        },
+        source: Some("https://github.com/darktable-org/darktable-ai/tree/master/models/rawdenoise-nind".into()),
+        sha256: Some("df957efadcc152c007d5d3b0917bdff9e41c0d4a0efe56584ef30b36393cd181".into()),
+        size_bytes: Some(31_053_823),
+        provenance: "RawNIND, real photographs of the same scenes taken noisy and clean (images CC BY 4.0 and CC0, \
+                     published on Wikimedia Commons and by the University of Louvain). Paper: arXiv 2501.08924."
+            .into(),
+        domain: Domain::LinearRgb,
+        space: LinearSpace::LinRec2020,
+        tile: 512,
+        overlap: 64,
+        gain: Gain::MatchMean { nominal: -3.184e9, max_deviation: 0.15 },
+    };
+    let download = Download {
+        id: manifest.id.clone(),
+        url: "https://github.com/darktable-org/darktable-ai/releases/download/release-5.6.0/rawdenoise-nind.dtmodel".into(),
+        // the archive holds both RawNIND models; `entry` below picks the linear one
+        file_name: "rawdenoise-nind-linear.dtmodel".into(),
+        size_bytes: 57_700_134,
+        sha256: DARKTABLE_ARCHIVE_SHA256.into(),
+    };
+    Known { manifest, download: Some(download), entry: Some("model_linear.onnx") }
+}
+
 /// Every model LightCraft knows.
 pub fn all() -> Vec<Known> {
     #[cfg(feature = "rawnind-model")]
     {
-        vec![rawnind_bayer_rawmakase(), rawnind_bayer()]
+        vec![rawnind_bayer_rawmakase(), rawnind_bayer(), rawnind_linear()]
     }
     #[cfg(not(feature = "rawnind-model"))]
     {
@@ -164,7 +206,7 @@ mod tests {
     fn the_bayer_offer_keeps_the_legacy_file_import_identity() {
         let legacy = by_archive_sha256(DARKTABLE_ARCHIVE_SHA256).unwrap();
         let old_onnx = by_sha256(legacy.manifest.sha256.as_deref().unwrap()).unwrap();
-        let mut offers = all().into_iter().filter(|model| model.download.is_some());
+        let mut offers = all().into_iter().filter(|model| model.download.is_some() && model.manifest.domain == Domain::BayerToRgb);
         let offer = offers.next().unwrap();
         assert!(offers.next().is_none());
         assert_eq!(old_onnx, legacy.manifest);
@@ -180,6 +222,7 @@ mod tests {
         assert_eq!(all.is_empty(), !cfg!(feature = "rawnind-model"));
         validate(&rawnind_bayer().manifest).unwrap();
         validate(&rawnind_bayer_rawmakase().manifest).unwrap();
+        validate(&rawnind_linear().manifest).unwrap();
         for (i, k) in all.iter().enumerate() {
             validate(&k.manifest).unwrap();
             assert!(all.iter().skip(i + 1).all(|o| o.manifest.id != k.manifest.id), "unique ids");
@@ -196,6 +239,7 @@ mod tests {
             }
         }
         assert_eq!(find("rawnind-bayer").is_some(), cfg!(feature = "rawnind-model"));
+        assert_eq!(find("rawnind-linear").is_some(), cfg!(feature = "rawnind-model"));
         assert!(find("nothing").is_none());
         // CC BY 4.0 is the option we use: it allows any use and asks for credit, a licence link and a note of changes,
         // which the terms give (#1760)
@@ -205,6 +249,10 @@ mod tests {
         assert_eq!(
             by_sha256("da27509dab6a2915da67e988acd86cf71f9d5bbc8d1aa0ed32933578a887b901").map(|m| m.id),
             if cfg!(feature = "rawnind-model") { Some("rawnind-bayer".into()) } else { None }
+        );
+        assert_eq!(
+            by_sha256("df957efadcc152c007d5d3b0917bdff9e41c0d4a0efe56584ef30b36393cd181").map(|m| m.id),
+            if cfg!(feature = "rawnind-model") { Some("rawnind-linear".into()) } else { None }
         );
     }
 }

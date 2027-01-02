@@ -4,7 +4,7 @@ use super::builtin::{builtin_card, builtin_marker};
 use super::model::Model;
 use super::model::STACK;
 use super::products::{
-    Active, JobSpec, MakeError, Progress, eligible, hot_pixel_share, make_product, product_key, product_path, products_in, sensor_mosaic,
+    Active, JobSpec, MakeError, Progress, check_file, eligible, hot_pixel_share, make_product, product_key, product_path, products_in,
 };
 use super::settings::{DIR, SETTINGS_TTL, builtin_pin, configured_pin, installed_models, read_settings};
 use super::state::{AUTO_LOOK, Failure, MAX_QUEUE, Outcome, Pace, PhotoState, Running};
@@ -14,7 +14,7 @@ use super::{
 };
 
 impl Session {
-    /// The processor for an X-Trans job, otherwise the active model's device (see [`Model::device`]).
+    /// The processor for an X-Trans job of the built-in denoiser, otherwise the active model's device (see [`Model::device`]).
     pub(crate) fn denoise_device(&self) -> Value {
         if let Some(running) = &self.denoise.running {
             match running.progress.is_xtrans.get() {
@@ -78,7 +78,7 @@ impl Session {
                 }
             };
             // Identical weights can be applied with different tiling or output scaling.
-            let fingerprint = json!([pin, i.manifest.domain, i.manifest.tile, i.manifest.overlap, i.manifest.gain]).to_string();
+            let fingerprint = i.fingerprint(&pin);
             i.manifest.sha256 = pin.sha256;
             let model = previous.filter(|a| a.manifest == i.manifest).map(|a| a.model.clone()).unwrap_or_default();
             let a = Active { id: pin.id, manifest: i.manifest, onnx: i.onnx, fingerprint, model, file_stamp };
@@ -223,7 +223,7 @@ impl Session {
     fn denoise_spec(&self, p: &Photo) -> Option<(DenoiseSpec, String)> {
         let (dir, active) = (self.denoise_products_dir()?, self.denoise_resolve(&p.develop).ok()?);
         let key = product_key(&active.fingerprint, p, hot_pixel_share(&p.develop));
-        Some((DenoiseSpec { product: product_path(&dir, &key), key: key.clone(), make: None }, key))
+        Some((DenoiseSpec { product: product_path(&dir, &key), key: key.clone(), demosaiced: active.demosaiced(), make: None }, key))
     }
 
     /// Make the index of ready photos from the products on disk (a directory listing and a hash per photo: no file is
@@ -243,7 +243,7 @@ impl Session {
                     let Ok(active) = self.denoise_resolve(&p.develop) else { continue };
                     let key = product_key(&active.fingerprint, p, hot_pixel_share(&p.develop));
                     if names.contains(&key) {
-                        now.insert(p.id, DenoiseSpec { product: product_path(&dir, &key), key, make: None });
+                        now.insert(p.id, DenoiseSpec { product: product_path(&dir, &key), key, demosaiced: active.demosaiced(), make: None });
                     }
                 }
             }
@@ -731,7 +731,11 @@ impl Session {
         let dir = self.denoise_products_dir().ok_or_else(|| format!("{name}: Denoise needs a library on disk to keep its pictures in"))?;
         if !make_missing {
             let key = product_key(&active.fingerprint, p, hot_pixel_share(settings));
-            return Ok(self.denoise.products.contains(&key).then(|| (DenoiseSpec { product: product_path(&dir, &key), key, make: None }, loader)));
+            return Ok(self
+                .denoise
+                .products
+                .contains(&key)
+                .then(|| (DenoiseSpec { product: product_path(&dir, &key), key, demosaiced: active.demosaiced(), make: None }, loader)));
         }
         let Some(job) = self.denoise_job_spec(p, settings, Pace::Full.parallel(std::thread::available_parallelism().map_or(1, |n| n.get()), None))
         else {
@@ -745,7 +749,7 @@ impl Session {
             Err(MakeError::Failed(why)) => Err(format!("{label}: could not denoise: {why}")),
             Err(MakeError::Cancelled) => Err(format!("{label}: denoise was cancelled")),
         });
-        Ok(Some((DenoiseSpec { product: job.product, key: job.key, make: Some(make) }, loader)))
+        Ok(Some((DenoiseSpec { product: job.product, key: job.key, demosaiced: active.demosaiced(), make: Some(make) }, loader)))
     }
 
     /// The [`MakeProduct`] of an export nobody asked for, which makes nothing: `Ok(true)` when the picture is there,
@@ -759,10 +763,10 @@ impl Session {
             if product::is_current(&spec.product, &spec.key) {
                 return Ok(true);
             }
-            match sensor_mosaic(&spec, None) {
+            match check_file(&spec) {
                 Err(MakeError::Unsupported(_)) => Ok(false),
                 Err(MakeError::Failed(why)) => Err(format!("{label}: could not denoise: {why}")),
-                Ok(_) | Err(MakeError::Cancelled) => Err(crate::export::NOT_DENOISED.into()),
+                Ok(()) | Err(MakeError::Cancelled) => Err(crate::export::NOT_DENOISED.into()),
             }
         }))
     }

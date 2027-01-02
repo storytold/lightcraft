@@ -207,6 +207,9 @@ pub type MakeProduct = Arc<dyn Fn() -> Result<bool, String> + Send + Sync>;
 pub struct DenoiseSpec {
     pub product: std::path::PathBuf,
     pub key: String,
+    /// The picture was denoised after the ordinary demosaic (a linear-RGB model), so the sensor's clip mask describes
+    /// its pixels. A Bayer model's picture is not: its clipped cells are uniform.
+    pub demosaiced: bool,
     /// Run before the picture is read, by a job that must not render without it (an export).
     pub make: Option<MakeProduct>,
 }
