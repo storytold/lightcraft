@@ -517,6 +517,41 @@ impl<'a> ListedSources<'a> {
         })
     }
 
+    /// Another staying photo in `to`'s directory that recognizes an exact-name full sidecar of
+    /// `to` (such as `a.JPG.xmp` for `to = a.JPG`) through a recased photo extension (such as
+    /// `a.jpg` or `a.Jpg`), ignoring `from` itself and case aliases of `from`.
+    pub(super) fn staying_recased_photo(&self, from: &Path, to: &Path, to_ext: &str) -> Option<PathBuf> {
+        let (Some(dir), Some(stem)) = (to.parent(), to.file_stem()) else { return None };
+        let is_owner = |other: &Path| other != from && self.is_file(other) && !self.same_entry(other, from);
+        let base = to.with_extension("");
+        for alt_ext in [to_ext.to_lowercase(), to_ext.to_uppercase()] {
+            if alt_ext != to_ext {
+                let other = PathBuf::from(format!("{}.{alt_ext}", base.to_string_lossy()));
+                if is_owner(&other) {
+                    return Some(other);
+                }
+            }
+        }
+        let matches_recased = |name: &Path| {
+            name.file_stem() == Some(stem)
+                && name.extension().is_some_and(|e| {
+                    let ext = e.to_string_lossy();
+                    ext != to_ext && (ext.to_lowercase() == to_ext || ext.to_uppercase() == to_ext)
+                })
+        };
+        if let Some(photos) = self.photos.borrow().get(dir)
+            && crate::import::is_supported(to)
+        {
+            return photos
+                .get(stem.to_string_lossy().as_ref())
+                .and_then(|names| names.iter().filter(|n| matches_recased(Path::new(n))).map(|n| dir.join(n)).find(|other| is_owner(other)));
+        }
+        let folder = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+        self.inner
+            .list_dir(folder, crate::walk::MAX_ENTRIES)
+            .and_then(|names| names.into_iter().filter(|n| matches_recased(Path::new(n))).map(|n| dir.join(n)).find(|other| is_owner(other)))
+    }
+
     /// The stem and name of a photo (by extension), as [`crate::import_move::sibling_photo`] reads them.
     fn photo_name(name: &str) -> Option<(String, String)> {
         let path = Path::new(name);

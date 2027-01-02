@@ -3309,3 +3309,201 @@ fn case_insensitive_case_only_rename_preserves_listed_recased_spelling_and_hard_
     s.redo_step_with(&model).unwrap();
     assert!(model.is_file(Path::new("/p/A.JPG.xmp")) && model.is_file(Path::new("/p/A.jpg.xmp")));
 }
+
+/// Issue #7550 staying-photo protection: a single move (or batch move) arriving at `/p/a.JPG`
+/// must refuse when a staying photo (`/p/a.jpg` or `/p/a.Jpg`) recognizes an existing exact-name
+/// full sidecar (`/p/a.JPG.xmp`, `.Xmp`, or `.XMP`) through a recased extension, while continuing
+/// to allow the moving photo itself to change case, owners that leave earlier in the batch, and
+/// orphan sidecars. Also verifies clean rollback and failed-rollback stranding for earlier batch
+/// moves when a later move is refused by a staying owner.
+#[test]
+fn single_move_refuses_taking_staying_photos_recased_sidecar() {
+    let sep = |p: &str| p.replace('/', std::path::MAIN_SEPARATOR_STR);
+
+    // 1. Single rename `/p/x.JPG -> /p/a.JPG` while `/p/a.jpg` and `/p/a.JPG.xmp` stay in place:
+    //    refused before moving anything under Refuse(Full), Refuse(Stem), RefuseUnlessCopied(Full),
+    //    and Session::apply_rename_with.
+    for occupied in [
+        OccupiedPackets::Refuse(SidecarNaming::Full),
+        OccupiedPackets::Refuse(SidecarNaming::Stem),
+        OccupiedPackets::RefuseUnlessCopied(SidecarNaming::Full),
+    ] {
+        let fs = FakeFs::new(false, &[("/p/a.jpg", "stay-photo"), ("/p/a.JPG.xmp", "stay-edits"), ("/p/x.JPG", "moving-photo")]);
+        let before = fs.listing();
+        let renames_before = fs.renames.get();
+        let err = move_all_guarded(&fs, &[("/p/x.JPG".into(), "/p/a.JPG".into())], &StemShares::new(), &HashMap::new(), &HashSet::new(), occupied)
+            .unwrap_err();
+        assert!(err.stuck.is_empty() && err.pending_sidecars.is_empty(), "{occupied:?}: {err:?}");
+        assert_eq!(fs.renames.get(), renames_before, "{occupied:?}: must refuse before moving anything");
+        assert_eq!(fs.listing(), before, "{occupied:?}: no files may change");
+    }
+
+    // Through Session::apply_rename_with (real user command path).
+    let fs = FakeFs::new(false, &[("/p/a.jpg", "stay-photo"), ("/p/a.JPG.xmp", "stay-edits"), ("/p/x.JPG", "moving-photo")]);
+    let mut s = Session::new();
+    s.xmp.naming = SidecarNaming::Full;
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(1, "/p/a.jpg")) }).unwrap();
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(2, "/p/x.JPG")) }).unwrap();
+    let before = fs.listing();
+    let plan = RenamePlan { id: 2, from: "x.JPG".into(), to: "a.JPG".into(), from_path: Some(sep("/p/x.JPG")), to_path: Some(sep("/p/a.JPG")) };
+    assert!(s.apply_rename_with(&fs, &[plan]).is_err());
+    assert_eq!(fs.listing(), before);
+    assert_eq!(s.catalog.photo(PhotoId(2)).unwrap().source, Source::File { path: sep("/p/x.JPG") });
+
+    // 2. Title-case `.Xmp`, uppercase `.XMP`, and lowercased photo extension (`raw.cr3.xmp` beside `raw.CR3`).
+    for (stay_photo, stay_sc, from, to) in [
+        ("/p/a.jpg", "/p/a.JPG.Xmp", "/p/x.JPG", "/p/a.JPG"),
+        ("/p/a.jpg", "/p/a.JPG.XMP", "/p/x.JPG", "/p/a.JPG"),
+        ("/p/raw.CR3", "/p/raw.cr3.xmp", "/p/x.cr3", "/p/raw.cr3"),
+    ] {
+        let fs = FakeFs::new(false, &[(stay_photo, "stay"), (stay_sc, "edits"), (from, "moving")]);
+        let before = fs.listing();
+        let err = move_all_guarded(
+            &fs,
+            &[(from.into(), to.into())],
+            &StemShares::new(),
+            &HashMap::new(),
+            &HashSet::new(),
+            OccupiedPackets::Refuse(SidecarNaming::Full),
+        )
+        .unwrap_err();
+        assert!(err.stuck.is_empty(), "{stay_sc}: {err:?}");
+        assert_eq!(fs.listing(), before, "{stay_sc}: no files may change");
+    }
+
+    // 3. Mixed-case staying photo (`/p/a.Jpg` with `/p/a.JPG.xmp`) caught via directory listing.
+    let model = ListedModel::new(false, &[("/p/a.Jpg", "stay-mixed"), ("/p/a.JPG.xmp", "mixed-edits"), ("/p/x.JPG", "moving")]);
+    let before = model.fs.listing();
+    let err = move_all_guarded(
+        &model,
+        &[("/p/x.JPG".into(), "/p/a.JPG".into())],
+        &StemShares::new(),
+        &HashMap::new(),
+        &HashSet::new(),
+        OccupiedPackets::Refuse(SidecarNaming::Full),
+    )
+    .unwrap_err();
+    assert!(err.stuck.is_empty(), "mixed-case staying photo: {err:?}");
+    assert_eq!(model.fs.listing(), before);
+
+    // 4. Nearby allowed cases:
+    //    (a) Moving photo itself changes extension case (`/p/a.jpg -> /p/a.JPG`) while `/p/a.JPG.xmp` stays its own.
+    let fs = FakeFs::new(false, &[("/p/a.jpg", "self-photo"), ("/p/a.JPG.xmp", "self-edits")]);
+    move_all_guarded(
+        &fs,
+        &[("/p/a.jpg".into(), "/p/a.JPG".into())],
+        &StemShares::new(),
+        &HashMap::new(),
+        &HashSet::new(),
+        OccupiedPackets::Refuse(SidecarNaming::Full),
+    )
+    .unwrap();
+    assert_eq!(fs.listing(), vec![("/p/a.JPG".into(), "self-photo".into()), ("/p/a.JPG.xmp".into(), "self-edits".into())]);
+
+    //    (b) Multi-move batch where `/p/a.jpg` departs to `/p/b.jpg` taking `/p/a.JPG.xmp`: `/p/x.JPG -> /p/a.JPG` succeeds.
+    let fs = FakeFs::new(false, &[("/p/a.jpg", "a-photo"), ("/p/a.JPG.xmp", "a-edits"), ("/p/x.JPG", "x-photo")]);
+    move_all_guarded(
+        &fs,
+        &[("/p/x.JPG".into(), "/p/a.JPG".into()), ("/p/a.jpg".into(), "/p/b.jpg".into())],
+        &StemShares::new(),
+        &HashMap::new(),
+        &HashSet::new(),
+        OccupiedPackets::Refuse(SidecarNaming::Full),
+    )
+    .unwrap();
+    assert_eq!(
+        fs.listing(),
+        vec![("/p/a.JPG".into(), "x-photo".into()), ("/p/b.JPG.xmp".into(), "a-edits".into()), ("/p/b.jpg".into(), "a-photo".into())]
+    );
+
+    //    (c) Orphan `/p/a.JPG.xmp` with no staying photo does not falsely block `/p/x.JPG -> /p/a.JPG`.
+    let fs = FakeFs::new(false, &[("/p/a.JPG.xmp", "orphan"), ("/p/x.JPG", "x-photo")]);
+    move_all_guarded(
+        &fs,
+        &[("/p/x.JPG".into(), "/p/a.JPG".into())],
+        &StemShares::new(),
+        &HashMap::new(),
+        &HashSet::new(),
+        OccupiedPackets::Refuse(SidecarNaming::Full),
+    )
+    .unwrap();
+    assert_eq!(fs.listing(), vec![("/p/a.JPG".into(), "x-photo".into()), ("/p/a.JPG.xmp".into(), "orphan".into())]);
+
+    //    (d) Case-insensitive volume: self case-only rename succeeds; distinct photo collision refuses cleanly.
+    let ci_self = FakeFs::new(true, &[("/p/a.jpg", "self-photo"), ("/p/a.JPG.xmp", "self-edits")]);
+    move_all_guarded(
+        &ci_self,
+        &[("/p/a.jpg".into(), "/p/a.JPG".into())],
+        &StemShares::new(),
+        &HashMap::new(),
+        &HashSet::new(),
+        OccupiedPackets::Refuse(SidecarNaming::Full),
+    )
+    .unwrap();
+    assert_eq!(ci_self.listing(), vec![("/p/a.JPG".into(), "self-photo".into()), ("/p/a.JPG.xmp".into(), "self-edits".into())]);
+
+    let ci_other = FakeFs::new(true, &[("/p/a.jpg", "stay-photo"), ("/p/a.JPG.xmp", "stay-edits"), ("/p/x.JPG", "moving-photo")]);
+    let before = ci_other.listing();
+    assert!(
+        move_all_guarded(
+            &ci_other,
+            &[("/p/x.JPG".into(), "/p/a.JPG".into())],
+            &StemShares::new(),
+            &HashMap::new(),
+            &HashSet::new(),
+            OccupiedPackets::Refuse(SidecarNaming::Full),
+        )
+        .is_err()
+    );
+    assert_eq!(ci_other.listing(), before);
+
+    // 5. Batch rollback when an earlier move succeeds and a later move is refused by a staying photo:
+    //    (a) Clean rollback restores the earlier move and its sidecar and leaves the staying photo untouched.
+    let fs = FakeFs::new(
+        false,
+        &[("/p/b.jpg", "b-photo"), ("/p/b.xmp", "b-edits"), ("/p/a.jpg", "stay-photo"), ("/p/a.JPG.xmp", "stay-edits"), ("/p/x.JPG", "moving-photo")],
+    );
+    let before = fs.listing();
+    let err = move_all_guarded(
+        &fs,
+        &[("/p/b.jpg".into(), "/p/c.jpg".into()), ("/p/x.JPG".into(), "/p/a.JPG".into())],
+        &StemShares::new(),
+        &HashMap::new(),
+        &HashSet::new(),
+        OccupiedPackets::Refuse(SidecarNaming::Full),
+    )
+    .unwrap_err();
+    assert!(err.stuck.is_empty() && err.pending_sidecars.is_empty(), "clean rollback: {err:?}");
+    assert_eq!(fs.listing(), before);
+
+    //    (b) Failed rollback of the earlier move strands only the earlier photo+sidecar while the
+    //        refused move never touches disk or the staying photo's sidecar.
+    let fs = FakeFs::new(
+        false,
+        &[("/p/b.jpg", "b-photo"), ("/p/b.xmp", "b-edits"), ("/p/a.jpg", "stay-photo"), ("/p/a.JPG.xmp", "stay-edits"), ("/p/x.JPG", "moving-photo")],
+    );
+    fs.fail.borrow_mut().push("/p/c.jpg".into());
+    let mut s = Session::new();
+    s.xmp.naming = SidecarNaming::Full;
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(1, "/p/b.jpg")) }).unwrap();
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(2, "/p/a.jpg")) }).unwrap();
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(3, "/p/x.JPG")) }).unwrap();
+    let plans = vec![
+        RenamePlan { id: 1, from: "b.jpg".into(), to: "c.jpg".into(), from_path: Some(sep("/p/b.jpg")), to_path: Some(sep("/p/c.jpg")) },
+        RenamePlan { id: 3, from: "x.JPG".into(), to: "a.JPG".into(), from_path: Some(sep("/p/x.JPG")), to_path: Some(sep("/p/a.JPG")) },
+    ];
+    assert!(s.apply_rename_with(&fs, &plans).is_err());
+    assert_eq!(
+        fs.listing(),
+        vec![
+            ("/p/a.JPG.xmp".into(), "stay-edits".into()),
+            ("/p/a.jpg".into(), "stay-photo".into()),
+            ("/p/c.jpg".into(), "b-photo".into()),
+            ("/p/c.xmp".into(), "b-edits".into()),
+            ("/p/x.JPG".into(), "moving-photo".into()),
+        ]
+    );
+    assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().source, Source::File { path: sep("/p/c.jpg") });
+    assert_eq!(s.catalog.photo(PhotoId(2)).unwrap().source, Source::File { path: sep("/p/a.jpg") });
+    assert_eq!(s.catalog.photo(PhotoId(3)).unwrap().source, Source::File { path: sep("/p/x.JPG") });
+}

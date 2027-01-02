@@ -1,5 +1,5 @@
 use super::fs::{
-    ListedSources, MoveFs, PhotoExtCase, RealFs, SidecarSpelling, folded_path, is_respelling, move_one, sidecar_path_with_spelling, sidecars,
+    ListedSources, MoveFs, PhotoExtCase, RealFs, SidecarSpelling, XmpExt, folded_path, is_respelling, move_one, sidecar_path_with_spelling, sidecars,
 };
 use super::sidecar::{RetainedPacket, SidecarMove, advance_packets, note_companions, packet_aliases};
 use super::{HashMap, HashSet, Op, Path, PathBuf, PhotoId, SidecarNaming, Source};
@@ -444,6 +444,30 @@ fn destination_sidecar_owner(
         return Some(other);
     }
     None
+}
+
+/// Whether `to` has an existing exact-name full sidecar (such as `/p/a.JPG.xmp` for `/p/a.JPG`)
+/// recognized by a different staying photo through a recased extension (such as `/p/a.jpg` or
+/// `/p/a.Jpg`). Continues to allow the moving photo itself (`from`) to change case.
+fn staying_recased_owner(fs: &ListedSources<'_>, from: &str, to: &str) -> Option<(PathBuf, PathBuf)> {
+    let (from_path, to_path) = (Path::new(from), Path::new(to));
+    if from_path == to_path || destination_taken(fs, from, to) {
+        return None;
+    }
+    let to_ext = to_path.extension().map(|e| e.to_string_lossy())?;
+    if to_ext != to_ext.to_lowercase() && to_ext != to_ext.to_uppercase() {
+        return None;
+    }
+    let packet = [XmpExt::Upper, XmpExt::Title, XmpExt::Lower]
+        .into_iter()
+        .map(|xmp| {
+            let spelling = SidecarSpelling { photo_ext: PhotoExtCase::Exact, xmp };
+            (sidecar_path_with_spelling(to, SidecarNaming::Full, spelling), SidecarNaming::Full, spelling)
+        })
+        .find(|sc| is_present(fs, sc))
+        .map(|(p, _, _)| p)?;
+    let owner = fs.staying_recased_photo(from_path, to_path, &to_ext)?;
+    Some((packet, owner))
 }
 
 /// Where a move to `to` decided as `share` takes the sidecar named `naming` with `spelling`,
@@ -987,7 +1011,7 @@ fn is_copy_of_own_packet(fs: &dyn MoveFs, from: &str, packet: &Path) -> bool {
 /// Why a move of a batch can't go ahead yet.
 enum Conflict<'a> {
     /// It would take this packet, which belongs to this other photo.
-    Takes(PathBuf, &'a str),
+    Takes(PathBuf, std::borrow::Cow<'a, str>),
     /// It would leave the photo's first packet behind, as the second is where it would go.
     Leaves(PathBuf, PathBuf),
     /// Placing a recased full-name packet would land under another photo's exact-name sidecar path.
@@ -1107,9 +1131,11 @@ pub(crate) fn move_all_guarded<'a>(
             && let Some(packet) = packet_path(fs, &m.1, SidecarNaming::Stem)
             && !is_copy_of_own_packet(disk, &m.0, &packet)
         {
-            Some(Conflict::Takes(packet, owner))
+            Some(Conflict::Takes(packet, std::borrow::Cow::Borrowed(owner.as_str())))
         } else if let Some((owner, packet)) = recased_taker() {
-            Some(Conflict::Takes(packet.clone(), owner))
+            Some(Conflict::Takes(packet.clone(), std::borrow::Cow::Borrowed(*owner)))
+        } else if guarded && let Some((packet, owner)) = staying_recased_owner(&listed, &m.0, &m.1) {
+            Some(Conflict::Takes(packet, std::borrow::Cow::Owned(owner.to_string_lossy().into_owned())))
         } else {
             let batch = BatchState { delivered: &delivered, leaving: &leaving, arriving: &arriving };
             guard.check(&listed, m, share(&m.0, &m.1), &batch, occupied).map(|conflict| match conflict {
@@ -1119,7 +1145,7 @@ pub(crate) fn move_all_guarded<'a>(
         };
         let result = if let Some(conflict) = conflict {
             let message = match conflict {
-                Conflict::Takes(packet, owner) => sidecar_conflict(disk, moves, &m.1, &packet, owner),
+                Conflict::Takes(packet, owner) => sidecar_conflict(disk, moves, &m.1, &packet, &owner),
                 Conflict::Leaves(packet, there) => {
                     let installed = delivered.contains_key(&folded_path(&there.to_string_lossy()));
                     left_behind_message(&m.1, &packet, &there, installed, guard.fixed_destination)
