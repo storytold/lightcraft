@@ -72,6 +72,8 @@ pub struct ImportJob {
     pub(super) naming: crate::sidecar::SidecarNaming,
     /// How face regions that don't say how the photo was turned are read ([`crate::sidecar::XmpPrefs::region_frame`]).
     pub(super) region_frame: lightcraft_meta::RegionFrame,
+    /// Whether a JPEG's embedded `crs:` settings are applied ([`crate::sidecar::XmpPrefs::jpeg_develop`]).
+    jpeg_develop: bool,
     /// The `.xmp` names in the folders [`ImportJob::expand`] listed.
     pub(crate) listed: ListedFolders,
     /// List the folders of files named one by one before their sidecars are looked for: a Lightroom catalog names its
@@ -1115,9 +1117,9 @@ fn import_sidecar(
     info: &mut ProbeInfo,
     found_sidecar: Option<std::path::PathBuf>,
     frame: lightcraft_meta::RegionFrame,
+    jpeg_develop: bool,
     skip_sidecar: bool,
 ) -> (Option<crate::sidecar::SidecarData>, bool) {
-    let raw = info.kind == MediaKind::Raw;
     let target = crate::crs::Target::for_file(info.kind, &info.format, info.preview_only.is_some(), &info.meta.camera);
     info.reframe_regions(frame);
     let sidecar = if skip_sidecar {
@@ -1127,11 +1129,8 @@ fn import_sidecar(
             .xmp
             .as_deref()
             .and_then(|x| crate::sidecar::parse_sidecar_with(x, target, frame).inspect_err(|e| log::warn!("import {path}: embedded XMP: {e}")).ok());
-        // Rendered files already have their embedded adjustments baked into the pixels.
-        if !raw && let Some(sc) = &mut embedded {
-            sc.develop = None;
-            sc.upright = None;
-            sc.warnings.clear();
+        if let Some(sc) = &mut embedded {
+            sc.drop_rendered_develop(info.kind, info.jpeg && jpeg_develop);
         }
         let external = found_sidecar
             .and_then(|f| Some((crate::sidecar::read_import_sidecar(&f)?, crate::sidecar::SidecarEnding::of(&f, path))))
@@ -1253,6 +1252,7 @@ impl ImportJob {
             cache: std::mem::take(&mut s.import_probes),
             naming: s.xmp.naming,
             region_frame: s.xmp.region_frame,
+            jpeg_develop: s.xmp.jpeg_develop,
             listed: ListedFolders::default(),
             list_folders: false,
             now: (s.clock)(),
@@ -1627,9 +1627,14 @@ impl ImportJob {
 
         // files a preceding scan already probed are not read again (a network share is slow to read),
         // as long as they are still there, as they were: a file gone or changed since is probed again
+        let jpeg_develop = self.jpeg_develop;
         let cached = reusable_probes(&todo, &mut self.cache, cancel, |seen, info| {
+            // settings changed inside a JPEG seldom change its size: one whose settings are applied is read again
+            // unless it is known not to have been written since, as a scan does
+            let unwritten = |modified: Option<_>| !(jpeg_develop && info.jpeg) || modified.is_some() && modified == info.file_modified_stamp;
             // (the web's files are not std::fs files: kept as probed)
-            cfg!(target_arch = "wasm32") || matches!(seen, Seen::At { is_file: true, len, .. } if len == info.file_size)
+            cfg!(target_arch = "wasm32")
+                || matches!(seen, Seen::At { is_file: true, len, modified, .. } if len == info.file_size && unwritten(modified))
         });
         let missing: Vec<String> = todo.iter().zip(&cached).filter(|(_, c)| c.is_none()).map(|(f, _)| f.clone()).collect();
         // Reading the files is the slow part of adding them where they are: it is counted on its
@@ -1717,7 +1722,7 @@ impl ImportJob {
             // the XMP sidecar (or a file's embedded XMP), read before copying: its capture time files
             // and names the copy when the file itself has none (a skipped duplicate needs only that time)
             let skip_sidecar = duplicate_of.is_some() && info.captured.is_some() && !opts.read_duplicates;
-            let (sidecar, has_capture) = import_sidecar(&path, &mut info, found_sidecar, self.region_frame, skip_sidecar);
+            let (sidecar, has_capture) = import_sidecar(&path, &mut info, found_sidecar, self.region_frame, self.jpeg_develop, skip_sidecar);
             if let Some((hash, existing)) = duplicate_of {
                 self.done.fetch_add(1, Relaxed);
                 let probe = opts.read_duplicates.then(|| Box::new(info.clone()));

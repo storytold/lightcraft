@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Edits embedded in original JPEGs can be applied on import
+- Settings ▸ Import has a new switch, Apply edits embedded in JPEG files, off by default. With it on, importing a JPEG
+  or using Read Metadata from File applies the develop settings another app saved inside the file, for originals whose
+  pixels don't have those edits yet. Files marked as already having them are left alone
+  (`library.xmpPreferences` `jpegDevelop`, issue #2993).
+
 ### Sort people by name
 - The People view's header has a **Sort** menu: the Named People cards **Most photos first**, as before, or **By name**,
   A to Z (#2496). The choice is kept. `people.sort` changes it through the control channel, and the new `faces.people` lists pages of cards in either order from the command line and MCP.

@@ -403,7 +403,7 @@ fn lookup_at_destination(naming: SidecarNaming, share: StemShare, owns_stem_ther
         StemShare::Demoted | StemShare::DemotedAlone => false,
         _ => true,
     };
-    crate::sidecar::SidecarLookup { naming, owns_stem, region_frame: Default::default() }
+    crate::sidecar::SidecarLookup { naming, owns_stem, region_frame: Default::default(), jpeg_develop: false }
 }
 
 /// The names that must be free of another photo's packet before the move `(from, to)` places its own: where each of its
@@ -764,7 +764,7 @@ fn sidecar_conflict(fs: &dyn MoveFs, moves: &[(String, String)], to: &str, packe
     let message = format!("Moving to {to} would take another photo's XMP sidecar, {packet}.");
     // A departing file may have left its packet behind. After rollback it can be the owner
     // again, so don't tell the user to give that packet to the remaining sibling.
-    let own = crate::sidecar::SidecarLookup { naming: SidecarNaming::Full, owns_stem: false, region_frame: Default::default() };
+    let own = crate::sidecar::SidecarLookup { naming: SidecarNaming::Full, owns_stem: false, region_frame: Default::default(), jpeg_develop: false };
     if moves.iter().any(|(from, _)| crate::sidecar::same_stem(from, to))
         || Path::new(owner).extension().is_none()
         || own.candidates(owner).any(|p| fs.exists(&p))

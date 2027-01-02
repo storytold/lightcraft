@@ -36,7 +36,8 @@
 //! fields ([`crate::crs`]). Without a sidecar, a raw or a non-JPEG image gives the packet import takes
 //! (`files::embedded_packet`, which includes one written from an Exif rating), and a JPEG gives the first complete
 //! standard XMP APP1 in a bounded header (see `read_jpeg_xmp`). Only a raw's embedded packet gives develop settings:
-//! a rendered file's are already in its pixels and are dropped.
+//! a rendered file's are taken to be in its pixels already and are dropped, except a JPEG's `crs:` ones when the library
+//! asks for them ([`XmpPrefs::jpeg_develop`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
@@ -80,6 +81,10 @@ pub struct XmpPrefs {
     /// preferences still load.
     #[serde(deserialize_with = "lenient_region_frame")]
     pub region_frame: lightcraft_meta::RegionFrame,
+    /// Apply the `crs:` settings embedded in a JPEG when it is imported or its metadata is read from the file, for
+    /// originals saved with their settings and never rendered with them (#2993). Off by default: an exported JPEG
+    /// often holds the settings its pixels already have, and nothing in most files tells the two apart.
+    pub jpeg_develop: bool,
 }
 
 /// [`XmpPrefs::region_frame`] as `prefs.json` holds it, or the default ([`lightcraft_meta::RegionFrame::Detect`]) with
@@ -205,6 +210,8 @@ pub struct SidecarLookup {
     pub owns_stem: bool,
     /// The library's [`XmpPrefs::region_frame`]: how a sidecar read for this photo reads its face regions.
     pub region_frame: lightcraft_meta::RegionFrame,
+    /// The library's [`XmpPrefs::jpeg_develop`]: whether the develop settings embedded in the photo's own JPEG are read.
+    pub jpeg_develop: bool,
 }
 
 impl SidecarLookup {
@@ -226,7 +233,7 @@ impl SidecarLookup {
 /// own its stem sidecar reads its own `<file>.xmp` (the name it writes) and never the packet of
 /// the sibling that owns the stem one.
 pub(crate) fn find_sidecar_for_import(stems: &ImportStems, naming: SidecarNaming, original: &str) -> Option<PathBuf> {
-    SidecarLookup { naming, owns_stem: stems.owns(original), region_frame: Default::default() }.find(original)
+    SidecarLookup { naming, owns_stem: stems.owns(original), region_frame: Default::default(), jpeg_develop: false }.find(original)
 }
 
 /// The names `original`'s sidecar can have, in the order they are looked for: under `naming`,
@@ -266,6 +273,8 @@ pub(crate) struct PacketRead {
     first: SidecarData,
     /// How the library reads face regions, for parsing the packet again for a reloaded photo.
     region_frame: lightcraft_meta::RegionFrame,
+    /// The file is a JPEG whose embedded develop settings the library asks for, for the same.
+    jpeg_develop: bool,
 }
 
 impl PacketRead {
@@ -404,6 +413,11 @@ pub struct SidecarData {
     /// `xmp:CreateDate` (first found). Used only when the file itself has no capture time.
     pub captured: Option<String>,
     pub develop: Option<DevelopPatch>,
+    /// The packet also has `lc:settings` that couldn't be read, so `develop` is its `crs:` settings instead.
+    pub unread_own_settings: bool,
+    /// The packet is one part of a file's XMP: it names an Extended XMP (`xmpNote:HasExtendedXMP`), which isn't read
+    /// and may say more about `develop`, that the pixels have it already for one.
+    pub continues: bool,
     /// Actionable diagnostics for foreign develop settings that were not fully carried over.
     /// These are surfaced in the photo import report and never persisted in the catalog.
     pub warnings: Vec<crate::import::ImportWarning>,
@@ -484,6 +498,23 @@ pub fn probe_frame(probe: Option<&crate::media::FileProbe>, path: &str) -> Optio
     probe?(path).ok()?.stored_frame()
 }
 
+impl SidecarData {
+    /// For a packet embedded in the original itself: drops the develop settings its pixels already hold. A raw keeps
+    /// them. A rendered file doesn't, except a JPEG (by its content, not its name) when the library asks for them
+    /// (`jpeg_develop`: both hold, see [`XmpPrefs::jpeg_develop`]), and then only `crs:` settings: [`parse_sidecar_with`] reads none from a packet
+    /// marked `crs:AlreadyApplied`. A JPEG with `lc:settings`, readable or not, keeps nothing: no export writes them
+    /// into one, so whether its pixels have them isn't known. Nor is it for a packet that [`SidecarData::continues`].
+    pub(crate) fn drop_rendered_develop(&mut self, kind: MediaKind, jpeg_develop: bool) {
+        let asked_for = jpeg_develop && matches!(self.develop, Some(DevelopPatch::Partial(_))) && !self.unread_own_settings && !self.continues;
+        if kind != MediaKind::Raw && !asked_for {
+            self.develop = None;
+            self.upright = None;
+            self.unread_own_settings = false;
+            self.warnings.clear();
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum DevelopPatch {
     /// Our own complete settings (`lc:settings`).
@@ -541,6 +572,8 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
         regions: d.values.contains_key("mwg-rs:Regions").then(|| m.regions.clone()),
         regions_drawn_on: hint.flatten(),
         stored_regions,
+        // by its local name, so an undeclared or unusual prefix doesn't hide it
+        continues: d.values.keys().any(|k| k.rsplit([':', '}']).next() == Some("HasExtendedXMP")),
         // (only what the regions need: a packet that says nothing else still says nothing)
         orientation: m.orientation.filter(|_| stored_regions || hint.flatten().is_some()),
         captured: m.capture_time.map(|d| d.to_iso()),
@@ -630,6 +663,8 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
                     fields: metadata.into_iter().map(str::to_string).collect(),
                 });
             }
+            // (`lc_settings` is only a plain text one; a property of another shape is there all the same)
+            out.unread_own_settings = d.values.contains_key("lc:settings");
             Some(DevelopPatch::Partial(partial))
         }
         None => None,
@@ -1014,7 +1049,7 @@ impl SidecarData {
     /// [`Self::note_other`] for a file that an import adds as `original`: the photo starts with an empty record.
     /// A sidecar with LightCraft's own settings may be recorded as saved.
     pub(crate) fn note_other_at_import(&mut self, original: &str) {
-        let lookup = SidecarLookup { naming: SidecarNaming::Stem, owns_stem: true, region_frame: Default::default() };
+        let lookup = SidecarLookup { naming: SidecarNaming::Stem, owns_stem: true, region_frame: Default::default(), jpeg_develop: false };
         self.other_beside = if self.is_recorded() { None } else { self.find_other(original, lookup) };
     }
 
@@ -2167,27 +2202,28 @@ pub(crate) fn acquire_packet(
     }
     let Some(orig) = file_path(p) else { return Ok(None) };
     let Some((packet, from)) = read_packet(orig, p.kind, lookup)? else { return Ok(None) };
-    let mut first = parse_packet(p, &packet, &from, orig, region_frame)?.with_file_orientation(orig);
+    let jpeg_develop =
+        lookup.jpeg_develop && p.kind == MediaKind::Image && from == Path::new(orig) && is_jpeg(orig).map_err(|e| format!("{orig}: {e}"))?;
+    let mut first = parse_packet(p, &packet, &from, orig, region_frame, jpeg_develop)?.with_file_orientation(orig);
     first.note_other(p, orig, lookup);
-    Ok(Some(PacketRead { packet: Some(packet), from, orig: orig.to_string(), first, region_frame }))
+    Ok(Some(PacketRead { packet: Some(packet), from, orig: orig.to_string(), first, region_frame, jpeg_develop }))
 }
 
-/// `packet` (from `from`) parsed for `photo`, whose original is `orig`.
+/// `packet` (from `from`) parsed for `photo`, whose original is `orig`. `jpeg_develop`: that is a JPEG whose embedded
+/// develop settings the library asks for.
 fn parse_packet(
     photo: &Photo,
     packet: &str,
     from: &Path,
     orig: &str,
     region_frame: lightcraft_meta::RegionFrame,
+    jpeg_develop: bool,
 ) -> std::result::Result<SidecarData, String> {
     let mut sc = parse_sidecar_with(packet, crate::crs::Target::for_photo(photo), region_frame).map_err(|e| format!("{}: {e}", from.display()))?;
     sc.beside_file = (from != Path::new(orig)).then(|| SidecarEnding::of(from, orig)).flatten();
-    // A rendered file's own packet describes adjustments already baked into its pixels: as import does, only a raw
-    // keeps the develop settings in its embedded XMP (a sidecar's are always read).
-    if photo.kind != MediaKind::Raw && from == Path::new(orig) {
-        sc.develop = None;
-        sc.upright = None;
-        sc.warnings.clear();
+    // The file's own packet follows import's rule (a sidecar's develop settings are always read).
+    if from == Path::new(orig) {
+        sc.drop_rendered_develop(photo.kind, jpeg_develop);
     }
     Ok(sc)
 }
@@ -2237,6 +2273,13 @@ pub fn read_packet(original: &str, kind: MediaKind, lookup: SidecarLookup) -> st
         return Ok(in_original(read().map_err(|e| failed(Path::new(original), e))?));
     }
     Ok(None)
+}
+
+/// Whether the file is a JPEG by its first bytes, as the probe of an import tells it ([`crate::media::ProbeInfo::jpeg`]).
+fn is_jpeg(path: &str) -> std::io::Result<bool> {
+    let mut start = Vec::new();
+    crate::read_file::open_regular(path)?.take(64).read_to_end(&mut start)?;
+    Ok(lightcraft_codecs::sniff(&start) == Some(lightcraft_codecs::Format::Jpeg))
 }
 
 /// Most bytes of a sidecar read whole (the opened file must be a regular file).
@@ -2624,7 +2667,8 @@ pub(crate) fn namings_in(cat: &lightcraft_catalog::Catalog, naming: SidecarNamin
     lookups_in(cat, naming, Default::default(), ids).into_iter().map(|l| l.naming).collect()
 }
 
-/// [`namings_in`], with whether each photo may read the stem sidecar of its stem.
+/// [`namings_in`], with whether each photo may read the stem sidecar of its stem. They are for reading sidecars only:
+/// [`Session::sidecar_lookups`] adds what a read of the photo's own file needs.
 pub(crate) fn lookups_in(
     cat: &lightcraft_catalog::Catalog,
     naming: SidecarNaming,
@@ -2634,8 +2678,8 @@ pub(crate) fn lookups_in(
     let owners = StemOwners::among(cat, ids);
     ids.iter()
         .map(|id| match cat.photo(*id) {
-            Some(p) => SidecarLookup { naming: owners.naming(p, naming), owns_stem: owners.owns(p), region_frame },
-            None => SidecarLookup { naming, owns_stem: true, region_frame },
+            Some(p) => SidecarLookup { naming: owners.naming(p, naming), owns_stem: owners.owns(p), region_frame, jpeg_develop: false },
+            None => SidecarLookup { naming, owns_stem: true, region_frame, jpeg_develop: false },
         })
         .collect()
 }
@@ -2667,16 +2711,19 @@ impl Session {
 
     /// [`Session::sidecar_naming`] and the stem-sidecar ownership of photo `id`, for reading its sidecar.
     pub fn sidecar_lookup(&self, id: PhotoId) -> SidecarLookup {
-        lookups_in(&self.catalog, self.xmp.naming, self.xmp.region_frame, &[id]).into_iter().next().unwrap_or(SidecarLookup {
+        self.sidecar_lookups(&[id]).into_iter().next().unwrap_or(SidecarLookup {
             naming: self.xmp.naming,
             owns_stem: true,
             region_frame: self.xmp.region_frame,
+            jpeg_develop: self.xmp.jpeg_develop,
         })
     }
 
     /// [`Session::sidecar_lookup`] for many photos, their stems' owners worked out once.
     pub fn sidecar_lookups(&self, ids: &[PhotoId]) -> Vec<SidecarLookup> {
-        lookups_in(&self.catalog, self.xmp.naming, self.xmp.region_frame, ids)
+        let mut lookups = lookups_in(&self.catalog, self.xmp.naming, self.xmp.region_frame, ids);
+        lookups.iter_mut().for_each(|l| l.jpeg_develop = self.xmp.jpeg_develop);
+        lookups
     }
 
     pub fn sidecar_naming(&self, id: PhotoId) -> SidecarNaming {
@@ -3075,7 +3122,7 @@ impl Session {
         read: PacketRead,
         probe: OriginalProbe,
     ) -> Result<(Op, PathBuf, Vec<crate::import::ImportWarning>)> {
-        let PacketRead { packet, from, orig, first, region_frame } = read;
+        let PacketRead { packet, from, orig, first, region_frame, jpeg_develop } = read;
         let OriginalProbe { full, frame } = probe;
         if let Some(info) = &full {
             self.note_orientation(info);
@@ -3085,7 +3132,8 @@ impl Session {
             // packet, and stays what it was)
             let mut sc = if changed {
                 let packet = packet.as_deref().ok_or_else(|| EngineError::Other(format!("{orig}: the file changed: read it again")))?;
-                let again = parse_packet(base, packet, &from, &orig, region_frame).map_err(EngineError::Other)?.with_orientation_of(&first);
+                let again =
+                    parse_packet(base, packet, &from, &orig, region_frame, jpeg_develop).map_err(EngineError::Other)?.with_orientation_of(&first);
                 SidecarData { other_beside: first.other_beside, ..again }
             } else {
                 first
@@ -3413,7 +3461,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let original = fifo.to_string_lossy().to_string();
         std::thread::spawn(move || {
-            let lookup = super::SidecarLookup { naming: Default::default(), owns_stem: true, region_frame: Default::default() };
+            let lookup = super::SidecarLookup { naming: Default::default(), owns_stem: true, region_frame: Default::default(), jpeg_develop: false };
             let _ = tx.send(super::read_packet(&original, lightcraft_catalog::MediaKind::Image, lookup));
         });
         let read = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the read waits for a writer");

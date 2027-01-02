@@ -201,7 +201,7 @@ impl ListedFolders {
         if stems.owns(original) {
             return self.find(original, naming);
         }
-        let own = crate::sidecar::SidecarLookup { naming, owns_stem: false, region_frame: Default::default() };
+        let own = crate::sidecar::SidecarLookup { naming, owns_stem: false, region_frame: Default::default(), jpeg_develop: false };
         if self.rules_out(original, own.candidates(original)) {
             return None;
         }

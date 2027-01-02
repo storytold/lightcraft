@@ -10,7 +10,7 @@ use crate::walk::EntryKind::{File, Folder, Other};
 
 /// The lookup of a photo that owns its stem sidecar, as every photo in these listings does.
 fn owner(naming: SidecarNaming) -> SidecarLookup {
-    SidecarLookup { naming, owns_stem: true, region_frame: Default::default() }
+    SidecarLookup { naming, owns_stem: true, region_frame: Default::default(), jpeg_develop: false }
 }
 
 fn listing(folders: &[(&str, &[(&str, crate::walk::EntryKind)], bool)]) -> Listing {

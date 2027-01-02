@@ -210,9 +210,9 @@ pub struct FolderMetadataJob {
     naming: Naming,
     /// The catalog revision `naming` was worked out at.
     revision: u64,
-    /// The library's sidecar naming and region frame `naming` was worked out with (`library.xmpPreferences` changes them
+    /// The library's sidecar naming, region frame and JPEG edits option `naming` was worked out with (`library.xmpPreferences` changes them
     /// without a catalog change).
-    prefs: (SidecarNaming, lightcraft_meta::RegionFrame),
+    prefs: (SidecarNaming, lightcraft_meta::RegionFrame, bool),
     /// When the job was planned or last pumped ([`IDLE_LIMIT`]).
     last_active: web_time::Instant,
     cancelled: bool,
@@ -269,7 +269,7 @@ impl FolderMetadataJob {
             task,
             naming,
             revision: s.catalog.revision,
-            prefs: (s.xmp.naming, s.xmp.region_frame),
+            prefs: (s.xmp.naming, s.xmp.region_frame, s.xmp.jpeg_develop),
             last_active: web_time::Instant::now(),
             cancelled: false,
             written: Vec::new(),
@@ -330,14 +330,14 @@ impl FolderMetadataJob {
         }
         // a file imported or relinked since may now share a stem with these photos, and the library's naming may have
         // changed: name from the catalog and the preferences as they are
-        if self.revision != s.catalog.revision || self.prefs != (s.xmp.naming, s.xmp.region_frame) {
+        if self.revision != s.catalog.revision || self.prefs != (s.xmp.naming, s.xmp.region_frame, s.xmp.jpeg_develop) {
             let ids: Vec<PhotoId> = self.items.iter().map(|i| i.id).collect();
             self.naming = match &self.naming {
                 Naming::Save(_) => Naming::Save(StemOwners::among(&s.catalog, &ids)),
                 Naming::Read(_) => Naming::Read(s.sidecar_lookups(&ids)),
             };
             self.revision = s.catalog.revision;
-            self.prefs = (s.xmp.naming, s.xmp.region_frame);
+            self.prefs = (s.xmp.naming, s.xmp.region_frame, s.xmp.jpeg_develop);
         }
         let Some(item) = self.items.get(self.next) else { return Step::Done };
         let id = item.id;
