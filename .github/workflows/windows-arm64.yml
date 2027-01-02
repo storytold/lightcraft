@@ -1,15 +1,13 @@
 # Windows ARM64 build and smoke test.
 #
-# Release packages on arm64-windows are produced on x64 runners via cross-compilation
-# (target: aarch64-pc-windows-msvc) using MSVC's ARM64 cross tools, then installed and run
-# on GitHub Actions' native windows-11-arm runner.
+# This workflow cross-compiles the package on x64, then installs and runs it on a native
+# windows-11-arm runner.
 name: Windows ARM64
 
-# Nightly on main and on pushes to `release` (dependency and runner-image drift shows up within a
-# day, and always before a release ships), and on PRs that change the Windows packaging itself.
+# On pushes to `release` (so before a release ships), and on PRs that change the Windows packaging
+# itself. The nightly release.yml dry run builds the ARM64 package on main. The install and run
+# check here also runs on demand. Removing its nightly schedule frees a 1.9 GB Cargo cache.
 on:
-  schedule:
-    - cron: "3 5 * * *"
   push:
     branches: [release]
   pull_request:
