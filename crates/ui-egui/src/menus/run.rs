@@ -3020,9 +3020,22 @@ fn find_missing_done(app: &mut LightcraftApp, ctx: &egui::Context, plan: Result<
     }
 }
 
+/// `plan`, or why nothing of it may be applied: the interaction the call of `command` named with `params` may have ended
+/// while the files were searched (issue #7633).
+fn in_its_interaction<T>(app: &mut LightcraftApp, command: &str, params: &Value, plan: Result<T, String>) -> Result<T, String> {
+    let plan = plan?;
+    app.check_interaction(command, params).map_err(|e| e.message)?;
+    Ok(plan)
+}
+
 /// `library.findMissing {folder}` from the control channel, searched the way the menu searches: the
 /// engine's command would hold the UI thread for minutes on a network share.
-pub(crate) fn find_missing_for_control(app: &mut LightcraftApp, folder: String, reply: std::sync::mpsc::Sender<Value>) -> crate::control::Outcome {
+pub(crate) fn find_missing_for_control(
+    app: &mut LightcraftApp,
+    folder: String,
+    p: &Value,
+    reply: std::sync::mpsc::Sender<Value>,
+) -> crate::control::Outcome {
     use crate::control::{Outcome, failure, success};
     const LABEL: &str = "Find Missing Photos";
     if searching_for_missing(app) {
@@ -3040,8 +3053,10 @@ pub(crate) fn find_missing_for_control(app: &mut LightcraftApp, folder: String, 
         lightcraft_engine::cmd::missing::plan_find_missing_until(&candidates, &folder, cancel)
     };
     let answer = reply.clone();
+    let params = p.clone();
     let done = move |app: &mut LightcraftApp, ctx: &egui::Context, plan| {
         let result = if app.session.library_generation() == library {
+            let plan = in_its_interaction(app, "library.findMissing", &params, plan);
             find_missing_done(app, ctx, plan, library);
             app.ui.last_find_missing_result.take().unwrap_or_else(|| Err("Find Missing Photos: no result".into()))
         } else {
@@ -3248,8 +3263,10 @@ pub(crate) fn find_missing_on_other_drives_for_control(
 ) -> crate::control::Outcome {
     use crate::control::{Outcome, failure, success};
     let library = app.session.library_generation();
+    let params = p.clone();
     let done = move |app: &mut LightcraftApp, ctx: &egui::Context, plan| {
         let result = if app.session.library_generation() == library {
+            let plan = in_its_interaction(app, "library.findMissingOnOtherDrives", &params, plan);
             find_missing_done(app, ctx, plan, library);
             app.ui
                 .last_find_missing_result

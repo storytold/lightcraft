@@ -131,6 +131,7 @@ fn kind_icon(kind: &str) -> Icon {
         "prompt" => Icon::Describe,
         "people" => Icon::People,
         "landscape" => Icon::Landscape,
+        "wholePhoto" => Icon::WholePhoto,
         _ => Icon::Mask,
     }
 }
@@ -151,6 +152,7 @@ fn kind_label(s: &MaskShape) -> (&'static str, Icon) {
         MaskShape::Prompt { .. } => ("prompt", "Describe"),
         MaskShape::People { .. } => ("people", "People"),
         MaskShape::Landscape { .. } => ("landscape", "Landscape"),
+        MaskShape::WholePhoto => ("wholePhoto", "Whole Photo"),
     };
     (label, kind_icon(kind))
 }
@@ -256,7 +258,7 @@ fn creation_area(app: &mut LightcraftApp, ui: &mut egui::Ui, tiles: bool) {
 /// The grid of mask types: a choice makes that mask and closes the grid.
 fn create_tiles(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
-    let tiles: [(&str, &str); 10] = [
+    let tiles: [(&str, &str); 11] = [
         ("object", "Object"),
         ("prompt", "Describe"),
         ("subject", "Subject"),
@@ -267,6 +269,7 @@ fn create_tiles(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         ("radial", "Radial"),
         ("luminanceRange", "Luminance"),
         ("colorRange", "Color"),
+        ("wholePhoto", "Whole Photo"),
     ];
     let tiles = if lightcraft_engine::segment::Segmenter::AVAILABLE { &tiles[..] } else { &tiles[2..] };
     // four 52 pt tiles a row when they and their labels fit, else fewer (wider for a long label)
@@ -2102,6 +2105,7 @@ fn component_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, op: &str, scope: i
         ("sky", "Sky"),
         ("subject", "Subject"),
         ("luminanceRange", "Luminance Range"),
+        ("wholePhoto", "Whole Photo"),
     ] {
         let (ran, by_pointer) = run(ui, kind, menu_label(label));
         if ran {

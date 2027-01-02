@@ -214,7 +214,7 @@ fn kelvin_ops() -> Vec<Op> {
 /// format 37 on a photo described by a header probe, from format 38 on a mask's Curve, from format 40 on History
 /// export boundaries, from format 41 on a folder made through LightCraft, from format 42 on a mask color grade,
 /// from format 43 on a mask's Color Mixer, from format 44 on a virtual-copy relationship change,
-/// and from format 45 on sidecar provenance.
+/// from format 45 on sidecar provenance and from format 46 on a mask of the whole photo.
 fn fixture_ops(version: u32) -> Vec<Op> {
     let mut ops = later_ops();
     if version >= 7 {
@@ -293,6 +293,17 @@ fn fixture_ops(version: u32) -> Vec<Op> {
     if version >= crate::journal::SIDECAR_RECORD_FORMAT_VERSION {
         ops.push(Op::SetSidecarReadProfile { id: PhotoId(9), profile: Some(".xmp//.XMP/.dng.xmp/lc.color".into()) });
         ops.push(Op::SetSidecarReadProfile { id: PhotoId(10), profile: Some(String::new()) });
+    }
+    if version >= crate::journal::WHOLE_PHOTO_MASK_FORMAT_VERSION {
+        use lightcraft_develop::{Mask, MaskComponent, MaskOp, MaskShape};
+
+        let settings = edited(|d| {
+            let component = MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: MaskShape::WholePhoto };
+            let mut mask = Mask { id: 1, components: vec![component], ..Default::default() };
+            mask.adjust.exposure = 0.5;
+            d.masks.push(mask);
+        });
+        ops.push(Op::SetDevelop { id: PhotoId(10), settings, label: "Add Mask".into(), edited: Some("2026-10-11T10:45:00".into()) });
     }
     ops
 }

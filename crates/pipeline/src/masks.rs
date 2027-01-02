@@ -282,7 +282,11 @@ pub(crate) fn reads(m: &Mask) -> (bool, bool) {
     let (mut image, mut exposure) = (m.refine > 0.0, false);
     for c in &m.components {
         let (i, e) = match &c.shape {
-            MaskShape::Linear { .. } | MaskShape::Radial { .. } | MaskShape::DepthRange { .. } | MaskShape::Landscape { .. } => (false, false),
+            MaskShape::WholePhoto
+            | MaskShape::Linear { .. }
+            | MaskShape::Radial { .. }
+            | MaskShape::DepthRange { .. }
+            | MaskShape::Landscape { .. } => (false, false),
             // a stored segmentation is guided-filtered by the photo's log luminance (`sample_seg`,
             // #3272); an Object with clicks but no segmentation uses the heuristic
             MaskShape::Prompt { seg, detail, .. } => (seg.is_some() || !detail.is_empty(), false),
@@ -407,7 +411,7 @@ fn hash_shape(shape: &MaskShape, h: &mut impl std::hash::Hasher) {
                 hash_f64(*v, h);
             }
         }
-        MaskShape::Subject | MaskShape::Sky | MaskShape::Background => {}
+        MaskShape::WholePhoto | MaskShape::Subject | MaskShape::Sky | MaskShape::Background => {}
         MaskShape::Object { hint, exclude, seg, detail, edge } => {
             hash_points(hint, h);
             hash_points(exclude, h);
@@ -596,7 +600,9 @@ pub(crate) fn shape_needs_image(shape: &MaskShape, frame: &Frame, w: usize, matt
         return false;
     }
     match shape {
-        MaskShape::Linear { .. } | MaskShape::Radial { .. } | MaskShape::DepthRange { .. } | MaskShape::Landscape { .. } => false,
+        MaskShape::WholePhoto | MaskShape::Linear { .. } | MaskShape::Radial { .. } | MaskShape::DepthRange { .. } | MaskShape::Landscape { .. } => {
+            false
+        }
         MaskShape::Brush { strokes } => strokes.iter().any(|s| s.auto_mask),
         MaskShape::LuminanceRange { .. } | MaskShape::ColorRange { .. } | MaskShape::Sky => true,
         MaskShape::Object { seg, detail, .. } | MaskShape::Prompt { seg, detail, .. } if seg.is_some() || !detail.is_empty() => {
@@ -658,6 +664,7 @@ pub(crate) fn shape_alpha_with(
     // `img`/`log_l` are before exposure: range masks select on the exposed values.
     let gain = ev.exp2();
     match shape {
+        MaskShape::WholePhoto => out.data.fill(1.0),
         MaskShape::Linear { start, end } => {
             let (a, b) = (to_long(*start), to_long(*end));
             let d = b - a;

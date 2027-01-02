@@ -173,6 +173,8 @@ web-sys = "0.3"
 
 [workspace.lints.rust]
 unsafe_code = "deny"
+# `cargo llvm-cov` sets `cfg(coverage)`.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(coverage)"] }
 
 [workspace.lints.clippy]
 cognitive_complexity = "deny"

@@ -586,7 +586,7 @@ fn on_worker(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, params: &Va
         && let Some(folder) = params.get("folder").and_then(Value::as_str)
     {
         // checks every photo's file and walks `folder`: on a worker thread, answered when it is done
-        let started = crate::menus::find_missing_for_control(app, folder.to_string(), req.reply.clone());
+        let started = crate::menus::find_missing_for_control(app, folder.to_string(), params, req.reply.clone());
         ctx.request_repaint();
         return Some(started);
     }

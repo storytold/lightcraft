@@ -330,12 +330,12 @@ pub struct Headless {
     close_next: bool,
 }
 
-/// How much longer this crate's own tests wait for [`Headless::settle`] and
-/// [`Headless::step_until`] in a coverage run. Instrumentation makes the demo library's
-/// procedural pixels and the render pipeline several times slower, and CI runs four such tests
-/// per 4-CPU runner: settles that take seconds natively come near two minutes there. Native runs
-/// keep their timeouts exactly. Test builds only, so the timeout a caller passes to a real host
-/// (`ui.settle {timeoutMs}` in `lightcraft-cli snapshot`) is never stretched.
+/// How much longer this crate's own tests wait for [`Headless::settle`],
+/// [`Headless::step_until`] and [`Headless::request`] in a coverage run. Instrumentation makes the
+/// demo library's procedural pixels and the render pipeline several times slower, and CI runs four
+/// such tests per 4-CPU runner: settles that take seconds natively come near two minutes there.
+/// Native runs keep their timeouts exactly. Test builds only, so the timeout a caller passes to a
+/// real host (`ui.settle {timeoutMs}` in `lightcraft-cli snapshot`) is never stretched.
 #[cfg(test)]
 pub(crate) const COVERAGE_SLOWDOWN: u32 = 5;
 
@@ -346,8 +346,9 @@ pub(crate) fn coverage_timeout(timeout: Duration, coverage: bool) -> Duration {
 }
 
 /// `timeout` for a wait a test runs itself (a loop on `Instant::elapsed` around work the app does:
-/// renders, an import, a model), with the [`COVERAGE_SLOWDOWN`] allowance [`Headless::settle`] and
-/// [`Headless::step_until`] get. Not for a bound a test asserts on purpose ("answered at once").
+/// renders, an import, a model), with the [`COVERAGE_SLOWDOWN`] allowance [`Headless::settle`],
+/// [`Headless::step_until`] and [`Headless::request`] get. Not for a bound a test asserts on
+/// purpose ("answered at once").
 #[cfg(test)]
 pub(crate) fn test_wait(timeout: Duration) -> Duration {
     coverage_timeout(timeout, coverage_run())
@@ -686,6 +687,8 @@ impl Headless {
     /// Send a control-protocol request (see [`crate::control`]) and run frames until it is
     /// answered, then until its input has been consumed. Returns `{"ok": …, "result"|"error": …}`.
     pub fn request(&mut self, method: &str, params: Value, timeout: Duration) -> Value {
+        #[cfg(test)]
+        let timeout = coverage_timeout(timeout, coverage_run());
         let rx = match self.send(method, params) {
             Ok(rx) => rx,
             Err(e) => return e,
