@@ -1247,8 +1247,7 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImmichDialog) {
             d.rating = n;
         }
         TextField::singleline("field:immichFrom", &mut d.from_date).hint(crate::i18n::tr("From (YYYY, YYYY-MM or YYYY-MM-DD)")).width(170.0).show(ui);
-        let r = ui.add_enabled(!searching, egui::Button::new(crate::i18n::tr("Search")));
-        register(ui, "button:immichSearch", r.rect);
+        let r = crate::button::Button::new("Search").small().widget("button:immichSearch").enabled(!searching).show(ui);
         if r.clicked() {
             if !d.from_date.trim().is_empty() && parse_date(&d.from_date).is_none() {
                 d.error = Some(crate::i18n::tr("Enter the date as YYYY, YYYY-MM or YYYY-MM-DD, or leave it empty.").to_string());
@@ -1259,10 +1258,10 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImmichDialog) {
     });
     // paging and the status lines
     ui.horizontal(|ui| {
-        let prev = ui.add_enabled(d.page > 1 && !searching, egui::Button::new("‹"));
-        register(ui, "button:immichPrev", prev.rect);
-        let next = ui.add_enabled(d.maybe_more && !searching, egui::Button::new("›"));
-        register(ui, "button:immichNext", next.rect);
+        // (one glyph is narrower than the button is high: each is at least a square, the 24 pt target of 2.5.8)
+        let square = crate::button::Size::Small.height();
+        let prev = crate::button::Button::new("‹").small().min_width(square).widget("button:immichPrev").enabled(d.page > 1 && !searching).show(ui);
+        let next = crate::button::Button::new("›").small().min_width(square).widget("button:immichNext").enabled(d.maybe_more && !searching).show(ui);
         ui.label(egui::RichText::new(crate::i18n::tr_format!("Page {}", d.page)).color(t.text_dim));
         let status = if searching {
             Some(crate::i18n::tr("Searching…").to_string())
@@ -1329,8 +1328,7 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImmichDialog) {
     let mut clicked = false;
     let h = ui.spacing().interact_size.y.max(24.0);
     ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), h), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        let r = ui.add_enabled(n > 0 && !import_blocked, egui::Button::new(label.as_str()));
-        register(ui, "button:immichImport", r.rect);
+        let r = crate::button::Button::new(label.as_str()).small().widget("button:immichImport").enabled(n > 0 && !import_blocked).show(ui);
         clicked = r.clicked();
     });
     if clicked {
@@ -1390,8 +1388,7 @@ fn import_progress(app: &mut LightcraftApp, ui: &mut egui::Ui, error: Option<&st
         });
     }
     if !task.import_done {
-        let r = ui.add_enabled(!task.cancelled, egui::Button::new(crate::i18n::tr("Cancel")));
-        register(ui, "button:immichCancel", r.rect);
+        let r = crate::button::Button::new("Cancel").small().widget("button:immichCancel").enabled(!task.cancelled).show(ui);
         if r.clicked() {
             request_flag(ui.ctx(), CANCEL_FLAG);
         }
@@ -1574,13 +1571,11 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
             ui.label(egui::RichText::new(url.as_str()).color(t.text_dim));
             let r = live_label(ui, ("immich-settings-status", name), status, if ok { t.text_dim } else { t.caution });
             register(ui, format!("label:immichSettingsStatus-{name}"), r.rect);
-            let r = ui.add_enabled(!pending, egui::Button::new(crate::i18n::tr("Test")));
-            register(ui, format!("button:immichSettingsTest-{name}"), r.rect);
+            let r = crate::button::Button::new("Test").small().widget(format!("button:immichSettingsTest-{name}")).enabled(!pending).show(ui);
             if r.clicked() {
                 run_test = Some((name.clone(), url.clone(), key.clone()));
             }
-            let r = ui.add(egui::Button::new(crate::i18n::tr("Remove")));
-            register(ui, format!("button:immichSettingsRemove-{name}"), r.rect);
+            let r = crate::button::Button::new("Remove").small().widget(format!("button:immichSettingsRemove-{name}")).show(ui);
             if r.clicked() {
                 remove = Some(name.clone());
             }
@@ -1630,8 +1625,7 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     });
     row(ui, t, "", |ui| {
         let ready = !add_url.trim().is_empty() && !add_key.trim().is_empty();
-        let r = ui.add_enabled(ready, egui::Button::new(crate::i18n::tr("Add server")));
-        register(ui, "button:immichSettingsAdd", r.rect);
+        let r = crate::button::Button::new("Add server").small().widget("button:immichSettingsAdd").enabled(ready).show(ui);
         add_clicked = r.clicked();
     });
 
