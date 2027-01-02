@@ -234,6 +234,7 @@ const NO_PATHS: &[&str] = &[
     "faces.models.select",
     "faces.models.test",
     "faces.nameFaces",
+    "faces.people",
     "faces.person",
     "faces.pump",
     "faces.renamePerson",
@@ -393,6 +394,7 @@ const NO_PATHS: &[&str] = &[
     "mask.saveEffect",
     "mask.sectionEnabled",
     "mask.select",
+    "mask.setColorSection",
     "mask.setEffectGroup",
     "mask.toolEffect",
     "mask.update",
@@ -1112,6 +1114,18 @@ mod tests {
                     "walk.rs::same_entry",
                     // internal anti-overwrite safety guard protecting catalogued originals (returns no paths or contents)
                     "originals.rs::resolve_symlinks",
+                    // export record journal and folder lock: they work on the export folder that `place` has already checked
+                    // (`check_write` / `check_write_container` before any record or lock is touched)
+                    "export/place.rs::lock_file",
+                    "export/place.rs::replace_untouched",
+                    "export/record.rs::read",
+                    "export/record.rs::read_up_to",
+                    "export/record.rs::make",
+                    "export/record.rs::hold",
+                    "export/record.rs::replace",
+                    "export/record.rs::id_in_library",
+                    "export/record.rs::new_id",
+                    "export/record.rs::append<'a>",
                 ];
                 if LIBRARY_OR_PRIVATE.contains(&qualified.as_str()) {
                     continue;

@@ -1042,14 +1042,11 @@ fn run_tool_with_access(b: &mut dyn Backend, name: &str, args: &Value, allow_tra
                     return ToolResult::error(e);
                 }
             }
-            let files = expand_paths(&paths);
+            // (a file found inside a folder that the roots refuse, such as one reached through a link, is left out without
+            // being named: the reply must not reveal what lies outside)
+            let files: Vec<String> = expand_paths(&paths).into_iter().filter(|f| lightcraft_engine::file_access::check_read(f).is_ok()).collect();
             if files.is_empty() {
                 return ToolResult::error(format!("no photos found in {paths:?}"));
-            }
-            for f in &files {
-                if let Err(e) = lightcraft_engine::file_access::check_read(f) {
-                    return ToolResult::error(e);
-                }
             }
             if matches!(args.get("mode").and_then(Value::as_str), Some("copy" | "move"))
                 && let Some(dest) = args.get("destination").and_then(Value::as_str).filter(|d| !d.trim().is_empty())
