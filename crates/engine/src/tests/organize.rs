@@ -436,6 +436,32 @@ fn saving_a_view_keeps_the_albums_keyword_as_a_path() {
 }
 
 #[test]
+fn saving_a_view_again_keeps_the_albums_rules_beside_the_bars() {
+    use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+    let caption = |word: &str| json!({"rules": [{"field": "caption", "op": "contains", "value": word}]});
+    for own in [json!({"keyword": "Beach"}), json!({"keyword": "Beach", "ruleSet": caption("calm")})] {
+        let mut s = Session::new();
+        for (id, keyword, text) in [(1, "Beach", "calm sunset"), (2, "Beach", "sunset"), (3, "Beach", "calm"), (4, "Other", "calm sunset")] {
+            let mut photo = Photo::new(PhotoId(id), Source::Demo { scene: 0 }, "one.jpg", "JPEG", 64, 64, "2026-01-01T00:00:00");
+            photo.meta.keywords = vec!["Evening".into(), keyword.into()];
+            photo.meta.caption = text.into();
+            s.commit("Add", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        }
+        let album = s.execute("album.createSmart", &json!({"name": "Own", "rules": own})).unwrap()["id"].clone();
+        s.execute("library.source", &json!({"kind": "album", "id": album})).unwrap();
+        s.execute("library.filter", &json!({"keyword": "Evening", "ruleSet": caption("sunset")})).unwrap();
+        let shown = s.visible_cloned();
+        assert!(!shown.is_empty() && !shown.contains(&PhotoId(3)) && !shown.contains(&PhotoId(4)), "{own}");
+        s.execute("album.setRules", &json!({"id": album, "fromView": true})).unwrap();
+        let first = s.view_rules().unwrap();
+        assert_eq!(s.catalog.query(&first, &Default::default()), shown, "{own}");
+        s.execute("album.setRules", &json!({"id": album, "fromView": true})).unwrap();
+        assert_eq!(s.view_rules().unwrap(), first, "{own}: nothing changes the second time");
+        assert_eq!(s.visible_cloned(), shown, "{own}");
+    }
+}
+
+#[test]
 fn catalog_query_upgrades_old_album_rules_before_testing_missing_metadata() {
     let mut s = Session::with_demo();
     let plain = s.execute("album.create", &json!({"name": "Plain", "addSelected": false})).unwrap()["id"].clone();

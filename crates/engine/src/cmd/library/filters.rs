@@ -92,6 +92,8 @@ pub(super) fn view_rules(s: &Session, c: &str) -> Result<lightcraft_catalog::Fil
             let album_missing = base.missing.clone();
             let album_kind = base.kind;
             let album_keyword = base.keyword.clone();
+            // Lists replace each other in the merge below, so two rule groups are joined after it.
+            let bar_rules = if base.rule_set.is_some() { patch.remove("ruleSet").and(s.filter.rule_set.clone()) } else { None };
             // The view shows what matches the album's own search as well as the bar's.
             let Some(search) = lightcraft_catalog::query::join_searches(&[base.text.clone(), s.filter.text.clone()]) else {
                 let (own, bar) = (&base.text, &s.filter.text);
@@ -113,6 +115,14 @@ pub(super) fn view_rules(s: &Session, c: &str) -> Result<lightcraft_catalog::Fil
             // condition must still match alongside the whole rule group, as it does in the view.
             use lightcraft_catalog::rules::{Match, Rule, RuleSet};
             let mut required = Vec::new();
+            if let Some(mut bar) = bar_rules {
+                bar.upgrade();
+                if bar.rules.is_empty() {
+                    saved.only_none |= bar.mode == Match::Any;
+                } else if !saved.rule_set.as_ref().is_some_and(|own| holds_group(own, &bar)) {
+                    required.push(Rule::Group { group: bar });
+                }
+            }
             if let Some(own) = album_missing
                 && saved.missing.as_deref() != Some(own.as_str())
                 && saved.missing.is_some()
@@ -158,6 +168,12 @@ pub(super) fn view_rules(s: &Session, c: &str) -> Result<lightcraft_catalog::Fil
         rules.album = None;
     }
     Ok(rules)
+}
+
+/// Whether everything `own` matches also matches `group`, because it is that group or requires it.
+fn holds_group(own: &lightcraft_catalog::rules::RuleSet, group: &lightcraft_catalog::rules::RuleSet) -> bool {
+    use lightcraft_catalog::rules::{Match, Rule};
+    own == group || own.mode == Match::All && own.rules.iter().any(|r| matches!(r, Rule::Group { group: g } if holds_group(g, group)))
 }
 
 impl Session {
