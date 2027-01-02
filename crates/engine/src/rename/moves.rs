@@ -92,6 +92,112 @@ pub(crate) enum OccupiedPackets {
 /// source keeps its own share. A move that isn't listed is [`StemShare::Alone`].
 pub(crate) type StemShares = HashMap<(String, String), StemShare>;
 
+/// Recased full-name sidecars (such as `a.JPG.xmp` beside `a.jpg`) that a completed move actually
+/// transferred, keyed by the photo move's `(from, to)` pair ([`share_key`]).
+///
+/// Undo and Redo consult this map in either direction: if a transferred packet is still on disk
+/// beside the moving photo and a distinct newcomer photo now occupies that exact name (`a.JPG`),
+/// the move refuses before touching any files instead of silently reassigning the packet.
+pub(crate) type SidecarTransfers = HashMap<(String, String), Vec<(PathBuf, PathBuf)>>;
+
+/// Whether `packet` is a full-name sidecar of `photo` whose photo extension differs in case from
+/// `photo`'s own extension (e.g. `a.JPG.xmp` beside `a.jpg`), so a distinct photo at
+/// `packet.with_extension("")` could claim that exact name on a case-sensitive volume.
+fn is_recased_full_packet(photo: &Path, packet: &Path) -> bool {
+    let candidate_photo = packet.with_extension("");
+    candidate_photo != photo && folded_path(&candidate_photo.to_string_lossy()) == folded_path(&photo.to_string_lossy())
+}
+
+/// Extract actual recased full-name sidecar transfers from a completed batch for history tracking.
+pub(crate) fn completed_sidecar_transfers(completed: &[CompletedMove<'_>]) -> SidecarTransfers {
+    let mut transfers = SidecarTransfers::new();
+    for m in completed {
+        let (from_path, to_path) = (Path::new(m.from), Path::new(m.to));
+        let moved: Vec<(PathBuf, PathBuf)> = m
+            .sidecars
+            .done
+            .iter()
+            .filter_map(|op| match op {
+                PacketOp::Transfer(sc) if !sc.copied && (is_recased_full_packet(from_path, &sc.from) || is_recased_full_packet(to_path, &sc.to)) => {
+                    Some((sc.from.clone(), sc.to.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        if !moved.is_empty() {
+            transfers.insert(share_key(m.from, m.to), moved);
+        }
+    }
+    transfers
+}
+
+/// Keep only the transfers whose photos stayed at their forward destination after a catalog
+/// rejection rollback.
+pub(crate) fn remaining_transfers_after_rejection(
+    mut transfers: SidecarTransfers,
+    moved_back: &std::result::Result<(), BatchMoveError>,
+) -> SidecarTransfers {
+    match moved_back {
+        Ok(()) => SidecarTransfers::new(),
+        Err(e) if e.files_back => SidecarTransfers::new(),
+        Err(e) => {
+            let returned: HashSet<&str> = e.stuck.iter().map(|(to, _)| to.as_str()).collect();
+            transfers.retain(|(_, to), _| !returned.contains(to.as_str()));
+            transfers
+        }
+    }
+}
+
+fn transferred_sources_of<'a>(transfers: &'a SidecarTransfers, from: &str, to: &str) -> Vec<&'a PathBuf> {
+    if let Some(list) = transfers.get(&share_key(from, to)) {
+        list.iter().map(|(src, _)| src).collect()
+    } else if let Some(list) = transfers.get(&share_key(to, from)) {
+        list.iter().map(|(_, dst)| dst).collect()
+    } else {
+        Vec::new()
+    }
+}
+
+/// Check whether any recased full-name sidecar recorded as transferred for `from -> to` still sits
+/// beside `from` while a distinct photo now occupies that sidecar's exact photo name.
+fn transferred_source_owner_conflict(fs: &dyn MoveFs, from: &str, to: &str, transfers: &SidecarTransfers) -> Option<(PathBuf, PathBuf)> {
+    let from_path = Path::new(from);
+    for packet in transferred_sources_of(transfers, from, to) {
+        if !is_recased_full_packet(from_path, packet) || !fs.is_file(packet) || !fs.listed(packet) {
+            continue;
+        }
+        let owner = packet.with_extension("");
+        if owner != from_path && fs.is_file(&owner) && !fs.same_entry(&owner, from_path) {
+            return Some((packet.clone(), owner));
+        }
+    }
+    None
+}
+
+fn source_owner_message(from: &str, to: &str, packet: &Path, owner: &Path) -> String {
+    let (packet, owner) = (packet.display(), owner.display());
+    format!(
+        "Moving {from} to {to} would leave XMP sidecar {packet} behind because another photo ({owner}) now uses that name. Move {owner} or {packet} to a safe place outside this folder without replacing any file, then try Undo or Redo again."
+    )
+}
+
+/// Preflight Undo and Redo moves against previously recorded recased full-name sidecar transfers.
+/// Uses [`ListedSources`] for large batches and returns an error message before any file moves if
+/// a distinct newcomer photo now owns a transferred packet's exact name.
+pub(crate) fn preflight_transferred_owners(disk: &dyn MoveFs, moves: &[(String, String)], transfers: &SidecarTransfers) -> Option<String> {
+    if transfers.is_empty() {
+        return None;
+    }
+    let listed = ListedSources::new(disk, moves);
+    let fs: &dyn MoveFs = &listed;
+    for (from, to) in moves {
+        if let Some((packet, owner)) = transferred_source_owner_conflict(fs, from, to, transfers) {
+            return Some(source_owner_message(from, to, &packet, &owner));
+        }
+    }
+    None
+}
+
 /// The key of the move from `a` to `b` in [`StemShares`].
 pub(crate) fn share_key(a: &str, b: &str) -> (String, String) {
     (a.to_string(), b.to_string())
@@ -247,9 +353,10 @@ fn destination_taken(fs: &dyn MoveFs, from: &str, to: &str) -> bool {
     fs.exists(t) && !is_respelling(fs, f, t)
 }
 
-/// The sidecar names a move of `from` decided as `share` looks for (recased full-name
-/// candidates are filtered by [`is_present`] and ownership; other candidates are kept whether or
-/// not they are on disk).
+/// The present sidecars belonging to `from` for a move decided as `share`, deduplicating
+/// case-insensitive aliases of the same directory entry while retaining distinct entries (such as
+/// hard links on a case-sensitive volume). Because [`sidecars`] yields recognized case variants
+/// before the default spelling, keeping the first entry preserves the listed on-disk spelling.
 fn own_sidecars(
     fs: &dyn MoveFs,
     from: &str,
@@ -271,19 +378,31 @@ fn own_sidecars(
     if from_path.extension().is_none() {
         all.retain(|(_, naming, _)| *naming == SidecarNaming::Stem);
     }
+    let leaves_stem = matches!(share, StemShare::Sibling | StemShare::Promoted | StemShare::UncopiedAlone);
+    if leaves_stem {
+        let stem_paths: Vec<PathBuf> = all.iter().filter(|(_, naming, _)| *naming == SidecarNaming::Stem).map(|(sc, _, _)| sc.clone()).collect();
+        all.retain(|(sc, naming, _)| *naming != SidecarNaming::Stem && !stem_paths.contains(sc));
+    }
     // On a case-sensitive volume, another photo whose extension differs only in case (e.g.
     // `a.JPG` beside `a.jpg`) owns its exact-name sidecar (`a.JPG.xmp`); on a case-insensitive
     // volume `same_entry` shows both names are the moving photo itself, so its sidecar still moves.
-    all.retain(|sc| {
-        let (_, naming, spelling) = sc;
-        if *naming == SidecarNaming::Full && spelling.photo_ext != PhotoExtCase::Exact {
-            return is_present(fs, sc) && !owned_by_other_photo(fs, from_path, sc);
+    // Deduplicating aliases of the same directory entry prevents a case-only rename (`a.jpg` ->
+    // `A.jpg`) from processing `a.JPG.xmp` and its default alias `a.jpg.xmp` twice, while keeping
+    // distinct hard links (`same_entry == false`) intact.
+    let mut kept: Vec<(PathBuf, SidecarNaming, SidecarSpelling)> = Vec::new();
+    for sc in all {
+        if !is_present(fs, &sc) {
+            continue;
         }
-        true
-    });
-    let leaves_stem = matches!(share, StemShare::Sibling | StemShare::Promoted | StemShare::UncopiedAlone);
-    let stem_paths: Vec<PathBuf> = all.iter().filter(|(_, naming, _)| *naming == SidecarNaming::Stem).map(|(sc, _, _)| sc.clone()).collect();
-    all.into_iter().filter(|(sc, naming, _)| !leaves_stem || (*naming != SidecarNaming::Stem && !stem_paths.contains(sc))).collect()
+        if sc.1 == SidecarNaming::Full && sc.2.photo_ext != PhotoExtCase::Exact && owned_by_other_photo(fs, from_path, &sc) {
+            continue;
+        }
+        if kept.iter().any(|prev| fs.same_entry(&prev.0, &sc.0)) {
+            continue;
+        }
+        kept.push(sc);
+    }
+    kept
 }
 
 /// A non-default case spelling that only answers through a case-insensitive volume is the

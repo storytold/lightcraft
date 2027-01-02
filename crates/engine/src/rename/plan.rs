@@ -248,6 +248,7 @@ impl Session {
         if n > 0
             && let Err(err) = self.commit(&label(n), op)
         {
+            let transfers = super::moves::completed_sidecar_transfers(&completed);
             let partial = matches!(err, EngineError::Catalog(CatalogError::PartlyApplied { .. }));
             let (moved_back, corrections) = self.move_back_after_rejection(fs, completed, targets, !partial);
             // (a step left by a partly applied batch finishes its rollback on undo: the moves it makes follow these
@@ -260,6 +261,7 @@ impl Session {
                 }
             }
             self.keep_stem_shares(steps, shares);
+            self.keep_sidecar_transfers(steps, super::moves::remaining_transfers_after_rejection(transfers, &moved_back));
             if let Err(e) = moved_back {
                 // sidecars left apart from their photo are repaired later: with the partial step (undo retries them) or,
                 // when the catalog changed nothing, with the next rename
@@ -274,6 +276,7 @@ impl Session {
             return Err(err);
         }
         self.keep_stem_shares(steps, shares);
+        self.keep_sidecar_transfers(steps, super::moves::completed_sidecar_transfers(&completed));
         Ok(n)
     }
 
@@ -286,6 +289,17 @@ impl Session {
         {
             super::moves::repair_inverse_names(&mut entry.op);
             entry.stem_shares = shares;
+        }
+    }
+
+    /// Keep `transfers` with the undo step committed since `steps` commits, if one was, so its
+    /// undo and redo refuse before moving anything if a newcomer photo claims a transferred
+    /// recased full-name sidecar (issue #7550).
+    fn keep_sidecar_transfers(&mut self, steps: u64, transfers: super::moves::SidecarTransfers) {
+        if self.commits() != steps
+            && let Some(entry) = self.undo.last_mut()
+        {
+            entry.sidecar_transfers = transfers;
         }
     }
 
