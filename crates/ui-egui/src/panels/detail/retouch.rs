@@ -3,6 +3,7 @@ use super::masks::{pin, pins_live};
 use super::{DevelopSettings, Gesture, LightcraftApp, Point, Pos2, Rect, RightPanel, Stroke, ToolOverlay, json, register, vec2};
 use crate::panels::spot_outline;
 use crate::theme::Tokens;
+use egui::{Event, PointerButton};
 use lightcraft_catalog::PhotoId;
 use lightcraft_develop::{Spot, SpotMode};
 
@@ -92,18 +93,45 @@ pub(super) fn end_unseen_spot_drag(app: &mut LightcraftApp, ui: &egui::Ui, resp:
     }
 }
 
+impl LightcraftApp {
+    fn spot_stroke_owner(&self) -> Option<(u64, PhotoId, &'static str)> {
+        if self.ui.fullscreen || self.ui.view != crate::state::ViewMode::Detail || self.ui.right != RightPanel::Remove {
+            return None;
+        }
+        Some((self.session.library_generation(), self.session.active()?, spot_brush(&self.ui.tool)?))
+    }
+
+    /// Give up an unfinished Remove stroke when its photo, panel or brush is left, even between UI passes.
+    pub(crate) fn cancel_stale_spot_stroke(&mut self) {
+        if let Some(Gesture::Spot { owner, .. }) = &self.gesture
+            && self.spot_stroke_owner().as_ref() != Some(owner)
+        {
+            self.cancel_spot_stroke();
+        }
+    }
+
+    pub(crate) fn cancel_spot_stroke(&mut self) {
+        if !self.drawing_offscreen && matches!(self.gesture, Some(Gesture::Spot { .. })) {
+            self.gesture = None;
+        }
+    }
+}
+
 /// The Remove tool on the photo: every spot's outline and pin (the selected one with its source),
-/// click a pin to select its spot, drag a target or source to move it, paint elsewhere to add one
-/// (only while a brush is chosen: with Mode ▸ None nothing is painted and no brush circle shows).
+/// release a click over a spot to select it, or elsewhere to place one with the brush. Drag a target
+/// or source to move it, or drag elsewhere to paint (with Mode ▸ None no brush is chosen).
 /// The Tool Overlay mode (Shift+H) says which spots show; a hidden spot can't be grabbed, so a
 /// click there adds a new one.
 pub(super) fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, map: &CanvasMap, d: &DevelopSettings) {
+    app.cancel_stale_spot_stroke();
     // spot sizes are in units of the uncropped photo's long edge, as the render reads them
     let long = map.per_long() as f64;
     let active = app.session.active_spot.filter(|i| *i < d.spots.len());
     let (mode, live) = (app.ui.tool_overlay, pins_live(app, resp, map));
-    // Auto also hides them while a new spot is painted
-    let painting = mode == ToolOverlay::Auto && matches!(app.gesture, Some(Gesture::Spot { .. }));
+    let dragging = resp.dragged_by(PointerButton::Primary);
+    // Auto also hides them while a new spot is being painted.
+    let painting = mode == ToolOverlay::Auto
+        && matches!(&app.gesture, Some(Gesture::Spot { points, .. }) if !points.is_empty() && (dragging || points.len() > 1));
     // while a spot's target or source is dragged, its target's outline is hidden, so the edge being matched shows
     let moving = match app.gesture {
         Some(Gesture::SpotMove { spot, held: Some(_), .. }) => Some(spot),
@@ -173,33 +201,36 @@ pub(super) fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &
         }
     }
     let press = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos());
-    if resp.drag_started()
-        && let Some((spot, source, ..)) = press.and_then(hit)
+    if !app.drawing_offscreen
+        && !matches!(&app.gesture, Some(Gesture::Spot { points, .. }) if !points.is_empty())
+        && resp.drag_started()
+        && let Some(p0) = press
+        && let Some((spot, source, ..)) = hit(p0)
     {
         if Some(spot) != active {
             let _ = app.run("spot.select", json!({"index": spot}));
         }
         let _ = app.run("develop.beginInteraction", json!({"label": "Edit Spot"}));
-        app.gesture = Some(Gesture::SpotMove { spot, source, held: HeldSpot::of(app, spot) });
+        app.gesture = Some(Gesture::SpotMove { spot, source, last: map.norm(p0), held: HeldSpot::of(app, spot) });
     }
-    if let Some(Gesture::SpotMove { spot, source, mut held }) = app.gesture.clone() {
+    if let Some(Gesture::SpotMove { spot, source, last, mut held }) = app.gesture.clone() {
         // The spot is known by its place in the list. An undo, or a script, may have put another one there (issue
         // #7122), or ended the drag's undo step: then the drag is over, though the button is still down.
         if let Some(h) = held.take_if(|h| !h.holds(app, spot)) {
             if app.session.interaction_serial() == Some(h.interaction) {
                 let _ = app.run("develop.endInteraction", json!({}));
             }
-            app.gesture = Some(Gesture::SpotMove { spot, source, held: None });
+            app.gesture = Some(Gesture::SpotMove { spot, source, last, held: None });
         }
         if held.is_some()
-            && resp.dragged()
+            && (resp.dragged() || resp.drag_stopped())
             && let Some(q) = resp.interact_pointer_pos()
         {
-            let (n, n0) = (map.norm(q), map.norm(q - resp.drag_delta()));
-            let dn = [n.x - n0.x, n.y - n0.y];
+            let n = map.norm(q);
+            let dn = [n.x - last.x, n.y - last.y];
             if dn != [0.0, 0.0] {
                 let _ = app.run("spot.update", json!({"index": spot, if source { "moveSource" } else { "move" }: dn}));
-                app.gesture = Some(Gesture::SpotMove { spot, source, held: HeldSpot::of(app, spot) });
+                app.gesture = Some(Gesture::SpotMove { spot, source, last: n, held: HeldSpot::of(app, spot) });
             }
         }
         if resp.drag_stopped() {
@@ -210,43 +241,117 @@ pub(super) fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &
         }
         return;
     }
-    if resp.clicked()
-        && let Some((spot, ..)) = press.and_then(hit)
-    {
-        let _ = app.run("spot.select", json!({"index": spot}));
-        return;
-    }
-    if brush.is_some()
-        && let Some(q) = resp.interact_pointer_pos()
-        // the release ends the stroke where it is, but only the left button's: a middle drag pans
-        && (resp.drag_started() || resp.dragged() || resp.clicked() || resp.drag_stopped_by(egui::PointerButton::Primary))
-    {
-        let n = map.norm(q);
-        match &mut app.gesture {
-            // a point every r/4 of movement; a held pointer stores nothing, and the release adds where it ended
-            Some(Gesture::Spot { points }) => {
-                let last = points.last().map(|l| map.screen(*l));
-                if last.is_none_or(|l| spot_outline::adds_point(l, q, r, resp.drag_stopped_by(egui::PointerButton::Primary))) {
-                    points.push(n);
-                }
-            }
-            _ => app.gesture = Some(Gesture::Spot { points: vec![n] }),
-        }
-    }
-    if let Some(Gesture::Spot { points }) = &app.gesture {
+    let finished = capture_spot_stroke(app, ui, resp, map, r, hit);
+    let visible = finished.as_ref().or(match &app.gesture {
+        Some(Gesture::Spot { points, .. }) if !points.is_empty() && (dragging || points.len() > 1) => Some(points),
+        _ => None,
+    });
+    if let Some(points) = visible {
         let screen: Vec<Pos2> = points.iter().map(|q| map.screen(*q)).collect();
         draw_spot(&p, &t, &screen, band, Stroke::new(1.25, t.mark(230)), false, true);
     }
-    if (resp.drag_stopped() || resp.clicked())
-        && let Some(Gesture::Spot { points }) = app.gesture.take()
-        && let Some(mode) = brush
-    {
+    if let (Some(points), Some(mode)) = (finished, brush) {
         let pts: Vec<[f64; 2]> = points.iter().map(|q| [q.x, q.y]).collect();
         let _ = app.run(
             "spot.add",
             json!({"mode": mode, "points": pts, "size": app.ui.remove_size, "feather": app.ui.remove_feather, "opacity": app.ui.remove_opacity}),
         );
     }
+}
+
+/// Keep the loupe's primary press before egui has decided whether it is a click or a drag. A flick can move and
+/// release in the same pass, in which case neither response flag is set. Each event before the release contributes
+/// its own segment, so turns within the pass and the release position are preserved.
+fn capture_spot_stroke(
+    app: &mut LightcraftApp,
+    ui: &egui::Ui,
+    resp: &egui::Response,
+    map: &CanvasMap,
+    r: f32,
+    hit: impl Fn(Pos2) -> Option<(usize, bool, f32)>,
+) -> Option<Vec<Point>> {
+    if app.drawing_offscreen {
+        return None;
+    }
+    let (focus_lost, down, released, pressed, any_released) = ui.input(|i| {
+        // Control-server gestures can arrive while the window is already unfocused.
+        let focus_lost = i.events.iter().any(|e| matches!(e, Event::WindowFocused(false)));
+        (focus_lost, i.pointer.primary_down(), i.pointer.primary_released(), i.pointer.primary_pressed(), i.pointer.any_released())
+    });
+    if focus_lost || resp.long_touched() {
+        app.cancel_spot_stroke();
+        return None;
+    }
+    // A pass can carry the previous release followed by a new press. The release clears egui's response flag,
+    // but egui still takes the new press at the last pointer event's own hit test.
+    let pressed_here = pressed
+        && resp.enabled()
+        && (resp.is_pointer_button_down_on()
+            || (any_released
+                && ui.ctx().egui_is_using_pointer()
+                && ui.ctx().viewport(|v| v.hits.click.is_some_and(|w| w.id == resp.id) && v.hits.drag.is_some_and(|w| w.id == resp.id))));
+    if !(released || down && (resp.is_pointer_button_down_on() || pressed_here)) {
+        app.cancel_spot_stroke();
+    }
+    let clicked = resp.clicked_by(PointerButton::Primary);
+    let click_dist = ui.ctx().options(|o| o.input_options.max_click_dist);
+    let owner = app.spot_stroke_owner();
+    let mut finished = None;
+    let mut select = None;
+    let extend = |points: &mut Vec<Point>, q, end| {
+        if let Some(last) = points.last().map(|&p| map.screen(p))
+            && spot_outline::adds_point(last, q, r, end)
+        {
+            points.extend(spot_outline::stroke_to(last, q, r).map(|p| map.norm(p)));
+        }
+    };
+    ui.input(|i| {
+        for event in &i.events {
+            match *event {
+                Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers } => {
+                    app.cancel_spot_stroke();
+                    if pressed_here
+                        && !(modifiers.ctrl && modifiers.alt)
+                        && let Some(owner) = owner
+                        && pos.is_finite()
+                    {
+                        // A press on a spot can still click outside it. Keep ownership while leaving its drag to SpotMove.
+                        let points = if hit(pos).is_some() { Vec::new() } else { vec![map.norm(pos)] };
+                        app.gesture = Some(Gesture::Spot { points, press: pos, owner });
+                    }
+                }
+                Event::PointerMoved(q) => {
+                    if let Some(Gesture::Spot { points, .. }) = &mut app.gesture {
+                        extend(points, q, false);
+                    }
+                }
+                Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, .. } => {
+                    let stroke = app.gesture.take_if(|g| matches!(g, Gesture::Spot { .. }));
+                    if let Some(Gesture::Spot { mut points, press, .. }) = stroke
+                        && pos.is_finite()
+                    {
+                        // A click can wobble slightly, but still places one disc at the release.
+                        if clicked && press.distance(pos) <= click_dist {
+                            select = hit(pos).map(|(spot, ..)| spot);
+                            points = vec![map.norm(pos)];
+                        } else {
+                            extend(&mut points, pos, true);
+                        }
+                        if select.is_none() && !points.is_empty() {
+                            finished = Some(points);
+                        }
+                    } else if clicked {
+                        select = hit(pos).map(|(spot, ..)| spot);
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+    if let Some(spot) = select {
+        let _ = app.run("spot.select", json!({"index": spot}));
+    }
+    finished
 }
 
 /// Whether the discs of radius `r` at `pts` can show in `clip`.
@@ -413,5 +518,57 @@ pub(super) fn eye_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
         })
     {
         app.ui.eye = i;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dragging_a_spot_pin_includes_movement_before_drag_started() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        crate::theme::apply(&ctx);
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
+        app.install_framework(&ctx);
+        app.ui.tool = "heal".into();
+        app.ui.tool_overlay = ToolOverlay::Always;
+        app.run("spot.add", json!({"mode": "heal", "points": [[0.5, 0.5]], "size": 0.03})).unwrap();
+        let canvas = Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(400.0, 400.0));
+        let frame = lightcraft_pipeline::geometry::Frame::new(100, 100, &DevelopSettings::default(), true);
+        let map = CanvasMap::new(&frame, canvas);
+        let id = app.session.active().unwrap();
+        let mut run = |events: &[egui::Event]| {
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(canvas), events: events.to_vec(), ..Default::default() }, |ui| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+                    let resp = ui.interact(canvas, egui::Id::unique("test-spot-canvas"), egui::Sense::click_and_drag());
+                    let d = (*app.session.develop_of(id).unwrap()).clone();
+                    remove_overlay(&mut app, ui, &resp, &map, &d);
+                });
+            });
+            output.textures_delta.clear();
+        };
+
+        let p0 = map.screen(Point::new(0.5, 0.5));
+        let p_mid = egui::pos2(p0.x + 4.0, p0.y + 2.0);
+        let p1 = egui::pos2(p0.x + 20.0, p0.y + 12.0);
+        let p2 = egui::pos2(p0.x + 30.0, p0.y + 20.0);
+        let btn = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+
+        run(&[egui::Event::PointerMoved(p0)]);
+        run(&[btn(p0, true)]);
+        run(&[egui::Event::PointerMoved(p_mid)]);
+        run(&[egui::Event::PointerMoved(p1)]);
+        run(&[egui::Event::PointerMoved(p2)]);
+        run(&[btn(p2, false)]);
+
+        let after = app.session.develop_of(id).unwrap().spots[0].points[0];
+        let expected = map.norm(p2);
+        assert!(
+            (after.x - expected.x).abs() < 1e-6 && (after.y - expected.y).abs() < 1e-6,
+            "spot pin should track press origin through drag: got {after:?}, expected {expected:?}"
+        );
+        assert!(app.gesture.is_none());
     }
 }

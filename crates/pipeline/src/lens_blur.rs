@@ -84,6 +84,11 @@ pub fn renders(s: &DevelopSettings, limit: usize) -> bool {
     active(s) || blurring_masks(s, limit).next().is_some()
 }
 
+/// Whether [`apply`] changes any pixel: [`renders`], with a radius large enough to blur at `px_per_long`.
+pub(crate) fn blurs(s: &DevelopSettings, limit: usize, px_per_long: f64) -> bool {
+    radius_px(s, px_per_long) >= MIN_RADIUS || mask_passes(s, limit, px_per_long, None).next().is_some()
+}
+
 /// The largest circle of confusion (radius in output pixels) at `px_per_long` output pixels per
 /// long edge; 0 when [`active`] is false.
 pub fn radius_px(s: &DevelopSettings, px_per_long: f64) -> f32 {
@@ -107,8 +112,16 @@ fn mask_radius_px(m: &Mask, px_per_long: f64) -> f32 {
     if r.is_finite() { r.max(0.0) as f32 } else { 0.0 }
 }
 
-fn mask_passes(s: &DevelopSettings, limit: usize, px_per_long: f64) -> impl Iterator<Item = (&Mask, f32)> {
-    blurring_masks(s, limit).map(move |m| (m, mask_radius_px(m, px_per_long))).filter(|&(_, r)| r >= MIN_RADIUS)
+fn mask_passes(s: &DevelopSettings, limit: usize, px_per_long: f64, stop_before: Option<u32>) -> impl Iterator<Item = (&Mask, f32)> {
+    blurring_masks(s, limit)
+        .take_while(move |m| stop_before != Some(m.id))
+        .map(move |m| (m, mask_radius_px(m, px_per_long)))
+        .filter(|&(_, r)| r >= MIN_RADIUS)
+}
+
+/// Whether the mask guides Lens Blur. A small preview may skip a pass that a larger render uses.
+pub(crate) fn reads_mask(s: &DevelopSettings, limit: usize, id: u32) -> bool {
+    (active(s) && focus_mask(s).is_some_and(|m| m.id == id)) || blurring_masks(s, limit).any(|m| m.id == id)
 }
 
 /// The distance from the focus (output pixels) at which the blur is full; 0: a sharp cut.
@@ -168,16 +181,15 @@ pub fn window_for_reads(
 pub fn key(s: &DevelopSettings, limit: usize) -> String {
     let mut k = String::new();
     if active(s) {
-        k = format!("{:?}", s.lens_blur);
+        k = format!("{:?}", (&s.lens_blur, s.lens_blur.focus_area(s.crop_center())));
     }
-    let mut masked = false;
+    let mut exposure = false;
     for m in focus_mask(s).filter(|_| active(s)).into_iter().chain(blurring_masks(s, limit)) {
         k.push_str(&format!("|{m:?}"));
-        masked = true;
+        exposure |= masks::reads(m).1;
     }
-    // a mask's luminance / colour ranges select on the exposed image; nothing else here reads the exposure, so
-    // without a mask an exposure drag keeps the blurred image (#5346)
-    if masked {
+    // An exposure drag keeps the blurred image unless a focus or blur mask reads exposure (#5346).
+    if exposure {
         k.push_str(&format!("|{}", s.light.exposure.to_bits()));
     }
     k
@@ -370,15 +382,15 @@ pub fn apply_with(
     mattes: Option<&Mattes>,
     subject: Option<&SubjectEstimate>,
 ) {
-    let (w, h) = (img.width, img.height);
-    if w == 0 || h == 0 || img.data.len() != w.saturating_mul(h) {
-        return;
-    }
-    BlurPasses { s, frame, px_per_long, mattes, subject }.run(w, h, Some(img), |img, coc, r, boost, origin, aperture| {
-        let Some(img) = img else { return false };
-        blur(img, coc, r, boost, origin, aperture);
-        true
-    });
+    let limit = masks::max_masks(frame, img.width, img.height);
+    BlurPasses { s, frame, px_per_long, mattes, subject, limit }.apply(img, None);
+}
+
+/// Run the plan's blur passes, keeping the full render's mask budget when making a reduced
+/// stand-in. For a colour picker, stop before the pass that first reads its mask.
+pub(crate) fn apply_up_to(img: &mut Rgb32f, plan: &crate::Plan<'_>, subject: Option<&SubjectEstimate>, limit: usize, stop_before: Option<u32>) {
+    BlurPasses { s: &plan.settings, frame: &plan.frame, px_per_long: plan.px_per_long, mattes: plan.mattes.as_deref(), subject, limit }
+        .apply(img, stop_before);
 }
 
 /// Whether the plan can emit multiple blur passes. An in-place GPU caller needs the original
@@ -389,7 +401,7 @@ pub fn multiple_passes(plan: &crate::Plan<'_>) -> bool {
     }
     let s = &plan.settings;
     let limit = masks::max_masks(&plan.frame, plan.w, plan.h);
-    let mut local = mask_passes(s, limit, plan.px_per_long);
+    let mut local = mask_passes(s, limit, plan.px_per_long, None);
     local.next().is_some() && (radius_px(s, plan.px_per_long) >= MIN_RADIUS || local.next().is_some())
 }
 
@@ -413,7 +425,7 @@ pub fn needs_image(plan: &crate::Plan<'_>, subject: Option<&SubjectEstimate>) ->
             return true;
         }
     }
-    mask_passes(s, masks::max_masks(frame, w, plan.h), plan.px_per_long).any(|(m, _)| masks::mask_needs_image(m, frame, w, mattes))
+    mask_passes(s, masks::max_masks(frame, w, plan.h), plan.px_per_long, None).any(|(m, _)| masks::mask_needs_image(m, frame, w, mattes))
 }
 
 /// Stream the global blur, then the ordered mask blurs, without reading the rendered image.
@@ -431,11 +443,12 @@ pub fn for_each_blur(
     subject: Option<&SubjectEstimate>,
     mut pass: impl FnMut(&[f32], f32, f32, (usize, usize)) -> bool,
 ) -> bool {
-    let passes = BlurPasses { s: &plan.settings, frame: &plan.frame, px_per_long: plan.px_per_long, mattes: plan.mattes.as_deref(), subject };
+    let limit = masks::max_masks(&plan.frame, plan.w, plan.h);
+    let passes = BlurPasses { s: &plan.settings, frame: &plan.frame, px_per_long: plan.px_per_long, mattes: plan.mattes.as_deref(), subject, limit };
     if plan.settings.lens_blur.bokeh != Bokeh::Circle && radius_px(&plan.settings, plan.px_per_long) >= MIN_RADIUS {
         return false;
     }
-    passes.run(plan.w, plan.h, None, |_, coc, r, boost, origin, _| pass(coc, r, boost, origin))
+    passes.run(plan.w, plan.h, None, None, |_, coc, r, boost, origin, _| pass(coc, r, boost, origin))
 }
 
 struct BlurPasses<'a> {
@@ -444,17 +457,31 @@ struct BlurPasses<'a> {
     px_per_long: f64,
     mattes: Option<&'a Mattes>,
     subject: Option<&'a SubjectEstimate>,
+    limit: usize,
 }
 
 impl BlurPasses<'_> {
+    fn apply(&self, img: &mut Rgb32f, stop_before: Option<u32>) {
+        let (w, h) = (img.width, img.height);
+        if w == 0 || h == 0 || img.data.len() != w.saturating_mul(h) {
+            return;
+        }
+        self.run(w, h, Some(img), stop_before, |img, coc, r, boost, origin, aperture| {
+            let Some(img) = img else { return false };
+            blur(img, coc, r, boost, origin, aperture);
+            true
+        });
+    }
+
     fn run(
         &self,
         w: usize,
         h: usize,
         mut img: Option<&mut Rgb32f>,
+        stop_before: Option<u32>,
         mut pass: impl FnMut(Option<&mut Rgb32f>, &[f32], f32, f32, (usize, usize), Aperture) -> bool,
     ) -> bool {
-        let Self { s, frame, px_per_long, mattes, subject } = *self;
+        let Self { s, frame, px_per_long, mattes, subject, limit } = *self;
         let Some(pixels) = w.checked_mul(h) else { return false };
         if pixels == 0 {
             return true;
@@ -463,6 +490,12 @@ impl BlurPasses<'_> {
         let at = |v: f64| if v.is_finite() && v > 0.0 { v.round() as usize } else { 0 };
         let origin = frame.view.map_or((0, 0), |v| (at(v.x), at(v.y)));
         let full = frame.view.map_or((w as f32, h as f32), |v| (v.full_w as f32, v.full_h as f32));
+        if let Some(id) = stop_before
+            && active(s)
+            && focus_mask(s).is_some_and(|m| m.id == id)
+        {
+            return true;
+        }
         let r = radius_px(s, px_per_long);
         if r >= MIN_RADIUS {
             let Some(mut focus) = crate::timed("lens blur focus", || focus_with((w, h), img.as_deref(), s, frame, mattes, subject)) else {
@@ -476,7 +509,7 @@ impl BlurPasses<'_> {
             }
         }
         let ev = s.light.exposure as f32;
-        for (m, r) in mask_passes(s, masks::max_masks(frame, w, h), px_per_long) {
+        for (m, r) in mask_passes(s, limit, px_per_long, stop_before) {
             let coc = {
                 let input = img.as_deref();
                 let log_l = input.map(|img| img.map(crate::local::log_lum));
@@ -1146,10 +1179,10 @@ mod tests {
     fn a_negatives_subject_is_estimated_on_the_positive() {
         use crate::negative::{positive, scan_of};
         // stripes on the scan that both convert to white: contrast everywhere on the scan, none
-        // in the positive
+        // in the positive (up to process V48, which clips them there)
         let (a, b) = (scan_of([1.0; 3]), scan_of([1.4; 3]));
         let scan = Rgb32f::from_fn(384, 256, |x, _| if x % 8 < 4 { a } else { b });
-        let off = on(50.0);
+        let off = DevelopSettings { process: lightcraft_develop::Process::V48.version(), ..on(50.0) };
         let mut converting = off.clone();
         converting.negative.enabled = true;
         let estimate = |img: &Rgb32f, s: &DevelopSettings| subject_estimate(img, s, None).unwrap().plane.data;
@@ -1163,7 +1196,7 @@ mod tests {
     fn a_negatives_subject_point_is_found_on_the_positive() {
         use crate::negative::{positive, scan_of};
         // stripes on the scan that both convert to white, and one off-centre square that stays
-        // grey: the positive's only contrast is the square
+        // grey: the positive's only contrast is the square (up to process V48, which clips the stripes there)
         let (a, b, square) = (scan_of([1.0; 3]), scan_of([1.4; 3]), scan_of([0.5; 3]));
         let scan = Rgb32f::from_fn(384, 256, |x, y| {
             if (276..346).contains(&x) && (141..205).contains(&y) {
@@ -1174,7 +1207,7 @@ mod tests {
                 b
             }
         });
-        let off = on(50.0);
+        let off = DevelopSettings { process: lightcraft_develop::Process::V48.version(), ..on(50.0) };
         let mut converting = off.clone();
         converting.negative.enabled = true;
         let point = |img: &Rgb32f, s: &DevelopSettings| subject_point(img, s, None).unwrap();

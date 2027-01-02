@@ -1,5 +1,5 @@
 //! Imported originals on the web. There is no filesystem: the bytes of every photo picked or
-//! dropped in the browser are stored in browser storage as `originals/<content hash>`, and the
+//! dropped in the browser can be saved in browser storage as `originals/<content hash>`, and the
 //! catalog refers to them by a synthetic path `web/<content hash>/<file name>` (so the decoders
 //! still see the file's extension).
 //!
@@ -7,11 +7,16 @@
 //! the bytes it needs in a bounded memory cache ([`Originals`]). A miss (e.g. after a reload)
 //! queues an asynchronous load from storage ([`Originals::take_wanted`]) and fails for now; the
 //! host prefetches the active photo's original so commands that need its pixels (auto tone,
-//! export) find it. Render workers read originals from storage themselves.
+//! export) find it. Render workers read originals from storage themselves. Without browser
+//! storage the bytes in memory are the only copy, so an import that won't fit is refused.
 
 use std::collections::HashMap;
+#[cfg(any(test, target_arch = "wasm32"))]
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
+#[cfg(any(test, target_arch = "wasm32"))]
+use lightcraft_engine::catalog::{Aspects, Op, Source};
 use lightcraft_engine::files::{load_bytes_decoded, probe_bytes};
 use lightcraft_engine::media::{FileLoader, FileProbe};
 
@@ -43,6 +48,17 @@ pub fn content_hash(bytes: &[u8]) -> String {
     lightcraft_preview::hash_bytes(bytes).to_string()
 }
 
+#[cfg(any(test, target_arch = "wasm32"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Checkpoint {
+    library: u64,
+    revision: u64,
+    photos: usize,
+    undo: usize,
+    redo: usize,
+    commits: u64,
+}
+
 #[derive(Default)]
 struct Inner {
     /// hash → (bytes, last use).
@@ -51,45 +67,104 @@ struct Inner {
     clock: u64,
     /// Catalog paths stored since the last [`Originals::take_pending`] (to import on the next frame).
     pending: Vec<String>,
+    #[cfg(any(test, target_arch = "wasm32"))]
+    unverified: HashSet<String>,
+    #[cfg(any(test, target_arch = "wasm32"))]
+    checked: Option<Checkpoint>,
+    #[cfg(any(test, target_arch = "wasm32"))]
+    history_only: bool,
     /// Hashes to load from storage.
     wanted: Vec<String>,
     /// Hashes being loaded.
     loading: std::collections::HashSet<String>,
 }
 
+#[cfg(any(test, target_arch = "wasm32"))]
+fn source_hash(source: &Source) -> Option<&str> {
+    match source {
+        Source::File { path } => hash_of_path(path),
+        _ => None,
+    }
+}
+
+/// Only the operations that can bring an original path back into the catalog.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn keep_history<'a>(op: &'a Op, keep: &mut HashSet<&'a str>) {
+    let source = match op {
+        Op::AddPhoto { photo } => &photo.source,
+        Op::SetFile { source, .. } | Op::Relink { source, .. } => source,
+        Op::Batch { ops } => {
+            for child in ops {
+                keep_history(child, keep);
+            }
+            return;
+        }
+        _ => return,
+    };
+    if let Some(hash) = source_hash(source) {
+        keep.insert(hash);
+    }
+}
+
+impl Inner {
+    fn insert(&mut self, hash: &str, bytes: Arc<[u8]>, budget: usize) {
+        self.clock += 1;
+        self.loading.remove(hash);
+        if let Some((old, _)) = self.bytes.remove(hash) {
+            self.total -= old.len();
+        }
+        // Make room before adding the sizes. A stored original larger than the budget can sit alone.
+        let remaining = budget.checked_sub(bytes.len());
+        while remaining.is_none_or(|room| self.total > room) {
+            let Some(oldest) = self.bytes.iter().min_by_key(|(_, v)| v.1).map(|(h, _)| h.clone()) else { break };
+            if let Some(v) = self.bytes.remove(&oldest) {
+                self.total -= v.0.len();
+            }
+        }
+        self.total += bytes.len();
+        self.bytes.insert(hash.to_string(), (bytes, self.clock));
+    }
+}
+
 /// Original bytes in memory, shared between the engine hooks and the host (cheap to clone).
-#[derive(Clone, Default)]
-pub struct Originals(Arc<Mutex<Inner>>);
+#[derive(Clone)]
+pub struct Originals {
+    inner: Arc<Mutex<Inner>>,
+    budget: usize,
+}
+
+impl Default for Originals {
+    fn default() -> Self {
+        Self { inner: Arc::default(), budget: MEM_BUDGET }
+    }
+}
 
 impl Originals {
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Keep `bytes` (hash `hash`) in memory, evicting the least recently used others if needed.
+    /// Reload a stored original, evicting the least recently used others if needed.
     pub fn insert(&self, hash: &str, bytes: Arc<[u8]>) {
-        let mut g = self.lock();
-        g.clock += 1;
-        let clock = g.clock;
-        g.loading.remove(hash);
-        if let Some(old) = g.bytes.insert(hash.to_string(), (bytes.clone(), clock)) {
-            g.total -= old.0.len();
-        }
-        g.total += bytes.len();
-        while g.total > MEM_BUDGET && g.bytes.len() > 1 {
-            let Some(oldest) = g.bytes.iter().filter(|(h, _)| *h != hash).min_by_key(|(_, v)| v.1).map(|(h, _)| h.clone()) else { break };
-            if let Some(v) = g.bytes.remove(&oldest) {
-                g.total -= v.0.len();
-            }
-        }
+        self.lock().insert(hash, bytes, self.budget);
     }
 
-    /// A file was stored (bytes in storage and in memory): queue its path for import.
-    pub fn added(&self, name: &str, hash: &str, bytes: Arc<[u8]>) -> String {
-        self.insert(hash, bytes);
+    /// Queue the import only if the bytes can be kept. Without a copy in browser storage,
+    /// no import may evict another original, even one still waiting for the next frame.
+    pub fn added(&self, name: &str, hash: &str, bytes: Vec<u8>, stored: bool) -> Option<String> {
+        let mut g = self.lock();
+        if !stored {
+            let other = g.total - g.bytes.get(hash).map_or(0, |(old, _)| old.len());
+            if other.checked_add(bytes.len())? > self.budget {
+                return None;
+            }
+            #[cfg(any(test, target_arch = "wasm32"))]
+            g.unverified.insert(hash.to_owned());
+        }
+        g.insert(hash, bytes.into(), self.budget);
         let path = original_path(hash, name);
-        self.lock().pending.push(path.clone());
-        path
+        g.pending.push(path.clone());
+        Some(path)
     }
 
     /// Bytes for a catalog path, if in memory. A miss for a stored original queues its load.
@@ -133,6 +208,72 @@ impl Originals {
     /// Paths added since the last call.
     pub fn take_pending(&self) -> Vec<String> {
         std::mem::take(&mut self.lock().pending)
+    }
+
+    /// Only for a memory-only session, after library.import and any queued import work finish.
+    /// A rejected file need not have changed the catalog at all. A duplicate, on the other
+    /// hand, may share bytes with an existing photo under a different name.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(crate) fn reclaim(&self, session: &lightcraft_engine::Session, importing: bool) {
+        if importing {
+            return;
+        }
+        let mut g = self.lock();
+        if !g.pending.is_empty() {
+            return;
+        }
+        let catalog = &session.catalog;
+        let stamp = Checkpoint {
+            library: session.library_generation(),
+            revision: catalog.revision,
+            photos: catalog.len(),
+            undo: session.undo.len(),
+            redo: session.redo.len(),
+            commits: session.commits(),
+        };
+        let previous = g.checked.replace(stamp);
+        if g.bytes.is_empty() || (previous == Some(stamp) && g.unverified.is_empty()) {
+            return;
+        }
+        let mut unverified = std::mem::take(&mut g.unverified);
+        // In the usual case the new photo paths account for the entire batch. Do not
+        // walk a large library on each successful drop, a rating change or an idle frame.
+        if let Some(old) = previous
+            && old.library == stamp.library
+            && old.redo == 0
+            && stamp.redo == 0
+            && stamp.undo >= old.undo
+            // A full stack can discard the last inverse that restores an original
+            // without changing length or touching any file. Only rescan for that
+            // possibility if history actually holds otherwise unreferenced bytes.
+            && (!g.history_only || stamp.commits.wrapping_sub(old.commits) == (stamp.undo - old.undo) as u64)
+            && let Some(ids) = catalog.photos_changed_since(old.revision, Aspects::FILE.with(Aspects::PRESENCE))
+            && stamp.photos.checked_sub(old.photos) == Some(ids.len())
+        {
+            for id in &ids {
+                if let Some(photo) = catalog.photo(*id)
+                    && let Some(hash) = source_hash(&photo.source)
+                {
+                    unverified.remove(hash);
+                }
+            }
+            if unverified.is_empty() {
+                return;
+            }
+        }
+        let mut keep = HashSet::new();
+        for photo in catalog.photos() {
+            if let Some(hash) = source_hash(&photo.source) {
+                keep.insert(hash);
+            }
+        }
+        let catalog_hashes = keep.len();
+        for step in session.undo.iter().chain(&session.redo) {
+            keep_history(&step.op, &mut keep);
+        }
+        g.history_only = keep.len() > catalog_hashes;
+        g.bytes.retain(|hash, _| keep.contains(hash.as_str()));
+        g.total = g.bytes.values().map(|(bytes, _)| bytes.len()).sum();
     }
 
     /// (originals in memory, bytes).
@@ -221,13 +362,129 @@ mod tests {
     }
 
     #[test]
+    fn memory_only_import_refuses_the_new_file_and_keeps_every_accepted_original() {
+        let s = Originals { budget: 4, ..Originals::default() };
+        assert!(s.added("large.jpg", "large", vec![0; 5], false).is_none(), "even the first file has to fit");
+        let a = s.added("a.jpg", "a", vec![1, 2], false).unwrap();
+        let b = s.added("b.jpg", "b", vec![3, 4], false).unwrap();
+        let copy = s.added("copy.jpg", "a", vec![1, 2], false).unwrap();
+        assert!(s.added("c.jpg", "c", vec![5], false).is_none());
+        assert_eq!(s.usage(), (2, 4));
+        assert_eq!(s.take_pending(), vec![a.clone(), b.clone(), copy.clone()], "only accepted imports reach the catalog");
+        assert_eq!(s.get(&a).as_deref(), Some([1, 2].as_slice()));
+        assert_eq!(s.get(&copy), s.get(&a));
+        assert_eq!(s.get(&b).as_deref(), Some([3, 4].as_slice()));
+        assert!(s.take_wanted().is_empty(), "no accepted original needs a reload");
+    }
+
+    #[test]
+    fn rejected_memory_import_releases_its_budget_only_after_the_queue_and_import_finish() {
+        let s = Originals { budget: 4, ..Originals::default() };
+        let mut session = lightcraft_engine::Session::new();
+        s.install(&mut session);
+        s.reclaim(&session, false);
+        let bad = s.added("broken.png", "broken", vec![0; 4], false).unwrap();
+        s.reclaim(&session, false);
+        assert!(s.contains(&bad), "waiting behind a dialog");
+        let paths = s.take_pending();
+        s.reclaim(&session, true);
+        assert!(s.contains(&bad), "still being imported");
+        let _ = session.execute("library.import", &json!({"paths": paths}));
+        assert!(session.catalog.is_empty());
+        s.reclaim(&session, false);
+        assert_eq!(s.usage(), (0, 0));
+        assert!(s.added("next.jpg", "next", vec![1; 4], false).is_some());
+    }
+
+    #[test]
+    fn a_shared_original_survives_a_refused_alias_and_undoable_removal() {
+        let bytes = png_bytes(20, 30);
+        let hash = content_hash(&bytes);
+        let s = Originals { budget: bytes.len(), ..Originals::default() };
+        let mut session = lightcraft_engine::Session::new();
+        s.install(&mut session);
+        let path = s.added("first.png", &hash, bytes.clone(), false).unwrap();
+        let paths = s.take_pending();
+        let r = session.execute("library.import", &json!({"paths": paths})).unwrap();
+        let id = r["imported"][0].as_u64().unwrap();
+        s.reclaim(&session, false);
+        s.added("unsupported.xyz", &hash, bytes.clone(), false).unwrap();
+        let paths = s.take_pending();
+        let _ = session.execute("library.import", &json!({"paths": paths}));
+        s.reclaim(&session, false);
+        assert_eq!(s.get(&path).as_deref(), Some(bytes.as_slice()));
+        session.execute("photo.delete", &json!({"ids": [id]})).unwrap();
+        s.reclaim(&session, false);
+        assert!(s.contains(&path));
+        session.execute("photo.deletePermanently", &json!({"ids": [id]})).unwrap();
+        s.reclaim(&session, false);
+        assert!(s.contains(&path), "Undo can restore the only catalog reference");
+        session.undo_step().unwrap();
+        s.reclaim(&session, false);
+        assert_eq!(s.get(&path).as_deref(), Some(bytes.as_slice()));
+        session.redo_step().unwrap();
+        session.undo.clear();
+        s.reclaim(&session, false);
+        assert_eq!(s.usage(), (0, 0), "the last reference is gone");
+    }
+
+    #[test]
+    fn replacing_the_oldest_undo_at_capacity_frees_the_last_copy() {
+        let bytes = png_bytes(20, 30);
+        let hash = content_hash(&bytes);
+        let s = Originals { budget: bytes.len(), ..Originals::default() };
+        let mut session = lightcraft_engine::Session::new();
+        s.install(&mut session);
+        let path = s.added("only.png", &hash, bytes, false).unwrap();
+        let paths = s.take_pending();
+        let report = session.execute("library.import", &json!({"paths": paths})).unwrap();
+        let id = report["imported"][0].as_u64().unwrap();
+        session.execute("photo.delete", &json!({"ids": [id]})).unwrap();
+        session.undo.clear();
+        s.reclaim(&session, false);
+        assert!(s.contains(&path), "Recently Deleted still owns its original");
+        session.execute("photo.deletePermanently", &json!({"ids": [id]})).unwrap();
+        for _ in session.undo.len()..1000 {
+            session.commit("Unrelated", Op::Batch { ops: Vec::new() }).unwrap();
+        }
+        s.reclaim(&session, false);
+        assert!(s.contains(&path), "the oldest step can still restore this photo");
+        let full = session.undo.len();
+        session.commit("Replace oldest", Op::Batch { ops: Vec::new() }).unwrap();
+        assert_eq!(session.undo.len(), full);
+        s.reclaim(&session, true);
+        assert!(s.contains(&path), "defer reclamation while another import is active");
+        s.reclaim(&session, false);
+        assert_eq!(s.usage(), (0, 0));
+        assert!(s.added("new.jpg", "new", vec![0; s.budget], false).is_some());
+    }
+
+    #[test]
+    fn stored_originals_can_still_be_evicted_and_reloaded() {
+        let s = Originals { budget: 4, ..Originals::default() };
+        let a = s.added("a.jpg", "a", vec![1, 2], true).unwrap();
+        let b = s.added("b.jpg", "b", vec![3, 4], true).unwrap();
+        s.prefetch(&a);
+        let c = s.added("c.jpg", "c", vec![5, 6], true).unwrap();
+        assert!(s.contains(&a) && s.contains(&c), "the recent file and the new one stay");
+        assert!(s.get(&b).is_none());
+        assert_eq!(s.take_wanted(), vec!["b"]);
+        s.insert("b", Arc::from([3, 4]));
+        assert_eq!(s.get(&b).as_deref(), Some([3, 4].as_slice()));
+        assert_eq!(s.usage(), (2, 4));
+        let large = s.added("large.jpg", "large", vec![7; 5], true).unwrap();
+        assert_eq!(s.usage(), (1, 5));
+        assert!(s.contains(&large));
+    }
+
+    #[test]
     fn import_and_render_from_memory() {
         let store = Originals::default();
         let mut session = lightcraft_engine::Session::new();
         store.install(&mut session);
         let bytes = png_bytes(40, 30);
         let hash = content_hash(&bytes);
-        let path = store.added("tiny.png", &hash, bytes.into());
+        let path = store.added("tiny.png", &hash, bytes, false).unwrap();
         assert_eq!(store.take_pending(), vec![path.clone()]);
         let r = session.execute("library.import", &json!({"paths": [path]})).unwrap();
         let id = lightcraft_engine::catalog::PhotoId(r["imported"][0].as_u64().unwrap());

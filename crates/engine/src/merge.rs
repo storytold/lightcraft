@@ -151,7 +151,7 @@ impl Memory {
     /// This computer's allowance from [`merge_room`], using its measured total or available RAM.
     /// When neither is available, it uses 8 GiB of total RAM as a sizing estimate.
     fn of_this_computer() -> Memory {
-        merge_room(crate::memory::total_ram(), crate::memory::available_ram(), crate::memory::budget())
+        merge_room(crate::memory::addressable_ram(), crate::memory::available_ram(), crate::memory::budget())
     }
 }
 
@@ -593,9 +593,9 @@ pub(crate) fn size_limit(asked: f64, fit: f64, native: f64, megapixels: f64) -> 
 const PANO_TILE_BYTES: f64 = 36.0;
 const PANO_BLEND_BYTES: f64 = 68.0;
 
-/// What a merge may use of the computer's memory ([`crate::memory::total_ram`]: a cgroup's memory
-/// limit when smaller): three quarters of it (the rest is the system's and the other apps'), less
-/// the app's own memory budget (its caches).
+/// What a merge may use of the computer's memory ([`crate::memory::addressable_ram`]: a cgroup's or
+/// Windows job's memory limit when smaller): three quarters of it (the rest is the system's and
+/// the other apps'), less the app's own memory budget (its caches).
 fn merge_memory(ram: Option<usize>, budget: usize) -> f64 {
     // 8 GiB is the sizing estimate when neither total nor available RAM can be measured
     let ram = ram.map_or((8_u64 << 30) as f64, |bytes| bytes as f64);

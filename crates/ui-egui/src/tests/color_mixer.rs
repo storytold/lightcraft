@@ -168,6 +168,53 @@ fn a_hidden_groups_targeted_adjustment_is_put_down_and_the_command_shows_the_mix
     assert!(!h.app.ui.fullscreen);
 }
 
+#[test]
+fn alt_alone_switches_the_point_range_during_one_uninterrupted_edit() {
+    use egui::{Event, Modifiers, PointerButton};
+    use lightcraft_pipeline::Overlay;
+
+    let mut h = mixer();
+    run(&mut h, "view.colorMixer", json!({"tab": "point"}));
+    run(&mut h, "pointColor.pick", json!({"x": 0.3, "y": 0.5}));
+    assert!(h.settle(SETTLE));
+    let id = h.app.session.active().unwrap();
+    let settings = |h: &Headless| h.app.session.develop_of(id).unwrap();
+    let overlay = |h: &Headless| crate::panels::detail::view_overlay(&h.app, &settings(h));
+    let before = settings(&h);
+    let undo = h.app.session.undo.len();
+    let from = crate::control::widget_rect(&h.app, "slider:pointColor.hueShift").expect("Hue Shift").center();
+    let to = from + egui::vec2(30.0, 0.0);
+    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    h.app.synthetic.extend([Event::PointerMoved(from), button(from, true), Event::PointerMoved(to)]);
+    assert!(h.settle(SETTLE));
+    let serial = h.app.session.interaction_serial().expect("a live Hue Shift drag");
+    let during = settings(&h);
+    assert_ne!(during.point_colors, before.point_colors);
+    assert_eq!(overlay(&h), Overlay::None);
+    let focus = |h: &Headless| {
+        let ctx = &h.view.ctx;
+        craft::ui::runtime::focus::focused_rec(ctx).map(|f| f.stop.id).or_else(|| ctx.memory(|m| m.focused()))
+    };
+    let owner = focus(&h);
+    for (modifiers, expected) in [(Modifiers::ALT, Overlay::PointColorRange(0)), (Modifiers::NONE, Overlay::None)] {
+        h.app.synthetic.push(Event::ModifiersChanged(modifiers));
+        assert!(h.settle(SETTLE));
+        assert_eq!(overlay(&h), expected);
+        assert_eq!(focus(&h), owner);
+        assert!(!h.app.ui.point_color_visualize);
+        assert_eq!(h.app.session.interaction_serial(), Some(serial));
+        assert_eq!(settings(&h), during);
+        assert_eq!(h.app.session.undo.len(), undo);
+    }
+    h.app.synthetic.push(button(to, false));
+    assert!(h.settle(SETTLE));
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    run(&mut h, "edit.undo", json!({}));
+    assert_eq!(settings(&h), before);
+    run(&mut h, "edit.redo", json!({}));
+    assert_eq!(settings(&h), during);
+}
+
 /// A B&W photo's mixer shows its B&W mix: Point Color's range view can't stay on the photo.
 #[test]
 fn point_colors_range_view_is_off_for_a_bw_photo() {

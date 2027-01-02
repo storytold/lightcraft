@@ -1,4 +1,4 @@
-//! Layout pieces of the Masking panel: the overlay row and the foldable groups of a mask's sliders, Curve and Point Color.
+//! Layout pieces of the Masking panel: the overlay row and foldable groups of mask adjustments.
 
 use craft::theme::TypeRole;
 use egui::{Rect, Stroke, pos2, vec2};
@@ -42,12 +42,13 @@ pub(super) const CURVE_GROUP: &str = "maskCurve";
 
 /// The group of the mask's Point Color, after the sliders' groups; closed at first.
 pub(super) const POINT_COLOR_GROUP: &str = "maskPointColor";
+pub(super) const GRADING_GROUP: &str = "maskGrading";
 
-/// The groups of sliders, each open one with its sliders, with the Curve after Light, then the Point Color group.
+/// The groups of sliders, each open one with its sliders, with the Curve after Light, then Color Mixer, Point Color and Color Grading.
 pub(super) fn groups(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: PhotoId, m: &Mask) {
     for group in GROUPS {
         let changed = group_specs(group).any(|s| local_get(&m.adjust, s.id).abs() > f64::EPSILON);
-        if group_header(app, ui, m, (group.id, group.title, group.section), changed) {
+        if group_header(app, ui, m, (group.id, group.title, group.section), changed, Some(false)) {
             for s in group_specs(group) {
                 mask_local_scalar(app, ui, (photo, m.id), s, local_get(&m.adjust, s.id));
             }
@@ -56,19 +57,33 @@ pub(super) fn groups(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: PhotoId,
             curve_group(app, ui, photo, m);
         }
     }
-    let open = group_header(app, ui, m, (POINT_COLOR_GROUP, "Point Color", "pointColor"), !m.point_colors.is_empty());
+    if app.session.active() == Some(photo) && app.session.active_mask == Some(m.id) {
+        let bw = app.session.develop_of(photo).is_some_and(|d| crate::is_bw(&d));
+        ui.push_id((super::mixer::GROUP, app.session.library_generation(), photo, m.id), |ui| {
+            if group_header(app, ui, m, (super::mixer::GROUP, "Color Mixer", "mixer"), !bw && !m.mixer.is_neutral(), (!bw).then_some(true)) {
+                if bw {
+                    ui.label(crate::i18n::tr("Color Mixer has no effect in black and white."));
+                }
+                ui.add_enabled_ui(!bw, |ui| super::mixer::show(app, ui, photo, m.id));
+            }
+        });
+    }
+    let open = group_header(app, ui, m, (POINT_COLOR_GROUP, "Point Color", "pointColor"), !m.point_colors.is_empty(), Some(false));
     if open {
         super::super::edit::mask_point_color(app, ui, m.id, &m.point_colors);
     } else if app.ui.tool == "maskPointColor" {
         // the eyedropper only lives while its block is shown
         app.ui.tool.clear();
     }
+    if group_header(app, ui, m, (GRADING_GROUP, "Color Grading", "grading"), !m.grading.is_default(), Some(false)) {
+        super::super::edit::mask_grading(app, ui, photo, m);
+    }
 }
 
 /// The mask's own point curves: the Tone Curve's editor, for the mask.
 fn curve_group(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: PhotoId, m: &Mask) {
     use super::super::edit::{CurveTarget, curve_editor};
-    if group_header(app, ui, m, (CURVE_GROUP, "Curve", "curve"), !m.curve.is_identity())
+    if group_header(app, ui, m, (CURVE_GROUP, "Curve", "curve"), !m.curve.is_identity(), Some(false))
         && let Some(d) = app.session.develop_of(photo)
     {
         curve_editor(app, ui, photo, &d, CurveTarget::Mask(m.id));
@@ -76,18 +91,33 @@ fn curve_group(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: PhotoId, m: &M
 }
 
 /// A group's header: it folds the group (kept in `mask_open_groups`) and has the mask's eye for its engine `section`
-/// (`mask.sectionEnabled`, one undo step; a section that is off keeps its values). A folded group that is `changed` says
-/// so. Returns whether the group is open.
-fn group_header(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &Mask, (id, title, section): (&str, &str, &str), changed: bool) -> bool {
+/// (`mask.sectionEnabled`, one undo step; a section that is off keeps its values). The mixer and grading eyes are reachable
+/// by Tab even with the pointer away. A folded group that is `changed` says so. Returns whether the group is open.
+fn group_header(
+    app: &mut LightcraftApp,
+    ui: &mut egui::Ui,
+    m: &Mask,
+    (id, title, section): (&str, &str, &str),
+    changed: bool,
+    always_show_eye: Option<bool>,
+) -> bool {
     let open = app.ui.mask_group_open(id);
-    let (head, toggled) = crate::widgets::section_header(ui, id, title, open, Some(m.section_enabled(section)), false);
+    let on = m.section_enabled(section);
+    let (head, toggled) = if always_show_eye == Some(true) {
+        crate::widgets::section_header_with_eye(ui, id, title, open, on)
+    } else {
+        let eye_label = (id == GRADING_GROUP).then(|| format!("{} ({})", crate::i18n::tr(title), crate::i18n::tr("Show / hide")));
+        crate::widgets::section_header_with_eye_label(ui, id, title, open, always_show_eye.map(|_| on), false, eye_label)
+    };
     if !open && changed {
         changed_mark(ui, head.rect, id);
     }
     // (a pass that only measures the panel sees the click too: it would toggle twice)
     if !measuring(ui) {
         if let Some(on) = toggled {
-            let _ = app.run("mask.sectionEnabled", json!({"id": m.id, "section": section, "enabled": on}));
+            if let Err(error) = app.run("mask.sectionEnabled", json!({"id": m.id, "section": section, "enabled": on})) {
+                app.toast_error(ui.ctx(), error);
+            }
         } else if head.clicked() {
             app.ui.toggle_mask_group(id);
         }

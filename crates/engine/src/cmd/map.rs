@@ -1,6 +1,6 @@
 //! Map module commands: tile sources and the tile cache, saved locations, location filtering, and
 //! GPS tagging (`photo.setGps`, `photo.removeGps`: what dropping photos on the Map view, moving a
-//! pin and Photo ▸ Remove GPS Coordinates run). The tile-source commands are ported from PR #797,
+//! pin and Photo ▸ Metadata ▸ Remove GPS Coordinates run). The tile-source commands are ported from PR #797,
 //! the geotag commands from PR #810 (Jason Baldwin).
 
 use lightcraft_catalog::Op;
@@ -718,9 +718,9 @@ pub fn specs() -> Vec<CommandSpec> {
             ..cmd!(
                 "photo.removeGps",
                 "Remove GPS Coordinates",
-                ["Photo"],
+                ["Photo", "Metadata"],
                 None,
-                "{ids?: [PhotoId]} → {changed, cleared} — clears the GPS position of the photos (default: the selection), one undo step \"Remove GPS Coordinates\"; Photo → Remove GPS Coordinates and a map pin's right-click menu. Unknown ids are refused. Positions LightCraft set or cleared are removed from the photos' XMP sidecars too",
+                "{ids?: [PhotoId]} → {changed, cleared} — clears the GPS position of the photos (default: the selection), one undo step \"Remove GPS Coordinates\"; Photo → Metadata → Remove GPS Coordinates and a map pin's right-click menu. Unknown ids are refused. Positions LightCraft set or cleared are removed from the photos' XMP sidecars too",
                 has_selection,
                 remove_gps
             )
