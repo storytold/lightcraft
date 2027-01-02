@@ -6,6 +6,7 @@ use super::tone::FitContext;
 use super::{CameraLook, CameraTone, CameraTransform, HsvTable, Mat3, RawImage, Rgb32f, ToneMap, luminance_2020};
 
 /// The look fitted to the file's camera JPEG, and whether that JPEG is black and white ([`monochrome`]).
+/// Standard photos with a black-and-white JPEG skip colour fitting. Infrared photos still try their own fit first.
 /// `embedded`: the file's embedded lens correction, whose vignetting the render applies ([`look_proxies`]).
 pub(super) fn fit_preview(
     raw: &RawImage,
@@ -45,7 +46,11 @@ pub(super) fn fit_preview_with(
     // Without a profile, a model with measured spectral matrices gives its partial look their colour (`fit_partial`).
     let measured = if profile.is_none() { measured_colour(raw, transform) } else { None };
     let context = FitContext::new(&sensor, &reference, &clipped, jpeg_space, dro, policy);
-    let fitted = if black_and_white { None } else { fit_look_with(&sensor, &reference, &clipped, colour.clone(), &context, measured) };
+    let fitted = if black_and_white && policy == FitPolicy::StandardPhoto {
+        None
+    } else {
+        fit_look_with(&sensor, &reference, &clipped, colour.clone(), &context, measured)
+    };
     let tone_only = |colour| {
         let unclipped = without_clipped(&sensor, &clipped);
         let bright = FitContext { grey: true, ..context };
@@ -102,10 +107,9 @@ pub(super) fn with_pooled_tone(look: CameraLook, profile_matrix: Option<Mat3>, p
     }
 }
 
-/// `fitted`, the photo's own look, or when no look fits it (a black-and-white JPEG has no colour; a dark one too few
-/// colour pairs; one that loses a colour is refused) its camera profile's `colour`: with the JPEG's tone curve when
-/// [`fit_tone_only`] finds one (`monochrome_look` does it without a profile), else the profile's pooled tone curve, else the
-/// default raw one. Dropping the profile there for the neutral fallback left a NIKON D780 frame 3.7 EV under, pushed back
+/// `fitted`, the photo's own look, or its camera profile's `colour` if the fit was skipped or could not find a look.
+/// The profile's colour takes the JPEG's tone curve when `tone_only` finds one, else the profile's pooled tone curve,
+/// else the default raw one. Dropping the profile there for the neutral fallback left a NIKON D780 frame 3.7 EV under, pushed back
 /// up, at 37% of its properly exposed twin's chroma (88-99% with the profile's colour). Without a profile, `fitted` may be
 /// a partial look in the measured colour.
 pub(super) fn with_profile_colour(

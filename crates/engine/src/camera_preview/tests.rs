@@ -4211,9 +4211,9 @@ fn monochrome_look_reads_the_files_black_and_white_jpeg() {
     assert!(monochrome_look(&raw, &tinted, &t, None, None).is_none(), "a tinted JPEG is not black and white");
 }
 
-/// Issue #4978: in bright midtones and highlights an 8-bit JPEG's ±1-code RGB or ±1-count YCbCr chroma rounding
-/// spans 0.003–0.015 in linear Rec.2020 (exceeding the old linear 0.002 threshold), yet stays within two display
-/// codes. Subtle warm/sepia toning and non-finite pixels are still rejected, while tiny negative ringing is safe.
+/// Issue #4978: in bright midtones and highlights, ±1-code RGB rounding or a one-count offset in one YCbCr chroma
+/// plane can exceed the old linear 0.002 threshold in Rec.2020 yet stay within two display codes. Warm/sepia toning,
+/// strong negative ringing and non-finite pixels count as colour. Tiny negative ringing still counts as grey.
 #[test]
 fn monochrome_accepts_eight_bit_jpeg_rounding_in_highlights() {
     let to_2020 = REC2020.from_xyz().mul(&SRGB.to_xyz());
@@ -4238,7 +4238,7 @@ fn monochrome_accepts_eight_bit_jpeg_rounding_in_highlights() {
 
     let ycbcr_one_count = build(|c| [c, c, c + 2]);
     assert!(ycbcr_one_count.data.iter().all(|p| p[0].max(p[1]).max(p[2]) - p[0].min(p[1]).min(p[2]) > 0.005));
-    assert!(monochrome(&ycbcr_one_count), "±1-count YCbCr chroma rounding in highlights counts as monochrome");
+    assert!(monochrome(&ycbcr_one_count), "a one-count offset in one YCbCr chroma plane in highlights counts as monochrome");
 
     let near_black = build(|c| [c % 8, c % 8, c % 8 + 2]);
     assert!(monochrome(&near_black), "the same rounding near black counts as monochrome");
@@ -4248,17 +4248,18 @@ fn monochrome_accepts_eight_bit_jpeg_rounding_in_highlights() {
 
     let mut ringed = one_code.clone();
     ringed.data.iter_mut().take(128).for_each(|p| *p = [-0.001, 0.0, 0.0]);
-    assert!(monochrome(&ringed), "small negative resampling ringing does not produce NaN");
+    assert!(monochrome(&ringed), "small negative resampling ringing counts as grey");
+    ringed.data.iter_mut().take(128).for_each(|p| *p = [-0.3, 0.0, 0.0]);
+    assert!(!monochrome(&ringed), "large negative resampling ringing counts as colour");
 
     let mut non_finite = one_code;
     non_finite.data.iter_mut().take(64).for_each(|p| *p = [f32::INFINITY, 0.5, 0.5]);
     assert!(!monochrome(&non_finite), "non-finite pixels are rejected");
 }
 
-/// Issue #4978: a Nikon Z 5 NEF (no bundled camera profile, no spectral table) shot with a monochrome JPEG carrying
-/// realistic 1-count YCbCr rounding across bright midtones (> 0.005 linear spread) must be recognised as monochrome,
-/// skip `fit_look_with` so `fit_partial`/`fit_chroma` cannot hijack it, and get the camera's tone curve with neutral
-/// chroma through `monochrome_look`.
+/// Issue #4978: a standard Nikon Z 5 NEF (no bundled camera profile or spectral table) with a monochrome JPEG and
+/// a one-count offset in one YCbCr chroma plane across bright midtones (> 0.005 linear spread) skips the colour fit
+/// and gets the camera's tone curve with neutral chroma through `monochrome_look`. Infrared photos still fit colour.
 #[test]
 fn nikon_z5_monochrome_nef_with_jpeg_rounding_gets_tone_curve_and_neutral_chroma() {
     use lightcraft_raw::{BlackLevel, ColorData, OpcodeLists, Orientation, RawData, Rect};
@@ -4312,7 +4313,17 @@ fn nikon_z5_monochrome_nef_with_jpeg_rounding_gets_tone_curve_and_neutral_chroma
     assert!(monochrome(&reference), "decoded monochrome JPEG with 1-count YCbCr rounding is recognised");
 
     let (fitted, black_and_white) = fit_preview_with(&raw, &bytes, &t, None, None, None, FitPolicy::StandardPhoto);
-    assert!(fitted.is_none() && black_and_white, "recognised monochrome JPEG skips colour/partial fitting");
+    assert!(fitted.is_none() && black_and_white, "a standard photo with a monochrome JPEG skips colour/partial fitting");
+
+    let (fitted, black_and_white) = fit_preview_with(&raw, &bytes, &t, None, None, None, FitPolicy::InfraredPhoto);
+    assert!(black_and_white, "the infrared policy still recognises the monochrome JPEG");
+    let infrared = fitted.expect("the infrared photo keeps its per-photo fit");
+    let profile_matrix = Mat3([[1.1, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.9]]).mul(&t.matrix);
+    let profile = crate::camera_profiles::CameraProfile::new("NIKON Z 5", 1, 256, profile_matrix, None);
+    let (fitted, _) = fit_preview_with(&raw, &bytes, &t, None, None, Some(&profile), FitPolicy::InfraredPhoto);
+    let profiled = fitted.expect("the infrared photo still gets a fit when a profile is available");
+    assert_eq!(profiled.matrix, infrared.matrix, "the infrared photo prefers its own colour over the profile");
+    assert_eq!(profiled.tone, infrared.tone, "the infrared photo retains its per-photo tone and chroma");
 
     let (_, t_out, look) = starting_colour_with(
         &mut raw,

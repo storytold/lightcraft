@@ -3,7 +3,7 @@ use lightcraft_pipeline::RenderRequest;
 use lightcraft_raster::resample;
 
 /// Bump when the pipeline's output changes, to invalidate cached thumbnails.
-/// 113: monochrome camera JPEGs are recognised by display-encoded channel spread and keep the camera's tone curve (#4978).
+/// 113: standard photos with monochrome JPEGs recognised by display-encoded spread keep the camera's tone curve (#4978).
 /// 112: a photo whose own camera look is refused takes its camera profile's colour, not a typical camera's (#7421).
 /// 111: a camera look that loses a colour the photo has next to nothing of, or turns it into another, is refused (#7421).
 /// 110: processes 18 and 19 render as in 0.23.0 again (#7576).

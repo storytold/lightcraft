@@ -121,7 +121,7 @@ use tone::{FitContext, ToneFit, fit_tone, fit_tone_conditional, highlights};
 /// 43: a nearly uniform scene (plain sky) with no other look gets one with an extended tone curve (#7557).
 /// 44: a fit that loses a colour the photo has next to nothing of, or turns it into another, is refused (#7421).
 /// 45: a photo whose own fit is refused takes its camera profile's colour, not a typical camera's (#7421).
-/// 46: monochrome camera JPEGs are recognised by display-encoded channel spread and skip colour/partial fitting (#4978).
+/// 46: monochrome camera JPEGs are recognised by display-encoded channel spread. Standard photos then skip colour and partial fitting (#4978).
 pub const LOOK_VERSION: u32 = 46;
 
 #[derive(Clone, Debug)]

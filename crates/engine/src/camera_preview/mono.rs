@@ -10,17 +10,19 @@ use super::{CameraLook, CameraTransform, HsvTable, Mat3, RawImage, Rgb32f, ToneM
 use lightcraft_pipeline::hue_sat::HueSat;
 
 /// A camera JPEG pixel's gamma-2.2 display-encoded channels may differ by this much (two 8-bit codes) and still
-/// count as grey. An 8-bit JPEG's ±1-code RGB or ±1-count YCbCr chroma rounding spans up to ~0.015 in linear
-/// highlights while staying within two display codes there; sepia and tinted monochromes exceed it.
+/// count as grey. In highlights, ±1-code RGB rounding or a one-count offset in one YCbCr chroma plane can
+/// exceed the linear limit while staying within two display codes. Offsets in both chroma planes can exceed it,
+/// as can sepia and other tinted monochromes.
 const GREY_SPREAD_ENCODED: f32 = 2.0 / 255.0;
 /// The same for shadows, in linear values: near black one 8-bit code of sRGB is several gamma-2.2 ones.
 const GREY_SPREAD_LINEAR: f32 = 0.002;
 
 /// Whether the camera JPEG is black and white: a monochrome picture style (Canon Monochrome, Sony B/W, Nikon
 /// Monochrome), shot from a full-colour raw. All but one proxy pixel in a thousand are grey within
-/// [`GREY_SPREAD_ENCODED`] in gamma-2.2 display values or [`GREY_SPREAD_LINEAR`] in linear ones. A toned monochrome (sepia) has colour, so it isn't one.
+/// [`GREY_SPREAD_ENCODED`] in sign-preserving gamma-2.2 display values or [`GREY_SPREAD_LINEAR`] in linear ones.
+/// A toned monochrome (sepia) has colour, so it isn't one.
 pub(super) fn monochrome(reference: &Rgb32f) -> bool {
-    let encoded = |v: f32| v.max(0.0).powf(1.0 / 2.2);
+    let encoded = |v: f32| v.abs().powf(1.0 / 2.2).copysign(v);
     let coloured = reference
         .data
         .iter()
@@ -36,13 +38,11 @@ pub(super) fn monochrome(reference: &Rgb32f) -> bool {
     reference.data.len() >= 256 && coloured.saturating_mul(1000) <= reference.data.len()
 }
 
-/// The look of a raw whose camera JPEG is black and white ([`monochrome`]; issue #577) and gave no look with a camera
-/// profile's colour in [`fit_preview`] (or whose model has no profile). Such a JPEG has no colour to fit, so the photo
-/// would start from the spectral matrices or the neutral fallback with the default tone curve, about 1.3 EV darker
-/// and flatter than the same body's photos shot in colour. But the JPEG still shows the camera's tone curve.
-/// `transform` is the colour the photo gets otherwise (the spectral matrices or the fallback's); the look keeps it and
-/// adds the tone curve alone ([`fit_tone_only_with`]), as [`fit_look_with`] tries the photo's own colour after a profile's. The
-/// chroma curve stays neutral: the JPEG has no colourfulness to learn. `embedded` as for [`fit_preview`].
+/// The tone-only fallback for a raw whose camera JPEG is black and white ([`monochrome`]; issue #577) and gave no look
+/// in [`fit_preview`](super::look_fit::fit_preview). Without this fit the photo starts from the spectral matrices or the
+/// neutral fallback with the default tone curve, about 1.3 EV darker and flatter in issue #577.
+/// The look keeps the colour from `transform` (the spectral matrices or the fallback) and adds the tone curve
+/// alone ([`fit_tone_only_with`]). The chroma curve stays neutral. `embedded` is passed through to [`look_proxies`].
 pub(super) fn monochrome_look(
     raw: &RawImage,
     bytes: &[u8],

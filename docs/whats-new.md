@@ -62,9 +62,9 @@
 
 ### Monochrome raw photos keep the camera's contrast
 - A raw shot in a camera's black-and-white mode (for example a Nikon Z 5 NEF) could still open flat and hazy when
-  normal 8-bit JPEG rounding in bright tones pushed its embedded preview past the grey check, leaving it with the
-  default curve instead of the camera's tone curve. LightCraft now checks channel spread in display values so those
-  previews are recognised as black and white and keep the camera's tone curve without desaturating the colour (#4978).
+  small 8-bit JPEG rounding errors in bright tones pushed its embedded preview past the grey check. LightCraft now
+  checks channel spread in display values, so standard photos with those previews can keep the camera's tone curve
+  and retain their colour (#4978).
 
 ### Your own fonts in the browser version
 - A site that hosts LightCraft can add fonts for album names, keywords and other interface text, for example Vazirmatn
