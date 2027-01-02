@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! lightcraft-cli run [--demo | --library DIR | --connect [ADDR]] [--import PATH]… CMD [key=value…]…
-//! lightcraft-cli mcp [--headless] [--when-closed launch|headless|error] [--connect [ADDR]] [--demo] [--library DIR] [--command-tools] [FILES/FOLDERS…]
+//! lightcraft-cli mcp [--headless] [--when-closed launch|headless|error] [--connect [ADDR]] [--demo] [--library DIR] [--command-tools] [--allow-trash-files] [FILES/FOLDERS…]
 //! lightcraft-cli render <in> -o <out> [--set control=value]… [--settings FILE.json|FILE.lcpreset] [--preset ID] [--size N] [--quality Q]
 //! lightcraft-cli snapshot [--library DIR | --demo] [--script FILE.jsonl] [-o OUT.png] [--size WxH] [--scale S] [FILES…]
 //! lightcraft-cli merge hdr|panorama|hdr-panorama|hdr-batch [OPTIONS] FILES…
@@ -26,7 +26,7 @@ mod cli_tests;
 mod error;
 
 use std::ffi::OsString;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use clap::{CommandFactory, Parser, ValueEnum};
@@ -38,7 +38,7 @@ use args::{
 use error::CliError;
 use io::Io;
 use lightcraft_engine::Session;
-use lightcraft_mcp::{Backend, Headless, Remote, Server, expand_paths};
+use lightcraft_mcp::{Backend, Headless, Remote, Server, expand_paths, expand_startup_paths};
 use serde_json::{Value, json};
 
 /// Print the open library's warnings (an unlockable library, damaged settings files) on stderr:
@@ -195,7 +195,19 @@ fn texts(paths: &[PathBuf]) -> Result<Vec<String>, CliError> {
     paths.iter().map(|p| text(p)).collect()
 }
 
-/// Raw files below `path` (or `path` itself), skipping hidden and NAS metadata folders. Returns
+/// Whether `calibrate` can learn from the file by its name: a raw whose colour is fitted to its own camera JPEG
+/// ([`lightcraft_catalog::relative_wb_format`]). Other makers use `.raw` too, so such a file has to start as Panasonic's do.
+fn calibrates(path: &Path) -> bool {
+    let starts_as_rw2 = || {
+        let mut head = [0; 4];
+        path.is_file() && std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut head)).is_ok() && head == *b"IIU\0"
+    };
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| lightcraft_catalog::relative_wb_format(e) && (!e.eq_ignore_ascii_case("raw") || starts_as_rw2()))
+}
+
+/// Raw files below `path` (or `path` itself) that `calibrate` can learn from, skipping hidden and NAS metadata folders. Returns
 /// whether the walk stopped early, so the caller can say so on its own stream.
 ///
 /// Folders go through the engine's bounded walk ([`lightcraft_engine::walk::files_in`]): it enters
@@ -203,11 +215,8 @@ fn texts(paths: &[PathBuf]) -> Result<Vec<String>, CliError> {
 /// folder of links pointing back at their parents made the old recursive walk re-read the same
 /// folders exponentially often before its depth limit cut it off (CWE-400).
 fn raw_files(path: &Path, out: &mut Vec<std::path::PathBuf>) -> bool {
-    let is_raw = |p: &Path| {
-        p.extension().and_then(|e| e.to_str()).is_some_and(|e| ["arw", "nef", "nrw", "raf", "crw"].iter().any(|x| e.eq_ignore_ascii_case(x)))
-    };
     if path.is_file() {
-        if is_raw(path) {
+        if calibrates(path) {
             out.push(path.to_path_buf());
         }
         return false;
@@ -219,7 +228,7 @@ fn raw_files(path: &Path, out: &mut Vec<std::path::PathBuf>) -> bool {
         path,
         None,
         lightcraft_engine::walk::Limits::default(),
-        |p| is_raw(p) && !nas_metadata(p) && p.is_file(),
+        |p| calibrates(p) && !nas_metadata(p) && p.is_file(),
         |p| !nas_metadata(p),
     );
     out.extend(walked.files);
@@ -306,7 +315,7 @@ fn calibrate(io: &mut Io, args: CalibrateArgs) -> Result<(), CliError> {
 
 fn mcp(io: &mut Io, args: McpArgs) -> Result<(), CliError> {
     use lightcraft_mcp::live::{self, WhenAppClosed};
-    let McpArgs { connect, headless, demo, library, when_closed, command_tools, compact: _, files } = args;
+    let McpArgs { connect, headless, demo, library, when_closed, command_tools, allow_trash_files, compact: _, files } = args;
     let files = texts(&files)?;
     let library = library.as_deref().map(text).transpose()?;
     // A session with files or a library of its own works without a window, as --headless does.
@@ -328,6 +337,8 @@ fn mcp(io: &mut Io, args: McpArgs) -> Result<(), CliError> {
                 .into(),
         ));
     }
+    // what went wrong reading the startup folders, for the client as well as stderr
+    let mut startup_warnings = Vec::new();
     let backend: Box<dyn Backend> = match (connect, live_dir) {
         (Some(addr), _) => match Remote::connect(&addr) {
             Ok(r) => {
@@ -346,6 +357,7 @@ fn mcp(io: &mut Io, args: McpArgs) -> Result<(), CliError> {
             Box::new(live::Live::new(config))
         }
         (None, None) => {
+            let (paths, warnings) = expand_startup_paths(&files).inspect_err(|message| Server::reject_stdio(message))?;
             let mut h = match &library {
                 Some(dir) => {
                     let mut h = Headless::default();
@@ -362,16 +374,26 @@ fn mcp(io: &mut Io, args: McpArgs) -> Result<(), CliError> {
                 None if demo => Headless::demo(),
                 None => Headless::default(),
             };
+            for warning in &warnings {
+                errln!(io, "lightcraft-cli mcp: warning: {warning}");
+            }
+            startup_warnings = warnings;
             if !files.is_empty() {
-                let paths = expand_paths(&files);
-                let r = h.session.execute("library.import", &json!({"paths": paths})).map_err(|e| e.to_string())?;
-                errln!(io, "lightcraft-cli mcp: imported {} photo(s)", r["imported"].as_array().map_or(0, Vec::len));
+                // A folder with no photos yet still serves (photos come later through `import`);
+                // `library.import` refuses an empty list, which would end the server before it starts.
+                if paths.is_empty() {
+                    errln!(io, "lightcraft-cli mcp: no photos found in {}; nothing imported", files.join(", "));
+                } else {
+                    let r = h.session.execute("library.import", &json!({"paths": paths})).map_err(|e| e.to_string())?;
+                    errln!(io, "lightcraft-cli mcp: imported {} photo(s)", r["imported"].as_array().map_or(0, Vec::len));
+                }
             }
             Box::new(h)
         }
     };
     errln!(io, "lightcraft-cli mcp: serving MCP on stdio ({})", backend.describe());
-    let mut server = Server::new(backend).with_command_tools(command_tools);
+    let mut server =
+        Server::new(backend).with_command_tools(command_tools).with_trash_files(allow_trash_files).with_startup_warnings(startup_warnings);
     server.serve_stdio(std::io::stdout()).map_err(|e| CliError::Failed(e.to_string()))
 }
 
@@ -414,6 +436,13 @@ fn merge(io: &mut Io, args: MergeArgs) -> Result<(), CliError> {
     let mut s = file_session();
     let paths = expand_paths(&files);
     let r = s.execute("library.import", &json!({"paths": paths})).map_err(|e| e.to_string())?;
+    // A merge of the frames that did import would be a different picture. A batch is left to go
+    // on with the files it could read.
+    if cmd != "merge.hdrBatch"
+        && let Some(failed) = r["failed"].as_array().filter(|failed| !failed.is_empty())
+    {
+        return Err(format!("merge: could not read {} file(s): {}; nothing was merged", failed.len(), json!(failed)).into());
+    }
     let mut ids: Vec<u64> = r["imported"].as_array().map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
     // keep the command line's order
     ids.sort_by_key(|id| {
@@ -584,7 +613,13 @@ fn run_commands(io: &mut Io, args: RunArgs) -> Result<(), CliError> {
     for s in &steps {
         let t = std::time::Instant::now();
         let line = match run_step(backend.as_mut(), s) {
-            Ok(r) => json!({"command": s.id, "ok": true, "result": r, "ms": (t.elapsed().as_secs_f64() * 1e4).round() / 10.0}),
+            Ok(r) => {
+                // the result is told, and the run still fails: see `result_failed` for what counts
+                if lightcraft_mcp::result_failed(&r) {
+                    failed += 1;
+                }
+                json!({"command": s.id, "ok": true, "result": r, "ms": (t.elapsed().as_secs_f64() * 1e4).round() / 10.0})
+            }
             Err(e) => {
                 failed += 1;
                 json!({"command": s.id, "ok": false, "error": e})
@@ -667,8 +702,13 @@ fn read_settings(p: &str) -> Result<SettingsFile, String> {
 /// The session `render` and `merge` develop files in: with the lens database the desktop app downloaded, when it is
 /// there (never fetched from here: scripts and tests stay offline).
 fn file_session() -> Session {
-    Session::new().with_fs().with_default_denoise_models().with_system_clock().with_default_lens_database()
+    let mut s = Session::new().with_fs().with_default_denoise_models().with_system_clock().with_default_lens_database();
+    s.load_immich();
+    s
 }
+
+/// The export options that say where files go and what they are called: `render` has its `-o` for that.
+const NAMING_PARAMS: &[&str] = &["naming", "startNumber", "destinationMode", "subfolder", "conflict"];
 
 fn render(io: &mut Io, args: RenderArgs) -> Result<(), CliError> {
     let started = std::time::Instant::now();
@@ -684,6 +724,12 @@ fn render(io: &mut Io, args: RenderArgs) -> Result<(), CliError> {
     }
     let mut opts = serde_json::Map::new();
     for ExportOption { key, value } in export_opts {
+        if lightcraft_engine::export::TARGET_PARAMS.contains(&key.as_str()) || NAMING_PARAMS.contains(&key.as_str()) {
+            let command = if key == "background" { "run --connect" } else { "run" };
+            return Err(
+                format!("--opt {key}: render writes one file, the one -o names, and can't use `{key}` (use `{command}` with app.export)").into()
+            );
+        }
         opts.insert(key, value);
     }
     let settings = settings.map(|p| read_settings(&text(&p)?).map_err(CliError::from)).transpose()?;
@@ -738,7 +784,9 @@ fn render(io: &mut Io, args: RenderArgs) -> Result<(), CliError> {
         lightcraft_engine::export::write_file(sc, bytes)?;
         errln!(io, "lightcraft-cli: wrote {sc}");
     }
-    errln!(io, "lightcraft-cli: wrote {output} ({}×{})", e.width, e.height);
+    let limit =
+        e.limit_quality.filter(|q| *q < o.quality).zip(o.limit_kb).map(|(q, kb)| format!(", JPEG quality {q} to fit {kb} KB")).unwrap_or_default();
+    errln!(io, "lightcraft-cli: wrote {output} ({}×{}{limit})", e.width, e.height);
     if let Some(photos) = after.run(&[json!({"path": output})], false) {
         if let Some(err) = photos.get("error").and_then(Value::as_str) {
             return Err(format!("render: {output} was written, but {err}").into());
@@ -776,6 +824,7 @@ fn snapshot(io: &mut Io, args: SnapshotArgs) -> Result<(), CliError> {
     if let Some(dir) = &library {
         session.open_library(dir, false).map_err(|e| library_error(dir, e))?;
     }
+    session.load_immich();
     // Apply compute policy before imports or the first scripted query can discover an adapter.
     session.execute("app.gpu", &json!({"enabled": false})).map_err(|e| e.to_string())?;
     if !files.is_empty() {
@@ -785,6 +834,7 @@ fn snapshot(io: &mut Io, args: SnapshotArgs) -> Result<(), CliError> {
         errln!(io, "lightcraft-cli snapshot: imported {n} files in {:.0} ms", ti.elapsed().as_secs_f64() * 1e3);
     }
     let services = lightcraft_ui_egui::Services {
+        publish_new: lightcraft_engine::export::Disk::native().publish_new,
         write_shared: Some(std::sync::Arc::new(lightcraft_engine::export::write_file)),
         write: Some(Box::new(lightcraft_engine::export::write_file)),
         write_new: Some(Box::new(lightcraft_engine::export::write_file_new)),
@@ -832,7 +882,7 @@ fn snapshot(io: &mut Io, args: SnapshotArgs) -> Result<(), CliError> {
                 }
                 Some("ui.settle") => {
                     let ms = params.get("timeoutMs").and_then(Value::as_u64).unwrap_or(20_000);
-                    json!({"ok": true, "result": {"settled": h.settle(Duration::from_millis(ms))}})
+                    json!({"ok": true, "result": {"settled": h.settle_with_file_checks(Duration::from_millis(ms))}})
                 }
                 Some(method @ "ui.screenshot") => {
                     if params.get("path").and_then(Value::as_str).is_none() {
@@ -857,7 +907,7 @@ fn snapshot(io: &mut Io, args: SnapshotArgs) -> Result<(), CliError> {
                 }
                 Some(method) => h.request(method, params, timeout),
             };
-            if reply["ok"] != true {
+            if reply["ok"] != true || lightcraft_mcp::result_failed(&reply["result"]) {
                 failed += 1;
             }
             if method == Some("ui.screenshot") {
@@ -895,15 +945,18 @@ fn snapshot(io: &mut Io, args: SnapshotArgs) -> Result<(), CliError> {
         }
         errln!(io, "lightcraft-cli snapshot: wrote {path} ({}×{})", r["result"]["width"], r["result"]["height"]);
     }
-    // a background export started by the script finishes before we exit (its files would be cut off)
-    if h.app.export.is_some() {
+    // a background export started by the script finishes before we exit (its files would be cut off), and so do
+    // the ones waiting their turn behind it
+    if h.exporting() {
         errln!(io, "lightcraft-cli snapshot: waiting for the background export");
         let te = std::time::Instant::now();
-        while h.app.export.is_some() && te.elapsed() < std::time::Duration::from_secs(3600) {
+        while h.exporting() && te.elapsed() < std::time::Duration::from_secs(3600) {
             h.step();
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
+    // A Smart Preview worker can finish after the last scripted command or frame.
+    h.app.session.finish_headless_previews().map_err(|e| e.to_string())?;
     errln!(io, "lightcraft-cli snapshot: done in {:.2} s ({} frames)", t0.elapsed().as_secs_f64(), h.frames());
     if failed > 0 { Err(format!("{failed} scripted request(s) failed").into()) } else { Ok(()) }
 }

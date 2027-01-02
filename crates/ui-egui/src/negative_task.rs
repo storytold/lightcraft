@@ -18,8 +18,9 @@ pub const ROLL_LABEL: &str = "Measuring the roll";
 const ROLL_KIND: &str = "measureRoll";
 
 /// `develop.negative` of several photos and `develop.negativeRoll` from the app: the frames are read in the
-/// background → `{pending: true, photos, frames}`. `None` hands the command to the engine: with `wait: true`, or when it
-/// is not a conversion of several photos.
+/// background → `{pending: true, photos, frames}` for a conversion, `{pending: true, frames}` for a roll. `None` hands
+/// the command to the engine, which answers it in place: with `wait: true`, when the call is not a conversion of
+/// several photos, or when its list names one photo more than once (a single photo).
 pub(crate) fn command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     let roll = id == "develop.negativeRoll";
     if !(roll || id == "develop.negative") || p.get("wait").and_then(Value::as_bool) == Some(true) {
@@ -27,9 +28,6 @@ pub(crate) fn command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
     }
     // (a single photo, with or without a list, answers at once with its own result)
     if !roll && p.get("photos").and_then(Value::as_array).is_none_or(|photos| photos.len() < 2) {
-        return None;
-    }
-    if app.session.active().is_none() && !roll {
         return None;
     }
     start(app, if roll { "develop.negativeRoll" } else { "develop.negative" }, p, roll)
@@ -66,7 +64,7 @@ fn start(app: &mut LightcraftApp, id: &'static str, p: &Value, roll: bool) -> Op
         // (a list that names one photo twice: the engine answers it at once)
         return None;
     }
-    let (photos, frames) = (plan.photos(), plan.frames());
+    let (photos, frames) = (plan.photos(), plan.reads());
     let work = move |task: lightcraft_engine::activity::TaskHandle| plan.run(&flag, &|done, total| task.progress(done, total));
     let done = move |app: &mut LightcraftApp, ctx: &egui::Context, run: Option<lightcraft_engine::cmd::negative::ConvertRun>| match run {
         Some(run) if !is_set(&stopped) => finish(app, ctx, id, &params, |s| run.apply(s)),
@@ -92,7 +90,12 @@ fn finish(
     params: &Value,
     apply: impl FnOnce(&mut lightcraft_engine::Session) -> lightcraft_engine::Result<Value>,
 ) {
-    let r = app.session.execute_fn(id, apply).map_err(CommandError::from);
+    let r = app.session.execute_fn(id, |s| {
+        // the interaction the call named may have ended while the frames were read (issue #7246)
+        s.check_interaction_param(id, params)?;
+        apply(s)
+    });
+    let r = r.map_err(CommandError::from);
     app.after_command(id, params, &r);
     if let Err(e) = r {
         app.toast_error(ctx, e.message);

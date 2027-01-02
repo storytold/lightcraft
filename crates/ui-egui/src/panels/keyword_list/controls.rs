@@ -125,7 +125,7 @@ impl Component for KeywordControl {
                         shapes.push(Shape::rect_filled(boxr, 2.0, ink(t.accent)));
                         shapes.push(Shape::line(
                             vec![boxr.left_center() + vec2(2.5, 0.0), boxr.center_bottom() + vec2(-1.0, -3.0), boxr.right_top() + vec2(-2.5, 3.0)],
-                            Stroke::new(1.6, ink(Color32::WHITE)),
+                            Stroke::new(1.6, ink(t.on_accent)),
                         ));
                     }
                     Tick::Some => {

@@ -18,6 +18,9 @@ const MAX_TENSORS: usize = 20_000;
 const MAX_ELEMENTS: usize = 64 * 1024 * 1024;
 const MAX_NAME: usize = 4096;
 const MAX_LIST: usize = 1_000_000;
+/// Most list elements that all the attributes of a graph may hold together (a list is capped by `MAX_LIST`, a node by 64
+/// attributes and a graph by its node count, so the caps alone allow far more than any real model needs) (#5995).
+const MAX_ATTR_ELEMENTS: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Attr {
@@ -166,7 +169,7 @@ fn attribute(w: &mut Walker<Cursor<&[u8]>>, end: u64) -> Result<(String, Attr)> 
     Ok((name, value))
 }
 
-fn node(w: &mut Walker<Cursor<&[u8]>>, end: u64) -> Result<Node> {
+fn node(w: &mut Walker<Cursor<&[u8]>>, end: u64, attr_budget: &mut usize) -> Result<Node> {
     let mut n = Node { op: String::new(), inputs: Vec::new(), outputs: Vec::new(), attrs: HashMap::new() };
     while let Some((num, f)) = w.next(end)? {
         match (num, f) {
@@ -184,6 +187,12 @@ fn node(w: &mut Walker<Cursor<&[u8]>>, end: u64) -> Result<Node> {
             }
             (5, Wire::Len { end: e, .. }) => {
                 let (k, v) = attribute(w, e)?;
+                let held = match &v {
+                    Attr::Ints(l) => l.len(),
+                    Attr::Floats(l) => l.len(),
+                    _ => 0,
+                };
+                *attr_budget = attr_budget.checked_sub(held).ok_or(ProbeError::Malformed("the attributes hold too many numbers"))?;
                 if k.is_empty() || n.attrs.insert(k, v).is_some() {
                     return malformed("an attribute name is empty or repeated");
                 }
@@ -374,6 +383,7 @@ pub fn load(bytes: &[u8]) -> Result<Graph> {
     let mut w = Walker { r: &mut cursor, total, fields: 0 };
     let (mut nodes, mut weights, mut inputs, mut outputs) = (Vec::new(), HashMap::new(), Vec::new(), Vec::new());
     let mut budget = MAX_ELEMENTS;
+    let mut attr_budget = MAX_ATTR_ELEMENTS;
     let mut saw_graph = false;
     while let Some((n, f)) = w.next(total)? {
         match (n, f) {
@@ -388,7 +398,7 @@ pub fn load(bytes: &[u8]) -> Result<Graph> {
                             if nodes.len() >= MAX_NODES {
                                 return malformed("too many nodes");
                             }
-                            nodes.push(node(&mut w, e)?);
+                            nodes.push(node(&mut w, e, &mut attr_budget)?);
                             w.seek_to(e)?;
                         }
                         (5, Wire::Len { end: e, .. }) => {

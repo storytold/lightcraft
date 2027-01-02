@@ -1,5 +1,6 @@
-//! The bottom bar: view modes, sort, rating/flags pill, copy/paste settings, zoom and view toggles.
+//! The bottom bar: second window, view modes, sort, rating/flags pill, copy/paste settings, zoom and view toggles.
 
+use craft::theme::TypeRole;
 use craft::ui::buttons::Button;
 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _, Trigger};
 use craft::ui::controls::disclosure::DisclosureGlyph;
@@ -8,11 +9,11 @@ use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::value_drag::Slider;
 use egui::{Rect, pos2, vec2};
 use lightcraft_catalog::Flag;
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::LightcraftApp;
 use crate::icons::{Icon, paint};
-use crate::state::{ViewMode, Zoom};
+use crate::state::{ClickZoom, ViewMode, Zoom};
 use crate::theme::Tokens;
 use crate::widgets::icon_button;
 
@@ -22,7 +23,7 @@ const VIEW_MODES: &[(&str, Icon, ViewMode, &str)] = &[
     ("detail", Icon::Single, ViewMode::Detail, "Detail (D)"),
     ("compare", Icon::Compare, ViewMode::Compare, "Compare (Shift+C)"),
     ("survey", Icon::Survey, ViewMode::Survey, "Survey (N)"),
-    ("people", Icon::Subject, ViewMode::People, "People"),
+    ("people", Icon::People, ViewMode::People, "People"),
     ("map", Icon::MapPin, ViewMode::Map, "Map (Ctrl+Alt+3)"),
 ];
 
@@ -40,9 +41,10 @@ const ZOOM_MENU: &[(&str, Zoom)] = &[
 
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     egui::Panel::bottom("bottom_bar")
         .exact_size(t.bottom_bar_h)
-        .frame(egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin { left: 12, right: 12, top: 0, bottom: 0 }))
+        .frame(egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::symmetric(craft::theme::Space::S12.px() as i8, 0)))
         .show(ui, |ui| {
             crate::widgets::announce_region(ui, egui::accesskit::Role::Toolbar, crate::i18n::tr("Bottom bar"));
             let full = ui.max_rect();
@@ -52,18 +54,21 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             let mut left_ui = ui.new_child(egui::UiBuilder::new().max_rect(left_rect));
             let left_end = left_ui
                 .horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    if left_rect.width() >= 270.0 {
+                    ui.spacing_mut().item_spacing.x = gap.tight;
+                    second_window_button(app, ui);
+                    // Keep the rating/flag pill and its gap beside the full view/sort row;
+                    // otherwise the compact View menu preserves those culling controls.
+                    if ui.available_width() >= 291.0 + 12.0 + PILL_W {
                         for &(id, icon, mode, tip) in VIEW_MODES {
                             if icon_button(ui, id, icon, vec2(32.0, 32.0), app.ui.view == mode, true, tip).clicked() {
                                 let _ = app.run(&format!("view.{id}"), json!({}));
                             }
                         }
-                        ui.add_space(10.0);
+                        ui.add_space(gap.item);
                         // a rule of its own size: one that fills its row would take part in sizing the row
                         let (rule, _) = ui.allocate_exact_size(vec2(1.0, 22.0), egui::Sense::hover());
                         Divider::vertical().id_salt("view-sort-rule").show_at(ui, rule);
-                        ui.add_space(10.0);
+                        ui.add_space(gap.item);
                         let sort = icon_button(ui, "sort", Icon::Sort, vec2(30.0, 30.0), false, true, "Sort");
                         let sort_enabled = ui.is_enabled();
                         sort_menu(app, ui, &sort.response, sort_enabled);
@@ -83,8 +88,21 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 .response
                 .rect
                 .right();
-            centre(app, ui, full, left_end + 12.0, right_start - 12.0);
+            let from = left_end + 12.0;
+            let pill = centre(app, ui, full, from, right_start - 12.0);
+            active_position(app, ui, full, from, pill.map_or(right_start, |pill| pill.left()) - 12.0);
         });
+}
+
+fn second_window_button(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    let label = crate::i18n::tr("Second Window");
+    let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
+    let tooltip = crate::shortcuts::shortcut_of(&app.ui.settings.keymap, "view.secondWindow")
+        .map(|sc| format!("{label} ({})", crate::menubar::shortcut_text(sc, mac)))
+        .unwrap_or_else(|| label.to_string());
+    if icon_button(ui, "secondWindow", Icon::SecondWindow, vec2(32.0, 32.0), app.ui.second_window, true, &tooltip).clicked() {
+        let _ = app.run("view.secondWindow", json!({}));
+    }
 }
 
 /// Five 19-point stars, three 22-point flags, seven 3-point gaps, a 6-point group gap
@@ -93,25 +111,32 @@ const PILL_W: f32 = 208.0;
 
 /// The rating/flag pill and copy/paste settings, between `from` and `to` (the side groups): the
 /// copy buttons go first when there is no room (they are in the Edit menu too), then the pill.
-fn centre(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, from: f32, to: f32) {
+/// Returns where the pill is.
+fn centre(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, from: f32, to: f32) -> Option<Rect> {
     let t = Tokens::get(ui.ctx());
     let has_clip = app.session.clipboard.is_some();
     let label = crate::i18n::tr(if has_clip { "Paste Edit Settings" } else { "Copy Edit Settings" });
-    let copy_width = (ui.painter().layout_no_wrap(label.to_string(), t.font(13.0), t.text_label).size().x + 24.0).max(136.0);
+    let copy_width = (ui.painter().layout_no_wrap(label.to_string(), Tokens::role(ui, TypeRole::Body), t.text_label).size().x + 24.0).max(136.0);
     let centre_width = PILL_W + 10.0 + copy_width + 4.0 + 30.0;
     let room = to - from;
     if room < PILL_W {
-        return;
+        return None;
     }
     let with_copy = room >= centre_width;
     let w = if with_copy { centre_width } else { PILL_W };
+    // Room the controls don't need goes to the photo count before them ([`active_position`]). It is sized for the whole
+    // library: rating and flagging can change the view's total, and must not move the buttons under the pointer.
+    let count = count_size(ui, app.session.catalog.len()).x + 12.0;
+    let from = if room - w >= count { from + count } else { from };
     // where it sits with room to spare (slightly left of centre), kept between the side groups
-    let left = (full.center().x - 60.0 - PILL_W / 2.0).clamp(from, to - w);
+    // (not `clamp`, which panics should rounding put `from` past `to - w`)
+    let left = (full.center().x - 60.0 - PILL_W / 2.0).max(from).min(to - w);
     let active = app.session.active().and_then(|id| app.session.catalog.photo(id).cloned());
     let pill = Rect::from_min_size(pos2(left, full.center().y - 15.0), vec2(PILL_W, 30.0));
     ui.painter().rect_filled(pill, 15.0, t.canvas);
     let mut pill_ui =
         ui.new_child(egui::UiBuilder::new().max_rect(pill.shrink2(vec2(10.0, 4.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    // Pill geometry: the 3 and 6 point gaps are counted into PILL_W.
     pill_ui.spacing_mut().item_spacing.x = 3.0;
     let rating = active.as_ref().map(|p| p.rating).unwrap_or(0);
     if let Some(r) = crate::rating::Rating::new("bottom", rating).show(&mut pill_ui) {
@@ -178,11 +203,50 @@ fn centre(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, from: f32, to:
     }
     // copy / paste settings
     if !with_copy {
-        return;
+        return Some(pill);
     }
     let copy_r = Rect::from_min_size(pos2(pill.right() + 10.0, pill.top()), vec2(copy_width, 30.0));
     let gear_r = Rect::from_min_size(pos2(copy_r.right() + 4.0, pill.top()), vec2(30.0, 30.0));
     settings_transfer_sdk(app, ui, &t, copy_r, gear_r, label, active.is_some());
+    Some(pill)
+}
+
+/// The room [`active_position`] takes for up to `total` photos: enough for any digits (one can be wider than another),
+/// so stepping through the photos moves nothing.
+fn count_size(ui: &egui::Ui, total: usize) -> egui::Vec2 {
+    let digits = total.to_string().len();
+    let font = Tokens::role(ui, TypeRole::Label);
+    let size = |digit: u8| {
+        let widest = char::from(digit).to_string().repeat(digits);
+        ui.painter().layout_no_wrap(format!("{widest} / {widest}"), font.clone(), egui::Color32::WHITE).size()
+    };
+    (b'0'..=b'9').map(size).fold(egui::Vec2::ZERO, egui::Vec2::max)
+}
+
+/// "612 / 1807": which photo of the grid and filmstrip the active one is, in the order the Sort button beside it sets.
+/// Shown only where there is room between `from` and `to`.
+fn active_position(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, from: f32, to: f32) {
+    let (generation, ids) = app.session.visible_shared();
+    let Some(at) = app.session.active().and_then(|id| app.session.visible_position(generation, &ids, id)) else { return };
+    let (font, ink) = (Tokens::role(ui, TypeRole::Label), Tokens::get(ui.ctx()).text_label);
+    let total = ids.len();
+    let size = count_size(ui, total);
+    // (half a point for the rounding of the room `centre` left)
+    if to - from + 0.5 < size.x {
+        return;
+    }
+    let text = format!("{} / {total}", at + 1);
+    let rect = Rect::from_min_size(pos2(from, full.center().y - size.y / 2.0), size);
+    ui.painter().text(rect.left_center(), egui::Align2::LEFT_CENTER, &text, font, ink);
+    if measuring(ui) {
+        return;
+    }
+    let tip = crate::i18n::tr("Position of the active photo in the grid and filmstrip");
+    let target = crate::panels::detail::host::Target::new(format!("{text}: {tip}")).hover_only().tooltip_in_name(tip);
+    let shown = crate::panels::detail::host::target(ui, "active-position", rect, target);
+    // the arrow keys change the photo wherever the focus is, and nothing else says so
+    crate::widgets::announce_live(&shown.response);
+    crate::widgets::register(ui, "activePosition", rect);
 }
 
 // A held transfer belongs to its library, active source, ordered selection, view context,
@@ -220,12 +284,10 @@ fn settings_transfer_sdk(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens,
         && settings_transfer_owner(app) == context
     {
         // Paste remains selection-wide in Compare. Do not use Pick's target_active adapter.
-        let r = if has_clip { app.run("develop.paste", json!({})) } else { app.run("develop.copy", json!({})) };
-        // (a paste that left frames unmeasured has said so already: its toast stays)
-        let unmeasured = r.as_ref().ok().and_then(|v| v.get("notMeasured")).and_then(Value::as_array).is_some_and(|a| !a.is_empty());
-        if !unmeasured {
-            let msg = if has_clip { "Settings pasted" } else { "Edit settings copied" };
-            app.toast(ui.ctx(), crate::i18n::tr(msg));
+        // Paste feedback is shared by every entry point; a pending or refused paste is not success.
+        let result = if has_clip { app.run("develop.paste", json!({})) } else { app.run("develop.copy", json!({})) };
+        if !has_clip && result.is_ok() {
+            app.toast(ui.ctx(), crate::i18n::tr("Edit settings copied"));
         }
         context = settings_transfer_owner(app);
     }
@@ -274,12 +336,13 @@ impl craft::ui::primitives::Glyph for FlagGlyph {
 
 /// The right-hand group (zoom, view toggles or thumbnail size); returns its left edge.
 fn right_side(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, compact_zoom: bool) -> f32 {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let mut child = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(Rect::from_min_max(pos2((full.right() - 360.0).max(full.left()), full.top()), full.right_bottom()))
             .layout(egui::Layout::right_to_left(egui::Align::Center)),
     );
-    child.spacing_mut().item_spacing.x = 6.0;
+    child.spacing_mut().item_spacing.x = gap.inline;
     if matches!(app.ui.view, ViewMode::Compare | ViewMode::Survey)
         && icon_button(
             &mut child,
@@ -316,7 +379,7 @@ fn right_side(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, compact_zo
         if icon_button(&mut child, "filmstrip", Icon::Filmstrip, vec2(30.0, 30.0), app.ui.filmstrip, true, "Filmstrip (/)").clicked() {
             let _ = app.run("view.filmstrip", json!({}));
         }
-        child.add_space(10.0);
+        child.add_space(gap.item);
         let zoom_label = match app.ui.zoom {
             Zoom::Fit => "Fit".to_string(),
             Zoom::Fill => "Fill".to_string(),
@@ -334,18 +397,17 @@ fn right_side(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, compact_zo
             });
         }
         if let Some(z) = zoom_pick {
-            app.ui.zoom = z;
-            app.ui.pan = (0.5, 0.5);
+            let _ = app.run("view.navigate", json!({"zoom": z, "pan": [0.5, 0.5]}));
         }
         if !compact_zoom {
-            child.add_space(6.0);
-            let cz = dropdown_face(&mut child, "clickZoom", &crate::i18n::tr_format!("Click {}:1", app.ui.click_zoom / 100));
-            let mut ratio = None;
+            child.add_space(gap.inline);
+            let cz = dropdown_face(&mut child, "clickZoom", &click_zoom_label(app.ui.click_zoom_mode()));
+            let mut params = None;
             Menu::new(crate::i18n::tr("Click zoom")).id_salt("click-zoom-menu").values().opened_by(&cz, Trigger::Click).show(&mut child, |ui, _| {
-                ratio = click_zoom_rows(app.ui.click_zoom, ui);
+                params = click_zoom_rows(app.ui.click_zoom_mode(), ui);
             });
-            if let Some(ratio) = ratio {
-                let _ = app.run("view.clickZoom", json!({"ratio": ratio}));
+            if let Some(params) = params {
+                let _ = app.run("view.clickZoom", params);
             }
         }
     } else {
@@ -409,13 +471,23 @@ fn value_row(ui: &mut egui::Ui, salt: impl egui::AsIdSalt, caption: &str, checke
     !measuring(ui) && out.ran
 }
 
+fn click_zoom_label(mode: ClickZoom) -> String {
+    match mode {
+        ClickZoom::Fixed(pct) => crate::i18n::tr_format!("Click {}:1", pct / 100),
+        ClickZoom::LastUsed => crate::i18n::tr("Click Last Used").to_owned(),
+    }
+}
+
 /// The click-zoom ratios as value rows; the command that sets the one that ran.
-fn click_zoom_rows(current: u32, ui: &mut egui::Ui) -> Option<serde_json::Value> {
+fn click_zoom_rows(current: ClickZoom, ui: &mut egui::Ui) -> Option<serde_json::Value> {
     let mut ran = None;
     for pct in crate::state::CLICK_ZOOMS {
-        if value_row(ui, ("click-zoom", pct), &format!("{}:1", pct / 100), current == pct) {
+        if value_row(ui, ("click-zoom", pct), &format!("{}:1", pct / 100), current == ClickZoom::Fixed(pct)) {
             ran = Some(json!({"ratio": pct / 100}));
         }
+    }
+    if value_row(ui, ("click-zoom", "lastUsed"), crate::i18n::tr("Last Used"), current == ClickZoom::LastUsed) {
+        ran = Some(json!({"ratio": "lastUsed"}));
     }
     ran
 }
@@ -436,9 +508,14 @@ fn sort_choice(ui: &mut egui::Ui, id: &str, label: &str, checked: bool, enabled:
 fn sort_rows(app: &LightcraftApp, ui: &mut egui::Ui, enabled: bool, pick: &mut Option<(&'static str, serde_json::Value)>) {
     use lightcraft_catalog::GroupBy;
     use lightcraft_catalog::SortKey::*;
-    let cur = app.session.sort;
+    let cur = app.session.view_sort();
     MenuItem::heading(crate::i18n::tr("Sort by")).show(ui);
-    for (label, key, k) in [
+    // Custom Order outside a regular album sorts by capture date (`SortKey::Custom`): that row shows as on
+    let in_album = crate::panels::grid::custom_order_album(app).is_some();
+    let shown_key = cur.key;
+    // only Recently Deleted has deletion dates to sort by
+    let by_deletion = (app.session.source == lightcraft_engine::LibrarySource::RecentlyDeleted).then_some(("Date Deleted", DeleteDate, "deleteDate"));
+    for (label, key, k) in by_deletion.into_iter().chain([
         ("Capture Date", CaptureDate, "captureDate"),
         ("Import Date", ImportDate, "importDate"),
         ("Modified Date", EditDate, "editDate"),
@@ -447,10 +524,14 @@ fn sort_rows(app: &LightcraftApp, ui: &mut egui::Ui, enabled: bool, pick: &mut O
         ("Flag", Flag, "flag"),
         ("File Size", FileSize, "fileSize"),
         ("Random", Random, "random"),
-    ] {
-        if sort_choice(ui, &format!("sort:key:{k}"), label, cur.key == key, enabled) {
+    ]) {
+        if sort_choice(ui, &format!("sort:key:{k}"), label, shown_key == key, enabled) {
             *pick = Some(("library.sort", json!({"key": k})));
         }
+    }
+    // Custom Order: the order set by hand in a regular album (drag photos in the grid)
+    if sort_choice(ui, "sort:key:custom", "Custom Order", shown_key == Custom, enabled && in_album) {
+        *pick = Some(("library.sort", json!({"key": "custom"})));
     }
     if cur.key == Random {
         let row = MenuItem::new(crate::i18n::tr("Reshuffle")).id_salt("sort-reshuffle").enabled(enabled).show(ui);
@@ -525,9 +606,9 @@ fn view_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, opener: &egui::Response
         Divider::horizontal().show(ui);
         Menu::submenu_row_enabled(ui, crate::i18n::tr("Sort"), enabled, |ui, _| sort_rows(app, ui, enabled, &mut pick));
         if compact_zoom && matches!(app.ui.view, ViewMode::Detail | ViewMode::Compare) {
-            let label = crate::i18n::tr_format!("Click {}:1", app.ui.click_zoom / 100);
+            let label = click_zoom_label(app.ui.click_zoom_mode());
             Menu::submenu_row_enabled(ui, label, enabled, |ui, _| {
-                if let Some(params) = click_zoom_rows(app.ui.click_zoom, ui) {
+                if let Some(params) = click_zoom_rows(app.ui.click_zoom_mode(), ui) {
                     pick = Some(("view.clickZoom", params));
                 }
             });
@@ -610,7 +691,9 @@ mod visual_regressions {
 
     #[test]
     fn bottom_bar_controls_do_not_overlap_in_narrow_canvas() {
-        for width in [280.0, 400.0, 600.0, 1000.0] {
+        // Grid widths 450–470 leave 270–290 points after the Second Window button,
+        // where the full view/sort row used to run into the thumbnail slider.
+        for width in [280.0, 400.0, 450.0, 460.0, 470.0, 471.0, 480.0, 600.0, 1000.0] {
             for view in [
                 ViewMode::PhotoGrid,
                 ViewMode::SquareGrid,
@@ -632,6 +715,11 @@ mod visual_regressions {
                     assert_eq!(ctx.pixels_per_point(), scale);
                     let controls = crate::widgets::take_registry(&ctx);
                     assert!(!controls.is_empty());
+                    assert!(controls.iter().any(|(id, _)| id == "icon:secondWindow"), "second window remains visible in {view:?} at {width}");
+                    if matches!(view, ViewMode::PhotoGrid | ViewMode::SquareGrid) && (450.0..=470.0).contains(&width) {
+                        assert!(controls.iter().any(|(id, _)| id == "icon:viewOptions"), "use the compact view menu at {width}");
+                        assert!(!controls.iter().any(|(id, _)| id == "icon:sort"), "Sort belongs in the compact menu at {width}");
+                    }
                     for (index, (id, rect)) in controls.iter().enumerate() {
                         assert!(rect.left() >= 0.0 && rect.right() <= width, "{view:?} at {width}: {id} outside viewport: {rect:?}");
                         for (other_id, other) in controls.iter().skip(index + 1) {
@@ -642,6 +730,44 @@ mod visual_regressions {
             }
         }
     }
+    #[test]
+    fn rating_and_flags_remain_visible_when_the_view_row_crowds_them() {
+        // These widths fit the pill beside the view row before Second Window was added.
+        // Survey and Map have narrower controls on the right than the thumbnail views.
+        for (view, width) in [
+            (ViewMode::PhotoGrid, 660.0),
+            (ViewMode::PhotoGrid, 680.0),
+            (ViewMode::PhotoGrid, 691.0),
+            (ViewMode::PhotoGrid, 692.0),
+            (ViewMode::PhotoGrid, 700.0),
+            (ViewMode::SquareGrid, 690.0),
+            (ViewMode::People, 660.0),
+            (ViewMode::Reference, 680.0),
+            (ViewMode::Survey, 590.0),
+            (ViewMode::Map, 590.0),
+        ] {
+            for scale in [1.0, 1.5, 2.0] {
+                let ctx = egui::Context::default();
+                crate::theme::install_fonts(&ctx);
+                crate::theme::apply(&ctx);
+                let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), Default::default());
+                app.ui.view = view;
+                let mut output = ctx.run_ui(scaled_input(vec2(width, 100.0), scale), |ui| show(&mut app, ui));
+                output.textures_delta.clear();
+                let controls = crate::widgets::take_registry(&ctx);
+                for id in ["star:bottom:1", "flag:unflag", "flag:pick", "flag:reject", "icon:secondWindow"] {
+                    assert!(controls.iter().any(|(name, _)| name == id), "{view:?} at {width} ({scale}x): {id} remains visible");
+                }
+                for (index, (id, rect)) in controls.iter().enumerate() {
+                    assert!(rect.left() >= 0.0 && rect.right() <= width, "{view:?} at {width}: {id} outside viewport: {rect:?}");
+                    for (other_id, other) in controls.iter().skip(index + 1) {
+                        assert!(!rect.intersect(*other).is_positive(), "{view:?} at {width}: {id} overlaps {other_id}: {rect:?} / {other:?}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn compact_view_menu_opens_and_changes_view_by_keyboard() {
         use egui_kittest::kittest::Queryable;
@@ -672,7 +798,7 @@ mod visual_regressions {
             for _ in 0..12 {
                 harness.key_press(egui::Key::Tab);
                 harness.run_steps(3);
-                focused = harness.get_by_label("View").is_focused();
+                focused = harness.get_by_role_and_label(egui::accesskit::Role::Button, "View").is_focused();
                 if focused {
                     break;
                 }
@@ -714,6 +840,218 @@ mod tests {
             if let Zoom::Percent(p) = z {
                 assert_eq!(*label, format!("{p:.0}%"), "the entry's label matches the bar's zoom readout");
             }
+        }
+    }
+
+    #[test]
+    fn second_window_button_tracks_clicks_menu_shortcut_and_native_close() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let close = Arc::new(AtomicBool::new(false));
+        let requested = close.clone();
+        egui::Context::set_immediate_viewport_renderer(move |ctx, viewport| {
+            let id = viewport.ids.this;
+            let mut input = egui::RawInput { viewport_id: id, ..Default::default() };
+            let info = input.viewports.entry(id).or_default();
+            info.parent = Some(viewport.ids.parent);
+            if requested.swap(false, Ordering::Relaxed) {
+                info.events.push(egui::ViewportEvent::Close);
+            }
+            let mut callback = viewport.viewport_ui_cb;
+            let mut output = ctx.run_ui(input, |ui| callback(ui));
+            output.textures_delta.clear();
+        });
+        let app = LightcraftApp::new(lightcraft_engine::Session::new(), Services::default());
+        let mut ready = false;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1000.0, 640.0)).build_ui_state(
+            move |ui, app: &mut LightcraftApp| {
+                if !ready {
+                    crate::theme::install_fonts(ui.ctx());
+                    crate::theme::apply(ui.ctx());
+                    // SDK buttons need the same input runtime that the desktop host installs.
+                    app.install_framework(ui.ctx());
+                    ui.ctx().set_embed_viewports(false);
+                    ready = true;
+                    return;
+                }
+                crate::shortcuts::handle(app, ui.ctx());
+                show(app, ui);
+                super::super::second::show(app, ui.ctx());
+            },
+            app,
+        );
+        h.run_steps(4);
+        let assert_state = |h: &egui_kittest::Harness<'_, LightcraftApp>, open: bool| {
+            assert_eq!(h.state().ui.second_window, open);
+            assert_eq!(
+                h.get_by_label("Second Window").accesskit_node().toggled(),
+                Some(if open { egui::accesskit::Toggled::True } else { egui::accesskit::Toggled::False })
+            );
+        };
+        assert_state(&h, false);
+        let shortcut = crate::menubar::shortcut_text("Cmd+F11", h.ctx.os() == egui::os::OperatingSystem::Mac);
+        assert_eq!(h.get_by_label("Second Window").accesskit_node().description().as_deref(), Some(shortcut.as_str()));
+        h.get_by_label("Second Window").click();
+        h.run_steps(3);
+        assert_state(&h, true);
+        h.get_by_label("Second Window").click();
+        h.run_steps(3);
+        assert_state(&h, false);
+        crate::menubar::run_item(h.state_mut(), "view.secondWindow", json!({})).unwrap();
+        h.run_steps(3);
+        assert_state(&h, true);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::F11);
+        h.run_steps(3);
+        assert_state(&h, false);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::F11);
+        h.run_steps(3);
+        assert_state(&h, true);
+        close.store(true, Ordering::Relaxed);
+        h.run_steps(3);
+        assert_state(&h, false);
+
+        h.ctx.set_os(egui::os::OperatingSystem::Mac);
+        h.run_steps(3);
+        assert_eq!(h.get_by_label("Second Window").accesskit_node().description().as_deref(), Some("⌘F11"));
+        crate::shortcuts::assign(&mut h.state_mut().ui.settings.keymap, "view.secondWindow", Some("Shift+F11")).unwrap();
+        h.run_steps(3);
+        let shortcut = crate::menubar::shortcut_text("Shift+F11", true);
+        assert_eq!(h.get_by_label("Second Window").accesskit_node().description().as_deref(), Some(shortcut.as_str()));
+    }
+
+    /// The bar of `app` at `width`: its controls, and the texts it paints with their widths.
+    fn shown(app: &mut LightcraftApp, width: f32) -> (Vec<(String, Rect)>, Vec<(String, f32)>) {
+        let mut view = HeadlessView::new();
+        for frame in 0..3 {
+            crate::widgets::take_registry(&view.ctx);
+            view.run(HeadlessView::raw_input(vec2(width, 100.0), 1.0, f64::from(frame) / 60.0, vec![]), |ui| show(app, ui));
+        }
+        let texts = view
+            .shapes
+            .iter()
+            .filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some((t.galley.text().to_owned(), t.galley.size().x)) } else { None });
+        let texts = texts.collect();
+        (crate::widgets::take_registry(&view.ctx), texts)
+    }
+
+    #[test]
+    fn the_bar_counts_the_active_photo_in_the_order_of_the_view() {
+        for view in [ViewMode::PhotoGrid, ViewMode::Detail] {
+            let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default());
+            app.ui.view = view;
+            let ids = app.session.visible().to_vec();
+            let total = ids.len();
+            let counted = |app: &mut LightcraftApp| shown(app, 1400.0).1.into_iter().map(|(text, _)| text).find(|text| text.contains(" / "));
+            app.run("library.select", json!({"ids": [ids[2].0]})).unwrap();
+            assert_eq!(counted(&mut app), Some(format!("3 / {total}")), "{view:?}");
+            app.run("library.next", json!({})).unwrap();
+            assert_eq!(counted(&mut app), Some(format!("4 / {total}")), "{view:?}: the next photo");
+            // the same photo, counted from the other end
+            let ascending = app.session.view_sort().ascending;
+            app.run("library.sort", json!({"ascending": !ascending})).unwrap();
+            let at = app.session.visible().iter().position(|id| *id == ids[3]).unwrap() + 1;
+            assert_ne!(at, 4, "the order changed");
+            assert_eq!(counted(&mut app), Some(format!("{at} / {total}")), "{view:?}: another order");
+            assert_eq!(app.run("library.state", json!({})).unwrap()["activePosition"], at, "scripts read the same number");
+            // what screen readers and the pointer find covers the text of every photo ("10 / 11" is wider than "11 / 11")
+            let eleven: Vec<u64> = ids[..11].iter().map(|id| id.0).collect();
+            app.run("library.select", json!({"ids": eleven})).unwrap();
+            let album = app.run("album.create", json!({"name": "Eleven", "addSelected": true})).unwrap()["id"].clone();
+            app.run("library.source", json!({"kind": "album", "id": album})).unwrap();
+            for id in app.session.visible().to_vec() {
+                app.session.selection = lightcraft_engine::Selection::single(id);
+                let (controls, texts) = shown(&mut app, 1400.0);
+                let (_, target) = controls.iter().find(|(id, _)| id == "activePosition").unwrap();
+                let (text, width) = texts.iter().find(|(text, _)| text.contains(" / ")).unwrap();
+                assert!(target.width() >= *width, "{view:?}: {text} is {width} wide in {target:?}");
+            }
+            app.session.selection = Default::default();
+            assert_eq!(counted(&mut app), None, "{view:?}: no active photo");
+        }
+    }
+
+    /// Going to the next photo moves no focus, so the count is what tells a screen reader of it.
+    #[test]
+    fn the_photo_count_is_announced_when_the_photo_changes() {
+        let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default());
+        let mut h = crate::headless::Headless::new(app, [1500.0, 900.0], 1.0);
+        h.view.ctx.enable_accesskit();
+        let mut count = |command: &str| {
+            h.app.run(command, json!({})).unwrap();
+            assert!(h.settle(std::time::Duration::from_secs(20)));
+            let at = h.app.run("library.state", json!({})).unwrap()["activePosition"].to_string();
+            let tree = h.view.accesskit.as_ref().expect("AccessKit is on");
+            let named = |n: &egui::accesskit::Node| n.label().or(n.value()).is_some_and(|name| name.starts_with(&format!("{at} / ")));
+            let (id, node) = tree.nodes.iter().find(|(_, n)| named(n)).unwrap_or_else(|| {
+                let names: Vec<_> = tree.nodes.iter().filter_map(|(_, n)| n.label().or(n.value())).collect();
+                panic!("nothing says {at}: {names:?}")
+            });
+            assert_eq!(node.live(), Some(egui::accesskit::Live::Polite), "{node:?}");
+            (*id, at)
+        };
+        let (first, second) = (count("library.next"), count("library.next"));
+        assert_eq!(first.0, second.0, "one region whose text changes");
+        assert_ne!(first.1, second.1);
+    }
+
+    #[test]
+    fn the_photo_count_only_takes_room_the_controls_do_not_need() {
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default());
+        let first = app.session.visible()[0];
+        let (mut with, mut without) = (0, 0);
+        for view in [ViewMode::PhotoGrid, ViewMode::Detail, ViewMode::Compare, ViewMode::Survey, ViewMode::Map] {
+            app.ui.view = view;
+            for width in (300..1500).step_by(40) {
+                let place = |app: &mut LightcraftApp, active| {
+                    app.session.selection = active;
+                    shown(app, width as f32).0
+                };
+                let bare = place(&mut app, Default::default());
+                let mut controls = place(&mut app, lightcraft_engine::Selection::single(first));
+                let Some(at) = controls.iter().position(|(id, _)| id == "activePosition") else {
+                    without += 1;
+                    assert_eq!(controls, bare, "{view:?} at {width}: the controls stay where they are without the count");
+                    continue;
+                };
+                with += 1;
+                let (_, count) = controls.remove(at);
+                assert_eq!(controls, bare, "{view:?} at {width}: the controls stay where they are");
+                for (id, rect) in &controls {
+                    assert!(!rect.intersect(count).is_positive(), "{view:?} at {width}: over {id}");
+                }
+            }
+        }
+        assert!(with > 0 && without > 0, "shown in a wide window, left out of a narrow one: {with}, {without}");
+    }
+
+    /// Flagging a photo out of a filtered view can shorten its total: the controls stay under the pointer.
+    #[test]
+    fn flagging_a_photo_out_of_the_view_moves_no_control() {
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default());
+        let ids: Vec<u64> = app.session.visible().iter().map(|id| id.0).collect();
+        app.run("library.select", json!({"ids": ids})).unwrap();
+        app.run("photo.flag", json!({"flag": "none"})).unwrap();
+        app.run("library.select", json!({"ids": &ids[10..]})).unwrap();
+        app.run("photo.flag", json!({"flag": "pick"})).unwrap();
+        app.run("library.filter", json!({"flag": "none"})).unwrap();
+        app.run("library.select", json!({"ids": [ids[0]]})).unwrap();
+        // every few points from a narrow window to a wide one, so the pill's left limit is among them
+        let widths = || (300..1500).step_by(4);
+        let controls = |app: &mut LightcraftApp, width: u16| {
+            let mut controls = shown(app, f32::from(width)).0;
+            controls.retain(|(id, _)| id != "activePosition");
+            controls
+        };
+        assert_eq!(app.session.visible().len(), 10);
+        let before: Vec<_> = widths().map(|width| controls(&mut app, width)).collect();
+        app.run("photo.flag", json!({"flag": "pick"})).unwrap();
+        assert_eq!(app.session.visible().len(), 9, "the flagged photo left the view");
+        for (width, before) in widths().zip(before) {
+            assert_eq!(controls(&mut app, width), before, "at {width}");
         }
     }
 

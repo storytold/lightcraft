@@ -1,8 +1,11 @@
-use super::batch::run_batch;
-use super::encoding::{encode_gain_map_jpeg, encode_rendered, export_metadata, removes_location};
+use super::batch::{PublishedBatch, run_batch_with_history};
+use super::encoding::{encode_gain_map_with_quality, encode_rendered_with_quality, export_metadata, removes_location};
 use super::options::{DestinationMode, ExportFormat};
 use super::params::apple_photos_unsupported;
+use super::place::Found;
+use super::record::{KnownExports, MadeFrom};
 use super::{ExportOptions, Metadata, OutputDepth};
+use crate::sync::FileStamp;
 
 /// One exported file.
 pub struct Exported {
@@ -20,6 +23,16 @@ pub struct Exported {
     /// all known (which are private can't be told): why. A location removed by the options or by a
     /// private location it is inside is not reported.
     pub location_removed: Option<String>,
+    /// The JPEG quality a file-size limit (`limitKb`) settled on: found by a search up to the requested
+    /// quality for the highest whose file fits. The search assumes the size grows with the quality, so
+    /// the result can be slightly below the true highest. None without a limit.
+    pub limit_quality: Option<u8>,
+    /// A Smart Preview supplied the pixels, or those of the HDR rendition.
+    pub from_proxy: bool,
+    /// A Smart Preview supplied the pixels for an export that could keep the original's transparency.
+    pub transparency_warning: Option<&'static str>,
+    /// A DNG of the raw data shows the photo darker than its original does under the same settings.
+    pub exposure_warning: Option<&'static str>,
 }
 
 /// Output size of photo `p` under `o` (its cropped full size when `o.resize` is `None`).
@@ -44,6 +57,7 @@ pub fn export_photo(session: &mut crate::Session, id: lightcraft_catalog::PhotoI
 /// thread.
 pub struct PreparedExport {
     pub photo: lightcraft_catalog::PhotoId,
+    pub(super) history: Option<super::HistoryExport>,
     pub file_name: String,
     /// The folder of the photo's original on disk ([`DestinationMode::SameAsOriginal`]); `None`
     /// for a demo photo or one in the browser's storage.
@@ -56,16 +70,128 @@ pub struct PreparedExport {
     /// Estimated working memory of [`Self::run`] (bytes), held from [`crate::memory::export_gate`]
     /// while it runs beside other photos of a batch.
     pub(super) weight: usize,
+    /// What the files depend on, but for the files read when they are made ([`Self::made_from`]).
+    recipe: lightcraft_preview::Hasher128,
+    /// The library's exports so far (shared by a batch).
+    pub(super) known: KnownExports,
+    /// What Update found in the photo's place.
+    pub(super) found: Option<Found>,
 }
+
+/// The extension of an original's sidecar.
+pub(super) const XMP: &str = "xmp";
+
+const SMART_PREVIEW_TRANSPARENCY: &str =
+    "This export used a Smart Preview and may have lost transparency. Reconnect the original and export again to preserve transparency.";
+
+const DNG_LOSES_OFFSET: &str = "With the imported camera profile this photo gets an exposure offset that a DNG cannot preserve: opened with that profile, the DNG looks darker than the original.";
 
 struct RenderWork {
     job: crate::media::RenderJob,
     /// The HDR rendition of a gain map JPEG (`job` renders its SDR base).
     hdr_job: Option<crate::media::RenderJob>,
+    /// How to decode the original, when `job` has its pixels from memory: they may be of an older file.
+    original: Option<Box<crate::media::SourceRef>>,
+    warn_on_proxy: bool,
+    /// The export asks for alpha and the file can carry it (as charged to its weight): if the source
+    /// has transparency, the render stays on the CPU (`develop_image` skips the GPU for it).
+    keeps_alpha: bool,
+    /// Why the export is refused if the decoded source turns out to have transparency that is kept:
+    /// with its alpha planes it needs more memory than the computer has.
+    alpha_refusal: Option<String>,
     meta: Option<Metadata>,
     opts: ExportOptions,
     /// The location is removed because the saved locations aren't all known: why (as in [`Work::File`]).
     locations_unknown: Option<&'static str>,
+}
+
+impl RenderWork {
+    /// Decode the original, which is `now` on disk, when the pixels in memory were not read from it as it is. One that
+    /// can't be reached is exported from them, or from its Smart Preview's file when they are of a Smart Preview: that
+    /// can have been made again since they were read.
+    fn follow_original(&mut self, now: Option<&FileStamp>) {
+        let old = |job: &crate::media::RenderJob| {
+            job.source.in_memory().is_some_and(|s| if now.is_some() { s.read_from.as_ref() != now } else { s.from_proxy })
+        };
+        if !(old(&self.job) || self.hdr_job.as_ref().is_some_and(old)) || (now.is_none() && !self.smart_previews().iter().any(|p| p.is_file())) {
+            return;
+        }
+        if let Some(original) = self.original.take() {
+            if let Some(hdr) = &mut self.hdr_job {
+                hdr.source = (*original).clone();
+            }
+            self.job.source = *original;
+        }
+    }
+
+    /// The Smart Preview files the photo can be read from, when it has its pixels from one.
+    fn smart_previews(&self) -> Vec<std::path::PathBuf> {
+        use crate::media::SourceRef;
+        let preview = match self.original.as_deref().unwrap_or(&self.job.source) {
+            SourceRef::Smart { path, .. } => Some(path),
+            SourceRef::File { fallback, .. } => fallback.as_ref(),
+            _ => None,
+        };
+        preview.map_or_else(Vec::new, |preview| preview.load_candidates().map(|(path, _)| path).collect())
+    }
+
+    /// Return the encoder with its rendered pixels so a batch can release its GPU slot.
+    /// `before_develop` runs after the source is loaded and right before the develop step
+    /// ([`crate::media::RenderJob::run_staged`]).
+    fn render(
+        self,
+        file_name: String,
+        before_develop: &mut dyn FnMut() -> Result<bool, String>,
+    ) -> Result<impl FnOnce() -> Result<Exported, String> + use<>, String> {
+        let RenderWork { mut job, hdr_job, original: _, warn_on_proxy, keeps_alpha: _, alpha_refusal, meta, opts, locations_unknown } = self;
+        job.request.omit_deep_preview = hdr_job.is_none();
+        let deep_only = job.request.deep_only();
+        // A job with its source already loaded does not return it again in the result.
+        let holds_proxy = |job: &crate::media::RenderJob| matches!(&job.source, crate::media::SourceRef::Loaded(s) if s.from_proxy);
+        let loaded_proxy = holds_proxy(&job);
+        let result = job.run_staged(&mut |transparent| match &alpha_refusal {
+            Some(why) if transparent => Err(why.clone()),
+            _ => before_develop(),
+        });
+        let r = result.rendered?;
+        let used_proxy = loaded_proxy || result.loaded.as_ref().is_some_and(|s| s.from_proxy);
+        let transparency_warning = (warn_on_proxy && used_proxy).then_some(SMART_PREVIEW_TRANSPARENCY);
+        let gpu_fallback = result.gpu_fallback;
+        let (width, height) = if deep_only {
+            let deep = r.deep.as_ref().ok_or("the export render has no high-bit-depth samples")?;
+            (deep.width, deep.height)
+        } else {
+            (r.image.width, r.image.height)
+        };
+        Ok(move || {
+            let mut from_proxy = used_proxy;
+            let (bytes, limit_quality) = match hdr_job {
+                Some(hj) => {
+                    // (it reads the original by itself, which may have become unreadable since)
+                    from_proxy |= holds_proxy(&hj);
+                    let result = hj.run();
+                    from_proxy |= result.loaded.as_ref().is_some_and(|s| s.from_proxy);
+                    let hr = result.rendered?;
+                    let hdr = hr.deep.ok_or("the HDR render has no float samples")?;
+                    encode_gain_map_with_quality(&r.image, &hdr, &opts, meta.as_ref())?
+                }
+                None => encode_rendered_with_quality(&r, &opts, meta.as_ref())?,
+            };
+            Ok(Exported {
+                file_name,
+                bytes,
+                width,
+                height,
+                sidecars: Vec::new(),
+                gpu_fallback,
+                location_removed: locations_unknown.map(str::to_string),
+                limit_quality,
+                from_proxy,
+                transparency_warning,
+                exposure_warning: None,
+            })
+        })
+    }
 }
 
 /// Why the location is removed while locations.json is blocked (it couldn't be read, or a copy of
@@ -83,6 +209,10 @@ enum Work {
         read: Option<crate::merge::ByteReader>,
         packet: String,
         dng: Option<DngCompression>,
+        /// The photo uses the Infrared camera look, which a DNG of the raw data can't hold.
+        infrared: bool,
+        /// The settings use the exposure offset of a camera that has one.
+        offset: bool,
         /// Lossy DNG: JPEG quality and the long edge to scale to (`None`: full size).
         quality: u8,
         lossy_edge: Option<u32>,
@@ -94,6 +224,8 @@ enum Work {
         label: String,
         size: (usize, usize),
     },
+    /// The photo is not in the library any more (an undone import, say): nothing to export, and why.
+    Missing(String),
 }
 
 /// What the Export Subfolder template's `{album}` expands to: the name of the album the library
@@ -214,8 +346,9 @@ fn album_warning(
     Some(w.to_string())
 }
 
-/// Set up the export of photo `id` at 1-based position `seq` of a batch. (For a whole batch use
-/// [`prepare_batch`]: it looks at the library's originals once.)
+/// Set up the export of photo `id` at 1-based position `seq` of a batch, as the catalog holds it. An edit in progress
+/// on it stays open: files to be published are prepared with [`prepare_batch`], which commits it and looks at the
+/// library's originals once.
 pub fn prepare_export(
     session: &mut crate::Session,
     id: lightcraft_catalog::PhotoId,
@@ -224,16 +357,58 @@ pub fn prepare_export(
 ) -> Result<PreparedExport, String> {
     let guard = std::sync::Arc::new(session.original_guard());
     let album_name = export_album_name(session);
-    prepare_guarded(session, id, o, seq, guard, None, album_name.as_deref())
+    let known = session.known_exports();
+    prepare_guarded(session, id, o, seq, (guard, known), None, album_name.as_deref())
 }
 
-/// [`prepare_export`] for each of `ids` in order (`{seq}` = position, from 1).
+/// [`prepare_export`] for an export that stays in memory and that nobody asked for: without the list of the library's
+/// originals, which only a file written to disk is checked against, and never running a model to keep what it makes
+/// in the library (a denoised picture, an AI Defringe correction).
+pub(super) fn prepare_in_memory(session: &mut crate::Session, id: lightcraft_catalog::PhotoId, o: &ExportOptions) -> Result<PreparedExport, String> {
+    let prepare = |session: &mut crate::Session| prepare_guarded(session, id, o, 1, Default::default(), None, None);
+    let mut export = session.denoise_held_only(|session| session.aidefringe_held_only(prepare))?;
+    // (nothing is written, so no History step has to be kept for it)
+    export.history = None;
+    if let Work::Render(r) = &mut export.work {
+        std::iter::once(&mut r.job).chain(&mut r.hdr_job).try_for_each(|job| makes_nothing(session, id, job))?;
+    }
+    Ok(export)
+}
+
+/// `job` unable to make its denoised picture: whether it needs one only the file says, so a missing one is refused
+/// when it runs. (Its AI Defringe correction was set up that way already.)
+fn makes_nothing(session: &crate::Session, id: lightcraft_catalog::PhotoId, job: &mut crate::media::RenderJob) -> Result<(), String> {
+    if let crate::media::SourceRef::File { denoise: Some((spec, _)), .. } = &mut job.source
+        && spec.make.is_some()
+    {
+        spec.make = Some(session.denoise_without_making(id, &job.settings).ok_or(super::NOT_DENOISED)?);
+    }
+    Ok(())
+}
+
+/// [`prepare_export`] for each of `ids` in order (`{seq}` = position, from 1), after committing an edit in progress
+/// on one of them; a batch that can't be prepared leaves it open. A photo of several that has gone from the library
+/// fails on its own when the batch runs, like one that can't be read, and the others are exported.
 pub fn prepare_batch(session: &mut crate::Session, ids: &[lightcraft_catalog::PhotoId], o: &ExportOptions) -> Result<Vec<PreparedExport>, String> {
     let guard = std::sync::Arc::new(session.original_guard());
     // the whole batch goes to one dated folder: the time is read once
     let now = super::place::local_now();
     let album_name = export_album_name(session);
-    ids.iter().enumerate().map(|(i, id)| prepare_guarded(session, *id, o, i + 1, guard.clone(), now, album_name.as_deref())).collect()
+    session.open_export_record();
+    // (one for the batch, so that its record is read once)
+    let shared = (guard, session.known_exports());
+    session.prepare_settled(ids, |session| {
+        let some_exist = ids.iter().any(|id| session.catalog.photo(*id).is_some());
+        ids.iter()
+            .enumerate()
+            .map(|(i, id)| {
+                if some_exist && session.catalog.photo(*id).is_none() {
+                    return Ok(PreparedExport::missing(*id, shared.clone()));
+                }
+                prepare_guarded(session, *id, o, i + 1, shared.clone(), now, album_name.as_deref())
+            })
+            .collect()
+    })
 }
 
 fn prepare_guarded(
@@ -241,7 +416,7 @@ fn prepare_guarded(
     id: lightcraft_catalog::PhotoId,
     o: &ExportOptions,
     seq: usize,
-    guard: std::sync::Arc<crate::originals::OriginalGuard>,
+    (guard, known): (std::sync::Arc<crate::originals::OriginalGuard>, KnownExports),
     now: Option<chrono::NaiveDateTime>,
     album: Option<&str>,
 ) -> Result<PreparedExport, String> {
@@ -285,14 +460,25 @@ fn prepare_guarded(
             wm.expand_text(p, opts.rights.as_deref());
         }
         let gain_map = o.hdr_output() && o.format == ExportFormat::Jpeg;
-        let mut job = session.export_job(id, w, h, o.effective_space(), o.effective_depth())?;
+        // (HDR files are written without alpha: their transparent areas stay on white)
+        let alpha = o.format.keeps_alpha() && !o.hdr_output();
+        let alpha_file = can_carry_alpha(&p.format);
+        let mut job = session.export_job_with_alpha(id, w, h, o.effective_space(), o.effective_depth(), alpha)?;
         job.request.exact_size = true;
         job.key ^= 0x86e2_fadc_0917_b435;
         let spot_copies = session.catalog.photo(id).map_or(0, |p| spot_snapshot_bytes(p, &job.settings, job.request.apply_crop, (w, h)));
         let weight = render_weight(full_px, long, job.level, w.saturating_mul(h)).saturating_add(spot_copies);
-        if let Some(why) = too_big_for_memory((w, h), native_px, weight, crate::memory::total_ram()) {
+        // Whether the source has transparency is only known once it is decoded. So refuse here only what
+        // the opaque render can't hold; the render refuses a source with transparency that needs too much.
+        let ram = crate::memory::addressable_ram();
+        if let Some(why) = too_big_for_memory((w, h), native_px, weight, ram) {
             return Err(format!("{label}: {why}"));
         }
+        let with_alpha = weight.saturating_add(alpha_weight(full_px, long, job.level, w.saturating_mul(h)));
+        let alpha_refusal = too_big_for_memory((w, h), native_px, with_alpha, ram).map(|why| format!("{label}: {why}"));
+        // a file that can carry transparency, exported to a format that keeps it, is scheduled with its
+        // alpha planes
+        let weight = if alpha && alpha_file { with_alpha } else { weight };
         let hdr_job = if gain_map {
             let mut hdr = session.export_job(id, w, h, o.effective_space(), OutputDepth::F32Hdr)?;
             hdr.request.exact_size = true;
@@ -301,7 +487,24 @@ fn prepare_guarded(
         } else {
             None
         };
-        (Work::Render(Box::new(RenderWork { job, hdr_job, meta, opts, locations_unknown })), weight)
+        let original = match session.catalog.photo(id) {
+            Some(p) if job.source.in_memory().is_some() => Some(Box::new(session.media.source_ref_uncached(p, job.level))),
+            _ => None,
+        };
+        (
+            Work::Render(Box::new(RenderWork {
+                job,
+                hdr_job,
+                original,
+                warn_on_proxy: alpha && alpha_file,
+                keeps_alpha: alpha && alpha_file,
+                alpha_refusal,
+                meta,
+                opts,
+                locations_unknown,
+            })),
+            weight,
+        )
     } else {
         let lightcraft_catalog::Source::File { path } = &p.source else {
             return Err(format!("{} is a generated demo photo: it has no original file to export", p.file_name));
@@ -312,8 +515,13 @@ fn prepare_guarded(
         let work = Work::File {
             path: path.clone(),
             read: session.media.file_bytes.clone(),
-            packet: crate::sidecar::sidecar_packet_with(p, &session.catalog, removes_location(p, &session.catalog, o), o.rights.as_deref()),
+            packet: crate::sidecar::with_look(
+                crate::sidecar::sidecar_packet_with(p, &session.catalog, removes_location(p, &session.catalog, o), o.rights.as_deref(), o.metadata),
+                crate::profile_refs::sidecar_look(&p.develop, &session.lut_profiles).as_ref(),
+            ),
             dng,
+            infrared: crate::media::uses_infrared(p, &p.develop),
+            offset: crate::cmd::convert::uses_camera_offset(&p.develop, |id| session.media.camera_profile_named(id).map(|(_, dcp)| dcp)),
             quality: o.quality,
             lossy_edge: o.resize.is_some().then(|| {
                 let (w, h) = output_size(p, o);
@@ -326,7 +534,45 @@ fn prepare_guarded(
         };
         (work, weight)
     };
-    Ok(PreparedExport { photo: id, file_name, source_dir, subfolder, work, guard, weight })
+    let history = session.prepare_history_export(id);
+    let recipe = recipe(session, id, o, &work);
+    Ok(PreparedExport { photo: id, history, file_name, source_dir, subfolder, work, guard, weight, recipe, known, found: None })
+}
+
+/// Everything the files of an export of photo `id` with `o` depend on: when it is the same, an export would write the
+/// same again. A new version of LightCraft may write them differently, so it is part of it.
+fn recipe(session: &crate::Session, id: lightcraft_catalog::PhotoId, o: &ExportOptions, work: &Work) -> lightcraft_preview::Hasher128 {
+    let mut k = lightcraft_preview::Hasher128::new();
+    k.str(env!("CARGO_PKG_VERSION"));
+    // (a watermark's tags are filled in the render's own copy)
+    let opts = if let Work::Render(w) = work { &w.opts } else { o };
+    // where the files go and what they are called is not what is in them
+    let opts = ExportOptions {
+        naming: String::new(),
+        subfolder: String::new(),
+        photos_album: String::new(),
+        start_number: 0,
+        add_to_photos: false,
+        destination_mode: DestinationMode::default(),
+        conflict: super::Conflict::default(),
+        ..opts.clone()
+    };
+    k.str(&serde_json::to_string(&opts).unwrap_or_default());
+    match work {
+        Work::Render(w) => {
+            let r = &w.job.request;
+            k.u64(r.max_w as u64).u64(r.max_h as u64).str(&format!("{:?} {:?} {}", r.space, r.depth, r.alpha));
+            k.str(&format!("{:?}", w.meta));
+            if let Some(p) = session.catalog.photo(id) {
+                k.str(&session.kept_view_key(p).to_string());
+            }
+        }
+        Work::File { packet, remove_location, .. } => {
+            k.str(packet).u64((*remove_location).into());
+        }
+        Work::Missing(_) => {}
+    }
+    k
 }
 
 /// The folder a photo's original is in, for [`DestinationMode::SameAsOriginal`]. None for a demo
@@ -360,6 +606,21 @@ pub(super) fn too_big_for_memory(out: (usize, usize), native_px: usize, weight: 
     ))
 }
 
+/// What keeping a transparent source's alpha adds to [`render_weight`] (issue #2976): the source's
+/// alpha plane and its oriented or prefiltered copy (8 bytes a source pixel), and at the output the
+/// colour and alpha resampled side by side, the alpha plane and the RGBA image encoded (24 bytes
+/// a pixel).
+fn alpha_weight(full_px: usize, long: usize, level: crate::media::SourceLevel, out_px: usize) -> usize {
+    let src_px = render_weight(full_px, long, level, 0) / 12;
+    src_px.saturating_mul(8).saturating_add(out_px.saturating_mul(24))
+}
+
+/// Whether a photo of catalog format `format` (its upper-case extension, `Photo::format`) is a
+/// kind of file whose decoder can give it transparency ([`lightcraft_codecs::Format::can_carry_alpha`]).
+pub(super) fn can_carry_alpha(format: &str) -> bool {
+    lightcraft_codecs::Format::from_extension(format).is_some_and(lightcraft_codecs::Format::can_carry_alpha)
+}
+
 /// Working memory of rendering a photo of `full_px` pixels (long edge `long`) from source level
 /// `level` into `out_px` output pixels: the decoded source (linear RGB f32, 12 B/px) plus the
 /// pipeline's planes and the encoded output (~36 B per output pixel). Measured: a 24 MP export
@@ -369,6 +630,25 @@ pub(super) fn render_weight(full_px: usize, long: usize, level: crate::media::So
     let scale = edge as f64 / long.max(1) as f64;
     let src_px = (full_px as f64 * scale * scale).min(usize::MAX as f64 / 64.0) as usize;
     src_px.saturating_mul(12).saturating_add(out_px.saturating_mul(36))
+}
+
+/// Issue #2965: exports that waited their turn are checked, when they start, against `now` (the library as it is
+/// then: more photos may have been catalogued while they waited) and still against the library they were
+/// prepared in, which a library switch while they waited may have closed. The guard is only ever widened.
+pub fn refresh_guards(items: &mut [PreparedExport], mut now: crate::originals::OriginalGuard) {
+    let mut before: Vec<&std::sync::Arc<crate::originals::OriginalGuard>> = Vec::new();
+    for item in items.iter() {
+        if !before.iter().any(|g| std::sync::Arc::ptr_eq(g, &item.guard)) {
+            before.push(&item.guard);
+        }
+    }
+    for g in before {
+        now.include(g);
+    }
+    let now = std::sync::Arc::new(now);
+    for item in items {
+        item.guard = now.clone();
+    }
 }
 
 /// Working memory the spots of `s` add to rendering photo `p` at `out` pixels: the copies of what
@@ -383,33 +663,187 @@ fn spot_snapshot_bytes(p: &lightcraft_catalog::Photo, s: &lightcraft_develop::De
 }
 
 impl PreparedExport {
+    /// The place in a batch of a photo that isn't in the library any more: it only reports that.
+    fn missing(photo: lightcraft_catalog::PhotoId, (guard, known): (std::sync::Arc<crate::originals::OriginalGuard>, KnownExports)) -> Self {
+        let file_name = format!("photo {}", photo.0);
+        let work = Work::Missing(format!("{file_name} is no longer in the library"));
+        PreparedExport {
+            photo,
+            history: None,
+            file_name,
+            source_dir: None,
+            subfolder: String::new(),
+            work,
+            guard,
+            weight: 0,
+            recipe: lightcraft_preview::Hasher128::new(),
+            known,
+            found: None,
+        }
+    }
+
+    pub(super) fn is_missing(&self) -> bool {
+        matches!(self.work, Work::Missing(_))
+    }
+
+    /// The extensions of the sidecars the photo's file comes with.
+    pub(super) fn sidecars(&self) -> &'static [&'static str] {
+        if matches!(self.work, Work::File { dng: None, .. }) { &[XMP] } else { &[] }
+    }
+
+    /// What the files depend on, with the size and date of the files read to make them. Pixels in memory that are of an
+    /// older original are not used: the export decodes it as it is now, so that this says what the files are made from.
+    pub(super) fn made_from(&mut self) -> MadeFrom {
+        let mut k = self.recipe.clone();
+        let mut read = |path: &str| {
+            let now = FileStamp::read(path);
+            k.str(path).str(&format!("{now:?}"));
+            now
+        };
+        let proxy = match &mut self.work {
+            Work::Render(w) => {
+                let original = if let lightcraft_catalog::Source::File { path } = &w.job.origin { read(path) } else { None };
+                w.follow_original(original.as_ref());
+                // (the path as the render reads it)
+                if let Some(logo) = w.opts.watermark.as_ref().map(|w| w.image.trim()).filter(|image| !image.is_empty()) {
+                    read(logo);
+                }
+                // (an offline original is rendered from its Smart Preview, also when it is back since this was prepared)
+                let proxy = match w.job.source.in_memory() {
+                    Some(s) => s.from_proxy,
+                    None => match &w.job.source {
+                        crate::media::SourceRef::Smart { .. } => true,
+                        // (not known to be offline when this was prepared)
+                        crate::media::SourceRef::File { fallback, .. } => fallback.is_some() && original.is_none(),
+                        _ => false,
+                    },
+                };
+                // (one made again since the export has other pixels)
+                for preview in if proxy { w.smart_previews() } else { Vec::new() } {
+                    read(&preview.to_string_lossy());
+                }
+                // (an original that can't be reached doesn't say which version of it the pixels in memory are of)
+                if original.is_none() {
+                    let jobs = std::iter::once(&w.job).chain(&w.hdr_job);
+                    for stamp in jobs.filter_map(|job| job.source.in_memory()?.read_from.as_ref()) {
+                        k.str(&format!("{stamp:?}"));
+                    }
+                }
+                proxy
+            }
+            Work::File { path, .. } => {
+                read(path);
+                false
+            }
+            Work::Missing(_) => false,
+        };
+        MadeFrom { hash: k.finish(), proxy }
+    }
+
+    /// The original file this export reads; `None` when it renders from what is in memory or from a smart preview.
+    pub(super) fn original_read(&self) -> Option<&str> {
+        match &self.work {
+            Work::Render(r) => std::iter::once(&r.job).chain(&r.hdr_job).find_map(|job| match &job.source {
+                crate::media::SourceRef::File { path, .. } => Some(path.as_str()),
+                _ => None,
+            }),
+            Work::File { path, .. } => Some(path),
+            Work::Missing(_) => None,
+        }
+    }
+
+    /// A 16-bit or linear float render the GPU will attempt (not a device-profile soft proof, which
+    /// the CPU renders): the photos a batch can stage behind one render slot without serialising
+    /// CPU renders. A file that can carry transparency, exported to a format that keeps it, doesn't
+    /// count: if it has any, its render stays on the CPU (whether it has is only known once it is
+    /// decoded), and holding the slot would serialise it. A photo that is missing renders nothing, so it doesn't keep
+    /// the others from being staged.
+    pub(super) fn is_deep_render(&self) -> bool {
+        match &self.work {
+            Work::Render(w) => {
+                matches!(w.job.request.depth, OutputDepth::U16 | OutputDepth::F32Linear)
+                    && w.hdr_job.is_none()
+                    && !w.keeps_alpha
+                    && lightcraft_gpu::will_try(&w.job.request)
+            }
+            Work::File { .. } => false,
+            Work::Missing(_) => true,
+        }
+    }
+
+    pub(super) fn render_for_batch(
+        self,
+        before_develop: &mut dyn FnMut() -> Result<bool, String>,
+    ) -> Result<impl FnOnce() -> Result<Exported, String> + use<>, String> {
+        let w = match self.work {
+            Work::Render(w) => w,
+            Work::File { .. } => return Err("only a rendered export can be staged for encoding".into()),
+            Work::Missing(why) => return Err(why),
+        };
+        w.render(self.file_name, before_develop)
+    }
+
+    /// The finished pixels for a desktop clipboard. No encoded file, sidecar or metadata
+    /// leaves the renderer. Run on a worker under the same memory limit as a file export.
+    /// `None` as soon as `cancel` is set, including while waiting for the memory limit. The render
+    /// itself has no way to stop, so one that has begun finishes on its own thread, holding its
+    /// memory until then, and its pixels are dropped.
+    pub fn clipboard_image(self, cancel: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Result<Option<super::Rgba8>, String> {
+        use std::sync::atomic::Ordering;
+        use std::sync::mpsc::{RecvTimeoutError, channel};
+        let (tx, rx) = channel();
+        let flag = cancel.clone();
+        std::thread::Builder::new()
+            .name("lc-clipboard-render".into())
+            .spawn(move || {
+                let _ = tx.send(self.render_clipboard(&flag));
+            })
+            .map_err(|e| format!("could not start the render: {e}"))?;
+        loop {
+            match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                Ok(done) => return done,
+                Err(RecvTimeoutError::Timeout) if cancel.load(Ordering::Relaxed) => return Ok(None),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Err("the clipboard render stopped unexpectedly".into()),
+            }
+        }
+    }
+
+    fn render_clipboard(self, cancel: &std::sync::atomic::AtomicBool) -> Result<Option<super::Rgba8>, String> {
+        let Work::Render(work) = self.work else { return Err("only a rendered photo can be copied".into()) };
+        let RenderWork { mut job, opts, .. } = *work;
+        if opts.effective_depth() != OutputDepth::U8 || opts.effective_space() != super::OutputSpace::Srgb || opts.hdr_output() {
+            return Err("the clipboard needs an 8-bit sRGB photo".into());
+        }
+        let Some(_held) = crate::memory::export_gate().acquire_unless(self.weight, cancel) else { return Ok(None) };
+        crate::guard::catch("preparing a photo for the clipboard", || {
+            let logo = opts
+                .watermark
+                .as_ref()
+                .map(|wm| wm.image.trim())
+                .filter(|path| !path.is_empty())
+                .map(super::watermark::watermark_logo_checked)
+                .transpose()?;
+            // the clipboard image is opaque: transparency stays composited onto white
+            job.request.alpha = false;
+            let mut image = job.run().rendered?.image;
+            super::encoding::finish_8bit_in_place(&mut image, &opts, logo.as_deref());
+            Ok(Some(image))
+        })?
+    }
+
     pub fn run(self) -> Result<Exported, String> {
         let file_name = self.file_name;
         match self.work {
-            Work::Render(w) => {
-                let RenderWork { job, hdr_job, meta, opts, locations_unknown } = *w;
-                let result = job.run();
-                let r = result.rendered?;
-                let gpu_fallback = result.gpu_fallback;
-                let bytes = match hdr_job {
-                    Some(hj) => {
-                        let hr = hj.run().rendered?;
-                        let hdr = hr.deep.ok_or("the HDR render has no float samples")?;
-                        encode_gain_map_jpeg(&r.image, &hdr, &opts, meta.as_ref())?
-                    }
-                    None => encode_rendered(&r, &opts, meta.as_ref())?,
-                };
-                Ok(Exported {
-                    file_name,
-                    bytes,
-                    width: r.image.width,
-                    height: r.image.height,
-                    sidecars: Vec::new(),
-                    gpu_fallback,
-                    location_removed: locations_unknown.map(str::to_string),
-                })
-            }
-            Work::File { path, read, packet, dng, quality, lossy_edge, label, size, remove_location, locations_unknown } => {
+            Work::Missing(why) => Err(why),
+            Work::Render(w) => w.render(file_name, &mut || Ok(true))?(),
+            Work::File { path, read, packet, dng, infrared, offset, quality, lossy_edge, label, size, remove_location, locations_unknown } => {
+                // (as Convert to DNG does; said here, so the rest of a batch is still exported)
+                if infrared && dng.is_some() {
+                    return Err(format!(
+                        "{label}: a DNG of the raw data can't hold the Infrared camera look; export the rendered photo instead, or turn off Infrared camera look first"
+                    ));
+                }
                 let bytes = match &read {
                     Some(r) => r(&path)?,
                     None => std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?,
@@ -445,15 +879,20 @@ impl PreparedExport {
                         bytes,
                         width: size.0,
                         height: size.1,
-                        sidecars: vec![("xmp", packet.into_bytes())],
+                        sidecars: vec![(XMP, packet.into_bytes())],
                         gpu_fallback: None,
                         location_removed: locations_unknown.map(str::to_string),
+                        limit_quality: None,
+                        from_proxy: false,
+                        transparency_warning: None,
+                        exposure_warning: None,
                     });
                 };
                 if lightcraft_raw::probe(&bytes).is_none() {
                     return Err(format!("{label}: DNG export needs a raw photo"));
                 }
                 let mut raw = lightcraft_raw::decode(&bytes).map_err(|e| format!("{label}: {e}"))?;
+                let exposure_warning = (offset && crate::cmd::convert::camera_has_offset(&raw)).then_some(DNG_LOSES_OFFSET);
                 crate::camera_preview::with_starting_colour(&mut raw, &bytes);
                 drop(bytes);
                 let compression = match dng {
@@ -477,6 +916,10 @@ impl PreparedExport {
                     sidecars: Vec::new(),
                     gpu_fallback: None,
                     location_removed: locations_unknown.map(str::to_string),
+                    limit_quality: None,
+                    from_proxy: false,
+                    transparency_warning: None,
+                    exposure_warning,
                 })
             }
         }
@@ -498,15 +941,25 @@ pub enum DngCompression {
     Lossy,
 }
 
-/// The destination of a batch: a folder (with `ExportOptions::subfolder` and the conflict policy
-/// applied to each file together with its sidecars; with [`DestinationMode::SameAsOriginal`] each
-/// photo's own folder instead of `dir`), or one exact file path (single photo; an ordinary file
-/// already there is replaced). Either way a catalogued original (or its sidecar)
-/// is never written over: see [`crate::originals`].
+/// The destination of a batch: a folder (with `ExportOptions::subfolder`; with
+/// [`DestinationMode::SameAsOriginal`] each photo's own folder instead of `dir`), or one explicit
+/// file path (single photo). Both apply the conflict policy to the file and its sidecars;
+/// Unique may change the requested basename. A catalogued original or its sidecar is never
+/// written over: see [`crate::originals`].
 #[derive(Clone, Debug, Default)]
 pub struct Destination {
     pub dir: String,
     pub exact: Option<String>,
+}
+
+impl Destination {
+    /// An explicit path must never silently fall back to a generated name in another folder.
+    pub fn validate_count(&self, count: usize) -> Result<(), String> {
+        if self.exact.is_some() && count != 1 {
+            return Err("an export path requires exactly one photo (use dir for a batch)".into());
+        }
+        Ok(())
+    }
 }
 
 /// What happens after an export has written its files (Lightroom's Post-Processing): nothing, or
@@ -585,15 +1038,33 @@ impl AfterExport {
 }
 
 impl crate::Session {
+    /// What [`Self::after_export`] refuses other than another import holding Photos, checked without reserving
+    /// the import: an export that waits its turn is refused when it is asked for if it could never add to Photos,
+    /// and reserves the import only when it starts (issue #2965).
+    pub fn check_after_export(&self, o: &ExportOptions) -> Result<(), String> {
+        if !o.add_to_photos {
+            return Ok(());
+        }
+        if let Some(why) = apple_photos_unsupported() {
+            return Err(why.into());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.apple_photos.as_ref().ok_or_else(|| crate::apple_photos::unavailable().to_string())?;
+            crate::apple_photos::check_album(o.photos_album.trim())
+        }
+        #[cfg(target_arch = "wasm32")]
+        Err("Apple Photos is only available on macOS".into())
+    }
+
     /// What an export with `o` does after writing its files; an error, before anything is written,
     /// when it asks for Apple Photos and this platform or session has no way to reach it, or
     /// another import is reserved or running. For Photos the import slot is reserved from now on.
     pub fn after_export(&self, o: &ExportOptions) -> Result<AfterExport, String> {
+        // one list of refusals for both: an export that waits its turn is refused for the same reasons
+        self.check_after_export(o)?;
         if !o.add_to_photos {
             return Ok(AfterExport::default());
-        }
-        if let Some(why) = apple_photos_unsupported() {
-            return Err(why.into());
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -607,7 +1078,10 @@ impl crate::Session {
     }
 }
 
-/// Export `ids` in order ([`prepare_batch`] + [`run_batch`]), stopping at the first error.
+/// Export `ids` in order, stopping at the first error and recording the files already written.
+/// A boundary that can't be recorded doesn't fail the export: its files are written, so they are
+/// reported, and the record is logged (a change that was applied but not written stays queued, and
+/// is retried like any other).
 pub fn export_batch(
     session: &mut crate::Session,
     ids: &[lightcraft_catalog::PhotoId],
@@ -616,6 +1090,16 @@ pub fn export_batch(
     write: &mut dyn FnMut(&str, &[u8]) -> Result<(), String>,
     disk: super::Disk<'_>,
 ) -> Result<Vec<serde_json::Value>, String> {
+    // (refused here too, before preparing commits an edit in progress)
+    to.validate_count(ids.len())?;
+    // this export stops at the first error: one that is certain is refused before anything is written
+    if ids.iter().any(|id| session.catalog.photo(*id).is_none()) {
+        return Err("no such photo".into());
+    }
     let items = prepare_batch(session, ids, o)?;
-    run_batch(items, o, to, write, disk, true, &mut |_, _| true)
+    let PublishedBatch { files, history, .. } = run_batch_with_history(items, o, to, write, disk, true, &mut |_, _| true);
+    if let Err(e) = session.record_history_exports(history) {
+        log::warn!("export: the History boundaries of the written files were not saved: {e}");
+    }
+    files
 }

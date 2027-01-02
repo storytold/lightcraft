@@ -27,5 +27,17 @@ fn main() -> ExitCode {
     lightcraft_engine::logging::install("lightcraft-cli");
     // `std::io::stdout()`, not its lock: a writer thread (MCP) writes to the same stream.
     let code = lightcraft_cli::run(std::env::args_os(), &mut std::io::stdout(), &mut std::io::stderr());
+    // No GPU work starts from here on, and what is still inside the driver (on Windows, a DX12
+    // adapter lookup that outlived its deadline and went on on the CPU) gets a short, bounded
+    // time to leave before the process ends (#620, #6489). It can't be given up on, so past the
+    // wait the process ends anyway, as the desktop app does.
+    lightcraft_engine::gpu::begin_shutdown();
+    if !lightcraft_engine::gpu::wait_idle(GPU_EXIT_WAIT) {
+        eprintln!("lightcraft-cli: GPU work is still inside the driver after {}s; exiting anyway", GPU_EXIT_WAIT.as_secs());
+    }
     ExitCode::from(u8::try_from(code).unwrap_or(1))
 }
+
+/// How long the CLI waits for GPU work still in the driver before it ends (the desktop app's
+/// quit waits the same).
+const GPU_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);

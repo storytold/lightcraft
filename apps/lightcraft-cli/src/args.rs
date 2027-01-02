@@ -49,6 +49,11 @@ pub enum Command {
     /// List every develop control id with its range.
     Controls(ListArgs),
     /// Fit a colour profile per camera model from raw files and their embedded camera JPEGs.
+    ///
+    /// Reads Sony ARW and SR2, Nikon NEF and NRW, Fujifilm RAF, Canon CRW, CR2 and CR3, Panasonic and
+    /// Leica RW2, RWL and RAW, Olympus ORF, Pentax PEF, Samsung SRW, Epson ERF and Minolta MRW:
+    /// up to N files spread over the folders, pooled per model. Raws of a profiled model then take
+    /// their colour from the profile and only their tone from their own JPEG.
     Calibrate(CalibrateArgs),
     /// Time what culling a shoot costs on its own files.
     BenchCull(BenchCullArgs),
@@ -139,6 +144,9 @@ pub struct McpArgs {
     /// Also list one cmd_* tool per command (several hundred; by default commands run through command_run).
     #[arg(long)]
     pub command_tools: bool,
+    /// Permit MCP Trash commands, including explicit erasure on disks without Trash.
+    #[arg(long)]
+    pub allow_trash_files: bool,
     /// Accepted for old configs; the helper tools are now the default.
     #[arg(long)]
     pub compact: bool,
@@ -196,7 +204,7 @@ pub struct RenderArgs {
     /// JPEG, AVIF and JPEG XL quality.
     #[arg(long, value_name = "Q", default_value_t = 92, value_parser = clap::value_parser!(u8).range(1..=100))]
     pub quality: u8,
-    /// Any export option of `app.export`, repeatable (VALUE is JSON or a string), e.g. --opt colorSpace=displayP3 --opt bitDepth=16.
+    /// Any export option of `app.export` but a preset and those for the file's name and place, repeatable (VALUE is JSON or a string), e.g. --opt colorSpace=displayP3 --opt bitDepth=16.
     #[arg(long = "opt", value_name = "KEY=VALUE", value_parser = export_option)]
     pub opts: Vec<ExportOption>,
 }

@@ -1,10 +1,10 @@
-//! Stdio progress and cancellation between photos. The backend keeps its session on the
+//! Stdio progress and cancellation during Update preflight and between photos. The backend keeps its session on the
 //! serving thread; only stdin and stdout move to transport threads. Other calls wait in order.
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -45,6 +45,9 @@ fn read_input(input: impl BufRead, tx: Sender<Input>) {
         let _ = tx.send(Input::Line(Err(std::io::Error::other("MCP input thread panicked"))));
     }
 }
+
+/// How often an idle server looks whether a task that others wait for has ended.
+const PUMP_EVERY: Duration = Duration::from_millis(200);
 
 // Both normal service and a failed startup own process stdin until exit.
 static STARTED: AtomicBool = AtomicBool::new(false);
@@ -197,7 +200,7 @@ impl Server {
                             if wire.failed.load(Ordering::Acquire) {
                                 return Ok(());
                             }
-                            lock(&wire.inbox).recv().map_err(|_| std::io::Error::other("MCP input disconnected without EOF"))?
+                            self.next_input(&wire)?
                         }
                     };
                     let line = match line {
@@ -224,8 +227,22 @@ impl Server {
         })
     }
 
-    /// Called at photo boundaries, including completion. EOF finishes the pending export;
-    /// cancellation stops before the next photo. No file scan or output deletion is needed:
+    /// Wait for the next input. Meanwhile, tasks that wait for a running one start once it ends.
+    fn next_input(&mut self, wire: &Wire) -> std::io::Result<Input> {
+        let disconnected = || std::io::Error::other("MCP input disconnected without EOF");
+        while self.backend.pump() {
+            let next = lock(&wire.inbox).recv_timeout(PUMP_EVERY);
+            match next {
+                Ok(input) => return Ok(input),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Err(disconnected()),
+            }
+        }
+        lock(&wire.inbox).recv().map_err(|_| disconnected())
+    }
+
+    /// Called during Update preflight and at photo boundaries, including completion. EOF finishes the pending export.
+    /// Cancellation stops the scan or stops before the next photo. No output deletion is needed:
     /// the existing writer replaces each whole file atomically.
     pub(super) fn progress_hook(&self) -> Option<ProgressHook> {
         let wire = self.wire.clone()?;
@@ -292,7 +309,7 @@ impl Server {
                 let message = if done < total {
                     format!("Exporting {name} ({} of {total})", done.saturating_add(1))
                 } else {
-                    format!("Exported {total} photo(s)")
+                    format!("Processed {total} photo(s)")
                 };
                 let notification = json!({"jsonrpc":"2.0","method":"notifications/progress",
                     "params":{"progressToken":token,"progress":done,"total":total,"message":message}});
@@ -303,6 +320,8 @@ impl Server {
     }
 }
 
+#[cfg(test)]
+mod idle_tests;
 #[cfg(test)]
 mod shutdown_tests;
 

@@ -2,6 +2,7 @@
 //! highlight / shadow toning. Everything here is a per-channel gain or a small matrix, so the
 //! conversion stays within the host's instruction budget.
 
+use crate::rows::{LANES, Lane};
 use crate::{Params, color, finite};
 
 /// White-balance presets: fixed temperature / tint offsets for film stocks whose balance a
@@ -152,6 +153,8 @@ pub struct Colour {
     pub presat: f32,
     /// Mid-tone balance gains at full weight (red/cyan, green/magenta, blue/yellow).
     pub mids: [f32; 3],
+    /// The mid-tone balance of a monochrome conversion, applied to its grey (`mids` is neutral then).
+    grey_mids: [f32; 3],
     pub shadow_tint: [f32; 3],
     /// The matrix is not the identity.
     mixes: bool,
@@ -179,6 +182,9 @@ impl Colour {
         for (m, v) in mids.iter_mut().zip([p.mids_red, p.mids_green, p.mids_blue]) {
             *m = 1.0 + finite(v, 0.0).clamp(-50.0, 50.0) / 50.0 * 0.25;
         }
+        // A monochrome positive is reduced to its luminance after the colour stage, which would
+        // discard a mid-tone balance's hue: it acts on the grey instead ([`Colour::tint_grey`]).
+        let (mids, grey_mids) = if p.monochrome { ([1.0; 3], mids) } else { (mids, [1.0; 3]) };
         let mixes = recipe.matrix != Look::Neutral.recipe().matrix;
         let weighted = mids != [1.0; 3] || recipe.shadow_tint != [1.0; 3];
         let is_identity = gains == [1.0; 3] && !mixes && (presat - 1.0).abs() < 1e-6 && !weighted;
@@ -187,6 +193,7 @@ impl Colour {
             matrix: recipe.matrix,
             presat,
             mids,
+            grey_mids,
             shadow_tint: recipe.shadow_tint,
             mixes,
             weighted,
@@ -230,6 +237,62 @@ impl Colour {
         }
         p
     }
+
+    /// [`Colour::apply`] a lane at a time: the same arithmetic in the same order, with the choices outside
+    /// the loops so that they vectorise.
+    pub(crate) fn apply_lanes(&self, v: &mut [Lane; 3]) {
+        if self.is_identity {
+            return;
+        }
+        let [r, g, b] = v;
+        for ((r, g), b) in r.iter_mut().zip(g.iter_mut()).zip(b.iter_mut()) {
+            (*r, *g, *b) = (*r * self.gains[0], *g * self.gains[1], *b * self.gains[2]);
+        }
+        if self.mixes {
+            let m = &self.matrix;
+            for ((r, g), b) in r.iter_mut().zip(g.iter_mut()).zip(b.iter_mut()) {
+                let p = [*r, *g, *b];
+                *r = m[0][0] * p[0] + m[0][1] * p[1] + m[0][2] * p[2];
+                *g = m[1][0] * p[0] + m[1][1] * p[1] + m[1][2] * p[2];
+                *b = m[2][0] * p[0] + m[2][1] * p[1] + m[2][2] * p[2];
+            }
+        }
+        let mut y = [0.0f32; LANES];
+        for (((y, r), g), b) in y.iter_mut().zip(r.iter()).zip(g.iter()).zip(b.iter()) {
+            *y = color::luminance([*r, *g, *b]).max(0.0);
+        }
+        if !self.weighted {
+            for lane in [r, g, b] {
+                for (v, y) in lane.iter_mut().zip(&y) {
+                    *v = (y + (*v - y) * self.presat).max(0.0);
+                }
+            }
+            return;
+        }
+        let (mut mid, mut low) = ([0.0f32; LANES], [0.0f32; LANES]);
+        for ((mid, low), y) in mid.iter_mut().zip(low.iter_mut()).zip(&y) {
+            let yl = y.sqrt();
+            (*mid, *low) = (mids_weight(yl), lows_weight(yl, 0.35));
+        }
+        for (ch, lane) in [r, g, b].into_iter().enumerate() {
+            for (((v, y), mid), low) in lane.iter_mut().zip(&y).zip(&mid).zip(&low) {
+                let mut x = y + (*v - y) * self.presat;
+                x *= 1.0 + (self.mids[ch] - 1.0) * mid;
+                x *= 1.0 + (self.shadow_tint[ch] - 1.0) * low;
+                *v = x.max(0.0);
+            }
+        }
+    }
+
+    /// The grey `y` (a linear luminance) of a monochrome conversion with its mid-tone balance:
+    /// a neutral balance returns `y` in all three channels.
+    pub fn tint_grey(&self, y: f32) -> [f32; 3] {
+        if self.grey_mids == [1.0; 3] {
+            return [y; 3];
+        }
+        let w_mid = mids_weight(libm::sqrtf(y));
+        self.grey_mids.map(|m| (y * (1.0 + (m - 1.0) * w_mid)).max(0.0))
+    }
 }
 
 /// Highlight and shadow toning, applied to the encoded positive after the tone curve: a
@@ -255,6 +318,11 @@ impl Toning {
         let saturation = (1.0 + finite(p.saturation, 0.0).clamp(-50.0, 50.0) / 50.0).max(0.0);
         let is_identity = highs == [0.0; 3] && lows == [0.0; 3] && (saturation - 1.0).abs() < 1e-6;
         Self { highs, highs_reach: reach(p.highs_range), lows, lows_reach: reach(p.lows_range), saturation, is_identity }
+    }
+
+    /// The saturation after the curve, as a chroma factor (0..2).
+    pub(crate) fn saturation(&self) -> f32 {
+        self.saturation
     }
 
     /// One encoded RGB sample (0..1) toned and saturated, 0..1.

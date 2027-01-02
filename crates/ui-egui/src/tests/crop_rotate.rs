@@ -733,7 +733,8 @@ fn the_angle_field_reads_angles_as_people_type_them() {
     }
 }
 
-/// The Angle field writes an angle as the readout does: a sign on a turned angle.
+/// The Straighten value (the Crop panel's one angle control: the separate Angle field is gone) writes an angle as the
+/// readout does: a sign on a turned angle, two decimals.
 #[test]
 fn the_angle_field_writes_the_angle_like_the_readout() {
     let mut h = crop_tool();
@@ -741,9 +742,10 @@ fn the_angle_field_writes_the_angle_like_the_readout() {
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
     let texts = h.painted_text();
-    // the field's number follows its label (its "°" is painted on its own)
-    let field = texts.iter().position(|t| t == "Angle").and_then(|i| texts.get(i + 1));
-    assert_eq!(field.map(String::as_str), Some("+2.50"), "{texts:?}");
+    // the value's number is painted on its own (so is its "°"), beside the "Straighten" caption
+    assert!(texts.iter().any(|t| t == "Straighten"), "{texts:?}");
+    assert_eq!(texts.iter().filter(|t| *t == "+2.50").count(), 1, "the angle shows once in the panel: {texts:?}");
+    assert!(!texts.iter().any(|t| t == "Angle"), "no separate Angle field: {texts:?}");
 }
 
 /// Issue #731: the dimming outside a rotated crop box stays outside it. In the Photoshop style the
@@ -910,4 +912,41 @@ fn the_crop_shows_its_size_in_pixels_as_it_is_dragged() {
     h.settle(SETTLE);
     assert!(!has(&h, "cropSizeReadout"), "the readout goes once released");
     assert!(shown(&h, &size_of(&h)), "the panel keeps the size");
+}
+
+/// Another picture, landscape, took the place of a portrait photo's file (issue #7049): the Crop panel says the stored
+/// size is wrong once the file is decoded, and its button reloads the photo, after which the notice is gone.
+#[test]
+fn the_crop_panel_offers_to_reload_a_photo_whose_file_has_another_shape() {
+    let dir = std::env::temp_dir().join(format!("lc-ui-crop-wrong-size-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("DSC_0023.png");
+    let write = |w: usize, h: usize| {
+        let img = lightcraft_raster::Rgba8 { width: w, height: h, data: vec![[90, 120, 160, 255]; w * h] };
+        let bytes = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+    };
+    write(40, 60);
+    let mut session = lightcraft_engine::Session::new().with_fs();
+    session.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
+    write(60, 40);
+    let mut h = crop_tool_with(LightcraftApp::new(session, Services { png: None, ..Default::default() }));
+    assert!(has(&h, "notice:wrongSize"));
+    h.view.ctx.enable_accesskit();
+    h.step();
+    let tree = h.view.accesskit.as_ref().expect("an accessibility tree");
+    let said = tree.nodes.iter().map(|(_, n)| n).find(|n| n.label().or(n.value()).is_some_and(|l| l.starts_with("Wrong photo size: ")));
+    assert_eq!(said.and_then(|n| n.live()), Some(egui::accesskit::Live::Polite), "announced");
+    let r = h.request("ui.clickWidget", json!({"id": "button:reloadWrongSize"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let start = std::time::Instant::now();
+    while has(&h, "notice:wrongSize") && start.elapsed() < SETTLE {
+        h.settle(SETTLE);
+    }
+    assert!(!has(&h, "notice:wrongSize"), "gone once the photo is reloaded");
+    let id = h.app.session.active().expect("a photo");
+    let p = h.app.session.catalog.photo(id).expect("the photo");
+    assert_eq!((p.width, p.height), (60, 40));
+    let _ = std::fs::remove_dir_all(dir);
 }
