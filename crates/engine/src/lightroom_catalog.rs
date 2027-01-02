@@ -1961,10 +1961,12 @@ fn has_stored_size(p: &Photo, src: &CatalogPhoto) -> bool {
 /// Whether the size of `p` is to be turned for `src`'s orientation: `p` is a record made from its catalog row alone (in
 /// `made`), or a virtual copy of one, and its size is not yet the upright one. That is the stored size when the row turns
 /// the photo a quarter, and the stored size turned when a later row of the file does not (an earlier row turned the
-/// record). A file that was read gave its own size, which the catalog's orientation says nothing about.
+/// record). A file that was read (by this import, or by Reload from Disk since: the record then has a content hash or
+/// a file size) gave its own size, which the catalog's orientation says nothing about.
 fn needs_turn(p: &Photo, src: &CatalogPhoto, made: [&HashSet<PhotoId>; 2]) -> bool {
     let unread = |id| made.iter().any(|set| set.contains(&id));
-    if p.width == p.height || !(unread(p.id) || p.copy_of.is_some_and(unread)) {
+    let read = p.content_hash.is_some() || p.file_size != 0;
+    if p.width == p.height || read || !(unread(p.id) || p.copy_of.is_some_and(unread)) {
         return false;
     }
     let size = (i64::from(p.width), i64::from(p.height));

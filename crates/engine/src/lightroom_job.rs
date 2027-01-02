@@ -1172,6 +1172,32 @@ mod tests {
         }
     }
 
+    /// A record whose file Reload from Disk has read between two batches keeps the size the file gave it, whatever a
+    /// later row of the file says (#7647).
+    #[test]
+    fn a_later_row_does_not_turn_the_size_reload_wrote() {
+        let row = |id| photo(id, "/missing/reloaded.jpg", &[("orientation", "DA".into()), ("fileWidth", 20.into()), ("fileHeight", 10.into())]);
+        let mut s = crate::Session::new();
+        let rows = [row(1), row(2)];
+        let mut import = LightroomImport::begin(&s, start_with_photos(&s, empty_data(), &rows, 2)).unwrap();
+        let [first, second] = rows;
+        let b = batch(&s, vec![first]);
+        import.commit(&mut s, b).unwrap();
+        let id = s.catalog.photos().next().unwrap().id;
+        assert_eq!((s.catalog.photo(id).unwrap().width, s.catalog.photo(id).unwrap().height), (10, 20));
+        // Reload from Disk reads the file at the catalog's stored size
+        s.commit(
+            "Reload from Disk",
+            Op::SetContent { id, width: 20, height: 10, file_size: 5, content_hash: None, preview_only: None, preview_checked: String::new() },
+        )
+        .unwrap();
+        let b = batch(&s, vec![second]);
+        import.commit(&mut s, b).unwrap();
+        import.finish(&mut s, true).unwrap();
+        let p = s.catalog.photo(id).unwrap();
+        assert_eq!((p.width, p.height), (20, 10));
+    }
+
     #[test]
     fn undo_of_many_batches_replays_from_the_log() {
         let (dir, _) = catalog_with_original("undo-many-batches");
