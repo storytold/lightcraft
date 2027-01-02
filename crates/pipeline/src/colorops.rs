@@ -36,26 +36,26 @@ pub enum ColorInput {
 
 /// OkLCh from mean OkLab over a 3×3 footprint of the SDR proxy, at normalized photo coordinates.
 /// Sample in working space before output gamut mapping, encoding and dithering.
-pub fn sample(
-    src: &lightcraft_raster::Rgb32f,
+pub fn sample<'s>(
+    src: impl Into<crate::Src<'s>>,
     info: &crate::SourceInfo,
     settings: &DevelopSettings,
     pos: lightcraft_geom::Point,
     input: ColorInput,
 ) -> Result<[f32; 3], String> {
-    sample_target(src, info, settings, pos, Target::Color(input))
+    sample_target(src.into(), info, settings, pos, Target::Color(input))
 }
 
 /// [`sample`] for the colour entering Color Grading, with the photo's other colour tools applied.
 /// Imported looks contribute their edits in colour, including the mixer. Built-in monochrome profiles use the
 /// default colour profile for this sample. Grading and black & white conversion are left out.
-pub fn sample_grading(
-    src: &lightcraft_raster::Rgb32f,
+pub fn sample_grading<'s>(
+    src: impl Into<crate::Src<'s>>,
     info: &crate::SourceInfo,
     settings: &DevelopSettings,
     pos: lightcraft_geom::Point,
 ) -> Result<[f32; 3], String> {
-    sample_target(src, info, settings, pos, Target::Grading)
+    sample_target(src.into(), info, settings, pos, Target::Grading)
 }
 
 /// What [`sample_target`] reads: a public [`ColorInput`], or the input to Color Grading.
@@ -66,7 +66,7 @@ enum Target {
 }
 
 fn sample_target(
-    src: &lightcraft_raster::Rgb32f,
+    src: crate::Src<'_>,
     info: &crate::SourceInfo,
     settings: &DevelopSettings,
     pos: lightcraft_geom::Point,
@@ -84,9 +84,9 @@ fn sample_target(
         effective.to_mut().profile.id = "lc.color".into();
     }
     let rendition = crate::settings_for(&effective, &req);
-    crate::check_brush_budget(src, info, &rendition, &req)?;
-    let plan = crate::plan(src, info, &rendition, &req);
-    let p = crate::prepare_for_finish(src, info, &plan, &req);
+    crate::check_brush_budget(src.image(), info, &rendition, &req)?;
+    let plan = crate::plan_with(src, info, &rendition, &req, true);
+    let p = crate::prepare_for_finish(src.image(), info, &plan, &req);
     let (w, h) = (plan.w, plan.h);
     let mut resolved = plan.settings;
     // An imported look can set B&W treatment. Build the colour stages with its other edits still applied.
@@ -100,7 +100,7 @@ fn sample_target(
         image_size: (w, h),
         px_per_long: p.px_per_long,
         air_pre: p.air,
-        hs_range: p.hs_range,
+        hs_range: p.hs_range.clone(),
         space: req.space,
         draft: req.quality == crate::Quality::Draft,
         profile_look_applied: plan.profile_look_applied,

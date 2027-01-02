@@ -1694,7 +1694,7 @@ fn overlay_alphas_all_caps_masks_and_reuses_or_evaluates_planes() {
     let p = crate::plan(&src, &info, &s, &req);
     let sampled = Arc::new(p.frame.sample(&src, p.w, p.h));
     let mut planes = crate::local::Planes::default();
-    let mut prep = crate::local::prepare(sampled, &p, req.quality, &mut planes, None);
+    let mut prep = crate::local::prepare(sampled, &info, &p, req.quality, &mut planes, None);
     assert_eq!(prep.masks.len(), 3);
     assert!(crate::overlay_alphas_all(crate::Overlay::None, &p, &prep).is_none());
 

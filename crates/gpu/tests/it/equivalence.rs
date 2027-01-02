@@ -1833,6 +1833,11 @@ fn default_tone_matches() {
     let mut h = v22();
     h.hdr.enabled = true;
     check("V22 default curve, HDR", &src, &plain, &h, &req);
+    // V58's darkest tones, in a dark frame
+    let dark = Arc::new(src.map(|c| c.map(|v| v / 64.0)));
+    let v58 = DevelopSettings { process: Process::V58.version(), ..Default::default() };
+    check("V58 default curve", &dark, &plain, &v58, &req);
+    check("V58 default curve, offset", &dark, &shifted, &v58, &req);
     // process V49 adds an offset measured later
     let later = SourceInfo { default_tone_later: 0.35, ..plain };
     let mut v49 = DevelopSettings { process: Process::V49.version(), ..Default::default() };
@@ -1901,6 +1906,48 @@ fn hs_range_matches() {
     check("V22 Highlights +60, Shadows, Exposure", &src, &raw, &s, &req);
     let win = RenderRequest { window: Some(lightcraft_pipeline::PixelWindow { x: 200, y: 120, w: 320, h: 240 }), ..req };
     check("V22 Highlights in a window", &src, &raw, &s, &win);
+}
+
+/// Process V58's Shadows relative to the frame, read through its small plane: both directions, with Highlights, Exposure,
+/// Dehaze and Shadows in a mask, in a window and at a zoom.
+#[test]
+fn hs_range_shadows_match() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(0, 960, 640);
+    let raw = SourceInfo { raw: true, ..Default::default() };
+    let req = RenderRequest::fit(720, 720);
+    let mut s = DevelopSettings { process: Process::V58.version(), ..Default::default() };
+    s.light.shadows = 100.0;
+    check("V58 Shadows +100", &src, &raw, &s, &req);
+    s.light.shadows = -100.0;
+    check("V58 Shadows -100", &src, &raw, &s, &req);
+    s.light.shadows = 70.0;
+    s.light.highlights = -50.0;
+    s.light.exposure = 0.7;
+    s.effects.dehaze = 20.0;
+    check("V58 Shadows, Highlights, Exposure, Dehaze", &src, &raw, &s, &req);
+    // (Exposure compresses a rendered source towards white)
+    check("V58 Shadows, Highlights, Exposure, Dehaze, rendered source", &src, &SourceInfo::default(), &s, &req);
+    s.masks = vec![Mask {
+        components: vec![MaskComponent {
+            name: None,
+            op: MaskOp::Add,
+            invert: false,
+            shape: MaskShape::Linear { start: Point::new(0.5, 0.0), end: Point::new(0.5, 0.9) },
+        }],
+        adjust: lightcraft_develop::LocalAdjustments { exposure: 0.5, shadows: 40.0, ..Default::default() },
+        ..Default::default()
+    }];
+    check("V58 Shadows, in a mask too", &src, &raw, &s, &req);
+    let zoomed = RenderRequest::fit(3600, 3600);
+    for (req, window) in [
+        (req, lightcraft_pipeline::PixelWindow { x: 400, y: 240, w: 320, h: 240 }),
+        (zoomed, lightcraft_pipeline::PixelWindow { x: 1500, y: 900, w: 400, h: 300 }),
+    ] {
+        check("V58 Shadows in a window", &src, &raw, &s, &RenderRequest { window: Some(window), ..req });
+    }
 }
 
 /// Issue #632: the Highlights / Shadows base of each process (V1: the edge-aware filter of log

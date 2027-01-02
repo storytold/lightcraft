@@ -8,7 +8,8 @@
 //! in stops, applied hue preserving on linear ProPhoto channels ([`rgb_tone`]). The curve is fitted to a chart
 //! without a baseline exposure, and raws of other formats need an exposure offset per camera: [`camera_ev`] holds
 //! the offsets measured on photos, and other cameras get none. Offsets measured since then apply from a later process
-//! ([`camera_ev_later`]), so photos already edited keep their look.
+//! ([`camera_ev_later`]), so photos already edited keep their look. From process V58 the darkest tones are no longer
+//! black ([`grey_of_photos`]).
 
 use crate::SourceInfo;
 use crate::default_tone_model as m;
@@ -51,7 +52,8 @@ fn offset(table: &[(&str, &str, f32)], make: &str, model: &str) -> f32 {
 /// The default curve of `info` under `s`: from process V22, for a raw whose profile has no tone curve. From V18 for one
 /// whose own fit was discarded ([`SourceInfo::fit_discarded`]), which has no other base contrast.
 pub fn for_source(s: &DevelopSettings, info: &SourceInfo) -> Option<CameraTone> {
-    curve(source_ev(s, info)?)
+    let ev = source_ev(s, info)?;
+    if s.process.process() >= Process::V58 { curve_of_photos(ev) } else { curve(ev) }
 }
 
 /// The exposure offset in stops of `info`'s default curve under `s`; `None` where the raw doesn't use that curve.
@@ -61,21 +63,43 @@ pub fn source_ev(s: &DevelopSettings, info: &SourceInfo) -> Option<f32> {
     Some(if uses_later_ev(s) { ev + info.default_tone_later } else { ev })
 }
 
+/// Process V58's darkest tones (`docs/default-tone.md`, "The darkest tones"). The reference takes a black point off each
+/// picture, about half of the light in its own darkest part, and the curve fitted to the chart holds what the chart itself
+/// lost: about 0.0011 of its darkest step at 0.002. The photos measured reach far deeper and lose about 0.0002, so for them
+/// the curve reads this much more light in the shadows, half as much at `TOE_FADE` and hardly any near white.
+const TOE_LIGHT: f32 = 0.0009;
+const TOE_FADE: f32 = 0.06;
+/// Below `TOE_JOIN`, where the chart says little, it runs straight to black at `TOE_BLACK`, 8.9 stops below middle grey.
+const TOE_JOIN: f32 = 0.0062;
+const TOE_BLACK: f32 = 0.000_377;
+
 /// The fitted curve with the scene shifted by `ev` stops: 32 knots, evenly spaced in stops over the fitted range.
 /// Below the first knot the curve runs straight to black; past the last it rolls off into white
 /// ([`CameraTone::apply_rolloff`]).
 pub fn curve(ev: f32) -> Option<CameraTone> {
+    CameraTone::new(knots(ev, grey)?)
+}
+
+/// [`curve`] from process V58, which keeps the darkest tones ([`grey_of_photos`]).
+pub fn curve_of_photos(ev: f32) -> Option<CameraTone> {
+    let mut knots = knots(ev, grey_of_photos)?;
+    // (straight from black to past the second knot, so the first can sit at the black point)
+    knots[0] = [TOE_BLACK / 2f32.powf(ev), 0.0];
+    CameraTone::new(knots)
+}
+
+/// 32 knots of the grey curve `tone`, evenly spaced in stops over the fitted range, with the scene shifted by `ev` stops.
+fn knots(ev: f32, tone: fn(f32) -> f32) -> Option<[[f32; 2]; 32]> {
     if !ev.is_finite() {
         return None;
     }
     let gain = 2f32.powf(ev);
     let ln2 = std::f32::consts::LN_2;
     let (x0, x1) = (m::STOPS.0 as f32 * ln2, m::STOPS.1 as f32 * ln2);
-    let knots: [[f32; 2]; 32] = std::array::from_fn(|i| {
+    Some(std::array::from_fn(|i| {
         let x = (x0 + (x1 - x0) * i as f32 / 31.0).exp();
-        [x / gain, grey(x).min(0.9995)]
-    });
-    CameraTone::new(knots)
+        [x / gain, tone(x).min(0.9995)]
+    }))
 }
 
 /// The fitted curve's output at chart value `x`: a monotone curve through [`m::KNOTS`], evenly spaced in stops from
@@ -90,6 +114,12 @@ fn grey(x: f32) -> f32 {
     });
     let stops = f64::from(x).max(2f64.powf(m::STOPS.0)).log2();
     curve.eval(stops) as f32
+}
+
+/// [`grey`] from process V58, for photos, which reach deeper than the chart ([`TOE_LIGHT`]).
+fn grey_of_photos(x: f32) -> f32 {
+    let lit = |x: f32| grey(x + TOE_LIGHT / (1.0 + x / TOE_FADE));
+    if x < TOE_JOIN { lit(TOE_JOIN) * ((x - TOE_BLACK) / (TOE_JOIN - TOE_BLACK)).max(0.0) } else { lit(x) }
 }
 
 /// The base tone, hue preserving: `tone` on the largest and smallest channel in linear ProPhoto, the middle
@@ -171,6 +201,19 @@ mod tests {
     }
 
     #[test]
+    fn from_v58_the_darkest_tones_are_not_black() {
+        let info = SourceInfo { raw: true, default_tone: Some(0.0), ..Default::default() };
+        let at = |p: Process| for_source(&DevelopSettings { process: p.version(), ..Default::default() }, &info).unwrap();
+        let (old, new) = (at(Process::V53), at(Process::V58));
+        // the chart's darkest step was black
+        assert!(old.apply(0.002) < 1e-6 && new.apply(0.002) > 4e-4 && new.apply(0.001) > 1e-4, "{}", new.apply(0.002));
+        // the curve still reaches black, rises without a jump, and is the old one from the middle tones up
+        let xs: Vec<f32> = (0..=80).map(|i| 2f32.powf(-11.0 + 5.0 * i as f32 / 80.0)).collect();
+        assert!(new.apply(2e-4) == 0.0 && xs.windows(2).all(|w| (0.0..2.0 * (w[1] - w[0])).contains(&(new.apply(w[1]) - new.apply(w[0])))));
+        assert!([0.1, 0.18, 0.5, 0.9].iter().all(|&x| (new.apply(x) / old.apply(x) - 1.0).abs() < 0.01));
+    }
+
+    #[test]
     fn camera_offsets_are_by_make_and_model() {
         // matching ignores case and surrounding spaces, and tells measured bodies apart (whatever their values)
         assert_eq!(camera_ev("PANASONIC ", "dc-s9"), camera_ev("Panasonic", "DC-S9"));
@@ -199,6 +242,7 @@ mod tests {
         }
         assert_eq!(mid(49, &info), curve(ev).map(|c| c.apply(0.1)));
         assert!(mid(49, &info) > mid(41, &info));
+        assert_eq!(mid(58, &info), curve_of_photos(ev).map(|c| c.apply(0.1)), "V58's curve keeps it");
         // it is only a shift of the default curve: a raw on another tone gets nothing from it
         assert!(mid(49, &SourceInfo { default_tone: None, ..info }).is_none());
     }

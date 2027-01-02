@@ -2659,6 +2659,125 @@ fn sharpening_does_not_pull_hidden_white_into_edges() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Review of #6877: Shadows follows the photo's own colours, not the white that transparency is flattened onto. How transparent
+/// one band is leaves the opaque ones alone, with the transparency kept and without, and while a smart preview stands in for the
+/// photo. The transparency is kept itself.
+#[test]
+fn shadows_does_not_follow_how_transparent_a_part_of_the_photo_is() {
+    let dir = temp_dir("export-alpha-shadows");
+    // four grey bands: the second one of the export with and without Shadows, and how opaque the last is there
+    let export = |last: u8, format: &str, offline: bool| {
+        let src = dir.join(format!("bands-{last}.png"));
+        let img = lightcraft_raster::Rgba8::from_fn(400, 100, |x, _| {
+            let grey = [4, 25, 124, 124][x / 100];
+            [grey, grey, grey, if x < 300 { 255 } else { last }]
+        });
+        std::fs::write(&src, lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &Default::default()).unwrap()).unwrap();
+        let mut s = Session::new().with_fs();
+        s.media.smart_dir = Some(dir.join("Smart Previews"));
+        s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+        let id = s.catalog.photos().next().unwrap().id;
+        if offline {
+            assert_eq!(s.execute("library.smartPreviews", &json!({"id": id.0})).unwrap()["built"], 1);
+            std::fs::remove_file(&src).unwrap();
+            s.media.forget(id);
+        }
+        [0, 100].map(|shadows| {
+            s.execute("develop.set", &json!({"ids": [id.0], "control": "light.shadows", "value": shadows})).unwrap();
+            let e = export_photo(&mut s, id, &ExportOptions::from_json(&json!({"format": format})), 1).unwrap();
+            let px = lightcraft_codecs::decode(&e.bytes, Default::default()).unwrap().to_srgb8();
+            (px.get(150, 50)[1], px.get(350, 50)[3])
+        })
+    };
+    std::fs::create_dir(dir.join("Smart Previews")).unwrap();
+    let [(off, _), (opaque, _)] = export(255, "png", false);
+    assert!(opaque > off + 2, "Shadows lifts the second band from {off} to {opaque}");
+    let [_, (kept, alpha)] = export(64, "png", false);
+    assert!(kept.abs_diff(opaque) <= 1 && alpha.abs_diff(64) <= 1, "{kept}, not {opaque}, and alpha {alpha}, not 64");
+    let [_, (flat, _)] = export(64, "jpeg", false);
+    assert!(flat.abs_diff(opaque) <= 2, "flattened: {flat}, not {opaque}");
+    let [(from, _), (to, gone)] = export(64, "png", true);
+    assert!((to - from).abs_diff(opaque - off) <= 1 && gone == 255, "offline: from {from} to {to}, not {off} to {opaque}, and alpha {gone}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Review of #6877: thumbnails, previews and smart previews of a raw are developed from blocks of its photosites and large exports
+/// from each of them. That brings out small clipped lights differently and leaves out a last row that fills no block. Shadows lifts
+/// the rest of the photo as far in all of them, and about as far as the export's own pixels ask for.
+#[test]
+fn shadows_lifts_a_raw_as_far_in_a_preview_as_in_an_export() {
+    use crate::media::{SourceLevel, SourceRef};
+    use lightcraft_pipeline::{OutputDepth, OutputSpace};
+    let dir = temp_dir("export-raw-shadows");
+    std::fs::create_dir(dir.join("Smart Previews")).unwrap();
+    // by how much Shadows lifts a part of a raw (its edges as shares of the photo) in a thumbnail, a preview, an export, an export
+    // that measures its own pixels, and a smart preview
+    let lifts = |name: &str, (w, h): (usize, usize), sample: fn(usize, usize) -> u16, across: [f64; 2], down: [f64; 2]| {
+        let raw = dir.join(name);
+        let data = (0..w * h).map(|i| sample(i % w, i / w)).collect();
+        std::fs::write(&raw, crate::tests_xmp::synthetic_dng_of(w, h, "RGGB", data, None, Default::default())).unwrap();
+        let mut s = Session::new().with_fs();
+        s.media.smart_dir = Some(dir.join("Smart Previews"));
+        s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+        let id = s.catalog.photos().next().unwrap().id;
+        assert_eq!(s.execute("library.smartPreviews", &json!({"id": id.0})).unwrap()["built"], 1);
+        let mean = |shot: lightcraft_pipeline::Rendered| {
+            let img = shot.image;
+            let at = |edges: [f64; 2], size: usize| edges.map(|e| (e * size as f64).round() as usize);
+            let ([x0, x1], [y0, y1]) = (at(across, img.width), at(down, img.height));
+            let px = (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y)));
+            px.map(|(x, y)| f64::from(img.get(x, y)[1])).sum::<f64>() / ((y1 - y0) * (x1 - x0)) as f64
+        };
+        let set = |s: &mut Session, shadows: i32| {
+            s.execute("develop.set", &json!({"ids": [id.0], "control": "light.shadows", "value": shadows})).unwrap();
+        };
+        let [off, on] = [0, 100].map(|shadows| {
+            set(&mut s, shadows);
+            let mut own = s.export_job(id, 1600, 1600, OutputSpace::Srgb, OutputDepth::U8).unwrap();
+            let mut full = own.source.load_source().unwrap();
+            assert!(full.info.as_mut().unwrap().metering.take().is_some());
+            own.source = SourceRef::Loaded(Box::new(full));
+            let shots = [
+                s.render_now(id, 512, 512).unwrap(),
+                s.render_now(id, 1600, 1600).unwrap(),
+                s.render_export(id, 1600, 1600, OutputSpace::Srgb, OutputDepth::U8).unwrap(),
+                own.run().rendered.unwrap(),
+            ];
+            for level in [SourceLevel::Thumb, SourceLevel::Preview, SourceLevel::Full] {
+                assert!(s.media.has_source(id, level), "{level:?} is decoded");
+            }
+            shots.map(mean)
+        });
+        std::fs::remove_file(&raw).unwrap();
+        s.media.forget(id);
+        let offline = [0, 100].map(|shadows| {
+            set(&mut s, shadows);
+            mean(s.render_now(id, 1600, 1600).unwrap())
+        });
+        let ([thumb, preview, full, own], smart) = (std::array::from_fn(|i| on[i] - off[i]), offline[1] - offline[0]);
+        let near = |lift: f64| (lift - full).abs() < 0.25;
+        assert!(near(thumb) && near(preview) && near(smart), "{name}: lifted by {thumb}, {preview}, {full} and {smart}");
+        (full, own)
+    };
+    // a dark ramp, and right of it an almost black half with single clipped photosites
+    let glitter = |x: usize, y: usize| match (x < 2400, x % 7 == 0 && y % 5 == 0) {
+        (true, _) => 270 + (x * 1500 / 4800) as u16,
+        (false, true) => 16000,
+        (false, false) => 262,
+    };
+    let (full, own) = lifts("glitter.dng", (4800, 800), glitter, [0.0, 1.0 / 3.0], [0.0, 1.0]);
+    assert!(own > 2.0 && (full - own).abs() < 0.25 * own, "{full}, but {own} by its own pixels");
+    // an even sky over a dark foreground, and a bright segment in the last row only
+    let strip = |x: usize, y: usize| match (y < 48, y == 102 && x < 600) {
+        (true, _) => 4000,
+        (false, true) => 16000,
+        (false, false) => 280 + (x / 120) as u16,
+    };
+    let (full, own) = lifts("strip.dng", (4800, 103), strip, [0.5, 1.0], [0.6, 0.85]);
+    assert!(full > 2.0 && own > 2.0 * full, "the last row alone turns {full} into {own}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Review of #2976: a transparency plane that does not fit the source's pixels fails the export
 /// with an error; the file is never written as flattened RGB in its place.
 #[test]

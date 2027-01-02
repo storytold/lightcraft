@@ -19,6 +19,11 @@ pub fn enabled(info: &SourceInfo, s: &DevelopSettings) -> bool {
     s.profile.camera_local_tone && info.raw && info.local_tone.is_some()
 }
 
+/// The map that the render applies, by its number ([`crate::local::id_of`]); `None` where it applies none.
+pub(crate) fn id(info: &SourceInfo, s: &DevelopSettings) -> Option<u64> {
+    info.local_tone.as_ref().filter(|_| enabled(info, s)).map(crate::local::id_of)
+}
+
 /// Multiply the resampled, not yet white-balanced source `img` (the output frame of `p`) by the
 /// local tone gain at each pixel. Blank canvas (outside a lens / perspective warp) is left alone.
 pub fn apply(img: &mut Rgb32f, info: &SourceInfo, p: &Plan<'_>) {

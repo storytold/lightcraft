@@ -358,6 +358,11 @@ impl<'a> Starting<'a> {
         camera.deferred.then(|| Starting { table: camera.hue_sat.as_deref().and_then(HueSat::new), wb })
     }
 
+    /// [`Self::new`] for the pixels of `info`'s source under the white balance of `s`.
+    pub(crate) fn of(s: &DevelopSettings, info: &'a crate::SourceInfo) -> Option<Starting<'a>> {
+        Starting::new(info.camera_rgb.as_deref()?, Rebalance::new(s, info))
+    }
+
     /// White-balanced pixel `c` (before exposure) as the plain decode has it at the same white balance.
     #[inline]
     pub fn apply(&self, c: [f32; 3]) -> [f32; 3] {
@@ -370,6 +375,12 @@ impl<'a> Starting<'a> {
 /// them there: clipping one changes the camera colour the look recovers.
 pub fn keeps_negatives(info: &crate::SourceInfo) -> bool {
     info.camera_rgb.as_ref().is_some_and(|c| c.deferred)
+}
+
+/// What a decode for a look left out, for the keys of what is made from its pixels (`None`: nothing): they are rendered
+/// another way than the same pixels of a plain decode (review on #6877).
+pub(crate) fn deferred_id(info: &crate::SourceInfo) -> Option<u64> {
+    info.camera_rgb.as_ref().filter(|c| c.deferred).map(crate::local::id_of)
 }
 
 /// Whether rendering `s` against `info` needs the CPU: a measured look, or a source decoded for one, whose starting
@@ -864,19 +875,77 @@ mod tests {
         unregister("look:test/kept");
     }
 
+    /// Blue light in a photo decoded for a look may have no luminance in Rec.2020, but it has a mean, which Shadows reads:
+    /// Dehaze leaving zero takes nothing of its lift away, and a mask's Exposure moves it as it moves other colours,
+    /// whether a look renders the photo, half of one or none. Nor does a strong Dehaze move the photo's light by what little
+    /// luminance it gives that blue.
+    #[test]
+    fn shadows_reads_blue_light_without_luminance() {
+        register(look_of("look:test/blue", |lab| [(lab[0] / 15.0 + lab[2].abs() / 60.0).clamp(0.0, 1.0); 3]));
+        // a bright sky, dark grey, and blue light of falling brightness, whose luminance crosses 0 from left to right
+        let photo = lightcraft_raster::Rgb32f::from_fn(96, 64, |x, y| match y {
+            0..24 => [0.4; 3],
+            24..44 => [0.002; 3],
+            _ => [0.02, 0.12, 0.60].map(|v| 0.25 * ((44.0 - y as f32) / 2.5).exp2() * (v + 0.06 * x as f32 / 96.0)),
+        });
+        let (decoded, facts) = decoded_for_a_look(&photo, None);
+        let info = raw_info(Some(facts));
+        let edit = |id: &str, amount: f64, dehaze: f64, shadows: f64| {
+            let mut s = bare(id, amount);
+            (s.effects.dehaze, s.light.shadows) = (dehaze, shadows);
+            s
+        };
+        for (id, amount) in [("lc.color", 100.0), ("look:test/blue", 50.0), ("look:test/blue", 100.0)] {
+            let shot = |dehaze: f64, shadows: f64| rgba(&decoded, &info, &edit(id, amount, dehaze, shadows));
+            let lifted = shot(0.0, 100.0);
+            assert!(worst(&lifted, &shot(0.0, 0.0)) > 5, "{id} {amount}: Shadows lifts");
+            for dehaze in [-1.0, 1.0] {
+                let far = worst(&shot(dehaze, 100.0), &lifted);
+                assert!(far <= 2, "{id} {amount}, dehaze {dehaze}: {far} levels apart");
+            }
+            let mut s = edit(id, amount, 0.0, 100.0);
+            s.masks.push(masked(lightcraft_develop::LocalAdjustments { exposure: 2.0, ..Default::default() }));
+            let blue = |img: &[u8], y: usize| img[(y * 96 + 10) * 4 + 2];
+            // (five rows up the photo is two stops brighter)
+            let (got, want) = (blue(&rgba(&decoded, &info, &s), 57), blue(&lifted, 52));
+            assert!(got.abs_diff(want) <= 4, "{id} {amount}, two stops brighter: {got}, not {want}");
+        }
+        let light = |dehaze: f64| {
+            let s = edit("lc.color", 100.0, dehaze, 100.0);
+            let frame = crate::frame_for(&decoded, &info, &s, true);
+            {
+                let whole = crate::local::Measured { frame: &frame, size: (96, 64), whole: true, shown: true, straight: false, haze: None };
+                crate::local::frame_range((&decoded).into(), &info, &s, whole).unwrap().light.unwrap().light
+            }
+        };
+        assert!((light(100.0) - light(0.0)).abs() < 1.0, "the light: {} and {} stops", light(100.0), light(0.0));
+        unregister("look:test/blue");
+    }
+
     /// The starting look of a photo decoded for a look, at amount 0 or with no look, is what the plain decode renders,
-    /// under a mask and at another white balance too, and for colours outside Rec.2020.
+    /// under a mask, at another white balance and with global Shadows too, and for colours outside Rec.2020. Shadows reads
+    /// the light of the whole photo and the tones around each pixel: blue light with no luminance in Rec.2020 must not move
+    /// the light for a grey far from it, nor leave an edge around itself (review on #6877).
     #[test]
     fn the_starting_look_matches_the_plain_decode_under_edits() {
         use lightcraft_develop::{LocalAdjustments, WbMode};
         // dark colours turn one way and bright ones the other, so what the table does depends on the level it sees
         let data = (0..2 * 4 * 3).map(|i| [if i < 12 { 14.0 } else { -14.0 }, if i < 12 { 1.2 } else { 0.8 }, 1.0]).collect();
         let table = Arc::new(HsvTable { hue_divisions: 4, sat_divisions: 3, val_divisions: 2, data, srgb_value: true });
-        let (decoded, facts) = decoded_for_a_look(&camera_picture(), Some(table.clone()));
         let hue_sat = HueSat::new(&table).unwrap();
-        let plain = decoded.map(|c| hue_sat.apply(c).map(|v| v.max(0.0)));
-        let plain_info = raw_info(Some(CameraRgb { deferred: false, ..facts.clone() }));
-        let look_info = raw_info(Some(facts));
+        let decodes = |picture: &lightcraft_raster::Rgb32f| {
+            let (decoded, facts) = decoded_for_a_look(picture, Some(table.clone()));
+            let plain = decoded.map(|c| hue_sat.apply(c).map(|v| v.max(0.0)));
+            (decoded, plain, raw_info(Some(CameraRgb { deferred: false, ..facts.clone() })), raw_info(Some(facts)))
+        };
+        let small = decodes(&camera_picture());
+        // a sky, dark grey and a blue light in it, larger than the small render that the light is measured on
+        let night = decodes(&lightcraft_raster::Rgb32f::from_fn(768, 512, |x, y| match (x, y) {
+            (_, 0..128) => [0.4; 3],
+            (256..448, 256..384) => [0.006, 0.036, 0.18],
+            _ => [0.004; 3],
+        }));
+        assert!(luminance_2020(night.0.data[320 * 768 + 350]) < 0.0, "blue light without luminance");
         register(look_of("look:test/start", |_| [0.5; 3]));
         type Edit = fn(&mut DevelopSettings);
         let edits: [(&str, Edit); 4] = [
@@ -892,16 +961,65 @@ mod tests {
                 s.wb.tint = 10.0;
             }),
         ];
-        for (what, edit) in edits {
+        let shadows: [(&str, Edit); 2] = [
+            ("Shadows +100", |s| s.light.shadows = 100.0),
+            ("Shadows +100 where a spot cloned out a part of the blue light", |s| {
+                s.light.shadows = 100.0;
+                let (points, source_offset) = (vec![lightcraft_geom::Point::new(0.36, 0.625)], Some(lightcraft_geom::Point::new(-0.2, 0.0)));
+                let mode = lightcraft_develop::SpotMode::Clone;
+                // (without a feather: colours mixed before they are completed differ from those mixed after)
+                s.spots.push(lightcraft_develop::Spot { mode, points, size: 0.07, feather: 0.0, source_offset, ..Default::default() });
+            }),
+        ];
+        for ((what, edit), photo) in edits.into_iter().map(|e| (e, &small)).chain(shadows.map(|e| (e, &night))) {
+            let (decoded, plain, plain_info, look_info) = photo;
             let (mut start, mut zero) = (bare("lc.color", 100.0), bare("look:test/start", 0.0));
             edit(&mut start);
             edit(&mut zero);
-            let want = rgba(&plain, &plain_info, &start);
-            let (none, at_zero) = (rgba(&decoded, &look_info, &start), rgba(&decoded, &look_info, &zero));
+            let want = rgba(plain, plain_info, &start);
+            let (none, at_zero) = (rgba(decoded, look_info, &start), rgba(decoded, look_info, &zero));
             assert!(worst(&none, &want) <= 1, "{what}, no look: {} levels apart", worst(&none, &want));
             assert!(worst(&at_zero, &want) <= 1, "{what}, amount 0: {} levels apart", worst(&at_zero, &want));
         }
         unregister("look:test/start");
+    }
+
+    /// The same pixels can come with another kind of decode. Nothing made of them for the one serves the other: neither the
+    /// white-balanced pixels and their planes, nor the photo's range and light, nor its haze map (review on #6877).
+    #[test]
+    fn the_same_pixels_from_another_decode_are_not_served_from_the_caches() {
+        // (a table that turns every colour grey, so that the finished starting colour has another light too)
+        let table = Arc::new(HsvTable { hue_divisions: 1, sat_divisions: 2, val_divisions: 1, data: vec![[0.0, 0.0, 1.0]; 2], srgb_value: false });
+        // dark grey under much blue light, whose luminance crosses 0 from left to right
+        let picture = lightcraft_raster::Rgb32f::from_fn(24, 16, |x, y| {
+            let t = (x as f32 + 0.5) / 24.0;
+            if y < 4 { [0.05 * t; 3] } else { [0.02, 0.12, 0.60].map(|v| 0.5 * v + 0.06 * t) }
+        });
+        let (decoded, facts) = decoded_for_a_look(&picture, Some(table));
+        let src = Arc::new(decoded);
+        let kinds = [true, false].map(|deferred| raw_info(Some(CameraRgb { deferred, ..facts.clone() })));
+        let req = crate::RenderRequest::fit(src.width, src.height);
+        type Edit = fn(&mut DevelopSettings);
+        let edits: [(&str, Edit); 4] = [
+            ("no edit", |_| ()),
+            ("Highlights", |s| s.light.highlights = -100.0),
+            ("Shadows", |s| s.light.shadows = 100.0),
+            ("Dehaze", |s| s.effects.dehaze = 80.0),
+        ];
+        let held = edits.map(|(what, edit)| {
+            let mut s = bare("lc.color", 100.0);
+            edit(&mut s);
+            let stages = crate::StageCache::default();
+            let shots = [0, 1, 0].map(|k| {
+                let warm = crate::render_cached(&src, &kinds[k], &s, &req, &stages).image;
+                let fresh = crate::render(&lightcraft_raster::Rgb32f::clone(&src), &kinds[k], &s, &req).image;
+                assert!(warm == fresh, "{what}, decode {k}: something of the other was kept");
+                warm
+            });
+            assert!(shots[0] != shots[1], "{what}: the decodes differ");
+            stages.bytes()
+        });
+        assert!(held[2] > held[1], "the plane that only Shadows needs counts as memory: {held:?}");
     }
 
     /// Default settings with profile `id` at `amount` and exposure `ev`.

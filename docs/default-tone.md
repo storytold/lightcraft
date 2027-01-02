@@ -9,7 +9,7 @@
 
 Process V18 gives a raw rendered through a camera profile without a tone curve of its own the base tone Lightroom
 gives it, with LightCraft's own curve fitted to measurements of Camera Raw's output. V1 to V17 are unchanged
-(`docs/process-versions.md`). The code is `crates/pipeline/src/default_tone.rs`, the curve's fitted knots
+(`docs/process-versions.md`), and process V58 changes the curve's [darkest tones](#the-darkest-tones-process-v58). The code is `crates/pipeline/src/default_tone.rs`, the curve's fitted knots
 `crates/pipeline/src/default_tone_model.rs`, and the GPU kernel's `rgb_tone` in `crates/gpu/src/wgsl/finish.wgsl`.
 
 ## What was wrong
@@ -81,8 +81,8 @@ The α7CR was compared with Lightroom Classic 16.1 (process version 15.4), which
 one body with one 28-75 mm F2.8 lens, at ISO 100 to 6400. Lens corrections, sharpening and noise reduction were off in
 both programs. Compared were even, near-grey blocks from 1.5 stops below middle grey to half a stop above. The offset is
 0.353 stops on average (standard error 0.002). Over the central three quarters of the frame, 17 of the photos are 4.78
-darker without the offset and 0.44 darker with it: this curve's darkest tones are too dark, and the bare matrix renders
-strong colours darker.
+darker without the offset and 0.44 darker with it: up to V53 this curve's [darkest tones](#the-darkest-tones-process-v58)
+are too dark, and the bare matrix renders strong colours darker.
 
 Other cameras get 0. Without the offset the S9 renders 1.1 lighter in lightness than Lightroom (OkLab × 100) and the
 α7CR 4.8 darker, so a camera not measured can be off by about that much, either way.
@@ -92,7 +92,35 @@ loader puts the α7CR's in `SourceInfo::default_tone_later`, apart from those, a
 V49 on. V18 to V48 render as before. A smart preview is built without the imported profile, so it shows neither this
 curve nor the offset; its stored facts have a field for the offset all the same.
 
+## The darkest tones (process V58)
+
+Lightroom takes a black point off every picture, and how much depends on the picture: about half of the light in its own
+darkest part, taken off the shadows evenly and fading out from about 5 stops below middle grey upwards. V18's curve was
+fitted to a chart whose darkest step is 0.002, so it holds what that chart lost, about 0.0011: the darkest step renders
+black and the next ones nearly so. Photos reach far deeper and lose less, about 0.0002 on the photos measured. Under V18's
+curve their darkest tones turn black, and Shadows can hardly lift them again.
+
+From V58 the curve reads `0.0009 / (1 + x / 0.06)` more light at scene value `x` than the fitted one
+(`default_tone::grey_of_photos`): the difference of the two in the shadows, half of it at 0.06 and hardly any near white.
+Below 0.0062, where the chart says little, it runs straight to black, 8.9 stops below middle grey. The fitted knots stay
+as they are.
+
+This changes the photos on the default curve, and no others: raws on an imported camera profile without a tone curve of
+its own, and the DNGs that [take this curve because of their embedded edits](#what-v18-does). It shows without an edit.
+Raws on the camera look or on a profile with a tone curve, Apple ProRAW in its own tone chain and rendered photos such as
+JPEGs keep their darkest tones ([the whole table](hs-range.md#where-v58-applies)). Only raws on a profile without a tone
+curve were compared with Lightroom.
+
+On 5 unedited photos (Sony ILCE-7CR, on a matrix-only profile of our own and with the offset that V49 gives this camera)
+the tones more than 7 stops below middle grey were 6.6 darker than Lightroom's on average, and those from 7 to 5 stops
+below 3.2 (OkLab lightness × 100). From V58 both are 0.2 lighter. The error of the whole picture falls from 2.00 to 0.89
+(RMS). One black point for all photos did as well on them as one that follows each photo. On 22 photos that took no part
+in the fit it falls from 1.13 to 0.67 (12 from the ILCE-7CR, with the same offset) and from 1.11 to 0.75 (10 from the
+Panasonic DMC-G70); 8 of them get worse, by up to 0.24.
+
 ## How it was measured
+
+(V18's curve. How V58's darkest tones were measured is in [hs-range.md](hs-range.md#how-v58-was-fitted).)
 
 `tools/lr_tone_charts.py base RENDER_DIR OUT_RS` reads Camera Raw's render of the neutral chart of
 `tools/lr_tone_charts.py charts` (48 grey steps, geometric from 0.002 to 1, linear DNG, settings neutral), fits the
@@ -131,8 +159,8 @@ With the measured grey steps instead of the fitted knots the series gives 0.69 a
   the DNG's white. Above white it rolls off as V5's camera curves do, not as measured.
 - The α7CR's offset was measured on ARW files, and only raws in the camera's own format get it. A DNG states its exposure
   itself (`BaselineExposure`), and a converter may already have put the camera's offset there; no converted file was
-  checked. So an α7CR DNG renders as on V48, including one LightCraft wrote (Copy as DNG, DNG export, a merge): through
-  a profile without a tone curve it misses the offset its ARW gets from V49. LightCraft's own DNGs are no safe exception:
+  checked. So an α7CR DNG gets no offset, including one LightCraft wrote (Copy as DNG, DNG export, a merge): through
+  a profile without a tone curve it misses the one its ARW gets from V49. LightCraft's own DNGs are no safe exception:
   for a raw without colour matrices they state the brightness of the starting look there. So the
   commands that write a raw as a DNG don't drop the offset silently (merges do):
   - Convert to DNG skips a photo, with the reason, when a look of it or of a virtual copy on the same file has the offset:
@@ -155,3 +183,4 @@ With the measured grey steps instead of the fitted knots the series gives 0.69 a
 | 2026-12-24 | patch | Use the default curve for DNGs whose embedded edits rule out preview fitting (#4197) |
 | 2026-12-30 | minor | V49: exposure offset for the Sony α7CR's own raws (ILCE-7CR). V18 to V48 keep theirs |
 | 2026-12-31 | patch | Starts at V22 instead of V18, which 0.23.0 had shipped without it (#7576) |
+| 2027-01-02 | minor | Process V58: the darkest tones as photos have them, not as the chart does (#523) |
