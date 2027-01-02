@@ -323,6 +323,78 @@ fn a_scope_closed_with_its_group_reopens_alone_in_a_locked_workspace() {
     }
 }
 
+fn close_as_group(h: &mut Headless, panels: &[Panel]) {
+    for panel in panels {
+        done(h, "ui.dock", json!({"operation": "open", "panel": panel}));
+    }
+    for panel in &panels[1..] {
+        done(h, "ui.dock", json!({"operation": "move", "panel": panel, "target": panels[0], "zone": "center"}));
+    }
+    done(h, "ui.dock", json!({"action": {"CloseGroup": {"panel": panels[0]}}}));
+    assert!(panels.iter().all(|panel| !docked(h, *panel)), "{panels:?}: the group is closed");
+}
+
+#[test]
+fn a_scope_closed_with_its_group_moves_or_floats_alone() {
+    let to_canvas = json!({"operation": "move", "panel": "waveform", "target": "canvas", "zone": "right"});
+    let float = json!({"operation": "float", "panel": "vectorscope", "rect": [200, 200, 320, 280]});
+    for (params, scope, panels) in [
+        (to_canvas, Panel::Waveform, vec![Panel::Library, Panel::Waveform]),
+        (float, Panel::Vectorscope, vec![Panel::Tools, Panel::Presets, Panel::Vectorscope]),
+    ] {
+        let mut h = edit_panel();
+        close_as_group(&mut h, &panels);
+        done(&mut h, "ui.dock", params.clone());
+        let open: Vec<_> = panels.iter().copied().filter(|panel| docked(&h, *panel)).collect();
+        assert_eq!(open, [scope], "{params} after closing {panels:?}: only the scope opens");
+    }
+}
+
+#[test]
+fn panels_closed_with_a_scope_reopen_in_the_dock_after_the_scope_floats() {
+    for panels in [vec![Panel::Library, Panel::Waveform], vec![Panel::Waveform, Panel::Vectorscope, Panel::Library]] {
+        let mut h = edit_panel();
+        close_as_group(&mut h, &panels);
+        done(&mut h, "ui.dock", json!({"operation": "float", "panel": "waveform", "rect": [200, 200, 320, 280]}));
+        for panel in panels.iter().copied().filter(|panel| *panel != Panel::Waveform) {
+            done(&mut h, "ui.dock", json!({"operation": "open", "panel": panel}));
+            assert!(docked(&h, panel), "{panel:?} of {panels:?} opens");
+            assert_eq!(floating_rect(&h, panel), None, "{panel:?} of {panels:?} is not in a floating window");
+        }
+        assert!(floating_rect(&h, Panel::Waveform).is_some(), "{panels:?}: the waveform still floats");
+    }
+}
+
+#[test]
+fn floating_a_closed_scope_keeps_where_another_closed_panel_docks_back() {
+    let presets = |h: &Headless| {
+        let workspace = h.app.ui.docking.as_ref().expect("a workspace");
+        workspace.floated().iter().find(|(panel, _)| *panel == Panel::Presets).cloned()
+    };
+    for panels in [vec![Panel::Waveform], vec![Panel::Library, Panel::Waveform]] {
+        let mut h = edit_panel();
+        done(&mut h, "ui.dock", json!({"operation": "open", "panel": "presets"}));
+        done(&mut h, "ui.dock", json!({"operation": "float", "panel": "presets", "rect": [500, 200, 320, 280]}));
+        done(&mut h, "ui.dock", json!({"operation": "close", "panel": "presets"}));
+        close_as_group(&mut h, &panels);
+        let before = presets(&h);
+        assert!(before.is_some(), "{panels:?}: the presets have a place to dock back to");
+        done(&mut h, "ui.dock", json!({"operation": "float", "panel": "waveform", "rect": [200, 200, 320, 280]}));
+        assert!(floating_rect(&h, Panel::Waveform).is_some(), "{panels:?}: the waveform floats");
+        assert_eq!(presets(&h), before, "{panels:?}");
+    }
+}
+
+#[test]
+fn a_refused_move_of_a_scope_closed_with_its_group_changes_nothing() {
+    let mut h = edit_panel();
+    close_as_group(&mut h, &[Panel::Library, Panel::Waveform]);
+    let before = state(&h);
+    let r = run(&mut h, "ui.dock", json!({"operation": "move", "panel": "waveform", "target": "library", "zone": "center"}));
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(state(&h), before);
+}
+
 #[test]
 fn a_docked_scope_measures_in_other_tools_and_with_tools_closed() {
     let mut h = edit_panel();
