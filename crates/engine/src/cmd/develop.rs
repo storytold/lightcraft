@@ -165,7 +165,7 @@ pub(crate) fn paste_items(
             if kept_own {
                 kept_profiles.insert(*id);
             }
-            Some((*id, d))
+            Some((*id, s.fit_carried_crop(*id, d, partial)))
         })
         .collect();
     let failed = super::negative::measure_unmeasured(s, &mut settings, partial);
@@ -676,7 +676,7 @@ pub fn specs() -> Vec<CommandSpec> {
                             let mut d = (*d).clone();
                             let info = s.source_info(id);
                             apply(&mut d, &info, crop_dims(s, id));
-                            let mut op = s.develop_op(id, d, &label)?;
+                            let mut op = s.develop_op(id, s.fit_constrained_crop(id, d), &label)?;
                             if single {
                                 s.note_history_control(&mut op, control.clone());
                             }
@@ -890,7 +890,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let stroke = lightcraft_develop::BrushStroke {
                     pressure: super::masks::pressure_list(p.get("pressure"), points.len())?,
                     points,
-                    size: num("size", d.size, 0.001, 0.5),
+                    size: num("size", d.size, super::mask_effects::BRUSH_SIZE.0, 0.5),
                     feather: num("feather", d.feather, 0.0, 100.0),
                     flow: num("flow", d.flow, 1.0, 100.0),
                     density: num("amount", d.density, 1.0, 100.0),
@@ -920,8 +920,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 let (point, from) = subject_point(s, id, C)?;
                 // an Object waiting for the subject (the photo is analyzed meanwhile); the
                 // segmenter fills it with the people / animals the focus falls on, or the object
-                // at the point
-                let mut out = s.execute("mask.add", &json!({"kind": "object", "name": "Lens Blur Subject"}))?;
+                // at the point. Focus-only, so no remembered effect (sliders, Color Mixer, …).
+                let mut out = super::masks::add_mask(s, &json!({"kind": "object", "name": "Lens Blur Subject"}), false)?;
                 let mask = out
                     .get("activeMask")
                     .and_then(Value::as_u64)
@@ -935,10 +935,6 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 out["pending"] = json!(s.segmenter.background);
                 edit(s, C, "Lens Blur Subject", |d| {
-                    // a mask that only says what is in focus: no adjustments of its own
-                    if let Some(m) = d.masks.iter_mut().find(|m| m.id == mask) {
-                        m.adjust = lightcraft_develop::LocalAdjustments::default();
-                    }
                     let b = &mut d.lens_blur;
                     b.enabled = true;
                     if b.amount <= 0.0 || !b.amount.is_finite() {
@@ -1988,7 +1984,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         if ctl == "wb.temp" || ctl == "wb.tint" {
                             nd.wb.mode = WbMode::Custom;
                         }
-                        s.develop_op(id, nd, &label)
+                        s.develop_op(id, s.fit_constrained_crop(id, nd), &label)
                     })
                     .collect();
                 let n = ops.len();

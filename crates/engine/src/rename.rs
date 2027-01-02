@@ -34,26 +34,26 @@ use crate::{EngineError, Result, Session};
 mod fs;
 mod moves;
 mod plan;
-mod sidecar;
+pub(super) mod sidecar;
 mod tokens;
 
 #[cfg(test)]
+pub(crate) use fs::LISTINGS;
+#[cfg(test)]
 use fs::{LIST_FOLDER_AT, ListedSources, folded_path, same_contents};
-pub(crate) use fs::{MoveFs, RealFs};
+pub(crate) use fs::{MoveFs, RealFs, listed_names};
 pub(crate) use moves::{
-    CompletedMove, OccupiedPackets, StemShare, StemShares, chain_share, move_all_guarded, overlay_shares, repair_inverse_names, rest_after_move_back,
-    share_of,
+    CompletedMove, OccupiedPackets, StemShare, StemShares, chain_share, completed_destinations, move_all_guarded, overlay_shares,
+    repair_inverse_names, rest_after_move_back, share_of,
 };
 pub use moves::{MoveError, move_file};
 #[cfg(test)]
 pub(crate) use moves::{move_all, move_all_shared, move_file_shared, move_file_with, share_key};
-pub(crate) use plan::file_sources;
+pub(crate) use plan::{file_sources, sidecar_records};
 pub use plan::{plan_rename_photos, rename_photos};
 #[cfg(test)]
-pub(crate) use sidecar::PacketVersion;
-#[cfg(test)]
 use sidecar::RetainedPacket;
-pub(crate) use sidecar::{SidecarMove, retry_sidecars, validate_sidecars};
+pub(crate) use sidecar::{PacketVersion, SidecarMove, retry_sidecars, validate_sidecars};
 pub(crate) use tokens::replace_reserved;
 pub use tokens::{
     DATE_DIRECTIVES, TEMPLATE_NOTES, TOKENS, TokenHelp, expand, expand_folder, expand_tokens, expand_tokens_with, folder_template_error, name_input,

@@ -245,6 +245,14 @@ fn main() -> ExitCode {
     }
 }
 
+/// Start rayon's global pool, so its threads show as `lc-rayon-N` in a thread dump (#3071). Each
+/// subcommand that works on photos calls this once its arguments are read and before anything uses
+/// rayon. Work a running app does (`--connect`), `commands` and `controls` need no pool here, so they
+/// go on where the pool's threads can't start.
+fn start_pool() -> Result<(), String> {
+    lightcraft_engine::threads::start_global_pool().map_err(|e| format!("could not start: {e}"))
+}
+
 /// How long the CLI waits for GPU work still in the driver before it ends (the desktop app's
 /// quit waits the same).
 const GPU_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
@@ -307,6 +315,7 @@ fn calibrate(args: &[String]) -> Result<(), String> {
     if inputs.is_empty() {
         return Err("calibrate needs folders or raw files".into());
     }
+    start_pool()?;
     let mut files = Vec::new();
     for input in &inputs {
         raw_files(Path::new(input), &mut files);
@@ -461,13 +470,20 @@ fn mcp(args: &[String]) -> Result<(), String> {
         }
         (None, Some(dir)) => {
             use lightcraft_mcp::live;
-            let mut config = live::LiveConfig::new(dir, Box::new(|| Ok(Headless::default())));
+            let mut config = live::LiveConfig::new(
+                dir,
+                Box::new(|| {
+                    start_pool()?;
+                    Ok(Headless::default())
+                }),
+            );
             config.when_closed = when_closed;
             config.launch = std::env::current_exe().ok().and_then(|exe| live::launcher(&exe));
             Box::new(live::Live::new(config))
         }
         (None, None) => {
             let (paths, warnings) = expand_startup_paths(&files).inspect_err(|message| Server::reject_stdio(message))?;
+            start_pool().inspect_err(|message| Server::reject_stdio(message))?;
             let mut h = match &library {
                 Some(dir) => {
                     let mut h = Headless::default();
@@ -556,6 +572,7 @@ fn merge(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
+    start_pool()?;
     let mut s = file_session();
     let paths = expand_paths(&files);
     let r = s.execute("library.import", &json!({"paths": paths})).map_err(|e| e.to_string())?;
@@ -595,6 +612,7 @@ fn synth_merge(args: &[String]) -> Result<(), String> {
         i += 1;
     }
     let dir = dir.ok_or("synth-merge needs -o DIR")?;
+    start_pool()?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let mut written = Vec::new();
     match kind {
@@ -739,6 +757,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 })?)
             }
             None => {
+                start_pool()?;
                 let mut h = match &library {
                     Some(dir) => {
                         let mut h = Headless::default();
@@ -927,6 +946,7 @@ fn render(args: &[String]) -> Result<(), String> {
         p["format"] = json!(ext);
     }
     let o = ExportOptions::from_params(&p).map_err(|e| e.to_string())?;
+    start_pool()?;
     let mut s = file_session();
     let abs = expand_paths(std::slice::from_ref(&input));
     let r = s.execute("library.import", &json!({"paths": abs})).map_err(|e| e.to_string())?;
@@ -1014,6 +1034,7 @@ fn snapshot(args: &[String]) -> Result<(), String> {
     }
     lightcraft_ui_egui::headless::viewport_pixels(size, scale).map_err(|e| format!("snapshot: bad --size/--scale: {e}"))?;
     let t0 = Instant::now();
+    start_pool()?;
     let mut session = if library.is_none() && files.is_empty() { Session::with_demo() } else { Session::new() }
         .with_fs()
         .with_default_denoise_models()
@@ -1234,6 +1255,7 @@ fn denoise_serve(args: &[String]) -> Result<(), String> {
         i += 1;
     }
     let token = std::env::var(&token_env).map_err(|_| format!("denoise-serve: set the shared token in ${token_env}"))?;
+    start_pool()?;
     let s = lightcraft_engine::denoise::serving(dir.as_deref().map(Path::new), model.as_deref(), run_on)?;
     let listener = std::net::TcpListener::bind(&listen).map_err(|e| format!("denoise-serve: {listen}: {e}"))?;
     eprintln!("lightcraft-cli denoise-serve: {} {} ({}) on {listen} via {}", s.model.id, s.model.version, s.model.sha256, s.device);

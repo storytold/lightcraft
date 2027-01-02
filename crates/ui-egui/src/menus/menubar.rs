@@ -508,7 +508,7 @@ fn host_supports(app: &LightcraftApp, id: &str) -> bool {
         "album.removePhotos" => in_normal_album(app) && !selection_deleted(app),
         // only where the trash is on screen
         "library.emptyRecentlyDeleted" => app.session.source == lightcraft_engine::LibrarySource::RecentlyDeleted,
-        // (not where there is no Trash to move files to: Windows and the browser)
+        // (not where there is no Trash to move files to: the browser)
         "dialog.trashFiles" => trash_files::available() && !trash_files::in_local_folder(app),
         _ => true,
     }
@@ -927,10 +927,12 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
             v.push(item("view.toolOverlay", Value::Null, "Cycle Tool Overlay", shortcut, true, None));
             v
         }
-        "Grid Info" => ["filename", "exposure", "date"]
+        "Grid Info" => ["none", "filename", "exposure", "date"]
             .into_iter()
-            .zip(["File Name", "Exposure (shutter · aperture · ISO)", "Capture Date"])
-            .map(|(k, label)| item("view.gridInfo", json!({"info": k}), label, None, true, Some(app.ui.grid_info == k)))
+            .zip(["None", "File Name", "Exposure (shutter · aperture · ISO)", "Capture Date"])
+            .map(|(k, label)| item("view.gridInfo", json!({"info": k}), label, None, true, Some(app.ui.grid_caption() == k)))
+            // Capture Date Timeline follows: a switch of its own, not a caption
+            .chain([MenuNode::Separator])
             .collect(),
         "Sort" => {
             use lightcraft_catalog::SortKey::*;
@@ -1366,6 +1368,7 @@ fn says_why_it_refused(app: &LightcraftApp, id: &str) -> bool {
             | "file.restoreLibrary"
             | "dialog.trashFiles"
             | "photo.restore"
+            | "label.applySet"
     ) || id == "photo.delete" && trash_files::local_delete(app)
 }
 

@@ -363,6 +363,54 @@ const ANCHOR_SHARES: [f64; 8] = [1.0 / 16.0, 1.0 / 8.0, 1.0 / 4.0, 1.0 / 2.0, 1.
 /// has hues enough to measure such a weight (the EOS 6D's −4.65, [`MIN_OWN_TO_CROSS`]) and is not held to this.
 const MAX_ANCHORED_CANCELLATION: f64 = 2.5;
 
+/// The least the matrix a photo ends up with may do to the colourfulness of any hue ([`weakest_colour`]). A camera shows
+/// colours stronger than its sensor records them: accepted fits of 37 Nikon photos have 1.16 to 2.7 here (two 0.97 and
+/// 0.83), and the 13 bundled profiles 0.97 to 1.34. A photo with next to no colour along one axis measures only noise
+/// there, which can pull the fitted weight toward 0 and passes every holdout gate, since the photo has none of that colour
+/// to get wrong. Such fits of the 37 photos had 0.15 to 0.57, and a later attempt or the refit without clipped pixels
+/// replaced them.
+const MIN_WEAKEST_COLOUR: f64 = 0.65;
+
+/// How much a matrix scales the colour of the hue it weakens most: 1 keeps the sensor's, 0 makes it grey. The smaller
+/// singular value of the matrix from colours without luminance to what their colour becomes.
+fn weakest_colour(m: &Mat3) -> f64 {
+    let grey = [0.2627, 0.6780, 0.0593];
+    let dot = |a: [f64; 3], b: [f64; 3]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f64>();
+    let unit = |v: [f64; 3]| v.map(|c| c / dot(v, v).sqrt());
+    // two directions at right angles to each other in the plane of zero luminance
+    let u = unit([grey[1], -grey[0], 0.0]);
+    let v = unit([-grey[2] * u[1], grey[2] * u[0], grey[0] * u[1] - grey[1] * u[0]]);
+    let image = |x: [f64; 3]| {
+        let y = m.apply(x);
+        y.map(|c| c - luma(y))
+    };
+    let (a, b) = (image(u), image(v));
+    let (sum, area) = (dot(a, a) + dot(b, b), dot(a, a) * dot(b, b) - dot(a, b).powi(2));
+    ((sum - (sum * sum - 4.0 * area).max(0.0).sqrt()) / 2.0).max(0.0).sqrt()
+}
+
+/// The furthest the matrix a photo ends up with may turn any hue, in degrees ([`largest_turn`]). The noise that
+/// [`MIN_WEAKEST_COLOUR`] is about can also strengthen the colour the photo has little of, in a wrong direction. A NIKON
+/// D5500 photo of snow and blue shade got blue = -2.5·R - 1.5·G + 4.9·B, which fits its blues and takes all the blue out
+/// of skin and pink: they came out yellow, turned by 83 degrees (#7421); its other fits have 79 to 95. Of those 37 photos a
+/// D3100 one of a road under a blue sky has 63, and its fit is still nearer to the camera's JPEG than the
+/// [typical colour](super::look_fit::TYPICAL_COLOUR). The other 36 have at most 38.
+const MAX_HUE_TURN: f64 = 70.0;
+
+/// How far a matrix turns the hue it turns most, in degrees of OkLab hue, for pale colours all around the hue circle.
+fn largest_turn(m: &Mat3) -> f64 {
+    use lightcraft_color::perceptual::{lab_to_lch, oklab_from_2020, oklab_to_2020};
+    (0..24u8)
+        .map(|step| {
+            let hue = f64::from(step) * std::f64::consts::TAU / 24.0;
+            let pale = oklab_to_2020([0.6, (0.06 * hue.cos()) as f32, (0.06 * hue.sin()) as f32]);
+            let shown = lab_to_lch(oklab_from_2020(m.apply_f32(pale)))[2];
+            let turn = (f64::from(shown) - hue).rem_euclid(std::f64::consts::TAU);
+            turn.min(std::f64::consts::TAU - turn).to_degrees()
+        })
+        .fold(0.0, f64::max)
+}
+
 /// Solve the ridge-regularised least squares `M·gram = cross` with the pair grey to grey added at
 /// weight `anchor` (`anchor·n·nᵀ` on both sides, n = (1, 1, 1)); `anchor` 0 is the plain fit.
 fn solve_matrix(gram: &[[f64; 3]; 3], cross: &[[f64; 3]; 3], regularization: f64, anchor: f64) -> Option<Mat3> {
@@ -393,6 +441,12 @@ pub(super) enum FitPolicy {
 impl FitPolicy {
     fn allows_channel_weights(self, matrix: &Mat3) -> bool {
         self == Self::InfraredPhoto || plausible_matrix(matrix)
+    }
+
+    /// Whether a matrix fitted to one photo keeps every hue's colour ([`MIN_WEAKEST_COLOUR`]) and place
+    /// ([`MAX_HUE_TURN`]).
+    pub(super) fn keeps_colours(self, matrix: &Mat3) -> bool {
+        self != Self::StandardPhoto || (weakest_colour(matrix) >= MIN_WEAKEST_COLOUR && largest_turn(matrix) <= MAX_HUE_TURN)
     }
 }
 
@@ -474,6 +528,7 @@ fn matrix_fits(pairs: &[Pair], policy: FitPolicy) -> Option<(Mat3, Mat3)> {
 pub(super) fn improves_chromaticity(pairs: &[Pair], regularized: &Mat3, least_squares: &Mat3, policy: FitPolicy) -> bool {
     if !sane_matrix(least_squares)
         || !policy.allows_channel_weights(least_squares)
+        || !policy.keeps_colours(least_squares)
         || (policy == FitPolicy::StandardPhoto && neutral_tint(least_squares) > MAX_NEUTRAL_TINT)
     {
         return false;
@@ -555,6 +610,18 @@ pub(super) fn search_ordered(
     order: &[ToneFit],
     bright: &FitContext,
 ) -> Option<(CameraLook, Attempt)> {
+    search_where(sensor, reference, colour, order, bright, |_| true)
+}
+
+/// [`search_ordered`] among the looks that `accept` takes.
+pub(super) fn search_where(
+    sensor: &Rgb32f,
+    reference: &Rgb32f,
+    colour: Option<(Mat3, Option<HsvTable>)>,
+    order: &[ToneFit],
+    bright: &FitContext,
+    accept: impl Fn(&CameraLook) -> bool,
+) -> Option<(CameraLook, Attempt)> {
     let profiles: &[bool] = match (colour.is_some(), bright.policy) {
         (false, _) => &[false],
         (true, FitPolicy::InfraredPhoto) => &[true],
@@ -564,7 +631,7 @@ pub(super) fn search_ordered(
         profiles.iter().find_map(|&profile| {
             [false, true].into_iter().find_map(|away_from_edges| {
                 let attempt = Attempt { tone, profile, away_from_edges, dark: false };
-                fit_attempt(sensor, reference, &colour, attempt, bright).map(|look| (look, attempt))
+                fit_attempt(sensor, reference, &colour, attempt, bright).filter(&accept).map(|look| (look, attempt))
             })
         })
     })
@@ -969,7 +1036,13 @@ fn fit_partial_on_pairs(
     };
     let matrix = match measured {
         Some(measured) => measured,
-        None => colourful.then(|| fit_matrix(pairs, highlights.policy)).flatten().map_or(Mat3::IDENTITY, damped),
+        // The fit is checked as measured: damping halves how far a noise fit goes wrong, and it would still turn the
+        // colour the photo doesn't have.
+        None => colourful
+            .then(|| fit_matrix(pairs, highlights.policy))
+            .flatten()
+            .filter(|own| highlights.policy.keeps_colours(own))
+            .map_or(Mat3::IDENTITY, damped),
     };
     let extras = ToneExtras { tone_only: extra, dark_midtones: false };
     let (selected, original) = fit_tone_choices(*fit, pairs, extras, sensor, reference, edge_limit, |x| matrix.apply(x))?;
