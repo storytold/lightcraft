@@ -199,6 +199,11 @@ impl Headless {
 }
 
 impl Backend for Headless {
+    /// The tool layer checks paths itself (a folder import drops refused files), so it needs the roots too.
+    fn automation_roots(&self) -> Option<Arc<AutomationRoots>> {
+        self.roots.clone()
+    }
+
     fn set_progress(&mut self, hook: Option<ProgressHook>) {
         self.progress = hook;
     }
