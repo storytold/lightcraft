@@ -24,5 +24,6 @@ todo = "warn"
 windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_SystemInformation", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 [target.'cfg(windows)'.dev-dependencies]
-# CreateJobObjectW, for the test that puts a child test process in jobs with known limits
-windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+# CreateJobObjectW, for the tests that put a child test process in jobs with known limits, and a completion port (IO)
+# that hears from such a job
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Threading"] }
