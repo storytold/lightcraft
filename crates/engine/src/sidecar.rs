@@ -1049,7 +1049,7 @@ impl SidecarData {
     /// [`Self::note_other`] for a file that an import adds as `original`: the photo starts with an empty record.
     /// A sidecar with LightCraft's own settings may be recorded as saved.
     pub(crate) fn note_other_at_import(&mut self, original: &str) {
-        let lookup = SidecarLookup { naming: SidecarNaming::Stem, owns_stem: true, region_frame: Default::default() };
+        let lookup = SidecarLookup { naming: SidecarNaming::Stem, owns_stem: true, region_frame: Default::default(), jpeg_develop: false };
         self.other_beside = if self.is_recorded() { None } else { self.find_other(original, lookup) };
     }
 
