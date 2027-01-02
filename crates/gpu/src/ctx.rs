@@ -1408,13 +1408,33 @@ mod tests {
         }
     }
 
-    /// Whether a loop of `f` is `for (var i = A; i < N; i += S)` (or `<=`) with `A`, `N` and a whole `S` above 0 known
-    /// when the shader compiles, and nothing else changes `i`. Any other loop counts as open.
-    fn has_fixed_count(f: &wgpu::naga::Function, body: &wgpu::naga::Block, continuing: &wgpu::naga::Block) -> bool {
+    /// Whether a loop of `f` is `for (var i = A; i < N; i += S)` (or `<=`) with `A`, `N` and an `S` above 0 small numbers
+    /// known when the shader compiles, where every pass takes the step and nothing else changes `i` (`before`: the
+    /// statements ahead of the loop in its block). Any other loop counts as open, one of many passes too: with a small
+    /// body, FXC unrolled 64 and gave up on 1000 (X3511).
+    fn has_fixed_count(
+        module: &wgpu::naga::Module,
+        f: &wgpu::naga::Function,
+        before: &[wgpu::naga::Statement],
+        body: &wgpu::naga::Block,
+        continuing: &wgpu::naga::Block,
+    ) -> bool {
         use wgpu::naga::{BinaryOperator as Op, Expression as E, Handle, Literal, Statement};
-        let known = |h: Handle<E>| matches!(f.expressions[h], E::Literal(_) | E::Constant(_));
-        let local = |h: Handle<E>| match f.expressions[h] {
-            E::Load { pointer } => match f.expressions[pointer] {
+        let small = |h: Handle<E>| {
+            let e = match f.expressions[h] {
+                E::Constant(c) => &module.global_expressions[module.constants[c].init],
+                ref e => e,
+            };
+            match *e {
+                E::Literal(Literal::U32(v)) => Some(v),
+                E::Literal(Literal::I32(v)) => u32::try_from(v).ok(),
+                _ => None,
+            }
+            .filter(|v| *v <= 64)
+        };
+        // the local that `h` loads anew each time `b` runs (not a value saved before it)
+        let loads = |b: &[Statement], h: Handle<E>| match f.expressions[h] {
+            E::Load { pointer } if b.iter().any(|s| matches!(s, Statement::Emit(r) if r.clone().any(|e| e == h))) => match f.expressions[pointer] {
                 E::LocalVariable(v) => Some(v),
                 _ => None,
             },
@@ -1424,24 +1444,35 @@ mod tests {
         let first = body.iter().find(|s| !matches!(s, Statement::Emit(_)));
         let Some(Statement::If { condition, reject, .. }) = first else { return false };
         let E::Binary { op: Op::Less | Op::LessEqual, left, right } = f.expressions[*condition] else { return false };
-        let Some(i) = local(left) else { return false };
-        if !matches!(reject.first(), Some(Statement::Break)) || !known(right) {
+        let Some(i) = loads(body, left) else { return false };
+        if !matches!(reject.first(), Some(Statement::Break)) || small(right).is_none() {
             return false;
         }
-        let (mut in_body, mut steps, mut all) = (Vec::new(), Vec::new(), Vec::new());
-        changes(f, body, i, &mut in_body);
+        // whether `b` itself stores `value` to `i`, not an `if` or a loop in it
+        let stores = |b: &[Statement], value: Handle<E>| {
+            b.iter().any(|s| match s {
+                Statement::Store { pointer, value: v } => *v == value && matches!(f.expressions[*pointer], E::LocalVariable(l) if l == i),
+                _ => false,
+            })
+        };
+        let (mut steps, mut all) = (Vec::new(), Vec::new());
         changes(f, continuing, i, &mut steps);
         changes(f, &f.body, i, &mut all);
         let [Some(step)] = steps[..] else { return false };
         let E::Binary { op: Op::Add, left, right } = f.expressions[step] else { return false };
-        let steps_up = local(left) == Some(i) && matches!(f.expressions[right], E::Literal(Literal::U32(1..) | Literal::I32(1..)));
-        // (every other change is a start value: the declaration's, or a store outside the loop)
-        let starts_known = f.local_variables[i].init.is_none_or(known) && all.iter().all(|c| c.is_some_and(|h| h == step || known(h)));
-        in_body.is_empty() && steps_up && starts_known
+        let steps_up = stores(continuing, step) && loads(continuing, left) == Some(i) && small(right).is_some_and(|s| s > 0);
+        // the one other change, if any, gives the start
+        all.retain(|c| *c != Some(step));
+        let starts = match all[..] {
+            [] => f.local_variables[i].init.is_none_or(|h| small(h).is_some()),
+            [Some(start)] => small(start).is_some() && stores(before, start),
+            _ => false,
+        };
+        steps_up && starts
     }
 
     /// Functions of `module` that write a vector's component by a run-time index (`v[i] = …`) while a loop with no
-    /// fixed count runs, in the function itself or around a call of it. FXC (DX12 on Windows) can't address such a
+    /// small fixed count runs, in the function itself or around a call of it. FXC (DX12 on Windows) can't address such a
     /// component, so it unrolls every loop around the write, and a loop it can't unroll fails the whole module (X3511).
     fn indexed_vector_writes_in_open_loops(module: &wgpu::naga::Module) -> std::collections::BTreeSet<String> {
         use wgpu::naga::valid::{Capabilities, FunctionInfo, ModuleInfo, ValidationFlags, Validator};
@@ -1461,7 +1492,7 @@ mod tests {
             }
             // (`open`: a loop with no fixed count runs around `b`)
             fn block(&mut self, f: &Function, info: &FunctionInfo, b: &Block, open: bool) {
-                for st in b.iter() {
+                for (at, st) in b.iter().enumerate() {
                     match st {
                         Statement::Store { pointer, .. } if open && matches!(f.expressions[*pointer], E::Access { .. }) => {
                             let ty = info[*pointer].ty.inner_with(&self.module.types);
@@ -1477,7 +1508,7 @@ mod tests {
                         }
                         Statement::Switch { cases, .. } => cases.iter().for_each(|c| self.block(f, info, &c.body, open)),
                         Statement::Loop { body, continuing, .. } => {
-                            let open = open || !has_fixed_count(f, body, continuing);
+                            let open = open || !has_fixed_count(self.module, f, &b[..at], body, continuing);
                             self.block(f, info, body, open);
                             self.block(f, info, continuing, open);
                         }
@@ -1494,8 +1525,9 @@ mod tests {
         walk.found
     }
 
-    /// No kernel writes a vector's component by a run-time index inside a loop with no fixed count: FXC refuses the
-    /// module, and every render on Windows falls back to the CPU. The finish kernel did, through the masks' mixer.
+    /// No render kernel writes a vector's component by a run-time index inside a loop with no small fixed count: FXC
+    /// refuses the module, and every render on Windows falls back to the CPU. The finish kernel did, through the masks'
+    /// mixer.
     #[test]
     fn no_kernel_makes_fxc_unroll_a_loop_with_no_fixed_count() {
         let parse = |src: &str| wgpu::naga::front::wgsl::parse_str(src).unwrap();
@@ -1503,13 +1535,20 @@ mod tests {
         let found = |outer: &str, write: &str| {
             let module = parse(&format!(
                 "@group(0) @binding(0) var<storage, read_write> a: array<f32>;
+                const TWO: u32 = 2u;
+                const NONE: u32 = 0u;
                 fn bump(p: ptr<function, u32>) {{ *p = u32(a[1]); }}
                 fn look() -> f32 {{ var v = vec3<f32>(0.0); for (var o = 0u; o < 3u; o++) {{ {write} }} return v.x; }}
                 @compute @workgroup_size(1) fn main() {{ {outer} a[0] = look(); }} }}"
             ));
             indexed_vector_writes_in_open_loops(&module).into_iter().collect::<Vec<_>>()
         };
-        for fixed in ["for (var k = 0u; k < 4u; k++) {", "for (var k = 1; k <= 7; k += 2) {"] {
+        for fixed in [
+            "for (var k = 0u; k < 4u; k++) {",
+            "for (var k = 1; k <= 7; k += 2) {",
+            "for (var k = 0u; k < 4u; k += TWO) {",
+            "for (var j = 0u; j < 3u; j++) { for (var k = 0u; k < 4u; k++) { a[0] = look(); }",
+        ] {
             assert!(found(fixed, "v[o] = 1.0;").is_empty(), "FXC unrolls a loop with a fixed count: {fixed}");
         }
         for open in [
@@ -1519,6 +1558,14 @@ mod tests {
             "for (var k = 0u; k < 4u; k++) { k = u32(a[0]);",
             "for (var k = 0u; k < 4u; k++) { bump(&k);",
             "var k = 0u; while (k < 4u) { k += u32(a[0]);",
+            "for (var k = 0u; k < 4u; k += NONE) {",
+            "var k = 0u; let start = k; for (; k < 4u; k = start + 1u) {",
+            "var k = 0u; let start = k; for (; start < 4u; k++) {",
+            "var k = 0u; if (a[1] > 0.0) { k = 2u; } for (; k < 4u; k++) {",
+            "for (var k = 0u; k < 1000u; k++) {",
+            "for (var k = 0u; k <= 4294967295u; k++) {",
+            // (the call is in the loop; the block after it only closes the template)
+            "var k = 0u; loop { if (k < 4u) {} else { break; } a[0] = look(); continuing { if (a[1] > 0.0) { k++; } } } {",
             "while (a[0] < 4.0) {",
             "loop { if (a[0] > 4.0) { break; }",
         ] {
