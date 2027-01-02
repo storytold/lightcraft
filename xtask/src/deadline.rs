@@ -17,7 +17,8 @@
 //!   `Doc-tests` line, so that counts toward their limit. Clearing the clock until they start would
 //!   not be safe: that line comes on stderr and their header on stdout, and read in the other order
 //!   they would be left with no limit. A test that prints cargo's indented `Running` line itself
-//!   restarts the clock: nothing tells the two apart. Cargo runs loud for this
+//!   restarts the clock: nothing tells the two apart. So the program it names is started (for its
+//!   `--list`) only if it is a test binary cargo built ([`cargo_test_binary`]). Cargo runs loud for this
 //!   (`CARGO_TERM_QUIET=false`, no `-q`): a quiet cargo prints no `Running` lines. Nor verbose
 //!   (`CARGO_TERM_VERBOSE=false`, no `-v`): that prints one for every compiler it runs.
 //!   `cargo nextest run` prints none, so xtask doesn't time it: nextest's own `slow-timeout` in `.config/nextest.toml` ends a hung test instead, whatever
@@ -774,6 +775,12 @@ fn with_options(cmd: &Command, options: &[&str]) -> Command {
     c.args(cmd.get_args().take_while(|a| *a != "--"));
     c.args(options);
     c.args(cmd.get_args().skip_while(|a| *a != "--"));
+    run_as(&mut c, cmd);
+    c
+}
+
+/// Have `c` run in `cmd`'s directory and with its environment changes.
+fn run_as(c: &mut Command, cmd: &Command) {
     if let Some(dir) = cmd.get_current_dir() {
         c.current_dir(dir);
     }
@@ -783,7 +790,6 @@ fn with_options(cmd: &Command, options: &[&str]) -> Command {
             None => c.env_remove(key),
         };
     }
-    c
 }
 
 /// The tests a test binary would run (`--list`), as far as they were read.
@@ -1012,15 +1018,7 @@ fn loud(cmd: &Command) -> Command {
             c.arg(arg);
         }
     }
-    if let Some(dir) = cmd.get_current_dir() {
-        c.current_dir(dir);
-    }
-    for (key, value) in cmd.get_envs() {
-        match value {
-            Some(v) => c.env(key, v),
-            None => c.env_remove(key),
-        };
-    }
+    run_as(&mut c, cmd);
     c.env("CARGO_TERM_QUIET", "false").env("CARGO_TERM_VERBOSE", "false");
     c
 }
@@ -1031,6 +1029,40 @@ fn loud(cmd: &Command) -> Command {
 /// after `--`.
 fn lister_args(cmd: &Command) -> Vec<std::ffi::OsString> {
     cmd.get_args().skip_while(|a| *a != "--").skip(1).map(std::ffi::OsStr::to_os_string).collect()
+}
+
+/// The `cargo metadata` of the workspace `cmd`, a cargo command, runs in.
+fn metadata_of(cmd: &Command) -> Command {
+    let mut c = Command::new(cmd.get_program());
+    c.args(["metadata", "--format-version", "1", "--no-deps"]);
+    run_as(&mut c, cmd);
+    c
+}
+
+/// `exe`, which a line like cargo's `Running` named, if it is a test binary cargo built where
+/// `metadata` ([`metadata_of`] the run) says this run's are; `None` when it isn't or can't be told. A
+/// test can print such a line too, naming any program.
+fn cargo_test_binary(metadata: Command, exe: &Path) -> Option<PathBuf> {
+    let exe = metadata.get_current_dir().map_or_else(|| exe.to_path_buf(), |dir| dir.join(exe)).canonicalize().ok()?;
+    let found = watch(metadata, LIST_LIMIT, Clock::Start, Output::Capture).ok()?;
+    if !matches!(found.ended, Ended::Exited(status) if status.success()) {
+        return None;
+    }
+    let found: serde_json::Value = serde_json::from_str(&found.stdout).ok()?;
+    // where cargo builds, which is the target directory unless `build.build-dir` is set
+    let dir = found.get("build_directory").or_else(|| found.get("target_directory"))?.as_str()?;
+    (exe.starts_with(Path::new(dir).canonicalize().ok()?) && is_test_build(&exe)?).then_some(exe)
+}
+
+/// Whether cargo built `exe` as a test binary rather than an app, which it puts in the same directory
+/// under the same kind of name: `<profile>/.fingerprint/<package>-<hash>/`, with the hash of the
+/// executable's own name, holds a `test-…` file.
+fn is_test_build(exe: &Path) -> Option<bool> {
+    let hash = |name: &std::ffi::OsStr| name.to_str().and_then(|n| n.rsplit_once('-')).map(|(_, hash)| hash.to_owned());
+    let own = hash(exe.file_stem()?)?;
+    let builds = exe.parent()?.parent()?.join(".fingerprint").read_dir().ok()?.flatten();
+    let mut files = builds.filter(|b| hash(&b.file_name()).as_ref() == Some(&own)).filter_map(|b| b.path().read_dir().ok()).flatten().flatten();
+    Some(files.any(|f| f.file_name().to_string_lossy().starts_with("test-")))
 }
 
 /// Whether `cmd` is a `cargo nextest` command.
@@ -1061,8 +1093,7 @@ fn cargo_tests(cmd: Command, limit: Option<Duration>, shown: &mut Vec<String>) -
     if std::io::stderr().is_terminal() && std::env::var_os("CARGO_TERM_COLOR").is_none() {
         cmd.env("CARGO_TERM_COLOR", "always");
     }
-    let dir = cmd.get_current_dir().map(Path::to_path_buf);
-    let filters = lister_args(&cmd);
+    let (metadata, filters) = (metadata_of(&cmd), lister_args(&cmd));
     let watched = watch(cmd, limit, Clock::EachBinary, Output::Stream)?;
     if watched.held_open {
         shown.push(held_open_note());
@@ -1071,11 +1102,7 @@ fn cargo_tests(cmd: Command, limit: Option<Duration>, shown: &mut Vec<String>) -
         Ended::Exited(status) if status.success() => Ok(()),
         Ended::Exited(status) => Err(format!("exited with {status}")),
         Ended::TimedOut(progress, killed) => {
-            let listed = progress.exe.as_ref().and_then(|exe| {
-                let exe = match &dir {
-                    Some(dir) if exe.is_relative() => dir.join(exe),
-                    _ => exe.clone(),
-                };
+            let listed = progress.exe.as_ref().and_then(|exe| cargo_test_binary(metadata, exe)).and_then(|exe| {
                 let mut lister = Command::new(exe);
                 lister.args(&filters);
                 list_tests(lister, LIST_LIMIT, LIST_MAX_BYTES)
@@ -1550,6 +1577,61 @@ mod tests {
         // and without any Running line at all, the binary's own `running N tests` starts it
         let err = cargo_tests(sh("echo 'running 1 test'; sleep 300"), Some(Duration::from_secs(1)), &mut Vec::new()).unwrap_err();
         assert_eq!(err, "timed out after 1 s: a test binary");
+    }
+
+    /// A test can print a line like cargo's too. Whatever program it names, the timeout report's `--list`
+    /// starts only the test binaries cargo built: not a script, nor the app built beside them.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_test_binary_cargo_built_is_started_for_the_report() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("decoy");
+        let (helper, helper_ran, app_ran) = (dir.join("helper"), dir.join("helper.ran"), dir.join("app.ran"));
+        std::fs::write(&helper, format!("#!/bin/sh\necho > '{}'\n", helper_ran.display())).unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for sub in ["src", "tests"] {
+            std::fs::create_dir(dir.join(sub)).unwrap();
+        }
+        let manifest = "[package]\nname = \"app\"\nversion = \"0.0.0\"\nedition = \"2024\"\n[[bin]]\nname = \"app\"\ntest = false\n[workspace]\n";
+        std::fs::write(dir.join("Cargo.toml"), manifest).unwrap();
+        std::fs::write(dir.join("src/main.rs"), format!("fn main() {{ std::fs::write({app_ran:?}, []).unwrap(); }}")).unwrap();
+        let tests = format!(
+            "use std::{{io::Write, path::{{Path, PathBuf}}}};
+            fn hang() {{ std::thread::sleep(std::time::Duration::from_secs(300)) }}
+            fn print(exe: &Path) {{ writeln!(std::io::stderr(), \"     Running decoy ({{}})\", exe.display()).unwrap(); }}
+            fn app() -> PathBuf {{
+                let built = std::env::current_exe().unwrap().parent().unwrap().read_dir().unwrap().map(|f| f.unwrap().path());
+                built.filter(|p| p.extension().is_none()).find(|p| p.file_name().unwrap().to_string_lossy().starts_with(\"app-\")).unwrap()
+            }}
+            #[test] fn hangs() {{ hang() }}
+            #[test] fn names_a_helper() {{ print(Path::new({helper:?})); hang() }}
+            #[test] fn names_the_app() {{ print(&app()); hang() }}"
+        );
+        std::fs::write(dir.join("tests/it.rs"), tests).unwrap();
+        let cargo = |args: &[&str]| {
+            let mut c = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+            c.args(["test", "--test", "it"]).args(args).current_dir(&dir);
+            for var in ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"] {
+                c.env_remove(var);
+            }
+            c
+        };
+        assert!(cargo(&["--no-run"]).status().unwrap().success());
+        let timed_out = |test: &str| {
+            let mut shown = Vec::new();
+            let err = cargo_tests(cargo(&["--", test]), Some(Duration::from_secs(4)), &mut shown).unwrap_err();
+            (err, shown.join("\n"))
+        };
+        std::thread::scope(|s| {
+            let runs = ["hangs", "names_a_helper", "names_the_app"].map(|test| s.spawn(move || timed_out(test)));
+            let [own, helped, app] = runs.map(|run| run.join().unwrap());
+            assert!(own.1.contains("no result from 1 other test(s) of 1") && own.1.contains(": hangs"), "cargo's own line: {own:?}");
+            assert!(helped.0.ends_with(&format!("decoy ({})", helper.display())), "the test's line was read: {helped:?}");
+            assert!(app.0.contains("decoy (") && app.0.contains("/app-"), "the test's line was read: {app:?}");
+        });
+        assert!(!helper_ran.exists(), "the script was started");
+        assert!(!app_ran.exists(), "the app was started");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]

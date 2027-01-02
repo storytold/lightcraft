@@ -109,7 +109,7 @@ longer be its own, and the report says so. Windows
 uses `taskkill /T`. The run reports `timed out after N min: <binary>`, what
 the kill found, the tests still running (libtest's "has been running for over 60 seconds" warnings,
 or the test a single-threaded run started) and those that never reported a result (`--list`, itself
-bounded in time and size). Under nextest, xtask sets `NEXTEST_PROFILE=xtask` (unless the caller set
+bounded in time and size; under `cargo test` only of a binary that is a test cargo built for this run, as a test can print a `Running` line too). Under nextest, xtask sets `NEXTEST_PROFILE=xtask` (unless the caller set
 one), and that profile's `slow-timeout` in `.config/nextest.toml` kills a test after 30 minutes
 instead, whatever `LIGHTCRAFT_TEST_BINARY_TIMEOUT` says (xtask notes that when it is set); a plain
 `cargo nextest run` uses the default profile and keeps nextest's own defaults. The wait for the CI slot gives up after `LIGHTCRAFT_CI_LOCK_WAIT` minutes
