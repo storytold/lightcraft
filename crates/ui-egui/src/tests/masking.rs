@@ -5817,7 +5817,7 @@ fn crop_suggestions_follow_the_remembered_ratio_before_the_first_edit() {
 /// already cropped with a lock or on an untouched one.
 #[test]
 fn a_bad_remembered_ratio_does_not_block_a_crop_suggestion() {
-    for (bad, cropped) in [(json!([0, -3]), false), (json!([1, 1, 1]), false), (json!([1, 1, 1]), true)] {
+    for (bad, cropped) in [(json!([0, -3]), false), (json!([21, 1]), false), (json!([1, 1, 1]), false), (json!([1, 1, 1]), true)] {
         let mut h = detail("panel.crop");
         h.settle(SETTLE);
         if cropped {

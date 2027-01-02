@@ -1174,7 +1174,7 @@ impl LightcraftApp {
         if d.crop != lightcraft_develop::Crop::default() {
             return None;
         }
-        let (aw, ah) = Self::crop_aspect_pair(self.crop_tool_default_aspect(photo)?.as_array()?)?;
+        let (aw, ah) = Self::crop_aspect_pair(self.remembered_lock(photo)?.as_array()?)?;
         let p = self.session.catalog.photo(photo)?;
         let (w, h) = (f64::from(p.width.max(1)), f64::from(p.height.max(1)));
         let (w, h) = if d.orientation.swaps_axes() { (h, w) } else { (w, h) };
