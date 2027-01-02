@@ -1467,6 +1467,7 @@ fn app_messages() -> std::collections::BTreeSet<String> {
     labels.push(crate::menus::menubar::EXIT_FULL_SCREEN);
     // the font credit's group name reaches `tr` through its constant
     labels.push(crate::theme::CRAFT_FONTS_GROUP);
+    labels.extend([crate::reference_match::LABEL, crate::reference_match::BROWSER, lightcraft_engine::cmd::reference_match::CANCELLED]);
     labels.extend(lightcraft_develop::CONTROLS.iter().map(|control| control.label));
     labels.extend(crate::panels::settings::TABS.iter().map(|(_, label)| *label));
     for (_, label, kind) in rules::FIELDS {

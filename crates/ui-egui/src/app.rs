@@ -303,6 +303,7 @@ impl LightcraftApp {
             window_refused: None,
             region_tiles: Default::default(),
             compare_windows: [None; 2],
+            reference_match: None,
             compare_tiles: Default::default(),
             compare_hold_until: f64::NEG_INFINITY,
             survey_motion: Default::default(),
