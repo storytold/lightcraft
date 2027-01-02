@@ -125,13 +125,14 @@ pub fn job_limit() -> Option<u64> {
     }
 }
 
-/// The memory a job object still lets its processes commit (bytes), with `used` committed by all of them now: the
-/// smaller of its per-process limit, which a new process gets whole, and what is left of its whole-job limit. With
-/// `used` unknown the whole-job limit counts whole; `None` when neither limit is set.
-pub fn job_memory_room(job: JobLimits, used: Option<u64>) -> Option<u64> {
+/// The memory a job object still lets its processes commit (bytes): the smaller of its per-process limit, which a new
+/// process gets whole, and what is left of its whole-job limit. `used` reads what all of them have committed now, and is
+/// called only for a job with a whole-job limit, as reading it can disturb a launcher ([`job_headroom`]). When it is
+/// unknown the whole-job limit counts whole; `None` when neither limit is set.
+pub fn job_memory_room(job: JobLimits, used: impl FnOnce() -> Option<u64>) -> Option<u64> {
     let whole_job = job_memory_limit(JobLimits { flags: job.flags & JOB_OBJECT_LIMIT_JOB_MEMORY, ..job });
     let per_process = job_memory_limit(JobLimits { flags: job.flags & JOB_OBJECT_LIMIT_PROCESS_MEMORY, ..job });
-    smaller(per_process, whole_job.map(|limit| limit.saturating_sub(used.unwrap_or(0))))
+    smaller(per_process, whole_job.map(|limit| limit.saturating_sub(used().unwrap_or(0))))
 }
 
 /// The room left under the memory limits of the job object this process runs in ([`job_limit`]'s job, with the same
@@ -140,7 +141,7 @@ pub fn job_memory_room(job: JobLimits, used: Option<u64>) -> Option<u64> {
 pub fn job_headroom() -> Option<u64> {
     #[cfg(windows)]
     {
-        crate::win32::job_limits().and_then(|job| job_memory_room(job, crate::win32::job_memory_used()))
+        crate::win32::job_limits().and_then(|job| job_memory_room(job, crate::win32::job_memory_used))
     }
     #[cfg(not(windows))]
     {
@@ -546,13 +547,30 @@ mod tests {
     #[test]
     fn the_room_in_a_job_leaves_out_what_it_uses() {
         let both = JOB_OBJECT_LIMIT_JOB_MEMORY | JOB_OBJECT_LIMIT_PROCESS_MEMORY;
-        let room = |flags, used| job_memory_room(JobLimits { flags, process_memory: 3 * GIB, job_memory: 8 * GIB }, used);
+        let room = |flags, used| job_memory_room(JobLimits { flags, process_memory: 3 * GIB, job_memory: 8 * GIB }, || used);
         assert_eq!(room(JOB_OBJECT_LIMIT_JOB_MEMORY, Some(7 * GIB)), Some(GIB));
         assert_eq!(room(JOB_OBJECT_LIMIT_JOB_MEMORY, Some(9 * GIB)), Some(0), "over its limit");
         assert_eq!(room(JOB_OBJECT_LIMIT_JOB_MEMORY, None), Some(8 * GIB), "use unknown");
         assert_eq!(room(both, Some(GIB)), Some(3 * GIB), "a process's own limit is the smaller");
         assert_eq!(room(both, Some(7 * GIB)), Some(GIB), "the room in the job is the smaller");
         assert_eq!(room(0, Some(7 * GIB)), None, "no limit set");
+    }
+
+    /// Reading a job's use can take a launcher's notification, so it is read only where it counts.
+    #[test]
+    fn the_use_of_a_job_without_a_whole_job_limit_is_not_read() {
+        let reads = |flags, job_memory| {
+            let mut reads = 0;
+            job_memory_room(JobLimits { flags, process_memory: 3 * GIB, job_memory }, || {
+                reads += 1;
+                None
+            });
+            reads
+        };
+        assert_eq!(reads(0, 8 * GIB), 0, "no limit set");
+        assert_eq!(reads(JOB_OBJECT_LIMIT_PROCESS_MEMORY, 8 * GIB), 0, "a limit per process only");
+        assert_eq!(reads(JOB_OBJECT_LIMIT_JOB_MEMORY, u64::MAX), 0, "a whole-job limit that limits nothing");
+        assert_eq!(reads(JOB_OBJECT_LIMIT_JOB_MEMORY, 8 * GIB), 1);
     }
 
     /// The flag values match the Windows headers' (#3652).
