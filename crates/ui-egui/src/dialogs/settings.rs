@@ -30,6 +30,7 @@ mod general;
 pub(crate) use general::{program_field_focused, program_field_targeted};
 mod import;
 mod libraries;
+mod logo;
 mod map;
 mod performance;
 mod slideshow;

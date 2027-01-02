@@ -540,6 +540,18 @@ fn keeps_photo_server_open(_d: &crate::state::Dialog) -> bool {
     false
 }
 
+/// Legacy logo keys in `ui.set` (`showAppLogo` / `title_bar_logo_mode`) override the serialized
+/// current `titleBarLogoMode` unless the patch also sets canonical `titleBarLogoMode`.
+fn strip_stale_logo_mode_for_legacy_patch(merged: &mut Value, patch: &Value) {
+    if let Some(patch_settings) = patch.get("settings").and_then(Value::as_object)
+        && !patch_settings.contains_key("titleBarLogoMode")
+        && (patch_settings.contains_key("title_bar_logo_mode") || patch_settings.contains_key("showAppLogo"))
+        && let Some(merged_settings) = merged.get_mut("settings").and_then(Value::as_object_mut)
+    {
+        merged_settings.remove("titleBarLogoMode");
+    }
+}
+
 /// Why `ui.set` refuses the UI state `u` it was asked for, if it does.
 fn ui_set_refusal(app: &LightcraftApp, u: &crate::UiState, asked_for: &Value) -> Option<String> {
     if asked_for.get("clickZoom").is_some() && !crate::state::CLICK_ZOOMS.contains(&u.click_zoom) {
@@ -844,6 +856,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
             {
                 fields.remove("followSystemLanguage");
             }
+            strip_stale_logo_mode_for_legacy_patch(&mut v, p);
             match serde_json::from_value::<crate::UiState>(v) {
                 Ok(mut u) => {
                     u.settle_click_zoom(p);

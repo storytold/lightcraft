@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 craft = { workspace = true }
 craft-fonts-build = { workspace = true }
+craft-image-codecs = { workspace = true }
 lightcraft-geom = { workspace = true }
 lightcraft-meta = { workspace = true }
 lightcraft-color = { workspace = true }
