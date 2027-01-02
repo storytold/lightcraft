@@ -428,7 +428,6 @@ fn a_late_render_cannot_restore_an_evicted_historical_product() {
 }
 
 #[test]
-#[ignore = "flaky: #5543"]
 fn a_pending_variant_cannot_cache_plain_pixels_as_denoised() {
     let mut x = setup("denoise-pending-variant", true);
     let id = photo(&x.s);
@@ -453,6 +452,7 @@ fn a_pending_variant_cannot_cache_plain_pixels_as_denoised() {
 
     x.s.execute("denoise.settings", &json!({"auto": true})).unwrap();
     let made = x.s.preview_job(id, 160, 160, true, &saved).unwrap().run();
+    assert!(made.loaded.as_ref().is_some_and(|l| l.denoised.is_some()), "the product was made again: {:?}", made.rendered.as_ref().err());
     x.s.accept(&made);
     x.s.execute("denoise.settings", &json!({"auto": false})).unwrap();
     let restored = x.s.variant_job(id, &saved, 160).unwrap();
@@ -460,6 +460,33 @@ fn a_pending_variant_cannot_cache_plain_pixels_as_denoised() {
     assert_eq!(restored.cache.as_ref().unwrap().1, key, "the disk thumbnail still identifies the same pixels");
     assert_eq!(restored.run().rendered.unwrap().image.data, expected.data);
     assert_eq!(x.s.variant_job(id, &plain, 160).unwrap().key, plain_key);
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+/// A historical edit's denoised picture made again where no render of it is accepted (an export) is the one its
+/// variant thumbnail shows, under the key it had: the index of pictures is not the only witness (#5543).
+#[test]
+fn a_variant_uses_a_picture_made_again_without_a_kept_render() {
+    let mut x = setup("denoise-unkept-remake", true);
+    let id = photo(&x.s);
+    set_amount(&mut x.s, 100.0);
+    pump_until_ready(&mut x.s, 1);
+    let saved = x.s.develop_of(id).unwrap();
+    x.s.execute("denoise.settings", &json!({"auto": false})).unwrap();
+    x.s.execute("denoise.photo.model", &json!({"model": "builtin"})).unwrap();
+    let ready = x.s.variant_job(id, &saved, 160).unwrap();
+    let key = ready.cache.as_ref().unwrap().1;
+    let expected = ready.run().rendered.unwrap().image;
+    assert_eq!(x.s.execute("denoise.clear", &json!({})).unwrap()["deleted"], 1);
+    let missing = x.s.variant_job(id, &saved, 160).unwrap();
+    assert_ne!(missing.cache.as_ref().unwrap().1, key, "without the picture the variant is the plain one");
+
+    let (spec, _) = x.s.denoise_for_export(id, &saved).unwrap().unwrap();
+    assert!((spec.make.as_ref().unwrap())().unwrap(), "the export made the picture again");
+    let restored = x.s.variant_job(id, &saved, 160).unwrap();
+    assert_eq!(restored.cache.as_ref().unwrap().1, key, "the picture on disk is found: the same pixels, the same disk key");
+    assert_eq!(restored.run().rendered.unwrap().image.data, expected.data);
     drop(x.s);
     let _ = std::fs::remove_dir_all(x.dir);
 }
