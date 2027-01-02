@@ -25,6 +25,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const POLL: Duration = Duration::from_secs(2);
+/// How many looks a wait shorter than that many [`POLL`]s gets, at least [`MIN_POLL`] apart.
+const SHORT_WAIT_POLLS: u32 = 10;
+const MIN_POLL: Duration = Duration::from_millis(50);
 
 /// How long to wait for a slot, in minutes.
 pub const WAIT_ENV: &str = "LIGHTCRAFT_CI_LOCK_WAIT";
@@ -130,12 +133,14 @@ pub fn acquire(root: &Path, command: &str) -> Result<Option<Held>, String> {
     wait_for_slot(&dir, slots(), &owner, wait, POLL)
 }
 
-/// Take a slot of `slots` in `dir`, polling every `poll` for at most `wait` (`None`: no limit).
+/// Take a slot of `slots` in `dir`, polling every `poll` (more often when `wait` is short, so that one
+/// sleep doesn't use it up) for at most `wait` (`None`: no limit).
 fn wait_for_slot(dir: &Path, slots: usize, owner: &str, wait: Option<Duration>, poll: Duration) -> Result<Option<Held>, String> {
     if let Some(held) = try_acquire(dir, slots, owner)? {
         return Ok(Some(held));
     }
     let waiting = Instant::now();
+    let poll = wait.map_or(poll, |w| poll.min((w / SHORT_WAIT_POLLS).max(MIN_POLL)));
     let limit = wait.map_or_else(|| "no time limit".to_owned(), |w| format!("for up to {}", crate::deadline::show(w)));
     eprintln!("=== ci: waiting for another CI run to finish ({slots} at a time; LIGHTCRAFT_CI_SLOTS changes it), {limit} ({WAIT_ENV}) ===");
     for h in holders(dir, slots) {
@@ -259,6 +264,20 @@ mod tests {
         let err = wait_for_slot(&dir, 1, "second", Some(Duration::from_millis(100)), Duration::from_secs(5)).err().expect("gave up");
         assert!(t.elapsed() >= Duration::from_millis(100) && t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
         assert!(err.contains("gave up after waiting 100 ms"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_slot_freed_early_in_a_wait_shorter_than_the_poll_interval_is_taken() {
+        let dir = scratch("short-freed");
+        let held = try_acquire(&dir, 1, "first").unwrap().expect("free slot");
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(held);
+        });
+        let got = wait_for_slot(&dir, 1, "second", Some(Duration::from_secs(5)), Duration::from_secs(60));
+        release.join().unwrap();
+        assert!(got.as_ref().is_ok_and(Option::is_some), "{:?}", got.err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
