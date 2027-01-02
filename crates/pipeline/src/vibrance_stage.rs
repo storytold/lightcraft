@@ -109,7 +109,9 @@ impl LookVibrance {
         Some(LookVibrance { stage, curve: crate::default_tone::curve(0.0)? })
     }
 
-    /// The light the default curve turns into display value `v`, up to the curve's white.
+    /// The light the default curve turns into display value `v`. From the last knot on (display 0.9995) it is the curve's
+    /// white, although [`CameraTone::apply_rolloff`] still rises there: any amount of light ends up in that last stretch,
+    /// so undoing it would let a difference nobody can see in `v` change the colour a lot.
     #[inline]
     fn undo(&self, v: f32) -> f32 {
         let knots = self.curve.knots();

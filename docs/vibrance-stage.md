@@ -63,13 +63,17 @@ finishes with, read as if the default base curve had rendered it:
 1. Take the look's colour in linear ProPhoto RGB, with channels below 0 counted as 0. `M` and `m` are its largest and
    smallest channel.
 2. Undo the default base curve (at exposure offset 0) on `M` and `m`. The middle channel keeps its place between them.
-   A value above the curve's white counts as its white.
+   A value from 0.9995 of display white up, where the curve's last point is, counts as the curve's white. Brighter light
+   only brings the curve closer to display white, so a channel up there could stand for any amount of light.
 3. Apply the rule above to that light.
 4. Put the curve back. The largest and the smallest channel each move by the difference the rule makes through the curve,
    and the middle one keeps its place between them.
 
 A grey pixel stays as it is, and Vibrance at 0 changes nothing. On a look that renders exactly as the default curve does,
-the result is the one Vibrance gives without a look.
+the result is the one Vibrance gives without a look, for light up to the curve's white. A colour with a channel brighter
+than that can differ, because without a look the rule still sees how bright the light was. Over random colours with a
+channel in that last stretch the largest difference was about five 8-bit levels, at −50 and −100, and most were far
+smaller.
 
 The change is stronger than the earlier Vibrance's at both ends of the slider, and it reaches brightness, which the earlier
 one leaves nearly alone. At +100 blue skies get darker, and at −100 most colours do. On the X-T4's PROVIA, Velvia and

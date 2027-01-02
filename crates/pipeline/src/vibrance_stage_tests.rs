@@ -194,3 +194,30 @@ fn a_looks_vibrance_leaves_zero_without_a_jump() {
         }
     }
 }
+
+/// The curve only approaches display white above its last knot, so what a look renders up there could be any amount of
+/// light. Two colours that differ by less than can be seen there still come out alike.
+#[test]
+fn a_look_near_white_gives_no_sudden_change_of_colour() {
+    for (mid, low) in [(0.98, 0.97), (0.8, 0.6), (0.4, 0.1)] {
+        for v in [-100.0, -50.0, 50.0, 100.0] {
+            let [a, b] = [0.9996, 0.99999].map(|hi| on_look(v).apply([hi, mid, low]));
+            assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < 2e-3), "{mid}, {low} at {v}: {a:?} and {b:?}");
+        }
+    }
+}
+
+/// V56 builds on V53. Blacks is below 0, which V50 changed on a JPEG, so a photo that fell back to V49 would show.
+#[test]
+fn v56_renders_a_jpeg_as_v53_does() {
+    let src = Rgb32f::from_fn(48, 32, |x, y| [0.01 + 0.012 * x as f32, 0.15, 0.02 + 0.015 * y as f32]);
+    let img = |p: Process, v: f64| {
+        let mut s = on(p, v);
+        s.light.blacks = -60.0;
+        render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(48, 32)).image.data
+    };
+    assert!(img(Process::V49, 0.0) != img(Process::V53, 0.0));
+    for v in [0.0, 70.0] {
+        assert!(img(Process::V53, v) == img(Process::V56, v), "{v}");
+    }
+}
