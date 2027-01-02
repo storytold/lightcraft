@@ -298,6 +298,19 @@ fn the_copy_across_volumes_is_whole_or_absent_and_never_replaces() {
     assert_eq!(std::fs::read(&to).unwrap(), b"other");
 }
 
+/// A share mounted by macOS refuses the full flush: the copy takes the one that falls back to a plain `fsync`.
+#[test]
+fn the_copy_is_flushed_in_the_way_a_share_takes() {
+    use crate::rename::MoveFs;
+    use lightcraft_catalog::safe_file::syncs_on_this_thread;
+    let dir = Scratch::new("copy-flush");
+    let from = dir.0.join("local/flushed.raw");
+    std::fs::write(&from, b"photo").unwrap();
+    let before = syncs_on_this_thread();
+    crate::rename::RealFs.copy_no_replace(&from, &dir.0.join("share/flushed.raw")).unwrap();
+    assert!(syncs_on_this_thread() > before);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn two_case_distinct_links_are_not_a_respelling() {
