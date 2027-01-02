@@ -1054,9 +1054,11 @@ fn cargo_test_binary(metadata: Command, exe: &Path) -> Option<PathBuf> {
     (exe.starts_with(Path::new(dir).canonicalize().ok()?) && is_test_build(&exe)?).then_some(exe)
 }
 
-/// Whether cargo built `exe` as a test binary rather than an app, which it puts in the same directory
-/// under the same kind of name, `<crate>-<hash>`: `<profile>/.fingerprint/<package>-<hash>/` holds a
-/// `test-<kind>-<target>` file for that crate. The whole file name counts, so another file with a test's hash isn't one.
+/// Whether cargo built `exe`, `<crate>-<hash>`, as a test binary rather than an app or an example: the
+/// fingerprint directory of that build holds a `test-<kind>-<target>` file for that crate. Cargo 1.100
+/// and later keep both in `<profile>/build/<package>/<hash>/`, as `out/<exe>` and `fingerprint/`; older
+/// ones have `<profile>/deps/<exe>` and `<profile>/.fingerprint/<package>-<hash>/`. The whole file name
+/// counts, so another file with a test's hash isn't one.
 fn is_test_build(exe: &Path) -> Option<bool> {
     let (krate, hash) = exe.file_name()?.to_str()?.strip_suffix(std::env::consts::EXE_SUFFIX)?.rsplit_once('-')?;
     let of_crate = |file: &str| {
@@ -1064,13 +1066,15 @@ fn is_test_build(exe: &Path) -> Option<bool> {
         let name = ["lib-", "bin-", "integration-test-", "example-", "bench-"].iter().find_map(|kind| target.strip_prefix(kind))?;
         Some(name.replace('-', "_") == krate)
     };
-    let builds = exe.parent()?.parent()?.join(".fingerprint").read_dir().ok()?.flatten();
-    let mut files = builds
-        .filter(|b| b.file_name().to_str().and_then(|n| n.rsplit_once('-')).is_some_and(|(_, h)| h == hash))
-        .filter_map(|b| b.path().read_dir().ok())
-        .flatten()
-        .flatten();
-    Some(files.any(|f| f.file_name().to_str().and_then(of_crate) == Some(true)))
+    let holds_test = |fingerprint: PathBuf| {
+        fingerprint.read_dir().is_ok_and(|files| files.flatten().any(|f| f.file_name().to_str().and_then(of_crate) == Some(true)))
+    };
+    let dir = exe.parent()?.parent()?;
+    if dir.file_name()? == hash {
+        return Some(holds_test(dir.join("fingerprint")));
+    }
+    let mut builds = dir.join(".fingerprint").read_dir().ok()?.flatten();
+    Some(builds.any(|b| b.file_name().to_str().and_then(|n| n.rsplit_once('-')).is_some_and(|(_, h)| h == hash) && holds_test(b.path())))
 }
 
 /// Whether `cmd` is a `cargo nextest` command.
@@ -1669,8 +1673,13 @@ mod tests {
             fn hang() {{ std::thread::sleep(std::time::Duration::from_secs(300)) }}
             fn print(exe: &Path) {{ writeln!(std::io::stderr(), \"     Running decoy ({{}})\", exe.display()).unwrap(); }}
             fn app() -> PathBuf {{
-                let built = std::env::current_exe().unwrap().parent().unwrap().read_dir().unwrap().map(|f| f.unwrap().path());
-                built.filter(|p| p.extension().is_none()).find(|p| p.file_name().unwrap().to_string_lossy().starts_with(\"app-\")).unwrap()
+                // beside this binary, or from cargo 1.100 on in the `out` of another build of the package
+                let own = std::env::current_exe().unwrap();
+                let builds = own.ancestors().nth(3).unwrap().read_dir().unwrap().map(|b| b.unwrap().path().join(\"out\"));
+                let dirs = std::iter::once(own.parent().unwrap().to_path_buf()).chain(builds);
+                let built = dirs.filter_map(|d| d.read_dir().ok()).flatten().map(|f| f.unwrap().path());
+                let is_app = |name: &str| name == \"app\" || name.starts_with(\"app-\");
+                built.filter(|p| p.extension().is_none()).find(|p| is_app(p.file_name().unwrap().to_str().unwrap())).unwrap()
             }}
             #[test] fn hangs() {{ hang() }}
             #[test] fn names_a_helper() {{ print(Path::new({helper:?})); hang() }}
@@ -1705,7 +1714,7 @@ mod tests {
             let [own, helped, app, copy, backup] = runs.map(|run| run.join().unwrap());
             assert!(own.1.contains("no result from 1 other test(s) of 1") && own.1.contains(": hangs"), "cargo's own line: {own:?}");
             assert!(helped.0.ends_with(&format!("decoy ({})", helper.display())), "the test's line was read: {helped:?}");
-            assert!(app.0.contains("decoy (") && app.0.contains("/app-"), "the test's line was read: {app:?}");
+            assert!(app.0.contains("decoy ("), "the test's line was read: {app:?}");
             assert!(copy.0.contains("/helper-"), "the test's line was read: {copy:?}");
             assert!(backup.0.ends_with(".old)"), "the test's line was read: {backup:?}");
         });
