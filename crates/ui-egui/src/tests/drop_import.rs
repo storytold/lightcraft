@@ -260,6 +260,9 @@ fn dropping_a_folder_directly_leaves_its_deleted_photos_deleted() {
     drop_files(&mut h, &[dir.path("trip")], false);
     assert!(h.step_until(SETTLE, |h| h.app.session.catalog.len() == 2 && h.app.import.is_none()), "the new photo arrives");
     assert!(deleted(&h), "the deleted one stays deleted");
+    drop_files(&mut h, &[dir.path("trip"), dir.path("trip/a.png")], false);
+    h.settle(SETTLE);
+    assert!(h.app.import.is_none() && deleted(&h), "a folder among the paths leaves it deleted, though its own file is there too");
     let a = dir.path("trip/a.png");
     let was = std::fs::read(&a).unwrap();
     std::fs::copy(dir.path("trip/b.png"), &a).unwrap();

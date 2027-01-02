@@ -204,13 +204,15 @@ impl ImportDialog {
     /// Mark the candidates whose photo is in Recently Deleted, and choose what happens to them. A
     /// card or folder still holds the files of the photos deleted since its last import, so they are
     /// left out. When the review holds nothing but deleted photos whose files were picked themselves
-    /// (`sources`), it restores them: a photo deleted by mistake comes back by importing its file
-    /// again (issue #706).
+    /// (`sources`, none of them a folder, even one the picked files are in), it restores them: a photo
+    /// deleted by mistake comes back by importing its file again (issue #706).
     pub fn set_trashed(&mut self, trashed: Vec<bool>) {
         self.trashed = trashed;
         let sources: std::collections::HashSet<&str> = self.sources.iter().map(String::as_str).collect();
         let picked = |(i, c): (usize, &ImportCandidate)| self.is_trashed(i) && sources.contains(c.path.as_str());
-        let restore = self.candidates.iter().enumerate().all(picked);
+        // (a source that is no candidate is the one a folder can be among: only those are asked)
+        let restore = self.candidates.iter().enumerate().all(picked)
+            && !self.sources.iter().filter(|s| !self.candidates.iter().any(|c| &c.path == *s)).any(|s| std::path::Path::new(s).is_dir());
         self.on_deleted = if restore { "restore" } else { "" }.into();
         for i in 0..self.candidates.len() {
             if !self.is_trashed(i) {
@@ -802,6 +804,24 @@ mod tests {
         assert_eq!(review(&files, [true, false]), [false, true]);
         assert_eq!(review(&["/card"], [true, true]), [false, false]);
         assert_eq!(review(&["/card"], [true, false]), [false, true]);
+    }
+
+    /// A folder among the sources leaves the deleted photos out even when every one of them was also
+    /// picked by file: the review follows the same rule as a drop without review.
+    #[test]
+    fn a_folder_beside_the_picked_file_leaves_its_deleted_photo_out() {
+        let dir = std::env::temp_dir().to_string_lossy().into_owned();
+        let file = format!("{dir}/lc-deleted-photo.jpg");
+        let review = |sources: Vec<String>| {
+            let candidates = vec![ImportCandidate { path: file.clone(), duplicate: Some("content".into()), ..Default::default() }];
+            let mut d = ImportDialog::new(candidates);
+            d.sources = sources;
+            d.set_trashed(vec![true]);
+            (d.on_deleted, d.checked)
+        };
+        assert_eq!(review(vec![file.clone()]), ("restore".to_string(), vec![true]), "the file alone restores it");
+        assert_eq!(review(vec![dir.clone(), file.clone()]), (String::new(), vec![false]), "a folder with it leaves it out");
+        assert_eq!(review(vec![file.clone(), dir]), (String::new(), vec![false]), "whatever the order");
     }
 
     /// A badge too wide to fit beside the checkbox goes under it instead of covering it (issue #1285).
