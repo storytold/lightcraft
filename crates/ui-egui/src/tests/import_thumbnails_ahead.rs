@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use lightcraft_catalog::MediaKind;
 use lightcraft_engine::Session;
-use lightcraft_engine::import::ImportCandidate;
+use lightcraft_engine::import::{ImportCandidate, ReviewFilter};
 use lightcraft_engine::memory::WorkGate;
 use serde_json::json;
 
@@ -99,7 +99,13 @@ impl Card {
     }
 
     fn open(&mut self) {
-        self.h.app.ui.dialog = Some(Dialog::Import { opts: Box::new(ImportDialog::new(self.candidates.clone())) });
+        self.open_filtered(ReviewFilter::default());
+    }
+
+    fn open_filtered(&mut self, filter: ReviewFilter) {
+        let mut dialog = ImportDialog::new(self.candidates.clone());
+        dialog.filter = filter;
+        self.h.app.ui.dialog = Some(Dialog::Import { opts: Box::new(dialog) });
     }
 
     /// [`Self::open`] with its only worker held at the first file, whenever that worker gets to run.
@@ -559,4 +565,65 @@ fn import_thumbnails_of_a_closed_review_are_background_work() {
     jobs.show([0].into());
     let new = jobs.list(0);
     assert!(old.start_in_background(2).is_some() && new.start_in_background(2).is_none());
+}
+
+/// Filtering to candidate 90 prioritizes slot 90 at filtered position 0 and triggers no reads for hidden files;
+/// filtering to zero shown files clears in-view tracking and retention without reading anything.
+#[test]
+fn import_thumbnails_filtered_grid_prioritizes_shown_slot_and_skips_hidden() {
+    let mut card = Card::new(MediaKind::Raw, 100, 1.0, 1);
+    card.candidates[90].locked = true;
+    let gate = card.gate.clone();
+    let closed = gate.write().unwrap();
+    card.open_filtered(ReviewFilter { locked: Some(true), ..Default::default() });
+    card.wait(|card| !card.reads().is_empty());
+    assert_eq!(card.reads(), [90], "slot 90 is read first");
+    assert_eq!(card.h.app.renderer.imports_in_view(), [90].into());
+    drop(closed);
+    card.settle();
+    assert_eq!(card.reads(), [90], "hidden candidates get no reads");
+    assert!(card.loaded(90));
+    let kept: Vec<u32> = card.h.app.renderer.textures.keys().filter_map(|s| if let Slot::Import(i) = s { Some(*i) } else { None }).collect();
+    assert_eq!(kept, [90]);
+
+    card.h.app.renderer.import_kept_override = Some(0);
+    if let Some(Dialog::Import { opts }) = &mut card.h.app.ui.dialog {
+        opts.filter.types = vec!["DNG".into()];
+    }
+    card.settle();
+    assert!(card.h.app.renderer.imports_in_view().is_empty());
+    assert!(card.h.app.renderer.textures.keys().all(|slot| !matches!(slot, Slot::Import(_))));
+    assert_eq!(card.reads(), [90], "an empty filter reads nothing");
+}
+
+/// With sparse filtered candidates, look-ahead ordering and retention map through `shown()`, never reading or retaining
+/// hidden files.
+#[test]
+fn import_thumbnails_filtered_look_ahead_reads_and_retains_only_shown() {
+    let mut card = Card::new(MediaKind::Raw, 400, 1.0, 1);
+    let shown: Vec<usize> = [10, 50, 90, 95].into_iter().chain((100..400).step_by(10)).collect();
+    for &i in &shown {
+        card.candidates[i].locked = true;
+    }
+    card.h.app.ui.import_thumb_size = 320.0;
+    card.open_filtered(ReviewFilter { locked: Some(true), ..Default::default() });
+    card.settle();
+    let drawn = card.drawn();
+    let reads = card.reads();
+    let in_view = card.h.app.renderer.imports_in_view();
+    assert!(in_view.contains(&10) && in_view.iter().all(|i| shown.contains(&(*i as usize))), "only shown in view: {in_view:?}");
+    assert!(reads.len() > drawn.len(), "look-ahead reads beyond drawn tiles: {reads:?} vs {drawn:?}");
+    assert!(reads.len() < shown.len(), "far filtered tiles are not read: {reads:?}");
+    assert_eq!(reads, &shown[..reads.len()], "reads follow filtered order: {reads:?}");
+
+    card.h.app.renderer.import_kept_override = Some(0);
+    card.request("ui.hoverWidget", json!({"id": "import:10"}));
+    card.scroll(-20000.0);
+    card.settle();
+    let kept: BTreeSet<usize> =
+        card.h.app.renderer.textures.keys().filter_map(|s| if let Slot::Import(i) = s { Some(*i as usize) } else { None }).collect();
+    assert!(!kept.is_empty() && kept.iter().all(|i| shown.contains(i)), "only shown tiles retained: {kept:?}");
+    assert!(!kept.contains(&10), "scrolled-away filtered tile was evicted: {kept:?}");
+    assert!(kept.contains(shown.last().unwrap()), "bottom filtered tile is retained: {kept:?}");
+    assert!(card.reads().iter().all(|i| shown.contains(i)), "hidden candidates still got no reads: {:?}", card.reads());
 }

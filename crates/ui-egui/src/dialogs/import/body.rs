@@ -151,22 +151,25 @@ pub(super) fn scan_summary(limited: bool, unreadable: usize, inaccessible: usize
 }
 
 /// Load the thumbnails near the view, in the order they are looked at: the rows in view from the top, then up to two
-/// screens of the rows the scrolling comes to next, nearest first. `near` has the tiles drawn (the rows in view and
-/// one beside them), `viewport` the part of the grid in view. Work for tiles farther away is dropped. Only a few of the tiles
-/// out of view are asked for at a time ([`Renderer::show_imports`](crate::render::Renderer::show_imports)); the frame that
-/// shows one asks for the next.
+/// screens of the rows the scrolling comes to next, nearest first. `shown` maps filtered grid positions to candidate
+/// indices, `drawn` has the filtered positions drawn (the rows in view and one beside them), and `viewport` the part of
+/// the grid in view. Work for tiles farther away or hidden by the filter is dropped. Only a few of the tiles out of view
+/// are asked for at a time ([`Renderer::show_imports`](crate::render::Renderer::show_imports)); the frame that shows one
+/// asks for the next.
 fn load_near(
     app: &mut LightcraftApp,
     ui: &egui::Ui,
     d: &ImportDialog,
-    mut near: std::collections::HashSet<u32>,
+    (shown, drawn): (&[usize], &[usize]),
     viewport: Rect,
     (cell, cols): (f32, usize),
 ) {
-    let (n, row) = (d.candidates.len(), cell + NAME_ROW);
-    let view = (viewport.top() / row) as usize * cols..((viewport.bottom() / row).ceil() as usize * cols).min(n);
-    let start = near.iter().min().map_or(view.start, |i| view.start.min(*i as usize));
-    let end = near.iter().max().map_or(view.end, |i| view.end.max(*i as usize + 1));
+    let (n, row) = (shown.len(), cell + NAME_ROW);
+    let view_start = ((viewport.top() / row) as usize).saturating_mul(cols).min(n);
+    let view_end = ((viewport.bottom() / row).ceil() as usize).saturating_mul(cols).min(n).max(view_start);
+    let view = view_start..view_end;
+    let start = drawn.iter().copied().min().map_or(view.start, |at| view.start.min(at));
+    let end = drawn.iter().copied().max().map_or(view.end, |at| view.end.max(at.saturating_add(1)).min(n));
     // the way the grid was last scrolled (nothing is above its top)
     let scrolled = egui::Id::unique("import-grid-scrolled");
     let (before, was_up) = ui.data(|m| m.get_temp::<(f32, bool)>(scrolled)).unwrap_or((0.0, false));
@@ -175,16 +178,20 @@ fn load_near(
     // only as many as are kept along with the tiles drawn: a row ahead never pushes out the picture of a tile in view
     let ppp = ui.ctx().pixels_per_point();
     let (edge, largest) = (thumb_edge(cell, ppp), thumb_edge(THUMB_SIZE_MAX, ppp));
-    let ahead = (2 * view.len()).min(app.renderer.import_tiles_kept(largest).saturating_sub(near.len()));
-    let (start, end) = if up { (start.saturating_sub(ahead), end) } else { (start, (end + ahead).min(n)) };
+    let ahead = view.len().saturating_mul(2).min(app.renderer.import_tiles_kept(largest).saturating_sub(drawn.len()));
+    let (start, end) = if up { (start.saturating_sub(ahead), end) } else { (start, end.saturating_add(ahead).min(n)) };
     let (above, below) = ((start..view.start).rev(), view.end..end);
     let beside: Vec<usize> = if up { above.chain(below).collect() } else { below.chain(above).collect() };
-    let in_view = view.len();
-    let order: Vec<u32> = view.chain(beside).filter_map(|i| u32::try_from(i).ok()).collect();
+    let candidates = d.candidates.len();
+    let slot_at = |pos: usize| shown.get(pos).copied().filter(|&i| i < candidates).and_then(|i| u32::try_from(i).ok());
+    let mut order: Vec<u32> = view.filter_map(slot_at).collect();
+    let in_view = order.len();
+    order.extend(beside.into_iter().filter_map(slot_at));
     let mut left = app.renderer.show_imports(order.get(..in_view).unwrap_or_default());
     app.renderer.hold_imports();
+    let mut keep = std::collections::HashSet::with_capacity(order.len());
     for (at, &i) in order.iter().enumerate() {
-        near.insert(i);
+        keep.insert(i);
         let Some(c) = d.candidates.get(i as usize) else { continue };
         if at < in_view {
             app.renderer.import_preview(&mut app.session, c, i, edge, largest, IMPORT_PRIORITY);
@@ -192,7 +199,7 @@ fn load_near(
             left -= 1;
         }
     }
-    app.renderer.retain_imports(&near);
+    app.renderer.retain_imports(&keep);
     app.renderer.order_imports(&order, in_view);
 }
 
@@ -369,7 +376,7 @@ fn photos(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog, bott
     let cols = ((avail + 6.0) / (cell + 6.0)).floor().max(1.0) as usize;
     let shown = d.shown();
     let rows = shown.len().div_ceil(cols);
-    let mut visible = std::collections::HashSet::new();
+    let mut drawn = Vec::new();
     let grid =
         egui::ScrollArea::vertical().id_salt("import-grid").max_height(grid_h).min_scrolled_height(0.0).auto_shrink([false, false]).show_viewport(
             ui,
@@ -378,11 +385,10 @@ fn photos(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog, bott
                 for (at, &i) in shown.iter().enumerate() {
                     let (c, r) = (at % cols, at / cols);
                     let local = Rect::from_min_size(pos2(c as f32 * (cell + 6.0), r as f32 * (cell + NAME_ROW)), vec2(cell, cell + 20.0));
-                    if !local.intersects(viewport.expand(cell)) {
+                    if !local.intersects(viewport.expand(cell)) || u32::try_from(i).is_err() {
                         continue;
                     }
-                    let Ok(slot) = u32::try_from(i) else { continue };
-                    visible.insert(slot);
+                    drawn.push(at);
                     let rect = local.translate(area.min.to_vec2());
                     candidate_cell(app, ui, d, i, rect);
                 }
@@ -390,7 +396,7 @@ fn photos(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog, bott
             },
         );
     if !controls::measuring(ui) {
-        load_near(app, ui, d, visible, grid.inner, (cell, cols));
+        load_near(app, ui, d, (shown.as_slice(), drawn.as_slice()), grid.inner, (cell, cols));
     }
     register(ui, "import:grid", grid.inner_rect);
 }
