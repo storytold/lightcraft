@@ -370,6 +370,7 @@ fn saving_a_searched_smart_album_view_keeps_the_albums_own_search() {
         (json!({"text": "beach"}), json!({"text": "sunset"})),
         // (an unclosed quote runs to the end of the text)
         (json!({"text": "\"on the beach"}), json!({"text": "sunset"})),
+        (json!({"text": "\"on the beach"}), json!({"text": "\"at sunset"})),
         (json!({"keyword": "Places|North Sea"}), json!({"keyword": "Evening"})),
         (json!({"text": "beach", "keyword": "Places|North Sea"}), json!({"text": "sunset", "keyword": "Evening"})),
     ] {

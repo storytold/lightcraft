@@ -229,16 +229,26 @@ fn search_tokens(text: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// One search text that finds what every one of `searches` finds: their tokens, each once. A token with an unclosed quote
-/// would take in the ones after it, so it goes last.
+/// One search text that finds what every one of `searches` finds: their tokens, each once. A phrase that lacks its closing
+/// quote gets it, or it would take in the tokens after it. Another token with an unclosed quote (`5"`) has no closed form:
+/// it goes last, and of several only the last search's stays.
 pub fn join_searches(searches: &[String]) -> String {
-    let mut tokens: Vec<&str> = Vec::new();
+    let (mut tokens, mut unclosed) = (Vec::new(), None);
     for token in searches.iter().flat_map(|text| search_tokens(text)) {
+        let mut token = token.to_owned();
+        if token.matches('"').count() % 2 == 1 {
+            let value = if token.starts_with('"') { &token } else { token.split_once(':').map_or("", |(_, value)| value) };
+            if !value.starts_with('"') || value.matches('"').count() > 1 {
+                unclosed = Some(token);
+                continue;
+            }
+            token.push('"');
+        }
         if !tokens.contains(&token) {
             tokens.push(token);
         }
     }
-    tokens.sort_by_key(|token| token.matches('"').count() % 2);
+    tokens.extend(unclosed);
     tokens.join(" ")
 }
 
