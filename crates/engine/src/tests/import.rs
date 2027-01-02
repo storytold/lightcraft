@@ -191,6 +191,16 @@ fn a_library_file_under_another_path_is_not_added_twice() {
     assert_eq!(scan["candidates"][0]["existing"], id, "{scan}");
     let r = s.execute("library.import", &json!({"paths": [link]})).unwrap();
     assert_eq!(r["imported"], json!([]), "{r}");
+    // browsed first (a record of its own, with the new content), it is still the library photo's file
+    let other = src.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let browsed = other.join("a.png");
+    std::fs::hard_link(&a, &browsed).unwrap();
+    s.execute("library.import", &json!({"paths": [browsed], "local": true})).unwrap();
+    let scan = s.execute("library.importPreview", &json!({"paths": [browsed]})).unwrap();
+    assert_eq!(scan["candidates"][0]["existing"], id, "{scan}");
+    let r = s.execute("library.import", &json!({"paths": [browsed]})).unwrap();
+    assert_eq!(r["imported"], json!([]), "{r}");
     let _ = std::fs::remove_dir_all(src);
 }
 

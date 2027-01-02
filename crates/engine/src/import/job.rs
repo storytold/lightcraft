@@ -1422,11 +1422,31 @@ impl ImportJob {
                 self.done.fetch_add(1, Relaxed);
                 continue;
             }
+            // the content match misses a file whose stored hash is out of date: a file the library has no record of, or
+            // only a browse record (Local) of, may still be the file of a library photo met under another path
+            let alias = match self.by_path.get(f.as_str()) {
+                None => true,
+                Some((id, true, _)) => !self.restore_sources.contains_key(id) && !matches!(verdict, Some(BrowsedFile::Unchecked)),
+                Some(_) => false,
+            }
+            .then(|| (!local && !self.opts.read_duplicates).then(|| self.same_library_file(&f)).flatten())
+            .flatten();
             match self.by_path.get(f.as_str()).cloned() {
                 // A known deleted path is only a candidate. Its bytes might belong to another photo now.
                 Some((id, _, _)) if !local && self.restore_sources.contains_key(&id) => {
                     self.cache.remove(&f);
                     todo.push(f);
+                }
+                _ if alias.is_some() => {
+                    out.items.push(PreparedItem::Duplicate {
+                        path: f,
+                        existing: alias,
+                        reason: "path",
+                        hash: None,
+                        restore: RestoreTarget::Decide { format: None },
+                        file: None,
+                    });
+                    self.done.fetch_add(1, Relaxed);
                 }
                 Some((id, true, hash)) if !local => match verdict {
                     // ✕ before its size was looked at: nothing is decided about it, so it isn't promoted
@@ -1457,21 +1477,7 @@ impl ImportJob {
                     });
                     self.done.fetch_add(1, Relaxed);
                 }
-                // the content match misses a file whose stored hash is out of date
-                None => match (!local && !self.opts.read_duplicates).then(|| self.same_library_file(&f)).flatten() {
-                    Some(id) => {
-                        out.items.push(PreparedItem::Duplicate {
-                            path: f,
-                            existing: Some(id),
-                            reason: "path",
-                            hash: None,
-                            restore: RestoreTarget::Decide { format: None },
-                            file: None,
-                        });
-                        self.done.fetch_add(1, Relaxed);
-                    }
-                    None => todo.push(f),
-                },
+                None => todo.push(f),
             }
         }
         (todo, changed)

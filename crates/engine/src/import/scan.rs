@@ -95,15 +95,19 @@ pub(super) fn library_files(library: &lightcraft_catalog::Catalog, files: &[Stri
     by_path
 }
 
-/// Adds to [`library_files`] the files that lead to a library photo's file by another path. As in the import:
-/// the content match misses a file whose stored hash is out of date.
+/// Adds to [`library_files`] the files that lead to a library photo's file by another path (and takes the place of
+/// a browse record of such a file). As in the import: the content match misses a file whose stored hash is out of date.
 fn add_other_paths(
     library: &lightcraft_catalog::Catalog,
     files: &[String],
     by_path: &mut HashMap<PathBuf, (PhotoId, ImportCandidate, Option<String>)>,
 ) {
-    let unknown: Vec<(&str, String)> =
-        files.iter().filter(|f| !by_path.contains_key(Path::new(f))).filter_map(|f| Some((f.as_str(), lower_file_name(f)?))).collect();
+    // (a file that was only browsed (Local) has a record too, but that is no sign that the library has the file)
+    let unknown: Vec<(&str, String)> = files
+        .iter()
+        .filter(|f| by_path.get(Path::new(f)).is_none_or(|(_, c, _)| c.local))
+        .filter_map(|f| Some((f.as_str(), lower_file_name(f)?)))
+        .collect();
     if unknown.is_empty() {
         return;
     }
