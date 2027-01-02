@@ -13,6 +13,7 @@
 //! - [`cpu`] and [`runtime`]: a single-thread pure-Rust CPU runner and its installation self-test.
 //! - `defringe` (with the `runtime` feature): AI Defringe, a defringe network run over a whole picture with its guards.
 //! - [`net`] and [`onnx`]: checked plain network data and bounded ONNX decoding, shared by CPU and GPU.
+//! - [`torch`]: the weights of a PyTorch checkpoint, read without running its pickle.
 //! - [`remote`]: running tiles on another computer's graphics card over TCP (a [`run::TileRunner`] and its server).
 //!
 //! Everything here treats model files, manifests and cache files as hostile input: sizes are capped, numbers must
@@ -24,10 +25,13 @@
 pub mod cpu;
 #[cfg(feature = "runtime")]
 pub mod defringe;
+#[cfg(feature = "runtime")]
+pub mod nlmf;
 
 pub mod net;
 pub mod onnx;
 mod onnx_proto;
+pub mod torch;
 
 pub mod reference;
 pub mod remote;

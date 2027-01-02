@@ -11,6 +11,8 @@ workspace = true
 [features]
 default = []
 rawnind-model = []
+# Product-policy switch, as `rawnind-model`: offers the nonlocal match-filter raw model for download.
+nlmf-model = []
 
 [dependencies]
 lightcraft-raster = { workspace = true }

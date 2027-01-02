@@ -52,16 +52,22 @@ fn crc32(bytes: &[u8]) -> u32 {
     !bytes.iter().fold(!0u32, |c, &b| table[((c ^ u32::from(b)) & 0xff) as usize] ^ (c >> 8))
 }
 
+#[derive(Clone, Copy)]
 struct Entry {
     method: u16,
     crc: u32,
     compressed: u64,
     size: u64,
     local_header: u64,
+    /// Encrypted, or with zip64 sizes: listed, but never read.
+    unreadable: Option<&'static str>,
 }
 
-/// Find the entry called `name` (exactly, or as the last part of a longer name: `folder/name`) in the central directory.
-fn find(f: &mut (impl Read + Seek), name: &str) -> Result<Entry, ArchiveError> {
+/// Largest file taken out, stored or decoded, whatever the caller allows.
+const MAX_ENTRY: u64 = 256 * 1024 * 1024;
+
+/// Every file in the central directory, by name.
+fn directory(f: &mut (impl Read + Seek)) -> Result<Vec<(Vec<u8>, Entry)>, ArchiveError> {
     let len = f.seek(SeekFrom::End(0))?;
     let tail_len = len.min(EOCD_SEARCH);
     f.seek(SeekFrom::Start(len - tail_len))?;
@@ -81,6 +87,7 @@ fn find(f: &mut (impl Read + Seek), name: &str) -> Result<Entry, ArchiveError> {
     let mut dir = vec![0u8; size as usize];
     f.read_exact(&mut dir)?;
     let mut at = 0usize;
+    let mut out = Vec::new();
     for _ in 0..entries {
         if u32_at(&dir, at) != Some(0x0201_4b50) {
             return format("the list of files is damaged");
@@ -96,19 +103,25 @@ fn find(f: &mut (impl Read + Seek), name: &str) -> Result<Entry, ArchiveError> {
             return format("the list of files is cut short");
         };
         let Some(entry_name) = dir.get(start..start + usize::from(n)) else { return format("a file name is cut short") };
-        let matches = entry_name == name.as_bytes() || entry_name.strip_suffix(name.as_bytes()).is_some_and(|p| p.ends_with(b"/"));
-        if matches {
-            if flags & 1 != 0 {
-                return format("encrypted files are not supported");
-            }
-            if compressed == u32::MAX || uncompressed == u32::MAX {
-                return format("zip64 files are not supported");
-            }
-            return Ok(Entry { method, crc, compressed: u64::from(compressed), size: u64::from(uncompressed), local_header: u64::from(local) });
-        }
+        let unreadable = if flags & 1 != 0 {
+            Some("encrypted files are not supported")
+        } else if compressed == u32::MAX || uncompressed == u32::MAX {
+            Some("zip64 files are not supported")
+        } else {
+            None
+        };
+        let entry =
+            Entry { method, crc, compressed: u64::from(compressed), size: u64::from(uncompressed), local_header: u64::from(local), unreadable };
+        out.push((entry_name.to_vec(), entry));
         at = start + usize::from(n) + usize::from(x) + usize::from(c);
     }
-    Err(ArchiveError::Missing(name.into()))
+    Ok(out)
+}
+
+/// Find the entry called `name` (exactly, or as the last part of a longer name: `folder/name`) in the central directory.
+fn find(f: &mut (impl Read + Seek), name: &str) -> Result<Entry, ArchiveError> {
+    let matches = |entry_name: &[u8]| entry_name == name.as_bytes() || entry_name.strip_suffix(name.as_bytes()).is_some_and(|p| p.ends_with(b"/"));
+    directory(f)?.into_iter().find(|(n, _)| matches(n)).map(|(_, e)| e).ok_or_else(|| ArchiveError::Missing(name.into()))
 }
 
 /// Take the file called `name` out of the archive at `archive` and write it to `dest` (through a temporary file next
@@ -116,37 +129,7 @@ fn find(f: &mut (impl Read + Seek), name: &str) -> Result<Entry, ArchiveError> {
 pub fn extract(archive: &Path, name: &str, dest: &Path, max_bytes: u64) -> Result<u64, ArchiveError> {
     let mut f = std::io::BufReader::new(std::fs::File::open(archive)?);
     let e = find(&mut f, name)?;
-    if e.size > max_bytes || e.compressed > max_bytes {
-        return format("the file in the archive is larger than allowed");
-    }
-    f.seek(SeekFrom::Start(e.local_header))?;
-    let mut head = [0u8; 30];
-    f.read_exact(&mut head)?;
-    if u32_at(&head, 0) != Some(0x0403_4b50) {
-        return format("the file's header is not where it says");
-    }
-    let skip = u64::from(u16_at(&head, 26).unwrap_or(0)) + u64::from(u16_at(&head, 28).unwrap_or(0));
-    f.seek_relative(i64::try_from(skip).map_err(|_| ArchiveError::Format("a header is too long".into()))?)?;
-    let len = usize::try_from(e.compressed)
-        .ok()
-        .filter(|&n| n <= 256 * 1024 * 1024)
-        .ok_or_else(|| ArchiveError::Format("the compressed model is too large".into()))?;
-    if e.size > 256 * 1024 * 1024 {
-        return format("the extracted model is too large");
-    }
-    let mut packed = Vec::new();
-    packed.try_reserve_exact(len).map_err(|_| ArchiveError::Format("not enough memory for the model archive".into()))?;
-    packed.resize(len, 0u8);
-    f.read_exact(&mut packed)?;
-    let data = match e.method {
-        0 => packed,
-        8 => miniz_oxide::inflate::decompress_to_vec_with_limit(&packed, max_bytes.min(256 * 1024 * 1024) as usize)
-            .map_err(|err| ArchiveError::Format(format!("{err:?}")))?,
-        m => return format(&format!("compression method {m} is not supported")),
-    };
-    if data.len() as u64 != e.size || crc32(&data) != e.crc {
-        return format("the file in the archive is damaged");
-    }
+    let data = read_at(&mut f, &e, max_bytes, max_bytes)?;
     let tmp = dest.with_extension("part");
     let written = (|| -> std::io::Result<()> {
         let mut out = std::fs::File::create(&tmp)?;
@@ -160,6 +143,72 @@ pub fn extract(archive: &Path, name: &str, dest: &Path, max_bytes: u64) -> Resul
         return Err(err.into());
     }
     Ok(data.len() as u64)
+}
+
+/// An archive opened once, with its list of files read once: files are then taken out of that same open file by their
+/// exact names.
+pub struct Zip {
+    f: std::io::BufReader<std::fs::File>,
+    entries: Vec<(Vec<u8>, Entry)>,
+}
+
+impl Zip {
+    pub fn open(archive: &Path) -> Result<Zip, ArchiveError> {
+        let mut f = std::io::BufReader::new(std::fs::File::open(archive)?);
+        let entries = directory(&mut f)?;
+        Ok(Zip { f, entries })
+    }
+
+    /// The names of its files, as stored.
+    pub fn names(&self) -> impl Iterator<Item = &[u8]> {
+        self.entries.iter().map(|(n, _)| n.as_slice())
+    }
+
+    /// The file called exactly `name`, refused when it decodes to more than `max_bytes` (checked before anything is
+    /// allocated, and again while it is inflated).
+    pub fn read(&mut self, name: &str, max_bytes: u64) -> Result<Vec<u8>, ArchiveError> {
+        let e = self.entries.iter().find(|(n, _)| n == name.as_bytes()).map(|(_, e)| *e).ok_or_else(|| ArchiveError::Missing(name.into()))?;
+        read_at(&mut self.f, &e, max_bytes, MAX_ENTRY)
+    }
+}
+
+/// The file of entry `e`, at most `max_size` once decoded and `max_packed` as stored, checked against its CRC-32.
+fn read_at(f: &mut (impl Read + Seek), e: &Entry, max_size: u64, max_packed: u64) -> Result<Vec<u8>, ArchiveError> {
+    if let Some(why) = e.unreadable {
+        return format(why);
+    }
+    if e.size > max_size || e.compressed > max_packed {
+        return format("the file in the archive is larger than allowed");
+    }
+    f.seek(SeekFrom::Start(e.local_header))?;
+    let mut head = [0u8; 30];
+    f.read_exact(&mut head)?;
+    if u32_at(&head, 0) != Some(0x0403_4b50) {
+        return format("the file's header is not where it says");
+    }
+    let skip = u64::from(u16_at(&head, 26).unwrap_or(0)) + u64::from(u16_at(&head, 28).unwrap_or(0));
+    f.seek(SeekFrom::Current(i64::try_from(skip).map_err(|_| ArchiveError::Format("a header is too long".into()))?))?;
+    let len = usize::try_from(e.compressed)
+        .ok()
+        .filter(|&n| n as u64 <= MAX_ENTRY)
+        .ok_or_else(|| ArchiveError::Format("the compressed model is too large".into()))?;
+    if e.size > MAX_ENTRY {
+        return format("the extracted model is too large");
+    }
+    let mut packed = Vec::new();
+    packed.try_reserve_exact(len).map_err(|_| ArchiveError::Format("not enough memory for the model archive".into()))?;
+    packed.resize(len, 0u8);
+    f.read_exact(&mut packed)?;
+    let data = match e.method {
+        0 => packed,
+        8 => miniz_oxide::inflate::decompress_to_vec_with_limit(&packed, max_size.min(MAX_ENTRY) as usize)
+            .map_err(|err| ArchiveError::Format(format!("{err:?}")))?,
+        m => return format(&format!("compression method {m} is not supported")),
+    };
+    if data.len() as u64 != e.size || crc32(&data) != e.crc {
+        return format("the file in the archive is damaged");
+    }
+    Ok(data)
 }
 
 #[cfg(test)]
