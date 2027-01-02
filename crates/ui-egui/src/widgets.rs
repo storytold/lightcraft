@@ -124,6 +124,28 @@ pub(crate) fn menu_divider(ui: &mut Ui) {
     craft::ui::display::Divider::horizontal().show(ui);
 }
 
+/// A framework checkbox showing the already translated `label`, addressable as `id` over its box and its label.
+/// The response is marked changed when the user ticked or cleared it; a measuring run edits nothing.
+pub(crate) fn checkbox(ui: &mut Ui, id: &str, label: &str, tooltip: Option<&str>, value: &mut bool) -> Response {
+    use craft::ui::choice::Checkbox;
+    use craft::ui::contract::{Bind, Props as _, Show as _};
+    let mut draft = *value;
+    let mut checkbox = Checkbox::new(Bind::bound(&mut draft)).id_salt(("lc-checkbox", id)).label(label.to_owned());
+    if let Some(tooltip) = tooltip {
+        checkbox = checkbox.tooltip(tooltip.to_owned());
+    }
+    let mut response = checkbox.show(ui).response;
+    if measuring(ui) {
+        return response;
+    }
+    register_response(id, response.interact_rect, &response);
+    if ui.is_enabled() && draft != *value {
+        *value = draft;
+        response.mark_changed();
+    }
+    response
+}
+
 /// A button with a vector arrow beside its text, on the framework pipeline; the arrow takes the room an egui button
 /// gives an icon atom (16 points and the icon gap), and the face follows the ui's button visuals.
 pub fn arrow_button(ui: &mut Ui, text: &str, icon: Icon, leading: bool) -> HitAreaOutput {
