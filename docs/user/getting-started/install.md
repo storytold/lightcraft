@@ -32,12 +32,16 @@ The release has these files for `x86_64` and `aarch64` (Arm). Replace `x86_64` w
 | File                                         | Notes                                                    |
 |----------------------------------------------|----------------------------------------------------------|
 | `lightcraft-<version>-linux-x86_64.AppImage` | Runs anywhere.                                           |
-| `lightcraft-<version>-linux-x86_64.flatpak`  | Sandboxed. Install with `flatpak install --user <file>`. |
+| `lightcraft-<version>-linux-x86_64.flatpak`  | Flatpak bundle. Install with `flatpak install --user <file>`. Grants `org.freedesktop.Flatpak` for the built-in updater (`flatpak-spawn --host`), so host command execution is not sandboxed. |
 | `lightcraft-<version>-linux-x86_64.deb`      | For Debian and Ubuntu.                                   |
 | `lightcraft-<version>-linux-x86_64.rpm`      | For Fedora, RHEL and openSUSE.                           |
 | `lightcraft-<version>-linux-x86_64.tar.gz`   | Unpack anywhere.                                         |
 
-RISC-V and FreeBSD builds are on the release page too. On a Wayland desktop, LightCraft runs through XWayland when it is available, because only X11 gives it file drag-and-drop.
+RISC-V builds are on the release page too. On a Wayland desktop, LightCraft runs through XWayland when it is available, because only X11 gives it file drag-and-drop.
+
+## FreeBSD
+
+Release packaging note (v0.22.0): the release includes FreeBSD tarballs for x86_64 and aarch64 (ARM64). Current prebuilt FreeBSD binaries require FreeBSD 15.1 or later. This note reflects the release assets and build target; the rest of this guide retains its earlier verification version.
 
 ## Install with ArtCraft Launcher
 

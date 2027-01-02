@@ -30,6 +30,39 @@ pub(super) struct FaceSettings {
     /// Keep every face model on the CPU, even when the GPU would be faster.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(super) cpu_only: bool,
+    /// How many of a person's best matching faces a match is based on (`None`: [`lightcraft_faces::matching::TOP_FACES`]).
+    #[serde(deserialize_with = "lenient_count", skip_serializing_if = "Option::is_none")]
+    pub(super) top_faces: Option<usize>,
+    /// Leave out a person's odd faces (far from their average face: from behind, misnamed) when looking for faces like
+    /// theirs ([`lightcraft_faces::matching::typical`]). Off unless the user turns it on.
+    #[serde(deserialize_with = "lenient_bool", skip_serializing_if = "std::ops::Not::not")]
+    pub(super) skip_odd: bool,
+}
+
+/// A saved count that is not a whole number (a hand-edited `-1`, `"3"`) is read as no choice: the file is not taken for a
+/// damaged one, which would drop every other face setting with it (recognition switched off, the model forgotten).
+fn lenient_count<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<usize>, D::Error> {
+    Ok(whole_count(&Value::deserialize(d)?))
+}
+
+fn whole_count(value: &Value) -> Option<usize> {
+    if let Some(n) = value.as_u64() {
+        return usize::try_from(n).ok();
+    }
+    let n = value.as_f64()?;
+    (n >= 0.0 && n.fract() == 0.0 && n < (usize::MAX as u128 + 1) as f64).then_some(n as usize)
+}
+
+/// A saved switch that is not true or false is off, for the same reason as [`lenient_count`].
+fn lenient_bool<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
+    Ok(Value::deserialize(d)?.as_bool().unwrap_or(false))
+}
+
+impl FaceSettings {
+    /// How many of a person's best matching faces a match is based on, within what matching accepts.
+    pub(super) fn top_faces(&self) -> usize {
+        self.top_faces.unwrap_or(lightcraft_faces::matching::TOP_FACES).clamp(1, lightcraft_faces::matching::MAX_TOP_FACES)
+    }
 }
 
 fn fail(what: &str, e: impl std::fmt::Display) -> EngineError {
@@ -47,17 +80,47 @@ fn read_capped(path: &Path, max: usize) -> Option<Vec<u8>> {
     (buf.len() <= max).then_some(buf)
 }
 
+fn load_settings(path: &Path) -> Option<FaceSettings> {
+    read_capped(path, 4096).and_then(|b| serde_json::from_slice(&b).ok())
+}
+
 pub(super) fn read_settings(dir: &Path) -> FaceSettings {
-    read_capped(&dir.join("settings.json"), 4096).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    load_settings(&dir.join("settings.json")).unwrap_or_default()
+}
+
+impl Session {
+    /// The saved matching count and odd-face switch used by person suggestions.
+    pub fn face_matching_basis(&mut self) -> (usize, bool) {
+        let defaults = (lightcraft_faces::matching::TOP_FACES, false);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Some(dir) = &self.face_models_dir else {
+                self.faces.top_seen = None;
+                return defaults;
+            };
+            let path = dir.join("settings.json");
+            let stamp = std::fs::metadata(&path).ok().and_then(|m| Some((m.modified().ok()?, m.len())));
+            if let Some(seen) = &self.faces.top_seen
+                && stamp == Some(seen.stamp)
+                && path == seen.path
+                && seen.at.elapsed() < std::time::Duration::from_secs(1)
+            {
+                return seen.basis;
+            }
+            // Read a changed file immediately. Recheck even matching stamps on filesystems with coarse timestamps.
+            let settings = load_settings(&path);
+            let basis = settings.as_ref().map_or(defaults, |s| (s.top_faces(), s.skip_odd));
+            self.faces.top_seen =
+                stamp.zip(settings).map(|(stamp, _)| crate::faces_index::MatchingRead { path, stamp, at: std::time::Instant::now(), basis });
+            basis
+        }
+        #[cfg(target_arch = "wasm32")]
+        defaults
+    }
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let part = path.with_extension("part");
-    std::fs::write(&part, bytes).map_err(|e| fail(&format!("could not write {}", path.display()), e))?;
-    std::fs::rename(&part, path).map_err(|e| {
-        let _ = std::fs::remove_file(&part);
-        fail(&format!("could not write {}", path.display()), e)
-    })
+    lightcraft_catalog::safe_file::write_atomic(path, bytes).map_err(|e| fail(&format!("could not write {}", path.display()), e))
 }
 
 /// Keep the face models on the CPU (or let them use the GPU again).
@@ -65,6 +128,46 @@ pub(super) fn set_cpu_only(dir: &Path, on: bool) -> Result<()> {
     let mut st = read_settings(dir);
     st.cpu_only = on;
     write_settings(dir, &st)
+}
+
+/// `faces.matching`: the number of best faces per match and whether More ignores odd faces (Settings ▸ Faces).
+fn matching(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "faces.matching";
+    let dir = models_dir(s, C)?;
+    let mut st = read_settings(&dir);
+    if let Some(v) = p.get("topFaces") {
+        st.top_faces = top_faces_value(C, v, "the default")?;
+    }
+    if let Some(v) = p.get("skipOdd") {
+        st.skip_odd = v.as_bool().ok_or_else(|| bad(C, "`skipOdd` is true or false"))?;
+    }
+    if p.get("topFaces").is_some() || p.get("skipOdd").is_some() {
+        write_settings(&dir, &st)?;
+        // The next match reads the settings written by this command.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            s.faces.top_seen = None;
+        }
+    }
+    Ok(json!({
+        "topFaces": st.top_faces(),
+        "topFacesDefault": lightcraft_faces::matching::TOP_FACES,
+        "topFacesMax": lightcraft_faces::matching::MAX_TOP_FACES,
+        "skipOdd": st.skip_odd,
+    }))
+}
+
+/// `topFaces` as a command is given it: a whole number from 1 to [`lightcraft_faces::matching::MAX_TOP_FACES`], or
+/// null (`None`, which stands for `null_is`); anything else is refused, the same way by every command that takes it.
+pub(super) fn top_faces_value(cmd: &str, v: &Value, null_is: &str) -> Result<Option<usize>> {
+    let max = lightcraft_faces::matching::MAX_TOP_FACES;
+    match v {
+        Value::Null => Ok(None),
+        v => whole_count(v)
+            .filter(|n| (1..=max).contains(n))
+            .map(Some)
+            .ok_or_else(|| bad(cmd, format!("`topFaces` is a whole number from 1 to {max}, or null for {null_is}"))),
+    }
 }
 
 fn write_settings(dir: &Path, st: &FaceSettings) -> Result<()> {
@@ -205,6 +308,12 @@ fn list(s: &mut Session, _: &Value) -> Result<Value> {
         "dir": dir.as_ref().map(|d| d.display().to_string()),
         "enabled": settings.enabled,
         "embedder": settings.embedder,
+        // how many of a person's best matching faces a match is based on (`faces.matching`)
+        "topFaces": settings.top_faces(),
+        "topFacesDefault": lightcraft_faces::matching::TOP_FACES,
+        "topFacesMax": lightcraft_faces::matching::MAX_TOP_FACES,
+        // a person's odd faces are left out when looking for faces like theirs (`faces.matching`)
+        "skipOdd": settings.skip_odd,
         // where the models run: {cpuOnly, detection, recognition} as `faces.gpu` gives it
         "gpu": super::face_detect::gpu_json(s),
         // Native builds always have the pure-Rust runner; model files/background scanning remain native-only.
@@ -318,6 +427,10 @@ fn install_file(s: &mut Session, c: &str, src: &Path, ins: Inspection, acknowled
     }
     let now = read_settings(&dir);
     let selected = now.embedder.as_deref() == Some(m.id.as_str());
+    #[cfg(not(target_arch = "wasm32"))]
+    if selected {
+        s.faces.model_changed();
+    }
     Ok(json!({"installed": row(s, &m, true, selected, &accepted), "active": {"embedder": now.embedder, "enabled": now.enabled}}))
 }
 
@@ -474,6 +587,8 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     std::fs::remove_dir_all(&home).map_err(|e| fail("could not remove the model", e))?;
     let mut st = read_settings(&dir);
     if st.embedder.as_deref() == Some(id) {
+        #[cfg(not(target_arch = "wasm32"))]
+        s.faces.model_changed();
         // another installed recogniser takes over, so recognition keeps working; with none left nothing is chosen
         st.embedder = installed_models(&dir).into_iter().find(|i| i.manifest.id != id && i.manifest.role == Role::Embedder).map(|i| i.manifest.id);
         // on with nothing to run is not a state (issue #678)
@@ -496,8 +611,12 @@ fn select(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "that recognition model is not installed"));
     }
     let mut st = read_settings(&dir);
-    st.embedder = id;
-    write_settings(&dir, &st)?;
+    if st.embedder != id {
+        st.embedder = id;
+        write_settings(&dir, &st)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        s.faces.model_changed();
+    }
     Ok(json!({"embedder": st.embedder}))
 }
 
@@ -511,7 +630,7 @@ fn enable(s: &mut Session, p: &Value) -> Result<Value> {
     let usable =
         st.embedder.as_deref().is_some_and(|id| installed_models(&dir).iter().any(|i| i.manifest.id == id && i.manifest.role == Role::Embedder));
     if on && !usable {
-        return Err(bad(C, "choose a recognition model first (Settings ▸ Faces ▸ Use)"));
+        return Err(bad(C, "choose a recognition model first (Settings → Faces → Use)"));
     }
     st.enabled = on;
     write_settings(&dir, &st)?;
@@ -519,13 +638,16 @@ fn enable(s: &mut Session, p: &Value) -> Result<Value> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         s.faces.enabled_seen = None;
+        if !on {
+            s.faces.reset_scan();
+        }
     }
     Ok(json!({"enabled": st.enabled}))
 }
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(query "faces.models.list", "Face Models", [], None, "{} → {dir, enabled, embedder, runtime, models: [{id, name, role, licence{name, commercial, url, notice}, provenance, source, sizeBytes, known, installed, selected}]}", always, list),
+        cmd!(query "faces.models.list", "Face Models", [], None, "{} → {dir, enabled, embedder, topFaces, topFacesDefault, topFacesMax, skipOdd, runtime, models: [{id, name, role, licence{name, commercial, url, notice}, provenance, source, sizeBytes, known, installed, selected}]}", always, list),
         cmd!(query "faces.models.inspect", "Inspect Face Model File", [], None, "{path} → what a .onnx file is: {kind: known | draft | unsupported, model, assumptions, reason, alreadyInstalled}; installs nothing", always, inspect),
         cmd!(query "faces.models.install", "Install Face Model", [], None, "{path, acknowledged: true, activate?: true} → {installed, active: {embedder, enabled}} — copy a .onnx face recognition model into the models folder. `acknowledged` must be true: the user has been shown its licence (see inspect) and accepted it. Unless `activate` is false the model becomes the one in use and recognition is switched on; an earlier model stays installed", always, install),
         cmd!(query "faces.models.download", "Download Face Model", [], None, "{id, acknowledged: true} → {started, from} — fetch a recognition model LightCraft has a pinned address for (see `downloadHost` in the list), in the background over pure-Rust https (lightcraft-fetch). `acknowledged` must be true: the user has been shown the model's terms and accepted them. It is checked against its size and SHA-256, then installed, chosen and switched on by itself; `faces.models.downloads` shows how far it is", always, download),
@@ -535,5 +657,6 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(query "faces.models.remove", "Remove Face Model", [], None, "{id} — delete an installed model", always, remove),
         cmd!(query "faces.models.select", "Choose Face Recognition Model", [], None, "{id: installed recogniser | null}", always, select),
         cmd!(query "faces.enable", "Face Recognition On/Off", [], None, "{enabled?: bool} (toggles when omitted)", always, enable),
+        cmd!(query "faces.matching", "Face Matching", [], None, "{topFaces?: 1..8 | null, skipOdd?: bool} → {topFaces, topFacesDefault, topFacesMax, skipOdd} — how many of a person's best matching faces a suggestion's score is the mean of (Settings ▸ Faces; null goes back to the default). More faces make two odd photos of someone (blurred, in profile) less able to carry a stranger. Only the scores of people with more faces than the count before can fall: a person with fewer faces is scored on the ones they have. `skipOdd` leaves a person's odd faces (far from their average face: from behind, misnamed) out when their page looks for faces like theirs (off by default)", always, matching),
     ]
 }

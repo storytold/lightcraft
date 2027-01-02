@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use lightcraft_develop::DevelopSettings;
+use lightcraft_develop::{DevelopSettings, EmbeddedLens, LensSource};
 
 use crate::*;
 
@@ -104,7 +104,7 @@ fn any_user_change_keeps_a_record() {
         (
             "history only",
             Box::new(|c, id| {
-                let step = HistoryStep { label: "Reset".into(), settings: Arc::new(DevelopSettings::default()) };
+                let step = HistoryStep { label: "Reset".into(), settings: Arc::new(DevelopSettings::default()), start: false, control: None };
                 drop(c.apply(Op::PushHistory { id, step }).unwrap())
             }),
         ),
@@ -119,7 +119,7 @@ fn any_user_change_keeps_a_record() {
         ("capture time", op(|id| Op::SetCaptured { id, captured: Some("2020-01-01T00:00:00".into()) })),
         ("rename", set(|p| p.file_name = "renamed.JPG".into())),
         ("culling", op(|id| Op::SetAnalysis { id, analysis: Some(Analysis::default()) })),
-        ("deleted", op(|id| Op::SetDeleted { id, deleted: true })),
+        ("deleted", op(|id| Op::SetDeleted { id, deleted: true, deleted_at: None })),
         ("pick", op(|id| Op::SetFlag { id, flag: Flag::Pick })),
         (
             "album",
@@ -201,6 +201,41 @@ fn upgrade_without_times_forgets_nothing_then_counts_from_then() {
     evict.sort();
     assert_eq!(evict, vec![a, clean]);
     assert_eq!(later.kept_touched, 2, "{rated:?} {with_creator:?}");
+}
+
+/// Issue #4255: a baseline-less raw record from before Remove Hot Pixels existed has the box off,
+/// one from since has it on: both are untouched, and an edit on top of either is not.
+#[test]
+fn remove_hot_pixels_on_or_off_leaves_a_legacy_raw_untouched() {
+    let mut p = Photo::new(PhotoId(1), Source::File { path: "/pics/a/L.ARW".into() }, "L.ARW", "ARW", 6, 4, OLD);
+    p.kind = MediaKind::Raw;
+    p.local = true;
+    let now = p.import_defaults();
+    assert!(now.detail.nr_outliers, "a raw imported now has the box on");
+    let mut before = now.clone();
+    before.detail.nr_outliers = false;
+    for (settings, what) in [(before, "from before the box"), (now, "from since")] {
+        p.develop = Arc::new(settings.clone());
+        assert!(p.untouched_local(), "{what}");
+        let mut edited = settings;
+        edited.light.exposure = 0.5;
+        p.develop = Arc::new(edited);
+        assert!(!p.untouched_local(), "{what}: an edit is kept");
+    }
+}
+
+/// Choosing a lens profile with lens corrections already on changes no setting and sets no edit time:
+/// the chosen profile alone keeps a baseline-less record.
+#[test]
+fn a_chosen_lens_profile_keeps_a_legacy_record() {
+    let mut p = Photo::new(PhotoId(1), Source::File { path: "/pics/a/L.ARW".into() }, "L.ARW", "ARW", 6, 4, OLD);
+    p.local = true;
+    p.embedded_lens = Some(Box::new(EmbeddedLens { source: LensSource::Database, ..Default::default() }));
+    // (with a lens the defaults have its corrections on)
+    p.develop = Arc::new(p.import_defaults());
+    assert!(p.untouched_local(), "a looked-up profile isn't the person's");
+    p.embedded_lens = Some(Box::new(EmbeddedLens { source: LensSource::Chosen, ..Default::default() }));
+    assert!(!p.untouched_local(), "a chosen one is");
 }
 
 #[test]
@@ -307,7 +342,7 @@ fn local_records_of_files_tell_what_can_give_way_from_what_holds_something() {
 fn local_records_of_files_leave_out_library_photos_and_recently_deleted_ones() {
     let mut c = Catalog::new();
     let gone = local(&mut c, "trip", 1);
-    c.apply(Op::SetDeleted { id: gone, deleted: true }).unwrap();
+    c.apply(Op::SetDeleted { id: gone, deleted: true, deleted_at: None }).unwrap();
     let id = c.alloc_photo_id();
     let p = Photo::new(id, Source::File { path: "/pics/trip/IMG_2.JPG".into() }, "IMG_2.JPG", "JPEG", 60, 40, OLD);
     c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();

@@ -11,6 +11,7 @@
 //! - while a text field has keyboard focus, accelerators without ⌘ (`G`, `1`, `Delete`…) and the
 //!   text-editing ones (⌘A/⌘C/⌘V/⌘X/⌘Z) are removed, so typing and text editing work; they come
 //!   back when the field loses focus.
+//! - while a system Open or Save panel is up, another menu bar is installed ([`crate::panel_menu`]).
 //!
 //! Menu events never pass through the egui shortcut handler. [`NativeMenu::update`] therefore runs
 //! every queued command through [`lightcraft_ui_egui::menubar::run_native_command`]: while the
@@ -18,17 +19,24 @@
 //! and About included), and only Quit stays available for the host's existing confirmation.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::mpsc::{Receiver, channel};
 
 use lightcraft_ui_egui::LightcraftApp;
 use lightcraft_ui_egui::menubar::{
-    MenuNode, menu_bar, native_item_presentation, native_menu_delivers as menu_delivers, native_menu_structure as structure_of,
+    MenuNode, display_submenu_label, menu_bar, native_item_presentation, native_menu_delivers as menu_delivers, native_menu_structure as structure_of,
 };
 use muda::accelerator::{Accelerator, Code, Modifiers};
 use muda::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use serde_json::Value;
 
-const QUIT: &str = "app.quit";
+use crate::menu_queue::{MenuQueue, QUIT};
+use crate::panel_menu::Bar;
+use crate::quit_intent::QuitIntent;
+
+/// Resolve a submenu's display label and escape literal ampersands for muda.
+fn native_submenu_title(id: Option<&str>, label: &str) -> String {
+    display_submenu_label(id, label).replace('&', "&&")
+}
+
 /// Settings… (the app menu on macOS; Edit elsewhere).
 const SETTINGS: &str = "app.settings";
 const SETTINGS_KEY: &str = "Cmd+,";
@@ -36,8 +44,8 @@ const SETTINGS_KEY: &str = "Cmd+,";
 /// or the active mask; ⌘↑/⌘↓ flag status follows Compare/Survey's active photo): left to the egui
 /// handler, which knows the context.
 const CONTEXTUAL: &[&str] = &["X", "Delete", "Cmd+Up", "Cmd+Down"];
-/// Shortcuts text fields need while they have focus.
-const TEXT_EDIT: &[&str] = &["Cmd+A", "Cmd+C", "Cmd+V", "Cmd+X", "Cmd+Z", "Cmd+Shift+Z"];
+/// Shortcuts text fields need while they have focus (⌘⇧←/→ select to the line's start or end).
+const TEXT_EDIT: &[&str] = &["Cmd+A", "Cmd+C", "Cmd+V", "Cmd+X", "Cmd+Z", "Cmd+Shift+Z", "Cmd+Shift+Left", "Cmd+Shift+Right"];
 
 enum Handle {
     Plain(MenuItem),
@@ -248,7 +256,8 @@ pub struct NativeMenu {
     /// such as Hide ⌘H, Close Window ⌘W and Minimize ⌘M, are muda predefined items whose key
     /// cannot be changed or swapped.)
     app_items: Vec<Item>,
-    rx: Receiver<String>,
+    /// What was chosen; a Quit in it is counted where the host sees it too ([`QuitIntent`]).
+    queue: MenuQueue,
     /// Structure of the installed menu (ids, kinds, submenu names); a change rebuilds it.
     structure: String,
     text_focus: bool,
@@ -329,6 +338,9 @@ fn accelerator(sc: &str) -> Option<Accelerator> {
         "`" => Code::Backquote,
         "," => Code::Comma,
         "Delete" => Code::Backspace,
+        // with modifiers only: bare arrows step through photos and move the selection in egui
+        "Left" if !mods.is_empty() => Code::ArrowLeft,
+        "Right" if !mods.is_empty() => Code::ArrowRight,
         // with modifiers only: a bare Enter belongs to text fields and tools
         "Enter" if !mods.is_empty() => Code::Enter,
         "F1" => Code::F1,
@@ -387,7 +399,7 @@ fn install_nodes(nodes: &[MenuNode]) -> Vec<MenuNode> {
 }
 
 /// Native (muda) ids, one per menu row. muda ids must be unique, but the model may hold the same
-/// command and params twice (`dialog.export` is File ▸ Export… and Export with Preset ▸ Custom…;
+/// command and params twice (`dialog.export` is File ▸ Export… and Export with Preset ▸ Export Custom…;
 /// `dialog.newAlbum` is in File and in Photo ▸ Add to Album), so a repeated key gets an occurrence
 /// suffix. The first row keeps the plain [`MenuNode::key`]. Rows are numbered in model order, so
 /// the install and the per-frame sync, which both walk the model in that order, agree.
@@ -425,18 +437,20 @@ fn native_rows<'a>(nodes: &'a [MenuNode], ids: &mut RowIds, out: &mut Vec<(Strin
 
 impl NativeMenu {
     /// Build the menu bar and install it as the application menu (main thread, after launch).
-    pub fn install(app: &mut LightcraftApp, ctx: &egui::Context) -> NativeMenu {
-        let (tx, rx) = channel::<String>();
+    /// `quit` counts the Quits chosen and not read yet, for the host (issue #6901).
+    pub fn install(app: &mut LightcraftApp, ctx: &egui::Context, quit: QuitIntent) -> NativeMenu {
+        let (sender, queue) = crate::menu_queue::channel(quit);
         let repaint = ctx.clone();
-        MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
-            let _ = tx.send(e.id.0);
+        // muda now takes the handler as `Arc<dyn Fn(MenuEvent) + Send + Sync>`.
+        MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e: MenuEvent| {
+            sender.send(e.id.0);
             repaint.request_repaint();
-        }));
+        })));
         let mut m = NativeMenu {
             menu: Menu::new(),
             items: HashMap::new(),
             app_items: Vec::new(),
-            rx,
+            queue,
             structure: String::new(),
             text_focus: false,
             capturing: false,
@@ -444,6 +458,7 @@ impl NativeMenu {
         };
         m.rebuild(app);
         app.native_menu = true;
+        crate::panel_menu::install(ctx);
         m
     }
 
@@ -493,6 +508,7 @@ impl NativeMenu {
 
         let mut ids = RowIds::default();
         let mut help_menu = None;
+        let mut windows_menu = None;
         for (title, nodes) in &bar {
             let sub = Submenu::new(label_text(title), true);
             if title == "Window" {
@@ -518,7 +534,7 @@ impl NativeMenu {
                     &PredefinedMenuItem::separator(),
                     &PredefinedMenuItem::bring_all_to_front(Some(lightcraft_ui_egui::i18n::tr("Bring All to Front"))),
                 ]);
-                sub.set_as_windows_menu_for_nsapp();
+                windows_menu = Some(sub.clone());
             }
             if title == "Help" {
                 help_menu = Some(sub.clone());
@@ -527,9 +543,13 @@ impl NativeMenu {
         }
         self.menu.init_for_nsapp();
         // muda finds the submenu through the main menu installed just above; asked earlier it does
-        // nothing, and AppKit never learns which menu is the Help menu
+        // nothing, and AppKit then never learns which menu is Help and never lists the open
+        // windows in the Window menu
         if let Some(help) = help_menu {
             help.set_as_help_menu_for_nsapp();
+        }
+        if let Some(windows) = windows_menu {
+            windows.set_as_windows_menu_for_nsapp();
         }
         self.text_focus = false;
         self.capturing = false;
@@ -545,8 +565,8 @@ impl NativeMenu {
                 MenuNode::Separator => {
                     let _ = sub.append(&PredefinedMenuItem::separator());
                 }
-                MenuNode::Submenu { label, children } => {
-                    let s = Submenu::new(label_text(label), true);
+                MenuNode::Submenu { id, label, children } => {
+                    let s = Submenu::new(native_submenu_title(id.as_deref(), label), true);
                     self.append_nodes(&s, children, keymap, swappable, ids);
                     let _ = sub.append(&s);
                 }
@@ -587,6 +607,12 @@ impl NativeMenu {
         }
     }
 
+    /// The window closes on a lost device and will run nothing more: what is queued is read and
+    /// not run; whether a Quit was among it ([`MenuQueue::take_quit`], issue #6901).
+    pub fn take_quit(&self) -> bool {
+        self.queue.take_quit()
+    }
+
     /// Tell the egui shortcut handler which shortcuts the menu bar currently owns.
     fn publish_shortcuts(&self, app: &mut LightcraftApp) {
         let installed = self.items.values().filter(|i| i.accel.is_some()).filter_map(|i| i.shortcut.as_deref());
@@ -602,7 +628,7 @@ impl NativeMenu {
     pub fn update(&mut self, app: &mut LightcraftApp, ctx: &egui::Context) -> bool {
         lightcraft_ui_egui::i18n::set_language(app.ui.language);
         let mut quit = false;
-        while let Ok(key) = self.rx.try_recv() {
+        while let Some(key) = self.queue.next() {
             // Resolve the native id to its command, then let the shared policy decide. Native menu
             // events never reach `shortcuts::handle`, so this is the one guard for AppKit's
             // accelerators and clicks: while the blocking library window or a quit/settings notice
@@ -617,6 +643,13 @@ impl NativeMenu {
             if lightcraft_ui_egui::menubar::run_native_command(app, &cmd, params) == lightcraft_ui_egui::menubar::NativeCommand::Quit {
                 quit = true;
             }
+        }
+        // A system Open or Save panel has a menu bar of its own (`panel_menu`): installing or
+        // syncing this one would take ⌘V and the like from the panel's text fields again.
+        match crate::panel_menu::frame() {
+            Bar::Own => {}
+            Bar::Panel => return quit,
+            Bar::Restore(_panel_bar) => self.menu.init_for_nsapp(),
         }
         let bar = menu_bar(app);
         if structure_of(&bar, &app.ui.settings.keymap) != self.structure {
@@ -724,7 +757,7 @@ mod tests {
         for (nid, n) in &installed {
             assert_eq!(synced.get(nid.as_str()), Some(n), "{nid}");
         }
-        for (cmd, labels) in [("dialog.export", ["Export…", "Custom…"]), ("dialog.newAlbum", ["New Album…", "New Album…"])] {
+        for (cmd, labels) in [("dialog.export", ["Export…", "Export Custom…"]), ("dialog.newAlbum", ["New Album…", "New Album…"])] {
             let own: Vec<(&str, &str)> = installed
                 .iter()
                 .filter_map(|(nid, n)| match n {
@@ -769,6 +802,53 @@ mod tests {
         }
     }
 
+    /// User text reaches the native constructor literally, with ampersands escaped for muda.
+    #[test]
+    fn native_album_folder_titles_keep_user_text_and_escape_ampersands() {
+        use lightcraft_ui_egui::i18n::{Locale, language, set_language};
+        struct RestoreLanguage(Locale);
+        impl Drop for RestoreLanguage {
+            fn drop(&mut self) {
+                set_language(self.0);
+            }
+        }
+        let _restore = RestoreLanguage(language());
+        set_language(Locale::De);
+        assert_eq!(native_submenu_title(Some("albumFolder:7"), "File"), "File");
+        assert_eq!(native_submenu_title(Some("albumFolder:7"), "Trips & Family"), "Trips && Family");
+        assert_eq!(native_submenu_title(Some(""), "File"), Locale::De.tr("File"));
+    }
+
+    /// Renamed album destinations and changes to selection sync without rebuilding the menu.
+    #[test]
+    fn native_album_rows_sync_renames_and_enabled_state() {
+        let keymap = LightcraftApp::new(lightcraft_engine::Session::new(), Default::default()).ui.settings.keymap.clone();
+        let model = |label: &str, enabled| {
+            vec![MenuNode::Submenu {
+                id: Some("albumFolder:7".into()),
+                label: "Trips".into(),
+                children: vec![MenuNode::Item {
+                    id: "album.addPhotos".into(),
+                    params: serde_json::json!({"id": 9}),
+                    label: label.into(),
+                    shortcut: None,
+                    enabled,
+                    checked: None,
+                }],
+            }]
+        };
+        let before = vec![("Photo".into(), model("Favorites", false))];
+        let after = vec![("Photo".into(), model("Vacation", true))];
+        assert_eq!(structure_of(&before, &keymap), structure_of(&after, &keymap));
+        let mut rows = Vec::new();
+        native_rows(&before[0].1, &mut RowIds::default(), &mut rows);
+        let id = rows[0].0.clone();
+        let mut items = HashMap::from([(id.clone(), FakeRow { label: "Favorites".into(), enabled: false, checked: None })]);
+        sync_rows(&after[0].1, &mut items, &keymap);
+        assert_eq!(items[&id].label, "Vacation");
+        assert!(items[&id].enabled);
+    }
+
     /// Two rows with the same command and params keep their own label, enabled and checked state
     /// when the model changes (the sync once wrote the last row's state onto the first).
     #[test]
@@ -788,9 +868,9 @@ mod tests {
             vec![
                 item("dialog.export", a.0, a.1, a.2),
                 MenuNode::Separator,
-                MenuNode::Submenu { label: "Export with Preset".into(), children: vec![item("dialog.export", b.0, b.1, b.2)] },
+                MenuNode::Submenu { id: None, label: "Export with Preset".into(), children: vec![item("dialog.export", b.0, b.1, b.2)] },
                 item("view.toggle", c.0, c.1, c.2),
-                MenuNode::Submenu { label: "More".into(), children: vec![item("view.toggle", d.0, d.1, d.2)] },
+                MenuNode::Submenu { id: None, label: "More".into(), children: vec![item("view.toggle", d.0, d.1, d.2)] },
             ]
         };
         // what the native rows show after the install
@@ -916,6 +996,7 @@ mod tests {
         assert_eq!(accelerator("Cmd+'"), Some(Accelerator::new(Modifiers::META, Code::Quote)));
         assert_eq!(accelerator("Escape"), None);
         assert!(yields_to_text("G") && yields_to_text("Delete") && yields_to_text("Cmd+V"));
+        assert!(yields_to_text("Cmd+Shift+Left") && yields_to_text("Cmd+Shift+Right"));
         assert!(!yields_to_text("Cmd+Shift+E"));
         // every registry shortcut that a menu shows maps (or is deliberately left to egui)
         let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Default::default());
