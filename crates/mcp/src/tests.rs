@@ -244,6 +244,29 @@ fn path_writes_never_replace_an_original() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// An `id` that can't be a photo's renders and saves nothing: not the active photo in its place.
+#[test]
+fn a_render_of_an_invalid_id_writes_nothing() {
+    let mut b = Headless::demo();
+    let id = b.session.catalog.photos().next().unwrap().id;
+    b.session.execute("library.select", &json!({"ids": [id.0], "active": id.0})).unwrap();
+    let base = std::env::temp_dir().join(format!("lc-mcp-render-invalid-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    for tool in ["render_photo", "render_preview"] {
+        for bad in [json!(-1), json!("3"), json!(1.5)] {
+            let out = base.join(format!("{tool}.png"));
+            let r = call_tool(&mut b, tool, &json!({"id": bad, "path": out.to_string_lossy()}));
+            assert!(r.is_error && format!("{:?}", r.content).contains("`id` must be"), "{tool} {bad}: {r:?}");
+            assert!(!out.exists(), "{tool} {bad}: nothing is saved");
+        }
+    }
+    let out = base.join("ok.png");
+    let r = call_tool(&mut b, "render_photo", &json!({"id": id.0, "path": out.to_string_lossy()}));
+    assert!(!r.is_error && out.exists(), "the photo itself is rendered: {r:?}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// Issue #181: a misspelled or unreadable `app.export` param is an error through the headless
 /// backend (what `lightcraft-cli run` and the MCP `export` tool use), not a silent default.
 #[test]

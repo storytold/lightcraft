@@ -1033,7 +1033,7 @@ fn ok_label(app: &LightcraftApp, dlg: &Dialog, informational: bool, sam: &SamSta
     match dlg {
         Dialog::Import { opts } => import_ok_label(opts),
         Dialog::Export { photos, .. } => {
-            photos_ok_label("Export", photos.as_ref().map_or_else(|| app.session.selection.ids.len().max(1), |(_, ids)| ids.len()))
+            photos_ok_label("Export", photos.as_ref().map_or_else(|| app.session.selected().len().max(1), |(_, ids)| ids.len()))
         }
         Dialog::SamModel { .. } => sam_ok_label(dlg, sam).to_string(),
         // the Immich dialog carries its own Import button (its grid selection is its input)

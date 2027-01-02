@@ -805,8 +805,11 @@ fn render_photo(b: &mut dyn Backend, args: &Value) -> ToolResult {
         Err(e) => return ToolResult::error(e),
     };
     let size = args.get("size").and_then(Value::as_u64).unwrap_or(1024).clamp(16, 4096);
-    let id = match args.get("id").and_then(Value::as_u64) {
-        Some(id) => Some(id),
+    let id = match args.get("id").filter(|id| !id.is_null()) {
+        Some(id) => match id.as_u64() {
+            Some(id) => Some(id),
+            None => return ToolResult::error("`id` must be a photo id (a whole number, 0 or more)"),
+        },
         None => match exec(b, "library.state", json!({})) {
             Ok(s) => s["selection"]["active"].as_u64().or(s["selection"]["ids"][0].as_u64()),
             Err(e) => return ToolResult::error(e),
