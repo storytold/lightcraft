@@ -174,6 +174,36 @@ fn a_browsed_photos_own_file_is_offered_and_joins_the_library_when_imported() {
     let _ = std::fs::remove_dir_all(src);
 }
 
+/// A library file met under another path is known by the file itself when its stored content is out of date.
+#[test]
+fn a_library_file_under_another_path_is_not_added_twice() {
+    let src = temp_dir("same-file-elsewhere");
+    let (a, link) = (src.join("a.png"), src.join("alias/a.png"));
+    write_png(&a, 77);
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.import", &json!({"paths": [a]})).unwrap();
+    let id = r["imported"][0].as_u64().unwrap();
+    // another program rewrites the file; a hard link is a second path to it
+    write_png_sized(&a, 9, 64, 40);
+    std::fs::create_dir_all(src.join("alias")).unwrap();
+    std::fs::hard_link(&a, &link).unwrap();
+    let scan = s.execute("library.importPreview", &json!({"paths": [link]})).unwrap();
+    assert_eq!(scan["candidates"][0]["existing"], id, "{scan}");
+    let r = s.execute("library.import", &json!({"paths": [link]})).unwrap();
+    assert_eq!(r["imported"], json!([]), "{r}");
+    // browsed first (a record of its own, with the new content), it is still the library photo's file
+    let other = src.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let browsed = other.join("a.png");
+    std::fs::hard_link(&a, &browsed).unwrap();
+    s.execute("library.import", &json!({"paths": [browsed], "local": true})).unwrap();
+    let scan = s.execute("library.importPreview", &json!({"paths": [browsed]})).unwrap();
+    assert_eq!(scan["candidates"][0]["existing"], id, "{scan}");
+    let r = s.execute("library.import", &json!({"paths": [browsed]})).unwrap();
+    assert_eq!(r["imported"], json!([]), "{r}");
+    let _ = std::fs::remove_dir_all(src);
+}
+
 /// A browse record in Recently Deleted still counts as the path's: the scan lists the file as it did,
 /// not as a new browsed file.
 #[test]

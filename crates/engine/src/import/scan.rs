@@ -1,6 +1,7 @@
 use super::files::{
     BrowsedFile, Expansion, Seen, browsed_files_changed, expand_report, expand_report_knowing, is_supported, probe_all, reusable_probes,
 };
+use super::job::{lower_file_name, same_file_among};
 use super::types::ImportCandidate;
 use super::{HashMap, ListedFolders, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
 
@@ -56,6 +57,26 @@ pub(super) fn conversion_named_instead(library: &lightcraft_catalog::Catalog, ph
     named.is_none_or(|named| standing(library, photo) > standing(library, named))
 }
 
+/// A library photo of a file, as a candidate that is there already.
+fn candidate_of(p: &Photo, path: &str) -> ImportCandidate {
+    ImportCandidate {
+        path: path.to_string(),
+        format: p.format.clone(),
+        kind: p.kind,
+        width: p.width,
+        height: p.height,
+        file_size: p.file_size,
+        captured: p.captured.clone(),
+        // a file that was only browsed (Local) is not in the library: importing it promotes it
+        // (a trashed browse record still counts as the path's)
+        duplicate: (!p.local || p.deleted).then(|| "path".into()),
+        existing: Some(p.id.0),
+        local: p.local && !p.deleted,
+        label: p.label,
+        ..Default::default()
+    }
+}
+
 /// The library's photos of `files`: path → (photo, its summary as a candidate that is there
 /// already). One pass over the library, and a record only for a file that was found: a folder of
 /// a hundred files in a library of millions costs a hundred records.
@@ -70,26 +91,51 @@ pub(super) fn library_files(library: &lightcraft_catalog::Catalog, files: &[Stri
             && found.contains(Path::new(path))
             && library_original(library, p).is_none_or(|o| o.source != p.source)
         {
-            let c = ImportCandidate {
-                path: path.clone(),
-                format: p.format.clone(),
-                kind: p.kind,
-                width: p.width,
-                height: p.height,
-                file_size: p.file_size,
-                captured: p.captured.clone(),
-                // a file that was only browsed (Local) is not in the library: importing it promotes it
-                // (a trashed browse record still counts as the path's)
-                duplicate: (!p.local || p.deleted).then(|| "path".into()),
-                existing: Some(p.id.0),
-                local: p.local && !p.deleted,
-                label: p.label,
-                ..Default::default()
-            };
+            let c = candidate_of(p, path);
             by_path.insert(PathBuf::from(path), (p.id, c, p.content_hash.clone()));
         }
     }
     by_path
+}
+
+/// Adds to [`library_files`] the files that lead to a library photo's file by another path (and takes the place of
+/// a browse record of such a file). As in the import: the content match misses a file whose stored hash is out of date.
+fn add_other_paths(
+    library: &lightcraft_catalog::Catalog,
+    files: &[String],
+    by_path: &mut HashMap<PathBuf, (PhotoId, ImportCandidate, Option<String>)>,
+) {
+    // (a file that was only browsed (Local) has a record too, but that is no sign that the library has the file)
+    let unknown: Vec<(&str, String)> = files
+        .iter()
+        .filter(|f| by_path.get(Path::new(f)).is_none_or(|(_, c, _)| c.local))
+        .filter_map(|f| Some((f.as_str(), lower_file_name(f)?)))
+        .collect();
+    if unknown.is_empty() {
+        return;
+    }
+    let names: std::collections::HashSet<&str> = unknown.iter().map(|(_, name)| name.as_str()).collect();
+    let mut same_name: HashMap<String, Vec<String>> = HashMap::new();
+    let mut ids = HashMap::new();
+    for p in library.photos() {
+        if let Source::File { path } = &p.source
+            && !p.local
+            && !p.deleted
+            && library_original(library, p).is_none_or(|o| o.source != p.source)
+            && let Some(name) = lower_file_name(path)
+            && names.contains(name.as_str())
+        {
+            same_name.entry(name).or_default().push(path.clone());
+            ids.insert(path.clone(), p.id);
+        }
+    }
+    for (f, name) in unknown {
+        if let Some(others) = same_name.get(&name)
+            && let Some(p) = same_file_among(f, others).and_then(|known| ids.get(known)).and_then(|id| library.photo(*id))
+        {
+            by_path.insert(PathBuf::from(f), (p.id, candidate_of(p, f), p.content_hash.clone()));
+        }
+    }
 }
 
 /// Which photo of the library has each of the contents `hashes` (where several have it, one in use and then the later
@@ -422,6 +468,7 @@ pub fn scan_with(mut input: ScanInput, paths: &[String], progress: &ScanProgress
 pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &ScanProgress) -> ScanOutput {
     use std::sync::atomic::Ordering::Relaxed;
     let mut by_path = library_files(&input.library, &files);
+    add_other_paths(&input.library, &files, &mut by_path);
     // a browsed file that was replaced since is not the one its record describes: it is read again like a new file
     // (the record's stored content, kept from the browse, would give the wrong answer against the library), and
     // its candidate still names the record and says it was only browsed, unless the library has that content.
