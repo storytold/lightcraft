@@ -6,6 +6,7 @@ use lightcraft_catalog::{Op, Photo, Source};
 use lightcraft_engine::cmd::mask_effects::BrushSettings;
 
 const SDK_NAMING: bool = true;
+const PICKER_TAB_STEPS: usize = 37;
 // Public SDK overlays do not populate egui's legacy Popup memory. Current
 // liveness comes from this completed draw's real PopoverOutput, never the
 // SDK family/entry record documented as shown last frame. Keep that historical
@@ -66,57 +67,59 @@ const NATIVE_FOCUS: &[(&str, &str, bool, bool)] = &[
     ("picker-forward-18", "effectInclude:defringe", true, true),
     ("picker-forward-19", "effectInclude:lens_blur", true, true),
     ("picker-forward-20", "effectInclude:color_sat", true, true),
-    ("picker-forward-21", "effectInclude:all", true, true),
-    ("picker-forward-22", "effectInclude:none", true, true),
-    ("picker-forward-23", "effectInclude:changed", true, true),
-    ("picker-forward-24", "check:effectAmount", true, true),
-    ("picker-forward-25", "check:effectBrush", true, true),
-    ("picker-forward-26", "button:dialogCancel", true, true),
-    ("picker-forward-27", "button:dialogOk", true, true),
-    ("picker-forward-28", "field:effectName", true, true),
-    ("picker-forward-29", "field:effectGroup", true, true),
-    ("picker-forward-30", "button:effectGroupPick", true, true),
-    ("picker-forward-31", "popup:None", true, true),
-    ("picker-forward-32", "popup:Existing Group", true, true),
-    ("picker-forward-33", "effectInclude:temp", true, true),
-    ("picker-forward-34", "effectInclude:tint", true, true),
-    ("picker-forward-35", "effectInclude:exposure", true, true),
-    ("picker-reverse-00", "effectInclude:tint", true, true),
-    ("picker-reverse-01", "effectInclude:temp", true, true),
-    ("picker-reverse-02", "popup:Existing Group", true, true),
-    ("picker-reverse-03", "popup:None", true, true),
-    ("picker-reverse-04", "button:effectGroupPick", true, true),
-    ("picker-reverse-05", "field:effectGroup", true, true),
-    ("picker-reverse-06", "field:effectName", true, true),
-    ("picker-reverse-07", "button:dialogOk", true, true),
-    ("picker-reverse-08", "button:dialogCancel", true, true),
-    ("picker-reverse-09", "check:effectBrush", true, true),
-    ("picker-reverse-10", "check:effectAmount", true, true),
-    ("picker-reverse-11", "effectInclude:changed", true, true),
-    ("picker-reverse-12", "effectInclude:none", true, true),
-    ("picker-reverse-13", "effectInclude:all", true, true),
-    ("picker-reverse-14", "effectInclude:color_sat", true, true),
-    ("picker-reverse-15", "effectInclude:lens_blur", true, true),
-    ("picker-reverse-16", "effectInclude:defringe", true, true),
-    ("picker-reverse-17", "effectInclude:moire", true, true),
-    ("picker-reverse-18", "effectInclude:noise", true, true),
-    ("picker-reverse-19", "effectInclude:sharpness", true, true),
-    ("picker-reverse-20", "effectInclude:saturation", true, true),
-    ("picker-reverse-21", "effectInclude:hue", true, true),
-    ("picker-reverse-22", "effectInclude:dehaze", true, true),
-    ("picker-reverse-23", "effectInclude:clarity", true, true),
-    ("picker-reverse-24", "effectInclude:texture", true, true),
-    ("picker-reverse-25", "effectInclude:blacks", true, true),
-    ("picker-reverse-26", "effectInclude:whites", true, true),
-    ("picker-reverse-27", "effectInclude:shadows", true, true),
-    ("picker-reverse-28", "effectInclude:highlights", true, true),
-    ("picker-reverse-29", "effectInclude:contrast", true, true),
-    ("picker-reverse-30", "effectInclude:exposure", true, true),
-    ("picker-reverse-31", "effectInclude:tint", true, true),
-    ("picker-reverse-32", "effectInclude:temp", true, true),
-    ("picker-reverse-33", "popup:Existing Group", true, true),
-    ("picker-reverse-34", "popup:None", true, true),
-    ("picker-reverse-35", "button:effectGroupPick", true, true),
+    ("picker-forward-21", "effectInclude:grain", true, true),
+    ("picker-forward-22", "effectInclude:mixer", true, true),
+    ("picker-forward-23", "effectInclude:all", true, true),
+    ("picker-forward-24", "effectInclude:none", true, true),
+    ("picker-forward-25", "effectInclude:changed", true, true),
+    ("picker-forward-26", "check:effectAmount", true, true),
+    ("picker-forward-27", "check:effectBrush", true, true),
+    ("picker-forward-28", "button:dialogCancel", true, true),
+    ("picker-forward-29", "button:dialogOk", true, true),
+    ("picker-forward-30", "field:effectName", true, true),
+    ("picker-forward-31", "field:effectGroup", true, true),
+    ("picker-forward-32", "button:effectGroupPick", true, true),
+    ("picker-forward-33", "popup:None", true, true),
+    ("picker-forward-34", "popup:Existing Group", true, true),
+    ("picker-forward-35", "effectInclude:temp", true, true),
+    ("picker-forward-36", "effectInclude:tint", true, true),
+    ("picker-reverse-00", "effectInclude:temp", true, true),
+    ("picker-reverse-01", "popup:Existing Group", true, true),
+    ("picker-reverse-02", "popup:None", true, true),
+    ("picker-reverse-03", "button:effectGroupPick", true, true),
+    ("picker-reverse-04", "field:effectGroup", true, true),
+    ("picker-reverse-05", "field:effectName", true, true),
+    ("picker-reverse-06", "button:dialogOk", true, true),
+    ("picker-reverse-07", "button:dialogCancel", true, true),
+    ("picker-reverse-08", "check:effectBrush", true, true),
+    ("picker-reverse-09", "check:effectAmount", true, true),
+    ("picker-reverse-10", "effectInclude:changed", true, true),
+    ("picker-reverse-11", "effectInclude:none", true, true),
+    ("picker-reverse-12", "effectInclude:all", true, true),
+    ("picker-reverse-13", "effectInclude:mixer", true, true),
+    ("picker-reverse-14", "effectInclude:grain", true, true),
+    ("picker-reverse-15", "effectInclude:color_sat", true, true),
+    ("picker-reverse-16", "effectInclude:lens_blur", true, true),
+    ("picker-reverse-17", "effectInclude:defringe", true, true),
+    ("picker-reverse-18", "effectInclude:moire", true, true),
+    ("picker-reverse-19", "effectInclude:noise", true, true),
+    ("picker-reverse-20", "effectInclude:sharpness", true, true),
+    ("picker-reverse-21", "effectInclude:saturation", true, true),
+    ("picker-reverse-22", "effectInclude:hue", true, true),
+    ("picker-reverse-23", "effectInclude:dehaze", true, true),
+    ("picker-reverse-24", "effectInclude:clarity", true, true),
+    ("picker-reverse-25", "effectInclude:texture", true, true),
+    ("picker-reverse-26", "effectInclude:blacks", true, true),
+    ("picker-reverse-27", "effectInclude:whites", true, true),
+    ("picker-reverse-28", "effectInclude:shadows", true, true),
+    ("picker-reverse-29", "effectInclude:highlights", true, true),
+    ("picker-reverse-30", "effectInclude:contrast", true, true),
+    ("picker-reverse-31", "effectInclude:exposure", true, true),
+    ("picker-reverse-32", "effectInclude:tint", true, true),
+    ("picker-reverse-33", "effectInclude:temp", true, true),
+    ("picker-reverse-34", "popup:Existing Group", true, true),
+    ("picker-reverse-35", "popup:None", true, true),
+    ("picker-reverse-36", "button:effectGroupPick", true, true),
     ("picker-escape-press", "none", false, true),
     ("picker-escape-release", "none", false, true),
     ("picker-escape-quiet", "none", false, true),
@@ -152,6 +155,8 @@ fn include_keys() -> Vec<String> {
         "defringe",
         "lens_blur",
         "color_sat",
+        "grain",
+        "mixer",
     ]
     .into_iter()
     .map(str::to_owned)
@@ -229,7 +234,7 @@ impl Review {
         json!({"catalog":s.catalog,"undo":format!("{:?}",s.undo),"redo":format!("{:?}",s.redo),"commits":s.commits(),
             "selection":format!("{:?}",s.selection),"activeMask":s.active_mask,"toolEffects":s.mask_tool_effects,
             "settings":self.app.ui.settings,"uiTool":self.app.ui.tool,
-            "brush":[json!(self.app.ui.brush_size),json!(self.app.ui.brush_feather),json!(self.app.ui.brush_flow),json!(self.app.ui.brush_auto_mask)],
+            "brush":[json!(self.app.ui.brush_size),json!(self.app.ui.brush_feather),json!(self.app.ui.brush_flow),json!(self.app.ui.brush_density),json!(self.app.ui.brush_auto_mask)],
             "lastMerge":s.last_merge,"imports":s.import_defaults,"xmp":s.xmp,"lastExport":s.last_export,
             "presets":s.presets.iter().cloned().collect::<Vec<_>>(),"print":s.print,"printTemplates":s.print_templates})
     }
@@ -589,13 +594,14 @@ impl Review {
                 size: f64::from(self.app.ui.brush_size),
                 feather: f64::from(self.app.ui.brush_feather),
                 flow: f64::from(self.app.ui.brush_flow),
-                density: 100.0,
+                density: f64::from(self.app.ui.brush_density),
                 auto_mask: self.app.ui.brush_auto_mask,
             };
             expected.brush = Some(brush);
-            params["brush"] = json!({"size":self.app.ui.brush_size,"feather":self.app.ui.brush_feather,"flow":self.app.ui.brush_flow,"auto_mask":self.app.ui.brush_auto_mask});
+            params["brush"] = json!({"size":self.app.ui.brush_size,"feather":self.app.ui.brush_feather,"flow":self.app.ui.brush_flow,"density":self.app.ui.brush_density,"auto_mask":self.app.ui.brush_auto_mask});
         } else {
             expected.adjust.amount = 100.0;
+            expected.mixer = Some(mask.mixer);
         }
         let mut effects = s.mask_effects.clone();
         effects.push(expected);
@@ -698,7 +704,7 @@ fn save_effect_actual_group_picker_natural_tab_reverse_tab_and_escape_preserve_d
     // Baseline receipts freeze the real installed order, not a guessed SDK/native cycle.
     // Each step is ordinary physical input; no key bridge, dummy stop or focus request.
     for (direction, mods) in [("forward", Modifiers::NONE), ("reverse", Modifiers::SHIFT)] {
-        for step in 0..36 {
+        for step in 0..PICKER_TAB_STEPS {
             r.key(Key::Tab, mods);
             r.observe(&format!("picker-{direction}-{step:02}"));
             assert!(save_popup_open(&r.ctx));
@@ -792,6 +798,8 @@ fn pointer_bulk_commands(r: &mut Review, all: &[String]) -> Vec<String> {
     assert_eq!(r.draft().2, all);
     r.click("effectInclude:none");
     assert!(r.draft().2.is_empty());
+    r.click("effectInclude:mixer");
+    assert_eq!(r.draft().2, ["mixer"]);
     r.click("effectInclude:changed");
     let changed = vec!["exposure".to_owned(), "shadows".to_owned(), "color_sat".to_owned()];
     assert_eq!(r.draft().2, changed);
@@ -944,7 +952,7 @@ fn save_effect_group_popup_close_frame_provenance_diagnostic() {
     assert_eq!(r.draft(), unchanged);
     let start = r.focus_name();
     for (direction, mods) in [("forward", Modifiers::NONE), ("reverse", Modifiers::SHIFT)] {
-        for step in 0..36 {
+        for step in 0..PICKER_TAB_STEPS {
             r.key(Key::Tab, mods);
             r.observe(&format!("picker-{direction}-{step:02}"));
             assert!(save_popup_open(&r.ctx));

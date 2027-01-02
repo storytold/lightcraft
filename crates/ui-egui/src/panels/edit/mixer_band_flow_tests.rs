@@ -482,7 +482,8 @@ fn actual_color_and_bw_band_choices_are_ui_only_and_preserve_redo() {
 
 #[test]
 fn natural_flat_group_tabs_space_enter_and_escape_preserve_document() {
-    let mut f = Fixture::new(250.0, crate::i18n::Locale::En);
+    // narrower than the panel gets, so the faces wrap and the arrows have to cross rows
+    let mut f = Fixture::new(230.0, crate::i18n::Locale::En);
     assert!(f.rect(&locator(4)).top() > f.rect(&locator(0)).top());
     for bw in [false, true] {
         if bw {
@@ -663,10 +664,8 @@ fn narrow_localized_palette_has_real_owners_colors_and_complete_hit_rectangles()
         for width in [250.0, 270.0] {
             let mut f = Fixture::new(width, locale);
             f.palette_geometry();
-            assert!(
-                f.rect(&locator(4)).top() > f.rect(&locator(0)).top(),
-                "natural SDK metrics wrap eight faces into balanced rows at the narrow parent"
-            );
+            // (that the faces stay inside the panel and apart from each other is `palette_geometry`'s to check)
+            assert!(f.rect(&locator(7)).top() <= f.rect(&locator(0)).top(), "eight faces share one row, at the narrowest width too");
             for index in 0..MIXER_BANDS.len() {
                 let before = f.state();
                 let rect = f.rect(&locator(index));
@@ -847,14 +846,14 @@ fn neighbor_point_color_and_tat_actions_remain_distinct_from_band_choice() {
     assert!(f.app.ui.tool.is_empty());
     for channel in ["hue", "sat", "lum"] {
         let document = f.document();
-        f.click(&format!("button:tatMixer-{channel}"));
+        f.click(&format!("icon:tatMixer-{channel}"));
         assert_eq!(f.app.ui.tool, format!("tat:{channel}"));
         assert_eq!(f.document(), document);
         f.choose(0);
         assert_eq!(f.app.ui.tool, format!("tat:{channel}"));
         assert_eq!(f.app.ui.point_color, 1);
         assert!(f.app.ui.point_color_visualize);
-        f.click(&format!("button:tatMixer-{channel}"));
+        f.click(&format!("icon:tatMixer-{channel}"));
         assert!(f.app.ui.tool.is_empty());
         assert_eq!(f.document(), document);
     }

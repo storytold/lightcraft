@@ -12,6 +12,7 @@ use serde_json::json;
 use crate::LightcraftApp;
 use crate::theme::Tokens;
 use crate::widgets::register;
+use craft::theme::TypeRole;
 
 pub const HEIGHT: f32 = 32.0;
 const GAP: f32 = 6.0;
@@ -67,6 +68,14 @@ pub(crate) fn display_label(chip: &FilterChip, filter: &lightcraft_catalog::Filt
     if crate::i18n::language() == crate::i18n::Locale::En {
         return chip.label.clone();
     }
+    if let Some(n) = chip.hidden() {
+        return crate::i18n::tr_format!("{n} hidden", n = n);
+    }
+    if chip.clear.get("missing").is_some()
+        && let Some(label) = filter.missing.as_deref().and_then(|field| lightcraft_catalog::rules::choice_label("missing", field))
+    {
+        return crate::i18n::tr_format!("Missing {field}", field = tr(label));
+    }
     if chip.clear.get("ruleSet").is_some()
         && let Some(rules) = &filter.rule_set
     {
@@ -107,6 +116,35 @@ pub(crate) fn display_label(chip: &FilterChip, filter: &lightcraft_catalog::Filt
     tr(&chip.label).to_string()
 }
 
+/// What a chip's × does, in words.
+fn remove_tip(chip: &FilterChip) -> &'static str {
+    crate::i18n::tr(if chip.hidden().is_some() { "Show Hidden Photos" } else { "Remove this filter" })
+}
+
+/// Take away what `chip` stands for.
+fn remove(app: &mut LightcraftApp, chip: &FilterChip) {
+    if chip.hidden().is_some() {
+        let _ = app.run("library.showHidden", json!({}));
+        return;
+    }
+    let _ = app.run("library.filter", chip.clear.clone());
+    if chip.clear.get("text").is_some() {
+        app.ui.search.clear();
+    }
+}
+
+/// Take away everything `chips` stand for. (Photos hidden outside what the filters show have no chip among them: they
+/// stay hidden, and get theirs once the filters are gone.)
+pub(crate) fn clear_all(app: &mut LightcraftApp, chips: &[FilterChip]) {
+    if chips.iter().any(|c| c.hidden().is_none()) {
+        app.ui.search.clear();
+        let _ = app.run("library.clearFilter", json!({}));
+    }
+    if chips.iter().any(|c| c.hidden().is_some()) {
+        let _ = app.run("library.showHidden", json!({}));
+    }
+}
+
 /// The existing seven-point cross, painted by the public SDK icon-button lifecycle.
 #[derive(craft::ui::contract::MemoProps)]
 struct ChipClose;
@@ -128,7 +166,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, chips: &[FilterChip]) {
     let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::hover());
     ui.painter().rect_filled(bar, 0.0, t.canvas);
     register(ui, "filterchips", bar);
-    let font = t.font(12.0);
+    let font = Tokens::role(ui, TypeRole::Label);
     let right = bar.right() - 16.0;
     let mut x = bar.left() + 20.0;
     let mut shown = 0;
@@ -145,20 +183,17 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, chips: &[FilterChip]) {
         let text_r = Rect::from_min_max(r.min, pos2(r.right() - 22.0, r.max.y));
         ui.painter().with_clip_rect(text_r).text(pos2(r.left() + 10.0, r.center().y), egui::Align2::LEFT_CENTER, &label, font.clone(), t.text);
         let xr = Rect::from_center_size(pos2(r.right() - 12.0, r.center().y), vec2(18.0, 18.0));
-        let remove = IconButton::new(IconSpec::glyph(&ChipClose))
+        let close = IconButton::new(IconSpec::glyph(&ChipClose))
             .id(egui::Id::unique(("filter-chip-x", i)))
-            .label(format!("{}: {label}", crate::i18n::tr("Remove this filter")))
-            .tooltip(crate::i18n::tr("Remove this filter"))
+            .label(format!("{}: {label}", remove_tip(c)))
+            .tooltip(remove_tip(c))
             .show_at(ui, xr);
         let measuring = ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx());
         if !measuring {
-            crate::widgets::register_response(format!("chip:{i}"), xr, &remove.response);
+            crate::widgets::register_response(format!("chip:{i}"), xr, &close.response);
         }
-        if !measuring && remove.clicked() {
-            let _ = app.run("library.filter", c.clear.clone());
-            if c.clear.get("text").is_some() {
-                app.ui.search.clear();
-            }
+        if !measuring && close.clicked() {
+            remove(app, c);
         }
         x = r.right() + GAP;
         shown = i + 1;
@@ -168,11 +203,11 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, chips: &[FilterChip]) {
             .max_rect(Rect::from_min_max(pos2(x, bar.top() + 4.0), pos2(right, bar.bottom() - 4.0)))
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
-    child.spacing_mut().item_spacing.x = 8.0;
+    child.spacing_mut().item_spacing.x = craft::ui::runtime::env::Env::of(&child).tokens.space.gap.item;
     let hidden = &chips[shown..];
     if !hidden.is_empty() {
         let more_label = crate::i18n::tr_format!("+{} more", hidden.len());
-        let more = crate::widgets::text_button(&mut child, "chipsMore", &more_label, false);
+        let more = crate::widgets::text_button_outlined(&mut child, "chipsMore", &more_label, false);
         // The framework menu the button opens by its own activation (pointer, long press, keyboard); a pick closes it.
         if !child.is_sizing_pass() && !craft::ui::runtime::measure::active(child.ctx()) {
             use craft::ui::contract::{ShowContainer as _, Trigger};
@@ -180,23 +215,16 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, chips: &[FilterChip]) {
             Menu::new(more_label.clone()).id_salt("lc-chips-more").opened_by(&more.response, Trigger::Click).show(&mut child, |ui, _| {
                 for (i, c) in hidden.iter().enumerate() {
                     let label = display_label(c, &app.session.filter, &app.session.catalog).replace('&', "&&");
-                    let item = MenuItem::new(format!("{label}  ✕"))
-                        .id_salt(("lc-chips-more-item", i))
-                        .tooltip(crate::i18n::tr("Remove this filter").to_owned())
-                        .show(ui);
+                    let item = MenuItem::new(format!("{label}  ×")).id_salt(("lc-chips-more-item", i)).tooltip(remove_tip(c).to_owned()).show(ui);
                     if item.ran {
-                        let _ = app.run("library.filter", c.clear.clone());
-                        if c.clear.get("text").is_some() {
-                            app.ui.search.clear();
-                        }
+                        remove(app, c);
                     }
                 }
             });
         }
     }
-    if crate::widgets::text_button(&mut child, "chipsClearAll", crate::i18n::tr("Clear all"), false).clicked() {
-        app.ui.search.clear();
-        let _ = app.run("library.clearFilter", json!({}));
+    if crate::widgets::text_button_quiet(&mut child, "chipsClearAll", crate::i18n::tr("Clear all"), false).clicked() {
+        clear_all(app, chips);
     }
 }
 

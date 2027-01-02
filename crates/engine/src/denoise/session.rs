@@ -3,7 +3,9 @@ use super::builtin::{builtin_card, builtin_marker};
 #[cfg(doc)]
 use super::model::Model;
 use super::model::STACK;
-use super::products::{Active, JobSpec, MakeError, Progress, eligible, make_product, product_key, product_path, products_in};
+use super::products::{
+    Active, JobSpec, MakeError, Progress, eligible, hot_pixel_share, make_product, product_key, product_path, products_in, sensor_mosaic,
+};
 use super::settings::{DIR, SETTINGS_TTL, builtin_pin, configured_pin, installed_models, read_settings};
 use super::state::{AUTO_LOOK, Failure, MAX_QUEUE, Outcome, Pace, PhotoState, Running};
 use super::{
@@ -12,8 +14,15 @@ use super::{
 };
 
 impl Session {
-    /// Where the active model's tiles run (see [`Model::device`]); `{kind: "none"}` while no model is loaded.
+    /// The processor for an X-Trans job, otherwise the active model's device (see [`Model::device`]).
     pub(crate) fn denoise_device(&self) -> Value {
+        if let Some(running) = &self.denoise.running {
+            match running.progress.is_xtrans.get() {
+                Some(true) => return json!({"kind": "cpu", "reason": "X-Trans denoising uses the processor"}),
+                None => return json!({"kind": "pending", "reason": "Preparing the photo."}),
+                Some(false) => {}
+            }
+        }
         let loaded = self.denoise.active.as_ref().and_then(|a| a.model.lock().unwrap_or_else(PoisonError::into_inner).clone());
         match loaded {
             Some(m) => m.device(self.denoise.settings.run_on()),
@@ -24,6 +33,13 @@ impl Session {
             }
             None => json!({"kind": "none"}),
         }
+    }
+
+    /// Whether the index of the library's denoised pictures waits to be made again (the library was just opened, or
+    /// the model choice or the cache changed): until [`Self::denoise_pump`] makes it, no render counts a photo's
+    /// picture, so a render key worked out now is not the one the photo's renders will have.
+    pub(crate) fn denoise_index_pending(&self) -> bool {
+        self.denoise.dirty
     }
 
     /// The folder the products of the open library are kept in; `None` without a library on disk.
@@ -79,11 +95,7 @@ impl Session {
         self.denoise.registry = models;
         if changed {
             self.denoise.failed.clear();
-            if let Some(r) = &self.denoise.running
-                && self.catalog.photo(r.photo).and_then(|p| self.denoise_spec(p)).is_none_or(|(_, key)| key != r.key)
-            {
-                r.progress.cancel_now();
-            }
+            self.denoise_cancel_outdated();
             self.denoise_reindex();
             self.denoise.generation += 1;
         }
@@ -129,12 +141,50 @@ impl Session {
         self.denoise_resolve(settings).map(|_| ())
     }
 
-    pub(crate) fn denoise_photo_changed(&mut self, id: PhotoId) {
-        self.denoise_cancel(Some(id), false);
+    /// The hot pixel limit changed: the pictures of photos that remove hot pixels have other names now, so the index is
+    /// made again and a job making one under its old name stops (#5650). The index is made here, not at the next pump:
+    /// a render asked for before that pump would still get the picture made with the old limit.
+    pub(crate) fn denoise_hot_pixel_limit_changed(&mut self) {
+        let stopped = self.denoise_cancel_outdated();
+        self.denoise_reindex();
+        if let Some(id) = stopped {
+            // (the index leaves the photo being made to its job, and that job is stopped)
+            self.denoise_check_photo(id);
+            self.denoise_restart(id);
+        }
+    }
+
+    /// Stop the running job when the picture it makes is not its photo's any more (the photo's key changed under
+    /// it). Returns that photo. A job stopped this way before is still returned when the photo's key is the job's
+    /// again: it makes no picture, so the photo has to be made again all the same.
+    fn denoise_cancel_outdated(&mut self) -> Option<PhotoId> {
+        let r = self.denoise.running.as_ref()?;
+        if !r.superseded && self.catalog.photo(r.photo).and_then(|p| self.denoise_spec(p)).is_some_and(|(_, key)| key == r.key) {
+            return None;
+        }
+        let r = self.denoise.running.as_mut()?;
+        r.superseded = true;
+        r.progress.cancel_now();
+        Some(r.photo)
+    }
+
+    /// Photo `id` has another denoised picture now. With another model (`model_changed`) it leaves the queue. After a
+    /// change of Remove Hot Pixels alone it keeps its place there, and the photo that was being made is made again
+    /// first: a picture that was asked for is still made, under its new name.
+    pub(crate) fn denoise_photo_changed(&mut self, id: PhotoId, model_changed: bool) {
+        let restart = if model_changed {
+            self.denoise_cancel(Some(id), false);
+            false
+        } else {
+            self.denoise_cancel_outdated() == Some(id)
+        };
         self.media.denoise.remove(id);
-        self.media.forget(id);
+        self.media.forget_pixels(id);
         self.denoise.failed.remove(&id);
         self.denoise_check_photo(id);
+        if restart {
+            self.denoise_restart(id);
+        }
         self.denoise.generation += 1;
     }
 
@@ -148,9 +198,31 @@ impl Session {
         })
     }
 
+    /// A lossless conversion leaves the raw data as they were under a new content identity: the photo keeps the
+    /// denoised picture its model made, which is renamed to the new identity. The old product stays for Undo.
+    pub(crate) fn denoise_carry_over(&mut self, before: &Photo, after: &Photo) {
+        if !eligible(before) || !eligible(after) {
+            return;
+        }
+        let Some(dir) = self.denoise_products_dir() else { return };
+        let Ok(active) = self.denoise_resolve(&before.develop) else { return };
+        let (from_key, to_key) = (
+            product_key(&active.fingerprint, before, hot_pixel_share(&before.develop)),
+            product_key(&active.fingerprint, after, hot_pixel_share(&after.develop)),
+        );
+        let (from, to) = (product_path(&dir, &from_key), product_path(&dir, &to_key));
+        if from_key == to_key || product::is_current(&to, &to_key) || !product::is_current(&from, &from_key) {
+            return;
+        }
+        if product::rekey(&from, &to, &from_key, &to_key).is_ok() {
+            self.denoise.products.insert(to_key);
+            self.denoise.dirty = true;
+        }
+    }
+
     fn denoise_spec(&self, p: &Photo) -> Option<(DenoiseSpec, String)> {
         let (dir, active) = (self.denoise_products_dir()?, self.denoise_resolve(&p.develop).ok()?);
-        let key = product_key(&active.fingerprint, p);
+        let key = product_key(&active.fingerprint, p, hot_pixel_share(&p.develop));
         Some((DenoiseSpec { product: product_path(&dir, &key), key: key.clone(), make: None }, key))
     }
 
@@ -169,7 +241,7 @@ impl Session {
             if !names.is_empty() {
                 for p in self.catalog.photos().filter(|p| eligible(p) && running != Some(p.id)) {
                     let Ok(active) = self.denoise_resolve(&p.develop) else { continue };
-                    let key = product_key(&active.fingerprint, p);
+                    let key = product_key(&active.fingerprint, p, hot_pixel_share(&p.develop));
                     if names.contains(&key) {
                         now.insert(p.id, DenoiseSpec { product: product_path(&dir, &key), key, make: None });
                     }
@@ -181,14 +253,14 @@ impl Session {
         for id in self.media.denoise.ids() {
             if !now.contains_key(&id) {
                 self.media.denoise.remove(id);
-                self.media.forget(id);
+                self.media.forget_pixels(id);
                 changed = true;
             }
         }
         for (id, spec) in now {
             if self.media.denoise.spec(id).is_none_or(|old| old.key != spec.key) {
                 self.media.denoise.set(id, spec);
-                self.media.forget(id);
+                self.media.forget_pixels(id);
                 changed = true;
             }
         }
@@ -211,14 +283,14 @@ impl Session {
         match self.media.denoise.spec(id) {
             Some(have) if have.key != spec.key => {
                 self.media.denoise.remove(id);
-                self.media.forget(id);
+                self.media.forget_pixels(id);
                 self.denoise.generation += 1;
             }
             None if spec.product.is_file() && product::is_current(&spec.product, &spec.key) => {
                 // made by an export, or by another session
                 self.denoise.products.insert(spec.key.clone());
                 self.media.denoise.set(id, spec);
-                self.media.forget(id);
+                self.media.forget_pixels(id);
                 self.denoise.generation += 1;
             }
             _ => {}
@@ -263,6 +335,17 @@ impl Session {
     /// Ask for photos' pictures to be made (the ones that are not made, queued or known to be impossible). With `retry`
     /// a photo that failed before is tried again. A photo that is not raw is skipped. Returns how many were queued.
     pub(crate) fn denoise_enqueue(&mut self, ids: &[PhotoId], front: bool, retry: bool) -> usize {
+        self.denoise_enqueue_within(ids, front, retry, MAX_QUEUE)
+    }
+
+    /// Put the photo whose job was stopped first in the queue again. It had left the queue to be made, so a full queue
+    /// does not turn it away: with it the queue is at most one photo over its limit, as only one job runs.
+    fn denoise_restart(&mut self, id: PhotoId) {
+        self.denoise_enqueue_within(&[id], true, false, MAX_QUEUE + 1);
+    }
+
+    /// [`Self::denoise_enqueue`] for a queue of at most `limit` photos.
+    fn denoise_enqueue_within(&mut self, ids: &[PhotoId], front: bool, retry: bool, limit: usize) -> usize {
         self.denoise_refresh_active(false);
         if self.denoise.active.is_none() || self.denoise_products_dir().is_none() {
             return 0;
@@ -270,11 +353,12 @@ impl Session {
         let mut added = 0;
         for id in ids {
             let Some(p) = self.catalog.photo(*id).cloned() else { continue };
-            if !eligible(&p) || self.denoise.queue.contains(id) || self.denoise.queue.len() >= MAX_QUEUE {
+            if !eligible(&p) || self.denoise.queue.contains(id) || self.denoise.queue.len() >= limit {
                 continue;
             }
             let Some((_, key)) = self.denoise_spec(&p) else { continue };
-            if self.denoise.running.as_ref().is_some_and(|r| r.photo == *id && r.key == key)
+            // (a job stopped because its picture stopped being the photo's is not making it, whatever its key)
+            if self.denoise.running.as_ref().is_some_and(|r| r.photo == *id && r.key == key && !r.superseded)
                 || self.media.denoise.spec(*id).is_some_and(|spec| spec.key == key)
             {
                 continue;
@@ -326,7 +410,8 @@ impl Session {
     fn denoise_job_spec(&self, p: &Photo, settings: &DevelopSettings, parallel: usize) -> Option<JobSpec> {
         let Source::File { path } = &p.source else { return None };
         let active = self.denoise_resolve(settings).ok()?;
-        let key = product_key(&active.fingerprint, p);
+        let hot_pixels = hot_pixel_share(settings);
+        let key = product_key(&active.fingerprint, p, hot_pixels);
         let product = product_path(&self.denoise_products_dir()?, &key);
         Some(JobSpec {
             path: path.clone(),
@@ -340,6 +425,7 @@ impl Session {
             warm_model: self.denoise.warm_model.clone(),
             parallel,
             run_on: self.denoise.settings.run_on(),
+            hot_pixels,
         })
     }
 
@@ -379,7 +465,8 @@ impl Session {
             });
             match started {
                 Ok(_) => {
-                    self.denoise.running = Some(Running { photo: id, key, product, progress, outcome, started: web_time::Instant::now() });
+                    self.denoise.running =
+                        Some(Running { photo: id, key, product, progress, outcome, started: web_time::Instant::now(), superseded: false });
                 }
                 Err(e) => {
                     self.denoise.failed.insert(id, Failure { key, why: format!("could not start the denoiser: {e}"), unsupported: false });
@@ -396,6 +483,8 @@ impl Session {
         let Some(outcome) = r.outcome.lock().unwrap_or_else(PoisonError::into_inner).take() else { return };
         let Some(r) = self.denoise.running.take() else { return };
         if self.catalog.photo(r.photo).and_then(|p| self.denoise_spec(p)).is_none_or(|(_, key)| key != r.key) {
+            // the index left this photo to its job: a picture it already has under its key of now is found here
+            self.denoise_check_photo(r.photo);
             self.denoise.generation += 1;
             return;
         }
@@ -466,7 +555,7 @@ impl Session {
         for id in self.media.denoise.ids() {
             if self.media.denoise.spec(id).is_some_and(|s| gone.contains(&s.product)) {
                 self.media.denoise.remove(id);
-                self.media.forget(id);
+                self.media.forget_pixels(id);
             }
         }
         self.denoise.generation += 1;
@@ -612,8 +701,18 @@ impl Session {
         }
         let Some(p) = self.catalog.photo(id).cloned() else { return Ok(None) };
         self.denoise_refresh_active(false);
-        self.denoise_check_photo(id);
+        if !self.denoise.held_only {
+            self.denoise_check_photo(id);
+        }
         self.denoise_for_settings(&p, settings, true)
+    }
+
+    /// Run `f`, which sets up a render nobody asked for, without opening a denoised picture on this thread.
+    pub(crate) fn denoise_held_only<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.denoise.held_only = true;
+        let r = f(self);
+        self.denoise.held_only = false;
+        r
     }
 
     /// Resolve the settings supplied by a snapshot or an export, independently of the catalog's live edit.
@@ -631,7 +730,7 @@ impl Session {
         let active = self.denoise_resolve(settings).map_err(|why| format!("{name}: {why}"))?;
         let dir = self.denoise_products_dir().ok_or_else(|| format!("{name}: Denoise needs a library on disk to keep its pictures in"))?;
         if !make_missing {
-            let key = product_key(&active.fingerprint, p);
+            let key = product_key(&active.fingerprint, p, hot_pixel_share(settings));
             return Ok(self.denoise.products.contains(&key).then(|| (DenoiseSpec { product: product_path(&dir, &key), key, make: None }, loader)));
         }
         let Some(job) = self.denoise_job_spec(p, settings, Pace::Full.parallel(std::thread::available_parallelism().map_or(1, |n| n.get()), None))
@@ -647,5 +746,24 @@ impl Session {
             Err(MakeError::Cancelled) => Err(format!("{label}: denoise was cancelled")),
         });
         Ok(Some((DenoiseSpec { product: job.product, key: job.key, make: Some(make) }, loader)))
+    }
+
+    /// The [`MakeProduct`] of an export nobody asked for, which makes nothing: `Ok(true)` when the picture is there,
+    /// `Ok(false)` when Denoise does not apply to the file (the export renders it plain), else an error. It reads the
+    /// raw file, so it belongs on a worker thread. `None` when there is no picture to ask for.
+    pub(crate) fn denoise_without_making(&self, id: PhotoId, settings: &DevelopSettings) -> Option<MakeProduct> {
+        let p = self.catalog.photo(id)?;
+        let spec = self.denoise_job_spec(p, settings, 1)?;
+        let label = p.file_name.clone();
+        Some(Arc::new(move || {
+            if product::is_current(&spec.product, &spec.key) {
+                return Ok(true);
+            }
+            match sensor_mosaic(&spec, None) {
+                Err(MakeError::Unsupported(_)) => Ok(false),
+                Err(MakeError::Failed(why)) => Err(format!("{label}: could not denoise: {why}")),
+                Ok(_) | Err(MakeError::Cancelled) => Err(crate::export::NOT_DENOISED.into()),
+            }
+        }))
     }
 }

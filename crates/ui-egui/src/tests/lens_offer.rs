@@ -2,6 +2,12 @@
 //! or in Settings. Not Now downloads nothing and the next start doesn't ask; an installed database and headless
 //! hosts (CLI, MCP) never ask (`crate::lens_db`, `lightcraft_engine::lensfun_download::fetch_on_start`).
 
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use lightcraft_engine::activity::Activity;
 use lightcraft_engine::lensfun_download::{self, Offer, Start};
 use lightcraft_engine::{Session, lens_profiles};
 
@@ -23,10 +29,50 @@ fn offline() -> Vec<String> {
     vec!["http://127.0.0.1:1/db".into()]
 }
 
-fn wait_idle(app: &LightcraftApp) {
-    let t0 = std::time::Instant::now();
-    while app.session.lensfun.running() && t0.elapsed() < std::time::Duration::from_secs(60) {
-        std::thread::sleep(std::time::Duration::from_millis(20));
+static LENS_HOST_DIR_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+struct LensHostDirGuard<'a> {
+    activity: Activity,
+    root: &'a Path,
+    before: Option<PathBuf>,
+    _lock: MutexGuard<'static, ()>,
+}
+
+impl<'a> LensHostDirGuard<'a> {
+    fn new(app: &LightcraftApp, root: &'a Path) -> Self {
+        // A failed assertion still runs Drop, so the next test can use the restored directory.
+        let lock = LENS_HOST_DIR_TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        Self { activity: app.session.activity.clone(), root, before: lens_profiles::host_dir(), _lock: lock }
+    }
+}
+
+impl Drop for LensHostDirGuard<'_> {
+    fn drop(&mut self) {
+        // These apps only start the download worker. Its activity row stays until all download work is done.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let finished = loop {
+            if self.activity.list().is_empty() {
+                break true;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break false;
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(20)));
+        };
+        lens_profiles::use_dir(self.before.take());
+        if finished {
+            let _ = std::fs::remove_dir_all(self.root);
+        } else {
+            // The worker may still be writing here. Dropping the app requests cancellation.
+            let root = self.root.display();
+            let message = format!("lens database download did not finish within 60 seconds; temporary directory retained: {root}");
+            if std::thread::panicking() {
+                let _ = writeln!(io::stderr().lock(), "{message}");
+            } else {
+                panic!("{message}");
+            }
+        }
     }
 }
 
@@ -36,7 +82,7 @@ fn wait_idle(app: &LightcraftApp) {
 fn the_first_start_offers_the_database_and_fetches_nothing_until_download() {
     let (mut app, root) = desktop("first");
     let dir = root.join("lensfun");
-    let before = lens_profiles::host_dir();
+    let _host_dir = LensHostDirGuard::new(&app, &root);
     crate::lens_db::begin(&mut app, lensfun_download::decide(true, false, Some(dir.clone()), false, Offer::Ask), offline());
     let Some(dlg @ Dialog::LensDatabase { .. }) = app.ui.dialog.clone() else { panic!("no offer: {:?}", app.ui.dialog) };
     assert_eq!(app.session.lensfun.state(), lensfun_download::State::Idle, "nothing fetched while it asks");
@@ -44,9 +90,6 @@ fn the_first_start_offers_the_database_and_fetches_nothing_until_download() {
     crate::panels::dialogs::confirm_dialog(&mut app, &dlg).expect("Download");
     assert_ne!(app.session.lensfun.state(), lensfun_download::State::Idle, "Download starts it");
     assert_eq!(app.ui.settings.lens_database, Offer::Accepted);
-    wait_idle(&app);
-    lens_profiles::use_dir(before);
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// Not Now (or Esc: closing the offer any way but Download) downloads nothing, is saved with the settings, and the
@@ -71,19 +114,32 @@ fn not_now_is_remembered_and_the_next_start_does_not_ask() {
     assert_eq!(read.lens_database, Offer::Ask);
 }
 
+/// The lens list's order is saved with the settings, and a value this version doesn't read lists by name instead of
+/// spoiling the settings.
+#[test]
+fn the_lens_order_is_saved_and_a_damaged_one_lists_by_name() {
+    use lightcraft_engine::lens_profiles::LensOrder;
+    let (mut app, _root) = desktop("order");
+    app.ui.settings.lens_order = LensOrder::MakerFocal;
+    let saved = serde_json::to_value(&app.ui.settings).expect("settings save");
+    let read: crate::state::AppSettings = serde_json::from_value(saved.clone()).expect("settings read");
+    assert_eq!(read.lens_order, LensOrder::MakerFocal);
+    let mut damaged = saved;
+    damaged["lensOrder"] = serde_json::json!("sideways");
+    let read: crate::state::AppSettings = serde_json::from_value(damaged).expect("a bad value doesn't spoil the settings");
+    assert_eq!(read.lens_order, LensOrder::Name);
+}
+
 /// Settings' Download Lens Database downloads it (after a Not Now, too) and remembers the yes.
 #[test]
 fn the_settings_button_downloads_the_database() {
     let (mut app, root) = desktop("settings");
-    let before = lens_profiles::host_dir();
+    let _host_dir = LensHostDirGuard::new(&app, &root);
     app.ui.settings.lens_database = Offer::Declined;
     crate::lens_db::download(&mut app, &root.join("lensfun"), offline()).expect("started");
     assert_ne!(app.session.lensfun.state(), lensfun_download::State::Idle, "the download ran");
     assert_eq!(app.ui.settings.lens_database, Offer::Accepted);
     assert_eq!(lens_profiles::host_dir(), Some(root.join("lensfun")), "and is read once it is in place");
-    wait_idle(&app);
-    lens_profiles::use_dir(before);
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// An installed database means no offer and no download.

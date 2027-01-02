@@ -104,8 +104,11 @@ fn a_loaded_track_is_drawn_and_the_map_fits_it_and_the_menu_picks_a_track() {
     assert!(widget(&h, "map:tracklog:info").is_some(), "the menu shows the time range");
     assert!(widget(&h, "map:tracklog:track:1").is_some());
     click(&mut h, "map:tracklog:track:1");
-    let t = state(&mut h)["trackLog"].clone();
-    assert_eq!(t["active"], 1, "{t}");
+    let s = state(&mut h);
+    assert_eq!(s["trackLog"]["active"], 1, "{s}");
+    // and the map fits Ride (47–47.1, 8–8.1), not the whole log it showed before
+    let (lat, lon) = (s["lat"].as_f64().unwrap(), s["lon"].as_f64().unwrap());
+    assert!((46.95..47.15).contains(&lat) && (7.95..8.15).contains(&lon), "{lat} {lon}");
     // Clear from the menu
     click(&mut h, "map:tracklog");
     click(&mut h, "map:tracklog:clear");
@@ -235,4 +238,82 @@ fn a_track_loaded_while_another_is_read_is_not_overwritten() {
     let m = &h.app.ui.map;
     assert_eq!((m.center_lat, m.center_lon, m.zoom), (-33.0, 151.0, 4.0), "the view is left alone");
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+/// Track logs that loaded are listed newest first in the Tracklog menu's Recent Tracklogs (a
+/// refused file is not); picking one loads it again (and it moves first); a file that is gone is
+/// greyed.
+#[test]
+fn recent_tracklogs_list_what_loaded_and_load_it_again() {
+    let mut h = demo();
+    let a = temp_gpx("recent-a", TWO_TRACKS);
+    let b = temp_gpx("recent-b", TWO_TRACKS);
+    let bad = temp_gpx("recent-bad", "<gpx>not a track</gpx>");
+    for p in [&a, &b, &bad] {
+        h.app.run("map.loadTrackLog", json!({"path": p.to_string_lossy()})).unwrap();
+        wait_loaded(&mut h);
+    }
+    let path = |p: &std::path::Path| p.to_string_lossy().into_owned();
+    assert_eq!(h.app.ui.map.recent_tracks, [path(&b), path(&a)], "newest first, the refused file left out");
+    // Recent Tracklogs ▸ the older one: loaded again, and first now
+    click(&mut h, "map:tracklog");
+    let sub = widget(&h, "map:tracklog:recent").expect("Recent Tracklogs in the menu").center();
+    h.app.synthetic.push(egui::Event::PointerMoved(sub));
+    frames(&mut h, 3);
+    click(&mut h, "map:tracklog:recent:1");
+    wait_loaded(&mut h);
+    assert_eq!(h.app.ui.map.recent_tracks, [path(&a), path(&b)]);
+    assert_eq!(state(&mut h)["trackLog"]["path"], path(&a));
+    // a file that is gone is greyed (listed, can't be picked)
+    std::fs::remove_file(&b).unwrap();
+    click(&mut h, "map:tracklog");
+    let sub = widget(&h, "map:tracklog:recent").unwrap().center();
+    h.app.synthetic.push(egui::Event::PointerMoved(sub));
+    frames(&mut h, 3);
+    click(&mut h, "map:tracklog:recent:1");
+    assert_eq!(state(&mut h)["trackLog"]["path"], path(&a), "nothing loaded from a missing file");
+    // Clear Recent Tracklogs empties the list, and it stays empty (the map frame's write-back
+    // must not put it back)
+    click(&mut h, "map:tracklog");
+    let sub = widget(&h, "map:tracklog:recent").unwrap().center();
+    h.app.synthetic.push(egui::Event::PointerMoved(sub));
+    frames(&mut h, 3);
+    click(&mut h, "map:tracklog:recentClear");
+    frames(&mut h, 3);
+    assert!(h.app.ui.map.recent_tracks.is_empty(), "cleared: {:?}", h.app.ui.map.recent_tracks);
+    for p in [a, b, bad] {
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+}
+
+/// Given Recent Tracklogs open with a file that is gone, When `ui.set` reorders the list, Then each
+/// entry still answers for its own file: the one that is there loads.
+#[test]
+fn recent_tracklogs_follow_a_list_reordered_by_ui_set() {
+    let mut h = demo();
+    let a = temp_gpx("reorder-a", TWO_TRACKS);
+    let b = temp_gpx("reorder-b", TWO_TRACKS);
+    for p in [&a, &b] {
+        h.app.run("map.loadTrackLog", json!({"path": p.to_string_lossy()})).unwrap();
+        wait_loaded(&mut h);
+    }
+    let path = |p: &std::path::Path| p.to_string_lossy().into_owned();
+    std::fs::remove_file(&b).unwrap();
+    click(&mut h, "map:tracklog");
+    let sub = widget(&h, "map:tracklog:recent").expect("Recent Tracklogs in the menu").center();
+    h.app.synthetic.push(egui::Event::PointerMoved(sub));
+    // (the files are looked for once the submenu opens)
+    for _ in 0..10 {
+        frames(&mut h, 2);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let r = h.request("ui.set", json!({"map": {"recentTracks": [path(&a), path(&b)]}}), std::time::Duration::from_secs(20));
+    assert_eq!(r["ok"], true, "{r}");
+    frames(&mut h, 3);
+    click(&mut h, "map:tracklog:recent:0");
+    wait_loaded(&mut h);
+    assert_eq!(state(&mut h)["trackLog"]["path"], path(&a), "the file that is there loads from its new place");
+    for p in [a, b] {
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
 }

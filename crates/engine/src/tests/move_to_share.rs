@@ -267,6 +267,21 @@ fn a_link_is_not_copied_as_its_target() {
     assert!(!dir.0.join("share/photo.xmp").exists());
 }
 
+/// Dates a day apart, because a disk may store them only to the second or two.
+#[test]
+fn the_copy_across_volumes_keeps_the_date_of_the_file() {
+    use crate::rename::MoveFs;
+    let dir = Scratch::new("copy-date");
+    let (from, to) = (dir.0.join("local/scan.jpg"), dir.0.join("share/scan.jpg"));
+    std::fs::write(&from, b"no capture time").unwrap();
+    let day = std::time::Duration::from_secs(86_400);
+    let old = std::time::SystemTime::now() - day * 365;
+    std::fs::File::options().write(true).open(&from).unwrap().set_modified(old).unwrap();
+    crate::rename::RealFs.copy_no_replace(&from, &to).unwrap();
+    let date = std::fs::metadata(&to).unwrap().modified().unwrap();
+    assert!(date > old - day && date < old + day, "{date:?} instead of {old:?}");
+}
+
 #[test]
 fn the_copy_across_volumes_is_whole_or_absent_and_never_replaces() {
     use crate::rename::MoveFs;
@@ -296,4 +311,31 @@ fn the_copy_across_volumes_is_whole_or_absent_and_never_replaces() {
     std::fs::write(&to, b"other").unwrap();
     assert!(crate::rename::RealFs.copy_no_replace(&from, &to).is_err());
     assert_eq!(std::fs::read(&to).unwrap(), b"other");
+}
+
+/// A share mounted by macOS refuses the full flush: the copy takes the one that falls back to a plain `fsync`.
+#[test]
+fn the_copy_is_flushed_in_the_way_a_share_takes() {
+    use crate::rename::MoveFs;
+    use lightcraft_catalog::safe_file::syncs_on_this_thread;
+    let dir = Scratch::new("copy-flush");
+    let from = dir.0.join("local/flushed.raw");
+    std::fs::write(&from, b"photo").unwrap();
+    let before = syncs_on_this_thread();
+    crate::rename::RealFs.copy_no_replace(&from, &dir.0.join("share/flushed.raw")).unwrap();
+    assert!(syncs_on_this_thread() > before);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn two_case_distinct_links_are_not_a_respelling() {
+    let dir = Scratch::new("two-links");
+    let a = dir.path("local/a.jpg");
+    let b = dir.path("local/A.jpg");
+    std::fs::write(&a, "A").unwrap();
+    std::fs::hard_link(&a, &b).unwrap();
+    assert!(crate::rename::move_file(&a, &b).is_err());
+    for path in [a, b] {
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "A");
+    }
 }
