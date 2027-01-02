@@ -732,6 +732,42 @@ fn a_lookup_that_found_nothing_is_not_repeated_until_the_database_changes() {
     assert_eq!(ids(&missing(&s, &db, None, false)), [3], "an unread file is not remembered as looked up");
 }
 
+/// A `<compat>` mount added to the database can make a usable profile outrank an unrelated one, so an earlier miss is
+/// looked up again (#7747).
+#[test]
+fn a_new_compatible_mount_retries_an_earlier_miss() {
+    use lightcraft_geom::Orientation;
+    // the lens for mount U has the exact name, but no crop factor, so it gives no correction
+    const MOUNTS: &str = r#"<lensdatabase>
+      <mount><name>T</name></mount>
+      <camera><maker>Testcam</maker><model>TC-1</model><mount>T</mount><cropfactor>1</cropfactor></camera>
+      <lens><maker>Testcam</maker><model>Testcam 50mm f/1.8 DG</model><mount>U</mount>
+        <calibration><distortion model="poly3" focal="50" k1="-0.01" /></calibration></lens>
+      <lens><maker>Testcam</maker><model>Testcam 50mm f/1.8 DG HSM</model><mount>F</mount><cropfactor>1</cropfactor>
+        <calibration><distortion model="poly3" focal="50" k1="-0.01" /></calibration></lens></lensdatabase>"#;
+    let name = "50mm f/1.8 DG";
+    let before = lightcraft_lensdb::LensDb::parse(MOUNTS).unwrap();
+    let after = lightcraft_lensdb::LensDb::parse(&MOUNTS.replace("<name>T</name>", "<name>T</name><compat>F</compat>")).unwrap();
+    let file = lightcraft_meta::Metadata {
+        make: Some("Testcam".into()),
+        model: Some("TC-1".into()),
+        lens_model: Some(name.into()),
+        focal_length: Some(50.0),
+        ..Default::default()
+    };
+    let found = |db: &lightcraft_lensdb::LensDb| crate::lens_profiles::lookup(db, &file, 600.0, 400.0, Orientation::Normal);
+    assert!(found(&before).is_none(), "the unrelated profile wins and is unusable");
+    assert!(found(&after).is_some(), "the compatible mount's profile wins");
+    let mut s = Session::new();
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(raw(1, name, false)) }).unwrap();
+    let listed = crate::cmd::lens_refresh::missing(&s.catalog, &before, None, false);
+    assert_eq!(listed.len(), 1);
+    let results = listed.into_iter().map(|m| (m, Ok(crate::media::ProbeInfo::default()))).collect();
+    crate::cmd::lens_refresh::apply(&mut s, results).unwrap();
+    assert!(crate::cmd::lens_refresh::missing(&s.catalog, &before, None, false).is_empty(), "same database: the miss is remembered");
+    assert_eq!(crate::cmd::lens_refresh::missing(&s.catalog, &after, None, false).len(), 1, "one new compatible mount: looked up again");
+}
+
 /// A probe that fell back to the embedded preview ran no lookup, so it sets no stamp and drops an existing one.
 #[test]
 fn a_preview_only_result_is_not_remembered_as_a_lookup() {

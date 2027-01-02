@@ -73,6 +73,11 @@
   LightCraft developed the whole photo first and then threw the result away, so adding a few missing photos to an
   export took as long as making all of it (issue #7724).
 
+### Compatible-mount lenses match their profiles
+- Automatic lens profile matching now uses the compatible mounts listed in the lens database — such as Nikon F lenses
+  on a Nikon Z body, or Canon EF lenses on an EF-S or RF body — instead of treating them as mismatched mounts (#7747).
+  When profiles for both match the lens name equally well, the camera's own mount is still preferred.
+
 ### Your own fonts in the browser version
 - A site that hosts LightCraft can add fonts for album names, keywords and other interface text, for example Vazirmatn
   for Persian, without rebuilding it: put them in the fonts folder next to the page and list them in

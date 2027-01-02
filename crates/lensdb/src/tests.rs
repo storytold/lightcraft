@@ -904,6 +904,119 @@ fn mount_records_list_the_mounts_whose_lenses_fit() {
     assert_eq!(db.mounts_fitting("Sony E"), ["Sony E"], "no record: its own only");
 }
 
+/// `<mount><compat>` chains are followed transitively, and cycles terminate with each mount listed once (#7747).
+#[test]
+fn mount_records_follow_transitive_compat_and_cycles() {
+    let db = LensDb::parse(
+        r#"<lensdatabase>
+          <mount><name>Nikon Z</name><compat>Nikon F AF</compat></mount>
+          <mount><name>Nikon F AF</name><compat>Nikon F</compat></mount>
+          <mount><name>Mount A</name><compat>Mount B</compat></mount>
+          <mount><name>Mount B</name><compat>mount a</compat><compat>Mount C</compat></mount>
+        </lensdatabase>"#,
+    )
+    .unwrap();
+    assert_eq!(db.mounts_fitting("Nikon Z"), ["Nikon Z", "Nikon F AF", "Nikon F"]);
+    assert_eq!(db.mounts_fitting("Mount A"), ["Mount A", "Mount B", "Mount C"]);
+    assert_eq!(db.mounts_fitting("Mount B"), ["Mount B", "mount a", "Mount C"]);
+}
+
+/// A body's compatible mounts (direct and transitive) outrank unrelated mounts, and an exact mount still outranks a
+/// compatible one on an equal name score; a fixed-lens compact never accepts another mount even through `<compat>`
+/// (#7747).
+#[test]
+fn compatible_mounts_outrank_unrelated_mounts_and_yield_to_exact_mounts() {
+    let xml = r#"<lensdatabase>
+      <mount><name>Nikon Z</name><compat>Nikon F AF</compat></mount>
+      <mount><name>Nikon F AF</name><compat>Nikon F</compat></mount>
+      <mount><name>compactZ</name><compat>Nikon F AF</compat></mount>
+      <camera><maker>Nikon</maker><model>NIKON Z 6</model><mount>Nikon Z</mount><cropfactor>1</cropfactor></camera>
+      <camera><maker>Testcam</maker><model>Compact Z</model><mount>compactZ</mount><cropfactor>2.7</cropfactor></camera>
+      <lens><maker>Tamron</maker><model>Tamron SP 70-200mm f/2.8 Di VC USD</model><mount>Canon EF</mount><cropfactor>1</cropfactor>
+        <calibration><distortion model="poly3" focal="70" k1="-0.01" /></calibration></lens>
+      <lens><maker>Tamron</maker><model>Tamron SP 70-200mm f/2.8 Di VC USD</model><mount>Nikon F AF</mount><cropfactor>1</cropfactor>
+        <calibration><distortion model="poly3" focal="70" k1="-0.02" /></calibration></lens>
+      <lens><maker>Testlens</maker><model>Testlens 50mm f/1.4</model><mount>Canon EF</mount><cropfactor>1</cropfactor>
+        <calibration><distortion model="poly3" focal="50" k1="-0.01" /></calibration></lens>
+      <lens><maker>Testlens</maker><model>Testlens 50mm f/1.4</model><mount>Nikon F</mount><cropfactor>1</cropfactor>
+        <calibration><distortion model="poly3" focal="50" k1="-0.02" /></calibration></lens>
+      <lens><maker>Tamron</maker><model>Tamron 28-75mm f/2.8</model><mount>Nikon F AF</mount><cropfactor>1</cropfactor>
+        <calibration><distortion model="poly3" focal="28" k1="-0.01" /></calibration></lens>
+      <lens><maker>Tamron</maker><model>Tamron 28-75mm f/2.8</model><mount>Nikon Z</mount><cropfactor>1</cropfactor>
+        <calibration><distortion model="poly3" focal="28" k1="-0.02" /></calibration></lens>
+    </lensdatabase>"#;
+    let db = LensDb::parse(xml).unwrap();
+    let nikon_z = db.find_camera("Nikon", "NIKON Z 6");
+    assert!(nikon_z.is_some());
+    assert_eq!(
+        db.find_lens(Some("Tamron"), "Tamron SP 70-200mm f/2.8 Di VC USD", nikon_z).unwrap().mounts,
+        ["Nikon F AF"],
+        "direct compatible mount beats unrelated mount listed first",
+    );
+    assert_eq!(
+        db.find_lens(Some("Testlens"), "Testlens 50mm f/1.4", nikon_z).unwrap().mounts,
+        ["Nikon F"],
+        "transitive compatible mount beats unrelated mount listed first",
+    );
+    assert_eq!(
+        db.find_lens(Some("Tamron"), "Tamron 28-75mm f/2.8", nikon_z).unwrap().mounts,
+        ["Nikon Z"],
+        "exact mount beats compatible mount listed first",
+    );
+    let compact = db.find_camera("Testcam", "Compact Z");
+    assert!(
+        db.find_lens(Some("Tamron"), "Tamron SP 70-200mm f/2.8 Di VC USD", compact).is_none(),
+        "a fixed-lens compact refuses non-exact mounts even with a compat record",
+    );
+}
+
+/// Compatible-mount lenses keep their full name score instead of suffering the 0.8 mismatch penalty, so partial
+/// token matches in `[0.60, 0.75)` still resolve on Nikon Z while unrelated mounts remain penalized (#7747).
+#[test]
+fn compatible_mount_lenses_match_partial_names_without_mismatch_penalty() {
+    let xml = r#"<lensdatabase>
+      <mount><name>Nikon Z</name><compat>Nikon F AF</compat></mount>
+      <mount><name>Nikon F AF</name><compat>Nikon F</compat></mount>
+      <camera><maker>Nikon</maker><model>NIKON Z 6</model><mount>Nikon Z</mount><cropfactor>1</cropfactor></camera>
+      <lens><maker>Nikon</maker><model>Nikon AF-S Nikkor 50mm f/1.8G</model><mount>Nikon F AF</mount><cropfactor>1</cropfactor>
+        <calibration><distortion model="poly3" focal="50" k1="-0.01" /></calibration></lens>
+      <lens><maker>Nikon</maker><model>Nikon AI-S Nikkor 105mm f/2.5</model><mount>Nikon F</mount><cropfactor>1</cropfactor>
+        <calibration><distortion model="poly3" focal="105" k1="-0.01" /></calibration></lens>
+      <lens><maker>Canon</maker><model>Canon EF USM 85mm f/1.8</model><mount>Canon EF</mount><cropfactor>1</cropfactor>
+        <calibration><distortion model="poly3" focal="85" k1="-0.01" /></calibration></lens>
+    </lensdatabase>"#;
+    let db = LensDb::parse(xml).unwrap();
+    let nikon_z = db.find_camera("Nikon", "NIKON Z 6");
+    // 5 of 8 non-maker tokens (0.625): would drop to 0.50 < 0.60 if penalized as mismatched
+    assert_eq!(db.find_lens(Some("Nikon"), "50mm f/1.8G", nikon_z).unwrap().mounts, ["Nikon F AF"]);
+    // 5 of 7 non-maker tokens (0.714): transitive compat avoids dropping to 0.571 < 0.60
+    assert_eq!(db.find_lens(Some("Nikon"), "Nikkor 105mm f/2.5", nikon_z).unwrap().mounts, ["Nikon F"]);
+    // 4 of 6 non-maker tokens (0.667): matches with no camera, but unrelated mount still drops to 0.533 < 0.60
+    assert!(db.find_lens(Some("Canon"), "85mm f/1.8", None).is_some());
+    assert!(db.find_lens(Some("Canon"), "85mm f/1.8", nikon_z).is_none());
+}
+
+/// The mount only settles equal name scores: the exact name on a compatible mount beats a partly matching name on the
+/// camera's own mount (#7747).
+#[test]
+fn an_exact_name_on_a_compatible_mount_beats_a_partial_name_on_the_cameras_mount() {
+    let db = LensDb::parse(
+        r#"<lensdatabase>
+      <mount><name>Nikon Z</name><compat>Nikon F AF</compat></mount>
+      <camera><maker>Nikon</maker><model>NIKON Z 6</model><mount>Nikon Z</mount><cropfactor>1</cropfactor></camera>
+      <lens><maker>Testlens</maker><model>Testlens 50mm f/1.4 VC Di</model><mount>Nikon Z</mount><cropfactor>1</cropfactor>
+        <calibration><distortion model="poly3" focal="50" k1="-0.01" /></calibration></lens>
+      <lens><maker>Testlens</maker><model>Testlens 50mm f/1.4 VC</model><mount>Nikon F AF</mount><cropfactor>1</cropfactor>
+        <calibration><distortion model="poly3" focal="50" k1="-0.02" /></calibration></lens>
+    </lensdatabase>"#,
+    )
+    .unwrap();
+    let nikon_z = db.find_camera("Nikon", "NIKON Z 6");
+    assert!(nikon_z.is_some());
+    // the camera's own mount scores 5 of 6 words, more than an exact name would with the 0.8 mismatch penalty
+    assert_eq!(db.find_lens(Some("Testlens"), "50mm f/1.4 VC", nikon_z).unwrap().mounts, ["Nikon F AF"]);
+}
+
 /// Original synthetic calibration with the steep wide-end curves seen on superzooms.
 #[test]
 fn wide_zoom_keeps_distortion_and_shading_at_both_apertures() {
