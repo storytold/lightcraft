@@ -283,7 +283,7 @@ fn brush_density_resets_to_full_and_never_paints_at_zero() {
         let r = h.request("ui.clickWidget", json!({"id": format!("sliderLabel:{id}"), "count": 2, "fx": 0.1}), T);
         assert_eq!(r["ok"], true, "{id}: {r}");
     }
-    assert_eq!((h.app.ui.brush_size, h.app.ui.brush_feather, h.app.ui.brush_flow), (1.0 / 400.0, 0.0, 1.0));
+    assert_eq!((h.app.ui.brush_size, h.app.ui.brush_feather, h.app.ui.brush_flow), (crate::state::BRUSH_SIZE.0, 0.0, 1.0));
     let r = h.request("ui.set", json!({"brushDensity": 0.0}), T);
     assert_eq!(r["ok"], true, "{r}");
     brush_at(&mut h, 0.5, 0.5);
@@ -3165,6 +3165,37 @@ fn grid_info_cycles_caption() {
     exec(&mut h, "view.photoGrid", json!({}));
     exec(&mut h, "view.gridInfo", json!({"info": "date"}));
     assert_eq!(h.app.ui.view, crate::state::ViewMode::SquareGrid);
+    // None hides the caption, wherever it is picked, and the next one in the cycle brings it back
+    assert_eq!(exec(&mut h, "view.gridInfo", json!({}))["info"], "none");
+    assert!(!h.app.ui.show_filenames);
+    fn walk(n: &serde_json::Value, out: &mut Vec<String>) {
+        if n["id"] == "view.gridInfo" && n["checked"] == true {
+            out.push(n["params"]["info"].as_str().unwrap().into());
+        }
+        match n {
+            serde_json::Value::Array(v) => v.iter().for_each(|n| walk(n, out)),
+            serde_json::Value::Object(o) => o.values().for_each(|n| walk(n, out)),
+            _ => {}
+        }
+    }
+    let checked = |h: &mut Headless| {
+        let mut out = Vec::new();
+        walk(&h.request("ui.menu.tree", json!({}), T), &mut out);
+        out
+    };
+    assert_eq!(checked(&mut h), ["none"]);
+    exec(&mut h, "view.photoGrid", json!({}));
+    exec(&mut h, "view.gridInfo", json!({"info": "none"}));
+    assert_eq!(h.app.ui.view, crate::state::ViewMode::PhotoGrid, "Photo Grid shows none already");
+    assert_eq!(exec(&mut h, "view.gridInfo", json!({}))["info"], "filename");
+    assert!(h.app.ui.show_filenames);
+    assert_eq!(checked(&mut h), ["filename"]);
+    // a value `ui.set` accepts but no caption has is drawn as the file name: the menu checks that, and None is only for captions off
+    let r = h.request("ui.set", json!({"gridInfo": "none"}), T);
+    assert_eq!(r["ok"], true);
+    assert!(h.app.ui.show_filenames);
+    assert_eq!(checked(&mut h), ["filename"]);
+    assert_eq!(exec(&mut h, "view.gridInfo", json!({}))["info"], "exposure");
 }
 
 #[test]
@@ -3471,7 +3502,8 @@ fn adding_a_gradient_to_a_brush_mask_disarms_the_brush() {
 /// disarms it, so that component's handles can be dragged (review of #3475).
 #[test]
 fn adding_a_component_disarms_the_tools_of_other_kinds() {
-    const KINDS: [&str; 10] = ["brush", "linear", "radial", "sky", "subject", "background", "luminanceRange", "colorRange", "object", "prompt"];
+    const KINDS: [&str; 11] =
+        ["brush", "linear", "radial", "sky", "subject", "background", "luminanceRange", "colorRange", "object", "prompt", "wholePhoto"];
     const AI: [&str; 5] = ["sky", "subject", "background", "object", "prompt"];
     let mut h = detail("panel.masking");
     exec(&mut h, "mask.add", json!({"kind": "radial", "center": [0.3, 0.5], "rx": 0.1, "ry": 0.1}));
@@ -4243,11 +4275,11 @@ fn a_fast_brush_stroke_shows_without_gaps_before_the_button_is_released() {
     let held = h.paint();
     let [r0, g0, b0] = h.app.ui.mask_overlay_color.map(|v| v as f32);
     let op = h.app.ui.mask_overlay_opacity / 100.0;
-    // along the centreline between the samples (away from the cursor ring at the last one), the
-    // overlay colour at full coverage over the photo
+    // along the centreline between the samples (away from the cursor ring and its halo at the last
+    // one), the overlay colour at full coverage over the photo
     let mut gaps = vec![];
     for i in 1..=74 {
-        let x = a.0 + (c.0 - a.0) * i as f32 / 80.0;
+        let x = a.0 + (c.0 - a.0) * i as f32 / 81.0;
         let p = px(&photo, x, a.1);
         let want = [p[0] + (r0 - p[0]) * op, p[1] + (g0 - p[1]) * op, p[2] + (b0 - p[2]) * op];
         let got = px(&held, x, a.1);
@@ -4330,7 +4362,7 @@ fn stroke_centreline(h: &Headless, y: f32) -> Vec<[f32; 3]> {
     let ppp = h.pixels_per_point;
     (1..=74)
         .map(|i| {
-            let x = 0.17 + (0.85 - 0.17) * i as f32 / 80.0;
+            let x = 0.17 + (0.85 - 0.17) * i as f32 / 81.0;
             let (sx, sy) = (((img.left() + x * img.width()) * ppp) as usize, ((img.top() + y * img.height()) * ppp) as usize);
             let c = im.pixels[sy * im.size[0] + sx];
             [c.r() as f32, c.g() as f32, c.b() as f32]
@@ -4579,6 +4611,43 @@ fn a_gradient_is_drawn_by_dragging_on_the_photo() {
     assert!(h.app.ui.tool.is_empty());
     exec(&mut h, "edit.undo", json!({}));
     assert_eq!(develop(&h).masks.len(), 1, "one undo removes the drawn ellipse");
+}
+
+/// The Whole Photo tile makes its mask at once: there is nothing to draw or pick, and a brush in use is put down.
+#[test]
+fn the_whole_photo_tile_makes_its_mask_at_once() {
+    let mut h = detail("panel.masking");
+    exec(&mut h, "tool.brush", json!({"new": true}));
+    assert_eq!(h.app.ui.tool, "brush");
+    click(&mut h, "maskNew:wholePhoto");
+    let masks = develop(&h).masks;
+    assert_eq!(masks.last().unwrap().components[0].shape, MaskShape::WholePhoto);
+    assert!(h.app.ui.tool.is_empty());
+}
+
+/// A Whole Photo made by a command puts the tool in use down too: as a part of the selected mask, and when it could not
+/// be saved. One that was refused leaves the tool alone.
+#[test]
+fn a_whole_photo_made_by_a_command_puts_the_tool_down() {
+    let mut h = detail("panel.masking");
+    exec(&mut h, "mask.add", json!({"kind": "sky"}));
+    exec(&mut h, "tool.linear", json!({"op": "subtract", "draw": true}));
+    assert!(!h.app.ui.tool.is_empty(), "a gradient to draw");
+    exec(&mut h, "mask.addComponent", json!({"kind": "wholePhoto", "op": "add"}));
+    assert!(h.app.ui.tool.is_empty());
+    let whole = json!({"kind": "wholePhoto"});
+    let failed = |kind| Err(crate::CommandError { message: "no".into(), kind });
+    exec(&mut h, "tool.brush", json!({"new": true}));
+    h.app.after_command("mask.add", &whole, &failed(lightcraft_engine::ErrorKind::Other));
+    assert_eq!(h.app.ui.tool, "brush", "refused: the brush stays");
+    h.app.after_command("mask.add", &whole, &failed(lightcraft_engine::ErrorKind::NotSaved));
+    assert!(h.app.ui.tool.is_empty(), "the mask is there, though it was not saved");
+    // a tool that has nothing to do with masks stays armed
+    h.app.ui.tool = "lensBlurFocus".into();
+    h.app.after_command("mask.add", &whole, &Ok(json!({})));
+    assert_eq!(h.app.ui.tool, "lensBlurFocus", "a tool that doesn't act on masks stays");
+    h.app.after_command("mask.addComponent", &json!({"kind": "wholePhoto", "op": "add"}), &Ok(json!({})));
+    assert_eq!(h.app.ui.tool, "lensBlurFocus", "also for a part");
 }
 
 /// #2311: a click that doesn't drag makes no gradient, keeps the tool, and says again how to draw one, rather than
@@ -4984,10 +5053,11 @@ fn a_frame_whose_hovered_mask_changed_asks_for_another() {
     assert!(!asks(&mut h, None, None), "nowhere near");
 }
 
-/// Picking another mask or another photo (also with the arrow keys), Undo, or a Brush request that makes a new mask
-/// while a live Brush stroke is held ends the stroke first: its next live update or its release can't replace the
-/// picked mask's strokes, the stroke before the undone one, or start a mask on the new photo, and the pointer
-/// still held paints nothing more until it is let go (CodeRabbit on #2920).
+/// Picking another mask or another photo (also with the arrow keys, or by hiding or deleting the one painted on), Undo,
+/// a Whole Photo mask or part made by a command, or a Brush request that makes a new mask while a live Brush stroke is
+/// held ends the stroke: its next live update or its release can't replace the picked mask's strokes, the stroke before
+/// the undone one, or start a mask on the new photo, and the pointer still held paints nothing more until it is let go
+/// (CodeRabbit on #2920).
 #[test]
 fn picking_another_mask_or_photo_mid_stroke_ends_the_stroke() {
     let stroke_count = |h: &Headless, id: u32| -> usize {
@@ -4998,9 +5068,25 @@ fn picking_another_mask_or_photo_mid_stroke_ends_the_stroke() {
             .map(|m| m.components.iter().map(|c| if let MaskShape::Brush { strokes } = &c.shape { strokes.len() } else { 0 }).sum())
             .unwrap_or(0)
     };
-    for pick in ["mask", "photo", "next", "undo", "new"] {
+    for pick in ["mask", "photo", "next", "hide", "delete", "survey", "company", "undo", "whole", "part", "new"] {
         let mut h = detail("panel.masking");
         h.settle(SETTLE);
+        if pick == "company" {
+            // a script selects a hidden photo along with the one in Detail
+            let photo = h.app.session.active().expect("a photo");
+            let other = h.app.session.visible_cloned().into_iter().find(|p| *p != photo).expect("another photo");
+            exec(&mut h, "library.select", json!({"ids": [other.0]}));
+            exec(&mut h, "photo.hide", json!({}));
+            exec(&mut h, "library.select", json!({"ids": [photo.0, other.0], "active": photo.0}));
+            h.settle(SETTLE);
+        }
+        if pick == "survey" {
+            // a hidden photo that a script opens in Detail
+            let photo = h.app.session.active().expect("a photo");
+            exec(&mut h, "photo.hide", json!({}));
+            exec(&mut h, "library.select", json!({"ids": [photo.0]}));
+            h.settle(SETTLE);
+        }
         exec(&mut h, "tool.brush", json!({"new": true}));
         h.app.ui.brush_auto_mask = false;
         brush_at(&mut h, 0.2, 0.5);
@@ -5030,8 +5116,32 @@ fn picking_another_mask_or_photo_mid_stroke_ends_the_stroke() {
                 exec(&mut h, "library.next", json!({}));
                 assert_ne!(h.app.session.active(), Some(photo), "stepped to the next photo");
             }
+            "hide" | "delete" => {
+                exec(&mut h, &format!("photo.{pick}"), json!({}));
+                assert!(h.app.session.active().is_some_and(|now| now != photo), "{pick}: the next photo is active");
+            }
+            "survey" => {
+                let other = h.app.session.visible_cloned()[0];
+                let ids = json!({"ids": [other.0, photo.0], "active": photo.0});
+                h.app.session.execute("library.select", &ids).expect("both selected");
+                exec(&mut h, "view.survey", json!({}));
+                assert_eq!(h.app.session.active(), Some(other), "Survey doesn't show the hidden one");
+                exec(&mut h, "view.detail", json!({}));
+            }
+            "company" => {
+                exec(&mut h, "view.survey", json!({}));
+                assert_eq!(h.app.session.selection.ids, [photo], "the hidden one leaves the selection");
+                assert_eq!(h.app.session.active(), Some(photo), "the same photo stays active");
+                exec(&mut h, "view.detail", json!({}));
+            }
             "undo" => {
                 exec(&mut h, "edit.undo", json!({}));
+            }
+            "whole" => {
+                exec(&mut h, "mask.add", json!({"kind": "wholePhoto"}));
+            }
+            "part" => {
+                exec(&mut h, "mask.addComponent", json!({"kind": "wholePhoto", "op": "subtract"}));
             }
             _ => {
                 exec(&mut h, "tool.brush", json!({"new": true}));
@@ -5049,11 +5159,20 @@ fn picking_another_mask_or_photo_mid_stroke_ends_the_stroke() {
                 assert_eq!(stroke_count(&h, first), first_strokes, "the picked mask's strokes are untouched");
                 assert_eq!(develop(&h).masks.len(), masks, "no new mask");
             }
+            "company" => {
+                assert_eq!(stroke_count(&h, second), second_now, "what was painted stays on its mask, nothing more");
+                assert_eq!(develop(&h).masks.len(), masks, "no new mask");
+            }
             "undo" => {
                 let second_after = develop(&h).masks.iter().find(|m| m.id == second).cloned();
                 assert_eq!(second_after, second_before, "the stroke before the undone one is kept as it was");
             }
-            "new" => {
+            "part" => {
+                assert_eq!(stroke_count(&h, second), second_now, "what was painted stays, nothing more");
+                exec(&mut h, "edit.undo", json!({}));
+                assert_eq!(stroke_count(&h, second), second_now, "one undo takes the new part alone");
+            }
+            "new" | "whole" => {
                 assert_ne!(third, Some(second), "a new mask");
                 assert_eq!(stroke_count(&h, second), second_now, "what was painted stays on its mask, nothing more");
                 assert_eq!(third.map_or(0, |m| stroke_count(&h, m)), 0, "nothing of the old stroke lands on the new mask");

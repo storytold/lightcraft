@@ -74,18 +74,22 @@ pub(crate) fn set_mode(app: &mut LightcraftApp, p: &Value) -> Result<Value, Stri
 /// Open the dialog for folder `path` (called `name` in it) and start scanning.
 pub fn open(app: &mut LightcraftApp, path: &str, name: &str, disk: bool) -> Result<(), String> {
     let input = SyncInput::new(&mut app.session, path, disk).map_err(|e| e.to_string())?;
-    cancel(app);
     let mode = app.ui.settings.sync_mode;
     let progress = Arc::new(SyncProgress::default());
     let (tx, rx) = std::sync::mpsc::channel();
     let p = progress.clone();
-    let job = move || {
+    let job = move |input| {
         let _ = tx.send(scan_with_mode(input, &p, mode));
     };
-    #[cfg(not(target_arch = "wasm32"))]
-    std::thread::spawn(job);
-    #[cfg(target_arch = "wasm32")]
-    job();
+    if let Err((e, input)) = crate::tasks::worker_with("lc-sync-scan", input, job) {
+        // the probes of earlier scans the scan took go back to the session
+        if let Some(mut input) = input {
+            app.session.import_probes.extend(input.take_probes());
+        }
+        return Err(e);
+    }
+    // (once the new scan runs: a scan that can't start leaves the one before, and its changes, as they were)
+    cancel(app);
     let guard = app.session.activity.start("sync", LOOKING, Cancel::Flag(progress.files.cancel.clone()));
     guard.detail(name);
     let library = app.session.library_generation();
@@ -343,7 +347,7 @@ fn can_run(app: &LightcraftApp) -> Result<(), String> {
         return Err(crate::i18n::tr("A folder is already being synchronized").to_string());
     }
     // (an import readies its files against the library as it was: both could add the same file)
-    if app.import.is_some() || crate::lightroom_import::is_importing(app) {
+    if crate::import::importing(app) || crate::lightroom_import::is_importing(app) {
         return Err(crate::i18n::tr("Wait for the import to finish").to_string());
     }
     // (a Photo Server import readies and commits its files the same way)
@@ -365,10 +369,7 @@ fn start_run(app: &mut LightcraftApp, name: &str, changes: FolderChanges, choice
             c.store(true, Ordering::Relaxed);
         }
     };
-    #[cfg(not(target_arch = "wasm32"))]
-    std::thread::spawn(job);
-    #[cfg(target_arch = "wasm32")]
-    job();
+    crate::tasks::worker("lc-sync", job)?;
     let guard = app.session.activity.start("sync", "Synchronizing folder", Cancel::Flag(progress.files.cancel.clone()));
     guard.detail(name);
     app.sync_run = Some(SyncRun {

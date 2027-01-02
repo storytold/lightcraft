@@ -66,7 +66,7 @@ fn app(dir: &Scratch) -> Headless {
 
 /// Folder dialogs the host shows "elsewhere": each request is recorded with the sender that
 /// answers it, so a test can cancel or choose after the app has moved on to its next UI pass.
-type Asked = Arc<Mutex<Vec<(PickRequest, Sender<Vec<String>>)>>>;
+type Asked = Arc<Mutex<Vec<(PickRequest, Sender<crate::pick::Answer>)>>>;
 
 /// A no-library window whose New Library and Open Another… folder dialogs are asynchronous, as on
 /// the desktop hosts that run pickers off the UI thread (and in the browser).
@@ -96,7 +96,7 @@ fn asked_dialogs(asked: &Asked) -> usize {
 /// Answer the oldest folder dialog: `paths` empty cancels it.
 fn answer_picker(asked: &Asked, paths: Vec<String>) {
     let sender = asked.lock().unwrap().remove(0).1;
-    sender.send(paths).unwrap();
+    sender.send(Ok(paths)).unwrap();
 }
 
 /// A library folder that can be chosen by Open Another…, made outside the no-library app.
@@ -824,6 +824,28 @@ fn a_queued_photo_drop_imports_into_the_library_opened_from_the_list() {
     );
     assert_eq!(h.app.session.library.as_ref().map(|l| l.dir.to_string_lossy().into_owned()), Some(second));
     assert!(h.app.dropped_files.is_empty());
+}
+
+/// A probe the cache kept from an earlier scan (only its key is looked at).
+fn cached_probe(h: &mut Headless, path: &str) {
+    h.app.session.import_probes.insert(path.to_string(), lightcraft_engine::media::ProbeInfo::default());
+}
+
+/// An import scan whose thread can't start (the system is out of threads) is an error that keeps
+/// the probe cache, so the next scan doesn't probe unchanged files again; the next try works (#7789).
+#[test]
+fn an_import_scan_whose_worker_cannot_start_keeps_the_probe_cache() {
+    let dir = Scratch::new("refused");
+    let mut h = app(&dir);
+    let kept = dir.path("trip/a.png");
+    cached_probe(&mut h, &kept);
+    crate::tasks::refused::next(1);
+    let r = crate::import::open(&mut h.app, vec![dir.path("trip")]);
+    assert!(r.as_ref().is_err_and(|e| e.contains("could not start")), "{r:?}");
+    assert!(h.app.scan.is_none());
+    assert!(h.app.session.import_probes.contains_key(&kept), "the cache went back to the session");
+    crate::import::open(&mut h.app, vec![dir.path("trip")]).unwrap();
+    assert!(h.step_until(SETTLE, |h| h.app.scan.is_none()), "the scan ends");
 }
 
 /// The scan of a dropped folder finishing while another dialog is open (the face model's licence, Settings…)

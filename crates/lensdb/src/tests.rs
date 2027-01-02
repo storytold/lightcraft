@@ -122,6 +122,38 @@ fn finds_lenses_by_exif_model_with_or_without_the_maker() {
     assert!(db.find_lens(None, "", cam).is_none());
 }
 
+/// Issue #5151: Sigma's files name the edition by its year ("Art 012"), which most database names leave out, writing the
+/// product line in several ways. Another lens of the same focal length and aperture is no match.
+#[test]
+fn a_sigma_edition_code_only_the_file_has_does_not_hide_the_lens() {
+    let find = |names: &[&str], exif: &str| {
+        let lens = |name: &&str| {
+            format!(
+                r#"<lens><maker>Sigma</maker><model>{name}</model><cropfactor>1</cropfactor>
+                  <calibration><distortion model="poly3" focal="50" k1="-0.01" /></calibration></lens>"#
+            )
+        };
+        let db = LensDb::parse(&format!("<lensdatabase>{}</lensdatabase>", names.iter().map(lens).collect::<String>())).unwrap();
+        db.find_lens(None, exif, None).map(|l| l.models[0].clone())
+    };
+    let fifty = "50mm F1.4 DG HSM | Art 014";
+    for right in ["Sigma 50mm f/1.4 DG HSM | A", "Sigma 50mm f/1.4 DG HSM [A]", "Sigma 50mm F1.4 DG HSM Art", "50mm F1.4 DG HSM | Art 014"] {
+        for names in [["Sigma 50mm f/1.4 EX DG HSM", right], [right, "Sigma 50mm f/1.4 EX DG HSM"]] {
+            assert_eq!(find(&names, fifty).as_deref(), Some(right));
+        }
+    }
+    for other in ["Sigma 50mm f/1.4 EX DG HSM", "Sigma 50mm f/1.4 DG DN | A", "Sigma 50mm f/1.4 DG HSM | C", "Sigma 50mm f/1.4 DG HSM | Art 015"] {
+        assert_eq!(find(&[other], fifty), None, "{other}");
+    }
+    // the name with the same code wins over the one without, wherever it stands
+    let plain = "Sigma 20mm f/1.4 DG HSM | A";
+    for coded in ["Sigma 20mm f/1.4 DG HSM | Art 015", "Sigma 20mm f/1.4 DG HSM | A 015"] {
+        for names in [[coded, plain], [plain, coded]] {
+            assert_eq!(find(&names, "20mm F1.4 DG HSM | Art 015").as_deref(), Some(coded));
+        }
+    }
+}
+
 /// The zoom (at least 1) that makes colour plane `ch` of the model of `lens` at `focal` (distortion, and TCA for red
 /// and blue) fill the `w × h` frame, `n` px to one lensfun radius: the smallest for which no border point of the
 /// zoomed frame reads past the image's edge, by bisection.

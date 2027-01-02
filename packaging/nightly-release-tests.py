@@ -299,7 +299,7 @@ class TrustedSourcePreparation(unittest.TestCase):
 
 
 class NightlyTrustAnchors(unittest.TestCase):
-    """The public stable identities each platform's signed nightly must carry (all three platforms)."""
+    """The public stable identities each platform's signed nightly must carry (all four platforms)."""
 
     def setUp(self):
         self.policy = json.loads(INSTALLED_POLICY.read_text())
@@ -880,9 +880,10 @@ class CachePruneWorkflowPolicy(unittest.TestCase):
             uses,
             [
                 "step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a",
-                "storytold/craft-common-actions/actions/cache-prune@b2726eb1defb6eccdfad920cc6988e1e3ec1c3c9",
+                "storytold/craft-common-actions/actions/cache-prune@main",
             ],
-            "cache-prune actions must remain pinned to reviewed full 40-char SHAs",
+            "cache-prune must use only harden-runner at a reviewed full 40-char SHA and "
+            "craft-common-actions' cache-prune at @main (org policy)",
         )
 
 

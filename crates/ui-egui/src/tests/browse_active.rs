@@ -76,9 +76,9 @@ fn browsing_a_local_folder_makes_its_first_photo_active() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(windows)]
 #[test]
 fn local_delete_leaves_the_photo_in_place_when_trash_is_unavailable() {
+    crate::panels::trash_files::NO_TRASH.set(true);
     // its file, that is: with no Trash to move it to, the photo goes to Recently Deleted
     let mut h = demo();
     let dir = folder("local-trash-unavailable", 1);
@@ -116,4 +116,56 @@ fn choosing_an_album_keeps_or_picks_the_active_photo() {
     exec(&mut h, "library.source", json!({"kind": "all"}));
     exec(&mut h, "library.source", json!({"kind": "album", "id": album.0}));
     assert_eq!(active(&h), Some(vis[1]));
+}
+
+/// A Local folder whose reading thread can't start (the system is out of threads) is an error that
+/// leaves the view as it was: the source, the folder and the photos shown, and the probe cache (#7789). The next try
+/// works.
+#[test]
+fn a_browse_whose_worker_cannot_start_leaves_the_view_as_it_was() {
+    let mut h = demo();
+    h.settle(SETTLE);
+    let dir = folder("browse-refused", 2);
+    let before = (h.app.session.source, h.app.session.browse.clone(), h.app.session.visible_cloned());
+    assert_ne!(before.0, lightcraft_engine::LibrarySource::Folder);
+    let kept = dir.join("cached.png").to_string_lossy().into_owned();
+    h.app.session.import_probes.insert(kept.clone(), lightcraft_engine::media::ProbeInfo::default());
+    crate::tasks::refused::next(1);
+    let r = h.request("engine.execute", json!({"command": "library.browse", "params": {"path": dir.to_string_lossy()}}), T);
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(r.to_string().contains("could not start"), "{r}");
+    h.settle(SETTLE);
+    assert_eq!((h.app.session.source, h.app.session.browse.clone(), h.app.session.visible_cloned()), before);
+    assert!(h.app.scan.is_none());
+    assert!(h.app.session.import_probes.contains_key(&kept), "the probe cache went back to the session");
+    exec(&mut h, "library.browse", json!({"path": dir.to_string_lossy()}));
+    assert_eq!(h.app.session.source, lightcraft_engine::LibrarySource::Folder);
+    assert_eq!(h.app.session.visible_cloned().len(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same while another Local folder is still being read: that scan goes on, and its photos arrive (#7789).
+#[test]
+fn a_browse_whose_worker_cannot_start_leaves_the_running_browse_reading() {
+    let mut h = demo();
+    h.settle(SETTLE);
+    let (reading, refused) = (folder("browse-reading", 2), folder("browse-reading-refused", 1));
+    let given = reading.to_string_lossy().into_owned();
+    crate::import::HELD_RESOLVES.lock().unwrap().push(given.clone());
+    crate::import::browse(&mut h.app, &given, None).unwrap();
+    let before = (h.app.session.source, h.app.session.browse.clone());
+    crate::tasks::refused::next(1);
+    let r = crate::import::browse(&mut h.app, &refused.to_string_lossy(), None);
+    assert!(r.as_ref().is_err_and(|e| e.contains("could not start")), "{r:?}");
+    h.step();
+    assert!(h.app.scan.is_some(), "the first folder is still being read");
+    assert_eq!((h.app.session.source, h.app.session.browse.clone()), before);
+    crate::import::HELD_RESOLVES.lock().unwrap().retain(|p| *p != given);
+    h.settle(SETTLE);
+    assert!(h.app.scan.is_none());
+    let shown: Vec<_> = h.app.session.visible_cloned().into_iter().map(|id| h.app.session.catalog.photo(id).unwrap().file_name.clone()).collect();
+    assert_eq!(shown.len(), 2, "its photos arrived: {shown:?}");
+    for dir in [reading, refused] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

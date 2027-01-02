@@ -147,7 +147,7 @@ pub(super) fn versions(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) 
                                 );
                             }
                             Some(VersionMenuAction::Before) => {
-                                let _ = app.run("beforeAfter.setBefore", json!({"source": "version", "name": v.name}));
+                                let _ = app.run("beforeAfter.setBefore", json!({"source": "version", "index": i}));
                             }
                             Some(VersionMenuAction::Delete) => {
                                 let _ = app.run("version.delete", json!({"index": i}));

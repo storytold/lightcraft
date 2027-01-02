@@ -14,8 +14,12 @@
 //! If the process exits while that work is still in flight, the marker stays and the next launch
 //! starts on the CPU. While an abandoned creation is still working, requests for other devices
 //! fail immediately with the same reason. The block lasts until all admitted creation threads
-//! have left the driver, and callers must not cache it ([`once`]): only the device whose own
-//! creation passed the limit stays unavailable. A worker that returns after its caller times out leaks the late device.
+//! have left the driver, including cleanup of late results on their own workers. Callers must not
+//! cache the refusal ([`once`]): only the device whose own creation passed the limit stays unavailable.
+//!
+//! The limit covers removing the sentinel too, which is file I/O: a creation that returned in time
+//! but whose sentinel removal passes the limit is given up on like any other, and its result is
+//! dropped with the sentinel written again.
 //!
 //! The error scopes popped after creation (`scope.pop()`) need no limit: on native wgpu they
 //! resolve at once, and they are thread-local, so they could not move to another thread anyway.
@@ -120,6 +124,15 @@ impl StuckState {
     }
 }
 
+/// Keeps the worker counted through driver work and cleanup, including if cleanup panics.
+struct Admission(&'static Stuck);
+
+impl Drop for Admission {
+    fn drop(&mut self) {
+        self.0.lock().leave();
+    }
+}
+
 /// The process's stuck device creations (every kind of device: they share the driver).
 static STUCK: Stuck = Stuck::new();
 
@@ -153,9 +166,9 @@ pub(crate) fn once<'a, T>(
 
 /// An attempt's state, changed only under the [`Stuck`] lock.
 const WAITING: u8 = 0;
-/// The worker finished in time; its result is (being) sent.
+/// The device creation and its marker scope finished in time; its result is reserved for the caller.
 const DONE: u8 = 1;
-/// The caller gave up waiting; the worker leaks its result.
+/// The caller gave up waiting; the worker drops its result under the driver-work guards.
 const ABANDONED: u8 = 2;
 
 /// How the reason of a creation that passed its limit begins (the limit follows).
@@ -229,22 +242,42 @@ fn run_admitted<T: Send + 'static>(
     let (tx, rx) = mpsc::sync_channel(1);
     let worker_phase = Arc::clone(&phase);
     let spawned = std::thread::Builder::new().name("lc-gpu-device".into()).spawn(move || {
-        let _work = work;
-        let r =
-            marker.run(backends, || std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).unwrap_or_else(|_| Err(format!("{WHAT} panicked"))));
-        {
-            let mut s = stuck.lock();
-            s.leave();
-            if worker_phase.load(Ordering::Relaxed) == ABANDONED {
-                // the caller gave up: never drop a device into the driver that just hung
-                drop(s);
+        let result = {
+            let _admission = Admission(stuck);
+            // Dropping a late result can enter the driver again, so call this under the marker, and
+            // with the lock free so a new request can see the refusal while the worker cleans up.
+            let drop_late = |result: Result<T, String>| {
                 log::warn!("gpu: a device creation that was given up on has finished after all");
-                std::mem::forget(r);
-                return;
-            }
-            worker_phase.store(DONE, Ordering::Relaxed);
+                drop(result);
+            };
+            let in_time = marker.run(backends, || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).unwrap_or_else(|_| Err(format!("{WHAT} panicked")));
+                let s = stuck.lock();
+                if worker_phase.load(Ordering::Relaxed) == ABANDONED {
+                    drop(s);
+                    drop_late(result);
+                    return None;
+                }
+                Some(result)
+            });
+            // Removing the marker can stall, so the caller may have given up meanwhile: DONE, after
+            // which it waits without a limit, is published only now.
+            in_time.and_then(|result| {
+                let s = stuck.lock();
+                if worker_phase.load(Ordering::Relaxed) == ABANDONED {
+                    drop(s);
+                    marker.run(backends, || drop_late(result));
+                    return None;
+                }
+                worker_phase.store(DONE, Ordering::Relaxed);
+                Some(result)
+            })
+        };
+        // Release this worker's in-flight count before sending the result (#7612).
+        drop(work);
+        if let Some(result) = result {
+            let _ = tx.send(result);
         }
-        let _ = tx.send(r);
     });
     if let Err(e) = spawned {
         stuck.lock().leave();
@@ -298,6 +331,32 @@ mod tests {
     use std::time::Instant;
 
     const B: wgpu::Backends = wgpu::Backends::VULKAN;
+
+    #[test]
+    fn window_device_loss_is_reconciled_across_adoption() {
+        for lose_first in [true, false] {
+            let loss = crate::WindowDeviceLoss::default();
+            let other_device = crate::WindowDeviceLoss::default();
+            let retired = std::sync::atomic::AtomicUsize::new(0);
+            let retire = |reason: &str| {
+                assert_eq!(reason, "reset");
+                retired.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            };
+            std::thread::scope(|scope| {
+                let run_callback = || loss.record_with("reset".into(), retire);
+                if lose_first {
+                    scope.spawn(run_callback).join().unwrap();
+                    other_device.adopt_with(|_| panic!("another device's loss was applied"));
+                    loss.adopt_with(retire);
+                } else {
+                    loss.adopt_with(|_| panic!("the device is still healthy"));
+                    scope.spawn(run_callback).join().unwrap();
+                }
+            });
+            loss.record_with("duplicate".into(), |_| panic!("the same device was retired twice"));
+            assert_eq!(retired.load(std::sync::atomic::Ordering::Relaxed), 1);
+        }
+    }
 
     /// [`attempt_on`] with a refusal as the `Err` too: most tests only ask what the caller gets.
     fn create_on<T: Send + 'static>(
@@ -507,38 +566,102 @@ mod tests {
         assert!(!timed_out("device creation panicked") && !timed_out("no GPU adapter"));
     }
 
-    // Given a creation given up on that finishes after all, its late device is leaked, never
-    // dropped (that would call back into the driver that just hung)
-    #[test]
-    fn a_late_device_is_leaked_not_dropped() {
-        /// Stands in for a device: dropping it is what the driver would see.
-        struct Late(Arc<AtomicBool>);
-        impl Drop for Late {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::Relaxed);
-            }
+    /// Stands in for a device: says when its destructor starts, and stays in it until let go.
+    #[derive(Debug)]
+    struct Late {
+        dropping: mpsc::Sender<()>,
+        finish_drop: mpsc::Receiver<()>,
+        panic_on_drop: bool,
+    }
+
+    impl Drop for Late {
+        fn drop(&mut self) {
+            let _ = self.dropping.send(());
+            let _ = self.finish_drop.recv();
+            assert!(!self.panic_on_drop, "driver cleanup panicked (expected in this test)");
         }
+    }
+
+    #[test]
+    fn a_late_device_is_dropped_while_new_creations_are_refused() {
         static STUCK: Stuck = Stuck::new();
         static GATE: Gate = Gate::new();
         static ACTIVE: Mutex<u32> = Mutex::new(0);
-        let local = Local::new("late-leaked", &STUCK, &GATE, &ACTIVE);
-        let (release, blocked) = mpsc::channel::<()>();
-        let dropped = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&dropped);
-        let scope = local.scope();
-        let r = within_20_s(move || {
-            create_on(scope, Duration::from_millis(100), B, move || -> Result<Late, String> {
-                let _ = blocked.recv(); // "inside the driver" until the test lets go
-                Ok(Late(flag))
-            })
-        });
-        assert!(r.is_err(), "given up on");
+        let local = Local::new("late-cleanup", &STUCK, &GATE, &ACTIVE);
+        let marker = local.marker();
+        for panic_on_drop in [false, true] {
+            let (finish_creation, creating) = mpsc::channel::<()>();
+            let (dropping, drop_started) = mpsc::channel();
+            let (release_drop, finish_drop) = mpsc::channel();
+            let scope = local.scope();
+            let r = within_20_s(move || {
+                create_on(scope, Duration::from_millis(100), B, move || {
+                    let _ = creating.recv();
+                    Ok(Late { dropping, finish_drop, panic_on_drop })
+                })
+            });
+            let why = r.expect_err("the caller timed out before creation finished");
+            assert!(timed_out(&why), "{why}");
 
-        // the driver answers: the worker disposes of the late device before its work token
-        // (declared first, dropped last), so once the gate is idle it is done with it
-        drop(release);
-        assert!(GATE.wait_idle(Duration::from_secs(20)), "the late creation ended");
-        assert!(!dropped.load(Ordering::Relaxed), "the late device was dropped instead of leaked");
+            drop(finish_creation);
+            drop_started.recv_timeout(Duration::from_secs(20)).expect("the worker never dropped the late device");
+            assert!(marker.exists(), "the sentinel covers the destructor");
+            assert!(!GATE.wait_idle(Duration::ZERO), "cleanup still counts as GPU work");
+            let scope = local.scope();
+            let refused = within_20_s(move || attempt_on(scope, Duration::from_secs(30), B, || Ok(2)));
+            assert_eq!(refused, Err(why), "new creations are refused while the destructor is blocked");
+
+            drop(release_drop);
+            assert!(GATE.wait_idle(Duration::from_secs(20)), "cleanup released the shutdown gate");
+            assert!(!marker.exists(), "cleanup released the sentinel");
+            assert!(STUCK.reason().is_none(), "cleanup lifted the refusal");
+            assert_eq!(create_on(local.scope(), Duration::from_secs(30), B, || Ok(3)), Ok(3));
+        }
+    }
+
+    // Given a creation that returns in time but whose marker removal stalls past the limit, the
+    // caller still times out, and the worker then drops the result under the marker again
+    #[test]
+    fn a_stalled_marker_removal_does_not_outlast_the_limit() {
+        static STUCK: Stuck = Stuck::new();
+        static GATE: Gate = Gate::new();
+        static ACTIVE: Mutex<u32> = Mutex::new(0);
+        let local = Local::new("stalled-removal", &STUCK, &GATE, &ACTIVE);
+        let marker = local.marker();
+        let (entered_tx, entered) = mpsc::channel::<()>();
+        let (finish_creation, creating) = mpsc::channel::<()>();
+        let (dropping, drop_started) = mpsc::channel();
+        let (release_drop, finish_drop) = mpsc::channel();
+        let (answer, answered) = mpsc::channel();
+        let scope = local.scope();
+        std::thread::spawn(move || {
+            let _ = answer.send(create_on(scope, Duration::from_secs(2), B, move || {
+                let _ = entered_tx.send(());
+                let _ = creating.recv();
+                Ok(Late { dropping, finish_drop, panic_on_drop: false })
+            }));
+        });
+        entered.recv_timeout(Duration::from_secs(20)).expect("the creation never reached the driver");
+        // the marker is written by now: holding its scope counter stalls only the removal
+        let removal = ACTIVE.lock().unwrap_or_else(PoisonError::into_inner);
+        drop(finish_creation);
+        let r = answered.recv_timeout(Duration::from_secs(20)).expect("the caller waited past its limit for the marker's removal");
+        let why = r.expect_err("the marker's removal passed the limit");
+        assert!(timed_out(&why), "{why}");
+        assert!(drop_started.try_recv().is_err(), "the creation had returned and was removing its marker");
+
+        drop(removal);
+        drop_started.recv_timeout(Duration::from_secs(20)).expect("the worker never dropped the late device");
+        assert!(marker.exists(), "the sentinel is back for the destructor");
+        assert!(!GATE.wait_idle(Duration::ZERO), "cleanup still counts as GPU work");
+        let scope = local.scope();
+        let refused = within_20_s(move || attempt_on(scope, Duration::from_secs(30), B, || Ok(2)));
+        assert_eq!(refused, Err(why), "new creations are refused while the destructor is blocked");
+
+        drop(release_drop);
+        assert!(GATE.wait_idle(Duration::from_secs(20)), "cleanup released the shutdown gate");
+        assert!(!marker.exists(), "cleanup released the sentinel");
+        assert!(STUCK.reason().is_none(), "cleanup lifted the refusal");
     }
 
     // Given a creation left behind past its limit, the process is not idle for a quit (issue #620:
@@ -618,6 +741,29 @@ mod tests {
         assert_eq!(caller.join().ok(), Some(Ok(1)), "the waiting caller gets its device");
         assert!(GATE.wait_idle(Duration::from_secs(20)));
         assert!(!marker.exists(), "removed once the driver work ended");
+    }
+
+    // Given a creation that succeeds, the caller that has the device also finds the gate able to
+    // report idle: the in-flight count is released before the result is sent, not at the thread's
+    // end (#7612 — it was a scheduling window, so this hammers the ordering instead of trusting
+    // one pass of it)
+    #[test]
+    fn a_caller_with_the_device_finds_the_gate_able_to_report_idle() {
+        static STUCK: Stuck = Stuck::new();
+        static GATE: Gate = Gate::new();
+        static ACTIVE: Mutex<u32> = Mutex::new(0);
+        let local = Local::new("idle-on-result", &STUCK, &GATE, &ACTIVE);
+        for i in 0..200 {
+            let scope = local.scope();
+            // the gate is read on the creation's own caller, as soon as it has the device: the handoff
+            // out of `within_20_s` would give the worker time to release its count and hide the window
+            let (r, idle) = within_20_s(move || {
+                let r = create_on(scope, Duration::from_secs(30), B, move || Ok::<u32, String>(i));
+                (r, GATE.wait_idle(Duration::ZERO))
+            });
+            assert_eq!(r, Ok(i));
+            assert!(idle, "the creation is not in flight once the caller has the device");
+        }
     }
 
     // Given two creations in the driver at once (B started before A's limit passed) and A given

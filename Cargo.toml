@@ -38,7 +38,7 @@ craft-nightly = { git = "https://github.com/storytold/craft-libs", rev = "ef61df
 craft-tablet = { git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc77558e2c2caea9664c19b35c31a54456", features = ["egui", "wayland"] }
 craft-gif = { git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc77558e2c2caea9664c19b35c31a54456", features = ["frames"] }
 craft-jxl = { git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc77558e2c2caea9664c19b35c31a54456", default-features = false, features = ["decode", "encode"] }
-jixel = "=0.5.17"
+jixel = "=0.6.1"
 # Photo metadata: EXIF, IPTC-IIM, XMP packets and GPX track logs (craft-libs#949)
 craft-metadata = { git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc77558e2c2caea9664c19b35c31a54456" }
 craft-jpeg = { git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc77558e2c2caea9664c19b35c31a54456" }
@@ -66,6 +66,7 @@ lightcraft-faces = { path = "crates/faces" }
 lightcraft-sysmem = { path = "crates/sysmem" }
 lightcraft-cameras = { path = "crates/cameras" }
 lightcraft-wincolor = { path = "crates/wincolor" }
+lightcraft-recycle = { path = "crates/recycle" }
 lightcraft-color = { path = "crates/color" }
 lightcraft-raster = { path = "crates/raster" }
 # TIFF/IFD: the shared reader and writer (moved from crates/tiff; craft-libs#783).
@@ -163,7 +164,7 @@ objc2-metal = { version = "0.3.2", default-features = false, features = ["std", 
 block2 = { version = "0.6", default-features = false, features = ["std"] }
 # Linux: the desktop's dark/light setting from the XDG settings portal (Settings ▸ Interface ▸
 # Appearance Mode ▸ Auto). Pure Rust; the version accesskit already brings in, pinned to it.
-zbus = "=5.19.1"
+zbus = "=5.19.3"
 web-time = "1"
 
 # web (apps/lightcraft-web)
@@ -174,6 +175,8 @@ web-sys = "0.3"
 
 [workspace.lints.rust]
 unsafe_code = "deny"
+# `cargo llvm-cov` sets `cfg(coverage)`.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(coverage)"] }
 
 [workspace.lints.clippy]
 cognitive_complexity = "deny"
@@ -269,6 +272,10 @@ opt-level = 1
 opt-level = 1
 
 [profile.dev.package.lightcraft-mcp]
+opt-level = 1
+
+# `cargo xtask web` compresses the bundle in xtask itself: at 0 brotli takes over twice as long.
+[profile.dev.package.xtask]
 opt-level = 1
 
 [profile.release]

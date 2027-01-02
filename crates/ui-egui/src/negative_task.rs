@@ -90,7 +90,12 @@ fn finish(
     params: &Value,
     apply: impl FnOnce(&mut lightcraft_engine::Session) -> lightcraft_engine::Result<Value>,
 ) {
-    let r = app.session.execute_fn(id, apply).map_err(CommandError::from);
+    let r = app.session.execute_fn(id, |s| {
+        // the interaction the call named may have ended while the frames were read (issue #7246)
+        s.check_interaction_param(id, params)?;
+        apply(s)
+    });
+    let r = r.map_err(CommandError::from);
     app.after_command(id, params, &r);
     if let Err(e) = r {
         app.toast_error(ctx, e.message);

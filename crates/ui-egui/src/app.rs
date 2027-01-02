@@ -1,6 +1,6 @@
 use super::clock::{AppClock, monotonic_ms};
 use super::services::Services;
-use super::state::{GestureFrame, InjectedDrop, InjectedPress, Zoom};
+use super::state::{GestureFrame, InjectedDrop, InjectedPress, PendingCropReset, Zoom};
 use super::{
     AiModel, Caches, CommandError, ControlRequest, ControlResponse, ERROR_TOAST_SECONDS, ErrorKind, GESTURE_TIMEOUT_MS, LightcraftApp,
     MAX_PENDING_GESTURES, MAX_PENDING_SHOTS, MAX_SHOT_BYTES, MAX_SHOT_TOTAL_BYTES, MAX_TEXTURE_SIDE, PendingGesture, PendingShot, Perf, Receiver,
@@ -10,11 +10,13 @@ use super::{
     widgets,
 };
 use craft::host::target::{Caps, ShellInfo};
+use lightcraft_catalog::PhotoId;
 
 mod completion;
 mod control;
 mod cull_toast;
 mod frame;
+pub(super) use frame::RefusedTextSaves;
 mod input;
 mod paste;
 mod prefs;
@@ -196,7 +198,11 @@ impl LightcraftApp {
             quit_given_up: Default::default(),
             quit_tasks_confirmed: false,
             quit_waiting_for_trash: None,
+            quit_closing: false,
             quit_force_trash: false,
+            exit_file_work_wait: std::time::Duration::from_secs(60),
+            exit_file_work_started: false,
+            exit_file_work_unfinished: None,
             quit_warned_of_opens: false,
             egui_ctx: None,
             dock_revealed: None,
@@ -205,7 +211,7 @@ impl LightcraftApp {
             dock_flyout: None,
             dock_focus: None,
             scope_strip: None,
-            edit_saves_refused: (0, Vec::new()),
+            edit_saves_refused: None,
             text_save_escape: false,
             control_rx: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -252,6 +258,7 @@ impl LightcraftApp {
             drop_pending: vec![],
             copied: None,
             clipboard_photo: None,
+            export_size: Default::default(),
             pending_picks: vec![],
             opening_library: None,
             missing: Default::default(),
@@ -329,6 +336,7 @@ impl LightcraftApp {
             review_pending: None,
             review_pending_listed: None,
             shown_library: None,
+            pending_crop_reset: None,
             export: None,
             export_queue: Default::default(),
             tasks: Default::default(),
@@ -368,10 +376,11 @@ impl LightcraftApp {
         self
     }
 
-    /// Supply the browser fetcher used on WASM to load served craft-fonts faces (`fonts/ui/`) on demand.
+    /// Supply the browser fetcher used on WASM to load served craft-fonts faces (`fonts/ui/`) and the fonts the host
+    /// lists (`host`, from [`lightcraft_engine::host_fonts::read_manifest`]) on demand.
     #[cfg(target_arch = "wasm32")]
-    pub fn with_font_fetcher(mut self, fetcher: std::sync::Arc<dyn craft::ui::fonts::FontFetcher>) -> Self {
-        self.font_fetcher = Some(fetcher);
+    pub fn with_font_fetcher(mut self, fetcher: std::sync::Arc<dyn craft::ui::fonts::FontFetcher>, host: Vec<lightcraft_engine::ServedFace>) -> Self {
+        self.font_fetcher = Some(std::sync::Arc::new(crate::host_fonts::HostFonts::new(host, fetcher)));
         self
     }
 
@@ -451,6 +460,10 @@ impl LightcraftApp {
 
     /// A command that ends a drag must report a failed write to its caller.
     pub(crate) fn try_end_drag(&mut self) -> Result<(), String> {
+        // A panel or tool change interrupts the mixer. Its SDK release commits through its own serial.
+        if let Some(ctx) = self.egui_ctx.clone() {
+            panels::masking::mixer::cancel(self, &ctx);
+        }
         // (with none open the command would do nothing but add an entry to the command journal)
         if self.session.interaction.is_none() {
             return Ok(());
@@ -475,14 +488,20 @@ impl LightcraftApp {
         if brush_stroke_ends_before(id) {
             self.cancel_brush_gesture();
         }
+        panels::masking::mixer::before_command(self, id, &params);
         // (seen before and after each command, so a selection changed and changed back between two
         // UI passes still counts as changed)
         self.selection_changes();
+        self.ui.cancel_stale_grading_pick(&self.session);
         self.check_face_editor();
         let mask = self.session.active_mask;
         let (photo, left_out) = self.masks_left_out();
         let toast_before = self.ui.toast.clone();
         let r = self.run_command(id, params);
+        // (any other command that went on to another photo: hiding or deleting the one being painted on)
+        if self.session.active() != photo {
+            self.cancel_brush_gesture();
+        }
         // (the commands that add or show a mask: Lens Blur's Find Subject adds one too)
         if ["mask.", "tool.", "lensBlur."].iter().any(|family| id.starts_with(family)) {
             let (now, past) = self.masks_left_out();
@@ -507,15 +526,19 @@ impl LightcraftApp {
         // of the same frame (a script, queued shortcuts) sees it (Close Panel, B, Done = the column stays hidden)
         self.ui.note_right();
         self.ui.note_grid();
+        let selected = crate::panels::compare::deselect_hidden(self);
         self.selection_changes();
+        self.ui.cancel_stale_grading_pick(&self.session);
         // A script can move to another photo and back before a single frame is drawn.
         self.ui.scope_region = self.ui.scope_region.for_session(&self.session);
         self.end_stale_mask_preview();
         self.end_stale_mask_curve_drag();
+        self.cancel_stale_spot_stroke();
         // after each command, not at the next frame: the next command of the same frame (a script) must not find
         // a way back left over from a loupe since left
         self.forget_person_from_outside_loupe();
-        r
+        // (the command's own error first)
+        r.and_then(|v| selected.map(|()| v))
     }
 
     /// The way back to a person's page lasts while the loupe (or a comparison opened from it) is on show; any other
@@ -566,6 +589,26 @@ impl LightcraftApp {
                 i18n::tr_format!("Auto white balance kept on {count} photo{}: the pixels could not be read.", i18n::plural_s(kept), count = kept);
             let until = self.tick_now() + TOAST_SECONDS;
             self.ui.kept_wb_toast = Some((message, until));
+        }
+    }
+
+    /// Raws that could be developed now but stay on their embedded preview, because their old Smart Preview couldn't be
+    /// replaced: the located photo, or copies of it already at that file. Says which and why. The reload tries that
+    /// again; it takes the selected photos, and Locate also works on one that isn't.
+    fn toast_relinked_preview_only(&mut self, id: &str, r: &Result<Value, CommandError>) {
+        if id != "photo.relink" {
+            return;
+        }
+        let held = r.as_ref().ok().and_then(|v| v["heldBack"].as_array()).map(Vec::as_slice).unwrap_or_default();
+        let photo = |h: &Value| {
+            let p = self.session.catalog.photo(lightcraft_catalog::PhotoId(h["id"].as_u64()?))?;
+            // (a copy by its own name too: it shares the photo's file name)
+            let name = p.copy_name.as_ref().map_or_else(|| p.file_name.clone(), |c| format!("{} ({c})", p.file_name));
+            Some((name, h["reason"].as_str()?.to_string()))
+        };
+        let held: Vec<_> = held.iter().filter_map(photo).collect();
+        if !held.is_empty() {
+            self.toast_error_now(still_preview_only(&held));
         }
     }
 
@@ -642,6 +685,7 @@ impl LightcraftApp {
 
     fn run_command(&mut self, id: &str, params: Value) -> Result<Value, CommandError> {
         self.check_interaction(id, &params)?;
+        panels::compare::check_selection(self, id, &params)?;
         if let Some(r) = menus::run_ui_command(self, id, &params) {
             // a panel this command showed drops Hide All Panels' snapshot at once, so a batch that
             // shows and closes a panel within one frame doesn't leave it stale
@@ -682,6 +726,25 @@ impl LightcraftApp {
             None
         };
         let redo_relink = id == "edit.redo" && self.session.redo_is_relink();
+        let reset_photo = if id == "crop.reset" { self.session.active() } else { None };
+        let pending_reset = self.live_crop_reset();
+        let reset_preview = self.session.interaction.as_ref().filter(|i| Some(i.photo) == reset_photo).map(|i| {
+            // Cancelling comes back to the edit a command committed in the interaction, else to the settings it began with.
+            let restore = i.base();
+            PendingCropReset {
+                library: self.session.library_generation(),
+                interaction: i.serial,
+                photo: i.photo,
+                // a Reset already made in this interaction keeps counting when a commit (Rotate) has since made it the restore point
+                restores_crop: restore.crop != lightcraft_develop::Crop::default()
+                    || pending_reset.is_some_and(|reset| reset.photo == i.photo && reset.restores_crop),
+            }
+        });
+        // Auto Sync uses the selection at commit, which can also happen inside another command such as library.select.
+        let reset_peers = reset_photo
+            .filter(|_| reset_preview.is_none())
+            .or_else(|| pending_reset.filter(|_| id != "develop.cancelInteraction").map(|reset| reset.photo))
+            .map_or_else(Vec::new, |photo| self.crop_reset_peers(photo));
         // (the files of a Move Files to Trash step are put back, or moved again, off this thread)
         let (r, files) = if matches!(id, "edit.undo" | "edit.redo") {
             self.session.execute_trash_history_apart(id, &params)
@@ -690,8 +753,25 @@ impl LightcraftApp {
         };
         let mut r = r.map_err(CommandError::from);
         let not_saved = r.as_ref().is_err_and(|e| e.kind == ErrorKind::NotSaved);
-        if r.is_ok() || not_saved {
-            let library = self.session.library_generation();
+        let applied = r.is_ok() || not_saved;
+        let library = self.session.library_generation();
+        if self.live_crop_reset().is_none() {
+            self.pending_crop_reset = None;
+            // The interaction is gone: the command committed it, even if it then failed (`library.select` commits
+            // before it refuses a mode), so the reset stands. A cancel keeps it only when it comes back to a state that
+            // a commit made after the reset (Rotate), which still has the full frame of a photo that was cropped.
+            if let Some(reset) = pending_reset.filter(|reset| reset.library == library && (id != "develop.cancelInteraction" || reset.restores_crop))
+                && self.has_default_crop(reset.photo)
+            {
+                self.record_crop_reset(reset.photo, &reset_peers);
+            }
+        }
+        if applied {
+            if let Some(preview) = reset_preview {
+                self.pending_crop_reset = Some(preview);
+            } else if let Some(photo) = reset_photo {
+                self.record_crop_reset(photo, &reset_peers);
+            }
             if redo_relink {
                 self.recipes.forget_library(library);
             }
@@ -773,9 +853,12 @@ impl LightcraftApp {
                 }
                 return;
             }
-            let r = result
-                .map_err(CommandError::from)
-                .and_then(|checked| checked.and_then(|verified| verified.finish(&mut app.session)).map_err(CommandError::from));
+            let finish = |verified: lightcraft_engine::CheckedDngRedo| {
+                // the interaction the call named may have ended while the DNG was read (issue #7634)
+                app.session.check_interaction_param("edit.redo", &params)?;
+                verified.finish(&mut app.session)
+            };
+            let r = result.map_err(CommandError::from).and_then(|checked| checked.and_then(finish).map_err(CommandError::from));
             app.after_command("edit.redo", &params, &r);
             match r {
                 Ok(v) => {
@@ -807,15 +890,45 @@ impl LightcraftApp {
         self.set_picked_aspect(builtin);
     }
 
+    fn invalidate_face_matching(&mut self, top_changed: bool) {
+        self.caches.faces_epoch = self.caches.faces_epoch.wrapping_add(1);
+        self.caches.person_page = None;
+        if top_changed {
+            self.caches.unnamed = None;
+        }
+    }
+
+    /// The matching settings are shared between sessions. Recheck them before reusing cached suggestions.
+    pub(crate) fn check_face_matching(&mut self) {
+        let now = self.tick_now();
+        let previous = self.caches.face_matching_seen;
+        if previous.is_some_and(|(at, _)| (0.0..1.0).contains(&(now - at))) {
+            return;
+        }
+        let basis = self.session.face_matching_basis();
+        if let Some((_, old)) = previous
+            && old != basis
+        {
+            self.invalidate_face_matching(old.0 != basis.0);
+        }
+        self.caches.face_matching_seen = Some((now, basis));
+    }
+
     /// Brings the UI in line with a command's result: crop/filter/mask controls, completion toasts, the
     /// kept Auto white balance warning, the unmeasured-negative notice, and status or follow-up on errors.
     pub(crate) fn after_command(&mut self, id: &str, params: &Value, r: &Result<Value, CommandError>) {
         if r.is_ok() {
             self.picked_aspect_after(id, params);
+            if id == "faces.matching" && (params.get("topFaces").is_some() || params.get("skipOdd").is_some()) {
+                self.invalidate_face_matching(true);
+                self.caches.face_matching_seen = None;
+            }
         }
         let applied = r.as_ref().map_or_else(|e| e.kind == ErrorKind::NotSaved, |_| true);
         crate::panels::masking::color_range_target_after(self, id, params, applied);
         if r.is_ok() && matches!(id, "crop.aspect" | "crop.rotateAspect") {
+            self.ui.crop_reset_photos.clear();
+            self.pending_crop_reset = None;
             self.ui.crop_default_aspect = if id == "crop.aspect" && params.get("aspect").and_then(Value::as_str) == Some("original") {
                 Some(serde_json::json!("original"))
             } else {
@@ -844,6 +957,16 @@ impl LightcraftApp {
                 self.ui.tool.clear();
             }
         }
+        let whole_photo = (id == "mask.add" || id == "mask.addComponent") && params.get("kind").and_then(Value::as_str) == Some("wholePhoto");
+        if applied
+            && whole_photo
+            && (matches!(self.ui.tool.as_str(), "colorRange" | "brush" | "object") || crate::panels::detail::gradient_tool(&self.ui.tool).is_some())
+        {
+            // nothing in it is drawn or picked: a tool that paints, picks or draws into a mask would act on the next
+            // press on the photo. A tool with nothing to do with masks (a picker, Straighten, Spot Removal, the Lens
+            // Blur brush) stays armed, as with any other component.
+            self.ui.tool.clear();
+        }
         self.legacy_mask_notice(id, r);
         // (a mask's sliders don't switch the overlay off, and creating or picking a mask doesn't
         // switch it on: one rule decides when it shows, see `panels::detail::overlay_mask`)
@@ -868,6 +991,10 @@ impl LightcraftApp {
                         names.join(", ")
                     )
                 }),
+                "photo.hide" => r.as_ref().ok().and_then(|v| v["hidden"].as_u64()).map(|n| {
+                    // where they went and how to have them back: the next photo is in their place already
+                    i18n::tr_format!("Photos hidden: {n} (View → Show Hidden Photos)", n = n)
+                }),
                 "library.compact" => Some(format!("✓ {}", i18n::tr("Optimize Library"))),
                 "library.clearPreviews" => Some(format!("✓ {}", i18n::tr("Discard Preview Cache"))),
                 "develop.autoSync" => Some(format!("{}: {}", i18n::tr("Auto Sync"), i18n::tr(if self.session.auto_sync { "On" } else { "Off" }))),
@@ -878,7 +1005,20 @@ impl LightcraftApp {
                 self.ui.toast = Some((message, until, None));
             }
         }
+        // a raw Convert to DNG left as it was, with the reason: nothing else in the window would tell. Virtual copies,
+        // DNGs and other files were never to be converted.
+        if id == "photo.convertToDng"
+            && let Some(message) = r.as_ref().ok().and_then(|v| not_converted_message(&self.session.catalog, v))
+        {
+            // (the Smart Preview warning just above stays readable)
+            let warning = self.ui.toast.take().filter(|_| r.as_ref().is_ok_and(|v| v["warnings"].is_array())).map(|t| t.0);
+            let message = warning.into_iter().chain([message]).collect::<Vec<_>>().join("\n");
+            // (longer for more than one reason)
+            let until = self.tick_now() + ERROR_TOAST_SECONDS * message.lines().count() as f64;
+            self.ui.toast = Some((message, until, None));
+        }
         self.toast_unmoved(id, r);
+        self.toast_relinked_preview_only(id, r);
         self.toast_kept_notices(r.as_ref().ok());
         // a conversion that went on without a measurement: the scan could not be measured (rule: no partial result as success)
         if matches!(id, "develop.negative" | "develop.negativePick")
@@ -918,6 +1058,66 @@ impl LightcraftApp {
         }
     }
 
+    fn crop_aspect_pair(parts: &[Value]) -> Option<(u32, u32)> {
+        let number = |i: usize| {
+            let v = parts.get(i)?.as_f64()? * 100.0;
+            (v.is_finite() && v >= 1.0 && v <= f64::from(u32::MAX)).then_some(v.round() as u32)
+        };
+        Some((number(0)?, number(1)?))
+    }
+
+    fn live_crop_reset(&self) -> Option<PendingCropReset> {
+        self.pending_crop_reset
+            .filter(|reset| reset.library == self.session.library_generation() && self.session.interaction_serial() == Some(reset.interaction))
+    }
+
+    fn has_default_crop(&self, photo: PhotoId) -> bool {
+        self.session.develop_of(photo).is_some_and(|d| d.crop == lightcraft_develop::Crop::default())
+    }
+
+    fn crop_reset_peers(&self, photo: PhotoId) -> Vec<PhotoId> {
+        if !self.session.auto_sync || self.session.active() != Some(photo) {
+            return Vec::new();
+        }
+        // Peers that were already uncropped keep the remembered ratio.
+        self.session
+            .selection
+            .ids
+            .iter()
+            .copied()
+            .filter(|&peer| peer != photo && self.session.develop_of(peer).is_some_and(|d| d.crop != lightcraft_develop::Crop::default()))
+            .collect()
+    }
+
+    fn record_crop_reset(&mut self, photo: PhotoId, peers: &[PhotoId]) {
+        let session = &self.session;
+        let library = session.library_generation();
+        let reset_peers = peers
+            .iter()
+            .copied()
+            .filter_map(|peer| session.develop_of(peer).is_some_and(|d| d.crop == lightcraft_develop::Crop::default()).then_some((library, peer)));
+        self.ui.crop_reset_photos.insert((library, photo));
+        self.ui.crop_reset_photos.extend(reset_peers);
+    }
+
+    /// The aspect to offer before the next crop edit. `None` defaults to Original.
+    pub(crate) fn crop_tool_default_aspect(&self, photo: PhotoId) -> Option<&Value> {
+        let aspect = self.ui.crop_default_aspect.as_ref()?;
+        if let Value::Array(parts) = aspect
+            && (self.ui.crop_reset_photos.contains(&(self.session.library_generation(), photo))
+                || self.live_crop_reset().is_some_and(|reset| reset.photo == photo))
+        {
+            let (aw, ah) = Self::crop_aspect_pair(parts)?;
+            let p = self.session.catalog.photo(photo)?;
+            let (w, h) = (p.width.max(1), p.height.max(1));
+            // The remembered ratio follows the photo's orientation. Keep it if it fits the full frame.
+            if u64::from(aw.min(ah)) * u64::from(w.max(h)) != u64::from(aw.max(ah)) * u64::from(w.min(h)) {
+                return None;
+            }
+        }
+        Some(aspect)
+    }
+
     /// The remembered ratio belongs to the tool until the user starts editing the crop.
     pub(crate) fn crop_tool_aspect(&self) -> Option<(u32, u32)> {
         let photo = self.session.active()?;
@@ -927,21 +1127,14 @@ impl LightcraftApp {
         }
         // nothing chosen yet: locked to the photo's own shape, as Lightroom starts (#991); one
         // Lock toggle (remembered as "free") unlocks it for good
-        let remembered = self.ui.crop_default_aspect.clone().unwrap_or_else(|| Value::String("original".into()));
-        match &remembered {
-            Value::String(s) if s == "original" => {
+        match self.crop_tool_default_aspect(photo) {
+            Some(Value::Array(parts)) => Self::crop_aspect_pair(parts),
+            Some(aspect) if aspect != "original" => None,
+            _ => {
                 let p = self.session.catalog.photo(photo)?;
                 let (w, h) = (p.width.max(1).saturating_mul(100), p.height.max(1).saturating_mul(100));
                 Some(if d.orientation.swaps_axes() { (h, w) } else { (w, h) })
             }
-            Value::Array(a) => {
-                let number = |i: usize| {
-                    let v = a.get(i)?.as_f64()? * 100.0;
-                    (v.is_finite() && v >= 1.0 && v <= f64::from(u32::MAX)).then_some(v.round() as u32)
-                };
-                Some((number(0)?, number(1)?))
-            }
-            _ => None,
         }
     }
 
@@ -950,10 +1143,10 @@ impl LightcraftApp {
     pub(crate) fn crop_tool_preview(&self) -> Option<lightcraft_geom::CropGeometry> {
         let photo = self.session.active()?;
         let d = self.session.develop_of(photo)?;
-        if d.crop != lightcraft_develop::Crop::default() || !matches!(self.ui.crop_default_aspect, Some(Value::Array(_))) {
+        if d.crop != lightcraft_develop::Crop::default() {
             return None;
         }
-        let (aw, ah) = self.crop_tool_aspect()?;
+        let (aw, ah) = Self::crop_aspect_pair(self.crop_tool_default_aspect(photo)?.as_array()?)?;
         let p = self.session.catalog.photo(photo)?;
         let (w, h) = (f64::from(p.width.max(1)), f64::from(p.height.max(1)));
         let (w, h) = if d.orientation.swaps_axes() { (h, w) } else { (w, h) };
@@ -999,15 +1192,20 @@ impl LightcraftApp {
 
     /// Called only after a crop gesture begins, inside its undo transaction.
     pub(crate) fn begin_crop(&mut self) -> Result<(), String> {
-        // nothing chosen yet: the photo's own shape, as `crop_tool_aspect` shows it
-        let aspect = self.ui.crop_default_aspect.clone().unwrap_or_else(|| serde_json::json!("original"));
         if self.session.interaction.is_some()
-            && self.session.active().and_then(|id| self.session.develop_of(id)).is_some_and(|d| d.crop == lightcraft_develop::Crop::default())
-            && aspect != serde_json::json!("free")
+            && let Some(photo) = self.session.active()
+            && self.session.develop_of(photo).is_some_and(|d| d.crop == lightcraft_develop::Crop::default())
         {
+            let aspect = self.crop_tool_default_aspect(photo).cloned().unwrap_or_else(|| serde_json::json!("original"));
+            if aspect == "free" {
+                return Ok(());
+            }
             // the remembered ratio, turned like the new photo's crop (as a named ratio is)
             match self.session.execute("crop.aspect", &serde_json::json!({"aspect": aspect, "orientation": "crop"})) {
-                Ok(_) => self.picked_aspect_follows_to_active(),
+                Ok(_) if aspect.is_array() => self.picked_aspect_follows_to_active(),
+                Ok(_) => {
+                    self.ui.crop_aspect_picked.remove(&photo);
+                }
                 Err(e) => {
                     // A remembered value the command refuses (a hand-edited settings file) would refuse
                     // every crop drag on an untouched photo: forget it and let this drag go ahead.
@@ -1112,6 +1310,13 @@ impl LightcraftApp {
         if failed > 0 {
             msg.push_str(&crate::i18n::tr_format!(" · {failed} couldn't be rendered", failed = failed));
         }
+        let wrong = b.wrong_size.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len();
+        if wrong > 0 {
+            msg.push_str(&crate::i18n::tr_format!(
+                " · {wrong} without a large preview: the stored size doesn't match the file (use Reload from Disk)",
+                wrong = wrong
+            ));
+        }
         let again = b.again();
         if again > 0 {
             let plural = crate::i18n::plural_s(again);
@@ -1166,12 +1371,23 @@ impl LightcraftApp {
         }
     }
 
-    /// A host is already exiting and can no longer settle Trash work on later frames.
-    pub fn finish_background_file_work_at_exit(&mut self) {
-        trash_run::settle_at_exit(self);
+    /// Whether shutdown still needs to take ownership of a Trash move or history task.
+    pub fn trash_work_needs_exit(&self) -> bool {
+        !self.exit_file_work_started && trash_run::file_work_running(self)
+    }
+
+    /// A host is already exiting and can no longer settle Trash work on later frames: it is settled
+    /// here, by the rule of an ordinary close, before the library closes. `Some`: file work that
+    /// was still under way when the wait for it ended; what to tell the person.
+    pub fn finish_background_file_work_at_exit(&mut self) -> Option<String> {
+        if std::mem::replace(&mut self.exit_file_work_started, true) {
+            return self.exit_file_work_unfinished.clone();
+        }
+        self.exit_file_work_unfinished = trash_run::settle_at_exit(self);
         // a Photo Server import quit in the middle leaves its downloads in the temp folder otherwise
         #[cfg(not(target_arch = "wasm32"))]
         self.session.stop_immich_import_at_exit(std::time::Duration::from_secs(2));
+        self.exit_file_work_unfinished.clone()
     }
 
     pub fn toast(&mut self, ctx: &egui::Context, text: impl Into<String>) {
@@ -1388,7 +1604,7 @@ impl LightcraftApp {
         let polled = self.session.segment_poll();
         self.apply_ai_mask_results(ctx, now, polled);
         let seg = &self.session.segmenter;
-        if seg.busy() || seg.pending_clicks().is_some() {
+        if seg.busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
         let download = seg.download_status();
@@ -1449,6 +1665,8 @@ impl LightcraftApp {
     pub fn toast_error_now(&mut self, text: impl Into<String>) {
         let until = self.tick_now() + ERROR_TOAST_SECONDS;
         self.ui.toast = Some((text.into(), until, None));
+        // (one of the same frame ends at the same time)
+        self.ui.toast_over_dialogs = None;
     }
 
     /// The process is about to end (settings and library are saved by then): make sure nothing is
@@ -1499,6 +1717,7 @@ impl LightcraftApp {
         }
         let t0 = monotonic_ms();
         crate::library_open::run_pending(self, ctx);
+        self.ui.cancel_stale_grading_pick(&self.session);
         self.note_max_texture_side(ctx);
         self.note_shot_geometry(ctx);
         self.ensure_fonts(ctx);
@@ -1535,6 +1754,13 @@ impl LightcraftApp {
             }
             self.expire_full_sources(ctx);
             panels::edit::wheel_pointer_frame_end(self, ctx);
+            // The loupe may have been hidden or skipped when the primary button was released.
+            self.cancel_stale_spot_stroke();
+            if matches!(self.gesture, Some(panels::detail::Gesture::Spot { .. }))
+                && ctx.input(|i| !i.pointer.primary_down() || i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))))
+            {
+                self.cancel_spot_stroke();
+            }
         }
         panels::right::forget_stale_enter_keywords(self, ctx);
         ctx.output(|o| {
@@ -1670,8 +1896,8 @@ impl LightcraftApp {
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for LightcraftApp {
     fn drop(&mut self) {
-        if self.trash_run.is_some() {
-            self.finish_background_file_work_at_exit();
+        if self.trash_work_needs_exit() {
+            let _ = self.finish_background_file_work_at_exit();
             if let Err(e) = self.session.close_library() {
                 log::error!("saving the library failed: {e}");
             }
@@ -1722,6 +1948,25 @@ pub(crate) fn detect_summary(v: &Value) -> String {
     }
 }
 
+/// What the window says about raws that stay on their embedded preview: their names and why, each with its own reason
+/// where the reasons differ. `held` has at least one.
+pub(crate) fn still_preview_only(held: &[(String, String)]) -> String {
+    if let [(name, why)] = held {
+        return i18n::tr_format!(
+            "{name} is not yet developed from the raw data. Select it and choose Photo → Reload from Disk to try again. {why}",
+            name = name,
+            why = why
+        );
+    }
+    let same = held.windows(2).all(|two| two[0].1 == two[1].1);
+    let why = if same { held[0].1.clone() } else { held.iter().map(|(name, why)| format!("{name}: {why}")).collect::<Vec<_>>().join("; ") };
+    i18n::tr_format!(
+        "{names} are not yet developed from the raw data. Select them and choose Photo → Reload from Disk to try again. {why}",
+        names = held.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", "),
+        why = why
+    )
+}
+
 /// The error toast of a Read Metadata from File or Save Metadata to File (`id`) whose result names photos it couldn't
 /// read or write (`None` when it did them all): how many, and the first one's reason. It shows on its own line
 /// ([`crate::state::UiState::metadata_failed_toast`]), so a mixed result keeps the profile notice
@@ -1752,11 +1997,13 @@ pub(crate) fn sam_download_ended(download: &lightcraft_engine::segment::Download
 }
 
 /// Commands that end a Brush stroke being painted before they run ([`LightcraftApp::run_typed`]): the ones that pick
-/// another mask or photo, and Undo / Redo, which change the strokes under it.
+/// another mask or photo or make a mask or a part of one, and Undo / Redo, which change the strokes under it.
 pub(crate) fn brush_stroke_ends_before(id: &str) -> bool {
     matches!(
         id,
         "mask.select"
+            | "mask.add"
+            | "mask.addComponent"
             | "library.select"
             | "library.next"
             | "library.previous"
@@ -1767,6 +2014,33 @@ pub(crate) fn brush_stroke_ends_before(id: &str) -> bool {
             | "edit.undo"
             | "edit.redo"
     )
+}
+
+/// The raws Convert to DNG left as they were (`skipped`: `[id, reason]` each, kinds by ID in `skippedKinds`):
+/// one line for every kind of reason, with the first photo it applies to and how many more there are.
+fn not_converted_message(catalog: &lightcraft_catalog::Catalog, result: &Value) -> Option<String> {
+    let mut lines: Vec<(String, String, usize)> = Vec::new();
+    for entry in result["skipped"].as_array()? {
+        let Some((p, why)) = entry[0].as_u64().and_then(|id| Some((catalog.photo(lightcraft_catalog::PhotoId(id))?, entry[1].as_str()?))) else {
+            continue;
+        };
+        if p.kind != lightcraft_catalog::MediaKind::Raw || p.copy_of.is_some() || p.format.eq_ignore_ascii_case("DNG") {
+            continue;
+        }
+        let kind = result["skippedKinds"][p.id.0.to_string()].as_str().unwrap_or(why).to_string();
+        match lines.iter_mut().find(|(k, ..)| *k == kind) {
+            Some((.., more)) => *more += 1,
+            None => lines.push((kind, format!("{}: {why}", p.file_name), 0)),
+        }
+    }
+    // (a few lines fit on screen; the photos of further kinds are counted)
+    const SHOWN: usize = 5;
+    let rest: usize = lines.iter().skip(SHOWN).map(|(.., more)| more + 1).sum();
+    let mut lines: Vec<_> = lines.into_iter().take(SHOWN).map(|(_, line, more)| if more > 0 { format!("{line} (+{more})") } else { line }).collect();
+    if rest > 0 {
+        lines.push(format!("(+{rest})"));
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 #[cfg(test)]
