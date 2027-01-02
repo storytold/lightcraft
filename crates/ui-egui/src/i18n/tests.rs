@@ -181,8 +181,18 @@ fn the_welcome_tour_is_translated_in_every_catalog() {
 fn startup_failure_message_names_the_error_and_the_log() {
     let (title, text) = startup_failed_message("no adapter", Some("/home/a/.config/lightcraft/logs/lightcraft.log"));
     assert_eq!(title, "LightCraft could not start");
-    assert!(text.contains("no adapter") && text.ends_with("lightcraft.log"), "{text}");
+    assert!(text.starts_with("LightCraft could not open its window: no adapter") && text.ends_with("lightcraft.log"), "{text}");
     assert!(!startup_failed_message("no adapter", None).1.contains("log file"));
+}
+
+#[test]
+fn worker_pool_failure_message_names_the_startup_error() {
+    let error = "its worker threads could not start: no threads available";
+    let (title, text) = worker_pool_failed_message(error, None);
+    assert_eq!(title, "LightCraft could not start");
+    assert_eq!(text, format!("LightCraft could not start: {error}"));
+    let (_, text_with_log) = worker_pool_failed_message(error, Some("lightcraft.log"));
+    assert!(text_with_log.starts_with(&text) && text_with_log.ends_with("lightcraft.log"), "{text_with_log}");
 }
 
 #[test]
