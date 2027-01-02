@@ -370,14 +370,17 @@ pub type Progress<'a> = &'a dyn Fn(u64, u64, &str);
 
 const CANCELLED: &str = "Slideshow export cancelled";
 
-/// `name` as the start of a sequence's file names (`<name>-001.jpg`): 1–120 characters, without
-/// path separators, a drive's colon or other characters a file name can't hold on some system.
+/// Whether every system's file names can hold `n`: it isn't empty and has no path separators, a
+/// drive's colon or other reserved characters. Its length is another question ([`sequence_fits`]).
+fn names_a_file(n: &str) -> bool {
+    !n.is_empty() && !n.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+}
+
+/// `name` as the start of a sequence's file names (`<name>-001.jpg`): 1–120 characters that
+/// [`names_a_file`].
 fn file_name_prefix(name: &str) -> Result<String, String> {
     let n = name.trim();
-    if n.is_empty()
-        || n.chars().count() > 120
-        || n.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
-    {
+    if n.chars().count() > 120 || !names_a_file(n) {
         return Err(format!("`name` must be 1–120 characters without path separators or reserved characters, not {n:?}"));
     }
     Ok(n.to_string())
@@ -399,12 +402,12 @@ pub(crate) fn sequence_fits(folder: &Path, prefix: &str, count: usize) -> bool {
 }
 
 /// What the names of a sequence of up to `count` files in `folder` start with: `name`, or without
-/// one the folder's name when it can name them, else `fallback`. Print's JPEG files are named the
-/// same way.
+/// one the folder's name when it can name them, however long it is (the 120 characters are for a
+/// `name` that is given), else `fallback`. Print's JPEG files are named the same way.
 pub(crate) fn sequence_prefix(name: Option<&str>, folder: &Path, count: usize, fallback: &str) -> Result<String, String> {
     let Some(name) = name else {
-        let own = folder.file_name().and_then(|n| file_name_prefix(&n.to_string_lossy()).ok());
-        return Ok(own.filter(|n| sequence_fits(folder, n, count)).unwrap_or_else(|| fallback.into()));
+        let own = folder.file_name().map(|n| n.to_string_lossy().trim().to_string());
+        return Ok(own.filter(|n| names_a_file(n) && sequence_fits(folder, n, count)).unwrap_or_else(|| fallback.into()));
     };
     let prefix = file_name_prefix(name)?;
     if !sequence_fits(folder, &prefix, count) {
@@ -446,16 +449,58 @@ impl PartFile {
         Err(format!("{}: too many unfinished exports (`.part` files) are beside it; move or delete them", target.display()))
     }
 
-    pub(crate) fn commit(self, guard: &OriginalGuard) -> Result<(), String> {
-        self.commit_by(guard, &fs_rename)
-    }
-
-    /// [`PartFile::commit`] through `rename`, which a test can make fail.
-    pub(crate) fn commit_by(mut self, guard: &OriginalGuard, rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>) -> Result<(), String> {
+    pub(crate) fn commit(mut self, guard: &OriginalGuard) -> Result<(), String> {
         guard.check(&self.target)?;
-        rename(&self.part, &self.target).map_err(|e| format!("{}: {e}", self.target.display()))?;
+        fs_rename(&self.part, &self.target).map_err(|e| format!("{}: {e}", self.target.display()))?;
         self.done = true;
         Ok(())
+    }
+
+    /// Gives the file its name through `give`, unless something has that name by now, and returns
+    /// what tells the file apart from one that takes the name later.
+    fn publish(mut self, guard: &OriginalGuard, give: &dyn Fn(&Path, &Path) -> std::io::Result<()>) -> Result<FileStamp, String> {
+        guard.check(&self.target)?;
+        let failed = |e: std::io::Error| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => format!("{}: another program saved a file there meanwhile", self.target.display()),
+            _ => format!("{}: {e}", self.target.display()),
+        };
+        // held open meanwhile, so it's this file that is looked at, whatever the name holds by then
+        let file = std::fs::File::open(&self.part).map_err(failed)?;
+        give(&self.part, &self.target).map_err(failed)?;
+        self.done = true;
+        Ok(FileStamp::of(&file))
+    }
+}
+
+/// What tells a file this export wrote apart from one saved at its name later, or over it.
+#[derive(PartialEq)]
+struct FileStamp {
+    /// Its volume and its number there; `None` where a volume gives none.
+    id: Option<(u64, [u8; 16])>,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl FileStamp {
+    fn of(file: &std::fs::File) -> FileStamp {
+        #[cfg(unix)]
+        let id = {
+            use std::os::unix::fs::MetadataExt;
+            file.metadata().ok().filter(|m| m.ino() != 0).map(|m| (m.dev(), u128::from(m.ino()).to_le_bytes()))
+        };
+        #[cfg(windows)]
+        let id = safe_file::open_file_id(file);
+        #[cfg(not(any(unix, windows)))]
+        let id = None;
+        let meta = file.metadata().ok();
+        FileStamp { id, len: meta.as_ref().map_or(0, std::fs::Metadata::len), modified: meta.and_then(|m| m.modified().ok()) }
+    }
+
+    /// Whether the file at `path` is still this one, unchanged. One that can't be told is not.
+    fn is_at(&self, path: &Path) -> bool {
+        self.id.is_some()
+            && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+            && std::fs::File::open(path).is_ok_and(|f| FileStamp::of(&f) == *self)
     }
 }
 
@@ -642,7 +687,10 @@ fn prev_name(target: &Path) -> PathBuf {
 
 /// The file operations [`commit_all`] and [`claim_folder_by`] use: the real ones, or ones a test makes fail.
 pub(crate) struct FileOps<'a> {
+    /// Moves a file, over whatever has the new name.
     pub(crate) rename: &'a dyn Fn(&Path, &Path) -> std::io::Result<()>,
+    /// Moves a file to a name that nothing has (`AlreadyExists` if something does).
+    pub(crate) give: &'a dyn Fn(&Path, &Path) -> std::io::Result<()>,
     pub(crate) remove: &'a dyn Fn(&Path) -> std::io::Result<()>,
     pub(crate) lock: LockFile<'a>,
 }
@@ -651,12 +699,21 @@ fn fs_rename(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::rename(from, to)
 }
 
+/// Moves `from` to `to` unless something has that name.
+pub(crate) fn fs_give(from: &Path, to: &Path) -> std::io::Result<()> {
+    safe_file::publish_new(from, to)?;
+    // a hard link gave the name: the old one goes (after a rename it's gone already; one that can't
+    // go is only a second name of the file)
+    let _ = std::fs::remove_file(from);
+    Ok(())
+}
+
 fn fs_remove(path: &Path) -> std::io::Result<()> {
     std::fs::remove_file(path)
 }
 
 impl FileOps<'static> {
-    pub(crate) const REAL: FileOps<'static> = FileOps { rename: &fs_rename, remove: &fs_remove, lock: &std::fs::File::try_lock };
+    pub(crate) const REAL: FileOps<'static> = FileOps { rename: &fs_rename, give: &fs_give, remove: &fs_remove, lock: &std::fs::File::try_lock };
 }
 
 /// Gives every staged file its name, or none of them (a numbered set: print's or a slideshow's
@@ -665,11 +722,17 @@ impl FileOps<'static> {
 /// Every target is checked before the first rename: an original, a folder by that name, or a
 /// `<file>.prev` already there (an earlier export that couldn't finish may have left it, whether
 /// or not `<file>` is there) refuses the export with nothing changed. A file already at a target is moved to `<file>.prev`
-/// before its new file takes the name. A rename that fails part way removes the files already
-/// named and moves each replaced file back. If one of those steps fails too, the error names each
-/// name it couldn't put back as it was and the `.prev` holding what was there before, if anything
-/// was: the name then holds this export's file (it couldn't be removed) or nothing (the old file
-/// couldn't be moved back). Nothing else is promised.
+/// before its new file takes the name. A step that fails part way removes the files already
+/// named and moves each replaced file back.
+///
+/// Other programs, and this one's other exports, can save to these names meanwhile: the folder's
+/// claim only holds off another numbered set. So a file takes its name, or goes back to it, only
+/// while nothing has that name, and a named file is removed only while it is still the one written
+/// here ([`FileStamp`]). Anything else found there stays, and the `.prev` beside it too.
+///
+/// The error names each name it couldn't put back as it was, and the `.prev` holding what was there
+/// before, if anything was: the name then holds this export's file (it couldn't be removed), another
+/// program's, or nothing (the old file couldn't be moved back). Nothing else is promised.
 /// Once all have their names the `.prev` files are removed; one that can't be is returned as a
 /// warning (the export did finish, and the next one will refuse until it's moved or deleted).
 pub(crate) fn commit_all(parts: Vec<PartFile>, guard: &OriginalGuard, ops: &FileOps) -> Result<Vec<String>, String> {
@@ -687,8 +750,11 @@ pub(crate) fn commit_all(parts: Vec<PartFile>, guard: &OriginalGuard, ops: &File
             ));
         }
     }
-    // each file named so far, and whether a file it replaced waits at its `.prev` name
-    let mut named: Vec<(PathBuf, bool)> = Vec::with_capacity(parts.len());
+    // each file named so far, what tells it apart, and whether a file it replaced waits at its `.prev` name
+    let mut named: Vec<(PathBuf, FileStamp, bool)> = Vec::with_capacity(parts.len());
+    let put_back = |prev: &Path, target: &Path| {
+        (ops.give)(prev, target).map_err(|e| format!("; and {} could not be put back from {}: {e}", target.display(), prev.display()))
+    };
     let mut failure = None;
     for part in parts {
         let target = part.target.clone();
@@ -698,19 +764,21 @@ pub(crate) fn commit_all(parts: Vec<PartFile>, guard: &OriginalGuard, ops: &File
             failure = Some(format!("{}: {e}", target.display()));
             break;
         }
-        if let Err(mut e) = part.commit_by(guard, ops.rename) {
-            // the new file never took the name: only the moved one goes back
-            if kept && let Err(back) = (ops.rename)(&prev, &target) {
-                e.push_str(&format!("; and {} could not be put back from {}: {back}", target.display(), prev.display()));
+        match part.publish(guard, ops.give) {
+            Ok(stamp) => named.push((target, stamp, kept)),
+            Err(mut e) => {
+                // the new file never took the name: only the moved one goes back
+                if kept && let Err(back) = put_back(&prev, &target) {
+                    e.push_str(&back);
+                }
+                failure = Some(e);
+                break;
             }
-            failure = Some(e);
-            break;
         }
-        named.push((target, kept));
     }
     let Some(mut error) = failure else {
         let mut warnings = Vec::new();
-        for (target, kept) in named {
+        for (target, _, kept) in named {
             let prev = prev_name(&target);
             // one someone else already removed is as good as removed
             if kept && let Err(e) = (ops.remove)(&prev).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }) {
@@ -723,9 +791,17 @@ pub(crate) fn commit_all(parts: Vec<PartFile>, guard: &OriginalGuard, ops: &File
         }
         return Ok(warnings);
     };
-    for (target, kept) in named.into_iter().rev() {
+    for (target, stamp, kept) in named.into_iter().rev() {
         let prev = prev_name(&target);
-        // a file someone else already removed counts as removed
+        // a file someone else already removed counts as removed, one someone else saved there stays
+        let gone = std::fs::symlink_metadata(&target).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        if !gone && !stamp.is_at(&target) {
+            error.push_str(&format!("; and {} was changed or replaced meanwhile, so it was left as it is", target.display()));
+            if kept {
+                error.push_str(&format!(" (what this export replaced is at {})", prev.display()));
+            }
+            continue;
+        }
         match (ops.remove)(&target) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 error.push_str(&format!("; and {} from this export could not be removed: {e}", target.display()));
@@ -734,8 +810,8 @@ pub(crate) fn commit_all(parts: Vec<PartFile>, guard: &OriginalGuard, ops: &File
                 }
             }
             _ if kept => {
-                if let Err(e) = (ops.rename)(&prev, &target) {
-                    error.push_str(&format!("; and {} could not be put back from {}: {e}", target.display(), prev.display()));
+                if let Err(back) = put_back(&prev, &target) {
+                    error.push_str(&back);
                 }
             }
             _ => {}

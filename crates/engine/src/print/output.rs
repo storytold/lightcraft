@@ -348,7 +348,7 @@ mod tests {
                 }
                 std::fs::rename(from, to)
             };
-            let err = commit_all(staged(), &guard, &FileOps { rename: &rename, ..FileOps::REAL }).unwrap_err();
+            let err = commit_all(staged(), &guard, &FileOps { rename: &rename, give: &rename, ..FileOps::REAL }).unwrap_err();
             assert!(err.contains("refused") && !err.contains("put back"), "{fails_at}: {err}");
             as_it_was(fails_at);
         }
@@ -358,7 +358,7 @@ mod tests {
         let rename = |from: &Path, to: &Path| {
             if to.file_name().is_some_and(|n| n == "Proofs-002.jpg") { Err(std::io::Error::other("refused")) } else { std::fs::rename(from, to) }
         };
-        let err = commit_all(staged(), &guard, &FileOps { rename: &rename, ..FileOps::REAL }).unwrap_err();
+        let err = commit_all(staged(), &guard, &FileOps { rename: &rename, give: &rename, ..FileOps::REAL }).unwrap_err();
         assert!(err.contains("Proofs-002.jpg could not be put back from") && err.contains("Proofs-002.jpg.prev"), "{err}");
         assert_eq!(std::fs::read(dir.join("Proofs-002.jpg.prev")).unwrap(), b"old 2");
         assert!(!dir.join(&names[1]).exists(), "no file of this print is left at the name");
@@ -388,7 +388,7 @@ mod tests {
         let remove = |path: &Path| {
             if path.file_name().is_some_and(|n| n == "Proofs-002.jpg") { Err(std::io::Error::other("busy")) } else { std::fs::remove_file(path) }
         };
-        let err = commit_all(staged(), &guard, &FileOps { rename: &rename, remove: &remove, ..FileOps::REAL }).unwrap_err();
+        let err = commit_all(staged(), &guard, &FileOps { rename: &rename, give: &rename, remove: &remove, ..FileOps::REAL }).unwrap_err();
         assert!(err.contains("Proofs-002.jpg from this export could not be removed: busy"), "{err}");
         assert!(err.contains("what it replaced is at") && err.contains("Proofs-002.jpg.prev"), "{err}");
         assert_eq!(std::fs::read(dir.join(&names[1])).unwrap(), b"new");
@@ -404,7 +404,7 @@ mod tests {
             }
             std::fs::rename(from, to)
         };
-        let err = commit_all(staged(), &guard, &FileOps { rename: &rename, ..FileOps::REAL }).unwrap_err();
+        let err = commit_all(staged(), &guard, &FileOps { rename: &rename, give: &rename, ..FileOps::REAL }).unwrap_err();
         assert!(err.contains("refused") && !err.contains("could not"), "{err}");
         as_it_was("a page removed meanwhile");
         // done: the replaced files are gone, and only the three pages are left
@@ -435,6 +435,76 @@ mod tests {
         };
         assert_eq!(commit_all(staged(), &guard, &FileOps { remove: &remove, ..FileOps::REAL }).unwrap(), Vec::<String>::new());
         assert_eq!(listing(), names);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Another program, or another kind of export, can save to a page's name while the pages take
+    /// theirs (#4676 review): a print that fails then leaves that file, and what it replaced there
+    /// itself at the `.prev` name.
+    #[test]
+    fn a_print_that_fails_leaves_files_saved_there_meanwhile() {
+        let dir = std::env::temp_dir().join(format!("lc-print-jpeg-replaced-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let guard = OriginalGuard::default();
+        let page = |i: usize| dir.join(format!("Proofs-00{i}.jpg"));
+        let prev = |i: usize| dir.join(format!("Proofs-00{i}.jpg.prev"));
+        let staged = || {
+            (1..=3)
+                .map(|i| {
+                    let (part, mut f) = PartFile::new(&page(i)).unwrap();
+                    f.write_all(b"new").unwrap();
+                    part
+                })
+                .collect::<Vec<_>>()
+        };
+        // the other program's file: as long as this print's, so its length doesn't tell it apart
+        let replace = |i: usize| {
+            std::fs::write(dir.join("theirs.tmp"), b"own").unwrap();
+            std::fs::rename(dir.join("theirs.tmp"), page(i)).unwrap();
+        };
+        let overwrite = |i: usize| std::fs::write(page(i), b"longer").unwrap();
+        let ways: [(&dyn Fn(usize), &[u8]); 2] = [(&replace, b"own"), (&overwrite, b"longer")];
+        for (save, bytes) in ways {
+            // page 1 was replaced after it got its name, then page 3 fails
+            std::fs::write(page(1), b"old 1").unwrap();
+            std::fs::write(page(2), b"old 2").unwrap();
+            let give = |from: &Path, to: &Path| {
+                if to == page(3) {
+                    save(1);
+                    return Err(std::io::Error::other("refused"));
+                }
+                crate::slideshow_export::fs_give(from, to)
+            };
+            let err = commit_all(staged(), &guard, &FileOps { give: &give, ..FileOps::REAL }).unwrap_err();
+            assert!(err.contains("refused") && err.contains("Proofs-001.jpg was changed or replaced meanwhile"), "{err}");
+            assert!(err.contains("Proofs-001.jpg.prev") && !err.contains("Proofs-002.jpg"), "{err}");
+            assert_eq!(std::fs::read(page(1)).unwrap(), bytes);
+            assert_eq!(std::fs::read(prev(1)).unwrap(), b"old 1");
+            assert_eq!(std::fs::read(page(2)).unwrap(), b"old 2");
+            assert!(!page(3).exists() && !prev(2).exists());
+            std::fs::remove_file(prev(1)).unwrap();
+        }
+        // a file saved at page 2's name just before the page would take it: that page fails, and
+        // what page 2 replaced can't go back either
+        std::fs::write(page(1), b"old 1").unwrap();
+        std::fs::write(page(2), b"old 2").unwrap();
+        let give = |from: &Path, to: &Path| {
+            if to == page(2) && from.extension().is_some_and(|e| e == "part") {
+                replace(2);
+            }
+            crate::slideshow_export::fs_give(from, to)
+        };
+        let err = commit_all(staged(), &guard, &FileOps { give: &give, ..FileOps::REAL }).unwrap_err();
+        assert!(err.contains("Proofs-002.jpg: another program saved a file there meanwhile"), "{err}");
+        assert!(err.contains("Proofs-002.jpg could not be put back from"), "{err}");
+        assert_eq!(std::fs::read(page(1)).unwrap(), b"old 1");
+        assert_eq!(std::fs::read(page(2)).unwrap(), b"own");
+        assert_eq!(std::fs::read(prev(2)).unwrap(), b"old 2");
+        // no staged file is left, and nothing else
+        let mut left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
+        left.sort();
+        assert_eq!(left, [page(1), page(2), prev(2)]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -544,7 +614,7 @@ mod tests {
             }
             std::fs::rename(from, to)
         };
-        let ops = FileOps { rename: &rename, ..FileOps::REAL };
+        let ops = FileOps { rename: &rename, give: &rename, ..FileOps::REAL };
         let pages = [raster(40, 30, [0, 0, 0])];
         write_jpegs_by(&pages, &PrintJob::default(), &dir.join("out"), "Proofs", &OriginalGuard::default(), &|| false, &ops).unwrap();
     }

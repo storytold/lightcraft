@@ -181,8 +181,16 @@ fn jpeg_sequence_is_numbered_in_a_folder() {
         let r = export(&mut s, json!({"format": "jpeg", "path": out, "size": 64, "name": name, "ids": [ids[0]]}));
         assert_eq!(r["files"][0].as_str().unwrap(), Path::new(&out).join(format!("{wide}-001.jpg")).to_string_lossy());
     }
-    // a folder whose name is too long to name files gives "Slideshow", as print's give "Print"
-    let long = dir.path(&"x".repeat(121));
+    // a folder's name isn't held to the 120 characters of a given one, and a file that has the
+    // fallback's name stays
+    let long = "x".repeat(121);
+    std::fs::create_dir_all(dir.path(&long)).unwrap();
+    std::fs::write(Path::new(&dir.path(&long)).join("Slideshow-001.jpg"), b"mine").unwrap();
+    export(&mut s, json!({"format": "jpeg", "path": dir.path(&long), "size": 64, "ids": [ids[0]]}));
+    assert_eq!(dir.files(&long), ["Slideshow-001.jpg".to_string(), format!("{long}-001.jpg")]);
+    assert_eq!(std::fs::read(Path::new(&dir.path(&long)).join("Slideshow-001.jpg")).unwrap(), b"mine");
+    // one too long for the file system to name files gives "Slideshow", as print's give "Print"
+    let long = dir.path(&"x".repeat(250));
     let r = export(&mut s, json!({"format": "jpeg", "path": long, "size": 64, "ids": [ids[0]]}));
     assert_eq!(r["files"][0].as_str().unwrap(), Path::new(&long).join("Slideshow-001.jpg").to_string_lossy());
 }

@@ -292,7 +292,7 @@ fn export_jpeg(s: &mut Session, p: &Value) -> Result<Value> {
     let quality = crate::print::output::jpeg_quality(p.get("quality")).map_err(|e| bad(ID, e))?;
     let name = crate::print::output::jpeg_name(p.get("name").and_then(Value::as_str), folder).map_err(|e| bad(ID, e))?;
     s.check_write_target(folder).map_err(|e| bad(ID, e))?;
-    let ids = s.targets(p)?;
+    let ids = s.targets_in_shown_order(p)?;
     let mut settings = s.print.clone();
     if let Some(q) = quality {
         settings.job.jpeg_quality = q;
