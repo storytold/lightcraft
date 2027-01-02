@@ -220,7 +220,7 @@ impl Backend for Headless {
                     // path is the one that can complete here.
                     if id == "immich.import" && params.get("background").and_then(Value::as_bool) == Some(true) {
                         return Err(
-                            "`background: true` is not supported by the headless backend: omit `background` so the import runs to completion".into()
+                            "`background: true` is not supported by the headless backend: omit `background` so the import runs to completion".into(),
                         );
                     }
                     self.session.execute(id, &params).map_err(|e| e.to_string())
