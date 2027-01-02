@@ -109,6 +109,28 @@ const PAGE_SIZE: egui::Vec2 = egui::vec2(560.0, 640.0);
 /// desktop minimum), the tabs and the page scroll together in the dialog's own scroll area.
 const PAGE_MIN_HEIGHT: f32 = 120.0;
 
+/// The key [`window`] keeps the height of the filter row, the tab bar and the rule under them under.
+const ROWS: &str = "settings-rows";
+
+/// The height of the filter row, the tab bar and the rule under them, before the first frame measures them.
+pub(crate) const ROWS_GUESS: f32 = 100.0;
+
+/// The height of the filter row, the tab bar and the rule under them, as [`window`] last measured them.
+/// [`dialog_size`] reads it back, so the dialog's size follows the theme and the scale.
+pub(crate) fn rows(ctx: &egui::Context) -> Option<f32> {
+    ctx.data(|d| d.get_temp(egui::Id::unique(ROWS)))
+}
+
+/// The size the Settings dialog keeps: the widest and tallest page ([`PAGE_SIZE`]) under the filter row
+/// and the tab bar (`rows`), with the dialog's chrome (`chrome`) round them, the page capped at the room
+/// the window leaves (`body_max`). The dialog's shell sets it on the dialog's overlay as an explicit size
+/// on a resizable fit, so the measured content no longer sizes the dialog: what the filter finds is a
+/// different width and height every keystroke, and none of `chrome`, `rows` or `body_max` changes with
+/// what is typed (#7444).
+pub(crate) fn dialog_size(chrome: f32, rows: f32, body_max: f32) -> egui::Vec2 {
+    egui::vec2(PAGE_SIZE.x + super::DIALOG_PADDING, chrome + rows + (body_max - rows).clamp(0.0, PAGE_SIZE.y))
+}
+
 /// The share of the page's room the pinned slide preview of the Slideshow tab takes, when the page
 /// has more room than it needs to keep [`PINNED_PAGE_MIN_HEIGHT`] for itself.
 const PINNED_PREVIEW_SHARE: f32 = 0.4;
@@ -138,7 +160,9 @@ const PINNED_PAGE_MIN_HEIGHT: f32 = 100.0;
 /// On Slideshow the slide preview is pinned between the tab bar and the page (where the room
 /// allows), and comes off that page's room.
 pub fn window(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &mut String, max_height: f32) {
-    ui.set_width((ui.ctx().content_rect().width() - 64.0).clamp(240.0, PAGE_SIZE.x));
+    // The page takes the width the dialog's body actually has — the shell sizes the body to the room it read
+    // back — capped at the page's own width: what the app window leaves is not what the dialog has (#7444).
+    ui.set_width(ui.available_width().clamp(240.0, PAGE_SIZE.x));
     let top = ui.cursor().top();
     // The page drawn is the one that was open when the frame began: a tab clicked now opens on
     // the next frame, so a text box on the page being left is drawn once more and saves what was
@@ -212,6 +236,11 @@ pub fn window(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &mut String, max_
     let now = ui.input(|i| i.time);
     let found = (!words.is_empty()).then(|| filter.found(app, &words, now));
     let mut goto = None;
+    // The filter row, the tab bar and the rule under them, for the dialog's size ([`dialog_size`] reads it
+    // back): measured only in a pass that acts, never in a sizing or measuring pass, whose room can differ.
+    if controls::live(ui) {
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique(ROWS), ui.cursor().top() - top));
+    }
     // (a point less than the room left, so rounding never makes the dialog's own scroll area scroll)
     let room = max_height - (ui.cursor().top() - top) - 1.0;
     let mut height = room.min(PAGE_SIZE.y);
