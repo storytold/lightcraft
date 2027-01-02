@@ -231,6 +231,31 @@ fn the_group_menu_opens_from_the_keyboard_on_an_imported_group_only() {
 }
 
 #[test]
+fn a_lut_can_move_to_a_group_that_contains_only_camera_profiles() {
+    use egui::accesskit::Role;
+    use lightcraft_engine::cmd::dcp_profiles::{DCP_GROUP, DcpEntry};
+
+    let (mut h, id) = harness();
+    h.state_mut().session.dcp_profiles.extend([("first", "Film Looks"), ("second", "Film Looks"), ("solo", "")].map(|(name, group)| DcpEntry {
+        id: format!("dcp:{name}"),
+        name: name.into(),
+        camera_model: String::new(),
+        file: String::new(),
+        group: group.into(),
+    }));
+    h.run_steps(3);
+    right_click(&mut h, &format!("profileCell:{id}"));
+    h.get_by_label("Move to Group").click();
+    h.run_steps(3);
+    assert!(h.query_by_role_and_label(Role::MenuItem, DCP_GROUP).is_none());
+    assert!(h.query_by_role_and_label(Role::MenuItem, "Imported").is_none());
+    assert_eq!(h.query_all_by_label("Film Looks").count(), 1);
+    h.get_by_role_and_label(Role::MenuItem, "Film Looks").click();
+    h.run_steps(3);
+    assert_eq!(h.state().session.profile_info(&id).map(|(_, g)| g), Some("Film Looks"));
+}
+
+#[test]
 fn a_move_the_group_refuses_is_shown_to_the_user() {
     let (mut h, id) = harness();
     let name = h.state().session.profile_info(&id).map(|(n, _)| n.to_string()).unwrap();
@@ -279,4 +304,16 @@ fn a_group_rename_asked_in_another_library_renames_nothing() {
     assert_eq!(group_of(&h).as_deref(), Some("Imported"), "another library: nothing renamed");
     crate::dialogs::confirm_dialog(h.state_mut(), &asked(library, &params)).unwrap();
     assert_eq!(group_of(&h).as_deref(), Some("Renamed"), "the same library: renamed");
+}
+
+#[test]
+fn imported_group_order_puts_camera_profiles_last() {
+    let fallback = lightcraft_engine::cmd::dcp_profiles::DCP_GROUP.to_string();
+    let imported = vec![
+        ("dcp:solo".into(), "Solo".into(), fallback.clone()),
+        ("dcp:film".into(), "Film".into(), "Film Looks".into()),
+        ("lut:warm".into(), "Warm".into(), "Warm".into()),
+        ("dcp:film2".into(), "Film 2".into(), "Film Looks".into()),
+    ];
+    assert_eq!(super::imported_group_order(&imported), vec!["Film Looks", "Warm", fallback.as_str()]);
 }

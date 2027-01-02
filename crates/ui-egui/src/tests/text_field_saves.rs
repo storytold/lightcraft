@@ -452,6 +452,58 @@ fn a_refused_save_stops_quit_and_a_second_quit_discards() {
     assert!(h.app.may_close_after_saving_edits(&ctx), "Quit again, after the error was shown, gives the text up");
 }
 
+#[test]
+fn a_lost_window_reports_a_refused_text_edit_even_after_an_ordinary_close_attempt() {
+    for tried_to_close in [false, true] {
+        let mut h = typing_refused_gps();
+        let ctx = h.view.ctx.clone();
+        if tried_to_close {
+            assert!(!h.app.may_close_after_saving_edits(&ctx), "the engine refuses the edit");
+        }
+        let refused = h.app.save_unfinished_edits_on_loss(&ctx).expect_err("a forced close reports the refused draft");
+        assert!(refused.contains("coordinates"), "{refused}");
+    }
+}
+
+#[test]
+fn a_lost_window_leaves_an_applied_text_edit_to_the_final_library_save() {
+    use lightcraft_engine::library::LibraryStores;
+
+    let store = super::quit_unsaved::Unplugged::default();
+    let mut session = lightcraft_engine::Session::new();
+    session
+        .open_library_in(
+            LibraryStores {
+                dir: "unplugged-text".into(),
+                catalog: Box::new(store.clone()),
+                files: Box::new(lightcraft_catalog::MemStore::new()),
+                on_disk: false,
+            },
+            true,
+        )
+        .unwrap();
+    let mut h = Headless::new(LightcraftApp::new(session, Services::default()), [1200.0, 900.0], 1.0);
+    let id = h.app.session.visible_cloned()[0].0;
+    h.app.run("library.select", json!({"ids": [id]})).unwrap();
+    h.app.run("photo.setMeta", json!({"ids": [id], "title": ""})).unwrap();
+    h.app.ui.right = RightPanel::Info;
+    h.settle(T);
+    steps(&mut h);
+    type_into(&mut h, "field:title", "New title");
+    assert_eq!(title(&h, id), "");
+
+    store.unplug();
+    let ctx = h.view.ctx.clone();
+    h.app.save_unfinished_edits_on_loss(&ctx).unwrap();
+    assert_eq!(title(&h, id), "New title");
+    assert!(h.app.session.unsaved().is_some());
+    assert!(crate::panels::notices::save_for_close(&mut h.app).is_err());
+    store.plug();
+    let closed = h.app.session.close_library();
+    assert!(crate::panels::notices::unsaved_after_close(&mut h.app, closed).is_ok());
+    assert_eq!(title(&h, id), "New title");
+}
+
 /// Quit Anyway set photos waiting to be imported aside, and then refused text keeps the app open: that quit is over, so
 /// the photos come back and the next quit asks again. While the quit still waits for Trash work, it isn't over.
 #[test]

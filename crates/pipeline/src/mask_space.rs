@@ -248,8 +248,9 @@ fn remap(m: &mut Mask, fwd: &dyn Fn(Point) -> Point, back: &dyn Fn(Point) -> Poi
             }
             MaskShape::Prompt { seg, detail, .. } => remap_segs(seg, detail, fwd, back),
             // computed from the photo at each render (its mattes follow the warp), or colours,
-            // tones and depths, which have no place (a colour range's samples are colours)
-            MaskShape::Subject
+            // tones and depths, which have no place (a colour range's samples are colours), or all of it
+            MaskShape::WholePhoto
+            | MaskShape::Subject
             | MaskShape::Sky
             | MaskShape::Background
             | MaskShape::People { .. }

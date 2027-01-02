@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+use lightcraft_catalog::{Photo, PhotoId, Source};
 use serde_json::{Value, json};
 
 use super::folder_metadata::{same_file_facts, unchanged_for_read};
@@ -115,12 +115,13 @@ pub fn read_files(probe: Option<&FileProbe>, items: &[ReadItem], cancel: &Atomic
 }
 
 /// Commit what [`read_files`] read, as `photo.readMetadataFromFile` does: one undo step. A photo that was deleted, edited
-/// or updated meanwhile, whose file changed, or that is read for other preferences than the library has now, is left as it
-/// is and listed in `failed`: the read would put the sidecar over the edit. So is one whose sidecar is looked for in
+/// or updated meanwhile, whose file or copy ownership changed, or that is read for other preferences than the library
+/// has now, is left as it is and listed in `failed`. So is one whose sidecar is looked for in
 /// another place now: the naming preference changed, or a file that owns the shared sidecar was imported or removed.
 pub fn read_apply(s: &mut Session, files: Vec<ReadFiles>) -> Result<Value> {
     let mut ops = Vec::new();
     let mut read = Vec::new();
+    let mut sources = Vec::new();
     let mut failed = Vec::new();
     let mut warnings = Vec::new();
     let lookups = s.sidecar_lookups(&files.iter().map(|f| f.id).collect::<Vec<_>>());
@@ -149,6 +150,7 @@ pub fn read_apply(s: &mut Session, files: Vec<ReadFiles>) -> Result<Value> {
             Ok(Some((op, from, mut photo_warnings))) => {
                 ops.push(op);
                 read.push(json!({"id": id.0, "from": from.display().to_string()}));
+                sources.push((id, from));
                 warnings.append(&mut photo_warnings);
             }
             Ok(None) => failed.push(json!({"id": id.0, "error": "no XMP sidecar or embedded XMP"})),
@@ -156,7 +158,7 @@ pub fn read_apply(s: &mut Session, files: Vec<ReadFiles>) -> Result<Value> {
         }
     }
     if !ops.is_empty() {
-        s.commit_keeping_wb("Read Metadata from File", Op::Batch { ops })?;
+        s.commit_sidecar_reads("Read Metadata from File", ops, &sources)?;
         // Don't auto-write the sidecars just read: that would add our `lc:settings` to one that had
         // only another app's `crs:` settings, and later reads prefer `lc:settings`, so that app's
         // next edits would be ignored (issue #934). The next edit, or Save Metadata, writes them.

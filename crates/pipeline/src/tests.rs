@@ -560,6 +560,7 @@ fn stage_cache_with_masks_matches_uncached_render_through_a_slider_session() {
         Box::new(|s| s.light.exposure = -0.6),
         Box::new(|s| s.light.contrast = 30.0),
         Box::new(|s| s.masks[0].adjust.exposure = 1.2),
+        Box::new(|s| s.masks[0].mixer.orange.sat = -60.0),
         Box::new(|s| s.masks[1].refine = 30.0),
         Box::new(|s| s.masks[2].components[0].shape = MaskShape::LuminanceRange { lo: 0.2, hi: 0.6, lo_feather: 0.1, hi_feather: 0.2 }),
         Box::new(|s| s.masks[3].adjust.amount = 40.0),
@@ -642,6 +643,8 @@ fn mask_alphas_are_reused_until_what_they_read_changes() {
     s.effects.clarity = 40.0;
     s.light.highlights = 10.0;
     assert_eq!(step(&s), [true, true, true]);
+    s.masks[0].mixer.orange.sat = -60.0;
+    assert_eq!(step(&s), [true, true, true], "a mixer edit reuses the alpha planes");
     // Amount scales the alpha
     s.masks[1].adjust.amount = 50.0;
     assert_eq!(step(&s), [true, false, true]);
