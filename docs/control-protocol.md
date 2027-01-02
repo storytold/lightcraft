@@ -243,6 +243,44 @@ Image navigation is also available directly as the UI command `view.navigate`, w
 values greater than 0 and at most 1600; pan is the normalized image centre, with coordinates from 0 to 1.
 Pinching keeps the image point under the pointer steady and zooms between Fit and 1600%; two-finger
 scrolling pans in both axes and respects the operating system's scrolling direction and momentum.
+With a tool active in Detail, hold Space over the photo to drag the view or scroll vertically
+to zoom at the pointer. A mostly horizontal trackpad swipe pans. After release, the hand
+keeps labelled trackpad momentum even when a wheel turn intervenes. Over the photo,
+a reported wheel turn (including a smooth mouse wheel in points) goes straight to
+the active brush. A new labelled trackpad swipe pans the photo even with Remove
+or the Masking brush open. Its momentum continues to pan.
+The tool combines wheel adjustments captured on release in one frame at the last
+captured notch's position. Moving the pointer afterwards cannot redirect them.
+An ordinary turn before Space-down uses the pointer's position over the photo
+at the end of the frame, even if Space stays down. If the frame also contains
+a captured turn after Space-up, its position takes precedence for the combined
+adjustment. The Navigator is excluded. A turn over a panel cannot transfer to
+the photo when the pointer returns in the same frame during a Space hold or
+transition. Such a turn is discarded and does not count as navigation for a tap.
+If the hand zooms the photo and the wheel also turns over a side panel in the
+same input batch, the photo takes priority. The panel turn is discarded because
+the two turns would otherwise be added together. The zoom stays anchored at the
+photo turn, even if Space is released over the panel. The panel receives wheel
+turns normally again in the next batch.
+If the active photo changes or the user switches between Remove and Masking
+before the tool can apply the adjustment, the adjustment is discarded. Remove also discards a captured
+adjustment if another edit has changed the photo's develop settings since the
+spot outlines were drawn. This can cost a wheel notch, but prevents editing the
+wrong spot after a deletion or crop change. Resizing or feathering a spot with
+a captured notch keeps its outline valid for the next notch.
+A glide that crosses a side panel and returns to the photo cannot edit the tool
+while it is still recognized as the same gesture.
+
+Some backends report only unlabelled moves. To avoid resizing the brush or a Remove spot
+during a glide, the hand keeps successive moves up to 150 ms apart in the same unit
+(points, lines or pages). A reversal, a change of unit or a longer pause starts fresh input.
+Changing modifiers alone does not end a glide. Pressing Shift during inertia could
+otherwise change the brush or spot feathering.
+An isolated vertical one-line step followed by another one-line step after a separate,
+wheel-free release frame counts as two wheel clicks. Without device or phase information
+identical events are ambiguous. A quick same-direction input can continue a glide, and an
+isolated pair of one-line moves can look like clicks.
+
 These gestures work in Detail (including editing tools and full-screen preview), Compare and Reference
 views, and only apply over their image areas. Panning stops at the image edges.
 

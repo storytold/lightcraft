@@ -33,8 +33,8 @@ mod retouch;
 mod wb_loupe;
 mod window;
 
-pub(crate) use brush::settle_wheel_edit;
 use brush::{brush_drag, brush_wheel};
+pub(crate) use brush::{prepare_brush_wheel, settle_wheel_edit};
 pub(crate) use crop::CropOwner;
 #[cfg(test)]
 pub(crate) use crop::crop_angle_label;
@@ -55,7 +55,10 @@ pub use geometry::CanvasMap;
 #[cfg(test)]
 pub(crate) use geometry::focus_box;
 use geometry::{animated_rect, middle_pan};
-pub(crate) use geometry::{fit_rect, fit_texture_rect, focus_pan, navigate_gesture, output_px, pan_image, render_size, snap_fit_rect, texture_side};
+pub(crate) use geometry::{
+    dismiss_scroll, fit_rect, fit_texture_rect, focus_pan, hand_navigation, navigate_gesture, output_px, pan_image, render_size, snap_fit_rect,
+    texture_side, wheel_mode,
+};
 use info::camera_preview_badge;
 use info::{
     FILTER_PILL_HEIGHT, FILTER_PILL_INSET, brief_info, filter_pill, filter_pill_shown, info_overlay, info_overlay_extent, label_badge_rect,
@@ -246,10 +249,20 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let mut target_rect = fit_rect(main_area, display_aspect, app.ui.zoom, native, ppp, app.ui.pan);
     let mut img_rect = animated_rect(ui.ctx(), &mut app.ui.zoom_anim, target_rect);
     let in_pane = |pane: Rect, image: Rect| image.translate(pane.center() - main_area.center());
-    brush_wheel(app, ui, &resp, right);
+    // Hit-testing uses the previous frame: the hand can still own hover on
+    // release, just as the loupe owns it on the first frame of a hold.
+    let hand = ui.ctx().read_response(crate::space_hand::hand_id());
+    let wheel_target = hand.as_ref().unwrap_or(&resp);
+    crate::space_hand::note_scroll(app, ui.ctx(), wheel_target);
+    let mode = wheel_mode(app, ui, wheel_target, brush::brush_in_use(app, right));
+    brush_wheel(app, ui, wheel_target, right, mode, &frame);
     let navigating = areas.iter().any(|&view_area| {
         let view_img = in_pane(view_area, img_rect);
-        navigate_gesture(app, ui, &resp, view_area, view_img, native) || middle_pan(app, ui, &resp, view_area, view_img)
+        // A zoomed photo fills the hand's canvas beyond the inset fit rectangle.
+        let hand = app.space_hand.is_some()
+            || matches!(mode, Some(geometry::WheelMode::HandPan | geometry::WheelMode::HandZoom | geometry::WheelMode::WheelZoom { hand: true }));
+        let pane = if hand && !split { canvas } else { view_area };
+        navigate_gesture(app, ui, mode, pane, view_area, view_img, native) || middle_pan(app, ui, &resp, view_area, view_img)
     });
     if navigating {
         target_rect = fit_rect(main_area, display_aspect, app.ui.zoom, native, ppp, app.ui.pan);
