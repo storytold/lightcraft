@@ -680,6 +680,36 @@ fn what_was_made_is_found_again_by_a_new_session_and_a_new_model_starts_over() {
     let _ = std::fs::remove_dir_all(&x.dir);
 }
 
+/// Given a library on the older content hash whose photo has its denoised picture, when a session that has done
+/// nothing else (no frame pumped, as when `lightcraft-cli` runs the command) upgrades it, then the picture is the
+/// photo's under its new name too: it is ready without the model running again.
+#[test]
+fn a_content_hash_upgrade_in_a_new_session_keeps_the_denoised_picture() {
+    let mut x = setup("sha256-upgrade", true);
+    let id = photo(&x.s);
+    x.s.execute_fn("test.older", |s| {
+        super::content_hashes::make_older(s);
+        Ok(Value::Null)
+    })
+    .unwrap();
+    set_amount(&mut x.s, 100.0);
+    pump_until_ready(&mut x.s, 1);
+    let made = x.runs.load(Ordering::Relaxed);
+    x.s.close_library().unwrap();
+    drop(x.s);
+
+    let mut s2 = Session::new().with_fs();
+    s2.set_denoise_models_dir(Some(x.dir.join("denoise-models")));
+    s2.denoise.loader = dim_loader(&x.runs);
+    s2.open_library(x.dir.join("library"), false).unwrap();
+    let r = s2.execute("library.upgradeContentHashes", &json!({"wait": true})).unwrap();
+    assert_eq!(r["upgraded"], 1, "{r}");
+    s2.denoise_pump(crate::denoise::Pace::Full);
+    assert_eq!(s2.denoise_photo_state(id), PhotoState::Ready);
+    assert_eq!(x.runs.load(Ordering::Relaxed), made, "nothing was made again");
+    let _ = std::fs::remove_dir_all(&x.dir);
+}
+
 /// A flat grey Bayer DNG with deterministic noise (σ ≈ 30 counts) and one red photosite far above its neighbours at
 /// (`x`, `y`): a hot pixel Remove Hot Pixels replaces.
 fn hot_pixel_dng(w: usize, h: usize, (x, y): (usize, usize)) -> Vec<u8> {

@@ -491,6 +491,9 @@ fn finish(s: &mut Session, ids: &[PhotoId]) -> u64 {
     // 3. the new names, beside the old ones
     let mut named = Vec::new();
     let mut clears = Vec::new();
+    // (which models there are says what a denoised picture is named: read before one is looked for, as nothing
+    // else has in a session that only runs this command)
+    s.denoise_refresh_active(false);
     for old in &photos {
         let mut new = (**old).clone();
         new.content_hash = None;

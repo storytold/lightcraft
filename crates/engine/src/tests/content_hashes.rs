@@ -32,7 +32,7 @@ fn older_library(dir: &Path, n: u8) -> Session {
 }
 
 /// Put every photo back on the older hash of its file.
-fn make_older(s: &mut Session) {
+pub(super) fn make_older(s: &mut Session) {
     // (a virtual copy has its original's file)
     let older = |p: &Photo| {
         let Source::File { path } = &p.source else { return None };
