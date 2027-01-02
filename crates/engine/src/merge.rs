@@ -446,6 +446,7 @@ impl MergeJob {
         // to, else at its floor
         let agreed = self.agreed.filter(|_| self.preview.is_none() && memory.known);
         let headers = || seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let own_sizes = || real.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         let allowed = |pano: &PanoOptions, fit: &PanoOptions, frame_px: f64, group: usize, areas: &[(f64, f64)], laid: &Canvas| {
             let Some(agreed) = agreed else {
                 return check_decoded(pano, frame_px, laid.megapixels, laid.used, areas, memory, self.least());
@@ -485,7 +486,8 @@ impl MergeJob {
                 let r = lightcraft_merge::pano::stitch_with_registered(frames, &fit, &p, &check).map_err(err)?;
                 let mut info = pano_info(&r, &self.sources, 1, pano, &fit, &scale, memory);
                 if self.preview.is_some() {
-                    info["forecast"] = forecast_json(&self.kind, &r, &each, &Photos { planned: &planned, headers: &headers(), group: 1 }, memory);
+                    info["forecast"] =
+                        forecast_json(&self.kind, &r, &each, &own_sizes(), &Photos { planned: &planned, headers: &headers(), group: 1 }, memory);
                 }
                 (
                     r.image,
@@ -544,7 +546,8 @@ impl MergeJob {
                 info["responseCurve"] = json!(response_curve);
                 info["linearReason"] = json!(linear_reason);
                 if self.preview.is_some() {
-                    info["forecast"] = forecast_json(&self.kind, &r, &each, &Photos { planned: &planned, headers: &headers(), group: b }, memory);
+                    info["forecast"] =
+                        forecast_json(&self.kind, &r, &each, &own_sizes(), &Photos { planned: &planned, headers: &headers(), group: b }, memory);
                 }
                 (
                     r.image,
@@ -611,10 +614,18 @@ fn frame_pixels(frames: &[Frame]) -> Vec<f64> {
 /// ([`forecast`]), its canvas taken from the preview's stitch (`r`, of frames of `frame_px` pixels) as
 /// a stitch of the photos' pixels scales it ([`lightcraft_merge::PanoResult::native_megapixels_at`]).
 /// [`Forecast::json`], or `{"refused"}` when not even [`MIN_SMALLER_MEGAPIXELS`] fits; `null` when it can't
-/// be told (the photos' sizes or the computer's memory unknown: the merge then runs unplanned, or is never
-/// refused on a guess).
-fn forecast_json(kind: &MergeKind, r: &lightcraft_merge::PanoResult, frame_px: &[f64], photos: &Photos, memory: Memory) -> Value {
-    if photos.planned.is_empty() || !memory.known {
+/// be told: the computer's memory is unknown (a merge is never refused on a guess), or a photo's own size is
+/// (`real`). The plan takes an unknown one for the largest known ([`fill_unknown`]), which is safe to plan
+/// with, but would have the user agree to a loss the merge may not make.
+pub(crate) fn forecast_json(
+    kind: &MergeKind,
+    r: &lightcraft_merge::PanoResult,
+    frame_px: &[f64],
+    real: &[Option<PhotoSize>],
+    photos: &Photos,
+    memory: Memory,
+) -> Value {
+    if photos.planned.is_empty() || real.iter().any(Option::is_none) || !memory.known {
         return Value::Null;
     }
     let size = |edge| r.native_megapixels_at(&photos.scales(edge, frame_px));

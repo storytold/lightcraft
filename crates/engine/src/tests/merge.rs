@@ -1994,6 +1994,28 @@ fn a_preview_forecasts_the_size_memory_makes_the_merge() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// With one photo's own size unknown there is no forecast, neither a smaller size nor a refusal: the plan takes that
+/// photo for the largest known, and the smaller panorama that would name may be one the merge needn't make.
+#[test]
+fn a_photo_of_unknown_size_leaves_the_panorama_without_a_forecast() {
+    use crate::merge::{PhotoSize, Photos, fill_unknown, forecast_json};
+    use lightcraft_merge::{Frame, PanoOptions};
+    let views = lightcraft_merge::synth::pano_views(800, 600, 700.0, &[-20.0, 0.0, 20.0]).unwrap();
+    let frames = views.into_iter().map(|v| Frame::from_linear_rec2020(v, None)).collect();
+    let r = lightcraft_merge::stitch(frames, &PanoOptions::default(), &|_, _| true).unwrap();
+    let forecast = |real: &[Option<PhotoSize>], room: f64| {
+        let planned = fill_unknown(real).unwrap();
+        forecast_json(&panorama(), &r, &[800.0 * 600.0; 3], real, &Photos { planned: &planned, headers: &planned, group: 1 }, known(room))
+    };
+    let photo = PhotoSize::new(6000, 4500, 9_000_000);
+    let small = forecast(&[photo; 3], 2e9);
+    assert_eq!(small["limit"], "memory", "{small}");
+    assert!(forecast(&[photo; 3], 1e6)["refused"].is_string());
+    for room in [1e6, 2e9, 1e12] {
+        assert!(forecast(&[photo, None, photo], room).is_null(), "{room}");
+    }
+}
+
 /// The merge command takes a preview's `forecast` back, holds the merge to it, and says so when it
 /// isn't one or refuses the panorama.
 #[test]

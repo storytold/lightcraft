@@ -14,7 +14,7 @@ All algorithms are our own implementations from published papers (cited in the m
   size, the dialog says so under the preview ("Not enough memory for the full size, 120 MP: the panorama will be made
   at about 31 MP"), and *Merge* works only once *Merge at the smaller size* is ticked; a panorama that can't be made
   at all says why, and *Merge* stays off. *Merge* waits for a panorama's preview, which works out that size. When it
-  can't be worked out (the preview failed, the photos' sizes are unknown, or the computer's memory can't be read:
+  can't be worked out (the preview failed, a photo's size is unknown, or the computer's memory can't be read:
   Windows, for now) nothing is said, and the merge runs as it did before: smaller to fit memory if need be, or
   refused at its 40 MP floor, the toast afterwards saying so. *Merge* runs the full merge
   in the background (a row in the activity stack shows its progress, with ✕ to stop it). The result is written next to the first photo as
@@ -30,7 +30,7 @@ All algorithms are our own implementations from published papers (cited in the m
     A preview (`preview: true`) answers with `forecast`, what the full merge makes: `{megapixels, nativeMegapixels,
     fullMegapixels, limit, photoEdge, fitMemory}` (`limit: "memory"` when memory makes it smaller than the photos' resolution; `fitMemory: true`
     when the merge makes that only with `fitMemory`), `{refused}` when not even 1 MP fits, or `null` when it can't be
-    told (the photos' sizes or the computer's memory unknown). `fitMemory: true` agrees to a panorama made under its
+    told (a photo's size or the computer's memory unknown). `fitMemory: true` agrees to a panorama made under its
     40 MP floor to fit memory, down to 1 MP; without it such a merge is refused. A merge passed its preview's
     `forecast` is refused when memory no longer allows that size.
   - `merge.hdrPanorama {ids?, bracket=0 (from EXIF), …both sets of options}`
@@ -222,7 +222,7 @@ RGB space.
   the photos' pixels, and runs the full merge's own plan and checks against it, at the 40 MP floor and, only when
   that is refused, at 1 MP. So it announces a smaller size, or a refusal, where the merge would make or refuse one.
   It is an estimate: full-size photos may overlap a little differently, and the free memory changes. It is `null`
-  when the photos' sizes or the computer's memory aren't known.
+  when a photo's size or the computer's memory isn't known.
 - The dialog's Merge waits for the forecast. When memory makes the panorama smaller, the dialog names the size and
   waits for *Merge at the smaller size* to be ticked. The merge is then held to the size the dialog showed, a full
   size too: memory is measured again when it starts, and when that holds the panorama too far below the size shown,
