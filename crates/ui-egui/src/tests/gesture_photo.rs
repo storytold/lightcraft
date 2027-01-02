@@ -169,6 +169,31 @@ fn a_release_in_the_same_frame_as_the_next_press_still_belongs_to_its_photo() {
     assert_eq!(spot_count(&h), 1, "the new press is the new photo's own");
 }
 
+/// The old press's release and a whole click on the next photo, all in one frame: only the click counts.
+#[test]
+fn a_click_in_the_same_frame_as_the_old_release_counts_on_its_own_photo() {
+    for dragged in [true, false] {
+        let mut h = loupe("panel.remove");
+        let left = egui::PointerButton::Primary;
+        let first = h.app.session.active().expect("a photo");
+        let (a, b) = (on_photo(&h, 0.4), on_photo(&h, 0.6));
+        frame(&mut h, vec![egui::Event::PointerMoved(a), button(a, left, true)]);
+        if dragged {
+            frame(&mut h, vec![egui::Event::PointerMoved(a.lerp(b, 0.5))]);
+            frame(&mut h, vec![egui::Event::PointerMoved(b)]);
+        }
+        next_photo(&mut h);
+        let second = h.app.session.active().expect("a photo");
+        let at = if dragged { b } else { a };
+        frame(&mut h, vec![button(at, left, false), button(at, left, true), button(at, left, false)]);
+        h.step();
+        assert!(develop(&h, first).spots.is_empty(), "dragged {dragged}: nothing on the photo that was left");
+        let spots = develop(&h, second).spots;
+        assert_eq!(spots.len(), 1, "dragged {dragged}: the click adds its spot");
+        assert_eq!(spots[0].points.len(), 1, "dragged {dragged}: and nothing of the old stroke");
+    }
+}
+
 #[test]
 fn a_press_in_the_same_frame_as_a_keyboard_photo_step_belongs_to_the_photo_it_was_made_on() {
     let mut h = loupe("panel.remove");
