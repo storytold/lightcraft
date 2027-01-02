@@ -23,6 +23,20 @@ impl Default for CropGeometry {
     }
 }
 
+/// The shape a crop takes when [`CropGeometry::refit`] moves it to an image of another shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefitShape {
+    /// No aspect lock: the uncropped image (straightened or not) becomes the whole new image; any
+    /// other crop keeps its pixel aspect ratio.
+    Free,
+    /// An aspect ratio lock: the crop keeps its pixel aspect ratio, also when it is the whole image.
+    Locked,
+    /// Locked to the image's own shape ("Original"): the crop takes the new image's aspect ratio.
+    Photo,
+    /// "Original" with the axes swapped: turn the new image's aspect ratio too.
+    TurnedPhoto,
+}
+
 impl CropGeometry {
     pub fn is_identity(&self) -> bool {
         self.angle == 0.0 && self.rect == Rect::UNIT
@@ -92,7 +106,7 @@ impl CropGeometry {
         for i in 1..=32 {
             let t = i as f64 / 32.0;
             let nc = r.center().lerp(c, t);
-            let cand = CropGeometry { rect: Rect::from_center(nc, r.width(), r.height()).scale(1.0 / w, 1.0 / h), angle: self.angle };
+            let cand = CropGeometry { rect: normalized(Rect::from_center(nc, r.width(), r.height()), w, h), angle: self.angle };
             if cand.is_within_image(w, h) {
                 return cand;
             }
@@ -102,7 +116,7 @@ impl CropGeometry {
         let s = max_inscribed_scale(w, h, self.angle, r.width(), r.height());
         let nr = Rect::from_center(c, r.width() * s, r.height() * s);
         let _ = best;
-        let out = CropGeometry { rect: nr.scale(1.0 / w, 1.0 / h), angle: self.angle };
+        let out = CropGeometry { rect: normalized(nr, w, h), angle: self.angle };
         if [out.rect.x0, out.rect.y0, out.rect.x1, out.rect.y1].iter().all(|v| v.is_finite()) {
             return out;
         }
@@ -173,6 +187,92 @@ impl CropGeometry {
         CropGeometry { rect: Rect::from_center(f.center(), f.width() * s, f.height() * s).scale(1.0 / w, 1.0 / h), angle: angle_deg }
     }
 
+    /// This crop, made on a `from` (w, h) image, for an image of size `to` (pasting or syncing a crop,
+    /// as Lightroom does): the same crop when the two have the same shape. Otherwise the crop keeps
+    /// its angle, its size relative to the largest crop of its aspect, and its centre (in normalized
+    /// coordinates) as far as the turned image allows (a crop that would stick out is moved in, so a
+    /// straightened crop off the centre can move), and takes the shape `shape` gives it: its own pixel
+    /// aspect ratio, or the new image's in either orientation. It is no smaller than the
+    /// smallest crop allowed there ([`MIN_CROP_FRACTION`]), where a crop of that shape can be. Invalid sizes or a crop of no
+    /// size, keep the crop as it is.
+    pub fn refit(&self, (fw, fh): (f64, f64), (tw, th): (f64, f64), shape: RefitShape) -> CropGeometry {
+        if ![fw, fh, tw, th].iter().all(|v| v.is_finite() && *v > 0.0) || ((fw / fh) - (tw / th)).abs() <= 1e-6 * (tw / th) {
+            return *self;
+        }
+        let own = crop_fit_angle(fw, fh, self.angle, None).rect;
+        let same = |a: Rect, b: Rect| [(a.x0, b.x0), (a.y0, b.y0), (a.x1, b.x1), (a.y1, b.y1)].iter().all(|(a, b)| (a - b).abs() < 1e-9);
+        if shape == RefitShape::Free && same(self.rect, own) {
+            return crop_fit_angle(tw, th, self.angle, None);
+        }
+        // a degenerate rect has no aspect to keep: left as it is (the render copes with it)
+        let Some(aspect) = self.px_aspect(fw, fh) else {
+            return *self;
+        };
+        let new_aspect = match shape {
+            RefitShape::Photo => tw / th,
+            RefitShape::TurnedPhoto => th / tw,
+            RefitShape::Locked | RefitShape::Free => aspect,
+        };
+        self.refit_with(fw, fh, tw, th, aspect, new_aspect)
+    }
+
+    /// This crop, made on a `from` (w, h) image, for an image of size `to` with the pixel aspect
+    /// ratio `ratio` (an aspect lock the image keeps of its own): it keeps its angle, its size
+    /// relative to the largest crop of its aspect, and its centre as far as the turned image allows,
+    /// as [`CropGeometry::refit`] does. The same crop when it has that ratio on an image of the same
+    /// shape; invalid sizes or ratio, or a crop of no size, keep the crop as it is.
+    pub fn refit_aspect(&self, (fw, fh): (f64, f64), (tw, th): (f64, f64), ratio: f64) -> CropGeometry {
+        if ![fw, fh, tw, th, ratio].iter().all(|v| v.is_finite() && *v > 0.0) {
+            return *self;
+        }
+        let Some(aspect) = self.px_aspect(fw, fh) else {
+            return *self;
+        };
+        let close = |a: f64, b: f64| (a - b).abs() <= 1e-6 * b;
+        if close(fw / fh, tw / th) && close(aspect, ratio) {
+            return *self;
+        }
+        self.refit_with(fw, fh, tw, th, aspect, ratio)
+    }
+
+    /// The crop's pixel aspect ratio on a `w × h` image; `None` for a crop of no size.
+    fn px_aspect(&self, w: f64, h: f64) -> Option<f64> {
+        let r = self.rect_px(w, h);
+        Some(r.width() / r.height()).filter(|a| a.is_finite() && *a > 0.0)
+    }
+
+    /// [`CropGeometry::refit`]'s fit: this crop, of pixel aspect `aspect` on the `fw × fh` image,
+    /// as a crop of pixel aspect `new_aspect` on the `tw × th` one.
+    fn refit_with(&self, fw: f64, fh: f64, tw: f64, th: f64, aspect: f64, new_aspect: f64) -> CropGeometry {
+        let r = self.rect_px(fw, fh);
+        let largest = crop_fit_angle(fw, fh, self.angle, Some(aspect)).rect_px(fw, fh);
+        let k = Some(r.width() / largest.width()).filter(|k| k.is_finite() && *k > 0.0).map_or(1.0, |k| k.min(1.0));
+        let t = crop_fit_angle(tw, th, self.angle, Some(new_aspect)).rect_px(tw, th);
+        // the same share of another shape's largest crop can be under the smallest crop allowed there
+        let least = MIN_CROP_FRACTION * tw.min(th) / t.width().min(t.height());
+        let k = k.max(least.min(1.0));
+        let c = self.rect.center();
+        let rect = Rect::from_center(Point::new(c.x * tw, c.y * th), t.width() * k, t.height() * k);
+        CropGeometry { rect: normalized(rect, tw, th), angle: self.angle }.moved_inside(tw, th).constrained(tw, th)
+    }
+
+    /// This crop moved the shortest way that puts it inside the rotated image, so only along an image side it sticks
+    /// out of. One too large to fit is centred on that axis, and still sticks out.
+    fn moved_inside(&self, w: f64, h: f64) -> CropGeometry {
+        if self.is_within_image(w, h) {
+            return *self;
+        }
+        let r = self.rect_px(w, h);
+        let (mid, turn) = (Point::new(w / 2.0, h / 2.0), self.angle.to_radians());
+        let (s, c) = (turn.sin().abs(), turn.cos().abs());
+        // half the crop's extent along each image side, which its centre keeps from the edges
+        let (hx, hy) = ((r.width() * c + r.height() * s) / 2.0, (r.width() * s + r.height() * c) / 2.0);
+        let keep = |v: f64, half: f64, size: f64| v.min(size - half.min(size / 2.0)).max(half.min(size / 2.0));
+        let q = Affine::rotate_about(-turn, mid).apply(r.center());
+        let q = Affine::rotate_about(turn, mid).apply(Point::new(keep(q.x, hx, w), keep(q.y, hy, h)));
+        CropGeometry { rect: normalized(Rect::from_center(q, r.width(), r.height()), w, h), angle: self.angle }
+    }
+
     /// The largest scale, at most 1, at which this crop shrunk about its own centre lies inside the
     /// rotated image; `None` when its centre is outside it.
     fn fit_scale_about_centre(&self, w: f64, h: f64) -> Option<f64> {
@@ -219,9 +319,16 @@ pub fn crop_fit_angle(w: f64, h: f64, angle_deg: f64, aspect: Option<f64>) -> Cr
     let base = Rect::new(0.0, 0.0, w, h).fit_aspect(a);
     let s = max_inscribed_scale(w, h, angle_deg, base.width(), base.height()).min(1.0);
     let r = Rect::from_center(Point::new(w / 2.0, h / 2.0), base.width() * s, base.height() * s);
+    CropGeometry { rect: normalized(r, w, h), angle: angle_deg }
+}
+
+/// The pixel rect `r` of a `w × h` image in normalized coordinates, an edge a rounding error off the image's own put on
+/// it: 4024 × (1 / 4024) is a little under 1, and the whole photo would be a crop. One pixel is a far larger step on any
+/// photo.
+fn normalized(r: Rect, w: f64, h: f64) -> Rect {
     let on_edge = |v: f64| if (v - v.round()).abs() < 1e-12 { v.round() } else { v };
     let r = r.scale(1.0 / w, 1.0 / h);
-    CropGeometry { rect: Rect::new(on_edge(r.x0), on_edge(r.y0), on_edge(r.x1), on_edge(r.y1)), angle: angle_deg }
+    Rect::new(on_edge(r.x0), on_edge(r.y0), on_edge(r.x1), on_edge(r.y1))
 }
 
 #[cfg(test)]
@@ -477,6 +584,181 @@ mod tests {
                 assert!([r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite()), "{rect:?} {angle}: {r:?}");
                 assert!(c.is_within_image(400.0, 300.0), "{rect:?} {angle}: {r:?}");
             }
+        }
+    }
+
+    #[test]
+    fn refit_keeps_the_same_crop_on_a_photo_of_the_same_shape() {
+        let c = CropGeometry { rect: Rect::new(0.1, 0.2, 0.6, 0.9), angle: 4.0 };
+        assert_eq!(c.refit((600.0, 400.0), (3000.0, 2000.0), RefitShape::Free), c);
+    }
+
+    #[test]
+    fn refit_keeps_the_crop_aspect_on_a_photo_of_another_shape() {
+        let px = |c: CropGeometry, w: f64, h: f64| c.rect_px(w, h);
+        // a square crop left of centre in a 3:2 landscape, pasted onto a 2:3 portrait
+        let sq = CropGeometry { rect: Rect::new(0.3 - 100.0 / 600.0, 0.1, 0.3 + 100.0 / 600.0, 0.6), angle: 0.0 };
+        assert!((px(sq, 600.0, 400.0).aspect() - 1.0).abs() < 1e-9);
+        let t = sq.refit((600.0, 400.0), (400.0, 600.0), RefitShape::Free);
+        let r = px(t, 400.0, 600.0);
+        assert!((r.aspect() - 1.0).abs() < 1e-9, "{r:?}");
+        // half the largest square on either photo (400 px tall there, 400 px wide here)
+        assert!((r.width() - 200.0).abs() < 1e-6, "{r:?}");
+        let (c0, c1) = (sq.rect.center(), t.rect.center());
+        assert!((c0.x - c1.x).abs() < 1e-9 && (c0.y - c1.y).abs() < 1e-9, "centred where it was: {:?}", t.rect);
+        assert!(t.is_within_image(400.0, 600.0));
+        // a 16:9 crop straightened by 8° onto a square photo stays 16:9 and inside the turned photo
+        let wide = crop_fit_angle(600.0, 400.0, 8.0, Some(16.0 / 9.0));
+        let t = wide.refit((600.0, 400.0), (500.0, 500.0), RefitShape::Free);
+        assert!((px(t, 500.0, 500.0).aspect() - 16.0 / 9.0).abs() < 1e-9);
+        assert_eq!(t.angle, 8.0);
+        assert!(t.is_within_image(500.0, 500.0));
+    }
+
+    #[test]
+    fn refit_aspect_gives_the_crop_the_ratio_where_it_was() {
+        // a square, half the largest one, high on a portrait, onto a landscape locked to 3:1: 3:1 at
+        // half the largest 3:1, where it was (it fits there, so it isn't moved in)
+        let sq = CropGeometry { rect: Rect::new(0.25, 0.2 - 1.0 / 6.0, 0.75, 0.2 + 1.0 / 6.0), angle: 0.0 };
+        let t = sq.refit_aspect((4000.0, 6000.0), (6000.0, 4000.0), 3.0);
+        let r = t.rect_px(6000.0, 4000.0);
+        let largest = crop_fit_angle(6000.0, 4000.0, 0.0, Some(3.0)).rect_px(6000.0, 4000.0);
+        assert!((r.aspect() - 3.0).abs() < 1e-9 && (r.width() - largest.width() / 2.0).abs() < 1e-6, "{r:?}");
+        let (c0, c1) = (sq.rect.center(), t.rect.center());
+        assert!((c0.x - c1.x).abs() < 1e-9 && (c0.y - c1.y).abs() < 1e-9, "centred where it was: {:?}", t.rect);
+        // on a photo of the same shape it takes the ratio too, inside the turned photo
+        let tilted = CropGeometry { angle: 4.0, ..sq };
+        let t = tilted.refit_aspect((4000.0, 6000.0), (2000.0, 3000.0), 0.8);
+        assert!((t.rect_px(2000.0, 3000.0).aspect() - 0.8).abs() < 1e-9 && t.is_within_image(2000.0, 3000.0), "{:?}", t.rect);
+        assert_eq!(sq.refit_aspect((4000.0, 6000.0), (2000.0, 3000.0), 1.0), sq, "it has the ratio already");
+        assert_eq!(sq.refit_aspect((4000.0, 6000.0), (6000.0, 4000.0), f64::NAN), sq);
+    }
+
+    /// Pasting the smallest crop onto a photo of another shape used to give one under the minimum there.
+    #[test]
+    fn refit_keeps_a_small_crop_at_or_over_the_smallest_allowed() {
+        let min = MIN_CROP_FRACTION * 4000.0 * (1.0 - 1e-9);
+        for angle in [0.0, 7.0] {
+            let small = CropGeometry { rect: Rect::new(0.49, 0.49, 0.51, 0.51), angle };
+            let r = small.rect_px(6000.0, 4000.0);
+            assert!(r.width().min(r.height()) >= min, "allowed on the photo it was drawn on: {r:?}");
+            let refitted = |t: CropGeometry, aspect: f64| {
+                let r = t.rect_px(4000.0, 6000.0);
+                assert!(r.width().min(r.height()) >= min && (r.aspect() - aspect).abs() < 1e-9, "{angle}°, {aspect}: {r:?}");
+                assert!(t.is_within_image(4000.0, 6000.0));
+            };
+            refitted(small.refit((6000.0, 4000.0), (4000.0, 6000.0), RefitShape::Free), 1.5);
+            refitted(small.refit((6000.0, 4000.0), (4000.0, 6000.0), RefitShape::Photo), 2.0 / 3.0);
+            refitted(small.refit_aspect((6000.0, 4000.0), (4000.0, 6000.0), 3.0), 3.0);
+        }
+        // a ratio so wide that its largest crop is under the minimum takes that largest one
+        let sliver = CropGeometry { rect: Rect::new(0.25, 0.5, 0.75, 0.505), angle: 0.0 };
+        let t = sliver.refit((6000.0, 4000.0), (4000.0, 6000.0), RefitShape::Free);
+        assert!((t.rect.width() - 1.0).abs() < 1e-9 && t.is_within_image(4000.0, 6000.0), "{:?}", t.rect);
+    }
+
+    #[test]
+    fn refit_of_an_uncropped_photo_is_the_whole_new_photo() {
+        assert_eq!(CropGeometry::default().refit((600.0, 400.0), (400.0, 600.0), RefitShape::Free), CropGeometry::default());
+        let straight = crop_fit_angle(600.0, 400.0, 5.0, None);
+        assert_eq!(straight.refit((600.0, 400.0), (400.0, 600.0), RefitShape::Free), crop_fit_angle(400.0, 600.0, 5.0, None));
+    }
+
+    fn near(a: Rect, b: [f64; 4]) -> bool {
+        [a.x0, a.y0, a.x1, a.y1].iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6)
+    }
+
+    #[test]
+    fn refit_keeps_a_locked_aspect_also_on_the_whole_photo() {
+        // 3:2 chosen on a 3:2 photo is the whole photo; on a 2:3 one it is a centred 3:2 band
+        let t = CropGeometry::default().refit((6000.0, 4000.0), (4000.0, 6000.0), RefitShape::Locked);
+        assert!(near(t.rect, [0.0, 1.0 / 3.6, 1.0, 1.0 - 1.0 / 3.6]), "{:?}", t.rect);
+        assert!((t.rect_px(4000.0, 6000.0).aspect() - 1.5).abs() < 1e-9);
+        // straightened as well: the largest 3:2 crop at that angle
+        let straight = crop_fit_angle(600.0, 400.0, 5.0, None);
+        let t = straight.refit((600.0, 400.0), (400.0, 600.0), RefitShape::Locked);
+        let want = crop_fit_angle(400.0, 600.0, 5.0, Some(1.5));
+        assert!(t.angle == 5.0 && near(t.rect, [want.rect.x0, want.rect.y0, want.rect.x1, want.rect.y1]), "{t:?} vs {want:?}");
+    }
+
+    #[test]
+    fn refit_of_an_original_lock_takes_the_new_photos_shape() {
+        assert_eq!(CropGeometry::default().refit((600.0, 400.0), (400.0, 600.0), RefitShape::Photo), CropGeometry::default());
+        // half the photo, 3:2, centred left of the middle: half the portrait, 2:3, centred there too
+        let c = CropGeometry { rect: Rect::from_center(Point::new(0.4, 0.5), 0.5, 0.5), angle: 0.0 };
+        let t = c.refit((600.0, 400.0), (400.0, 600.0), RefitShape::Photo);
+        assert!(near(t.rect, [0.15, 0.25, 0.65, 0.75]), "{:?}", t.rect);
+    }
+
+    /// An edge carried onto the new photo's own edge is exactly on it, whatever the size rounds to: a last bit less
+    /// counts as a crop. One pixel short of the edge is a real crop, also on a very large photo.
+    #[test]
+    fn refit_puts_an_edge_on_the_new_photos_edge_and_keeps_one_a_pixel_short() {
+        let from = (6000.0, 4000.0);
+        // the left half, full height: a narrower photo gets its full width, moved in from the left
+        let left = CropGeometry { rect: Rect::new(0.0, 0.0, 0.5, 1.0), angle: 0.0 };
+        for w in (40..12_000).step_by(37).map(f64::from).chain([4024.0, 6048.0]) {
+            for h in [(w * 0.7).round(), (w * 1.6).round(), 4024.0, 6048.0] {
+                assert_eq!(CropGeometry::default().refit(from, (w, h), RefitShape::Photo), CropGeometry::default(), "{w}x{h}");
+                assert_eq!(CropGeometry::default().refit_aspect(from, (w, h), w / h), CropGeometry::default(), "{w}x{h}");
+                let over = CropGeometry { rect: Rect::new(-0.1, -0.1, 1.1, 1.1), angle: 0.0 };
+                assert_eq!(over.constrained(w, h), CropGeometry::default(), "{w}x{h}");
+                let r = left.refit(from, (w, h), RefitShape::Locked).rect;
+                let (full_width, full_height) = (w / h <= 0.75, w / h >= 0.75);
+                assert!(!full_width || (r.x0, r.x1) == (0.0, 1.0), "{w}x{h}: {r:?}");
+                assert!(!full_height || (r.y0, r.y1) == (0.0, 1.0), "{w}x{h}: {r:?}");
+            }
+        }
+        let (w, h) = (65_000.0, 43_000.0);
+        let short = CropGeometry { rect: Rect::new(0.0, 0.0, 1.0 - 1.0 / w, 1.0 - 1.0 / h), angle: 0.0 };
+        let r = short.refit((w, h), (h, w), RefitShape::Photo).rect_px(h, w);
+        assert!(r.x1 < h - 0.5 && r.y1 < w - 0.5, "{r:?}");
+    }
+
+    #[test]
+    fn refit_moves_a_turned_crop_off_the_centre_inside_the_new_photo() {
+        // a square turned 20° left of centre: kept square and turned, but moved in to fit
+        let c = CropGeometry { rect: Rect::new(0.1, 0.2, 0.5, 0.8), angle: 20.0 };
+        assert!((c.rect_px(600.0, 400.0).aspect() - 1.0).abs() < 1e-9);
+        let t = c.refit((600.0, 400.0), (400.0, 600.0), RefitShape::Free);
+        assert_eq!(t.angle, 20.0);
+        assert!((t.rect_px(400.0, 600.0).aspect() - 1.0).abs() < 1e-9, "{:?}", t.rect);
+        assert!(t.is_within_image(400.0, 600.0), "{:?}", t.rect);
+        let x = t.rect.center().x;
+        assert!(x > c.rect.center().x && x < 0.5, "moved in, not to the middle: {:?}", t.rect);
+    }
+
+    /// A crop that sticks out on one side moves only there, and only up to the edge.
+    #[test]
+    fn refit_moves_a_crop_only_on_the_side_it_sticks_out_of() {
+        let (from, to) = ((600.0, 400.0), (400.0, 600.0));
+        let center = |c: CropGeometry, (w, h): (f64, f64)| {
+            let back = Affine::rotate_about(-c.angle.to_radians(), Point::new(w / 2.0, h / 2.0));
+            back.apply(c.rect_px(w, h).center())
+        };
+        // a square against the top left corner
+        let c = CropGeometry { rect: Rect::new(0.0, 0.0, 0.5, 0.75), angle: 0.0 };
+        let t = c.refit(from, to, RefitShape::Free);
+        assert_eq!(t.rect.x0, 0.0);
+        assert!((t.rect.center().y - c.rect.center().y).abs() < 1e-9, "{t:?}");
+        // the same on a turned photo, along its own sides
+        let c = CropGeometry { rect: Rect::new(0.1, 0.2, 0.5, 0.8), angle: 8.0 };
+        let t = c.refit(from, to, RefitShape::Free);
+        let wanted = CropGeometry { rect: Rect::from_center(c.rect.center(), t.rect.width(), t.rect.height()), angle: 8.0 };
+        assert!(!wanted.is_within_image(to.0, to.1) && t.is_within_image(to.0, to.1), "{t:?}");
+        let (was, now) = (center(wanted, to), center(t, to));
+        assert!(now.x > was.x && (now.y - was.y).abs() < 1e-6, "{was:?} {now:?}");
+        let nearer = CropGeometry { rect: t.rect.translate(Vec2::new(-0.5 / to.0, 0.0)), angle: 8.0 };
+        assert!(!nearer.is_within_image(to.0, to.1), "it stops at the edge: {t:?}");
+    }
+
+    #[test]
+    fn refit_survives_degenerate_crops_and_sizes() {
+        let flat = CropGeometry { rect: Rect::new(0.0, 0.5, 1.0, 0.5), angle: 0.0 };
+        assert_eq!(flat.refit((600.0, 400.0), (400.0, 600.0), RefitShape::Free), flat);
+        let c = CropGeometry { rect: Rect::new(0.1, 0.1, 0.5, 0.5), angle: 0.0 };
+        for (from, to) in [((0.0, 400.0), (400.0, 600.0)), ((600.0, 400.0), (f64::NAN, 600.0)), ((600.0, 400.0), (400.0, f64::INFINITY))] {
+            assert_eq!(c.refit(from, to, RefitShape::Free), c);
         }
     }
 }

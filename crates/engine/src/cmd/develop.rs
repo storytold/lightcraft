@@ -8,7 +8,7 @@ use lightcraft_geom::{CropGeometry, CropHandle, MIN_CROP_FRACTION, Point, Rect, 
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, bool_or, cmd, f64_or, f64_req, has_active, has_clipboard, has_selection, index_req, ok, opt_crop, str_param};
-use crate::{Result, Session, media::SourceLevel, wb_sample};
+use crate::{Result, Session, SettingsClipboard, media::SourceLevel, wb_sample};
 
 /// The optional `size` of the White Balance Selector's sample ([`wb_sample`]).
 fn size_param(p: &Value, c: &str) -> Result<usize> {
@@ -143,12 +143,17 @@ pub(crate) struct PasteItems {
     pub(crate) failed: super::negative::NotMeasured,
 }
 
-/// Prepare the settings `partial` gives each of `ids` for a paste or sync.
+/// Prepare the settings `partial` gives each of `ids` for a paste or sync, the groups taken from a photo `from` in
+/// size (as oriented). A pasted crop keeps its shape on a photo of another shape, as in Lightroom
+/// ([`lightcraft_develop::Crop::refit`]); without both sizes it is pasted as it is. Each photo's size is taken with the
+/// pasted orientation (the Crop group carries it). `upright` is the photo itself, for its Upright correction
+/// ([`crate::upright_transfer::settle`]).
 pub(crate) fn paste_items(
     s: &mut Session,
     ids: &[PhotoId],
     source: Option<&str>,
     partial: &Value,
+    from: Option<(f64, f64)>,
     upright: Option<&crate::upright_transfer::UprightSource>,
 ) -> PasteItems {
     // (a profile made for another camera than a photo's stays off it: `source` is the profile of the photo the
@@ -165,6 +170,11 @@ pub(crate) fn paste_items(
             if kept_own {
                 kept_profiles.insert(*id);
             }
+            if partial.get("crop").is_some()
+                && let (Some(from), Some(dims)) = (from, s.oriented_dims(*id, d.orientation))
+            {
+                d.crop = d.crop.refit(from, dims);
+            }
             Some((*id, s.fit_carried_crop(*id, d, partial)))
         })
         .collect();
@@ -172,7 +182,8 @@ pub(crate) fn paste_items(
     PasteItems { settings, kept_profiles, failed }
 }
 
-/// The ops that put the settings `partial` names on `ids` (a paste or a sync). A conversion that comes without its
+/// The ops that put the settings `partial` names on `ids` (a paste or a sync), taken from a photo `from` in size (as
+/// oriented), so a pasted crop is refitted to each photo's shape ([`paste_items`]). A conversion that comes without its
 /// measurement onto a photo with none is measured on that photo's own scan ([`super::negative::measure_unmeasured`]);
 /// the photos that could not be measured are returned with the reason.
 fn paste_ops(
@@ -180,10 +191,11 @@ fn paste_ops(
     ids: &[PhotoId],
     source: Option<&str>,
     partial: &Value,
+    from: Option<(f64, f64)>,
     label: &str,
     upright: Option<&crate::upright_transfer::UprightSource>,
 ) -> (Vec<Op>, super::negative::NotMeasured) {
-    let PasteItems { settings, kept_profiles, failed } = paste_items(s, ids, source, partial, upright);
+    let PasteItems { settings, kept_profiles, failed } = paste_items(s, ids, source, partial, from, upright);
     let supplied = crate::Supplied::of_partial(partial);
     // (a photo the camera rule leaves as it was, its own profile kept by this carry, gets no History entry)
     let ops = settings.into_iter().filter_map(|(id, d)| s.develop_op_carried(id, d, label, supplied, kept_profiles.contains(&id))).collect();
@@ -323,11 +335,14 @@ fn suggestion_lock(s: &Session, id: PhotoId, p: &Value, guard: &Value) -> Result
     if p.get("angle").is_some() || !p.get("rect").and_then(Value::as_array).is_some_and(|r| r.len() == 4 && r.iter().all(Value::is_number)) {
         return Err(bad(CMD, "pass the complete crop suggestion without changing its angle"));
     }
+    let (w, h) = crop_dims(s, id);
     match p.get("initialAspect") {
         None => Ok(None),
+        Some(Value::String(a)) if a == "original" => Ok(Some(lightcraft_develop::Crop::original_aspect(w, h))),
+        // as with `crop.aspect`, a ratio given in numbers is a fixed one, also when they are the photo's own size
         Some(v) => match numbers(Some(v)).as_deref() {
-            Some(&[w, h]) => aspect_tuple(CMD, w, h).map(Some),
-            _ => Err(bad(CMD, "initialAspect needs a width and height")),
+            Some(&[x, y]) => aspect_tuple(CMD, x, y).map(|a| Some(lightcraft_develop::Crop::fixed_aspect(a, w, h))),
+            _ => Err(bad(CMD, "initialAspect needs a width and height, or \"original\"")),
         },
     }
 }
@@ -445,12 +460,14 @@ fn numbers(v: Option<&Value>) -> Option<Vec<f64>> {
 /// extreme (beyond 20:1) shapes, which would give an empty or unusable crop.
 pub(crate) fn aspect_tuple(c: &str, x: f64, y: f64) -> Result<(u32, u32)> {
     let ratio = x / y;
+    let limit = lightcraft_geom::MAX_RATIO * (1.0 + 1e-9);
     if !(x.is_finite()
         && y.is_finite()
         && x > 0.0
         && y > 0.0
         && ratio.is_finite()
-        && (1.0 / lightcraft_geom::MAX_RATIO..=lightcraft_geom::MAX_RATIO).contains(&ratio))
+        // with slack for the division: 0.01 / 0.2, the lock (1, 20) in numbers, comes out just under 1/20
+        && (1.0 / limit..=limit).contains(&ratio))
     {
         return Err(bad(c, "aspect needs two positive numbers with a ratio between 1:20 and 20:1"));
     }
@@ -1475,7 +1492,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Apply Crop Suggestion",
             [],
             None,
-            "{rect, suggestionFor, kept?, initialAspect?: [width, height]} from crop.suggest. Applies to a single photo. An optional initial aspect locks a previously untouched crop.",
+            "{rect, suggestionFor, kept?, initialAspect?: [width, height]|\"original\"} from crop.suggest. Applies to a single photo. An optional initial aspect locks a previously untouched crop: to that ratio, or with \"original\" to the photo's own shape.",
             has_active,
             |s, p| {
                 if p.get("suggestionFor").is_none() {
@@ -1716,18 +1733,20 @@ pub fn specs() -> Vec<CommandSpec> {
                         Ok(())
                     });
                 }
+                // a ratio given in numbers is a fixed one, also when they are the photo's own size
+                let given = |x: f64, y: f64| aspect_tuple("crop.aspect", x, y).map(|a| lightcraft_develop::Crop::fixed_aspect(a, w, h));
                 let aspect = match p.get("aspect") {
                     Some(Value::String(a)) if a == "toggle" => None,
                     Some(Value::String(a)) if a == "free" => None,
-                    Some(Value::String(a)) if a == "original" => Some(((w * 100.0) as u32, (h * 100.0) as u32)),
+                    Some(Value::String(a)) if a == "original" => Some(lightcraft_develop::Crop::original_aspect(w, h)),
                     Some(Value::String(a)) => {
                         let (x, y) = a.split_once('x').ok_or_else(|| bad("crop.aspect", "use WxH"))?;
                         let (x, y): (f64, f64) =
                             (x.parse().map_err(|_| bad("crop.aspect", "bad number"))?, y.parse().map_err(|_| bad("crop.aspect", "bad number"))?);
-                        Some(aspect_tuple("crop.aspect", x, y)?)
+                        Some(given(x, y)?)
                     }
                     Some(v @ Value::Array(_)) => match numbers(Some(v)).as_deref() {
-                        Some(&[x, y]) => Some(aspect_tuple("crop.aspect", x, y)?),
+                        Some(&[x, y]) => Some(given(x, y)?),
                         _ => return Err(bad("crop.aspect", "use [w, h] with two numbers")),
                     },
                     _ => return Err(bad("crop.aspect", "missing aspect")),
@@ -1874,9 +1893,11 @@ pub fn specs() -> Vec<CommandSpec> {
                 if let Some(g) = groups_param(p, c)? {
                     s.copy_groups = g;
                 }
-                let d = s.develop_of(id).unwrap_or_default();
-                s.clipboard = Some(lightcraft_develop::extract_groups(&d, &s.copy_groups));
-                s.clipboard_source = s.catalog.photo(id).map(|p| crate::upright_transfer::source_of(p, &d, &s.library_identity));
+                // the whole settings: Paste Selected can paste a group the copy left out (#3056)
+                let settings = s.develop_of(id).unwrap_or_default();
+                let dims = s.oriented_dims(id, settings.orientation);
+                s.clipboard_source = s.catalog.photo(id).map(|p| crate::upright_transfer::source_of(p, &settings, &s.library_identity));
+                s.clipboard = Some(SettingsClipboard::new(settings, dims));
                 Ok(json!({"groups": s.copy_groups}))
             }
         ),
@@ -1894,10 +1915,11 @@ pub fn specs() -> Vec<CommandSpec> {
                 let groups = groups_param(p, c)?.unwrap_or_else(|| s.copy_groups.clone());
                 let prev_settings = s.develop_of(prev).unwrap_or_default();
                 let partial = lightcraft_develop::extract_groups(&prev_settings, &groups);
+                let dims = s.oriented_dims(prev, prev_settings.orientation);
                 let prev_profile = prev_settings.profile.id.clone();
                 let ids: Vec<PhotoId> = s.targets(p)?.into_iter().filter(|id| *id != prev).collect();
                 let source = s.catalog.photo(prev).map(|ph| crate::upright_transfer::source_of(ph, &prev_settings, &s.library_identity));
-                let mut out = s.paste_settings(&ids, Some(&prev_profile), partial, "Paste from Previous", source.as_ref())?;
+                let mut out = s.paste_settings(&ids, Some(&prev_profile), partial, dims, "Paste from Previous", source.as_ref())?;
                 out["from"] = json!(prev.0);
                 Ok(out)
             }
@@ -1907,21 +1929,17 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste Edit Settings",
             ["Edit"],
             Some("Cmd+V"),
-            "{ids?, groups?: [settingsGroup] (paste only these of the copied groups)} → {changed, notMeasured?: [{id, reason}], keptOwnProfile?: photos that kept their own profile and Amount, the carried one being made for another camera} (a Convert Negative pasted without Negative Measurement measures a target that has none on its own scan; one that can't be measured is listed); copied Object/Describe masks are recomputed on each destination (SAM 3 required); successive app pastes queue captured targets/settings and return {pending, changed: 0, targets, queued, task}",
+            "{ids?, groups?: [settingsGroup] (default: the groups chosen when copying; any group of the copied photo, Paste Selected Settings)} → {changed, notMeasured?: [{id, reason}], keptOwnProfile?: photos that kept their own profile and Amount, the carried one being made for another camera} (a Convert Negative pasted without Negative Measurement measures a target that has none on its own scan; one that can't be measured is listed); copied Object/Describe masks are recomputed on each destination (SAM 3 required); successive app pastes queue captured targets/settings and return {pending, changed: 0, targets, queued, task}",
             has_clipboard,
             |s, p| {
                 let c = "develop.paste";
-                let mut clip = s.clipboard.clone().unwrap_or_default();
-                if let Some(only) = groups_param(p, c)? {
-                    // the clipboard holds whole groups: rebuild it with just the chosen (copied) ones
-                    let only: Vec<_> = only.into_iter().filter(|g| s.copy_groups.contains(g)).collect();
-                    let full = lightcraft_develop::apply_partial(&DevelopSettings::default(), &clip, 1.0);
-                    clip = lightcraft_develop::extract_groups(&full, &only);
-                }
+                let clip = s.clipboard.clone().ok_or_else(|| bad(c, "no settings copied"))?;
+                let groups = groups_param(p, c)?.unwrap_or_else(|| s.copy_groups.clone());
+                let partial = lightcraft_develop::extract_groups(clip.settings(), &groups);
                 let ids = s.targets(p)?;
                 // copied in another library: its photo ids say nothing about this one's
                 let source = s.clipboard_source.clone().filter(|from| from.taken_in(&s.library_identity));
-                s.paste_settings(&ids, None, clip, "Paste Settings", source.as_ref())
+                s.paste_settings(&ids, None, partial, clip.dims(), "Paste Settings", source.as_ref())
             }
         ),
         cmd!(
@@ -1937,9 +1955,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 let groups = groups_param(p, c)?.unwrap_or_else(SettingsGroup::default_copy);
                 let d = s.develop_of(id).unwrap_or_default();
                 let partial = lightcraft_develop::extract_groups(&d, &groups);
+                let dims = s.oriented_dims(id, d.orientation);
                 let ids: Vec<PhotoId> = s.selection.ids.clone().into_iter().filter(|x| *x != id).collect();
                 let source = s.catalog.photo(id).map(|ph| crate::upright_transfer::source_of(ph, &d, &s.library_identity));
-                let (ops, failed) = paste_ops(s, &ids, Some(&d.profile.id), &partial, "Sync Settings", source.as_ref());
+                let (ops, failed) = paste_ops(s, &ids, Some(&d.profile.id), &partial, dims, "Sync Settings", source.as_ref());
                 let n = ops.len();
                 // nothing to change: no empty undo step, which would clear the redo history
                 if n > 0 {
@@ -2057,6 +2076,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 let amount = f64_or(p, "amount", 100.0).clamp(0.0, 200.0) / 100.0;
                 // `id` names the preset here: the photos are `ids`, else the selection
                 let ids = s.targets(&json!({"ids": p.get("ids")}))?;
+                // a preset's crop is applied as stored: it has no source photo whose shape a refit
+                // could start from (unlike Paste and Sync, issue #3056)
                 let (mut ops, mut kept_noop) = (Vec::new(), false);
                 let (mut kept, mut masks_skipped) = (0usize, 0usize);
                 // a preset that names white balance numbers and no mode, applied to a photo on Auto: the numbers are set (Auto

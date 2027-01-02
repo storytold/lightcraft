@@ -1616,7 +1616,7 @@ fn a_new_conversion_keeps_the_scenes_color() {
         ("develop.negative", json!({}), true),
         ("develop.negativePick", json!({"x": 0.5, "y": 0.5}), true),
         ("preset.apply", json!({"id": "user.film"}), false),
-        ("develop.paste", json!({}), true),
+        ("develop.paste", json!({"groups": ["convertNegative"]}), true),
     ];
     for (command, params, measures) in starts {
         let mut s = cast_scan();
@@ -1628,7 +1628,8 @@ fn a_new_conversion_keeps_the_scenes_color() {
             favorite: false,
             builtin: false,
         });
-        s.clipboard = Some(json!({"negative": {"enabled": true, "preset": "Portra 400"}}));
+        let copied = lightcraft_develop::DevelopSettings::default().merged(&json!({"negative": {"enabled": true, "preset": "Portra 400"}})).unwrap();
+        s.clipboard = Some(crate::SettingsClipboard::new(std::sync::Arc::new(copied), None));
         s.execute(command, &params).unwrap();
         let n = negative(&s);
         assert!(n.enabled && !n.measure_neutral, "{command}: {n:?}");

@@ -39,7 +39,8 @@ fn tinted() -> Session {
 #[test]
 fn paste_carries_a_wheel_to_another_in_one_undo_step() {
     let mut s = tinted();
-    s.clipboard = Some(json!({"light": {}}));
+    let copied = crate::SettingsClipboard::new(Default::default(), None);
+    s.clipboard = Some(copied.clone());
     let before = grading(&s);
     assert!(!enabled(&s, "grading.pasteWheel"));
     let undo = s.undo.len();
@@ -49,7 +50,7 @@ fn paste_carries_a_wheel_to_another_in_one_undo_step() {
     s.execute("grading.pasteWheel", &json!({"wheel": "highlights"})).unwrap();
     assert_eq!(grading(&s), ColorGrading { highlights: before.shadows, ..before });
     assert_eq!(s.undo.len(), undo + 1);
-    assert_eq!(s.clipboard, Some(json!({"light": {}})), "copied develop settings stay");
+    assert_eq!(s.clipboard, Some(copied), "copied develop settings stay");
     // the same values again: nothing to record
     s.execute("grading.pasteWheel", &json!({"wheel": "highlights"})).unwrap();
     assert_eq!(s.undo.len(), undo + 1);

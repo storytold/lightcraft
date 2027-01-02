@@ -275,6 +275,25 @@
 - Guided Upright doesn't come across yet (Lightroom's guides aren't read), and the import report says so. The
   report no longer lists Lightroom's Upright analysis fields as adjustments that weren't imported.
 
+### Paste Selected Settings pastes the crop and Remove
+- Copy Edit Settings still leaves Crop, Masking, Remove, Red Eye and Lens Blur out by default, so a plain Paste
+  doesn't change them. Ticking one of them in Paste Selected Settings (⇧⌘V) now pastes it from the copied photo;
+  before, a group the copy had left out was silently skipped.
+- A crop pasted, pasted from the previous photo, synced or carried by Auto Sync onto a photo of another shape keeps its
+  aspect ratio, angle and relative size instead of being stretched, and stays centred where it was as far as the photo
+  allows (one that would stick out moves in only from that side, to the edge). A locked ratio such as 3:2
+  is kept even when it crops nothing on the copied photo; an Original lock takes the new photo's own shape. On a photo
+  of the same shape the crop is pasted as it is. Presets apply their crop as stored. Auto Sync carries a new crop
+  rectangle or angle as the two together, refitted the same way except on a photo with an aspect lock of its own
+  (below), and leaves that lock unless you changed it. A new lock on its own is fitted to each photo's crop, unless
+  the crop already has that shape.
+
+### Auto Sync keeps each photo's crop to its own aspect lock
+- When Auto Sync carries a new crop rectangle or angle, but not a new aspect lock, to a photo with a lock of its own,
+  the crop now takes that lock's ratio, at the same angle and relative size and centred where the active crop is as
+  far as the photo allows. Before, it took the active crop's shape while the photo stayed locked to another ratio
+  (issue #6238).
+
 ### Export shows the file size before you export
 - The Export dialog says how large the export will be, next to the number of photos, in every format. For one photo it is the size the file will have with the
   settings chosen. For several, up to eight spread through them are exported in memory and the rest projected from those. It is worked out in the background a moment after

@@ -37,7 +37,8 @@ fn prepare_paste_partial(partial: &mut Value) -> Result<usize> {
 
 impl Session {
     /// Paste `partial` onto `ids`. `source` is the profile of the photo the settings come from, when known
-    /// ([`Session::carried_onto`]); `upright` the photo itself, for its Upright correction
+    /// ([`Session::carried_onto`]), `from` its size as oriented, which refits a pasted crop to each photo's shape
+    /// ([`crate::cmd::paste_items`]), and `upright` the photo itself, for its Upright correction
     /// ([`crate::upright_transfer::settle`]). The reply is `{changed}` with the photos a conversion could not be measured on
     /// (`notMeasured`).
     pub(crate) fn paste_settings(
@@ -45,6 +46,7 @@ impl Session {
         ids: &[PhotoId],
         source: Option<&str>,
         mut partial: Value,
+        from: Option<(f64, f64)>,
         label: &str,
         upright: Option<&crate::upright_transfer::UprightSource>,
     ) -> Result<Value> {
@@ -62,7 +64,7 @@ impl Session {
         if copied_ai > 0 {
             self.check_paste_queue(ids, copied_ai)?;
         }
-        let paste = crate::cmd::paste_items(self, ids, source, &partial, upright);
+        let paste = crate::cmd::paste_items(self, ids, source, &partial, from, upright);
         let supplied = crate::Supplied::of_partial(&partial);
         // Settings that did not include Masking must not recompute or discard existing masks.
         if copied_ai == 0 || paste.settings.is_empty() {

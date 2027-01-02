@@ -1366,6 +1366,69 @@ fn auto_sync_in_every_frame() {
     assert_eq!(cases, 1024);
 }
 
+/// One transfer that carries a crop and the Geometry group together (issues #3056 and #205): the
+/// crop is refitted to the shape the target has afterwards, and the Upright correction stays the
+/// target's own on another file or comes over on a copy of the same file, in the target's frame
+/// either way. Paste takes both groups from a copy that left them out.
+#[test]
+fn a_crop_and_an_upright_transferred_together_each_fit_the_target() {
+    use lightcraft_catalog::PhotoId;
+    let (mine, theirs, edited) = (matrix(SLOTS[1]), matrix(SLOTS[2]), matrix(SLOTS[4]));
+    // a square on the 60 × 40 file, in the frame of the turn `user`
+    let square = |user: Orientation| if user.swaps_axes() { [0.2, 0.1, 0.8, 0.5] } else { [0.1, 0.2, 0.5, 0.8] };
+    for command in ["develop.paste", "develop.sync", "develop.pastePrevious", "auto sync"] {
+        for same_file in [false, true] {
+            for ua in TURNS {
+                for ub in TURNS {
+                    let case = format!("{command}, same file {same_file}, {ua:?} -> {ub:?}");
+                    let a = sweep_photo(1, "/both/a.jpg", Orientation::Normal, ua, mine);
+                    let (path, fb, own) =
+                        if same_file { ("/both/a.jpg", Orientation::Normal, mine) } else { ("/both/b.jpg", Orientation::Rotate90, theirs) };
+                    let mut b = sweep_photo(2, path, fb, ub, own);
+                    b.copy_of = same_file.then_some(PhotoId(1));
+                    let mut s = Session::new();
+                    s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(a) }).unwrap();
+                    s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(b) }).unwrap();
+                    let [x0, y0, x1, y1] = square(ua);
+                    let edit = json!({"settings": {
+                        "crop": {"geometry": {"rect": {"x0": x0, "y0": y0, "x1": x1, "y1": y1}}},
+                        "geometry": {"vertical": 12.0, "upright_transform": oracle(Orientation::Normal, ua, edited)},
+                    }});
+                    let auto = command == "auto sync";
+                    s.selection = if auto {
+                        crate::Selection { ids: vec![PhotoId(1), PhotoId(2)], active: Some(PhotoId(1)) }
+                    } else {
+                        crate::Selection::single(PhotoId(1))
+                    };
+                    s.auto_sync = auto;
+                    s.execute("develop.merge", &edit).unwrap();
+                    if !auto {
+                        s.execute("develop.copy", &json!({"groups": ["light"]})).unwrap();
+                        if command == "develop.sync" {
+                            s.selection = crate::Selection { ids: vec![PhotoId(1), PhotoId(2)], active: Some(PhotoId(1)) };
+                        } else {
+                            s.previous_active = Some(PhotoId(1));
+                            s.selection = crate::Selection::single(PhotoId(2));
+                        }
+                        s.execute(command, &json!({"groups": ["geometry", "crop"]})).unwrap();
+                    }
+                    let got = dev(&s, PhotoId(2));
+                    // the Crop group carries the rotation; an Auto Synced crop edit doesn't change it
+                    let user = if auto { ub } else { ua };
+                    assert_eq!(got.orientation, user, "{case}");
+                    let (w, h) = s.oriented_dims(PhotoId(2), user).unwrap();
+                    let r = got.crop.geometry.rect_px(w, h);
+                    assert!((r.aspect() - 1.0).abs() < 1e-6, "{case}: the square stays square: {r:?} of {w} × {h}");
+                    assert!(got.crop.geometry.is_within_image(w, h), "{case}: {:?}", got.crop);
+                    assert_eq!(got.geometry.vertical, 12.0, "{case}: the Transform sliders come over");
+                    let want = oracle(fb, user, if same_file { edited } else { theirs });
+                    assert!(same(got.geometry.upright_transform, want), "{case}: {:?}", got.geometry.upright_transform);
+                }
+            }
+        }
+    }
+}
+
 // ------------------------------------------------------------------ round four
 
 /// Settings JSON that states only a correction is an edit of it, even one that mirrors the current

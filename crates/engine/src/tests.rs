@@ -1596,22 +1596,605 @@ fn memory_report_counts_the_catalog_beside_the_caches() {
 }
 
 #[test]
-fn paste_selected_settings_pastes_only_chosen_copied_groups() {
+fn paste_selected_settings_pastes_any_chosen_group_of_the_copied_photo() {
     let mut s = demo();
     let ids: Vec<_> = s.visible().iter().copied().take(2).collect();
     s.execute("library.select", &json!({"ids": [ids[0].0]})).unwrap();
     s.execute("develop.set", &json!({"values": {"light.exposure": 1.0, "color.vibrance": 30, "detail.sharpenAmount": 90}})).unwrap();
     s.execute("develop.copy", &json!({"groups": ["light", "color"]})).unwrap();
-    // `detail` was not copied: asking for it pastes nothing for it
+    // `detail` was left out of the copy: Paste Selected still pastes it, and only what was chosen
     s.execute("develop.paste", &json!({"ids": [ids[1].0], "groups": ["light", "detail"]})).unwrap();
     let d = s.develop_of(ids[1]).unwrap();
     let base = lightcraft_develop::DevelopSettings::default();
     assert_eq!(d.light.exposure, 1.0);
+    assert_eq!(d.detail.sharpen_amount, 90.0);
     assert_eq!(d.color.vibrance, base.color.vibrance);
-    assert_ne!(d.detail.sharpen_amount, 90.0);
-    // without groups: everything copied
+    // without groups: the copied groups
+    s.execute("develop.reset", &json!({"ids": [ids[1].0]})).unwrap();
     s.execute("develop.paste", &json!({"ids": [ids[1].0]})).unwrap();
-    assert_eq!(s.develop_of(ids[1]).unwrap().color.vibrance, 30.0);
+    let d = s.develop_of(ids[1]).unwrap();
+    assert_eq!((d.light.exposure, d.color.vibrance), (1.0, 30.0));
+    assert_eq!(d.detail.sharpen_amount, base.detail.sharpen_amount, "a plain paste leaves out what the copy left out");
+}
+
+/// The bottom bar keys a held Copy / Paste press by the clipboard's hash, made once at Copy: the
+/// same contents hash alike wherever they were copied, and a change to the settings or the size
+/// is a different clipboard.
+#[test]
+fn settings_clipboards_hash_by_their_contents() {
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+    use std::sync::Arc;
+    let hash = |c: &crate::SettingsClipboard| BuildHasherDefault::<DefaultHasher>::default().hash_one(c);
+    let mut settings = lightcraft_develop::DevelopSettings::default();
+    settings.light.exposure = 1.0;
+    let clip = |d: &lightcraft_develop::DevelopSettings, dims| crate::SettingsClipboard::new(Arc::new(d.clone()), dims);
+    let a = clip(&settings, Some((6000.0, 4000.0)));
+    let b = clip(&settings, Some((6000.0, 4000.0)));
+    assert_eq!((&a, hash(&a)), (&b, hash(&b)), "copied twice, the same clipboard");
+    let mut brighter = settings.clone();
+    brighter.light.exposure = 1.5;
+    for other in [clip(&brighter, Some((6000.0, 4000.0))), clip(&settings, Some((4000.0, 6000.0))), clip(&settings, None)] {
+        assert_ne!(a, other);
+        assert_ne!(hash(&a), hash(&other), "{other:?}");
+    }
+}
+
+/// Two demo photos of the same shape and one of the other (landscape / portrait).
+fn photos_by_shape(s: &mut Session) -> (lightcraft_catalog::PhotoId, lightcraft_catalog::PhotoId, lightcraft_catalog::PhotoId) {
+    let vis = s.visible_cloned();
+    let portrait = |id: &lightcraft_catalog::PhotoId| s.catalog.photo(*id).is_some_and(|p| p.height > p.width);
+    let land: Vec<_> = vis.iter().copied().filter(|id| !portrait(id)).take(2).collect();
+    let tall = vis.iter().copied().find(portrait).expect("the demo library has a portrait photo");
+    (land[0], land[1], tall)
+}
+
+/// The crop of `id` in pixels of its oriented frame.
+fn crop_px(s: &Session, id: lightcraft_catalog::PhotoId) -> lightcraft_geom::Rect {
+    let p = s.catalog.photo(id).unwrap();
+    let (w, h) = if p.develop.orientation.swaps_axes() { (p.height, p.width) } else { (p.width, p.height) };
+    p.develop.crop.geometry.rect_px(w as f64, h as f64)
+}
+
+/// Issue #3056: Copy leaves crop and Remove out by default, as Lightroom does, so a plain paste
+/// doesn't carry them; ticking them in Paste Selected Settings pastes them (they used to be dropped
+/// because the clipboard held only the copied groups) onto every target, in one undo step.
+#[test]
+fn paste_selected_settings_pastes_crop_and_remove_left_out_of_the_copy() {
+    let mut s = demo();
+    let (a, b, c) = photos_by_shape(&mut s);
+    let c2 = s.visible_cloned().into_iter().find(|id| ![a, b, c].contains(id) && s.catalog.photo(*id).is_some_and(|p| p.width > p.height)).unwrap();
+    s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
+    s.execute("crop.set", &json!({"rect": [0.1, 0.2, 0.7, 0.8]})).unwrap();
+    s.execute("spot.add", &json!({"points": [[0.4, 0.5]], "size": 0.05, "mode": "heal"})).unwrap();
+    s.execute("develop.set", &json!({"values": {"light.exposure": 0.5}})).unwrap();
+    let src = (*s.develop_of(a).unwrap()).clone();
+    s.execute("develop.copy", &json!({})).unwrap();
+
+    s.execute("develop.paste", &json!({"ids": [b.0]})).unwrap();
+    let d = s.develop_of(b).unwrap();
+    assert_eq!(d.light.exposure, 0.5);
+    assert!(d.crop.geometry.is_identity() && d.spots.is_empty(), "a plain paste carries no crop or Remove: {:?}", d.crop);
+
+    let before: Vec<_> = [b, c2].iter().map(|id| (*s.develop_of(*id).unwrap()).clone()).collect();
+    let r = s.execute("develop.paste", &json!({"ids": [b.0, c2.0], "groups": ["crop", "spots"]})).unwrap();
+    assert_eq!(r["changed"], 2);
+    for id in [b, c2] {
+        let d = s.develop_of(id).unwrap();
+        assert_eq!(d.crop.geometry, src.crop.geometry, "same shape: the same crop");
+        assert_eq!(d.spots, src.spots);
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    for (id, was) in [b, c2].iter().zip(&before) {
+        assert_eq!(*s.develop_of(*id).unwrap(), *was, "one undo step takes back the whole paste");
+    }
+}
+
+/// A crop pasted (or synced) onto a photo of another shape keeps its aspect ratio, as in Lightroom,
+/// instead of its normalized rectangle (which would stretch it).
+#[test]
+fn pasted_crop_keeps_its_aspect_on_a_photo_of_another_shape() {
+    let mut s = demo();
+    let (a, _, tall) = photos_by_shape(&mut s);
+    s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
+    // a square on the 3:2 landscape (6000 × 4000 nominal)
+    s.execute("crop.set", &json!({"rect": [0.3, 0.2, 0.3 + 0.6 * 4.0 / 6.0, 0.8]})).unwrap();
+    let src = crop_px(&s, a);
+    assert!((src.aspect() - 1.0).abs() < 1e-6, "{src:?}");
+    s.execute("develop.copy", &json!({})).unwrap();
+    s.execute("develop.paste", &json!({"ids": [tall.0], "groups": ["crop"]})).unwrap();
+    let r = crop_px(&s, tall);
+    assert!((r.aspect() - 1.0).abs() < 1e-6, "the square stays square on the portrait photo: {r:?}");
+    let d = s.develop_of(tall).unwrap();
+    let (w, h) = (s.catalog.photo(tall).unwrap().width as f64, s.catalog.photo(tall).unwrap().height as f64);
+    assert!(d.crop.geometry.is_within_image(w, h));
+
+    // Sync Settings with the crop does the same
+    s.execute("develop.reset", &json!({"ids": [tall.0]})).unwrap();
+    s.execute("library.select", &json!({"ids": [a.0, tall.0], "active": a.0})).unwrap();
+    s.execute("develop.sync", &json!({"groups": ["crop"]})).unwrap();
+    let r = crop_px(&s, tall);
+    assert!((r.aspect() - 1.0).abs() < 1e-6, "sync: {r:?}");
+}
+
+/// The smallest crop, carried to a photo of another shape, isn't under the smallest one `crop.set`
+/// allows there, and keeps its ratio.
+#[test]
+fn the_smallest_crop_carried_to_another_shape_is_one_crop_set_allows_there() {
+    for via in ["develop.paste", "develop.sync", "develop.autoSync"] {
+        let mut s = demo();
+        let (a, _, tall) = photos_by_shape(&mut s);
+        let auto = via == "develop.autoSync";
+        s.execute("library.select", &json!({"ids": [a.0, tall.0], "active": a.0})).unwrap();
+        s.execute("develop.autoSync", &json!({"on": auto})).unwrap();
+        let half = lightcraft_geom::MIN_CROP_FRACTION / 2.0;
+        s.execute("crop.set", &json!({"rect": [0.5 - half, 0.5 - half, 0.5 + half, 0.5 + half]})).unwrap();
+        match via {
+            "develop.paste" => {
+                s.execute("develop.copy", &json!({})).unwrap();
+                s.execute(via, &json!({"ids": [tall.0], "groups": ["crop"]})).unwrap();
+            }
+            "develop.sync" => drop(s.execute(via, &json!({"groups": ["crop"]})).unwrap()),
+            _ => {}
+        }
+        let (src, r) = (crop_px(&s, a), crop_px(&s, tall));
+        assert!((r.aspect() - src.aspect()).abs() < 1e-6, "{via}: {r:?} from {src:?}");
+        let rect = s.develop_of(tall).unwrap().crop.geometry.rect;
+        s.execute("develop.autoSync", &json!({"on": false})).unwrap();
+        s.execute("library.select", &json!({"ids": [tall.0]})).unwrap();
+        let set = s.execute("crop.set", &json!({"rect": [rect.x0, rect.y0, rect.x1, rect.y1]}));
+        assert!(set.is_ok(), "{via}: {r:?}: {set:?}");
+    }
+}
+
+fn near(r: lightcraft_geom::Rect, want: [f64; 4]) -> bool {
+    [r.x0, r.y0, r.x1, r.y1].iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6)
+}
+
+/// Review of #3056: a 3:2 lock chosen on a 3:2 photo crops nothing, yet it is a lock: pasted onto a
+/// portrait photo it gives a centred 3:2 crop and keeps the lock, while an "Original" lock takes the
+/// portrait's own shape (and becomes its Original lock).
+#[test]
+fn pasted_crop_keeps_an_explicit_aspect_lock_that_crops_nothing() {
+    let mut s = demo();
+    let (a, _, tall) = photos_by_shape(&mut s);
+    s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
+    s.execute("crop.aspect", &json!({"aspect": "3x2"})).unwrap();
+    let d = s.develop_of(a).unwrap();
+    assert_eq!((d.crop.geometry.rect, d.crop.aspect), (lightcraft_geom::Rect::UNIT, Some((300, 200))), "3:2 on 6000 × 4000");
+    s.execute("develop.copy", &json!({})).unwrap();
+    s.execute("develop.paste", &json!({"ids": [tall.0], "groups": ["crop"]})).unwrap();
+    let d = s.develop_of(tall).unwrap();
+    assert!(near(d.crop.geometry.rect, [0.0, 1.0 / 3.6, 1.0, 1.0 - 1.0 / 3.6]), "a centred 3:2 band: {:?}", d.crop);
+    assert_eq!(d.crop.aspect, Some((300, 200)), "the lock is kept");
+    assert!((crop_px(&s, tall).aspect() - 1.5).abs() < 1e-9);
+
+    s.execute("crop.aspect", &json!({"aspect": "original"})).unwrap();
+    assert_eq!(s.develop_of(a).unwrap().crop.aspect, Some((600_000, 400_000)));
+    s.execute("develop.copy", &json!({})).unwrap();
+    s.execute("develop.paste", &json!({"ids": [tall.0], "groups": ["crop"]})).unwrap();
+    let d = s.develop_of(tall).unwrap();
+    assert_eq!((d.crop.geometry.rect, d.crop.aspect), (lightcraft_geom::Rect::UNIT, Some((400_000, 600_000))), "Original: the whole portrait");
+
+    // a size whose edge rounds to a last bit under 1 (4024 × 1/4024): still the whole photo, not a crop
+    let odd = lightcraft_catalog::PhotoId(s.catalog.photos().map(|p| p.id.0).max().unwrap() + 1);
+    let source = lightcraft_catalog::Source::File { path: "odd.jpg".into() };
+    let photo = lightcraft_catalog::Photo::new(odd, source, "odd.jpg", "JPEG", 6048, 4024, "");
+    s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    s.execute("develop.paste", &json!({"ids": [odd.0], "groups": ["crop"]})).unwrap();
+    let photo = s.catalog.photo(odd).unwrap();
+    assert_eq!(photo.develop.crop.aspect, Some((604_800, 402_400)), "its own Original lock");
+    assert!(!photo.is_cropped(), "{:?}", photo.develop.crop);
+}
+
+/// Review of #3056: a ratio given in numbers is a fixed one also when they are the photo's own size. It
+/// stays that ratio on a photo of another shape, also carried on from a photo of exactly that size.
+#[test]
+fn a_ratio_of_a_photos_own_size_stays_that_ratio_on_another_shape() {
+    for via in ["develop.paste", "develop.sync", "develop.autoSync"] {
+        for through_middle in [false, true] {
+            for as_text in [false, true] {
+                let mut s = demo();
+                let (a, _, tall) = photos_by_shape(&mut s);
+                let (w, h) = s.catalog.photo(a).map(|p| (p.width, p.height)).unwrap();
+                // half the size of `a`: the ratio is another photo's own size, not its own
+                let small = lightcraft_catalog::PhotoId(s.catalog.photos().map(|p| p.id.0).max().unwrap() + 1);
+                let source = lightcraft_catalog::Source::File { path: "small.jpg".into() };
+                let photo = lightcraft_catalog::Photo::new(small, source, "small.jpg", "JPEG", w / 2, h / 2, "");
+                s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+                let route = if through_middle { vec![small, a, tall] } else { vec![a, tall] };
+                let ratio = if as_text { json!(format!("{w}x{h}")) } else { json!([w, h]) };
+
+                let auto = via == "develop.autoSync";
+                s.execute(
+                    "library.select",
+                    &json!({"ids": if auto { vec![route[0].0, route[1].0] } else { vec![route[0].0] }, "active": route[0].0}),
+                )
+                .unwrap();
+                if auto {
+                    s.execute(via, &json!({"on": true})).unwrap();
+                }
+                s.execute("crop.aspect", &json!({"aspect": ratio})).unwrap();
+                if auto {
+                    s.execute(via, &json!({"on": false})).unwrap();
+                }
+                for hop in route.windows(2).skip(usize::from(auto)) {
+                    s.execute("library.select", &json!({"ids": [hop[0].0]})).unwrap();
+                    if via == "develop.sync" {
+                        s.execute("library.select", &json!({"ids": [hop[0].0, hop[1].0], "active": hop[0].0})).unwrap();
+                        s.execute(via, &json!({"groups": ["crop"]})).unwrap();
+                    } else {
+                        s.execute("develop.copy", &json!({})).unwrap();
+                        s.execute("develop.paste", &json!({"ids": [hop[1].0], "groups": ["crop"]})).unwrap();
+                    }
+                }
+                let case = format!("{via}, {ratio}, through a photo of that size: {through_middle}");
+                let own = f64::from(w) / f64::from(h);
+                let (lw, lh) = s.develop_of(tall).unwrap().crop.aspect.unwrap();
+                assert!((f64::from(lw) / f64::from(lh) - own).abs() < 1e-9, "{case}: locked to {lw}:{lh}");
+                assert!((crop_px(&s, tall).aspect() - own).abs() < 1e-6, "{case}: {:?}", crop_px(&s, tall));
+            }
+        }
+    }
+}
+
+/// The same through a crop suggestion on an untouched photo: numbers are a fixed ratio also when they are the photo's
+/// own size, and only `"original"` takes the shape of the photo it is pasted on.
+#[test]
+fn a_suggestions_initial_aspect_keeps_its_meaning_on_another_shape() {
+    let mut s = demo();
+    let (a, _, tall) = photos_by_shape(&mut s);
+    let size = |s: &Session, id| s.catalog.photo(id).map(|p| (p.width, p.height)).unwrap();
+    let (w, h) = size(&s, a);
+    let (tw, th) = size(&s, tall);
+    for (initial, want) in [(json!([w, h]), f64::from(w) / f64::from(h)), (json!("original"), f64::from(tw) / f64::from(th))] {
+        s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
+        let mut choice = s.execute("crop.suggest", &json!({"aspect": [w, h], "maxTrim": 0.65})).unwrap()["suggestions"][0].clone();
+        choice["initialAspect"] = initial.clone();
+        s.execute("crop.applySuggestion", &choice).unwrap();
+        s.execute("develop.copy", &json!({})).unwrap();
+        s.execute("develop.paste", &json!({"ids": [tall.0], "groups": ["crop"]})).unwrap();
+        let (lw, lh) = s.develop_of(tall).unwrap().crop.aspect.unwrap();
+        assert!((f64::from(lw) / f64::from(lh) - want).abs() < 1e-9, "{initial}: locked to {lw}:{lh}");
+        assert!((crop_px(&s, tall).aspect() - want).abs() < 1e-6, "{initial}: {:?}", crop_px(&s, tall));
+        for id in [a, tall] {
+            s.execute("develop.reset", &json!({"ids": [id.0]})).unwrap();
+        }
+    }
+}
+
+/// The Crop group carries the orientation: the target's shape is the one it has after the paste. A
+/// crop from a landscape photo turned upright lands as it is on another landscape photo (turned
+/// upright by the same paste), not refitted to the target's old landscape shape.
+#[test]
+fn pasted_crop_refits_to_the_orientation_it_carries() {
+    let mut s = demo();
+    let (a, b, _) = photos_by_shape(&mut s);
+    s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
+    s.execute("photo.rotateRight", &json!({"ids": [a.0]})).unwrap();
+    // a square on the upright 4000 × 6000 frame
+    s.execute("crop.set", &json!({"rect": [0.2, 0.1, 0.8, 0.5]})).unwrap();
+    let src = s.develop_of(a).unwrap();
+    assert!(src.orientation.swaps_axes());
+    assert!((crop_px(&s, a).aspect() - 1.0).abs() < 1e-9);
+    s.execute("develop.copy", &json!({})).unwrap();
+    s.execute("develop.paste", &json!({"ids": [b.0], "groups": ["crop"]})).unwrap();
+    let d = s.develop_of(b).unwrap();
+    assert_eq!(d.orientation, src.orientation);
+    assert_eq!(d.crop, src.crop, "same shape once turned: the crop as it is");
+}
+
+/// Paste Settings from Previous refits a crop as Paste does.
+#[test]
+fn paste_from_previous_refits_the_crop() {
+    let mut s = demo();
+    let (a, _, tall) = photos_by_shape(&mut s);
+    s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
+    s.execute("crop.set", &json!({"rect": [0.3, 0.2, 0.7, 0.8]})).unwrap();
+    s.execute("library.select", &json!({"ids": [tall.0]})).unwrap();
+    s.execute("develop.pastePrevious", &json!({"groups": ["crop"]})).unwrap();
+    let r = crop_px(&s, tall);
+    assert!((r.aspect() - 1.0).abs() < 1e-6, "the square stays square: {r:?}");
+}
+
+/// Auto Sync carries a crop as Sync Settings does: refitted to each photo's shape, not as the same
+/// normalized rectangle (which stretches it).
+#[test]
+fn auto_sync_refits_a_crop_like_sync() {
+    let crop_of_tall = |auto: bool| {
+        let mut s = demo();
+        let (a, _, tall) = photos_by_shape(&mut s);
+        s.execute("library.select", &json!({"ids": [a.0, tall.0], "active": a.0})).unwrap();
+        if auto {
+            s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+        }
+        s.execute("crop.set", &json!({"rect": [0.3, 0.2, 0.7, 0.8]})).unwrap();
+        if !auto {
+            s.execute("develop.sync", &json!({"groups": ["crop"]})).unwrap();
+        }
+        (s.develop_of(tall).unwrap().crop, crop_px(&s, tall))
+    };
+    let (synced, auto) = (crop_of_tall(false), crop_of_tall(true));
+    assert!((auto.1.aspect() - 1.0).abs() < 1e-6, "the square stays square: {:?}", auto.1);
+    assert_eq!(auto.0, synced.0);
+}
+
+#[test]
+fn auto_sync_refits_a_crop_when_only_the_lock_changes() {
+    for aspect in ["3x2", "current"] {
+        let mut s = demo();
+        let (a, _, tall) = photos_by_shape(&mut s);
+        s.execute("library.select", &json!({"ids": [a.0, tall.0], "active": a.0})).unwrap();
+        if aspect == "current" {
+            s.execute("crop.set", &json!({"rect": [0.3, 0.2, 0.7, 0.8]})).unwrap();
+        }
+        let before = s.develop_of(a).unwrap().crop.geometry;
+        s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+        s.execute("crop.aspect", &json!({"aspect": aspect})).unwrap();
+        let active = s.develop_of(a).unwrap().crop;
+        assert_eq!(active.geometry, before);
+        let target = s.develop_of(tall).unwrap().crop;
+        assert_eq!(target.aspect, active.aspect);
+        let (w, h) = target.aspect.unwrap();
+        let r = crop_px(&s, tall);
+        assert!((r.aspect() - w as f64 / h as f64).abs() < 1e-6, "{aspect}: {r:?} under {w}:{h}");
+        let c = target.geometry.rect.center();
+        let centre = lightcraft_geom::Rect::UNIT.center();
+        assert!((c.x - centre.x).abs() < 1e-6 && (c.y - centre.y).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn auto_sync_lock_only_fits_the_straightened_target() {
+    let mut s = demo();
+    let (a, _, tall) = photos_by_shape(&mut s);
+    s.execute("library.select", &json!({"ids": [tall.0]})).unwrap();
+    s.execute("crop.straighten", &json!({"angle": 10.0})).unwrap();
+    let before = s.develop_of(tall).unwrap().crop.geometry;
+    s.execute("library.select", &json!({"ids": [a.0, tall.0], "active": a.0})).unwrap();
+    let active = active_dev(&s).crop.geometry;
+    assert_ne!(before.angle, active.angle);
+    s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    s.execute("crop.aspect", &json!({"aspect": "3x2"})).unwrap();
+    assert_eq!(active_dev(&s).crop.geometry, active);
+    let target = s.develop_of(tall).unwrap();
+    let (w, h) = s.oriented_dims(tall, target.orientation).unwrap();
+    let g = target.crop.geometry;
+    assert_eq!(target.crop.aspect, active_dev(&s).crop.aspect);
+    assert_eq!(g.angle, before.angle);
+    assert!(g.is_within_image(w, h), "{g:?}");
+    assert!((g.rect_px(w, h).aspect() - 3.0 / 2.0).abs() < 1e-6);
+}
+
+/// Locking a crop Auto Sync has already carried to every photo (the lock button locks it as it is)
+/// leaves each photo's crop where it is.
+#[test]
+fn auto_sync_lock_keeps_a_carried_crop_that_already_has_its_shape() {
+    let mut s = demo();
+    let (a, b, tall) = photos_by_shape(&mut s);
+    s.execute("library.select", &json!({"ids": [a.0, b.0, tall.0], "active": a.0})).unwrap();
+    s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    s.execute("crop.set", &json!({"rect": [0.3, 0.2, 0.7, 0.8]})).unwrap();
+    let carried = [b, tall].map(|x| s.develop_of(x).unwrap().crop.geometry);
+    s.execute("crop.aspect", &json!({"aspect": "toggle"})).unwrap();
+    let lock = active_dev(&s).crop.aspect;
+    assert!(lock.is_some());
+    for (x, before) in [b, tall].into_iter().zip(carried) {
+        let crop = s.develop_of(x).unwrap().crop;
+        assert_eq!(crop.aspect, lock);
+        assert_eq!(crop.geometry, before);
+    }
+}
+
+/// A lock taken from a small photo's crop (`toggle` rounds it to hundredths of that photo's
+/// pixels) also leaves a larger photo's carried crop where it is, and moving the crop then carries it
+/// as it is: on the larger photo the rounded shape would stick out at the top and be moved down.
+#[test]
+fn auto_sync_lock_keeps_a_carried_crop_on_a_photo_of_another_resolution() {
+    let mut s = demo();
+    let (_, big, _) = photos_by_shape(&mut s);
+    let small = lightcraft_catalog::PhotoId(s.catalog.photos().map(|p| p.id.0).max().unwrap() + 1);
+    let photo =
+        lightcraft_catalog::Photo::new(small, lightcraft_catalog::Source::File { path: "small.jpg".into() }, "small.jpg", "JPEG", 600, 400, "");
+    s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    s.execute("library.select", &json!({"ids": [small.0, big.0], "active": small.0})).unwrap();
+    s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    // 450 × 30.006 pixels here; the lock keeps 450 × 30.01
+    s.execute("crop.set", &json!({"rect": [0.1, 0.0, 0.85, 0.075015]})).unwrap();
+    let carried = s.develop_of(big).unwrap().crop.geometry;
+    s.execute("crop.aspect", &json!({"aspect": "toggle"})).unwrap();
+    let crop = s.develop_of(big).unwrap().crop;
+    assert!(crop.aspect.is_some());
+    assert_eq!(crop.aspect, active_dev(&s).crop.aspect);
+    assert_eq!(crop.geometry, carried);
+    s.execute("crop.set", &json!({"rect": [0.05, 0.0, 0.8, 0.075015]})).unwrap();
+    assert_eq!(s.develop_of(big).unwrap().crop, active_dev(&s).crop);
+}
+
+/// An Original lock is each photo's own shape: a target's crop of the active photo's shape doesn't
+/// have it, so it is fitted.
+#[test]
+fn auto_sync_of_an_original_lock_fits_a_crop_shaped_like_the_active_photo() {
+    for aspect in ["original", "toggle"] {
+        let mut s = demo();
+        let (a, _, tall) = photos_by_shape(&mut s);
+        s.execute("library.select", &json!({"ids": [tall.0]})).unwrap();
+        s.execute("crop.aspect", &json!({"aspect": [3, 2]})).unwrap();
+        s.execute("crop.aspect", &json!({"aspect": "free"})).unwrap();
+        assert!((crop_px(&s, tall).aspect() - crop_px(&s, a).aspect()).abs() < 1e-9);
+        s.execute("library.select", &json!({"ids": [a.0, tall.0], "active": a.0})).unwrap();
+        s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+        s.execute("crop.aspect", &json!({"aspect": aspect})).unwrap();
+        let (w, h) = s.develop_of(tall).unwrap().crop.aspect.unwrap();
+        assert!(w < h, "the portrait's own Original lock: {w}:{h}");
+        let r = crop_px(&s, tall);
+        assert!((r.aspect() - w as f64 / h as f64).abs() < 1e-6, "{aspect}: {r:?} under {w}:{h}");
+    }
+}
+
+/// Nor is it the active photo's shape where the two are nearly alike and the active photo is small.
+/// A lock that isn't the active crop's shape (settings JSON) is fitted as well.
+#[test]
+fn auto_sync_of_a_lock_fits_a_crop_that_only_has_the_active_crops_shape() {
+    for lock in [None, Some([1600, 900])] {
+        let mut s = demo();
+        let next = s.catalog.photos().map(|p| p.id.0).max().unwrap() + 1;
+        let [small, big] = [(next, 60, 40), (next + 1, 6000, 4001)].map(|(id, w, h)| {
+            let (id, name) = (lightcraft_catalog::PhotoId(id), format!("{id}.jpg"));
+            let source = lightcraft_catalog::Source::File { path: name.clone() };
+            let photo = lightcraft_catalog::Photo::new(id, source, &name, "JPEG", w, h, "");
+            s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+            id
+        });
+        s.execute("library.select", &json!({"ids": [big.0]})).unwrap();
+        s.execute("crop.set", &json!({"rect": [0.1, 0.1, 0.9, 0.1 + 3200.0 / 4001.0]})).unwrap();
+        assert!((crop_px(&s, big).aspect() - 1.5).abs() < 1e-9);
+        s.execute("library.select", &json!({"ids": [small.0, big.0], "active": small.0})).unwrap();
+        s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+        match lock {
+            None => s.execute("crop.aspect", &json!({"aspect": "original"})),
+            Some(lock) => s.execute("develop.merge", &json!({"settings": {"crop": {"aspect": lock}}})),
+        }
+        .unwrap();
+        assert_eq!(crop_px(&s, small).aspect(), 1.5, "only the lock travelled");
+        let (w, h) = s.develop_of(big).unwrap().crop.aspect.unwrap();
+        let r = crop_px(&s, big);
+        assert!((r.aspect() - w as f64 / h as f64).abs() < 1e-6, "{lock:?}: {r:?} under {w}:{h}");
+    }
+}
+
+#[test]
+fn auto_sync_toggle_centres_the_target_then_preserves_its_geometry_on_unlock() {
+    let mut s = demo();
+    let (a, _, tall) = photos_by_shape(&mut s);
+    s.execute("library.select", &json!({"ids": [a.0, tall.0], "active": a.0})).unwrap();
+    s.execute("crop.set", &json!({"rect": [0.1, 0.2, 0.5, 0.8]})).unwrap();
+    s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    s.execute("crop.aspect", &json!({"aspect": "toggle"})).unwrap();
+    let locked = s.develop_of(tall).unwrap().crop;
+    assert!(locked.aspect.is_some());
+    assert!((crop_px(&s, tall).aspect() - crop_px(&s, a).aspect()).abs() < 1e-6);
+    s.execute("crop.aspect", &json!({"aspect": "toggle"})).unwrap();
+    let unlocked = s.develop_of(tall).unwrap().crop;
+    assert!(unlocked.aspect.is_none());
+    assert_eq!(unlocked.geometry, locked.geometry);
+    let c = locked.geometry.rect.center();
+    let centre = lightcraft_geom::Rect::UNIT.center();
+    assert!((c.x - centre.x).abs() < 1e-6 && (c.y - centre.y).abs() < 1e-6, "{c:?}");
+}
+
+/// A new crop rect on the active photo goes over with its angle (issue #5909) and is refitted to a
+/// photo of another shape, staying inside it.
+#[test]
+fn auto_sync_of_a_crop_rect_refits_it_with_its_angle_onto_another_shape() {
+    let mut s = demo();
+    let (a, b, tall) = photos_by_shape(&mut s);
+    for (id, angle) in [(b, 5.0), (tall, -3.0)] {
+        s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+        s.execute("crop.straighten", &json!({"angle": angle})).unwrap();
+    }
+    s.execute("library.select", &json!({"ids": [a.0, b.0, tall.0], "active": a.0})).unwrap();
+    s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    s.execute("crop.set", &json!({"rect": [0.3, 0.2, 0.7, 0.8]})).unwrap();
+    let src = s.develop_of(a).unwrap().crop.geometry;
+    assert_eq!(src.angle, 0.0);
+    let d = s.develop_of(b).unwrap();
+    assert_eq!(d.crop.geometry, src, "same shape: the rect with its angle");
+    let d = s.develop_of(tall).unwrap();
+    assert_eq!(d.crop.geometry.angle, src.angle, "the portrait takes the active photo's angle");
+    let p = s.catalog.photo(tall).unwrap();
+    assert!(d.crop.geometry.is_within_image(p.width as f64, p.height as f64), "{:?}", d.crop.geometry);
+    let r = crop_px(&s, tall);
+    assert!((r.aspect() - 1.0).abs() < 1e-6, "the square, refitted onto the portrait: {r:?}");
+}
+
+/// Review of #3056: dragging one edge changes one leaf of the rect. A photo of another shape takes
+/// the active photo's whole crop refitted, not its own rect with that edge spliced in.
+#[test]
+fn auto_sync_of_one_crop_edge_refits_the_whole_crop_onto_another_shape() {
+    let mut s = demo();
+    let (a, _, tall) = photos_by_shape(&mut s);
+    s.execute("library.select", &json!({"ids": [tall.0]})).unwrap();
+    s.execute("crop.set", &json!({"rect": [0.1, 0.1, 0.9, 0.9], "angle": -3.0})).unwrap();
+    s.execute("library.select", &json!({"ids": [a.0, tall.0], "active": a.0})).unwrap();
+    s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    s.execute("crop.set", &json!({"rect": [0.0, 0.0, 0.6, 1.0]})).unwrap();
+    let (src, r) = (crop_px(&s, a), crop_px(&s, tall));
+    assert!((r.aspect() - src.aspect()).abs() < 1e-6, "the active crop's shape: {src:?} vs {r:?}");
+    assert_eq!(s.develop_of(tall).unwrap().crop.geometry.angle, s.develop_of(a).unwrap().crop.geometry.angle, "with its angle (#5909)");
+}
+
+/// A new angle on the active photo (its crop still fits, so only the angle changes) goes over with
+/// the active rect (issue #5909); each photo keeps its own aspect lock, which the edit didn't change,
+/// and the rect takes that lock's shape, on a photo of the active one's shape too (issue #6238).
+#[test]
+fn auto_sync_of_a_crop_angle_brings_the_active_rect_and_keeps_each_photos_lock() {
+    let mut s = demo();
+    let (a, b, tall) = photos_by_shape(&mut s);
+    let dims = |s: &Session, id: lightcraft_catalog::PhotoId| s.catalog.photo(id).map(|p| (p.width, p.height));
+    let square = s
+        .visible_cloned()
+        .into_iter()
+        .find(|id| ![a, b, tall].contains(id) && dims(&s, *id) == dims(&s, a))
+        .expect("the demo library has another photo of a's size");
+    assert!(dims(&s, a).is_some_and(|(w, h)| w != h), "a 1:1 lock must differ from the active photo's shape");
+    s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
+    s.execute("crop.set", &json!({"rect": [0.35, 0.35, 0.65, 0.65]})).unwrap();
+    s.execute("library.select", &json!({"ids": [b.0]})).unwrap();
+    s.execute("crop.set", &json!({"rect": [0.15, 0.15, 0.5, 0.6]})).unwrap();
+    s.execute("library.select", &json!({"ids": [tall.0]})).unwrap();
+    s.execute("crop.aspect", &json!({"aspect": "4x5"})).unwrap();
+    s.execute("library.select", &json!({"ids": [square.0]})).unwrap();
+    s.execute("crop.aspect", &json!({"aspect": "1x1"})).unwrap();
+    let before: Vec<_> = [b, tall, square].iter().map(|id| s.develop_of(*id).unwrap().crop).collect();
+    assert_eq!(before[1].aspect, Some((400, 500)));
+    s.execute("library.select", &json!({"ids": [a.0, b.0, tall.0, square.0], "active": a.0})).unwrap();
+    s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    let rect = s.develop_of(a).unwrap().crop.geometry.rect;
+    s.execute("crop.straighten", &json!({"angle": 3.0})).unwrap();
+    assert_eq!(s.develop_of(a).unwrap().crop.geometry.rect, rect, "the small crop still fits: only the angle changed");
+    for (id, was) in [b, tall, square].iter().zip(&before) {
+        let d = s.develop_of(*id).unwrap();
+        assert_eq!(d.crop.geometry.angle, 3.0, "the angle is synced");
+        assert_eq!(d.crop.aspect, was.aspect, "its own lock");
+    }
+    assert_eq!(s.develop_of(b).unwrap().crop.geometry.rect, rect, "same shape: the active rect");
+    for (id, lock) in [(tall, 4.0 / 5.0), (square, 1.0)] {
+        let r = crop_px(&s, id);
+        assert!((r.aspect() - lock).abs() < 1e-3, "the rect takes the photo's own lock {lock}: {r:?}");
+        let d = s.develop_of(id).unwrap();
+        let (w, h) = s.oriented_dims(id, d.orientation).unwrap();
+        assert!(d.crop.geometry.is_within_image(w, h), "inside the turned photo: {r:?}");
+    }
+}
+
+/// A new rect on the active photo, whether it is unlocked or locked to a ratio of its own, goes over
+/// to a photo locked to 4:5 as a 4:5 rect, and that photo stays locked to 4:5 (issue #6238).
+#[test]
+fn auto_sync_of_a_crop_rect_takes_the_shape_of_the_lock_the_photo_keeps() {
+    for active_lock in [None, Some("3x2")] {
+        let mut s = demo();
+        let (a, b, tall) = photos_by_shape(&mut s);
+        for id in [b, tall] {
+            s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+            s.execute("crop.aspect", &json!({"aspect": [4, 5]})).unwrap();
+        }
+        s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
+        if let Some(lock) = active_lock {
+            s.execute("crop.aspect", &json!({"aspect": lock})).unwrap();
+        }
+        let before: Vec<_> = [b, tall].iter().map(|id| s.develop_of(*id).unwrap().crop).collect();
+        s.execute("library.select", &json!({"ids": [a.0, b.0, tall.0], "active": a.0})).unwrap();
+        s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+        s.execute("crop.set", &json!({"rect": [0.3, 0.3, 0.7, 0.7]})).unwrap();
+        assert!((crop_px(&s, a).aspect() - 4.0 / 5.0).abs() > 0.1, "the active crop has another shape");
+        for (id, was) in [b, tall].iter().zip(&before) {
+            let crop = s.develop_of(*id).unwrap().crop;
+            assert_ne!(crop.geometry.rect, was.geometry.rect, "{active_lock:?}: the rect is synced");
+            assert_eq!(crop.aspect, was.aspect, "{active_lock:?}: its own lock");
+            let r = crop_px(&s, *id);
+            assert!((r.aspect() - 4.0 / 5.0).abs() < 1e-3, "{active_lock:?}: a rect of that lock's ratio: {r:?}");
+        }
+    }
 }
 
 /// A crop of no size (or a hair wide), as a sidecar can set it, made the render's

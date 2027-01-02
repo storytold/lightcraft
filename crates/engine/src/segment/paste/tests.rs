@@ -146,9 +146,9 @@ fn paste_bounds_inference_work_before_cloning_the_clipboard_for_all_targets() {
     }
     let (mut s, _, target) = copied();
     let before = s.develop_of(target).unwrap();
-    let partial = s.clipboard.clone().unwrap();
+    let partial = lightcraft_develop::extract_groups(s.clipboard.clone().unwrap().settings(), &s.copy_groups);
     let ids = vec![target; MAX_SELECTIONS];
-    let err = s.paste_settings(&ids, None, partial, "Paste Settings", None).unwrap_err();
+    let err = s.paste_settings(&ids, None, partial, None, "Paste Settings", None).unwrap_err();
     assert!(err.to_string().contains("fewer photos"), "{err}");
     assert_eq!(s.develop_of(target).unwrap(), before);
     assert!(s.activity.list().is_empty());
@@ -451,7 +451,9 @@ fn queued_pastes_capture_each_click_and_commit_in_order_with_separate_undo_steps
     later.light.exposure = 2.1;
     s.set_develop(source, later, "After queue").unwrap();
     let latest_source = s.develop_of(source).unwrap();
-    s.clipboard = Some(json!({"light": {"exposure": 9.0}}));
+    let mut copied_later = DevelopSettings::default();
+    copied_later.light.exposure = 9.0;
+    s.clipboard = Some(crate::SettingsClipboard::new(std::sync::Arc::new(copied_later), None));
     let commits = s.commits();
     assert_eq!(s.segmenter.paste_queue.len(), 2);
     assert!(s.segment_poll().changed, "first click completes first");
