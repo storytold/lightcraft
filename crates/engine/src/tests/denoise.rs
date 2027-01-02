@@ -1925,3 +1925,35 @@ fn a_bayer_model_on_an_x_trans_photo_says_to_choose_the_built_in_denoiser() {
     assert_eq!(x.runs.load(Ordering::Relaxed), 0);
     let _ = std::fs::remove_dir_all(&x.dir);
 }
+
+/// Without a library the denoised pictures are in the folder the host lent. A second folder is refused, so neither a
+/// picture that is ready nor an export set up before is left pointing into a folder the host has dropped.
+#[test]
+fn a_session_without_a_library_keeps_the_folder_it_was_lent() {
+    let dir = temp_dir("lent-folder");
+    let (first, second) = (dir.join("first"), dir.join("second"));
+    for d in [&first, &second] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(dir.join("ramp.dng"), ramp_dng(192, 160, "RGGB")).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [dir.join("ramp.dng").to_string_lossy()]})).unwrap();
+    let id = photo(&s);
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    s.set_denoise_models_dir(Some(dir.join("denoise-models")));
+    s.denoise.loader = dim_loader(&Arc::new(AtomicUsize::new(0)));
+    set_amount(&mut s, 100.0);
+    s.set_denoise_scratch_dir(first.clone()).unwrap();
+    let o = ExportOptions::from_json(&json!({"format": "png"}));
+    let prepared = crate::export::prepare_export(&mut s, id, &o, 1).unwrap();
+
+    assert!(s.set_denoise_scratch_dir(second.clone()).is_err());
+    s.set_denoise_scratch_dir(first.clone()).expect("the same folder again is no change");
+    prepared.run().unwrap();
+    pump_until_ready(&mut s, 1);
+    assert_eq!(s.denoise_photo_state(id), PhotoState::Ready);
+    let product = s.media.denoise.spec(id).expect("ready").product.clone();
+    assert!(product.starts_with(&first) && product.exists(), "{product:?}");
+    assert_eq!(std::fs::read_dir(&second).unwrap().count(), 0);
+    let _ = std::fs::remove_dir_all(dir);
+}

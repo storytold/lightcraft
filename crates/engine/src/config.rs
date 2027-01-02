@@ -294,10 +294,15 @@ impl Session {
     }
 
     /// Let AI denoise keep its pictures in `dir` while no library on disk is open (a command that develops one file). The
-    /// caller makes the folder and removes it. An open library's own folder comes first.
-    pub fn set_denoise_scratch_dir(&mut self, dir: Option<PathBuf>) {
-        self.denoise.scratch_dir = dir;
+    /// caller makes the folder, and removes it once the session's exports have ended. An open library's own folder comes
+    /// first. A session takes one folder and keeps it: its ready pictures and the exports set up from it name files there.
+    pub fn set_denoise_scratch_dir(&mut self, dir: PathBuf) -> Result<(), String> {
+        if let Some(used) = self.denoise.scratch_dir.as_ref().filter(|used| **used != dir) {
+            return Err(format!("AI Denoise already keeps this session's pictures in {}", used.display()));
+        }
+        self.denoise.scratch_dir = Some(dir);
         self.denoise.touch();
+        Ok(())
     }
 }
 

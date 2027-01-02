@@ -881,8 +881,7 @@ fn file_session() -> Session {
 struct ScratchDir(std::path::PathBuf);
 
 impl ScratchDir {
-    fn new() -> Result<Self, String> {
-        let temp = std::env::temp_dir();
+    fn new(temp: &Path) -> Result<Self, String> {
         #[cfg(unix)]
         let builder = {
             let mut builder = std::fs::DirBuilder::new();
@@ -910,6 +909,28 @@ impl Drop for ScratchDir {
             eprintln!("lightcraft-cli: can't remove the temporary folder {}: {e}", self.0.display());
         }
     }
+}
+
+/// Exports photo `id` for `render`, which has no library: AI Denoise writes the cleaned picture to a file first, in a folder
+/// of this run's own in `temp`. The folder is gone when this returns, so an output written afterwards is never in it,
+/// whatever its path. Also says whether a wanted AI Denoise was left out because it can't take the photo.
+fn export_without_library(
+    s: &mut Session,
+    id: lightcraft_engine::catalog::PhotoId,
+    o: &lightcraft_engine::export::ExportOptions,
+    temp: &Path,
+) -> Result<(lightcraft_engine::export::Exported, bool), String> {
+    let denoises = s.catalog.photo(id).is_some_and(|p| p.develop.denoise_amount() > 0.0) && o.format.is_rendered();
+    // a photo that isn't a raw is never denoised, so it needs no folder
+    let can_denoise = s.denoise_photo_state(id) != lightcraft_engine::denoise::PhotoState::NotApplicable;
+    let scratch = (denoises && can_denoise).then(|| ScratchDir::new(temp)).transpose()?;
+    if let Some(dir) = &scratch {
+        s.set_denoise_scratch_dir(dir.0.clone())?;
+    }
+    let e = lightcraft_engine::export::export_photo(s, id, o, 1)?;
+    // a photo the denoiser can't take is developed without it: it got no folder, or left it empty
+    let left_out = denoises && scratch.as_ref().is_none_or(|d| std::fs::read_dir(&d.0).is_ok_and(|mut files| files.next().is_none()));
+    Ok((e, left_out))
 }
 
 /// The export options that say where files go and what they are called: `render` has its `-o` for that.
@@ -986,7 +1007,7 @@ fn render(args: &[String]) -> Result<(), String> {
     if !values.is_empty() {
         run(&mut s, "develop.set", json!({"values": values}))?;
     }
-    use lightcraft_engine::export::{ExportFormat, ExportOptions, export_photo};
+    use lightcraft_engine::export::{ExportFormat, ExportOptions};
     let mut p = json!({"quality": quality});
     if let Some(n) = size {
         p["longEdge"] = json!(n);
@@ -1003,17 +1024,9 @@ fn render(args: &[String]) -> Result<(), String> {
     let o = ExportOptions::from_params(&p).map_err(|e| e.to_string())?;
     // Add to Apple Photos: refused before anything is written when it can't be done
     let after = s.after_export(&o)?;
-    // AI Denoise writes the cleaned picture to a file first; without a library that file is this run's own
-    let id = lightcraft_engine::catalog::PhotoId(id);
-    let denoises = s.catalog.photo(id).is_some_and(|p| p.develop.denoise_amount() > 0.0) && o.format.is_rendered();
-    // a photo that isn't a raw is never denoised, so it needs no folder
-    let can_denoise = s.denoise_photo_state(id) != lightcraft_engine::denoise::PhotoState::NotApplicable;
-    let scratch = (denoises && can_denoise).then(ScratchDir::new).transpose()?;
-    s.set_denoise_scratch_dir(scratch.as_ref().map(|d| d.0.clone()));
-    let e = export_photo(&mut s, id, &o, 1)?;
-    // a photo the denoiser can't take is developed without it: it got no folder, or left it empty
-    if denoises && scratch.as_ref().is_none_or(|d| std::fs::read_dir(&d.0).is_ok_and(|mut files| files.next().is_none())) {
-        eprintln!("lightcraft-cli: {input}: AI Denoise was not applied: it only works on Bayer raw files");
+    let (e, not_denoised) = export_without_library(&mut s, lightcraft_engine::catalog::PhotoId(id), &o, &std::env::temp_dir())?;
+    if not_denoised {
+        eprintln!("lightcraft-cli: {input}: AI Denoise was not applied: it works on Bayer raw files, and with the Built-in denoiser on X-Trans ones");
     }
     // never over the input (or its sidecar), however it is spelled: `render IMG.jpg -o IMG.jpg`
     let sidecars: Vec<(String, &Vec<u8>)> =

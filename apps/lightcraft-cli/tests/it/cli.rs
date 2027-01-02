@@ -1621,9 +1621,9 @@ fn denoise_serve_runs_tiles_for_another_computer() {
     let _ = std::fs::remove_dir_all(&models);
 }
 
-/// A small Bayer raw with noise in it.
+/// A small raw with noise in it.
 #[cfg(feature = "denoise")]
-fn noisy_dng(path: &std::path::Path) {
+fn noisy_dng(path: &std::path::Path, cfa: lightcraft_raw::Cfa) {
     use lightcraft_raw::*;
     let (w, h) = (192usize, 160usize);
     let mut seed = 1u32;
@@ -1639,7 +1639,7 @@ fn noisy_dng(path: &std::path::Path) {
         height: h,
         cpp: 1,
         data: RawData::U16(data),
-        cfa: Cfa::bayer("RGGB"),
+        cfa: Some(cfa),
         bits: 14,
         black: BlackLevel::uniform(256.0),
         white: vec![16000.0],
@@ -1663,7 +1663,7 @@ fn noisy_dng(path: &std::path::Path) {
 #[test]
 fn render_applies_ai_denoise_and_leaves_no_temporary_files() {
     let (input, temp, config) = (tmp("denoise-render.dng"), tmp("denoise-render-temp"), tmp("denoise-render-config"));
-    noisy_dng(&input);
+    noisy_dng(&input, lightcraft_raw::Cfa::bayer("RGGB").unwrap());
     std::fs::create_dir_all(&temp).unwrap();
     let render_in = |temp: &std::path::Path, input: &std::path::Path, out: &std::path::Path, amount: &str| {
         Command::new(binary())
@@ -1674,14 +1674,18 @@ fn render_applies_ai_denoise_and_leaves_no_temporary_files() {
     };
     let render = |input: &std::path::Path, out: &std::path::Path, amount: &str| render_in(&temp, input, out, amount);
     let left = || std::fs::read_dir(&temp).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_dir()).collect::<Vec<_>>();
-    let (plain, clean) = (tmp("denoise-render-plain.png"), tmp("denoise-render-clean.png"));
-    for (out, amount) in [(&plain, "0"), (&clean, "100")] {
-        let o = render(&input, out, amount);
-        let err = String::from_utf8_lossy(&o.stderr);
-        assert!(o.status.success() && !err.contains("not applied"), "{err}");
+    let xtrans = tmp("denoise-render-xtrans.dng");
+    noisy_dng(&xtrans, lightcraft_raw::Cfa::xtrans());
+    for input in [&input, &xtrans] {
+        let (plain, clean) = (tmp("denoise-render-plain.png"), tmp("denoise-render-clean.png"));
+        for (out, amount) in [(&plain, "0"), (&clean, "100")] {
+            let o = render(input, out, amount);
+            let err = String::from_utf8_lossy(&o.stderr);
+            assert!(o.status.success() && !err.contains("not applied"), "{err}");
+        }
+        assert_ne!(std::fs::read(&plain).unwrap(), std::fs::read(&clean).unwrap(), "the noise is reduced");
+        assert_eq!(left(), Vec::<std::path::PathBuf>::new());
     }
-    assert_ne!(std::fs::read(&plain).unwrap(), std::fs::read(&clean).unwrap(), "the noise is reduced");
-    assert_eq!(left(), Vec::<std::path::PathBuf>::new());
     // a DNG keeps the raw data undeveloped, so there is nothing to denoise or to say
     let o = render(&input, &tmp("denoise-render-copy.dng"), "100");
     assert!(o.status.success() && !String::from_utf8_lossy(&o.stderr).contains("AI Denoise"), "{o:?}");
@@ -1701,4 +1705,27 @@ fn render_applies_ai_denoise_and_leaves_no_temporary_files() {
     assert!(!o.status.success());
     assert!(!String::from_utf8_lossy(&o.stderr).contains("library"), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(left(), Vec::<std::path::PathBuf>::new());
+}
+
+/// The folder AI Denoise uses is removed before the output is written, so an output that is to go into that very folder
+/// is still there when `render` says it wrote it.
+#[cfg(all(unix, feature = "denoise"))]
+#[test]
+fn render_keeps_an_output_named_inside_its_temporary_folder() {
+    let (input, temp, config) = (tmp("denoise-inside.dng"), tmp("denoise-inside-temp"), tmp("denoise-inside-config"));
+    noisy_dng(&input, lightcraft_raw::Cfa::bayer("RGGB").unwrap());
+    std::fs::create_dir_all(&temp).unwrap();
+    // the shell becomes the program, so its process id names the folder
+    let o = Command::new("sh")
+        .args(["-c", r#"exec "$0" render "$1" -o "$TMPDIR/lightcraft-render-$$-0/out.png" --set enhance.denoise=100"#])
+        .args([std::path::Path::new(&binary()), input.as_path()])
+        .envs([("TMPDIR", temp.as_path()), ("LIGHTCRAFT_CONFIG_DIR", config.as_path())])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let written: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let path = std::path::Path::new(written["path"].as_str().unwrap());
+    assert!(path.starts_with(&temp) && path.is_file(), "{written}");
+    let only: Vec<_> = std::fs::read_dir(path.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(only, ["out.png"]);
 }
