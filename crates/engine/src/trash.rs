@@ -95,6 +95,12 @@ pub trait Bin: Send + Sync {
     fn trash_here(&self, _folder: &Path) -> TrashHere {
         TrashHere::Unknown
     }
+
+    /// The Trash that takes the files of `folder` (a name to tell it from another disk's) and how many bytes it holds,
+    /// when it erases its oldest files to make room. `None`: no such limit, or not known.
+    fn capacity(&self, _folder: &Path) -> Option<(String, u64)> {
+        None
+    }
 }
 
 /// The system's Trash.
@@ -122,6 +128,12 @@ impl Bin for SystemBin {
     fn trash_here(&self, folder: &Path) -> TrashHere {
         system_trash_here(folder)
     }
+
+    #[cfg(windows)]
+    fn capacity(&self, folder: &Path) -> Option<(String, u64)> {
+        lightcraft_recycle::capacity(folder)
+    }
+
     #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
     fn put_back(&self, at: &Path, to: &Path) -> std::io::Result<()> {
         move_back(at, to)?;
@@ -246,6 +258,80 @@ impl Trashed {
 
     pub(crate) fn has_known_location(&self) -> bool {
         matches!(self.now, Whereabouts::At { .. })
+    }
+}
+
+/// What one run (a move, or its redo) put in each Trash that has a [`Bin::capacity`]. Together it is never more than the
+/// Trash holds, or the system would erase the files that went first. What was in there before is older, and goes before them.
+#[derive(Default)]
+pub(crate) struct Room {
+    moved: HashMap<String, u64>,
+    /// For the sidecars of the originals that went, which follow when all originals have moved.
+    held: HashMap<String, u64>,
+    /// The sidecars in `held`, by lower-cased path: two photos may share one, and it is looked for under several spellings.
+    counted: HashSet<String>,
+}
+
+impl Room {
+    /// [`Trashed::take`], unless the file and the `sidecars` that may follow it don't fit beside what this run moved.
+    pub(crate) fn take(
+        &mut self,
+        from: &Path,
+        bin: &dyn Bin,
+        expected: Option<&FileMark>,
+        sidecars: impl FnOnce() -> Vec<PathBuf>,
+    ) -> Result<Trashed, BinError> {
+        let capacity = || from.parent().and_then(|folder| bin.capacity(folder));
+        let size_of = |path: &Path| std::fs::symlink_metadata(path).ok().filter(|m| !m.is_dir()).map(|m| m.len());
+        let size = expected.map(|mark| mark.len).or_else(|| size_of(from)).unwrap_or(0);
+        // (a lost file is probably in the Trash)
+        let went = |taken: &Result<Trashed, BinError>| matches!(taken, Ok(_) | Err(BinError::Lost(_)));
+        let add = |sizes: &mut HashMap<String, u64>, disk: String, more: u64| {
+            let sum = sizes.entry(disk).or_default();
+            *sum = sum.saturating_add(more);
+        };
+        let Some((disk, largest)) = capacity() else {
+            let taken = Trashed::take(from, bin, expected);
+            // (a bin that was never used may get its size with the first file)
+            if went(&taken)
+                && let Some((disk, _)) = capacity()
+            {
+                add(&mut self.moved, disk, size);
+            }
+            return taken;
+        };
+        let (mut follow, mut names) = (0u64, HashSet::new());
+        for sidecar in sidecars() {
+            let name = sidecar.to_string_lossy().to_lowercase();
+            if !self.counted.contains(&name)
+                && let Some(len) = size_of(&sidecar)
+                && names.insert(name)
+            {
+                follow = follow.saturating_add(len);
+            }
+        }
+        let of = |sizes: &HashMap<String, u64>| sizes.get(&disk).copied().unwrap_or(0);
+        let together = [of(&self.moved), of(&self.held), follow].into_iter().fold(size, u64::saturating_add);
+        // (a file too large by itself is refused by the Trash, which says so)
+        if size <= largest && together > largest {
+            return Err(BinError::Failed(format!(
+                "{}: the Recycle Bin of its disk is too small for all the files of this move. Another move could erase the files that are in it now",
+                from.display()
+            )));
+        }
+        let taken = Trashed::take(from, bin, expected);
+        if went(&taken) {
+            add(&mut self.moved, disk.clone(), size);
+            add(&mut self.held, disk, follow);
+            self.counted.extend(names);
+        }
+        taken
+    }
+
+    /// The originals have moved: the room held for their sidecars is there for them now.
+    pub(crate) fn sidecars_next(&mut self) {
+        self.held.clear();
+        self.counted.clear();
     }
 }
 
@@ -624,14 +710,14 @@ fn in_place(r: &Restored) -> Trashed {
 }
 
 /// Move `r` to the Trash again and record what is known about its location.
-fn take_again(r: &Restored, bin: &dyn Bin) -> (Trashed, Original) {
+fn take_again(r: &Restored, bin: &dyn Bin, room: &mut Room, sidecars: impl FnOnce() -> Vec<PathBuf>) -> (Trashed, Original) {
     let mark = FileMark::of(&r.from);
     // A sidecar can have been rewritten since Undo. Take the current one if its owner still allows it.
     if matches!((&r.mark, &mark), (Some(was), Some(now)) if was != now) {
         return (in_place(r), Original::Stayed);
     }
     let expected = r.mark.as_ref().or(mark.as_ref());
-    match Trashed::take(&r.from, bin, expected) {
+    match room.take(&r.from, bin, expected, sidecars) {
         Ok(t) => (t, Original::Went),
         Err(BinError::Lost(why)) => (Trashed::lost(&r.from, why, r.mark.clone().or(mark)), Original::Went),
         Err(BinError::Unverified(_)) => {
@@ -698,7 +784,7 @@ impl TrashStep {
             }
             TrashStep::Again(groups) => {
                 let (mut failed, mut stays, mut unverified) = (0usize, 0usize, 0usize);
-                let mut left = Vec::new();
+                let (mut left, mut room) = (Vec::new(), Room::default());
                 // every original first, then the sidecars: one may be shared by an original of
                 // another group, and what is beside it is known only when they have moved
                 let (mut states, mut next) = (Vec::with_capacity(groups.len()), Vec::with_capacity(groups.len()));
@@ -706,7 +792,8 @@ impl TrashStep {
                     let (original, state) = match &g.original {
                         Place::Out(t) => (t.clone(), Original::Out),
                         Place::Back(r) => {
-                            let (t, state) = take_again(r, bin);
+                            let sidecars = || g.sidecars.iter().filter(|p| matches!(p, Place::Back(_))).map(|p| p.path().to_path_buf()).collect();
+                            let (t, state) = take_again(r, bin, &mut room, sidecars);
                             match state {
                                 Original::Went => {
                                     left.push(r.from.clone());
@@ -721,6 +808,7 @@ impl TrashStep {
                     states.push(state);
                     next.push(Taken { original, sidecars: Vec::new(), aliases: g.aliases.clone() });
                 }
+                room.sidecars_next();
                 let mut listings = HashMap::new();
                 for ((g, state), taken) in groups.iter().zip(&states).zip(&mut next) {
                     for place in &g.sidecars {
@@ -737,7 +825,7 @@ impl TrashStep {
                                 in_place(r)
                             }
                             Place::Back(r) => {
-                                let (t, state) = take_again(r, bin);
+                                let (t, state) = take_again(r, bin, &mut room, Vec::new);
                                 match state {
                                     Original::Went => left.push(r.from.clone()),
                                     Original::Unverified => unverified += 1,

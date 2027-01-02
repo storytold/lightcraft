@@ -287,6 +287,12 @@ pub(crate) fn bin_status(folder: &Path) -> BinStatus {
     }
 }
 
+/// The bin of `folder`, by its volume (one mounted in a folder has its own), and its size.
+pub(crate) fn capacity(folder: &Path) -> Option<(String, u64)> {
+    let BinStatus::Available { largest: Some(largest) } = bin_status(folder) else { return None };
+    Some((volume_key(&top_of(folder)?)?, largest))
+}
+
 /// Closes the windows the shell opened on `thread`, which is what their Cancel or No does. (The thread
 /// makes no window of its own; the hidden ones are the system's.)
 pub(crate) fn answer_no(thread: &impl AsRawHandle) {

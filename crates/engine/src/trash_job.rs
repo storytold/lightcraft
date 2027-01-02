@@ -38,7 +38,7 @@ use crate::cmd::bad;
 use crate::rename::{MoveFs, RealFs};
 use crate::sidecar::{SidecarNaming, sidecar_candidates};
 use crate::trash::{
-    Bin, BinError, FileMark, Place, Ran, Returned, Taken, TrashHere, TrashStep, Trashed, Undone, Whereabouts, files, list, sidecar_owner_names,
+    Bin, BinError, FileMark, Place, Ran, Returned, Room, Taken, TrashHere, TrashStep, Trashed, Undone, Whereabouts, files, list, sidecar_owner_names,
 };
 use crate::{EngineError, Result, Session};
 
@@ -655,6 +655,7 @@ impl TrashPlan {
             first_lost: None,
             lost: Vec::new(),
             stopped: 0,
+            room: Room::default(),
         };
         // Reject ambiguous paths and mark stale records before processing photos that might share their files.
         for p in &named {
@@ -702,6 +703,8 @@ impl TrashPlan {
             let real = if matches!(&owner, Cow::Owned(_)) { real_owner_folder_key(&owner, &mut owner_folders) } else { None };
             beside.add(recorded, &owner, real);
         }
+        let mut room = std::mem::take(&mut w.room);
+        room.sidecars_next();
         let mut sidecars = Sidecars {
             fs,
             bin: bin.as_ref(),
@@ -713,6 +716,7 @@ impl TrashPlan {
             per_folder: HashMap::new(),
             left: HashMap::new(),
             broke_off: 0,
+            room,
         };
         for path in &w.lost {
             moved.lease.availability.invalidate(path);
@@ -1079,6 +1083,7 @@ struct Worker<'a> {
     /// The paths of such files, as the photos have them.
     lost: Vec<&'a str>,
     stopped: usize,
+    room: Room,
 }
 
 impl<'a> Worker<'a> {
@@ -1326,7 +1331,7 @@ impl<'a> Worker<'a> {
         if self.stopped_at(p) {
             return;
         }
-        match Trashed::take(&p.file, self.bin, checked_mark) {
+        match self.room.take(&p.file, self.bin, checked_mark, || sidecar_names(&p.path)) {
             Ok(original) => {
                 #[cfg(unix)]
                 if let (Some((before, handle)), Whereabouts::At { path, .. }) = (link, &original.now) {
@@ -1692,6 +1697,7 @@ struct Sidecars<'a> {
     left: HashMap<String, Vec<PathBuf>>,
     /// Lookups that broke off: each may have left a sidecar.
     broke_off: usize,
+    room: Room,
 }
 
 impl Sidecars<'_> {
@@ -1755,7 +1761,7 @@ impl Sidecars<'_> {
                 continue;
             }
             let mark = FileMark::of(&sidecar);
-            let went = match Trashed::take(&sidecar, self.bin, mark.as_ref()) {
+            let went = match self.room.take(&sidecar, self.bin, mark.as_ref(), Vec::new) {
                 // (it isn't left: undo tells of it)
                 Err(BinError::Lost(why)) => Ok(Trashed::lost(&sidecar, why, mark)),
                 other => other,
