@@ -121,6 +121,28 @@ fn export_subfolder_creator_token_uses_the_creator_override() {
     assert_eq!(over.subfolder_for(&photo, 1, None, None), "Studio-X/2026");
 }
 
+#[test]
+fn export_subfolder_preview_uses_first_photo_and_falls_back_to_sample() {
+    let mut session = crate::Session::with_demo();
+    let opts = ExportOptions::from_json(&json!({"subfolder": "{date:%Y}/{date:%Y-%m}"}));
+    let first = session.catalog.photo(session.selected()[0]).unwrap();
+    assert_eq!(preview_subfolder(&session, &opts, None), opts.subfolder_for(first, 1, None, None));
+
+    // Explicit `ids` overrides the current selection.
+    if let Some(last) = session.catalog.photos().last() {
+        assert_eq!(preview_subfolder(&session, &opts, Some(&[last.id])), opts.subfolder_for(last, 1, None, None));
+    }
+
+    // Empty selection falls back to the fixed sample photo (2026-01-14).
+    session.selection.ids.clear();
+    session.selection.active = None;
+    assert_eq!(preview_subfolder(&session, &opts, None), "2026/2026-01");
+
+    // Empty template produces an empty preview.
+    let empty = ExportOptions::from_json(&json!({"subfolder": "   "}));
+    assert_eq!(preview_subfolder(&session, &empty, None), "");
+}
+
 /// Issue #1670: removing a redundant alpha channel preserves samples and metadata.
 #[test]
 fn opaque_eight_bit_exports_are_rgb() {
