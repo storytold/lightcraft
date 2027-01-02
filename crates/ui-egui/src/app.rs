@@ -1604,6 +1604,8 @@ impl LightcraftApp {
     pub fn toast_error_now(&mut self, text: impl Into<String>) {
         let until = self.tick_now() + ERROR_TOAST_SECONDS;
         self.ui.toast = Some((text.into(), until, None));
+        // (one of the same frame ends at the same time)
+        self.ui.toast_over_dialogs = None;
     }
 
     /// The process is about to end (settings and library are saved by then): make sure nothing is

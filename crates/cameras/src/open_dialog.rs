@@ -2,7 +2,7 @@
 //! what is on them has no path, and the library answers that as it answers Cancel (issue #4155).
 #![allow(unsafe_code)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{ERROR_CANCELLED, HWND};
 use windows::Win32::System::Com::{
@@ -10,7 +10,8 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FOS_ALLOWMULTISELECT, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, IShellItem, IShellItemArray, SIGDN_FILESYSPATH,
+    FOS_ALLOWMULTISELECT, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, IShellItem, IShellItemArray, SHCreateItemFromParsingName,
+    SIGDN_FILESYSPATH,
 };
 use windows::core::PCWSTR;
 
@@ -23,6 +24,8 @@ pub struct OpenDialog {
     pub title: Option<String>,
     /// The name of the one filter and the extensions it admits, without dots.
     pub filter: Option<(String, Vec<String>)>,
+    /// The folder it opens in; the one Windows remembers when `None` or when it isn't there.
+    pub folder: Option<PathBuf>,
     pub kind: OpenKind,
 }
 
@@ -72,8 +75,8 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 impl OpenDialog {
-    /// Show the dialog and wait for it, on a thread of the caller's that needn't answer anything else meanwhile. The
-    /// error is Windows' message, and means that no dialog came up.
+    /// Show the dialog and wait for it: on a thread of its own, or on the window's, which then does nothing else until
+    /// it closes. The error is Windows' message, and means that no dialog came up.
     pub fn show(&self) -> Result<Opened, String> {
         self.run().map_err(|e| message(&e))
     }
@@ -103,6 +106,10 @@ impl OpenDialog {
             // SAFETY: as above.
             unsafe { dialog.SetTitle(PCWSTR(title.as_ptr())) }?;
         }
+        if let Some(folder) = self.folder.as_deref().and_then(item_at) {
+            // SAFETY: both are live COM objects.
+            unsafe { dialog.SetFolder(&folder) }?;
+        }
         let kind = match self.kind {
             OpenKind::File => return Ok(()),
             OpenKind::Files => FOS_ALLOWMULTISELECT,
@@ -111,6 +118,13 @@ impl OpenDialog {
         // SAFETY: the dialog is a live COM object.
         unsafe { dialog.SetOptions(dialog.GetOptions()? | kind) }
     }
+}
+
+/// The file or folder at `path`, if there is one.
+fn item_at(path: &Path) -> Option<IShellItem> {
+    let path = wide(path.to_str()?);
+    // SAFETY: the string ends in a NUL and outlives the call, which fails where COM isn't initialized.
+    unsafe { SHCreateItemFromParsingName(PCWSTR(path.as_ptr()), None) }.ok()
 }
 
 /// What a dialog came to. An error after the user has chosen something is no reason to show another dialog: it is
@@ -154,16 +168,14 @@ fn path_of(item: &IShellItem) -> Option<PathBuf> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use windows::Win32::UI::Shell::{SHCreateItemFromParsingName, SHCreateShellItemArrayFromShellItem};
+    use windows::Win32::UI::Shell::SHCreateShellItemArrayFromShellItem;
 
     /// "This PC" has no path, as a photo on a phone has none.
     #[test]
     fn a_choice_without_a_path_is_told_from_one_with() {
         let _apartment = Apartment::enter().unwrap();
         let choose = |name: &str| {
-            let name = wide(name);
-            // SAFETY: COM is initialized, and the string ends in a NUL and outlives the call.
-            let item: IShellItem = unsafe { SHCreateItemFromParsingName(PCWSTR(name.as_ptr()), None) }.unwrap();
+            let item = item_at(Path::new(name)).unwrap();
             // SAFETY: `item` is a live COM object.
             let chosen: IShellItemArray = unsafe { SHCreateShellItemArrayFromShellItem(&item) }.unwrap();
             opened(&chosen).unwrap()
@@ -174,6 +186,25 @@ mod tests {
         assert_eq!(paths.iter().map(|p| p.file_name()).collect::<Vec<_>>(), [folder.file_name()]);
         std::fs::remove_dir(&folder).unwrap();
         assert_eq!(choose("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"), Opened::NoPath);
+    }
+
+    /// A start folder that is gone doesn't keep the dialog from coming up.
+    #[test]
+    fn a_dialog_opens_in_the_folder_it_is_given() {
+        let _apartment = Apartment::enter().unwrap();
+        let opens_in = |folder: &Path| {
+            // SAFETY: COM is initialized on this thread for longer than the dialog lives.
+            let dialog: IFileOpenDialog = unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) }.unwrap();
+            OpenDialog { folder: Some(folder.to_path_buf()), ..Default::default() }.set_up(&dialog).unwrap();
+            // SAFETY: the dialog is a live COM object.
+            let folder = unsafe { dialog.GetFolder() }.ok().and_then(|item| path_of(&item))?;
+            folder.file_name().map(std::ffi::OsStr::to_owned)
+        };
+        let folder = std::env::temp_dir().join(format!("lc-open-dialog-in-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        assert_eq!(opens_in(&folder).as_deref(), folder.file_name());
+        std::fs::remove_dir(&folder).unwrap();
+        assert_ne!(opens_in(&folder).as_deref(), folder.file_name());
     }
 
     /// Only a dialog that never came up is an error (another one is shown then), not a choice that can't be read.

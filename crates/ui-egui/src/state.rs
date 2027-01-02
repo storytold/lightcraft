@@ -992,6 +992,12 @@ pub struct UiState {
     /// The notice in the toast that offers the SAM 3 model: the toast has an Install button while it shows it.
     #[serde(skip)]
     pub sam_notice: Option<String>,
+    /// The expiry and text of a picker refusal, and its owning layer (`crate::pick::toast_owner`). A menu in a
+    /// dialog shares the dialog's ownership, so closing the menu keeps the refusal above that dialog. The mark is
+    /// dropped when no overlay is open or the owner changes. Its expiry is one step past the error toasts'
+    /// (`crate::pick::tell`), so no ordinary toast set in the same instant shares it.
+    #[serde(skip)]
+    pub toast_over_dialogs: Option<(f64, String, Option<egui::Id>)>,
     /// The toast renderer received an explicit dismissal for the host to consume.
     #[serde(skip)]
     pub toast_dismissed: bool,
@@ -1451,6 +1457,7 @@ impl Default for UiState {
             compare_top_bottom: false,
             reference: None,
             toast: None,
+            toast_over_dialogs: None,
             toast_dismissed: false,
             legacy_sky_noticed: false,
             legacy_subject_noticed: false,
