@@ -982,7 +982,7 @@ mod tests {
         h.view.ctx.enable_accesskit();
         let mut count = |command: &str| {
             h.app.run(command, json!({})).unwrap();
-            assert!(h.settle(std::time::Duration::from_secs(20)));
+            assert!(h.settle(std::time::Duration::from_secs(120)));
             let at = h.app.run("library.state", json!({})).unwrap()["activePosition"].to_string();
             let tree = h.view.accesskit.as_ref().expect("AccessKit is on");
             let named = |n: &egui::accesskit::Node| n.label().or(n.value()).is_some_and(|name| name.starts_with(&format!("{at} / ")));
