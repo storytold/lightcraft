@@ -74,10 +74,12 @@ their promotion is counted once and undone together with the catalog import.
 One bad record costs that record, not the import (issue #1588). An image whose file, folder or root folder
 record is gone from the catalog, or whose original path is empty, is skipped together with its virtual copies, and
 so is a virtual copy whose master is not in the catalog: these records are incomplete (Lightroom leaves them behind
-and ignores them). So are the contradictory records of a damaged catalog: a second image with an id an earlier
-image has, and a virtual copy whose master is itself a virtual copy. A duplicate is left out before anything else
-looks at it, so it can't take the first image's records or virtual copies with it; it is left out even when the
-first image is itself skipped. An image whose own id is not a whole number (a fraction such as 1.5, text, or NULL
+and ignores them). So are the contradictory records of a damaged catalog: images that repeat another image's
+id, and a virtual copy whose master is itself a virtual copy. Of the images with one id, the first original that can
+be imported keeps it (its file, folder and root folder records are there and its file is of a type LightCraft reads),
+else the first virtual copy of such an original, else the first image. The others are left out before anything else
+looks at them, wherever they are in the catalog, so they can't take its records or virtual copies with them; they are
+left out even when the image that keeps the id is itself skipped. An image whose own id is not a whole number (a fraction such as 1.5, text, or NULL
 where the table does not number its rows itself) or does not fit in 64 bits is left out the same way: it is not
 image 1 or image 0, so it takes none of their records.
 The result lists them as data (`skipped`: each image id with its reason,
@@ -124,7 +126,7 @@ Before changing records, the importer attempts to save source image records, dec
 verbatim develop settings, history, snapshots and collection content to compressed
 `Interop/lightroom-import-N.lca` recovery archives in the LightCraft library. The records of skipped images are
 kept there too (`skipped_photos`, with the reasons in `skipped`), as an imported image's are; one skipped for a
-repeated id has only its own row, since the other records under that id are the first image's, and so has one
+repeated id has only its own row, since the other records under that id go to the image that keeps it, and so has one
 skipped for a damaged id, with that id as the catalog has it. An archive too big
 for the size limit leaves these records out first (below). Archiving is
 best-effort: a size limit, or a failure writing the archive itself, produces a warning (naming the

@@ -72,7 +72,7 @@ fn file_type_counts_include_video_once_and_virtual_copies_stay_with_their_master
     data.keep_masters(data.selected_masters(&FileTypes::from(["mov".into()])).unwrap());
     assert!(data.members.is_empty());
     assert_eq!(data.photos.len(), 1);
-    assert!(is_catalog_video(&data.photos[0]));
+    assert!(is_catalog_video(&data.photos[0].image, Path::new(&data.photos[0].path)));
 }
 
 /// A crafted `.lrcat` that names a program as a photo's original gets no record for it, so
@@ -1649,7 +1649,8 @@ fn contradictory_images_are_skipped_and_the_rest_imports() {
 }
 
 /// A second image with an id already used must not take the first one, or its virtual copy, with
-/// it: refusing its original, or finding its file record gone, used to drop every image with that id.
+/// it: refusing its original, or finding its file record gone, used to drop every image with that id. In a catalog
+/// file the one kept is the first that can be imported, wherever the damaged one is, with its caption.
 #[test]
 fn a_duplicate_image_id_costs_only_the_duplicate() {
     let mut data = sample();
@@ -1669,24 +1670,59 @@ fn a_duplicate_image_id_costs_only_the_duplicate() {
     for (duplicate_file, case) in [(2, "a refused file type"), (9, "no file record")] {
         let mut tables = one_row(photo_tables(("/catalog/", "")));
         tables[2].2.push(vec![N, I(1), T("payload.exe".into())]);
-        tables[3] = (
-            "Adobe_images",
-            "id_local INTEGER PRIMARY KEY, id_global, rootFile, masterImage, fileFormat, fileWidth, fileHeight, rating, pick",
-            vec![
-                vec![N, T("master".into()), I(1), N, T("ARW".into()), I(20), I(10), I(5), I(1)],
-                vec![N, T("copy".into()), I(1), I(1), T("ARW".into()), I(20), I(10), I(3), I(0)],
-                vec![I(1), T("duplicate".into()), I(duplicate_file), N, T("ARW".into()), I(20), I(10), I(0), I(0)],
-            ],
-        );
-        let catalog = read_tables(&tables, &format!("duplicate-{duplicate_file}"));
-        let read: Vec<_> = catalog.photos.iter().map(|p| (p.source_id, p.uuid.as_str())).collect();
-        assert_eq!(read, [(1, "master"), (2, "copy")], "{case}");
-        assert_eq!(catalog.skipped, [SkippedImage { image: Some(1), reason: SkipReason::DuplicateId }], "{case}");
-        assert!(catalog.warnings.is_empty(), "{case}: {:?}", catalog.warnings);
-        let mut s = crate::Session::new();
-        let r = apply(&mut s, catalog, false).unwrap();
-        assert_eq!(r["photos"], 2, "{case}: {r}");
-        assert_eq!(s.catalog.photos().filter(|p| p.copy_of.is_some()).count(), 1, "{case}");
+        tables.push(("AgLibraryIPTC", "id_local INTEGER PRIMARY KEY, caption, image", vec![vec![N, T("Mine".into()), I(1)]]));
+        let image = |id, uuid: &str, file, master| vec![I(id), T(uuid.into()), I(file), I(master), T("ARW".into()), I(20), I(10)];
+        let (master, copy, duplicate) = (image(1, "master", 1, 0), image(2, "copy", 1, 1), image(1, "duplicate", duplicate_file, 0));
+        for images in [vec![master.clone(), copy.clone(), duplicate.clone()], vec![duplicate, master, copy]] {
+            tables[3] = ("Adobe_images", "id_local, id_global, rootFile, masterImage, fileFormat, fileWidth, fileHeight", images);
+            let catalog = read_tables(&tables, &format!("duplicate-{duplicate_file}"));
+            let read: Vec<_> = catalog.photos.iter().map(|p| (p.source_id, p.uuid.as_str(), p.caption.as_str())).collect();
+            assert_eq!(read, [(1, "master", "Mine"), (2, "copy", "")], "{case}");
+            assert_eq!(catalog.skipped, [SkippedImage { image: Some(1), reason: SkipReason::DuplicateId }], "{case}");
+            assert!(catalog.warnings.is_empty(), "{case}: {:?}", catalog.warnings);
+            let mut s = crate::Session::new();
+            let r = apply(&mut s, catalog, false).unwrap();
+            assert_eq!(r["photos"], 2, "{case}: {r}");
+            assert_eq!(s.catalog.photos().filter(|p| p.copy_of.is_some()).count(), 1, "{case}");
+        }
+    }
+}
+
+/// Which of the images with one id is imported when a virtual copy is among them: an original before a copy, and a
+/// copy of an original that is imported before one that would be left out. With none to import, the first row gives
+/// the reason.
+#[test]
+fn a_repeated_image_id_goes_to_the_image_that_can_be_imported() {
+    use SqlValue::{Integer as I, Text as T};
+    let image = |id, uuid: &str, file, master| vec![I(id), T(uuid.into()), I(file), I(master), T("ARW".into()), I(20), I(10)];
+    let duplicate = SkipReason::DuplicateId;
+    let cases = [
+        (
+            "a copy, then an original",
+            vec![image(1, "other", 1, 0), image(2, "copy", 1, 1), image(2, "original", 1, 0)],
+            vec!["other", "original"],
+            vec![duplicate],
+        ),
+        (
+            "a copy of nothing, then a good copy",
+            vec![image(2, "stray", 1, 99), image(2, "copy", 1, 1), image(1, "other", 1, 0)],
+            vec!["copy", "other"],
+            vec![duplicate],
+        ),
+        (
+            "a copy without a file, then a good copy",
+            vec![image(2, "no-file", 9, 1), image(2, "copy", 1, 1), image(1, "other", 1, 0)],
+            vec!["copy", "other"],
+            vec![duplicate],
+        ),
+        ("none that can be imported", vec![image(2, "stray", 1, 99), image(2, "no-file", 9, 0)], vec![], vec![duplicate, SkipReason::MissingMaster]),
+    ];
+    for (case, images, imported, reasons) in cases {
+        let mut tables = one_row(photo_tables(("/catalog/", "")));
+        tables[3] = ("Adobe_images", "id_local, id_global, rootFile, masterImage, fileFormat, fileWidth, fileHeight", images);
+        let catalog = read_tables(&tables, "repeated-id");
+        assert_eq!(catalog.photos.iter().map(|p| p.uuid.as_str()).collect::<Vec<_>>(), imported, "{case}");
+        assert_eq!(catalog.skipped.iter().map(|s| s.reason).collect::<Vec<_>>(), reasons, "{case}");
     }
 }
 
@@ -2842,8 +2878,8 @@ fn complementary_file_type_imports_reuse_the_complete_recovery_archive() {
 }
 
 /// The images a damaged catalog has skipped are in the recovery archive with the reasons, each with what the catalog
-/// keeps for it. A repeated image id has only its own row: the other records under that id are the first image's. So
-/// has an id that is not a whole number, which no other record can name.
+/// keeps for it. A repeated image id has only its own row: the other records under that id go to the image that
+/// keeps it. So has an id that is not a whole number, which no other record can name.
 #[test]
 fn the_recovery_archive_keeps_the_skipped_images_records() {
     use SqlValue::{Integer as I, Null as N, Real as R, Text as T};

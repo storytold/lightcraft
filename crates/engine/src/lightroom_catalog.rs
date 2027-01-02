@@ -1,7 +1,7 @@
 //! Direct, read-only Lightroom Classic catalog import. SQLite pages are read in Rust;
 //! Lightroom, Python and a C SQLite runtime are not needed. Original paths stay in place.
 //! Raw settings are archived before mutation; mapped edits are approximations, not Adobe renders.
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
@@ -404,8 +404,8 @@ pub struct CatalogImport {
     pub skipped: Vec<SkippedImage>,
     /// The records of the images in `skipped`, kept for the recovery archive and to tell a copy of a
     /// skipped virtual copy from one whose master is gone. One whose file, folder or root record is
-    /// gone, or whose path is empty, has an empty `path`; one with an id an earlier image has has only
-    /// its own row, since what the catalog keeps under that id is the earlier image's, and so has one
+    /// gone, or whose path is empty, has an empty `path`; one with the id of another image has only
+    /// its own row, since what the catalog keeps under that id goes to that image, and so has one
     /// whose id names no image: its `source_id` is 0, which no virtual copy names as its master.
     #[serde(skip)]
     pub skipped_photos: Vec<CatalogPhoto>,
@@ -449,7 +449,7 @@ pub enum SkipReason {
     MissingMaster,
     /// A virtual copy whose master is itself a virtual copy (or the copy itself).
     MasterIsCopy,
-    /// An image whose id an earlier image of the catalog has.
+    /// An image whose id another image of the catalog keeps: the first one with it that can be imported.
     DuplicateId,
     /// An image whose id is not a whole number (NULL, text or a fraction) or is out of `i64` range.
     InvalidId,
@@ -962,10 +962,25 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
     // instead of failing the import. Only the masters are listed here: a copy of a skipped virtual
     // copy is contradictory whatever happened to that one, which `skip_inconsistent_records` says
     let mut orphans = HashSet::new();
-    // a second image with an id already read is skipped before anything is keyed by its id, so it
-    // can't take the first one's records or its virtual copies with it (#1588)
-    let mut ids = HashSet::new();
-    for image in table("Adobe_images", &mut out.warnings)? {
+    // the root folder's id and path, the folder's path and the file name of an image's original.
+    // Read strictly: a NULL, text or fractional reference names no record, not record 0 (or 1 for 1.5), whose
+    // path would merge this image into another photo
+    let original_of = |image: &Row| -> Result<(i64, &str, &str, &str), SkipReason> {
+        let file = id_of(image, "rootFile").and_then(|f| files.get(&f)).ok_or(SkipReason::MissingFile)?;
+        let folder = id_of(file, "folder").and_then(|f| folders.get(&f)).ok_or(SkipReason::MissingFolder)?;
+        let root_id = id_of(folder, "rootFolder").filter(|r| roots.contains_key(r)).ok_or(SkipReason::MissingRoot)?;
+        let root_path = root_paths.get(&root_id).map_or("", String::as_str);
+        let name = text(file, "idx_filename");
+        if root_path.is_empty() || name.is_empty() {
+            return Err(SkipReason::IncompletePath);
+        }
+        Ok((root_id, root_path, text(folder, "pathFromRoot"), name))
+    };
+    let images = table("Adobe_images", &mut out.warnings)?;
+    // of the images with one id, all but one are skipped before anything is keyed by the id, so they
+    // can't take that one's records or its virtual copies with them (#1588)
+    let owners = id_owners(&images, |image| original_of(image).ok().map(|(_, _, _, name)| name));
+    for (row, image) in images.into_iter().enumerate() {
         ensure_read_active(cancel)?;
         // read strictly, as the rows that name an image read theirs: 1.5 is not image 1, whose records it would take
         let id = id_of(&image, "id_local");
@@ -987,7 +1002,7 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
             out.skip(photo, SkipReason::InvalidId);
             continue;
         };
-        if !ids.insert(id) {
+        if owners.get(&id) != Some(&row) {
             out.skip(photo, SkipReason::DuplicateId);
             continue;
         }
@@ -1004,14 +1019,7 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
         photo.snapshots = snapshots.remove(&id).unwrap_or_default();
         photo.caption = captions.remove(&id).unwrap_or_default();
         let is_master = number(&photo.image, "masterImage") == 0;
-        // read strictly: a NULL, text or fractional reference names no record, not record 0 (or 1 for 1.5), whose
-        // path would merge this image into another photo
-        let record = id_of(&photo.image, "rootFile").and_then(|f| files.get(&f)).ok_or(SkipReason::MissingFile).and_then(|file| {
-            let folder = id_of(file, "folder").and_then(|f| folders.get(&f)).ok_or(SkipReason::MissingFolder)?;
-            let root = id_of(folder, "rootFolder").and_then(|r| roots.get(&r)).ok_or(SkipReason::MissingRoot)?;
-            Ok((file, folder, root))
-        });
-        let (file, folder, root) = match record {
+        let (root_id, root_path, folder_path, name) = match original_of(&photo.image) {
             Ok(found) => found,
             Err(reason) => {
                 out.skip(photo, reason);
@@ -1019,15 +1027,6 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
                 continue;
             }
         };
-        let root_id = number(root, "id_local");
-        let root_path = root_paths.get(&root_id).map_or("", String::as_str);
-        let folder_path = text(folder, "pathFromRoot");
-        let name = text(file, "idx_filename");
-        if root_path.is_empty() || name.is_empty() {
-            out.skip(photo, SkipReason::IncompletePath);
-            orphans.extend(is_master.then_some(id));
-            continue;
-        }
         (photo.path, photo.original) = original_path(root_path, folder_path, name, document);
         if let Original::Refused(why) = &photo.original
             && !refused_roots.contains(&root_id)
@@ -1046,6 +1045,45 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
         return Err(unreadable(source, "it changed during reading; close Lightroom and retry"));
     }
     Ok(out)
+}
+
+/// The row in `images` that keeps each image id. That is the id's only row, unless a damaged catalog
+/// repeats it. Then it is the first original that can be imported, else the first virtual copy of
+/// such an original, else the first row: a row that would be left out anyway takes nothing from one
+/// that wouldn't. `file_name` gives the file name of an image's original, when the catalog has its records.
+fn id_owners<'a>(images: &[Row], file_name: impl Fn(&Row) -> Option<&'a str>) -> HashMap<i64, usize> {
+    let mut owners = HashMap::new();
+    let mut repeated: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
+    for (row, id) in images.iter().enumerate().filter_map(|(row, image)| Some((row, id_of(image, "id_local")?))) {
+        match owners.entry(id) {
+            Entry::Vacant(free) => {
+                free.insert(row);
+            }
+            Entry::Occupied(first) => repeated.entry(id).or_insert_with(|| vec![*first.get()]).push(row),
+        }
+    }
+    let imports = |row: usize| {
+        let image = &images[row];
+        number(image, "masterImage") == 0 && file_name(image).is_some_and(|name| reads_original(image, Path::new(name)))
+    };
+    // originals first, since which copies can be imported depends on them
+    repeated.retain(|id, rows| match rows.iter().find(|row| imports(**row)) {
+        Some(original) => {
+            owners.insert(*id, *original);
+            false
+        }
+        None => true,
+    });
+    for (id, rows) in repeated {
+        let copy = rows.into_iter().find(|row| {
+            let master = number(&images[*row], "masterImage");
+            master != 0 && file_name(&images[*row]).is_some() && owners.get(&master).is_some_and(|master| imports(*master))
+        });
+        if let Some(copy) = copy {
+            owners.insert(id, copy);
+        }
+    }
+    owners
 }
 
 /// A keyword's path from the top of its hierarchy (`Travel|Goa`), the id of the keyword it starts at,
@@ -1089,10 +1127,15 @@ fn drop_copies_of(data: &mut CatalogImport, masters: &HashSet<i64>) {
 
 /// A video the catalog lists with the format `VIDEO` and a video extension. Videos aren't image
 /// types, but they become video records (never opened by the system opener), so they pass.
-fn is_catalog_video(p: &CatalogPhoto) -> bool {
+fn is_catalog_video(image: &Row, path: &Path) -> bool {
     const EXTENSIONS: [&str; 12] = ["mp4", "mov", "m4v", "avi", "mts", "m2ts", "3gp", "mkv", "webm", "wmv", "mpg", "mpeg"];
-    text(&p.image, "fileFormat").eq_ignore_ascii_case("VIDEO")
-        && Path::new(&p.path).extension().and_then(|e| e.to_str()).is_some_and(|e| EXTENSIONS.iter().any(|x| e.eq_ignore_ascii_case(x)))
+    text(image, "fileFormat").eq_ignore_ascii_case("VIDEO")
+        && path.extension().and_then(|e| e.to_str()).is_some_and(|e| EXTENSIONS.iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
+/// Whether LightCraft reads the file type of the original at `path` that `image` lists.
+fn reads_original(image: &Row, path: &Path) -> bool {
+    crate::open_path::is_media(path) || is_catalog_video(image, path)
 }
 
 /// Drop the catalog's images whose original is not a file type LightCraft reads, saying so in the
@@ -1111,7 +1154,7 @@ pub(crate) fn refuse_non_media(data: &mut CatalogImport) {
     let refused: HashSet<i64> = data
         .photos
         .iter()
-        .filter(|p| number(&p.image, "masterImage") == 0 && !crate::open_path::is_media(Path::new(&p.path)) && !is_catalog_video(p))
+        .filter(|p| number(&p.image, "masterImage") == 0 && !reads_original(&p.image, Path::new(&p.path)))
         .map(|p| p.source_id)
         .collect();
     if refused.is_empty() {
@@ -2036,7 +2079,7 @@ pub(crate) fn catalog_photo(src: &CatalogPhoto, id: PhotoId, now: &str) -> Photo
     if ["RAW", "DNG", "ARW", "CR2", "CR3", "CRW", "NEF", "NRW", "RAF", "ORF", "RW2", "PEF"].contains(&p.format.to_uppercase().as_str()) {
         p.kind = lightcraft_catalog::MediaKind::Raw;
     }
-    if is_catalog_video(src) {
+    if is_catalog_video(&src.image, Path::new(&src.path)) {
         p.kind = lightcraft_catalog::MediaKind::Video;
     }
     p.sidecar_read_profile = Some(crate::sidecar::NONE_READ.into());
