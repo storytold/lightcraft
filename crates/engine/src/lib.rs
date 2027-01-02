@@ -368,6 +368,8 @@ pub struct UndoEntry {
     /// The step brought in what a photo's file says beside a sidecar that was never read (Locate Missing File):
     /// undoing or redoing it writes no sidecar either ([`Session::skip_auto_write`]).
     pub(crate) leave_sidecars: bool,
+    /// Component-index shift performed by `mask.component` duplicate/delete, reversed on undo/redo.
+    pub(crate) mask_shift: Option<segment::ComponentShift>,
     /// The photo whose masks every edit in the step changed in place: each was made by a mask command or a mask's
     /// background fill ([`Session::set_develop_of_masks`]), and taking it back or doing it again changes them where they
     /// are. Told by what made the step, never by its label, which a caller can choose (issue #6954). Only that photo:
@@ -2009,6 +2011,7 @@ impl Session {
             sort: None,
             preserve_faces,
             leave_sidecars: false,
+            mask_shift: None,
             masks_in_place: self.editing_masks,
         });
         self.commits = self.commits.wrapping_add(1);
@@ -2449,9 +2452,15 @@ impl Session {
             return;
         }
         let Some(entries) = self.undo.get(self.undo.len() - n..) else { return };
-        // Trash steps, folder moves, partially applied file steps and lossless conversions stay on their own.
+        // Trash steps, folder moves, partially applied file steps, lossless conversions and mask
+        // component-shift steps stay on their own.
         if entries.iter().any(|e| {
-            e.folder.is_some() || !e.retry_inverse.is_empty() || !e.retry_sidecars.is_empty() || e.trash.is_some() || e.preserve_faces.is_some()
+            e.folder.is_some()
+                || !e.retry_inverse.is_empty()
+                || !e.retry_sidecars.is_empty()
+                || e.trash.is_some()
+                || e.preserve_faces.is_some()
+                || e.mask_shift.is_some()
         }) {
             return;
         }
@@ -2508,6 +2517,7 @@ impl Session {
             sort: None,
             preserve_faces: None,
             leave_sidecars,
+            mask_shift: None,
             masks_in_place,
         };
         if below {
@@ -2797,6 +2807,7 @@ impl Session {
         let sort = self.put_back_sort(e.sort);
         self.show_undone(&e.op);
         self.reconcile_view();
+        let mask_shift = e.mask_shift.take().map(|shift| self.apply_component_shift(shift));
         self.forget_stale_subject_requests();
         // (consumed when the command ends: a call outside one must not hold back a later command's write)
         self.skip_auto_write |= e.leave_sidecars && self.depth > 0;
@@ -2814,6 +2825,7 @@ impl Session {
             sort,
             preserve_faces: e.preserve_faces.clone(),
             leave_sidecars: e.leave_sidecars,
+            mask_shift,
             masks_in_place,
         });
         Ok(noted(undo_label_text(&e.label).to_string(), note))
@@ -2850,6 +2862,7 @@ impl Session {
             sort: None,
             preserve_faces: e.preserve_faces.clone(),
             leave_sidecars: e.leave_sidecars,
+            mask_shift: None,
             masks_in_place: e.masks_in_place,
         })
     }
@@ -2944,6 +2957,7 @@ impl Session {
         self.follow_edit_in_interaction(&e.op);
         self.show_undone(&e.op);
         self.reconcile_view();
+        let mask_shift = e.mask_shift.take().map(|shift| self.apply_component_shift(shift));
         self.forget_stale_subject_requests();
         // (consumed when the command ends: a call outside one must not hold back a later command's write)
         self.skip_auto_write |= e.leave_sidecars && self.depth > 0;
@@ -2961,6 +2975,7 @@ impl Session {
             sort,
             preserve_faces: e.preserve_faces.clone(),
             leave_sidecars: e.leave_sidecars,
+            mask_shift,
             masks_in_place,
         });
         // a folder made again (redo of New Folder): its record is written before this returns, as for

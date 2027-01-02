@@ -1830,6 +1830,7 @@ fn an_undo_step_that_cannot_be_rolled_back_whole_is_journaled_and_can_be_taken_b
         sort: None,
         preserve_faces: None,
         leave_sidecars: false,
+        mask_shift: None,
         masks_in_place: None,
     });
     let (undo_len, redo_len) = (s.undo.len(), s.redo.len());
@@ -1902,6 +1903,7 @@ fn a_partly_applied_undo_step_keeps_its_retry_inverses() {
         sort: None,
         preserve_faces: None,
         leave_sidecars: false,
+        mask_shift: None,
         masks_in_place: None,
     });
     assert!(s.execute("edit.undo", &json!({})).is_err());

@@ -260,30 +260,47 @@ pub(crate) fn clicks_of(include: &[Point], exclude: &[Point]) -> Vec<Click> {
     include.iter().map(|p| Click { at: *p, include: true }).chain(exclude.iter().map(|p| Click { at: *p, include: false })).collect()
 }
 
-fn masks_edit(s: &mut Session, c: &str, label: &str, f: impl FnOnce(&mut Vec<Mask>, &mut Option<u32>) -> Result<()>) -> Result<Value> {
-    masks_edit_or_replace(s, c, label, |masks, active| f(masks, active).map(|()| true))
-}
-
-/// [`masks_edit`] whose `f` says whether it edited the masks in place (`true`), or put a new component in the place of
-/// one (`false`: [`Session::set_develop`], not [`Session::set_develop_of_masks`]).
-fn masks_edit_or_replace(s: &mut Session, c: &str, label: &str, f: impl FnOnce(&mut Vec<Mask>, &mut Option<u32>) -> Result<bool>) -> Result<Value> {
+fn masks_edit_with<T>(
+    s: &mut Session,
+    c: &str,
+    label: &str,
+    in_place: impl FnOnce(&mut Vec<Mask>, &mut Option<u32>) -> Result<(bool, T)>,
+    after: impl FnOnce(&mut Session, crate::PhotoId, T) -> Option<crate::segment::ComponentShift>,
+) -> Result<Value> {
     let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
     let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
     let mut active = s.active_mask;
     // the Lens Blur focus follows its mask: a deleted one stops being the focus, so a new mask
     // that gets its id (the next id is the highest + 1) doesn't turn into it
     let focus = d.lens_blur.focus_mask.filter(|f| d.masks.iter().any(|m| m.id == *f));
-    let in_place = f(&mut d.masks, &mut active)?;
+    let (in_place, out) = in_place(&mut d.masks, &mut active)?;
     d.lens_blur.focus_mask = focus.filter(|f| d.masks.iter().any(|m| m.id == *f));
+    let before_commits = s.commits;
     if in_place {
         s.set_develop_of_masks(id, d, label)?;
     } else {
         s.set_develop(id, d, label)?;
     }
     s.active_mask = active;
+    if let Some(shift) = after(s, id, out)
+        && s.commits != before_commits
+        && let Some(entry) = s.undo.last_mut()
+    {
+        entry.mask_shift = Some(shift);
+    }
     // (a deleted mask's Find Subject request must not fill a later mask that takes its id)
     s.forget_stale_subject_requests();
     Ok(with_mask_limit(s, id, json!({"activeMask": active})))
+}
+
+/// [`masks_edit`] whose `f` says whether it edited the masks in place (`true`), or put a new component in the place of
+/// one (`false`: [`Session::set_develop`], not [`Session::set_develop_of_masks`]).
+fn masks_edit_or_replace(s: &mut Session, c: &str, label: &str, f: impl FnOnce(&mut Vec<Mask>, &mut Option<u32>) -> Result<bool>) -> Result<Value> {
+    masks_edit_with(s, c, label, |masks, active| f(masks, active).map(|in_place| (in_place, ())), |_, _, ()| None)
+}
+
+fn masks_edit(s: &mut Session, c: &str, label: &str, f: impl FnOnce(&mut Vec<Mask>, &mut Option<u32>) -> Result<()>) -> Result<Value> {
+    masks_edit_or_replace(s, c, label, |masks, active| f(masks, active).map(|()| true))
 }
 
 /// `out` with the masks of photo `id` whose adjustments its renders apply (`appliedMasks`, ids in order) and the most
@@ -1198,32 +1215,52 @@ pub fn specs() -> Vec<CommandSpec> {
                     "delete" => Some((mid, k)),
                     _ => None,
                 };
-                let out = masks_edit(s, c, label, |masks, active| {
-                    let i = find(masks, mid, c)?;
-                    let comps = &mut masks[i].components;
-                    let comp = comps.get_mut(k).ok_or_else(|| bad(c, "no such component"))?;
-                    match action.as_str() {
-                        "invert" => comp.invert = !comp.invert,
-                        "rename" => comp.name = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string),
-                        "op" => comp.op = op.ok_or_else(|| bad(c, "missing op"))?,
-                        "duplicate" => {
-                            let copy = comp.clone();
-                            comps.insert(k + 1, copy);
-                        }
-                        _ => {
-                            comps.remove(k);
-                            if comps.is_empty() {
-                                masks.remove(i);
-                                // deleting another mask (by id) keeps the selection, unless that mask is gone too:
-                                // undoing "add mask" leaves the mask it took away selected
-                                if active.is_some_and(|a| !masks.iter().any(|m| m.id == a)) {
-                                    *active = masks.last().map(|m| m.id);
+                let out = masks_edit_with(
+                    s,
+                    c,
+                    label,
+                    |masks, active| {
+                        let i = find(masks, mid, c)?;
+                        let comps = &mut masks[i].components;
+                        let comp = comps.get_mut(k).ok_or_else(|| bad(c, "no such component"))?;
+                        let mut gone = false;
+                        match action.as_str() {
+                            "invert" => comp.invert = !comp.invert,
+                            "rename" => comp.name = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string),
+                            "op" => comp.op = op.ok_or_else(|| bad(c, "missing op"))?,
+                            "duplicate" => {
+                                let copy = comp.clone();
+                                comps.insert(k + 1, copy);
+                            }
+                            _ => {
+                                comps.remove(k);
+                                if comps.is_empty() {
+                                    masks.remove(i);
+                                    gone = true;
+                                    // deleting another mask (by id) keeps the selection, unless that mask is gone too:
+                                    // undoing "add mask" leaves the mask it took away selected
+                                    if active.is_some_and(|a| !masks.iter().any(|m| m.id == a)) {
+                                        *active = masks.last().map(|m| m.id);
+                                    }
                                 }
                             }
                         }
-                    }
-                    Ok(())
-                });
+                        Ok((true, gone))
+                    },
+                    |s, id, gone| match action.as_str() {
+                        "duplicate" => {
+                            let before = s.snapshot_component_requests(id, mid);
+                            s.shift_subject_requests_on_insert(id, mid, k + 1);
+                            Some(s.component_shift_from(id, mid, before)).filter(|shift| !shift.is_empty())
+                        }
+                        "delete" => {
+                            let before = s.snapshot_component_requests(id, mid);
+                            s.shift_subject_requests_on_remove(id, mid, k, gone);
+                            (!gone).then(|| s.component_shift_from(id, mid, before)).filter(|shift| !shift.is_empty())
+                        }
+                        _ => None,
+                    },
+                );
                 s.component_edit = None;
                 out
             }
