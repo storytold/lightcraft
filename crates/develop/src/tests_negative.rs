@@ -6,9 +6,11 @@ use serde_json::json;
 use crate::presets::{Preset, SettingsGroup, extract_groups};
 use crate::*;
 
+/// A conversion as stored before Scene Color was the default: measured with Neutral.
 fn on() -> DevelopSettings {
     let mut s = DevelopSettings::default();
     s.negative.enabled = true;
+    s.negative.measure_neutral = true;
     s.negative.preset = "Portra 400".into();
     s.negative.base = Some([0.6, 0.35, 0.15]);
     s.negative.gray = Some([0.4, 0.4, 0.4]);
@@ -64,6 +66,28 @@ fn a_measurement_without_a_balance_has_none() {
 fn not_a_number_becomes_the_default() {
     let n = Negative { range: f64::NAN, contrast: f64::INFINITY, gray: Some([f64::NAN, 0.5, 2.0]), ..Negative::default() }.sanitized();
     assert_eq!((n.range, n.contrast, n.gray), (3.0, 0.0, Some([0.0, 0.5, 1.0])));
+}
+
+#[test]
+fn a_dynamic_range_is_automatic_until_one_is_set() {
+    let mut s = on();
+    s.negative.advanced = true;
+    assert_eq!(s.negative.stated_range(), None);
+    // reading settings from outside does not state it
+    let read = DevelopSettings::from_untrusted_json(&s.to_json()).unwrap().merged(&json!({"light": {"exposure": 1.0}})).unwrap();
+    assert_eq!(read.negative.stated_range(), None);
+    // 3 is the number that means automatic, and can be set all the same: also through JSON
+    for v in [3.0, 5.0] {
+        assert!(controls::set(&mut s, controls::RANGE, v));
+        assert_eq!(s.negative.stated_range(), Some(v));
+        assert_eq!(DevelopSettings::from_untrusted_json(&s.to_json()).unwrap().negative.stated_range(), Some(v));
+    }
+    assert!(controls::reset(&mut s, controls::RANGE));
+    assert_eq!(s.negative.stated_range(), None);
+    // Simple has none
+    controls::set(&mut s, controls::RANGE, 5.0);
+    s.negative.advanced = false;
+    assert_eq!(s.negative.stated_range(), None);
 }
 
 #[test]
@@ -147,8 +171,8 @@ fn a_partial_measurement_replaces_the_photos_whole() {
 }
 
 #[test]
-fn the_default_measure_balance_is_not_written_and_a_scene_one_round_trips() {
-    // neutral is the default: a stored conversion keeps its JSON, and so its hash and caches
+fn a_neutral_measure_balance_is_not_written_and_a_scene_one_round_trips() {
+    // a conversion stored while neutral was the default keeps its JSON, and so its hash and caches
     let neutral = on();
     assert!(neutral.negative.measure_neutral);
     assert!(neutral.to_json()["negative"].get("measure_neutral").is_none());
@@ -157,9 +181,24 @@ fn the_default_measure_balance_is_not_written_and_a_scene_one_round_trips() {
     assert_eq!(scene.to_json()["negative"]["measure_neutral"], json!(false));
     assert_ne!(scene.hash64(), neutral.hash64());
     assert_eq!(DevelopSettings::from_json(&scene.to_json()).unwrap(), scene);
-    // a file that predates the choice reads as neutral
+    // a file that predates the choice reads as neutral, and a photo with no conversion starts with scene color
     let old = DevelopSettings::from_json(&json!({"negative": {"enabled": true}})).unwrap();
     assert!(old.negative.measure_neutral);
+    assert!(!DevelopSettings::from_json(&json!({})).unwrap().negative.measure_neutral);
+}
+
+#[test]
+fn a_partial_measurement_without_its_balance_choice_is_a_neutral_one() {
+    // a preset or a merge from before the choice, on a photo that never had a conversion
+    let m = on().negative.measured;
+    let partial = json!({"negative": {"enabled": true, "measured": m}});
+    let fresh = DevelopSettings::default();
+    let preset = Preset { id: "p".into(), name: "P".into(), group: "G".into(), settings: partial.clone(), favorite: false, builtin: false };
+    for n in [fresh.merged(&partial).unwrap().negative, preset.apply(&fresh, 1.0).negative, preset.apply(&fresh, 0.75).negative] {
+        assert_eq!((n.measure_neutral, n.measured), (true, m));
+    }
+    // without a measurement the photo's own choice stands
+    assert!(!fresh.merged(&json!({"negative": {"enabled": true}})).unwrap().negative.measure_neutral);
 }
 
 #[test]

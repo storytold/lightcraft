@@ -56,7 +56,8 @@ pub struct Walked {
     pub skipped: usize,
 }
 
-/// Whether the entry has a dot-prefixed name or a Windows or macOS hidden attribute.
+/// Whether the entry has a dot-prefixed name or a Windows or macOS hidden attribute (a link's
+/// own, not its target's).
 pub fn is_hidden_entry(entry: &std::fs::DirEntry) -> bool {
     hidden_with_metadata(&entry.path(), || entry.metadata())
 }
@@ -64,6 +65,12 @@ pub fn is_hidden_entry(entry: &std::fs::DirEntry) -> bool {
 /// Whether the path has a dot-prefixed name or a Windows or macOS hidden attribute.
 pub fn is_hidden_path(path: &Path) -> bool {
     hidden_with_metadata(path, || std::fs::symlink_metadata(path))
+}
+
+/// [`is_hidden_path`] for a path whose own metadata (not a link's target's) the caller has
+/// already read, so the attribute costs no second read.
+pub(crate) fn is_hidden_with(path: &Path, metadata: &std::fs::Metadata) -> bool {
+    hidden_with_metadata(path, || Ok(metadata.clone()))
 }
 
 fn hidden_with_metadata(path: &Path, metadata: impl FnOnce() -> std::io::Result<std::fs::Metadata>) -> bool {
@@ -120,14 +127,14 @@ fn settled_time(dir: &Path) -> Option<std::time::SystemTime> {
     modified.checked_add(TIME_GRAIN).filter(|t| *t <= now).map(|_| modified)
 }
 
-/// The files below folder `root` that `keep` accepts. Hidden entries (names starting with `.`)
+/// The files below folder `root` that `keep` accepts. Hidden entries (see [`is_hidden_entry`])
 /// are left out, the walk stays out of what [`keeps_out`] says of the folder `library` (the open
 /// library's: its data folders, and the library reached under another name), and stops at
 /// `limits` (see [`Walked::truncated`]). Unreadable folders are skipped and counted
 /// ([`Walked::unreadable`]), as are inaccessible links ([`Walked::inaccessible`]) and the files
 /// `keep` refuses ([`Walked::skipped`]).
 pub fn files_in(root: &Path, library: Option<&Path>, limits: Limits, keep: impl FnMut(&Path) -> bool) -> Walked {
-    walk(root, library, limits, keep, |_| true, None, None)
+    walk(root, library, limits, keep, |_| true, None, Asked::default())
 }
 
 /// A library folder as a walk compares folders with it: as named and as resolved on disk.
@@ -305,14 +312,14 @@ pub fn files_in_entering(
     keep: impl FnMut(&Path) -> bool,
     enter: impl FnMut(&Path) -> bool,
 ) -> Walked {
-    walk(root, library, limits, keep, enter, None, None)
+    walk(root, library, limits, keep, enter, None, Asked::default())
 }
 
 /// [`files_in`], handing the listing of every folder it reads to `note`: who walks a folder to
 /// find its files has, with that, the answer to "is this name there" for everything in it, and
 /// need not ask the disk again (a round trip for each name on a network share).
 pub fn files_in_noting(root: &Path, library: Option<&Path>, limits: Limits, keep: impl FnMut(&Path) -> bool, note: NoteFolder) -> Walked {
-    walk(root, library, limits, keep, |_| true, Some((note, false)), None)
+    walk(root, library, limits, keep, |_| true, Some((note, false)), Asked::default())
 }
 
 /// Like [`files_in_noting`], but some regular files are needed only in the
@@ -326,13 +333,13 @@ pub(crate) fn files_in_noting_except(
     note: NoteFolder,
     list_only: &dyn Fn(&Path) -> bool,
 ) -> Walked {
-    walk(root, library, limits, keep, |_| true, Some((note, false)), Some(list_only))
+    walk(root, library, limits, keep, |_| true, Some((note, false)), Asked { list_only: Some(list_only), ..Asked::default() })
 }
 
 /// [`files_in_noting`], also reading each folder's modification time (before it is listed; a round
 /// trip on a network share) and handing it over when it is old enough to show a later change.
 pub fn files_in_noting_timed(root: &Path, library: Option<&Path>, limits: Limits, keep: impl FnMut(&Path) -> bool, note: NoteFolder) -> Walked {
-    walk(root, library, limits, keep, |_| true, Some((note, true)), None)
+    walk(root, library, limits, keep, |_| true, Some((note, true)), Asked::default())
 }
 
 /// What [`list_folder`] read, as a [`NoteFolder`] takes it: the entries, whether that is all of them, and the folder's time.
@@ -366,6 +373,30 @@ pub(crate) fn list_folder(dir: &Path, cancel: &std::sync::atomic::AtomicBool) ->
     Some((names, complete, modified))
 }
 
+/// [`files_in`] that asks the disk for nothing more once `cancel` is set (what it found is part of it then).
+pub(crate) fn files_in_until(root: &Path, limits: Limits, keep: impl FnMut(&Path) -> bool, cancel: &std::sync::atomic::AtomicBool) -> Walked {
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return Walked::default();
+    }
+    walk(root, None, limits, keep, |_| true, None, Asked { cancel: Some(cancel), ..Asked::default() })
+}
+
+/// `items` until `stopped`, which is asked before each one is taken and once it is there: the next entry of a folder can be
+/// a read of its own, and take long.
+pub(crate) fn unless_stopped<T>(items: impl IntoIterator<Item = T>, stopped: impl Fn() -> bool) -> impl Iterator<Item = T> {
+    let mut items = items.into_iter();
+    std::iter::from_fn(move || if stopped() { None } else { items.next().filter(|_| !stopped()) })
+}
+
+/// What some walks ask for besides the files.
+#[derive(Clone, Copy, Default)]
+struct Asked<'a> {
+    /// [`files_in_noting_except`].
+    list_only: Option<&'a dyn Fn(&Path) -> bool>,
+    /// [`files_in_until`].
+    cancel: Option<&'a std::sync::atomic::AtomicBool>,
+}
+
 fn walk(
     root: &Path,
     library: Option<&Path>,
@@ -373,9 +404,10 @@ fn walk(
     mut keep: impl FnMut(&Path) -> bool,
     mut enter: impl FnMut(&Path) -> bool,
     mut note: Option<(NoteFolder, bool)>,
-    list_only: Option<&dyn Fn(&Path) -> bool>,
+    Asked { list_only, cancel }: Asked,
 ) -> Walked {
     let mut out = Walked::default();
+    let stopped = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
     // canonical folders reached through a link, so a link loop is walked at most once
     let mut linked: HashSet<PathBuf> = HashSet::new();
     if let Ok(c) = std::fs::canonicalize(root) {
@@ -385,7 +417,7 @@ fn walk(
     let library = library.map(LibraryFolder::new);
     // (path, depth of the folder it is in, is a folder); popped in path order
     let mut stack: Vec<(PathBuf, usize, bool)> = vec![(root.to_path_buf(), 0, true)];
-    while let Some((path, depth, is_dir)) = stack.pop() {
+    while let Some((path, depth, is_dir)) = stack.pop().filter(|_| !stopped()) {
         if !is_dir {
             if keep(&path) {
                 out.files.push(path);
@@ -410,7 +442,7 @@ fn walk(
         // (the folder's listing, for who asked for it; all of it unless something below says otherwise)
         let mut listed = note.is_some().then(Vec::new);
         let mut complete = true;
-        for e in rd {
+        for e in unless_stopped(rd, stopped) {
             let Ok(e) = e else {
                 out.unexamined = out.unexamined.saturating_add(1);
                 complete = false;
@@ -630,6 +662,49 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// Given a link to a folder of photos, when the link itself is hidden (not the folder it leads
+    /// to), then a walk no longer goes through it: the link's own attribute counts, as a hidden
+    /// folder's does. A macOS symbolic link (`chflags -h`), a Windows junction (`attrib /L`).
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn a_hidden_link_to_a_folder_is_not_followed() {
+        let root = tmp("hidden-link");
+        let target = tmp("hidden-link-target");
+        std::fs::write(target.join("inside.jpg"), b"x").unwrap();
+        let link = root.join("Linked");
+        #[cfg(windows)]
+        let linked = {
+            use std::os::windows::process::CommandExt;
+            let quoted = |p: &Path| format!("\"{}\"", p.display());
+            std::process::Command::new("cmd")
+                .arg("/C")
+                .raw_arg(format!("mklink /J {} {}", quoted(&link), quoted(&target)))
+                .output()
+                .is_ok_and(|o| o.status.success())
+        };
+        #[cfg(target_os = "macos")]
+        let linked = std::os::unix::fs::symlink(&target, &link).is_ok();
+        if !linked {
+            std::fs::remove_dir_all(&root).unwrap();
+            std::fs::remove_dir_all(&target).unwrap();
+            lightcraft_testkit::skip!(System, "can't link to a folder here");
+            return;
+        }
+        assert_eq!(files_in(&root, None, Limits::default(), |_| true).files, vec![link.join("inside.jpg")], "a visible link is followed");
+        #[cfg(windows)]
+        assert!(std::process::Command::new("attrib").args(["+h", "/L"]).arg(&link).status().unwrap().success());
+        #[cfg(target_os = "macos")]
+        assert!(std::process::Command::new("chflags").args(["-h", "hidden"]).arg(&link).status().unwrap().success());
+        assert!(!is_hidden_path(&target), "the folder it leads to isn't hidden");
+        assert_eq!(files_in(&root, None, Limits::default(), |_| true).files, Vec::<PathBuf>::new());
+        #[cfg(windows)]
+        std::fs::remove_dir(&link).unwrap();
+        #[cfg(target_os = "macos")]
+        std::fs::remove_file(&link).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(target).unwrap();
+    }
+
     /// Given a folder with files, a folder inside it, a hidden file and a link, when it is walked
     /// with its listings noted, then the walk finds what it finds without them, and each folder's
     /// listing holds every entry by name with its kind (hidden ones too, a link as neither file nor
@@ -670,6 +745,45 @@ mod tests {
         assert!(walked.truncated);
         assert_eq!(cut.first().map(|(dir, n, complete)| (dir.clone(), *n, *complete)), Some((root.clone(), 2, false)));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A walk stopped on its way opens no other folder, and one stopped before it starts lists nothing.
+    #[test]
+    fn a_stopped_walk_leaves_the_rest_of_the_disk_alone() {
+        let root = tmp("stopped");
+        std::fs::create_dir(root.join("z")).unwrap();
+        for file in ["a.jpg", "z/b.jpg"] {
+            std::fs::write(root.join(file), b"x").unwrap();
+        }
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let walk = || {
+            files_in_until(
+                &root,
+                Limits::default(),
+                |_| {
+                    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    true
+                },
+                &cancel,
+            )
+        };
+        assert_eq!(walk().files, [root.join("a.jpg")]);
+        assert_eq!(walk(), Walked::default());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Nothing is taken from a listing after the stop, and an entry that was on its way then is dropped.
+    #[test]
+    fn a_stopped_listing_reads_no_further_entry() {
+        let (read, stop) = (std::cell::Cell::new(0), std::cell::Cell::new(false));
+        let entries = (0..9).inspect(|_| read.set(read.get() + 1));
+        for e in unless_stopped(entries, || stop.get()) {
+            stop.set(e == 2);
+        }
+        assert_eq!(read.get(), 3);
+        stop.set(false);
+        let slow = (0..9).inspect(|e| stop.set(*e == 2));
+        assert_eq!(unless_stopped(slow, || stop.get()).collect::<Vec<_>>(), [0, 1]);
     }
 
     #[cfg(unix)]

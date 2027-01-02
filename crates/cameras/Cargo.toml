@@ -3,7 +3,7 @@ name = "lightcraft-cameras"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "LightCraft cameras (L0): cameras and phones that don't mount as a disk (PTP/MTP), read through the operating system's own driver (Windows Portable Devices, macOS ImageCaptureCore). The workspace's third crate allowed `unsafe` (system calls, isolated in `wpd` and `ica`)."
+description = "LightCraft cameras (L0): cameras and phones that don't mount as a disk (PTP/MTP), read through the operating system's own driver (Windows Portable Devices, macOS ImageCaptureCore). The workspace's third crate allowed `unsafe` (system calls, isolated in `wpd`, `open_dialog` and `ica`)."
 
 # Opts out of the workspace lints only to keep `unsafe_code = "deny"` overridable for the two system
 # modules below, exactly like `crates/sysmem`; every other crate root has `#![forbid(unsafe_code)]`.
@@ -28,6 +28,8 @@ windows = { version = "0.101", default-features = false, features = [
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Variant",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

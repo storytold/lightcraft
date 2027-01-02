@@ -3,8 +3,8 @@ use super::gps::parse_gps;
 use super::import::{import_batch_done, import_finished, import_params, list_auto_import_folder, missing_date, organization};
 use super::selection::{
     album_param, album_targets, album_targets_or_err, change_flag, change_rating, cull, custom_album, flip, for_targets, has_library,
-    in_custom_album, mark_deleted, move_before, move_step, opt_album_param, order_ids, rotate, row_step, select_after_deletion, select_by,
-    set_custom_order, shown_order, step, strs,
+    in_custom_album, mark_deleted, mark_deleted_with, move_before, move_step, opt_album_param, order_ids, rotate, row_step, select_after_deletion,
+    select_by, set_custom_order, shown_order, step, strs,
 };
 use super::{
     Album, AlbumId, ColorLabel, CommandSpec, CopyrightStatus, Filter, Flag, GroupBy, LibrarySource, Op, PhotoId, Result, Selection, Session, Sort,
@@ -222,7 +222,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         }
                         let f = Filter { library_folder: Some(path.to_string()), ..Default::default() };
                         let ids = s.catalog.query(&f, &Sort::default());
-                        if ids.is_empty() {
+                        if ids.is_empty() && !s.catalog.holds_made_folder(path) {
                             return Err(bad("library.source", format!("{path}: no photo in the library was imported from it")));
                         }
                         if covers_other_disks(s, path, &ids) {
@@ -297,7 +297,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Library Folders",
             [],
             None,
-            "{} → [{name, path, count, own, volume, selectable, label?, children}] the disks and the folders the library's photos were imported from, with photo counts (subfolders included in `count`); show one with library.source {kind: libraryFolder, path} (rows with selectable false only open)",
+            "{} → [{name, path, count, own, volume, selectable, label?, children}] the disks and the folders the library's photos were imported from (and the folders made with folder.create, empty), with photo counts (subfolders included in `count`); show one with library.source {kind: libraryFolder, path} (rows with selectable false only open)",
             always,
             |s, _| Ok(serde_json::to_value(s.catalog.folder_tree()).unwrap_or_default())
         ),
@@ -306,7 +306,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Remove Folder from Library",
             [],
             None,
-            "{path, disk?: bool} — move the library photos imported from this folder (and the folders inside it) to Recently Deleted; one undo step, no file is touched. A whole disk or share (`/Volumes/nas`, `C:\\`, `\\\\srv\\share`) goes only with `disk: true`, the startup disk never → {removed}. Several at once: {paths: [path]}, still one undo step; one that can't be removed refuses the whole call",
+            "{path, disk?: bool} — move the library photos imported from this folder (and the folders inside it) to Recently Deleted, and take a folder made with folder.create (empty or not) off the list (`removed` may be 0); one undo step, no file is touched. A whole disk or share (`/Volumes/nas`, `C:\\`, `\\\\srv\\share`) goes only with `disk: true`, the startup disk never → {removed}. Several at once: {paths: [path]}, still one undo step; one that can't be removed refuses the whole call",
             always,
             |s, p| {
                 const C: &str = "library.removeFolder";
@@ -321,6 +321,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 // every folder is checked before a photo leaves; a photo in two of them leaves once
                 let mut ids: Vec<PhotoId> = Vec::new();
                 let mut seen = std::collections::HashSet::new();
+                // a folder made through LightCraft leaves the list too (undo brings the row back), once
+                let mut unmade = Vec::new();
+                let mut unmade_seen = std::collections::HashSet::new();
                 for path in &paths {
                     let path = path.as_str();
                     if path.trim().is_empty() || lightcraft_catalog::query::folder_key(path).is_empty() {
@@ -334,19 +337,25 @@ pub fn specs() -> Vec<CommandSpec> {
                     }
                     let f = Filter { library_folder: Some(path.to_string()), ..Default::default() };
                     let found = s.catalog.query(&f, &Sort::default());
-                    if found.is_empty() {
+                    let made = s.catalog.folders_unmade_ops(path, bool_or(p, "disk", false));
+                    if found.is_empty() && made.is_empty() {
                         return Err(bad(C, format!("{path}: no photo in the library was imported from it")));
                     }
                     if covers_other_disks(s, path, &found) && !bool_or(p, "disk", false) {
                         return Err(bad(C, format!("{path} holds whole disks: pass `disk: true` to remove everything on them")));
                     }
                     ids.extend(found.into_iter().filter(|id| seen.insert(*id)));
+                    unmade.extend(made.into_iter().filter(|op| match op {
+                        Op::SetFolderRecord { folder, .. } => unmade_seen.insert(folder.clone()),
+                        _ => true,
+                    }));
                 }
                 let label =
                     if paths.len() == 1 { "Remove Folder from Library".to_string() } else { format!("Remove {} Folders from Library", paths.len()) };
-                mark_deleted(s, &ids, &label)?;
+                mark_deleted_with(s, &ids, unmade, &label)?;
                 let within = |c: &str| paths.iter().any(|path| lightcraft_catalog::query::folder_within(c, path));
-                if s.filter.library_folder.as_deref().is_some_and(within) {
+                let filter_changed = s.filter.library_folder.as_deref().is_some_and(within);
+                if filter_changed {
                     s.filter.library_folder = None;
                 }
                 // a filter put aside by Enable Filters must not bring the removed folder back
@@ -358,15 +367,22 @@ pub fn specs() -> Vec<CommandSpec> {
                 if s.shelved_filter.as_ref() == Some(&Filter::default()) {
                     s.shelved_filter = None;
                 }
-                // the folder being shown is gone: back to everything, as for a deleted album
+                // the folder being shown is gone: back to everything, as for a deleted album (a folder left again
+                // stays remembered in `library_folder` and is forgotten, but it was not the view)
+                let source_before = s.source;
                 if s.library_folder.as_deref().is_some_and(within) {
                     s.library_folder = None;
                     if s.source == LibrarySource::LibraryFolder {
                         s.source = LibrarySource::All;
                     }
                 }
+                // (also drops a shown folder that is no longer listed: it held only the folder just removed)
                 let vis = s.visible_cloned();
-                s.selection = vis.first().map(|f| Selection::single(*f)).unwrap_or_default();
+                // photos went to Recently Deleted or the grid shows something else now: select afresh; an empty made
+                // folder that no view showed leaves the selection alone
+                if !ids.is_empty() || filter_changed || s.source != source_before {
+                    s.selection = vis.first().map(|f| Selection::single(*f)).unwrap_or_default();
+                }
                 Ok(json!({"removed": ids.len()}))
             }
         ),
@@ -375,7 +391,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Folder Color Label",
             [],
             None,
-            "{path, label: red|yellow|green|blue|purple|none} — give a folder of the library (one its photos were imported from, see library.folders) a colour label, or take it off (also once its photos are gone); one undo step. The label follows the folder when it is renamed or moved with folder.rename / folder.move → {path, label}. Several at once: {paths: [path], label}, as one undo step",
+            "{path, label: red|yellow|green|blue|purple|none} — give a folder of the library (one its photos were imported from, or one made with folder.create; see library.folders) a colour label, or take it off (also once its photos are gone); one undo step. The label follows the folder when it is renamed or moved with folder.rename / folder.move → {path, label}. Several at once: {paths: [path], label}, as one undo step",
             always,
             |s, p| {
                 const C: &str = "folder.label";
@@ -398,7 +414,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     }
                     // taking a label off always works, also once the folder's photos are gone
                     let f = Filter { library_folder: Some(path.clone()), ..Default::default() };
-                    if label.is_some() && s.catalog.query(&f, &Sort::default()).is_empty() {
+                    if label.is_some() && !s.catalog.holds_made_folder(path) && s.catalog.query(&f, &Sort::default()).is_empty() {
                         return Err(bad(C, format!("{path}: no photo in the library was imported from it")));
                     }
                     if label.is_some() || s.catalog.folder_record(path).is_some() {
@@ -1042,6 +1058,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     result["deleted"] = result["removed"].clone();
                     return Ok(result);
                 }
+                if s.interaction.as_ref().is_some_and(|i| ids.contains(&i.photo)) {
+                    s.end_interaction()?;
+                }
                 let op = s.catalog.delete_photos_permanently_ops(&ids);
                 s.commit("Empty Recently Deleted", op)?;
                 s.selection = Selection::default();
@@ -1053,8 +1072,10 @@ pub fn specs() -> Vec<CommandSpec> {
             ..cmd!("photo.deletePermanently", "Delete Permanently", ["Photo"], None, "{ids?}", has_selection, |s, p| {
                 let before = s.visible_cloned();
                 let t = s.targets(p)?;
-                // before the inverse ops are taken, so undo brings the photo back with its edit
-                s.end_interaction()?;
+                // Commit a departing photo's drag so Undo can bring it back with its edit.
+                if s.interaction.as_ref().is_some_and(|i| t.contains(&i.photo)) {
+                    s.end_interaction()?;
+                }
                 let op = s.catalog.delete_photos_permanently_ops(&t);
                 s.commit("Delete Permanently", op)?;
                 select_after_deletion(s, &before);
@@ -1977,7 +1998,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Lightroom Catalog",
             [],
             None,
-            "{path: .lrcat, or a Lightroom catalog backup .zip (unpacked to a temporary folder in the library, removed after reading; the zip is not changed), updateExisting?: false, fileTypes?: [extension, ...]}; only matching originals and their virtual copies are read and imported. Reports excludedImages. Direct import of paths, ratings, flags, metadata, keywords, collections, virtual copies & mapped edits. Archives source settings/history first. Existing edited photos are preserved unless updateExisting=true; source catalog is read-only. → {source, photos, imported, library, collections, preservedExistingEdits, inRecentlyDeleted, missing, failed, warnings, skipped, unmapped, archive, mapping, keptOwnProfile?: photos that kept their own profile and Amount, the one the default preset, the sidecar or the catalog gave being made for another camera}",
+            "{path: .lrcat, or a Lightroom catalog backup .zip (unpacked to a temporary folder in the library, removed after reading; the zip is not changed), updateExisting?: false, fileTypes?: [extension, ...]}; only matching originals and their virtual copies are read and imported. Reports excludedImages. Direct import of paths, ratings, flags, metadata, keywords, collections, virtual copies & mapped edits. Archives source settings/history first. Existing edited photos are preserved unless updateExisting=true; source catalog is read-only. → {source, photos, imported, library, collections, preservedExistingEdits, inRecentlyDeleted, missing, failed, warnings, skipped, unmapped, archive, mapping, keptOwnProfile?: photos that kept their own profile and Amount, the one the default preset, the sidecar or the catalog gave being made for another camera, notMeasured?: [{id, reason}] (imported photos whose settings convert a negative and have no measurement of the scan, and why: the film preset's levels apply)}",
             always,
             |s, p| {
                 let path = str_param(p, "path").ok_or_else(|| bad("library.importLightroom", "missing path"))?;
@@ -1990,23 +2011,40 @@ pub fn specs() -> Vec<CommandSpec> {
             "Review Import",
             [],
             None,
-            "{paths: [file or folder (recursive)]} → {candidates: [{path, name, format, kind, width, height, fileSize, captured, duplicate?: path|content, existing?, restoreRefused?: why restoring the deleted photo at this path would fail (its file is not the recorded one; importing the file as new is not affected), error?, previewOnly?: why a raw can only be shown from its embedded preview}], duplicates, scanned, scanLimited: bool (the folder walk stopped at its scan limit: there may be more photos), skipped: {unreadable (folders that could not be listed), inaccessible? (links whose target metadata could not be read, excluding missing targets; they are still tried and reported as failed; omitted when zero), unsupported (files in the folders that are not a supported photo type, XMP sidecars not counted; a file named in paths is always tried)}} — nothing is added. Folder scans skip the library's managed folders; explicitly selected files are still attempted.",
+            "{paths: [file or folder (recursive)], filter?: {types?: [file type, e.g. NEF or JPG], labels?: [red|yellow|green|blue|purple|none], locked?: bool} (only the candidates that pass every part given; import their paths to bring in just those), onDeleted?: restore (default)|skip|fresh (give what library.import will be given: with fresh, a file of a deleted photo is listed and filtered by its own label and lock, else by its photo's)} → {candidates: [{path, name, format, kind, width, height, fileSize, captured, duplicate?: path|content, existing?, restoreRefused?: why restoring the deleted photo at this path would fail (its file is not the recorded one; importing the file as new is not affected), error?, previewOnly?: why a raw can only be shown from its embedded preview, label?: the colour label of its photo for a file the library has (by path or content), of its record for a browsed file, else of its XMP, locked?: true for a read-only file (a camera's protect mark; never for a file the library has), asNew?: {label?, locked?} (on a file of a deleted photo: its own label and lock, which onDeleted fresh goes by)}], filteredOut?: how many the filter left out, duplicates, scanned (both counted before the filter), scanLimited: bool (the folder walk stopped at its scan limit: there may be more photos), skipped: {unreadable (folders that could not be listed), inaccessible? (links whose target metadata could not be read, excluding missing targets; they are still tried and reported as failed; omitted when zero), unsupported (files in the folders that are not a supported photo type, XMP sidecars not counted; a file named in paths is always tried)}} — nothing is added. Folder scans skip the library's managed folders; explicitly selected files are still attempted.",
             always,
             |s, p| {
                 let paths = strs(p, "paths");
                 if paths.is_empty() {
                     return Err(bad("library.importPreview", "no paths"));
                 }
-                let out = crate::import::scan_report(s, &paths);
+                let filter = crate::import::ReviewFilter::parse(&p["filter"]).map_err(|why| bad("library.importPreview", why))?;
+                let on_deleted = match str_param(p, "onDeleted") {
+                    Some(v) => crate::import::OnDeleted::parse(v)
+                        .ok_or_else(|| bad("library.importPreview", format!("unknown onDeleted `{v}` (restore|skip|fresh)")))?,
+                    None => Default::default(),
+                };
+                let as_new = on_deleted == crate::import::OnDeleted::Fresh;
+                let mut out = crate::import::scan_report(s, &paths);
                 let dups = out.candidates.iter().filter(|c| c.duplicate.is_some()).count();
                 let skipped = crate::import::Skipped { unreadable: out.unreadable, unsupported: out.unsupported, inaccessible: out.inaccessible };
-                Ok(json!({
-                    "scanned": out.candidates.len(),
+                let scanned = out.candidates.len();
+                for c in &mut out.candidates {
+                    let marks = c.marks(as_new);
+                    (c.label, c.locked) = (marks.label, marks.locked);
+                }
+                out.candidates.retain(|c| filter.shows(c, as_new));
+                let mut r = json!({
+                    "scanned": scanned,
                     "duplicates": dups,
                     "candidates": out.candidates,
                     "scanLimited": out.truncated,
                     "skipped": skipped,
-                }))
+                });
+                if !filter.is_empty() {
+                    r["filteredOut"] = json!(scanned - out.candidates.len());
+                }
+                Ok(r)
             }
         ),
         cmd!(
@@ -2099,7 +2137,7 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         cmd!("library.clearPreviews", "Discard Preview Cache", ["File"], None, "{}", always, |s, _| {
             s.media.rendered.clear();
-            s.media.clear_sources();
+            s.media.clear_pixels();
             s.forget_preview_sizes();
             ok()
         }),

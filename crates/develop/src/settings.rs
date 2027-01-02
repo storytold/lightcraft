@@ -130,8 +130,7 @@ pub enum Process {
     /// V17, with Whites and the parametric curve from a fitted model, and the tone curves applied
     /// hue-preserving: Whites, the parametric and point curve in linear ProPhoto RGB, then the red, green and
     /// blue curves per channel, before the colour stage (`lightcraft_pipeline::curve_stage`,
-    /// `docs/curve-stage.md`). Global Shadows takes its amount linearly again, without V13's easing
-    /// (`lightcraft_pipeline::finish::tone_slider`, `docs/hs-range.md`).
+    /// `docs/curve-stage.md`).
     V18,
     /// V18 with signed shadow samples retained through RAW joint colour noise reduction.
     V19,
@@ -139,6 +138,10 @@ pub enum Process {
     /// clipping: past half of white a brightening gain follows a shoulder that keeps every lighter tone lighter and
     /// puts white on white, and what is already above white grows with the gain, so raising Exposure never darkens
     /// a pixel (`lightcraft_pipeline::finish::expose`, issue #4586); V1 to V19 multiply by the gain.
+    /// Also the measured colour mixer and Colour Grading (`lightcraft_pipeline::mixer_stage`, `grading_stage`), Highlights
+    /// relative to the frame's range (`hs_range`), a default base curve for a profile without one (`default_tone`) and
+    /// global Shadows linear again, without V13's easing (`finish::tone_slider`): 0.23.0 shipped V18 and V19 without them,
+    /// so those two render as they did there (issue #7576).
     /// `ProcessVersion(20)` and `ProcessVersion(21)` name no process: a saved 20 or 21 renders as V19.
     V22,
     /// V22, with an imported camera profile's own tone curve (a `.dcp`'s `ProfileToneCurve`) applied hue preserving
@@ -173,14 +176,33 @@ pub enum Process {
     /// scale OkLCh chroma after the tone map.
     /// Processes 38 to 40 are taken by open work and render as V37 in this build.
     V41,
+    /// V41 with overlapping mask colours blended in OkLab (#4522).
+    /// Processes 42 to 47 are taken by open work and render as V41 in this build.
+    V48,
+    /// V48, with the Sony ILCE-7CR's exposure offset on the default base curve, for its raws other than DNG
+    /// (`lightcraft_pipeline::default_tone::camera_ev_later`, issue #523); V22 to V48 render them without one.
+    V49,
+    /// V49, with global Blacks below 0 on a rendered (non-raw) source applied by V4's fitted Blacks operator after
+    /// the tone map, so it moves the black point, keeping hue (`lightcraft_pipeline::light_v3`, `docs/light-v3.md`,
+    /// issue #7268); V1 to V49 keep their Blacks.
+    V50,
+    /// V50, with a saturated colour whose brightest channel passes the display peak keeping its hue and more of its
+    /// saturation, giving up at most 30% of its luminance in each of the tone step and the output map, instead of
+    /// only being desaturated towards its luminance (#5368). Blues keep V48's hue; pale colours and Apple ProRAW's
+    /// tone chain keep V48's maps.
+    /// Process 51 names no process and renders as V50 in this build.
+    V52,
+    /// V52, with Convert Negative keeping the tones above the positive's white for the later edits
+    /// (`lightcraft_pipeline::negative::carried`).
+    V53,
 }
 
 impl Process {
     /// Every process, oldest first (`ProcessVersion(9)` names none and renders as V8; 11 and 12 name none and
     /// render as V10; 20 and 21 name none and render as V19; 25 names none and renders as V24; 27 names none and
     /// renders as V26; 29 names none and renders as V28; 32 to 36 name none and render as V31; 38 to 40
-    /// name none and render as V37).
-    pub const ALL: [Process; 25] = [
+    /// name none and render as V37; 42 to 47 name none and render as V41; 51 names none and renders as V50).
+    pub const ALL: [Process; 30] = [
         Process::V1,
         Process::V2,
         Process::V3,
@@ -206,8 +228,16 @@ impl Process {
         Process::V31,
         Process::V37,
         Process::V41,
+        Process::V48,
+        Process::V49,
+        Process::V50,
+        Process::V52,
+        Process::V53,
     ];
-    pub const LATEST: Process = Process::V41;
+    pub const LATEST: Process = Process::V53;
+    /// The first process whose Convert Negative keeps the negative's range for the later edits, and works the Dynamic
+    /// Range out while none is set ([`Negative::stated_range`]).
+    pub const OPEN_NEGATIVE: Process = Process::V53;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -236,6 +266,11 @@ impl Process {
             Process::V31 => ProcessVersion(31),
             Process::V37 => ProcessVersion(37),
             Process::V41 => ProcessVersion(41),
+            Process::V48 => ProcessVersion(48),
+            Process::V49 => ProcessVersion(49),
+            Process::V50 => ProcessVersion(50),
+            Process::V52 => ProcessVersion(52),
+            Process::V53 => ProcessVersion(53),
         }
     }
 }
@@ -379,7 +414,9 @@ pub struct Negative {
     /// −100..100.
     pub fade: f64,
     pub glow: f64,
-    /// Stops of scene brightness between black and white (1..10).
+    /// Stops of scene brightness between black and white (1..10). At [`AUTOMATIC_RANGE`] nobody stated one
+    /// ([`Negative::stated_range`]): from process V53 the conversion works it out from the measurement, and before it
+    /// uses this number.
     pub range: f64,
     /// Advanced: the film base picked from the unexposed border (linear sRGB, 0..1). Over the
     /// measured base; the measured white point still applies.
@@ -392,13 +429,13 @@ pub struct Negative {
     /// Advanced, else the preset's typical mask colour).
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "complete_measurement")]
     pub measured: Option<NegativeMeasurement>,
-    /// How the measurement balances colour: on (the default), it brings each channel's median to
-    /// the common one, which makes a grey scene average and over-corrects a scene dominated by one
-    /// colour; off, the black and white points are neutral and the scene keeps its own colour. It
-    /// is the choice the stored measurement was made with, so changing it measures again. The
-    /// measurement belongs to the scan and applies in Simple too, though only Advanced offers the
-    /// choice. Left out of the stored JSON while on.
-    #[serde(skip_serializing_if = "is_true")]
+    /// How the measurement balances colour: off (the default), the black and white points are
+    /// neutral and the scene keeps its own colour; on, it brings each channel's median to the
+    /// common one, which makes a grey scene average and over-corrects a scene dominated by one
+    /// colour. It is the choice the stored measurement was made with, so changing it measures again.
+    /// The measurement belongs to the scan and applies in Simple too, though only Advanced offers
+    /// the choice. Left out of the stored JSON while on ([`MEASURE_NEUTRAL_UNSTATED`]).
+    #[serde(default = "measure_neutral_unstated", skip_serializing_if = "is_true")]
     pub measure_neutral: bool,
     /// The share of each edge the measurement leaves out (0..0.45), as the stored measurement was
     /// made with and as every later measurement of the photo is, unless it states another. It
@@ -447,6 +484,36 @@ pub const DEFAULT_MEASURE_BORDER: f64 = 0.08;
 /// How far the highlight and shadow toning reach until a photo states another (0..100): the film
 /// model's own default.
 pub const DEFAULT_TONING_REACH: f64 = 30.0;
+
+/// The [`Negative::range`] of a conversion whose Dynamic Range nobody set.
+pub const AUTOMATIC_RANGE: f64 = 3.0;
+
+/// What a Dynamic Range set to 3 stops is stored as, so that it is not [`AUTOMATIC_RANGE`]
+/// ([`crate::controls::set`]). The renderer reads it as 3.
+pub const STATED_THREE_STOPS: f64 = 3.000_001;
+
+/// The Dynamic Range a stored `range` states; `None`: automatic.
+pub(crate) fn stated_range(stored: f64) -> Option<f64> {
+    (stored != AUTOMATIC_RANGE).then_some(if stored == STATED_THREE_STOPS { 3.0 } else { stored })
+}
+
+/// How a Dynamic Range is stored: the reverse of [`stated_range`].
+pub(crate) fn stored_range(stated: Option<f64>) -> f64 {
+    match stated {
+        None => AUTOMATIC_RANGE,
+        Some(v) if v == AUTOMATIC_RANGE => STATED_THREE_STOPS,
+        Some(v) => v,
+    }
+}
+
+/// What [`Negative::measure_neutral`] is in a stored conversion that leaves it out: on, the only choice there was
+/// before the field and the default until Scene Color became it. A photo with no stored conversion at all has the
+/// default of [`Negative`].
+pub const MEASURE_NEUTRAL_UNSTATED: bool = true;
+
+fn measure_neutral_unstated() -> bool {
+    MEASURE_NEUTRAL_UNSTATED
+}
 
 fn is_default_reach(v: &f64) -> bool {
     *v == DEFAULT_TONING_REACH
@@ -502,11 +569,11 @@ impl Default for Negative {
             blacks: 0.0,
             fade: 0.0,
             glow: 0.0,
-            range: 3.0,
+            range: AUTOMATIC_RANGE,
             base: None,
             gray: None,
             measured: None,
-            measure_neutral: true,
+            measure_neutral: false,
             measure_border: DEFAULT_MEASURE_BORDER,
             separation: 0.0,
             highlight_hue: 0.0,
@@ -547,6 +614,12 @@ impl Negative {
         *self == Negative::default()
     }
 
+    /// The Dynamic Range that was set, in stops; `None`: automatic. Simple has no Dynamic Range, so it leaves a stored
+    /// one alone.
+    pub fn stated_range(&self) -> Option<f64> {
+        stated_range(self.range).filter(|_| self.advanced)
+    }
+
     /// `self` with every number finite and inside its control's range, and every scan colour in
     /// 0..1 (a value that is not a number becomes the default, as [`controls::ControlSpec::clamp`]
     /// does). Settings read from a file or a client are untrusted until they pass here.
@@ -570,7 +643,7 @@ impl Negative {
         }
         n.fade = fit(n.fade, -100.0, 100.0, 0.0);
         n.glow = fit(n.glow, -100.0, 100.0, 0.0);
-        n.range = fit(n.range, 1.0, 10.0, 3.0);
+        n.range = fit(n.range, 1.0, 10.0, AUTOMATIC_RANGE);
         n.measure_border = fit(n.measure_border, 0.0, 0.45, DEFAULT_MEASURE_BORDER);
         n.separation = fit(n.separation, -50.0, 50.0, 0.0);
         n.highlight_hue = wrap_hue(n.highlight_hue, 0.0);
@@ -922,6 +995,17 @@ impl Mixer {
     pub fn is_neutral(&self) -> bool {
         self.bands().iter().all(|b| *b == Hsl::default())
     }
+
+    /// Keep every band on its slider's range, before narrowing for rendering.
+    pub fn clamped(mut self) -> Self {
+        let clamp = |v: f64| if v.is_finite() { v.clamp(-100.0, 100.0) } else { 0.0 };
+        for band in
+            [&mut self.red, &mut self.orange, &mut self.yellow, &mut self.green, &mut self.aqua, &mut self.blue, &mut self.purple, &mut self.magenta]
+        {
+            *band = Hsl { hue: clamp(band.hue), sat: clamp(band.sat), lum: clamp(band.lum) };
+        }
+        self
+    }
 }
 
 /// Most Point Color samples per photo (Lightroom's limit).
@@ -1039,6 +1123,10 @@ impl Default for ColorGrading {
 }
 
 impl ColorGrading {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
     pub fn is_neutral(&self) -> bool {
         [self.shadows, self.midtones, self.highlights, self.global].iter().all(|w| w.sat == 0.0 && w.lum == 0.0)
     }
@@ -1135,9 +1223,47 @@ impl ChannelMixer {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Effects {
+    #[serde(skip_serializing_if = "Glow::is_default")]
+    pub glow: Glow,
     pub texture: f64,
     pub clarity: f64,
     pub dehaze: f64,
+}
+
+/// Independent light-scattering styles; no generative model is used.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GlowStyle {
+    #[default]
+    Bloom,
+    Diffusion,
+    Halation,
+    Motion,
+    Streak,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Glow {
+    pub style: GlowStyle,
+    pub amount: f64,
+    pub range: f64,
+    pub spread: f64,
+    pub warmth: f64,
+    pub direction: f64,
+    pub softness: f64,
+}
+
+impl Glow {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl Default for Glow {
+    fn default() -> Self {
+        Self { style: GlowStyle::Bloom, amount: 0.0, range: 50.0, spread: 50.0, warmth: 0.0, direction: 0.0, softness: 50.0 }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1724,6 +1850,8 @@ fn de_color_range_samples<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum MaskShape {
+    /// All of the photo.
+    WholePhoto,
     Brush {
         strokes: Vec<BrushStroke>,
     },
@@ -1846,11 +1974,18 @@ pub struct Mask {
     /// no points, so masks without one keep their JSON (and every cached preview its `hash64`).
     #[serde(skip_serializing_if = "PointCurves::is_empty")]
     pub curve: PointCurves,
+    /// HSL adjustments for the eight colour bands, applied inside this mask.
+    #[serde(skip_serializing_if = "Mixer::is_neutral")]
+    pub mixer: Mixer,
+    /// This mask's color grade, applied with its own alpha after the other color tools.
+    /// Keep hue, blending and balance edits even when no wheel currently changes the image.
+    #[serde(skip_serializing_if = "ColorGrading::is_default")]
+    pub grading: ColorGrading,
 }
 
 impl Mask {
     /// The section names a mask's eyes can switch off.
-    pub const SECTIONS: [&'static str; 6] = ["tone", "curve", "color", "pointColor", "effects", "detail"];
+    pub const SECTIONS: [&'static str; 8] = ["tone", "curve", "color", "mixer", "pointColor", "grading", "effects", "detail"];
 
     /// True when the section's eye is on (every section is, by default).
     pub fn section_enabled(&self, section: &str) -> bool {
@@ -1868,8 +2003,8 @@ impl Mask {
     /// This mask as rendered: the fields of every section whose eye is off are neutral (the stored values stay).
     /// Sections of the sliders in [`LocalAdjustments`]: tone = exposure, contrast, highlights, shadows, whites,
     /// blacks; color = temp, tint, hue, saturation, color_hue, color_sat; effects = texture, clarity, dehaze,
-    /// grain; detail = sharpness, noise, moire, defringe; curve = `curve`; pointColor = `point_colors`. `amount` (the
-    /// mask's strength) belongs to no section.
+    /// grain; detail = sharpness, noise, moire, defringe; curve = `curve`; mixer = `mixer`; pointColor = `point_colors`;
+    /// grading = `grading`. `amount` (the mask's strength) belongs to no section.
     pub fn effective(&self) -> std::borrow::Cow<'_, Mask> {
         if self.disabled_sections.is_empty() {
             return std::borrow::Cow::Borrowed(self);
@@ -1895,6 +2030,12 @@ impl Mask {
         }
         if !self.section_enabled("curve") {
             m.curve = PointCurves::default();
+        }
+        if !self.section_enabled("mixer") {
+            m.mixer = Mixer::default();
+        }
+        if !self.section_enabled("grading") {
+            m.grading = ColorGrading::default();
         }
         std::borrow::Cow::Owned(m)
     }
@@ -1930,6 +2071,8 @@ impl Default for Mask {
             disabled_sections: Vec::new(),
             point_colors: Vec::new(),
             curve: PointCurves::default(),
+            mixer: Mixer::default(),
+            grading: ColorGrading::default(),
         }
     }
 }

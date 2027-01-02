@@ -257,7 +257,7 @@ fn export_pdf(s: &mut Session, p: &Value) -> Result<Value> {
     const ID: &str = "print.exportPdf";
     let path = export_target(p, ID, "path", &[])?;
     s.check_write_target(path).map_err(|e| bad(ID, e))?;
-    let ids = s.targets(p)?;
+    let ids = s.targets_in_shown_order(p)?;
     let settings = s.print.clone();
     // a printer profile that can't be used fails the print before anything renders
     crate::print_color::PrintColorJob::new(&settings.job.color).map_err(|e| bad(ID, e))?;
@@ -594,7 +594,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(query "print.layout.newPage", "New Print Page", [], None, "{} → {page, pages}", always, new_page),
         cmd!(query "print.layout.clear", "Clear Print Layout", [], None, "{} — removes every cell and extra page", always, clear),
         cmd!(query "print.exportPdf", "Print to PDF", [], None,
-            "{path, ids?: photo ids (default selection)} → {path, pages, photos, bytes}; prints the current print.get settings; replaces an existing output, never an original",
+            "{path, ids?: photo ids, printed in this order (default: the selection, in the grid's order)} → {path, pages, photos, bytes}; prints the current print.get settings; replaces an existing output, never an original",
             always, export_pdf),
         cmd!(query "print.exportJpeg", "Print to JPEG Files", [], None,
             "{folder, name?: file name prefix (default the folder's name: <name>-001.jpg…), quality?: 1..100 (default the job's jpegQuality; this print only), ids?: photo ids (default selection)} → {folder, files, pages, photos, bytes, warnings}; prints the current print.get settings as one JPEG file per page at the job's resolution and JPEG quality, in its colour target with the profile embedded (a CMYK printer profile is refused); the files are written as .part and take their names together once all are done (a file they replace waits at <file>.prev; a failure tries to move it back, and if that fails too the error names each file name it couldn't put back as it was (holding this print's file, or nothing) and the .prev holding what was there before, if anything was; one that can't be removed afterwards is a warning); refused while another JPEG export writes into the folder; replaces existing outputs, never an original; desktop and CLI only",
