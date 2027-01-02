@@ -106,7 +106,7 @@ impl CropGeometry {
         for i in 1..=32 {
             let t = i as f64 / 32.0;
             let nc = r.center().lerp(c, t);
-            let cand = CropGeometry { rect: Rect::from_center(nc, r.width(), r.height()).scale(1.0 / w, 1.0 / h), angle: self.angle };
+            let cand = CropGeometry { rect: normalized(Rect::from_center(nc, r.width(), r.height()), w, h), angle: self.angle };
             if cand.is_within_image(w, h) {
                 return cand;
             }
@@ -116,7 +116,7 @@ impl CropGeometry {
         let s = max_inscribed_scale(w, h, self.angle, r.width(), r.height());
         let nr = Rect::from_center(c, r.width() * s, r.height() * s);
         let _ = best;
-        let out = CropGeometry { rect: nr.scale(1.0 / w, 1.0 / h), angle: self.angle };
+        let out = CropGeometry { rect: normalized(nr, w, h), angle: self.angle };
         if [out.rect.x0, out.rect.y0, out.rect.x1, out.rect.y1].iter().all(|v| v.is_finite()) {
             return out;
         }
@@ -252,8 +252,8 @@ impl CropGeometry {
         let least = MIN_CROP_FRACTION * tw.min(th) / t.width().min(t.height());
         let k = k.max(least.min(1.0));
         let c = self.rect.center();
-        let rect = Rect::from_center(Point::new(c.x * tw, c.y * th), t.width() * k, t.height() * k).scale(1.0 / tw, 1.0 / th);
-        CropGeometry { rect, angle: self.angle }.constrained(tw, th)
+        let rect = Rect::from_center(Point::new(c.x * tw, c.y * th), t.width() * k, t.height() * k);
+        CropGeometry { rect: normalized(rect, tw, th), angle: self.angle }.constrained(tw, th)
     }
 
     /// The largest scale, at most 1, at which this crop shrunk about its own centre lies inside the
@@ -302,9 +302,16 @@ pub fn crop_fit_angle(w: f64, h: f64, angle_deg: f64, aspect: Option<f64>) -> Cr
     let base = Rect::new(0.0, 0.0, w, h).fit_aspect(a);
     let s = max_inscribed_scale(w, h, angle_deg, base.width(), base.height()).min(1.0);
     let r = Rect::from_center(Point::new(w / 2.0, h / 2.0), base.width() * s, base.height() * s);
+    CropGeometry { rect: normalized(r, w, h), angle: angle_deg }
+}
+
+/// The pixel rect `r` of a `w × h` image in normalized coordinates, an edge a rounding error off the image's own put on
+/// it: 4024 × (1 / 4024) is a little under 1, and the whole photo would be a crop. One pixel is a far larger step on any
+/// photo.
+fn normalized(r: Rect, w: f64, h: f64) -> Rect {
     let on_edge = |v: f64| if (v - v.round()).abs() < 1e-12 { v.round() } else { v };
     let r = r.scale(1.0 / w, 1.0 / h);
-    CropGeometry { rect: Rect::new(on_edge(r.x0), on_edge(r.y0), on_edge(r.x1), on_edge(r.y1)), angle: angle_deg }
+    Rect::new(on_edge(r.x0), on_edge(r.y0), on_edge(r.x1), on_edge(r.y1))
 }
 
 #[cfg(test)]
@@ -664,6 +671,31 @@ mod tests {
         let c = CropGeometry { rect: Rect::from_center(Point::new(0.4, 0.5), 0.5, 0.5), angle: 0.0 };
         let t = c.refit((600.0, 400.0), (400.0, 600.0), RefitShape::Photo);
         assert!(near(t.rect, [0.15, 0.25, 0.65, 0.75]), "{:?}", t.rect);
+    }
+
+    /// An edge carried onto the new photo's own edge is exactly on it, whatever the size rounds to: a last bit less
+    /// counts as a crop. One pixel short of the edge is a real crop, also on a very large photo.
+    #[test]
+    fn refit_puts_an_edge_on_the_new_photos_edge_and_keeps_one_a_pixel_short() {
+        let from = (6000.0, 4000.0);
+        // the left half, full height: a narrower photo gets its full width, moved in from the left
+        let left = CropGeometry { rect: Rect::new(0.0, 0.0, 0.5, 1.0), angle: 0.0 };
+        for w in (40..12_000).step_by(37).map(f64::from).chain([4024.0, 6048.0]) {
+            for h in [(w * 0.7).round(), (w * 1.6).round(), 4024.0, 6048.0] {
+                assert_eq!(CropGeometry::default().refit(from, (w, h), RefitShape::Photo), CropGeometry::default(), "{w}x{h}");
+                assert_eq!(CropGeometry::default().refit_aspect(from, (w, h), w / h), CropGeometry::default(), "{w}x{h}");
+                let over = CropGeometry { rect: Rect::new(-0.1, -0.1, 1.1, 1.1), angle: 0.0 };
+                assert_eq!(over.constrained(w, h), CropGeometry::default(), "{w}x{h}");
+                let r = left.refit(from, (w, h), RefitShape::Locked).rect;
+                let (full_width, full_height) = (w / h <= 0.75, w / h >= 0.75);
+                assert!(!full_width || (r.x0, r.x1) == (0.0, 1.0), "{w}x{h}: {r:?}");
+                assert!(!full_height || (r.y0, r.y1) == (0.0, 1.0), "{w}x{h}: {r:?}");
+            }
+        }
+        let (w, h) = (65_000.0, 43_000.0);
+        let short = CropGeometry { rect: Rect::new(0.0, 0.0, 1.0 - 1.0 / w, 1.0 - 1.0 / h), angle: 0.0 };
+        let r = short.refit((w, h), (h, w), RefitShape::Photo).rect_px(h, w);
+        assert!(r.x1 < h - 0.5 && r.y1 < w - 0.5, "{r:?}");
     }
 
     #[test]

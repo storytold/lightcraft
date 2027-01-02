@@ -1774,6 +1774,16 @@ fn pasted_crop_keeps_an_explicit_aspect_lock_that_crops_nothing() {
     s.execute("develop.paste", &json!({"ids": [tall.0], "groups": ["crop"]})).unwrap();
     let d = s.develop_of(tall).unwrap();
     assert_eq!((d.crop.geometry.rect, d.crop.aspect), (lightcraft_geom::Rect::UNIT, Some((400_000, 600_000))), "Original: the whole portrait");
+
+    // a size whose edge rounds to a last bit under 1 (4024 × 1/4024): still the whole photo, not a crop
+    let odd = lightcraft_catalog::PhotoId(s.catalog.photos().map(|p| p.id.0).max().unwrap() + 1);
+    let source = lightcraft_catalog::Source::File { path: "odd.jpg".into() };
+    let photo = lightcraft_catalog::Photo::new(odd, source, "odd.jpg", "JPEG", 6048, 4024, "");
+    s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    s.execute("develop.paste", &json!({"ids": [odd.0], "groups": ["crop"]})).unwrap();
+    let photo = s.catalog.photo(odd).unwrap();
+    assert_eq!(photo.develop.crop.aspect, Some((604_800, 402_400)), "its own Original lock");
+    assert!(!photo.is_cropped(), "{:?}", photo.develop.crop);
 }
 
 /// Review of #3056: a ratio given in numbers is a fixed one also when they are the photo's own size. It
