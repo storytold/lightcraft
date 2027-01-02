@@ -169,6 +169,8 @@ own is tried, while any other failure of the adoption still falls back to a devi
 Performance, Help ▸ System Info, `perf.gpuReason` and the log. The no-GPU notice does not show it: that
 notice is only for a machine where no graphics adapter was found. The worker drops any late result
 on its own thread, keeping the GPU work in flight and the crash sentinel active through cleanup.
+The limit also covers removing the sentinel afterwards: if that file removal passes the limit, the
+creation times out too, and the worker writes the sentinel again while it drops the result.
 Requests to create another kind of device fail immediately with the same reason until all admitted
 creation workers have left the driver. That refusal is temporary and is not remembered: the device
 it turned away is created on a later request, once the workers have left (the warm-up thread stops
