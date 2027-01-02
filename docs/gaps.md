@@ -72,6 +72,8 @@ Beta-blocking gaps (B) total **~230–430 h**; with the stability and platform w
 - 2026-11-19: Reload refreshes same-file originals and copies together with one probe, keeps all selected metadata targets, and leaves independently relinked copies on their own file. Reload freshness follows the family and file; preview rechecks also cover copies whose parent uses another file or is already current. Edits, legacy shutter repair and one-step Undo are preserved. Existing feature hardened; no ranked gap or readiness estimate changes.
 - 2026-11-01: Add to Album in the Photo and photo context menus follows the sidebar folder hierarchy and custom ordering (#3525, the remaining menu portion of #2362). Only ordinary albums are destinations; empty and smart-only folders are omitted. No ranked gap or headline feature count closes.
 
+- 2026-11-04: persistent ignore/restore for individual and selected faces (#1873), with catalog-only Undo/Redo and paginated review without a recognition model. People remains partial: separated unnamed clusters and per-person rejection are not included; no ranked gap or headline count closes.
+
 - 2026-10-31: [Fujifilm in-camera recipe inspection](fujifilm-recipes.md) in Info, Copy recipe and `photo.fujiRecipe` (#1209). Reading metadata does not apply a simulation or reproduce the camera JPEG; camera colour and rendering gaps remain. No ranked gap or readiness estimate changes.
 
 - 2026-10-29: the import review has a remembered 80–320 pt thumbnail-size slider, density-aware previews and bounded visible retention (#2237, part of #2056). Small sources do not reconstruct the same preview job every frame. The pre-import loupe and keyboard culling remain open in #2056; no ranked gap or headline feature count closes.
@@ -109,6 +111,7 @@ Offline Fill view fills missing City, State and Country in the current folder/fi
 
 | Date | Change | Summary |
 |---|---|---|
+| 2027-01-02 | minor | LRC-LIB-PEOPLE: persistent multi-select face ignore and model-independent review and restore use catalog format 47. People remains partial and counts are unchanged. |
 | 2026-12-30 | minor | Gap 11 shrinks: the built-in classical denoiser cleans X-Trans raws, on the mosaic before the demosaic; a trained X-Trans model remains |
 | 2026-12-28 | minor | Gap 9: when the software adapter is the only one, `cargo xtask ci` (test shard 1 on the gate) runs `lightcraft-gpu`'s tests on it with the `LIGHTCRAFT_GPU_ALLOW_SOFTWARE` opt-in (#3370) and fails on any GPU skip but those that can't run on a software adapter (#3516), so the CI gate runs the CPU ↔ GPU equivalence tests on lavapipe; #1148 was closed on 2026-10-30, not merged; the macOS leg and Windows tests outside `ci-windows.yml`'s paths remain, so the gap stays open; rank and 6–12 h estimate unchanged |
 | 2026-12-18 | patch | Gap 6 now tracks coverage beyond the shared ORF decoder’s tested files. |

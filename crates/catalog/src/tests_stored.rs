@@ -214,7 +214,7 @@ fn kelvin_ops() -> Vec<Op> {
 /// format 37 on a photo described by a header probe, from format 38 on a mask's Curve, from format 40 on History
 /// export boundaries, from format 41 on a folder made through LightCraft, from format 42 on a mask color grade,
 /// from format 43 on a mask's Color Mixer, from format 44 on a virtual-copy relationship change,
-/// from format 45 on sidecar provenance and from format 46 on a mask of the whole photo.
+/// from format 45 on sidecar provenance, from format 46 on a mask of the whole photo and from format 47 on an ignored face.
 fn fixture_ops(version: u32) -> Vec<Op> {
     let mut ops = later_ops();
     if version >= 7 {
@@ -304,6 +304,12 @@ fn fixture_ops(version: u32) -> Vec<Op> {
             d.masks.push(mask);
         });
         ops.push(Op::SetDevelop { id: PhotoId(10), settings, label: "Add Mask".into(), edited: Some("2026-10-11T10:45:00".into()) });
+    }
+    if version >= crate::journal::IGNORED_FACES_FORMAT_VERSION {
+        let photo = full();
+        let mut meta = photo.meta;
+        meta.regions[0].kind = lightcraft_meta::RegionKind::IgnoredFace;
+        ops.push(Op::SetMeta { id: photo.id, meta: Box::new(meta) });
     }
     ops
 }

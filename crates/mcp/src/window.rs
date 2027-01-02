@@ -25,6 +25,7 @@ pub struct WindowConnection {
     next_id: u64,
     /// A read or write failed: no reply can be told apart from the next one any more.
     broken: bool,
+    error_details: Option<Value>,
 }
 
 impl WindowConnection {
@@ -35,7 +36,7 @@ impl WindowConnection {
         let _ = stream.set_nodelay(true);
         stream.set_read_timeout(Some(CALL_TIMEOUT)).map_err(|e| e.to_string())?;
         stream.set_write_timeout(Some(security::IO_TIMEOUT)).map_err(|e| e.to_string())?;
-        let mut conn = WindowConnection { stream: BufReader::new(stream), next_id: 0, broken: false };
+        let mut conn = WindowConnection { stream: BufReader::new(stream), next_id: 0, broken: false, error_details: None };
         let refused = |why: &str| format!("LightCraft at {addr} refused the agent sign-in: {why}");
         let client_nonce = security::generate_nonce().map_err(|e| e.to_string())?;
         let challenge = conn.round_trip(security::CHALLENGE_METHOD, json!({"clientNonce": client_nonce})).map_err(|e| refused(&e))?;
@@ -60,10 +61,16 @@ impl WindowConnection {
         socket.set_nonblocking(false).is_ok() && probe.is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
     }
 
+    /// Take the structured details from the last failed call, when the window sent them.
+    pub fn take_error_details(&mut self) -> Option<Value> {
+        self.error_details.take()
+    }
+
     /// One method: `Ok(result)` for `"ok": true`, else the reply's `error`. After a failed read or
     /// write the connection is broken and every later call fails, so a late reply can't answer the
     /// wrong call.
     pub fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.error_details = None;
         if self.broken {
             return Err("the connection to LightCraft was lost".into());
         }
@@ -106,6 +113,7 @@ impl WindowConnection {
             return if reply["ok"] == json!(true) {
                 Ok(reply.get("result").cloned().unwrap_or(Value::Null))
             } else {
+                self.error_details = reply.get("errorDetails").filter(|v| v.is_object()).cloned();
                 Err(reply["error"].as_str().unwrap_or("LightCraft refused the request").to_string())
             };
         }

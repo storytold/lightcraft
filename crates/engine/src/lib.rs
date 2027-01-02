@@ -56,6 +56,7 @@ mod focus_scan;
 pub mod fonts;
 pub mod guard;
 pub mod host_fonts;
+mod ignored_faces_index;
 pub mod import;
 mod import_move;
 pub mod lens_profiles;
@@ -119,7 +120,7 @@ use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
 
 pub use cmd::{CommandInfo, CommandSpec, command_specs, find_command};
-pub use errors::{AiModel, ErrorKind};
+pub use errors::{AiModel, ErrorKind, FaceErrorCode, FaceErrorDetails};
 pub use fonts::{CRAFT_FONTS, CraftFont, SERVED_FONTS, ServedFace};
 use lightcraft_catalog::{Catalog, CatalogError, Filter, Op, Photo, PhotoId, Sort};
 use lightcraft_develop::DevelopSettings;
@@ -136,6 +137,9 @@ pub enum EngineError {
     Disabled(String, String),
     #[error("invalid parameters for `{cmd}`: {msg}")]
     BadParams { cmd: String, msg: String },
+    /// Atomic validation failure in `faces.ignore` or `faces.ignored`.
+    #[error("invalid parameters for `{cmd}`: {msg}")]
+    FaceRequest { cmd: &'static str, details: FaceErrorDetails, msg: String },
     #[error("{0}")]
     Catalog(#[from] lightcraft_catalog::CatalogError),
     /// The command's change is applied (in memory, undoable) but its journal records could not
@@ -344,6 +348,9 @@ pub fn strip_auto_import_undo_tag(label: &mut String) {
 pub struct UndoEntry {
     pub label: String,
     pub op: Op,
+    /// Automatic XMP targets retained through merged history. None uses the operation's targets;
+    /// Some(empty) is catalog-only, and a mixed step lists only its ordinary-change photos.
+    pub(crate) sidecar_photos: Option<Vec<PhotoId>>,
     /// A folder to rename on disk (`from` → `to`) before `op` is applied: Rename / Move Folder
     /// (whose `op` relinks the photos inside; a located folder, `on_disk: false`, renames nothing
     /// and only follows). Never overwrites; refused when `to` exists. An
@@ -939,6 +946,7 @@ pub struct Session {
     export_record: export::ExportRecord,
     /// Opaque crop choices can outlive the process, whose library counter restarts.
     crop_session: u64,
+    pub(crate) ignored_faces_index: ignored_faces_index::Index,
     /// Auto Sync: edits to the active photo also change the other selected photos (the settings
     /// that changed, nothing else).
     pub auto_sync: bool,
@@ -1045,9 +1053,12 @@ pub struct Session {
     last_cancel_component_slots: Vec<(u32, Vec<Option<usize>>)>,
     /// The photo of the last cancelled interaction (`None`: there was none).
     last_cancel_photo: Option<PhotoId>,
-    /// Set by a command whose change must not rewrite the photo's XMP sidecar even with auto-write on
-    /// (a catalog-only edit of data the sidecar writer does not emit); consumed when the command ends.
+    /// Explicit sidecar suppression for imports/background work; consumed when the command ends.
+    /// Face history instead keeps a policy per operation, so mixed commands retain ordinary writes.
     pub(crate) skip_auto_write: bool,
+    /// Overrides for log records emitted in the current outer command, indexed in pending_log.
+    /// Absent records use op_photos; empty targets suppress only that record, not its neighbours.
+    sidecar_policies: std::collections::HashMap<usize, Vec<PhotoId>>,
     /// Set by a command that takes the active photo out of the view and must not write to the library: the edits of that
     /// photo get no automatic version then ([`Session::auto_version`]); consumed when the command ends.
     pub(crate) skip_auto_version: bool,
@@ -1394,6 +1405,7 @@ impl Session {
             pending_history_exports: Vec::new(),
             export_record: Default::default(),
             crop_session: RandomState::new().hash_one(web_time::SystemTime::now()),
+            ignored_faces_index: Default::default(),
             auto_sync: false,
             kept_own_profile: Default::default(),
             decoded_orientations: Default::default(),
@@ -1444,6 +1456,7 @@ impl Session {
             last_cancel_component_slots: Vec::new(),
             last_cancel_photo: None,
             skip_auto_write: false,
+            sidecar_policies: Default::default(),
             skip_auto_version: false,
             not_saved_in_result: false,
             boundary_to_save: false,
@@ -1816,6 +1829,7 @@ impl Session {
             if r.is_ok() && !skip && self.xmp.auto_write && self.pending_log.len() > log_start {
                 self.auto_write_sidecars_since(log_start);
             }
+            self.sidecar_policies.clear();
         }
         if self.depth == 0 {
             // whatever the command changed, and however it ended: the view points at what is there
@@ -2001,6 +2015,7 @@ impl Session {
         self.undo.push(UndoEntry {
             label: label.to_string(),
             op: inv,
+            sidecar_photos: None,
             folder: None,
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
@@ -2020,6 +2035,24 @@ impl Session {
         let redo = std::mem::take(&mut self.redo);
         self.discard_redo(redo);
         failure.map_or(Ok(()), Err)
+    }
+
+    /// Commit catalog metadata with history that suppresses automatic sidecar writes,
+    /// including subsequent Undo/Redo, independently of other operations in the command. Direct calls
+    /// do not leak command-scoped suppression.
+    pub(crate) fn commit_catalog_only(&mut self, label: &str, op: Op) -> Result<()> {
+        let result = self.commit(label, op);
+        // A partially applied batch has a journal record and recovery step too; neither may
+        // lose the catalog-only policy just because the original command reported an error.
+        if result.is_ok() || matches!(&result, Err(EngineError::Catalog(CatalogError::PartlyApplied { .. }))) {
+            if let Some(entry) = self.undo.last_mut() {
+                entry.sidecar_photos = Some(Vec::new());
+            }
+            if self.depth > 0 {
+                self.sidecar_policies.insert(self.pending_log.len().saturating_sub(1), Vec::new());
+            }
+        }
+        result
     }
 
     /// Keep the latest committed settings as the base for any later previews during the drag: `from_history` as
@@ -2485,6 +2518,17 @@ impl Session {
         let flatten_oldest = flatten_oldest && entries.first().is_some_and(|entry| !apart(entry));
         let tail = self.undo.split_off(self.undo.len() - n);
         let (kept, folded): (Vec<_>, Vec<_>) = tail.into_iter().partition(apart);
+        // Keep the positive write targets, not a single all-or-nothing flag: a face-only photo
+        // must stay excluded even when another photo in this batch has an ordinary edit.
+        let mut sidecar_photos = Vec::new();
+        for entry in &folded {
+            match &entry.sidecar_photos {
+                Some(ids) => sidecar_photos.extend(ids),
+                None => sidecar::op_photos(&entry.op, &mut sidecar_photos),
+            }
+        }
+        sidecar_photos.sort_unstable();
+        sidecar_photos.dedup();
         let mut folded = folded.into_iter();
         let previous = flatten_oldest.then(|| folded.next()).flatten().map(|entry| entry.op);
         let newest_first = folded.rev().map(|entry| entry.op);
@@ -2500,6 +2544,7 @@ impl Session {
         let merged = UndoEntry {
             label: label.to_string(),
             op: Op::Batch { ops },
+            sidecar_photos: Some(sidecar_photos),
             folder: None,
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
@@ -2771,10 +2816,12 @@ impl Session {
         (r, self.trash_history_files.take())
     }
 
+    /// Undo the latest step using the real filesystem; retain the step if applying it fails.
     pub fn undo_step(&mut self) -> Result<String> {
         self.undo_step_with(&rename::RealFs)
     }
 
+    /// Undo a catalog/filesystem step while preserving its sidecar-write policy and retry state.
     pub(crate) fn undo_step_with(&mut self, fs: &dyn rename::MoveFs) -> Result<String> {
         self.refuse_while_trashing("edit.undo")?;
         let mut e = self.undo.pop().ok_or_else(|| EngineError::Other("nothing to undo".into()))?;
@@ -2799,6 +2846,11 @@ impl Session {
         self.show_undone(&e.op);
         self.reconcile_view();
         self.forget_stale_subject_requests();
+        if self.depth > 0
+            && let Some(ids) = &e.sidecar_photos
+        {
+            self.sidecar_policies.insert(self.pending_log.len(), ids.clone());
+        }
         // (consumed when the command ends: a call outside one must not hold back a later command's write)
         self.skip_auto_write |= e.leave_sidecars && self.depth > 0;
         self.pending_log.push(e.op);
@@ -2806,6 +2858,7 @@ impl Session {
         self.redo.push(UndoEntry {
             label: e.label.clone(),
             op: redo,
+            sidecar_photos: e.sidecar_photos,
             folder: e.folder.as_ref().map(FolderMove::reversed),
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
@@ -2841,6 +2894,7 @@ impl Session {
         Some(UndoEntry {
             label: e.label.clone(),
             op,
+            sidecar_photos: e.sidecar_photos.clone(),
             folder: None,
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
@@ -2860,6 +2914,7 @@ impl Session {
         self.redo.last().is_some_and(|entry| matches!(entry.label.as_str(), cmd::missing::RELINK_LABEL | cmd::missing::FIND_LABEL))
     }
 
+    /// Redo the latest undone step using the real filesystem without changing its history policy.
     pub fn redo_step(&mut self) -> Result<String> {
         self.redo_step_with(&rename::RealFs)
     }
@@ -2901,6 +2956,7 @@ impl Session {
         })
     }
 
+    /// Redo a catalog/filesystem step with the same sidecar-write policy as the original operation.
     pub(crate) fn redo_step_with(&mut self, fs: &dyn rename::MoveFs) -> Result<String> {
         self.refuse_while_trashing("edit.redo")?;
         if let Some(job) = self.dng_redo_job() {
@@ -2946,6 +3002,11 @@ impl Session {
         self.show_undone(&e.op);
         self.reconcile_view();
         self.forget_stale_subject_requests();
+        if self.depth > 0
+            && let Some(ids) = &e.sidecar_photos
+        {
+            self.sidecar_policies.insert(self.pending_log.len(), ids.clone());
+        }
         // (consumed when the command ends: a call outside one must not hold back a later command's write)
         self.skip_auto_write |= e.leave_sidecars && self.depth > 0;
         self.pending_log.push(e.op);
@@ -2953,6 +3014,7 @@ impl Session {
         self.undo.push(UndoEntry {
             label: e.label.clone(),
             op: undo,
+            sidecar_photos: e.sidecar_photos,
             folder: e.folder.as_ref().map(FolderMove::reversed),
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
@@ -3210,6 +3272,7 @@ impl Session {
 
     /// Ops applied since the last call, for the op-log store.
     pub fn drain_log(&mut self) -> Vec<Op> {
+        self.sidecar_policies.clear();
         self.boundary_unsaved = false;
         std::mem::take(&mut self.pending_log)
     }

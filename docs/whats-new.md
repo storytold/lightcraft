@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Keep unwanted faces out of People
+- Select one or several faces in Unnamed faces and choose **Ignore selected faces**. A person's page also offers
+  selection controls and a face's right-click **Ignore face (blurry / not a face)** action. Ignored faces stay out of
+  recognition suggestions across launches. Their photos, face boxes and names are retained. Open **Ignored faces…**
+  from People or from a person's page when all their faces are ignored. You can review and restore them without a
+  recognition model. A batch that changes faces is one Undo step and does not write XMP.
+  Existing libraries upgrade to catalog format 47. Older builds cannot open an upgraded library (#1873).
+
 ### Sort people by name
 - The People view's header has a **Sort** menu: the Named People cards **Most photos first**, as before, or **By name**,
   A to Z (#2496). The choice is kept. `people.sort` changes it through the control channel, and the new `faces.people` lists pages of cards in either order from the command line and MCP.

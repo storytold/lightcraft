@@ -197,8 +197,8 @@ pub(crate) struct Target<'a> {
     pub tooltip_in_name: bool,
     /// Whether a press may become a drag (the host reads `drag_started` from the response).
     pub drag: bool,
-    /// Whether the target reads as the selected one.
-    pub selected: bool,
+    /// Selection state, when the target is selectable.
+    pub selected: Option<bool>,
     /// Whether it reads as a selectable list item (a photo's thumbnail) rather than a button.
     pub list_item: bool,
     /// Whether it keeps the four arrow keys while focused.
@@ -215,7 +215,7 @@ impl<'a> Target<'a> {
             tooltip: String::new(),
             tooltip_in_name: false,
             drag: false,
-            selected: false,
+            selected: None,
             list_item: false,
             arrows: false,
             mode: Mode::Control,
@@ -252,7 +252,7 @@ impl<'a> Target<'a> {
     }
 
     pub fn selected(mut self, selected: bool) -> Self {
-        self.selected = selected;
+        self.selected = Some(selected);
         self
     }
 
@@ -283,8 +283,10 @@ pub(crate) fn target(ui: &mut Ui, key: impl Hash + std::fmt::Debug, rect: Rect, 
     }
     .id(egui::Id::unique(key))
     .label(spec.label)
-    .selected(spec.selected)
     .enabled(ui.is_enabled());
+    if let Some(selected) = spec.selected {
+        control = control.selected(selected);
+    }
     if !spec.tooltip.is_empty() {
         control = control.tooltip(spec.tooltip);
     }

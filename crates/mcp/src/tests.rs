@@ -51,6 +51,51 @@ fn errors() {
     assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("unknown command"));
 }
 
+/// Generated/alias tools and batches retain validation details, but later errors inherit none.
+#[test]
+fn face_review_errors_keep_details_for_tools_and_batches_without_leaking() {
+    let mut b = Headless::new(lightcraft_engine::Session::with_demo());
+    for (tool, args) in [
+        ("cmd_faces_ignore", json!({"faces": []})),
+        ("command_run", json!({"id": "faces.ignore", "params": {"faces": []}})),
+        ("run_command", json!({"command": "faces.ignore", "params": {"faces": []}})),
+    ] {
+        let result = call_tool(&mut b, tool, &args);
+        assert!(result.is_error);
+        assert_eq!(result.structured.as_ref().unwrap()["errorDetails"], json!({"code": "invalidInput", "field": "faces"}));
+        assert!(result.content[0]["text"].as_str().unwrap().contains("select between"));
+    }
+    let result = call_tool(
+        &mut b,
+        "command_batch",
+        &json!({"stop_on_error": false, "steps": [
+            {"id": "faces.ignored", "params": {"limit": 0}}, {"id": "no.such"}
+        ]}),
+    );
+    assert!(result.is_error);
+    let structured = result.structured.unwrap();
+    assert_eq!(structured["results"][0]["errorDetails"], json!({"code": "invalidInput", "field": "limit"}));
+    assert!(structured["results"][1].get("errorDetails").is_none());
+    assert!(call_tool(&mut b, "no.such", &json!({})).structured.is_none());
+    assert!(!call_tool(&mut b, "cmd_faces_ignored", &json!({})).is_error);
+}
+
+#[test]
+fn server_keeps_face_errors_separate_from_trash_permission_errors() {
+    let mut s = server();
+    let face = json!({"id": "faces.ignore", "params": {"faces": []}});
+    let result = rpc(&mut s, 1, "tools/call", json!({"name": "command_run", "arguments": face}));
+    let details = json!({"code": "invalidInput", "field": "faces"});
+    assert_eq!(result["result"]["structuredContent"]["errorDetails"], details, "{result}");
+
+    let batch = json!({"steps": [face, {"id": "photo.trashFiles"}], "stop_on_error": false});
+    let result = rpc(&mut s, 2, "tools/call", json!({"name": "command_batch", "arguments": batch}));
+    let steps = &result["result"]["structuredContent"]["results"];
+    assert_eq!(steps[0]["errorDetails"], details, "{result}");
+    assert!(steps[1]["error"].as_str().unwrap().contains("--allow-trash-files"));
+    assert!(steps[1].get("errorDetails").is_none());
+}
+
 /// The older helper names are not listed but still work, with their old argument names.
 #[test]
 fn unlisted_aliases_stay_callable() {

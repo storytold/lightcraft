@@ -535,8 +535,9 @@ fn overlaps_existing(f: &Face, regions: &[Region]) -> bool {
     })
 }
 
+/// Recognize replaceable detector results while retaining explicitly ignored regions.
 pub(crate) fn is_detected(r: &Region) -> bool {
-    r.description.as_deref().is_some_and(|d| d.starts_with(MARK))
+    r.kind != RegionKind::IgnoredFace && r.description.as_deref().is_some_and(|d| d.starts_with(MARK))
 }
 
 /// A region the face detector made, in background detection or a manual Detect Faces, and nobody has named: what a
@@ -554,6 +555,7 @@ fn render_for_detection(s: &mut Session, id: PhotoId, edge: usize) -> std::resul
     Ok((job.run().rendered?.image, orientation))
 }
 
+/// Detect selected photos and commit new face regions without automatic sidecar writes.
 fn detect(s: &mut Session, p: &Value) -> Result<Value> {
     let apply = p.get("apply").and_then(Value::as_bool).unwrap_or(true);
     let defaults = Options::default();
@@ -592,13 +594,17 @@ fn detect(s: &mut Session, p: &Value) -> Result<Value> {
         }
         results.push(json!({"id": id.0, "faces": faces.iter().map(face_json).collect::<Vec<_>>()}));
     }
-    let applied = !ops.is_empty();
-    if applied {
-        s.commit("Detect Faces", Op::Batch { ops })?;
-        // regions are not written to XMP, so a sidecar must not be rewritten for this
-        s.skip_auto_write = true;
-    }
+    let applied = commit_detections(s, ops)?;
     Ok(json!({"detector": LABEL, "applied": applied, "photos": results, "ms": started.elapsed().as_secs_f64() * 1000.0}))
+}
+
+/// The detector and synthetic regressions share the actual commit path, including XMP policy.
+pub(crate) fn commit_detections(s: &mut Session, ops: Vec<Op>) -> Result<bool> {
+    if ops.is_empty() {
+        return Ok(false);
+    }
+    s.commit_catalog_only("Detect Faces", Op::Batch { ops })?;
+    Ok(true)
 }
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -864,6 +870,15 @@ mod tests {
         assert_eq!(upright.landmarks, [(0.1875, 0.375), (0.3125, 0.375), (0.25, 0.4375), (0.1875, 0.5), (0.3125, 1.0625)]);
         assert_eq!(upright.score, turned.score);
         assert!(overlaps_existing(&upright, &existing));
+    }
+
+    #[test]
+    fn ignored_detections_are_retained_and_suppress_overlapping_redetection() {
+        let mut ignored = region(0.4, 0.2, 0.6, 0.5);
+        ignored.kind = RegionKind::IgnoredFace;
+        ignored.description = Some(format!("{MARK}{LABEL}"));
+        assert!(!is_detected(&ignored));
+        assert!(overlaps_existing(&face(0.4, 0.2, 0.6, 0.5), &[ignored]));
     }
 
     #[test]

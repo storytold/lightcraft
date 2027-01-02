@@ -1319,6 +1319,7 @@ impl Session {
         self.folder_changes = None;
         self.interaction = None;
         self.pending_log.clear();
+        self.sidecar_policies.clear();
         self.boundary_unsaved = false;
         self.place_names.fill_job = None;
         self.selection = Selection::default();
@@ -1671,6 +1672,7 @@ impl Session {
             lib.retry_at = None;
             lib.snapshot_retry_at = None;
             self.pending_log.clear();
+            self.sidecar_policies.clear();
             self.boundary_unsaved = false;
             lib.last_error = None;
         }
@@ -1983,6 +1985,7 @@ impl Session {
             // the snapshot holds the queued ops: they are saved, never append them again
             log::info!("library: {unlogged} queued change(s) saved in the closing snapshot");
             self.pending_log.clear();
+            self.sidecar_policies.clear();
             self.boundary_unsaved = false;
             lib.unsaved_error = None;
             lib.retry_at = None;
