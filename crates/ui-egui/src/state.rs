@@ -621,9 +621,6 @@ pub struct UiState {
     /// A remembered ratio may only offer a full-frame crop on them.
     #[serde(skip)]
     pub crop_reset_photos: HashSet<(u64, lightcraft_catalog::PhotoId)>,
-    /// A reset still being previewed by an open interaction.
-    #[serde(skip)]
-    pub(crate) pending_crop_reset: Option<PendingCropReset>,
     /// The saved or built-in aspect ratio picked in the aspect menu, for each photo it was picked on: a saved ratio and
     /// another saved one or a built-in can be the same shape (or the photo's own), and the menu shows the one picked
     /// while that photo's crop is locked to its shape (review of #3762). Another photo's crop of the same shape is not
@@ -1245,7 +1242,6 @@ impl Default for UiState {
             crop_overlay: CropOverlay::Thirds,
             crop_default_aspect: None,
             crop_reset_photos: Default::default(),
-            pending_crop_reset: None,
             crop_aspect_picked: Default::default(),
             crop_aspect_picked_last: None,
             crop_overlay_orient: 0,
@@ -1561,13 +1557,20 @@ impl UiState {
         }
     }
     /// Carry the runtime crop aspect state across `ui.set`. The last picked name goes with the remembered ratio.
-    pub(crate) fn keep_crop_aspect_state(&mut self, now: &Self) {
+    /// A ratio sent as `[3, 2]` is the one stored as `[3.0, 2.0]`. Says whether the remembered ratio was left as it is.
+    pub(crate) fn keep_crop_aspect_state(&mut self, now: &Self) -> bool {
         self.crop_aspect_picked = now.crop_aspect_picked.clone();
-        if self.crop_default_aspect == now.crop_default_aspect {
+        let same_ratio = match (&self.crop_default_aspect, &now.crop_default_aspect) {
+            (Some(serde_json::Value::Array(a)), Some(serde_json::Value::Array(b))) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x == y || x.as_f64().is_some_and(|x| y.as_f64() == Some(x)))
+            }
+            (a, b) => a == b,
+        };
+        if same_ratio {
             self.crop_reset_photos.clone_from(&now.crop_reset_photos);
-            self.pending_crop_reset = now.pending_crop_reset;
             self.crop_aspect_picked_last = now.crop_aspect_picked_last.clone();
         }
+        same_ratio
     }
 
     /// `ui.set`'s older `scope` key (what scripts from before several scopes send), given in the params `p`: the scope it

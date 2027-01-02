@@ -762,3 +762,38 @@ fn a_crop_reset_applied_in_memory_keeps_the_full_frame_when_saving_fails() {
         }
     }
 }
+
+#[test]
+fn a_committed_interactive_crop_reset_survives_the_command_that_committed_it_failing() {
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default());
+    let first = app.session.visible_cloned()[0];
+    app.run("library.select", json!({"ids": [first]})).unwrap();
+    app.run("crop.aspect", json!({"aspect": "1x1"})).unwrap();
+    assert_ne!(app.session.develop_of(first).unwrap().crop, lightcraft_develop::Crop::default());
+
+    app.run("develop.beginInteraction", json!({"label": "Crop"})).unwrap();
+    app.run("crop.reset", json!({})).unwrap();
+    // `library.select` commits the open interaction before it refuses the mode
+    assert!(app.run_typed("library.select", json!({"ids": [first], "mode": "invalid"})).is_err());
+    assert!(app.session.interaction.is_none(), "the interaction was committed");
+    assert_eq!(app.session.develop_of(first).unwrap().crop, lightcraft_develop::Crop::default());
+    assert!(app.crop_tool_preview().is_none(), "the committed reset keeps the full frame");
+}
+
+#[test]
+fn a_remembered_ratio_sent_in_another_number_form_keeps_the_reset_photos_full_frame() {
+    let mut h = crop_panel();
+    let first = h.app.session.active().expect("a photo");
+    let photo = h.app.session.catalog.photo(first).expect("photo");
+    let preset = if photo.width == photo.height { "16x9" } else { "1x1" };
+    exec(&mut h, "crop.aspect", json!({"aspect": preset}));
+    click(&mut h, "button:cropReset");
+    assert!(h.app.crop_tool_preview().is_none());
+
+    let stored = h.app.ui.crop_default_aspect.clone().expect("a remembered ratio");
+    let ints: Vec<serde_json::Value> = stored.as_array().expect("a ratio").iter().map(|v| json!(v.as_f64().expect("a number") as u64)).collect();
+    assert_ne!(stored, json!(ints), "the stored ratio is written with floats");
+    let r = h.request("ui.set", json!({"cropDefaultAspect": ints}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(h.app.crop_tool_preview().is_none(), "the same ratio in integers keeps the reset photo's full frame");
+}

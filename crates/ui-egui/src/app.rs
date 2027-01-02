@@ -330,6 +330,7 @@ impl LightcraftApp {
             review_pending: None,
             review_pending_listed: None,
             shown_library: None,
+            pending_crop_reset: None,
             export: None,
             export_queue: Default::default(),
             tasks: Default::default(),
@@ -690,9 +691,10 @@ impl LightcraftApp {
         let applied = r.is_ok() || not_saved;
         let library = self.session.library_generation();
         if self.live_crop_reset().is_none() {
-            self.ui.pending_crop_reset = None;
-            if applied
-                && id != "develop.cancelInteraction"
+            self.pending_crop_reset = None;
+            // The interaction is gone and was not cancelled: the command committed it, even if it then failed
+            // (`library.select` commits before it refuses a mode), so the reset stands.
+            if id != "develop.cancelInteraction"
                 && let Some(reset) = pending_reset.filter(|reset| reset.library == library)
                 && self.has_default_crop(reset.photo)
             {
@@ -701,7 +703,7 @@ impl LightcraftApp {
         }
         if applied {
             if let Some(preview) = reset_preview {
-                self.ui.pending_crop_reset = Some(preview);
+                self.pending_crop_reset = Some(preview);
             } else if let Some(photo) = reset_photo {
                 self.record_crop_reset(photo, &reset_peers);
             }
@@ -830,7 +832,7 @@ impl LightcraftApp {
         crate::panels::masking::color_range_target_after(self, id, params, applied);
         if r.is_ok() && matches!(id, "crop.aspect" | "crop.rotateAspect") {
             self.ui.crop_reset_photos.clear();
-            self.ui.pending_crop_reset = None;
+            self.pending_crop_reset = None;
             self.ui.crop_default_aspect = if id == "crop.aspect" && params.get("aspect").and_then(Value::as_str) == Some("original") {
                 Some(serde_json::json!("original"))
             } else {
@@ -942,8 +944,7 @@ impl LightcraftApp {
     }
 
     fn live_crop_reset(&self) -> Option<PendingCropReset> {
-        self.ui
-            .pending_crop_reset
+        self.pending_crop_reset
             .filter(|reset| reset.library == self.session.library_generation() && self.session.interaction_serial() == Some(reset.interaction))
     }
 

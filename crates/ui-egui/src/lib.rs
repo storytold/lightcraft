@@ -531,6 +531,8 @@ pub struct LightcraftApp {
     pub(crate) review_pending_listed: Option<lightcraft_engine::import::ListedFolders>,
     /// The library generation the window title and the recent list were last updated for.
     pub shown_library: Option<u64>,
+    /// A crop Reset still being previewed by an open interaction.
+    pub(crate) pending_crop_reset: Option<state::PendingCropReset>,
     /// A background export in progress.
     pub export: Option<export_task::ExportTask>,
     /// Image exports asked for while `export` runs, started in turn after it (issue #2965).
