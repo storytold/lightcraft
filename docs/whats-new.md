@@ -22,6 +22,10 @@
   at the film's size. That helps most with 120 film in a holder that covers the film's edges, 35 mm film that fills the
   scan, and slides. Check the crop: some scans still get a wrong one or none (#6104).
 
+### Import from a camera over USB says what it left behind
+- Files that LightCraft can't import, such as video clips, stay on the camera. The import review and the messages now
+  say how many there were, as they do for a memory card, so you don't erase the card too soon (issue #7666).
+
 ### A converted negative keeps its highlights for the Edit panel
 - Tones that Convert Negative puts above white are no longer lost: lowering Exposure or Highlights in Edit brings them
   back. They roll off softly into white, and an HDR edit shows them as highlights.
@@ -51,15 +55,23 @@
   tries to learn it from what little contrast there is. A photo whose camera JPEG doesn't clearly match the raw still
   opens as before, and so do photos that already got their look from the JPEG (issue #7557).
 
-### Edits made elsewhere to a DNG from LightCraft show up
-- When you export or convert a raw to DNG, edit that DNG in Lightroom and save the edits into the file, LightCraft now
-  shows them. Before, it kept to the settings it had written itself, so only the thumbnail showed the edits. For photos
-  already in the library, choose Photo ▸ Metadata ▸ Read Metadata from File (#7702).
+### Every color label has its own name
+- Two color labels can no longer get the same name. A file stores only the label's name, so a photo with one of them
+  could come back from its file with the other color. Edit Label Names now says so and stays open (#7716).
+
+### Exported photos keep their color label
+- A photo exported with its metadata now carries its color label as well as its stars, so other apps and a later import
+  show both. Before, the label was left out (#7714). AVIF files still carry only the stars.
 
 ### Exporting again with Skip is quick
 - With "If file exists" set to Skip, a photo whose file is already in the folder is now skipped at once. Before,
   LightCraft developed the whole photo first and then threw the result away, so adding a few missing photos to an
   export took as long as making all of it (issue #7724).
+
+### Edits made elsewhere to a DNG from LightCraft show up
+- When you export or convert a raw to DNG, edit that DNG in Lightroom and save the edits into the file, LightCraft now
+  shows them. Before, it kept to the settings it had written itself, so only the thumbnail showed the edits. For photos
+  already in the library, choose Photo ▸ Metadata ▸ Read Metadata from File (#7702).
 
 ### Your own fonts in the browser version
 - A site that hosts LightCraft can add fonts for album names, keywords and other interface text, for example Vazirmatn
@@ -117,6 +129,7 @@
   instead of "NIKON CORPORATION NIKON Z 8", "Canon EOS R5" instead of "Canon Canon EOS R5". Existing files keep their
   names. If your import folders contain `{camera}`, new imports go into a folder with the new name.
 - The filter bar's Camera list shows the plain names too, so its button no longer reads "NIKON CORPORATION NIK…".
+- The camera lines of the info overlay on the open photo (Loupe Overlay) show the same plain name.
 
 ### Set as Before uses the version you picked
 - With two versions of the same name, for example made from two "Exposure" steps, Set as Before on the newer one showed

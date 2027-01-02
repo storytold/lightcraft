@@ -268,6 +268,8 @@ pub(super) fn preview_only_pill(ui: &mut egui::Ui, canvas: Rect, reason: &str) {
 fn info_line(field: crate::state::LoupeInfoField, photo: &lightcraft_catalog::Photo) -> Option<String> {
     use crate::state::LoupeInfoField as F;
     let m = &photo.meta;
+    // (as the Info panel names it, without the maker's company words or the maker said twice)
+    let camera = || m.camera_name().unwrap_or_default();
     let text = match field {
         F::None => return None,
         F::FileName => photo.file_name.clone(),
@@ -289,9 +291,9 @@ fn info_line(field: crate::state::LoupeInfoField, photo: &lightcraft_catalog::Ph
             }
             if exp.is_empty() { "No exposure information".into() } else { exp.join("  ") }
         }
-        F::Camera => m.camera.clone(),
+        F::Camera => camera(),
         F::Lens => m.lens.clone(),
-        F::CameraAndLens => [m.camera.as_str(), m.lens.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" · "),
+        F::CameraAndLens => [camera(), m.lens.clone()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · "),
     };
     (!text.is_empty()).then_some(text)
 }
@@ -539,6 +541,23 @@ mod info_overlay_tests {
         app.ui.settings.loupe_info.info1 = [F::None; 3];
         app.ui.info_overlay = InfoOverlay::Basic;
         assert_eq!(painted_lines(&app, &photo), Vec::<String>::new(), "nothing chosen, nothing shown");
+    }
+
+    /// A file whose make and model both name the maker ("NIKON CORPORATION", "NIKON Z 8") shows the camera as the Info
+    /// panel names it.
+    #[test]
+    fn the_info_overlay_names_the_camera_as_the_info_panel_does() {
+        use crate::state::LoupeInfoField as F;
+        let (mut app, mut photo) = demo_app();
+        photo.meta.make = "NIKON CORPORATION".into();
+        photo.meta.camera = "NIKON CORPORATION NIKON Z 8".into();
+        photo.meta.lens = "NIKKOR Z 24-120mm f/4 S".into();
+        app.ui.settings.loupe_info.info1 = [F::Camera, F::CameraAndLens, F::None];
+        assert_eq!(painted_lines(&app, &photo), vec!["Nikon Z 8", "Nikon Z 8 · NIKKOR Z 24-120mm f/4 S"]);
+        // a photo that names no camera shows its lens alone
+        photo.meta.make.clear();
+        photo.meta.camera.clear();
+        assert_eq!(painted_lines(&app, &photo), vec!["NIKKOR Z 24-120mm f/4 S"]);
     }
 
     fn demo_app() -> (LightcraftApp, lightcraft_catalog::Photo) {

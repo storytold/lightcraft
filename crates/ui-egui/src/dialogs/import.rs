@@ -35,7 +35,6 @@ pub(crate) use task::not_measured_text;
 #[cfg(test)]
 pub(crate) use body::grid_height;
 use body::recipe_items;
-pub(crate) use body::scan_note;
 #[cfg(test)]
 pub(crate) use body::thumb_edge;
 #[cfg(test)]
@@ -44,6 +43,7 @@ pub use body::{DEFAULT_FOLDER_TEMPLATE, body, example_destination, source_summar
 pub(crate) use body::{DIALOG_SIZE, THUMB_SIZE_DEFAULT, note_body_room, thumb_size};
 #[cfg(test)]
 use body::{RECIPE_CONTROLS, note_recipe_value};
+pub(crate) use body::{scan_note, unsupported_note};
 pub(crate) use scan::StoppingScans;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use scan::cards_seen;
@@ -154,8 +154,9 @@ pub struct ImportDialog {
     pub unreadable: usize,
     /// Links whose targets the scan could not inspect.
     pub inaccessible: usize,
-    /// Files in the scanned folders that are not a supported photo type, XMP sidecars not counted
-    /// ([`ScanOutput::unsupported`]).
+    /// Files that are not a supported photo type: those in the scanned folders, XMP sidecars not
+    /// counted ([`ScanOutput::unsupported`]), plus, for a camera, those left on the camera
+    /// (`ScanTask::unsupported`, from `Fetched::unsupported`; sidecars included).
     pub unsupported: usize,
     /// The candidate clicked last: where a Shift-click range starts ([`ImportDialog::click`]).
     #[serde(skip)]
