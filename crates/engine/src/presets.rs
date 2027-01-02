@@ -399,6 +399,13 @@ impl Session {
     /// as already present. One call indexes the library once, so an importer adds a whole file's
     /// presets through it rather than one at a time.
     pub fn add_presets_each(&mut self, presets: Vec<Preset>) -> Vec<Option<String>> {
+        self.add_presets_from_files(presets.into_iter().map(|p| (crate::profile_refs::kept_files(&p.settings), p)).collect())
+    }
+
+    /// [`Self::add_presets_each`] for presets whose profile references were resolved since their files were read, which
+    /// may have given them a fingerprint: each with the files its reference kept in the file ([`crate::profile_refs::kept_files`]).
+    pub(crate) fn add_presets_from_files(&mut self, presets: Vec<(Option<crate::profile_refs::KeptFiles>, Preset)>) -> Vec<Option<String>> {
+        use crate::profile_refs::KeptFiles;
         use std::collections::{HashMap, HashSet};
         // indexed: a collection of 10 000+ presets was quadratic (minutes) to import
         let mut ids: HashSet<String> = self.presets.iter().map(|q| q.id.clone()).collect();
@@ -406,14 +413,33 @@ impl Session {
         // Every number is keyed as an f64 with -0.0 folded into 0.0: `0` and `0.0` are unequal
         // `Value`s with equal hashes, so a crafted file of them would collide in one bucket.
         // shortcut: integers past 2^53 lose precision in the key, so two such presets are one
-        let key_of = |p: &Preset| (p.name.clone(), p.group.clone(), canonical_numbers(&p.settings));
-        let mut present: HashSet<(String, String, serde_json::Value)> = self.presets.iter().map(key_of).collect();
+        type Key = (String, String, serde_json::Value);
+        // For a preset that names a profile (`profile.look`), what its reference resolved to is not in the key, and the
+        // files it finds its profile by are beside it. A preset repeats one with its key
+        // - if its file had no fingerprint, whatever it resolved to now (its profile may have been renamed since, and the
+        //   stored preset still has it)
+        // - else if that one keeps the same files, as any other can apply another profile, now or once one is imported.
+        //   One that kept only the first of the profiles that filled in there repeats it, too (the others did here since)
+        let key_of = |p: &Preset| -> (Key, Option<KeptFiles>) {
+            let mut settings = canonical_numbers(&p.settings);
+            let files = crate::profile_refs::take_resolved(&mut settings);
+            ((p.name.clone(), p.group.clone(), settings), files)
+        };
+        // the files each key's presets keep (empty: none keeps one), and kept before
+        let mut present: HashMap<Key, HashSet<KeptFiles>> = HashMap::new();
+        let and_earlier = |files: Option<KeptFiles>| files.into_iter().flat_map(KeptFiles::and_earlier);
+        for (key, files) in self.presets.iter().map(key_of) {
+            present.entry(key).or_default().extend(and_earlier(files));
+        }
         // the next suffix to try per generated id, so a batch of clashes doesn't probe from 2 each time
         let mut next_suffix: HashMap<String, u32> = HashMap::new();
         let mut added = Vec::with_capacity(presets.len());
-        for mut p in presets {
-            let key = key_of(&p);
-            if present.contains(&key) {
+        for (in_file, mut p) in presets {
+            let (key, files) = key_of(&p);
+            let repeats = |kept: &HashSet<KeptFiles>| {
+                in_file.as_ref().zip(files.as_ref()).is_none_or(|(in_file, now)| kept.contains(in_file) || kept.contains(now))
+            };
+            if present.get(&key).is_some_and(repeats) {
                 added.push(None);
                 continue;
             }
@@ -429,7 +455,7 @@ impl Session {
             }
             p.builtin = false;
             ids.insert(p.id.clone());
-            present.insert(key);
+            present.entry(key).or_default().extend(and_earlier(files));
             added.push(Some(p.id.clone()));
             self.presets.push(p);
         }
@@ -1501,6 +1527,34 @@ mod tests {
         s.execute("preset.apply", &json!({"id": added[0], "amount": 0})).unwrap();
         let dv = s.develop_of(id).unwrap();
         assert_eq!(dv.crop.aspect, None, "amount 0 gives the import look's free aspect back");
+    }
+
+    /// Two presets that differ only in the fingerprint their profile reference keeps follow different profile files:
+    /// both are imported. The same preset without one (a reimport before its profile is there) is still the one
+    /// imported before, as is the same preset with the fingerprint it keeps. Before, the fingerprint was left out of
+    /// the comparison, and the second of two presets naming different files was skipped.
+    #[test]
+    fn presets_that_keep_different_fingerprints_are_both_imported() {
+        let mut s = Session::new();
+        let preset = |fingerprint: Option<&str>| {
+            let mut look = json!({"name": "Portra", "group": "Pack B", "amount": 80.0});
+            if let Some(f) = fingerprint {
+                look["fingerprint"] = json!(f);
+            }
+            lightcraft_develop::Preset {
+                id: String::new(),
+                name: "Portra preset".into(),
+                group: "Film".into(),
+                settings: json!({"profile": {"look": look}}),
+                favorite: false,
+                builtin: false,
+            }
+        };
+        let a = Some("0000000000000000000000000000000a");
+        let b = Some("0000000000000000000000000000000b");
+        let added = s.add_presets_each(vec![preset(a), preset(b), preset(None), preset(a)]);
+        let kept: Vec<bool> = added.iter().map(Option::is_some).collect();
+        assert_eq!(kept, [true, true, false, false], "{added:?}");
     }
 
     /// Issue #7489: preset previews (`preset_composed` / `preset_applied`) must turn kept masks

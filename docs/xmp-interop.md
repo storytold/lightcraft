@@ -429,8 +429,12 @@ own (`Adobe Color` → Color, `Adobe Neutral`, `Adobe Vivid`, `Adobe Landscape`,
 → Monochrome). Any other `Adobe …` / `Camera …` profile and the numbered creative ones (`Artistic 01`, `B&W 05`,
 `Modern 10`, `Vintage 02`) can't be used here, and a third-party profile not imported yet leaves the photo's profile as it
 is; import reports either per preset (`Profile “Name” (Lightroom's own)` / `(not imported yet)` in `unmapped`).
-References are resolved again whenever profiles are imported or deleted, so a pack's profiles and presets can come in
-either order. The look's embedded `Parameters` are not read. A preset whose profile was read from XMP with a colour table that
+References are resolved again whenever profiles are imported, deleted, renamed or moved to another group, and when a
+library opens, so a pack's profiles and presets can come in either order. A preset that found its profile keeps a
+fingerprint of the profile's file: it keeps the profile when the profile gets another name or group, and finds the same
+file under another name in another library. A profile that only shares the name stands in until the one the preset names
+is imported. While a preset's profile is gone, one with its name fills in; the preset remembers the profiles that did, so
+one of them that comes back under another name is found before a new namesake. The look's embedded `Parameters` are not read. A preset whose profile was read from XMP with a colour table that
 can't be used says so in `unmapped` (`Profile “Name” (its colour table can't be used: <reason>)`).
 
 **Not mapped:** camera profiles (`CameraProfile`; we have our own profile set), red eye, lens blur,

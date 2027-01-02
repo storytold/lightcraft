@@ -610,7 +610,8 @@ fn with_targets(looks: Vec<LookFile>, lib: &[LutProfile]) -> (Vec<TargetedLook>,
 /// group, settings and the library's copy of its file are the new file's. It is reported as
 /// `existing`, so a pack read by both import commands is imported once, and as `updated` too when the
 /// file changed what the profile is or renders with (a new version, not the same file again). A file whose copy can't be
-/// written is a `failed` row ([`Added::failed`]): the others are still added, and saved.
+/// written is a `failed` row ([`Added::failed`]), and so is one that gives a profile another name while presets.json
+/// couldn't be read: the others are still added, and saved.
 pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> crate::Result<Added> {
     let mut out = Added { rows: Vec::new(), provisional: Vec::new(), failed: Vec::new(), skipped: Vec::new() };
     if looks.is_empty() {
@@ -631,10 +632,13 @@ pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> crate::Result<Ad
     let mut changed = false;
     let mut provisional_ids = std::collections::HashSet::new();
     for (at, (l, target)) in looks.into_iter().enumerate() {
+        // its file's digest, which the library's copy (its text) keeps: what presets find it by first
+        let digest = Some(crate::cmd::lut_profiles::file_digest(l.text.as_bytes()));
         let before = target.and_then(|i| s.lut_profiles.get(i)).cloned();
         let (mut p, existing) = match &before {
             Some(old) => {
                 let mut p = old.clone();
+                p.digest = digest;
                 p.name = l.name.clone();
                 p.group = l.group.clone();
                 // (a version without a UUID is still the profile it replaces, which keeps its UUID for the presets
@@ -664,12 +668,21 @@ pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> crate::Result<Ad
                         group: l.group.clone(),
                         file: String::new(),
                         look: Some(l.info.clone()),
+                        digest,
                         imported_as: None,
                     },
                     false,
                 )
             }
         };
+        // (presets that couldn't be read may find it only by the name it has)
+        if before.as_ref().is_some_and(|b| (&b.name, &b.group) != (&p.name, &p.group))
+            && let Err(e) = s.presets_readable()
+        {
+            out.failed.push(json!([l.file, format!("presets could lose the profile it gives another name: {e}")]));
+            kept_failed.insert(at);
+            continue;
+        }
         if let Some(d) = dir.as_ref().filter(|_| !dry) {
             let written = write_copy(d, &p.id, &p.file, &l.text, dir_error.as_deref());
             match written {
@@ -700,9 +713,17 @@ pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> crate::Result<Ad
         p.publish(&mut s.media.imported_profiles, None, l.table);
         out.rows.push(row(&p, existing, described || renders_otherwise, &l.unmapped));
         changed = true;
+        let new_version = before.as_ref().zip(p.digest).filter(|(b, new)| b.digest != Some(*new)).map(|(b, _)| (p.id.clone(), b.digest));
+        if let Some(b) = before.filter(|b| (&b.name, &b.group, b.digest) != (&p.name, &p.group, p.digest)) {
+            s.profile_replaced(b);
+        }
         match target.and_then(|i| s.lut_profiles.get_mut(i)) {
             Some(slot) => *slot = p,
             None => s.lut_profiles.push(p),
+        }
+        // presets that applied the profile replaced follow its new file
+        if let Some((id, old)) = new_version {
+            crate::profile_refs::follow_new_version(s, &id, old);
         }
     }
     // a file replaced by one that then failed (its copy couldn't be written, the Profiles folder couldn't be made) was
@@ -742,6 +763,7 @@ mod tests {
         let lib: Vec<crate::cmd::lut_profiles::LutProfile> = ["A", "B"]
             .iter()
             .map(|n| crate::cmd::lut_profiles::LutProfile {
+                digest: None,
                 id: format!("lut:{n}"),
                 name: (*n).into(),
                 group: "G".into(),

@@ -9536,6 +9536,7 @@ fn imported_lut_profiles_change_group_and_groups_rename_and_delete() {
     use crate::cmd::lut_profiles::LutProfile;
     let mut s = Session::new();
     let lut = |id: &str, group: &str| LutProfile {
+        digest: None,
         id: format!("lut:{id}"),
         name: id.into(),
         group: group.into(),
@@ -11742,6 +11743,7 @@ fn a_profile_that_does_not_fit_the_camera_does_not_leave_the_presets_numbers() {
         file: String::new(),
         look,
         imported_as: Default::default(),
+        digest: None,
     });
     s.presets.extend([default.clone(), own.clone()]);
     s.import_defaults.raw_preset = Some(default.id.clone());

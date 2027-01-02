@@ -1975,6 +1975,69 @@ fn opening_another_library_over_unsaved_presets_fails_and_keeps_this_one() {
     assert!(String::from_utf8_lossy(&presets).contains("Clients"), "written before the switch");
 }
 
+/// What only opening added to the presets (the fingerprint of the profile one names) doesn't hold the library open when
+/// presets.json can't be written, as on a read-only drive: the next open adds it again. What the user changed since
+/// does, also a new name for the profile, by which the next open wouldn't find it.
+#[test]
+fn a_library_whose_presets_only_opening_changed_can_be_left_without_saving() {
+    let files = Flaky::default();
+    let mut s = open_files(&files);
+    s.lut_profiles.push(crate::cmd::lut_profiles::LutProfile {
+        id: "lut:portra".into(),
+        name: "Portra".into(),
+        group: "Film".into(),
+        file: String::new(),
+        look: None,
+        digest: Some(7),
+        imported_as: None,
+    });
+    s.presets.push(lightcraft_develop::Preset {
+        id: "mine".into(),
+        name: "Mine".into(),
+        group: "Film".into(),
+        settings: json!({"profile": {"id": "lut:portra", "amount": 100.0, "look": {"name": "Portra", "group": "Film", "amount": 100.0}}}),
+        favorite: false,
+        builtin: false,
+    });
+    s.save_prefs().unwrap();
+    s.close_library().unwrap();
+    drop(s);
+    files.set_failing(true);
+    type Change = fn(&mut Session);
+    let cases: [(&str, bool, Change); 6] = [
+        ("nothing", true, |_| {}),
+        // (an import that adds nothing resolves the presets too)
+        ("no profile", true, crate::profile_refs::refresh),
+        ("a preset", false, |s| s.presets.iter_mut().find(|p| p.id == "mine").unwrap().favorite = true),
+        ("a star", false, |s| s.profile_favorites.push("lut:portra".into())),
+        ("a star taken back", true, |s| {
+            s.profile_favorites.push("lut:portra".into());
+            s.persist().unwrap();
+            assert!(s.unsaved().is_some(), "the star");
+            s.profile_favorites.pop();
+        }),
+        ("a renamed profile", false, |s| {
+            s.lut_profiles[0].name = "Renamed".into();
+            crate::profile_refs::refresh(s);
+        }),
+    ];
+    for (what, leaves, change) in cases {
+        let mut s = open_files(&files);
+        s.persist().unwrap();
+        s.persist_if_dirty();
+        assert_eq!(s.unsaved(), None, "opening alone leaves nothing of the user's unsaved");
+        // (each try serializes the whole list)
+        let serialized = crate::library::presets_serialized();
+        s.persist().unwrap();
+        assert_eq!(crate::library::presets_serialized(), serialized, "not tried again at every command");
+        change(&mut s);
+        s.persist().unwrap();
+        assert_eq!(s.unsaved().is_none(), leaves, "{what} changed");
+        let other = LibraryStores { dir: "other".into(), catalog: Box::new(MemStore::new()), files: Box::new(MemStore::new()), on_disk: false };
+        assert_eq!(s.open_library_in(other, false).is_ok(), leaves, "{what} changed");
+    }
+}
+
 /// Opening another library while this one's changes are still queued (the catalog log couldn't
 /// take them) fails, and this library stays open with them queued; once the log can, they land.
 #[test]
