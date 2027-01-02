@@ -1148,7 +1148,8 @@ fn sam_ok_label(dlg: &Dialog, sam: &SamState) -> &'static str {
 
 /// Whether the confirm button works: installing waits for the licence to be accepted (and Synchronize waits for the
 /// scan), a rename waits for its conflicts to be settled, smart-album rules that can't mean anything wait to be fixed
-/// (unless they were asked in another library: Save then says why nothing is done).
+/// (unless they were asked in another library: Save then says why nothing is done), a panorama merge waits for its size
+/// ([`crate::merge::holdup`]).
 fn can_confirm(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> bool {
     if smart_album_conflict(app, dlg).is_some() {
         return false;
@@ -1169,7 +1170,9 @@ fn can_confirm(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> bool {
         && matches!(dlg, Dialog::SmartRules { id, rules, .. }
             if no_match_album(app, *id).is_none() && !rules.check_for(&app.session.catalog, id.map(lightcraft_catalog::AlbumId)).is_empty());
     let not_armed = matches!(dlg, Dialog::TrashFiles(ask) if !crate::panels::trash_files::armed(app, ask));
-    !dlg.waits_for_path_copy() && !rename_blocked && (informational || (!waiting && !bad_rules && !not_armed))
+    // a panorama waits for its preview to say its size, and for the user to agree to a smaller one
+    let merge_held = matches!(dlg, Dialog::Merge { opts } if crate::merge::holdup(app, opts).is_some());
+    !dlg.waits_for_path_copy() && !rename_blocked && (informational || (!waiting && !bad_rules && !not_armed && !merge_held))
 }
 
 /// Say where a folder made on disk is: it is not chosen, so the grid doesn't show it.
@@ -1196,11 +1199,12 @@ fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> 
         // the import review stays open on an error (e.g. an unusable folder template), and so
         // does Export (e.g. no folder chosen) so the choices aren't lost, and Edit Capture Time
         // (a time that isn't a date, or a shift it refuses), and the lens database offer (a download that can't
-        // start: Download again or Not Now)
+        // start: Download again or Not Now), and Photo Merge (a panorama whose size the user is still to agree to)
         Err(e)
             if matches!(
                 dlg,
                 Dialog::Import { .. }
+                    | Dialog::Merge { .. }
                     | Dialog::Export { .. }
                     | Dialog::ContactSheet { .. }
                     | Dialog::SlideshowExport { .. }

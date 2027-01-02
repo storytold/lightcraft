@@ -502,8 +502,8 @@ fn command_request(req: &ControlRequest) -> Result<(&str, Value), &'static str> 
     Ok((id, params))
 }
 
-/// Whether a dialog confirmed over the control channel stays open: the import review, the rule editor and the
-/// one-line prompts stay open on an error, as with their buttons.
+/// Whether a dialog confirmed over the control channel stays open: the import review, Photo Merge, the rule
+/// editor and the one-line prompts stay open on an error, as with their buttons.
 fn dialog_stays_open<T>(app: &LightcraftApp, d: &crate::state::Dialog, r: &Result<T, String>) -> bool {
     (r.is_err()
         // (an album dialog or a prompt asked in another library closes: nothing makes it go through)
@@ -513,6 +513,7 @@ fn dialog_stays_open<T>(app: &LightcraftApp, d: &crate::state::Dialog, r: &Resul
             || matches!(
                 d,
                 crate::state::Dialog::Import { .. }
+                    | crate::state::Dialog::Merge { .. }
                     | crate::state::Dialog::SamModel { .. }
                     | crate::state::Dialog::SmartRules { .. }
                     | crate::state::Dialog::SaveEffect { .. }

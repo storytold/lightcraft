@@ -375,7 +375,7 @@ fn confirm_here(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_json::Val
             p["background"] = json!(true);
             app.run("app.export", p)
         }
-        Dialog::Merge { opts } => crate::merge::start_final(app, opts),
+        Dialog::Merge { opts } => crate::merge::confirm(app, opts),
         Dialog::Import { opts } => crate::import::start(app, opts),
         // OK on the Immich dialog starts the import (the dialog stays open showing progress)
         #[cfg(not(target_arch = "wasm32"))]

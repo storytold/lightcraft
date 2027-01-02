@@ -342,8 +342,8 @@ fn the_canvas_size_is_reported_before_the_stitch_and_a_refusal_ends_it() {
     let opts = PanoOptions { projection: Projection::Perspective, ..Default::default() };
     let sum = 3.0 * 800.0 * 600.0 / 1e6;
     let seen = std::sync::Mutex::new(Vec::new());
-    let res = stitch_with_registered(frames(), &opts, &no_progress, &|mp, used| {
-        seen.lock().unwrap().push((mp, used.to_vec()));
+    let res = stitch_with_registered(frames(), &opts, &no_progress, &|laid| {
+        seen.lock().unwrap().push((laid.megapixels, laid.used.to_vec()));
         Ok(())
     })
     .unwrap();
@@ -356,6 +356,30 @@ fn the_canvas_size_is_reported_before_the_stitch_and_a_refusal_ends_it() {
     assert!((mp / res.native_megapixels - 1.0).abs() < 1e-6, "{mp} MP vs {}", res.native_megapixels);
     let err = stitch_with(frames(), &opts, &no_progress, &|_| Err("too big".into())).unwrap_err();
     assert_eq!(err, lightcraft_merge::MergeError::Refused("too big".into()));
+}
+
+/// The longest edge a panorama may have holds the canvas of larger frames as well, and that of smaller ones only
+/// once their own is over it.
+#[test]
+fn a_canvas_at_other_scales_keeps_the_longest_edge() {
+    let e = env();
+    let frames = [-8.0, 0.0, 8.0].map(|yaw| {
+        let mut frame = shoot(&e, &rot(yaw, 0.0, 0.0), 800.0, 800, 600, 1.0);
+        // a lens so long that the canvas it scales is over the edge
+        frame.metadata.focal_length_35mm = Some(200.0 * 36.0);
+        frame
+    });
+    let seen = std::sync::Mutex::new(Vec::new());
+    let sizes = |laid: &lightcraft_merge::pano::Canvas| {
+        *seen.lock().unwrap() = [1.0, 0.9, 2.0, 0.01].map(|k| laid.megapixels_at(&[k; 3])).into_iter().chain([laid.megapixels]).collect();
+        Err("seen".into())
+    };
+    stitch_with_registered(frames.into(), &PanoOptions::default(), &no_progress, &sizes).unwrap_err();
+    let seen = seen.into_inner().unwrap();
+    let &[own, smaller, larger, small, capped] = seen.as_slice() else { panic!("{seen:?}") };
+    let near = |mp: f64| (mp / capped - 1.0).abs() < 1e-6;
+    assert!(near(own) && near(smaller) && near(larger), "still held to the edge: {seen:?}");
+    assert!(small < capped / 2.0, "under it: {seen:?}");
 }
 
 /// Issue #2320: a few wide frames can settle the fitted focal length below the lens's, and a canvas
@@ -380,6 +404,34 @@ fn the_lens_focal_length_sets_the_native_scale() {
     assert!((res.focal / lens - 1.0).abs() < 0.01, "output focal {} for a {lens} px lens", res.focal);
     let mp = (res.image.width * res.image.height) as f64 / 1e6;
     assert!((mp / res.native_megapixels - 1.0).abs() < 0.02, "canvas {mp} MP for {} MP native", res.native_megapixels);
+}
+
+/// A preview forecasts the full-size panorama from its own stitch. The stitch scales its canvas by its frames'
+/// focal lengths, not their pixels: with one frame twice as large as the others that is their median, which it
+/// doesn't move, or with EXIF the longest, which is its own.
+#[test]
+fn the_native_size_at_other_scales_is_the_one_a_stitch_of_those_frames_has() {
+    let e = env();
+    let opts = PanoOptions { projection: Projection::Spherical, ..Default::default() };
+    let scales = [1.0, 2.0, 1.0];
+    let stitched = |scales: &[f64], exif: bool| {
+        let frames = [-20.0, 0.0, 20.0].iter().zip(scales).map(|(&yaw, k)| {
+            let mut frame = shoot(&e, &rot(yaw, 0.0, 0.0), 700.0 * k, (800.0 * k) as usize, (600.0 * k) as usize, 1.0);
+            frame.metadata.focal_length_35mm = exif.then_some(700.0 / 800.0 * 36.0);
+            frame
+        });
+        let r = stitch(frames.collect(), &opts, &no_progress).unwrap();
+        assert_eq!(r.used.len(), 3, "all three frames must connect: {:?}", r.used);
+        r
+    };
+    for exif in [false, true] {
+        let (even, mixed) = (stitched(&[1.0; 3], exif), stitched(&scales, exif));
+        let expected = even.native_megapixels_at(&scales);
+        let made = (mixed.image.width * mixed.image.height) as f64 / 1e6;
+        assert!((expected / made - 1.0).abs() < 0.05, "EXIF: {exif}: {expected} MP expected, {made} MP made");
+        assert!((expected > 1.5 * even.native_megapixels) == exif, "{expected} MP from {} MP", even.native_megapixels);
+        assert_eq!(even.native_megapixels_at(&[]), even.native_megapixels, "its own frames");
+    }
 }
 
 /// Beyond seven frames only the likeliest overlapping pairs are matched in full; a two-row grid shot

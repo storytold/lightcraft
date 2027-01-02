@@ -82,6 +82,8 @@ pub struct PanoResult {
     pub pairs: Vec<camera::PairDiagnostic>,
     /// Cameras of the inputs (`None` = not used), in their full-resolution pixels, straightened.
     pub cameras: Vec<Option<Camera>>,
+    /// Each input's focal length by its EXIF, in its pixels (`None`: not given).
+    pub lens_focals: Vec<Option<f64>>,
     /// Per-input exposure gains applied.
     pub gains: Vec<f64>,
     /// Bundle adjustment RMS reprojection error (pixels) before/after.
@@ -99,6 +101,56 @@ pub struct PanoResult {
     pub metadata: lightcraft_meta::Metadata,
     pub raw: bool,
     pub baseline_exposure: f64,
+}
+
+impl PanoResult {
+    /// [`PanoResult::native_megapixels`] of the same shots with each input `scales[i]` times as large (1 for
+    /// one `scales` doesn't have): what a preview's stitch says of the full-size one.
+    pub fn native_megapixels_at(&self, scales: &[f64]) -> f64 {
+        megapixels_at(self.native_megapixels, &self.cameras, &self.lens_focals, scales)
+    }
+}
+
+/// A panorama laid out from its registered frames, before any is projected ([`stitch_with_registered`]).
+pub struct Canvas<'a> {
+    /// Its size at the frames' own resolution, within the longest-edge limit and before any size limit (megapixels).
+    pub megapixels: f64,
+    /// The frames registered on it.
+    pub used: &'a [usize],
+    /// Its size at the frames' own resolution, however long its edge, and the largest [`MAX_EDGE`] lets one of its
+    /// shape be (megapixels).
+    native: f64,
+    largest: f64,
+    cameras: &'a [Option<Camera>],
+    lens_focals: &'a [Option<f64>],
+}
+
+impl Canvas<'_> {
+    /// [`Canvas::megapixels`] with each frame `scales[i]` times as large (1 for one `scales` doesn't have).
+    pub fn megapixels_at(&self, scales: &[f64]) -> f64 {
+        megapixels_at(self.native, self.cameras, self.lens_focals, scales).min(self.largest)
+    }
+}
+
+/// `megapixels` of a canvas of `cams` at their frames' own resolution, with each frame `scales[i]` times as large.
+fn megapixels_at(megapixels: f64, cams: &[Option<Camera>], lens: &[Option<f64>], scales: &[f64]) -> f64 {
+    let (now, then) = (native_focal(cams, lens, &[]), native_focal(cams, lens, scales));
+    if now > 0.0 { megapixels * (then / now).powi(2) } else { megapixels }
+}
+
+/// The focal length (pixels) a panorama has at its photos' own resolution, each of them `scales[i]` times as
+/// large (1 for one `scales` doesn't have): the median its cameras were fitted with, or its lenses' longest
+/// by EXIF when that is longer.
+///
+/// Bundle adjustment fits the focal length freely, and a few wide frames can settle it below the
+/// lens's: the canvas, sized from it, then holds fewer pixels than the photos do. The lens's own
+/// focal length, where EXIF gives it, sets the native scale instead: a canvas pixel at the centre
+/// of a frame is then one pixel of the photo, and nothing is upsampled past that.
+fn native_focal(cams: &[Option<Camera>], lens: &[Option<f64>], scales: &[f64]) -> f64 {
+    let scale = |i: usize| scales.get(i).copied().unwrap_or(1.0);
+    let used = || cams.iter().enumerate().filter_map(|(i, c)| c.map(|c| (i, c.f)));
+    let longest = used().filter_map(|(i, _)| Some(lens.get(i).copied()?? * scale(i))).fold(0.0, f64::max);
+    median(used().map(|(i, f)| f * scale(i)).collect()).max(longest)
 }
 
 /// Field of view (degrees) of the cameras' union, measured in the spherical projection.
@@ -257,15 +309,15 @@ pub fn stitch_with(
     progress: &Progress,
     canvas: &dyn Fn(f64) -> std::result::Result<(), String>,
 ) -> Result<PanoResult> {
-    stitch_with_registered(frames, opts, progress, &|mp, _| canvas(mp))
+    stitch_with_registered(frames, opts, progress, &|laid| canvas(laid.megapixels))
 }
 
-/// [`stitch_with`], also reporting the indices of the frames registered on the canvas.
+/// [`stitch_with`], also reporting the frames registered on the canvas and its size with them scaled.
 pub fn stitch_with_registered(
     mut frames: Vec<Frame>,
     opts: &PanoOptions,
     progress: &Progress,
-    canvas: &dyn Fn(f64, &[usize]) -> std::result::Result<(), String>,
+    canvas: &dyn Fn(&Canvas) -> std::result::Result<(), String>,
 ) -> Result<PanoResult> {
     let n = frames.len();
     if n < 2 {
@@ -293,14 +345,13 @@ pub fn stitch_with_registered(
     // output scale: native resolution, limited to max_megapixels and the longest edge
     let max_px = if opts.max_megapixels.is_nan() { MAX_MEGAPIXELS } else { opts.max_megapixels.clamp(MIN_MEGAPIXELS, MAX_MEGAPIXELS) } * 1e6;
     let surface = (bx1 - bx0) * (by1 - by0);
-    // Bundle adjustment fits the focal length freely, and a few wide frames can settle it below the
-    // lens's: the canvas, sized from it, then holds fewer pixels than the photos do. The lens's own
-    // focal length, where EXIF gives it, sets the native scale instead: a canvas pixel at the centre
-    // of a frame is then one pixel of the photo, and nothing is upsampled past that.
-    let lens = used.iter().filter_map(|&i| exif_focal(&frames[i])).fold(0.0, f64::max);
-    let native = if fmed > 0.0 { (lens / fmed).max(1.0) } else { 1.0 };
-    let own = (MAX_EDGE / (bx1 - bx0).max(by1 - by0)).min(native);
-    canvas(surface * own * own / 1e6, &used).map_err(MergeError::Refused)?;
+    let lens_focals: Vec<Option<f64>> = frames.iter().map(exif_focal).collect();
+    let native = if fmed > 0.0 { native_focal(&cams, &lens_focals, &[]) / fmed } else { 1.0 };
+    let edge = MAX_EDGE / (bx1 - bx0).max(by1 - by0);
+    let own = edge.min(native);
+    let size = |scale: f64| surface * scale * scale / 1e6;
+    let laid = Canvas { megapixels: size(own), used: &used, native: size(native), largest: size(edge), cameras: &cams, lens_focals: &lens_focals };
+    canvas(&laid).map_err(MergeError::Refused)?;
     let s = (max_px / surface).sqrt().min(own);
     let f_out = fmed * s;
     let (ox, oy) = (bx0 * s, by0 * s);
@@ -472,6 +523,7 @@ pub fn stitch_with_registered(
         used,
         pairs,
         cameras: cams,
+        lens_focals,
         gains,
         rms_before,
         rms,

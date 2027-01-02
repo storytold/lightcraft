@@ -136,6 +136,11 @@ pub struct MergeState {
     pub refused: Vec<Value>,
     /// A finished panorama's list of omitted photos, waiting for the dialog open when it finished to close.
     pub pending_result: Option<crate::state::Dialog>,
+    /// The user agreed to the smaller panorama the latest preview's forecast names ([`smaller_notice`]). The merge may
+    /// then go under 40 MP to fit memory, and is refused when memory holds it below the size named by the time it runs
+    /// ([`lightcraft_engine::merge::MergeJob::agree`]). Never saved with the options, and cleared by each new preview
+    /// and each time the dialog opens, so it answers only the size it was shown.
+    pub smaller_agreed: bool,
 }
 
 impl MergeState {
@@ -242,6 +247,7 @@ fn set_ids(app: &mut LightcraftApp, ids: Vec<PhotoId>, named: Vec<PhotoId>) {
     app.merge.named = named;
     app.merge.preview = None;
     app.merge.preview_pixels = None;
+    app.merge.smaller_agreed = false;
     app.merge.zoom = None;
     if let Some(t) = app.merge.preview_task.take() {
         app.merge.retire(t);
@@ -286,8 +292,25 @@ pub fn open(app: &mut LightcraftApp, command: &str) -> Result<Value, String> {
     Ok(json!({"photos": app.merge.ids.len()}))
 }
 
-/// Start the full-resolution merge (the dialog's Merge button / `ui.dialog.confirm`).
+/// The dialog's Merge button / `ui.dialog.confirm`: the full-resolution merge, once the preview has said what size it
+/// makes and the user has agreed to a smaller one ([`holdup`]). It is started from that forecast: memory is measured
+/// again when it runs, and it is refused when that now holds the panorama below the size the dialog showed.
+pub fn confirm(app: &mut LightcraftApp, opts: &MergeDialog) -> Result<Value, String> {
+    if let Some(why) = holdup(app, opts) {
+        return Err(why);
+    }
+    let forecast = forecast(app, opts).clone();
+    start(app, opts, &forecast)
+}
+
+/// Start the full-resolution merge without the dialog's notice (Merge with Last Settings, HDR for
+/// Each Bracket Set): nobody agreed to a smaller panorama, so one memory can't hold at its 40 MP floor is refused.
 pub fn start_final(app: &mut LightcraftApp, opts: &MergeDialog) -> Result<Value, String> {
+    start(app, opts, &Value::Null)
+}
+
+/// Start the full-resolution merge, held to the size `forecast` names (`null`: to none).
+fn start(app: &mut LightcraftApp, opts: &MergeDialog, forecast: &Value) -> Result<Value, String> {
     if app.merge.final_task.is_some() {
         return Err("a merge is already running".into());
     }
@@ -297,6 +320,7 @@ pub fn start_final(app: &mut LightcraftApp, opts: &MergeDialog) -> Result<Value,
     app.merge.reap_preview();
     let (ids, named) = (app.merge.ids.clone(), app.merge.named.clone());
     let mut task = MergeTask::prepare(app, opts, &ids, &named, false)?;
+    task.job.agree(forecast)?;
     if app.merge.retiring.is_none() {
         task.launch()?;
     }
@@ -463,6 +487,8 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
                     let tex = ctx.load_texture("merge-preview", color.clone(), egui::TextureOptions::LINEAR);
                     app.merge.preview_pixels = Some(color);
                     app.merge.preview = Some((tex, [img.width, img.height], t.options, out.info));
+                    // agreed to the size the last preview named, not this one's
+                    app.merge.smaller_agreed = false;
                 }
             }
             Some(Err(e)) => {
@@ -610,6 +636,67 @@ fn omitted_names<'a>(ui: &mut egui::Ui, paths: impl Iterator<Item = &'a str>) {
     });
 }
 
+/// The latest preview's `forecast` of the full-size merge (`null` when none: an HDR, a preview of
+/// other options, or a size that can't be told; [`lightcraft_engine::merge::MergeJob::agree`]).
+fn forecast<'a>(app: &'a LightcraftApp, opts: &MergeDialog) -> &'a Value {
+    match &app.merge.preview {
+        Some((_, _, _, info)) if previewed(app, opts) && opts.is_pano() => &info["forecast"],
+        _ => &Value::Null,
+    }
+}
+
+/// The latest preview is of `opts` (and of the photos the dialog merges: [`set_ids`] drops one of others).
+fn previewed(app: &LightcraftApp, opts: &MergeDialog) -> bool {
+    app.merge.preview.as_ref().is_some_and(|p| &p.2 == opts)
+}
+
+/// What the dialog says under the preview when the panorama won't fit memory at its full size
+/// (`forecast`: [`forecast`]): the size it will be made at, which the user agrees to before Merge
+/// works ([`MergeState::smaller_agreed`]), or why it can't be made at all.
+pub(crate) fn smaller_notice(forecast: &Value) -> Option<String> {
+    if let Some(e) = forecast["refused"].as_str() {
+        return Some(crate::i18n::tr_format!("This panorama can't be merged: {e}. If more memory is free now, open the merge again.", e = e));
+    }
+    // whole megapixels, as the merge's own message names them; tenths under 10 MP, where a whole
+    // one would hide much of the difference, and as many more decimals as tell the two sizes apart
+    let mp = |k: &str| forecast[k].as_f64().unwrap_or(0.0);
+    // what more memory would give: the photos' own resolution may be more than a panorama can have
+    let full_size = if forecast["fullMegapixels"].is_number() { "fullMegapixels" } else { "nativeMegapixels" };
+    let (made, full) = (mp("megapixels"), mp(full_size));
+    let least = if made.min(full) < 10.0 { 1 } else { 0 };
+    let decimals = (least..3).find(|&d| format!("{made:.d$}") != format!("{full:.d$}")).unwrap_or(3);
+    let size = |k: &str| forecast[k].as_f64().map(|mp| format!("{mp:.decimals$} MP"));
+    match (forecast["limit"].as_str(), size("megapixels"), size(full_size)) {
+        (Some("memory"), Some(mp), Some(full)) => Some(crate::i18n::tr_format!(
+            "Not enough memory for the full size, {full}: the panorama will be made at about {mp}",
+            mp = mp,
+            full = full
+        )),
+        _ => None,
+    }
+}
+
+/// Why the dialog's Merge doesn't work yet (`None`: it does): a panorama's preview is still
+/// working out the size the merge makes, the merge can't be made, or it will be made smaller to
+/// fit memory and the user hasn't agreed to that. Without a preview (it failed) the merge runs
+/// as the command does, at its 40 MP floor.
+pub(crate) fn holdup(app: &LightcraftApp, opts: &MergeDialog) -> Option<String> {
+    if !opts.is_pano() {
+        return None;
+    }
+    if !previewed(app, opts) && !last_failed_matches(app, opts) {
+        return Some(crate::i18n::tr("wait for the preview: it works out the size the panorama is made at").to_owned());
+    }
+    let f = forecast(app, opts);
+    match smaller_notice(f) {
+        Some(e) if f["refused"].is_string() => Some(e),
+        Some(_) if !app.merge.smaller_agreed => {
+            Some(crate::i18n::tr("the panorama will be made smaller to fit memory: agree to its size first").to_owned())
+        }
+        _ => None,
+    }
+}
+
 fn last_failed_matches(app: &LightcraftApp, opts: &MergeDialog) -> bool {
     app.merge.failed_options.as_ref().is_some_and(|(ids, o)| ids == &app.merge.ids && o == opts)
 }
@@ -746,6 +833,14 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog) 
                     omitted_photos(ui, info);
                 }
             }
+            if opts.is_pano() && !previewed(app, opts) && !last_failed_matches(app, opts) {
+                let text = crate::i18n::tr("Merge waits for the preview, which works out the panorama's size");
+                let waits = ui.add(egui::Label::new(egui::RichText::new(text).color(t.text_dim)).wrap());
+                if !measuring(ui) {
+                    crate::widgets::announce_live(&waits);
+                }
+            }
+            smaller_size(app, ui, opts);
         });
         ui.add_space(craft::ui::runtime::env::Env::of(ui).tokens.space.gap.section);
         // Options edit only the dialog draft. Preview invalidation and final merge remain in poll/start_final.
@@ -754,6 +849,27 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog) 
             options(ui, opts, app.merge.ids.len());
         });
     });
+}
+
+/// What the dialog says under the preview when the panorama won't fit memory at its full size
+/// ([`smaller_notice`]) and, when it can be made smaller, the box that agrees to that
+/// ([`MergeState::smaller_agreed`]). A measuring run edits nothing: only a real one answers for the
+/// user, as [`options`] writes only the draft of a real one.
+fn smaller_size(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &MergeDialog) {
+    let Some(notice) = smaller_notice(forecast(app, opts)) else { return };
+    let t = crate::theme::Tokens::get(ui.ctx());
+    // it comes with the preview, away from where the user is
+    let shown = ui.add(egui::Label::new(egui::RichText::new(notice).color(t.text)).wrap());
+    if !measuring(ui) {
+        crate::widgets::announce_live(&shown);
+    }
+    if forecast(app, opts)["refused"].is_null() {
+        let mut agreed = app.merge.smaller_agreed;
+        check(ui, "check:merge.fitMemory", "Merge at the smaller size", &mut agreed, true);
+        if !measuring(ui) {
+            app.merge.smaller_agreed = agreed;
+        }
+    }
 }
 
 /// What the dialog says when JPEG (or other display-encoded) brackets are merged without undoing the camera's tone
@@ -1100,6 +1216,40 @@ mod tests {
         assert!(app.merge.retiring.is_none() && app.merge.preview_task.is_none());
         assert!(app.merge.preview_pixels.is_none(), "the cancelled preview's result was discarded");
         read_started.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    }
+
+    /// The user agrees to a size only when the notice shows it is another than the full one.
+    #[test]
+    fn the_smaller_notice_tells_the_two_sizes_apart() {
+        for (made, full) in [(2.4, 6.1), (2.42, 2.44), (19.99, 20.0), (39.7, 40.2), (99.0, 100.0)] {
+            let notice = smaller_notice(&json!({"megapixels": made, "nativeMegapixels": full, "limit": "memory"})).unwrap();
+            let sizes: Vec<&str> = notice.split(" MP").filter_map(|s| s.rsplit(' ').next()).filter(|s| s.parse::<f64>().is_ok()).collect();
+            assert!(sizes.len() == 2 && sizes[0] != sizes[1], "{notice}");
+        }
+    }
+
+    /// The full size it names is one more memory would give, not the photos' resolution past the largest a panorama can be.
+    #[test]
+    fn the_smaller_notice_names_the_largest_size_the_panorama_can_have() {
+        let notice = smaller_notice(&json!({"megapixels": 400.0, "nativeMegapixels": 600.0, "fullMegapixels": 512.0, "limit": "memory"})).unwrap();
+        assert!(notice.contains("512 MP") && !notice.contains("600"), "{notice}");
+    }
+
+    /// A merge refused once its dialog has closed, for memory that dropped since its preview, says why where any failed
+    /// merge does; the dialog isn't opened again over what the user is doing by then.
+    #[test]
+    fn a_merge_refused_in_the_background_says_why_and_leaves_the_dialog_closed() {
+        let (mut app, opts) = app_with_merge_dialog();
+        app.ui.dialog = None;
+        let mut task = MergeTask::prepare(&app, &opts, &app.merge.ids, &app.merge.named, false).unwrap();
+        let (refuse, rx) = channel();
+        task.rx = Some(rx);
+        app.merge.final_task = Some(task);
+        let why = "not enough memory for this panorama, and open the merge again";
+        assert!(refuse.send(Err(why.into())).is_ok());
+        poll(&mut app, &egui::Context::default());
+        assert!(app.merge.final_task.is_none() && app.ui.dialog.is_none());
+        assert!(app.ui.toast.as_ref().is_some_and(|t| t.0.contains(why)), "{:?}", app.ui.toast.as_ref().map(|t| &t.0));
     }
 
     #[test]
