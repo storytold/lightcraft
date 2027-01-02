@@ -154,8 +154,7 @@ pub(super) fn map_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     row(ui, t, crate::i18n::tr("Max zoom"), |ui| {
         let r = field(ui, crate::text_field::TextField::singleline("field:mapMaxZoom", &mut d.max_zoom).hint("18").width(60.0));
         apply |= matches!(r.ending, Some(crate::text_field::Ending::Return));
-        let b = ui.add_enabled(!d.template.trim().is_empty(), egui::Button::new(crate::i18n::tr("Apply")));
-        register(ui, "button:mapCustomApply", b.rect);
+        let b = crate::button::Button::new("Apply").small().widget("button:mapCustomApply").enabled(!d.template.trim().is_empty()).show(ui);
         apply |= b.clicked();
     });
     if apply && !d.template.trim().is_empty() {
@@ -205,8 +204,7 @@ pub(super) fn map_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         };
         let r = ui.label(text);
         register(ui, "settings:mapCacheSize", r.rect);
-        let b = ui.add_enabled(tiles > 0, egui::Button::new(crate::i18n::tr("Delete Cached Tiles")));
-        register(ui, "button:mapClearCache", b.rect);
+        let b = crate::button::Button::new("Delete Cached Tiles").small().widget("button:mapClearCache").enabled(tiles > 0).show(ui);
         if b.clicked() {
             if let Err(e) = app.run("map.clearCache", json!({})) {
                 app.toast(ui.ctx(), e);
