@@ -1912,6 +1912,9 @@ fn open_original_in_external_editor_hands_over_the_raw_itself() {
     let dir = std::env::temp_dir().join(format!("lc-ui-orig-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    // the opener is given the resolved path (macOS reaches its temp folder through the `/var` link)
+    #[cfg(not(windows))]
+    let dir = std::fs::canonicalize(&dir).unwrap();
     let opened: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>> = Default::default();
     let o = opened.clone();
     let services = Services {
