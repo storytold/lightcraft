@@ -546,7 +546,9 @@ mod tests {
                 }
                 true
             };
-            super::run_batch_with_history(items, options, &to, &mut crate::export::write_file, Disk::native(), false, &mut progress).files.unwrap()
+            let mut write = crate::export::write_file;
+            let mut placer = Placer::new(options, &to, &mut write, Disk::native(), false);
+            super::run_batch_with(items, &mut placer, &mut progress, 1).unwrap()
         };
         let looked = |s: &mut crate::Session, options: &ExportOptions| {
             let mut items = prepare_batch(s, &ids, options).unwrap();
