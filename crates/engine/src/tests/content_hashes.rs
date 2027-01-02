@@ -494,3 +494,48 @@ fn an_upgrade_does_not_trust_a_broken_preview_at_the_new_name() {
     s.close_library().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The catalog and the Smart Previews of the library at `lib` as they are on disk now, copied to `to`: what a
+/// computer that stopped at this moment would find.
+fn crash_copy(lib: &Path, to: &Path) {
+    fn copy(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap().flatten() {
+            let (from, to) = (entry.path(), to.join(entry.file_name()));
+            if from.is_dir() { copy(&from, &to) } else { std::fs::copy(&from, &to).map(|_| ()).unwrap() }
+        }
+    }
+    std::fs::create_dir_all(to).unwrap();
+    for name in ["catalog.snap", "catalog.log"] {
+        if lib.join(name).exists() {
+            std::fs::copy(lib.join(name), to.join(name)).unwrap();
+        }
+    }
+    copy(&crate::smart::dir(lib), &crate::smart::dir(to));
+}
+
+/// Given an upgrade that has removed the old names, when the computer stops before the command that ran it has
+/// saved anything more, then the catalog on disk asks for every photo's Smart Preview under a name it has.
+#[test]
+fn a_crash_right_after_the_old_names_are_removed_finds_every_smart_preview() {
+    let dir = temp_dir("crash");
+    let (mut s, made) = library_with_products(&dir, 4);
+    s.flush_log().unwrap();
+    let (lib, crashed) = (dir.join("library"), dir.join("crashed"));
+    s.execute_fn("test.upgrade", |s| {
+        crate::content_hashes::run(s, &json!({"wait": true}))?;
+        crash_copy(&lib, &crashed);
+        Ok(Value::Null)
+    })
+    .unwrap();
+    s.close_library().unwrap();
+    drop(s);
+
+    let mut s = Session::new().with_fs();
+    s.open_library(&crashed, false).unwrap();
+    for (id, holds) in &made {
+        assert_eq!(smart_preview(&s, *id).as_ref(), Some(holds), "known by {:?}", known(&s, *id));
+    }
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -456,6 +456,14 @@ fn name_products(s: &mut Session, old: &Photo, new: &Photo) -> std::result::Resu
     })
 }
 
+/// Wait until every change made so far is in the catalog's log on disk. What was applied just now is still in the
+/// session's queue, which the log has not seen ([`Session::persist`] hands it over; [`Session::flush_log`] alone
+/// waits only for what the log was handed before).
+fn on_disk(s: &mut Session) -> Result<()> {
+    s.persist()?;
+    s.flush_log()
+}
+
 /// Steps 2 to 5 for the photos of `ids` that have both hashes. Returns how many are now known by SHA-256 alone.
 fn finish(s: &mut Session, ids: &[PhotoId]) -> u64 {
     let photos: Vec<Arc<Photo>> =
@@ -464,7 +472,7 @@ fn finish(s: &mut Session, ids: &[PhotoId]) -> u64 {
         return 0;
     }
     // 2. the SHA-256 is on disk before anything has a name made from it
-    if let Err(e) = s.flush_log() {
+    if let Err(e) = on_disk(s) {
         log::warn!("content hashes: the catalog could not be saved, so nothing is renamed yet: {e}");
         return 0;
     }
@@ -502,7 +510,7 @@ fn finish(s: &mut Session, ids: &[PhotoId]) -> u64 {
     if s.content_hashes.cut_after == 4 {
         return upgraded;
     }
-    if let Err(e) = s.flush_log() {
+    if let Err(e) = on_disk(s) {
         // (the old names stay until the catalog that no longer asks for them is on disk)
         log::warn!("content hashes: the catalog could not be saved, so the old names are kept: {e}");
         return upgraded;
