@@ -1386,6 +1386,91 @@ mod tests {
         }
     }
 
+    /// Functions of `module` that write a vector's component by a run-time index (`v[i] = …`) while a loop with no
+    /// fixed count runs, in the function itself or around a call of it. FXC (DX12 on Windows) can't address such a
+    /// component, so it unrolls every loop around the write, and a loop it can't unroll fails the whole module (X3511).
+    fn indexed_vector_writes_in_open_loops(module: &wgpu::naga::Module) -> std::collections::BTreeSet<String> {
+        use wgpu::naga::valid::{Capabilities, FunctionInfo, ModuleInfo, ValidationFlags, Validator};
+        use wgpu::naga::{AddressSpace, BinaryOperator as Op, Block, Expression as E, Function, Handle, Module, Statement, TypeInner};
+        struct Walk<'a> {
+            module: &'a Module,
+            info: &'a ModuleInfo,
+            seen: std::collections::HashSet<(Handle<Function>, bool)>,
+            found: std::collections::BTreeSet<String>,
+        }
+        // `for (…; i < N; …)` with `N` a constant: the body starts with `if (i < N) {} else { break; }`
+        fn fixed_count(f: &Function, body: &Block) -> bool {
+            let first = body.iter().find(|s| !matches!(s, Statement::Emit(_)));
+            let Some(Statement::If { condition, reject, .. }) = first else { return false };
+            let E::Binary { op: Op::Less | Op::LessEqual, right, .. } = f.expressions[*condition] else { return false };
+            matches!(reject.first(), Some(Statement::Break)) && matches!(f.expressions[right], E::Literal(_) | E::Constant(_))
+        }
+        impl Walk<'_> {
+            fn function(&mut self, h: Handle<Function>, open: bool) {
+                if self.seen.insert((h, open)) {
+                    let (f, info) = (&self.module.functions[h], self.info);
+                    self.block(f, &info[h], &f.body, open);
+                }
+            }
+            // (`open`: a loop with no fixed count runs around `b`)
+            fn block(&mut self, f: &Function, info: &FunctionInfo, b: &Block, open: bool) {
+                for st in b.iter() {
+                    match st {
+                        Statement::Store { pointer, .. } if open && matches!(f.expressions[*pointer], E::Access { .. }) => {
+                            let ty = info[*pointer].ty.inner_with(&self.module.types);
+                            if matches!(ty, TypeInner::ValuePointer { size: None, space: AddressSpace::Function | AddressSpace::Private, .. }) {
+                                self.found.insert(f.name.clone().unwrap_or_default());
+                            }
+                        }
+                        Statement::Call { function, .. } => self.function(*function, open),
+                        Statement::Block(inner) => self.block(f, info, inner, open),
+                        Statement::If { accept, reject, .. } => {
+                            self.block(f, info, accept, open);
+                            self.block(f, info, reject, open);
+                        }
+                        Statement::Switch { cases, .. } => cases.iter().for_each(|c| self.block(f, info, &c.body, open)),
+                        Statement::Loop { body, continuing, .. } => {
+                            let open = open || !fixed_count(f, body);
+                            self.block(f, info, body, open);
+                            self.block(f, info, continuing, open);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let info = Validator::new(ValidationFlags::all(), Capabilities::all()).validate(module).unwrap();
+        let mut walk = Walk { module, info: &info, seen: Default::default(), found: Default::default() };
+        for (i, e) in module.entry_points.iter().enumerate() {
+            walk.block(&e.function, info.get_entry_point(i), &e.function.body, false);
+        }
+        walk.found
+    }
+
+    /// No kernel writes a vector's component by a run-time index inside a loop with no fixed count: FXC refuses the
+    /// module, and every render on Windows falls back to the CPU. The finish kernel did, through the masks' mixer.
+    #[test]
+    fn no_kernel_makes_fxc_unroll_a_loop_with_no_fixed_count() {
+        let parse = |src: &str| wgpu::naga::front::wgsl::parse_str(src).unwrap();
+        let shader = |count: &str, write: &str| {
+            parse(&format!(
+                "@group(0) @binding(0) var<storage, read_write> a: array<f32>;
+                fn look() -> f32 {{ var v = vec3<f32>(0.0); for (var o = 0u; o < 3u; o++) {{ {write} }} return v.x; }}
+                @compute @workgroup_size(1) fn main() {{ for (var k = 0u; k < {count}; k++) {{ a[k] = look(); }} }}"
+            ))
+        };
+        let found = |count, write| indexed_vector_writes_in_open_loops(&shader(count, write)).into_iter().collect::<Vec<_>>();
+        assert_eq!(found("u32(a[0])", "v[o] = 1.0;"), ["look"]);
+        assert!(found("4u", "v[o] = 1.0;").is_empty(), "FXC unrolls a loop with a fixed count");
+        assert!(found("u32(a[0])", "v.y = f32(o);").is_empty(), "a named component has an address");
+
+        let consts = super::constants();
+        for m in super::MODULES {
+            let found = indexed_vector_writes_in_open_loops(&parse(&super::module_source(m, &consts)));
+            assert!(found.is_empty(), "{:?}: FXC can't compile the indexed vector writes in {found:?}", m.entries);
+        }
+    }
+
     /// The finish kernel holds a colour to a colour table's space (`lut_hold`: powers and two matrix products) only
     /// for a table that clips to it in HDR, behind a branch of its own: never inside a `select` (which evaluates both
     /// sides) or anywhere else every pixel with a table on would pay for it. Before, it sat in a `select`.
