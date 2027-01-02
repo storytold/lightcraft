@@ -2981,6 +2981,7 @@ fn a_local_folders_menu_takes_the_folders_order_and_grays_out_remove_inside_a_pl
             "folderFindMissingHere",
             "folderRename",
             "folderMoveTo",
+            "folderMovePhotosHere",
             "folder:showInFileManager",
             "folderKeepInLocal",
             "folderRemoveFromLocal",

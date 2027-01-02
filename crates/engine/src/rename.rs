@@ -41,7 +41,7 @@ mod tokens;
 pub(crate) use fs::LISTINGS;
 #[cfg(test)]
 use fs::{LIST_FOLDER_AT, ListedSources, folded_path, same_contents};
-pub(crate) use fs::{MoveFs, RealFs, listed_names};
+pub(crate) use fs::{MoveFs, RealFs, both_listed, listed_names};
 pub(crate) use moves::{
     CompletedMove, OccupiedPackets, StemShare, StemShares, chain_share, completed_destinations, move_all_guarded, overlay_shares,
     repair_inverse_names, rest_after_move_back, share_of,
@@ -49,7 +49,7 @@ pub(crate) use moves::{
 pub use moves::{MoveError, move_file};
 #[cfg(test)]
 pub(crate) use moves::{move_all, move_all_shared, move_file_shared, move_file_with, share_key};
-pub(crate) use plan::{file_sources, sidecar_records};
+pub(crate) use plan::{drop_removals, file_sources, removals, sidecar_records};
 pub use plan::{plan_rename_photos, rename_photos};
 #[cfg(test)]
 use sidecar::RetainedPacket;

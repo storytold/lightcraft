@@ -1,4 +1,4 @@
-use super::fs::{ListedSources, MoveFs, RealFs, folded_path, is_respelling, move_one, sidecars};
+use super::fs::{ListedSources, MoveFs, Packet, RealFs, folded_path, is_respelling, move_one, sidecars};
 use super::sidecar::{RetainedPacket, SidecarMove, advance_packets, note_companions, packet_aliases};
 use super::{HashMap, HashSet, Op, Path, PathBuf, PhotoId, SidecarNaming, Source};
 
@@ -134,7 +134,7 @@ pub(super) fn sidecar_move_source(fs: &dyn MoveFs, from: &str, beside: PathBuf) 
 
 /// The sidecar on disk, keeping its extension's spelling for recovery messages.
 fn packet_path(fs: &dyn MoveFs, path: &str, naming: SidecarNaming) -> Option<PathBuf> {
-    sidecars(path).into_iter().find(|(sc, n, upper)| *n == naming && fs.is_file(sc) && (!*upper || fs.listed(sc))).map(|(sc, _, _)| sc)
+    sidecars(path).into_iter().find(|(sc, n, cased)| *n == naming && fs.is_file(sc) && (cased.is_none() || fs.listed(sc))).map(|(sc, _, _)| sc)
 }
 
 /// Whether a file other than `path` shares its stem in its folder on `fs` (sidecars aside); `true` when the folder can't
@@ -259,7 +259,7 @@ fn destination_taken(fs: &dyn MoveFs, from: &str, to: &str) -> bool {
 }
 
 /// The sidecar names a move of `from` decided as `share` looks for, whether or not they are there ([`is_present`]).
-fn own_sidecars(fs: &dyn MoveFs, from: &str, share: StemShare, delivered: &HashMap<String, Vec<PathBuf>>) -> Vec<(PathBuf, SidecarNaming, bool)> {
+fn own_sidecars(fs: &dyn MoveFs, from: &str, share: StemShare, delivered: &HashMap<String, Vec<PathBuf>>) -> Vec<Packet> {
     // A stem sidecar another catalogued file owns isn't this file's: not moved, copied or tracked.
     // (an extensionless file's own sidecar path is its stem sidecar path: that one packet is the owner's too)
     // A previous photo in this batch may just have installed a packet at this
@@ -279,15 +279,15 @@ fn own_sidecars(fs: &dyn MoveFs, from: &str, share: StemShare, delivered: &HashM
     all.into_iter().filter(|(sc, naming, _)| !leaves_stem || (*naming != SidecarNaming::Stem && !stem_paths.contains(sc))).collect()
 }
 
-/// An upper-case `.XMP` spelling that only answers through a case-insensitive volume is the
+/// A `.XMP` or `.Xmp` spelling that only answers through a case-insensitive volume is the
 /// lower-case sidecar: track and move it under its own name, so `a.xmp` doesn't become `b.XMP`.
-fn is_present(fs: &dyn MoveFs, (sc, _, upper): &(PathBuf, SidecarNaming, bool)) -> bool {
-    fs.is_file(sc) && (!*upper || fs.listed(sc))
+fn is_present(fs: &dyn MoveFs, (sc, _, cased): &Packet) -> bool {
+    fs.is_file(sc) && (cased.is_none() || fs.listed(sc))
 }
 
-/// Where a move to `to` decided as `share` takes the sidecar named `naming` (`upper`: spelled `.XMP`), and how it is
-/// named there.
-fn sidecar_destination(to: &str, share: StemShare, naming: SidecarNaming, upper: bool) -> (SidecarNaming, PathBuf) {
+/// Where a move to `to` decided as `share` takes the sidecar named `naming` (`cased`: its extension, where that isn't the
+/// plain `.xmp`), and how it is named there.
+fn sidecar_destination(to: &str, share: StemShare, naming: SidecarNaming, cased: Option<&str>) -> (SidecarNaming, PathBuf) {
     // (a demoted file's stem packet is named for the file, and a promoted file's own packet for the stem)
     let dst_naming = match (share, naming) {
         (StemShare::Demoted | StemShare::DemotedAlone, SidecarNaming::Stem) => SidecarNaming::Full,
@@ -295,14 +295,14 @@ fn sidecar_destination(to: &str, share: StemShare, naming: SidecarNaming, upper:
         _ => naming,
     };
     let mut dst = crate::sidecar::sidecar_path(to, dst_naming);
-    if upper {
-        dst = dst.with_extension("XMP");
+    if let Some(extension) = cased {
+        dst = dst.with_extension(extension);
     }
     (dst_naming, dst)
 }
 
 /// Why the sidecars `own` of `from` can't be demoted at `to`, if they can't.
-fn demotion_refusal(fs: &dyn MoveFs, from: &str, to: &str, share: StemShare, own: &[(PathBuf, SidecarNaming, bool)]) -> Option<String> {
+fn demotion_refusal(fs: &dyn MoveFs, from: &str, to: &str, share: StemShare, own: &[Packet]) -> Option<String> {
     // A demoted file's stem packet and its own packet would both become `<file>.xmp`: one of them would
     // stay behind unmoved, so refuse before anything moves.
     // (an extensionless file's two namings are one path: that is one packet, not two)
@@ -359,8 +359,8 @@ impl PacketGuard {
         }
         let identical =
             |a: &Path, b: &Path| a == b || fs.same_file(a, b) || matches!((fs.packet_version(a), fs.packet_version(b)), (Ok(x), Ok(y)) if x == y);
-        for (index, (sc, kind, upper)) in present_packets(fs, &own, naming).into_iter().enumerate() {
-            let (target, dst) = sidecar_destination(to, share, *kind, *upper);
+        for (index, (sc, kind, cased)) in present_packets(fs, &own, naming).into_iter().enumerate() {
+            let (target, dst) = sidecar_destination(to, share, *kind, *cased);
             // A higher-priority spelling can hide the packet even when its exact destination is free.
             if index == 0
                 && let Some(earlier) = lookup_at_destination(naming, share, self.owns_stem_at_destination)
@@ -388,10 +388,10 @@ impl PacketGuard {
 }
 
 /// The sidecars `own` that are on `fs`, in the order [`PacketGuard::check`] looks at them: those named as the library names
-/// them first, an upper-case spelling after the lower-case one.
-fn present_packets<'a>(fs: &dyn MoveFs, own: &'a [(PathBuf, SidecarNaming, bool)], naming: SidecarNaming) -> Vec<&'a (PathBuf, SidecarNaming, bool)> {
+/// them first, other spellings after the lower-case one.
+fn present_packets<'a>(fs: &dyn MoveFs, own: &'a [Packet], naming: SidecarNaming) -> Vec<&'a Packet> {
     let mut present: Vec<_> = own.iter().filter(|sc| is_present(fs, sc)).collect();
-    present.sort_by_key(|(_, kind, upper)| (*kind != naming, *upper));
+    present.sort_by_key(|(_, kind, cased)| (*kind != naming, *cased));
     present
 }
 
@@ -418,8 +418,8 @@ fn wanted_destinations(
 ) -> Vec<PathBuf> {
     let own = own_sidecars(fs, from, share, &HashMap::new());
     let mut wanted = Vec::new();
-    for (index, (_, kind, upper)) in present_packets(fs, &own, naming).into_iter().enumerate() {
-        let (_, dst) = sidecar_destination(to, share, *kind, *upper);
+    for (index, (_, kind, cased)) in present_packets(fs, &own, naming).into_iter().enumerate() {
+        let (_, dst) = sidecar_destination(to, share, *kind, *cased);
         if index == 0 {
             wanted.extend(lookup_at_destination(naming, share, owns_stem_there).candidates(to).take_while(|p| p != &dst));
         }
@@ -454,7 +454,7 @@ fn move_recorded(
     if destination_taken(fs, from, to) {
         return Err(fail(format!("{to} already exists")));
     }
-    let present = |sc: &(PathBuf, SidecarNaming, bool)| is_present(fs, sc);
+    let present = |sc: &Packet| is_present(fs, sc);
     let mut own = own_sidecars(fs, from, share, delivered);
     // Undoing a copy: the file's own packet that is still the stem sidecar it was copied from is not moved over it
     // (that would be skipped and leave the copy behind) but removed once the rest has moved. Each is kept with the stem
@@ -462,21 +462,27 @@ fn move_recorded(
     let mut uncopy: Vec<(PathBuf, RetainedPacket)> = Vec::new();
     if share == StemShare::UncopiedAlone {
         own.retain(|sc| {
-            let (path, naming, upper) = sc;
+            let (path, naming, cased) = sc;
             let mut stem = crate::sidecar::sidecar_path(to, SidecarNaming::Stem);
-            if *upper {
-                stem = stem.with_extension("XMP");
+            if let Some(extension) = cased {
+                stem = stem.with_extension(extension);
             }
             if *naming == SidecarNaming::Full
                 && fs.is_file(path)
-                && (!*upper || fs.listed(path))
+                && (cased.is_none() || fs.listed(path))
                 && *path != stem
                 && !fs.same_file(path, &stem)
                 && fs.is_file(&stem)
                 && let (Ok(copy), Ok(version)) = (fs.packet_version(path), fs.packet_version(&stem))
                 && copy == version
             {
-                uncopy.push((path.clone(), RetainedPacket { path: stem, version: Some(version) }));
+                let original = RetainedPacket { path: stem, version: Some(version) };
+                // (one copy that answers to two spellings is removed once, by the name the folder lists)
+                match uncopy.iter_mut().find(|(other, _)| is_respelling(fs, other, path)) {
+                    Some(kept) if fs.listed(path) => *kept = (path.clone(), original),
+                    Some(_) => {}
+                    None => uncopy.push((path.clone(), original)),
+                }
                 return false;
             }
             true
@@ -492,8 +498,8 @@ fn move_recorded(
         .collect();
     move_one(fs, f, t).map_err(|e| fail(format!("rename {from}: {e}")))?;
     let mut done: Vec<SidecarMove> = Vec::new();
-    let mut remaining = own.into_iter().filter(present).map(|(sc, naming, upper)| {
-        let (_, dst) = sidecar_destination(to, share, naming, upper);
+    let mut remaining = own.into_iter().filter(present).map(|(sc, naming, cased)| {
+        let (_, dst) = sidecar_destination(to, share, naming, cased);
         // A stem sidecar another photo still uses is copied, not taken away (issue #92), unless
         // the library says it is this file's (issue #4713).
         let owned_stem = naming == SidecarNaming::Stem && matches!(share, StemShare::Owner | StemShare::Demoted);
@@ -843,8 +849,8 @@ pub(crate) fn move_all_guarded<'a>(
     if guarded && moves.len() > 1 {
         for (from, to) in moves {
             let decision = share(from, to);
-            for (packet, naming, upper) in own_sidecars(fs, from, decision, &delivered).into_iter().filter(|sc| is_present(fs, sc)) {
-                let (_, dst) = sidecar_destination(to, decision, naming, upper);
+            for (packet, naming, cased) in own_sidecars(fs, from, decision, &delivered).into_iter().filter(|sc| is_present(fs, sc)) {
+                let (_, dst) = sidecar_destination(to, decision, naming, cased);
                 let key = folded_path(&packet.to_string_lossy());
                 if key != folded_path(&dst.to_string_lossy()) {
                     if naming == SidecarNaming::Stem {

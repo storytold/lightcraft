@@ -427,6 +427,50 @@ fn single_photo(op: &Op, depth: usize) -> Option<PhotoId> {
     }
 }
 
+/// Which of the undo steps `steps` (oldest first) [`Session::merge_undo`] keeps apart for the files
+/// they move. None, unless one moves or renames a photo one of the steps adds: redo plans a step's file
+/// moves from the records as they are before the step, and a step that also adds the photo has none to go
+/// by there, so the catalog would follow and the file stay. Then every step that moves files is kept apart
+/// (photos with nothing in common can still pass through one path, so they are undone in turn), and any
+/// after one that changes its photos or their copies.
+fn apart_for_files(catalog: &Catalog, steps: &[UndoEntry]) -> Vec<bool> {
+    // (a step's op takes it back: the step that added a photo removes it)
+    let mut added = HashSet::new();
+    let mut pending: Vec<&Op> = steps.iter().map(|e| &e.op).collect();
+    while let Some(op) = pending.pop() {
+        match op {
+            Op::Batch { ops } => pending.extend(ops),
+            Op::RemovePhoto { id } => {
+                added.insert(*id);
+            }
+            _ => {}
+        }
+    }
+    let now = |id: PhotoId| match catalog.photo(id).map(|p| &p.source) {
+        Some(lightcraft_catalog::Source::File { path }) => Some(path.as_str()),
+        _ => None,
+    };
+    let moved_added =
+        steps.iter().flat_map(|e| rename::file_sources(&e.op)).any(|(id, before, _)| added.contains(&id) && now(id) != Some(before.as_str()));
+    if !moved_added {
+        return vec![false; steps.len()];
+    }
+    let mut held: HashSet<PhotoId> = HashSet::new();
+    steps
+        .iter()
+        .map(|e| {
+            let photos = changed_photos(&e.op);
+            let apart = !photos.is_disjoint(&held) || !rename::file_sources(&e.op).is_empty();
+            if apart {
+                held.extend(photos);
+                let copies: Vec<PhotoId> = catalog.photos().filter(|p| p.copy_of.is_some_and(|of| held.contains(&of))).map(|p| p.id).collect();
+                held.extend(copies);
+            }
+            apart
+        })
+        .collect()
+}
+
 /// [`Session::mask_frame`] of photo `p` as given.
 fn mask_frame_of(p: &Photo, d: &DevelopSettings) -> lightcraft_pipeline::geometry::Frame {
     lightcraft_pipeline::geometry::Frame::with_lens(
@@ -2431,7 +2475,8 @@ impl Session {
     /// ([`Session::merged_stem_shares`]).
     ///
     /// A step that switched the sort ([`UndoEntry::sort`]: a merged step has no one sort to put back) stays a step of
-    /// its own, and so do those that leave the sidecars alone ([`UndoEntry::leave_sidecars`]) when only some do; the
+    /// its own, and so do those that leave the sidecars alone ([`UndoEntry::leave_sidecars`]) when only some do, and
+    /// the file moves and renames when one is of a photo these steps add ([`apart_for_files`]); the
     /// others are folded. The ones apart keep their order and go below the folded step, or else above it, moving only
     /// past steps that change none of the same photos and albums; when neither can be done, all stay apart.
     /// The folded step edits masks in place ([`UndoEntry::masks_in_place`]) only when it is one mask step: two folded can
@@ -2459,22 +2504,24 @@ impl Session {
         // Steps that leave the sidecars alone are not folded with steps that don't: undoing the folded step would
         // either rewrite a sidecar never read, or leave the others' sidecars behind.
         let leave_sidecars = entries.iter().filter(|e| e.sort.is_none()).all(|e| e.leave_sidecars);
-        let apart = |e: &UndoEntry| e.sort.is_some() || (!leave_sidecars && e.leave_sidecars);
+        let apart: Vec<bool> = entries
+            .iter()
+            .zip(apart_for_files(&self.catalog, entries))
+            .map(|(e, file)| file || e.sort.is_some() || (!leave_sidecars && e.leave_sidecars))
+            .collect();
+        let folded_ones = || entries.iter().zip(&apart).enumerate().filter(|(_, (_, apart))| !**apart);
         // whether each step kept apart can move past the folded ones on that side of it
         let (mut below, mut above) = (true, true);
-        for (i, e) in entries.iter().enumerate().filter(|(_, e)| apart(e)) {
+        for (i, (e, _)) in entries.iter().zip(&apart).enumerate().filter(|(_, (_, apart))| **apart) {
             let (photos, albums) = (changed_photos(&e.op), changed_albums(&e.op));
-            let clear = |others: &[UndoEntry]| {
-                let mut folded = others.iter().filter(|o| !apart(o));
-                folded.all(|o| changed_photos(&o.op).is_disjoint(&photos) && changed_albums(&o.op).is_disjoint(&albums))
-            };
-            below &= entries.get(..i).is_some_and(clear);
-            above &= entries.get(i + 1..).is_some_and(clear);
+            let clear = |o: &UndoEntry| changed_photos(&o.op).is_disjoint(&photos) && changed_albums(&o.op).is_disjoint(&albums);
+            below &= folded_ones().filter(|(at, _)| *at < i).all(|(_, (o, _))| clear(o));
+            above &= folded_ones().filter(|(at, _)| *at > i).all(|(_, (o, _))| clear(o));
         }
         if !below && !above {
             return;
         }
-        let folded: Vec<&UndoEntry> = entries.iter().filter(|e| !apart(e)).collect();
+        let folded: Vec<&UndoEntry> = folded_ones().map(|(_, (e, _))| e).collect();
         if folded.is_empty() {
             return;
         }
@@ -2482,10 +2529,11 @@ impl Session {
         let masks_in_place =
             folded.first().and_then(|e| e.masks_in_place).filter(|p| folded.len() == 1 && folded.iter().all(|e| e.masks_in_place == Some(*p)));
         let Some(stem_shares) = self.merged_stem_shares(&rename::RealFs, &folded) else { return };
-        let flatten_oldest = flatten_oldest && entries.first().is_some_and(|entry| !apart(entry));
+        let flatten_oldest = flatten_oldest && apart.first() == Some(&false);
         let tail = self.undo.split_off(self.undo.len() - n);
-        let (kept, folded): (Vec<_>, Vec<_>) = tail.into_iter().partition(apart);
-        let mut folded = folded.into_iter();
+        let (kept, folded): (Vec<_>, Vec<_>) = tail.into_iter().zip(apart).partition(|(_, apart)| *apart);
+        let kept = kept.into_iter().map(|(e, _)| e);
+        let mut folded = folded.into_iter().map(|(e, _)| e);
         let previous = flatten_oldest.then(|| folded.next()).flatten().map(|entry| entry.op);
         let newest_first = folded.rev().map(|entry| entry.op);
         let ops = match previous {
@@ -3092,9 +3140,14 @@ impl Session {
             }
         };
         let moves = self.file_moves(op);
+        // The records a step done again removes (they made way for its files), and the file each made way for, asked
+        // before the files move. They own no sidecar.
+        let removals = rename::removals(op);
+        let gone = self.removed_files(removals.iter().copied());
+        let made_way = cmd::browse::made_way(&self.catalog, &removals, &moves);
         // The step's own decisions first; a move it has none for (an older step, or one merged
         // from several renames of a photo) is decided by the library as it is now.
-        let (mut shares, displaces, arrives_owning) = self.stem_shares(fs, &moves);
+        let (mut shares, displaces, arrives_owning) = self.stem_shares(fs, &moves, &gone);
         // (a file recorded as owner of a stem it had no packet at yet stays the owner only while the library still ranks
         // it first there: a file that ranks higher now owns the packet, and it is not this photo's to take)
         let decided: rename::StemShares = entry
@@ -3120,7 +3173,14 @@ impl Session {
                 if e.stuck.is_empty() {
                     undo_folder();
                 }
-                let (message, mut inverses) = self.follow_stuck(op, e, false, reads);
+                // the removals made for the files that stayed moved happen with them, as in the first move
+                let stayed = made_way.into_iter().filter(|(_, from)| e.stuck.iter().any(|(moved, _)| moved == from));
+                let (also, removed): (Vec<Op>, Vec<PhotoId>) =
+                    stayed.filter_map(|(op, _)| if let Op::RemovePhoto { id } = op { Some((op, id)) } else { None }).unzip();
+                let (message, mut inverses) = self.follow_stuck(op, e, false, also, reads);
+                // (a retry must not remove them a second time: their inverses are kept below)
+                let removed = removed.into_iter().filter(|id| self.catalog.photo(*id).is_none()).collect();
+                rename::drop_removals(&mut entry.op, &removed);
                 // A later successful retry observes the corrected paths. Retain their old paths
                 // now, so the opposite history direction still restores the entire original step.
                 inverses.append(&mut entry.retry_inverse);

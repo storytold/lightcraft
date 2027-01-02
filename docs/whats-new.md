@@ -719,6 +719,22 @@
   been relinked to another raw and would have stayed as it was. Only copies on the photo's own file count now
   (issue #7207).
 
+### Move photos between Local folders by dragging them
+- Drag photos from the grid or filmstrip onto a folder under **Local** to move their files and XMP sidecars there
+  on disk. Photos you are only browsing stay out of My Photos. The move is the same one as onto a **Folders** row:
+  it asks first (unless you turned that off), never overwrites, and one Undo moves the files back (#4692).
+- **Move Selected Photos Here** is on a Local folder's menu too, and *Move to Folder…* now works on Local photos.
+- Moving photos, library ones too, is now refused when the library still lists a photo at the new place whose file is
+  missing, or lists a moving file a second time under another path (through a link, or in other letter case): that
+  covers one in Recently Deleted or with edits. A Local photo you never changed, and don't have selected or open in an
+  edit, is dropped from the list instead, and Undo brings it back.
+- A shared XMP sidecar now moves or is renamed with the photo left when the other photo's file has been deleted.
+- Moving or renaming a photo while its import or folder read is still running is now an Undo step of its own, and so
+  is every other move or rename made meanwhile. Before, they were folded into adding the photos, and Undo then Redo
+  could leave a file behind.
+- A symlink and the file it points at (by anything but the file's bare name) can't be moved together: the link would
+  no longer find it. Nothing is moved.
+
 ### Saving metadata keeps the title of a sidecar LightCraft never read
 - With automatic XMP writing on, the first change to a photo whose sidecar was never read (a Lightroom catalog
   imported while the drive was away, a sidecar another app added after the import, or the sidecar of another file the

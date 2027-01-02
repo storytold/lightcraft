@@ -2,7 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
-use super::folders::{FolderRow, disk_folder_menu};
+use super::albums::pointer_over_row;
+use super::folders::{DropRow, FolderRow, disk_folder_menu, photo_drop_target};
 use super::rows::{
     MAX_DEPTH, MenuAt, Said, SideEvent, SideOut, SideRow, SideSpec, entry, host_menu, rule, set_tree_open, set_tree_open_at, set_tree_open_with,
     side_list, tree_open,
@@ -120,6 +121,8 @@ struct Meta {
     transient: bool,
     /// The place the row's tree hangs from (the same folder can be listed in more than one tree).
     place: String,
+    /// The folders inside it are listed.
+    open: bool,
 }
 
 /// The key of the Browse Folder… row, and of the one that brings hidden places back.
@@ -578,7 +581,7 @@ fn flatten(
     let key = format!("local:{place}\u{1f}{path}");
     let id = format!("local:{path}");
     rows.push(SideRow::new(id, "folder", name).key(key.clone()).depth(depth).group(open, format!("folderToggle:{path}")).tip(path));
-    meta.insert(key, Meta { path: path.to_string(), depth, transient, place: place.to_string() });
+    meta.insert(key, Meta { path: path.to_string(), depth, transient, place: place.to_string(), open });
     if open {
         // An expansion owns the listing at its origin as well as the rows it opened.
         // Rows opened independently by navigation still use the ordinary filesystem lane.
@@ -665,6 +668,15 @@ pub(super) fn local_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, now: &Local
         super::set_focused_folder(ui.ctx(), target);
     }
     let request = apply_row_events(app, ui, &out, &meta, &now.hidden);
+    if app.ui.dragging_photos.is_some() {
+        for row in &out.shown {
+            if let Some(m) = meta.get(&row.key) {
+                // only a folder with folders to show opens under the pointer (listed once it is over it)
+                let closed = !m.open && m.depth < MAX_ROW_DEPTH && pointer_over_row(ui, row.rect) && has_subfolders(ui.ctx(), &m.path);
+                photo_drop_target(app, ui, row.rect, DropRow::Local(&m.path), open_key(&m.place, &m.path), closed);
+            }
+        }
+    }
     host_menu(ui, "local", crate::i18n::tr("Local"), out.response.as_ref(), request, |ui, key| {
         if key == RESTORE {
             hidden_menu(app, ui, &now.hidden);
@@ -907,6 +919,10 @@ fn collect_subfolders(path: &str, entries: impl IntoIterator<Item = std::io::Res
     }
     listed.children.sort_by_key(|(name, _)| name.to_lowercase());
     listed
+}
+
+fn has_subfolders(ctx: &egui::Context, path: &str) -> bool {
+    matches!(fs_cached_with_lane(ctx, "subfolders", path, 2.0, list_subfolders, None), Some(Ok(listed)) if !listed.children.is_empty())
 }
 
 fn list_subfolders(path: &str) -> Listing {

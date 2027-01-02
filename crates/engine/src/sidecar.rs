@@ -2406,23 +2406,29 @@ impl StemOwners {
     /// library is passed over once, and only files of those stems are looked at closer, so a
     /// sidecar written for one photo does not cost a table of the whole library.
     pub(crate) fn among(cat: &lightcraft_catalog::Catalog, ids: &[PhotoId]) -> StemOwners {
+        Self::among_present(cat, ids, |_| true)
+    }
+
+    /// [`StemOwners::among`], ranking only the files `present` says are there: what a move asks,
+    /// so a file deleted outside the app does not keep the sidecar from the one that is left.
+    pub(crate) fn among_present(cat: &lightcraft_catalog::Catalog, ids: &[PhotoId], present: impl Fn(&str) -> bool) -> StemOwners {
         let wanted: std::collections::HashSet<String> =
             ids.iter().filter_map(|id| cat.photo(*id)).filter_map(|p| file_path(p)).map(stem_key).collect();
         if wanted.is_empty() {
             return StemOwners(HashMap::new());
         }
-        Self::where_wanted(cat, &wanted)
+        Self::where_wanted(cat, &wanted, present)
     }
 
     /// The owners of the shared stems in `wanted`.
-    fn where_wanted(cat: &lightcraft_catalog::Catalog, wanted: &std::collections::HashSet<String>) -> StemOwners {
+    fn where_wanted(cat: &lightcraft_catalog::Catalog, wanted: &std::collections::HashSet<String>, present: impl Fn(&str) -> bool) -> StemOwners {
         // per stem: (raw first, then file name, then id) of the best candidate; and how many
         let mut best: HashMap<String, (Rank, PhotoId, usize)> = HashMap::new();
         let mut key = String::new();
         for p in cat.photos().filter(|p| p.copy_of.is_none()) {
             let Some(path) = file_path(p) else { continue };
             stem_key_into(&mut key, path);
-            if !wanted.contains(key.as_str()) {
+            if !wanted.contains(key.as_str()) || !present(path) {
                 continue;
             }
             let rank = rank_of(path, p.kind, p.id.0);

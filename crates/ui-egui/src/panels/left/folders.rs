@@ -116,7 +116,8 @@ pub(super) fn folder_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, nodes: &[F
     if app.ui.dragging_photos.is_some() {
         for row in &out.shown {
             if let Some(m) = meta.get(&row.key) {
-                folder_drop_target(app, ui, row.rect, m.node, m.open_id, &mut m.open.clone());
+                let closed = !m.open && !m.node.children.is_empty();
+                photo_drop_target(app, ui, row.rect, DropRow::Folders(m.node), m.open_id, closed);
             }
         }
     }
@@ -172,19 +173,66 @@ pub(crate) fn folder_row_of<'a>(tree: &'a [FolderNode], dir: &str) -> Option<&'a
 /// can be reached.
 const SPRING_OPEN_SECONDS: f64 = 0.7;
 
-/// Whether the photo's file is directly in the folder `folder`.
-fn is_in_folder(p: &lightcraft_catalog::Photo, folder: &str) -> bool {
-    match &p.source {
-        lightcraft_catalog::Source::File { path } => std::path::Path::new(path).parent().is_some_and(|d| same_folder(&d.to_string_lossy(), folder)),
-        _ => false,
+/// A sidebar row photos dragged from the grid can be dropped on: one of Folders (the library's
+/// folders) or one of Local (the folders on disk).
+#[derive(Clone, Copy)]
+pub(super) enum DropRow<'a> {
+    Folders(&'a FolderNode),
+    Local(&'a str),
+}
+
+impl DropRow<'_> {
+    fn path(&self) -> &str {
+        match self {
+            DropRow::Folders(n) => &n.path,
+            DropRow::Local(path) => path,
+        }
+    }
+
+    /// Whether the photo's file is directly in this row's folder.
+    fn holds(&self, p: &lightcraft_catalog::Photo) -> bool {
+        // Local keeps the host's own path identity (a backslash is part of a name on Unix)
+        let same = match self {
+            DropRow::Folders(_) => same_folder,
+            DropRow::Local(_) => super::local::same_folder,
+        };
+        match &p.source {
+            lightcraft_catalog::Source::File { path } => std::path::Path::new(path).parent().is_some_and(|d| same(&d.to_string_lossy(), self.path())),
+            _ => false,
+        }
+    }
+
+    /// Why `photos` can't be dropped here: demo photos have no file, and a Folders row takes neither
+    /// Local photos (it lists library photos only) nor anything when it covers several disks.
+    fn refusal(&self, photos: &[&std::sync::Arc<lightcraft_catalog::Photo>]) -> Option<&'static str> {
+        let library = matches!(self, DropRow::Folders(_));
+        if matches!(self, DropRow::Folders(n) if !n.selectable) {
+            Some(crate::i18n::tr("This row covers more than one disk: drop on a folder inside it"))
+        } else if library && photos.iter().any(|p| p.local) {
+            Some(crate::i18n::tr("Local photos aren't in the library yet: Add to My Photos first, then move them"))
+        } else if photos.iter().any(|p| !matches!(p.source, lightcraft_catalog::Source::File { .. })) {
+            // `photo.moveToFolder` refuses a photo with no file
+            Some(crate::i18n::tr("Demo photos have no file on disk, so they can't be moved"))
+        } else {
+            None
+        }
+    }
+
+    /// What the label, the question and the toast call the folder: enough to tell it from another
+    /// of the same name.
+    fn name(&self, app: &mut LightcraftApp) -> String {
+        match self {
+            DropRow::Folders(n) => crate::destination::folder(&app.caches.folder_tree(&app.session.catalog), &n.path),
+            DropRow::Local(path) => lightcraft_catalog::folders::folder_label(path),
+        }
     }
 }
 
-/// How many files a drop of `photos` on `folder` moves (`photo.moveToFolder`): the photos already
+/// How many files a drop of `photos` on `row` moves (`photo.moveToFolder`): the photos already
 /// there stay, and virtual copies of one file move it once.
-fn files_moved(photos: &[&std::sync::Arc<lightcraft_catalog::Photo>], folder: &str) -> usize {
+fn files_moved(photos: &[&std::sync::Arc<lightcraft_catalog::Photo>], row: DropRow) -> usize {
     let mut paths = std::collections::HashSet::new();
-    for p in photos.iter().filter(|p| !is_in_folder(p, folder)) {
+    for p in photos.iter().filter(|p| !row.holds(p)) {
         if let lightcraft_catalog::Source::File { path } = &p.source {
             paths.insert(path.as_str());
         }
@@ -192,35 +240,26 @@ fn files_moved(photos: &[&std::sync::Arc<lightcraft_catalog::Photo>], folder: &s
     paths.len()
 }
 
-/// A Folders row while photos are dragged from the grid: a release moves their files there on
-/// disk (`photo.moveToFolder`, one undo step). The row lights up and the dragged label says where
-/// they will go, as the same gesture onto an album only adds them to it. Held over a closed row,
-/// it opens. Photos that can't go there leave it dark (a row covering several disks; Local photos,
-/// not in the library) and a release says why; photos already there say so.
-fn folder_drop_target(app: &mut LightcraftApp, ui: &mut egui::Ui, rect: Rect, n: &FolderNode, open_id: egui::Id, open: &mut bool) {
+/// A Folders or Local row while photos are dragged from the grid: a release moves their files there
+/// on disk (`photo.moveToFolder`, one undo step). The row lights up and the dragged label says where
+/// they will go, as the same gesture onto an album only adds them to it. Held over a row that is
+/// `closed` (with folders to show), it opens. Photos that can't go there ([`DropRow::refusal`])
+/// leave it dark and a release says why. Photos already there say so.
+pub(super) fn photo_drop_target(app: &mut LightcraftApp, ui: &mut egui::Ui, rect: Rect, row: DropRow, open_id: egui::Id, closed: bool) {
     let Some(ids) = app.ui.dragging_photos.clone() else { return };
     // only where the row can be seen: not scrolled out of the sidebar or beneath the pinned header
     if !pointer_over_row(ui, rect) {
         return;
     }
-    spring_open(ui, n, open_id, open);
-    // (the label, the confirmation and the toast say which folder when another row has the name)
-    let name = crate::destination::folder(&app.caches.folder_tree(&app.session.catalog), &n.path);
+    if closed {
+        spring_open(ui, open_id);
+    }
+    let name = row.name(app);
     let photos: Vec<_> = ids.iter().filter_map(|id| app.session.catalog.photo(lightcraft_catalog::PhotoId(*id))).collect();
-    let refused = if !n.selectable {
-        Some(crate::i18n::tr("This row covers more than one disk: drop on a folder inside it"))
-    } else if photos.iter().any(|p| p.local) {
-        Some(crate::i18n::tr("Local photos aren't in the library yet: Add to My Photos first, then move them"))
-    } else if photos.iter().any(|p| !matches!(p.source, lightcraft_catalog::Source::File { .. })) {
-        // `photo.moveToFolder` refuses a photo with no file
-        Some(crate::i18n::tr("Demo photos have no file on disk, so they can't be moved"))
-    } else {
-        None
-    };
-    let count = files_moved(&photos, &n.path);
-    let all_here = !photos.is_empty() && photos.iter().all(|p| is_in_folder(p, &n.path));
+    let count = files_moved(&photos, row);
+    let all_here = !photos.is_empty() && photos.iter().all(|p| row.holds(p));
     let released = ui.input(|i| i.pointer.primary_released());
-    if let Some(why) = refused {
+    if let Some(why) = row.refusal(&photos) {
         crate::panels::grid::refuse_drop(app, ui.ctx(), crate::i18n::tr("Can't be moved here").to_string(), why, released);
         return;
     }
@@ -244,32 +283,29 @@ fn folder_drop_target(app: &mut LightcraftApp, ui: &mut egui::Ui, rect: Rect, n:
         // said not to; the menu's Move Selected Photos Here is asked for by name and goes at once
         if app.ui.settings.ask_before_move {
             let library = app.session.library_generation();
-            app.ui.dialog = Some(crate::state::Dialog::MovePhotos { ids, folder: n.path.clone(), name, files: count, dont_ask: false, library });
+            let folder = row.path().to_string();
+            app.ui.dialog = Some(crate::state::Dialog::MovePhotos { ids, folder, name, files: count, dont_ask: false, library });
         } else {
-            move_photos_here(app, ui.ctx(), Some(&ids), &n.path, &name);
+            move_photos_here(app, ui.ctx(), Some(&ids), row.path(), &name);
         }
     }
 }
 
-/// Photos dragged over the closed row `n` for [`SPRING_OPEN_SECONDS`] open it (a row with folders
-/// inside it). Restarts on each row the pointer comes to, and when it comes back to one after
-/// leaving it (or after another drag).
-fn spring_open(ui: &egui::Ui, n: &FolderNode, open_id: egui::Id, open: &mut bool) {
-    if *open || n.children.is_empty() {
-        return;
-    }
+/// Photos dragged over a closed row (its open state is `open_id`) for [`SPRING_OPEN_SECONDS`] open
+/// it. Restarts on each row the pointer comes to, and when it comes back to one after leaving it
+/// (or after another drag).
+fn spring_open(ui: &egui::Ui, open_id: egui::Id) {
     let key = egui::Id::unique("folder-spring-open");
     let (now, frame) = (ui.input(|i| i.time), ui.ctx().cumulative_frame_nr());
     // held without a break: over this row last frame too
-    let since = match ui.data(|d| d.get_temp::<(String, f64, u64)>(key)) {
-        Some((path, since, seen)) if path == n.path && seen.saturating_add(1) >= frame => since,
+    let since = match ui.data(|d| d.get_temp::<(egui::Id, f64, u64)>(key)) {
+        Some((row, since, seen)) if row == open_id && seen.saturating_add(1) >= frame => since,
         _ => now,
     };
-    ui.data_mut(|d| d.insert_temp(key, (n.path.clone(), since, frame)));
+    ui.data_mut(|d| d.insert_temp(key, (open_id, since, frame)));
     if now - since >= SPRING_OPEN_SECONDS {
-        *open = true;
         set_tree_open(ui, open_id, true);
-        ui.data_mut(|d| d.remove::<(String, f64, u64)>(key));
+        ui.data_mut(|d| d.remove::<(egui::Id, f64, u64)>(key));
     } else {
         // keep the clock running while the pointer rests
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
@@ -552,7 +588,7 @@ fn folder_menu_groups(row: FolderRow) -> &'static [&'static [FolderItem]] {
             &[RemoveFromLibrary],
         ],
         FolderRow::Disk => &[&[Synchronize, LocateMissing], &[ColorLabel], &[RemoveDisk]],
-        FolderRow::Local { .. } => &[&[Synchronize, FindMissingHere], &[Rename, Move], &[Reveal], &[KeepInLocal, RemoveFromLocal]],
+        FolderRow::Local { .. } => &[&[Synchronize, FindMissingHere], &[Rename, Move, MovePhotosHere], &[Reveal], &[KeepInLocal, RemoveFromLocal]],
     }
 }
 
@@ -654,14 +690,22 @@ fn folder_item(
         }
         FolderItem::Move => move_folder_item(app, ui, path),
         FolderItem::MovePhotosHere => {
+            // a Folders row lists library photos only: a drop of Local photos on it is refused too
+            let local =
+                row == FolderRow::Library && app.session.selection.ids.iter().any(|id| app.session.catalog.photo(*id).is_some_and(|p| p.local));
             if entry("folder", crate::i18n::tr("Move Selected Photos Here"))
                 .tip(crate::i18n::tr("Moves the files and their XMP sidecars into this folder; never overwrites"))
-                .disabled_tip(crate::i18n::tr("Select the photos to move in the grid first"))
-                .enabled(!app.session.selection.ids.is_empty())
+                .disabled_tip(crate::i18n::tr(if local {
+                    "Local photos aren't in the library yet: Add to My Photos first, then move them"
+                } else {
+                    "Select the photos to move in the grid first"
+                }))
+                .enabled(!local && !app.session.selection.ids.is_empty())
                 .widget("folderMovePhotosHere")
                 .show(ui)
             {
-                let named = crate::destination::folder(&app.caches.folder_tree(&app.session.catalog), path);
+                let row = node.map_or(DropRow::Local(path), DropRow::Folders);
+                let named = row.name(app);
                 move_photos_here(app, ui.ctx(), None, path, &named);
             }
         }

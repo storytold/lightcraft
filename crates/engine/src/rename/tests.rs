@@ -372,6 +372,14 @@ fn case_insensitive_renames_keep_each_sidecars_spelling() {
     assert_eq!(fs.listing(), before);
 }
 
+/// Where letter case counts, a sidecar the reader finds as `.Xmp` goes along too, spelled as it was.
+#[test]
+fn a_mixed_case_sidecar_moves_with_its_photo() {
+    let fs = FakeFs::new(false, &[("/p/b.jpg", "B"), ("/p/b.Xmp", "stem"), ("/p/b.jpg.Xmp", "full")]);
+    move_file_with(&fs, "/p/b.jpg", "/p/d.jpg").unwrap();
+    assert_eq!(fs.listing(), vec![("/p/d.Xmp".into(), "stem".into()), ("/p/d.jpg".into(), "B".into()), ("/p/d.jpg.Xmp".into(), "full".into())]);
+}
+
 /// Issue #105: a rollback that fails is reported, and the library follows the files that kept
 /// their new names (an undoable partial rename), so nothing goes missing.
 #[test]
@@ -1782,6 +1790,105 @@ fn a_sidecar_repair_checks_only_its_own_photos_packets_after_a_batch_gets_stuck(
     assert!(!fs.exists(Path::new("/p/b.jpg.xmp")));
     assert_eq!(fs.packet_version(Path::new("/p/y.jpg.xmp")).unwrap(), PacketVersion::of(b"B edits"));
     assert_eq!(fs.packet_version(Path::new("/p/x.xmp")).unwrap(), PacketVersion::of(b"A edited later"));
+}
+
+/// A sidecar a failed move left elsewhere comes home before Move to Folder moves its photo, so it is not left behind by the move that brings it back.
+#[test]
+fn a_move_to_a_folder_repairs_retained_sidecars_before_it_looks_for_clashes() {
+    let root = crate::tests_xmp::temp_dir("move-sidecar-repair");
+    let (from, out) = (root.join("in"), root.join("out"));
+    std::fs::create_dir_all(&from).unwrap();
+    std::fs::create_dir_all(&out).unwrap();
+    let photo = from.join("a.jpg");
+    std::fs::write(&photo, b"Photo bytes").unwrap();
+    let (retained, sidecar) = (from.join("kept.xmp"), from.join("a.xmp"));
+    std::fs::write(&retained, b"Retained edits").unwrap();
+    std::fs::write(out.join("a.xmp"), b"Other edits").unwrap();
+    let mut s = Session::new();
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(1, &photo.to_string_lossy())) }).unwrap();
+    s.pending_sidecar_repairs.push(SidecarMove {
+        from: retained.clone(),
+        to: sidecar.clone(),
+        copied: false,
+        owned_stem: false,
+        companions: vec![RetainedPacket { path: retained.clone(), version: Some(RealFs.packet_version(&retained).unwrap()) }],
+        reads: Vec::new(),
+    });
+    let e = s.execute("photo.moveToFolder", &serde_json::json!({"ids": [1], "folder": out})).unwrap_err().to_string();
+    assert!(e.contains(&*out.join("a.xmp").to_string_lossy()), "{e}");
+    assert!(photo.is_file() && !out.join("a.jpg").exists());
+    assert_eq!(std::fs::read(&sidecar).unwrap(), b"Retained edits");
+    assert_eq!(std::fs::read(out.join("a.xmp")).unwrap(), b"Other edits");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Trying a move again after it left a sidecar behind brings the sidecar, though the photo is there already.
+#[test]
+fn trying_a_partly_done_move_again_brings_the_sidecar() {
+    let root = crate::tests_xmp::temp_dir("move-retry-there");
+    let (from, out) = (root.join("in"), root.join("out"));
+    std::fs::create_dir_all(&from).unwrap();
+    std::fs::create_dir_all(&out).unwrap();
+    let photo = out.join("a.jpg");
+    std::fs::write(&photo, b"Photo bytes").unwrap();
+    let (left, sidecar) = (from.join("a.xmp"), out.join("a.xmp"));
+    std::fs::write(&left, b"Edits").unwrap();
+    let mut s = Session::new();
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(1, &photo.to_string_lossy())) }).unwrap();
+    s.pending_sidecar_repairs.push(SidecarMove {
+        from: left.clone(),
+        to: sidecar.clone(),
+        copied: false,
+        owned_stem: true,
+        companions: vec![RetainedPacket { path: left.clone(), version: Some(RealFs.packet_version(&left).unwrap()) }],
+        reads: Vec::new(),
+    });
+    assert_eq!(s.execute("photo.moveToFolder", &serde_json::json!({"ids": [1], "folder": out})).unwrap()["moved"], 0);
+    assert_eq!(std::fs::read(&sidecar).unwrap(), b"Edits");
+    assert!(!left.exists() && s.pending_sidecar_repairs.is_empty());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Where letter case doesn't count, a copy another application spelled `.Xmp` answers to two names, and is removed once.
+#[test]
+fn undoing_a_copied_stem_sidecar_removes_a_respelled_copy_once() {
+    for extension in ["xmp", "Xmp", "XMP"] {
+        let copy = format!("/p/b.jpg.{extension}");
+        let fs = FakeFs::new(true, &[("/p/b.jpg", "jpeg"), (&copy, "shared"), ("/p/a.tif", "tiff"), ("/p/a.xmp", "shared")]);
+        move_file_shared(&fs, "/p/b.jpg", "/p/a.jpg", StemShare::UncopiedAlone).unwrap();
+        let left: Vec<String> = fs.listing().into_iter().map(|(p, _)| p).collect();
+        assert_eq!(left, ["/p/a.jpg", "/p/a.tif", "/p/a.xmp"], "{extension}");
+    }
+}
+
+/// Whether moving `moves` in `fs` is refused, with every file left as it was.
+fn refuses(fs: &FakeFs, moves: &[(String, String)], occupied: OccupiedPackets) -> bool {
+    let before = fs.listing();
+    let refused = move_all_guarded(fs, moves, &StemShares::new(), &HashMap::new(), &HashSet::new(), occupied).is_err();
+    assert!(!refused || fs.listing() == before);
+    refused
+}
+
+/// Where letter case counts, the reader takes `a.xmp` before the `a.Xmp` that would arrive beside it.
+#[test]
+fn a_sidecar_in_another_spelling_at_the_destination_is_in_the_way() {
+    let moves = [("/p/a.jpg".to_string(), "/q/a.jpg".to_string())];
+    let blocked = |theirs: &str| {
+        let fs = FakeFs::new(false, &[("/p/a.jpg", "jpeg"), ("/p/a.Xmp", "mine"), ("/q/a.xmp", theirs)]);
+        refuses(&fs, &moves, OccupiedPackets::Refuse(SidecarNaming::Stem))
+    };
+    assert!(blocked("theirs"));
+    assert!(!blocked("mine"), "the same bytes are nothing to lose");
+}
+
+/// A sidecar shared with a file that stays is copied, so it is still there for the photo arriving in the same batch.
+#[test]
+fn a_shared_sidecar_that_only_gets_copied_is_still_in_the_way() {
+    let files = [("/p/a.jpg", "jpeg"), ("/p/a.xmp", "shared"), ("/r/a.dng", "raw"), ("/r/a.xmp", "raw edits")];
+    let moves = [("/p/a.jpg".to_string(), "/q/a.jpg".to_string()), ("/r/a.dng".to_string(), "/p/a.dng".to_string())];
+    let naming = SidecarNaming::Stem;
+    assert!(!refuses(&FakeFs::new(true, &files), &moves, OccupiedPackets::RefuseUnlessCopied(naming)), "an undo in which it leaves with its photo");
+    assert!(refuses(&FakeFs::new(true, &[&files[..], &[("/p/a.tif", "tiff")]].concat()), &moves, OccupiedPackets::Refuse(naming)));
 }
 
 /// Issue #4718: a different `.xmp` that no photo of the library has, sitting at the new name, refuses Rename Photos and

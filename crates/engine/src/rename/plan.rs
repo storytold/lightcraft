@@ -1,4 +1,4 @@
-use super::fs::{ListedSources, MoveFs, RealFs, folded_path};
+use super::fs::{ListedSources, MoveFs, RealFs, folded_path, one_entry_respelled};
 use super::moves::{
     BatchMoveError, OccupiedPackets, SidecarDestinations, StemShare, StemShares, completed_destinations, has_stem_packet, move_all_guarded,
     other_file_of_stem, rest_after_move_back, reverse_completed, set_file_ops_to, share_key,
@@ -271,6 +271,19 @@ impl Session {
     /// (all or nothing), then commit one undoable op, labelled `label(count)`, that points the
     /// photos (and their virtual copies) at the new paths. Undo moves the files back.
     pub(crate) fn apply_file_plans(&mut self, fs: &dyn MoveFs, plans: &[RenamePlan], label: &dyn Fn(usize) -> String) -> Result<usize> {
+        self.apply_file_plans_after(fs, plans, Vec::new(), label)
+    }
+
+    /// [`Session::apply_file_plans`] with the catalog changes `first` in the same undo step, ahead
+    /// of the photos' new paths. Each comes with the path now of the moving file it is made for, so
+    /// a move that fails partway records those of the files that stayed moved.
+    pub(crate) fn apply_file_plans_after(
+        &mut self,
+        fs: &dyn MoveFs,
+        plans: &[RenamePlan],
+        first: Vec<(Op, String)>,
+        label: &dyn Fn(usize) -> String,
+    ) -> Result<usize> {
         // Never move a path from an obsolete preview. It may already belong to another photo.
         let mut sources = HashSet::new();
         for plan in plans {
@@ -285,7 +298,8 @@ impl Session {
         // A partly completed rename can already have the requested photo name. Repair
         // its sidecars before treating that empty move list as a successful retry.
         self.repair_sidecars_with(fs)?;
-        let mut ops = Vec::new();
+        let ahead = first.len();
+        let mut ops: Vec<Op> = first.iter().map(|(op, _)| op.clone()).collect();
         // The catalog consumes the batch. Keep only ids and borrowed targets
         // for compensation, including any copies that share a physical move.
         let mut targets = Vec::new();
@@ -308,7 +322,7 @@ impl Session {
                 ops.push(Op::SetFile { id: p.id, file_name: plan.to.clone(), source });
             }
         }
-        let n = ops.len();
+        let n = ops.len() - ahead;
         let moves: Vec<(String, String)> = plans
             .iter()
             .filter_map(|pl| match (&pl.from_path, &pl.to_path) {
@@ -316,14 +330,16 @@ impl Session {
                 _ => None,
             })
             .collect();
-        let (shares, displaces, arrives_owning) = self.stem_shares(fs, &moves);
+        let (shares, displaces, arrives_owning) = self.stem_shares(fs, &moves, &self.removed_files(first.iter().map(|(op, _)| op)));
         let reads = self.sidecar_reads_for_moves(fs, &moves);
         let steps = self.commits();
         let completed = match move_all_guarded(fs, &moves, &shares, &displaces, &arrives_owning, OccupiedPackets::Refuse(self.xmp.naming)) {
             Ok(completed) => completed,
             Err(mut e) => {
                 self.keep_packet_reads(&reads, &mut e);
-                let message = self.follow_stuck(&Op::Batch { ops }, e, true, reads).0;
+                let stayed = first.iter().filter(|(_, from)| e.stuck.iter().any(|(moved, _)| moved == from));
+                let also = stayed.map(|(op, _)| op.clone()).collect();
+                let message = self.follow_stuck(&Op::Batch { ops }, e, true, also, reads).0;
                 self.keep_stem_shares(steps, shares);
                 return Err(EngineError::Other(message));
             }
@@ -557,14 +573,22 @@ impl Session {
     /// their new paths (an undoable "partly" rename when `undoable`, otherwise a plain logged
     /// change), so the library matches the disk. Returns the message and, for a history retry,
     /// the correction's inverse file ops (so a retry doesn't lose the original paths).
-    pub(crate) fn follow_stuck(&mut self, op: &Op, e: BatchMoveError, undoable: bool, mut reads: Vec<MovingSidecarRead<'_>>) -> (String, Vec<Op>) {
+    /// `also` are catalog changes of `op` to record with them; `reads`, the sidecar records of the files moved.
+    pub(crate) fn follow_stuck(
+        &mut self,
+        op: &Op,
+        e: BatchMoveError,
+        undoable: bool,
+        also: Vec<Op>,
+        mut reads: Vec<MovingSidecarRead<'_>>,
+    ) -> (String, Vec<Op>) {
         let mut msg = e.message;
         let pending_sidecars = e.pending_sidecars;
         if e.stuck.is_empty() && (!undoable || pending_sidecars.is_empty()) {
             return (msg, Vec::new());
         }
         let to: HashSet<&str> = e.stuck.iter().map(|m| m.1.as_str()).collect();
-        let mut keep = Vec::new();
+        let mut keep = also;
         set_file_ops_to(op, &to, &mut keep);
         reads.retain(|read| to.contains(read.destination));
         let sidecars = e.sidecar_destinations.into_iter().collect();
@@ -596,8 +620,21 @@ impl Session {
         (msg, inverses)
     }
 
+    /// The paths of the photos that `ops` remove from the library.
+    pub(crate) fn removed_files<'a>(&self, ops: impl Iterator<Item = &'a Op>) -> HashSet<String> {
+        ops.filter_map(|op| match op {
+            Op::RemovePhoto { id } => match &self.catalog.photo(*id)?.source {
+                Source::File { path } => Some(path.clone()),
+                Source::Demo { .. } => None,
+            },
+            _ => None,
+        })
+        .collect()
+    }
+
     /// How each file `moves` takes from the library stands to the stem sidecar of its stem
-    /// ([`StemShare`]), worked out while the library still has the files at their old paths.
+    /// ([`StemShare`]), worked out while the library still has the files at their old paths. A record at a path in
+    /// `gone` is removed with the move ([`Session::removed_files`]): it owns no sidecar, here or where the files go.
     ///
     /// Also the moves (by [`share_key`]) whose photo will own the stem sidecar at its new name, whatever its share at the
     /// old one: where it is a sibling of its stem there and not at the new name, a stray stem packet at the new name hides
@@ -606,6 +643,7 @@ impl Session {
         &self,
         fs: &dyn MoveFs,
         moves: &[(String, String)],
+        gone: &HashSet<String>,
     ) -> (StemShares, HashMap<String, String>, HashSet<(String, String)>) {
         if moves.is_empty() {
             return (StemShares::new(), HashMap::new(), HashSet::new());
@@ -617,7 +655,11 @@ impl Session {
             .filter(|p| p.copy_of.is_none() && matches!(&p.source, Source::File { path } if from.contains(path.as_str())))
             .collect();
         let ids: Vec<PhotoId> = moving.iter().map(|p| p.id).collect();
-        let owners = crate::sidecar::StemOwners::among(&self.catalog, &ids);
+        // another spelling of a moving file is that file, not one more of its stem
+        let spelled: HashMap<String, &str> = from.iter().map(|f| (folded_path(f), *f)).collect();
+        let another = |path: &str| spelled.get(&folded_path(path)).is_some_and(|f| one_entry_respelled(fs, Path::new(f), Path::new(path)));
+        let present = |path: &str| from.contains(path) || (!gone.contains(path) && fs.exists(Path::new(path)) && !another(path));
+        let owners = crate::sidecar::StemOwners::among_present(&self.catalog, &ids, present);
         let mut by_path: HashMap<&str, StemShare> = HashMap::new();
         let mut kinds: HashMap<&str, lightcraft_catalog::MediaKind> = HashMap::new();
         for p in moving {
@@ -642,8 +684,9 @@ impl Session {
         // the files that move).
         let arriving: Vec<(&str, lightcraft_catalog::MediaKind)> =
             moves.iter().filter_map(|(a, b)| kinds.get(a.as_str()).map(|k| (b.as_str(), *k))).collect();
+        let leaving: HashSet<&str> = from.iter().copied().chain(gone.iter().map(String::as_str)).collect();
         let at_destination = (self.xmp.naming == SidecarNaming::Stem)
-            .then(|| crate::sidecar::ImportStems::for_moves(Some(&self.catalog), arriving.iter().copied(), &from));
+            .then(|| crate::sidecar::ImportStems::for_moves(Some(&self.catalog), arriving.iter().copied(), &leaving));
         let mut shares = StemShares::new();
         let mut arrives_owning = HashSet::new();
         for (a, b) in moves {
@@ -702,6 +745,24 @@ impl Session {
                 (Path::new(from) != Path::new(to) && seen.insert(from)).then(|| (from.clone(), to.clone()))
             })
             .collect()
+    }
+}
+
+/// The `RemovePhoto` ops of `op`, nested batches included.
+pub(crate) fn removals(op: &Op) -> Vec<&Op> {
+    match op {
+        Op::Batch { ops } => ops.iter().flat_map(removals).collect(),
+        Op::RemovePhoto { .. } => vec![op],
+        _ => Vec::new(),
+    }
+}
+
+/// Take the removals of the photos `done` out of `op`, nested batches included.
+pub(crate) fn drop_removals(op: &mut Op, done: &HashSet<PhotoId>) {
+    let Op::Batch { ops } = op else { return };
+    ops.retain(|op| !matches!(op, Op::RemovePhoto { id } if done.contains(id)));
+    for op in ops {
+        drop_removals(op, done);
     }
 }
 

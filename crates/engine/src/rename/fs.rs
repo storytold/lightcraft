@@ -2,13 +2,20 @@ use super::sidecar::PacketVersion;
 use super::{HashMap, HashSet, Path, PathBuf, SidecarNaming};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Every sidecar that may belong to `path` (both naming conventions, `.xmp` and `.XMP`).
-pub(super) fn sidecars(path: &str) -> Vec<(PathBuf, SidecarNaming, bool)> {
+/// A name a sidecar can have, how it is named, and its extension where that isn't the plain `.xmp` ([`sidecars`]).
+pub(super) type Packet = (PathBuf, SidecarNaming, Option<&'static str>);
+
+/// Every sidecar that may belong to `path`: both naming conventions, each with the extensions the reader accepts
+/// (`.XMP`, `.xmp`, `.Xmp`). The extension is given where it isn't the plain `.xmp`: such a name can answer for
+/// another spelling on a case-insensitive volume, so it counts only when the folder lists it.
+pub(super) fn sidecars(path: &str) -> Vec<Packet> {
     let mut v = Vec::new();
     for naming in [SidecarNaming::Stem, SidecarNaming::Full] {
         let p = crate::sidecar::sidecar_path(path, naming);
-        v.push((p.with_extension("XMP"), naming, true));
-        v.push((p, naming, false));
+        let mixed = p.with_extension("Xmp");
+        v.push((p.with_extension("XMP"), naming, Some("XMP")));
+        v.push((p, naming, None));
+        v.push((mixed, naming, Some("Xmp")));
     }
     v
 }
@@ -139,7 +146,7 @@ impl MoveFs for RealFs {
 
     fn respell_unchecked(&self, a: &Path, b: &Path) -> std::io::Result<()> {
         // A hard link or a symlink to the same inode is a distinct entry.
-        if !is_respelling(self, a, b) || (!one_entry(a, b) && both_listed(self, a, b)) {
+        if !one_entry_respelled(self, a, b) {
             return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, b.display().to_string()));
         }
         std::fs::rename(a, b)
@@ -697,6 +704,11 @@ fn one_entry(_a: &Path, _b: &Path) -> bool {
     false
 }
 
+/// `a` and `b` are one directory entry spelled in two letter cases, not two links to one file.
+pub(super) fn one_entry_respelled(fs: &dyn MoveFs, a: &Path, b: &Path) -> bool {
+    is_respelling(fs, a, b) && (one_entry(a, b) || !both_listed(fs, a, b))
+}
+
 /// `a` and `b` are one plain file on disk that has no other hard link, so they can only be one directory entry. Asked
 /// where the folder can't be listed: it needs only the file itself.
 fn one_unlinked_file(a: &Path, b: &Path) -> bool {
@@ -721,7 +733,7 @@ fn same_id(a: &Path, b: &Path) -> bool {
 /// The folder lists entries spelled exactly like `a` and like `b`: two entries, not one respelled.
 /// The folder is read once. When it can't be listed: `true`, so nothing is respelled blindly, unless the file itself
 /// shows that it is one entry ([`one_unlinked_file`]).
-fn both_listed(fs: &dyn MoveFs, a: &Path, b: &Path) -> bool {
+pub(crate) fn both_listed(fs: &dyn MoveFs, a: &Path, b: &Path) -> bool {
     let (Some(dir), Some(_), Some(_)) = (a.parent(), a.file_name(), b.file_name()) else { return true };
     if b.parent() != Some(dir) {
         return fs.listed(a) && fs.listed(b);

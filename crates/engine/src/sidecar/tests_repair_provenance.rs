@@ -458,7 +458,7 @@ fn create_native_partials(root: &Path, png: &[u8], s: &mut Session) -> Vec<Nativ
             assert_eq!(err.stuck, moves);
             assert_eq!(err.pending_sidecars.len(), 1);
             let op = Op::SetFile { id, source: Source::File { path: moved.to_string_lossy().into_owned() }, file_name: "Trip.png".into() };
-            s.follow_stuck(&op, err, true, reads);
+            s.follow_stuck(&op, err, true, Vec::new(), reads);
         }
         assert_eq!(s.undo.len(), i + 1);
         assert_eq!(queued(s).len(), i + 1);
