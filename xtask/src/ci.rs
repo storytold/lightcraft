@@ -3,7 +3,7 @@ use super::raw_samples::RAW_SAMPLES;
 use super::wasm::{cmd_wasm, cmd_wasm_for};
 use super::{
     Command, USAGE, assets, cargo, ci_affected, ci_lock, ci_prebuilt, ci_quick, ci_report, metadata, parity, root, roots, run, shard, test,
-    use_ci_caps,
+    use_ci_caps, widgets,
 };
 
 /// CI build jobs: one per 1.5 GB of RAM available when CI starts, at most one per CPU, 4 when it
@@ -397,6 +397,7 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
     steps.push(("layers", Box::new(cmd_layers)));
     steps.push(("assets", Box::new(|| assets::run(&root))));
     steps.push(("roots", Box::new(roots::run)));
+    steps.push(("widgets", Box::new(|| widgets::run(&root, &[]))));
     if wants("wasm") {
         match plan.as_ref().filter(|p| !p.workspace_wide) {
             Some(p) => steps.push(("wasm", Box::new(|| cmd_wasm_for(Some(&p.packages))))),

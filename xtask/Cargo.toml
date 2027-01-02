@@ -18,3 +18,5 @@ sha2 = { workspace = true }
 flate2 = "1"
 brotli = { version = "9", default-features = false, features = ["std"] }
 craft-fonts-build = { workspace = true }
+# `cargo xtask widgets`: the suite's design-system checker
+craft-design-lint = { workspace = true }

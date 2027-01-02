@@ -21,6 +21,7 @@ mod stats;
 mod test;
 mod version;
 mod web;
+mod widgets;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -49,6 +50,10 @@ commands:
   roots           every production crate root carries #![forbid(unsafe_code)] and the six-lint
                   deny list (AGENTS.md; crates/sysmem, wincolor, cameras and recycle are exempt
                   from the forbid only)
+  widgets [--list | --write]
+                  hold the desktop's design-system findings (literal sizes, named colour constants, style
+                  changes, stock tooltips) at the counts in design-lint.baseline.toml, which may fall and
+                  never rise; --list prints every finding, --write records lower counts
   parity [--write]
                   check docs/parity-checklist.md (every cmd:/ctl: id and path it cites exists) and print the
                   Lightroom parity summary; --write refreshes the summary table in the document
@@ -57,7 +62,7 @@ commands:
                   build the browser app (apps/lightcraft-web) into <target>/web-site/;
                   --serve serves it on http://127.0.0.1:<port> (default 8080)
   ci [--hardware] [--summary-md] [--quick [--base REF]]
-                  fmt --check, clippy -D warnings, heif, test, GPU probe, parity refs, layers, assets, roots, wasm
+                  fmt --check, clippy -D warnings, heif, test, GPU probe, parity refs, layers, assets, roots, widgets, wasm
                   (stops at first failure). Tests run under cargo test (cargo nextest with
                   LIGHTCRAFT_NEXTEST=1), without examples, then doctests with cargo test --doc; after
                   them it prints the translation gaps report (never a failure). Writes
@@ -69,7 +74,7 @@ commands:
                   One ci runs at a time per machine; others wait (LIGHTCRAFT_CI_SLOTS=N for N at once,
                   LIGHTCRAFT_CI_LOCK=off to skip the lock)
   ci --lint       the gate's lint leg: skips the workspace tests and doctests but keeps the feature-enabled
-                  HEIF tests (fmt, clippy, heif, parity, layers, assets, roots, wasm)
+                  HEIF tests (fmt, clippy, heif, parity, layers, assets, roots, widgets, wasm)
   ci --shard K/N [-p PKG]...
                   the gate's test shard K of N: the test modules xtask/shard-map.json gives shard K (shard N
                   runs every module it doesn't list); shard 1 also runs the doctests, the GPU probe and the
@@ -121,6 +126,7 @@ fn main() -> ExitCode {
         Some("version") => version::run(&root(), &rest),
         Some("layers") => cmd_layers(),
         Some("roots") => roots::run(),
+        Some("widgets") => widgets::run(&root(), &rest),
         Some("assets") => assets::run(&root()),
         Some("bench") => bench::run(&root(), &rest),
         Some("parity") => parity::run(&root(), rest.contains(&"--write")),
