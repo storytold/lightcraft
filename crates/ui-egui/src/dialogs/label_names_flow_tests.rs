@@ -32,7 +32,7 @@ fn model() -> LightcraftApp {
         p.meta.title = format!("Title {index}");
         p.meta.caption = format!("Caption {index}");
         p.meta.keywords = vec![format!("keep-{index}")];
-        p.history = vec![HistoryStep { label: format!("Old {index}"), settings: p.develop.clone() }];
+        p.history = vec![HistoryStep { label: format!("Old {index}"), settings: p.develop.clone(), start: false, control: None }];
         p.versions = vec![Version { name: format!("Saved {index}"), created: CLOCK.into(), settings: p.develop.clone(), auto: false }];
         session.commit("Fixture", Op::AddPhoto { photo: Box::new(p) }).unwrap();
     }
@@ -420,6 +420,20 @@ fn label_names_builtin_save_refusal_closes_after_name_commit_then_reopen_correct
     assert_eq!(f.app.session.undo.len(), before_undo + 1, "saveSet is preferences, not an extra Undo entry");
     assert_eq!(f.app.session.label_sets.len(), 3);
     f.undo_redo();
+}
+#[test]
+fn label_names_two_labels_with_one_name_keep_the_dialog_open_until_one_changes() {
+    let mut f = Fixture::new();
+    f.replace("field:labelName-blue", "seed red");
+    let draft = f.draft();
+    f.click("button:dialogOk");
+    assert_eq!(f.draft(), draft, "nothing typed is lost");
+    assert_eq!(document(&f.app), f.baseline);
+    assert!(f.app.ui.toast.as_ref().is_some_and(|(text, ..)| text.to_lowercase().contains("seed red")), "{:?}", f.app.ui.toast);
+    f.replace("field:labelName-blue", "Free");
+    f.arm(["Seed Red", "Seed Yellow", "Seed Green", "Free", "Seed Purple"], "", false);
+    f.click("button:dialogOk");
+    f.accepted(true);
 }
 #[test]
 fn label_names_cancel_and_field_return_do_not_save_and_empty_selection_can_apply() {

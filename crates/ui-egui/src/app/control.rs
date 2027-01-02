@@ -7,16 +7,10 @@ impl LightcraftApp {
     /// wants it, and reply directly or admit its screenshot/gesture to a later completed pass.
     /// Requests abandoned by their sender are skipped rather than executed late.
     pub(super) fn drain_control(&mut self, ctx: &egui::Context) {
-        // the agent link's requests (Settings › AI Agents) run through the same methods as `--control`'s
-        #[cfg(not(target_arch = "wasm32"))]
-        let from_agents = self.agents.sync(ctx);
-        #[cfg(target_arch = "wasm32")]
-        let from_agents: Vec<control::ControlRequest> = Vec::new();
-        #[cfg(not(target_arch = "wasm32"))]
-        self.end_agents_page_refusal();
+        let waiting = self.waiting_control(ctx);
         let rx = self.control_rx.take();
-        let queued = rx.iter().flat_map(|rx| rx.try_iter()).collect::<Vec<_>>();
-        for req in from_agents.into_iter().chain(queued) {
+        crate::panels::left::observe_browse(self, ctx);
+        for req in waiting {
             // a request its sender gave up on (the window drew nothing for a while) is not run
             // late: it would happen twice once the sender retries (issue #718)
             if !req.take() {
@@ -39,8 +33,59 @@ impl LightcraftApp {
                     }
                 }
             }
+            // A later request in this batch may return to the same folder. Observe the
+            // intermediate source so that it gets a fresh reveal visit.
+            crate::panels::left::observe_browse(self, ctx);
         }
         self.control_rx = rx;
+    }
+
+    /// The control requests waiting for the window, in order: the agent link's (Settings › AI
+    /// Agents), which run through the same methods as `--control`'s, then the control channel's.
+    fn waiting_control(&mut self, ctx: &egui::Context) -> Vec<control::ControlRequest> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let from_agents = self.agents.sync(ctx);
+        #[cfg(target_arch = "wasm32")]
+        let from_agents: Vec<control::ControlRequest> = {
+            let _ = ctx;
+            Vec::new()
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        self.end_agents_page_refusal();
+        let queued = self.control_rx.iter().flat_map(|rx| rx.try_iter()).collect::<Vec<_>>();
+        from_agents.into_iter().chain(queued).collect()
+    }
+
+    /// The window can no longer run anything: its GPU device was lost and it is closing (issue
+    /// #6901). Whether the person or an agent asks to quit in this pass, read as the app reads its
+    /// input in [`Self::ui`] and [`Self::drain_control`]: the person's own key for Quit LightCraft
+    /// ([`crate::shortcuts::quit_pressed`]) and any queued control request. Closing intake answers
+    /// the remaining control and agent requests while the host saves or waits for file work.
+    pub fn quit_asked_while_closing(&mut self, ctx: &egui::Context) -> bool {
+        let quit = crate::shortcuts::quit_pressed(self, ctx);
+        let mut quit = quit;
+        for req in self.control_rx.iter().flat_map(|rx| rx.try_iter()) {
+            control::answer_while_closing(req, || quit = true);
+        }
+        quit
+    }
+
+    /// Answer queued control requests and switch the existing agent link to answering off the
+    /// UI thread while saves or Trash settlement can keep the host from drawing frames.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn begin_control_closing(&mut self, on_quit: impl Fn() + Send + 'static) {
+        for req in self.control_rx.iter().flat_map(|rx| rx.try_iter()) {
+            control::answer_while_closing(req, &on_quit);
+        }
+        self.agents.begin_closing(on_quit);
+    }
+
+    /// Stop the agent link and answer queued requests before the restart decision.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn finish_control_while_closing(&mut self, on_quit: impl Fn()) {
+        for req in self.agents.stop_and_drain().into_iter().chain(self.control_rx.take().iter().flat_map(|rx| rx.try_iter())) {
+            control::answer_while_closing(req, &on_quit);
+        }
     }
 
     /// Settings is closed: control input that reached Settings › AI Agents while it was open no
@@ -113,7 +158,7 @@ impl LightcraftApp {
                     gesture.resolved_pass.is_none()
                         && gesture.method == "ui.clipboard"
                         && gesture.params.get("action").and_then(Value::as_str) == Some("paste")
-                        && gesture.params.get("text").and_then(Value::as_str).is_none()
+                        && gesture.params.get("text").is_none()
                 })
                 .map(|gesture| {
                     (
@@ -190,7 +235,8 @@ impl LightcraftApp {
                     gesture.result = outcome.result;
                     gesture.resolved_pass = Some(facts.passes);
                     gesture.remaining_events = self.synthetic.len().saturating_sub(before);
-                    gesture.started = gesture.remaining_events == 0;
+                    // Only input injection marks a gesture started. A host-only request
+                    // (e.g. paste) must not hide an earlier click still in flight.
                     keep.push(gesture);
                 }
                 Err(error) => {
@@ -360,6 +406,29 @@ impl LightcraftApp {
             "error": format!("{} canceled: widget `{}` {reason} before {phase}; nothing was retargeted", gesture.method, target.id),
         }));
         true
+    }
+
+    /// Once the move has been delivered, a reused photo id and the same tile position
+    /// would otherwise pass the remaining hit checks in a different library.
+    pub(super) fn cancel_stale_second_photo(&mut self, library: u64) {
+        // A completed gesture can still be waiting for the queue to drain. Only
+        // the last one that started can have an event queued or in this frame.
+        let Some(index) = self.pending_gestures.iter().rposition(|gesture| gesture.started) else { return };
+        let gesture = &self.pending_gestures[index];
+        let Some(target) = &gesture.target else { return };
+        if (gesture.remaining_events == 0 && !self.synthetic_in_flight)
+            || gesture.frame.library == library
+            || !target.id.starts_with(crate::panels::second::PHOTO_WIDGET_PREFIX)
+        {
+            return;
+        }
+        let at_head = self.head_gesture() == Some(index);
+        let gesture = self.pending_gestures.remove(index);
+        self.cancel_gesture_events(&gesture, at_head);
+        let _ = gesture.reply.send(serde_json::json!({
+            "ok": false,
+            "error": format!("{} canceled: the second window now shows a different library", gesture.method),
+        }));
     }
 
     /// Remove a canceled gesture's unsent events from the front of the queue and release a pointer

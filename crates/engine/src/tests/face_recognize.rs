@@ -202,6 +202,65 @@ fn a_face_seen_in_a_mirrored_photo_is_stored_as_the_same_face() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A photo stored lying on its side and put upright with Rotate Right: its face is read from the picture as it is
+/// shown, also when the photo was scanned before it was turned (issue #6620).
+#[test]
+fn a_face_is_read_again_the_way_a_rotated_photo_is_shown() {
+    use lightcraft_geom::Orientation;
+    let d = temp("turned");
+    let lib = d.join("lib");
+    let mut s = Session::new().with_fs();
+    s.face_models_dir = Some(d.join("models"));
+    keep_on_cpu(&mut s);
+    s.open_library(&lib, false).unwrap();
+    // a network that tells a face from the same face on its side (the mirror average only hides left from right)
+    let model = d.join("upright.onnx");
+    std::fs::write(&model, lightcraft_faces::synthetic::upright_embedder_model(8)).unwrap();
+    let r = s.execute("faces.models.install", &json!({"path": model.to_string_lossy(), "acknowledged": true})).unwrap();
+    s.execute("faces.models.select", &json!({"id": r["installed"]["id"]})).unwrap();
+    // bright above, dim below, and the same picture a quarter turn to the left: Rotate Right shows that one upright
+    let (w, h) = (1024usize, 768usize);
+    let data = (0..w * h).map(|i| if i / w < h / 2 { [255, 255, 255, 255] } else { [64, 64, 64, 255] }).collect();
+    let upright = lightcraft_raster::Rgba8 { width: w, height: h, data };
+    let sideways = upright.oriented(Orientation::Rotate90.inverse());
+    let mut paths = Vec::new();
+    for (name, img) in [("upright.png", &upright), ("sideways.png", &sideways)] {
+        let bytes = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+        let path = d.join("photos").join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        paths.push(path.to_string_lossy().into_owned());
+    }
+    let r = s.execute("library.import", &json!({"paths": paths})).unwrap();
+    let ids: Vec<PhotoId> = r["imported"].as_array().unwrap().iter().map(|v| PhotoId(v.as_u64().unwrap())).collect();
+    let (a, b) = (ids[0], ids[1]);
+    // one face, the same square of the picture in each file's own frame; it is off the middle, so that a box turned the
+    // wrong way round lands on another part of the picture
+    let face = |rect: Rect| Region { rect, kind: RegionKind::Face, name: None, description: None };
+    let on_upright = Rect { x0: 0.0625, y0: 0.125, x1: 0.4375, y1: 0.625 };
+    let on_sideways = Orientation::Rotate90.inverse().map_norm_rect(on_upright);
+    set_regions(&mut s, a, vec![face(on_upright)]);
+    set_regions(&mut s, b, vec![face(on_sideways)]);
+    let index = |s: &mut Session| {
+        for _ in 0..2 {
+            if s.execute("faces.index", &json!({"budgetMs": 60_000})).unwrap()["pendingPhotos"] == 0 {
+                break;
+            }
+        }
+    };
+    index(&mut s);
+    let (seen_upright, before) = (s.faces.index.get(a.0, &on_upright).unwrap().clone(), s.faces.index.get(b.0, &on_sideways).unwrap().clone());
+    s.execute("photo.rotateRight", &json!({"ids": [b.0]})).unwrap();
+    index(&mut s);
+    let after = s.faces.index.get(b.0, &on_sideways).expect("the turned photo's face is embedded again").clone();
+    assert_ne!(after, before, "the face is read from the turned picture, not kept from the one lying on its side");
+    let cos = |x: &[f32], y: &[f32]| x.iter().zip(y).map(|(p, q)| p * q).sum::<f32>();
+    let (turned, lying) = (cos(&after, &seen_upright), cos(&before, &seen_upright));
+    assert!(turned > lying, "put upright, it looks more like the same face in the upright file: {turned} against {lying}");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[test]
 fn suggestions_come_from_the_named_faces_and_are_never_applied() {
     let d = temp("suggest");
@@ -234,6 +293,21 @@ fn suggestions_come_from_the_named_faces_and_are_never_applied() {
     // odd parameters are tolerated
     for p in [json!({"threshold": "x"}), json!({"margin": null}), json!({"budgetMs": 0}), json!({"ids": []}), json!({"ids": [999999]})] {
         assert!(s.execute("faces.suggest", &p).is_ok(), "{p}");
+    }
+    // how many faces a match is based on: the count asked for, else the one chosen in Settings (also for null)
+    for (asked, used) in [(json!(1), 1), (json!(8), 8), (json!(null), 2)] {
+        let r = s.execute("faces.suggest", &json!({"ids": [b.0], "topFaces": asked, "budgetMs": 0})).unwrap();
+        assert_eq!(r["topFaces"], used, "{asked}: {r}");
+    }
+    assert_eq!(s.execute("faces.evaluate", &json!({"topFaces": 4})).unwrap()["topFaces"], 4);
+    s.execute("faces.matching", &json!({"topFaces": 3})).unwrap();
+    assert_eq!(s.execute("faces.suggest", &json!({"ids": [b.0], "budgetMs": 0})).unwrap()["topFaces"], 3);
+    assert_eq!(s.execute("faces.evaluate", &json!({"topFaces": null})).unwrap()["topFaces"], 3);
+    // and refused, as `faces.matching` refuses it, when it is no count from 1 to 8
+    for bad in [json!(0), json!(9), json!(-1), json!(2.5), json!("3")] {
+        for cmd in ["faces.suggest", "faces.evaluate"] {
+            assert!(s.execute(cmd, &json!({"ids": [b.0], "topFaces": bad})).is_err(), "{cmd} {bad}");
+        }
     }
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -317,6 +391,49 @@ fn embeddings_are_cached_beside_the_library_and_reset_for_another_model() {
 }
 
 #[test]
+fn a_cache_that_cannot_be_loaded_reports_its_save_error_until_the_model_changes() {
+    let d = temp("saveerr");
+    let (lib, models) = (d.join("lib"), d.join("models"));
+    let install = |s: &mut Session, dim: u64| -> String {
+        let model = d.join(format!("tiny{dim}.onnx"));
+        std::fs::write(&model, lightcraft_faces::synthetic::tiny_embedder_model(dim)).unwrap();
+        let r = s.execute("faces.models.install", &json!({"path": model.to_string_lossy(), "acknowledged": true})).unwrap();
+        let id = r["installed"]["id"].as_str().unwrap().to_string();
+        s.execute("faces.models.select", &json!({"id": id})).unwrap();
+        id
+    };
+    let mut s = Session::new().with_fs();
+    s.face_models_dir = Some(models);
+    keep_on_cpu(&mut s);
+    s.open_library(&lib, true).unwrap();
+    let (a, _) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann")), region(0.5, None)]);
+    let id = install(&mut s, 64);
+    // a directory where the cache file belongs: it cannot be loaded, so it is not written over
+    let blocked = lib.join(format!("face-embeddings-{id}.bin"));
+    std::fs::create_dir_all(&blocked).unwrap();
+    // the failed load is reported before anything is embedded or a save is attempted
+    let r = s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    assert_eq!(r["embedded"], json!(0), "{r}");
+    assert!(r["saveError"].as_str().is_some_and(|e| e.contains("refusing to overwrite")), "{r}");
+    let r = s.execute("faces.pump", &json!({"pace": "pause"})).unwrap();
+    assert!(r["saveError"].as_str().is_some_and(|e| e.contains("refusing to overwrite")), "{r}");
+    let r = s.execute("faces.index", &json!({"budgetMs": 60_000})).unwrap();
+    let error = r["saveError"].as_str().unwrap_or_default().to_string();
+    assert!(error.contains("refusing to overwrite"), "{r}");
+    assert!(blocked.is_dir());
+    let pump = s.execute("faces.pump", &json!({})).unwrap();
+    assert_eq!(pump["saveError"], error.as_str(), "{pump}");
+    // another model has its own cache file, and the old model's error does not follow it
+    install(&mut s, 32);
+    let r = s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    assert_eq!(r["saveError"], json!(null), "{r}");
+    assert!(s.faces.last_save_error.is_none());
+    assert!(blocked.is_dir());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
 fn without_a_chosen_model_recognition_says_so() {
     let d = temp("nomodel");
     let mut s = Session::with_demo();
@@ -327,6 +444,216 @@ fn without_a_chosen_model_recognition_says_so() {
         assert!(e.contains("no recognition model is chosen"), "{cmd}: {e}");
     }
     let _: Value = json!(null);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn an_unloaded_recogniser_runs_on_no_device() {
+    let d = temp("unloaded-recogniser");
+    let (mut s, id) = setup(&d, 64);
+    let loaded = |s: &mut Session| {
+        s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+        let on = s.execute("faces.gpu", &json!({})).unwrap()["recognition"].clone();
+        assert!(on["device"].is_null() && on["why"].is_string(), "on the CPU, and why: {on}");
+    };
+    loaded(&mut s);
+    s.execute("faces.models.select", &json!({"id": null})).unwrap();
+    assert_eq!(s.execute("faces.gpu", &json!({})).unwrap()["recognition"], Value::Null);
+    s.execute("faces.models.select", &json!({"id": id})).unwrap();
+    assert_eq!(s.execute("faces.gpu", &json!({})).unwrap()["recognition"], Value::Null, "chosen, but not loaded yet");
+    loaded(&mut s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A scan with jobs handed to the workers but no results collected yet.
+fn scan_in_progress(d: &std::path::Path) -> (Session, String) {
+    let (mut s, _) = fresh_library(d, 64);
+    let (a, b, c) = import_three_photos(&mut s, d);
+    for photo in [a, b, c] {
+        set_regions(&mut s, photo, vec![region(0.1, None)]);
+    }
+    let id = s.execute("faces.models.list", &json!({})).unwrap()["embedder"].as_str().unwrap().to_string();
+    let scan = s.execute("faces.pump", &json!({"pace": "light", "refillMs": 250})).unwrap();
+    assert!(scan["inFlight"].as_u64().unwrap() > scan["workers"].as_u64().unwrap(), "{scan}");
+    (s, id)
+}
+
+#[test]
+fn clearing_the_recogniser_stops_the_reserve_and_reselecting_it_restarts_immediately() {
+    let d = temp("clear-recogniser");
+    let (mut s, id) = scan_in_progress(&d);
+    s.execute("faces.models.select", &json!({"id": null})).unwrap();
+    assert!(!s.activity.any_of(&["faces"]), "the old scan should stop at the selection change");
+    let paused = json!({"pace": "pause"});
+    assert_eq!(s.execute("faces.pump", &paused).unwrap()["active"], false);
+    s.execute("faces.models.select", &json!({"id": id})).unwrap();
+    let again = s.execute("faces.pump", &paused).unwrap();
+    assert_eq!(again["pendingPhotos"], s.catalog.len(), "no old results and no delay after choosing a model: {again}");
+    assert_eq!(again["inFlight"], 0, "the fresh scan is paused");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn choosing_the_same_recogniser_again_keeps_faces_without_a_disk_cache() {
+    let d = temp("return-to-recogniser");
+    let (mut s, id) = setup(&d, 64);
+    let (photo, _) = two_photos(&s);
+    set_regions(&mut s, photo, vec![region(0.1, None)]);
+    let before = s.execute("faces.index", &json!({"budgetMs": 60_000})).unwrap();
+    assert!(before["indexedFaces"].as_u64().unwrap() > 0);
+    s.execute("faces.models.select", &json!({"id": null})).unwrap();
+    s.execute("faces.models.select", &json!({"id": id})).unwrap();
+    let after = s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    assert_eq!(after["indexedFaces"], before["indexedFaces"]);
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn losing_the_model_on_disk_stops_the_reserve_when_the_scan_goes_inactive() {
+    let d = temp("lost-recogniser");
+    let (mut s, id) = scan_in_progress(&d);
+    std::fs::rename(d.join("models").join(id), d.join("moved")).unwrap();
+    s.faces.checked = None; // force the next periodic check without sleeping
+    let r = s.execute("faces.pump", &json!({"pace": "light"})).unwrap();
+    assert_eq!(r["active"], false);
+    assert!(s.faces.in_flight.is_empty(), "inactive must also release the queued work");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn a_reserved_scan_follows_renames_and_leaves_deleted_photos_alone() {
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::{Duration, Instant};
+
+    let d = temp("scan-moves");
+    let (mut s, _) = fresh_library(&d, 64);
+    let (renamed, deleted, unchanged) = import_three_photos(&mut s, &d);
+    let face = region(0.1, None);
+    for id in [renamed, deleted, unchanged] {
+        set_regions(&mut s, id, vec![face.clone()]);
+    }
+    // Let the scan take the old paths, but hold the first read until both edits are committed.
+    let load = s.media.file_loader.clone().unwrap();
+    let (release, wait) = mpsc::channel();
+    let gate = Mutex::new(Some(wait));
+    s.media.file_loader = Some(Arc::new(move |path, edge, spec| {
+        if let Some(wait) = gate.lock().unwrap().take() {
+            wait.recv_timeout(Duration::from_secs(60)).unwrap();
+        }
+        load(path, edge, spec)
+    }));
+    let options = json!({"pace": "light", "refillMs": 250});
+    let started = s.execute("faces.pump", &options).unwrap();
+    assert_eq!(started["inFlight"], s.catalog.len());
+    s.execute("photo.rename", &json!({"ids": [renamed.0], "template": "moved"})).unwrap();
+    s.execute("photo.delete", &json!({"ids": [deleted.0]})).unwrap();
+    release.send(()).unwrap();
+    let finish = |s: &mut Session| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while s.execute("faces.pump", &options).unwrap()["pendingPhotos"] != 0 {
+            assert!(Instant::now() < deadline, "the scan did not finish");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    finish(&mut s);
+    assert!(s.faces.index.contains(renamed.0, &face.rect), "retry the new path");
+    assert!(s.faces.index.contains(unchanged.0, &face.rect));
+    assert!(!s.faces.index.contains(deleted.0, &face.rect), "skip Recently Deleted");
+    s.execute("edit.undo", &json!({})).unwrap();
+    finish(&mut s);
+    assert!(s.faces.index.contains(deleted.0, &face.rect), "restoring it makes it eligible again");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn scan_file_checks_wake_only_for_answers_the_window_needs() {
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+
+    let d = temp("scan-wake");
+    let (mut s, _) = fresh_library(&d, 64);
+    let (a, b, c) = import_three_photos(&mut s, &d);
+    for id in [a, b, c] {
+        set_regions(&mut s, id, vec![region(0.1, None)]);
+    }
+    let (events, next) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let gate = Mutex::new(Some(wait));
+    let wake = events.clone();
+    s.media.availability.run_in_background(Arc::new(move || wake.send("wake".to_owned()).unwrap()));
+    s.media.availability.set_probe(Arc::new(move |path| {
+        if let Some(wait) = gate.lock().unwrap().take() {
+            events.send(path.to_owned()).unwrap();
+            wait.recv_timeout(Duration::from_secs(60)).unwrap();
+        }
+        if path == "grid" {
+            events.send(path.to_owned()).unwrap();
+        }
+        false
+    }));
+    s.execute("faces.pump", &json!({"pace": "light", "refillMs": 250})).unwrap();
+    let event = || next.recv_timeout(Duration::from_secs(60)).unwrap();
+    let first = event();
+    assert!(s.media.availability.pending() > 0);
+    // The grid asks about one file already being checked and another behind the scan.
+    assert_eq!(s.media.availability.exists(&first), None);
+    assert_eq!(s.media.availability.exists("grid"), None);
+    release.send(()).unwrap();
+    assert_eq!(event(), "wake", "promote the check shared with the grid");
+    assert_eq!(event(), "grid", "answers used only for the scan should stay quiet");
+    assert_eq!(event(), "wake", "a separate visible request wakes immediately");
+    drop(s);
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn an_omitted_or_null_refill_uses_the_same_scan_limit() {
+    let d = temp("null-refill");
+    let (mut s, _) = fresh_library(&d, 64);
+    let omitted = s.execute("faces.pump", &json!({"pace": "light"})).unwrap();
+    let explicit = s.execute("faces.pump", &json!({"pace": "light", "refillMs": null})).unwrap();
+    assert_eq!(explicit, omitted);
+    assert!(s.execute("faces.pump", &json!({"refillMs": -1})).is_err());
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn slower_pumps_keep_photos_in_reserve_without_raising_the_worker_limit() {
+    let d = temp("refill");
+    let (mut s, _) = fresh_library(&d, 64);
+    for seed in 1..=8 {
+        let path = d.join(format!("photo-{seed}.png"));
+        write_photo(&path, seed);
+        let r = s.execute("library.import", &json!({"paths": [path]})).unwrap();
+        let id = PhotoId(r["imported"][0].as_u64().unwrap());
+        set_regions(&mut s, id, vec![region(0.1, None)]);
+    }
+    let paused = s.execute("faces.pump", &json!({"pace": "pause", "refillMs": 250})).unwrap();
+    assert_eq!(paused["inFlight"], 0, "a paused scan must not start work");
+    let short = s.execute("faces.pump", &json!({"pace": "light"})).unwrap();
+    let long = s.execute("faces.pump", &json!({"pace": "light", "refillMs": 250})).unwrap();
+    assert_eq!(long["workers"], short["workers"]);
+    assert!(long["inFlight"].as_u64().unwrap() > short["inFlight"].as_u64().unwrap(), "{short} then {long}");
+    // Turn recognition off while the reserve is full. A new scan of the same photo ids
+    // must not lose work to late results from the old scan.
+    s.execute("faces.enable", &json!({"enabled": false})).unwrap();
+    assert!(s.faces.in_flight.is_empty() && !s.activity.any_of(&["faces"]));
+    s.execute("faces.enable", &json!({"enabled": true})).unwrap();
+    // Earlier workers can still wake their Activity, so give the restart its own.
+    s.activity = crate::activity::Activity::default();
+    let (wake, requests) = std::sync::mpsc::channel();
+    s.activity.set_wake(move || {
+        let _ = wake.send(());
+    });
+    let options = json!({"pace": "light", "refillMs": 250});
+    let restarted = s.execute("faces.pump", &options).unwrap();
+    assert_eq!(restarted["inFlight"], restarted["pendingPhotos"]);
+    requests.try_recv().expect("start");
+    requests.recv_timeout(std::time::Duration::from_secs(60)).expect("the last result wakes the host");
+    assert!(s.face_scan_drained(), "the final wake should bypass the ordinary refill interval");
+    assert_eq!(s.execute("faces.pump", &options).unwrap()["pendingPhotos"], 0);
+    assert!(!s.face_scan_drained(), "only until the results have been collected");
+    assert_eq!(s.faces.index.len(), s.catalog.photos().count(), "each face indexed once");
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -447,6 +774,11 @@ fn faces_person_lists_a_persons_faces_and_looks_for_more_only_while_recognition_
     let more = r["more"].as_array().unwrap();
     assert_eq!((more.len(), more[0]["photo"].clone(), more[0]["index"].clone()), (1, json!(b.0), json!(0)), "{r}");
     assert!(more[0]["score"].as_f64().unwrap() > 0.9);
+    let partial = s.execute("faces.person", &json!({"name": "Ann", "budgetMs": 4, "moreOnly": true})).unwrap();
+    assert_eq!(partial["more"], r["more"]);
+    assert_eq!(partial["complete"], true);
+    assert_eq!(partial["matching"]["done"], partial["matching"]["total"]);
+    assert!(partial.get("confirmed").is_none());
     // confirming it moves it from one list to the other (and is one undo step)
     s.execute("faces.setName", &json!({"id": b.0, "index": 0, "name": "Ann"})).unwrap();
     let r = s.execute("faces.person", &json!({"name": "Ann"})).unwrap();
@@ -572,6 +904,255 @@ fn unnamed_faces_come_with_look_alikes_together_and_the_name_the_named_ones_sugg
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Every face `faces.unnamed` can list (beyond the old 1,500 ordering cap) is placed in look-alike order and gets
+/// name suggestions (#6812).
+#[test]
+fn unnamed_faces_past_1500_are_ordered_and_suggested() {
+    let d = temp("unnamed-past-1500");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (a, b) = two_photos(&s);
+    let ann = unit64(&[(0, 1.0)]);
+    let other = unit64(&[(1, 1.0)]);
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann"))]);
+    s.faces.index.insert(a.0, &region(0.1, None).rect, ann.clone());
+    // 1,501 embedded unnamed faces on `b`: face 0 and the 1,501st both match Ann, while 1..1,500 match nobody.
+    let count = 1501_usize;
+    let mut regions = Vec::with_capacity(count);
+    for i in 0..count {
+        let r = region(i as f64 * 0.0005, None);
+        let emb = if i == 0 || i == count - 1 { ann.clone() } else { other.clone() };
+        s.faces.index.insert(b.0, &r.rect, emb);
+        regions.push(r);
+    }
+    set_regions(&mut s, b, regions);
+    let r = s.execute("faces.unnamed", &json!({"limit": 3000})).unwrap();
+    assert_eq!((r["total"].clone(), r["ordered"].clone(), r["ready"].clone()), (json!(count), json!(true), json!(true)), "{r}");
+    let faces = r["faces"].as_array().unwrap();
+    assert_eq!(faces.len(), count);
+    let pos = |index: usize| faces.iter().position(|f| f["photo"] == b.0 && f["index"] == index).unwrap();
+    assert_eq!(pos(0).abs_diff(pos(count - 1)), 1, "the 1,501st face should sit beside its look-alike");
+    let last = &faces[pos(count - 1)];
+    assert_eq!(last["suggestion"]["name"], "Ann", "{last}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// `scope: "view"` lists the unnamed faces of the photos the view shows (here an album, the person filter aside), as
+/// the People view does (#2516); without it every unnamed face in the library. Recently Deleted shows photos out of
+/// the library, so there it is the library's faces. An unknown scope is an error.
+#[test]
+fn unnamed_faces_can_be_those_of_the_photos_the_view_shows() {
+    let mut s = Session::with_demo();
+    let (a, b) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, None)]);
+    set_regions(&mut s, b, vec![region(0.1, None), region(0.4, None), region(0.7, Some("Ann"))]);
+    let album = s.execute("album.create", &json!({"name": "Shoot"})).unwrap()["id"].clone();
+    s.execute("album.addPhotos", &json!({"id": album, "ids": [a.0]})).unwrap();
+    s.execute("library.source", &json!({"kind": "album", "id": album})).unwrap();
+    s.execute("library.filter", &json!({"person": "Ann"})).unwrap();
+    let unnamed = |s: &mut Session, p: Value| {
+        let r = s.execute("faces.unnamed", &p).unwrap();
+        let faces: Vec<u64> = r["faces"].as_array().unwrap().iter().map(|f| f["photo"].as_u64().unwrap()).collect();
+        (r["total"].as_u64().unwrap(), faces)
+    };
+    assert_eq!(unnamed(&mut s, json!({"scope": "view"})), (1, vec![a.0]), "the album's unnamed face");
+    assert_eq!(unnamed(&mut s, json!({})).0, 3, "every unnamed face in the library");
+    assert_eq!(unnamed(&mut s, json!({"scope": null})).0, 3);
+    s.execute("library.source", &json!({"kind": "recentlyDeleted"})).unwrap();
+    assert_eq!(unnamed(&mut s, json!({"scope": "view"})).0, 3, "Recently Deleted: the library's faces");
+    for odd in [json!({"scope": "nope"}), json!({"scope": "visible"}), json!({"scope": 5})] {
+        assert!(s.execute("faces.unnamed", &odd).is_err(), "{odd}");
+    }
+}
+
+/// The People view's photos follow the session clock when they are chosen by "the last N days" (the filter bar, a smart
+/// album shown, or one inside it), as the grid's do: once a photo falls out of that span its unnamed faces leave the
+/// scoped list and its people the cards, even when the clock "in the last…" rules read was last set earlier on this
+/// thread. Cards or unnamed faces asked first, each binds the clock itself.
+#[test]
+fn the_people_view_follows_the_clock_of_an_in_the_last_rule() {
+    let recent = json!({"ruleSet": {"rules": [{"field": "captureDate", "op": "inLast", "value": 1}]}});
+    for by in ["filter", "album", "nested"] {
+        for cards_first in [false, true] {
+            let mut s = Session::with_demo();
+            let (a, _) = two_photos(&s);
+            set_regions(&mut s, a, vec![region(0.1, None), region(0.4, Some("Ann"))]);
+            let captured = s.catalog.photo(a).unwrap().captured.clone().unwrap();
+            let at = |hours: i64| lightcraft_catalog::dates::shift_iso(&captured, hours * 3600).unwrap();
+            let now = std::sync::Arc::new(std::sync::Mutex::new(at(23)));
+            let clock = now.clone();
+            s.clock = Box::new(move || clock.lock().unwrap().clone());
+            assert!(!s.people_depends_on_clock(), "no rule asks about the clock");
+            if by == "filter" {
+                s.execute("library.filter", &recent).unwrap();
+            } else {
+                let mut album = s.execute("album.createSmart", &json!({"name": "Recent", "rules": recent})).unwrap()["id"].clone();
+                if by == "nested" {
+                    let rules = json!({"ruleSet": {"rules": [{"field": "album", "op": "is", "value": album}]}});
+                    album = s.execute("album.createSmart", &json!({"name": "In Recent", "rules": rules})).unwrap()["id"].clone();
+                }
+                s.execute("library.source", &json!({"kind": "album", "id": album})).unwrap();
+            }
+            assert!(s.people_depends_on_clock(), "{by}: the People view's photos change with the clock");
+            let unnamed = |s: &mut Session| s.execute("faces.unnamed", &json!({"scope": "view"})).unwrap()["total"].as_u64().unwrap();
+            let names = |s: &Session| s.people_in_view().into_iter().map(|p| p.name).collect::<Vec<_>>();
+            // within the day: the photo is shown, and its faces are the People view's
+            assert!(s.visible_cloned().contains(&a), "{by}");
+            assert_eq!(unnamed(&mut s), 1, "{by}");
+            assert_eq!(names(&s), ["Ann"], "{by}");
+            // a day and more later, with nothing asked since the clock those rules read was last set
+            *now.lock().unwrap() = at(25);
+            if cards_first {
+                assert!(names(&s).is_empty(), "{by}: the person on the photo left with it");
+                assert_eq!(unnamed(&mut s), 0, "{by}: and so did its unnamed face");
+            } else {
+                assert_eq!(unnamed(&mut s), 0, "{by}: the photo's unnamed face left with it");
+                assert!(names(&s).is_empty(), "{by}: and so did the person on it");
+            }
+            assert!(!s.visible_cloned().contains(&a), "{by}: as it left the grid");
+        }
+    }
+}
+
+#[test]
+fn naming_a_face_does_not_wait_for_the_unnamed_faces_to_be_put_in_order_again() {
+    let d = temp("unnamed-bg");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (a, b) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann")), region(0.5, None)]);
+    set_regions(&mut s, b, vec![region(0.1, None), region(0.4, None), region(0.7, None)]);
+    for (id, x, v) in [
+        (a, 0.1, vec![(0, 1.0)]),
+        (a, 0.5, vec![(1, 1.0)]),
+        (b, 0.1, vec![(0, 0.97), (2, 0.2)]),
+        (b, 0.4, vec![(1, 0.98), (2, 0.2)]),
+        (b, 0.7, vec![(0, 0.95), (3, 0.3)]),
+    ] {
+        s.faces.index.insert(id.0, &region(x, None).rect, unit64(&v));
+    }
+    let listed = |r: &Value| -> Vec<(u64, u64, Option<String>)> {
+        let faces = r["faces"].as_array().unwrap().iter();
+        faces.map(|f| (f["photo"].as_u64().unwrap(), f["index"].as_u64().unwrap(), f["suggestion"]["name"].as_str().map(str::to_string))).collect()
+    };
+    let before = s.execute("faces.unnamed", &json!({})).unwrap();
+    assert_eq!(before["ordering"], false, "a caller that does not say otherwise gets the finished order");
+    assert!(listed(&before).contains(&(b.0, 0, Some("Ann".into()))), "{before}");
+
+    // from here on no run can finish
+    let hold = s.faces.arrange.hold.clone();
+    let held = hold.lock().unwrap();
+    s.execute("faces.nameFaces", &json!({"faces": [{"photo": a.0, "index": 1}], "name": "Bob"})).unwrap();
+    let meanwhile = s.execute("faces.unnamed", &json!({"wait": false})).unwrap();
+    assert_eq!((meanwhile["ordering"].clone(), meanwhile["ordered"].clone(), meanwhile["total"].clone()), (json!(true), json!(true), json!(3)));
+    let mut rest = listed(&before);
+    rest.retain(|f| (f.0, f.1) != (a.0, 1));
+    assert_eq!(listed(&meanwhile), rest, "the others stay as they were");
+    // a name nobody has any more is not offered, though the last finished order has it
+    s.execute("faces.nameFaces", &json!({"faces": [{"photo": a.0, "index": 0}], "name": "Anna"})).unwrap();
+    let renamed = s.execute("faces.unnamed", &json!({"wait": false})).unwrap();
+    assert!(listed(&renamed).iter().all(|f| f.2.is_none()), "{renamed}");
+
+    drop(held);
+    let after = s.execute("faces.unnamed", &json!({})).unwrap();
+    assert_eq!(after["ordering"], false);
+    assert!(listed(&after).contains(&(b.0, 0, Some("Anna".into()))) && listed(&after).contains(&(b.0, 1, Some("Bob".into()))), "{after}");
+    // asked again with nothing changed, no run is started
+    let done = s.faces.arrange.ended;
+    assert_eq!(s.execute("faces.unnamed", &json!({"wait": false})).unwrap(), after);
+    assert!(s.faces.arrange.ended == done && !s.faces.arrange.is_running());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn the_pump_goes_on_saying_how_the_order_of_the_unnamed_faces_is_doing_while_the_scan_is_off() {
+    let d = temp("unnamed-off");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (a, b) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann"))]);
+    set_regions(&mut s, b, vec![region(0.1, None)]);
+    s.faces.index.insert(a.0, &region(0.1, None).rect, unit64(&[(0, 1.0)]));
+    s.faces.index.insert(b.0, &region(0.1, None).rect, unit64(&[(0, 0.97), (2, 0.2)]));
+    // an order is started and cannot finish yet
+    let hold = s.faces.arrange.hold.clone();
+    let held = hold.lock().unwrap();
+    assert_eq!(s.execute("faces.unnamed", &json!({"wait": false})).unwrap()["ordering"], true);
+    let before = s.faces.arrange.ended;
+    s.execute("faces.enable", &json!({"enabled": false})).unwrap();
+    let off = s.execute("faces.pump", &json!({})).unwrap();
+    assert_eq!((off["active"].clone(), off["ordering"].clone(), off["ordersDone"].clone()), (json!(false), json!(true), json!(before)), "{off}");
+    drop(held);
+    // it finishes with the scan still off, and the pump says so: whoever waits for the order hears of it
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let v = s.execute("faces.pump", &json!({})).unwrap();
+        if v["ordersDone"].as_u64() > Some(before) {
+            assert_eq!((v["active"].clone(), v["ordering"].clone()), (json!(false), json!(false)), "{v}");
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "the order never finished: {v}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn an_older_order_does_not_offer_a_name_only_a_pet_region_has() {
+    let d = temp("unnamed-pet");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (a, b) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann"))]);
+    set_regions(&mut s, b, vec![region(0.1, None)]);
+    s.faces.index.insert(a.0, &region(0.1, None).rect, unit64(&[(0, 1.0)]));
+    s.faces.index.insert(b.0, &region(0.1, None).rect, unit64(&[(0, 0.97), (2, 0.2)]));
+    let offered = |r: &Value| r["faces"][0]["suggestion"]["name"].as_str().map(str::to_string);
+    let before = s.execute("faces.unnamed", &json!({})).unwrap();
+    assert_eq!(offered(&before).as_deref(), Some("Ann"), "{before}");
+
+    s.faces.arrange.fail_next = true;
+    let mut pet = region(0.6, Some("Ann"));
+    pet.kind = RegionKind::Pet;
+    set_regions(&mut s, a, vec![region(0.1, Some("Anna")), pet]);
+    let failed = s.execute("faces.unnamed", &json!({})).unwrap();
+    assert_eq!(offered(&failed), None, "no face is named Ann any more: {failed}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn an_order_kept_after_a_failed_run_does_not_offer_a_name_nobody_has_any_more() {
+    let d = temp("unnamed-failed");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (a, b) = two_photos(&s);
+    // (a pet with the person's name is not that person: it does not keep the name on offer)
+    let mut pet = region(0.6, Some("Ann"));
+    pet.kind = RegionKind::Pet;
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann")), pet]);
+    set_regions(&mut s, b, vec![region(0.1, None)]);
+    s.faces.index.insert(a.0, &region(0.1, None).rect, unit64(&[(0, 1.0)]));
+    s.faces.index.insert(b.0, &region(0.1, None).rect, unit64(&[(0, 0.97), (2, 0.2)]));
+    let offered = |r: &Value| r["faces"][0]["suggestion"]["name"].as_str().map(str::to_string);
+    let before = s.execute("faces.unnamed", &json!({})).unwrap();
+    assert_eq!(offered(&before).as_deref(), Some("Ann"), "{before}");
+
+    s.faces.arrange.fail_next = true;
+    s.execute("faces.nameFaces", &json!({"faces": [{"photo": a.0, "index": 0}], "name": "Anna"})).unwrap();
+    let failed = s.execute("faces.unnamed", &json!({})).unwrap();
+    assert_eq!((failed["total"].clone(), failed["ordering"].clone()), (json!(1), json!(false)), "the face is listed and nothing is on its way");
+    assert_eq!(offered(&failed), None, "{failed}");
+    // nothing is tried again until something changes
+    let done = s.faces.arrange.ended;
+    assert_eq!(s.execute("faces.unnamed", &json!({"wait": false})).unwrap(), failed);
+    assert!(s.faces.arrange.ended == done && !s.faces.arrange.is_running());
+    // the next change starts a run, and its order has the new name
+    set_regions(&mut s, a, vec![region(0.1, Some("Anna")), region(0.8, None)]);
+    let after = s.execute("faces.unnamed", &json!({})).unwrap();
+    assert!(after["faces"].as_array().unwrap().iter().any(|f| f["suggestion"]["name"] == "Anna"), "{after}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[test]
 fn every_scanned_face_is_shown_by_the_same_kind_of_box() {
     let d = temp("view");
@@ -673,6 +1254,93 @@ fn rename_person_rewrites_every_spelling_and_undoes() {
     assert_eq!(face_names(&s, b)[0], Some("ann".into()));
 }
 
+/// `faces.people` lists the People view's cards with the most photos first, or A to Z whatever the capitals.
+#[test]
+fn faces_people_lists_the_cards_by_photos_or_by_name() {
+    let mut s = Session::with_demo();
+    let (a, b) = two_photos(&s);
+    // zoe is in both photos, so she leads by photos; her small z checks that capitals are ignored by name
+    set_regions(&mut s, a, vec![region(0.1, Some("zoe")), region(0.5, Some("Ann"))]);
+    set_regions(&mut s, b, vec![region(0.1, Some("zoe")), region(0.5, Some("Bob"))]);
+    let names = |r: &Value| r["people"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let by_photos = s.execute("faces.people", &json!({})).unwrap();
+    assert_eq!(names(&by_photos).first().map(String::as_str), Some("zoe"), "{by_photos}");
+    assert_eq!(by_photos["people"][0]["photos"], 2);
+    let by_name = s.execute("faces.people", &json!({"sort": "name"})).unwrap();
+    assert_eq!(names(&by_name), ["Ann", "Bob", "zoe"], "{by_name}");
+    assert!(s.execute("faces.people", &json!({"sort": "age"})).is_err(), "an unknown sort is refused, not ignored");
+}
+
+#[test]
+fn faces_people_pages_can_be_retried_and_reject_a_changed_list() {
+    let mut s = Session::with_demo();
+    assert_eq!(s.execute("faces.people", &json!({})).unwrap(), json!({"people": [], "total": 0, "nextCursor": null}));
+    let (a, b) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, Some("zoe")), region(0.5, Some("Ann"))]);
+    set_regions(&mut s, b, vec![region(0.1, Some("zoe")), region(0.5, Some("Bob"))]);
+    for sort in ["photos", "name"] {
+        let all = s.execute("faces.people", &json!({"sort": sort})).unwrap();
+        let first = s.execute("faces.people", &json!({"sort": sort, "limit": 1})).unwrap();
+        let params = json!({"sort": sort, "cursor": first["nextCursor"], "limit": 2});
+        let last = s.execute("faces.people", &params).unwrap();
+        assert_eq!(s.execute("faces.people", &params).unwrap(), last, "a retry returns the same page");
+        assert!(last["nextCursor"].is_null(), "exactly two cards remained");
+        assert_eq!(first["total"], last["total"]);
+        let cards: Vec<_> = first["people"].as_array().unwrap().iter().chain(last["people"].as_array().unwrap()).cloned().collect();
+        assert_eq!(json!(cards), all["people"]);
+    }
+    let first = s.execute("faces.people", &json!({"limit": 1})).unwrap();
+    let next = json!({"cursor": first["nextCursor"]});
+    assert!(s.execute("faces.people", &json!({"sort": "name", "cursor": first["nextCursor"]})).is_err());
+    for limit in [json!(0), json!(-1), json!(1.5), json!("1")] {
+        assert!(s.execute("faces.people", &json!({"limit": limit})).is_err());
+    }
+    assert!(s.execute("faces.people", &json!({"cursor": ""})).is_err());
+    let mut other = Session::with_demo();
+    let (other_a, other_b) = two_photos(&other);
+    set_regions(&mut other, other_a, vec![region(0.1, Some("zoe")), region(0.5, Some("Ann"))]);
+    set_regions(&mut other, other_b, vec![region(0.1, Some("zoe")), region(0.5, Some("Bob"))]);
+    assert!(other.execute("faces.people", &next).is_err(), "a cursor from another in-memory library is refused");
+    set_regions(&mut s, b, vec![region(0.1, Some("Ada")), region(0.5, Some("Bob"))]);
+    assert!(s.execute("faces.people", &next).is_err(), "a changed list must start over");
+}
+
+#[test]
+fn faces_people_can_continue_after_a_name_that_exceeds_the_page_budget() {
+    let mut s = Session::with_demo();
+    let (a, _) = two_photos(&s);
+    // The first chunk's byte limit falls inside `é`. The controls expand to six bytes each on the wire.
+    let name = format!("{}é{}A", "A".repeat((1 << 20) - 1), "\u{0001}".repeat(1 << 20));
+    set_regions(&mut s, a, vec![region(0.1, Some(&name)), region(0.5, Some("Zoe"))]);
+    let first = s.execute("faces.people", &json!({"sort": "name", "limit": 1})).unwrap();
+    let cards = first["people"].as_array().unwrap();
+    assert_eq!(cards.len(), 1);
+    assert!(cards[0]["name"].is_null());
+    let name_cursor = cards[0]["nameCursor"].as_str().unwrap();
+    let fetch = |cursor: &Value| json!({"sort": "name", "cursor": cursor});
+    let last = s.execute("faces.people", &fetch(&first["nextCursor"])).unwrap();
+    assert_eq!(last["people"][0]["name"], "Zoe");
+    assert!(last["nextCursor"].is_null());
+
+    let (prefix, _) = name_cursor.rsplit_once(':').unwrap();
+    for invalid in [format!("{prefix}:{}", 1 << 20), format!("{prefix}:{}", name.len())] {
+        assert!(s.execute("faces.people", &fetch(&json!(invalid))).is_err());
+    }
+    let mut cursor = json!(name_cursor);
+    let mut fetched = String::new();
+    while !cursor.is_null() {
+        let part = s.execute("faces.people", &fetch(&cursor)).unwrap();
+        let text = part["namePart"].as_str().unwrap();
+        assert!(!text.is_empty());
+        fetched.push_str(text);
+        assert!(name.starts_with(&fetched), "name chunks must advance in order");
+        cursor = part["nextCursor"].clone();
+    }
+    assert!(fetched == name, "the name must survive paging in full");
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann")), region(0.5, Some("Zoe"))]);
+    assert!(s.execute("faces.people", &fetch(&json!(name_cursor))).is_err());
+}
+
 /// Renaming onto someone else is refused until merge is asked for; then one undo step restores both people.
 #[test]
 fn rename_person_refuses_a_merge_until_it_is_asked_for() {
@@ -722,7 +1390,7 @@ fn rename_person_covers_more_than_the_person_query_and_rejects_bad_input() {
     let regions: Vec<_> = (0..5001).map(|i| region(0.1, Some(if i == 0 { "ANN" } else { "Ann" }))).collect();
     set_regions(&mut s, a, regions);
     set_regions(&mut s, b, vec![region(0.2, Some("Ann"))]);
-    s.commit("delete", Op::SetDeleted { id: b, deleted: true }).unwrap();
+    s.commit("delete", Op::SetDeleted { id: b, deleted: true, deleted_at: None }).unwrap();
     let listed = s.execute("faces.person", &json!({"name": "Ann"})).unwrap();
     assert_eq!((listed["total"].clone(), listed["confirmed"].as_array().unwrap().len()), (json!(5001), 5000));
     let r = s.execute("faces.renamePerson", &json!({"from": "ann", "to": "Ada"})).unwrap();
@@ -736,4 +1404,152 @@ fn rename_person_covers_more_than_the_person_query_and_rejects_bad_input() {
     assert_eq!(r["photos"], 1, "the browsed photo is not another person and is not renamed");
     assert_eq!(s.catalog.photo(a).unwrap().meta.regions[0].name.as_deref(), Some("Bea"));
     assert_eq!(s.catalog.photo(local).unwrap().meta.regions[0].name.as_deref(), Some("Ada"));
+}
+
+/// Issue #5680: Convert to DNG records the DNG's size on the photo and its virtual copies, but the pixels are the raw's:
+/// their faces and the record that they were searched stay through the conversion, Undo and Redo, also when no content
+/// hash is on record (a raw a Lightroom catalog listed while it was offline).
+#[test]
+fn converting_to_dng_keeps_the_faces() {
+    for hashed in [true, false] {
+        let d = temp(if hashed { "todng-hashed" } else { "todng-hashless" });
+        let raw = d.join("shot.dng");
+        std::fs::write(&raw, super::xmp::synthetic_dng_with(None, Default::default())).unwrap();
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+        let id = s.catalog.photos().next().unwrap().id;
+        // catalogued as a NEF, so Convert to DNG takes it
+        let source = lightcraft_catalog::Source::File { path: raw.to_string_lossy().into() };
+        s.catalog.apply(Op::Relink { id, file_name: "shot.dng".into(), source, format: Some("NEF".into()), kind: None }).unwrap();
+        s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+        let copy = PhotoId(s.execute("photo.virtualCopy", &json!({})).unwrap()["ids"][0].as_u64().unwrap());
+        let rect = Rect { x0: 0.2, y0: 0.2, x1: 0.4, y1: 0.4 };
+        for p in [id, copy] {
+            if !hashed {
+                let ph = s.catalog.photo(p).unwrap().clone();
+                let content_hash = None;
+                let (preview_only, preview_checked) = (ph.preview_only.clone(), ph.preview_checked.clone());
+                let (width, height, file_size) = (ph.width, ph.height, ph.file_size);
+                s.catalog.apply(Op::SetContent { id: p, width, height, file_size, content_hash, preview_only, preview_checked }).unwrap();
+            }
+            s.faces.index.insert(p.0, &rect, vec![1.0; 64]);
+            s.faces.scanned.insert(p.0);
+        }
+        s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+        let raw_size = s.catalog.photo(id).unwrap().file_size;
+        let r = s.execute("photo.convertToDng", &json!({})).unwrap();
+        assert_eq!(r["converted"].as_array().map(Vec::len), Some(1), "{r}");
+        assert_ne!(s.catalog.photo(id).unwrap().file_size, raw_size, "the DNG's size is recorded: a content update was made");
+        let kept = |s: &Session, after: &str| {
+            for p in [id, copy] {
+                let kept = s.faces.index.get(p.0, &rect).is_some() && s.faces.scanned.contains(p.0);
+                assert!(kept, "hashed {hashed}, after {after}: photo {} keeps its faces and isn't searched again", p.0);
+            }
+        };
+        kept(&s, "the conversion");
+        for (step, back_on_raw) in [("edit.undo", true), ("edit.redo", false)] {
+            s.execute(step, &json!({})).unwrap();
+            assert_eq!(s.catalog.photo(id).unwrap().file_size == raw_size, back_on_raw, "{step} took effect");
+            kept(&s, step);
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A face that looks like a person but even more like someone else already named (two people who look alike) is not offered
+/// on that person's page: it is offered on the other one's. A face about as much like both is offered to neither.
+#[test]
+fn a_face_that_looks_more_like_someone_else_is_offered_to_them_only() {
+    let d = temp("elsewhere");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (a, b) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, Some("Paul")), region(0.5, Some("Paul Jr"))]);
+    set_regions(&mut s, b, vec![region(0.1, None), region(0.5, None)]);
+    let unit = |parts: &[(usize, f32)]| {
+        let mut v = vec![0.0f32; 64];
+        for (i, x) in parts {
+            v[*i] = *x;
+        }
+        let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        v.iter().map(|x| x / n).collect::<Vec<f32>>()
+    };
+    // Paul and Paul Jr look alike; the first unnamed face is Paul Jr's, the second Paul's
+    let (paul, junior) = (unit(&[(0, 1.0), (1, 0.6)]), unit(&[(0, 0.6), (1, 1.0)]));
+    let (like_junior, like_paul) = (unit(&[(0, 0.55), (1, 1.0)]), unit(&[(0, 1.0), (1, 0.55)]));
+    for (id, x, v) in [(a, 0.1, paul), (a, 0.5, junior), (b, 0.1, like_junior), (b, 0.5, like_paul)] {
+        s.faces.index.insert(id.0, &region(x, None).rect, v);
+    }
+    let more = |s: &mut Session, name: &str| -> Vec<u64> {
+        let r = s.execute("faces.person", &json!({"name": name})).unwrap();
+        r["more"].as_array().unwrap().iter().map(|f| f["index"].as_u64().unwrap()).collect()
+    };
+    assert_eq!(more(&mut s, "Paul"), vec![1], "Paul Jr's face, alike enough to pass the bar, is not offered to Paul");
+    assert_eq!(more(&mut s, "Paul Jr"), vec![0]);
+    // a poor face, about as much like both, is offered to neither (it would fill both pages)
+    set_regions(&mut s, b, vec![region(0.1, None), region(0.5, None), region(0.7, None)]);
+    s.faces.index.insert(b.0, &region(0.7, None).rect, unit(&[(0, 1.0), (1, 0.97)]));
+    assert_eq!(more(&mut s, "Paul"), vec![1]);
+    assert_eq!(more(&mut s, "Paul Jr"), vec![0]);
+    // someone else is judged like anyone, by the mean of their closest faces: Zed has one face even more like this one
+    // than Paul's and one nothing like it, so the face is still Paul's (judged by Zed's best face alone, it would be Zed's)
+    let near = unit(&[(0, 1.0), (1, 0.6), (2, 0.3)]);
+    let (zed_close, zed_far) = (unit(&[(0, 1.0), (1, 0.6), (2, 0.35)]), unit(&[(3, 1.0)]));
+    set_regions(&mut s, a, vec![region(0.1, Some("Paul")), region(0.5, Some("Paul Jr")), region(0.7, Some("Zed")), region(0.75, Some("Zed"))]);
+    set_regions(&mut s, b, vec![region(0.1, None), region(0.5, None), region(0.7, None), region(0.3, None)]);
+    for (id, x, v) in [(a, 0.7, zed_close), (a, 0.75, zed_far), (b, 0.3, near)] {
+        s.faces.index.insert(id.0, &region(x, None).rect, v);
+    }
+    assert_eq!(more(&mut s, "Paul"), vec![1, 3], "Zed's mean is far below Paul's score");
+    // with one face per match, Zed is judged by that close face alone, and both faces like Paul's look more like Zed's
+    s.execute("faces.matching", &json!({"topFaces": 1})).unwrap();
+    assert_eq!(more(&mut s, "Paul"), Vec::<u64>::new(), "the count chosen in Settings judges someone else too");
+    s.execute("faces.matching", &json!({"topFaces": null})).unwrap();
+    assert_eq!(more(&mut s, "Paul"), vec![1, 3]);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// With Ignore a person's odd faces on, a face of a person far from their average face (from behind, someone else named
+/// by mistake) does not bring its look-alikes onto their page: every back of a head looks like every other.
+#[test]
+fn a_persons_odd_face_brings_no_look_alikes() {
+    let d = temp("odd");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (a, b) = two_photos(&s);
+    let named = |x: f64| region(x, Some("Ann"));
+    set_regions(&mut s, a, vec![named(0.0), named(0.2), named(0.4), named(0.6), named(0.7)]);
+    set_regions(&mut s, b, vec![region(0.1, None), region(0.5, None)]);
+    let unit = |parts: &[(usize, f32)]| {
+        let mut v = vec![0.0f32; 64];
+        for (i, x) in parts {
+            v[*i] = *x;
+        }
+        let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        v.iter().map(|x| x / n).collect::<Vec<f32>>()
+    };
+    // four faces of Ann, one from behind; and two unnamed faces: another one of her, and another back of a head
+    for (id, x, v) in [
+        (a, 0.0, unit(&[(0, 1.0)])),
+        (a, 0.2, unit(&[(0, 1.0), (1, 0.1)])),
+        (a, 0.4, unit(&[(0, 1.0), (2, 0.1)])),
+        (a, 0.6, unit(&[(5, 1.0)])),
+        (a, 0.7, unit(&[(0, 1.0), (4, 0.1)])),
+        (b, 0.1, unit(&[(0, 1.0), (3, 0.2)])),
+        (b, 0.5, unit(&[(5, 1.0), (6, 0.1)])),
+    ] {
+        s.faces.index.insert(id.0, &region(x, None).rect, v);
+    }
+    let more = |s: &mut Session| -> Vec<u64> {
+        let r = s.execute("faces.person", &json!({"name": "Ann"})).unwrap();
+        r["more"].as_array().unwrap().iter().map(|f| f["index"].as_u64().unwrap()).collect()
+    };
+    // off by default: every face of hers counts, the back of a head too
+    assert_eq!(more(&mut s), vec![0, 1]);
+    // Settings ▸ Faces ▸ Ignore a person's odd faces
+    assert_eq!(s.execute("faces.matching", &json!({"skipOdd": true})).unwrap()["skipOdd"], true);
+    assert_eq!(more(&mut s), vec![0], "her face, not the other back of a head");
+    assert_eq!(s.execute("faces.matching", &json!({"skipOdd": false})).unwrap()["skipOdd"], false);
+    assert_eq!(more(&mut s), vec![0, 1]);
+    let _ = std::fs::remove_dir_all(&d);
 }

@@ -187,6 +187,27 @@ fn update_rename_delete_export_import() {
 }
 
 #[test]
+fn a_long_name_already_taken_imports_under_a_free_one() {
+    let (mut s, dir) = session("longname");
+    // longer than a file stem, so a suffix after the whole name would not reach the file name
+    let long = "x".repeat(NAME_MAX - 10);
+    let first = run(&mut s, "slideshow.templates.save", json!({"name": long}))["id"].as_str().unwrap().to_string();
+    let file = dir.join("out").join("long.json").to_string_lossy().to_string();
+    run(&mut s, "slideshow.templates.export", json!({"id": first, "path": file}));
+    let mut all = vec![first];
+    for _ in 0..2 {
+        let r = run(&mut s, "slideshow.templates.import", json!({"path": file}));
+        assert_eq!(r["renamed"], true, "{r}");
+        let id = r["id"].as_str().unwrap().to_string();
+        assert!(!all.contains(&id), "{id} is taken: {all:?}");
+        all.push(id);
+    }
+    let listed = ids(&mut s);
+    assert!(all.iter().all(|id| listed.contains(id)), "{all:?} in {listed:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn file_names_are_sanitised_and_ids_never_leave_the_folder() {
     assert_eq!(file_stem("../../etc/passwd").as_deref(), Some("______etc_passwd"));
     assert_eq!(file_stem(r"C:\x\y").as_deref(), Some("C__x_y"));

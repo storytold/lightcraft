@@ -9,7 +9,9 @@ use std::path::Path;
 pub(crate) const MAX_MEDIA_BYTES: u64 = 8 << 30;
 
 /// `O_NONBLOCK` of the platforms that have a FIFO to wait on (std has no name for it, and libc is a
-/// dev-dependency only); 0 elsewhere, where a FIFO open still waits for a writer.
+/// dev-dependency only); 0 elsewhere, where a FIFO open still waits for a writer. That means unix targets not
+/// listed (for example illumos/Solaris, AIX, and Linux on mips or sparc) get 0, so opening a FIFO that has no
+/// writer still waits there.
 #[cfg(unix)]
 const O_NONBLOCK: i32 = if cfg!(all(
     any(target_os = "linux", target_os = "android"),
@@ -46,6 +48,19 @@ pub(crate) fn open_for_read(path: impl AsRef<Path>) -> io::Result<std::fs::File>
     options.open(path)
 }
 
+/// [`open_for_read`], refusing anything but a regular file, for a caller that reads only part of it.
+pub(crate) fn open_regular(path: impl AsRef<Path>) -> io::Result<std::fs::File> {
+    let file = open_for_read(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(not_regular());
+    }
+    Ok(file)
+}
+
+fn not_regular() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, "not a regular file")
+}
+
 /// The whole of the regular file at `path`, at most `max` bytes.
 pub(crate) fn read_regular(path: impl AsRef<Path>, max: u64) -> io::Result<Vec<u8>> {
     read_open(open_for_read(path)?, max)
@@ -55,15 +70,50 @@ pub(crate) fn read_regular(path: impl AsRef<Path>, max: u64) -> io::Result<Vec<u
 pub(crate) fn read_open(file: std::fs::File, max: u64) -> io::Result<Vec<u8>> {
     let meta = file.metadata()?;
     if !meta.is_file() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+        return Err(not_regular());
     }
     if meta.len() > max {
         return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{} bytes is more than the {max} allowed", meta.len())));
     }
-    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    let mut bytes = buffer_for(meta.len())?;
     file.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max {
         return Err(io::Error::new(io::ErrorKind::InvalidData, format!("more than the {max} bytes allowed")));
+    }
+    Ok(bytes)
+}
+
+/// An empty buffer with room for `len` bytes, or an error when memory can't hold them: a failed allocation is the
+/// one file's failure, not an abort of the whole process (a large video on a 32-bit build, say).
+pub(crate) fn buffer_for(len: u64) -> io::Result<Vec<u8>> {
+    let n = memory_len(len)?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(n).map_err(|_| too_big(len))?;
+    Ok(bytes)
+}
+
+fn too_big(len: u64) -> io::Error {
+    io::Error::new(io::ErrorKind::OutOfMemory, format!("{len} bytes don't fit in memory"))
+}
+
+/// `len` as an in-memory length, or the error [`buffer_for`] gives for it.
+fn memory_len(len: u64) -> io::Result<usize> {
+    usize::try_from(len).map_err(|_| too_big(len))
+}
+
+/// `len` zero bytes, or an error when memory can't hold them. The allocator hands them over zeroed, so the pages nobody
+/// writes stay untouched, which a reserve-then-fill would not leave (it writes every page).
+pub(crate) fn zeroed(len: u64) -> io::Result<Vec<u8>> {
+    bytemuck::allocation::try_zeroed_vec(memory_len(len)?).map_err(|()| too_big(len))
+}
+
+/// Exactly `len` bytes of `reader`, read into a buffer reserved fallibly ([`buffer_for`]) and never zero-filled
+/// first; a reader that ends early is an `UnexpectedEof` error.
+pub(crate) fn read_exactly(reader: impl Read, len: u64) -> io::Result<Vec<u8>> {
+    let mut bytes = buffer_for(len)?;
+    reader.take(len).read_to_end(&mut bytes)?;
+    if (bytes.len() as u64) < len {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, format!("{} of {len} bytes read", bytes.len())));
     }
     Ok(bytes)
 }
@@ -87,6 +137,25 @@ mod tests {
             assert!(read_regular(dir.join("z"), 1 << 20).is_err());
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A file too big for memory is an error for that file; reserving its buffer must not abort the process (#5483).
+    #[test]
+    fn a_size_memory_cannot_hold_is_an_error_not_an_abort() {
+        let err = buffer_for(u64::MAX).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::OutOfMemory, "{err}");
+        assert!(buffer_for(4).unwrap().capacity() >= 4);
+    }
+
+    /// The preview planner's zeroed buffer of a file's length fails like [`buffer_for`] does, not by aborting (#5535).
+    #[test]
+    fn a_zeroed_buffer_memory_cannot_hold_is_an_error_not_an_abort() {
+        // (the second is a length an allocator can be asked for, and refuses)
+        for len in [u64::MAX, u64::MAX / 2] {
+            let err = zeroed(len).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::OutOfMemory, "{err}");
+        }
+        assert_eq!(zeroed(3).unwrap(), [0, 0, 0]);
     }
 
     /// A FIFO with no writer is refused, not waited on forever in `open`.

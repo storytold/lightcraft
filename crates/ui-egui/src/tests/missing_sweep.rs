@@ -72,7 +72,7 @@ fn answer(h: &mut Headless, rx: &Receiver<Value>) -> Value {
         if let Ok(v) = rx.try_recv() {
             return v;
         }
-        assert!(t0.elapsed() < T, "never answered");
+        assert!(t0.elapsed() < crate::headless::test_wait(T), "never answered");
         std::thread::sleep(Duration::from_millis(1));
     }
 }
@@ -201,9 +201,14 @@ fn a_check_over_changing_photos_answers_what_still_holds() {
     }
     let cat = &mut h.app.session.catalog;
     cat.apply(Op::RemovePhoto { id: PhotoId(1) }).unwrap();
-    cat.apply(Op::SetDeleted { id: PhotoId(2), deleted: true }).unwrap();
-    let relinked =
-        Op::Relink { id: PhotoId(3), file_name: "y.jpg".into(), source: Source::File { path: "/share/IMG_9998.jpg".into() }, format: None };
+    cat.apply(Op::SetDeleted { id: PhotoId(2), deleted: true, deleted_at: None }).unwrap();
+    let relinked = Op::Relink {
+        id: PhotoId(3),
+        file_name: "y.jpg".into(),
+        source: Source::File { path: "/share/IMG_9998.jpg".into() },
+        format: None,
+        kind: None,
+    };
     cat.apply(relinked).unwrap();
     cat.apply(Op::AddPhoto { photo: new_photo(PHOTOS + 1, "/share/IMG_0000x.jpg") }).unwrap();
     share.open.store(true, Ordering::SeqCst);
@@ -294,4 +299,115 @@ fn a_kept_answer_is_not_given_after_the_photos_changed() {
     let reply = answer(&mut h, &again);
     assert_eq!(reply["result"].as_array().map(Vec::len), Some(11), "{reply}");
     assert!(share.calls.load(Ordering::SeqCst) > calls);
+}
+
+#[test]
+fn find_missing_in_a_folder_is_searched_off_the_ui_thread_and_answered_when_done() {
+    let (mut h, _share) = app_on_a_slow_share(Duration::ZERO);
+    let dir = std::env::temp_dir().join(format!("lc-ui-find-control-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("IMG_0003.jpg"), b"jpg").unwrap();
+    h.app.ui.find_missing_test_delay = Some(Duration::from_millis(500));
+
+    let rx = h.send("engine.execute", json!({"command": "library.findMissing", "params": {"folder": dir.to_string_lossy(), "found": null}})).unwrap();
+    h.step();
+    assert!(rx.try_recv().is_err(), "answered while the UI thread searched");
+    assert!(h.app.tasks.is_running("Find Missing Photos"));
+
+    let reply = answer(&mut h, &rx);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["result"]["found"][0]["id"], 4, "{reply}");
+}
+
+/// A search whose share never answers ends with its ✕ although its worker doesn't: the caller hears of it, and the next
+/// search runs and finds the photo. What the first one may still bring changes nothing.
+#[test]
+fn a_search_for_missing_photos_that_is_stuck_can_be_stopped() {
+    let (mut h, _share) = app_on_a_slow_share(Duration::ZERO);
+    let dir = std::env::temp_dir().join(format!("lc-ui-find-stuck-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("IMG_0003.jpg"), b"jpg").unwrap();
+    let folder = json!({"command": "library.findMissing", "params": {"folder": dir.to_string_lossy()}});
+    let drives = json!({"command": "library.findMissingOnOtherDrives", "params": {"hash": false}});
+    for stuck in [&folder, &drives] {
+        h.app.ui.find_missing_test_delay = Some(Duration::from_secs(3600));
+        let rx = h.send("engine.execute", stuck.clone()).unwrap();
+        h.step();
+        let refused = h.send("engine.execute", folder.clone()).unwrap();
+        assert_eq!(answer(&mut h, &refused)["ok"], false, "one search at a time");
+        let row = h.app.session.activity.list().into_iter().find(|t| t.kind == "findMissing").unwrap();
+        assert!(row.cancellable, "{row:?}");
+        h.app.session.activity.cancel(row.id).unwrap();
+        let reply = answer(&mut h, &rx);
+        assert!(reply["ok"] == false && reply.to_string().contains("stopped"), "{reply}");
+        assert!(h.app.tasks.is_empty() && h.app.session.activity.list().iter().all(|t| t.kind != "findMissing"));
+    }
+    h.app.ui.find_missing_test_delay = None;
+    let rx = h.send("engine.execute", folder).unwrap();
+    let reply = answer(&mut h, &rx);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(reply["result"]["found"][0]["id"], 4, "{reply}");
+}
+
+/// `library.findMissingOnOtherDrives` over the control channel probes the drives and reads files on a worker thread,
+/// answered when it is done; meanwhile a search in a folder is refused, from the control channel and the menu alike
+/// (both leave their result in the one place a caller that waits reads).
+#[test]
+fn find_missing_on_other_drives_is_searched_off_the_ui_thread_and_answered_when_done() {
+    let (mut h, _share) = app_on_a_slow_share(Duration::ZERO);
+    h.app.ui.find_missing_test_delay = Some(Duration::from_millis(500));
+
+    let rx = h.send("engine.execute", json!({"command": "library.findMissingOnOtherDrives", "params": {"hash": false}})).unwrap();
+    h.step();
+    assert!(rx.try_recv().is_err(), "answered while the UI thread searched");
+    assert!(h.app.tasks.is_running("Find Missing Photos on Other Drives"));
+
+    let folder = h.send("engine.execute", json!({"command": "library.findMissing", "params": {"folder": "/nowhere"}})).unwrap();
+    let refused = answer(&mut h, &folder);
+    assert_eq!(refused["ok"], false, "{refused}");
+    let menu = crate::menus::run_ui_command(&mut h.app, "file.findMissing", &json!({"folder": "/nowhere"}));
+    assert!(matches!(&menu, Some(Err(e)) if e.contains("already searching")), "{menu:?}");
+
+    let reply = answer(&mut h, &rx);
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert!(reply["result"]["missing"].as_u64().is_some(), "{reply}");
+}
+
+/// A search asked for as part of an edit that ends while it runs relinks nothing and says why, in a folder and on the
+/// other drives (issue #7633).
+#[test]
+fn a_search_for_missing_photos_whose_interaction_ends_meanwhile_relinks_nothing() {
+    let (mut h, _share) = app_on_a_slow_share(Duration::ZERO);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("IMG_0003.jpg"), b"jpg").unwrap();
+    h.app.run("library.select", json!({"ids": [20]})).unwrap();
+    h.app.ui.find_missing_test_delay = Some(Duration::from_millis(50));
+    let source = |h: &Headless| h.app.session.catalog.photo(PhotoId(4)).unwrap().source.clone();
+    let before = source(&h);
+    let in_folder = json!({"folder": dir.path().to_string_lossy()});
+    for (command, params) in [("library.findMissing", in_folder), ("library.findMissingOnOtherDrives", json!({"hash": false}))] {
+        for meanwhile in [Some("develop.cancelInteraction"), Some("develop.endInteraction"), Some("develop.beginInteraction"), None] {
+            let mut params = params.clone();
+            params["interaction"] = h.app.run("develop.beginInteraction", json!({"label": "Exposure"})).unwrap()["interaction"].clone();
+            let (request, reply) = crate::control::ControlRequest::new("engine.execute", json!({"command": command, "params": params}));
+            let ctx = egui::Context::default();
+            assert!(matches!(crate::control::handle(&mut h.app, &ctx, &request), crate::control::Outcome::Later));
+            // (the search's result is applied only by `tasks::wait`)
+            if let Some(command) = meanwhile {
+                h.app.run(command, json!({})).unwrap();
+            }
+            assert!(crate::tasks::wait(&mut h.app, &ctx, T));
+            let reply = reply.try_recv().unwrap();
+            let refused = meanwhile.is_some();
+            assert_eq!(reply["ok"], !refused, "{command}, {meanwhile:?}: {reply}");
+            assert_eq!(reply["error"].as_str().is_some_and(|e| e.contains("interaction")), refused, "{command}, {meanwhile:?}: {reply}");
+            // (no other drive has the photo)
+            let relinked = !refused && command == "library.findMissing";
+            assert_eq!(source(&h) != before, relinked, "{command}, {meanwhile:?}: {reply}");
+            if relinked {
+                h.app.run("edit.undo", json!({})).unwrap();
+            }
+        }
+    }
 }

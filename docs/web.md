@@ -66,6 +66,24 @@ Cloudflare's 25 MiB per-file limit (the older Japanese-only module measured 21.8
 `CRAFT_FONTS_DIR`, the web build still works, but Chinese, Japanese, Thai, Georgian and Hebrew
 text lack glyphs.
 
+**Fonts the host adds.** A site can list more fonts in `fonts/manifest.txt` next to `index.html`, without
+rebuilding the wasm (issue #7503):
+
+```
+Vazirmatn | Regular | fonts/Vazirmatn-Regular.ttf | Arab | OFL-1.1 | fonts/OFL.txt | <sha256> | <where it is from>
+```
+
+The [hosting notes](../packaging/web/README.md#adding-fonts) describe the file.
+`lightcraft_engine::host_fonts` turns it into faces for the UI's font stack, ahead of the served craft-fonts
+faces, and `apps/lightcraft-web/src/fonts.rs` fetches it. The request starts with the app and runs while the
+library opens. The first frame waits for what is left of it, 1.5 s from the request at most: a face that arrived
+before the list was known would keep its script for the session. A face is fetched when text needs its script, with
+its sha256 as Subresource Integrity; without a valid sha256 it is fetched unchecked, as it comes from the site that
+serves the app itself. Which characters it maps is read when it arrives (`crates/ui-egui/src/host_fonts.rs`), and
+the app's own faces draw the rest. A file that isn't a font is refused there. These fonts are for the interface only:
+export watermarks and slideshow text use the embedded fonts and have no Arabic shaping (`crates/engine/src/text.rs`),
+and LightCraft has no font menus.
+
 ## Deploying: headers
 
 `cargo xtask web --serve` sends these on every response. A production server may send them too;
@@ -97,19 +115,30 @@ are the same in every version, so serve them with `Cache-Control: no-cache` (not
     the background within a frame or two, each file replaced atomically, in modification order
     (`apps/lightcraft-web/src/files.rs`). View state and UI prefs are saved every second when they
     change (a tab can close without notice).
-  - Known limitation: the browser storage has no file locks, so two tabs of the same origin open
-    the same library and the last one to write a snapshot wins (the desktop app and the CLI lock
-    a library folder: `catalog.lock`, issue #99). Use one tab at a time; a guard through the Web
-    Locks API (`navigator.locks`) is still to do.
   - `originals/<content hash>`: the bytes of every imported photo. The catalog refers to them as
-    `web/<hash>/<file name>`; the main thread keeps recently used originals in memory (≤ 768 MB)
+    `web/<hash>/<file name>`; the main thread keeps recently used originals in memory (768 MiB eviction budget)
     and loads the rest on demand (the active photo is prefetched).
-  - `thumbs/<key>.jpg` + `thumbs/index.json`: the rendered-thumbnail cache, with the desktop's
-    budget (2 GB, least recently used pruned to 80 %).
+  - `thumbs/<key>.jpg` and `thumbs/index.json` store rendered thumbnails. The cache uses the
+    desktop budget. The automatic limit starts at 2 GiB and grows with the photo count and
+    preview size. When the cache exceeds the limit, it removes the least recently used entries
+    until it reaches 80 % of the limit.
 
   A new library starts with the procedural demo photos. URL options: `?store=idb` forces
   IndexedDB, `?store=memory` keeps nothing, `?reset` deletes the stored library first (after a
   confirmation: it deletes every imported photo too).
+
+  For a temporary embedded session use `?host=parent&store=memory&workers=0` (the parameters can appear in any order).
+  Inline rendering lets the app read imported photos from memory. Default render workers cannot fetch
+  those originals without a storage backend. In a memory-only session the app keeps every
+  imported original in memory. If a new file would put the originals over 768 MiB, the app
+  skips it and keeps the earlier photos available. The notice lists up to three skipped
+  filenames and shows an ellipsis after the first 48 characters of longer names. Files with
+  identical contents count once. Keep the source files.
+  Reloading discards the temporary catalog, edits and settings. The frame takes no library Web Lock.
+  Backup and restore are unavailable. A same-origin host receives exports in a `lightcraft:save` message. For a cross-origin parent or a frame with an opaque origin, exports download instead.
+  The `lightcraft:dirty` signal tracks pending writes, flushes and save errors. Even a periodic UI
+  settings write can turn it on. Without a backend to flush those writes, it can stay on after
+  export. A false signal also gives no guarantee that temporary work will survive a reload.
 - **Keeping the library safe** (experimental: the library lives only in this browser):
   - The app asks for persistent storage (`navigator.storage.persist()`); when the browser doesn't
     grant it, a notice says the library may be evicted under storage pressure.
@@ -132,6 +161,19 @@ are the same in every version, so serve them with `Cache-Control: no-cache` (not
     library isn't opened and nothing is saved, so the stored copy stays as it was; the window says
     which file failed (issue #1507). A thumbnail index that can't be read keeps the stored
     thumbnails instead of deleting them as unindexed.
+  - If only the panel layout in `ui.json` is damaged, the app restores the other UI settings
+    and uses the default layout. If the whole file is unusable, it uses default UI settings
+    and tries to preserve the original bytes in `ui.json.corrupt-<time>` once the app is running
+    and pending catalog repairs have reached storage. The app warns in either case.
+    If a session stops before autosave, the next session reuses the newest recovery copy only
+    when its contents match `ui.json` byte for byte.
+    The recovery copy stays in browser storage. **Back Up Library…** leaves it out of the ZIP,
+    so clearing browser storage can erase the only copy.
+    UI autosave leaves the original alone for the session unless a recovery copy was verified or saved.
+    A missing or empty `ui.json` starts with default settings and no warning.
+    If the library fails to open (for example, because the catalog uses a newer format),
+    the app can still load readable UI settings but makes no recovery copy and saves no changes.
+    In an open library, catalog and view saves can continue even when UI autosave is disabled.
   - A picked or dropped photo whose bytes can't be stored is not added (it would be gone after
     a reload); a notice says why.
   - One tab at a time: the page holds a Web Lock (`navigator.locks`, `lightcraft-library`); a
@@ -169,9 +211,10 @@ are the same in every version, so serve them with `Cache-Control: no-cache` (not
 - **Embedding (`?host=parent`).** A same-origin page framing LightCraft in an `<iframe>` speaks
   to it over `postMessage`, the protocol PdfCraft, GridCraft and DeckCraft share
   (`apps/lightcraft-web/src/host.rs`, issue #2270). LightCraft posts `lightcraft:ready`
-  `{version}` once it listens (`lightcraft:failed` `{error}` if it couldn't start); the page sends
-  `lightcraft:open` `{name, bytes}` to add a photo (as one dropped on the window; `name` gives the
-  format) and `lightcraft:cmd` `{id, params}` to run a command, answered by `lightcraft:response`
+  `{version}` once it listens. LightCraft sends `lightcraft:failed` `{error}` if startup fails or it
+  refuses a `lightcraft:open`. The page sends `lightcraft:open` `{name, bytes}` to add a photo (as
+  one dropped on the window; `name` gives the format) and `lightcraft:cmd` `{id, params}` to run a
+  command, answered by `lightcraft:response`
   `{ok, value}` (no request id, as in the sibling bridges: responses come back in the order the
   commands were sent, one per `cmd` that had an id). Everything that would be downloaded (exports and the library backup; the
   preset, keyword and curve file dialogs have no web implementation yet) reaches the page as
@@ -192,6 +235,12 @@ are the same in every version, so serve them with `Cache-Control: no-cache` (not
   and LightCraft share one document, so any script on the page can drive the app and receive what it saves: use it
   only on a page you control. A photo handed in is held to the same size limit as in the iframe mode and refused
   before its bytes are copied.
+- **Handling a refused photo in either bridge.** After `lightcraft:ready`, LightCraft can also
+  send `lightcraft:failed` `{error}` when it refuses a `lightcraft:open`. This happens when the
+  file exceeds the library backup size cap, browser storage fails to save it, or adding it would
+  exceed the originals budget in a memory-only session. The `error` names the file. Show the
+  error and keep the editor open. Earlier photos remain available. The error carries
+  no request ID, so concurrent opens can be hard to tell apart.
 - **The page title names the open photo**: `<file name> — LightCraft`, with ` •` after the name while
   changes are not yet written to browser storage (`LightcraftApp::page_title`). eframe's web runner
   ignores the window title the desktop app sets, and a host that embeds the page reads this title to

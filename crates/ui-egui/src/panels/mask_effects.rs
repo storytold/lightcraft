@@ -4,12 +4,13 @@
 //! window (search, rename, update, duplicate, stars, groups, delete). Every change runs a
 //! `mask.*Effect` command.
 
+use craft::theme::TypeRole;
 use craft::ui::contract::{Props as _, Show as _, ShowContainer as _};
 use craft::ui::display::Divider;
 use craft::ui::menu::{Menu, MenuItem};
 use egui::{Sense, vec2};
 use lightcraft_develop::Mask;
-use lightcraft_engine::cmd::mask_effects::{self as fx, FIELDS, MaskEffect};
+use lightcraft_engine::cmd::mask_effects::{self as fx, FIELDS, MIXER_FIELD, MaskEffect};
 use serde_json::{Value, json};
 
 use crate::LightcraftApp;
@@ -23,13 +24,14 @@ use super::masking::controls::{Fill, Hit, measuring};
 pub fn field_label(k: &str) -> &'static str {
     match k {
         "color_hue" | "color_sat" => "Color",
+        MIXER_FIELD => "Color Mixer",
         _ => super::masking::LOCAL.iter().find(|s| s.id == k).map_or("", |s| s.label),
     }
 }
 
 /// The choices of the New Effect Preset checklist: each slider once (Color = hue + saturation).
 fn checklist() -> Vec<&'static str> {
-    FIELDS.iter().copied().filter(|k| *k != "color_hue").collect()
+    FIELDS.iter().copied().filter(|k| *k != "color_hue").chain([MIXER_FIELD]).collect()
 }
 
 /// "Exposure +0.50 · Clarity −20" — what an effect sets, for the lists.
@@ -47,6 +49,9 @@ pub fn summary(e: &MaskEffect) -> String {
             }
         })
         .collect();
+    if e.mixer.is_some() {
+        parts.push(crate::i18n::tr("Color Mixer").to_string());
+    }
     if e.with_amount {
         parts.push(format!("{} {:.0}", crate::i18n::tr("Amount"), e.adjust.amount));
     }
@@ -85,7 +90,7 @@ fn take_brush(app: &mut LightcraftApp, b: &Value) {
     let Some(b) = b.as_object() else { return };
     let f = |k: &str| b.get(k).and_then(Value::as_f64).filter(|v| v.is_finite());
     if let Some(v) = f("size") {
-        app.ui.brush_size = (v as f32).clamp(0.002, 0.5);
+        app.ui.brush_size = (v as f32).clamp(crate::state::BRUSH_SIZE.0, crate::state::BRUSH_SIZE.1);
     }
     if let Some(v) = f("feather") {
         app.ui.brush_feather = (v as f32).clamp(0.0, 100.0);
@@ -165,7 +170,14 @@ fn action(ui: &mut egui::Ui, widget: &str, text: &str, enabled: bool, flat: bool
 /// alike) and Escape or a click away closes. `body` returns whether to close it, after a choice.
 /// The open state is kept under `key` between passes, and a popover that was not drawn on the
 /// pass before comes back closed.
-fn popover(ui: &mut egui::Ui, key: egui::Id, label: &str, opener: &egui::Response, clicked: bool, mut body: impl FnMut(&mut egui::Ui) -> bool) {
+pub(super) fn popover(
+    ui: &mut egui::Ui,
+    key: egui::Id,
+    label: &str,
+    opener: &egui::Response,
+    clicked: bool,
+    mut body: impl FnMut(&mut egui::Ui) -> bool,
+) {
     use craft::ui::contract::Bind;
     use craft::ui::popover::Popover;
     use craft::ui::runtime::focus::Initial;
@@ -222,12 +234,17 @@ fn menu_rows(effects: &[MaskEffect], query: &str) -> Vec<(String, String, String
 /// The Effect menu above the mask's sliders.
 pub fn effect_row(app: &mut LightcraftApp, ui: &mut egui::Ui, mask: &Mask) {
     let t = Tokens::get(ui.ctx());
-    egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 2, bottom: 4 }).show(ui, |ui| {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    egui::Frame::NONE.inner_margin(crate::widgets::panel_margin(gap.tight, gap.row)).show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.add(egui::Label::new(egui::RichText::new(crate::i18n::tr("Effect")).font(t.font(12.0)).color(t.text_label)).selectable(false));
-            let current = fx::matching_effect(&app.session, &mask.adjust);
+            ui.add(
+                egui::Label::new(egui::RichText::new(crate::i18n::tr("Effect")).font(Tokens::role(ui, TypeRole::Label)).color(t.text_label))
+                    .selectable(false),
+            );
+            let current = fx::matching_effect(&app.session, mask);
             let label = current.as_deref().map(display_name).unwrap_or_else(|| crate::i18n::tr("Custom").to_string());
-            let r = crate::widgets::dropdown(ui, "maskEffect", &label, t.font(12.0), t.text);
+            let font = Tokens::role(ui, TypeRole::Label);
+            let r = crate::widgets::dropdown(ui, "maskEffect", &label, font, t.text);
             let clicked = r.clicked() && !measuring(ui);
             popover(ui, egui::Id::unique(("mask-effect-menu", mask.id)), "Effect", &r, clicked, |ui| {
                 if clicked {
@@ -260,6 +277,7 @@ fn menu_keys(field: &crate::text_field::TextFieldResponse, ui: &egui::Ui, rows: 
 
 /// The menu's body; whether a choice was made and the menu is to close.
 fn menu(app: &mut LightcraftApp, ui: &mut egui::Ui, mask: &Mask, current: Option<&str>) -> bool {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let t = Tokens::get(ui.ctx());
     ui.set_min_width(260.0);
     ui.set_max_width(320.0);
@@ -303,9 +321,9 @@ fn menu(app: &mut LightcraftApp, ui: &mut egui::Ui, mask: &Mask, current: Option
             if section != Some(group.as_str()) {
                 section = Some(group.as_str());
                 if !group.is_empty() {
-                    ui.add_space(4.0);
+                    ui.add_space(gap.row);
                     let heading = if group == "★ Favorites" { crate::i18n::tr("★ Favorites").to_string() } else { group.clone() };
-                    ui.label(egui::RichText::new(heading).font(t.semibold(11.5)).color(t.text_dim));
+                    ui.label(egui::RichText::new(heading).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.text_dim));
                 }
             }
             let fav = app.session.mask_effects.iter().any(|e| e.favorite && &e.name == name);
@@ -316,10 +334,10 @@ fn menu(app: &mut LightcraftApp, ui: &mut egui::Ui, mask: &Mask, current: Option
             // (rows scrolled out of view can't be clicked)
             let hit = ui.is_rect_visible(rect).then(|| Hit::new(widget, display_name(name)).fill(Fill::on_hover(t.hover, 3.0)).show_at(ui, rect));
             if current == Some(name.as_str()) {
-                ui.painter().text(rect.left_center() + vec2(4.0, 0.0), egui::Align2::LEFT_CENTER, "✓", t.font(12.0), t.accent);
+                ui.painter().text(rect.left_center() + vec2(4.0, 0.0), egui::Align2::LEFT_CENTER, "✓", Tokens::role(ui, TypeRole::Label), t.accent);
             }
             let room = rect.width() - 22.0 - if fav { 16.0 } else { 0.0 };
-            let g = crate::widgets::one_line(ui.painter(), &display_name(name), t.font(12.5), t.text, room);
+            let g = crate::widgets::one_line(ui.painter(), &display_name(name), Tokens::role(ui, TypeRole::Body), t.text, room);
             let elided = g.elided;
             ui.painter().galley(rect.left_center() + vec2(18.0, -g.size().y / 2.0), g, t.text);
             if fav {
@@ -361,7 +379,10 @@ fn menu(app: &mut LightcraftApp, ui: &mut egui::Ui, mask: &Mask, current: Option
     let mut close = false;
     if action(ui, "maskEffectMenu:reset", "Reset Sliders", true, true).clicked {
         let zero: serde_json::Map<String, Value> = FIELDS.iter().map(|k| (k.to_string(), json!(0.0))).collect();
-        let _ = app.run("mask.adjust", json!({"id": mask.id, "values": zero}));
+        if let Err(error) = app.run("mask.adjust", json!({"id": mask.id, "values": zero, "resetMixer": true})) {
+            app.toast_error(ui.ctx(), error);
+            return true;
+        }
         if let Some(tool) = fx::mask_tool(mask) {
             let _ = app.run("mask.toolEffect", json!({"tool": tool}));
         }
@@ -384,7 +405,7 @@ fn menu(app: &mut LightcraftApp, ui: &mut egui::Ui, mask: &Mask, current: Option
         close = true;
     }
     if action(ui, "maskEffectMenu:import", "Import Presets…", app.services.pick_preset_files.is_some(), true).clicked {
-        let _ = app.run("file.importPresets", json!({}));
+        let _ = app.run("file.importPresets", json!({"from": "panel"}));
         close = true;
     }
     let any = !app.session.mask_effects.is_empty();
@@ -402,7 +423,7 @@ fn preview(app: &mut LightcraftApp, mask: &Mask, name: &str) {
     let Some(d) = app.session.develop_of(id) else { return };
     let mut d = (*d).clone();
     let Some(m) = d.masks.iter_mut().find(|m| m.id == mask.id) else { return };
-    m.adjust = e.apply(&m.adjust);
+    e.apply_to(m);
     app.hover_preview = Some(crate::HoverPreview { label: crate::i18n::tr_format!("Effect: {name}", name = display_name(name)), settings: d });
 }
 
@@ -626,12 +647,12 @@ pub fn save_body(
         });
     }
     ui.label(egui::RichText::new(crate::i18n::tr("Settings to include")).color(t.text_dim));
-    let adjust = app
+    let changed = app
         .session
         .active()
         .and_then(|id| app.session.develop_of(id))
-        .and_then(|d| app.session.active_mask.and_then(|mid| d.masks.iter().find(|m| m.id == mid).map(|m| m.adjust)));
-    let changed = adjust.as_ref().map(fx::changed_fields).unwrap_or_default();
+        .and_then(|d| app.session.active_mask.and_then(|mid| d.masks.iter().find(|m| m.id == mid).map(fx::changed_mask_fields)))
+        .unwrap_or_default();
     let list = checklist();
     use craft::ui::choice::Checkbox;
     use craft::ui::contract::{FieldLayout, LabelKind, SideLabel};
@@ -703,7 +724,7 @@ pub fn save_body(
                 "Highlighted: sliders this mask changes. Sliders left out stay as they are when the preset is applied.",
             ))
             .color(t.text_dim)
-            .size(11.0),
+            .font(Tokens::role(ui, TypeRole::Caption)),
         );
         let shown =
             Checkbox::new(Bind::bound(&mut *amount)).label(crate::i18n::tr("Include Amount").to_owned()).id_salt("check:effectAmount").show(ui);
@@ -753,6 +774,7 @@ pub fn manage_body(
     new_group: &mut String,
 ) {
     let t = Tokens::get(ui.ctx());
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     ui.set_min_width(500.0);
     // effects that went away (deleted, renamed) leave the selection
     selected.retain(|n| app.session.mask_effects.iter().any(|e| &e.name == n));
@@ -771,7 +793,9 @@ pub fn manage_body(
     let q = search.trim().to_lowercase();
     let effects = app.session.mask_effects.clone();
     let mut toggle_star: Option<(String, bool)> = None;
-    let mut commit_rename: Option<(String, String)> = None;
+    // a rename the edit ended with: the name it gives, and the save the field declared (none when
+    // the name is empty or unchanged)
+    let mut commit_rename: Option<(String, Option<crate::text_field::Save>)> = None;
     egui::ScrollArea::vertical().id_salt("manageEffects").max_height(380.0).auto_shrink([false, true]).show(ui, |ui| {
         for (group, ix) in fx::menu_order(&effects) {
             let list: Vec<&MaskEffect> = ix
@@ -782,10 +806,10 @@ pub fn manage_body(
             if list.is_empty() {
                 continue;
             }
-            ui.add_space(4.0);
+            ui.add_space(gap.row);
             let heading = if group.is_empty() { crate::i18n::tr("Ungrouped").to_string() } else { group.clone() };
             let caption = format!("{heading}  ({})", list.len());
-            let galley = ui.painter().layout_no_wrap(caption.clone(), t.semibold(12.0), t.text_label);
+            let galley = ui.painter().layout_no_wrap(caption.clone(), Tokens::role(ui, TypeRole::BodyStrong), t.text_label);
             let (_, heading_rect) = ui.allocate_space(galley.size());
             let h = Hit::new(&format!("effectGroup:{group}"), caption).show_at(ui, heading_rect);
             ui.painter().galley(heading_rect.min, galley, t.text_label);
@@ -801,14 +825,23 @@ pub fn manage_body(
                         toggle_star = Some((e.name.clone(), !e.favorite));
                     }
                     if let Some((old, text)) = rename.as_mut().filter(|(old, _)| *old == e.name) {
-                        let r = crate::text_field::TextField::singleline("field:effectRename", text).width(220.0).select_on_focus(true).show(ui);
+                        // (saved if the dialog goes away mid-edit too; the commit below does the rest)
+                        let r = crate::text_field::TextField::singleline("field:effectRename", text)
+                            .width(220.0)
+                            .select_on_focus(true)
+                            .saves_with(|typed| {
+                                let to = typed.trim();
+                                (!to.is_empty() && to != old.as_str())
+                                    .then(|| crate::text_field::Save::new("mask.renameEffect", json!({"name": old, "to": to})))
+                            })
+                            .show(ui);
                         if !r.editing && r.ending.is_none() {
                             crate::text_field::focus_id(ui.ctx(), r.response.id);
                         }
                         if r.cancelled() {
                             *rename = None;
                         } else if r.committed() {
-                            commit_rename = Some((old.clone(), text.trim().to_string()));
+                            commit_rename = Some((text.trim().to_string(), r.save));
                         }
                         return;
                     }
@@ -818,7 +851,8 @@ pub fn manage_body(
                     let row = ui
                         .is_rect_visible(rect)
                         .then(|| Hit::new(&format!("effectRow:{}", e.name), display_name(&e.name)).fill(plate).selected(sel).show_at(ui, rect));
-                    let g = crate::widgets::one_line(ui.painter(), &display_name(&e.name), t.font(12.5), t.text, rect.width() - 8.0);
+                    let g =
+                        crate::widgets::one_line(ui.painter(), &display_name(&e.name), Tokens::role(ui, TypeRole::Body), t.text, rect.width() - 8.0);
                     let elided = g.elided;
                     ui.painter().galley(rect.left_center() + vec2(4.0, -g.size().y / 2.0), g, t.text);
                     let row = match row {
@@ -846,7 +880,7 @@ pub fn manage_body(
                     if !e.extra.is_empty() {
                         info += &crate::i18n::tr_format!(" · kept, not applied: {}", e.extra.keys().cloned().collect::<Vec<_>>().join(", "));
                     }
-                    ui.add(egui::Label::new(egui::RichText::new(info).color(t.text_dim).size(11.0)).truncate());
+                    ui.add(egui::Label::new(egui::RichText::new(info).color(t.text_dim).font(Tokens::role(ui, TypeRole::Caption))).truncate());
                 });
             }
         }
@@ -854,10 +888,10 @@ pub fn manage_body(
     if let Some((name, on)) = toggle_star {
         let _ = app.run("mask.favoriteEffect", json!({"name": name, "favorite": on}));
     }
-    if let Some((old, to)) = commit_rename {
+    if let Some((to, save)) = commit_rename {
         *rename = None;
-        if !to.is_empty() && to != old {
-            match app.run("mask.renameEffect", json!({"name": old, "to": to})) {
+        if let Some(save) = save {
+            match app.run(save.command, save.params) {
                 Ok(_) => *selected = vec![to],
                 Err(e) => app.toast_error(ui.ctx(), e),
             }
@@ -943,7 +977,11 @@ pub fn manage_body(
         }
     });
     if mask.is_none() {
-        ui.label(egui::RichText::new(crate::i18n::tr("Select a mask to apply or update presets.")).color(t.text_dim).size(11.0));
+        ui.label(
+            egui::RichText::new(crate::i18n::tr("Select a mask to apply or update presets."))
+                .color(t.text_dim)
+                .font(Tokens::role(ui, TypeRole::Caption)),
+        );
     }
 }
 

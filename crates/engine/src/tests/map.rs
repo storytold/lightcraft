@@ -299,7 +299,9 @@ fn a_saved_esri_source_falls_back_with_a_notice_and_is_kept() {
     s.open_library(&lib, false).unwrap();
     assert_eq!(s.cache_mb, 321);
     assert_eq!(s.map.effective_source(), crate::map::TileSource::Osm);
-    let warnings = s.take_library_warnings();
+    let notices = s.take_library_notices();
+    assert!(notices.iter().filter(|w| w.text.contains("Esri")).all(|w| w.kind == crate::library::LibraryWarningKind::MapSource), "{notices:?}");
+    let warnings: Vec<String> = notices.into_iter().map(|w| w.text).collect();
     assert_eq!(warnings.iter().filter(|w| w.contains("OpenStreetMap") && w.contains("Esri")).count(), 1, "{warnings:?}");
     assert!(warnings.iter().any(|w| w.contains("location.arcgis.com")), "the notice says where to get a key: {warnings:?}");
     // saving other preferences keeps the Esri choice in the file
@@ -374,7 +376,7 @@ fn set_gps_wraps_longitude_and_refuses_hostile_values() {
     assert_eq!(s.catalog.photo(lightcraft_catalog::PhotoId(id)).and_then(|p| p.meta.gps), Some((-33.9, -170.0)));
 }
 
-/// `photo.removeGps` (Photo ▸ Remove GPS Coordinates, a pin's menu) clears the selection's position
+/// `photo.removeGps` (Photo ▸ Metadata ▸ Remove GPS Coordinates, a pin's menu) clears the selection's position
 /// in one undo step; ids the library doesn't have are refused; `photo.clearGps` is the same command.
 #[test]
 fn remove_gps_clears_in_one_undo_step_and_refuses_unknown_ids() {

@@ -21,23 +21,29 @@ pub const MAX_CHARS: usize = 4000;
 /// UI language, so every CJK script is offered. Other script faces stay out until their layout is
 /// supported. Without craft-fonts that is Inter alone, with missing-glyph boxes for unsupported text.
 pub fn faces(craft: &'static [crate::fonts::CraftFont]) -> Vec<FontRef<'static>> {
+    faces_with_data(craft).map(|(_, font)| font).collect()
+}
+
+/// [`faces`], each with the font file it was read from.
+fn faces_with_data(craft: &'static [crate::fonts::CraftFont]) -> impl Iterator<Item = (&'static [u8], FontRef<'static>)> {
     let mut cjk: Vec<_> = crate::fonts::cjk(craft).collect();
     cjk.sort_by_key(|f| !f.is_mincho());
     let thai = crate::fonts::ui_fallback(craft, "Latn", "Regular")
         .into_iter()
         .filter(|f| f.covers("Thai") && !f.scripts.iter().any(|s| crate::fonts::is_cjk_script(s)));
-    std::iter::once(TEXT_FONT).chain(cjk.into_iter().chain(thai).map(|f| f.bytes)).filter_map(|bytes| FontRef::try_from_slice(bytes).ok()).collect()
+    std::iter::once(TEXT_FONT)
+        .chain(cjk.into_iter().chain(thai).map(|f| f.bytes))
+        .filter_map(|bytes| Some((bytes, FontRef::try_from_slice(bytes).ok()?)))
 }
 
 /// Shape a whole grapheme in one cell. CJK uses vertical origins and forms; Latin stays upright.
 /// Unlike Unicode presentation-form characters, GSUB works with BIZ UD fonts too.
-pub fn cell_glyphs(font: &FontRef<'_>, data: &harfrust::ShaperData, text: &str, vertical: bool, px: f32, left: f32, top: f32) -> Option<Vec<Glyph>> {
-    let face = harfrust::FontRef::new(font.font_data()).ok()?;
-    let mut buf = harfrust::UnicodeBuffer::new();
-    buf.push_str(text);
-    buf.set_direction(if vertical { harfrust::Direction::TopToBottom } else { harfrust::Direction::LeftToRight });
-    buf.guess_segment_properties();
-    let shaped = data.shaper(&face).build().shape(buf, harfrust::ShapeOptions::new());
+pub fn cell_glyphs(font: &FontRef<'_>, data: &harfrust::Font, text: &str, vertical: bool, px: f32, left: f32, top: f32) -> Option<Vec<Glyph>> {
+    let mut shaped = harfrust::Buffer::new();
+    shaped.push_str(text);
+    shaped.set_direction(if vertical { harfrust::Direction::TopToBottom } else { harfrust::Direction::LeftToRight });
+    shaped.guess_segment_properties();
+    harfrust::shape(&harfrust::ShaperFont::new(data), &mut shaped, harfrust::ShapeOptions::new()).ok()?;
     if shaped.glyph_infos().is_empty() {
         return None;
     }
@@ -95,13 +101,9 @@ impl TextLayout {
         // macOS file names are often decomposed (NFD); the layout below draws one glyph per char
         let composed = compose(text);
         let text = composed.as_str();
-        let fonts = faces(craft);
+        let (bytes, fonts): (Vec<_>, Vec<_>) = faces_with_data(craft).unzip();
         let latin = fonts.first()?.clone();
-        let vertical_data: Vec<_> = if vertical {
-            fonts.iter().map(|font| harfrust::FontRef::new(font.font_data()).ok().map(|face| harfrust::ShaperData::new(&face))).collect()
-        } else {
-            Vec::new()
-        };
+        let vertical_data: Vec<_> = if vertical { bytes.into_iter().map(|bytes| harfrust::Font::new(bytes, 0)).collect() } else { Vec::new() };
         let mut glyphs = Vec::new();
         let mut x = 0.0f32;
         let mut y = 0.0f32;
