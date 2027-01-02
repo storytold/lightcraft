@@ -6929,7 +6929,7 @@ fn rw2_iso_imports_from_private_tag_and_embedded_jpeg_exif() {
 }
 
 /// Rewrite the JSON header line of the smart preview at `file`.
-fn edit_smart_header(file: &Path, edit: impl FnOnce(&mut Value)) {
+pub(crate) fn edit_smart_header(file: &Path, edit: impl FnOnce(&mut Value)) {
     let bytes = std::fs::read(file).unwrap();
     let start = b"LCSP1\n".len();
     let nl = start + bytes[start..].iter().position(|b| *b == b'\n').unwrap();
@@ -9676,8 +9676,14 @@ fn copy_as_dng_compares_a_replaced_browsed_file_using_its_fresh_hash() {
         let raw = dir.join("source.orf");
         let sensor = crate::files::tests::sensor_orf();
         std::fs::write(&raw, &sensor).unwrap();
-        let (encoded, _, _) =
-            crate::cmd::convert::write_dng_with(None, &raw.to_string_lossy(), None, false, lightcraft_develop::ProcessVersion::LATEST).unwrap();
+        let (encoded, _, _) = crate::cmd::convert::write_dng_with(
+            None,
+            &raw.to_string_lossy(),
+            None,
+            false,
+            &crate::cmd::convert::DngReading::of(lightcraft_develop::ProcessVersion::LATEST),
+        )
+        .unwrap();
         let dng = std::fs::read(encoded).unwrap();
         let mut changed = lightcraft_raw::decode(&sensor).unwrap();
         crate::camera_preview::with_starting_colour(&mut changed, &sensor, lightcraft_develop::ProcessVersion::LATEST);
@@ -9728,8 +9734,14 @@ fn copy_as_dng_with_local_match(promote: bool) {
     let dir = super::TestDir::new(&format!("copy-dng-local-output-{promote}"));
     let input = dir.join("sensor.nef");
     std::fs::write(&input, crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
-    let (generated, _, _) =
-        crate::cmd::convert::write_dng_with(None, &input.to_string_lossy(), None, false, lightcraft_develop::ProcessVersion::LATEST).unwrap();
+    let (generated, _, _) = crate::cmd::convert::write_dng_with(
+        None,
+        &input.to_string_lossy(),
+        None,
+        false,
+        &crate::cmd::convert::DngReading::of(lightcraft_develop::ProcessVersion::LATEST),
+    )
+    .unwrap();
     let browsed = dir.join("browsed.dng");
     std::fs::rename(generated, &browsed).unwrap();
     let expected = std::fs::read(&browsed).unwrap();

@@ -264,6 +264,15 @@ struct RestoreSource {
 }
 
 impl RestoreSource {
+    /// What a DNG that stands in for this photo's lost one says its as-shot white is. `raw`: the hash of the raw it is made
+    /// from. A record with that hash alone was made before process V55, and so was its DNG, whatever its settings are now.
+    fn dng_reading(&self, raw: Option<&str>) -> crate::cmd::convert::DngReading {
+        if raw == Some(self.hash.as_str()) {
+            return crate::cmd::convert::DngReading::of(lightcraft_develop::ProcessVersion::V1);
+        }
+        crate::cmd::convert::DngReading { process: self.process, stands_in_for: Some(self.hash.clone()) }
+    }
+
     fn regenerate_dng(&self, input: &str, hash: &str, cancel: &std::sync::atomic::AtomicBool) -> Result<(bool, Option<RestoreCheck>), RestoreError> {
         // A modern record knows both hashes. Match its verified conversion by output.
         if self.hash != hash {
@@ -1804,13 +1813,16 @@ impl ImportJob {
                     // brings a deleted DNG back is converted anyway: that photo keeps its own settings)
                     let restored = info.content_hash.as_ref().and_then(|hash| out.regenerate.get(hash));
                     let restores = restored.is_some();
-                    let old_process = restored.and_then(|id| self.restore_sources.get(id)).map(|old| old.process);
+                    let old = restored.and_then(|id| self.restore_sources.get(id));
                     let dng = AsDng::of(
                         asked,
                         &info,
                         || !restores && self.scan_reader.uses_infrared(&path, &info, sidecar.as_ref()),
                         || !restores && self.scan_reader.uses_camera_offset(&path, &info, sidecar.as_ref()),
-                        || old_process.unwrap_or_else(|| self.scan_reader.process(&path, &info, sidecar.as_ref())),
+                        || match old {
+                            Some(old) => old.dng_reading(info.content_hash.as_deref()),
+                            None => crate::cmd::convert::DngReading::of(self.scan_reader.process(&path, &info, sidecar.as_ref())),
+                        },
                     );
                     plan.slots.push(Slot::Transfer);
                     // (transfers of one folder and name family can take each other's names, so they never run together)

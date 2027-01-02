@@ -758,7 +758,7 @@ fn proraw_tone_travels_with_the_proxy() {
     assert_eq!(back.camera_tone, Some(camera_tone));
 }
 
-/// Versions 5 and 6 only add the colour facts of a camera with measured looks, so a version 4 proxy of any other photo
+/// Versions 5 to 7 only add facts of cameras with measured looks, so a version 4 proxy of any other photo
 /// is still current, and an older one is stale for every photo.
 #[test]
 fn the_latest_encode_bump_only_stales_photos_of_cameras_with_measured_looks() {
@@ -767,7 +767,7 @@ fn the_latest_encode_bump_only_stales_photos_of_cameras_with_measured_looks() {
     for look in [true, false] {
         assert!(!header_is_stale(&head(ENCODE_VERSION_MEASURED), look, true, 123), "a current proxy");
         assert!(!header_is_stale(&head(ENCODE_VERSION_MEASURED), look, false, 123), "a current proxy");
-        assert!(header_is_stale(&head(ENCODE_VERSION_MEASURED - 1), look, true, 123), "a camera with measured looks needs version 6");
+        assert!(header_is_stale(&head(ENCODE_VERSION_MEASURED - 1), look, true, 123), "a camera with measured looks needs the latest version");
         assert!(!header_is_stale(&head(ENCODE_VERSION_PLAIN), look, false, 123), "another camera keeps its version 4 proxy");
         assert!(header_is_stale(&head(ENCODE_VERSION_PLAIN - 1), look, false, 123), "an older encoding is stale for every photo");
     }

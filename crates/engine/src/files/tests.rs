@@ -3401,6 +3401,100 @@ fn copy_as_dng_keeps_the_white_of_an_x_t4_sidecar_from_before_v55() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Copy as DNG brings a deleted photo's lost DNG back with the bytes its record has, although the photo was updated to the
+/// other side of V55 after it was written. A record from before those bytes were kept has the raw's hash alone: its DNG was
+/// written before V55.
+#[test]
+fn copy_as_dng_makes_a_lost_x_t4_dng_again_after_the_photo_changed_process() {
+    use lightcraft_develop::Process;
+    use serde_json::json;
+    for (serial, (written, now, raw_hash_only)) in
+        [(Process::V49, Process::V55, false), (Process::V55, Process::V49, false), (Process::V49, Process::V55, true)].into_iter().enumerate()
+    {
+        let what = format!("{written:?} to {now:?}, raw hash only: {raw_hash_only}");
+        let (dir, mut s, [id, _]) = x_t4_pair(&format!("lost-{serial}"));
+        change(&mut s, id, |p| p.develop = typed_white(&p.develop, written));
+        white_of(&mut s, id);
+        let card = dir.join("card");
+        std::fs::create_dir_all(&card).unwrap();
+        let raf = card.join("b.raf");
+        std::fs::write(&raf, x_t4_raf(1)).unwrap();
+        std::fs::write(card.join("b.xmp"), s.sidecar_packet_of(&s.catalog.photo(id).unwrap().clone())).unwrap();
+        let p = json!({"paths": [raf.to_string_lossy()], "mode": "copy", "destination": dir.join("dest").to_string_lossy(), "organize": "flat", "dng": true});
+        let r = s.execute("library.import", &p).unwrap();
+        let new = lightcraft_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
+        let file = |s: &crate::Session| {
+            let p = s.catalog.photo(new).unwrap();
+            let lightcraft_catalog::Source::File { path } = &p.source else { panic!("a file") };
+            (path.clone(), p.content_hash.clone().unwrap())
+        };
+        let (path, hash) = file(&s);
+        let lost = std::fs::read(&path).unwrap();
+        change(&mut s, new, |p| p.develop = typed_white(&p.develop, now));
+        if raw_hash_only {
+            change(&mut s, new, |p| {
+                p.content_hash = Some(lightcraft_preview::hash_bytes(&x_t4_raf(1)).to_string());
+                p.dng_origin = None;
+            });
+        }
+        let white = white_of(&mut s, new);
+        s.execute("photo.delete", &json!({"ids": [new.0]})).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let r = s.execute("library.import", &p).unwrap();
+        assert_eq!((&r["restored"], &r["failed"]), (&json!([new.0]), &json!([])), "{what}: {r}");
+        let (path, again) = file(&s);
+        assert!(!s.catalog.photo(new).unwrap().deleted && std::fs::read(path).unwrap() == lost, "{what}: the same DNG");
+        assert_eq!((again, white_of(&mut s, new)), (hash, white), "{what}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A smart preview from before V55 holds the earlier reading of an X-T4's as-shot white alone. It shows the photo offline as
+/// it is, and Build Smart Previews rebuilds it once the raw is back: offline, a white balance typed on V55 then starts from
+/// the white it starts from online.
+#[test]
+fn an_older_smart_preview_of_an_x_t4_raf_is_rebuilt_once_the_raf_is_back() {
+    use lightcraft_develop::Process;
+    use serde_json::json;
+    let (dir, mut s, [id, _]) = x_t4_pair("smart");
+    change(&mut s, id, |p| p.develop = typed_white(&p.develop, Process::V49));
+    let earlier = white_of(&mut s, id);
+    change(&mut s, id, |p| p.develop = typed_white(&p.develop, Process::V55));
+    let online = white_of(&mut s, id);
+    assert_ne!(earlier, online, "the two readings differ");
+
+    // the preview as LightCraft wrote it before V55
+    let loader = s.media.file_loader.clone().unwrap();
+    let inner = loader.clone();
+    s.media.file_loader = Some(Arc::new(move |path, max_edge, with| {
+        let (pixels, mut info) = inner(path, max_edge, with)?;
+        if let Some((temp, tint)) = info.earlier_as_shot.take() {
+            (info.as_shot_temp, info.as_shot_tint) = (temp, tint);
+        }
+        Ok((pixels, info))
+    }));
+    let build = |s: &mut crate::Session| s.execute("library.smartPreviews", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(build(&mut s)["built"], 1);
+    s.media.file_loader = Some(loader);
+    let preview = crate::smart::sharded_file_path(&s.media.smart_dir.clone().unwrap(), s.catalog.photo(id).unwrap());
+    crate::tests::import::edit_smart_header(&preview, |h| h["enc"] = json!(6));
+
+    let (raf, away) = (dir.join("a.raf"), dir.join("away.raf"));
+    let offline = |s: &mut crate::Session| {
+        std::fs::rename(&raf, &away).unwrap();
+        s.media.forget(id);
+        let white = white_of(s, id);
+        std::fs::rename(&away, &raf).unwrap();
+        white
+    };
+    assert_eq!(offline(&mut s), earlier, "the older preview still serves");
+    let r = build(&mut s);
+    assert_eq!((&r["refreshed"], &r["staleKept"]), (&json!(1), &json!(0)), "{r}");
+    assert_eq!(offline(&mut s), online);
+    assert_eq!(build(&mut s)["refreshed"], 0, "once");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Imports an X-T4 photo with the preset `wb`, once with a sidecar on V49 and once without (V55), and checks that it gets the
 /// white balance that applying the preset to such a photo in the library gives.
 fn import_applies_as_the_library_does(name: &str, presets: &[serde_json::Value]) {

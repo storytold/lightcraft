@@ -402,19 +402,21 @@ const FACTS_ENCODE_VERSION: u64 = 3;
 /// raises to [`JPEG_QUALITY`]); version 3 is the first to store the decoder facts in the tail;
 /// version 4 adds Apple ProRAW's profile curve for Lightroom's tone chain (process V17); version 5
 /// adds the source colour facts needed for measured camera looks, which only a camera with measured looks has
-/// (see [`ENCODE_VERSION_MEASURED`]); version 6 stores the same facts for the X-T5, whose looks came after version 5.
+/// (see [`ENCODE_VERSION_MEASURED`]); version 6 stores the same facts for the X-T5, whose looks came after version 5;
+/// version 7 stores both readings of an X-T4's as-shot white (process V55), another camera with measured looks.
 /// A stale proxy whose original is offline is kept as it is (see [`is_stale`]).
 /// Crate-visible so the look-marker test pins the marker format to it instead of to a literal.
-pub(crate) const ENCODE_VERSION: u64 = 6;
+pub(crate) const ENCODE_VERSION: u64 = 7;
 
 /// The first [`ENCODE_VERSION`] whose proxy of a photo shot on a camera with measured looks is up to date: it stores the
-/// colour facts those looks render from for every such camera (an X-T5 proxy from before 6 has none; an X-T4 one
-/// written as 5 is rebuilt too, as the check doesn't tell the cameras apart). A photo of another camera gets nothing
-/// new from versions 5 and 6, so its version 4 proxy stays current and is not rebuilt for them.
+/// colour facts those looks render from for every such camera (an X-T5 proxy from before 6 has none), and an X-T4's two
+/// as-shot whites (none before 7). The check doesn't tell the cameras apart, so each is rebuilt for the other's version
+/// too. A photo of another camera gets nothing new from versions 5 to 7, so its version 4 proxy stays current and is not
+/// rebuilt for them.
 ///
 /// **Raise this, and [`ENCODE_VERSION`] with it, when looks are added for another camera**, or its proxies (and the
 /// folders already checked) pass for current.
-const ENCODE_VERSION_MEASURED: u64 = 6;
+const ENCODE_VERSION_MEASURED: u64 = 7;
 
 /// The first [`ENCODE_VERSION`] whose proxy is up to date for every other photo (the last bump that changed the
 /// pixels or facts every photo has).
@@ -452,7 +454,8 @@ struct SmartFacts {
     raw: bool,
     as_shot_temp: f64,
     as_shot_tint: f64,
-    /// Absent in a proxy built before process V55: an offline X-T4 raw reads as it did then until its original is back.
+    /// Absent in a proxy from before encode version 7: an offline X-T4 raw reads as it did then until its original is back
+    /// and the proxy is rebuilt from it.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_fact")]
     earlier_as_shot: Option<(f64, f64)>,
     relative_wb: bool,

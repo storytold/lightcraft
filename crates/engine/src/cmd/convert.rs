@@ -60,26 +60,61 @@ pub(crate) enum CopyDngError {
     Conversion(String),
 }
 
+/// What the DNG of a copied raw says its as-shot white is, for a camera whose white is read another way from process V55.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DngReading {
+    /// The process the photo the DNG is for develops with.
+    pub(crate) process: ProcessVersion,
+    /// The content hash of the lost DNG that this one stands in for, when the deleted photo's record has it. The photo can
+    /// have been updated since that DNG was written, so the reading that gives these bytes goes before `process`'s.
+    pub(crate) stands_in_for: Option<String>,
+}
+
+impl DngReading {
+    /// The reading of a new DNG for a photo on `process`.
+    pub(crate) fn of(process: ProcessVersion) -> Self {
+        Self { process, stands_in_for: None }
+    }
+}
+
 /// The path of a verified raw copy may have been reused. Only give the resulting DNG the
-/// original raw's alias if the bytes supplied to the encoder really have that hash. `process`: the one the photo the DNG is
-/// for develops with.
+/// original raw's alias if the bytes supplied to the encoder really have that hash.
 pub(crate) fn write_dng_with(
     file_bytes: Option<&crate::merge::ByteReader>,
     path: &str,
     expected: Option<&str>,
     offset: bool,
-    process: ProcessVersion,
+    reading: &DngReading,
 ) -> std::result::Result<WrittenDng, CopyDngError> {
-    let (bytes, hash) = raw_input(file_bytes, path).map_err(CopyDngError::Conversion)?;
-    if expected.is_some_and(|h| h != hash) {
-        return Err(CopyDngError::Changed);
-    }
-    let raw = lightcraft_raw::decode(&bytes).map_err(|e| CopyDngError::Conversion(format!("{path}: {e}")))?;
+    let read = || {
+        let (bytes, hash) = raw_input(file_bytes, path).map_err(CopyDngError::Conversion)?;
+        if expected.is_some_and(|h| h != hash) {
+            return Err(CopyDngError::Changed);
+        }
+        let raw = lightcraft_raw::decode(&bytes).map_err(|e| CopyDngError::Conversion(format!("{path}: {e}")))?;
+        Ok((raw, bytes))
+    };
+    let encode = |(raw, bytes), process| encode_verified_dng(raw, bytes, path, String::new(), process).map_err(CopyDngError::Conversion);
+    let (raw, bytes) = read()?;
     if offset && camera_has_offset(&raw) {
         return Err(CopyDngError::Conversion("DNG cannot preserve the exposure offset this camera gets with the imported camera profile".into()));
     }
-    let (dng, _) = encode_verified_dng(raw, bytes, path, String::new(), process).map_err(CopyDngError::Conversion)?;
+    let lost = reading.stands_in_for.as_deref().filter(|_| crate::files::reads_white_two_ways(&raw));
+    let is = |dng: &[u8], hash: &str| lightcraft_preview::hash_bytes(dng).to_string() == hash;
+    let (mut dng, _) = encode((raw, bytes), reading.process)?;
+    if let Some(lost) = lost.filter(|lost| !is(&dng, lost)) {
+        let other = if before_v55(reading.process) { ProcessVersion::LATEST } else { ProcessVersion::V1 };
+        let (again, _) = encode(read()?, other)?;
+        if is(&again, lost) {
+            dng = again;
+        }
+    }
     write_verified_dng(path, &dng).map_err(CopyDngError::Conversion)
+}
+
+/// Whether settings on `process` read an X-T4's as-shot white as its matrices do, without V55's correction.
+fn before_v55(process: ProcessVersion) -> bool {
+    process.process() < lightcraft_develop::Process::V55
 }
 
 type WrittenDng = (String, crate::media::ProbeInfo, std::fs::File);
@@ -592,8 +627,7 @@ pub(crate) fn offset_look(s: &Session, p: &Photo) -> Option<String> {
 /// is read two ways ([`crate::files::reads_white_two_ways`]): one typed on the other side of V55. As Shot looks the same from
 /// both readings.
 fn white_look(s: &Session, p: &Photo, process: ProcessVersion) -> Option<String> {
-    let earlier = |v: ProcessVersion| v.process() < lightcraft_develop::Process::V55;
-    look_that(s, p, |d| d.wb.mode != lightcraft_develop::WbMode::AsShot && earlier(d.process) != earlier(process))
+    look_that(s, p, |d| d.wb.mode != lightcraft_develop::WbMode::AsShot && before_v55(d.process) != before_v55(process))
 }
 
 /// The first look of `p` that `uses` something: the current settings, the Before side, or a version or History step that can
