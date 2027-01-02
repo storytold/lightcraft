@@ -81,7 +81,7 @@ pub fn start(app: &mut LightcraftApp, id: &str, name: &str, album: Option<u64>) 
     if app.camera.is_some() {
         return Err("a camera is already being read".into());
     }
-    if app.scan.is_some() || app.import.is_some() {
+    if app.scan.is_some() || crate::import::importing(app) {
         return Err("an import is running".into());
     }
     // the review imports staged files: a read now could replace them or clean them away under it
@@ -156,14 +156,15 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
         } else {
             crate::i18n::tr_format!("No photos found on {name}", name = name)
         };
-        app.toast(ctx, msg);
+        let left = crate::import::unsupported_note(fetched.unsupported);
+        app.toast(ctx, std::iter::once(msg).chain(left).collect::<Vec<_>>().join(" · "));
         return;
     }
     if failed > 0 {
         let msg = unreadable();
         app.toast(ctx, msg);
     }
-    if let Err(e) = crate::import::open_staged(app, fetched.staged, fetched.folder, task.album) {
+    if let Err(e) = crate::import::open_staged(app, fetched.staged, fetched.folder, task.album, fetched.unsupported) {
         app.toast(ctx, e);
     }
 }
@@ -223,11 +224,14 @@ mod tests {
             })
             .collect();
         let folder = dir.to_string_lossy().to_string();
-        task(&mut h, "X100T", Some(Ok(Fetched { staged: files, fetched: 2, folder: folder.clone(), ..Default::default() })));
+        task(&mut h, "X100T", Some(Ok(Fetched { staged: files, fetched: 2, unsupported: 3, folder: folder.clone(), ..Default::default() })));
         assert!(h.step_until(T, |h| matches!(h.app.ui.dialog, Some(crate::state::Dialog::Import { .. }))), "no review");
         let Some(crate::state::Dialog::Import { opts }) = &h.app.ui.dialog else { panic!("no import review") };
         assert!(opts.copy && opts.move_files, "copy {} move {}", opts.copy, opts.move_files);
         assert_eq!(opts.candidates.len(), 2);
+        // Issue #7666: the clips that stayed on the camera are counted
+        assert_eq!(opts.unsupported, 3);
+        assert_eq!(crate::import::scan_note(opts).as_deref(), Some("3 files skipped (not a supported photo type)"));
         assert_eq!(opts.sources, [folder]);
         assert_eq!(crate::import::source_summary(&opts.sources), "Folder “X100T” (and its subfolders)");
         assert!(h.app.camera.is_none());
@@ -333,6 +337,11 @@ mod tests {
         task(&mut h, "X100T", Some(Ok(Fetched::default())));
         assert!(h.step_until(T, |h| h.app.camera.is_none()));
         assert_eq!(toast(&h), "No photos found on X100T");
+        // nothing but clips LightCraft can't import: they are not passed over in silence (#7666)
+        task(&mut h, "X100T", Some(Ok(Fetched { known: 3, unsupported: 2, ..Default::default() })));
+        assert!(h.step_until(T, |h| h.app.camera.is_none()));
+        let said = toast(&h);
+        assert!(said.starts_with("No new photos on X100T") && said.contains("2 files skipped"), "{said}");
     }
 
     #[test]

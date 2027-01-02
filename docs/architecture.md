@@ -13,7 +13,7 @@ L5 depends on egui, eframe, winit or rfd, and that each crate only uses lower la
 
 | Layer | Crates (lines) | Role |
 |---|---|---|
-| L0 | `geom` (1.4k), `color` (0.9k), `raster` (0.8k), `tiff` (2.0k), `fetch` (1.4k), `sysmem` (0.1k), `wincolor` (0.3k), `cameras` (1.6k) | Matrices and warps, colour spaces and transfer functions, float image buffers, TIFF/IFD read and write, pinned HTTPS model downloads, and the three crates with `unsafe` FFI: `malloc_zone_pressure_relief` (macOS) and the Win32 calls that read the window's monitor profile and identify an open file (Windows). `sysmem` also reads the memory the process may use (cgroup limits), and `cameras` makes the system calls that read PTP/MTP cameras (Windows Portable Devices, macOS ImageCaptureCore) |
+| L0 | `geom` (1.4k), `color` (0.9k), `raster` (0.8k), `tiff` (2.0k), `fetch` (1.4k), `sysmem` (0.1k), `wincolor` (0.3k), `cameras` (1.6k), `recycle` (0.4k) | Matrices and warps, colour spaces and transfer functions, float image buffers, TIFF/IFD read and write, pinned HTTPS model downloads, and the four crates with `unsafe` FFI: `sysmem` (`malloc_zone_pressure_relief` on macOS; `GlobalMemoryStatusEx`, `QueryInformationJobObject` and the thread's error mode on Windows), `wincolor` (the Win32 calls that read the window's monitor profile and identify an open file), `cameras` (the system calls that read PTP/MTP cameras: Windows Portable Devices, macOS ImageCaptureCore) and `recycle` (moves files to the Windows Recycle Bin). `sysmem` also reads the memory the process may use (cgroup and Windows job limits) |
 | L1 | `raw` (22.3k), `codecs` (7.3k), `meta` (4.3k), `develop` (2.5k), `denoise-core` (2.2k), `denoise` (2.7k), `faces` (5.3k), `scenes` (1.0k), `heif` (2.1k, optional) | Raw decoders and demosaic, DNG colour model; standard codecs and encoders; EXIF/XMP/IPTC; the non-destructive edit model and control specs; AI denoise; face detection and recognition; procedural demo photos; HEIC |
 | L2 | `pipeline` (9.8k) | The develop pipeline: scene-referred float, resolution independent; the CPU reference (oracle) for everything else |
 | L3 | `catalog` (11.0k), `gpu` (5.1k), `preview` (1.3k), `merge` (3.8k), `segment` (2.3k) | Library model and persistence; wgpu compute twin of the pipeline; thumbnail/preview cache and job pool; HDR and panorama merge; SAM 3 segmentation |
@@ -83,7 +83,7 @@ first.
 
 What these runs wait on after the build is bounded (`xtask/src/deadline.rs`, #3060). Stable libtest
 has no per-test timeout, so each test binary gets `LIGHTCRAFT_TEST_BINARY_TIMEOUT` minutes (default 90, or
-30 under a `ci --shard K/N` that splits the tests; `0` for none): timed from its start when xtask runs it (`test::run_binary`, and each binary of a `ci --shard`, built there or prebuilt, whose `--list` run before
+30 under a `ci --shard K/N` that splits the tests; `0` for none): timed from its start when xtask runs it (`test::run_binary`, each binary of the `gpu-software` step, and each binary of a `ci --shard`, built there or prebuilt, whose `--list` run before
 it gets the same limit but at most 5 minutes; `shard-map`'s runs have none), and from cargo's `Running` /
 `Doc-tests` line for it, and again from its own first `running N tests` line, when `cargo test` runs it (the
 full `ci`'s test and HEIF steps; the build before isn't bounded; cargo runs with
@@ -130,15 +130,26 @@ always cause (`HARDWARE_SKIPS` in `xtask/src/ci_report.rs`); a run that passed w
 `skipped`, with their count and reasons: tests that skip on the GPU and pass are no GPU coverage. A
 backend run's tests write to a skip log of its own (under `target/ci/runs`, which no other run truncates or
 removes); one that can't be created or read, or is gone after the run, also makes it `skipped`; a skip the tests couldn't write to the
-log is not seen. The `gpu-backends` step itself fails only when a run fails, as skips don't fail other
-steps. This is report schema 2: in schema 1, a hardware `ok` only meant that the tests passed.
+log is not seen. The `gpu-backends` step itself fails only when a run fails; its skips only mark the
+backend `skipped` (unlike `gpu-software`, below). This is report schema 2: in schema 1, a hardware `ok` only meant that the tests passed.
+
+When the probe finds only a software adapter, the `gpu-software` step reruns the workspace build's
+`lightcraft-gpu` test binaries on it with `LIGHTCRAFT_GPU_ALLOW_SOFTWARE=1`: in a full `ci`, on test
+shard 1 (with `--affected`, when `lightcraft-gpu` is affected), and with `--quick` when
+`lightcraft-gpu` changed. It fails when a test fails or records a GPU skip outside
+`SOFTWARE_ADAPTER_SKIPS` and `SOFTWARE_ADAPTER_SKIP_MODULES` (`xtask/src/ci_report.rs`), and its tests
+run with `LIGHTCRAFT_SKIP_LOG_REQUIRED=1`, so a skip that can't be logged fails its test. The report's
+`software` entry has the adapter, the result and the unexpected skips, or why there was nothing to run
+([gpu-pipeline.md](gpu-pipeline.md)).
 
 ## Revision history
 
 | Date | Change | Summary |
 |---|---|---|
+| 2027-01-02 | minor | Quality gates: the test binaries of the `gpu-software` step have the time limit too |
 | 2026-12-29 | minor | Quality gates: without pidfds a timed-out test run is killed with its whole process group, by a guard process that also ends it when xtask dies |
 | 2026-12-28 | minor | Quality gates: a `ci --shard`'s run of each test binary's `--list` has a time limit too |
+| 2026-12-28 | minor | Quality gates: the `gpu-software` step runs `lightcraft-gpu`'s tests on a software adapter when there is no other |
 | 2026-12-26 | minor | Quality gates: a `ci --hardware` run whose tests skipped on the GPU is `skipped`, not `ok` (report schema 2) |
 | 2026-11-20 | minor | Quality gates: nextest's 30-minute limit per test is in an `xtask` profile that `ci` and `xtask test` pick, so a plain `cargo nextest run` keeps nextest's defaults |
 | 2026-11-20 | minor | Quality gates: the wait for the CI slot (`LIGHTCRAFT_CI_LOCK_WAIT`) defaults to 240 minutes, room for two or three full runs queued on a shared machine |

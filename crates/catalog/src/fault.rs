@@ -1,4 +1,4 @@
-//! Fault injection for the catalog log's writer thread (tests only: nothing in the product
+//! Fault injection for the catalog log's writer thread and the export's (tests only: nothing in the product
 //! installs a hook, and with none installed a check is one uncontended lock of an empty list).
 //!
 //! A test makes the drive under one library directory slow (a hook that sleeps) or failing (a
@@ -9,13 +9,15 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-/// Where the log thread is about to touch the drive.
+/// Where the thread is about to touch the drive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
     /// Writing bytes to the log (or to the file that replaces it).
     Write,
     /// Syncing them.
     Sync,
+    /// Finding or making the library's record of exports.
+    ExportRecord,
 }
 
 /// Runs before each [`Step`] in the hooked directory: an error fails that step.
@@ -23,7 +25,7 @@ pub type Hook = Arc<dyn Fn(Step) -> io::Result<()> + Send + Sync>;
 
 static HOOKS: Mutex<Vec<(PathBuf, Hook)>> = Mutex::new(Vec::new());
 
-/// Run `hook` before every write and sync of the catalog log in `dir` (replacing an earlier one).
+/// Run `hook` before every [`Step`] in the library `dir` (replacing an earlier one).
 #[doc(hidden)]
 pub fn install(dir: &Path, hook: Hook) {
     let mut hooks = HOOKS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -55,7 +57,9 @@ pub(crate) fn on_caller(dir: &Path) -> bool {
     !dirs.is_empty() && dirs.iter().any(|d| d == dir)
 }
 
-pub(crate) fn check(dir: &Path, step: Step) -> io::Result<()> {
+/// Run the hook of `dir`, if there is one.
+#[doc(hidden)]
+pub fn check(dir: &Path, step: Step) -> io::Result<()> {
     let hook = {
         let hooks = HOOKS.lock().unwrap_or_else(PoisonError::into_inner);
         if hooks.is_empty() {

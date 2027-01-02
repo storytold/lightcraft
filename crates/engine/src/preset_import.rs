@@ -482,6 +482,11 @@ pub fn embedded_xmp(bytes: &[u8]) -> Option<String> {
 /// bundle) that isn't a container named for an app or a format (`Lightroom Classic`, `XMP`,
 /// `Mobile (DNG)`, `Develop Presets`…).
 pub fn group_from_dir(dir: &str) -> Option<String> {
+    dir.split(['/', '\\']).rev().find(|p| is_group_name(p, &[])).map(str::to_string)
+}
+
+/// Whether a single folder name can name a group, ignoring app and format words plus `extra_filler`.
+pub(crate) fn is_group_name(name: &str, extra_filler: &[&str]) -> bool {
     const FILLER: &[&str] = &[
         "lightroom",
         "lr",
@@ -524,13 +529,12 @@ pub fn group_from_dir(dir: &str) -> Option<String> {
         "contents",
         "resources",
     ];
-    let generic = |name: &str| {
-        let lower = name.to_ascii_lowercase();
-        lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).all(|w| FILLER.contains(&w) || w.chars().all(|c| c.is_ascii_digit()))
-    };
+    let lower = name.to_ascii_lowercase();
     // a macOS bundle (`Look.lmp/Contents/…`) is a file, not a group
-    let bundle = |p: &str| p.to_ascii_lowercase().ends_with(".lmp");
-    dir.split(['/', '\\']).rev().find(|p| !p.is_empty() && !generic(p) && !bundle(p)).map(str::to_string)
+    !lower.ends_with(".lmp")
+        && lower
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| !w.is_empty() && !FILLER.contains(&w) && !extra_filler.contains(&w) && !w.chars().all(|c| c.is_ascii_digit()))
 }
 
 /// The group a profile (a Look) at `inner` in a zip named `zip_stem` goes to when it names none: the group of the

@@ -110,6 +110,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("map.style5", "Map Style 5", None, ""),
     ("map.style6", "Map Style 6", None, ""),
     ("view.person", "Show Person", None, ""),
+    // the Sort menu in the People view's header
+    ("people.sort", "Sort People", None, ""),
     ("view.faceBoxes", "Face Boxes", None, "View>Loupe Overlay"),
     ("view.focusPoint", "Focus Point", Some("Alt+F"), "View>Loupe Overlay"),
     ("view.zoomToFocus", "Zoom to Focus Point", None, "View>Loupe Overlay"),
@@ -156,6 +158,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.histogram", "Histogram", Some("Cmd+Shift+H"), "Window"),
     ("view.setHistogram", "Set Histogram Mode and Channels", None, ""),
     ("view.pixelValues", "Pixel Values", None, "Window"),
+    // {add?: [x, y], move?: {point, at}, remove?: point, clear?: true}: the points pinned on the active photo
+    ("view.pixelPins", "Pinned Pixel Values", None, ""),
     ("view.vectorscope", "Vectorscope", None, "Window"),
     ("view.waveform", "Waveform", None, "Window"),
     // {scope: vectorscope | waveform}: the scope in front of the tabs under the histogram (one that is on)
@@ -206,7 +210,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.layoutImageMatte", "Layout Image Matte", None, ""),
     ("view.navigator", "Navigator", None, "Window"),
     ("panel.edit", "Edit Panel", Some("E"), "Window"),
-    ("panel.profiles", "Profile Browser", None, "Window"),
+    ("panel.profiles", "Profile Browser", Some("Alt+Shift+P"), "Window"),
     ("panel.crop", "Crop & Geometry", Some("C"), "Window"),
     ("panel.remove", "Remove", Some("H"), "Window"),
     ("panel.masking", "Masking", Some("M"), "Window"),

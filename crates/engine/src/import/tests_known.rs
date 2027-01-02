@@ -33,8 +33,8 @@ fn a_scan_knows_the_library_photos_of_the_files_it_found() {
     assert_eq!((as_found.path.as_str(), as_found.existing, as_found.duplicate.as_deref()), ("/pics/007/b.jpg", Some(id.0), Some("path")));
     assert_eq!((as_found.format.as_str(), as_found.width, as_found.height, as_found.file_size), (p.format.as_str(), p.width, p.height, p.file_size));
     assert!(library_files(&c, &[]).is_empty());
-    // two photos of one file (a virtual copy): the later one is the one named, as a table of the
-    // whole library named it
+    // two photos of one file, neither a virtual copy of the other: the later one is the one named,
+    // as a table of the whole library named it
     let mut c = c;
     let copy = c.alloc_photo_id();
     c.apply(Op::AddPhoto { photo: Box::new(Photo::new(copy, Source::File { path: "/pics/007/a.jpg".into() }, "a.jpg", "JPEG", 6, 4, "2026-01-02")) })
@@ -85,11 +85,50 @@ fn a_scan_knows_who_has_the_contents_it_probed() {
     // (the content of /pics/006/a.jpg, which /pics/007/c.jpg has too; and one nobody has)
     let shared = format!("{:032x}", 6 * 3);
     let nobody = format!("{:032x}", 999_999);
-    let known = library_hashes(c.photos(), [shared.as_str(), nobody.as_str()].into_iter());
+    let known = library_hashes(&c, c.photos(), [shared.as_str(), nobody.as_str()].into_iter());
     assert_eq!(known.len(), 1);
     let whole: HashMap<String, PhotoId> = c.photos().filter_map(|p| p.content_hash.clone().map(|h| (h, p.id))).collect();
     assert_eq!(known.get(&shared), whole.get(&shared));
     assert!(matches!(&c.photo(known[&shared]).unwrap().source, Source::File { path } if path == "/pics/007/c.jpg"));
+}
+
+/// Given photos with one content of which some are in Recently Deleted, when the review and an import that restores such
+/// photos look the content up, then both name one in use, whichever of them is the later one.
+#[test]
+fn a_photo_in_use_is_named_before_a_deleted_one_with_its_content() {
+    // each photo: deleted, the one it is a virtual copy of, converted from the raw with the content (or having it itself)
+    let (used, deleted) = ((false, None, false), (true, None, false));
+    let copy_of = |i: usize| (false, Some(i), false);
+    let converted = (false, None, true);
+    let cases = [
+        (vec![used, deleted], 0),
+        (vec![deleted, used], 1),
+        (vec![used, deleted, copy_of(1)], 0),
+        (vec![deleted, copy_of(0), used], 2),
+        (vec![converted, deleted], 0),
+        (vec![deleted, converted], 1),
+        (vec![(true, None, true), converted], 1),
+    ];
+    for (photos, expected) in cases {
+        let mut s = Session::new();
+        let mut added: Vec<PhotoId> = Vec::new();
+        for (n, (gone, original, from_raw)) in photos.iter().enumerate() {
+            let id = s.catalog.alloc_photo_id();
+            let path = format!("/pics/{}.jpg", original.unwrap_or(n));
+            let mut p = Photo::new(id, Source::File { path }, "a.jpg", "JPEG", 6, 4, "2026-01-01");
+            p.content_hash = Some(if *from_raw { format!("output-{n}") } else { "content".into() });
+            p.dng_origin = from_raw.then(|| Box::new(("content".into(), format!("output-{n}"))));
+            (p.deleted, p.copy_of) = (*gone, original.map(|i| added[i]));
+            s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+            added.push(id);
+        }
+        let review = library_hashes(&s.catalog, s.catalog.photos(), ["content"].into_iter());
+        assert_eq!(review.get("content"), Some(&added[expected]), "review of {photos:?}");
+        let opts = ImportOptions { mode: ImportMode::Add, on_deleted: OnDeleted::Restore, ..ImportOptions::default() };
+        let mut job = ImportJob::new(&mut s, opts).unwrap();
+        job.prepare_files(Vec::new(), &std::sync::atomic::AtomicBool::new(false));
+        assert_eq!(job.by_hash.get("content"), Some(&Some(added[expected])), "import of {photos:?}");
+    }
 }
 
 /// Given a session with a library, when an import is set up, then no table of the library is

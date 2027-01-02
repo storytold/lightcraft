@@ -1,4 +1,5 @@
 use super::{LibraryProblem, LightcraftApp, UiState};
+use lightcraft_engine::catalog::safe_file::{write_atomic, write_atomic_if_unchanged};
 use lightcraft_ui_egui::panels::library_problem::{Launch, remember_default_library};
 
 /// Where the system keeps monitor profiles, for the Choose Profile dialog to start in: the user's
@@ -60,11 +61,19 @@ type LoadedPrefs = (Option<UiState>, Option<String>, bool, bool);
 /// `ui.json.corrupt-<unix time>` first, so the next save can't lose the library location in it;
 /// one that can't be read at all is not written this session (`keep_file`).
 ///
-/// A `--memory` session reads the settings (so it looks like the user's app) but writes nothing
-/// (issue #164), so a damaged file is left as it is there, not set aside.
-pub(crate) fn load_prefs(in_memory: bool) -> LoadedPrefs {
+/// A `--memory` session or a startup error dialog reads the settings but leaves a damaged file as
+/// it is (issue #164). Sets the UI language from the saved choice, with the system language for Auto.
+pub(crate) fn load_prefs(read_only: bool) -> LoadedPrefs {
+    use lightcraft_ui_egui::i18n;
+    if let Some(language) = i18n::locale_from_tags(&sys_locale::get_locales().collect::<Vec<_>>()) {
+        i18n::set_default_language(language);
+    }
     let Some(path) = prefs_path() else { return (None, None, false, false) };
-    load_prefs_at(&path, !in_memory)
+    let loaded = load_prefs_at(&path, !read_only);
+    if let Some(ui) = &loaded.0 {
+        i18n::set_language(ui.language);
+    }
+    loaded
 }
 
 pub(crate) fn load_prefs_at(path: &std::path::Path, set_aside_damaged: bool) -> LoadedPrefs {
@@ -104,29 +113,6 @@ pub(crate) fn load_prefs_at(path: &std::path::Path, set_aside_damaged: bool) -> 
             (None, Some(msg), kept.is_err(), false)
         }
     }
-}
-
-/// Write `bytes` to `path` atomically: a temp file, fsynced, renamed over it (a crash or a full
-/// disk leaves the old file or the new one, never a truncated one).
-pub(crate) fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    let tmp = path.with_extension("json.tmp");
-    let written = (|| {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()
-    })();
-    if let Err(e) = written {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    std::fs::rename(&tmp, path)?;
-    if let Some(dir) = path.parent()
-        && let Ok(d) = std::fs::File::open(dir)
-    {
-        let _ = d.sync_all();
-    }
-    Ok(())
 }
 
 /// Saves `ui.json` (app settings, incl. the library to open at launch): as soon as the library
@@ -238,6 +224,7 @@ impl PrefsWriter {
             lightcraft_ui_egui::docking::validate(workspace)?;
         }
         let bytes = lightcraft_ui_egui::docking::encode_prefs(ui).map_err(|e| e.to_string())?;
+        // (the file as read for a migration, and the bytes made from it)
         let migration = if bytes == self.written {
             if !self.migration {
                 return Ok(());
@@ -252,13 +239,21 @@ impl PrefsWriter {
                 self.migration = false;
                 return Ok(());
             }
-            migration
+            migration.map(|migrated| (current, migrated))
         } else {
             None
         };
         path.parent()
             .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| write_atomic(&path, migration.as_deref().unwrap_or(&bytes)))
+            .and_then(|()| match &migration {
+                // A migration is made from that read: a save that waits for another program's open file goes on only
+                // while the file still is what was read. If another instance saved meanwhile, this one stops, keeps
+                // `self.migration` and reads the file again at the next save.
+                Some((current, migrated)) => {
+                    write_atomic_if_unchanged(&path, migrated, &mut || std::fs::read(&path).is_ok_and(|now| now == *current))
+                }
+                None => write_atomic(&path, &bytes),
+            })
             .map_err(|e| format!("saving the app settings failed: {e}"))?;
         self.migration = false;
         self.written = bytes;

@@ -472,3 +472,27 @@ fn a_word_holding_nul_never_runs_over_two_fields() {
     }
     assert_eq!(shown(&c, "c\0d"), vec![2], "a field's own NUL is still found");
 }
+
+#[test]
+fn text_rule_follows_a_copy_name_through_promotion_and_undo() {
+    let mut c = Catalog::new();
+    let (original, copy) = (PhotoId(1), PhotoId(2));
+    for id in [original, copy] {
+        let mut p = Photo::new(id, Source::Demo { scene: 1 }, "portrait.jpg", "JPEG", 4, 3, "t");
+        if id == copy {
+            p.copy_of = Some(original);
+            p.copy_name = Some("cerulean".into());
+        }
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    let filter = text_rule("contains", "cerulean");
+    assert_eq!(c.count(&filter), 1);
+    let undo = c.apply(c.delete_permanently_ops(original)).unwrap();
+    assert_eq!(c.count(&filter), 0);
+    let mut loaded_while_promoted = c.clone();
+    assert_eq!(loaded_while_promoted.count(&filter), 0);
+    for catalog in [&mut c, &mut loaded_while_promoted] {
+        catalog.apply(undo.clone()).unwrap();
+        assert_eq!(catalog.count(&filter), 1);
+    }
+}

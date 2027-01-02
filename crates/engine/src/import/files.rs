@@ -105,6 +105,8 @@ pub struct Expansion {
     pub unreadable: usize,
     /// Links whose target metadata could not be read (an error other than `NotFound`); they are still listed.
     pub inaccessible: usize,
+    /// Entries left out because they couldn't be examined ([`crate::walk::Walked::unexamined`]).
+    pub unexamined: usize,
     /// Files found inside the folders walked that are not a supported type (see [`is_supported`]),
     /// not counting XMP sidecars, which the import reads with their photos. A file named directly
     /// is attempted whatever its extension and is never counted here.
@@ -189,6 +191,7 @@ fn expand_filtered(
             out.truncated |= w.truncated;
             out.unreadable = out.unreadable.saturating_add(w.unreadable);
             out.inaccessible = out.inaccessible.saturating_add(w.inaccessible);
+            out.unexamined = out.unexamined.saturating_add(w.unexamined);
             out.unsupported = out.unsupported.saturating_add(w.skipped.saturating_sub(sidecars));
             out.files.extend(w.files.into_iter().map(|f| f.to_string_lossy().to_string()));
         } else {
@@ -404,13 +407,16 @@ pub(crate) enum Seen {
     At {
         is_file: bool,
         len: u64,
+        locked: bool,
+        /// When it was modified, since the Unix epoch ([`ProbeInfo::file_modified_stamp`]).
+        modified: Option<std::time::Duration>,
     },
 }
 
 /// [`Seen`] of `path` from the file system.
 fn stat_file(path: &str) -> Seen {
     match std::fs::metadata(path) {
-        Ok(m) => Seen::At { is_file: m.is_file(), len: m.len() },
+        Ok(m) => Seen::At { is_file: m.is_file(), len: m.len(), locked: super::is_locked(&m), modified: crate::files::modified_stamp(&m) },
         Err(_) => Seen::Gone,
     }
 }
@@ -530,7 +536,7 @@ pub(super) fn browsed_files_changed(files: &[(&str, u64)], cancel: &std::sync::a
                 return BrowsedFile::Unchanged;
             }
             match seen.next() {
-                Some(Seen::At { is_file: true, len }) if len != *recorded => BrowsedFile::Changed,
+                Some(Seen::At { is_file: true, len, .. }) if len != *recorded => BrowsedFile::Changed,
                 Some(Seen::Unchecked) | None => BrowsedFile::Unchecked,
                 Some(_) => BrowsedFile::Unchanged,
             }
@@ -1018,10 +1024,10 @@ mod prepared_tests {
             }
             together.fetch_max(active.load(Relaxed), Relaxed);
             active.fetch_sub(1, Relaxed);
-            Seen::At { is_file: true, len: p.trim_start_matches("file-").parse().unwrap_or(u64::MAX) }
+            Seen::At { is_file: true, len: p.trim_start_matches("file-").parse().unwrap_or(u64::MAX), locked: false, modified: None }
         });
         assert!(together.load(Relaxed) >= 2, "the files were asked about one at a time");
-        let lens: Vec<Seen> = (0..6).map(|len| Seen::At { is_file: true, len }).collect();
+        let lens: Vec<Seen> = (0..6).map(|len| Seen::At { is_file: true, len, locked: false, modified: None }).collect();
         assert_eq!(seen, lens, "the answers keep the order of the files");
     }
 
