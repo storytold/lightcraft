@@ -55,6 +55,10 @@
   tries to learn it from what little contrast there is. A photo whose camera JPEG doesn't clearly match the raw still
   opens as before, and so do photos that already got their look from the JPEG (issue #7557).
 
+### Every color label has its own name
+- Two color labels can no longer get the same name. A file stores only the label's name, so a photo with one of them
+  could come back from its file with the other color. Edit Label Names now says so and stays open (#7716).
+
 ### Exported photos keep their color label
 - A photo exported with its metadata now carries its color label as well as its stars, so other apps and a later import
   show both. Before, the label was left out (#7714). AVIF files still carry only the stars.

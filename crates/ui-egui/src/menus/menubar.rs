@@ -1368,6 +1368,7 @@ fn says_why_it_refused(app: &LightcraftApp, id: &str) -> bool {
             | "file.restoreLibrary"
             | "dialog.trashFiles"
             | "photo.restore"
+            | "label.applySet"
     ) || id == "photo.delete" && trash_files::local_delete(app)
 }
 
