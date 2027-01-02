@@ -93,6 +93,8 @@ fn save_delete_library_reimport_restores_edits() {
     s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.8})).unwrap();
     s.execute("develop.set", &json!({"control": "effects.clarity", "value": 25})).unwrap();
     s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    let mask = s.develop_of(id).unwrap().masks[0].id;
+    s.execute("develop.curve", &json!({"channel": "blue", "points": [[0.0, 0.1], [0.5, 0.6], [1.0, 1.0]], "mask": mask})).unwrap();
     let edited = s.catalog.photo(id).unwrap().clone();
     let r = s.execute("photo.saveMetadataToFile", &json!({})).unwrap();
     assert_eq!(r["written"][0], src.join("dune.xmp").to_string_lossy().as_ref(), "{r}");
@@ -110,6 +112,7 @@ fn save_delete_library_reimport_restores_edits() {
     let p = s.catalog.photos().find(|p| p.file_name == "dune.png").unwrap().clone();
     assert_eq!(p.develop, edited.develop, "develop settings restored exactly");
     assert_eq!(p.develop.masks.len(), 1);
+    assert_eq!(p.develop.masks[0].curve.blue.len(), 3, "the mask's local Curve");
     assert_eq!((p.rating, p.flag, p.label), (4, Flag::Pick, Some(ColorLabel::Blue)));
     assert_eq!(p.meta.title, "Dune");
     assert_eq!(p.meta.caption, "Evening light");
@@ -120,6 +123,168 @@ fn save_delete_library_reimport_restores_edits() {
     assert!(plain.develop.is_unedited() && plain.rating == 0);
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// The sidecar `text` as a LightCraft version without mask Curves and section eyes saves it after `edit`: it read
+/// `lc:settings` without them, and replaces what it owns.
+fn saved_by_a_version_without_mask_curves(text: &str, rating: i8, edit: impl Fn(&mut serde_json::Value)) -> String {
+    let mut settings: serde_json::Value = serde_json::from_str(&lightcraft_meta::parse_xmp(text).unwrap().lc_settings.unwrap()).unwrap();
+    for mask in settings["masks"].as_array_mut().unwrap() {
+        let mask = mask.as_object_mut().unwrap();
+        mask.remove("curve");
+        mask.remove("disabled_sections");
+    }
+    edit(&mut settings);
+    let metadata = lightcraft_meta::Metadata { rating: Some(rating), ..Default::default() };
+    let fresh = lightcraft_meta::write_xmp_lc(&metadata, &[("settings", &settings.to_string()), ("flag", "none")]);
+    let owned: Vec<&str> = crate::sidecar::OWNED.iter().copied().filter(|p| !p.starts_with("lcKeep:")).collect();
+    let rules = lightcraft_meta::MergeRules { owned: &owned, owned_if_present: crate::sidecar::OWNED_IF_STATED };
+    lightcraft_meta::merge_xmp(text, &fresh, rules).unwrap()
+}
+
+/// A LightCraft version without mask Curves drops them from `lc:settings` when it saves a sidecar this one wrote: the
+/// copy it leaves alone gives them back to their masks, and only to those.
+#[test]
+fn mask_curves_outlive_a_save_by_a_version_without_them() {
+    let src = temp_dir("mask-curve-older");
+    let xmp = src.join("dune.xmp");
+    write_png(&src.join("dune.png"), 1);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.join("dune.png").to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    for kind in ["radial", "linear", "radial"] {
+        s.execute("mask.add", &json!({"kind": kind})).unwrap();
+    }
+    s.execute("photo.saveMetadataToFile", &json!({})).unwrap();
+    assert!(!std::fs::read_to_string(&xmp).unwrap().contains("lcKeep"), "nothing more is written without a mask Curve");
+    for mask in s.develop_of(id).unwrap().masks.iter().take(2).map(|m| m.id).collect::<Vec<_>>() {
+        s.execute("develop.curve", &json!({"channel": "blue", "points": [[0.0, 0.1], [0.5, 0.6], [1.0, 1.0]], "mask": mask})).unwrap();
+    }
+    let second = s.develop_of(id).unwrap().masks[1].id;
+    s.execute("mask.sectionEnabled", &json!({"id": second, "section": "curve", "enabled": false})).unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({})).unwrap();
+    let edited = s.develop_of(id).unwrap();
+    let ours = std::fs::read_to_string(&xmp).unwrap();
+
+    // its save of a rating, read here
+    let older = saved_by_a_version_without_mask_curves(&ours, 3, |_| {});
+    std::fs::write(&xmp, &older).unwrap();
+    let read = s.execute("photo.readMetadataFromFile", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().rating, 3, "{read}");
+    assert_eq!(s.develop_of(id).unwrap(), edited, "{read}");
+
+    // its other edits stay: a deleted mask's curve goes with it, a mask that only took over its id has none
+    let parse = |text: &str| {
+        let sc = crate::sidecar::parse_sidecar(text, crate::crs::Target::Rendered).unwrap();
+        let Some(crate::sidecar::DevelopPatch::Full(d)) = sc.develop else { panic!("no lc:settings") };
+        (d.masks.iter().map(|m| m.curve.blue.len()).collect::<Vec<_>>(), sc.warnings)
+    };
+    let deleted = saved_by_a_version_without_mask_curves(&ours, 3, |v| drop(v["masks"].as_array_mut().unwrap().remove(0)));
+    assert_eq!(parse(&deleted), (vec![3, 0], vec![]));
+    let replaced = saved_by_a_version_without_mask_curves(&ours, 3, |v| v["masks"][0]["components"] = v["masks"][1]["components"].clone());
+    let (curves, warnings) = parse(&replaced);
+    assert_eq!(curves, [0, 3, 0]);
+    assert_eq!(warnings.iter().flat_map(|w| w.fields.clone()).collect::<Vec<_>>(), ["Mask Curve"], "and it says so");
+
+    // a curve reset here is gone from the copy too
+    for mask in edited.masks.iter().map(|m| m.id) {
+        s.execute("curve.reset", &json!({"mask": mask})).unwrap();
+    }
+    s.execute("photo.saveMetadataToFile", &json!({})).unwrap();
+    assert!(!std::fs::read_to_string(&xmp).unwrap().contains("lcKeep"));
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A LightCraft version without Whole Photo masks couldn't read an `lc:settings` that names one, and would replace all
+/// of it on its next save: the sidecar holds a shape it knows, over the whole photo, which is read back as Whole Photo.
+#[test]
+fn whole_photo_masks_outlive_a_save_by_a_version_without_them() {
+    use lightcraft_develop::MaskShape;
+    let src = temp_dir("whole-photo-older");
+    let xmp = src.join("dune.xmp");
+    write_png(&src.join("dune.png"), 1);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.join("dune.png").to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.7})).unwrap();
+    s.execute("mask.add", &json!({"kind": "wholePhoto"})).unwrap();
+    s.execute("mask.adjust", &json!({"values": {"exposure": 0.5}})).unwrap();
+    s.execute("mask.addComponent", &json!({"kind": "radial", "op": "subtract"})).unwrap();
+    s.execute("mask.addComponent", &json!({"kind": "wholePhoto", "op": "intersect"})).unwrap();
+    let mask = s.develop_of(id).unwrap().masks[0].id;
+    s.execute("develop.curve", &json!({"channel": "blue", "points": [[0.0, 0.1], [1.0, 1.0]], "mask": mask})).unwrap();
+    // a gradient someone made as large as the one written for Whole Photo, which has to stay a gradient
+    s.execute("mask.addComponent", &json!({"kind": "radial", "op": "add", "rx": 200_000.0, "ry": 300_000.0, "angle": 17.0})).unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({})).unwrap();
+    let edited = s.develop_of(id).unwrap();
+    let large = &edited.masks[0].components.last().unwrap().shape;
+    assert!(matches!(large, MaskShape::Radial { rx, ry, angle, .. } if (*rx, *ry, *angle) == (200_000.0, 300_000.0, 17.0)), "{large:?}");
+    let ours = std::fs::read_to_string(&xmp).unwrap();
+
+    // only shapes that version has, and what was written for Whole Photo covers wide and tall photos
+    let written = lightcraft_meta::parse_xmp(&ours).unwrap().lc_settings.unwrap();
+    assert!(!written.contains("wholePhoto"), "{written}");
+    let older: lightcraft_develop::DevelopSettings = serde_json::from_str(&written).unwrap();
+    for (w, h) in [(600, 100), (100, 600)] {
+        let frame = lightcraft_pipeline::geometry::Frame::new(w, h, &older, true);
+        let shape = &older.masks[0].components[0].shape;
+        let alpha = lightcraft_pipeline::masks::shape_alpha_without_guide(shape, &frame, w, h, 0.0, None).unwrap();
+        assert!(alpha.data.iter().all(|a| *a == 1.0), "{shape:?} on {w}×{h}");
+    }
+
+    // its save of a rating, read here: by this library and by one that imports the folder anew
+    std::fs::write(&xmp, saved_by_a_version_without_mask_curves(&ours, 3, |_| {})).unwrap();
+    let read = s.execute("photo.readMetadataFromFile", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().rating, 3, "{read}");
+    assert_eq!(s.develop_of(id).unwrap(), edited, "{read}");
+    let mut fresh = Session::new().with_fs();
+    fresh.execute("library.import", &json!({"paths": [src.join("dune.png").to_string_lossy()]})).unwrap();
+    assert_eq!(fresh.develop_of(only(&fresh)).unwrap(), edited);
+
+    // the gradient moved there still covers the photo; resized, inverted or with another feather it is a gradient
+    let first = |name: &str, value: serde_json::Value| {
+        let text = saved_by_a_version_without_mask_curves(&ours, 3, |v| v["masks"][0]["components"][0]["shape"][name] = value.clone());
+        let sc = crate::sidecar::parse_sidecar(&text, crate::crs::Target::Rendered).unwrap();
+        let Some(crate::sidecar::DevelopPatch::Full(d)) = sc.develop else { panic!("no lc:settings") };
+        d.masks[0].components[0].shape.clone()
+    };
+    assert_eq!(first("center", json!({"x": 0.9, "y": 0.1})), MaskShape::WholePhoto);
+    assert!(matches!(first("rx", json!(0.3)), MaskShape::Radial { .. }));
+    assert!(matches!(first("invert", json!(true)), MaskShape::Radial { .. }));
+    assert!(matches!(first("feather", json!(0.0)), MaskShape::Radial { .. }));
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+#[test]
+fn mask_mixer_survives_an_older_sidecar_save_and_clears_on_reset() {
+    use lightcraft_develop::Mixer;
+
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    let mask = s.execute("mask.add", &json!({"kind": "radial"})).unwrap()["activeMask"].clone();
+    let mut mixer = Mixer::default();
+    mixer.orange.sat = 42.0;
+    s.execute("mask.setColorSection", &json!({"id": mask, "section": "mixer", "value": mixer})).unwrap();
+    s.execute("mask.sectionEnabled", &json!({"id": mask, "section": "mixer", "enabled": false})).unwrap();
+    let packet = |s: &Session| crate::sidecar::sidecar_packet(s.catalog.photo(id).unwrap(), &s.catalog);
+    let ours = packet(&s);
+    let old = saved_by_a_version_without_mask_curves(&ours, 3, |v| {
+        v["masks"][0].as_object_mut().unwrap().remove("mixer");
+    });
+    let read = crate::sidecar::parse_sidecar(&old, crate::crs::Target::Rendered).unwrap();
+    let Some(crate::sidecar::DevelopPatch::Full(edited)) = read.develop else { panic!("no lc:settings") };
+    assert_eq!(read.rating, Some(3));
+    assert_eq!(edited.masks[0].mixer, mixer);
+    assert!(!edited.masks[0].section_enabled("mixer"));
+
+    s.execute("mask.adjust", &json!({"id": mask, "values": {}, "resetMixer": true})).unwrap();
+    let fresh = packet(&s);
+    let owned = crate::sidecar::owned_properties(&fresh, false, false);
+    let rules = lightcraft_meta::MergeRules { owned: &owned, owned_if_present: crate::sidecar::OWNED_IF_STATED };
+    let reset = lightcraft_meta::merge_xmp(&old, &fresh, rules).unwrap();
+    assert!(!lightcraft_meta::parse_xmp(&reset).unwrap().properties.contains_key("lcKeep:maskMixers"));
 }
 
 #[test]
@@ -861,7 +1026,7 @@ fn write_turned_jpeg(path: &Path, packet: Option<&str>) {
 }
 
 /// [`write_turned_jpeg`]'s photo turned by Exif orientation `orientation` instead.
-fn write_oriented_jpeg(path: &Path, orientation: lightcraft_meta::Orientation, packet: Option<&str>) {
+pub(crate) fn write_oriented_jpeg(path: &Path, orientation: lightcraft_meta::Orientation, packet: Option<&str>) {
     let img = lightcraft_raster::Rgba8::from_fn(32, 24, |x, y| [(x * 7) as u8, (y * 9) as u8, 90, 255]);
     let exif = lightcraft_meta::write_exif(&lightcraft_meta::Metadata { orientation: Some(orientation), ..Default::default() });
     let meta = lightcraft_codecs::EncodeMeta { exif: Some(&exif), xmp: packet, ..Default::default() };
@@ -1381,10 +1546,20 @@ pub(crate) fn synthetic_dng_with(xmp: Option<&str>, metadata: lightcraft_meta::M
     synthetic_dng_of(w, h, "RGGB", data, xmp, metadata)
 }
 
-/// A synthetic Bayer DNG for denoise and cache tests.
+/// A synthetic DNG for denoise and cache tests: a Bayer layout by name, `"X-Trans"`, or the 36 letters of a 6 × 6 layout.
 pub(crate) fn synthetic_dng_of(w: usize, h: usize, cfa: &str, data: Vec<u16>, xmp: Option<&str>, metadata: lightcraft_meta::Metadata) -> Vec<u8> {
     use lightcraft_raw::*;
-    let cfa = Cfa::bayer(cfa).unwrap();
+    let cfa = match cfa {
+        "X-Trans" => Cfa::xtrans(),
+        c if c.len() == 36 => Cfa {
+            width: 6,
+            height: 6,
+            pattern: c.bytes().map(|b| b"RGB".iter().position(|&v| v == b).unwrap() as u8).collect(),
+            origin_x: 0,
+            origin_y: 0,
+        },
+        c => Cfa::bayer(c).unwrap(),
+    };
     let raw = RawImage {
         format: RawFormat::Dng,
         width: w,
@@ -1708,7 +1883,7 @@ fn jpeg_xmp_packet(rating: i8, title: &str) -> String {
     lightcraft_meta::write_xmp(&lightcraft_meta::Metadata { rating: Some(rating), title: Some(title.into()), ..Default::default() }, None)
 }
 
-fn write_jpeg_xmp(path: &Path, packet: &str) -> Vec<u8> {
+pub(crate) fn write_jpeg_xmp(path: &Path, packet: &str) -> Vec<u8> {
     let img = lightcraft_raster::Rgba8::from_fn(32, 24, |x, y| [(x * 7) as u8, (y * 9) as u8, 90, 255]);
     let meta = lightcraft_codecs::EncodeMeta { xmp: Some(packet), ..Default::default() };
     let bytes = lightcraft_codecs::encode_jpeg(&lightcraft_codecs::EncodeImage::rgba8(&img), 90, Default::default(), &meta).unwrap();
@@ -2838,6 +3013,35 @@ fn external_edit_copy_is_stacked() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An Auto Sync drag open on the active photo is committed before any copy is rendered, so the recipient that is listed
+/// first gets a copy of the look it has now: a second Edit In of it renders the same bytes (the copy already there).
+#[test]
+fn external_edit_commits_an_auto_sync_drag_before_the_first_copy() {
+    let dir = temp_dir("extedit-sync-drag");
+    let mut s = Session::new().with_fs();
+    let mut import = |name: &str, seed: u8| {
+        let src = dir.join(name);
+        write_png(&src, seed);
+        s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+        s.active().unwrap()
+    };
+    let source = import("source.png", 9);
+    let recipient = import("recipient.png", 40);
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": -1.0})).unwrap();
+    s.execute("library.select", &json!({"ids": [recipient.0, source.0], "active": source.0})).unwrap();
+    s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    s.execute("develop.beginInteraction", &json!({"label": "Exposure"})).unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.0})).unwrap();
+    let r = s.execute("photo.editExternal", &json!({"ids": [recipient.0, source.0]})).unwrap();
+    assert!(s.interaction.is_none(), "the drag is committed");
+    assert_eq!(s.develop_of(recipient).unwrap().light.exposure, 1.0, "Auto Sync carried it");
+    let first = r["copies"][0]["id"].as_u64().unwrap();
+    assert_eq!(r["copies"][0]["original"].as_u64(), Some(recipient.0));
+    let again = s.execute("photo.editExternal", &json!({"ids": [recipient.0]})).unwrap();
+    assert_eq!(again["id"].as_u64(), Some(first), "the first copy already holds the recipient's look: {again}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Edit In on a destination that supplies no file ID (some Windows volumes), with hard links or without: the copy is
 /// still written (it used to be, as a temp file renamed into place), and a second one gets another name rather than
 /// replacing the first.
@@ -3505,7 +3709,7 @@ fn dngs_of_raws_without_colour_matrices_carry_the_colour_they_open_with() {
             crate::export::Disk::with_exists(&|_| false),
         )
         .unwrap();
-        let (converted, _, _) = crate::cmd::convert::write_dng_with(None, &path.to_string_lossy(), None).unwrap();
+        let (converted, _, _) = crate::cmd::convert::write_dng_with(None, &path.to_string_lossy(), None, false).unwrap();
         for (how, dng) in [("export", exported), ("convert", std::fs::read(&converted).unwrap())] {
             let back = lightcraft_raw::decode(&dng).unwrap();
             assert!(back.color.color_matrix[0].is_some() && back.color.illuminant[0] != 0, "{model} {how}: {:?}", back.color);
@@ -4219,4 +4423,86 @@ fn reading_metadata_refuses_a_virtual_copy_and_still_reads_its_master() {
     assert_eq!(r["failed"][0]["error"], saved["failed"][0]["error"], "{r} / {saved}");
     assert!(r["failed"][0]["error"].as_str().is_some_and(|e| e.contains("virtual copy")), "{r}");
     let _ = std::fs::remove_dir_all(&src);
+}
+
+#[test]
+fn undoing_promotion_invalidates_a_completed_metadata_read() {
+    use crate::cmd::xmp::{read_apply, read_files, read_plan, read_probe};
+
+    let src = temp_dir("read-undone-promotion");
+    write_png(&src.join("lone.png"), 7);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let master = only(&s);
+    s.execute("photo.rate", &json!({"ids": [master], "rating": 3})).unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [master]})).unwrap();
+    let copy = PhotoId(s.execute("photo.virtualCopy", &json!({"ids": [master], "name": "Independent"})).unwrap()["ids"][0].as_u64().unwrap());
+    s.execute("photo.rate", &json!({"ids": [copy], "rating": 5})).unwrap();
+    s.execute("photo.deletePermanently", &json!({"ids": [master]})).unwrap();
+    assert_eq!(s.catalog.photo(copy).unwrap().copy_of, None);
+
+    let plan = read_plan(&s, &json!({"ids": [copy]})).unwrap();
+    let files = read_files(read_probe(&s).as_ref(), &plan, &std::sync::atomic::AtomicBool::new(false), &|_| {});
+    s.execute("edit.undo", &json!({})).unwrap();
+    let result = s.execute_fn("photo.readMetadataFromFile", |s| read_apply(s, files)).unwrap();
+    assert_eq!(result["read"], json!([]));
+    assert_eq!(result["failed"][0]["id"], copy.0);
+    assert!(result["failed"][0]["error"].as_str().unwrap().contains("changed while"));
+    let copy = s.catalog.photo(copy).unwrap();
+    assert_eq!((copy.copy_of, copy.copy_name.as_deref(), copy.rating), (Some(master), Some("Independent"), 5));
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+#[test]
+fn undo_and_redo_reconcile_only_unchanged_copy_family_packets() {
+    for packet_state in ["unchanged", "external", "missing"] {
+        let src = temp_dir(&format!("copy-handoff-{packet_state}"));
+        write_png(&src.join("lone.png"), 7);
+        let sidecar = src.join("lone.xmp");
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+        let original = only(&s);
+        s.execute("photo.rate", &json!({"ids": [original], "rating": 3})).unwrap();
+        s.execute("develop.set", &json!({"ids": [original], "control": "light.exposure", "value": 0.5})).unwrap();
+        let copy = PhotoId(s.execute("photo.virtualCopy", &json!({"ids": [original]})).unwrap()["ids"][0].as_u64().unwrap());
+        s.execute("photo.rate", &json!({"ids": [copy], "rating": 5})).unwrap();
+        s.execute("develop.set", &json!({"ids": [copy], "control": "light.exposure", "value": 1.5})).unwrap();
+        s.xmp.auto_write = true;
+        s.execute("photo.deletePermanently", &json!({"ids": [original]})).unwrap();
+        s.execute("develop.set", &json!({"ids": [copy], "control": "light.exposure", "value": 2.0})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        let packet_settings = || {
+            let sc = crate::sidecar::parse_sidecar(&std::fs::read_to_string(&sidecar).unwrap(), crate::crs::Target::Rendered).unwrap();
+            let Some(crate::sidecar::DevelopPatch::Full(d)) = sc.develop else { panic!("no LightCraft settings in the packet") };
+            (sc.rating, d.light.exposure)
+        };
+        assert_eq!(packet_settings(), (Some(5), 1.5));
+        match packet_state {
+            "external" => {
+                let packet = lightcraft_meta::write_xmp(&lightcraft_meta::Metadata { rating: Some(2), ..Default::default() }, None);
+                std::fs::write(&sidecar, &packet).unwrap();
+                s.execute("edit.undo", &json!({})).unwrap();
+                assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), packet);
+            }
+            "missing" => {
+                std::fs::remove_file(&sidecar).unwrap();
+                s.execute("edit.undo", &json!({})).unwrap();
+                assert!(!sidecar.exists());
+            }
+            _ => {
+                s.execute("edit.undo", &json!({})).unwrap();
+                assert_eq!(packet_settings(), (Some(3), 0.5));
+                s.execute("edit.redo", &json!({})).unwrap();
+                assert_eq!(packet_settings(), (Some(5), 1.5));
+                s.execute("edit.undo", &json!({})).unwrap();
+                let read = s.execute("photo.readMetadataFromFile", &json!({"ids": [original]})).unwrap();
+                assert_eq!(read["read"][0]["id"], original.0);
+                assert_eq!(s.catalog.photo(original).unwrap().rating, 3);
+                assert_eq!(s.develop_of(original).unwrap().light.exposure, 0.5);
+            }
+        }
+        assert_eq!(s.catalog.photo(copy).unwrap().rating, 5);
+        assert_eq!(s.develop_of(copy).unwrap().light.exposure, 1.5);
+        let _ = std::fs::remove_dir_all(src);
+    }
 }

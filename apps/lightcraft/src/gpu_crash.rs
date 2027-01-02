@@ -19,7 +19,9 @@ pub(crate) fn window_files(in_memory: bool) -> window_gpu::Files {
 }
 
 /// Written while the GPU compute device is created, removed once that returned
-/// (`lightcraft_gpu::backend::set_init_marker`). Not with `LIGHTCRAFT_NO_PREFS` (tests, scripts).
+/// (`lightcraft_gpu::backend::set_init_marker`); still there after a quit while a creation that
+/// passed its time limit was stuck in the driver (#3068). Not with `LIGHTCRAFT_NO_PREFS` (tests,
+/// scripts).
 fn gpu_marker_path() -> Option<std::path::PathBuf> {
     if std::env::var_os("LIGHTCRAFT_NO_PREFS").is_some() {
         return None;
@@ -28,7 +30,8 @@ fn gpu_marker_path() -> Option<std::path::PathBuf> {
 }
 
 /// Arm the GPU crash sentinel; if the previous launch left it behind (it died inside the GPU
-/// driver while creating the device), the notice to show — GPU rendering then starts off.
+/// driver while creating the device, or was quit while a creation that passed its time limit was
+/// still in the driver), the notice to show — GPU rendering then starts off.
 ///
 /// A `--memory` session writes nothing (issue #169): it neither arms the sentinel — which would
 /// create the settings folder — nor removes a marker it finds. It still honours one, so the GPU
@@ -51,7 +54,7 @@ pub(crate) fn gpu_crash_check_at(marker: Option<std::path::PathBuf>, in_memory: 
 
 pub(crate) fn gpu_crash_notice(what: &str) -> String {
     format!(
-        "LightCraft closed unexpectedly while using the GPU last time ({what}), so GPU rendering is now off and photos render on the CPU. \
+        "LightCraft closed unexpectedly, or was closed while the graphics driver was still setting up the GPU, last time ({what}), so GPU rendering is now off and photos render on the CPU. \
          To try the GPU again, turn on Settings → Performance → Use the GPU for rendering; to try another graphics backend, start LightCraft with \
          LIGHTCRAFT_GPU_BACKEND=dx12, vulkan or off (see docs/gpu-pipeline.md → Troubleshooting)."
     )
@@ -184,6 +187,41 @@ fn older_amd_notice(card: &str) -> String {
     )
 }
 
+thread_local! {
+    // Active only on the thread running the window. The first known device loss counts even
+    // if another panic is caught during cleanup. The caller still checks the escaped panic.
+    static WINDOW_PANIC: std::cell::Cell<(bool, Option<std::time::Instant>)> = const { std::cell::Cell::new((false, None)) };
+}
+
+/// Catch the window runner's panic and time a reported loss at the hook, before logging and
+/// unwinding. Keep the existing panic reporters, including when this process has no log file.
+pub(crate) fn catch_window_panic<T>(run: impl FnOnce() -> T) -> (std::thread::Result<T>, Option<std::time::Instant>) {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let at = std::time::Instant::now();
+            WINDOW_PANIC.with(|capture| {
+                if capture.get() == (true, None) && lost_device_panic(info.payload(), lightcraft_engine::gpu::window_device_lost()).is_some() {
+                    capture.set((true, Some(at)));
+                }
+            });
+            previous(info);
+        }));
+    });
+    WINDOW_PANIC.with(|capture| {
+        let outer = capture.replace((true, None));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+        let (_, at) = capture.replace(outer);
+        (result, at)
+    })
+}
+
+/// The renderer is unwinding from a panic that the window's hook recognized as device loss.
+pub(crate) fn window_loss_panicking() -> bool {
+    WINDOW_PANIC.with(|capture| capture.get().1.is_some())
+}
+
 /// Why the window's renderer panicked, when it was on a lost GPU device (issue #1337): wgpu-core
 /// unwraps `Err(Lost)` in `PendingWrites::activate` after a driver reset, before any device-lost
 /// callback runs, so the panic message is the only sign. Issue #5566: on Linux/Vulkan egui-wgpu
@@ -268,7 +306,7 @@ pub(crate) fn gpu_lost_restart_check() -> Option<String> {
 pub(crate) const RAPID_REPEAT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// The window lost its GPU again right after a restart that was itself made for a lost GPU.
-/// `running_for`: how long this process has run.
+/// `running_for`: the interval from process start to the first report of this loss.
 pub(crate) fn lost_again_too_soon(restarted_after_loss: bool, running_for: std::time::Duration) -> bool {
     restarted_after_loss && running_for < RAPID_REPEAT
 }

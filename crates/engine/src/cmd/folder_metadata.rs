@@ -43,13 +43,12 @@
 //!   has read, auto-write or not (`Session::skip_auto_write`, as `photo.readMetadataFromFile`
 //!   does, issue #934); [`FolderMetadataJob::finish`] must therefore run inside a command.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::task::Poll;
 use std::time::Duration;
 
-use lightcraft_catalog::{Filter, Op, Photo, PhotoId, Sort, Source};
+use lightcraft_catalog::{Filter, Photo, PhotoId, Sort, Source};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, cmd, str_param};
@@ -108,12 +107,12 @@ enum Step {
     Done,
 }
 
-/// The sidecar of a photo, read: the op, where it was read from and its warnings. `None`: there is none.
-type SidecarOp = Option<(Op, PathBuf, Vec<crate::import::ImportWarning>)>;
+/// The sidecar of a photo, read, with what a look at its original found. `None`: there is none.
+type SidecarRead = Option<(PacketRead, OriginalProbe)>;
 
 /// Why a photo is left unread when it was edited, or updated in the background, after its sidecar was read.
 pub(crate) const CHANGED_WHILE_READ: &str =
-    "the photo changed while the folder was being read (an edit, or an update made in the background): read it again";
+    "the photo changed while the folder was being read (an edit, an update made in the background, or another sidecar became its own): read it again";
 
 /// Whether the catalog says the same of the photo's file in `a` and `b` (a reload in between changes this).
 pub(crate) fn same_file_facts(a: &Photo, b: &Photo) -> bool {
@@ -134,11 +133,16 @@ fn fetch_on_worker(
         .name("lc-folder-read".into())
         .spawn(move || {
             let stamp = FileStamp::read(&path);
-            let read = acquire_packet(&photo, lookup, lookup.region_frame);
-            let probe = match &read {
-                Ok(Some(read)) => OriginalProbe::for_packet(read, probes.0.as_ref(), probes.1.as_ref(), known),
-                _ => OriginalProbe::default(),
-            };
+            // (a panic is this photo's error, which the job goes on after)
+            let (read, probe) = crate::guard::catch("reading the photo's metadata", || {
+                let read = acquire_packet(&photo, lookup, lookup.region_frame);
+                let probe = match &read {
+                    Ok(Some(read)) => OriginalProbe::for_packet(read, probes.0.as_ref(), probes.1.as_ref(), known),
+                    _ => OriginalProbe::default(),
+                };
+                (read, probe)
+            })
+            .unwrap_or_else(|e| (Err(e), OriginalProbe::default()));
             // (nobody is left to tell when the job was stopped or dropped meanwhile)
             let _ = send.send(Fetched { stamp, read, probe });
         })
@@ -162,18 +166,16 @@ enum Naming {
     Read(Vec<SidecarLookup>),
 }
 
-/// A photo read: its catalog entry as it was then, and what came of the file. The op is dropped
-/// at [`FolderMetadataJob::finish`] when the photo is no longer that entry.
+/// A photo read: its catalog entry as it was then, and what came of the file. [`FolderMetadataJob::finish`] makes the ops
+/// of it, unless the photo is no longer that entry: they also write its virtual copies when the file has changed, and
+/// those may be edited until then (#7445).
 struct Read {
     id: PhotoId,
     photo: Arc<Photo>,
-    op: Op,
-    from: String,
-    /// What reading its sidecar had to say; reported only when the read is committed.
-    warnings: Vec<crate::import::ImportWarning>,
-    /// The sidecar named a profile made for another camera, so the photo kept its own: counted as `keptOwnProfile` by
-    /// the command that commits the read, not by the pump that happened to read the file.
-    kept_own_profile: bool,
+    /// Where its sidecar was looked for.
+    lookup: SidecarLookup,
+    packet: PacketRead,
+    probe: OriginalProbe,
 }
 
 /// How long a background job may wait without a `folder.metadataPump` before the next folder command ends it:
@@ -181,12 +183,13 @@ struct Read {
 const IDLE_LIMIT: Duration = Duration::from_secs(60);
 
 /// Whether the photo is still as it was when its sidecar was read, as far as that read goes: the fields a read of a
-/// sidecar sets are as they were, and the photo is in the library and has the file it had. Any other change (the
+/// sidecar sets are as they were, and the photo is in the library with the same source and copy ownership. Any other change (the
 /// engine's own bookkeeping, such as a focus scan or an as-shot white balance read) leaves the read valid.
 pub(crate) fn unchanged_for_read(now: &Arc<Photo>, then: &Arc<Photo>) -> bool {
     Arc::ptr_eq(now, then)
         || (now.in_library()
             && now.source == then.source
+            && now.copy_of == then.copy_of
             && now.rating == then.rating
             && now.flag == then.flag
             && now.label == then.label
@@ -219,7 +222,6 @@ pub struct FolderMetadataJob {
     reads: Vec<Read>,
     /// The next photo's files, being read for a paced read.
     probing: Option<Probing>,
-    warnings: Vec<crate::import::ImportWarning>,
     failed: Vec<Value>,
 }
 
@@ -275,7 +277,6 @@ impl FolderMetadataJob {
             backups: Vec::new(),
             reads: Vec::new(),
             probing: None,
-            warnings: Vec::new(),
             failed: Vec::new(),
         })
     }
@@ -286,6 +287,12 @@ impl FolderMetadataJob {
         if let Some(then) = web_time::Instant::now().checked_sub(IDLE_LIMIT + Duration::from_secs(1)) {
             self.last_active = then;
         }
+    }
+
+    /// The photos read so far that keep XMP text (their packet's, or their probe's) for [`Self::finish`].
+    #[cfg(test)]
+    pub(crate) fn texts_kept(&self) -> Vec<PhotoId> {
+        self.reads.iter().filter(|r| r.packet.has_text() || r.probe.has_text()).map(|r| r.id).collect()
     }
 
     /// The photos the folder held when the job was planned.
@@ -365,14 +372,10 @@ impl FolderMetadataJob {
                     let lookup = lookups.get(self.next).copied().unwrap_or_else(|| s.sidecar_lookup(id));
                     let photo = s.catalog.photo(id).cloned();
                     let Poll::Ready(read) = self.read_sidecar(s, id, lookup, paced) else { return Step::Waiting };
-                    // (the read noted it for the running command; take it back: it counts when the read is committed)
-                    let kept = s.take_kept_own_profile();
-                    for other in kept.iter().filter(|k| **k != id) {
-                        s.note_kept_own_profile(*other);
-                    }
                     match (read, photo) {
-                        (Ok(Some((op, from, warnings))), Some(photo)) => {
-                            self.reads.push(Read { id, photo, op, from: from.display().to_string(), warnings, kept_own_profile: kept.contains(&id) });
+                        (Ok(Some((mut packet, mut probe))), Some(photo)) => {
+                            packet.drop_spent_text(&photo, &mut probe);
+                            self.reads.push(Read { id, photo, lookup, packet, probe });
                         }
                         (Ok(_), None) | (Ok(None), _) => self.failed.push(json!({"id": id.0, "error": "no XMP sidecar or embedded XMP"})),
                         (Err(e), _) => self.failed.push(json!({"id": id.0, "error": e.to_string()})),
@@ -390,8 +393,8 @@ impl FolderMetadataJob {
     /// hashed where it may have changed ([`OriginalProbe::of`]; a changed file is reloaded, so that
     /// the frame and the pixels agree). A paced read does all of the file work on one worker: the packet
     /// (a raw without a sidecar is read whole for it), the orientation of the file and the probe, and
-    /// the step merges what the worker brought, reading nothing again. `Pending` while the worker works.
-    fn read_sidecar(&mut self, s: &Session, id: PhotoId, lookup: SidecarLookup, paced: bool) -> Poll<Result<SidecarOp>> {
+    /// what the worker brought is merged at the end, reading nothing again. `Pending` while the worker works.
+    fn read_sidecar(&mut self, s: &Session, id: PhotoId, lookup: SidecarLookup, paced: bool) -> Poll<Result<SidecarRead>> {
         let photo = s.catalog.photo(id);
         let fetched = match self.probing.take() {
             None => None,
@@ -400,8 +403,10 @@ impl FolderMetadataJob {
                     self.probing = Some(probing);
                     return Poll::Pending;
                 }
-                // (the worker died: do the read here, as a plain one does)
-                Err(TryRecvError::Disconnected) => None,
+                // (another worker would most likely end the same way, again and again)
+                Err(TryRecvError::Disconnected) => {
+                    return Poll::Ready(Err(EngineError::Other("reading the photo's files stopped before it was done".into())));
+                }
                 Ok(fetched) => {
                     // what was read no longer says what the file or the catalog holds
                     let stale = photo.is_none_or(|now| {
@@ -455,15 +460,12 @@ impl FolderMetadataJob {
                 (read, found)
             }
         };
-        match read {
-            Ok(Some(read)) => Poll::Ready(s.sidecar_packet_op(id, read, found).map(Some)),
-            Ok(None) => Poll::Ready(Ok(None)),
-            Err(e) => Poll::Ready(Err(e)),
-        }
+        Poll::Ready(read.map(|read| read.map(|read| (read, found))))
     }
 
     /// Ends the job: a read commits what it read as one undo step, except for a photo that was
-    /// edited, deleted or moved since its file was read (it goes to `failed`). The result is
+    /// edited, deleted or moved since its file was read, or whose own sidecar is another one now (the naming preference
+    /// changed, or a file that owns the shared one was imported): it goes to `failed`. The result is
     /// `{total, done, cancelled, written, merged, backups, failed}` for a save and
     /// `{total, done, cancelled, read, failed, warnings?}` for a read.
     pub fn finish(mut self, s: &mut Session) -> Result<Value> {
@@ -473,31 +475,35 @@ impl FolderMetadataJob {
             Direction::Read => {
                 let mut ops = Vec::new();
                 let mut read = Vec::new();
-                let mut kept = Vec::new();
-                for r in std::mem::take(&mut self.reads) {
-                    if s.catalog.photo(r.id).is_some_and(|now| unchanged_for_read(now, &r.photo)) {
-                        ops.push(r.op);
-                        if r.kept_own_profile {
-                            kept.push(r.id);
-                        }
-                        self.warnings.extend(r.warnings);
-                        read.push(json!({"id": r.id.0, "from": r.from}));
-                    } else {
+                let mut sources = Vec::new();
+                let mut warnings = Vec::new();
+                let reads = std::mem::take(&mut self.reads);
+                let lookups = s.sidecar_lookups(&reads.iter().map(|r| r.id).collect::<Vec<_>>());
+                for (r, lookup) in reads.into_iter().zip(lookups) {
+                    let current = r.lookup == lookup
+                        && s.catalog.photo(r.id).is_some_and(|now| unchanged_for_read(now, &r.photo) && same_file_facts(now, &r.photo));
+                    if !current {
                         self.failed.push(json!({"id": r.id.0, "error": CHANGED_WHILE_READ}));
+                        continue;
+                    }
+                    match s.sidecar_packet_op(r.id, r.packet, r.probe) {
+                        Ok((op, from, said)) => {
+                            ops.push(op);
+                            warnings.extend(said);
+                            read.push(json!({"id": r.id.0, "from": from.display().to_string()}));
+                            sources.push((r.id, from));
+                        }
+                        Err(e) => self.failed.push(json!({"id": r.id.0, "error": e.to_string()})),
                     }
                 }
                 if !ops.is_empty() {
-                    s.commit_keeping_wb("Read Metadata from Files", Op::Batch { ops })?;
-                    // the photos of this read that kept their own profile are said by the command that commits it
-                    for id in kept {
-                        s.note_kept_own_profile(id);
-                    }
+                    s.commit_sidecar_reads("Read Metadata from Files", ops, &sources)?;
                     // the sidecars just read are not written back (see the module docs)
                     s.skip_auto_write = true;
                 }
                 let mut r = json!({"read": read, "failed": self.failed});
-                if !self.warnings.is_empty() {
-                    r["warnings"] = serde_json::to_value(&self.warnings).unwrap_or_default();
+                if !warnings.is_empty() {
+                    r["warnings"] = serde_json::to_value(&warnings).unwrap_or_default();
                 }
                 r
             }

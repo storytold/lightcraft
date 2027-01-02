@@ -389,6 +389,28 @@ fn label_names_set_undo_and_replay() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Files store only a label's name, so two labels can't share one: also not a colour's own name, in another case, or
+/// through a set saved by an older version. Names that only trade places are fine.
+#[test]
+fn two_labels_never_get_the_same_name() {
+    use lightcraft_catalog::ColorLabel;
+    let mut s = Session::new();
+    let set = |s: &mut Session, names: serde_json::Value| s.execute("label.setNames", &json!({"names": names}));
+    for taken in [json!({"blue": "Red"}), json!({"blue": " rED "}), json!({"green": "Sélection", "blue": "SÉLECTION"})] {
+        assert!(set(&mut s, taken.clone()).is_err(), "{taken}");
+        assert!(ColorLabel::ALL.iter().all(|l| s.catalog.custom_label_name(*l).is_none()), "{taken}: nothing changed");
+    }
+    set(&mut s, json!({"blue": "Red", "red": "Blue"})).unwrap();
+    assert_eq!(s.catalog.label_from_name("red"), Some(ColorLabel::Blue));
+    assert!(set(&mut s, json!({"red": null})).is_err(), "Red's own name is Blue's now");
+    s.label_sets.push(crate::cmd::manage::LabelSet { name: "Old".into(), names: ["Same", "", "", "", "same"].map(str::to_string) });
+    assert!(s.execute("label.applySet", &json!({"name": "Old"})).is_err());
+    // a library that already has such a pair: other names can still be set, and the pair can be parted
+    s.commit("Older version", lightcraft_catalog::Op::SetLabelName { label: ColorLabel::Green, name: Some("Red".into()) }).unwrap();
+    set(&mut s, json!({"yellow": "Later"})).unwrap();
+    set(&mut s, json!({"green": "Approved"})).unwrap();
+}
+
 /// Import review: `library.importPreview` lists candidates with duplicates marked (nothing is
 /// added); `library.import` takes the checked files with preset, keywords and a new album as one
 /// undo step, and copies into the dated library folders.

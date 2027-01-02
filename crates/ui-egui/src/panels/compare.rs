@@ -8,12 +8,12 @@ use egui::{Align2, Color32, Rect, Stroke, pos2, vec2};
 use lightcraft_catalog::{Flag, PhotoId};
 use serde_json::{Value, json};
 
-use crate::LightcraftApp;
 use crate::icons::{Icon, paint};
 use crate::render::Slot;
 use crate::state::{ViewMode, Zoom};
 use crate::theme::Tokens;
 use crate::widgets::register;
+use crate::{CommandError, LightcraftApp};
 use craft::theme::TypeRole;
 
 pub mod survey;
@@ -30,13 +30,28 @@ pub fn culling(app: &LightcraftApp) -> bool {
     matches!(app.ui.view, ViewMode::Compare | ViewMode::Survey)
 }
 
-/// The (select, candidate) pair, repaired or chosen if needed: the active photo against the next
-/// selected photo, else against its neighbour in the view.
-/// A photo that can be shown or pinned: in the catalog and not in Recently Deleted.
+/// A photo that can be shown or pinned: in the catalog, not in Recently Deleted and not hidden (`photo.hide`).
 pub fn live(app: &LightcraftApp, id: PhotoId) -> bool {
-    app.session.catalog.photo(id).is_some_and(|p| !p.deleted)
+    app.session.catalog.photo(id).is_some_and(|p| !p.deleted) && !app.session.is_hidden(id)
 }
 
+/// Refuse a hidden photo where one is asked for by id.
+pub fn refuse_hidden(app: &LightcraftApp, id: PhotoId) -> Result<(), String> {
+    if app.session.is_hidden(id) { Err(format!("photo {} is hidden: show the hidden photos again first (library.showHidden)", id.0)) } else { Ok(()) }
+}
+
+/// Compare and Survey don't show a hidden photo, so a script can't select one there: the selection would become other
+/// photos than it asked for, and its next command would act on those.
+pub(crate) fn check_selection(app: &LightcraftApp, command: &str, params: &Value) -> Result<(), String> {
+    if command != "library.select" || !culling(app) {
+        return Ok(());
+    }
+    let ids = params.get("ids").and_then(Value::as_array).into_iter().flatten().chain(params.get("active"));
+    ids.filter_map(Value::as_u64).try_for_each(|id| refuse_hidden(app, PhotoId(id)))
+}
+
+/// The (select, candidate) pair, repaired or chosen if needed: the active photo against the next
+/// selected photo, else against its neighbour in the view.
 pub fn compare_pair(app: &mut LightcraftApp) -> Option<(PhotoId, PhotoId)> {
     if let Some((a, b)) = app.ui.compare {
         let (a, b) = (PhotoId(a), PhotoId(b));
@@ -52,8 +67,9 @@ pub fn compare_pair(app: &mut LightcraftApp) -> Option<(PhotoId, PhotoId)> {
 /// A pair for a new comparison, without opening it in the main view.
 pub(super) fn pair_for_selection(app: &mut LightcraftApp) -> Option<(PhotoId, PhotoId)> {
     let vis = app.session.visible_shared().1;
-    let sel = app.session.active().or(vis.first().copied())?;
-    let cand = app.session.selection.ids.iter().copied().find(|x| *x != sel).or_else(|| {
+    let hidden = |id: &PhotoId| app.session.is_hidden(*id);
+    let sel = app.session.active().filter(|id| !hidden(id)).or(vis.first().copied())?;
+    let cand = app.session.selection.ids.iter().copied().find(|x| *x != sel && !hidden(x)).or_else(|| {
         let i = vis.iter().position(|x| *x == sel)?;
         vis.get(i + 1).or(i.checked_sub(1).and_then(|j| vis.get(j))).copied()
     })?;
@@ -70,7 +86,7 @@ pub fn enter_compare(app: &mut LightcraftApp) -> Result<Value, String> {
     Ok(json!({"select": a.0, "candidate": b.0}))
 }
 
-fn select_pair(app: &mut LightcraftApp, a: PhotoId, b: PhotoId, active: PhotoId, keep_selection: bool) -> Result<(), String> {
+fn select_pair(app: &mut LightcraftApp, a: PhotoId, b: PhotoId, active: PhotoId, keep_selection: bool) -> Result<(), CommandError> {
     let selection = if keep_selection {
         // Survey and the second comparison are drawn from this selection. Add both
         // sides, ending on the rating target, without replacing the other tiles.
@@ -85,7 +101,7 @@ fn select_pair(app: &mut LightcraftApp, a: PhotoId, b: PhotoId, active: PhotoId,
     if matches!(selected, Ok(_) | Err(lightcraft_engine::EngineError::NotSaved(_))) {
         app.ui.compare = Some((a.0, b.0));
     }
-    selected.map(|_| ()).map_err(|e| e.to_string())
+    selected.map(|_| ()).map_err(CommandError::from)
 }
 
 /// Move the candidate `d` photos through the view (skipping the select); it becomes active.
@@ -112,6 +128,7 @@ pub fn set_photo(app: &mut LightcraftApp, id: PhotoId, side: Option<&str>, keep_
     if app.session.catalog.photo(id).is_none_or(|p| p.deleted) {
         return Err(format!("no photo {}", id.0));
     }
+    refuse_hidden(app, id)?;
     let (sel, cand) = compare_pair(app).ok_or("nothing to compare")?;
     let to_select = match side {
         Some("select") => true,
@@ -137,6 +154,7 @@ pub fn select_with_modifier(app: &mut LightcraftApp, id: PhotoId, range: bool) -
     if app.session.catalog.photo(id).is_none_or(|p| p.deleted) {
         return Err(format!("no photo {}", id.0));
     }
+    refuse_hidden(app, id)?;
     let (sel, cand) = compare_pair(app).ok_or("nothing to compare")?;
     let mut next = app.session.selection.clone();
     if range {
@@ -180,13 +198,48 @@ pub fn survey_photos(app: &mut LightcraftApp) -> Vec<PhotoId> {
             photos.push(id);
         }
     }
-    // Hidden photos (e.g. inside a collapsed stack) follow in selection order.
+    // Photos the view leaves out (e.g. inside a collapsed stack) follow in selection order, but not hidden ones (`photo.hide`).
     let slots = SURVEY_MAX - photos.len();
-    photos.extend(sel.ids.iter().copied().filter(|&id| remaining.contains(&id) && app.session.catalog.photo(id).is_some()).take(slots));
+    let shown = |id: PhotoId| app.session.catalog.photo(id).is_some() && !app.session.is_hidden(id);
+    photos.extend(sel.ids.iter().copied().filter(|&id| remaining.contains(&id) && shown(id)).take(slots));
     if photos.is_empty() {
-        photos.extend(app.session.active());
+        photos.extend(app.session.active().filter(|&id| shown(id)));
     }
     photos
+}
+
+/// A photo hidden (`photo.hide`) in Compare or Survey, or selected by automation before one of them opened, isn't shown
+/// there. It leaves the selection, and a photo on screen is active in its place: what is rated, edited or deleted is one that shows.
+/// That is also so when it fails with `NotSaved`: the version that the photo active before then gets couldn't be written.
+pub(crate) fn deselect_hidden(app: &mut LightcraftApp) -> Result<(), CommandError> {
+    let selection = &app.session.selection;
+    if !culling(app) || !selection.ids.iter().chain(&selection.active).any(|id| app.session.is_hidden(*id)) {
+        return Ok(());
+    }
+    let (active, mask) = (app.session.active(), app.session.active_mask);
+    let selected = select_shown(app, active);
+    // (a brush stroke held on the hidden photo must not go on with the one now active, nor one on a mask that selecting
+    // puts down with a new mask)
+    if (app.session.active(), app.session.active_mask) != (active, mask) {
+        app.cancel_brush_gesture();
+    }
+    selected
+}
+
+/// The part of [`deselect_hidden`] that selects; `active` was active.
+fn select_shown(app: &mut LightcraftApp, active: Option<PhotoId>) -> Result<(), CommandError> {
+    if app.ui.view == ViewMode::Compare
+        && let Some((a, b)) = compare_pair(app)
+    {
+        return select_pair(app, a, b, if active == Some(a) { a } else { b }, false);
+    }
+    let shown = survey_photos(app);
+    let active = active.filter(|id| shown.contains(id)).or(shown.first().copied());
+    let session = &app.session;
+    let stays = session.selection.ids.iter().filter(|id| session.catalog.photo(**id).is_some() && !session.is_hidden(**id));
+    let ids: Vec<u64> = stays.map(|id| id.0).collect();
+    let selection = json!({"ids": ids, "active": active.map(|id| id.0)});
+    app.session.execute("library.select", &selection).map(|_| ()).map_err(CommandError::from)
 }
 
 /// Move the active photo `d` steps within the survey.

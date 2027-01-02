@@ -6,10 +6,13 @@
 //! colour look, the tone sliders and the toning controls (colour separation, highlight, shadow and
 //! mid-tone tints, roll-offs). The sliders are develop controls (`negative.*`); everything else,
 //! the measurement border included, goes through `develop.negative`.
+//!
+//! On a converted photo the Edit panel has a row that leads back here ([`edit_link`]).
 
 use craft::theme::TypeRole;
 use egui::{Color32, Sense, vec2};
 use lightcraft_catalog::PhotoId;
+use lightcraft_develop::{ControlSpec, DevelopSettings, controls};
 use lightcraft_pipeline::negative::film::PRESETS;
 use serde_json::{Value, json};
 
@@ -23,9 +26,8 @@ use crate::widgets::{divider, register, text_button, text_button_quiet};
 /// The Simple panel's sliders.
 const SIMPLE: [&str; 6] = ["negative.exposure", "negative.brightness", "negative.contrast", "negative.temp", "negative.tint", "negative.saturation"];
 
-/// The tone sliders Advanced adds.
-const ADVANCED: [&str; 7] =
-    ["negative.highlights", "negative.shadows", "negative.whites", "negative.blacks", "negative.fade", "negative.glow", "negative.range"];
+/// The tone sliders Advanced adds, above Dynamic Range ([`range_slider`]).
+const ADVANCED: [&str; 6] = ["negative.highlights", "negative.shadows", "negative.whites", "negative.blacks", "negative.fade", "negative.glow"];
 
 /// The toning controls under the tone sliders: colour separation, then each tint under its small
 /// heading, then the roll-offs.
@@ -85,7 +87,8 @@ fn border_slider(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, stored
 
 /// Menu labels of the tone profiles, colour looks and white-balance presets, by the film model's
 /// names.
-const TONES: [(&str, &str); 13] = [
+const TONES: [(&str, &str); 14] = [
+    ("film", "Film"),
     ("lab_standard", "Lab Standard"),
     ("lab_soft", "Lab Soft"),
     ("lab_hard", "Lab Hard"),
@@ -198,6 +201,38 @@ fn picker_row(app: &mut LightcraftApp, ui: &mut egui::Ui, tool: &str, label: &st
                     }
                 }
             });
+        });
+    });
+}
+
+/// Set when [`edit_link`]'s button was activated by keyboard or a screen reader: the focus follows
+/// into this panel, to its checkbox.
+fn focus_request() -> egui::Id {
+    egui::Id::unique("lc-negative-link-focus")
+}
+
+/// The Edit panel's row for a converted photo (the conversion on and its section's eye on): that it
+/// is one, and the way back to the conversion.
+pub(super) fn edit_link(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings) {
+    if !(d.negative.enabled && d.section_enabled("negative")) {
+        return;
+    }
+    let t = Tokens::get(ui.ctx());
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    egui::Frame::NONE.inner_margin(crate::widgets::panel_margin(0.0, gap.section)).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new(crate::i18n::tr("Converted from a negative")).font(Tokens::role(ui, TypeRole::Body)).color(t.text_dim));
+            let b = text_button(ui, "negative-settings", "Conversion Settings", false);
+            if b.clicked() {
+                match app.run("panel.negative", json!({})) {
+                    // (a pointer click moves no focus: a focused control would keep keys from the app's shortcuts)
+                    Ok(_) if !crate::widgets::pointer_clicked(&b) => ui.data_mut(|d| {
+                        d.insert_temp(focus_request(), true);
+                    }),
+                    Ok(_) => {}
+                    Err(e) => app.toast_error(ui.ctx(), e),
+                }
+            }
         });
     });
 }
@@ -336,6 +371,11 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         let mut on = shown;
         let r = ui.checkbox(&mut on, crate::i18n::tr("Film negative"));
         register(ui, "check:negativeOn", r.rect);
+        if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) && ui.data_mut(|d| d.remove_temp::<bool>(focus_request())).is_some()
+        {
+            craft::ui::runtime::focus::request(ui.ctx(), craft::ui::runtime::focus::FocusTarget::Id(r.id));
+            r.scroll_to_me(None);
+        }
         if r.changed() {
             if !on {
                 put_selector_away(app);
@@ -343,6 +383,12 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             set(app, ui, json!({"on": on}));
         }
         ui.add_space(gap.stack);
+        if shown {
+            let note = crate::i18n::tr("These are negative conversion edits. Further settings are in Edit, after conversion.");
+            let r = ui.label(egui::RichText::new(note).font(Tokens::role(ui, TypeRole::Label)).color(t.text_dim));
+            register(ui, "negativeNote", r.rect);
+            ui.add_space(gap.stack);
+        }
         // (a conversion whose section is hidden keeps its mode until it is shown: a mode change sends
         // `on`, and either value would change more than the mode)
         ui.add_enabled_ui(!hidden, |ui| {
@@ -393,13 +439,14 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     }
     if n.advanced {
         divider(ui);
-        choice(app, ui, "tone", "Tone", &n.tone, &TONES, Some(label_of(&TONES, preset.tone.name())));
+        choice(app, ui, "tone", "Tone", &n.tone, &TONES, Some(label_of(&TONES, lightcraft_pipeline::negative::preset_tone(&d).name())));
         choice(app, ui, "look", "Color", &n.look, &LOOKS, Some(label_of(&LOOKS, preset.look.name())));
         let wb = if n.wb.is_empty() { "as_is" } else { n.wb.as_str() };
         choice(app, ui, "wb", "White Balance", wb, &WBS, None);
         for c in ADVANCED {
             control(app, ui, &d, c, true);
         }
+        range_slider(app, ui, &d);
         for (title, ids) in TONING {
             if let Some(title) = title {
                 crate::panels::edit::sub_title(ui, title);
@@ -436,6 +483,26 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             .font(Tokens::role(ui, TypeRole::Label))
             .color(t.text_dim),
         );
+    });
+}
+
+/// The slider's reset value: under its range, so no edit lands on it, and a reset is a change also where the range set
+/// is the automatic number.
+const RESET_RANGE: f64 = 0.0;
+
+/// The Dynamic Range slider: at the automatic range until one is set, and back to it on a reset. Any other edit sets the
+/// range, also to the automatic number.
+fn range_slider(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings) {
+    let Some(spec) = controls::find(controls::RANGE) else { return };
+    let spec = ControlSpec { default: RESET_RANGE, ..*spec };
+    let shown = lightcraft_pipeline::negative::dynamic_range(d);
+    let out = crate::widgets::slider_salted(ui, &spec, shown, true, None, egui::Id::unique(app.session.active()));
+    crate::panels::edit::apply_slider_out(app, &spec, out, |app, v| {
+        if v == RESET_RANGE {
+            app.run("develop.resetControl", json!({"control": spec.id}))
+        } else {
+            app.run("develop.set", json!({"control": spec.id, "value": v}))
+        }
     });
 }
 

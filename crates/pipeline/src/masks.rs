@@ -11,6 +11,7 @@ use lightcraft_geom::{Orientation, Point};
 use lightcraft_raster::{Image, Plane, Rgb32f};
 use std::sync::{Arc, Weak};
 
+use crate::finish::{LocalCurve, local_curve_luts};
 use crate::for_rows;
 use crate::geometry::Frame;
 
@@ -138,6 +139,14 @@ pub struct Evaluated {
     /// Shared with the [`AlphaCache`] that keeps it for the next render.
     pub alpha: Arc<Plane>,
     pub adjust: LocalAdjustments,
+    /// The mask's local Curve as tables ([`local_curve_luts`]); `None` while it is linear.
+    pub curve: Option<LocalCurve>,
+}
+
+impl Evaluated {
+    fn new(m: &Mask, alpha: Arc<Plane>) -> Self {
+        Evaluated { id: m.id, alpha, adjust: m.adjust, curve: local_curve_luts(&m.curve) }
+    }
 }
 
 #[inline]
@@ -195,9 +204,7 @@ fn renderable(masks: &[Mask]) -> impl Iterator<Item = &Mask> {
 /// The visible masks with components, evaluated in order (`mattes`: the source's, see [`Mattes`]).
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate(masks: &[Mask], frame: &Frame, w: usize, h: usize, img: &Rgb32f, log_l: &Plane, ev: f32, mattes: Option<&Mattes>) -> Vec<Evaluated> {
-    evaluated(masks, frame, w, h)
-        .map(|m| Evaluated { id: m.id, alpha: Arc::new(evaluate_one(m, frame, w, h, img, log_l, ev, mattes)), adjust: m.adjust })
-        .collect()
+    evaluated(masks, frame, w, h).map(|m| Evaluated::new(m, Arc::new(evaluate_one(m, frame, w, h, img, log_l, ev, mattes)))).collect()
 }
 
 /// What a render's masks are evaluated against besides their own definitions: [`alpha_key`] keys
@@ -271,11 +278,15 @@ impl<P> AlphaCache<P> {
 /// Whether the alpha of mask `m` reads the image (`.0`) and the global exposure (`.1`), beyond
 /// its own definition and the frame. Errs towards yes: a mask said to read something it doesn't
 /// is only evaluated more often than it needs to be.
-fn reads(m: &Mask) -> (bool, bool) {
+pub(crate) fn reads(m: &Mask) -> (bool, bool) {
     let (mut image, mut exposure) = (m.refine > 0.0, false);
     for c in &m.components {
         let (i, e) = match &c.shape {
-            MaskShape::Linear { .. } | MaskShape::Radial { .. } | MaskShape::DepthRange { .. } | MaskShape::Landscape { .. } => (false, false),
+            MaskShape::WholePhoto
+            | MaskShape::Linear { .. }
+            | MaskShape::Radial { .. }
+            | MaskShape::DepthRange { .. }
+            | MaskShape::Landscape { .. } => (false, false),
             // a stored segmentation is guided-filtered by the photo's log luminance (`sample_seg`,
             // #3272); an Object with clicks but no segmentation uses the heuristic
             MaskShape::Prompt { seg, detail, .. } => (seg.is_some() || !detail.is_empty(), false),
@@ -333,6 +344,36 @@ fn hash_segs(seg: &Option<SegMask>, detail: &[SegMask], h: &mut impl std::hash::
     }
 }
 
+/// Hashes everything of a brush stroke.
+fn hash_stroke(s: &BrushStroke, h: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    let BrushStroke { points, size, feather, flow, density, erase, auto_mask, pressure } = s;
+    hash_points(points, h);
+    for v in [size, feather, flow, density] {
+        hash_f64(*v, h);
+    }
+    (erase, auto_mask).hash(h);
+    pressure.len().hash(h);
+    for p in pressure {
+        p.to_bits().hash(h);
+    }
+}
+
+/// Keys of what a brush has painted as its strokes are applied: element `i` is the key of the
+/// first `i` strokes (`strokes.len() + 1` in all). Valid for one source and [`AlphaKeys::geo`], and
+/// for strokes without Auto Mask (those read the image).
+pub fn brush_keys(strokes: &[BrushStroke], on_photo: bool) -> Vec<u64> {
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher, Hash, Hasher};
+    let mut h = BuildHasherDefault::<DefaultHasher>::default().build_hasher();
+    on_photo.hash(&mut h);
+    let mut keys = vec![h.finish()];
+    keys.extend(strokes.iter().map(|s| {
+        hash_stroke(s, &mut h);
+        h.finish()
+    }));
+    keys
+}
+
 /// Hashes everything of a shape (every field of every variant: a new one fails to compile here
 /// until it is decided whether the alpha reads it).
 fn hash_shape(shape: &MaskShape, h: &mut impl std::hash::Hasher) {
@@ -342,16 +383,7 @@ fn hash_shape(shape: &MaskShape, h: &mut impl std::hash::Hasher) {
         MaskShape::Brush { strokes } => {
             strokes.len().hash(h);
             for s in strokes {
-                let BrushStroke { points, size, feather, flow, density, erase, auto_mask, pressure } = s;
-                hash_points(points, h);
-                for v in [size, feather, flow, density] {
-                    hash_f64(*v, h);
-                }
-                (erase, auto_mask).hash(h);
-                pressure.len().hash(h);
-                for p in pressure {
-                    p.to_bits().hash(h);
-                }
+                hash_stroke(s, h);
             }
         }
         MaskShape::Linear { start, end } => hash_points(&[*start, *end], h),
@@ -379,7 +411,7 @@ fn hash_shape(shape: &MaskShape, h: &mut impl std::hash::Hasher) {
                 hash_f64(*v, h);
             }
         }
-        MaskShape::Subject | MaskShape::Sky | MaskShape::Background => {}
+        MaskShape::WholePhoto | MaskShape::Subject | MaskShape::Sky | MaskShape::Background => {}
         MaskShape::Object { hint, exclude, seg, detail, edge } => {
             hash_points(hint, h);
             hash_points(exclude, h);
@@ -410,7 +442,21 @@ pub fn alpha_key(m: &Mask, keys: AlphaKeys, ev: f32) -> u64 {
     use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher, Hash, Hasher};
     // (a field added to `Mask` or `MaskComponent` fails to compile here until it is decided
     // whether the alpha reads it)
-    let Mask { id: _, name: _, visible: _, invert, components, adjust, refine, on_photo, disabled_sections: _, point_colors: _ } = m;
+    let Mask {
+        id: _,
+        name: _,
+        visible: _,
+        invert,
+        components,
+        adjust,
+        refine,
+        on_photo,
+        disabled_sections: _,
+        point_colors: _,
+        curve: _,
+        mixer: _,
+        grading: _,
+    } = m;
     let (image, exposure) = reads(m);
     let mut h = BuildHasherDefault::<DefaultHasher>::default().build_hasher();
     keys.geo.hash(&mut h);
@@ -450,7 +496,7 @@ pub(crate) fn evaluate_cached(
                 None => Arc::new(evaluate_one(m, frame, w, h, img, log_l, ev, mattes.map(Arc::as_ref))),
             };
             used.push((key, alpha.clone()));
-            Evaluated { id: m.id, alpha, adjust: m.adjust }
+            Evaluated::new(m, alpha)
         })
         .collect();
     cache.keep(mattes, used);
@@ -554,7 +600,9 @@ pub(crate) fn shape_needs_image(shape: &MaskShape, frame: &Frame, w: usize, matt
         return false;
     }
     match shape {
-        MaskShape::Linear { .. } | MaskShape::Radial { .. } | MaskShape::DepthRange { .. } | MaskShape::Landscape { .. } => false,
+        MaskShape::WholePhoto | MaskShape::Linear { .. } | MaskShape::Radial { .. } | MaskShape::DepthRange { .. } | MaskShape::Landscape { .. } => {
+            false
+        }
         MaskShape::Brush { strokes } => strokes.iter().any(|s| s.auto_mask),
         MaskShape::LuminanceRange { .. } | MaskShape::ColorRange { .. } | MaskShape::Sky => true,
         MaskShape::Object { seg, detail, .. } | MaskShape::Prompt { seg, detail, .. } if seg.is_some() || !detail.is_empty() => {
@@ -616,6 +664,7 @@ pub(crate) fn shape_alpha_with(
     // `img`/`log_l` are before exposure: range masks select on the exposed values.
     let gain = ev.exp2();
     match shape {
+        MaskShape::WholePhoto => out.data.fill(1.0),
         MaskShape::Linear { start, end } => {
             let (a, b) = (to_long(*start), to_long(*end));
             let d = b - a;
@@ -1063,9 +1112,10 @@ pub fn brush_dabs(s: &BrushStroke, frame: &Frame, w: usize, h: usize) -> BrushDa
 /// [`brush_dabs`] stopping at `max` dabs instead of [`MAX_STROKE_DABS`].
 ///
 /// For a caller that discards a stroke past a threshold of its own: it builds to that threshold
-/// rather than to the stroke budget and throws the difference away. The GPU path rejects a brush
-/// mask past 4096 dabs in total and the Auto Mask spot window past 200,000, both far below the
-/// two million a single stroke may otherwise construct first (#1520).
+/// rather than to the stroke budget and throws the difference away. The GPU path leaves a brush past
+/// its own limit to the CPU (with Auto Mask, past 4096 dabs in total) and the Auto Mask spot window
+/// rejects past 200,000, far below the two million a single stroke may otherwise construct first
+/// (#1520).
 ///
 /// Ask for one more than the threshold to tell "at it" from "past it": a result shorter than
 /// `max` is the whole stroke.
