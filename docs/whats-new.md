@@ -30,6 +30,11 @@
 - Backlit photos start darker than before. Exposure in Edit lifts them.
 - This is process V53. Photos converted before keep their look until you choose Update to Current Process.
 
+### Mac: slideshow exports and moves to a network share
+- On a Mac, exporting a slideshow to a folder on a network share (SMB) could fail at the very end with "Operation not
+  supported", after the whole video was rendered. So could moving photos there from another disk. Such a share refuses
+  the strictest way to write a file through to its disk, and LightCraft now uses the next best there (issue #7646).
+
 ### Convert Negative keeps the scene's color by default
 - A new conversion makes only the film's black and white points neutral (Measure: Scene Color in Advanced). Before, it
   also made each picture average gray, which gave night, flash and one-color scenes a cast. Neutral is still there
