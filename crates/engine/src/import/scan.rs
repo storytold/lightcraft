@@ -1,6 +1,4 @@
-use super::files::{
-    BrowsedFile, Expansion, Seen, browsed_files_changed, expand_report, expand_report_knowing, is_supported, probe_all, reusable_probes,
-};
+use super::files::{BrowsedFile, Expansion, Seen, browsed_files_changed, expand_report_knowing, is_supported, probe_all, reusable_probes};
 use super::types::ImportCandidate;
 use super::{HashMap, ListedFolders, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
 
@@ -216,6 +214,15 @@ pub fn browse_files(input: &ScanInput, root: &str, subfolders: bool) -> std::io:
 /// skipped links and recursive walk diagnostics. Shallow listings do not count unsupported files.
 /// Failure to open `root` is an error.
 pub fn browse_report(input: &ScanInput, root: &str, subfolders: bool) -> std::io::Result<Expansion> {
+    browse_listing(input, root, subfolders).map(|(report, _)| report)
+}
+
+/// [`browse_report`], with the listing of each folder it read, for the import that reads the files
+/// ([`super::ImportJob::with_listed`]): that import then asks the disk neither whether each file is
+/// a file nor about the sidecar names the listing shows are missing. On a network share each such
+/// question is a round trip, and the import asked them one file after another.
+pub fn browse_listing(input: &ScanInput, root: &str, subfolders: bool) -> std::io::Result<(Expansion, ListedFolders)> {
+    let mut listed = ListedFolders::default();
     // one spelling for the folder, and so for its files: `lib/../outside` lists `outside`'s files as
     // the catalog stores them, not as new photos under another name
     let root_path = browse_path(Path::new(root))?;
@@ -224,27 +231,43 @@ pub fn browse_report(input: &ScanInput, root: &str, subfolders: bool) -> std::io
     // (the library compared in the root's spelling; a folder that is not there is an error)
     if input.skip.as_deref().is_some_and(|lib| crate::walk::keeps_out(&root_path, &browse_path(lib).unwrap_or_else(|_| lib.to_path_buf()))) {
         std::fs::metadata(&root_path)?;
-        return Ok(Expansion::default());
+        return Ok((Expansion::default(), listed));
     }
     if subfolders {
         // (the root itself must be there to be walked)
         std::fs::read_dir(&root)?;
-        let report = expand_report(std::slice::from_ref(&root), input.skip.as_deref(), crate::walk::Limits::default());
+        let report = expand_report_knowing(
+            std::slice::from_ref(&root),
+            input.skip.as_deref(),
+            crate::walk::Limits::default(),
+            Some(&mut |dir, names, complete, modified| {
+                listed.note(dir, names, complete, modified);
+                true
+            }),
+            true,
+            &|_| false,
+        );
         // If the root vanished before expansion checked it, it was treated as an explicit file.
         if report.files.first() == Some(&root) {
             return Err(std::io::Error::other("folder could not be listed"));
         }
-        return Ok(report);
+        return Ok((report, listed));
     }
     let mut report = Expansion::default();
     let library = input.skip.as_deref().map(crate::walk::LibraryFolder::new);
+    // (read before the folder is listed, so a file added while it is listed moves it)
+    let modified = crate::walk::settled_time(&root_path);
+    let mut entries = Vec::new();
     for entry in std::fs::read_dir(&root)? {
         let entry = entry?;
+        let kind = entry.file_type();
+        // (every entry, hidden ones too: the listing says which sidecar names are missing)
+        entries.push((entry.file_name(), crate::walk::EntryKind::of(kind.as_ref().ok())));
         if crate::walk::is_hidden_entry(&entry) {
             continue;
         }
         let f = entry.path();
-        let kind = entry.file_type()?;
+        let kind = kind?;
         let is_file = if kind.is_symlink() {
             if library.as_ref().is_some_and(|l| l.keeps_file_out(&f)) {
                 continue;
@@ -265,7 +288,9 @@ pub fn browse_report(input: &ScanInput, root: &str, subfolders: bool) -> std::io
         }
     }
     report.files.sort();
-    Ok(report)
+    // (complete: an entry that could not be read ended the listing above with an error)
+    listed.note(Path::new(&root), entries, true, modified);
+    Ok((report, listed))
 }
 
 /// The folder `path` names, as one spelling for the view, its listing and the catalog's records:
@@ -337,14 +362,14 @@ fn browse_order_until(files: &mut [String], sort: &lightcraft_catalog::Sort, can
     let name = |f: &str| Path::new(f).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let directed = |o: Ordering| if asc { o } else { o.reverse() };
     // `key` per file (`None`: unreadable, last in either direction), then the name, in the view's direction
-    let by_key = |files: &mut [String], key: &dyn Fn(&str) -> Option<u64>| {
-        let mut keyed: Vec<(Option<u64>, String, String)> = Vec::with_capacity(files.len());
-        for f in files.iter() {
-            if cancel.load(Relaxed) {
-                return false;
-            }
-            keyed.push((key(f), name(f), f.clone()));
+    let by_key = |files: &mut [String], key: &(dyn Fn(&str) -> Option<u64> + Sync)| {
+        // (several files at once: on a network share each key is a round trip, and a folder of thousands
+        // of photos waited minutes for them one after another)
+        let keys = super::files::at_once(files, cancel, |f| key(f));
+        if cancel.load(Relaxed) {
+            return false;
         }
+        let mut keyed: Vec<(Option<u64>, String, String)> = files.iter().zip(keys).map(|(f, k)| (k.flatten(), name(f), f.clone())).collect();
         keyed.sort_by(|a, b| match (a.0, b.0) {
             (Some(x), Some(y)) => directed(x.cmp(&y).then_with(|| cmp_name(&a.1, &b.1))),
             (Some(_), None) => Ordering::Less,

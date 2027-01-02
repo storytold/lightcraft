@@ -264,8 +264,8 @@ pub fn browse(app: &mut LightcraftApp, path: &str, subfolders: Option<bool>) -> 
         };
         let _ = resolved_tx.send(root.clone());
         // (never the library's data folders, whose thumbnails the import would otherwise read as photos)
-        let listing = match lightcraft_engine::import::browse_report(&input, &root, subfolders) {
-            Ok(listing) => listing,
+        let (listing, listed) = match lightcraft_engine::import::browse_listing(&input, &root, subfolders) {
+            Ok(found) => found,
             Err(e) => {
                 // no listing is sent: the scan ends as failed, and no record is taken for a file gone
                 log::warn!("browse: can't list {root}: {e}");
@@ -291,9 +291,8 @@ pub fn browse(app: &mut LightcraftApp, path: &str, subfolders: Option<bool>) -> 
             known.into_iter().map(|path| lightcraft_engine::import::ImportCandidate { path, duplicate: Some("path".into()), ..Default::default() });
         let candidates =
             queue.iter().cloned().map(|path| lightcraft_engine::import::ImportCandidate { path, ..Default::default() }).chain(known).collect();
-        // the probes of earlier scans go back to the session with the result, for the import that follows
-        // (a browse imports nothing from a review, so no folder listing goes with it)
-        let listed = lightcraft_engine::import::ListedFolders::default();
+        // the probes of earlier scans go back to the session with the result, and the folders' listing goes to the
+        // import that follows, which then asks the disk nothing the listing answers
         let _ = tx.send(ScanEnd::Done(lightcraft_engine::import::ScanOutput {
             candidates,
             probes: input.take_probes(),
@@ -434,7 +433,7 @@ pub fn poll_scan(app: &mut LightcraftApp, ctx: &egui::Context) {
             let undo0 = app.session.undo.len();
             let total = queue.len();
             let _ = total;
-            app.import = Some(ImportTask::new(queue, json!({"mode": "add", "local": true}), undo0, true));
+            app.import = Some(ImportTask::new(queue, json!({"mode": "add", "local": true}), undo0, true).with_listed(out.listed));
         }
         return;
     }

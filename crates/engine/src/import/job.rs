@@ -17,7 +17,13 @@ pub fn import(s: &mut Session, paths: &[String], mode: ImportMode) -> crate::Res
 /// copying / placing files) and the catalog half ([`commit_prepared`]) are separate so the app can
 /// run the first on a worker thread; here both run in turn.
 pub fn import_with(s: &mut Session, paths: &[String], opts: &ImportOptions) -> crate::Result<ImportReport> {
-    let mut job = ImportJob::new(s, opts.clone())?;
+    import_listed(s, paths, opts, ListedFolders::default())
+}
+
+/// [`import_with`] for files that `listed` found ([`super::browse_listing`]): what the listing
+/// answers is not asked of the disk again ([`ImportJob::with_listed`]).
+pub(crate) fn import_listed(s: &mut Session, paths: &[String], opts: &ImportOptions, listed: ListedFolders) -> crate::Result<ImportReport> {
+    let mut job = ImportJob::new(s, opts.clone())?.with_listed(listed);
     let prepared = job.prepare(paths, &std::sync::atomic::AtomicBool::new(false));
     // probes a scan left for files not imported now stay for a later import
     s.import_probes.extend(std::mem::take(&mut job.cache));
@@ -1113,7 +1119,7 @@ fn restore_reference(mut source: lightcraft_raw::RawImage, bytes: Vec<u8>, dng: 
 fn import_sidecar(
     path: &str,
     info: &mut ProbeInfo,
-    found_sidecar: Option<std::path::PathBuf>,
+    found_sidecar: Option<(PathBuf, String)>,
     frame: lightcraft_meta::RegionFrame,
     skip_sidecar: bool,
 ) -> (Option<crate::sidecar::SidecarData>, bool) {
@@ -1133,14 +1139,12 @@ fn import_sidecar(
             sc.upright = None;
             sc.warnings.clear();
         }
-        let external = found_sidecar
-            .and_then(|f| Some((crate::sidecar::read_import_sidecar(&f)?, crate::sidecar::SidecarEnding::of(&f, path))))
-            .and_then(|(x, ending)| {
-                let sc = crate::sidecar::parse_sidecar_with(&x, target, frame).inspect_err(|e| log::warn!("import {path}: XMP: {e}")).ok()?;
-                // (one that says nothing stays the default, which the import doesn't count as a sidecar)
-                let beside_file = ending.filter(|_| sc != crate::sidecar::SidecarData::default());
-                Some(crate::sidecar::SidecarData { beside_file, ..sc })
-            });
+        let external = found_sidecar.map(|(f, x)| (x, crate::sidecar::SidecarEnding::of(&f, path))).and_then(|(x, ending)| {
+            let sc = crate::sidecar::parse_sidecar_with(&x, target, frame).inspect_err(|e| log::warn!("import {path}: XMP: {e}")).ok()?;
+            // (one that says nothing stays the default, which the import doesn't count as a sidecar)
+            let beside_file = ending.filter(|_| sc != crate::sidecar::SidecarData::default());
+            Some(crate::sidecar::SidecarData { beside_file, ..sc })
+        });
         let mut sidecar = match (embedded, external) {
             (Some(mut embedded), Some(external)) => {
                 embedded.override_with(external);
@@ -1543,9 +1547,7 @@ impl ImportJob {
     /// still reading, and an Add batch's catalog record points at its input.
     fn claim_inputs(&self, files: &[String]) -> ImportClaim {
         let claim = ImportClaim::new(self.claims.clone());
-        for file in files {
-            claim.add(Path::new(file));
-        }
+        claim.add_all(&files.iter().map(Path::new).collect::<Vec<_>>());
         claim
     }
 
@@ -1643,7 +1645,7 @@ impl ImportJob {
         crate::memory::release();
         self.listed.list(&folders, &self.folder_done, cancel);
         let (stems, found) = self.batch_sidecars(&todo, &probed, cancel);
-        let mut found = found.into_iter();
+        let mut found = found;
         // Files are planned one by one, in order (duplicates, sidecars, names, folders); their
         // copies or moves — the slow part, reading and writing every byte and verifying it — are
         // collected and run on several threads (issue #367), then their outcomes take their places.
@@ -1663,7 +1665,7 @@ impl ImportJob {
                 }
             };
             // (this file's place in the lookups above: files that failed to probe have none)
-            let found_sidecar = found.next().flatten();
+            let found_sidecar = self.next_sidecar(&mut found, cancel);
             if let Some(item) = self.changed_deleted_path(&path, &info) {
                 self.done.fetch_add(1, Relaxed);
                 plan.slots.push(Slot::Item(item));
@@ -2133,7 +2135,7 @@ impl ImportJob {
         files: &[String],
         probed: &[Result<ProbeInfo, String>],
         cancel: &std::sync::atomic::AtomicBool,
-    ) -> (crate::sidecar::ImportStems, Vec<Option<PathBuf>>) {
+    ) -> (crate::sidecar::ImportStems, SidecarQueue) {
         // Who owns the shared stem sidecar (`IMG_0001.xmp`) among the library's files and the ones
         // arriving with this import: a JPEG or a TIFF arriving beside its raw reads its own sidecar
         // and never the raw's packet (issue #1905), in this batch or a later one.
@@ -2157,7 +2159,37 @@ impl ImportJob {
         // (a file that failed to probe has no sidecar to look for)
         self.sidecar_done.fetch_add(files.len().saturating_sub(asked.len()), std::sync::atomic::Ordering::Relaxed);
         let found = self.sidecars(&asked, &known, &stems, cancel);
-        (stems, found)
+        (stems, SidecarQueue { paths: found, at: 0, ready: std::collections::VecDeque::new() })
+    }
+
+    /// The path and text of the next sidecar in `queue`'s order. The texts are read a window at a time,
+    /// several at once, not as each file is planned (on a network share each read is a few round
+    /// trips, which the files of a folder full of sidecars waited for one after another), and a
+    /// window is planned before the next is read: a sidecar may be large, and a batch of them
+    /// must not be held whole.
+    fn next_sidecar(&self, queue: &mut SidecarQueue, cancel: &std::sync::atomic::AtomicBool) -> Option<(PathBuf, String)> {
+        if queue.ready.is_empty() {
+            let end = (queue.at + SIDECAR_WINDOW).min(queue.paths.len());
+            let ahead = &queue.paths[queue.at..end];
+            // (sized first, several at once: the window ends where its bytes reach the budget)
+            let named: Vec<&Path> = ahead.iter().flatten().map(PathBuf::as_path).collect();
+            let mut sizes = super::files::at_once(&named, cancel, |f| std::fs::metadata(f).map_or(0, |m| m.len())).into_iter();
+            let lens: Vec<u64> = ahead.iter().map(|f| f.as_ref().and_then(|_| sizes.next().flatten()).unwrap_or(0)).collect();
+            let window = &ahead[..window_len(&lens, SIDECAR_WINDOW_BYTES)];
+            let wanted: Vec<(usize, &Path)> = window.iter().enumerate().filter_map(|(i, f)| Some((i, f.as_deref()?))).collect();
+            let read_one = |(_, f): &(usize, &Path)| {
+                #[cfg(test)]
+                self.listed.readers.lock().unwrap_or_else(|e| e.into_inner()).insert(std::thread::current().id());
+                crate::sidecar::read_import_sidecar(f)
+            };
+            let mut read = vec![None; window.len()];
+            for ((i, f), text) in wanted.iter().zip(super::files::at_once(&wanted, cancel, read_one)) {
+                read[*i] = text.flatten().map(|text| (f.to_path_buf(), text));
+            }
+            queue.ready.extend(read);
+            queue.at += window.len();
+        }
+        queue.ready.pop_front().flatten()
     }
 
     /// Compare a new file only with small groups of unhashed originals of the same size.
@@ -2203,6 +2235,35 @@ impl ImportJob {
             None
         }
     }
+}
+
+/// Sidecars read ahead of the planning of their files: a few times the files asked at once, so
+/// the reads of a window still overlap.
+pub(super) const SIDECAR_WINDOW: usize = 64;
+
+/// The most bytes of sidecars read ahead of the planning of their files; a sidecar over it is read
+/// on its own.
+pub(super) const SIDECAR_WINDOW_BYTES: u64 = 64 << 20;
+
+/// How many of the sidecars of sizes `lens` make a window: as many as fit in `budget` bytes, and
+/// at least one, so that a sidecar over the budget is still read, on its own.
+pub(super) fn window_len(lens: &[u64], budget: u64) -> usize {
+    let mut total = 0u64;
+    for (i, len) in lens.iter().enumerate() {
+        if total > 0 && total.saturating_add(*len) > budget {
+            return i;
+        }
+        total = total.saturating_add(*len);
+    }
+    lens.len()
+}
+
+/// The sidecars found for a batch, in the order of the files that were probed, whose text is read
+/// a window at a time by [`ImportJob::next_sidecar`].
+struct SidecarQueue {
+    paths: Vec<Option<PathBuf>>,
+    at: usize,
+    ready: std::collections::VecDeque<Option<(PathBuf, String)>>,
 }
 
 /// Above this many candidates at one size, skip the comparison entirely.

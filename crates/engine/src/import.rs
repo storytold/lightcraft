@@ -74,7 +74,9 @@ pub use filter::ReviewFilter;
 pub(crate) use filter::is_locked;
 #[cfg(test)]
 use job::PreparedItem;
-pub(crate) use job::{CopyOutput, RestoreCheck, RestoreStamp, check_dng_redo, copy_path_stamp, needs_newer_format, needs_upgrade, restore_stamp};
+pub(crate) use job::{
+    CopyOutput, RestoreCheck, RestoreStamp, check_dng_redo, copy_path_stamp, import_listed, needs_newer_format, needs_upgrade, restore_stamp,
+};
 pub use job::{ImportJob, Prepared, backup_folder_error, backup_refusal, candidate_thumb_key, import, import_with};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use job::{with_verified_source, with_verified_source_or};
@@ -83,8 +85,8 @@ pub(crate) use negative_read::{ScanRead, TurnedLook, Unmeasured, needs_measuring
 pub use reads::{MAX_SKIPPED, MAX_STUCK_READERS, ReadWatch, STALL_AFTER, StalledRead, StuckReaders};
 pub(crate) use scan::scan_files;
 pub use scan::{
-    ScanInput, ScanOutput, ScanProgress, browse_files, browse_order, browse_path, browse_queue, browse_queue_until, browse_report, browse_spelling,
-    scan, scan_report, scan_with,
+    ScanInput, ScanOutput, ScanProgress, browse_files, browse_listing, browse_order, browse_path, browse_queue, browse_queue_until, browse_report,
+    browse_spelling, scan, scan_report, scan_with,
 };
 #[cfg(test)]
 use scan::{library_files, library_hashes};

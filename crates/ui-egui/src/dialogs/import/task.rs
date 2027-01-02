@@ -271,6 +271,19 @@ impl ImportTask {
         ImportTask { total: paths.len(), queue: paths, params, undo0, browse, ..Default::default() }
     }
 
+    /// The listing of the folders its files were found in (a Local browse's), for its job: what it answers is not
+    /// asked of the disk again.
+    pub(super) fn with_listed(mut self, listed: lightcraft_engine::import::ListedFolders) -> Self {
+        self.listed = Some(listed);
+        self
+    }
+
+    /// The listing its job will get, until it starts (for the tests).
+    #[cfg(test)]
+    pub(crate) fn listing(&self) -> Option<&lightcraft_engine::import::ListedFolders> {
+        self.listed.as_ref()
+    }
+
     /// An Auto Import (see [`ImportTask::auto`]).
     pub fn auto(mut self) -> Self {
         self.auto = true;

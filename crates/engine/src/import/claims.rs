@@ -2,7 +2,7 @@
 //! another one has cataloged or readied.
 
 use super::{HashMap, Path, PathBuf, Session};
-use crate::import_move::{compare_key, compare_key_in};
+use crate::import_move::{compare_key, compare_key_among, compare_key_in, folder_of, resolved_folder};
 use std::collections::HashSet;
 
 /// Paths prepared imports have claimed but not committed yet. The session's cleanup of an
@@ -136,6 +136,34 @@ impl ImportClaim {
         claimed.by_owner.entry(self.owner).or_default().push(key.clone());
         claimed.by_path.entry(key).or_default().insert(self.owner);
     }
+
+    /// [`ImportClaim::add`] for each of `paths`, several at once: first the folders not resolved yet, each once, then
+    /// the files' own names. On a network share each of those is a round trip, and a batch waited for them one file
+    /// after another before it read any file.
+    pub(super) fn add_all(&self, paths: &[&Path]) {
+        let (todo, mut parents) = {
+            let mut memo = self.memo.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let todo: Vec<&Path> = paths.iter().copied().filter(|p| memo.claimed.insert(p.to_path_buf())).collect();
+            (todo, std::mem::take(&mut memo.parents))
+        };
+        // (never cut short: every input is claimed before any of them is read)
+        let never = std::sync::atomic::AtomicBool::new(false);
+        let folders: HashSet<PathBuf> = todo.iter().filter_map(|p| folder_of(p)).filter(|f| !parents.contains_key(f)).collect();
+        let folders: Vec<PathBuf> = folders.into_iter().collect();
+        for (folder, out) in folders.iter().zip(super::files::at_once(&folders, &never, |f| resolved_folder(f))) {
+            if let Some(out) = out.flatten() {
+                parents.insert(folder.clone(), out);
+            }
+        }
+        let known = &parents;
+        let keys: Vec<PathBuf> = super::files::at_once(&todo, &never, |p| compare_key_among(p, known)).into_iter().flatten().collect();
+        self.memo.lock().unwrap_or_else(std::sync::PoisonError::into_inner).parents = parents;
+        let mut claimed = self.claims.lock();
+        for key in keys {
+            claimed.by_owner.entry(self.owner).or_default().push(key.clone());
+            claimed.by_path.entry(key).or_default().insert(self.owner);
+        }
+    }
 }
 
 impl Drop for ImportClaim {
@@ -232,6 +260,35 @@ mod tests {
         claim.add(&made);
         assert!(claims.lock().by_path.contains_key(&compare_key(&made)));
         assert!(claim.memo.lock().unwrap().parents.contains_key(&dir.join("later")), "an existing folder is kept for the next file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A batch's files claimed together are each claimed once, under the key a cleanup compares by, in whichever
+    /// folder they are (one that is not there included), and the folders that are there are kept for its next claims.
+    #[test]
+    fn files_claimed_together_get_the_keys_a_cleanup_looks_up() {
+        let (dir, files) = copies("together", 20);
+        std::fs::create_dir_all(dir.join("other")).unwrap();
+        let other: Vec<PathBuf> = (0..20).map(|i| dir.join("other").join(format!("o-{i}.jpg"))).collect();
+        let missing = dir.join("later").join("not-yet.jpg");
+        let mut paths: Vec<&Path> = files.iter().map(|f| f.path.as_path()).chain(other.iter().map(PathBuf::as_path)).collect();
+        paths.push(&missing);
+        // a path named twice (a stored path that is its input) is one claim
+        paths.push(&files[3].path);
+        let claims = ImportClaims::default();
+        let claim = ImportClaim::new(claims.clone());
+        claim.add_all(&paths);
+        claim.add_all(&paths[..5]);
+        let held = claims.lock();
+        assert_eq!(held.by_owner[&claim.owner].len(), 20 + 20 + 1, "each file once");
+        for p in &paths {
+            assert!(held.by_path.get(&compare_key(p)).is_some_and(|owners| owners.contains(&claim.owner)), "{p:?} is not claimed under its key");
+        }
+        drop(held);
+        let memo = claim.memo.lock().unwrap();
+        assert!(memo.parents.contains_key(&dir) && memo.parents.contains_key(&dir.join("other")), "an existing folder is kept");
+        assert!(!memo.parents.contains_key(&dir.join("later")), "a folder that is not there is asked about again");
+        drop(memo);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

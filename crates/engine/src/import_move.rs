@@ -223,12 +223,7 @@ pub(crate) fn compare_key(path: &Path) -> PathBuf {
 /// every folder level of every file made thousands of files wait minutes. A folder that doesn't exist yet is
 /// not kept: it may be made, or be made a link, before the next file asks.
 pub(crate) fn compare_key_in(path: &Path, parents: &mut std::collections::HashMap<PathBuf, PathBuf>) -> PathBuf {
-    #[cfg(test)]
-    RESOLVED.with(|n| n.set(n.get() + 1));
-    let abs =
-        if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().map(|d| d.join(path)).unwrap_or_else(|_| path.to_path_buf()) };
-    let (Some(parent), Some(name)) = (abs.parent(), abs.file_name()) else { return compare_key(path) };
-    let folder = match parents.get(parent) {
+    compare_key_with(path, |parent| match parents.get(parent) {
         Some(folder) => folder.clone(),
         None => {
             let folder = resolved(parent);
@@ -237,8 +232,37 @@ pub(crate) fn compare_key_in(path: &Path, parents: &mut std::collections::HashMa
             }
             folder
         }
-    };
-    let mut out = folder;
+    })
+}
+
+/// [`compare_key_in`] with the folders `parents` already resolved ([`resolved_folder`]), which it leaves as they are
+/// (so several threads can share them): a file in another folder resolves that folder for itself.
+pub(crate) fn compare_key_among(path: &Path, parents: &std::collections::HashMap<PathBuf, PathBuf>) -> PathBuf {
+    compare_key_with(path, |parent| parents.get(parent).cloned().unwrap_or_else(|| resolved(parent)))
+}
+
+/// The folder [`compare_key_in`] and [`compare_key_among`] look `path`'s key up by (`None`: it has none).
+pub(crate) fn folder_of(path: &Path) -> Option<PathBuf> {
+    absolute(path).parent().map(Path::to_path_buf)
+}
+
+/// `folder` resolved as [`compare_key_in`] keeps it: `None` while it doesn't exist.
+pub(crate) fn resolved_folder(folder: &Path) -> Option<PathBuf> {
+    let out = resolved(folder);
+    folder.exists().then_some(out)
+}
+
+fn absolute(path: &Path) -> PathBuf {
+    if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().map(|d| d.join(path)).unwrap_or_else(|_| path.to_path_buf()) }
+}
+
+/// [`compare_key`] of `path`, its folder resolved by `folder_of`.
+fn compare_key_with(path: &Path, folder_of: impl FnOnce(&Path) -> PathBuf) -> PathBuf {
+    #[cfg(test)]
+    RESOLVED.with(|n| n.set(n.get() + 1));
+    let abs = absolute(path);
+    let (Some(parent), Some(name)) = (abs.parent(), abs.file_name()) else { return compare_key(path) };
+    let mut out = folder_of(parent);
     out.push(name);
     if let Ok(real) = fs::canonicalize(&out) {
         out = plain_prefix(real);

@@ -106,6 +106,17 @@ pub enum EntryKind {
     Other,
 }
 
+impl EntryKind {
+    /// The kind a listing's entry type says, without its size (`None`: the type could not be read).
+    pub(crate) fn of(kind: Option<&std::fs::FileType>) -> Self {
+        match kind {
+            Some(t) if t.is_file() => EntryKind::File(None),
+            Some(t) if t.is_dir() => EntryKind::Folder,
+            _ => EntryKind::Other,
+        }
+    }
+}
+
 /// What [`files_in_noting`] hands over for each folder it lists: the folder, the name and kind
 /// of every entry in it (hidden ones too), and whether that is all of them (not when the walk
 /// stopped inside the folder, or an entry could not be read), and the folder's modification time when the walk read
@@ -121,7 +132,7 @@ const TIME_GRAIN: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// `dir`'s modification time, when it is old enough ([`TIME_GRAIN`]) that a change after now
 /// would move it: read before the folder is listed, so nothing added during the listing hides.
-fn settled_time(dir: &Path) -> Option<std::time::SystemTime> {
+pub(crate) fn settled_time(dir: &Path) -> Option<std::time::SystemTime> {
     let modified = std::fs::metadata(dir).and_then(|m| m.modified()).ok()?;
     let now = std::time::SystemTime::now();
     modified.checked_add(TIME_GRAIN).filter(|t| *t <= now).map(|_| modified)
@@ -363,12 +374,7 @@ pub(crate) fn list_folder(dir: &Path, cancel: &std::sync::atomic::AtomicBool) ->
             complete = false;
             continue;
         };
-        let kind = match entry.file_type() {
-            Ok(t) if t.is_file() => EntryKind::File(None),
-            Ok(t) if t.is_dir() => EntryKind::Folder,
-            _ => EntryKind::Other,
-        };
-        names.push((entry.file_name(), kind));
+        names.push((entry.file_name(), EntryKind::of(entry.file_type().ok().as_ref())));
     }
     Some((names, complete, modified))
 }
