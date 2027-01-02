@@ -189,13 +189,17 @@ impl LensDb {
     }
 
     /// The mounts whose lenses fit a camera on `mount`: `mount` itself, then the ones its `<mount>` records list as
-    /// compatible (the records may be in any file of the database), each once.
+    /// compatible (transitively, across records in any file of the database), each once.
     pub fn mounts_fitting<'a>(&'a self, mount: &'a str) -> Vec<&'a str> {
         let mut out = vec![mount];
-        for m in self.mounts.iter().filter(|m| m.name.eq_ignore_ascii_case(mount)) {
-            for c in &m.compat {
-                if !out.iter().any(|o| o.eq_ignore_ascii_case(c)) {
-                    out.push(c);
+        let mut i = 0;
+        while let Some(current) = out.get(i).copied() {
+            i += 1;
+            for m in self.mounts.iter().filter(|m| m.name.eq_ignore_ascii_case(current)) {
+                for c in &m.compat {
+                    if !out.iter().any(|o| o.eq_ignore_ascii_case(c)) {
+                        out.push(c);
+                    }
                 }
             }
         }
@@ -223,7 +227,7 @@ impl LensDb {
     }
 
     /// The best profile for an EXIF lens model (and lens make, when the file has one), preferring lenses for the
-    /// camera's mount. `None` when no name is a convincing match.
+    /// camera's mount or a compatible mount. `None` when no name is a convincing match.
     pub fn find_lens(&self, lens_make: Option<&str>, lens_model: &str, camera: Option<&Camera>) -> Option<&Profile> {
         self.best_lens(lens_make, lens_model, camera, |_| true).or_else(|| self.find_fixed_lens(&tokens(lens_model), camera?))
     }
@@ -259,13 +263,16 @@ impl LensDb {
             return None;
         }
         let make = lens_make.map(tokens).unwrap_or_default();
-        let mut best: Option<(f64, &Profile)> = None;
+        let fitting = camera.filter(|c| !c.mount.is_empty() && !c.mount.starts_with(char::is_lowercase)).map(|c| self.mounts_fitting(&c.mount));
+        let compat = fitting.as_deref().and_then(|ms| ms.get(1..)).unwrap_or_default();
+        let mut best: Option<((f64, u8, bool), &Profile)> = None;
         for lens in self.lenses.iter().filter(|l| eligible(l)) {
             let maker = tokens(&lens.maker);
             if !make.is_empty() && !maker.is_empty() && !maker_matches(&maker, &make) {
                 continue;
             }
             let mut score = lens.models.iter().map(|m| name_score(&tokens(m), &exif, &maker)).fold(0.0, f64::max);
+            let mut mount_tier = 2u8;
             if let Some(cam) = camera
                 && !lens.mounts.is_empty()
                 && !lens.mounts.iter().any(|m| m.eq_ignore_ascii_case(&cam.mount))
@@ -273,10 +280,16 @@ impl LensDb {
                 if cam.mount.starts_with(char::is_lowercase) {
                     continue;
                 }
-                score *= 0.8;
+                if compat.iter().any(|&c| lens.mounts.iter().any(|m| m.eq_ignore_ascii_case(c))) {
+                    mount_tier = 1;
+                } else {
+                    mount_tier = 0;
+                    score *= 0.8;
+                }
             }
-            if score >= 0.6 && best.is_none_or(|(s, b)| score > s || (score == s && b.crop_factor.is_none() && lens.crop_factor.is_some())) {
-                best = Some((score, lens));
+            let rank = (score, mount_tier, lens.crop_factor.is_some());
+            if score >= 0.6 && best.is_none_or(|(best_rank, _)| rank > best_rank) {
+                best = Some((rank, lens));
             }
         }
         best.map(|(_, l)| l)
