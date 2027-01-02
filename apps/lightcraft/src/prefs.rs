@@ -1,5 +1,6 @@
 use super::{LibraryProblem, LightcraftApp, UiState};
 use lightcraft_engine::catalog::safe_file::{write_atomic, write_atomic_if_unchanged};
+use lightcraft_ui_egui::docking::{is_newer_layout, newer_layout_notice, newer_settings_notice};
 use lightcraft_ui_egui::panels::library_problem::{Launch, remember_default_library};
 
 /// Where the system keeps monitor profiles, for the Choose Profile dialog to start in: the user's
@@ -59,7 +60,8 @@ type LoadedPrefs = (Option<UiState>, Option<String>, bool, bool);
 /// The saved UI state and app settings (`<config>/ui.json`), if any, and a warning for the user
 /// when the file exists but can't be used (issue #103): a damaged file is kept as
 /// `ui.json.corrupt-<unix time>` first, so the next save can't lose the library location in it;
-/// one that can't be read at all is not written this session (`keep_file`).
+/// one that can't be read at all is not written this session (`keep_file`). A file with settings of a newer version is
+/// read and written as usual: what this version can't use stays in it (issue #7709).
 ///
 /// A `--memory` session reads the settings (so it looks like the user's app) but writes nothing
 /// (issue #164), so a damaged file is left as it is there, not set aside.
@@ -78,13 +80,22 @@ pub(crate) fn load_prefs_at(path: &std::path::Path, set_aside_damaged: bool) -> 
         }
     };
     match lightcraft_ui_egui::docking::decode_prefs_migrating(&bytes) {
-        Ok((ui, false, migration)) => (Some(ui.sanitized()), None, false, migration.is_some()),
+        Ok((ui, false, migration)) => {
+            let ui = ui.sanitized();
+            let from_newer = ui.newer.leaves_out().then(|| newer_settings_notice(ui.language, &path.display().to_string()));
+            (Some(ui), from_newer, false, migration.is_some())
+        }
         Ok((ui, true, migration)) => {
-            let msg = format!(
-                "The saved panel layout in {} couldn't be restored. Other settings were loaded; the original file is preserved and settings won't be saved this session.",
-                path.display()
-            );
-            (Some(ui.sanitized()), Some(msg), true, migration.is_some())
+            let ui = ui.sanitized();
+            let msg = if is_newer_layout(&ui) {
+                newer_layout_notice(ui.language, &path.display().to_string())
+            } else {
+                format!(
+                    "The saved panel layout in {} couldn't be restored. Other settings were loaded; the original file is preserved and settings won't be saved this session.",
+                    path.display()
+                )
+            };
+            (Some(ui), Some(msg), true, migration.is_some())
         }
         Err(e) if !set_aside_damaged => {
             let msg = format!("The app settings ({}) are damaged ({e}). Defaults are used; nothing is saved in this session.", path.display());

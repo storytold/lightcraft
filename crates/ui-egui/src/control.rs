@@ -886,6 +886,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                         return err(e);
                     }
                     u.toast = app.ui.toast.clone();
+                    u.newer = app.ui.newer.clone();
                     // a failing save and the toast that tells of it with something else carry on across a ui.set
                     u.unsaved_seen = app.ui.unsaved_seen;
                     u.toast_once_saved = app.ui.toast_once_saved.clone();

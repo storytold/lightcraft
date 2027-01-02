@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Going back to an older version keeps a newer one's settings
+- When LightCraft opens settings that a newer version saved, it uses everything it understands. Settings, choices and
+  panels it doesn't have stay in the settings file, so the newer version finds them again (#7709). Before, one
+  unknown choice put all settings back to their defaults, and one unknown panel reset the whole layout.
+  This works from this version on: versions before it still lose them.
+
 ### Sort people by name
 - The People view's header has a **Sort** menu: the Named People cards **Most photos first**, as before, or **By name**,
   A to Z (#2496). The choice is kept. `people.sort` changes it through the control channel, and the new `faces.people` lists pages of cards in either order from the command line and MCP.
