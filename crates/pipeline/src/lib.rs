@@ -180,7 +180,7 @@ pub struct SourceInfo {
     /// Exact `(w, h)` (px) of the original photo when the source is a smaller copy (so mask
     /// limits match the original export without aspect-ratio rounding, #5527).
     pub native_size: Option<(usize, usize)>,
-    /// From process V50 global Shadows takes the light of the photo from this picture. A raw has one that is developed the same
+    /// From process V58 global Shadows takes the light of the photo from this picture. A raw has one that is developed the same
     /// way from the sensor's samples whatever size the source was decoded at (`docs/hs-range.md` names two exceptions among
     /// thumbnails), so that thumbnails, previews and exports lift it alike. A smart preview keeps it, and holds one of a rendered
     /// photo too, as its own pixels lack transparency and deep samples. `None`: the light is measured on the source.
@@ -462,7 +462,7 @@ pub struct Prepared {
     /// Log2 luminance relative to middle grey (before exposure: add `ev`).
     pub log_l: Arc<Plane>,
     pub base: Arc<Plane>,
-    /// `base` of the photo's starting colour, for process V50's Shadows on a source decoded for a look ([`looks::Starting`]).
+    /// `base` of the photo's starting colour, for process V58's Shadows on a source decoded for a look ([`looks::Starting`]).
     pub starting_base: Option<Arc<Plane>>,
     pub clarity_blur: Option<Arc<Plane>>,
     pub texture_blur: Option<Arc<Plane>>,
@@ -475,7 +475,7 @@ pub struct Prepared {
     pub chroma_blur: Option<Arc<Rgb32f>>,
     /// Airlight of `dark` (before exposure).
     pub air: f32,
-    /// The whole frame's tonal range for process V18's Highlights and process V50's Shadows (before exposure; [`Plan::hs_range`]).
+    /// The whole frame's tonal range for process V18's Highlights and process V58's Shadows (before exposure; [`Plan::hs_range`]).
     pub hs_range: Option<hs_range::FrameRange>,
     pub masks: Vec<masks::Evaluated>,
     /// Output pixels per unit of the source long edge.
@@ -707,7 +707,7 @@ pub struct Plan<'a> {
     pub fixed_air: Option<f32>,
     /// V30 Dehaze's proxy of the whole output frame, shared across sizes and windows.
     pub haze: Option<Arc<haze::HazeMap>>,
-    /// Process V18 with Highlights, or V50 with Shadows: the whole frame's tonal range ([`hs_range`]), from a small render of it so that
+    /// Process V18 with Highlights, or V58 with Shadows: the whole frame's tonal range ([`hs_range`]), from a small render of it so that
     /// every render of the photo (a window, a preview, an export) shares it. The light that Shadows follows is that of the uncropped
     /// photo, for a raw on [`SourceInfo::metering`].
     /// The ProRAW tone chain needs this range only for Highlights in a mask.

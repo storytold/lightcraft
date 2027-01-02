@@ -413,7 +413,7 @@ fn haze_fields(p: &mut Block, aux: &mut Vec<f32>, fp: &FinishParams, haze: Optio
     }
 }
 
-/// Global Shadows relative to the frame (process V50, `hs_range::ShadowRange`), with its small plane appended to `aux`.
+/// Global Shadows relative to the frame (process V58, `hs_range::ShadowRange`), with its small plane appended to `aux`.
 fn shadow_fields(p: &mut Block, aux: &mut Vec<f32>, fp: &FinishParams) {
     let Some(r) = fp.shadow_range() else { return };
     p.b("SH_RANGE", true);

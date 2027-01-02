@@ -406,7 +406,7 @@ walks the drive.
   256 MB in all, counted in the stage bytes.
 - From V30, Dehaze reads the same whole-frame haze map as the CPU. The finish shader samples its
   guided-filter coefficients at the pixel's position in the full frame, including in zoom windows and export bands.
-- From V50, global Shadows follows the light the CPU measured on the whole photo (`hs_range::ShadowRange`). The small
+- From V58, global Shadows follows the light the CPU measured on the whole photo (`hs_range::ShadowRange`). The small
   plane it adds to the base layer (`hs_range::FrameLight::mean`) lies in `aux`, and the finish shader samples it at the
   pixel's position in the full frame in the same way.
 - One command encoder per render. The only mid-render readback is the airlight samples for earlier

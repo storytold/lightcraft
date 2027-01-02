@@ -285,7 +285,7 @@
   exported metadata. Copies already in the library are unchanged: remove the keywords there if a copy has them.
 - If the catalog's keywords or captions could not be read at all, a new copy still takes them from its original.
 
-### Shadows follows the photo's light (process 50)
+### Shadows follows the photo's light (process 58)
 - Global Shadows now follows the photo (issue #523). A dark foreground under a bright sky that still has detail gets a
   strong lift, and the same tones in an evenly lit or dark photo a gentle one, as in Lightroom. Before, the same value
   moved the same tones by the same amount on every photo. The very darkest tones are lifted less than those just above them.
@@ -294,7 +294,7 @@
 - Shadows in masks keeps its strength. With global Shadows moved too it builds on the tones that one leaves, so that both at
   +100 no longer make dark tones lighter than lighter ones. Shadows on Apple ProRAW without an imported camera profile is
   unchanged. New photos (and Reset) get this; photos already in your library keep their look, edited or not, until
-  Photo ▸ Update to Current Process. See [Shadows relative to the photo's light](hs-range.md#shadows-process-v50).
+  Photo ▸ Update to Current Process. See [Shadows relative to the photo's light](hs-range.md#shadows-process-v58).
 - Smart Previews now keep what Shadows needs to act the same while the original is offline. Those of raws, and of other
   photos that are not JPEGs, are rebuilt when the library is opened with the originals online; for one that was offline
   then, run Build Smart Previews once it is back.

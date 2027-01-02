@@ -170,11 +170,11 @@ fn highlights_take_the_frames_range_not_the_windows() {
     }
 }
 
-// Given process V50's Shadows, a window takes the tones and the colours' share of the whole frame, at 1:1 and enlarged
+// Given process V58's Shadows, a window takes the tones and the colours' share of the whole frame, at 1:1 and enlarged
 #[test]
 fn shadows_take_the_frames_tones_not_the_windows() {
     let mut s = DevelopSettings::default();
-    assert!(s.process.process() >= lightcraft_develop::Process::V50);
+    assert!(s.process.process() >= lightcraft_develop::Process::V58);
     for shadows in [-100.0, 100.0] {
         controls::set(&mut s, "light.shadows", shadows);
         for (x, y) in [(0, 0), (W - 400, H - 300), (300, 180)] {

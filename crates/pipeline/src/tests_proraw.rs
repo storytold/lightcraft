@@ -146,10 +146,10 @@ fn proraw_shadows_measures_nothing() {
     assert!(range(&s).is_some_and(|r| r.light.is_none()));
 }
 
-/// Where V50 applies (`docs/hs-range.md`): global Shadows on every photo but Apple ProRAW in its own chain, Shadows in a
+/// Where V58 applies (`docs/hs-range.md`): global Shadows on every photo but Apple ProRAW in its own chain, Shadows in a
 /// mask on none, and the darkest tones of an unedited photo on the default base curve only.
 #[test]
-fn v50_leaves_proraw_and_shadows_in_masks_as_they_were() {
+fn v58_leaves_proraw_and_shadows_in_masks_as_they_were() {
     use crate::tests_blacks::{camera_look, default_curve, gradient, raw};
     let kinds = [
         ("ProRAW", proraw_info()),
@@ -160,7 +160,7 @@ fn v50_leaves_proraw_and_shadows_in_masks_as_they_were() {
     ];
     for (kind, info) in kinds {
         let at = |p: Process, s: &DevelopSettings| deep(&info, &DevelopSettings { process: p.version(), ..s.clone() });
-        let changes = |s: &DevelopSettings| at(Process::V49, s) != at(Process::V50, s);
+        let changes = |s: &DevelopSettings| at(Process::V49, s) != at(Process::V58, s);
         let unedited = DevelopSettings::for_raw(5200.0, 4.0);
         assert_eq!(changes(&unedited), kind == "default curve", "{kind}, unedited");
         let mut s = unedited.clone();
@@ -170,10 +170,10 @@ fn v50_leaves_proraw_and_shadows_in_masks_as_they_were() {
         s.masks.push(gradient(LocalAdjustments { shadows: 60.0, ..Default::default() }));
         assert!(at(Process::V49, &s) != at(Process::V49, &unedited), "{kind}: the mask lifts something");
         assert_eq!(changes(&s), kind == "default curve", "{kind}, Shadows in a mask");
-        // nor does the mask take V50's rule when the global slider brings it in
-        let masked = at(Process::V50, &s);
+        // nor does the mask take V58's rule when the global slider brings it in
+        let masked = at(Process::V58, &s);
         s.light.shadows = 0.01;
-        let off = at(Process::V50, &s).iter().zip(&masked).map(|(a, b)| a.abs_diff(*b)).max();
+        let off = at(Process::V58, &s).iter().zip(&masked).map(|(a, b)| a.abs_diff(*b)).max();
         assert!(off < Some(200), "{kind}: {off:?} of 65535 levels when global Shadows leaves zero");
     }
 }

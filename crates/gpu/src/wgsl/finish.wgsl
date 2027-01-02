@@ -177,7 +177,7 @@ fn hs_above(d: f32) -> f32 {
     return 0.5 * (d + sqrt(d * d + HS_S_ROUND * HS_S_ROUND));
 }
 
-// `hs_range::ShadowRange::shadows` (process V50): global Shadows between the frame's light and its dark end.
+// `hs_range::ShadowRange::shadows` (process V58): global Shadows between the frame's light and its dark end.
 fn hs_range_shadows(ss: f32, level: f32) -> f32 {
     let knee = pf(F_SH_KNEE);
     let peak = pf(F_SH_PEAK);
@@ -189,7 +189,7 @@ fn hs_range_shadows(ss: f32, level: f32) -> f32 {
     return ss * (max(tent, 0.0) + rest);
 }
 
-// `FinishParams::shadow_mean` (process V50): what global Shadows adds to the base layer at pixel (x, y) before it reads
+// `FinishParams::shadow_mean` (process V58): what global Shadows adds to the base layer at pixel (x, y) before it reads
 // its tone there, from a small plane of the whole frame in `aux` (bilinear, clamped).
 fn shadow_mean(x: u32, y: u32) -> f32 {
     let size = vec2<u32>(pu(F_SH_MEAN_W), pu(F_SH_MEAN_H));
@@ -1481,7 +1481,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         } else {
             delta += hh * 1.7 * sstep(-1.0, 2.8, base);
         }
-        // from V50 global Shadows follows the frame, on the tone Highlights left; Shadows in masks keeps the fixed weight, of the
+        // from V58 global Shadows follows the frame, on the tone Highlights left; Shadows in masks keeps the fixed weight, of the
         // tone that the global one left
         let sh_range = pu(F_SH_RANGE) != 0u;
         var global_sh = 0.0;

@@ -8,7 +8,7 @@
 //! in stops, applied hue preserving on linear ProPhoto channels ([`rgb_tone`]). The curve is fitted to a chart
 //! without a baseline exposure, and raws of other formats need an exposure offset per camera: [`camera_ev`] holds
 //! the offsets measured on photos, and other cameras get none. Offsets measured since then apply from a later process
-//! ([`camera_ev_later`]), so photos already edited keep their look. From process V50 the darkest tones are no longer
+//! ([`camera_ev_later`]), so photos already edited keep their look. From process V58 the darkest tones are no longer
 //! black ([`grey_of_photos`]).
 
 use crate::SourceInfo;
@@ -52,7 +52,7 @@ fn offset(table: &[(&str, &str, f32)], make: &str, model: &str) -> f32 {
 /// The default curve of `info` under `s`: from process V18, for a raw whose profile has no tone curve.
 pub fn for_source(s: &DevelopSettings, info: &SourceInfo) -> Option<CameraTone> {
     let ev = source_ev(s, info)?;
-    if s.process.process() >= Process::V50 { curve_of_photos(ev) } else { curve(ev) }
+    if s.process.process() >= Process::V58 { curve_of_photos(ev) } else { curve(ev) }
 }
 
 /// The exposure offset in stops of `info`'s default curve under `s`; `None` where the raw doesn't use that curve.
@@ -61,7 +61,7 @@ pub fn source_ev(s: &DevelopSettings, info: &SourceInfo) -> Option<f32> {
     Some(if uses_later_ev(s) { ev + info.default_tone_later } else { ev })
 }
 
-/// Process V50's darkest tones (`docs/default-tone.md`, "The darkest tones"). The reference takes a black point off each
+/// Process V58's darkest tones (`docs/default-tone.md`, "The darkest tones"). The reference takes a black point off each
 /// picture, about half of the light in its own darkest part, and the curve fitted to the chart holds what the chart itself
 /// lost: about 0.0011 of its darkest step at 0.002. The photos measured reach far deeper and lose about 0.0002, so for them
 /// the curve reads this much more light in the shadows, half as much at `TOE_FADE` and hardly any near white.
@@ -78,7 +78,7 @@ pub fn curve(ev: f32) -> Option<CameraTone> {
     CameraTone::new(knots(ev, grey)?)
 }
 
-/// [`curve`] from process V50, which keeps the darkest tones ([`grey_of_photos`]).
+/// [`curve`] from process V58, which keeps the darkest tones ([`grey_of_photos`]).
 pub fn curve_of_photos(ev: f32) -> Option<CameraTone> {
     let mut knots = knots(ev, grey_of_photos)?;
     // (straight from black to past the second knot, so the first can sit at the black point)
@@ -114,7 +114,7 @@ fn grey(x: f32) -> f32 {
     curve.eval(stops) as f32
 }
 
-/// [`grey`] from process V50, for photos, which reach deeper than the chart ([`TOE_LIGHT`]).
+/// [`grey`] from process V58, for photos, which reach deeper than the chart ([`TOE_LIGHT`]).
 fn grey_of_photos(x: f32) -> f32 {
     let lit = |x: f32| grey(x + TOE_LIGHT / (1.0 + x / TOE_FADE));
     if x < TOE_JOIN { lit(TOE_JOIN) * ((x - TOE_BLACK) / (TOE_JOIN - TOE_BLACK)).max(0.0) } else { lit(x) }
@@ -195,10 +195,10 @@ mod tests {
     }
 
     #[test]
-    fn from_v50_the_darkest_tones_are_not_black() {
+    fn from_v58_the_darkest_tones_are_not_black() {
         let info = SourceInfo { raw: true, default_tone: Some(0.0), ..Default::default() };
         let at = |p: Process| for_source(&DevelopSettings { process: p.version(), ..Default::default() }, &info).unwrap();
-        let (old, new) = (at(Process::V49), at(Process::V50));
+        let (old, new) = (at(Process::V49), at(Process::V58));
         // the chart's darkest step was black
         assert!(old.apply(0.002) < 1e-6 && new.apply(0.002) > 4e-4 && new.apply(0.001) > 1e-4, "{}", new.apply(0.002));
         // the curve still reaches black, rises without a jump, and is the old one from the middle tones up
@@ -236,7 +236,7 @@ mod tests {
         }
         assert_eq!(mid(49, &info), curve(ev).map(|c| c.apply(0.1)));
         assert!(mid(49, &info) > mid(41, &info));
-        assert_eq!(mid(50, &info), curve_of_photos(ev).map(|c| c.apply(0.1)), "V50's curve keeps it");
+        assert_eq!(mid(58, &info), curve_of_photos(ev).map(|c| c.apply(0.1)), "V58's curve keeps it");
         // it is only a shift of the default curve: a raw on another tone gets nothing from it
         assert!(mid(49, &SourceInfo { default_tone: None, ..info }).is_none());
     }
