@@ -140,11 +140,16 @@ impl Session {
     pub fn open_unless(id: &str, cancel: &AtomicBool) -> Result<Session, Error> {
         #[cfg(windows)]
         {
-            let _ = cancel;
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(Error::Cancelled);
+            }
             Ok(Session { inner: wpd::Session::open(id)? })
         }
         #[cfg(target_os = "macos")]
         {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(Error::Cancelled);
+            }
             Ok(Session { inner: ica::Session::open(id, cancel)? })
         }
         #[cfg(not(any(windows, target_os = "macos")))]
@@ -316,6 +321,13 @@ mod tests {
         assert_eq!(cameras(), Ok(Vec::new()));
         assert!(matches!(Session::open("no-such-camera"), Err(Error::Device(_))));
         assert!(t.elapsed() < std::time::Duration::from_secs(20), "{:?}", t.elapsed());
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn open_unless_stops_when_already_cancelled() {
+        let cancelled = AtomicBool::new(true);
+        assert!(matches!(Session::open_unless("nonexistent", &cancelled), Err(Error::Cancelled)));
     }
 
     #[test]

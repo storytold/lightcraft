@@ -181,6 +181,8 @@ struct Walk<'a> {
     cancel: &'a AtomicBool,
     /// Object ids read so far.
     seen: HashSet<String>,
+    /// Files discovered so far (may lead `out.len()` while a folder is still being listed).
+    listed: usize,
     out: Vec<CameraFile>,
     found: &'a mut dyn FnMut(usize),
 }
@@ -233,6 +235,9 @@ impl Session {
 
     /// The ids of `parent`'s children.
     fn children(&self, parent: &str, cancel: &AtomicBool) -> Result<Vec<String>, Error> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
         let w = wide(parent);
         // SAFETY: `w` is a NUL-terminated object id; no filter.
         let e = unsafe { self.content.EnumObjects(0, PCWSTR(w.as_ptr()), None) }.map_err(dev)?;
@@ -297,40 +302,61 @@ impl Session {
     }
 
     pub fn files(&self, cancel: &AtomicBool, found: &mut dyn FnMut(usize)) -> Result<Vec<CameraFile>, Error> {
-        let mut walk = Walk { cancel, seen: HashSet::new(), out: Vec::new(), found };
+        let mut walk = Walk { cancel, seen: HashSet::new(), listed: 0, out: Vec::new(), found };
         let device = take_static(WPD_DEVICE_OBJECT_ID);
         for id in self.children(&device, cancel)? {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(Error::Cancelled);
+            }
             let o = self.object(id)?;
             if !o.storage {
                 continue;
             }
-            let top = self.listing(&o.id, cancel, &mut walk.seen)?;
+            let top = self.listing(&o.id, cancel, &mut walk.seen, |_| {})?;
             let dcim: Vec<&Object> = top.iter().filter(|c| c.folder && c.name.eq_ignore_ascii_case("DCIM")).collect();
             if dcim.is_empty() {
                 // no DCF layout (some phones): the whole storage
+                let n = top.iter().filter(|c| !c.folder && !c.storage && !c.name.is_empty()).count();
+                if n > 0 {
+                    walk.listed += n;
+                    (walk.found)(walk.listed);
+                }
                 self.walk(top, "", 1, &mut walk)?;
             } else {
                 for d in dcim {
-                    let inner = self.listing(&d.id, cancel, &mut walk.seen)?;
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(Error::Cancelled);
+                    }
+                    let inner = self.listing_for_walk(&d.id, &mut walk)?;
                     self.walk(inner, &d.name, 2, &mut walk)?;
                 }
             }
         }
+        (walk.found)(walk.out.len());
         Ok(walk.out)
     }
 
     /// `parent`'s children, each read once (`seen` breaks cycles a broken device might report).
-    fn listing(&self, parent: &str, cancel: &AtomicBool, seen: &mut HashSet<String>) -> Result<Vec<Object>, Error> {
-        let mut v = Vec::new();
-        for id in self.children(parent, cancel)? {
-            if seen.len() >= MAX_OBJECTS {
-                return Err(Error::Device(format!("more than {MAX_OBJECTS} objects")));
+    fn listing(&self, parent: &str, cancel: &AtomicBool, seen: &mut HashSet<String>, mut each: impl FnMut(&Object)) -> Result<Vec<Object>, Error> {
+        let ids = self.children(parent, cancel)?;
+        read_listing(ids, cancel, seen, |id| {
+            let o = self.object(id)?;
+            each(&o);
+            Ok(o)
+        })
+    }
+
+    /// [`Self::listing`] inside a walk, updating `walk.found` as files are discovered so the
+    /// progress count advances while reading a large folder instead of waiting until it finishes.
+    fn listing_for_walk(&self, parent: &str, walk: &mut Walk<'_>) -> Result<Vec<Object>, Error> {
+        let cancel = walk.cancel;
+        let Walk { seen, listed, found, .. } = walk;
+        self.listing(parent, cancel, seen, |o| {
+            if !o.folder && !o.storage && !o.name.is_empty() {
+                *listed += 1;
+                found(*listed);
             }
-            if seen.insert(id.clone()) {
-                v.push(self.object(id)?);
-            }
-        }
-        Ok(v)
+        })
     }
 
     fn walk(&self, objects: Vec<Object>, folder: &str, depth: usize, walk: &mut Walk<'_>) -> Result<(), Error> {
@@ -342,20 +368,25 @@ impl Session {
                 // its files are `depth` folders deep
                 if depth <= MAX_DEPTH {
                     let path = if folder.is_empty() { o.name.clone() } else { format!("{folder}/{}", o.name) };
-                    let inner = self.listing(&o.id, walk.cancel, &mut walk.seen)?;
+                    let inner = self.listing_for_walk(&o.id, walk)?;
                     self.walk(inner, &path, depth + 1, walk)?;
                 }
             } else if !o.name.is_empty() {
                 walk.out.push(CameraFile { object: o.id, name: o.name, folder: folder.to_string(), size: o.size, created: o.created });
             }
         }
-        (walk.found)(walk.out.len());
         Ok(())
     }
 
     pub fn copy_to(&self, file: &CameraFile, out: &mut dyn std::io::Write, cancel: &AtomicBool, progress: &mut dyn FnMut(u64)) -> Result<u64, Error> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
         // SAFETY: the content object is valid while the session is; the result is a counted reference.
         let resources = unsafe { self.content.Transfer() }.map_err(dev)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
         let w = wide(&file.object);
         let mut optimal = 0u32;
         let mut stream: Option<IStream> = None;
@@ -387,6 +418,29 @@ impl Session {
             progress(total);
         }
     }
+}
+
+/// Read each unseen id in `ids` through `read`, stopping as soon as `cancel` is set (`seen` breaks
+/// cycles a broken device might report).
+fn read_listing<T>(
+    ids: Vec<String>,
+    cancel: &AtomicBool,
+    seen: &mut HashSet<String>,
+    mut read: impl FnMut(String) -> Result<T, Error>,
+) -> Result<Vec<T>, Error> {
+    let mut v = Vec::new();
+    for id in ids {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
+        if seen.len() >= MAX_OBJECTS {
+            return Err(Error::Device(format!("more than {MAX_OBJECTS} objects")));
+        }
+        if seen.insert(id.clone()) {
+            v.push(read(id)?);
+        }
+    }
+    Ok(v)
 }
 
 /// A WPD id constant (a static wide string) as a `String`.
@@ -433,5 +487,19 @@ mod tests {
         assert_eq!(String::from_utf16_lossy(&w[..w.len() - 1]), "DCIM/122_FUJI");
         assert_eq!(take(PWSTR::null()), "");
         assert_eq!(take_static(WPD_DEVICE_OBJECT_ID), "DEVICE");
+    }
+
+    #[test]
+    fn listing_stops_when_cancelled() {
+        let cancel = AtomicBool::new(false);
+        let mut seen = HashSet::new();
+        let mut read = Vec::new();
+        let r = read_listing(vec!["a".into(), "b".into(), "c".into()], &cancel, &mut seen, |id| {
+            read.push(id.clone());
+            cancel.store(true, Ordering::Relaxed);
+            Ok(id)
+        });
+        assert_eq!(r, Err(Error::Cancelled));
+        assert_eq!(read, ["a"]);
     }
 }

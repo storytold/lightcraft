@@ -639,8 +639,14 @@ pub fn fetch(source: &dyn Source, camera: &str, known: &Known, dir: &Path, progr
 fn fetch_shot(source: &dyn Source, w: &Wanted, dir: &Path, cancel: &AtomicBool, progress: &mut dyn FnMut(u64)) -> Result<u64, Error> {
     let mut first = None;
     for f in std::iter::once(&w.file).chain(&w.backups) {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
         match fetch_one(source, f, dir, &w.path, cancel, progress) {
             Err(Error::Device(m)) => {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(Error::Cancelled);
+                }
                 first.get_or_insert(m);
             }
             r => return r,
@@ -1056,6 +1062,32 @@ mod tests {
         let r = fetch(&cam, "cam-1", &Known::default(), &dir, &Progress::default()).unwrap();
         assert_eq!((r.fetched, r.copies, r.staged.len(), r.failed.len()), (1, 1, 1, 0), "{r:?}");
         assert_eq!(*cam.reads.lock().unwrap(), ["A.JPG"]);
+    }
+
+    /// A cancel during a failed read of the first card does not go on to read the backup copy on
+    /// the second card.
+    #[test]
+    fn a_cancelled_failed_read_does_not_try_its_backup() {
+        struct FailAndCancel(Fake);
+        impl Source for FailAndCancel {
+            fn files(&self, cancel: &AtomicBool, found: &mut dyn FnMut(usize)) -> Result<Vec<CameraFile>, Error> {
+                self.0.files(cancel, found)
+            }
+            fn copy_to(&self, f: &CameraFile, _: &mut dyn Write, cancel: &AtomicBool, _: &mut dyn FnMut(u64)) -> Result<u64, Error> {
+                self.0.reads.lock().unwrap().push(f.object.clone());
+                cancel.store(true, Ordering::Relaxed);
+                Err(Error::Device("device error".into()))
+            }
+        }
+        let dir = temp("cancel-backup");
+        let first = file("DCIM/100", "A.JPG", 16, Some("2026-10-11T09:00:00"));
+        let mut second = first.clone();
+        second.0.object = "o-card2".into();
+        let first_id = first.0.object.clone();
+        let cam = FailAndCancel(fake(vec![first, second]));
+        let r = fetch(&cam, "cam-1", &Known::default(), &dir, &Progress::default());
+        assert_eq!(r, Err(Error::Cancelled));
+        assert_eq!(*cam.0.reads.lock().unwrap(), [first_id]);
     }
 
     #[test]
