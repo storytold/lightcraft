@@ -414,7 +414,7 @@ fn installing_runs_the_self_test_and_refuses_models_that_do_not_work() {
         .unwrap()
         .flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| n != "settings.json")
+        .filter(|n| n != "settings.json" && n != "settings.json.lock")
         .collect();
     assert!(leftovers.len() == 1 && leftovers[0].starts_with("custom-works-"), "only the working model remains: {leftovers:?}");
     let _ = std::fs::remove_dir_all(&d);
@@ -694,4 +694,73 @@ fn matching_basis_follows_updates_from_another_session() {
     std::fs::remove_file(d.join("models/settings.json")).unwrap();
     assert_eq!(reader.face_matching_basis(), (2, false));
     let _ = std::fs::remove_dir_all(d);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn concurrent_settings_write_waits_for_lock_and_preserves_other_fields() {
+    let d = temp("settings-lock");
+    let models = d.join("models");
+    std::fs::create_dir_all(&models).unwrap();
+    let lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(models.join("settings.json.lock")).unwrap();
+    lock.lock().unwrap();
+
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let worker_dir = d.clone();
+    let worker = std::thread::spawn(move || {
+        let mut s = session(&worker_dir);
+        started_tx.send(()).unwrap();
+        let r = s.execute("faces.matching", &json!({"topFaces": 6, "skipOdd": true}));
+        done_tx.send(r).unwrap();
+    });
+
+    started_rx.recv().unwrap();
+    assert!(
+        matches!(done_rx.recv_timeout(std::time::Duration::from_millis(50)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)),
+        "faces.matching should wait while settings.json.lock is held"
+    );
+
+    std::fs::write(models.join("settings.json"), br#"{"cpuOnly":true}"#).unwrap();
+    let _ = lock.unlock();
+    drop(lock);
+
+    let res = done_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap().unwrap();
+    worker.join().unwrap();
+    assert_eq!((res["topFaces"].clone(), res["skipOdd"].clone()), (json!(6), json!(true)));
+    let st = settings_of(&d);
+    assert_eq!((st["cpuOnly"].clone(), st["topFaces"].clone(), st["skipOdd"].clone()), (json!(true), json!(6), json!(true)), "{st}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn concurrent_sessions_updating_different_face_settings_keep_both() {
+    let d = temp("settings-concurrent");
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let (d1, b1) = (d.clone(), std::sync::Arc::clone(&barrier));
+    let gpu = std::thread::spawn(move || {
+        let mut s = session(&d1);
+        b1.wait();
+        for i in 0..20 {
+            let on = i % 2 == 1;
+            s.execute("faces.gpu", &json!({"cpuOnly": on})).unwrap();
+        }
+    });
+    let (d2, b2) = (d.clone(), barrier);
+    let matching = std::thread::spawn(move || {
+        let mut s = session(&d2);
+        b2.wait();
+        for i in 0..20 {
+            let top = (i % 7) + 1;
+            let skip = i % 2 == 1;
+            let r = s.execute("faces.matching", &json!({"topFaces": top, "skipOdd": skip})).unwrap();
+            assert_eq!((r["topFaces"].clone(), r["skipOdd"].clone()), (json!(top), json!(skip)));
+        }
+    });
+    gpu.join().unwrap();
+    matching.join().unwrap();
+    let st = settings_of(&d);
+    assert_eq!((st["cpuOnly"].clone(), st["topFaces"].clone(), st["skipOdd"].clone()), (json!(true), json!(6), json!(true)), "{st}");
+    let _ = std::fs::remove_dir_all(&d);
 }
