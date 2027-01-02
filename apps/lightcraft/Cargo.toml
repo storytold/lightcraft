@@ -68,6 +68,8 @@ block2 = { workspace = true }
 craft = { workspace = true, features = ["platform"] }
 # tests record why they skip (`cargo xtask ci` lists the skips)
 lightcraft-testkit = { workspace = true }
+# a catalog store whose writes fail, for the close's save after a lost window (issue #6901)
+lightcraft-catalog = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 craft-update = { workspace = true }
@@ -75,4 +77,6 @@ craft-update = { workspace = true }
 winsafe = { version = "0.0.29", features = ["shell"] }
 # the colour profile of the monitor showing the window (`win_screen_profile`)
 lightcraft-wincolor = { workspace = true }
+# the Open dialog that tells files on a camera or phone from Cancel (`platform::FileDialog::open`)
+lightcraft-cameras = { workspace = true }
 raw-window-handle = "0.6"

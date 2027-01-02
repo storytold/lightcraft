@@ -164,7 +164,7 @@ pub(crate) fn resize_brush(app: &mut LightcraftApp, k: f32, df: f32) -> Value {
         app.ui.remove_feather = (app.ui.remove_feather + df).clamp(0.0, 100.0);
         json!({"size": app.ui.remove_size, "feather": app.ui.remove_feather})
     } else {
-        app.ui.brush_size = (app.ui.brush_size * k).clamp(0.002, 0.5);
+        app.ui.brush_size = (app.ui.brush_size * k).clamp(crate::state::BRUSH_SIZE.0, crate::state::BRUSH_SIZE.1);
         app.ui.brush_feather = (app.ui.brush_feather + df).clamp(0.0, 100.0);
         json!({"size": app.ui.brush_size, "feather": app.ui.brush_feather})
     }
@@ -725,16 +725,22 @@ fn ui_commands_1(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             Ok(Value::Null)
         }
         "view.gridInfo" => {
-            // {info?: filename | exposure | date} (cycles when omitted)
+            // {info?: filename | exposure | date | none} (cycles when omitted)
             let next = match p.get("info").and_then(Value::as_str) {
-                Some(i @ ("filename" | "exposure" | "date")) => i.to_string(),
-                Some(other) => return Some(Err(format!("view.gridInfo: unknown `{other}` (filename|exposure|date)"))),
-                None => match app.ui.grid_info.as_str() {
+                Some(i @ ("filename" | "exposure" | "date" | "none")) => i.to_string(),
+                Some(other) => return Some(Err(format!("view.gridInfo: unknown `{other}` (filename|exposure|date|none)"))),
+                None => match app.ui.grid_caption() {
+                    "none" => "filename".into(),
                     "filename" => "exposure".into(),
                     "exposure" => "date".into(),
-                    _ => "filename".into(),
+                    _ => "none".into(),
                 },
             };
+            // None is the captions' own switch (Settings ▸ Display); Photo Grid already shows none
+            if next == "none" {
+                app.ui.show_filenames = false;
+                return Some(Ok(json!({"info": next})));
+            }
             app.ui.grid_info = next;
             app.ui.show_filenames = true;
             // the caption is drawn on Square Grid cells only: from Photo Grid, show it there
@@ -789,6 +795,22 @@ fn ui_commands_1(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             }
         }
         "view.secondWindow" => bool_param(id, p, "show").and_then(|show| crate::panels::second::configure(app, p, show)),
+        // {by?: "photos" | "name"}: how the Named People cards are sorted; without `by` it switches between the two
+        "people.sort" => {
+            let by = match p.get("by") {
+                None | Some(Value::Null) => Ok(match app.ui.people_sort {
+                    crate::state::PeopleSort::Photos => crate::state::PeopleSort::Name,
+                    crate::state::PeopleSort::Name => crate::state::PeopleSort::Photos,
+                }),
+                Some(v) => {
+                    v.as_str().and_then(crate::state::PeopleSort::parse).ok_or_else(|| format!("{id}: `by` must be \"photos\" or \"name\", not {v}"))
+                }
+            };
+            by.map(|by| {
+                app.ui.people_sort = by;
+                json!({"by": by.as_str()})
+            })
+        }
         "view.photoCounts" => {
             app.ui.show_counts = p.get("show").and_then(Value::as_bool).unwrap_or(!app.ui.show_counts);
             Ok(json!({"show": app.ui.show_counts}))
@@ -913,7 +935,7 @@ fn ui_commands_2(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             app.ui.person_from = None;
             app.ui.view = ViewMode::People;
             // and the source they come from (null: the whole library)
-            let people = app.caches.people(&app.session).len();
+            let people = app.caches.people_sorted(&app.session, app.ui.people_sort).len();
             let source = app.session.people_follow_source().then(|| crate::i18n::source_title(&app.session));
             Ok(json!({"people": people, "source": source}))
         }
@@ -1053,6 +1075,9 @@ fn ui_commands_2(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             let active = app.session.active().map(|a| a.0);
             let reference = app.ui.reference.filter(|r| live(*r)).or_else(|| active.filter(|a| live(*a)));
             let Some(r) = reference else {
+                if let Some(Err(e)) = active.map(|a| crate::panels::compare::refuse_hidden(app, lightcraft_catalog::PhotoId(a))) {
+                    return Some(Err(e));
+                }
                 return Some(Err(match active {
                     Some(a) => format!("photo {a} is in Recently Deleted: restore it to use it as the reference"),
                     None => "select a photo to use as the reference".into(),
@@ -1083,8 +1108,10 @@ fn ui_commands_2(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                 Some(p) if p.deleted => return Some(Err(format!("photo {id} is in Recently Deleted: restore it to use it as the reference"))),
                 Some(_) => {}
             }
-            app.ui.reference = Some(id);
-            Ok(json!({"reference": id}))
+            crate::panels::compare::refuse_hidden(app, lightcraft_catalog::PhotoId(id)).map(|()| {
+                app.ui.reference = Some(id);
+                json!({"reference": id})
+            })
         }
         "compare.swap" => crate::panels::compare::swap(app),
         "compare.topBottom" => bool_param(id, p, "on").map(|on| {
@@ -2717,7 +2744,7 @@ fn finish_export_previous(
 fn export_and_warn(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value) -> Result<Value, String> {
     let r = crate::control::export_active(app, p)?;
     let files = r.get("files").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
-    let needs_summary = files.iter().any(|f| f.get("error").is_some()) || crate::export_task::transparency_note(files).is_some();
+    let needs_summary = files.iter().any(|f| f.get("error").is_some()) || crate::export_task::loss_note(files).is_some();
     let summary = needs_summary.then(|| crate::export_task::export_summary(files, None, files.len(), false, None));
     let warning = r.get("warning").and_then(Value::as_str).filter(|_| r.get("background").is_none()).map(|w| crate::i18n::tr(w).to_string());
     let notes: Vec<String> = summary.into_iter().chain(warning).collect();
@@ -2993,9 +3020,22 @@ fn find_missing_done(app: &mut LightcraftApp, ctx: &egui::Context, plan: Result<
     }
 }
 
+/// `plan`, or why nothing of it may be applied: the interaction the call of `command` named with `params` may have ended
+/// while the files were searched (issue #7633).
+fn in_its_interaction<T>(app: &mut LightcraftApp, command: &str, params: &Value, plan: Result<T, String>) -> Result<T, String> {
+    let plan = plan?;
+    app.check_interaction(command, params).map_err(|e| e.message)?;
+    Ok(plan)
+}
+
 /// `library.findMissing {folder}` from the control channel, searched the way the menu searches: the
 /// engine's command would hold the UI thread for minutes on a network share.
-pub(crate) fn find_missing_for_control(app: &mut LightcraftApp, folder: String, reply: std::sync::mpsc::Sender<Value>) -> crate::control::Outcome {
+pub(crate) fn find_missing_for_control(
+    app: &mut LightcraftApp,
+    folder: String,
+    p: &Value,
+    reply: std::sync::mpsc::Sender<Value>,
+) -> crate::control::Outcome {
     use crate::control::{Outcome, failure, success};
     const LABEL: &str = "Find Missing Photos";
     if searching_for_missing(app) {
@@ -3013,8 +3053,10 @@ pub(crate) fn find_missing_for_control(app: &mut LightcraftApp, folder: String, 
         lightcraft_engine::cmd::missing::plan_find_missing_until(&candidates, &folder, cancel)
     };
     let answer = reply.clone();
+    let params = p.clone();
     let done = move |app: &mut LightcraftApp, ctx: &egui::Context, plan| {
         let result = if app.session.library_generation() == library {
+            let plan = in_its_interaction(app, "library.findMissing", &params, plan);
             find_missing_done(app, ctx, plan, library);
             app.ui.last_find_missing_result.take().unwrap_or_else(|| Err("Find Missing Photos: no result".into()))
         } else {
@@ -3221,8 +3263,10 @@ pub(crate) fn find_missing_on_other_drives_for_control(
 ) -> crate::control::Outcome {
     use crate::control::{Outcome, failure, success};
     let library = app.session.library_generation();
+    let params = p.clone();
     let done = move |app: &mut LightcraftApp, ctx: &egui::Context, plan| {
         let result = if app.session.library_generation() == library {
+            let plan = in_its_interaction(app, "library.findMissingOnOtherDrives", &params, plan);
             find_missing_done(app, ctx, plan, library);
             app.ui
                 .last_find_missing_result

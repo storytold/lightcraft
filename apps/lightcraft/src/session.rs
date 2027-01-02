@@ -1,6 +1,6 @@
 #[cfg(target_os = "linux")]
 use super::colord;
-use super::platform::{explorer_select_command, file_dialog};
+use super::platform::{FileDialog, explorer_select_command, file_dialog};
 use super::prefs::display_profile_dir;
 #[cfg(windows)]
 use super::win_screen_profile;
@@ -9,6 +9,17 @@ use super::{Launch, LibraryProblem, Services, Session, appearance, editors};
 use super::{keep_awake, reduce_motion, screen_profile};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use lightcraft_ui_egui::ScreenProfile;
+use lightcraft_ui_egui::pick::PickKind;
+use lightcraft_ui_egui::{PickFiles, PickFolder};
+
+fn names(paths: Vec<std::path::PathBuf>) -> Vec<String> {
+    paths.into_iter().map(|p| p.to_string_lossy().to_string()).collect()
+}
+
+/// `pick`, for a service that takes one path.
+fn first(mut pick: PickFiles) -> PickFolder {
+    Box::new(move || pick().into_iter().next())
+}
 
 /// The platform services; `cc` is the window the file dialogs belong to (its `egui_ctx` repaints
 /// when a dialog closes), and `log_file` is for Help ▸ Open Log Folder.
@@ -16,13 +27,26 @@ pub(crate) fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::
     let ctx = cc.egui_ctx.clone();
     #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
     super::platform::set_dialog_parent(cc);
+    // Buttons ask at once, on the window's thread. A choice that can't be used is no answer to
+    // them, and the window says why.
+    let (refused, pick_refused) = std::sync::mpsc::channel();
+    let direct = |kind: PickKind, set_up: fn(FileDialog) -> FileDialog| -> PickFiles {
+        let refused = refused.clone();
+        Box::new(move || {
+            set_up(file_dialog()).open(kind).map(names).unwrap_or_else(|why| {
+                // the services hold the other end for as long as they hold this one
+                let _ = refused.send(why);
+                Vec::new()
+            })
+        })
+    };
     Services {
         local_places: None,
+        pick_refused: Some(pick_refused),
         copy_file_paths: None,
         // Commands' file dialogs run on their own thread (#191): a dialog on the UI thread
         // stopped the window answering the compositor, which then reported the app as hung.
         picker: Some(Box::new(move |req: lightcraft_ui_egui::pick::PickRequest| {
-            use lightcraft_ui_egui::pick::PickKind;
             let (tx, rx) = std::sync::mpsc::channel();
             let repaint = ctx.clone();
             // made here, on the main thread, for the macOS menu bar
@@ -39,31 +63,23 @@ pub(crate) fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::
                     if let Some(n) = &req.file_name {
                         d = d.set_file_name(n);
                     }
-                    let s = |p: std::path::PathBuf| p.to_string_lossy().to_string();
-                    let paths: Vec<String> = match req.kind {
-                        PickKind::Files => d.pick_files().unwrap_or_default().into_iter().map(s).collect(),
-                        PickKind::File => d.pick_file().map(s).into_iter().collect(),
-                        PickKind::Folder => d.pick_folder().map(s).into_iter().collect(),
-                        PickKind::Save => d.save_file().map(s).into_iter().collect(),
+                    let paths = match req.kind {
+                        PickKind::Save => Ok(d.save_file().into_iter().collect()),
+                        kind => d.open(kind),
                     };
                     // the app may have quit meanwhile: nobody to tell
-                    let _ = tx.send(paths);
+                    let _ = tx.send(paths.map(names));
                     repaint.request_repaint();
                 })
                 .map_err(|e| format!("could not start the file dialog: {e}"))?;
             Ok(rx)
         })),
         log_file: log_file.map(|p| p.display().to_string()),
-        pick_lightroom_catalog: Some(Box::new(|| {
-            file_dialog()
-                .set_title(lightcraft_ui_egui::i18n::tr("Import Lightroom Catalog"))
+        pick_lightroom_catalog: Some(first(direct(PickKind::File, |d| {
+            d.set_title(lightcraft_ui_egui::i18n::tr("Import Lightroom Catalog"))
                 .add_filter_nocase(lightcraft_ui_egui::i18n::tr("Lightroom Classic Catalog"), &["lrcat", "zip"])
-                .pick_file()
-                .map(|p| p.to_string_lossy().to_string())
-        })),
-        pick_folder: Some(Box::new(|| {
-            file_dialog().set_title(lightcraft_ui_egui::i18n::tr("Open Library")).pick_folder().map(|p| p.to_string_lossy().to_string())
-        })),
+        }))),
+        pick_folder: Some(first(direct(PickKind::Folder, |d| d.set_title(lightcraft_ui_egui::i18n::tr("Open Library"))))),
         #[cfg(target_os = "linux")]
         open_model_folder: Some(std::sync::Arc::new(|path: &str| {
             let mut cmd = std::process::Command::new("xdg-open");
@@ -102,52 +118,28 @@ pub(crate) fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::
         } else {
             None
         },
-        pick_files: Some(Box::new(|| {
-            file_dialog()
-                .add_filter_nocase(lightcraft_ui_egui::i18n::tr("Photos"), lightcraft_engine::import::EXTENSIONS)
-                .pick_files()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|p| p.to_string_lossy().to_string())
-                .collect()
+        pick_files: Some(direct(PickKind::Files, |d| {
+            d.add_filter_nocase(lightcraft_ui_egui::i18n::tr("Photos"), lightcraft_engine::import::EXTENSIONS)
         })),
-        pick_denoise_model: Some(Box::new(|allow_archive| {
-            let dialog = file_dialog();
-            let dialog = if allow_archive {
-                dialog.add_filter_nocase(lightcraft_ui_egui::i18n::tr("Denoise model"), &["onnx", "dtmodel"])
-            } else {
-                dialog.add_filter_nocase(lightcraft_ui_egui::i18n::tr("ONNX model"), &["onnx"])
-            };
-            dialog.pick_file().map(|p| vec![p.to_string_lossy().into_owned()]).unwrap_or_default()
+        pick_denoise_model: Some({
+            let mut with_archives =
+                direct(PickKind::File, |d| d.add_filter_nocase(lightcraft_ui_egui::i18n::tr("Denoise model"), &["onnx", "dtmodel"]));
+            let mut models = direct(PickKind::File, |d| d.add_filter_nocase(lightcraft_ui_egui::i18n::tr("ONNX model"), &["onnx"]));
+            Box::new(move |allow_archive| if allow_archive { with_archives() } else { models() })
+        }),
+        pick_preset_files: Some(direct(PickKind::Files, |d| {
+            d.set_title(lightcraft_ui_egui::i18n::tr("Import Presets")).add_filter_nocase(
+                lightcraft_ui_egui::i18n::tr("Presets & Profiles"),
+                &["lcpreset", "xmp", "lrtemplate", "zip", "dng", "lmp", "mplumpack", "cube"],
+            )
         })),
-        pick_preset_files: Some(Box::new(|| {
-            file_dialog()
-                .set_title(lightcraft_ui_egui::i18n::tr("Import Presets"))
-                .add_filter_nocase(
-                    lightcraft_ui_egui::i18n::tr("Presets & Profiles"),
-                    &["lcpreset", "xmp", "lrtemplate", "zip", "dng", "lmp", "mplumpack", "cube"],
-                )
-                .pick_files()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|p| p.to_string_lossy().to_string())
-                .collect()
-        })),
-        pick_model_file: Some(Box::new(|| {
-            file_dialog()
-                .set_title(lightcraft_ui_egui::i18n::tr("Add a Face Recognition Model"))
+        pick_model_file: Some(direct(PickKind::File, |d| {
+            d.set_title(lightcraft_ui_egui::i18n::tr("Add a Face Recognition Model"))
                 .add_filter_nocase(lightcraft_ui_egui::i18n::tr("Face models (ONNX)"), &["onnx"])
-                .pick_file()
-                .map(|p| vec![p.to_string_lossy().to_string()])
-                .unwrap_or_default()
         })),
-        pick_tracklog: Some(Box::new(|| {
-            file_dialog()
-                .set_title(lightcraft_ui_egui::i18n::tr("Auto-Tag from Tracklog"))
+        pick_tracklog: Some(direct(PickKind::File, |d| {
+            d.set_title(lightcraft_ui_egui::i18n::tr("Auto-Tag from Tracklog"))
                 .add_filter_nocase(lightcraft_ui_egui::i18n::tr("GPS Track Log"), &["gpx"])
-                .pick_file()
-                .map(|p| vec![p.to_string_lossy().to_string()])
-                .unwrap_or_default()
         })),
         // macOS doesn't colour-manage the window: previews follow the screen's profile (#787)
         #[cfg(target_os = "macos")]
@@ -171,14 +163,14 @@ pub(crate) fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::
         keep_awake: Some(keep_awake::service()),
         #[cfg(not(target_os = "macos"))]
         keep_awake: None,
-        pick_display_profile: Some(Box::new(|| {
-            let mut d = file_dialog()
+        pick_display_profile: Some(direct(PickKind::File, |d| {
+            let d = d
                 .set_title(lightcraft_ui_egui::i18n::tr("Choose Monitor Profile"))
                 .add_filter_nocase(lightcraft_ui_egui::i18n::tr("ICC Profiles"), &["icc", "icm"]);
-            if let Some(dir) = display_profile_dir() {
-                d = d.set_directory(dir);
+            match display_profile_dir() {
+                Some(dir) => d.set_directory(dir),
+                None => d,
             }
-            d.pick_file().map(|p| vec![p.to_string_lossy().to_string()]).unwrap_or_default()
         })),
         save_preset_file: Some(Box::new(|name: &str| {
             file_dialog()
@@ -188,13 +180,9 @@ pub(crate) fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::
                 .save_file()
                 .map(|p| p.to_string_lossy().to_string())
         })),
-        pick_keyword_list: Some(Box::new(|| {
-            file_dialog()
-                .set_title(lightcraft_ui_egui::i18n::tr("Import Keywords"))
+        pick_keyword_list: Some(direct(PickKind::File, |d| {
+            d.set_title(lightcraft_ui_egui::i18n::tr("Import Keywords"))
                 .add_filter_nocase(lightcraft_ui_egui::i18n::tr("Keyword Lists"), &["txt", "utf8"])
-                .pick_file()
-                .map(|p| vec![p.to_string_lossy().to_string()])
-                .unwrap_or_default()
         })),
         save_keyword_list: Some(Box::new(|name: &str| {
             file_dialog()
@@ -204,15 +192,9 @@ pub(crate) fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::
                 .save_file()
                 .map(|p| p.to_string_lossy().to_string())
         })),
-        pick_curve_preset_files: Some(Box::new(|| {
-            file_dialog()
-                .set_title(lightcraft_ui_egui::i18n::tr("Import Point Curve Presets"))
+        pick_curve_preset_files: Some(direct(PickKind::Files, |d| {
+            d.set_title(lightcraft_ui_egui::i18n::tr("Import Point Curve Presets"))
                 .add_filter_nocase(lightcraft_ui_egui::i18n::tr("Point Curve Presets"), &["lccurve", "json"])
-                .pick_files()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|p| p.to_string_lossy().to_string())
-                .collect()
         })),
         save_curve_preset_file: Some(Box::new(|name: &str| {
             file_dialog()
@@ -222,15 +204,9 @@ pub(crate) fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::
                 .save_file()
                 .map(|p| p.to_string_lossy().to_string())
         })),
-        pick_slideshow_templates: Some(Box::new(|| {
-            file_dialog()
-                .set_title(lightcraft_ui_egui::i18n::tr("Import Slideshow Templates"))
+        pick_slideshow_templates: Some(direct(PickKind::Files, |d| {
+            d.set_title(lightcraft_ui_egui::i18n::tr("Import Slideshow Templates"))
                 .add_filter_nocase(lightcraft_ui_egui::i18n::tr("Slideshow Templates"), &["json"])
-                .pick_files()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|p| p.to_string_lossy().to_string())
-                .collect()
         })),
         save_slideshow_template: Some(Box::new(|name: &str| {
             file_dialog()
@@ -240,15 +216,9 @@ pub(crate) fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::
                 .save_file()
                 .map(|p| p.to_string_lossy().to_string())
         })),
-        pick_print_templates: Some(Box::new(|| {
-            file_dialog()
-                .set_title(lightcraft_ui_egui::i18n::tr("Import Print Templates"))
+        pick_print_templates: Some(direct(PickKind::Files, |d| {
+            d.set_title(lightcraft_ui_egui::i18n::tr("Import Print Templates"))
                 .add_filter_nocase(lightcraft_ui_egui::i18n::tr("Print Templates"), &[lightcraft_engine::print::template::FILE_EXT])
-                .pick_files()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|p| p.to_string_lossy().to_string())
-                .collect()
         })),
         save_print_template: Some(Box::new(|name: &str| {
             file_dialog()

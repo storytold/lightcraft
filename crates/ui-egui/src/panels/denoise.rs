@@ -508,7 +508,11 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         let dl = downloads.iter().find(|d| d["id"] == m["id"]);
         model_row(app, ui, t, m, dl, runtime);
     }
-    hint(ui, t, "Works on raw files from cameras with a standard (Bayer) sensor. Other files keep their normal noise reduction.");
+    hint(
+        ui,
+        t,
+        "Works on raw files from cameras with a standard (Bayer) sensor. The built-in denoiser also works on Fujifilm X-Trans raw files. Other files keep their normal noise reduction.",
+    );
     work_section(app, ui, t, &list);
 }
 
@@ -578,9 +582,9 @@ fn speed_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, list: &
         ui,
         t,
         if neural_engine {
-            "Automatic uses the Neural Engine or the graphics card, whichever is faster than the processor: they are timed on this computer the first time a photo is made."
+            "Automatic uses the Neural Engine or the graphics card, whichever is faster than the processor: they are timed on this computer the first time a photo is made. X-Trans denoising always uses the processor."
         } else {
-            "Automatic uses the graphics card where it is faster than the processor: both are timed on this computer the first time a photo is made."
+            "Automatic uses the graphics card where it is faster than the processor: both are timed on this computer the first time a photo is made. X-Trans denoising always uses the processor."
         },
     );
     if neural_engine {
@@ -772,7 +776,7 @@ fn device_line(d: &Value, run_on: &str) -> String {
         Some("cpu") => {
             tr_format!("Running on the processor: {}.", tr(d["reason"].as_str().unwrap_or("the graphics card is not used")).trim_end_matches('.'))
         }
-        _ => tr("The graphics card is set up when the next photo is denoised.").into(),
+        _ => tr(d["reason"].as_str().unwrap_or("The graphics card is set up when the next eligible photo is denoised.")).into(),
     }
 }
 

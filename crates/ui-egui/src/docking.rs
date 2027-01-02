@@ -690,12 +690,16 @@ fn commit(app: &mut crate::LightcraftApp, workspace: Workspace) {
 pub(crate) fn set_scope_shown(app: &mut crate::LightcraftApp, scope: Scope, show: bool) -> Result<(), String> {
     let mut workspace = current(app);
     let panel = Panel::of_scope(scope);
-    sync(&mut workspace, app)?;
     if show {
-        reveal(&mut workspace, panel)?;
+        let before = app.ui.scopes.clone();
         app.ui.scopes.turn_on(scope);
+        if let Err(error) = sync(&mut workspace, app).and_then(|()| reveal(&mut workspace, panel)) {
+            app.ui.scopes = before;
+            return Err(error);
+        }
         app.dock_revealed = Some(panel);
     } else {
+        sync(&mut workspace, app)?;
         set_visible(&mut workspace, panel, false)?;
         app.ui.scopes.hide(scope);
     }
@@ -1122,23 +1126,23 @@ fn from_ui(app: &crate::LightcraftApp) -> Workspace {
 fn sync(workspace: &mut Workspace, app: &crate::LightcraftApp) -> Result<(), String> {
     let panels =
         [(Panel::Library, app.ui.left_panel), (Panel::Tools, app.ui.right != crate::state::RightPanel::None), (Panel::Presets, app.ui.presets)];
-    // A scope without a dock place is under the histogram: it is never opened here. The ones to show go first, as
-    // reopening one of a group closed together brings back the others.
-    let mut scopes: Vec<_> = Scope::ALL
-        .into_iter()
-        .map(|scope| (Panel::of_scope(scope), app.ui.scopes.is_on(scope)))
-        .filter(|(panel, _)| has_place(workspace, *panel))
-        .collect();
-    scopes.sort_by_key(|(_, visible)| !*visible);
-    if panels.iter().chain(&scopes).all(|(panel, visible)| workspace.layout().contains(panel) == *visible) {
+    // A scope without a dock place is under the histogram: it is never opened here.
+    let scopes =
+        Scope::ALL.into_iter().map(|scope| (Panel::of_scope(scope), app.ui.scopes.is_on(scope))).filter(|(panel, _)| has_place(workspace, *panel));
+    let mut requested: Vec<_> = panels.into_iter().chain(scopes).collect();
+    if requested.iter().all(|(panel, visible)| workspace.layout().contains(panel) == *visible) {
         return Ok(());
     }
+    // The ones to show go first, as reopening one of a group closed together brings back the others.
+    requested.sort_by_key(|(_, visible)| !*visible);
     // Apply pending visibility changes together. A refused close in a locked workspace leaves
     // the other panels and their recorded places alone as well.
     let mut next = workspace.clone();
-    for (panel, visible) in panels.into_iter().chain(scopes) {
+    for (panel, visible) in requested {
+        next.locked = workspace.locked && workspace.layout().contains(&panel);
         set_visible(&mut next, panel, visible)?;
     }
+    next.locked = workspace.locked;
     *workspace = next;
     Ok(())
 }

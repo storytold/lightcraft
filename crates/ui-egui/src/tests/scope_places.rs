@@ -306,6 +306,24 @@ fn a_locked_workspace_and_bad_params_change_nothing() {
 }
 
 #[test]
+fn a_scope_closed_with_its_group_reopens_alone_in_a_locked_workspace() {
+    for (command, opened, other) in [("view.waveform", Panel::Waveform, Panel::Vectorscope), ("view.waveform", Panel::Waveform, Panel::Library)] {
+        let case = format!("{command} after closing {opened:?} with {other:?}");
+        let mut h = edit_panel();
+        done(&mut h, "ui.dock", json!({"operation": "open", "panel": opened}));
+        done(&mut h, "ui.dock", json!({"operation": "open", "panel": other}));
+        done(&mut h, "ui.dock", json!({"operation": "move", "panel": other, "target": opened, "zone": "center"}));
+        done(&mut h, "ui.dock", json!({"action": {"CloseGroup": {"panel": opened}}}));
+        assert!(!docked(&h, opened) && !docked(&h, other), "{case}: the group is closed");
+        let r = h.request("ui.set", json!({"docking": {"locked": true}}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        done(&mut h, command, json!({}));
+        assert!(docked(&h, opened), "{case}: the requested panel opens");
+        assert!(!docked(&h, other), "{case}: the other one stays closed");
+    }
+}
+
+#[test]
 fn a_docked_scope_measures_in_other_tools_and_with_tools_closed() {
     let mut h = edit_panel();
     place(&mut h, "waveform", "below");

@@ -348,6 +348,67 @@ fn a_scan_gone_stale_in_the_dialog_is_made_again_in_the_background() {
     assert_eq!(in_library(&h), vec!["a.png", "c.png"], "c came in, the missing b went");
 }
 
+/// The synchronize's thread can't start (the system is out of threads): the scan it was handed is
+/// made again in the background, keeping the choices, so the dialog's counts can be used once it
+/// is back, and Synchronize then works (#7789).
+#[test]
+fn a_synchronize_whose_worker_cannot_start_scans_again_keeping_the_choices() {
+    let dir = Scratch::new("refused");
+    let mut h = changed_folder(&dir);
+    open_and_scan(&mut h, &dir.path("trip"));
+    tick_remove_missing(&mut h);
+    crate::tasks::refused::next(1);
+    let r = h.request("ui.dialog.confirm", json!({}), T);
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(r.to_string().contains("could not start"), "{r}");
+    assert!(h.app.sync_run.is_none());
+    assert_eq!(in_library(&h), vec!["a.png", "b.png"]);
+    assert!(matches!(h.app.ui.dialog, Some(Dialog::SynchronizeFolder { .. })), "{:?}", h.app.ui.dialog);
+    // (the refused start used up the scan; a small folder's new one can end within the request's frames)
+    assert!(h.app.sync.is_some() || h.app.sync_changes.is_some(), "scanning again");
+    let rescanned = h.step_until(T, |h| matches!(&h.app.ui.dialog, Some(Dialog::SynchronizeFolder { counts: Some(_), .. })));
+    assert!(rescanned, "and scans again");
+    assert!(matches!(h.app.ui.dialog, Some(Dialog::SynchronizeFolder { remove_missing: true, .. })), "keeping what was ticked");
+    assert!(h.app.sync_changes.is_some(), "with a scan to hand over");
+    synchronize(&mut h);
+    assert_eq!(in_library(&h), vec!["a.png", "c.png"], "c came in, the missing b went");
+}
+
+/// The scan's thread can't start: Synchronize Folder is an error that opens no dialog and keeps the
+/// import probe cache the scan took, so the next scan doesn't probe unchanged files again (#7789).
+#[test]
+fn a_synchronize_scan_whose_worker_cannot_start_keeps_the_probe_cache() {
+    let dir = Scratch::new("scan-refused");
+    let mut h = changed_folder(&dir);
+    let kept = dir.path("trip/a.png");
+    h.app.session.import_probes.insert(kept.clone(), lightcraft_engine::media::ProbeInfo::default());
+    crate::tasks::refused::next(1);
+    let r = crate::sync::open(&mut h.app, &dir.path("trip"), "trip", false);
+    assert!(r.as_ref().is_err_and(|e| e.contains("could not start")), "{r:?}");
+    assert!(h.app.sync.is_none());
+    assert!(h.app.ui.dialog.is_none(), "{:?}", h.app.ui.dialog);
+    assert!(h.app.session.import_probes.contains_key(&kept), "the cache went back to the session");
+}
+
+/// Switching the scan mode scans again; a new scan whose thread can't start is an error that keeps
+/// the mode and the scan the dialog has, so Synchronize still works with it (#7789).
+#[test]
+fn a_mode_switch_whose_scan_cannot_start_keeps_the_scan_before() {
+    let dir = Scratch::new("mode-refused");
+    let mut h = changed_folder(&dir);
+    open_and_scan(&mut h, &dir.path("trip"));
+    let mode = h.app.ui.settings.sync_mode;
+    let other = if mode == lightcraft_engine::sync::SyncMode::Fast { "full" } else { "fast" };
+    crate::tasks::refused::next(1);
+    let r = crate::sync::set_mode(&mut h.app, &json!({"mode": other}));
+    assert!(r.as_ref().is_err_and(|e| e.contains("could not start")), "{r:?}");
+    assert_eq!(h.app.ui.settings.sync_mode, mode);
+    assert!(h.app.sync_changes.is_some(), "the scan before is kept");
+    assert!(matches!(h.app.ui.dialog, Some(Dialog::SynchronizeFolder { counts: Some(_), .. })), "{:?}", h.app.ui.dialog);
+    synchronize(&mut h);
+    assert_eq!(in_library(&h), vec!["a.png", "b.png", "c.png"], "c came in");
+}
+
 /// Scan the changed folder and confirm the synchronize with its worker held where it reads the new
 /// file (it grew after the scan, so the work reads it again): the worker can't get past that until
 /// the returned gate is opened, so a Cancel made first is always seen before the file is done.

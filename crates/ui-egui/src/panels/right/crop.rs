@@ -42,7 +42,12 @@ fn picked_label(app: &LightcraftApp) -> Option<String> {
     use crate::state::PickedAspect;
     let active = app.session.active()?;
     let untouched = app.session.develop_of(active).is_some_and(|d| d.crop == lightcraft_develop::Crop::default());
-    let picked = if untouched { app.ui.crop_aspect_picked_last.as_ref() } else { app.ui.crop_aspect_picked.get(&active) }?;
+    let picked = if untouched {
+        app.crop_tool_default_aspect(active)?.as_array()?;
+        app.ui.crop_aspect_picked_last.as_ref()
+    } else {
+        app.ui.crop_aspect_picked.get(&active)
+    }?;
     let lock = app.crop_tool_aspect()?;
     match picked {
         PickedAspect::Saved(name) => {
@@ -982,6 +987,16 @@ pub(super) fn crop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let d = app.session.develop_of(id).unwrap_or_default();
     heading(app, ui);
     ui.add_space(craft::ui::runtime::env::Env::of(ui).tokens.space.gap.tight);
+    if app.session.stored_shape_is_wrong(id) {
+        let reload = block(ui, crate::widgets::wrong_size_notice);
+        if reload
+            && aspect_real(ui)
+            && let Err(e) = app.run("photo.reload", json!({"ids": [id.0]}))
+        {
+            crate::reload::report_error(app, ui.ctx(), e);
+        }
+        ui.add_space(craft::theme::Space::S16.px());
+    }
     ratio_block(app, ui, id, &d);
     ui.add_space(craft::theme::Space::S16.px());
     straighten_block(app, ui, id, &d);
