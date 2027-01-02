@@ -188,13 +188,28 @@ pub(crate) fn stopped_while_running(text: &str, log_file: Option<&std::path::Pat
         .show();
 }
 
+/// Whether a native message box can be counted on before the app's event loop has run. Not on macOS:
+/// a nightly launch refused that early hung there in an alert nobody could see instead of exiting
+/// (GridCraft Mac smoke, 2026-11-26).
+pub(crate) fn dialog_before_event_loop(macos: bool) -> bool {
+    !macos
+}
+
+/// Whether [`startup_failed`] opens its message box. Not with `LIGHTCRAFT_NO_PREFS` (`no_prefs`; tests
+/// and scripts: no dialog to click away).
+pub(crate) fn startup_dialog(no_prefs: bool, before_event_loop: bool, macos: bool) -> bool {
+    !no_prefs && (!before_event_loop || dialog_before_event_loop(macos))
+}
+
 /// The window could not start (e.g. no usable graphics device): say so in the log and in a native
 /// message box naming the log file, instead of exiting without a trace — the release builds have
 /// no console on Windows, and an app started from Finder shows no standard error (issue #260).
-pub(crate) fn startup_failed(error: &str, log_file: Option<&std::path::Path>) {
+/// `before_event_loop`: the start failed before `eframe::run_native`, where macOS gets the log and
+/// standard error only ([`startup_dialog`]).
+pub(crate) fn startup_failed(error: &str, log_file: Option<&std::path::Path>, before_event_loop: bool) {
     log::error!("LightCraft could not open its window: {error}");
-    if std::env::var_os("LIGHTCRAFT_NO_PREFS").is_some() {
-        return; // tests and scripts: no dialog to click away
+    if !startup_dialog(std::env::var_os("LIGHTCRAFT_NO_PREFS").is_some(), before_event_loop, cfg!(target_os = "macos")) {
+        return;
     }
     let (title, text) = lightcraft_ui_egui::i18n::startup_failed_message(error, log_file.map(|p| p.display().to_string()).as_deref());
     let _ = rfd::MessageDialog::new()
