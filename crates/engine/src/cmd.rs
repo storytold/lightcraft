@@ -15,7 +15,7 @@ mod cull;
 pub mod curves;
 pub mod dcp_profiles;
 pub(crate) mod denoise;
-mod develop;
+pub(crate) mod develop;
 pub(crate) use develop::{paste_items, pasted, prepare_photo_for_wb_partial, preset_keeps_wb_numbers, wb_partial_names_one_field};
 mod edit;
 mod export;

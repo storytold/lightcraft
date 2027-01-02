@@ -77,7 +77,11 @@ has no valid capture time, the sidecar's `exif:DateTimeOriginal`, else `photosho
 remains available in the raw property map, and does not prevent the next valid capture-time property from being used.
 `xmp:Rating="-1"` (the XMP convention for rejected) sets the reject flag, also when the sidecar still holds an `lc:flag`
 LightCraft wrote before another app rejected the photo. Develop settings come from
-`lc:settings` when present (exact); otherwise from the `crs:` fields below (approximate).
+`lc:settings` when present (exact); otherwise from the `crs:` fields below (approximate). The packet embedded in a DNG is
+the exception: LightCraft writes `lc:settings` there only when it makes the file and never saves into it again, so another
+application's `crs:` edits beside them are later and are read instead, in place of all of LightCraft's. Neutral `crs:` settings, which that application
+also writes when it saves only a rating, are no edit, and neither are its sharpening, noise reduction and lens profile
+defaults (issue #7702). In a sidecar nothing tells which edit came last, so `lc:settings` is read.
 
 When foreign `crs:` settings are only partly transferable, `library.import` includes per-photo `warnings` in its
 report. Warnings identify unsupported profile names, saved Upright geometry that can't be kept and will be recalculated, and other

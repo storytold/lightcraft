@@ -1273,7 +1273,7 @@ impl crate::Session {
     }
 
     /// [`Session::source_info`] of photo `photo` as given (its develop settings may not be the catalog's).
-    fn source_info_of(&self, photo: &Photo) -> SourceInfo {
+    pub(crate) fn source_info_of(&self, photo: &Photo) -> SourceInfo {
         let profile = self.media.camera_profile_of(photo).map(|(tag, _)| tag);
         let lens = super::cache::chosen_lens(photo);
         let facts = self.media.source_facts(photo, source_info(photo), profile.as_deref(), lens.as_deref());
