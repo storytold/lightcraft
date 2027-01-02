@@ -255,7 +255,11 @@ fn a_model_removal_that_fails_can_be_tried_again() {
     x.s.execute("denoise.models.list", &json!({})).unwrap();
     assert_eq!(active(&x.s).as_deref(), Some("stand-in"));
     // the settings can't be written: the model is still there, and still the one in use
-    let Some(held) = Held::new(&models.join("settings.json")) else { return };
+    let Some(held) = Held::new(&models.join("settings.json")) else {
+        drop(x.s);
+        let _ = std::fs::remove_dir_all(x.dir);
+        return;
+    };
     assert!(remove(&mut x.s).is_err());
     assert_eq!(active(&x.s).as_deref(), Some("stand-in"));
     drop(held);

@@ -430,7 +430,11 @@ fn a_model_removal_that_fails_can_be_tried_again() {
     let (models, home) = (d.join("models"), d.join("models").join(&id));
     let remove = |s: &mut Session| s.execute("faces.models.remove", &json!({"id": id}));
     // the settings can't be written: the model is still there, and still the one in use
-    let Some(held) = Held::new(&models.join("settings.json")) else { return };
+    let Some(held) = Held::new(&models.join("settings.json")) else {
+        drop(s);
+        let _ = std::fs::remove_dir_all(&d);
+        return;
+    };
     assert!(remove(&mut s).is_err());
     drop(held);
     assert!(home.join("model.onnx").exists() && home.join("face-model.json").exists());
