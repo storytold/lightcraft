@@ -415,7 +415,7 @@ fn saving_a_view_with_two_unclosed_quotes_is_refused() {
 #[test]
 fn saving_a_view_keeps_the_albums_keyword_as_a_path() {
     use lightcraft_catalog::{Op, Photo, PhotoId, Source};
-    for own in ["Beach", "24\" Prints"] {
+    for own in ["Beach", "24\" Prints", " Beach "] {
         let mut s = Session::new();
         let (below, level) = (format!("{own}|Dunes"), format!("Trips|{own}"));
         for (id, keyword) in [(1, own), (2, below.as_str()), (3, "Shore"), (4, level.as_str()), (5, "Other")] {

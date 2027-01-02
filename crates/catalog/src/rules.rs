@@ -1323,7 +1323,8 @@ impl Rule {
             }
             _ => {}
         }
-        let want = lower(value);
+        // (a keyword path as it is written, spaces at its ends included)
+        let want = value.as_str().filter(|_| op == "isUnder").map_or_else(|| lower(value), str::to_string);
         let text = |have: &str| text_op(op, have, &want);
         let yes = |have: bool| bool_value(value).is_some_and(|b| have == b);
         match field {
