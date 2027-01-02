@@ -68,6 +68,9 @@ copy_font_licences() {
   for lic in "$CRAFT_FONTS_DIR"/fonts/*/OFL.txt; do
     [[ -f "$lic" ]] || continue
     family="$(basename "$(dirname "$lic")")"
+    # The app's own Inter licence is already there as OFL-Inter.txt. craft-fonts has the same text, and
+    # nightly-archive.py refuses a second name that differs only in case.
+    [[ "$family" != inter ]] || continue
     cp "$lic" "$dest/OFL-$family.txt"
   done
 }
