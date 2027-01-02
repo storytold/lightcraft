@@ -807,7 +807,8 @@ impl<'a> Placer<'a> {
                             // file, copied as it is, so the sidecar that failed held the look. No boundary.
                             // What was written is recorded, so that a later Update can finish it.
                             Put::Stopped(done, err) => {
-                                left.extend(files[..done].iter().filter(|f| (self.disk.exists)(f)).cloned());
+                                // Update leaves a file that comes out the same as it is, and that one can go missing.
+                                left.extend(files[..done].iter().filter(|f| known.is_none() || (self.disk.exists)(f)).cloned());
                                 files.iter().for_each(|f| self.taken.add(f));
                                 if let Some(written) = Written::unfinished(photo, &new[..done], before, self.disk) {
                                     self.known.save(written);
