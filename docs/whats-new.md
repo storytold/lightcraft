@@ -73,6 +73,10 @@
   LightCraft developed the whole photo first and then threw the result away, so adding a few missing photos to an
   export took as long as making all of it (issue #7724).
 
+### The import counts every photo already in the library
+- The review's "already in the library" count was too low when the source also held a file of a deleted photo that
+  Restore refuses. Each such file took one off the count (issue #7784).
+
 ### Your own fonts in the browser version
 - A site that hosts LightCraft can add fonts for album names, keywords and other interface text, for example Vazirmatn
   for Persian, without rebuilding it: put them in the fonts folder next to the page and list them in

@@ -647,6 +647,17 @@ mod tests {
         assert_eq!(dup_counts(&d), (2, 1, 0));
     }
 
+    /// A file in Recently Deleted that Restore refuses takes none from the files already in the library (#7784).
+    #[test]
+    fn a_refused_restore_is_not_taken_from_the_files_in_the_library() {
+        let in_library = ImportCandidate { path: "a.NEF".into(), duplicate: Some("path".into()), existing: Some(1), ..Default::default() };
+        let refused = ImportCandidate { path: "b.DNG".into(), restore_refused: Some("changed".into()), existing: Some(2), ..Default::default() };
+        let deleted = ImportCandidate { path: "c.NEF".into(), duplicate: Some("content".into()), existing: Some(3), ..Default::default() };
+        let mut d = ImportDialog::new(vec![in_library, refused, deleted]);
+        d.set_trashed(vec![false, true, true]);
+        assert_eq!(dup_counts(&d), (1, 0, 2));
+    }
+
     /// A toggle per file type: the raws only, without the JPEGs beside them (issue #344).
     #[test]
     fn file_types_check_and_uncheck_together() {
