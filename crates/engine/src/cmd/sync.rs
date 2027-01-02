@@ -103,7 +103,9 @@ pub fn plan(s: &mut Session, p: &Value) -> Result<(Changes, SyncChoice)> {
 pub fn plan_own_scan(s: &mut Session, p: &Value) -> Result<(SyncInput, SyncMode)> {
     const C: &str = "folder.synchronize";
     let (path, mode) = (path(p, C)?, mode(p, C)?.unwrap_or_default());
-    Ok((SyncInput::new(s, &path, bool_or(p, "disk", false)).map_err(|e| bad(C, e.to_string()))?, mode))
+    let input = SyncInput::new(s, &path, bool_or(p, "disk", false)).map_err(|e| bad(C, e.to_string()))?;
+    let input = if bool_or(p, "importNew", SyncChoice::default().import_new) { input } else { input.for_missing() };
+    Ok((input, mode))
 }
 
 /// The answer of `folder.synchronize`.
