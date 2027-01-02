@@ -735,11 +735,12 @@ fn result_dialog(value: &Value, summary: &str, catalog: &lightcraft_catalog::Cat
             in_trash = in_trash
         ));
     }
-    // images whose catalog records are incomplete or contradictory come as data (`skipped`), said
+    // images whose catalog records are incomplete, contradictory or without an id come as data (`skipped`), said
     // here in the UI language; their ids and reasons are in the report for the CLI and agents
     let skipped = report["skipped"].as_array().map_or(&[][..], Vec::as_slice);
     let contradictory = skipped.iter().filter(|s| matches!(s["reason"].as_str(), Some("duplicateId" | "masterIsCopy"))).count();
-    let incomplete = skipped.len() - contradictory;
+    let unidentified = skipped.iter().filter(|s| s["reason"] == "invalidId").count();
+    let incomplete = skipped.len() - contradictory - unidentified;
     if incomplete > 0 {
         details.push(crate::i18n::tr_format!(
             "{skipped} catalog images were not imported because their records in the catalog are incomplete.",
@@ -750,6 +751,12 @@ fn result_dialog(value: &Value, summary: &str, catalog: &lightcraft_catalog::Cat
         details.push(crate::i18n::tr_format!(
             "{skipped} catalog images were not imported because their records in the catalog contradict others (a repeated image id, or a virtual copy of a virtual copy).",
             skipped = contradictory
+        ));
+    }
+    if unidentified > 0 {
+        details.push(crate::i18n::tr_format!(
+            "{skipped} catalog images were not imported because their image ids in the catalog are damaged.",
+            skipped = unidentified
         ));
     }
     // photos that kept their own profile (made for another camera), said as a file import says it
@@ -1537,6 +1544,23 @@ mod tests {
         assert_eq!(details.len(), 3, "{details:?}");
         assert_eq!(details[1], "1 catalog images were not imported because their records in the catalog are incomplete.");
         assert!(details[2].starts_with("2 catalog images were not imported because their records in the catalog contradict others"), "{details:?}");
+    }
+
+    /// An image whose id is damaged is its own line, not counted as an incomplete record.
+    #[test]
+    fn damaged_image_ids_are_their_own_line() {
+        let value = json!({"report": {"photos": 3, "collections": 0, "skipped": [
+            {"image": 7, "reason": "missingFile"},
+            {"image": null, "reason": "invalidId"},
+            {"image": null, "reason": "invalidId"},
+        ]}});
+        crate::i18n::set_language(crate::i18n::Locale::En);
+        let crate::state::Dialog::LightroomResult { details, .. } = result_dialog(&value, "done", &Default::default()) else {
+            panic!("not a Lightroom result")
+        };
+        assert_eq!(details.len(), 3, "{details:?}");
+        assert!(details[1].starts_with("1 catalog images") && details[1].contains("incomplete"), "{details:?}");
+        assert!(details[2].starts_with("2 catalog images") && details[2].contains("image ids"), "{details:?}");
     }
 
     /// The photos a catalog import left with their own profile (its count is in the report) are one line, said as a

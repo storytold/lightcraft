@@ -1681,7 +1681,7 @@ fn a_duplicate_image_id_costs_only_the_duplicate() {
         let catalog = read_tables(&tables, &format!("duplicate-{duplicate_file}"));
         let read: Vec<_> = catalog.photos.iter().map(|p| (p.source_id, p.uuid.as_str())).collect();
         assert_eq!(read, [(1, "master"), (2, "copy")], "{case}");
-        assert_eq!(catalog.skipped, [SkippedImage { image: 1, reason: SkipReason::DuplicateId }], "{case}");
+        assert_eq!(catalog.skipped, [SkippedImage { image: Some(1), reason: SkipReason::DuplicateId }], "{case}");
         assert!(catalog.warnings.is_empty(), "{case}: {:?}", catalog.warnings);
         let mut s = crate::Session::new();
         let r = apply(&mut s, catalog, false).unwrap();
@@ -2842,10 +2842,11 @@ fn complementary_file_type_imports_reuse_the_complete_recovery_archive() {
 }
 
 /// The images a damaged catalog has skipped are in the recovery archive with the reasons, each with what the catalog
-/// keeps for it. A repeated image id has only its own row: the other records under that id are the first image's.
+/// keeps for it. A repeated image id has only its own row: the other records under that id are the first image's. So
+/// has an id that is not a whole number, which no other record can name.
 #[test]
 fn the_recovery_archive_keeps_the_skipped_images_records() {
-    use SqlValue::{Integer as I, Null as N, Text as T};
+    use SqlValue::{Integer as I, Null as N, Real as R, Text as T};
     let root = std::env::temp_dir().join(format!("lightcraft-lrcat-skipped-archive-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
@@ -2854,7 +2855,13 @@ fn the_recovery_archive_keeps_the_skipped_images_records() {
     tables[3] = (
         "Adobe_images",
         "id_local INTEGER PRIMARY KEY, id_global, rootFile, masterImage, fileFormat, fileWidth, fileHeight",
-        vec![image(N, "whole", 1, 0), image(N, "no-file", 9, 0), image(N, "copy-of-none", 1, 99), image(I(1), "twin", 1, 0)],
+        vec![
+            image(N, "whole", 1, 0),
+            image(N, "no-file", 9, 0),
+            image(N, "copy-of-none", 1, 99),
+            image(I(1), "twin", 1, 0),
+            image(R(1.5), "no-id", 1, 0),
+        ],
     );
     tables.push((
         "Adobe_imageDevelopSettings",
@@ -2877,7 +2884,12 @@ fn the_recovery_archive_keeps_the_skipped_images_records() {
     assert_eq!(photos("photos"), [("whole".to_string(), settings(1))]);
     let mut skipped = photos("skipped_photos");
     skipped.sort();
-    assert_eq!(skipped, [("copy-of-none".to_string(), settings(3)), ("no-file".into(), settings(2)), ("twin".into(), String::new())]);
+    assert_eq!(
+        skipped,
+        [("copy-of-none".to_string(), settings(3)), ("no-file".into(), settings(2)), ("no-id".into(), String::new()), ("twin".into(), String::new())]
+    );
+    let no_id = archive["skipped_photos"].as_array().unwrap().iter().find(|p| p["image"]["id_global"] == "no-id").unwrap();
+    assert_eq!(no_id["image"]["id_local"], 1.5, "the row is kept as the catalog has it");
     drop(s);
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -3569,7 +3581,7 @@ fn images_with_incomplete_records_are_skipped_not_fatal() {
         tables[table].2[0][column] = value;
         let catalog = read_tables(&tables, &format!("skipped-{reason:?}"));
         assert!(catalog.photos.is_empty(), "{reason:?}");
-        assert_eq!(catalog.skipped, [SkippedImage { image: 1, reason }]);
+        assert_eq!(catalog.skipped, [SkippedImage { image: Some(1), reason }]);
         assert!(catalog.warnings.is_empty(), "{reason:?}: {:?}", catalog.warnings);
     }
 }
@@ -3629,7 +3641,7 @@ fn an_image_whose_path_reference_is_not_a_whole_number_is_skipped() {
             let catalog = read(&path).unwrap();
             std::fs::remove_file(path).unwrap();
             let got = (catalog.photos.iter().map(|p| p.path.clone()).collect::<Vec<_>>(), catalog.skipped);
-            if got != (Vec::new(), vec![SkippedImage { image: 1, reason }]) {
+            if got != (Vec::new(), vec![SkippedImage { image: Some(1), reason }]) {
                 wrong.push(format!("{} = {bad:?}: {got:?}", tables[table].0));
             }
         }
@@ -3683,9 +3695,9 @@ fn a_virtual_copy_of_a_skipped_master_is_skipped_too() {
     assert_eq!(
         catalog.skipped,
         [
-            SkippedImage { image: 1, reason: SkipReason::MissingFile },
-            SkippedImage { image: 2, reason: SkipReason::MasterSkipped },
-            SkippedImage { image: 3, reason: SkipReason::MasterIsCopy },
+            SkippedImage { image: Some(1), reason: SkipReason::MissingFile },
+            SkippedImage { image: Some(2), reason: SkipReason::MasterSkipped },
+            SkippedImage { image: Some(3), reason: SkipReason::MasterIsCopy },
         ]
     );
     let mut again = catalog.clone();
@@ -3708,7 +3720,7 @@ fn a_virtual_copy_of_a_skipped_master_is_skipped_too() {
         );
         let catalog = read_tables(&tables, &format!("copy-of-skipped-copy-{file}"));
         assert_eq!(catalog.photos.iter().map(|p| p.source_id).collect::<Vec<_>>(), [1]);
-        assert_eq!(catalog.skipped, [SkippedImage { image: 2, reason }, SkippedImage { image: 3, reason: SkipReason::MasterIsCopy }]);
+        assert_eq!(catalog.skipped, [SkippedImage { image: Some(2), reason }, SkippedImage { image: Some(3), reason: SkipReason::MasterIsCopy }]);
     }
 }
 
@@ -3821,7 +3833,7 @@ fn skipped_images_are_in_the_import_report() {
     let mut data = sample();
     data.photos.retain(|p| p.source_id != 1);
     drop_copies_of(&mut data, &HashSet::from([1]));
-    data.skipped.insert(0, SkippedImage { image: 1, reason: SkipReason::MissingFile });
+    data.skipped.insert(0, SkippedImage { image: Some(1), reason: SkipReason::MissingFile });
     let mut s = crate::Session::new();
     let report = apply(&mut s, data, false).unwrap();
     assert_eq!(report["photos"], 0);
@@ -4443,6 +4455,59 @@ fn ids_past_f64_precision_name_their_own_photo() {
     let read: Vec<_> = catalog.photos.iter().map(|p| (p.source_id, p.path.rsplit(['/', '\\']).next().unwrap(), p.caption.as_str())).collect();
     assert_eq!(read, [(one, "one.ARW", ""), (two, "two.ARW", "Second")]);
     assert!(catalog.skipped.is_empty() && catalog.warnings.is_empty(), "{:?} {:?}", catalog.skipped, catalog.warnings);
+}
+
+/// An image whose id is a fraction is not the image the fraction is cut to: whichever row comes first, only the image
+/// with the whole id takes that id's caption and mapping, and the damaged one is skipped under its own reason.
+#[test]
+fn a_fractional_image_id_takes_nothing_from_the_image_it_truncates_to() {
+    use SqlValue::{Integer as I, Null as N, Real as R, Text as T};
+    let dir = std::env::temp_dir().join(format!("lightcraft-lrcat-fractional-id-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("damaged.lrcat");
+    let photo = |id, uuid: &str, file| vec![id, T(uuid.into()), I(file), T("ARW".into()), I(20), I(10), I(1), I(0)];
+    let (valid, damaged) = (photo(I(1), "valid", 1), photo(R(1.5), "damaged", 2));
+    for images in [vec![valid.clone(), damaged.clone()], vec![damaged, valid]] {
+        let mut tables = one_row(photo_tables(("/catalog/", "")));
+        tables[2].2 = vec![vec![I(1), I(1), T("valid.ARW".into())], vec![I(2), I(1), T("damaged.ARW".into())]];
+        tables[3].2 = images;
+        tables.push(("AgLibraryIPTC", "id_local INTEGER PRIMARY KEY, caption, image", vec![vec![N, T("Mine".into()), I(1)]]));
+        std::fs::write(&path, native_catalog_rows(&tables, None)).unwrap();
+        let mut s = crate::Session::new();
+        let report = s.execute("library.importLightroom", &json!({"path": path})).unwrap();
+        assert_eq!(report["skipped"], json!([{"image": null, "reason": "invalidId"}]), "{report}");
+        assert_eq!(report["mapping"].as_object().unwrap().len(), 1, "{report}");
+        let mapped = s.catalog.photo(PhotoId(report["mapping"]["1"].as_u64().unwrap())).unwrap();
+        assert_eq!(mapped.file_name, "valid.ARW");
+        assert_eq!(mapped.meta.caption, "Mine");
+        assert_eq!(s.catalog.len(), 1);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Which image ids count: a whole number in `i64` range, stored as an integer or as a REAL. Any other value is no id,
+/// so its row is skipped and reported, not read as image 0.
+#[test]
+fn an_image_id_is_a_whole_number_or_its_row_is_skipped() {
+    use SqlValue::{Integer as I, Null as N, Real as R, Text as T};
+    let read = |ids: Vec<SqlValue>| {
+        let mut tables = one_row(photo_tables(("/catalog/", "")));
+        // (not an INTEGER PRIMARY KEY, whose NULL is the row's number)
+        tables[3].1 = "id_local, id_global, rootFile, fileFormat, fileWidth, fileHeight, rating, pick";
+        tables[3].2 = ids.into_iter().map(|id| vec![id, N, I(1), T("ARW".into()), I(20), I(10), I(1), I(0)]).collect();
+        let catalog = read_tables(&tables, "image-id-forms");
+        (catalog.photos.iter().map(|p| p.source_id).collect::<Vec<_>>(), catalog.skipped)
+    };
+    for (stored, id) in [(I(0), 0), (I(-3), -3), (I(i64::MAX), i64::MAX), (R(1.0), 1), (R(-2.0), -2)] {
+        assert_eq!(read(vec![stored]), (vec![id], vec![]), "{id}");
+    }
+    let invalid = SkippedImage { image: None, reason: SkipReason::InvalidId };
+    for (case, stored) in [("fraction", R(0.5)), ("negative fraction", R(-0.5)), ("past i64", R(1e19)), ("text", T("1".into())), ("NULL", N)] {
+        // beside an image 0 too: neither takes the other for a repeated id
+        assert_eq!(read(vec![stored, I(0)]), (vec![0], vec![invalid]), "{case}");
+    }
+    // the same whole number twice is one id, however each is stored
+    assert_eq!(read(vec![I(1), R(1.0)]), (vec![1], vec![SkippedImage { image: Some(1), reason: SkipReason::DuplicateId }]));
 }
 
 /// A photo whose `id_local` is past 2^53 has its side-table rows, with no warning.

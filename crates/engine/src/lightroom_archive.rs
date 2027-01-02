@@ -849,7 +849,7 @@ mod tests {
     /// `skipped` left out of the import, with their records.
     fn skip(input: &mut CatalogImport, skipped: Vec<CatalogPhoto>) {
         use crate::lightroom_catalog::{SkipReason, SkippedImage};
-        input.skipped = skipped.iter().map(|p| SkippedImage { image: p.source_id, reason: SkipReason::MissingFile }).collect();
+        input.skipped = skipped.iter().map(|p| SkippedImage { image: Some(p.source_id), reason: SkipReason::MissingFile }).collect();
         input.skipped_photos = skipped;
     }
 
@@ -899,7 +899,7 @@ mod tests {
             if !settings {
                 fits.photos.iter_mut().for_each(|p| p.history.iter_mut().for_each(|row| drop(row.remove("text"))));
             }
-            input.skipped = (0..30_000).map(|i| SkippedImage { image: 100_000 + i, reason: SkipReason::MissingFile }).collect();
+            input.skipped = (0..30_000).map(|i| SkippedImage { image: Some(100_000 + i), reason: SkipReason::MissingFile }).collect();
             fits.skipped.clone_from(&input.skipped);
             assert!(size(&fits) > MAX_ARCHIVE_BYTES, "the list alone is too much");
             fits.skipped.clear();
@@ -930,7 +930,7 @@ mod tests {
         input.photos.truncate(1);
         let room = MAX_ARCHIVE_BYTES as usize - size(&input) - 1024;
         input.photos[0].settings = "x".repeat(room);
-        input.skipped = (0..500).map(|i| SkippedImage { image: 100_000 + i, reason: SkipReason::MissingFile }).collect();
+        input.skipped = (0..500).map(|i| SkippedImage { image: Some(100_000 + i), reason: SkipReason::MissingFile }).collect();
         let path = tempdir();
         let kept = store_best_effort(&path, &input).unwrap();
         let Kept::Without(archive, left_out) = kept else { panic!("the list should be left out: {kept:?}") };
@@ -953,7 +953,7 @@ mod tests {
             let fits = LeftOut { settings: !settings, ..LeftOut::default() };
             let size = serde_json::to_vec(&ArchiveRef(&input, fits)).unwrap().len();
             input.photos[0].settings = "x".repeat(MAX_ARCHIVE_BYTES as usize - size - 16);
-            input.skipped = vec![SkippedImage { image: 100_000, reason: SkipReason::MissingFile }];
+            input.skipped = vec![SkippedImage { image: Some(100_000), reason: SkipReason::MissingFile }];
             let path = tempdir();
             let kept = store_best_effort(&path, &input).unwrap();
             let Kept::Without(archive, left_out) = kept else { panic!("the photos should be kept: {kept:?}") };

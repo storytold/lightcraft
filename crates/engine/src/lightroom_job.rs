@@ -1807,7 +1807,7 @@ mod tests {
         let mut bulky = photo(1, "/missing/bulky.jpg", &[]);
         bulky.settings = "x".repeat(crate::lightroom_archive::MAX_ARCHIVE_BYTES as usize - 100 * 1024);
         data.photos = vec![bulky];
-        let missing = |image| lightroom_catalog::SkippedImage { image, reason: lightroom_catalog::SkipReason::MissingFile };
+        let missing = |image| lightroom_catalog::SkippedImage { image: Some(image), reason: lightroom_catalog::SkipReason::MissingFile };
         data.skipped = (100_000..130_000).map(missing).collect();
         assert!(stage_archive(Some(&archive_dir), &mut data).unwrap().is_some());
         let warning = &data.warnings[0];

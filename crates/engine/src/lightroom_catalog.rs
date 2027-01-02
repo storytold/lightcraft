@@ -405,7 +405,8 @@ pub struct CatalogImport {
     /// The records of the images in `skipped`, kept for the recovery archive and to tell a copy of a
     /// skipped virtual copy from one whose master is gone. One whose file, folder or root record is
     /// gone, or whose path is empty, has an empty `path`; one with an id an earlier image has has only
-    /// its own row, since what the catalog keeps under that id is the earlier image's.
+    /// its own row, since what the catalog keeps under that id is the earlier image's, and so has one
+    /// whose id names no image: its `source_id` is 0, which no virtual copy names as its master.
     #[serde(skip)]
     pub skipped_photos: Vec<CatalogPhoto>,
     /// Whether the catalog's keywords and their assignments were read. Then a photo without any has none in Lightroom;
@@ -420,16 +421,17 @@ pub struct CatalogImport {
 /// A catalog image that was not imported, and why.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkippedImage {
-    /// The image's `Adobe_images.id_local`.
-    pub image: i64,
+    /// The image's `Adobe_images.id_local`; `None` when that names no image ([`SkipReason::InvalidId`]).
+    pub image: Option<i64>,
     pub reason: SkipReason,
 }
 
 /// Why a catalog image was not imported. Incomplete records, which Lightroom leaves behind and
 /// ignores, refer to a record that is gone or empty: every reason up to [`SkipReason::MissingMaster`]
 /// (a virtual copy whose master is gone). Contradictory ones, [`SkipReason::MasterIsCopy`] and
-/// [`SkipReason::DuplicateId`], conflict with another record of a damaged catalog; the desktop
-/// result window counts them on their own line. Either costs that image, not the import.
+/// [`SkipReason::DuplicateId`], conflict with another record of a damaged catalog. A record with
+/// [`SkipReason::InvalidId`] can't be told apart from others at all. The desktop result window counts
+/// the three kinds on a line each. Any of them costs that image, not the import.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SkipReason {
@@ -449,6 +451,8 @@ pub enum SkipReason {
     MasterIsCopy,
     /// An image whose id an earlier image of the catalog has.
     DuplicateId,
+    /// An image whose id is not a whole number (NULL, text or a fraction) or is out of `i64` range.
+    InvalidId,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -505,7 +509,8 @@ fn identity(data: &CatalogImport, photo: &CatalogPhoto) -> String {
 impl CatalogImport {
     /// Leave `photo` out of the import: listed in `skipped` with the `reason`, and kept for the archive.
     fn skip(&mut self, photo: CatalogPhoto, reason: SkipReason) {
-        self.skipped.push(SkippedImage { image: photo.source_id, reason });
+        let image = (reason != SkipReason::InvalidId).then_some(photo.source_id);
+        self.skipped.push(SkippedImage { image, reason });
         self.skipped_photos.push(photo);
     }
 
@@ -962,9 +967,10 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
     let mut ids = HashSet::new();
     for image in table("Adobe_images", &mut out.warnings)? {
         ensure_read_active(cancel)?;
-        let id = number(&image, "id_local");
+        // read strictly, as the rows that name an image read theirs: 1.5 is not image 1, whose records it would take
+        let id = id_of(&image, "id_local");
         let mut photo = CatalogPhoto {
-            source_id: id,
+            source_id: id.unwrap_or(0),
             uuid: text(&image, "id_global").into(),
             path: String::new(),
             image,
@@ -976,6 +982,10 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
             snapshots: Vec::new(),
             caption: String::new(),
             original: Original::NotHere,
+        };
+        let Some(id) = id else {
+            out.skip(photo, SkipReason::InvalidId);
+            continue;
         };
         if !ids.insert(id) {
             out.skip(photo, SkipReason::DuplicateId);
