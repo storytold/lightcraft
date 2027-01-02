@@ -1409,20 +1409,24 @@ fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: usize, shape
             owner: (u64, Option<PhotoId>, Option<u32>),
             revision: u64,
             epoch: u64,
+            pass: u64,
             drag: Option<SliderInteraction>,
         }
         let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
         let owner = (app.session.library_generation(), app.session.active(), app.session.active_mask);
         let key = ui.scope_id().with(("mask-range-visit", comp, spec.id));
         let revision = app.session.catalog.revision;
-        let mut visit = ui.data(|d| d.get_temp::<Visit>(key)).unwrap_or(Visit { owner, revision, epoch: 0, drag: None });
-        if visit.owner != owner || visit.revision != revision {
+        let pass = ui.ctx().cumulative_pass_nr();
+        let mut visit = ui.data(|d| d.get_temp::<Visit>(key)).unwrap_or(Visit { owner, revision, epoch: 0, pass, drag: None });
+        // (a row that was not drawn for a while: its drag was ended then, and what is typed next is no release of it)
+        let retired = visit.pass != pass && visit.pass.checked_add(1) != Some(pass);
+        if visit.owner != owner || visit.revision != revision || retired {
             // A foreign document/structural edit gives the slot a fresh SDK identity. Do not
             // cancel an old engine snapshot over a later edit; finish it without replaying input.
             if real && let Some(drag) = visit.drag.take() {
                 release_mask_drag(app, spec, &drag, None, &mut set);
             }
-            visit = Visit { owner, revision: app.session.catalog.revision, epoch: visit.epoch.wrapping_add(1), drag: None };
+            visit = Visit { owner, revision: app.session.catalog.revision, epoch: visit.epoch.wrapping_add(1), pass, drag: None };
         }
         let t = Tokens::get(ui.ctx());
         let width = ui.available_width();
@@ -1542,6 +1546,7 @@ fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: usize, shape
             mask_drag_shown(app, ui.ctx(), drag);
         }
         visit.revision = app.session.catalog.revision;
+        visit.pass = pass;
         ui.data_mut(|d| d.insert_temp(key, visit));
     }
     let t = Tokens::get(ui.ctx());

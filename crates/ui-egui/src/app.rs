@@ -454,8 +454,11 @@ impl LightcraftApp {
     /// [`LightcraftApp::end_drag`] for a panel or tool being left: a slider drag ends only the interaction it began.
     /// One that another client began meanwhile stays open; the slider just lets go (#7091).
     pub(crate) fn end_left_drag(&mut self) {
-        // (a gesture on the photo keeps no such record: it is ended as before)
-        let replaced = self.ui.dragging_interaction.clone().filter(|drag| self.gesture.is_none() && !drag.owner.is_live(&self.session));
+        // (a gesture on the photo keeps no such record, so one that holds an interaction of its own is ended as before. A
+        // Remove or Red Eye stroke and a pan hold none: one left here never saw its release)
+        use panels::detail::Gesture;
+        let holds_none = matches!(self.gesture, None | Some(Gesture::Spot { .. } | Gesture::Eye { .. } | Gesture::Pan { .. }));
+        let replaced = self.ui.dragging_interaction.clone().filter(|drag| holds_none && !drag.owner.is_live(&self.session));
         match replaced {
             Some(drag) => panels::edit::cancel_captured_slider(self, &drag),
             None => self.end_drag(),
