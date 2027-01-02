@@ -198,6 +198,9 @@ const MIN_NAME_ROOM: f32 = 80.0;
 /// The room a count keeps at the right of the visible edge it is pinned to.
 const COUNT_EDGE_ROOM: f32 = 18.0;
 
+/// Without a count, keep the mark's centre at the former count edge, clear of the scrollbar.
+const MARK_EDGE_ROOM: f32 = COUNT_EDGE_ROOM - GAP_MARK / 2.0;
+
 /// The least of its name a row shows before its count gives way (about three letters and an
 /// ellipsis), and the room between the name and the count's slot.
 const MIN_COUNT_NAME_ROOM: f32 = 36.0;
@@ -557,8 +560,10 @@ impl Pinned {
     fn of(style: &StyleCx<'_>, rect: Rect, cells: &[(ColumnKey, Rect)], item: &SideRow, counts: Counts) -> Self {
         let ctx = style.frame_ctx();
         let measure = |text: &str| style.text_width(item.label_role(), text);
-        let disclosure = item.group || (counts.tree && item.depth == 0);
-        let indent = if counts.tree { indent_x(ctx, item.steps()) } else { 0.0 };
+        // Aligned leaves pass the disclosure by one icon width, even when the
+        // sidebar narrows the indent step. Only the actual levels use that step.
+        let disclosure = item.group || counts.tree;
+        let indent = if counts.tree { indent_x(ctx, item.depth) } else { 0.0 };
         let lead = label_lead(style, disclosure, item.icon.is_some()) + indent;
         let count_text = counts.text(item);
         let name_at = cells.iter().position(|(column, _)| *column == NAME);
@@ -574,14 +579,18 @@ impl Pinned {
         let visible = super::sections::visible_right_of(ctx);
         // The count's text starts here: `COUNT_EDGE_ROOM` before the visible edge while the row
         // reaches past it, and right after the name instead when there is no room for both.
-        let pinned = (counts.column && rect.right() > visible + 0.5).then(|| {
+        // With counts hidden, a wide tree still needs a visible end for the name
+        // and any colour mark. Otherwise the viewport clips the text before the
+        // SDK can elide it or offer its full name on hover.
+        let pinned = ((counts.column || item.register) && rect.right() > visible + 0.5).then(|| {
             let text = count_text.as_deref().map_or(0.0, measure);
-            let after_name = label_left + name_w.min(MIN_COUNT_NAME_ROOM) + NAME_GAP + mark_w + text + COUNT_EDGE_ROOM;
-            if after_name > visible && (count_text.is_some() || mark_w > 0.0) {
+            let edge = visible - if counts.column { COUNT_EDGE_ROOM } else { MARK_EDGE_ROOM };
+            let after_name = label_left + name_w.min(MIN_COUNT_NAME_ROOM) + NAME_GAP + mark_w;
+            if after_name + text > edge && (count_text.is_some() || mark_w > 0.0) {
                 // The count gives way: wholly past the edge, with the name's least room before it.
-                (after_name - COUNT_EDGE_ROOM - text).max(visible + 4.0 + mark_w)
+                after_name.max(visible + 4.0 + mark_w)
             } else {
-                visible - COUNT_EDGE_ROOM - text
+                edge - text
             }
         });
         let mut cells = cells.to_vec();
@@ -619,7 +628,7 @@ impl Pinned {
         });
         let dot = item.mark.map(|_| {
             let x = pinned.map_or_else(
-                || gap_at.map_or_else(|| count.map_or(rect.right() - 18.0, |count| count.left() - 6.0), |at| cells[at].1.center().x),
+                || gap_at.map_or(rect.right() - COUNT_EDGE_ROOM, |at| cells[at].1.left() + GAP_MARK / 2.0),
                 |count_left| count_left - mark_w / 2.0,
             );
             Rect::from_center_size(pos2(x, rect.center().y), vec2(8.0, 8.0))
@@ -953,6 +962,8 @@ fn side_list_rows(ui: &mut egui::Ui, spec: SideSpec<'_>, rows: Cow<'_, [SideRow]
     let SideSpec { salt, build_all, tree, .. } = spec;
     let want = scroll_target(ui);
     let windowed = !build_all && rows.len() > WINDOW_FROM;
+    // Reserve the mark column for the whole list, even when its only colour label scrolls out of view.
+    let has_marks = rows.iter().any(|row| row.mark.is_some());
     let all_keys = windowed.then(|| rows.iter().map(|row| row.key.clone()).collect());
     let (mut rows, above, below) = if windowed { built_rows(ui, &rows, salt, want.as_ref()) } else { (rows.into_owned(), 0.0, 0.0) };
     // Distinguish the selected source without a new paint or hit owner. Change its text
@@ -971,7 +982,7 @@ fn side_list_rows(ui: &mut egui::Ui, spec: SideSpec<'_>, rows: Cow<'_, [SideRow]
     if above > 0.0 {
         ui.add_space(above);
     }
-    let draw = |ui: &mut egui::Ui| show_side_list(ui, &spec, &source);
+    let draw = |ui: &mut egui::Ui| show_side_list(ui, &spec, &source, has_marks);
     // Headers and the title do not register source rows and keep their original List style.
     let out = if source.rows.iter().any(|row| row.register) {
         let origin = ui.cursor().min;
@@ -1016,10 +1027,9 @@ pub(super) fn library_rows<R>(ui: &mut egui::Ui, salt: &str, size: egui::Vec2, m
     out
 }
 
-fn show_side_list(ui: &mut egui::Ui, spec: &SideSpec<'_>, source: &SideRows) -> SideOut {
+fn show_side_list(ui: &mut egui::Ui, spec: &SideSpec<'_>, source: &SideRows, has_marks: bool) -> SideOut {
     let SideSpec { salt, name, selected, show_counts, tree, focus_on_press, section_drag, album_drag, .. } = *spec;
     let has_notes = source.rows.iter().any(|row| row.note.is_some());
-    let has_marks = source.rows.iter().any(|row| row.mark.is_some());
     let ctx = ui.ctx().clone();
     let env = Env::of(ui);
     let style = StyleCx::of_env(&ctx, &env);
@@ -1037,6 +1047,12 @@ fn show_side_list(ui: &mut egui::Ui, spec: &SideSpec<'_>, source: &SideRows) -> 
         columns.push(ColumnSpec::new(GAP, "", ColumnWidth::Fixed(gap)));
         columns.push(ColumnSpec::new(COUNT, "", ColumnWidth::Fixed(width)).align(ColumnAlign::End));
         width + gap
+    } else if has_marks {
+        // A colour label is independent of Show Photo Counts. Reserve its own
+        // cell so a long name cannot run underneath it even when the list fits.
+        let room = gap + MARK_EDGE_ROOM;
+        columns.push(ColumnSpec::new(GAP, "", ColumnWidth::Fixed(room)));
+        room
     } else {
         0.0
     };

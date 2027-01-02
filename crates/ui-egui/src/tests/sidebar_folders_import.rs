@@ -121,6 +121,23 @@ fn an_empty_folders_section_offers_both_imports() {
     assert!(folder.bottom() <= rect("sidebarSection:keywords").top(), "the rows belong to Folders, above the next section");
 }
 
+#[test]
+fn a_narrow_sidebar_exposes_the_whole_empty_hint_above_the_import_rows() {
+    let (pick_files, _) = file_picker(Vec::new());
+    let mut h = app(Session::with_demo(), Services { pick_files: Some(pick_files), ..Default::default() });
+    h.view.ctx.enable_accesskit();
+    let reply = h.request("ui.set", json!({"leftWidth":crate::state::LEFT_WIDTH.min}), T);
+    assert_eq!(reply["ok"], true, "{reply}");
+    h.settle(T);
+    let tree = h.view.accesskit.as_ref().unwrap();
+    let hint = crate::sidebar::SidebarSection::Folders.empty_hint();
+    let label = tree.nodes.iter().map(|(_, node)| node).find(|node| node.role() == egui::accesskit::Role::Label && node.value() == Some(hint));
+    let bounds = label.and_then(|node| node.bounds()).expect("the empty section is named and located");
+    let import = h.app.widgets.iter().find(|(id, _)| id == "source:folders:import").unwrap().1;
+    assert!(bounds.x0 >= f64::from(import.left()) && bounds.x1 <= f64::from(import.right()) + 0.5, "hint {bounds:?}, import {import:?}");
+    assert!(bounds.y1 <= f64::from(import.top()) + 0.5, "the wrapped hint leaves the import row clear");
+}
+
 /// Given a host with no folder picker (the web build), when Folders is empty, then only Import
 /// Photos… is offered.
 #[test]
