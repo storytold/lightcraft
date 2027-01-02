@@ -365,6 +365,20 @@ library. A person's page, Rename Person and the suggested names still look at th
 last N days" rule (in the filter bar or a smart album shown), the cards and the unnamed faces move on with the clock as
 the grid does.
 
+The cards come with the most photos first. The **Sort** menu in the header, left of the count, shows them **By name**
+instead: A to Z, ignoring capitals. The choice is saved with the window's settings; `people.sort {by?: "photos" | "name"}`,
+without `by`, switches between the two.
+In a narrow window the menu loses its label and narrows, and the source's name and the way back to a person shorten, so
+nothing in the header overlaps.
+
+`faces.people {sort?: "photos" | "name", limit?, cursor?}` returns a page of cards as data, with the total card count and
+`nextCursor`. Start without a cursor and pass `nextCursor` as `cursor` with the same sort until it is `null`. An optional
+positive `limit` caps the number of cards. The serialized cards and their separators also have a 6 MiB budget per page.
+If a name would make its card exceed the page budget, the card has `name: null` and a `nameCursor`. To recover its
+full name, pass `nameCursor` as `cursor` with the same sort. Append each returned `namePart` in order, passing its
+`nextCursor` back until it is `null`. Use the card page's own `nextCursor` to continue listing cards. If the list
+changes between calls, start again without a cursor.
+
 Right-click a person's card, or use **Rename Person…** on their page, to rename every face of that person in the library
 at once (`faces.renamePerson`). The name is matched the way the cards are grouped (trimmed, ignoring capitalization) and
 every matching face is stored with the exact new spelling, so a change of capitalization alone updates them all. The

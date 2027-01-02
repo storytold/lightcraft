@@ -183,6 +183,9 @@ pub enum Conflict {
     Overwrite,
     /// Leave the existing file and skip the photo.
     Skip,
+    /// Replace the file only when an export of this library wrote it for the same photo, nothing has changed it since,
+    /// and the photo would now come out differently. Any other file stays, and the photo is skipped (issue #7309).
+    Update,
 }
 
 /// Where a batch's files go (Lightroom Classic's Export To).
@@ -214,6 +217,7 @@ impl Conflict {
             "unique" => Some(Self::Unique),
             "overwrite" => Some(Self::Overwrite),
             "skip" => Some(Self::Skip),
+            "update" => Some(Self::Update),
             _ => None,
         }
     }

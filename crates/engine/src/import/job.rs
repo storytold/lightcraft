@@ -550,6 +550,8 @@ pub(super) enum PreparedItem {
         restore: RestoreTarget,
         /// What the file itself says, when it was read ([`Duplicate::file`]).
         file: Option<Box<FileFacts>>,
+        probe: Option<Box<ProbeInfo>>,
+        scan: Option<Box<super::negative_read::ScanRead>>,
     },
     Failed(String, String),
     /// The file was readable but the destination could not accept it.
@@ -689,7 +691,7 @@ impl Prepared {
 
     #[cfg(test)]
     pub(crate) fn read_scans(&mut self, job: &ImportJob, cancel: &std::sync::atomic::AtomicBool) -> bool {
-        job.scan_reader.read(&job.auto_reader, &mut self.items, cancel)
+        job.scan_reader.read(&job.auto_reader, &mut self.items, &Default::default(), job.region_frame, cancel)
     }
 
     /// Undo what the batch did on disk that only a commit would make permanent: files placed by a
@@ -843,6 +845,8 @@ impl Prepared {
                         proraw_local_tone: info.proraw_local_tone,
                         camera_detail: info.camera_detail,
                     })),
+                    probe: None,
+                    scan: scan.map(Box::new),
                 });
             } else {
                 items.push(PreparedItem::Ready(Box::new(ReadyFile {
@@ -1130,8 +1134,13 @@ fn import_sidecar(
             sc.warnings.clear();
         }
         let external = found_sidecar
-            .and_then(|f| crate::sidecar::read_import_sidecar(&f))
-            .and_then(|x| crate::sidecar::parse_sidecar_with(&x, target, frame).inspect_err(|e| log::warn!("import {path}: XMP: {e}")).ok());
+            .and_then(|f| Some((crate::sidecar::read_import_sidecar(&f)?, crate::sidecar::SidecarEnding::of(&f, path))))
+            .and_then(|(x, ending)| {
+                let sc = crate::sidecar::parse_sidecar_with(&x, target, frame).inspect_err(|e| log::warn!("import {path}: XMP: {e}")).ok()?;
+                // (one that says nothing stays the default, which the import doesn't count as a sidecar)
+                let beside_file = ending.filter(|_| sc != crate::sidecar::SidecarData::default());
+                Some(crate::sidecar::SidecarData { beside_file, ..sc })
+            });
         let mut sidecar = match (embedded, external) {
             (Some(mut embedded), Some(external)) => {
                 embedded.override_with(external);
@@ -1142,6 +1151,7 @@ fn import_sidecar(
         // the crop and Lightroom's saved Upright are on the stored image
         if let Some(sc) = &mut sidecar {
             sc.prepare_frame(info.stored_frame());
+            sc.note_other_at_import(path);
         }
         sidecar
     };
@@ -1453,6 +1463,8 @@ impl ImportJob {
                         hash: None,
                         restore: RestoreTarget::Decide { format: None },
                         file: None,
+                        probe: None,
+                        scan: None,
                     });
                     self.done.fetch_add(1, Relaxed);
                 }
@@ -1477,6 +1489,8 @@ impl ImportJob {
                     hash,
                     restore: RestoreTarget::Decide { format },
                     file: None,
+                    probe: None,
+                    scan: None,
                 };
             }
             self.by_hash.insert(h.clone(), Some(id));
@@ -1581,6 +1595,15 @@ impl ImportJob {
 
     /// [`ImportJob::prepare`] for files [`ImportJob::expand`] returned.
     pub fn prepare_files(&mut self, files: Vec<String>, cancel: &std::sync::atomic::AtomicBool) -> Prepared {
+        self.prepare_catalog_files(files, &Default::default(), cancel)
+    }
+
+    pub(crate) fn prepare_catalog_files(
+        &mut self,
+        files: Vec<String>,
+        rows: &crate::lightroom_catalog::CatalogScanRows,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Prepared {
         use std::sync::atomic::Ordering::Relaxed;
         // the library as it was, kept for the ownership of the shared stem sidecars below
         if let Some(library) = self.look_up_library() {
@@ -1697,6 +1720,7 @@ impl ImportJob {
             let (sidecar, has_capture) = import_sidecar(&path, &mut info, found_sidecar, self.region_frame, skip_sidecar);
             if let Some((hash, existing)) = duplicate_of {
                 self.done.fetch_add(1, Relaxed);
+                let probe = opts.read_duplicates.then(|| Box::new(info.clone()));
                 plan.slots.push(Slot::Item(PreparedItem::Duplicate {
                     path,
                     existing,
@@ -1712,6 +1736,8 @@ impl ImportJob {
                         proraw_local_tone: info.proraw_local_tone,
                         camera_detail: info.camera_detail,
                     })),
+                    probe,
+                    scan: None,
                 }));
                 continue;
             }
@@ -1824,7 +1850,7 @@ impl ImportJob {
         // (the slow part of Auto white balance for the preset's photos: here, not in the commit on the session's thread)
         out.cut_short |= self.auto_reader.read(&mut out.items, cancel);
         // (and the measurement of the scans the import converts, which Auto white balance is worked out after)
-        out.cut_short |= self.scan_reader.read(&self.auto_reader, &mut out.items, cancel);
+        out.cut_short |= self.scan_reader.read(&self.auto_reader, &mut out.items, rows, self.region_frame, cancel);
         // (`cut_short` says whether a Cancel stopped a file from being prepared: the flag itself may
         // have been set after the last one was)
         self.release_input_aliases(&out);
@@ -1876,6 +1902,8 @@ impl ImportJob {
                         hash: Some(hash),
                         restore: RestoreTarget::Keep,
                         file: None,
+                        probe: None,
+                        scan: None,
                     }
                 }
                 Ok(_) => {}

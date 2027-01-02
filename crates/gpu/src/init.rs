@@ -304,6 +304,32 @@ mod tests {
 
     const B: wgpu::Backends = wgpu::Backends::VULKAN;
 
+    #[test]
+    fn window_device_loss_is_reconciled_across_adoption() {
+        for lose_first in [true, false] {
+            let loss = crate::WindowDeviceLoss::default();
+            let other_device = crate::WindowDeviceLoss::default();
+            let retired = std::sync::atomic::AtomicUsize::new(0);
+            let retire = |reason: &str| {
+                assert_eq!(reason, "reset");
+                retired.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            };
+            std::thread::scope(|scope| {
+                let run_callback = || loss.record_with("reset".into(), retire);
+                if lose_first {
+                    scope.spawn(run_callback).join().unwrap();
+                    other_device.adopt_with(|_| panic!("another device's loss was applied"));
+                    loss.adopt_with(retire);
+                } else {
+                    loss.adopt_with(|_| panic!("the device is still healthy"));
+                    scope.spawn(run_callback).join().unwrap();
+                }
+            });
+            loss.record_with("duplicate".into(), |_| panic!("the same device was retired twice"));
+            assert_eq!(retired.load(std::sync::atomic::Ordering::Relaxed), 1);
+        }
+    }
+
     /// [`attempt_on`] with a refusal as the `Err` too: most tests only ask what the caller gets.
     fn create_on<T: Send + 'static>(
         scope: Scope,

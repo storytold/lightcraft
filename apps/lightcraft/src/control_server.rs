@@ -23,6 +23,41 @@ pub const MAX_LINE: usize = 4 * 1024 * 1024;
 /// Connections served at once; further ones get an error line and are closed.
 pub const MAX_CONNECTIONS: usize = 16;
 
+const INTAKE: &str = "lightcraft.control.intake";
+
+#[derive(Clone)]
+enum Intake {
+    Closing(crate::quit_intent::QuitIntent),
+    Stopped,
+}
+
+/// Switch future requests to the closing reply path before the host drains the existing queue.
+/// Enqueue uses the same lock, so a request is either in that queue or answered at intake.
+pub(super) fn begin_closing(ctx: &egui::Context, quit: crate::quit_intent::QuitIntent) {
+    ctx.data_mut(|data| {
+        let id = egui::Id::unique(INTAKE);
+        if data.get_temp::<Intake>(id).is_none() {
+            data.insert_temp(id, Intake::Closing(quit));
+        }
+    });
+}
+
+/// Stop taking requests before the final recovery decision.
+pub(super) fn stop_intake(ctx: &egui::Context) {
+    ctx.data_mut(|data| data.insert_temp(egui::Id::unique(INTAKE), Intake::Stopped));
+}
+
+pub(super) fn enqueue(ctx: &egui::Context, tx: &Sender<ControlRequest>, req: ControlRequest) -> bool {
+    ctx.data(|data| match data.get_temp::<Intake>(egui::Id::unique(INTAKE)) {
+        None => tx.send(req).is_ok(),
+        Some(Intake::Closing(quit)) => {
+            lightcraft_ui_egui::control::answer_while_closing(req, || quit.asked_while_closing());
+            true
+        }
+        Some(Intake::Stopped) => false,
+    })
+}
+
 pub fn start(port: u16, ctx: egui::Context) -> Receiver<ControlRequest> {
     let (tx, rx) = channel::<ControlRequest>();
     let listener = match TcpListener::bind(("127.0.0.1", port)) {
@@ -99,7 +134,12 @@ fn serve(stream: TcpStream, tx: &Sender<ControlRequest>, ctx: &egui::Context, id
     serve_stream(stream, |method, params| {
         let (req, rrx) = ControlRequest::new(method, params);
         let state = Arc::clone(&req.state);
-        tx.send(req).ok()?;
+        if !enqueue(ctx, tx, req) {
+            return Some(json!({"ok": false, "error": "LightCraft's window is closing"}));
+        }
+        if let Ok(reply) = rrx.try_recv() {
+            return Some(reply);
+        }
         ctx.request_repaint();
         Some(await_reply(&rrx, &state, || ctx.cumulative_pass_nr(), || ctx.request_repaint(), NO_FRAMES_AFTER, reply_timeout))
     });
@@ -296,7 +336,7 @@ fn serve_lines<R: Read, W: Write>(read: R, mut out: W, mut handle: impl FnMut(St
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// Own the client and worker together: even a failing timeout assertion closes the socket
@@ -465,20 +505,24 @@ mod tests {
 
     /// A control client on a real socket served by [`serve`] (the desktop transport, which `mcp --connect` wraps):
     /// its reply lines arrive on `replies`, so the test can draw the app's frames meanwhile.
-    struct SocketClient {
+    pub(crate) struct SocketClient {
         stream: TcpStream,
-        replies: Receiver<Value>,
+        pub(crate) replies: Receiver<Value>,
         threads: Vec<std::thread::JoinHandle<()>>,
     }
 
     impl SocketClient {
         fn new(tx: Sender<ControlRequest>, reply_timeout: Duration) -> Self {
+            Self::new_in_context(tx, egui::Context::default(), reply_timeout)
+        }
+
+        pub(crate) fn new_in_context(tx: Sender<ControlRequest>, ctx: egui::Context, reply_timeout: Duration) -> Self {
             let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
             let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
             let (server, _) = listener.accept().unwrap();
             stream.set_nodelay(true).unwrap();
             server.set_nodelay(true).unwrap();
-            let serving = std::thread::spawn(move || serve(server, &tx, &egui::Context::default(), Duration::from_secs(60), reply_timeout));
+            let serving = std::thread::spawn(move || serve(server, &tx, &ctx, Duration::from_secs(60), reply_timeout));
             let (out, replies) = channel();
             let mut lines = BufReader::new(stream.try_clone().unwrap());
             let reading = std::thread::spawn(move || {
@@ -491,7 +535,7 @@ mod tests {
             Self { stream, replies, threads: vec![serving, reading] }
         }
 
-        fn send(&mut self, id: u64, method: &str, params: Value) {
+        pub(crate) fn send(&mut self, id: u64, method: &str, params: Value) {
             writeln!(self.stream, "{}", json!({"id": id, "method": method, "params": params})).unwrap();
         }
     }
