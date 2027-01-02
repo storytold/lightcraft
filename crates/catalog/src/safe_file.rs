@@ -438,7 +438,8 @@ fn check_recovery_stage(folder: &crate::OpenedFolder, tmp: &Path, file: &File) -
 /// rename, else a hard link, else (FAT/exFAT and other volumes with neither) an exclusive create of
 /// `path` that the staged bytes are copied into ([`publish_catalog_recovery_in_place`]). Returns
 /// the handle of the file created in place, or `None` when `path` names the staged file itself.
-fn publish_catalog_recovery(
+/// Used for recovery copies and for the catalog's new segment files.
+pub(crate) fn publish_catalog_recovery(
     folder: &crate::OpenedFolder,
     tmp: &Path,
     file: &File,
